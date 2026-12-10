@@ -202,6 +202,8 @@ enum class FdKind : uint8_t {
     kProcMounts = 8, // Virtual /proc/mounts (active Plan 9 service namespace)
     kBootElf    = 9, // Virtual /boot/hello (read-only raw ELF image for dynamic exec)
     kDevBus     = 10,// Virtual /dev/bus (normalized PCI / VirtIO-MMIO / UART device registry)
+    kDevTime    = 11,// Virtual /dev/time (monotonic uptime in ms + timer ticks)
+    kProcStatus = 12,// Virtual /proc/<pid>/status (per-process state, core, pages, caps)
 };
 
 struct FdEntry {
@@ -281,6 +283,7 @@ struct Task {
     int32_t pending_ipc_status;
     uint8_t pending_ipc_svc;
     hal::VirtAddr heap_next;
+    uint64_t sleep_until_tick;
     bool is_server;
     TaskState state;
 };
@@ -563,6 +566,8 @@ bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_
     return path[prefix_len] == '/';
 }
 
+Task* find_task_by_id(uint32_t id);
+
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done) {
         t->pending_ipc_done = false;
@@ -671,6 +676,23 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (str_eq(resolved, resolved_len, "/dev/bus")) {
         return alloc_fd(t, FdKind::kDevBus, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/time")) {
+        return alloc_fd(t, FdKind::kDevTime, 0, sqe.op_flags);
+    }
+    if (resolved_len > 13 && prefix_matches(resolved, resolved_len, "/proc", 5)) {
+        // Parse "/proc/<pid>/status"
+        size_t p = 6;
+        uint32_t pid = 0;
+        bool any = false;
+        while (p < resolved_len && resolved[p] >= '0' && resolved[p] <= '9') {
+            pid = pid * 10u + static_cast<uint32_t>(resolved[p++] - '0');
+            any = true;
+        }
+        if (any && str_eq(resolved + p, resolved_len - p, "/status")) {
+            if (!find_task_by_id(pid)) return abi::kErrNoEnt;
+            return alloc_fd(t, FdKind::kProcStatus, 0, sqe.op_flags, pid);
+        }
     }
     if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
         return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
@@ -966,6 +988,96 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(copy_len);
     }
+    if (fd.kind == FdKind::kDevTime) {
+        char buf[96];
+        size_t pos = 0;
+        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
+        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        auto putu = [&](uint64_t v) {
+            char tmp[21];
+            size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) {
+                uint32_t rem = 0;
+                v = abi::divmod_u64_u32(v, 10, &rem);
+                tmp[n++] = static_cast<char>('0' + rem);
+            }
+            while (n > 0) putc(tmp[--n]);
+        };
+        const uint64_t ticks = g_timer_ticks;
+        puts("uptime_ms=");
+        putu(ticks * 10ULL);
+        puts(" ticks=");
+        putu(ticks);
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
+    if (fd.kind == FdKind::kProcStatus) {
+        Task* target = find_task_by_id(fd.server_fid);
+        if (!target) return abi::kErrNoEnt;
+        char buf[160];
+        size_t pos = 0;
+        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
+        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        auto putu = [&](uint64_t v) {
+            char tmp[21];
+            size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) {
+                uint32_t rem = 0;
+                v = abi::divmod_u64_u32(v, 10, &rem);
+                tmp[n++] = static_cast<char>('0' + rem);
+            }
+            while (n > 0) putc(tmp[--n]);
+        };
+        auto putx = [&](uint32_t v) {
+            static constexpr char kH[] = "0123456789abcdef";
+            puts("0x");
+            bool started = false;
+            for (int sh = 28; sh >= 0; sh -= 4) {
+                uint8_t nib = static_cast<uint8_t>((v >> sh) & 0xFu);
+                if (nib != 0 || started || sh == 0) { putc(kH[nib]); started = true; }
+            }
+        };
+        const char st = (target->state == TaskState::kRunnable) ? 'R'
+                      : (target->state == TaskState::kBlocked)  ? 'B'
+                      : (target->state == TaskState::kExited)   ? 'Z' : '?';
+        puts("pid="); putu(target->id);
+        puts(" name="); puts(target->name);
+        puts(" state="); putc(st);
+        puts(" core=0 pages="); putu(target->owned_page_count);
+        puts(" caps="); putx(target->caps);
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
     if (fd.kind == FdKind::kProcMounts) {
         char buf[384];
         size_t pos = 0;
@@ -984,7 +1096,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         }
         if (pos > 0) putc(' ');
-        puts("/dev/ticks /dev/bus /proc/ps /proc/mounts");
+        puts("/dev/ticks /dev/time /dev/bus /proc/ps /proc/mounts");
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
@@ -1682,6 +1794,21 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     return abi::kErrNoEnt;
 }
 
+int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (t->sleep_until_tick == 0) {
+        uint32_t delta_ticks = (sqe.op_flags + 9u) / 10u;
+        if (delta_ticks == 0) delta_ticks = 1;
+        t->sleep_until_tick = g_timer_ticks + static_cast<uint64_t>(delta_ticks);
+    }
+    if (g_timer_ticks >= t->sleep_until_tick) {
+        t->sleep_until_tick = 0;
+        return abi::kErrOk;
+    }
+    t->state = TaskState::kBlocked;
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
 int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle;
     if (target_id == t->id) {
@@ -1880,6 +2007,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_prefix_meta_op(t, sqe, abi::OpCode::kMkdir, should_resched);
         case abi::OpCode::kKill:
             return handle_kill(t, sqe);
+        case abi::OpCode::kSleep:
+            return handle_sleep(t, sqe, should_resched);
         case abi::OpCode::kWait:
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:
@@ -2022,6 +2151,13 @@ void on_timer_tick() {
         return;
     }
     g_timer_ticks = g_timer_ticks + 1;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].sleep_until_tick != 0 &&
+            g_timer_ticks >= g_tasks[i].sleep_until_tick) {
+            g_tasks[i].state = TaskState::kRunnable;
+        }
+    }
     g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
     schedule_next();
 }

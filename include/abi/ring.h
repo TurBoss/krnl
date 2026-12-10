@@ -41,6 +41,7 @@ enum class OpCode : uint8_t {
     kStat      = 23, // queries metadata via prefix-mounted server (addr=path, len=path_len, aux[0]=StatInfo*) -> 0
     kMkdir     = 24, // creates directory via prefix-mounted server (addr=path, len=path_len) -> 0
     kKill      = 25, // capability-gated (kCapSpawn): terminates task (handle = task_id) and cleans up its services -> 0
+    kSleep     = 26, // blocks task for op_flags milliseconds (woken by timer tick) -> 0
 };
 
 enum SqeFlags : uint8_t {

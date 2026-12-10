@@ -635,6 +635,23 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, "\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (starts_with(cmd, "sleep ") && cmd[6] != '\0') {
+        const uint32_t ms = parse_u32(cmd + 6);
+        uint64_t t0 = 0, t1 = 0;
+        usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) {
+            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 94));
+        }
+        usr::p9_read(ring, ticks_fd, &t1, sizeof(t1));
+        pos = 0;
+        pos = usr::append_str(line, pos, "[sh] sleep ");
+        pos = usr::append_uint(line, pos, ms);
+        pos = usr::append_str(line, pos, "ms OK (dt_ticks=");
+        pos = usr::append_uint(line, pos, t1 >= t0 ? (t1 - t0) : 0);
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (starts_with(cmd, "kill ") && cmd[5] != '\0') {
         const uint32_t pid = parse_u32(cmd + 5);
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, pid, 0, 0, 0, 89));
@@ -983,6 +1000,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hello &");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "wait");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "restarttest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/time");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "sleep 20");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/5/status");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 #endif
