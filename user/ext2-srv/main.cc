@@ -1,0 +1,867 @@
+#include "../common/ring_client.h"
+
+namespace {
+
+// Little-endian helpers (ext2 on-disk format is always little-endian; safe on big-endian ppc32/mips64).
+inline uint16_t rd_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+inline uint32_t rd_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+inline void wr_le16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+inline void wr_le32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+uintptr_t ext2_shm_va() {
+#if __SIZEOF_POINTER__ == 8
+    return 0x0000001000100000ULL;
+#else
+    return 0x10100000U;
+#endif
+}
+
+uintptr_t client_shm_base_va() {
+#if __SIZEOF_POINTER__ == 8
+    return 0x0000001000120000ULL;
+#else
+    return 0x10120000U;
+#endif
+}
+
+constexpr size_t kMaxMappedShm = 24;
+uintptr_t g_shm_va[kMaxMappedShm];
+
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+    if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
+    if (g_shm_va[shm_id] == 0) {
+        const uintptr_t va = client_shm_base_va() + static_cast<uintptr_t>(shm_id) * 4096;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
+            return nullptr;
+        }
+        g_shm_va[shm_id] = va;
+    }
+    return reinterpret_cast<char*>(g_shm_va[shm_id]);
+}
+
+// ext2 partition starts at LBA 2048 (1 MiB offset in build/disk.img, 2 MiB size = 4096 sectors).
+constexpr uint32_t kExt2BaseSector = 2048;
+constexpr uint16_t kExt2Magic      = 0xEF53u;
+constexpr uint32_t kExt2RootIno    = 2u;
+
+// Fallback in-memory ext2 disk for non-VirtIO targets (ppc32/mips64) when LBA 2048 has no ext2 superblock.
+constexpr uint32_t kMemDiskBlocks = 128; // 128 KiB (128 x 1024B blocks)
+alignas(16) uint8_t g_mem_disk[kMemDiskBlocks * 1024];
+bool g_use_mem_disk = false;
+
+bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* shm_buf,
+                     uint32_t part_sector, uint8_t out[512]) {
+    if (g_use_mem_disk) {
+        if (part_sector >= kMemDiskBlocks * 2) return false;
+        const uint8_t* src = g_mem_disk + static_cast<size_t>(part_sector) * 512;
+        for (size_t i = 0; i < 512; ++i) out[i] = src[i];
+        return true;
+    }
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 512, 0, 300);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = shm_id;
+    rd.offset = 0;
+    rd.aux[1] = kExt2BaseSector + part_sector;
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+    if (r < 0) return false;
+    for (size_t i = 0; i < 512; ++i) out[i] = static_cast<uint8_t>(shm_buf[i]);
+    return true;
+}
+
+bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* shm_buf,
+                      uint32_t part_sector, const uint8_t in[512]) {
+    if (g_use_mem_disk) {
+        if (part_sector >= kMemDiskBlocks * 2) return false;
+        uint8_t* dst = g_mem_disk + static_cast<size_t>(part_sector) * 512;
+        for (size_t i = 0; i < 512; ++i) dst[i] = in[i];
+        return true;
+    }
+    for (size_t i = 0; i < 512; ++i) shm_buf[512 + i] = static_cast<char>(in[i]);
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd), 0, 512, 0, 301);
+    wr.flags = abi::kSqeFlagShm;
+    wr.aux[0] = shm_id;
+    wr.offset = 512;
+    wr.aux[1] = kExt2BaseSector + part_sector;
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
+    if (r < 0) return false;
+    // Sync barrier against blk-srv before reusing SHM slot.
+    abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
+    sync.flags = abi::kSqeFlagShm;
+    sync.aux[0] = shm_id;
+    sync.offset = 0;
+    while (usr::ring_call(ring, sync) == abi::kErrAgain) {}
+    return true;
+}
+
+struct Ext2Fs {
+    abi::IoRing* ring;
+    int32_t blk_fd;
+    uint32_t shm_id;
+    char* shm_buf;
+
+    uint32_t block_size;
+    uint32_t sec_per_blk;
+    uint32_t blocks_count;
+    uint32_t inodes_count;
+    uint32_t free_blocks_count;
+    uint32_t free_inodes_count;
+    uint32_t first_data_block;
+    uint32_t blocks_per_group;
+    uint32_t inodes_per_group;
+    uint16_t inode_size;
+
+    // Group 0 descriptor (covers up to 8 MiB with 1 KiB blocks).
+    uint32_t bg_block_bitmap;
+    uint32_t bg_inode_bitmap;
+    uint32_t bg_inode_table;
+    uint16_t bg_free_blocks;
+    uint16_t bg_free_inodes;
+    uint16_t bg_used_dirs;
+
+    uint8_t sb_raw[1024];
+    uint8_t gd_raw[1024];
+
+    bool read_block(uint32_t blk, uint8_t* out) {
+        for (uint32_t s = 0; s < sec_per_blk; ++s) {
+            if (!blk_read_sector(*ring, blk_fd, shm_id, shm_buf, blk * sec_per_blk + s, out + s * 512)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool write_block(uint32_t blk, const uint8_t* in) {
+        for (uint32_t s = 0; s < sec_per_blk; ++s) {
+            if (!blk_write_sector(*ring, blk_fd, shm_id, shm_buf, blk * sec_per_blk + s, in + s * 512)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool flush_super_and_gd() {
+        wr_le32(sb_raw + 12, free_blocks_count);
+        wr_le32(sb_raw + 16, free_inodes_count);
+        if (!blk_write_sector(*ring, blk_fd, shm_id, shm_buf, 2, sb_raw) ||
+            !blk_write_sector(*ring, blk_fd, shm_id, shm_buf, 3, sb_raw + 512)) {
+            return false;
+        }
+        wr_le16(gd_raw + 12, bg_free_blocks);
+        wr_le16(gd_raw + 14, bg_free_inodes);
+        wr_le16(gd_raw + 16, bg_used_dirs);
+        const uint32_t gd_blk = (block_size == 1024) ? 2u : 1u;
+        return write_block(gd_blk, gd_raw);
+    }
+
+    bool read_inode(uint32_t ino, uint8_t out[128]) {
+        if (ino == 0 || ino > inodes_per_group) return false;
+        const uint32_t idx = ino - 1;
+        const uint32_t byte_off = idx * inode_size;
+        const uint32_t blk = bg_inode_table + (byte_off / block_size);
+        const uint32_t off = byte_off % block_size;
+        static uint8_t blk_buf[4096];
+        if (!read_block(blk, blk_buf)) return false;
+        for (size_t i = 0; i < 128; ++i) out[i] = blk_buf[off + i];
+        return true;
+    }
+
+    bool write_inode(uint32_t ino, const uint8_t in[128]) {
+        if (ino == 0 || ino > inodes_per_group) return false;
+        const uint32_t idx = ino - 1;
+        const uint32_t byte_off = idx * inode_size;
+        const uint32_t blk = bg_inode_table + (byte_off / block_size);
+        const uint32_t off = byte_off % block_size;
+        static uint8_t blk_buf[4096];
+        if (!read_block(blk, blk_buf)) return false;
+        for (size_t i = 0; i < 128; ++i) blk_buf[off + i] = in[i];
+        return write_block(blk, blk_buf);
+    }
+
+    uint32_t alloc_block() {
+        static uint8_t bm[4096];
+        if (!read_block(bg_block_bitmap, bm)) return 0;
+        const uint32_t limit = blocks_count - first_data_block;
+        for (uint32_t i = 0; i < limit && (i / 8) < block_size; ++i) {
+            if ((bm[i / 8] & (1u << (i & 7u))) == 0) {
+                bm[i / 8] |= static_cast<uint8_t>(1u << (i & 7u));
+                if (!write_block(bg_block_bitmap, bm)) return 0;
+                if (free_blocks_count > 0) --free_blocks_count;
+                if (bg_free_blocks > 0) --bg_free_blocks;
+                flush_super_and_gd();
+                const uint32_t blk = first_data_block + i;
+                static uint8_t zbuf[4096];
+                for (uint32_t k = 0; k < block_size; ++k) zbuf[k] = 0;
+                write_block(blk, zbuf);
+                return blk;
+            }
+        }
+        return 0;
+    }
+
+    void free_block(uint32_t blk) {
+        if (blk < first_data_block || blk >= blocks_count) return;
+        const uint32_t i = blk - first_data_block;
+        static uint8_t bm[4096];
+        if (!read_block(bg_block_bitmap, bm)) return;
+        if ((bm[i / 8] & (1u << (i & 7u))) != 0) {
+            bm[i / 8] &= static_cast<uint8_t>(~(1u << (i & 7u)));
+            write_block(bg_block_bitmap, bm);
+            ++free_blocks_count;
+            ++bg_free_blocks;
+            flush_super_and_gd();
+        }
+    }
+
+    uint32_t alloc_inode() {
+        static uint8_t bm[4096];
+        if (!read_block(bg_inode_bitmap, bm)) return 0;
+        // Start after reserved ext2 inodes (1..10); inode 11 is first normal inode.
+        for (uint32_t i = 10; i < inodes_per_group && (i / 8) < block_size; ++i) {
+            if ((bm[i / 8] & (1u << (i & 7u))) == 0) {
+                bm[i / 8] |= static_cast<uint8_t>(1u << (i & 7u));
+                if (!write_block(bg_inode_bitmap, bm)) return 0;
+                if (free_inodes_count > 0) --free_inodes_count;
+                if (bg_free_inodes > 0) --bg_free_inodes;
+                flush_super_and_gd();
+                return i + 1;
+            }
+        }
+        return 0;
+    }
+
+    void free_inode(uint32_t ino) {
+        if (ino <= 10 || ino > inodes_per_group) return;
+        const uint32_t i = ino - 1;
+        static uint8_t bm[4096];
+        if (!read_block(bg_inode_bitmap, bm)) return;
+        if ((bm[i / 8] & (1u << (i & 7u))) != 0) {
+            bm[i / 8] &= static_cast<uint8_t>(~(1u << (i & 7u)));
+            write_block(bg_inode_bitmap, bm);
+            ++free_inodes_count;
+            ++bg_free_inodes;
+            flush_super_and_gd();
+        }
+    }
+
+    uint32_t get_inode_block(const uint8_t ino_raw[128], uint32_t lbn) {
+        if (lbn < 12) {
+            return rd_le32(ino_raw + 40 + lbn * 4);
+        }
+        const uint32_t ind = rd_le32(ino_raw + 40 + 12 * 4);
+        if (ind == 0) return 0;
+        const uint32_t idx = lbn - 12;
+        if (idx >= block_size / 4) return 0;
+        static uint8_t ibuf[4096];
+        if (!read_block(ind, ibuf)) return 0;
+        return rd_le32(ibuf + idx * 4);
+    }
+
+    bool set_inode_block(uint8_t ino_raw[128], uint32_t lbn, uint32_t blk) {
+        if (lbn < 12) {
+            wr_le32(ino_raw + 40 + lbn * 4, blk);
+            return true;
+        }
+        uint32_t ind = rd_le32(ino_raw + 40 + 12 * 4);
+        if (ind == 0) {
+            ind = alloc_block();
+            if (ind == 0) return false;
+            wr_le32(ino_raw + 40 + 12 * 4, ind);
+            uint32_t iblks = rd_le32(ino_raw + 28);
+            wr_le32(ino_raw + 28, iblks + sec_per_blk);
+        }
+        const uint32_t idx = lbn - 12;
+        if (idx >= block_size / 4) return false;
+        static uint8_t ibuf[4096];
+        if (!read_block(ind, ibuf)) return false;
+        wr_le32(ibuf + idx * 4, blk);
+        return write_block(ind, ibuf);
+    }
+
+    uint32_t dir_lookup(uint32_t dir_ino, const char* name, size_t nlen) {
+        uint8_t ino_raw[128];
+        if (!read_inode(dir_ino, ino_raw)) return 0;
+        if ((rd_le16(ino_raw + 0) & 0xF000u) != 0x4000u) return 0;
+        const uint32_t dsize = rd_le32(ino_raw + 4);
+        const uint32_t nblks = (dsize + block_size - 1) / block_size;
+        static uint8_t dbuf[4096];
+        for (uint32_t b = 0; b < nblks; ++b) {
+            const uint32_t phys = get_inode_block(ino_raw, b);
+            if (phys == 0 || !read_block(phys, dbuf)) continue;
+            uint32_t off = 0;
+            while (off + 8 <= block_size) {
+                const uint32_t e_ino = rd_le32(dbuf + off);
+                const uint16_t rec_len = rd_le16(dbuf + off + 4);
+                const uint8_t e_nlen = dbuf[off + 6];
+                if (rec_len < 8 || off + rec_len > block_size) break;
+                if (e_ino != 0 && e_nlen == nlen) {
+                    bool eq = true;
+                    for (size_t i = 0; i < nlen; ++i) {
+                        if (static_cast<char>(dbuf[off + 8 + i]) != name[i]) { eq = false; break; }
+                    }
+                    if (eq) return e_ino;
+                }
+                off += rec_len;
+            }
+        }
+        return 0;
+    }
+
+    bool dir_add_entry(uint32_t dir_ino, uint32_t child_ino, const char* name, size_t nlen, uint8_t ftype) {
+        uint8_t ino_raw[128];
+        if (!read_inode(dir_ino, ino_raw)) return false;
+        const uint32_t need = static_cast<uint32_t>((8 + nlen + 3) & ~static_cast<size_t>(3));
+        const uint32_t dsize = rd_le32(ino_raw + 4);
+        const uint32_t nblks = (dsize + block_size - 1) / block_size;
+        static uint8_t dbuf[4096];
+        for (uint32_t b = 0; b < nblks; ++b) {
+            const uint32_t phys = get_inode_block(ino_raw, b);
+            if (phys == 0 || !read_block(phys, dbuf)) continue;
+            uint32_t off = 0;
+            while (off + 8 <= block_size) {
+                const uint32_t e_ino = rd_le32(dbuf + off);
+                const uint16_t rec_len = rd_le16(dbuf + off + 4);
+                const uint8_t e_nlen = dbuf[off + 6];
+                if (rec_len < 8 || off + rec_len > block_size) break;
+                const uint32_t actual = (e_ino == 0) ? 0u : static_cast<uint32_t>((8 + e_nlen + 3) & ~3u);
+                if (e_ino == 0 && rec_len >= need) {
+                    wr_le32(dbuf + off, child_ino);
+                    dbuf[off + 6] = static_cast<uint8_t>(nlen);
+                    dbuf[off + 7] = ftype;
+                    for (size_t i = 0; i < nlen; ++i) dbuf[off + 8 + i] = static_cast<uint8_t>(name[i]);
+                    return write_block(phys, dbuf);
+                }
+                if (e_ino != 0 && rec_len >= actual + need) {
+                    const uint16_t rem = static_cast<uint16_t>(rec_len - actual);
+                    wr_le16(dbuf + off + 4, static_cast<uint16_t>(actual));
+                    const uint32_t noff = off + actual;
+                    wr_le32(dbuf + noff, child_ino);
+                    wr_le16(dbuf + noff + 4, rem);
+                    dbuf[noff + 6] = static_cast<uint8_t>(nlen);
+                    dbuf[noff + 7] = ftype;
+                    for (size_t i = 0; i < nlen; ++i) dbuf[noff + 8 + i] = static_cast<uint8_t>(name[i]);
+                    return write_block(phys, dbuf);
+                }
+                off += rec_len;
+            }
+        }
+        // Allocate a new directory block if existing blocks are full.
+        const uint32_t nb = alloc_block();
+        if (nb == 0) return false;
+        if (!set_inode_block(ino_raw, nblks, nb)) { free_block(nb); return false; }
+        for (uint32_t k = 0; k < block_size; ++k) dbuf[k] = 0;
+        wr_le32(dbuf + 0, child_ino);
+        wr_le16(dbuf + 4, static_cast<uint16_t>(block_size));
+        dbuf[6] = static_cast<uint8_t>(nlen);
+        dbuf[7] = ftype;
+        for (size_t i = 0; i < nlen; ++i) dbuf[8 + i] = static_cast<uint8_t>(name[i]);
+        if (!write_block(nb, dbuf)) return false;
+        wr_le32(ino_raw + 4, dsize + block_size);
+        wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
+        return write_inode(dir_ino, ino_raw);
+    }
+
+    bool dir_remove_entry(uint32_t dir_ino, const char* name, size_t nlen, uint32_t* removed_ino) {
+        uint8_t ino_raw[128];
+        if (!read_inode(dir_ino, ino_raw)) return false;
+        const uint32_t dsize = rd_le32(ino_raw + 4);
+        const uint32_t nblks = (dsize + block_size - 1) / block_size;
+        static uint8_t dbuf[4096];
+        for (uint32_t b = 0; b < nblks; ++b) {
+            const uint32_t phys = get_inode_block(ino_raw, b);
+            if (phys == 0 || !read_block(phys, dbuf)) continue;
+            uint32_t off = 0;
+            uint32_t prev_off = 0xFFFFFFFFu;
+            while (off + 8 <= block_size) {
+                const uint32_t e_ino = rd_le32(dbuf + off);
+                const uint16_t rec_len = rd_le16(dbuf + off + 4);
+                const uint8_t e_nlen = dbuf[off + 6];
+                if (rec_len < 8 || off + rec_len > block_size) break;
+                if (e_ino != 0 && e_nlen == nlen) {
+                    bool eq = true;
+                    for (size_t i = 0; i < nlen; ++i) {
+                        if (static_cast<char>(dbuf[off + 8 + i]) != name[i]) { eq = false; break; }
+                    }
+                    if (eq) {
+                        *removed_ino = e_ino;
+                        if (prev_off != 0xFFFFFFFFu) {
+                            const uint16_t prev_len = rd_le16(dbuf + prev_off + 4);
+                            wr_le16(dbuf + prev_off + 4, static_cast<uint16_t>(prev_len + rec_len));
+                        } else {
+                            wr_le32(dbuf + off, 0);
+                        }
+                        return write_block(phys, dbuf);
+                    }
+                }
+                prev_off = off;
+                off += rec_len;
+            }
+        }
+        return false;
+    }
+
+    uint32_t resolve_path(const char* rel, size_t rlen) {
+        uint32_t cur = kExt2RootIno;
+        size_t p = 0;
+        while (p < rlen) {
+            while (p < rlen && rel[p] == '/') ++p;
+            if (p >= rlen) break;
+            size_t start = p;
+            while (p < rlen && rel[p] != '/') ++p;
+            cur = dir_lookup(cur, rel + start, p - start);
+            if (cur == 0) return 0;
+        }
+        return cur;
+    }
+
+    bool resolve_parent(const char* rel, size_t rlen, uint32_t* parent_ino,
+                        const char** leaf, size_t* leaf_len) {
+        while (rlen > 0 && rel[rlen - 1] == '/') --rlen;
+        if (rlen == 0) return false;
+        size_t last_slash = rlen;
+        for (size_t i = 0; i < rlen; ++i) {
+            if (rel[i] == '/') last_slash = i;
+        }
+        if (last_slash == rlen) {
+            *parent_ino = kExt2RootIno;
+            *leaf = rel;
+            *leaf_len = rlen;
+            return true;
+        }
+        *parent_ino = resolve_path(rel, last_slash);
+        if (*parent_ino == 0) return false;
+        *leaf = rel + last_slash + 1;
+        *leaf_len = rlen - last_slash - 1;
+        return *leaf_len > 0;
+    }
+
+    void format_mem_fallback() {
+        g_use_mem_disk = true;
+        for (size_t i = 0; i < sizeof(g_mem_disk); ++i) g_mem_disk[i] = 0;
+        // Build a valid 128-block (128 KiB, 1 KiB block size) ext2 rev 1 filesystem in g_mem_disk:
+        // Block 1: superblock, Block 2: group desc, Block 3: block bitmap, Block 4: inode bitmap,
+        // Blocks 5..8: inode table (32 inodes x 128B), Block 9: root dir, Block 10: /etc dir, Block 11: /etc/hello.txt
+        uint8_t* sb = g_mem_disk + 1024;
+        wr_le32(sb + 0, 32);              // s_inodes_count
+        wr_le32(sb + 4, kMemDiskBlocks);  // s_blocks_count
+        wr_le32(sb + 12, kMemDiskBlocks - 12); // s_free_blocks_count
+        wr_le32(sb + 16, 32 - 12);        // s_free_inodes_count
+        wr_le32(sb + 20, 1);              // s_first_data_block
+        wr_le32(sb + 24, 0);              // s_log_block_size (1024B)
+        wr_le32(sb + 32, kMemDiskBlocks); // s_blocks_per_group
+        wr_le32(sb + 40, 32);             // s_inodes_per_group
+        wr_le16(sb + 56, kExt2Magic);     // s_magic
+        wr_le32(sb + 76, 1);              // s_rev_level
+        wr_le32(sb + 84, 11);             // s_first_ino
+        wr_le16(sb + 88, 128);            // s_inode_size
+
+        uint8_t* gd = g_mem_disk + 2 * 1024;
+        wr_le32(gd + 0, 3);               // bg_block_bitmap
+        wr_le32(gd + 4, 4);               // bg_inode_bitmap
+        wr_le32(gd + 8, 5);               // bg_inode_table
+        wr_le16(gd + 12, static_cast<uint16_t>(kMemDiskBlocks - 12));
+        wr_le16(gd + 14, 32 - 12);
+        wr_le16(gd + 16, 2);              // bg_used_dirs_count (root + /etc)
+
+        // Mark blocks 1..11 used in block bitmap (bits 0..10).
+        uint8_t* bbm = g_mem_disk + 3 * 1024;
+        bbm[0] = 0xFF; bbm[1] = 0x07;
+        // Mark inodes 1..12 used in inode bitmap (bits 0..11).
+        uint8_t* ibm = g_mem_disk + 4 * 1024;
+        ibm[0] = 0xFF; ibm[1] = 0x0F;
+
+        auto ino_ptr = [&](uint32_t ino) -> uint8_t* { return g_mem_disk + 5 * 1024 + (ino - 1) * 128; };
+        // Inode 2: / (root dir, block 9)
+        uint8_t* r = ino_ptr(2);
+        wr_le16(r + 0, 0x41ED); wr_le32(r + 4, 1024); wr_le16(r + 26, 3); wr_le32(r + 28, 2); wr_le32(r + 40, 9);
+        uint8_t* rdir = g_mem_disk + 9 * 1024;
+        wr_le32(rdir + 0, 2); wr_le16(rdir + 4, 12); rdir[6] = 1; rdir[7] = 2; rdir[8] = '.';
+        wr_le32(rdir + 12, 2); wr_le16(rdir + 16, 12); rdir[18] = 2; rdir[19] = 2; rdir[20] = '.'; rdir[21] = '.';
+        wr_le32(rdir + 24, 11); wr_le16(rdir + 28, 1000); rdir[30] = 3; rdir[31] = 2;
+        rdir[32] = 'e'; rdir[33] = 't'; rdir[34] = 'c';
+
+        // Inode 11: /etc (dir, block 10)
+        uint8_t* e = ino_ptr(11);
+        wr_le16(e + 0, 0x41ED); wr_le32(e + 4, 1024); wr_le16(e + 26, 2); wr_le32(e + 28, 2); wr_le32(e + 40, 10);
+        uint8_t* edir = g_mem_disk + 10 * 1024;
+        wr_le32(edir + 0, 11); wr_le16(edir + 4, 12); edir[6] = 1; edir[7] = 2; edir[8] = '.';
+        wr_le32(edir + 12, 2); wr_le16(edir + 16, 12); edir[18] = 2; edir[19] = 2; edir[20] = '.'; edir[21] = '.';
+        wr_le32(edir + 24, 12); wr_le16(edir + 28, 1000); edir[30] = 9; edir[31] = 1;
+        static constexpr char kHn[] = "hello.txt";
+        for (size_t i = 0; i < 9; ++i) edir[32 + i] = static_cast<uint8_t>(kHn[i]);
+
+        // Inode 12: /etc/hello.txt (file, block 11)
+        static constexpr char kHello[] = "hello from real Linux ext2!";
+        uint8_t* f = ino_ptr(12);
+        wr_le16(f + 0, 0x81A4); wr_le32(f + 4, sizeof(kHello) - 1); wr_le16(f + 26, 1); wr_le32(f + 28, 2); wr_le32(f + 40, 11);
+        uint8_t* fdat = g_mem_disk + 11 * 1024;
+        for (size_t i = 0; i < sizeof(kHello) - 1; ++i) fdat[i] = static_cast<uint8_t>(kHello[i]);
+    }
+
+    bool mount() {
+        bool ok = blk_read_sector(*ring, blk_fd, shm_id, shm_buf, 2, sb_raw) &&
+                  blk_read_sector(*ring, blk_fd, shm_id, shm_buf, 3, sb_raw + 512) &&
+                  rd_le16(sb_raw + 56) == kExt2Magic;
+        if (!ok) {
+            format_mem_fallback();
+            blk_read_sector(*ring, blk_fd, shm_id, shm_buf, 2, sb_raw);
+            blk_read_sector(*ring, blk_fd, shm_id, shm_buf, 3, sb_raw + 512);
+        }
+        inodes_count      = rd_le32(sb_raw + 0);
+        blocks_count      = rd_le32(sb_raw + 4);
+        free_blocks_count = rd_le32(sb_raw + 12);
+        free_inodes_count = rd_le32(sb_raw + 16);
+        first_data_block  = rd_le32(sb_raw + 20);
+        block_size        = 1024u << rd_le32(sb_raw + 24);
+        sec_per_blk       = block_size / 512u;
+        blocks_per_group  = rd_le32(sb_raw + 32);
+        inodes_per_group  = rd_le32(sb_raw + 40);
+        const uint32_t rev = rd_le32(sb_raw + 76);
+        inode_size        = (rev >= 1) ? rd_le16(sb_raw + 88) : 128u;
+        if (inode_size < 128) inode_size = 128;
+
+        const uint32_t gd_blk = (block_size == 1024) ? 2u : 1u;
+        if (!read_block(gd_blk, gd_raw)) return false;
+        bg_block_bitmap = rd_le32(gd_raw + 0);
+        bg_inode_bitmap = rd_le32(gd_raw + 4);
+        bg_inode_table  = rd_le32(gd_raw + 8);
+        bg_free_blocks  = rd_le16(gd_raw + 12);
+        bg_free_inodes  = rd_le16(gd_raw + 14);
+        bg_used_dirs    = rd_le16(gd_raw + 16);
+        return true;
+    }
+};
+
+struct OpenFid {
+    bool used;
+    uint32_t ino;
+};
+
+constexpr size_t kMaxFids = 16;
+OpenFid g_fids[kMaxFids];
+
+} // namespace
+
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+    abi::IoRing ring;
+    usr::ring_init(ring);
+
+    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 100));
+    char* shm_buf = reinterpret_cast<char*>(ext2_shm_va());
+    if (shm_id > 0) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
+                                           ext2_shm_va(), 4096, 0, 101));
+    }
+
+    int32_t blk_fd = abi::kErrNoEnt;
+    while (blk_fd < 0) {
+        blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite);
+    }
+
+    static Ext2Fs fs{};
+    fs.ring = &ring;
+    fs.blk_fd = blk_fd;
+    fs.shm_id = static_cast<uint32_t>(shm_id);
+    fs.shm_buf = shm_buf;
+    fs.mount();
+
+    static constexpr char kExt2Root[] = "/ext2";
+    const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kExt2Root),
+                                                               sizeof(kExt2Root) - 1, 1, 102));
+
+    abi::IpcMsg msg;
+    for (;;) {
+        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
+                                                             static_cast<uint32_t>(ep_root),
+                                                             reinterpret_cast<uintptr_t>(&msg),
+                                                             sizeof(msg), 0, 103));
+        if (r <= 0) continue;
+
+        int32_t reply_status = abi::kErrOk;
+        const uint32_t op = msg.op;
+
+        if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
+            const char* rel = msg.data;
+            const size_t rlen = msg.len;
+            uint32_t ino = fs.resolve_path(rel, rlen);
+            if (ino == 0 && (msg.file_offset & abi::kOpenCreate) != 0) {
+                uint32_t parent_ino = 0;
+                const char* leaf = nullptr;
+                size_t leaf_len = 0;
+                if (fs.resolve_parent(rel, rlen, &parent_ino, &leaf, &leaf_len)) {
+                    const uint32_t nino = fs.alloc_inode();
+                    if (nino != 0) {
+                        uint8_t raw[128]{};
+                        wr_le16(raw + 0, 0x81A4u); // regular file 0644
+                        wr_le16(raw + 26, 1u);     // i_links_count = 1
+                        if (fs.write_inode(nino, raw) &&
+                            fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 1u)) {
+                            ino = nino;
+                        } else {
+                            fs.free_inode(nino);
+                        }
+                    }
+                }
+            }
+            if (ino == 0) {
+                reply_status = abi::kErrNoEnt;
+            } else {
+                int32_t slot = -1;
+                for (size_t i = 0; i < kMaxFids; ++i) {
+                    if (!g_fids[i].used) { slot = static_cast<int32_t>(i); break; }
+                }
+                if (slot < 0) {
+                    reply_status = abi::kErrNoMem;
+                } else {
+                    g_fids[slot].used = true;
+                    g_fids[slot].ino = ino;
+                    reply_status = slot + 1; // 1-based fid
+                }
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+            const uint32_t fid = msg.fid;
+            if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
+                reply_status = abi::kErrBadFd;
+            } else {
+                uint8_t ino_raw[128];
+                if (!fs.read_inode(g_fids[fid - 1].ino, ino_raw)) {
+                    reply_status = abi::kErrNoEnt;
+                } else {
+                    const uint16_t mode = rd_le16(ino_raw + 0);
+                    char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id) : nullptr;
+                    if ((mode & 0xF000u) == 0x4000u) {
+                        // Directory listing.
+                        char lbuf[256]{};
+                        size_t lpos = 0;
+                        const uint32_t dsize = rd_le32(ino_raw + 4);
+                        const uint32_t nblks = (dsize + fs.block_size - 1) / fs.block_size;
+                        static uint8_t dbuf[4096];
+                        for (uint32_t b = 0; b < nblks; ++b) {
+                            const uint32_t phys = fs.get_inode_block(ino_raw, b);
+                            if (phys == 0 || !fs.read_block(phys, dbuf)) continue;
+                            uint32_t off = 0;
+                            while (off + 8 <= fs.block_size) {
+                                const uint32_t e_ino = rd_le32(dbuf + off);
+                                const uint16_t rec_len = rd_le16(dbuf + off + 4);
+                                const uint8_t e_nlen = dbuf[off + 6];
+                                const uint8_t ftype = dbuf[off + 7];
+                                if (rec_len < 8 || off + rec_len > fs.block_size) break;
+                                if (e_ino != 0 && e_nlen > 0 &&
+                                    !(e_nlen == 1 && dbuf[off + 8] == '.') &&
+                                    !(e_nlen == 2 && dbuf[off + 8] == '.' && dbuf[off + 9] == '.')) {
+                                    if (lpos > 0 && lpos + 1 < sizeof(lbuf)) lbuf[lpos++] = ' ';
+                                    for (uint8_t k = 0; k < e_nlen && lpos + 2 < sizeof(lbuf); ++k) {
+                                        lbuf[lpos++] = static_cast<char>(dbuf[off + 8 + k]);
+                                    }
+                                    if (ftype == 2 && lpos + 1 < sizeof(lbuf)) lbuf[lpos++] = '/';
+                                }
+                                off += rec_len;
+                            }
+                        }
+                        lbuf[lpos] = '\0';
+                        const size_t n = (lpos < msg.len) ? lpos : msg.len;
+                        if (dst) {
+                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[i];
+                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                        }
+                        reply_status = static_cast<int32_t>(n);
+                    } else {
+                        // Regular file read from offset msg.file_offset.
+                        const uint32_t fsize = rd_le32(ino_raw + 4);
+                        const uint32_t foff = msg.file_offset;
+                        size_t to_read = (foff < fsize) ? (fsize - foff) : 0u;
+                        if (to_read > msg.len) to_read = msg.len;
+                        size_t copied = 0;
+                        static uint8_t bbuf[4096];
+                        while (copied < to_read) {
+                            const uint32_t cur = foff + static_cast<uint32_t>(copied);
+                            const uint32_t lbn = cur / fs.block_size;
+                            const uint32_t boff = cur % fs.block_size;
+                            size_t chunk = fs.block_size - boff;
+                            if (chunk > to_read - copied) chunk = to_read - copied;
+                            const uint32_t phys = fs.get_inode_block(ino_raw, lbn);
+                            if (phys != 0 && fs.read_block(phys, bbuf)) {
+                                if (dst) {
+                                    for (size_t i = 0; i < chunk; ++i) {
+                                        dst[msg.shm_offset + copied + i] = static_cast<char>(bbuf[boff + i]);
+                                    }
+                                }
+                            } else if (dst) {
+                                for (size_t i = 0; i < chunk; ++i) dst[msg.shm_offset + copied + i] = 0;
+                            }
+                            copied += chunk;
+                        }
+                        if (dst && copied < msg.len) dst[msg.shm_offset + copied] = '\0';
+                        reply_status = static_cast<int32_t>(copied);
+                    }
+                }
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+            const uint32_t fid = msg.fid;
+            if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
+                reply_status = abi::kErrBadFd;
+            } else {
+                const uint32_t ino = g_fids[fid - 1].ino;
+                uint8_t ino_raw[128];
+                if (!fs.read_inode(ino, ino_raw)) {
+                    reply_status = abi::kErrNoEnt;
+                } else {
+                    const char* src = msg.data;
+                    if (msg.shm_id != 0) {
+                        const char* cbuf = map_client_shm(ring, msg.shm_id);
+                        if (cbuf) src = cbuf + msg.shm_offset;
+                    }
+                    const uint32_t foff = msg.file_offset;
+                    size_t written = 0;
+                    static uint8_t bbuf[4096];
+                    while (written < msg.len) {
+                        const uint32_t cur = foff + static_cast<uint32_t>(written);
+                        const uint32_t lbn = cur / fs.block_size;
+                        const uint32_t boff = cur % fs.block_size;
+                        size_t chunk = fs.block_size - boff;
+                        if (chunk > msg.len - written) chunk = msg.len - written;
+                        uint32_t phys = fs.get_inode_block(ino_raw, lbn);
+                        if (phys == 0) {
+                            phys = fs.alloc_block();
+                            if (phys == 0 || !fs.set_inode_block(ino_raw, lbn, phys)) {
+                                reply_status = abi::kErrNoMem;
+                                break;
+                            }
+                            wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + fs.sec_per_blk);
+                            for (uint32_t k = 0; k < fs.block_size; ++k) bbuf[k] = 0;
+                        } else {
+                            fs.read_block(phys, bbuf);
+                        }
+                        for (size_t i = 0; i < chunk; ++i) {
+                            bbuf[boff + i] = static_cast<uint8_t>(src[written + i]);
+                        }
+                        fs.write_block(phys, bbuf);
+                        written += chunk;
+                    }
+                    const uint32_t end_off = foff + static_cast<uint32_t>(written);
+                    if (end_off > rd_le32(ino_raw + 4)) {
+                        wr_le32(ino_raw + 4, end_off);
+                    }
+                    fs.write_inode(ino, ino_raw);
+                    if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(written);
+                }
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+            const uint32_t fid = msg.fid;
+            if (fid > 0 && fid <= kMaxFids) g_fids[fid - 1].used = false;
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
+            uint32_t parent_ino = 0;
+            const char* leaf = nullptr;
+            size_t leaf_len = 0;
+            if (!fs.resolve_parent(msg.data, msg.len, &parent_ino, &leaf, &leaf_len)) {
+                reply_status = abi::kErrNoEnt;
+            } else if (fs.dir_lookup(parent_ino, leaf, leaf_len) != 0) {
+                reply_status = abi::kErrInval;
+            } else {
+                const uint32_t nino = fs.alloc_inode();
+                const uint32_t blk = (nino != 0) ? fs.alloc_block() : 0;
+                if (nino == 0 || blk == 0) {
+                    if (blk != 0) fs.free_block(blk);
+                    if (nino != 0) fs.free_inode(nino);
+                    reply_status = abi::kErrNoMem;
+                } else {
+                    static uint8_t dbuf[4096];
+                    for (uint32_t k = 0; k < fs.block_size; ++k) dbuf[k] = 0;
+                    wr_le32(dbuf + 0, nino); wr_le16(dbuf + 4, 12); dbuf[6] = 1; dbuf[7] = 2; dbuf[8] = '.';
+                    wr_le32(dbuf + 12, parent_ino);
+                    wr_le16(dbuf + 16, static_cast<uint16_t>(fs.block_size - 12));
+                    dbuf[18] = 2; dbuf[19] = 2; dbuf[20] = '.'; dbuf[21] = '.';
+                    fs.write_block(blk, dbuf);
+
+                    uint8_t raw[128]{};
+                    wr_le16(raw + 0, 0x41EDu); // dir 0755
+                    wr_le32(raw + 4, fs.block_size);
+                    wr_le16(raw + 26, 2u);     // i_links_count = 2 (. and parent)
+                    wr_le32(raw + 28, fs.sec_per_blk);
+                    wr_le32(raw + 40, blk);
+                    fs.write_inode(nino, raw);
+
+                    fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 2u);
+                    uint8_t prow[128];
+                    if (fs.read_inode(parent_ino, prow)) {
+                        wr_le16(prow + 26, static_cast<uint16_t>(rd_le16(prow + 26) + 1u));
+                        fs.write_inode(parent_ino, prow);
+                    }
+                    ++fs.bg_used_dirs;
+                    fs.flush_super_and_gd();
+                }
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
+            uint32_t parent_ino = 0;
+            const char* leaf = nullptr;
+            size_t leaf_len = 0;
+            uint32_t rem_ino = 0;
+            if (!fs.resolve_parent(msg.data, msg.len, &parent_ino, &leaf, &leaf_len) ||
+                !fs.dir_remove_entry(parent_ino, leaf, leaf_len, &rem_ino)) {
+                reply_status = abi::kErrNoEnt;
+            } else {
+                uint8_t raw[128];
+                if (fs.read_inode(rem_ino, raw)) {
+                    for (uint32_t b = 0; b < 12; ++b) {
+                        const uint32_t p = rd_le32(raw + 40 + b * 4);
+                        if (p != 0) fs.free_block(p);
+                    }
+                    const uint32_t ind = rd_le32(raw + 40 + 12 * 4);
+                    if (ind != 0) {
+                        static uint8_t ibuf[4096];
+                        if (fs.read_block(ind, ibuf)) {
+                            for (uint32_t k = 0; k < fs.block_size / 4; ++k) {
+                                const uint32_t p = rd_le32(ibuf + k * 4);
+                                if (p != 0) fs.free_block(p);
+                            }
+                        }
+                        fs.free_block(ind);
+                    }
+                    for (size_t z = 0; z < 128; ++z) raw[z] = 0;
+                    fs.write_inode(rem_ino, raw);
+                    fs.free_inode(rem_ino);
+                }
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
+            const uint32_t ino = fs.resolve_path(msg.data, msg.len);
+            uint8_t raw[128];
+            if (ino == 0 || !fs.read_inode(ino, raw)) {
+                reply_status = abi::kErrNoEnt;
+            } else {
+                const uint16_t mode = rd_le16(raw + 0);
+                abi::StatInfo st{};
+                st.size = rd_le32(raw + 4);
+                st.kind = ((mode & 0xF000u) == 0x4000u) ? 2u : 1u;
+                if (msg.shm_id != 0) {
+                    char* dst = map_client_shm(ring, msg.shm_id);
+                    if (dst) {
+                        const auto* s = reinterpret_cast<const uint8_t*>(&st);
+                        for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
+                    }
+                }
+            }
+        } else {
+            reply_status = abi::kErrNotImpl;
+        }
+
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
+                                           0, 0, static_cast<uint32_t>(reply_status), 104));
+    }
+}

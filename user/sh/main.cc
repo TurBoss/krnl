@@ -1397,6 +1397,86 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                        : "[sh] posix_libc FAIL\n");
 }
 
+[[gnu::noinline]] void run_ext2test(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    // 1. Start ext2-srv via /proc/svc service manager.
+    const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
+    if (sfd >= 0) {
+        static constexpr char kStart[] = "start ext2-srv";
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(sfd),
+                                           reinterpret_cast<uintptr_t>(kStart), sizeof(kStart) - 1, 0, 235));
+        usr::close(ring, sfd);
+    }
+
+    // 2. Read host-created /ext2/etc/hello.txt (from mke2fs -d).
+    int32_t hfd = abi::kErrNoEnt;
+    for (int tries = 0; tries < 200 && hfd < 0; ++tries) {
+        hfd = usr::p9_open(ring, "/ext2/etc/hello.txt", abi::kOpenRead);
+        if (hfd < 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 236));
+    }
+    bool host_ok = false;
+    if (hfd >= 0) {
+        shm_buf[2560] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(hfd), 0, 64, 0, 237);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+        usr::close(ring, hfd);
+        host_ok = (shm_buf[2560] == 'h' && shm_buf[2571] == 'r' && shm_buf[2582] == 'e' && shm_buf[2585] == '2');
+    }
+
+    // 3. mkdir /ext2/work, write & read back /ext2/work/note.txt, stat it, create & unlink tmp.txt.
+    static constexpr char kDir[]  = "/ext2/work";
+    static constexpr char kNote[] = "/ext2/work/note.txt";
+    static constexpr char kTmp[]  = "/ext2/work/tmp.txt";
+    static constexpr char kBody[] = "written-by-krnl-ext2";
+    int32_t mr = abi::kErrAgain;
+    while (mr == abi::kErrAgain) {
+        mr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
+                                                sizeof(kDir) - 1, 0, 237));
+    }
+    const bool mkdir_ok = (mr == 0);
+
+    bool wr_ok = false;
+    const int32_t nfd = usr::open(ring, kNote, abi::kOpenWrite | abi::kOpenCreate);
+    if (nfd >= 0) {
+        for (size_t i = 0; i < sizeof(kBody) - 1; ++i) shm_buf[2560 + i] = kBody[i];
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(nfd),
+                                    0, sizeof(kBody) - 1, 0, 238);
+        wr.flags = abi::kSqeFlagShm;
+        wr.aux[0] = shm_id;
+        wr.offset = 2560;
+        while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+        usr::close(ring, nfd);
+
+        const int32_t rfd = usr::open(ring, kNote, abi::kOpenRead);
+        if (rfd >= 0) {
+            shm_buf[2560] = '\0';
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0, 64, 0, 239);
+            rd.flags = abi::kSqeFlagShm;
+            rd.aux[0] = shm_id;
+            rd.offset = 2560;
+            while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+            usr::close(ring, rfd);
+            wr_ok = (shm_buf[2560] == 'w' && shm_buf[2571] == 'k' && shm_buf[2576] == 'e' && shm_buf[2579] == '2');
+        }
+    }
+
+    bool unlink_ok = false;
+    const int32_t tfd = usr::open(ring, kTmp, abi::kOpenWrite | abi::kOpenCreate);
+    if (tfd >= 0) {
+        usr::close(ring, tfd);
+        const int32_t ur = usr::unlink(ring, kTmp);
+        const int32_t chk = usr::open(ring, kTmp, abi::kOpenRead);
+        unlink_ok = (ur == 0 && chk == abi::kErrNoEnt);
+    }
+
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             (host_ok && mkdir_ok && wr_ok && unlink_ok)
+                 ? "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK)\n"
+                 : "[sh] ext2_rw FAIL\n");
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -2126,6 +2206,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_net2test(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "libctest")) {
         run_libctest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "ext2test")) {
+        run_ext2test(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
         char resp[64]{};
         fs_ctl_cmd(ring, shm_id, shm_buf, "sync", resp, sizeof(resp));
@@ -3187,6 +3269,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "libctest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ext2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

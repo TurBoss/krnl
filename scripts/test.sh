@@ -95,6 +95,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] rootfs_kpfs6 OK \(sectors=1920 inodes=128 sync=OK pie_disk_exec=0\)' \
         '\[sh\] net2_rng OK \(backlog=2 dhcp=OK urandom=OK\)' \
         '\[sh\] posix_libc OK \(fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0\)' \
+        '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
@@ -238,6 +239,16 @@ for arch in "${TARGETS[@]}"; do
             exit 1
         fi
     fi
+    # Verify the modified ext2 partition passes Linux e2fsck with zero errors on VirtIO-blk targets!
+    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
+        dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 count=4096 status=none
+        if ! /sbin/e2fsck -fn build/test-ext2.img >/dev/null 2>&1; then
+            echo "FAIL (${arch}): host e2fsck reported errors on modified ext2 partition!"
+            /sbin/e2fsck -fn build/test-ext2.img || true
+            exit 1
+        fi
+    fi
+
     echo "PASS (${arch})"
 done
 

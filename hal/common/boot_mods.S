@@ -136,3 +136,10 @@ g_mod_pietest_end:
 g_mod_libctest_start:
     .incbin "libctest.elf"
 g_mod_libctest_end:
+
+.balign 16
+.global g_mod_ext2_srv_start
+.global g_mod_ext2_srv_end
+g_mod_ext2_srv_start:
+    .incbin "ext2-srv.elf"
+g_mod_ext2_srv_end:

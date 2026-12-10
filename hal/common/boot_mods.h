@@ -41,6 +41,8 @@ extern const uint8_t g_mod_pietest_start[];
 extern const uint8_t g_mod_pietest_end[];
 extern const uint8_t g_mod_libctest_start[];
 extern const uint8_t g_mod_libctest_end[];
+extern const uint8_t g_mod_ext2_srv_start[];
+extern const uint8_t g_mod_ext2_srv_end[];
 }
 
 namespace hal {
@@ -71,6 +73,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("nc",        g_mod_nc_start,        g_mod_nc_end);
     add("pietest",   g_mod_pietest_start,   g_mod_pietest_end);
     add("libctest",  g_mod_libctest_start,  g_mod_libctest_end);
+    add("ext2-srv",  g_mod_ext2_srv_start,  g_mod_ext2_srv_end);
     return n;
 }
 

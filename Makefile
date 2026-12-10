@@ -189,7 +189,8 @@ USER_ELFS := \
 	$(USER_DIR)/syslogd.elf \
 	$(USER_DIR)/nc.elf \
 	$(USER_DIR)/pietest.elf \
-	$(USER_DIR)/libctest.elf
+	$(USER_DIR)/libctest.elf \
+	$(USER_DIR)/ext2-srv.elf
 
 .PHONY: all run test clean
 
@@ -246,12 +247,16 @@ endif
 endif
 
 $(DISK_IMG): Makefile
-	@rm -rf build/rootfs
-	@mkdir -p build/rootfs/etc
+	@rm -rf build/rootfs build/ext2root build/ext2.img
+	@mkdir -p build/rootfs/etc build/ext2root/etc
 	@printf 'Welcome to krnl planB USTAR FS!\n' > build/rootfs/etc/motd
 	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > build/rootfs/etc/version
 	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
-	@truncate -s 1048576 $@
+	@truncate -s 3145728 $@
+	@printf 'hello from real Linux ext2!' > build/ext2root/etc/hello.txt
+	@printf 'krnl\n' > build/ext2root/etc/hostname
+	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 2048
+	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
@@ -379,6 +384,11 @@ $(USER_DIR)/libctest.elf: user/libctest/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2-srv.elf: user/ext2-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)
