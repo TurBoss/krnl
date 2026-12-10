@@ -104,5 +104,44 @@ extern "C" int main(void) {
         close(s);
     }
 
-    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok) ? 0 : 1;
+    // 6. POSIX FILE* stdio (fopen/fprintf/fclose/fgets) + setenv/getenv + TCP bind/listen.
+    bool stdio_ok = false;
+    {
+        FILE* wf = fopen("/fs/lctmp/stdio.txt", "w");
+        if (wf) {
+            fprintf(wf, "hello-%d\n", 98);
+            fclose(wf);
+            FILE* rf = fopen("/fs/lctmp/stdio.txt", "r");
+            if (rf) {
+                char line[32]{};
+                if (fgets(line, sizeof(line), rf) && strcmp(line, "hello-98\n") == 0) {
+                    stdio_ok = true;
+                }
+                fclose(rf);
+            }
+            unlink("/fs/lctmp/stdio.txt");
+        }
+    }
+    bool env_ok = (setenv("LIBC_KRNL", "yes98", 1) == 0);
+    if (env_ok) {
+        const char* v = getenv("LIBC_KRNL");
+        env_ok = (v != nullptr && strcmp(v, "yes98") == 0);
+    }
+    bool srv_sock_ok = false;
+    {
+        const int ls = socket(AF_INET, SOCK_STREAM, 0);
+        if (ls >= 0) {
+            struct sockaddr_in sin{};
+            sin.sin_family = AF_INET;
+            sin.sin_port = abi::cpu_to_be16(9198);
+            sin.sin_addr.s_addr = 0;
+            if (bind(ls, reinterpret_cast<const struct sockaddr*>(&sin), sizeof(sin)) == 0 &&
+                listen(ls, 2) == 0) {
+                srv_sock_ok = true;
+            }
+            close(ls);
+        }
+    }
+
+    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok) ? 0 : 1;
 }

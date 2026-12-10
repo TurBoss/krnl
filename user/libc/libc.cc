@@ -10,7 +10,14 @@
 #include "abi/endian.h"
 #include "../common/ring_client.h"
 
-extern "C" int main(void);
+extern "C" int main(int argc, char** argv);
+
+struct krnl_file {
+    int      fd;
+    bool     eof;
+    bool     is_std;
+    uint32_t offset;
+};
 
 namespace {
 
@@ -50,10 +57,20 @@ struct SockSlot {
     bool is_udp;
     char conn_id;
     int  data_fd;
+    int  listen_fd;
 };
 constexpr int kSockFdBase = 100;
 constexpr int kMaxSocks = 8;
 SockSlot g_socks[kMaxSocks];
+
+krnl_file g_stdin_obj  = {0, false, true, 0};
+krnl_file g_stdout_obj = {1, false, true, 0};
+krnl_file g_stderr_obj = {2, false, true, 0};
+
+char g_arg_raw[128];
+char* g_argv[16];
+char g_env_buf[256];
+char g_env_val[128];
 
 // Simple freestanding free-list heap allocator over kMap.
 struct HeapBlk {
@@ -83,11 +100,33 @@ HeapBlk* grow_heap(size_t need) {
 
 extern "C" {
 
+FILE* stdin  = &g_stdin_obj;
+FILE* stdout = &g_stdout_obj;
+FILE* stderr = &g_stderr_obj;
+
 [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     g_pid = static_cast<pid_t>(task_id & 0xFFFFu);
     usr::ring_init(g_ring);
     g_ring_ready = true;
-    const int rc = main();
+    int argc = 0;
+    const int afd = open("/proc/args", O_RDONLY);
+    if (afd >= 0) {
+        const ssize_t n = read(afd, g_arg_raw, sizeof(g_arg_raw) - 1);
+        close(afd);
+        if (n > 0) {
+            g_arg_raw[n] = '\0';
+            char* p = g_arg_raw;
+            while (*p != '\0' && argc < 15) {
+                while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
+                if (*p == '\0') break;
+                g_argv[argc++] = p;
+                while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') ++p;
+                if (*p != '\0') *p++ = '\0';
+            }
+        }
+    }
+    g_argv[argc] = nullptr;
+    const int rc = main(argc, g_argv);
     _exit(rc);
 }
 
@@ -193,8 +232,10 @@ int close(int fd) {
         SockSlot& s = g_socks[fd - kSockFdBase];
         if (!s.used) return -1;
         if (s.data_fd >= 0) close(s.data_fd);
+        if (s.listen_fd >= 0) close(s.listen_fd);
         s.used = false;
         s.data_fd = -1;
+        s.listen_fd = -1;
         return 0;
     }
     return static_cast<int>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 3)));
@@ -306,7 +347,57 @@ int socket(int domain, int type, int /*protocol*/) {
     g_socks[slot].is_udp = (type == SOCK_DGRAM);
     g_socks[slot].conn_id = idbuf[0];
     g_socks[slot].data_fd = -1;
+    g_socks[slot].listen_fd = -1;
     return kSockFdBase + slot;
+}
+
+int bind(int sockfd, const struct sockaddr* addr, uint32_t addrlen) {
+    if (sockfd < kSockFdBase || sockfd >= kSockFdBase + kMaxSocks || !addr || addrlen < sizeof(sockaddr_in)) return -1;
+    SockSlot& s = g_socks[sockfd - kSockFdBase];
+    if (!s.used) return -1;
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(addr);
+    const uint16_t port = abi::be16_to_cpu(sin->sin_port);
+    char ctl_path[32];
+    snprintf(ctl_path, sizeof(ctl_path), "/net/%s/%c/ctl", s.is_udp ? "udp" : "tcp", s.conn_id);
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "announce *!%u", static_cast<uint32_t>(port));
+    const int ctl_fd = open(ctl_path, O_WRONLY);
+    if (ctl_fd < 0) return -1;
+    const ssize_t wr = write(ctl_fd, cmd, strlen(cmd));
+    close(ctl_fd);
+    return (wr >= 0) ? 0 : -1;
+}
+
+int listen(int sockfd, int /*backlog*/) {
+    if (sockfd < kSockFdBase || sockfd >= kSockFdBase + kMaxSocks) return -1;
+    SockSlot& s = g_socks[sockfd - kSockFdBase];
+    if (!s.used || s.is_udp) return -1;
+    char lpath[32];
+    snprintf(lpath, sizeof(lpath), "/net/tcp/%c/listen", s.conn_id);
+    s.listen_fd = open(lpath, O_RDONLY);
+    return (s.listen_fd >= 0) ? 0 : -1;
+}
+
+int accept(int sockfd, struct sockaddr* /*addr*/, uint32_t* /*addrlen*/) {
+    if (sockfd < kSockFdBase || sockfd >= kSockFdBase + kMaxSocks) return -1;
+    SockSlot& s = g_socks[sockfd - kSockFdBase];
+    if (!s.used || s.listen_fd < 0) return -1;
+    char idbuf[8]{};
+    const ssize_t n = read(s.listen_fd, idbuf, sizeof(idbuf) - 1);
+    if (n <= 0 || idbuf[0] < '0' || idbuf[0] > '9') return -1;
+    int slot = -1;
+    for (int i = 0; i < kMaxSocks; ++i) {
+        if (!g_socks[i].used) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+    g_socks[slot].used = true;
+    g_socks[slot].is_udp = false;
+    g_socks[slot].conn_id = idbuf[0];
+    g_socks[slot].listen_fd = -1;
+    char dpath[32];
+    snprintf(dpath, sizeof(dpath), "/net/tcp/%c/data", idbuf[0]);
+    g_socks[slot].data_fd = open(dpath, O_RDWR);
+    return (g_socks[slot].data_fd >= 0) ? (kSockFdBase + slot) : -1;
 }
 
 int connect(int sockfd, const struct sockaddr* addr, uint32_t addrlen) {
@@ -496,6 +587,156 @@ int snprintf(char* buf, size_t cap, const char* fmt, ...) {
     va_start(ap, fmt);
     const int n = vsnprintf(buf, cap, fmt, ap);
     va_end(ap);
+    return n;
+}
+
+char* getenv(const char* name) {
+    if (!name || name[0] == '\0') return nullptr;
+    const int efd = open("/proc/env", O_RDONLY);
+    if (efd < 0) return nullptr;
+    const ssize_t n = read(efd, g_env_buf, sizeof(g_env_buf) - 1);
+    close(efd);
+    if (n <= 0) return nullptr;
+    g_env_buf[n] = '\0';
+    const size_t nlen = strlen(name);
+    const char* p = g_env_buf;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\n') ++p;
+        if (*p == '\0') break;
+        const char* start = p;
+        while (*p != '\0' && *p != ' ' && *p != '\n') ++p;
+        const size_t tlen = static_cast<size_t>(p - start);
+        if (tlen > nlen && strncmp(start, name, nlen) == 0 && start[nlen] == '=') {
+            size_t vlen = tlen - nlen - 1;
+            if (vlen >= sizeof(g_env_val)) vlen = sizeof(g_env_val) - 1;
+            memcpy(g_env_val, start + nlen + 1, vlen);
+            g_env_val[vlen] = '\0';
+            return g_env_val;
+        }
+    }
+    return nullptr;
+}
+
+int setenv(const char* name, const char* value, int /*overwrite*/) {
+    if (!name || !value) return -1;
+    char cur[256]{};
+    const int rfd = open("/proc/env", O_RDONLY);
+    size_t pos = 0;
+    if (rfd >= 0) {
+        const ssize_t n = read(rfd, cur, sizeof(cur) - 1);
+        close(rfd);
+        if (n > 0) pos = static_cast<size_t>(n);
+    }
+    if (pos > 0 && cur[pos - 1] != ' ' && pos + 1 < sizeof(cur)) cur[pos++] = ' ';
+    const int added = snprintf(cur + pos, sizeof(cur) - pos, "%s=%s", name, value);
+    if (added < 0) return -1;
+    pos += static_cast<size_t>(added);
+    if (pos >= sizeof(cur)) pos = sizeof(cur) - 1;
+    const int wfd = open("/proc/env", O_WRONLY);
+    if (wfd < 0) return -1;
+    const ssize_t wr = write(wfd, cur, pos);
+    close(wfd);
+    return (wr >= 0) ? 0 : -1;
+}
+
+FILE* fopen(const char* path, const char* mode) {
+    if (!path || !mode) return nullptr;
+    int flags = O_RDONLY;
+    if (mode[0] == 'w') flags = O_WRONLY | O_CREAT | O_TRUNC;
+    else if (mode[0] == 'a') flags = O_WRONLY | O_CREAT | O_APPEND;
+    else if (mode[0] == 'r' && mode[1] == '+') flags = O_RDWR;
+    const int fd = open(path, flags);
+    if (fd < 0) return nullptr;
+    auto* f = static_cast<krnl_file*>(calloc(1, sizeof(krnl_file)));
+    if (!f) { close(fd); return nullptr; }
+    f->fd = fd;
+    return f;
+}
+
+int fclose(FILE* stream) {
+    if (!stream) return -1;
+    const int rc = close(stream->fd);
+    if (!stream->is_std) free(stream);
+    return rc;
+}
+
+size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
+    if (!ptr || !stream || size == 0 || nmemb == 0 || stream->eof) return 0;
+    const size_t want = size * nmemb;
+    if (ensure_libc_shm()) {
+        const size_t n = (want > 4095u) ? 4095u : want;
+        g_shm_buf[0] = '\0';
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(stream->fd), 0, static_cast<uint32_t>(n), 0, 2);
+        sq.flags = abi::kSqeFlagShm;
+        sq.aux[0] = g_shm_id;
+        sq.offset = 0;
+        sq.aux[1] = stream->offset;
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+        if (r > 0) {
+            size_t got = static_cast<size_t>(r);
+            if (got > n) got = n;
+            // Clamp to actual NUL-terminated bytes if server wrote shorter string.
+            size_t actual = 0;
+            while (actual < got && g_shm_buf[actual] != '\0') ++actual;
+            if (actual == 0) { stream->eof = true; return 0; }
+            memcpy(ptr, g_shm_buf, actual);
+            stream->offset += static_cast<uint32_t>(actual);
+            return actual / size;
+        }
+        stream->eof = true;
+        return 0;
+    }
+    const ssize_t r = read(stream->fd, ptr, want);
+    if (r <= 0) { stream->eof = true; return 0; }
+    stream->offset += static_cast<uint32_t>(r);
+    return static_cast<size_t>(r) / size;
+}
+
+size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
+    if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
+    const size_t total = size * nmemb;
+    const ssize_t w = write(stream->fd, ptr, total);
+    if (w <= 0) return 0;
+    stream->offset += static_cast<uint32_t>(w);
+    return static_cast<size_t>(w) / size;
+}
+
+char* fgets(char* s, int size, FILE* stream) {
+    if (!s || size <= 1 || !stream || stream->eof) return nullptr;
+    const size_t n = fread(s, 1, static_cast<size_t>(size - 1), stream);
+    if (n == 0) return nullptr;
+    s[n] = '\0';
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] == '\n') {
+            s[i + 1] = '\0';
+            break;
+        }
+    }
+    return s;
+}
+
+int fprintf(FILE* stream, const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return n;
+    const size_t len = (static_cast<size_t>(n) < sizeof(buf)) ? static_cast<size_t>(n) : (sizeof(buf) - 1);
+    fwrite(buf, 1, len, stream);
+    return n;
+}
+
+int printf(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return n;
+    const size_t len = (static_cast<size_t>(n) < sizeof(buf)) ? static_cast<size_t>(n) : (sizeof(buf) - 1);
+    write(1, buf, len);
     return n;
 }
 
