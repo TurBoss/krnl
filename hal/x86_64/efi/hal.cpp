@@ -339,6 +339,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     hal_enter_user_mode_asm(g_current_task->rip, g_current_task->rsp, g_current_task->rdi);
 }
 
+hal::CpuId current_cpu_id() { return 0; }
 bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
 void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) asm volatile("cli; hlt"); }
@@ -466,6 +467,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,
         .cpu_idle = cpu_idle,

@@ -2,6 +2,7 @@
 
 extern "C" {
 extern char _trap_stack_top[];
+extern char _secondary_trap_stack_top[];
 extern const uint8_t g_mod_cons_srv_start[];
 extern const uint8_t g_mod_cons_srv_end[];
 extern const uint8_t g_mod_blk_srv_start[];
@@ -59,7 +60,6 @@ constexpr size_t    kUserVirtSize = 2 * 1024 * 1024;       // 2 MiB per-process 
 constexpr size_t    kMaxAspaces = 8;
 
 uint32_t g_cpu_count = 1;
-hal::CpuId g_boot_hart_id = 0;
 uint64_t g_kernel_satp = 0;
 
 // Shared kernel L1 table (covers [0x80000000, 0xc0000000) with 2 MiB supervisor-only pages).
@@ -349,8 +349,8 @@ struct TrapFrame {
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 const hal::KernelCallbacks* g_callbacks = nullptr;
-TrapFrame* g_current_task = nullptr;
-hal::AspaceId g_current_aspace = hal::kInvalidAspace;
+TrapFrame* g_current_task[2] = {nullptr, nullptr};
+hal::AspaceId g_current_aspace[2] = {hal::kInvalidAspace, hal::kInvalidAspace};
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
@@ -369,17 +369,21 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
-    g_current_aspace = aspace;
+    const uint32_t cpu = current_cpu_id() & 1u;
+    g_current_task[cpu] = reinterpret_cast<TrapFrame*>(ctx->storage);
+    g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
-    aspace_switch(g_current_aspace);
+    const uint32_t cpu = current_cpu_id() & 1u;
+    aspace_switch(g_current_aspace[cpu]);
+    const uintptr_t trap_sp = (cpu == 0)
+        ? reinterpret_cast<uintptr_t>(_trap_stack_top)
+        : reinterpret_cast<uintptr_t>(_secondary_trap_stack_top);
     asm volatile("csrs sie, %0" : : "r"(kSieStie | kSieSsie));
-    hal_enter_user_mode_asm(g_current_task->sepc, g_current_task->sp,
-                            reinterpret_cast<uintptr_t>(_trap_stack_top),
-                            g_current_task->a0);
+    hal_enter_user_mode_asm(g_current_task[cpu]->sepc, g_current_task[cpu]->sp,
+                            trap_sp, g_current_task[cpu]->a0);
 }
 
 bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId cpu_id)) {
@@ -440,13 +444,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
-    const bool is_boot_cpu = (current_cpu_id() == g_boot_hart_id);
-    if (is_boot_cpu && g_current_task) *g_current_task = *frame;
-    TrapFrame* caller = is_boot_cpu ? g_current_task : nullptr;
+    const uint32_t cpu = current_cpu_id() & 1u;
+    if (g_current_task[cpu]) *g_current_task[cpu] = *frame;
+    TrapFrame* caller = g_current_task[cpu];
 
     if (frame->scause == kScauseSTimer) {
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
-        if (is_boot_cpu && g_current_task) *frame = *g_current_task;
+        if (g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -460,7 +464,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         } else if (caller) {
             caller->a0 = static_cast<uintptr_t>(-1);
         }
-        if (is_boot_cpu && g_current_task) *frame = *g_current_task;
+        if (g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -484,7 +488,6 @@ extern "C" [[noreturn]] void hal_secondary_main(uintptr_t hart_id, uintptr_t ent
 }
 
 extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
-    g_boot_hart_id = static_cast<hal::CpuId>(hart_id);
     asm volatile("mv tp, %0" : : "r"(hart_id));
 
     discover_dtb(dtb_addr);
@@ -537,6 +540,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,
         .cpu_idle = cpu_idle,

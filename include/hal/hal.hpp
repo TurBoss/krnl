@@ -13,7 +13,7 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 8;
+inline constexpr uint32_t kAbiVersion = 9;
 inline constexpr size_t kMaxMemRegions = 16;
 inline constexpr size_t kMaxBootModules = 8;
 inline constexpr AspaceId kInvalidAspace = 0;
@@ -110,6 +110,7 @@ struct HalOps {
     void (*task_run_current)();
 
     // Multi-kernel SMP & power.
+    CpuId (*cpu_id)();
     bool (*cpu_start)(CpuId target_cpu, void (*entry)(CpuId cpu_id));
     void (*ipi_send)(CpuId target_cpu);
     void (*cpu_idle)();

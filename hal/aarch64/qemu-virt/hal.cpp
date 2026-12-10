@@ -322,8 +322,8 @@ struct TrapFrame {
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 const hal::KernelCallbacks* g_callbacks = nullptr;
-TrapFrame* g_current_task = nullptr;
-hal::AspaceId g_current_aspace = hal::kInvalidAspace;
+TrapFrame* g_current_task[2] = {nullptr, nullptr};
+hal::AspaceId g_current_aspace[2] = {hal::kInvalidAspace, hal::kInvalidAspace};
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
@@ -363,14 +363,16 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
-    g_current_aspace = aspace;
+    const uint32_t cpu = current_cpu_id() & 1u;
+    g_current_task[cpu] = reinterpret_cast<TrapFrame*>(ctx->storage);
+    g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
-    aspace_switch(g_current_aspace);
-    hal_enter_user_mode_asm(g_current_task->elr_el1, g_current_task->sp_el0, g_current_task->x[0]);
+    const uint32_t cpu = current_cpu_id() & 1u;
+    aspace_switch(g_current_aspace[cpu]);
+    hal_enter_user_mode_asm(g_current_task[cpu]->elr_el1, g_current_task[cpu]->sp_el0, g_current_task[cpu]->x[0]);
 }
 
 // PSCI CPU_ON (0xC4000003) via HVC.
@@ -405,8 +407,9 @@ void ipi_send(hal::CpuId target_cpu) {
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
-    if (g_current_task && (kind == 0 || kind == 1)) *g_current_task = *frame;
-    TrapFrame* caller = (kind == 0 || kind == 1) ? g_current_task : nullptr;
+    const uint32_t cpu = current_cpu_id() & 1u;
+    if (g_current_task[cpu] && (kind == 0 || kind == 1)) *g_current_task[cpu] = *frame;
+    TrapFrame* caller = (kind == 0 || kind == 1) ? g_current_task[cpu] : nullptr;
 
     if (kind == 1 || kind == 3) {
         const uint32_t iar = mmio_read32(kGiccIar);
@@ -419,7 +422,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
             g_callbacks->on_irq(irq);
         }
         mmio_write32(kGiccEoir, iar);
-        if (caller && g_current_task) *frame = *g_current_task;
+        if (caller && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -434,7 +437,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
             if (caller) caller->x[0] = static_cast<uint64_t>(res);
             else frame->x[0] = static_cast<uint64_t>(res);
         }
-        if (caller && g_current_task) *frame = *g_current_task;
+        if (caller && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -518,6 +521,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,
         .cpu_idle = cpu_idle,

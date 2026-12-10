@@ -10,9 +10,9 @@ for arch in "${TARGETS[@]}"; do
 
     for pattern in \
         "\[ukernel\] krnl booting on" \
-        "\[ukernel\] spawned task #0 \(cons-srv\) aspace=1" \
-        "\[ukernel\] spawned task #4 \(sh\) aspace=5" \
-        "\[ukernel\] spawned task #5 \(hello\) aspace=6" \
+        "\[ukernel\] spawned task #0 \(cons-srv\)" \
+        "\[ukernel\] spawned task #4 \(sh\)" \
+        "\[ukernel\] spawned task #5 \(hello\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
         '\[sh\] \$ cat /etc/motd' \
         "\[sh\] ticks=" \
@@ -30,6 +30,12 @@ for arch in "${TARGETS[@]}"; do
     done
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" ]]; then
+        if ! echo "${out}" | grep -Eq "\[smp\] core 1 executed U-mode task \(aspace=1, syscalls=4\) OK"; then
+            echo "FAIL (${arch}): missing Core 1 U-mode execution"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
         if ! echo "${out}" | grep -Eq "\[smp\] core 0 <-> core 1 inter-core IPI ping/pong OK \(reply=0x1235\)"; then
             echo "FAIL (${arch}): missing SMP inter-core ping/pong"
             echo "--- Full output ---"

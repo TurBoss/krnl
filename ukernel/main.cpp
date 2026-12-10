@@ -62,6 +62,9 @@ InterCoreRing g_ic_to_core0;
 uint32_t g_core1_online = 0;
 uint32_t g_core1_ipi_count = 0;
 uint32_t g_core1_remote_reads = 0;
+uint32_t g_core1_task_ready = 0;
+uint32_t g_core1_u_done = 0;
+uint32_t g_core1_u_syscalls = 0;
 
 void kwrite(const char* s) {
     size_t len = 0;
@@ -173,6 +176,7 @@ struct Task {
 };
 
 Task g_tasks[kMaxTasks];
+Task g_core1_task; // Dedicated U-mode task scheduled on Core 1's local kernel instance
 ServiceEndpoint g_services[kMaxServices];
 NamespaceBind g_binds[kMaxBinds];
 size_t g_task_count = 0;
@@ -718,13 +722,50 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 }
 
 void on_timer_tick() {
+    if (g_hal->cpu_id() != g_boot->boot_cpu_id) {
+        g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
+        return;
+    }
     g_timer_ticks = g_timer_ticks + 1;
     g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
     schedule_next();
 }
 
+intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
+    abi::IoRing ring{};
+    if (!g_hal->copy_from_user(&ring, ring_user_addr, sizeof(ring))) {
+        return abi::kErrPerm;
+    }
+    if (ring.capacity != abi::kRingCapacity || ring.mask != abi::kRingMask) {
+        return abi::kErrInval;
+    }
+    intptr_t processed = 0;
+    bool exited = false;
+    while (ring.sq_head != ring.sq_tail && !exited) {
+        const abi::Sqe sqe = ring.sq[ring.sq_head & ring.mask];
+        ++ring.sq_head;
+        ++g_core1_u_syscalls;
+        int32_t res = abi::kErrOk;
+        if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kExit) {
+            exited = true;
+        }
+        ring.cq[ring.cq_tail & ring.mask] = abi::Cqe{sqe.user_data, res, 0};
+        ++ring.cq_tail;
+        ++processed;
+    }
+    g_hal->copy_to_user(ring_user_addr, &ring, sizeof(ring));
+    if (exited) {
+        abi::atomic_store_rel(&g_core1_u_done, 1);
+        g_hal->cpu_idle();
+    }
+    return processed;
+}
+
 intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word /*arg2*/) {
     if (num == static_cast<hal::Word>(abi::Syscall::kRingEnter)) {
+        if (g_hal->cpu_id() == 1) {
+            return handle_core1_ring_enter(static_cast<hal::VirtAddr>(arg0));
+        }
         return handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
     }
     return abi::kErrNotImpl;
@@ -766,7 +807,10 @@ void on_ipi(hal::CpuId cpu_id) {
 
 void secondary_kernel_main(hal::CpuId /*cpu_id*/) {
     abi::atomic_store_rel(&g_core1_online, 1);
-    g_hal->cpu_idle();
+    while (abi::atomic_load_acq(&g_core1_task_ready) == 0) {
+    }
+    g_hal->task_set_current(&g_core1_task.ctx, g_core1_task.aspace);
+    g_hal->task_run_current();
 }
 
 void on_irq(hal::IrqId irq) {
@@ -884,6 +928,29 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     if (boot.cpu_count > 1 && ops.cpu_start(1, secondary_kernel_main)) {
         while (abi::atomic_load_acq(&g_core1_online) == 0) {
         }
+
+        // Load a dedicated U-mode worker ELF into its own isolated aspace for Core 1!
+        const hal::BootModule* mod = find_module(boot, "hello");
+        const hal::AspaceId c1_aspace = ops.aspace_create();
+        const ukernel::ElfLoadResult c1_elf = ukernel::load_elf(ops, g_pmm, c1_aspace, mod->data, mod->size);
+        const hal::PhysAddr c1_stack_pa = g_pmm.alloc_page();
+        ops.phys_zero(c1_stack_pa, boot.page_size);
+        const hal::VirtAddr c1_stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
+        ops.aspace_map_page(c1_aspace, c1_stack_va, c1_stack_pa, hal::kMapRead | hal::kMapWrite);
+        g_core1_task.aspace = c1_aspace;
+        g_core1_task.id = 100; // Core 1 U-mode worker sentinel ID
+        ops.aspace_switch(c1_aspace);
+        ops.task_init_context(&g_core1_task.ctx, c1_elf.entry, c1_stack_va + boot.page_size - 16, 100);
+        abi::atomic_store_rel(&g_core1_task_ready, 1);
+
+        while (abi::atomic_load_acq(&g_core1_u_done) == 0) {
+        }
+        kwrite("[smp] core 1 executed U-mode task (aspace=");
+        kwrite_uint(c1_aspace);
+        kwrite(", syscalls=");
+        kwrite_uint(g_core1_u_syscalls);
+        kwrite(") OK\n");
+
         g_ic_to_core1.push(InterCoreMsg{
             .kind = 1, // kPing
             .from_cpu = boot.boot_cpu_id,

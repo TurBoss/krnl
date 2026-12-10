@@ -42,6 +42,11 @@ SECTIONS
     . += 16384; /* 16 KiB secondary hart stack */
     _secondary_stack_top = .;
 
+    . = ALIGN(16);
+    _secondary_trap_stack_bottom = .;
+    . += 16384; /* 16 KiB secondary hart U-mode trap stack */
+    _secondary_trap_stack_top = .;
+
     . = ALIGN(4096);
     _kernel_end = .;
     ASSERT(_kernel_end <= 0x80600000, "Kernel image exceeds 4 MiB reserved region")

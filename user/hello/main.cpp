@@ -16,6 +16,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
 
+    // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
+    if (task_id == 100) {
+        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));
+        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 2));
+        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 3));
+        usr::queue_exit(ring, 0);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Verify capability enforcement: unprivileged client cannot call kDevMap.
     abi::ConsoleDevInfo dev{};
     const int32_t cap_check = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
