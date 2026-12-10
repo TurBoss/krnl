@@ -143,3 +143,10 @@ g_mod_libctest_end:
 g_mod_ext2_srv_start:
     .incbin "ext2-srv.elf"
 g_mod_ext2_srv_end:
+
+.balign 16
+.global g_mod_devmgr_start
+.global g_mod_devmgr_end
+g_mod_devmgr_start:
+    .incbin "devmgr.elf"
+g_mod_devmgr_end:

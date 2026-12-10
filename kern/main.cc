@@ -1,3 +1,4 @@
+#include "abi/pci.h"
 #include "abi/ring.h"
 #include "abi/syscall.h"
 #include "elf.h"
@@ -248,11 +249,19 @@ struct PciDevice {
     uint8_t  irq;
     uint16_t vendor;
     uint16_t device;
+    uint16_t subsys_vendor;
+    uint16_t subsys_device;
+    uint16_t cmd;
     uint8_t  cls;
     uint8_t  sub;
     uint8_t  prog_if;
-    uint8_t  pad;
+    uint8_t  caps_ptr;
+    uint8_t  bar0_is_io;
+    uint8_t  hdr_type;
     uint32_t bar0;
+    uint32_t bar0_addr;
+    uint32_t bar0_size;
+    char     driver[16];
 };
 
 constexpr size_t kMaxPciDevices = 24;
@@ -263,31 +272,67 @@ void enumerate_pci_bus() {
     g_pci_dev_count = 0;
     if (!g_hal || !g_hal->pci_read32) return;
     for (uint8_t slot = 0; slot < 32 && g_pci_dev_count < kMaxPciDevices; ++slot) {
-        const uint32_t id0 = g_hal->pci_read32(0, slot, 0, 0x00);
+        const uint32_t id0 = g_hal->pci_read32(0, slot, 0, abi::kPciRegVendorId);
         const uint16_t v0 = static_cast<uint16_t>(id0 & 0xFFFFu);
         if (v0 == 0xFFFFu || v0 == 0x0000u) continue;
-        const uint8_t hdr = static_cast<uint8_t>((g_hal->pci_read32(0, slot, 0, 0x0C) >> 16) & 0xFFu);
-        const uint8_t max_func = ((hdr & 0x80u) != 0) ? 8u : 1u;
+        const uint8_t hdr0 = static_cast<uint8_t>((g_hal->pci_read32(0, slot, 0, abi::kPciRegHeaderType) >> 16) & 0xFFu);
+        const uint8_t max_func = ((hdr0 & 0x80u) != 0) ? 8u : 1u;
         for (uint8_t func = 0; func < max_func && g_pci_dev_count < kMaxPciDevices; ++func) {
-            const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(0, slot, func, 0x00);
+            const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(0, slot, func, abi::kPciRegVendorId);
             const uint16_t vend = static_cast<uint16_t>(id & 0xFFFFu);
             if (vend == 0xFFFFu || vend == 0x0000u) continue;
-            const uint32_t cls_reg = g_hal->pci_read32(0, slot, func, 0x08);
-            const uint32_t bar0 = g_hal->pci_read32(0, slot, func, 0x10);
-            const uint32_t irq_reg = g_hal->pci_read32(0, slot, func, 0x3C);
-            g_pci_devs[g_pci_dev_count++] = PciDevice{
-                .bus     = 0,
-                .slot    = slot,
-                .func    = func,
-                .irq     = static_cast<uint8_t>(irq_reg & 0xFFu),
-                .vendor  = vend,
-                .device  = static_cast<uint16_t>((id >> 16) & 0xFFFFu),
-                .cls     = static_cast<uint8_t>((cls_reg >> 24) & 0xFFu),
-                .sub     = static_cast<uint8_t>((cls_reg >> 16) & 0xFFu),
-                .prog_if = static_cast<uint8_t>((cls_reg >> 8) & 0xFFu),
-                .pad     = 0,
-                .bar0    = bar0,
-            };
+            const uint32_t cmd_sts = g_hal->pci_read32(0, slot, func, abi::kPciRegCommand);
+            const uint32_t cls_reg = g_hal->pci_read32(0, slot, func, abi::kPciRegClassRev);
+            const uint8_t hdr_type = static_cast<uint8_t>(
+                (g_hal->pci_read32(0, slot, func, abi::kPciRegHeaderType) >> 16) & 0x7Fu);
+            const uint32_t bar0 = g_hal->pci_read32(0, slot, func, abi::kPciRegBar0);
+            const uint32_t irq_reg = g_hal->pci_read32(0, slot, func, abi::kPciRegIrq);
+            const uint32_t subsys = (hdr_type == 0)
+                ? g_hal->pci_read32(0, slot, func, abi::kPciRegSubsys) : 0u;
+            const uint8_t caps_ptr = (((cmd_sts >> 16) & abi::kPciStsCapList) != 0)
+                ? static_cast<uint8_t>(g_hal->pci_read32(0, slot, func, abi::kPciRegCapPtr) & 0xFCu) : 0u;
+
+            const uint8_t bar0_is_io = static_cast<uint8_t>(bar0 & 1u);
+            const uint32_t bar0_addr = bar0_is_io ? (bar0 & ~0x3u) : (bar0 & ~0xFu);
+            uint32_t bar0_size = 0;
+            if (hdr_type == 0 && bar0 != 0u && bar0 != 0xFFFFFFFFu && g_hal->pci_write32) {
+                const uint32_t saved_cmd = cmd_sts & 0xFFFFu;
+                g_hal->pci_write32(0, slot, func, abi::kPciRegCommand,
+                                   saved_cmd & ~static_cast<uint32_t>(abi::kPciCmdIoSpace | abi::kPciCmdMemSpace));
+                g_hal->pci_write32(0, slot, func, abi::kPciRegBar0, 0xFFFFFFFFu);
+                const uint32_t mask = g_hal->pci_read32(0, slot, func, abi::kPciRegBar0);
+                g_hal->pci_write32(0, slot, func, abi::kPciRegBar0, bar0);
+                g_hal->pci_write32(0, slot, func, abi::kPciRegCommand, saved_cmd);
+                if (bar0_is_io) {
+                    const uint32_t m = mask & ~0x3u;
+                    if (m != 0u && m != 0xFFFFFFFCu) bar0_size = (~m + 1u) & 0xFFFFu;
+                } else {
+                    const uint32_t m = mask & ~0xFu;
+                    if (m != 0u && m != 0xFFFFFFF0u) bar0_size = ~m + 1u;
+                }
+            }
+
+            PciDevice& d = g_pci_devs[g_pci_dev_count++];
+            d = PciDevice{};
+            d.bus           = 0;
+            d.slot          = slot;
+            d.func          = func;
+            d.irq           = static_cast<uint8_t>(irq_reg & 0xFFu);
+            d.vendor        = vend;
+            d.device        = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
+            d.subsys_vendor = static_cast<uint16_t>(subsys & 0xFFFFu);
+            d.subsys_device = static_cast<uint16_t>((subsys >> 16) & 0xFFFFu);
+            d.cmd           = static_cast<uint16_t>(cmd_sts & 0xFFFFu);
+            d.cls           = static_cast<uint8_t>((cls_reg >> 24) & 0xFFu);
+            d.sub           = static_cast<uint8_t>((cls_reg >> 16) & 0xFFu);
+            d.prog_if       = static_cast<uint8_t>((cls_reg >> 8) & 0xFFu);
+            d.caps_ptr      = caps_ptr;
+            d.bar0_is_io    = bar0_is_io;
+            d.hdr_type      = hdr_type;
+            d.bar0          = bar0;
+            d.bar0_addr     = bar0_addr;
+            d.bar0_size     = bar0_size;
+            d.driver[0]     = '\0';
         }
     }
 }
@@ -1317,6 +1362,74 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     if ((fd.flags & abi::kOpenWrite) == 0) {
         return abi::kErrPerm;
     }
+    if (fd.kind == FdKind::kDevPci) {
+        if ((t->caps & (abi::kCapSuper | abi::kCapServer)) == 0) {
+            return abi::kErrPerm;
+        }
+        char cmd_buf[64];
+        size_t n = sqe.len;
+        if (n >= sizeof(cmd_buf)) n = sizeof(cmd_buf) - 1;
+        if (n == 0) return abi::kErrInval;
+        if (!g_hal->copy_from_user(cmd_buf, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+            return abi::kErrPerm;
+        }
+        cmd_buf[n] = '\0';
+        auto hex2 = [](const char* p, uint8_t& out) -> bool {
+            uint8_t v = 0;
+            for (int i = 0; i < 2; ++i) {
+                char c = p[i];
+                uint8_t d = 0;
+                if (c >= '0' && c <= '9') d = static_cast<uint8_t>(c - '0');
+                else if (c >= 'a' && c <= 'f') d = static_cast<uint8_t>(10 + c - 'a');
+                else if (c >= 'A' && c <= 'F') d = static_cast<uint8_t>(10 + c - 'A');
+                else return false;
+                v = static_cast<uint8_t>((v << 4) | d);
+            }
+            out = v;
+            return true;
+        };
+        bool is_bind = (n >= 13 && cmd_buf[0] == 'b' && cmd_buf[1] == 'i' &&
+                        cmd_buf[2] == 'n' && cmd_buf[3] == 'd' && cmd_buf[4] == ' ');
+        bool is_unbind = (n >= 14 && cmd_buf[0] == 'u' && cmd_buf[1] == 'n' &&
+                          cmd_buf[2] == 'b' && cmd_buf[3] == 'i' &&
+                          cmd_buf[4] == 'n' && cmd_buf[5] == 'd' && cmd_buf[6] == ' ');
+        if (!is_bind && !is_unbind) return abi::kErrInval;
+        const char* p = is_bind ? (cmd_buf + 5) : (cmd_buf + 7);
+        uint8_t bus = 0, slot = 0;
+        if (!hex2(p, bus) || p[2] != ':' || !hex2(p + 3, slot) || p[5] != '.' ||
+            p[6] < '0' || p[6] > '7') {
+            return abi::kErrInval;
+        }
+        const uint8_t func = static_cast<uint8_t>(p[6] - '0');
+        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+            PciDevice& d = g_pci_devs[i];
+            if (d.bus == bus && d.slot == slot && d.func == func) {
+                if (is_unbind) {
+                    d.driver[0] = '\0';
+                    return static_cast<int32_t>(n);
+                }
+                const char* drv = p + 7;
+                while (*drv == ' ') ++drv;
+                size_t dn = 0;
+                while (drv[dn] != '\0' && drv[dn] != '\n' && drv[dn] != ' ' &&
+                       dn + 1 < sizeof(d.driver)) {
+                    d.driver[dn] = drv[dn];
+                    ++dn;
+                }
+                d.driver[dn] = '\0';
+                if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
+                    const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
+                    const uint32_t en = cur | abi::kPciCmdBusMaster |
+                        (d.bar0_is_io ? abi::kPciCmdIoSpace : abi::kPciCmdMemSpace);
+                    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, en);
+                    d.cmd = static_cast<uint16_t>(
+                        g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu);
+                }
+                return static_cast<int32_t>(n);
+            }
+        }
+        return abi::kErrNoEnt;
+    }
     if (fd.kind == FdKind::kProcEnv) {
         size_t n = sqe.len;
         if (n >= sizeof(t->env)) n = sizeof(t->env) - 1;
@@ -1750,7 +1863,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(copy_len);
     }
     if (fd.kind == FdKind::kDevPci) {
-        char buf[512];
+        char buf[1024];
         size_t pos = 0;
         auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
         auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
@@ -1774,9 +1887,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 const PciDevice& d = g_pci_devs[i];
                 puthex(d.bus, 2); putc(':'); puthex(d.slot, 2); putc('.'); putu(d.func);
                 putc(' '); puthex(d.vendor, 4); putc(':'); puthex(d.device, 4);
-                puts(" class="); puthex(d.cls, 2); putc(':'); puthex(d.sub, 2);
-                puts(" bar0=0x"); puthex(d.bar0, 8);
+                puts(" cls="); puthex(d.cls, 2); putc(':'); puthex(d.sub, 2);
+                puts(" bar0=0x"); puthex(d.bar0_addr, 8);
+                putc('('); puts(d.bar0_is_io ? "io" : "mmio");
+                if (d.bar0_size != 0) { putc(','); putu(d.bar0_size); }
+                putc(')');
                 puts(" irq="); putu(d.irq);
+                puts(" bm="); putc(((d.cmd & abi::kPciCmdBusMaster) != 0) ? '1' : '0');
+                puts(" drv="); puts(d.driver[0] != '\0' ? d.driver : "none");
+                puts(" name="); puts(abi::pci_device_name(d.vendor, d.device, d.cls, d.sub));
                 putc('\n');
             }
         }

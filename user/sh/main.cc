@@ -1478,27 +1478,99 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 }
 
 [[gnu::noinline]] void run_pcitest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
+    // 1. Start user-space devmgr via /proc/svc so it enumerates /dev/pci & binds matching drivers.
+    const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
+    if (sfd >= 0) {
+        static constexpr char kStart[] = "start devmgr";
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(sfd),
+                                           reinterpret_cast<uintptr_t>(kStart), sizeof(kStart) - 1, 0, 86));
+        usr::close(ring, sfd);
+    }
+    // Wait briefly for devmgr to register /dev/drivers.
+    int32_t dfd = -1;
+    for (int tries = 0; tries < 200; ++tries) {
+        dfd = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead);
+        if (dfd >= 0) break;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 87));
+    }
+
     uint32_t devs = 0;
+    uint32_t bound = 0;
+    uint32_t has_blk = 0;
+    uint32_t has_net = 0;
     bool ok = false;
-    if (fd >= 0) {
-        char buf[512]{};
-        const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
-        usr::close(ring, fd);
-        if (n > 0) {
-            ok = true;
-            buf[n] = '\0';
-            if (!(buf[0] == 'n' && buf[1] == 'o' && buf[2] == 'n' && buf[3] == 'e')) {
-                for (int32_t i = 0; i < n; ++i) {
-                    if (buf[i] == '\n') ++devs;
+
+    char* scratch = shm_buf + 2560;
+    constexpr uint32_t kScratchOff = 2560;
+    constexpr uint32_t kScratchLen = 1023;
+
+    if (dfd >= 0) {
+        scratch[0] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, kScratchLen, 0, 88);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = kScratchOff;
+        int32_t dn = abi::kErrAgain;
+        while (dn == abi::kErrAgain) dn = usr::ring_call(ring, rd);
+        usr::close(ring, dfd);
+        if (dn > 0) {
+            const uint32_t ulen = (static_cast<uint32_t>(dn) < kScratchLen) ? static_cast<uint32_t>(dn) : kScratchLen;
+            scratch[ulen] = '\0';
+            auto contains = [&](const char* hay, const char* needle) -> bool {
+                size_t nl = usr::cstr_len(needle);
+                for (size_t i = 0; hay[i] != '\0'; ++i) {
+                    size_t j = 0;
+                    while (j < nl && hay[i + j] == needle[j]) ++j;
+                    if (j == nl) return true;
+                }
+                return false;
+            };
+            if (contains(scratch, "role=blk state=bound")) has_blk = 1;
+            if (contains(scratch, "role=net state=bound")) has_net = 1;
+            const char* q = scratch;
+            while (*q != '\0') {
+                if (q[0] == 's' && q[1] == 't' && q[2] == 'a' && q[3] == 't' && q[4] == 'e' &&
+                    q[5] == '=' && q[6] == 'b' && q[7] == 'o' && q[8] == 'u' && q[9] == 'n' &&
+                    q[10] == 'd') {
+                    ++bound;
+                    q += 11;
+                } else {
+                    ++q;
                 }
             }
         }
     }
-    char out[64];
+
+    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
+    if (fd >= 0) {
+        scratch[0] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, kScratchLen, 0, 89);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = kScratchOff;
+        const int32_t n = usr::ring_call(ring, rd);
+        usr::close(ring, fd);
+        if (n > 0) {
+            ok = true;
+            const uint32_t ulen = (static_cast<uint32_t>(n) < kScratchLen) ? static_cast<uint32_t>(n) : kScratchLen;
+            scratch[ulen] = '\0';
+            if (!(scratch[0] == 'n' && scratch[1] == 'o' && scratch[2] == 'n' && scratch[3] == 'e')) {
+                for (uint32_t i = 0; i < ulen; ++i) {
+                    if (scratch[i] == '\n') ++devs;
+                }
+            }
+        }
+    }
+    char out[96];
     size_t pos = 0;
     pos = usr::append_str(out, pos, ok ? "[sh] pci_bus OK (devs=" : "[sh] pci_bus FAIL (devs=");
     pos = usr::append_uint(out, pos, devs);
+    pos = usr::append_str(out, pos, " bound=");
+    pos = usr::append_uint(out, pos, bound);
+    pos = usr::append_str(out, pos, " blk=");
+    pos = usr::append_uint(out, pos, has_blk);
+    pos = usr::append_str(out, pos, " net=");
+    pos = usr::append_uint(out, pos, has_net);
     pos = usr::append_str(out, pos, ")\n");
     out[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
@@ -2237,6 +2309,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_ext2test(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "lspci")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/pci");
+    } else if (cmd_eq(cmd, "lsdrv")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/drivers");
     } else if (cmd_eq(cmd, "pcitest")) {
         run_pcitest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {

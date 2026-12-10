@@ -96,7 +96,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] net2_rng OK \(backlog=2 dhcp=OK urandom=OK\)' \
         '\[sh\] posix_libc OK \(fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0\)' \
         '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK\)' \
-        '\[sh\] pci_bus OK \(devs=[0-9]+\)' \
+        '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01]\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
@@ -240,10 +240,16 @@ for arch in "${TARGETS[@]}"; do
             exit 1
         fi
     fi
-    # Verify real PCI bus enumeration found >= 1 hardware device on PCI-capable platforms.
+    # Verify real PCI bus enumeration & devmgr driver binding on PCI-capable platforms.
     if [[ "${arch}" != "mips64" ]]; then
-        if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]*\)' <<<"${out}"; then
-            echo "FAIL (${arch}): expected >= 1 enumerated PCI device on /dev/pci"
+        if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]* bound=[1-9][0-9]*' <<<"${out}"; then
+            echo "FAIL (${arch}): expected >= 1 enumerated & bound PCI device via devmgr"
+            exit 1
+        fi
+    fi
+    if [[ "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
+        if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]* bound=[1-9][0-9]* blk=1 net=1\)' <<<"${out}"; then
+            echo "FAIL (${arch}): expected PCI virtio-blk + virtio-net devices bound by devmgr"
             exit 1
         fi
     fi

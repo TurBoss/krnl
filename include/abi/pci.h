@@ -1,0 +1,142 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace abi {
+
+// Standard PCI Type 0/1 Configuration Space Offsets
+constexpr uint8_t kPciRegVendorId   = 0x00; // 16-bit Vendor ID (lo), 16-bit Device ID (hi)
+constexpr uint8_t kPciRegCommand    = 0x04; // 16-bit Command (lo), 16-bit Status (hi)
+constexpr uint8_t kPciRegClassRev   = 0x08; // Rev(7:0), ProgIF(15:8), Subclass(23:16), Class(31:24)
+constexpr uint8_t kPciRegHeaderType = 0x0C; // CacheLine(7:0), Lat(15:8), HdrType(23:16), BIST(31:24)
+constexpr uint8_t kPciRegBar0       = 0x10; // Base Address Register 0
+constexpr uint8_t kPciRegSubsys     = 0x2C; // Subsys Vendor(15:0), Subsys Device(31:16)
+constexpr uint8_t kPciRegCapPtr     = 0x34; // Capabilities Pointer (bits 7:0)
+constexpr uint8_t kPciRegIrq        = 0x3C; // Interrupt Line(7:0), Interrupt Pin(15:8)
+
+// PCI Command Register bits
+constexpr uint16_t kPciCmdIoSpace   = 1u << 0;
+constexpr uint16_t kPciCmdMemSpace  = 1u << 1;
+constexpr uint16_t kPciCmdBusMaster = 1u << 2;
+
+// PCI Status Register bits
+constexpr uint16_t kPciStsCapList   = 1u << 4;
+
+// Common PCI Vendor IDs
+constexpr uint16_t kPciVendVirtio   = 0x1AF4u;
+constexpr uint16_t kPciVendIntel    = 0x8086u;
+constexpr uint16_t kPciVendQemu     = 0x1B36u;
+constexpr uint16_t kPciVendBochs    = 0x1234u;
+constexpr uint16_t kPciVendRealtek  = 0x10ECu;
+constexpr uint16_t kPciVendApple    = 0x106Bu;
+
+// Common VirtIO PCI Device IDs (Transitional 0x1000..0x103F, Modern 0x1040+)
+constexpr uint16_t kPciDevVirtioNetLegacy  = 0x1000u;
+constexpr uint16_t kPciDevVirtioBlkLegacy  = 0x1001u;
+constexpr uint16_t kPciDevVirtioBalLegacy  = 0x1002u;
+constexpr uint16_t kPciDevVirtioConsLegacy = 0x1003u;
+constexpr uint16_t kPciDevVirtioScsiLegacy = 0x1004u;
+constexpr uint16_t kPciDevVirtioRngLegacy  = 0x1005u;
+constexpr uint16_t kPciDevVirtioNetModern  = 0x1041u;
+constexpr uint16_t kPciDevVirtioBlkModern  = 0x1042u;
+constexpr uint16_t kPciDevVirtioConsModern = 0x1043u;
+constexpr uint16_t kPciDevVirtioRngModern  = 0x1044u;
+constexpr uint16_t kPciDevVirtioGpuModern  = 0x1050u;
+constexpr uint16_t kPciDevVirtioInpModern  = 0x1052u;
+
+// Common QEMU / PC / PowerMac PCI Device IDs
+constexpr uint16_t kPciDevIntelE1000       = 0x100Eu;
+constexpr uint16_t kPciDevIntelE1000e      = 0x10D3u;
+constexpr uint16_t kPciDevIntelI440FX      = 0x1237u;
+constexpr uint16_t kPciDevIntelPiix3Isa    = 0x7000u;
+constexpr uint16_t kPciDevIntelPiix3Ide    = 0x7010u;
+constexpr uint16_t kPciDevIntelPiix4Acpi   = 0x7113u;
+constexpr uint16_t kPciDevIntelIch9Ahci    = 0x2922u;
+constexpr uint16_t kPciDevQemuPcieHost     = 0x0008u;
+constexpr uint16_t kPciDevQemuXhci         = 0x000Du;
+constexpr uint16_t kPciDevQemuNvme         = 0x0010u;
+constexpr uint16_t kPciDevBochsVga         = 0x1111u;
+constexpr uint16_t kPciDevRealtek8139      = 0x8139u;
+constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
+constexpr uint16_t kPciDevAppleUniNorth    = 0x001Fu;
+constexpr uint16_t kPciDevAppleUniNorth2   = 0x0020u;
+constexpr uint16_t kPciDevAppleSungem      = 0x0021u;
+constexpr uint16_t kPciDevAppleKeyLargo    = 0x0022u;
+constexpr uint16_t kPciDevAppleOhciUsb     = 0x0019u;
+constexpr uint16_t kPciDevAppleOhciUsb2    = 0x003Fu;
+
+// PCI Base Class Codes
+constexpr uint8_t kPciClassStorage    = 0x01u;
+constexpr uint8_t kPciClassNetwork    = 0x02u;
+constexpr uint8_t kPciClassDisplay    = 0x03u;
+constexpr uint8_t kPciClassMultimedia = 0x04u;
+constexpr uint8_t kPciClassBridge     = 0x06u;
+constexpr uint8_t kPciClassSerial     = 0x0Cu;
+
+inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls, uint8_t sub) {
+    if (vendor == kPciVendVirtio) {
+        switch (device) {
+            case kPciDevVirtioNetLegacy:
+            case kPciDevVirtioNetModern:  return "virtio-net";
+            case kPciDevVirtioBlkLegacy:
+            case kPciDevVirtioBlkModern:  return "virtio-blk";
+            case kPciDevVirtioBalLegacy:  return "virtio-balloon";
+            case kPciDevVirtioConsLegacy:
+            case kPciDevVirtioConsModern: return "virtio-console";
+            case kPciDevVirtioScsiLegacy: return "virtio-scsi";
+            case kPciDevVirtioRngLegacy:
+            case kPciDevVirtioRngModern:  return "virtio-rng";
+            case kPciDevVirtioGpuModern:  return "virtio-gpu";
+            case kPciDevVirtioInpModern:  return "virtio-input";
+            default:                      return "virtio-dev";
+        }
+    }
+    if (vendor == kPciVendIntel) {
+        switch (device) {
+            case kPciDevIntelE1000:     return "intel-e1000";
+            case kPciDevIntelE1000e:    return "intel-e1000e";
+            case kPciDevIntelI440FX:    return "i440fx-host";
+            case kPciDevIntelPiix3Isa:  return "piix3-isa";
+            case kPciDevIntelPiix3Ide:  return "piix3-ide";
+            case kPciDevIntelPiix4Acpi: return "piix4-acpi";
+            case kPciDevIntelIch9Ahci:  return "ich9-ahci";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendQemu) {
+        switch (device) {
+            case kPciDevQemuPcieHost: return "qemu-pcie-host";
+            case kPciDevQemuXhci:     return "qemu-xhci";
+            case kPciDevQemuNvme:     return "qemu-nvme";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendBochs && device == kPciDevBochsVga) return "qemu-vga";
+    if (vendor == kPciVendRealtek) {
+        if (device == kPciDevRealtek8139) return "rtl8139";
+        if (device == kPciDevRealtek8168) return "r8169";
+    }
+    if (vendor == kPciVendApple) {
+        switch (device) {
+            case kPciDevAppleUniNorth:
+            case kPciDevAppleUniNorth2: return "uninorth-host";
+            case kPciDevAppleSungem:    return "apple-sungem";
+            case kPciDevAppleKeyLargo:  return "keylargo-macio";
+            case kPciDevAppleOhciUsb:
+            case kPciDevAppleOhciUsb2:  return "keylargo-usb";
+            default: break;
+        }
+    }
+    switch (cls) {
+        case kPciClassStorage:    return (sub == 0x08u) ? "nvme-blk" : (sub == 0x06u ? "ahci-blk" : "pci-storage");
+        case kPciClassNetwork:    return "pci-net";
+        case kPciClassDisplay:    return "pci-display";
+        case kPciClassMultimedia: return "pci-audio";
+        case kPciClassBridge:     return (sub == 0x00u) ? "host-bridge" : "pci-bridge";
+        case kPciClassSerial:     return (sub == 0x03u) ? "usb-ctrl" : "serial-ctrl";
+        default:                  return "pci-dev";
+    }
+}
+
+} // namespace abi

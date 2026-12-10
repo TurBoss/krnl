@@ -190,7 +190,8 @@ USER_ELFS := \
 	$(USER_DIR)/nc.elf \
 	$(USER_DIR)/pietest.elf \
 	$(USER_DIR)/libctest.elf \
-	$(USER_DIR)/ext2-srv.elf
+	$(USER_DIR)/ext2-srv.elf \
+	$(USER_DIR)/devmgr.elf
 
 .PHONY: all run test clean
 
@@ -389,6 +390,11 @@ $(USER_DIR)/ext2-srv.elf: user/ext2-srv/main.cc user/common/ring_client.h includ
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)
+
+$(USER_DIR)/devmgr.elf: user/devmgr/main.cc user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/devmgr/main.cc -o $(USER_DIR)/devmgr.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)
