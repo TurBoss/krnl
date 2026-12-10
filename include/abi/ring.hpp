@@ -46,6 +46,7 @@ enum ConsoleDevKind : uint32_t {
     kConsole16550Mmio = 1,
     kConsolePl011Mmio = 2,
     kConsoleCom1Io    = 3,
+    kConsoleEsccMmio  = 4,
 };
 
 struct ConsoleDevInfo {

@@ -12,6 +12,10 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         while ((*reinterpret_cast<volatile uint32_t*>(base + 0x18) & (1u << 5)) != 0) {}
         *reinterpret_cast<volatile uint32_t*>(base + 0x00) = static_cast<uint32_t>(static_cast<uint8_t>(c));
+    } else if (dev.kind == abi::kConsoleEsccMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        while ((*reinterpret_cast<volatile uint8_t*>(base + 0x20) & 0x04u) == 0) {}
+        *reinterpret_cast<volatile uint8_t*>(base + 0x30) = static_cast<uint8_t>(c);
     }
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {

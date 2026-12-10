@@ -1,0 +1,408 @@
+#include "hal/hal.hpp"
+
+extern "C" {
+extern char _trap_stack_top[];
+extern const uint8_t g_mod_cons_srv_start[];
+extern const uint8_t g_mod_cons_srv_end[];
+extern const uint8_t g_mod_blk_srv_start[];
+extern const uint8_t g_mod_blk_srv_end[];
+extern const uint8_t g_mod_fs_srv_start[];
+extern const uint8_t g_mod_fs_srv_end[];
+extern const uint8_t g_mod_net_srv_start[];
+extern const uint8_t g_mod_net_srv_end[];
+extern const uint8_t g_mod_hello_start[];
+extern const uint8_t g_mod_hello_end[];
+extern const uint8_t g_mod_sh_start[];
+extern const uint8_t g_mod_sh_end[];
+
+void hal_vec_dsi();
+void hal_vec_isi();
+void hal_vec_prog();
+void hal_vec_dec();
+void hal_vec_sc();
+[[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp, uint32_t arg0);
+}
+
+namespace {
+
+// PowerMac mac99 KeyLargo ESCC Z8530 serial (Channel A) & CUDA VIA1 bases.
+constexpr uintptr_t kEsccPage = 0x80013000;
+constexpr uintptr_t kEsccCtrl = kEsccPage + 0x20;
+constexpr uintptr_t kEsccData = kEsccPage + 0x30;
+constexpr uintptr_t kCudaBase = 0x80016000;
+
+// QEMU mac99 PowerPC timebase/decrementer frequency (~25 MHz on G4/7400).
+constexpr uint64_t kPpcTimebaseHz = 25'000'000ULL;
+
+constexpr uintptr_t kUserVirtBase = 0x10000000; // Segment 1 (SR1)
+constexpr size_t    kUserVirtSize = 4 * 1024 * 1024;
+constexpr size_t    kMaxAspaces = 12;
+
+// 64 KiB Book-S Hashed Page Table (1024 PTEGs x 8 PTEs x 8 bytes = 65536 bytes).
+alignas(65536) uint32_t g_htab[16384];
+uint32_t g_aspace_count = 0;
+
+hal::MemRegion g_mem_regions[1];
+hal::BootModule g_boot_modules[6];
+
+inline uint8_t mmio_r8(uintptr_t addr) {
+    uint8_t v = *reinterpret_cast<volatile uint8_t*>(addr);
+    asm volatile("eieio" ::: "memory");
+    return v;
+}
+
+inline void mmio_w8(uintptr_t addr, uint8_t val) {
+    *reinterpret_cast<volatile uint8_t*>(addr) = val;
+    asm volatile("eieio" ::: "memory");
+}
+
+void escc_putc_raw(char c) {
+    while ((mmio_r8(kEsccCtrl) & 0x04u) == 0) {}
+    mmio_w8(kEsccData, static_cast<uint8_t>(c));
+}
+
+void console_putc(char c) {
+    if (c == '\n') escc_putc_raw('\r');
+    escc_putc_raw(c);
+}
+
+void console_write(const char* str, size_t len) {
+    for (size_t i = 0; i < len; ++i) console_putc(str[i]);
+}
+
+uint64_t timer_now() {
+    uint32_t hi1, lo, hi2;
+    do {
+        asm volatile("mftbu %0" : "=r"(hi1));
+        asm volatile("mftb  %0" : "=r"(lo));
+        asm volatile("mftbu %0" : "=r"(hi2));
+    } while (hi1 != hi2);
+    return (static_cast<uint64_t>(hi1) << 32) | lo;
+}
+
+void timer_set_next(uint64_t deadline_ticks) {
+    const uint64_t now = timer_now();
+    uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1;
+    if (delta > 0x7FFFFFFFULL) delta = 0x7FFFFFFFULL;
+    const uint32_t dec = static_cast<uint32_t>(delta);
+    asm volatile("mtdec %0" : : "r"(dec));
+}
+
+void install_vector(uintptr_t vec_addr, void (*handler)()) {
+    const uint32_t addr = reinterpret_cast<uint32_t>(handler);
+    auto* dst = reinterpret_cast<volatile uint32_t*>(vec_addr);
+    dst[0] = 0x7C1043A6u;                         // mtsprg 0, r0
+    dst[1] = 0x7C0902A6u;                         // mfctr  r0
+    dst[2] = 0x7C1143A6u;                         // mtsprg 1, r0
+    dst[3] = 0x3C000000u | ((addr >> 16) & 0xFFFFu); // lis r0, addr@h
+    dst[4] = 0x60000000u | (addr & 0xFFFFu);      // ori r0, r0, addr@l
+    dst[5] = 0x7C0903A6u;                         // mtctr  r0
+    dst[6] = 0x4E800420u;                         // bctr
+
+    for (size_t i = 0; i < 32; i += 4) {
+        asm volatile("dcbf 0, %0; sync; icbi 0, %0" : : "r"(vec_addr + i) : "memory");
+    }
+    asm volatile("isync" ::: "memory");
+}
+
+void init_ppc_mmu() {
+    // Clear all BATs first.
+    const uint32_t zero = 0;
+    asm volatile(
+        "mtibatu 0, %0; mtibatl 0, %0\n"
+        "mtibatu 1, %0; mtibatl 1, %0\n"
+        "mtibatu 2, %0; mtibatl 2, %0\n"
+        "mtibatu 3, %0; mtibatl 3, %0\n"
+        "mtdbatu 0, %0; mtdbatl 0, %0\n"
+        "mtdbatu 1, %0; mtdbatl 1, %0\n"
+        "mtdbatu 2, %0; mtdbatl 2, %0\n"
+        "mtdbatu 3, %0; mtdbatl 3, %0\n"
+        "isync\n"
+        : : "r"(zero));
+
+    // IBAT0/DBAT0: [0x00000000, 0x08000000) 128 MiB RAM, Supervisor-only (Vs=1, Vp=0), RW.
+    const uint32_t bat0u = 0x00000FFEu; // BEPI=0, BL=128M (0x3FF << 2), Vs=1, Vp=0
+    const uint32_t bat0l = 0x00000002u; // BRPN=0, WIMG=0000, PP=2 (RW)
+    // DBAT1: [0x80000000, 0x90000000) 256 MiB KeyLargo MMIO, Supervisor-only, CI+G, RW.
+    const uint32_t bat1u = 0x80001FFEu;
+    const uint32_t bat1l = 0x8000002Au; // WIMG=0101 (I|G), PP=2
+
+    asm volatile(
+        "mtibatl 0, %0; mtibatu 0, %1\n"
+        "mtdbatl 0, %0; mtdbatu 0, %1\n"
+        "mtdbatl 1, %2; mtdbatu 1, %3\n"
+        "isync\n"
+        : : "r"(bat0l), "r"(bat0u), "r"(bat1l), "r"(bat1u));
+
+    // Program SDR1 to our 64 KiB Hashed Page Table (HTABMASK = 0).
+    const uint32_t sdr1 = reinterpret_cast<uint32_t>(&g_htab[0]) & 0xFFFF0000u;
+    asm volatile("sync; mtsdr1 %0; isync" : : "r"(sdr1) : "memory");
+
+    // Initialize Segment Registers SR0..SR15 (Ks=0, Kp=1, N=0, VSID = 0x1000 + sr).
+    for (uint32_t sr = 0; sr < 16; ++sr) {
+        const uint32_t val = (1u << 29) | (0x1000u + sr);
+        asm volatile("mtsrin %0, %1" : : "r"(val), "r"(sr << 28));
+    }
+    asm volatile("isync; tlbia; sync; isync" ::: "memory");
+
+    // Enable IR | DR (MMU on in supervisor mode).
+    uint32_t msr;
+    asm volatile("mfmsr %0" : "=r"(msr));
+    msr |= 0x0030u; // IR | DR
+    asm volatile("mtmsr %0; isync" : : "r"(msr) : "memory");
+}
+
+hal::AspaceId aspace_create() {
+    if (g_aspace_count >= kMaxAspaces) return hal::kInvalidAspace;
+    return static_cast<hal::AspaceId>(++g_aspace_count);
+}
+
+bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if (aspace == 0 || aspace > g_aspace_count) return false;
+    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+
+    const uint32_t vsid = aspace;
+    const uint32_t page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
+    const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu;
+    const uint32_t hash = (vsid ^ page_idx) & 0x3FFu; // 1024 PTEGs in 64 KiB HTAB
+
+    const uint32_t pte0 = (1u << 31) | (vsid << 7) | api; // V=1, H=0
+    const uint32_t wimg = (flags & hal::kMapDevice) ? 0x28u : 0x00u; // CI+G for MMIO
+    const uint32_t pte1 = (static_cast<uint32_t>(pa) & ~0xFFFu) | (1u << 8) | (1u << 7) | wimg | 2u; // R|C|PP=2 (RW)
+
+    uint32_t* pteg = &g_htab[hash * 16]; // 8 PTEs * 2 words = 16 words per PTEG
+    for (size_t i = 0; i < 8; ++i) {
+        if ((pteg[i * 2] & (1u << 31)) == 0 || pteg[i * 2] == pte0) {
+            pteg[i * 2 + 1] = pte1;
+            asm volatile("eieio" ::: "memory");
+            pteg[i * 2] = pte0;
+            asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
+            return true;
+        }
+    }
+    return false;
+}
+
+void aspace_switch(hal::AspaceId aspace) {
+    // Switch Segment Register 1 (0x10000000..0x1FFFFFFF) to VSID = aspace!
+    const uint32_t sr1 = (1u << 29) | (aspace & 0xFFFFFFu); // Kp=1 (user accessible via PP=2)
+    asm volatile("mtsr 1, %0; isync" : : "r"(sr1) : "memory");
+}
+
+void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
+    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    // Flush D-cache & invalidate I-cache for loaded ELF code pages on PowerPC!
+    const uintptr_t start = static_cast<uintptr_t>(pa) & ~31u;
+    const uintptr_t end = static_cast<uintptr_t>(pa) + len;
+    for (uintptr_t a = start; a < end; a += 32) {
+        asm volatile("dcbst 0, %0; sync; icbi 0, %0" : : "r"(a) : "memory");
+    }
+    asm volatile("sync; isync" ::: "memory");
+}
+
+void phys_zero(hal::PhysAddr pa, size_t len) {
+    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+    for (size_t i = 0; i < len; ++i) d[i] = 0;
+}
+
+bool user_range_valid(hal::VirtAddr addr, size_t len) {
+    const uintptr_t end = kUserVirtBase + kUserVirtSize;
+    return addr >= kUserVirtBase && addr <= end && len <= end - addr;
+}
+
+bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
+    if (!user_range_valid(src_user, len)) return false;
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(src_user);
+    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    return true;
+}
+
+bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
+    if (!user_range_valid(dst_user, len)) return false;
+    auto* d = reinterpret_cast<uint8_t*>(dst_user);
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    return true;
+}
+
+struct TrapFrame {
+    uint32_t r[32];
+    uint32_t lr, ctr, cr, xer, srr0, srr1, vector, pad;
+};
+
+static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
+const hal::KernelCallbacks* g_callbacks = nullptr;
+TrapFrame* g_current_task = nullptr;
+hal::AspaceId g_current_aspace = hal::kInvalidAspace;
+
+void register_callbacks(const hal::KernelCallbacks* callbacks) { g_callbacks = callbacks; }
+bool irq_enable(hal::IrqId) { return true; }
+
+void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
+    auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
+    auto* bytes = reinterpret_cast<uint8_t*>(f);
+    for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
+    f->r[1] = static_cast<uint32_t>(user_sp);
+    f->r[3] = static_cast<uint32_t>(arg0);
+    f->srr0 = static_cast<uint32_t>(entry);
+    f->srr1 = 0x0000D030u; // EE | PR | ME | IR | DR
+}
+
+void task_grant_io(hal::TaskContext*) {}
+
+void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
+    g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
+    g_current_aspace = aspace;
+    aspace_switch(aspace);
+}
+
+[[noreturn]] void task_run_current() {
+    aspace_switch(g_current_aspace);
+    hal_enter_user_mode_asm(g_current_task->srr0, g_current_task->r[1], g_current_task->r[3]);
+}
+
+hal::CpuId current_cpu_id() { return 0; }
+bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
+void ipi_send(hal::CpuId) {}
+[[noreturn]] void halt() { for (;;) {} }
+[[noreturn]] void cpu_idle() { halt(); }
+
+// PowerMac mac99 CUDA powerdown sequence (VIA1 at 0x80016000).
+[[noreturn]] void shutdown() {
+    constexpr uintptr_t kB   = kCudaBase + 0x0000;
+    constexpr uintptr_t kSr  = kCudaBase + 0x1400;
+    constexpr uintptr_t kAcr = kCudaBase + 0x1600;
+    constexpr uintptr_t kIfr = kCudaBase + 0x1A00;
+    constexpr uint8_t kTip   = 0x20;
+    constexpr uint8_t kTack  = 0x10;
+    constexpr uint8_t kSrOut = 0x10;
+
+    // Send 2-byte CUDA packet: [0x01 (CUDA_PACKET), 0x0A (CUDA_POWERDOWN)]
+    mmio_w8(kAcr, static_cast<uint8_t>(mmio_r8(kAcr) | kSrOut));
+    mmio_w8(kSr, 0x01);
+    mmio_w8(kB, static_cast<uint8_t>(mmio_r8(kB) & ~kTip));
+    while ((mmio_r8(kIfr) & 0x04) == 0) {}
+    mmio_w8(kSr, 0x0A);
+    mmio_w8(kB, static_cast<uint8_t>(mmio_r8(kB) ^ kTack));
+    while ((mmio_r8(kIfr) & 0x04) == 0) {}
+    mmio_w8(kB, static_cast<uint8_t>(mmio_r8(kB) | kTip | kTack));
+    halt();
+}
+
+} // namespace
+
+extern "C" void hal_trap_handler(TrapFrame* frame) {
+    if (g_current_task) *g_current_task = *frame;
+    TrapFrame* caller = g_current_task;
+
+    if (frame->vector == 0x900) { // Decrementer timer interrupt
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (g_current_task) *frame = *g_current_task;
+        return;
+    }
+
+    if (frame->vector == 0xC00) { // System Call (sc)
+        if (g_callbacks && g_callbacks->on_syscall) {
+            intptr_t res = g_callbacks->on_syscall(frame->r[0], frame->r[3], frame->r[4], frame->r[5]);
+            if (caller) caller->r[3] = static_cast<uint32_t>(res);
+            else frame->r[3] = static_cast<uint32_t>(res);
+        } else if (caller) {
+            caller->r[3] = static_cast<uint32_t>(-1);
+        }
+        if (g_current_task) *frame = *g_current_task;
+        return;
+    }
+
+    uint32_t dar = 0;
+    asm volatile("mfdar %0" : "=r"(dar));
+    if (g_callbacks && g_callbacks->on_user_fault) {
+        g_callbacks->on_user_fault(frame->vector, frame->srr0, dar);
+    }
+    halt();
+}
+
+extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
+    // Store kernel trap stack in SPRG2 and install PowerPC exception vectors.
+    const uint32_t trap_sp = reinterpret_cast<uint32_t>(_trap_stack_top);
+    asm volatile("mtsprg 2, %0" : : "r"(trap_sp));
+
+    install_vector(0x300, hal_vec_dsi);
+    install_vector(0x400, hal_vec_isi);
+    install_vector(0x700, hal_vec_prog);
+    install_vector(0x900, hal_vec_dec);
+    install_vector(0xC00, hal_vec_sc);
+
+    init_ppc_mmu();
+
+    // 128 MiB RAM: reserve [0x00000000, 0x01800000) (24 MiB for vectors + kernel), usable = 104 MiB.
+    g_mem_regions[0] = hal::MemRegion{
+        .base = 0x01800000ULL,
+        .size = 104ULL * 1024 * 1024,
+        .kind = hal::kMemUsable,
+        .reserved = 0,
+    };
+
+    g_boot_modules[0] = hal::BootModule{"cons-srv", g_mod_cons_srv_start, static_cast<size_t>(g_mod_cons_srv_end - g_mod_cons_srv_start)};
+    g_boot_modules[1] = hal::BootModule{"blk-srv",  g_mod_blk_srv_start,  static_cast<size_t>(g_mod_blk_srv_end - g_mod_blk_srv_start)};
+    g_boot_modules[2] = hal::BootModule{"fs-srv",   g_mod_fs_srv_start,   static_cast<size_t>(g_mod_fs_srv_end - g_mod_fs_srv_start)};
+    g_boot_modules[3] = hal::BootModule{"net-srv",  g_mod_net_srv_start,  static_cast<size_t>(g_mod_net_srv_end - g_mod_net_srv_start)};
+    g_boot_modules[4] = hal::BootModule{"hello",    g_mod_hello_start,    static_cast<size_t>(g_mod_hello_end - g_mod_hello_start)};
+    g_boot_modules[5] = hal::BootModule{"sh",       g_mod_sh_start,       static_cast<size_t>(g_mod_sh_end - g_mod_sh_start)};
+
+    const hal::HalOps ops{
+        .console_putc = console_putc,
+        .console_write = console_write,
+        .timer_now = timer_now,
+        .timer_set_next = timer_set_next,
+        .register_callbacks = register_callbacks,
+        .irq_enable = irq_enable,
+        .aspace_create = aspace_create,
+        .aspace_map_page = aspace_map_page,
+        .aspace_switch = aspace_switch,
+        .phys_write = phys_write,
+        .phys_zero = phys_zero,
+        .copy_from_user = copy_from_user,
+        .copy_to_user = copy_to_user,
+        .task_init_context = task_init_context,
+        .task_grant_io = task_grant_io,
+        .task_set_current = task_set_current,
+        .task_run_current = task_run_current,
+        .cpu_id = current_cpu_id,
+        .cpu_start = cpu_start,
+        .ipi_send = ipi_send,
+        .cpu_idle = cpu_idle,
+        .halt = halt,
+        .shutdown = shutdown,
+    };
+
+    const hal::BootInfo boot{
+        .abi_version = hal::kAbiVersion,
+        .word_bits = 32,
+        .boot_cpu_id = 0,
+        .page_size = 4096,
+        .platform_blob = static_cast<hal::PhysAddr>(of_entry),
+        .timer_freq_hz = kPpcTimebaseHz,
+        .user_vbase = kUserVirtBase,
+        .user_vsize = kUserVirtSize,
+        .mem_regions = g_mem_regions,
+        .mem_region_count = 1,
+        .modules = g_boot_modules,
+        .module_count = 6,
+        .cpu_count = 1,
+        .console_kind = 4, // kConsoleEsccMmio
+        .console_io_port = 0,
+        .console_irq = 1,
+        .reserved_pad = 0,
+        .console_phys = kEsccPage,
+        .blk_mmio_phys = 0,
+        .net_mmio_phys = 0,
+        .arch_name = "ppc32",
+        .platform_name = "mac99",
+    };
+
+    ukernel_main(ops, boot);
+}

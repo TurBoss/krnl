@@ -51,11 +51,12 @@ To avoid per-operation trap and context-switch overhead, user processes communic
 
 - **Language:** Lightweight (embedded / freestanding) C++ — no exceptions, no RTTI, and no dynamic runtime dependencies, leveraging strong types, `constexpr`, and zero-overhead abstractions.
 - **Current Bring-Up Targets:**
-  - `riscv64` / `qemu-virt` (OpenSBI, 2-core SMP via SBI HSM/IPI, Sv39 per-process paging, user-space 16550A UART + VirtIO-MMIO v2 block DMA): `make ARCH=riscv64 run`
-  - `aarch64` / `qemu-virt` (2-core SMP via PSCI/GICv2 SGI, 39-bit per-process paging, user-space PL011 UART + VirtIO-MMIO v2 block DMA): `make ARCH=aarch64 run`
+  - `riscv64` / `qemu-virt` (OpenSBI, 2-core SMP via SBI HSM/IPI + Core 1 U-mode, Sv39 paging, user-space 16550A UART + VirtIO-MMIO v2 blk & net DMA): `make ARCH=riscv64 run`
+  - `aarch64` / `qemu-virt` (2-core SMP via PSCI/GICv2 SGI + Core 1 U-mode, 39-bit paging, user-space PL011 UART + VirtIO-MMIO v2 blk & net DMA): `make ARCH=aarch64 run`
   - `x86` (32-bit `i386`) / `pc-bios` (Multiboot, GDT/TSS, per-process paging, 8259A PIC, 8253/8254 PIT, user-space COM1 IOPL=3): `make ARCH=x86 run`
-  - `x86_64` / `efi` (UEFI `BOOTX64.EFI` via OVMF, `ExitBootServices`, 64-bit GDT/TSS, 4-level per-process paging, user-space COM1 IOPL=3): `make ARCH=x86_64 run`
-- **Automated Smoke Test:** `make test` builds and runs all four targets in QEMU, verifying PMM, ELF loading, per-process address spaces, 2-core SMP IPIs & `/dev/remote`, Plan 9 `bind`, zero-copy SHM IPC, user-space UART (`cons-srv`), and user-space VirtIO block DMA (`blk-srv`).
+  - `x86_64` / `efi` (UEFI `BOOTX64.EFI` via OVMF, `ExitBootServices`, 64-bit GDT/TSS, 4-level paging, user-space COM1 IOPL=3): `make ARCH=x86_64 run`
+  - `ppc32` (32-bit big-endian PowerPC G4) / `mac99` (OpenBIOS, Book-S BAT + 64 KiB Hashed Page Table + Segment Register VSID aspaces, Decrementer timer, user-space KeyLargo ESCC Z8530 UART, CUDA poweroff): `make ARCH=ppc32 run`
+- **Automated Smoke Test:** `make test` runs all five targets in QEMU, verifying PMM, ELF loading, per-process address spaces, 2-core SMP IPIs & Core 1 U-mode, Plan 9 `bind`, `kSpawn`, IRQ delegation, zero-copy SHM IPC, user-space UART (`cons-srv`), USTAR FS (`fs-srv`), VirtIO block (`blk-srv`), VirtIO net (`net-srv`), and Plan 9 shell (`sh`).
 - **Per-ISA Decoupled Build:** `ukernel` compiles once per ISA into `build/<arch>/libukernel.a` and links against board-specific HALs strictly through `hal::HalOps` and `hal::BootInfo`.
 - **32-Bit & Cross-Architecture Portability:** Built from day one with explicit fixed-width types (`uint32_t`, `uint64_t`, `uintptr_t`, `size_t`) and word-size-agnostic HAL/microkernel interfaces so 32-bit targets remain first-class alongside 64-bit targets.
 

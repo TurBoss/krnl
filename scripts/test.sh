@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TARGETS=(riscv64 aarch64 x86 x86_64)
+TARGETS=(riscv64 aarch64 x86 x86_64 ppc32)
 
 for arch in "${TARGETS[@]}"; do
     echo "=== Testing ARCH=${arch} ==="

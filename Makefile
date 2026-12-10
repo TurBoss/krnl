@@ -43,6 +43,15 @@ else ifeq ($(ARCH),x86)
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-i386
   QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M
+else ifeq ($(ARCH),ppc32)
+  PLATFORM    ?= mac99
+  TRIPLE      := powerpc-unknown-none-elf
+  USER_TRIPLE := powerpc-unknown-none-elf
+  ARCHFLAGS   := -mcpu=7400 -msoft-float -mbig-endian
+  USER_AFLAGS := -mcpu=7400 -msoft-float -mbig-endian
+  USER_LD     := user/user32.ld
+  QEMU        := qemu-system-ppc
+  QEMUFLAGS   := -machine mac99 -nographic -m 128M
 else ifeq ($(ARCH),x86_64)
   PLATFORM    ?= efi
   TRIPLE      := x86_64-unknown-windows
