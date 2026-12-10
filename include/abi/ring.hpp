@@ -8,19 +8,23 @@ namespace abi {
 inline constexpr uint32_t kRingCapacity = 16; // Power of two
 inline constexpr uint32_t kRingMask = kRingCapacity - 1;
 
-// Minimal syscall numbers (passed in arch syscall register, e.g., a7 on RISC-V).
+// Minimal syscall numbers (passed in arch syscall register).
 enum class Syscall : uint32_t {
-    kRingEnter = 1, // a0 = user ring addr, a1 = flags
+    kRingEnter = 1, // arg0 = user ring addr, arg1 = flags
 };
 
-// Plan 9-style uniform operations submitted via the io_uring-style SQ.
+// Plan 9-style uniform operations + multi-server IPC opcodes submitted via SQ.
 enum class OpCode : uint8_t {
-    kNop   = 0,
-    kOpen  = 1, // addr = path ptr, len = path len, op_flags = OpenFlags -> result = fd
-    kRead  = 2, // handle = fd, addr = buf ptr, len = max bytes, offset = offset -> result = bytes read
-    kWrite = 3, // handle = fd, addr = buf ptr, len = bytes, offset = offset -> result = bytes written
-    kClose = 4, // handle = fd -> result = 0
-    kExit  = 5, // op_flags = exit code (does not return)
+    kNop            = 0,
+    kOpen           = 1, // addr = path ptr, len = path len, op_flags = OpenFlags -> result = fd
+    kRead           = 2, // handle = fd, addr = buf ptr, len = max bytes, offset = offset -> result = bytes read
+    kWrite          = 3, // handle = fd, addr = buf ptr, len = bytes, offset = offset -> result = bytes written
+    kClose          = 4, // handle = fd -> result = 0
+    kExit           = 5, // op_flags = exit code
+    kServe          = 6, // addr = service path, len = path len -> result = endpoint handle
+    kIpcRecv        = 7, // handle = endpoint, addr = IpcMsg* buf, len = sizeof(IpcMsg) -> result = bytes or kErrAgain
+    kIpcReply       = 8, // handle = req_id, op_flags = status -> result = 0
+    kHwConsoleWrite = 9, // capability-gated raw console output (cons-srv only)
 };
 
 enum OpenFlags : uint32_t {
@@ -36,6 +40,16 @@ enum ErrCode : int32_t {
     kErrPerm     = -4,
     kErrNoMem    = -5,
     kErrNotImpl  = -6,
+    kErrAgain    = -7,
+};
+
+// Fixed-width IPC message delivered from microkernel to a user-space Plan 9 server.
+struct IpcMsg {
+    uint32_t req_id;
+    uint32_t client_id;
+    uint32_t op;
+    uint32_t len;
+    char     data[128];
 };
 
 // Fixed-width 64-byte Submission Queue Entry (identical layout on 32-bit and 64-bit).

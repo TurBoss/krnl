@@ -59,25 +59,24 @@ abi::Sqe make_sqe(abi::OpCode op,
     return sqe;
 }
 
-int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
-    ring_push(ring, make_sqe(abi::OpCode::kOpen, 0,
-                             reinterpret_cast<uintptr_t>(path),
-                             static_cast<uint32_t>(cstr_len(path)),
-                             flags, 1));
+int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
+    ring_push(ring, sqe);
     abi::sys_ring_enter(&ring, 0);
-
     abi::Cqe cqe;
     return ring_pop_cqe(ring, cqe) ? cqe.result : abi::kErrInval;
 }
 
-int32_t p9_read(abi::IoRing& ring, int32_t fd, void* buf, size_t len) {
-    ring_push(ring, make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
-                             reinterpret_cast<uintptr_t>(buf),
-                             static_cast<uint32_t>(len), 0, 2));
-    abi::sys_ring_enter(&ring, 0);
+int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
+    return ring_call(ring, make_sqe(abi::OpCode::kOpen, 0,
+                                    reinterpret_cast<uintptr_t>(path),
+                                    static_cast<uint32_t>(cstr_len(path)),
+                                    flags, 1));
+}
 
-    abi::Cqe cqe;
-    return ring_pop_cqe(ring, cqe) ? cqe.result : abi::kErrInval;
+int32_t p9_read(abi::IoRing& ring, int32_t fd, void* buf, size_t len) {
+    return ring_call(ring, make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                                    reinterpret_cast<uintptr_t>(buf),
+                                    static_cast<uint32_t>(len), 0, 2));
 }
 
 void queue_write(abi::IoRing& ring, int32_t fd, const char* msg, uint64_t tag) {
@@ -120,30 +119,72 @@ size_t append_uint(char* out, size_t pos, uint64_t value) {
     return pos;
 }
 
-} // namespace
+// Task 0: User-space console server (cons-srv) serving /dev/cons via IPC.
+void run_console_server(abi::IoRing& ring) {
+    static constexpr char kPath[] = "/dev/cons";
+    const int32_t ep = ring_call(ring, make_sqe(abi::OpCode::kServe, 0,
+                                                reinterpret_cast<uintptr_t>(kPath),
+                                                sizeof(kPath) - 1, 0, 100));
+    static constexpr char kReady[] = "[cons-srv] serving /dev/cons in U-mode\n";
+    ring_call(ring, make_sqe(abi::OpCode::kHwConsoleWrite, 0,
+                             reinterpret_cast<uintptr_t>(kReady),
+                             sizeof(kReady) - 1, 0, 101));
 
-extern "C" [[gnu::section(".text.user_entry")]] void user_main(uintptr_t task_id) {
-    abi::IoRing ring;
-    ring_init(ring);
+    abi::IpcMsg msg;
+    for (;;) {
+        const int32_t r = ring_call(ring, make_sqe(abi::OpCode::kIpcRecv,
+                                                   static_cast<uint32_t>(ep),
+                                                   reinterpret_cast<uintptr_t>(&msg),
+                                                   sizeof(msg), 0, 102));
+        if (r > 0) {
+            // Batch hardware console write + IPC reply in one ring_enter.
+            ring_push(ring, make_sqe(abi::OpCode::kHwConsoleWrite, 0,
+                                     reinterpret_cast<uintptr_t>(msg.data),
+                                     msg.len, 0, 103));
+            ring_push(ring, make_sqe(abi::OpCode::kIpcReply, msg.req_id,
+                                     0, 0, abi::kErrOk, 104));
+            abi::sys_ring_enter(&ring, 0);
+            abi::Cqe cqe;
+            while (ring_pop_cqe(ring, cqe)) {
+            }
+        }
+    }
+}
 
-    const int32_t cons_fd = p9_open(ring, "/dev/cons", abi::kOpenWrite);
+// Task 1 & 2: Unprivileged user clients communicating with cons-srv via /dev/cons.
+void run_client(abi::IoRing& ring, uintptr_t task_id) {
+    // Verify capability enforcement: unprivileged client cannot call kHwConsoleWrite.
+    static constexpr char kDenied[] = "denied";
+    const int32_t cap_check = ring_call(ring, make_sqe(abi::OpCode::kHwConsoleWrite, 0,
+                                                       reinterpret_cast<uintptr_t>(kDenied),
+                                                       sizeof(kDenied) - 1, 0, 99));
+
+    // Wait until cons-srv has registered /dev/cons.
+    int32_t cons_fd = abi::kErrNoEnt;
+    while (cons_fd < 0) {
+        cons_fd = p9_open(ring, "/dev/cons", abi::kOpenWrite);
+    }
     const int32_t ticks_fd = p9_open(ring, "/dev/ticks", abi::kOpenRead);
 
-    char hello[80];
+    char hello[96];
     size_t pos = 0;
     pos = append_str(hello, pos, "[user #");
     pos = append_uint(hello, pos, task_id);
-    pos = append_str(hello, pos, "] Hello from preemptive U-mode via io_uring!\n");
+    pos = append_str(hello, pos, "] Hello via cons-srv IPC! (direct_hw=");
+    if (cap_check == abi::kErrPerm) {
+        pos = append_str(hello, pos, "EPERM");
+    } else {
+        pos = append_str(hello, pos, "ERR");
+    }
+    pos = append_str(hello, pos, ")\n");
     hello[pos] = '\0';
 
     queue_write(ring, cons_fd, hello, 10);
     abi::sys_ring_enter(&ring, 0);
-
     abi::Cqe cqe;
     while (ring_pop_cqe(ring, cqe)) {
     }
 
-    // Spin-read /dev/ticks until 4 timer ticks have elapsed (preempted across tasks).
     uint64_t ticks = 0;
     while (ticks < 4) {
         p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
@@ -158,7 +199,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void user_main(uintptr_t task_id
     pos = append_str(done, pos, "\n");
     done[pos] = '\0';
 
-    // Batch final write, close both fds, and exit in a single ring_enter.
     queue_write(ring, cons_fd, done, 20);
     queue_close(ring, ticks_fd, 21);
     queue_close(ring, cons_fd, 22);
@@ -166,5 +206,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void user_main(uintptr_t task_id
     abi::sys_ring_enter(&ring, 0);
 
     for (;;) {
+    }
+}
+
+} // namespace
+
+extern "C" [[gnu::section(".text.user_entry")]] void user_main(uintptr_t task_id) {
+    abi::IoRing ring;
+    ring_init(ring);
+
+    if (task_id == 0) {
+        run_console_server(ring);
+    } else {
+        run_client(ring, task_id);
     }
 }

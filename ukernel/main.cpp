@@ -59,45 +59,98 @@ bool str_eq(const char* a, size_t a_len, const char* b) {
     return i == a_len && b[i] == '\0';
 }
 
-// Per-task Plan 9-style file descriptor table and preemptive scheduler state.
+// Capability bits enforced by the microkernel.
+constexpr uint32_t kCapConsole = 1u << 0;
+constexpr uint32_t kCapServer  = 1u << 1;
+
+// Per-task Plan 9-style file descriptor table.
 enum class FdKind : uint8_t {
-    kNone = 0,
-    kConsole = 1,
-    kTicks = 2,
+    kNone    = 0,
+    kService = 1, // Bound to a user-space server endpoint
+    kTicks   = 2,
 };
 
 struct FdEntry {
     FdKind kind;
+    uint8_t service_idx;
     uint32_t flags;
 };
 
 enum class TaskState : uint8_t {
-    kUnused = 0,
+    kUnused   = 0,
     kRunnable = 1,
-    kExited = 2,
+    kExited   = 2,
 };
 
 constexpr size_t kMaxFds = 8;
 constexpr size_t kMaxTasks = 4;
+constexpr size_t kMaxServices = 4;
+constexpr size_t kServiceQueueCap = 8;
+
+struct ServiceEndpoint {
+    bool active;
+    char path[32];
+    size_t path_len;
+    uint32_t owner_task_idx;
+    abi::IpcMsg queue[kServiceQueueCap];
+    uint32_t head;
+    uint32_t tail;
+};
 
 struct Task {
     hal::TaskContext ctx;
     FdEntry fds[kMaxFds];
     uint32_t id;
+    uint32_t caps;
     uint32_t exit_code;
+    bool is_server;
     TaskState state;
 };
 
 Task g_tasks[kMaxTasks];
+ServiceEndpoint g_services[kMaxServices];
 size_t g_task_count = 0;
 size_t g_current_idx = 0;
 uint32_t g_context_switches = 0;
+uint32_t g_next_req_id = 1;
+uint32_t g_ipc_replies = 0;
 
 Task* current_task() {
     return &g_tasks[g_current_idx];
 }
 
+bool any_pending_service_msgs() {
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        if (g_services[i].active && g_services[i].head != g_services[i].tail) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool any_client_runnable() {
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (!g_tasks[i].is_server && g_tasks[i].state == TaskState::kRunnable) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void schedule_next() {
+    if (!any_client_runnable() && !any_pending_service_msgs()) {
+        kwrite("[ukernel] all client tasks exited (switches=");
+        kwrite_uint(g_context_switches);
+        kwrite(", ipc_replies=");
+        kwrite_uint(g_ipc_replies);
+        kwrite(", timer_ticks=");
+        kwrite_uint(g_timer_ticks);
+        kwrite("). Shutting down.\n");
+        g_hal->shutdown();
+        for (;;) {
+        }
+    }
+
     for (size_t step = 1; step <= g_task_count; ++step) {
         const size_t next = (g_current_idx + step) % g_task_count;
         if (g_tasks[next].state == TaskState::kRunnable) {
@@ -109,23 +162,38 @@ void schedule_next() {
             return;
         }
     }
-
-    // No runnable tasks left: clean shutdown.
-    kwrite("[ukernel] all user tasks exited (switches=");
-    kwrite_uint(g_context_switches);
-    kwrite(", timer_ticks=");
-    kwrite_uint(g_timer_ticks);
-    kwrite("). Shutting down.\n");
-    g_hal->shutdown();
-    for (;;) {
-    }
 }
 
-int32_t alloc_fd(Task* t, FdKind kind, uint32_t flags) {
+int32_t alloc_fd(Task* t, FdKind kind, uint8_t service_idx, uint32_t flags) {
     for (size_t i = 0; i < kMaxFds; ++i) {
         if (t->fds[i].kind == FdKind::kNone) {
             t->fds[i].kind = kind;
+            t->fds[i].service_idx = service_idx;
             t->fds[i].flags = flags;
+            return static_cast<int32_t>(i);
+        }
+    }
+    return abi::kErrNoMem;
+}
+
+int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
+    if ((t->caps & kCapServer) == 0) {
+        return abi::kErrPerm;
+    }
+    if (sqe.len == 0 || sqe.len >= sizeof(g_services[0].path)) {
+        return abi::kErrInval;
+    }
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        if (!g_services[i].active) {
+            if (!g_hal->copy_from_user(g_services[i].path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+                return abi::kErrPerm;
+            }
+            g_services[i].path[sqe.len] = '\0';
+            g_services[i].path_len = sqe.len;
+            g_services[i].owner_task_idx = static_cast<uint32_t>(g_current_idx);
+            g_services[i].head = 0;
+            g_services[i].tail = 0;
+            g_services[i].active = true;
             return static_cast<int32_t>(i);
         }
     }
@@ -142,11 +210,14 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe) {
     }
     path[sqe.len] = '\0';
 
-    if (str_eq(path, sqe.len, "/dev/cons")) {
-        return alloc_fd(t, FdKind::kConsole, sqe.op_flags);
+    // Check registered user-space Plan 9 servers first (e.g., /dev/cons -> cons-srv).
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        if (g_services[i].active && str_eq(path, sqe.len, g_services[i].path)) {
+            return alloc_fd(t, FdKind::kService, static_cast<uint8_t>(i), sqe.op_flags);
+        }
     }
     if (str_eq(path, sqe.len, "/dev/ticks")) {
-        return alloc_fd(t, FdKind::kTicks, sqe.op_flags);
+        return alloc_fd(t, FdKind::kTicks, 0, sqe.op_flags);
     }
     return abi::kErrNoEnt;
 }
@@ -159,23 +230,28 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     if ((fd.flags & abi::kOpenWrite) == 0) {
         return abi::kErrPerm;
     }
-    if (fd.kind != FdKind::kConsole) {
+    if (fd.kind != FdKind::kService || fd.service_idx >= kMaxServices || !g_services[fd.service_idx].active) {
         return abi::kErrInval;
     }
 
-    char buf[128];
-    uint32_t remaining = sqe.len;
-    uint64_t user_ptr = sqe.addr;
-    while (remaining > 0) {
-        size_t chunk = remaining > sizeof(buf) ? sizeof(buf) : remaining;
-        if (!g_hal->copy_from_user(buf, static_cast<hal::VirtAddr>(user_ptr), chunk)) {
-            return abi::kErrPerm;
-        }
-        g_hal->console_write(buf, chunk);
-        user_ptr += chunk;
-        remaining -= static_cast<uint32_t>(chunk);
+    ServiceEndpoint& svc = g_services[fd.service_idx];
+    if (svc.tail - svc.head >= kServiceQueueCap) {
+        return abi::kErrAgain;
     }
-    return static_cast<int32_t>(sqe.len);
+    uint32_t len = sqe.len;
+    if (len > sizeof(abi::IpcMsg::data)) {
+        len = sizeof(abi::IpcMsg::data);
+    }
+    abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+    msg.req_id = g_next_req_id++;
+    msg.client_id = t->id;
+    msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
+    msg.len = len;
+    if (len > 0 && !g_hal->copy_from_user(msg.data, static_cast<hal::VirtAddr>(sqe.addr), len)) {
+        return abi::kErrPerm;
+    }
+    ++svc.tail;
+    return static_cast<int32_t>(len);
 }
 
 int32_t handle_read(Task* t, const abi::Sqe& sqe) {
@@ -208,7 +284,57 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
-int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* exited_out) {
+int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle >= kMaxServices || !g_services[sqe.handle].active) {
+        return abi::kErrBadFd;
+    }
+    ServiceEndpoint& svc = g_services[sqe.handle];
+    if (svc.owner_task_idx != g_current_idx) {
+        return abi::kErrPerm;
+    }
+    if (sqe.len < sizeof(abi::IpcMsg)) {
+        return abi::kErrInval;
+    }
+    if (svc.head == svc.tail) {
+        return abi::kErrAgain;
+    }
+    const abi::IpcMsg& msg = svc.queue[svc.head % kServiceQueueCap];
+    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &msg, sizeof(msg))) {
+        return abi::kErrPerm;
+    }
+    ++svc.head;
+    (void)t;
+    return static_cast<int32_t>(sizeof(msg));
+}
+
+int32_t handle_ipc_reply(Task* t, const abi::Sqe& /*sqe*/) {
+    if ((t->caps & kCapServer) == 0) {
+        return abi::kErrPerm;
+    }
+    ++g_ipc_replies;
+    return abi::kErrOk;
+}
+
+int32_t handle_hw_console_write(Task* t, const abi::Sqe& sqe) {
+    if ((t->caps & kCapConsole) == 0) {
+        return abi::kErrPerm;
+    }
+    char buf[128];
+    uint32_t remaining = sqe.len;
+    uint64_t user_ptr = sqe.addr;
+    while (remaining > 0) {
+        size_t chunk = remaining > sizeof(buf) ? sizeof(buf) : remaining;
+        if (!g_hal->copy_from_user(buf, static_cast<hal::VirtAddr>(user_ptr), chunk)) {
+            return abi::kErrPerm;
+        }
+        g_hal->console_write(buf, chunk);
+        user_ptr += chunk;
+        remaining -= static_cast<uint32_t>(chunk);
+    }
+    return static_cast<int32_t>(sqe.len);
+}
+
+int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
             return abi::kErrOk;
@@ -220,6 +346,19 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* exited_out) {
             return handle_write(t, sqe);
         case abi::OpCode::kClose:
             return handle_close(t, sqe);
+        case abi::OpCode::kServe:
+            return handle_serve(t, sqe);
+        case abi::OpCode::kIpcRecv: {
+            int32_t res = handle_ipc_recv(t, sqe);
+            if (res == abi::kErrAgain) {
+                *should_resched = true;
+            }
+            return res;
+        }
+        case abi::OpCode::kIpcReply:
+            return handle_ipc_reply(t, sqe);
+        case abi::OpCode::kHwConsoleWrite:
+            return handle_hw_console_write(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
@@ -228,7 +367,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* exited_out) {
             kwrite(" exited (code=");
             kwrite_uint(t->exit_code);
             kwrite(")\n");
-            *exited_out = true;
+            *should_resched = true;
             return abi::kErrOk;
     }
     return abi::kErrNotImpl;
@@ -245,13 +384,13 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     }
 
     intptr_t processed = 0;
-    bool exited = false;
-    while (ring.sq_head != ring.sq_tail && !exited) {
+    bool should_resched = false;
+    while (ring.sq_head != ring.sq_tail && !should_resched) {
         const uint32_t sq_idx = ring.sq_head & ring.mask;
         const abi::Sqe sqe = ring.sq[sq_idx];
         ++ring.sq_head;
 
-        const int32_t res = dispatch_sqe(t, sqe, &exited);
+        const int32_t res = dispatch_sqe(t, sqe, &should_resched);
 
         const uint32_t cq_idx = ring.cq_tail & ring.mask;
         ring.cq[cq_idx] = abi::Cqe{
@@ -266,7 +405,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     if (!g_hal->copy_to_user(ring_user_addr, &ring, sizeof(ring))) {
         return abi::kErrPerm;
     }
-    if (exited) {
+    if (should_resched) {
         schedule_next();
     }
     return processed;
@@ -304,7 +443,8 @@ const hal::KernelCallbacks g_callbacks{
     .on_user_fault = on_user_fault,
 };
 
-bool spawn_user_task(const hal::BootInfo& boot, uint32_t id, hal::VirtAddr entry) {
+bool spawn_user_task(const hal::BootInfo& boot, uint32_t id, hal::VirtAddr entry,
+                     uint32_t caps, bool is_server) {
     if (g_task_count >= kMaxTasks) {
         return false;
     }
@@ -319,15 +459,19 @@ bool spawn_user_task(const hal::BootInfo& boot, uint32_t id, hal::VirtAddr entry
 
     Task& t = g_tasks[g_task_count++];
     t.id = id;
+    t.caps = caps;
     t.exit_code = 0;
+    t.is_server = is_server;
     t.state = TaskState::kRunnable;
     for (size_t i = 0; i < kMaxFds; ++i) {
         t.fds[i].kind = FdKind::kNone;
+        t.fds[i].service_idx = 0;
         t.fds[i].flags = 0;
     }
     g_hal->task_init_context(&t.ctx, entry, stack_va + boot.page_size - 16, id);
     kwrite("[ukernel] spawned task #");
     kwrite_uint(id);
+    kwrite(is_server ? " (server)" : " (client)");
     kwrite(" stack_va=");
     kwrite_hex(stack_va);
     kwrite(" -> pa=");
@@ -360,16 +504,18 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     kwrite_uint(g_pmm.free_pages());
     kwrite("\n");
 
-    // Spawn two concurrent user-mode tasks with dynamically allocated 4 KiB stacks.
-    spawn_user_task(boot, 0, boot.init_user_entry);
-    spawn_user_task(boot, 1, boot.init_user_entry);
+    // Task 0: user-space console server (owns kCapConsole | kCapServer).
+    // Task 1 & 2: unprivileged user clients (caps = 0; must use IPC to /dev/cons).
+    spawn_user_task(boot, 0, boot.init_user_entry, kCapConsole | kCapServer, true);
+    spawn_user_task(boot, 1, boot.init_user_entry, 0, false);
+    spawn_user_task(boot, 2, boot.init_user_entry, 0, false);
 
     g_current_idx = 0;
     ops.task_set_current(&g_tasks[0].ctx);
     ops.register_callbacks(&g_callbacks);
     ops.timer_set_next(ops.timer_now() + g_tick_interval);
 
-    kwrite("[ukernel] starting preemptive multi-tasking...\n");
+    kwrite("[ukernel] starting multi-server user space...\n");
     ops.task_run_current();
 
     for (;;) {
