@@ -1472,9 +1472,114 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         unlink_ok = (ur == 0 && chk == abi::kErrNoEnt);
     }
 
+    // 4. Rename /ext2/work/note.txt -> /ext2/work/note2.txt and verify readback.
+    static constexpr char kNote2[] = "/ext2/work/note2.txt";
+    bool rename_ok = false;
+    {
+        abi::Sqe rn = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(kNote),
+                                    sizeof(kNote) - 1, 0, 240);
+        rn.aux[0] = reinterpret_cast<uintptr_t>(kNote2);
+        rn.aux[1] = sizeof(kNote2) - 1;
+        int32_t rr = abi::kErrAgain;
+        while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rn);
+        if (rr == 0 && usr::open(ring, kNote, abi::kOpenRead) == abi::kErrNoEnt) {
+            const int32_t r2 = usr::open(ring, kNote2, abi::kOpenRead);
+            if (r2 >= 0) {
+                shm_buf[2560] = '\0';
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(r2), 0, 64, 0, 241);
+                rd.flags = abi::kSqeFlagShm;
+                rd.aux[0] = shm_id;
+                rd.offset = 2560;
+                while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+                usr::close(ring, r2);
+                rename_ok = (shm_buf[2560] == 'w' && shm_buf[2579] == '2');
+            }
+        }
+    }
+
+    // 5. Copy >12 KiB ELF (/boot/hello -> /ext2/bin/hello) using single-indirect blocks and execute it!
+    static constexpr char kBinDir[]   = "/ext2/bin";
+    static constexpr char kBinHello[] = "/ext2/bin/hello";
+    {
+        int32_t br = abi::kErrAgain;
+        while (br == abi::kErrAgain) {
+            br = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
+                                                    reinterpret_cast<uintptr_t>(kBinDir),
+                                                    sizeof(kBinDir) - 1, 0, 242));
+        }
+    }
+    size_t total = 0;
+    bool cp_ok = false;
+    {
+        const int32_t sfd = usr::open(ring, "/boot/hello", abi::kOpenRead);
+        const int32_t dfd = usr::open(ring, kBinHello, abi::kOpenWrite | abi::kOpenCreate);
+        if (sfd >= 0 && dfd >= 0) {
+            cp_ok = true;
+            while (total < 65536) {
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd),
+                                            reinterpret_cast<uintptr_t>(shm_buf + 2560),
+                                            1536, 0, 243);
+                rd.aux[1] = total;
+                const int32_t n = usr::ring_call(ring, rd);
+                if (n <= 0) break;
+                abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
+                                            0, static_cast<uint32_t>(n), 0, 244);
+                wr.flags = abi::kSqeFlagShm;
+                wr.aux[0] = shm_id;
+                wr.offset = 2560;
+                wr.aux[1] = total;
+                int32_t r = abi::kErrAgain;
+                while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
+                if (r < 0) { cp_ok = false; break; }
+                abi::StatInfo dst_st{};
+                int32_t sr = abi::kErrAgain;
+                while (sr == abi::kErrAgain) {
+                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(kBinHello),
+                                                sizeof(kBinHello) - 1, 0, 244);
+                    sq.aux[0] = reinterpret_cast<uintptr_t>(&dst_st);
+                    sr = usr::ring_call(ring, sq);
+                }
+                total += static_cast<size_t>(n);
+            }
+        }
+        if (sfd >= 0) usr::close(ring, sfd);
+        if (dfd >= 0) usr::close(ring, dfd);
+    }
+    int32_t exec_rc = -1;
+    if (cp_ok && total > 12288) {
+        uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(total));
+        const int32_t rfd = elf_buf ? usr::open(ring, kBinHello, abi::kOpenRead) : -1;
+        size_t rtot = 0;
+        if (rfd >= 0) {
+            while (rtot < total) {
+                const size_t chunk = (total - rtot > 1536) ? 1536 : (total - rtot);
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd),
+                                            0, static_cast<uint32_t>(chunk), 0, 245);
+                rd.flags = abi::kSqeFlagShm;
+                rd.aux[0] = shm_id;
+                rd.offset = 2560;
+                rd.aux[1] = rtot;
+                int32_t n = abi::kErrAgain;
+                while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+                if (n <= 0) break;
+                for (int32_t i = 0; i < n; ++i) elf_buf[rtot + static_cast<size_t>(i)] = static_cast<uint8_t>(shm_buf[2560 + i]);
+                rtot += static_cast<size_t>(n);
+            }
+            usr::close(ring, rfd);
+        }
+        if (rtot == total) {
+            const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                   reinterpret_cast<uintptr_t>(elf_buf),
+                                                                   static_cast<uint32_t>(rtot),
+                                                                   2u | abi::kSpawnElfBuf, 246));
+            if (tid >= 0) exec_rc = usr::wait(ring, tid);
+        }
+        if (elf_buf) usr::free(elf_buf);
+    }
+
     sh_print(ring, cons_fd, shm_id, shm_buf,
-             (host_ok && mkdir_ok && wr_ok && unlink_ok)
-                 ? "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK)\n"
+             (host_ok && mkdir_ok && wr_ok && unlink_ok && rename_ok && exec_rc == 0)
+                 ? "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0)\n"
                  : "[sh] ext2_rw FAIL\n");
 }
 

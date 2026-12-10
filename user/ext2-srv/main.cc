@@ -824,6 +824,54 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     fs.free_inode(rem_ino);
                 }
             }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+            const char* src = msg.data;
+            const size_t slen = msg.len;
+            const char* dst = msg.data + slen + 1;
+            size_t dlen = 0;
+            while (slen + 1 + dlen < sizeof(msg.data) && dst[dlen] != '\0') ++dlen;
+            uint32_t sp = 0, dp = 0;
+            const char* sleaf = nullptr;
+            const char* dleaf = nullptr;
+            size_t sleaf_len = 0, dleaf_len = 0;
+            if (!fs.resolve_parent(src, slen, &sp, &sleaf, &sleaf_len) ||
+                !fs.resolve_parent(dst, dlen, &dp, &dleaf, &dleaf_len)) {
+                reply_status = abi::kErrNoEnt;
+            } else {
+                const uint32_t ino = fs.dir_lookup(sp, sleaf, sleaf_len);
+                uint8_t raw[128];
+                if (ino == 0 || !fs.read_inode(ino, raw)) {
+                    reply_status = abi::kErrNoEnt;
+                } else {
+                    const uint16_t mode = rd_le16(raw + 0);
+                    const uint8_t ftype = ((mode & 0xF000u) == 0x4000u) ? 2u : 1u;
+                    // If destination exists and is a different inode, remove it first.
+                    const uint32_t old_dst = fs.dir_lookup(dp, dleaf, dleaf_len);
+                    if (old_dst != 0 && old_dst != ino) {
+                        uint32_t rem_ino = 0;
+                        if (fs.dir_remove_entry(dp, dleaf, dleaf_len, &rem_ino)) {
+                            uint8_t oraw[128];
+                            if (fs.read_inode(rem_ino, oraw)) {
+                                for (uint32_t b = 0; b < 12; ++b) {
+                                    const uint32_t p = rd_le32(oraw + 40 + b * 4);
+                                    if (p != 0) fs.free_block(p);
+                                }
+                                for (size_t z = 0; z < 128; ++z) oraw[z] = 0;
+                                fs.write_inode(rem_ino, oraw);
+                                fs.free_inode(rem_ino);
+                            }
+                        }
+                    }
+                    uint32_t moved_ino = 0;
+                    if (old_dst == ino) {
+                        reply_status = abi::kErrOk;
+                    } else if (!fs.dir_add_entry(dp, ino, dleaf, dleaf_len, ftype)) {
+                        reply_status = abi::kErrNoMem;
+                    } else if (!fs.dir_remove_entry(sp, sleaf, sleaf_len, &moved_ino)) {
+                        reply_status = abi::kErrInval;
+                    }
+                }
+            }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
             const uint32_t ino = fs.resolve_path(msg.data, msg.len);
             uint8_t raw[128];
