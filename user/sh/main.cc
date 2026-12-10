@@ -1494,6 +1494,33 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 usr::close(ring, r2);
                 rename_ok = (shm_buf[2560] == 'w' && shm_buf[2579] == '2');
             }
+            // Verify O_TRUNC on /ext2/work/note2.txt: truncate 20B -> 8B ("trunc-ok").
+            const int32_t tf = usr::open(ring, kNote2, abi::kOpenWrite | abi::kOpenTrunc);
+            if (tf >= 0) {
+                static constexpr char kTr[] = "trunc-ok";
+                for (size_t i = 0; i < 8; ++i) shm_buf[2560 + i] = kTr[i];
+                abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(tf), 0, 8, 0, 241);
+                wr.flags = abi::kSqeFlagShm;
+                wr.aux[0] = shm_id;
+                wr.offset = 2560;
+                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                usr::close(ring, tf);
+                const int32_t r3 = usr::open(ring, kNote2, abi::kOpenRead);
+                if (r3 >= 0) {
+                    shm_buf[2560] = '\0';
+                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(r3), 0, 64, 0, 241);
+                    rd.flags = abi::kSqeFlagShm;
+                    rd.aux[0] = shm_id;
+                    rd.offset = 2560;
+                    while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+                    usr::close(ring, r3);
+                    if (shm_buf[2560] != 't' || shm_buf[2567] != 'k' || shm_buf[2568] != '\0') rename_ok = false;
+                } else {
+                    rename_ok = false;
+                }
+            } else {
+                rename_ok = false;
+            }
         }
     }
 

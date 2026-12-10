@@ -593,20 +593,57 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             static constexpr const char* kPartPaths[4] = {
                 "/dev/blk0p1", "/dev/blk0p2", "/dev/blk0p3", "/dev/blk0p4"
             };
-            for (size_t i = 0; i < 4; ++i) {
-                const uint8_t* e = reinterpret_cast<const uint8_t*>(sec0 + 446 + i * 16);
-                const uint8_t ptype = e[4];
-                const uint32_t start = abi::rd_le32(e + 8);
-                const uint32_t count = abi::rd_le32(e + 12);
-                if (ptype != 0 && count > 0) {
-                    parts[i].valid = true;
-                    parts[i].type = ptype;
-                    parts[i].start_lba = start;
-                    parts[i].sectors = count;
-                    parts[i].ep = usr::ring_call(ring, usr::make_sqe(
-                        abi::OpCode::kServe, 0,
-                        reinterpret_cast<uintptr_t>(kPartPaths[i]),
-                        usr::cstr_len(kPartPaths[i]), 0, 103));
+            // Check for Protective MBR (type 0xEE) -> GPT partition table at LBA 1.
+            bool parsed_gpt = false;
+            if (static_cast<uint8_t>(sec0[446 + 4]) == 0xEEu) {
+                char gpt_hdr[512]{};
+                if (dev.read_sector(ring, 1, gpt_hdr, 512) &&
+                    gpt_hdr[0] == 'E' && gpt_hdr[1] == 'F' && gpt_hdr[2] == 'I' && gpt_hdr[3] == ' ' &&
+                    gpt_hdr[4] == 'P' && gpt_hdr[5] == 'A' && gpt_hdr[6] == 'R' && gpt_hdr[7] == 'T') {
+                    const uint64_t ent_lba = abi::rd_le64(reinterpret_cast<const uint8_t*>(gpt_hdr + 72));
+                    const uint32_t ent_cnt = abi::rd_le32(reinterpret_cast<const uint8_t*>(gpt_hdr + 80));
+                    const uint32_t ent_sz  = abi::rd_le32(reinterpret_cast<const uint8_t*>(gpt_hdr + 84));
+                    char gpt_ent[512]{};
+                    if (ent_sz == 128u && ent_cnt > 0 && dev.read_sector(ring, ent_lba, gpt_ent, 512)) {
+                        parsed_gpt = true;
+                        const size_t lim = (ent_cnt < 4u) ? ent_cnt : 4u;
+                        for (size_t i = 0; i < lim; ++i) {
+                            const uint8_t* e = reinterpret_cast<const uint8_t*>(gpt_ent + i * 128);
+                            bool nonempty = false;
+                            for (size_t g = 0; g < 16; ++g) if (e[g] != 0) { nonempty = true; break; }
+                            if (!nonempty) continue;
+                            const uint64_t first = abi::rd_le64(e + 32);
+                            const uint64_t last  = abi::rd_le64(e + 40);
+                            if (first > 0 && last >= first) {
+                                parts[i].valid = true;
+                                parts[i].type = 0x83u;
+                                parts[i].start_lba = static_cast<uint32_t>(first);
+                                parts[i].sectors = static_cast<uint32_t>(last - first + 1u);
+                                parts[i].ep = usr::ring_call(ring, usr::make_sqe(
+                                    abi::OpCode::kServe, 0,
+                                    reinterpret_cast<uintptr_t>(kPartPaths[i]),
+                                    usr::cstr_len(kPartPaths[i]), 0, 103));
+                            }
+                        }
+                    }
+                }
+            }
+            if (!parsed_gpt) {
+                for (size_t i = 0; i < 4; ++i) {
+                    const uint8_t* e = reinterpret_cast<const uint8_t*>(sec0 + 446 + i * 16);
+                    const uint8_t ptype = e[4];
+                    const uint32_t start = abi::rd_le32(e + 8);
+                    const uint32_t count = abi::rd_le32(e + 12);
+                    if (ptype != 0 && count > 0) {
+                        parts[i].valid = true;
+                        parts[i].type = ptype;
+                        parts[i].start_lba = start;
+                        parts[i].sectors = count;
+                        parts[i].ep = usr::ring_call(ring, usr::make_sqe(
+                            abi::OpCode::kServe, 0,
+                            reinterpret_cast<uintptr_t>(kPartPaths[i]),
+                            usr::cstr_len(kPartPaths[i]), 0, 103));
+                    }
                 }
             }
         }

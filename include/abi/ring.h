@@ -84,6 +84,7 @@ enum OpenFlags : uint32_t {
     kOpenWrite  = 1u << 1,
     kOpenCreate = 1u << 2,
     kOpenAppend = 1u << 3,
+    kOpenTrunc  = 1u << 4,
 };
 
 enum CapBits : uint32_t {

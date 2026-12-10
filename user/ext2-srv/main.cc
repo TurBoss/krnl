@@ -349,13 +349,28 @@ struct Ext2Fs {
         if (lbn < 12) {
             return rd_le32(ino_raw + 40 + lbn * 4);
         }
-        const uint32_t ind = rd_le32(ino_raw + 40 + 12 * 4);
-        if (ind == 0) return 0;
-        const uint32_t idx = lbn - 12;
-        if (idx >= block_size / 4) return 0;
-        static uint8_t ibuf[4096];
-        if (!read_block(ind, ibuf)) return 0;
-        return rd_le32(ibuf + idx * 4);
+        const uint32_t ppb = block_size / 4;
+        if (lbn < 12 + ppb) {
+            const uint32_t ind = rd_le32(ino_raw + 40 + 12 * 4);
+            if (ind == 0) return 0;
+            static uint8_t ibuf[4096];
+            if (!read_block(ind, ibuf)) return 0;
+            return rd_le32(ibuf + (lbn - 12) * 4);
+        }
+        // Double-indirect (i_block[13]): supports files up to > 64 MiB (1 KiB blocks).
+        const uint32_t dind = rd_le32(ino_raw + 40 + 13 * 4);
+        if (dind == 0) return 0;
+        const uint32_t rel = lbn - 12 - ppb;
+        const uint32_t l1_idx = rel / ppb;
+        const uint32_t l2_idx = rel % ppb;
+        if (l1_idx >= ppb) return 0;
+        static uint8_t d1buf[4096];
+        if (!read_block(dind, d1buf)) return 0;
+        const uint32_t l2_blk = rd_le32(d1buf + l1_idx * 4);
+        if (l2_blk == 0) return 0;
+        static uint8_t d2buf[4096];
+        if (!read_block(l2_blk, d2buf)) return 0;
+        return rd_le32(d2buf + l2_idx * 4);
     }
 
     bool set_inode_block(uint8_t ino_raw[128], uint32_t lbn, uint32_t blk) {
@@ -363,20 +378,89 @@ struct Ext2Fs {
             wr_le32(ino_raw + 40 + lbn * 4, blk);
             return true;
         }
-        uint32_t ind = rd_le32(ino_raw + 40 + 12 * 4);
-        if (ind == 0) {
-            ind = alloc_block();
-            if (ind == 0) return false;
-            wr_le32(ino_raw + 40 + 12 * 4, ind);
-            uint32_t iblks = rd_le32(ino_raw + 28);
-            wr_le32(ino_raw + 28, iblks + sec_per_blk);
+        const uint32_t ppb = block_size / 4;
+        if (lbn < 12 + ppb) {
+            uint32_t ind = rd_le32(ino_raw + 40 + 12 * 4);
+            if (ind == 0) {
+                ind = alloc_block();
+                if (ind == 0) return false;
+                wr_le32(ino_raw + 40 + 12 * 4, ind);
+                wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
+            }
+            static uint8_t ibuf[4096];
+            if (!read_block(ind, ibuf)) return false;
+            wr_le32(ibuf + (lbn - 12) * 4, blk);
+            return write_block(ind, ibuf);
         }
-        const uint32_t idx = lbn - 12;
-        if (idx >= block_size / 4) return false;
-        static uint8_t ibuf[4096];
-        if (!read_block(ind, ibuf)) return false;
-        wr_le32(ibuf + idx * 4, blk);
-        return write_block(ind, ibuf);
+        const uint32_t rel = lbn - 12 - ppb;
+        const uint32_t l1_idx = rel / ppb;
+        const uint32_t l2_idx = rel % ppb;
+        if (l1_idx >= ppb) return false;
+        uint32_t dind = rd_le32(ino_raw + 40 + 13 * 4);
+        if (dind == 0) {
+            dind = alloc_block();
+            if (dind == 0) return false;
+            wr_le32(ino_raw + 40 + 13 * 4, dind);
+            wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
+        }
+        static uint8_t d1buf[4096];
+        if (!read_block(dind, d1buf)) return false;
+        uint32_t l2_blk = rd_le32(d1buf + l1_idx * 4);
+        if (l2_blk == 0) {
+            l2_blk = alloc_block();
+            if (l2_blk == 0) return false;
+            wr_le32(d1buf + l1_idx * 4, l2_blk);
+            if (!write_block(dind, d1buf)) return false;
+            wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
+        }
+        static uint8_t d2buf[4096];
+        if (!read_block(l2_blk, d2buf)) return false;
+        wr_le32(d2buf + l2_idx * 4, blk);
+        return write_block(l2_blk, d2buf);
+    }
+
+    void free_inode_blocks(uint8_t raw[128]) {
+        const uint32_t ppb = block_size / 4;
+        for (uint32_t b = 0; b < 12; ++b) {
+            const uint32_t p = rd_le32(raw + 40 + b * 4);
+            if (p != 0) free_block(p);
+            wr_le32(raw + 40 + b * 4, 0);
+        }
+        const uint32_t ind = rd_le32(raw + 40 + 12 * 4);
+        if (ind != 0) {
+            static uint8_t ibuf[4096];
+            if (read_block(ind, ibuf)) {
+                for (uint32_t k = 0; k < ppb; ++k) {
+                    const uint32_t p = rd_le32(ibuf + k * 4);
+                    if (p != 0) free_block(p);
+                }
+            }
+            free_block(ind);
+            wr_le32(raw + 40 + 12 * 4, 0);
+        }
+        const uint32_t dind = rd_le32(raw + 40 + 13 * 4);
+        if (dind != 0) {
+            static uint8_t d1buf[4096];
+            static uint8_t d2buf[4096];
+            if (read_block(dind, d1buf)) {
+                for (uint32_t k1 = 0; k1 < ppb; ++k1) {
+                    const uint32_t l2 = rd_le32(d1buf + k1 * 4);
+                    if (l2 != 0) {
+                        if (read_block(l2, d2buf)) {
+                            for (uint32_t k2 = 0; k2 < ppb; ++k2) {
+                                const uint32_t p = rd_le32(d2buf + k2 * 4);
+                                if (p != 0) free_block(p);
+                            }
+                        }
+                        free_block(l2);
+                    }
+                }
+            }
+            free_block(dind);
+            wr_le32(raw + 40 + 13 * 4, 0);
+        }
+        wr_le32(raw + 4, 0);
+        wr_le32(raw + 28, 0);
     }
 
     uint32_t dir_lookup(uint32_t dir_ino, const char* name, size_t nlen) {
@@ -714,6 +798,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (ino == 0) {
                 reply_status = abi::kErrNoEnt;
             } else {
+                // O_TRUNC on existing regular file: free data blocks and reset size to 0.
+                if ((msg.file_offset & abi::kOpenTrunc) != 0 && (msg.file_offset & abi::kOpenWrite) != 0) {
+                    uint8_t traw[128];
+                    if (fs.read_inode(ino, traw) && (rd_le16(traw + 0) & 0xF000u) == 0x8000u) {
+                        fs.free_inode_blocks(traw);
+                        fs.write_inode(ino, traw);
+                    }
+                }
                 int32_t slot = -1;
                 for (size_t i = 0; i < kMaxFids; ++i) {
                     if (!g_fids[i].used) { slot = static_cast<int32_t>(i); break; }
@@ -917,21 +1009,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 uint8_t raw[128];
                 if (fs.read_inode(rem_ino, raw)) {
-                    for (uint32_t b = 0; b < 12; ++b) {
-                        const uint32_t p = rd_le32(raw + 40 + b * 4);
-                        if (p != 0) fs.free_block(p);
-                    }
-                    const uint32_t ind = rd_le32(raw + 40 + 12 * 4);
-                    if (ind != 0) {
-                        static uint8_t ibuf[4096];
-                        if (fs.read_block(ind, ibuf)) {
-                            for (uint32_t k = 0; k < fs.block_size / 4; ++k) {
-                                const uint32_t p = rd_le32(ibuf + k * 4);
-                                if (p != 0) fs.free_block(p);
-                            }
-                        }
-                        fs.free_block(ind);
-                    }
+                    fs.free_inode_blocks(raw);
                     for (size_t z = 0; z < 128; ++z) raw[z] = 0;
                     fs.write_inode(rem_ino, raw);
                     fs.free_inode(rem_ino);
