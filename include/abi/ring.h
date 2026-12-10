@@ -67,6 +67,7 @@ enum CapBits : uint32_t {
     kCapNet     = 1u << 3,
     kCapSpawn   = 1u << 4,
     kCapBind    = 1u << 5,
+    kCapSuper   = 1u << 6, // Supervisor capability: gates kKill and kSpawnServer
 };
 
 inline constexpr uint32_t kSpawnNoCaps = 1u << 8; // op_flags bit: attenuate child caps to 0

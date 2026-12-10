@@ -729,6 +729,28 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, "\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "audit")) {
+        auto check_caps = [&](const char* path, const char* expect) -> bool {
+            const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+            if (fd < 0) return false;
+            char b[128]{};
+            const int32_t n = usr::p9_read(ring, fd, b, sizeof(b) - 1);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 99));
+            if (n <= 0) return false;
+            b[n] = '\0';
+            for (int32_t i = 0; i < n; ++i) {
+                if (starts_with(b + i, expect)) return true;
+            }
+            return false;
+        };
+        const bool ok = check_caps("/proc/0/status", "caps=0x3") &&
+                        check_caps("/proc/1/status", "caps=0x6") &&
+                        check_caps("/proc/2/status", "caps=0x2") &&
+                        check_caps("/proc/3/status", "caps=0xa") &&
+                        check_caps("/proc/5/status", "caps=0x70");
+        sh_print(ring, cons_fd, shm_id, shm_buf,
+                 ok ? "[sh] cap_audit OK (cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70)\n"
+                    : "[sh] cap_audit FAIL\n");
     } else if (cmd_eq(cmd, "top")) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 99));
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/top");
@@ -1296,6 +1318,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/5/status");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/5/fds");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "top");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "audit");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /proc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs");

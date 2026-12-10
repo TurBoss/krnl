@@ -189,6 +189,7 @@ constexpr uint32_t kCapBlk     = abi::kCapBlk;
 constexpr uint32_t kCapNet     = abi::kCapNet;
 constexpr uint32_t kCapSpawn   = abi::kCapSpawn;
 constexpr uint32_t kCapBind    = abi::kCapBind;
+constexpr uint32_t kCapSuper   = abi::kCapSuper;
 
 // Per-task Plan 9-style file descriptor table.
 enum class FdKind : uint8_t {
@@ -2168,10 +2169,13 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     }
     const uint32_t new_id = g_next_task_id;
     const bool spawn_srv = (sqe.op_flags & abi::kSpawnServer) != 0;
+    if (spawn_srv && (caller->caps & kCapSuper) == 0) {
+        return abi::kErrPerm;
+    }
     const uint32_t child_caps = (sqe.handle != 0)
         ? (caller->caps & sqe.handle)
-        : (spawn_srv ? (kCapServer | kCapBind)
-                     : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : caller->caps));
+        : (spawn_srv ? kCapServer
+                     : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : (caller->caps & ~kCapSuper)));
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 16));
 
     // Dynamic multi-kernel spawn onto Core 1 when kSpawnCore1 is set on SMP systems.
@@ -2281,7 +2285,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
 }
 
 int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
-    if ((caller->caps & kCapSpawn) == 0) {
+    if ((caller->caps & kCapSuper) == 0) {
         return abi::kErrPerm;
     }
     const uint32_t target_id = sqe.handle;
@@ -3161,7 +3165,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     spawn_elf_task(boot, 2, "fs-srv", kCapServer, true);
     spawn_elf_task(boot, 3, "net-srv", kCapNet | kCapServer, true);
     spawn_elf_task(boot, 4, "hello", kCapSpawn | kCapBind, false);
-    spawn_elf_task(boot, 5, "sh", kCapSpawn | kCapBind, false);
+    spawn_elf_task(boot, 5, "sh", kCapSuper | kCapSpawn | kCapBind, false);
     if (tmpfs_on_core1) {
         g_next_task_id = 7;
         kwrite("[kern] spawned task #6 (tmpfs-srv) on core 1 aspace=");
