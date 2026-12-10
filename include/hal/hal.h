@@ -94,6 +94,7 @@ struct HalOps {
     void (*console_write)(const char* str, size_t len);
     uint64_t (*timer_now)();
     void (*timer_set_next)(uint64_t deadline_ticks);
+    uint64_t (*rtc_read_epoch)();
     void (*register_callbacks)(const KernelCallbacks* callbacks);
     bool (*irq_enable)(IrqId irq);
 

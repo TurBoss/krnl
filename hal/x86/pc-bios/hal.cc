@@ -1,5 +1,6 @@
 #include "hal/hal.h"
 #include "../../common/boot_mods.h"
+#include "../../common/rtc.h"
 
 extern "C" {
 extern char _trap_stack_top[];
@@ -357,6 +358,32 @@ void timer_set_next(uint64_t deadline_ticks) {
     outb(kPitCh0, static_cast<uint8_t>((delta >> 8) & 0xFF));
 }
 
+uint8_t cmos_read(uint8_t reg) {
+    outb(0x70, reg);
+    return inb(0x71);
+}
+
+uint64_t rtc_read_epoch() {
+    // MC146818 PC CMOS RTC via I/O ports 0x70/0x71.
+    while ((cmos_read(0x0A) & 0x80u) != 0) {}
+    uint8_t sec   = cmos_read(0x00);
+    uint8_t min   = cmos_read(0x02);
+    uint8_t hour  = cmos_read(0x04);
+    uint8_t day   = cmos_read(0x07);
+    uint8_t month = cmos_read(0x08);
+    uint8_t year  = cmos_read(0x09);
+    const uint8_t reg_b = cmos_read(0x0B);
+    if ((reg_b & 0x04u) == 0) {
+        sec   = hal::bcd_to_bin(sec);
+        min   = hal::bcd_to_bin(min);
+        hour  = hal::bcd_to_bin(hour & 0x7Fu);
+        day   = hal::bcd_to_bin(day);
+        month = hal::bcd_to_bin(month);
+        year  = hal::bcd_to_bin(year);
+    }
+    return hal::ymd_to_epoch(2000u + year, month, day, hour, min, sec);
+}
+
 void register_callbacks(const hal::KernelCallbacks* callbacks) { g_callbacks = callbacks; }
 
 bool user_range_valid(hal::VirtAddr addr, size_t len) {
@@ -551,6 +578,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .console_write = console_write,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
+        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,

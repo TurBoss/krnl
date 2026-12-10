@@ -423,6 +423,41 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                 : "[sh] klog_syslog FAIL\n");
 }
 
+[[gnu::noinline]] void run_rtctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    char rbuf[64]{};
+    const int32_t rfd = usr::open(ring, "/dev/rtc", abi::kOpenRead);
+    if (rfd >= 0) {
+        const int32_t n = usr::read(ring, rfd, rbuf, sizeof(rbuf) - 1);
+        if (n > 0) rbuf[n] = '\0';
+        usr::close(ring, rfd);
+    }
+    // Extract YYYY-MM-DD after "epoch=<num> ".
+    char date_str[16]{};
+    const char* sp = rbuf;
+    while (*sp && *sp != ' ') ++sp;
+    if (*sp == ' ') ++sp;
+    for (size_t i = 0; i < 10 && sp[i] != '\0'; ++i) date_str[i] = sp[i];
+    date_str[10] = '\0';
+
+    static constexpr char kMod[] = "hello";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 9u, 192));
+    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+
+    char out[96];
+    size_t pos = 0;
+    const bool ok = (str_contains(rbuf, "epoch=") && str_contains(rbuf, "UTC") &&
+                     date_str[0] == '2' && date_str[1] == '0' && rc == 142);
+    pos = usr::append_str(out, pos, ok ? "[sh] rtc_alarm OK (date=" : "[sh] rtc_alarm FAIL (date=");
+    pos = usr::append_str(out, pos, date_str);
+    pos = usr::append_str(out, pos, " alarm_exit=");
+    pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
+    pos = usr::append_str(out, pos, ")\n");
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
@@ -1154,6 +1189,10 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         const uint32_t u = parse_u32(cmd + 3);
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, u, 0, 0, u, 189));
         sh_print(ring, cons_fd, shm_id, shm_buf, r == abi::kErrOk ? "[sh] su OK\n" : "[sh] su EPERM\n");
+    } else if (cmd_eq(cmd, "date")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/rtc");
+    } else if (cmd_eq(cmd, "rtctest")) {
+        run_rtctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "dmesg")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/klog");
     } else if (cmd_eq(cmd, "syslogtest")) {
@@ -2138,6 +2177,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "kpfs5test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "uidtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "syslogtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rtctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

@@ -261,6 +261,11 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame* g_current_task = nullptr;
 hal::AspaceId g_current_aspace = hal::kInvalidAspace;
 
+uint64_t rtc_read_epoch() {
+    // Monotonic PowerPC timebase offset from 2026-01-01 00:00:00 UTC (32-bit safe, no 64-bit div).
+    return 1767225600ULL + (timer_now() >> 24);
+}
+
 void register_callbacks(const hal::KernelCallbacks* callbacks) { g_callbacks = callbacks; }
 bool irq_enable(hal::IrqId) { return true; }
 
@@ -379,6 +384,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .console_write = console_write,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
+        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,

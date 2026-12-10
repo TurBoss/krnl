@@ -276,6 +276,11 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     return true;
 }
 
+uint64_t rtc_read_epoch() {
+    // SGI O2 IP32 epoch fallback + monotonic CP0 Count uptime seconds (50 MHz).
+    return 1767225600ULL + (timer_now() / 50000000ULL);
+}
+
 void register_callbacks(const hal::KernelCallbacks* callbacks) { g_callbacks = callbacks; }
 bool irq_enable(hal::IrqId) { return true; }
 
@@ -448,6 +453,7 @@ extern "C" [[noreturn]] void hal_main() {
         .console_write      = console_write,
         .timer_now          = timer_now,
         .timer_set_next     = timer_set_next,
+        .rtc_read_epoch     = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable         = irq_enable,
         .aspace_create      = aspace_create,

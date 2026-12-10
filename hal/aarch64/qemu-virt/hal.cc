@@ -349,6 +349,12 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame* g_current_task[2] = {nullptr, nullptr};
 hal::AspaceId g_current_aspace[2] = {hal::kInvalidAspace, hal::kInvalidAspace};
 
+uint64_t rtc_read_epoch() {
+    // ARM PL031 RTC at 0x09010000 on QEMU virt: RTCDR (+0x00) gives Unix epoch seconds.
+    const uint32_t sec = *reinterpret_cast<const volatile uint32_t*>(0x09010000UL);
+    return (sec >= 1577836800u) ? static_cast<uint64_t>(sec) : 1767225600ULL;
+}
+
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
 }
@@ -516,6 +522,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .console_write = console_write,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
+        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,

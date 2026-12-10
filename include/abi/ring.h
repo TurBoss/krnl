@@ -55,6 +55,7 @@ enum class OpCode : uint8_t {
     kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
     kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt
     kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid
+    kAlarm       = 40, // schedules SIGALRM after op_flags ms (0 cancels) -> 0
 };
 
 enum ProtFlags : uint32_t {
@@ -135,6 +136,7 @@ struct PollFd {
 
 enum Signal : uint32_t {
     kSigInt  = 2,
+    kSigAlrm = 14,
     kSigTerm = 15,
 };
 

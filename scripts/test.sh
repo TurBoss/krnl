@@ -78,6 +78,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] kpfs_v5 OK \(inodes=15/64\)' \
         '\[sh\] uid_perm OK \(uid=1000 secret=EPERM persist_ro=OK persist_wr=EPERM\)' \
         '\[sh\] klog_syslog OK \(klog=OK syslog=/fs/var/syslog exit=0\)' \
+        '\[sh\] rtc_alarm OK \(date=20[0-9]{2}-[0-9]{2}-[0-9]{2} alarm_exit=142\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \

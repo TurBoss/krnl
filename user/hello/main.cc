@@ -177,6 +177,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // SIGALRM test mode (op_flags=9): arm 30ms kAlarm then sleep 500ms -> must exit 142 (128+14).
+    if (mode == 9u) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kAlarm, 0, 0, 0, 30, 46));
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) {
+            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500, 47));
+        }
+        usr::queue_exit(ring, 0);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));

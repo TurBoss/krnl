@@ -363,6 +363,16 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame* g_current_task[2] = {nullptr, nullptr};
 hal::AspaceId g_current_aspace[2] = {hal::kInvalidAspace, hal::kInvalidAspace};
 
+uint64_t rtc_read_epoch() {
+    // QEMU virt Goldfish RTC at 0x101000: TIME_LOW (+0x00) latches TIME_HIGH (+0x04), in nanoseconds.
+    constexpr uintptr_t kGoldfishRtc = 0x101000UL;
+    const uint32_t lo = *reinterpret_cast<const volatile uint32_t*>(kGoldfishRtc + 0x00);
+    const uint32_t hi = *reinterpret_cast<const volatile uint32_t*>(kGoldfishRtc + 0x04);
+    const uint64_t ns = (static_cast<uint64_t>(hi) << 32) | lo;
+    const uint64_t sec = ns / 1000000000ULL;
+    return (sec >= 1577836800ULL) ? sec : 1767225600ULL;
+}
+
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
 }
@@ -531,6 +541,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .console_write = console_write,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
+        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,

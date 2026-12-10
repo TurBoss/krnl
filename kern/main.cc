@@ -232,6 +232,7 @@ enum class FdKind : uint8_t {
     kProcTop     = 17,// Virtual /proc/top (per-task CPU ticks, switches, pages, fds)
     kProcEnv     = 18,// Virtual /proc/env (per-task inherited environment KEY=VAL)
     kDevKlog     = 19,// Virtual /dev/klog (kernel ring buffer log)
+    kDevRtc      = 20,// Virtual /dev/rtc (platform wall-clock RTC)
 };
 
 struct FdEntry {
@@ -320,6 +321,7 @@ struct Task {
     uint8_t pending_ipc_svc;
     hal::VirtAddr heap_next;
     uint64_t sleep_until_tick;
+    uint64_t alarm_tick;
     uint32_t shm_mask;
     uint32_t cpu_ticks;
     uint32_t switches;
@@ -951,6 +953,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/dev/klog")) {
         return alloc_fd(t, FdKind::kDevKlog, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/rtc")) {
+        return alloc_fd(t, FdKind::kDevRtc, 0, sqe.op_flags);
+    }
     // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
     size_t dir_len = resolved_len;
     if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
@@ -1561,6 +1566,59 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(copy_len);
     }
+    if (fd.kind == FdKind::kDevRtc) {
+        const uint64_t epoch = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL;
+        uint32_t sec_of_day = 0;
+        uint64_t days = abi::divmod_u64_u32(epoch, 86400u, &sec_of_day);
+        const uint32_t hour = sec_of_day / 3600u;
+        const uint32_t min  = (sec_of_day % 3600u) / 60u;
+        const uint32_t sec  = sec_of_day % 60u;
+        uint32_t year = 1970u;
+        auto is_leap = [](uint32_t y) { return ((y % 4u) == 0u && (y % 100u) != 0u) || ((y % 400u) == 0u); };
+        for (;;) {
+            const uint32_t dy = is_leap(year) ? 366u : 365u;
+            if (days < dy) break;
+            days -= dy;
+            ++year;
+        }
+        static constexpr uint8_t kMd[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        uint32_t month = 1u;
+        for (size_t m = 0; m < 12; ++m) {
+            uint32_t dm = kMd[m];
+            if (m == 1 && is_leap(year)) ++dm;
+            if (days < dm) break;
+            days -= dm;
+            ++month;
+        }
+        const uint32_t day = static_cast<uint32_t>(days) + 1u;
+
+        char buf[64];
+        size_t pos = 0;
+        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
+        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        auto put2 = [&](uint32_t v) { putc(static_cast<char>('0' + (v / 10u) % 10u)); putc(static_cast<char>('0' + (v % 10u))); };
+        auto putu = [&](uint64_t v) {
+            char tmp[21]; size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) { uint32_t rem = 0; v = abi::divmod_u64_u32(v, 10u, &rem); tmp[n++] = static_cast<char>('0' + rem); }
+            for (size_t i = 0; i < n; ++i) putc(tmp[n - 1 - i]);
+        };
+        puts("epoch="); putu(epoch); putc(' ');
+        putu(year); putc('-'); put2(month); putc('-'); put2(day); putc(' ');
+        put2(hour); putc(':'); put2(min); putc(':'); put2(sec); puts(" UTC");
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) return abi::kErrInval;
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) return abi::kErrPerm;
+        return static_cast<int32_t>(copy_len);
+    }
     if (fd.kind == FdKind::kDevTime) {
         char buf[96];
         size_t pos = 0;
@@ -1690,7 +1748,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             if (pos > 0) putc(' ');
-            puts("ticks time bus klog");
+            puts("ticks time bus klog rtc");
             if (abi::atomic_load_acq(&g_core1_online) != 0) puts(" remote");
         } else if (fd.server_fid == 3) { // /net
             list_svc_prefix("/net", 4);
@@ -2319,6 +2377,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.cpu_ticks = 0;
     t.switches = 0;
     t.sleep_until_tick = 0;
+    t.alarm_tick = 0;
     t.blocked_futex_va = 0;
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
@@ -2873,9 +2932,11 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.cpu_ticks = 0;
     t.switches = 0;
     t.sleep_until_tick = 0;
+    t.alarm_tick = 0;
     t.blocked_futex_va = 0;
     t.heap_next = parent->heap_next;
     t.sleep_until_tick = 0;
+    t.alarm_tick = 0;
     t.is_server = parent->is_server;
     t.is_thread = true;
     t.state = TaskState::kRunnable;
@@ -3082,6 +3143,16 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             t->gid = static_cast<uint16_t>(sqe.op_flags & 0xFFFFu);
             return abi::kErrOk;
         }
+        case abi::OpCode::kAlarm: {
+            if (sqe.op_flags == 0) {
+                t->alarm_tick = 0;
+            } else {
+                uint32_t dt = (sqe.op_flags + 9u) / 10u;
+                if (dt == 0) dt = 1;
+                t->alarm_tick = g_timer_ticks + static_cast<uint64_t>(dt);
+            }
+            return abi::kErrOk;
+        }
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
@@ -3222,6 +3293,24 @@ void on_timer_tick() {
             g_tasks[i].sleep_until_tick != 0 &&
             g_timer_ticks >= g_tasks[i].sleep_until_tick) {
             g_tasks[i].state = TaskState::kRunnable;
+        }
+        if ((g_tasks[i].state == TaskState::kRunnable || g_tasks[i].state == TaskState::kBlocked) &&
+            g_tasks[i].alarm_tick != 0 &&
+            g_timer_ticks >= g_tasks[i].alarm_tick) {
+            g_tasks[i].alarm_tick = 0;
+            g_tasks[i].sleep_until_tick = 0;
+            g_tasks[i].blocked_pipe_idx = -1;
+            g_tasks[i].blocked_wait_tid = -1;
+            cleanup_task_services(static_cast<uint32_t>(i), false);
+            close_task_fds(g_tasks[i]);
+            g_tasks[i].exit_code = 128u + static_cast<uint32_t>(abi::kSigAlrm);
+            g_tasks[i].state = TaskState::kExited;
+            wake_task_waiters(g_tasks[i].id);
+            kwrite("[kern] signal 14 -> task #");
+            kwrite_uint(g_tasks[i].id);
+            kwrite(" (");
+            kwrite(g_tasks[i].name);
+            kwrite(")\n");
         }
     }
     g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
@@ -3582,6 +3671,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.cpu_ticks = 0;
     t.switches = 0;
     t.sleep_until_tick = 0;
+    t.alarm_tick = 0;
     t.blocked_futex_va = 0;
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
