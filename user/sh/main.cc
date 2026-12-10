@@ -667,6 +667,39 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (reaped == 12 && unmap_ok == 0) {
             sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] reap_stress OK (reaped=12, unmap=OK)\n");
         }
+    } else if (cmd_eq(cmd, "polltest")) {
+        int32_t pfds[2] = {-1, -1};
+        bool out_ok = false, in_ok = false, hup_ok = false;
+        if (usr::pipe(ring, pfds) == 0) {
+            abi::PollFd p1[2] = {
+                {pfds[0], abi::kPollIn, 0},
+                {pfds[1], abi::kPollOut, 0},
+            };
+            const int32_t r1 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPoll, 0,
+                                                                  reinterpret_cast<uintptr_t>(p1), 2, 0, 96));
+            out_ok = (r1 == 1 && p1[0].revents == 0 && (p1[1].revents & abi::kPollOut) != 0);
+
+            usr::write(ring, pfds[1], "hi", 2);
+            abi::PollFd p2[1] = {{pfds[0], abi::kPollIn, 0}};
+            const int32_t r2 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPoll, 0,
+                                                                  reinterpret_cast<uintptr_t>(p2), 1, 0, 97));
+            in_ok = (r2 == 1 && (p2[0].revents & abi::kPollIn) != 0);
+
+            char tmp[4];
+            usr::read(ring, pfds[0], tmp, 2);
+            usr::close(ring, pfds[1]);
+            abi::PollFd p3[1] = {{pfds[0], abi::kPollIn, 0}};
+            const int32_t r3 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPoll, 0,
+                                                                  reinterpret_cast<uintptr_t>(p3), 1, 0, 98));
+            hup_ok = (r3 == 1 && (p3[0].revents & abi::kPollHup) != 0);
+            usr::close(ring, pfds[0]);
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos, (out_ok && in_ok && hup_ok)
+                                         ? "[sh] poll OK (out=1 in=1 hup=1)\n"
+                                         : "[sh] poll FAIL\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "pipetest")) {
         int32_t pfds[2] = {-1, -1};
         if (usr::pipe(ring, pfds) == 0) {
@@ -1202,6 +1235,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "heaptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "faulttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pipetest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "polltest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo persistent-disk-ok > /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo line1 > /fs/log");

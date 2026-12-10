@@ -45,6 +45,7 @@ enum class OpCode : uint8_t {
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
     kShmUnmap  = 28, // unmaps SHM object (handle = shm_id, addr = user VA) and frees page when refcount==0 -> 0
     kRename    = 29, // renames file via prefix-mounted server (addr/len=src, aux[0]/aux[1]=dst) -> 0
+    kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
 };
 
 enum SqeFlags : uint8_t {
@@ -101,6 +102,19 @@ struct StatInfo {
     uint32_t kind;   // 1 = file, 2 = directory
     uint32_t size;   // byte size
     uint32_t blocks; // 512-byte sectors allocated
+};
+
+enum PollEvents : uint16_t {
+    kPollIn   = 1u << 0,
+    kPollOut  = 1u << 1,
+    kPollHup  = 1u << 2,
+    kPollNval = 1u << 3,
+};
+
+struct PollFd {
+    int32_t  fd;
+    uint16_t events;
+    uint16_t revents;
 };
 
 enum ErrCode : int32_t {

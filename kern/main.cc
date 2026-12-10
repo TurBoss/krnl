@@ -1555,6 +1555,51 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
+    const size_t count = sqe.len;
+    if (count == 0 || count > 8) {
+        return abi::kErrInval;
+    }
+    abi::PollFd pfds[8]{};
+    if (!g_hal->copy_from_user(pfds, static_cast<hal::VirtAddr>(sqe.addr), count * sizeof(abi::PollFd))) {
+        return abi::kErrPerm;
+    }
+    int32_t ready = 0;
+    for (size_t i = 0; i < count; ++i) {
+        pfds[i].revents = 0;
+        const int32_t fdi = pfds[i].fd;
+        if (fdi < 0 || static_cast<size_t>(fdi) >= kMaxFds || t->fds[fdi].kind == FdKind::kNone) {
+            pfds[i].revents = abi::kPollNval;
+            ++ready;
+            continue;
+        }
+        const FdEntry& fd = t->fds[fdi];
+        uint16_t rev = 0;
+        if (fd.kind == FdKind::kPipeRead && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+            const Pipe& p = g_pipes[fd.service_idx];
+            if (p.tail - p.head > 0) rev |= abi::kPollIn;
+            if (p.write_open == 0) rev |= abi::kPollHup;
+        } else if (fd.kind == FdKind::kPipeWrite && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+            const Pipe& p = g_pipes[fd.service_idx];
+            if (kPipeBufCap - (p.tail - p.head) > 0) rev |= abi::kPollOut;
+            if (p.read_open == 0) rev |= abi::kPollHup;
+        } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
+            rev |= abi::kPollIn;
+            if (g_services[fd.service_idx].tail - g_services[fd.service_idx].head < kServiceQueueCap) {
+                rev |= abi::kPollOut;
+            }
+        } else {
+            rev |= abi::kPollIn;
+        }
+        pfds[i].revents = static_cast<uint16_t>(rev & (pfds[i].events | abi::kPollHup | abi::kPollNval));
+        if (pfds[i].revents != 0) ++ready;
+    }
+    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pfds, count * sizeof(abi::PollFd))) {
+        return abi::kErrPerm;
+    }
+    return ready;
+}
+
 int32_t handle_pipe(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(int32_t) * 2) {
         return abi::kErrInval;
@@ -2411,6 +2456,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_unmap(t, sqe);
         case abi::OpCode::kPipe:
             return handle_pipe(t, sqe);
+        case abi::OpCode::kPoll:
+            return handle_poll(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;

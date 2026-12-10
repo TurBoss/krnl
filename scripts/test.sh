@@ -49,6 +49,7 @@ for arch in "${TARGETS[@]}"; do
         '\[kern\] user fault isolated! killing task #' \
         '\[sh\] fault_child reaped \(exit=[12][0-9][0-9]\)' \
         '\[sh\] pipe_rx=hello-via-kpipe!' \
+        '\[sh\] poll OK \(out=1 in=1 hup=1\)' \
         '\[sh\] persistent-disk-ok' \
         '\[sh\] mv OK' \
         '\[sh\] line1\+line2' \
