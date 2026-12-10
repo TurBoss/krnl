@@ -253,9 +253,12 @@ enum class TaskState : uint8_t {
 constexpr size_t kMaxFds = 8;
 constexpr size_t kMaxTasks = 16;
 constexpr size_t kMaxTaskPages = 80;
+constexpr uint8_t kPageFlagLazy   = 1u << 5;
 constexpr uint8_t kPageFlagShared = 1u << 6;
-constexpr uint8_t kPageFlagCow = 1u << 7;
+constexpr uint8_t kPageFlagCow    = 1u << 7;
 static uint32_t g_cow_faults = 0;
+static uint32_t g_demand_faults = 0;
+static uint32_t g_stack_grows = 0;
 constexpr size_t kMaxServices = 28;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 8;
@@ -1441,6 +1444,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" c1_cache="); putu(g_c1_pmm.count);
         puts(" tasks="); putu(active_tasks);
         puts(" cow="); putu(g_cow_faults);
+        puts(" demand="); putu(g_demand_faults);
+        puts(" stack="); putu(g_stack_grows);
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
@@ -2954,6 +2959,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     // Enforce W^X on requested page protections (default prot bits == 0 -> R|W).
     const bool is_shared = (sqe.op_flags & abi::kMapShared) != 0;
     const bool is_file = (sqe.op_flags & abi::kMapFile) != 0;
+    const bool is_lazy = (sqe.op_flags & abi::kMapLazy) != 0 && !is_file && !is_shared;
     const uint32_t prot_bits = sqe.op_flags & (abi::kProtRead | abi::kProtWrite | abi::kProtExec);
     uint32_t map_flags = hal::kMapRead | hal::kMapWrite;
     if (prot_bits != 0) {
@@ -2980,7 +2986,8 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         file_off = static_cast<size_t>(sqe.aux[1]);
     }
     const size_t num_pages = (sqe.len + page_sz - 1) / page_sz;
-    const hal::VirtAddr guard_limit = g_boot->user_vbase + g_boot->user_vsize - 2 * page_sz;
+    // Reserve top 16 pages (64 KiB) for stack growth + 1 unmapped guard page below it.
+    const hal::VirtAddr guard_limit = g_boot->user_vbase + g_boot->user_vsize - 17 * page_sz;
     hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
     if (base_va == 0) {
         base_va = t->heap_next;
@@ -2996,6 +3003,16 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         }
     }
     for (size_t i = 0; i < num_pages; ++i) {
+        if (is_lazy) {
+            if (t->owned_page_count >= kMaxTaskPages) {
+                return abi::kErrNoMem;
+            }
+            t->owned_pages[t->owned_page_count] = 0;
+            t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
+            t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags | kPageFlagLazy);
+            ++t->owned_page_count;
+            continue;
+        }
         const hal::PhysAddr pa = g_pmm.alloc_page();
         if (pa == 0) {
             return abi::kErrNoMem;
@@ -3038,11 +3055,15 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
     const hal::VirtAddr end_va = start_va + ((sqe.len + page_sz - 1) & ~(static_cast<size_t>(page_sz) - 1));
     size_t freed = 0;
     for (size_t i = 0; i < t->owned_page_count; ++i) {
-        if (t->owned_pages[i] != 0 && t->owned_vas[i] >= start_va && t->owned_vas[i] < end_va) {
-            g_hal->aspace_map_page(t->aspace, t->owned_vas[i], 0, 0);
-            g_pmm.free_page(t->owned_pages[i]);
+        const bool is_lazy = (t->owned_pages[i] == 0 && (t->owned_flags[i] & kPageFlagLazy) != 0);
+        if ((t->owned_pages[i] != 0 || is_lazy) && t->owned_vas[i] >= start_va && t->owned_vas[i] < end_va) {
+            if (t->owned_pages[i] != 0) {
+                g_hal->aspace_map_page(t->aspace, t->owned_vas[i], 0, 0);
+                g_pmm.free_page(t->owned_pages[i]);
+            }
             t->owned_pages[i] = 0;
             t->owned_vas[i] = 0;
+            t->owned_flags[i] = 0;
             ++freed;
         }
     }
@@ -3254,7 +3275,15 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.state = TaskState::kUnused;
 
     for (size_t i = 0; i < parent->owned_page_count; ++i) {
-        if (parent->owned_pages[i] == 0) continue;
+        if (parent->owned_pages[i] == 0) {
+            if ((parent->owned_flags[i] & kPageFlagLazy) != 0 && child.owned_page_count < kMaxTaskPages) {
+                child.owned_pages[child.owned_page_count] = 0;
+                child.owned_vas[child.owned_page_count] = parent->owned_vas[i];
+                child.owned_flags[child.owned_page_count] = parent->owned_flags[i];
+                ++child.owned_page_count;
+            }
+            continue;
+        }
         const hal::VirtAddr va = parent->owned_vas[i];
         const hal::PhysAddr pa = parent->owned_pages[i];
         const bool is_shared = (parent->owned_flags[i] & kPageFlagShared) != 0;
@@ -4053,6 +4082,47 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
             }
             if (new_pa != 0) g_pmm.free_page(new_pa);
             break;
+        }
+        // Demand-zero lazy kMap reservation: allocate and zero physical page on first touch.
+        if (t->owned_pages[i] == 0 && t->owned_vas[i] == page_va &&
+            (t->owned_flags[i] & kPageFlagLazy) != 0) {
+            const uint32_t orig_flags = static_cast<uint32_t>(t->owned_flags[i] & ~kPageFlagLazy);
+            const hal::PhysAddr new_pa = g_pmm.alloc_page();
+            if (new_pa != 0) {
+                g_hal->phys_zero(new_pa, page_sz);
+                if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
+                    t->owned_pages[i] = new_pa;
+                    t->owned_flags[i] = static_cast<uint8_t>(orig_flags);
+                    ++g_demand_faults;
+                    return;
+                }
+                g_pmm.free_page(new_pa);
+            }
+            break;
+        }
+    }
+    // Automatic user stack growth: grow down to 64 KiB (16 pages); guard page below traps.
+    const hal::VirtAddr stack_top = g_boot->user_vbase + g_boot->user_vsize;
+    const hal::VirtAddr stack_min = stack_top - 16 * page_sz;
+    if (page_va >= stack_min && page_va < stack_top && t->owned_page_count < kMaxTaskPages) {
+        bool already_mapped = false;
+        for (size_t i = 0; i < t->owned_page_count; ++i) {
+            if (t->owned_vas[i] == page_va) { already_mapped = true; break; }
+        }
+        if (!already_mapped) {
+            const hal::PhysAddr new_pa = g_pmm.alloc_page();
+            if (new_pa != 0) {
+                g_hal->phys_zero(new_pa, page_sz);
+                if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, hal::kMapRead | hal::kMapWrite)) {
+                    t->owned_pages[t->owned_page_count] = new_pa;
+                    t->owned_vas[t->owned_page_count] = page_va;
+                    t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
+                    ++t->owned_page_count;
+                    ++g_stack_grows;
+                    return;
+                }
+                g_pmm.free_page(new_pa);
+            }
         }
     }
     kwrite("[kern] user fault isolated! killing task #");

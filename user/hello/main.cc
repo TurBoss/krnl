@@ -24,6 +24,42 @@ uintptr_t client_shm_va() {
 #endif
 }
 
+[[gnu::noinline]] uint32_t grow_stack_sum(uint32_t depth) {
+    volatile uint8_t frame[2048];
+    for (size_t i = 0; i < sizeof(frame); i += 512) {
+        frame[i] = static_cast<uint8_t>(depth);
+    }
+    if (depth == 0) {
+        return static_cast<uint32_t>(frame[0]);
+    }
+    const uint32_t sub = grow_stack_sum(depth - 1u);
+    return sub + static_cast<uint32_t>(frame[(depth & 3u) * 512u]);
+}
+
+uint32_t parse_meminfo_field(abi::IoRing& ring, const char* key) {
+    const int32_t fd = usr::p9_open(ring, "/proc/meminfo", abi::kOpenRead);
+    if (fd < 0) return 0;
+    char buf[160]{};
+    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 90));
+    if (n <= 0) return 0;
+    const size_t klen = usr::cstr_len(key);
+    for (int32_t i = 0; i + static_cast<int32_t>(klen) < n; ++i) {
+        bool match = true;
+        for (size_t j = 0; j < klen; ++j) {
+            if (buf[i + static_cast<int32_t>(j)] != key[j]) { match = false; break; }
+        }
+        if (match) {
+            uint32_t v = 0;
+            for (int32_t p = i + static_cast<int32_t>(klen); p < n && buf[p] >= '0' && buf[p] <= '9'; ++p) {
+                v = v * 10u + static_cast<uint32_t>(buf[p] - '0');
+            }
+            return v;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
@@ -488,6 +524,60 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(s[0]), 0, 0, 0, 88));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), sva, 4096, 0, 89));
         usr::queue_exit(ring, (rc == 0 && duplex_ok && shm_ok && hup_ok) ? 0u : 4u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
+    // Milestone 78: Demand-zero paging (kMapLazy) + automatic stack growth + guard page (mode == 15).
+    if (mode == 15u) {
+        const uint32_t free0 = parse_meminfo_field(ring, "free_pages=");
+        const uint32_t dem0 = parse_meminfo_field(ring, "demand=");
+        uint64_t va = 0;
+        abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, 16384,
+                                    abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 91);
+        mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        const int32_t mrc = usr::ring_call(ring, mp);
+        const uint32_t free1 = parse_meminfo_field(ring, "free_pages=");
+        bool lazy_ok = (mrc == 0 && va != 0 && free1 == free0);
+        if (lazy_ok) {
+            auto* p0 = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(va));
+            auto* p2 = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(va + 8192));
+            if (*p0 != 0 || *p2 != 0) lazy_ok = false;
+            *p0 = 0xA5;
+            *p2 = 0x5A;
+            if (*p0 != 0xA5 || *p2 != 0x5A) lazy_ok = false;
+            const uint32_t dem1 = parse_meminfo_field(ring, "demand=");
+            const uint32_t free2 = parse_meminfo_field(ring, "free_pages=");
+            if (dem1 < dem0 + 2u || free2 + 2u > free0) lazy_ok = false;
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, 16384, 0, 92)) != 0) {
+                lazy_ok = false;
+            }
+        }
+
+        // Grow user stack past initial 8 KiB (~16 KiB recursion depth).
+        const uint32_t st0 = parse_meminfo_field(ring, "stack=");
+        const uint32_t sum = grow_stack_sum(7u);
+        const uint32_t st1 = parse_meminfo_field(ring, "stack=");
+        const bool stack_ok = (sum == 28u && st1 > st0);
+
+        // Guard page verification: forked child recurses past 64 KiB and must be fault-killed.
+        bool guard_ok = false;
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 93));
+        if (pid == 0) {
+            (void)grow_stack_sum(34u);
+            usr::queue_exit(ring, 0u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        if (pid > 0) {
+            int32_t rc = abi::kErrAgain;
+            while (rc == abi::kErrAgain) {
+                rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 94));
+            }
+            guard_ok = (rc >= 128);
+        }
+
+        usr::queue_exit(ring, (lazy_ok && stack_ok && guard_ok) ? 0u : 1u);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
