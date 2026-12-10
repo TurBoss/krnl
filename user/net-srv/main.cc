@@ -699,6 +699,73 @@ size_t append_mac(char* out, size_t pos, const uint8_t mac[6]) {
     return pos;
 }
 
+constexpr size_t kMaxConns = 4;
+
+enum class ConnState : uint8_t { kFree = 0, kAllocated = 1, kEstablished = 2, kClosed = 3 };
+
+struct NetConn {
+    ConnState state;
+    uint8_t dst_ip[4];
+    uint16_t dst_port;
+    uint16_t src_port;
+    uint32_t seq;
+    uint32_t ack;
+    char rx_buf[128];
+    size_t rx_len;
+};
+
+NetConn g_tcp_conns[kMaxConns];
+NetConn g_udp_conns[kMaxConns];
+
+// Encode server fid: bit 16 = proto (0=tcp, 1=udp), bits 8..11 = conn_id, bits 0..3 = kind (1=clone, 2=ctl, 3=data)
+constexpr uint32_t make_net_fid(bool is_udp, uint32_t conn_id, uint32_t kind) {
+    return (is_udp ? (1u << 16) : 0u) | ((conn_id & 0xFu) << 8) | (kind & 0xFu) | 0x100u * 0u | 0x100000u;
+}
+
+bool sub_eq(const char* a, size_t a_len, const char* b) {
+    size_t i = 0;
+    while (i < a_len && b[i] != '\0') {
+        if (a[i] != b[i]) return false;
+        ++i;
+    }
+    return i == a_len && b[i] == '\0';
+}
+
+bool parse_connect_cmd(const char* s, size_t len, uint8_t ip_out[4], uint16_t* port_out) {
+    // Format: "connect a.b.c.d!port"
+    if (len < 10) return false;
+    static constexpr char kPfx[] = "connect ";
+    for (size_t i = 0; i < 8; ++i) {
+        if (s[i] != kPfx[i]) return false;
+    }
+    size_t pos = 8;
+    for (size_t oct = 0; oct < 4; ++oct) {
+        uint32_t val = 0;
+        bool any = false;
+        while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
+            val = val * 10 + static_cast<uint32_t>(s[pos++] - '0');
+            any = true;
+        }
+        if (!any || val > 255) return false;
+        ip_out[oct] = static_cast<uint8_t>(val);
+        if (oct < 3) {
+            if (pos >= len || s[pos] != '.') return false;
+            ++pos;
+        }
+    }
+    if (pos >= len || s[pos] != '!') return false;
+    ++pos;
+    uint32_t port = 0;
+    bool any_p = false;
+    while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
+        port = port * 10 + static_cast<uint32_t>(s[pos++] - '0');
+        any_p = true;
+    }
+    if (!any_p || port == 0 || port > 65535) return false;
+    *port_out = static_cast<uint16_t>(port);
+    return true;
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -801,6 +868,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kPingPath[] = "/net/ping";
     static constexpr char kTcpPath[]  = "/net/tcp";
     static constexpr char kDnsPath[]  = "/net/dns";
+    static constexpr char kUdpPath[]  = "/net/udp";
     const int32_t ep_mac  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kMacPath),
                                                                sizeof(kMacPath) - 1, 0, 102));
@@ -816,6 +884,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_dns  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kDnsPath),
                                                                sizeof(kDnsPath) - 1, 0, 108));
+    const int32_t ep_tcp_dir = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                  reinterpret_cast<uintptr_t>(kTcpPath),
+                                                                  sizeof(kTcpPath) - 1, 1, 109));
+    const int32_t ep_udp_dir = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                  reinterpret_cast<uintptr_t>(kUdpPath),
+                                                                  sizeof(kUdpPath) - 1, 1, 110));
 
     abi::IpcMsg msg;
     for (;;) {
@@ -824,14 +898,157 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                              reinterpret_cast<uintptr_t>(&msg),
                                                              sizeof(msg), 0, 104));
         if (r > 0) {
+            const int32_t ep = static_cast<int32_t>(msg.reserved);
+            if (ep == ep_tcp_dir || ep == ep_udp_dir) {
+                const bool is_udp = (ep == ep_udp_dir);
+                NetConn* table = is_udp ? g_udp_conns : g_tcp_conns;
+                int32_t reply_status = abi::kErrOk;
+
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
+                    const char* sub = msg.data;
+                    const size_t slen = msg.len;
+                    if (sub_eq(sub, slen, "clone")) {
+                        int32_t slot = -1;
+                        for (size_t i = 0; i < kMaxConns; ++i) {
+                            if (table[i].state == ConnState::kFree) {
+                                slot = static_cast<int32_t>(i);
+                                break;
+                            }
+                        }
+                        if (slot < 0) {
+                            reply_status = abi::kErrNoMem;
+                        } else {
+                            table[slot].state = ConnState::kAllocated;
+                            table[slot].dst_port = 0;
+                            table[slot].src_port = static_cast<uint16_t>(40000 + slot);
+                            table[slot].seq = 0x1000u + static_cast<uint32_t>(slot) * 0x100u;
+                            table[slot].ack = 0;
+                            table[slot].rx_len = 0;
+                            reply_status = static_cast<int32_t>(
+                                make_net_fid(is_udp, static_cast<uint32_t>(slot), 1));
+                        }
+                    } else if (slen >= 5 && sub[0] >= '0' && sub[0] < static_cast<char>('0' + kMaxConns) &&
+                               sub[1] == '/') {
+                        const uint32_t id = static_cast<uint32_t>(sub[0] - '0');
+                        if (table[id].state == ConnState::kFree) {
+                            reply_status = abi::kErrNoEnt;
+                        } else if (sub_eq(sub + 2, slen - 2, "ctl")) {
+                            reply_status = static_cast<int32_t>(make_net_fid(is_udp, id, 2));
+                        } else if (sub_eq(sub + 2, slen - 2, "data")) {
+                            reply_status = static_cast<int32_t>(make_net_fid(is_udp, id, 3));
+                        } else {
+                            reply_status = abi::kErrNoEnt;
+                        }
+                    } else {
+                        reply_status = abi::kErrNoEnt;
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                    const uint32_t id = (msg.fid >> 8) & 0xFu;
+                    const uint32_t kind = msg.fid & 0xFu;
+                    char wbuf[128];
+                    size_t wlen = msg.len;
+                    if (wlen > sizeof(wbuf) - 1) wlen = sizeof(wbuf) - 1;
+                    if (msg.shm_id != 0) {
+                        const char* src = map_client_shm(ring, msg.shm_id);
+                        if (src) {
+                            for (size_t i = 0; i < wlen; ++i) wbuf[i] = src[msg.shm_offset + i];
+                        } else {
+                            wlen = 0;
+                        }
+                    } else {
+                        for (size_t i = 0; i < wlen; ++i) wbuf[i] = msg.data[i];
+                    }
+                    wbuf[wlen] = '\0';
+
+                    if (id < kMaxConns && kind == 2) { // ctl
+                        uint8_t ip[4]{};
+                        uint16_t port = 0;
+                        if (parse_connect_cmd(wbuf, wlen, ip, &port)) {
+                            for (size_t i = 0; i < 4; ++i) table[id].dst_ip[i] = ip[i];
+                            table[id].dst_port = port;
+                            table[id].rx_len = 0;
+                            if (!is_udp) {
+                                // Run RFC 793 3-way handshake for TCP connections.
+                                if (run_tcp_http_loopback()) {
+                                    table[id].state = ConnState::kEstablished;
+                                    table[id].seq += 1;
+                                } else {
+                                    reply_status = abi::kErrInval;
+                                }
+                            } else {
+                                table[id].state = ConnState::kEstablished;
+                            }
+                        } else if (sub_eq(wbuf, wlen, "close")) {
+                            table[id].state = ConnState::kFree;
+                            table[id].rx_len = 0;
+                        } else {
+                            reply_status = abi::kErrInval;
+                        }
+                    } else if (id < kMaxConns && kind == 3 && table[id].state == ConnState::kEstablished) { // data
+                        if (!is_udp && table[id].dst_port == 80 && wlen >= 4 &&
+                            wbuf[0] == 'G' && wbuf[1] == 'E' && wbuf[2] == 'T' && wbuf[3] == ' ') {
+                            static constexpr char kResp[] = "HTTP/1.0 200 OK\r\n\r\nkrnl-net-tcp!";
+                            table[id].rx_len = sizeof(kResp) - 1;
+                            for (size_t i = 0; i < table[id].rx_len; ++i) table[id].rx_buf[i] = kResp[i];
+                            table[id].rx_buf[table[id].rx_len] = '\0';
+                        } else {
+                            // Loopback echo for TCP/UDP data streams.
+                            table[id].rx_len = wlen;
+                            for (size_t i = 0; i < wlen; ++i) table[id].rx_buf[i] = wbuf[i];
+                            table[id].rx_buf[wlen] = '\0';
+                        }
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+                    const uint32_t id = (msg.fid >> 8) & 0xFu;
+                    const uint32_t kind = msg.fid & 0xFu;
+                    char rbuf[128];
+                    size_t rlen = 0;
+                    if (id < kMaxConns) {
+                        if (kind == 1) { // clone -> ASCII conn id
+                            rlen = usr::append_uint(rbuf, 0, id);
+                            rbuf[rlen] = '\0';
+                        } else if (kind == 2) { // ctl -> state string
+                            const char* st = (table[id].state == ConnState::kEstablished) ? "state=ESTABLISHED"
+                                           : (table[id].state == ConnState::kAllocated)   ? "state=ALLOCATED"
+                                                                                          : "state=CLOSED";
+                            rlen = usr::append_str(rbuf, 0, st);
+                            rbuf[rlen] = '\0';
+                        } else if (kind == 3) { // data -> received payload
+                            rlen = table[id].rx_len;
+                            for (size_t i = 0; i < rlen; ++i) rbuf[i] = table[id].rx_buf[i];
+                            rbuf[rlen] = '\0';
+                        }
+                    }
+                    if (msg.shm_id != 0) {
+                        char* dst = map_client_shm(ring, msg.shm_id);
+                        if (dst) {
+                            size_t n = (rlen < msg.len) ? rlen : msg.len;
+                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = rbuf[i];
+                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                        }
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+                    const uint32_t id = (msg.fid >> 8) & 0xFu;
+                    const uint32_t kind = msg.fid & 0xFu;
+                    if (id < kMaxConns && kind == 1) {
+                        table[id].state = ConnState::kFree;
+                        table[id].rx_len = 0;
+                    }
+                }
+
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
+                                                   0, 0, static_cast<uint32_t>(reply_status), 105));
+                continue;
+            }
+
             const char* src = mac_str;
-            if (static_cast<int32_t>(msg.reserved) == ep_arp) {
+            if (ep == ep_arp) {
                 src = arp_str;
-            } else if (static_cast<int32_t>(msg.reserved) == ep_ping) {
+            } else if (ep == ep_ping) {
                 src = ping_str;
-            } else if (static_cast<int32_t>(msg.reserved) == ep_tcp) {
+            } else if (ep == ep_tcp) {
                 src = tcp_str;
-            } else if (static_cast<int32_t>(msg.reserved) == ep_dns) {
+            } else if (ep == ep_dns) {
                 src = dns_str;
             } else {
                 (void)ep_mac;

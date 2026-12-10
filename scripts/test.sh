@@ -30,6 +30,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] \$ ping 10\.0\.2\.2' \
         '\[sh\] tcp_handshake=OK http=200' \
         '\[sh\] \$ cat /net/dns' \
+        '\[sh\] \$ nettest' \
+        '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone\)' \
         '\[sh\] \$ ps' \
         '\[sh\] #0 cons-srv' \
         '\[sh\] \$ bind /my/note /tmp/note' \

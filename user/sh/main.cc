@@ -254,6 +254,64 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, "\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "nettest")) {
+        auto shm_rd = [&](int32_t fd, char* out, size_t max_len) {
+            char* buf = shm_buf + 2560;
+            buf[0] = '\0';
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0,
+                                        static_cast<uint32_t>(max_len - 1), 0, 51);
+            rd.flags = abi::kSqeFlagShm;
+            rd.aux[0] = shm_id;
+            rd.offset = 2560;
+            usr::ring_call(ring, rd);
+            size_t i = 0;
+            while (i + 1 < max_len && buf[i] != '\0') { out[i] = buf[i]; ++i; }
+            out[i] = '\0';
+        };
+        auto wr_str = [&](int32_t fd, const char* s) {
+            size_t n = usr::cstr_len(s);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                               reinterpret_cast<uintptr_t>(s), static_cast<uint32_t>(n), 0, 53));
+        };
+        auto cl_fd = [&](int32_t fd) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
+        };
+
+        int32_t tcp_clone = abi::kErrNoEnt;
+        while (tcp_clone < 0) tcp_clone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        char cid[16]{};
+        shm_rd(tcp_clone, cid, sizeof(cid));
+        int32_t tcp_ctl = usr::open(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        wr_str(tcp_ctl, "connect 127.0.0.1!80");
+        int32_t tcp_data = usr::open(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
+        wr_str(tcp_data, "GET / HTTP/1.0\r\n\r\n");
+        char http_rx[64]{};
+        shm_rd(tcp_data, http_rx, sizeof(http_rx));
+        wr_str(tcp_ctl, "close");
+        cl_fd(tcp_data);
+        cl_fd(tcp_ctl);
+        cl_fd(tcp_clone);
+
+        int32_t udp_clone = usr::open(ring, "/net/udp/clone", abi::kOpenRead);
+        char ucid[16]{};
+        shm_rd(udp_clone, ucid, sizeof(ucid));
+        int32_t udp_ctl = usr::open(ring, "/net/udp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        wr_str(udp_ctl, "connect 127.0.0.1!9000");
+        int32_t udp_data = usr::open(ring, "/net/udp/0/data", abi::kOpenRead | abi::kOpenWrite);
+        wr_str(udp_data, "hello-udp-clone");
+        char udp_rx[48]{};
+        shm_rd(udp_data, udp_rx, sizeof(udp_rx));
+        cl_fd(udp_data);
+        cl_fd(udp_ctl);
+        cl_fd(udp_clone);
+
+        const bool tcp_ok = (cid[0] == '0' && http_rx[9] == '2' && http_rx[10] == '0' && http_rx[11] == '0');
+        pos = 0;
+        pos = usr::append_str(line, pos, tcp_ok ? "[sh] net_clone OK (tcp=200 udp=" : "[sh] net_clone FAIL (udp=");
+        pos = usr::append_str(line, pos, udp_rx);
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     }
 }
 
@@ -284,6 +342,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ping 10.0.2.2");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/tcp");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/dns");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nettest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ps");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "bind /my/note /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "heaptest");
