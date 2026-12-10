@@ -44,10 +44,11 @@ enum OpenFlags : uint32_t {
 };
 
 enum ConsoleDevKind : uint32_t {
-    kConsole16550Mmio = 1,
-    kConsolePl011Mmio = 2,
-    kConsoleCom1Io    = 3,
-    kConsoleEsccMmio  = 4,
+    kConsole16550Mmio      = 1,
+    kConsolePl011Mmio      = 2,
+    kConsoleCom1Io         = 3,
+    kConsoleEsccMmio       = 4,
+    kConsole16550Stride256 = 5, // SGI O2 MACE ISA 16550A (0x100 register stride)
 };
 
 struct ConsoleDevInfo {

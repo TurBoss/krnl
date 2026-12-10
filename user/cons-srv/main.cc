@@ -16,6 +16,10 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         while ((*reinterpret_cast<volatile uint8_t*>(base + 0x20) & 0x04u) == 0) {}
         *reinterpret_cast<volatile uint8_t*>(base + 0x30) = static_cast<uint8_t>(c);
+    } else if (dev.kind == abi::kConsole16550Stride256) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        while ((*reinterpret_cast<volatile uint8_t*>(base + 0x500) & (1u << 5)) == 0) {}
+        *reinterpret_cast<volatile uint8_t*>(base + 0x000) = static_cast<uint8_t>(c);
     }
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {
@@ -53,6 +57,12 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if ((*reinterpret_cast<volatile uint8_t*>(base + 0x20) & 0x01u) != 0) {
             *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x30));
+            return true;
+        }
+    } else if (dev.kind == abi::kConsole16550Stride256) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if ((*reinterpret_cast<volatile uint8_t*>(base + 0x500) & 0x01u) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x000));
             return true;
         }
     }

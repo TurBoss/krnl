@@ -13,7 +13,9 @@ SECTIONS
         *(.rodata .rodata.* .srodata .srodata.* .lrodata .lrodata.*)
     }
 
+    . = ALIGN(4096);
     .data : ALIGN(4096) {
+        *(.got .got.*)
         *(.data .data.* .sdata .sdata.* .ldata .ldata.*)
     }
 
@@ -25,5 +27,9 @@ SECTIONS
         *(.eh_frame)
         *(.comment)
         *(.note.*)
+        *(.MIPS.abiflags)
+        *(.MIPS.options)
+        *(.reginfo)
+        *(.pdr)
     }
 }

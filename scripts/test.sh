@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TARGETS=(riscv64 aarch64 x86 x86_64 ppc32)
+TARGETS=(riscv64 aarch64 x86 x86_64 ppc32 mips64)
 
 for arch in "${TARGETS[@]}"; do
     echo "=== Testing ARCH=${arch} ==="
-    out="$(timeout 15 make --no-print-directory ARCH="${arch}" run < /dev/null 2>&1 || true)"
+    if [[ "${arch}" == "mips64" ]]; then
+        make --no-print-directory ARCH="${arch}" all > /dev/null
+        out="$(timeout 15 script -qec "make --no-print-directory ARCH=${arch} run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
+    else
+        out="$(timeout 15 make --no-print-directory ARCH="${arch}" run < /dev/null 2>&1 || true)"
+    fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
 
     for pattern in \

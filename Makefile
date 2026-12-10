@@ -56,6 +56,15 @@ else ifeq ($(ARCH),ppc32)
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-ppc
   QEMUFLAGS   := -machine mac99 -nographic -m 128M
+else ifeq ($(ARCH),mips64)
+  PLATFORM    ?= sgi-ip32
+  TRIPLE      := mips64-unknown-none-elf
+  USER_TRIPLE := mips64-unknown-none-elf
+  ARCHFLAGS   := -march=mips4 -mabi=64 -msoft-float -EB -mno-abicalls -G 0
+  USER_AFLAGS := -march=mips4 -mabi=64 -msoft-float -EB -mno-abicalls -G 0
+  USER_LD     := user/user64.ld
+  GXEMUL      := gxemul
+  GXEMULFLAGS := -E sgi -e ip32 -M 64 -q
 else ifeq ($(ARCH),x86_64)
   PLATFORM    ?= efi
   TRIPLE      := x86_64-unknown-windows
@@ -71,7 +80,7 @@ else ifeq ($(ARCH),x86_64)
                  -netdev user,id=net0 \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc32, mips64)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -184,7 +193,11 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	$(AS) $(ASFLAGS) -c $< -o $@
 
 run: $(TARGET) build/disk.img
+ifeq ($(ARCH),mips64)
+	$(GXEMUL) $(GXEMULFLAGS) $(TARGET)
+else
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
+endif
 
 endif
 

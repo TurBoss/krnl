@@ -41,6 +41,15 @@ inline intptr_t sys_ring_enter(IoRing* ring, uintptr_t flags) {
                  : "r"(r0), "r"(r4)
                  : "memory", "cr0");
     return static_cast<intptr_t>(r3);
+#elif defined(__mips64)
+    register uintptr_t v0 asm("$2") = static_cast<uintptr_t>(Syscall::kRingEnter);
+    register uintptr_t a0 asm("$4") = reinterpret_cast<uintptr_t>(ring);
+    register uintptr_t a1 asm("$5") = flags;
+    asm volatile("syscall"
+                 : "+r"(v0)
+                 : "r"(a0), "r"(a1)
+                 : "memory");
+    return static_cast<intptr_t>(v0);
 #elif defined(__i386__)
     uintptr_t ret;
     asm volatile("int $0x80"
