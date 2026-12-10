@@ -44,6 +44,10 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] vfs_unlink OK \(alpha=ENOENT\)' \
         '\[sh\] \$ fstest' \
         '\[sh\] kpfs_v3 OK \(dir=2 big=1200B/3blk hits=[1-9]' \
+        '\[sh\] \$ captest' \
+        '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
+        '\[sh\] \$ stat /fs/sub' \
+        '\[sh\] stat /fs/sub kind=2 size=0' \
         '\[sh\] reap_stress OK \(reaped=12, unmap=OK\)' \
         '\[sh\] pipeline_out=MULTI-PROC-PIPE!' \
         "\[sh\] ticks=" \

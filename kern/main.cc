@@ -151,11 +151,13 @@ bool str_eq(const char* a, size_t a_len, const char* b) {
     return i == a_len && b[i] == '\0';
 }
 
-// Capability bits enforced by the microkernel.
-constexpr uint32_t kCapConsole = 1u << 0;
-constexpr uint32_t kCapServer  = 1u << 1;
-constexpr uint32_t kCapBlk     = 1u << 2;
-constexpr uint32_t kCapNet     = 1u << 3;
+// Capability bits enforced by the microkernel (exported in abi::CapBits).
+constexpr uint32_t kCapConsole = abi::kCapConsole;
+constexpr uint32_t kCapServer  = abi::kCapServer;
+constexpr uint32_t kCapBlk     = abi::kCapBlk;
+constexpr uint32_t kCapNet     = abi::kCapNet;
+constexpr uint32_t kCapSpawn   = abi::kCapSpawn;
+constexpr uint32_t kCapBind    = abi::kCapBind;
 
 // Per-task Plan 9-style file descriptor table.
 enum class FdKind : uint8_t {
@@ -468,6 +470,9 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
+    if ((t->caps & kCapBind) == 0) {
+        return abi::kErrPerm;
+    }
     if (sqe.len == 0 || sqe.len >= 32 || sqe.aux[1] == 0 || sqe.aux[1] >= 32) {
         return abi::kErrInval;
     }
@@ -1205,6 +1210,9 @@ void reap_task(Task& child) {
 }
 
 int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
+    if ((caller->caps & kCapSpawn) == 0) {
+        return abi::kErrPerm;
+    }
     if (sqe.len == 0 || sqe.len >= 32) {
         return abi::kErrInval;
     }
@@ -1224,8 +1232,11 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         args_buf[args_len] = '\0';
     }
     const uint32_t new_id = g_next_task_id;
-    const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFFFu) << 16));
-    const bool ok = spawn_elf_task(*g_boot, new_id, name, 0, false, entry_arg, caller);
+    const uint32_t child_caps = (sqe.handle != 0)
+        ? (caller->caps & sqe.handle)
+        : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : caller->caps);
+    const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 16));
+    const bool ok = spawn_elf_task(*g_boot, new_id, name, child_caps, false, entry_arg, caller);
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
     if (!ok) return abi::kErrNoMem;
@@ -1985,8 +1996,8 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     spawn_elf_task(boot, 1, "blk-srv", kCapBlk | kCapServer, true);
     spawn_elf_task(boot, 2, "fs-srv", kCapServer, true);
     spawn_elf_task(boot, 3, "net-srv", kCapNet | kCapServer, true);
-    spawn_elf_task(boot, 4, "hello", 0, false);
-    spawn_elf_task(boot, 5, "sh", 0, false);
+    spawn_elf_task(boot, 4, "hello", kCapSpawn | kCapBind, false);
+    spawn_elf_task(boot, 5, "sh", kCapSpawn | kCapBind, false);
     if (tmpfs_on_core1) {
         g_next_task_id = 7;
         kwrite("[kern] spawned task #6 (tmpfs-srv) on core 1 aspace=");

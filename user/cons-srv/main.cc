@@ -121,7 +121,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ? usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, dev.irq, 0, 0, 0, 106))
         : -1;
 
-    static constexpr char kPath[] = "/dev/cons";
+    static constexpr char kCtlPath[] = "/dev/consctl";
+    static constexpr char kPath[]    = "/dev/cons";
+    const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                              reinterpret_cast<uintptr_t>(kCtlPath),
+                                                              sizeof(kCtlPath) - 1, 0, 107));
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kPath),
                                                           sizeof(kPath) - 1, 0, 101));
@@ -134,23 +138,70 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         hw_write(dev, kReady, sizeof(kReady) - 1);
     }
 
+    // Circular RX line buffer for /dev/cons input (UART RX + /dev/consctl inject).
+    constexpr size_t kRxCap = 256;
+    static char rx_ring[kRxCap];
+    uint32_t rx_head = 0;
+    uint32_t rx_tail = 0;
+
+    auto push_rx_char = [&](char c) {
+        if (c == '\r') c = '\n';
+        if ((c == '\b' || c == 0x7F) && rx_tail > rx_head) {
+            --rx_tail;
+            return;
+        }
+        if (rx_tail - rx_head < kRxCap) {
+            rx_ring[rx_tail % kRxCap] = c;
+            ++rx_tail;
+        }
+    };
+
+    auto drain_uart_rx = [&]() {
+        char ch = 0;
+        while (hw_getc_nonblock(dev, &ch)) {
+            push_rx_char(ch);
+        }
+    };
+
     abi::IpcMsg msg;
     for (;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             static_cast<uint32_t>(ep),
+                                                             abi::kIpcRecvAny,
                                                              reinterpret_cast<uintptr_t>(&msg),
                                                              sizeof(msg), 0, 102));
         if (r > 0) {
             uint32_t reply_status = abi::kErrOk;
+            if (static_cast<int32_t>(msg.reserved) == ep_ctl) {
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                    const char* src = msg.data;
+                    size_t n = msg.len;
+                    if (msg.shm_id != 0) {
+                        const char* base = map_client_shm(ring, msg.shm_id);
+                        if (base) src = base + msg.shm_offset;
+                    }
+                    // "inject <text>" feeds characters into the console RX line discipline.
+                    if (n > 7 && src[0] == 'i' && src[1] == 'n' && src[2] == 'j' &&
+                        src[3] == 'e' && src[4] == 'c' && src[5] == 't' && src[6] == ' ') {
+                        for (size_t i = 7; i < n; ++i) push_rx_char(src[i]);
+                    }
+                }
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
+                                                   0, 0, reply_status, 103));
+                continue;
+            }
+            (void)ep;
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+                drain_uart_rx();
                 size_t got = 0;
                 if (msg.shm_id != 0) {
                     char* base = map_client_shm(ring, msg.shm_id);
                     if (base) {
-                        char ch = 0;
-                        while (got < msg.len && hw_getc_nonblock(dev, &ch)) {
-                            base[msg.shm_offset + got] = ch;
+                        while (got < msg.len && rx_head != rx_tail) {
+                            const char c = rx_ring[rx_head % kRxCap];
+                            ++rx_head;
+                            base[msg.shm_offset + got] = c;
                             ++got;
+                            if (c == '\n') break;
                         }
                         if (got < msg.len) {
                             base[msg.shm_offset + got] = '\0';

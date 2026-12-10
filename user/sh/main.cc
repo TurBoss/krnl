@@ -18,6 +18,13 @@ bool cmd_eq(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
+bool starts_with(const char* s, const char* pfx) {
+    while (*pfx) {
+        if (*s++ != *pfx++) return false;
+    }
+    return true;
+}
+
 size_t g_tx_off = 0;
 
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
@@ -87,24 +94,63 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
     if (cmd_eq(cmd, "ls")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/ls");
-    } else if (cmd_eq(cmd, "cat /etc/motd")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/etc/motd");
-    } else if (cmd_eq(cmd, "cat /etc/version")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/etc/version");
+    } else if (starts_with(cmd, "cat ") && cmd[4] != '\0') {
+        cat_path(ring, cons_fd, shm_id, shm_buf, cmd + 4);
+    } else if (starts_with(cmd, "stat ") && cmd[5] != '\0') {
+        const char* path = cmd + 5;
+        abi::StatInfo st{};
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) {
+            abi::Sqe sqe = usr::make_sqe(abi::OpCode::kStat, 0,
+                                         reinterpret_cast<uintptr_t>(path),
+                                         static_cast<uint32_t>(usr::cstr_len(path)), 0, 80);
+            sqe.aux[0] = reinterpret_cast<uintptr_t>(&st);
+            r = usr::ring_call(ring, sqe);
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos, "[sh] stat ");
+        pos = usr::append_str(line, pos, path);
+        if (r == 0) {
+            pos = usr::append_str(line, pos, " kind=");
+            pos = usr::append_uint(line, pos, st.kind);
+            pos = usr::append_str(line, pos, " size=");
+            pos = usr::append_uint(line, pos, st.size);
+        } else {
+            pos = usr::append_str(line, pos, " ENOENT");
+        }
+        pos = usr::append_str(line, pos, "\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (starts_with(cmd, "mkdir ") && cmd[6] != '\0') {
+        const char* path = cmd + 6;
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) {
+            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
+                                                   reinterpret_cast<uintptr_t>(path),
+                                                   static_cast<uint32_t>(usr::cstr_len(path)), 0, 81));
+        }
+    } else if (starts_with(cmd, "rm ") && cmd[3] != '\0') {
+        usr::unlink(ring, cmd + 3);
     } else if (cmd_eq(cmd, "echo hello tmpfs > /tmp/note")) {
         write_path(ring, shm_id, shm_buf, "/tmp/note", "hello from Plan 9 tmpfs!");
-    } else if (cmd_eq(cmd, "cat /tmp/note")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/tmp/note");
-    } else if (cmd_eq(cmd, "cat /net/mac")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/mac");
-    } else if (cmd_eq(cmd, "cat /net/arp")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/arp");
     } else if (cmd_eq(cmd, "ping 10.0.2.2")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/ping");
-    } else if (cmd_eq(cmd, "cat /net/tcp")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/tcp");
-    } else if (cmd_eq(cmd, "cat /net/dns")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/dns");
+    } else if (cmd_eq(cmd, "captest")) {
+        static constexpr char kMod[] = "hello";
+        const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                 reinterpret_cast<uintptr_t>(kMod),
+                                                                 sizeof(kMod) - 1,
+                                                                 5u | abi::kSpawnNoCaps, 82));
+        int32_t exit_code = -1;
+        if (child >= 0) {
+            exit_code = usr::wait(ring, child);
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos, (exit_code == 0)
+            ? "[sh] cap_attenuate OK (sandbox child: dev=EPERM spawn=EPERM bind=EPERM)\n"
+            : "[sh] cap_attenuate FAIL\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "ps")) {
         const int32_t pfd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
         if (pfd >= 0) {
@@ -421,6 +467,32 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fstest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
+
+    // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).
+    const int32_t ctl_fd = usr::open(ring, "/dev/consctl", abi::kOpenWrite);
+    if (ctl_fd >= 0) {
+        static constexpr char kInj[] = "inject stat /fs/sub\n";
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
+                                           reinterpret_cast<uintptr_t>(kInj), sizeof(kInj) - 1, 0, 83));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ctl_fd), 0, 0, 0, 84));
+        shm_buf[2560] = '\0';
+        abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 64, 0, 85);
+        crd.flags = abi::kSqeFlagShm;
+        crd.aux[0] = static_cast<uint32_t>(shm_id);
+        crd.offset = 2560;
+        usr::ring_call(ring, crd);
+        char rx_cmd[64];
+        size_t rn = 0;
+        while (rn + 1 < sizeof(rx_cmd) && shm_buf[2560 + rn] != '\0' && shm_buf[2560 + rn] != '\n') {
+            rx_cmd[rn] = shm_buf[2560 + rn];
+            ++rn;
+        }
+        rx_cmd[rn] = '\0';
+        if (rn > 0) {
+            run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, rx_cmd);
+        }
+    }
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "reaptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo multi-proc-pipe! | upper");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");

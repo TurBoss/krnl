@@ -52,6 +52,17 @@ enum OpenFlags : uint32_t {
     kOpenCreate = 1u << 2,
 };
 
+enum CapBits : uint32_t {
+    kCapConsole = 1u << 0,
+    kCapServer  = 1u << 1,
+    kCapBlk     = 1u << 2,
+    kCapNet     = 1u << 3,
+    kCapSpawn   = 1u << 4,
+    kCapBind    = 1u << 5,
+};
+
+inline constexpr uint32_t kSpawnNoCaps = 1u << 8; // op_flags bit: attenuate child caps to 0
+
 enum ConsoleDevKind : uint32_t {
     kConsole16550Mmio      = 1,
     kConsolePl011Mmio      = 2,

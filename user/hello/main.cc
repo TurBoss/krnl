@@ -31,6 +31,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Capability-attenuation sandbox test (op_flags=5 | kSpawnNoCaps): all privileged ops must return EPERM.
+    if (mode == 5u) {
+        abi::ConsoleDevInfo dev{};
+        const int32_t r_dev = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                                                 reinterpret_cast<uintptr_t>(&dev),
+                                                                 sizeof(dev), 0, 30));
+        static constexpr char kMod[] = "hello";
+        const int32_t r_sp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                reinterpret_cast<uintptr_t>(kMod),
+                                                                sizeof(kMod) - 1, 2, 31));
+        static constexpr char kA[] = "/x";
+        static constexpr char kB[] = "/y";
+        abi::Sqe b = usr::make_sqe(abi::OpCode::kBind, 0, reinterpret_cast<uintptr_t>(kA), 2, 0, 32);
+        b.aux[0] = reinterpret_cast<uintptr_t>(kB);
+        b.aux[1] = 2;
+        const int32_t r_bind = usr::ring_call(ring, b);
+        const uint32_t code = (r_dev == abi::kErrPerm && r_sp == abi::kErrPerm && r_bind == abi::kErrPerm) ? 0u : 1u;
+        usr::queue_exit(ring, code);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Pipeline producer mode (op_flags=3): read /proc/args -> write to inherited fd 1 (stdout pipe).
     if (mode == 3u) {
         const int32_t afd = usr::p9_open(ring, "/proc/args", abi::kOpenRead);
