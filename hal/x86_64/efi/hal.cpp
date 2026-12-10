@@ -384,6 +384,53 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
     }
 }
 
+inline void outl(uint16_t port, uint32_t value) {
+    asm volatile("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
+inline uint32_t inl(uint16_t port) {
+    uint32_t value = 0;
+    asm volatile("inl %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    const uint32_t addr = (1u << 31) |
+                          (static_cast<uint32_t>(bus) << 16) |
+                          (static_cast<uint32_t>(slot) << 11) |
+                          (static_cast<uint32_t>(func) << 8) |
+                          (offset & 0xFCu);
+    outl(0xCF8, addr);
+    return inl(0xCFC);
+}
+
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
+    const uint32_t addr = (1u << 31) |
+                          (static_cast<uint32_t>(bus) << 16) |
+                          (static_cast<uint32_t>(slot) << 11) |
+                          (static_cast<uint32_t>(func) << 8) |
+                          (offset & 0xFCu);
+    outl(0xCF8, addr);
+    outl(0xCFC, val);
+}
+
+uint32_t probe_virtio_pci_io(uint16_t target_device_id) {
+    for (uint8_t slot = 0; slot < 32; ++slot) {
+        const uint32_t id = pci_read32(0, slot, 0, 0x00);
+        const uint16_t vendor = static_cast<uint16_t>(id & 0xFFFFu);
+        const uint16_t device = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
+        if (vendor == 0x1AF4u && device == target_device_id) {
+            const uint32_t bar0 = pci_read32(0, slot, 0, 0x10);
+            if ((bar0 & 1u) != 0) {
+                const uint32_t cmd = pci_read32(0, slot, 0, 0x04);
+                pci_write32(0, slot, 0, 0x04, cmd | 0x05u); // I/O Space + Bus Master
+                return bar0 & ~3u;
+            }
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame64* frame) {
@@ -510,6 +557,8 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .console_phys = 0,
         .blk_mmio_phys = 0,
         .net_mmio_phys = 0,
+        .blk_io_port = probe_virtio_pci_io(0x1001),
+        .net_io_port = probe_virtio_pci_io(0x1000),
         .arch_name = "x86_64",
         .platform_name = "efi",
     };

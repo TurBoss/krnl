@@ -60,7 +60,7 @@ struct ConsoleDevInfo {
 
 struct BlkDevInfo {
     uint32_t present;
-    uint32_t reserved;
+    uint32_t io_port; // Non-zero for VirtIO-PCI legacy I/O-port transport
     uint64_t mmio_va; // Mapped VA including sub-page offset (e.g., 0x200 on aarch64)
 };
 

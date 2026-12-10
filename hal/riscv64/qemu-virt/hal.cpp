@@ -582,6 +582,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .console_phys = kUartBase,
         .blk_mmio_phys = probe_virtio_mmio(2),
         .net_mmio_phys = probe_virtio_mmio(1),
+        .blk_io_port = 0,
+        .net_io_port = 0,
         .arch_name = "riscv64",
         .platform_name = "qemu-virt",
     };

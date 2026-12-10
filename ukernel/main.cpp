@@ -561,6 +561,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrInval;
         }
         const hal::PhysAddr dev_phys = is_net ? g_boot->net_mmio_phys : g_boot->blk_mmio_phys;
+        const uint32_t dev_io = is_net ? g_boot->net_io_port : g_boot->blk_io_port;
         abi::BlkDevInfo info{0, 0, 0};
         if (dev_phys != 0) {
             const hal::PhysAddr page_pa = dev_phys & ~0xFFFULL;
@@ -572,6 +573,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             }
             info.present = 1;
             info.mmio_va = static_cast<uint64_t>(mmio_va) + sub_off;
+        } else if (dev_io != 0) {
+            g_hal->task_grant_io(&t->ctx);
+            info.present = 1;
+            info.io_port = dev_io;
         }
         if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
             return abi::kErrPerm;
@@ -616,14 +621,22 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & (kCapBlk | kCapNet)) == 0) {
         return abi::kErrPerm;
     }
-    const hal::PhysAddr pa = g_pmm.alloc_page();
+    const uint32_t page_sz = g_boot->page_size;
+    size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
+    if (num_pages > 16) {
+        return abi::kErrInval;
+    }
+    const hal::PhysAddr pa = g_pmm.alloc_contiguous(num_pages);
     if (pa == 0) {
         return abi::kErrNoMem;
     }
-    g_hal->phys_zero(pa, g_boot->page_size);
-    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
-    if (!g_hal->aspace_map_page(t->aspace, va, pa, hal::kMapRead | hal::kMapWrite)) {
-        return abi::kErrInval;
+    for (size_t i = 0; i < num_pages; ++i) {
+        const hal::PhysAddr p = pa + static_cast<hal::PhysAddr>(i) * page_sz;
+        const hal::VirtAddr v = static_cast<hal::VirtAddr>(sqe.addr) + static_cast<hal::VirtAddr>(i) * page_sz;
+        g_hal->phys_zero(p, page_sz);
+        if (!g_hal->aspace_map_page(t->aspace, v, p, hal::kMapRead | hal::kMapWrite)) {
+            return abi::kErrInval;
+        }
     }
     if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
         return abi::kErrPerm;

@@ -403,6 +403,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .console_phys = kEsccPage,
         .blk_mmio_phys = 0,
         .net_mmio_phys = 0,
+        .blk_io_port = 0,
+        .net_io_port = 0,
         .arch_name = "ppc32",
         .platform_name = "mac99",
     };

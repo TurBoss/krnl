@@ -29,38 +29,31 @@ struct VirtqDesc {
     uint16_t next;
 };
 
-struct VirtqAvail {
-    uint16_t flags;
-    uint16_t idx;
-    uint16_t ring[8];
-};
-
-struct VirtqUsedElem {
-    uint32_t id;
-    uint32_t len;
-};
-
-struct VirtqUsed {
-    uint16_t flags;
-    uint16_t idx;
-    VirtqUsedElem ring[8];
-};
-
-// VirtIO-net v1/modern 12-byte packet header.
-struct VirtioNetHdr {
-    uint8_t  flags;
-    uint8_t  gso_type;
-    uint16_t hdr_len;
-    uint16_t gso_size;
-    uint16_t csum_start;
-    uint16_t csum_offset;
-    uint16_t num_buffers;
-};
-
 inline uint32_t mmio_r32(uintptr_t addr) { return *reinterpret_cast<volatile uint32_t*>(addr); }
 inline void mmio_w32(uintptr_t addr, uint32_t val) { *reinterpret_cast<volatile uint32_t*>(addr) = val; }
 inline uint8_t mmio_r8(uintptr_t addr) { return *reinterpret_cast<volatile uint8_t*>(addr); }
 inline void mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+#if defined(__i386__) || defined(__x86_64__)
+inline void io_w8(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
+inline void io_w16(uint16_t port, uint16_t val) { asm volatile("outw %0, %1" : : "a"(val), "Nd"(port)); }
+inline void io_w32(uint16_t port, uint32_t val) { asm volatile("outl %0, %1" : : "a"(val), "Nd"(port)); }
+inline uint8_t io_r8(uint16_t port) {
+    uint8_t v = 0;
+    asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+inline uint16_t io_r16(uint16_t port) {
+    uint16_t v = 0;
+    asm volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+inline uint32_t io_r32(uint16_t port) {
+    uint32_t v = 0;
+    asm volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+#endif
 
 uintptr_t dma_va_base() {
 #if __SIZEOF_POINTER__ == 8
@@ -93,7 +86,7 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     return reinterpret_cast<char*>(g_shm_va[shm_id]);
 }
 
-bool init_virtio_net_and_tx(uintptr_t mmio, uintptr_t dma_va, uint64_t dma_pa, uint8_t mac_out[6]) {
+bool init_virtio_net_mmio_and_tx(uintptr_t mmio, uintptr_t dma_va, uint64_t dma_pa, uint8_t mac_out[6]) {
     if (mmio_r32(mmio + kVirtioMagic) != 0x74726976u ||
         mmio_r32(mmio + kVirtioVersion) != 2u ||
         mmio_r32(mmio + kVirtioDeviceId) != 1u) {
@@ -132,36 +125,103 @@ bool init_virtio_net_and_tx(uintptr_t mmio, uintptr_t dma_va, uint64_t dma_pa, u
     mmio_w32(mmio + kVirtioQueueReady, 1);
     mmio_w32(mmio + kVirtioStatus, 1u | 2u | 8u | 4u); // DRIVER_OK
 
-    // Build a minimal 60-byte broadcast Ethernet ARP frame preceded by 12-byte VirtioNetHdr.
     auto* pkt = reinterpret_cast<volatile uint8_t*>(dma_va + 0x400);
     for (size_t i = 0; i < 12 + 60; ++i) pkt[i] = 0;
-    // Destination MAC: ff:ff:ff:ff:ff:ff
     for (size_t i = 0; i < 6; ++i) pkt[12 + i] = 0xFF;
-    // Source MAC
     for (size_t i = 0; i < 6; ++i) pkt[12 + 6 + i] = mac_out[i];
-    // EtherType: ARP (0x0806)
     pkt[12 + 12] = 0x08;
     pkt[12 + 13] = 0x06;
 
-    auto* desc  = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
-    auto* avail = reinterpret_cast<volatile VirtqAvail*>(dma_va + 0x100);
-    auto* used  = reinterpret_cast<volatile VirtqUsed*>(dma_va + 0x200);
+    auto* desc = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
+    auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + 0x100 + 2);
+    auto* avail_ring = reinterpret_cast<volatile uint16_t*>(dma_va + 0x100 + 4);
+    auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + 0x200 + 2);
 
     desc[0].addr  = pkt_pa;
     desc[0].len   = 12 + 60;
     desc[0].flags = 0;
     desc[0].next  = 0;
 
-    avail->ring[0] = 0;
+    avail_ring[0] = 0;
     mb();
-    avail->idx = 1;
+    *avail_idx_ptr = 1;
     mb();
     mmio_w32(mmio + kVirtioQueueNotify, 1);
 
-    while (used->idx == 0) {
+    while (*used_idx_ptr == 0) {
         mb();
     }
     return true;
+}
+
+bool init_virtio_net_pci_and_tx(abi::IoRing& ring, uint16_t io_port, uintptr_t dma_va, uint8_t mac_out[6]) {
+#if defined(__i386__) || defined(__x86_64__)
+    io_w8(static_cast<uint16_t>(io_port + 0x12), 0); // Reset
+    mb();
+    io_w8(static_cast<uint16_t>(io_port + 0x12), 1u | 2u); // ACK | DRIVER
+    const uint32_t dev_feats = io_r32(static_cast<uint16_t>(io_port + 0x00));
+    io_w32(static_cast<uint16_t>(io_port + 0x04), dev_feats & (1u << 5)); // VIRTIO_NET_F_MAC
+
+    for (size_t i = 0; i < 6; ++i) {
+        mac_out[i] = io_r8(static_cast<uint16_t>(io_port + 0x14 + i));
+    }
+
+    // Configure TX Virtqueue (queue 1).
+    io_w16(static_cast<uint16_t>(io_port + 0x0E), 1);
+    const uint16_t qsz = io_r16(static_cast<uint16_t>(io_port + 0x0C));
+    if (qsz < 4) return false;
+
+    const uint32_t avail_off = 16u * qsz;
+    const uint32_t used_off = (avail_off + 6u + 2u * qsz + 4095u) & ~4095u;
+    const uint32_t buf_off = (used_off + 6u + 8u * qsz + 4095u) & ~4095u;
+    const uint32_t total_dma = buf_off + 4096u;
+
+    uint64_t dma_pa = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va, total_dma, 0, 101);
+    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
+    if (usr::ring_call(ring, dma_sqe) != 0 || dma_pa == 0) {
+        return false;
+    }
+
+    io_w32(static_cast<uint16_t>(io_port + 0x08), static_cast<uint32_t>(dma_pa >> 12));
+    io_w8(static_cast<uint16_t>(io_port + 0x12), 1u | 2u | 4u); // DRIVER_OK
+
+    // Legacy VirtIO-net uses a 10-byte header when MRG_RXBUF is not negotiated.
+    constexpr size_t kHdrLen = 10;
+    auto* pkt = reinterpret_cast<volatile uint8_t*>(dma_va + buf_off);
+    for (size_t i = 0; i < kHdrLen + 60; ++i) pkt[i] = 0;
+    for (size_t i = 0; i < 6; ++i) pkt[kHdrLen + i] = 0xFF;
+    for (size_t i = 0; i < 6; ++i) pkt[kHdrLen + 6 + i] = mac_out[i];
+    pkt[kHdrLen + 12] = 0x08;
+    pkt[kHdrLen + 13] = 0x06;
+
+    auto* desc = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
+    auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 2);
+    auto* avail_ring = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 4);
+    auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + used_off + 2);
+
+    desc[0].addr  = dma_pa + buf_off;
+    desc[0].len   = kHdrLen + 60;
+    desc[0].flags = 0;
+    desc[0].next  = 0;
+
+    avail_ring[0] = 0;
+    mb();
+    *avail_idx_ptr = 1;
+    mb();
+    io_w16(static_cast<uint16_t>(io_port + 0x10), 1);
+
+    while (*used_idx_ptr == 0) {
+        mb();
+    }
+    return true;
+#else
+    (void)ring;
+    (void)io_port;
+    (void)dma_va;
+    (void)mac_out;
+    return false;
+#endif
 }
 
 void format_mac(char* out, const uint8_t mac[6]) {
@@ -192,14 +252,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     bool ok = false;
 
     if (net.present != 0) {
-        uint64_t dma_pa = 0;
-        abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va_base(), 4096, 0, 101);
-        dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
         uint8_t mac[6] = {};
-        if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0) {
-            if (init_virtio_net_and_tx(static_cast<uintptr_t>(net.mmio_va), dma_va_base(), dma_pa, mac)) {
+        if (net.io_port != 0) {
+            if (init_virtio_net_pci_and_tx(ring, static_cast<uint16_t>(net.io_port), dma_va_base(), mac)) {
                 format_mac(mac_str, mac);
                 ok = true;
+            }
+        } else if (net.mmio_va != 0) {
+            uint64_t dma_pa = 0;
+            abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va_base(), 4096, 0, 101);
+            dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
+            if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0) {
+                if (init_virtio_net_mmio_and_tx(static_cast<uintptr_t>(net.mmio_va), dma_va_base(), dma_pa, mac)) {
+                    format_mac(mac_str, mac);
+                    ok = true;
+                }
             }
         }
     }

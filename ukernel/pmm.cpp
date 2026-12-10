@@ -82,6 +82,29 @@ hal::PhysAddr Pmm::alloc_page() {
     return 0;
 }
 
+hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
+    if (num_pages == 0) return 0;
+    if (num_pages == 1) return alloc_page();
+    size_t run = 0;
+    size_t start = 0;
+    for (size_t idx = 0; idx < managed_pages_; ++idx) {
+        if (is_free(idx)) {
+            if (run == 0) start = idx;
+            ++run;
+            if (run == num_pages) {
+                for (size_t k = 0; k < num_pages; ++k) {
+                    set_used(start + k);
+                }
+                free_pages_ -= num_pages;
+                return base_addr_ + static_cast<hal::PhysAddr>(start) * kPageSize;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    return 0;
+}
+
 void Pmm::free_page(hal::PhysAddr pa) {
     if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) {
         return;

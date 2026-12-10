@@ -42,7 +42,11 @@ else ifeq ($(ARCH),x86)
   USER_AFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-i386
-  QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M
+  QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M \
+                 -drive file=build/disk.img,format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev user,id=net0 \
+                 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else ifeq ($(ARCH),ppc32)
   PLATFORM    ?= mac99
   TRIPLE      := powerpc-unknown-none-elf
@@ -61,7 +65,11 @@ else ifeq ($(ARCH),x86_64)
   USER_LD     := user/user64.ld
   OVMF        ?= /usr/share/qemu/edk2-x86_64-code.fd
   QEMU        := qemu-system-x86_64
-  QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M -drive if=pflash,format=raw,readonly=on,file=$(OVMF)
+  QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M -drive if=pflash,format=raw,readonly=on,file=$(OVMF) \
+                 -drive file=build/disk.img,format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev user,id=net0 \
+                 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else
   $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64)
 endif
@@ -148,7 +156,7 @@ $(TARGET): $(HAL_OBJS) $(UKERNEL_LIB)
 	@mkdir -p $(dir $@)
 	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(HAL_OBJS) $(UKERNEL_LIB)
 
-run: $(TARGET)
+run: $(TARGET) build/disk.img
 	$(QEMU) $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
 
 else

@@ -13,6 +13,7 @@ public:
 
     void init(const hal::MemRegion* regions, uint32_t count);
     hal::PhysAddr alloc_page();
+    hal::PhysAddr alloc_contiguous(size_t num_pages);
     void free_page(hal::PhysAddr pa);
 
     uint64_t total_usable_bytes() const { return total_usable_bytes_; }

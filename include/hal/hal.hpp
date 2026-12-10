@@ -71,6 +71,8 @@ struct BootInfo {
     PhysAddr console_phys;
     PhysAddr blk_mmio_phys;    // Physical address of VirtIO-MMIO block device (or 0)
     PhysAddr net_mmio_phys;    // Physical address of VirtIO-MMIO net device (or 0)
+    uint32_t blk_io_port;      // I/O BAR0 of VirtIO-PCI legacy block device (or 0)
+    uint32_t net_io_port;      // I/O BAR0 of VirtIO-PCI legacy net device (or 0)
     const char* arch_name;
     const char* platform_name;
 };

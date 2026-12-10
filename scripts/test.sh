@@ -47,6 +47,9 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
+    fi
+
+    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
         if ! echo "${out}" | grep -Eq "\[sh\] Welcome to krnl Plan 9 USTAR FS!"; then
             echo "FAIL (${arch}): missing sh cat /etc/motd output"
             echo "--- Full output ---"

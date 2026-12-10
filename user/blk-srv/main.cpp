@@ -31,23 +31,6 @@ struct VirtqDesc {
     uint16_t next;
 };
 
-struct VirtqAvail {
-    uint16_t flags;
-    uint16_t idx;
-    uint16_t ring[8];
-};
-
-struct VirtqUsedElem {
-    uint32_t id;
-    uint32_t len;
-};
-
-struct VirtqUsed {
-    uint16_t flags;
-    uint16_t idx;
-    VirtqUsedElem ring[8];
-};
-
 struct VirtioBlkReqHdr {
     uint32_t type;
     uint32_t reserved;
@@ -65,6 +48,17 @@ inline void mmio_w32(uintptr_t addr, uint32_t val) {
 inline void mb() {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
+
+#if defined(__i386__) || defined(__x86_64__)
+inline void io_w8(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
+inline void io_w16(uint16_t port, uint16_t val) { asm volatile("outw %0, %1" : : "a"(val), "Nd"(port)); }
+inline void io_w32(uint16_t port, uint32_t val) { asm volatile("outl %0, %1" : : "a"(val), "Nd"(port)); }
+inline uint16_t io_r16(uint16_t port) {
+    uint16_t v = 0;
+    asm volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+#endif
 
 uintptr_t dma_va_base() {
 #if __SIZEOF_POINTER__ == 8
@@ -99,16 +93,28 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
 
 struct VirtioBlkDev {
     bool ready = false;
+    bool is_pci = false;
     uintptr_t mmio = 0;
+    uint16_t io_port = 0;
     uintptr_t dma_va = 0;
     uint64_t dma_pa = 0;
+    uint16_t qsz = 8;
+    uint32_t avail_off = 0x100;
+    uint32_t used_off = 0x200;
+    uint32_t buf_off = 0x400;
     uint16_t avail_idx = 0;
     uint16_t last_used_idx = 0;
 
-    bool init(uintptr_t mmio_va, uintptr_t va, uint64_t pa) {
+    bool init_mmio(uintptr_t mmio_va, uintptr_t va, uint64_t pa) {
+        is_pci = false;
         mmio = mmio_va;
         dma_va = va;
         dma_pa = pa;
+        qsz = 8;
+        avail_off = 0x100;
+        used_off = 0x200;
+        buf_off = 0x400;
+
         if (mmio_r32(mmio + kVirtioMagic) != 0x74726976u ||
             mmio_r32(mmio + kVirtioVersion) != 2u ||
             mmio_r32(mmio + kVirtioDeviceId) != 2u) {
@@ -128,8 +134,8 @@ struct VirtioBlkDev {
         mmio_w32(mmio + kVirtioQueueNum, 8);
 
         const uint64_t desc_pa  = dma_pa + 0x000;
-        const uint64_t avail_pa = dma_pa + 0x100;
-        const uint64_t used_pa  = dma_pa + 0x200;
+        const uint64_t avail_pa = dma_pa + avail_off;
+        const uint64_t used_pa  = dma_pa + used_off;
 
         mmio_w32(mmio + kVirtioQueueDescLow,  static_cast<uint32_t>(desc_pa));
         mmio_w32(mmio + kVirtioQueueDescHigh, static_cast<uint32_t>(desc_pa >> 32));
@@ -143,46 +149,98 @@ struct VirtioBlkDev {
         return true;
     }
 
+    bool init_pci(abi::IoRing& ring, uint16_t port, uintptr_t va) {
+#if defined(__i386__) || defined(__x86_64__)
+        is_pci = true;
+        io_port = port;
+        dma_va = va;
+
+        io_w8(static_cast<uint16_t>(io_port + 0x12), 0); // Reset
+        mb();
+        io_w8(static_cast<uint16_t>(io_port + 0x12), 1u | 2u); // ACK | DRIVER
+        io_w32(static_cast<uint16_t>(io_port + 0x04), 0); // Guest features = 0
+
+        io_w16(static_cast<uint16_t>(io_port + 0x0E), 0); // Queue 0
+        qsz = io_r16(static_cast<uint16_t>(io_port + 0x0C));
+        if (qsz < 4) return false;
+
+        avail_off = 16u * qsz;
+        used_off = (avail_off + 6u + 2u * qsz + 4095u) & ~4095u;
+        buf_off = (used_off + 6u + 8u * qsz + 4095u) & ~4095u;
+        const uint32_t total_dma = buf_off + 4096u;
+
+        uint64_t pa = 0;
+        abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, total_dma, 0, 101);
+        dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+        if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) {
+            return false;
+        }
+        dma_pa = pa;
+
+        io_w32(static_cast<uint16_t>(io_port + 0x08), static_cast<uint32_t>(dma_pa >> 12));
+        io_w8(static_cast<uint16_t>(io_port + 0x12), 1u | 2u | 4u); // DRIVER_OK
+        ready = true;
+        return true;
+#else
+        (void)ring;
+        (void)port;
+        (void)va;
+        return false;
+#endif
+    }
+
+    void notify_queue0() {
+        if (is_pci) {
+#if defined(__i386__) || defined(__x86_64__)
+            io_w16(static_cast<uint16_t>(io_port + 0x10), 0);
+#endif
+        } else {
+            mmio_w32(mmio + kVirtioQueueNotify, 0);
+        }
+    }
+
     bool read_sector(uint64_t sector, char* out_buf, size_t len) {
         if (!ready) return false;
-        auto* desc  = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
-        auto* avail = reinterpret_cast<volatile VirtqAvail*>(dma_va + 0x100);
-        auto* used  = reinterpret_cast<volatile VirtqUsed*>(dma_va + 0x200);
-        auto* hdr   = reinterpret_cast<volatile VirtioBlkReqHdr*>(dma_va + 0x400);
-        auto* data  = reinterpret_cast<const volatile char*>(dma_va + 0x500);
-        auto* stat  = reinterpret_cast<volatile uint8_t*>(dma_va + 0x700);
+        auto* desc = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
+        auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 2);
+        auto* avail_ring = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 4);
+        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + used_off + 2);
+
+        auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(dma_va + buf_off + 0x000);
+        auto* data = reinterpret_cast<const volatile char*>(dma_va + buf_off + 0x100);
+        auto* stat = reinterpret_cast<volatile uint8_t*>(dma_va + buf_off + 0x300);
 
         hdr->type = 0; // VIRTIO_BLK_T_IN
         hdr->reserved = 0;
         hdr->sector = sector;
         *stat = 0xFF;
 
-        desc[0].addr  = dma_pa + 0x400;
+        desc[0].addr  = dma_pa + buf_off + 0x000;
         desc[0].len   = sizeof(VirtioBlkReqHdr);
         desc[0].flags = kVringDescFNext;
         desc[0].next  = 1;
 
-        desc[1].addr  = dma_pa + 0x500;
+        desc[1].addr  = dma_pa + buf_off + 0x100;
         desc[1].len   = 512;
         desc[1].flags = kVringDescFNext | kVringDescFWrite;
         desc[1].next  = 2;
 
-        desc[2].addr  = dma_pa + 0x700;
+        desc[2].addr  = dma_pa + buf_off + 0x300;
         desc[2].len   = 1;
         desc[2].flags = kVringDescFWrite;
         desc[2].next  = 0;
 
-        avail->ring[avail_idx & 7] = 0;
+        avail_ring[avail_idx % qsz] = 0;
         mb();
-        avail->idx = ++avail_idx;
+        *avail_idx_ptr = ++avail_idx;
         mb();
-        mmio_w32(mmio + kVirtioQueueNotify, 0);
+        notify_queue0();
 
-        while (used->idx == last_used_idx) {
+        while (*used_idx_ptr == last_used_idx) {
             mb();
         }
         mb();
-        last_used_idx = used->idx;
+        last_used_idx = *used_idx_ptr;
         if (*stat != 0) return false;
 
         size_t copy_len = len > 512 ? 512 : len;
@@ -206,11 +264,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     VirtioBlkDev dev;
     if (blk.present != 0) {
-        uint64_t dma_pa = 0;
-        abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va_base(), 4096, 0, 101);
-        dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-        if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0) {
-            dev.init(static_cast<uintptr_t>(blk.mmio_va), dma_va_base(), dma_pa);
+        if (blk.io_port != 0) {
+            dev.init_pci(ring, static_cast<uint16_t>(blk.io_port), dma_va_base());
+        } else if (blk.mmio_va != 0) {
+            uint64_t dma_pa = 0;
+            abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va_base(), 4096, 0, 101);
+            dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
+            if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0) {
+                dev.init_mmio(static_cast<uintptr_t>(blk.mmio_va), dma_va_base(), dma_pa);
+            }
         }
     }
 
@@ -242,9 +304,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
                     }
                     mb();
-                    if (msg.shm_offset + msg.len < 4096) {
-                        target[msg.len] = 1; // Completion sentinel for fs-srv
-                    }
                 }
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
