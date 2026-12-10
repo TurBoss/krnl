@@ -144,6 +144,78 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                 : "[sh] srv_mount FAIL\n");
 }
 
+[[gnu::noinline]] bool str_contains(const char* hay, const char* needle) {
+    for (size_t i = 0; hay[i] != '\0'; ++i) {
+        size_t j = 0;
+        while (needle[j] != '\0' && hay[i + j] == needle[j]) ++j;
+        if (needle[j] == '\0') return true;
+    }
+    return false;
+}
+
+[[gnu::noinline]] void fs_ctl_cmd(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
+                                  const char* cmd, char* out, size_t out_cap) {
+    out[0] = '\0';
+    const int32_t cfd = usr::open(ring, "/fs/ctl", abi::kOpenRead | abi::kOpenWrite);
+    if (cfd < 0) return;
+    size_t clen = 0;
+    while (cmd[clen] != '\0') ++clen;
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
+                                       reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(clen), 0, 170));
+    char* sbuf = shm_buf + 2560;
+    sbuf[0] = '\0';
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0,
+                                static_cast<uint32_t>(out_cap - 1), 0, 171);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = shm_id;
+    rd.offset = 2560;
+    int32_t n = abi::kErrAgain;
+    while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+    if (n > 0) {
+        size_t k = static_cast<size_t>(n);
+        if (k >= out_cap) k = out_cap - 1;
+        for (size_t i = 0; i < k; ++i) out[i] = sbuf[i];
+        out[k] = '\0';
+    }
+    usr::close(ring, cfd);
+}
+
+[[gnu::noinline]] void run_stattest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    char resp[128]{};
+    fs_ctl_cmd(ring, shm_id, shm_buf, "chmod 755 /fs/persist", resp, sizeof(resp));
+    char st[128]{};
+    fs_ctl_cmd(ring, shm_id, shm_buf, "stat /fs/persist", st, sizeof(st));
+    char lsl[320]{};
+    const int32_t lfd = usr::open(ring, "/fs/lsl", abi::kOpenRead);
+    if (lfd >= 0) {
+        char* sbuf = shm_buf + 2560;
+        sbuf[0] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(lfd), 0, 300, 0, 172);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n > 0) {
+            size_t k = static_cast<size_t>(n);
+            if (k >= sizeof(lsl)) k = sizeof(lsl) - 1;
+            for (size_t i = 0; i < k; ++i) lsl[i] = sbuf[i];
+            lsl[k] = '\0';
+        }
+        usr::close(ring, lfd);
+    }
+    char r2[32]{};
+    fs_ctl_cmd(ring, shm_id, shm_buf, "chmod 644 /fs/persist", r2, sizeof(r2));
+    const bool ok = cmd_eq(resp, "ok") &&
+                    str_contains(st, "mode=0755") &&
+                    str_contains(st, "size=18") &&
+                    str_contains(st, "mtime=") &&
+                    str_contains(lsl, "-rwxr-xr-x 18 persist");
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             ok ? "[sh] fs_stat OK (mode=0755 size=18 lsl=-rwxr-xr-x)\n"
+                : "[sh] fs_stat FAIL\n");
+}
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
@@ -849,6 +921,16 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                                              reinterpret_cast<uintptr_t>(mnt),
                                                              static_cast<uint32_t>(ml), 0, 163));
         sh_print(ring, cons_fd, shm_id, shm_buf, (r == abi::kErrOk) ? "[sh] umount OK\n" : "[sh] umount FAIL\n");
+    } else if (cmd_eq(cmd, "ls -l") || cmd_eq(cmd, "ls -l /fs")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/lsl");
+    } else if (starts_with(cmd, "chmod ") || starts_with(cmd, "stat ")) {
+        char resp[128]{};
+        fs_ctl_cmd(ring, shm_id, shm_buf, cmd, resp, sizeof(resp));
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+        sh_print(ring, cons_fd, shm_id, shm_buf, resp);
+        sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+    } else if (cmd_eq(cmd, "stattest")) {
+        run_stattest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "mounttest")) {
         run_mounttest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "captest")) {
@@ -1817,6 +1899,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vmtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "threadtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mounttest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "stattest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).

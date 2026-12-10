@@ -205,6 +205,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kLsPath[]      = "/fs/ls";
     static constexpr char kCachePath[]   = "/fs/cache";
     static constexpr char kStatfsPath[]  = "/fs/statfs";
+    static constexpr char kCtlPath[]     = "/fs/ctl";
+    static constexpr char kLslPath[]     = "/fs/lsl";
     static constexpr char kFsRoot[]      = "/fs";
     const int32_t ep_motd   = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kMotdPath),
@@ -221,6 +223,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_statfs = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kStatfsPath),
                                                                  sizeof(kStatfsPath) - 1, 0, 109));
+    const int32_t ep_ctl    = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                 reinterpret_cast<uintptr_t>(kCtlPath),
+                                                                 sizeof(kCtlPath) - 1, 0, 110));
+    const int32_t ep_lsl    = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                 reinterpret_cast<uintptr_t>(kLslPath),
+                                                                 sizeof(kLslPath) - 1, 0, 111));
+    const int32_t ticks_fd  = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
+    auto now_ticks = [&]() -> uint16_t {
+        uint32_t t = 0;
+        if (ticks_fd >= 0) {
+            usr::p9_read(ring, ticks_fd, &t, sizeof(t));
+        }
+        const uint16_t v = static_cast<uint16_t>(t & 0xFFFFu);
+        return (v != 0) ? v : 1u;
+    };
+    char ctl_resp[128]{};
+    size_t ctl_resp_len = 0;
     // Prefix-mounted Plan 9 block-allocated filesystem at /fs (op_flags = 1 -> prefix mount).
     const int32_t ep_fsroot = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kFsRoot),
@@ -238,10 +257,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr size_t kCacheSlots = 8;
 
     struct KpfsInode {
-        char     name[20];
+        char     name[16];
         uint32_t size;
         uint16_t sectors[kDirectBlocks]; // Direct data sectors (65..319), 0 if unallocated
         uint16_t indirect;               // Single-indirect sector pointer (256 x uint16_t)
+        uint16_t mode;                   // POSIX permission bits (e.g. 0644, 0755)
+        uint16_t mtime;                  // Modification tick timestamp from /dev/ticks
         uint8_t  kind;                   // 1 = file, 2 = directory
         uint8_t  used;
     };
@@ -290,6 +311,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             sb.inodes[i].size = 0;
             for (size_t b = 0; b < kDirectBlocks; ++b) sb.inodes[i].sectors[b] = 0;
             sb.inodes[i].indirect = 0;
+            sb.inodes[i].mode = 0;
+            sb.inodes[i].mtime = 0;
             sb.inodes[i].name[0] = '\0';
         }
     }
@@ -468,6 +491,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         ++ni;
                                     }
                                     sb.inodes[i].name[ni] = '\0';
+                                    sb.inodes[i].mode = 0644u;
+                                    sb.inodes[i].mtime = now_ticks();
                                     flush_super();
                                     ino = static_cast<int32_t>(i);
                                     break;
@@ -510,6 +535,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     ++ni;
                                 }
                                 sb.inodes[i].name[ni] = '\0';
+                                sb.inodes[i].mode = 0755u;
+                                sb.inodes[i].mtime = now_ticks();
                                 flush_super();
                                 reply_code = abi::kErrOk;
                                 break;
@@ -632,6 +659,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (base_off + written > sb.inodes[ino].size) {
                                 sb.inodes[ino].size = static_cast<uint32_t>(base_off + written);
                             }
+                            sb.inodes[ino].mtime = now_ticks();
                             flush_super();
                         }
                     }
@@ -746,6 +774,93 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 p = usr::append_uint(cache_buf, p, kMaxInodes);
                 cache_buf[p] = '\0';
                 src = cache_buf;
+                src_len = p;
+            } else if (static_cast<int32_t>(msg.reserved) == ep_ctl) {
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                    const char* wsrc = msg.data;
+                    size_t wlen = msg.len;
+                    if (msg.shm_id != 0) {
+                        const char* cbuf = map_client_shm(ring, msg.shm_id);
+                        if (cbuf) wsrc = cbuf + msg.shm_offset;
+                    }
+                    char cmd[64]{};
+                    if (wlen >= sizeof(cmd)) wlen = sizeof(cmd) - 1;
+                    for (size_t i = 0; i < wlen; ++i) cmd[i] = wsrc[i];
+                    while (wlen > 0 && (cmd[wlen - 1] == '\n' || cmd[wlen - 1] == '\r' || cmd[wlen - 1] == ' ')) --wlen;
+                    cmd[wlen] = '\0';
+                    ctl_resp_len = 0;
+                    if (wlen > 6 && cmd[0] == 'c' && cmd[1] == 'h' && cmd[2] == 'm' &&
+                        cmd[3] == 'o' && cmd[4] == 'd' && cmd[5] == ' ') {
+                        const char* p = cmd + 6;
+                        uint16_t mode = 0;
+                        while (*p >= '0' && *p <= '7') {
+                            mode = static_cast<uint16_t>((mode << 3) | static_cast<uint16_t>(*p - '0'));
+                            ++p;
+                        }
+                        while (*p == ' ') ++p;
+                        if (p[0] == '/' && p[1] == 'f' && p[2] == 's' && p[3] == '/') p += 4;
+                        const int32_t ino = find_inode(p);
+                        if (ino >= 0) {
+                            sb.inodes[ino].mode = mode & 0777u;
+                            sb.inodes[ino].mtime = now_ticks();
+                            flush_super();
+                            ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
+                        } else {
+                            ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOENT");
+                        }
+                    } else if (wlen > 5 && cmd[0] == 's' && cmd[1] == 't' && cmd[2] == 'a' &&
+                               cmd[3] == 't' && cmd[4] == ' ') {
+                        const char* p = cmd + 5;
+                        while (*p == ' ') ++p;
+                        if (p[0] == '/' && p[1] == 'f' && p[2] == 's' && p[3] == '/') p += 4;
+                        const int32_t ino = find_inode(p);
+                        if (ino >= 0) {
+                            const auto& in = sb.inodes[ino];
+                            size_t q = 0;
+                            q = usr::append_str(ctl_resp, q, "mode=0");
+                            ctl_resp[q++] = static_cast<char>('0' + ((in.mode >> 6) & 7u));
+                            ctl_resp[q++] = static_cast<char>('0' + ((in.mode >> 3) & 7u));
+                            ctl_resp[q++] = static_cast<char>('0' + (in.mode & 7u));
+                            q = usr::append_str(ctl_resp, q, " size=");
+                            q = usr::append_uint(ctl_resp, q, in.size);
+                            q = usr::append_str(ctl_resp, q, " mtime=");
+                            q = usr::append_uint(ctl_resp, q, in.mtime);
+                            q = usr::append_str(ctl_resp, q, in.kind == 2 ? " kind=dir name=" : " kind=file name=");
+                            q = usr::append_str(ctl_resp, q, in.name);
+                            ctl_resp_len = q;
+                        } else {
+                            ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOENT");
+                        }
+                    }
+                    ctl_resp[ctl_resp_len] = '\0';
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
+                                                       0, 0, abi::kErrOk, 106));
+                    continue;
+                }
+                src = ctl_resp;
+                src_len = ctl_resp_len;
+            } else if (static_cast<int32_t>(msg.reserved) == ep_lsl) {
+                static char lsl_buf[384];
+                size_t p = 0;
+                for (size_t i = 0; i < kMaxInodes && p + 40 < sizeof(lsl_buf); ++i) {
+                    if (!sb.inodes[i].used) continue;
+                    const auto& in = sb.inodes[i];
+                    if (p > 0) lsl_buf[p++] = ' ';
+                    lsl_buf[p++] = (in.kind == 2) ? 'd' : '-';
+                    for (int s = 6; s >= 0; s -= 3) {
+                        const uint16_t bits = static_cast<uint16_t>((in.mode >> s) & 7u);
+                        lsl_buf[p++] = (bits & 4u) ? 'r' : '-';
+                        lsl_buf[p++] = (bits & 2u) ? 'w' : '-';
+                        lsl_buf[p++] = (bits & 1u) ? 'x' : '-';
+                    }
+                    lsl_buf[p++] = ' ';
+                    p = usr::append_uint(lsl_buf, p, in.size);
+                    lsl_buf[p++] = ' ';
+                    p = usr::append_str(lsl_buf, p, in.name);
+                    if (in.kind == 2) lsl_buf[p++] = '/';
+                }
+                lsl_buf[p] = '\0';
+                src = lsl_buf;
                 src_len = p;
             } else {
                 (void)ep_motd;
