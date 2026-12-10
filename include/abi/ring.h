@@ -38,6 +38,8 @@ enum class OpCode : uint8_t {
     kUnlink    = 20, // deletes file via prefix-mounted server (addr=path, len=path_len) -> 0 or kErrNoEnt
     kUnmap     = 21, // unmaps & frees anonymous heap pages previously mapped via kMap (addr=va, len=bytes) -> 0
     kIrqWait   = 22, // blocks until claimed hardware IRQ (handle = irq) fires -> pending count
+    kStat      = 23, // queries metadata via prefix-mounted server (addr=path, len=path_len, aux[0]=StatInfo*) -> 0
+    kMkdir     = 24, // creates directory via prefix-mounted server (addr=path, len=path_len) -> 0
 };
 
 enum SqeFlags : uint8_t {
@@ -72,6 +74,13 @@ struct BlkDevInfo {
     uint64_t mmio_va; // Mapped VA including sub-page offset (e.g., 0x200 on aarch64)
     uint32_t irq;     // Delegated hardware IRQ (or 0 if polled)
     uint32_t reserved;
+};
+
+struct StatInfo {
+    uint32_t inode;
+    uint32_t kind;   // 1 = file, 2 = directory
+    uint32_t size;   // byte size
+    uint32_t blocks; // 512-byte sectors allocated
 };
 
 enum ErrCode : int32_t {

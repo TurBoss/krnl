@@ -605,10 +605,25 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return abi::kErrNoEnt;
 }
 
-int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool* should_resched) {
     if (t->pending_ipc_done) {
         t->pending_ipc_done = false;
-        return t->pending_ipc_status;
+        const int32_t st = t->pending_ipc_status;
+        if (op == abi::OpCode::kStat && st >= 0) {
+            if (sqe.aux[0] != 0) {
+                const uint32_t u = static_cast<uint32_t>(st);
+                abi::StatInfo info{};
+                info.inode = 0;
+                info.kind = (u >> 28) & 0xFu;
+                info.size = u & 0x0FFFFFFFu;
+                info.blocks = (info.size + 511u) / 512u;
+                if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &info, sizeof(info))) {
+                    return abi::kErrPerm;
+                }
+            }
+            return abi::kErrOk;
+        }
+        return st;
     }
     if (sqe.len == 0 || sqe.len > 64) {
         return abi::kErrInval;
@@ -640,7 +655,7 @@ int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
     msg.req_id = g_next_req_id++;
     msg.client_id = t->id;
-    msg.op = static_cast<uint32_t>(abi::OpCode::kUnlink);
+    msg.op = static_cast<uint32_t>(op);
     msg.len = static_cast<uint32_t>(sub_len);
     msg.shm_id = 0;
     msg.shm_offset = 0;
@@ -657,6 +672,10 @@ int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     t->pending_ipc_done = false;
     *should_resched = true;
     return abi::kErrAgain;
+}
+
+int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    return handle_prefix_meta_op(t, sqe, abi::OpCode::kUnlink, should_resched);
 }
 
 int32_t handle_write(Task* t, const abi::Sqe& sqe) {
@@ -1416,6 +1435,10 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_irq_poll(t, sqe);
         case abi::OpCode::kIrqWait:
             return handle_irq_wait(t, sqe, should_resched);
+        case abi::OpCode::kStat:
+            return handle_prefix_meta_op(t, sqe, abi::OpCode::kStat, should_resched);
+        case abi::OpCode::kMkdir:
+            return handle_prefix_meta_op(t, sqe, abi::OpCode::kMkdir, should_resched);
         case abi::OpCode::kWait:
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:

@@ -312,6 +312,75 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "fstest")) {
+        auto call_mkdir = [&](const char* path) -> int32_t {
+            int32_t r = abi::kErrAgain;
+            while (r == abi::kErrAgain) {
+                r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
+                                                       reinterpret_cast<uintptr_t>(path),
+                                                       static_cast<uint32_t>(usr::cstr_len(path)), 0, 70));
+            }
+            return r;
+        };
+        auto call_stat = [&](const char* path, abi::StatInfo* st) -> int32_t {
+            int32_t r = abi::kErrAgain;
+            while (r == abi::kErrAgain) {
+                abi::Sqe sqe = usr::make_sqe(abi::OpCode::kStat, 0,
+                                             reinterpret_cast<uintptr_t>(path),
+                                             static_cast<uint32_t>(usr::cstr_len(path)), 0, 71);
+                sqe.aux[0] = reinterpret_cast<uintptr_t>(st);
+                r = usr::ring_call(ring, sqe);
+            }
+            return r;
+        };
+
+        call_mkdir("/fs/sub");
+        abi::StatInfo dir_st{};
+        call_stat("/fs/sub", &dir_st);
+
+        int32_t wfd = usr::open(ring, "/fs/sub/big", abi::kOpenWrite | abi::kOpenCreate);
+        for (size_t i = 0; i < 1200; ++i) shm_buf[2048 + i] = 'x';
+        shm_buf[2048 + 0] = 'A';
+        shm_buf[2048 + 600] = 'B';
+        shm_buf[2048 + 1199] = 'Z';
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd), 0, 1200, 0, 72);
+        wr.flags = abi::kSqeFlagShm;
+        wr.aux[0] = shm_id;
+        wr.offset = 2048;
+        usr::ring_call(ring, wr);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 73));
+
+        abi::StatInfo file_st{};
+        call_stat("/fs/sub/big", &file_st);
+
+        int32_t rfd = usr::open(ring, "/fs/sub/big", abi::kOpenRead);
+        for (size_t i = 0; i < 1200; ++i) shm_buf[2048 + i] = 0;
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0, 1200, 0, 74);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2048;
+        usr::ring_call(ring, rd);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 75));
+
+        const bool data_ok = (dir_st.kind == 2 && file_st.kind == 1 && file_st.size == 1200 &&
+                              file_st.blocks == 3 && shm_buf[2048] == 'A' &&
+                              shm_buf[2048 + 600] == 'B' && shm_buf[2048 + 1199] == 'Z');
+
+        int32_t cfd = usr::open(ring, "/fs/cache", abi::kOpenRead);
+        shm_buf[2560] = '\0';
+        abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, 48, 0, 76);
+        crd.flags = abi::kSqeFlagShm;
+        crd.aux[0] = shm_id;
+        crd.offset = 2560;
+        usr::ring_call(ring, crd);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 77));
+
+        pos = 0;
+        pos = usr::append_str(line, pos, data_ok ? "[sh] kpfs_v3 OK (dir=2 big=1200B/3blk " : "[sh] kpfs_v3 FAIL (");
+        pos = usr::append_str(line, pos, shm_buf + 2560);
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     }
 }
 
@@ -351,6 +420,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo persistent-disk-ok > /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vfstest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "reaptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo multi-proc-pipe! | upper");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
