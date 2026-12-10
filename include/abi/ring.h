@@ -32,6 +32,8 @@ enum class OpCode : uint8_t {
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
     kIrqClaim  = 15, // capability-gated: claims hardware IRQ (handle = irq) -> 0
     kIrqPoll   = 16, // returns pending IRQ count for claimed IRQ (handle = irq)
+    kWait      = 17, // waits for task (handle = task_id) to exit -> exit_code
+    kMap       = 18, // maps anonymous zeroed heap pages (addr=va or 0, len=bytes, aux[0]=uint64_t* va_out) -> 0
 };
 
 enum SqeFlags : uint8_t {

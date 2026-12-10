@@ -447,6 +447,10 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(esr, frame->elr_el1, far);
+        if (g_current_task[cpu]) {
+            *frame = *g_current_task[cpu];
+            return;
+        }
     }
     halt();
 }

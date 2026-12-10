@@ -323,6 +323,10 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     asm volatile("mfdar %0" : "=r"(dar));
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->vector, frame->srr0, dar);
+        if (g_current_task) {
+            *frame = *g_current_task;
+            return;
+        }
     }
     halt();
 }

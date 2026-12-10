@@ -67,6 +67,7 @@ constexpr uint64_t kUserStatus = (1ULL << 15) | (1ULL << 7) | (1ULL << 5) | (2UL
 uint32_t g_aspace_count = 0;
 uint32_t g_last_count = 0;
 uint64_t g_count_hi = 0;
+uint32_t g_compare_target = 0;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
@@ -110,6 +111,7 @@ uint32_t cp0_read_count() {
 }
 
 void cp0_write_compare(uint32_t v) {
+    g_compare_target = v;
     asm volatile("mtc0 %0, $11; nop; nop" : : "r"(v));
 }
 
@@ -124,7 +126,7 @@ uint64_t timer_now() {
 
 void timer_set_next(uint64_t deadline_ticks) {
     const uint64_t now = timer_now();
-    constexpr uint64_t kMinDelta = 200'000ULL;
+    constexpr uint64_t kMinDelta = 500'000ULL;
     uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : kMinDelta;
     if (delta < kMinDelta) delta = kMinDelta;
     if (delta > 0x7FFFFFFFULL) delta = 0x7FFFFFFFULL;
@@ -396,6 +398,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
             caller->gpr[2] = static_cast<uint64_t>(-1);
         }
         if (g_current_task) *frame = *g_current_task;
+        // If CP0_Count passed CP0_Compare while interrupts were masked in kernel mode,
+        // deliver the overdue timer tick immediately so heavy syscall loops never starve ticks.
+        if (static_cast<int32_t>(cp0_read_count() - g_compare_target) >= 0) {
+            cp0_write_compare(cp0_read_count() + static_cast<uint32_t>(kMipsTimerFreqHz / 100));
+            if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+            if (g_current_task) *frame = *g_current_task;
+        }
         return;
     }
 
@@ -404,6 +413,10 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
             static_cast<hal::Word>(exc_code),
             static_cast<hal::VirtAddr>(frame->epc),
             static_cast<hal::VirtAddr>(frame->badvaddr));
+        if (g_current_task) {
+            *frame = *g_current_task;
+            return;
+        }
     }
     halt();
 }

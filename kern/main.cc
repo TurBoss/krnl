@@ -127,6 +127,7 @@ enum class FdKind : uint8_t {
     kService = 1, // Bound to a user-space server endpoint
     kTicks   = 2,
     kRemote  = 3, // Cross-core multi-kernel service on Core 1
+    kProcPs  = 4, // Virtual /proc/ps task table
 };
 
 struct FdEntry {
@@ -146,6 +147,7 @@ constexpr size_t kMaxFds = 8;
 constexpr size_t kMaxTasks = 12;
 constexpr size_t kMaxServices = 16;
 constexpr size_t kMaxBinds = 8;
+constexpr size_t kMaxTaskBinds = 4;
 constexpr size_t kServiceQueueCap = 8;
 
 struct NamespaceBind {
@@ -170,11 +172,15 @@ struct Task {
     hal::TaskContext ctx;
     hal::AspaceId aspace;
     FdEntry fds[kMaxFds];
+    NamespaceBind binds[kMaxTaskBinds];
+    char name[16];
     uint32_t id;
     uint32_t caps;
     uint32_t exit_code;
     int32_t blocked_svc_idx;
     uint32_t blocked_req_id;
+    int32_t blocked_wait_tid;
+    hal::VirtAddr heap_next;
     bool is_server;
     TaskState state;
 };
@@ -220,6 +226,16 @@ void wake_req_waiters(uint32_t req_id) {
             g_tasks[i].blocked_req_id == req_id) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_req_id = 0;
+        }
+    }
+}
+
+void wake_task_waiters(uint32_t exited_tid) {
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].blocked_wait_tid == static_cast<int32_t>(exited_tid)) {
+            g_tasks[i].state = TaskState::kRunnable;
+            g_tasks[i].blocked_wait_tid = -1;
         }
     }
 }
@@ -309,24 +325,23 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
-    if ((t->caps & kCapServer) == 0) {
-        return abi::kErrPerm;
-    }
     if (sqe.len == 0 || sqe.len >= 32 || sqe.aux[1] == 0 || sqe.aux[1] >= 32) {
         return abi::kErrInval;
     }
-    for (size_t i = 0; i < kMaxBinds; ++i) {
-        if (!g_binds[i].active) {
-            if (!g_hal->copy_from_user(g_binds[i].alias, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
-                !g_hal->copy_from_user(g_binds[i].target, static_cast<hal::VirtAddr>(sqe.aux[0]),
+    NamespaceBind* table = ((t->caps & kCapServer) != 0) ? g_binds : t->binds;
+    const size_t limit = ((t->caps & kCapServer) != 0) ? kMaxBinds : kMaxTaskBinds;
+    for (size_t i = 0; i < limit; ++i) {
+        if (!table[i].active) {
+            if (!g_hal->copy_from_user(table[i].alias, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
+                !g_hal->copy_from_user(table[i].target, static_cast<hal::VirtAddr>(sqe.aux[0]),
                                        static_cast<size_t>(sqe.aux[1]))) {
                 return abi::kErrPerm;
             }
-            g_binds[i].alias[sqe.len] = '\0';
-            g_binds[i].alias_len = sqe.len;
-            g_binds[i].target[sqe.aux[1]] = '\0';
-            g_binds[i].target_len = static_cast<size_t>(sqe.aux[1]);
-            g_binds[i].active = true;
+            table[i].alias[sqe.len] = '\0';
+            table[i].alias_len = sqe.len;
+            table[i].target[sqe.aux[1]] = '\0';
+            table[i].target_len = static_cast<size_t>(sqe.aux[1]);
+            table[i].active = true;
             return abi::kErrOk;
         }
     }
@@ -345,12 +360,23 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe) {
     const char* resolved = path;
     size_t resolved_len = sqe.len;
 
-    // Resolve Plan 9 namespace binds (e.g., /disk0 -> /dev/blk0).
-    for (size_t i = 0; i < kMaxBinds; ++i) {
-        if (g_binds[i].active && str_eq(path, sqe.len, g_binds[i].alias)) {
-            resolved = g_binds[i].target;
-            resolved_len = g_binds[i].target_len;
+    // Resolve per-process Plan 9 private namespace binds first, then global server binds.
+    bool matched = false;
+    for (size_t i = 0; i < kMaxTaskBinds; ++i) {
+        if (t->binds[i].active && str_eq(path, sqe.len, t->binds[i].alias)) {
+            resolved = t->binds[i].target;
+            resolved_len = t->binds[i].target_len;
+            matched = true;
             break;
+        }
+    }
+    if (!matched) {
+        for (size_t i = 0; i < kMaxBinds; ++i) {
+            if (g_binds[i].active && str_eq(path, sqe.len, g_binds[i].alias)) {
+                resolved = g_binds[i].target;
+                resolved_len = g_binds[i].target_len;
+                break;
+            }
         }
     }
 
@@ -362,6 +388,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe) {
     }
     if (str_eq(resolved, resolved_len, "/dev/ticks")) {
         return alloc_fd(t, FdKind::kTicks, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/ps")) {
+        return alloc_fd(t, FdKind::kProcPs, 0, sqe.op_flags);
     }
     if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
         return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
@@ -437,6 +466,40 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(sizeof(ticks));
+    }
+    if (fd.kind == FdKind::kProcPs) {
+        char buf[384];
+        size_t pos = 0;
+        auto putc = [&](char c) {
+            if (pos + 1 < sizeof(buf)) buf[pos++] = c;
+        };
+        auto puts = [&](const char* s) {
+            for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]);
+        };
+        auto putu = [&](uint32_t v) {
+            char tmp[12];
+            size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
+            while (n > 0) putc(tmp[--n]);
+        };
+        for (size_t i = 0; i < g_task_count; ++i) {
+            putc('#');
+            putu(g_tasks[i].id);
+            putc(' ');
+            puts(g_tasks[i].name);
+            putc(' ');
+            const char st = (g_tasks[i].state == TaskState::kRunnable) ? 'R'
+                          : (g_tasks[i].state == TaskState::kBlocked)  ? 'B'
+                          : (g_tasks[i].state == TaskState::kExited)   ? 'Z' : '?';
+            putc(st);
+            putc(i + 1 < g_task_count ? ' ' : '\0');
+        }
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
     }
     if (fd.kind == FdKind::kRemote) {
         if (sqe.len < sizeof(uint32_t)) {
@@ -670,7 +733,8 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
 }
 
 bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
-                    uint32_t caps, bool is_server);
+                    uint32_t caps, bool is_server, hal::Word entry_arg = 0,
+                    const Task* parent = nullptr);
 
 int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     if (sqe.len == 0 || sqe.len >= 32) {
@@ -682,10 +746,66 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     }
     name[sqe.len] = '\0';
     const uint32_t new_id = static_cast<uint32_t>(g_task_count);
-    const bool ok = spawn_elf_task(*g_boot, new_id, name, 0, false);
+    const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFFFu) << 16));
+    const bool ok = spawn_elf_task(*g_boot, new_id, name, 0, false, entry_arg, caller);
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
     return ok ? static_cast<int32_t>(new_id) : abi::kErrNoMem;
+}
+
+int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    const uint32_t target_id = sqe.handle;
+    if (target_id >= g_task_count || target_id == t->id) {
+        return abi::kErrInval;
+    }
+    const Task& child = g_tasks[target_id];
+    if (child.state == TaskState::kExited) {
+        return static_cast<int32_t>(child.exit_code);
+    }
+    t->state = TaskState::kBlocked;
+    t->blocked_wait_tid = static_cast<int32_t>(target_id);
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
+int32_t handle_map(Task* t, const abi::Sqe& sqe) {
+    const uint32_t page_sz = g_boot->page_size;
+    if (sqe.len == 0 || sqe.len > 65536) {
+        return abi::kErrInval;
+    }
+    const size_t num_pages = (sqe.len + page_sz - 1) / page_sz;
+    hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
+    if (base_va == 0) {
+        base_va = t->heap_next;
+        if (base_va + num_pages * page_sz > g_boot->user_vbase + g_boot->user_vsize - 2 * page_sz) {
+            return abi::kErrNoMem;
+        }
+        t->heap_next += num_pages * page_sz;
+    } else {
+        if ((base_va & (page_sz - 1)) != 0 ||
+            base_va < g_boot->user_vbase ||
+            base_va + num_pages * page_sz > g_boot->user_vbase + g_boot->user_vsize - page_sz) {
+            return abi::kErrInval;
+        }
+    }
+    for (size_t i = 0; i < num_pages; ++i) {
+        const hal::PhysAddr pa = g_pmm.alloc_page();
+        if (pa == 0) {
+            return abi::kErrNoMem;
+        }
+        g_hal->phys_zero(pa, page_sz);
+        if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa,
+                                    hal::kMapRead | hal::kMapWrite)) {
+            return abi::kErrInval;
+        }
+    }
+    if (sqe.aux[0] != 0) {
+        const uint64_t va64 = static_cast<uint64_t>(base_va);
+        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &va64, sizeof(va64))) {
+            return abi::kErrPerm;
+        }
+    }
+    return abi::kErrOk;
 }
 
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
@@ -755,9 +875,14 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_irq_claim(t, sqe);
         case abi::OpCode::kIrqPoll:
             return handle_irq_poll(t, sqe);
+        case abi::OpCode::kWait:
+            return handle_wait(t, sqe, should_resched);
+        case abi::OpCode::kMap:
+            return handle_map(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
+            wake_task_waiters(t->id);
             kwrite("[kern] task #");
             kwrite_uint(t->id);
             kwrite(" exited (code=");
@@ -858,16 +983,22 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 }
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
-    kwrite("[kern] FATAL trap! task=");
-    kwrite_uint(current_task()->id);
-    kwrite(" cause=");
+    Task* t = current_task();
+    kwrite("[kern] user fault isolated! killing task #");
+    kwrite_uint(t->id);
+    kwrite(" (");
+    kwrite(t->name);
+    kwrite(") cause=");
     kwrite_hex(cause);
     kwrite(" pc=");
     kwrite_hex(pc);
     kwrite(" addr=");
     kwrite_hex(fault_addr);
     kwrite("\n");
-    g_hal->shutdown();
+    t->exit_code = 128u + static_cast<uint32_t>(cause & 0x7Fu);
+    t->state = TaskState::kExited;
+    wake_task_waiters(t->id);
+    schedule_next();
 }
 
 void on_ipi(hal::CpuId cpu_id) {
@@ -925,7 +1056,8 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
 }
 
 bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
-                    uint32_t caps, bool is_server) {
+                    uint32_t caps, bool is_server, hal::Word entry_arg,
+                    const Task* parent) {
     if (g_task_count >= kMaxTasks) {
         return false;
     }
@@ -960,17 +1092,35 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.exit_code = 0;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
+    t.blocked_wait_tid = -1;
+    t.heap_next = boot.user_vbase + 0x140000;
     t.is_server = is_server;
     t.state = TaskState::kRunnable;
+    size_t ni = 0;
+    while (ni + 1 < sizeof(t.name) && mod_name[ni] != '\0') {
+        t.name[ni] = mod_name[ni];
+        ++ni;
+    }
+    t.name[ni] = '\0';
     for (size_t i = 0; i < kMaxFds; ++i) {
         t.fds[i].kind = FdKind::kNone;
         t.fds[i].service_idx = 0;
         t.fds[i].flags = 0;
     }
+    for (size_t i = 0; i < kMaxTaskBinds; ++i) {
+        if (parent) {
+            t.binds[i] = parent->binds[i];
+        } else {
+            t.binds[i].active = false;
+            t.binds[i].alias_len = 0;
+            t.binds[i].target_len = 0;
+        }
+    }
 
     // Switch to the new aspace briefly so arch init can push initial stack args if needed (e.g. i386 cdecl).
     g_hal->aspace_switch(aspace);
-    g_hal->task_init_context(&t.ctx, loaded.entry, stack_va + boot.page_size - 16, id);
+    const hal::Word arg0 = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(id);
+    g_hal->task_init_context(&t.ctx, loaded.entry, stack_va + boot.page_size - 16, arg0);
     kwrite("[kern] spawned task #");
     kwrite_uint(id);
     kwrite(" (");

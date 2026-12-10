@@ -16,7 +16,19 @@ inline void ring_init(abi::IoRing& ring) {
 
 inline void ring_push(abi::IoRing& ring, const abi::Sqe& sqe) {
     const uint32_t tail = ring.sq_tail;
-    ring.sq[tail & ring.mask] = sqe;
+    abi::Sqe& dst = ring.sq[tail & ring.mask];
+    dst.opcode    = sqe.opcode;
+    dst.flags     = sqe.flags;
+    dst.reserved  = sqe.reserved;
+    dst.handle    = sqe.handle;
+    dst.offset    = sqe.offset;
+    dst.addr      = sqe.addr;
+    dst.len       = sqe.len;
+    dst.op_flags  = sqe.op_flags;
+    dst.user_data = sqe.user_data;
+    dst.aux[0]    = sqe.aux[0];
+    dst.aux[1]    = sqe.aux[1];
+    dst.aux[2]    = sqe.aux[2];
     abi::atomic_store_rel(&ring.sq_tail, tail + 1);
 }
 

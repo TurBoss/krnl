@@ -13,6 +13,13 @@ uintptr_t client_shm_va() {
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
+    // Fault-isolation test mode (spawned with op_flags=1): trigger an unmapped user read.
+    if (((task_id >> 16) & 0xFFFFu) == 1u) {
+        volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(0x4));
+        (void)*bad;
+        for (;;) {}
+    }
+
     abi::IoRing ring;
     usr::ring_init(ring);
 

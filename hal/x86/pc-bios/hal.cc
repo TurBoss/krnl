@@ -482,6 +482,10 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     asm volatile("mov %%cr2, %0" : "=r"(cr2));
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->vector, frame->eip, cr2);
+        if (g_current_task) {
+            *frame = *g_current_task;
+            return;
+        }
     }
     halt();
 }

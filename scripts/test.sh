@@ -27,6 +27,12 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] hello from Plan 9 tmpfs!' \
         '\[sh\] \$ cat /net/mac' \
         '\[sh\] \$ cat /net/arp' \
+        '\[sh\] \$ ps' \
+        '\[sh\] #0 cons-srv' \
+        '\[sh\] \$ bind /my/note /tmp/note' \
+        '\[sh\] kmap_heap OK' \
+        '\[kern\] user fault isolated! killing task #' \
+        '\[sh\] fault_child reaped \(exit=[12][0-9][0-9]\)' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \

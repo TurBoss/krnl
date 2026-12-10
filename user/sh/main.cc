@@ -98,6 +98,64 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/mac");
     } else if (cmd_eq(cmd, "cat /net/arp")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/arp");
+    } else if (cmd_eq(cmd, "ps")) {
+        const int32_t pfd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
+        if (pfd >= 0) {
+            char pbuf[256];
+            const int32_t n = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 70));
+            if (n > 0) {
+                pbuf[n] = '\0';
+                pos = 0;
+                pos = usr::append_str(line, pos, "[sh] ");
+                for (int32_t i = 0; i < n && pos + 2 < sizeof(line); ++i) {
+                    if (pbuf[i] != '\0') line[pos++] = pbuf[i];
+                }
+                line[pos++] = '\n';
+                line[pos] = '\0';
+                sh_print(ring, cons_fd, shm_id, shm_buf, line);
+            }
+        }
+    } else if (cmd_eq(cmd, "bind /my/note /tmp/note")) {
+        static constexpr char kAlias[] = "/my/note";
+        static constexpr char kTarget[] = "/tmp/note";
+        abi::Sqe bsqe = usr::make_sqe(abi::OpCode::kBind, 0,
+                                      reinterpret_cast<uintptr_t>(kAlias), sizeof(kAlias) - 1, 0, 71);
+        bsqe.aux[0] = reinterpret_cast<uintptr_t>(kTarget);
+        bsqe.aux[1] = sizeof(kTarget) - 1;
+        usr::ring_call(ring, bsqe);
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/my/note");
+    } else if (cmd_eq(cmd, "heaptest")) {
+        uint64_t mapped_va = 0;
+        abi::Sqe msqe = usr::make_sqe(abi::OpCode::kMap, 0, 0, 4096, 0, 72);
+        msqe.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
+        const int32_t mr = usr::ring_call(ring, msqe);
+        if (mr == 0 && mapped_va != 0) {
+            auto* heap = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(mapped_va));
+            heap[0] = 0x12345678u;
+            heap[1] = 0xCAFEBABEu;
+            if (heap[0] == 0x12345678u && heap[1] == 0xCAFEBABEu) {
+                sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] kmap_heap OK\n");
+            }
+        }
+    } else if (cmd_eq(cmd, "faulttest")) {
+        static constexpr char kMod[] = "hello";
+        const int32_t cid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                               reinterpret_cast<uintptr_t>(kMod),
+                                                               sizeof(kMod) - 1, 1, 73));
+        if (cid >= 0) {
+            int32_t code = abi::kErrAgain;
+            while (code == abi::kErrAgain) {
+                code = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(cid),
+                                                          0, 0, 0, 74));
+            }
+            pos = 0;
+            pos = usr::append_str(line, pos, "[sh] fault_child reaped (exit=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(code));
+            pos = usr::append_str(line, pos, ")\n");
+            line[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        }
     } else if (cmd_eq(cmd, "ticks")) {
         uint64_t t = 0;
         usr::p9_read(ring, ticks_fd, &t, sizeof(t));
@@ -133,6 +191,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/mac");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/arp");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ps");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "bind /my/note /tmp/note");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "heaptest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "faulttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 
