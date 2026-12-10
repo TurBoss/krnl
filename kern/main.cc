@@ -328,6 +328,8 @@ Pipe g_pipes[kMaxPipes];
 size_t g_task_count = 0;
 bool g_seen_client_task = false;
 uint32_t g_next_task_id = 0;
+uint32_t g_c1_tasks_run = 0;
+char g_xcore_pipe_buf[64];
 size_t g_current_idx = 0;
 uint32_t g_context_switches = 0;
 uint32_t g_next_req_id = 1;
@@ -447,6 +449,7 @@ void c0_drain_ic_ring() {
             ++g_xcore_ipc_replies;
             wake_req_waiters(msg.payload, static_cast<int32_t>(msg.reserved));
         } else if (msg.kind == 7) { // kTaskExited from dynamically spawned Core 1 task
+            ++g_c1_tasks_run;
             g_c1_remote_rec.valid = true;
             g_c1_remote_rec.tid = msg.payload;
             g_c1_remote_rec.exit_code = msg.reserved;
@@ -467,6 +470,25 @@ void c0_drain_ic_ring() {
             kwrite_uint(g_c1_pmm.count);
             kwrite(")\n");
             wake_task_waiters(msg.payload);
+        } else if (msg.kind == 8) { // kPipeWrite from Core 1 task
+            const uint32_t pidx = msg.payload;
+            const uint32_t len = msg.reserved;
+            if (pidx < kMaxPipes && g_pipes[pidx].active) {
+                Pipe& p = g_pipes[pidx];
+                for (uint32_t i = 0; i < len && i < sizeof(g_xcore_pipe_buf); ++i) {
+                    if (p.tail - p.head < kPipeBufCap) {
+                        p.buf[p.tail % kPipeBufCap] = static_cast<uint8_t>(g_xcore_pipe_buf[i]);
+                        ++p.tail;
+                    }
+                }
+                wake_pipe_waiters(static_cast<uint8_t>(pidx), 1);
+            }
+        } else if (msg.kind == 9) { // kPipeCloseWrite from Core 1 task
+            const uint32_t pidx = msg.payload;
+            if (pidx < kMaxPipes && g_pipes[pidx].active) {
+                if (g_pipes[pidx].write_open > 0) --g_pipes[pidx].write_open;
+                wake_pipe_waiters(static_cast<uint8_t>(pidx), 0);
+            }
         }
     }
 }
@@ -1184,6 +1206,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             puts(",sw="); putu(g_tasks[i].switches);
             puts(",pg="); putu(static_cast<uint32_t>(g_tasks[i].owned_page_count));
             puts(",fds="); putu(nfd);
+            putc(')');
+        }
+        if (abi::atomic_load_acq(&g_core1_online) != 0) {
+            puts(" c1(t="); putu(static_cast<uint32_t>(g_c1.timer_ticks));
+            puts(",ran="); putu(g_c1_tasks_run);
             putc(')');
         }
         buf[pos] = '\0';
@@ -2049,7 +2076,7 @@ void reap_task(Task& child) {
     child.state = TaskState::kUnused;
 }
 
-static uint8_t g_elf_stage[98304];
+alignas(16) static uint8_t g_elf_stage[98304];
 
 bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
@@ -2266,6 +2293,16 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         g_xcore_spawn_task.is_server = false;
         g_xcore_spawn_task.state = TaskState::kRunnable;
         g_xcore_spawn_task.blocked_svc_idx = -1;
+        for (size_t i = 0; i < args_len; ++i) g_xcore_spawn_task.args[i] = args_buf[i];
+        g_xcore_spawn_task.args[args_len] = '\0';
+        g_xcore_spawn_task.args_len = args_len;
+        if ((sqe.aux[2] & (1ULL << 32)) != 0) {
+            const uint32_t out_fd = static_cast<uint32_t>(sqe.aux[2] & 0xFFFFu);
+            if (out_fd < kMaxFds && caller->fds[out_fd].kind == FdKind::kPipeWrite) {
+                g_xcore_spawn_task.fds[1] = caller->fds[out_fd];
+                ++g_pipes[caller->fds[out_fd].service_idx].write_open;
+            }
+        }
         g_hal->task_init_context(&g_xcore_spawn_task.ctx, elf.entry,
                                  stack_va + g_boot->page_size - 16, entry_arg);
         g_next_task_id = new_id + 1;
@@ -2728,8 +2765,8 @@ void c1_drain_ic_ring() {
     InterCoreMsg msg{};
     while (g_ic_to_core1.pop(msg)) {
         if (msg.kind == 6) { // kSpawnTask dynamically on Core 1
-            size_t slot = 2;
-            if (g_c1.task_count < 3) g_c1.task_count = 3;
+            const size_t slot = (g_c1.current_idx == 2) ? 3 : 2;
+            if (g_c1.task_count <= slot) g_c1.task_count = slot + 1;
             g_c1.tasks[slot] = g_xcore_spawn_task;
             g_c1.tasks[slot].state = TaskState::kRunnable;
             continue;
@@ -2771,11 +2808,9 @@ void c1_schedule_next() {
         for (size_t step = 1; step <= g_c1.task_count; ++step) {
             const size_t next = (g_c1.current_idx + step) % g_c1.task_count;
             if (g_c1.tasks[next].state == TaskState::kRunnable) {
-                if (next != g_c1.current_idx) {
-                    g_c1.current_idx = next;
-                    ++g_c1.switches;
-                    g_hal->task_set_current(&g_c1.tasks[next].ctx, g_c1.tasks[next].aspace);
-                }
+                g_c1.current_idx = next;
+                ++g_c1.switches;
+                g_hal->task_set_current(&g_c1.tasks[next].ctx, g_c1.tasks[next].aspace);
                 return;
             }
         }
@@ -2909,6 +2944,69 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
             });
             g_hal->ipi_send(g_boot->boot_cpu_id);
             res = abi::kErrOk;
+        } else if (op == abi::OpCode::kOpen) {
+            char pbuf[32]{};
+            size_t plen = sqe.len < sizeof(pbuf) - 1 ? sqe.len : sizeof(pbuf) - 1;
+            if (plen > 0 && g_hal->copy_from_user(pbuf, static_cast<hal::VirtAddr>(sqe.addr), plen) &&
+                str_eq(pbuf, plen, "/proc/args")) {
+                int32_t fd = abi::kErrNoMem;
+                for (size_t i = 0; i < kMaxFds; ++i) {
+                    if (t->fds[i].kind == FdKind::kNone) {
+                        t->fds[i].kind = FdKind::kProcArgs;
+                        t->fds[i].flags = sqe.op_flags;
+                        fd = static_cast<int32_t>(i);
+                        break;
+                    }
+                }
+                res = fd;
+            } else {
+                res = abi::kErrNoEnt;
+            }
+        } else if (op == abi::OpCode::kRead) {
+            if (sqe.handle < kMaxFds && t->fds[sqe.handle].kind == FdKind::kProcArgs) {
+                const size_t n = t->args_len < sqe.len ? t->args_len : sqe.len;
+                if (n > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), t->args, n)) {
+                    res = abi::kErrPerm;
+                } else {
+                    res = static_cast<int32_t>(n);
+                }
+            } else {
+                res = abi::kErrBadFd;
+            }
+        } else if (op == abi::OpCode::kWrite) {
+            if (sqe.handle < kMaxFds && t->fds[sqe.handle].kind == FdKind::kPipeWrite) {
+                size_t n = sqe.len < sizeof(g_xcore_pipe_buf) ? sqe.len : sizeof(g_xcore_pipe_buf);
+                if (n > 0 && !g_hal->copy_from_user(g_xcore_pipe_buf, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+                    res = abi::kErrPerm;
+                } else {
+                    g_ic_to_core0.push(InterCoreMsg{
+                        .kind = 8, // kPipeWrite
+                        .from_cpu = 1,
+                        .payload = t->fds[sqe.handle].service_idx,
+                        .reserved = static_cast<uint32_t>(n),
+                    });
+                    g_hal->ipi_send(g_boot->boot_cpu_id);
+                    res = static_cast<int32_t>(n);
+                }
+            } else {
+                res = abi::kErrBadFd;
+            }
+        } else if (op == abi::OpCode::kClose) {
+            if (sqe.handle < kMaxFds && t->fds[sqe.handle].kind != FdKind::kNone) {
+                if (t->fds[sqe.handle].kind == FdKind::kPipeWrite) {
+                    g_ic_to_core0.push(InterCoreMsg{
+                        .kind = 9, // kPipeCloseWrite
+                        .from_cpu = 1,
+                        .payload = t->fds[sqe.handle].service_idx,
+                        .reserved = 0,
+                    });
+                    g_hal->ipi_send(g_boot->boot_cpu_id);
+                }
+                t->fds[sqe.handle].kind = FdKind::kNone;
+                res = abi::kErrOk;
+            } else {
+                res = abi::kErrBadFd;
+            }
         } else if (op == abi::OpCode::kExit) {
             t->state = TaskState::kExited;
             if (!t->is_server && t->id != 100) {

@@ -70,6 +70,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] pipeline_out=lines=1 words=[0-9]+ bytes=[0-9]+' \
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
+        '\[sh\] smp_xcore_pipe OK \(rx=hello-from-core1! exit=0\)' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
         '\[sh\] stat /fs/sub kind=2 size=0' \
@@ -143,6 +144,12 @@ for arch in "${TARGETS[@]}"; do
         fi
         if ! echo "${out}" | grep -Eq "\[smp\] core 1 dynamically executed & reaped task #[0-9]+ \(c1_pmm_free=16\)"; then
             echo "FAIL (${arch}): missing dynamic Core 1 kSpawn & reap"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${sh_out}" | grep -Eq "c1\(t=[0-9]+,ran=[2-9]"; then
+            echo "FAIL (${arch}): missing Core 1 per-core /proc/top accounting"
             echo "--- Full output ---"
             echo "${out}"
             exit 1

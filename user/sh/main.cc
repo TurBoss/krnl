@@ -602,6 +602,41 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "smpschedtest")) {
+        int32_t p[2] = {-1, -1};
+        usr::pipe(ring, p);
+        static constexpr char kMod[] = "hello";
+        static constexpr char kMsg[] = "hello-from-core1!";
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod),
+                                    sizeof(kMod) - 1, 3u | abi::kSpawnCore1, 90);
+        sp.aux[0] = reinterpret_cast<uintptr_t>(kMsg);
+        sp.aux[1] = sizeof(kMsg) - 1;
+        sp.aux[2] = (1ULL << 32) | (0xFFFFULL << 16) | static_cast<uint64_t>(p[1]);
+        const int32_t child = usr::ring_call(ring, sp);
+        usr::close(ring, p[1]);
+        char rx[64]{};
+        size_t total = 0;
+        for (;;) {
+            int32_t n = abi::kErrAgain;
+            while (n == abi::kErrAgain) {
+                n = usr::read(ring, p[0], rx + total, sizeof(rx) - 1 - total);
+            }
+            if (n <= 0) break;
+            total += static_cast<size_t>(n);
+            if (total + 1 >= sizeof(rx)) break;
+        }
+        rx[total] = '\0';
+        usr::close(ring, p[0]);
+        const int32_t ec = (child >= 0) ? usr::wait(ring, child) : -1;
+        pos = 0;
+        pos = usr::append_str(line, pos, (ec == 0 && cmd_eq(rx, kMsg))
+                                         ? "[sh] smp_xcore_pipe OK (rx=" : "[sh] smp_xcore_pipe FAIL (rx=");
+        pos = usr::append_str(line, pos, rx);
+        pos = usr::append_str(line, pos, " exit=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(ec >= 0 ? ec : 99));
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "captest")) {
         static constexpr char kMod[] = "hello";
         const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -1564,6 +1599,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cp /boot/wc /fs/bin/wc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd | wc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smptest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smpschedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).
