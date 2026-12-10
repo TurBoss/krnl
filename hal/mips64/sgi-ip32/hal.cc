@@ -22,7 +22,7 @@ static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too sm
 
 // Software page table indexed by [asid][page_idx] (used directly by trap.S).
 // 12 aspaces (ASID 1..12) x 1024 4 KiB pages (4 MiB user window) = 104 KiB.
-alignas(64) uint64_t g_aspace_pt[16][1024];
+alignas(64) uint64_t g_aspace_pt[17][1024];
 
 [[noreturn]] void hal_enter_user_mode_asm(const TrapFrame* frame);
 }

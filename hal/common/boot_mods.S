@@ -87,3 +87,10 @@ g_mod_head_end:
 g_mod_hexdump_start:
     .incbin "hexdump.elf"
 g_mod_hexdump_end:
+
+.balign 16
+.global g_mod_httpd_start
+.global g_mod_httpd_end
+g_mod_httpd_start:
+    .incbin "httpd.elf"
+g_mod_httpd_end:

@@ -800,6 +800,129 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                                static_cast<uint32_t>(elen), 0, 92));
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 92));
         }
+    } else if (cmd_eq(cmd, "httptest")) {
+        static constexpr char kMod[] = "httpd";
+        const int32_t hpid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                reinterpret_cast<uintptr_t>(kMod),
+                                                                sizeof(kMod) - 1, 0, 96));
+        int32_t sr = abi::kErrAgain;
+        while (sr == abi::kErrAgain) {
+            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
+        }
+        auto http_get = [&](const char* req, char* out, size_t cap) {
+            out[0] = '\0';
+            const int32_t cl = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+            if (cl < 0) return;
+            char* s = shm_buf + 2560;
+            s[0] = '\0';
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cl), 0, 16, 0, 96);
+            rd.flags = abi::kSqeFlagShm;
+            rd.aux[0] = shm_id;
+            rd.offset = 2560;
+            while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+            const uint32_t cid = parse_u32(s);
+            char p[48];
+            auto mkp = [&](const char* leaf) {
+                size_t k = 0;
+                k = usr::append_str(p, k, "/net/tcp/");
+                k = usr::append_uint(p, k, cid);
+                k = usr::append_str(p, k, "/");
+                k = usr::append_str(p, k, leaf);
+                p[k] = '\0';
+            };
+            mkp("ctl");
+            const int32_t ctl = usr::open(ring, p, abi::kOpenWrite);
+            if (ctl >= 0) {
+                static constexpr char kConn[] = "connect 127.0.0.1!8081";
+                abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl),
+                                            reinterpret_cast<uintptr_t>(kConn), sizeof(kConn) - 1, 0, 96);
+                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ctl), 0, 0, 0, 96));
+            }
+            mkp("data");
+            const int32_t dat = usr::open(ring, p, abi::kOpenRead | abi::kOpenWrite);
+            if (dat >= 0) {
+                const size_t rlen = usr::cstr_len(req);
+                abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dat),
+                                            reinterpret_cast<uintptr_t>(req), static_cast<uint32_t>(rlen), 0, 96);
+                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                for (uint32_t tries = 0; tries < 25; ++tries) {
+                    s[0] = '\0';
+                    abi::Sqe drd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dat), 0, static_cast<uint32_t>(cap - 1), 0, 96);
+                    drd.flags = abi::kSqeFlagShm;
+                    drd.aux[0] = shm_id;
+                    drd.offset = 2560;
+                    while (usr::ring_call(ring, drd) == abi::kErrAgain) {}
+                    if (s[0] != '\0') break;
+                    if (tries < 15) {
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 96));
+                    } else {
+                        int32_t ws = abi::kErrAgain;
+                        while (ws == abi::kErrAgain) {
+                            ws = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 96));
+                        }
+                    }
+                }
+                size_t k = 0;
+                while (k + 1 < cap && s[k] != '\0') { out[k] = s[k]; ++k; }
+                out[k] = '\0';
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dat), 0, 0, 0, 96));
+            }
+            mkp("ctl");
+            const int32_t ctl2 = usr::open(ring, p, abi::kOpenWrite);
+            if (ctl2 >= 0) {
+                static constexpr char kCl[] = "close";
+                abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl2),
+                                            reinterpret_cast<uintptr_t>(kCl), sizeof(kCl) - 1, 0, 96);
+                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ctl2), 0, 0, 0, 96));
+            }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cl), 0, 0, 0, 96));
+        };
+        auto has_sub = [&](const char* hay, const char* pat) -> bool {
+            for (size_t i = 0; hay[i] != '\0'; ++i) {
+                if (starts_with(hay + i, pat)) return true;
+            }
+            return false;
+        };
+        char r1[256], r2[256], r3[128];
+        for (uint32_t attempt = 0; attempt < 6; ++attempt) {
+            http_get("GET /proc/meminfo HTTP/1.1\r\n\r\n", r1, sizeof(r1));
+            if (starts_with(r1, "HTTP/1.1")) break;
+            int32_t ws = abi::kErrAgain;
+            while (ws == abi::kErrAgain) {
+                ws = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
+            }
+        }
+        for (uint32_t attempt = 0; attempt < 3; ++attempt) {
+            http_get("GET /fs/persist HTTP/1.1\r\n\r\n", r2, sizeof(r2));
+            if (starts_with(r2, "HTTP/1.1")) break;
+            int32_t ws = abi::kErrAgain;
+            while (ws == abi::kErrAgain) {
+                ws = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
+            }
+        }
+        http_get("GET /quit HTTP/1.1\r\n\r\n", r3, sizeof(r3));
+        if (!starts_with(r3, "HTTP/1.1") && hpid >= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(hpid), 0, 0, 0, 96));
+        }
+        const int32_t hexit = (hpid >= 0) ? usr::wait(ring, hpid) : -1;
+        const bool ok1 = starts_with(r1, "HTTP/1.1 200 OK") && has_sub(r1, "free_pages=");
+        const bool ok2 = starts_with(r2, "HTTP/1.1 200 OK") && has_sub(r2, "persistent-disk-ok");
+        pos = 0;
+        pos = usr::append_str(line, pos, (ok1 && ok2 && hexit == 0)
+                                         ? "[sh] httpd OK (meminfo=200 fs=200 exit="
+                                         : "[sh] httpd FAIL (exit=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(hexit >= 0 ? hexit : 99));
+        if (!(ok1 && ok2 && hexit == 0)) {
+            pos = usr::append_str(line, pos, " r1=");
+            pos = usr::append_str(line, pos, r1);
+            pos = usr::append_str(line, pos, " r2=");
+            pos = usr::append_str(line, pos, r2);
+        }
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "svc")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/svc");
     } else if (cmd_eq(cmd, "svctest")) {
@@ -1201,6 +1324,12 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         int32_t a_ctl = usr::open(ring, "/net/tcp/2/ctl", abi::kOpenWrite);
         wr_str(a_ctl, "close");
         cl_fd(a_ctl);
+        int32_t c_ctl2 = usr::open(ring, "/net/tcp/1/ctl", abi::kOpenWrite);
+        wr_str(c_ctl2, "close");
+        cl_fd(c_ctl2);
+        int32_t l_ctl2 = usr::open(ring, "/net/tcp/0/ctl", abi::kOpenWrite);
+        wr_str(l_ctl2, "close");
+        cl_fd(l_ctl2);
         cl_fd(c_clone);
         cl_fd(l_clone);
 
@@ -1483,6 +1612,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello-grep-ok | grep grep");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo first-line | head 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo krnl | hexdump");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "httptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /proc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs");

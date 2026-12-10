@@ -158,7 +158,8 @@ USER_ELFS := \
 	$(USER_DIR)/wc.elf \
 	$(USER_DIR)/grep.elf \
 	$(USER_DIR)/head.elf \
-	$(USER_DIR)/hexdump.elf
+	$(USER_DIR)/hexdump.elf \
+	$(USER_DIR)/httpd.elf
 
 .PHONY: all run test clean
 
@@ -306,6 +307,11 @@ $(USER_DIR)/hexdump.elf: user/hexdump/main.cc user/common/ring_client.h include/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/hexdump/main.cc -o $(USER_DIR)/hexdump.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/hexdump.o $(USER_LIB)
+
+$(USER_DIR)/httpd.elf: user/httpd/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/httpd/main.cc -o $(USER_DIR)/httpd.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/httpd.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)

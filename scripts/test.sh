@@ -3,12 +3,12 @@ set -euo pipefail
 
 TARGETS=(riscv64 aarch64 x86 x86_64 ppc32 mips64)
 
-rm -f build/test-disk.img
 for arch in "${TARGETS[@]}"; do
+    rm -f build/test-disk.img
     echo "=== Testing ARCH=${arch} ==="
     if [[ "${arch}" == "mips64" ]]; then
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all > /dev/null
-        out="$(timeout 15 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
+        out="$(timeout 25 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
         out="$(timeout 15 make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
@@ -95,6 +95,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] pipeline_out=hello-grep-ok' \
         '\[sh\] pipeline_out=first-line' \
         '\[sh\] pipeline_out=6b 72 6e 6c' \
+        '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] ps mounts args env cwd meminfo top svc 0/ ' \
         '\[sh\] .*ticks time bus' \
         '\[sh\] \$ cd /fs' \
