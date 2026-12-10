@@ -635,6 +635,8 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, "\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "nslookup") || starts_with(cmd, "nslookup ")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/dns");
     } else if (cmd_eq(cmd, "nettest")) {
         auto shm_rd = [&](int32_t fd, char* out, size_t max_len) {
             char* buf = shm_buf + 2560;
@@ -691,9 +693,12 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         shm_rd(w_clone, wcid, sizeof(wcid));
         int32_t w_ctl = usr::open(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(w_ctl, "connect 10.0.2.2!80");
+        int32_t w_data = usr::open(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
+        wr_str(w_data, "GET / HTTP/1.0");
         char wctl_st[64]{};
         shm_rd(w_ctl, wctl_st, sizeof(wctl_st));
         wr_str(w_ctl, "close");
+        cl_fd(w_data);
         cl_fd(w_ctl);
         cl_fd(w_clone);
 

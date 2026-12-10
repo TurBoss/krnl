@@ -150,13 +150,13 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.3 dns_(rx|tx)=1 rx_repost=[2-9] irq=[1-9]"; then
+        if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=[0-9]+.*rx_repost=[2-9] irq=[1-9]"; then
             echo "FAIL (${arch}): missing real UDP DNS / RX replenishment output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "wire_tcp=1"; then
+        if ! echo "${out}" | grep -Eq "wire_tcp=1 tx=14"; then
             echo "FAIL (${arch}): missing real wire IPv4/TCP segment output"
             echo "--- Full output ---"
             echo "${out}"

@@ -520,8 +520,11 @@ struct VirtioNetDev {
         return false;
     }
 
-    // Real wire RFC 1035 UDP DNS query to QEMU user-net DNS (10.0.2.3:53).
-    bool query_dns_server(abi::IoRing& ring, const uint8_t gw_mac[6]) {
+    // Real wire RFC 1035 UDP DNS query to QEMU user-net DNS (10.0.2.3:53) with A-record parsing.
+    bool query_dns_server(abi::IoRing& ring, const uint8_t gw_mac[6],
+                          uint8_t* out_rcode, bool* out_has_a, uint8_t out_a_ip[4]) {
+        *out_rcode = 0xFF;
+        *out_has_a = false;
         // Minimal DNS query for "localhost" (QTYPE=A, QCLASS=IN), ID=0x4B52.
         static constexpr uint8_t kDnsQuery[] = {
             0x4B, 0x52, // ID
@@ -586,6 +589,43 @@ struct VirtioNetDev {
                         f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 3 &&
                         f[34] == 0x00 && f[35] == 0x35 &&
                         f[42] == 0x4B && f[43] == 0x52 && (f[44] & 0x80u) != 0) {
+                        const uint32_t udp_len = (static_cast<uint32_t>(f[38]) << 8) | f[39];
+                        const uint32_t dns_len = (udp_len > 8 && 42u + udp_len - 8u <= rlen - hdr_len)
+                                                 ? (udp_len - 8u) : 12u;
+                        const volatile uint8_t* dns = f + 42;
+                        *out_rcode = dns[3] & 0x0Fu;
+                        const uint16_t qdcount = (static_cast<uint16_t>(dns[4]) << 8) | dns[5];
+                        const uint16_t ancount = (static_cast<uint16_t>(dns[6]) << 8) | dns[7];
+                        size_t off = 12;
+                        // Skip Question section
+                        for (uint16_t q = 0; q < qdcount && off < dns_len; ++q) {
+                            while (off < dns_len && dns[off] != 0) {
+                                if ((dns[off] & 0xC0u) == 0xC0u) { off += 2; break; }
+                                off += 1u + dns[off];
+                            }
+                            if (off < dns_len && dns[off] == 0) ++off;
+                            off += 4; // QTYPE + QCLASS
+                        }
+                        // Parse Answer RRs for TYPE=A (1), CLASS=IN (1), RDLENGTH=4
+                        for (uint16_t a = 0; a < ancount && off + 12 <= dns_len; ++a) {
+                            if ((dns[off] & 0xC0u) == 0xC0u) {
+                                off += 2;
+                            } else {
+                                while (off < dns_len && dns[off] != 0) off += 1u + dns[off];
+                                if (off < dns_len) ++off;
+                            }
+                            if (off + 10 > dns_len) break;
+                            const uint16_t rtype = (static_cast<uint16_t>(dns[off]) << 8) | dns[off + 1];
+                            const uint16_t rclass = (static_cast<uint16_t>(dns[off + 2]) << 8) | dns[off + 3];
+                            const uint16_t rdlen = (static_cast<uint16_t>(dns[off + 8]) << 8) | dns[off + 9];
+                            off += 10;
+                            if (rtype == 1 && rclass == 1 && rdlen == 4 && off + 4 <= dns_len) {
+                                for (size_t k = 0; k < 4; ++k) out_a_ip[k] = dns[off + k];
+                                *out_has_a = true;
+                                break;
+                            }
+                            off += rdlen;
+                        }
                         repost_rx_desc(static_cast<uint16_t>(desc_id));
                         return true;
                     }
@@ -667,7 +707,9 @@ struct VirtioNetDev {
     }
 
     bool wait_tcp_reply(abi::IoRing& ring, const uint8_t dst_ip[4], uint16_t dport, uint16_t sport,
-                        uint8_t* out_flags, uint32_t* out_seq) {
+                        uint8_t* out_flags, uint32_t* out_seq,
+                        char* out_payload = nullptr, size_t max_payload = 0, size_t* out_plen = nullptr) {
+        if (out_plen) *out_plen = 0;
         auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
         auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
         for (uint32_t spins = 0; spins < 500000u; ++spins) {
@@ -693,6 +735,19 @@ struct VirtioNetDev {
                                        (static_cast<uint32_t>(f[39]) << 16) |
                                        (static_cast<uint32_t>(f[40]) << 8) | f[41];
                             *out_flags = f[47];
+                            if (out_payload && out_plen && max_payload > 0) {
+                                const uint32_t ip_tot = (static_cast<uint32_t>(f[16]) << 8) | f[17];
+                                const uint32_t tcp_hlen = static_cast<uint32_t>((f[46] >> 4) & 0xFu) * 4u;
+                                if (ip_tot > 20u + tcp_hlen && 14u + ip_tot <= rlen - hdr_len) {
+                                    size_t plen = ip_tot - 20u - tcp_hlen;
+                                    if (plen > max_payload) plen = max_payload;
+                                    const size_t data_off = 34u + tcp_hlen;
+                                    for (size_t k = 0; k < plen; ++k) {
+                                        out_payload[k] = static_cast<char>(f[data_off + k]);
+                                    }
+                                    *out_plen = plen;
+                                }
+                            }
                             repost_rx_desc(static_cast<uint16_t>(desc_id));
                             return true;
                         }
@@ -820,6 +875,7 @@ struct NetConn {
     uint16_t src_port;
     uint32_t seq;
     uint32_t ack;
+    uint32_t tx_bytes;
     char rx_buf[128];
     size_t rx_len;
 };
@@ -950,9 +1006,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 gw_ready = true;
                 for (size_t i = 0; i < 6; ++i) saved_gw_mac[i] = gw_mac[i];
             }
-            if (dev.query_dns_server(ring, gw_mac)) {
+            uint8_t dns_rcode = 0xFF;
+            bool dns_has_a = false;
+            uint8_t dns_a_ip[4]{};
+            if (dev.query_dns_server(ring, gw_mac, &dns_rcode, &dns_has_a, dns_a_ip)) {
                 size_t dpos = 0;
-                dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_rx=1 rx_repost=");
+                dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_rx=1 rcode=");
+                dpos = usr::append_uint(dns_str, dpos, dns_rcode);
+                if (dns_has_a) {
+                    dpos = usr::append_str(dns_str, dpos, " a=");
+                    for (size_t k = 0; k < 4; ++k) {
+                        if (k > 0) dns_str[dpos++] = '.';
+                        dpos = usr::append_uint(dns_str, dpos, dns_a_ip[k]);
+                    }
+                }
+                dpos = usr::append_str(dns_str, dpos, " rx_repost=");
                 dpos = usr::append_uint(dns_str, dpos, dev.rx_reposted);
                 dpos = usr::append_str(dns_str, dpos, " irq=");
                 dpos = usr::append_uint(dns_str, dpos, dev.irq_wakeups);
@@ -1041,6 +1109,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             table[slot].src_port = static_cast<uint16_t>(40000 + slot);
                             table[slot].seq = 0x1000u + static_cast<uint32_t>(slot) * 0x100u;
                             table[slot].ack = 0;
+                            table[slot].tx_bytes = 0;
                             table[slot].rx_len = 0;
                             reply_status = static_cast<int32_t>(
                                 make_net_fid(is_udp, static_cast<uint32_t>(slot), 1));
@@ -1129,7 +1198,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = abi::kErrInval;
                         }
                     } else if (id < kMaxConns && kind == 3 && table[id].state == ConnState::kEstablished) { // data
-                        if (!is_udp && table[id].dst_port == 80 && wlen >= 4 &&
+                        if (!is_udp && table[id].wire_tcp && ok && gw_ready) {
+                            // Transmit real wire IPv4/TCP PSH+ACK segment with payload bytes.
+                            dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                 table[id].src_port, table[id].dst_port,
+                                                 table[id].seq, table[id].ack, 0x18,
+                                                 reinterpret_cast<const uint8_t*>(wbuf), wlen);
+                            table[id].seq += static_cast<uint32_t>(wlen);
+                            table[id].tx_bytes += static_cast<uint32_t>(wlen);
+                            uint8_t rflags = 0;
+                            uint32_t rseq = 0;
+                            size_t rplen = 0;
+                            if (dev.wait_tcp_reply(ring, table[id].dst_ip, table[id].dst_port,
+                                                   table[id].src_port, &rflags, &rseq,
+                                                   table[id].rx_buf, sizeof(table[id].rx_buf) - 1, &rplen) &&
+                                rplen > 0) {
+                                table[id].rx_len = rplen;
+                                table[id].rx_buf[rplen] = '\0';
+                                table[id].ack = rseq + static_cast<uint32_t>(rplen);
+                                dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                     table[id].src_port, table[id].dst_port,
+                                                     table[id].seq, table[id].ack, 0x10, nullptr, 0);
+                            }
+                        } else if (!is_udp && table[id].dst_port == 80 && wlen >= 4 &&
                             wbuf[0] == 'G' && wbuf[1] == 'E' && wbuf[2] == 'T' && wbuf[3] == ' ') {
                             static constexpr char kResp[] = "HTTP/1.0 200 OK\r\n\r\nkrnl-net-tcp!";
                             table[id].rx_len = sizeof(kResp) - 1;
@@ -1157,7 +1248,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                                           : "state=CLOSED";
                             rlen = usr::append_str(rbuf, 0, st);
                             if (table[id].wire_tcp) {
-                                rlen = usr::append_str(rbuf, rlen, " wire_tcp=1");
+                                rlen = usr::append_str(rbuf, rlen, " wire_tcp=1 tx=");
+                                rlen = usr::append_uint(rbuf, rlen, table[id].tx_bytes);
                             }
                             rbuf[rlen] = '\0';
                         } else if (kind == 3) { // data -> received payload
