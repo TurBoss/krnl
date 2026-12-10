@@ -15,6 +15,8 @@ extern const uint8_t g_mod_sh_start[];
 extern const uint8_t g_mod_sh_end[];
 extern const uint8_t g_mod_tmpfs_srv_start[];
 extern const uint8_t g_mod_tmpfs_srv_end[];
+extern const uint8_t g_mod_wc_start[];
+extern const uint8_t g_mod_wc_end[];
 
 void hal_vectors();
 void hal_secondary_start();
@@ -549,6 +551,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .data = g_mod_tmpfs_srv_start,
         .size = static_cast<size_t>(g_mod_tmpfs_srv_end - g_mod_tmpfs_srv_start),
     };
+    g_boot_modules[7] = hal::BootModule{
+        .name = "wc",
+        .data = g_mod_wc_start,
+        .size = static_cast<size_t>(g_mod_wc_end - g_mod_wc_start),
+    };
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -594,7 +601,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 7,
+        .module_count = 8,
         .cpu_count = g_cpu_count,
         .console_kind = 2, // kConsolePl011Mmio
         .console_io_port = 0,

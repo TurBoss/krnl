@@ -219,11 +219,56 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             s1.aux[2] = (1ULL << 32) | (0xFFFFULL << 16) | static_cast<uint64_t>(p1[1]);
             const int32_t pid1 = usr::ring_call(ring, s1);
 
-            const uint32_t filter_mode = cmd_eq(right, "upper") ? 4u : 4u;
-            abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                        reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, filter_mode, 81);
-            s2.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(p1[0]) << 16) | static_cast<uint64_t>(p2[1]);
-            const int32_t pid2 = usr::ring_call(ring, s2);
+            int32_t pid2 = -1;
+            if (cmd_eq(right, "upper")) {
+                abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                            reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, 4, 81);
+                s2.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(p1[0]) << 16) | static_cast<uint64_t>(p2[1]);
+                pid2 = usr::ring_call(ring, s2);
+            } else {
+                // PATH lookup: resolve external utility from /fs/bin/<right> on disk.
+                char bin_path[64];
+                size_t bp = 0;
+                bp = usr::append_str(bin_path, bp, "/fs/bin/");
+                bp = usr::append_str(bin_path, bp, right);
+                bin_path[bp] = '\0';
+                abi::StatInfo st{};
+                int32_t sr = abi::kErrAgain;
+                while (sr == abi::kErrAgain) {
+                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(bin_path),
+                                                static_cast<uint32_t>(bp), 0, 86);
+                    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+                    sr = usr::ring_call(ring, sq);
+                }
+                if (sr == 0 && st.kind == 1 && st.size >= 52 && st.size <= 98304) {
+                    uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(st.size));
+                    if (elf_buf) {
+                        const int32_t efd = usr::open(ring, bin_path, abi::kOpenRead);
+                        if (efd >= 0) {
+                            size_t off = 0;
+                            while (off < st.size) {
+                                size_t chunk = st.size - off;
+                                if (chunk > 1536) chunk = 1536;
+                                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(efd),
+                                                            0, static_cast<uint32_t>(chunk), 0, 86);
+                                rd.flags = abi::kSqeFlagShm;
+                                rd.aux[0] = shm_id;
+                                rd.offset = 2560;
+                                rd.aux[1] = off;
+                                usr::ring_call(ring, rd);
+                                for (size_t i = 0; i < chunk; ++i) elf_buf[off + i] = static_cast<uint8_t>(shm_buf[2560 + i]);
+                                off += chunk;
+                            }
+                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(efd), 0, 0, 0, 87));
+                            abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(elf_buf),
+                                                        st.size, abi::kSpawnElfBuf, 81);
+                            s2.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(p1[0]) << 16) | static_cast<uint64_t>(p2[1]);
+                            pid2 = usr::ring_call(ring, s2);
+                        }
+                        usr::free(elf_buf);
+                    }
+                }
+            }
 
             usr::close(ring, p1[0]);
             usr::close(ring, p1[1]);
@@ -985,6 +1030,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mkdir /fs/bin");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cp /boot/hello /fs/bin/hello");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "exec /fs/bin/hello");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cp /boot/wc /fs/bin/wc");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd | wc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

@@ -16,6 +16,8 @@ extern const uint8_t g_mod_sh_start[];
 extern const uint8_t g_mod_sh_end[];
 extern const uint8_t g_mod_tmpfs_srv_start[];
 extern const uint8_t g_mod_tmpfs_srv_end[];
+extern const uint8_t g_mod_wc_start[];
+extern const uint8_t g_mod_wc_end[];
 
 void hal_gdt_flush(uint32_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp);
@@ -586,6 +588,11 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .data = g_mod_tmpfs_srv_start,
         .size = static_cast<size_t>(g_mod_tmpfs_srv_end - g_mod_tmpfs_srv_start),
     };
+    g_boot_modules[7] = hal::BootModule{
+        .name = "wc",
+        .data = g_mod_wc_start,
+        .size = static_cast<size_t>(g_mod_wc_end - g_mod_wc_start),
+    };
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -631,7 +638,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 7,
+        .module_count = 8,
         .cpu_count = 1,
         .console_kind = 3, // kConsoleCom1Io
         .console_io_port = kCom1,

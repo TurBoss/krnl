@@ -152,7 +152,8 @@ USER_ELFS := \
 	$(USER_DIR)/net-srv.elf \
 	$(USER_DIR)/tmpfs-srv.elf \
 	$(USER_DIR)/hello.elf \
-	$(USER_DIR)/sh.elf
+	$(USER_DIR)/sh.elf \
+	$(USER_DIR)/wc.elf
 
 .PHONY: all run test clean
 
@@ -275,6 +276,11 @@ $(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cc user/common/ring_client.h incl
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/tmpfs-srv/main.cc -o $(USER_DIR)/tmpfs-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o $(USER_LIB)
+
+$(USER_DIR)/wc.elf: user/wc/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)

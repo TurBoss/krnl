@@ -343,7 +343,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     VirtioBlkDev dev;
     uint8_t* ramdisk = nullptr;
     constexpr uint32_t kRamdiskBaseSec = 64;
-    constexpr uint32_t kRamdiskSectors = 256; // 128 KiB fallback RAM disk for non-VirtIO targets
+    constexpr uint32_t kRamdiskSectors = 384; // 192 KiB fallback RAM disk for non-VirtIO targets
     if (blk.present != 0) {
         if (blk.io_port != 0) {
             dev.init_pci(ring, static_cast<uint16_t>(blk.io_port), dma_va_base());

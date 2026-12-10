@@ -52,3 +52,10 @@ g_mod_sh_end:
 g_mod_tmpfs_srv_start:
     .incbin "tmpfs-srv.elf"
 g_mod_tmpfs_srv_end:
+
+.balign 16
+.global g_mod_wc_start
+.global g_mod_wc_end
+g_mod_wc_start:
+    .incbin "wc.elf"
+g_mod_wc_end:

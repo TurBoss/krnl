@@ -58,6 +58,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
         '\[sh\] cp OK \(bytes=[0-9]+\)' \
         '\[sh\] disk_exec OK \(/fs/bin/hello, bytes=[0-9]+, exit=0' \
+        '\[sh\] pipeline_out=lines=1 words=[0-9]+ bytes=[0-9]+' \
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
         '\[sh\] \$ captest' \

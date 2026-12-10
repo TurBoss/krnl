@@ -223,7 +223,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // KPFS v4: Superblock + 12-entry Multi-Block Inode Table at sector 64,
     // 255 Data/Indirect Sectors at sectors 65..319 (direct + single-indirect up to 130 KiB/file).
     constexpr uint32_t kSuperSector = 64;
-    constexpr uint32_t kMaxDataSectors = 255;
+    constexpr uint32_t kMaxDataSectors = 384;
     constexpr size_t kMaxInodes = 12;
     constexpr size_t kDirectBlocks = 4;    // 2 KiB direct
     constexpr size_t kIndirectEntries = 256; // 128 KiB single-indirect (256 x uint16_t)
@@ -242,7 +242,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     struct KpfsSuper {
         char      magic[4]; // "KPF4"
         uint32_t  version;
-        uint64_t  block_bitmap[4]; // Bit i -> sector (65 + i), up to 255 sectors
+        uint64_t  block_bitmap[6]; // Bit i -> sector (65 + i), up to 384 sectors
         KpfsInode inodes[kMaxInodes];
     };
     static_assert(sizeof(KpfsSuper) <= 512, "KpfsSuper must fit in 1 sector");
@@ -276,7 +276,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     } else {
         sb.magic[0] = 'K'; sb.magic[1] = 'P'; sb.magic[2] = 'F'; sb.magic[3] = '4';
         sb.version = 4;
-        for (size_t w = 0; w < 4; ++w) sb.block_bitmap[w] = 0;
+        for (size_t w = 0; w < 6; ++w) sb.block_bitmap[w] = 0;
         for (size_t i = 0; i < kMaxInodes; ++i) {
             sb.inodes[i].used = 0;
             sb.inodes[i].kind = 0;

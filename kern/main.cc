@@ -224,7 +224,7 @@ enum class TaskState : uint8_t {
 
 constexpr size_t kMaxFds = 8;
 constexpr size_t kMaxTasks = 12;
-constexpr size_t kMaxTaskPages = 64;
+constexpr size_t kMaxTaskPages = 80;
 constexpr size_t kMaxServices = 24;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 4;
@@ -739,8 +739,15 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/mounts")) {
         return alloc_fd(t, FdKind::kProcMounts, 0, sqe.op_flags);
     }
-    if (str_eq(resolved, resolved_len, "/boot/hello")) {
-        return alloc_fd(t, FdKind::kBootElf, 0, sqe.op_flags);
+    if (resolved_len > 6 && prefix_matches(resolved, resolved_len, "/boot", 5)) {
+        const char* mname = resolved + 6;
+        const size_t mlen = resolved_len - 6;
+        for (uint32_t i = 0; i < g_boot->module_count; ++i) {
+            if (str_eq(mname, mlen, g_boot->modules[i].name)) {
+                return alloc_fd(t, FdKind::kBootElf, 0, sqe.op_flags, i);
+            }
+        }
+        return abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/bus")) {
         return alloc_fd(t, FdKind::kDevBus, 0, sqe.op_flags);
@@ -1014,8 +1021,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(copy_len);
     }
     if (fd.kind == FdKind::kBootElf) {
-        const hal::BootModule* mod = find_module(*g_boot, "hello");
-        if (!mod) return abi::kErrNoEnt;
+        if (fd.server_fid >= g_boot->module_count) return abi::kErrNoEnt;
+        const hal::BootModule* mod = &g_boot->modules[fd.server_fid];
         const size_t off = static_cast<size_t>(sqe.aux[1]);
         if (off >= mod->size) return 0;
         size_t n = mod->size - off;
@@ -1226,7 +1233,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 5) { // /etc
             list_svc_prefix("/etc", 4);
         } else if (fd.server_fid == 6) { // /boot
-            puts("hello");
+            for (uint32_t i = 0; i < g_boot->module_count; ++i) {
+                if (i > 0) putc(' ');
+                puts(g_boot->modules[i].name);
+            }
         }
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
@@ -2037,7 +2047,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
-    if (sqe.len == 0 || sqe.len > 131072) {
+    if (sqe.len == 0 || sqe.len > 262144) {
         return abi::kErrInval;
     }
     const size_t num_pages = (sqe.len + page_sz - 1) / page_sz;
