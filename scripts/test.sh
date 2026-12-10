@@ -64,6 +64,9 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] stat /fs/sub kind=2 size=0' \
         '\[sh\] reap_stress OK \(reaped=12, unmap=OK\)' \
         '\[sh\] pipeline_out=MULTI-PROC-PIPE!' \
+        '\[sh\] PIPE-TO-FILE' \
+        '\[sh\] bg pid=[0-9]+' \
+        '\[sh\] wait pid=[0-9]+ exit=0' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \

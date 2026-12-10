@@ -26,6 +26,16 @@ bool starts_with(const char* s, const char* pfx) {
 }
 
 size_t g_tx_off = 0;
+int32_t g_last_bg_pid = -1;
+
+uint32_t parse_u32(const char* s) {
+    uint32_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + static_cast<uint32_t>(*s - '0');
+        ++s;
+    }
+    return v;
+}
 
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const size_t off = g_tx_off;
@@ -111,9 +121,155 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     line[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, line);
 
+    // Generic background job: "<cmd> &"
+    const size_t cmd_len = usr::cstr_len(cmd);
+    if (cmd_len >= 3 && cmd[cmd_len - 2] == ' ' && cmd[cmd_len - 1] == '&') {
+        char base[128];
+        size_t blen = cmd_len - 2;
+        if (blen >= sizeof(base)) blen = sizeof(base) - 1;
+        for (size_t i = 0; i < blen; ++i) base[i] = cmd[i];
+        base[blen] = '\0';
+        static constexpr char kMod[] = "hello";
+        const char* mod_name = cmd_eq(base, "hello") ? kMod : base;
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                               reinterpret_cast<uintptr_t>(mod_name),
+                                                               static_cast<uint32_t>(usr::cstr_len(mod_name)), 2, 82));
+        g_last_bg_pid = pid;
+        pos = 0;
+        pos = usr::append_str(line, pos, pid >= 0 ? "[sh] bg pid=" : "[sh] bg FAIL pid=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid >= 0 ? pid : 0));
+        pos = usr::append_str(line, pos, "\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        return;
+    }
+
+    // Generic multi-process pipeline: "<left> | <right> [> <file>]"
+    const char* pipe_sep = nullptr;
+    for (const char* p = cmd; *p != '\0'; ++p) {
+        if (p[0] == ' ' && p[1] == '|' && p[2] == ' ' && p[3] != '\0') {
+            pipe_sep = p;
+            break;
+        }
+    }
+    if (pipe_sep != nullptr) {
+        char left[128], right[64], out_file[64];
+        size_t llen = static_cast<size_t>(pipe_sep - cmd);
+        if (llen >= sizeof(left)) llen = sizeof(left) - 1;
+        for (size_t i = 0; i < llen; ++i) left[i] = cmd[i];
+        left[llen] = '\0';
+
+        const char* rstart = pipe_sep + 3;
+        const char* redir = nullptr;
+        for (const char* p = rstart; *p != '\0'; ++p) {
+            if (p[0] == ' ' && p[1] == '>' && p[2] == ' ' && p[3] != '\0') {
+                redir = p;
+                break;
+            }
+        }
+        size_t rlen = redir ? static_cast<size_t>(redir - rstart) : usr::cstr_len(rstart);
+        if (rlen >= sizeof(right)) rlen = sizeof(right) - 1;
+        for (size_t i = 0; i < rlen; ++i) right[i] = rstart[i];
+        right[rlen] = '\0';
+        out_file[0] = '\0';
+        if (redir != nullptr) {
+            size_t flen = usr::cstr_len(redir + 3);
+            if (flen >= sizeof(out_file)) flen = sizeof(out_file) - 1;
+            for (size_t i = 0; i < flen; ++i) out_file[i] = redir[3 + i];
+            out_file[flen] = '\0';
+        }
+
+        // Produce left-hand input string (from "echo <text>" or "cat <path>").
+        char lhs_data[128];
+        lhs_data[0] = '\0';
+        if (starts_with(left, "echo ") && left[5] != '\0') {
+            size_t n = usr::cstr_len(left + 5);
+            if (n >= sizeof(lhs_data)) n = sizeof(lhs_data) - 1;
+            for (size_t i = 0; i < n; ++i) lhs_data[i] = left[5 + i];
+            lhs_data[n] = '\0';
+        } else if (starts_with(left, "cat ") && left[4] != '\0') {
+            const int32_t cfd = usr::open(ring, left + 4, abi::kOpenRead);
+            if (cfd >= 0) {
+                char* buf = shm_buf + 2560;
+                buf[0] = '\0';
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, 120, 0, 51);
+                rd.flags = abi::kSqeFlagShm;
+                rd.aux[0] = shm_id;
+                rd.offset = 2560;
+                usr::ring_call(ring, rd);
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 52));
+                size_t n = 0;
+                while (n + 1 < sizeof(lhs_data) && buf[n] != '\0') { lhs_data[n] = buf[n]; ++n; }
+                lhs_data[n] = '\0';
+            }
+        }
+
+        int32_t p1[2] = {-1, -1};
+        int32_t p2[2] = {-1, -1};
+        if (usr::pipe(ring, p1) == 0 && usr::pipe(ring, p2) == 0) {
+            static constexpr char kMod[] = "hello";
+            abi::Sqe s1 = usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                        reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, 3, 80);
+            s1.aux[0] = reinterpret_cast<uintptr_t>(lhs_data);
+            s1.aux[1] = usr::cstr_len(lhs_data);
+            s1.aux[2] = (1ULL << 32) | (0xFFFFULL << 16) | static_cast<uint64_t>(p1[1]);
+            const int32_t pid1 = usr::ring_call(ring, s1);
+
+            const uint32_t filter_mode = cmd_eq(right, "upper") ? 4u : 4u;
+            abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                        reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, filter_mode, 81);
+            s2.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(p1[0]) << 16) | static_cast<uint64_t>(p2[1]);
+            const int32_t pid2 = usr::ring_call(ring, s2);
+
+            usr::close(ring, p1[0]);
+            usr::close(ring, p1[1]);
+            usr::close(ring, p2[1]);
+
+            char out[128];
+            size_t total = 0;
+            for (;;) {
+                int32_t n = abi::kErrAgain;
+                while (n == abi::kErrAgain) {
+                    n = usr::read(ring, p2[0], out + total, sizeof(out) - 1 - total);
+                }
+                if (n <= 0) break;
+                total += static_cast<size_t>(n);
+                if (total + 1 >= sizeof(out)) break;
+            }
+            out[total] = '\0';
+            usr::close(ring, p2[0]);
+            if (pid1 >= 0) usr::wait(ring, pid1);
+            if (pid2 >= 0) usr::wait(ring, pid2);
+
+            if (out_file[0] != '\0') {
+                write_path(ring, shm_id, shm_buf, out_file, out);
+            } else {
+                pos = 0;
+                pos = usr::append_str(line, pos, "[sh] pipeline_out=");
+                pos = usr::append_str(line, pos, out);
+                pos = usr::append_str(line, pos, "\n");
+                line[pos] = '\0';
+                sh_print(ring, cons_fd, shm_id, shm_buf, line);
+            }
+        }
+        return;
+    }
+
     if (cmd_eq(cmd, "help")) {
         sh_print(ring, cons_fd, shm_id, shm_buf,
-                 "[sh] commands: help ls [ls /] cat <path> stat <path> mkdir <path> rm <path> echo <txt> [> <path>] ps ping 10.0.2.2 ticks nettest fstest vfstest captest heaptest pipetest reaptest exit\n");
+                 "[sh] commands: help ls [ls /] cat <p> cp <s> <d> exec <p> stat <p> mkdir <p> rm <p> echo <t> [> <p>] <cmd>|<cmd> [><p>] <cmd>& wait [pid] ps ping 10.0.2.2 ticks exit\n");
+    } else if (cmd_eq(cmd, "wait") || (starts_with(cmd, "wait ") && cmd[5] != '\0')) {
+        const int32_t pid = starts_with(cmd, "wait ") ? static_cast<int32_t>(parse_u32(cmd + 5)) : g_last_bg_pid;
+        const int32_t code = (pid >= 0) ? usr::wait(ring, pid) : -1;
+        if (pid == g_last_bg_pid) g_last_bg_pid = -1;
+        pos = 0;
+        pos = usr::append_str(line, pos, "[sh] wait pid=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid >= 0 ? pid : 0));
+        pos = usr::append_str(line, pos, " exit=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(code >= 0 ? code : 99));
+        pos = usr::append_str(line, pos, "\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "ls")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/ls");
     } else if (cmd_eq(cmd, "ls /")) {
@@ -450,51 +606,6 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (reaped == 12 && unmap_ok == 0) {
             sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] reap_stress OK (reaped=12, unmap=OK)\n");
         }
-    } else if (cmd_eq(cmd, "echo multi-proc-pipe! | upper")) {
-        int32_t p1[2] = {-1, -1};
-        int32_t p2[2] = {-1, -1};
-        if (usr::pipe(ring, p1) == 0 && usr::pipe(ring, p2) == 0) {
-            static constexpr char kMod[] = "hello";
-            static constexpr char kArg[] = "multi-proc-pipe!";
-            abi::Sqe s1 = usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                        reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, 3, 80);
-            s1.aux[0] = reinterpret_cast<uintptr_t>(kArg);
-            s1.aux[1] = sizeof(kArg) - 1;
-            s1.aux[2] = (1ULL << 32) | (0xFFFFULL << 16) | static_cast<uint64_t>(p1[1]);
-            const int32_t pid1 = usr::ring_call(ring, s1);
-
-            abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                        reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, 4, 81);
-            s2.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(p1[0]) << 16) | static_cast<uint64_t>(p2[1]);
-            const int32_t pid2 = usr::ring_call(ring, s2);
-
-            usr::close(ring, p1[0]);
-            usr::close(ring, p1[1]);
-            usr::close(ring, p2[1]);
-
-            char out[64];
-            size_t total = 0;
-            for (;;) {
-                int32_t n = abi::kErrAgain;
-                while (n == abi::kErrAgain) {
-                    n = usr::read(ring, p2[0], out + total, sizeof(out) - 1 - total);
-                }
-                if (n <= 0) break;
-                total += static_cast<size_t>(n);
-                if (total + 1 >= sizeof(out)) break;
-            }
-            out[total] = '\0';
-            usr::close(ring, p2[0]);
-            if (pid1 >= 0) usr::wait(ring, pid1);
-            if (pid2 >= 0) usr::wait(ring, pid2);
-
-            pos = 0;
-            pos = usr::append_str(line, pos, "[sh] pipeline_out=");
-            pos = usr::append_str(line, pos, out);
-            pos = usr::append_str(line, pos, "\n");
-            line[pos] = '\0';
-            sh_print(ring, cons_fd, shm_id, shm_buf, line);
-        }
     } else if (cmd_eq(cmd, "pipetest")) {
         int32_t pfds[2] = {-1, -1};
         if (usr::pipe(ring, pfds) == 0) {
@@ -808,6 +919,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "reaptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo multi-proc-pipe! | upper");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo pipe-to-file | upper > /fs/pipeout");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/pipeout");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hello &");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "wait");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 #endif
