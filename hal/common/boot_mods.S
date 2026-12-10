@@ -94,3 +94,10 @@ g_mod_hexdump_end:
 g_mod_httpd_start:
     .incbin "httpd.elf"
 g_mod_httpd_end:
+
+.balign 8
+.global g_mod_rshd_start
+.global g_mod_rshd_end
+g_mod_rshd_start:
+    .incbin "rshd.elf"
+g_mod_rshd_end:

@@ -2257,6 +2257,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;
+    t.sleep_until_tick = 0;
     t.blocked_futex_va = 0;
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
@@ -2808,6 +2809,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;
+    t.sleep_until_tick = 0;
     t.blocked_futex_va = 0;
     t.heap_next = parent->heap_next;
     t.sleep_until_tick = 0;
@@ -3505,6 +3507,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;
+    t.sleep_until_tick = 0;
     t.blocked_futex_va = 0;
     t.is_thread = false;
     t.blocked_pipe_idx = -1;

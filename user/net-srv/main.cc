@@ -91,14 +91,12 @@ uintptr_t g_shm_va[kMaxMappedShm];
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-    if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * 4096;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
-            return nullptr;
-        }
-        g_shm_va[shm_id] = va;
+    const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * 4096;
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
+        return nullptr;
     }
-    return reinterpret_cast<char*>(g_shm_va[shm_id]);
+    g_shm_va[shm_id] = va;
+    return reinterpret_cast<char*>(va);
 }
 
 bool alloc_dma(abi::IoRing& ring, uintptr_t va, uint32_t len, uint64_t* pa_out) {
@@ -862,7 +860,7 @@ size_t append_mac(char* out, size_t pos, const uint8_t mac[6]) {
     return pos;
 }
 
-constexpr size_t kMaxConns = 4;
+constexpr size_t kMaxConns = 8;
 
 enum class ConnState : uint8_t { kFree = 0, kAllocated = 1, kEstablished = 2, kClosed = 3, kListening = 4 };
 

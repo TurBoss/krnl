@@ -101,6 +101,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] pipeline_out=first-line' \
         '\[sh\] pipeline_out=6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
+        '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
         '\[sh\] ps mounts args env cwd meminfo top svc 0/ ' \
         '\[sh\] .*ticks time bus' \
         '\[sh\] \$ cd /fs' \
