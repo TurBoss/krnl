@@ -262,6 +262,7 @@ $(DISK_IMG): Makefile
 	@printf 'krnl\n' > build/ext2root/etc/hostname
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 2048
 	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
+	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,4096); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \

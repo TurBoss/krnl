@@ -42,6 +42,7 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
 // ext2 partition starts at LBA 2048 (1 MiB offset in build/disk.img, 2 MiB size = 4096 sectors).
 constexpr uint32_t kExt2BaseSector = 2048;
 constexpr uint16_t kExt2Magic      = 0xEF53u;
+uint32_t g_ext2_base_sector = 0u;
 constexpr uint32_t kExt2RootIno    = 2u;
 
 // Fallback in-memory ext2 disk for non-VirtIO targets (ppc32/mips64) when LBA 2048 has no ext2 superblock.
@@ -61,7 +62,7 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 0;
-    rd.aux[1] = kExt2BaseSector + part_sector;
+    rd.aux[1] = g_ext2_base_sector + part_sector;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
     if (r < 0) return false;
@@ -82,7 +83,7 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
     wr.flags = abi::kSqeFlagShm;
     wr.aux[0] = shm_id;
     wr.offset = 512;
-    wr.aux[1] = kExt2BaseSector + part_sector;
+    wr.aux[1] = g_ext2_base_sector + part_sector;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
     if (r < 0) return false;
@@ -554,9 +555,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                            ext2_shm_va(), 4096, 0, 101));
     }
 
-    int32_t blk_fd = abi::kErrNoEnt;
-    while (blk_fd < 0) {
-        blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite);
+    // Prefer MBR-discovered partition /dev/blk0p2 (zero hardcoded LBA!); fall back to /dev/blk0.
+    int32_t blk_fd = usr::p9_open(ring, "/dev/blk0p2", abi::kOpenRead | abi::kOpenWrite);
+    if (blk_fd >= 0) {
+        g_ext2_base_sector = 0u;
+    } else {
+        g_ext2_base_sector = kExt2BaseSector;
+        while (blk_fd < 0) {
+            blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite);
+        }
     }
 
     static Ext2Fs fs{};

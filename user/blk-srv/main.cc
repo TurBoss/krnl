@@ -435,9 +435,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     static constexpr char kDevPath[] = "/dev/blk0";
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                          reinterpret_cast<uintptr_t>(kDevPath),
-                                                          sizeof(kDevPath) - 1, 0, 102));
+    const int32_t ep_disk = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kDevPath),
+                                                               sizeof(kDevPath) - 1, 0, 102));
 
     static constexpr char kAlias[] = "/disk0";
     abi::Sqe bind_sqe = usr::make_sqe(abi::OpCode::kBind, 0,
@@ -447,46 +447,134 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     bind_sqe.aux[1] = sizeof(kDevPath) - 1;
     usr::ring_call(ring, bind_sqe);
 
+    // Parse standard MBR partition table at sector 0 (bytes 446..511) and expose /dev/blk0pN + /dev/blk0.parts.
+    struct MbrPart {
+        bool     valid;
+        uint8_t  type;
+        uint32_t start_lba;
+        uint32_t sectors;
+        int32_t  ep;
+    };
+    MbrPart parts[4]{};
+    char parts_txt[192]{};
+    size_t parts_len = 0;
+    if (dev.ready) {
+        char sec0[512]{};
+        if (dev.read_sector(ring, 0, sec0, 512) &&
+            static_cast<uint8_t>(sec0[510]) == 0x55u &&
+            static_cast<uint8_t>(sec0[511]) == 0xAAu) {
+            static constexpr const char* kPartPaths[4] = {
+                "/dev/blk0p1", "/dev/blk0p2", "/dev/blk0p3", "/dev/blk0p4"
+            };
+            static constexpr char kHex[] = "0123456789abcdef";
+            for (size_t i = 0; i < 4; ++i) {
+                const uint8_t* e = reinterpret_cast<const uint8_t*>(sec0 + 446 + i * 16);
+                const uint8_t ptype = e[4];
+                const uint32_t start = abi::rd_le32(e + 8);
+                const uint32_t count = abi::rd_le32(e + 12);
+                if (ptype != 0 && count > 0) {
+                    parts[i].valid = true;
+                    parts[i].type = ptype;
+                    parts[i].start_lba = start;
+                    parts[i].sectors = count;
+                    parts[i].ep = usr::ring_call(ring, usr::make_sqe(
+                        abi::OpCode::kServe, 0,
+                        reinterpret_cast<uintptr_t>(kPartPaths[i]),
+                        usr::cstr_len(kPartPaths[i]), 0, 103));
+                    if (parts_len + 44 < sizeof(parts_txt)) {
+                        parts_txt[parts_len++] = 'p';
+                        parts_txt[parts_len++] = static_cast<char>('1' + i);
+                        parts_len = usr::append_str(parts_txt, parts_len, " type=0x");
+                        parts_txt[parts_len++] = kHex[(ptype >> 4) & 0xFu];
+                        parts_txt[parts_len++] = kHex[ptype & 0xFu];
+                        parts_len = usr::append_str(parts_txt, parts_len, " start=");
+                        parts_len = usr::append_uint(parts_txt, parts_len, start);
+                        parts_len = usr::append_str(parts_txt, parts_len, " sectors=");
+                        parts_len = usr::append_uint(parts_txt, parts_len, count);
+                        parts_txt[parts_len++] = '\n';
+                    }
+                }
+            }
+        }
+    }
+    if (parts_len == 0) parts_len = usr::append_str(parts_txt, 0, "none\n");
+    parts_txt[parts_len] = '\0';
+
+    static constexpr char kPartsPath[] = "/dev/blk0.parts";
+    const int32_t ep_parts = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                reinterpret_cast<uintptr_t>(kPartsPath),
+                                                                sizeof(kPartsPath) - 1, 0, 103));
+
     abi::IpcMsg msg;
     for (;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             static_cast<uint32_t>(ep),
+                                                             abi::kIpcRecvAny,
                                                              reinterpret_cast<uintptr_t>(&msg),
                                                              sizeof(msg), 0, 104));
         if (r > 0) {
-            if (msg.shm_id != 0) {
-                char* dst = map_client_shm(ring, msg.shm_id);
-                if (dst) {
-                    char* target = dst + msg.shm_offset;
-                    if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                        mb();
-                        if (dev.ready) {
-                            dev.write_sector(ring, msg.file_offset, target, msg.len);
-                        } else if (ramdisk && msg.file_offset >= kRamdiskBaseSec &&
-                                   msg.file_offset < kRamdiskBaseSec + kRamdiskSectors) {
-                            const size_t n = msg.len > 512 ? 512 : msg.len;
-                            uint8_t* slot = ramdisk + (msg.file_offset - kRamdiskBaseSec) * 512u;
-                            for (size_t i = 0; i < n; ++i) slot[i] = static_cast<uint8_t>(target[i]);
-                        }
-                    } else if (msg.len > 0) {
-                        if (dev.ready) {
-                            if (!dev.read_sector(ring, msg.file_offset, target, msg.len)) {
-                                for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
-                            }
-                        } else if (ramdisk && msg.file_offset >= kRamdiskBaseSec &&
-                                   msg.file_offset < kRamdiskBaseSec + kRamdiskSectors) {
-                            const size_t n = msg.len > 512 ? 512 : msg.len;
-                            const uint8_t* slot = ramdisk + (msg.file_offset - kRamdiskBaseSec) * 512u;
-                            for (size_t i = 0; i < n; ++i) target[i] = static_cast<char>(slot[i]);
+            const int32_t cur_ep = static_cast<int32_t>(msg.reserved);
+            int32_t reply_code = abi::kErrOk;
+            if (cur_ep == ep_parts) {
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
+                    char* dst = map_client_shm(ring, msg.shm_id);
+                    if (dst) {
+                        const size_t n = parts_len < msg.len ? parts_len : msg.len;
+                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = parts_txt[i];
+                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                        reply_code = static_cast<int32_t>(n);
+                    }
+                }
+            } else {
+                uint32_t lba_base = 0;
+                uint32_t lba_limit = 0xFFFFFFFFu;
+                bool valid_ep = (cur_ep == ep_disk);
+                for (size_t i = 0; i < 4; ++i) {
+                    if (parts[i].valid && cur_ep == parts[i].ep) {
+                        lba_base = parts[i].start_lba;
+                        lba_limit = parts[i].sectors;
+                        valid_ep = true;
+                        break;
+                    }
+                }
+                if (valid_ep && msg.shm_id != 0) {
+                    char* dst = map_client_shm(ring, msg.shm_id);
+                    if (dst) {
+                        char* target = dst + msg.shm_offset;
+                        if (msg.file_offset >= lba_limit) {
+                            reply_code = abi::kErrInval;
                         } else {
-                            for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
+                            const uint32_t phys_sec = lba_base + msg.file_offset;
+                            if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                                mb();
+                                if (dev.ready) {
+                                    dev.write_sector(ring, phys_sec, target, msg.len);
+                                } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
+                                           phys_sec < kRamdiskBaseSec + kRamdiskSectors) {
+                                    const size_t n = msg.len > 512 ? 512 : msg.len;
+                                    uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
+                                    for (size_t i = 0; i < n; ++i) slot[i] = static_cast<uint8_t>(target[i]);
+                                }
+                            } else if (msg.len > 0) {
+                                if (dev.ready) {
+                                    if (!dev.read_sector(ring, phys_sec, target, msg.len)) {
+                                        for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
+                                    }
+                                } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
+                                           phys_sec < kRamdiskBaseSec + kRamdiskSectors) {
+                                    const size_t n = msg.len > 512 ? 512 : msg.len;
+                                    const uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
+                                    for (size_t i = 0; i < n; ++i) target[i] = static_cast<char>(slot[i]);
+                                } else {
+                                    for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
+                                }
+                                mb();
+                            }
                         }
-                        mb();
                     }
                 }
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                               0, 0, abi::kErrOk, 105));
+                                               0, 0, static_cast<uint32_t>(reply_code), 105));
         }
     }
 }

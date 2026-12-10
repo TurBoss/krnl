@@ -95,7 +95,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] rootfs_kpfs6 OK \(sectors=1920 inodes=128 sync=OK pie_disk_exec=0\)' \
         '\[sh\] net2_rng OK \(backlog=2 dhcp=OK urandom=OK\)' \
         '\[sh\] posix_libc OK \(fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0\)' \
-        '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0\)' \
+        '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK\)' \
         '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01]\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \

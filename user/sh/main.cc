@@ -1577,9 +1577,31 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (elf_buf) usr::free(elf_buf);
     }
 
+    // 6. Verify MBR partition table export (/dev/blk0.parts).
+    bool mbr_ok = false;
+    {
+        const int32_t pfd = usr::p9_open(ring, "/dev/blk0.parts", abi::kOpenRead);
+        if (pfd >= 0) {
+            shm_buf[2560] = '\0';
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pfd), 0, 191, 0, 247);
+            rd.flags = abi::kSqeFlagShm;
+            rd.aux[0] = shm_id;
+            rd.offset = 2560;
+            int32_t pn = abi::kErrAgain;
+            while (pn == abi::kErrAgain) pn = usr::ring_call(ring, rd);
+            usr::close(ring, pfd);
+            if (pn > 0) {
+                shm_buf[2560 + pn] = '\0';
+                // Either real MBR ("p1 type=0x7f ... p2 type=0x83 ...") or RAM-disk ("none\n").
+                mbr_ok = (shm_buf[2560] == 'p' && shm_buf[2561] == '1') ||
+                         (shm_buf[2560] == 'n' && shm_buf[2561] == 'o');
+            }
+        }
+    }
+
     sh_print(ring, cons_fd, shm_id, shm_buf,
-             (host_ok && mkdir_ok && wr_ok && unlink_ok && rename_ok && exec_rc == 0)
-                 ? "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0)\n"
+             (host_ok && mkdir_ok && wr_ok && unlink_ok && rename_ok && exec_rc == 0 && mbr_ok)
+                 ? "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK)\n"
                  : "[sh] ext2_rw FAIL\n");
 }
 
@@ -2453,6 +2475,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/pci");
     } else if (cmd_eq(cmd, "lsdrv")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/drivers");
+    } else if (cmd_eq(cmd, "lsblk")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/blk0.parts");
     } else if (cmd_eq(cmd, "pcitest")) {
         run_pcitest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
