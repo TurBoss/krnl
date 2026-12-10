@@ -1577,25 +1577,23 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (elf_buf) usr::free(elf_buf);
     }
 
-    // 6. Verify MBR partition table export (/dev/blk0.parts).
-    bool mbr_ok = false;
+    // 6. Verify MBR partition device /dev/blk0p2 (when real VirtIO disk is present).
+    bool mbr_ok = true;
     {
-        const int32_t pfd = usr::p9_open(ring, "/dev/blk0.parts", abi::kOpenRead);
-        if (pfd >= 0) {
-            shm_buf[2560] = '\0';
-            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pfd), 0, 191, 0, 247);
+        const int32_t p2 = usr::p9_open(ring, "/dev/blk0p2", abi::kOpenRead);
+        if (p2 >= 0) {
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(p2), 0, 512, 0, 247);
             rd.flags = abi::kSqeFlagShm;
             rd.aux[0] = shm_id;
             rd.offset = 2560;
+            rd.aux[1] = 2; // ext2 superblock sector 2 (offset 1024 inside partition)
             int32_t pn = abi::kErrAgain;
             while (pn == abi::kErrAgain) pn = usr::ring_call(ring, rd);
-            usr::close(ring, pfd);
-            if (pn > 0) {
-                shm_buf[2560 + pn] = '\0';
-                // Either real MBR ("p1 type=0x7f ... p2 type=0x83 ...") or RAM-disk ("none\n").
-                mbr_ok = (shm_buf[2560] == 'p' && shm_buf[2561] == '1') ||
-                         (shm_buf[2560] == 'n' && shm_buf[2561] == 'o');
-            }
+            usr::close(ring, p2);
+            // Verify ext2 magic 0xEF53 at offset 56 of superblock.
+            mbr_ok = (pn >= 0 &&
+                      static_cast<uint8_t>(shm_buf[2560 + 56]) == 0x53u &&
+                      static_cast<uint8_t>(shm_buf[2560 + 57]) == 0xEFu);
         }
     }
 
@@ -2475,8 +2473,6 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/pci");
     } else if (cmd_eq(cmd, "lsdrv")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/drivers");
-    } else if (cmd_eq(cmd, "lsblk")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/blk0.parts");
     } else if (cmd_eq(cmd, "pcitest")) {
         run_pcitest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
