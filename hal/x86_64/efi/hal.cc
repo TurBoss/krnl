@@ -608,6 +608,8 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .pci_read32 = pci_read32,
+        .pci_write32 = pci_write32,
         .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,

@@ -1477,6 +1477,33 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                  : "[sh] ext2_rw FAIL\n");
 }
 
+[[gnu::noinline]] void run_pcitest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
+    uint32_t devs = 0;
+    bool ok = false;
+    if (fd >= 0) {
+        char buf[512]{};
+        const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
+        usr::close(ring, fd);
+        if (n > 0) {
+            ok = true;
+            buf[n] = '\0';
+            if (!(buf[0] == 'n' && buf[1] == 'o' && buf[2] == 'n' && buf[3] == 'e')) {
+                for (int32_t i = 0; i < n; ++i) {
+                    if (buf[i] == '\n') ++devs;
+                }
+            }
+        }
+    }
+    char out[64];
+    size_t pos = 0;
+    pos = usr::append_str(out, pos, ok ? "[sh] pci_bus OK (devs=" : "[sh] pci_bus FAIL (devs=");
+    pos = usr::append_uint(out, pos, devs);
+    pos = usr::append_str(out, pos, ")\n");
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -2208,6 +2235,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_libctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "ext2test")) {
         run_ext2test(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "lspci")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/pci");
+    } else if (cmd_eq(cmd, "pcitest")) {
+        run_pcitest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
         char resp[64]{};
         fs_ctl_cmd(ring, shm_id, shm_buf, "sync", resp, sizeof(resp));
@@ -3270,6 +3301,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "libctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ext2test");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pcitest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

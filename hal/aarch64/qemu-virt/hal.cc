@@ -233,6 +233,8 @@ constexpr uint64_t kUxn       = 1ULL << 54;
 
 void init_aarch64_mmu() {
     g_kern_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
+    // Map [0x4000000000, 0x4040000000) (1 GiB Device) for QEMU virt high PCIe ECAM at 0x4010000000.
+    g_kern_l1[256] = 0x4000000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
     g_kern_l1[1] = reinterpret_cast<uint64_t>(&g_kern_l2[0]) | kDescValid | kDescTable;
     for (size_t i = 0; i < 64; ++i) { // 128 MiB RAM identity-mapped EL1-only
         g_kern_l2[i] = (0x40000000ULL + i * 0x200000ULL) |
@@ -403,6 +405,26 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 }
 
 // PSCI CPU_ON (0xC4000003) via HVC.
+constexpr uintptr_t kPciEcamBase = 0x4010000000ULL;
+
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    if (bus >= 16 || slot >= 32 || func >= 8) return 0xFFFFFFFFu;
+    const uintptr_t addr = kPciEcamBase | (static_cast<uintptr_t>(bus) << 20) |
+                           (static_cast<uintptr_t>(slot) << 15) |
+                           (static_cast<uintptr_t>(func) << 12) |
+                           (static_cast<uintptr_t>(offset) & 0xFCu);
+    return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(addr));
+}
+
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
+    if (bus >= 16 || slot >= 32 || func >= 8) return;
+    const uintptr_t addr = kPciEcamBase | (static_cast<uintptr_t>(bus) << 20) |
+                           (static_cast<uintptr_t>(slot) << 15) |
+                           (static_cast<uintptr_t>(func) << 12) |
+                           (static_cast<uintptr_t>(offset) & 0xFCu);
+    *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val);
+}
+
 bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     register uint64_t x0 asm("x0") = 0xC4000003ULL;
     register uint64_t x1 asm("x1") = static_cast<uint64_t>(target_cpu);
@@ -535,6 +557,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .pci_read32 = pci_read32,
+        .pci_write32 = pci_write32,
         .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,

@@ -404,6 +404,27 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
                             trap_sp, g_current_task[cpu]->a0);
 }
 
+// QEMU riscv64 virt PCIe ECAM base (identity-mapped in g_kern_l2[0] [0, 1 GiB)).
+constexpr uintptr_t kPciEcamBase = 0x30000000ULL;
+
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    if (bus >= 16 || slot >= 32 || func >= 8) return 0xFFFFFFFFu;
+    const uintptr_t addr = kPciEcamBase | (static_cast<uintptr_t>(bus) << 20) |
+                           (static_cast<uintptr_t>(slot) << 15) |
+                           (static_cast<uintptr_t>(func) << 12) |
+                           (static_cast<uintptr_t>(offset) & 0xFCu);
+    return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(addr));
+}
+
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
+    if (bus >= 16 || slot >= 32 || func >= 8) return;
+    const uintptr_t addr = kPciEcamBase | (static_cast<uintptr_t>(bus) << 20) |
+                           (static_cast<uintptr_t>(slot) << 15) |
+                           (static_cast<uintptr_t>(func) << 12) |
+                           (static_cast<uintptr_t>(offset) & 0xFCu);
+    *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val);
+}
+
 bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId cpu_id)) {
     register uintptr_t a0 asm("a0") = static_cast<uintptr_t>(target_cpu);
     register uintptr_t a1 asm("a1") = reinterpret_cast<uintptr_t>(&hal_secondary_start);
@@ -554,6 +575,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .pci_read32 = pci_read32,
+        .pci_write32 = pci_write32,
         .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,

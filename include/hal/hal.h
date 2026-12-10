@@ -117,6 +117,10 @@ struct HalOps {
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();
 
+    // PCI configuration space access (optional; returns 0xFFFFFFFF if absent).
+    uint32_t (*pci_read32)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset);
+    void (*pci_write32)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val);
+
     // Multi-kernel SMP & power.
     CpuId (*cpu_id)();
     bool (*cpu_start)(CpuId target_cpu, void (*entry)(CpuId cpu_id));

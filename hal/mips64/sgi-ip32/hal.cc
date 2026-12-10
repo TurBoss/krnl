@@ -313,6 +313,9 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 }
 
 hal::CpuId current_cpu_id() { return 0; }
+uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint8_t) { return 0xFFFFFFFFu; }
+void pci_write32(uint8_t, uint8_t, uint8_t, uint8_t, uint32_t) {}
+
 bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
 void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) {} }
@@ -474,6 +477,8 @@ extern "C" [[noreturn]] void hal_main() {
         .task_grant_io      = task_grant_io,
         .task_set_current   = task_set_current,
         .task_run_current   = task_run_current,
+        .pci_read32         = pci_read32,
+        .pci_write32        = pci_write32,
         .cpu_id             = current_cpu_id,
         .cpu_start          = cpu_start,
         .ipi_send           = ipi_send,

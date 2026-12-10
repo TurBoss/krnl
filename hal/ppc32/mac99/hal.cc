@@ -1,4 +1,5 @@
 #include "hal/hal.h"
+#include "abi/endian.h"
 #include "../../common/boot_mods.h"
 
 extern "C" {
@@ -115,13 +116,17 @@ void init_ppc_mmu() {
     // DBAT1: [0x80000000, 0x90000000) 256 MiB KeyLargo MMIO, Supervisor-only, CI+G, RW.
     const uint32_t bat1u = 0x80001FFEu;
     const uint32_t bat1l = 0x8000002Au; // WIMG=0101 (I|G), PP=2
+    // DBAT2: [0xF0000000, 0x100000000) 256 MiB UniNorth PCI config space, Supervisor-only, CI+G, RW.
+    const uint32_t bat2u = 0xF0001FFEu;
+    const uint32_t bat2l = 0xF000002Au;
 
     asm volatile(
         "mtibatl 0, %0; mtibatu 0, %1\n"
         "mtdbatl 0, %0; mtdbatu 0, %1\n"
         "mtdbatl 1, %2; mtdbatu 1, %3\n"
+        "mtdbatl 2, %4; mtdbatu 2, %5\n"
         "isync\n"
-        : : "r"(bat0l), "r"(bat0u), "r"(bat1l), "r"(bat1u));
+        : : "r"(bat0l), "r"(bat0u), "r"(bat1l), "r"(bat1u), "r"(bat2l), "r"(bat2u));
 
     // Program SDR1 to our 64 KiB Hashed Page Table (HTABMASK = 0).
     const uint32_t sdr1 = reinterpret_cast<uint32_t>(&g_htab[0]) & 0xFFFF0000u;
@@ -327,6 +332,33 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     hal_enter_user_mode_asm(g_current_task->srr0, g_current_task->r[1], g_current_task->r[3]);
 }
 
+// PowerMac mac99 UniNorth PCI host bridge config space (little-endian registers on BE PowerPC).
+constexpr uintptr_t kUniNorthCfgAddr = 0xF2800000u;
+constexpr uintptr_t kUniNorthCfgData = 0xF2C00000u;
+
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    if (bus != 0 || slot >= 32 || func >= 8) return 0xFFFFFFFFu;
+    const uint32_t cfg = (slot < 11)
+        ? ((1u << 31) | (static_cast<uint32_t>(slot) << 11) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu))
+        : ((1u << slot) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu));
+    *reinterpret_cast<volatile uint32_t*>(kUniNorthCfgAddr) = abi::cpu_to_le32(cfg);
+    asm volatile("eieio; sync" ::: "memory");
+    const uint32_t raw = *reinterpret_cast<const volatile uint32_t*>(kUniNorthCfgData);
+    asm volatile("eieio" ::: "memory");
+    return abi::le32_to_cpu(raw);
+}
+
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
+    if (bus != 0 || slot >= 32 || func >= 8) return;
+    const uint32_t cfg = (slot < 11)
+        ? ((1u << 31) | (static_cast<uint32_t>(slot) << 11) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu))
+        : ((1u << slot) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu));
+    *reinterpret_cast<volatile uint32_t*>(kUniNorthCfgAddr) = abi::cpu_to_le32(cfg);
+    asm volatile("eieio; sync" ::: "memory");
+    *reinterpret_cast<volatile uint32_t*>(kUniNorthCfgData) = abi::cpu_to_le32(val);
+    asm volatile("eieio; sync" ::: "memory");
+}
+
 hal::CpuId current_cpu_id() { return 0; }
 bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
 void ipi_send(hal::CpuId) {}
@@ -435,6 +467,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .pci_read32 = pci_read32,
+        .pci_write32 = pci_write32,
         .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,

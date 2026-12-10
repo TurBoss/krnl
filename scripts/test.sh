@@ -96,6 +96,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] net2_rng OK \(backlog=2 dhcp=OK urandom=OK\)' \
         '\[sh\] posix_libc OK \(fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0\)' \
         '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK\)' \
+        '\[sh\] pci_bus OK \(devs=[0-9]+\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
@@ -239,6 +240,14 @@ for arch in "${TARGETS[@]}"; do
             exit 1
         fi
     fi
+    # Verify real PCI bus enumeration found >= 1 hardware device on PCI-capable platforms.
+    if [[ "${arch}" != "mips64" ]]; then
+        if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]*\)' <<<"${out}"; then
+            echo "FAIL (${arch}): expected >= 1 enumerated PCI device on /dev/pci"
+            exit 1
+        fi
+    fi
+
     # Verify the modified ext2 partition passes Linux e2fsck with zero errors on VirtIO-blk targets!
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
         dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 count=4096 status=none

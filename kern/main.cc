@@ -238,7 +238,59 @@ enum class FdKind : uint8_t {
     kDevRtc      = 20,// Virtual /dev/rtc (platform wall-clock RTC)
     kSocket      = 21,// Bidirectional local stream socket (service_idx=in_pipe, server_fid=out_pipe)
     kDevUrandom  = 22,// Virtual /dev/urandom (kernel xoshiro256** CSPRNG)
+    kDevPci      = 23,// Virtual /dev/pci (platform-independent PCI bus enumeration)
 };
+
+struct PciDevice {
+    uint8_t  bus;
+    uint8_t  slot;
+    uint8_t  func;
+    uint8_t  irq;
+    uint16_t vendor;
+    uint16_t device;
+    uint8_t  cls;
+    uint8_t  sub;
+    uint8_t  prog_if;
+    uint8_t  pad;
+    uint32_t bar0;
+};
+
+constexpr size_t kMaxPciDevices = 24;
+PciDevice g_pci_devs[kMaxPciDevices];
+size_t g_pci_dev_count = 0;
+
+void enumerate_pci_bus() {
+    g_pci_dev_count = 0;
+    if (!g_hal || !g_hal->pci_read32) return;
+    for (uint8_t slot = 0; slot < 32 && g_pci_dev_count < kMaxPciDevices; ++slot) {
+        const uint32_t id0 = g_hal->pci_read32(0, slot, 0, 0x00);
+        const uint16_t v0 = static_cast<uint16_t>(id0 & 0xFFFFu);
+        if (v0 == 0xFFFFu || v0 == 0x0000u) continue;
+        const uint8_t hdr = static_cast<uint8_t>((g_hal->pci_read32(0, slot, 0, 0x0C) >> 16) & 0xFFu);
+        const uint8_t max_func = ((hdr & 0x80u) != 0) ? 8u : 1u;
+        for (uint8_t func = 0; func < max_func && g_pci_dev_count < kMaxPciDevices; ++func) {
+            const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(0, slot, func, 0x00);
+            const uint16_t vend = static_cast<uint16_t>(id & 0xFFFFu);
+            if (vend == 0xFFFFu || vend == 0x0000u) continue;
+            const uint32_t cls_reg = g_hal->pci_read32(0, slot, func, 0x08);
+            const uint32_t bar0 = g_hal->pci_read32(0, slot, func, 0x10);
+            const uint32_t irq_reg = g_hal->pci_read32(0, slot, func, 0x3C);
+            g_pci_devs[g_pci_dev_count++] = PciDevice{
+                .bus     = 0,
+                .slot    = slot,
+                .func    = func,
+                .irq     = static_cast<uint8_t>(irq_reg & 0xFFu),
+                .vendor  = vend,
+                .device  = static_cast<uint16_t>((id >> 16) & 0xFFFFu),
+                .cls     = static_cast<uint8_t>((cls_reg >> 24) & 0xFFu),
+                .sub     = static_cast<uint8_t>((cls_reg >> 16) & 0xFFu),
+                .prog_if = static_cast<uint8_t>((cls_reg >> 8) & 0xFFu),
+                .pad     = 0,
+                .bar0    = bar0,
+            };
+        }
+    }
+}
 
 struct FdEntry {
     FdKind kind;
@@ -1071,6 +1123,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/dev/urandom")) {
         return alloc_fd(t, FdKind::kDevUrandom, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/pci")) {
+        return alloc_fd(t, FdKind::kDevPci, 0, sqe.op_flags);
+    }
     // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
     size_t dir_len = resolved_len;
     if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
@@ -1690,6 +1745,54 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return static_cast<int32_t>(copy_len);
         }
         if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), tmp, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
+    if (fd.kind == FdKind::kDevPci) {
+        char buf[512];
+        size_t pos = 0;
+        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
+        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        auto puthex = [&](uint32_t v, int nibs) {
+            static constexpr char kH[] = "0123456789abcdef";
+            for (int i = nibs - 1; i >= 0; --i) {
+                putc(kH[(v >> (i * 4)) & 0xFu]);
+            }
+        };
+        auto putu = [&](uint32_t v) {
+            char tmp[12];
+            size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
+            while (n > 0) putc(tmp[--n]);
+        };
+        if (g_pci_dev_count == 0) {
+            puts("none\n");
+        } else {
+            for (size_t i = 0; i < g_pci_dev_count; ++i) {
+                const PciDevice& d = g_pci_devs[i];
+                puthex(d.bus, 2); putc(':'); puthex(d.slot, 2); putc('.'); putu(d.func);
+                putc(' '); puthex(d.vendor, 4); putc(':'); puthex(d.device, 4);
+                puts(" class="); puthex(d.cls, 2); putc(':'); puthex(d.sub, 2);
+                puts(" bar0=0x"); puthex(d.bar0, 8);
+                puts(" irq="); putu(d.irq);
+                putc('\n');
+            }
+        }
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(copy_len);
@@ -4609,6 +4712,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     kwrite("\n");
 
     g_pmm.init(boot.mem_regions, boot.mem_region_count);
+    enumerate_pci_bus();
     kwrite("[kern] pmm: regions=");
     kwrite_uint(boot.mem_region_count);
     kwrite(" usable_kib=");
