@@ -3994,16 +3994,23 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
         return false;
     }
 
-    // Allocate and map a private 4 KiB user stack at the top of this task's address space.
+    // Allocate and map a private 8 KiB (2-page) user stack at the top of this task's address space.
     const hal::PhysAddr stack_pa = g_pmm.alloc_page();
-    if (stack_pa == 0) {
+    const hal::PhysAddr stack_pa2 = g_pmm.alloc_page();
+    if (stack_pa == 0 || stack_pa2 == 0) {
+        if (stack_pa != 0) g_pmm.free_page(stack_pa);
+        if (stack_pa2 != 0) g_pmm.free_page(stack_pa2);
         g_hal->aspace_destroy(aspace);
         return false;
     }
     g_hal->phys_zero(stack_pa, boot.page_size);
+    g_hal->phys_zero(stack_pa2, boot.page_size);
     const hal::VirtAddr stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
-    if (!g_hal->aspace_map_page(aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite)) {
+    const hal::VirtAddr stack_va2 = stack_va - boot.page_size;
+    if (!g_hal->aspace_map_page(aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite) ||
+        !g_hal->aspace_map_page(aspace, stack_va2, stack_pa2, hal::kMapRead | hal::kMapWrite)) {
         g_pmm.free_page(stack_pa);
+        g_pmm.free_page(stack_pa2);
         g_hal->aspace_destroy(aspace);
         return false;
     }
@@ -4036,6 +4043,12 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     if (t.owned_page_count < kMaxTaskPages) {
         t.owned_pages[t.owned_page_count] = stack_pa;
         t.owned_vas[t.owned_page_count] = stack_va;
+        t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
+        ++t.owned_page_count;
+    }
+    if (t.owned_page_count < kMaxTaskPages) {
+        t.owned_pages[t.owned_page_count] = stack_pa2;
+        t.owned_vas[t.owned_page_count] = stack_va2;
         t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
         ++t.owned_page_count;
     }
