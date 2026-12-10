@@ -45,9 +45,10 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     line[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, line);
 
-    if (cmd_eq(cmd, "cat /etc/motd")) {
+    if (cmd_eq(cmd, "cat /etc/motd") || cmd_eq(cmd, "cat /net/mac")) {
+        const char* path = cmd_eq(cmd, "cat /etc/motd") ? "/etc/motd" : "/net/mac";
         int32_t fd = abi::kErrNoEnt;
-        while (fd < 0) fd = usr::p9_open(ring, "/etc/motd", abi::kOpenRead);
+        while (fd < 0) fd = usr::p9_open(ring, path, abi::kOpenRead);
         char* buf = shm_buf + 2560;
         buf[0] = '\0';
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 64, 0, 51);
@@ -96,6 +97,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // Execute built-in Plan 9 shell session commands.
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/mac");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 

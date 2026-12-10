@@ -7,6 +7,8 @@ extern const uint8_t g_mod_blk_srv_start[];
 extern const uint8_t g_mod_blk_srv_end[];
 extern const uint8_t g_mod_fs_srv_start[];
 extern const uint8_t g_mod_fs_srv_end[];
+extern const uint8_t g_mod_net_srv_start[];
+extern const uint8_t g_mod_net_srv_end[];
 extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 extern const uint8_t g_mod_sh_start[];
@@ -49,7 +51,7 @@ inline hal::CpuId current_cpu_id() {
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L1[64] (64 GiB)
 constexpr size_t    kUserVirtSize = 2 * 1024 * 1024;
-constexpr size_t    kMaxAspaces = 8;
+constexpr size_t    kMaxAspaces = 12;
 
 inline uint32_t mmio_read32(uintptr_t addr) {
     return *reinterpret_cast<volatile uint32_t*>(addr);
@@ -94,7 +96,7 @@ void timer_set_next(uint64_t deadline_ticks) {
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
-hal::BootModule g_boot_modules[5];
+hal::BootModule g_boot_modules[6];
 
 bool irq_enable(hal::IrqId irq) {
     if (irq >= 128) return false;
@@ -102,12 +104,12 @@ bool irq_enable(hal::IrqId irq) {
     return true;
 }
 
-hal::PhysAddr probe_virtio_blk_mmio() {
+hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
     for (uint32_t i = 0; i < 32; ++i) {
         const uintptr_t base = 0x0a000000ULL + static_cast<uintptr_t>(i) * 0x200ULL;
         const uint32_t magic = mmio_read32(base + 0x00);
         const uint32_t dev_id = mmio_read32(base + 0x08);
-        if (magic == 0x74726976u && dev_id == 2u) {
+        if (magic == 0x74726976u && dev_id == want_dev_id) {
             return static_cast<hal::PhysAddr>(base);
         }
     }
@@ -493,11 +495,16 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .size = static_cast<size_t>(g_mod_fs_srv_end - g_mod_fs_srv_start),
     };
     g_boot_modules[3] = hal::BootModule{
+        .name = "net-srv",
+        .data = g_mod_net_srv_start,
+        .size = static_cast<size_t>(g_mod_net_srv_end - g_mod_net_srv_start),
+    };
+    g_boot_modules[4] = hal::BootModule{
         .name = "hello",
         .data = g_mod_hello_start,
         .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
     };
-    g_boot_modules[4] = hal::BootModule{
+    g_boot_modules[5] = hal::BootModule{
         .name = "sh",
         .data = g_mod_sh_start,
         .size = static_cast<size_t>(g_mod_sh_end - g_mod_sh_start),
@@ -541,14 +548,15 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 5,
+        .module_count = 6,
         .cpu_count = g_cpu_count,
         .console_kind = 2, // kConsolePl011Mmio
         .console_io_port = 0,
         .console_irq = kUartIrq,
         .reserved_pad = 0,
         .console_phys = kUartBase,
-        .blk_mmio_phys = probe_virtio_blk_mmio(),
+        .blk_mmio_phys = probe_virtio_mmio(2),
+        .net_mmio_phys = probe_virtio_mmio(1),
         .arch_name = "aarch64",
         .platform_name = "qemu-virt",
     };

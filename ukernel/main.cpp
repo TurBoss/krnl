@@ -119,6 +119,7 @@ bool str_eq(const char* a, size_t a_len, const char* b) {
 constexpr uint32_t kCapConsole = 1u << 0;
 constexpr uint32_t kCapServer  = 1u << 1;
 constexpr uint32_t kCapBlk     = 1u << 2;
+constexpr uint32_t kCapNet     = 1u << 3;
 
 // Per-task Plan 9-style file descriptor table.
 enum class FdKind : uint8_t {
@@ -141,8 +142,8 @@ enum class TaskState : uint8_t {
 };
 
 constexpr size_t kMaxFds = 8;
-constexpr size_t kMaxTasks = 8;
-constexpr size_t kMaxServices = 8;
+constexpr size_t kMaxTasks = 10;
+constexpr size_t kMaxServices = 10;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kServiceQueueCap = 8;
 
@@ -486,18 +487,21 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& /*sqe*/) {
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
-    if (sqe.op_flags == 1) {
-        if ((t->caps & kCapBlk) == 0) {
+    if (sqe.op_flags == 1 || sqe.op_flags == 2) {
+        const bool is_net = (sqe.op_flags == 2);
+        const uint32_t req_cap = is_net ? kCapNet : kCapBlk;
+        if ((t->caps & req_cap) == 0) {
             return abi::kErrPerm;
         }
         if (sqe.len < sizeof(abi::BlkDevInfo)) {
             return abi::kErrInval;
         }
+        const hal::PhysAddr dev_phys = is_net ? g_boot->net_mmio_phys : g_boot->blk_mmio_phys;
         abi::BlkDevInfo info{0, 0, 0};
-        if (g_boot->blk_mmio_phys != 0) {
-            const hal::PhysAddr page_pa = g_boot->blk_mmio_phys & ~0xFFFULL;
-            const uint64_t sub_off = g_boot->blk_mmio_phys & 0xFFFULL;
-            const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x104000;
+        if (dev_phys != 0) {
+            const hal::PhysAddr page_pa = dev_phys & ~0xFFFULL;
+            const uint64_t sub_off = dev_phys & 0xFFFULL;
+            const hal::VirtAddr mmio_va = g_boot->user_vbase + (is_net ? 0x108000 : 0x104000);
             if (!g_hal->aspace_map_page(t->aspace, mmio_va, page_pa,
                                         hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
                 return abi::kErrNoMem;
@@ -545,7 +549,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
-    if ((t->caps & kCapBlk) == 0) {
+    if ((t->caps & (kCapBlk | kCapNet)) == 0) {
         return abi::kErrPerm;
     }
     const hal::PhysAddr pa = g_pmm.alloc_page();
@@ -975,8 +979,9 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     spawn_elf_task(boot, 0, "cons-srv", kCapConsole | kCapServer, true);
     spawn_elf_task(boot, 1, "blk-srv", kCapBlk | kCapServer, true);
     spawn_elf_task(boot, 2, "fs-srv", kCapServer, true);
-    spawn_elf_task(boot, 3, "hello", 0, false);
-    spawn_elf_task(boot, 4, "sh", 0, false);
+    spawn_elf_task(boot, 3, "net-srv", kCapNet | kCapServer, true);
+    spawn_elf_task(boot, 4, "hello", 0, false);
+    spawn_elf_task(boot, 5, "sh", 0, false);
 
     g_current_idx = 0;
     ops.task_set_current(&g_tasks[0].ctx, g_tasks[0].aspace);

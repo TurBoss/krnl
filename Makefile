@@ -17,7 +17,9 @@ ifeq ($(ARCH),riscv64)
   QEMUFLAGS   := -machine virt -smp 2 -nographic -bios default -m 128M \
                  -global virtio-mmio.force-legacy=false \
                  -drive file=build/disk.img,format=raw,if=none,id=hd0 \
-                 -device virtio-blk-device,drive=hd0
+                 -device virtio-blk-device,drive=hd0 \
+                 -netdev user,id=net0 \
+                 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
 else ifeq ($(ARCH),aarch64)
   PLATFORM    ?= qemu-virt
   TRIPLE      := aarch64-unknown-none-elf
@@ -29,7 +31,9 @@ else ifeq ($(ARCH),aarch64)
   QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp 2 -nographic -m 128M \
                  -global virtio-mmio.force-legacy=false \
                  -drive file=build/disk.img,format=raw,if=none,id=hd0 \
-                 -device virtio-blk-device,drive=hd0
+                 -device virtio-blk-device,drive=hd0 \
+                 -netdev user,id=net0 \
+                 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
 else ifeq ($(ARCH),x86)
   PLATFORM    ?= pc-bios
   TRIPLE      := i686-unknown-none-elf
@@ -112,6 +116,7 @@ USER_ELFS := \
 	$(USER_DIR)/cons-srv.elf \
 	$(USER_DIR)/blk-srv.elf \
 	$(USER_DIR)/fs-srv.elf \
+	$(USER_DIR)/net-srv.elf \
 	$(USER_DIR)/hello.elf \
 	$(USER_DIR)/sh.elf
 
@@ -186,6 +191,11 @@ $(USER_DIR)/fs-srv.elf: user/fs-srv/main.cpp user/common/ring_client.hpp include
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/fs-srv/main.cpp -o $(USER_DIR)/fs-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o
+
+$(USER_DIR)/net-srv.elf: user/net-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/net-srv/main.cpp -o $(USER_DIR)/net-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/net-srv.o
 
 $(USER_DIR)/hello.elf: user/hello/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
 	@mkdir -p $(dir $@)

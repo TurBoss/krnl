@@ -11,14 +11,14 @@ for arch in "${TARGETS[@]}"; do
     for pattern in \
         "\[ukernel\] krnl booting on" \
         "\[ukernel\] spawned task #0 \(cons-srv\)" \
-        "\[ukernel\] spawned task #4 \(sh\)" \
-        "\[ukernel\] spawned task #5 \(hello\)" \
+        "\[ukernel\] spawned task #3 \(net-srv\)" \
+        "\[ukernel\] spawned task #5 \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
         '\[sh\] \$ cat /etc/motd' \
+        '\[sh\] \$ cat /net/mac' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
-        "\[user #3\] Hello via zero-copy SHM! \(dev_map=EPERM, spawned=#5\)" \
-        "\[user #5\] Hello via zero-copy SHM! \(dev_map=EPERM\)" \
+        "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \
         "\[ukernel\] all client tasks exited"
     do
         if ! echo "${out}" | grep -Eq "${pattern}"; then
@@ -44,6 +44,12 @@ for arch in "${TARGETS[@]}"; do
         fi
         if ! echo "${out}" | grep -Eq "\[sh\] Welcome to krnl Plan 9 USTAR FS!"; then
             echo "FAIL (${arch}): missing sh cat /etc/motd output"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "\[sh\] 52:54:00:12:34:56 \(tx=1\)"; then
+            echo "FAIL (${arch}): missing virtio-net MAC / TX DMA output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1

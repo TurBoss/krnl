@@ -8,6 +8,8 @@ extern const uint8_t g_mod_blk_srv_start[];
 extern const uint8_t g_mod_blk_srv_end[];
 extern const uint8_t g_mod_fs_srv_start[];
 extern const uint8_t g_mod_fs_srv_end[];
+extern const uint8_t g_mod_net_srv_start[];
+extern const uint8_t g_mod_net_srv_end[];
 extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 extern const uint8_t g_mod_sh_start[];
@@ -36,7 +38,7 @@ constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uintptr_t kUserVirtBase = 0x10000000; // PD[64] (256 MiB)
 constexpr size_t    kUserVirtSize = 4 * 1024 * 1024; // 4 MiB per-process window (1024 x 4 KiB)
-constexpr size_t    kMaxAspaces = 8;
+constexpr size_t    kMaxAspaces = 12;
 
 inline void outb(uint16_t port, uint8_t val) {
     asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -139,7 +141,7 @@ uint32_t g_aspace_count = 0;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
-hal::BootModule g_boot_modules[5];
+hal::BootModule g_boot_modules[6];
 
 bool irq_enable(hal::IrqId irq) {
     if (irq >= 8) return false;
@@ -458,11 +460,16 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .size = static_cast<size_t>(g_mod_fs_srv_end - g_mod_fs_srv_start),
     };
     g_boot_modules[3] = hal::BootModule{
+        .name = "net-srv",
+        .data = g_mod_net_srv_start,
+        .size = static_cast<size_t>(g_mod_net_srv_end - g_mod_net_srv_start),
+    };
+    g_boot_modules[4] = hal::BootModule{
         .name = "hello",
         .data = g_mod_hello_start,
         .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
     };
-    g_boot_modules[4] = hal::BootModule{
+    g_boot_modules[5] = hal::BootModule{
         .name = "sh",
         .data = g_mod_sh_start,
         .size = static_cast<size_t>(g_mod_sh_end - g_mod_sh_start),
@@ -506,7 +513,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 5,
+        .module_count = 6,
         .cpu_count = 1,
         .console_kind = 3, // kConsoleCom1Io
         .console_io_port = kCom1,
@@ -514,6 +521,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .reserved_pad = 0,
         .console_phys = 0,
         .blk_mmio_phys = 0,
+        .net_mmio_phys = 0,
         .arch_name = "i386",
         .platform_name = "pc-bios",
     };
