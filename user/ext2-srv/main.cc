@@ -1,27 +1,12 @@
 #include "../common/ring_client.h"
+#include "abi/endian.h"
 
 namespace {
 
-// Little-endian helpers (ext2 on-disk format is always little-endian; safe on big-endian ppc32/mips64).
-inline uint16_t rd_le16(const uint8_t* p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-inline uint32_t rd_le32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
-inline void wr_le16(uint8_t* p, uint16_t v) {
-    p[0] = static_cast<uint8_t>(v & 0xFFu);
-    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-}
-inline void wr_le32(uint8_t* p, uint32_t v) {
-    p[0] = static_cast<uint8_t>(v & 0xFFu);
-    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
-}
+using abi::rd_le16;
+using abi::rd_le32;
+using abi::wr_le16;
+using abi::wr_le32;
 
 uintptr_t ext2_shm_va() {
 #if __SIZEOF_POINTER__ == 8

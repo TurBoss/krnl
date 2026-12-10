@@ -1,4 +1,5 @@
 #include "../common/ring_client.h"
+#include "abi/endian.h"
 
 extern "C" void* memset(void* dst, int c, size_t n) {
     auto* p = static_cast<volatile uint8_t*>(dst);
@@ -783,24 +784,9 @@ uint16_t tcp_checksum(const uint8_t src_ip[4], const uint8_t dst_ip[4],
     return static_cast<uint16_t>(~sum);
 }
 
-void write_be16(uint8_t* p, uint16_t v) {
-    p[0] = static_cast<uint8_t>((v >> 8) & 0xFF);
-    p[1] = static_cast<uint8_t>(v & 0xFF);
-}
-
-void write_be32(uint8_t* p, uint32_t v) {
-    p[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
-    p[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
-    p[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
-    p[3] = static_cast<uint8_t>(v & 0xFF);
-}
-
-uint32_t read_be32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8)  |
-            static_cast<uint32_t>(p[3]);
-}
+inline void write_be16(uint8_t* p, uint16_t v) { abi::wr_be16(p, v); }
+inline void write_be32(uint8_t* p, uint32_t v) { abi::wr_be32(p, v); }
+inline uint32_t read_be32(const uint8_t* p) { return abi::rd_be32(p); }
 
 size_t build_tcp_seg(uint8_t* out, const uint8_t src_ip[4], const uint8_t dst_ip[4],
                      uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack,

@@ -1,4 +1,5 @@
 #include "hal/hal.h"
+#include "abi/endian.h"
 #include "../../common/boot_mods.h"
 
 extern "C" {
@@ -98,16 +99,8 @@ inline hal::CpuId current_cpu_id() {
     return static_cast<hal::CpuId>(tp_val);
 }
 
-uint32_t bswap32(uint32_t v) {
-    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
-           ((v & 0x00FF0000u) >> 8) | ((v & 0xFF000000u) >> 24);
-}
-
-uint64_t read_be64(const uint8_t* p) {
-    uint64_t hi = bswap32(*reinterpret_cast<const uint32_t*>(p));
-    uint64_t lo = bswap32(*reinterpret_cast<const uint32_t*>(p + 4));
-    return (hi << 32) | lo;
-}
+using abi::bswap32;
+inline uint64_t read_be64(const uint8_t* p) { return abi::rd_be64(p); }
 
 bool cstr_starts_with(const char* s, const char* prefix) {
     while (*prefix) {
