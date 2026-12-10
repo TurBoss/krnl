@@ -156,6 +156,34 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             line[pos] = '\0';
             sh_print(ring, cons_fd, shm_id, shm_buf, line);
         }
+    } else if (cmd_eq(cmd, "echo persistent-disk-ok > /fs/persist")) {
+        write_path(ring, shm_id, shm_buf, "/fs/persist", "persistent-disk-ok");
+    } else if (cmd_eq(cmd, "cat /fs/persist")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/persist");
+    } else if (cmd_eq(cmd, "pipetest")) {
+        int32_t pfds[2] = {-1, -1};
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPipe, 0,
+                                               reinterpret_cast<uintptr_t>(pfds),
+                                               sizeof(pfds), 0, 75)) == 0) {
+            static constexpr char kPipeMsg[] = "hello-via-kpipe!";
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pfds[1]),
+                                               reinterpret_cast<uintptr_t>(kPipeMsg),
+                                               sizeof(kPipeMsg) - 1, 0, 76));
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfds[1]), 0, 0, 0, 77));
+            char pbuf[64];
+            const int32_t n = usr::p9_read(ring, pfds[0], pbuf, sizeof(pbuf) - 1);
+            const int32_t eof = usr::p9_read(ring, pfds[0], pbuf, sizeof(pbuf) - 1);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfds[0]), 0, 0, 0, 78));
+            if (n > 0 && eof == 0) {
+                pbuf[n] = '\0';
+                pos = 0;
+                pos = usr::append_str(line, pos, "[sh] pipe_rx=");
+                pos = usr::append_str(line, pos, pbuf);
+                pos = usr::append_str(line, pos, "\n");
+                line[pos] = '\0';
+                sh_print(ring, cons_fd, shm_id, shm_buf, line);
+            }
+        }
     } else if (cmd_eq(cmd, "ticks")) {
         uint64_t t = 0;
         usr::p9_read(ring, ticks_fd, &t, sizeof(t));
@@ -195,6 +223,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "bind /my/note /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "heaptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "faulttest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pipetest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo persistent-disk-ok > /fs/persist");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 

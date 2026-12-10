@@ -92,6 +92,16 @@ bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_
     return usr::ring_call(ring, rd) >= 0;
 }
 
+bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector) {
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd),
+                                0, 512, 0, 301);
+    wr.flags = abi::kSqeFlagShm;
+    wr.aux[0] = shm_id;
+    wr.offset = 0;
+    wr.aux[1] = sector;
+    return usr::ring_call(ring, wr) >= 0;
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -100,7 +110,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     int32_t blk_fd = abi::kErrNoEnt;
     while (blk_fd < 0) {
-        blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead);
+        blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite);
     }
 
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 10));
@@ -179,18 +189,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ls_buf[ls_len] = '\0';
     }
 
-    static constexpr char kMotdPath[] = "/etc/motd";
-    static constexpr char kVerPath[]  = "/etc/version";
-    static constexpr char kLsPath[]   = "/fs/ls";
-    const int32_t ep_motd = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(kMotdPath),
-                                                               sizeof(kMotdPath) - 1, 0, 102));
-    const int32_t ep_ver  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(kVerPath),
-                                                               sizeof(kVerPath) - 1, 0, 103));
-    const int32_t ep_ls   = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(kLsPath),
-                                                               sizeof(kLsPath) - 1, 0, 104));
+    static constexpr char kMotdPath[]    = "/etc/motd";
+    static constexpr char kVerPath[]     = "/etc/version";
+    static constexpr char kLsPath[]      = "/fs/ls";
+    static constexpr char kPersistPath[] = "/fs/persist";
+    const int32_t ep_motd    = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                  reinterpret_cast<uintptr_t>(kMotdPath),
+                                                                  sizeof(kMotdPath) - 1, 0, 102));
+    const int32_t ep_ver     = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                  reinterpret_cast<uintptr_t>(kVerPath),
+                                                                  sizeof(kVerPath) - 1, 0, 103));
+    const int32_t ep_ls      = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                  reinterpret_cast<uintptr_t>(kLsPath),
+                                                                  sizeof(kLsPath) - 1, 0, 104));
+    const int32_t ep_persist = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                  reinterpret_cast<uintptr_t>(kPersistPath),
+                                                                  sizeof(kPersistPath) - 1, 0, 107));
+
+    constexpr uint32_t kPersistSector = 64; // Offset 32 KiB on disk.img
+    char persist_cache[128];
+    size_t persist_len = 0;
+    for (size_t i = 0; i < sizeof(persist_cache); ++i) persist_cache[i] = 0;
 
     abi::IpcMsg msg;
     for (;;) {
@@ -199,6 +218,47 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                              reinterpret_cast<uintptr_t>(&msg),
                                                              sizeof(msg), 0, 105));
         if (r > 0) {
+            if (static_cast<int32_t>(msg.reserved) == ep_persist) {
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                    const char* wsrc = msg.data;
+                    size_t wlen = msg.len;
+                    if (msg.shm_id != 0) {
+                        const char* cbuf = map_client_shm(ring, msg.shm_id);
+                        if (cbuf) wsrc = cbuf + msg.shm_offset;
+                    }
+                    if (wlen >= sizeof(persist_cache)) wlen = sizeof(persist_cache) - 1;
+                    for (size_t i = 0; i < wlen; ++i) persist_cache[i] = wsrc[i];
+                    persist_cache[wlen] = '\0';
+                    persist_len = wlen;
+
+                    // Format 512-byte KPFS sector record and write via blk-srv DMA.
+                    for (size_t i = 0; i < 512; ++i) shm_buf[i] = 0;
+                    shm_buf[0] = 'K'; shm_buf[1] = 'P'; shm_buf[2] = 'F'; shm_buf[3] = 'S';
+                    shm_buf[4] = static_cast<char>(wlen & 0xFFu);
+                    for (size_t i = 0; i < wlen; ++i) shm_buf[8 + i] = wsrc[i];
+                    write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kPersistSector);
+                } else if (msg.shm_id != 0) {
+                    // Read back directly from disk sector 64 via blk-srv DMA (or fallback cache if no disk).
+                    const char* rsrc = persist_cache;
+                    size_t rlen = persist_len;
+                    if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kPersistSector) &&
+                        shm_buf[0] == 'K' && shm_buf[1] == 'P' && shm_buf[2] == 'F' && shm_buf[3] == 'S') {
+                        rlen = static_cast<uint8_t>(shm_buf[4]);
+                        if (rlen > 127) rlen = 127;
+                        rsrc = shm_buf + 8;
+                    }
+                    char* dst = map_client_shm(ring, msg.shm_id);
+                    if (dst) {
+                        const size_t n = rlen < msg.len ? rlen : msg.len;
+                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = rsrc[i];
+                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                    }
+                }
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
+                                                   0, 0, abi::kErrOk, 106));
+                continue;
+            }
+
             const char* src = motd;
             size_t src_len = motd_len;
             if (static_cast<int32_t>(msg.reserved) == ep_ver) {

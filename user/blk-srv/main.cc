@@ -249,6 +249,55 @@ struct VirtioBlkDev {
         }
         return true;
     }
+
+    bool write_sector(uint64_t sector, const char* in_buf, size_t len) {
+        if (!ready) return false;
+        auto* desc = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
+        auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 2);
+        auto* avail_ring = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 4);
+        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + used_off + 2);
+
+        auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(dma_va + buf_off);
+        auto* data = reinterpret_cast<volatile char*>(dma_va + buf_off + 0x100);
+        auto* stat = reinterpret_cast<volatile uint8_t*>(dma_va + buf_off + 0x300);
+
+        hdr->type     = 1; // VIRTIO_BLK_T_OUT
+        hdr->reserved = 0;
+        hdr->sector   = sector;
+        *stat         = 0xFF;
+
+        const size_t copy_len = len > 512 ? 512 : len;
+        for (size_t i = 0; i < copy_len; ++i) data[i] = in_buf[i];
+        for (size_t i = copy_len; i < 512; ++i) data[i] = 0;
+
+        desc[0].addr  = dma_pa + buf_off;
+        desc[0].len   = sizeof(VirtioBlkReqHdr);
+        desc[0].flags = kVringDescFNext;
+        desc[0].next  = 1;
+
+        desc[1].addr  = dma_pa + buf_off + 0x100;
+        desc[1].len   = 512;
+        desc[1].flags = kVringDescFNext; // Device-readable!
+        desc[1].next  = 2;
+
+        desc[2].addr  = dma_pa + buf_off + 0x300;
+        desc[2].len   = 1;
+        desc[2].flags = kVringDescFWrite;
+        desc[2].next  = 0;
+
+        avail_ring[avail_idx % qsz] = 0;
+        mb();
+        *avail_idx_ptr = ++avail_idx;
+        mb();
+        notify_queue0();
+
+        while (*used_idx_ptr == last_used_idx) {
+            mb();
+        }
+        mb();
+        last_used_idx = *used_idx_ptr;
+        return *stat == 0;
+    }
 };
 
 } // namespace
@@ -300,10 +349,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 char* dst = map_client_shm(ring, msg.shm_id);
                 if (dst) {
                     char* target = dst + msg.shm_offset;
-                    if (!dev.read_sector(msg.file_offset, target, msg.len)) {
-                        for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
+                    if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                        mb();
+                        dev.write_sector(msg.file_offset, target, msg.len);
+                    } else {
+                        if (!dev.read_sector(msg.file_offset, target, msg.len)) {
+                            for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
+                        }
+                        mb();
                     }
-                    mb();
                 }
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,

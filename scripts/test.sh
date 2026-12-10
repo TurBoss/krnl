@@ -33,6 +33,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] kmap_heap OK' \
         '\[kern\] user fault isolated! killing task #' \
         '\[sh\] fault_child reaped \(exit=[12][0-9][0-9]\)' \
+        '\[sh\] pipe_rx=hello-via-kpipe!' \
+        '\[sh\] persistent-disk-ok' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \

@@ -123,11 +123,13 @@ constexpr uint32_t kCapNet     = 1u << 3;
 
 // Per-task Plan 9-style file descriptor table.
 enum class FdKind : uint8_t {
-    kNone    = 0,
-    kService = 1, // Bound to a user-space server endpoint
-    kTicks   = 2,
-    kRemote  = 3, // Cross-core multi-kernel service on Core 1
-    kProcPs  = 4, // Virtual /proc/ps task table
+    kNone      = 0,
+    kService   = 1, // Bound to a user-space server endpoint
+    kTicks     = 2,
+    kRemote    = 3, // Cross-core multi-kernel service on Core 1
+    kProcPs    = 4, // Virtual /proc/ps task table
+    kPipeRead  = 5, // Anonymous IPC pipe read end
+    kPipeWrite = 6, // Anonymous IPC pipe write end
 };
 
 struct FdEntry {
@@ -149,6 +151,17 @@ constexpr size_t kMaxServices = 16;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 4;
 constexpr size_t kServiceQueueCap = 8;
+constexpr size_t kMaxPipes = 8;
+constexpr size_t kPipeBufCap = 256;
+
+struct Pipe {
+    bool active;
+    uint32_t read_open;
+    uint32_t write_open;
+    uint32_t head;
+    uint32_t tail;
+    uint8_t buf[kPipeBufCap];
+};
 
 struct NamespaceBind {
     bool active;
@@ -189,6 +202,7 @@ Task g_tasks[kMaxTasks];
 Task g_core1_task; // Dedicated U-mode task scheduled on Core 1's local kernel instance
 ServiceEndpoint g_services[kMaxServices];
 NamespaceBind g_binds[kMaxBinds];
+Pipe g_pipes[kMaxPipes];
 size_t g_task_count = 0;
 size_t g_current_idx = 0;
 uint32_t g_context_switches = 0;
@@ -406,6 +420,26 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     if ((fd.flags & abi::kOpenWrite) == 0) {
         return abi::kErrPerm;
     }
+    if (fd.kind == FdKind::kPipeWrite) {
+        if (fd.service_idx >= kMaxPipes || !g_pipes[fd.service_idx].active) {
+            return abi::kErrBadFd;
+        }
+        Pipe& p = g_pipes[fd.service_idx];
+        uint8_t tmp[128];
+        uint32_t n = sqe.len;
+        if (n > sizeof(tmp)) n = sizeof(tmp);
+        const uint32_t avail = kPipeBufCap - (p.tail - p.head);
+        if (n > avail) n = avail;
+        if (n == 0) return abi::kErrAgain;
+        if (!g_hal->copy_from_user(tmp, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+            return abi::kErrPerm;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            p.buf[p.tail % kPipeBufCap] = tmp[i];
+            ++p.tail;
+        }
+        return static_cast<int32_t>(n);
+    }
     if (fd.kind != FdKind::kService || fd.service_idx >= kMaxServices || !g_services[fd.service_idx].active) {
         return abi::kErrInval;
     }
@@ -419,6 +453,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     msg.req_id = g_next_req_id++;
     msg.client_id = t->id;
     msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
+    msg.file_offset = static_cast<uint32_t>(sqe.aux[1]);
 
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
@@ -456,6 +491,28 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const FdEntry& fd = t->fds[sqe.handle];
     if ((fd.flags & abi::kOpenRead) == 0) {
         return abi::kErrPerm;
+    }
+    if (fd.kind == FdKind::kPipeRead) {
+        if (fd.service_idx >= kMaxPipes || !g_pipes[fd.service_idx].active) {
+            return abi::kErrBadFd;
+        }
+        Pipe& p = g_pipes[fd.service_idx];
+        const uint32_t avail = p.tail - p.head;
+        if (avail == 0) {
+            return (p.write_open == 0) ? 0 : abi::kErrAgain;
+        }
+        uint8_t tmp[128];
+        uint32_t n = sqe.len;
+        if (n > sizeof(tmp)) n = sizeof(tmp);
+        if (n > avail) n = avail;
+        for (uint32_t i = 0; i < n; ++i) {
+            tmp[i] = p.buf[p.head % kPipeBufCap];
+            ++p.head;
+        }
+        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), tmp, n)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(n);
     }
     if (fd.kind == FdKind::kTicks) {
         if (sqe.len < sizeof(uint64_t)) {
@@ -555,9 +612,52 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
     }
+    const FdEntry& fd = t->fds[sqe.handle];
+    if (fd.kind == FdKind::kPipeRead && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+        if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
+        if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
+            g_pipes[fd.service_idx].active = false;
+        }
+    } else if (fd.kind == FdKind::kPipeWrite && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+        if (g_pipes[fd.service_idx].write_open > 0) --g_pipes[fd.service_idx].write_open;
+        if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
+            g_pipes[fd.service_idx].active = false;
+        }
+    }
     t->fds[sqe.handle].kind = FdKind::kNone;
     t->fds[sqe.handle].flags = 0;
     return abi::kErrOk;
+}
+
+int32_t handle_pipe(Task* t, const abi::Sqe& sqe) {
+    if (sqe.len < sizeof(int32_t) * 2) {
+        return abi::kErrInval;
+    }
+    for (size_t i = 0; i < kMaxPipes; ++i) {
+        if (!g_pipes[i].active) {
+            const int32_t rfd = alloc_fd(t, FdKind::kPipeRead, static_cast<uint8_t>(i), abi::kOpenRead);
+            if (rfd < 0) return rfd;
+            const int32_t wfd = alloc_fd(t, FdKind::kPipeWrite, static_cast<uint8_t>(i), abi::kOpenWrite);
+            if (wfd < 0) {
+                t->fds[rfd].kind = FdKind::kNone;
+                return wfd;
+            }
+            g_pipes[i].active = true;
+            g_pipes[i].read_open = 1;
+            g_pipes[i].write_open = 1;
+            g_pipes[i].head = 0;
+            g_pipes[i].tail = 0;
+            const int32_t pair[2] = {rfd, wfd};
+            if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pair, sizeof(pair))) {
+                t->fds[rfd].kind = FdKind::kNone;
+                t->fds[wfd].kind = FdKind::kNone;
+                g_pipes[i].active = false;
+                return abi::kErrPerm;
+            }
+            return abi::kErrOk;
+        }
+    }
+    return abi::kErrNoMem;
 }
 
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
@@ -879,6 +979,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:
             return handle_map(t, sqe);
+        case abi::OpCode::kPipe:
+            return handle_pipe(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
