@@ -594,6 +594,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .net_mmio_phys = 0,
         .blk_io_port = probe_virtio_pci_io(0x1001),
         .net_io_port = probe_virtio_pci_io(0x1000),
+        .blk_irq = 0,
+        .net_irq = 0,
         .arch_name = "i386",
         .platform_name = "pc-bios",
     };

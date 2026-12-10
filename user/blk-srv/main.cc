@@ -104,6 +104,8 @@ struct VirtioBlkDev {
     uint32_t buf_off = 0x400;
     uint16_t avail_idx = 0;
     uint16_t last_used_idx = 0;
+    uint32_t irq_id = 0;
+    uint32_t irq_wakeups = 0;
 
     bool init_mmio(uintptr_t mmio_va, uintptr_t va, uint64_t pa) {
         is_pci = false;
@@ -199,7 +201,27 @@ struct VirtioBlkDev {
         }
     }
 
-    bool read_sector(uint64_t sector, char* out_buf, size_t len) {
+    void wait_completion(abi::IoRing& ring, volatile uint16_t* used_idx_ptr) {
+        if (!is_pci && irq_id != 0) {
+            while (*used_idx_ptr == last_used_idx) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, irq_id, 0, 0, 0, 108));
+                ++irq_wakeups;
+                mb();
+            }
+            const uint32_t isr = mmio_r32(mmio + 0x060); // VirtIO-MMIO InterruptStatus
+            if (isr != 0) {
+                mmio_w32(mmio + 0x064, isr); // VirtIO-MMIO InterruptACK
+            }
+            // Drain any already-latched IRQ so PLIC/GICv2 is unmasked for the next op.
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 109));
+            return;
+        }
+        while (*used_idx_ptr == last_used_idx) {
+            mb();
+        }
+    }
+
+    bool read_sector(abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
         if (!ready) return false;
         auto* desc = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
         auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 2);
@@ -236,9 +258,7 @@ struct VirtioBlkDev {
         mb();
         notify_queue0();
 
-        while (*used_idx_ptr == last_used_idx) {
-            mb();
-        }
+        wait_completion(ring, used_idx_ptr);
         mb();
         last_used_idx = *used_idx_ptr;
         if (*stat != 0) return false;
@@ -250,7 +270,7 @@ struct VirtioBlkDev {
         return true;
     }
 
-    bool write_sector(uint64_t sector, const char* in_buf, size_t len) {
+    bool write_sector(abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) {
         if (!ready) return false;
         auto* desc = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
         auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 2);
@@ -291,9 +311,7 @@ struct VirtioBlkDev {
         mb();
         notify_queue0();
 
-        while (*used_idx_ptr == last_used_idx) {
-            mb();
-        }
+        wait_completion(ring, used_idx_ptr);
         mb();
         last_used_idx = *used_idx_ptr;
         return *stat == 0;
@@ -321,6 +339,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
             if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0) {
                 dev.init_mmio(static_cast<uintptr_t>(blk.mmio_va), dma_va_base(), dma_pa);
+                if (blk.irq != 0 &&
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, blk.irq, 0, 0, 0, 106)) == 0) {
+                    dev.irq_id = blk.irq;
+                }
             }
         }
     }
@@ -351,9 +373,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     char* target = dst + msg.shm_offset;
                     if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                         mb();
-                        dev.write_sector(msg.file_offset, target, msg.len);
+                        dev.write_sector(ring, msg.file_offset, target, msg.len);
                     } else {
-                        if (!dev.read_sector(msg.file_offset, target, msg.len)) {
+                        if (!dev.read_sector(ring, msg.file_offset, target, msg.len)) {
                             for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
                         }
                         mb();

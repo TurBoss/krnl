@@ -452,8 +452,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     if (frame->scause == kScauseSExt) {
         volatile uint32_t* claim = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x201004);
         const uint32_t irq = *claim;
-        if (irq != 0 && g_callbacks && g_callbacks->on_irq) {
-            g_callbacks->on_irq(irq);
+        if (irq != 0 && irq < 64) {
+            // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
+            volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x2080 + (irq / 32) * 4);
+            *en &= ~(1u << (irq % 32));
+            if (g_callbacks && g_callbacks->on_irq) {
+                g_callbacks->on_irq(irq);
+            }
         }
         *claim = irq;
         return;
@@ -578,6 +583,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .shutdown = shutdown,
     };
 
+    const hal::PhysAddr blk_phys = probe_virtio_mmio(2);
+    const hal::PhysAddr net_phys = probe_virtio_mmio(1);
+    const uint32_t blk_irq = blk_phys ? static_cast<uint32_t>(1 + ((blk_phys - 0x10001000ULL) / 0x1000ULL)) : 0;
+    const uint32_t net_irq = net_phys ? static_cast<uint32_t>(1 + ((net_phys - 0x10001000ULL) / 0x1000ULL)) : 0;
+
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
@@ -597,10 +607,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .console_irq = kUartIrq,
         .reserved_pad = 0,
         .console_phys = kUartBase,
-        .blk_mmio_phys = probe_virtio_mmio(2),
-        .net_mmio_phys = probe_virtio_mmio(1),
+        .blk_mmio_phys = blk_phys,
+        .net_mmio_phys = net_phys,
         .blk_io_port = 0,
         .net_io_port = 0,
+        .blk_irq = blk_irq,
+        .net_irq = net_irq,
         .arch_name = "riscv64",
         .platform_name = "qemu-virt",
     };

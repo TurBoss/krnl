@@ -435,6 +435,10 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
         } else if (irq < 1020 && g_callbacks && g_callbacks->on_irq) {
+            // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
+            if (irq < 128) {
+                mmio_write32(kGicdBase + 0x180 + (irq / 32) * 4, 1u << (irq % 32));
+            }
             g_callbacks->on_irq(irq);
         }
         mmio_write32(kGiccEoir, iar);
@@ -560,6 +564,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .shutdown = shutdown,
     };
 
+    const hal::PhysAddr blk_phys = probe_virtio_mmio(2);
+    const hal::PhysAddr net_phys = probe_virtio_mmio(1);
+    const uint32_t blk_irq = blk_phys ? static_cast<uint32_t>(48 + ((blk_phys - 0x0a000000ULL) / 0x200ULL)) : 0;
+    const uint32_t net_irq = net_phys ? static_cast<uint32_t>(48 + ((net_phys - 0x0a000000ULL) / 0x200ULL)) : 0;
+
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
@@ -579,10 +588,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .console_irq = kUartIrq,
         .reserved_pad = 0,
         .console_phys = kUartBase,
-        .blk_mmio_phys = probe_virtio_mmio(2),
-        .net_mmio_phys = probe_virtio_mmio(1),
+        .blk_mmio_phys = blk_phys,
+        .net_mmio_phys = net_phys,
         .blk_io_port = 0,
         .net_io_port = 0,
+        .blk_irq = blk_irq,
+        .net_irq = net_irq,
         .arch_name = "aarch64",
         .platform_name = "qemu-virt",
     };

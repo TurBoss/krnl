@@ -37,6 +37,7 @@ enum class OpCode : uint8_t {
     kPipe      = 19, // creates anonymous pipe, writes int32_t[2]{rfd, wfd} to addr -> 0
     kUnlink    = 20, // deletes file via prefix-mounted server (addr=path, len=path_len) -> 0 or kErrNoEnt
     kUnmap     = 21, // unmaps & frees anonymous heap pages previously mapped via kMap (addr=va, len=bytes) -> 0
+    kIrqWait   = 22, // blocks until claimed hardware IRQ (handle = irq) fires -> pending count
 };
 
 enum SqeFlags : uint8_t {
@@ -69,6 +70,8 @@ struct BlkDevInfo {
     uint32_t present;
     uint32_t io_port; // Non-zero for VirtIO-PCI legacy I/O-port transport
     uint64_t mmio_va; // Mapped VA including sub-page offset (e.g., 0x200 on aarch64)
+    uint32_t irq;     // Delegated hardware IRQ (or 0 if polled)
+    uint32_t reserved;
 };
 
 enum ErrCode : int32_t {

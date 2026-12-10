@@ -199,6 +199,7 @@ struct Task {
     int32_t blocked_svc_idx;
     uint32_t blocked_req_id;
     int32_t blocked_wait_tid;
+    int32_t blocked_irq;
     bool blocked_needs_reply;
     bool pending_ipc_done;
     int32_t pending_ipc_status;
@@ -879,7 +880,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         }
         const hal::PhysAddr dev_phys = is_net ? g_boot->net_mmio_phys : g_boot->blk_mmio_phys;
         const uint32_t dev_io = is_net ? g_boot->net_io_port : g_boot->blk_io_port;
-        abi::BlkDevInfo info{0, 0, 0};
+        const uint32_t dev_irq = is_net ? g_boot->net_irq : g_boot->blk_irq;
+        abi::BlkDevInfo info{0, 0, 0, dev_irq, 0};
         if (dev_phys != 0) {
             const hal::PhysAddr page_pa = dev_phys & ~0xFFFULL;
             const uint64_t sub_off = dev_phys & 0xFFFULL;
@@ -1139,6 +1141,24 @@ int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe) {
     return static_cast<int32_t>(count);
 }
 
+int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    const hal::IrqId irq = sqe.handle;
+    if (irq >= kMaxDelegatedIrqs || g_irq_owner[irq] != t->id + 1) {
+        return abi::kErrPerm;
+    }
+    const uint32_t count = g_irq_pending[irq];
+    if (count > 0) {
+        g_irq_pending[irq] = 0;
+        g_hal->irq_enable(irq);
+        return static_cast<int32_t>(count);
+    }
+    g_hal->irq_enable(irq);
+    t->state = TaskState::kBlocked;
+    t->blocked_irq = static_cast<int32_t>(irq);
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
@@ -1185,6 +1205,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_irq_claim(t, sqe);
         case abi::OpCode::kIrqPoll:
             return handle_irq_poll(t, sqe);
+        case abi::OpCode::kIrqWait:
+            return handle_irq_wait(t, sqe, should_resched);
         case abi::OpCode::kWait:
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:
@@ -1347,6 +1369,13 @@ void secondary_kernel_main(hal::CpuId /*cpu_id*/) {
 void on_irq(hal::IrqId irq) {
     if (irq < kMaxDelegatedIrqs && g_irq_owner[irq] != 0) {
         g_irq_pending[irq] = g_irq_pending[irq] + 1;
+        for (size_t i = 0; i < g_task_count; ++i) {
+            if (g_tasks[i].state == TaskState::kBlocked &&
+                g_tasks[i].blocked_irq == static_cast<int32_t>(irq)) {
+                g_tasks[i].state = TaskState::kRunnable;
+                g_tasks[i].blocked_irq = -1;
+            }
+        }
     }
 }
 
@@ -1420,6 +1449,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
+    t.blocked_irq = -1;
     t.blocked_needs_reply = false;
     t.pending_ipc_done = false;
     t.pending_ipc_status = 0;

@@ -508,6 +508,8 @@ extern "C" [[noreturn]] void hal_main() {
         .net_mmio_phys    = 0,
         .blk_io_port      = 0,
         .net_io_port      = 0,
+        .blk_irq          = 0,
+        .net_irq          = 0,
         .arch_name        = "mips64",
         .platform_name    = "sgi-ip32-arcs",
     };

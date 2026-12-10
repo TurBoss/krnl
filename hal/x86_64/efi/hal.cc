@@ -575,6 +575,8 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .net_mmio_phys = 0,
         .blk_io_port = probe_virtio_pci_io(0x1001),
         .net_io_port = probe_virtio_pci_io(0x1000),
+        .blk_irq = 0,
+        .net_irq = 0,
         .arch_name = "x86_64",
         .platform_name = "efi",
     };
