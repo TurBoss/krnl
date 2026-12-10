@@ -11,23 +11,23 @@ SECTIONS
         KEEP(*(.multiboot))
         *(.text.boot)
         *hal/*.o(.text .text.*)
-        *ukernel/*.o(.text .text.*)
+        *libukernel.a:*(.text .text.*)
     }
 
     .rodata : ALIGN(4096) {
         *hal/*.o(.rodata .rodata.*)
-        *ukernel/*.o(.rodata .rodata.*)
+        *libukernel.a:*(.rodata .rodata.*)
     }
 
     .data : ALIGN(4096) {
         *hal/*.o(.data .data.*)
-        *ukernel/*.o(.data .data.*)
+        *libukernel.a:*(.data .data.*)
     }
 
     .bss : ALIGN(4096) {
         _bss_start = .;
         *hal/*.o(.bss .bss.* COMMON)
-        *ukernel/*.o(.bss .bss.* COMMON)
+        *libukernel.a:*(.bss .bss.* COMMON)
         . = ALIGN(16);
         _bss_end = .;
     }

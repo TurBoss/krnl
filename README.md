@@ -51,9 +51,12 @@ To avoid per-operation trap and context-switch overhead, user processes communic
 
 - **Language:** Lightweight (embedded / freestanding) C++ — no exceptions, no RTTI, and no dynamic runtime dependencies, leveraging strong types, `constexpr`, and zero-overhead abstractions.
 - **Current Bring-Up Targets:**
-  - `riscv64` / `qemu-virt` (OpenSBI, Sv39 paging, 16550A UART, SBI TIME/SRST): `make ARCH=riscv64 run`
+  - `riscv64` / `qemu-virt` (OpenSBI, 2-core SMP via SBI HSM/IPI, Sv39 paging, 16550A UART, SBI TIME/SRST): `make ARCH=riscv64 run`
+  - `aarch64` / `qemu-virt` (EL1/EL0 39-bit paging, PL011 UART, GICv2, ARM Generic Timer, PSCI shutdown): `make ARCH=aarch64 run`
   - `x86` (32-bit `i386`) / `pc-bios` (Multiboot, GDT/TSS, 4 MiB PSE paging, 8259A PIC, 8253/8254 PIT, COM1): `make ARCH=x86 run`
   - `x86_64` / `efi` (UEFI `BOOTX64.EFI` via OVMF, `ExitBootServices`, 64-bit GDT/TSS, 4-level paging, 8259A PIC, 8253/8254 PIT, COM1): `make ARCH=x86_64 run`
+- **Automated Smoke Test:** `make test` runs all four targets in QEMU and verifies PMM, SMP IPIs, preemptive multi-tasking, capability enforcement, and user-space `cons-srv` IPC.
+- **Per-ISA Decoupled Build:** `ukernel` compiles once per ISA into `build/<arch>/libukernel.a` and links against board-specific HALs strictly through `hal::HalOps` and `hal::BootInfo`.
 - **32-Bit & Cross-Architecture Portability:** Built from day one with explicit fixed-width types (`uint32_t`, `uint64_t`, `uintptr_t`, `size_t`) and word-size-agnostic HAL/microkernel interfaces so 32-bit targets remain first-class alongside 64-bit targets.
 
 ## Prototyping Roadmap

@@ -2,6 +2,7 @@ ARCH ?= riscv64
 
 CXX     := clang++
 AS      := clang
+AR      := llvm-ar
 LD      := ld.lld
 LLDLINK := lld-link
 OBJCOPY := llvm-objcopy
@@ -12,6 +13,12 @@ ifeq ($(ARCH),riscv64)
   ARCHFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
   QEMU      := qemu-system-riscv64
   QEMUFLAGS := -machine virt -smp 2 -nographic -bios default -m 128M
+else ifeq ($(ARCH),aarch64)
+  PLATFORM  ?= qemu-virt
+  TRIPLE    := aarch64-unknown-none-elf
+  ARCHFLAGS := -mcpu=cortex-a57 -mgeneral-regs-only
+  QEMU      := qemu-system-aarch64
+  QEMUFLAGS := -machine virt -cpu cortex-a57 -nographic -m 128M
 else ifeq ($(ARCH),x86)
   PLATFORM  ?= pc-bios
   TRIPLE    := i686-unknown-none-elf
@@ -26,11 +33,14 @@ else ifeq ($(ARCH),x86_64)
   QEMU      := qemu-system-x86_64
   QEMUFLAGS := -machine pc -nographic -no-reboot -m 128M -drive if=pflash,format=raw,readonly=on,file=$(OVMF)
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, x86, x86_64)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64)
 endif
 
-BUILD_DIR := build/$(ARCH)-$(PLATFORM)
-HAL_DIR   := hal/$(ARCH)/$(PLATFORM)
+# Per-ISA platform-independent microkernel build dir vs board-specific HAL build dir.
+UKERNEL_DIR := build/$(ARCH)/ukernel
+UKERNEL_LIB := build/$(ARCH)/libukernel.a
+BUILD_DIR   := build/$(ARCH)-$(PLATFORM)
+HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 
 COMMON_FLAGS := \
 	--target=$(TRIPLE) \
@@ -57,6 +67,11 @@ CXXFLAGS := \
 
 ASFLAGS := $(COMMON_FLAGS)
 
+UKERNEL_OBJS := \
+	$(UKERNEL_DIR)/mem.o \
+	$(UKERNEL_DIR)/pmm.o \
+	$(UKERNEL_DIR)/main.o
+
 .PHONY: all run test clean
 
 ifeq ($(ARCH),x86_64)
@@ -66,13 +81,10 @@ TARGET    := $(ESP_DIR)/EFI/BOOT/BOOTX64.EFI
 USER_ELF  := $(BUILD_DIR)/user/hello.elf
 USER_BIN  := $(BUILD_DIR)/user/hello.bin
 
-EFI_OBJS := \
+HAL_OBJS := \
 	$(BUILD_DIR)/hal/trap.o \
 	$(BUILD_DIR)/hal/user_blob.o \
-	$(BUILD_DIR)/hal/hal.o \
-	$(BUILD_DIR)/ukernel/mem.o \
-	$(BUILD_DIR)/ukernel/pmm.o \
-	$(BUILD_DIR)/ukernel/main.o
+	$(BUILD_DIR)/hal/hal.o
 
 all: $(TARGET)
 
@@ -99,21 +111,9 @@ $(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cpp include/hal/hal.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ukernel/mem.o: ukernel/mem.cpp
+$(TARGET): $(HAL_OBJS) $(UKERNEL_LIB)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/ukernel/pmm.o: ukernel/pmm.cpp ukernel/pmm.hpp include/hal/hal.hpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/ukernel/main.o: ukernel/main.cpp ukernel/pmm.hpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(TARGET): $(EFI_OBJS)
-	@mkdir -p $(dir $@)
-	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(EFI_OBJS)
+	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(HAL_OBJS) $(UKERNEL_LIB)
 
 run: $(TARGET)
 	$(QEMU) $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
@@ -127,19 +127,15 @@ LDFLAGS := \
 	--gc-sections \
 	-nostdlib
 
-OBJS := \
+HAL_OBJS := \
 	$(BUILD_DIR)/hal/start.o \
 	$(BUILD_DIR)/hal/trap.o \
-	$(BUILD_DIR)/hal/hal.o \
-	$(BUILD_DIR)/ukernel/mem.o \
-	$(BUILD_DIR)/ukernel/pmm.o \
-	$(BUILD_DIR)/ukernel/main.o \
-	$(BUILD_DIR)/user/hello.o
+	$(BUILD_DIR)/hal/hal.o
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS) $(HAL_DIR)/linker.ld
-	$(LD) $(LDFLAGS) -o $@ $(OBJS)
+$(TARGET): $(HAL_OBJS) $(UKERNEL_LIB) $(BUILD_DIR)/user/hello.o $(HAL_DIR)/linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(UKERNEL_LIB) $(BUILD_DIR)/user/hello.o
 
 $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
@@ -153,18 +149,6 @@ $(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cpp include/hal/hal.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ukernel/mem.o: ukernel/mem.cpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/ukernel/pmm.o: ukernel/pmm.cpp ukernel/pmm.hpp include/hal/hal.hpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/ukernel/main.o: ukernel/main.cpp ukernel/pmm.hpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
 $(BUILD_DIR)/user/hello.o: user/hello/main.cpp include/abi/ring.hpp include/abi/syscall.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -173,6 +157,22 @@ run: $(TARGET)
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
 
 endif
+
+# Platform-independent microkernel archive (built once per ISA).
+$(UKERNEL_DIR)/mem.o: ukernel/mem.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(UKERNEL_DIR)/pmm.o: ukernel/pmm.cpp ukernel/pmm.hpp include/hal/hal.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(UKERNEL_DIR)/main.o: ukernel/main.cpp ukernel/pmm.hpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(UKERNEL_LIB): $(UKERNEL_OBJS)
+	$(AR) rcs $@ $(UKERNEL_OBJS)
 
 test:
 	@bash scripts/test.sh

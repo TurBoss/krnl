@@ -10,23 +10,23 @@ SECTIONS
     .text : ALIGN(4096) {
         *(.text.boot)
         *hal/*.o(.text .text.*)
-        *ukernel/*.o(.text .text.*)
+        *libukernel.a:*(.text .text.*)
     }
 
     .rodata : ALIGN(4096) {
         *hal/*.o(.rodata .rodata.* .srodata .srodata.*)
-        *ukernel/*.o(.rodata .rodata.* .srodata .srodata.*)
+        *libukernel.a:*(.rodata .rodata.* .srodata .srodata.*)
     }
 
     .data : ALIGN(4096) {
         *hal/*.o(.data .data.* .sdata .sdata.*)
-        *ukernel/*.o(.data .data.* .sdata .sdata.*)
+        *libukernel.a:*(.data .data.* .sdata .sdata.*)
     }
 
     .bss : ALIGN(4096) {
         _bss_start = .;
         *hal/*.o(.sbss .sbss.* .bss .bss.* COMMON)
-        *ukernel/*.o(.sbss .sbss.* .bss .bss.* COMMON)
+        *libukernel.a:*(.sbss .sbss.* .bss .bss.* COMMON)
         . = ALIGN(16);
         _bss_end = .;
     }
