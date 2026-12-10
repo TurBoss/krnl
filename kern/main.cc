@@ -233,6 +233,7 @@ enum class FdKind : uint8_t {
     kProcEnv     = 18,// Virtual /proc/env (per-task inherited environment KEY=VAL)
     kDevKlog     = 19,// Virtual /dev/klog (kernel ring buffer log)
     kDevRtc      = 20,// Virtual /dev/rtc (platform wall-clock RTC)
+    kSocket      = 21,// Bidirectional local stream socket (service_idx=in_pipe, server_fid=out_pipe)
 };
 
 struct FdEntry {
@@ -259,7 +260,7 @@ constexpr size_t kMaxServices = 28;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 8;
 constexpr size_t kServiceQueueCap = 16;
-constexpr size_t kMaxPipes = 8;
+constexpr size_t kMaxPipes = 16;
 constexpr size_t kPipeBufCap = 256;
 
 struct Pipe {
@@ -268,6 +269,7 @@ struct Pipe {
     uint32_t write_open;
     uint32_t head;
     uint32_t tail;
+    uint32_t passed_shm;
     uint8_t buf[kPipeBufCap];
 };
 
@@ -1180,11 +1182,12 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
         t->env_len = n;
         return static_cast<int32_t>(n);
     }
-    if (fd.kind == FdKind::kPipeWrite) {
-        if (fd.service_idx >= kMaxPipes || !g_pipes[fd.service_idx].active) {
+    if (fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
+        const uint32_t pidx = (fd.kind == FdKind::kSocket) ? fd.server_fid : fd.service_idx;
+        if (pidx >= kMaxPipes || !g_pipes[pidx].active) {
             return abi::kErrBadFd;
         }
-        Pipe& p = g_pipes[fd.service_idx];
+        Pipe& p = g_pipes[pidx];
         uint8_t tmp[128];
         uint32_t n = sqe.len;
         if (n > sizeof(tmp)) n = sizeof(tmp);
@@ -1198,7 +1201,10 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
             p.buf[p.tail % kPipeBufCap] = tmp[i];
             ++p.tail;
         }
-        wake_pipe_waiters(fd.service_idx, 1);
+        if (fd.kind == FdKind::kSocket && sqe.aux[0] != 0) {
+            p.passed_shm = static_cast<uint32_t>(sqe.aux[0]);
+        }
+        wake_pipe_waiters(static_cast<uint8_t>(pidx), 1);
         return static_cast<int32_t>(n);
     }
     if (fd.kind != FdKind::kService || fd.service_idx >= kMaxServices || !g_services[fd.service_idx].active) {
@@ -1271,7 +1277,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if ((fd.flags & abi::kOpenRead) == 0) {
         return abi::kErrPerm;
     }
-    if (fd.kind == FdKind::kPipeRead) {
+    if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kSocket) {
         if (fd.service_idx >= kMaxPipes || !g_pipes[fd.service_idx].active) {
             return abi::kErrBadFd;
         }
@@ -1292,6 +1298,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         for (uint32_t i = 0; i < n; ++i) {
             tmp[i] = p.buf[p.head % kPipeBufCap];
             ++p.head;
+        }
+        if (fd.kind == FdKind::kSocket && sqe.aux[0] != 0) {
+            const uint32_t pshm = p.passed_shm;
+            p.passed_shm = 0;
+            g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pshm, sizeof(pshm));
         }
         wake_pipe_waiters(fd.service_idx, 2);
         if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), tmp, n)) {
@@ -1329,6 +1340,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             } else if (k == FdKind::kTicks) { puts("ticks"); }
             else if (k == FdKind::kPipeRead) { puts("pipe-r"); }
             else if (k == FdKind::kPipeWrite) { puts("pipe-w"); }
+            else if (k == FdKind::kSocket) { puts("sock"); }
             else { puts("vfs"); }
         }
         buf[pos] = '\0';
@@ -1976,6 +1988,21 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
         if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
             g_pipes[fd.service_idx].active = false;
         }
+    } else if (fd.kind == FdKind::kSocket) {
+        if (fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+            if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
+            wake_pipe_waiters(fd.service_idx, 0);
+            if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
+                g_pipes[fd.service_idx].active = false;
+            }
+        }
+        if (fd.server_fid < kMaxPipes && g_pipes[fd.server_fid].active) {
+            if (g_pipes[fd.server_fid].write_open > 0) --g_pipes[fd.server_fid].write_open;
+            wake_pipe_waiters(static_cast<uint8_t>(fd.server_fid), 0);
+            if (g_pipes[fd.server_fid].read_open == 0 && g_pipes[fd.server_fid].write_open == 0) {
+                g_pipes[fd.server_fid].active = false;
+            }
+        }
     } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices &&
                g_services[fd.service_idx].active && g_services[fd.service_idx].is_prefix) {
         ServiceEndpoint& svc = g_services[fd.service_idx];
@@ -2027,7 +2054,33 @@ int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
             const Pipe& p = g_pipes[fd.service_idx];
             if (kPipeBufCap - (p.tail - p.head) > 0) rev |= abi::kPollOut;
             if (p.read_open == 0) rev |= abi::kPollHup;
-        } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
+        } else if (fd.kind == FdKind::kSocket) {
+            if (fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+                const Pipe& in_p = g_pipes[fd.service_idx];
+                if (in_p.tail - in_p.head > 0) rev |= abi::kPollIn;
+                if (in_p.write_open == 0) rev |= abi::kPollHup;
+            }
+            if (fd.server_fid < kMaxPipes && g_pipes[fd.server_fid].active) {
+                const Pipe& out_p = g_pipes[fd.server_fid];
+                if (kPipeBufCap - (out_p.tail - out_p.head) > 0 && out_p.read_open > 0) rev |= abi::kPollOut;
+                if (out_p.read_open == 0) rev |= abi::kPollHup;
+            }
+        } else if (fd.kind == FdKind::kSocket) {
+        if (fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+            if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
+            wake_pipe_waiters(fd.service_idx, 0);
+            if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
+                g_pipes[fd.service_idx].active = false;
+            }
+        }
+        if (fd.server_fid < kMaxPipes && g_pipes[fd.server_fid].active) {
+            if (g_pipes[fd.server_fid].write_open > 0) --g_pipes[fd.server_fid].write_open;
+            wake_pipe_waiters(static_cast<uint8_t>(fd.server_fid), 0);
+            if (g_pipes[fd.server_fid].read_open == 0 && g_pipes[fd.server_fid].write_open == 0) {
+                g_pipes[fd.server_fid].active = false;
+            }
+        }
+    } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
             rev |= abi::kPollIn;
             if (g_services[fd.service_idx].tail - g_services[fd.service_idx].head < kServiceQueueCap) {
                 rev |= abi::kPollOut;
@@ -2062,6 +2115,7 @@ int32_t handle_pipe(Task* t, const abi::Sqe& sqe) {
             g_pipes[i].write_open = 1;
             g_pipes[i].head = 0;
             g_pipes[i].tail = 0;
+            g_pipes[i].passed_shm = 0;
             const int32_t pair[2] = {rfd, wfd};
             if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pair, sizeof(pair))) {
                 t->fds[rfd].kind = FdKind::kNone;
@@ -2073,6 +2127,46 @@ int32_t handle_pipe(Task* t, const abi::Sqe& sqe) {
         }
     }
     return abi::kErrNoMem;
+}
+
+int32_t handle_socketpair(Task* t, const abi::Sqe& sqe) {
+    if (sqe.len < sizeof(int32_t) * 2) return abi::kErrInval;
+    size_t pa = kMaxPipes, pb = kMaxPipes;
+    for (size_t i = 0; i < kMaxPipes; ++i) {
+        if (!g_pipes[i].active) {
+            if (pa == kMaxPipes) pa = i;
+            else { pb = i; break; }
+        }
+    }
+    if (pb == kMaxPipes) return abi::kErrNoMem;
+    const int32_t fd0 = alloc_fd(t, FdKind::kSocket, static_cast<uint8_t>(pb),
+                                 abi::kOpenRead | abi::kOpenWrite, static_cast<uint32_t>(pa));
+    if (fd0 < 0) return fd0;
+    const int32_t fd1 = alloc_fd(t, FdKind::kSocket, static_cast<uint8_t>(pa),
+                                 abi::kOpenRead | abi::kOpenWrite, static_cast<uint32_t>(pb));
+    if (fd1 < 0) {
+        t->fds[fd0].kind = FdKind::kNone;
+        return fd1;
+    }
+    const size_t idxs[2] = {pa, pb};
+    for (size_t k = 0; k < 2; ++k) {
+        const size_t idx = idxs[k];
+        g_pipes[idx].active = true;
+        g_pipes[idx].read_open = 1;
+        g_pipes[idx].write_open = 1;
+        g_pipes[idx].head = 0;
+        g_pipes[idx].tail = 0;
+        g_pipes[idx].passed_shm = 0;
+    }
+    const int32_t pair[2] = {fd0, fd1};
+    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pair, sizeof(pair))) {
+        t->fds[fd0].kind = FdKind::kNone;
+        t->fds[fd1].kind = FdKind::kNone;
+        g_pipes[pa].active = false;
+        g_pipes[pb].active = false;
+        return abi::kErrPerm;
+    }
+    return abi::kErrOk;
 }
 
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
@@ -2319,6 +2413,21 @@ void close_task_fds(Task& t) {
             if (g_pipes[fd.service_idx].write_open > 0) --g_pipes[fd.service_idx].write_open;
             if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
                 g_pipes[fd.service_idx].active = false;
+            }
+        } else if (fd.kind == FdKind::kSocket) {
+            if (fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+                if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
+                wake_pipe_waiters(fd.service_idx, 0);
+                if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
+                    g_pipes[fd.service_idx].active = false;
+                }
+            }
+            if (fd.server_fid < kMaxPipes && g_pipes[fd.server_fid].active) {
+                if (g_pipes[fd.server_fid].write_open > 0) --g_pipes[fd.server_fid].write_open;
+                wake_pipe_waiters(static_cast<uint8_t>(fd.server_fid), 0);
+                if (g_pipes[fd.server_fid].read_open == 0 && g_pipes[fd.server_fid].write_open == 0) {
+                    g_pipes[fd.server_fid].active = false;
+                }
             }
         }
         t.fds[i].kind = FdKind::kNone;
@@ -3240,6 +3349,13 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
         } else if (child.fds[i].kind == FdKind::kPipeWrite && child.fds[i].service_idx < kMaxPipes &&
                    g_pipes[child.fds[i].service_idx].active) {
             ++g_pipes[child.fds[i].service_idx].write_open;
+        } else if (child.fds[i].kind == FdKind::kSocket) {
+            if (child.fds[i].service_idx < kMaxPipes && g_pipes[child.fds[i].service_idx].active) {
+                ++g_pipes[child.fds[i].service_idx].read_open;
+            }
+            if (child.fds[i].server_fid < kMaxPipes && g_pipes[child.fds[i].server_fid].active) {
+                ++g_pipes[child.fds[i].server_fid].write_open;
+            }
         }
     }
     child.state = TaskState::kRunnable;
@@ -3458,6 +3574,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_unmap(t, sqe);
         case abi::OpCode::kPipe:
             return handle_pipe(t, sqe);
+        case abi::OpCode::kSocketPair:
+            return handle_socketpair(t, sqe);
         case abi::OpCode::kPoll:
             return handle_poll(t, sqe);
         case abi::OpCode::kYield:

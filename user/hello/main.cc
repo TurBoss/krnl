@@ -408,6 +408,90 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Milestone 76: Bidirectional kSocketPair + kPoll + SHM handle passing across kFork (mode == 14).
+    if (mode == 14u) {
+        int32_t s[2] = {-1, -1};
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSocketPair, 0,
+                                               reinterpret_cast<uintptr_t>(s), sizeof(s), 0, 79)) != 0) {
+            usr::queue_exit(ring, 1u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 80));
+        const uintptr_t sva = client_shm_va();
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), sva, 4096, 0, 81));
+        volatile char* sbuf = reinterpret_cast<volatile char*>(sva);
+        static constexpr char kInit[] = "ZERO-COPY-SHM!";
+        for (size_t i = 0; i < sizeof(kInit); ++i) sbuf[i] = kInit[i];
+
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 82));
+        if (pid < 0) {
+            usr::queue_exit(ring, 2u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        if (pid == 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(s[0]), 0, 0, 0, 83));
+            char rx[16]{};
+            uint32_t rx_shm = 0;
+            int32_t n = abi::kErrAgain;
+            while (n == abi::kErrAgain) {
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(s[1]),
+                                            reinterpret_cast<uintptr_t>(rx), sizeof(rx) - 1, 0, 84);
+                rd.aux[0] = reinterpret_cast<uintptr_t>(&rx_shm);
+                n = usr::ring_call(ring, rd);
+            }
+            bool ok = (n == 4 && rx[0] == 'P' && rx[1] == 'I' && rx[2] == 'N' && rx[3] == 'G' && rx_shm != 0);
+            if (ok) {
+                const uintptr_t cva = sva + 4096;
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, rx_shm, cva, 4096, 0, 85)) == 0) {
+                    volatile char* cbuf = reinterpret_cast<volatile char*>(cva);
+                    ok = (cbuf[0] == 'Z' && cbuf[10] == 'S' && cbuf[12] == 'M');
+                    static constexpr char kReplyShm[] = "PONG-SHM";
+                    for (size_t i = 0; i < sizeof(kReplyShm); ++i) cbuf[i] = kReplyShm[i];
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, rx_shm, cva, 4096, 0, 86));
+                } else {
+                    ok = false;
+                }
+            }
+            static constexpr char kPong[] = "PONG";
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(s[1]),
+                                               reinterpret_cast<uintptr_t>(kPong), 4, 0, 87));
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(s[1]), 0, 0, 0, 88));
+            usr::queue_exit(ring, ok ? 0u : 3u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(s[1]), 0, 0, 0, 83));
+        static constexpr char kPing[] = "PING";
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(s[0]),
+                                    reinterpret_cast<uintptr_t>(kPing), 4, 0, 84);
+        wr.aux[0] = static_cast<uint64_t>(sid);
+        usr::ring_call(ring, wr);
+
+        char rx[16]{};
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) {
+            n = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(s[0]),
+                                                   reinterpret_cast<uintptr_t>(rx), sizeof(rx) - 1, 0, 85));
+        }
+        int32_t rc = abi::kErrAgain;
+        while (rc == abi::kErrAgain) {
+            rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 86));
+        }
+        abi::PollFd pfd{s[0], abi::kPollIn | abi::kPollOut, 0};
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&pfd), 1, 0, 87));
+        const bool hup_ok = (pfd.revents & abi::kPollHup) != 0;
+        const bool duplex_ok = (n == 4 && rx[0] == 'P' && rx[1] == 'O' && rx[2] == 'N' && rx[3] == 'G');
+        const bool shm_ok = (sbuf[0] == 'P' && sbuf[5] == 'S' && sbuf[7] == 'M');
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(s[0]), 0, 0, 0, 88));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), sva, 4096, 0, 89));
+        usr::queue_exit(ring, (rc == 0 && duplex_ok && shm_ok && hup_ok) ? 0u : 4u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));

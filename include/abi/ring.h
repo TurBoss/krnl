@@ -60,6 +60,7 @@ enum class OpCode : uint8_t {
     kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds)
     kSigAction   = 43, // registers signal handler: handle=sig, addr=handler_va (0=dfl,1=ign), aux[0]=sig_stack_top
     kSigReturn   = 44, // restores interrupted user context after a user-space signal handler
+    kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr) with SHM passing
 };
 
 enum ProtFlags : uint32_t {
