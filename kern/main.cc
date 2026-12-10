@@ -201,6 +201,7 @@ enum class FdKind : uint8_t {
     kProcArgs   = 7, // Virtual /proc/args (Plan 9 argv)
     kProcMounts = 8, // Virtual /proc/mounts (active Plan 9 service namespace)
     kBootElf    = 9, // Virtual /boot/hello (read-only raw ELF image for dynamic exec)
+    kDevBus     = 10,// Virtual /dev/bus (normalized PCI / VirtIO-MMIO / UART device registry)
 };
 
 struct FdEntry {
@@ -223,7 +224,7 @@ constexpr size_t kMaxTaskPages = 48;
 constexpr size_t kMaxServices = 24;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 4;
-constexpr size_t kServiceQueueCap = 8;
+constexpr size_t kServiceQueueCap = 16;
 constexpr size_t kMaxPipes = 8;
 constexpr size_t kPipeBufCap = 256;
 
@@ -668,6 +669,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/boot/hello")) {
         return alloc_fd(t, FdKind::kBootElf, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/bus")) {
+        return alloc_fd(t, FdKind::kDevBus, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
         return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
     }
@@ -896,6 +900,72 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(n);
     }
+    if (fd.kind == FdKind::kDevBus) {
+        char buf[320];
+        size_t pos = 0;
+        auto putc = [&](char c) {
+            if (pos + 1 < sizeof(buf)) buf[pos++] = c;
+        };
+        auto puts = [&](const char* s) {
+            for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]);
+        };
+        auto putu = [&](uint64_t v) {
+            char tmp[21];
+            size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) {
+                uint32_t rem = 0;
+                v = abi::divmod_u64_u32(v, 10, &rem);
+                tmp[n++] = static_cast<char>('0' + rem);
+            }
+            while (n > 0) putc(tmp[--n]);
+        };
+        auto putx = [&](uint64_t v) {
+            static constexpr char kH[] = "0123456789abcdef";
+            puts("0x");
+            bool started = false;
+            for (int sh = 60; sh >= 0; sh -= 4) {
+                uint8_t nib = static_cast<uint8_t>((v >> sh) & 0xFu);
+                if (nib != 0 || started || sh == 0) { putc(kH[nib]); started = true; }
+            }
+        };
+        puts("cons(kind=");
+        putu(g_boot->console_kind);
+        if (g_boot->console_phys != 0) { puts(",mmio="); putx(g_boot->console_phys); }
+        else if (g_boot->console_io_port != 0) { puts(",io="); putx(g_boot->console_io_port); }
+        puts(",irq="); putu(g_boot->console_irq); putc(')');
+        if (g_boot->blk_mmio_phys != 0 || g_boot->blk_io_port != 0) {
+            puts(" virtio-blk(");
+            if (g_boot->blk_mmio_phys != 0) { puts("mmio="); putx(g_boot->blk_mmio_phys); }
+            else { puts("pci_io="); putx(g_boot->blk_io_port); }
+            puts(",irq="); putu(g_boot->blk_irq); putc(')');
+        }
+        if (g_boot->net_mmio_phys != 0 || g_boot->net_io_port != 0) {
+            puts(" virtio-net(");
+            if (g_boot->net_mmio_phys != 0) { puts("mmio="); putx(g_boot->net_mmio_phys); }
+            else { puts("pci_io="); putx(g_boot->net_io_port); }
+            puts(",irq="); putu(g_boot->net_irq); putc(')');
+        }
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) {
+                const char nul = '\0';
+                g_hal->phys_write(pa + copy_len, &nul, 1);
+            }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
     if (fd.kind == FdKind::kProcMounts) {
         char buf[384];
         size_t pos = 0;
@@ -914,9 +984,22 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         }
         if (pos > 0) putc(' ');
-        puts("/dev/ticks /proc/ps /proc/mounts");
+        puts("/dev/ticks /dev/bus /proc/ps /proc/mounts");
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) {
+                const char nul = '\0';
+                g_hal->phys_write(pa + copy_len, &nul, 1);
+            }
+            return static_cast<int32_t>(copy_len);
+        }
         if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
             return abi::kErrPerm;
         }

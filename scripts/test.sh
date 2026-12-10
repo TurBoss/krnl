@@ -23,6 +23,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] \$ ls' \
         '\[sh\] \$ ls /' \
         '/dev/cons.*/proc/mounts' \
+        '\[sh\] \$ cat /dev/bus' \
+        '\[sh\] cons\(kind=' \
         '\[sh\] \$ cat /etc/motd' \
         '\[sh\] \$ cat /etc/version' \
         '\[sh\] \$ cat /tmp/note' \
@@ -151,6 +153,12 @@ for arch in "${TARGETS[@]}"; do
         fi
         if ! echo "${out}" | grep -Eq "wire_tcp=1"; then
             echo "FAIL (${arch}): missing real wire IPv4/TCP segment output"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "virtio-blk\(.*virtio-net\("; then
+            echo "FAIL (${arch}): missing /dev/bus VirtIO device registry entries"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
