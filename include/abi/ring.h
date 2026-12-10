@@ -35,6 +35,7 @@ enum class OpCode : uint8_t {
     kWait      = 17, // waits for task (handle = task_id) to exit -> exit_code
     kMap       = 18, // maps anonymous zeroed heap pages (addr=va or 0, len=bytes, aux[0]=uint64_t* va_out) -> 0
     kPipe      = 19, // creates anonymous pipe, writes int32_t[2]{rfd, wfd} to addr -> 0
+    kUnlink    = 20, // deletes file via prefix-mounted server (addr=path, len=path_len) -> 0 or kErrNoEnt
 };
 
 enum SqeFlags : uint8_t {
@@ -42,8 +43,9 @@ enum SqeFlags : uint8_t {
 };
 
 enum OpenFlags : uint32_t {
-    kOpenRead  = 1u << 0,
-    kOpenWrite = 1u << 1,
+    kOpenRead   = 1u << 0,
+    kOpenWrite  = 1u << 1,
+    kOpenCreate = 1u << 2,
 };
 
 enum ConsoleDevKind : uint32_t {
@@ -87,9 +89,10 @@ struct IpcMsg {
     uint32_t len;
     uint32_t shm_id;     // Non-zero when zero-copy SHM payload is used
     uint32_t shm_offset; // Offset into shared 4 KiB page
-    uint32_t file_offset;// Byte/sector offset for kRead/kWrite
-    uint32_t reserved;
-    char     data[112];  // Inline fallback payload when shm_id == 0
+    uint32_t file_offset;// Byte/sector offset for kRead/kWrite, or open flags for kOpen
+    uint32_t reserved;   // Endpoint index on kIpcRecvAny
+    uint32_t fid;        // Server-assigned file handle for prefix-mounted VFS
+    char     data[108];  // Inline fallback payload / subpath for kOpen & kUnlink
 };
 
 struct alignas(64) Sqe {

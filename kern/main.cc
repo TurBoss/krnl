@@ -136,6 +136,7 @@ struct FdEntry {
     FdKind kind;
     uint8_t service_idx;
     uint32_t flags;
+    uint32_t server_fid;
 };
 
 enum class TaskState : uint8_t {
@@ -173,6 +174,7 @@ struct NamespaceBind {
 
 struct ServiceEndpoint {
     bool active;
+    bool is_prefix;
     char path[32];
     size_t path_len;
     uint32_t owner_task_idx;
@@ -193,6 +195,10 @@ struct Task {
     int32_t blocked_svc_idx;
     uint32_t blocked_req_id;
     int32_t blocked_wait_tid;
+    bool blocked_needs_reply;
+    bool pending_ipc_done;
+    int32_t pending_ipc_status;
+    uint8_t pending_ipc_svc;
     hal::VirtAddr heap_next;
     bool is_server;
     TaskState state;
@@ -234,12 +240,17 @@ void wake_service_waiters(uint32_t svc_idx) {
     }
 }
 
-void wake_req_waiters(uint32_t req_id) {
+void wake_req_waiters(uint32_t req_id, int32_t reply_status) {
     for (size_t i = 0; i < g_task_count; ++i) {
         if (g_tasks[i].state == TaskState::kBlocked &&
             g_tasks[i].blocked_req_id == req_id) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_req_id = 0;
+            if (g_tasks[i].blocked_needs_reply) {
+                g_tasks[i].blocked_needs_reply = false;
+                g_tasks[i].pending_ipc_done = true;
+                g_tasks[i].pending_ipc_status = reply_status;
+            }
         }
     }
 }
@@ -302,12 +313,13 @@ void schedule_next() {
     }
 }
 
-int32_t alloc_fd(Task* t, FdKind kind, uint8_t service_idx, uint32_t flags) {
+int32_t alloc_fd(Task* t, FdKind kind, uint8_t service_idx, uint32_t flags, uint32_t server_fid = 0) {
     for (size_t i = 0; i < kMaxFds; ++i) {
         if (t->fds[i].kind == FdKind::kNone) {
             t->fds[i].kind = kind;
             t->fds[i].service_idx = service_idx;
             t->fds[i].flags = flags;
+            t->fds[i].server_fid = server_fid;
             return static_cast<int32_t>(i);
         }
     }
@@ -331,6 +343,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
             g_services[i].owner_task_idx = static_cast<uint32_t>(g_current_idx);
             g_services[i].head = 0;
             g_services[i].tail = 0;
+            g_services[i].is_prefix = (sqe.op_flags & 1u) != 0;
             g_services[i].active = true;
             return static_cast<int32_t>(i);
         }
@@ -362,7 +375,23 @@ int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
     return abi::kErrNoMem;
 }
 
-int32_t handle_open(Task* t, const abi::Sqe& sqe) {
+bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_t prefix_len) {
+    if (path_len <= prefix_len) return false;
+    for (size_t i = 0; i < prefix_len; ++i) {
+        if (path[i] != prefix[i]) return false;
+    }
+    return path[prefix_len] == '/';
+}
+
+int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (t->pending_ipc_done) {
+        t->pending_ipc_done = false;
+        if (t->pending_ipc_status < 0) {
+            return t->pending_ipc_status;
+        }
+        return alloc_fd(t, FdKind::kService, t->pending_ipc_svc, sqe.op_flags,
+                        static_cast<uint32_t>(t->pending_ipc_status));
+    }
     if (sqe.len == 0 || sqe.len > 64) {
         return abi::kErrInval;
     }
@@ -394,12 +423,57 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe) {
         }
     }
 
-    // Check registered user-space Plan 9 servers first (e.g., /dev/cons, /dev/blk0).
+    // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /etc/motd).
     for (size_t i = 0; i < kMaxServices; ++i) {
-        if (g_services[i].active && str_eq(resolved, resolved_len, g_services[i].path)) {
+        if (g_services[i].active && !g_services[i].is_prefix &&
+            str_eq(resolved, resolved_len, g_services[i].path)) {
             return alloc_fd(t, FdKind::kService, static_cast<uint8_t>(i), sqe.op_flags);
         }
     }
+
+    // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /fs -> /fs/alpha.txt).
+    int32_t best_svc = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        if (g_services[i].active && g_services[i].is_prefix &&
+            g_services[i].path_len > best_len &&
+            prefix_matches(resolved, resolved_len, g_services[i].path, g_services[i].path_len)) {
+            best_svc = static_cast<int32_t>(i);
+            best_len = g_services[i].path_len;
+        }
+    }
+    if (best_svc >= 0) {
+        ServiceEndpoint& svc = g_services[best_svc];
+        if (svc.tail - svc.head >= kServiceQueueCap) {
+            *should_resched = true;
+            return abi::kErrAgain;
+        }
+        const char* sub = resolved + best_len + 1;
+        size_t sub_len = resolved_len - best_len - 1;
+        if (sub_len >= sizeof(abi::IpcMsg::data)) sub_len = sizeof(abi::IpcMsg::data) - 1;
+        abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+        msg.req_id = g_next_req_id++;
+        msg.client_id = t->id;
+        msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
+        msg.len = static_cast<uint32_t>(sub_len);
+        msg.shm_id = 0;
+        msg.shm_offset = 0;
+        msg.file_offset = sqe.op_flags;
+        msg.fid = 0;
+        for (size_t i = 0; i < sub_len; ++i) msg.data[i] = sub[i];
+        msg.data[sub_len] = '\0';
+        ++svc.tail;
+        wake_service_waiters(static_cast<uint32_t>(best_svc));
+        t->state = TaskState::kBlocked;
+        t->blocked_svc_idx = -1;
+        t->blocked_req_id = msg.req_id;
+        t->blocked_needs_reply = true;
+        t->pending_ipc_done = false;
+        t->pending_ipc_svc = static_cast<uint8_t>(best_svc);
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+
     if (str_eq(resolved, resolved_len, "/dev/ticks")) {
         return alloc_fd(t, FdKind::kTicks, 0, sqe.op_flags);
     }
@@ -410,6 +484,60 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe) {
         return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
     }
     return abi::kErrNoEnt;
+}
+
+int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (t->pending_ipc_done) {
+        t->pending_ipc_done = false;
+        return t->pending_ipc_status;
+    }
+    if (sqe.len == 0 || sqe.len > 64) {
+        return abi::kErrInval;
+    }
+    char path[65];
+    if (!g_hal->copy_from_user(path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+        return abi::kErrPerm;
+    }
+    path[sqe.len] = '\0';
+    int32_t best_svc = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        if (g_services[i].active && g_services[i].is_prefix &&
+            g_services[i].path_len > best_len &&
+            prefix_matches(path, sqe.len, g_services[i].path, g_services[i].path_len)) {
+            best_svc = static_cast<int32_t>(i);
+            best_len = g_services[i].path_len;
+        }
+    }
+    if (best_svc < 0) return abi::kErrNoEnt;
+    ServiceEndpoint& svc = g_services[best_svc];
+    if (svc.tail - svc.head >= kServiceQueueCap) {
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+    const char* sub = path + best_len + 1;
+    size_t sub_len = sqe.len - best_len - 1;
+    if (sub_len >= sizeof(abi::IpcMsg::data)) sub_len = sizeof(abi::IpcMsg::data) - 1;
+    abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+    msg.req_id = g_next_req_id++;
+    msg.client_id = t->id;
+    msg.op = static_cast<uint32_t>(abi::OpCode::kUnlink);
+    msg.len = static_cast<uint32_t>(sub_len);
+    msg.shm_id = 0;
+    msg.shm_offset = 0;
+    msg.file_offset = 0;
+    msg.fid = 0;
+    for (size_t i = 0; i < sub_len; ++i) msg.data[i] = sub[i];
+    msg.data[sub_len] = '\0';
+    ++svc.tail;
+    wake_service_waiters(static_cast<uint32_t>(best_svc));
+    t->state = TaskState::kBlocked;
+    t->blocked_svc_idx = -1;
+    t->blocked_req_id = msg.req_id;
+    t->blocked_needs_reply = true;
+    t->pending_ipc_done = false;
+    *should_resched = true;
+    return abi::kErrAgain;
 }
 
 int32_t handle_write(Task* t, const abi::Sqe& sqe) {
@@ -454,6 +582,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     msg.client_id = t->id;
     msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
     msg.file_offset = static_cast<uint32_t>(sqe.aux[1]);
+    msg.fid = fd.server_fid;
 
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
@@ -597,11 +726,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         msg.shm_id = shm_id;
         msg.shm_offset = static_cast<uint32_t>(sqe.offset);
         msg.file_offset = static_cast<uint32_t>(sqe.aux[1]);
+        msg.fid = fd.server_fid;
         ++svc.tail;
         wake_service_waiters(fd.service_idx);
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
+        t->blocked_needs_reply = false;
+        t->pending_ipc_done = false;
         *should_resched = true;
         return static_cast<int32_t>(sqe.len);
     }
@@ -623,9 +755,26 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
         if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
             g_pipes[fd.service_idx].active = false;
         }
+    } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices &&
+               g_services[fd.service_idx].active && g_services[fd.service_idx].is_prefix) {
+        ServiceEndpoint& svc = g_services[fd.service_idx];
+        if (svc.tail - svc.head < kServiceQueueCap) {
+            abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+            msg.req_id = g_next_req_id++;
+            msg.client_id = t->id;
+            msg.op = static_cast<uint32_t>(abi::OpCode::kClose);
+            msg.len = 0;
+            msg.shm_id = 0;
+            msg.shm_offset = 0;
+            msg.file_offset = 0;
+            msg.fid = fd.server_fid;
+            ++svc.tail;
+            wake_service_waiters(fd.service_idx);
+        }
     }
     t->fds[sqe.handle].kind = FdKind::kNone;
     t->fds[sqe.handle].flags = 0;
+    t->fds[sqe.handle].server_fid = 0;
     return abi::kErrOk;
 }
 
@@ -709,7 +858,7 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     ++g_ipc_replies;
-    wake_req_waiters(sqe.handle);
+    wake_req_waiters(sqe.handle, static_cast<int32_t>(sqe.op_flags));
     return abi::kErrOk;
 }
 
@@ -936,12 +1085,14 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kNop:
             return abi::kErrOk;
         case abi::OpCode::kOpen: {
-            int32_t res = handle_open(t, sqe);
+            int32_t res = handle_open(t, sqe, should_resched);
             if (res == abi::kErrNoEnt) {
                 *should_resched = true;
             }
             return res;
         }
+        case abi::OpCode::kUnlink:
+            return handle_unlink(t, sqe, should_resched);
         case abi::OpCode::kRead:
             return handle_read(t, sqe, should_resched);
         case abi::OpCode::kWrite:
@@ -1195,6 +1346,10 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
+    t.blocked_needs_reply = false;
+    t.pending_ipc_done = false;
+    t.pending_ipc_status = 0;
+    t.pending_ipc_svc = 0;
     t.heap_next = boot.user_vbase + 0x140000;
     t.is_server = is_server;
     t.state = TaskState::kRunnable;

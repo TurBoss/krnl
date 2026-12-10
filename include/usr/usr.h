@@ -25,6 +25,7 @@ int32_t read(abi::IoRing& ring, int32_t fd, void* buf, size_t len);
 int32_t write(abi::IoRing& ring, int32_t fd, const void* buf, size_t len);
 int32_t close(abi::IoRing& ring, int32_t fd);
 int32_t bind(abi::IoRing& ring, const char* alias, const char* target);
+int32_t unlink(abi::IoRing& ring, const char* path);
 int32_t pipe(abi::IoRing& ring, int32_t fds[2]);
 int32_t spawn(abi::IoRing& ring, const char* mod_name, uint32_t flags = 0);
 int32_t wait(abi::IoRing& ring, int32_t task_id);

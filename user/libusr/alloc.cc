@@ -116,7 +116,11 @@ bool str_eq(const char* a, const char* b) {
 }
 
 int32_t open(abi::IoRing& ring, const char* path, uint32_t flags) {
-    return p9_open(ring, path, flags);
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) {
+        r = p9_open(ring, path, flags);
+    }
+    return r;
 }
 
 int32_t read(abi::IoRing& ring, int32_t fd, void* buf, size_t len) {
@@ -140,6 +144,16 @@ int32_t bind(abi::IoRing& ring, const char* alias, const char* target) {
     sqe.aux[0] = reinterpret_cast<uintptr_t>(target);
     sqe.aux[1] = static_cast<uint64_t>(str_len(target));
     return ring_call(ring, sqe);
+}
+
+int32_t unlink(abi::IoRing& ring, const char* path) {
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) {
+        r = ring_call(ring, make_sqe(abi::OpCode::kUnlink, 0,
+                                     reinterpret_cast<uintptr_t>(path),
+                                     static_cast<uint32_t>(str_len(path)), 0, 908));
+    }
+    return r;
 }
 
 int32_t pipe(abi::IoRing& ring, int32_t fds[2]) {

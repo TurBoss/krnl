@@ -38,7 +38,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 
 void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
     int32_t fd = abi::kErrNoEnt;
-    while (fd < 0) fd = usr::p9_open(ring, path, abi::kOpenRead);
+    while (fd < 0) fd = usr::open(ring, path, abi::kOpenRead);
     char* buf = shm_buf + 2560;
     buf[0] = '\0';
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 128, 0, 51);
@@ -59,7 +59,7 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 
 void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, const char* text) {
     int32_t fd = abi::kErrNoEnt;
-    while (fd < 0) fd = usr::p9_open(ring, path, abi::kOpenWrite);
+    while (fd < 0) fd = usr::open(ring, path, abi::kOpenWrite | abi::kOpenCreate);
     char* buf = shm_buf + 3072;
     size_t n = 0;
     while (text[n] != '\0' && n < 200) {
@@ -153,6 +153,15 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         write_path(ring, shm_id, shm_buf, "/fs/persist", "persistent-disk-ok");
     } else if (cmd_eq(cmd, "cat /fs/persist")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/persist");
+    } else if (cmd_eq(cmd, "vfstest")) {
+        write_path(ring, shm_id, shm_buf, "/fs/alpha.txt", "alpha-block-data");
+        write_path(ring, shm_id, shm_buf, "/fs/beta.txt", "beta-block-data");
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/beta.txt");
+        const int32_t ur = usr::unlink(ring, "/fs/alpha.txt");
+        const int32_t after = usr::open(ring, "/fs/alpha.txt", abi::kOpenRead);
+        if (ur == 0 && after == abi::kErrNoEnt) {
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] vfs_unlink OK (alpha=ENOENT)\n");
+        }
     } else if (cmd_eq(cmd, "pipetest")) {
         int32_t pfds[2] = {-1, -1};
         if (usr::pipe(ring, pfds) == 0) {
@@ -218,6 +227,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pipetest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo persistent-disk-ok > /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/persist");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 

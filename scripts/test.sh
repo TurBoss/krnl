@@ -37,6 +37,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] fault_child reaped \(exit=[12][0-9][0-9]\)' \
         '\[sh\] pipe_rx=hello-via-kpipe!' \
         '\[sh\] persistent-disk-ok' \
+        '\[sh\] beta-block-data' \
+        '\[sh\] vfs_unlink OK \(alpha=ENOENT\)' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \

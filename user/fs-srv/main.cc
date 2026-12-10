@@ -92,12 +92,12 @@ bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_
     return usr::ring_call(ring, rd) >= 0;
 }
 
-bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector) {
+bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector, uint32_t shm_off = 0) {
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd),
                                 0, 512, 0, 301);
     wr.flags = abi::kSqeFlagShm;
     wr.aux[0] = shm_id;
-    wr.offset = 0;
+    wr.offset = shm_off;
     wr.aux[1] = sector;
     return usr::ring_call(ring, wr) >= 0;
 }
@@ -192,24 +192,101 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kMotdPath[]    = "/etc/motd";
     static constexpr char kVerPath[]     = "/etc/version";
     static constexpr char kLsPath[]      = "/fs/ls";
-    static constexpr char kPersistPath[] = "/fs/persist";
-    const int32_t ep_motd    = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                                  reinterpret_cast<uintptr_t>(kMotdPath),
-                                                                  sizeof(kMotdPath) - 1, 0, 102));
-    const int32_t ep_ver     = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                                  reinterpret_cast<uintptr_t>(kVerPath),
-                                                                  sizeof(kVerPath) - 1, 0, 103));
-    const int32_t ep_ls      = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                                  reinterpret_cast<uintptr_t>(kLsPath),
-                                                                  sizeof(kLsPath) - 1, 0, 104));
-    const int32_t ep_persist = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                                  reinterpret_cast<uintptr_t>(kPersistPath),
-                                                                  sizeof(kPersistPath) - 1, 0, 107));
+    static constexpr char kFsRoot[]      = "/fs";
+    const int32_t ep_motd   = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                 reinterpret_cast<uintptr_t>(kMotdPath),
+                                                                 sizeof(kMotdPath) - 1, 0, 102));
+    const int32_t ep_ver    = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                 reinterpret_cast<uintptr_t>(kVerPath),
+                                                                 sizeof(kVerPath) - 1, 0, 103));
+    const int32_t ep_ls     = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                 reinterpret_cast<uintptr_t>(kLsPath),
+                                                                 sizeof(kLsPath) - 1, 0, 104));
+    // Prefix-mounted Plan 9 block-allocated filesystem at /fs (op_flags = 1 -> prefix mount).
+    const int32_t ep_fsroot = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                 reinterpret_cast<uintptr_t>(kFsRoot),
+                                                                 sizeof(kFsRoot) - 1, 1, 107));
 
-    constexpr uint32_t kPersistSector = 64; // Offset 32 KiB on disk.img
-    char persist_cache[128];
-    size_t persist_len = 0;
-    for (size_t i = 0; i < sizeof(persist_cache); ++i) persist_cache[i] = 0;
+    // KPFS v2: Superblock + 16-entry Inode Table at sector 64, Data Blocks at sectors 65..127.
+    constexpr uint32_t kSuperSector = 64;
+    constexpr size_t kMaxInodes = 14;
+    constexpr size_t kMaxOpenFids = 16;
+
+    struct KpfsInode {
+        char     name[20];
+        uint32_t size;
+        uint32_t sector; // Data sector (65..127), 0 if unallocated
+        uint32_t used;
+    };
+    struct KpfsSuper {
+        char      magic[4]; // "KPF2"
+        uint32_t  version;
+        uint64_t  block_bitmap; // Bit i -> sector (65 + i)
+        KpfsInode inodes[kMaxInodes];
+    };
+    static_assert(sizeof(KpfsSuper) <= 512, "KpfsSuper must fit in 1 sector");
+
+    struct OpenFid {
+        bool     used;
+        uint32_t inode_idx;
+    };
+
+    static KpfsSuper sb{};
+    // Fallback in-memory data blocks for platforms without VirtIO-Blk (ppc32/mips64).
+    static char mem_blocks[kMaxInodes][128];
+    for (size_t i = 0; i < kMaxInodes; ++i) {
+        for (size_t j = 0; j < 128; ++j) mem_blocks[i][j] = 0;
+    }
+    static OpenFid fids[kMaxOpenFids]{};
+    for (size_t i = 0; i < kMaxOpenFids; ++i) fids[i].used = false;
+
+    // Try loading existing KPFS v2 superblock from disk sector 64, else format fresh.
+    if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kSuperSector) &&
+        shm_buf[0] == 'K' && shm_buf[1] == 'P' && shm_buf[2] == 'F' && shm_buf[3] == '2') {
+        const auto* disk_sb = reinterpret_cast<const KpfsSuper*>(shm_buf);
+        sb = *disk_sb;
+    } else {
+        sb.magic[0] = 'K'; sb.magic[1] = 'P'; sb.magic[2] = 'F'; sb.magic[3] = '2';
+        sb.version = 2;
+        sb.block_bitmap = 0;
+        for (size_t i = 0; i < kMaxInodes; ++i) {
+            sb.inodes[i].used = 0;
+            sb.inodes[i].size = 0;
+            sb.inodes[i].sector = 0;
+            sb.inodes[i].name[0] = '\0';
+        }
+    }
+
+    auto flush_super = [&]() {
+        for (size_t i = 0; i < 512; ++i) shm_buf[512 + i] = 0;
+        *reinterpret_cast<KpfsSuper*>(shm_buf + 512) = sb;
+        write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kSuperSector, 512);
+    };
+
+    auto find_inode = [&](const char* name) -> int32_t {
+        for (size_t i = 0; i < kMaxInodes; ++i) {
+            if (sb.inodes[i].used && name_matches(sb.inodes[i].name, name)) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    };
+
+    auto alloc_sector = [&]() -> uint32_t {
+        for (uint32_t b = 0; b < 62; ++b) {
+            if ((sb.block_bitmap & (1ULL << b)) == 0) {
+                sb.block_bitmap |= (1ULL << b);
+                return kSuperSector + 1 + b;
+            }
+        }
+        return 0;
+    };
+
+    auto free_sector = [&](uint32_t sec) {
+        if (sec > kSuperSector && sec <= kSuperSector + 62) {
+            sb.block_bitmap &= ~(1ULL << (sec - (kSuperSector + 1)));
+        }
+    };
 
     abi::IpcMsg msg;
     for (;;) {
@@ -218,44 +295,99 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                              reinterpret_cast<uintptr_t>(&msg),
                                                              sizeof(msg), 0, 105));
         if (r > 0) {
-            if (static_cast<int32_t>(msg.reserved) == ep_persist) {
-                if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                    const char* wsrc = msg.data;
-                    size_t wlen = msg.len;
-                    if (msg.shm_id != 0) {
-                        const char* cbuf = map_client_shm(ring, msg.shm_id);
-                        if (cbuf) wsrc = cbuf + msg.shm_offset;
+            if (static_cast<int32_t>(msg.reserved) == ep_fsroot) {
+                int32_t reply_code = abi::kErrOk;
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
+                    int32_t ino = find_inode(msg.data);
+                    if (ino < 0 && ((msg.file_offset & (abi::kOpenCreate | abi::kOpenWrite)) != 0)) {
+                        for (size_t i = 0; i < kMaxInodes; ++i) {
+                            if (!sb.inodes[i].used) {
+                                const uint32_t sec = alloc_sector();
+                                if (sec == 0) break;
+                                sb.inodes[i].used = 1;
+                                sb.inodes[i].size = 0;
+                                sb.inodes[i].sector = sec;
+                                size_t ni = 0;
+                                while (ni + 1 < sizeof(sb.inodes[i].name) && msg.data[ni] != '\0') {
+                                    sb.inodes[i].name[ni] = msg.data[ni];
+                                    ++ni;
+                                }
+                                sb.inodes[i].name[ni] = '\0';
+                                flush_super();
+                                ino = static_cast<int32_t>(i);
+                                break;
+                            }
+                        }
                     }
-                    if (wlen >= sizeof(persist_cache)) wlen = sizeof(persist_cache) - 1;
-                    for (size_t i = 0; i < wlen; ++i) persist_cache[i] = wsrc[i];
-                    persist_cache[wlen] = '\0';
-                    persist_len = wlen;
+                    if (ino < 0) {
+                        reply_code = abi::kErrNoEnt;
+                    } else {
+                        reply_code = abi::kErrNoMem;
+                        for (size_t fi = 1; fi < kMaxOpenFids; ++fi) {
+                            if (!fids[fi].used) {
+                                fids[fi].used = true;
+                                fids[fi].inode_idx = static_cast<uint32_t>(ino);
+                                reply_code = static_cast<int32_t>(fi);
+                                break;
+                            }
+                        }
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
+                    const int32_t ino = find_inode(msg.data);
+                    if (ino < 0) {
+                        reply_code = abi::kErrNoEnt;
+                    } else {
+                        free_sector(sb.inodes[ino].sector);
+                        sb.inodes[ino].used = 0;
+                        sb.inodes[ino].size = 0;
+                        sb.inodes[ino].sector = 0;
+                        sb.inodes[ino].name[0] = '\0';
+                        flush_super();
+                        reply_code = abi::kErrOk;
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+                    if (msg.fid > 0 && msg.fid < kMaxOpenFids) {
+                        fids[msg.fid].used = false;
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                    if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
+                        const uint32_t ino = fids[msg.fid].inode_idx;
+                        const char* wsrc = msg.data;
+                        size_t wlen = msg.len;
+                        if (msg.shm_id != 0) {
+                            const char* cbuf = map_client_shm(ring, msg.shm_id);
+                            if (cbuf) wsrc = cbuf + msg.shm_offset;
+                        }
+                        if (wlen > 127) wlen = 127;
+                        for (size_t i = 0; i < wlen; ++i) mem_blocks[ino][i] = wsrc[i];
+                        mem_blocks[ino][wlen] = '\0';
+                        sb.inodes[ino].size = static_cast<uint32_t>(wlen);
 
-                    // Format 512-byte KPFS sector record and write via blk-srv DMA.
-                    for (size_t i = 0; i < 512; ++i) shm_buf[i] = 0;
-                    shm_buf[0] = 'K'; shm_buf[1] = 'P'; shm_buf[2] = 'F'; shm_buf[3] = 'S';
-                    shm_buf[4] = static_cast<char>(wlen & 0xFFu);
-                    for (size_t i = 0; i < wlen; ++i) shm_buf[8 + i] = wsrc[i];
-                    write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kPersistSector);
-                } else if (msg.shm_id != 0) {
-                    // Read back directly from disk sector 64 via blk-srv DMA (or fallback cache if no disk).
-                    const char* rsrc = persist_cache;
-                    size_t rlen = persist_len;
-                    if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kPersistSector) &&
-                        shm_buf[0] == 'K' && shm_buf[1] == 'P' && shm_buf[2] == 'F' && shm_buf[3] == 'S') {
-                        rlen = static_cast<uint8_t>(shm_buf[4]);
-                        if (rlen > 127) rlen = 127;
-                        rsrc = shm_buf + 8;
+                        // Write data sector + updated superblock via blk-srv DMA.
+                        for (size_t i = 0; i < 512; ++i) shm_buf[i] = 0;
+                        for (size_t i = 0; i < wlen; ++i) shm_buf[i] = wsrc[i];
+                        write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sb.inodes[ino].sector);
+                        flush_super();
                     }
-                    char* dst = map_client_shm(ring, msg.shm_id);
-                    if (dst) {
-                        const size_t n = rlen < msg.len ? rlen : msg.len;
-                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = rsrc[i];
-                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
+                    if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
+                        const uint32_t ino = fids[msg.fid].inode_idx;
+                        const size_t rlen = sb.inodes[ino].size;
+                        const char* rsrc = mem_blocks[ino];
+                        if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sb.inodes[ino].sector) &&
+                            rlen > 0 && shm_buf[0] != '\0') {
+                            rsrc = shm_buf;
+                        }
+                        char* dst = map_client_shm(ring, msg.shm_id);
+                        if (dst) {
+                            const size_t n = rlen < msg.len ? rlen : msg.len;
+                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = rsrc[i];
+                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                        }
                     }
                 }
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                                   0, 0, abi::kErrOk, 106));
+                                                   0, 0, static_cast<uint32_t>(reply_code), 106));
                 continue;
             }
 
