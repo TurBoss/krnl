@@ -245,20 +245,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                  reinterpret_cast<uintptr_t>(kFsRoot),
                                                                  sizeof(kFsRoot) - 1, 1, 107));
 
-    // KPFS v5: Superblock at sector 64, 64-entry Inode Table at sectors 65..72 (8 inodes/sector),
-    // 375 Data/Indirect Sectors at sectors 73..447 (direct + single-indirect up to 130 KiB/file).
+    // KPFS v6: Superblock at sector 64, 128-entry Inode Table at sectors 65..80 (8 inodes/sector),
+    // 1920 Data/Indirect Sectors at sectors 81..2000 (1 MiB disk, direct + single-indirect up to 130 KiB/file).
     constexpr uint32_t kSuperSector = 64;
     constexpr uint32_t kInodeStartSector = 65;
-    constexpr uint32_t kInodeSectors = 8;
-    constexpr uint32_t kDataStartSector = kInodeStartSector + kInodeSectors; // 73
-    constexpr uint32_t kMaxDataSectors = 375;
-    constexpr size_t kMaxInodes = 64;
+    constexpr uint32_t kInodeSectors = 16;
+    constexpr uint32_t kDataStartSector = kInodeStartSector + kInodeSectors; // 81
+    constexpr uint32_t kMaxDataSectors = 1920;
+    constexpr size_t kBitmapWords = 30;
+    constexpr size_t kMaxInodes = 128;
     constexpr size_t kInodesPerSector = 8;
     constexpr size_t kDirectBlocks = 4;    // 2 KiB direct
     constexpr size_t kIndirectEntries = 256; // 128 KiB single-indirect (256 x uint16_t)
     constexpr size_t kMaxFileBlocks = kDirectBlocks + kIndirectEntries;
     constexpr size_t kMaxOpenFids = 16;
-    constexpr size_t kCacheSlots = 8;
+    constexpr size_t kCacheSlots = 16;
 
     struct KpfsInode {
         char     name[32];
@@ -275,11 +276,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     static_assert(sizeof(KpfsInode) == 64, "KpfsInode must be 64 bytes (8 per sector)");
     struct KpfsSuper {
-        char      magic[4]; // "KPF5"
+        char      magic[4]; // "KPF6"
         uint32_t  version;
         uint32_t  inode_count;
         uint32_t  data_start;
-        uint64_t  block_bitmap[6]; // Bit i -> sector (kDataStartSector + i), up to 375 sectors
+        uint64_t  block_bitmap[kBitmapWords]; // Bit i -> sector (kDataStartSector + i), up to 1920 sectors
     };
     static_assert(sizeof(KpfsSuper) <= 512, "KpfsSuper must fit in 1 sector");
 
@@ -313,9 +314,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (size_t i = 0; i < kCacheSlots; ++i) cache[i].valid = false;
     for (size_t i = 0; i < kMaxOpenFids; ++i) fids[i].used = false;
 
-    // Try loading existing KPFS v5 superblock + 8 inode sectors from disk, else format fresh.
+    // Try loading existing KPFS v6 superblock + 16 inode sectors from disk, else format fresh.
     if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kSuperSector) &&
-        shm_buf[0] == 'K' && shm_buf[1] == 'P' && shm_buf[2] == 'F' && shm_buf[3] == '5') {
+        shm_buf[0] == 'K' && shm_buf[1] == 'P' && shm_buf[2] == 'F' && shm_buf[3] == '6') {
         const auto* disk_sb = reinterpret_cast<const KpfsSuper*>(shm_buf);
         sb = *disk_sb;
         for (uint32_t s = 0; s < kInodeSectors; ++s) {
@@ -327,11 +328,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
     } else {
-        sb.magic[0] = 'K'; sb.magic[1] = 'P'; sb.magic[2] = 'F'; sb.magic[3] = '5';
-        sb.version = 5;
+        sb.magic[0] = 'K'; sb.magic[1] = 'P'; sb.magic[2] = 'F'; sb.magic[3] = '6';
+        sb.version = 6;
         sb.inode_count = kMaxInodes;
         sb.data_start = kDataStartSector;
-        for (size_t w = 0; w < 6; ++w) sb.block_bitmap[w] = 0;
+        for (size_t w = 0; w < kBitmapWords; ++w) sb.block_bitmap[w] = 0;
         for (size_t i = 0; i < kMaxInodes; ++i) {
             inodes[i] = KpfsInode{};
         }
@@ -860,7 +861,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     while (wlen > 0 && (cmd[wlen - 1] == '\n' || cmd[wlen - 1] == '\r' || cmd[wlen - 1] == ' ')) --wlen;
                     cmd[wlen] = '\0';
                     ctl_resp_len = 0;
-                    if (wlen > 6 && cmd[0] == 'c' && cmd[1] == 'h' && cmd[2] == 'm' &&
+                    if (wlen == 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
+                        flush_super();
+                        for (uint32_t s = 0; s < kInodeSectors; ++s) {
+                            flush_inode(static_cast<size_t>(s) * kInodesPerSector);
+                        }
+                        ctl_resp_len = usr::append_str(ctl_resp, 0, "sync OK");
+                    } else if (wlen > 6 && cmd[0] == 'c' && cmd[1] == 'h' && cmd[2] == 'm' &&
                         cmd[3] == 'o' && cmd[4] == 'd' && cmd[5] == ' ') {
                         const char* p = cmd + 6;
                         uint16_t mode = 0;

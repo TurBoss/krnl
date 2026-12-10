@@ -54,7 +54,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] persistent-disk-ok' \
         '\[sh\] mv OK' \
         '\[sh\] line1\+line2' \
-        '\[sh\] sectors=[0-9]+/375 inodes=[0-9]+/64' \
+        '\[sh\] sectors=[0-9]+/1920 inodes=[0-9]+/128' \
         '\[sh\] beta-block-data' \
         '\[sh\] vfs_unlink OK \(alpha=ENOENT\)' \
         '\[sh\] \$ fstest' \
@@ -92,6 +92,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] demand_paging OK \(lazy=OK stack_grow=OK guard=OK exit=0\)' \
         '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
         '\[sh\] ns_scale OK \(unshare=OK whiteout=OK shm16k=OK exit=0\)' \
+        '\[sh\] rootfs_kpfs6 OK \(sectors=1920 inodes=128 sync=OK pie_disk_exec=0\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \

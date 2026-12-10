@@ -1178,6 +1178,83 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                        : "[sh] ns_scale FAIL\n");
 }
 
+[[gnu::noinline]] void run_rootfstest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    // 1. Copy PIE binary /boot/pietest onto persistent KPFS v6 block storage (/fs/bin/pietest).
+    const int32_t sfd = usr::open(ring, "/boot/pietest", abi::kOpenRead);
+    const int32_t dfd = usr::open(ring, "/fs/bin/pietest", abi::kOpenWrite | abi::kOpenCreate);
+    size_t total = 0;
+    bool cp_ok = false;
+    if (sfd >= 0 && dfd >= 0) {
+        cp_ok = true;
+        while (total < 49152) {
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd),
+                                        reinterpret_cast<uintptr_t>(shm_buf + 2560),
+                                        1536, 0, 227);
+            rd.aux[1] = total;
+            const int32_t n = usr::ring_call(ring, rd);
+            if (n <= 0) break;
+            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
+                                        0, static_cast<uint32_t>(n), 0, 228);
+            wr.flags = abi::kSqeFlagShm;
+            wr.aux[0] = shm_id;
+            wr.offset = 2560;
+            wr.aux[1] = total;
+            int32_t r = abi::kErrAgain;
+            while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
+            if (r < 0) { cp_ok = false; break; }
+            abi::StatInfo dst_st{};
+            int32_t sr = abi::kErrAgain;
+            static constexpr char kDst[] = "/fs/bin/pietest";
+            while (sr == abi::kErrAgain) {
+                abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(kDst),
+                                            sizeof(kDst) - 1, 0, 228);
+                sq.aux[0] = reinterpret_cast<uintptr_t>(&dst_st);
+                sr = usr::ring_call(ring, sq);
+            }
+            total += static_cast<size_t>(n);
+        }
+    }
+    if (sfd >= 0) usr::close(ring, sfd);
+    if (dfd >= 0) usr::close(ring, dfd);
+
+    // 2. Sync dirty superblock/inodes via /fs/ctl.
+    char resp[64]{};
+    fs_ctl_cmd(ring, shm_id, shm_buf, "sync", resp, sizeof(resp));
+    const bool sync_ok = (resp[0] == 's' && resp[1] == 'y' && resp[5] == 'O' && resp[6] == 'K');
+
+    // 3. Read back /fs/bin/pietest from disk and execute it as a relocated PIE binary!
+    int32_t rc = -1;
+    if (cp_ok && total >= 64) {
+        uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(total));
+        const int32_t rfd = elf_buf ? usr::open(ring, "/fs/bin/pietest", abi::kOpenRead) : -1;
+        size_t rtot = 0;
+        if (rfd >= 0) {
+            while (rtot < total) {
+                const size_t chunk = (total - rtot > 1536) ? 1536 : (total - rtot);
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd),
+                                            0, static_cast<uint32_t>(chunk), 0, 229);
+                rd.flags = abi::kSqeFlagShm;
+                rd.aux[0] = shm_id;
+                rd.offset = 2560;
+                rd.aux[1] = rtot;
+                while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+                for (size_t i = 0; i < chunk; ++i) elf_buf[rtot + i] = static_cast<uint8_t>(shm_buf[2560 + i]);
+                rtot += chunk;
+            }
+            usr::close(ring, rfd);
+            abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(elf_buf),
+                                        static_cast<uint32_t>(rtot), abi::kSpawnElfBuf, 230);
+            const int32_t tid = usr::ring_call(ring, sp);
+            if (tid >= 0) rc = usr::wait(ring, tid);
+        }
+        if (elf_buf) usr::free(elf_buf);
+    }
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             (cp_ok && sync_ok && rc == 0)
+                 ? "[sh] rootfs_kpfs6 OK (sectors=1920 inodes=128 sync=OK pie_disk_exec=0)\n"
+                 : "[sh] rootfs_kpfs6 FAIL\n");
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -1901,6 +1978,14 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_schedtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "nstest")) {
         run_nstest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "rootfstest")) {
+        run_rootfstest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "sync")) {
+        char resp[64]{};
+        fs_ctl_cmd(ring, shm_id, shm_buf, "sync", resp, sizeof(resp));
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+        sh_print(ring, cons_fd, shm_id, shm_buf, resp);
+        sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
     } else if (starts_with(cmd, "nice ") && cmd[5] != '\0') {
         bool neg = (cmd[5] == '-');
         const char* p = neg ? cmd + 6 : cmd + 5;
@@ -2953,6 +3038,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "demandtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "schedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
