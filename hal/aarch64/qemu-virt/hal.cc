@@ -102,6 +102,19 @@ hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
     if (irq >= 128) return false;
+    if (irq >= 32) {
+        // Route SPI to CPU 0 in GICD_ITARGETSR (byte-accessible) and set priority in GICD_IPRIORITYR.
+        const uintptr_t target_reg = kGicdBase + 0x800 + (irq & ~3u);
+        const uint32_t shift = (irq & 3u) * 8u;
+        uint32_t t = mmio_read32(target_reg);
+        t = (t & ~(0xFFu << shift)) | (0x01u << shift);
+        mmio_write32(target_reg, t);
+
+        const uintptr_t prio_reg = kGicdBase + 0x400 + (irq & ~3u);
+        uint32_t p = mmio_read32(prio_reg);
+        p = (p & ~(0xFFu << shift)) | (0x80u << shift);
+        mmio_write32(prio_reg, p);
+    }
     mmio_write32(kGicdIsenabler + (irq / 32) * 4, 1u << (irq % 32));
     return true;
 }

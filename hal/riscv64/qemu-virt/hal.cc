@@ -65,6 +65,7 @@ constexpr size_t    kUserVirtSize = 2 * 1024 * 1024;       // 2 MiB per-process 
 constexpr size_t    kMaxAspaces = 12;
 
 uint32_t g_cpu_count = 1;
+hal::CpuId g_boot_hart = 0;
 uint64_t g_kernel_satp = 0;
 
 // Shared kernel L1 table (covers [0x80000000, 0xc0000000) with 2 MiB supervisor-only pages).
@@ -83,10 +84,11 @@ hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
     if (irq == 0 || irq >= 64) return false;
+    const uintptr_t ctx = 2u * g_boot_hart + 1u;
     *reinterpret_cast<volatile uint32_t*>(kPlicBase + irq * 4) = 1;
-    volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x2080 + (irq / 32) * 4);
+    volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
     *en |= (1u << (irq % 32));
-    *reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x201000) = 0;
+    *reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x200000 + ctx * 0x1000) = 0;
     asm volatile("csrs sie, %0" : : "r"(kSieSeie));
     return true;
 }
@@ -394,7 +396,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 [[noreturn]] void task_run_current() {
     const uint32_t cpu = current_cpu_id() & 1u;
     aspace_switch(g_current_aspace[cpu]);
-    const uintptr_t trap_sp = (cpu == 0)
+    const uintptr_t trap_sp = (current_cpu_id() == g_boot_hart)
         ? reinterpret_cast<uintptr_t>(_trap_stack_top)
         : reinterpret_cast<uintptr_t>(_secondary_trap_stack_top);
     asm volatile("csrs sie, %0" : : "r"(kSieStie | kSieSsie));
@@ -443,8 +445,9 @@ void ipi_send(hal::CpuId target_cpu) {
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
     // Restore authoritative kernel hart ID into tp from the per-core kernel stack.
-    const uintptr_t hart = (reinterpret_cast<uintptr_t>(frame) >=
-                            reinterpret_cast<uintptr_t>(_secondary_stack_bottom)) ? 1u : 0u;
+    const bool is_secondary = reinterpret_cast<uintptr_t>(frame) >=
+                              reinterpret_cast<uintptr_t>(_secondary_stack_bottom);
+    const uintptr_t hart = is_secondary ? (g_boot_hart ^ 1u) : g_boot_hart;
     asm volatile("mv tp, %0" : : "r"(hart));
 
     if (frame->scause == kScauseSSoft) {
@@ -456,11 +459,12 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     if (frame->scause == kScauseSExt) {
-        volatile uint32_t* claim = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x201004);
+        const uintptr_t ctx = 2u * g_boot_hart + 1u;
+        volatile uint32_t* claim = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x200000 + ctx * 0x1000 + 4);
         const uint32_t irq = *claim;
         if (irq != 0 && irq < 64) {
             // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
-            volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x2080 + (irq / 32) * 4);
+            volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
             *en &= ~(1u << (irq % 32));
             if (g_callbacks && g_callbacks->on_irq) {
                 g_callbacks->on_irq(irq);
@@ -518,6 +522,7 @@ extern "C" [[noreturn]] void hal_secondary_main(uintptr_t hart_id, uintptr_t ent
 }
 
 extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
+    g_boot_hart = static_cast<hal::CpuId>(hart_id);
     asm volatile("mv tp, %0" : : "r"(hart_id));
 
     discover_dtb(dtb_addr);

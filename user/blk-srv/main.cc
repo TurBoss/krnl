@@ -51,6 +51,11 @@ inline void mb() {
 
 #if defined(__i386__) || defined(__x86_64__)
 inline void io_w8(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
+inline uint8_t io_r8(uint16_t port) {
+    uint8_t v = 0;
+    asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
 inline void io_w16(uint16_t port, uint16_t val) { asm volatile("outw %0, %1" : : "a"(val), "Nd"(port)); }
 inline void io_w32(uint16_t port, uint32_t val) { asm volatile("outl %0, %1" : : "a"(val), "Nd"(port)); }
 inline uint16_t io_r16(uint16_t port) {
@@ -202,17 +207,23 @@ struct VirtioBlkDev {
     }
 
     void wait_completion(abi::IoRing& ring, volatile uint16_t* used_idx_ptr) {
-        if (!is_pci && irq_id != 0) {
+        if (irq_id != 0) {
             while (*used_idx_ptr == last_used_idx) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, irq_id, 0, 0, 0, 108));
                 ++irq_wakeups;
                 mb();
             }
-            const uint32_t isr = mmio_r32(mmio + 0x060); // VirtIO-MMIO InterruptStatus
-            if (isr != 0) {
-                mmio_w32(mmio + 0x064, isr); // VirtIO-MMIO InterruptACK
+            if (is_pci) {
+#if defined(__i386__) || defined(__x86_64__)
+                (void)io_r8(static_cast<uint16_t>(io_port + 0x13)); // VirtIO-PCI ISR read-to-clear
+#endif
+            } else {
+                const uint32_t isr = mmio_r32(mmio + 0x060); // VirtIO-MMIO InterruptStatus
+                if (isr != 0) {
+                    mmio_w32(mmio + 0x064, isr); // VirtIO-MMIO InterruptACK
+                }
             }
-            // Drain any already-latched IRQ so PLIC/GICv2 is unmasked for the next op.
+            // Drain any already-latched IRQ so PIC/PLIC/GICv2 is unmasked for the next op.
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 109));
             return;
         }

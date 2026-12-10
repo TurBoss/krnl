@@ -20,6 +20,21 @@ extern const uint8_t g_mod_tmpfs_srv_end[];
 void hal_gdt_flush(uint32_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp);
 void hal_irq0_entry();
+void hal_irq1_entry();
+void hal_irq2_entry();
+void hal_irq3_entry();
+void hal_irq4_entry();
+void hal_irq5_entry();
+void hal_irq6_entry();
+void hal_irq7_entry();
+void hal_irq8_entry();
+void hal_irq9_entry();
+void hal_irq10_entry();
+void hal_irq11_entry();
+void hal_irq12_entry();
+void hal_irq13_entry();
+void hal_irq14_entry();
+void hal_irq15_entry();
 void hal_syscall_entry();
 void hal_exc_gp_entry();
 void hal_exc_pf_entry();
@@ -146,8 +161,13 @@ uint32_t g_mem_region_count = 0;
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
-    if (irq >= 8) return false;
-    outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
+    if (irq >= 16) return false;
+    if (irq < 8) {
+        outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
+    } else {
+        outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << 2)));
+        outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) & ~(1u << (irq - 8))));
+    }
     return true;
 }
 
@@ -304,7 +324,13 @@ void init_idt_and_pic() {
     for (uint16_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(i), hal_exc_default_entry, 0x8E);
     set_idt_gate(13, hal_exc_gp_entry, 0x8E);
     set_idt_gate(14, hal_exc_pf_entry, 0x8E);
-    set_idt_gate(0x20, hal_irq0_entry, 0x8E);
+    void (*const irq_entries[16])() = {
+        hal_irq0_entry, hal_irq1_entry, hal_irq2_entry, hal_irq3_entry,
+        hal_irq4_entry, hal_irq5_entry, hal_irq6_entry, hal_irq7_entry,
+        hal_irq8_entry, hal_irq9_entry, hal_irq10_entry, hal_irq11_entry,
+        hal_irq12_entry, hal_irq13_entry, hal_irq14_entry, hal_irq15_entry,
+    };
+    for (uint8_t i = 0; i < 16; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
     set_idt_gate(0x80, hal_syscall_entry, 0xEE);
 
     g_idt_ptr.limit = sizeof(g_idt) - 1;
@@ -446,7 +472,8 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32
     outl(0xCFC, val);
 }
 
-uint32_t probe_virtio_pci_io(uint16_t target_device_id) {
+uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
+    if (out_irq) *out_irq = 0;
     for (uint8_t slot = 0; slot < 32; ++slot) {
         const uint32_t id = pci_read32(0, slot, 0, 0x00);
         const uint16_t vendor = static_cast<uint16_t>(id & 0xFFFFu);
@@ -455,7 +482,9 @@ uint32_t probe_virtio_pci_io(uint16_t target_device_id) {
             const uint32_t bar0 = pci_read32(0, slot, 0, 0x10);
             if ((bar0 & 1u) != 0) {
                 const uint32_t cmd = pci_read32(0, slot, 0, 0x04);
-                pci_write32(0, slot, 0, 0x04, cmd | 0x05u); // I/O Space + Bus Master
+                pci_write32(0, slot, 0, 0x04, (cmd | 0x05u) & ~(1u << 10)); // I/O Space + Bus Master + IRQ enable
+                const uint32_t irq_line = pci_read32(0, slot, 0, 0x3C) & 0xFFu;
+                if (out_irq && irq_line > 0 && irq_line < 16) *out_irq = irq_line;
                 return bar0 & ~3u;
             }
         }
@@ -473,6 +502,20 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         g_pit_ticks += g_pit_armed_delta;
         outb(kPic1Cmd, 0x20);
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (g_current_task) *frame = *g_current_task;
+        return;
+    }
+
+    if (frame->vector >= 0x21 && frame->vector <= 0x2F) {
+        const uint32_t irq = frame->vector - 0x20;
+        if (irq < 8) {
+            outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
+        } else {
+            outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) | (1u << (irq - 8))));
+            outb(kPic2Cmd, 0x20);
+        }
+        outb(kPic1Cmd, 0x20);
+        if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (g_current_task) *frame = *g_current_task;
         return;
     }
@@ -571,6 +614,11 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .shutdown = shutdown,
     };
 
+    uint32_t blk_irq = 0;
+    uint32_t net_irq = 0;
+    const uint32_t blk_io = probe_virtio_pci_io(0x1001, &blk_irq);
+    const uint32_t net_io = probe_virtio_pci_io(0x1000, &net_irq);
+
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
@@ -592,10 +640,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .console_phys = 0,
         .blk_mmio_phys = 0,
         .net_mmio_phys = 0,
-        .blk_io_port = probe_virtio_pci_io(0x1001),
-        .net_io_port = probe_virtio_pci_io(0x1000),
-        .blk_irq = 0,
-        .net_irq = 0,
+        .blk_io_port = blk_io,
+        .net_io_port = net_io,
+        .blk_irq = blk_irq,
+        .net_irq = net_irq,
         .arch_name = "i386",
         .platform_name = "pc-bios",
     };

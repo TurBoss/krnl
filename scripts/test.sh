@@ -119,7 +119,7 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.3 dns_(rx|tx)=1 rx_repost=[2-9]"; then
+        if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.3 dns_(rx|tx)=1 rx_repost=[2-9] irq=[1-9]"; then
             echo "FAIL (${arch}): missing real UDP DNS / RX replenishment output"
             echo "--- Full output ---"
             echo "${out}"

@@ -4,6 +4,21 @@
 .global hal_gdt_flush
 .global hal_enter_user_mode_asm
 .global hal_irq0_entry
+.global hal_irq1_entry
+.global hal_irq2_entry
+.global hal_irq3_entry
+.global hal_irq4_entry
+.global hal_irq5_entry
+.global hal_irq6_entry
+.global hal_irq7_entry
+.global hal_irq8_entry
+.global hal_irq9_entry
+.global hal_irq10_entry
+.global hal_irq11_entry
+.global hal_irq12_entry
+.global hal_irq13_entry
+.global hal_irq14_entry
+.global hal_irq15_entry
 .global hal_syscall_entry
 .global hal_exc_gp_entry
 .global hal_exc_pf_entry
@@ -50,10 +65,29 @@ hal_enter_user_mode_asm:
     mov %r8, %rdi
     iretq
 
-hal_irq0_entry:
-    pushq $0              /* dummy error code */
-    pushq $0x20           /* vector 0x20 = PIT IRQ 0 */
+.macro IRQ_STUB num vec
+hal_irq\num\()_entry:
+    pushq $0
+    pushq $\vec
     jmp hal_trap_common
+.endm
+
+IRQ_STUB 0, 0x20
+IRQ_STUB 1, 0x21
+IRQ_STUB 2, 0x22
+IRQ_STUB 3, 0x23
+IRQ_STUB 4, 0x24
+IRQ_STUB 5, 0x25
+IRQ_STUB 6, 0x26
+IRQ_STUB 7, 0x27
+IRQ_STUB 8, 0x28
+IRQ_STUB 9, 0x29
+IRQ_STUB 10, 0x2A
+IRQ_STUB 11, 0x2B
+IRQ_STUB 12, 0x2C
+IRQ_STUB 13, 0x2D
+IRQ_STUB 14, 0x2E
+IRQ_STUB 15, 0x2F
 
 hal_syscall_entry:
     pushq $0              /* dummy error code */

@@ -278,7 +278,7 @@ struct VirtioNetDev {
         notify_queue(0);
     }
 
-    void tx_frame(const uint8_t* frame, size_t frame_len) {
+    void tx_frame(abi::IoRing& ring, const uint8_t* frame, size_t frame_len) {
         constexpr uint32_t kTxBufOff = 0x1800; // Past 4 * 1536 = 0x1800 RX buffers
         auto* buf = reinterpret_cast<volatile uint8_t*>(pkt_va + kTxBufOff);
         for (size_t i = 0; i < hdr_len; ++i) buf[i] = 0;
@@ -300,14 +300,46 @@ struct VirtioNetDev {
         mb();
         notify_queue(1);
 
-        while (*used_idx_ptr == txq.last_used_idx) {
-            mb();
+        if (irq_id != 0) {
+            while (*used_idx_ptr == txq.last_used_idx) {
+                wait_rx_irq(ring);
+            }
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 109)) > 0) {
+                ++irq_wakeups;
+                ack_irq();
+            }
+        } else {
+            while (*used_idx_ptr == txq.last_used_idx) {
+                mb();
+            }
         }
         mb();
         txq.last_used_idx = *used_idx_ptr;
     }
 
     uint32_t rx_reposted = 0;
+    uint32_t irq_id = 0;
+    uint32_t irq_wakeups = 0;
+
+    void ack_irq() {
+        if (is_pci) {
+#if defined(__i386__) || defined(__x86_64__)
+            (void)io_r8(static_cast<uint16_t>(io_port + 0x13)); // VirtIO-PCI ISR read-to-clear
+#endif
+        } else if (mmio != 0) {
+            const uint32_t isr = mmio_r32(mmio + 0x060);
+            if (isr != 0) mmio_w32(mmio + 0x064, isr);
+        }
+    }
+
+    void wait_rx_irq(abi::IoRing& ring) {
+        if (irq_id == 0) return;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, irq_id, 0, 0, 0, 108));
+        ++irq_wakeups;
+        ack_irq();
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 109));
+        mb();
+    }
 
     void repost_rx_desc(uint16_t desc_id) {
         if (desc_id >= 4) return;
@@ -321,7 +353,7 @@ struct VirtioNetDev {
         ++rx_reposted;
     }
 
-    bool resolve_arp_gateway(uint8_t gw_mac_out[6]) {
+    bool resolve_arp_gateway(abi::IoRing& ring, uint8_t gw_mac_out[6]) {
         // Send ARP request: who-has 10.0.2.2 tell 10.0.2.15
         uint8_t arp[60]{};
         for (size_t i = 0; i < 6; ++i) arp[i] = 0xFF;        // Dst: broadcast
@@ -338,7 +370,7 @@ struct VirtioNetDev {
         // THA = 00:00:00:00:00:00
         arp[38] = 10; arp[39] = 0; arp[40] = 2; arp[41] = 2;  // TPA: 10.0.2.2
 
-        tx_frame(arp, sizeof(arp));
+        tx_frame(ring, arp, sizeof(arp));
 
         // Wait for QEMU SLIRP ARP reply over RX DMA.
         auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
@@ -346,6 +378,9 @@ struct VirtioNetDev {
 
         for (uint32_t spins = 0; spins < 5000000u; ++spins) {
             mb();
+            if (*used_idx_ptr == rxq.last_used_idx && irq_id != 0 && spins < 8) {
+                wait_rx_irq(ring);
+            }
             while (*used_idx_ptr != rxq.last_used_idx) {
                 const uint32_t slot = rxq.last_used_idx % rxq.qsz;
                 const uint32_t desc_id = used_ring[slot].id;
@@ -372,7 +407,7 @@ struct VirtioNetDev {
         return false;
     }
 
-    void send_udp_probe(const uint8_t gw_mac[6]) {
+    void send_udp_probe(abi::IoRing& ring, const uint8_t gw_mac[6]) {
         static constexpr char kPayload[] = "krnl-udp-ping";
         constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
         constexpr size_t kUdpLen = 8 + kPayloadLen;
@@ -413,10 +448,10 @@ struct VirtioNetDev {
             udp[8 + i] = static_cast<uint8_t>(kPayload[i]);
         }
 
-        tx_frame(pkt, kFrameLen);
+        tx_frame(ring, pkt, kFrameLen);
     }
 
-    bool ping_gateway(const uint8_t gw_mac[6]) {
+    bool ping_gateway(abi::IoRing& ring, const uint8_t gw_mac[6]) {
         static constexpr char kPayload[] = "krnl-icmp-echo";
         constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
         constexpr size_t kIcmpLen = 8 + kPayloadLen;
@@ -452,12 +487,15 @@ struct VirtioNetDev {
         icmp[2] = static_cast<uint8_t>((icmp_csum >> 8) & 0xFF);
         icmp[3] = static_cast<uint8_t>(icmp_csum & 0xFF);
 
-        tx_frame(pkt, kFrameLen);
+        tx_frame(ring, pkt, kFrameLen);
 
         auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
         auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
         for (uint32_t spins = 0; spins < 5000000u; ++spins) {
             mb();
+            if (*used_idx_ptr == rxq.last_used_idx && irq_id != 0 && spins < 8) {
+                wait_rx_irq(ring);
+            }
             while (*used_idx_ptr != rxq.last_used_idx) {
                 const uint32_t slot = rxq.last_used_idx % rxq.qsz;
                 const uint32_t desc_id = used_ring[slot].id;
@@ -483,7 +521,7 @@ struct VirtioNetDev {
     }
 
     // Real wire RFC 1035 UDP DNS query to QEMU user-net DNS (10.0.2.3:53).
-    bool query_dns_server(const uint8_t gw_mac[6]) {
+    bool query_dns_server(abi::IoRing& ring, const uint8_t gw_mac[6]) {
         // Minimal DNS query for "localhost" (QTYPE=A, QCLASS=IN), ID=0x4B52.
         static constexpr uint8_t kDnsQuery[] = {
             0x4B, 0x52, // ID
@@ -528,7 +566,7 @@ struct VirtioNetDev {
         udp[6] = 0; udp[7] = 0;
         for (size_t i = 0; i < kDnsLen; ++i) udp[8 + i] = kDnsQuery[i];
 
-        tx_frame(pkt, kFrameLen);
+        tx_frame(ring, pkt, kFrameLen);
 
         auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
         auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
@@ -702,20 +740,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     if (ok) {
+        if (net.irq != 0 &&
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, net.irq, 0, 0, 0, 107)) == 0) {
+            dev.irq_id = net.irq;
+        }
         size_t pos = append_mac(mac_str, 0, dev.mac);
         pos = usr::append_str(mac_str, pos, " (tx=1)");
         mac_str[pos] = '\0';
 
         uint8_t gw_mac[6]{};
-        if (dev.resolve_arp_gateway(gw_mac)) {
-            dev.send_udp_probe(gw_mac);
+        if (dev.resolve_arp_gateway(ring, gw_mac)) {
+            dev.send_udp_probe(ring, gw_mac);
             size_t apos = 0;
             apos = usr::append_str(arp_str, apos, "gw=10.0.2.2 mac=");
             apos = append_mac(arp_str, apos, gw_mac);
             apos = usr::append_str(arp_str, apos, " udp_tx=1");
             arp_str[apos] = '\0';
 
-            if (dev.ping_gateway(gw_mac)) {
+            if (dev.ping_gateway(ring, gw_mac)) {
                 static constexpr char kPingOk[] = "10.0.2.2 icmp_echo_reply seq=1 ok";
                 for (size_t i = 0; i < sizeof(kPingOk); ++i) ping_str[i] = kPingOk[i];
             } else {
@@ -723,15 +765,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 for (size_t i = 0; i < sizeof(kPingTo); ++i) ping_str[i] = kPingTo[i];
             }
 
-            if (dev.query_dns_server(gw_mac)) {
+            if (dev.query_dns_server(ring, gw_mac)) {
                 size_t dpos = 0;
                 dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_rx=1 rx_repost=");
                 dpos = usr::append_uint(dns_str, dpos, dev.rx_reposted);
+                dpos = usr::append_str(dns_str, dpos, " irq=");
+                dpos = usr::append_uint(dns_str, dpos, dev.irq_wakeups);
                 dns_str[dpos] = '\0';
             } else {
                 size_t dpos = 0;
                 dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_tx=1 rx_repost=");
                 dpos = usr::append_uint(dns_str, dpos, dev.rx_reposted);
+                dpos = usr::append_str(dns_str, dpos, " irq=");
+                dpos = usr::append_uint(dns_str, dpos, dev.irq_wakeups);
                 dns_str[dpos] = '\0';
             }
         } else {
