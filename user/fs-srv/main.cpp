@@ -29,7 +29,6 @@ uint32_t parse_octal(const char* s, size_t n) {
 }
 
 bool name_matches(const char* tar_name, const char* target) {
-    // Allow optional leading "./" in tar archive paths.
     if (tar_name[0] == '.' && tar_name[1] == '/') {
         tar_name += 2;
     }
@@ -37,6 +36,19 @@ bool name_matches(const char* tar_name, const char* target) {
         if (*tar_name++ != *target++) return false;
     }
     return *tar_name == '\0' && *target == '\0';
+}
+
+void copy_line(char* dst, size_t dst_cap, size_t* out_len, const char* src, uint32_t fsize) {
+    size_t n = fsize < (dst_cap - 1) ? fsize : (dst_cap - 1);
+    for (size_t i = 0; i < n; ++i) {
+        if (src[i] == '\n' || src[i] == '\r') {
+            n = i;
+            break;
+        }
+        dst[i] = src[i];
+    }
+    dst[n] = '\0';
+    *out_len = n;
 }
 
 uintptr_t fs_shm_va() {
@@ -76,7 +88,7 @@ bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 0;
-    rd.aux[1] = sector; // Sector index passed via file_offset
+    rd.aux[1] = sector;
     return usr::ring_call(ring, rd) >= 0;
 }
 
@@ -96,11 +108,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id), shm_va, 4096, 0, 11));
     char* shm_buf = reinterpret_cast<char*>(shm_va);
 
-    // Scan USTAR archive on /dev/blk0 for "etc/motd".
     char motd[128];
     size_t motd_len = 0;
+    char version[128];
+    size_t version_len = 0;
+    char ls_buf[192];
+    size_t ls_len = 0;
     for (size_t i = 0; i < sizeof(motd); ++i) motd[i] = 0;
+    for (size_t i = 0; i < sizeof(version); ++i) version[i] = 0;
+    for (size_t i = 0; i < sizeof(ls_buf); ++i) ls_buf[i] = 0;
 
+    // Scan multi-sector USTAR archive on /dev/blk0.
     uint32_t sector = 0;
     for (uint32_t entries = 0; entries < 16; ++entries) {
         if (!read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sector)) {
@@ -110,22 +128,34 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (hdr->name[0] == '\0') {
             break;
         }
+        char entry_name[64];
+        size_t en = 0;
+        const char* raw_name = hdr->name;
+        if (raw_name[0] == '.' && raw_name[1] == '/') raw_name += 2;
+        while (en < sizeof(entry_name) - 1 && raw_name[en] != '\0') {
+            entry_name[en] = raw_name[en];
+            ++en;
+        }
+        entry_name[en] = '\0';
+
         const uint32_t fsize = parse_octal(hdr->size, sizeof(hdr->size));
         const uint32_t data_sectors = (fsize + 511) / 512;
 
-        if (name_matches(hdr->name, "etc/motd") && fsize > 0) {
+        // Append filename to /fs/ls listing.
+        if (en > 0 && ls_len + en + 2 < sizeof(ls_buf)) {
+            if (ls_len > 0) ls_buf[ls_len++] = ' ';
+            for (size_t i = 0; i < en; ++i) ls_buf[ls_len++] = entry_name[i];
+            ls_buf[ls_len] = '\0';
+        }
+
+        if (name_matches(entry_name, "etc/motd") && fsize > 0) {
             if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sector + 1)) {
-                motd_len = fsize < (sizeof(motd) - 1) ? fsize : (sizeof(motd) - 1);
-                for (size_t i = 0; i < motd_len; ++i) {
-                    if (shm_buf[i] == '\n' || shm_buf[i] == '\r') {
-                        motd_len = i;
-                        break;
-                    }
-                    motd[i] = shm_buf[i];
-                }
-                motd[motd_len] = '\0';
+                copy_line(motd, sizeof(motd), &motd_len, shm_buf, fsize);
             }
-            break;
+        } else if (name_matches(entry_name, "etc/version") && fsize > 0) {
+            if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sector + 1)) {
+                copy_line(version, sizeof(version), &version_len, shm_buf, fsize);
+            }
         }
         sector += 1 + data_sectors;
     }
@@ -136,32 +166,63 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (size_t i = 0; i < motd_len; ++i) motd[i] = kDefault[i];
         motd[motd_len] = '\0';
     }
+    if (version_len == 0) {
+        static constexpr char kDefVer[] = "krnl-fallback";
+        version_len = sizeof(kDefVer) - 1;
+        for (size_t i = 0; i < version_len; ++i) version[i] = kDefVer[i];
+        version[version_len] = '\0';
+    }
+    if (ls_len == 0) {
+        static constexpr char kDefLs[] = "etc/motd etc/version (fallback)";
+        ls_len = sizeof(kDefLs) - 1;
+        for (size_t i = 0; i < ls_len; ++i) ls_buf[i] = kDefLs[i];
+        ls_buf[ls_len] = '\0';
+    }
 
-    // Serve /etc/motd to clients via Plan 9 IPC.
     static constexpr char kMotdPath[] = "/etc/motd";
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                          reinterpret_cast<uintptr_t>(kMotdPath),
-                                                          sizeof(kMotdPath) - 1, 0, 102));
+    static constexpr char kVerPath[]  = "/etc/version";
+    static constexpr char kLsPath[]   = "/fs/ls";
+    const int32_t ep_motd = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kMotdPath),
+                                                               sizeof(kMotdPath) - 1, 0, 102));
+    const int32_t ep_ver  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kVerPath),
+                                                               sizeof(kVerPath) - 1, 0, 103));
+    const int32_t ep_ls   = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kLsPath),
+                                                               sizeof(kLsPath) - 1, 0, 104));
 
     abi::IpcMsg msg;
     for (;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             static_cast<uint32_t>(ep),
+                                                             abi::kIpcRecvAny,
                                                              reinterpret_cast<uintptr_t>(&msg),
-                                                             sizeof(msg), 0, 104));
+                                                             sizeof(msg), 0, 105));
         if (r > 0) {
+            const char* src = motd;
+            size_t src_len = motd_len;
+            if (static_cast<int32_t>(msg.reserved) == ep_ver) {
+                src = version;
+                src_len = version_len;
+            } else if (static_cast<int32_t>(msg.reserved) == ep_ls) {
+                src = ls_buf;
+                src_len = ls_len;
+            } else {
+                (void)ep_motd;
+            }
+
             if (msg.shm_id != 0) {
                 char* dst = map_client_shm(ring, msg.shm_id);
                 if (dst) {
-                    size_t n = motd_len < msg.len ? motd_len : msg.len;
+                    size_t n = src_len < msg.len ? src_len : msg.len;
                     for (size_t i = 0; i < n; ++i) {
-                        dst[msg.shm_offset + i] = motd[i];
+                        dst[msg.shm_offset + i] = src[i];
                     }
                     if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                 }
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                               0, 0, abi::kErrOk, 105));
+                                               0, 0, abi::kErrOk, 106));
         }
     }
 }

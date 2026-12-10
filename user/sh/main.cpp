@@ -35,6 +35,45 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     usr::ring_call(ring, zc);
 }
 
+void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
+    int32_t fd = abi::kErrNoEnt;
+    while (fd < 0) fd = usr::p9_open(ring, path, abi::kOpenRead);
+    char* buf = shm_buf + 2560;
+    buf[0] = '\0';
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 128, 0, 51);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = shm_id;
+    rd.offset = 2560;
+    usr::ring_call(ring, rd);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
+
+    char line[192];
+    size_t pos = 0;
+    pos = usr::append_str(line, pos, "[sh] ");
+    pos = usr::append_str(line, pos, buf);
+    pos = usr::append_str(line, pos, "\n");
+    line[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+}
+
+void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, const char* text) {
+    int32_t fd = abi::kErrNoEnt;
+    while (fd < 0) fd = usr::p9_open(ring, path, abi::kOpenWrite);
+    char* buf = shm_buf + 3072;
+    size_t n = 0;
+    while (text[n] != '\0' && n < 200) {
+        buf[n] = text[n];
+        ++n;
+    }
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                0, static_cast<uint32_t>(n), 0, 53);
+    wr.flags = abi::kSqeFlagShm;
+    wr.aux[0] = shm_id;
+    wr.offset = 3072;
+    usr::ring_call(ring, wr);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 54));
+}
+
 void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
              uint32_t shm_id, char* shm_buf, const char* cmd) {
     char line[160];
@@ -45,25 +84,18 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     line[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, line);
 
-    if (cmd_eq(cmd, "cat /etc/motd") || cmd_eq(cmd, "cat /net/mac")) {
-        const char* path = cmd_eq(cmd, "cat /etc/motd") ? "/etc/motd" : "/net/mac";
-        int32_t fd = abi::kErrNoEnt;
-        while (fd < 0) fd = usr::p9_open(ring, path, abi::kOpenRead);
-        char* buf = shm_buf + 2560;
-        buf[0] = '\0';
-        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 64, 0, 51);
-        rd.flags = abi::kSqeFlagShm;
-        rd.aux[0] = shm_id;
-        rd.offset = 2560;
-        usr::ring_call(ring, rd);
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
-
-        pos = 0;
-        pos = usr::append_str(line, pos, "[sh] ");
-        pos = usr::append_str(line, pos, buf);
-        pos = usr::append_str(line, pos, "\n");
-        line[pos] = '\0';
-        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    if (cmd_eq(cmd, "ls")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/ls");
+    } else if (cmd_eq(cmd, "cat /etc/motd")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/etc/motd");
+    } else if (cmd_eq(cmd, "cat /etc/version")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/etc/version");
+    } else if (cmd_eq(cmd, "echo hello tmpfs > /tmp/note")) {
+        write_path(ring, shm_id, shm_buf, "/tmp/note", "hello from Plan 9 tmpfs!");
+    } else if (cmd_eq(cmd, "cat /tmp/note")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/tmp/note");
+    } else if (cmd_eq(cmd, "cat /net/mac")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/mac");
     } else if (cmd_eq(cmd, "ticks")) {
         uint64_t t = 0;
         usr::p9_read(ring, ticks_fd, &t, sizeof(t));
@@ -92,7 +124,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     char* shm_buf = reinterpret_cast<char*>(shm_va);
 
     // Execute built-in Plan 9 shell session commands.
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/version");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello tmpfs > /tmp/note");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/mac");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");

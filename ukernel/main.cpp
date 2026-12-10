@@ -143,8 +143,8 @@ enum class TaskState : uint8_t {
 };
 
 constexpr size_t kMaxFds = 8;
-constexpr size_t kMaxTasks = 10;
-constexpr size_t kMaxServices = 10;
+constexpr size_t kMaxTasks = 12;
+constexpr size_t kMaxServices = 16;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kServiceQueueCap = 8;
 
@@ -203,9 +203,11 @@ bool any_pending_service_msgs() {
 }
 
 void wake_service_waiters(uint32_t svc_idx) {
+    const uint32_t owner = g_services[svc_idx].owner_task_idx;
     for (size_t i = 0; i < g_task_count; ++i) {
         if (g_tasks[i].state == TaskState::kBlocked &&
-            g_tasks[i].blocked_svc_idx == static_cast<int32_t>(svc_idx)) {
+            (g_tasks[i].blocked_svc_idx == static_cast<int32_t>(svc_idx) ||
+             (g_tasks[i].blocked_svc_idx == -2 && i == owner))) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_svc_idx = -1;
         }
@@ -496,6 +498,27 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
+    if (sqe.len < sizeof(abi::IpcMsg)) {
+        return abi::kErrInval;
+    }
+    if (sqe.handle == abi::kIpcRecvAny) {
+        for (size_t i = 0; i < kMaxServices; ++i) {
+            ServiceEndpoint& svc = g_services[i];
+            if (svc.active && svc.owner_task_idx == g_current_idx && svc.head != svc.tail) {
+                abi::IpcMsg msg = svc.queue[svc.head % kServiceQueueCap];
+                msg.reserved = static_cast<uint32_t>(i);
+                if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &msg, sizeof(msg))) {
+                    return abi::kErrPerm;
+                }
+                ++svc.head;
+                return static_cast<int32_t>(sizeof(msg));
+            }
+        }
+        t->state = TaskState::kBlocked;
+        t->blocked_svc_idx = -2;
+        t->blocked_req_id = 0;
+        return abi::kErrAgain;
+    }
     if (sqe.handle >= kMaxServices || !g_services[sqe.handle].active) {
         return abi::kErrBadFd;
     }
@@ -503,16 +526,14 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
     if (svc.owner_task_idx != g_current_idx) {
         return abi::kErrPerm;
     }
-    if (sqe.len < sizeof(abi::IpcMsg)) {
-        return abi::kErrInval;
-    }
     if (svc.head == svc.tail) {
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = static_cast<int32_t>(sqe.handle);
         t->blocked_req_id = 0;
         return abi::kErrAgain;
     }
-    const abi::IpcMsg& msg = svc.queue[svc.head % kServiceQueueCap];
+    abi::IpcMsg msg = svc.queue[svc.head % kServiceQueueCap];
+    msg.reserved = sqe.handle;
     if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &msg, sizeof(msg))) {
         return abi::kErrPerm;
     }
@@ -1032,6 +1053,7 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     spawn_elf_task(boot, 3, "net-srv", kCapNet | kCapServer, true);
     spawn_elf_task(boot, 4, "hello", 0, false);
     spawn_elf_task(boot, 5, "sh", 0, false);
+    spawn_elf_task(boot, 6, "tmpfs-srv", kCapServer, true);
 
     g_current_idx = 0;
     ops.task_set_current(&g_tasks[0].ctx, g_tasks[0].aspace);

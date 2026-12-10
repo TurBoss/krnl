@@ -15,6 +15,8 @@ extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 extern const uint8_t g_mod_sh_start[];
 extern const uint8_t g_mod_sh_end[];
+extern const uint8_t g_mod_tmpfs_srv_start[];
+extern const uint8_t g_mod_tmpfs_srv_end[];
 
 void hal_trap_entry();
 void hal_secondary_start();
@@ -76,7 +78,7 @@ uint32_t g_aspace_count = 0;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
-hal::BootModule g_boot_modules[6];
+hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
     if (irq == 0 || irq >= 64) return false;
@@ -527,6 +529,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .data = g_mod_sh_start,
         .size = static_cast<size_t>(g_mod_sh_end - g_mod_sh_start),
     };
+    g_boot_modules[6] = hal::BootModule{
+        .name = "tmpfs-srv",
+        .data = g_mod_tmpfs_srv_start,
+        .size = static_cast<size_t>(g_mod_tmpfs_srv_end - g_mod_tmpfs_srv_start),
+    };
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -566,7 +573,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 6,
+        .module_count = 7,
         .cpu_count = g_cpu_count,
         .console_kind = 1, // kConsole16550Mmio
         .console_io_port = 0,

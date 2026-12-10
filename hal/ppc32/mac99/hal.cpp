@@ -14,6 +14,8 @@ extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 extern const uint8_t g_mod_sh_start[];
 extern const uint8_t g_mod_sh_end[];
+extern const uint8_t g_mod_tmpfs_srv_start[];
+extern const uint8_t g_mod_tmpfs_srv_end[];
 
 void hal_vec_dsi();
 void hal_vec_isi();
@@ -43,7 +45,7 @@ alignas(65536) uint32_t g_htab[16384];
 uint32_t g_aspace_count = 0;
 
 hal::MemRegion g_mem_regions[1];
-hal::BootModule g_boot_modules[6];
+hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 inline uint8_t mmio_r8(uintptr_t addr) {
     uint8_t v = *reinterpret_cast<volatile uint8_t*>(addr);
@@ -351,7 +353,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
     g_boot_modules[2] = hal::BootModule{"fs-srv",   g_mod_fs_srv_start,   static_cast<size_t>(g_mod_fs_srv_end - g_mod_fs_srv_start)};
     g_boot_modules[3] = hal::BootModule{"net-srv",  g_mod_net_srv_start,  static_cast<size_t>(g_mod_net_srv_end - g_mod_net_srv_start)};
     g_boot_modules[4] = hal::BootModule{"hello",    g_mod_hello_start,    static_cast<size_t>(g_mod_hello_end - g_mod_hello_start)};
-    g_boot_modules[5] = hal::BootModule{"sh",       g_mod_sh_start,       static_cast<size_t>(g_mod_sh_end - g_mod_sh_start)};
+    g_boot_modules[5] = hal::BootModule{"sh",        g_mod_sh_start,        static_cast<size_t>(g_mod_sh_end - g_mod_sh_start)};
+    g_boot_modules[6] = hal::BootModule{"tmpfs-srv", g_mod_tmpfs_srv_start, static_cast<size_t>(g_mod_tmpfs_srv_end - g_mod_tmpfs_srv_start)};
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -391,7 +394,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .mem_regions = g_mem_regions,
         .mem_region_count = 1,
         .modules = g_boot_modules,
-        .module_count = 6,
+        .module_count = 7,
         .cpu_count = 1,
         .console_kind = 4, // kConsoleEsccMmio
         .console_io_port = 0,

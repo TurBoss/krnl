@@ -13,8 +13,13 @@ for arch in "${TARGETS[@]}"; do
         "\[ukernel\] spawned task #0 \(cons-srv\)" \
         "\[ukernel\] spawned task #3 \(net-srv\)" \
         "\[ukernel\] spawned task #5 \(sh\)" \
+        "\[ukernel\] spawned task #6 \(tmpfs-srv\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
+        '\[sh\] \$ ls' \
         '\[sh\] \$ cat /etc/motd' \
+        '\[sh\] \$ cat /etc/version' \
+        '\[sh\] \$ cat /tmp/note' \
+        '\[sh\] hello from Plan 9 tmpfs!' \
         '\[sh\] \$ cat /net/mac' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
@@ -44,6 +49,18 @@ for arch in "${TARGETS[@]}"; do
         fi
         if ! echo "${out}" | grep -Eq "\[sh\] Welcome to krnl Plan 9 USTAR FS!"; then
             echo "FAIL (${arch}): missing sh cat /etc/motd output"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "\[sh\] etc/motd etc/version"; then
+            echo "FAIL (${arch}): missing sh ls multi-file output"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "\[sh\] krnl 0\.16 \(Plan 9 multi-server microkernel\)"; then
+            echo "FAIL (${arch}): missing sh cat /etc/version output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1

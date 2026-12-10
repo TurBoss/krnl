@@ -45,3 +45,10 @@ g_mod_hello_end:
 g_mod_sh_start:
     .incbin "sh.elf"
 g_mod_sh_end:
+
+.balign 16
+.global g_mod_tmpfs_srv_start
+.global g_mod_tmpfs_srv_end
+g_mod_tmpfs_srv_start:
+    .incbin "tmpfs-srv.elf"
+g_mod_tmpfs_srv_end:

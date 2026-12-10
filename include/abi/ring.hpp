@@ -7,6 +7,7 @@ namespace abi {
 
 inline constexpr uint32_t kRingCapacity = 16; // Power of two
 inline constexpr uint32_t kRingMask = kRingCapacity - 1;
+inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint
 
 enum class Syscall : uint32_t {
     kRingEnter = 1, // arg0 = user ring addr, arg1 = flags

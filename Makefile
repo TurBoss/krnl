@@ -126,6 +126,7 @@ USER_ELFS := \
 	$(USER_DIR)/blk-srv.elf \
 	$(USER_DIR)/fs-srv.elf \
 	$(USER_DIR)/net-srv.elf \
+	$(USER_DIR)/tmpfs-srv.elf \
 	$(USER_DIR)/hello.elf \
 	$(USER_DIR)/sh.elf
 
@@ -174,16 +175,18 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-build/disk.img:
-	@mkdir -p build/rootfs/etc
-	@printf 'Welcome to krnl Plan 9 USTAR FS!\n' > build/rootfs/etc/motd
-	@tar --format=ustar -C build/rootfs -cf $@ etc/motd
-	@truncate -s 65536 $@
-
 run: $(TARGET) build/disk.img
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
 
 endif
+
+build/disk.img: Makefile
+	@rm -rf build/rootfs
+	@mkdir -p build/rootfs/etc
+	@printf 'Welcome to krnl Plan 9 USTAR FS!\n' > build/rootfs/etc/motd
+	@printf 'krnl 0.16 (Plan 9 multi-server microkernel)\n' > build/rootfs/etc/version
+	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
+	@truncate -s 65536 $@
 
 # Standalone per-ISA user-space ELF binaries.
 $(USER_DIR)/cons-srv.elf: user/cons-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
@@ -215,6 +218,11 @@ $(USER_DIR)/sh.elf: user/sh/main.cpp user/common/ring_client.hpp include/abi/rin
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cpp -o $(USER_DIR)/sh.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o
+
+$(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/tmpfs-srv/main.cpp -o $(USER_DIR)/tmpfs-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)
