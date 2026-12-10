@@ -30,3 +30,18 @@ _start:
 3:
     wfe
     b    3b
+
+.global hal_secondary_start
+/*
+ * Entry for secondary CPU from PSCI CPU_ON in EL1:
+ *   x0 = context_id (entry function pointer)
+ */
+hal_secondary_start:
+    msr  daifset, #0xf
+    adrp x1, _secondary_stack_top
+    add  x1, x1, :lo12:_secondary_stack_top
+    mov  sp, x1
+    bl   hal_secondary_main
+4:
+    wfe
+    b    4b

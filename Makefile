@@ -23,7 +23,7 @@ else ifeq ($(ARCH),aarch64)
   USER_AFLAGS := -mcpu=cortex-a57 -mgeneral-regs-only
   USER_LD     := user/user64.ld
   QEMU        := qemu-system-aarch64
-  QEMUFLAGS   := -machine virt -cpu cortex-a57 -nographic -m 128M
+  QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp 2 -nographic -m 128M
 else ifeq ($(ARCH),x86)
   PLATFORM    ?= pc-bios
   TRIPLE      := i686-unknown-none-elf

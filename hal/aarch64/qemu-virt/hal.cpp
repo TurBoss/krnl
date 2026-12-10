@@ -7,6 +7,7 @@ extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 
 void hal_vectors();
+void hal_secondary_start();
 [[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
 }
 
@@ -20,6 +21,7 @@ constexpr uint32_t  kUartFrTxff = 1u << 5;
 constexpr uintptr_t kGicdBase      = 0x08000000;
 constexpr uintptr_t kGicdCtlr      = kGicdBase + 0x000;
 constexpr uintptr_t kGicdIsenabler = kGicdBase + 0x100;
+constexpr uintptr_t kGicdSgir      = kGicdBase + 0xF00;
 
 constexpr uintptr_t kGiccBase = 0x08010000;
 constexpr uintptr_t kGiccCtlr = kGiccBase + 0x000;
@@ -27,7 +29,16 @@ constexpr uintptr_t kGiccPmr  = kGiccBase + 0x004;
 constexpr uintptr_t kGiccIar  = kGiccBase + 0x00C;
 constexpr uintptr_t kGiccEoir = kGiccBase + 0x010;
 
+constexpr uint32_t kIpiSgi   = 0;
 constexpr uint32_t kTimerIrq = 30;
+
+uint32_t g_cpu_count = 1;
+
+inline hal::CpuId current_cpu_id() {
+    uint64_t mpidr;
+    asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    return static_cast<hal::CpuId>(mpidr & 0xFFu);
+}
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L1[64] (64 GiB)
 constexpr size_t    kUserVirtSize = 2 * 1024 * 1024;
@@ -106,6 +117,9 @@ bool cstr_eq(const char* a, const char* b) {
 void discover_dtb_memory(uintptr_t dtb_addr) {
     g_mem_region_count = 0;
     const uintptr_t reserved_end = 0x40600000;
+    if (dtb_addr == 0) {
+        dtb_addr = 0x40000000; // QEMU virt places DTB at start of RAM when booting ELF directly
+    }
 
     if (dtb_addr != 0) {
         const auto* hdr = reinterpret_cast<const uint32_t*>(dtb_addr);
@@ -116,19 +130,26 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
             const char* strings = reinterpret_cast<const char*>(dtb_addr + off_strings);
 
             bool in_memory_node = false;
+            bool in_cpus_node = false;
+            uint32_t dtb_cpus = 0;
             int depth = 0;
             for (;;) {
                 const uint32_t token = bswap32(*p++);
                 if (token == 1) {
                     const char* name = reinterpret_cast<const char*>(p);
                     if (depth == 1 && cstr_starts_with(name, "memory")) in_memory_node = true;
+                    else if (depth == 1 && cstr_eq(name, "cpus")) in_cpus_node = true;
+                    else if (depth == 2 && in_cpus_node && cstr_starts_with(name, "cpu@")) ++dtb_cpus;
                     ++depth;
                     size_t len = 0;
                     while (name[len] != '\0') ++len;
                     p += (len + 4) / 4;
                 } else if (token == 2) {
                     --depth;
-                    if (depth <= 1) in_memory_node = false;
+                    if (depth <= 1) {
+                        in_memory_node = false;
+                        in_cpus_node = false;
+                    }
                 } else if (token == 3) {
                     const uint32_t len = bswap32(*p++);
                     const uint32_t nameoff = bswap32(*p++);
@@ -154,6 +175,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                     break;
                 }
             }
+            if (dtb_cpus > 0) g_cpu_count = dtb_cpus;
         }
     }
 
@@ -261,7 +283,7 @@ void phys_zero(hal::PhysAddr pa, size_t len) {
 
 void init_gicv2() {
     mmio_write32(kGicdCtlr, 1);
-    mmio_write32(kGicdIsenabler, 1u << kTimerIrq);
+    mmio_write32(kGicdIsenabler, (1u << kTimerIrq) | (1u << kIpiSgi));
     mmio_write32(kGiccPmr, 0xFF);
     mmio_write32(kGiccCtlr, 1);
 }
@@ -326,10 +348,28 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     hal_enter_user_mode_asm(g_current_task->elr_el1, g_current_task->sp_el0, g_current_task->x[0]);
 }
 
-bool cpu_start(hal::CpuId /*target_cpu*/, void (* /*entry*/)(hal::CpuId)) { return false; }
-void ipi_send(hal::CpuId /*target_cpu*/) {}
+// PSCI CPU_ON (0xC4000003) via HVC.
+bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
+    register uint64_t x0 asm("x0") = 0xC4000003ULL;
+    register uint64_t x1 asm("x1") = static_cast<uint64_t>(target_cpu);
+    register uint64_t x2 asm("x2") = reinterpret_cast<uint64_t>(&hal_secondary_start);
+    register uint64_t x3 asm("x3") = reinterpret_cast<uint64_t>(entry);
+    asm volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return x0 == 0;
+}
+
+// GICv2 Software Generated Interrupt (SGI 0) to target CPU.
+void ipi_send(hal::CpuId target_cpu) {
+    asm volatile("dsb ishst" ::: "memory");
+    mmio_write32(kGicdSgir, (1u << (16u + target_cpu)) | kIpiSgi);
+}
+
 [[noreturn]] void halt() { for (;;) asm volatile("wfe"); }
-[[noreturn]] void cpu_idle() { halt(); }
+
+[[noreturn]] void cpu_idle() {
+    asm volatile("msr daifclr, #2; isb"); // Unmask IRQ
+    for (;;) asm volatile("wfi");
+}
 
 [[noreturn]] void shutdown() {
     register uint64_t x0 asm("x0") = 0x84000008ULL;
@@ -346,7 +386,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
     if (kind == 1 || kind == 3) {
         const uint32_t iar = mmio_read32(kGiccIar);
         const uint32_t irq = iar & 0x3FFu;
-        if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
+        if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
+            g_callbacks->on_ipi(current_cpu_id());
+        } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
         }
         mmio_write32(kGiccEoir, iar);
@@ -375,9 +417,32 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
     halt();
 }
 
+extern "C" [[noreturn]] void hal_secondary_main(uintptr_t entry_ptr) {
+    // Enable the same 39-bit EL1 MMU configuration on secondary core.
+    const uint64_t mair = 0x000000000000FF00ULL;
+    const uint64_t tcr = (25ULL << 0) | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) |
+                         (0ULL << 14) | (1ULL << 23) | (2ULL << 32);
+    asm volatile("msr mair_el1, %0" : : "r"(mair));
+    asm volatile("msr tcr_el1, %0" : : "r"(tcr));
+    asm volatile("msr ttbr0_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&g_kern_l1[0])));
+    uint64_t sctlr;
+    asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
+    asm volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
+
+    asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
+    mmio_write32(kGicdIsenabler, 1u << kIpiSgi);
+    mmio_write32(kGiccPmr, 0xFF);
+    mmio_write32(kGiccCtlr, 1);
+
+    auto entry = reinterpret_cast<void (*)(hal::CpuId)>(entry_ptr);
+    entry(current_cpu_id());
+    cpu_idle();
+}
+
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
-    discover_dtb_memory(dtb_addr);
     init_aarch64_mmu();
+    discover_dtb_memory(dtb_addr);
     init_gicv2();
 
     asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
@@ -430,7 +495,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
         .module_count = 2,
-        .cpu_count = 1,
+        .cpu_count = g_cpu_count,
         .console_kind = 2, // kConsolePl011Mmio
         .console_io_port = 0,
         .console_phys = kUartBase,

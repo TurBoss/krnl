@@ -29,8 +29,13 @@ SECTIONS
 
     . = ALIGN(16);
     _stack_bottom = .;
-    . += 32768; /* 32 KiB EL1 kernel stack */
+    . += 32768; /* 32 KiB EL1 boot stack */
     _stack_top = .;
+
+    . = ALIGN(16);
+    _secondary_stack_bottom = .;
+    . += 16384; /* 16 KiB EL1 secondary CPU stack */
+    _secondary_stack_top = .;
 
     . = ALIGN(4096);
     _kernel_end = .;

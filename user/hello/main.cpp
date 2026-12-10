@@ -57,12 +57,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
     }
 
+    // Exercise cross-core multi-kernel Plan 9 service (/dev/remote -> Core 1) when available.
+    uint32_t remote_val = 0;
+    const int32_t remote_fd = usr::p9_open(ring, "/dev/remote", abi::kOpenRead);
+    if (remote_fd >= 0) {
+        usr::p9_read(ring, remote_fd, &remote_val, sizeof(remote_val));
+        usr::queue_close(ring, remote_fd, 19);
+    }
+
     // Write final message at offset 256 in the same zero-copy shared page.
     size_t pos2 = 0;
     pos2 = usr::append_str(shm_buf + 256, pos2, "[user #");
     pos2 = usr::append_uint(shm_buf + 256, pos2, task_id);
     pos2 = usr::append_str(shm_buf + 256, pos2, "] Done at ticks=");
     pos2 = usr::append_uint(shm_buf + 256, pos2, ticks);
+    if (remote_fd >= 0) {
+        pos2 = usr::append_str(shm_buf + 256, pos2, " remote_core1=");
+        pos2 = usr::append_uint(shm_buf + 256, pos2, remote_val);
+    }
     pos2 = usr::append_str(shm_buf + 256, pos2, "\n");
 
     abi::Sqe zc2 = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),

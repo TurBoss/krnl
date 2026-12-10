@@ -29,9 +29,15 @@ for arch in "${TARGETS[@]}"; do
         fi
     done
 
-    if [[ "${arch}" == "riscv64" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" ]]; then
         if ! echo "${out}" | grep -Eq "\[smp\] core 0 <-> core 1 inter-core IPI ping/pong OK \(reply=0x1235\)"; then
             echo "FAIL (${arch}): missing SMP inter-core ping/pong"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "remote_core1=[12]"; then
+            echo "FAIL (${arch}): missing cross-core /dev/remote read"
             echo "--- Full output ---"
             echo "${out}"
             exit 1

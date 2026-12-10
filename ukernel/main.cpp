@@ -57,6 +57,7 @@ InterCoreRing g_ic_to_core1;
 InterCoreRing g_ic_to_core0;
 uint32_t g_core1_online = 0;
 uint32_t g_core1_ipi_count = 0;
+uint32_t g_core1_remote_reads = 0;
 
 void kwrite(const char* s) {
     size_t len = 0;
@@ -116,6 +117,7 @@ enum class FdKind : uint8_t {
     kNone    = 0,
     kService = 1, // Bound to a user-space server endpoint
     kTicks   = 2,
+    kRemote  = 3, // Cross-core multi-kernel service on Core 1
 };
 
 struct FdEntry {
@@ -270,6 +272,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe) {
     if (str_eq(path, sqe.len, "/dev/ticks")) {
         return alloc_fd(t, FdKind::kTicks, 0, sqe.op_flags);
     }
+    if (str_eq(path, sqe.len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
+        return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
+    }
     return abi::kErrNoEnt;
 }
 
@@ -339,6 +344,25 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(sizeof(ticks));
+    }
+    if (fd.kind == FdKind::kRemote) {
+        if (sqe.len < sizeof(uint32_t)) {
+            return abi::kErrInval;
+        }
+        g_ic_to_core1.push(InterCoreMsg{
+            .kind = 3, // kRemoteRead
+            .from_cpu = g_boot->boot_cpu_id,
+            .payload = t->id,
+            .reserved = 0,
+        });
+        g_hal->ipi_send(1);
+        InterCoreMsg reply{};
+        while (!g_ic_to_core0.pop(reply)) {
+        }
+        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &reply.payload, sizeof(uint32_t))) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(sizeof(uint32_t));
     }
     return abi::kErrNotImpl;
 }
@@ -552,10 +576,14 @@ void on_ipi(hal::CpuId cpu_id) {
         __atomic_fetch_add(&g_core1_ipi_count, 1, __ATOMIC_RELAXED);
         InterCoreMsg msg{};
         while (g_ic_to_core1.pop(msg)) {
+            uint32_t reply_val = msg.payload + 1;
+            if (msg.kind == 3) { // kRemoteRead
+                reply_val = ++g_core1_remote_reads;
+            }
             InterCoreMsg reply{
-                .kind = 2, // kPong
+                .kind = 2, // kPong / kRemoteReply
                 .from_cpu = cpu_id,
-                .payload = msg.payload + 1,
+                .payload = reply_val,
                 .reserved = 0,
             };
             g_ic_to_core0.push(reply);
