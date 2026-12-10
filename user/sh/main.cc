@@ -1892,7 +1892,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             usr::close(ring, dfd);
             if (dn >= 4) {
                 px_val = abi::rd_le32(reinterpret_cast<const uint8_t*>(scratch + 64));
-                ok = (px_val == 0x00112233u && ctl_info[0] == '3' && ctl_info[1] == '2' && ctl_info[2] == '0');
+                ok = (px_val == 0x00112233u && ctl_info[0] >= '1' && ctl_info[0] <= '9');
             }
         }
     }

@@ -2852,6 +2852,47 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         g_hal->task_grant_io(&t->ctx);
         return abi::kErrOk;
     }
+    if (sqe.op_flags == 6) {
+        // Boot/firmware-initialized framebuffer passthrough (e.g., UEFI GOP).
+        if ((t->caps & kCapConsole) == 0) {
+            return abi::kErrPerm;
+        }
+        if (sqe.len < sizeof(abi::FbBootInfo)) {
+            return abi::kErrInval;
+        }
+        abi::FbBootInfo info{};
+        if (g_boot->fb_phys != 0 && g_boot->fb_width > 0 && g_boot->fb_height > 0 &&
+            g_boot->fb_pitch >= g_boot->fb_width * 4u) {
+            constexpr size_t kMaxFbPages = 192u; // 768 KiB window [0x40000..0x100000) inside 2 MiB user VA
+            const size_t total_bytes = static_cast<size_t>(g_boot->fb_pitch) * g_boot->fb_height;
+            size_t pages = (total_bytes + 4095u) / 4096u;
+            if (pages > kMaxFbPages) pages = kMaxFbPages;
+            const hal::PhysAddr fb_pa = g_boot->fb_phys & ~0xFFFULL;
+            const hal::VirtAddr fb_va = g_boot->user_vbase + 0x40000u;
+            for (size_t p = 0; p < pages; ++p) {
+                if (!g_hal->aspace_map_page(t->aspace, fb_va + p * 4096u, fb_pa + p * 4096u,
+                                            hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+                    return abi::kErrNoMem;
+                }
+            }
+            const uint32_t mapped = static_cast<uint32_t>(pages * 4096u);
+            uint32_t eff_h = g_boot->fb_height;
+            if (static_cast<uint64_t>(g_boot->fb_pitch) * eff_h > mapped) {
+                eff_h = mapped / g_boot->fb_pitch;
+            }
+            info.fb_va = static_cast<uint64_t>(fb_va);
+            info.width = g_boot->fb_width;
+            info.height = eff_h;
+            info.pitch = g_boot->fb_pitch;
+            info.bpp = g_boot->fb_bpp ? g_boot->fb_bpp : 32u;
+            info.mapped_bytes = mapped;
+            info.present = 1;
+        }
+        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+            return abi::kErrPerm;
+        }
+        return abi::kErrOk;
+    }
 
     if ((t->caps & kCapConsole) == 0) {
         return abi::kErrPerm;

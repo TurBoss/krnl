@@ -68,8 +68,9 @@ void fb_fill_rect(fb::FbDev* dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h
     if (x + w > dev->width) w = dev->width - x;
     if (y + h > dev->height) h = dev->height - y;
     const uint32_t px = abi::cpu_to_le32(rgb & 0x00FFFFFFu);
+    const uint32_t stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
     for (uint32_t row = y; row < y + h; ++row) {
-        volatile uint32_t* line = dev->pixels + row * dev->width;
+        volatile uint32_t* line = dev->pixels + row * stride;
         for (uint32_t col = x; col < x + w; ++col) {
             line[col] = px;
         }

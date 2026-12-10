@@ -53,6 +53,30 @@ struct EfiBootServices {
     void *reserved, *register_protocol_notify, *locate_handle, *locate_device_path;
     void *install_configuration_table, *load_image, *start_image, *exit, *unload_image;
     EfiStatus (*exit_boot_services)(EfiHandle, uint64_t);
+    void *get_next_monotonic_count, *stall, *set_watchdog_timer;
+    void *connect_controller, *disconnect_controller;
+    void *open_protocol, *close_protocol, *open_protocol_info;
+    void *protocols_per_handle, *locate_handle_buffer;
+    EfiStatus (*locate_protocol)(const void* guid, void* registration, void** iface);
+};
+
+struct EfiGopModeInfo {
+    uint32_t version, horizontal_res, vertical_res, pixel_format;
+    uint32_t red_mask, green_mask, blue_mask, reserved_mask;
+    uint32_t pixels_per_scan_line;
+};
+
+struct EfiGopMode {
+    uint32_t max_mode, mode;
+    EfiGopModeInfo* info;
+    uint64_t size_of_info;
+    uint64_t fb_base;
+    uint64_t fb_size;
+};
+
+struct EfiGop {
+    void *query_mode, *set_mode, *blt;
+    EfiGopMode* mode;
 };
 
 struct EfiSystemTable {
@@ -567,6 +591,28 @@ void ipi_send(hal::CpuId target_cpu) {
 }
 
 alignas(16) uint8_t g_efi_mmap_buf[16384];
+uint64_t g_gop_fb_phys = 0;
+uint32_t g_gop_fb_w = 0, g_gop_fb_h = 0, g_gop_fb_pitch = 0, g_gop_fb_bpp = 0;
+
+void probe_uefi_gop(EfiSystemTable* st) {
+    if (!st || !st->boot_services || !st->boot_services->locate_protocol) return;
+    static constexpr uint8_t kGopGuid[16] = {
+        0xDE, 0xA9, 0x42, 0x90, 0xDC, 0x23, 0x38, 0x4A,
+        0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A,
+    };
+    void* iface = nullptr;
+    if (st->boot_services->locate_protocol(kGopGuid, nullptr, &iface) != 0 || !iface) return;
+    auto* gop = static_cast<EfiGop*>(iface);
+    if (!gop->mode || !gop->mode->info || gop->mode->fb_base == 0) return;
+    const auto* mi = gop->mode->info;
+    if (mi->horizontal_res == 0 || mi->vertical_res == 0 || mi->pixels_per_scan_line < mi->horizontal_res) return;
+    if (mi->pixel_format > 1u) return; // Only RGBX/BGRX 32bpp linear framebuffers
+    g_gop_fb_phys  = gop->mode->fb_base;
+    g_gop_fb_w     = mi->horizontal_res;
+    g_gop_fb_h     = mi->vertical_res;
+    g_gop_fb_pitch = mi->pixels_per_scan_line * 4u;
+    g_gop_fb_bpp   = 32u;
+}
 
 void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
     EfiBootServices* bs = st->boot_services;
@@ -744,6 +790,7 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
 }
 
 extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_table) {
+    probe_uefi_gop(system_table);
     exit_uefi_boot_services(image_handle, system_table);
     asm volatile("cli");
 
@@ -821,6 +868,11 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .net_irq = 0,
         .arch_name = "x86_64",
         .platform_name = "efi",
+        .fb_phys = g_gop_fb_phys,
+        .fb_width = g_gop_fb_w,
+        .fb_height = g_gop_fb_h,
+        .fb_pitch = g_gop_fb_pitch,
+        .fb_bpp = g_gop_fb_bpp,
     };
 
     kern_main(ops, boot);

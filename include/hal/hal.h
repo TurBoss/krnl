@@ -77,6 +77,11 @@ struct BootInfo {
     uint32_t net_irq;          // Hardware IRQ of VirtIO net device (or 0)
     const char* arch_name;
     const char* platform_name;
+    PhysAddr fb_phys = 0;      // Boot/firmware-initialized linear framebuffer PA (or 0)
+    uint32_t fb_width = 0;
+    uint32_t fb_height = 0;
+    uint32_t fb_pitch = 0;     // Bytes per scanline
+    uint32_t fb_bpp = 0;       // Bits per pixel
 };
 
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.

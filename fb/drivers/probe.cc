@@ -39,6 +39,9 @@ uintptr_t mem_fb_va_base() {
 } // namespace
 
 FbDev* probe_fb(abi::IoRing& ring) {
+    // 0. Prefer firmware/bootloader-initialized framebuffer (e.g., UEFI GOP) at boot resolution.
+    if (FbDev* d = probe_boot_fb(ring)) return d;
+
     // 1. Scan /dev/pci against the registered display driver table.
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (pfd >= 0) {

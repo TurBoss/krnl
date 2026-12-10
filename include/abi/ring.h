@@ -127,6 +127,16 @@ struct BlkDevInfo {
     uint32_t reserved;
 };
 
+struct FbBootInfo {
+    uint64_t fb_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t bpp;
+    uint32_t mapped_bytes;
+    uint32_t present;
+};
+
 struct StatInfo {
     uint32_t inode;
     uint32_t kind;   // 1 = file, 2 = directory

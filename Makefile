@@ -483,7 +483,12 @@ $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/drivers/hid_drv.h $(USER_DIR)/h
 
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
+	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_bochs.o
+
+$(USER_DIR)/fb_boot.o: fb/drivers/boot-fb/driver.cc fb/drivers/fb_drv.h user/common/ring_client.h include/abi/ring.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ifb -c $< -o $@
 
 $(USER_DIR)/fb_probe.o: fb/drivers/probe.cc fb/drivers/fb_drv.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)

@@ -17,6 +17,7 @@ struct FbDev {
     size_t fb_bytes = 0;
 };
 
+FbDev* probe_boot_fb(abi::IoRing& ring);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_fb(abi::IoRing& ring);
 
