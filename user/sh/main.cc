@@ -137,7 +137,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                                                            sizeof(kMntNote) - 1, 0, 167));
     const int32_t after = usr::open(ring, "/mnt/disk/persist", abi::kOpenRead);
     const bool ok = (rm1 == abi::kErrOk && rm2 == abi::kErrOk && ru1 == abi::kErrOk && ru2 == abi::kErrOk &&
-                     cmd_eq(fbuf, "persistent-disk-ok") && starts_with(tbuf, "hello from Plan 9 tmpfs!") &&
+                     cmd_eq(fbuf, "persistent-disk-ok") && starts_with(tbuf, "hello from planB tmpfs!") &&
                      after == abi::kErrNoEnt && srv_ls[0] != '\0');
     sh_print(ring, cons_fd, shm_id, shm_buf,
              ok ? "[sh] srv_mount OK (srv=fs,tmpfs mount_read=OK umount=ENOENT)\n"
@@ -1538,7 +1538,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     } else if (starts_with(cmd, "rm ") && cmd[3] != '\0') {
         usr::unlink(ring, cmd + 3);
     } else if (cmd_eq(cmd, "echo hello tmpfs > /tmp/note")) {
-        write_path(ring, shm_id, shm_buf, "/tmp/note", "hello from Plan 9 tmpfs!");
+        write_path(ring, shm_id, shm_buf, "/tmp/note", "hello from planB tmpfs!");
     } else if (cmd_eq(cmd, "ping 10.0.2.2")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/ping");
     } else if (cmd_eq(cmd, "smptest")) {
@@ -2738,7 +2738,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
 #ifdef KRNL_INTERACTIVE
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
-             "\n[sh] krnl Plan 9 interactive shell (type 'help', or 'exit' to shutdown)\n");
+             "\n[sh] krnl planB interactive shell (type 'help', or 'exit' to shutdown)\n");
     for (;;) {
         sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "krnl$ ");
         char rx_cmd[128];

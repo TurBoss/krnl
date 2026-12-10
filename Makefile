@@ -222,8 +222,8 @@ endif
 $(DISK_IMG): Makefile
 	@rm -rf build/rootfs
 	@mkdir -p build/rootfs/etc
-	@printf 'Welcome to krnl Plan 9 USTAR FS!\n' > build/rootfs/etc/motd
-	@printf 'krnl 0.16 (Plan 9 multi-server microkernel)\n' > build/rootfs/etc/version
+	@printf 'Welcome to krnl planB USTAR FS!\n' > build/rootfs/etc/motd
+	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > build/rootfs/etc/version
 	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
 	@truncate -s 262144 $@
 

@@ -33,7 +33,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] \$ cat /etc/motd' \
         '\[sh\] \$ cat /etc/version' \
         '\[sh\] \$ cat /tmp/note' \
-        '\[sh\] hello from Plan 9 tmpfs!' \
+        '\[sh\] hello from planB tmpfs!' \
         '\[sh\] \$ cat /net/mac' \
         '\[sh\] \$ cat /net/arp' \
         '\[sh\] \$ ping 10\.0\.2\.2' \
@@ -175,7 +175,7 @@ for arch in "${TARGETS[@]}"; do
     fi
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
-        if ! echo "${out}" | grep -Eq "\[sh\] Welcome to krnl Plan 9 USTAR FS!"; then
+        if ! echo "${out}" | grep -Eq "\[sh\] Welcome to krnl planB USTAR FS!"; then
             echo "FAIL (${arch}): missing sh cat /etc/motd output"
             echo "--- Full output ---"
             echo "${out}"
@@ -187,7 +187,7 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "\[sh\] krnl 0\.16 \(Plan 9 multi-server microkernel\)"; then
+        if ! echo "${out}" | grep -Eq "\[sh\] krnl 0\.16 \(planB multi-server microkernel\)"; then
             echo "FAIL (${arch}): missing sh cat /etc/version output"
             echo "--- Full output ---"
             echo "${out}"
