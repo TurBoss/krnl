@@ -136,13 +136,35 @@ struct NetQueue {
     uint16_t last_used_idx = 0;
 };
 
+struct E1000RxDesc {
+    uint64_t addr;
+    uint16_t length;
+    uint16_t checksum;
+    uint8_t  status;
+    uint8_t  errors;
+    uint16_t special;
+};
+
+struct E1000TxDesc {
+    uint64_t addr;
+    uint16_t length;
+    uint8_t  cso;
+    uint8_t  cmd;
+    uint8_t  status;
+    uint8_t  css;
+    uint16_t special;
+};
+
 struct VirtioNetDev {
     bool is_pci = false;
     bool is_pci_mmio = false;
+    bool is_e1000 = false;
     uintptr_t mmio = 0;
     uint16_t io_port = 0;
     size_t hdr_len = 12;
     uint8_t mac[6]{};
+    uint32_t e1000_tx_tail = 0;
+    uint32_t e1000_rx_cur = 0;
 
     NetQueue rxq;
     NetQueue txq;
@@ -218,6 +240,122 @@ struct VirtioNetDev {
 
         mmio_w32(mmio + kVirtioStatus, 1u | 2u | 8u | 4u); // DRIVER_OK
         post_rx_buffers();
+        return true;
+    }
+
+    bool init_e1000(abi::IoRing& ring, uintptr_t mmio_va) {
+        if (mmio_va == 0) return false;
+        is_pci = false;
+        is_pci_mmio = false;
+        is_e1000 = true;
+        mmio = mmio_va;
+        hdr_len = 0;
+        e1000_tx_tail = 0;
+        e1000_rx_cur = 0;
+
+        auto e_r32 = [&](uintptr_t off) -> uint32_t {
+            return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off));
+        };
+        auto e_w32 = [&](uintptr_t off, uint32_t v) {
+            *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
+            mb();
+        };
+
+        // Disable interrupts, reset MAC cleanly, and set link-up (SLU | ASDE).
+        e_w32(0x00D8, 0xFFFFFFFFu); // IMC
+        e_w32(0x0100, 0);           // RCTL = 0 (disable RX)
+        e_w32(0x0400, 0);           // TCTL = 0 (disable TX)
+        e_w32(0x0000, e_r32(0x0000) | (1u << 26)); // CTRL.RST
+        for (int d = 0; d < 200; ++d) mb();
+        e_w32(0x00D8, 0xFFFFFFFFu); // IMC
+        e_w32(0x0000, (1u << 6) | (1u << 5)); // CTRL: SLU | ASDE
+
+        // Read MAC address from RAL0 (0x5400) / RAH0 (0x5404) (pre-populated by QEMU).
+        const uint32_t ral = e_r32(0x5400);
+        const uint32_t rah = e_r32(0x5404);
+        mac[0] = static_cast<uint8_t>(ral & 0xFFu);
+        mac[1] = static_cast<uint8_t>((ral >> 8) & 0xFFu);
+        mac[2] = static_cast<uint8_t>((ral >> 16) & 0xFFu);
+        mac[3] = static_cast<uint8_t>((ral >> 24) & 0xFFu);
+        mac[4] = static_cast<uint8_t>(rah & 0xFFu);
+        mac[5] = static_cast<uint8_t>((rah >> 8) & 0xFFu);
+        if ((ral | (rah & 0xFFFFu)) == 0) {
+            // Fallback: read from EEPROM (EERD at 0x0014).
+            for (uint32_t w = 0; w < 3; ++w) {
+                e_w32(0x0014, 1u | (w << 8));
+                uint32_t v = 0;
+                for (int t = 0; t < 10000; ++t) {
+                    v = e_r32(0x0014);
+                    if ((v & (1u << 4)) != 0) break;
+                }
+                mac[w * 2]     = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                mac[w * 2 + 1] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            }
+        }
+
+        // Allocate DMA for RX descriptors (4K), TX descriptors (4K), and packet buffers (16K).
+        const uintptr_t base = dma_va_base();
+        rxq.va = base;
+        txq.va = base + 0x1000;
+        pkt_va = base + 0x2000;
+
+        auto alloc_dma = [&](uintptr_t va, size_t len, uint64_t* out_pa) -> bool {
+            uint64_t pa = 0;
+            abi::Sqe sq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, static_cast<uint32_t>(len), 0, 114);
+            sq.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+            if (usr::ring_call(ring, sq) != 0 || pa == 0) return false;
+            *out_pa = pa;
+            return true;
+        };
+        if (!alloc_dma(rxq.va, 4096, &rxq.pa) ||
+            !alloc_dma(txq.va, 4096, &txq.pa) ||
+            !alloc_dma(pkt_va, 16384, &pkt_pa)) {
+            return false;
+        }
+
+        // Setup 8-entry RX descriptor ring (128 bytes).
+        auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(rxq.va);
+        for (uint32_t i = 0; i < 8; ++i) {
+            rxd[i].addr = abi::cpu_to_le64(pkt_pa + static_cast<uint64_t>(i) * 1536u);
+            rxd[i].length = 0;
+            rxd[i].checksum = 0;
+            rxd[i].status = 0;
+            rxd[i].errors = 0;
+            rxd[i].special = 0;
+        }
+        e_w32(0x2800, static_cast<uint32_t>(rxq.pa & 0xFFFFFFFFu)); // RDBAL
+        e_w32(0x2804, static_cast<uint32_t>(rxq.pa >> 32));          // RDBAH
+        e_w32(0x2808, 8u * sizeof(E1000RxDesc));                     // RDLEN = 128
+        e_w32(0x2810, 0);                                            // RDH
+        // RCTL: EN | UPE | MPE | BAM | SECRC (2048B buffers)
+        e_w32(0x0100, (1u << 1) | (1u << 3) | (1u << 4) | (1u << 15) | (1u << 26));
+        e_w32(0x2818, 7);                                            // RDT (must be after RCTL.EN)
+
+        // Setup 8-entry TX descriptor ring (128 bytes).
+        auto* txd = reinterpret_cast<volatile E1000TxDesc*>(txq.va);
+        for (uint32_t i = 0; i < 8; ++i) {
+            txd[i].addr = 0;
+            txd[i].length = 0;
+            txd[i].cso = 0;
+            txd[i].cmd = 0;
+            txd[i].status = 1; // DD
+            txd[i].css = 0;
+            txd[i].special = 0;
+        }
+        e_w32(0x3800, static_cast<uint32_t>(txq.pa & 0xFFFFFFFFu)); // TDBAL
+        e_w32(0x3804, static_cast<uint32_t>(txq.pa >> 32));          // TDBAH
+        e_w32(0x3808, 8u * sizeof(E1000TxDesc));                     // TDLEN = 128
+        e_w32(0x3810, 0);                                            // TDH
+        e_w32(0x3818, 0);                                            // TDT
+        e_w32(0x0400, (1u << 1) | (1u << 3) | (0x10u << 4) | (0x40u << 12)); // TCTL
+        e_w32(0x0410, 10u | (8u << 10) | (6u << 20));                // TIPG
+
+        // Disable interrupt moderation (ITR/RDTR/RADV=0) and enable RX interrupts.
+        e_w32(0x00C4, 0); // ITR
+        e_w32(0x2820, 0); // RDTR
+        e_w32(0x282C, 0); // RADV
+        (void)e_r32(0x00C0); // clear ICR
+        e_w32(0x00D0, (1u << 7) | (1u << 6) | (1u << 2)); // IMS: RXT0 | RXO | LSC
         return true;
     }
 
@@ -336,6 +474,23 @@ struct VirtioNetDev {
         pin.aux[0] = reinterpret_cast<uintptr_t>(&payload_pa);
         if (usr::ring_call(ring, pin) != 0 || payload_pa == 0) return false;
 
+        if (is_e1000) {
+            auto* txd = reinterpret_cast<volatile E1000TxDesc*>(txq.va);
+            const uint32_t idx = e1000_tx_tail;
+            txd[idx].addr = abi::cpu_to_le64(payload_pa);
+            txd[idx].length = abi::cpu_to_le16(static_cast<uint16_t>(frame_len));
+            txd[idx].cso = 0;
+            txd[idx].cmd = (1u << 0) | (1u << 1) | (1u << 3);
+            txd[idx].status = 0;
+            txd[idx].css = 0;
+            txd[idx].special = 0;
+            e1000_tx_tail = (idx + 1u) & 7u;
+            mb();
+            *reinterpret_cast<volatile uint32_t*>(mmio + 0x3818) = abi::cpu_to_le32(e1000_tx_tail);
+            while ((txd[idx].status & 1u) == 0) mb();
+            return true;
+        }
+
         constexpr uint32_t kTxBufOff = 0x1800;
         auto* buf = reinterpret_cast<volatile uint8_t*>(pkt_va + kTxBufOff);
         for (size_t i = 0; i < hdr_len; ++i) buf[i] = 0;
@@ -374,6 +529,25 @@ struct VirtioNetDev {
     }
 
     void tx_frame(abi::IoRing& ring, const uint8_t* frame, size_t frame_len) {
+        if (is_e1000) {
+            constexpr uint32_t kTxBufOff = 0x3000;
+            auto* buf = reinterpret_cast<volatile uint8_t*>(pkt_va + kTxBufOff);
+            for (size_t i = 0; i < frame_len; ++i) buf[i] = frame[i];
+            auto* txd = reinterpret_cast<volatile E1000TxDesc*>(txq.va);
+            const uint32_t idx = e1000_tx_tail;
+            txd[idx].addr = abi::cpu_to_le64(pkt_pa + kTxBufOff);
+            txd[idx].length = abi::cpu_to_le16(static_cast<uint16_t>(frame_len));
+            txd[idx].cso = 0;
+            txd[idx].cmd = (1u << 0) | (1u << 1) | (1u << 3); // EOP | IFCS | RS
+            txd[idx].status = 0;
+            txd[idx].css = 0;
+            txd[idx].special = 0;
+            e1000_tx_tail = (idx + 1u) & 7u;
+            mb();
+            *reinterpret_cast<volatile uint32_t*>(mmio + 0x3818) = abi::cpu_to_le32(e1000_tx_tail);
+            while ((txd[idx].status & 1u) == 0) mb();
+            return;
+        }
         constexpr uint32_t kTxBufOff = 0x1800; // Past 4 * 1536 = 0x1800 RX buffers
         auto* buf = reinterpret_cast<volatile uint8_t*>(pkt_va + kTxBufOff);
         for (size_t i = 0; i < hdr_len; ++i) buf[i] = 0;
@@ -417,7 +591,9 @@ struct VirtioNetDev {
     uint32_t irq_wakeups = 0;
 
     void ack_irq() {
-        if (is_pci_mmio) {
+        if (is_e1000) {
+            (void)*reinterpret_cast<volatile uint32_t*>(mmio + 0x00C0); // ICR read-to-clear
+        } else if (is_pci_mmio) {
             (void)mmio_r8(mmio + 0x13);
         } else if (is_pci) {
 #if defined(__i386__) || defined(__x86_64__)
@@ -438,7 +614,44 @@ struct VirtioNetDev {
         mb();
     }
 
+    bool rx_has_pending() const {
+        if (is_e1000) {
+            const auto* rxd = reinterpret_cast<const volatile E1000RxDesc*>(rxq.va);
+            return (rxd[e1000_rx_cur].status & 1u) != 0;
+        }
+        const auto* used_idx_ptr = reinterpret_cast<const volatile uint16_t*>(rxq.va + rxq.used_off + 2);
+        return *used_idx_ptr != rxq.last_used_idx;
+    }
+
+    bool rx_pop(uint32_t* desc_id_out, uint32_t* rlen_out) {
+        if (is_e1000) {
+            auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(rxq.va);
+            if ((rxd[e1000_rx_cur].status & 1u) == 0) return false;
+            *desc_id_out = e1000_rx_cur;
+            *rlen_out = abi::le16_to_cpu(rxd[e1000_rx_cur].length);
+            e1000_rx_cur = (e1000_rx_cur + 1u) & 7u;
+            return true;
+        }
+        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
+        auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
+        if (*used_idx_ptr == rxq.last_used_idx) return false;
+        const uint32_t slot = rxq.last_used_idx % rxq.qsz;
+        *desc_id_out = used_ring[slot].id;
+        *rlen_out = used_ring[slot].len;
+        ++rxq.last_used_idx;
+        return true;
+    }
+
     void repost_rx_desc(uint16_t desc_id) {
+        if (is_e1000) {
+            if (desc_id >= 8) return;
+            auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(rxq.va);
+            rxd[desc_id].status = 0;
+            mb();
+            *reinterpret_cast<volatile uint32_t*>(mmio + 0x2818) = abi::cpu_to_le32(desc_id); // RDT
+            ++rx_reposted;
+            return;
+        }
         if (desc_id >= 4) return;
         auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 2);
         auto* avail_ring = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 4);
@@ -470,21 +683,19 @@ struct VirtioNetDev {
         tx_frame(ring, arp, sizeof(arp));
 
         // Wait for QEMU SLIRP ARP reply over RX DMA.
-        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
-        auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
-
         for (uint32_t spins = 0; spins < 5000000u; ++spins) {
             mb();
-            if (*used_idx_ptr == rxq.last_used_idx && irq_id != 0 && spins < 8) {
+            if (!rx_has_pending() && irq_id != 0 && spins < 8) {
                 wait_rx_irq(ring);
+            } else if (is_e1000 && !rx_has_pending() && spins < 120) {
+                int32_t sr = abi::kErrAgain;
+                while (sr == abi::kErrAgain) {
+                    sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
+                }
             }
-            while (*used_idx_ptr != rxq.last_used_idx) {
-                const uint32_t slot = rxq.last_used_idx % rxq.qsz;
-                const uint32_t desc_id = used_ring[slot].id;
-                const uint32_t rlen = used_ring[slot].len;
-                ++rxq.last_used_idx;
-
-                if (desc_id < 4 && rlen >= hdr_len + 42) {
+            uint32_t desc_id = 0, rlen = 0;
+            while (rx_pop(&desc_id, &rlen)) {
+                if (desc_id < (is_e1000 ? 8u : 4u) && rlen >= hdr_len + 42) {
                     const auto* f = reinterpret_cast<const volatile uint8_t*>(
                         pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
                     // Check EtherType == ARP (0x0806), OPER == Reply (0x0002), SPA == 10.0.2.2
@@ -586,20 +797,19 @@ struct VirtioNetDev {
 
         tx_frame(ring, pkt, kFrameLen);
 
-        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
-        auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
         for (uint32_t spins = 0; spins < 5000000u; ++spins) {
             mb();
-            if (*used_idx_ptr == rxq.last_used_idx && irq_id != 0 && spins < 8) {
+            if (!rx_has_pending() && irq_id != 0 && spins < 8) {
                 wait_rx_irq(ring);
+            } else if (is_e1000 && !rx_has_pending() && spins < 120) {
+                int32_t sr = abi::kErrAgain;
+                while (sr == abi::kErrAgain) {
+                    sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
+                }
             }
-            while (*used_idx_ptr != rxq.last_used_idx) {
-                const uint32_t slot = rxq.last_used_idx % rxq.qsz;
-                const uint32_t desc_id = used_ring[slot].id;
-                const uint32_t rlen = used_ring[slot].len;
-                ++rxq.last_used_idx;
-
-                if (desc_id < 4 && rlen >= hdr_len + 42) {
+            uint32_t desc_id = 0, rlen = 0;
+            while (rx_pop(&desc_id, &rlen)) {
+                if (desc_id < (is_e1000 ? 8u : 4u) && rlen >= hdr_len + 42) {
                     const auto* f = reinterpret_cast<const volatile uint8_t*>(
                         pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
                     // IPv4 (0x0800), proto=1 (ICMP), src=10.0.2.2, type=0 (Echo Reply), id=0x1234, seq=1
@@ -668,17 +878,17 @@ struct VirtioNetDev {
 
         tx_frame(ring, pkt, kFrameLen);
 
-        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
-        auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
         for (uint32_t spins = 0; spins < 5000000u; ++spins) {
             mb();
-            while (*used_idx_ptr != rxq.last_used_idx) {
-                const uint32_t slot = rxq.last_used_idx % rxq.qsz;
-                const uint32_t desc_id = used_ring[slot].id;
-                const uint32_t rlen = used_ring[slot].len;
-                ++rxq.last_used_idx;
-
-                if (desc_id < 4 && rlen >= hdr_len + 54) {
+            if (is_e1000 && !rx_has_pending() && spins < 40) {
+                int32_t sr = abi::kErrAgain;
+                while (sr == abi::kErrAgain) {
+                    sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
+                }
+            }
+            uint32_t desc_id = 0, rlen = 0;
+            while (rx_pop(&desc_id, &rlen)) {
+                if (desc_id < (is_e1000 ? 8u : 4u) && rlen >= hdr_len + 54) {
                     const auto* f = reinterpret_cast<const volatile uint8_t*>(
                         pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
                     // IPv4 UDP from 10.0.2.3:53, DNS ID=0x4B52, QR=1
@@ -807,19 +1017,14 @@ struct VirtioNetDev {
                         uint8_t* out_flags, uint32_t* out_seq,
                         char* out_payload = nullptr, size_t max_payload = 0, size_t* out_plen = nullptr) {
         if (out_plen) *out_plen = 0;
-        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
-        auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
         for (uint32_t spins = 0; spins < 500000u; ++spins) {
             mb();
-            if (*used_idx_ptr == rxq.last_used_idx && irq_id != 0 && spins < 2) {
+            if (!rx_has_pending() && irq_id != 0 && spins < 2) {
                 wait_rx_irq(ring);
             }
-            while (*used_idx_ptr != rxq.last_used_idx) {
-                const uint32_t slot = rxq.last_used_idx % rxq.qsz;
-                const uint32_t desc_id = used_ring[slot].id;
-                const uint32_t rlen = used_ring[slot].len;
-                ++rxq.last_used_idx;
-                if (desc_id < 4 && rlen >= hdr_len + 54) {
+            uint32_t desc_id = 0, rlen = 0;
+            while (rx_pop(&desc_id, &rlen)) {
+                if (desc_id < (is_e1000 ? 8u : 4u) && rlen >= hdr_len + 54) {
                     const auto* f = reinterpret_cast<const volatile uint8_t*>(
                         pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
                     if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 6 &&
@@ -1096,8 +1301,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
                     const uint16_t vend = hex_n(ln + 8, 4);
                     const uint16_t did  = hex_n(ln + 13, 4);
-                    if (vend == abi::kPciVendVirtio &&
-                        (did == abi::kPciDevVirtioNetLegacy || did == abi::kPciDevVirtioNetModern)) {
+                    if ((vend == abi::kPciVendVirtio &&
+                         (did == abi::kPciDevVirtioNetLegacy || did == abi::kPciDevVirtioNetModern)) ||
+                        (vend == abi::kPciVendIntel && did == abi::kPciDevIntelE1000)) {
                         const uint8_t bus  = static_cast<uint8_t>(hex_n(ln, 2));
                         const uint8_t slot = static_cast<uint8_t>(hex_n(ln + 3, 2));
                         const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
@@ -1107,7 +1313,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                    sizeof(pinfo), 3, 109);
                         q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
                         if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                            if (pinfo.bar0_is_io && pinfo.bar0_addr != 0) {
+                            if (vend == abi::kPciVendIntel && did == abi::kPciDevIntelE1000 && pinfo.mmio_va != 0) {
+                                ok = dev.init_e1000(ring, static_cast<uintptr_t>(pinfo.mmio_va));
+                            } else if (pinfo.bar0_is_io && pinfo.bar0_addr != 0) {
                                 ok = dev.init_pci(ring, static_cast<uint16_t>(pinfo.bar0_addr));
                             } else if (!pinfo.bar0_is_io && pinfo.mmio_va != 0) {
                                 ok = dev.init_pci_mmio(ring, static_cast<uintptr_t>(pinfo.mmio_va));

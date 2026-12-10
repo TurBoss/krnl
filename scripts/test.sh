@@ -284,4 +284,29 @@ for arch in "${TARGETS[@]}"; do
     echo "PASS (${arch})"
 done
 
+echo "=== Testing Intel e1000 PCI NIC (x86, zero-BootInfo) ==="
+rm -f build/test-disk.img
+make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+e1k_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device virtio-blk-pci,drive=hd0,disable-modern=on \
+    -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
+    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+for pat in \
+    'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
+    '\[sh\] 52:54:00:12:34:56 \(tx=1\)' \
+    '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1' \
+    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
+    '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
+    'wire_tcp=1 tx=14' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${e1k_out}"; then
+        echo "FAIL (e1000): missing expected pattern: ${pat}"
+        echo "${e1k_out}"
+        exit 1
+    fi
+done
+echo "PASS (e1000)"
+
 echo "=== ALL TARGETS PASSED ==="
