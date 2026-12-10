@@ -48,6 +48,11 @@ struct VirtqUsedElem {
 inline uint32_t mmio_r32(uintptr_t addr) { return *reinterpret_cast<volatile uint32_t*>(addr); }
 inline void mmio_w32(uintptr_t addr, uint32_t val) { *reinterpret_cast<volatile uint32_t*>(addr) = val; }
 inline uint8_t mmio_r8(uintptr_t addr) { return *reinterpret_cast<volatile uint8_t*>(addr); }
+inline void pci_mmio_w8(uintptr_t addr, uint8_t val) { *reinterpret_cast<volatile uint8_t*>(addr) = val; }
+inline uint16_t pci_mmio_r16(uintptr_t addr) { return abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(addr)); }
+inline void pci_mmio_w16(uintptr_t addr, uint16_t val) { *reinterpret_cast<volatile uint16_t*>(addr) = abi::cpu_to_le16(val); }
+inline uint32_t pci_mmio_r32(uintptr_t addr) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(addr)); }
+inline void pci_mmio_w32(uintptr_t addr, uint32_t val) { *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val); }
 inline void mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 #if defined(__i386__) || defined(__x86_64__)
@@ -132,6 +137,7 @@ struct NetQueue {
 
 struct VirtioNetDev {
     bool is_pci = false;
+    bool is_pci_mmio = false;
     uintptr_t mmio = 0;
     uint16_t io_port = 0;
     size_t hdr_len = 12;
@@ -143,7 +149,9 @@ struct VirtioNetDev {
     uint64_t pkt_pa = 0;
 
     void notify_queue(uint16_t qidx) {
-        if (is_pci) {
+        if (is_pci_mmio) {
+            pci_mmio_w16(mmio + 0x10, qidx);
+        } else if (is_pci) {
 #if defined(__i386__) || defined(__x86_64__)
             io_w16(static_cast<uint16_t>(io_port + 0x10), qidx);
 #endif
@@ -259,6 +267,48 @@ struct VirtioNetDev {
 #endif
     }
 
+    bool init_pci_mmio(abi::IoRing& ring, uintptr_t mmio_va) {
+        is_pci = false;
+        is_pci_mmio = true;
+        mmio = mmio_va;
+        hdr_len = 10; // Legacy VirtIO-net without MRG_RXBUF
+
+        pci_mmio_w8(mmio + 0x12, 0);
+        mb();
+        pci_mmio_w8(mmio + 0x12, 1u | 2u);
+        const uint32_t dev_feats = pci_mmio_r32(mmio + 0x00);
+        pci_mmio_w32(mmio + 0x04, dev_feats & (1u << 5));
+
+        for (size_t i = 0; i < 6; ++i) {
+            mac[i] = mmio_r8(mmio + 0x14 + i);
+        }
+
+        uintptr_t cur_va = dma_va_base();
+        for (uint16_t q = 0; q < 2; ++q) {
+            NetQueue& nq = (q == 0) ? rxq : txq;
+            pci_mmio_w16(mmio + 0x0E, q);
+            nq.qsz = pci_mmio_r16(mmio + 0x0C);
+            if (nq.qsz < 4 || nq.qsz > 1024) return false;
+
+            nq.avail_off = 16u * nq.qsz;
+            nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
+            const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + 4095u) & ~4095u;
+
+            nq.va = cur_va;
+            if (!alloc_dma(ring, cur_va, q_bytes, &nq.pa)) return false;
+            cur_va += q_bytes;
+
+            pci_mmio_w32(mmio + 0x08, static_cast<uint32_t>(nq.pa >> 12));
+        }
+
+        pkt_va = cur_va;
+        if (!alloc_dma(ring, pkt_va, 8192, &pkt_pa)) return false;
+
+        pci_mmio_w8(mmio + 0x12, 1u | 2u | 4u); // DRIVER_OK
+        post_rx_buffers();
+        return true;
+    }
+
     void post_rx_buffers() {
         auto* desc = reinterpret_cast<volatile VirtqDesc*>(rxq.va);
         auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 2);
@@ -321,7 +371,9 @@ struct VirtioNetDev {
     uint32_t irq_wakeups = 0;
 
     void ack_irq() {
-        if (is_pci) {
+        if (is_pci_mmio) {
+            (void)mmio_r8(mmio + 0x13);
+        } else if (is_pci) {
 #if defined(__i386__) || defined(__x86_64__)
             (void)io_r8(static_cast<uint16_t>(io_port + 0x13)); // VirtIO-PCI ISR read-to-clear
 #endif
@@ -960,7 +1012,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (net.io_port != 0) {
             ok = dev.init_pci(ring, static_cast<uint16_t>(net.io_port));
         } else if (net.mmio_va != 0) {
-            ok = dev.init_mmio(ring, static_cast<uintptr_t>(net.mmio_va));
+            const uintptr_t mva = static_cast<uintptr_t>(net.mmio_va);
+            if (mmio_r32(mva + kVirtioMagic) == 0x74726976u) {
+                ok = dev.init_mmio(ring, mva);
+            } else {
+                ok = dev.init_pci_mmio(ring, mva);
+            }
         }
     }
 

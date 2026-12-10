@@ -62,7 +62,9 @@ else ifeq ($(ARCH),ppc32)
   QEMU        := qemu-system-ppc
   QEMUFLAGS   := -machine mac99 -nographic -m 128M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
-                 -device virtio-blk-pci,drive=hd0,disable-modern=on
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev user,id=net0 \
+                 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else ifeq ($(ARCH),mips64)
   PLATFORM    ?= sgi-ip32
   TRIPLE      := mips64-unknown-none-elf

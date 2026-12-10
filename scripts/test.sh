@@ -240,6 +240,21 @@ for arch in "${TARGETS[@]}"; do
             exit 1
         fi
     fi
+    if [[ "${arch}" == "ppc32" ]]; then
+        for netpat in \
+            "\[sh\] 52:54:00:12:34:56 \(tx=1\)" \
+            "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1" \
+            "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok" \
+            "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[2-9]" \
+            "wire_tcp=1 tx=14" \
+            "virtio-blk\(.*virtio-net\("
+        do
+            if ! grep -Eq "${netpat}" <<<"${out}" && ! grep -Eq "${netpat}" <<<"${sh_out}"; then
+                echo "FAIL (ppc32): missing real VirtIO-net-pci pattern: ${netpat}"
+                exit 1
+            fi
+        done
+    fi
     # Verify real PCI bus enumeration & devmgr driver binding on PCI-capable platforms.
     if [[ "${arch}" != "mips64" ]]; then
         if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]* bound=[1-9][0-9]*' <<<"${out}"; then

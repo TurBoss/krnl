@@ -478,12 +478,15 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .shutdown = shutdown,
     };
 
-    // Probe UniNorth PCI bus 0 for VirtIO-blk-pci (1AF4:1001) and expose its
-    // PCI I/O BAR through the UniNorth PCI I/O window (0xF2000000 + io_port).
+    // Probe UniNorth PCI bus 0 for VirtIO-blk-pci (1AF4:1001) and VirtIO-net-pci (1AF4:1000)
+    // and expose their PCI I/O BARs through the UniNorth PCI I/O window (0xF2000000 + io_port).
     hal::PhysAddr blk_mmio_phys = 0;
+    hal::PhysAddr net_mmio_phys = 0;
     for (uint8_t slot = 1; slot < 32; ++slot) {
         const uint32_t id = pci_read32(0, slot, 0, 0x00);
-        if ((id & 0xFFFFu) == 0x1AF4u && ((id >> 16) & 0xFFFFu) == 0x1001u) {
+        if ((id & 0xFFFFu) != 0x1AF4u) continue;
+        const uint16_t dev = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
+        if (dev == 0x1001u && blk_mmio_phys == 0) {
             uint32_t bar0 = pci_read32(0, slot, 0, 0x10);
             if ((bar0 & ~0x3u) == 0u) {
                 pci_write32(0, slot, 0, 0x10, 0x00001001u);
@@ -494,7 +497,17 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
             if ((bar0 & 1u) != 0u && (bar0 & ~0x3u) != 0u) {
                 blk_mmio_phys = static_cast<hal::PhysAddr>(kUniNorthPciIo + (bar0 & ~0x3u));
             }
-            break;
+        } else if (dev == 0x1000u && net_mmio_phys == 0) {
+            uint32_t bar0 = pci_read32(0, slot, 0, 0x10);
+            if ((bar0 & ~0x3u) == 0u) {
+                pci_write32(0, slot, 0, 0x10, 0x00001081u);
+                bar0 = pci_read32(0, slot, 0, 0x10);
+            }
+            const uint32_t cmd = pci_read32(0, slot, 0, 0x04) & 0xFFFFu;
+            pci_write32(0, slot, 0, 0x04, cmd | 0x05u); // I/O Space + Bus Master
+            if ((bar0 & 1u) != 0u && (bar0 & ~0x3u) != 0u) {
+                net_mmio_phys = static_cast<hal::PhysAddr>(kUniNorthPciIo + (bar0 & ~0x3u));
+            }
         }
     }
 
@@ -518,7 +531,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .reserved_pad = 0,
         .console_phys = kEsccPage,
         .blk_mmio_phys = blk_mmio_phys,
-        .net_mmio_phys = 0,
+        .net_mmio_phys = net_mmio_phys,
         .blk_io_port = 0,
         .net_io_port = 0,
         .blk_irq = 0,
