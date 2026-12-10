@@ -115,3 +115,10 @@ g_mod_tail_end:
 g_mod_syslogd_start:
     .incbin "syslogd.elf"
 g_mod_syslogd_end:
+
+.balign 16
+.global g_mod_nc_start
+.global g_mod_nc_end
+g_mod_nc_start:
+    .incbin "nc.elf"
+g_mod_nc_end:

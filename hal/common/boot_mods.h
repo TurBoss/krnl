@@ -35,6 +35,8 @@ extern const uint8_t g_mod_tail_start[];
 extern const uint8_t g_mod_tail_end[];
 extern const uint8_t g_mod_syslogd_start[];
 extern const uint8_t g_mod_syslogd_end[];
+extern const uint8_t g_mod_nc_start[];
+extern const uint8_t g_mod_nc_end[];
 }
 
 namespace hal {
@@ -62,6 +64,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("rshd",      g_mod_rshd_start,      g_mod_rshd_end);
     add("tail",      g_mod_tail_start,      g_mod_tail_end);
     add("syslogd",   g_mod_syslogd_start,   g_mod_syslogd_end);
+    add("nc",        g_mod_nc_start,        g_mod_nc_end);
     return n;
 }
 

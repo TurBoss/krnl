@@ -975,6 +975,96 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                  : "[sh] multiuser_svc FAIL\n");
 }
 
+[[gnu::noinline]] void run_nctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "nc";
+    static constexpr char kArgs[] = "-l 4242";
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod),
+                                sizeof(kMod) - 1, 0, 215);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(kArgs);
+    sp.aux[1] = sizeof(kArgs) - 1;
+    const int32_t pid = usr::ring_call(ring, sp);
+
+    auto shm_rd = [&](int32_t fd, char* out, size_t cap) -> size_t {
+        shm_buf[2560] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0,
+                                    static_cast<uint32_t>(cap - 1), 0, 216);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        usr::ring_call(ring, rd);
+        size_t n = 0;
+        while (n + 1 < cap && shm_buf[2560 + n] != '\0') { out[n] = shm_buf[2560 + n]; ++n; }
+        out[n] = '\0';
+        return n;
+    };
+    auto wr_str = [&](int32_t fd, const char* s) {
+        const size_t n = usr::cstr_len(s);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                           reinterpret_cast<uintptr_t>(s), static_cast<uint32_t>(n), 0, 217));
+    };
+
+    char rx[96]{};
+    int32_t rc = -1;
+    if (pid >= 0) {
+        for (uint32_t y = 0; y < 8; ++y) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 218));
+        }
+        const int32_t cclone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        if (cclone >= 0) {
+            char cid[16]{};
+            shm_rd(cclone, cid, sizeof(cid));
+            char ctl_p[32]{}, dat_p[32]{};
+            size_t p = usr::append_str(ctl_p, 0, "/net/tcp/");
+            p = usr::append_str(ctl_p, p, cid);
+            p = usr::append_str(ctl_p, p, "/ctl");
+            ctl_p[p] = '\0';
+            p = usr::append_str(dat_p, 0, "/net/tcp/");
+            p = usr::append_str(dat_p, p, cid);
+            p = usr::append_str(dat_p, p, "/data");
+            dat_p[p] = '\0';
+
+            const int32_t cctl = usr::open(ring, ctl_p, abi::kOpenRead | abi::kOpenWrite);
+            const int32_t cdat = usr::open(ring, dat_p, abi::kOpenRead | abi::kOpenWrite);
+            for (uint32_t tries = 0; tries < 50; ++tries) {
+                wr_str(cctl, "connect 127.0.0.1!4242");
+                char st[48]{};
+                shm_rd(cctl, st, sizeof(st));
+                if (starts_with(st, "state=ESTABLISHED")) break;
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 219));
+            }
+            // Send 3 separate TCP segments to verify multi-segment stream reassembly.
+            wr_str(cdat, "part1-");
+            wr_str(cdat, "part2-");
+            wr_str(cdat, "END");
+            for (uint32_t tries = 0; tries < 200 && rx[0] == '\0'; ++tries) {
+                shm_rd(cdat, rx, sizeof(rx));
+                if (rx[0] == '\0') usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 220));
+            }
+            wr_str(cctl, "close");
+            usr::close(ring, cdat);
+            usr::close(ring, cctl);
+            usr::close(ring, cclone);
+        }
+        rc = usr::wait(ring, pid);
+    }
+    const bool ok = (rc == 0 && cmd_eq(rx, "NC-OK:part1-part2-END"));
+    char out[96];
+    size_t pos = 0;
+    if (ok) {
+        pos = usr::append_str(out, pos, "[sh] nc_stream OK (rx=");
+        pos = usr::append_str(out, pos, rx);
+        pos = usr::append_str(out, pos, " exit=0)\n");
+    } else {
+        pos = usr::append_str(out, pos, "[sh] nc_stream FAIL (rx=");
+        pos = usr::append_str(out, pos, rx);
+        pos = usr::append_str(out, pos, " exit=");
+        pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
+        pos = usr::append_str(out, pos, ")\n");
+    }
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -1684,6 +1774,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/svc");
     } else if (cmd_eq(cmd, "svcdtest")) {
         run_svcdtest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "nctest")) {
+        run_nctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "rtctest")) {
         run_rtctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "dmesg")) {
@@ -2721,6 +2813,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "scripttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fslocktest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svcdtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

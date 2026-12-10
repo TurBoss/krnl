@@ -162,7 +162,8 @@ USER_ELFS := \
 	$(USER_DIR)/httpd.elf \
 	$(USER_DIR)/rshd.elf \
 	$(USER_DIR)/tail.elf \
-	$(USER_DIR)/syslogd.elf
+	$(USER_DIR)/syslogd.elf \
+	$(USER_DIR)/nc.elf
 
 .PHONY: all run test clean
 
@@ -330,6 +331,11 @@ $(USER_DIR)/syslogd.elf: user/syslogd/main.cc user/common/ring_client.h include/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/syslogd/main.cc -o $(USER_DIR)/syslogd.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/syslogd.o $(USER_LIB)
+
+$(USER_DIR)/nc.elf: user/nc/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nc.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)

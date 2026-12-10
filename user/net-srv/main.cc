@@ -876,7 +876,7 @@ struct NetConn {
     uint32_t tx_bytes;
     int32_t peer_id;
     int32_t pending_accept;
-    char rx_buf[128];
+    char rx_buf[512];
     size_t rx_len;
 };
 
@@ -1148,7 +1148,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
                     const uint32_t kind = msg.fid & 0xFu;
-                    char wbuf[128];
+                    static char wbuf[512];
                     size_t wlen = msg.len;
                     if (wlen > sizeof(wbuf) - 1) wlen = sizeof(wbuf) - 1;
                     if (msg.shm_id != 0) {
@@ -1270,24 +1270,33 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else if (id < kMaxConns && kind == 3 && table[id].state == ConnState::kEstablished) { // data
                         if (!is_udp && table[id].peer_id >= 0 && table[id].peer_id < static_cast<int32_t>(kMaxConns)) {
                             NetConn& peer = table[table[id].peer_id];
-                            peer.rx_len = wlen;
-                            for (size_t i = 0; i < wlen; ++i) peer.rx_buf[i] = wbuf[i];
-                            peer.rx_buf[wlen] = '\0';
+                            size_t space = (sizeof(peer.rx_buf) - 1 > peer.rx_len)
+                                               ? (sizeof(peer.rx_buf) - 1 - peer.rx_len)
+                                               : 0;
+                            size_t copy_n = wlen < space ? wlen : space;
+                            for (size_t i = 0; i < copy_n; ++i) peer.rx_buf[peer.rx_len + i] = wbuf[i];
+                            peer.rx_len += copy_n;
+                            peer.rx_buf[peer.rx_len] = '\0';
+                            table[id].seq += static_cast<uint32_t>(copy_n);
+                            table[id].tx_bytes += static_cast<uint32_t>(copy_n);
                         } else if (!is_udp && table[id].wire_tcp && ok && gw_ready) {
-                            // Transmit real wire IPv4/TCP PSH+ACK segment with payload bytes.
-                            dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
-                                                 table[id].src_port, table[id].dst_port,
-                                                 table[id].seq, table[id].ack, 0x18,
-                                                 reinterpret_cast<const uint8_t*>(wbuf), wlen);
-                            table[id].seq += static_cast<uint32_t>(wlen);
-                            table[id].tx_bytes += static_cast<uint32_t>(wlen);
+                            // Transmit real wire IPv4/TCP PSH+ACK segment with 1 retransmit on timeout.
                             uint8_t rflags = 0;
                             uint32_t rseq = 0;
                             size_t rplen = 0;
-                            if (dev.wait_tcp_reply(ring, table[id].dst_ip, table[id].dst_port,
-                                                   table[id].src_port, &rflags, &rseq,
-                                                   table[id].rx_buf, sizeof(table[id].rx_buf) - 1, &rplen) &&
-                                rplen > 0) {
+                            bool got_reply = false;
+                            for (int attempt = 0; attempt < 2 && !got_reply; ++attempt) {
+                                dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                     table[id].src_port, table[id].dst_port,
+                                                     table[id].seq, table[id].ack, 0x18,
+                                                     reinterpret_cast<const uint8_t*>(wbuf), wlen);
+                                got_reply = dev.wait_tcp_reply(ring, table[id].dst_ip, table[id].dst_port,
+                                                               table[id].src_port, &rflags, &rseq,
+                                                               table[id].rx_buf, sizeof(table[id].rx_buf) - 1, &rplen);
+                            }
+                            table[id].seq += static_cast<uint32_t>(wlen);
+                            table[id].tx_bytes += static_cast<uint32_t>(wlen);
+                            if (got_reply && rplen > 0) {
                                 table[id].rx_len = rplen;
                                 table[id].rx_buf[rplen] = '\0';
                                 table[id].ack = rseq + static_cast<uint32_t>(rplen);
@@ -1311,7 +1320,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
                     const uint32_t kind = msg.fid & 0xFu;
-                    char rbuf[128];
+                    static char rbuf[512];
                     size_t rlen = 0;
                     if (id < kMaxConns) {
                         if (kind == 1) { // clone -> ASCII conn id
@@ -1328,10 +1337,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 rlen = usr::append_uint(rbuf, rlen, table[id].tx_bytes);
                             }
                             rbuf[rlen] = '\0';
-                        } else if (kind == 3) { // data -> received payload
+                        } else if (kind == 3) { // data -> drain FIFO TCP stream buffer
                             rlen = table[id].rx_len;
+                            if (rlen > msg.len) rlen = msg.len;
+                            if (rlen > sizeof(rbuf) - 1) rlen = sizeof(rbuf) - 1;
                             for (size_t i = 0; i < rlen; ++i) rbuf[i] = table[id].rx_buf[i];
                             rbuf[rlen] = '\0';
+                            if (rlen > 0) {
+                                const size_t rem = table[id].rx_len - rlen;
+                                for (size_t i = 0; i < rem; ++i) table[id].rx_buf[i] = table[id].rx_buf[rlen + i];
+                                table[id].rx_len = rem;
+                                table[id].rx_buf[rem] = '\0';
+                            }
                         } else if (kind == 4) { // listen -> accepted conn id
                             if (table[id].pending_accept >= 0) {
                                 rlen = usr::append_uint(rbuf, 0, static_cast<uint32_t>(table[id].pending_accept));
