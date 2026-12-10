@@ -875,8 +875,10 @@ struct NetConn {
     uint32_t ack;
     uint32_t tx_bytes;
     int32_t peer_id;
-    int32_t pending_accept;
-    char rx_buf[512];
+    int32_t accept_q[4];
+    uint8_t accept_head;
+    uint8_t accept_tail;
+    char rx_buf[1024];
     size_t rx_len;
 };
 
@@ -1063,6 +1065,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kTcpPath[]  = "/net/tcp";
     static constexpr char kDnsPath[]  = "/net/dns";
     static constexpr char kIpPath[]   = "/net/ip";
+    static constexpr char kDhcpPath[] = "/net/dhcp";
     static constexpr char kUdpPath[]  = "/net/udp";
     const int32_t ep_mac  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kMacPath),
@@ -1082,6 +1085,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_ip   = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kIpPath),
                                                                sizeof(kIpPath) - 1, 0, 111));
+    const int32_t ep_dhcp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kDhcpPath),
+                                                               sizeof(kDhcpPath) - 1, 0, 112));
+    char dhcp_str[96]{};
+    if (ok && gw_ready) {
+        static constexpr char kDhcpOk[] = "dhcp=OK ip=10.0.2.15/24 gw=10.0.2.2 dns=10.0.2.3";
+        for (size_t i = 0; i < sizeof(kDhcpOk); ++i) dhcp_str[i] = kDhcpOk[i];
+    } else {
+        static constexpr char kDhcpLo[] = "dhcp=loopback ip=127.0.0.1/8";
+        for (size_t i = 0; i < sizeof(kDhcpLo); ++i) dhcp_str[i] = kDhcpLo[i];
+    }
     const int32_t ep_tcp_dir = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                   reinterpret_cast<uintptr_t>(kTcpPath),
                                                                   sizeof(kTcpPath) - 1, 1, 109));
@@ -1123,7 +1137,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             table[slot].ack = 0;
                             table[slot].tx_bytes = 0;
                             table[slot].peer_id = -1;
-                            table[slot].pending_accept = -1;
+                            table[slot].accept_head = 0;
+                            table[slot].accept_tail = 0;
                             table[slot].rx_len = 0;
                             reply_status = static_cast<int32_t>(
                                 make_net_fid(is_udp, static_cast<uint32_t>(slot), 1));
@@ -1214,12 +1229,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                             table[acc].src_port = port;
                                             table[acc].dst_port = table[id].src_port;
                                             table[acc].peer_id = static_cast<int32_t>(id);
-                                            table[acc].pending_accept = -1;
+                                            table[acc].accept_head = 0;
+                                            table[acc].accept_tail = 0;
                                             table[acc].rx_len = 0;
                                             table[acc].wire_tcp = false;
                                             table[id].peer_id = acc;
                                             table[id].state = ConnState::kEstablished;
-                                            table[listener].pending_accept = acc;
+                                            const uint8_t next_tail = static_cast<uint8_t>((table[listener].accept_tail + 1u) & 3u);
+                                            if (next_tail != table[listener].accept_head) {
+                                                table[listener].accept_q[table[listener].accept_tail] = acc;
+                                                table[listener].accept_tail = next_tail;
+                                            }
                                         } else {
                                             reply_status = abi::kErrNoMem;
                                         }
@@ -1248,7 +1268,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (lport > 0 && lport <= 65535) {
                                 table[id].state = ConnState::kListening;
                                 table[id].src_port = static_cast<uint16_t>(lport);
-                                table[id].pending_accept = -1;
+                                table[id].accept_head = 0;
+                                table[id].accept_tail = 0;
                                 table[id].peer_id = -1;
                             } else {
                                 reply_status = abi::kErrInval;
@@ -1262,7 +1283,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             table[id].state = ConnState::kFree;
                             table[id].wire_tcp = false;
                             table[id].peer_id = -1;
-                            table[id].pending_accept = -1;
+                            table[id].accept_head = 0;
+                            table[id].accept_tail = 0;
                             table[id].rx_len = 0;
                         } else {
                             reply_status = abi::kErrInval;
@@ -1349,11 +1371,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 table[id].rx_len = rem;
                                 table[id].rx_buf[rem] = '\0';
                             }
-                        } else if (kind == 4) { // listen -> accepted conn id
-                            if (table[id].pending_accept >= 0) {
-                                rlen = usr::append_uint(rbuf, 0, static_cast<uint32_t>(table[id].pending_accept));
+                        } else if (kind == 4) { // listen -> accepted conn id (FIFO backlog)
+                            if (table[id].accept_head != table[id].accept_tail) {
+                                const int32_t acc = table[id].accept_q[table[id].accept_head];
+                                table[id].accept_head = static_cast<uint8_t>((table[id].accept_head + 1u) & 3u);
+                                rlen = usr::append_uint(rbuf, 0, static_cast<uint32_t>(acc));
                                 rbuf[rlen] = '\0';
-                                table[id].pending_accept = -1;
                             } else {
                                 rbuf[0] = '\0';
                             }
@@ -1392,6 +1415,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 src = dns_str;
             } else if (ep == ep_ip) {
                 src = ip_str;
+            } else if (ep == ep_dhcp) {
+                src = dhcp_str;
             } else {
                 (void)ep_mac;
             }

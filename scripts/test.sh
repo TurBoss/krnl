@@ -93,6 +93,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
         '\[sh\] ns_scale OK \(unshare=OK whiteout=OK shm16k=OK exit=0\)' \
         '\[sh\] rootfs_kpfs6 OK \(sectors=1920 inodes=128 sync=OK pie_disk_exec=0\)' \
+        '\[sh\] net2_rng OK \(backlog=2 dhcp=OK urandom=OK\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \

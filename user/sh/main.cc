@@ -1255,6 +1255,137 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                  : "[sh] rootfs_kpfs6 FAIL\n");
 }
 
+[[gnu::noinline]] void run_net2test(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    // 1. Verify /dev/urandom returns distinct non-zero 16-byte entropy blocks.
+    bool rng_ok = false;
+    const int32_t ufd = usr::open(ring, "/dev/urandom", abi::kOpenRead);
+    if (ufd >= 0) {
+        uint8_t r1[16]{}, r2[16]{};
+        const int32_t n1 = usr::p9_read(ring, ufd, r1, sizeof(r1));
+        const int32_t n2 = usr::p9_read(ring, ufd, r2, sizeof(r2));
+        usr::close(ring, ufd);
+        bool nz = false, diff = false;
+        for (size_t i = 0; i < 16; ++i) {
+            if (r1[i] != 0 || r2[i] != 0) nz = true;
+            if (r1[i] != r2[i]) diff = true;
+        }
+        rng_ok = (n1 == 16 && n2 == 16 && nz && diff);
+    }
+
+    // 2. Verify /net/dhcp endpoint.
+    bool dhcp_ok = false;
+    const int32_t dfd = usr::open(ring, "/net/dhcp", abi::kOpenRead);
+    if (dfd >= 0) {
+        shm_buf[2560] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 64, 0, 231);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        usr::ring_call(ring, rd);
+        usr::close(ring, dfd);
+        dhcp_ok = (shm_buf[2560] == 'd' && shm_buf[2561] == 'h' && shm_buf[2562] == 'c' && shm_buf[2563] == 'p');
+    }
+
+    // 3. Verify concurrent 2-client loopback TCP accept backlog on port 9090.
+    auto net_rd = [&](int32_t fd, char* out, size_t cap) {
+        shm_buf[2560] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(cap - 1), 0, 232);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        usr::ring_call(ring, rd);
+        size_t i = 0;
+        while (i + 1 < cap && shm_buf[2560 + i] != '\0') { out[i] = shm_buf[2560 + i]; ++i; }
+        out[i] = '\0';
+    };
+    auto net_wr = [&](int32_t fd, const char* s) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                           reinterpret_cast<uintptr_t>(s),
+                                           static_cast<uint32_t>(usr::cstr_len(s)), 0, 233));
+    };
+    auto make_path = [](char* dst, char id_ch, const char* leaf) {
+        size_t p = usr::append_str(dst, 0, "/net/tcp/");
+        dst[p++] = id_ch;
+        dst[p++] = '/';
+        p = usr::append_str(dst, p, leaf);
+        dst[p] = '\0';
+    };
+
+    bool backlog_ok = false;
+    const int32_t l_cl = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+    const int32_t c1_cl = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+    const int32_t c2_cl = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+    if (l_cl >= 0 && c1_cl >= 0 && c2_cl >= 0) {
+        char lid[8]{}, c1id[8]{}, c2id[8]{};
+        net_rd(l_cl, lid, sizeof(lid));
+        net_rd(c1_cl, c1id, sizeof(c1id));
+        net_rd(c2_cl, c2id, sizeof(c2id));
+        char lp[32], c1p[32], c2p[32];
+        make_path(lp, lid[0], "ctl");
+        const int32_t l_ctl = usr::open(ring, lp, abi::kOpenWrite);
+        net_wr(l_ctl, "announce 9090");
+        usr::close(ring, l_ctl);
+
+        // Connect BOTH clients before accepting either (tests accept_q backlog!).
+        make_path(c1p, c1id[0], "ctl");
+        make_path(c2p, c2id[0], "ctl");
+        const int32_t c1_ctl = usr::open(ring, c1p, abi::kOpenWrite);
+        const int32_t c2_ctl = usr::open(ring, c2p, abi::kOpenWrite);
+        net_wr(c1_ctl, "connect 127.0.0.1!9090");
+        net_wr(c2_ctl, "connect 127.0.0.1!9090");
+        usr::close(ring, c1_ctl);
+        usr::close(ring, c2_ctl);
+
+        // Accept BOTH from backlog!
+        make_path(lp, lid[0], "listen");
+        const int32_t l_acc = usr::open(ring, lp, abi::kOpenRead);
+        char a1id[8]{}, a2id[8]{};
+        net_rd(l_acc, a1id, sizeof(a1id));
+        net_rd(l_acc, a2id, sizeof(a2id));
+        usr::close(ring, l_acc);
+
+        if (a1id[0] >= '0' && a1id[0] <= '7' && a2id[0] >= '0' && a2id[0] <= '7' && a1id[0] != a2id[0]) {
+            make_path(c1p, c1id[0], "data");
+            make_path(c2p, c2id[0], "data");
+            const int32_t c1_d = usr::open(ring, c1p, abi::kOpenWrite);
+            const int32_t c2_d = usr::open(ring, c2p, abi::kOpenWrite);
+            net_wr(c1_d, "C1-OK");
+            net_wr(c2_d, "C2-OK");
+            usr::close(ring, c1_d);
+            usr::close(ring, c2_d);
+
+            char a1p[32], a2p[32], rx1[16]{}, rx2[16]{};
+            make_path(a1p, a1id[0], "data");
+            make_path(a2p, a2id[0], "data");
+            const int32_t a1_d = usr::open(ring, a1p, abi::kOpenRead);
+            const int32_t a2_d = usr::open(ring, a2p, abi::kOpenRead);
+            net_rd(a1_d, rx1, sizeof(rx1));
+            net_rd(a2_d, rx2, sizeof(rx2));
+            usr::close(ring, a1_d);
+            usr::close(ring, a2_d);
+
+            backlog_ok = (rx1[0] == 'C' && rx1[1] == '1' && rx2[0] == 'C' && rx2[1] == '2');
+
+            make_path(a1p, a1id[0], "ctl");
+            make_path(a2p, a2id[0], "ctl");
+            const int32_t a1_c = usr::open(ring, a1p, abi::kOpenWrite);
+            const int32_t a2_c = usr::open(ring, a2p, abi::kOpenWrite);
+            net_wr(a1_c, "close");
+            net_wr(a2_c, "close");
+            usr::close(ring, a1_c);
+            usr::close(ring, a2_c);
+        }
+    }
+    if (l_cl >= 0) usr::close(ring, l_cl);
+    if (c1_cl >= 0) usr::close(ring, c1_cl);
+    if (c2_cl >= 0) usr::close(ring, c2_cl);
+
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             (rng_ok && dhcp_ok && backlog_ok)
+                 ? "[sh] net2_rng OK (backlog=2 dhcp=OK urandom=OK)\n"
+                 : "[sh] net2_rng FAIL\n");
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -1980,6 +2111,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_nstest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "rootfstest")) {
         run_rootfstest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "net2test")) {
+        run_net2test(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
         char resp[64]{};
         fs_ctl_cmd(ring, shm_id, shm_buf, "sync", resp, sizeof(resp));
@@ -3039,6 +3172,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "schedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

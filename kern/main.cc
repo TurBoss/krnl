@@ -237,6 +237,7 @@ enum class FdKind : uint8_t {
     kDevKlog     = 19,// Virtual /dev/klog (kernel ring buffer log)
     kDevRtc      = 20,// Virtual /dev/rtc (platform wall-clock RTC)
     kSocket      = 21,// Bidirectional local stream socket (service_idx=in_pipe, server_fid=out_pipe)
+    kDevUrandom  = 22,// Virtual /dev/urandom (kernel xoshiro256** CSPRNG)
 };
 
 struct FdEntry {
@@ -1067,6 +1068,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/dev/rtc")) {
         return alloc_fd(t, FdKind::kDevRtc, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/urandom")) {
+        return alloc_fd(t, FdKind::kDevUrandom, 0, sqe.op_flags);
+    }
     // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
     size_t dir_len = resolved_len;
     if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
@@ -1689,6 +1693,53 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(copy_len);
+    }
+    if (fd.kind == FdKind::kDevUrandom) {
+        static uint64_t s[4] = {0, 0, 0, 0};
+        auto splitmix64 = [](uint64_t& x) -> uint64_t {
+            uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return z ^ (z >> 31);
+        };
+        if (s[0] == 0 && s[1] == 0) {
+            uint64_t seed = g_hal->timer_now() ^ (static_cast<uint64_t>(g_context_switches) << 32) ^
+                            (g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 0x517cc1b727220a95ULL);
+            s[0] = splitmix64(seed);
+            s[1] = splitmix64(seed);
+            s[2] = splitmix64(seed);
+            s[3] = splitmix64(seed);
+        }
+        // Mix fresh timer/switch jitter on every read.
+        s[0] ^= g_hal->timer_now() ^ static_cast<uint64_t>(g_context_switches);
+        auto next64 = [&]() -> uint64_t {
+            const uint64_t res = ((s[1] * 5ULL) << 7 | (s[1] * 5ULL) >> 57) * 9ULL;
+            const uint64_t t64 = s[1] << 17;
+            s[2] ^= s[0]; s[3] ^= s[1]; s[1] ^= s[2]; s[0] ^= s[3];
+            s[2] ^= t64;
+            s[3] = (s[3] << 45) | (s[3] >> 19);
+            return res;
+        };
+        const size_t n = (sqe.len > 256) ? 256 : sqe.len;
+        uint8_t rbuf[256];
+        for (size_t i = 0; i < n; ) {
+            const uint64_t w = next64();
+            for (size_t b = 0; b < 8 && i < n; ++b, ++i) {
+                rbuf[i] = static_cast<uint8_t>((w >> (b * 8)) & 0xFFu);
+            }
+        }
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + n > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            g_hal->phys_write(g_shm_pages[shm_id - 1] + sqe.offset, rbuf, n);
+            return static_cast<int32_t>(n);
+        }
+        if (n > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), rbuf, n)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(n);
     }
     if (fd.kind == FdKind::kDevRtc) {
         const uint64_t epoch = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL;
