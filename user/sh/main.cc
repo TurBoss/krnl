@@ -30,6 +30,33 @@ uint32_t g_tx_shm_id = 0;
 char* g_tx_shm_buf = nullptr;
 int32_t g_last_bg_pid = -1;
 
+struct ThreadTestState {
+    usr::Mutex lock;
+    volatile uint32_t go{0};
+    volatile uint32_t parked{0};
+    volatile uint32_t counter{0};
+};
+
+extern "C" void thread_test_worker(uintptr_t arg) {
+    auto* st = reinterpret_cast<ThreadTestState*>(arg);
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    __atomic_fetch_add(&st->parked, 1u, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&st->go, __ATOMIC_ACQUIRE) == 0u) {
+        usr::futex_wait(ring, &st->go, 0u);
+    }
+    for (uint32_t i = 0; i < 20u; ++i) {
+        st->lock.lock(ring);
+        const uint32_t v = st->counter;
+        st->counter = v + 1u;
+        st->lock.unlock(ring);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 155));
+    }
+    usr::queue_exit(ring, 0);
+    abi::sys_ring_enter(&ring, 0);
+    for (;;) {}
+}
+
 uint32_t parse_u32(const char* s) {
     uint32_t v = 0;
     while (*s >= '0' && *s <= '9') {
@@ -659,6 +686,60 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             pos = usr::append_uint(line, pos, static_cast<uint64_t>(rc1 >= 0 ? rc1 : 999));
             pos = usr::append_str(line, pos, " rc2=");
             pos = usr::append_uint(line, pos, static_cast<uint64_t>(rc2 >= 0 ? rc2 : 999));
+            pos = usr::append_str(line, pos, ")\n");
+        }
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "threadtest")) {
+        uint64_t stk1 = 0, stk2 = 0;
+        abi::Sqe m1 = usr::make_sqe(abi::OpCode::kMap, 0, 0, 4096, abi::kProtRead | abi::kProtWrite, 156);
+        m1.aux[0] = reinterpret_cast<uintptr_t>(&stk1);
+        abi::Sqe m2 = usr::make_sqe(abi::OpCode::kMap, 0, 0, 4096, abi::kProtRead | abi::kProtWrite, 157);
+        m2.aux[0] = reinterpret_cast<uintptr_t>(&stk2);
+        const int32_t rm1 = usr::ring_call(ring, m1);
+        const int32_t rm2 = usr::ring_call(ring, m2);
+
+        static ThreadTestState st{};
+        st.lock.state = 0;
+        st.go = 0;
+        st.parked = 0;
+        st.counter = 0;
+
+        int32_t t1 = -1, t2 = -1, woke = 0, rc1 = -1, rc2 = -1;
+        if (rm1 == abi::kErrOk && rm2 == abi::kErrOk && stk1 != 0 && stk2 != 0) {
+            const uintptr_t entry = reinterpret_cast<uintptr_t>(&thread_test_worker);
+            const uintptr_t arg = reinterpret_cast<uintptr_t>(&st);
+            t1 = usr::thread_spawn(ring, entry, static_cast<uintptr_t>(stk1 + 4096 - 16), arg);
+            t2 = usr::thread_spawn(ring, entry, static_cast<uintptr_t>(stk2 + 4096 - 16), arg);
+            // Yield until both worker threads have parked on st.go == 0.
+            for (int tries = 0; tries < 64 && __atomic_load_n(&st.parked, __ATOMIC_ACQUIRE) < 2u; ++tries) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 158));
+            }
+            // One extra yield so both are inside kFutexWait before wake.
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 159));
+            __atomic_store_n(&st.go, 1u, __ATOMIC_RELEASE);
+            woke = usr::futex_wake(ring, &st.go, 2u);
+            if (t1 >= 0) rc1 = usr::wait(ring, t1);
+            if (t2 >= 0) rc2 = usr::wait(ring, t2);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk1), 4096, 0, 160));
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk2), 4096, 0, 161));
+        }
+        pos = 0;
+        if (rc1 == 0 && rc2 == 0 && st.counter == 40u && woke == 2) {
+            pos = usr::append_str(line, pos, "[sh] thread_futex OK (threads=2 counter=");
+            pos = usr::append_uint(line, pos, st.counter);
+            pos = usr::append_str(line, pos, " wake=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(woke));
+            pos = usr::append_str(line, pos, ")\n");
+        } else {
+            pos = usr::append_str(line, pos, "[sh] thread_futex FAIL (c=");
+            pos = usr::append_uint(line, pos, st.counter);
+            pos = usr::append_str(line, pos, " w=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(woke >= 0 ? woke : 99));
+            pos = usr::append_str(line, pos, " rc1=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(rc1 >= 0 ? rc1 : 99));
+            pos = usr::append_str(line, pos, " rc2=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(rc2 >= 0 ? rc2 : 99));
             pos = usr::append_str(line, pos, ")\n");
         }
         line[pos] = '\0';
@@ -1627,6 +1708,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smpschedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vmtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "threadtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).

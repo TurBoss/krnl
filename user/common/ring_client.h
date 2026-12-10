@@ -133,4 +133,36 @@ inline size_t append_uint(char* out, size_t pos, uint64_t value) {
     return pos;
 }
 
+inline int32_t thread_spawn(abi::IoRing& ring, uintptr_t entry, uintptr_t stack_top, uintptr_t arg0) {
+    abi::Sqe sqe = make_sqe(abi::OpCode::kThreadSpawn, 0, entry, 0, 0, 150);
+    sqe.aux[0] = stack_top;
+    sqe.aux[1] = arg0;
+    return ring_call(ring, sqe);
+}
+
+inline int32_t futex_wait(abi::IoRing& ring, volatile uint32_t* addr, uint32_t expected) {
+    return ring_call(ring, make_sqe(abi::OpCode::kFutexWait, 0,
+                                    reinterpret_cast<uintptr_t>(addr), sizeof(uint32_t), expected, 151));
+}
+
+inline int32_t futex_wake(abi::IoRing& ring, volatile uint32_t* addr, uint32_t max_wake = 1) {
+    return ring_call(ring, make_sqe(abi::OpCode::kFutexWake, 0,
+                                    reinterpret_cast<uintptr_t>(addr), sizeof(uint32_t), max_wake, 152));
+}
+
+struct Mutex {
+    volatile uint32_t state{0}; // 0 = unlocked, 1 = locked
+
+    void lock(abi::IoRing& ring) {
+        while (__atomic_exchange_n(&state, 1u, __ATOMIC_ACQUIRE) != 0u) {
+            futex_wait(ring, &state, 1u);
+        }
+    }
+
+    void unlock(abi::IoRing& ring) {
+        __atomic_store_n(&state, 0u, __ATOMIC_RELEASE);
+        futex_wake(ring, &state, 1u);
+    }
+};
+
 } // namespace usr

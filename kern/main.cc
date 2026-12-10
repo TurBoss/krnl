@@ -301,7 +301,9 @@ struct Task {
     uint32_t shm_mask;
     uint32_t cpu_ticks;
     uint32_t switches;
+    hal::VirtAddr blocked_futex_va;
     bool is_server;
+    bool is_thread;
     TaskState state;
 };
 
@@ -2061,18 +2063,24 @@ void close_task_fds(Task& t) {
 
 void reap_task(Task& child) {
     close_task_fds(child);
-    if (child.aspace != hal::kInvalidAspace) {
-        g_hal->aspace_destroy(child.aspace);
-        child.aspace = hal::kInvalidAspace;
-    }
-    for (size_t i = 0; i < child.owned_page_count; ++i) {
-        if (child.owned_pages[i] != 0) {
-            g_pmm.free_page(child.owned_pages[i]);
-            child.owned_pages[i] = 0;
+    if (!child.is_thread) {
+        if (child.aspace != hal::kInvalidAspace) {
+            g_hal->aspace_destroy(child.aspace);
+            child.aspace = hal::kInvalidAspace;
         }
+        for (size_t i = 0; i < child.owned_page_count; ++i) {
+            if (child.owned_pages[i] != 0) {
+                g_pmm.free_page(child.owned_pages[i]);
+                child.owned_pages[i] = 0;
+            }
+        }
+        release_task_shm(child);
+    } else {
+        child.aspace = hal::kInvalidAspace;
+        child.is_thread = false;
     }
-    release_task_shm(child);
     child.owned_page_count = 0;
+    child.blocked_futex_va = 0;
     child.state = TaskState::kUnused;
 }
 
@@ -2124,6 +2132,8 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;
+    t.blocked_futex_va = 0;
+    t.is_thread = false;
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
     if (parent && parent->cwd_len > 0) {
@@ -2628,6 +2638,115 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
     return (updated > 0) ? abi::kErrOk : abi::kErrInval;
 }
 
+int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
+    const hal::VirtAddr entry = static_cast<hal::VirtAddr>(sqe.addr);
+    const hal::VirtAddr stack_top = static_cast<hal::VirtAddr>(sqe.aux[0]);
+    const hal::Word arg0 = static_cast<hal::Word>(sqe.aux[1]);
+    if (entry < g_boot->user_vbase || entry >= g_boot->user_vbase + g_boot->user_vsize ||
+        stack_top < g_boot->user_vbase + 64 || stack_top > g_boot->user_vbase + g_boot->user_vsize ||
+        (stack_top & 0xFu) != 0) {
+        return abi::kErrInval;
+    }
+    size_t slot = kMaxTasks;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kUnused) { slot = i; break; }
+    }
+    if (slot == kMaxTasks) {
+        if (g_task_count >= kMaxTasks) return abi::kErrNoMem;
+        slot = g_task_count++;
+    }
+
+    Task& t = g_tasks[slot];
+    t.aspace = parent->aspace;
+    t.id = g_next_task_id++;
+    t.caps = parent->caps;
+    t.exit_code = 0;
+    t.blocked_svc_idx = -1;
+    t.blocked_req_id = 0;
+    t.blocked_wait_tid = -1;
+    t.blocked_irq = -1;
+    t.blocked_pipe_idx = -1;
+    t.blocked_pipe_dir = 0;
+    t.blocked_needs_reply = false;
+    t.blocked_xcore = false;
+    t.pending_ipc_done = false;
+    t.pending_ipc_status = 0;
+    t.pending_ipc_svc = 0;
+    t.owned_page_count = 0;
+    t.args[0] = '\0';
+    t.args_len = 0;
+    for (size_t i = 0; i <= parent->env_len; ++i) t.env[i] = parent->env[i];
+    t.env_len = parent->env_len;
+    for (size_t i = 0; i <= parent->cwd_len; ++i) t.cwd[i] = parent->cwd[i];
+    t.cwd_len = parent->cwd_len;
+    for (size_t i = 0; i < sizeof(t.name); ++i) t.name[i] = parent->name[i];
+    t.shm_mask = 0;
+    t.cpu_ticks = 0;
+    t.switches = 0;
+    t.blocked_futex_va = 0;
+    t.heap_next = parent->heap_next;
+    t.sleep_until_tick = 0;
+    t.is_server = parent->is_server;
+    t.is_thread = true;
+    t.state = TaskState::kRunnable;
+
+    for (size_t i = 0; i < kMaxFds; ++i) {
+        t.fds[i].kind = FdKind::kNone;
+        t.fds[i].service_idx = 0;
+        t.fds[i].flags = 0;
+        t.fds[i].server_fid = 0;
+    }
+    for (size_t i = 0; i < kMaxTaskBinds; ++i) {
+        t.binds[i] = parent->binds[i];
+    }
+
+    g_hal->task_init_context(&t.ctx, entry, stack_top, arg0);
+    if (t.caps & (abi::kCapConsole | abi::kCapBlk | abi::kCapNet)) {
+        g_hal->task_grant_io(&t.ctx);
+    }
+    return static_cast<int32_t>(t.id);
+}
+
+int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
+    if ((va & 3u) != 0 || va < g_boot->user_vbase || va + 4 > g_boot->user_vbase + g_boot->user_vsize) {
+        return abi::kErrInval;
+    }
+    uint32_t cur = 0;
+    if (!g_hal->copy_from_user(&cur, va, sizeof(cur))) {
+        return abi::kErrPerm;
+    }
+    if (cur != sqe.op_flags) {
+        return abi::kErrOk;
+    }
+    t->state = TaskState::kBlocked;
+    t->blocked_futex_va = va;
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
+int32_t handle_futex_wake(Task* t, const abi::Sqe& sqe) {
+    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
+    if ((va & 3u) != 0 || va < g_boot->user_vbase || va + 4 > g_boot->user_vbase + g_boot->user_vsize) {
+        return abi::kErrInval;
+    }
+    const uint32_t max_wake = sqe.op_flags;
+    int32_t woken = 0;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].aspace == t->aspace &&
+            g_tasks[i].blocked_futex_va == va) {
+            g_tasks[i].blocked_futex_va = 0;
+            g_tasks[i].state = TaskState::kRunnable;
+            ++woken;
+            if (max_wake != 0 && static_cast<uint32_t>(woken) >= max_wake) {
+                break;
+            }
+        }
+    }
+    return woken;
+}
+
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0) {
         return abi::kErrPerm;
@@ -2752,6 +2871,12 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_signal(t, sqe);
         case abi::OpCode::kProtect:
             return handle_protect(t, sqe);
+        case abi::OpCode::kThreadSpawn:
+            return handle_thread_spawn(t, sqe);
+        case abi::OpCode::kFutexWait:
+            return handle_futex_wait(t, sqe, should_resched);
+        case abi::OpCode::kFutexWake:
+            return handle_futex_wake(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
@@ -3251,6 +3376,8 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;
+    t.blocked_futex_va = 0;
+    t.is_thread = false;
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
     if (parent && parent->cwd_len > 0) {

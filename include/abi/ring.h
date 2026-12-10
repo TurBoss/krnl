@@ -49,6 +49,9 @@ enum class OpCode : uint8_t {
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
     kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
     kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0
+    kThreadSpawn = 34, // spawns thread sharing caller's aspace (addr=entry, aux[0]=stack_top, aux[1]=arg0) -> tid
+    kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake -> 0 or kErrAgain
+    kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace -> woken count
 };
 
 enum ProtFlags : uint32_t {
