@@ -1,4 +1,5 @@
 #include "../common/ring_client.h"
+#include "usr/usr.h"
 
 namespace {
 
@@ -121,38 +122,26 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             }
         }
     } else if (cmd_eq(cmd, "bind /my/note /tmp/note")) {
-        static constexpr char kAlias[] = "/my/note";
-        static constexpr char kTarget[] = "/tmp/note";
-        abi::Sqe bsqe = usr::make_sqe(abi::OpCode::kBind, 0,
-                                      reinterpret_cast<uintptr_t>(kAlias), sizeof(kAlias) - 1, 0, 71);
-        bsqe.aux[0] = reinterpret_cast<uintptr_t>(kTarget);
-        bsqe.aux[1] = sizeof(kTarget) - 1;
-        usr::ring_call(ring, bsqe);
+        usr::bind(ring, "/my/note", "/tmp/note");
         cat_path(ring, cons_fd, shm_id, shm_buf, "/my/note");
     } else if (cmd_eq(cmd, "heaptest")) {
-        uint64_t mapped_va = 0;
-        abi::Sqe msqe = usr::make_sqe(abi::OpCode::kMap, 0, 0, 4096, 0, 72);
-        msqe.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
-        const int32_t mr = usr::ring_call(ring, msqe);
-        if (mr == 0 && mapped_va != 0) {
-            auto* heap = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(mapped_va));
-            heap[0] = 0x12345678u;
-            heap[1] = 0xCAFEBABEu;
-            if (heap[0] == 0x12345678u && heap[1] == 0xCAFEBABEu) {
-                sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] kmap_heap OK\n");
+        auto* a = static_cast<uint32_t*>(usr::malloc(64));
+        auto* b = static_cast<uint32_t*>(usr::malloc(128));
+        if (a && b && a != b) {
+            a[0] = 0x12345678u;
+            b[0] = 0xCAFEBABEu;
+            usr::free(a);
+            auto* c = static_cast<uint32_t*>(usr::malloc(48));
+            if (c == a && b[0] == 0xCAFEBABEu) {
+                usr::free(c);
+                usr::free(b);
+                sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] kmap_heap OK (libusr malloc/free/coalesce)\n");
             }
         }
     } else if (cmd_eq(cmd, "faulttest")) {
-        static constexpr char kMod[] = "hello";
-        const int32_t cid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                                               reinterpret_cast<uintptr_t>(kMod),
-                                                               sizeof(kMod) - 1, 1, 73));
+        const int32_t cid = usr::spawn(ring, "hello", 1);
         if (cid >= 0) {
-            int32_t code = abi::kErrAgain;
-            while (code == abi::kErrAgain) {
-                code = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(cid),
-                                                          0, 0, 0, 74));
-            }
+            const int32_t code = usr::wait(ring, cid);
             pos = 0;
             pos = usr::append_str(line, pos, "[sh] fault_child reaped (exit=");
             pos = usr::append_uint(line, pos, static_cast<uint64_t>(code));
@@ -166,18 +155,14 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/persist");
     } else if (cmd_eq(cmd, "pipetest")) {
         int32_t pfds[2] = {-1, -1};
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPipe, 0,
-                                               reinterpret_cast<uintptr_t>(pfds),
-                                               sizeof(pfds), 0, 75)) == 0) {
+        if (usr::pipe(ring, pfds) == 0) {
             static constexpr char kPipeMsg[] = "hello-via-kpipe!";
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pfds[1]),
-                                               reinterpret_cast<uintptr_t>(kPipeMsg),
-                                               sizeof(kPipeMsg) - 1, 0, 76));
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfds[1]), 0, 0, 0, 77));
+            usr::write(ring, pfds[1], kPipeMsg, sizeof(kPipeMsg) - 1);
+            usr::close(ring, pfds[1]);
             char pbuf[64];
-            const int32_t n = usr::p9_read(ring, pfds[0], pbuf, sizeof(pbuf) - 1);
-            const int32_t eof = usr::p9_read(ring, pfds[0], pbuf, sizeof(pbuf) - 1);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfds[0]), 0, 0, 0, 78));
+            const int32_t n = usr::read(ring, pfds[0], pbuf, sizeof(pbuf) - 1);
+            const int32_t eof = usr::read(ring, pfds[0], pbuf, sizeof(pbuf) - 1);
+            usr::close(ring, pfds[0]);
             if (n > 0 && eof == 0) {
                 pbuf[n] = '\0';
                 pos = 0;
@@ -205,6 +190,7 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring);
 
     int32_t cons_fd = abi::kErrNoEnt;
     while (cons_fd < 0) cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);

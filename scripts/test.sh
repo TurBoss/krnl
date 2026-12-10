@@ -32,7 +32,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] \$ ps' \
         '\[sh\] #0 cons-srv' \
         '\[sh\] \$ bind /my/note /tmp/note' \
-        '\[sh\] kmap_heap OK' \
+        '\[sh\] kmap_heap OK \(libusr malloc/free/coalesce\)' \
         '\[kern\] user fault isolated! killing task #' \
         '\[sh\] fault_child reaped \(exit=[12][0-9][0-9]\)' \
         '\[sh\] pipe_rx=hello-via-kpipe!' \

@@ -85,8 +85,9 @@ endif
 
 KERN_DIR := build/$(ARCH)/kern
 KERN_LIB := build/$(ARCH)/libkern.a
-USER_DIR    := build/$(ARCH)/user
-BUILD_DIR   := build/$(ARCH)-$(PLATFORM)
+USER_DIR := build/$(ARCH)/user
+USER_LIB := build/$(ARCH)/libusr.a
+BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 
 COMMON_FLAGS := \
@@ -209,41 +210,56 @@ build/disk.img: Makefile
 	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
 	@truncate -s 65536 $@
 
-# Standalone per-ISA user-space ELF binaries.
-$(USER_DIR)/cons-srv.elf: user/cons-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+LIBUSR_OBJS := \
+	$(USER_DIR)/libusr_mem.o \
+	$(USER_DIR)/libusr_alloc.o
+
+$(USER_DIR)/libusr_mem.o: user/libusr/mem.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc include/usr/usr.h user/common/ring_client.h include/abi/ring.h include/abi/syscall.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(USER_LIB): $(LIBUSR_OBJS)
+	$(AR) rcs $@ $(LIBUSR_OBJS)
+
+# Standalone per-ISA user-space ELF binaries (linked with freestanding libusr.a).
+$(USER_DIR)/cons-srv.elf: user/cons-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
-	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
 
-$(USER_DIR)/blk-srv.elf: user/blk-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/blk-srv.elf: user/blk-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
-	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_LIB)
 
-$(USER_DIR)/fs-srv.elf: user/fs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/fs-srv.elf: user/fs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
-	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o $(USER_LIB)
 
-$(USER_DIR)/net-srv.elf: user/net-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/net-srv.elf: user/net-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/net-srv/main.cc -o $(USER_DIR)/net-srv.o
-	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/net-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/net-srv.o $(USER_LIB)
 
-$(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cc -o $(USER_DIR)/hello.o
-	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o $(USER_LIB)
 
-$(USER_DIR)/sh.elf: user/sh/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/sh.elf: user/sh/main.cc user/common/ring_client.h include/usr/usr.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cc -o $(USER_DIR)/sh.o
-	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o $(USER_LIB)
 
-$(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/tmpfs-srv/main.cc -o $(USER_DIR)/tmpfs-srv.o
-	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)
