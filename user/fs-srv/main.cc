@@ -289,6 +289,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         uint32_t inode_idx;
     };
 
+    struct InodeLock {
+        uint8_t  mode;     // 0 = unlocked, 1 = shared, 2 = exclusive
+        uint8_t  sh_count;
+        uint32_t owner;
+    };
+
     struct CacheSlot {
         bool     valid;
         uint32_t sector;
@@ -298,6 +304,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     static KpfsSuper sb{};
     static KpfsInode inodes[kMaxInodes]{};
+    static InodeLock locks[kMaxInodes]{};
     static CacheSlot cache[kCacheSlots]{};
     static OpenFid fids[kMaxOpenFids]{};
     uint32_t cache_tick = 1;
@@ -403,6 +410,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         return -1;
     };
 
+    auto resolve_symlink = [&](int32_t ino) -> int32_t {
+        static uint8_t sym_scratch[512];
+        for (int hop = 0; hop < 4 && ino >= 0 && inodes[ino].kind == 3; ++hop) {
+            if (inodes[ino].sectors[0] == 0) return -1;
+            cached_read_sector(inodes[ino].sectors[0], sym_scratch);
+            char target[32]{};
+            size_t tlen = inodes[ino].size < sizeof(target) - 1 ? inodes[ino].size : sizeof(target) - 1;
+            for (size_t k = 0; k < tlen; ++k) target[k] = static_cast<char>(sym_scratch[k]);
+            target[tlen] = '\0';
+            ino = find_inode(target);
+        }
+        return (ino >= 0 && inodes[ino].kind != 3) ? ino : -1;
+    };
+
     auto parent_dir_ok = [&](const char* name) -> bool {
         size_t slash = 0;
         bool has_slash = false;
@@ -495,6 +516,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     } else {
                     int32_t ino = find_inode(msg.data);
+                    if (ino >= 0 && inodes[ino].kind == 3) {
+                        ino = resolve_symlink(ino);
+                    }
                     if (ino < 0 && ((msg.file_offset & (abi::kOpenCreate | abi::kOpenWrite)) != 0)) {
                         if (parent_dir_ok(msg.data)) {
                             for (size_t i = 0; i < kMaxInodes; ++i) {
@@ -876,11 +900,150 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             q = usr::append_uint(ctl_resp, q, in.uid);
                             q = usr::append_str(ctl_resp, q, " gid=");
                             q = usr::append_uint(ctl_resp, q, in.gid);
-                            q = usr::append_str(ctl_resp, q, in.kind == 2 ? " kind=dir name=" : " kind=file name=");
+                            q = usr::append_str(ctl_resp, q,
+                                                in.kind == 2 ? " kind=dir name="
+                                                             : (in.kind == 3 ? " kind=symlink name=" : " kind=file name="));
                             q = usr::append_str(ctl_resp, q, in.name);
                             ctl_resp_len = q;
                         } else {
                             ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOENT");
+                        }
+                    } else if (wlen > 8 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'm' &&
+                               cmd[3] == 'l' && cmd[4] == 'i' && cmd[5] == 'n' && cmd[6] == 'k' && cmd[7] == ' ') {
+                        const char* p = cmd + 8;
+                        while (*p == ' ') ++p;
+                        if (p[0] == '/' && p[1] == 'f' && p[2] == 's' && p[3] == '/') p += 4;
+                        char tgt[32]{}, lnk[32]{};
+                        size_t tl = 0, ll = 0;
+                        while (*p && *p != ' ' && tl + 1 < sizeof(tgt)) tgt[tl++] = *p++;
+                        tgt[tl] = '\0';
+                        while (*p == ' ') ++p;
+                        if (p[0] == '/' && p[1] == 'f' && p[2] == 's' && p[3] == '/') p += 4;
+                        while (*p && *p != ' ' && ll + 1 < sizeof(lnk)) lnk[ll++] = *p++;
+                        lnk[ll] = '\0';
+                        if (tl == 0 || ll == 0 || !parent_dir_ok(lnk) || find_inode(lnk) >= 0) {
+                            ctl_resp_len = usr::append_str(ctl_resp, 0, "EINVAL");
+                        } else {
+                            int32_t slot = -1;
+                            for (size_t i = 0; i < kMaxInodes; ++i) {
+                                if (!inodes[i].used) { slot = static_cast<int32_t>(i); break; }
+                            }
+                            const uint16_t sec = (slot >= 0) ? alloc_sector() : 0;
+                            if (slot < 0 || sec == 0) {
+                                ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOMEM");
+                            } else {
+                                inodes[slot].used = 1;
+                                inodes[slot].kind = 3; // symlink
+                                inodes[slot].size = static_cast<uint32_t>(tl);
+                                inodes[slot].sectors[0] = sec;
+                                for (size_t b = 1; b < kDirectBlocks; ++b) inodes[slot].sectors[b] = 0;
+                                inodes[slot].indirect = 0;
+                                for (size_t k = 0; k <= ll; ++k) inodes[slot].name[k] = lnk[k];
+                                inodes[slot].mode = 0777u;
+                                inodes[slot].mtime = now_ticks();
+                                inodes[slot].uid = msg.client_uid;
+                                inodes[slot].gid = msg.client_gid;
+                                for (size_t k = 0; k < 512; ++k) sec_scratch[k] = 0;
+                                for (size_t k = 0; k < tl; ++k) sec_scratch[k] = static_cast<uint8_t>(tgt[k]);
+                                cached_write_sector(sec, sec_scratch);
+                                flush_inode(static_cast<size_t>(slot));
+                                flush_super();
+                                ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
+                            }
+                        }
+                    } else if (wlen > 6 && cmd[0] == 'r' && cmd[1] == 'm' && cmd[2] == 'd' &&
+                               cmd[3] == 'i' && cmd[4] == 'r' && cmd[5] == ' ') {
+                        const char* p = cmd + 6;
+                        while (*p == ' ') ++p;
+                        if (p[0] == '/' && p[1] == 'f' && p[2] == 's' && p[3] == '/') p += 4;
+                        const int32_t ino = find_inode(p);
+                        if (ino < 0) {
+                            ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOENT");
+                        } else if (inodes[ino].kind != 2) {
+                            ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOTDIR");
+                        } else {
+                            size_t dlen = 0;
+                            while (inodes[ino].name[dlen] != '\0') ++dlen;
+                            bool empty = true;
+                            for (size_t i = 0; i < kMaxInodes; ++i) {
+                                if (!inodes[i].used || static_cast<int32_t>(i) == ino) continue;
+                                bool match = true;
+                                for (size_t k = 0; k < dlen; ++k) {
+                                    if (inodes[i].name[k] != inodes[ino].name[k]) { match = false; break; }
+                                }
+                                if (match && inodes[i].name[dlen] == '/') { empty = false; break; }
+                            }
+                            if (!empty) {
+                                ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOTEMPTY");
+                            } else {
+                                inodes[ino].used = 0;
+                                locks[ino] = InodeLock{0, 0, 0};
+                                flush_inode(static_cast<size_t>(ino));
+                                flush_super();
+                                ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
+                            }
+                        }
+                    } else if (wlen > 6 && cmd[0] == 'f' && cmd[1] == 'l' && cmd[2] == 'o' &&
+                               cmd[3] == 'c' && cmd[4] == 'k' && cmd[5] == ' ') {
+                        const char* p = cmd + 6;
+                        while (*p == ' ') ++p;
+                        char op[4]{};
+                        size_t ol = 0;
+                        while (*p && *p != ' ' && ol + 1 < sizeof(op)) op[ol++] = *p++;
+                        op[ol] = '\0';
+                        while (*p == ' ') ++p;
+                        if (p[0] == '/' && p[1] == 'f' && p[2] == 's' && p[3] == '/') p += 4;
+                        char path[32]{};
+                        size_t pl = 0;
+                        while (*p && *p != ' ' && pl + 1 < sizeof(path)) path[pl++] = *p++;
+                        path[pl] = '\0';
+                        while (*p == ' ') ++p;
+                        uint32_t owner = 1;
+                        if (*p >= '0' && *p <= '9') {
+                            owner = 0;
+                            while (*p >= '0' && *p <= '9') {
+                                owner = owner * 10u + static_cast<uint32_t>(*p - '0');
+                                ++p;
+                            }
+                        }
+                        int32_t ino = find_inode(path);
+                        if (ino >= 0 && inodes[ino].kind == 3) ino = resolve_symlink(ino);
+                        if (ino < 0) {
+                            ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOENT");
+                        } else {
+                            auto& lk = locks[ino];
+                            if (op[0] == 's' && op[1] == 'h') {
+                                if (lk.mode == 2 && lk.owner != owner) {
+                                    ctl_resp_len = usr::append_str(ctl_resp, 0, "EAGAIN");
+                                } else {
+                                    lk.mode = 1;
+                                    if (lk.sh_count < 255) ++lk.sh_count;
+                                    ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
+                                }
+                            } else if (op[0] == 'e' && op[1] == 'x') {
+                                if (lk.mode == 0 || (lk.mode == 2 && lk.owner == owner)) {
+                                    lk.mode = 2;
+                                    lk.sh_count = 0;
+                                    lk.owner = owner;
+                                    ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
+                                } else {
+                                    ctl_resp_len = usr::append_str(ctl_resp, 0, "EAGAIN");
+                                }
+                            } else if (op[0] == 'u' && op[1] == 'n') {
+                                if (lk.mode == 1) {
+                                    if (lk.sh_count > 1) --lk.sh_count;
+                                    else { lk.mode = 0; lk.sh_count = 0; }
+                                    ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
+                                } else if (lk.mode == 2 && (lk.owner == owner || owner == 0)) {
+                                    lk.mode = 0;
+                                    lk.owner = 0;
+                                    ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
+                                } else {
+                                    ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
+                                }
+                            } else {
+                                ctl_resp_len = usr::append_str(ctl_resp, 0, "EINVAL");
+                            }
                         }
                     }
                     ctl_resp[ctl_resp_len] = '\0';
@@ -897,7 +1060,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (!inodes[i].used) continue;
                     const auto& in = inodes[i];
                     if (p > 0) lsl_buf[p++] = ' ';
-                    lsl_buf[p++] = (in.kind == 2) ? 'd' : '-';
+                    lsl_buf[p++] = (in.kind == 2) ? 'd' : (in.kind == 3 ? 'l' : '-');
                     for (int s = 6; s >= 0; s -= 3) {
                         const uint16_t bits = static_cast<uint16_t>((in.mode >> s) & 7u);
                         lsl_buf[p++] = (bits & 4u) ? 'r' : '-';

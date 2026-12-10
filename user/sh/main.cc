@@ -801,6 +801,75 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     sh_print(ring, cons_fd, shm_id, shm_buf, msg);
 }
 
+[[gnu::noinline]] void run_fslocktest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    char resp[64]{};
+    // 1. rmdir ENOTEMPTY -> rm child -> rmdir ok
+    static constexpr char kDir[] = "/fs/sym_dir";
+    int32_t mk = abi::kErrAgain;
+    while (mk == abi::kErrAgain) {
+        mk = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
+                                                sizeof(kDir) - 1, 0, 202));
+    }
+    const int32_t tfd = usr::open(ring, "/fs/sym_dir/tmp", abi::kOpenWrite | abi::kOpenCreate);
+    if (tfd >= 0) usr::close(ring, tfd);
+    fs_ctl_cmd(ring, shm_id, shm_buf, "rmdir /fs/sym_dir", resp, sizeof(resp));
+    const bool rmdir_ne = cmd_eq(resp, "ENOTEMPTY");
+    static constexpr char kTmp[] = "/fs/sym_dir/tmp";
+    int32_t ul = abi::kErrAgain;
+    while (ul == abi::kErrAgain) {
+        ul = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(kTmp),
+                                                sizeof(kTmp) - 1, 0, 203));
+    }
+    fs_ctl_cmd(ring, shm_id, shm_buf, "rmdir /fs/sym_dir", resp, sizeof(resp));
+    const bool rmdir_ok = cmd_eq(resp, "ok");
+
+    // 2. symlink + transparent read
+    fs_ctl_cmd(ring, shm_id, shm_buf, "symlink /fs/persist /fs/persist.lnk", resp, sizeof(resp));
+    bool sym_ok = cmd_eq(resp, "ok");
+    if (sym_ok) {
+        shm_buf[2560] = '\0';
+        const int32_t sfd = usr::open(ring, "/fs/persist.lnk", abi::kOpenRead);
+        if (sfd >= 0) {
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd), 0, 64, 0, 204);
+            rd.flags = abi::kSqeFlagShm;
+            rd.aux[0] = shm_id;
+            rd.offset = 2560;
+            while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+            usr::close(ring, sfd);
+            sym_ok = starts_with(shm_buf + 2560, "persistent-disk-ok");
+        } else {
+            sym_ok = false;
+        }
+    }
+    static constexpr char kLnk[] = "/fs/persist.lnk";
+    ul = abi::kErrAgain;
+    while (ul == abi::kErrAgain) {
+        ul = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(kLnk),
+                                                sizeof(kLnk) - 1, 0, 205));
+    }
+
+    // 3. advisory flock: exclusive conflict -> unlock -> concurrent shared x2 -> unlock
+    fs_ctl_cmd(ring, shm_id, shm_buf, "flock ex /fs/persist 10", resp, sizeof(resp));
+    bool lk_ok = cmd_eq(resp, "ok");
+    fs_ctl_cmd(ring, shm_id, shm_buf, "flock ex /fs/persist 20", resp, sizeof(resp));
+    lk_ok = lk_ok && cmd_eq(resp, "EAGAIN");
+    fs_ctl_cmd(ring, shm_id, shm_buf, "flock sh /fs/persist 20", resp, sizeof(resp));
+    lk_ok = lk_ok && cmd_eq(resp, "EAGAIN");
+    fs_ctl_cmd(ring, shm_id, shm_buf, "flock un /fs/persist 10", resp, sizeof(resp));
+    lk_ok = lk_ok && cmd_eq(resp, "ok");
+    fs_ctl_cmd(ring, shm_id, shm_buf, "flock sh /fs/persist 10", resp, sizeof(resp));
+    lk_ok = lk_ok && cmd_eq(resp, "ok");
+    fs_ctl_cmd(ring, shm_id, shm_buf, "flock sh /fs/persist 20", resp, sizeof(resp));
+    lk_ok = lk_ok && cmd_eq(resp, "ok");
+    fs_ctl_cmd(ring, shm_id, shm_buf, "flock un /fs/persist 10", resp, sizeof(resp));
+    fs_ctl_cmd(ring, shm_id, shm_buf, "flock un /fs/persist 20", resp, sizeof(resp));
+
+    const bool all_ok = rmdir_ne && rmdir_ok && sym_ok && lk_ok;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             all_ok ? "[sh] fs_sym_lock OK (symlink=OK rmdir=ENOTEMPTY/ok flock=EAGAIN/sh2)\n"
+                    : "[sh] fs_sym_lock FAIL\n");
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -1463,6 +1532,24 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, cmd + 7);
     } else if (cmd_eq(cmd, "scripttest")) {
         run_scripttest(ring, cons_fd, ticks_fd, shm_id, shm_buf);
+    } else if (starts_with(cmd, "ln -s ") && cmd[6] != '\0') {
+        char req[64]{};
+        size_t rp = usr::append_str(req, 0, "symlink ");
+        rp = usr::append_str(req, rp, cmd + 6);
+        req[rp] = '\0';
+        char resp[64]{};
+        fs_ctl_cmd(ring, shm_id, shm_buf, req, resp, sizeof(resp));
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+        sh_print(ring, cons_fd, shm_id, shm_buf, resp);
+        sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+    } else if (starts_with(cmd, "rmdir ") || starts_with(cmd, "flock ")) {
+        char resp[64]{};
+        fs_ctl_cmd(ring, shm_id, shm_buf, cmd, resp, sizeof(resp));
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+        sh_print(ring, cons_fd, shm_id, shm_buf, resp);
+        sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+    } else if (cmd_eq(cmd, "fslocktest")) {
+        run_fslocktest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "rtctest")) {
         run_rtctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "dmesg")) {
@@ -2498,6 +2585,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cowtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "sigtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "scripttest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fslocktest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
