@@ -12,6 +12,13 @@ g_mod_cons_srv_start:
 g_mod_cons_srv_end:
 
 .balign 16
+.global g_mod_blk_srv_start
+.global g_mod_blk_srv_end
+g_mod_blk_srv_start:
+    .incbin "blk-srv.elf"
+g_mod_blk_srv_end:
+
+.balign 16
 .global g_mod_hello_start
 .global g_mod_hello_end
 g_mod_hello_start:

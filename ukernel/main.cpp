@@ -111,6 +111,7 @@ bool str_eq(const char* a, size_t a_len, const char* b) {
 // Capability bits enforced by the microkernel.
 constexpr uint32_t kCapConsole = 1u << 0;
 constexpr uint32_t kCapServer  = 1u << 1;
+constexpr uint32_t kCapBlk     = 1u << 2;
 
 // Per-task Plan 9-style file descriptor table.
 enum class FdKind : uint8_t {
@@ -133,9 +134,18 @@ enum class TaskState : uint8_t {
 };
 
 constexpr size_t kMaxFds = 8;
-constexpr size_t kMaxTasks = 4;
-constexpr size_t kMaxServices = 4;
+constexpr size_t kMaxTasks = 6;
+constexpr size_t kMaxServices = 6;
+constexpr size_t kMaxBinds = 8;
 constexpr size_t kServiceQueueCap = 8;
+
+struct NamespaceBind {
+    bool active;
+    char alias[32];
+    size_t alias_len;
+    char target[32];
+    size_t target_len;
+};
 
 struct ServiceEndpoint {
     bool active;
@@ -160,6 +170,7 @@ struct Task {
 
 Task g_tasks[kMaxTasks];
 ServiceEndpoint g_services[kMaxServices];
+NamespaceBind g_binds[kMaxBinds];
 size_t g_task_count = 0;
 size_t g_current_idx = 0;
 uint32_t g_context_switches = 0;
@@ -253,6 +264,31 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     return abi::kErrNoMem;
 }
 
+int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
+    if ((t->caps & kCapServer) == 0) {
+        return abi::kErrPerm;
+    }
+    if (sqe.len == 0 || sqe.len >= 32 || sqe.aux[1] == 0 || sqe.aux[1] >= 32) {
+        return abi::kErrInval;
+    }
+    for (size_t i = 0; i < kMaxBinds; ++i) {
+        if (!g_binds[i].active) {
+            if (!g_hal->copy_from_user(g_binds[i].alias, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
+                !g_hal->copy_from_user(g_binds[i].target, static_cast<hal::VirtAddr>(sqe.aux[0]),
+                                       static_cast<size_t>(sqe.aux[1]))) {
+                return abi::kErrPerm;
+            }
+            g_binds[i].alias[sqe.len] = '\0';
+            g_binds[i].alias_len = sqe.len;
+            g_binds[i].target[sqe.aux[1]] = '\0';
+            g_binds[i].target_len = static_cast<size_t>(sqe.aux[1]);
+            g_binds[i].active = true;
+            return abi::kErrOk;
+        }
+    }
+    return abi::kErrNoMem;
+}
+
 int32_t handle_open(Task* t, const abi::Sqe& sqe) {
     if (sqe.len == 0 || sqe.len > 64) {
         return abi::kErrInval;
@@ -262,17 +298,28 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     path[sqe.len] = '\0';
+    const char* resolved = path;
+    size_t resolved_len = sqe.len;
 
-    // Check registered user-space Plan 9 servers first (e.g., /dev/cons -> cons-srv).
+    // Resolve Plan 9 namespace binds (e.g., /disk0 -> /dev/blk0).
+    for (size_t i = 0; i < kMaxBinds; ++i) {
+        if (g_binds[i].active && str_eq(path, sqe.len, g_binds[i].alias)) {
+            resolved = g_binds[i].target;
+            resolved_len = g_binds[i].target_len;
+            break;
+        }
+    }
+
+    // Check registered user-space Plan 9 servers first (e.g., /dev/cons, /dev/blk0).
     for (size_t i = 0; i < kMaxServices; ++i) {
-        if (g_services[i].active && str_eq(path, sqe.len, g_services[i].path)) {
+        if (g_services[i].active && str_eq(resolved, resolved_len, g_services[i].path)) {
             return alloc_fd(t, FdKind::kService, static_cast<uint8_t>(i), sqe.op_flags);
         }
     }
-    if (str_eq(path, sqe.len, "/dev/ticks")) {
+    if (str_eq(resolved, resolved_len, "/dev/ticks")) {
         return alloc_fd(t, FdKind::kTicks, 0, sqe.op_flags);
     }
-    if (str_eq(path, sqe.len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
+    if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
         return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
     }
     return abi::kErrNoEnt;
@@ -364,6 +411,28 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe) {
         }
         return static_cast<int32_t>(sizeof(uint32_t));
     }
+    if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
+        ServiceEndpoint& svc = g_services[fd.service_idx];
+        if (svc.tail - svc.head >= kServiceQueueCap) {
+            return abi::kErrAgain;
+        }
+        if ((sqe.flags & abi::kSqeFlagShm) == 0) {
+            return abi::kErrInval;
+        }
+        const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+        if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+            return abi::kErrInval;
+        }
+        abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+        msg.req_id = g_next_req_id++;
+        msg.client_id = t->id;
+        msg.op = static_cast<uint32_t>(abi::OpCode::kRead);
+        msg.len = sqe.len;
+        msg.shm_id = shm_id;
+        msg.shm_offset = static_cast<uint32_t>(sqe.offset);
+        ++svc.tail;
+        return static_cast<int32_t>(sqe.len);
+    }
     return abi::kErrNotImpl;
 }
 
@@ -408,6 +477,31 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& /*sqe*/) {
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == 1) {
+        if ((t->caps & kCapBlk) == 0) {
+            return abi::kErrPerm;
+        }
+        if (sqe.len < sizeof(abi::BlkDevInfo)) {
+            return abi::kErrInval;
+        }
+        abi::BlkDevInfo info{0, 0, 0};
+        if (g_boot->blk_mmio_phys != 0) {
+            const hal::PhysAddr page_pa = g_boot->blk_mmio_phys & ~0xFFFULL;
+            const uint64_t sub_off = g_boot->blk_mmio_phys & 0xFFFULL;
+            const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x104000;
+            if (!g_hal->aspace_map_page(t->aspace, mmio_va, page_pa,
+                                        hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+                return abi::kErrNoMem;
+            }
+            info.present = 1;
+            info.mmio_va = static_cast<uint64_t>(mmio_va) + sub_off;
+        }
+        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+            return abi::kErrPerm;
+        }
+        return abi::kErrOk;
+    }
+
     if ((t->caps & kCapConsole) == 0) {
         return abi::kErrPerm;
     }
@@ -434,6 +528,25 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     }
 
     if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+        return abi::kErrPerm;
+    }
+    return abi::kErrOk;
+}
+
+int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
+    if ((t->caps & kCapBlk) == 0) {
+        return abi::kErrPerm;
+    }
+    const hal::PhysAddr pa = g_pmm.alloc_page();
+    if (pa == 0) {
+        return abi::kErrNoMem;
+    }
+    g_hal->phys_zero(pa, g_boot->page_size);
+    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
+    if (!g_hal->aspace_map_page(t->aspace, va, pa, hal::kMapRead | hal::kMapWrite)) {
+        return abi::kErrInval;
+    }
+    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
         return abi::kErrPerm;
     }
     return abi::kErrOk;
@@ -493,6 +606,10 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_shm_create();
         case abi::OpCode::kShmMap:
             return handle_shm_map(t, sqe);
+        case abi::OpCode::kBind:
+            return handle_bind(t, sqe);
+        case abi::OpCode::kDmaAlloc:
+            return handle_dma_alloc(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
@@ -727,8 +844,9 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
 
     // Spawn each server and client from its own standalone ELF into its own isolated address space.
     spawn_elf_task(boot, 0, "cons-srv", kCapConsole | kCapServer, true);
-    spawn_elf_task(boot, 1, "hello", 0, false);
+    spawn_elf_task(boot, 1, "blk-srv", kCapBlk | kCapServer, true);
     spawn_elf_task(boot, 2, "hello", 0, false);
+    spawn_elf_task(boot, 3, "hello", 0, false);
 
     g_current_idx = 0;
     ops.task_set_current(&g_tasks[0].ctx, g_tasks[0].aspace);

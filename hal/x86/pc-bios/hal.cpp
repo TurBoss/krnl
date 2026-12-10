@@ -4,6 +4,8 @@ extern "C" {
 extern char _trap_stack_top[];
 extern const uint8_t g_mod_cons_srv_start[];
 extern const uint8_t g_mod_cons_srv_end[];
+extern const uint8_t g_mod_blk_srv_start[];
+extern const uint8_t g_mod_blk_srv_end[];
 extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 
@@ -133,7 +135,7 @@ uint32_t g_aspace_count = 0;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
-hal::BootModule g_boot_modules[2];
+hal::BootModule g_boot_modules[3];
 
 struct [[gnu::packed]] MultibootInfo {
     uint32_t flags, mem_lower, mem_upper, boot_device, cmdline;
@@ -435,6 +437,11 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .size = static_cast<size_t>(g_mod_cons_srv_end - g_mod_cons_srv_start),
     };
     g_boot_modules[1] = hal::BootModule{
+        .name = "blk-srv",
+        .data = g_mod_blk_srv_start,
+        .size = static_cast<size_t>(g_mod_blk_srv_end - g_mod_blk_srv_start),
+    };
+    g_boot_modules[2] = hal::BootModule{
         .name = "hello",
         .data = g_mod_hello_start,
         .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
@@ -476,11 +483,12 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 2,
+        .module_count = 3,
         .cpu_count = 1,
         .console_kind = 3, // kConsoleCom1Io
         .console_io_port = kCom1,
         .console_phys = 0,
+        .blk_mmio_phys = 0,
         .arch_name = "i386",
         .platform_name = "pc-bios",
     };

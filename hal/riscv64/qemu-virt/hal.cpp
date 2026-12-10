@@ -4,6 +4,8 @@ extern "C" {
 extern char _trap_stack_top[];
 extern const uint8_t g_mod_cons_srv_start[];
 extern const uint8_t g_mod_cons_srv_end[];
+extern const uint8_t g_mod_blk_srv_start[];
+extern const uint8_t g_mod_blk_srv_end[];
 extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 
@@ -63,7 +65,19 @@ uint32_t g_aspace_count = 0;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
-hal::BootModule g_boot_modules[2];
+hal::BootModule g_boot_modules[3];
+
+hal::PhysAddr probe_virtio_blk_mmio() {
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uintptr_t base = 0x10001000ULL + static_cast<uintptr_t>(i) * 0x1000ULL;
+        const uint32_t magic = *reinterpret_cast<volatile uint32_t*>(base + 0x00);
+        const uint32_t dev_id = *reinterpret_cast<volatile uint32_t*>(base + 0x08);
+        if (magic == 0x74726976u && dev_id == 2u) {
+            return static_cast<hal::PhysAddr>(base);
+        }
+    }
+    return 0;
+}
 
 inline hal::CpuId current_cpu_id() {
     uintptr_t tp_val;
@@ -455,6 +469,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .size = static_cast<size_t>(g_mod_cons_srv_end - g_mod_cons_srv_start),
     };
     g_boot_modules[1] = hal::BootModule{
+        .name = "blk-srv",
+        .data = g_mod_blk_srv_start,
+        .size = static_cast<size_t>(g_mod_blk_srv_end - g_mod_blk_srv_start),
+    };
+    g_boot_modules[2] = hal::BootModule{
         .name = "hello",
         .data = g_mod_hello_start,
         .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
@@ -496,11 +515,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 2,
+        .module_count = 3,
         .cpu_count = g_cpu_count,
         .console_kind = 1, // kConsole16550Mmio
         .console_io_port = 0,
         .console_phys = kUartBase,
+        .blk_mmio_phys = probe_virtio_blk_mmio(),
         .arch_name = "riscv64",
         .platform_name = "qemu-virt",
     };

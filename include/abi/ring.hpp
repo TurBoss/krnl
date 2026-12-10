@@ -23,9 +23,11 @@ enum class OpCode : uint8_t {
     kServe     = 6,  // addr = service path, len = path len -> endpoint handle
     kIpcRecv   = 7,  // handle = endpoint, addr = IpcMsg* buf, len = sizeof(IpcMsg) -> bytes or kErrAgain
     kIpcReply  = 8,  // handle = req_id, op_flags = status -> 0
-    kDevMap    = 9,  // capability-gated: maps console MMIO / grants I/O port, writes ConsoleDevInfo to addr
+    kDevMap    = 9,  // capability-gated: op_flags=0 console, op_flags=1 virtio-blk
     kShmCreate = 10, // allocates a 4 KiB shared memory object -> shm_id
     kShmMap    = 11, // handle = shm_id, addr = desired user VA -> 0
+    kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
+    kDmaAlloc  = 13, // capability-gated: maps 4 KiB DMA page at addr, writes uint64_t phys to aux[0]
 };
 
 enum SqeFlags : uint8_t {
@@ -47,6 +49,12 @@ struct ConsoleDevInfo {
     uint32_t kind;
     uint32_t io_port;
     uint64_t mmio_va;
+};
+
+struct BlkDevInfo {
+    uint32_t present;
+    uint32_t reserved;
+    uint64_t mmio_va; // Mapped VA including sub-page offset (e.g., 0x200 on aarch64)
 };
 
 enum ErrCode : int32_t {

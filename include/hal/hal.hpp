@@ -13,7 +13,7 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 6;
+inline constexpr uint32_t kAbiVersion = 7;
 inline constexpr size_t kMaxMemRegions = 16;
 inline constexpr size_t kMaxBootModules = 8;
 inline constexpr AspaceId kInvalidAspace = 0;
@@ -67,6 +67,7 @@ struct BootInfo {
     uint32_t console_kind;     // abi::ConsoleDevKind
     uint32_t console_io_port;
     PhysAddr console_phys;
+    PhysAddr blk_mmio_phys;    // Physical address of VirtIO-MMIO block device (or 0)
     const char* arch_name;
     const char* platform_name;
 };

@@ -14,7 +14,10 @@ ifeq ($(ARCH),riscv64)
   USER_AFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
   USER_LD     := user/user64.ld
   QEMU        := qemu-system-riscv64
-  QEMUFLAGS   := -machine virt -smp 2 -nographic -bios default -m 128M
+  QEMUFLAGS   := -machine virt -smp 2 -nographic -bios default -m 128M \
+                 -global virtio-mmio.force-legacy=false \
+                 -drive file=build/disk.img,format=raw,if=none,id=hd0 \
+                 -device virtio-blk-device,drive=hd0
 else ifeq ($(ARCH),aarch64)
   PLATFORM    ?= qemu-virt
   TRIPLE      := aarch64-unknown-none-elf
@@ -23,7 +26,10 @@ else ifeq ($(ARCH),aarch64)
   USER_AFLAGS := -mcpu=cortex-a57 -mgeneral-regs-only
   USER_LD     := user/user64.ld
   QEMU        := qemu-system-aarch64
-  QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp 2 -nographic -m 128M
+  QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp 2 -nographic -m 128M \
+                 -global virtio-mmio.force-legacy=false \
+                 -drive file=build/disk.img,format=raw,if=none,id=hd0 \
+                 -device virtio-blk-device,drive=hd0
 else ifeq ($(ARCH),x86)
   PLATFORM    ?= pc-bios
   TRIPLE      := i686-unknown-none-elf
@@ -104,6 +110,7 @@ UKERNEL_OBJS := \
 
 USER_ELFS := \
 	$(USER_DIR)/cons-srv.elf \
+	$(USER_DIR)/blk-srv.elf \
 	$(USER_DIR)/hello.elf
 
 .PHONY: all run test clean
@@ -151,7 +158,12 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-run: $(TARGET)
+build/disk.img:
+	@mkdir -p build
+	@dd if=/dev/zero of=$@ bs=1024 count=64 status=none
+	@printf 'KRNL-PLAN9-VIRTIO-BLK0!' | dd of=$@ bs=1 conv=notrunc status=none
+
+run: $(TARGET) build/disk.img
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
 
 endif
@@ -161,6 +173,11 @@ $(USER_DIR)/cons-srv.elf: user/cons-srv/main.cpp user/common/ring_client.hpp inc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/cons-srv/main.cpp -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o
+
+$(USER_DIR)/blk-srv.elf: user/blk-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/blk-srv/main.cpp -o $(USER_DIR)/blk-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o
 
 $(USER_DIR)/hello.elf: user/hello/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
 	@mkdir -p $(dir $@)

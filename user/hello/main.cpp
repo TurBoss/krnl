@@ -57,12 +57,30 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
     }
 
+    // Open /disk0 (Plan 9 bind -> /dev/blk0 -> user-space VirtIO blk-srv) and read sector 0 zero-copy.
+    int32_t blk_fd = abi::kErrNoEnt;
+    while (blk_fd < 0) {
+        blk_fd = usr::p9_open(ring, "/disk0", abi::kOpenRead);
+    }
+    char* disk_buf = shm_buf + 512;
+    disk_buf[0] = '\0';
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd),
+                                0, 32, 0, 15);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = static_cast<uint64_t>(shm_id);
+    rd.offset = 512;
+    usr::ring_call(ring, rd);
+    while (*reinterpret_cast<const volatile char*>(disk_buf) == '\0') {
+        usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
+    }
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(blk_fd), 0, 0, 0, 16));
+
     // Exercise cross-core multi-kernel Plan 9 service (/dev/remote -> Core 1) when available.
     uint32_t remote_val = 0;
     const int32_t remote_fd = usr::p9_open(ring, "/dev/remote", abi::kOpenRead);
     if (remote_fd >= 0) {
         usr::p9_read(ring, remote_fd, &remote_val, sizeof(remote_val));
-        usr::queue_close(ring, remote_fd, 19);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(remote_fd), 0, 0, 0, 19));
     }
 
     // Write final message at offset 256 in the same zero-copy shared page.
@@ -71,6 +89,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     pos2 = usr::append_uint(shm_buf + 256, pos2, task_id);
     pos2 = usr::append_str(shm_buf + 256, pos2, "] Done at ticks=");
     pos2 = usr::append_uint(shm_buf + 256, pos2, ticks);
+    pos2 = usr::append_str(shm_buf + 256, pos2, " disk0=");
+    pos2 = usr::append_str(shm_buf + 256, pos2, disk_buf);
     if (remote_fd >= 0) {
         pos2 = usr::append_str(shm_buf + 256, pos2, " remote_core1=");
         pos2 = usr::append_uint(shm_buf + 256, pos2, remote_val);
