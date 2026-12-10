@@ -1,4 +1,5 @@
 ARCH ?= riscv64
+DISK_IMG ?= build/disk.img
 
 CXX     := clang++
 AS      := clang
@@ -16,7 +17,7 @@ ifeq ($(ARCH),riscv64)
   QEMU        := qemu-system-riscv64
   QEMUFLAGS   := -machine virt -smp 2 -nographic -bios default -m 128M \
                  -global virtio-mmio.force-legacy=false \
-                 -drive file=build/disk.img,format=raw,if=none,id=hd0 \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-device,drive=hd0 \
                  -netdev user,id=net0 \
                  -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
@@ -30,7 +31,7 @@ else ifeq ($(ARCH),aarch64)
   QEMU        := qemu-system-aarch64
   QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp 2 -nographic -m 128M \
                  -global virtio-mmio.force-legacy=false \
-                 -drive file=build/disk.img,format=raw,if=none,id=hd0 \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-device,drive=hd0 \
                  -netdev user,id=net0 \
                  -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
@@ -43,7 +44,7 @@ else ifeq ($(ARCH),x86)
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-i386
   QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M \
-                 -drive file=build/disk.img,format=raw,if=none,id=hd0 \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev user,id=net0 \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
@@ -75,7 +76,7 @@ else ifeq ($(ARCH),x86_64)
   OVMF        ?= /usr/share/qemu/edk2-x86_64-code.fd
   QEMU        := qemu-system-x86_64
   QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M -drive if=pflash,format=raw,readonly=on,file=$(OVMF) \
-                 -drive file=build/disk.img,format=raw,if=none,id=hd0 \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev user,id=net0 \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
@@ -173,7 +174,7 @@ $(TARGET): $(HAL_OBJS) $(KERN_LIB)
 	@mkdir -p $(dir $@)
 	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(HAL_OBJS) $(KERN_LIB)
 
-run: $(TARGET) build/disk.img
+run: $(TARGET) $(DISK_IMG)
 	$(QEMU) $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
 
 else
@@ -200,7 +201,7 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-run: $(TARGET) build/disk.img
+run: $(TARGET) $(DISK_IMG)
 ifeq ($(ARCH),mips64)
 	$(GXEMUL) $(GXEMULFLAGS) $(TARGET)
 else
@@ -209,7 +210,7 @@ endif
 
 endif
 
-build/disk.img: Makefile
+$(DISK_IMG): Makefile
 	@rm -rf build/rootfs
 	@mkdir -p build/rootfs/etc
 	@printf 'Welcome to krnl Plan 9 USTAR FS!\n' > build/rootfs/etc/motd

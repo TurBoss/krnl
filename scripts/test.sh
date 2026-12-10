@@ -3,13 +3,14 @@ set -euo pipefail
 
 TARGETS=(riscv64 aarch64 x86 x86_64 ppc32 mips64)
 
+rm -f build/test-disk.img
 for arch in "${TARGETS[@]}"; do
     echo "=== Testing ARCH=${arch} ==="
     if [[ "${arch}" == "mips64" ]]; then
-        make --no-print-directory ARCH="${arch}" all > /dev/null
-        out="$(timeout 15 script -qec "make --no-print-directory ARCH=${arch} run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
+        make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all > /dev/null
+        out="$(timeout 15 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
-        out="$(timeout 15 make --no-print-directory ARCH="${arch}" run < /dev/null 2>&1 || true)"
+        out="$(timeout 15 make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
 
@@ -23,7 +24,8 @@ for arch in "${TARGETS[@]}"; do
         "\[kern\] spawned task #6 \(tmpfs-srv\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
         '\[sh\] \$ ls' \
-        '\[sh\] \$ ls /' \
+        '\[sh\] boot/ dev/ etc/ fs/ net/ proc/ tmp/' \
+        '\[sh\] \$ mounts' \
         '/dev/cons.*/proc/mounts' \
         '\[sh\] \$ cat /dev/bus' \
         '\[sh\] cons\(kind=' \

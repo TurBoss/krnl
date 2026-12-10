@@ -320,8 +320,18 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "ls")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/ls");
+        char cwd[64]{};
+        const int32_t cfd = usr::p9_open(ring, "/proc/cwd", abi::kOpenRead);
+        if (cfd >= 0) {
+            const int32_t n = usr::p9_read(ring, cfd, cwd, sizeof(cwd) - 1);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 70));
+            if (n > 0) cwd[n] = '\0';
+        }
+        if (cwd[0] == '\0') { cwd[0] = '/'; cwd[1] = '\0'; }
+        cat_path(ring, cons_fd, shm_id, shm_buf, cmd_eq(cwd, "/fs") ? "/fs/." : cwd);
     } else if (cmd_eq(cmd, "ls /")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/");
+    } else if (cmd_eq(cmd, "mounts")) {
         const int32_t mfd = usr::p9_open(ring, "/proc/mounts", abi::kOpenRead);
         if (mfd >= 0) {
             char mbuf[384];
@@ -1138,7 +1148,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 #else
     // Execute built-in Plan 9 shell session commands.
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/ls");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mounts");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/bus");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/version");
@@ -1210,6 +1221,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pwd");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "free");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "shmtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat persist");

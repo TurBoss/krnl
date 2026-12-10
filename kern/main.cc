@@ -765,6 +765,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
     size_t dir_len = resolved_len;
     if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
+    if (str_eq(resolved, dir_len, "/"))     return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 7);
     if (str_eq(resolved, dir_len, "/proc")) return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 0);
     if (str_eq(resolved, dir_len, "/dev"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 2);
     if (str_eq(resolved, dir_len, "/net"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 3);
@@ -1290,6 +1291,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (i > 0) putc(' ');
                 puts(g_boot->modules[i].name);
             }
+        } else if (fd.server_fid == 7) { // /
+            puts("boot/ dev/ etc/ fs/ net/ proc/ tmp/");
         }
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
