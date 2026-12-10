@@ -99,7 +99,16 @@ bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32
     wr.aux[0] = shm_id;
     wr.offset = shm_off;
     wr.aux[1] = sector;
-    return usr::ring_call(ring, wr) >= 0;
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
+    if (r < 0) return false;
+    // FIFO barrier against blk-srv so SHM buffer is never overwritten before DMA completes.
+    abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
+    sync.flags = abi::kSqeFlagShm;
+    sync.aux[0] = shm_id;
+    sync.offset = 0;
+    usr::ring_call(ring, sync);
+    return true;
 }
 
 } // namespace
@@ -211,24 +220,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                  reinterpret_cast<uintptr_t>(kFsRoot),
                                                                  sizeof(kFsRoot) - 1, 1, 107));
 
-    // KPFS v3: Superblock + 12-entry Multi-Block Inode Table at sector 64, Data Blocks at sectors 65..127.
+    // KPFS v4: Superblock + 12-entry Multi-Block Inode Table at sector 64,
+    // 255 Data/Indirect Sectors at sectors 65..319 (direct + single-indirect up to 130 KiB/file).
     constexpr uint32_t kSuperSector = 64;
+    constexpr uint32_t kMaxDataSectors = 255;
     constexpr size_t kMaxInodes = 12;
-    constexpr size_t kDirectBlocks = 4; // Up to 2048 B per file (4 x 512 B sectors)
+    constexpr size_t kDirectBlocks = 4;    // 2 KiB direct
+    constexpr size_t kIndirectEntries = 256; // 128 KiB single-indirect (256 x uint16_t)
+    constexpr size_t kMaxFileBlocks = kDirectBlocks + kIndirectEntries;
     constexpr size_t kMaxOpenFids = 16;
     constexpr size_t kCacheSlots = 8;
 
     struct KpfsInode {
         char     name[20];
         uint32_t size;
-        uint16_t sectors[kDirectBlocks]; // Data sectors (65..127), 0 if unallocated
-        uint16_t kind;                   // 1 = file, 2 = directory
-        uint16_t used;
+        uint16_t sectors[kDirectBlocks]; // Direct data sectors (65..319), 0 if unallocated
+        uint16_t indirect;               // Single-indirect sector pointer (256 x uint16_t)
+        uint8_t  kind;                   // 1 = file, 2 = directory
+        uint8_t  used;
     };
     struct KpfsSuper {
-        char      magic[4]; // "KPF3"
+        char      magic[4]; // "KPF4"
         uint32_t  version;
-        uint64_t  block_bitmap; // Bit i -> sector (65 + i)
+        uint64_t  block_bitmap[4]; // Bit i -> sector (65 + i), up to 255 sectors
         KpfsInode inodes[kMaxInodes];
     };
     static_assert(sizeof(KpfsSuper) <= 512, "KpfsSuper must fit in 1 sector");
@@ -254,20 +268,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (size_t i = 0; i < kCacheSlots; ++i) cache[i].valid = false;
     for (size_t i = 0; i < kMaxOpenFids; ++i) fids[i].used = false;
 
-    // Try loading existing KPFS v3 superblock from disk sector 64, else format fresh.
+    // Try loading existing KPFS v4 superblock from disk sector 64, else format fresh.
     if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kSuperSector) &&
-        shm_buf[0] == 'K' && shm_buf[1] == 'P' && shm_buf[2] == 'F' && shm_buf[3] == '3') {
+        shm_buf[0] == 'K' && shm_buf[1] == 'P' && shm_buf[2] == 'F' && shm_buf[3] == '4') {
         const auto* disk_sb = reinterpret_cast<const KpfsSuper*>(shm_buf);
         sb = *disk_sb;
     } else {
-        sb.magic[0] = 'K'; sb.magic[1] = 'P'; sb.magic[2] = 'F'; sb.magic[3] = '3';
-        sb.version = 3;
-        sb.block_bitmap = 0;
+        sb.magic[0] = 'K'; sb.magic[1] = 'P'; sb.magic[2] = 'F'; sb.magic[3] = '4';
+        sb.version = 4;
+        for (size_t w = 0; w < 4; ++w) sb.block_bitmap[w] = 0;
         for (size_t i = 0; i < kMaxInodes; ++i) {
             sb.inodes[i].used = 0;
             sb.inodes[i].kind = 0;
             sb.inodes[i].size = 0;
             for (size_t b = 0; b < kDirectBlocks; ++b) sb.inodes[i].sectors[b] = 0;
+            sb.inodes[i].indirect = 0;
             sb.inodes[i].name[0] = '\0';
         }
     }
@@ -352,9 +367,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     auto alloc_sector = [&]() -> uint16_t {
-        for (uint32_t b = 0; b < 62; ++b) {
-            if ((sb.block_bitmap & (1ULL << b)) == 0) {
-                sb.block_bitmap |= (1ULL << b);
+        for (uint32_t b = 0; b < kMaxDataSectors; ++b) {
+            const uint32_t w = b >> 6;
+            const uint32_t bit = b & 63u;
+            if ((sb.block_bitmap[w] & (1ULL << bit)) == 0) {
+                sb.block_bitmap[w] |= (1ULL << bit);
                 return static_cast<uint16_t>(kSuperSector + 1 + b);
             }
         }
@@ -362,14 +379,47 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     auto free_sector = [&](uint16_t sec) {
-        if (sec > kSuperSector && sec <= kSuperSector + 62) {
-            sb.block_bitmap &= ~(1ULL << (sec - (kSuperSector + 1)));
+        if (sec > kSuperSector && sec <= kSuperSector + kMaxDataSectors) {
+            const uint32_t b = static_cast<uint32_t>(sec - (kSuperSector + 1));
+            sb.block_bitmap[b >> 6] &= ~(1ULL << (b & 63u));
             const int32_t slot = find_cache_slot(sec);
             if (slot >= 0) cache[slot].valid = false;
         }
     };
 
     static uint8_t sec_scratch[512];
+    static uint8_t ind_scratch[512];
+
+    auto get_file_sector = [&](uint32_t ino, size_t blk, bool alloc, bool* allocated_new) -> uint16_t {
+        *allocated_new = false;
+        if (blk < kDirectBlocks) {
+            if (sb.inodes[ino].sectors[blk] == 0 && alloc) {
+                sb.inodes[ino].sectors[blk] = alloc_sector();
+                *allocated_new = (sb.inodes[ino].sectors[blk] != 0);
+            }
+            return sb.inodes[ino].sectors[blk];
+        }
+        const size_t idx = blk - kDirectBlocks;
+        if (idx >= kIndirectEntries) return 0;
+        if (sb.inodes[ino].indirect == 0) {
+            if (!alloc) return 0;
+            const uint16_t isec = alloc_sector();
+            if (isec == 0) return 0;
+            sb.inodes[ino].indirect = isec;
+            for (size_t i = 0; i < 512; ++i) ind_scratch[i] = 0;
+            cached_write_sector(isec, ind_scratch);
+        }
+        cached_read_sector(sb.inodes[ino].indirect, ind_scratch);
+        auto* ptrs = reinterpret_cast<uint16_t*>(ind_scratch);
+        if (ptrs[idx] == 0 && alloc) {
+            const uint16_t dsec = alloc_sector();
+            if (dsec == 0) return 0;
+            ptrs[idx] = dsec;
+            cached_write_sector(sb.inodes[ino].indirect, ind_scratch);
+            *allocated_new = true;
+        }
+        return ptrs[idx];
+    };
 
     abi::IpcMsg msg;
     for (;;) {
@@ -404,6 +454,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     sb.inodes[i].size = 0;
                                     sb.inodes[i].sectors[0] = sec;
                                     for (size_t b = 1; b < kDirectBlocks; ++b) sb.inodes[i].sectors[b] = 0;
+                                    sb.inodes[i].indirect = 0;
                                     size_t ni = 0;
                                     while (ni + 1 < sizeof(sb.inodes[i].name) && msg.data[ni] != '\0') {
                                         sb.inodes[i].name[ni] = msg.data[ni];
@@ -444,6 +495,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 sb.inodes[i].kind = 2; // directory
                                 sb.inodes[i].size = 0;
                                 for (size_t b = 0; b < kDirectBlocks; ++b) sb.inodes[i].sectors[b] = 0;
+                                sb.inodes[i].indirect = 0;
                                 size_t ni = 0;
                                 while (ni + 1 < sizeof(sb.inodes[i].name) && msg.data[ni] != '\0') {
                                     sb.inodes[i].name[ni] = msg.data[ni];
@@ -474,6 +526,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (sb.inodes[ino].sectors[b] != 0) free_sector(sb.inodes[ino].sectors[b]);
                             sb.inodes[ino].sectors[b] = 0;
                         }
+                        if (sb.inodes[ino].indirect != 0) {
+                            cached_read_sector(sb.inodes[ino].indirect, ind_scratch);
+                            const auto* ptrs = reinterpret_cast<const uint16_t*>(ind_scratch);
+                            for (size_t b = 0; b < kIndirectEntries; ++b) {
+                                if (ptrs[b] != 0) free_sector(ptrs[b]);
+                            }
+                            free_sector(sb.inodes[ino].indirect);
+                            sb.inodes[ino].indirect = 0;
+                        }
                         sb.inodes[ino].used = 0;
                         sb.inodes[ino].kind = 0;
                         sb.inodes[ino].size = 0;
@@ -494,7 +555,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             const char* cbuf = map_client_shm(ring, msg.shm_id);
                             if (cbuf) wsrc = cbuf + msg.shm_offset;
                         }
-                        constexpr size_t kMaxFileBytes = kDirectBlocks * 512;
+                        constexpr size_t kMaxFileBytes = kMaxFileBlocks * 512;
                         const size_t base_off = msg.file_offset;
                         if (base_off < kMaxFileBytes) {
                             if (base_off + wlen > kMaxFileBytes) wlen = kMaxFileBytes - base_off;
@@ -506,17 +567,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 size_t chunk = 512 - in_blk;
                                 if (chunk > wlen - written) chunk = wlen - written;
 
-                                if (sb.inodes[ino].sectors[blk] == 0) {
-                                    sb.inodes[ino].sectors[blk] = alloc_sector();
-                                    if (sb.inodes[ino].sectors[blk] == 0) break;
+                                bool alloc_new = false;
+                                const uint16_t dsec = get_file_sector(ino, blk, true, &alloc_new);
+                                if (dsec == 0) break;
+                                if (alloc_new) {
                                     for (size_t i = 0; i < 512; ++i) sec_scratch[i] = 0;
                                 } else if (chunk < 512) {
-                                    cached_read_sector(sb.inodes[ino].sectors[blk], sec_scratch);
+                                    cached_read_sector(dsec, sec_scratch);
                                 }
                                 for (size_t i = 0; i < chunk; ++i) {
                                     sec_scratch[in_blk + i] = static_cast<uint8_t>(wsrc[written + i]);
                                 }
-                                cached_write_sector(sb.inodes[ino].sectors[blk], sec_scratch);
+                                cached_write_sector(dsec, sec_scratch);
                                 written += chunk;
                             }
                             if (base_off + written > sb.inodes[ino].size) {
@@ -579,8 +641,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 const size_t in_blk = cur_off % 512;
                                 size_t chunk = 512 - in_blk;
                                 if (chunk > to_read - done) chunk = to_read - done;
-                                if (blk < kDirectBlocks && sb.inodes[ino].sectors[blk] != 0) {
-                                    cached_read_sector(sb.inodes[ino].sectors[blk], sec_scratch);
+                                bool dummy = false;
+                                const uint16_t dsec = get_file_sector(ino, blk, false, &dummy);
+                                if (dsec != 0) {
+                                    cached_read_sector(dsec, sec_scratch);
                                     for (size_t i = 0; i < chunk; ++i) {
                                         dst[msg.shm_offset + done + i] = static_cast<char>(sec_scratch[in_blk + i]);
                                     }

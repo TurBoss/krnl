@@ -133,6 +133,142 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");
     } else if (starts_with(cmd, "ls /fs/") && cmd[7] != '\0') {
         cat_path(ring, cons_fd, shm_id, shm_buf, cmd + 3);
+    } else if (starts_with(cmd, "cp ") && cmd[3] != '\0') {
+        const char* p = cmd + 3;
+        char src[64], dst[64];
+        size_t si = 0, di = 0;
+        while (*p && *p != ' ' && si + 1 < sizeof(src)) src[si++] = *p++;
+        src[si] = '\0';
+        while (*p == ' ') ++p;
+        while (*p && *p != ' ' && di + 1 < sizeof(dst)) dst[di++] = *p++;
+        dst[di] = '\0';
+        size_t copied = 0;
+        if (si > 0 && di > 0) {
+            const int32_t sfd = usr::open(ring, src, abi::kOpenRead);
+            const int32_t dfd = usr::open(ring, dst, abi::kOpenWrite | abi::kOpenCreate);
+            if (sfd >= 0 && dfd >= 0) {
+                const bool is_boot = starts_with(src, "/boot/");
+                size_t total_limit = 98304;
+                if (!is_boot) {
+                    abi::StatInfo sst{};
+                    int32_t sr = abi::kErrAgain;
+                    while (sr == abi::kErrAgain) {
+                        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(src),
+                                                    static_cast<uint32_t>(si), 0, 86);
+                        sq.aux[0] = reinterpret_cast<uintptr_t>(&sst);
+                        sr = usr::ring_call(ring, sq);
+                    }
+                    total_limit = (sr == 0) ? sst.size : 0;
+                }
+                while (copied < total_limit) {
+                    size_t chunk = 1536;
+                    if (!is_boot && copied + chunk > total_limit) chunk = total_limit - copied;
+                    int32_t n = 0;
+                    if (is_boot) {
+                        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd),
+                                                    reinterpret_cast<uintptr_t>(shm_buf + 2560),
+                                                    static_cast<uint32_t>(chunk), 0, 86);
+                        rd.aux[1] = copied;
+                        n = usr::ring_call(ring, rd);
+                        if (n <= 0) break;
+                    } else {
+                        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd),
+                                                    0, static_cast<uint32_t>(chunk), 0, 86);
+                        rd.flags = abi::kSqeFlagShm;
+                        rd.aux[0] = shm_id;
+                        rd.offset = 2560;
+                        rd.aux[1] = copied;
+                        usr::ring_call(ring, rd);
+                        n = static_cast<int32_t>(chunk);
+                    }
+                    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
+                                                0, static_cast<uint32_t>(n), 0, 87);
+                    wr.flags = abi::kSqeFlagShm;
+                    wr.aux[0] = shm_id;
+                    wr.offset = 2560;
+                    wr.aux[1] = copied;
+                    while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                    // Sync barrier against fs-srv so SHM buffer isn't overwritten mid-write.
+                    abi::StatInfo dst_st{};
+                    int32_t sr = abi::kErrAgain;
+                    while (sr == abi::kErrAgain) {
+                        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(dst),
+                                                    static_cast<uint32_t>(di), 0, 87);
+                        sq.aux[0] = reinterpret_cast<uintptr_t>(&dst_st);
+                        sr = usr::ring_call(ring, sq);
+                    }
+                    copied += static_cast<size_t>(n);
+                }
+            }
+            if (sfd >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(sfd), 0, 0, 0, 88));
+            if (dfd >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dfd), 0, 0, 0, 88));
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos, copied > 0 ? "[sh] cp OK (bytes=" : "[sh] cp FAIL (bytes=");
+        pos = usr::append_uint(line, pos, copied);
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (starts_with(cmd, "exec ") && cmd[5] != '\0') {
+        const char* p = cmd + 5;
+        char path[64];
+        size_t pi = 0;
+        while (*p && *p != ' ' && pi + 1 < sizeof(path)) path[pi++] = *p++;
+        path[pi] = '\0';
+        while (*p == ' ') ++p;
+        const char* args = p;
+        const size_t args_len = usr::cstr_len(args);
+
+        abi::StatInfo st{};
+        int32_t sr = abi::kErrAgain;
+        while (sr == abi::kErrAgain) {
+            abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                        static_cast<uint32_t>(pi), 0, 86);
+            sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+            sr = usr::ring_call(ring, sq);
+        }
+        size_t total = (sr == 0 && st.kind == 1 && st.size <= 98304) ? st.size : 0;
+        uint8_t* elf_buf = (total >= 52) ? static_cast<uint8_t*>(usr::malloc(total)) : nullptr;
+        int32_t exit_code = -1;
+        if (elf_buf != nullptr) {
+            const int32_t efd = usr::open(ring, path, abi::kOpenRead);
+            if (efd >= 0) {
+                size_t off = 0;
+                while (off < total) {
+                    size_t chunk = total - off;
+                    if (chunk > 1536) chunk = 1536;
+                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(efd),
+                                                0, static_cast<uint32_t>(chunk), 0, 86);
+                    rd.flags = abi::kSqeFlagShm;
+                    rd.aux[0] = shm_id;
+                    rd.offset = 2560;
+                    rd.aux[1] = off;
+                    usr::ring_call(ring, rd);
+                    for (size_t i = 0; i < chunk; ++i) elf_buf[off + i] = static_cast<uint8_t>(shm_buf[2560 + i]);
+                    off += chunk;
+                }
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(efd), 0, 0, 0, 87));
+                abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(elf_buf),
+                                            static_cast<uint32_t>(total), 2u | abi::kSpawnElfBuf, 88);
+                if (args_len > 0) {
+                    sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+                    sp.aux[1] = args_len;
+                }
+                const int32_t child = usr::ring_call(ring, sp);
+                if (child >= 0) exit_code = usr::wait(ring, child);
+            }
+            usr::free(elf_buf);
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos, (exit_code == 0) ? "[sh] disk_exec OK (" : "[sh] disk_exec FAIL (");
+        pos = usr::append_str(line, pos, path);
+        pos = usr::append_str(line, pos, ", bytes=");
+        pos = usr::append_uint(line, pos, total);
+        pos = usr::append_str(line, pos, ", exit=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(exit_code >= 0 ? exit_code : 99));
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "exectest")) {
         const int32_t efd = usr::p9_open(ring, "/boot/hello", abi::kOpenRead);
         uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(98304));
@@ -640,6 +776,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /fs");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /fs/sub");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "exectest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mkdir /fs/bin");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cp /boot/hello /fs/bin/hello");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "exec /fs/bin/hello");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

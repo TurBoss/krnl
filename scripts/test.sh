@@ -54,6 +54,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] big' \
         '\[sh\] \$ exectest' \
         '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
+        '\[sh\] cp OK \(bytes=[0-9]+\)' \
+        '\[sh\] disk_exec OK \(/fs/bin/hello, bytes=[0-9]+, exit=0\)' \
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
         '\[sh\] \$ captest' \

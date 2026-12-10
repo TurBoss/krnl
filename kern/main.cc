@@ -220,7 +220,7 @@ enum class TaskState : uint8_t {
 
 constexpr size_t kMaxFds = 8;
 constexpr size_t kMaxTasks = 12;
-constexpr size_t kMaxTaskPages = 48;
+constexpr size_t kMaxTaskPages = 64;
 constexpr size_t kMaxServices = 24;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 4;

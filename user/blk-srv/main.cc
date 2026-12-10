@@ -341,6 +341,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                        sizeof(blk), 1, 100));
 
     VirtioBlkDev dev;
+    uint8_t* ramdisk = nullptr;
+    constexpr uint32_t kRamdiskBaseSec = 64;
+    constexpr uint32_t kRamdiskSectors = 256; // 128 KiB fallback RAM disk for non-VirtIO targets
     if (blk.present != 0) {
         if (blk.io_port != 0) {
             dev.init_pci(ring, static_cast<uint16_t>(blk.io_port), dma_va_base());
@@ -355,6 +358,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     dev.irq_id = blk.irq;
                 }
             }
+        }
+    }
+    if (!dev.ready) {
+        const uintptr_t rd_va = shm_va_base() + 0x40000u;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, rd_va,
+                                               kRamdiskSectors * 512u, 0, 107)) == 0) {
+            ramdisk = reinterpret_cast<uint8_t*>(rd_va);
         }
     }
 
@@ -384,9 +394,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     char* target = dst + msg.shm_offset;
                     if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                         mb();
-                        dev.write_sector(ring, msg.file_offset, target, msg.len);
-                    } else {
-                        if (!dev.read_sector(ring, msg.file_offset, target, msg.len)) {
+                        if (dev.ready) {
+                            dev.write_sector(ring, msg.file_offset, target, msg.len);
+                        } else if (ramdisk && msg.file_offset >= kRamdiskBaseSec &&
+                                   msg.file_offset < kRamdiskBaseSec + kRamdiskSectors) {
+                            const size_t n = msg.len > 512 ? 512 : msg.len;
+                            uint8_t* slot = ramdisk + (msg.file_offset - kRamdiskBaseSec) * 512u;
+                            for (size_t i = 0; i < n; ++i) slot[i] = static_cast<uint8_t>(target[i]);
+                        }
+                    } else if (msg.len > 0) {
+                        if (dev.ready) {
+                            if (!dev.read_sector(ring, msg.file_offset, target, msg.len)) {
+                                for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
+                            }
+                        } else if (ramdisk && msg.file_offset >= kRamdiskBaseSec &&
+                                   msg.file_offset < kRamdiskBaseSec + kRamdiskSectors) {
+                            const size_t n = msg.len > 512 ? 512 : msg.len;
+                            const uint8_t* slot = ramdisk + (msg.file_offset - kRamdiskBaseSec) * 512u;
+                            for (size_t i = 0; i < n; ++i) target[i] = static_cast<char>(slot[i]);
+                        } else {
                             for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
                         }
                         mb();

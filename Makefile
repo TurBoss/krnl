@@ -214,7 +214,7 @@ build/disk.img: Makefile
 	@printf 'Welcome to krnl Plan 9 USTAR FS!\n' > build/rootfs/etc/motd
 	@printf 'krnl 0.16 (Plan 9 multi-server microkernel)\n' > build/rootfs/etc/version
 	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
-	@truncate -s 65536 $@
+	@truncate -s 262144 $@
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
