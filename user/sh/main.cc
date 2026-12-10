@@ -44,8 +44,22 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 }
 
 void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
-    int32_t fd = abi::kErrNoEnt;
-    while (fd < 0) fd = usr::open(ring, path, abi::kOpenRead);
+    int32_t fd = usr::open(ring, path, abi::kOpenRead);
+#ifndef KRNL_INTERACTIVE
+    for (uint32_t tries = 0; fd < 0 && tries < 2000; ++tries) {
+        fd = usr::open(ring, path, abi::kOpenRead);
+    }
+#endif
+    if (fd < 0) {
+        char line[192];
+        size_t pos = 0;
+        pos = usr::append_str(line, pos, "[sh] cat: ");
+        pos = usr::append_str(line, pos, path);
+        pos = usr::append_str(line, pos, ": ENOENT\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        return;
+    }
     char* buf = shm_buf + 2560;
     buf[0] = '\0';
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 128, 0, 51);
@@ -65,8 +79,13 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 }
 
 void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, const char* text) {
-    int32_t fd = abi::kErrNoEnt;
-    while (fd < 0) fd = usr::open(ring, path, abi::kOpenWrite | abi::kOpenCreate);
+    int32_t fd = usr::open(ring, path, abi::kOpenWrite | abi::kOpenCreate);
+#ifndef KRNL_INTERACTIVE
+    for (uint32_t tries = 0; fd < 0 && tries < 2000; ++tries) {
+        fd = usr::open(ring, path, abi::kOpenWrite | abi::kOpenCreate);
+    }
+#endif
+    if (fd < 0) return;
     char* buf = shm_buf + 3072;
     size_t n = 0;
     while (text[n] != '\0' && n < 200) {
