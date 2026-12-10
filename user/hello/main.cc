@@ -95,6 +95,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Sleep worker mode (op_flags=6): blocks in kSleep until SIGINT/Ctrl-C or timeout.
+    if (mode == 6u) {
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) {
+            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 500, 33));
+        }
+        usr::queue_exit(ring, 0);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));

@@ -792,6 +792,68 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         }
         sh_print(ring, cons_fd, shm_id, shm_buf,
                  ok ? "[sh] svc_mgr OK (/proc/svc restarts=1)\n" : "[sh] svc_mgr FAIL\n");
+    } else if (cmd_eq(cmd, "ttytest")) {
+        auto ctl_write = [&](const char* s) {
+            const int32_t cfd = usr::p9_open(ring, "/dev/consctl", abi::kOpenWrite);
+            if (cfd >= 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
+                                                   reinterpret_cast<uintptr_t>(s),
+                                                   static_cast<uint32_t>(usr::cstr_len(s)), 0, 95));
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 95));
+            }
+        };
+        // 1. Cooked backspace line editing via /dev/consctl inject.
+        ctl_write("inject ab\bc\n");
+        char* rbuf = shm_buf + 2560;
+        rbuf[0] = '\0';
+        abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 32, 0, 95);
+        crd.flags = abi::kSqeFlagShm;
+        crd.aux[0] = shm_id;
+        crd.offset = 2560;
+        usr::ring_call(ring, crd);
+        const bool edit_ok = (rbuf[0] == 'a' && rbuf[1] == 'c' && rbuf[2] == '\n');
+
+        // 2. Raw/cooked mode toggle via /dev/consctl.
+        ctl_write("rawon");
+        const int32_t ctl_fd = usr::p9_open(ring, "/dev/consctl", abi::kOpenRead);
+        bool raw_ok = false;
+        if (ctl_fd >= 0) {
+            rbuf[0] = '\0';
+            abi::Sqe q = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ctl_fd), 0, 48, 0, 96);
+            q.flags = abi::kSqeFlagShm;
+            q.aux[0] = shm_id;
+            q.offset = 2560;
+            usr::ring_call(ring, q);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ctl_fd), 0, 0, 0, 96));
+            raw_ok = starts_with(rbuf, "mode=raw");
+        }
+        ctl_write("rawoff");
+
+        // 3. Foreground task SIGINT via Ctrl-C (/dev/consctl "fg <pid>" + "ctrlc").
+        static constexpr char kMod[] = "hello";
+        const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                 reinterpret_cast<uintptr_t>(kMod),
+                                                                 sizeof(kMod) - 1, 6u, 97));
+        int32_t sig_exit = -1;
+        if (child >= 0) {
+            char fgcmd[24];
+            size_t fp = 0;
+            fp = usr::append_str(fgcmd, fp, "fg ");
+            fp = usr::append_uint(fgcmd, fp, static_cast<uint64_t>(child));
+            fgcmd[fp] = '\0';
+            ctl_write(fgcmd);
+            ctl_write("ctrlc");
+            sig_exit = usr::wait(ring, child);
+            ctl_write("fg 0");
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos, (edit_ok && raw_ok && sig_exit == 130)
+                                         ? "[sh] tty_sigint OK (edit=ac raw=OK sigint_exit="
+                                         : "[sh] tty_sigint FAIL (sigint_exit=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(sig_exit >= 0 ? sig_exit : 0));
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "top")) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 99));
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/top");
@@ -1362,6 +1424,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "audit");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svctest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ttytest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /proc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs");

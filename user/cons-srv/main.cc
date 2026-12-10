@@ -160,12 +160,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static char rx_ring[kRxCap];
     uint32_t rx_head = 0;
     uint32_t rx_tail = 0;
+    bool raw_mode = false;
+    uint32_t fg_pid = 0;
+
+    auto send_sigint = [&]() {
+        rx_head = rx_tail;
+        if (fg_pid != 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, fg_pid, 0, 0, abi::kSigInt, 110));
+        }
+    };
 
     auto push_rx_char = [&](char c) {
-        if (c == '\r') c = '\n';
-        if ((c == '\b' || c == 0x7F) && rx_tail > rx_head) {
-            --rx_tail;
-            return;
+        if (!raw_mode) {
+            if (c == 0x03) { // Ctrl-C -> SIGINT to foreground task
+                send_sigint();
+                return;
+            }
+            if (c == '\r') c = '\n';
+            if ((c == '\b' || c == 0x7F) && rx_tail > rx_head) {
+                --rx_tail;
+                return;
+            }
         }
         if (rx_tail - rx_head < kRxCap) {
             rx_ring[rx_tail % kRxCap] = c;
@@ -176,7 +191,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto drain_uart_rx = [&]() {
         char ch = 0;
         while (hw_getc_nonblock(dev, &ch)) {
-            if (ch == '\r' || ch == '\n') {
+            if (raw_mode) {
+                push_rx_char(ch);
+            } else if (ch == 0x03) {
+                hw_write(dev, "^C\n", 3);
+                send_sigint();
+            } else if (ch == '\r' || ch == '\n') {
                 hw_write(dev, "\n", 1);
                 push_rx_char('\n');
             } else if (ch == '\b' || ch == 0x7F) {
@@ -192,6 +212,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     auto rx_has_line = [&]() -> bool {
+        if (raw_mode) return rx_tail != rx_head;
         if (rx_tail - rx_head >= kRxCap) return true;
         for (uint32_t i = rx_head; i != rx_tail; ++i) {
             if (rx_ring[i % kRxCap] == '\n') return true;
@@ -219,6 +240,33 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (n > 7 && src[0] == 'i' && src[1] == 'n' && src[2] == 'j' &&
                         src[3] == 'e' && src[4] == 'c' && src[5] == 't' && src[6] == ' ') {
                         for (size_t i = 7; i < n; ++i) push_rx_char(src[i]);
+                    } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
+                               src[3] == 'o' && src[4] == 'n') {
+                        raw_mode = true;
+                    } else if (n >= 6 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
+                               src[3] == 'o' && src[4] == 'f' && src[5] == 'f') {
+                        raw_mode = false;
+                    } else if (n >= 5 && src[0] == 'c' && src[1] == 't' && src[2] == 'r' &&
+                               src[3] == 'l' && src[4] == 'c') {
+                        send_sigint();
+                    } else if (n > 3 && src[0] == 'f' && src[1] == 'g' && src[2] == ' ') {
+                        uint32_t pid = 0;
+                        for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
+                            pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
+                        }
+                        fg_pid = pid;
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
+                    char* base = map_client_shm(ring, msg.shm_id);
+                    if (base) {
+                        char st[48];
+                        size_t pos = 0;
+                        pos = usr::append_str(st, pos, raw_mode ? "mode=raw fg=" : "mode=cooked fg=");
+                        pos = usr::append_uint(st, pos, fg_pid);
+                        const size_t n = pos < msg.len ? pos : msg.len;
+                        for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[i];
+                        if (n < msg.len) base[msg.shm_offset + n] = '\0';
+                        reply_status = static_cast<uint32_t>(n);
                     }
                 }
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,

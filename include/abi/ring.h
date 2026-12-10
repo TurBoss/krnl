@@ -47,6 +47,7 @@ enum class OpCode : uint8_t {
     kRename    = 29, // renames file via prefix-mounted server (addr/len=src, aux[0]/aux[1]=dst) -> 0
     kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
+    kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
 };
 
 enum SqeFlags : uint8_t {
@@ -117,6 +118,11 @@ struct PollFd {
     int32_t  fd;
     uint16_t events;
     uint16_t revents;
+};
+
+enum Signal : uint32_t {
+    kSigInt  = 2,
+    kSigTerm = 15,
 };
 
 enum ErrCode : int32_t {

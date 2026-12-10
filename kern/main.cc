@@ -2327,6 +2327,43 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     return abi::kErrNoEnt;
 }
 
+int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
+    if ((caller->caps & (kCapConsole | kCapSuper | kCapSpawn)) == 0) {
+        return abi::kErrPerm;
+    }
+    const uint32_t target_id = sqe.handle;
+    const uint32_t sig = sqe.op_flags;
+    if (target_id == 0 || target_id == caller->id || sig == 0 || sig > 31) {
+        return abi::kErrInval;
+    }
+    for (size_t i = 0; i < g_task_count; ++i) {
+        Task& t = g_tasks[i];
+        if (t.state != TaskState::kUnused && t.id == target_id) {
+            if (t.is_server && (caller->caps & kCapSuper) == 0) {
+                return abi::kErrPerm;
+            }
+            if (t.state == TaskState::kExited) return abi::kErrOk;
+            cleanup_task_services(static_cast<uint32_t>(i), false);
+            close_task_fds(t);
+            t.sleep_until_tick = 0;
+            t.blocked_pipe_idx = -1;
+            t.blocked_wait_tid = -1;
+            t.exit_code = 128u + sig;
+            t.state = TaskState::kExited;
+            wake_task_waiters(t.id);
+            kwrite("[kern] signal ");
+            kwrite_uint(sig);
+            kwrite(" -> task #");
+            kwrite_uint(t.id);
+            kwrite(" (");
+            kwrite(t.name);
+            kwrite(")\n");
+            return abi::kErrOk;
+        }
+    }
+    return abi::kErrNoEnt;
+}
+
 int32_t handle_chdir(Task* t, const abi::Sqe& sqe) {
     if (sqe.len == 0 || sqe.len >= 64) {
         return abi::kErrInval;
@@ -2589,6 +2626,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kYield:
             *should_resched = true;
             return abi::kErrOk;
+        case abi::OpCode::kSignal:
+            return handle_signal(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;

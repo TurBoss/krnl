@@ -90,6 +90,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] cap_audit OK \(init=0x7f cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
         '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
+        '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
         '\[sh\] ps mounts args cwd meminfo top svc 0/ ' \
         '\[sh\] .*ticks time bus' \
         '\[sh\] \$ cd /fs' \
