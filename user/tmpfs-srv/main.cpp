@@ -1,4 +1,4 @@
-#include "../common/ring_client.hpp"
+#include "../common/ring_client.h"
 
 namespace {
 

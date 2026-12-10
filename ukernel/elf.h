@@ -1,7 +1,7 @@
 #pragma once
 
-#include "hal/hal.hpp"
-#include "pmm.hpp"
+#include "hal/hal.h"
+#include "pmm.h"
 
 namespace ukernel {
 

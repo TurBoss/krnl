@@ -197,37 +197,37 @@ build/disk.img: Makefile
 	@truncate -s 65536 $@
 
 # Standalone per-ISA user-space ELF binaries.
-$(USER_DIR)/cons-srv.elf: user/cons-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+$(USER_DIR)/cons-srv.elf: user/cons-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/cons-srv/main.cpp -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o
 
-$(USER_DIR)/blk-srv.elf: user/blk-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+$(USER_DIR)/blk-srv.elf: user/blk-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/blk-srv/main.cpp -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o
 
-$(USER_DIR)/fs-srv.elf: user/fs-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+$(USER_DIR)/fs-srv.elf: user/fs-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/fs-srv/main.cpp -o $(USER_DIR)/fs-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o
 
-$(USER_DIR)/net-srv.elf: user/net-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+$(USER_DIR)/net-srv.elf: user/net-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/net-srv/main.cpp -o $(USER_DIR)/net-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/net-srv.o
 
-$(USER_DIR)/hello.elf: user/hello/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+$(USER_DIR)/hello.elf: user/hello/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cpp -o $(USER_DIR)/hello.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o
 
-$(USER_DIR)/sh.elf: user/sh/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+$(USER_DIR)/sh.elf: user/sh/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cpp -o $(USER_DIR)/sh.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o
 
-$(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+$(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/tmpfs-srv/main.cpp -o $(USER_DIR)/tmpfs-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o
@@ -240,7 +240,7 @@ $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cpp include/hal/hal.hpp
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cpp include/hal/hal.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -249,15 +249,15 @@ $(UKERNEL_DIR)/mem.o: ukernel/mem.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(UKERNEL_DIR)/pmm.o: ukernel/pmm.cpp ukernel/pmm.hpp include/hal/hal.hpp
+$(UKERNEL_DIR)/pmm.o: ukernel/pmm.cpp ukernel/pmm.h include/hal/hal.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(UKERNEL_DIR)/elf.o: ukernel/elf.cpp ukernel/elf.hpp ukernel/pmm.hpp include/hal/hal.hpp
+$(UKERNEL_DIR)/elf.o: ukernel/elf.cpp ukernel/elf.h ukernel/pmm.h include/hal/hal.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(UKERNEL_DIR)/main.o: ukernel/main.cpp ukernel/pmm.hpp ukernel/elf.hpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
+$(UKERNEL_DIR)/main.o: ukernel/main.cpp ukernel/pmm.h ukernel/elf.h include/hal/hal.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

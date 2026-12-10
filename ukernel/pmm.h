@@ -1,6 +1,6 @@
 #pragma once
 
-#include "hal/hal.hpp"
+#include "hal/hal.h"
 
 namespace ukernel {
 

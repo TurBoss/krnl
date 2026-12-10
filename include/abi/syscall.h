@@ -1,6 +1,6 @@
 #pragma once
 
-#include "abi/ring.hpp"
+#include "abi/ring.h"
 
 namespace abi {
 

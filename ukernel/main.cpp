@@ -1,8 +1,8 @@
-#include "abi/ring.hpp"
-#include "abi/syscall.hpp"
-#include "elf.hpp"
-#include "hal/hal.hpp"
-#include "pmm.hpp"
+#include "abi/ring.h"
+#include "abi/syscall.h"
+#include "elf.h"
+#include "hal/hal.h"
+#include "pmm.h"
 
 namespace {
 

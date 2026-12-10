@@ -1,7 +1,7 @@
 #pragma once
 
-#include "abi/ring.hpp"
-#include "abi/syscall.hpp"
+#include "abi/ring.h"
+#include "abi/syscall.h"
 
 namespace usr {
 

@@ -1,4 +1,4 @@
-#include "hal/hal.hpp"
+#include "hal/hal.h"
 
 extern "C" {
 extern char _trap_stack_top[];
