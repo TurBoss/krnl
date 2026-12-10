@@ -92,7 +92,10 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     line[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, line);
 
-    if (cmd_eq(cmd, "ls")) {
+    if (cmd_eq(cmd, "help")) {
+        sh_print(ring, cons_fd, shm_id, shm_buf,
+                 "[sh] commands: help ls cat <path> stat <path> mkdir <path> rm <path> echo <txt> [> <path>] ps ping 10.0.2.2 ticks nettest fstest vfstest captest heaptest pipetest reaptest exit\n");
+    } else if (cmd_eq(cmd, "ls")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/ls");
     } else if (starts_with(cmd, "cat ") && cmd[4] != '\0') {
         cat_path(ring, cons_fd, shm_id, shm_buf, cmd + 4);
@@ -427,6 +430,38 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (starts_with(cmd, "echo ") && cmd[5] != '\0') {
+        // Support generic "echo <text> > <path>" and "echo <text>"
+        const char* body = cmd + 5;
+        const char* redir = nullptr;
+        for (const char* p = body; *p != '\0'; ++p) {
+            if (p[0] == ' ' && p[1] == '>' && p[2] == ' ' && p[3] != '\0') {
+                redir = p;
+                break;
+            }
+        }
+        if (redir != nullptr) {
+            char text[128];
+            size_t tlen = static_cast<size_t>(redir - body);
+            if (tlen >= sizeof(text)) tlen = sizeof(text) - 1;
+            for (size_t i = 0; i < tlen; ++i) text[i] = body[i];
+            text[tlen] = '\0';
+            write_path(ring, shm_id, shm_buf, redir + 3, text);
+        } else {
+            pos = 0;
+            pos = usr::append_str(line, pos, "[sh] ");
+            pos = usr::append_str(line, pos, body);
+            pos = usr::append_str(line, pos, "\n");
+            line[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        }
+    } else if (cmd[0] != '\0') {
+        pos = 0;
+        pos = usr::append_str(line, pos, "[sh] unknown command: ");
+        pos = usr::append_str(line, pos, cmd);
+        pos = usr::append_str(line, pos, " (try 'help')\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     }
 }
 
@@ -446,6 +481,40 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id), shm_va, 4096, 0, 11));
     char* shm_buf = reinterpret_cast<char*>(shm_va);
 
+#ifdef KRNL_INTERACTIVE
+    sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
+             "\n[sh] krnl Plan 9 interactive shell (type 'help', or 'exit' to shutdown)\n");
+    for (;;) {
+        sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "krnl$ ");
+        char rx_cmd[128];
+        size_t rn = 0;
+        for (;;) {
+            shm_buf[2560] = '\0';
+            abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 120, 0, 90);
+            crd.flags = abi::kSqeFlagShm;
+            crd.aux[0] = static_cast<uint32_t>(shm_id);
+            crd.offset = 2560;
+            usr::ring_call(ring, crd);
+            if (shm_buf[2560] != '\0') {
+                rn = 0;
+                while (rn + 1 < sizeof(rx_cmd) && shm_buf[2560 + rn] != '\0' &&
+                       shm_buf[2560 + rn] != '\n' && shm_buf[2560 + rn] != '\r') {
+                    rx_cmd[rn] = shm_buf[2560 + rn];
+                    ++rn;
+                }
+                rx_cmd[rn] = '\0';
+                break;
+            }
+        }
+        if (cmd_eq(rx_cmd, "exit") || cmd_eq(rx_cmd, "quit")) {
+            sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
+            break;
+        }
+        if (rn > 0) {
+            run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, rx_cmd);
+        }
+    }
+#else
     // Execute built-in Plan 9 shell session commands.
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd");
@@ -497,6 +566,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo multi-proc-pipe! | upper");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
+#endif
 
     usr::queue_close(ring, ticks_fd, 60);
     usr::queue_close(ring, cons_fd, 61);

@@ -159,8 +159,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto drain_uart_rx = [&]() {
         char ch = 0;
         while (hw_getc_nonblock(dev, &ch)) {
-            push_rx_char(ch);
+            if (ch == '\r' || ch == '\n') {
+                hw_write(dev, "\n", 1);
+                push_rx_char('\n');
+            } else if (ch == '\b' || ch == 0x7F) {
+                if (rx_tail > rx_head) {
+                    hw_write(dev, "\b \b", 3);
+                    push_rx_char('\b');
+                }
+            } else if (ch >= 0x20 && ch < 0x7F) {
+                hw_putc_raw(dev, ch);
+                push_rx_char(ch);
+            }
         }
+    };
+
+    auto rx_has_line = [&]() -> bool {
+        if (rx_tail - rx_head >= kRxCap) return true;
+        for (uint32_t i = rx_head; i != rx_tail; ++i) {
+            if (rx_ring[i % kRxCap] == '\n') return true;
+        }
+        return false;
     };
 
     abi::IpcMsg msg;
@@ -193,7 +212,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                 drain_uart_rx();
                 size_t got = 0;
-                if (msg.shm_id != 0) {
+                if (msg.shm_id != 0 && rx_has_line()) {
                     char* base = map_client_shm(ring, msg.shm_id);
                     if (base) {
                         while (got < msg.len && rx_head != rx_tail) {
@@ -207,6 +226,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             base[msg.shm_offset + got] = '\0';
                         }
                     }
+                } else if (msg.shm_id != 0) {
+                    char* base = map_client_shm(ring, msg.shm_id);
+                    if (base && msg.len > 0) base[msg.shm_offset] = '\0';
                 }
                 reply_status = static_cast<uint32_t>(got);
             } else {

@@ -115,6 +115,8 @@ CXXFLAGS := \
 
 ASFLAGS := $(COMMON_FLAGS)
 
+INTERACTIVE ?= 0
+
 USER_CXXFLAGS := \
 	--target=$(USER_TRIPLE) \
 	$(USER_AFLAGS) \
@@ -132,6 +134,10 @@ USER_CXXFLAGS := \
 	-nostdinc++ \
 	-ffunction-sections \
 	-fdata-sections
+
+ifeq ($(INTERACTIVE),1)
+USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
+endif
 
 KERN_OBJS := \
 	$(KERN_DIR)/mem.o \
@@ -251,10 +257,19 @@ $(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/abi/
 	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cc -o $(USER_DIR)/hello.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o $(USER_LIB)
 
-$(USER_DIR)/sh.elf: user/sh/main.cc user/common/ring_client.h include/usr/usr.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/sh.elf: user/sh/main.cc user/common/ring_client.h include/usr/usr.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cc -o $(USER_DIR)/sh.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o $(USER_LIB)
+
+.PHONY: FORCE run-sh
+$(USER_DIR)/.interactive_mode: FORCE
+	@mkdir -p $(dir $@)
+	@prev=$$(cat $@ 2>/dev/null || true); \
+	if [ "$$prev" != "$(INTERACTIVE)" ]; then echo "$(INTERACTIVE)" > $@; fi
+
+run-sh:
+	$(MAKE) --no-print-directory ARCH=$(ARCH) INTERACTIVE=1 run
 
 $(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
