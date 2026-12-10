@@ -29,6 +29,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] \$ cat /net/arp' \
         '\[sh\] \$ ping 10\.0\.2\.2' \
         '\[sh\] tcp_handshake=OK http=200' \
+        '\[sh\] \$ cat /net/dns' \
         '\[sh\] \$ ps' \
         '\[sh\] #0 cons-srv' \
         '\[sh\] \$ bind /my/note /tmp/note' \
@@ -102,6 +103,12 @@ for arch in "${TARGETS[@]}"; do
         fi
         if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok"; then
             echo "FAIL (${arch}): missing real ICMP Echo Reply output"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.3 dns_(rx|tx)=1 rx_repost=[2-9]"; then
+            echo "FAIL (${arch}): missing real UDP DNS / RX replenishment output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1

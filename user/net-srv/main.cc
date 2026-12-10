@@ -307,6 +307,20 @@ struct VirtioNetDev {
         txq.last_used_idx = *used_idx_ptr;
     }
 
+    uint32_t rx_reposted = 0;
+
+    void repost_rx_desc(uint16_t desc_id) {
+        if (desc_id >= 4) return;
+        auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 2);
+        auto* avail_ring = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 4);
+        avail_ring[rxq.avail_idx % rxq.qsz] = desc_id;
+        mb();
+        *avail_idx_ptr = ++rxq.avail_idx;
+        mb();
+        notify_queue(0);
+        ++rx_reposted;
+    }
+
     bool resolve_arp_gateway(uint8_t gw_mac_out[6]) {
         // Send ARP request: who-has 10.0.2.2 tell 10.0.2.15
         uint8_t arp[60]{};
@@ -348,9 +362,11 @@ struct VirtioNetDev {
                         for (size_t i = 0; i < 6; ++i) {
                             gw_mac_out[i] = f[22 + i];
                         }
+                        repost_rx_desc(static_cast<uint16_t>(desc_id));
                         return true;
                     }
                 }
+                repost_rx_desc(static_cast<uint16_t>(desc_id));
             }
         }
         return false;
@@ -456,9 +472,87 @@ struct VirtioNetDev {
                         f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 2 &&
                         f[34] == 0 && f[38] == 0x12 && f[39] == 0x34 &&
                         f[40] == 0x00 && f[41] == 0x01) {
+                        repost_rx_desc(static_cast<uint16_t>(desc_id));
                         return true;
                     }
                 }
+                repost_rx_desc(static_cast<uint16_t>(desc_id));
+            }
+        }
+        return false;
+    }
+
+    // Real wire RFC 1035 UDP DNS query to QEMU user-net DNS (10.0.2.3:53).
+    bool query_dns_server(const uint8_t gw_mac[6]) {
+        // Minimal DNS query for "localhost" (QTYPE=A, QCLASS=IN), ID=0x4B52.
+        static constexpr uint8_t kDnsQuery[] = {
+            0x4B, 0x52, // ID
+            0x01, 0x00, // Flags: RD=1
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x00, // ANCOUNT=0
+            0x00, 0x00, // NSCOUNT=0
+            0x00, 0x00, // ARCOUNT=0
+            9, 'l','o','c','a','l','h','o','s','t', 0,
+            0x00, 0x01, // QTYPE=A
+            0x00, 0x01  // QCLASS=IN
+        };
+        constexpr size_t kDnsLen = sizeof(kDnsQuery);
+        constexpr size_t kUdpLen = 8 + kDnsLen;
+        constexpr size_t kIpLen = 20 + kUdpLen;
+        constexpr size_t kFrameLen = (14 + kIpLen) < 60 ? 60 : (14 + kIpLen);
+
+        uint8_t pkt[kFrameLen]{};
+        for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
+        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = mac[i];
+        pkt[12] = 0x08; pkt[13] = 0x00;
+
+        uint8_t* ip = pkt + 14;
+        ip[0] = 0x45;
+        ip[2] = static_cast<uint8_t>((kIpLen >> 8) & 0xFF);
+        ip[3] = static_cast<uint8_t>(kIpLen & 0xFF);
+        ip[4] = 0x00; ip[5] = 0x03;
+        ip[6] = 0x40; ip[7] = 0x00;
+        ip[8] = 64;
+        ip[9] = 17; // UDP
+        ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
+        ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 3; // QEMU SLIRP DNS 10.0.2.3
+        const uint16_t ip_csum = ipv4_checksum(ip, 20);
+        ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFF);
+        ip[11] = static_cast<uint8_t>(ip_csum & 0xFF);
+
+        uint8_t* udp = ip + 20;
+        udp[0] = 0xD4; udp[1] = 0x31; // sport = 54321
+        udp[2] = 0x00; udp[3] = 0x35; // dport = 53
+        udp[4] = static_cast<uint8_t>((kUdpLen >> 8) & 0xFF);
+        udp[5] = static_cast<uint8_t>(kUdpLen & 0xFF);
+        udp[6] = 0; udp[7] = 0;
+        for (size_t i = 0; i < kDnsLen; ++i) udp[8 + i] = kDnsQuery[i];
+
+        tx_frame(pkt, kFrameLen);
+
+        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
+        auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
+        for (uint32_t spins = 0; spins < 5000000u; ++spins) {
+            mb();
+            while (*used_idx_ptr != rxq.last_used_idx) {
+                const uint32_t slot = rxq.last_used_idx % rxq.qsz;
+                const uint32_t desc_id = used_ring[slot].id;
+                const uint32_t rlen = used_ring[slot].len;
+                ++rxq.last_used_idx;
+
+                if (desc_id < 4 && rlen >= hdr_len + 54) {
+                    const auto* f = reinterpret_cast<const volatile uint8_t*>(
+                        pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
+                    // IPv4 UDP from 10.0.2.3:53, DNS ID=0x4B52, QR=1
+                    if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 &&
+                        f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 3 &&
+                        f[34] == 0x00 && f[35] == 0x35 &&
+                        f[42] == 0x4B && f[43] == 0x52 && (f[44] & 0x80u) != 0) {
+                        repost_rx_desc(static_cast<uint16_t>(desc_id));
+                        return true;
+                    }
+                }
+                repost_rx_desc(static_cast<uint16_t>(desc_id));
             }
         }
         return false;
@@ -582,10 +676,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     char arp_str[96];
     char ping_str[64];
     char tcp_str[48];
+    char dns_str[64];
     for (size_t i = 0; i < sizeof(mac_str); ++i) mac_str[i] = 0;
     for (size_t i = 0; i < sizeof(arp_str); ++i) arp_str[i] = 0;
     for (size_t i = 0; i < sizeof(ping_str); ++i) ping_str[i] = 0;
     for (size_t i = 0; i < sizeof(tcp_str); ++i) tcp_str[i] = 0;
+    for (size_t i = 0; i < sizeof(dns_str); ++i) dns_str[i] = 0;
 
     if (run_tcp_http_loopback()) {
         static constexpr char kTcpOk[] = "tcp_handshake=OK http=200";
@@ -626,23 +722,39 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 static constexpr char kPingTo[] = "10.0.2.2 icmp_timeout";
                 for (size_t i = 0; i < sizeof(kPingTo); ++i) ping_str[i] = kPingTo[i];
             }
+
+            if (dev.query_dns_server(gw_mac)) {
+                size_t dpos = 0;
+                dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_rx=1 rx_repost=");
+                dpos = usr::append_uint(dns_str, dpos, dev.rx_reposted);
+                dns_str[dpos] = '\0';
+            } else {
+                size_t dpos = 0;
+                dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_tx=1 rx_repost=");
+                dpos = usr::append_uint(dns_str, dpos, dev.rx_reposted);
+                dns_str[dpos] = '\0';
+            }
         } else {
             static constexpr char kNoArp[] = "gw=10.0.2.2 mac=timeout udp_tx=0";
             for (size_t i = 0; i < sizeof(kNoArp); ++i) arp_str[i] = kNoArp[i];
             static constexpr char kPingNo[] = "10.0.2.2 no_arp";
             for (size_t i = 0; i < sizeof(kPingNo); ++i) ping_str[i] = kPingNo[i];
+            static constexpr char kDnsNo[] = "10.0.2.3 no_arp";
+            for (size_t i = 0; i < sizeof(kDnsNo); ++i) dns_str[i] = kDnsNo[i];
         }
     } else {
         static constexpr char kNoNet[] = "NO-VIRTIO-NET";
         for (size_t i = 0; i < sizeof(kNoNet); ++i) mac_str[i] = kNoNet[i];
         for (size_t i = 0; i < sizeof(kNoNet); ++i) arp_str[i] = kNoNet[i];
         for (size_t i = 0; i < sizeof(kNoNet); ++i) ping_str[i] = kNoNet[i];
+        for (size_t i = 0; i < sizeof(kNoNet); ++i) dns_str[i] = kNoNet[i];
     }
 
     static constexpr char kMacPath[]  = "/net/mac";
     static constexpr char kArpPath[]  = "/net/arp";
     static constexpr char kPingPath[] = "/net/ping";
     static constexpr char kTcpPath[]  = "/net/tcp";
+    static constexpr char kDnsPath[]  = "/net/dns";
     const int32_t ep_mac  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kMacPath),
                                                                sizeof(kMacPath) - 1, 0, 102));
@@ -655,6 +767,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_tcp  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kTcpPath),
                                                                sizeof(kTcpPath) - 1, 0, 107));
+    const int32_t ep_dns  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kDnsPath),
+                                                               sizeof(kDnsPath) - 1, 0, 108));
 
     abi::IpcMsg msg;
     for (;;) {
@@ -670,6 +785,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 src = ping_str;
             } else if (static_cast<int32_t>(msg.reserved) == ep_tcp) {
                 src = tcp_str;
+            } else if (static_cast<int32_t>(msg.reserved) == ep_dns) {
+                src = dns_str;
             } else {
                 (void)ep_mac;
             }
