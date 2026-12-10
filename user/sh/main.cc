@@ -837,6 +837,54 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+
+        // Plan 9 TCP server socket test: announce 8080 -> connect 127.0.0.1!8080 -> listen -> data exchange.
+        int32_t l_clone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        char lcid[16]{};
+        shm_rd(l_clone, lcid, sizeof(lcid));
+        int32_t l_ctl = usr::open(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        wr_str(l_ctl, "announce 8080");
+        cl_fd(l_ctl);
+
+        int32_t c_clone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        char ccid[16]{};
+        shm_rd(c_clone, ccid, sizeof(ccid));
+        int32_t c_ctl = usr::open(ring, "/net/tcp/1/ctl", abi::kOpenRead | abi::kOpenWrite);
+        wr_str(c_ctl, "connect 127.0.0.1!8080");
+        cl_fd(c_ctl);
+
+        int32_t l_lis = usr::open(ring, "/net/tcp/0/listen", abi::kOpenRead);
+        char acc_id[16]{};
+        shm_rd(l_lis, acc_id, sizeof(acc_id));
+        cl_fd(l_lis);
+
+        int32_t c_data = usr::open(ring, "/net/tcp/1/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t a_data = usr::open(ring, "/net/tcp/2/data", abi::kOpenRead | abi::kOpenWrite);
+        wr_str(c_data, "ping-server");
+        char srv_rx[32]{};
+        shm_rd(a_data, srv_rx, sizeof(srv_rx));
+        wr_str(a_data, "pong-client");
+        char cli_rx[32]{};
+        shm_rd(c_data, cli_rx, sizeof(cli_rx));
+        cl_fd(a_data);
+        cl_fd(c_data);
+        int32_t a_ctl = usr::open(ring, "/net/tcp/2/ctl", abi::kOpenWrite);
+        wr_str(a_ctl, "close");
+        cl_fd(a_ctl);
+        cl_fd(c_clone);
+        cl_fd(l_clone);
+
+        pos = 0;
+        pos = usr::append_str(line, pos, (acc_id[0] == '2' && cmd_eq(srv_rx, "ping-server") && cmd_eq(cli_rx, "pong-client"))
+                                         ? "[sh] tcp_listen OK (accepted=" : "[sh] tcp_listen FAIL (accepted=");
+        pos = usr::append_str(line, pos, acc_id);
+        pos = usr::append_str(line, pos, " rx=");
+        pos = usr::append_str(line, pos, srv_rx);
+        pos = usr::append_str(line, pos, " reply=");
+        pos = usr::append_str(line, pos, cli_rx);
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "fstest")) {
         auto call_mkdir = [&](const char* path) -> int32_t {
             int32_t r = abi::kErrAgain;
@@ -1014,6 +1062,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ping 10.0.2.2");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/tcp");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/dns");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/ip");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nettest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ps");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "bind /my/note /tmp/note");

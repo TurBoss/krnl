@@ -38,6 +38,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] \$ cat /net/dns' \
         '\[sh\] \$ nettest' \
         '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
+        '\[sh\] ip=' \
+        '\[sh\] tcp_listen OK \(accepted=2 rx=ping-server reply=pong-client\)' \
         '\[sh\] \$ ps' \
         '\[sh\] #0 cons-srv' \
         '\[sh\] \$ bind /my/note /tmp/note' \
