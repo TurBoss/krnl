@@ -66,6 +66,8 @@ enum ProtFlags : uint32_t {
     kProtRead  = 1u << 0,
     kProtWrite = 1u << 1,
     kProtExec  = 1u << 2,
+    kMapShared = 1u << 3, // MAP_SHARED: preserve shared writable physical frame across kFork (no CoW)
+    kMapFile   = 1u << 4, // File-backed kMap: handle = open fd, aux[1] = file offset
 };
 
 enum SqeFlags : uint8_t {

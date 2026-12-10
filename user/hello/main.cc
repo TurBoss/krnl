@@ -325,6 +325,89 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Milestone 75: MAP_SHARED across kFork + file-backed kMap (mode == 13).
+    if (mode == 13u) {
+#if __SIZEOF_POINTER__ == 8
+        constexpr uintptr_t kSharedVa = 0x0000001000170000ULL;
+#else
+        constexpr uintptr_t kSharedVa = 0x10170000U;
+#endif
+        constexpr uintptr_t kBootVa = kSharedVa + 4096;
+        constexpr uintptr_t kFsVa   = kSharedVa + 8192;
+
+        // 1. MAP_SHARED page across kFork
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kSharedVa, 4096,
+                                               abi::kProtRead | abi::kProtWrite | abi::kMapShared, 66)) != 0) {
+            usr::queue_exit(ring, 1u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        volatile char* sp = reinterpret_cast<volatile char*>(kSharedVa);
+        sp[0] = 'I'; sp[1] = 'N'; sp[2] = 'I'; sp[3] = 'T'; sp[4] = '\0';
+
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 67));
+        if (pid < 0) {
+            usr::queue_exit(ring, 2u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        if (pid == 0) {
+            static constexpr char kMsg[] = "SHARED-OK!";
+            for (size_t i = 0; i < sizeof(kMsg); ++i) sp[i] = kMsg[i];
+            usr::queue_exit(ring, 0u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        int32_t rc = abi::kErrAgain;
+        while (rc == abi::kErrAgain) {
+            rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 68));
+        }
+        const bool shared_ok = (rc == 0 && sp[0] == 'S' && sp[7] == 'O' && sp[8] == 'K');
+
+        // 2. Kernel file-backed kMap on /boot/hello (RO)
+        const int32_t bfd = usr::p9_open(ring, "/boot/hello", abi::kOpenRead);
+        bool boot_ok = false;
+        if (bfd >= 0) {
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, static_cast<uint32_t>(bfd),
+                                                   kBootVa, 4096, abi::kProtRead | abi::kMapFile, 69)) == 0) {
+                const volatile uint8_t* elf = reinterpret_cast<const volatile uint8_t*>(kBootVa);
+                boot_ok = (elf[0] == 0x7Fu && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F');
+            }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(bfd), 0, 0, 0, 70));
+        }
+
+        // 3. Service file-backed mmap of /fs/persist + kProtect RO
+        bool fs_ok = false;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kFsVa, 4096,
+                                               abi::kProtRead | abi::kProtWrite, 71)) == 0) {
+            const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 72));
+            const uintptr_t sva = client_shm_va();
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), sva, 4096, 0, 73));
+            char* sbuf = reinterpret_cast<char*>(sva);
+            sbuf[0] = '\0';
+            int32_t ffd = abi::kErrAgain;
+            while (ffd == abi::kErrAgain) ffd = usr::p9_open(ring, "/fs/persist", abi::kOpenRead);
+            if (ffd >= 0) {
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ffd), 0, 64, 0, 74);
+                rd.flags = abi::kSqeFlagShm;
+                rd.aux[0] = static_cast<uint32_t>(sid);
+                rd.offset = 0;
+                while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ffd), 0, 0, 0, 75));
+                char* fp = reinterpret_cast<char*>(kFsVa);
+                for (size_t i = 0; i < 64; ++i) fp[i] = sbuf[i];
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, kFsVa, 4096, abi::kProtRead, 76));
+                fs_ok = (fp[0] == 'p' && fp[11] == 'd' && fp[16] == 'o' && fp[17] == 'k');
+            }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), sva, 4096, 0, 77));
+        }
+
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, kSharedVa, 12288, 0, 78));
+        usr::queue_exit(ring, (shared_ok && boot_ok && fs_ok) ? 0u : 5u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));

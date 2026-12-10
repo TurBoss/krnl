@@ -252,6 +252,7 @@ enum class TaskState : uint8_t {
 constexpr size_t kMaxFds = 8;
 constexpr size_t kMaxTasks = 16;
 constexpr size_t kMaxTaskPages = 80;
+constexpr uint8_t kPageFlagShared = 1u << 6;
 constexpr uint8_t kPageFlagCow = 1u << 7;
 static uint32_t g_cow_faults = 0;
 constexpr size_t kMaxServices = 28;
@@ -590,6 +591,20 @@ void schedule_next() {
             if (waiting_req) {
                 c0_drain_ic_ring();
                 continue;
+            }
+        }
+        // If all tasks are blocked (e.g. waiting for a delegated device IRQ), never prematurely
+        // resume a task blocked on an IPC reply; instead run an IRQ-waiting driver task in U-mode
+        // (with interrupts enabled) so hardware IRQs fire and complete the pending IPC cleanly.
+        for (size_t i = 0; i < g_task_count; ++i) {
+            if (g_tasks[i].state == TaskState::kBlocked && g_tasks[i].blocked_irq >= 0) {
+                if (i != g_current_idx) {
+                    g_current_idx = i;
+                    ++g_context_switches;
+                    ++g_tasks[i].switches;
+                    g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
+                }
+                return;
             }
         }
         return;
@@ -2825,19 +2840,33 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.len == 0 || sqe.len > 262144) {
         return abi::kErrInval;
     }
-    // Enforce W^X on requested page protections (default op_flags==0 -> R|W).
+    // Enforce W^X on requested page protections (default prot bits == 0 -> R|W).
+    const bool is_shared = (sqe.op_flags & abi::kMapShared) != 0;
+    const bool is_file = (sqe.op_flags & abi::kMapFile) != 0;
+    const uint32_t prot_bits = sqe.op_flags & (abi::kProtRead | abi::kProtWrite | abi::kProtExec);
     uint32_t map_flags = hal::kMapRead | hal::kMapWrite;
-    if (sqe.op_flags != 0) {
-        if ((sqe.op_flags & abi::kProtWrite) && (sqe.op_flags & abi::kProtExec)) {
+    if (prot_bits != 0) {
+        if ((prot_bits & abi::kProtWrite) && (prot_bits & abi::kProtExec)) {
             return abi::kErrPerm;
         }
         map_flags = 0;
-        if (sqe.op_flags & abi::kProtRead)  map_flags |= hal::kMapRead;
-        if (sqe.op_flags & abi::kProtWrite) map_flags |= hal::kMapWrite;
-        if (sqe.op_flags & abi::kProtExec)  map_flags |= hal::kMapExec;
+        if (prot_bits & abi::kProtRead)  map_flags |= hal::kMapRead;
+        if (prot_bits & abi::kProtWrite) map_flags |= hal::kMapWrite;
+        if (prot_bits & abi::kProtExec)  map_flags |= hal::kMapExec;
         if (map_flags == 0) {
             return abi::kErrInval;
         }
+    }
+    const hal::BootModule* file_mod = nullptr;
+    size_t file_off = 0;
+    if (is_file) {
+        if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind != FdKind::kBootElf) {
+            return abi::kErrBadFd;
+        }
+        const uint32_t mi = t->fds[sqe.handle].service_idx;
+        if (mi >= g_boot->module_count) return abi::kErrBadFd;
+        file_mod = &g_boot->modules[mi];
+        file_off = static_cast<size_t>(sqe.aux[1]);
     }
     const size_t num_pages = (sqe.len + page_sz - 1) / page_sz;
     const hal::VirtAddr guard_limit = g_boot->user_vbase + g_boot->user_vsize - 2 * page_sz;
@@ -2861,6 +2890,14 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrNoMem;
         }
         g_hal->phys_zero(pa, page_sz);
+        if (file_mod != nullptr) {
+            const size_t off = file_off + i * page_sz;
+            if (off < file_mod->size) {
+                size_t copy_n = file_mod->size - off;
+                if (copy_n > page_sz) copy_n = page_sz;
+                g_hal->phys_write(pa, file_mod->data + off, copy_n);
+            }
+        }
         if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
             g_pmm.free_page(pa);
             return abi::kErrInval;
@@ -2868,7 +2905,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         if (t->owned_page_count < kMaxTaskPages) {
             t->owned_pages[t->owned_page_count] = pa;
             t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
-            t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags);
+            t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags | (is_shared ? kPageFlagShared : 0u));
             ++t->owned_page_count;
         }
     }
@@ -3109,7 +3146,8 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
         if (parent->owned_pages[i] == 0) continue;
         const hal::VirtAddr va = parent->owned_vas[i];
         const hal::PhysAddr pa = parent->owned_pages[i];
-        const uint8_t base_flags = static_cast<uint8_t>(parent->owned_flags[i] & ~kPageFlagCow);
+        const bool is_shared = (parent->owned_flags[i] & kPageFlagShared) != 0;
+        const uint8_t base_flags = static_cast<uint8_t>(parent->owned_flags[i] & ~(kPageFlagCow | kPageFlagShared));
         const uint32_t mflags = base_flags != 0
                                     ? static_cast<uint32_t>(base_flags)
                                     : static_cast<uint32_t>(hal::kMapRead | hal::kMapWrite);
@@ -3155,8 +3193,8 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
             child.owned_vas[child.owned_page_count] = va;
             child.owned_flags[child.owned_page_count] = static_cast<uint8_t>(mflags);
             ++child.owned_page_count;
-        } else if ((mflags & hal::kMapWrite) == 0) {
-            // Read-only / executable page: share zero-copy with refcount bump.
+        } else if (is_shared || (mflags & hal::kMapWrite) == 0) {
+            // MAP_SHARED or Read-only/executable page: share zero-copy with refcount bump (no CoW).
             g_pmm.retain_page(pa);
             if (!g_hal->aspace_map_page(aspace, va, pa, mflags)) {
                 g_pmm.free_page(pa);
@@ -3165,7 +3203,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
             }
             child.owned_pages[child.owned_page_count] = pa;
             child.owned_vas[child.owned_page_count] = va;
-            child.owned_flags[child.owned_page_count] = static_cast<uint8_t>(mflags);
+            child.owned_flags[child.owned_page_count] = static_cast<uint8_t>(mflags | (is_shared ? kPageFlagShared : 0u));
             ++child.owned_page_count;
         } else {
             // Writable page: mark RO + CoW in both parent and child; copy lazily on write fault.

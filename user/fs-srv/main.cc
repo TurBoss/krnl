@@ -82,12 +82,12 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     return reinterpret_cast<char*>(g_shm_va[shm_id]);
 }
 
-bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector) {
+bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector, uint32_t shm_off = 0) {
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd),
                                 0, 512, 0, 300);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
-    rd.offset = 0;
+    rd.offset = shm_off;
     rd.aux[1] = sector;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
@@ -383,8 +383,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ++cache_misses;
         const size_t slot = alloc_cache_slot(sec);
         for (size_t i = 0; i < 512; ++i) cache[slot].data[i] = 0;
-        if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sec)) {
-            for (size_t i = 0; i < 512; ++i) cache[slot].data[i] = static_cast<uint8_t>(shm_buf[i]);
+        if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sec, 3072)) {
+            for (size_t i = 0; i < 512; ++i) cache[slot].data[i] = static_cast<uint8_t>(shm_buf[3072 + i]);
         }
         for (size_t i = 0; i < 512; ++i) out[i] = cache[slot].data[i];
     };
