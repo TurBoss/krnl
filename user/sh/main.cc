@@ -870,6 +870,111 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     : "[sh] fs_sym_lock FAIL\n");
 }
 
+[[gnu::noinline]] bool lookup_passwd_user(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
+                                          const char* want_name, uint32_t want_uid, bool by_name,
+                                          char* out_name, size_t out_cap, uint32_t* out_uid, uint32_t* out_gid) {
+    shm_buf[2560] = '\0';
+    const int32_t fd = usr::open(ring, "/fs/etc/passwd", abi::kOpenRead);
+    if (fd < 0) return false;
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 255, 0, 206);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = shm_id;
+    rd.offset = 2560;
+    while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+    usr::close(ring, fd);
+    const char* p = shm_buf + 2560;
+    while (*p) {
+        char nm[24]{};
+        size_t nl = 0;
+        while (*p && *p != ':' && *p != '\n' && nl + 1 < sizeof(nm)) nm[nl++] = *p++;
+        nm[nl] = '\0';
+        if (*p != ':') { while (*p && *p != '\n') ++p; if (*p == '\n') ++p; continue; }
+        ++p;
+        uint32_t u = 0, g = 0;
+        while (*p >= '0' && *p <= '9') { u = u * 10u + static_cast<uint32_t>(*p - '0'); ++p; }
+        if (*p == ':') ++p;
+        while (*p >= '0' && *p <= '9') { g = g * 10u + static_cast<uint32_t>(*p - '0'); ++p; }
+        while (*p && *p != '\n') ++p;
+        if (*p == '\n') ++p;
+        if ((by_name && cmd_eq(nm, want_name)) || (!by_name && u == want_uid)) {
+            if (out_name && out_cap > 0) {
+                size_t k = 0;
+                while (k + 1 < out_cap && nm[k] != '\0') { out_name[k] = nm[k]; ++k; }
+                out_name[k] = '\0';
+            }
+            if (out_uid) *out_uid = u;
+            if (out_gid) *out_gid = g;
+            return true;
+        }
+    }
+    return false;
+}
+
+[[gnu::noinline]] void run_svcdtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kPasswd[] = "root:0:0:/\nguest:1000:1000:/fs\n";
+    write_path(ring, shm_id, shm_buf, "/fs/etc/passwd", kPasswd, false);
+
+    uint32_t u = 0, g = 0;
+    char resolved[24]{};
+    bool login_ok = lookup_passwd_user(ring, shm_id, shm_buf, "guest", 0, true, nullptr, 0, &u, &g) &&
+                    u == 1000u && g == 1000u;
+    if (login_ok) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, u, 0, 0, g, 207));
+        const int32_t cur = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0xFFFFFFFFu, 0, 0, 0, 208));
+        login_ok = ((static_cast<uint32_t>(cur) & 0xFFFFu) == 1000u) &&
+                   lookup_passwd_user(ring, shm_id, shm_buf, nullptr, 1000u, false, resolved, sizeof(resolved), nullptr, nullptr) &&
+                   cmd_eq(resolved, "guest");
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0, 0, 0, 0, 209));
+    }
+
+    auto read_svc = [&](char* dst, size_t cap) {
+        dst[0] = '\0';
+        const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenRead);
+        if (fd < 0) return;
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(cap - 1), 0, 210);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        usr::ring_call(ring, rd);
+        usr::close(ring, fd);
+        size_t i = 0;
+        while (i + 1 < cap && shm_buf[2560 + i] != '\0') { dst[i] = shm_buf[2560 + i]; ++i; }
+        dst[i] = '\0';
+    };
+    auto write_svc = [&](const char* msg) {
+        const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
+        if (fd < 0) return;
+        const size_t n = usr::cstr_len(msg);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                           reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(n), 0, 211));
+        usr::close(ring, fd);
+    };
+    auto contains_str = [](const char* hay, const char* needle) -> bool {
+        const size_t nl = usr::cstr_len(needle);
+        for (size_t i = 0; hay[i] != '\0'; ++i) {
+            bool m = true;
+            for (size_t j = 0; j < nl; ++j) {
+                if (hay[i + j] != needle[j]) { m = false; break; }
+            }
+            if (m) return true;
+        }
+        return false;
+    };
+
+    char sbuf[192]{};
+    write_svc("start syslogd");
+    read_svc(sbuf, sizeof(sbuf));
+    const bool start_ok = contains_str(sbuf, "syslogd:#");
+    write_svc("stop syslogd");
+    read_svc(sbuf, sizeof(sbuf));
+    const bool stop_ok = !contains_str(sbuf, "syslogd:#");
+
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             (login_ok && start_ok && stop_ok)
+                 ? "[sh] multiuser_svc OK (login=guest/root svc_start=OK svc_stop=OK)\n"
+                 : "[sh] multiuser_svc FAIL\n");
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -1550,6 +1655,35 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
     } else if (cmd_eq(cmd, "fslocktest")) {
         run_fslocktest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "whoami")) {
+        const int32_t cur = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0xFFFFFFFFu, 0, 0, 0, 212));
+        const uint32_t uid = static_cast<uint32_t>(cur) & 0xFFFFu;
+        char uname[24]{};
+        if (!lookup_passwd_user(ring, shm_id, shm_buf, nullptr, uid, false, uname, sizeof(uname), nullptr, nullptr)) {
+            usr::append_str(uname, 0, uid == 0 ? "root" : "unknown");
+        }
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+        sh_print(ring, cons_fd, shm_id, shm_buf, uname);
+        sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+    } else if (starts_with(cmd, "login ") && cmd[6] != '\0') {
+        uint32_t u = 0, g = 0;
+        if (lookup_passwd_user(ring, shm_id, shm_buf, cmd + 6, 0, true, nullptr, 0, &u, &g)) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, u, 0, 0, g, 213));
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] login OK\n");
+        } else {
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] login FAIL\n");
+        }
+    } else if (starts_with(cmd, "svc ") && cmd[4] != '\0') {
+        const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
+        if (fd >= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                               reinterpret_cast<uintptr_t>(cmd + 4),
+                                               static_cast<uint32_t>(usr::cstr_len(cmd + 4)), 0, 214));
+            usr::close(ring, fd);
+        }
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/svc");
+    } else if (cmd_eq(cmd, "svcdtest")) {
+        run_svcdtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "rtctest")) {
         run_rtctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "dmesg")) {
@@ -2586,6 +2720,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "sigtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "scripttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fslocktest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svcdtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

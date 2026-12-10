@@ -81,6 +81,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"net-srv",   abi::kCapNet | abi::kCapServer,     -1},
         {"tmpfs-srv", abi::kCapServer,                    -1},
     };
+    ManagedSvc daemons[3] = {
+        {"syslogd", abi::kCapBind, -1},
+        {"httpd",   abi::kCapBind, -1},
+        {"rshd",    abi::kCapSpawn | abi::kCapBind, -1},
+    };
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.
     for (size_t i = 0; i < 4; ++i) {
@@ -142,6 +147,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             pos = usr::append_str(reply_buf, pos, " restarts=");
             pos = usr::append_uint(reply_buf, pos, restarts);
+            for (size_t i = 0; i < 3; ++i) {
+                if (daemons[i].pid >= 0 && pos + 20 < sizeof(reply_buf)) {
+                    reply_buf[pos++] = ' ';
+                    pos = usr::append_str(reply_buf, pos, daemons[i].name);
+                    pos = usr::append_str(reply_buf, pos, ":#");
+                    pos = usr::append_uint(reply_buf, pos, static_cast<uint64_t>(daemons[i].pid));
+                }
+            }
             reply_buf[pos] = '\0';
             if (msg.shm_id != 0) {
                 const uintptr_t va = init_shm_va();
@@ -192,6 +205,36 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer);
                         ++restarts;
+                        break;
+                    }
+                }
+            } else if (starts_with(cmd, "start ")) {
+                const char* target = cmd + 6;
+                for (size_t i = 0; i < 3; ++i) {
+                    if (str_eq(daemons[i].name, target)) {
+                        const int32_t live_pid = (daemons[i].pid >= 0)
+                                                     ? find_live_pid(ring, daemons[i].name, daemons[i].pid)
+                                                     : -1;
+                        if (live_pid < 0) {
+                            daemons[i].pid = spawn_with_caps(ring, daemons[i].name, daemons[i].caps, 0);
+                        }
+                        break;
+                    }
+                }
+            } else if (starts_with(cmd, "stop ")) {
+                const char* target = cmd + 5;
+                for (size_t i = 0; i < 3; ++i) {
+                    if (str_eq(daemons[i].name, target)) {
+                        if (daemons[i].pid >= 0) {
+                            const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
+                            if (live_pid >= 0) {
+                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
+                                                                   static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
+                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait,
+                                                                   static_cast<uint32_t>(live_pid), 0, 0, 0, 25));
+                            }
+                            daemons[i].pid = -1;
+                        }
                         break;
                     }
                 }

@@ -84,6 +84,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] sig_handler OK \(usr1=OK alrm=OK ign=OK exit=0\)' \
         '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK rc=/fs/etc/rc\)' \
         '\[sh\] fs_sym_lock OK \(symlink=OK rmdir=ENOTEMPTY/ok flock=EAGAIN/sh2\)' \
+        '\[sh\] multiuser_svc OK \(login=guest/root svc_start=OK svc_stop=OK\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
