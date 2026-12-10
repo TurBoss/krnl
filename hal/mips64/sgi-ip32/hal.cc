@@ -1,24 +1,9 @@
 #include "abi/ring.h"
 #include "hal/hal.h"
+#include "../../common/boot_mods.h"
 
 extern "C" {
 extern char _kernel_end[];
-extern const uint8_t g_mod_cons_srv_start[];
-extern const uint8_t g_mod_cons_srv_end[];
-extern const uint8_t g_mod_blk_srv_start[];
-extern const uint8_t g_mod_blk_srv_end[];
-extern const uint8_t g_mod_fs_srv_start[];
-extern const uint8_t g_mod_fs_srv_end[];
-extern const uint8_t g_mod_net_srv_start[];
-extern const uint8_t g_mod_net_srv_end[];
-extern const uint8_t g_mod_hello_start[];
-extern const uint8_t g_mod_hello_end[];
-extern const uint8_t g_mod_sh_start[];
-extern const uint8_t g_mod_sh_end[];
-extern const uint8_t g_mod_tmpfs_srv_start[];
-extern const uint8_t g_mod_tmpfs_srv_end[];
-extern const uint8_t g_mod_wc_start[];
-extern const uint8_t g_mod_wc_end[];
 
 void hal_xtlb_refill();
 void hal_vec_general();
@@ -61,7 +46,7 @@ constexpr uint64_t kMipsTimerFreqHz = 50'000'000ULL;
 // 64-bit XUSEG user window (matches user/user64.ld).
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL;
 constexpr size_t    kUserVirtSize = 4 * 1024 * 1024;
-constexpr size_t    kMaxAspaces   = 12;
+constexpr size_t    kMaxAspaces   = 16;
 
 // CP0_Status for User mode: IM7 (timer) | KX | UX | KSU=User(2) | EXL | IE
 constexpr uint64_t kUserStatus = (1ULL << 15) | (1ULL << 7) | (1ULL << 5) | (2ULL << 3) | (1ULL << 1) | (1ULL << 0);
@@ -452,14 +437,7 @@ extern "C" [[noreturn]] void hal_main() {
 
     discover_arcs_memory();
 
-    g_boot_modules[0] = {"cons-srv", g_mod_cons_srv_start, static_cast<size_t>(g_mod_cons_srv_end - g_mod_cons_srv_start)};
-    g_boot_modules[1] = {"blk-srv", g_mod_blk_srv_start, static_cast<size_t>(g_mod_blk_srv_end - g_mod_blk_srv_start)};
-    g_boot_modules[2] = {"fs-srv", g_mod_fs_srv_start, static_cast<size_t>(g_mod_fs_srv_end - g_mod_fs_srv_start)};
-    g_boot_modules[3] = {"net-srv", g_mod_net_srv_start, static_cast<size_t>(g_mod_net_srv_end - g_mod_net_srv_start)};
-    g_boot_modules[4] = {"hello", g_mod_hello_start, static_cast<size_t>(g_mod_hello_end - g_mod_hello_start)};
-    g_boot_modules[5] = {"sh", g_mod_sh_start, static_cast<size_t>(g_mod_sh_end - g_mod_sh_start)};
-    g_boot_modules[6] = {"tmpfs-srv", g_mod_tmpfs_srv_start, static_cast<size_t>(g_mod_tmpfs_srv_end - g_mod_tmpfs_srv_start)};
-    g_boot_modules[7] = {"wc", g_mod_wc_start, static_cast<size_t>(g_mod_wc_end - g_mod_wc_start)};
+    const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     const hal::HalOps ops{
         .console_putc       = console_putc,
@@ -500,7 +478,7 @@ extern "C" [[noreturn]] void hal_main() {
         .mem_regions      = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules          = g_boot_modules,
-        .module_count     = 8,
+        .module_count     = mod_count,
         .cpu_count        = 1,
         .console_kind     = abi::kConsole16550Stride256,
         .console_io_port  = 0,

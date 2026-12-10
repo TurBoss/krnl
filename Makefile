@@ -147,6 +147,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/main.o
 
 USER_ELFS := \
+	$(USER_DIR)/init.elf \
 	$(USER_DIR)/cons-srv.elf \
 	$(USER_DIR)/blk-srv.elf \
 	$(USER_DIR)/fs-srv.elf \
@@ -283,6 +284,11 @@ $(USER_DIR)/wc.elf: user/wc/main.cc user/common/ring_client.h include/abi/ring.h
 	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(USER_LIB)
 
+$(USER_DIR)/init.elf: user/init/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/init/main.cc -o $(USER_DIR)/init.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)
+
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -I$(USER_DIR) -c $< -o $@
@@ -291,7 +297,7 @@ $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc include/hal/hal.h
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc include/hal/hal.h hal/common/boot_mods.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

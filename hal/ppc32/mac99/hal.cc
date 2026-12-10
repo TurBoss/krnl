@@ -1,23 +1,8 @@
 #include "hal/hal.h"
+#include "../../common/boot_mods.h"
 
 extern "C" {
 extern char _trap_stack_top[];
-extern const uint8_t g_mod_cons_srv_start[];
-extern const uint8_t g_mod_cons_srv_end[];
-extern const uint8_t g_mod_blk_srv_start[];
-extern const uint8_t g_mod_blk_srv_end[];
-extern const uint8_t g_mod_fs_srv_start[];
-extern const uint8_t g_mod_fs_srv_end[];
-extern const uint8_t g_mod_net_srv_start[];
-extern const uint8_t g_mod_net_srv_end[];
-extern const uint8_t g_mod_hello_start[];
-extern const uint8_t g_mod_hello_end[];
-extern const uint8_t g_mod_sh_start[];
-extern const uint8_t g_mod_sh_end[];
-extern const uint8_t g_mod_tmpfs_srv_start[];
-extern const uint8_t g_mod_tmpfs_srv_end[];
-extern const uint8_t g_mod_wc_start[];
-extern const uint8_t g_mod_wc_end[];
 
 void hal_vec_dsi();
 void hal_vec_isi();
@@ -40,7 +25,7 @@ constexpr uint64_t kPpcTimebaseHz = 25'000'000ULL;
 
 constexpr uintptr_t kUserVirtBase = 0x10000000; // Segment 1 (SR1)
 constexpr size_t    kUserVirtSize = 4 * 1024 * 1024;
-constexpr size_t    kMaxAspaces = 12;
+constexpr size_t    kMaxAspaces = 16;
 
 // 64 KiB Book-S Hashed Page Table (1024 PTEGs x 8 PTEs x 8 bytes = 65536 bytes).
 alignas(65536) uint32_t g_htab[16384];
@@ -375,14 +360,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .reserved = 0,
     };
 
-    g_boot_modules[0] = hal::BootModule{"cons-srv", g_mod_cons_srv_start, static_cast<size_t>(g_mod_cons_srv_end - g_mod_cons_srv_start)};
-    g_boot_modules[1] = hal::BootModule{"blk-srv",  g_mod_blk_srv_start,  static_cast<size_t>(g_mod_blk_srv_end - g_mod_blk_srv_start)};
-    g_boot_modules[2] = hal::BootModule{"fs-srv",   g_mod_fs_srv_start,   static_cast<size_t>(g_mod_fs_srv_end - g_mod_fs_srv_start)};
-    g_boot_modules[3] = hal::BootModule{"net-srv",  g_mod_net_srv_start,  static_cast<size_t>(g_mod_net_srv_end - g_mod_net_srv_start)};
-    g_boot_modules[4] = hal::BootModule{"hello",    g_mod_hello_start,    static_cast<size_t>(g_mod_hello_end - g_mod_hello_start)};
-    g_boot_modules[5] = hal::BootModule{"sh",        g_mod_sh_start,        static_cast<size_t>(g_mod_sh_end - g_mod_sh_start)};
-    g_boot_modules[6] = hal::BootModule{"tmpfs-srv", g_mod_tmpfs_srv_start, static_cast<size_t>(g_mod_tmpfs_srv_end - g_mod_tmpfs_srv_start)};
-    g_boot_modules[7] = hal::BootModule{"wc",        g_mod_wc_start,        static_cast<size_t>(g_mod_wc_end - g_mod_wc_start)};
+    const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -423,7 +401,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .mem_regions = g_mem_regions,
         .mem_region_count = 1,
         .modules = g_boot_modules,
-        .module_count = 8,
+        .module_count = mod_count,
         .cpu_count = 1,
         .console_kind = 4, // kConsoleEsccMmio
         .console_io_port = 0,

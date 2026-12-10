@@ -1,22 +1,7 @@
 #include "hal/hal.h"
+#include "../../common/boot_mods.h"
 
 extern "C" {
-extern const uint8_t g_mod_cons_srv_start[];
-extern const uint8_t g_mod_cons_srv_end[];
-extern const uint8_t g_mod_blk_srv_start[];
-extern const uint8_t g_mod_blk_srv_end[];
-extern const uint8_t g_mod_fs_srv_start[];
-extern const uint8_t g_mod_fs_srv_end[];
-extern const uint8_t g_mod_net_srv_start[];
-extern const uint8_t g_mod_net_srv_end[];
-extern const uint8_t g_mod_hello_start[];
-extern const uint8_t g_mod_hello_end[];
-extern const uint8_t g_mod_sh_start[];
-extern const uint8_t g_mod_sh_end[];
-extern const uint8_t g_mod_tmpfs_srv_start[];
-extern const uint8_t g_mod_tmpfs_srv_end[];
-extern const uint8_t g_mod_wc_start[];
-extern const uint8_t g_mod_wc_end[];
 
 void hal_gdt_flush(uint64_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
@@ -90,7 +75,7 @@ constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
 constexpr size_t   kUserVirtSize = 2 * 1024 * 1024;
-constexpr size_t   kMaxAspaces = 12;
+constexpr size_t   kMaxAspaces = 16;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
@@ -555,46 +540,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     init_paging();
     init_idt_and_pic();
 
-    g_boot_modules[0] = hal::BootModule{
-        .name = "cons-srv",
-        .data = g_mod_cons_srv_start,
-        .size = static_cast<size_t>(g_mod_cons_srv_end - g_mod_cons_srv_start),
-    };
-    g_boot_modules[1] = hal::BootModule{
-        .name = "blk-srv",
-        .data = g_mod_blk_srv_start,
-        .size = static_cast<size_t>(g_mod_blk_srv_end - g_mod_blk_srv_start),
-    };
-    g_boot_modules[2] = hal::BootModule{
-        .name = "fs-srv",
-        .data = g_mod_fs_srv_start,
-        .size = static_cast<size_t>(g_mod_fs_srv_end - g_mod_fs_srv_start),
-    };
-    g_boot_modules[3] = hal::BootModule{
-        .name = "net-srv",
-        .data = g_mod_net_srv_start,
-        .size = static_cast<size_t>(g_mod_net_srv_end - g_mod_net_srv_start),
-    };
-    g_boot_modules[4] = hal::BootModule{
-        .name = "hello",
-        .data = g_mod_hello_start,
-        .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
-    };
-    g_boot_modules[5] = hal::BootModule{
-        .name = "sh",
-        .data = g_mod_sh_start,
-        .size = static_cast<size_t>(g_mod_sh_end - g_mod_sh_start),
-    };
-    g_boot_modules[6] = hal::BootModule{
-        .name = "tmpfs-srv",
-        .data = g_mod_tmpfs_srv_start,
-        .size = static_cast<size_t>(g_mod_tmpfs_srv_end - g_mod_tmpfs_srv_start),
-    };
-    g_boot_modules[7] = hal::BootModule{
-        .name = "wc",
-        .data = g_mod_wc_start,
-        .size = static_cast<size_t>(g_mod_wc_end - g_mod_wc_start),
-    };
+    const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -640,7 +586,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 8,
+        .module_count = mod_count,
         .cpu_count = 1,
         .console_kind = 3, // kConsoleCom1Io
         .console_io_port = kCom1,

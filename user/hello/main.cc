@@ -117,9 +117,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     }
     const int32_t ticks_fd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
 
-    // First client (task #4) dynamically spawns a peer client via kSpawn!
+    // First client (task #6) dynamically spawns a peer client via kSpawn!
     int32_t spawned_id = -1;
-    if (task_id == 4) {
+    if (task_id == 6) {
         static constexpr char kMod[] = "hello";
         spawned_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                         reinterpret_cast<uintptr_t>(kMod),

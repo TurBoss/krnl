@@ -42,19 +42,23 @@ uint32_t parse_u32(const char* s) {
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
-    const size_t off = g_tx_off;
-    g_tx_off = (g_tx_off + 256) & 4095; // 16 non-overlapping 256 B chunks matching kServiceQueueCap=16
-    size_t n = 0;
-    while (s[n] != '\0' && n < 240) {
-        sbuf[off + n] = s[n];
-        ++n;
+    size_t idx = 0;
+    while (s[idx] != '\0') {
+        const size_t off = g_tx_off;
+        g_tx_off = (g_tx_off + 256) & 4095; // 16 non-overlapping 256 B chunks matching kServiceQueueCap=16
+        size_t n = 0;
+        while (s[idx] != '\0' && n < 240) {
+            sbuf[off + n] = s[idx];
+            ++n;
+            ++idx;
+        }
+        abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
+                                    0, static_cast<uint32_t>(n), 0, 50);
+        zc.flags = abi::kSqeFlagShm;
+        zc.aux[0] = sid;
+        zc.offset = off;
+        while (usr::ring_call(ring, zc) == abi::kErrAgain) {}
     }
-    abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
-                                0, static_cast<uint32_t>(n), 0, 50);
-    zc.flags = abi::kSqeFlagShm;
-    zc.aux[0] = sid;
-    zc.offset = off;
-    while (usr::ring_call(ring, zc) == abi::kErrAgain) {}
 }
 
 void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
@@ -76,14 +80,14 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     }
     char* buf = shm_buf + 2560;
     buf[0] = '\0';
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 230, 0, 51);
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 380, 0, 51);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 2560;
     usr::ring_call(ring, rd);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
 
-    char line[256];
+    char line[400];
     size_t pos = 0;
     pos = usr::append_str(line, pos, "[sh] ");
     pos = usr::append_str(line, pos, buf);
@@ -460,7 +464,7 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     rd.aux[0] = shm_id;
                     rd.offset = 2560;
                     rd.aux[1] = off;
-                    usr::ring_call(ring, rd);
+                    while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
                     for (size_t i = 0; i < chunk; ++i) elf_buf[off + i] = static_cast<uint8_t>(shm_buf[2560 + i]);
                     off += chunk;
                 }
@@ -743,14 +747,51 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             }
             return false;
         };
-        const bool ok = check_caps("/proc/0/status", "caps=0x3") &&
-                        check_caps("/proc/1/status", "caps=0x6") &&
-                        check_caps("/proc/2/status", "caps=0x2") &&
-                        check_caps("/proc/3/status", "caps=0xa") &&
-                        check_caps("/proc/5/status", "caps=0x70");
+        const bool ok = check_caps("/proc/0/status", "caps=0x7f") &&
+                        check_caps("/proc/1/status", "caps=0x3") &&
+                        check_caps("/proc/2/status", "caps=0x6") &&
+                        check_caps("/proc/3/status", "caps=0x2") &&
+                        check_caps("/proc/4/status", "caps=0xa") &&
+                        check_caps("/proc/7/status", "caps=0x70");
         sh_print(ring, cons_fd, shm_id, shm_buf,
-                 ok ? "[sh] cap_audit OK (cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70)\n"
+                 ok ? "[sh] cap_audit OK (init=0x7f cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70)\n"
                     : "[sh] cap_audit FAIL\n");
+    } else if (cmd_eq(cmd, "svc")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/svc");
+    } else if (cmd_eq(cmd, "svctest")) {
+        write_path(ring, shm_id, shm_buf, "/proc/svc", "restart tmpfs-srv");
+        int32_t rfd = abi::kErrNoEnt;
+        uint64_t t0 = 0, tcur = 0;
+        usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
+        while (rfd < 0) {
+            rfd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
+            if (rfd >= 0) break;
+            usr::p9_read(ring, ticks_fd, &tcur, sizeof(tcur));
+            if (tcur >= t0 + 15) break;
+        }
+        bool ok = false;
+        if (rfd >= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 93));
+            const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenRead);
+            if (sfd >= 0) {
+                char* sbuf = shm_buf + 2560;
+                sbuf[0] = '\0';
+                abi::Sqe srd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd), 0, 190, 0, 94);
+                srd.flags = abi::kSqeFlagShm;
+                srd.aux[0] = shm_id;
+                srd.offset = 2560;
+                const int32_t sn = usr::ring_call(ring, srd);
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(sfd), 0, 0, 0, 94));
+                if (sn > 0) {
+                    sbuf[sn < 190 ? sn : 190] = '\0';
+                    for (int32_t i = 0; i < sn && sbuf[i] != '\0'; ++i) {
+                        if (starts_with(sbuf + i, "restarts=1")) { ok = true; break; }
+                    }
+                }
+            }
+        }
+        sh_print(ring, cons_fd, shm_id, shm_buf,
+                 ok ? "[sh] svc_mgr OK (/proc/svc restarts=1)\n" : "[sh] svc_mgr FAIL\n");
     } else if (cmd_eq(cmd, "top")) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 99));
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/top");
@@ -836,9 +877,9 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "restarttest")) {
-        // Kill live tmpfs-srv (#6), verify /tmp/note is ENOENT, respawn tmpfs-srv, and verify recovery.
-        const int32_t kr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, 6, 0, 0, 0, 89));
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, 6, 0, 0, 0, 90));
+        // Kill live tmpfs-srv (#5), verify /tmp/note is ENOENT, respawn tmpfs-srv, and verify recovery.
+        const int32_t kr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, 5, 0, 0, 0, 89));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, 5, 0, 0, 0, 90));
         const int32_t dead_fd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
         static constexpr char kTmpSrv[] = "tmpfs-srv";
         const int32_t new_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -873,8 +914,8 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = 0;
         pos = usr::append_str(line, pos,
             (kr == 0 && dead_fd == abi::kErrNoEnt && new_pid >= 0 && read_ok)
-                ? "[sh] server_restart OK (killed=#6, dead=ENOENT, respawned=#"
-                : "[sh] server_restart FAIL (killed=#6, respawned=#");
+                ? "[sh] server_restart OK (killed=#5, dead=ENOENT, respawned=#"
+                : "[sh] server_restart FAIL (killed=#5, respawned=#");
         pos = usr::append_uint(line, pos, static_cast<uint64_t>(new_pid >= 0 ? new_pid : 0));
         pos = usr::append_str(line, pos, ", read=");
         pos = usr::append_str(line, pos, read_ok ? "OK)\n" : "FAIL)\n");
@@ -1315,10 +1356,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "watchdogtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/time");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "sleep 20");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/5/status");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/5/fds");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/7/status");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/7/fds");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "top");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "audit");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svc");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /proc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs");

@@ -228,9 +228,9 @@ enum class TaskState : uint8_t {
 };
 
 constexpr size_t kMaxFds = 8;
-constexpr size_t kMaxTasks = 12;
+constexpr size_t kMaxTasks = 16;
 constexpr size_t kMaxTaskPages = 80;
-constexpr size_t kMaxServices = 24;
+constexpr size_t kMaxServices = 28;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 4;
 constexpr size_t kServiceQueueCap = 16;
@@ -323,6 +323,7 @@ ServiceEndpoint g_services[kMaxServices];
 NamespaceBind g_binds[kMaxBinds];
 Pipe g_pipes[kMaxPipes];
 size_t g_task_count = 0;
+bool g_seen_client_task = false;
 uint32_t g_next_task_id = 0;
 size_t g_current_idx = 0;
 uint32_t g_context_switches = 0;
@@ -469,7 +470,7 @@ void c0_drain_ic_ring() {
 
 void schedule_next() {
     c0_drain_ic_ring();
-    if (!any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
+    if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
         kwrite("[kern] all client tasks exited (switches=");
         kwrite_uint(g_context_switches);
         kwrite(", ipc_replies=");
@@ -1141,7 +1142,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(copy_len);
     }
     if (fd.kind == FdKind::kProcTop) {
-        char buf[240];
+        char buf[384];
         size_t pos = 0;
         auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
         auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
@@ -1448,6 +1449,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         };
         if (fd.server_fid == 0) { // /proc
             puts("ps mounts args cwd meminfo top");
+            list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
                     putc(' ');
@@ -2066,6 +2068,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     }
     t.heap_next = boot.user_vbase + 0x140000;
     t.is_server = is_server;
+    if (!is_server) g_seen_client_task = true;
     t.state = TaskState::kRunnable;
 
     const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size);
@@ -2167,7 +2170,11 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         }
         args_buf[args_len] = '\0';
     }
-    const uint32_t new_id = g_next_task_id;
+    uint32_t new_id = g_next_task_id;
+    while (find_task_by_id(new_id) != nullptr ||
+           (g_c1.task_count >= 2 && g_c1.tasks[1].id == new_id && g_c1.tasks[1].state != TaskState::kExited)) {
+        ++new_id;
+    }
     const bool spawn_srv = (sqe.op_flags & abi::kSpawnServer) != 0;
     if (spawn_srv && (caller->caps & kCapSuper) == 0) {
         return abi::kErrPerm;
@@ -2309,9 +2316,12 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
             return abi::kErrOk;
         }
     }
-    if (target_id == 6 && abi::atomic_load_acq(&g_core1_online) != 0) {
+    if (g_c1.task_count >= 2 && target_id == g_c1.tasks[1].id && abi::atomic_load_acq(&g_core1_online) != 0) {
         cleanup_task_services(0, true);
-        kwrite("[kern] killed task #6 (tmpfs-srv)\n");
+        g_c1.tasks[1].state = TaskState::kExited;
+        kwrite("[kern] killed task #");
+        kwrite_uint(target_id);
+        kwrite(" (tmpfs-srv)\n");
         return abi::kErrOk;
     }
     return abi::kErrNoEnt;
@@ -2986,6 +2996,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.pending_ipc_svc = 0;
     t.heap_next = boot.user_vbase + 0x140000;
     t.is_server = is_server;
+    if (!is_server) g_seen_client_task = true;
     t.state = TaskState::kRunnable;
     t.owned_page_count = 0;
     for (size_t i = 0; i < loaded.page_count && t.owned_page_count < kMaxTaskPages; ++i) {
@@ -3119,12 +3130,12 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         ops.phys_zero(t_stack_pa, boot.page_size);
         ops.aspace_map_page(tmpfs_c1_aspace, c1_stack_va, t_stack_pa, hal::kMapRead | hal::kMapWrite);
         g_c1.tasks[1].aspace = tmpfs_c1_aspace;
-        g_c1.tasks[1].id = 6;
+        g_c1.tasks[1].id = 5;
         g_c1.tasks[1].caps = kCapServer;
         g_c1.tasks[1].is_server = true;
         g_c1.tasks[1].state = TaskState::kRunnable;
         g_c1.tasks[1].blocked_svc_idx = -1;
-        ops.task_init_context(&g_c1.tasks[1].ctx, tmpfs_elf.entry, c1_stack_va + boot.page_size - 16, 6);
+        ops.task_init_context(&g_c1.tasks[1].ctx, tmpfs_elf.entry, c1_stack_va + boot.page_size - 16, 5);
         tmpfs_c1_entry = tmpfs_elf.entry;
         g_c1.task_count = 2;
         tmpfs_on_core1 = true;
@@ -3159,22 +3170,17 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         kwrite(")\n");
     }
 
-    // Spawn user-space servers + initial clients (hello + Plan 9 shell sh).
-    spawn_elf_task(boot, 0, "cons-srv", kCapConsole | kCapServer, true);
-    spawn_elf_task(boot, 1, "blk-srv", kCapBlk | kCapServer, true);
-    spawn_elf_task(boot, 2, "fs-srv", kCapServer, true);
-    spawn_elf_task(boot, 3, "net-srv", kCapNet | kCapServer, true);
-    spawn_elf_task(boot, 4, "hello", kCapSpawn | kCapBind, false);
-    spawn_elf_task(boot, 5, "sh", kCapSuper | kCapSpawn | kCapBind, false);
+    // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
+    // init delegates least-privilege capabilities to servers & clients and serves /proc/svc.
+    const uint32_t init_caps = kCapConsole | kCapServer | kCapBlk | kCapNet |
+                               kCapSpawn | kCapBind | kCapSuper;
+    spawn_elf_task(boot, 0, "init", init_caps, true);
     if (tmpfs_on_core1) {
-        g_next_task_id = 7;
-        kwrite("[kern] spawned task #6 (tmpfs-srv) on core 1 aspace=");
+        kwrite("[kern] spawned task #5 (tmpfs-srv) on core 1 aspace=");
         kwrite_uint(tmpfs_c1_aspace);
         kwrite(" entry=");
         kwrite_hex(tmpfs_c1_entry);
         kwrite("\n");
-    } else {
-        spawn_elf_task(boot, 6, "tmpfs-srv", kCapServer, true);
     }
 
     g_current_idx = 0;

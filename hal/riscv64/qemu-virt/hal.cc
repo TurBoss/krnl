@@ -1,25 +1,10 @@
 #include "hal/hal.h"
+#include "../../common/boot_mods.h"
 
 extern "C" {
 extern char _trap_stack_top[];
 extern char _secondary_stack_bottom[];
 extern char _secondary_trap_stack_top[];
-extern const uint8_t g_mod_cons_srv_start[];
-extern const uint8_t g_mod_cons_srv_end[];
-extern const uint8_t g_mod_blk_srv_start[];
-extern const uint8_t g_mod_blk_srv_end[];
-extern const uint8_t g_mod_fs_srv_start[];
-extern const uint8_t g_mod_fs_srv_end[];
-extern const uint8_t g_mod_net_srv_start[];
-extern const uint8_t g_mod_net_srv_end[];
-extern const uint8_t g_mod_hello_start[];
-extern const uint8_t g_mod_hello_end[];
-extern const uint8_t g_mod_sh_start[];
-extern const uint8_t g_mod_sh_end[];
-extern const uint8_t g_mod_tmpfs_srv_start[];
-extern const uint8_t g_mod_tmpfs_srv_end[];
-extern const uint8_t g_mod_wc_start[];
-extern const uint8_t g_mod_wc_end[];
 
 void hal_trap_entry();
 void hal_secondary_start();
@@ -64,7 +49,7 @@ constexpr uint32_t kUartIrq = 10;
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L2[64] (64 GiB)
 constexpr size_t    kUserVirtSize = 2 * 1024 * 1024;       // 2 MiB per-process window (512 x 4 KiB)
-constexpr size_t    kMaxAspaces = 12;
+constexpr size_t    kMaxAspaces = 16;
 
 uint32_t g_cpu_count = 1;
 hal::CpuId g_boot_hart = 0;
@@ -533,46 +518,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
     asm volatile("csrw sscratch, zero");
     asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)));
 
-    g_boot_modules[0] = hal::BootModule{
-        .name = "cons-srv",
-        .data = g_mod_cons_srv_start,
-        .size = static_cast<size_t>(g_mod_cons_srv_end - g_mod_cons_srv_start),
-    };
-    g_boot_modules[1] = hal::BootModule{
-        .name = "blk-srv",
-        .data = g_mod_blk_srv_start,
-        .size = static_cast<size_t>(g_mod_blk_srv_end - g_mod_blk_srv_start),
-    };
-    g_boot_modules[2] = hal::BootModule{
-        .name = "fs-srv",
-        .data = g_mod_fs_srv_start,
-        .size = static_cast<size_t>(g_mod_fs_srv_end - g_mod_fs_srv_start),
-    };
-    g_boot_modules[3] = hal::BootModule{
-        .name = "net-srv",
-        .data = g_mod_net_srv_start,
-        .size = static_cast<size_t>(g_mod_net_srv_end - g_mod_net_srv_start),
-    };
-    g_boot_modules[4] = hal::BootModule{
-        .name = "hello",
-        .data = g_mod_hello_start,
-        .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
-    };
-    g_boot_modules[5] = hal::BootModule{
-        .name = "sh",
-        .data = g_mod_sh_start,
-        .size = static_cast<size_t>(g_mod_sh_end - g_mod_sh_start),
-    };
-    g_boot_modules[6] = hal::BootModule{
-        .name = "tmpfs-srv",
-        .data = g_mod_tmpfs_srv_start,
-        .size = static_cast<size_t>(g_mod_tmpfs_srv_end - g_mod_tmpfs_srv_start),
-    };
-    g_boot_modules[7] = hal::BootModule{
-        .name = "wc",
-        .data = g_mod_wc_start,
-        .size = static_cast<size_t>(g_mod_wc_end - g_mod_wc_start),
-    };
+    const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -618,7 +564,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 8,
+        .module_count = mod_count,
         .cpu_count = g_cpu_count,
         .console_kind = 1, // kConsole16550Mmio
         .console_io_port = 0,

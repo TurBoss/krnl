@@ -18,10 +18,11 @@ for arch in "${TARGETS[@]}"; do
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
     for pattern in \
         "\[kern\] krnl booting on" \
-        "\[kern\] spawned task #0 \(cons-srv\)" \
-        "\[kern\] spawned task #3 \(net-srv\)" \
-        "\[kern\] spawned task #5 \(sh\)" \
-        "\[kern\] spawned task #6 \(tmpfs-srv\)" \
+        "\[kern\] spawned task #0 \(init\)" \
+        "\[kern\] spawned task #1 \(cons-srv\)" \
+        "\[kern\] spawned task #4 \(net-srv\)" \
+        "\[kern\] spawned task #5 \(tmpfs-srv\)" \
+        "\[kern\] spawned task #7 \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
         '\[sh\] \$ ls' \
         '\[sh\] boot/ dev/ etc/ fs/ net/ proc/ tmp/' \
@@ -43,7 +44,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] ip=' \
         '\[sh\] tcp_listen OK \(accepted=2 rx=ping-server reply=pong-client\)' \
         '\[sh\] \$ ps' \
-        '\[sh\] #0 cons-srv' \
+        '\[sh\] #0 init' \
         '\[sh\] \$ bind /my/note /tmp/note' \
         '\[sh\] kmap_heap OK \(libusr malloc/free/coalesce\)' \
         '\[kern\] user fault isolated! killing task #' \
@@ -77,17 +78,19 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
-        '\[kern\] killed task #6 \(tmpfs-srv\)' \
-        '\[sh\] server_restart OK \(killed=#6, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
+        '\[kern\] killed task #5 \(tmpfs-srv\)' \
+        '\[sh\] server_restart OK \(killed=#5, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
         '\[kern\] user fault isolated! killing task #[0-9]+ \(tmpfs-srv\)' \
         '\[sh\] watchdog OK \(crashed=#[0-9]+ exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)' \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
-        '\[sh\] pid=5 name=sh state=R core=0 pages=[0-9]+ caps=0x[0-9a-f]+' \
+        '\[sh\] pid=7 name=sh state=R core=0 pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] 0:svc\(/dev/cons\) 1:ticks' \
-        '#5:sh\(R,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
-        '\[sh\] cap_audit OK \(cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
-        '\[sh\] ps mounts args cwd meminfo top 0/ ' \
+        '#7:sh\(R,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
+        '\[sh\] cap_audit OK \(init=0x7f cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
+        '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
+        '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
+        '\[sh\] ps mounts args cwd meminfo top svc 0/ ' \
         '\[sh\] .*ticks time bus' \
         '\[sh\] \$ cd /fs' \
         '\[sh\] /fs$' \
@@ -96,7 +99,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] shm_refcount OK \(id=[0-9]+ unmap=OK\)' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
-        "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \
+        "\[user #6\] Hello via zero-copy SHM! \(dev_map=EPERM" \
         "\[kern\] all client tasks exited"
     do
         if ! echo "${out}" | grep -Eq "${pattern}" && ! echo "${sh_out}" | grep -Eq "${pattern}"; then
