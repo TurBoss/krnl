@@ -64,7 +64,6 @@ constexpr size_t    kMaxAspaces   = 12;
 // CP0_Status for User mode: IM7 (timer) | KX | UX | KSU=User(2) | EXL | IE
 constexpr uint64_t kUserStatus = (1ULL << 15) | (1ULL << 7) | (1ULL << 5) | (2ULL << 3) | (1ULL << 1) | (1ULL << 0);
 
-uint32_t g_aspace_count = 0;
 uint32_t g_last_count = 0;
 uint64_t g_count_hi = 0;
 uint32_t g_compare_target = 0;
@@ -165,11 +164,29 @@ void tlb_init() {
     }
 }
 
+bool g_aspace_used[kMaxAspaces];
+
 hal::AspaceId aspace_create() {
-    if (g_aspace_count >= kMaxAspaces) return hal::kInvalidAspace;
-    const hal::AspaceId id = ++g_aspace_count; // ASID 1..12
-    for (size_t i = 0; i < 1024; ++i) g_aspace_pt[id][i] = 0;
-    return id;
+    for (size_t i = 0; i < kMaxAspaces; ++i) {
+        if (!g_aspace_used[i]) {
+            g_aspace_used[i] = true;
+            const hal::AspaceId id = static_cast<hal::AspaceId>(i + 1);
+            for (size_t p = 0; p < 1024; ++p) g_aspace_pt[id][p] = 0;
+            return id;
+        }
+    }
+    return hal::kInvalidAspace;
+}
+
+void aspace_destroy(hal::AspaceId aspace) {
+    if (aspace == hal::kInvalidAspace || aspace > kMaxAspaces) return;
+    for (size_t p = 0; p < 1024; ++p) g_aspace_pt[aspace][p] = 0;
+    tlb_init();
+    if (g_current_aspace != hal::kInvalidAspace) {
+        const uint64_t entry_hi = static_cast<uint64_t>(g_current_aspace);
+        asm volatile("dmtc0 %0, $10; nop; nop" : : "r"(entry_hi) : "memory");
+    }
+    g_aspace_used[aspace - 1] = false;
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
@@ -449,6 +466,7 @@ extern "C" [[noreturn]] void hal_main() {
         .register_callbacks = register_callbacks,
         .irq_enable         = irq_enable,
         .aspace_create      = aspace_create,
+        .aspace_destroy     = aspace_destroy,
         .aspace_map_page    = aspace_map_page,
         .aspace_switch      = aspace_switch,
         .phys_write         = phys_write,

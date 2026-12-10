@@ -74,7 +74,7 @@ alignas(4096) uint64_t g_kern_l1[512];
 alignas(4096) uint64_t g_aspace_l2[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_l1[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_l0[kMaxAspaces][512];
-uint32_t g_aspace_count = 0;
+bool g_aspace_used[kMaxAspaces];
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
@@ -266,8 +266,12 @@ void init_sv39_mmu() {
 }
 
 hal::AspaceId aspace_create() {
-    if (g_aspace_count >= kMaxAspaces) return hal::kInvalidAspace;
-    const size_t slot = g_aspace_count++;
+    size_t slot = kMaxAspaces;
+    for (size_t i = 0; i < kMaxAspaces; ++i) {
+        if (!g_aspace_used[i]) { slot = i; break; }
+    }
+    if (slot == kMaxAspaces) return hal::kInvalidAspace;
+    g_aspace_used[slot] = true;
     for (size_t i = 0; i < 512; ++i) {
         g_aspace_l2[slot][i] = g_kern_l2[i];
         g_aspace_l1[slot][i] = 0;
@@ -279,8 +283,16 @@ hal::AspaceId aspace_create() {
     return static_cast<hal::AspaceId>(slot + 1);
 }
 
+void aspace_destroy(hal::AspaceId aspace) {
+    if (aspace == 0 || aspace > kMaxAspaces) return;
+    const size_t slot = aspace - 1;
+    for (size_t i = 0; i < 512; ++i) g_aspace_l0[slot][i] = 0;
+    g_aspace_used[slot] = false;
+    asm volatile("sfence.vma" ::: "memory");
+}
+
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if (aspace == 0 || aspace > g_aspace_count) return false;
+    if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
@@ -298,7 +310,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
 void aspace_switch(hal::AspaceId aspace) {
     uint64_t satp = g_kernel_satp;
-    if (aspace > 0 && aspace <= g_aspace_count) {
+    if (aspace > 0 && aspace <= kMaxAspaces) {
         const size_t slot = aspace - 1;
         satp = kSatpModeSv39 | (static_cast<uint64_t>(aspace) << 44) |
                (reinterpret_cast<uintptr_t>(g_aspace_l2[slot]) >> 12);
@@ -547,6 +559,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
+        .aspace_destroy = aspace_destroy,
         .aspace_map_page = aspace_map_page,
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,

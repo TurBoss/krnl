@@ -13,8 +13,9 @@ uintptr_t client_shm_va() {
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
-    // Fault-isolation test mode (spawned with op_flags=1): trigger an unmapped user read.
-    if (((task_id >> 16) & 0xFFFFu) == 1u) {
+    const uint32_t mode = static_cast<uint32_t>((task_id >> 16) & 0xFFFFu);
+    // Fault-isolation test mode (op_flags=1): trigger an unmapped user read.
+    if (mode == 1u) {
         volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(0x4));
         (void)*bad;
         for (;;) {}
@@ -22,6 +23,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     abi::IoRing ring;
     usr::ring_init(ring);
+
+    // Quick-exit mode (op_flags=2): used by sh reaptest to stress spawn/reap slot recycling.
+    if (mode == 2u) {
+        usr::queue_exit(ring, 0);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
 
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {

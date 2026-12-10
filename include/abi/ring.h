@@ -36,6 +36,7 @@ enum class OpCode : uint8_t {
     kMap       = 18, // maps anonymous zeroed heap pages (addr=va or 0, len=bytes, aux[0]=uint64_t* va_out) -> 0
     kPipe      = 19, // creates anonymous pipe, writes int32_t[2]{rfd, wfd} to addr -> 0
     kUnlink    = 20, // deletes file via prefix-mounted server (addr=path, len=path_len) -> 0 or kErrNoEnt
+    kUnmap     = 21, // unmaps & frees anonymous heap pages previously mapped via kMap (addr=va, len=bytes) -> 0
 };
 
 enum SqeFlags : uint8_t {

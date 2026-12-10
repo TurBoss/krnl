@@ -21,6 +21,7 @@ SECTIONS {
         _bss_start = .;
         *(.bss*)
         *(COMMON)
+        . = ALIGN(16);
         _bss_end = .;
     }
 

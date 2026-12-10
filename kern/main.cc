@@ -148,6 +148,7 @@ enum class TaskState : uint8_t {
 
 constexpr size_t kMaxFds = 8;
 constexpr size_t kMaxTasks = 12;
+constexpr size_t kMaxTaskPages = 32;
 constexpr size_t kMaxServices = 16;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 4;
@@ -188,6 +189,9 @@ struct Task {
     hal::AspaceId aspace;
     FdEntry fds[kMaxFds];
     NamespaceBind binds[kMaxTaskBinds];
+    hal::PhysAddr owned_pages[kMaxTaskPages];
+    hal::VirtAddr owned_vas[kMaxTaskPages];
+    size_t owned_page_count;
     char name[16];
     uint32_t id;
     uint32_t caps;
@@ -210,6 +214,7 @@ ServiceEndpoint g_services[kMaxServices];
 NamespaceBind g_binds[kMaxBinds];
 Pipe g_pipes[kMaxPipes];
 size_t g_task_count = 0;
+uint32_t g_next_task_id = 0;
 size_t g_current_idx = 0;
 uint32_t g_context_switches = 0;
 uint32_t g_next_req_id = 1;
@@ -985,6 +990,30 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
                     uint32_t caps, bool is_server, hal::Word entry_arg = 0,
                     const Task* parent = nullptr);
 
+Task* find_task_by_id(uint32_t tid) {
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state != TaskState::kUnused && g_tasks[i].id == tid) {
+            return &g_tasks[i];
+        }
+    }
+    return nullptr;
+}
+
+void reap_task(Task& child) {
+    if (child.aspace != hal::kInvalidAspace) {
+        g_hal->aspace_destroy(child.aspace);
+        child.aspace = hal::kInvalidAspace;
+    }
+    for (size_t i = 0; i < child.owned_page_count; ++i) {
+        if (child.owned_pages[i] != 0) {
+            g_pmm.free_page(child.owned_pages[i]);
+            child.owned_pages[i] = 0;
+        }
+    }
+    child.owned_page_count = 0;
+    child.state = TaskState::kUnused;
+}
+
 int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     if (sqe.len == 0 || sqe.len >= 32) {
         return abi::kErrInval;
@@ -994,7 +1023,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     name[sqe.len] = '\0';
-    const uint32_t new_id = static_cast<uint32_t>(g_task_count);
+    const uint32_t new_id = g_next_task_id;
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFFFu) << 16));
     const bool ok = spawn_elf_task(*g_boot, new_id, name, 0, false, entry_arg, caller);
     // Restore caller's address space after spawn_elf_task switched aspaces!
@@ -1004,12 +1033,17 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
 
 int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle;
-    if (target_id >= g_task_count || target_id == t->id) {
+    if (target_id == t->id) {
         return abi::kErrInval;
     }
-    const Task& child = g_tasks[target_id];
-    if (child.state == TaskState::kExited) {
-        return static_cast<int32_t>(child.exit_code);
+    Task* child = find_task_by_id(target_id);
+    if (!child) {
+        return abi::kErrInval;
+    }
+    if (child->state == TaskState::kExited) {
+        const int32_t code = static_cast<int32_t>(child->exit_code);
+        reap_task(*child);
+        return code;
     }
     t->state = TaskState::kBlocked;
     t->blocked_wait_tid = static_cast<int32_t>(target_id);
@@ -1045,7 +1079,13 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         g_hal->phys_zero(pa, page_sz);
         if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa,
                                     hal::kMapRead | hal::kMapWrite)) {
+            g_pmm.free_page(pa);
             return abi::kErrInval;
+        }
+        if (t->owned_page_count < kMaxTaskPages) {
+            t->owned_pages[t->owned_page_count] = pa;
+            t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
+            ++t->owned_page_count;
         }
     }
     if (sqe.aux[0] != 0) {
@@ -1055,6 +1095,25 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         }
     }
     return abi::kErrOk;
+}
+
+int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
+    const uint32_t page_sz = g_boot->page_size;
+    if (sqe.len == 0 || (sqe.addr & (page_sz - 1)) != 0) {
+        return abi::kErrInval;
+    }
+    const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(sqe.addr);
+    const hal::VirtAddr end_va = start_va + ((sqe.len + page_sz - 1) & ~(static_cast<size_t>(page_sz) - 1));
+    size_t freed = 0;
+    for (size_t i = 0; i < t->owned_page_count; ++i) {
+        if (t->owned_pages[i] != 0 && t->owned_vas[i] >= start_va && t->owned_vas[i] < end_va) {
+            g_pmm.free_page(t->owned_pages[i]);
+            t->owned_pages[i] = 0;
+            t->owned_vas[i] = 0;
+            ++freed;
+        }
+    }
+    return (freed > 0) ? abi::kErrOk : abi::kErrInval;
 }
 
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
@@ -1130,6 +1189,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:
             return handle_map(t, sqe);
+        case abi::OpCode::kUnmap:
+            return handle_unmap(t, sqe);
         case abi::OpCode::kPipe:
             return handle_pipe(t, sqe);
         case abi::OpCode::kExit:
@@ -1311,8 +1372,16 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
 bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
                     uint32_t caps, bool is_server, hal::Word entry_arg,
                     const Task* parent) {
-    if (g_task_count >= kMaxTasks) {
-        return false;
+    size_t slot = kMaxTasks;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kUnused) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == kMaxTasks) {
+        if (g_task_count >= kMaxTasks) return false;
+        slot = g_task_count++;
     }
     const hal::BootModule* mod = find_module(boot, mod_name);
     if (!mod) {
@@ -1324,21 +1393,26 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     }
     const kern::ElfLoadResult loaded = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size);
     if (!loaded.ok) {
+        g_hal->aspace_destroy(aspace);
         return false;
     }
 
     // Allocate and map a private 4 KiB user stack at the top of this task's address space.
     const hal::PhysAddr stack_pa = g_pmm.alloc_page();
     if (stack_pa == 0) {
+        g_hal->aspace_destroy(aspace);
         return false;
     }
     g_hal->phys_zero(stack_pa, boot.page_size);
     const hal::VirtAddr stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
     if (!g_hal->aspace_map_page(aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite)) {
+        g_pmm.free_page(stack_pa);
+        g_hal->aspace_destroy(aspace);
         return false;
     }
 
-    Task& t = g_tasks[g_task_count++];
+    if (id >= g_next_task_id) g_next_task_id = id + 1;
+    Task& t = g_tasks[slot];
     t.aspace = aspace;
     t.id = id;
     t.caps = caps;
@@ -1353,6 +1427,17 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.heap_next = boot.user_vbase + 0x140000;
     t.is_server = is_server;
     t.state = TaskState::kRunnable;
+    t.owned_page_count = 0;
+    for (size_t i = 0; i < loaded.page_count && t.owned_page_count < kMaxTaskPages; ++i) {
+        t.owned_pages[t.owned_page_count] = loaded.pages[i];
+        t.owned_vas[t.owned_page_count] = loaded.vas[i];
+        ++t.owned_page_count;
+    }
+    if (t.owned_page_count < kMaxTaskPages) {
+        t.owned_pages[t.owned_page_count] = stack_pa;
+        t.owned_vas[t.owned_page_count] = stack_va;
+        ++t.owned_page_count;
+    }
     size_t ni = 0;
     while (ni + 1 < sizeof(t.name) && mod_name[ni] != '\0') {
         t.name[ni] = mod_name[ni];

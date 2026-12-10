@@ -9,6 +9,9 @@ struct ElfLoadResult {
     bool ok;
     hal::VirtAddr entry;
     hal::VirtAddr max_vaddr;
+    hal::PhysAddr pages[16];
+    hal::VirtAddr vas[16];
+    size_t page_count;
 };
 
 // Minimal word-size-agnostic ELF32/ELF64 static loader.

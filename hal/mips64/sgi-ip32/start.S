@@ -20,7 +20,8 @@ _start:
     lui     $t1, %hi(_bss_end)
     addiu   $t1, $t1, %lo(_bss_end)
 1:
-    beq     $t0, $t1, 2f
+    sltu    $t2, $t0, $t1
+    beqz    $t2, 2f
     nop
     sd      $zero, 0($t0)
     b       1b

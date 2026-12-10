@@ -69,7 +69,7 @@ bool load_segment(const hal::HalOps& ops,
                   uint64_t p_filesz,
                   uint64_t p_memsz,
                   uint32_t p_flags,
-                  hal::VirtAddr& max_vaddr) {
+                  ElfLoadResult& res) {
     if (p_memsz == 0 || p_filesz > p_memsz || p_offset + p_filesz > elf_size) {
         return false;
     }
@@ -91,6 +91,11 @@ bool load_segment(const hal::HalOps& ops,
         if (!ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), pa, map_flags)) {
             return false;
         }
+        if (res.page_count < 16) {
+            res.pages[res.page_count] = pa;
+            res.vas[res.page_count] = static_cast<hal::VirtAddr>(page_va);
+            ++res.page_count;
+        }
 
         // Copy overlapping file bytes into this physical page.
         const uint64_t file_start = p_vaddr;
@@ -105,8 +110,8 @@ bool load_segment(const hal::HalOps& ops,
         }
     }
 
-    if (seg_end > max_vaddr) {
-        max_vaddr = static_cast<hal::VirtAddr>(seg_end);
+    if (seg_end > res.max_vaddr) {
+        res.max_vaddr = static_cast<hal::VirtAddr>(seg_end);
     }
     return true;
 }
@@ -118,7 +123,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                        hal::AspaceId aspace,
                        const uint8_t* elf_data,
                        size_t elf_size) {
-    ElfLoadResult res{false, 0, 0};
+    ElfLoadResult res{false, 0, 0, {}, {}, 0};
     if (!elf_data || elf_size < 16) {
         return res;
     }
@@ -137,7 +142,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             if (ph->p_type != kPtLoad) continue;
             if (!load_segment(ops, pmm, aspace, elf_data, elf_size,
                               ph->p_offset, ph->p_vaddr, ph->p_filesz, ph->p_memsz,
-                              ph->p_flags, res.max_vaddr)) {
+                              ph->p_flags, res)) {
                 return res;
             }
         }
@@ -156,7 +161,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             if (ph->p_type != kPtLoad) continue;
             if (!load_segment(ops, pmm, aspace, elf_data, elf_size,
                               ph->p_offset, ph->p_vaddr, ph->p_filesz, ph->p_memsz,
-                              ph->p_flags, res.max_vaddr)) {
+                              ph->p_flags, res)) {
                 return res;
             }
         }

@@ -97,6 +97,7 @@ struct HalOps {
 
     // Per-process address space management.
     AspaceId (*aspace_create)();
+    void (*aspace_destroy)(AspaceId aspace);
     bool (*aspace_map_page)(AspaceId aspace, VirtAddr va, PhysAddr pa, uint32_t flags);
     void (*aspace_switch)(AspaceId aspace);
 

@@ -42,7 +42,7 @@ constexpr size_t    kMaxAspaces = 12;
 
 // 64 KiB Book-S Hashed Page Table (1024 PTEGs x 8 PTEs x 8 bytes = 65536 bytes).
 alignas(65536) uint32_t g_htab[16384];
-uint32_t g_aspace_count = 0;
+bool g_aspace_used[kMaxAspaces];
 
 hal::MemRegion g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
@@ -155,12 +155,33 @@ void init_ppc_mmu() {
 }
 
 hal::AspaceId aspace_create() {
-    if (g_aspace_count >= kMaxAspaces) return hal::kInvalidAspace;
-    return static_cast<hal::AspaceId>(++g_aspace_count);
+    for (size_t i = 0; i < kMaxAspaces; ++i) {
+        if (!g_aspace_used[i]) {
+            g_aspace_used[i] = true;
+            return static_cast<hal::AspaceId>(i + 1);
+        }
+    }
+    return hal::kInvalidAspace;
+}
+
+void aspace_destroy(hal::AspaceId aspace) {
+    if (aspace == 0 || aspace > kMaxAspaces) return;
+    const uint32_t vsid_bits = (aspace & 0xFFFFFFu) << 7;
+    for (size_t i = 0; i < 16384; i += 2) {
+        if ((g_htab[i] & 0x80000000u) != 0 && (g_htab[i] & 0x7FFFFF80u) == vsid_bits) {
+            g_htab[i] = 0;
+            g_htab[i + 1] = 0;
+        }
+    }
+    for (uint32_t va = kUserVirtBase; va < kUserVirtBase + kUserVirtSize; va += 4096) {
+        asm volatile("tlbie %0" : : "r"(va) : "memory");
+    }
+    asm volatile("eieio; tlbsync; sync" ::: "memory");
+    g_aspace_used[aspace - 1] = false;
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if (aspace == 0 || aspace > g_aspace_count) return false;
+    if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
@@ -368,6 +389,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
+        .aspace_destroy = aspace_destroy,
         .aspace_map_page = aspace_map_page,
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,

@@ -162,6 +162,22 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (ur == 0 && after == abi::kErrNoEnt) {
             sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] vfs_unlink OK (alpha=ENOENT)\n");
         }
+    } else if (cmd_eq(cmd, "reaptest")) {
+        // Spawn & reap 12 sequential children (exceeding kMaxTasks=12) + verify kMap/kUnmap!
+        int reaped = 0;
+        for (int i = 0; i < 12; ++i) {
+            const int32_t cid = usr::spawn(ring, "hello", 2);
+            if (cid < 0) break;
+            if (usr::wait(ring, cid) == 0) ++reaped;
+        }
+        void* p = usr::map_pages(ring, 4096);
+        const int32_t unmap_ok = p
+            ? usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0,
+                                                 reinterpret_cast<uintptr_t>(p), 4096, 0, 79))
+            : -1;
+        if (reaped == 12 && unmap_ok == 0) {
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] reap_stress OK (reaped=12, unmap=OK)\n");
+        }
     } else if (cmd_eq(cmd, "pipetest")) {
         int32_t pfds[2] = {-1, -1};
         if (usr::pipe(ring, pfds) == 0) {
@@ -228,6 +244,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo persistent-disk-ok > /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vfstest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "reaptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 

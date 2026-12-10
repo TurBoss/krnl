@@ -39,6 +39,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] persistent-disk-ok' \
         '\[sh\] beta-block-data' \
         '\[sh\] vfs_unlink OK \(alpha=ENOENT\)' \
+        '\[sh\] reap_stress OK \(reaped=12, unmap=OK\)' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \
