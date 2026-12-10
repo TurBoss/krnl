@@ -63,6 +63,7 @@ enum class OpCode : uint8_t {
     kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr) with SHM passing
     kSetPrio     = 46, // gets/sets task nice value [-20..19] (handle=tid or 0=self, op_flags=nice or 0x7FFFFFFF=query)
     kSetAffinity = 47, // gets/sets task CPU affinity bitmask (handle=tid or 0=self, op_flags=mask or 0=query)
+    kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
 };
 
 enum ProtFlags : uint32_t {

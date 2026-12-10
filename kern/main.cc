@@ -12,8 +12,11 @@ kern::Pmm g_pmm;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
 
-constexpr size_t kMaxShmObjects = 16;
+constexpr size_t kMaxShmObjects = 24;
+constexpr size_t kMaxShmPagesPerObj = 4;
 hal::PhysAddr g_shm_pages[kMaxShmObjects];
+hal::PhysAddr g_shm_extra_pages[kMaxShmObjects][kMaxShmPagesPerObj];
+uint8_t g_shm_page_counts[kMaxShmObjects];
 uint32_t g_shm_refs[kMaxShmObjects];
 uint32_t g_shm_count = 0;
 uint32_t g_zero_copy_writes = 0;
@@ -250,20 +253,20 @@ enum class TaskState : uint8_t {
     kBlocked  = 3,
 };
 
-constexpr size_t kMaxFds = 8;
-constexpr size_t kMaxTasks = 16;
-constexpr size_t kMaxTaskPages = 80;
+constexpr size_t kMaxFds = 16;
+constexpr size_t kMaxTasks = 32;
+constexpr size_t kMaxTaskPages = 128;
 constexpr uint8_t kPageFlagLazy   = 1u << 5;
 constexpr uint8_t kPageFlagShared = 1u << 6;
 constexpr uint8_t kPageFlagCow    = 1u << 7;
 static uint32_t g_cow_faults = 0;
 static uint32_t g_demand_faults = 0;
 static uint32_t g_stack_grows = 0;
-constexpr size_t kMaxServices = 28;
+constexpr size_t kMaxServices = 36;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 8;
 constexpr size_t kServiceQueueCap = 16;
-constexpr size_t kMaxPipes = 16;
+constexpr size_t kMaxPipes = 32;
 constexpr size_t kPipeBufCap = 256;
 
 struct Pipe {
@@ -301,6 +304,10 @@ struct Task {
     hal::AspaceId aspace;
     FdEntry fds[kMaxFds];
     NamespaceBind binds[kMaxTaskBinds];
+    bool private_ns;
+    uint8_t hidden_ns_count;
+    char hidden_ns[4][32];
+    uint8_t hidden_ns_len[4];
     hal::PhysAddr owned_pages[kMaxTaskPages];
     hal::VirtAddr owned_vas[kMaxTaskPages];
     uint8_t owned_flags[kMaxTaskPages];
@@ -540,6 +547,20 @@ inline uint8_t slice_for_nice(int8_t nice) {
     if (nice < 0) return 4u;
     if (nice == 0) return 2u;
     return 1u;
+}
+
+void copy_task_ns(Task& dst, const Task* src) {
+    if (src) {
+        dst.private_ns = src->private_ns;
+        dst.hidden_ns_count = src->hidden_ns_count;
+        for (size_t i = 0; i < 4; ++i) {
+            dst.hidden_ns_len[i] = src->hidden_ns_len[i];
+            for (size_t j = 0; j < 32; ++j) dst.hidden_ns[i][j] = src->hidden_ns[i][j];
+        }
+    } else {
+        dst.private_ns = false;
+        dst.hidden_ns_count = 0;
+    }
 }
 
 void schedule_next() {
@@ -786,7 +807,40 @@ int32_t handle_unmount(Task* t, const abi::Sqe& sqe) {
             return abi::kErrOk;
         }
     }
+    if (t->private_ns && t->hidden_ns_count < 4) {
+        const size_t h = t->hidden_ns_count++;
+        for (size_t i = 0; i < sqe.len; ++i) t->hidden_ns[h][i] = mnt[i];
+        t->hidden_ns[h][sqe.len] = '\0';
+        t->hidden_ns_len[h] = static_cast<uint8_t>(sqe.len);
+        return abi::kErrOk;
+    }
     return abi::kErrNoEnt;
+}
+
+int32_t handle_unshare(Task* t) {
+    if (!t->private_ns) {
+        t->private_ns = true;
+        // Snapshot global binds into task's private namespace table.
+        for (size_t g = 0; g < kMaxBinds; ++g) {
+            if (!g_binds[g].active) continue;
+            bool exists = false;
+            for (size_t i = 0; i < kMaxTaskBinds; ++i) {
+                if (t->binds[i].active && str_eq(t->binds[i].alias, t->binds[i].alias_len, g_binds[g].alias)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                for (size_t i = 0; i < kMaxTaskBinds; ++i) {
+                    if (!t->binds[i].active) {
+                        t->binds[i] = g_binds[g];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return abi::kErrOk;
 }
 
 bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_t prefix_len) {
@@ -866,7 +920,17 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         resolved = norm_path;
     }
 
-    // Resolve per-process Plan 9 private namespace binds/mounts first (exact or prefix), then global server binds.
+    // Enforce private namespace whiteouts (unmounted paths) before bind resolution.
+    if (t->private_ns) {
+        for (size_t i = 0; i < t->hidden_ns_count; ++i) {
+            if (str_eq(resolved, resolved_len, t->hidden_ns[i]) ||
+                prefix_matches(resolved, resolved_len, t->hidden_ns[i], t->hidden_ns_len[i])) {
+                return abi::kErrNoEnt;
+            }
+        }
+    }
+
+    // Resolve per-process planB private namespace binds/mounts first (exact or prefix), then global server binds.
     char bind_buf[64];
     auto try_apply_bind = [&](const NamespaceBind& b) -> bool {
         if (!b.active) return false;
@@ -896,7 +960,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             break;
         }
     }
-    if (!matched) {
+    if (!matched && !t->private_ns) {
         for (size_t i = 0; i < kMaxBinds; ++i) {
             if (try_apply_bind(g_binds[i])) {
                 break;
@@ -2349,7 +2413,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
-int32_t handle_shm_create() {
+int32_t handle_shm_create(const abi::Sqe& sqe) {
     size_t slot = kMaxShmObjects;
     for (size_t i = 0; i < g_shm_count && i < kMaxShmObjects; ++i) {
         if (g_shm_pages[i] == 0) { slot = i; break; }
@@ -2358,12 +2422,20 @@ int32_t handle_shm_create() {
         if (g_shm_count >= kMaxShmObjects) return abi::kErrNoMem;
         slot = g_shm_count;
     }
-    const hal::PhysAddr pa = g_pmm.alloc_page();
-    if (pa == 0) {
-        return abi::kErrNoMem;
+    const uint32_t page_sz = g_boot->page_size;
+    size_t npages = (sqe.len > page_sz) ? ((sqe.len + page_sz - 1) / page_sz) : 1u;
+    if (npages > kMaxShmPagesPerObj) return abi::kErrInval;
+    for (size_t p = 0; p < npages; ++p) {
+        const hal::PhysAddr pa = g_pmm.alloc_page();
+        if (pa == 0) {
+            for (size_t j = 0; j < p; ++j) g_pmm.free_page(g_shm_extra_pages[slot][j]);
+            return abi::kErrNoMem;
+        }
+        g_hal->phys_zero(pa, page_sz);
+        g_shm_extra_pages[slot][p] = pa;
     }
-    g_hal->phys_zero(pa, g_boot->page_size);
-    g_shm_pages[slot] = pa;
+    g_shm_pages[slot] = g_shm_extra_pages[slot][0];
+    g_shm_page_counts[slot] = static_cast<uint8_t>(npages);
     g_shm_refs[slot] = 0;
     if (slot >= g_shm_count) {
         abi::atomic_store_rel(&g_shm_count, static_cast<uint32_t>(slot + 1));
@@ -2376,13 +2448,18 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     const size_t idx = sqe.handle - 1;
-    const hal::PhysAddr pa = g_shm_pages[idx];
-    if (pa == 0) {
+    const hal::PhysAddr pa0 = g_shm_pages[idx];
+    if (pa0 == 0) {
         return abi::kErrInval;
     }
+    const uint32_t page_sz = g_boot->page_size;
+    const size_t npages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
     const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
-    if (!g_hal->aspace_map_page(t->aspace, va, pa, hal::kMapRead | hal::kMapWrite)) {
-        return abi::kErrInval;
+    for (size_t p = 0; p < npages; ++p) {
+        const hal::PhysAddr pa = (p == 0) ? pa0 : g_shm_extra_pages[idx][p];
+        if (!g_hal->aspace_map_page(t->aspace, va + p * page_sz, pa, hal::kMapRead | hal::kMapWrite)) {
+            return abi::kErrInval;
+        }
     }
     if (idx < 32 && (t->shm_mask & (1u << idx)) == 0) {
         t->shm_mask |= (1u << idx);
@@ -2400,8 +2477,14 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
         t->shm_mask &= ~(1u << idx);
         if (g_shm_refs[idx] > 0) --g_shm_refs[idx];
         if (g_shm_refs[idx] == 0 && g_shm_pages[idx] != 0) {
-            g_pmm.free_page(g_shm_pages[idx]);
+            const size_t npages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
+            for (size_t p = 0; p < npages; ++p) {
+                const hal::PhysAddr pa = (p == 0) ? g_shm_pages[idx] : g_shm_extra_pages[idx][p];
+                if (pa != 0) g_pmm.free_page(pa);
+                g_shm_extra_pages[idx][p] = 0;
+            }
             g_shm_pages[idx] = 0;
+            g_shm_page_counts[idx] = 0;
         }
     }
     return abi::kErrOk;
@@ -2413,8 +2496,14 @@ void release_task_shm(Task& t) {
             t.shm_mask &= ~(1u << idx);
             if (g_shm_refs[idx] > 0) --g_shm_refs[idx];
             if (g_shm_refs[idx] == 0 && g_shm_pages[idx] != 0) {
-                g_pmm.free_page(g_shm_pages[idx]);
+                const size_t npages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
+                for (size_t p = 0; p < npages; ++p) {
+                    const hal::PhysAddr pa = (p == 0) ? g_shm_pages[idx] : g_shm_extra_pages[idx][p];
+                    if (pa != 0) g_pmm.free_page(pa);
+                    g_shm_extra_pages[idx][p] = 0;
+                }
                 g_shm_pages[idx] = 0;
+                g_shm_page_counts[idx] = 0;
             }
         }
     }
@@ -2618,6 +2707,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     for (size_t i = 0; i < kMaxTaskBinds; ++i) {
         t.binds[i] = parent ? parent->binds[i] : NamespaceBind{};
     }
+    copy_task_ns(t, parent);
 
     g_hal->aspace_switch(aspace);
     const hal::Word arg = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(task_id);
@@ -3205,6 +3295,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     for (size_t i = 0; i < kMaxTaskBinds; ++i) {
         t.binds[i] = parent->binds[i];
     }
+    copy_task_ns(t, parent);
 
     g_hal->task_init_context(&t.ctx, entry, stack_top, arg0);
     if (t.caps & (abi::kCapConsole | abi::kCapBlk | abi::kCapNet)) {
@@ -3297,6 +3388,9 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.shm_mask = 0;
     child.cpu_ticks = 0;
     child.switches = 0;
+    child.nice = parent->nice;
+    child.time_slice = slice_for_nice(child.nice);
+    child.cpu_affinity = parent->cpu_affinity;
     child.sleep_until_tick = 0;
     child.alarm_tick = 0;
     for (size_t s = 0; s < 32; ++s) child.sig_handlers[s] = parent->sig_handlers[s];
@@ -3407,6 +3501,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     for (size_t i = 0; i <= parent->cwd_len; ++i) child.cwd[i] = parent->cwd[i];
     child.cwd_len = parent->cwd_len;
     for (size_t i = 0; i < kMaxTaskBinds; ++i) child.binds[i] = parent->binds[i];
+    copy_task_ns(child, parent);
     for (size_t i = 0; i < kMaxFds; ++i) {
         child.fds[i] = parent->fds[i];
         if (child.fds[i].kind == FdKind::kPipeRead && child.fds[i].service_idx < kMaxPipes &&
@@ -3606,7 +3701,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kDevMap:
             return handle_dev_map(t, sqe);
         case abi::OpCode::kShmCreate:
-            return handle_shm_create();
+            return handle_shm_create(sqe);
         case abi::OpCode::kShmMap:
             return handle_shm_map(t, sqe);
         case abi::OpCode::kShmUnmap:
@@ -3659,6 +3754,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             target->time_slice = slice_for_nice(target->nice);
             return abi::kErrOk;
         }
+        case abi::OpCode::kUnshare:
+            return handle_unshare(t);
         case abi::OpCode::kSetAffinity: {
             Task* target = (sqe.handle == 0 || sqe.handle == 0xFFFFFFFFu) ? t : find_task_by_id(sqe.handle);
             if (!target) return abi::kErrNoEnt;
@@ -4426,6 +4523,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
             t.binds[i].target_len = 0;
         }
     }
+    copy_task_ns(t, parent);
 
     // Switch to the new aspace briefly so arch init can push initial stack args if needed (e.g. i386 cdecl).
     g_hal->aspace_switch(aspace);

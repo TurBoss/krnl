@@ -153,7 +153,7 @@ hal::AspaceId aspace_create() {
 
 void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
-    const uint32_t vsid_bits = (aspace & 0xFFFFFFu) << 7;
+    const uint32_t vsid_bits = ((aspace * 31u) & 0xFFFFFFu) << 7;
     for (size_t i = 0; i < 16384; i += 2) {
         if ((g_htab[i] & 0x80000000u) != 0 && (g_htab[i] & 0x7FFFFF80u) == vsid_bits) {
             g_htab[i] = 0;
@@ -172,17 +172,25 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
-    const uint32_t vsid = aspace;
+    const uint32_t vsid = aspace * 31u;
     const uint32_t page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
     const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu;
-    const uint32_t hash = (vsid ^ page_idx) & 0x3FFu; // 1024 PTEGs in 64 KiB HTAB
+    const uint32_t hash0 = (vsid ^ page_idx) & 0x3FFu;
+    const uint32_t hash1 = (~hash0) & 0x3FFu;
 
-    const uint32_t pte0 = (1u << 31) | (vsid << 7) | api; // V=1, H=0
-    uint32_t* pteg = &g_htab[hash * 16]; // 8 PTEs * 2 words = 16 words per PTEG
+    const uint32_t pte0_pri = (1u << 31) | (vsid << 7) | api;            // V=1, H=0
+    const uint32_t pte0_sec = (1u << 31) | (vsid << 7) | (1u << 6) | api; // V=1, H=1
+    uint32_t* pteg0 = &g_htab[hash0 * 16];
+    uint32_t* pteg1 = &g_htab[hash1 * 16];
     if (flags == 0) {
         for (size_t i = 0; i < 8; ++i) {
-            if (pteg[i * 2] == pte0) {
-                pteg[i * 2] = 0;
+            if (pteg0[i * 2] == pte0_pri) {
+                pteg0[i * 2] = 0;
+                asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
+                return true;
+            }
+            if (pteg1[i * 2] == pte0_sec) {
+                pteg1[i * 2] = 0;
                 asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
                 return true;
             }
@@ -194,11 +202,34 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     const uint32_t pp = (flags & hal::kMapWrite) ? 2u : 3u; // With Kp=1: PP=2 is RW, PP=3 is RO
     const uint32_t pte1 = (static_cast<uint32_t>(pa) & ~0xFFFu) | (1u << 8) | (1u << 7) | wimg | pp;
 
+    // Update existing mapping in primary or secondary PTEG first.
     for (size_t i = 0; i < 8; ++i) {
-        if ((pteg[i * 2] & (1u << 31)) == 0 || pteg[i * 2] == pte0) {
-            pteg[i * 2 + 1] = pte1;
+        if (pteg0[i * 2] == pte0_pri) {
+            pteg0[i * 2 + 1] = pte1;
+            asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
+            return true;
+        }
+        if (pteg1[i * 2] == pte0_sec) {
+            pteg1[i * 2 + 1] = pte1;
+            asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
+            return true;
+        }
+    }
+    // Insert into primary PTEG, falling back to secondary PTEG (H=1) if primary is full.
+    for (size_t i = 0; i < 8; ++i) {
+        if ((pteg0[i * 2] & (1u << 31)) == 0) {
+            pteg0[i * 2 + 1] = pte1;
             asm volatile("eieio" ::: "memory");
-            pteg[i * 2] = pte0;
+            pteg0[i * 2] = pte0_pri;
+            asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
+            return true;
+        }
+    }
+    for (size_t i = 0; i < 8; ++i) {
+        if ((pteg1[i * 2] & (1u << 31)) == 0) {
+            pteg1[i * 2 + 1] = pte1;
+            asm volatile("eieio" ::: "memory");
+            pteg1[i * 2] = pte0_sec;
             asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
             return true;
         }
@@ -207,8 +238,8 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 }
 
 void aspace_switch(hal::AspaceId aspace) {
-    // Switch Segment Register 1 (0x10000000..0x1FFFFFFF) to VSID = aspace!
-    const uint32_t sr1 = (1u << 29) | (aspace & 0xFFFFFFu); // Kp=1 (user accessible via PP=2)
+    // Switch Segment Register 1 (0x10000000..0x1FFFFFFF) to VSID = aspace * 31.
+    const uint32_t sr1 = (1u << 29) | ((aspace * 31u) & 0xFFFFFFu); // Kp=1 (user accessible via PP=2)
     asm volatile("mtsr 1, %0; isync" : : "r"(sr1) : "memory");
 }
 

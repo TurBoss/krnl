@@ -662,6 +662,64 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Milestone 80: Per-process planB mount namespaces (kUnshare) & 16 KiB multi-page SHM (mode == 17).
+    if (mode == 17u) {
+        // 1. Multi-page (16 KiB / 4-page) SHM create, map, write across page 0 & page 3, unmap.
+        bool shm4_ok = false;
+        const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 16384, 0, 116));
+        const uintptr_t sva = client_shm_va();
+        if (sid > 0 &&
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), sva, 16384, 0, 117)) == 0) {
+            auto* b = reinterpret_cast<volatile uint8_t*>(sva);
+            b[0] = 0x11;
+            b[4096] = 0x22;
+            b[8192] = 0x33;
+            b[16383] = 0x44;
+            shm4_ok = (b[0] == 0x11 && b[4096] == 0x22 && b[8192] == 0x33 && b[16383] == 0x44);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), sva, 16384, 0, 118));
+        }
+
+        // 2. Per-process namespace isolation via kFork + kUnshare + private kBind + private kUnmount whiteout.
+        bool ns_ok = false;
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 119));
+        if (pid == 0) {
+            bool cok = (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnshare, 0, 0, 0, 0, 120)) == 0);
+            static constexpr char kAlias[] = "/my/ns";
+            static constexpr char kTarget[] = "/tmp/note";
+            abi::Sqe b = usr::make_sqe(abi::OpCode::kBind, 0, reinterpret_cast<uintptr_t>(kAlias),
+                                       sizeof(kAlias) - 1, 0, 121);
+            b.aux[0] = reinterpret_cast<uintptr_t>(kTarget);
+            b.aux[1] = sizeof(kTarget) - 1;
+            if (usr::ring_call(ring, b) != 0) cok = false;
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmount, 0,
+                                                   reinterpret_cast<uintptr_t>(kTarget),
+                                                   sizeof(kTarget) - 1, 0, 122)) != 0) cok = false;
+            // Inside child's private namespace: /tmp/note is hidden (ENOENT), /my/ns works!
+            const int32_t hidden_fd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
+            const int32_t alias_fd = usr::p9_open(ring, "/my/ns", abi::kOpenRead);
+            if (hidden_fd != abi::kErrNoEnt || alias_fd < 0) cok = false;
+            if (alias_fd >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(alias_fd), 0, 0, 0, 123));
+            usr::queue_exit(ring, cok ? 0u : 2u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        if (pid > 0) {
+            int32_t rc = abi::kErrAgain;
+            while (rc == abi::kErrAgain) {
+                rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 124));
+            }
+            // Parent namespace must be unaffected: /tmp/note still visible, /my/ns is ENOENT!
+            const int32_t p_orig = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
+            const int32_t p_alias = usr::p9_open(ring, "/my/ns", abi::kOpenRead);
+            if (p_orig >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(p_orig), 0, 0, 0, 125));
+            ns_ok = (rc == 0 && p_orig >= 0 && p_alias == abi::kErrNoEnt);
+        }
+
+        usr::queue_exit(ring, (shm4_ok && ns_ok) ? 0u : 1u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));
