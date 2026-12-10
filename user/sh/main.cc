@@ -384,6 +384,45 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                 : "[sh] uid_perm FAIL\n");
 }
 
+[[gnu::noinline]] void run_syslogtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    char kbuf[256]{};
+    const int32_t kfd = usr::open(ring, "/dev/klog", abi::kOpenRead);
+    if (kfd >= 0) {
+        const int32_t n = usr::read(ring, kfd, kbuf, sizeof(kbuf) - 1);
+        if (n > 0) kbuf[n] = '\0';
+        usr::close(ring, kfd);
+    }
+    static constexpr char kMod[] = "syslogd";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 190));
+    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+
+    char sbuf[256]{};
+    const int32_t sfd = usr::open(ring, "/fs/var/syslog", abi::kOpenRead);
+    if (sfd >= 0) {
+        char* shm = shm_buf + 2560;
+        shm[0] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd), 0, 240, 0, 191);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n > 0) {
+            if (n > 240) n = 240;
+            for (int32_t i = 0; i < n; ++i) sbuf[i] = shm[i];
+            sbuf[n] = '\0';
+        }
+        usr::close(ring, sfd);
+    }
+    const bool ok = (rc == 0 && str_contains(kbuf, "[kern] krnl booting on") &&
+                     str_contains(sbuf, "[syslogd] t=") && str_contains(sbuf, "[kern] krnl booting on"));
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             ok ? "[sh] klog_syslog OK (klog=OK syslog=/fs/var/syslog exit=0)\n"
+                : "[sh] klog_syslog FAIL\n");
+}
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
@@ -1115,6 +1154,10 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         const uint32_t u = parse_u32(cmd + 3);
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, u, 0, 0, u, 189));
         sh_print(ring, cons_fd, shm_id, shm_buf, r == abi::kErrOk ? "[sh] su OK\n" : "[sh] su EPERM\n");
+    } else if (cmd_eq(cmd, "dmesg")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/klog");
+    } else if (cmd_eq(cmd, "syslogtest")) {
+        run_syslogtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "uidtest")) {
         run_uidtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "kpfs5test")) {
@@ -2094,6 +2137,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "stattest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "kpfs5test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "uidtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "syslogtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

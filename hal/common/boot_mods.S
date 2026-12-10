@@ -108,3 +108,10 @@ g_mod_rshd_end:
 g_mod_tail_start:
     .incbin "tail.elf"
 g_mod_tail_end:
+
+.balign 8
+.global g_mod_syslogd_start
+.global g_mod_syslogd_end
+g_mod_syslogd_start:
+    .incbin "syslogd.elf"
+g_mod_syslogd_end:

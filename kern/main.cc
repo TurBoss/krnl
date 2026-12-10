@@ -131,9 +131,25 @@ struct RemoteExitRecord {
 };
 RemoteExitRecord g_c1_remote_rec{};
 
+constexpr size_t kKlogCap = 2048;
+char g_klog[kKlogCap];
+size_t g_klog_head = 0;
+size_t g_klog_len = 0;
+
+void klog_putc(char c) {
+    if (g_klog_len < kKlogCap) {
+        g_klog[(g_klog_head + g_klog_len) % kKlogCap] = c;
+        ++g_klog_len;
+    } else {
+        g_klog[g_klog_head] = c;
+        g_klog_head = (g_klog_head + 1) % kKlogCap;
+    }
+}
+
 void kwrite(const char* s) {
     size_t len = 0;
     while (s[len] != '\0') {
+        klog_putc(s[len]);
         ++len;
     }
     g_hal->console_write(s, len);
@@ -143,6 +159,7 @@ void kwrite_uint(uint64_t value) {
     char buf[21];
     size_t i = 0;
     if (value == 0) {
+        klog_putc('0');
         g_hal->console_putc('0');
         return;
     }
@@ -152,7 +169,9 @@ void kwrite_uint(uint64_t value) {
         buf[i++] = static_cast<char>('0' + rem);
     }
     while (i > 0) {
-        g_hal->console_putc(buf[--i]);
+        const char ch = buf[--i];
+        klog_putc(ch);
+        g_hal->console_putc(ch);
     }
 }
 
@@ -212,6 +231,7 @@ enum class FdKind : uint8_t {
     kProcFds     = 16,// Virtual /proc/<pid>/fds (open file descriptor table)
     kProcTop     = 17,// Virtual /proc/top (per-task CPU ticks, switches, pages, fds)
     kProcEnv     = 18,// Virtual /proc/env (per-task inherited environment KEY=VAL)
+    kDevKlog     = 19,// Virtual /dev/klog (kernel ring buffer log)
 };
 
 struct FdEntry {
@@ -928,6 +948,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/dev/time")) {
         return alloc_fd(t, FdKind::kDevTime, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/klog")) {
+        return alloc_fd(t, FdKind::kDevKlog, 0, sqe.op_flags);
+    }
     // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
     size_t dir_len = resolved_len;
     if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
@@ -1514,6 +1537,30 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(copy_len);
     }
+    if (fd.kind == FdKind::kDevKlog) {
+        const size_t off = static_cast<size_t>(sqe.aux[1]);
+        const size_t avail = (off < g_klog_len) ? (g_klog_len - off) : 0;
+        size_t copy_len = (avail < sqe.len) ? avail : sqe.len;
+        char tmp[512];
+        if (copy_len > sizeof(tmp)) copy_len = sizeof(tmp);
+        for (size_t i = 0; i < copy_len; ++i) {
+            tmp[i] = g_klog[(g_klog_head + off + i) % kKlogCap];
+        }
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, tmp, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), tmp, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
     if (fd.kind == FdKind::kDevTime) {
         char buf[96];
         size_t pos = 0;
@@ -1643,7 +1690,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             if (pos > 0) putc(' ');
-            puts("ticks time bus");
+            puts("ticks time bus klog");
             if (abi::atomic_load_acq(&g_core1_online) != 0) puts(" remote");
         } else if (fd.server_fid == 3) { // /net
             list_svc_prefix("/net", 4);
