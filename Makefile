@@ -57,7 +57,7 @@ CXXFLAGS := \
 
 ASFLAGS := $(COMMON_FLAGS)
 
-.PHONY: all run clean
+.PHONY: all run test clean
 
 ifeq ($(ARCH),x86_64)
 
@@ -71,6 +71,7 @@ EFI_OBJS := \
 	$(BUILD_DIR)/hal/user_blob.o \
 	$(BUILD_DIR)/hal/hal.o \
 	$(BUILD_DIR)/ukernel/mem.o \
+	$(BUILD_DIR)/ukernel/pmm.o \
 	$(BUILD_DIR)/ukernel/main.o
 
 all: $(TARGET)
@@ -102,7 +103,11 @@ $(BUILD_DIR)/ukernel/mem.o: ukernel/mem.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ukernel/main.o: ukernel/main.cpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
+$(BUILD_DIR)/ukernel/pmm.o: ukernel/pmm.cpp ukernel/pmm.hpp include/hal/hal.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/ukernel/main.o: ukernel/main.cpp ukernel/pmm.hpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -127,6 +132,7 @@ OBJS := \
 	$(BUILD_DIR)/hal/trap.o \
 	$(BUILD_DIR)/hal/hal.o \
 	$(BUILD_DIR)/ukernel/mem.o \
+	$(BUILD_DIR)/ukernel/pmm.o \
 	$(BUILD_DIR)/ukernel/main.o \
 	$(BUILD_DIR)/user/hello.o
 
@@ -151,7 +157,11 @@ $(BUILD_DIR)/ukernel/mem.o: ukernel/mem.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ukernel/main.o: ukernel/main.cpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
+$(BUILD_DIR)/ukernel/pmm.o: ukernel/pmm.cpp ukernel/pmm.hpp include/hal/hal.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/ukernel/main.o: ukernel/main.cpp ukernel/pmm.hpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -163,6 +173,9 @@ run: $(TARGET)
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
 
 endif
+
+test:
+	@bash scripts/test.sh
 
 clean:
 	rm -rf build

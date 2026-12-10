@@ -92,6 +92,20 @@ constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 // Isolated user virtual address space (PML4[1] = 512 GiB).
 constexpr uint64_t kUserVirtBase = 0x0000008000000000ULL;
 constexpr size_t kUserMemSize = 128 * 1024; // 128 KiB (32 x 4 KiB pages)
+constexpr uint64_t kDynUserBase = kUserVirtBase + kUserMemSize;
+constexpr size_t kDynUserSize = (512 - 32) * 4096; // Remaining 480 x 4 KiB pages in g_pt_user
+
+hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
+uint32_t g_mem_region_count = 0;
+
+struct EfiMemoryDescriptor {
+    uint32_t type;
+    uint32_t pad;
+    uint64_t physical_start;
+    uint64_t virtual_start;
+    uint64_t number_of_pages;
+    uint64_t attribute;
+};
 
 inline void outb(uint16_t port, uint8_t val) {
     asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -310,8 +324,25 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
 }
 
+bool mmu_map_user_page(hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) {
+        return false;
+    }
+    if (va < kDynUserBase || va >= kDynUserBase + kDynUserSize) {
+        return false;
+    }
+    uint64_t pte = pa | (1ULL << 0) | (1ULL << 2); // Present | User
+    if (flags & hal::kMapWrite) {
+        pte |= (1ULL << 1); // RW
+    }
+    const size_t idx = (va - kUserVirtBase) >> 12;
+    g_pt_user[idx] = pte;
+    asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    return true;
+}
+
 bool user_range_valid(hal::VirtAddr addr, size_t len) {
-    const uint64_t end = kUserVirtBase + kUserMemSize;
+    const uint64_t end = kDynUserBase + kDynUserSize;
     if (addr < kUserVirtBase || addr > end) {
         return false;
     }
@@ -376,6 +407,21 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
                                               &map_key, &desc_size, &desc_version);
         if (status == 0) {
             if (bs->exit_boot_services(image_handle, map_key) == 0) {
+                // Parse EfiConventionalMemory (type 7) above 1 MiB into g_mem_regions.
+                g_mem_region_count = 0;
+                for (uint64_t off = 0;
+                     desc_size > 0 && off + desc_size <= map_size && g_mem_region_count < hal::kMaxMemRegions;
+                     off += desc_size) {
+                    const auto* d = reinterpret_cast<const EfiMemoryDescriptor*>(g_efi_mmap_buf + off);
+                    if (d->type == 7 && d->number_of_pages > 0 && d->physical_start >= 0x100000ULL) {
+                        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
+                            .base = d->physical_start,
+                            .size = d->number_of_pages * 4096ULL,
+                            .kind = hal::kMemUsable,
+                            .reserved = 0,
+                        };
+                    }
+                }
                 return;
             }
         }
@@ -434,6 +480,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .register_callbacks = register_callbacks,
+        .mmu_map_user_page = mmu_map_user_page,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .enter_user_mode = enter_user_mode,
@@ -445,13 +492,18 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
         .boot_cpu_id = 0,
-        .reserved = 0,
+        .page_size = 4096,
         .platform_blob = reinterpret_cast<hal::PhysAddr>(system_table),
         .timer_freq_hz = kPitBaseHz,
         .init_user_entry = kUserVirtBase,
         .init_user_stack = kUserVirtBase + kUserMemSize - 16,
         .init_user_base = kUserVirtBase,
         .init_user_size = kUserMemSize,
+        .dynamic_user_base = kDynUserBase,
+        .dynamic_user_size = kDynUserSize,
+        .mem_regions = g_mem_regions,
+        .mem_region_count = g_mem_region_count,
+        .reserved = 0,
         .arch_name = "x86_64",
         .platform_name = "efi",
     };

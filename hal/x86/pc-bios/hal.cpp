@@ -149,8 +149,88 @@ void init_gdt_and_tss() {
     asm volatile("ltr %%ax" : : "a"(static_cast<uint16_t>(0x28)));
 }
 
-// 32-bit x86 4 MiB PSE paging: Page 0 = Ring 0 only, Page 1 = Ring 3 accessible.
+// 32-bit x86 4 MiB PSE paging: Page 0 = Ring 0 only, Page 1 = Ring 3 static, Page 2 = 4 KiB dynamic user pages.
 alignas(4096) uint32_t g_pd[1024];
+alignas(4096) uint32_t g_pt_dyn[1024];
+
+constexpr uintptr_t kDynUserBase = 0x00800000;
+constexpr size_t kDynUserSize = 4 * 1024 * 1024;
+
+hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
+uint32_t g_mem_region_count = 0;
+
+struct [[gnu::packed]] MultibootInfo {
+    uint32_t flags;
+    uint32_t mem_lower;
+    uint32_t mem_upper;
+    uint32_t boot_device;
+    uint32_t cmdline;
+    uint32_t mods_count;
+    uint32_t mods_addr;
+    uint32_t syms[4];
+    uint32_t mmap_length;
+    uint32_t mmap_addr;
+};
+
+struct [[gnu::packed]] MultibootMmapEntry {
+    uint32_t size;
+    uint64_t addr;
+    uint64_t len;
+    uint32_t type;
+};
+
+void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
+    g_mem_region_count = 0;
+    const uint64_t reserved_end = 0x00800000ULL; // Reserve first 8 MiB (BIOS + kernel + static user)
+
+    if (magic == 0x2BADB002U && mb_addr != 0) {
+        const auto* mb = reinterpret_cast<const MultibootInfo*>(mb_addr);
+        if ((mb->flags & (1u << 6)) != 0 && mb->mmap_addr != 0 && mb->mmap_length > 0) {
+            uint32_t off = 0;
+            while (off < mb->mmap_length && g_mem_region_count < hal::kMaxMemRegions) {
+                const auto* e = reinterpret_cast<const MultibootMmapEntry*>(mb->mmap_addr + off);
+                if (e->type == 1 && e->len > 0) {
+                    uint64_t end = e->addr + e->len;
+                    if (end > reserved_end) {
+                        uint64_t base = e->addr < reserved_end ? reserved_end : e->addr;
+                        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
+                            .base = base,
+                            .size = end - base,
+                            .kind = hal::kMemUsable,
+                            .reserved = 0,
+                        };
+                    }
+                }
+                off += e->size + sizeof(e->size);
+            }
+        }
+    }
+
+    if (g_mem_region_count == 0) {
+        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
+            .base = reserved_end,
+            .size = 64 * 1024 * 1024,
+            .kind = hal::kMemUsable,
+            .reserved = 0,
+        };
+    }
+}
+
+bool mmu_map_user_page(hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0 || pa >= 0x100000000ULL) {
+        return false;
+    }
+    if (va < kDynUserBase || va >= kDynUserBase + kDynUserSize) {
+        return false;
+    }
+    uint32_t pte = static_cast<uint32_t>(pa) | (1u << 0) | (1u << 2); // Present | User
+    if (flags & hal::kMapWrite) {
+        pte |= (1u << 1); // RW
+    }
+    g_pt_dyn[(va - kDynUserBase) >> 12] = pte;
+    asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    return true;
+}
 
 void init_paging_pse() {
     constexpr uint32_t kPdePresent = 1u << 0;
@@ -162,6 +242,8 @@ void init_paging_pse() {
     g_pd[0] = 0x00000000u | kPdePresent | kPdeRw | kPdePs4M;
     // [0x00400000, 0x00800000): Isolated user process (Ring 3)
     g_pd[1] = 0x00400000u | kPdePresent | kPdeRw | kPdeUser | kPdePs4M;
+    // [0x00800000, 0x00C00000): Dynamic 4 KiB user pages (Ring 3)
+    g_pd[2] = reinterpret_cast<uint32_t>(&g_pt_dyn[0]) | kPdePresent | kPdeRw | kPdeUser;
 
     const uint32_t pd_phys = reinterpret_cast<uint32_t>(&g_pd[0]);
     asm volatile(
@@ -254,13 +336,14 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
 bool user_range_valid(hal::VirtAddr addr, size_t len) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(_user_start);
     const uintptr_t end = reinterpret_cast<uintptr_t>(_user_region_end);
-    if (addr < base || addr > end) {
-        return false;
+    if (addr >= base && addr <= end && len <= end - addr) {
+        return true;
     }
-    if (len > end - addr) {
-        return false;
+    const uintptr_t d_end = kDynUserBase + kDynUserSize;
+    if (addr >= kDynUserBase && addr <= d_end && len <= d_end - addr) {
+        return true;
     }
-    return true;
+    return false;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
@@ -348,8 +431,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     halt();
 }
 
-extern "C" [[noreturn]] void hal_main(uint32_t /*multiboot_magic*/, uint32_t multiboot_info) {
+extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
     serial_init();
+    discover_multiboot_memory(multiboot_magic, multiboot_info);
     zero_user_bss();
     init_gdt_and_tss();
     init_paging_pse();
@@ -361,6 +445,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*multiboot_magic*/, uint32_t mul
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .register_callbacks = register_callbacks,
+        .mmu_map_user_page = mmu_map_user_page,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .enter_user_mode = enter_user_mode,
@@ -372,13 +457,18 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*multiboot_magic*/, uint32_t mul
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
         .boot_cpu_id = 0,
-        .reserved = 0,
+        .page_size = 4096,
         .platform_blob = static_cast<hal::PhysAddr>(multiboot_info),
         .timer_freq_hz = kPitBaseHz,
         .init_user_entry = reinterpret_cast<hal::VirtAddr>(&user_main),
         .init_user_stack = reinterpret_cast<hal::VirtAddr>(_user_stack_top),
         .init_user_base = reinterpret_cast<hal::VirtAddr>(_user_start),
         .init_user_size = static_cast<size_t>(_user_region_end - _user_start),
+        .dynamic_user_base = kDynUserBase,
+        .dynamic_user_size = kDynUserSize,
+        .mem_regions = g_mem_regions,
+        .mem_region_count = g_mem_region_count,
+        .reserved = 0,
         .arch_name = "i386",
         .platform_name = "pc-bios",
     };

@@ -1,0 +1,100 @@
+#include "pmm.hpp"
+
+namespace ukernel {
+
+bool Pmm::is_free(size_t idx) const {
+    return (bitmap_[idx / 32] & (1u << (idx % 32))) != 0;
+}
+
+void Pmm::set_free(size_t idx) {
+    bitmap_[idx / 32] |= (1u << (idx % 32));
+}
+
+void Pmm::set_used(size_t idx) {
+    bitmap_[idx / 32] &= ~(1u << (idx % 32));
+}
+
+void Pmm::init(const hal::MemRegion* regions, uint32_t count) {
+    base_addr_ = 0;
+    managed_pages_ = 0;
+    free_pages_ = 0;
+    total_usable_bytes_ = 0;
+    for (size_t i = 0; i < kMaxPages / 32; ++i) {
+        bitmap_[i] = 0;
+    }
+
+    // Pick the lowest usable region base as the bitmap origin.
+    bool found = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (regions[i].kind != hal::kMemUsable || regions[i].size < kPageSize) {
+            continue;
+        }
+        total_usable_bytes_ += regions[i].size;
+        hal::PhysAddr aligned_base = (regions[i].base + kPageSize - 1) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
+        if (!found || aligned_base < base_addr_) {
+            base_addr_ = aligned_base;
+            found = true;
+        }
+    }
+    if (!found) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (regions[i].kind != hal::kMemUsable || regions[i].size < kPageSize) {
+            continue;
+        }
+        hal::PhysAddr start = (regions[i].base + kPageSize - 1) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
+        hal::PhysAddr end = (regions[i].base + regions[i].size) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
+        if (end <= start || start < base_addr_) {
+            continue;
+        }
+        for (hal::PhysAddr p = start; p < end; p += kPageSize) {
+            uint64_t idx64 = (p - base_addr_) >> 12;
+            if (idx64 >= kMaxPages) {
+                break;
+            }
+            size_t idx = static_cast<size_t>(idx64);
+            if (!is_free(idx)) {
+                set_free(idx);
+                ++free_pages_;
+                if (idx + 1 > managed_pages_) {
+                    managed_pages_ = idx + 1;
+                }
+            }
+        }
+    }
+}
+
+hal::PhysAddr Pmm::alloc_page() {
+    for (size_t w = 0; w < (managed_pages_ + 31) / 32; ++w) {
+        if (bitmap_[w] != 0) {
+            for (size_t b = 0; b < 32; ++b) {
+                size_t idx = w * 32 + b;
+                if (idx < managed_pages_ && is_free(idx)) {
+                    set_used(idx);
+                    --free_pages_;
+                    return base_addr_ + static_cast<hal::PhysAddr>(idx) * kPageSize;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+void Pmm::free_page(hal::PhysAddr pa) {
+    if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) {
+        return;
+    }
+    uint64_t idx64 = (pa - base_addr_) >> 12;
+    if (idx64 >= managed_pages_) {
+        return;
+    }
+    size_t idx = static_cast<size_t>(idx64);
+    if (!is_free(idx)) {
+        set_free(idx);
+        ++free_pages_;
+    }
+}
+
+} // namespace ukernel

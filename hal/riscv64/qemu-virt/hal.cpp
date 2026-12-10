@@ -45,6 +45,114 @@ constexpr uint64_t kScauseUmodeEcall = 8ULL;
 
 alignas(4096) uint64_t g_pt_l2[512];
 alignas(4096) uint64_t g_pt_l1[512];
+alignas(4096) uint64_t g_pt_l0_dyn[512]; // 2 MiB window at 0x80600000 for dynamic 4 KiB user mappings
+
+constexpr uintptr_t kDynUserBase = 0x80600000;
+constexpr size_t kDynUserSize = 2 * 1024 * 1024;
+
+hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
+uint32_t g_mem_region_count = 0;
+
+uint32_t bswap32(uint32_t v) {
+    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
+           ((v & 0x00FF0000u) >> 8) | ((v & 0xFF000000u) >> 24);
+}
+
+uint64_t read_be64(const uint8_t* p) {
+    uint64_t hi = bswap32(*reinterpret_cast<const uint32_t*>(p));
+    uint64_t lo = bswap32(*reinterpret_cast<const uint32_t*>(p + 4));
+    return (hi << 32) | lo;
+}
+
+bool cstr_starts_with(const char* s, const char* prefix) {
+    while (*prefix) {
+        if (*s++ != *prefix++) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cstr_eq(const char* a, const char* b) {
+    while (*a && *b) {
+        if (*a++ != *b++) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+// Minimal FDT/DTB parser to discover /memory@* reg property (base, size).
+void discover_dtb_memory(uintptr_t dtb_addr) {
+    g_mem_region_count = 0;
+    const uintptr_t reserved_end = 0x80600000; // SBI + kernel + static user
+
+    if (dtb_addr != 0) {
+        const auto* hdr = reinterpret_cast<const uint32_t*>(dtb_addr);
+        if (bswap32(hdr[0]) == 0xd00dfeedU) {
+            const uint32_t off_struct = bswap32(hdr[2]);
+            const uint32_t off_strings = bswap32(hdr[3]);
+            const auto* p = reinterpret_cast<const uint32_t*>(dtb_addr + off_struct);
+            const char* strings = reinterpret_cast<const char*>(dtb_addr + off_strings);
+
+            bool in_memory_node = false;
+            int depth = 0;
+            for (;;) {
+                const uint32_t token = bswap32(*p++);
+                if (token == 1) { // FDT_BEGIN_NODE
+                    const char* name = reinterpret_cast<const char*>(p);
+                    if (depth == 1 && cstr_starts_with(name, "memory")) {
+                        in_memory_node = true;
+                    }
+                    ++depth;
+                    size_t len = 0;
+                    while (name[len] != '\0') {
+                        ++len;
+                    }
+                    p += (len + 4) / 4;
+                } else if (token == 2) { // FDT_END_NODE
+                    --depth;
+                    if (depth <= 1) {
+                        in_memory_node = false;
+                    }
+                } else if (token == 3) { // FDT_PROP
+                    const uint32_t len = bswap32(*p++);
+                    const uint32_t nameoff = bswap32(*p++);
+                    const char* prop_name = strings + nameoff;
+                    if (in_memory_node && cstr_eq(prop_name, "reg") && len >= 16) {
+                        uint64_t base = read_be64(reinterpret_cast<const uint8_t*>(p));
+                        uint64_t size = read_be64(reinterpret_cast<const uint8_t*>(p) + 8);
+                        uint64_t end = base + size;
+                        if (end > reserved_end && g_mem_region_count < hal::kMaxMemRegions) {
+                            uint64_t usable_base = base < reserved_end ? reserved_end : base;
+                            g_mem_regions[g_mem_region_count++] = hal::MemRegion{
+                                .base = usable_base,
+                                .size = end - usable_base,
+                                .kind = hal::kMemUsable,
+                                .reserved = 0,
+                            };
+                        }
+                    }
+                    p += (len + 3) / 4;
+                } else if (token == 4) { // FDT_NOP
+                    continue;
+                } else { // FDT_END (9) or unknown
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fallback if DTB was absent or unparseable.
+    if (g_mem_region_count == 0) {
+        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
+            .base = reserved_end,
+            .size = 64 * 1024 * 1024,
+            .kind = hal::kMemUsable,
+            .reserved = 0,
+        };
+    }
+}
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 
@@ -137,13 +245,14 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
 bool user_range_valid(hal::VirtAddr addr, size_t len) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(_user_start);
     const uintptr_t end = reinterpret_cast<uintptr_t>(_user_region_end);
-    if (addr < base || addr > end) {
-        return false;
+    if (addr >= base && addr <= end && len <= end - addr) {
+        return true;
     }
-    if (len > end - addr) {
-        return false;
+    const uintptr_t d_end = kDynUserBase + kDynUserSize;
+    if (addr >= kDynUserBase && addr <= d_end && len <= d_end - addr) {
+        return true;
     }
-    return true;
+    return false;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
@@ -204,6 +313,24 @@ uint64_t make_pte(uintptr_t phys, uint64_t flags) {
     return ((static_cast<uint64_t>(phys) >> 12) << 10) | flags;
 }
 
+bool mmu_map_user_page(hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) {
+        return false;
+    }
+    if (va < kDynUserBase || va >= kDynUserBase + kDynUserSize) {
+        return false;
+    }
+    uint64_t pte_flags = kPteV | kPteU | kPteA | kPteD;
+    if (flags & hal::kMapRead)  pte_flags |= kPteR;
+    if (flags & hal::kMapWrite) pte_flags |= kPteW;
+    if (flags & hal::kMapExec)  pte_flags |= kPteX;
+
+    const size_t idx = (va - kDynUserBase) >> 12;
+    g_pt_l0_dyn[idx] = make_pte(static_cast<uintptr_t>(pa), pte_flags);
+    asm volatile("sfence.vma %0, zero" : : "r"(va) : "memory");
+    return true;
+}
+
 void init_sv39_mmu() {
     // L2[0]: 1 GiB identity map for MMIO [0x00000000, 0x40000000), supervisor-only (U=0).
     g_pt_l2[0] = make_pte(0x00000000, kPteV | kPteR | kPteW | kPteA | kPteD);
@@ -216,6 +343,9 @@ void init_sv39_mmu() {
 
     // L1[2]: 2 MiB identity map for isolated user process [0x80400000, 0x80600000), user-accessible (U=1).
     g_pt_l1[2] = make_pte(0x80400000, kPteV | kPteR | kPteW | kPteX | kPteU | kPteA | kPteD);
+
+    // L1[3]: points to L0 page table for dynamic 4 KiB user pages [0x80600000, 0x80800000).
+    g_pt_l1[3] = make_pte(reinterpret_cast<uintptr_t>(g_pt_l0_dyn), kPteV);
 
     const uint64_t satp = kSatpModeSv39 | (reinterpret_cast<uintptr_t>(g_pt_l2) >> 12);
     asm volatile("sfence.vma" ::: "memory");
@@ -257,7 +387,8 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 }
 
 extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
-    // Zero user BSS while still in bare physical mode, then enable Sv39 isolation.
+    // Parse DTB and zero user BSS while still in bare physical mode, then enable Sv39 isolation.
+    discover_dtb_memory(dtb_addr);
     zero_user_bss();
     init_sv39_mmu();
 
@@ -271,6 +402,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .register_callbacks = register_callbacks,
+        .mmu_map_user_page = mmu_map_user_page,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .enter_user_mode = enter_user_mode,
@@ -282,13 +414,18 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
         .boot_cpu_id = static_cast<hal::CpuId>(hart_id),
-        .reserved = 0,
+        .page_size = 4096,
         .platform_blob = static_cast<hal::PhysAddr>(dtb_addr),
         .timer_freq_hz = kQemuVirtTimerHz,
         .init_user_entry = reinterpret_cast<hal::VirtAddr>(&user_main),
         .init_user_stack = reinterpret_cast<hal::VirtAddr>(_user_stack_top),
         .init_user_base = reinterpret_cast<hal::VirtAddr>(_user_start),
         .init_user_size = static_cast<size_t>(_user_region_end - _user_start),
+        .dynamic_user_base = kDynUserBase,
+        .dynamic_user_size = kDynUserSize,
+        .mem_regions = g_mem_regions,
+        .mem_region_count = g_mem_region_count,
+        .reserved = 0,
         .arch_name = "riscv64",
         .platform_name = "qemu-virt",
     };

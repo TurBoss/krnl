@@ -1,10 +1,12 @@
 #include "abi/ring.hpp"
 #include "abi/syscall.hpp"
 #include "hal/hal.hpp"
+#include "pmm.hpp"
 
 namespace {
 
 const hal::HalOps* g_hal = nullptr;
+ukernel::Pmm g_pmm;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
 
@@ -269,6 +271,25 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     kwrite(" user_entry=");
     kwrite_hex(boot.init_user_entry);
     kwrite("\n");
+
+    g_pmm.init(boot.mem_regions, boot.mem_region_count);
+    kwrite("[ukernel] pmm: regions=");
+    kwrite_uint(boot.mem_region_count);
+    kwrite(" usable_kib=");
+    kwrite_uint(g_pmm.total_usable_bytes() >> 10);
+    kwrite(" free_pages=");
+    kwrite_uint(g_pmm.free_pages());
+    kwrite("\n");
+
+    const hal::PhysAddr dyn_pa = g_pmm.alloc_page();
+    if (dyn_pa != 0 && ops.mmu_map_user_page(boot.dynamic_user_base, dyn_pa,
+                                             hal::kMapRead | hal::kMapWrite)) {
+        kwrite("[ukernel] mapped dyn user page va=");
+        kwrite_hex(boot.dynamic_user_base);
+        kwrite(" -> pa=");
+        kwrite_hex(dyn_pa);
+        kwrite("\n");
+    }
 
     ops.register_callbacks(&g_callbacks);
     ops.timer_set_next(ops.timer_now() + g_tick_interval);

@@ -1,0 +1,33 @@
+#pragma once
+
+#include "hal/hal.hpp"
+
+namespace ukernel {
+
+// Minimal, word-size-agnostic physical page frame allocator (bitmap-backed).
+// Manages up to 32768 pages (128 MiB at 4 KiB/page) in 4 KiB of static BSS.
+class Pmm {
+public:
+    static constexpr size_t kPageSize = 4096;
+    static constexpr size_t kMaxPages = 32768;
+
+    void init(const hal::MemRegion* regions, uint32_t count);
+    hal::PhysAddr alloc_page();
+    void free_page(hal::PhysAddr pa);
+
+    uint64_t total_usable_bytes() const { return total_usable_bytes_; }
+    size_t free_pages() const { return free_pages_; }
+
+private:
+    bool is_free(size_t idx) const;
+    void set_free(size_t idx);
+    void set_used(size_t idx);
+
+    hal::PhysAddr base_addr_ = 0;
+    size_t managed_pages_ = 0;
+    size_t free_pages_ = 0;
+    uint64_t total_usable_bytes_ = 0;
+    uint32_t bitmap_[kMaxPages / 32]{};
+};
+
+} // namespace ukernel
