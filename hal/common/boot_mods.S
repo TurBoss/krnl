@@ -66,3 +66,24 @@ g_mod_wc_end:
 g_mod_init_start:
     .incbin "init.elf"
 g_mod_init_end:
+
+.balign 16
+.global g_mod_grep_start
+.global g_mod_grep_end
+g_mod_grep_start:
+    .incbin "grep.elf"
+g_mod_grep_end:
+
+.balign 16
+.global g_mod_head_start
+.global g_mod_head_end
+g_mod_head_start:
+    .incbin "head.elf"
+g_mod_head_end:
+
+.balign 16
+.global g_mod_hexdump_start
+.global g_mod_hexdump_end
+g_mod_hexdump_start:
+    .incbin "hexdump.elf"
+g_mod_hexdump_end:

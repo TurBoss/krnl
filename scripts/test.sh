@@ -91,7 +91,11 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
-        '\[sh\] ps mounts args cwd meminfo top svc 0/ ' \
+        '\[sh\] PATH=/fs/bin:/boot USER=krnl' \
+        '\[sh\] pipeline_out=hello-grep-ok' \
+        '\[sh\] pipeline_out=first-line' \
+        '\[sh\] pipeline_out=6b 72 6e 6c' \
+        '\[sh\] ps mounts args env cwd meminfo top svc 0/ ' \
         '\[sh\] .*ticks time bus' \
         '\[sh\] \$ cd /fs' \
         '\[sh\] /fs$' \

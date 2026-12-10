@@ -226,17 +226,26 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             const int32_t pid1 = usr::ring_call(ring, s1);
 
             int32_t pid2 = -1;
-            if (cmd_eq(right, "upper")) {
+            char rcmd[32];
+            size_t rci = 0;
+            const char* rp = right;
+            while (*rp && *rp != ' ' && rci + 1 < sizeof(rcmd)) rcmd[rci++] = *rp++;
+            rcmd[rci] = '\0';
+            while (*rp == ' ') ++rp;
+            const char* rargs = rp;
+            const size_t rargs_len = usr::cstr_len(rargs);
+
+            if (cmd_eq(rcmd, "upper")) {
                 abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, 0,
                                             reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, 4, 81);
                 s2.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(p1[0]) << 16) | static_cast<uint64_t>(p2[1]);
                 pid2 = usr::ring_call(ring, s2);
             } else {
-                // PATH lookup: resolve external utility from /fs/bin/<right> on disk.
+                // PATH lookup: resolve external utility from /fs/bin/<rcmd> on disk, then /boot/<rcmd>.
                 char bin_path[64];
                 size_t bp = 0;
                 bp = usr::append_str(bin_path, bp, "/fs/bin/");
-                bp = usr::append_str(bin_path, bp, right);
+                bp = usr::append_str(bin_path, bp, rcmd);
                 bin_path[bp] = '\0';
                 abi::StatInfo st{};
                 int32_t sr = abi::kErrAgain;
@@ -261,18 +270,31 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                 rd.aux[0] = shm_id;
                                 rd.offset = 2560;
                                 rd.aux[1] = off;
-                                usr::ring_call(ring, rd);
+                                while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
                                 for (size_t i = 0; i < chunk; ++i) elf_buf[off + i] = static_cast<uint8_t>(shm_buf[2560 + i]);
                                 off += chunk;
                             }
                             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(efd), 0, 0, 0, 87));
                             abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(elf_buf),
                                                         st.size, abi::kSpawnElfBuf, 81);
+                            if (rargs_len > 0) {
+                                s2.aux[0] = reinterpret_cast<uintptr_t>(rargs);
+                                s2.aux[1] = rargs_len;
+                            }
                             s2.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(p1[0]) << 16) | static_cast<uint64_t>(p2[1]);
                             pid2 = usr::ring_call(ring, s2);
                         }
                         usr::free(elf_buf);
                     }
+                } else {
+                    abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(rcmd),
+                                                static_cast<uint32_t>(rci), 0, 81);
+                    if (rargs_len > 0) {
+                        s2.aux[0] = reinterpret_cast<uintptr_t>(rargs);
+                        s2.aux[1] = rargs_len;
+                    }
+                    s2.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(p1[0]) << 16) | static_cast<uint64_t>(p2[1]);
+                    pid2 = usr::ring_call(ring, s2);
                 }
             }
 
@@ -756,6 +778,28 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         sh_print(ring, cons_fd, shm_id, shm_buf,
                  ok ? "[sh] cap_audit OK (init=0x7f cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70)\n"
                     : "[sh] cap_audit FAIL\n");
+    } else if (cmd_eq(cmd, "env")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/env");
+    } else if (starts_with(cmd, "export ") && cmd[7] != '\0') {
+        const char* kv = cmd + 7;
+        char ebuf[192]{};
+        size_t elen = 0;
+        const int32_t rfd = usr::p9_open(ring, "/proc/env", abi::kOpenRead);
+        if (rfd >= 0) {
+            const int32_t n = usr::p9_read(ring, rfd, ebuf, sizeof(ebuf) - 1);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 92));
+            if (n > 0) elen = static_cast<size_t>(n);
+        }
+        if (elen > 0 && elen + 1 < sizeof(ebuf)) ebuf[elen++] = ' ';
+        for (size_t i = 0; kv[i] != '\0' && elen + 1 < sizeof(ebuf); ++i) ebuf[elen++] = kv[i];
+        ebuf[elen] = '\0';
+        const int32_t wfd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
+        if (wfd >= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
+                                               reinterpret_cast<uintptr_t>(ebuf),
+                                               static_cast<uint32_t>(elen), 0, 92));
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 92));
+        }
     } else if (cmd_eq(cmd, "svc")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/svc");
     } else if (cmd_eq(cmd, "svctest")) {
@@ -1307,6 +1351,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     }
 
+    const int32_t env_init_fd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
+    if (env_init_fd >= 0) {
+        static constexpr char kDefEnv[] = "PATH=/fs/bin:/boot";
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(env_init_fd),
+                                           reinterpret_cast<uintptr_t>(kDefEnv),
+                                           sizeof(kDefEnv) - 1, 0, 14));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(env_init_fd), 0, 0, 0, 14));
+    }
+
 #ifdef KRNL_INTERACTIVE
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
              "\n[sh] krnl Plan 9 interactive shell (type 'help', or 'exit' to shutdown)\n");
@@ -1425,6 +1478,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ttytest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "export USER=krnl");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "env");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello-grep-ok | grep grep");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo first-line | head 1");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo krnl | hexdump");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /proc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs");

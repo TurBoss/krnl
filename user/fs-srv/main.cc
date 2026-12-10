@@ -89,7 +89,9 @@ bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_
     rd.aux[0] = shm_id;
     rd.offset = 0;
     rd.aux[1] = sector;
-    return usr::ring_call(ring, rd) >= 0;
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+    return r >= 0;
 }
 
 bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector, uint32_t shm_off = 0) {
@@ -107,7 +109,7 @@ bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32
     sync.flags = abi::kSqeFlagShm;
     sync.aux[0] = shm_id;
     sync.offset = 0;
-    usr::ring_call(ring, sync);
+    while (usr::ring_call(ring, sync) == abi::kErrAgain) {}
     return true;
 }
 

@@ -211,6 +211,7 @@ enum class FdKind : uint8_t {
     kProcMeminfo = 15,// Virtual /proc/meminfo (PMM, SHM, Core 1 cache, active task counts)
     kProcFds     = 16,// Virtual /proc/<pid>/fds (open file descriptor table)
     kProcTop     = 17,// Virtual /proc/top (per-task CPU ticks, switches, pages, fds)
+    kProcEnv     = 18,// Virtual /proc/env (per-task inherited environment KEY=VAL)
 };
 
 struct FdEntry {
@@ -275,8 +276,10 @@ struct Task {
     hal::VirtAddr owned_vas[kMaxTaskPages];
     size_t owned_page_count;
     char name[16];
-    char args[64];
+    char args[128];
     size_t args_len;
+    char env[192];
+    size_t env_len;
     char cwd[64];
     size_t cwd_len;
     uint32_t id;
@@ -759,6 +762,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/args")) {
         return alloc_fd(t, FdKind::kProcArgs, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/env")) {
+        return alloc_fd(t, FdKind::kProcEnv, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/proc/cwd")) {
         return alloc_fd(t, FdKind::kProcCwd, 0, sqe.op_flags);
     }
@@ -974,6 +980,16 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     const FdEntry& fd = t->fds[sqe.handle];
     if ((fd.flags & abi::kOpenWrite) == 0) {
         return abi::kErrPerm;
+    }
+    if (fd.kind == FdKind::kProcEnv) {
+        size_t n = sqe.len;
+        if (n >= sizeof(t->env)) n = sizeof(t->env) - 1;
+        if (n > 0 && !g_hal->copy_from_user(t->env, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+            return abi::kErrPerm;
+        }
+        t->env[n] = '\0';
+        t->env_len = n;
+        return static_cast<int32_t>(n);
     }
     if (fd.kind == FdKind::kPipeWrite) {
         if (fd.service_idx >= kMaxPipes || !g_pipes[fd.service_idx].active) {
@@ -1257,6 +1273,24 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(copy_len);
     }
+    if (fd.kind == FdKind::kProcEnv) {
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const size_t copy_len = (t->env_len < sqe.len) ? t->env_len : sqe.len;
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, t->env, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        const size_t copy_len = (t->env_len < sqe.len) ? t->env_len : sqe.len;
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), t->env, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
     if (fd.kind == FdKind::kBootElf) {
         if (fd.server_fid >= g_boot->module_count) return abi::kErrNoEnt;
         const hal::BootModule* mod = &g_boot->modules[fd.server_fid];
@@ -1448,7 +1482,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            puts("ps mounts args cwd meminfo top");
+            puts("ps mounts args env cwd meminfo top");
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -2053,6 +2087,13 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.owned_page_count = 0;
     t.args[0] = '\0';
     t.args_len = 0;
+    if (parent && parent->env_len > 0) {
+        for (size_t i = 0; i <= parent->env_len; ++i) t.env[i] = parent->env[i];
+        t.env_len = parent->env_len;
+    } else {
+        t.env[0] = '\0';
+        t.env_len = 0;
+    }
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;
@@ -2160,7 +2201,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         }
         name[sqe.len] = '\0';
     }
-    char args_buf[64];
+    char args_buf[128];
     size_t args_len = 0;
     if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
         args_len = static_cast<size_t>(sqe.aux[1]);
@@ -3056,6 +3097,13 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.name[ni] = '\0';
     t.args[0] = '\0';
     t.args_len = 0;
+    if (parent && parent->env_len > 0) {
+        for (size_t i = 0; i <= parent->env_len; ++i) t.env[i] = parent->env[i];
+        t.env_len = parent->env_len;
+    } else {
+        t.env[0] = '\0';
+        t.env_len = 0;
+    }
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;

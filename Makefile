@@ -155,7 +155,10 @@ USER_ELFS := \
 	$(USER_DIR)/tmpfs-srv.elf \
 	$(USER_DIR)/hello.elf \
 	$(USER_DIR)/sh.elf \
-	$(USER_DIR)/wc.elf
+	$(USER_DIR)/wc.elf \
+	$(USER_DIR)/grep.elf \
+	$(USER_DIR)/head.elf \
+	$(USER_DIR)/hexdump.elf
 
 .PHONY: all run test clean
 
@@ -288,6 +291,21 @@ $(USER_DIR)/init.elf: user/init/main.cc user/common/ring_client.h include/abi/ri
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)
+
+$(USER_DIR)/grep.elf: user/grep/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/grep/main.cc -o $(USER_DIR)/grep.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/grep.o $(USER_LIB)
+
+$(USER_DIR)/head.elf: user/head/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/head/main.cc -o $(USER_DIR)/head.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/head.o $(USER_LIB)
+
+$(USER_DIR)/hexdump.elf: user/hexdump/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/hexdump/main.cc -o $(USER_DIR)/hexdump.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/hexdump.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)
