@@ -166,9 +166,10 @@ enum class FdKind : uint8_t {
     kTicks     = 2,
     kRemote    = 3, // Cross-core multi-kernel service on Core 1
     kProcPs    = 4, // Virtual /proc/ps task table
-    kPipeRead  = 5, // Anonymous IPC pipe read end
-    kPipeWrite = 6, // Anonymous IPC pipe write end
-    kProcArgs  = 7, // Virtual /proc/args (Plan 9 argv)
+    kPipeRead   = 5, // Anonymous IPC pipe read end
+    kPipeWrite  = 6, // Anonymous IPC pipe write end
+    kProcArgs   = 7, // Virtual /proc/args (Plan 9 argv)
+    kProcMounts = 8, // Virtual /proc/mounts (active Plan 9 service namespace)
 };
 
 struct FdEntry {
@@ -604,6 +605,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/args")) {
         return alloc_fd(t, FdKind::kProcArgs, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/mounts")) {
+        return alloc_fd(t, FdKind::kProcMounts, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
         return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
     }
@@ -816,6 +820,32 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kProcArgs) {
         const size_t copy_len = (t->args_len < sqe.len) ? t->args_len : sqe.len;
         if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), t->args, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
+    if (fd.kind == FdKind::kProcMounts) {
+        char buf[384];
+        size_t pos = 0;
+        auto putc = [&](char c) {
+            if (pos + 1 < sizeof(buf)) buf[pos++] = c;
+        };
+        auto puts = [&](const char* s) {
+            for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]);
+        };
+        for (size_t i = 0; i < kMaxServices; ++i) {
+            if (g_services[i].active) {
+                if (pos > 0) putc(' ');
+                puts(g_services[i].path);
+                if (g_services[i].is_prefix) puts("/*");
+                if (g_services[i].remote_cpu != 0) puts("@c1");
+            }
+        }
+        if (pos > 0) putc(' ');
+        puts("/dev/ticks /proc/ps /proc/mounts");
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(copy_len);

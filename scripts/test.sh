@@ -21,6 +21,8 @@ for arch in "${TARGETS[@]}"; do
         "\[kern\] spawned task #6 \(tmpfs-srv\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
         '\[sh\] \$ ls' \
+        '\[sh\] \$ ls /' \
+        '/dev/cons.*/proc/mounts' \
         '\[sh\] \$ cat /etc/motd' \
         '\[sh\] \$ cat /etc/version' \
         '\[sh\] \$ cat /tmp/note' \

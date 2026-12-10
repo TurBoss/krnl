@@ -82,6 +82,22 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
     return false;
 }
 
+void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
+    if (dev.kind == abi::kConsole16550Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        *reinterpret_cast<volatile uint8_t*>(base + 1) = 0x01u; // IER: ERBFI
+    } else if (dev.kind == abi::kConsolePl011Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        *reinterpret_cast<volatile uint32_t*>(base + 0x38) = (1u << 4); // IMSC: RXIM
+    }
+#if defined(__i386__) || defined(__x86_64__)
+    else if (dev.kind == abi::kConsoleCom1Io) {
+        const uint16_t port = static_cast<uint16_t>(dev.io_port);
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x01)), "Nd"(static_cast<uint16_t>(port + 1)));
+    }
+#endif
+}
+
 // Per-shm_id zero-copy mapping cache inside cons-srv's private address space.
 constexpr size_t kMaxMappedShm = 16;
 uintptr_t g_shm_va[kMaxMappedShm];
@@ -131,6 +147,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                           sizeof(kPath) - 1, 0, 101));
 
     if (irq_ok == 0) {
+        hw_enable_rx_irq(dev);
         static constexpr char kReady[] = "[cons-srv] driving UART directly from U-mode (zero-copy SHM + IRQ delegated)\n";
         hw_write(dev, kReady, sizeof(kReady) - 1);
     } else {
@@ -211,6 +228,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             (void)ep;
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                 drain_uart_rx();
+                if (msg.file_offset == 1 && irq_ok == 0) {
+                    // Blocking interactive read: sleep on UART RX hardware IRQ until a full line arrives.
+                    while (!rx_has_line()) {
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, dev.irq, 0, 0, 0, 108));
+                        drain_uart_rx();
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, dev.irq, 0, 0, 0, 109));
+                    }
+                }
                 size_t got = 0;
                 if (msg.shm_id != 0 && rx_has_line()) {
                     char* base = map_client_shm(ring, msg.shm_id);

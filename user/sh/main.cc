@@ -113,9 +113,22 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
     if (cmd_eq(cmd, "help")) {
         sh_print(ring, cons_fd, shm_id, shm_buf,
-                 "[sh] commands: help ls cat <path> stat <path> mkdir <path> rm <path> echo <txt> [> <path>] ps ping 10.0.2.2 ticks nettest fstest vfstest captest heaptest pipetest reaptest exit\n");
+                 "[sh] commands: help ls [ls /] cat <path> stat <path> mkdir <path> rm <path> echo <txt> [> <path>] ps ping 10.0.2.2 ticks nettest fstest vfstest captest heaptest pipetest reaptest exit\n");
     } else if (cmd_eq(cmd, "ls")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/ls");
+    } else if (cmd_eq(cmd, "ls /")) {
+        const int32_t mfd = usr::p9_open(ring, "/proc/mounts", abi::kOpenRead);
+        if (mfd >= 0) {
+            char mbuf[384];
+            const int32_t n = usr::p9_read(ring, mfd, mbuf, sizeof(mbuf) - 1);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(mfd), 0, 0, 0, 70));
+            if (n > 0) {
+                mbuf[n] = '\0';
+                sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+                sh_print(ring, cons_fd, shm_id, shm_buf, mbuf);
+                sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+            }
+        }
     } else if (starts_with(cmd, "cat ") && cmd[4] != '\0') {
         cat_path(ring, cons_fd, shm_id, shm_buf, cmd + 4);
     } else if (starts_with(cmd, "stat ") && cmd[5] != '\0') {
@@ -512,6 +525,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 120, 0, 90);
             crd.flags = abi::kSqeFlagShm;
             crd.aux[0] = static_cast<uint32_t>(shm_id);
+            crd.aux[1] = 1; // Blocking IRQ-driven line read in cons-srv
             crd.offset = 2560;
             usr::ring_call(ring, crd);
             if (shm_buf[2560] != '\0') {
@@ -536,6 +550,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 #else
     // Execute built-in Plan 9 shell session commands.
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/version");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello tmpfs > /tmp/note");
