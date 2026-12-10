@@ -11,10 +11,13 @@ for arch in "${TARGETS[@]}"; do
     for pattern in \
         "\[ukernel\] krnl booting on" \
         "\[ukernel\] pmm: regions=" \
-        "\[ukernel\] mapped dyn user page" \
-        "\[user\] Hello, world from U-mode!" \
-        "\[user\] Observed timer ticks =" \
-        "\[ukernel\] user process exited \(code=0"
+        "\[ukernel\] spawned task #0" \
+        "\[ukernel\] spawned task #1" \
+        "\[user #0\] Hello from preemptive U-mode" \
+        "\[user #1\] Hello from preemptive U-mode" \
+        "\[user #0\] Done at ticks=" \
+        "\[user #1\] Done at ticks=" \
+        "\[ukernel\] all user tasks exited"
     do
         if ! echo "${out}" | grep -Eq "${pattern}"; then
             echo "FAIL (${arch}): missing expected pattern: ${pattern}"

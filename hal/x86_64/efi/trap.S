@@ -30,9 +30,10 @@ hal_gdt_flush:
     ret
 
 /*
- * void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp)
+ * void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0)
  *   rcx = entry
  *   rdx = user_sp
+ *   r8  = arg0 (passed in rdi to SysV ELF user_main)
  */
 hal_enter_user_mode_asm:
     mov $0x1B, %ax        /* Ring 3 data selector (0x18 | 3) */
@@ -46,6 +47,7 @@ hal_enter_user_mode_asm:
     pushq $0x00000202     /* RFLAGS: IF=1, IOPL=0, reserved bit 1=1 */
     pushq $0x23           /* CS: Ring 3 64-bit code selector (0x20 | 3) */
     pushq %rcx            /* RIP */
+    mov %r8, %rdi
     iretq
 
 hal_irq0_entry:

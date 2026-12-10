@@ -126,10 +126,12 @@ hal_trap_entry:
     sret
 
 /*
- * void hal_enter_user_mode_asm(uintptr_t entry, uintptr_t user_sp, uintptr_t trap_stack_top)
+ * void hal_enter_user_mode_asm(uintptr_t entry, uintptr_t user_sp,
+ *                              uintptr_t trap_stack_top, uintptr_t arg0)
  *   a0 = entry
  *   a1 = user_sp
  *   a2 = trap_stack_top
+ *   a3 = arg0 (passed in a0 to user_main)
  */
 hal_enter_user_mode_asm:
     csrw sscratch, a2
@@ -143,4 +145,5 @@ hal_enter_user_mode_asm:
     csrw sstatus, t0
 
     mv sp, a1
+    mv a0, a3
     sret

@@ -5,7 +5,7 @@ extern const uint8_t g_user_blob_start[];
 extern const uint8_t g_user_blob_end[];
 
 void hal_gdt_flush(uint64_t gdt_ptr_addr);
-[[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp);
+[[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
 void hal_irq0_entry();
 void hal_syscall_entry();
 void hal_exc_gp_entry();
@@ -388,9 +388,36 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     halt();
 }
 
-void enter_user_mode(hal::VirtAddr entry, hal::VirtAddr user_sp) {
-    hal_enter_user_mode_asm(static_cast<uint64_t>(entry),
-                            static_cast<uint64_t>(user_sp));
+struct TrapFrame64 {
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t vector, error_code;
+    uint64_t rip, cs, rflags, rsp, ss;
+};
+
+static_assert(sizeof(TrapFrame64) <= sizeof(hal::TaskContext), "TaskContext too small");
+TrapFrame64* g_current_task = nullptr;
+
+void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
+    auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
+    auto* bytes = reinterpret_cast<uint8_t*>(f);
+    for (size_t i = 0; i < sizeof(TrapFrame64); ++i) {
+        bytes[i] = 0;
+    }
+    f->rip = static_cast<uint64_t>(entry);
+    f->cs = 0x23;
+    f->rflags = 0x00000202; // IF=1, IOPL=0
+    f->rsp = static_cast<uint64_t>(user_sp);
+    f->ss = 0x1B;
+    f->rdi = static_cast<uint64_t>(arg0);
+}
+
+void task_set_current(hal::TaskContext* ctx) {
+    g_current_task = reinterpret_cast<TrapFrame64*>(ctx->storage);
+}
+
+[[noreturn]] void task_run_current() {
+    hal_enter_user_mode_asm(g_current_task->rip, g_current_task->rsp, g_current_task->rdi);
 }
 
 // Exit UEFI Boot Services so the HAL takes full ownership of hardware.
@@ -428,21 +455,22 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
     }
 }
 
-struct TrapFrame64 {
-    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
-    uint64_t vector, error_code;
-    uint64_t rip, cs, rflags;
-};
-
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame64* frame) {
+    if (g_current_task) {
+        *g_current_task = *frame;
+    }
+    TrapFrame64* caller = g_current_task;
+
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
         outb(kPic1Cmd, 0x20);
         if (g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
+        }
+        if (g_current_task) {
+            *frame = *g_current_task;
         }
         return;
     }
@@ -450,9 +478,16 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
     if (frame->vector == 0x80) {
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->rax, frame->rdi, frame->rsi, frame->rdx);
-            frame->rax = static_cast<uint64_t>(res);
-        } else {
-            frame->rax = static_cast<uint64_t>(-1);
+            if (caller) {
+                caller->rax = static_cast<uint64_t>(res);
+            } else {
+                frame->rax = static_cast<uint64_t>(res);
+            }
+        } else if (caller) {
+            caller->rax = static_cast<uint64_t>(-1);
+        }
+        if (g_current_task) {
+            *frame = *g_current_task;
         }
         return;
     }
@@ -483,7 +518,9 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .mmu_map_user_page = mmu_map_user_page,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
-        .enter_user_mode = enter_user_mode,
+        .task_init_context = task_init_context,
+        .task_set_current = task_set_current,
+        .task_run_current = task_run_current,
         .halt = halt,
         .shutdown = shutdown,
     };

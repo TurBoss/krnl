@@ -8,11 +8,12 @@ extern char _user_bss_end[];
 extern char _user_stack_top[];
 extern char _user_region_end[];
 
-void user_main();
+void user_main(uintptr_t task_id);
 void hal_trap_entry();
 [[noreturn]] void hal_enter_user_mode_asm(uintptr_t entry,
                                           uintptr_t user_sp,
-                                          uintptr_t trap_stack_top);
+                                          uintptr_t trap_stack_top,
+                                          uintptr_t arg0);
 }
 
 namespace {
@@ -194,6 +195,9 @@ struct TrapFrame {
     uintptr_t stval;
 };
 
+static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
+TrapFrame* g_current_task = nullptr;
+
 inline uint8_t mmio_read8(uintptr_t addr) {
     return *reinterpret_cast<volatile uint8_t*>(addr);
 }
@@ -302,11 +306,28 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     halt();
 }
 
-void enter_user_mode(hal::VirtAddr entry, hal::VirtAddr user_sp) {
+void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
+    auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
+    auto* bytes = reinterpret_cast<uint8_t*>(f);
+    for (size_t i = 0; i < sizeof(TrapFrame); ++i) {
+        bytes[i] = 0;
+    }
+    f->sepc = entry;
+    f->sp = user_sp;
+    f->a0 = arg0;
+    f->sstatus = (1ULL << 5); // SPIE=1, SPP=0 (U-mode)
+}
+
+void task_set_current(hal::TaskContext* ctx) {
+    g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
+}
+
+[[noreturn]] void task_run_current() {
     // Enable Supervisor Timer Interrupts before entering U-mode.
     asm volatile("csrs sie, %0" : : "r"(kSieStie));
-    hal_enter_user_mode_asm(entry, user_sp,
-                            reinterpret_cast<uintptr_t>(_trap_stack_top));
+    hal_enter_user_mode_asm(g_current_task->sepc, g_current_task->sp,
+                            reinterpret_cast<uintptr_t>(_trap_stack_top),
+                            g_current_task->a0);
 }
 
 uint64_t make_pte(uintptr_t phys, uint64_t flags) {
@@ -362,20 +383,39 @@ void zero_user_bss() {
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
+    if (g_current_task) {
+        *g_current_task = *frame;
+    }
+    TrapFrame* caller = g_current_task;
+
     if (frame->scause == kScauseSTimer) {
         if (g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
+        }
+        if (g_current_task) {
+            *frame = *g_current_task;
         }
         return;
     }
 
     if (frame->scause == kScauseUmodeEcall) {
-        frame->sepc += 4;
+        if (caller) {
+            caller->sepc += 4;
+        } else {
+            frame->sepc += 4;
+        }
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->a7, frame->a0, frame->a1, frame->a2);
-            frame->a0 = static_cast<uintptr_t>(res);
-        } else {
-            frame->a0 = static_cast<uintptr_t>(-1);
+            if (caller) {
+                caller->a0 = static_cast<uintptr_t>(res);
+            } else {
+                frame->a0 = static_cast<uintptr_t>(res);
+            }
+        } else if (caller) {
+            caller->a0 = static_cast<uintptr_t>(-1);
+        }
+        if (g_current_task) {
+            *frame = *g_current_task;
         }
         return;
     }
@@ -405,7 +445,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .mmu_map_user_page = mmu_map_user_page,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
-        .enter_user_mode = enter_user_mode,
+        .task_init_context = task_init_context,
+        .task_set_current = task_set_current,
+        .task_run_current = task_run_current,
         .halt = halt,
         .shutdown = shutdown,
     };

@@ -3,8 +3,6 @@
 
 namespace {
 
-abi::IoRing g_ring;
-
 void ring_init(abi::IoRing& ring) {
     ring.sq_head = 0;
     ring.sq_tail = 0;
@@ -61,49 +59,55 @@ abi::Sqe make_sqe(abi::OpCode op,
     return sqe;
 }
 
-// Plan 9-style synchronous wrappers built on top of the io_uring-style ring.
-int32_t p9_open(const char* path, uint32_t flags) {
-    ring_push(g_ring, make_sqe(abi::OpCode::kOpen, 0,
-                               reinterpret_cast<uintptr_t>(path),
-                               static_cast<uint32_t>(cstr_len(path)),
-                               flags, 1));
-    abi::sys_ring_enter(&g_ring, 0);
+int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
+    ring_push(ring, make_sqe(abi::OpCode::kOpen, 0,
+                             reinterpret_cast<uintptr_t>(path),
+                             static_cast<uint32_t>(cstr_len(path)),
+                             flags, 1));
+    abi::sys_ring_enter(&ring, 0);
 
     abi::Cqe cqe;
-    return ring_pop_cqe(g_ring, cqe) ? cqe.result : abi::kErrInval;
+    return ring_pop_cqe(ring, cqe) ? cqe.result : abi::kErrInval;
 }
 
-int32_t p9_read(int32_t fd, void* buf, size_t len) {
-    ring_push(g_ring, make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
-                               reinterpret_cast<uintptr_t>(buf),
-                               static_cast<uint32_t>(len), 0, 2));
-    abi::sys_ring_enter(&g_ring, 0);
+int32_t p9_read(abi::IoRing& ring, int32_t fd, void* buf, size_t len) {
+    ring_push(ring, make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                             reinterpret_cast<uintptr_t>(buf),
+                             static_cast<uint32_t>(len), 0, 2));
+    abi::sys_ring_enter(&ring, 0);
 
     abi::Cqe cqe;
-    return ring_pop_cqe(g_ring, cqe) ? cqe.result : abi::kErrInval;
+    return ring_pop_cqe(ring, cqe) ? cqe.result : abi::kErrInval;
 }
 
-void queue_write(int32_t fd, const char* msg, uint64_t tag) {
-    ring_push(g_ring, make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                               reinterpret_cast<uintptr_t>(msg),
-                               static_cast<uint32_t>(cstr_len(msg)), 0, tag));
+void queue_write(abi::IoRing& ring, int32_t fd, const char* msg, uint64_t tag) {
+    ring_push(ring, make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                             reinterpret_cast<uintptr_t>(msg),
+                             static_cast<uint32_t>(cstr_len(msg)), 0, tag));
 }
 
-void queue_close(int32_t fd, uint64_t tag) {
-    ring_push(g_ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd),
-                               0, 0, 0, tag));
+void queue_close(abi::IoRing& ring, int32_t fd, uint64_t tag) {
+    ring_push(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd),
+                             0, 0, 0, tag));
 }
 
-void queue_exit(uint32_t code) {
-    ring_push(g_ring, make_sqe(abi::OpCode::kExit, 0, 0, 0, code, 0));
+void queue_exit(abi::IoRing& ring, uint32_t code) {
+    ring_push(ring, make_sqe(abi::OpCode::kExit, 0, 0, 0, code, 0));
 }
 
-size_t format_uint(char* out, uint64_t value) {
+size_t append_str(char* out, size_t pos, const char* s) {
+    while (*s != '\0') {
+        out[pos++] = *s++;
+    }
+    return pos;
+}
+
+size_t append_uint(char* out, size_t pos, uint64_t value) {
     char tmp[21];
     size_t n = 0;
     if (value == 0) {
-        out[0] = '0';
-        return 1;
+        out[pos++] = '0';
+        return pos;
     }
     while (value > 0) {
         uint32_t rem = 0;
@@ -111,51 +115,55 @@ size_t format_uint(char* out, uint64_t value) {
         tmp[n++] = static_cast<char>('0' + rem);
     }
     for (size_t i = 0; i < n; ++i) {
-        out[i] = tmp[n - 1 - i];
+        out[pos++] = tmp[n - 1 - i];
     }
-    return n;
+    return pos;
 }
 
 } // namespace
 
-extern "C" [[gnu::section(".text.user_entry")]] void user_main() {
-    ring_init(g_ring);
+extern "C" [[gnu::section(".text.user_entry")]] void user_main(uintptr_t task_id) {
+    abi::IoRing ring;
+    ring_init(ring);
 
-    const int32_t cons_fd = p9_open("/dev/cons", abi::kOpenWrite);
-    const int32_t ticks_fd = p9_open("/dev/ticks", abi::kOpenRead);
+    const int32_t cons_fd = p9_open(ring, "/dev/cons", abi::kOpenWrite);
+    const int32_t ticks_fd = p9_open(ring, "/dev/ticks", abi::kOpenRead);
 
-    // Batch 3 writes into the SQ and submit with a single ring_enter ecall.
-    queue_write(cons_fd, "[user] Hello, world from U-mode!\n", 10);
-    queue_write(cons_fd, "[user] Batched I/O via io_uring SQ/CQ + Plan 9 /dev/cons\n", 11);
-    queue_write(cons_fd, "[user] Waiting for 3 timer ticks via /dev/ticks...\n", 12);
-    abi::sys_ring_enter(&g_ring, 0);
-
-    abi::Cqe cqe{};
-    while (ring_pop_cqe(g_ring, cqe)) {
-    }
-
-    // Wait for 3 timer interrupts to fire while running in U-mode.
-    uint64_t ticks = 0;
-    while (ticks < 3) {
-        p9_read(ticks_fd, &ticks, sizeof(ticks));
-    }
-
-    char line[64];
-    const char prefix[] = "[user] Observed timer ticks = ";
+    char hello[80];
     size_t pos = 0;
-    for (size_t i = 0; i < sizeof(prefix) - 1; ++i) {
-        line[pos++] = prefix[i];
+    pos = append_str(hello, pos, "[user #");
+    pos = append_uint(hello, pos, task_id);
+    pos = append_str(hello, pos, "] Hello from preemptive U-mode via io_uring!\n");
+    hello[pos] = '\0';
+
+    queue_write(ring, cons_fd, hello, 10);
+    abi::sys_ring_enter(&ring, 0);
+
+    abi::Cqe cqe;
+    while (ring_pop_cqe(ring, cqe)) {
     }
-    pos += format_uint(line + pos, ticks);
-    line[pos++] = '\n';
-    line[pos] = '\0';
+
+    // Spin-read /dev/ticks until 4 timer ticks have elapsed (preempted across tasks).
+    uint64_t ticks = 0;
+    while (ticks < 4) {
+        p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
+    }
+
+    char done[80];
+    pos = 0;
+    pos = append_str(done, pos, "[user #");
+    pos = append_uint(done, pos, task_id);
+    pos = append_str(done, pos, "] Done at ticks=");
+    pos = append_uint(done, pos, ticks);
+    pos = append_str(done, pos, "\n");
+    done[pos] = '\0';
 
     // Batch final write, close both fds, and exit in a single ring_enter.
-    queue_write(cons_fd, line, 20);
-    queue_close(ticks_fd, 21);
-    queue_close(cons_fd, 22);
-    queue_exit(0);
-    abi::sys_ring_enter(&g_ring, 0);
+    queue_write(ring, cons_fd, done, 20);
+    queue_close(ring, ticks_fd, 21);
+    queue_close(ring, cons_fd, 22);
+    queue_exit(ring, 0);
+    abi::sys_ring_enter(&ring, 0);
 
     for (;;) {
     }

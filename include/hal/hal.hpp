@@ -6,14 +6,13 @@
 namespace hal {
 
 // Word-size-agnostic types for 32-bit and 64-bit portability.
-// PhysAddr is always 64-bit to support 32-bit targets with >4 GiB physical addressing (e.g., Sv32, PAE).
 using PhysAddr = uint64_t;
 using VirtAddr = uintptr_t;
 using Word = uintptr_t;
 using CpuId = uint32_t;
 using IrqId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 2;
+inline constexpr uint32_t kAbiVersion = 3;
 inline constexpr size_t kMaxMemRegions = 16;
 
 enum MemRegionKind : uint32_t {
@@ -35,19 +34,24 @@ struct MemRegion {
     uint32_t reserved;
 };
 
+// Opaque, arch-independent storage for a user task's saved register state.
+struct alignas(16) TaskContext {
+    uint8_t storage[320];
+};
+
 // Platform-normalized boot information passed from the pre-loaded HAL to the microkernel.
 struct BootInfo {
     uint32_t abi_version;
     uint32_t word_bits;
     CpuId boot_cpu_id;
     uint32_t page_size;
-    PhysAddr platform_blob; // e.g., DTB, ACPI RSDP, Multiboot info, EFI SystemTable
-    uint64_t timer_freq_hz; // Monotonic timer frequency in Hz
+    PhysAddr platform_blob;
+    uint64_t timer_freq_hz;
     VirtAddr init_user_entry;
     VirtAddr init_user_stack;
     VirtAddr init_user_base;
     size_t   init_user_size;
-    VirtAddr dynamic_user_base; // Virtual window for dynamically mapped user pages
+    VirtAddr dynamic_user_base;
     size_t   dynamic_user_size;
     const MemRegion* mem_regions;
     uint32_t mem_region_count;
@@ -64,8 +68,6 @@ struct KernelCallbacks {
 };
 
 // Direct-call operations table exported by the same-privilege HAL.
-// Standard-layout with plain function pointers for zero-overhead calls and
-// future separate-binary pre-loading.
 struct HalOps {
     void (*console_putc)(char c);
     void (*console_write)(const char* str, size_t len);
@@ -75,13 +77,14 @@ struct HalOps {
     bool (*mmu_map_user_page)(VirtAddr va, PhysAddr pa, uint32_t flags);
     bool (*copy_from_user)(void* dst, VirtAddr src_user, size_t len);
     bool (*copy_to_user)(VirtAddr dst_user, const void* src, size_t len);
-    void (*enter_user_mode)(VirtAddr entry, VirtAddr user_sp);
+    void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
+    void (*task_set_current)(TaskContext* ctx);
+    void (*task_run_current)();
     void (*halt)();
     void (*shutdown)();
 };
 
 } // namespace hal
 
-// Microkernel entry point invoked by the pre-loaded HAL.
 extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
                                           const hal::BootInfo& boot);

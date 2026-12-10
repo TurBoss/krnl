@@ -59,7 +59,7 @@ bool str_eq(const char* a, size_t a_len, const char* b) {
     return i == a_len && b[i] == '\0';
 }
 
-// Minimal per-process Plan 9-style file descriptor table.
+// Per-task Plan 9-style file descriptor table and preemptive scheduler state.
 enum class FdKind : uint8_t {
     kNone = 0,
     kConsole = 1,
@@ -71,21 +71,68 @@ struct FdEntry {
     uint32_t flags;
 };
 
-constexpr size_t kMaxFds = 16;
-FdEntry g_fds[kMaxFds];
+enum class TaskState : uint8_t {
+    kUnused = 0,
+    kRunnable = 1,
+    kExited = 2,
+};
 
-int32_t alloc_fd(FdKind kind, uint32_t flags) {
+constexpr size_t kMaxFds = 8;
+constexpr size_t kMaxTasks = 4;
+
+struct Task {
+    hal::TaskContext ctx;
+    FdEntry fds[kMaxFds];
+    uint32_t id;
+    uint32_t exit_code;
+    TaskState state;
+};
+
+Task g_tasks[kMaxTasks];
+size_t g_task_count = 0;
+size_t g_current_idx = 0;
+uint32_t g_context_switches = 0;
+
+Task* current_task() {
+    return &g_tasks[g_current_idx];
+}
+
+void schedule_next() {
+    for (size_t step = 1; step <= g_task_count; ++step) {
+        const size_t next = (g_current_idx + step) % g_task_count;
+        if (g_tasks[next].state == TaskState::kRunnable) {
+            if (next != g_current_idx) {
+                g_current_idx = next;
+                ++g_context_switches;
+                g_hal->task_set_current(&g_tasks[g_current_idx].ctx);
+            }
+            return;
+        }
+    }
+
+    // No runnable tasks left: clean shutdown.
+    kwrite("[ukernel] all user tasks exited (switches=");
+    kwrite_uint(g_context_switches);
+    kwrite(", timer_ticks=");
+    kwrite_uint(g_timer_ticks);
+    kwrite("). Shutting down.\n");
+    g_hal->shutdown();
+    for (;;) {
+    }
+}
+
+int32_t alloc_fd(Task* t, FdKind kind, uint32_t flags) {
     for (size_t i = 0; i < kMaxFds; ++i) {
-        if (g_fds[i].kind == FdKind::kNone) {
-            g_fds[i].kind = kind;
-            g_fds[i].flags = flags;
+        if (t->fds[i].kind == FdKind::kNone) {
+            t->fds[i].kind = kind;
+            t->fds[i].flags = flags;
             return static_cast<int32_t>(i);
         }
     }
     return abi::kErrNoMem;
 }
 
-int32_t handle_open(const abi::Sqe& sqe) {
+int32_t handle_open(Task* t, const abi::Sqe& sqe) {
     if (sqe.len == 0 || sqe.len > 64) {
         return abi::kErrInval;
     }
@@ -96,19 +143,19 @@ int32_t handle_open(const abi::Sqe& sqe) {
     path[sqe.len] = '\0';
 
     if (str_eq(path, sqe.len, "/dev/cons")) {
-        return alloc_fd(FdKind::kConsole, sqe.op_flags);
+        return alloc_fd(t, FdKind::kConsole, sqe.op_flags);
     }
     if (str_eq(path, sqe.len, "/dev/ticks")) {
-        return alloc_fd(FdKind::kTicks, sqe.op_flags);
+        return alloc_fd(t, FdKind::kTicks, sqe.op_flags);
     }
     return abi::kErrNoEnt;
 }
 
-int32_t handle_write(const abi::Sqe& sqe) {
-    if (sqe.handle >= kMaxFds || g_fds[sqe.handle].kind == FdKind::kNone) {
+int32_t handle_write(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
     }
-    const FdEntry& fd = g_fds[sqe.handle];
+    const FdEntry& fd = t->fds[sqe.handle];
     if ((fd.flags & abi::kOpenWrite) == 0) {
         return abi::kErrPerm;
     }
@@ -131,11 +178,11 @@ int32_t handle_write(const abi::Sqe& sqe) {
     return static_cast<int32_t>(sqe.len);
 }
 
-int32_t handle_read(const abi::Sqe& sqe) {
-    if (sqe.handle >= kMaxFds || g_fds[sqe.handle].kind == FdKind::kNone) {
+int32_t handle_read(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
     }
-    const FdEntry& fd = g_fds[sqe.handle];
+    const FdEntry& fd = t->fds[sqe.handle];
     if ((fd.flags & abi::kOpenRead) == 0) {
         return abi::kErrPerm;
     }
@@ -152,41 +199,43 @@ int32_t handle_read(const abi::Sqe& sqe) {
     return abi::kErrNotImpl;
 }
 
-int32_t handle_close(const abi::Sqe& sqe) {
-    if (sqe.handle >= kMaxFds || g_fds[sqe.handle].kind == FdKind::kNone) {
+int32_t handle_close(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
     }
-    g_fds[sqe.handle].kind = FdKind::kNone;
-    g_fds[sqe.handle].flags = 0;
+    t->fds[sqe.handle].kind = FdKind::kNone;
+    t->fds[sqe.handle].flags = 0;
     return abi::kErrOk;
 }
 
-int32_t dispatch_sqe(const abi::Sqe& sqe) {
+int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* exited_out) {
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
             return abi::kErrOk;
         case abi::OpCode::kOpen:
-            return handle_open(sqe);
+            return handle_open(t, sqe);
         case abi::OpCode::kRead:
-            return handle_read(sqe);
+            return handle_read(t, sqe);
         case abi::OpCode::kWrite:
-            return handle_write(sqe);
+            return handle_write(t, sqe);
         case abi::OpCode::kClose:
-            return handle_close(sqe);
+            return handle_close(t, sqe);
         case abi::OpCode::kExit:
-            kwrite("[ukernel] user process exited (code=");
-            kwrite_uint(sqe.op_flags);
-            kwrite(", timer_ticks=");
-            kwrite_uint(g_timer_ticks);
-            kwrite("). Shutting down.\n");
-            g_hal->shutdown();
-            for (;;) {
-            }
+            t->exit_code = sqe.op_flags;
+            t->state = TaskState::kExited;
+            kwrite("[ukernel] task #");
+            kwrite_uint(t->id);
+            kwrite(" exited (code=");
+            kwrite_uint(t->exit_code);
+            kwrite(")\n");
+            *exited_out = true;
+            return abi::kErrOk;
     }
     return abi::kErrNotImpl;
 }
 
 intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
+    Task* t = current_task();
     abi::IoRing ring{};
     if (!g_hal->copy_from_user(&ring, ring_user_addr, sizeof(ring))) {
         return abi::kErrPerm;
@@ -196,12 +245,13 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     }
 
     intptr_t processed = 0;
-    while (ring.sq_head != ring.sq_tail) {
+    bool exited = false;
+    while (ring.sq_head != ring.sq_tail && !exited) {
         const uint32_t sq_idx = ring.sq_head & ring.mask;
         const abi::Sqe sqe = ring.sq[sq_idx];
         ++ring.sq_head;
 
-        const int32_t res = dispatch_sqe(sqe);
+        const int32_t res = dispatch_sqe(t, sqe, &exited);
 
         const uint32_t cq_idx = ring.cq_tail & ring.mask;
         ring.cq[cq_idx] = abi::Cqe{
@@ -216,12 +266,16 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     if (!g_hal->copy_to_user(ring_user_addr, &ring, sizeof(ring))) {
         return abi::kErrPerm;
     }
+    if (exited) {
+        schedule_next();
+    }
     return processed;
 }
 
 void on_timer_tick() {
     g_timer_ticks = g_timer_ticks + 1;
     g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
+    schedule_next();
 }
 
 intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word /*arg2*/) {
@@ -232,7 +286,9 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 }
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
-    kwrite("[ukernel] FATAL trap! cause=");
+    kwrite("[ukernel] FATAL trap! task=");
+    kwrite_uint(current_task()->id);
+    kwrite(" cause=");
     kwrite_hex(cause);
     kwrite(" pc=");
     kwrite_hex(pc);
@@ -248,12 +304,43 @@ const hal::KernelCallbacks g_callbacks{
     .on_user_fault = on_user_fault,
 };
 
+bool spawn_user_task(const hal::BootInfo& boot, uint32_t id, hal::VirtAddr entry) {
+    if (g_task_count >= kMaxTasks) {
+        return false;
+    }
+    const hal::PhysAddr stack_pa = g_pmm.alloc_page();
+    if (stack_pa == 0) {
+        return false;
+    }
+    const hal::VirtAddr stack_va = boot.dynamic_user_base + static_cast<hal::VirtAddr>(g_task_count) * boot.page_size;
+    if (!g_hal->mmu_map_user_page(stack_va, stack_pa, hal::kMapRead | hal::kMapWrite)) {
+        return false;
+    }
+
+    Task& t = g_tasks[g_task_count++];
+    t.id = id;
+    t.exit_code = 0;
+    t.state = TaskState::kRunnable;
+    for (size_t i = 0; i < kMaxFds; ++i) {
+        t.fds[i].kind = FdKind::kNone;
+        t.fds[i].flags = 0;
+    }
+    g_hal->task_init_context(&t.ctx, entry, stack_va + boot.page_size - 16, id);
+    kwrite("[ukernel] spawned task #");
+    kwrite_uint(id);
+    kwrite(" stack_va=");
+    kwrite_hex(stack_va);
+    kwrite(" -> pa=");
+    kwrite_hex(stack_pa);
+    kwrite("\n");
+    return true;
+}
+
 } // namespace
 
 extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
                                           const hal::BootInfo& boot) {
     g_hal = &ops;
-    // 100 Hz timer tick (10 ms interval).
     g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
 
     kwrite("[ukernel] krnl booting on ");
@@ -262,14 +349,6 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     kwrite_uint(boot.word_bits);
     kwrite("-bit) / ");
     kwrite(boot.platform_name);
-    kwrite("\n");
-
-    kwrite("[ukernel] boot cpu=");
-    kwrite_uint(boot.boot_cpu_id);
-    kwrite(" timer_hz=");
-    kwrite_uint(boot.timer_freq_hz);
-    kwrite(" user_entry=");
-    kwrite_hex(boot.init_user_entry);
     kwrite("\n");
 
     g_pmm.init(boot.mem_regions, boot.mem_region_count);
@@ -281,21 +360,17 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     kwrite_uint(g_pmm.free_pages());
     kwrite("\n");
 
-    const hal::PhysAddr dyn_pa = g_pmm.alloc_page();
-    if (dyn_pa != 0 && ops.mmu_map_user_page(boot.dynamic_user_base, dyn_pa,
-                                             hal::kMapRead | hal::kMapWrite)) {
-        kwrite("[ukernel] mapped dyn user page va=");
-        kwrite_hex(boot.dynamic_user_base);
-        kwrite(" -> pa=");
-        kwrite_hex(dyn_pa);
-        kwrite("\n");
-    }
+    // Spawn two concurrent user-mode tasks with dynamically allocated 4 KiB stacks.
+    spawn_user_task(boot, 0, boot.init_user_entry);
+    spawn_user_task(boot, 1, boot.init_user_entry);
 
+    g_current_idx = 0;
+    ops.task_set_current(&g_tasks[0].ctx);
     ops.register_callbacks(&g_callbacks);
     ops.timer_set_next(ops.timer_now() + g_tick_interval);
 
-    kwrite("[ukernel] entering U-mode user process...\n");
-    ops.enter_user_mode(boot.init_user_entry, boot.init_user_stack);
+    kwrite("[ukernel] starting preemptive multi-tasking...\n");
+    ops.task_run_current();
 
     for (;;) {
     }

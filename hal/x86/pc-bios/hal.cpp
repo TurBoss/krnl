@@ -8,7 +8,7 @@ extern char _user_bss_end[];
 extern char _user_stack_top[];
 extern char _user_region_end[];
 
-void user_main();
+void user_main(uintptr_t task_id);
 void hal_gdt_flush(uint32_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp);
 void hal_irq0_entry();
@@ -383,9 +383,44 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     halt();
 }
 
-void enter_user_mode(hal::VirtAddr entry, hal::VirtAddr user_sp) {
-    hal_enter_user_mode_asm(static_cast<uint32_t>(entry),
-                            static_cast<uint32_t>(user_sp));
+struct TrapFrame {
+    uint32_t gs, fs, es, ds;
+    uint32_t edi, esi, ebp, esp_dummy, ebx, edx, ecx, eax;
+    uint32_t vector, error_code;
+    uint32_t eip, cs, eflags, user_esp, user_ss;
+};
+
+static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
+TrapFrame* g_current_task = nullptr;
+
+void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
+    auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
+    auto* bytes = reinterpret_cast<uint8_t*>(f);
+    for (size_t i = 0; i < sizeof(TrapFrame); ++i) {
+        bytes[i] = 0;
+    }
+    // Push cdecl argument (arg0) and dummy return address onto user stack.
+    uint32_t stack_frame[2] = {0, static_cast<uint32_t>(arg0)};
+    const uint32_t sp = static_cast<uint32_t>(user_sp) - sizeof(stack_frame);
+    copy_to_user(sp, stack_frame, sizeof(stack_frame));
+
+    f->gs = 0x23;
+    f->fs = 0x23;
+    f->es = 0x23;
+    f->ds = 0x23;
+    f->eip = static_cast<uint32_t>(entry);
+    f->cs = 0x1B;
+    f->eflags = 0x00000202; // IF=1, IOPL=0
+    f->user_esp = sp;
+    f->user_ss = 0x23;
+}
+
+void task_set_current(hal::TaskContext* ctx) {
+    g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
+}
+
+[[noreturn]] void task_run_current() {
+    hal_enter_user_mode_asm(g_current_task->eip, g_current_task->user_esp);
 }
 
 void zero_user_bss() {
@@ -394,21 +429,22 @@ void zero_user_bss() {
     }
 }
 
-struct TrapFrame {
-    uint32_t gs, fs, es, ds;
-    uint32_t edi, esi, ebp, esp_dummy, ebx, edx, ecx, eax;
-    uint32_t vector, error_code;
-    uint32_t eip, cs, eflags;
-};
-
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
+    if (g_current_task) {
+        *g_current_task = *frame;
+    }
+    TrapFrame* caller = g_current_task;
+
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
         outb(kPic1Cmd, 0x20); // EOI to master 8259A PIC
         if (g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
+        }
+        if (g_current_task) {
+            *frame = *g_current_task;
         }
         return;
     }
@@ -416,9 +452,16 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     if (frame->vector == 0x80) {
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->eax, frame->ebx, frame->ecx, frame->edx);
-            frame->eax = static_cast<uint32_t>(res);
-        } else {
-            frame->eax = static_cast<uint32_t>(-1);
+            if (caller) {
+                caller->eax = static_cast<uint32_t>(res);
+            } else {
+                frame->eax = static_cast<uint32_t>(res);
+            }
+        } else if (caller) {
+            caller->eax = static_cast<uint32_t>(-1);
+        }
+        if (g_current_task) {
+            *frame = *g_current_task;
         }
         return;
     }
@@ -448,7 +491,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .mmu_map_user_page = mmu_map_user_page,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
-        .enter_user_mode = enter_user_mode,
+        .task_init_context = task_init_context,
+        .task_set_current = task_set_current,
+        .task_run_current = task_run_current,
         .halt = halt,
         .shutdown = shutdown,
     };
