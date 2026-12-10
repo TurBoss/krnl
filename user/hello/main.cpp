@@ -28,7 +28,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     }
     const int32_t ticks_fd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
 
-    // Allocate & map a 4 KiB shared-memory page for zero-copy IPC writes to cons-srv.
+    // First client (task #3) dynamically spawns a peer client via kSpawn!
+    int32_t spawned_id = -1;
+    if (task_id == 3) {
+        static constexpr char kMod[] = "hello";
+        spawned_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                        reinterpret_cast<uintptr_t>(kMod),
+                                                        sizeof(kMod) - 1, 0, 98));
+    }
+
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 10));
     const uintptr_t shm_va = client_shm_va();
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id), shm_va, 4096, 0, 11));
@@ -37,8 +45,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     size_t pos = 0;
     pos = usr::append_str(shm_buf, pos, "[user #");
     pos = usr::append_uint(shm_buf, pos, task_id);
-    pos = usr::append_str(shm_buf, pos, "] Hello via zero-copy SHM IPC! (dev_map=");
+    pos = usr::append_str(shm_buf, pos, "] Hello via zero-copy SHM! (dev_map=");
     pos = usr::append_str(shm_buf, pos, (cap_check == abi::kErrPerm) ? "EPERM" : "ERR");
+    if (spawned_id >= 0) {
+        pos = usr::append_str(shm_buf, pos, ", spawned=#");
+        pos = usr::append_uint(shm_buf, pos, static_cast<uint64_t>(spawned_id));
+    }
     pos = usr::append_str(shm_buf, pos, ")\n");
 
     abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
@@ -46,36 +58,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     zc.flags = abi::kSqeFlagShm;
     zc.aux[0] = static_cast<uint64_t>(shm_id);
     zc.offset = 0;
-    usr::ring_push(ring, zc);
-    abi::sys_ring_enter(&ring, 0);
-    abi::Cqe cqe;
-    while (usr::ring_pop_cqe(ring, cqe)) {
-    }
+    usr::ring_call(ring, zc);
 
     uint64_t ticks = 0;
     while (ticks < 4) {
         usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
     }
 
-    // Open /disk0 (Plan 9 bind -> /dev/blk0 -> user-space VirtIO blk-srv) and read sector 0 zero-copy.
-    int32_t blk_fd = abi::kErrNoEnt;
-    while (blk_fd < 0) {
-        blk_fd = usr::p9_open(ring, "/disk0", abi::kOpenRead);
+    // Open /etc/motd served by user-space USTAR fs-srv (backed by blk-srv VirtIO DMA).
+    int32_t motd_fd = abi::kErrNoEnt;
+    while (motd_fd < 0) {
+        motd_fd = usr::p9_open(ring, "/etc/motd", abi::kOpenRead);
     }
-    char* disk_buf = shm_buf + 512;
-    disk_buf[0] = '\0';
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd),
-                                0, 32, 0, 15);
+    char* motd_buf = shm_buf + 512;
+    motd_buf[0] = '\0';
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(motd_fd),
+                                0, 64, 0, 15);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = static_cast<uint64_t>(shm_id);
     rd.offset = 512;
     usr::ring_call(ring, rd);
-    while (*reinterpret_cast<const volatile char*>(disk_buf) == '\0') {
+    while (*reinterpret_cast<const volatile char*>(motd_buf) == '\0') {
         usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
     }
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(blk_fd), 0, 0, 0, 16));
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(motd_fd), 0, 0, 0, 16));
 
-    // Exercise cross-core multi-kernel Plan 9 service (/dev/remote -> Core 1) when available.
     uint32_t remote_val = 0;
     const int32_t remote_fd = usr::p9_open(ring, "/dev/remote", abi::kOpenRead);
     if (remote_fd >= 0) {
@@ -83,14 +90,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(remote_fd), 0, 0, 0, 19));
     }
 
-    // Write final message at offset 256 in the same zero-copy shared page.
     size_t pos2 = 0;
     pos2 = usr::append_str(shm_buf + 256, pos2, "[user #");
     pos2 = usr::append_uint(shm_buf + 256, pos2, task_id);
-    pos2 = usr::append_str(shm_buf + 256, pos2, "] Done at ticks=");
+    pos2 = usr::append_str(shm_buf + 256, pos2, "] Done ticks=");
     pos2 = usr::append_uint(shm_buf + 256, pos2, ticks);
-    pos2 = usr::append_str(shm_buf + 256, pos2, " disk0=");
-    pos2 = usr::append_str(shm_buf + 256, pos2, disk_buf);
+    pos2 = usr::append_str(shm_buf + 256, pos2, " motd=\"");
+    pos2 = usr::append_str(shm_buf + 256, pos2, motd_buf);
+    pos2 = usr::append_str(shm_buf + 256, pos2, "\"");
     if (remote_fd >= 0) {
         pos2 = usr::append_str(shm_buf + 256, pos2, " remote_core1=");
         pos2 = usr::append_uint(shm_buf + 256, pos2, remote_val);

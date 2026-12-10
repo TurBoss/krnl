@@ -6,6 +6,8 @@ extern const uint8_t g_mod_cons_srv_start[];
 extern const uint8_t g_mod_cons_srv_end[];
 extern const uint8_t g_mod_blk_srv_start[];
 extern const uint8_t g_mod_blk_srv_end[];
+extern const uint8_t g_mod_fs_srv_start[];
+extern const uint8_t g_mod_fs_srv_end[];
 extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
 
@@ -65,7 +67,7 @@ uint32_t g_aspace_count = 0;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
-hal::BootModule g_boot_modules[3];
+hal::BootModule g_boot_modules[4];
 
 hal::PhysAddr probe_virtio_blk_mmio() {
     for (uint32_t i = 0; i < 8; ++i) {
@@ -474,6 +476,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .size = static_cast<size_t>(g_mod_blk_srv_end - g_mod_blk_srv_start),
     };
     g_boot_modules[2] = hal::BootModule{
+        .name = "fs-srv",
+        .data = g_mod_fs_srv_start,
+        .size = static_cast<size_t>(g_mod_fs_srv_end - g_mod_fs_srv_start),
+    };
+    g_boot_modules[3] = hal::BootModule{
         .name = "hello",
         .data = g_mod_hello_start,
         .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
@@ -515,7 +522,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 3,
+        .module_count = 4,
         .cpu_count = g_cpu_count,
         .console_kind = 1, // kConsole16550Mmio
         .console_io_port = 0,

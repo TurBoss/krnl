@@ -134,8 +134,8 @@ enum class TaskState : uint8_t {
 };
 
 constexpr size_t kMaxFds = 8;
-constexpr size_t kMaxTasks = 6;
-constexpr size_t kMaxServices = 6;
+constexpr size_t kMaxTasks = 8;
+constexpr size_t kMaxServices = 8;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kServiceQueueCap = 8;
 
@@ -430,6 +430,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe) {
         msg.len = sqe.len;
         msg.shm_id = shm_id;
         msg.shm_offset = static_cast<uint32_t>(sqe.offset);
+        msg.file_offset = static_cast<uint32_t>(sqe.aux[1]);
         ++svc.tail;
         return static_cast<int32_t>(sqe.len);
     }
@@ -577,6 +578,25 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
+                    uint32_t caps, bool is_server);
+
+int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
+    if (sqe.len == 0 || sqe.len >= 32) {
+        return abi::kErrInval;
+    }
+    char name[32];
+    if (!g_hal->copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+        return abi::kErrPerm;
+    }
+    name[sqe.len] = '\0';
+    const uint32_t new_id = static_cast<uint32_t>(g_task_count);
+    const bool ok = spawn_elf_task(*g_boot, new_id, name, 0, false);
+    // Restore caller's address space after spawn_elf_task switched aspaces!
+    g_hal->aspace_switch(caller->aspace);
+    return ok ? static_cast<int32_t>(new_id) : abi::kErrNoMem;
+}
+
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
@@ -610,6 +630,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_bind(t, sqe);
         case abi::OpCode::kDmaAlloc:
             return handle_dma_alloc(t, sqe);
+        case abi::OpCode::kSpawn:
+            return handle_spawn(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
@@ -842,10 +864,10 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
         kwrite(")\n");
     }
 
-    // Spawn each server and client from its own standalone ELF into its own isolated address space.
+    // Spawn user-space servers + initial client (which dynamically spawns a peer via kSpawn).
     spawn_elf_task(boot, 0, "cons-srv", kCapConsole | kCapServer, true);
     spawn_elf_task(boot, 1, "blk-srv", kCapBlk | kCapServer, true);
-    spawn_elf_task(boot, 2, "hello", 0, false);
+    spawn_elf_task(boot, 2, "fs-srv", kCapServer, true);
     spawn_elf_task(boot, 3, "hello", 0, false);
 
     g_current_idx = 0;

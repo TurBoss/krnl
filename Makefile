@@ -111,6 +111,7 @@ UKERNEL_OBJS := \
 USER_ELFS := \
 	$(USER_DIR)/cons-srv.elf \
 	$(USER_DIR)/blk-srv.elf \
+	$(USER_DIR)/fs-srv.elf \
 	$(USER_DIR)/hello.elf
 
 .PHONY: all run test clean
@@ -159,9 +160,10 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	$(AS) $(ASFLAGS) -c $< -o $@
 
 build/disk.img:
-	@mkdir -p build
-	@dd if=/dev/zero of=$@ bs=1024 count=64 status=none
-	@printf 'KRNL-PLAN9-VIRTIO-BLK0!' | dd of=$@ bs=1 conv=notrunc status=none
+	@mkdir -p build/rootfs/etc
+	@printf 'Welcome to krnl Plan 9 USTAR FS!\n' > build/rootfs/etc/motd
+	@tar --format=ustar -C build/rootfs -cf $@ etc/motd
+	@truncate -s 65536 $@
 
 run: $(TARGET) build/disk.img
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
@@ -178,6 +180,11 @@ $(USER_DIR)/blk-srv.elf: user/blk-srv/main.cpp user/common/ring_client.hpp inclu
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/blk-srv/main.cpp -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o
+
+$(USER_DIR)/fs-srv.elf: user/fs-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/fs-srv/main.cpp -o $(USER_DIR)/fs-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o
 
 $(USER_DIR)/hello.elf: user/hello/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
 	@mkdir -p $(dir $@)

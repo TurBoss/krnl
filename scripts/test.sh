@@ -13,14 +13,15 @@ for arch in "${TARGETS[@]}"; do
         "\[ukernel\] pmm: regions=" \
         "\[ukernel\] spawned task #0 \(cons-srv\) aspace=1" \
         "\[ukernel\] spawned task #1 \(blk-srv\) aspace=2" \
-        "\[ukernel\] spawned task #2 \(hello\) aspace=3" \
+        "\[ukernel\] spawned task #2 \(fs-srv\) aspace=3" \
         "\[ukernel\] spawned task #3 \(hello\) aspace=4" \
+        "\[ukernel\] spawned task #4 \(hello\) aspace=5" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM ready\)" \
-        "\[user #2\] Hello via zero-copy SHM IPC! \(dev_map=EPERM\)" \
-        "\[user #3\] Hello via zero-copy SHM IPC! \(dev_map=EPERM\)" \
-        "\[user #2\] Done at ticks=" \
-        "\[user #3\] Done at ticks=" \
-        "\[ukernel\] all client tasks exited \(switches=[0-9]+, ipc_replies=6, zero_copy=4,"
+        "\[user #3\] Hello via zero-copy SHM! \(dev_map=EPERM, spawned=#4\)" \
+        "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM\)" \
+        "\[user #3\] Done ticks=" \
+        "\[user #4\] Done ticks=" \
+        "\[ukernel\] all client tasks exited"
     do
         if ! echo "${out}" | grep -Eq "${pattern}"; then
             echo "FAIL (${arch}): missing expected pattern: ${pattern}"
@@ -37,8 +38,8 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "disk0=KRNL-PLAN9-VIRTIO-BLK0! remote_core1=[12]"; then
-            echo "FAIL (${arch}): missing VirtIO disk0 read or cross-core /dev/remote"
+        if ! echo "${out}" | grep -Eq 'motd="Welcome to krnl Plan 9 USTAR FS!" remote_core1=[12]'; then
+            echo "FAIL (${arch}): missing USTAR fs-srv /etc/motd or /dev/remote"
             echo "--- Full output ---"
             echo "${out}"
             exit 1

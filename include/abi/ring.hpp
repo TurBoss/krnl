@@ -28,6 +28,7 @@ enum class OpCode : uint8_t {
     kShmMap    = 11, // handle = shm_id, addr = desired user VA -> 0
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
     kDmaAlloc  = 13, // capability-gated: maps 4 KiB DMA page at addr, writes uint64_t phys to aux[0]
+    kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
 };
 
 enum SqeFlags : uint8_t {
@@ -76,7 +77,9 @@ struct IpcMsg {
     uint32_t len;
     uint32_t shm_id;     // Non-zero when zero-copy SHM payload is used
     uint32_t shm_offset; // Offset into shared 4 KiB page
-    char     data[120];  // Inline fallback payload when shm_id == 0
+    uint32_t file_offset;// Byte/sector offset for kRead/kWrite
+    uint32_t reserved;
+    char     data[112];  // Inline fallback payload when shm_id == 0
 };
 
 struct alignas(64) Sqe {
