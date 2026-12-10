@@ -197,7 +197,8 @@ USER_ELFS := \
 	$(USER_DIR)/pietest.elf \
 	$(USER_DIR)/libctest.elf \
 	$(USER_DIR)/ext2-srv.elf \
-	$(USER_DIR)/devmgr.elf
+	$(USER_DIR)/devmgr.elf \
+	$(USER_DIR)/hid-srv.elf
 
 EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_cat.elf \
@@ -469,6 +470,15 @@ $(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/ring_client.h include/abi
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
+
+$(USER_DIR)/hid_ps2.o: hid/drivers/ps2/driver.cc hid/drivers/hid_drv.h include/abi/input.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
+
+$(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/drivers/hid_drv.h $(USER_DIR)/hid_ps2.o include/abi/input.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/hid-srv/main.cc -o $(USER_DIR)/hid-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hid-srv.o $(USER_DIR)/hid_ps2.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)

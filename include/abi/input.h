@@ -1,0 +1,29 @@
+#pragma once
+
+#include <stdint.h>
+
+namespace abi {
+
+enum class InputEvType : uint16_t {
+    kSync  = 0,
+    kKey   = 1, // code = scancode/keycode, value = 1 (press) / 0 (release), ascii in flags
+    kRel   = 2, // code = 0 (X) / 1 (Y) / 2 (Wheel), value = signed delta
+    kBtn   = 3, // code = 0 (Left) / 1 (Right) / 2 (Middle), value = 1 (down) / 0 (up)
+};
+
+struct InputEvent {
+    uint16_t type;   // InputEvType
+    uint16_t code;   // keycode / axis / button
+    int32_t  value;  // press(1)/release(0) or signed relative delta
+    uint8_t  ascii;  // translated ASCII char for kKey (0 if non-printable)
+    uint8_t  mods;   // bit0=shift, bit1=ctrl, bit2=alt
+    uint16_t pad;
+};
+
+static_assert(sizeof(InputEvent) == 12, "InputEvent ABI size");
+
+constexpr uint8_t kModShift = 1u << 0;
+constexpr uint8_t kModCtrl  = 1u << 1;
+constexpr uint8_t kModAlt   = 1u << 2;
+
+} // namespace abi

@@ -1,0 +1,27 @@
+#pragma once
+
+#include "abi/input.h"
+#include "common/ring_client.h"
+
+namespace hid {
+
+struct EventSink {
+    void (*push_kbd)(void* ctx, const abi::InputEvent& ev) = nullptr;
+    void (*push_mouse)(void* ctx, const abi::InputEvent& ev) = nullptr;
+    void* ctx = nullptr;
+};
+
+struct HidDev {
+    const char* name = nullptr;
+    bool hw_present = false;
+    uint32_t kbd_irq = 0;
+    uint32_t mouse_irq = 0;
+
+    void (*poll_hw)(HidDev* self, abi::IoRing& ring, const EventSink& sink) = nullptr;
+    void (*feed_scancode)(HidDev* self, uint8_t sc, const EventSink& sink) = nullptr;
+    void (*feed_mouse_byte)(HidDev* self, uint8_t b, const EventSink& sink) = nullptr;
+};
+
+HidDev* probe_ps2(abi::IoRing& ring);
+
+} // namespace hid

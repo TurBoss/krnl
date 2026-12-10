@@ -1,5 +1,6 @@
 #include "../../include/abi/pci.h"
 #include "../common/ring_client.h"
+#include "abi/input.h"
 #include "usr/usr.h"
 
 namespace {
@@ -1832,6 +1833,124 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     }
 }
 
+[[gnu::noinline]] void run_hidtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
+    if (sfd >= 0) {
+        static constexpr char kStart[] = "start hid-srv";
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(sfd),
+                                           reinterpret_cast<uintptr_t>(kStart), sizeof(kStart) - 1, 0, 86));
+        usr::close(ring, sfd);
+    }
+    int32_t cfd = -1;
+    for (int tries = 0; tries < 200; ++tries) {
+        cfd = usr::p9_open(ring, "/dev/hidctl", abi::kOpenRead | abi::kOpenWrite);
+        if (cfd >= 0) break;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 87));
+    }
+
+    char* scratch = shm_buf + 2560;
+    constexpr uint32_t kScratchOff = 2560;
+    char kbd_ch = '?';
+    int32_t mdx = 0, mdy = 0, mbtn = 0;
+    bool ctl_ok = false;
+
+    if (cfd >= 0) {
+        // Check /dev/hidctl status string.
+        abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, 128, 0, 88);
+        crd.flags = abi::kSqeFlagShm;
+        crd.aux[0] = shm_id;
+        crd.offset = kScratchOff;
+        int32_t cn = abi::kErrAgain;
+        while (cn == abi::kErrAgain) cn = usr::ring_call(ring, crd);
+        if (cn > 0) {
+            scratch[cn < 128 ? cn : 127] = '\0';
+            ctl_ok = (scratch[0] == 'd' && scratch[1] == 'r' && scratch[2] == 'v' && scratch[3] == '=');
+        }
+
+        // Inject Shift+A (Set-1: 0x2A make LShift, 0x1E make 'a', 0x9E break 'a', 0xAA break LShift).
+        static constexpr char kSc[] = "sc 2a 1e 9e aa";
+        for (size_t i = 0; i < sizeof(kSc) - 1; ++i) scratch[i] = kSc[i];
+        abi::Sqe wr1 = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kSc) - 1, 0, 89);
+        wr1.flags = abi::kSqeFlagShm;
+        wr1.aux[0] = shm_id;
+        wr1.offset = kScratchOff;
+        int32_t wn = abi::kErrAgain;
+        while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wr1);
+
+        // Inject 3-byte PS/2 mouse packet at a separate SHM offset (kWrite IPC is async).
+        static constexpr char kMs[] = "ms 29 05 fe";
+        for (size_t i = 0; i < sizeof(kMs) - 1; ++i) scratch[64 + i] = kMs[i];
+        abi::Sqe wr2 = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kMs) - 1, 0, 90);
+        wr2.flags = abi::kSqeFlagShm;
+        wr2.aux[0] = shm_id;
+        wr2.offset = kScratchOff + 64;
+        wn = abi::kErrAgain;
+        while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wr2);
+        usr::close(ring, cfd);
+
+        // Read decoded InputEvents from /dev/kbd.
+        const int32_t kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
+        if (kfd >= 0) {
+            abi::Sqe krd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, 128, 0, 91);
+            krd.flags = abi::kSqeFlagShm;
+            krd.aux[0] = shm_id;
+            krd.offset = kScratchOff;
+            int32_t kn = abi::kErrAgain;
+            while (kn == abi::kErrAgain) kn = usr::ring_call(ring, krd);
+            usr::close(ring, kfd);
+            if (kn > 0) {
+                const size_t n_ev = static_cast<size_t>(kn) / sizeof(abi::InputEvent);
+                const auto* evs = reinterpret_cast<const abi::InputEvent*>(scratch);
+                for (size_t i = 0; i < n_ev; ++i) {
+                    if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kKey) &&
+                        evs[i].value == 1 && evs[i].ascii != 0) {
+                        kbd_ch = static_cast<char>(evs[i].ascii);
+                    }
+                }
+            }
+        }
+
+        // Read decoded InputEvents from /dev/mouse.
+        const int32_t mfd = usr::p9_open(ring, "/dev/mouse", abi::kOpenRead);
+        if (mfd >= 0) {
+            abi::Sqe mrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(mfd), 0, 128, 0, 92);
+            mrd.flags = abi::kSqeFlagShm;
+            mrd.aux[0] = shm_id;
+            mrd.offset = kScratchOff;
+            int32_t mn = abi::kErrAgain;
+            while (mn == abi::kErrAgain) mn = usr::ring_call(ring, mrd);
+            usr::close(ring, mfd);
+            if (mn > 0) {
+                const size_t n_ev = static_cast<size_t>(mn) / sizeof(abi::InputEvent);
+                const auto* evs = reinterpret_cast<const abi::InputEvent*>(scratch);
+                for (size_t i = 0; i < n_ev; ++i) {
+                    if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kRel)) {
+                        if (evs[i].code == 0) mdx += evs[i].value;
+                        else if (evs[i].code == 1) mdy += evs[i].value;
+                    } else if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kBtn) && evs[i].code == 0) {
+                        mbtn = evs[i].value;
+                    }
+                }
+            }
+        }
+    }
+
+    const bool ok = ctl_ok && kbd_ch == 'A' && mdx == 5 && mdy == 2 && mbtn == 1;
+    char out[96]{};
+    size_t pos = usr::append_str(out, 0, ok ? "[sh] hid_input OK (drv=ps2-i8042 kbd="
+                                            : "[sh] hid_input FAIL (drv=ps2-i8042 kbd=");
+    out[pos++] = kbd_ch;
+    pos = usr::append_str(out, pos, " mouse=");
+    pos = usr::append_uint(out, pos, static_cast<uint32_t>(mdx));
+    out[pos++] = ',';
+    pos = usr::append_uint(out, pos, static_cast<uint32_t>(mdy));
+    out[pos++] = ',';
+    out[pos++] = mbtn ? 'L' : '-';
+    pos = usr::append_str(out, pos, ")\n");
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 [[gnu::noinline]] void run_pcitest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     // 1. Start user-space devmgr via /proc/svc so it enumerates /dev/pci & binds matching drivers.
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
@@ -2763,6 +2882,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/drivers");
     } else if (cmd_eq(cmd, "pcitest")) {
         run_pcitest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "hidtest")) {
+        run_hidtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
         char resp[64]{};
         fs_ctl_cmd(ring, shm_id, shm_buf, "sync", resp, sizeof(resp));
@@ -3874,6 +3995,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "libctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ext2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pcitest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hidtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

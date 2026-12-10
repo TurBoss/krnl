@@ -2822,6 +2822,14 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrOk;
     }
 
+    if (sqe.op_flags == 5) {
+        if ((t->caps & kCapConsole) == 0) {
+            return abi::kErrPerm;
+        }
+        g_hal->task_grant_io(&t->ctx);
+        return abi::kErrOk;
+    }
+
     if ((t->caps & kCapConsole) == 0) {
         return abi::kErrPerm;
     }
@@ -4231,20 +4239,22 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const hal::IrqId irq = sqe.handle;
-    if (irq >= kMaxDelegatedIrqs || t->id >= 32) {
+    const uint32_t slot = static_cast<uint32_t>(t - g_tasks);
+    if (irq >= kMaxDelegatedIrqs || slot >= 32) {
         return abi::kErrInval;
     }
-    g_irq_owner[irq] |= (1u << t->id);
-    g_irq_pending_mask[irq] &= ~(1u << t->id);
+    g_irq_owner[irq] |= (1u << slot);
+    g_irq_pending_mask[irq] &= ~(1u << slot);
     return g_hal->irq_enable(irq) ? abi::kErrOk : abi::kErrInval;
 }
 
 int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe) {
     const hal::IrqId irq = sqe.handle;
-    if (irq >= kMaxDelegatedIrqs || t->id >= 32 || (g_irq_owner[irq] & (1u << t->id)) == 0) {
+    const uint32_t slot = static_cast<uint32_t>(t - g_tasks);
+    if (irq >= kMaxDelegatedIrqs || slot >= 32 || (g_irq_owner[irq] & (1u << slot)) == 0) {
         return abi::kErrPerm;
     }
-    const uint32_t bit = 1u << t->id;
+    const uint32_t bit = 1u << slot;
     const bool had = (g_irq_pending_mask[irq] & bit) != 0;
     g_irq_pending_mask[irq] &= ~bit;
     if (had) {
@@ -4255,10 +4265,11 @@ int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe) {
 
 int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const hal::IrqId irq = sqe.handle;
-    if (irq >= kMaxDelegatedIrqs || t->id >= 32 || (g_irq_owner[irq] & (1u << t->id)) == 0) {
+    const uint32_t slot = static_cast<uint32_t>(t - g_tasks);
+    if (irq >= kMaxDelegatedIrqs || slot >= 32 || (g_irq_owner[irq] & (1u << slot)) == 0) {
         return abi::kErrPerm;
     }
-    const uint32_t bit = 1u << t->id;
+    const uint32_t bit = 1u << slot;
     if ((g_irq_pending_mask[irq] & bit) != 0) {
         g_irq_pending_mask[irq] &= ~bit;
         g_hal->irq_enable(irq);
