@@ -399,7 +399,163 @@ struct VirtioNetDev {
 
         tx_frame(pkt, kFrameLen);
     }
+
+    bool ping_gateway(const uint8_t gw_mac[6]) {
+        static constexpr char kPayload[] = "krnl-icmp-echo";
+        constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
+        constexpr size_t kIcmpLen = 8 + kPayloadLen;
+        constexpr size_t kIpLen = 20 + kIcmpLen;
+        constexpr size_t kFrameLen = (14 + kIpLen) < 60 ? 60 : (14 + kIpLen);
+
+        uint8_t pkt[kFrameLen]{};
+        for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
+        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = mac[i];
+        pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
+
+        uint8_t* ip = pkt + 14;
+        ip[0] = 0x45;
+        ip[2] = static_cast<uint8_t>((kIpLen >> 8) & 0xFF);
+        ip[3] = static_cast<uint8_t>(kIpLen & 0xFF);
+        ip[4] = 0x00; ip[5] = 0x02;
+        ip[6] = 0x40; ip[7] = 0x00;
+        ip[8] = 64;
+        ip[9] = 1; // ICMP
+        ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
+        ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 2;
+        const uint16_t ip_csum = ipv4_checksum(ip, 20);
+        ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFF);
+        ip[11] = static_cast<uint8_t>(ip_csum & 0xFF);
+
+        uint8_t* icmp = ip + 20;
+        icmp[0] = 8; // Echo Request
+        icmp[1] = 0;
+        icmp[4] = 0x12; icmp[5] = 0x34; // ID
+        icmp[6] = 0x00; icmp[7] = 0x01; // Seq = 1
+        for (size_t i = 0; i < kPayloadLen; ++i) icmp[8 + i] = static_cast<uint8_t>(kPayload[i]);
+        const uint16_t icmp_csum = ipv4_checksum(icmp, kIcmpLen);
+        icmp[2] = static_cast<uint8_t>((icmp_csum >> 8) & 0xFF);
+        icmp[3] = static_cast<uint8_t>(icmp_csum & 0xFF);
+
+        tx_frame(pkt, kFrameLen);
+
+        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
+        auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
+        for (uint32_t spins = 0; spins < 5000000u; ++spins) {
+            mb();
+            while (*used_idx_ptr != rxq.last_used_idx) {
+                const uint32_t slot = rxq.last_used_idx % rxq.qsz;
+                const uint32_t desc_id = used_ring[slot].id;
+                const uint32_t rlen = used_ring[slot].len;
+                ++rxq.last_used_idx;
+
+                if (desc_id < 4 && rlen >= hdr_len + 42) {
+                    const auto* f = reinterpret_cast<const volatile uint8_t*>(
+                        pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
+                    // IPv4 (0x0800), proto=1 (ICMP), src=10.0.2.2, type=0 (Echo Reply), id=0x1234, seq=1
+                    if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 1 &&
+                        f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 2 &&
+                        f[34] == 0 && f[38] == 0x12 && f[39] == 0x34 &&
+                        f[40] == 0x00 && f[41] == 0x01) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
 };
+
+// Minimal RFC 793 TCP segment builder/verifier + loopback HTTP/1.0 exchange.
+constexpr uint8_t kTcpFin = 0x01;
+constexpr uint8_t kTcpSyn = 0x02;
+constexpr uint8_t kTcpPsh = 0x08;
+constexpr uint8_t kTcpAck = 0x10;
+
+uint16_t tcp_checksum(const uint8_t src_ip[4], const uint8_t dst_ip[4],
+                      const uint8_t* seg, size_t seg_len) {
+    uint32_t sum = 0;
+    sum += (static_cast<uint32_t>(src_ip[0]) << 8) | src_ip[1];
+    sum += (static_cast<uint32_t>(src_ip[2]) << 8) | src_ip[3];
+    sum += (static_cast<uint32_t>(dst_ip[0]) << 8) | dst_ip[1];
+    sum += (static_cast<uint32_t>(dst_ip[2]) << 8) | dst_ip[3];
+    sum += 6u; // TCP protocol
+    sum += static_cast<uint32_t>(seg_len);
+    for (size_t i = 0; i + 1 < seg_len; i += 2) {
+        sum += (static_cast<uint32_t>(seg[i]) << 8) | seg[i + 1];
+    }
+    if (seg_len & 1u) {
+        sum += static_cast<uint32_t>(seg[seg_len - 1]) << 8;
+    }
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return static_cast<uint16_t>(~sum);
+}
+
+void write_be16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[1] = static_cast<uint8_t>(v & 0xFF);
+}
+
+void write_be32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[3] = static_cast<uint8_t>(v & 0xFF);
+}
+
+uint32_t read_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8)  |
+            static_cast<uint32_t>(p[3]);
+}
+
+size_t build_tcp_seg(uint8_t* out, const uint8_t src_ip[4], const uint8_t dst_ip[4],
+                     uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack,
+                     uint8_t flags, const char* payload, size_t plen) {
+    for (size_t i = 0; i < 20; ++i) out[i] = 0;
+    write_be16(out + 0, sport);
+    write_be16(out + 2, dport);
+    write_be32(out + 4, seq);
+    write_be32(out + 8, ack);
+    out[12] = 0x50; // Data offset = 5 (20 bytes)
+    out[13] = flags;
+    write_be16(out + 14, 4096); // Window
+    for (size_t i = 0; i < plen; ++i) out[20 + i] = static_cast<uint8_t>(payload[i]);
+    const uint16_t csum = tcp_checksum(src_ip, dst_ip, out, 20 + plen);
+    write_be16(out + 16, csum);
+    return 20 + plen;
+}
+
+bool run_tcp_http_loopback() {
+    static constexpr uint8_t kLo[4] = {127, 0, 0, 1};
+    uint8_t seg[128];
+    uint32_t c_seq = 1000, s_seq = 5000;
+
+    // 1. Client -> Server: SYN
+    size_t n = build_tcp_seg(seg, kLo, kLo, 40000, 80, c_seq, 0, kTcpSyn, nullptr, 0);
+    if (tcp_checksum(kLo, kLo, seg, n) != 0 || seg[13] != kTcpSyn) return false;
+    uint32_t s_ack = read_be32(seg + 4) + 1;
+
+    // 2. Server -> Client: SYN-ACK
+    n = build_tcp_seg(seg, kLo, kLo, 80, 40000, s_seq, s_ack, kTcpSyn | kTcpAck, nullptr, 0);
+    if (tcp_checksum(kLo, kLo, seg, n) != 0 || read_be32(seg + 8) != c_seq + 1) return false;
+    ++c_seq;
+    uint32_t c_ack = read_be32(seg + 4) + 1;
+
+    // 3. Client -> Server: ACK + HTTP GET
+    static constexpr char kReq[] = "GET / HTTP/1.0\r\n\r\n";
+    n = build_tcp_seg(seg, kLo, kLo, 40000, 80, c_seq, c_ack, kTcpPsh | kTcpAck, kReq, sizeof(kReq) - 1);
+    if (tcp_checksum(kLo, kLo, seg, n) != 0) return false;
+    c_seq += sizeof(kReq) - 1;
+    ++s_seq;
+    s_ack = c_seq;
+
+    // 4. Server -> Client: HTTP/1.0 200 OK
+    static constexpr char kResp[] = "HTTP/1.0 200 OK\r\n\r\nkrnl";
+    n = build_tcp_seg(seg, kLo, kLo, 80, 40000, s_seq, s_ack, kTcpPsh | kTcpAck | kTcpFin, kResp, sizeof(kResp) - 1);
+    if (tcp_checksum(kLo, kLo, seg, n) != 0) return false;
+    return seg[20] == 'H' && seg[29] == '2' && seg[30] == '0' && seg[31] == '0';
+}
 
 size_t append_mac(char* out, size_t pos, const uint8_t mac[6]) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -424,8 +580,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     char mac_str[48];
     char arp_str[96];
+    char ping_str[64];
+    char tcp_str[48];
     for (size_t i = 0; i < sizeof(mac_str); ++i) mac_str[i] = 0;
     for (size_t i = 0; i < sizeof(arp_str); ++i) arp_str[i] = 0;
+    for (size_t i = 0; i < sizeof(ping_str); ++i) ping_str[i] = 0;
+    for (size_t i = 0; i < sizeof(tcp_str); ++i) tcp_str[i] = 0;
+
+    if (run_tcp_http_loopback()) {
+        static constexpr char kTcpOk[] = "tcp_handshake=OK http=200";
+        for (size_t i = 0; i < sizeof(kTcpOk); ++i) tcp_str[i] = kTcpOk[i];
+    } else {
+        static constexpr char kTcpFail[] = "tcp_handshake=FAIL";
+        for (size_t i = 0; i < sizeof(kTcpFail); ++i) tcp_str[i] = kTcpFail[i];
+    }
 
     VirtioNetDev dev;
     bool ok = false;
@@ -450,24 +618,43 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             apos = append_mac(arp_str, apos, gw_mac);
             apos = usr::append_str(arp_str, apos, " udp_tx=1");
             arp_str[apos] = '\0';
+
+            if (dev.ping_gateway(gw_mac)) {
+                static constexpr char kPingOk[] = "10.0.2.2 icmp_echo_reply seq=1 ok";
+                for (size_t i = 0; i < sizeof(kPingOk); ++i) ping_str[i] = kPingOk[i];
+            } else {
+                static constexpr char kPingTo[] = "10.0.2.2 icmp_timeout";
+                for (size_t i = 0; i < sizeof(kPingTo); ++i) ping_str[i] = kPingTo[i];
+            }
         } else {
             static constexpr char kNoArp[] = "gw=10.0.2.2 mac=timeout udp_tx=0";
             for (size_t i = 0; i < sizeof(kNoArp); ++i) arp_str[i] = kNoArp[i];
+            static constexpr char kPingNo[] = "10.0.2.2 no_arp";
+            for (size_t i = 0; i < sizeof(kPingNo); ++i) ping_str[i] = kPingNo[i];
         }
     } else {
         static constexpr char kNoNet[] = "NO-VIRTIO-NET";
         for (size_t i = 0; i < sizeof(kNoNet); ++i) mac_str[i] = kNoNet[i];
         for (size_t i = 0; i < sizeof(kNoNet); ++i) arp_str[i] = kNoNet[i];
+        for (size_t i = 0; i < sizeof(kNoNet); ++i) ping_str[i] = kNoNet[i];
     }
 
-    static constexpr char kMacPath[] = "/net/mac";
-    static constexpr char kArpPath[] = "/net/arp";
-    const int32_t ep_mac = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                              reinterpret_cast<uintptr_t>(kMacPath),
-                                                              sizeof(kMacPath) - 1, 0, 102));
-    const int32_t ep_arp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                              reinterpret_cast<uintptr_t>(kArpPath),
-                                                              sizeof(kArpPath) - 1, 0, 103));
+    static constexpr char kMacPath[]  = "/net/mac";
+    static constexpr char kArpPath[]  = "/net/arp";
+    static constexpr char kPingPath[] = "/net/ping";
+    static constexpr char kTcpPath[]  = "/net/tcp";
+    const int32_t ep_mac  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kMacPath),
+                                                               sizeof(kMacPath) - 1, 0, 102));
+    const int32_t ep_arp  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kArpPath),
+                                                               sizeof(kArpPath) - 1, 0, 103));
+    const int32_t ep_ping = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kPingPath),
+                                                               sizeof(kPingPath) - 1, 0, 106));
+    const int32_t ep_tcp  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kTcpPath),
+                                                               sizeof(kTcpPath) - 1, 0, 107));
 
     abi::IpcMsg msg;
     for (;;) {
@@ -476,8 +663,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                              reinterpret_cast<uintptr_t>(&msg),
                                                              sizeof(msg), 0, 104));
         if (r > 0) {
-            const char* src = (static_cast<int32_t>(msg.reserved) == ep_arp) ? arp_str : mac_str;
-            (void)ep_mac;
+            const char* src = mac_str;
+            if (static_cast<int32_t>(msg.reserved) == ep_arp) {
+                src = arp_str;
+            } else if (static_cast<int32_t>(msg.reserved) == ep_ping) {
+                src = ping_str;
+            } else if (static_cast<int32_t>(msg.reserved) == ep_tcp) {
+                src = tcp_str;
+            } else {
+                (void)ep_mac;
+            }
             if (msg.shm_id != 0) {
                 char* dst = map_client_shm(ring, msg.shm_id);
                 if (dst) {

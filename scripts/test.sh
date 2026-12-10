@@ -27,6 +27,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] hello from Plan 9 tmpfs!' \
         '\[sh\] \$ cat /net/mac' \
         '\[sh\] \$ cat /net/arp' \
+        '\[sh\] \$ ping 10\.0\.2\.2' \
+        '\[sh\] tcp_handshake=OK http=200' \
         '\[sh\] \$ ps' \
         '\[sh\] #0 cons-srv' \
         '\[sh\] \$ bind /my/note /tmp/note' \
@@ -90,6 +92,12 @@ for arch in "${TARGETS[@]}"; do
         fi
         if ! echo "${out}" | grep -Eq "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1"; then
             echo "FAIL (${arch}): missing real ARP reply / UDP TX output"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok"; then
+            echo "FAIL (${arch}): missing real ICMP Echo Reply output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1

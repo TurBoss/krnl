@@ -98,6 +98,10 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/mac");
     } else if (cmd_eq(cmd, "cat /net/arp")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/arp");
+    } else if (cmd_eq(cmd, "ping 10.0.2.2")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/ping");
+    } else if (cmd_eq(cmd, "cat /net/tcp")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/tcp");
     } else if (cmd_eq(cmd, "ps")) {
         const int32_t pfd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
         if (pfd >= 0) {
@@ -219,6 +223,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/mac");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/arp");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ping 10.0.2.2");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/tcp");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ps");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "bind /my/note /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "heaptest");
