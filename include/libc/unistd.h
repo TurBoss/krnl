@@ -12,6 +12,8 @@ typedef int32_t pid_t;
 ssize_t read(int fd, void* buf, size_t count);
 ssize_t write(int fd, const void* buf, size_t count);
 int close(int fd);
+int unlink(const char* path);
+int rename(const char* oldpath, const char* newpath);
 int pipe(int fds[2]);
 pid_t fork(void);
 pid_t getpid(void);
