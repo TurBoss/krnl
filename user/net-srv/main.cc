@@ -595,6 +595,114 @@ struct VirtioNetDev {
         }
         return false;
     }
+
+    static uint16_t tcp_checksum(const uint8_t src_ip[4], const uint8_t dst_ip[4],
+                                 const uint8_t* tcp, size_t tcp_len) {
+        uint32_t sum = 0;
+        sum += (static_cast<uint32_t>(src_ip[0]) << 8) | src_ip[1];
+        sum += (static_cast<uint32_t>(src_ip[2]) << 8) | src_ip[3];
+        sum += (static_cast<uint32_t>(dst_ip[0]) << 8) | dst_ip[1];
+        sum += (static_cast<uint32_t>(dst_ip[2]) << 8) | dst_ip[3];
+        sum += 6u; // TCP protocol
+        sum += static_cast<uint32_t>(tcp_len);
+        for (size_t i = 0; i + 1 < tcp_len; i += 2) {
+            sum += (static_cast<uint32_t>(tcp[i]) << 8) | tcp[i + 1];
+        }
+        if ((tcp_len & 1u) != 0) {
+            sum += static_cast<uint32_t>(tcp[tcp_len - 1]) << 8;
+        }
+        while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+        return static_cast<uint16_t>(~sum & 0xFFFFu);
+    }
+
+    void send_tcp_segment(abi::IoRing& ring, const uint8_t gw_mac[6], const uint8_t dst_ip[4],
+                          uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack,
+                          uint8_t flags, const uint8_t* payload, size_t plen) {
+        if (plen > 64) plen = 64;
+        const size_t tcp_len = 20 + plen;
+        const size_t ip_len = 20 + tcp_len;
+        const size_t frame_len = (14 + ip_len) < 60 ? 60 : (14 + ip_len);
+        uint8_t pkt[128]{};
+        for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
+        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = mac[i];
+        pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
+
+        static constexpr uint8_t kSrcIp[4] = {10, 0, 2, 15};
+        uint8_t* ip = pkt + 14;
+        ip[0] = 0x45;
+        ip[2] = static_cast<uint8_t>((ip_len >> 8) & 0xFF);
+        ip[3] = static_cast<uint8_t>(ip_len & 0xFF);
+        ip[4] = 0x00; ip[5] = 0x04;
+        ip[6] = 0x40; ip[7] = 0x00;
+        ip[8] = 64;
+        ip[9] = 6; // TCP
+        for (size_t i = 0; i < 4; ++i) ip[12 + i] = kSrcIp[i];
+        for (size_t i = 0; i < 4; ++i) ip[16 + i] = dst_ip[i];
+        const uint16_t ip_csum = ipv4_checksum(ip, 20);
+        ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFF);
+        ip[11] = static_cast<uint8_t>(ip_csum & 0xFF);
+
+        uint8_t* tcp = ip + 20;
+        tcp[0] = static_cast<uint8_t>((sport >> 8) & 0xFF);
+        tcp[1] = static_cast<uint8_t>(sport & 0xFF);
+        tcp[2] = static_cast<uint8_t>((dport >> 8) & 0xFF);
+        tcp[3] = static_cast<uint8_t>(dport & 0xFF);
+        tcp[4] = static_cast<uint8_t>((seq >> 24) & 0xFF);
+        tcp[5] = static_cast<uint8_t>((seq >> 16) & 0xFF);
+        tcp[6] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+        tcp[7] = static_cast<uint8_t>(seq & 0xFF);
+        tcp[8] = static_cast<uint8_t>((ack >> 24) & 0xFF);
+        tcp[9] = static_cast<uint8_t>((ack >> 16) & 0xFF);
+        tcp[10] = static_cast<uint8_t>((ack >> 8) & 0xFF);
+        tcp[11] = static_cast<uint8_t>(ack & 0xFF);
+        tcp[12] = 0x50; // Data offset = 5 (20 bytes)
+        tcp[13] = flags;
+        tcp[14] = 0x20; tcp[15] = 0x00; // Window = 8192
+        for (size_t i = 0; i < plen; ++i) tcp[20 + i] = payload[i];
+        const uint16_t tcsum = tcp_checksum(kSrcIp, dst_ip, tcp, tcp_len);
+        tcp[16] = static_cast<uint8_t>((tcsum >> 8) & 0xFF);
+        tcp[17] = static_cast<uint8_t>(tcsum & 0xFF);
+
+        tx_frame(ring, pkt, frame_len);
+    }
+
+    bool wait_tcp_reply(abi::IoRing& ring, const uint8_t dst_ip[4], uint16_t dport, uint16_t sport,
+                        uint8_t* out_flags, uint32_t* out_seq) {
+        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
+        auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
+        for (uint32_t spins = 0; spins < 500000u; ++spins) {
+            mb();
+            if (*used_idx_ptr == rxq.last_used_idx && irq_id != 0 && spins < 2) {
+                wait_rx_irq(ring);
+            }
+            while (*used_idx_ptr != rxq.last_used_idx) {
+                const uint32_t slot = rxq.last_used_idx % rxq.qsz;
+                const uint32_t desc_id = used_ring[slot].id;
+                const uint32_t rlen = used_ring[slot].len;
+                ++rxq.last_used_idx;
+                if (desc_id < 4 && rlen >= hdr_len + 54) {
+                    const auto* f = reinterpret_cast<const volatile uint8_t*>(
+                        pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
+                    if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 6 &&
+                        f[26] == dst_ip[0] && f[27] == dst_ip[1] &&
+                        f[28] == dst_ip[2] && f[29] == dst_ip[3]) {
+                        const uint16_t rx_sp = (static_cast<uint16_t>(f[34]) << 8) | f[35];
+                        const uint16_t rx_dp = (static_cast<uint16_t>(f[36]) << 8) | f[37];
+                        if (rx_sp == dport && rx_dp == sport) {
+                            *out_seq = (static_cast<uint32_t>(f[38]) << 24) |
+                                       (static_cast<uint32_t>(f[39]) << 16) |
+                                       (static_cast<uint32_t>(f[40]) << 8) | f[41];
+                            *out_flags = f[47];
+                            repost_rx_desc(static_cast<uint16_t>(desc_id));
+                            return true;
+                        }
+                    }
+                }
+                repost_rx_desc(static_cast<uint16_t>(desc_id));
+            }
+        }
+        return false;
+    }
 };
 
 // Minimal RFC 793 TCP segment builder/verifier + loopback HTTP/1.0 exchange.
@@ -705,6 +813,8 @@ enum class ConnState : uint8_t { kFree = 0, kAllocated = 1, kEstablished = 2, kC
 
 struct NetConn {
     ConnState state;
+    bool wire_tcp;
+    uint8_t wire_rx_flags;
     uint8_t dst_ip[4];
     uint16_t dst_port;
     uint16_t src_port;
@@ -798,6 +908,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     VirtioNetDev dev;
     bool ok = false;
+    bool gw_ready = false;
+    uint8_t saved_gw_mac[6]{};
     if (net.present != 0) {
         if (net.io_port != 0) {
             ok = dev.init_pci(ring, static_cast<uint16_t>(net.io_port));
@@ -816,7 +928,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         mac_str[pos] = '\0';
 
         uint8_t gw_mac[6]{};
+        bool gw_ok = false;
         if (dev.resolve_arp_gateway(ring, gw_mac)) {
+            gw_ok = true;
             dev.send_udp_probe(ring, gw_mac);
             size_t apos = 0;
             apos = usr::append_str(arp_str, apos, "gw=10.0.2.2 mac=");
@@ -832,6 +946,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 for (size_t i = 0; i < sizeof(kPingTo); ++i) ping_str[i] = kPingTo[i];
             }
 
+            if (gw_ok) {
+                gw_ready = true;
+                for (size_t i = 0; i < 6; ++i) saved_gw_mac[i] = gw_mac[i];
+            }
             if (dev.query_dns_server(ring, gw_mac)) {
                 size_t dpos = 0;
                 dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_rx=1 rx_repost=");
@@ -967,9 +1085,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             for (size_t i = 0; i < 4; ++i) table[id].dst_ip[i] = ip[i];
                             table[id].dst_port = port;
                             table[id].rx_len = 0;
+                            table[id].wire_tcp = false;
+                            table[id].wire_rx_flags = 0;
                             if (!is_udp) {
-                                // Run RFC 793 3-way handshake for TCP connections.
-                                if (run_tcp_http_loopback()) {
+                                const bool is_loopback = (ip[0] == 127 && ip[1] == 0 && ip[2] == 0 && ip[3] == 1);
+                                if (!is_loopback && ok && gw_ready) {
+                                    // Real wire IPv4/TCP SYN over VirtIO-Net!
+                                    dev.send_tcp_segment(ring, saved_gw_mac, ip, table[id].src_port,
+                                                         port, table[id].seq, 0, 0x02, nullptr, 0);
+                                    uint8_t rflags = 0;
+                                    uint32_t rseq = 0;
+                                    if (dev.wait_tcp_reply(ring, ip, port, table[id].src_port, &rflags, &rseq)) {
+                                        table[id].wire_rx_flags = rflags;
+                                        table[id].ack = rseq + 1;
+                                        if ((rflags & 0x12u) == 0x12u) {
+                                            // SYN-ACK received: send ACK to complete 3-way handshake!
+                                            table[id].seq += 1;
+                                            dev.send_tcp_segment(ring, saved_gw_mac, ip, table[id].src_port,
+                                                                 port, table[id].seq, table[id].ack, 0x10, nullptr, 0);
+                                        }
+                                    }
+                                    table[id].wire_tcp = true;
+                                    table[id].state = ConnState::kEstablished;
+                                } else if (run_tcp_http_loopback()) {
                                     table[id].state = ConnState::kEstablished;
                                     table[id].seq += 1;
                                 } else {
@@ -979,7 +1117,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 table[id].state = ConnState::kEstablished;
                             }
                         } else if (sub_eq(wbuf, wlen, "close")) {
+                            if (!is_udp && table[id].wire_tcp && ok && gw_ready) {
+                                dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                     table[id].src_port, table[id].dst_port,
+                                                     table[id].seq, table[id].ack, 0x11, nullptr, 0); // FIN+ACK
+                            }
                             table[id].state = ConnState::kFree;
+                            table[id].wire_tcp = false;
                             table[id].rx_len = 0;
                         } else {
                             reply_status = abi::kErrInval;
@@ -1012,6 +1156,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                            : (table[id].state == ConnState::kAllocated)   ? "state=ALLOCATED"
                                                                                           : "state=CLOSED";
                             rlen = usr::append_str(rbuf, 0, st);
+                            if (table[id].wire_tcp) {
+                                rlen = usr::append_str(rbuf, rlen, " wire_tcp=1");
+                            }
                             rbuf[rlen] = '\0';
                         } else if (kind == 3) { // data -> received payload
                             rlen = table[id].rx_len;

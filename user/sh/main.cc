@@ -423,10 +423,23 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cl_fd(udp_ctl);
         cl_fd(udp_clone);
 
+        int32_t w_clone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        char wcid[16]{};
+        shm_rd(w_clone, wcid, sizeof(wcid));
+        int32_t w_ctl = usr::open(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        wr_str(w_ctl, "connect 10.0.2.2!80");
+        char wctl_st[64]{};
+        shm_rd(w_ctl, wctl_st, sizeof(wctl_st));
+        wr_str(w_ctl, "close");
+        cl_fd(w_ctl);
+        cl_fd(w_clone);
+
         const bool tcp_ok = (cid[0] == '0' && http_rx[9] == '2' && http_rx[10] == '0' && http_rx[11] == '0');
         pos = 0;
         pos = usr::append_str(line, pos, tcp_ok ? "[sh] net_clone OK (tcp=200 udp=" : "[sh] net_clone FAIL (udp=");
         pos = usr::append_str(line, pos, udp_rx);
+        pos = usr::append_str(line, pos, " ");
+        pos = usr::append_str(line, pos, wctl_st);
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);

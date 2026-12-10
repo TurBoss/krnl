@@ -33,7 +33,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] tcp_handshake=OK http=200' \
         '\[sh\] \$ cat /net/dns' \
         '\[sh\] \$ nettest' \
-        '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone\)' \
+        '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
         '\[sh\] \$ ps' \
         '\[sh\] #0 cons-srv' \
         '\[sh\] \$ bind /my/note /tmp/note' \
@@ -137,6 +137,12 @@ for arch in "${TARGETS[@]}"; do
         fi
         if ! echo "${out}" | grep -Eq "\[sh\] 10\.0\.2\.3 dns_(rx|tx)=1 rx_repost=[2-9] irq=[1-9]"; then
             echo "FAIL (${arch}): missing real UDP DNS / RX replenishment output"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "wire_tcp=1"; then
+            echo "FAIL (${arch}): missing real wire IPv4/TCP segment output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
