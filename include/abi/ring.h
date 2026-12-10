@@ -64,6 +64,7 @@ enum class OpCode : uint8_t {
     kSetPrio     = 46, // gets/sets task nice value [-20..19] (handle=tid or 0=self, op_flags=nice or 0x7FFFFFFF=query)
     kSetAffinity = 47, // gets/sets task CPU affinity bitmask (handle=tid or 0=self, op_flags=mask or 0=query)
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
+    kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open) -> newfd
 };
 
 enum ProtFlags : uint32_t {

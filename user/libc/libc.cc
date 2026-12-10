@@ -7,6 +7,7 @@
 #include "libc/string.h"
 #include "libc/stdlib.h"
 #include "libc/stdio.h"
+#include "libc/poll.h"
 #include "abi/endian.h"
 #include "../common/ring_client.h"
 
@@ -265,6 +266,135 @@ int close(int fd) {
         return 0;
     }
     return static_cast<int>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 3)));
+}
+
+int dup2(int oldfd, int newfd) {
+    if (oldfd < 0 || newfd < 0) return -1;
+    const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kDup2,
+                                                                static_cast<uint32_t>(oldfd),
+                                                                0, 0, static_cast<uint32_t>(newfd), 2));
+    return (r < 0) ? -1 : static_cast<int>(r);
+}
+
+int chdir(const char* path) {
+    if (!path || path[0] == '\0') return -1;
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) {
+        r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kChdir, 0,
+                                                      reinterpret_cast<uintptr_t>(path),
+                                                      static_cast<uint32_t>(strlen(path)), 0, 2));
+    }
+    return (r == 0) ? 0 : -1;
+}
+
+char* getcwd(char* buf, size_t size) {
+    if (!buf || size < 2) return nullptr;
+    const int fd = open("/proc/cwd", O_RDONLY);
+    if (fd < 0) return nullptr;
+    const ssize_t n = read(fd, buf, size - 1);
+    close(fd);
+    if (n <= 0) return nullptr;
+    buf[n] = '\0';
+    return buf;
+}
+
+int execve(const char* path, char* const argv[], char* const envp[]) {
+    if (!path || path[0] == '\0') return -1;
+    struct stat st{};
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 52 || st.st_size > 98304) {
+        return -1;
+    }
+    const size_t total = static_cast<size_t>(st.st_size);
+    uint8_t* elf = static_cast<uint8_t*>(malloc(total));
+    if (!elf) return -1;
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        free(elf);
+        return -1;
+    }
+    size_t rtot = 0;
+    while (rtot < total) {
+        const size_t chunk = (total - rtot > 1536u) ? 1536u : (total - rtot);
+        const ssize_t n = read_at(fd, elf + rtot, chunk, static_cast<uint32_t>(rtot));
+        if (n <= 0) break;
+        rtot += static_cast<size_t>(n);
+    }
+    close(fd);
+    if (rtot != total) {
+        free(elf);
+        return -1;
+    }
+    if (envp != nullptr) {
+        char ebuf[256]{};
+        size_t ep = 0;
+        for (size_t i = 0; envp[i] != nullptr; ++i) {
+            if (ep > 0 && ep + 1 < sizeof(ebuf)) ebuf[ep++] = ' ';
+            const size_t l = strlen(envp[i]);
+            for (size_t j = 0; j < l && ep + 1 < sizeof(ebuf); ++j) ebuf[ep++] = envp[i][j];
+        }
+        ebuf[ep] = '\0';
+        const int efd = open("/proc/env", O_WRONLY);
+        if (efd >= 0) {
+            write(efd, ebuf, ep);
+            close(efd);
+        }
+    }
+    char abuf[128]{};
+    size_t ap = 0;
+    if (argv != nullptr) {
+        for (size_t i = 0; argv[i] != nullptr; ++i) {
+            if (ap > 0 && ap + 1 < sizeof(abuf)) abuf[ap++] = ' ';
+            const size_t l = strlen(argv[i]);
+            for (size_t j = 0; j < l && ap + 1 < sizeof(abuf); ++j) abuf[ap++] = argv[i][j];
+        }
+    }
+    abuf[ap] = '\0';
+
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kExec, 0,
+                                reinterpret_cast<uintptr_t>(elf),
+                                static_cast<uint32_t>(rtot),
+                                abi::kSpawnElfBuf, 2);
+    if (ap > 0) {
+        sq.aux[0] = reinterpret_cast<uintptr_t>(abuf);
+        sq.aux[1] = static_cast<uint64_t>(ap);
+    }
+    usr::ring_call(libc_ring(), sq);
+    free(elf);
+    return -1;
+}
+
+int execv(const char* path, char* const argv[]) {
+    return execve(path, argv, nullptr);
+}
+
+int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
+    if (!fds || nfds == 0 || nfds > 8) return -1;
+    abi::PollFd kfds[8]{};
+    for (nfds_t i = 0; i < nfds; ++i) {
+        int raw_fd = fds[i].fd;
+        if (raw_fd >= kSockFdBase && raw_fd < kSockFdBase + kMaxSocks) {
+            const SockSlot& s = g_socks[raw_fd - kSockFdBase];
+            raw_fd = s.used ? ((s.listen_fd >= 0) ? s.listen_fd : s.data_fd) : -1;
+        }
+        kfds[i].fd = raw_fd;
+        kfds[i].events = static_cast<uint16_t>(fds[i].events);
+        kfds[i].revents = 0;
+    }
+    const int max_tries = (timeout_ms > 0) ? (timeout_ms / 10 + 1) : ((timeout_ms < 0) ? 100 : 1);
+    for (int t = 0; t < max_tries; ++t) {
+        const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0,
+                                                                    reinterpret_cast<uintptr_t>(kfds),
+                                                                    static_cast<uint32_t>(nfds), 0, 2));
+        if (r < 0) return -1;
+        if (r > 0 || t + 1 >= max_tries) {
+            for (nfds_t i = 0; i < nfds; ++i) {
+                fds[i].revents = static_cast<short>(kfds[i].revents);
+            }
+            return static_cast<int>(r);
+        }
+        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 2));
+    }
+    return 0;
 }
 
 int stat(const char* path, struct stat* st) {

@@ -2449,6 +2449,37 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+int32_t handle_dup2(Task* t, const abi::Sqe& sqe) {
+    const uint32_t oldfd = sqe.handle;
+    const uint32_t newfd = sqe.op_flags;
+    if (oldfd >= kMaxFds || newfd >= kMaxFds || t->fds[oldfd].kind == FdKind::kNone) {
+        return abi::kErrBadFd;
+    }
+    if (oldfd == newfd) {
+        return static_cast<int32_t>(newfd);
+    }
+    if (t->fds[newfd].kind != FdKind::kNone) {
+        abi::Sqe cl{};
+        cl.handle = newfd;
+        handle_close(t, cl);
+    }
+    const FdEntry src = t->fds[oldfd];
+    t->fds[newfd] = src;
+    if (src.kind == FdKind::kPipeRead && src.service_idx < kMaxPipes && g_pipes[src.service_idx].active) {
+        ++g_pipes[src.service_idx].read_open;
+    } else if (src.kind == FdKind::kPipeWrite && src.service_idx < kMaxPipes && g_pipes[src.service_idx].active) {
+        ++g_pipes[src.service_idx].write_open;
+    } else if (src.kind == FdKind::kSocket) {
+        if (src.service_idx < kMaxPipes && g_pipes[src.service_idx].active) {
+            ++g_pipes[src.service_idx].read_open;
+        }
+        if (src.server_fid < kMaxPipes && g_pipes[src.server_fid].active) {
+            ++g_pipes[src.server_fid].write_open;
+        }
+    }
+    return static_cast<int32_t>(newfd);
+}
+
 int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
     const size_t count = sqe.len;
     if (count == 0 || count > 8) {
@@ -4291,6 +4322,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         case abi::OpCode::kUnshare:
             return handle_unshare(t);
+        case abi::OpCode::kDup2:
+            return handle_dup2(t, sqe);
         case abi::OpCode::kSetAffinity: {
             Task* target = (sqe.handle == 0 || sqe.handle == 0xFFFFFFFFu) ? t : find_task_by_id(sqe.handle);
             if (!target) return abi::kErrNoEnt;

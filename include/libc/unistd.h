@@ -12,10 +12,15 @@ typedef int32_t pid_t;
 ssize_t read(int fd, void* buf, size_t count);
 ssize_t write(int fd, const void* buf, size_t count);
 int close(int fd);
+int dup2(int oldfd, int newfd);
+int chdir(const char* path);
+char* getcwd(char* buf, size_t size);
 int unlink(const char* path);
 int rename(const char* oldpath, const char* newpath);
 int pipe(int fds[2]);
 pid_t fork(void);
+int execv(const char* path, char* const argv[]);
+int execve(const char* path, char* const argv[], char* const envp[]);
 pid_t getpid(void);
 void _exit(int status) __attribute__((noreturn));
 

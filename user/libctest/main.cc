@@ -7,6 +7,7 @@
 #include "libc/sys/stat.h"
 #include "libc/sys/socket.h"
 #include "libc/sys/wait.h"
+#include "libc/poll.h"
 #include "abi/endian.h"
 
 extern "C" int main(void) {
@@ -143,5 +144,52 @@ extern "C" int main(void) {
         }
     }
 
-    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok) ? 0 : 1;
+    // 7. POSIX poll() + chdir()/getcwd() + fork()+dup2()+execv() from disk (/fs/bin/wc).
+    bool exec_ok = false;
+    {
+        int in_p[2] = {-1, -1};
+        int out_p[2] = {-1, -1};
+        char cwd_buf[64]{};
+        const bool cd_ok = (chdir("/nonexistent") != 0 && chdir("/fs") == 0 &&
+                            getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr && strcmp(cwd_buf, "/fs") == 0 &&
+                            chdir("/") == 0);
+        if (cd_ok && pipe(in_p) == 0 && pipe(out_p) == 0) {
+            struct pollfd pfd{};
+            pfd.fd = in_p[1];
+            pfd.events = POLLOUT;
+            const bool poll_out = (poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLOUT) != 0);
+            write(in_p[1], "hello world", 11);
+            close(in_p[1]);
+            pfd.fd = in_p[0];
+            pfd.events = POLLIN;
+            const bool poll_in = (poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN) != 0);
+
+            const pid_t cpid = fork();
+            if (cpid == 0) {
+                dup2(in_p[0], 0);
+                dup2(out_p[1], 1);
+                close(in_p[0]);
+                close(out_p[0]);
+                close(out_p[1]);
+                char* const argv[] = {const_cast<char*>("/fs/bin/wc"), nullptr};
+                execv("/fs/bin/wc", argv);
+                _exit(127);
+            }
+            close(in_p[0]);
+            close(out_p[1]);
+            if (cpid > 0) {
+                int st = -1;
+                waitpid(cpid, &st, 0);
+                char obuf[64]{};
+                const ssize_t on = read(out_p[0], obuf, sizeof(obuf) - 1);
+                close(out_p[0]);
+                exec_ok = (poll_out && poll_in && st == 0 && on > 0 &&
+                           strncmp(obuf, "lines=1 words=2 bytes=11", 24) == 0);
+            } else {
+                close(out_p[0]);
+            }
+        }
+    }
+
+    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok) ? 0 : 1;
 }
