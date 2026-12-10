@@ -11,8 +11,9 @@ ifeq ($(ARCH),riscv64)
   PLATFORM    ?= qemu-virt
   TRIPLE      := riscv64-unknown-none-elf
   USER_TRIPLE := riscv64-unknown-none-elf
-  ARCHFLAGS   := -march=rv64imac -mabi=lp64 -mcmodel=medany
-  USER_AFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
+  ARCHFLAGS       := -march=rv64imac -mabi=lp64 -mcmodel=medany
+  USER_AFLAGS     := -march=rv64imac -mabi=lp64 -mcmodel=medany
+  USER_PIE_AFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
   USER_LD     := user/user64.ld
   QEMU        := qemu-system-riscv64
   QEMUFLAGS   := -machine virt -smp 2 -nographic -bios default -m 128M \
@@ -25,8 +26,9 @@ else ifeq ($(ARCH),aarch64)
   PLATFORM    ?= qemu-virt
   TRIPLE      := aarch64-unknown-none-elf
   USER_TRIPLE := aarch64-unknown-none-elf
-  ARCHFLAGS   := -mcpu=cortex-a57 -mgeneral-regs-only
-  USER_AFLAGS := -mcpu=cortex-a57 -mgeneral-regs-only
+  ARCHFLAGS       := -mcpu=cortex-a57 -mgeneral-regs-only
+  USER_AFLAGS     := -mcpu=cortex-a57 -mgeneral-regs-only
+  USER_PIE_AFLAGS := -mcpu=cortex-a57 -mgeneral-regs-only
   USER_LD     := user/user64.ld
   QEMU        := qemu-system-aarch64
   QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp 2 -nographic -m 128M \
@@ -39,8 +41,9 @@ else ifeq ($(ARCH),x86)
   PLATFORM    ?= pc-bios
   TRIPLE      := i686-unknown-none-elf
   USER_TRIPLE := i686-unknown-none-elf
-  ARCHFLAGS   := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
-  USER_AFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  ARCHFLAGS       := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  USER_AFLAGS     := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  USER_PIE_AFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-i386
   QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M \
@@ -52,8 +55,9 @@ else ifeq ($(ARCH),ppc32)
   PLATFORM    ?= mac99
   TRIPLE      := powerpc-unknown-none-elf
   USER_TRIPLE := powerpc-unknown-none-elf
-  ARCHFLAGS   := -mcpu=7400 -msoft-float -mbig-endian
-  USER_AFLAGS := -mcpu=7400 -msoft-float -mbig-endian
+  ARCHFLAGS       := -mcpu=7400 -msoft-float -mbig-endian
+  USER_AFLAGS     := -mcpu=7400 -msoft-float -mbig-endian
+  USER_PIE_AFLAGS := -mcpu=7400 -msoft-float -mbig-endian
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-ppc
   QEMUFLAGS   := -machine mac99 -nographic -m 128M
@@ -61,8 +65,9 @@ else ifeq ($(ARCH),mips64)
   PLATFORM    ?= sgi-ip32
   TRIPLE      := mips64-unknown-none-elf
   USER_TRIPLE := mips64-unknown-none-elf
-  ARCHFLAGS   := -march=mips4 -mabi=64 -msoft-float -EB -mno-abicalls -G 0
-  USER_AFLAGS := -march=mips4 -mabi=64 -msoft-float -EB -mno-abicalls -G 0
+  ARCHFLAGS       := -march=mips4 -mabi=64 -msoft-float -EB -mno-abicalls -G 0
+  USER_AFLAGS     := -march=mips4 -mabi=64 -msoft-float -EB -mno-abicalls -G 0
+  USER_PIE_AFLAGS := -march=mips4 -mabi=64 -msoft-float -EB -G 0
   USER_LD     := user/user64.ld
   GXEMUL      := gxemul
   GXEMULFLAGS := -E sgi -e ip32 -M 64 -q
@@ -70,8 +75,9 @@ else ifeq ($(ARCH),x86_64)
   PLATFORM    ?= efi
   TRIPLE      := x86_64-unknown-windows
   USER_TRIPLE := x86_64-unknown-none-elf
-  ARCHFLAGS   := -mno-red-zone -mno-stack-arg-probe -mno-mmx -mno-sse -mno-sse2 -msoft-float
-  USER_AFLAGS := -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float -mcmodel=large
+  ARCHFLAGS       := -mno-red-zone -mno-stack-arg-probe -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  USER_AFLAGS     := -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float -mcmodel=large
+  USER_PIE_AFLAGS := -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float -mcmodel=small
   USER_LD     := user/user64.ld
   OVMF        ?= /usr/share/qemu/edk2-x86_64-code.fd
   QEMU        := qemu-system-x86_64
@@ -136,6 +142,23 @@ USER_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
+USER_PIE_CXXFLAGS := \
+	--target=$(USER_TRIPLE) \
+	$(USER_PIE_AFLAGS) \
+	-ffreestanding \
+	-fPIE \
+	-Iinclude \
+	-Wall -Wextra -Werror \
+	-std=c++20 \
+	-O2 \
+	-fno-exceptions \
+	-fno-rtti \
+	-fno-threadsafe-statics \
+	-fno-use-cxa-atexit \
+	-nostdinc++ \
+	-ffunction-sections \
+	-fdata-sections
+
 ifeq ($(INTERACTIVE),1)
 USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
 endif
@@ -163,7 +186,8 @@ USER_ELFS := \
 	$(USER_DIR)/rshd.elf \
 	$(USER_DIR)/tail.elf \
 	$(USER_DIR)/syslogd.elf \
-	$(USER_DIR)/nc.elf
+	$(USER_DIR)/nc.elf \
+	$(USER_DIR)/pietest.elf
 
 .PHONY: all run test clean
 
@@ -336,6 +360,11 @@ $(USER_DIR)/nc.elf: user/nc/main.cc user/common/ring_client.h include/abi/ring.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nc.o $(USER_LIB)
+
+$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h user/user_pie.ld
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIE_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
+	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)

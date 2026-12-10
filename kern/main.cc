@@ -2532,7 +2532,8 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     if (!is_server) g_seen_client_task = true;
     t.state = TaskState::kRunnable;
 
-    const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size);
+    const hal::VirtAddr pie_bias = boot.user_vbase + 0x40000 + ((t.id & 7u) * 0x10000);
+    const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size, pie_bias);
     if (!elf.ok) {
         g_hal->aspace_destroy(aspace);
         t.state = TaskState::kUnused;
@@ -2655,7 +2656,8 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         if (!mod) return abi::kErrNoEnt;
         const hal::AspaceId aspace = g_hal->aspace_create();
         if (aspace == hal::kInvalidAspace) return abi::kErrNoMem;
-        const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size);
+        const hal::VirtAddr pie_bias = g_boot->user_vbase + 0x40000;
+        const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size, pie_bias);
         if (!elf.ok) {
             g_hal->aspace_destroy(aspace);
             return abi::kErrNoMem;
@@ -3397,7 +3399,8 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     const hal::AspaceId new_aspace = g_hal->aspace_create();
     if (new_aspace == hal::kInvalidAspace) return abi::kErrNoMem;
 
-    const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, new_aspace, elf_data, elf_size);
+    const hal::VirtAddr pie_bias = g_boot->user_vbase + 0x40000 + (((t->id + 1u) & 7u) * 0x10000);
+    const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, new_aspace, elf_data, elf_size, pie_bias);
     if (!elf.ok) {
         g_hal->aspace_destroy(new_aspace);
         return abi::kErrInval;
@@ -4144,7 +4147,8 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     if (aspace == hal::kInvalidAspace) {
         return false;
     }
-    const kern::ElfLoadResult loaded = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size);
+    const hal::VirtAddr pie_bias = boot.user_vbase + 0x40000 + ((id & 7u) * 0x10000);
+    const kern::ElfLoadResult loaded = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size, pie_bias);
     if (!loaded.ok) {
         g_hal->aspace_destroy(aspace);
         return false;

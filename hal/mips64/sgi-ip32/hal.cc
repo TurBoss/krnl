@@ -289,6 +289,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
     f->gpr[4]  = static_cast<uint64_t>(arg0);    // $a0
+    f->gpr[25] = static_cast<uint64_t>(entry);   // $t9 (MIPS64 PIC entry)
     f->gpr[29] = static_cast<uint64_t>(user_sp); // $sp
     f->epc     = static_cast<uint64_t>(entry);
     f->status  = kUserStatus;

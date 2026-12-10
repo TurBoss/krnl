@@ -1,0 +1,49 @@
+ENTRY(_start)
+
+SECTIONS
+{
+    . = 0x0;
+
+    .text : ALIGN(4096) {
+        *(.text.user_entry)
+        *(.text .text.*)
+    }
+
+    . = ALIGN(4096);
+    .rodata : ALIGN(4096) {
+        *(.rodata .rodata.* .srodata .srodata.*)
+    }
+    .rela.dyn : { *(.rela.dyn) }
+    .rel.dyn  : { *(.rel.dyn) }
+
+    . = ALIGN(4096);
+    .dynamic : ALIGN(4096) {
+        *(.dynamic)
+    }
+
+    .data.rel.ro : {
+        *(.data.rel.ro .data.rel.ro.*)
+    }
+
+    .got : {
+        *(.got .got.*)
+    }
+
+    .data : {
+        *(.data .data.* .sdata .sdata.*)
+    }
+
+    .bss : {
+        *(.bss .bss.* .sbss .sbss.* COMMON)
+    }
+
+    /DISCARD/ : {
+        *(.eh_frame)
+        *(.comment)
+        *(.note.*)
+        *(.MIPS.abiflags)
+        *(.MIPS.options)
+        *(.reginfo)
+        *(.pdr)
+    }
+}

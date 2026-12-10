@@ -122,3 +122,10 @@ g_mod_syslogd_end:
 g_mod_nc_start:
     .incbin "nc.elf"
 g_mod_nc_end:
+
+.balign 16
+.global g_mod_pietest_start
+.global g_mod_pietest_end
+g_mod_pietest_start:
+    .incbin "pietest.elf"
+g_mod_pietest_end:

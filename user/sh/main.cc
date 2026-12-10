@@ -1087,6 +1087,64 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                        : "[sh] socketpair FAIL\n");
 }
 
+[[gnu::noinline]] void run_pietest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "pietest";
+    static char out1[96];
+    static char out2[96];
+    auto run_once = [&](char* dst, size_t cap) -> int32_t {
+        dst[0] = '\0';
+        int32_t p[2] = {-1, -1};
+        if (usr::pipe(ring, p) != 0) return -1;
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                    reinterpret_cast<uintptr_t>(kMod),
+                                    sizeof(kMod) - 1, 0u, 223);
+        sp.aux[2] = (1ULL << 32) | (0xFFFFULL << 16) | static_cast<uint64_t>(p[1]);
+        const int32_t tid = usr::ring_call(ring, sp);
+        usr::close(ring, p[1]);
+        if (tid < 0) {
+            usr::close(ring, p[0]);
+            return -1;
+        }
+        size_t pos = 0;
+        for (int tries = 0; tries < 64 && pos + 1 < cap; ++tries) {
+            const int32_t n = usr::p9_read(ring, p[0], dst + pos, cap - 1 - pos);
+            if (n == abi::kErrAgain) continue;
+            if (n <= 0) break;
+            pos += static_cast<size_t>(n);
+        }
+        dst[pos] = '\0';
+        usr::close(ring, p[0]);
+        return usr::wait(ring, tid);
+    };
+    const int32_t rc1 = run_once(out1, sizeof(out1));
+    const int32_t rc2 = run_once(out2, sizeof(out2));
+    auto has_sub = [](const char* s, const char* sub) -> bool {
+        const size_t n = usr::cstr_len(sub);
+        for (size_t i = 0; s[i] != '\0'; ++i) {
+            bool match = true;
+            for (size_t j = 0; j < n; ++j) {
+                if (s[i + j] != sub[j]) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+    const bool reloc_ok = (rc1 == 0 && rc2 == 0 &&
+                           has_sub(out1, "tag=PIE_OK fn=42") &&
+                           has_sub(out2, "tag=PIE_OK fn=42"));
+    bool diff_base = false;
+    if (reloc_ok) {
+        size_t i = 0;
+        while (out1[i] != '\0' || out2[i] != '\0') {
+            if (out1[i] != out2[i]) { diff_base = true; break; }
+            ++i;
+        }
+    }
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             (reloc_ok && diff_base) ? "[sh] pie OK (reloc=OK dynamic_base=OK exit=0)\n"
+                                     : "[sh] pie FAIL\n");
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -1802,6 +1860,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_mmaptest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "socktest")) {
         run_socktest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "pietest")) {
+        run_pietest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "rtctest")) {
         run_rtctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "dmesg")) {
@@ -2842,6 +2902,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mmaptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "socktest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pietest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
