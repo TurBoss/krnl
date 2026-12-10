@@ -1,0 +1,297 @@
+#include "hal/hal.hpp"
+
+extern "C" {
+extern char _trap_stack_top[];
+extern char _user_start[];
+extern char _user_bss_start[];
+extern char _user_bss_end[];
+extern char _user_stack_top[];
+extern char _user_region_end[];
+
+void user_main();
+void hal_trap_entry();
+[[noreturn]] void hal_enter_user_mode_asm(uintptr_t entry,
+                                          uintptr_t user_sp,
+                                          uintptr_t trap_stack_top);
+}
+
+namespace {
+
+// QEMU virt 16550A UART MMIO base address.
+constexpr uintptr_t kUartBase = 0x10000000;
+constexpr uintptr_t kUartThr = kUartBase + 0x00;
+constexpr uintptr_t kUartLsr = kUartBase + 0x05;
+constexpr uint8_t kUartLsrThre = 1u << 5;
+
+// QEMU virt aclint-mtimer timebase frequency (10 MHz).
+constexpr uint64_t kQemuVirtTimerHz = 10'000'000ULL;
+
+// RISC-V CSR / PTE constants.
+constexpr uint64_t kPteV = 1ULL << 0;
+constexpr uint64_t kPteR = 1ULL << 1;
+constexpr uint64_t kPteW = 1ULL << 2;
+constexpr uint64_t kPteX = 1ULL << 3;
+constexpr uint64_t kPteU = 1ULL << 4;
+constexpr uint64_t kPteA = 1ULL << 6;
+constexpr uint64_t kPteD = 1ULL << 7;
+
+constexpr uint64_t kSatpModeSv39 = 8ULL << 60;
+constexpr uint64_t kSstatusSum = 1ULL << 18;
+constexpr uint64_t kSieStie = 1ULL << 5;
+
+constexpr uint64_t kScauseInterrupt = 1ULL << 63;
+constexpr uint64_t kScauseSTimer = kScauseInterrupt | 5ULL;
+constexpr uint64_t kScauseUmodeEcall = 8ULL;
+
+alignas(4096) uint64_t g_pt_l2[512];
+alignas(4096) uint64_t g_pt_l1[512];
+
+const hal::KernelCallbacks* g_callbacks = nullptr;
+
+struct TrapFrame {
+    uintptr_t ra;
+    uintptr_t sp;
+    uintptr_t gp;
+    uintptr_t tp;
+    uintptr_t t0;
+    uintptr_t t1;
+    uintptr_t t2;
+    uintptr_t s0;
+    uintptr_t s1;
+    uintptr_t a0;
+    uintptr_t a1;
+    uintptr_t a2;
+    uintptr_t a3;
+    uintptr_t a4;
+    uintptr_t a5;
+    uintptr_t a6;
+    uintptr_t a7;
+    uintptr_t s2;
+    uintptr_t s3;
+    uintptr_t s4;
+    uintptr_t s5;
+    uintptr_t s6;
+    uintptr_t s7;
+    uintptr_t s8;
+    uintptr_t s9;
+    uintptr_t s10;
+    uintptr_t s11;
+    uintptr_t t3;
+    uintptr_t t4;
+    uintptr_t t5;
+    uintptr_t t6;
+    uintptr_t sepc;
+    uintptr_t sstatus;
+    uintptr_t scause;
+    uintptr_t stval;
+};
+
+inline uint8_t mmio_read8(uintptr_t addr) {
+    return *reinterpret_cast<volatile uint8_t*>(addr);
+}
+
+inline void mmio_write8(uintptr_t addr, uint8_t val) {
+    *reinterpret_cast<volatile uint8_t*>(addr) = val;
+}
+
+void uart_putc_raw(char c) {
+    while ((mmio_read8(kUartLsr) & kUartLsrThre) == 0) {
+    }
+    mmio_write8(kUartThr, static_cast<uint8_t>(c));
+}
+
+void console_putc(char c) {
+    if (c == '\n') {
+        uart_putc_raw('\r');
+    }
+    uart_putc_raw(c);
+}
+
+void console_write(const char* str, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        console_putc(str[i]);
+    }
+}
+
+uint64_t timer_now() {
+    uint64_t t;
+    asm volatile("rdtime %0" : "=r"(t));
+    return t;
+}
+
+// SBI TIME extension: EID = 0x54494d45 ("TIME"), FID = 0 (sbi_set_timer).
+void timer_set_next(uint64_t deadline_ticks) {
+    register uintptr_t a0 asm("a0") = static_cast<uintptr_t>(deadline_ticks);
+    register uintptr_t a6 asm("a6") = 0;
+    register uintptr_t a7 asm("a7") = 0x54494d45;
+    asm volatile("ecall"
+                 : "+r"(a0)
+                 : "r"(a6), "r"(a7)
+                 : "memory");
+}
+
+void register_callbacks(const hal::KernelCallbacks* callbacks) {
+    g_callbacks = callbacks;
+}
+
+bool user_range_valid(hal::VirtAddr addr, size_t len) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(_user_start);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(_user_region_end);
+    if (addr < base || addr > end) {
+        return false;
+    }
+    if (len > end - addr) {
+        return false;
+    }
+    return true;
+}
+
+bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
+    if (!user_range_valid(src_user, len)) {
+        return false;
+    }
+    asm volatile("csrs sstatus, %0" : : "r"(kSstatusSum) : "memory");
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(src_user);
+    for (size_t i = 0; i < len; ++i) {
+        d[i] = s[i];
+    }
+    asm volatile("csrc sstatus, %0" : : "r"(kSstatusSum) : "memory");
+    return true;
+}
+
+bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
+    if (!user_range_valid(dst_user, len)) {
+        return false;
+    }
+    asm volatile("csrs sstatus, %0" : : "r"(kSstatusSum) : "memory");
+    auto* d = reinterpret_cast<uint8_t*>(dst_user);
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < len; ++i) {
+        d[i] = s[i];
+    }
+    asm volatile("csrc sstatus, %0" : : "r"(kSstatusSum) : "memory");
+    return true;
+}
+
+[[noreturn]] void halt() {
+    for (;;) {
+        asm volatile("wfi");
+    }
+}
+
+// SBI System Reset Extension (SRST): EID = 0x53525354 ("SRST"), FID = 0.
+[[noreturn]] void shutdown() {
+    register uintptr_t a0 asm("a0") = 0;          // SBI_SRST_RESET_TYPE_SHUTDOWN
+    register uintptr_t a1 asm("a1") = 0;          // SBI_SRST_RESET_REASON_NONE
+    register uintptr_t a6 asm("a6") = 0;          // FID = 0 (system_reset)
+    register uintptr_t a7 asm("a7") = 0x53525354; // EID = SRST
+    asm volatile("ecall"
+                 : "+r"(a0), "+r"(a1)
+                 : "r"(a6), "r"(a7)
+                 : "memory");
+    halt();
+}
+
+void enter_user_mode(hal::VirtAddr entry, hal::VirtAddr user_sp) {
+    // Enable Supervisor Timer Interrupts before entering U-mode.
+    asm volatile("csrs sie, %0" : : "r"(kSieStie));
+    hal_enter_user_mode_asm(entry, user_sp,
+                            reinterpret_cast<uintptr_t>(_trap_stack_top));
+}
+
+uint64_t make_pte(uintptr_t phys, uint64_t flags) {
+    return ((static_cast<uint64_t>(phys) >> 12) << 10) | flags;
+}
+
+void init_sv39_mmu() {
+    // L2[0]: 1 GiB identity map for MMIO [0x00000000, 0x40000000), supervisor-only (U=0).
+    g_pt_l2[0] = make_pte(0x00000000, kPteV | kPteR | kPteW | kPteA | kPteD);
+
+    // L2[2]: points to L1 covering [0x80000000, 0xc0000000).
+    g_pt_l2[2] = make_pte(reinterpret_cast<uintptr_t>(g_pt_l1), kPteV);
+
+    // L1[1]: 2 MiB identity map for kernel + HAL [0x80200000, 0x80400000), supervisor-only (U=0).
+    g_pt_l1[1] = make_pte(0x80200000, kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
+
+    // L1[2]: 2 MiB identity map for isolated user process [0x80400000, 0x80600000), user-accessible (U=1).
+    g_pt_l1[2] = make_pte(0x80400000, kPteV | kPteR | kPteW | kPteX | kPteU | kPteA | kPteD);
+
+    const uint64_t satp = kSatpModeSv39 | (reinterpret_cast<uintptr_t>(g_pt_l2) >> 12);
+    asm volatile("sfence.vma" ::: "memory");
+    asm volatile("csrw satp, %0" : : "r"(satp) : "memory");
+    asm volatile("sfence.vma" ::: "memory");
+}
+
+void zero_user_bss() {
+    for (char* p = _user_bss_start; p < _user_bss_end; ++p) {
+        *p = 0;
+    }
+}
+
+} // namespace
+
+extern "C" void hal_trap_handler(TrapFrame* frame) {
+    if (frame->scause == kScauseSTimer) {
+        if (g_callbacks && g_callbacks->on_timer_tick) {
+            g_callbacks->on_timer_tick();
+        }
+        return;
+    }
+
+    if (frame->scause == kScauseUmodeEcall) {
+        frame->sepc += 4;
+        if (g_callbacks && g_callbacks->on_syscall) {
+            intptr_t res = g_callbacks->on_syscall(frame->a7, frame->a0, frame->a1, frame->a2);
+            frame->a0 = static_cast<uintptr_t>(res);
+        } else {
+            frame->a0 = static_cast<uintptr_t>(-1);
+        }
+        return;
+    }
+
+    if (g_callbacks && g_callbacks->on_user_fault) {
+        g_callbacks->on_user_fault(frame->scause, frame->sepc, frame->stval);
+    }
+    halt();
+}
+
+extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
+    // Zero user BSS while still in bare physical mode, then enable Sv39 isolation.
+    zero_user_bss();
+    init_sv39_mmu();
+
+    // Install trap vector and mark sscratch = 0 (currently in S-mode).
+    asm volatile("csrw sscratch, zero");
+    asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)));
+
+    const hal::HalOps ops{
+        .console_putc = console_putc,
+        .console_write = console_write,
+        .timer_now = timer_now,
+        .timer_set_next = timer_set_next,
+        .register_callbacks = register_callbacks,
+        .copy_from_user = copy_from_user,
+        .copy_to_user = copy_to_user,
+        .enter_user_mode = enter_user_mode,
+        .halt = halt,
+        .shutdown = shutdown,
+    };
+
+    const hal::BootInfo boot{
+        .abi_version = hal::kAbiVersion,
+        .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
+        .boot_cpu_id = static_cast<hal::CpuId>(hart_id),
+        .reserved = 0,
+        .platform_blob = static_cast<hal::PhysAddr>(dtb_addr),
+        .timer_freq_hz = kQemuVirtTimerHz,
+        .init_user_entry = reinterpret_cast<hal::VirtAddr>(&user_main),
+        .init_user_stack = reinterpret_cast<hal::VirtAddr>(_user_stack_top),
+        .init_user_base = reinterpret_cast<hal::VirtAddr>(_user_start),
+        .init_user_size = static_cast<size_t>(_user_region_end - _user_start),
+        .arch_name = "riscv64",
+        .platform_name = "qemu-virt",
+    };
+
+    ukernel_main(ops, boot);
+}

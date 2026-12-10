@@ -1,0 +1,64 @@
+# krnl
+
+A high-performance, **multi-server, multi-kernel** operating system focused on **minimalism, portability, and security**.
+
+## Goals
+
+- **Minimalism:** Keep the trusted computing base (TCB) as small and auditable as possible.
+- **Portability:** Run a single microkernel per ISA across widely varying hardware platforms—from modern RISC-V, ARM64, and x86_64 machines to classic workstation architectures such as SGI MIPS.
+- **Security:** Enforce strong isolation via capability-based IPC and isolated user-space servers.
+- **Performance:** Zero-overhead HAL invocation, fast register-passing IPC, and lock-free/shared-nothing multi-kernel scaling across cores.
+
+## Architecture
+
+### 1. Pre-loaded HAL (Hardware Abstraction Layer)
+A thin, board- and platform-specific HAL is pre-loaded at boot and runs at the **same privilege level** as the microkernel. Because it shares the microkernel's privilege level, the microkernel calls into it directly (with zero trap/mode-switch overhead) through a small, stable interface.
+
+The HAL normalizes hardware and boot-time platform variations so the microkernel remains platform-agnostic:
+
+- **x86 / x86_64:** PC BIOS vs. UEFI boot, interrupt controllers, and platform discovery
+- **SGI MIPS:** IP27, IP30, IP32 bus, topology, and IRQ controller variants
+- **ARM / RISC-V:** SoC-specific IRQ controllers, pinctrl, timers, and boot environments
+
+Responsibilities kept in the HAL are strictly minimal:
+- Boot-time memory map and CPU/NUMA topology normalization
+- Low-level IRQ controller masking, routing, and acknowledgement
+- Timers and inter-processor interrupts (IPIs)
+- Minimal early platform hooks (e.g., early console / unavoidable boot-time pinctrl or bus quirks)
+
+### 2. Microkernel (`ukernel`)
+A minimal, ISA-specific microkernel built on top of the HAL contract. It provides:
+- Address space and memory protection primitives
+- Thread/execution contexts and scheduling
+- Capability-based, fast-path IPC
+- IRQ and MMIO delegation to user-space servers
+
+### 3. Multi-Kernel Model
+Rather than sharing mutable kernel data structures across CPUs with global locks, each core runs a local kernel instance that coordinates with other cores through explicit message passing over the HAL's IPI/messaging transport.
+
+### 4. Multi-Server User Space & Uniform Plan 9-Style API
+Device drivers, filesystems, networking, and higher-level platform services run as unprivileged, isolated user-space servers. Resources are exposed through a uniform, Plan 9-inspired file/namespace interface (`open`, `read`, `write`, `close`, `stat`, `bind`/`mount`) rather than ad-hoc syscall proliferation (e.g., `/dev/cons`, `/dev/ticks`).
+
+### 5. Batched `io_uring`-Style IPC
+To avoid per-operation trap and context-switch overhead, user processes communicate with their local kernel instance (and peer servers) over lock-free shared-memory **Submission Queue (SQ)** and **Completion Queue (CQ)** rings:
+
+- Multiple `open`/`read`/`write`/`close` operations are queued as fixed-width **SQEs** and submitted with a single `ring_enter` doorbell (or polled without trapping under high load).
+- Completions are returned asynchronously as **CQEs**, matching requests via `user_data`.
+- Standard synchronous `open`/`read`/`write`/`close` wrappers sit directly on top of the ring, while high-throughput servers can batch operations and use registered zero-copy buffers directly.
+- Fixed-width ring structures (`Sqe`, `Cqe`) keep the binary ABI identical across 32-bit and 64-bit targets.
+
+## Implementation & Targets
+
+- **Language:** Lightweight (embedded / freestanding) C++ — no exceptions, no RTTI, and no dynamic runtime dependencies, leveraging strong types, `constexpr`, and zero-overhead abstractions.
+- **Primary Bring-Up Target:** `riscv64` (QEMU `virt`).
+- **32-Bit & Cross-Architecture Portability:** Built from day one with explicit fixed-width types (`uint32_t`, `uint64_t`, `uintptr_t`, `size_t`) and word-size-agnostic HAL/microkernel interfaces so 32-bit targets (e.g., `riscv32`, 32-bit ARM/MIPS/x86) remain first-class alongside 64-bit targets.
+
+## Prototyping Roadmap
+
+1. Define the minimal **HAL ↔ microkernel** boot handoff and operations table (`hal_ops`), keeping ABI layouts clean for both 32-bit and 64-bit targets.
+2. Bring up an initial **`riscv64`** prototype in QEMU (`virt`) to iterate quickly on IPC, scheduling, and multi-kernel messaging.
+3. Validate portability early against a contrasting second ISA/platform (e.g., **MIPS64**, **AArch64**, or a **32-bit** target) to ensure platform and word-size assumptions do not leak across the HAL boundary.
+
+## Status
+
+Early architecture and prototyping phase.
