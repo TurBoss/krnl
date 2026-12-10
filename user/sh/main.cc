@@ -66,6 +66,84 @@ uint32_t parse_u32(const char* s) {
     return v;
 }
 
+void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s);
+
+[[gnu::noinline]] void run_mounttest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    char srv_ls[128]{};
+    const int32_t sfd = usr::open(ring, "/srv", abi::kOpenRead);
+    if (sfd >= 0) {
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::read(ring, sfd, srv_ls, sizeof(srv_ls) - 1);
+        if (n > 0) srv_ls[n] = '\0';
+        usr::close(ring, sfd);
+    }
+    static constexpr char kMntDisk[] = "/mnt/disk";
+    static constexpr char kSrvFs[] = "/srv/fs";
+    abi::Sqe m1 = usr::make_sqe(abi::OpCode::kMount, 0, reinterpret_cast<uintptr_t>(kMntDisk),
+                                sizeof(kMntDisk) - 1, 0, 164);
+    m1.aux[0] = reinterpret_cast<uintptr_t>(kSrvFs);
+    m1.aux[1] = sizeof(kSrvFs) - 1;
+    const int32_t rm1 = usr::ring_call(ring, m1);
+
+    static constexpr char kMntNote[] = "/mnt/note";
+    static constexpr char kSrvTmp[] = "/srv/tmpfs";
+    abi::Sqe m2 = usr::make_sqe(abi::OpCode::kMount, 0, reinterpret_cast<uintptr_t>(kMntNote),
+                                sizeof(kMntNote) - 1, 0, 165);
+    m2.aux[0] = reinterpret_cast<uintptr_t>(kSrvTmp);
+    m2.aux[1] = sizeof(kSrvTmp) - 1;
+    const int32_t rm2 = usr::ring_call(ring, m2);
+
+    char fbuf[64]{};
+    const int32_t ffd = usr::open(ring, "/mnt/disk/persist", abi::kOpenRead);
+    if (ffd >= 0) {
+        char* sbuf = shm_buf + 2560;
+        sbuf[0] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ffd), 0, 63, 0, 168);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n > 0) {
+            if (n > 63) n = 63;
+            for (int32_t i = 0; i < n; ++i) fbuf[i] = sbuf[i];
+            fbuf[n] = '\0';
+        }
+        usr::close(ring, ffd);
+    }
+    char tbuf[64]{};
+    const int32_t tfd = usr::open(ring, "/mnt/note", abi::kOpenRead);
+    if (tfd >= 0) {
+        char* sbuf = shm_buf + 2560;
+        sbuf[0] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(tfd), 0, 63, 0, 169);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n > 0) {
+            if (n > 63) n = 63;
+            for (int32_t i = 0; i < n; ++i) tbuf[i] = sbuf[i];
+            tbuf[n] = '\0';
+        }
+        usr::close(ring, tfd);
+    }
+    const int32_t ru1 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmount, 0,
+                                                           reinterpret_cast<uintptr_t>(kMntDisk),
+                                                           sizeof(kMntDisk) - 1, 0, 166));
+    const int32_t ru2 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmount, 0,
+                                                           reinterpret_cast<uintptr_t>(kMntNote),
+                                                           sizeof(kMntNote) - 1, 0, 167));
+    const int32_t after = usr::open(ring, "/mnt/disk/persist", abi::kOpenRead);
+    const bool ok = (rm1 == abi::kErrOk && rm2 == abi::kErrOk && ru1 == abi::kErrOk && ru2 == abi::kErrOk &&
+                     cmd_eq(fbuf, "persistent-disk-ok") && starts_with(tbuf, "hello from Plan 9 tmpfs!") &&
+                     after == abi::kErrNoEnt && srv_ls[0] != '\0');
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             ok ? "[sh] srv_mount OK (srv=fs,tmpfs mount_read=OK umount=ENOENT)\n"
+                : "[sh] srv_mount FAIL\n");
+}
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
@@ -526,8 +604,13 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 }
                 const int32_t child = usr::ring_call(ring, sp);
                 if (child >= 0) exit_code = usr::wait(ring, child);
+                else exit_code = 200 - child;
+            } else {
+                exit_code = 300 - efd;
             }
             usr::free(elf_buf);
+        } else {
+            exit_code = 400;
         }
         pos = 0;
         pos = usr::append_str(line, pos, (exit_code == 0) ? "[sh] disk_exec OK (" : "[sh] disk_exec FAIL (");
@@ -744,6 +827,30 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         }
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (starts_with(cmd, "mount ")) {
+        const char* p = cmd + 6;
+        char srv[32]{};
+        char mnt[32]{};
+        size_t sl = 0, ml = 0;
+        while (*p && *p != ' ' && sl + 1 < sizeof(srv)) srv[sl++] = *p++;
+        while (*p == ' ') ++p;
+        while (*p && *p != ' ' && ml + 1 < sizeof(mnt)) mnt[ml++] = *p++;
+        abi::Sqe mq = usr::make_sqe(abi::OpCode::kMount, 0, reinterpret_cast<uintptr_t>(mnt),
+                                    static_cast<uint32_t>(ml), 0, 162);
+        mq.aux[0] = reinterpret_cast<uintptr_t>(srv);
+        mq.aux[1] = ml > 0 ? sl : 0;
+        const int32_t r = usr::ring_call(ring, mq);
+        sh_print(ring, cons_fd, shm_id, shm_buf, (r == abi::kErrOk) ? "[sh] mount OK\n" : "[sh] mount FAIL\n");
+    } else if (starts_with(cmd, "umount ")) {
+        const char* mnt = cmd + 7;
+        size_t ml = 0;
+        while (mnt[ml] != '\0') ++ml;
+        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmount, 0,
+                                                             reinterpret_cast<uintptr_t>(mnt),
+                                                             static_cast<uint32_t>(ml), 0, 163));
+        sh_print(ring, cons_fd, shm_id, shm_buf, (r == abi::kErrOk) ? "[sh] umount OK\n" : "[sh] umount FAIL\n");
+    } else if (cmd_eq(cmd, "mounttest")) {
+        run_mounttest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "captest")) {
         static constexpr char kMod[] = "hello";
         const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -1709,6 +1816,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smpschedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vmtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "threadtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mounttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).

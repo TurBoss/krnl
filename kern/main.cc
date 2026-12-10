@@ -233,7 +233,7 @@ constexpr size_t kMaxTasks = 16;
 constexpr size_t kMaxTaskPages = 80;
 constexpr size_t kMaxServices = 28;
 constexpr size_t kMaxBinds = 8;
-constexpr size_t kMaxTaskBinds = 4;
+constexpr size_t kMaxTaskBinds = 8;
 constexpr size_t kServiceQueueCap = 16;
 constexpr size_t kMaxPipes = 8;
 constexpr size_t kPipeBufCap = 256;
@@ -629,6 +629,95 @@ int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
     return abi::kErrNoMem;
 }
 
+bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** target_out, size_t* target_len_out) {
+    struct SrvDef { const char* name; const char* svc_path; bool is_prefix; };
+    static constexpr SrvDef kBuiltins[] = {
+        {"/srv/cons",  "/dev/cons", false},
+        {"/srv/blk",   "/dev/blk0", false},
+        {"/srv/fs",    "/fs",       true},
+        {"/srv/net",   "/net/tcp",  true},
+        {"/srv/tmpfs", "/tmp/note", false},
+        {"/srv/svc",   "/proc/svc", false},
+    };
+    for (const auto& d : kBuiltins) {
+        if (str_eq(srv_path, srv_len, d.name)) {
+            for (size_t i = 0; i < kMaxServices; ++i) {
+                if (g_services[i].active && g_services[i].is_prefix == d.is_prefix &&
+                    str_eq(g_services[i].path, g_services[i].path_len, d.svc_path)) {
+                    *target_out = g_services[i].path;
+                    *target_len_out = g_services[i].path_len;
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+int32_t handle_mount(Task* t, const abi::Sqe& sqe) {
+    if ((t->caps & kCapBind) == 0) {
+        return abi::kErrPerm;
+    }
+    if (sqe.len == 0 || sqe.len >= 32 || sqe.aux[1] == 0 || sqe.aux[1] >= 32) {
+        return abi::kErrInval;
+    }
+    char mnt[32];
+    char srv[32];
+    if (!g_hal->copy_from_user(mnt, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
+        !g_hal->copy_from_user(srv, static_cast<hal::VirtAddr>(sqe.aux[0]), static_cast<size_t>(sqe.aux[1]))) {
+        return abi::kErrPerm;
+    }
+    mnt[sqe.len] = '\0';
+    srv[sqe.aux[1]] = '\0';
+    const char* target = nullptr;
+    size_t target_len = 0;
+    if (!resolve_srv_target(srv, static_cast<size_t>(sqe.aux[1]), &target, &target_len)) {
+        return abi::kErrNoEnt;
+    }
+    // Replace existing mount at the same mountpoint, or allocate a free slot.
+    size_t slot = kMaxTaskBinds;
+    for (size_t i = 0; i < kMaxTaskBinds; ++i) {
+        if (t->binds[i].active && str_eq(mnt, sqe.len, t->binds[i].alias)) {
+            slot = i;
+            break;
+        }
+        if (!t->binds[i].active && slot == kMaxTaskBinds) {
+            slot = i;
+        }
+    }
+    if (slot == kMaxTaskBinds) return abi::kErrNoMem;
+    for (size_t i = 0; i < sqe.len; ++i) t->binds[slot].alias[i] = mnt[i];
+    t->binds[slot].alias[sqe.len] = '\0';
+    t->binds[slot].alias_len = sqe.len;
+    for (size_t i = 0; i < target_len; ++i) t->binds[slot].target[i] = target[i];
+    t->binds[slot].target[target_len] = '\0';
+    t->binds[slot].target_len = target_len;
+    t->binds[slot].active = true;
+    return abi::kErrOk;
+}
+
+int32_t handle_unmount(Task* t, const abi::Sqe& sqe) {
+    if ((t->caps & kCapBind) == 0) {
+        return abi::kErrPerm;
+    }
+    if (sqe.len == 0 || sqe.len >= 32) {
+        return abi::kErrInval;
+    }
+    char mnt[32];
+    if (!g_hal->copy_from_user(mnt, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+        return abi::kErrPerm;
+    }
+    mnt[sqe.len] = '\0';
+    for (size_t i = 0; i < kMaxTaskBinds; ++i) {
+        if (t->binds[i].active && str_eq(mnt, sqe.len, t->binds[i].alias)) {
+            t->binds[i].active = false;
+            return abi::kErrOk;
+        }
+    }
+    return abi::kErrNoEnt;
+}
+
 bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_t prefix_len) {
     if (path_len <= prefix_len) return false;
     for (size_t i = 0; i < prefix_len; ++i) {
@@ -706,21 +795,39 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         resolved = norm_path;
     }
 
-    // Resolve per-process Plan 9 private namespace binds first, then global server binds.
+    // Resolve per-process Plan 9 private namespace binds/mounts first (exact or prefix), then global server binds.
+    char bind_buf[64];
+    auto try_apply_bind = [&](const NamespaceBind& b) -> bool {
+        if (!b.active) return false;
+        if (str_eq(resolved, resolved_len, b.alias)) {
+            resolved = b.target;
+            resolved_len = b.target_len;
+            return true;
+        }
+        if (prefix_matches(resolved, resolved_len, b.alias, b.alias_len)) {
+            const char* tail = resolved + b.alias_len; // starts with '/'
+            const size_t tail_len = resolved_len - b.alias_len;
+            if (b.target_len + tail_len < sizeof(bind_buf)) {
+                for (size_t k = 0; k < b.target_len; ++k) bind_buf[k] = b.target[k];
+                for (size_t k = 0; k < tail_len; ++k) bind_buf[b.target_len + k] = tail[k];
+                bind_buf[b.target_len + tail_len] = '\0';
+                resolved = bind_buf;
+                resolved_len = b.target_len + tail_len;
+                return true;
+            }
+        }
+        return false;
+    };
     bool matched = false;
     for (size_t i = 0; i < kMaxTaskBinds; ++i) {
-        if (t->binds[i].active && str_eq(resolved, resolved_len, t->binds[i].alias)) {
-            resolved = t->binds[i].target;
-            resolved_len = t->binds[i].target_len;
+        if (try_apply_bind(t->binds[i])) {
             matched = true;
             break;
         }
     }
     if (!matched) {
         for (size_t i = 0; i < kMaxBinds; ++i) {
-            if (g_binds[i].active && str_eq(resolved, resolved_len, g_binds[i].alias)) {
-                resolved = g_binds[i].target;
-                resolved_len = g_binds[i].target_len;
+            if (try_apply_bind(g_binds[i])) {
                 break;
             }
         }
@@ -827,6 +934,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, dir_len, "/tmp"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 4);
     if (str_eq(resolved, dir_len, "/etc"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 5);
     if (str_eq(resolved, dir_len, "/boot")) return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 6);
+    if (str_eq(resolved, dir_len, "/srv"))  return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 8);
     if (dir_len > 6 && prefix_matches(resolved, dir_len, "/proc", 5)) {
         // Parse "/proc/<pid>" or "/proc/<pid>/status"
         size_t p = 6;
@@ -1539,7 +1647,24 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 puts(g_boot->modules[i].name);
             }
         } else if (fd.server_fid == 7) { // /
-            puts("boot/ dev/ etc/ fs/ net/ proc/ tmp/");
+            puts("boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/");
+        } else if (fd.server_fid == 8) { // /srv
+            static constexpr const char* kSrvNames[] = {"cons", "blk", "fs", "net", "tmpfs", "svc"};
+            bool first = true;
+            for (const char* sn : kSrvNames) {
+                char full[16];
+                size_t fl = 0;
+                full[fl++] = '/'; full[fl++] = 's'; full[fl++] = 'r'; full[fl++] = 'v'; full[fl++] = '/';
+                for (size_t k = 0; sn[k] != '\0'; ++k) full[fl++] = sn[k];
+                full[fl] = '\0';
+                const char* tgt = nullptr;
+                size_t tlen = 0;
+                if (resolve_srv_target(full, fl, &tgt, &tlen)) {
+                    if (!first) putc(' ');
+                    puts(sn);
+                    first = false;
+                }
+            }
         }
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
@@ -2877,6 +3002,10 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_futex_wait(t, sqe, should_resched);
         case abi::OpCode::kFutexWake:
             return handle_futex_wake(t, sqe);
+        case abi::OpCode::kMount:
+            return handle_mount(t, sqe);
+        case abi::OpCode::kUnmount:
+            return handle_unmount(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;

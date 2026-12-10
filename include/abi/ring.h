@@ -52,6 +52,8 @@ enum class OpCode : uint8_t {
     kThreadSpawn = 34, // spawns thread sharing caller's aspace (addr=entry, aux[0]=stack_top, aux[1]=arg0) -> tid
     kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake -> 0 or kErrAgain
     kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace -> woken count
+    kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
+    kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt
 };
 
 enum ProtFlags : uint32_t {

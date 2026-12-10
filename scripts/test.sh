@@ -25,7 +25,7 @@ for arch in "${TARGETS[@]}"; do
         "\[kern\] spawned task #7 \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
         '\[sh\] \$ ls' \
-        '\[sh\] boot/ dev/ etc/ fs/ net/ proc/ tmp/' \
+        '\[sh\] boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/' \
         '\[sh\] \$ mounts' \
         '/dev/cons.*/proc/mounts' \
         '\[sh\] \$ cat /dev/bus' \
@@ -73,6 +73,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] smp_xcore_pipe OK \(rx=hello-from-core1! exit=0\)' \
         '\[sh\] vm_wx OK \(wx=EPERM ro_fault=[1-9][0-9]* unmap_fault=[1-9][0-9]*\)' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
+        '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
         '\[sh\] stat /fs/sub kind=2 size=0' \
