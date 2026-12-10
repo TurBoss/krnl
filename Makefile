@@ -200,7 +200,9 @@ USER_ELFS := \
 EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_cat.elf \
 	$(USER_DIR)/ext2_ls.elf \
-	$(USER_DIR)/ext2_lspci.elf
+	$(USER_DIR)/ext2_lspci.elf \
+	$(USER_DIR)/ext2_httpd.elf \
+	$(USER_DIR)/ext2_nc.elf
 
 .PHONY: all run test clean
 
@@ -265,9 +267,12 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS)
 	@truncate -s 3145728 $@
 	@printf 'hello from real Linux ext2!' > build/ext2root/etc/hello.txt
 	@printf 'krnl\n' > build/ext2root/etc/hostname
+	@printf '# krnl ext2 rc\nhostname=krnl\nhttpd_port=8082\n' > build/ext2root/etc/rc
 	@cp $(USER_DIR)/ext2_cat.elf build/ext2root/bin/cat
 	@cp $(USER_DIR)/ext2_ls.elf build/ext2root/bin/ls
 	@cp $(USER_DIR)/ext2_lspci.elf build/ext2root/bin/lspci
+	@cp $(USER_DIR)/ext2_httpd.elf build/ext2root/bin/httpd
+	@cp $(USER_DIR)/ext2_nc.elf build/ext2root/bin/nc
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 2048
 	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,4096); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
@@ -413,6 +418,16 @@ $(USER_DIR)/ext2_lspci.elf: user/ext2bin/lspci.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/lspci.cc -o $(USER_DIR)/ext2_lspci.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_lspci.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_httpd.elf: user/ext2bin/httpd.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/httpd.cc -o $(USER_DIR)/ext2_httpd.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_httpd.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_nc.elf: user/ext2bin/nc.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/nc.cc -o $(USER_DIR)/ext2_nc.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_nc.o $(LIBC_LIB)
 
 $(USER_DIR)/ext2-srv.elf: user/ext2-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

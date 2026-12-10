@@ -2,7 +2,7 @@
 
 namespace {
 
-constexpr size_t kMaxMappedShm = 16;
+constexpr size_t kMaxMappedShm = 32;
 uintptr_t g_shm_va[kMaxMappedShm];
 
 uintptr_t shm_base_va() {

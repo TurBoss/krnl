@@ -1398,6 +1398,52 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                        : "[sh] posix_libc FAIL\n");
 }
 
+[[gnu::noinline]] int32_t spawn_file_elf_bg(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
+                                            const char* path, const char* args) {
+    abi::StatInfo st{};
+    int32_t sr = abi::kErrAgain;
+    while (sr == abi::kErrAgain) {
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                    static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
+        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+        sr = usr::ring_call(ring, sq);
+    }
+    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 98304) return -1;
+    const size_t total = static_cast<size_t>(st.size);
+    uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(total));
+    if (!elf_buf) return -1;
+    const int32_t rfd = usr::open(ring, path, abi::kOpenRead);
+    if (rfd < 0) { usr::free(elf_buf); return -1; }
+    size_t rtot = 0;
+    while (rtot < total) {
+        const size_t chunk = (total - rtot > 1536) ? 1536 : (total - rtot);
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd),
+                                    0, static_cast<uint32_t>(chunk), 0, 249);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        rd.aux[1] = rtot;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n <= 0) break;
+        for (int32_t i = 0; i < n; ++i) elf_buf[rtot + static_cast<size_t>(i)] = static_cast<uint8_t>(shm_buf[2560 + i]);
+        rtot += static_cast<size_t>(n);
+    }
+    usr::close(ring, rfd);
+    if (rtot != total) { usr::free(elf_buf); return -1; }
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                reinterpret_cast<uintptr_t>(elf_buf),
+                                static_cast<uint32_t>(rtot),
+                                2u | abi::kSpawnElfBuf, 250);
+    if (args != nullptr && args[0] != '\0') {
+        sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+        sp.aux[1] = static_cast<uint64_t>(usr::cstr_len(args));
+    }
+    const int32_t tid = usr::ring_call(ring, sp);
+    usr::free(elf_buf);
+    return tid;
+}
+
 [[gnu::noinline]] int32_t exec_file_elf(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                         const char* path, const char* args,
                                         char* out_buf, size_t out_cap) {
@@ -1731,14 +1777,59 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             const int32_t pci_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/lspci",
                                                  "/ext2/bin/lspci", pcicap, sizeof(pcicap));
             const bool pci_ok = (pci_rc == 0 && pcicap[0] != '\0');
-            bin_ok = (cat_ok && ls_ok && pci_ok);
+
+            // 8. Disk-backed POSIX /ext2/bin/httpd + /ext2/bin/nc serving /ext2/etc/hello.txt + /ext2/etc/rc.
+            bool srv_ok = false;
+            const int32_t hpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/ext2/bin/httpd",
+                                                   "/ext2/bin/httpd 8082 --once");
+            if (hpid > 0) {
+                int32_t slp = abi::kErrAgain;
+                while (slp == abi::kErrAgain) {
+                    slp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 252));
+                }
+                char httpcap[256]{};
+                const int32_t nc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/nc",
+                                                    "/ext2/bin/nc 127.0.0.1 8082 /etc/hello.txt",
+                                                    httpcap, sizeof(httpcap));
+                const int32_t hrc = usr::wait(ring, hpid);
+                char rccap[128]{};
+                const int32_t rc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
+                                                    "/ext2/bin/cat /ext2/etc/rc", rccap, sizeof(rccap));
+                srv_ok = (nc_rc == 0 && hrc == 0 && rc_rc == 0 &&
+                          has_sub(httpcap, "HTTP/1.0 200 OK") &&
+                          has_sub(httpcap, "hello from real Linux ext2!") &&
+                          has_sub(rccap, "httpd_port=8082"));
+            }
+            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok);
         }
     }
 
-    sh_print(ring, cons_fd, shm_id, shm_buf,
-             (host_ok && mkdir_ok && wr_ok && unlink_ok && rename_ok && exec_rc == 0 && mbr_ok && bin_ok)
-                 ? "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK)\n"
-                 : "[sh] ext2_rw FAIL\n");
+    if (host_ok && mkdir_ok && wr_ok && unlink_ok && rename_ok && exec_rc == 0 && mbr_ok && bin_ok) {
+        sh_print(ring, cons_fd, shm_id, shm_buf,
+                 "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK)\n");
+    } else {
+        char fb[128];
+        size_t fp = 0;
+        fp = usr::append_str(fb, fp, "[sh] ext2_rw FAIL (h=");
+        fp = usr::append_uint(fb, fp, host_ok ? 1 : 0);
+        fp = usr::append_str(fb, fp, " m=");
+        fp = usr::append_uint(fb, fp, mkdir_ok ? 1 : 0);
+        fp = usr::append_str(fb, fp, " w=");
+        fp = usr::append_uint(fb, fp, wr_ok ? 1 : 0);
+        fp = usr::append_str(fb, fp, " u=");
+        fp = usr::append_uint(fb, fp, unlink_ok ? 1 : 0);
+        fp = usr::append_str(fb, fp, " r=");
+        fp = usr::append_uint(fb, fp, rename_ok ? 1 : 0);
+        fp = usr::append_str(fb, fp, " e=");
+        fp = usr::append_uint(fb, fp, exec_rc == 0 ? 1 : 0);
+        fp = usr::append_str(fb, fp, " p=");
+        fp = usr::append_uint(fb, fp, mbr_ok ? 1 : 0);
+        fp = usr::append_str(fb, fp, " b=");
+        fp = usr::append_uint(fb, fp, bin_ok ? 1 : 0);
+        fp = usr::append_str(fb, fp, ")\n");
+        fb[fp] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, fb);
+    }
 }
 
 [[gnu::noinline]] void run_pcitest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {

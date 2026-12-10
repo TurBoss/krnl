@@ -99,7 +99,7 @@ void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
 }
 
 // Per-shm_id zero-copy mapping cache inside cons-srv's private address space.
-constexpr size_t kMaxMappedShm = 16;
+constexpr size_t kMaxMappedShm = 32;
 uintptr_t g_shm_va[kMaxMappedShm];
 
 uintptr_t shm_base_va() {

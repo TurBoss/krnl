@@ -13,7 +13,7 @@ kern::Pmm g_pmm;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
 
-constexpr size_t kMaxShmObjects = 24;
+constexpr size_t kMaxShmObjects = 32;
 constexpr size_t kMaxShmPagesPerObj = 4;
 hal::PhysAddr g_shm_pages[kMaxShmObjects];
 hal::PhysAddr g_shm_extra_pages[kMaxShmObjects][kMaxShmPagesPerObj];
@@ -2984,11 +2984,13 @@ void close_task_fds(Task& t) {
         const FdEntry& fd = t.fds[i];
         if (fd.kind == FdKind::kPipeRead && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
             if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
+            wake_pipe_waiters(fd.service_idx, 0);
             if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
                 g_pipes[fd.service_idx].active = false;
             }
         } else if (fd.kind == FdKind::kPipeWrite && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
             if (g_pipes[fd.service_idx].write_open > 0) --g_pipes[fd.service_idx].write_open;
+            wake_pipe_waiters(fd.service_idx, 0);
             if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
                 g_pipes[fd.service_idx].active = false;
             }
