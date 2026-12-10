@@ -635,6 +635,60 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, "\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (starts_with(cmd, "kill ") && cmd[5] != '\0') {
+        const uint32_t pid = parse_u32(cmd + 5);
+        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, pid, 0, 0, 0, 89));
+        pos = 0;
+        pos = usr::append_str(line, pos, r == 0 ? "[sh] killed pid=" : "[sh] kill FAIL pid=");
+        pos = usr::append_uint(line, pos, pid);
+        pos = usr::append_str(line, pos, "\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "restarttest")) {
+        // Kill live tmpfs-srv (#6), verify /tmp/note is ENOENT, respawn tmpfs-srv, and verify recovery.
+        const int32_t kr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, 6, 0, 0, 0, 89));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, 6, 0, 0, 0, 90));
+        const int32_t dead_fd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
+        static constexpr char kTmpSrv[] = "tmpfs-srv";
+        const int32_t new_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                   reinterpret_cast<uintptr_t>(kTmpSrv),
+                                                                   sizeof(kTmpSrv) - 1, abi::kSpawnServer, 91));
+        int32_t rfd = abi::kErrNoEnt;
+        uint64_t t0 = 0, tcur = 0;
+        usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
+        while (rfd < 0) {
+            rfd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
+            if (rfd >= 0) break;
+            usr::p9_read(ring, ticks_fd, &tcur, sizeof(tcur));
+            if (tcur >= t0 + 10) break;
+        }
+        bool read_ok = false;
+        if (rfd >= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 93));
+            write_path(ring, shm_id, shm_buf, "/tmp/note", "recovered-tmpfs-ok");
+            const int32_t rfd2 = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
+            if (rfd2 >= 0) {
+                char* buf = shm_buf + 2560;
+                buf[0] = '\0';
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd2), 0, 64, 0, 92);
+                rd.flags = abi::kSqeFlagShm;
+                rd.aux[0] = shm_id;
+                rd.offset = 2560;
+                usr::ring_call(ring, rd);
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd2), 0, 0, 0, 93));
+                read_ok = starts_with(buf, "recovered-tmpfs-ok");
+            }
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos,
+            (kr == 0 && dead_fd == abi::kErrNoEnt && new_pid >= 0 && read_ok)
+                ? "[sh] server_restart OK (killed=#6, dead=ENOENT, respawned=#"
+                : "[sh] server_restart FAIL (killed=#6, respawned=#");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(new_pid >= 0 ? new_pid : 0));
+        pos = usr::append_str(line, pos, ", read=");
+        pos = usr::append_str(line, pos, read_ok ? "OK)\n" : "FAIL)\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "nslookup") || starts_with(cmd, "nslookup ")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/dns");
     } else if (cmd_eq(cmd, "nettest")) {
@@ -928,6 +982,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/pipeout");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hello &");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "wait");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "restarttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 #endif

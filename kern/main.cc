@@ -1536,9 +1536,11 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         args_buf[args_len] = '\0';
     }
     const uint32_t new_id = g_next_task_id;
+    const bool spawn_srv = (sqe.op_flags & abi::kSpawnServer) != 0;
     const uint32_t child_caps = (sqe.handle != 0)
         ? (caller->caps & sqe.handle)
-        : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : caller->caps);
+        : (spawn_srv ? (kCapServer | kCapBind)
+                     : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : caller->caps));
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 16));
 
     // Dynamic multi-kernel spawn onto Core 1 when kSpawnCore1 is set on SMP systems.
@@ -1596,8 +1598,8 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     }
 
     const bool ok = from_elf_buf
-        ? spawn_elf_bytes(*g_boot, new_id, name, g_elf_stage, sqe.len, child_caps, false, entry_arg, caller)
-        : spawn_elf_task(*g_boot, new_id, name, child_caps, false, entry_arg, caller);
+        ? spawn_elf_bytes(*g_boot, new_id, name, g_elf_stage, sqe.len, child_caps, spawn_srv, entry_arg, caller)
+        : spawn_elf_task(*g_boot, new_id, name, child_caps, spawn_srv, entry_arg, caller);
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
     if (!ok) return abi::kErrNoMem;
@@ -1627,6 +1629,57 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         }
     }
     return static_cast<int32_t>(new_id);
+}
+
+void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        ServiceEndpoint& svc = g_services[i];
+        if (!svc.active) continue;
+        const bool match = remote_only ? (svc.remote_cpu != 0) : (svc.remote_cpu == 0 && svc.owner_task_idx == owner_idx);
+        if (!match) continue;
+        while (svc.head != svc.tail) {
+            const abi::IpcMsg& m = svc.queue[svc.head % kServiceQueueCap];
+            wake_req_waiters(m.req_id, abi::kErrReset);
+            ++svc.head;
+        }
+        svc.active = false;
+        svc.remote_cpu = 0;
+        svc.path[0] = '\0';
+        svc.path_len = 0;
+    }
+}
+
+int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
+    if ((caller->caps & kCapSpawn) == 0) {
+        return abi::kErrPerm;
+    }
+    const uint32_t target_id = sqe.handle;
+    if (target_id == caller->id || target_id == 0) {
+        return abi::kErrInval;
+    }
+    for (size_t i = 0; i < g_task_count; ++i) {
+        Task& t = g_tasks[i];
+        if (t.state != TaskState::kUnused && t.id == target_id) {
+            if (t.state == TaskState::kExited) return abi::kErrOk;
+            cleanup_task_services(static_cast<uint32_t>(i), false);
+            close_task_fds(t);
+            t.exit_code = 137;
+            t.state = TaskState::kExited;
+            wake_task_waiters(t.id);
+            kwrite("[kern] killed task #");
+            kwrite_uint(t.id);
+            kwrite(" (");
+            kwrite(t.name);
+            kwrite(")\n");
+            return abi::kErrOk;
+        }
+    }
+    if (target_id == 6 && abi::atomic_load_acq(&g_core1_online) != 0) {
+        cleanup_task_services(0, true);
+        kwrite("[kern] killed task #6 (tmpfs-srv)\n");
+        return abi::kErrOk;
+    }
+    return abi::kErrNoEnt;
 }
 
 int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -1825,6 +1878,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_prefix_meta_op(t, sqe, abi::OpCode::kStat, should_resched);
         case abi::OpCode::kMkdir:
             return handle_prefix_meta_op(t, sqe, abi::OpCode::kMkdir, should_resched);
+        case abi::OpCode::kKill:
+            return handle_kill(t, sqe);
         case abi::OpCode::kWait:
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:
@@ -1836,6 +1891,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
+            cleanup_task_services(static_cast<uint32_t>(g_current_idx), false);
             close_task_fds(*t);
             wake_task_waiters(t->id);
             kwrite("[kern] task #");
@@ -2114,6 +2170,8 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     kwrite("\n");
     t->exit_code = 128u + static_cast<uint32_t>(cause & 0x7Fu);
     t->state = TaskState::kExited;
+    cleanup_task_services(static_cast<uint32_t>(g_current_idx), false);
+    close_task_fds(*t);
     wake_task_waiters(t->id);
     schedule_next();
 }

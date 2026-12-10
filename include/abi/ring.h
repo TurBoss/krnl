@@ -40,6 +40,7 @@ enum class OpCode : uint8_t {
     kIrqWait   = 22, // blocks until claimed hardware IRQ (handle = irq) fires -> pending count
     kStat      = 23, // queries metadata via prefix-mounted server (addr=path, len=path_len, aux[0]=StatInfo*) -> 0
     kMkdir     = 24, // creates directory via prefix-mounted server (addr=path, len=path_len) -> 0
+    kKill      = 25, // capability-gated (kCapSpawn): terminates task (handle = task_id) and cleans up its services -> 0
 };
 
 enum SqeFlags : uint8_t {
@@ -64,6 +65,7 @@ enum CapBits : uint32_t {
 inline constexpr uint32_t kSpawnNoCaps = 1u << 8; // op_flags bit: attenuate child caps to 0
 inline constexpr uint32_t kSpawnElfBuf = 1u << 9; // op_flags bit: addr/len is raw ELF binary in user memory
 inline constexpr uint32_t kSpawnCore1  = 1u << 10;// op_flags bit: schedule dynamically on Core 1 (SMP)
+inline constexpr uint32_t kSpawnServer = 1u << 11;// op_flags bit: grant kCapServer & is_server=true (requires kCapSpawn)
 
 enum ConsoleDevKind : uint32_t {
     kConsole16550Mmio      = 1,
@@ -105,6 +107,7 @@ enum ErrCode : int32_t {
     kErrNoMem    = -5,
     kErrNotImpl  = -6,
     kErrAgain    = -7,
+    kErrReset    = -8,
 };
 
 // Fixed-width IPC message delivered from microkernel to a user-space Plan 9 server.

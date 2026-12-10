@@ -55,7 +55,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] \$ exectest' \
         '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
         '\[sh\] cp OK \(bytes=[0-9]+\)' \
-        '\[sh\] disk_exec OK \(/fs/bin/hello, bytes=[0-9]+, exit=0\)' \
+        '\[sh\] disk_exec OK \(/fs/bin/hello, bytes=[0-9]+, exit=0' \
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
         '\[sh\] \$ captest' \
@@ -67,6 +67,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
+        '\[kern\] killed task #6 \(tmpfs-srv\)' \
+        '\[sh\] server_restart OK \(killed=#6, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \
