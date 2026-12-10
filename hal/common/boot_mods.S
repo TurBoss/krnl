@@ -101,3 +101,10 @@ g_mod_httpd_end:
 g_mod_rshd_start:
     .incbin "rshd.elf"
 g_mod_rshd_end:
+
+.balign 8
+.global g_mod_tail_start
+.global g_mod_tail_end
+g_mod_tail_start:
+    .incbin "tail.elf"
+g_mod_tail_end:

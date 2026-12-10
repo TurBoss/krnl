@@ -54,7 +54,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] persistent-disk-ok' \
         '\[sh\] mv OK' \
         '\[sh\] line1\+line2' \
-        '\[sh\] sectors=[0-9]+/384 inodes=[0-9]+/12' \
+        '\[sh\] sectors=[0-9]+/375 inodes=[0-9]+/64' \
         '\[sh\] beta-block-data' \
         '\[sh\] vfs_unlink OK \(alpha=ENOENT\)' \
         '\[sh\] \$ fstest' \
@@ -75,6 +75,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
         '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \
+        '\[sh\] kpfs_v5 OK \(inodes=15/64\)' \
+        '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
         '\[sh\] stat /fs/sub kind=2 size=0' \

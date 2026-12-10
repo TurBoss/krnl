@@ -31,6 +31,8 @@ extern const uint8_t g_mod_httpd_start[];
 extern const uint8_t g_mod_httpd_end[];
 extern const uint8_t g_mod_rshd_start[];
 extern const uint8_t g_mod_rshd_end[];
+extern const uint8_t g_mod_tail_start[];
+extern const uint8_t g_mod_tail_end[];
 }
 
 namespace hal {
@@ -56,6 +58,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("hexdump",   g_mod_hexdump_start,   g_mod_hexdump_end);
     add("httpd",     g_mod_httpd_start,     g_mod_httpd_end);
     add("rshd",      g_mod_rshd_start,      g_mod_rshd_end);
+    add("tail",      g_mod_tail_start,      g_mod_tail_end);
     return n;
 }
 

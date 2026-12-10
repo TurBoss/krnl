@@ -245,11 +245,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                  reinterpret_cast<uintptr_t>(kFsRoot),
                                                                  sizeof(kFsRoot) - 1, 1, 107));
 
-    // KPFS v4: Superblock + 12-entry Multi-Block Inode Table at sector 64,
-    // 255 Data/Indirect Sectors at sectors 65..319 (direct + single-indirect up to 130 KiB/file).
+    // KPFS v5: Superblock at sector 64, 64-entry Inode Table at sectors 65..72 (8 inodes/sector),
+    // 375 Data/Indirect Sectors at sectors 73..447 (direct + single-indirect up to 130 KiB/file).
     constexpr uint32_t kSuperSector = 64;
-    constexpr uint32_t kMaxDataSectors = 384;
-    constexpr size_t kMaxInodes = 12;
+    constexpr uint32_t kInodeStartSector = 65;
+    constexpr uint32_t kInodeSectors = 8;
+    constexpr uint32_t kDataStartSector = kInodeStartSector + kInodeSectors; // 73
+    constexpr uint32_t kMaxDataSectors = 375;
+    constexpr size_t kMaxInodes = 64;
+    constexpr size_t kInodesPerSector = 8;
     constexpr size_t kDirectBlocks = 4;    // 2 KiB direct
     constexpr size_t kIndirectEntries = 256; // 128 KiB single-indirect (256 x uint16_t)
     constexpr size_t kMaxFileBlocks = kDirectBlocks + kIndirectEntries;
@@ -257,20 +261,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr size_t kCacheSlots = 8;
 
     struct KpfsInode {
-        char     name[16];
+        char     name[32];
         uint32_t size;
-        uint16_t sectors[kDirectBlocks]; // Direct data sectors (65..319), 0 if unallocated
+        uint16_t sectors[kDirectBlocks]; // Direct data sectors (73..447), 0 if unallocated
         uint16_t indirect;               // Single-indirect sector pointer (256 x uint16_t)
         uint16_t mode;                   // POSIX permission bits (e.g. 0644, 0755)
         uint16_t mtime;                  // Modification tick timestamp from /dev/ticks
+        uint16_t uid;                    // Owner UID
+        uint16_t gid;                    // Owner GID
         uint8_t  kind;                   // 1 = file, 2 = directory
         uint8_t  used;
+        uint8_t  pad[8];
     };
+    static_assert(sizeof(KpfsInode) == 64, "KpfsInode must be 64 bytes (8 per sector)");
     struct KpfsSuper {
-        char      magic[4]; // "KPF4"
+        char      magic[4]; // "KPF5"
         uint32_t  version;
-        uint64_t  block_bitmap[6]; // Bit i -> sector (65 + i), up to 384 sectors
-        KpfsInode inodes[kMaxInodes];
+        uint32_t  inode_count;
+        uint32_t  data_start;
+        uint64_t  block_bitmap[6]; // Bit i -> sector (kDataStartSector + i), up to 375 sectors
     };
     static_assert(sizeof(KpfsSuper) <= 512, "KpfsSuper must fit in 1 sector");
 
@@ -288,6 +297,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     static KpfsSuper sb{};
+    static KpfsInode inodes[kMaxInodes]{};
     static CacheSlot cache[kCacheSlots]{};
     static OpenFid fids[kMaxOpenFids]{};
     uint32_t cache_tick = 1;
@@ -296,24 +306,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (size_t i = 0; i < kCacheSlots; ++i) cache[i].valid = false;
     for (size_t i = 0; i < kMaxOpenFids; ++i) fids[i].used = false;
 
-    // Try loading existing KPFS v4 superblock from disk sector 64, else format fresh.
+    // Try loading existing KPFS v5 superblock + 8 inode sectors from disk, else format fresh.
     if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kSuperSector) &&
-        shm_buf[0] == 'K' && shm_buf[1] == 'P' && shm_buf[2] == 'F' && shm_buf[3] == '4') {
+        shm_buf[0] == 'K' && shm_buf[1] == 'P' && shm_buf[2] == 'F' && shm_buf[3] == '5') {
         const auto* disk_sb = reinterpret_cast<const KpfsSuper*>(shm_buf);
         sb = *disk_sb;
+        for (uint32_t s = 0; s < kInodeSectors; ++s) {
+            if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kInodeStartSector + s)) {
+                const auto* src_in = reinterpret_cast<const KpfsInode*>(shm_buf);
+                for (size_t k = 0; k < kInodesPerSector; ++k) {
+                    inodes[s * kInodesPerSector + k] = src_in[k];
+                }
+            }
+        }
     } else {
-        sb.magic[0] = 'K'; sb.magic[1] = 'P'; sb.magic[2] = 'F'; sb.magic[3] = '4';
-        sb.version = 4;
+        sb.magic[0] = 'K'; sb.magic[1] = 'P'; sb.magic[2] = 'F'; sb.magic[3] = '5';
+        sb.version = 5;
+        sb.inode_count = kMaxInodes;
+        sb.data_start = kDataStartSector;
         for (size_t w = 0; w < 6; ++w) sb.block_bitmap[w] = 0;
         for (size_t i = 0; i < kMaxInodes; ++i) {
-            sb.inodes[i].used = 0;
-            sb.inodes[i].kind = 0;
-            sb.inodes[i].size = 0;
-            for (size_t b = 0; b < kDirectBlocks; ++b) sb.inodes[i].sectors[b] = 0;
-            sb.inodes[i].indirect = 0;
-            sb.inodes[i].mode = 0;
-            sb.inodes[i].mtime = 0;
-            sb.inodes[i].name[0] = '\0';
+            inodes[i] = KpfsInode{};
         }
     }
 
@@ -321,6 +334,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (size_t i = 0; i < 512; ++i) shm_buf[2048 + i] = 0;
         *reinterpret_cast<KpfsSuper*>(shm_buf + 2048) = sb;
         write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kSuperSector, 2048);
+    };
+
+    auto flush_inode = [&](size_t ino) {
+        const uint32_t sec_idx = static_cast<uint32_t>(ino / kInodesPerSector);
+        auto* dst_in = reinterpret_cast<KpfsInode*>(shm_buf + 2560);
+        for (size_t k = 0; k < kInodesPerSector; ++k) {
+            dst_in[k] = inodes[sec_idx * kInodesPerSector + k];
+        }
+        write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kInodeStartSector + sec_idx, 2560);
     };
 
     auto find_cache_slot = [&](uint32_t sec) -> int32_t {
@@ -374,7 +396,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto find_inode = [&](const char* name) -> int32_t {
         for (size_t i = 0; i < kMaxInodes; ++i) {
-            if (sb.inodes[i].used && name_matches(sb.inodes[i].name, name)) {
+            if (inodes[i].used && name_matches(inodes[i].name, name)) {
                 return static_cast<int32_t>(i);
             }
         }
@@ -388,12 +410,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (name[i] == '/') { slash = i; has_slash = true; }
         }
         if (!has_slash) return true;
-        char dir[20];
+        char dir[32];
         if (slash == 0 || slash >= sizeof(dir)) return false;
         for (size_t i = 0; i < slash; ++i) dir[i] = name[i];
         dir[slash] = '\0';
         const int32_t dino = find_inode(dir);
-        return dino >= 0 && sb.inodes[dino].kind == 2;
+        return dino >= 0 && inodes[dino].kind == 2;
     };
 
     auto alloc_sector = [&]() -> uint16_t {
@@ -402,15 +424,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const uint32_t bit = b & 63u;
             if ((sb.block_bitmap[w] & (1ULL << bit)) == 0) {
                 sb.block_bitmap[w] |= (1ULL << bit);
-                return static_cast<uint16_t>(kSuperSector + 1 + b);
+                return static_cast<uint16_t>(kDataStartSector + b);
             }
         }
         return 0;
     };
 
     auto free_sector = [&](uint16_t sec) {
-        if (sec > kSuperSector && sec <= kSuperSector + kMaxDataSectors) {
-            const uint32_t b = static_cast<uint32_t>(sec - (kSuperSector + 1));
+        if (sec >= kDataStartSector && sec < kDataStartSector + kMaxDataSectors) {
+            const uint32_t b = static_cast<uint32_t>(sec - kDataStartSector);
             sb.block_bitmap[b >> 6] &= ~(1ULL << (b & 63u));
             const int32_t slot = find_cache_slot(sec);
             if (slot >= 0) cache[slot].valid = false;
@@ -423,29 +445,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto get_file_sector = [&](uint32_t ino, size_t blk, bool alloc, bool* allocated_new) -> uint16_t {
         *allocated_new = false;
         if (blk < kDirectBlocks) {
-            if (sb.inodes[ino].sectors[blk] == 0 && alloc) {
-                sb.inodes[ino].sectors[blk] = alloc_sector();
-                *allocated_new = (sb.inodes[ino].sectors[blk] != 0);
+            if (inodes[ino].sectors[blk] == 0 && alloc) {
+                inodes[ino].sectors[blk] = alloc_sector();
+                *allocated_new = (inodes[ino].sectors[blk] != 0);
             }
-            return sb.inodes[ino].sectors[blk];
+            return inodes[ino].sectors[blk];
         }
         const size_t idx = blk - kDirectBlocks;
         if (idx >= kIndirectEntries) return 0;
-        if (sb.inodes[ino].indirect == 0) {
+        if (inodes[ino].indirect == 0) {
             if (!alloc) return 0;
             const uint16_t isec = alloc_sector();
             if (isec == 0) return 0;
-            sb.inodes[ino].indirect = isec;
+            inodes[ino].indirect = isec;
             for (size_t i = 0; i < 512; ++i) ind_scratch[i] = 0;
             cached_write_sector(isec, ind_scratch);
         }
-        cached_read_sector(sb.inodes[ino].indirect, ind_scratch);
+        cached_read_sector(inodes[ino].indirect, ind_scratch);
         auto* ptrs = reinterpret_cast<uint16_t*>(ind_scratch);
         if (ptrs[idx] == 0 && alloc) {
             const uint16_t dsec = alloc_sector();
             if (dsec == 0) return 0;
             ptrs[idx] = dsec;
-            cached_write_sector(sb.inodes[ino].indirect, ind_scratch);
+            cached_write_sector(inodes[ino].indirect, ind_scratch);
             *allocated_new = true;
         }
         return ptrs[idx];
@@ -476,23 +498,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (ino < 0 && ((msg.file_offset & (abi::kOpenCreate | abi::kOpenWrite)) != 0)) {
                         if (parent_dir_ok(msg.data)) {
                             for (size_t i = 0; i < kMaxInodes; ++i) {
-                                if (!sb.inodes[i].used) {
+                                if (!inodes[i].used) {
                                     const uint16_t sec = alloc_sector();
                                     if (sec == 0) break;
-                                    sb.inodes[i].used = 1;
-                                    sb.inodes[i].kind = 1;
-                                    sb.inodes[i].size = 0;
-                                    sb.inodes[i].sectors[0] = sec;
-                                    for (size_t b = 1; b < kDirectBlocks; ++b) sb.inodes[i].sectors[b] = 0;
-                                    sb.inodes[i].indirect = 0;
+                                    inodes[i].used = 1;
+                                    inodes[i].kind = 1;
+                                    inodes[i].size = 0;
+                                    inodes[i].sectors[0] = sec;
+                                    for (size_t b = 1; b < kDirectBlocks; ++b) inodes[i].sectors[b] = 0;
+                                    inodes[i].indirect = 0;
                                     size_t ni = 0;
-                                    while (ni + 1 < sizeof(sb.inodes[i].name) && msg.data[ni] != '\0') {
-                                        sb.inodes[i].name[ni] = msg.data[ni];
+                                    while (ni + 1 < sizeof(inodes[i].name) && msg.data[ni] != '\0') {
+                                        inodes[i].name[ni] = msg.data[ni];
                                         ++ni;
                                     }
-                                    sb.inodes[i].name[ni] = '\0';
-                                    sb.inodes[i].mode = 0644u;
-                                    sb.inodes[i].mtime = now_ticks();
+                                    inodes[i].name[ni] = '\0';
+                                    inodes[i].mode = 0644u;
+                                    inodes[i].mtime = now_ticks();
+                                    flush_inode(i);
                                     flush_super();
                                     ino = static_cast<int32_t>(i);
                                     break;
@@ -523,20 +546,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         reply_code = abi::kErrNoMem;
                         for (size_t i = 0; i < kMaxInodes; ++i) {
-                            if (!sb.inodes[i].used) {
-                                sb.inodes[i].used = 1;
-                                sb.inodes[i].kind = 2; // directory
-                                sb.inodes[i].size = 0;
-                                for (size_t b = 0; b < kDirectBlocks; ++b) sb.inodes[i].sectors[b] = 0;
-                                sb.inodes[i].indirect = 0;
+                            if (!inodes[i].used) {
+                                inodes[i].used = 1;
+                                inodes[i].kind = 2; // directory
+                                inodes[i].size = 0;
+                                for (size_t b = 0; b < kDirectBlocks; ++b) inodes[i].sectors[b] = 0;
+                                inodes[i].indirect = 0;
                                 size_t ni = 0;
-                                while (ni + 1 < sizeof(sb.inodes[i].name) && msg.data[ni] != '\0') {
-                                    sb.inodes[i].name[ni] = msg.data[ni];
+                                while (ni + 1 < sizeof(inodes[i].name) && msg.data[ni] != '\0') {
+                                    inodes[i].name[ni] = msg.data[ni];
                                     ++ni;
                                 }
-                                sb.inodes[i].name[ni] = '\0';
-                                sb.inodes[i].mode = 0755u;
-                                sb.inodes[i].mtime = now_ticks();
+                                inodes[i].name[ni] = '\0';
+                                inodes[i].mode = 0755u;
+                                inodes[i].mtime = now_ticks();
+                                flush_inode(i);
                                 flush_super();
                                 reply_code = abi::kErrOk;
                                 break;
@@ -548,8 +572,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (ino < 0) {
                         reply_code = abi::kErrNoEnt;
                     } else {
-                        const uint32_t packed = (static_cast<uint32_t>(sb.inodes[ino].kind & 0xFu) << 28) |
-                                                (sb.inodes[ino].size & 0x0FFFFFFFu);
+                        const uint32_t packed = (static_cast<uint32_t>(inodes[ino].kind & 0xFu) << 28) |
+                                                (inodes[ino].size & 0x0FFFFFFFu);
                         reply_code = static_cast<int32_t>(packed);
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
@@ -558,22 +582,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_code = abi::kErrNoEnt;
                     } else {
                         for (size_t b = 0; b < kDirectBlocks; ++b) {
-                            if (sb.inodes[ino].sectors[b] != 0) free_sector(sb.inodes[ino].sectors[b]);
-                            sb.inodes[ino].sectors[b] = 0;
+                            if (inodes[ino].sectors[b] != 0) free_sector(inodes[ino].sectors[b]);
+                            inodes[ino].sectors[b] = 0;
                         }
-                        if (sb.inodes[ino].indirect != 0) {
-                            cached_read_sector(sb.inodes[ino].indirect, ind_scratch);
+                        if (inodes[ino].indirect != 0) {
+                            cached_read_sector(inodes[ino].indirect, ind_scratch);
                             const auto* ptrs = reinterpret_cast<const uint16_t*>(ind_scratch);
                             for (size_t b = 0; b < kIndirectEntries; ++b) {
                                 if (ptrs[b] != 0) free_sector(ptrs[b]);
                             }
-                            free_sector(sb.inodes[ino].indirect);
-                            sb.inodes[ino].indirect = 0;
+                            free_sector(inodes[ino].indirect);
+                            inodes[ino].indirect = 0;
                         }
-                        sb.inodes[ino].used = 0;
-                        sb.inodes[ino].kind = 0;
-                        sb.inodes[ino].size = 0;
-                        sb.inodes[ino].name[0] = '\0';
+                        inodes[ino].used = 0;
+                        inodes[ino].kind = 0;
+                        inodes[ino].size = 0;
+                        inodes[ino].name[0] = '\0';
+                        flush_inode(static_cast<size_t>(ino));
                         flush_super();
                         reply_code = abi::kErrOk;
                     }
@@ -589,29 +614,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const int32_t old_dst = find_inode(dst);
                         if (old_dst >= 0 && old_dst != ino) {
                             for (size_t b = 0; b < kDirectBlocks; ++b) {
-                                if (sb.inodes[old_dst].sectors[b] != 0) free_sector(sb.inodes[old_dst].sectors[b]);
-                                sb.inodes[old_dst].sectors[b] = 0;
+                                if (inodes[old_dst].sectors[b] != 0) free_sector(inodes[old_dst].sectors[b]);
+                                inodes[old_dst].sectors[b] = 0;
                             }
-                            if (sb.inodes[old_dst].indirect != 0) {
-                                cached_read_sector(sb.inodes[old_dst].indirect, ind_scratch);
+                            if (inodes[old_dst].indirect != 0) {
+                                cached_read_sector(inodes[old_dst].indirect, ind_scratch);
                                 const auto* ptrs = reinterpret_cast<const uint16_t*>(ind_scratch);
                                 for (size_t b = 0; b < kIndirectEntries; ++b) {
                                     if (ptrs[b] != 0) free_sector(ptrs[b]);
                                 }
-                                free_sector(sb.inodes[old_dst].indirect);
-                                sb.inodes[old_dst].indirect = 0;
+                                free_sector(inodes[old_dst].indirect);
+                                inodes[old_dst].indirect = 0;
                             }
-                            sb.inodes[old_dst].used = 0;
-                            sb.inodes[old_dst].kind = 0;
-                            sb.inodes[old_dst].size = 0;
-                            sb.inodes[old_dst].name[0] = '\0';
+                            inodes[old_dst].used = 0;
+                            inodes[old_dst].kind = 0;
+                            inodes[old_dst].size = 0;
+                            inodes[old_dst].name[0] = '\0';
                         }
                         size_t ni = 0;
-                        while (ni + 1 < sizeof(sb.inodes[ino].name) && dst[ni] != '\0') {
-                            sb.inodes[ino].name[ni] = dst[ni];
+                        while (ni + 1 < sizeof(inodes[ino].name) && dst[ni] != '\0') {
+                            inodes[ino].name[ni] = dst[ni];
                             ++ni;
                         }
-                        sb.inodes[ino].name[ni] = '\0';
+                        inodes[ino].name[ni] = '\0';
+                        if (old_dst >= 0 && old_dst != ino) flush_inode(static_cast<size_t>(old_dst));
+                        flush_inode(static_cast<size_t>(ino));
                         flush_super();
                         reply_code = abi::kErrOk;
                     }
@@ -630,7 +657,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         constexpr size_t kMaxFileBytes = kMaxFileBlocks * 512;
                         const size_t base_off = (fids[msg.fid].append && msg.file_offset == 0)
-                                                    ? sb.inodes[ino].size
+                                                    ? inodes[ino].size
                                                     : msg.file_offset;
                         if (base_off < kMaxFileBytes) {
                             if (base_off + wlen > kMaxFileBytes) wlen = kMaxFileBytes - base_off;
@@ -656,10 +683,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 cached_write_sector(dsec, sec_scratch);
                                 written += chunk;
                             }
-                            if (base_off + written > sb.inodes[ino].size) {
-                                sb.inodes[ino].size = static_cast<uint32_t>(base_off + written);
+                            if (base_off + written > inodes[ino].size) {
+                                inodes[ino].size = static_cast<uint32_t>(base_off + written);
                             }
-                            sb.inodes[ino].mtime = now_ticks();
+                            inodes[ino].mtime = now_ticks();
+                            flush_inode(ino);
                             flush_super();
                         }
                     }
@@ -667,16 +695,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
                         const uint32_t ino = fids[msg.fid].inode_idx;
                         char* dst = map_client_shm(ring, msg.shm_id);
-                        if (dst && (ino == 0xFFFFFFFFu || sb.inodes[ino].kind == 2)) {
+                        if (dst && (ino == 0xFFFFFFFFu || inodes[ino].kind == 2)) {
                             // Directory listing for /fs/. (root) or /fs/<dir>
                             char dbuf[192];
                             size_t dpos = 0;
-                            const char* dir_pfx = (ino == 0xFFFFFFFFu) ? "" : sb.inodes[ino].name;
+                            const char* dir_pfx = (ino == 0xFFFFFFFFu) ? "" : inodes[ino].name;
                             size_t pfx_len = 0;
                             while (dir_pfx[pfx_len] != '\0') ++pfx_len;
                             for (size_t i = 0; i < kMaxInodes; ++i) {
-                                if (!sb.inodes[i].used) continue;
-                                const char* nm = sb.inodes[i].name;
+                                if (!inodes[i].used) continue;
+                                const char* nm = inodes[i].name;
                                 const char* entry = nullptr;
                                 if (ino == 0xFFFFFFFFu) {
                                     bool has_slash = false;
@@ -698,7 +726,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     for (size_t k = 0; entry[k] != '\0' && dpos + 2 < sizeof(dbuf); ++k) {
                                         dbuf[dpos++] = entry[k];
                                     }
-                                    if (sb.inodes[i].kind == 2 && dpos + 1 < sizeof(dbuf)) dbuf[dpos++] = '/';
+                                    if (inodes[i].kind == 2 && dpos + 1 < sizeof(dbuf)) dbuf[dpos++] = '/';
                                 }
                             }
                             dbuf[dpos] = '\0';
@@ -706,7 +734,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = dbuf[i];
                             if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                         } else if (dst) {
-                            const size_t fsize = sb.inodes[ino].size;
+                            const size_t fsize = inodes[ino].size;
                             const size_t base_off = msg.file_offset;
                             size_t to_read = (base_off < fsize) ? (fsize - base_off) : 0;
                             if (to_read > msg.len) to_read = msg.len;
@@ -761,7 +789,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 uint32_t ino_used = 0;
                 for (size_t i = 0; i < kMaxInodes; ++i) {
-                    if (sb.inodes[i].used) ++ino_used;
+                    if (inodes[i].used) ++ino_used;
                 }
                 size_t p = 0;
                 p = usr::append_str(cache_buf, p, "sectors=");
@@ -801,9 +829,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (p[0] == '/' && p[1] == 'f' && p[2] == 's' && p[3] == '/') p += 4;
                         const int32_t ino = find_inode(p);
                         if (ino >= 0) {
-                            sb.inodes[ino].mode = mode & 0777u;
-                            sb.inodes[ino].mtime = now_ticks();
-                            flush_super();
+                            inodes[ino].mode = mode & 0777u;
+                            inodes[ino].mtime = now_ticks();
+                            flush_inode(static_cast<size_t>(ino));
                             ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
                         } else {
                             ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOENT");
@@ -815,7 +843,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (p[0] == '/' && p[1] == 'f' && p[2] == 's' && p[3] == '/') p += 4;
                         const int32_t ino = find_inode(p);
                         if (ino >= 0) {
-                            const auto& in = sb.inodes[ino];
+                            const auto& in = inodes[ino];
                             size_t q = 0;
                             q = usr::append_str(ctl_resp, q, "mode=0");
                             ctl_resp[q++] = static_cast<char>('0' + ((in.mode >> 6) & 7u));
@@ -843,8 +871,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 static char lsl_buf[384];
                 size_t p = 0;
                 for (size_t i = 0; i < kMaxInodes && p + 40 < sizeof(lsl_buf); ++i) {
-                    if (!sb.inodes[i].used) continue;
-                    const auto& in = sb.inodes[i];
+                    if (!inodes[i].used) continue;
+                    const auto& in = inodes[i];
                     if (p > 0) lsl_buf[p++] = ' ';
                     lsl_buf[p++] = (in.kind == 2) ? 'd' : '-';
                     for (int s = 6; s >= 0; s -= 3) {

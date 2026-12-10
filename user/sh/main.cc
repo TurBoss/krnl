@@ -307,6 +307,54 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
+[[gnu::noinline]] void run_kpfs5test(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    // Create 15 files (proving kpfs v5 scales beyond the old 12-inode limit), stat the 15th, then clean up.
+    int32_t mk = abi::kErrAgain;
+    static constexpr char kDir[] = "/fs/many";
+    while (mk == abi::kErrAgain) {
+        mk = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
+                                                sizeof(kDir) - 1, 0, 183));
+    }
+    uint32_t created = 0;
+    for (uint32_t i = 0; i < 15u; ++i) {
+        char p[32];
+        size_t pos = 0;
+        pos = usr::append_str(p, pos, "/fs/many/f");
+        pos = usr::append_uint(p, pos, i);
+        p[pos] = '\0';
+        const int32_t fd = usr::open(ring, p, abi::kOpenWrite | abi::kOpenCreate);
+        if (fd >= 0) {
+            ++created;
+            usr::close(ring, fd);
+        }
+    }
+    abi::StatInfo st{};
+    int32_t sr = abi::kErrAgain;
+    static constexpr char kLast[] = "/fs/many/f14";
+    while (sr == abi::kErrAgain) {
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(kLast),
+                                    sizeof(kLast) - 1, 0, 184);
+        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+        sr = usr::ring_call(ring, sq);
+    }
+    for (uint32_t i = 0; i < 15u; ++i) {
+        char p[32];
+        size_t pos = 0;
+        pos = usr::append_str(p, pos, "/fs/many/f");
+        pos = usr::append_uint(p, pos, i);
+        p[pos] = '\0';
+        usr::unlink(ring, p);
+    }
+    usr::unlink(ring, kDir);
+    char out[96];
+    size_t pos = 0;
+    pos = usr::append_str(out, pos, (created == 15u && sr == 0) ? "[sh] kpfs_v5 OK (inodes=" : "[sh] kpfs_v5 FAIL (inodes=");
+    pos = usr::append_uint(out, pos, created);
+    pos = usr::append_str(out, pos, "/64)\n");
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
@@ -1020,6 +1068,12 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
         sh_print(ring, cons_fd, shm_id, shm_buf, resp);
         sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+    } else if (starts_with(cmd, "touch ") && cmd[6] != '\0') {
+        const int32_t fd = usr::open(ring, cmd + 6, abi::kOpenWrite | abi::kOpenCreate);
+        if (fd >= 0) usr::close(ring, fd);
+        sh_print(ring, cons_fd, shm_id, shm_buf, fd >= 0 ? "[sh] touch OK\n" : "[sh] touch FAIL\n");
+    } else if (cmd_eq(cmd, "kpfs5test")) {
+        run_kpfs5test(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "stattest")) {
         run_stattest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "mounttest")) {
@@ -1993,6 +2047,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "threadtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mounttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "stattest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "kpfs5test");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).
