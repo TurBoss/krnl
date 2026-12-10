@@ -469,6 +469,54 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                        : "[sh] fork_exec FAIL\n");
 }
 
+[[gnu::noinline]] uint32_t read_cow_faults(abi::IoRing& ring) {
+    const int32_t fd = usr::open(ring, "/proc/meminfo", abi::kOpenRead);
+    if (fd < 0) return 0;
+    char buf[160]{};
+    const int32_t n = usr::read(ring, fd, buf, sizeof(buf) - 1);
+    usr::close(ring, fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    for (int32_t i = 0; i + 4 < n; ++i) {
+        if (buf[i] == 'c' && buf[i + 1] == 'o' && buf[i + 2] == 'w' && buf[i + 3] == '=') {
+            uint32_t val = 0;
+            int32_t j = i + 4;
+            while (j < n && buf[j] >= '0' && buf[j] <= '9') {
+                val = val * 10u + static_cast<uint32_t>(buf[j] - '0');
+                ++j;
+            }
+            return val;
+        }
+    }
+    return 0;
+}
+
+[[gnu::noinline]] void run_cowtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    const uint32_t before = read_cow_faults(ring);
+    static constexpr char kMod[] = "hello";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 11u, 194));
+    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const uint32_t after = read_cow_faults(ring);
+    const uint32_t delta = (after >= before) ? (after - before) : 0;
+    char out[96];
+    size_t pos = 0;
+    if (rc == 0 && delta >= 2) {
+        pos = usr::append_str(out, pos, "[sh] cow_fork OK (faults=");
+        pos = usr::append_uint(out, pos, delta);
+        pos = usr::append_str(out, pos, " exit=0)\n");
+    } else {
+        pos = usr::append_str(out, pos, "[sh] cow_fork FAIL (faults=");
+        pos = usr::append_uint(out, pos, delta);
+        pos = usr::append_str(out, pos, " exit=");
+        pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
+        pos = usr::append_str(out, pos, ")\n");
+    }
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
@@ -1204,6 +1252,8 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/rtc");
     } else if (cmd_eq(cmd, "forktest")) {
         run_forktest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "cowtest")) {
+        run_cowtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "rtctest")) {
         run_rtctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "dmesg")) {
@@ -2192,6 +2242,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "syslogtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rtctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "forktest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cowtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

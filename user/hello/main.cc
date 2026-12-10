@@ -238,6 +238,54 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Milestone 69: Copy-on-Write kFork test (mode == 11).
+    if (mode == 11u) {
+#if __SIZEOF_POINTER__ == 8
+        constexpr uintptr_t kCowVa = 0x0000001000160000ULL;
+#else
+        constexpr uintptr_t kCowVa = 0x10160000U;
+#endif
+        const int32_t mr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kCowVa, 4096,
+                                                              abi::kProtRead | abi::kProtWrite, 57));
+        if (mr != 0) {
+            usr::queue_exit(ring, 1u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        volatile char* p = reinterpret_cast<volatile char*>(kCowVa);
+        static constexpr char kOrig[] = "PARENT-ORIG";
+        for (size_t i = 0; i < sizeof(kOrig); ++i) p[i] = kOrig[i];
+
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 58));
+        if (pid < 0) {
+            usr::queue_exit(ring, 2u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        if (pid == 0) {
+            const bool saw_orig = (p[0] == 'P' && p[7] == 'O');
+            static constexpr char kChild[] = "CHILD-COW!";
+            for (size_t i = 0; i < sizeof(kChild); ++i) p[i] = kChild[i];
+            const bool saw_child = (p[0] == 'C' && p[6] == 'C');
+            usr::queue_exit(ring, (saw_orig && saw_child) ? 0u : 3u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        int32_t rc = abi::kErrAgain;
+        while (rc == abi::kErrAgain) {
+            rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 59));
+        }
+        const bool still_orig = (p[0] == 'P' && p[7] == 'O');
+        p[7] = 'N';
+        p[8] = 'E';
+        p[9] = 'W';
+        const bool updated = (p[7] == 'N' && p[8] == 'E' && p[9] == 'W');
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, kCowVa, 4096, 0, 60));
+        usr::queue_exit(ring, (rc == 0 && still_orig && updated) ? 0u : 4u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));

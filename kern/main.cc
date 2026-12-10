@@ -252,6 +252,8 @@ enum class TaskState : uint8_t {
 constexpr size_t kMaxFds = 8;
 constexpr size_t kMaxTasks = 16;
 constexpr size_t kMaxTaskPages = 80;
+constexpr uint8_t kPageFlagCow = 1u << 7;
+static uint32_t g_cow_faults = 0;
 constexpr size_t kMaxServices = 28;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 8;
@@ -1406,6 +1408,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" shm_active="); putu(shm_active);
         puts(" c1_cache="); putu(g_c1_pmm.count);
         puts(" tasks="); putu(active_tasks);
+        puts(" cow="); putu(g_cow_faults);
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
@@ -3005,7 +3008,7 @@ int32_t handle_futex_wake(Task* t, const abi::Sqe& sqe) {
 
 alignas(16) static uint8_t g_fork_page_buf[4096];
 
-int32_t handle_fork(Task* parent, Task** forked_child_out) {
+int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_child_out) {
     *forked_child_out = nullptr;
     if (parent->is_thread) return abi::kErrInval;
 
@@ -3022,6 +3025,9 @@ int32_t handle_fork(Task* parent, Task** forked_child_out) {
     if (aspace == hal::kInvalidAspace) return abi::kErrNoMem;
 
     const uint32_t page_sz = g_boot->page_size;
+    const hal::VirtAddr page_mask = static_cast<hal::VirtAddr>(page_sz - 1);
+    const hal::VirtAddr ring_pg0 = ring_user_addr & ~page_mask;
+    const hal::VirtAddr ring_pg1 = (ring_user_addr + sizeof(abi::IoRing) - 1) & ~page_mask;
     Task& child = g_tasks[slot];
     child.aspace = aspace;
     child.id = g_next_task_id++;
@@ -3054,29 +3060,82 @@ int32_t handle_fork(Task* parent, Task** forked_child_out) {
 
     for (size_t i = 0; i < parent->owned_page_count; ++i) {
         if (parent->owned_pages[i] == 0) continue;
-        const hal::PhysAddr cpa = g_pmm.alloc_page();
-        if (cpa == 0) {
-            reap_task(child);
-            return abi::kErrNoMem;
-        }
-        if (!g_hal->copy_from_user(g_fork_page_buf, parent->owned_vas[i], page_sz)) {
-            g_pmm.free_page(cpa);
-            reap_task(child);
-            return abi::kErrPerm;
-        }
-        g_hal->phys_write(cpa, g_fork_page_buf, page_sz);
-        const uint32_t mflags = parent->owned_flags[i] != 0
-                                    ? static_cast<uint32_t>(parent->owned_flags[i])
+        const hal::VirtAddr va = parent->owned_vas[i];
+        const hal::PhysAddr pa = parent->owned_pages[i];
+        const uint8_t base_flags = static_cast<uint8_t>(parent->owned_flags[i] & ~kPageFlagCow);
+        const uint32_t mflags = base_flags != 0
+                                    ? static_cast<uint32_t>(base_flags)
                                     : static_cast<uint32_t>(hal::kMapRead | hal::kMapWrite);
-        if (!g_hal->aspace_map_page(aspace, parent->owned_vas[i], cpa, mflags)) {
-            g_pmm.free_page(cpa);
-            reap_task(child);
-            return abi::kErrNoMem;
+        const bool is_ring_page = (va == ring_pg0 || va == ring_pg1);
+        if (is_ring_page) {
+            // Eagerly copy only the IoRing page(s) so kernel CQE writes for parent & child stay isolated.
+            const hal::PhysAddr cpa = g_pmm.alloc_page();
+            if (cpa == 0) {
+                reap_task(child);
+                return abi::kErrNoMem;
+            }
+            if (!g_hal->copy_from_user(g_fork_page_buf, va, page_sz)) {
+                g_pmm.free_page(cpa);
+                reap_task(child);
+                return abi::kErrPerm;
+            }
+            g_hal->phys_write(cpa, g_fork_page_buf, page_sz);
+            if (!g_hal->aspace_map_page(aspace, va, cpa, mflags)) {
+                g_pmm.free_page(cpa);
+                reap_task(child);
+                return abi::kErrNoMem;
+            }
+            // If parent's ring page was CoW from an earlier fork, break CoW for parent now.
+            if ((parent->owned_flags[i] & kPageFlagCow) != 0) {
+                if (g_pmm.ref_count(pa) <= 1) {
+                    g_hal->aspace_map_page(parent->aspace, va, pa, mflags);
+                    parent->owned_flags[i] = static_cast<uint8_t>(mflags);
+                } else {
+                    const hal::PhysAddr ppa = g_pmm.alloc_page();
+                    if (ppa == 0) {
+                        g_pmm.free_page(cpa);
+                        reap_task(child);
+                        return abi::kErrNoMem;
+                    }
+                    g_hal->phys_write(ppa, g_fork_page_buf, page_sz);
+                    g_hal->aspace_map_page(parent->aspace, va, ppa, mflags);
+                    g_pmm.free_page(pa);
+                    parent->owned_pages[i] = ppa;
+                    parent->owned_flags[i] = static_cast<uint8_t>(mflags);
+                }
+            }
+            child.owned_pages[child.owned_page_count] = cpa;
+            child.owned_vas[child.owned_page_count] = va;
+            child.owned_flags[child.owned_page_count] = static_cast<uint8_t>(mflags);
+            ++child.owned_page_count;
+        } else if ((mflags & hal::kMapWrite) == 0) {
+            // Read-only / executable page: share zero-copy with refcount bump.
+            g_pmm.retain_page(pa);
+            if (!g_hal->aspace_map_page(aspace, va, pa, mflags)) {
+                g_pmm.free_page(pa);
+                reap_task(child);
+                return abi::kErrNoMem;
+            }
+            child.owned_pages[child.owned_page_count] = pa;
+            child.owned_vas[child.owned_page_count] = va;
+            child.owned_flags[child.owned_page_count] = static_cast<uint8_t>(mflags);
+            ++child.owned_page_count;
+        } else {
+            // Writable page: mark RO + CoW in both parent and child; copy lazily on write fault.
+            const uint32_t ro_flags = mflags & ~hal::kMapWrite;
+            g_pmm.retain_page(pa);
+            if (!g_hal->aspace_map_page(aspace, va, pa, ro_flags)) {
+                g_pmm.free_page(pa);
+                reap_task(child);
+                return abi::kErrNoMem;
+            }
+            g_hal->aspace_map_page(parent->aspace, va, pa, ro_flags);
+            parent->owned_flags[i] = static_cast<uint8_t>(mflags | kPageFlagCow);
+            child.owned_pages[child.owned_page_count] = pa;
+            child.owned_vas[child.owned_page_count] = va;
+            child.owned_flags[child.owned_page_count] = static_cast<uint8_t>(mflags | kPageFlagCow);
+            ++child.owned_page_count;
         }
-        child.owned_pages[child.owned_page_count] = cpa;
-        child.owned_vas[child.owned_page_count] = parent->owned_vas[i];
-        child.owned_flags[child.owned_page_count] = static_cast<uint8_t>(mflags);
-        ++child.owned_page_count;
     }
 
     child.ctx = parent->ctx;
@@ -3404,7 +3463,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 
         int32_t res = 0;
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
-            res = handle_fork(t, &forked_child);
+            res = handle_fork(t, ring_user_addr, &forked_child);
             fork_cq_idx = ring.cq_tail & ring.mask;
         } else {
             res = dispatch_sqe(t, sqe, &should_resched);
@@ -3740,6 +3799,34 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
     Task* t = current_task();
+    const uint32_t page_sz = g_boot->page_size;
+    const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
+    for (size_t i = 0; i < t->owned_page_count; ++i) {
+        if (t->owned_pages[i] != 0 && t->owned_vas[i] == page_va &&
+            (t->owned_flags[i] & kPageFlagCow) != 0) {
+            const hal::PhysAddr old_pa = t->owned_pages[i];
+            const uint32_t orig_flags = static_cast<uint32_t>(t->owned_flags[i] & ~kPageFlagCow);
+            if (g_pmm.ref_count(old_pa) <= 1) {
+                g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
+                t->owned_flags[i] = static_cast<uint8_t>(orig_flags);
+                ++g_cow_faults;
+                return;
+            }
+            const hal::PhysAddr new_pa = g_pmm.alloc_page();
+            if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
+                g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
+                if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
+                    g_pmm.free_page(old_pa);
+                    t->owned_pages[i] = new_pa;
+                    t->owned_flags[i] = static_cast<uint8_t>(orig_flags);
+                    ++g_cow_faults;
+                    return;
+                }
+            }
+            if (new_pa != 0) g_pmm.free_page(new_pa);
+            break;
+        }
+    }
     kwrite("[kern] user fault isolated! killing task #");
     kwrite_uint(t->id);
     kwrite(" (");

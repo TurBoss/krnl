@@ -22,6 +22,9 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count) {
     for (size_t i = 0; i < kMaxPages / 32; ++i) {
         bitmap_[i] = 0;
     }
+    for (size_t i = 0; i < kMaxPages; ++i) {
+        refcnt_[i] = 0;
+    }
 
     // Pick the lowest usable region base as the bitmap origin.
     bool found = false;
@@ -73,6 +76,7 @@ hal::PhysAddr Pmm::alloc_page() {
                 size_t idx = w * 32 + b;
                 if (idx < managed_pages_ && is_free(idx)) {
                     set_used(idx);
+                    refcnt_[idx] = 1;
                     --free_pages_;
                     return base_addr_ + static_cast<hal::PhysAddr>(idx) * kPageSize;
                 }
@@ -94,6 +98,7 @@ hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
             if (run == num_pages) {
                 for (size_t k = 0; k < num_pages; ++k) {
                     set_used(start + k);
+                    refcnt_[start + k] = 1;
                 }
                 free_pages_ -= num_pages;
                 return base_addr_ + static_cast<hal::PhysAddr>(start) * kPageSize;
@@ -103,6 +108,24 @@ hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
         }
     }
     return 0;
+}
+
+void Pmm::retain_page(hal::PhysAddr pa) {
+    if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return;
+    uint64_t idx64 = (pa - base_addr_) >> 12;
+    if (idx64 >= managed_pages_) return;
+    size_t idx = static_cast<size_t>(idx64);
+    if (!is_free(idx) && refcnt_[idx] < 255) {
+        ++refcnt_[idx];
+    }
+}
+
+uint8_t Pmm::ref_count(hal::PhysAddr pa) const {
+    if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return 0;
+    uint64_t idx64 = (pa - base_addr_) >> 12;
+    if (idx64 >= managed_pages_) return 0;
+    size_t idx = static_cast<size_t>(idx64);
+    return is_free(idx) ? 0 : refcnt_[idx];
 }
 
 void Pmm::free_page(hal::PhysAddr pa) {
@@ -115,6 +138,11 @@ void Pmm::free_page(hal::PhysAddr pa) {
     }
     size_t idx = static_cast<size_t>(idx64);
     if (!is_free(idx)) {
+        if (refcnt_[idx] > 1) {
+            --refcnt_[idx];
+            return;
+        }
+        refcnt_[idx] = 0;
         set_free(idx);
         ++free_pages_;
     }
