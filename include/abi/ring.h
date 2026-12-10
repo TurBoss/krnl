@@ -54,6 +54,7 @@ enum class OpCode : uint8_t {
     kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace -> woken count
     kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
     kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt
+    kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid
 };
 
 enum ProtFlags : uint32_t {
@@ -160,7 +161,9 @@ struct IpcMsg {
     uint32_t file_offset;// Byte/sector offset for kRead/kWrite, or open flags for kOpen
     uint32_t reserved;   // Endpoint index on kIpcRecvAny
     uint32_t fid;        // Server-assigned file handle for prefix-mounted VFS
-    char     data[108];  // Inline fallback payload / subpath for kOpen & kUnlink
+    uint16_t client_uid; // Caller UID credential
+    uint16_t client_gid; // Caller GID credential
+    char     data[104];  // Inline fallback payload / subpath for kOpen & kUnlink
 };
 
 struct alignas(64) Sqe {

@@ -515,6 +515,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     inodes[i].name[ni] = '\0';
                                     inodes[i].mode = 0644u;
                                     inodes[i].mtime = now_ticks();
+                                    inodes[i].uid = msg.client_uid;
+                                    inodes[i].gid = msg.client_gid;
                                     flush_inode(i);
                                     flush_super();
                                     ino = static_cast<int32_t>(i);
@@ -526,14 +528,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (ino < 0) {
                         reply_code = abi::kErrNoEnt;
                     } else {
-                        reply_code = abi::kErrNoMem;
-                        for (size_t fi = 1; fi < kMaxOpenFids; ++fi) {
-                            if (!fids[fi].used) {
-                                fids[fi].used = true;
-                                fids[fi].append = (msg.file_offset & abi::kOpenAppend) != 0;
-                                fids[fi].inode_idx = static_cast<uint32_t>(ino);
-                                reply_code = static_cast<int32_t>(fi);
-                                break;
+                        // Enforce POSIX rwx permission bits for non-root callers.
+                        bool perm_ok = (msg.client_uid == 0);
+                        if (!perm_ok) {
+                            const auto& in = inodes[ino];
+                            const uint32_t shift = (msg.client_uid == in.uid) ? 6u
+                                                 : (msg.client_gid == in.gid) ? 3u : 0u;
+                            const uint16_t bits = static_cast<uint16_t>((in.mode >> shift) & 7u);
+                            perm_ok = true;
+                            if ((msg.file_offset & abi::kOpenRead) != 0 && (bits & 4u) == 0) perm_ok = false;
+                            if ((msg.file_offset & abi::kOpenWrite) != 0 && (bits & 2u) == 0) perm_ok = false;
+                        }
+                        if (!perm_ok) {
+                            reply_code = abi::kErrPerm;
+                        } else {
+                            reply_code = abi::kErrNoMem;
+                            for (size_t fi = 1; fi < kMaxOpenFids; ++fi) {
+                                if (!fids[fi].used) {
+                                    fids[fi].used = true;
+                                    fids[fi].append = (msg.file_offset & abi::kOpenAppend) != 0;
+                                    fids[fi].inode_idx = static_cast<uint32_t>(ino);
+                                    reply_code = static_cast<int32_t>(fi);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -560,6 +577,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 inodes[i].name[ni] = '\0';
                                 inodes[i].mode = 0755u;
                                 inodes[i].mtime = now_ticks();
+                                inodes[i].uid = msg.client_uid;
+                                inodes[i].gid = msg.client_gid;
                                 flush_inode(i);
                                 flush_super();
                                 reply_code = abi::kErrOk;
@@ -853,6 +872,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             q = usr::append_uint(ctl_resp, q, in.size);
                             q = usr::append_str(ctl_resp, q, " mtime=");
                             q = usr::append_uint(ctl_resp, q, in.mtime);
+                            q = usr::append_str(ctl_resp, q, " uid=");
+                            q = usr::append_uint(ctl_resp, q, in.uid);
+                            q = usr::append_str(ctl_resp, q, " gid=");
+                            q = usr::append_uint(ctl_resp, q, in.gid);
                             q = usr::append_str(ctl_resp, q, in.kind == 2 ? " kind=dir name=" : " kind=file name=");
                             q = usr::append_str(ctl_resp, q, in.name);
                             ctl_resp_len = q;

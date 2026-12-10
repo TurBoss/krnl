@@ -284,6 +284,8 @@ struct Task {
     size_t cwd_len;
     uint32_t id;
     uint32_t caps;
+    uint16_t uid;
+    uint16_t gid;
     uint32_t exit_code;
     int32_t blocked_svc_idx;
     uint32_t blocked_req_id;
@@ -864,6 +866,8 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
         msg.req_id = g_next_req_id++;
         msg.client_id = t->id;
+        msg.client_uid = t->uid;
+        msg.client_gid = t->gid;
         msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
         msg.len = static_cast<uint32_t>(sub_len);
         msg.shm_id = 0;
@@ -1013,6 +1017,8 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
     msg.req_id = g_next_req_id++;
     msg.client_id = t->id;
+    msg.client_uid = t->uid;
+    msg.client_gid = t->gid;
     msg.op = static_cast<uint32_t>(op);
     msg.len = static_cast<uint32_t>(sub_len);
     msg.shm_id = 0;
@@ -1152,6 +1158,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     abi::IpcMsg msg{};
     msg.req_id = g_next_req_id++;
     msg.client_id = t->id;
+    msg.client_uid = t->uid;
+    msg.client_gid = t->gid;
     msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
     msg.file_offset = static_cast<uint32_t>(sqe.aux[1]);
     msg.fid = fd.server_fid;
@@ -1579,6 +1587,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" state="); putc(st);
         puts(" core=0 pages="); putu(target->owned_page_count);
         puts(" caps="); putx(target->caps);
+        puts(" uid="); putu(target->uid);
+        puts(" gid="); putu(target->gid);
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
@@ -1789,6 +1799,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         abi::IpcMsg msg{};
         msg.req_id = g_next_req_id++;
         msg.client_id = t->id;
+        msg.client_uid = t->uid;
+        msg.client_gid = t->gid;
         msg.op = static_cast<uint32_t>(abi::OpCode::kRead);
         msg.len = sqe.len;
         msg.shm_id = shm_id;
@@ -2234,6 +2246,8 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.aspace = aspace;
     t.id = task_id;
     t.caps = caps;
+    t.uid = parent ? parent->uid : 0u;
+    t.gid = parent ? parent->gid : 0u;
     t.exit_code = 0;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
@@ -2786,6 +2800,8 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.aspace = parent->aspace;
     t.id = g_next_task_id++;
     t.caps = parent->caps;
+    t.uid = parent->uid;
+    t.gid = parent->gid;
     t.exit_code = 0;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
@@ -3008,6 +3024,17 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_mount(t, sqe);
         case abi::OpCode::kUnmount:
             return handle_unmount(t, sqe);
+        case abi::OpCode::kSetUid: {
+            if (sqe.handle == 0xFFFFFFFFu) {
+                return static_cast<int32_t>((static_cast<uint32_t>(t->gid) << 16) | t->uid);
+            }
+            if (t->uid != 0 && (t->caps & kCapSuper) == 0) {
+                return abi::kErrPerm;
+            }
+            t->uid = static_cast<uint16_t>(sqe.handle & 0xFFFFu);
+            t->gid = static_cast<uint16_t>(sqe.op_flags & 0xFFFFu);
+            return abi::kErrOk;
+        }
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;

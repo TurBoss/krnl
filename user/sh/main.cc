@@ -355,6 +355,35 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
+[[gnu::noinline]] void run_uidtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    // 1. Create /fs/secret as root (uid=0) with mode 0600 (owner-only).
+    const int32_t sfd = usr::open(ring, "/fs/secret", abi::kOpenWrite | abi::kOpenCreate);
+    if (sfd >= 0) usr::close(ring, sfd);
+    char resp[64]{};
+    fs_ctl_cmd(ring, shm_id, shm_buf, "chmod 600 /fs/secret", resp, sizeof(resp));
+
+    // 2. Drop to uid=1000, gid=1000 via kSetUid.
+    const int32_t rdrop = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 1000u, 0, 0, 1000u, 185));
+    const int32_t cur = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0xFFFFFFFFu, 0, 0, 0, 186));
+    const uint32_t uid = static_cast<uint32_t>(cur) & 0xFFFFu;
+
+    // 3. Enforce kpfs rwx: /fs/secret (0600) -> EPERM, /fs/persist (0644) RO -> OK, WR -> EPERM.
+    const int32_t r_sec = usr::open(ring, "/fs/secret", abi::kOpenRead);
+    const int32_t r_pro = usr::open(ring, "/fs/persist", abi::kOpenRead);
+    if (r_pro >= 0) usr::close(ring, r_pro);
+    const int32_t r_pwr = usr::open(ring, "/fs/persist", abi::kOpenWrite);
+
+    // 4. Restore root (uid=0) and clean up /fs/secret.
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0u, 0, 0, 0u, 187));
+    usr::unlink(ring, "/fs/secret");
+
+    const bool ok = (rdrop == abi::kErrOk && uid == 1000u &&
+                     r_sec == abi::kErrPerm && r_pro >= 0 && r_pwr == abi::kErrPerm);
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             ok ? "[sh] uid_perm OK (uid=1000 secret=EPERM persist_ro=OK persist_wr=EPERM)\n"
+                : "[sh] uid_perm FAIL\n");
+}
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
@@ -1072,6 +1101,22 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         const int32_t fd = usr::open(ring, cmd + 6, abi::kOpenWrite | abi::kOpenCreate);
         if (fd >= 0) usr::close(ring, fd);
         sh_print(ring, cons_fd, shm_id, shm_buf, fd >= 0 ? "[sh] touch OK\n" : "[sh] touch FAIL\n");
+    } else if (cmd_eq(cmd, "id")) {
+        const int32_t cur = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0xFFFFFFFFu, 0, 0, 0, 188));
+        pos = 0;
+        pos = usr::append_str(line, pos, "[sh] uid=");
+        pos = usr::append_uint(line, pos, static_cast<uint32_t>(cur) & 0xFFFFu);
+        pos = usr::append_str(line, pos, " gid=");
+        pos = usr::append_uint(line, pos, (static_cast<uint32_t>(cur) >> 16) & 0xFFFFu);
+        pos = usr::append_str(line, pos, "\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (starts_with(cmd, "su ") && cmd[3] != '\0') {
+        const uint32_t u = parse_u32(cmd + 3);
+        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, u, 0, 0, u, 189));
+        sh_print(ring, cons_fd, shm_id, shm_buf, r == abi::kErrOk ? "[sh] su OK\n" : "[sh] su EPERM\n");
+    } else if (cmd_eq(cmd, "uidtest")) {
+        run_uidtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "kpfs5test")) {
         run_kpfs5test(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "stattest")) {
@@ -2048,6 +2093,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mounttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "stattest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "kpfs5test");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "uidtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

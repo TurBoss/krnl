@@ -76,6 +76,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
         '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \
         '\[sh\] kpfs_v5 OK \(inodes=15/64\)' \
+        '\[sh\] uid_perm OK \(uid=1000 secret=EPERM persist_ro=OK persist_wr=EPERM\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
