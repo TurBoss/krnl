@@ -130,6 +130,7 @@ enum class FdKind : uint8_t {
     kProcPs    = 4, // Virtual /proc/ps task table
     kPipeRead  = 5, // Anonymous IPC pipe read end
     kPipeWrite = 6, // Anonymous IPC pipe write end
+    kProcArgs  = 7, // Virtual /proc/args (Plan 9 argv)
 };
 
 struct FdEntry {
@@ -193,6 +194,8 @@ struct Task {
     hal::VirtAddr owned_vas[kMaxTaskPages];
     size_t owned_page_count;
     char name[16];
+    char args[64];
+    size_t args_len;
     uint32_t id;
     uint32_t caps;
     uint32_t exit_code;
@@ -486,6 +489,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/ps")) {
         return alloc_fd(t, FdKind::kProcPs, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/args")) {
+        return alloc_fd(t, FdKind::kProcArgs, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
         return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
     }
@@ -634,7 +640,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         Pipe& p = g_pipes[fd.service_idx];
         const uint32_t avail = p.tail - p.head;
         if (avail == 0) {
-            return (p.write_open == 0) ? 0 : abi::kErrAgain;
+            if (p.write_open == 0) return 0;
+            *should_resched = true;
+            return abi::kErrAgain;
         }
         uint8_t tmp[128];
         uint32_t n = sqe.len;
@@ -658,6 +666,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(sizeof(ticks));
+    }
+    if (fd.kind == FdKind::kProcArgs) {
+        const size_t copy_len = (t->args_len < sqe.len) ? t->args_len : sqe.len;
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), t->args, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
     }
     if (fd.kind == FdKind::kProcPs) {
         char buf[384];
@@ -1001,7 +1016,28 @@ Task* find_task_by_id(uint32_t tid) {
     return nullptr;
 }
 
+void close_task_fds(Task& t) {
+    for (size_t i = 0; i < kMaxFds; ++i) {
+        const FdEntry& fd = t.fds[i];
+        if (fd.kind == FdKind::kPipeRead && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+            if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
+            if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
+                g_pipes[fd.service_idx].active = false;
+            }
+        } else if (fd.kind == FdKind::kPipeWrite && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
+            if (g_pipes[fd.service_idx].write_open > 0) --g_pipes[fd.service_idx].write_open;
+            if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
+                g_pipes[fd.service_idx].active = false;
+            }
+        }
+        t.fds[i].kind = FdKind::kNone;
+        t.fds[i].flags = 0;
+        t.fds[i].server_fid = 0;
+    }
+}
+
 void reap_task(Task& child) {
+    close_task_fds(child);
     if (child.aspace != hal::kInvalidAspace) {
         g_hal->aspace_destroy(child.aspace);
         child.aspace = hal::kInvalidAspace;
@@ -1025,12 +1061,48 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     name[sqe.len] = '\0';
+    char args_buf[64];
+    size_t args_len = 0;
+    if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
+        args_len = static_cast<size_t>(sqe.aux[1]);
+        if (args_len >= sizeof(args_buf)) args_len = sizeof(args_buf) - 1;
+        if (!g_hal->copy_from_user(args_buf, static_cast<hal::VirtAddr>(sqe.aux[0]), args_len)) {
+            return abi::kErrPerm;
+        }
+        args_buf[args_len] = '\0';
+    }
     const uint32_t new_id = g_next_task_id;
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFFFu) << 16));
     const bool ok = spawn_elf_task(*g_boot, new_id, name, 0, false, entry_arg, caller);
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
-    return ok ? static_cast<int32_t>(new_id) : abi::kErrNoMem;
+    if (!ok) return abi::kErrNoMem;
+
+    Task* child = find_task_by_id(new_id);
+    if (child) {
+        for (size_t i = 0; i < args_len; ++i) child->args[i] = args_buf[i];
+        child->args[args_len] = '\0';
+        child->args_len = args_len;
+
+        // Optional stdin (fd 0) / stdout (fd 1) FD inheritance for multi-process pipelines.
+        if ((sqe.aux[2] & (1ULL << 32)) != 0) {
+            const uint32_t in_fd = static_cast<uint32_t>((sqe.aux[2] >> 16) & 0xFFFFu);
+            const uint32_t out_fd = static_cast<uint32_t>(sqe.aux[2] & 0xFFFFu);
+            if (in_fd < kMaxFds && caller->fds[in_fd].kind != FdKind::kNone) {
+                child->fds[0] = caller->fds[in_fd];
+                if (child->fds[0].kind == FdKind::kPipeRead && child->fds[0].service_idx < kMaxPipes) {
+                    ++g_pipes[child->fds[0].service_idx].read_open;
+                }
+            }
+            if (out_fd < kMaxFds && caller->fds[out_fd].kind != FdKind::kNone) {
+                child->fds[1] = caller->fds[out_fd];
+                if (child->fds[1].kind == FdKind::kPipeWrite && child->fds[1].service_idx < kMaxPipes) {
+                    ++g_pipes[child->fds[1].service_idx].write_open;
+                }
+            }
+        }
+    }
+    return static_cast<int32_t>(new_id);
 }
 
 int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -1218,6 +1290,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
+            close_task_fds(*t);
             wake_task_waiters(t->id);
             kwrite("[kern] task #");
             kwrite_uint(t->id);
@@ -1474,6 +1547,8 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
         ++ni;
     }
     t.name[ni] = '\0';
+    t.args[0] = '\0';
+    t.args_len = 0;
     for (size_t i = 0; i < kMaxFds; ++i) {
         t.fds[i].kind = FdKind::kNone;
         t.fds[i].service_idx = 0;

@@ -31,6 +31,48 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Pipeline producer mode (op_flags=3): read /proc/args -> write to inherited fd 1 (stdout pipe).
+    if (mode == 3u) {
+        const int32_t afd = usr::p9_open(ring, "/proc/args", abi::kOpenRead);
+        if (afd >= 0) {
+            char buf[64];
+            const int32_t n = usr::p9_read(ring, afd, buf, sizeof(buf) - 1);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(afd), 0, 0, 0, 20));
+            if (n > 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, 1,
+                                                   reinterpret_cast<uintptr_t>(buf),
+                                                   static_cast<uint32_t>(n), 0, 21));
+            }
+        }
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, 1, 0, 0, 0, 22));
+        usr::queue_exit(ring, 0);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
+    // Pipeline uppercase filter mode (op_flags=4): read fd 0 (stdin pipe) -> uppercase -> write fd 1.
+    if (mode == 4u) {
+        char buf[64];
+        for (;;) {
+            int32_t n = abi::kErrAgain;
+            while (n == abi::kErrAgain) {
+                n = usr::p9_read(ring, 0, buf, sizeof(buf));
+            }
+            if (n <= 0) break;
+            for (int32_t i = 0; i < n; ++i) {
+                if (buf[i] >= 'a' && buf[i] <= 'z') buf[i] = static_cast<char>(buf[i] - 'a' + 'A');
+            }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, 1,
+                                               reinterpret_cast<uintptr_t>(buf),
+                                               static_cast<uint32_t>(n), 0, 23));
+        }
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, 0, 0, 0, 0, 24));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, 1, 0, 0, 0, 25));
+        usr::queue_exit(ring, 0);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));
