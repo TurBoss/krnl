@@ -1,3 +1,4 @@
+#include "../../include/abi/pci.h"
 #include "../common/ring_client.h"
 
 namespace {
@@ -65,6 +66,69 @@ uint32_t parse_meminfo_field(abi::IoRing& ring, const char* key) {
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     const uint32_t mode = static_cast<uint32_t>((task_id >> 16) & 0xFFFFu);
     // Fault-isolation test mode (op_flags=1): trigger an unmapped user read.
+    if (mode == 18u) {
+        // Zero-privilege scoped PCI driver test: spawned by devmgr with kSpawnNoCaps and args="pci=BB:SS.F".
+        abi::IoRing ring;
+        usr::ring_init(ring);
+        int32_t exit_code = 1;
+        const int32_t afd = usr::p9_open(ring, "/proc/args", abi::kOpenRead);
+        char abuf[32]{};
+        int32_t an = 0;
+        if (afd >= 0) {
+            an = usr::p9_read(ring, afd, abuf, sizeof(abuf) - 1);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(afd), 0, 0, 0, 1));
+        }
+        if (an >= 11 && abuf[0] == 'p' && abuf[1] == 'c' && abuf[2] == 'i' && abuf[3] == '=' &&
+            abuf[6] == ':' && abuf[9] == '.') {
+            auto h2 = [](const char* s) -> uint8_t {
+                auto d = [](char c) -> uint8_t {
+                    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
+                    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + c - 'A');
+                    return 0;
+                };
+                return static_cast<uint8_t>((d(s[0]) << 4) | d(s[1]));
+            };
+            const uint32_t bdf = abi::pci_encode_bdf(h2(abuf + 4), h2(abuf + 7),
+                                                     static_cast<uint8_t>(abuf[10] - '0'));
+            abi::PciDevInfo info{};
+            int32_t r = abi::kErrPerm;
+            for (int tries = 0; tries < 50; ++tries) {
+                abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                           reinterpret_cast<uintptr_t>(&info),
+                                           sizeof(info), 3, 2);
+                q.aux[0] = bdf;
+                r = usr::ring_call(ring, q);
+                if (r == 0) break;
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 3));
+            }
+            if (r == 0 && info.present != 0 && info.vendor != 0) {
+                uint32_t cfg_id = 0;
+                abi::Sqe qc = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                            reinterpret_cast<uintptr_t>(&cfg_id),
+                                            sizeof(cfg_id), 4, 4);
+                qc.aux[0] = bdf;
+                qc.aux[1] = 0x00;
+                const int32_t rc = usr::ring_call(ring, qc);
+                // Verify we are denied access to a non-owned BDF.
+                abi::PciDevInfo other{};
+                abi::Sqe qo = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                            reinterpret_cast<uintptr_t>(&other),
+                                            sizeof(other), 3, 5);
+                qo.aux[0] = abi::pci_encode_bdf(0, 31, 7);
+                const int32_t ro = usr::ring_call(ring, qo);
+                if (rc == 0 &&
+                    static_cast<uint16_t>(cfg_id & 0xFFFFu) == info.vendor &&
+                    static_cast<uint16_t>((cfg_id >> 16) & 0xFFFFu) == info.device &&
+                    ro != 0) {
+                    exit_code = 0;
+                }
+            }
+        }
+        usr::queue_exit(ring, static_cast<uint32_t>(exit_code));
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
     if (mode == 1u) {
         volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(0x4));
         (void)*bad;

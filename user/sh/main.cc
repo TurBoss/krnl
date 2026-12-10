@@ -1806,6 +1806,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     }
 
     uint32_t first_bdf = 0;
+    char first_bdf_str[8]{};
     bool has_first_bdf = false;
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (fd >= 0) {
@@ -1831,6 +1832,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     return static_cast<uint8_t>((d(p[0]) << 4) | d(p[1]));
                 };
                 if (ulen >= 7 && scratch[2] == ':' && scratch[5] == '.') {
+                    for (size_t k = 0; k < 7; ++k) first_bdf_str[k] = scratch[k];
+                    first_bdf_str[7] = '\0';
                     first_bdf = abi::pci_encode_bdf(h2(scratch), h2(scratch + 3),
                                                     static_cast<uint8_t>(scratch[6] - '0'));
                     has_first_bdf = true;
@@ -1844,6 +1847,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     // Verify scoped PCI device handle (kDevMap op_flags=3): non-existent BDF -> ENOENT,
     // and first enumerated device -> valid vendor when PCI devices exist.
     bool handle_ok = true;
+    bool spawn_ok = true;
     {
         abi::PciDevInfo miss{};
         abi::Sqe qmiss = usr::make_sqe(abi::OpCode::kDevMap, 0,
@@ -1871,11 +1875,54 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 static_cast<uint16_t>((cfg_id >> 16) & 0xFFFFu) != d0.device) {
                 handle_ok = false;
             }
+            // Verify devmgr dynamic driver spawn + zero-priv scoped PCI ownership + crash/exit revocation.
+            spawn_ok = false;
+            const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
+            if (dw >= 0) {
+                char scmd[48];
+                size_t sp = 0;
+                sp = usr::append_str(scmd, sp, "spawn ");
+                sp = usr::append_str(scmd, sp, first_bdf_str);
+                sp = usr::append_str(scmd, sp, " hello 18");
+                scmd[sp] = '\0';
+                abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
+                                            reinterpret_cast<uintptr_t>(scmd),
+                                            static_cast<uint32_t>(sp), 0, 93);
+                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                // Synchronous FIFO read returns "spawn_pid=<pid>\n" after devmgr completes spawn + bind.
+                scratch[0] = '\0';
+                abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 94);
+                rd2.flags = abi::kSqeFlagShm;
+                rd2.aux[0] = shm_id;
+                rd2.offset = kScratchOff;
+                int32_t rn = abi::kErrAgain;
+                while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+                usr::close(ring, dw);
+                int32_t cpid = -1;
+                if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
+                    int32_t v = 0;
+                    for (int32_t i = 10; i < rn && scratch[i] >= '0' && scratch[i] <= '9'; ++i) {
+                        v = v * 10 + (scratch[i] - '0');
+                    }
+                    if (v > 0) cpid = v;
+                }
+                if (cpid > 0) {
+                    const int32_t crc = usr::wait(ring, cpid);
+                    abi::PciDevInfo after{};
+                    abi::Sqe qa = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                                reinterpret_cast<uintptr_t>(&after),
+                                                sizeof(after), 3, 95);
+                    qa.aux[0] = first_bdf;
+                    if (crc == 0 && usr::ring_call(ring, qa) == 0 && after.owner_pid == 0) {
+                        spawn_ok = true;
+                    }
+                }
+            }
         }
     }
-    char out[96];
+    char out[112];
     size_t pos = 0;
-    pos = usr::append_str(out, pos, (ok && handle_ok) ? "[sh] pci_bus OK (devs=" : "[sh] pci_bus FAIL (devs=");
+    pos = usr::append_str(out, pos, (ok && handle_ok && spawn_ok) ? "[sh] pci_bus OK (devs=" : "[sh] pci_bus FAIL (devs=");
     pos = usr::append_uint(out, pos, devs);
     pos = usr::append_str(out, pos, " bound=");
     pos = usr::append_uint(out, pos, bound);
@@ -1883,7 +1930,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     pos = usr::append_uint(out, pos, has_blk);
     pos = usr::append_str(out, pos, " net=");
     pos = usr::append_uint(out, pos, has_net);
-    pos = usr::append_str(out, pos, ")\n");
+    pos = usr::append_str(out, pos, spawn_ok ? " spawn=OK)\n" : " spawn=FAIL)\n");
     out[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }

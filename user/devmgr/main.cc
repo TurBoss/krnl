@@ -253,9 +253,89 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                    static_cast<uint32_t>(n), 105));
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-            scan_and_bind(ring, report, sizeof(report), report_len);
+            char cmd[96]{};
+            size_t clen = 0;
+            if (msg.shm_id != 0 && msg.len > 0) {
+                const uintptr_t va = devmgr_shm_va();
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, msg.shm_id, va, 4096, 0, 103)) == 0) {
+                    const char* src = reinterpret_cast<const char*>(va) + msg.shm_offset;
+                    clen = (msg.len < sizeof(cmd) - 1) ? msg.len : (sizeof(cmd) - 1);
+                    for (size_t i = 0; i < clen; ++i) cmd[i] = src[i];
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, msg.shm_id, va, 4096, 0, 104));
+                }
+            } else if (msg.len > 0) {
+                clen = (msg.len < sizeof(cmd) - 1) ? msg.len : (sizeof(cmd) - 1);
+                for (size_t i = 0; i < clen; ++i) cmd[i] = msg.data[i];
+            }
+            cmd[clen] = '\0';
+
+            int32_t reply_rc = static_cast<int32_t>(msg.len);
+            if (clen >= 15 && cmd[0] == 's' && cmd[1] == 'p' && cmd[2] == 'a' &&
+                cmd[3] == 'w' && cmd[4] == 'n' && cmd[5] == ' ' &&
+                cmd[8] == ':' && cmd[11] == '.' && cmd[13] == ' ') {
+                // Dynamic driver spawn: "spawn BB:SS.F <mod> [mode]"
+                char bdf_str[8];
+                for (size_t k = 0; k < 7; ++k) bdf_str[k] = cmd[6 + k];
+                bdf_str[7] = '\0';
+                const char* mp = cmd + 14;
+                char mod[24]{};
+                size_t ml = 0;
+                while (mp[ml] != '\0' && mp[ml] != ' ' && mp[ml] != '\n' && ml + 1 < sizeof(mod)) {
+                    mod[ml] = mp[ml];
+                    ++ml;
+                }
+                mod[ml] = '\0';
+                uint32_t smode = 0;
+                const char* modep = mp + ml;
+                while (*modep == ' ') ++modep;
+                while (*modep >= '0' && *modep <= '9') {
+                    smode = smode * 10u + static_cast<uint32_t>(*modep - '0');
+                    ++modep;
+                }
+                char args[16];
+                args[0] = 'p'; args[1] = 'c'; args[2] = 'i'; args[3] = '=';
+                for (size_t k = 0; k < 7; ++k) args[4 + k] = bdf_str[k];
+                args[11] = '\0';
+
+                abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                            reinterpret_cast<uintptr_t>(mod),
+                                            static_cast<uint32_t>(ml),
+                                            (smode & 0xFFu) | abi::kSpawnNoCaps, 108);
+                sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+                sp.aux[1] = 11;
+                const int32_t child_pid = usr::ring_call(ring, sp);
+                if (child_pid > 0) {
+                    const int32_t wfd = usr::p9_open(ring, "/dev/pci", abi::kOpenWrite);
+                    if (wfd >= 0) {
+                        char bcmd[64];
+                        size_t bp = 0;
+                        bp = usr::append_str(bcmd, bp, "bind ");
+                        bp = usr::append_str(bcmd, bp, bdf_str);
+                        bcmd[bp++] = ' ';
+                        bp = usr::append_str(bcmd, bp, mod);
+                        bcmd[bp++] = ' ';
+                        bp = usr::append_uint(bcmd, bp, static_cast<uint32_t>(child_pid));
+                        bcmd[bp++] = '\n';
+                        bcmd[bp] = '\0';
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
+                                                           reinterpret_cast<uintptr_t>(bcmd),
+                                                           static_cast<uint32_t>(bp), 0, 109));
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 110));
+                    }
+                    // Record spawned PID in report so synchronous readers get it in FIFO order.
+                    size_t rp = 0;
+                    rp = usr::append_str(report, rp, "spawn_pid=");
+                    rp = usr::append_uint(report, rp, static_cast<uint32_t>(child_pid));
+                    report[rp++] = '\n';
+                    report[rp] = '\0';
+                    report_len = rp;
+                }
+                reply_rc = child_pid;
+            } else {
+                scan_and_bind(ring, report, sizeof(report), report_len);
+            }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
-                                               msg.len, 106));
+                                               static_cast<uint32_t>(reply_rc), 106));
         } else {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
                                                abi::kErrOk, 107));
