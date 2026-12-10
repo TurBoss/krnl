@@ -208,6 +208,8 @@ enum class FdKind : uint8_t {
     kVfsDir      = 13,// Virtual directory listing (/proc, /proc/<pid>, /dev, /net, /tmp, /etc, /boot)
     kProcCwd     = 14,// Virtual /proc/cwd (per-process working directory)
     kProcMeminfo = 15,// Virtual /proc/meminfo (PMM, SHM, Core 1 cache, active task counts)
+    kProcFds     = 16,// Virtual /proc/<pid>/fds (open file descriptor table)
+    kProcTop     = 17,// Virtual /proc/top (per-task CPU ticks, switches, pages, fds)
 };
 
 struct FdEntry {
@@ -293,6 +295,8 @@ struct Task {
     hal::VirtAddr heap_next;
     uint64_t sleep_until_tick;
     uint32_t shm_mask;
+    uint32_t cpu_ticks;
+    uint32_t switches;
     bool is_server;
     TaskState state;
 };
@@ -484,12 +488,28 @@ void schedule_next() {
     }
 
     for (;;) {
+        // Low-latency microkernel priority: prefer runnable servers with pending IPC messages.
+        for (size_t i = 0; i < kMaxServices; ++i) {
+            if (g_services[i].active && g_services[i].remote_cpu == 0 &&
+                g_services[i].head != g_services[i].tail) {
+                const size_t owner = g_services[i].owner_task_idx;
+                if (owner < g_task_count && owner != g_current_idx &&
+                    g_tasks[owner].state == TaskState::kRunnable) {
+                    g_current_idx = owner;
+                    ++g_context_switches;
+                    ++g_tasks[owner].switches;
+                    g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
+                    return;
+                }
+            }
+        }
         for (size_t step = 1; step <= g_task_count; ++step) {
             const size_t next = (g_current_idx + step) % g_task_count;
             if (g_tasks[next].state == TaskState::kRunnable) {
                 if (next != g_current_idx) {
                     g_current_idx = next;
                     ++g_context_switches;
+                    ++g_tasks[next].switches;
                     g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
                 }
                 return;
@@ -743,6 +763,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/meminfo")) {
         return alloc_fd(t, FdKind::kProcMeminfo, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/top")) {
+        return alloc_fd(t, FdKind::kProcTop, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/proc/mounts")) {
         return alloc_fd(t, FdKind::kProcMounts, 0, sqe.op_flags);
     }
@@ -788,6 +811,10 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (any && str_eq(resolved + p, dir_len - p, "/status")) {
             if (!find_task_by_id(pid)) return abi::kErrNoEnt;
             return alloc_fd(t, FdKind::kProcStatus, 0, sqe.op_flags, pid);
+        }
+        if (any && str_eq(resolved + p, dir_len - p, "/fds")) {
+            if (!find_task_by_id(pid)) return abi::kErrNoEnt;
+            return alloc_fd(t, FdKind::kProcFds, 0, sqe.op_flags, pid);
         }
     }
     if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
@@ -1073,6 +1100,91 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(sizeof(ticks));
     }
+    if (fd.kind == FdKind::kProcFds) {
+        Task* target = find_task_by_id(fd.server_fid);
+        if (!target) return abi::kErrNoEnt;
+        char buf[192];
+        size_t pos = 0;
+        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
+        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        for (size_t i = 0; i < kMaxFds; ++i) {
+            if (target->fds[i].kind == FdKind::kNone) continue;
+            if (pos > 0) putc(' ');
+            putc(static_cast<char>('0' + i));
+            putc(':');
+            const FdKind k = target->fds[i].kind;
+            if (k == FdKind::kService && target->fds[i].service_idx < kMaxServices) {
+                puts("svc(");
+                puts(g_services[target->fds[i].service_idx].path);
+                putc(')');
+            } else if (k == FdKind::kTicks) { puts("ticks"); }
+            else if (k == FdKind::kPipeRead) { puts("pipe-r"); }
+            else if (k == FdKind::kPipeWrite) { puts("pipe-w"); }
+            else { puts("vfs"); }
+        }
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
+    if (fd.kind == FdKind::kProcTop) {
+        char buf[240];
+        size_t pos = 0;
+        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
+        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        auto putu = [&](uint32_t v) {
+            char tmp[12];
+            size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
+            while (n > 0) putc(tmp[--n]);
+        };
+        for (size_t i = 0; i < g_task_count; ++i) {
+            if (g_tasks[i].state == TaskState::kUnused || g_tasks[i].state == TaskState::kExited) continue;
+            if (pos > 0) putc(' ');
+            uint32_t nfd = 0;
+            for (size_t f = 0; f < kMaxFds; ++f) {
+                if (g_tasks[i].fds[f].kind != FdKind::kNone) ++nfd;
+            }
+            putc('#'); putu(g_tasks[i].id);
+            putc(':'); puts(g_tasks[i].name);
+            putc('(');
+            putc(g_tasks[i].state == TaskState::kRunnable ? 'R' : 'B');
+            puts(",t="); putu(g_tasks[i].cpu_ticks);
+            puts(",sw="); putu(g_tasks[i].switches);
+            puts(",pg="); putu(static_cast<uint32_t>(g_tasks[i].owned_page_count));
+            puts(",fds="); putu(nfd);
+            putc(')');
+        }
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
     if (fd.kind == FdKind::kProcMeminfo) {
         char buf[160];
         size_t pos = 0;
@@ -1334,7 +1446,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            puts("ps mounts args cwd meminfo");
+            puts("ps mounts args cwd meminfo top");
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
                     putc(' ');
@@ -1343,7 +1455,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
             }
         } else if (fd.server_fid == 1) { // /proc/<pid>
-            puts("status");
+            puts("status fds");
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             if (pos > 0) putc(' ');
@@ -1939,6 +2051,8 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.args[0] = '\0';
     t.args_len = 0;
     t.shm_mask = 0;
+    t.cpu_ticks = 0;
+    t.switches = 0;
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
     if (parent && parent->cwd_len > 0) {
@@ -2458,6 +2572,9 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_pipe(t, sqe);
         case abi::OpCode::kPoll:
             return handle_poll(t, sqe);
+        case abi::OpCode::kYield:
+            *should_resched = true;
+            return abi::kErrOk;
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
@@ -2592,6 +2709,9 @@ void on_timer_tick() {
         return;
     }
     g_timer_ticks = g_timer_ticks + 1;
+    if (g_current_idx < g_task_count) {
+        ++g_tasks[g_current_idx].cpu_ticks;
+    }
     for (size_t i = 0; i < g_task_count; ++i) {
         if (g_tasks[i].state == TaskState::kBlocked &&
             g_tasks[i].sleep_until_tick != 0 &&
@@ -2883,6 +3003,8 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.args[0] = '\0';
     t.args_len = 0;
     t.shm_mask = 0;
+    t.cpu_ticks = 0;
+    t.switches = 0;
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
     if (parent && parent->cwd_len > 0) {

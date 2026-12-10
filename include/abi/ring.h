@@ -46,6 +46,7 @@ enum class OpCode : uint8_t {
     kShmUnmap  = 28, // unmaps SHM object (handle = shm_id, addr = user VA) and frees page when refcount==0 -> 0
     kRename    = 29, // renames file via prefix-mounted server (addr/len=src, aux[0]/aux[1]=dst) -> 0
     kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
+    kYield     = 31, // voluntarily yields CPU to scheduler -> 0
 };
 
 enum SqeFlags : uint8_t {

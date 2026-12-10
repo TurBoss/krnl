@@ -84,7 +84,9 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
         '\[sh\] pid=5 name=sh state=R core=0 pages=[0-9]+ caps=0x[0-9a-f]+' \
-        '\[sh\] ps mounts args cwd meminfo 0/ ' \
+        '\[sh\] 0:svc\(/dev/cons\) 1:ticks' \
+        '#5:sh\(R,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
+        '\[sh\] ps mounts args cwd meminfo top 0/ ' \
         '\[sh\] .*ticks time bus' \
         '\[sh\] \$ cd /fs' \
         '\[sh\] /fs$' \
