@@ -261,6 +261,7 @@ struct PciDevice {
     uint32_t bar0;
     uint32_t bar0_addr;
     uint32_t bar0_size;
+    uint32_t bar2_addr;
     uint32_t bar4_addr;
     uint32_t owner_pid;
     abi::VirtioPciCaps virtio;
@@ -335,6 +336,7 @@ void enumerate_pci_bus() {
             d.bar0          = bar0;
             d.bar0_addr     = bar0_addr;
             d.bar0_size     = bar0_size;
+            d.bar2_addr     = (hdr_type == 0) ? (g_hal->pci_read32(0, slot, func, 0x18) & ~0xFu) : 0u;
             d.bar4_addr     = (hdr_type == 0) ? (g_hal->pci_read32(0, slot, func, 0x20) & ~0xFu) : 0u;
             d.owner_pid     = 0;
             d.virtio        = abi::VirtioPciCaps{};
@@ -1670,7 +1672,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(copy_len);
     }
     if (fd.kind == FdKind::kProcTop) {
-        char buf[384];
+        char buf[512];
         size_t pos = 0;
         auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
         auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
@@ -2722,7 +2724,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     ((t->caps & abi::kCapSuper) != 0) ||
                     (d.owner_pid != 0 && d.owner_pid == t->id) ||
                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
-                    (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0);
+                    (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
+                    (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0);
                 if (!allowed) {
                     return abi::kErrPerm;
                 }
@@ -2751,6 +2754,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.present    = 1;
                 info.bar0_addr  = d.bar0_addr;
                 info.bar0_size  = d.bar0_size;
+                info.bar2_addr  = d.bar2_addr;
                 info.owner_pid  = d.owner_pid;
                 info.virtio     = d.virtio;
                 const uint32_t map_bar = (d.virtio.valid && d.virtio.bar_idx == 4 && d.bar4_addr != 0)
@@ -2763,10 +2767,29 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
                     }
                 }
-                if (d.bar0_addr != 0 && d.bar0_is_io) {
+                if ((d.bar0_addr != 0 && d.bar0_is_io) || d.cls == abi::kPciClassDisplay) {
                     g_hal->task_grant_io(&t->ctx);
                 }
-                if (map_bar != 0) {
+                if (d.cls == abi::kPciClassDisplay && map_bar != 0) {
+                    const hal::PhysAddr fb_pa = static_cast<hal::PhysAddr>(map_bar) & ~0xFFFULL;
+                    const hal::VirtAddr fb_va = g_boot->user_vbase + 0x40000u;
+                    // Map 320 KiB (80 pages) of linear framebuffer (fits 320x240x32 = 300 KiB inside 2 MiB VA).
+                    for (size_t p = 0; p < 80u; ++p) {
+                        if (!g_hal->aspace_map_page(t->aspace, fb_va + p * 4096u, fb_pa + p * 4096u,
+                                                    hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+                            return abi::kErrNoMem;
+                        }
+                    }
+                    info.mmio_va = static_cast<uint64_t>(fb_va);
+                    if (d.bar2_addr != 0) {
+                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar2_addr) & ~0xFFFULL;
+                        const hal::VirtAddr r_va = g_boot->user_vbase + 0x104000u;
+                        if (g_hal->aspace_map_page(t->aspace, r_va, r_pa,
+                                                   hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+                            info.mmio2_va = static_cast<uint64_t>(r_va);
+                        }
+                    }
+                } else if (map_bar != 0) {
                     const hal::PhysAddr page_pa = static_cast<hal::PhysAddr>(map_bar) & ~0xFFFULL;
                     const uint64_t sub_off = static_cast<uint64_t>(map_bar) & 0xFFFULL;
                     const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 32768u;

@@ -1,5 +1,6 @@
 #include "../../include/abi/pci.h"
 #include "../common/ring_client.h"
+#include "abi/endian.h"
 #include "abi/input.h"
 #include "usr/usr.h"
 
@@ -577,14 +578,14 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     }
     char* buf = shm_buf + 2560;
     buf[0] = '\0';
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 380, 0, 51);
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 512, 0, 51);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 2560;
     usr::ring_call(ring, rd);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
 
-    char line[400];
+    char line[540];
     size_t pos = 0;
     pos = usr::append_str(line, pos, "[sh] ");
     pos = usr::append_str(line, pos, buf);
@@ -1833,6 +1834,81 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     }
 }
 
+[[gnu::noinline]] void run_fbtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
+    if (sfd >= 0) {
+        static constexpr char kStart[] = "start fb-srv";
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(sfd),
+                                           reinterpret_cast<uintptr_t>(kStart), sizeof(kStart) - 1, 0, 86));
+        usr::close(ring, sfd);
+    }
+    int32_t cfd = -1;
+    for (int tries = 0; tries < 200; ++tries) {
+        cfd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        if (cfd >= 0) break;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 87));
+    }
+
+    char* scratch = shm_buf + 2560;
+    constexpr uint32_t kScratchOff = 2560;
+    char ctl_info[96]{};
+    uint32_t px_val = 0;
+    bool ok = false;
+
+    if (cfd >= 0) {
+        abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, 95, 0, 88);
+        crd.flags = abi::kSqeFlagShm;
+        crd.aux[0] = shm_id;
+        crd.offset = kScratchOff;
+        int32_t cn = abi::kErrAgain;
+        while (cn == abi::kErrAgain) cn = usr::ring_call(ring, crd);
+        if (cn > 0) {
+            const size_t cl = static_cast<size_t>(cn < 95 ? cn : 95);
+            size_t i = 0;
+            for (; i < cl && scratch[i] != '\0'; ++i) ctl_info[i] = scratch[i];
+            ctl_info[i] = '\0';
+        }
+
+        // Draw an 8x4 rectangle of 0x112233 at (0,0) via /dev/fb0/ctl.
+        static constexpr char kRect[] = "rect 0 0 8 4 112233";
+        for (size_t i = 0; i < sizeof(kRect) - 1; ++i) scratch[i] = kRect[i];
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kRect) - 1, 0, 89);
+        wr.flags = abi::kSqeFlagShm;
+        wr.aux[0] = shm_id;
+        wr.offset = kScratchOff;
+        int32_t wn = abi::kErrAgain;
+        while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wr);
+        usr::close(ring, cfd);
+
+        // Read back pixel (0,0) from /dev/fb0/data (separate SHM offset 2624).
+        const int32_t dfd = usr::p9_open(ring, "/dev/fb0/data", abi::kOpenRead);
+        if (dfd >= 0) {
+            abi::Sqe drd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 16, 0, 90);
+            drd.flags = abi::kSqeFlagShm;
+            drd.aux[0] = shm_id;
+            drd.offset = kScratchOff + 64;
+            int32_t dn = abi::kErrAgain;
+            while (dn == abi::kErrAgain) dn = usr::ring_call(ring, drd);
+            usr::close(ring, dfd);
+            if (dn >= 4) {
+                px_val = abi::rd_le32(reinterpret_cast<const uint8_t*>(scratch + 64));
+                ok = (px_val == 0x00112233u && ctl_info[0] == '3' && ctl_info[1] == '2' && ctl_info[2] == '0');
+            }
+        }
+    }
+
+    char out[160]{};
+    size_t pos = usr::append_str(out, 0, ok ? "[sh] fb_gfx OK (" : "[sh] fb_gfx FAIL (");
+    pos = usr::append_str(out, pos, ctl_info);
+    pos = usr::append_str(out, pos, " px=");
+    static constexpr char kHex[] = "0123456789abcdef";
+    out[pos++] = '0'; out[pos++] = 'x';
+    for (int s = 20; s >= 0; s -= 4) out[pos++] = kHex[(px_val >> s) & 0xFu];
+    pos = usr::append_str(out, pos, ")\n");
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 [[gnu::noinline]] void run_hidtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
     if (sfd >= 0) {
@@ -2884,6 +2960,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_pcitest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "hidtest")) {
         run_hidtest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "fbtest")) {
+        run_fbtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
         char resp[64]{};
         fs_ctl_cmd(ring, shm_id, shm_buf, "sync", resp, sizeof(resp));
@@ -3996,6 +4074,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ext2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pcitest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hidtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fbtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

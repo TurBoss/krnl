@@ -157,3 +157,10 @@ g_mod_devmgr_end:
 g_mod_hid_srv_start:
     .incbin "hid-srv.elf"
 g_mod_hid_srv_end:
+
+.balign 16
+.global g_mod_fb_srv_start
+.global g_mod_fb_srv_end
+g_mod_fb_srv_start:
+    .incbin "fb-srv.elf"
+g_mod_fb_srv_end:

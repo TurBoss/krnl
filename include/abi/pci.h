@@ -37,8 +37,10 @@ struct PciDevInfo {
     uint8_t  present;
     uint32_t bar0_addr;
     uint32_t bar0_size;
+    uint32_t bar2_addr;
     uint32_t owner_pid;
     uint64_t mmio_va;
+    uint64_t mmio2_va;
     VirtioPciCaps virtio;
 };
 

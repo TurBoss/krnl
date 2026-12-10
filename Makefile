@@ -198,7 +198,8 @@ USER_ELFS := \
 	$(USER_DIR)/libctest.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/devmgr.elf \
-	$(USER_DIR)/hid-srv.elf
+	$(USER_DIR)/hid-srv.elf \
+	$(USER_DIR)/fb-srv.elf
 
 EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_cat.elf \
@@ -352,7 +353,7 @@ $(USER_DIR)/net-srv.elf: net/net-srv/main.cc net/drivers/nic.h $(NET_DRV_OBJS) u
 	$(CXX) $(USER_CXXFLAGS) -Inet -c net/net-srv/main.cc -o $(USER_DIR)/net-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/net-srv.o $(NET_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cc -o $(USER_DIR)/hello.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o $(USER_LIB)
@@ -479,6 +480,23 @@ $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/drivers/hid_drv.h $(USER_DIR)/h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/hid-srv/main.cc -o $(USER_DIR)/hid-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hid-srv.o $(USER_DIR)/hid_ps2.o $(USER_LIB)
+
+FB_DRV_OBJS := \
+	$(USER_DIR)/fb_probe.o \
+	$(USER_DIR)/fb_bochs.o
+
+$(USER_DIR)/fb_probe.o: fb/drivers/probe.cc fb/drivers/fb_drv.h include/abi/pci.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ifb -c $< -o $@
+
+$(USER_DIR)/fb_bochs.o: fb/drivers/bochs-vbe/driver.cc fb/drivers/fb_drv.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ifb -c $< -o $@
+
+$(USER_DIR)/fb-srv.elf: fb/fb-srv/main.cc fb/drivers/fb_drv.h $(FB_DRV_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ifb -c fb/fb-srv/main.cc -o $(USER_DIR)/fb-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fb-srv.o $(FB_DRV_OBJS) $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)

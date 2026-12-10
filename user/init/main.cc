@@ -81,13 +81,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"net-srv",   abi::kCapNet | abi::kCapServer,     -1},
         {"tmpfs-srv", abi::kCapServer,                    -1},
     };
-    ManagedSvc daemons[6] = {
+    ManagedSvc daemons[7] = {
         {"syslogd",  abi::kCapBind, -1},
         {"httpd",    abi::kCapBind, -1},
         {"rshd",     abi::kCapSpawn | abi::kCapBind, -1},
         {"ext2-srv", abi::kCapServer, -1},
         {"devmgr",   abi::kCapServer | abi::kCapSpawn, -1},
         {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1},
+        {"fb-srv",   abi::kCapConsole | abi::kCapServer, -1},
     };
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.
@@ -213,7 +214,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             } else if (starts_with(cmd, "start ")) {
                 const char* target = cmd + 6;
-                for (size_t i = 0; i < 6; ++i) {
+                for (size_t i = 0; i < 7; ++i) {
                     if (str_eq(daemons[i].name, target)) {
                         const int32_t live_pid = (daemons[i].pid >= 0)
                                                      ? find_live_pid(ring, daemons[i].name, daemons[i].pid)
@@ -227,7 +228,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             } else if (starts_with(cmd, "stop ")) {
                 const char* target = cmd + 5;
-                for (size_t i = 0; i < 6; ++i) {
+                for (size_t i = 0; i < 7; ++i) {
                     if (str_eq(daemons[i].name, target)) {
                         if (daemons[i].pid >= 0) {
                             const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
