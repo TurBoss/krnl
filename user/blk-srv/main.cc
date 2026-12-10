@@ -1,3 +1,4 @@
+#include "../../include/abi/endian.h"
 #include "../common/ring_client.h"
 
 namespace {
@@ -43,6 +44,26 @@ inline uint32_t mmio_r32(uintptr_t addr) {
 
 inline void mmio_w32(uintptr_t addr, uint32_t val) {
     *reinterpret_cast<volatile uint32_t*>(addr) = val;
+}
+
+inline uint8_t pci_mmio_r8(uintptr_t addr) {
+    return *reinterpret_cast<volatile uint8_t*>(addr);
+}
+
+inline void pci_mmio_w8(uintptr_t addr, uint8_t val) {
+    *reinterpret_cast<volatile uint8_t*>(addr) = val;
+}
+
+inline uint16_t pci_mmio_r16(uintptr_t addr) {
+    return abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(addr));
+}
+
+inline void pci_mmio_w16(uintptr_t addr, uint16_t val) {
+    *reinterpret_cast<volatile uint16_t*>(addr) = abi::cpu_to_le16(val);
+}
+
+inline void pci_mmio_w32(uintptr_t addr, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val);
 }
 
 inline void mb() {
@@ -99,6 +120,7 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
 struct VirtioBlkDev {
     bool ready = false;
     bool is_pci = false;
+    bool is_pci_mmio = false;
     uintptr_t mmio = 0;
     uint16_t io_port = 0;
     uintptr_t dma_va = 0;
@@ -196,8 +218,44 @@ struct VirtioBlkDev {
 #endif
     }
 
+    bool init_pci_mmio(abi::IoRing& ring, uintptr_t mmio_va, uintptr_t va) {
+        is_pci = false;
+        is_pci_mmio = true;
+        mmio = mmio_va;
+        dma_va = va;
+
+        pci_mmio_w8(mmio + 0x12, 0); // Reset
+        mb();
+        pci_mmio_w8(mmio + 0x12, 1u | 2u); // ACK | DRIVER
+        pci_mmio_w32(mmio + 0x04, 0); // Guest features = 0
+
+        pci_mmio_w16(mmio + 0x0E, 0); // Queue 0
+        qsz = pci_mmio_r16(mmio + 0x0C);
+        if (qsz < 4 || qsz > 1024) return false;
+
+        avail_off = 16u * qsz;
+        used_off = (avail_off + 6u + 2u * qsz + 4095u) & ~4095u;
+        buf_off = (used_off + 6u + 8u * qsz + 4095u) & ~4095u;
+        const uint32_t total_dma = buf_off + 4096u;
+
+        uint64_t pa = 0;
+        abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, total_dma, 0, 101);
+        dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+        if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) {
+            return false;
+        }
+        dma_pa = pa;
+
+        pci_mmio_w32(mmio + 0x08, static_cast<uint32_t>(dma_pa >> 12));
+        pci_mmio_w8(mmio + 0x12, 1u | 2u | 4u); // DRIVER_OK
+        ready = true;
+        return true;
+    }
+
     void notify_queue0() {
-        if (is_pci) {
+        if (is_pci_mmio) {
+            pci_mmio_w16(mmio + 0x10, 0);
+        } else if (is_pci) {
 #if defined(__i386__) || defined(__x86_64__)
             io_w16(static_cast<uint16_t>(io_port + 0x10), 0);
 #endif
@@ -213,7 +271,9 @@ struct VirtioBlkDev {
                 ++irq_wakeups;
                 mb();
             }
-            if (is_pci) {
+            if (is_pci_mmio) {
+                (void)pci_mmio_r8(mmio + 0x13);
+            } else if (is_pci) {
 #if defined(__i386__) || defined(__x86_64__)
                 (void)io_r8(static_cast<uint16_t>(io_port + 0x13)); // VirtIO-PCI ISR read-to-clear
 #endif
@@ -348,15 +408,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (blk.io_port != 0) {
             dev.init_pci(ring, static_cast<uint16_t>(blk.io_port), dma_va_base());
         } else if (blk.mmio_va != 0) {
-            uint64_t dma_pa = 0;
-            abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va_base(), 4096, 0, 101);
-            dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-            if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0) {
-                dev.init_mmio(static_cast<uintptr_t>(blk.mmio_va), dma_va_base(), dma_pa);
-                if (blk.irq != 0 &&
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, blk.irq, 0, 0, 0, 106)) == 0) {
-                    dev.irq_id = blk.irq;
+            const uintptr_t mva = static_cast<uintptr_t>(blk.mmio_va);
+            if (mmio_r32(mva + kVirtioMagic) == 0x74726976u) {
+                uint64_t dma_pa = 0;
+                abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va_base(), 4096, 0, 101);
+                dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
+                if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0) {
+                    dev.init_mmio(mva, dma_va_base(), dma_pa);
                 }
+            } else {
+                dev.init_pci_mmio(ring, mva, dma_va_base());
+            }
+            if (dev.ready && blk.irq != 0 &&
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, blk.irq, 0, 0, 0, 106)) == 0) {
+                dev.irq_id = blk.irq;
             }
         }
     }

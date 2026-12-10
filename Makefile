@@ -60,7 +60,9 @@ else ifeq ($(ARCH),ppc32)
   USER_PIE_AFLAGS := -mcpu=7400 -msoft-float -mbig-endian
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-ppc
-  QEMUFLAGS   := -machine mac99 -nographic -m 128M
+  QEMUFLAGS   := -machine mac99 -nographic -m 128M \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on
 else ifeq ($(ARCH),mips64)
   PLATFORM    ?= sgi-ip32
   TRIPLE      := mips64-unknown-none-elf

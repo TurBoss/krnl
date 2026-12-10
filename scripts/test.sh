@@ -247,15 +247,15 @@ for arch in "${TARGETS[@]}"; do
             exit 1
         fi
     fi
-    if [[ "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
+    if [[ "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc32" ]]; then
         if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]* bound=[1-9][0-9]* blk=1 net=1\)' <<<"${out}"; then
-            echo "FAIL (${arch}): expected PCI virtio-blk + virtio-net devices bound by devmgr"
+            echo "FAIL (${arch}): expected PCI blk + net devices bound by devmgr"
             exit 1
         fi
     fi
 
     # Verify the modified ext2 partition passes Linux e2fsck with zero errors on VirtIO-blk targets!
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc32" ]]; then
         dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 count=4096 status=none
         if ! /sbin/e2fsck -fn build/test-ext2.img >/dev/null 2>&1; then
             echo "FAIL (${arch}): host e2fsck reported errors on modified ext2 partition!"
