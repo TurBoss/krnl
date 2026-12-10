@@ -639,6 +639,12 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, "\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "pwd")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/cwd");
+    } else if (starts_with(cmd, "cd ") && cmd[3] != '\0') {
+        const char* dir = cmd + 3;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kChdir, 0, reinterpret_cast<uintptr_t>(dir),
+                                           static_cast<uint32_t>(usr::cstr_len(dir)), 0, 95));
     } else if (starts_with(cmd, "sleep ") && cmd[6] != '\0') {
         const uint32_t ms = parse_u32(cmd + 6);
         uint64_t t0 = 0, t1 = 0;
@@ -1018,6 +1024,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/5/status");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /proc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pwd");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat persist");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd ..");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pwd");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 #endif

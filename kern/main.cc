@@ -205,6 +205,7 @@ enum class FdKind : uint8_t {
     kDevTime    = 11,// Virtual /dev/time (monotonic uptime in ms + timer ticks)
     kProcStatus = 12,// Virtual /proc/<pid>/status (per-process state, core, pages, caps)
     kVfsDir     = 13,// Virtual directory listing (/proc, /proc/<pid>, /dev, /net, /tmp, /etc, /boot)
+    kProcCwd    = 14,// Virtual /proc/cwd (per-process working directory)
 };
 
 struct FdEntry {
@@ -271,6 +272,8 @@ struct Task {
     char name[16];
     char args[64];
     size_t args_len;
+    char cwd[64];
+    size_t cwd_len;
     uint32_t id;
     uint32_t caps;
     uint32_t exit_code;
@@ -278,6 +281,8 @@ struct Task {
     uint32_t blocked_req_id;
     int32_t blocked_wait_tid;
     int32_t blocked_irq;
+    int32_t blocked_pipe_idx;
+    uint8_t blocked_pipe_dir; // 1 = read, 2 = write
     bool blocked_needs_reply;
     bool blocked_xcore;
     bool pending_ipc_done;
@@ -353,6 +358,18 @@ void wake_req_waiters(uint32_t req_id, int32_t reply_status) {
                 g_tasks[i].pending_ipc_done = true;
                 g_tasks[i].pending_ipc_status = reply_status;
             }
+        }
+    }
+}
+
+void wake_pipe_waiters(uint8_t pipe_idx, uint8_t dir) {
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].blocked_pipe_idx == static_cast<int32_t>(pipe_idx) &&
+            (dir == 0 || g_tasks[i].blocked_pipe_dir == dir)) {
+            g_tasks[i].state = TaskState::kRunnable;
+            g_tasks[i].blocked_pipe_idx = -1;
+            g_tasks[i].blocked_pipe_dir = 0;
         }
     }
 }
@@ -567,6 +584,48 @@ bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_
     return path[prefix_len] == '/';
 }
 
+void resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, char out[64], size_t* out_len) {
+    char tmp[128];
+    size_t tlen = 0;
+    if (raw_len > 0 && raw[0] == '/') {
+        for (size_t i = 0; i < raw_len && tlen + 1 < sizeof(tmp); ++i) tmp[tlen++] = raw[i];
+    } else {
+        for (size_t i = 0; i < t->cwd_len && tlen + 1 < sizeof(tmp); ++i) tmp[tlen++] = t->cwd[i];
+        if (tlen == 0 || tmp[tlen - 1] != '/') {
+            if (tlen + 1 < sizeof(tmp)) tmp[tlen++] = '/';
+        }
+        for (size_t i = 0; i < raw_len && tlen + 1 < sizeof(tmp); ++i) tmp[tlen++] = raw[i];
+    }
+    tmp[tlen] = '\0';
+
+    // Normalize "." and ".." components.
+    size_t olen = 0;
+    out[olen++] = '/';
+    size_t p = 0;
+    while (p < tlen) {
+        while (p < tlen && tmp[p] == '/') ++p;
+        if (p >= tlen) break;
+        size_t start = p;
+        while (p < tlen && tmp[p] != '/') ++p;
+        const size_t clen = p - start;
+        if (clen == 1 && tmp[start] == '.') {
+            continue;
+        }
+        if (clen == 2 && tmp[start] == '.' && tmp[start + 1] == '.') {
+            if (olen > 1) {
+                --olen;
+                while (olen > 1 && out[olen - 1] != '/') --olen;
+            }
+            continue;
+        }
+        if (olen > 1 && olen + 1 < 64) out[olen++] = '/';
+        for (size_t i = 0; i < clen && olen + 1 < 64; ++i) out[olen++] = tmp[start + i];
+    }
+    if (olen > 1 && out[olen - 1] == '/') --olen;
+    out[olen] = '\0';
+    *out_len = olen;
+}
+
 Task* find_task_by_id(uint32_t id);
 
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -581,18 +640,23 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (sqe.len == 0 || sqe.len > 64) {
         return abi::kErrInval;
     }
-    char path[65];
-    if (!g_hal->copy_from_user(path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+    char raw_path[65];
+    if (!g_hal->copy_from_user(raw_path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
         return abi::kErrPerm;
     }
-    path[sqe.len] = '\0';
-    const char* resolved = path;
+    raw_path[sqe.len] = '\0';
+    char norm_path[64];
+    const char* resolved = raw_path;
     size_t resolved_len = sqe.len;
+    if (raw_path[0] != '/') {
+        resolve_cwd_path(t, raw_path, sqe.len, norm_path, &resolved_len);
+        resolved = norm_path;
+    }
 
     // Resolve per-process Plan 9 private namespace binds first, then global server binds.
     bool matched = false;
     for (size_t i = 0; i < kMaxTaskBinds; ++i) {
-        if (t->binds[i].active && str_eq(path, sqe.len, t->binds[i].alias)) {
+        if (t->binds[i].active && str_eq(resolved, resolved_len, t->binds[i].alias)) {
             resolved = t->binds[i].target;
             resolved_len = t->binds[i].target_len;
             matched = true;
@@ -601,7 +665,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (!matched) {
         for (size_t i = 0; i < kMaxBinds; ++i) {
-            if (g_binds[i].active && str_eq(path, sqe.len, g_binds[i].alias)) {
+            if (g_binds[i].active && str_eq(resolved, resolved_len, g_binds[i].alias)) {
                 resolved = g_binds[i].target;
                 resolved_len = g_binds[i].target_len;
                 break;
@@ -668,6 +732,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (str_eq(resolved, resolved_len, "/proc/args")) {
         return alloc_fd(t, FdKind::kProcArgs, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/cwd")) {
+        return alloc_fd(t, FdKind::kProcCwd, 0, sqe.op_flags);
     }
     if (str_eq(resolved, resolved_len, "/proc/mounts")) {
         return alloc_fd(t, FdKind::kProcMounts, 0, sqe.op_flags);
@@ -813,6 +880,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
             p.buf[p.tail % kPipeBufCap] = tmp[i];
             ++p.tail;
         }
+        wake_pipe_waiters(fd.service_idx, 1);
         return static_cast<int32_t>(n);
     }
     if (fd.kind != FdKind::kService || fd.service_idx >= kMaxServices || !g_services[fd.service_idx].active) {
@@ -891,6 +959,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint32_t avail = p.tail - p.head;
         if (avail == 0) {
             if (p.write_open == 0) return 0;
+            t->state = TaskState::kBlocked;
+            t->blocked_pipe_idx = static_cast<int32_t>(fd.service_idx);
+            t->blocked_pipe_dir = 1;
             *should_resched = true;
             return abi::kErrAgain;
         }
@@ -902,6 +973,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             tmp[i] = p.buf[p.head % kPipeBufCap];
             ++p.head;
         }
+        wake_pipe_waiters(fd.service_idx, 2);
         if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), tmp, n)) {
             return abi::kErrPerm;
         }
@@ -916,6 +988,23 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(sizeof(ticks));
+    }
+    if (fd.kind == FdKind::kProcCwd) {
+        const size_t copy_len = (t->cwd_len < sqe.len) ? t->cwd_len : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, t->cwd, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), t->cwd, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
     }
     if (fd.kind == FdKind::kProcArgs) {
         const size_t copy_len = (t->args_len < sqe.len) ? t->args_len : sqe.len;
@@ -1298,11 +1387,13 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
     const FdEntry& fd = t->fds[sqe.handle];
     if (fd.kind == FdKind::kPipeRead && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
         if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
+        wake_pipe_waiters(fd.service_idx, 0);
         if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
             g_pipes[fd.service_idx].active = false;
         }
     } else if (fd.kind == FdKind::kPipeWrite && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
         if (g_pipes[fd.service_idx].write_open > 0) --g_pipes[fd.service_idx].write_open;
+        wake_pipe_waiters(fd.service_idx, 0);
         if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
             g_pipes[fd.service_idx].active = false;
         }
@@ -1622,6 +1713,16 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.owned_page_count = 0;
     t.args[0] = '\0';
     t.args_len = 0;
+    t.blocked_pipe_idx = -1;
+    t.blocked_pipe_dir = 0;
+    if (parent && parent->cwd_len > 0) {
+        for (size_t i = 0; i <= parent->cwd_len; ++i) t.cwd[i] = parent->cwd[i];
+        t.cwd_len = parent->cwd_len;
+    } else {
+        t.cwd[0] = '/';
+        t.cwd[1] = '\0';
+        t.cwd_len = 1;
+    }
     t.heap_next = boot.user_vbase + 0x140000;
     t.is_server = is_server;
     t.state = TaskState::kRunnable;
@@ -1872,6 +1973,19 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     return abi::kErrNoEnt;
 }
 
+int32_t handle_chdir(Task* t, const abi::Sqe& sqe) {
+    if (sqe.len == 0 || sqe.len >= 64) {
+        return abi::kErrInval;
+    }
+    char raw[64];
+    if (!g_hal->copy_from_user(raw, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+        return abi::kErrPerm;
+    }
+    raw[sqe.len] = '\0';
+    resolve_cwd_path(t, raw, sqe.len, t->cwd, &t->cwd_len);
+    return abi::kErrOk;
+}
+
 int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->sleep_until_tick == 0) {
         uint32_t delta_ticks = (sqe.op_flags + 9u) / 10u;
@@ -2087,6 +2201,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_kill(t, sqe);
         case abi::OpCode::kSleep:
             return handle_sleep(t, sqe, should_resched);
+        case abi::OpCode::kChdir:
+            return handle_chdir(t, sqe);
         case abi::OpCode::kWait:
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:
@@ -2519,6 +2635,16 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.name[ni] = '\0';
     t.args[0] = '\0';
     t.args_len = 0;
+    t.blocked_pipe_idx = -1;
+    t.blocked_pipe_dir = 0;
+    if (parent && parent->cwd_len > 0) {
+        for (size_t i = 0; i <= parent->cwd_len; ++i) t.cwd[i] = parent->cwd[i];
+        t.cwd_len = parent->cwd_len;
+    } else {
+        t.cwd[0] = '/';
+        t.cwd[1] = '\0';
+        t.cwd_len = 1;
+    }
     for (size_t i = 0; i < kMaxFds; ++i) {
         t.fds[i].kind = FdKind::kNone;
         t.fds[i].service_idx = 0;

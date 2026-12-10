@@ -75,6 +75,9 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] pid=5 name=sh state=R core=0 pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] ps mounts args 0/ ' \
         '\[sh\] .*ticks time bus' \
+        '\[sh\] \$ cd /fs' \
+        '\[sh\] /fs$' \
+        '\[sh\] \$ cat persist' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \
