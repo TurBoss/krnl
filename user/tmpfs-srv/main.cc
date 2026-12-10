@@ -62,6 +62,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     stored_len = n;
                     storage[stored_len] = '\0';
                 }
+                // Fault-injection hook for watchdog crash-recovery testing.
+                if (stored_len == 9 &&
+                    storage[0] == '_' && storage[1] == '_' && storage[2] == 'C' &&
+                    storage[3] == 'R' && storage[4] == 'A' && storage[5] == 'S' &&
+                    storage[6] == 'H' && storage[7] == '_' && storage[8] == '_') {
+                    volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(0x4);
+                    *bad = 0xDEADu;
+                }
             } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                 if (msg.shm_id != 0) {
                     char* dst = map_client_shm(ring, msg.shm_id);

@@ -784,6 +784,70 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, read_ok ? "OK)\n" : "FAIL)\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "watchdogtest")) {
+        // Trigger a real null-pointer page fault inside live tmpfs-srv, detect via kWait(0), and auto-respawn.
+        write_path(ring, shm_id, shm_buf, "/tmp/note", "__CRASH__");
+        uint32_t crashed_pid = 0;
+        uint32_t crashed_code = 0;
+        for (uint32_t tries = 0; tries < 16; ++tries) {
+            int32_t packed = abi::kErrAgain;
+            while (packed == abi::kErrAgain) {
+                packed = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, 0, 99));
+            }
+            if (packed > 0) {
+                const uint32_t tid = static_cast<uint32_t>(packed) >> 16;
+                const uint32_t code = static_cast<uint32_t>(packed) & 0xFFFFu;
+                if (code >= 128) {
+                    crashed_pid = tid;
+                    crashed_code = code;
+                    break;
+                }
+            }
+        }
+        const int32_t dead_fd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
+        static constexpr char kTmpSrv[] = "tmpfs-srv";
+        const int32_t new_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                   reinterpret_cast<uintptr_t>(kTmpSrv),
+                                                                   sizeof(kTmpSrv) - 1, abi::kSpawnServer, 100));
+        int32_t rfd = abi::kErrNoEnt;
+        uint64_t t0 = 0, tcur = 0;
+        usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
+        while (rfd < 0) {
+            rfd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
+            if (rfd >= 0) break;
+            usr::p9_read(ring, ticks_fd, &tcur, sizeof(tcur));
+            if (tcur >= t0 + 10) break;
+        }
+        bool io_ok = false;
+        if (rfd >= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 101));
+            write_path(ring, shm_id, shm_buf, "/tmp/note", "watchdog-recovered");
+            const int32_t rfd2 = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
+            if (rfd2 >= 0) {
+                char* buf = shm_buf + 2560;
+                buf[0] = '\0';
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd2), 0, 64, 0, 102);
+                rd.flags = abi::kSqeFlagShm;
+                rd.aux[0] = shm_id;
+                rd.offset = 2560;
+                usr::ring_call(ring, rd);
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd2), 0, 0, 0, 103));
+                io_ok = starts_with(buf, "watchdog-recovered");
+            }
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos,
+            (crashed_pid > 0 && crashed_code >= 128 && dead_fd == abi::kErrNoEnt && new_pid >= 0 && io_ok)
+                ? "[sh] watchdog OK (crashed=#" : "[sh] watchdog FAIL (crashed=#");
+        pos = usr::append_uint(line, pos, crashed_pid);
+        pos = usr::append_str(line, pos, " exit=");
+        pos = usr::append_uint(line, pos, crashed_code);
+        pos = usr::append_str(line, pos, " respawned=#");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(new_pid >= 0 ? new_pid : 0));
+        pos = usr::append_str(line, pos, " io=");
+        pos = usr::append_str(line, pos, io_ok ? "OK)\n" : "FAIL)\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "nslookup") || starts_with(cmd, "nslookup ")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/dns");
     } else if (cmd_eq(cmd, "nettest")) {
@@ -1138,6 +1202,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hello &");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "wait");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "restarttest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "watchdogtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/time");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "sleep 20");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/5/status");

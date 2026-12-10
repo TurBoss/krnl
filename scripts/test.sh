@@ -73,6 +73,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] wait pid=[0-9]+ exit=0' \
         '\[kern\] killed task #6 \(tmpfs-srv\)' \
         '\[sh\] server_restart OK \(killed=#6, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
+        '\[kern\] user fault isolated! killing task #[0-9]+ \(tmpfs-srv\)' \
+        '\[sh\] watchdog OK \(crashed=#[0-9]+ exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)' \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
         '\[sh\] pid=5 name=sh state=R core=0 pages=[0-9]+ caps=0x[0-9a-f]+' \

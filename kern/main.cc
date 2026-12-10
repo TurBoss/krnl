@@ -380,7 +380,8 @@ void wake_pipe_waiters(uint8_t pipe_idx, uint8_t dir) {
 void wake_task_waiters(uint32_t exited_tid) {
     for (size_t i = 0; i < g_task_count; ++i) {
         if (g_tasks[i].state == TaskState::kBlocked &&
-            g_tasks[i].blocked_wait_tid == static_cast<int32_t>(exited_tid)) {
+            (g_tasks[i].blocked_wait_tid == static_cast<int32_t>(exited_tid) ||
+             g_tasks[i].blocked_wait_tid == 0)) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_wait_tid = -1;
             g_tasks[i].blocked_xcore = false;
@@ -2111,6 +2112,21 @@ int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle;
+    if (target_id == 0) {
+        // kWaitAny: reap any exited task and return ((tid << 16) | (exit_code & 0xFFFF)).
+        for (size_t i = 0; i < g_task_count; ++i) {
+            if (g_tasks[i].state == TaskState::kExited && g_tasks[i].id != t->id) {
+                const uint32_t tid = g_tasks[i].id;
+                const uint32_t code = g_tasks[i].exit_code;
+                reap_task(g_tasks[i]);
+                return static_cast<int32_t>((tid << 16) | (code & 0xFFFFu));
+            }
+        }
+        t->state = TaskState::kBlocked;
+        t->blocked_wait_tid = 0;
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
     if (target_id == t->id) {
         return abi::kErrInval;
     }
