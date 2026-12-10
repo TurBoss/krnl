@@ -1,0 +1,19 @@
+#if defined(_WIN32)
+.section .rdata, "dr"
+#else
+.section .rodata, "a"
+#endif
+
+.balign 16
+.global g_mod_cons_srv_start
+.global g_mod_cons_srv_end
+g_mod_cons_srv_start:
+    .incbin "cons-srv.elf"
+g_mod_cons_srv_end:
+
+.balign 16
+.global g_mod_hello_start
+.global g_mod_hello_end
+g_mod_hello_start:
+    .incbin "hello.elf"
+g_mod_hello_end:

@@ -11,9 +11,12 @@ using VirtAddr = uintptr_t;
 using Word = uintptr_t;
 using CpuId = uint32_t;
 using IrqId = uint32_t;
+using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 4;
+inline constexpr uint32_t kAbiVersion = 5;
 inline constexpr size_t kMaxMemRegions = 16;
+inline constexpr size_t kMaxBootModules = 8;
+inline constexpr AspaceId kInvalidAspace = 0;
 
 enum MemRegionKind : uint32_t {
     kMemUsable   = 1,
@@ -22,9 +25,10 @@ enum MemRegionKind : uint32_t {
 };
 
 enum MapFlags : uint32_t {
-    kMapRead  = 1u << 0,
-    kMapWrite = 1u << 1,
-    kMapExec  = 1u << 2,
+    kMapRead   = 1u << 0,
+    kMapWrite  = 1u << 1,
+    kMapExec   = 1u << 2,
+    kMapDevice = 1u << 3,
 };
 
 struct MemRegion {
@@ -32,6 +36,12 @@ struct MemRegion {
     uint64_t size;
     uint32_t kind;
     uint32_t reserved;
+};
+
+struct BootModule {
+    const char* name;
+    const uint8_t* data;
+    size_t size;
 };
 
 // Opaque, arch-independent storage for a user task's saved register state.
@@ -47,14 +57,12 @@ struct BootInfo {
     uint32_t page_size;
     PhysAddr platform_blob;
     uint64_t timer_freq_hz;
-    VirtAddr init_user_entry;
-    VirtAddr init_user_stack;
-    VirtAddr init_user_base;
-    size_t   init_user_size;
-    VirtAddr dynamic_user_base;
-    size_t   dynamic_user_size;
+    VirtAddr user_vbase;       // Base virtual address of per-process user window
+    size_t   user_vsize;       // Size of per-process user virtual window
     const MemRegion* mem_regions;
     uint32_t mem_region_count;
+    const BootModule* modules;
+    uint32_t module_count;
     uint32_t cpu_count;
     const char* arch_name;
     const char* platform_name;
@@ -75,12 +83,24 @@ struct HalOps {
     uint64_t (*timer_now)();
     void (*timer_set_next)(uint64_t deadline_ticks);
     void (*register_callbacks)(const KernelCallbacks* callbacks);
-    bool (*mmu_map_user_page)(VirtAddr va, PhysAddr pa, uint32_t flags);
+
+    // Per-process address space management.
+    AspaceId (*aspace_create)();
+    bool (*aspace_map_page)(AspaceId aspace, VirtAddr va, PhysAddr pa, uint32_t flags);
+    void (*aspace_switch)(AspaceId aspace);
+
+    // Physical-memory byte copy (for ELF loading into non-active aspaces) & user-VA copy.
+    void (*phys_write)(PhysAddr pa, const void* src, size_t len);
+    void (*phys_zero)(PhysAddr pa, size_t len);
     bool (*copy_from_user)(void* dst, VirtAddr src_user, size_t len);
     bool (*copy_to_user)(VirtAddr dst_user, const void* src, size_t len);
+
+    // Task context & preemptive switching.
     void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
-    void (*task_set_current)(TaskContext* ctx);
+    void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();
+
+    // Multi-kernel SMP & power.
     bool (*cpu_start)(CpuId target_cpu, void (*entry)(CpuId cpu_id));
     void (*ipi_send)(CpuId target_cpu);
     void (*cpu_idle)();

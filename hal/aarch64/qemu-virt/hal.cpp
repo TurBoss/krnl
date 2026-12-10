@@ -1,20 +1,17 @@
 #include "hal/hal.hpp"
 
 extern "C" {
-extern char _user_start[];
-extern char _user_bss_start[];
-extern char _user_bss_end[];
-extern char _user_stack_top[];
-extern char _user_region_end[];
+extern const uint8_t g_mod_cons_srv_start[];
+extern const uint8_t g_mod_cons_srv_end[];
+extern const uint8_t g_mod_hello_start[];
+extern const uint8_t g_mod_hello_end[];
 
-void user_main(uintptr_t task_id);
 void hal_vectors();
 [[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
 }
 
 namespace {
 
-// QEMU virt PL011 UART and GICv2 MMIO bases.
 constexpr uintptr_t kUartBase = 0x09000000;
 constexpr uintptr_t kUartDr   = kUartBase + 0x00;
 constexpr uintptr_t kUartFr   = kUartBase + 0x18;
@@ -30,10 +27,11 @@ constexpr uintptr_t kGiccPmr  = kGiccBase + 0x004;
 constexpr uintptr_t kGiccIar  = kGiccBase + 0x00C;
 constexpr uintptr_t kGiccEoir = kGiccBase + 0x010;
 
-constexpr uint32_t kTimerIrq = 30; // EL1 Physical Timer PPI
+constexpr uint32_t kTimerIrq = 30;
 
-constexpr uintptr_t kDynUserBase = 0x40600000;
-constexpr size_t    kDynUserSize = 2 * 1024 * 1024;
+constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L1[64] (64 GiB)
+constexpr size_t    kUserVirtSize = 2 * 1024 * 1024;
+constexpr size_t    kMaxAspaces = 8;
 
 inline uint32_t mmio_read32(uintptr_t addr) {
     return *reinterpret_cast<volatile uint32_t*>(addr);
@@ -44,22 +42,17 @@ inline void mmio_write32(uintptr_t addr, uint32_t val) {
 }
 
 void uart_putc_raw(char c) {
-    while ((mmio_read32(kUartFr) & kUartFrTxff) != 0) {
-    }
+    while ((mmio_read32(kUartFr) & kUartFrTxff) != 0) {}
     mmio_write32(kUartDr, static_cast<uint32_t>(static_cast<uint8_t>(c)));
 }
 
 void console_putc(char c) {
-    if (c == '\n') {
-        uart_putc_raw('\r');
-    }
+    if (c == '\n') uart_putc_raw('\r');
     uart_putc_raw(c);
 }
 
 void console_write(const char* str, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        console_putc(str[i]);
-    }
+    for (size_t i = 0; i < len; ++i) console_putc(str[i]);
 }
 
 uint64_t timer_freq() {
@@ -76,14 +69,14 @@ uint64_t timer_now() {
 
 void timer_set_next(uint64_t deadline_ticks) {
     asm volatile("msr cntp_cval_el0, %0" : : "r"(deadline_ticks));
-    uint64_t ctl = 1; // ENABLE=1, IMASK=0
+    uint64_t ctl = 1;
     asm volatile("msr cntp_ctl_el0, %0" : : "r"(ctl));
     asm volatile("isb");
 }
 
-// DTB memory discovery.
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
+hal::BootModule g_boot_modules[2];
 
 uint32_t bswap32(uint32_t v) {
     return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
@@ -112,7 +105,7 @@ bool cstr_eq(const char* a, const char* b) {
 
 void discover_dtb_memory(uintptr_t dtb_addr) {
     g_mem_region_count = 0;
-    const uintptr_t reserved_end = 0x40600000; // DTB + kernel + static user
+    const uintptr_t reserved_end = 0x40600000;
 
     if (dtb_addr != 0) {
         const auto* hdr = reinterpret_cast<const uint32_t*>(dtb_addr);
@@ -128,9 +121,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                 const uint32_t token = bswap32(*p++);
                 if (token == 1) {
                     const char* name = reinterpret_cast<const char*>(p);
-                    if (depth == 1 && cstr_starts_with(name, "memory")) {
-                        in_memory_node = true;
-                    }
+                    if (depth == 1 && cstr_starts_with(name, "memory")) in_memory_node = true;
                     ++depth;
                     size_t len = 0;
                     while (name[len] != '\0') ++len;
@@ -176,10 +167,12 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
     }
 }
 
-// 3-level 39-bit VA (4 KiB granule) AArch64 page tables.
-alignas(4096) uint64_t g_pt_l1[512];
-alignas(4096) uint64_t g_pt_l2[512];
-alignas(4096) uint64_t g_pt_l3_dyn[512];
+alignas(4096) uint64_t g_kern_l1[512];
+alignas(4096) uint64_t g_kern_l2[512];
+alignas(4096) uint64_t g_aspace_l1[kMaxAspaces][512];
+alignas(4096) uint64_t g_aspace_l2[kMaxAspaces][512];
+alignas(4096) uint64_t g_aspace_l3[kMaxAspaces][512];
+uint32_t g_aspace_count = 0;
 
 constexpr uint64_t kDescValid = 1ULL << 0;
 constexpr uint64_t kDescTable = 1ULL << 1;
@@ -194,51 +187,76 @@ constexpr uint64_t kPxn       = 1ULL << 53;
 constexpr uint64_t kUxn       = 1ULL << 54;
 
 void init_aarch64_mmu() {
-    // L1[0]: 1 GiB Device-nGnRnE block [0x00000000, 0x40000000), EL1-only (GIC + PL011 UART).
-    g_pt_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
+    g_kern_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
+    g_kern_l1[1] = reinterpret_cast<uint64_t>(&g_kern_l2[0]) | kDescValid | kDescTable;
+    for (size_t i = 0; i < 64; ++i) { // 128 MiB RAM identity-mapped EL1-only
+        g_kern_l2[i] = (0x40000000ULL + i * 0x200000ULL) |
+                       kDescValid | kAttrNorm | kApEl1Rw | kShInner | kAf | kUxn;
+    }
 
-    // L1[1]: table covering [0x40000000, 0x80000000).
-    g_pt_l1[1] = reinterpret_cast<uint64_t>(&g_pt_l2[0]) | kDescValid | kDescTable;
-
-    // L2[1]: 2 MiB Normal block [0x40200000, 0x40400000), EL1-only (kernel + HAL).
-    g_pt_l2[1] = 0x40200000ULL | kDescValid | kAttrNorm | kApEl1Rw | kShInner | kAf | kUxn;
-
-    // L2[2]: 2 MiB Normal block [0x40400000, 0x40600000), EL0+EL1 (static user process).
-    g_pt_l2[2] = 0x40400000ULL | kDescValid | kAttrNorm | kApEl0Rw | kShInner | kAf;
-
-    // L2[3]: L3 table for dynamic 4 KiB user pages [0x40600000, 0x40800000).
-    g_pt_l2[3] = reinterpret_cast<uint64_t>(&g_pt_l3_dyn[0]) | kDescValid | kDescTable;
-
-    // MAIR_EL1: Attr0 = 0x00 (Device-nGnRnE), Attr1 = 0xFF (Normal WBWA).
     const uint64_t mair = 0x000000000000FF00ULL;
-    // TCR_EL1: T0SZ=25 (39-bit VA), IRGN0=1, ORGN0=1, SH0=3, TG0=0 (4K), IPS=2 (40-bit PA).
     const uint64_t tcr = (25ULL << 0) | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) |
                          (0ULL << 14) | (1ULL << 23) | (2ULL << 32);
 
     asm volatile("msr mair_el1, %0" : : "r"(mair));
     asm volatile("msr tcr_el1, %0" : : "r"(tcr));
-    asm volatile("msr ttbr0_el1, %0" : : "r"(reinterpret_cast<uint64_t>(&g_pt_l1[0])));
+    asm volatile("msr ttbr0_el1, %0" : : "r"(reinterpret_cast<uint64_t>(&g_kern_l1[0])));
     asm volatile("isb");
 
     uint64_t sctlr;
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-    sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12); // M | C | I
+    sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
     asm volatile("msr sctlr_el1, %0" : : "r"(sctlr));
     asm volatile("isb");
 }
 
-bool mmu_map_user_page(hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
-    if (va < kDynUserBase || va >= kDynUserBase + kDynUserSize) return false;
-
-    uint64_t pte = pa | kDescValid | kDescPage | kAttrNorm | kApEl0Rw | kShInner | kAf;
-    if ((flags & hal::kMapExec) == 0) {
-        pte |= kUxn | kPxn;
+hal::AspaceId aspace_create() {
+    if (g_aspace_count >= kMaxAspaces) return hal::kInvalidAspace;
+    const size_t slot = g_aspace_count++;
+    for (size_t i = 0; i < 512; ++i) {
+        g_aspace_l1[slot][i] = g_kern_l1[i];
+        g_aspace_l2[slot][i] = 0;
+        g_aspace_l3[slot][i] = 0;
     }
-    const size_t idx = (va - kDynUserBase) >> 12;
-    g_pt_l3_dyn[idx] = pte;
-    asm volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb" : : "r"(va >> 12) : "memory");
+    g_aspace_l1[slot][64] = reinterpret_cast<uint64_t>(&g_aspace_l2[slot][0]) | kDescValid | kDescTable;
+    g_aspace_l2[slot][0] = reinterpret_cast<uint64_t>(&g_aspace_l3[slot][0]) | kDescValid | kDescTable;
+    return static_cast<hal::AspaceId>(slot + 1);
+}
+
+bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if (aspace == 0 || aspace > g_aspace_count) return false;
+    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+
+    uint64_t attr = (flags & hal::kMapDevice) ? kAttrDev : (kAttrNorm | kShInner);
+    uint64_t pte = pa | kDescValid | kDescPage | attr | kApEl0Rw | kAf;
+    if ((flags & hal::kMapExec) == 0) pte |= kUxn | kPxn;
+
+    const size_t slot = aspace - 1;
+    const size_t idx = (va - kUserVirtBase) >> 12;
+    g_aspace_l3[slot][idx] = pte;
+    asm volatile("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
     return true;
+}
+
+void aspace_switch(hal::AspaceId aspace) {
+    uint64_t ttbr = reinterpret_cast<uint64_t>(&g_kern_l1[0]);
+    if (aspace > 0 && aspace <= g_aspace_count) {
+        const size_t slot = aspace - 1;
+        ttbr = (static_cast<uint64_t>(aspace) << 48) | reinterpret_cast<uint64_t>(&g_aspace_l1[slot][0]);
+    }
+    asm volatile("msr ttbr0_el1, %0; isb; tlbi vmalle1; dsb ish; isb" : : "r"(ttbr) : "memory");
+}
+
+void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
+    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+}
+
+void phys_zero(hal::PhysAddr pa, size_t len) {
+    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+    for (size_t i = 0; i < len; ++i) d[i] = 0;
 }
 
 void init_gicv2() {
@@ -256,21 +274,17 @@ struct TrapFrame {
 };
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
-
 const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame* g_current_task = nullptr;
+hal::AspaceId g_current_aspace = hal::kInvalidAspace;
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
 }
 
 bool user_range_valid(hal::VirtAddr addr, size_t len) {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(_user_start);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(_user_region_end);
-    if (addr >= base && addr <= end && len <= end - addr) return true;
-    const uintptr_t d_end = kDynUserBase + kDynUserSize;
-    if (addr >= kDynUserBase && addr <= d_end && len <= d_end - addr) return true;
-    return false;
+    const uintptr_t end = kUserVirtBase + kUserVirtSize;
+    return addr >= kUserVirtBase && addr <= end && len <= end - addr;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
@@ -296,62 +310,45 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->x[0] = arg0;
     f->sp_el0 = user_sp;
     f->elr_el1 = entry;
-    f->spsr_el1 = 0; // EL0t, DAIF unmasked
+    f->spsr_el1 = 0;
 }
 
-void task_set_current(hal::TaskContext* ctx) {
+void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
+    g_current_aspace = aspace;
+    aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
+    aspace_switch(g_current_aspace);
     hal_enter_user_mode_asm(g_current_task->elr_el1, g_current_task->sp_el0, g_current_task->x[0]);
 }
 
-bool cpu_start(hal::CpuId /*target_cpu*/, void (* /*entry*/)(hal::CpuId)) {
-    return false;
-}
-
+bool cpu_start(hal::CpuId /*target_cpu*/, void (* /*entry*/)(hal::CpuId)) { return false; }
 void ipi_send(hal::CpuId /*target_cpu*/) {}
+[[noreturn]] void halt() { for (;;) asm volatile("wfe"); }
+[[noreturn]] void cpu_idle() { halt(); }
 
-[[noreturn]] void halt() {
-    for (;;) {
-        asm volatile("wfe");
-    }
-}
-
-[[noreturn]] void cpu_idle() {
-    halt();
-}
-
-// PSCI SYSTEM_OFF via HVC (QEMU virt default PSCI conduit).
 [[noreturn]] void shutdown() {
     register uint64_t x0 asm("x0") = 0x84000008ULL;
     asm volatile("hvc #0" : "+r"(x0) :: "memory");
     halt();
 }
 
-void zero_user_bss() {
-    for (char* p = _user_bss_start; p < _user_bss_end; ++p) *p = 0;
-}
-
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
-    if (g_current_task && (kind == 0 || kind == 1)) {
-        *g_current_task = *frame;
-    }
+    if (g_current_task && (kind == 0 || kind == 1)) *g_current_task = *frame;
     TrapFrame* caller = (kind == 0 || kind == 1) ? g_current_task : nullptr;
 
-    if (kind == 1 || kind == 3) { // IRQ
+    if (kind == 1 || kind == 3) {
         const uint32_t iar = mmio_read32(kGiccIar);
         const uint32_t irq = iar & 0x3FFu;
         if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
         }
         mmio_write32(kGiccEoir, iar);
-        if (caller && g_current_task) {
-            *frame = *g_current_task;
-        }
+        if (caller && g_current_task) *frame = *g_current_task;
         return;
     }
 
@@ -360,18 +357,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
     asm volatile("mrs %0, far_el1" : "=r"(far));
     const uint32_t ec = static_cast<uint32_t>((esr >> 26) & 0x3Fu);
 
-    if (kind == 0 && ec == 0x15u) { // SVC from AArch64 EL0
+    if (kind == 0 && ec == 0x15u) {
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->x[8], frame->x[0], frame->x[1], frame->x[2]);
-            if (caller) {
-                caller->x[0] = static_cast<uint64_t>(res);
-            } else {
-                frame->x[0] = static_cast<uint64_t>(res);
-            }
+            if (caller) caller->x[0] = static_cast<uint64_t>(res);
+            else frame->x[0] = static_cast<uint64_t>(res);
         }
-        if (caller && g_current_task) {
-            *frame = *g_current_task;
-        }
+        if (caller && g_current_task) *frame = *g_current_task;
         return;
     }
 
@@ -383,11 +375,21 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
 
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     discover_dtb_memory(dtb_addr);
-    zero_user_bss();
     init_aarch64_mmu();
     init_gicv2();
 
     asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
+
+    g_boot_modules[0] = hal::BootModule{
+        .name = "cons-srv",
+        .data = g_mod_cons_srv_start,
+        .size = static_cast<size_t>(g_mod_cons_srv_end - g_mod_cons_srv_start),
+    };
+    g_boot_modules[1] = hal::BootModule{
+        .name = "hello",
+        .data = g_mod_hello_start,
+        .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
+    };
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -395,7 +397,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .register_callbacks = register_callbacks,
-        .mmu_map_user_page = mmu_map_user_page,
+        .aspace_create = aspace_create,
+        .aspace_map_page = aspace_map_page,
+        .aspace_switch = aspace_switch,
+        .phys_write = phys_write,
+        .phys_zero = phys_zero,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
@@ -415,14 +421,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .page_size = 4096,
         .platform_blob = static_cast<hal::PhysAddr>(dtb_addr),
         .timer_freq_hz = timer_freq(),
-        .init_user_entry = reinterpret_cast<hal::VirtAddr>(&user_main),
-        .init_user_stack = reinterpret_cast<hal::VirtAddr>(_user_stack_top),
-        .init_user_base = reinterpret_cast<hal::VirtAddr>(_user_start),
-        .init_user_size = static_cast<size_t>(_user_region_end - _user_start),
-        .dynamic_user_base = kDynUserBase,
-        .dynamic_user_size = kDynUserSize,
+        .user_vbase = kUserVirtBase,
+        .user_vsize = kUserVirtSize,
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
+        .modules = g_boot_modules,
+        .module_count = 2,
         .cpu_count = 1,
         .arch_name = "aarch64",
         .platform_name = "qemu-virt",

@@ -11,8 +11,10 @@ for arch in "${TARGETS[@]}"; do
     for pattern in \
         "\[ukernel\] krnl booting on" \
         "\[ukernel\] pmm: regions=" \
-        "\[ukernel\] spawned task #0 \(server\)" \
-        "\[cons-srv\] serving /dev/cons in U-mode" \
+        "\[ukernel\] spawned task #0 \(cons-srv\) aspace=1" \
+        "\[ukernel\] spawned task #1 \(hello\) aspace=2" \
+        "\[ukernel\] spawned task #2 \(hello\) aspace=3" \
+        "\[cons-srv\] serving /dev/cons in isolated ELF aspace" \
         "\[user #1\] Hello via cons-srv IPC! \(direct_hw=EPERM\)" \
         "\[user #2\] Hello via cons-srv IPC! \(direct_hw=EPERM\)" \
         "\[user #1\] Done at ticks=" \

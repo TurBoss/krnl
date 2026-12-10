@@ -5,40 +5,51 @@ AS      := clang
 AR      := llvm-ar
 LD      := ld.lld
 LLDLINK := lld-link
-OBJCOPY := llvm-objcopy
 
 ifeq ($(ARCH),riscv64)
-  PLATFORM  ?= qemu-virt
-  TRIPLE    := riscv64-unknown-none-elf
-  ARCHFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
-  QEMU      := qemu-system-riscv64
-  QEMUFLAGS := -machine virt -smp 2 -nographic -bios default -m 128M
+  PLATFORM    ?= qemu-virt
+  TRIPLE      := riscv64-unknown-none-elf
+  USER_TRIPLE := riscv64-unknown-none-elf
+  ARCHFLAGS   := -march=rv64imac -mabi=lp64 -mcmodel=medany
+  USER_AFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
+  USER_LD     := user/user64.ld
+  QEMU        := qemu-system-riscv64
+  QEMUFLAGS   := -machine virt -smp 2 -nographic -bios default -m 128M
 else ifeq ($(ARCH),aarch64)
-  PLATFORM  ?= qemu-virt
-  TRIPLE    := aarch64-unknown-none-elf
-  ARCHFLAGS := -mcpu=cortex-a57 -mgeneral-regs-only
-  QEMU      := qemu-system-aarch64
-  QEMUFLAGS := -machine virt -cpu cortex-a57 -nographic -m 128M
+  PLATFORM    ?= qemu-virt
+  TRIPLE      := aarch64-unknown-none-elf
+  USER_TRIPLE := aarch64-unknown-none-elf
+  ARCHFLAGS   := -mcpu=cortex-a57 -mgeneral-regs-only
+  USER_AFLAGS := -mcpu=cortex-a57 -mgeneral-regs-only
+  USER_LD     := user/user64.ld
+  QEMU        := qemu-system-aarch64
+  QEMUFLAGS   := -machine virt -cpu cortex-a57 -nographic -m 128M
 else ifeq ($(ARCH),x86)
-  PLATFORM  ?= pc-bios
-  TRIPLE    := i686-unknown-none-elf
-  ARCHFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
-  QEMU      := qemu-system-i386
-  QEMUFLAGS := -machine pc -nographic -no-reboot -m 128M
+  PLATFORM    ?= pc-bios
+  TRIPLE      := i686-unknown-none-elf
+  USER_TRIPLE := i686-unknown-none-elf
+  ARCHFLAGS   := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  USER_AFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  USER_LD     := user/user32.ld
+  QEMU        := qemu-system-i386
+  QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M
 else ifeq ($(ARCH),x86_64)
-  PLATFORM  ?= efi
-  TRIPLE    := x86_64-unknown-windows
-  ARCHFLAGS := -mno-red-zone -mno-stack-arg-probe -mno-mmx -mno-sse -mno-sse2 -msoft-float
-  OVMF      ?= /usr/share/qemu/edk2-x86_64-code.fd
-  QEMU      := qemu-system-x86_64
-  QEMUFLAGS := -machine pc -nographic -no-reboot -m 128M -drive if=pflash,format=raw,readonly=on,file=$(OVMF)
+  PLATFORM    ?= efi
+  TRIPLE      := x86_64-unknown-windows
+  USER_TRIPLE := x86_64-unknown-none-elf
+  ARCHFLAGS   := -mno-red-zone -mno-stack-arg-probe -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  USER_AFLAGS := -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float -mcmodel=large
+  USER_LD     := user/user64.ld
+  OVMF        ?= /usr/share/qemu/edk2-x86_64-code.fd
+  QEMU        := qemu-system-x86_64
+  QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M -drive if=pflash,format=raw,readonly=on,file=$(OVMF)
 else
   $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64)
 endif
 
-# Per-ISA platform-independent microkernel build dir vs board-specific HAL build dir.
 UKERNEL_DIR := build/$(ARCH)/ukernel
 UKERNEL_LIB := build/$(ARCH)/libukernel.a
+USER_DIR    := build/$(ARCH)/user
 BUILD_DIR   := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 
@@ -67,49 +78,47 @@ CXXFLAGS := \
 
 ASFLAGS := $(COMMON_FLAGS)
 
+USER_CXXFLAGS := \
+	--target=$(USER_TRIPLE) \
+	$(USER_AFLAGS) \
+	-ffreestanding \
+	-fno-pic \
+	-fno-pie \
+	-Iinclude \
+	-Wall -Wextra -Werror \
+	-std=c++20 \
+	-O2 \
+	-fno-exceptions \
+	-fno-rtti \
+	-fno-threadsafe-statics \
+	-fno-use-cxa-atexit \
+	-nostdinc++ \
+	-ffunction-sections \
+	-fdata-sections
+
 UKERNEL_OBJS := \
 	$(UKERNEL_DIR)/mem.o \
 	$(UKERNEL_DIR)/pmm.o \
+	$(UKERNEL_DIR)/elf.o \
 	$(UKERNEL_DIR)/main.o
+
+USER_ELFS := \
+	$(USER_DIR)/cons-srv.elf \
+	$(USER_DIR)/hello.elf
 
 .PHONY: all run test clean
 
 ifeq ($(ARCH),x86_64)
 
-ESP_DIR   := $(BUILD_DIR)/esp
-TARGET    := $(ESP_DIR)/EFI/BOOT/BOOTX64.EFI
-USER_ELF  := $(BUILD_DIR)/user/hello.elf
-USER_BIN  := $(BUILD_DIR)/user/hello.bin
+ESP_DIR  := $(BUILD_DIR)/esp
+TARGET   := $(ESP_DIR)/EFI/BOOT/BOOTX64.EFI
 
 HAL_OBJS := \
 	$(BUILD_DIR)/hal/trap.o \
-	$(BUILD_DIR)/hal/user_blob.o \
+	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
 all: $(TARGET)
-
-$(USER_ELF): user/hello/main.cpp include/abi/ring.hpp include/abi/syscall.hpp $(HAL_DIR)/user.ld
-	@mkdir -p $(dir $@)
-	$(CXX) --target=x86_64-unknown-none-elf -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float \
-		-ffreestanding -fno-pic -fno-pie -mcmodel=large -Iinclude -Wall -Wextra -Werror \
-		-std=c++20 -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
-		-nostdinc++ -ffunction-sections -fdata-sections -c user/hello/main.cpp -o $(BUILD_DIR)/user/hello.o
-	$(LD) -T $(HAL_DIR)/user.ld --gc-sections -nostdlib -o $@ $(BUILD_DIR)/user/hello.o
-
-$(USER_BIN): $(USER_ELF)
-	$(OBJCOPY) -O binary $< $@
-
-$(BUILD_DIR)/hal/user_blob.o: $(HAL_DIR)/user_blob.S $(USER_BIN)
-	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
-	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cpp include/hal/hal.hpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(TARGET): $(HAL_OBJS) $(UKERNEL_LIB)
 	@mkdir -p $(dir $@)
@@ -130,16 +139,37 @@ LDFLAGS := \
 HAL_OBJS := \
 	$(BUILD_DIR)/hal/start.o \
 	$(BUILD_DIR)/hal/trap.o \
+	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
 all: $(TARGET)
 
-$(TARGET): $(HAL_OBJS) $(UKERNEL_LIB) $(BUILD_DIR)/user/hello.o $(HAL_DIR)/linker.ld
-	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(UKERNEL_LIB) $(BUILD_DIR)/user/hello.o
+$(TARGET): $(HAL_OBJS) $(UKERNEL_LIB) $(HAL_DIR)/linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(UKERNEL_LIB)
 
 $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
+
+run: $(TARGET)
+	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
+
+endif
+
+# Standalone per-ISA user-space ELF binaries.
+$(USER_DIR)/cons-srv.elf: user/cons-srv/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/cons-srv/main.cpp -o $(USER_DIR)/cons-srv.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o
+
+$(USER_DIR)/hello.elf: user/hello/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cpp -o $(USER_DIR)/hello.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o
+
+$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -I$(USER_DIR) -c $< -o $@
 
 $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
@@ -148,15 +178,6 @@ $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 $(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cpp include/hal/hal.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/user/hello.o: user/hello/main.cpp include/abi/ring.hpp include/abi/syscall.hpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-run: $(TARGET)
-	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
-
-endif
 
 # Platform-independent microkernel archive (built once per ISA).
 $(UKERNEL_DIR)/mem.o: ukernel/mem.cpp
@@ -167,7 +188,11 @@ $(UKERNEL_DIR)/pmm.o: ukernel/pmm.cpp ukernel/pmm.hpp include/hal/hal.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(UKERNEL_DIR)/main.o: ukernel/main.cpp ukernel/pmm.hpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
+$(UKERNEL_DIR)/elf.o: ukernel/elf.cpp ukernel/elf.hpp ukernel/pmm.hpp include/hal/hal.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(UKERNEL_DIR)/main.o: ukernel/main.cpp ukernel/pmm.hpp ukernel/elf.hpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

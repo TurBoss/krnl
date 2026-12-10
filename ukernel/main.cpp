@@ -1,5 +1,6 @@
 #include "abi/ring.hpp"
 #include "abi/syscall.hpp"
+#include "elf.hpp"
 #include "hal/hal.hpp"
 #include "pmm.hpp"
 
@@ -140,6 +141,7 @@ struct ServiceEndpoint {
 
 struct Task {
     hal::TaskContext ctx;
+    hal::AspaceId aspace;
     FdEntry fds[kMaxFds];
     uint32_t id;
     uint32_t caps;
@@ -198,7 +200,7 @@ void schedule_next() {
             if (next != g_current_idx) {
                 g_current_idx = next;
                 ++g_context_switches;
-                g_hal->task_set_current(&g_tasks[g_current_idx].ctx);
+                g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
             }
             return;
         }
@@ -507,21 +509,48 @@ const hal::KernelCallbacks g_callbacks{
     .on_ipi = on_ipi,
 };
 
-bool spawn_user_task(const hal::BootInfo& boot, uint32_t id, hal::VirtAddr entry,
-                     uint32_t caps, bool is_server) {
+const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) {
+    for (uint32_t i = 0; i < boot.module_count; ++i) {
+        size_t len = 0;
+        while (boot.modules[i].name[len] != '\0') ++len;
+        if (str_eq(boot.modules[i].name, len, name)) {
+            return &boot.modules[i];
+        }
+    }
+    return nullptr;
+}
+
+bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
+                    uint32_t caps, bool is_server) {
     if (g_task_count >= kMaxTasks) {
         return false;
     }
+    const hal::BootModule* mod = find_module(boot, mod_name);
+    if (!mod) {
+        return false;
+    }
+    const hal::AspaceId aspace = g_hal->aspace_create();
+    if (aspace == hal::kInvalidAspace) {
+        return false;
+    }
+    const ukernel::ElfLoadResult loaded = ukernel::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size);
+    if (!loaded.ok) {
+        return false;
+    }
+
+    // Allocate and map a private 4 KiB user stack at the top of this task's address space.
     const hal::PhysAddr stack_pa = g_pmm.alloc_page();
     if (stack_pa == 0) {
         return false;
     }
-    const hal::VirtAddr stack_va = boot.dynamic_user_base + static_cast<hal::VirtAddr>(g_task_count) * boot.page_size;
-    if (!g_hal->mmu_map_user_page(stack_va, stack_pa, hal::kMapRead | hal::kMapWrite)) {
+    g_hal->phys_zero(stack_pa, boot.page_size);
+    const hal::VirtAddr stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
+    if (!g_hal->aspace_map_page(aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite)) {
         return false;
     }
 
     Task& t = g_tasks[g_task_count++];
+    t.aspace = aspace;
     t.id = id;
     t.caps = caps;
     t.exit_code = 0;
@@ -532,14 +561,18 @@ bool spawn_user_task(const hal::BootInfo& boot, uint32_t id, hal::VirtAddr entry
         t.fds[i].service_idx = 0;
         t.fds[i].flags = 0;
     }
-    g_hal->task_init_context(&t.ctx, entry, stack_va + boot.page_size - 16, id);
+
+    // Switch to the new aspace briefly so arch init can push initial stack args if needed (e.g. i386 cdecl).
+    g_hal->aspace_switch(aspace);
+    g_hal->task_init_context(&t.ctx, loaded.entry, stack_va + boot.page_size - 16, id);
     kwrite("[ukernel] spawned task #");
     kwrite_uint(id);
-    kwrite(is_server ? " (server)" : " (client)");
-    kwrite(" stack_va=");
-    kwrite_hex(stack_va);
-    kwrite(" -> pa=");
-    kwrite_hex(stack_pa);
+    kwrite(" (");
+    kwrite(mod_name);
+    kwrite(") aspace=");
+    kwrite_uint(aspace);
+    kwrite(" entry=");
+    kwrite_hex(loaded.entry);
     kwrite("\n");
     return true;
 }
@@ -596,14 +629,13 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
         kwrite(")\n");
     }
 
-    // Task 0: user-space console server (owns kCapConsole | kCapServer).
-    // Task 1 & 2: unprivileged user clients (caps = 0; must use IPC to /dev/cons).
-    spawn_user_task(boot, 0, boot.init_user_entry, kCapConsole | kCapServer, true);
-    spawn_user_task(boot, 1, boot.init_user_entry, 0, false);
-    spawn_user_task(boot, 2, boot.init_user_entry, 0, false);
+    // Spawn each server and client from its own standalone ELF into its own isolated address space.
+    spawn_elf_task(boot, 0, "cons-srv", kCapConsole | kCapServer, true);
+    spawn_elf_task(boot, 1, "hello", 0, false);
+    spawn_elf_task(boot, 2, "hello", 0, false);
 
     g_current_idx = 0;
-    ops.task_set_current(&g_tasks[0].ctx);
+    ops.task_set_current(&g_tasks[0].ctx, g_tasks[0].aspace);
     ops.timer_set_next(ops.timer_now() + g_tick_interval);
 
     kwrite("[ukernel] starting multi-server user space...\n");
