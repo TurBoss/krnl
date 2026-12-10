@@ -582,6 +582,86 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Milestone 79: Priority / nice scheduler & SMP CPU affinity (mode == 16).
+    if (mode == 16u) {
+        const int32_t orig_nice = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetPrio, 0, 0, 0, 0x7FFFFFFFu, 95));
+        bool prio_ok = (orig_nice == 0);
+        int32_t p[2] = {-1, -1};
+        if (prio_ok && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPipe, 0, reinterpret_cast<uintptr_t>(p), sizeof(p), 0, 96)) == 0) {
+            // Spawn low-priority (nice=10) child first, then high-priority (nice=-5) child.
+            const int32_t lo_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 97));
+            if (lo_pid == 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetPrio, 0, 0, 0, 10u, 98));
+                // Yield once so parent can fork high-priority sibling before we finish.
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 99));
+                volatile uint32_t acc = 0;
+                for (uint32_t i = 0; i < 60000u; ++i) acc += i;
+                const char tag = 'L';
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(p[1]),
+                                                   reinterpret_cast<uintptr_t>(&tag), 1, 0, 100));
+                usr::queue_exit(ring, (acc != 0) ? 0u : 1u);
+                abi::sys_ring_enter(&ring, 0);
+                for (;;) {}
+            }
+            const int32_t hi_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 101));
+            if (hi_pid == 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetPrio, 0, 0, 0, static_cast<uint32_t>(-5), 102));
+                volatile uint32_t acc = 0;
+                for (uint32_t i = 0; i < 60000u; ++i) acc += i;
+                const char tag = 'H';
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(p[1]),
+                                                   reinterpret_cast<uintptr_t>(&tag), 1, 0, 103));
+                usr::queue_exit(ring, (acc != 0) ? 0u : 1u);
+                abi::sys_ring_enter(&ring, 0);
+                for (;;) {}
+            }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(p[1]), 0, 0, 0, 104));
+            int32_t r1 = abi::kErrAgain, r2 = abi::kErrAgain;
+            while (r1 == abi::kErrAgain) r1 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(hi_pid), 0, 0, 0, 105));
+            while (r2 == abi::kErrAgain) r2 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(lo_pid), 0, 0, 0, 106));
+            char order[4]{};
+            size_t got = 0;
+            while (got < 2) {
+                const int32_t n = usr::p9_read(ring, p[0], order + got, 2 - got);
+                if (n <= 0) break;
+                got += static_cast<size_t>(n);
+            }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(p[0]), 0, 0, 0, 107));
+            prio_ok = (r1 == 0 && r2 == 0 && got == 2 && order[0] == 'H' && order[1] == 'L');
+        } else {
+            prio_ok = false;
+        }
+
+        // Affinity query, Core 0 pin, invalid mask check, and SMP Core 1 affinity spawn.
+        const int32_t aff0 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 0u, 108));
+        bool aff_ok = (aff0 == 1 || aff0 == 3);
+        if (aff_ok) {
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 1u, 109)) != 0) aff_ok = false;
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 0u, 110)) != 1) aff_ok = false;
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 0x80u, 111)) != abi::kErrInval) aff_ok = false;
+            if (aff0 == 3) {
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 2u, 112)) != 0) {
+                    aff_ok = false;
+                } else {
+                    static constexpr char kMod[] = "hello";
+                    const int32_t c1_tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                              reinterpret_cast<uintptr_t>(kMod),
+                                                                              sizeof(kMod) - 1, 2u, 113));
+                    int32_t c1_rc = abi::kErrAgain;
+                    while (c1_tid >= 0 && c1_rc == abi::kErrAgain) {
+                        c1_rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(c1_tid), 0, 0, 0, 114));
+                    }
+                    if (c1_tid < 0 || c1_rc != 0) aff_ok = false;
+                }
+            }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, static_cast<uint32_t>(aff0), 115));
+        }
+
+        usr::queue_exit(ring, (prio_ok && aff_ok) ? 0u : 1u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));

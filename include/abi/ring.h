@@ -61,6 +61,8 @@ enum class OpCode : uint8_t {
     kSigAction   = 43, // registers signal handler: handle=sig, addr=handler_va (0=dfl,1=ign), aux[0]=sig_stack_top
     kSigReturn   = 44, // restores interrupted user context after a user-space signal handler
     kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr) with SHM passing
+    kSetPrio     = 46, // gets/sets task nice value [-20..19] (handle=tid or 0=self, op_flags=nice or 0x7FFFFFFF=query)
+    kSetAffinity = 47, // gets/sets task CPU affinity bitmask (handle=tid or 0=self, op_flags=mask or 0=query)
 };
 
 enum ProtFlags : uint32_t {

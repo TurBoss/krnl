@@ -90,6 +90,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] socketpair OK \(duplex=OK shm_pass=OK hup=OK exit=0\)' \
         '\[sh\] pie OK \(reloc=OK dynamic_base=OK exit=0\)' \
         '\[sh\] demand_paging OK \(lazy=OK stack_grow=OK guard=OK exit=0\)' \
+        '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \

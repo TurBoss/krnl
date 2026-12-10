@@ -339,6 +339,9 @@ struct Task {
     uint32_t shm_mask;
     uint32_t cpu_ticks;
     uint32_t switches;
+    int8_t nice;
+    uint8_t time_slice;
+    uint8_t cpu_affinity;
     hal::VirtAddr blocked_futex_va;
     bool is_server;
     bool is_thread;
@@ -533,6 +536,12 @@ void c0_drain_ic_ring() {
     }
 }
 
+inline uint8_t slice_for_nice(int8_t nice) {
+    if (nice < 0) return 4u;
+    if (nice == 0) return 2u;
+    return 1u;
+}
+
 void schedule_next() {
     c0_drain_ic_ring();
     if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
@@ -563,6 +572,7 @@ void schedule_next() {
                 if (owner < g_task_count && owner != g_current_idx &&
                     g_tasks[owner].state == TaskState::kRunnable) {
                     g_current_idx = owner;
+                    g_tasks[owner].time_slice = slice_for_nice(g_tasks[owner].nice);
                     ++g_context_switches;
                     ++g_tasks[owner].switches;
                     g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
@@ -570,17 +580,26 @@ void schedule_next() {
                 }
             }
         }
+        size_t best_idx = kMaxTasks;
+        int8_t best_nice = 127;
         for (size_t step = 1; step <= g_task_count; ++step) {
             const size_t next = (g_current_idx + step) % g_task_count;
             if (g_tasks[next].state == TaskState::kRunnable) {
-                if (next != g_current_idx) {
-                    g_current_idx = next;
-                    ++g_context_switches;
-                    ++g_tasks[next].switches;
-                    g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
+                if (best_idx == kMaxTasks || g_tasks[next].nice < best_nice) {
+                    best_idx = next;
+                    best_nice = g_tasks[next].nice;
                 }
-                return;
             }
+        }
+        if (best_idx != kMaxTasks) {
+            g_tasks[best_idx].time_slice = slice_for_nice(g_tasks[best_idx].nice);
+            if (best_idx != g_current_idx) {
+                g_current_idx = best_idx;
+                ++g_context_switches;
+                ++g_tasks[best_idx].switches;
+                g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
+            }
+            return;
         }
         if (abi::atomic_load_acq(&g_core1_online) != 0) {
             bool waiting_req = false;
@@ -1735,6 +1754,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" caps="); putx(target->caps);
         puts(" uid="); putu(target->uid);
         puts(" gid="); putu(target->gid);
+        puts(" nice=");
+        if (target->nice < 0) {
+            putc('-');
+            putu(static_cast<uint64_t>(-target->nice));
+        } else {
+            putu(static_cast<uint64_t>(target->nice));
+        }
+        puts(" aff="); putx(target->cpu_affinity);
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
@@ -2514,6 +2541,10 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;
+    t.nice = parent ? parent->nice : 0;
+    t.time_slice = slice_for_nice(t.nice);
+    t.cpu_affinity = parent ? parent->cpu_affinity
+                            : static_cast<uint8_t>(abi::atomic_load_acq(&g_core1_online) != 0 ? 0x3u : 0x1u);
     t.sleep_until_tick = 0;
     t.alarm_tick = 0;
     for (size_t s = 0; s < 32; ++s) t.sig_handlers[s] = 0;
@@ -2654,8 +2685,8 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
                      : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : (caller->caps & ~kCapSuper)));
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 16));
 
-    // Dynamic multi-kernel spawn onto Core 1 when kSpawnCore1 is set on SMP systems.
-    if (!from_elf_buf && (sqe.op_flags & abi::kSpawnCore1) != 0 &&
+    // Dynamic multi-kernel spawn onto Core 1 when kSpawnCore1 is set or caller is pinned to Core 1.
+    if (!from_elf_buf && ((sqe.op_flags & abi::kSpawnCore1) != 0 || caller->cpu_affinity == 0x2u) &&
         abi::atomic_load_acq(&g_core1_online) != 0) {
         const hal::BootModule* mod = find_module(*g_boot, name);
         if (!mod) return abi::kErrNoEnt;
@@ -3147,6 +3178,10 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;
+    t.nice = parent ? parent->nice : 0;
+    t.time_slice = slice_for_nice(t.nice);
+    t.cpu_affinity = parent ? parent->cpu_affinity
+                            : static_cast<uint8_t>(abi::atomic_load_acq(&g_core1_online) != 0 ? 0x3u : 0x1u);
     t.sleep_until_tick = 0;
     t.alarm_tick = 0;
     t.blocked_futex_va = 0;
@@ -3608,6 +3643,35 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_pipe(t, sqe);
         case abi::OpCode::kSocketPair:
             return handle_socketpair(t, sqe);
+        case abi::OpCode::kSetPrio: {
+            Task* target = (sqe.handle == 0 || sqe.handle == 0xFFFFFFFFu) ? t : find_task_by_id(sqe.handle);
+            if (!target) return abi::kErrNoEnt;
+            if (sqe.op_flags == 0x7FFFFFFFu) {
+                return static_cast<int32_t>(target->nice);
+            }
+            const int32_t new_nice = static_cast<int32_t>(sqe.op_flags);
+            if (new_nice < -20 || new_nice > 19) return abi::kErrInval;
+            if (target != t && t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+            if (new_nice < static_cast<int32_t>(target->nice) && t->uid != 0 && (t->caps & kCapSuper) == 0) {
+                return abi::kErrPerm;
+            }
+            target->nice = static_cast<int8_t>(new_nice);
+            target->time_slice = slice_for_nice(target->nice);
+            return abi::kErrOk;
+        }
+        case abi::OpCode::kSetAffinity: {
+            Task* target = (sqe.handle == 0 || sqe.handle == 0xFFFFFFFFu) ? t : find_task_by_id(sqe.handle);
+            if (!target) return abi::kErrNoEnt;
+            if (sqe.op_flags == 0u) {
+                return static_cast<int32_t>(target->cpu_affinity);
+            }
+            const uint32_t avail = (abi::atomic_load_acq(&g_core1_online) != 0) ? 0x3u : 0x1u;
+            const uint32_t masked = sqe.op_flags & avail;
+            if (masked == 0u || (sqe.op_flags & ~avail) != 0u) return abi::kErrInval;
+            if (target != t && t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+            target->cpu_affinity = static_cast<uint8_t>(masked);
+            return abi::kErrOk;
+        }
         case abi::OpCode::kPoll:
             return handle_poll(t, sqe);
         case abi::OpCode::kYield:
@@ -3844,6 +3908,9 @@ void on_timer_tick() {
     g_timer_ticks = g_timer_ticks + 1;
     if (g_current_idx < g_task_count) {
         ++g_tasks[g_current_idx].cpu_ticks;
+        if (g_tasks[g_current_idx].time_slice > 0) {
+            --g_tasks[g_current_idx].time_slice;
+        }
     }
     for (size_t i = 0; i < g_task_count; ++i) {
         if (g_tasks[i].state == TaskState::kBlocked &&
@@ -3859,7 +3926,30 @@ void on_timer_tick() {
         }
     }
     g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
-    schedule_next();
+    bool need_preempt = (g_current_idx >= g_task_count ||
+                         g_tasks[g_current_idx].state != TaskState::kRunnable ||
+                         g_tasks[g_current_idx].time_slice == 0);
+    if (!need_preempt) {
+        for (size_t i = 0; i < g_task_count; ++i) {
+            if (i != g_current_idx && g_tasks[i].state == TaskState::kRunnable &&
+                g_tasks[i].nice < g_tasks[g_current_idx].nice) {
+                need_preempt = true;
+                break;
+            }
+        }
+    }
+    if (!need_preempt) {
+        for (size_t i = 0; i < kMaxServices; ++i) {
+            if (g_services[i].active && g_services[i].remote_cpu == 0 &&
+                g_services[i].head != g_services[i].tail) {
+                need_preempt = true;
+                break;
+            }
+        }
+    }
+    if (need_preempt) {
+        schedule_next();
+    }
 }
 
 intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
@@ -4300,6 +4390,10 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.shm_mask = 0;
     t.cpu_ticks = 0;
     t.switches = 0;
+    t.nice = parent ? parent->nice : 0;
+    t.time_slice = slice_for_nice(t.nice);
+    t.cpu_affinity = parent ? parent->cpu_affinity
+                            : static_cast<uint8_t>(abi::atomic_load_acq(&g_core1_online) != 0 ? 0x3u : 0x1u);
     t.sleep_until_tick = 0;
     t.alarm_tick = 0;
     for (size_t s = 0; s < 32; ++s) t.sig_handlers[s] = 0;

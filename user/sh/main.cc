@@ -1156,6 +1156,17 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                        : "[sh] demand_paging FAIL\n");
 }
 
+[[gnu::noinline]] void run_schedtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "hello";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 16u, 225));
+    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             (rc == 0) ? "[sh] sched_prio OK (prio=OK aff=OK exit=0)\n"
+                       : "[sh] sched_prio FAIL\n");
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -1875,6 +1886,16 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_pietest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "demandtest")) {
         run_demandtest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "schedtest")) {
+        run_schedtest(ring, cons_fd, shm_id, shm_buf);
+    } else if (starts_with(cmd, "nice ") && cmd[5] != '\0') {
+        bool neg = (cmd[5] == '-');
+        const char* p = neg ? cmd + 6 : cmd + 5;
+        int32_t v = 0;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+        if (neg) v = -v;
+        const int32_t rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetPrio, 0, 0, 0, static_cast<uint32_t>(v), 226));
+        sh_print(ring, cons_fd, shm_id, shm_buf, (rc == 0) ? "[sh] nice OK\n" : "[sh] nice FAIL\n");
     } else if (cmd_eq(cmd, "rtctest")) {
         run_rtctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "dmesg")) {
@@ -2917,6 +2938,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "socktest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pietest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "demandtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "schedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
