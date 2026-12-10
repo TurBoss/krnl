@@ -1,6 +1,6 @@
-#include "../common/ring_client.h"
 #include "abi/endian.h"
-#include "abi/pci.h"
+#include "common/ring_client.h"
+#include "drivers/nic.h"
 
 extern "C" void* memset(void* dst, int c, size_t n) {
     auto* p = static_cast<volatile uint8_t*>(dst);
@@ -11,79 +11,6 @@ extern "C" void* memset(void* dst, int c, size_t n) {
 }
 
 namespace {
-
-constexpr uintptr_t kVirtioMagic         = 0x000;
-constexpr uintptr_t kVirtioVersion       = 0x004;
-constexpr uintptr_t kVirtioDeviceId      = 0x008;
-constexpr uintptr_t kVirtioDevFeatSel    = 0x014;
-constexpr uintptr_t kVirtioDrvFeat       = 0x020;
-constexpr uintptr_t kVirtioDrvFeatSel    = 0x024;
-constexpr uintptr_t kVirtioQueueSel      = 0x030;
-constexpr uintptr_t kVirtioQueueNumMax   = 0x034;
-constexpr uintptr_t kVirtioQueueNum      = 0x038;
-constexpr uintptr_t kVirtioQueueReady    = 0x044;
-constexpr uintptr_t kVirtioQueueNotify   = 0x050;
-constexpr uintptr_t kVirtioStatus        = 0x070;
-constexpr uintptr_t kVirtioQueueDescLow  = 0x080;
-constexpr uintptr_t kVirtioQueueDescHigh = 0x084;
-constexpr uintptr_t kVirtioQueueDrvLow   = 0x090;
-constexpr uintptr_t kVirtioQueueDrvHigh  = 0x094;
-constexpr uintptr_t kVirtioQueueDevLow   = 0x0A0;
-constexpr uintptr_t kVirtioQueueDevHigh  = 0x0A4;
-constexpr uintptr_t kVirtioConfig        = 0x100;
-
-constexpr uint16_t kVringDescFWrite = 2;
-
-struct VirtqDesc {
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    uint16_t next;
-};
-
-struct VirtqUsedElem {
-    uint32_t id;
-    uint32_t len;
-};
-
-inline uint32_t mmio_r32(uintptr_t addr) { return *reinterpret_cast<volatile uint32_t*>(addr); }
-inline void mmio_w32(uintptr_t addr, uint32_t val) { *reinterpret_cast<volatile uint32_t*>(addr) = val; }
-inline uint8_t mmio_r8(uintptr_t addr) { return *reinterpret_cast<volatile uint8_t*>(addr); }
-inline void pci_mmio_w8(uintptr_t addr, uint8_t val) { *reinterpret_cast<volatile uint8_t*>(addr) = val; }
-inline uint16_t pci_mmio_r16(uintptr_t addr) { return abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(addr)); }
-inline void pci_mmio_w16(uintptr_t addr, uint16_t val) { *reinterpret_cast<volatile uint16_t*>(addr) = abi::cpu_to_le16(val); }
-inline uint32_t pci_mmio_r32(uintptr_t addr) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(addr)); }
-inline void pci_mmio_w32(uintptr_t addr, uint32_t val) { *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val); }
-inline void mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-
-#if defined(__i386__) || defined(__x86_64__)
-inline void io_w8(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
-inline void io_w16(uint16_t port, uint16_t val) { asm volatile("outw %0, %1" : : "a"(val), "Nd"(port)); }
-inline void io_w32(uint16_t port, uint32_t val) { asm volatile("outl %0, %1" : : "a"(val), "Nd"(port)); }
-inline uint8_t io_r8(uint16_t port) {
-    uint8_t v = 0;
-    asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-inline uint16_t io_r16(uint16_t port) {
-    uint16_t v = 0;
-    asm volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-inline uint32_t io_r32(uint16_t port) {
-    uint32_t v = 0;
-    asm volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-#endif
-
-uintptr_t dma_va_base() {
-#if __SIZEOF_POINTER__ == 8
-    return 0x0000001000110000ULL;
-#else
-    return 0x10110000U;
-#endif
-}
 
 uintptr_t shm_va_base() {
 #if __SIZEOF_POINTER__ == 8
@@ -106,15 +33,6 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     return reinterpret_cast<char*>(va);
 }
 
-bool alloc_dma(abi::IoRing& ring, uintptr_t va, uint32_t len, uint64_t* pa_out) {
-    uint64_t pa = 0;
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, len, 0, 101);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0) return false;
-    *pa_out = pa;
-    return true;
-}
-
 uint16_t ipv4_checksum(const uint8_t* hdr, size_t len) {
     uint32_t sum = 0;
     for (size_t i = 0; i + 1 < len; i += 2) {
@@ -126,590 +44,68 @@ uint16_t ipv4_checksum(const uint8_t* hdr, size_t len) {
     return static_cast<uint16_t>(~sum & 0xFFFFu);
 }
 
-struct NetQueue {
-    uintptr_t va = 0;
-    uint64_t pa = 0;
-    uint16_t qsz = 8;
-    uint32_t avail_off = 0x100;
-    uint32_t used_off = 0x200;
-    uint16_t avail_idx = 0;
-    uint16_t last_used_idx = 0;
-};
+struct NetStack {
+    net::NicDev* nic = nullptr;
 
-struct E1000RxDesc {
-    uint64_t addr;
-    uint16_t length;
-    uint16_t checksum;
-    uint8_t  status;
-    uint8_t  errors;
-    uint16_t special;
-};
-
-struct E1000TxDesc {
-    uint64_t addr;
-    uint16_t length;
-    uint8_t  cso;
-    uint8_t  cmd;
-    uint8_t  status;
-    uint8_t  css;
-    uint16_t special;
-};
-
-struct VirtioNetDev {
-    bool is_pci = false;
-    bool is_pci_mmio = false;
-    bool is_e1000 = false;
-    uintptr_t mmio = 0;
-    uint16_t io_port = 0;
-    size_t hdr_len = 12;
-    uint8_t mac[6]{};
-    uint32_t e1000_tx_tail = 0;
-    uint32_t e1000_rx_cur = 0;
-
-    NetQueue rxq;
-    NetQueue txq;
-    uintptr_t pkt_va = 0;
-    uint64_t pkt_pa = 0;
-
-    void notify_queue(uint16_t qidx) {
-        if (is_pci_mmio) {
-            pci_mmio_w16(mmio + 0x10, qidx);
-        } else if (is_pci) {
-#if defined(__i386__) || defined(__x86_64__)
-            io_w16(static_cast<uint16_t>(io_port + 0x10), qidx);
-#endif
-        } else {
-            mmio_w32(mmio + kVirtioQueueNotify, qidx);
-        }
+    void tx_frame(abi::IoRing& ring, const uint8_t* frame, size_t len) {
+        nic->tx_frame(nic, ring, frame, len);
     }
 
-    bool init_mmio(abi::IoRing& ring, uintptr_t mmio_va) {
-        is_pci = false;
-        mmio = mmio_va;
-        hdr_len = 12;
-
-        if (mmio_r32(mmio + kVirtioMagic) != 0x74726976u ||
-            mmio_r32(mmio + kVirtioVersion) != 2u ||
-            mmio_r32(mmio + kVirtioDeviceId) != 1u) {
-            return false;
-        }
-
-        mmio_w32(mmio + kVirtioStatus, 0);
-        mb();
-        mmio_w32(mmio + kVirtioStatus, 1u | 2u);
-        mmio_w32(mmio + kVirtioDevFeatSel, 0);
-        mmio_w32(mmio + kVirtioDrvFeatSel, 0);
-        mmio_w32(mmio + kVirtioDrvFeat, (1u << 5)); // VIRTIO_NET_F_MAC
-        mmio_w32(mmio + kVirtioDrvFeatSel, 1);
-        mmio_w32(mmio + kVirtioDrvFeat, 1u);        // VIRTIO_F_VERSION_1 (bit 32) -> 12-byte v1 net header
-        mmio_w32(mmio + kVirtioStatus, 1u | 2u | 8u);
-        if ((mmio_r32(mmio + kVirtioStatus) & 8u) == 0) return false;
-
-        for (size_t i = 0; i < 6; ++i) {
-            mac[i] = mmio_r8(mmio + kVirtioConfig + i);
-        }
-
-        uintptr_t cur_va = dma_va_base();
-        for (uint16_t q = 0; q < 2; ++q) {
-            NetQueue& nq = (q == 0) ? rxq : txq;
-            nq.va = cur_va;
-            nq.qsz = 8;
-            nq.avail_off = 0x100;
-            nq.used_off = 0x200;
-            if (!alloc_dma(ring, cur_va, 4096, &nq.pa)) return false;
-            cur_va += 4096;
-
-            mmio_w32(mmio + kVirtioQueueSel, q);
-            if (mmio_r32(mmio + kVirtioQueueNumMax) < 8) return false;
-            mmio_w32(mmio + kVirtioQueueNum, 8);
-
-            const uint64_t desc_pa  = nq.pa;
-            const uint64_t avail_pa = nq.pa + nq.avail_off;
-            const uint64_t used_pa  = nq.pa + nq.used_off;
-            mmio_w32(mmio + kVirtioQueueDescLow,  static_cast<uint32_t>(desc_pa));
-            mmio_w32(mmio + kVirtioQueueDescHigh, static_cast<uint32_t>(desc_pa >> 32));
-            mmio_w32(mmio + kVirtioQueueDrvLow,   static_cast<uint32_t>(avail_pa));
-            mmio_w32(mmio + kVirtioQueueDrvHigh,  static_cast<uint32_t>(avail_pa >> 32));
-            mmio_w32(mmio + kVirtioQueueDevLow,   static_cast<uint32_t>(used_pa));
-            mmio_w32(mmio + kVirtioQueueDevHigh,  static_cast<uint32_t>(used_pa >> 32));
-            mmio_w32(mmio + kVirtioQueueReady, 1);
-        }
-
-        pkt_va = cur_va;
-        if (!alloc_dma(ring, pkt_va, 8192, &pkt_pa)) return false;
-
-        mmio_w32(mmio + kVirtioStatus, 1u | 2u | 8u | 4u); // DRIVER_OK
-        post_rx_buffers();
-        return true;
+    bool tx_frame_direct(abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t len) {
+        return nic->tx_frame_direct(nic, ring, shm_id, shm_off, len);
     }
 
-    bool init_e1000(abi::IoRing& ring, uintptr_t mmio_va) {
-        if (mmio_va == 0) return false;
-        is_pci = false;
-        is_pci_mmio = false;
-        is_e1000 = true;
-        mmio = mmio_va;
-        hdr_len = 0;
-        e1000_tx_tail = 0;
-        e1000_rx_cur = 0;
+    bool rx_has_pending() const { return nic->rx_has_pending(nic); }
 
-        auto e_r32 = [&](uintptr_t off) -> uint32_t {
-            return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off));
-        };
-        auto e_w32 = [&](uintptr_t off, uint32_t v) {
-            *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
-            mb();
-        };
+    bool rx_pop(const volatile uint8_t** f_out, uint32_t* len_out, uint32_t* tok_out) {
+        return nic->rx_pop(nic, f_out, len_out, tok_out);
+    }
 
-        // Disable interrupts, reset MAC cleanly, and set link-up (SLU | ASDE).
-        e_w32(0x00D8, 0xFFFFFFFFu); // IMC
-        e_w32(0x0100, 0);           // RCTL = 0 (disable RX)
-        e_w32(0x0400, 0);           // TCTL = 0 (disable TX)
-        e_w32(0x0000, e_r32(0x0000) | (1u << 26)); // CTRL.RST
-        for (int d = 0; d < 200; ++d) mb();
-        e_w32(0x00D8, 0xFFFFFFFFu); // IMC
-        e_w32(0x0000, (1u << 6) | (1u << 5)); // CTRL: SLU | ASDE
+    void rx_repost(uint32_t tok) { nic->rx_repost(nic, tok); }
 
-        // Read MAC address from RAL0 (0x5400) / RAH0 (0x5404) (pre-populated by QEMU).
-        const uint32_t ral = e_r32(0x5400);
-        const uint32_t rah = e_r32(0x5404);
-        mac[0] = static_cast<uint8_t>(ral & 0xFFu);
-        mac[1] = static_cast<uint8_t>((ral >> 8) & 0xFFu);
-        mac[2] = static_cast<uint8_t>((ral >> 16) & 0xFFu);
-        mac[3] = static_cast<uint8_t>((ral >> 24) & 0xFFu);
-        mac[4] = static_cast<uint8_t>(rah & 0xFFu);
-        mac[5] = static_cast<uint8_t>((rah >> 8) & 0xFFu);
-        if ((ral | (rah & 0xFFFFu)) == 0) {
-            // Fallback: read from EEPROM (EERD at 0x0014).
-            for (uint32_t w = 0; w < 3; ++w) {
-                e_w32(0x0014, 1u | (w << 8));
-                uint32_t v = 0;
-                for (int t = 0; t < 10000; ++t) {
-                    v = e_r32(0x0014);
-                    if ((v & (1u << 4)) != 0) break;
-                }
-                mac[w * 2]     = static_cast<uint8_t>((v >> 16) & 0xFFu);
-                mac[w * 2 + 1] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    void wait_rx_step(abi::IoRing& ring, uint32_t spins, uint32_t max_irq_spins, uint32_t max_sleep_spins) {
+        net::nic_mb();
+        if (!rx_has_pending() && nic->irq_id != 0 && spins < max_irq_spins) {
+            net::nic_wait_rx_irq(nic, ring);
+        } else if (nic->needs_rx_poll_sleep && !rx_has_pending() && spins < max_sleep_spins) {
+            int32_t sr = abi::kErrAgain;
+            while (sr == abi::kErrAgain) {
+                sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
             }
         }
-
-        // Allocate DMA for RX descriptors (4K), TX descriptors (4K), and packet buffers (16K).
-        const uintptr_t base = dma_va_base();
-        rxq.va = base;
-        txq.va = base + 0x1000;
-        pkt_va = base + 0x2000;
-
-        auto alloc_dma = [&](uintptr_t va, size_t len, uint64_t* out_pa) -> bool {
-            uint64_t pa = 0;
-            abi::Sqe sq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, static_cast<uint32_t>(len), 0, 114);
-            sq.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-            if (usr::ring_call(ring, sq) != 0 || pa == 0) return false;
-            *out_pa = pa;
-            return true;
-        };
-        if (!alloc_dma(rxq.va, 4096, &rxq.pa) ||
-            !alloc_dma(txq.va, 4096, &txq.pa) ||
-            !alloc_dma(pkt_va, 16384, &pkt_pa)) {
-            return false;
-        }
-
-        // Setup 8-entry RX descriptor ring (128 bytes).
-        auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(rxq.va);
-        for (uint32_t i = 0; i < 8; ++i) {
-            rxd[i].addr = abi::cpu_to_le64(pkt_pa + static_cast<uint64_t>(i) * 1536u);
-            rxd[i].length = 0;
-            rxd[i].checksum = 0;
-            rxd[i].status = 0;
-            rxd[i].errors = 0;
-            rxd[i].special = 0;
-        }
-        e_w32(0x2800, static_cast<uint32_t>(rxq.pa & 0xFFFFFFFFu)); // RDBAL
-        e_w32(0x2804, static_cast<uint32_t>(rxq.pa >> 32));          // RDBAH
-        e_w32(0x2808, 8u * sizeof(E1000RxDesc));                     // RDLEN = 128
-        e_w32(0x2810, 0);                                            // RDH
-        // RCTL: EN | UPE | MPE | BAM | SECRC (2048B buffers)
-        e_w32(0x0100, (1u << 1) | (1u << 3) | (1u << 4) | (1u << 15) | (1u << 26));
-        e_w32(0x2818, 7);                                            // RDT (must be after RCTL.EN)
-
-        // Setup 8-entry TX descriptor ring (128 bytes).
-        auto* txd = reinterpret_cast<volatile E1000TxDesc*>(txq.va);
-        for (uint32_t i = 0; i < 8; ++i) {
-            txd[i].addr = 0;
-            txd[i].length = 0;
-            txd[i].cso = 0;
-            txd[i].cmd = 0;
-            txd[i].status = 1; // DD
-            txd[i].css = 0;
-            txd[i].special = 0;
-        }
-        e_w32(0x3800, static_cast<uint32_t>(txq.pa & 0xFFFFFFFFu)); // TDBAL
-        e_w32(0x3804, static_cast<uint32_t>(txq.pa >> 32));          // TDBAH
-        e_w32(0x3808, 8u * sizeof(E1000TxDesc));                     // TDLEN = 128
-        e_w32(0x3810, 0);                                            // TDH
-        e_w32(0x3818, 0);                                            // TDT
-        e_w32(0x0400, (1u << 1) | (1u << 3) | (0x10u << 4) | (0x40u << 12)); // TCTL
-        e_w32(0x0410, 10u | (8u << 10) | (6u << 20));                // TIPG
-
-        // Disable interrupt moderation (ITR/RDTR/RADV=0) and enable RX interrupts.
-        e_w32(0x00C4, 0); // ITR
-        e_w32(0x2820, 0); // RDTR
-        e_w32(0x282C, 0); // RADV
-        (void)e_r32(0x00C0); // clear ICR
-        e_w32(0x00D0, (1u << 7) | (1u << 6) | (1u << 2)); // IMS: RXT0 | RXO | LSC
-        return true;
-    }
-
-    bool init_pci(abi::IoRing& ring, uint16_t port) {
-#if defined(__i386__) || defined(__x86_64__)
-        is_pci = true;
-        io_port = port;
-        hdr_len = 10; // Legacy VirtIO-net without MRG_RXBUF
-
-        io_w8(static_cast<uint16_t>(io_port + 0x12), 0);
-        mb();
-        io_w8(static_cast<uint16_t>(io_port + 0x12), 1u | 2u);
-        const uint32_t dev_feats = io_r32(static_cast<uint16_t>(io_port + 0x00));
-        io_w32(static_cast<uint16_t>(io_port + 0x04), dev_feats & (1u << 5));
-
-        for (size_t i = 0; i < 6; ++i) {
-            mac[i] = io_r8(static_cast<uint16_t>(io_port + 0x14 + i));
-        }
-
-        uintptr_t cur_va = dma_va_base();
-        for (uint16_t q = 0; q < 2; ++q) {
-            NetQueue& nq = (q == 0) ? rxq : txq;
-            io_w16(static_cast<uint16_t>(io_port + 0x0E), q);
-            nq.qsz = io_r16(static_cast<uint16_t>(io_port + 0x0C));
-            if (nq.qsz < 4) return false;
-
-            nq.avail_off = 16u * nq.qsz;
-            nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
-            const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + 4095u) & ~4095u;
-
-            nq.va = cur_va;
-            if (!alloc_dma(ring, cur_va, q_bytes, &nq.pa)) return false;
-            cur_va += q_bytes;
-
-            io_w32(static_cast<uint16_t>(io_port + 0x08), static_cast<uint32_t>(nq.pa >> 12));
-        }
-
-        pkt_va = cur_va;
-        if (!alloc_dma(ring, pkt_va, 8192, &pkt_pa)) return false;
-
-        io_w8(static_cast<uint16_t>(io_port + 0x12), 1u | 2u | 4u); // DRIVER_OK
-        post_rx_buffers();
-        return true;
-#else
-        (void)ring;
-        (void)port;
-        return false;
-#endif
-    }
-
-    bool init_pci_mmio(abi::IoRing& ring, uintptr_t mmio_va) {
-        is_pci = false;
-        is_pci_mmio = true;
-        mmio = mmio_va;
-        hdr_len = 10; // Legacy VirtIO-net without MRG_RXBUF
-
-        pci_mmio_w8(mmio + 0x12, 0);
-        mb();
-        pci_mmio_w8(mmio + 0x12, 1u | 2u);
-        const uint32_t dev_feats = pci_mmio_r32(mmio + 0x00);
-        pci_mmio_w32(mmio + 0x04, dev_feats & (1u << 5));
-
-        for (size_t i = 0; i < 6; ++i) {
-            mac[i] = mmio_r8(mmio + 0x14 + i);
-        }
-
-        uintptr_t cur_va = dma_va_base();
-        for (uint16_t q = 0; q < 2; ++q) {
-            NetQueue& nq = (q == 0) ? rxq : txq;
-            pci_mmio_w16(mmio + 0x0E, q);
-            nq.qsz = pci_mmio_r16(mmio + 0x0C);
-            if (nq.qsz < 4 || nq.qsz > 1024) return false;
-
-            nq.avail_off = 16u * nq.qsz;
-            nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
-            const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + 4095u) & ~4095u;
-
-            nq.va = cur_va;
-            if (!alloc_dma(ring, cur_va, q_bytes, &nq.pa)) return false;
-            cur_va += q_bytes;
-
-            pci_mmio_w32(mmio + 0x08, static_cast<uint32_t>(nq.pa >> 12));
-        }
-
-        pkt_va = cur_va;
-        if (!alloc_dma(ring, pkt_va, 8192, &pkt_pa)) return false;
-
-        pci_mmio_w8(mmio + 0x12, 1u | 2u | 4u); // DRIVER_OK
-        post_rx_buffers();
-        return true;
-    }
-
-    void post_rx_buffers() {
-        auto* desc = reinterpret_cast<volatile VirtqDesc*>(rxq.va);
-        auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 2);
-        auto* avail_ring = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 4);
-        for (uint16_t i = 0; i < 4; ++i) {
-            desc[i].addr  = pkt_pa + static_cast<uint64_t>(i) * 1536u;
-            desc[i].len   = 1536;
-            desc[i].flags = kVringDescFWrite;
-            desc[i].next  = 0;
-            avail_ring[rxq.avail_idx % rxq.qsz] = i;
-            ++rxq.avail_idx;
-        }
-        mb();
-        *avail_idx_ptr = rxq.avail_idx;
-        mb();
-        notify_queue(0);
-    }
-
-    bool tx_frame_direct(abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
-        if (shm_id == 0 || frame_len == 0 || frame_len > 1514) return false;
-        uint64_t payload_pa = 0;
-        abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, shm_id, 0, static_cast<uint32_t>(frame_len), 1, 113);
-        pin.offset = shm_off;
-        pin.aux[0] = reinterpret_cast<uintptr_t>(&payload_pa);
-        if (usr::ring_call(ring, pin) != 0 || payload_pa == 0) return false;
-
-        if (is_e1000) {
-            auto* txd = reinterpret_cast<volatile E1000TxDesc*>(txq.va);
-            const uint32_t idx = e1000_tx_tail;
-            txd[idx].addr = abi::cpu_to_le64(payload_pa);
-            txd[idx].length = abi::cpu_to_le16(static_cast<uint16_t>(frame_len));
-            txd[idx].cso = 0;
-            txd[idx].cmd = (1u << 0) | (1u << 1) | (1u << 3);
-            txd[idx].status = 0;
-            txd[idx].css = 0;
-            txd[idx].special = 0;
-            e1000_tx_tail = (idx + 1u) & 7u;
-            mb();
-            *reinterpret_cast<volatile uint32_t*>(mmio + 0x3818) = abi::cpu_to_le32(e1000_tx_tail);
-            while ((txd[idx].status & 1u) == 0) mb();
-            return true;
-        }
-
-        constexpr uint32_t kTxBufOff = 0x1800;
-        auto* buf = reinterpret_cast<volatile uint8_t*>(pkt_va + kTxBufOff);
-        for (size_t i = 0; i < hdr_len; ++i) buf[i] = 0;
-
-        auto* desc = reinterpret_cast<volatile VirtqDesc*>(txq.va);
-        auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(txq.va + txq.avail_off + 2);
-        auto* avail_ring = reinterpret_cast<volatile uint16_t*>(txq.va + txq.avail_off + 4);
-        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(txq.va + txq.used_off + 2);
-
-        desc[0].addr  = pkt_pa + kTxBufOff;
-        desc[0].len   = static_cast<uint32_t>(hdr_len);
-        desc[0].flags = 1u; // VIRTQ_DESC_F_NEXT
-        desc[0].next  = 1;
-        desc[1].addr  = payload_pa;
-        desc[1].len   = static_cast<uint32_t>(frame_len);
-        desc[1].flags = 0;
-        desc[1].next  = 0;
-
-        avail_ring[txq.avail_idx % txq.qsz] = 0;
-        mb();
-        *avail_idx_ptr = ++txq.avail_idx;
-        mb();
-        notify_queue(1);
-
-        if (irq_id != 0) {
-            while (*used_idx_ptr == txq.last_used_idx) wait_rx_irq(ring);
-            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 109)) > 0) {
-                ++irq_wakeups;
-                ack_irq();
-            }
-        } else {
-            while (*used_idx_ptr == txq.last_used_idx) mb();
-        }
-        txq.last_used_idx = *used_idx_ptr;
-        return true;
-    }
-
-    void tx_frame(abi::IoRing& ring, const uint8_t* frame, size_t frame_len) {
-        if (is_e1000) {
-            constexpr uint32_t kTxBufOff = 0x3000;
-            auto* buf = reinterpret_cast<volatile uint8_t*>(pkt_va + kTxBufOff);
-            for (size_t i = 0; i < frame_len; ++i) buf[i] = frame[i];
-            auto* txd = reinterpret_cast<volatile E1000TxDesc*>(txq.va);
-            const uint32_t idx = e1000_tx_tail;
-            txd[idx].addr = abi::cpu_to_le64(pkt_pa + kTxBufOff);
-            txd[idx].length = abi::cpu_to_le16(static_cast<uint16_t>(frame_len));
-            txd[idx].cso = 0;
-            txd[idx].cmd = (1u << 0) | (1u << 1) | (1u << 3); // EOP | IFCS | RS
-            txd[idx].status = 0;
-            txd[idx].css = 0;
-            txd[idx].special = 0;
-            e1000_tx_tail = (idx + 1u) & 7u;
-            mb();
-            *reinterpret_cast<volatile uint32_t*>(mmio + 0x3818) = abi::cpu_to_le32(e1000_tx_tail);
-            while ((txd[idx].status & 1u) == 0) mb();
-            return;
-        }
-        constexpr uint32_t kTxBufOff = 0x1800; // Past 4 * 1536 = 0x1800 RX buffers
-        auto* buf = reinterpret_cast<volatile uint8_t*>(pkt_va + kTxBufOff);
-        for (size_t i = 0; i < hdr_len; ++i) buf[i] = 0;
-        for (size_t i = 0; i < frame_len; ++i) buf[hdr_len + i] = frame[i];
-
-        auto* desc = reinterpret_cast<volatile VirtqDesc*>(txq.va);
-        auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(txq.va + txq.avail_off + 2);
-        auto* avail_ring = reinterpret_cast<volatile uint16_t*>(txq.va + txq.avail_off + 4);
-        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(txq.va + txq.used_off + 2);
-
-        desc[0].addr  = pkt_pa + kTxBufOff;
-        desc[0].len   = static_cast<uint32_t>(hdr_len + frame_len);
-        desc[0].flags = 0;
-        desc[0].next  = 0;
-
-        avail_ring[txq.avail_idx % txq.qsz] = 0;
-        mb();
-        *avail_idx_ptr = ++txq.avail_idx;
-        mb();
-        notify_queue(1);
-
-        if (irq_id != 0) {
-            while (*used_idx_ptr == txq.last_used_idx) {
-                wait_rx_irq(ring);
-            }
-            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 109)) > 0) {
-                ++irq_wakeups;
-                ack_irq();
-            }
-        } else {
-            while (*used_idx_ptr == txq.last_used_idx) {
-                mb();
-            }
-        }
-        mb();
-        txq.last_used_idx = *used_idx_ptr;
-    }
-
-    uint32_t rx_reposted = 0;
-    uint32_t irq_id = 0;
-    uint32_t irq_wakeups = 0;
-
-    void ack_irq() {
-        if (is_e1000) {
-            (void)*reinterpret_cast<volatile uint32_t*>(mmio + 0x00C0); // ICR read-to-clear
-        } else if (is_pci_mmio) {
-            (void)mmio_r8(mmio + 0x13);
-        } else if (is_pci) {
-#if defined(__i386__) || defined(__x86_64__)
-            (void)io_r8(static_cast<uint16_t>(io_port + 0x13)); // VirtIO-PCI ISR read-to-clear
-#endif
-        } else if (mmio != 0) {
-            const uint32_t isr = mmio_r32(mmio + 0x060);
-            if (isr != 0) mmio_w32(mmio + 0x064, isr);
-        }
-    }
-
-    void wait_rx_irq(abi::IoRing& ring) {
-        if (irq_id == 0) return;
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, irq_id, 0, 0, 0, 108));
-        ++irq_wakeups;
-        ack_irq();
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 109));
-        mb();
-    }
-
-    bool rx_has_pending() const {
-        if (is_e1000) {
-            const auto* rxd = reinterpret_cast<const volatile E1000RxDesc*>(rxq.va);
-            return (rxd[e1000_rx_cur].status & 1u) != 0;
-        }
-        const auto* used_idx_ptr = reinterpret_cast<const volatile uint16_t*>(rxq.va + rxq.used_off + 2);
-        return *used_idx_ptr != rxq.last_used_idx;
-    }
-
-    bool rx_pop(uint32_t* desc_id_out, uint32_t* rlen_out) {
-        if (is_e1000) {
-            auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(rxq.va);
-            if ((rxd[e1000_rx_cur].status & 1u) == 0) return false;
-            *desc_id_out = e1000_rx_cur;
-            *rlen_out = abi::le16_to_cpu(rxd[e1000_rx_cur].length);
-            e1000_rx_cur = (e1000_rx_cur + 1u) & 7u;
-            return true;
-        }
-        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.used_off + 2);
-        auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(rxq.va + rxq.used_off + 4);
-        if (*used_idx_ptr == rxq.last_used_idx) return false;
-        const uint32_t slot = rxq.last_used_idx % rxq.qsz;
-        *desc_id_out = used_ring[slot].id;
-        *rlen_out = used_ring[slot].len;
-        ++rxq.last_used_idx;
-        return true;
-    }
-
-    void repost_rx_desc(uint16_t desc_id) {
-        if (is_e1000) {
-            if (desc_id >= 8) return;
-            auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(rxq.va);
-            rxd[desc_id].status = 0;
-            mb();
-            *reinterpret_cast<volatile uint32_t*>(mmio + 0x2818) = abi::cpu_to_le32(desc_id); // RDT
-            ++rx_reposted;
-            return;
-        }
-        if (desc_id >= 4) return;
-        auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 2);
-        auto* avail_ring = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 4);
-        avail_ring[rxq.avail_idx % rxq.qsz] = desc_id;
-        mb();
-        *avail_idx_ptr = ++rxq.avail_idx;
-        mb();
-        notify_queue(0);
-        ++rx_reposted;
     }
 
     bool resolve_arp_gateway(abi::IoRing& ring, uint8_t gw_mac_out[6]) {
-        // Send ARP request: who-has 10.0.2.2 tell 10.0.2.15
         uint8_t arp[60]{};
-        for (size_t i = 0; i < 6; ++i) arp[i] = 0xFF;        // Dst: broadcast
-        for (size_t i = 0; i < 6; ++i) arp[6 + i] = mac[i];  // Src: our MAC
-        arp[12] = 0x08; arp[13] = 0x06;                      // EtherType: ARP
-
-        arp[14] = 0x00; arp[15] = 0x01; // HTYPE: Ethernet
-        arp[16] = 0x08; arp[17] = 0x00; // PTYPE: IPv4
-        arp[18] = 6;                    // HLEN
-        arp[19] = 4;                    // PLEN
-        arp[20] = 0x00; arp[21] = 0x01; // OPER: Request
-        for (size_t i = 0; i < 6; ++i) arp[22 + i] = mac[i]; // SHA
-        arp[28] = 10; arp[29] = 0; arp[30] = 2; arp[31] = 15; // SPA: 10.0.2.15
-        // THA = 00:00:00:00:00:00
-        arp[38] = 10; arp[39] = 0; arp[40] = 2; arp[41] = 2;  // TPA: 10.0.2.2
+        for (size_t i = 0; i < 6; ++i) arp[i] = 0xFF;
+        for (size_t i = 0; i < 6; ++i) arp[6 + i] = nic->mac[i];
+        arp[12] = 0x08; arp[13] = 0x06;
+        arp[14] = 0x00; arp[15] = 0x01;
+        arp[16] = 0x08; arp[17] = 0x00;
+        arp[18] = 6;
+        arp[19] = 4;
+        arp[20] = 0x00; arp[21] = 0x01;
+        for (size_t i = 0; i < 6; ++i) arp[22 + i] = nic->mac[i];
+        arp[28] = 10; arp[29] = 0; arp[30] = 2; arp[31] = 15;
+        arp[38] = 10; arp[39] = 0; arp[40] = 2; arp[41] = 2;
 
         tx_frame(ring, arp, sizeof(arp));
 
-        // Wait for QEMU SLIRP ARP reply over RX DMA.
         for (uint32_t spins = 0; spins < 5000000u; ++spins) {
-            mb();
-            if (!rx_has_pending() && irq_id != 0 && spins < 8) {
-                wait_rx_irq(ring);
-            } else if (is_e1000 && !rx_has_pending() && spins < 120) {
-                int32_t sr = abi::kErrAgain;
-                while (sr == abi::kErrAgain) {
-                    sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
-                }
-            }
-            uint32_t desc_id = 0, rlen = 0;
-            while (rx_pop(&desc_id, &rlen)) {
-                if (desc_id < (is_e1000 ? 8u : 4u) && rlen >= hdr_len + 42) {
-                    const auto* f = reinterpret_cast<const volatile uint8_t*>(
-                        pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
-                    // Check EtherType == ARP (0x0806), OPER == Reply (0x0002), SPA == 10.0.2.2
+            wait_rx_step(ring, spins, 8, 120);
+            const volatile uint8_t* f = nullptr;
+            uint32_t rlen = 0, tok = 0;
+            while (rx_pop(&f, &rlen, &tok)) {
+                if (f && rlen >= 42) {
                     if (f[12] == 0x08 && f[13] == 0x06 &&
                         f[20] == 0x00 && f[21] == 0x02 &&
                         f[28] == 10 && f[29] == 0 && f[30] == 2 && f[31] == 2) {
-                        for (size_t i = 0; i < 6; ++i) {
-                            gw_mac_out[i] = f[22 + i];
-                        }
-                        repost_rx_desc(static_cast<uint16_t>(desc_id));
+                        for (size_t i = 0; i < 6; ++i) gw_mac_out[i] = f[22 + i];
+                        rx_repost(tok);
                         return true;
                     }
                 }
-                repost_rx_desc(static_cast<uint16_t>(desc_id));
+                rx_repost(tok);
             }
         }
         return false;
@@ -723,38 +119,33 @@ struct VirtioNetDev {
         constexpr size_t kFrameLen = 14 + kIpLen < 60 ? 60 : (14 + kIpLen);
 
         uint8_t pkt[kFrameLen]{};
-        // Ethernet header
         for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
-        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = mac[i];
-        pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
+        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
+        pkt[12] = 0x08; pkt[13] = 0x00;
 
-        // IPv4 header
         uint8_t* ip = pkt + 14;
-        ip[0] = 0x45; // IPv4, IHL=5
+        ip[0] = 0x45;
         ip[1] = 0x00;
         ip[2] = static_cast<uint8_t>((kIpLen >> 8) & 0xFF);
         ip[3] = static_cast<uint8_t>(kIpLen & 0xFF);
-        ip[4] = 0x00; ip[5] = 0x01; // ID
-        ip[6] = 0x40; ip[7] = 0x00; // DF
-        ip[8] = 64;                 // TTL
-        ip[9] = 17;                 // UDP
+        ip[4] = 0x00; ip[5] = 0x01;
+        ip[6] = 0x40; ip[7] = 0x00;
+        ip[8] = 64;
+        ip[9] = 17;
         ip[10] = 0; ip[11] = 0;
-        ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15; // Src 10.0.2.15
-        ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 2;  // Dst 10.0.2.2
+        ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
+        ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 2;
         const uint16_t csum = ipv4_checksum(ip, 20);
         ip[10] = static_cast<uint8_t>((csum >> 8) & 0xFF);
         ip[11] = static_cast<uint8_t>(csum & 0xFF);
 
-        // UDP header (src 12345 -> dst 1234)
         uint8_t* udp = ip + 20;
-        udp[0] = 0x30; udp[1] = 0x39; // 12345
-        udp[2] = 0x04; udp[3] = 0xD2; // 1234
+        udp[0] = 0x30; udp[1] = 0x39;
+        udp[2] = 0x04; udp[3] = 0xD2;
         udp[4] = static_cast<uint8_t>((kUdpLen >> 8) & 0xFF);
         udp[5] = static_cast<uint8_t>(kUdpLen & 0xFF);
-        udp[6] = 0; udp[7] = 0; // Checksum optional in IPv4 UDP
-        for (size_t i = 0; i < kPayloadLen; ++i) {
-            udp[8 + i] = static_cast<uint8_t>(kPayload[i]);
-        }
+        udp[6] = 0; udp[7] = 0;
+        for (size_t i = 0; i < kPayloadLen; ++i) udp[8 + i] = static_cast<uint8_t>(kPayload[i]);
 
         tx_frame(ring, pkt, kFrameLen);
     }
@@ -768,8 +159,8 @@ struct VirtioNetDev {
 
         uint8_t pkt[kFrameLen]{};
         for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
-        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = mac[i];
-        pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
+        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
+        pkt[12] = 0x08; pkt[13] = 0x00;
 
         uint8_t* ip = pkt + 14;
         ip[0] = 0x45;
@@ -778,7 +169,7 @@ struct VirtioNetDev {
         ip[4] = 0x00; ip[5] = 0x02;
         ip[6] = 0x40; ip[7] = 0x00;
         ip[8] = 64;
-        ip[9] = 1; // ICMP
+        ip[9] = 1;
         ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
         ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 2;
         const uint16_t ip_csum = ipv4_checksum(ip, 20);
@@ -786,10 +177,10 @@ struct VirtioNetDev {
         ip[11] = static_cast<uint8_t>(ip_csum & 0xFF);
 
         uint8_t* icmp = ip + 20;
-        icmp[0] = 8; // Echo Request
+        icmp[0] = 8;
         icmp[1] = 0;
-        icmp[4] = 0x12; icmp[5] = 0x34; // ID
-        icmp[6] = 0x00; icmp[7] = 0x01; // Seq = 1
+        icmp[4] = 0x12; icmp[5] = 0x34;
+        icmp[6] = 0x00; icmp[7] = 0x01;
         for (size_t i = 0; i < kPayloadLen; ++i) icmp[8 + i] = static_cast<uint8_t>(kPayload[i]);
         const uint16_t icmp_csum = ipv4_checksum(icmp, kIcmpLen);
         icmp[2] = static_cast<uint8_t>((icmp_csum >> 8) & 0xFF);
@@ -798,51 +189,33 @@ struct VirtioNetDev {
         tx_frame(ring, pkt, kFrameLen);
 
         for (uint32_t spins = 0; spins < 5000000u; ++spins) {
-            mb();
-            if (!rx_has_pending() && irq_id != 0 && spins < 8) {
-                wait_rx_irq(ring);
-            } else if (is_e1000 && !rx_has_pending() && spins < 120) {
-                int32_t sr = abi::kErrAgain;
-                while (sr == abi::kErrAgain) {
-                    sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
-                }
-            }
-            uint32_t desc_id = 0, rlen = 0;
-            while (rx_pop(&desc_id, &rlen)) {
-                if (desc_id < (is_e1000 ? 8u : 4u) && rlen >= hdr_len + 42) {
-                    const auto* f = reinterpret_cast<const volatile uint8_t*>(
-                        pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
-                    // IPv4 (0x0800), proto=1 (ICMP), src=10.0.2.2, type=0 (Echo Reply), id=0x1234, seq=1
+            wait_rx_step(ring, spins, 8, 120);
+            const volatile uint8_t* f = nullptr;
+            uint32_t rlen = 0, tok = 0;
+            while (rx_pop(&f, &rlen, &tok)) {
+                if (f && rlen >= 42) {
                     if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 1 &&
                         f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 2 &&
                         f[34] == 0 && f[38] == 0x12 && f[39] == 0x34 &&
                         f[40] == 0x00 && f[41] == 0x01) {
-                        repost_rx_desc(static_cast<uint16_t>(desc_id));
+                        rx_repost(tok);
                         return true;
                     }
                 }
-                repost_rx_desc(static_cast<uint16_t>(desc_id));
+                rx_repost(tok);
             }
         }
         return false;
     }
 
-    // Real wire RFC 1035 UDP DNS query to QEMU user-net DNS (10.0.2.3:53) with A-record parsing.
     bool query_dns_server(abi::IoRing& ring, const uint8_t gw_mac[6],
                           uint8_t* out_rcode, bool* out_has_a, uint8_t out_a_ip[4]) {
         *out_rcode = 0xFF;
         *out_has_a = false;
-        // Minimal DNS query for "localhost" (QTYPE=A, QCLASS=IN), ID=0x4B52.
         static constexpr uint8_t kDnsQuery[] = {
-            0x4B, 0x52, // ID
-            0x01, 0x00, // Flags: RD=1
-            0x00, 0x01, // QDCOUNT=1
-            0x00, 0x00, // ANCOUNT=0
-            0x00, 0x00, // NSCOUNT=0
-            0x00, 0x00, // ARCOUNT=0
+            0x4B, 0x52, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             9, 'l','o','c','a','l','h','o','s','t', 0,
-            0x00, 0x01, // QTYPE=A
-            0x00, 0x01  // QCLASS=IN
+            0x00, 0x01, 0x00, 0x01
         };
         constexpr size_t kDnsLen = sizeof(kDnsQuery);
         constexpr size_t kUdpLen = 8 + kDnsLen;
@@ -851,7 +224,7 @@ struct VirtioNetDev {
 
         uint8_t pkt[kFrameLen]{};
         for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
-        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = mac[i];
+        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
         pkt[12] = 0x08; pkt[13] = 0x00;
 
         uint8_t* ip = pkt + 14;
@@ -861,16 +234,16 @@ struct VirtioNetDev {
         ip[4] = 0x00; ip[5] = 0x03;
         ip[6] = 0x40; ip[7] = 0x00;
         ip[8] = 64;
-        ip[9] = 17; // UDP
+        ip[9] = 17;
         ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
-        ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 3; // QEMU SLIRP DNS 10.0.2.3
+        ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 3;
         const uint16_t ip_csum = ipv4_checksum(ip, 20);
         ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFF);
         ip[11] = static_cast<uint8_t>(ip_csum & 0xFF);
 
         uint8_t* udp = ip + 20;
-        udp[0] = 0xD4; udp[1] = 0x31; // sport = 54321
-        udp[2] = 0x00; udp[3] = 0x35; // dport = 53
+        udp[0] = 0xD4; udp[1] = 0x31;
+        udp[2] = 0x00; udp[3] = 0x35;
         udp[4] = static_cast<uint8_t>((kUdpLen >> 8) & 0xFF);
         udp[5] = static_cast<uint8_t>(kUdpLen & 0xFF);
         udp[6] = 0; udp[7] = 0;
@@ -879,41 +252,31 @@ struct VirtioNetDev {
         tx_frame(ring, pkt, kFrameLen);
 
         for (uint32_t spins = 0; spins < 5000000u; ++spins) {
-            mb();
-            if (is_e1000 && !rx_has_pending() && spins < 40) {
-                int32_t sr = abi::kErrAgain;
-                while (sr == abi::kErrAgain) {
-                    sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
-                }
-            }
-            uint32_t desc_id = 0, rlen = 0;
-            while (rx_pop(&desc_id, &rlen)) {
-                if (desc_id < (is_e1000 ? 8u : 4u) && rlen >= hdr_len + 54) {
-                    const auto* f = reinterpret_cast<const volatile uint8_t*>(
-                        pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
-                    // IPv4 UDP from 10.0.2.3:53, DNS ID=0x4B52, QR=1
+            wait_rx_step(ring, spins, 0, 40);
+            const volatile uint8_t* f = nullptr;
+            uint32_t rlen = 0, tok = 0;
+            while (rx_pop(&f, &rlen, &tok)) {
+                if (f && rlen >= 54) {
                     if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 &&
                         f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 3 &&
                         f[34] == 0x00 && f[35] == 0x35 &&
                         f[42] == 0x4B && f[43] == 0x52 && (f[44] & 0x80u) != 0) {
                         const uint32_t udp_len = (static_cast<uint32_t>(f[38]) << 8) | f[39];
-                        const uint32_t dns_len = (udp_len > 8 && 42u + udp_len - 8u <= rlen - hdr_len)
+                        const uint32_t dns_len = (udp_len > 8 && 42u + udp_len - 8u <= rlen)
                                                  ? (udp_len - 8u) : 12u;
                         const volatile uint8_t* dns = f + 42;
                         *out_rcode = dns[3] & 0x0Fu;
                         const uint16_t qdcount = (static_cast<uint16_t>(dns[4]) << 8) | dns[5];
                         const uint16_t ancount = (static_cast<uint16_t>(dns[6]) << 8) | dns[7];
                         size_t off = 12;
-                        // Skip Question section
                         for (uint16_t q = 0; q < qdcount && off < dns_len; ++q) {
                             while (off < dns_len && dns[off] != 0) {
                                 if ((dns[off] & 0xC0u) == 0xC0u) { off += 2; break; }
                                 off += 1u + dns[off];
                             }
                             if (off < dns_len && dns[off] == 0) ++off;
-                            off += 4; // QTYPE + QCLASS
+                            off += 4;
                         }
-                        // Parse Answer RRs for TYPE=A (1), CLASS=IN (1), RDLENGTH=4
                         for (uint16_t a = 0; a < ancount && off + 12 <= dns_len; ++a) {
                             if ((dns[off] & 0xC0u) == 0xC0u) {
                                 off += 2;
@@ -933,11 +296,11 @@ struct VirtioNetDev {
                             }
                             off += rdlen;
                         }
-                        repost_rx_desc(static_cast<uint16_t>(desc_id));
+                        rx_repost(tok);
                         return true;
                     }
                 }
-                repost_rx_desc(static_cast<uint16_t>(desc_id));
+                rx_repost(tok);
             }
         }
         return false;
@@ -950,7 +313,7 @@ struct VirtioNetDev {
         sum += (static_cast<uint32_t>(src_ip[2]) << 8) | src_ip[3];
         sum += (static_cast<uint32_t>(dst_ip[0]) << 8) | dst_ip[1];
         sum += (static_cast<uint32_t>(dst_ip[2]) << 8) | dst_ip[3];
-        sum += 6u; // TCP protocol
+        sum += 6u;
         sum += static_cast<uint32_t>(tcp_len);
         for (size_t i = 0; i + 1 < tcp_len; i += 2) {
             sum += (static_cast<uint32_t>(tcp[i]) << 8) | tcp[i + 1];
@@ -971,8 +334,8 @@ struct VirtioNetDev {
         const size_t frame_len = (14 + ip_len) < 60 ? 60 : (14 + ip_len);
         uint8_t pkt[128]{};
         for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
-        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = mac[i];
-        pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
+        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
+        pkt[12] = 0x08; pkt[13] = 0x00;
 
         static constexpr uint8_t kSrcIp[4] = {10, 0, 2, 15};
         uint8_t* ip = pkt + 14;
@@ -982,7 +345,7 @@ struct VirtioNetDev {
         ip[4] = 0x00; ip[5] = 0x04;
         ip[6] = 0x40; ip[7] = 0x00;
         ip[8] = 64;
-        ip[9] = 6; // TCP
+        ip[9] = 6;
         for (size_t i = 0; i < 4; ++i) ip[12 + i] = kSrcIp[i];
         for (size_t i = 0; i < 4; ++i) ip[16 + i] = dst_ip[i];
         const uint16_t ip_csum = ipv4_checksum(ip, 20);
@@ -1002,9 +365,9 @@ struct VirtioNetDev {
         tcp[9] = static_cast<uint8_t>((ack >> 16) & 0xFF);
         tcp[10] = static_cast<uint8_t>((ack >> 8) & 0xFF);
         tcp[11] = static_cast<uint8_t>(ack & 0xFF);
-        tcp[12] = 0x50; // Data offset = 5 (20 bytes)
+        tcp[12] = 0x50;
         tcp[13] = flags;
-        tcp[14] = 0x20; tcp[15] = 0x00; // Window = 8192
+        tcp[14] = 0x20; tcp[15] = 0x00;
         for (size_t i = 0; i < plen; ++i) tcp[20 + i] = payload[i];
         const uint16_t tcsum = tcp_checksum(kSrcIp, dst_ip, tcp, tcp_len);
         tcp[16] = static_cast<uint8_t>((tcsum >> 8) & 0xFF);
@@ -1018,15 +381,11 @@ struct VirtioNetDev {
                         char* out_payload = nullptr, size_t max_payload = 0, size_t* out_plen = nullptr) {
         if (out_plen) *out_plen = 0;
         for (uint32_t spins = 0; spins < 500000u; ++spins) {
-            mb();
-            if (!rx_has_pending() && irq_id != 0 && spins < 2) {
-                wait_rx_irq(ring);
-            }
-            uint32_t desc_id = 0, rlen = 0;
-            while (rx_pop(&desc_id, &rlen)) {
-                if (desc_id < (is_e1000 ? 8u : 4u) && rlen >= hdr_len + 54) {
-                    const auto* f = reinterpret_cast<const volatile uint8_t*>(
-                        pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + hdr_len);
+            wait_rx_step(ring, spins, 2, 0);
+            const volatile uint8_t* f = nullptr;
+            uint32_t rlen = 0, tok = 0;
+            while (rx_pop(&f, &rlen, &tok)) {
+                if (f && rlen >= 54) {
                     if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 6 &&
                         f[26] == dst_ip[0] && f[27] == dst_ip[1] &&
                         f[28] == dst_ip[2] && f[29] == dst_ip[3]) {
@@ -1040,7 +399,7 @@ struct VirtioNetDev {
                             if (out_payload && out_plen && max_payload > 0) {
                                 const uint32_t ip_tot = (static_cast<uint32_t>(f[16]) << 8) | f[17];
                                 const uint32_t tcp_hlen = static_cast<uint32_t>((f[46] >> 4) & 0xFu) * 4u;
-                                if (ip_tot > 20u + tcp_hlen && 14u + ip_tot <= rlen - hdr_len) {
+                                if (ip_tot > 20u + tcp_hlen && 14u + ip_tot <= rlen) {
                                     size_t plen = ip_tot - 20u - tcp_hlen;
                                     if (plen > max_payload) plen = max_payload;
                                     const size_t data_off = 34u + tcp_hlen;
@@ -1050,12 +409,12 @@ struct VirtioNetDev {
                                     *out_plen = plen;
                                 }
                             }
-                            repost_rx_desc(static_cast<uint16_t>(desc_id));
+                            rx_repost(tok);
                             return true;
                         }
                     }
                 }
-                repost_rx_desc(static_cast<uint16_t>(desc_id));
+                rx_repost(tok);
             }
         }
         return false;
@@ -1229,11 +588,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    abi::BlkDevInfo net{};
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                       reinterpret_cast<uintptr_t>(&net),
-                                       sizeof(net), 2, 100));
-
     char mac_str[48];
     char arp_str[96];
     char ping_str[64];
@@ -1255,90 +609,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (size_t i = 0; i < sizeof(kTcpFail); ++i) tcp_str[i] = kTcpFail[i];
     }
 
-    VirtioNetDev dev;
-    bool ok = false;
+    NetStack dev;
+    dev.nic = net::probe_nic(ring);
+    const bool ok = (dev.nic != nullptr);
     bool gw_ready = false;
     uint8_t saved_gw_mac[6]{};
-    if (net.present != 0) {
-        if (net.io_port != 0) {
-            ok = dev.init_pci(ring, static_cast<uint16_t>(net.io_port));
-        } else if (net.mmio_va != 0) {
-            const uintptr_t mva = static_cast<uintptr_t>(net.mmio_va);
-            if (mmio_r32(mva + kVirtioMagic) == 0x74726976u) {
-                ok = dev.init_mmio(ring, mva);
-            } else {
-                ok = dev.init_pci_mmio(ring, mva);
-            }
-        }
-    }
-    // Zero-BootInfo PCI discovery fallback: scan /dev/pci for VirtIO-net and claim via kDevMap(op_flags=3).
-    if (!ok) {
-        const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-        if (pfd >= 0) {
-            char pbuf[1024]{};
-            const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
-            if (pn > 0) {
-                pbuf[pn] = '\0';
-                auto hex_n = [](const char* s, int digs) -> uint16_t {
-                    uint16_t v = 0;
-                    for (int i = 0; i < digs; ++i) {
-                        const char c = s[i];
-                        uint16_t d = 0;
-                        if (c >= '0' && c <= '9') d = static_cast<uint16_t>(c - '0');
-                        else if (c >= 'a' && c <= 'f') d = static_cast<uint16_t>(10 + c - 'a');
-                        else if (c >= 'A' && c <= 'F') d = static_cast<uint16_t>(10 + c - 'A');
-                        v = static_cast<uint16_t>((v << 4) | d);
-                    }
-                    return v;
-                };
-                const char* p = pbuf;
-                while (*p != '\0' && !ok) {
-                    const char* ln = p;
-                    while (*p != '\0' && *p != '\n') ++p;
-                    const size_t ll = static_cast<size_t>(p - ln);
-                    if (*p == '\n') ++p;
-                    if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
-                    const uint16_t vend = hex_n(ln + 8, 4);
-                    const uint16_t did  = hex_n(ln + 13, 4);
-                    if ((vend == abi::kPciVendVirtio &&
-                         (did == abi::kPciDevVirtioNetLegacy || did == abi::kPciDevVirtioNetModern)) ||
-                        (vend == abi::kPciVendIntel && did == abi::kPciDevIntelE1000)) {
-                        const uint8_t bus  = static_cast<uint8_t>(hex_n(ln, 2));
-                        const uint8_t slot = static_cast<uint8_t>(hex_n(ln + 3, 2));
-                        const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
-                        abi::PciDevInfo pinfo{};
-                        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                                   reinterpret_cast<uintptr_t>(&pinfo),
-                                                   sizeof(pinfo), 3, 109);
-                        q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
-                        if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                            if (vend == abi::kPciVendIntel && did == abi::kPciDevIntelE1000 && pinfo.mmio_va != 0) {
-                                ok = dev.init_e1000(ring, static_cast<uintptr_t>(pinfo.mmio_va));
-                            } else if (pinfo.bar0_is_io && pinfo.bar0_addr != 0) {
-                                ok = dev.init_pci(ring, static_cast<uint16_t>(pinfo.bar0_addr));
-                            } else if (!pinfo.bar0_is_io && pinfo.mmio_va != 0) {
-                                ok = dev.init_pci_mmio(ring, static_cast<uintptr_t>(pinfo.mmio_va));
-                            }
-                            if (ok) net.irq = pinfo.irq;
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     if (ok) {
-        if (net.irq != 0 &&
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, net.irq, 0, 0, 0, 107)) == 0) {
-            dev.irq_id = net.irq;
-        }
-        size_t pos = append_mac(mac_str, 0, dev.mac);
+        size_t pos = append_mac(mac_str, 0, dev.nic->mac);
         pos = usr::append_str(mac_str, pos, " (tx=1)");
         mac_str[pos] = '\0';
         size_t ipos = 0;
         ipos = usr::append_str(ip_str, ipos, "ip=10.0.2.15/24 gw=10.0.2.2 dns=10.0.2.3 mac=");
-        ipos = append_mac(ip_str, ipos, dev.mac);
+        ipos = append_mac(ip_str, ipos, dev.nic->mac);
         ip_str[ipos] = '\0';
 
         uint8_t gw_mac[6]{};
@@ -1379,16 +662,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
                 dpos = usr::append_str(dns_str, dpos, " rx_repost=");
-                dpos = usr::append_uint(dns_str, dpos, dev.rx_reposted);
+                dpos = usr::append_uint(dns_str, dpos, dev.nic->rx_reposted);
                 dpos = usr::append_str(dns_str, dpos, " irq=");
-                dpos = usr::append_uint(dns_str, dpos, dev.irq_wakeups);
+                dpos = usr::append_uint(dns_str, dpos, dev.nic->irq_wakeups);
                 dns_str[dpos] = '\0';
             } else {
                 size_t dpos = 0;
                 dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_tx=1 rx_repost=");
-                dpos = usr::append_uint(dns_str, dpos, dev.rx_reposted);
+                dpos = usr::append_uint(dns_str, dpos, dev.nic->rx_reposted);
                 dpos = usr::append_str(dns_str, dpos, " irq=");
-                dpos = usr::append_uint(dns_str, dpos, dev.irq_wakeups);
+                dpos = usr::append_uint(dns_str, dpos, dev.nic->irq_wakeups);
                 dns_str[dpos] = '\0';
             }
         } else {

@@ -1,4 +1,4 @@
-#include "../common/ring_client.h"
+#include "common/ring_client.h"
 #include "abi/endian.h"
 
 namespace {

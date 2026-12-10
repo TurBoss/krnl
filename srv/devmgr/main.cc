@@ -1,5 +1,5 @@
-#include "../../include/abi/pci.h"
-#include "../common/ring_client.h"
+#include "abi/pci.h"
+#include "common/ring_client.h"
 
 namespace {
 

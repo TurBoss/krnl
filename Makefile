@@ -136,6 +136,7 @@ USER_CXXFLAGS := \
 	-fno-pic \
 	-fno-pie \
 	-Iinclude \
+	-Iuser \
 	-Wall -Wextra -Werror \
 	-std=c++20 \
 	-O2 \
@@ -153,6 +154,7 @@ USER_PIE_CXXFLAGS := \
 	-ffreestanding \
 	-fPIE \
 	-Iinclude \
+	-Iuser \
 	-Wall -Wextra -Werror \
 	-std=c++20 \
 	-O2 \
@@ -299,26 +301,55 @@ $(USER_DIR)/libc.o: user/libc/libc.cc include/libc/unistd.h include/libc/fcntl.h
 $(LIBC_LIB): $(USER_DIR)/libc.o
 	$(AR) rcs $@ $(USER_DIR)/libc.o
 
-# Standalone per-ISA user-space ELF binaries (linked with freestanding libusr.a).
-$(USER_DIR)/cons-srv.elf: user/cons-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+# Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
+$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
+	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
 
-$(USER_DIR)/blk-srv.elf: user/blk-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_LIB)
+BLK_DRV_OBJS := \
+	$(USER_DIR)/blk_probe.o \
+	$(USER_DIR)/blk_virtio.o
 
-$(USER_DIR)/fs-srv.elf: user/fs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/blk_probe.o: blk/drivers/probe.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_virtio.o: blk/drivers/virtio-blk/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc blk/drivers/blk_drv.h $(BLK_DRV_OBJS) user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(BLK_DRV_OBJS) $(USER_LIB)
+
+$(USER_DIR)/fs-srv.elf: srv/fs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c srv/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o $(USER_LIB)
 
-$(USER_DIR)/net-srv.elf: user/net-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+NET_DRV_OBJS := \
+	$(USER_DIR)/net_probe.o \
+	$(USER_DIR)/net_virtio.o \
+	$(USER_DIR)/net_e1000.o
+
+$(USER_DIR)/net_probe.o: net/drivers/probe.cc net/drivers/nic.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/net-srv/main.cc -o $(USER_DIR)/net-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/net-srv.o $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net_virtio.o: net/drivers/virtio-net/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net_e1000.o: net/drivers/e1000/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net-srv.elf: net/net-srv/main.cc net/drivers/nic.h $(NET_DRV_OBJS) user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c net/net-srv/main.cc -o $(USER_DIR)/net-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/net-srv.o $(NET_DRV_OBJS) $(USER_LIB)
 
 $(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -339,9 +370,9 @@ $(USER_DIR)/.interactive_mode: FORCE
 run-sh:
 	$(MAKE) --no-print-directory ARCH=$(ARCH) INTERACTIVE=1 run
 
-$(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/tmpfs-srv.elf: srv/tmpfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/tmpfs-srv/main.cc -o $(USER_DIR)/tmpfs-srv.o
+	$(CXX) $(USER_CXXFLAGS) -c srv/tmpfs-srv/main.cc -o $(USER_DIR)/tmpfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o $(USER_LIB)
 
 $(USER_DIR)/wc.elf: user/wc/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
@@ -429,14 +460,14 @@ $(USER_DIR)/ext2_nc.elf: user/ext2bin/nc.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/nc.cc -o $(USER_DIR)/ext2_nc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_nc.o $(LIBC_LIB)
 
-$(USER_DIR)/ext2-srv.elf: user/ext2-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2-srv.elf: srv/ext2-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
+	$(CXX) $(USER_CXXFLAGS) -c srv/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)
 
-$(USER_DIR)/devmgr.elf: user/devmgr/main.cc user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/devmgr/main.cc -o $(USER_DIR)/devmgr.o
+	$(CXX) $(USER_CXXFLAGS) -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
