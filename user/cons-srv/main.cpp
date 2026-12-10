@@ -36,6 +36,42 @@ void hw_write(const abi::ConsoleDevInfo& dev, const char* s, size_t len) {
     }
 }
 
+bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
+    if (dev.kind == abi::kConsole16550Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if ((*reinterpret_cast<volatile uint8_t*>(base + 5) & 0x01u) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0));
+            return true;
+        }
+    } else if (dev.kind == abi::kConsolePl011Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if ((*reinterpret_cast<volatile uint32_t*>(base + 0x18) & (1u << 4)) == 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint32_t*>(base + 0x00) & 0xFFu);
+            return true;
+        }
+    } else if (dev.kind == abi::kConsoleEsccMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if ((*reinterpret_cast<volatile uint8_t*>(base + 0x20) & 0x01u) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x30));
+            return true;
+        }
+    }
+#if defined(__i386__) || defined(__x86_64__)
+    else if (dev.kind == abi::kConsoleCom1Io) {
+        const uint16_t port = static_cast<uint16_t>(dev.io_port);
+        uint8_t lsr = 0;
+        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
+        if ((lsr & 0x01u) != 0) {
+            uint8_t ch = 0;
+            asm volatile("inb %1, %0" : "=a"(ch) : "Nd"(port));
+            *out = static_cast<char>(ch);
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
 // Per-shm_id zero-copy mapping cache inside cons-srv's private address space.
 constexpr size_t kMaxMappedShm = 16;
 uintptr_t g_shm_va[kMaxMappedShm];
@@ -48,7 +84,7 @@ uintptr_t shm_base_va() {
 #endif
 }
 
-const char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
     if (g_shm_va[shm_id] == 0) {
         const uintptr_t va = shm_base_va() + static_cast<uintptr_t>(shm_id) * 4096;
@@ -57,7 +93,7 @@ const char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
         }
         g_shm_va[shm_id] = va;
     }
-    return reinterpret_cast<const char*>(g_shm_va[shm_id]);
+    return reinterpret_cast<char*>(g_shm_va[shm_id]);
 }
 
 } // namespace
@@ -95,16 +131,35 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                              reinterpret_cast<uintptr_t>(&msg),
                                                              sizeof(msg), 0, 102));
         if (r > 0) {
-            if (msg.shm_id != 0) {
-                const char* base = map_client_shm(ring, msg.shm_id);
-                if (base) {
-                    hw_write(dev, base + msg.shm_offset, msg.len);
+            uint32_t reply_status = abi::kErrOk;
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+                size_t got = 0;
+                if (msg.shm_id != 0) {
+                    char* base = map_client_shm(ring, msg.shm_id);
+                    if (base) {
+                        char ch = 0;
+                        while (got < msg.len && hw_getc_nonblock(dev, &ch)) {
+                            base[msg.shm_offset + got] = ch;
+                            ++got;
+                        }
+                        if (got < msg.len) {
+                            base[msg.shm_offset + got] = '\0';
+                        }
+                    }
                 }
+                reply_status = static_cast<uint32_t>(got);
             } else {
-                hw_write(dev, msg.data, msg.len);
+                if (msg.shm_id != 0) {
+                    const char* base = map_client_shm(ring, msg.shm_id);
+                    if (base) {
+                        hw_write(dev, base + msg.shm_offset, msg.len);
+                    }
+                } else {
+                    hw_write(dev, msg.data, msg.len);
+                }
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                               0, 0, abi::kErrOk, 104));
+                                               0, 0, reply_status, 104));
         }
     }
 }

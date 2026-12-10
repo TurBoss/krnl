@@ -56,10 +56,6 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         rd.aux[0] = shm_id;
         rd.offset = 2560;
         usr::ring_call(ring, rd);
-        uint64_t t = 0;
-        while (*reinterpret_cast<const volatile char*>(buf) == '\0') {
-            usr::p9_read(ring, ticks_fd, &t, sizeof(t));
-        }
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
 
         pos = 0;

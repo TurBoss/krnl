@@ -70,27 +70,14 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     return reinterpret_cast<char*>(g_shm_va[shm_id]);
 }
 
-bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, int32_t ticks_fd,
-                     uint32_t shm_id, char* shm_buf, uint32_t sector) {
-    // Use byte 511 + sentinel byte 512 to detect completion.
-    volatile char* done_flag = reinterpret_cast<volatile char*>(shm_buf + 512);
-    *done_flag = 0;
-
+bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector) {
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd),
                                 0, 512, 0, 300);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 0;
     rd.aux[1] = sector; // Sector index passed via file_offset
-    if (usr::ring_call(ring, rd) < 0) {
-        return false;
-    }
-
-    uint64_t ticks = 0;
-    while (*done_flag == 0) {
-        usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
-    }
-    return true;
+    return usr::ring_call(ring, rd) >= 0;
 }
 
 } // namespace
@@ -99,7 +86,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    const int32_t ticks_fd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
     int32_t blk_fd = abi::kErrNoEnt;
     while (blk_fd < 0) {
         blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead);
@@ -117,7 +103,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     uint32_t sector = 0;
     for (uint32_t entries = 0; entries < 16; ++entries) {
-        if (!read_blk_sector(ring, blk_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, sector)) {
+        if (!read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sector)) {
             break;
         }
         const auto* hdr = reinterpret_cast<const UstarHeader*>(shm_buf);
@@ -128,7 +114,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const uint32_t data_sectors = (fsize + 511) / 512;
 
         if (name_matches(hdr->name, "etc/motd") && fsize > 0) {
-            if (read_blk_sector(ring, blk_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, sector + 1)) {
+            if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sector + 1)) {
                 motd_len = fsize < (sizeof(motd) - 1) ? fsize : (sizeof(motd) - 1);
                 for (size_t i = 0; i < motd_len; ++i) {
                     if (shm_buf[i] == '\n' || shm_buf[i] == '\r') {

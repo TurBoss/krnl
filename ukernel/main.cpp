@@ -139,6 +139,7 @@ enum class TaskState : uint8_t {
     kUnused   = 0,
     kRunnable = 1,
     kExited   = 2,
+    kBlocked  = 3,
 };
 
 constexpr size_t kMaxFds = 8;
@@ -172,6 +173,8 @@ struct Task {
     uint32_t id;
     uint32_t caps;
     uint32_t exit_code;
+    int32_t blocked_svc_idx;
+    uint32_t blocked_req_id;
     bool is_server;
     TaskState state;
 };
@@ -199,9 +202,39 @@ bool any_pending_service_msgs() {
     return false;
 }
 
-bool any_client_runnable() {
+void wake_service_waiters(uint32_t svc_idx) {
     for (size_t i = 0; i < g_task_count; ++i) {
-        if (!g_tasks[i].is_server && g_tasks[i].state == TaskState::kRunnable) {
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].blocked_svc_idx == static_cast<int32_t>(svc_idx)) {
+            g_tasks[i].state = TaskState::kRunnable;
+            g_tasks[i].blocked_svc_idx = -1;
+        }
+    }
+}
+
+void wake_req_waiters(uint32_t req_id) {
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].blocked_req_id == req_id) {
+            g_tasks[i].state = TaskState::kRunnable;
+            g_tasks[i].blocked_req_id = 0;
+        }
+    }
+}
+
+bool any_client_alive() {
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (!g_tasks[i].is_server &&
+            (g_tasks[i].state == TaskState::kRunnable || g_tasks[i].state == TaskState::kBlocked)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool any_server_runnable() {
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].is_server && g_tasks[i].state == TaskState::kRunnable) {
             return true;
         }
     }
@@ -209,7 +242,7 @@ bool any_client_runnable() {
 }
 
 void schedule_next() {
-    if (!any_client_runnable() && !any_pending_service_msgs()) {
+    if (!any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
         kwrite("[ukernel] all client tasks exited (switches=");
         kwrite_uint(g_context_switches);
         kwrite(", ipc_replies=");
@@ -366,6 +399,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
         msg.shm_offset = static_cast<uint32_t>(sqe.offset);
         ++g_zero_copy_writes;
         ++svc.tail;
+        wake_service_waiters(fd.service_idx);
         return static_cast<int32_t>(sqe.len);
     }
 
@@ -380,10 +414,11 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     ++svc.tail;
+    wake_service_waiters(fd.service_idx);
     return static_cast<int32_t>(len);
 }
 
-int32_t handle_read(Task* t, const abi::Sqe& sqe) {
+int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
     }
@@ -441,6 +476,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe) {
         msg.shm_offset = static_cast<uint32_t>(sqe.offset);
         msg.file_offset = static_cast<uint32_t>(sqe.aux[1]);
         ++svc.tail;
+        wake_service_waiters(fd.service_idx);
+        t->state = TaskState::kBlocked;
+        t->blocked_svc_idx = -1;
+        t->blocked_req_id = msg.req_id;
+        *should_resched = true;
         return static_cast<int32_t>(sqe.len);
     }
     return abi::kErrNotImpl;
@@ -467,6 +507,9 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     if (svc.head == svc.tail) {
+        t->state = TaskState::kBlocked;
+        t->blocked_svc_idx = static_cast<int32_t>(sqe.handle);
+        t->blocked_req_id = 0;
         return abi::kErrAgain;
     }
     const abi::IpcMsg& msg = svc.queue[svc.head % kServiceQueueCap];
@@ -474,15 +517,15 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     ++svc.head;
-    (void)t;
     return static_cast<int32_t>(sizeof(msg));
 }
 
-int32_t handle_ipc_reply(Task* t, const abi::Sqe& /*sqe*/) {
+int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapServer) == 0) {
         return abi::kErrPerm;
     }
     ++g_ipc_replies;
+    wake_req_waiters(sqe.handle);
     return abi::kErrOk;
 }
 
@@ -638,10 +681,15 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
             return abi::kErrOk;
-        case abi::OpCode::kOpen:
-            return handle_open(t, sqe);
+        case abi::OpCode::kOpen: {
+            int32_t res = handle_open(t, sqe);
+            if (res == abi::kErrNoEnt) {
+                *should_resched = true;
+            }
+            return res;
+        }
         case abi::OpCode::kRead:
-            return handle_read(t, sqe);
+            return handle_read(t, sqe, should_resched);
         case abi::OpCode::kWrite:
             return handle_write(t, sqe);
         case abi::OpCode::kClose:
@@ -876,6 +924,8 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.id = id;
     t.caps = caps;
     t.exit_code = 0;
+    t.blocked_svc_idx = -1;
+    t.blocked_req_id = 0;
     t.is_server = is_server;
     t.state = TaskState::kRunnable;
     for (size_t i = 0; i < kMaxFds; ++i) {

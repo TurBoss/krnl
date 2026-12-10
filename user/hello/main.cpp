@@ -88,9 +88,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     rd.aux[0] = static_cast<uint64_t>(shm_id);
     rd.offset = 512;
     usr::ring_call(ring, rd);
-    while (*reinterpret_cast<const volatile char*>(motd_buf) == '\0') {
-        usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
-    }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(motd_fd), 0, 0, 0, 16));
 
     uint32_t remote_val = 0;
