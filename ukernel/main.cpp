@@ -10,6 +10,47 @@ ukernel::Pmm g_pmm;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
 
+// Lock-free SPSC inter-core message ring for multi-kernel SMP messaging.
+struct InterCoreMsg {
+    uint32_t kind;
+    uint32_t from_cpu;
+    uint32_t payload;
+    uint32_t reserved;
+};
+
+struct alignas(64) InterCoreRing {
+    uint32_t head;
+    uint32_t tail;
+    InterCoreMsg slots[8];
+
+    bool push(const InterCoreMsg& msg) {
+        const uint32_t t = tail;
+        const uint32_t h = abi::atomic_load_acq(&head);
+        if (t - h >= 8) {
+            return false;
+        }
+        slots[t & 7] = msg;
+        abi::atomic_store_rel(&tail, t + 1);
+        return true;
+    }
+
+    bool pop(InterCoreMsg& out) {
+        const uint32_t h = head;
+        const uint32_t t = abi::atomic_load_acq(&tail);
+        if (h == t) {
+            return false;
+        }
+        out = slots[h & 7];
+        abi::atomic_store_rel(&head, h + 1);
+        return true;
+    }
+};
+
+InterCoreRing g_ic_to_core1;
+InterCoreRing g_ic_to_core0;
+uint32_t g_core1_online = 0;
+uint32_t g_core1_ipi_count = 0;
+
 void kwrite(const char* s) {
     size_t len = 0;
     while (s[len] != '\0') {
@@ -437,10 +478,33 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     g_hal->shutdown();
 }
 
+void on_ipi(hal::CpuId cpu_id) {
+    if (cpu_id == 1) {
+        __atomic_fetch_add(&g_core1_ipi_count, 1, __ATOMIC_RELAXED);
+        InterCoreMsg msg{};
+        while (g_ic_to_core1.pop(msg)) {
+            InterCoreMsg reply{
+                .kind = 2, // kPong
+                .from_cpu = cpu_id,
+                .payload = msg.payload + 1,
+                .reserved = 0,
+            };
+            g_ic_to_core0.push(reply);
+            g_hal->ipi_send(msg.from_cpu);
+        }
+    }
+}
+
+void secondary_kernel_main(hal::CpuId /*cpu_id*/) {
+    abi::atomic_store_rel(&g_core1_online, 1);
+    g_hal->cpu_idle();
+}
+
 const hal::KernelCallbacks g_callbacks{
     .on_timer_tick = on_timer_tick,
     .on_syscall = on_syscall,
     .on_user_fault = on_user_fault,
+    .on_ipi = on_ipi,
 };
 
 bool spawn_user_task(const hal::BootInfo& boot, uint32_t id, hal::VirtAddr entry,
@@ -502,7 +566,35 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     kwrite_uint(g_pmm.total_usable_bytes() >> 10);
     kwrite(" free_pages=");
     kwrite_uint(g_pmm.free_pages());
+    kwrite(" cpus=");
+    kwrite_uint(boot.cpu_count);
     kwrite("\n");
+
+    ops.register_callbacks(&g_callbacks);
+
+    // Multi-kernel SMP bring-up when HAL reports >1 CPU.
+    if (boot.cpu_count > 1 && ops.cpu_start(1, secondary_kernel_main)) {
+        while (abi::atomic_load_acq(&g_core1_online) == 0) {
+        }
+        g_ic_to_core1.push(InterCoreMsg{
+            .kind = 1, // kPing
+            .from_cpu = boot.boot_cpu_id,
+            .payload = 0x1234,
+            .reserved = 0,
+        });
+        ops.ipi_send(1);
+
+        InterCoreMsg reply{};
+        while (!g_ic_to_core0.pop(reply)) {
+        }
+        kwrite("[smp] core ");
+        kwrite_uint(boot.boot_cpu_id);
+        kwrite(" <-> core ");
+        kwrite_uint(reply.from_cpu);
+        kwrite(" inter-core IPI ping/pong OK (reply=");
+        kwrite_hex(reply.payload);
+        kwrite(")\n");
+    }
 
     // Task 0: user-space console server (owns kCapConsole | kCapServer).
     // Task 1 & 2: unprivileged user clients (caps = 0; must use IPC to /dev/cons).
@@ -512,7 +604,6 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
 
     g_current_idx = 0;
     ops.task_set_current(&g_tasks[0].ctx);
-    ops.register_callbacks(&g_callbacks);
     ops.timer_set_next(ops.timer_now() + g_tick_interval);
 
     kwrite("[ukernel] starting multi-server user space...\n");

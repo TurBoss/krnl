@@ -26,6 +26,15 @@ for arch in "${TARGETS[@]}"; do
             exit 1
         fi
     done
+
+    if [[ "${arch}" == "riscv64" ]]; then
+        if ! echo "${out}" | grep -Eq "\[smp\] core 0 <-> core 1 inter-core IPI ping/pong OK \(reply=0x1235\)"; then
+            echo "FAIL (${arch}): missing SMP inter-core ping/pong"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+    fi
     echo "PASS (${arch})"
 done
 

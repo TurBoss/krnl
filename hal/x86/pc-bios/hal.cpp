@@ -423,6 +423,16 @@ void task_set_current(hal::TaskContext* ctx) {
     hal_enter_user_mode_asm(g_current_task->eip, g_current_task->user_esp);
 }
 
+bool cpu_start(hal::CpuId /*target_cpu*/, void (* /*entry*/)(hal::CpuId)) {
+    return false;
+}
+
+void ipi_send(hal::CpuId /*target_cpu*/) {}
+
+[[noreturn]] void cpu_idle() {
+    halt();
+}
+
 void zero_user_bss() {
     for (char* p = _user_bss_start; p < _user_bss_end; ++p) {
         *p = 0;
@@ -494,6 +504,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .task_init_context = task_init_context,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .cpu_start = cpu_start,
+        .ipi_send = ipi_send,
+        .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
     };
@@ -513,7 +526,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .dynamic_user_size = kDynUserSize,
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
-        .reserved = 0,
+        .cpu_count = 1,
         .arch_name = "i386",
         .platform_name = "pc-bios",
     };

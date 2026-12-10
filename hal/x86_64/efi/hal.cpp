@@ -420,6 +420,16 @@ void task_set_current(hal::TaskContext* ctx) {
     hal_enter_user_mode_asm(g_current_task->rip, g_current_task->rsp, g_current_task->rdi);
 }
 
+bool cpu_start(hal::CpuId /*target_cpu*/, void (* /*entry*/)(hal::CpuId)) {
+    return false;
+}
+
+void ipi_send(hal::CpuId /*target_cpu*/) {}
+
+[[noreturn]] void cpu_idle() {
+    halt();
+}
+
 // Exit UEFI Boot Services so the HAL takes full ownership of hardware.
 alignas(16) uint8_t g_efi_mmap_buf[16384];
 
@@ -521,6 +531,9 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .task_init_context = task_init_context,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .cpu_start = cpu_start,
+        .ipi_send = ipi_send,
+        .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
     };
@@ -540,7 +553,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .dynamic_user_size = kDynUserSize,
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
-        .reserved = 0,
+        .cpu_count = 1,
         .arch_name = "x86_64",
         .platform_name = "efi",
     };

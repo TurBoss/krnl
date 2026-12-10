@@ -12,7 +12,7 @@ using Word = uintptr_t;
 using CpuId = uint32_t;
 using IrqId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 3;
+inline constexpr uint32_t kAbiVersion = 4;
 inline constexpr size_t kMaxMemRegions = 16;
 
 enum MemRegionKind : uint32_t {
@@ -55,7 +55,7 @@ struct BootInfo {
     size_t   dynamic_user_size;
     const MemRegion* mem_regions;
     uint32_t mem_region_count;
-    uint32_t reserved;
+    uint32_t cpu_count;
     const char* arch_name;
     const char* platform_name;
 };
@@ -65,6 +65,7 @@ struct KernelCallbacks {
     void (*on_timer_tick)();
     intptr_t (*on_syscall)(Word num, Word arg0, Word arg1, Word arg2);
     void (*on_user_fault)(Word cause, VirtAddr pc, VirtAddr fault_addr);
+    void (*on_ipi)(CpuId cpu_id);
 };
 
 // Direct-call operations table exported by the same-privilege HAL.
@@ -80,6 +81,9 @@ struct HalOps {
     void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
     void (*task_set_current)(TaskContext* ctx);
     void (*task_run_current)();
+    bool (*cpu_start)(CpuId target_cpu, void (*entry)(CpuId cpu_id));
+    void (*ipi_send)(CpuId target_cpu);
+    void (*cpu_idle)();
     void (*halt)();
     void (*shutdown)();
 };

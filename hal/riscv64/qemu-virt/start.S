@@ -28,3 +28,17 @@ _start:
 3:
     wfi
     j 3b
+
+.global hal_secondary_start
+/*
+ * Entry for secondary hart from OpenSBI HSM (hart_start):
+ *   a0 = hart ID
+ *   a1 = opaque (entry function pointer)
+ */
+hal_secondary_start:
+    csrw sie, zero
+    la sp, _secondary_stack_top
+    call hal_secondary_main
+4:
+    wfi
+    j 4b

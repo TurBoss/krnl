@@ -10,6 +10,7 @@ extern char _user_region_end[];
 
 void user_main(uintptr_t task_id);
 void hal_trap_entry();
+void hal_secondary_start();
 [[noreturn]] void hal_enter_user_mode_asm(uintptr_t entry,
                                           uintptr_t user_sp,
                                           uintptr_t trap_stack_top,
@@ -37,12 +38,25 @@ constexpr uint64_t kPteA = 1ULL << 6;
 constexpr uint64_t kPteD = 1ULL << 7;
 
 constexpr uint64_t kSatpModeSv39 = 8ULL << 60;
+constexpr uint64_t kSstatusSie = 1ULL << 1;
 constexpr uint64_t kSstatusSum = 1ULL << 18;
+constexpr uint64_t kSieSsie = 1ULL << 1;
 constexpr uint64_t kSieStie = 1ULL << 5;
 
 constexpr uint64_t kScauseInterrupt = 1ULL << 63;
+constexpr uint64_t kScauseSSoft = kScauseInterrupt | 1ULL;
 constexpr uint64_t kScauseSTimer = kScauseInterrupt | 5ULL;
 constexpr uint64_t kScauseUmodeEcall = 8ULL;
+
+uint32_t g_cpu_count = 1;
+hal::CpuId g_boot_hart_id = 0;
+uint64_t g_satp_val = 0;
+
+inline hal::CpuId current_cpu_id() {
+    uintptr_t tp_val;
+    asm volatile("mv %0, tp" : "=r"(tp_val));
+    return static_cast<hal::CpuId>(tp_val);
+}
 
 alignas(4096) uint64_t g_pt_l2[512];
 alignas(4096) uint64_t g_pt_l1[512];
@@ -97,6 +111,8 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
             const char* strings = reinterpret_cast<const char*>(dtb_addr + off_strings);
 
             bool in_memory_node = false;
+            bool in_cpus_node = false;
+            uint32_t dtb_cpus = 0;
             int depth = 0;
             for (;;) {
                 const uint32_t token = bswap32(*p++);
@@ -104,6 +120,10 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                     const char* name = reinterpret_cast<const char*>(p);
                     if (depth == 1 && cstr_starts_with(name, "memory")) {
                         in_memory_node = true;
+                    } else if (depth == 1 && cstr_eq(name, "cpus")) {
+                        in_cpus_node = true;
+                    } else if (depth == 2 && in_cpus_node && cstr_starts_with(name, "cpu@")) {
+                        ++dtb_cpus;
                     }
                     ++depth;
                     size_t len = 0;
@@ -115,6 +135,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                     --depth;
                     if (depth <= 1) {
                         in_memory_node = false;
+                        in_cpus_node = false;
                     }
                 } else if (token == 3) { // FDT_PROP
                     const uint32_t len = bswap32(*p++);
@@ -140,6 +161,9 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                 } else { // FDT_END (9) or unknown
                     break;
                 }
+            }
+            if (dtb_cpus > 0) {
+                g_cpu_count = dtb_cpus;
             }
         }
     }
@@ -322,9 +346,43 @@ void task_set_current(hal::TaskContext* ctx) {
     g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
 }
 
+// SBI HSM extension: EID = 0x48534D ("HSM"), FID = 0 (hart_start).
+bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId cpu_id)) {
+    register uintptr_t a0 asm("a0") = static_cast<uintptr_t>(target_cpu);
+    register uintptr_t a1 asm("a1") = reinterpret_cast<uintptr_t>(&hal_secondary_start);
+    register uintptr_t a2 asm("a2") = reinterpret_cast<uintptr_t>(entry);
+    register uintptr_t a6 asm("a6") = 0;
+    register uintptr_t a7 asm("a7") = 0x48534D;
+    asm volatile("ecall"
+                 : "+r"(a0), "+r"(a1)
+                 : "r"(a2), "r"(a6), "r"(a7)
+                 : "memory");
+    return a0 == 0;
+}
+
+// SBI sPI extension: EID = 0x735049 ("sPI"), FID = 0 (send_ipi).
+void ipi_send(hal::CpuId target_cpu) {
+    register uintptr_t a0 asm("a0") = (1ULL << target_cpu);
+    register uintptr_t a1 asm("a1") = 0; // hart_mask_base = 0
+    register uintptr_t a6 asm("a6") = 0;
+    register uintptr_t a7 asm("a7") = 0x735049;
+    asm volatile("ecall"
+                 : "+r"(a0), "+r"(a1)
+                 : "r"(a6), "r"(a7)
+                 : "memory");
+}
+
+[[noreturn]] void cpu_idle() {
+    asm volatile("csrs sie, %0" : : "r"(kSieSsie));
+    asm volatile("csrs sstatus, %0" : : "r"(kSstatusSie));
+    for (;;) {
+        asm volatile("wfi");
+    }
+}
+
 [[noreturn]] void task_run_current() {
-    // Enable Supervisor Timer Interrupts before entering U-mode.
-    asm volatile("csrs sie, %0" : : "r"(kSieStie));
+    // Enable Supervisor Timer + Software Interrupts before entering U-mode.
+    asm volatile("csrs sie, %0" : : "r"(kSieStie | kSieSsie));
     hal_enter_user_mode_asm(g_current_task->sepc, g_current_task->sp,
                             reinterpret_cast<uintptr_t>(_trap_stack_top),
                             g_current_task->a0);
@@ -369,6 +427,7 @@ void init_sv39_mmu() {
     g_pt_l1[3] = make_pte(reinterpret_cast<uintptr_t>(g_pt_l0_dyn), kPteV);
 
     const uint64_t satp = kSatpModeSv39 | (reinterpret_cast<uintptr_t>(g_pt_l2) >> 12);
+    g_satp_val = satp;
     asm volatile("sfence.vma" ::: "memory");
     asm volatile("csrw satp, %0" : : "r"(satp) : "memory");
     asm volatile("sfence.vma" ::: "memory");
@@ -383,16 +442,25 @@ void zero_user_bss() {
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
-    if (g_current_task) {
+    if (frame->scause == kScauseSSoft) {
+        asm volatile("csrc sip, %0" : : "r"(kSieSsie));
+        if (g_callbacks && g_callbacks->on_ipi) {
+            g_callbacks->on_ipi(current_cpu_id());
+        }
+        return;
+    }
+
+    const bool is_boot_cpu = (current_cpu_id() == g_boot_hart_id);
+    if (is_boot_cpu && g_current_task) {
         *g_current_task = *frame;
     }
-    TrapFrame* caller = g_current_task;
+    TrapFrame* caller = is_boot_cpu ? g_current_task : nullptr;
 
     if (frame->scause == kScauseSTimer) {
         if (g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
         }
-        if (g_current_task) {
+        if (is_boot_cpu && g_current_task) {
             *frame = *g_current_task;
         }
         return;
@@ -414,7 +482,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         } else if (caller) {
             caller->a0 = static_cast<uintptr_t>(-1);
         }
-        if (g_current_task) {
+        if (is_boot_cpu && g_current_task) {
             *frame = *g_current_task;
         }
         return;
@@ -426,7 +494,23 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     halt();
 }
 
+extern "C" [[noreturn]] void hal_secondary_main(uintptr_t hart_id, uintptr_t entry_ptr) {
+    asm volatile("mv tp, %0" : : "r"(hart_id));
+    asm volatile("sfence.vma" ::: "memory");
+    asm volatile("csrw satp, %0" : : "r"(g_satp_val) : "memory");
+    asm volatile("sfence.vma" ::: "memory");
+    asm volatile("csrw sscratch, zero");
+    asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)));
+
+    auto entry = reinterpret_cast<void (*)(hal::CpuId)>(entry_ptr);
+    entry(static_cast<hal::CpuId>(hart_id));
+    cpu_idle();
+}
+
 extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
+    g_boot_hart_id = static_cast<hal::CpuId>(hart_id);
+    asm volatile("mv tp, %0" : : "r"(hart_id));
+
     // Parse DTB and zero user BSS while still in bare physical mode, then enable Sv39 isolation.
     discover_dtb_memory(dtb_addr);
     zero_user_bss();
@@ -448,6 +532,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .task_init_context = task_init_context,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
+        .cpu_start = cpu_start,
+        .ipi_send = ipi_send,
+        .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
     };
@@ -467,7 +554,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .dynamic_user_size = kDynUserSize,
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
-        .reserved = 0,
+        .cpu_count = g_cpu_count,
         .arch_name = "riscv64",
         .platform_name = "qemu-virt",
     };

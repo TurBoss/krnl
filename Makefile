@@ -11,7 +11,7 @@ ifeq ($(ARCH),riscv64)
   TRIPLE    := riscv64-unknown-none-elf
   ARCHFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
   QEMU      := qemu-system-riscv64
-  QEMUFLAGS := -machine virt -nographic -bios default -m 128M
+  QEMUFLAGS := -machine virt -smp 2 -nographic -bios default -m 128M
 else ifeq ($(ARCH),x86)
   PLATFORM  ?= pc-bios
   TRIPLE    := i686-unknown-none-elf

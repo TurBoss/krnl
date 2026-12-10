@@ -41,6 +41,11 @@ SECTIONS
     . += 16384; /* 16 KiB kernel trap stack for U-mode traps */
     _trap_stack_top = .;
 
+    . = ALIGN(16);
+    _secondary_stack_bottom = .;
+    . += 16384; /* 16 KiB secondary hart kernel stack */
+    _secondary_stack_top = .;
+
     _kernel_end = .;
     ASSERT(_kernel_end <= 0x80400000, "Kernel image exceeds 2 MiB region")
 
