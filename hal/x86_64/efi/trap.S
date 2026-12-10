@@ -19,10 +19,15 @@
 .global hal_irq13_entry
 .global hal_irq14_entry
 .global hal_irq15_entry
+.global hal_ipi_entry
+.global hal_lapic_timer_entry
+.global hal_spurious_entry
 .global hal_syscall_entry
 .global hal_exc_gp_entry
 .global hal_exc_pf_entry
 .global hal_exc_default_entry
+.global hal_ap_trampoline_start
+.global hal_ap_trampoline_end
 
 /*
  * MS x64 ABI (used by UEFI): args in rcx, rdx, r8, r9.
@@ -89,6 +94,19 @@ IRQ_STUB 13, 0x2D
 IRQ_STUB 14, 0x2E
 IRQ_STUB 15, 0x2F
 
+hal_ipi_entry:
+    pushq $0
+    pushq $0xF0
+    jmp hal_trap_common
+
+hal_lapic_timer_entry:
+    pushq $0
+    pushq $0xF1
+    jmp hal_trap_common
+
+hal_spurious_entry:
+    iretq
+
 hal_syscall_entry:
     pushq $0              /* dummy error code */
     pushq $0x80           /* vector 0x80 = syscall */
@@ -153,3 +171,72 @@ hal_trap_common:
     popq %r15
     add $16, %rsp         /* pop vector + error_code */
     iretq
+
+/*
+ * 16-bit real mode -> 32-bit protected mode -> 64-bit long mode AP trampoline.
+ * Copied to physical address 0x8000 (SIPI vector 0x08). Mailbox at 0x8F00.
+ */
+.code16
+hal_ap_trampoline_start:
+    cli
+    cld
+    xor %ax, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    lgdtl 0x8F48
+    mov %cr0, %eax
+    or $0x1, %eax
+    mov %eax, %cr0
+    ljmpl $0x08, $(0x8000 + (.Lap_pm32 - hal_ap_trampoline_start))
+
+.code32
+.Lap_pm32:
+    mov $0x18, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    mov %ax, %fs
+    mov %ax, %gs
+
+    mov %cr4, %eax
+    or $0x20, %eax        /* CR4.PAE */
+    mov %eax, %cr4
+
+    mov 0x8F00, %eax      /* CR3 (kernel PML4 < 4 GiB) */
+    mov %eax, %cr3
+
+    mov $0xC0000080, %ecx /* IA32_EFER */
+    rdmsr
+    or 0x8F20, %eax       /* LME | optional NXE */
+    or $0x100, %eax       /* EFER.LME */
+    wrmsr
+
+    mov %cr0, %eax
+    or $0x80000000, %eax  /* CR0.PG */
+    mov %eax, %cr0
+
+    ljmpl $0x10, $(0x8000 + (.Lap_lm64 - hal_ap_trampoline_start))
+
+.code64
+.Lap_lm64:
+    mov $0x18, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    mov %ax, %fs
+    mov %ax, %gs
+
+    movabs $0x8F08, %rax
+    mov (%rax), %rsp
+    sub $32, %rsp         /* MS x64 shadow space */
+    movabs $0x8F18, %rax
+    mov (%rax), %rcx      /* 1st arg: secondary_kernel_main */
+    movabs $0x8F10, %rax
+    mov (%rax), %rax      /* hal_secondary_main */
+    call *%rax
+.Lap_halt:
+    cli
+    hlt
+    jmp .Lap_halt
+hal_ap_trampoline_end:

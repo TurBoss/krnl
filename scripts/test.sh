@@ -147,7 +147,7 @@ for arch in "${TARGETS[@]}"; do
         fi
     done
 
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86_64" ]]; then
         if ! echo "${out}" | grep -Eq "\[smp\] core 1 executed U-mode task \(aspace=1, syscalls=4\) OK"; then
             echo "FAIL (${arch}): missing Core 1 U-mode execution"
             echo "--- Full output ---"

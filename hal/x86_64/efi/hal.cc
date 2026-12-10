@@ -22,10 +22,15 @@ void hal_irq12_entry();
 void hal_irq13_entry();
 void hal_irq14_entry();
 void hal_irq15_entry();
+void hal_ipi_entry();
+void hal_lapic_timer_entry();
+void hal_spurious_entry();
 void hal_syscall_entry();
 void hal_exc_gp_entry();
 void hal_exc_pf_entry();
 void hal_exc_default_entry();
+extern uint8_t hal_ap_trampoline_start[];
+extern uint8_t hal_ap_trampoline_end[];
 }
 
 namespace {
@@ -114,20 +119,36 @@ void console_putc(char c) {
     serial_putc_raw(c);
 }
 
+uint8_t g_console_lock = 0;
+
 void console_write(const char* str, size_t len) {
+    while (__atomic_test_and_set(&g_console_lock, __ATOMIC_ACQUIRE)) {
+        asm volatile("pause");
+    }
     for (size_t i = 0; i < len; ++i) console_putc(str[i]);
+    __atomic_clear(&g_console_lock, __ATOMIC_RELEASE);
 }
 
 struct [[gnu::packed]] DescriptorPtr64 { uint16_t limit; uint64_t base; };
+struct [[gnu::packed]] DescriptorPtr32 { uint16_t limit; uint32_t base; };
 struct [[gnu::packed]] Tss64 {
     uint32_t reserved0; uint64_t rsp0, rsp1, rsp2, reserved1, ist[7], reserved2;
     uint16_t reserved3, iomap_base;
 };
 
-uint64_t g_gdt[7];
-Tss64 g_tss{};
+uint64_t g_gdt[9];
+Tss64 g_tss[2]{};
 DescriptorPtr64 g_gdt_ptr{};
-alignas(16) uint8_t g_trap_stack[16384];
+alignas(16) uint8_t g_trap_stack[2][16384];
+alignas(16) uint8_t g_ap_boot_stack[16384];
+
+void write_tss_desc(size_t idx, const Tss64& tss) {
+    const uint64_t base = reinterpret_cast<uint64_t>(&tss);
+    const uint64_t limit = sizeof(Tss64) - 1;
+    g_gdt[idx] = (limit & 0xFFFFULL) | ((base & 0xFFFFFFULL) << 16) |
+                 (0x89ULL << 40) | (((limit >> 16) & 0xFULL) << 48) | (((base >> 24) & 0xFFULL) << 56);
+    g_gdt[idx + 1] = (base >> 32) & 0xFFFFFFFFULL;
+}
 
 void init_gdt_and_tss() {
     g_gdt[0] = 0x0000000000000000ULL;
@@ -136,14 +157,12 @@ void init_gdt_and_tss() {
     g_gdt[3] = 0x00CFF2000000FFFFULL;
     g_gdt[4] = 0x00AFFA000000FFFFULL;
 
-    g_tss.rsp0 = reinterpret_cast<uint64_t>(&g_trap_stack[sizeof(g_trap_stack)]);
-    g_tss.iomap_base = sizeof(Tss64);
-
-    const uint64_t base = reinterpret_cast<uint64_t>(&g_tss);
-    const uint64_t limit = sizeof(Tss64) - 1;
-    g_gdt[5] = (limit & 0xFFFFULL) | ((base & 0xFFFFFFULL) << 16) |
-               (0x89ULL << 40) | (((limit >> 16) & 0xFULL) << 48) | (((base >> 24) & 0xFFULL) << 56);
-    g_gdt[6] = (base >> 32) & 0xFFFFFFFFULL;
+    for (uint32_t c = 0; c < 2; ++c) {
+        g_tss[c].rsp0 = reinterpret_cast<uint64_t>(&g_trap_stack[c][sizeof(g_trap_stack[c])]);
+        g_tss[c].iomap_base = sizeof(Tss64);
+    }
+    write_tss_desc(5, g_tss[0]); // selector 0x28
+    write_tss_desc(7, g_tss[1]); // selector 0x38
 
     g_gdt_ptr.limit = sizeof(g_gdt) - 1;
     g_gdt_ptr.base = reinterpret_cast<uint64_t>(&g_gdt[0]);
@@ -159,11 +178,12 @@ alignas(4096) uint64_t g_aspace_pml4[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pdpt[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pd[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pt[kMaxAspaces][512];
-bool g_aspace_used[kMaxAspaces];
+uint8_t g_aspace_used[kMaxAspaces];
 
 void init_paging() {
     constexpr uint64_t kPresent = 1ULL << 0;
     constexpr uint64_t kRw      = 1ULL << 1;
+    constexpr uint64_t kPcd     = 1ULL << 4;
     constexpr uint64_t kPs2M    = 1ULL << 7;
 
     g_kern_pml4[0] = reinterpret_cast<uint64_t>(&g_kern_pdpt[0]) | kPresent | kRw;
@@ -173,16 +193,17 @@ void init_paging() {
             g_kern_pd[g][i] = ((g << 30) | (i << 21)) | kPresent | kRw | kPs2M;
         }
     }
+    // Mark Local APIC MMIO 2 MiB window (0xFEE00000) uncacheable (PCD).
+    g_kern_pd[3][(0xFEE00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
 }
 
 hal::AspaceId aspace_create() {
     size_t slot = kMaxAspaces;
     for (size_t i = 0; i < kMaxAspaces; ++i) {
-        if (!g_aspace_used[i]) { slot = i; break; }
+        if (!__atomic_test_and_set(&g_aspace_used[i], __ATOMIC_ACQUIRE)) { slot = i; break; }
     }
     if (slot == kMaxAspaces) return hal::kInvalidAspace;
-    g_aspace_used[slot] = true;
     constexpr uint64_t kPresent = 1ULL << 0;
     constexpr uint64_t kRw      = 1ULL << 1;
     constexpr uint64_t kUser    = 1ULL << 2;
@@ -204,7 +225,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_pt[slot][i] = 0;
-    g_aspace_used[slot] = false;
+    __atomic_clear(&g_aspace_used[slot], __ATOMIC_RELEASE);
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
@@ -288,6 +309,9 @@ void init_idt_and_pic() {
     };
     for (uint8_t i = 0; i < 16; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
     set_idt_gate(0x80, hal_syscall_entry, 0xEE);
+    set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
+    set_idt_gate(0xF1, hal_lapic_timer_entry, 0x8E);
+    set_idt_gate(0xFF, hal_spurious_entry, 0x8E);
 
     g_idt_ptr.limit = sizeof(g_idt) - 1;
     g_idt_ptr.base = reinterpret_cast<uint64_t>(&g_idt[0]);
@@ -305,6 +329,57 @@ void init_idt_and_pic() {
     outb(kPic2Data, 0xFF);
 }
 
+uint64_t g_lapic_base = 0;
+
+inline uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo = 0, hi = 0;
+    asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+inline void wrmsr(uint32_t msr, uint64_t val) {
+    asm volatile("wrmsr" : : "c"(msr), "a"(static_cast<uint32_t>(val)), "d"(static_cast<uint32_t>(val >> 32)));
+}
+
+inline uint32_t lapic_r32(uint32_t off) {
+    return *reinterpret_cast<const volatile uint32_t*>(static_cast<uintptr_t>(g_lapic_base + off));
+}
+
+inline void lapic_w32(uint32_t off, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(g_lapic_base + off)) = val;
+    (void)lapic_r32(0x020); // read-back to flush write buffer
+}
+
+inline void lapic_eoi() {
+    if (g_lapic_base != 0) {
+        *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(g_lapic_base + 0x0B0)) = 0;
+    }
+}
+
+void init_lapic() {
+    uint64_t apic_msr = rdmsr(0x1Bu); // IA32_APIC_BASE
+    apic_msr |= (1ULL << 11);         // APIC Global Enable
+    wrmsr(0x1Bu, apic_msr);
+    g_lapic_base = apic_msr & ~0xFFFULL;
+    lapic_w32(0x080, 0);              // TPR = 0 (accept all priorities)
+    lapic_w32(0x0F0, 0x1FFu);         // SVR: APIC Software Enable | spurious vector 0xFF
+}
+
+hal::CpuId current_cpu_id() {
+    if (g_lapic_base == 0) return 0;
+    return static_cast<hal::CpuId>(lapic_r32(0x020) >> 24);
+}
+
+uint32_t detect_cpu_count() {
+    uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    if ((edx & (1u << 28)) != 0) {
+        const uint32_t logical = (ebx >> 16) & 0xFFu;
+        if (logical >= 2) return 2;
+    }
+    return 1;
+}
+
 uint64_t g_pit_ticks = 0;
 uint32_t g_pit_armed_delta = 0;
 const hal::KernelCallbacks* g_callbacks = nullptr;
@@ -312,6 +387,13 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 uint64_t timer_now() { return g_pit_ticks; }
 
 void timer_set_next(uint64_t deadline_ticks) {
+    if (current_cpu_id() != 0) {
+        // Core 1 uses its own Local APIC one-shot timer (vector 0xF1) so it never touches Core 0's PIT.
+        lapic_w32(0x3E0, 0x03u);      // Divide by 16
+        lapic_w32(0x320, 0x000000F1u); // LVT Timer: one-shot, unmasked, vector 0xF1
+        lapic_w32(0x380, 100000u);     // Initial count (~10ms on QEMU LAPIC)
+        return;
+    }
     uint64_t delta = (deadline_ticks > g_pit_ticks) ? (deadline_ticks - g_pit_ticks) : 1;
     if (delta > 65535) delta = 65535;
     g_pit_armed_delta = static_cast<uint32_t>(delta);
@@ -377,8 +459,8 @@ struct TrapFrame64 {
 };
 
 static_assert(sizeof(TrapFrame64) <= sizeof(hal::TaskContext), "TaskContext too small");
-TrapFrame64* g_current_task = nullptr;
-hal::AspaceId g_current_aspace = hal::kInvalidAspace;
+TrapFrame64* g_current_task[2] = {nullptr, nullptr};
+hal::AspaceId g_current_aspace[2] = {hal::kInvalidAspace, hal::kInvalidAspace};
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
@@ -402,21 +484,81 @@ void task_grant_io(hal::TaskContext* ctx) {
 }
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    g_current_task = reinterpret_cast<TrapFrame64*>(ctx->storage);
-    g_current_aspace = aspace;
+    const uint32_t cpu = current_cpu_id() & 1u;
+    g_current_task[cpu] = reinterpret_cast<TrapFrame64*>(ctx->storage);
+    g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
-    aspace_switch(g_current_aspace);
-    hal_enter_user_mode_asm(g_current_task->rip, g_current_task->rsp, g_current_task->rdi);
+    const uint32_t cpu = current_cpu_id() & 1u;
+    aspace_switch(g_current_aspace[cpu]);
+    hal_enter_user_mode_asm(g_current_task[cpu]->rip, g_current_task[cpu]->rsp, g_current_task[cpu]->rdi);
 }
 
-hal::CpuId current_cpu_id() { return 0; }
-bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
-void ipi_send(hal::CpuId) {}
+extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId));
+
+void delay_pit_us(uint32_t us) {
+    // Use I/O port 0x80 (~1us per write on PC/QEMU) for short INIT/SIPI delays.
+    for (uint32_t i = 0; i < us; ++i) io_wait();
+}
+
+bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
+    if (target_cpu == 0 || target_cpu > 1 || g_lapic_base == 0 || !entry) return false;
+    const uint64_t cr3 = reinterpret_cast<uint64_t>(&g_kern_pml4[0]);
+    if (cr3 >= 0x100000000ULL) return false;
+
+    // Copy 16->32->64-bit AP trampoline to physical 0x8000 (SIPI vector 0x08).
+    constexpr uintptr_t kTrampAddr = 0x8000;
+    const size_t tlen = static_cast<size_t>(hal_ap_trampoline_end - hal_ap_trampoline_start);
+    auto* dst = reinterpret_cast<uint8_t*>(kTrampAddr);
+    for (size_t i = 0; i < tlen; ++i) dst[i] = hal_ap_trampoline_start[i];
+
+    // Populate mailbox at 0x8F00..0x8F4E.
+    *reinterpret_cast<volatile uint64_t*>(0x8F00) = cr3;
+    *reinterpret_cast<volatile uint64_t*>(0x8F08) = reinterpret_cast<uint64_t>(&g_ap_boot_stack[sizeof(g_ap_boot_stack)]);
+    *reinterpret_cast<volatile uint64_t*>(0x8F10) = reinterpret_cast<uint64_t>(&hal_secondary_main);
+    *reinterpret_cast<volatile uint64_t*>(0x8F18) = reinterpret_cast<uint64_t>(entry);
+    *reinterpret_cast<volatile uint32_t*>(0x8F20) = static_cast<uint32_t>(rdmsr(0xC0000080u) & 0xFFFFFFFFu);
+
+    auto* tmp_gdt = reinterpret_cast<volatile uint64_t*>(0x8F28);
+    tmp_gdt[0] = 0x0000000000000000ULL; // null
+    tmp_gdt[1] = 0x00CF9A000000FFFFULL; // 0x08: 32-bit flat code
+    tmp_gdt[2] = 0x00AF9A000000FFFFULL; // 0x10: 64-bit flat code
+    tmp_gdt[3] = 0x00CF92000000FFFFULL; // 0x18: flat data
+    auto* tmp_gdtr = reinterpret_cast<volatile DescriptorPtr32*>(0x8F48);
+    tmp_gdtr->limit = 4 * 8 - 1;
+    tmp_gdtr->base = 0x8F28u;
+    asm volatile("mfence" ::: "memory");
+
+    // INIT IPI -> 10ms delay -> SIPI (vector 0x08) -> 200us delay -> SIPI.
+    while ((lapic_r32(0x300) & (1u << 12)) != 0) asm volatile("pause");
+    lapic_w32(0x310, static_cast<uint32_t>(target_cpu) << 24);
+    lapic_w32(0x300, 0x00004500u); // INIT, Level Assert
+    delay_pit_us(10000);
+
+    for (int s = 0; s < 2; ++s) {
+        while ((lapic_r32(0x300) & (1u << 12)) != 0) asm volatile("pause");
+        lapic_w32(0x310, static_cast<uint32_t>(target_cpu) << 24);
+        lapic_w32(0x300, 0x00004608u); // SIPI, vector 0x08 (0x8000)
+        delay_pit_us(200);
+    }
+    return true;
+}
+
+void ipi_send(hal::CpuId target_cpu) {
+    if (g_lapic_base == 0) return;
+    asm volatile("mfence" ::: "memory");
+    while ((lapic_r32(0x300) & (1u << 12)) != 0) asm volatile("pause");
+    lapic_w32(0x310, static_cast<uint32_t>(target_cpu) << 24);
+    lapic_w32(0x300, 0x000040F0u); // Fixed delivery, vector 0xF0
+}
+
 [[noreturn]] void halt() { for (;;) asm volatile("cli; hlt"); }
-[[noreturn]] void cpu_idle() { halt(); }
+[[noreturn]] void cpu_idle() {
+    asm volatile("sti");
+    for (;;) asm volatile("hlt");
+}
 
 [[noreturn]] void shutdown() {
     outw(0x604, 0x2000);
@@ -526,15 +668,40 @@ uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
 
 } // namespace
 
+extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId)) {
+    hal_gdt_flush(reinterpret_cast<uint64_t>(&g_gdt_ptr));
+    asm volatile("ltr %%ax" : : "a"(static_cast<uint16_t>(0x38))); // Core 1 TSS
+    asm volatile("lidt %0" : : "m"(g_idt_ptr));
+    init_lapic();
+    entry(current_cpu_id());
+    cpu_idle();
+}
+
 extern "C" void hal_trap_handler(TrapFrame64* frame) {
-    if (g_current_task) *g_current_task = *frame;
-    TrapFrame64* caller = g_current_task;
+    const uint32_t cpu = current_cpu_id() & 1u;
+    const bool from_user = (frame->cs & 3u) == 3u;
+    if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
+    TrapFrame64* caller = from_user ? g_current_task[cpu] : nullptr;
+
+    if (frame->vector == 0xF0) {
+        lapic_eoi();
+        if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(current_cpu_id());
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
+        return;
+    }
+
+    if (frame->vector == 0xF1) {
+        lapic_eoi();
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
+        return;
+    }
 
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
         outb(kPic1Cmd, 0x20);
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
-        if (g_current_task) *frame = *g_current_task;
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -548,7 +715,7 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         }
         outb(kPic1Cmd, 0x20);
         if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
-        if (g_current_task) *frame = *g_current_task;
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -560,7 +727,7 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         } else if (caller) {
             caller->rax = static_cast<uint64_t>(-1);
         }
-        if (g_current_task) *frame = *g_current_task;
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -568,8 +735,8 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
     asm volatile("mov %%cr2, %0" : "=r"(cr2));
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->vector, frame->rip, cr2);
-        if (g_current_task) {
-            *frame = *g_current_task;
+        if (from_user && g_current_task[cpu]) {
+            *frame = *g_current_task[cpu];
             return;
         }
     }
@@ -584,6 +751,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     init_gdt_and_tss();
     init_paging();
     init_idt_and_pic();
+    init_lapic();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -639,7 +807,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
         .module_count = mod_count,
-        .cpu_count = 1,
+        .cpu_count = detect_cpu_count(),
         .console_kind = 3, // kConsoleCom1Io
         .console_io_port = kCom1,
         .console_irq = 4,
