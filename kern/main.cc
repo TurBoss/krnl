@@ -261,6 +261,7 @@ struct PciDevice {
     uint32_t bar0;
     uint32_t bar0_addr;
     uint32_t bar0_size;
+    uint32_t owner_pid;
     char     driver[16];
 };
 
@@ -1406,6 +1407,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
             if (d.bus == bus && d.slot == slot && d.func == func) {
                 if (is_unbind) {
                     d.driver[0] = '\0';
+                    d.owner_pid = 0;
                     return static_cast<int32_t>(n);
                 }
                 const char* drv = p + 7;
@@ -1417,6 +1419,17 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
                     ++dn;
                 }
                 d.driver[dn] = '\0';
+                // Optional trailing owner PID: "bind BB:SS.F <drv> <pid>"
+                const char* pidp = drv + dn;
+                while (*pidp == ' ') ++pidp;
+                uint32_t opid = 0;
+                if (*pidp >= '0' && *pidp <= '9') {
+                    while (*pidp >= '0' && *pidp <= '9') {
+                        opid = opid * 10u + static_cast<uint32_t>(*pidp - '0');
+                        ++pidp;
+                    }
+                }
+                d.owner_pid = opid;
                 if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
                     const uint32_t en = cur | abi::kPciCmdBusMaster |
@@ -2592,6 +2605,62 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == 3) {
+        // Scoped per-device PCI handle: sqe.aux[0] = encoded BDF (bus<<8 | slot<<3 | func).
+        if (sqe.len < sizeof(abi::PciDevInfo)) {
+            return abi::kErrInval;
+        }
+        const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
+        const uint8_t bus  = static_cast<uint8_t>((bdf >> 8) & 0xFFu);
+        const uint8_t slot = static_cast<uint8_t>((bdf >> 3) & 0x1Fu);
+        const uint8_t func = static_cast<uint8_t>(bdf & 0x7u);
+        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+            const PciDevice& d = g_pci_devs[i];
+            if (d.bus == bus && d.slot == slot && d.func == func) {
+                const bool allowed =
+                    ((t->caps & abi::kCapSuper) != 0) ||
+                    (d.owner_pid != 0 && d.owner_pid == t->id) ||
+                    (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
+                    (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0);
+                if (!allowed) {
+                    return abi::kErrPerm;
+                }
+                abi::PciDevInfo info{};
+                info.vendor     = d.vendor;
+                info.device     = d.device;
+                info.bus        = d.bus;
+                info.slot       = d.slot;
+                info.func       = d.func;
+                info.irq        = d.irq;
+                info.cls        = d.cls;
+                info.sub        = d.sub;
+                info.bar0_is_io = d.bar0_is_io;
+                info.present    = 1;
+                info.bar0_addr  = d.bar0_addr;
+                info.bar0_size  = d.bar0_size;
+                info.owner_pid  = d.owner_pid;
+                if (d.bar0_addr != 0) {
+                    if (d.bar0_is_io) {
+                        g_hal->task_grant_io(&t->ctx);
+                    } else {
+                        const hal::PhysAddr page_pa = static_cast<hal::PhysAddr>(d.bar0_addr) & ~0xFFFULL;
+                        const uint64_t sub_off = static_cast<uint64_t>(d.bar0_addr) & 0xFFFULL;
+                        const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 4096u;
+                        if (!g_hal->aspace_map_page(t->aspace, mmio_va, page_pa,
+                                                    hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+                            return abi::kErrNoMem;
+                        }
+                        info.mmio_va = static_cast<uint64_t>(mmio_va) + sub_off;
+                    }
+                }
+                if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+                    return abi::kErrPerm;
+                }
+                return abi::kErrOk;
+            }
+        }
+        return abi::kErrNoEnt;
+    }
     if (sqe.op_flags == 1 || sqe.op_flags == 2) {
         const bool is_net = (sqe.op_flags == 2);
         const uint32_t req_cap = is_net ? kCapNet : kCapBlk;
@@ -3162,6 +3231,14 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
         svc.remote_cpu = 0;
         svc.path[0] = '\0';
         svc.path_len = 0;
+    }
+    if (!remote_only && owner_idx < g_task_count) {
+        const uint32_t dead_pid = g_tasks[owner_idx].id;
+        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+            if (g_pci_devs[i].owner_pid == dead_pid) {
+                g_pci_devs[i].owner_pid = 0;
+            }
+        }
     }
 }
 

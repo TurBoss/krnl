@@ -5,6 +5,30 @@
 
 namespace abi {
 
+// Returned by OpCode::kDevMap with op_flags == 3 (scoped per-device PCI handle).
+struct PciDevInfo {
+    uint16_t vendor;
+    uint16_t device;
+    uint8_t  bus;
+    uint8_t  slot;
+    uint8_t  func;
+    uint8_t  irq;
+    uint8_t  cls;
+    uint8_t  sub;
+    uint8_t  bar0_is_io;
+    uint8_t  present;
+    uint32_t bar0_addr;
+    uint32_t bar0_size;
+    uint32_t owner_pid;
+    uint64_t mmio_va;
+};
+
+constexpr uint32_t pci_encode_bdf(uint8_t bus, uint8_t slot, uint8_t func) {
+    return (static_cast<uint32_t>(bus) << 8) |
+           (static_cast<uint32_t>(slot & 0x1Fu) << 3) |
+           static_cast<uint32_t>(func & 0x7u);
+}
+
 // Standard PCI Type 0/1 Configuration Space Offsets
 constexpr uint8_t kPciRegVendorId   = 0x00; // 16-bit Vendor ID (lo), 16-bit Device ID (hi)
 constexpr uint8_t kPciRegCommand    = 0x04; // 16-bit Command (lo), 16-bit Status (hi)

@@ -74,6 +74,38 @@ const DriverRule* match_driver(uint16_t vendor, uint16_t device, uint8_t cls) {
     return nullptr;
 }
 
+int32_t find_driver_pid(abi::IoRing& ring, const char* name) {
+    const int32_t pfd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
+    if (pfd < 0) return -1;
+    char buf[512]{};
+    const int32_t n = usr::p9_read(ring, pfd, buf, sizeof(buf) - 1);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 57));
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    int32_t found = -1;
+    for (int32_t i = 0; i < n; ++i) {
+        if (buf[i] != '#') continue;
+        ++i;
+        int32_t id = 0;
+        while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+            id = id * 10 + (buf[i++] - '0');
+        }
+        while (i < n && buf[i] == ' ') ++i;
+        size_t j = 0;
+        while (name[j] != '\0' && i + static_cast<int32_t>(j) < n &&
+               buf[i + static_cast<int32_t>(j)] == name[j]) {
+            ++j;
+        }
+        if (name[j] == '\0' && i + static_cast<int32_t>(j) < n &&
+            buf[i + static_cast<int32_t>(j)] == ' ') {
+            const char st = (i + static_cast<int32_t>(j) + 1 < n)
+                ? buf[i + static_cast<int32_t>(j) + 1] : 'Z';
+            if (st != 'Z') found = id;
+        }
+    }
+    return found;
+}
+
 void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& report_len) {
     report_len = 0;
     report[0] = '\0';
@@ -125,13 +157,19 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
         const DriverRule* rule = match_driver(vend, dev, cls);
 
         bool bound = false;
+        int32_t drv_pid = -1;
         if (rule && rule->bind_now && wfd >= 0) {
-            char bcmd[48];
+            drv_pid = find_driver_pid(ring, rule->driver);
+            char bcmd[64];
             size_t bpos = 0;
             bpos = usr::append_str(bcmd, bpos, "bind ");
             for (size_t k = 0; k < 7; ++k) bcmd[bpos++] = line[k];
             bcmd[bpos++] = ' ';
             bpos = usr::append_str(bcmd, bpos, rule->driver);
+            if (drv_pid > 0) {
+                bcmd[bpos++] = ' ';
+                bpos = usr::append_uint(bcmd, bpos, static_cast<uint32_t>(drv_pid));
+            }
             bcmd[bpos++] = '\n';
             bcmd[bpos] = '\0';
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
@@ -141,12 +179,16 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
             }
         }
 
-        if (pos + 80 < report_cap) {
+        if (pos + 96 < report_cap) {
             for (size_t k = 0; k < 7; ++k) report[pos++] = line[k];
             report[pos++] = ' ';
             pos = usr::append_str(report, pos, abi::pci_device_name(vend, dev, cls, sub));
             pos = usr::append_str(report, pos, " drv=");
             pos = usr::append_str(report, pos, rule ? rule->driver : "none");
+            if (drv_pid > 0) {
+                pos = usr::append_str(report, pos, " pid=");
+                pos = usr::append_uint(report, pos, static_cast<uint32_t>(drv_pid));
+            }
             pos = usr::append_str(report, pos, " role=");
             pos = usr::append_str(report, pos, rule ? rule->role : "other");
             pos = usr::append_str(report, pos, " state=");

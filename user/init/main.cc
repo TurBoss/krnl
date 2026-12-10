@@ -86,7 +86,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"httpd",    abi::kCapBind, -1},
         {"rshd",     abi::kCapSpawn | abi::kCapBind, -1},
         {"ext2-srv", abi::kCapServer, -1},
-        {"devmgr",   abi::kCapServer, -1},
+        {"devmgr",   abi::kCapServer | abi::kCapSpawn, -1},
     };
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.
@@ -218,7 +218,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                      ? find_live_pid(ring, daemons[i].name, daemons[i].pid)
                                                      : -1;
                         if (live_pid < 0) {
-                            const uint32_t fl = (daemons[i].caps == abi::kCapServer) ? abi::kSpawnServer : 0u;
+                            const uint32_t fl = ((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u;
                             daemons[i].pid = spawn_with_caps(ring, daemons[i].name, daemons[i].caps, fl);
                         }
                         break;

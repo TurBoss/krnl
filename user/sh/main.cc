@@ -1,3 +1,4 @@
+#include "../../include/abi/pci.h"
 #include "../common/ring_client.h"
 #include "usr/usr.h"
 
@@ -1541,6 +1542,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         }
     }
 
+    uint32_t first_bdf = 0;
+    bool has_first_bdf = false;
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (fd >= 0) {
         scratch[0] = '\0';
@@ -1555,15 +1558,49 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             const uint32_t ulen = (static_cast<uint32_t>(n) < kScratchLen) ? static_cast<uint32_t>(n) : kScratchLen;
             scratch[ulen] = '\0';
             if (!(scratch[0] == 'n' && scratch[1] == 'o' && scratch[2] == 'n' && scratch[3] == 'e')) {
+                auto h2 = [](const char* p) -> uint8_t {
+                    auto d = [](char c) -> uint8_t {
+                        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
+                        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + c - 'A');
+                        return 0;
+                    };
+                    return static_cast<uint8_t>((d(p[0]) << 4) | d(p[1]));
+                };
+                if (ulen >= 7 && scratch[2] == ':' && scratch[5] == '.') {
+                    first_bdf = abi::pci_encode_bdf(h2(scratch), h2(scratch + 3),
+                                                    static_cast<uint8_t>(scratch[6] - '0'));
+                    has_first_bdf = true;
+                }
                 for (uint32_t i = 0; i < ulen; ++i) {
                     if (scratch[i] == '\n') ++devs;
                 }
             }
         }
     }
+    // Verify scoped PCI device handle (kDevMap op_flags=3): non-existent BDF -> ENOENT,
+    // and first enumerated device -> valid vendor when PCI devices exist.
+    bool handle_ok = true;
+    {
+        abi::PciDevInfo miss{};
+        abi::Sqe qmiss = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                       reinterpret_cast<uintptr_t>(&miss),
+                                       sizeof(miss), 3, 90);
+        qmiss.aux[0] = abi::pci_encode_bdf(0, 31, 7);
+        if (usr::ring_call(ring, qmiss) != abi::kErrNoEnt) handle_ok = false;
+        if (has_first_bdf) {
+            abi::PciDevInfo d0{};
+            abi::Sqe q0 = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                        reinterpret_cast<uintptr_t>(&d0),
+                                        sizeof(d0), 3, 91);
+            q0.aux[0] = first_bdf;
+            const int32_t r0 = usr::ring_call(ring, q0);
+            if (r0 != 0 || d0.present == 0 || d0.vendor == 0) handle_ok = false;
+        }
+    }
     char out[96];
     size_t pos = 0;
-    pos = usr::append_str(out, pos, ok ? "[sh] pci_bus OK (devs=" : "[sh] pci_bus FAIL (devs=");
+    pos = usr::append_str(out, pos, (ok && handle_ok) ? "[sh] pci_bus OK (devs=" : "[sh] pci_bus FAIL (devs=");
     pos = usr::append_uint(out, pos, devs);
     pos = usr::append_str(out, pos, " bound=");
     pos = usr::append_uint(out, pos, bound);
