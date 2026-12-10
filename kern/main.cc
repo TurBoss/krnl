@@ -2609,6 +2609,9 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
                 return static_cast<int32_t>(sizeof(msg));
             }
         }
+        if ((sqe.op_flags & 1u) != 0) {
+            return abi::kErrAgain; // Non-blocking poll for batched server drain
+        }
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -2;
         t->blocked_req_id = 0;

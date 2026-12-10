@@ -327,6 +327,51 @@ struct VirtioNetDev {
         notify_queue(0);
     }
 
+    bool tx_frame_direct(abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
+        if (shm_id == 0 || frame_len == 0 || frame_len > 1514) return false;
+        uint64_t payload_pa = 0;
+        abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, shm_id, 0, static_cast<uint32_t>(frame_len), 1, 113);
+        pin.offset = shm_off;
+        pin.aux[0] = reinterpret_cast<uintptr_t>(&payload_pa);
+        if (usr::ring_call(ring, pin) != 0 || payload_pa == 0) return false;
+
+        constexpr uint32_t kTxBufOff = 0x1800;
+        auto* buf = reinterpret_cast<volatile uint8_t*>(pkt_va + kTxBufOff);
+        for (size_t i = 0; i < hdr_len; ++i) buf[i] = 0;
+
+        auto* desc = reinterpret_cast<volatile VirtqDesc*>(txq.va);
+        auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(txq.va + txq.avail_off + 2);
+        auto* avail_ring = reinterpret_cast<volatile uint16_t*>(txq.va + txq.avail_off + 4);
+        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(txq.va + txq.used_off + 2);
+
+        desc[0].addr  = pkt_pa + kTxBufOff;
+        desc[0].len   = static_cast<uint32_t>(hdr_len);
+        desc[0].flags = 1u; // VIRTQ_DESC_F_NEXT
+        desc[0].next  = 1;
+        desc[1].addr  = payload_pa;
+        desc[1].len   = static_cast<uint32_t>(frame_len);
+        desc[1].flags = 0;
+        desc[1].next  = 0;
+
+        avail_ring[txq.avail_idx % txq.qsz] = 0;
+        mb();
+        *avail_idx_ptr = ++txq.avail_idx;
+        mb();
+        notify_queue(1);
+
+        if (irq_id != 0) {
+            while (*used_idx_ptr == txq.last_used_idx) wait_rx_irq(ring);
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 109)) > 0) {
+                ++irq_wakeups;
+                ack_irq();
+            }
+        } else {
+            while (*used_idx_ptr == txq.last_used_idx) mb();
+        }
+        txq.last_used_idx = *used_idx_ptr;
+        return true;
+    }
+
     void tx_frame(abi::IoRing& ring, const uint8_t* frame, size_t frame_len) {
         constexpr uint32_t kTxBufOff = 0x1800; // Past 4 * 1536 = 0x1800 RX buffers
         auto* buf = reinterpret_cast<volatile uint8_t*>(pkt_va + kTxBufOff);

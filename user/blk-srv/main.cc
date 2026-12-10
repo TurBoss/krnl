@@ -349,46 +349,76 @@ struct VirtioBlkDev {
         }
     }
 
-    bool io_direct(abi::IoRing& ring, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
-        if (!ready || phys_buf == 0 || byte_len == 0 || (byte_len & 511u) != 0) return false;
+    struct DirectReq {
+        bool     is_write;
+        uint64_t sector;
+        uint64_t phys_buf;
+        uint32_t byte_len;
+        uint32_t req_id;
+    };
+
+    bool io_direct_batch(abi::IoRing& ring, const DirectReq* reqs, size_t count) {
+        if (!ready || count == 0 || count > 2) return false;
         auto* desc = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
         auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 2);
         auto* avail_ring = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 4);
         auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + used_off + 2);
 
-        auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(dma_va + buf_off + 0x000);
-        auto* stat = reinterpret_cast<volatile uint8_t*>(dma_va + buf_off + 0x300);
+        for (size_t i = 0; i < count; ++i) {
+            const DirectReq& q = reqs[i];
+            if (q.phys_buf == 0 || q.byte_len == 0 || (q.byte_len & 511u) != 0) return false;
+            const uint16_t d0 = static_cast<uint16_t>(i * 3u);
+            const uint32_t h_off = buf_off + static_cast<uint32_t>(i) * 0x20u;
+            const uint32_t s_off = buf_off + 0x300u + static_cast<uint32_t>(i);
+            auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(dma_va + h_off);
+            auto* stat = reinterpret_cast<volatile uint8_t*>(dma_va + s_off);
+            hdr->type     = q.is_write ? 1u : 0u;
+            hdr->reserved = 0;
+            hdr->sector   = q.sector;
+            *stat         = 0xFF;
 
-        hdr->type     = is_write ? 1u : 0u;
-        hdr->reserved = 0;
-        hdr->sector   = sector;
-        *stat         = 0xFF;
+            desc[d0 + 0].addr  = dma_pa + h_off;
+            desc[d0 + 0].len   = sizeof(VirtioBlkReqHdr);
+            desc[d0 + 0].flags = kVringDescFNext;
+            desc[d0 + 0].next  = static_cast<uint16_t>(d0 + 1u);
 
-        desc[0].addr  = dma_pa + buf_off + 0x000;
-        desc[0].len   = sizeof(VirtioBlkReqHdr);
-        desc[0].flags = kVringDescFNext;
-        desc[0].next  = 1;
+            desc[d0 + 1].addr  = q.phys_buf;
+            desc[d0 + 1].len   = q.byte_len;
+            desc[d0 + 1].flags = q.is_write ? kVringDescFNext : (kVringDescFNext | kVringDescFWrite);
+            desc[d0 + 1].next  = static_cast<uint16_t>(d0 + 2u);
 
-        desc[1].addr  = phys_buf;
-        desc[1].len   = byte_len;
-        desc[1].flags = is_write ? kVringDescFNext : (kVringDescFNext | kVringDescFWrite);
-        desc[1].next  = 2;
+            desc[d0 + 2].addr  = dma_pa + s_off;
+            desc[d0 + 2].len   = 1;
+            desc[d0 + 2].flags = kVringDescFWrite;
+            desc[d0 + 2].next  = 0;
 
-        desc[2].addr  = dma_pa + buf_off + 0x300;
-        desc[2].len   = 1;
-        desc[2].flags = kVringDescFWrite;
-        desc[2].next  = 0;
-
-        avail_ring[avail_idx % qsz] = 0;
+            avail_ring[avail_idx % qsz] = d0;
+            ++avail_idx;
+        }
         mb();
-        *avail_idx_ptr = ++avail_idx;
+        *avail_idx_ptr = avail_idx;
         mb();
         notify_queue0();
 
-        wait_completion(ring, used_idx_ptr);
-        mb();
+        const uint16_t target_used = static_cast<uint16_t>(last_used_idx + static_cast<uint16_t>(count));
+        while (*used_idx_ptr != target_used) {
+            wait_completion(ring, used_idx_ptr);
+            mb();
+            last_used_idx = *used_idx_ptr;
+            if (static_cast<int16_t>(last_used_idx - target_used) >= 0) break;
+        }
         last_used_idx = *used_idx_ptr;
-        return *stat == 0;
+        bool all_ok = true;
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t s_off = buf_off + 0x300u + static_cast<uint32_t>(i);
+            if (*reinterpret_cast<volatile uint8_t*>(dma_va + s_off) != 0) all_ok = false;
+        }
+        return all_ok;
+    }
+
+    bool io_direct(abi::IoRing& ring, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
+        const DirectReq req{is_write, sector, phys_buf, byte_len, 0};
+        return io_direct_batch(ring, &req, 1);
     }
 
     bool read_sector(abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
@@ -611,18 +641,69 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const uint32_t phys_sec = lba_base + msg.file_offset;
                         const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
                         bool done_direct = false;
-                        // Zero-copy direct-DMA fast path: VirtIO DMAs straight to/from caller's pinned SHM page!
+                        // Zero-copy direct-DMA fast path: VirtIO DMAs straight to/from caller's pinned SHM page,
+                        // and opportunistically batches a second queued direct-DMA IPC into one doorbell!
                         if (dev.ready && (msg.len & 511u) == 0 && msg.len <= 4096u) {
                             uint64_t shm_pa = 0;
                             abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, msg.shm_id, 0, msg.len, 1, 110);
                             pin.offset = msg.shm_offset;
                             pin.aux[0] = reinterpret_cast<uintptr_t>(&shm_pa);
                             if (usr::ring_call(ring, pin) == 0 && shm_pa != 0) {
-                                mb();
-                                if (dev.io_direct(ring, is_write, phys_sec, shm_pa, msg.len)) {
-                                    done_direct = true;
+                                VirtioBlkDev::DirectReq batch[2]{};
+                                batch[0] = {is_write, phys_sec, shm_pa, msg.len, msg.req_id};
+                                size_t bcnt = 1;
+                                abi::IpcMsg msg2{};
+                                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
+                                                                       abi::kIpcRecvAny,
+                                                                       reinterpret_cast<uintptr_t>(&msg2),
+                                                                       sizeof(msg2), 1, 111)) > 0) {
+                                    const int32_t ep2 = static_cast<int32_t>(msg2.reserved);
+                                    uint32_t base2 = 0, lim2 = 0xFFFFFFFFu;
+                                    bool ok2 = (ep2 == ep_disk);
+                                    for (size_t i = 0; i < 4; ++i) {
+                                        if (parts[i].valid && ep2 == parts[i].ep) {
+                                            base2 = parts[i].start_lba;
+                                            lim2 = parts[i].sectors;
+                                            ok2 = true;
+                                            break;
+                                        }
+                                    }
+                                    const uint32_t n2 = (msg2.len + 511u) / 512u;
+                                    uint64_t pa2 = 0;
+                                    if (ok2 && msg2.shm_id != 0 && msg2.len > 0 && (msg2.len & 511u) == 0 &&
+                                        msg2.len <= 4096u && msg2.file_offset < lim2 && n2 <= lim2 - msg2.file_offset) {
+                                        abi::Sqe pin2 = usr::make_sqe(abi::OpCode::kDmaAlloc, msg2.shm_id, 0, msg2.len, 1, 112);
+                                        pin2.offset = msg2.shm_offset;
+                                        pin2.aux[0] = reinterpret_cast<uintptr_t>(&pa2);
+                                        if (usr::ring_call(ring, pin2) == 0 && pa2 != 0) {
+                                            batch[1] = {msg2.op == static_cast<uint32_t>(abi::OpCode::kWrite),
+                                                        base2 + msg2.file_offset, pa2, msg2.len, msg2.req_id};
+                                            bcnt = 2;
+                                        }
+                                    }
+                                    if (bcnt == 1) {
+                                        // Reply to second non-batchable request (e.g. 0-byte sync barrier) after batch[0].
+                                        mb();
+                                        dev.io_direct_batch(ring, batch, 1);
+                                        mb();
+                                        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, abi::kErrOk, 105));
+                                        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg2.req_id, 0, 0, abi::kErrOk, 106));
+                                        abi::sys_ring_enter(&ring, 0);
+                                        ring.cq_head = ring.cq_tail;
+                                        continue;
+                                    }
                                 }
                                 mb();
+                                dev.io_direct_batch(ring, batch, bcnt);
+                                mb();
+                                if (bcnt == 2) {
+                                    usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcReply, batch[0].req_id, 0, 0, abi::kErrOk, 105));
+                                    usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcReply, batch[1].req_id, 0, 0, abi::kErrOk, 106));
+                                    abi::sys_ring_enter(&ring, 0);
+                                    ring.cq_head = ring.cq_tail;
+                                    continue;
+                                }
+                                done_direct = true;
                             }
                         }
                         if (!done_direct) {
