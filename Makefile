@@ -94,6 +94,7 @@ KERN_DIR := build/$(ARCH)/kern
 KERN_LIB := build/$(ARCH)/libkern.a
 USER_DIR := build/$(ARCH)/user
 USER_LIB := build/$(ARCH)/libusr.a
+LIBC_LIB := build/$(ARCH)/libc.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 
@@ -187,7 +188,8 @@ USER_ELFS := \
 	$(USER_DIR)/tail.elf \
 	$(USER_DIR)/syslogd.elf \
 	$(USER_DIR)/nc.elf \
-	$(USER_DIR)/pietest.elf
+	$(USER_DIR)/pietest.elf \
+	$(USER_DIR)/libctest.elf
 
 .PHONY: all run test clean
 
@@ -265,6 +267,13 @@ $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc include/usr/usr.h user/common/r
 
 $(USER_LIB): $(LIBUSR_OBJS)
 	$(AR) rcs $@ $(LIBUSR_OBJS)
+
+$(USER_DIR)/libc.o: user/libc/libc.cc include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h include/abi/ring.h include/abi/syscall.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(LIBC_LIB): $(USER_DIR)/libc.o
+	$(AR) rcs $@ $(USER_DIR)/libc.o
 
 # Standalone per-ISA user-space ELF binaries (linked with freestanding libusr.a).
 $(USER_DIR)/cons-srv.elf: user/cons-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
@@ -365,6 +374,11 @@ $(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/ring_client.h include/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
+
+$(USER_DIR)/libctest.elf: user/libctest/main.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(LIBC_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)

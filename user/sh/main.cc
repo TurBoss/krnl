@@ -1386,6 +1386,17 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                  : "[sh] net2_rng FAIL\n");
 }
 
+[[gnu::noinline]] void run_libctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "libctest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0u, 234));
+    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             (rc == 0) ? "[sh] posix_libc OK (fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0)\n"
+                       : "[sh] posix_libc FAIL\n");
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd) {
     static char line[160];
@@ -2113,6 +2124,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_rootfstest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "net2test")) {
         run_net2test(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "libctest")) {
+        run_libctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
         char resp[64]{};
         fs_ctl_cmd(ring, shm_id, shm_buf, "sync", resp, sizeof(resp));
@@ -3173,6 +3186,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "libctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
