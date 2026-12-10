@@ -129,6 +129,43 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
             }
         }
+    } else if (cmd_eq(cmd, "ls /fs")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");
+    } else if (starts_with(cmd, "ls /fs/") && cmd[7] != '\0') {
+        cat_path(ring, cons_fd, shm_id, shm_buf, cmd + 3);
+    } else if (cmd_eq(cmd, "exectest")) {
+        const int32_t efd = usr::p9_open(ring, "/boot/hello", abi::kOpenRead);
+        uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(98304));
+        size_t total = 0;
+        if (efd >= 0 && elf_buf != nullptr) {
+            while (total < 98304) {
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(efd),
+                                            reinterpret_cast<uintptr_t>(elf_buf + total),
+                                            static_cast<uint32_t>(98304 - total), 0, 86);
+                rd.aux[1] = total;
+                const int32_t n = usr::ring_call(ring, rd);
+                if (n <= 0) break;
+                total += static_cast<size_t>(n);
+            }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(efd), 0, 0, 0, 87));
+        }
+        int32_t exit_code = -1;
+        if (total >= 52) {
+            const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                     reinterpret_cast<uintptr_t>(elf_buf),
+                                                                     static_cast<uint32_t>(total),
+                                                                     2u | abi::kSpawnElfBuf, 88));
+            if (child >= 0) exit_code = usr::wait(ring, child);
+        }
+        if (elf_buf) usr::free(elf_buf);
+        pos = 0;
+        pos = usr::append_str(line, pos, (exit_code == 0) ? "[sh] elf_exec OK (bytes=" : "[sh] elf_exec FAIL (bytes=");
+        pos = usr::append_uint(line, pos, total);
+        pos = usr::append_str(line, pos, ", exit=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(exit_code >= 0 ? exit_code : 99));
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (starts_with(cmd, "cat ") && cmd[4] != '\0') {
         cat_path(ring, cons_fd, shm_id, shm_buf, cmd + 4);
     } else if (starts_with(cmd, "stat ") && cmd[5] != '\0') {
@@ -570,6 +607,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fstest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /fs");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /fs/sub");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "exectest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).

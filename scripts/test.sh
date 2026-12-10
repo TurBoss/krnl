@@ -46,6 +46,12 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] vfs_unlink OK \(alpha=ENOENT\)' \
         '\[sh\] \$ fstest' \
         '\[sh\] kpfs_v3 OK \(dir=2 big=1200B/3blk hits=[1-9]' \
+        '\[sh\] \$ ls /fs' \
+        'sub/' \
+        '\[sh\] \$ ls /fs/sub' \
+        '\[sh\] big' \
+        '\[sh\] \$ exectest' \
+        '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
         '\[sh\] \$ stat /fs/sub' \

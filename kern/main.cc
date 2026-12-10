@@ -140,6 +140,8 @@ void kwrite_hex(uint64_t value) {
     }
 }
 
+const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name);
+
 bool str_eq(const char* a, size_t a_len, const char* b) {
     size_t i = 0;
     while (i < a_len && b[i] != '\0') {
@@ -170,6 +172,7 @@ enum class FdKind : uint8_t {
     kPipeWrite  = 6, // Anonymous IPC pipe write end
     kProcArgs   = 7, // Virtual /proc/args (Plan 9 argv)
     kProcMounts = 8, // Virtual /proc/mounts (active Plan 9 service namespace)
+    kBootElf    = 9, // Virtual /boot/hello (read-only raw ELF image for dynamic exec)
 };
 
 struct FdEntry {
@@ -188,7 +191,7 @@ enum class TaskState : uint8_t {
 
 constexpr size_t kMaxFds = 8;
 constexpr size_t kMaxTasks = 12;
-constexpr size_t kMaxTaskPages = 32;
+constexpr size_t kMaxTaskPages = 48;
 constexpr size_t kMaxServices = 24;
 constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 4;
@@ -608,6 +611,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/mounts")) {
         return alloc_fd(t, FdKind::kProcMounts, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/boot/hello")) {
+        return alloc_fd(t, FdKind::kBootElf, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
         return alloc_fd(t, FdKind::kRemote, 0, sqe.op_flags);
     }
@@ -823,6 +829,18 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(copy_len);
+    }
+    if (fd.kind == FdKind::kBootElf) {
+        const hal::BootModule* mod = find_module(*g_boot, "hello");
+        if (!mod) return abi::kErrNoEnt;
+        const size_t off = static_cast<size_t>(sqe.aux[1]);
+        if (off >= mod->size) return 0;
+        size_t n = mod->size - off;
+        if (n > sqe.len) n = sqe.len;
+        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), mod->data + off, n)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(n);
     }
     if (fd.kind == FdKind::kProcMounts) {
         char buf[384];
@@ -1239,18 +1257,137 @@ void reap_task(Task& child) {
     child.state = TaskState::kUnused;
 }
 
+static uint8_t g_elf_stage[98304];
+
+bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
+                     const uint8_t* elf_data, size_t elf_size, uint32_t caps,
+                     bool is_server, hal::Word entry_arg = 0, const Task* parent = nullptr) {
+    if (elf_size < 52 || elf_data[0] != 0x7Fu || elf_data[1] != 'E' ||
+        elf_data[2] != 'L' || elf_data[3] != 'F') {
+        return false;
+    }
+    size_t slot = kMaxTasks;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kUnused) { slot = i; break; }
+    }
+    if (slot == kMaxTasks) {
+        if (g_task_count >= kMaxTasks) return false;
+        slot = g_task_count++;
+    }
+
+    const hal::AspaceId aspace = g_hal->aspace_create();
+    if (aspace == hal::kInvalidAspace) return false;
+
+    Task& t = g_tasks[slot];
+    t.aspace = aspace;
+    t.id = task_id;
+    t.caps = caps;
+    t.exit_code = 0;
+    t.blocked_svc_idx = -1;
+    t.blocked_req_id = 0;
+    t.blocked_wait_tid = -1;
+    t.blocked_irq = -1;
+    t.blocked_needs_reply = false;
+    t.blocked_xcore = false;
+    t.pending_ipc_done = false;
+    t.pending_ipc_status = 0;
+    t.pending_ipc_svc = 0;
+    t.owned_page_count = 0;
+    t.args[0] = '\0';
+    t.args_len = 0;
+    t.heap_next = boot.user_vbase + 0x140000;
+    t.is_server = is_server;
+    t.state = TaskState::kRunnable;
+
+    const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size);
+    if (!elf.ok) {
+        g_hal->aspace_destroy(aspace);
+        t.state = TaskState::kUnused;
+        return false;
+    }
+    for (size_t i = 0; i < elf.page_count && t.owned_page_count < kMaxTaskPages; ++i) {
+        t.owned_pages[t.owned_page_count] = elf.pages[i];
+        t.owned_vas[t.owned_page_count] = elf.vas[i];
+        ++t.owned_page_count;
+    }
+
+    const hal::PhysAddr stack_pa = g_pmm.alloc_page();
+    if (stack_pa == 0) {
+        g_hal->aspace_destroy(aspace);
+        t.state = TaskState::kUnused;
+        return false;
+    }
+    g_hal->phys_zero(stack_pa, boot.page_size);
+    const hal::VirtAddr stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
+    if (!g_hal->aspace_map_page(aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite)) {
+        g_pmm.free_page(stack_pa);
+        g_hal->aspace_destroy(aspace);
+        t.state = TaskState::kUnused;
+        return false;
+    }
+    if (t.owned_page_count < kMaxTaskPages) {
+        t.owned_pages[t.owned_page_count] = stack_pa;
+        t.owned_vas[t.owned_page_count] = stack_va;
+        ++t.owned_page_count;
+    }
+
+    size_t nlen = 0;
+    while (nlen < sizeof(t.name) - 1 && name[nlen] != '\0') {
+        t.name[nlen] = name[nlen];
+        ++nlen;
+    }
+    t.name[nlen] = '\0';
+    for (size_t i = 0; i < kMaxFds; ++i) {
+        t.fds[i].kind = FdKind::kNone;
+        t.fds[i].service_idx = 0;
+        t.fds[i].flags = 0;
+        t.fds[i].server_fid = 0;
+    }
+    for (size_t i = 0; i < kMaxTaskBinds; ++i) {
+        t.binds[i] = parent ? parent->binds[i] : NamespaceBind{};
+    }
+
+    g_hal->aspace_switch(aspace);
+    const hal::Word arg = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(task_id);
+    g_hal->task_init_context(&t.ctx, elf.entry, stack_va + boot.page_size - 16, arg);
+    if (task_id >= g_next_task_id) g_next_task_id = task_id + 1;
+
+    kwrite("[kern] spawned task #");
+    kwrite_uint(task_id);
+    kwrite(" (");
+    kwrite(name);
+    kwrite(") aspace=");
+    kwrite_uint(aspace);
+    kwrite(" entry=");
+    kwrite_hex(elf.entry);
+    kwrite("\n");
+    return true;
+}
+
 int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     if ((caller->caps & kCapSpawn) == 0) {
         return abi::kErrPerm;
     }
-    if (sqe.len == 0 || sqe.len >= 32) {
-        return abi::kErrInval;
-    }
+    const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
     char name[32];
-    if (!g_hal->copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
-        return abi::kErrPerm;
+    if (from_elf_buf) {
+        if (sqe.len < 52 || sqe.len > sizeof(g_elf_stage)) {
+            return abi::kErrInval;
+        }
+        if (!g_hal->copy_from_user(g_elf_stage, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+            return abi::kErrPerm;
+        }
+        static constexpr char kDynName[] = "elf-exec";
+        for (size_t i = 0; i < sizeof(kDynName); ++i) name[i] = kDynName[i];
+    } else {
+        if (sqe.len == 0 || sqe.len >= 32) {
+            return abi::kErrInval;
+        }
+        if (!g_hal->copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+            return abi::kErrPerm;
+        }
+        name[sqe.len] = '\0';
     }
-    name[sqe.len] = '\0';
     char args_buf[64];
     size_t args_len = 0;
     if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
@@ -1266,7 +1403,9 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         ? (caller->caps & sqe.handle)
         : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : caller->caps);
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 16));
-    const bool ok = spawn_elf_task(*g_boot, new_id, name, child_caps, false, entry_arg, caller);
+    const bool ok = from_elf_buf
+        ? spawn_elf_bytes(*g_boot, new_id, name, g_elf_stage, sqe.len, child_caps, false, entry_arg, caller)
+        : spawn_elf_task(*g_boot, new_id, name, child_caps, false, entry_arg, caller);
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
     if (!ok) return abi::kErrNoMem;
@@ -1320,7 +1459,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
-    if (sqe.len == 0 || sqe.len > 65536) {
+    if (sqe.len == 0 || sqe.len > 131072) {
         return abi::kErrInval;
     }
     const size_t num_pages = (sqe.len + page_sz - 1) / page_sz;

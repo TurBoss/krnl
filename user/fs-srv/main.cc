@@ -381,6 +381,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (static_cast<int32_t>(msg.reserved) == ep_fsroot) {
                 int32_t reply_code = abi::kErrOk;
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
+                    if (msg.data[0] == '.' && msg.data[1] == '\0') {
+                        reply_code = abi::kErrNoMem;
+                        for (size_t fi = 1; fi < kMaxOpenFids; ++fi) {
+                            if (!fids[fi].used) {
+                                fids[fi].used = true;
+                                fids[fi].inode_idx = 0xFFFFFFFFu; // /fs root directory listing
+                                reply_code = static_cast<int32_t>(fi);
+                                break;
+                            }
+                        }
+                    } else {
                     int32_t ino = find_inode(msg.data);
                     if (ino < 0 && ((msg.file_offset & (abi::kOpenCreate | abi::kOpenWrite)) != 0)) {
                         if (parent_dir_ok(msg.data)) {
@@ -418,6 +429,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 break;
                             }
                         }
+                    }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
                     if (find_inode(msg.data) >= 0) {
@@ -516,10 +528,48 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
                         const uint32_t ino = fids[msg.fid].inode_idx;
-                        const size_t fsize = sb.inodes[ino].size;
-                        const size_t base_off = msg.file_offset;
                         char* dst = map_client_shm(ring, msg.shm_id);
-                        if (dst) {
+                        if (dst && (ino == 0xFFFFFFFFu || sb.inodes[ino].kind == 2)) {
+                            // Directory listing for /fs/. (root) or /fs/<dir>
+                            char dbuf[192];
+                            size_t dpos = 0;
+                            const char* dir_pfx = (ino == 0xFFFFFFFFu) ? "" : sb.inodes[ino].name;
+                            size_t pfx_len = 0;
+                            while (dir_pfx[pfx_len] != '\0') ++pfx_len;
+                            for (size_t i = 0; i < kMaxInodes; ++i) {
+                                if (!sb.inodes[i].used) continue;
+                                const char* nm = sb.inodes[i].name;
+                                const char* entry = nullptr;
+                                if (ino == 0xFFFFFFFFu) {
+                                    bool has_slash = false;
+                                    for (size_t k = 0; nm[k] != '\0'; ++k) {
+                                        if (nm[k] == '/') { has_slash = true; break; }
+                                    }
+                                    if (!has_slash) entry = nm;
+                                } else {
+                                    bool match = true;
+                                    for (size_t k = 0; k < pfx_len; ++k) {
+                                        if (nm[k] != dir_pfx[k]) { match = false; break; }
+                                    }
+                                    if (match && nm[pfx_len] == '/' && nm[pfx_len + 1] != '\0') {
+                                        entry = nm + pfx_len + 1;
+                                    }
+                                }
+                                if (entry) {
+                                    if (dpos > 0 && dpos + 1 < sizeof(dbuf)) dbuf[dpos++] = ' ';
+                                    for (size_t k = 0; entry[k] != '\0' && dpos + 2 < sizeof(dbuf); ++k) {
+                                        dbuf[dpos++] = entry[k];
+                                    }
+                                    if (sb.inodes[i].kind == 2 && dpos + 1 < sizeof(dbuf)) dbuf[dpos++] = '/';
+                                }
+                            }
+                            dbuf[dpos] = '\0';
+                            const size_t n = dpos < msg.len ? dpos : msg.len;
+                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = dbuf[i];
+                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                        } else if (dst) {
+                            const size_t fsize = sb.inodes[ino].size;
+                            const size_t base_off = msg.file_offset;
                             size_t to_read = (base_off < fsize) ? (fsize - base_off) : 0;
                             if (to_read > msg.len) to_read = msg.len;
                             size_t done = 0;
