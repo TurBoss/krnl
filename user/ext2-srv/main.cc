@@ -124,7 +124,90 @@ struct Ext2Fs {
     uint8_t sb_raw[1024];
     uint8_t gd_raw[1024];
 
+    static constexpr size_t kCacheSlots = 16;
+    uint32_t cache_blk[kCacheSlots];
+    uint32_t cache_age[kCacheSlots];
+    bool     cache_valid[kCacheSlots];
+    uint32_t cache_clock;
+    uint32_t cache_hits;
+    uint32_t cache_misses;
+
+    bool blk_io_direct_slot(bool is_write, uint32_t blk, size_t slot) {
+        const uint32_t start_sec = blk * sec_per_blk;
+        const uint32_t off_bytes = static_cast<uint32_t>(slot) * 1024u;
+        if (g_use_mem_disk) {
+            if (blk >= kMemDiskBlocks) return false;
+            uint8_t* mem = g_mem_disk + static_cast<size_t>(blk) * 1024u;
+            uint8_t* buf = reinterpret_cast<uint8_t*>(shm_buf) + off_bytes;
+            if (is_write) {
+                for (size_t i = 0; i < block_size; ++i) mem[i] = buf[i];
+            } else {
+                for (size_t i = 0; i < block_size; ++i) buf[i] = mem[i];
+            }
+            return true;
+        }
+        abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
+                                    static_cast<uint32_t>(blk_fd), 0, block_size, 0, is_write ? 301 : 300);
+        sq.flags = abi::kSqeFlagShm;
+        sq.aux[0] = shm_id;
+        sq.offset = off_bytes;
+        sq.aux[1] = g_ext2_base_sector + start_sec;
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
+        if (r < 0) return false;
+        if (is_write) {
+            abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
+            sync.flags = abi::kSqeFlagShm;
+            sync.aux[0] = shm_id;
+            sync.offset = 0;
+            while (usr::ring_call(*ring, sync) == abi::kErrAgain) {}
+        }
+        return true;
+    }
+
+    size_t cache_pick_slot(uint32_t blk, bool* was_hit) {
+        for (size_t i = 0; i < kCacheSlots; ++i) {
+            if (cache_valid[i] && cache_blk[i] == blk) {
+                cache_age[i] = ++cache_clock;
+                *was_hit = true;
+                return i;
+            }
+        }
+        size_t victim = 0;
+        uint32_t oldest = 0xFFFFFFFFu;
+        for (size_t i = 0; i < kCacheSlots; ++i) {
+            if (!cache_valid[i]) { victim = i; break; }
+            if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
+        }
+        *was_hit = false;
+        return victim;
+    }
+
+    uint8_t* cache_get(uint32_t blk, size_t* slot_out = nullptr) {
+        if (block_size != 1024u) return nullptr;
+        bool hit = false;
+        const size_t s = cache_pick_slot(blk, &hit);
+        if (hit) {
+            ++cache_hits;
+            if (slot_out) *slot_out = s;
+            return reinterpret_cast<uint8_t*>(shm_buf) + s * 1024u;
+        }
+        ++cache_misses;
+        if (!blk_io_direct_slot(false, blk, s)) return nullptr;
+        cache_valid[s] = true;
+        cache_blk[s] = blk;
+        cache_age[s] = ++cache_clock;
+        if (slot_out) *slot_out = s;
+        return reinterpret_cast<uint8_t*>(shm_buf) + s * 1024u;
+    }
+
     bool read_block(uint32_t blk, uint8_t* out) {
+        if (block_size == 1024u) {
+            const uint8_t* p = cache_get(blk);
+            if (!p) return false;
+            for (size_t i = 0; i < 1024u; ++i) out[i] = p[i];
+            return true;
+        }
         for (uint32_t s = 0; s < sec_per_blk; ++s) {
             if (!blk_read_sector(*ring, blk_fd, shm_id, shm_buf, blk * sec_per_blk + s, out + s * 512)) {
                 return false;
@@ -134,6 +217,18 @@ struct Ext2Fs {
     }
 
     bool write_block(uint32_t blk, const uint8_t* in) {
+        if (block_size == 1024u) {
+            bool hit = false;
+            const size_t s = cache_pick_slot(blk, &hit);
+            uint8_t* dst = reinterpret_cast<uint8_t*>(shm_buf) + s * 1024u;
+            if (in != dst) {
+                for (size_t i = 0; i < 1024u; ++i) dst[i] = in[i];
+            }
+            cache_valid[s] = true;
+            cache_blk[s] = blk;
+            cache_age[s] = ++cache_clock;
+            return blk_io_direct_slot(true, blk, s);
+        }
         for (uint32_t s = 0; s < sec_per_blk; ++s) {
             if (!blk_write_sector(*ring, blk_fd, shm_id, shm_buf, blk * sec_per_blk + s, in + s * 512)) {
                 return false;
@@ -145,9 +240,13 @@ struct Ext2Fs {
     bool flush_super_and_gd() {
         wr_le32(sb_raw + 12, free_blocks_count);
         wr_le32(sb_raw + 16, free_inodes_count);
-        if (!blk_write_sector(*ring, blk_fd, shm_id, shm_buf, 2, sb_raw) ||
-            !blk_write_sector(*ring, blk_fd, shm_id, shm_buf, 3, sb_raw + 512)) {
-            return false;
+        if (block_size == 1024u) {
+            if (!write_block(1u, sb_raw)) return false;
+        } else {
+            if (!blk_write_sector(*ring, blk_fd, shm_id, shm_buf, 2, sb_raw) ||
+                !blk_write_sector(*ring, blk_fd, shm_id, shm_buf, 3, sb_raw + 512)) {
+                return false;
+            }
         }
         wr_le16(gd_raw + 12, bg_free_blocks);
         wr_le16(gd_raw + 14, bg_free_inodes);
@@ -548,11 +647,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 100));
+    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 16384, 0, 100));
     char* shm_buf = reinterpret_cast<char*>(ext2_shm_va());
     if (shm_id > 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
-                                           ext2_shm_va(), 4096, 0, 101));
+                                           ext2_shm_va(), 16384, 0, 101));
     }
 
     // Prefer MBR-discovered partition /dev/blk0p2 (zero hardcoded LBA!); fall back to /dev/blk0.
@@ -675,13 +774,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         reply_status = static_cast<int32_t>(n);
                     } else {
-                        // Regular file read from offset msg.file_offset.
+                        // Regular file read from offset msg.file_offset (single copy: SHM cache -> client SHM).
                         const uint32_t fsize = rd_le32(ino_raw + 4);
                         const uint32_t foff = msg.file_offset;
                         size_t to_read = (foff < fsize) ? (fsize - foff) : 0u;
                         if (to_read > msg.len) to_read = msg.len;
                         size_t copied = 0;
-                        static uint8_t bbuf[4096];
                         while (copied < to_read) {
                             const uint32_t cur = foff + static_cast<uint32_t>(copied);
                             const uint32_t lbn = cur / fs.block_size;
@@ -689,11 +787,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             size_t chunk = fs.block_size - boff;
                             if (chunk > to_read - copied) chunk = to_read - copied;
                             const uint32_t phys = fs.get_inode_block(ino_raw, lbn);
-                            if (phys != 0 && fs.read_block(phys, bbuf)) {
-                                if (dst) {
-                                    for (size_t i = 0; i < chunk; ++i) {
-                                        dst[msg.shm_offset + copied + i] = static_cast<char>(bbuf[boff + i]);
-                                    }
+                            const uint8_t* cblk = (phys != 0) ? fs.cache_get(phys) : nullptr;
+                            if (cblk && dst) {
+                                for (size_t i = 0; i < chunk; ++i) {
+                                    dst[msg.shm_offset + copied + i] = static_cast<char>(cblk[boff + i]);
                                 }
                             } else if (dst) {
                                 for (size_t i = 0; i < chunk; ++i) dst[msg.shm_offset + copied + i] = 0;
@@ -722,7 +819,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     const uint32_t foff = msg.file_offset;
                     size_t written = 0;
-                    static uint8_t bbuf[4096];
                     while (written < msg.len) {
                         const uint32_t cur = foff + static_cast<uint32_t>(written);
                         const uint32_t lbn = cur / fs.block_size;
@@ -730,6 +826,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         size_t chunk = fs.block_size - boff;
                         if (chunk > msg.len - written) chunk = msg.len - written;
                         uint32_t phys = fs.get_inode_block(ino_raw, lbn);
+                        bool is_new = false;
                         if (phys == 0) {
                             phys = fs.alloc_block();
                             if (phys == 0 || !fs.set_inode_block(ino_raw, lbn, phys)) {
@@ -737,14 +834,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 break;
                             }
                             wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + fs.sec_per_blk);
-                            for (uint32_t k = 0; k < fs.block_size; ++k) bbuf[k] = 0;
-                        } else {
-                            fs.read_block(phys, bbuf);
+                            is_new = true;
                         }
+                        bool hit = false;
+                        const size_t slot = fs.cache_pick_slot(phys, &hit);
+                        uint8_t* cblk = reinterpret_cast<uint8_t*>(fs.shm_buf) + slot * 1024u;
+                        if (is_new) {
+                            for (uint32_t k = 0; k < fs.block_size; ++k) cblk[k] = 0;
+                        } else if (!hit) {
+                            fs.blk_io_direct_slot(false, phys, slot);
+                        }
+                        fs.cache_valid[slot] = true;
+                        fs.cache_blk[slot] = phys;
+                        fs.cache_age[slot] = ++fs.cache_clock;
                         for (size_t i = 0; i < chunk; ++i) {
-                            bbuf[boff + i] = static_cast<uint8_t>(src[written + i]);
+                            cblk[boff + i] = static_cast<uint8_t>(src[written + i]);
                         }
-                        fs.write_block(phys, bbuf);
+                        fs.blk_io_direct_slot(true, phys, slot);
                         written += chunk;
                     }
                     const uint32_t end_off = foff + static_cast<uint32_t>(written);

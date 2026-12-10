@@ -1494,7 +1494,10 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
 
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-        if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+        const uint64_t shm_cap = (shm_id > 0 && shm_id <= g_shm_count)
+            ? static_cast<uint64_t>(g_shm_page_counts[shm_id - 1] > 0 ? g_shm_page_counts[shm_id - 1] : 1u) * g_boot->page_size
+            : 0u;
+        if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > shm_cap) {
             return abi::kErrInval;
         }
         msg.len = sqe.len;
@@ -2316,7 +2319,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-        if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+        const uint64_t shm_cap = (shm_id > 0 && shm_id <= g_shm_count)
+            ? static_cast<uint64_t>(g_shm_page_counts[shm_id - 1] > 0 ? g_shm_page_counts[shm_id - 1] : 1u) * g_boot->page_size
+            : 0u;
+        if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > shm_cap) {
             return abi::kErrInval;
         }
         abi::IpcMsg msg{};
@@ -2733,6 +2739,31 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
+    // op_flags == 1: resolve physical address of a pinned SHM slice for zero-copy direct DMA.
+    if (sqe.op_flags == 1) {
+        const uint32_t shm_id = sqe.handle;
+        if (shm_id == 0 || shm_id > g_shm_count || g_shm_pages[shm_id - 1] == 0) {
+            return abi::kErrInval;
+        }
+        const uint32_t npages = g_shm_page_counts[shm_id - 1] > 0 ? g_shm_page_counts[shm_id - 1] : 1u;
+        if (sqe.offset >= static_cast<uint64_t>(npages) * page_sz) {
+            return abi::kErrInval;
+        }
+        const uint32_t off32 = static_cast<uint32_t>(sqe.offset);
+        const uint32_t page_idx = off32 / page_sz;
+        const uint32_t page_off = off32 % page_sz;
+        if (page_idx >= npages || sqe.len == 0 || page_off + sqe.len > page_sz) {
+            return abi::kErrInval;
+        }
+        const hal::PhysAddr base_pa = (page_idx == 0)
+            ? g_shm_pages[shm_id - 1]
+            : g_shm_extra_pages[shm_id - 1][page_idx];
+        const uint64_t pa = static_cast<uint64_t>(base_pa) + page_off;
+        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
+            return abi::kErrPerm;
+        }
+        return abi::kErrOk;
+    }
     size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
     if (num_pages > 16) {
         return abi::kErrInval;

@@ -292,6 +292,48 @@ struct VirtioBlkDev {
         }
     }
 
+    bool io_direct(abi::IoRing& ring, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
+        if (!ready || phys_buf == 0 || byte_len == 0 || (byte_len & 511u) != 0) return false;
+        auto* desc = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
+        auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 2);
+        auto* avail_ring = reinterpret_cast<volatile uint16_t*>(dma_va + avail_off + 4);
+        auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(dma_va + used_off + 2);
+
+        auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(dma_va + buf_off + 0x000);
+        auto* stat = reinterpret_cast<volatile uint8_t*>(dma_va + buf_off + 0x300);
+
+        hdr->type     = is_write ? 1u : 0u;
+        hdr->reserved = 0;
+        hdr->sector   = sector;
+        *stat         = 0xFF;
+
+        desc[0].addr  = dma_pa + buf_off + 0x000;
+        desc[0].len   = sizeof(VirtioBlkReqHdr);
+        desc[0].flags = kVringDescFNext;
+        desc[0].next  = 1;
+
+        desc[1].addr  = phys_buf;
+        desc[1].len   = byte_len;
+        desc[1].flags = is_write ? kVringDescFNext : (kVringDescFNext | kVringDescFWrite);
+        desc[1].next  = 2;
+
+        desc[2].addr  = dma_pa + buf_off + 0x300;
+        desc[2].len   = 1;
+        desc[2].flags = kVringDescFWrite;
+        desc[2].next  = 0;
+
+        avail_ring[avail_idx % qsz] = 0;
+        mb();
+        *avail_idx_ptr = ++avail_idx;
+        mb();
+        notify_queue0();
+
+        wait_completion(ring, used_idx_ptr);
+        mb();
+        last_used_idx = *used_idx_ptr;
+        return *stat == 0;
+    }
+
     bool read_sector(abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
         if (!ready) return false;
         auto* desc = reinterpret_cast<volatile VirtqDesc*>(dma_va + 0x000);
@@ -504,38 +546,57 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         break;
                     }
                 }
-                if (valid_ep && msg.shm_id != 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id);
-                    if (dst) {
-                        char* target = dst + msg.shm_offset;
-                        if (msg.file_offset >= lba_limit) {
-                            reply_code = abi::kErrInval;
-                        } else {
-                            const uint32_t phys_sec = lba_base + msg.file_offset;
-                            if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                if (valid_ep && msg.shm_id != 0 && msg.len > 0) {
+                    const uint32_t nsecs = (msg.len + 511u) / 512u;
+                    if (msg.file_offset >= lba_limit || nsecs > lba_limit - msg.file_offset) {
+                        reply_code = abi::kErrInval;
+                    } else {
+                        const uint32_t phys_sec = lba_base + msg.file_offset;
+                        const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
+                        bool done_direct = false;
+                        // Zero-copy direct-DMA fast path: VirtIO DMAs straight to/from caller's pinned SHM page!
+                        if (dev.ready && (msg.len & 511u) == 0 && msg.len <= 4096u) {
+                            uint64_t shm_pa = 0;
+                            abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, msg.shm_id, 0, msg.len, 1, 110);
+                            pin.offset = msg.shm_offset;
+                            pin.aux[0] = reinterpret_cast<uintptr_t>(&shm_pa);
+                            if (usr::ring_call(ring, pin) == 0 && shm_pa != 0) {
                                 mb();
-                                if (dev.ready) {
-                                    dev.write_sector(ring, phys_sec, target, msg.len);
-                                } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
-                                           phys_sec < kRamdiskBaseSec + kRamdiskSectors) {
-                                    const size_t n = msg.len > 512 ? 512 : msg.len;
-                                    uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
-                                    for (size_t i = 0; i < n; ++i) slot[i] = static_cast<uint8_t>(target[i]);
+                                if (dev.io_direct(ring, is_write, phys_sec, shm_pa, msg.len)) {
+                                    done_direct = true;
                                 }
-                            } else if (msg.len > 0) {
-                                if (dev.ready) {
-                                    if (!dev.read_sector(ring, phys_sec, target, msg.len)) {
+                                mb();
+                            }
+                        }
+                        if (!done_direct) {
+                            char* dst = map_client_shm(ring, msg.shm_id);
+                            if (dst) {
+                                char* target = dst + msg.shm_offset;
+                                if (is_write) {
+                                    mb();
+                                    if (dev.ready) {
+                                        dev.write_sector(ring, phys_sec, target, msg.len);
+                                    } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
+                                               phys_sec + nsecs <= kRamdiskBaseSec + kRamdiskSectors) {
+                                        const size_t n = msg.len > 4096u ? 4096u : msg.len;
+                                        uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
+                                        for (size_t i = 0; i < n; ++i) slot[i] = static_cast<uint8_t>(target[i]);
+                                    }
+                                } else {
+                                    if (dev.ready) {
+                                        if (!dev.read_sector(ring, phys_sec, target, msg.len)) {
+                                            for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
+                                        }
+                                    } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
+                                               phys_sec + nsecs <= kRamdiskBaseSec + kRamdiskSectors) {
+                                        const size_t n = msg.len > 4096u ? 4096u : msg.len;
+                                        const uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
+                                        for (size_t i = 0; i < n; ++i) target[i] = static_cast<char>(slot[i]);
+                                    } else {
                                         for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
                                     }
-                                } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
-                                           phys_sec < kRamdiskBaseSec + kRamdiskSectors) {
-                                    const size_t n = msg.len > 512 ? 512 : msg.len;
-                                    const uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
-                                    for (size_t i = 0; i < n; ++i) target[i] = static_cast<char>(slot[i]);
-                                } else {
-                                    for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
+                                    mb();
                                 }
-                                mb();
                             }
                         }
                     }
