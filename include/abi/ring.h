@@ -43,6 +43,7 @@ enum class OpCode : uint8_t {
     kKill      = 25, // capability-gated (kCapSpawn): terminates task (handle = task_id) and cleans up its services -> 0
     kSleep     = 26, // blocks task for op_flags milliseconds (woken by timer tick) -> 0
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
+    kShmUnmap  = 28, // unmaps SHM object (handle = shm_id, addr = user VA) and frees page when refcount==0 -> 0
 };
 
 enum SqeFlags : uint8_t {

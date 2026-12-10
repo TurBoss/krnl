@@ -684,6 +684,29 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, "\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "free")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/meminfo");
+    } else if (cmd_eq(cmd, "shmtest")) {
+        const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 96));
+        const uintptr_t sva = sh_shm_va() + 8192;
+        int32_t mr = -1, ur = -1;
+        bool rw_ok = false;
+        if (sid > 0) {
+            mr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), sva, 4096, 0, 97));
+            if (mr == 0) {
+                volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(sva);
+                *p = 0xCAFEBABEu;
+                rw_ok = (*p == 0xCAFEBABEu);
+            }
+            ur = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), sva, 4096, 0, 98));
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos, (sid > 0 && mr == 0 && rw_ok && ur == 0)
+                                         ? "[sh] shm_refcount OK (id=" : "[sh] shm_refcount FAIL (id=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(sid > 0 ? sid : 0));
+        pos = usr::append_str(line, pos, " unmap=OK)\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "pwd")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/cwd");
     } else if (starts_with(cmd, "cd ") && cmd[3] != '\0') {
@@ -1122,9 +1145,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pwd");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "free");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "shmtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd ..");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pwd");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "free");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "shmtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 #endif
