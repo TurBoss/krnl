@@ -56,6 +56,8 @@ enum class OpCode : uint8_t {
     kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt
     kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid
     kAlarm       = 40, // schedules SIGALRM after op_flags ms (0 cancels) -> 0
+    kFork        = 41, // clones current task (aspace, pages, fds, creds): parent gets child tid, child gets 0
+    kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds)
 };
 
 enum ProtFlags : uint32_t {

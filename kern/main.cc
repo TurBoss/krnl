@@ -295,6 +295,7 @@ struct Task {
     NamespaceBind binds[kMaxTaskBinds];
     hal::PhysAddr owned_pages[kMaxTaskPages];
     hal::VirtAddr owned_vas[kMaxTaskPages];
+    uint8_t owned_flags[kMaxTaskPages];
     size_t owned_page_count;
     char name[16];
     char args[128];
@@ -2404,6 +2405,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     for (size_t i = 0; i < elf.page_count && t.owned_page_count < kMaxTaskPages; ++i) {
         t.owned_pages[t.owned_page_count] = elf.pages[i];
         t.owned_vas[t.owned_page_count] = elf.vas[i];
+        t.owned_flags[t.owned_page_count] = elf.flags[i];
         ++t.owned_page_count;
     }
 
@@ -2424,6 +2426,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     if (t.owned_page_count < kMaxTaskPages) {
         t.owned_pages[t.owned_page_count] = stack_pa;
         t.owned_vas[t.owned_page_count] = stack_va;
+        t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
         ++t.owned_page_count;
     }
 
@@ -2823,6 +2826,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         if (t->owned_page_count < kMaxTaskPages) {
             t->owned_pages[t->owned_page_count] = pa;
             t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
+            t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags);
             ++t->owned_page_count;
         }
     }
@@ -2878,6 +2882,7 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
             if (!g_hal->aspace_map_page(t->aspace, t->owned_vas[i], t->owned_pages[i], map_flags)) {
                 return abi::kErrInval;
             }
+            t->owned_flags[i] = static_cast<uint8_t>(map_flags);
             ++updated;
         }
     }
@@ -2996,6 +3001,198 @@ int32_t handle_futex_wake(Task* t, const abi::Sqe& sqe) {
         }
     }
     return woken;
+}
+
+alignas(16) static uint8_t g_fork_page_buf[4096];
+
+int32_t handle_fork(Task* parent, Task** forked_child_out) {
+    *forked_child_out = nullptr;
+    if (parent->is_thread) return abi::kErrInval;
+
+    size_t slot = kMaxTasks;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kUnused) { slot = i; break; }
+    }
+    if (slot == kMaxTasks) {
+        if (g_task_count >= kMaxTasks) return abi::kErrNoMem;
+        slot = g_task_count++;
+    }
+
+    const hal::AspaceId aspace = g_hal->aspace_create();
+    if (aspace == hal::kInvalidAspace) return abi::kErrNoMem;
+
+    const uint32_t page_sz = g_boot->page_size;
+    Task& child = g_tasks[slot];
+    child.aspace = aspace;
+    child.id = g_next_task_id++;
+    child.caps = parent->caps & ~kCapSuper;
+    child.uid = parent->uid;
+    child.gid = parent->gid;
+    child.exit_code = 0;
+    child.blocked_svc_idx = -1;
+    child.blocked_req_id = 0;
+    child.blocked_wait_tid = -1;
+    child.blocked_irq = -1;
+    child.blocked_pipe_idx = -1;
+    child.blocked_pipe_dir = 0;
+    child.blocked_needs_reply = false;
+    child.blocked_xcore = false;
+    child.pending_ipc_done = false;
+    child.pending_ipc_status = 0;
+    child.pending_ipc_svc = 0;
+    child.owned_page_count = 0;
+    child.shm_mask = 0;
+    child.cpu_ticks = 0;
+    child.switches = 0;
+    child.sleep_until_tick = 0;
+    child.alarm_tick = 0;
+    child.blocked_futex_va = 0;
+    child.heap_next = parent->heap_next;
+    child.is_server = false;
+    child.is_thread = false;
+    child.state = TaskState::kUnused;
+
+    for (size_t i = 0; i < parent->owned_page_count; ++i) {
+        if (parent->owned_pages[i] == 0) continue;
+        const hal::PhysAddr cpa = g_pmm.alloc_page();
+        if (cpa == 0) {
+            reap_task(child);
+            return abi::kErrNoMem;
+        }
+        if (!g_hal->copy_from_user(g_fork_page_buf, parent->owned_vas[i], page_sz)) {
+            g_pmm.free_page(cpa);
+            reap_task(child);
+            return abi::kErrPerm;
+        }
+        g_hal->phys_write(cpa, g_fork_page_buf, page_sz);
+        const uint32_t mflags = parent->owned_flags[i] != 0
+                                    ? static_cast<uint32_t>(parent->owned_flags[i])
+                                    : static_cast<uint32_t>(hal::kMapRead | hal::kMapWrite);
+        if (!g_hal->aspace_map_page(aspace, parent->owned_vas[i], cpa, mflags)) {
+            g_pmm.free_page(cpa);
+            reap_task(child);
+            return abi::kErrNoMem;
+        }
+        child.owned_pages[child.owned_page_count] = cpa;
+        child.owned_vas[child.owned_page_count] = parent->owned_vas[i];
+        child.owned_flags[child.owned_page_count] = static_cast<uint8_t>(mflags);
+        ++child.owned_page_count;
+    }
+
+    child.ctx = parent->ctx;
+    for (size_t i = 0; i < sizeof(child.name); ++i) child.name[i] = parent->name[i];
+    for (size_t i = 0; i <= parent->args_len; ++i) child.args[i] = parent->args[i];
+    child.args_len = parent->args_len;
+    for (size_t i = 0; i <= parent->env_len; ++i) child.env[i] = parent->env[i];
+    child.env_len = parent->env_len;
+    for (size_t i = 0; i <= parent->cwd_len; ++i) child.cwd[i] = parent->cwd[i];
+    child.cwd_len = parent->cwd_len;
+    for (size_t i = 0; i < kMaxTaskBinds; ++i) child.binds[i] = parent->binds[i];
+    for (size_t i = 0; i < kMaxFds; ++i) {
+        child.fds[i] = parent->fds[i];
+        if (child.fds[i].kind == FdKind::kPipeRead && child.fds[i].service_idx < kMaxPipes &&
+            g_pipes[child.fds[i].service_idx].active) {
+            ++g_pipes[child.fds[i].service_idx].read_open;
+        } else if (child.fds[i].kind == FdKind::kPipeWrite && child.fds[i].service_idx < kMaxPipes &&
+                   g_pipes[child.fds[i].service_idx].active) {
+            ++g_pipes[child.fds[i].service_idx].write_open;
+        }
+    }
+    child.state = TaskState::kRunnable;
+    *forked_child_out = &child;
+    return static_cast<int32_t>(child.id);
+}
+
+int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
+    if (t->is_thread) return abi::kErrInval;
+    const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
+    const uint8_t* elf_data = nullptr;
+    size_t elf_size = 0;
+    char name[32]{};
+    if (from_elf_buf) {
+        if (sqe.len < 52 || sqe.len > sizeof(g_elf_stage)) return abi::kErrInval;
+        if (!g_hal->copy_from_user(g_elf_stage, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return abi::kErrPerm;
+        elf_data = g_elf_stage;
+        elf_size = sqe.len;
+        static constexpr char kDyn[] = "elf-exec";
+        for (size_t i = 0; i < sizeof(kDyn); ++i) name[i] = kDyn[i];
+    } else {
+        if (sqe.len == 0 || sqe.len >= sizeof(name)) return abi::kErrInval;
+        if (!g_hal->copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return abi::kErrPerm;
+        name[sqe.len] = '\0';
+        const hal::BootModule* mod = find_module(*g_boot, name);
+        if (!mod) return abi::kErrNoEnt;
+        elf_data = mod->data;
+        elf_size = mod->size;
+    }
+    char args_buf[128]{};
+    size_t args_len = 0;
+    if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
+        args_len = static_cast<size_t>(sqe.aux[1]);
+        if (args_len >= sizeof(args_buf)) args_len = sizeof(args_buf) - 1;
+        if (!g_hal->copy_from_user(args_buf, static_cast<hal::VirtAddr>(sqe.aux[0]), args_len)) return abi::kErrPerm;
+        args_buf[args_len] = '\0';
+    }
+
+    const hal::AspaceId new_aspace = g_hal->aspace_create();
+    if (new_aspace == hal::kInvalidAspace) return abi::kErrNoMem;
+
+    const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, new_aspace, elf_data, elf_size);
+    if (!elf.ok) {
+        g_hal->aspace_destroy(new_aspace);
+        return abi::kErrInval;
+    }
+    const uint32_t page_sz = g_boot->page_size;
+    const hal::PhysAddr stack_pa = g_pmm.alloc_page();
+    if (stack_pa == 0) {
+        g_hal->aspace_destroy(new_aspace);
+        for (size_t i = 0; i < elf.page_count; ++i) g_pmm.free_page(elf.pages[i]);
+        return abi::kErrNoMem;
+    }
+    g_hal->phys_zero(stack_pa, page_sz);
+    const hal::VirtAddr stack_va = g_boot->user_vbase + g_boot->user_vsize - page_sz;
+    if (!g_hal->aspace_map_page(new_aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite)) {
+        g_pmm.free_page(stack_pa);
+        g_hal->aspace_destroy(new_aspace);
+        for (size_t i = 0; i < elf.page_count; ++i) g_pmm.free_page(elf.pages[i]);
+        return abi::kErrNoMem;
+    }
+
+    // Tear down the old address space while preserving PID, FDs, CWD, env, binds, and credentials!
+    const hal::AspaceId old_aspace = t->aspace;
+    g_hal->aspace_switch(new_aspace);
+    if (old_aspace != hal::kInvalidAspace) g_hal->aspace_destroy(old_aspace);
+    for (size_t i = 0; i < t->owned_page_count; ++i) {
+        if (t->owned_pages[i] != 0) g_pmm.free_page(t->owned_pages[i]);
+    }
+    release_task_shm(*t);
+
+    t->aspace = new_aspace;
+    t->owned_page_count = 0;
+    for (size_t i = 0; i < elf.page_count && t->owned_page_count < kMaxTaskPages; ++i) {
+        t->owned_pages[t->owned_page_count] = elf.pages[i];
+        t->owned_vas[t->owned_page_count] = elf.vas[i];
+        t->owned_flags[t->owned_page_count] = elf.flags[i];
+        ++t->owned_page_count;
+    }
+    if (t->owned_page_count < kMaxTaskPages) {
+        t->owned_pages[t->owned_page_count] = stack_pa;
+        t->owned_vas[t->owned_page_count] = stack_va;
+        t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
+        ++t->owned_page_count;
+    }
+    t->heap_next = g_boot->user_vbase + 0x140000;
+    size_t nlen = 0;
+    while (nlen + 1 < sizeof(t->name) && name[nlen] != '\0') { t->name[nlen] = name[nlen]; ++nlen; }
+    t->name[nlen] = '\0';
+    for (size_t i = 0; i <= args_len; ++i) t->args[i] = args_buf[i];
+    t->args_len = args_len;
+
+    const hal::Word entry_arg = static_cast<hal::Word>(t->id | ((sqe.op_flags & 0xFFu) << 16));
+    g_hal->task_init_context(&t->ctx, elf.entry, stack_va + page_sz - 16, entry_arg);
+    g_hal->task_set_current(&t->ctx, t->aspace);
+    *entry_arg_out = entry_arg;
+    return abi::kErrOk;
 }
 
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
@@ -3153,6 +3350,9 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             return abi::kErrOk;
         }
+        case abi::OpCode::kFork:
+        case abi::OpCode::kExec:
+            return abi::kErrNotImpl;
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
@@ -3182,12 +3382,33 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 
     intptr_t processed = 0;
     bool should_resched = false;
+    Task* forked_child = nullptr;
+    uint32_t fork_cq_idx = 0;
     while (ring.sq_head != ring.sq_tail && !should_resched) {
         const uint32_t sq_idx = ring.sq_head & ring.mask;
         const abi::Sqe sqe = ring.sq[sq_idx];
         ++ring.sq_head;
 
-        const int32_t res = dispatch_sqe(t, sqe, &should_resched);
+        if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kExec) {
+            hal::Word exec_arg = 0;
+            const int32_t eres = handle_exec(t, sqe, &exec_arg);
+            if (eres == abi::kErrOk) {
+                return static_cast<intptr_t>(exec_arg);
+            }
+            const uint32_t cq_idx = ring.cq_tail & ring.mask;
+            ring.cq[cq_idx] = abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
+            ++ring.cq_tail;
+            ++processed;
+            continue;
+        }
+
+        int32_t res = 0;
+        if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
+            res = handle_fork(t, &forked_child);
+            fork_cq_idx = ring.cq_tail & ring.mask;
+        } else {
+            res = dispatch_sqe(t, sqe, &should_resched);
+        }
 
         const uint32_t cq_idx = ring.cq_tail & ring.mask;
         ring.cq[cq_idx] = abi::Cqe{
@@ -3197,10 +3418,18 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         };
         ++ring.cq_tail;
         ++processed;
+        if (forked_child != nullptr) break;
     }
 
     if (!g_hal->copy_to_user(ring_user_addr, &ring, sizeof(ring))) {
         return abi::kErrPerm;
+    }
+    if (forked_child != nullptr) {
+        abi::IoRing child_ring = ring;
+        child_ring.cq[fork_cq_idx].result = 0;
+        g_hal->aspace_switch(forked_child->aspace);
+        g_hal->copy_to_user(ring_user_addr, &child_ring, sizeof(child_ring));
+        g_hal->aspace_switch(t->aspace);
     }
     if (should_resched) {
         schedule_next();
@@ -3645,11 +3874,13 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     for (size_t i = 0; i < loaded.page_count && t.owned_page_count < kMaxTaskPages; ++i) {
         t.owned_pages[t.owned_page_count] = loaded.pages[i];
         t.owned_vas[t.owned_page_count] = loaded.vas[i];
+        t.owned_flags[t.owned_page_count] = loaded.flags[i];
         ++t.owned_page_count;
     }
     if (t.owned_page_count < kMaxTaskPages) {
         t.owned_pages[t.owned_page_count] = stack_pa;
         t.owned_vas[t.owned_page_count] = stack_va;
+        t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
         ++t.owned_page_count;
     }
     size_t ni = 0;

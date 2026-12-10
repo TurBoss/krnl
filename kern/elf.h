@@ -11,6 +11,7 @@ struct ElfLoadResult {
     hal::VirtAddr max_vaddr;
     hal::PhysAddr pages[16];
     hal::VirtAddr vas[16];
+    uint8_t flags[16];
     size_t page_count;
 };
 

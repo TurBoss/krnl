@@ -189,6 +189,55 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // kFork + in-place kExec test mode (op_flags=10):
+    // 1. Creates a pipe p[2] and calls kFork.
+    // 2. Child (pid==0) writes "fork-ok" into p[1], closes p[0]/p[1], then calls kExec("hello", 2) in-place!
+    // 3. Parent (pid>0) closes p[1], reads "fork-ok" from p[0], waits for child (exit==0), exits 0!
+    if (mode == 10u) {
+        int32_t p[2] = {-1, -1};
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPipe, 0,
+                                               reinterpret_cast<uintptr_t>(p), sizeof(p), 0, 48)) != abi::kErrOk) {
+            usr::queue_exit(ring, 2);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 49));
+        if (pid < 0) {
+            usr::queue_exit(ring, 3);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        if (pid == 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(p[0]), 0, 0, 0, 50));
+            static constexpr char kMsg[] = "fork-ok";
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(p[1]),
+                                               reinterpret_cast<uintptr_t>(kMsg), sizeof(kMsg) - 1, 0, 51));
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(p[1]), 0, 0, 0, 52));
+            static constexpr char kMod[] = "hello";
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExec, 0, reinterpret_cast<uintptr_t>(kMod),
+                                               sizeof(kMod) - 1, 2u, 53));
+            usr::queue_exit(ring, 4);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(p[1]), 0, 0, 0, 54));
+        char rx[32]{};
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) {
+            n = usr::p9_read(ring, p[0], rx, sizeof(rx) - 1);
+        }
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(p[0]), 0, 0, 0, 55));
+        int32_t rc = abi::kErrAgain;
+        while (rc == abi::kErrAgain) {
+            rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 56));
+        }
+        const bool ok = (n == 7 && rx[0] == 'f' && rx[1] == 'o' && rx[2] == 'r' && rx[3] == 'k' &&
+                         rx[4] == '-' && rx[5] == 'o' && rx[6] == 'k' && rc == 0);
+        usr::queue_exit(ring, ok ? 0u : 5u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));

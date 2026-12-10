@@ -99,6 +99,7 @@ bool load_segment(const hal::HalOps& ops,
         if (res.page_count < 16) {
             res.pages[res.page_count] = pa;
             res.vas[res.page_count] = static_cast<hal::VirtAddr>(page_va);
+            res.flags[res.page_count] = static_cast<uint8_t>(map_flags);
             ++res.page_count;
         }
 
@@ -128,7 +129,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                        hal::AspaceId aspace,
                        const uint8_t* elf_data,
                        size_t elf_size) {
-    ElfLoadResult res{false, 0, 0, {}, {}, 0};
+    ElfLoadResult res{false, 0, 0, {}, {}, {}, 0};
     if (!elf_data || elf_size < 16) {
         return res;
     }
