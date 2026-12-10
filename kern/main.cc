@@ -1862,12 +1862,40 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (g_boot->blk_mmio_phys != 0) { puts("mmio="); putx(g_boot->blk_mmio_phys); }
             else { puts("pci_io="); putx(g_boot->blk_io_port); }
             puts(",irq="); putu(g_boot->blk_irq); putc(')');
+        } else {
+            for (size_t i = 0; i < g_pci_dev_count; ++i) {
+                const PciDevice& d = g_pci_devs[i];
+                if (d.vendor == abi::kPciVendVirtio &&
+                    (d.device == abi::kPciDevVirtioBlkLegacy || d.device == abi::kPciDevVirtioBlkModern)) {
+                    puts(" virtio-blk(pci=");
+                    putx(d.bar0_addr);
+                    puts(",irq="); putu(d.irq); putc(')');
+                    break;
+                }
+            }
         }
         if (g_boot->net_mmio_phys != 0 || g_boot->net_io_port != 0) {
             puts(" virtio-net(");
             if (g_boot->net_mmio_phys != 0) { puts("mmio="); putx(g_boot->net_mmio_phys); }
             else { puts("pci_io="); putx(g_boot->net_io_port); }
             puts(",irq="); putu(g_boot->net_irq); putc(')');
+        } else {
+            for (size_t i = 0; i < g_pci_dev_count; ++i) {
+                const PciDevice& d = g_pci_devs[i];
+                if (d.vendor == abi::kPciVendVirtio &&
+                    (d.device == abi::kPciDevVirtioNetLegacy || d.device == abi::kPciDevVirtioNetModern)) {
+                    puts(" virtio-net(pci=");
+                    putx(d.bar0_addr);
+                    puts(",irq="); putu(d.irq); putc(')');
+                    break;
+                }
+                if (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000) {
+                    puts(" e1000-net(pci=");
+                    putx(d.bar0_addr);
+                    puts(",irq="); putu(d.irq); putc(')');
+                    break;
+                }
+            }
         }
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
@@ -2727,14 +2755,23 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.virtio     = d.virtio;
                 const uint32_t map_bar = (d.virtio.valid && d.virtio.bar_idx == 4 && d.bar4_addr != 0)
                     ? d.bar4_addr : (!d.bar0_is_io ? d.bar0_addr : 0u);
+                if (g_hal->pci_read32 && g_hal->pci_write32) {
+                    const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
+                    const uint32_t need = 0x04u | (d.bar0_is_io ? 0x01u : 0x02u);
+                    const uint32_t next_cs = (cs | need) & ~(1u << 10);
+                    if (next_cs != cs) {
+                        g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
+                    }
+                }
                 if (d.bar0_addr != 0 && d.bar0_is_io) {
                     g_hal->task_grant_io(&t->ctx);
                 }
                 if (map_bar != 0) {
                     const hal::PhysAddr page_pa = static_cast<hal::PhysAddr>(map_bar) & ~0xFFFULL;
                     const uint64_t sub_off = static_cast<uint64_t>(map_bar) & 0xFFFULL;
-                    const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 16384u;
-                    const size_t np = (d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u;
+                    const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 32768u;
+                    const size_t np = (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000)
+                        ? 8u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u);
                     for (size_t p = 0; p < np; ++p) {
                         if (!g_hal->aspace_map_page(t->aspace, mmio_va + p * 4096u, page_pa + p * 4096u,
                                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {

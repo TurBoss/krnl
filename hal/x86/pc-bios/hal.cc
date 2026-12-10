@@ -608,10 +608,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .shutdown = shutdown,
     };
 
-    uint32_t blk_irq = 0;
-    uint32_t net_irq = 0;
-    const uint32_t blk_io = probe_virtio_pci_io(0x1001, &blk_irq);
-    const uint32_t net_io = probe_virtio_pci_io(0x1000, &net_irq);
+    (void)&probe_virtio_pci_io;
 
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
@@ -634,10 +631,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .console_phys = 0,
         .blk_mmio_phys = 0,
         .net_mmio_phys = 0,
-        .blk_io_port = blk_io,
-        .net_io_port = net_io,
-        .blk_irq = blk_irq,
-        .net_irq = net_irq,
+        .blk_io_port = 0,
+        .net_io_port = 0,
+        .blk_irq = 0,
+        .net_irq = 0,
         .arch_name = "i386",
         .platform_name = "pc-bios",
     };

@@ -618,10 +618,13 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .shutdown = shutdown,
     };
 
-    uint32_t blk_irq = 0;
-    uint32_t net_irq = 0;
-    const uint32_t blk_io = probe_virtio_pci_io(0x1001, &blk_irq);
-    const uint32_t net_io = probe_virtio_pci_io(0x1000, &net_irq);
+    // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.
+    const uint32_t piix_id = pci_read32(0, 1, 0, 0x00);
+    if ((piix_id & 0xFFFFu) == 0x8086u) {
+        pci_write32(0, 1, 0, 0x60, 0x0B0B0B0Bu);
+        outb(0x4D1, static_cast<uint8_t>(inb(0x4D1) | 0x08u));
+    }
+    (void)&probe_virtio_pci_io;
 
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
@@ -644,10 +647,10 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .console_phys = 0,
         .blk_mmio_phys = 0,
         .net_mmio_phys = 0,
-        .blk_io_port = blk_io,
-        .net_io_port = net_io,
-        .blk_irq = blk_irq,
-        .net_irq = net_irq,
+        .blk_io_port = 0,
+        .net_io_port = 0,
+        .blk_irq = 0,
+        .net_irq = 0,
         .arch_name = "x86_64",
         .platform_name = "efi",
     };
