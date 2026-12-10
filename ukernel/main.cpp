@@ -1,4 +1,5 @@
 #include "abi/ring.hpp"
+#include "abi/syscall.hpp"
 #include "hal/hal.hpp"
 
 namespace {
@@ -23,8 +24,9 @@ void kwrite_uint(uint64_t value) {
         return;
     }
     while (value > 0) {
-        buf[i++] = static_cast<char>('0' + (value % 10));
-        value /= 10;
+        uint32_t rem = 0;
+        value = abi::divmod_u64_u32(value, 10, &rem);
+        buf[i++] = static_cast<char>('0' + rem);
     }
     while (i > 0) {
         g_hal->console_putc(buf[--i]);
@@ -250,7 +252,7 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
                                           const hal::BootInfo& boot) {
     g_hal = &ops;
     // 100 Hz timer tick (10 ms interval).
-    g_tick_interval = boot.timer_freq_hz / 100;
+    g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
 
     kwrite("[ukernel] krnl booting on ");
     kwrite(boot.arch_name);

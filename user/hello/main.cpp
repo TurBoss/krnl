@@ -1,19 +1,9 @@
 #include "abi/ring.hpp"
+#include "abi/syscall.hpp"
 
 namespace {
 
 abi::IoRing g_ring;
-
-inline intptr_t sys_ring_enter(abi::IoRing* ring, uintptr_t flags) {
-    register uintptr_t a0 asm("a0") = reinterpret_cast<uintptr_t>(ring);
-    register uintptr_t a1 asm("a1") = flags;
-    register uintptr_t a7 asm("a7") = static_cast<uintptr_t>(abi::Syscall::kRingEnter);
-    asm volatile("ecall"
-                 : "+r"(a0)
-                 : "r"(a1), "r"(a7)
-                 : "memory");
-    return static_cast<intptr_t>(a0);
-}
 
 void ring_init(abi::IoRing& ring) {
     ring.sq_head = 0;
@@ -74,10 +64,10 @@ abi::Sqe make_sqe(abi::OpCode op,
 // Plan 9-style synchronous wrappers built on top of the io_uring-style ring.
 int32_t p9_open(const char* path, uint32_t flags) {
     ring_push(g_ring, make_sqe(abi::OpCode::kOpen, 0,
-                               reinterpret_cast<uint64_t>(path),
+                               reinterpret_cast<uintptr_t>(path),
                                static_cast<uint32_t>(cstr_len(path)),
                                flags, 1));
-    sys_ring_enter(&g_ring, 0);
+    abi::sys_ring_enter(&g_ring, 0);
 
     abi::Cqe cqe;
     return ring_pop_cqe(g_ring, cqe) ? cqe.result : abi::kErrInval;
@@ -85,9 +75,9 @@ int32_t p9_open(const char* path, uint32_t flags) {
 
 int32_t p9_read(int32_t fd, void* buf, size_t len) {
     ring_push(g_ring, make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
-                               reinterpret_cast<uint64_t>(buf),
+                               reinterpret_cast<uintptr_t>(buf),
                                static_cast<uint32_t>(len), 0, 2));
-    sys_ring_enter(&g_ring, 0);
+    abi::sys_ring_enter(&g_ring, 0);
 
     abi::Cqe cqe;
     return ring_pop_cqe(g_ring, cqe) ? cqe.result : abi::kErrInval;
@@ -95,7 +85,7 @@ int32_t p9_read(int32_t fd, void* buf, size_t len) {
 
 void queue_write(int32_t fd, const char* msg, uint64_t tag) {
     ring_push(g_ring, make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                               reinterpret_cast<uint64_t>(msg),
+                               reinterpret_cast<uintptr_t>(msg),
                                static_cast<uint32_t>(cstr_len(msg)), 0, tag));
 }
 
@@ -116,8 +106,9 @@ size_t format_uint(char* out, uint64_t value) {
         return 1;
     }
     while (value > 0) {
-        tmp[n++] = static_cast<char>('0' + (value % 10));
-        value /= 10;
+        uint32_t rem = 0;
+        value = abi::divmod_u64_u32(value, 10, &rem);
+        tmp[n++] = static_cast<char>('0' + rem);
     }
     for (size_t i = 0; i < n; ++i) {
         out[i] = tmp[n - 1 - i];
@@ -137,7 +128,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void user_main() {
     queue_write(cons_fd, "[user] Hello, world from U-mode!\n", 10);
     queue_write(cons_fd, "[user] Batched I/O via io_uring SQ/CQ + Plan 9 /dev/cons\n", 11);
     queue_write(cons_fd, "[user] Waiting for 3 timer ticks via /dev/ticks...\n", 12);
-    sys_ring_enter(&g_ring, 0);
+    abi::sys_ring_enter(&g_ring, 0);
 
     abi::Cqe cqe{};
     while (ring_pop_cqe(g_ring, cqe)) {
@@ -164,7 +155,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void user_main() {
     queue_close(ticks_fd, 21);
     queue_close(cons_fd, 22);
     queue_exit(0);
-    sys_ring_enter(&g_ring, 0);
+    abi::sys_ring_enter(&g_ring, 0);
 
     for (;;) {
     }

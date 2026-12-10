@@ -1,0 +1,48 @@
+#pragma once
+
+#include "abi/ring.hpp"
+
+namespace abi {
+
+inline intptr_t sys_ring_enter(IoRing* ring, uintptr_t flags) {
+#if defined(__riscv)
+    register uintptr_t a0 asm("a0") = reinterpret_cast<uintptr_t>(ring);
+    register uintptr_t a1 asm("a1") = flags;
+    register uintptr_t a7 asm("a7") = static_cast<uintptr_t>(Syscall::kRingEnter);
+    asm volatile("ecall"
+                 : "+r"(a0)
+                 : "r"(a1), "r"(a7)
+                 : "memory");
+    return static_cast<intptr_t>(a0);
+#elif defined(__i386__)
+    uintptr_t ret;
+    asm volatile("int $0x80"
+                 : "=a"(ret)
+                 : "a"(static_cast<uintptr_t>(Syscall::kRingEnter)),
+                   "b"(reinterpret_cast<uintptr_t>(ring)),
+                   "c"(flags)
+                 : "memory");
+    return static_cast<intptr_t>(ret);
+#else
+#error "Unsupported architecture for sys_ring_enter"
+#endif
+}
+
+// Portable 64-bit / 32-bit division without libgcc (__udivdi3/__umoddi3) on 32-bit targets.
+inline uint64_t divmod_u64_u32(uint64_t num, uint32_t den, uint32_t* rem_out = nullptr) {
+    uint64_t quot = 0;
+    uint64_t rem = 0;
+    for (int i = 63; i >= 0; --i) {
+        rem = (rem << 1) | ((num >> i) & 1ULL);
+        if (rem >= den) {
+            rem -= den;
+            quot |= (1ULL << i);
+        }
+    }
+    if (rem_out) {
+        *rem_out = static_cast<uint32_t>(rem);
+    }
+    return quot;
+}
+
+} // namespace abi

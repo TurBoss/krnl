@@ -1,5 +1,20 @@
-ARCH     ?= riscv64
-PLATFORM ?= qemu-virt
+ARCH ?= riscv64
+
+ifeq ($(ARCH),riscv64)
+  PLATFORM  ?= qemu-virt
+  TRIPLE    := riscv64-unknown-none-elf
+  ARCHFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
+  QEMU      := qemu-system-riscv64
+  QEMUFLAGS := -machine virt -nographic -bios default -m 128M
+else ifeq ($(ARCH),x86)
+  PLATFORM  ?= pc-bios
+  TRIPLE    := i686-unknown-none-elf
+  ARCHFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  QEMU      := qemu-system-i386
+  QEMUFLAGS := -machine pc -nographic -no-reboot -m 128M
+else
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, x86)
+endif
 
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR   := hal/$(ARCH)/$(PLATFORM)
@@ -8,15 +23,6 @@ TARGET    := $(BUILD_DIR)/krnl.elf
 CXX := clang++
 AS  := clang
 LD  := ld.lld
-
-ifeq ($(ARCH),riscv64)
-  TRIPLE    := riscv64-unknown-none-elf
-  ARCHFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
-  QEMU      := qemu-system-riscv64
-  QEMUFLAGS := -machine virt -nographic -bios default -m 128M
-else
-  $(error Unsupported ARCH=$(ARCH))
-endif
 
 COMMON_FLAGS := \
 	--target=$(TRIPLE) \
@@ -77,11 +83,11 @@ $(BUILD_DIR)/ukernel/mem.o: ukernel/mem.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ukernel/main.o: ukernel/main.cpp include/hal/hal.hpp include/abi/ring.hpp
+$(BUILD_DIR)/ukernel/main.o: ukernel/main.cpp include/hal/hal.hpp include/abi/ring.hpp include/abi/syscall.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/user/hello.o: user/hello/main.cpp include/abi/ring.hpp
+$(BUILD_DIR)/user/hello.o: user/hello/main.cpp include/abi/ring.hpp include/abi/syscall.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
