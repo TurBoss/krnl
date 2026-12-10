@@ -52,6 +52,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] big' \
         '\[sh\] \$ exectest' \
         '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
+        '\[sh\] \$ smptest' \
+        '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
         '\[sh\] \$ stat /fs/sub' \
@@ -92,6 +94,12 @@ for arch in "${TARGETS[@]}"; do
         fi
         if ! echo "${out}" | grep -Eq "xcore_ipc=[1-9]"; then
             echo "FAIL (${arch}): missing cross-core IPC replies"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "\[smp\] core 1 dynamically executed & reaped task #[0-9]+ \(c1_pmm_free=16\)"; then
+            echo "FAIL (${arch}): missing dynamic Core 1 kSpawn & reap"
             echo "--- Full output ---"
             echo "${out}"
             exit 1

@@ -63,6 +63,7 @@ enum CapBits : uint32_t {
 
 inline constexpr uint32_t kSpawnNoCaps = 1u << 8; // op_flags bit: attenuate child caps to 0
 inline constexpr uint32_t kSpawnElfBuf = 1u << 9; // op_flags bit: addr/len is raw ELF binary in user memory
+inline constexpr uint32_t kSpawnCore1  = 1u << 10;// op_flags bit: schedule dynamically on Core 1 (SMP)
 
 enum ConsoleDevKind : uint32_t {
     kConsole16550Mmio      = 1,

@@ -102,6 +102,34 @@ uint32_t g_core1_task_ready = 0;
 uint32_t g_core1_u_done = 0;
 uint32_t g_core1_u_syscalls = 0;
 
+// Lock-free per-core PMM free-page cache for Core 1 (zero contention with Core 0 g_pmm).
+struct CorePmmCache {
+    static constexpr size_t kCap = 16;
+    hal::PhysAddr pages[kCap];
+    size_t count;
+
+    hal::PhysAddr alloc_page() {
+        if (count == 0) return 0;
+        return pages[--count];
+    }
+    bool free_page(hal::PhysAddr pa) {
+        if (pa == 0 || count >= kCap) return false;
+        pages[count++] = pa;
+        return true;
+    }
+};
+
+CorePmmCache g_c1_pmm{};
+struct RemoteExitRecord {
+    bool valid;
+    uint32_t tid;
+    uint32_t exit_code;
+    hal::AspaceId aspace;
+    hal::PhysAddr pages[16];
+    size_t page_count;
+};
+RemoteExitRecord g_c1_remote_rec{};
+
 void kwrite(const char* s) {
     size_t len = 0;
     while (s[len] != '\0') {
@@ -272,6 +300,7 @@ struct alignas(64) Core1State {
 
 Task g_tasks[kMaxTasks];
 Core1State g_c1; // Independent local scheduler & service table on Core 1
+Task g_xcore_spawn_task; // Handoff slot for dynamic Core 1 kSpawn
 ServiceEndpoint g_services[kMaxServices];
 NamespaceBind g_binds[kMaxBinds];
 Pipe g_pipes[kMaxPipes];
@@ -329,6 +358,7 @@ void wake_task_waiters(uint32_t exited_tid) {
             g_tasks[i].blocked_wait_tid == static_cast<int32_t>(exited_tid)) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_wait_tid = -1;
+            g_tasks[i].blocked_xcore = false;
         }
     }
 }
@@ -381,6 +411,27 @@ void c0_drain_ic_ring() {
             ++g_ipc_replies;
             ++g_xcore_ipc_replies;
             wake_req_waiters(msg.payload, static_cast<int32_t>(msg.reserved));
+        } else if (msg.kind == 7) { // kTaskExited from dynamically spawned Core 1 task
+            g_c1_remote_rec.valid = true;
+            g_c1_remote_rec.tid = msg.payload;
+            g_c1_remote_rec.exit_code = msg.reserved;
+            if (g_c1_remote_rec.aspace != hal::kInvalidAspace) {
+                g_hal->aspace_destroy(g_c1_remote_rec.aspace);
+                g_c1_remote_rec.aspace = hal::kInvalidAspace;
+            }
+            for (size_t i = 0; i < g_c1_remote_rec.page_count; ++i) {
+                if (g_c1_remote_rec.pages[i] != 0) {
+                    g_pmm.free_page(g_c1_remote_rec.pages[i]);
+                    g_c1_remote_rec.pages[i] = 0;
+                }
+            }
+            g_c1_remote_rec.page_count = 0;
+            kwrite("[smp] core 1 dynamically executed & reaped task #");
+            kwrite_uint(msg.payload);
+            kwrite(" (c1_pmm_free=");
+            kwrite_uint(g_c1_pmm.count);
+            kwrite(")\n");
+            wake_task_waiters(msg.payload);
         }
     }
 }
@@ -421,7 +472,10 @@ void schedule_next() {
         if (abi::atomic_load_acq(&g_core1_online) != 0) {
             bool waiting_req = false;
             for (size_t i = 0; i < g_task_count; ++i) {
-                if (g_tasks[i].state == TaskState::kBlocked && g_tasks[i].blocked_xcore) {
+                if (g_tasks[i].state == TaskState::kBlocked &&
+                    (g_tasks[i].blocked_xcore ||
+                     (g_tasks[i].blocked_wait_tid >= 0 &&
+                      static_cast<uint32_t>(g_tasks[i].blocked_wait_tid) == g_c1_remote_rec.tid))) {
                     waiting_req = true;
                     break;
                 }
@@ -1403,6 +1457,61 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         ? (caller->caps & sqe.handle)
         : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : caller->caps);
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 16));
+
+    // Dynamic multi-kernel spawn onto Core 1 when kSpawnCore1 is set on SMP systems.
+    if (!from_elf_buf && (sqe.op_flags & abi::kSpawnCore1) != 0 &&
+        abi::atomic_load_acq(&g_core1_online) != 0) {
+        const hal::BootModule* mod = find_module(*g_boot, name);
+        if (!mod) return abi::kErrNoEnt;
+        const hal::AspaceId aspace = g_hal->aspace_create();
+        if (aspace == hal::kInvalidAspace) return abi::kErrNoMem;
+        const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size);
+        if (!elf.ok) {
+            g_hal->aspace_destroy(aspace);
+            return abi::kErrNoMem;
+        }
+        const hal::PhysAddr stack_pa = g_pmm.alloc_page();
+        if (stack_pa == 0) {
+            g_hal->aspace_destroy(aspace);
+            return abi::kErrNoMem;
+        }
+        g_hal->phys_zero(stack_pa, g_boot->page_size);
+        const hal::VirtAddr stack_va = g_boot->user_vbase + g_boot->user_vsize - g_boot->page_size;
+        g_hal->aspace_map_page(aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite);
+
+        g_c1_remote_rec.valid = false;
+        g_c1_remote_rec.tid = new_id;
+        g_c1_remote_rec.exit_code = 0;
+        g_c1_remote_rec.aspace = aspace;
+        g_c1_remote_rec.page_count = 0;
+        for (size_t i = 0; i < elf.page_count && g_c1_remote_rec.page_count < 16; ++i) {
+            g_c1_remote_rec.pages[g_c1_remote_rec.page_count++] = elf.pages[i];
+        }
+        if (g_c1_remote_rec.page_count < 16) {
+            g_c1_remote_rec.pages[g_c1_remote_rec.page_count++] = stack_pa;
+        }
+
+        g_xcore_spawn_task = Task{};
+        g_xcore_spawn_task.aspace = aspace;
+        g_xcore_spawn_task.id = new_id;
+        g_xcore_spawn_task.caps = child_caps;
+        g_xcore_spawn_task.is_server = false;
+        g_xcore_spawn_task.state = TaskState::kRunnable;
+        g_xcore_spawn_task.blocked_svc_idx = -1;
+        g_hal->task_init_context(&g_xcore_spawn_task.ctx, elf.entry,
+                                 stack_va + g_boot->page_size - 16, entry_arg);
+        g_next_task_id = new_id + 1;
+
+        g_ic_to_core1.push(InterCoreMsg{
+            .kind = 6, // kSpawnTask on Core 1
+            .from_cpu = g_boot->boot_cpu_id,
+            .payload = new_id,
+            .reserved = 0,
+        });
+        g_hal->ipi_send(g_sec_cpu_id);
+        return static_cast<int32_t>(new_id);
+    }
+
     const bool ok = from_elf_buf
         ? spawn_elf_bytes(*g_boot, new_id, name, g_elf_stage, sqe.len, child_caps, false, entry_arg, caller)
         : spawn_elf_task(*g_boot, new_id, name, child_caps, false, entry_arg, caller);
@@ -1441,6 +1550,20 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle;
     if (target_id == t->id) {
         return abi::kErrInval;
+    }
+    c0_drain_ic_ring();
+    if (g_c1_remote_rec.tid == target_id && g_c1_remote_rec.tid != 0) {
+        if (g_c1_remote_rec.valid) {
+            const int32_t code = static_cast<int32_t>(g_c1_remote_rec.exit_code);
+            g_c1_remote_rec.valid = false;
+            g_c1_remote_rec.tid = 0;
+            return code;
+        }
+        t->state = TaskState::kBlocked;
+        t->blocked_wait_tid = static_cast<int32_t>(target_id);
+        t->blocked_xcore = true;
+        *should_resched = true;
+        return abi::kErrAgain;
     }
     Task* child = find_task_by_id(target_id);
     if (!child) {
@@ -1684,6 +1807,13 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 void c1_drain_ic_ring() {
     InterCoreMsg msg{};
     while (g_ic_to_core1.pop(msg)) {
+        if (msg.kind == 6) { // kSpawnTask dynamically on Core 1
+            size_t slot = 2;
+            if (g_c1.task_count < 3) g_c1.task_count = 3;
+            g_c1.tasks[slot] = g_xcore_spawn_task;
+            g_c1.tasks[slot].state = TaskState::kRunnable;
+            continue;
+        }
         uint32_t reply_val = msg.payload + 1;
         if (msg.kind == 3) { // kRemoteRead
             reply_val = ++g_core1_remote_reads;
@@ -1851,6 +1981,15 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
             res = abi::kErrOk;
         } else if (op == abi::OpCode::kExit) {
             t->state = TaskState::kExited;
+            if (!t->is_server && t->id != 100) {
+                g_ic_to_core0.push(InterCoreMsg{
+                    .kind = 7, // kTaskExited
+                    .from_cpu = 1,
+                    .payload = t->id,
+                    .reserved = sqe.op_flags,
+                });
+                g_hal->ipi_send(g_boot->boot_cpu_id);
+            }
             should_resched = true;
         } else {
             res = abi::kErrNotImpl;
@@ -2097,6 +2236,11 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     hal::AspaceId tmpfs_c1_aspace = hal::kInvalidAspace;
     hal::VirtAddr tmpfs_c1_entry = 0;
     if (boot.cpu_count > 1 && ops.cpu_start(g_sec_cpu_id, secondary_kernel_main)) {
+        // Pre-populate Core 1's lock-free local PMM page cache.
+        for (size_t i = 0; i < CorePmmCache::kCap; ++i) {
+            const hal::PhysAddr p = g_pmm.alloc_page();
+            if (p != 0) g_c1_pmm.free_page(p);
+        }
         while (abi::atomic_load_acq(&g_core1_online) == 0) {
         }
 

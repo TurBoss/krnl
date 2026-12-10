@@ -207,6 +207,22 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         write_path(ring, shm_id, shm_buf, "/tmp/note", "hello from Plan 9 tmpfs!");
     } else if (cmd_eq(cmd, "ping 10.0.2.2")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/ping");
+    } else if (cmd_eq(cmd, "smptest")) {
+        static constexpr char kMod[] = "hello";
+        const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                 reinterpret_cast<uintptr_t>(kMod),
+                                                                 sizeof(kMod) - 1,
+                                                                 2u | abi::kSpawnCore1, 89));
+        int32_t exit_code = -1;
+        if (child >= 0) exit_code = usr::wait(ring, child);
+        pos = 0;
+        pos = usr::append_str(line, pos, (exit_code == 0) ? "[sh] smp_spawn OK (tid=" : "[sh] smp_spawn FAIL (tid=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(child >= 0 ? child : 0));
+        pos = usr::append_str(line, pos, ", exit=");
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(exit_code >= 0 ? exit_code : 99));
+        pos = usr::append_str(line, pos, ")\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "captest")) {
         static constexpr char kMod[] = "hello";
         const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -623,6 +639,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /fs");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /fs/sub");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "exectest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).
