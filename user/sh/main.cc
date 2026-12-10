@@ -26,6 +26,8 @@ bool starts_with(const char* s, const char* pfx) {
 }
 
 size_t g_tx_off = 0;
+uint32_t g_tx_shm_id = 0;
+char* g_tx_shm_buf = nullptr;
 int32_t g_last_bg_pid = -1;
 
 uint32_t parse_u32(const char* s) {
@@ -38,17 +40,19 @@ uint32_t parse_u32(const char* s) {
 }
 
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
+    const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
+    char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
     const size_t off = g_tx_off;
-    g_tx_off = (g_tx_off + 256) & 2047; // Ring-slot non-overlapping 256 B chunks in 4 KiB SHM page
+    g_tx_off = (g_tx_off + 256) & 4095; // 16 non-overlapping 256 B chunks matching kServiceQueueCap=16
     size_t n = 0;
     while (s[n] != '\0' && n < 240) {
-        shm_buf[off + n] = s[n];
+        sbuf[off + n] = s[n];
         ++n;
     }
     abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
                                 0, static_cast<uint32_t>(n), 0, 50);
     zc.flags = abi::kSqeFlagShm;
-    zc.aux[0] = shm_id;
+    zc.aux[0] = sid;
     zc.offset = off;
     while (usr::ring_call(ring, zc) == abi::kErrAgain) {}
 }
@@ -285,9 +289,9 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
             }
         }
-    } else if (cmd_eq(cmd, "ls /fs")) {
+    } else if (cmd_eq(cmd, "ls /fs") || cmd_eq(cmd, "ls /fs/")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");
-    } else if (starts_with(cmd, "ls /fs/") && cmd[7] != '\0') {
+    } else if (starts_with(cmd, "ls ") && cmd[3] != '\0') {
         cat_path(ring, cons_fd, shm_id, shm_buf, cmd + 3);
     } else if (starts_with(cmd, "cp ") && cmd[3] != '\0') {
         const char* p = cmd + 3;
@@ -902,6 +906,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id), shm_va, 4096, 0, 11));
     char* shm_buf = reinterpret_cast<char*>(shm_va);
 
+    const int32_t tx_shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 12));
+    if (tx_shm_id > 0) {
+        const uintptr_t tx_va = shm_va + 4096;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(tx_shm_id), tx_va, 4096, 0, 13)) == 0) {
+            g_tx_shm_id = static_cast<uint32_t>(tx_shm_id);
+            g_tx_shm_buf = reinterpret_cast<char*>(tx_va);
+        }
+    }
+
 #ifdef KRNL_INTERACTIVE
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
              "\n[sh] krnl Plan 9 interactive shell (type 'help', or 'exit' to shutdown)\n");
@@ -1003,6 +1016,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/time");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "sleep 20");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/5/status");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /proc");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 #endif

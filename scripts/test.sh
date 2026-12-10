@@ -13,6 +13,8 @@ for arch in "${TARGETS[@]}"; do
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
 
+    # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
+    sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
     for pattern in \
         "\[kern\] krnl booting on" \
         "\[kern\] spawned task #0 \(cons-srv\)" \
@@ -71,12 +73,14 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
         '\[sh\] pid=5 name=sh state=R core=0 pages=[0-9]+ caps=0x[0-9a-f]+' \
+        '\[sh\] ps mounts args 0/ ' \
+        '\[sh\] .*ticks time bus' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \
         "\[kern\] all client tasks exited"
     do
-        if ! echo "${out}" | grep -Eq "${pattern}"; then
+        if ! echo "${out}" | grep -Eq "${pattern}" && ! echo "${sh_out}" | grep -Eq "${pattern}"; then
             echo "FAIL (${arch}): missing expected pattern: ${pattern}"
             echo "--- Full output ---"
             echo "${out}"
@@ -160,7 +164,7 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "wire_tcp=1 tx=14"; then
+        if ! echo "${out}" | grep -Eq "wire_tcp=1 tx=14" && ! echo "${sh_out}" | grep -Eq "wire_tcp=1 tx=14"; then
             echo "FAIL (${arch}): missing real wire IPv4/TCP segment output"
             echo "--- Full output ---"
             echo "${out}"
