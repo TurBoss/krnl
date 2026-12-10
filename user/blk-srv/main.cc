@@ -1,4 +1,5 @@
 #include "../../include/abi/endian.h"
+#include "../../include/abi/pci.h"
 #include "../common/ring_client.h"
 
 namespace {
@@ -121,7 +122,10 @@ struct VirtioBlkDev {
     bool ready = false;
     bool is_pci = false;
     bool is_pci_mmio = false;
+    bool is_pci_modern = false;
     uintptr_t mmio = 0;
+    uintptr_t modern_notify = 0;
+    uintptr_t modern_isr = 0;
     uint16_t io_port = 0;
     uintptr_t dma_va = 0;
     uint64_t dma_pa = 0;
@@ -252,8 +256,61 @@ struct VirtioBlkDev {
         return true;
     }
 
+    bool init_pci_modern(abi::IoRing& ring, uintptr_t bar_va, const abi::VirtioPciCaps& caps, uintptr_t va) {
+        if (!caps.valid || bar_va == 0) return false;
+        is_pci = false;
+        is_pci_mmio = false;
+        is_pci_modern = true;
+        const uintptr_t cfg = bar_va + caps.common_off;
+        mmio = cfg;
+        modern_isr = bar_va + caps.isr_off;
+        dma_va = va;
+        qsz = 8;
+        avail_off = 0x100;
+        used_off = 0x200;
+        buf_off = 0x400;
+
+        uint64_t pa = 0;
+        abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096, 0, 101);
+        dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+        if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return false;
+        dma_pa = pa;
+
+        pci_mmio_w8(cfg + 0x14, 0); // Reset
+        mb();
+        pci_mmio_w8(cfg + 0x14, 1u | 2u); // ACK | DRIVER
+        pci_mmio_w32(cfg + 0x08, 0); // driver_feature_select = 0
+        pci_mmio_w32(cfg + 0x0C, 0); // driver_feature = 0
+        pci_mmio_w32(cfg + 0x08, 1); // driver_feature_select = 1
+        pci_mmio_w32(cfg + 0x0C, 1u); // VIRTIO_F_VERSION_1
+        pci_mmio_w8(cfg + 0x14, 1u | 2u | 8u); // FEATURES_OK
+        if ((pci_mmio_r8(cfg + 0x14) & 8u) == 0) return false;
+
+        pci_mmio_w16(cfg + 0x16, 0); // queue_select = 0
+        if (pci_mmio_r16(cfg + 0x18) < 8) return false;
+        pci_mmio_w16(cfg + 0x18, 8); // queue_size = 8
+        const uint16_t notify_off = pci_mmio_r16(cfg + 0x1E);
+        modern_notify = bar_va + caps.notify_off + static_cast<uintptr_t>(notify_off) * caps.notify_mult;
+
+        const uint64_t desc_pa  = dma_pa + 0x000;
+        const uint64_t avail_pa = dma_pa + avail_off;
+        const uint64_t used_pa  = dma_pa + used_off;
+        pci_mmio_w32(cfg + 0x20, static_cast<uint32_t>(desc_pa));
+        pci_mmio_w32(cfg + 0x24, static_cast<uint32_t>(desc_pa >> 32));
+        pci_mmio_w32(cfg + 0x28, static_cast<uint32_t>(avail_pa));
+        pci_mmio_w32(cfg + 0x2C, static_cast<uint32_t>(avail_pa >> 32));
+        pci_mmio_w32(cfg + 0x30, static_cast<uint32_t>(used_pa));
+        pci_mmio_w32(cfg + 0x34, static_cast<uint32_t>(used_pa >> 32));
+        pci_mmio_w16(cfg + 0x1C, 1); // queue_enable = 1
+        pci_mmio_w8(cfg + 0x14, 1u | 2u | 8u | 4u); // DRIVER_OK
+        ready = true;
+        return true;
+    }
+
     void notify_queue0() {
-        if (is_pci_mmio) {
+        if (is_pci_modern) {
+            pci_mmio_w16(modern_notify, 0);
+        } else if (is_pci_mmio) {
             pci_mmio_w16(mmio + 0x10, 0);
         } else if (is_pci) {
 #if defined(__i386__) || defined(__x86_64__)

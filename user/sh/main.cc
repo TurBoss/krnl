@@ -1721,6 +1721,18 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             q0.aux[0] = first_bdf;
             const int32_t r0 = usr::ring_call(ring, q0);
             if (r0 != 0 || d0.present == 0 || d0.vendor == 0) handle_ok = false;
+            // Verify scoped PCI config space read (kDevMap op_flags=4, offset 0x00).
+            uint32_t cfg_id = 0;
+            abi::Sqe qc = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                        reinterpret_cast<uintptr_t>(&cfg_id),
+                                        sizeof(cfg_id), 4, 92);
+            qc.aux[0] = first_bdf;
+            qc.aux[1] = 0x00;
+            if (usr::ring_call(ring, qc) != 0 ||
+                static_cast<uint16_t>(cfg_id & 0xFFFFu) != d0.vendor ||
+                static_cast<uint16_t>((cfg_id >> 16) & 0xFFFFu) != d0.device) {
+                handle_ok = false;
+            }
         }
     }
     char out[96];

@@ -261,7 +261,9 @@ struct PciDevice {
     uint32_t bar0;
     uint32_t bar0_addr;
     uint32_t bar0_size;
+    uint32_t bar4_addr;
     uint32_t owner_pid;
+    abi::VirtioPciCaps virtio;
     char     driver[16];
 };
 
@@ -333,7 +335,40 @@ void enumerate_pci_bus() {
             d.bar0          = bar0;
             d.bar0_addr     = bar0_addr;
             d.bar0_size     = bar0_size;
+            d.bar4_addr     = (hdr_type == 0) ? (g_hal->pci_read32(0, slot, func, 0x20) & ~0xFu) : 0u;
+            d.owner_pid     = 0;
+            d.virtio        = abi::VirtioPciCaps{};
             d.driver[0]     = '\0';
+
+            // Parse VirtIO-PCI Modern vendor-specific capability list (Cap ID 0x09).
+            if (vend == abi::kPciVendVirtio && caps_ptr != 0) {
+                uint8_t cp = caps_ptr;
+                for (int hops = 0; hops < 24 && cp >= 0x40u; ++hops) {
+                    const uint32_t w0 = g_hal->pci_read32(0, slot, func, cp);
+                    const uint8_t cap_id = static_cast<uint8_t>(w0 & 0xFFu);
+                    const uint8_t next   = static_cast<uint8_t>((w0 >> 8) & 0xFCu);
+                    const uint8_t cfg_ty = static_cast<uint8_t>((w0 >> 24) & 0xFFu);
+                    if (cap_id == abi::kPciCapIdVendor) {
+                        const uint32_t w1 = g_hal->pci_read32(0, slot, func, static_cast<uint8_t>(cp + 4));
+                        const uint8_t bar = static_cast<uint8_t>(w1 & 0xFFu);
+                        const uint32_t off = g_hal->pci_read32(0, slot, func, static_cast<uint8_t>(cp + 8));
+                        if (cfg_ty == abi::kVirtioPciCapCommonCfg) {
+                            d.virtio.bar_idx = bar;
+                            d.virtio.common_off = off;
+                            d.virtio.valid = 1;
+                        } else if (cfg_ty == abi::kVirtioPciCapNotifyCfg) {
+                            d.virtio.notify_off = off;
+                            d.virtio.notify_mult = g_hal->pci_read32(0, slot, func, static_cast<uint8_t>(cp + 16));
+                        } else if (cfg_ty == abi::kVirtioPciCapIsrCfg) {
+                            d.virtio.isr_off = off;
+                        } else if (cfg_ty == abi::kVirtioPciCapDeviceCfg) {
+                            d.virtio.dev_off = off;
+                        }
+                    }
+                    if (next == 0 || next == cp) break;
+                    cp = next;
+                }
+            }
         }
     }
 }
@@ -2611,11 +2646,9 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
-    if (sqe.op_flags == 3) {
-        // Scoped per-device PCI handle: sqe.aux[0] = encoded BDF (bus<<8 | slot<<3 | func).
-        if (sqe.len < sizeof(abi::PciDevInfo)) {
-            return abi::kErrInval;
-        }
+    if (sqe.op_flags == 3 || sqe.op_flags == 4) {
+        // op_flags == 3: scoped per-device PCI handle (BAR mapping + metadata).
+        // op_flags == 4: scoped PCI config space read32 (aux[0]=bdf, aux[1]=offset).
         const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
         const uint8_t bus  = static_cast<uint8_t>((bdf >> 8) & 0xFFu);
         const uint8_t slot = static_cast<uint8_t>((bdf >> 3) & 0x1Fu);
@@ -2631,6 +2664,18 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 if (!allowed) {
                     return abi::kErrPerm;
                 }
+                if (sqe.op_flags == 4) {
+                    if (sqe.len < sizeof(uint32_t) || !g_hal->pci_read32) return abi::kErrInval;
+                    const uint8_t reg = static_cast<uint8_t>(sqe.aux[1] & 0xFCu);
+                    const uint32_t val = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
+                    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &val, sizeof(val))) {
+                        return abi::kErrPerm;
+                    }
+                    return abi::kErrOk;
+                }
+                if (sqe.len < sizeof(abi::PciDevInfo)) {
+                    return abi::kErrInval;
+                }
                 abi::PciDevInfo info{};
                 info.vendor     = d.vendor;
                 info.device     = d.device;
@@ -2645,19 +2690,24 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.bar0_addr  = d.bar0_addr;
                 info.bar0_size  = d.bar0_size;
                 info.owner_pid  = d.owner_pid;
-                if (d.bar0_addr != 0) {
-                    if (d.bar0_is_io) {
-                        g_hal->task_grant_io(&t->ctx);
-                    } else {
-                        const hal::PhysAddr page_pa = static_cast<hal::PhysAddr>(d.bar0_addr) & ~0xFFFULL;
-                        const uint64_t sub_off = static_cast<uint64_t>(d.bar0_addr) & 0xFFFULL;
-                        const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 4096u;
-                        if (!g_hal->aspace_map_page(t->aspace, mmio_va, page_pa,
+                info.virtio     = d.virtio;
+                const uint32_t map_bar = (d.virtio.valid && d.virtio.bar_idx == 4 && d.bar4_addr != 0)
+                    ? d.bar4_addr : (!d.bar0_is_io ? d.bar0_addr : 0u);
+                if (d.bar0_addr != 0 && d.bar0_is_io) {
+                    g_hal->task_grant_io(&t->ctx);
+                }
+                if (map_bar != 0) {
+                    const hal::PhysAddr page_pa = static_cast<hal::PhysAddr>(map_bar) & ~0xFFFULL;
+                    const uint64_t sub_off = static_cast<uint64_t>(map_bar) & 0xFFFULL;
+                    const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 16384u;
+                    const size_t np = (d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u;
+                    for (size_t p = 0; p < np; ++p) {
+                        if (!g_hal->aspace_map_page(t->aspace, mmio_va + p * 4096u, page_pa + p * 4096u,
                                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
                             return abi::kErrNoMem;
                         }
-                        info.mmio_va = static_cast<uint64_t>(mmio_va) + sub_off;
                     }
+                    info.mmio_va = static_cast<uint64_t>(mmio_va) + sub_off;
                 }
                 if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
                     return abi::kErrPerm;

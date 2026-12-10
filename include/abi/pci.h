@@ -5,6 +5,24 @@
 
 namespace abi {
 
+// VirtIO-PCI Modern capability types (PCI Capability ID 0x09, Vendor-Specific)
+constexpr uint8_t kPciCapIdVendor        = 0x09u;
+constexpr uint8_t kVirtioPciCapCommonCfg = 1u;
+constexpr uint8_t kVirtioPciCapNotifyCfg = 2u;
+constexpr uint8_t kVirtioPciCapIsrCfg    = 3u;
+constexpr uint8_t kVirtioPciCapDeviceCfg = 4u;
+
+struct VirtioPciCaps {
+    uint8_t  valid;
+    uint8_t  bar_idx;
+    uint16_t pad;
+    uint32_t common_off;
+    uint32_t notify_off;
+    uint32_t notify_mult;
+    uint32_t isr_off;
+    uint32_t dev_off;
+};
+
 // Returned by OpCode::kDevMap with op_flags == 3 (scoped per-device PCI handle).
 struct PciDevInfo {
     uint16_t vendor;
@@ -21,6 +39,7 @@ struct PciDevInfo {
     uint32_t bar0_size;
     uint32_t owner_pid;
     uint64_t mmio_va;
+    VirtioPciCaps virtio;
 };
 
 constexpr uint32_t pci_encode_bdf(uint8_t bus, uint8_t slot, uint8_t func) {
