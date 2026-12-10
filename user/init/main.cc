@@ -96,9 +96,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         svcs[4].pid = spawn_with_caps(ring, svcs[4].name, svcs[4].caps, abi::kSpawnServer);
     }
 
-    // 3. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7).
-    spawn_with_caps(ring, "hello", abi::kCapSpawn | abi::kCapBind, 0);
-    spawn_with_caps(ring, "sh", abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, 0);
+    // 3. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7) in a single atomic ring batch
+    // so hello (#6) cannot preempt init and claim PID #7 before sh is spawned on slower targets.
+    {
+        static constexpr char kHello[] = "hello";
+        static constexpr char kSh[] = "sh";
+        abi::Sqe s1 = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn | abi::kCapBind,
+                                    reinterpret_cast<uintptr_t>(kHello), sizeof(kHello) - 1, 0, 10);
+        abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSuper | abi::kCapSpawn | abi::kCapBind,
+                                    reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 0, 11);
+        usr::ring_push(ring, s1);
+        usr::ring_push(ring, s2);
+        abi::sys_ring_enter(&ring, 0);
+        ring.cq_head = ring.cq_tail;
+    }
 
     // 4. Serve /proc/svc for live service inspection and supervised restarts.
     static constexpr char kSvcPath[] = "/proc/svc";

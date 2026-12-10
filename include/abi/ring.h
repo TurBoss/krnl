@@ -58,6 +58,8 @@ enum class OpCode : uint8_t {
     kAlarm       = 40, // schedules SIGALRM after op_flags ms (0 cancels) -> 0
     kFork        = 41, // clones current task (aspace, pages, fds, creds): parent gets child tid, child gets 0
     kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds)
+    kSigAction   = 43, // registers signal handler: handle=sig, addr=handler_va (0=dfl,1=ign), aux[0]=sig_stack_top
+    kSigReturn   = 44, // restores interrupted user context after a user-space signal handler
 };
 
 enum ProtFlags : uint32_t {
@@ -138,9 +140,14 @@ struct PollFd {
 
 enum Signal : uint32_t {
     kSigInt  = 2,
+    kSigKill = 9,
+    kSigUsr1 = 10,
     kSigAlrm = 14,
     kSigTerm = 15,
 };
+
+inline constexpr uint64_t kSigDfl = 0;
+inline constexpr uint64_t kSigIgn = 1;
 
 enum ErrCode : int32_t {
     kErrOk       = 0,

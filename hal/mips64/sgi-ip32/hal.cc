@@ -294,6 +294,10 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->status  = kUserStatus;
 }
 
+hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
+    return static_cast<hal::Word>(reinterpret_cast<const TrapFrame*>(ctx)->gpr[2]);
+}
+
 void task_grant_io(hal::TaskContext*) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
@@ -465,6 +469,7 @@ extern "C" [[noreturn]] void hal_main() {
         .copy_from_user     = copy_from_user,
         .copy_to_user       = copy_to_user,
         .task_init_context  = task_init_context,
+        .ctx_get_retval     = ctx_get_retval,
         .task_grant_io      = task_grant_io,
         .task_set_current   = task_set_current,
         .task_run_current   = task_run_current,

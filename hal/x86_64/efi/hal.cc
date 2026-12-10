@@ -392,6 +392,10 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->rdi = static_cast<uint64_t>(arg0);
 }
 
+hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
+    return reinterpret_cast<const TrapFrame64*>(ctx)->rax;
+}
+
 void task_grant_io(hal::TaskContext* ctx) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
     f->rflags |= 0x00003000ULL; // IOPL=3 for authorized Ring-3 driver server
@@ -600,6 +604,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
+        .ctx_get_retval = ctx_get_retval,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

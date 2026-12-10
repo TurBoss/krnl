@@ -434,6 +434,10 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->user_ss = 0x23;
 }
 
+hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
+    return reinterpret_cast<const TrapFrame*>(ctx)->eax;
+}
+
 void task_grant_io(hal::TaskContext* ctx) {
     auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
     f->eflags |= 0x00003000u; // IOPL=3 for authorized Ring-3 driver server
@@ -590,6 +594,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
+        .ctx_get_retval = ctx_get_retval,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

@@ -2,6 +2,20 @@
 
 namespace {
 
+alignas(16) uint8_t g_sig_stack[4096];
+volatile uint32_t g_sig_usr1 = 0;
+volatile uint32_t g_sig_alrm = 0;
+
+void test_sig_handler(uintptr_t sig) {
+    if (sig == abi::kSigUsr1) g_sig_usr1 = 1;
+    else if (sig == abi::kSigAlrm) g_sig_alrm = 1;
+    abi::IoRing sring;
+    usr::ring_init(sring);
+    usr::ring_push(sring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 99));
+    abi::sys_ring_enter(&sring, 0);
+    for (;;) {}
+}
+
 uintptr_t client_shm_va() {
 #if __SIZEOF_POINTER__ == 8
     return 0x0000001000080000ULL;
@@ -282,6 +296,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         const bool updated = (p[7] == 'N' && p[8] == 'E' && p[9] == 'W');
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, kCowVa, 4096, 0, 60));
         usr::queue_exit(ring, (rc == 0 && still_orig && updated) ? 0u : 4u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
+    // Milestone 70: User-space signal handler test (mode == 12).
+    if (mode == 12u) {
+        g_sig_usr1 = 0;
+        g_sig_alrm = 0;
+        const uintptr_t stk_top = reinterpret_cast<uintptr_t>(g_sig_stack + sizeof(g_sig_stack));
+        const uintptr_t hfn = reinterpret_cast<uintptr_t>(&test_sig_handler);
+        abi::Sqe sa1 = usr::make_sqe(abi::OpCode::kSigAction, abi::kSigUsr1, hfn, 0, 0, 61);
+        sa1.aux[0] = stk_top;
+        abi::Sqe sa2 = usr::make_sqe(abi::OpCode::kSigAction, abi::kSigAlrm, hfn, 0, 0, 62);
+        sa2.aux[0] = stk_top;
+        abi::Sqe sa3 = usr::make_sqe(abi::OpCode::kSigAction, abi::kSigTerm, abi::kSigIgn, 0, 0, 63);
+        usr::ring_call(ring, sa1);
+        usr::ring_call(ring, sa2);
+        usr::ring_call(ring, sa3);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kAlarm, 0, 0, 0, 40u, 64));
+        for (uint32_t spins = 0; spins < 20u && (g_sig_usr1 == 0 || g_sig_alrm == 0); ++spins) {
+            while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10u, 65)) == abi::kErrAgain &&
+                   (g_sig_usr1 == 0 || g_sig_alrm == 0)) {}
+        }
+        const uint32_t code = (g_sig_usr1 == 1 && g_sig_alrm == 1) ? 0u : (10u + g_sig_usr1 * 2u + g_sig_alrm);
+        usr::queue_exit(ring, code);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }

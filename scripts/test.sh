@@ -81,6 +81,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] rtc_alarm OK \(date=20[0-9]{2}-[0-9]{2}-[0-9]{2} alarm_exit=142\)' \
         '\[sh\] fork_exec OK \(fork_pipe=OK exec_exit=0\)' \
         '\[sh\] cow_fork OK \(faults=[2-9][0-9]* exit=0\)' \
+        '\[sh\] sig_handler OK \(usr1=OK alrm=OK ign=OK exit=0\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \

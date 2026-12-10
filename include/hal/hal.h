@@ -112,6 +112,7 @@ struct HalOps {
 
     // Task context & preemptive switching.
     void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
+    Word (*ctx_get_retval)(const TaskContext* ctx);
     void (*task_grant_io)(TaskContext* ctx);
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();

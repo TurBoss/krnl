@@ -325,6 +325,11 @@ struct Task {
     hal::VirtAddr heap_next;
     uint64_t sleep_until_tick;
     uint64_t alarm_tick;
+    hal::VirtAddr sig_handlers[32];
+    hal::VirtAddr sig_stack_top;
+    uint32_t pending_sig_mask;
+    bool in_signal;
+    hal::TaskContext saved_sig_ctx;
     uint32_t shm_mask;
     uint32_t cpu_ticks;
     uint32_t switches;
@@ -2382,6 +2387,10 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.switches = 0;
     t.sleep_until_tick = 0;
     t.alarm_tick = 0;
+    for (size_t s = 0; s < 32; ++s) t.sig_handlers[s] = 0;
+    t.sig_stack_top = 0;
+    t.pending_sig_mask = 0;
+    t.in_signal = false;
     t.blocked_futex_va = 0;
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
@@ -2667,6 +2676,50 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     return abi::kErrNoEnt;
 }
 
+void deliver_signal(size_t task_idx, uint32_t sig) {
+    Task& t = g_tasks[task_idx];
+    if (t.state == TaskState::kUnused || t.state == TaskState::kExited) return;
+    if (sig == 0 || sig > 31) return;
+    const hal::VirtAddr handler = (sig == abi::kSigKill) ? abi::kSigDfl : t.sig_handlers[sig];
+    if (handler == abi::kSigIgn) return;
+    if (handler != abi::kSigDfl && t.sig_stack_top != 0) {
+        if (t.in_signal) {
+            t.pending_sig_mask |= (1u << sig);
+            return;
+        }
+        t.saved_sig_ctx = t.ctx;
+        t.in_signal = true;
+        const hal::AspaceId prev_as = current_task()->aspace;
+        if (t.aspace != prev_as) g_hal->aspace_switch(t.aspace);
+        g_hal->task_init_context(&t.ctx, handler, t.sig_stack_top, static_cast<hal::Word>(sig));
+        if (t.aspace != prev_as) g_hal->aspace_switch(prev_as);
+        if (t.state == TaskState::kBlocked) {
+            t.sleep_until_tick = 0;
+            t.blocked_pipe_idx = -1;
+            t.blocked_wait_tid = -1;
+            t.blocked_futex_va = 0;
+            t.state = TaskState::kRunnable;
+        }
+        return;
+    }
+    cleanup_task_services(static_cast<uint32_t>(task_idx), false);
+    close_task_fds(t);
+    t.sleep_until_tick = 0;
+    t.alarm_tick = 0;
+    t.blocked_pipe_idx = -1;
+    t.blocked_wait_tid = -1;
+    t.exit_code = 128u + sig;
+    t.state = TaskState::kExited;
+    wake_task_waiters(t.id);
+    kwrite("[kern] signal ");
+    kwrite_uint(sig);
+    kwrite(" -> task #");
+    kwrite_uint(t.id);
+    kwrite(" (");
+    kwrite(t.name);
+    kwrite(")\n");
+}
+
 int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
     if ((caller->caps & (kCapConsole | kCapSuper | kCapSpawn)) == 0) {
         return abi::kErrPerm;
@@ -2683,21 +2736,7 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
                 return abi::kErrPerm;
             }
             if (t.state == TaskState::kExited) return abi::kErrOk;
-            cleanup_task_services(static_cast<uint32_t>(i), false);
-            close_task_fds(t);
-            t.sleep_until_tick = 0;
-            t.blocked_pipe_idx = -1;
-            t.blocked_wait_tid = -1;
-            t.exit_code = 128u + sig;
-            t.state = TaskState::kExited;
-            wake_task_waiters(t.id);
-            kwrite("[kern] signal ");
-            kwrite_uint(sig);
-            kwrite(" -> task #");
-            kwrite_uint(t.id);
-            kwrite(" (");
-            kwrite(t.name);
-            kwrite(")\n");
+            deliver_signal(i, sig);
             return abi::kErrOk;
         }
     }
@@ -2945,6 +2984,10 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.heap_next = parent->heap_next;
     t.sleep_until_tick = 0;
     t.alarm_tick = 0;
+    for (size_t s = 0; s < 32; ++s) t.sig_handlers[s] = 0;
+    t.sig_stack_top = 0;
+    t.pending_sig_mask = 0;
+    t.in_signal = false;
     t.is_server = parent->is_server;
     t.is_thread = true;
     t.state = TaskState::kRunnable;
@@ -3052,6 +3095,10 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.switches = 0;
     child.sleep_until_tick = 0;
     child.alarm_tick = 0;
+    for (size_t s = 0; s < 32; ++s) child.sig_handlers[s] = parent->sig_handlers[s];
+    child.sig_stack_top = parent->sig_stack_top;
+    child.pending_sig_mask = 0;
+    child.in_signal = false;
     child.blocked_futex_va = 0;
     child.heap_next = parent->heap_next;
     child.is_server = false;
@@ -3241,6 +3288,10 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         ++t->owned_page_count;
     }
     t->heap_next = g_boot->user_vbase + 0x140000;
+    for (size_t s = 0; s < 32; ++s) t->sig_handlers[s] = 0;
+    t->sig_stack_top = 0;
+    t->pending_sig_mask = 0;
+    t->in_signal = false;
     size_t nlen = 0;
     while (nlen + 1 < sizeof(t->name) && name[nlen] != '\0') { t->name[nlen] = name[nlen]; ++nlen; }
     t->name[nlen] = '\0';
@@ -3409,8 +3460,16 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             return abi::kErrOk;
         }
+        case abi::OpCode::kSigAction: {
+            const uint32_t sig = sqe.handle;
+            if (sig == 0 || sig > 31 || sig == abi::kSigKill) return abi::kErrInval;
+            t->sig_handlers[sig] = static_cast<hal::VirtAddr>(sqe.addr);
+            if (sqe.aux[0] != 0) t->sig_stack_top = static_cast<hal::VirtAddr>(sqe.aux[0]);
+            return abi::kErrOk;
+        }
         case abi::OpCode::kFork:
         case abi::OpCode::kExec:
+        case abi::OpCode::kSigReturn:
             return abi::kErrNotImpl;
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
@@ -3447,6 +3506,28 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         const uint32_t sq_idx = ring.sq_head & ring.mask;
         const abi::Sqe sqe = ring.sq[sq_idx];
         ++ring.sq_head;
+
+        if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kSigReturn) {
+            if (!t->in_signal) {
+                const uint32_t cq_idx = ring.cq_tail & ring.mask;
+                ring.cq[cq_idx] = abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
+                ++ring.cq_tail;
+                ++processed;
+                continue;
+            }
+            t->ctx = t->saved_sig_ctx;
+            t->in_signal = false;
+            if (t->pending_sig_mask != 0) {
+                for (uint32_t s = 1; s < 32; ++s) {
+                    if ((t->pending_sig_mask & (1u << s)) != 0) {
+                        t->pending_sig_mask &= ~(1u << s);
+                        deliver_signal(g_current_idx, s);
+                        break;
+                    }
+                }
+            }
+            return static_cast<intptr_t>(g_hal->ctx_get_retval(&t->ctx));
+        }
 
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kExec) {
             hal::Word exec_arg = 0;
@@ -3586,19 +3667,7 @@ void on_timer_tick() {
             g_tasks[i].alarm_tick != 0 &&
             g_timer_ticks >= g_tasks[i].alarm_tick) {
             g_tasks[i].alarm_tick = 0;
-            g_tasks[i].sleep_until_tick = 0;
-            g_tasks[i].blocked_pipe_idx = -1;
-            g_tasks[i].blocked_wait_tid = -1;
-            cleanup_task_services(static_cast<uint32_t>(i), false);
-            close_task_fds(g_tasks[i]);
-            g_tasks[i].exit_code = 128u + static_cast<uint32_t>(abi::kSigAlrm);
-            g_tasks[i].state = TaskState::kExited;
-            wake_task_waiters(g_tasks[i].id);
-            kwrite("[kern] signal 14 -> task #");
-            kwrite_uint(g_tasks[i].id);
-            kwrite(" (");
-            kwrite(g_tasks[i].name);
-            kwrite(")\n");
+            deliver_signal(i, abi::kSigAlrm);
         }
     }
     g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
@@ -3990,6 +4059,10 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.switches = 0;
     t.sleep_until_tick = 0;
     t.alarm_tick = 0;
+    for (size_t s = 0; s < 32; ++s) t.sig_handlers[s] = 0;
+    t.sig_stack_top = 0;
+    t.pending_sig_mask = 0;
+    t.in_signal = false;
     t.blocked_futex_va = 0;
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
