@@ -485,7 +485,7 @@ extern "C" [[noreturn]] void hal_secondary_main(uintptr_t entry_ptr) {
     asm volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
 
     asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
-    mmio_write32(kGicdIsenabler, 1u << kIpiSgi);
+    mmio_write32(kGicdIsenabler, (1u << kIpiSgi) | (1u << kTimerIrq));
     mmio_write32(kGiccPmr, 0xFF);
     mmio_write32(kGiccCtlr, 1);
 

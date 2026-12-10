@@ -68,6 +68,18 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
+        if ! echo "${out}" | grep -Eq "\[smp\] core 1 multi-kernel scheduler running tmpfs-srv \(/tmp/note\)"; then
+            echo "FAIL (${arch}): missing Core 1 multi-kernel tmpfs-srv"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "xcore_ipc=[1-9]"; then
+            echo "FAIL (${arch}): missing cross-core IPC replies"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
     fi
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then

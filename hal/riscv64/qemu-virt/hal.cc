@@ -2,6 +2,7 @@
 
 extern "C" {
 extern char _trap_stack_top[];
+extern char _secondary_stack_bottom[];
 extern char _secondary_trap_stack_top[];
 extern const uint8_t g_mod_cons_srv_start[];
 extern const uint8_t g_mod_cons_srv_end[];
@@ -441,6 +442,11 @@ void ipi_send(hal::CpuId target_cpu) {
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
+    // Restore authoritative kernel hart ID into tp from the per-core kernel stack.
+    const uintptr_t hart = (reinterpret_cast<uintptr_t>(frame) >=
+                            reinterpret_cast<uintptr_t>(_secondary_stack_bottom)) ? 1u : 0u;
+    asm volatile("mv tp, %0" : : "r"(hart));
+
     if (frame->scause == kScauseSSoft) {
         asm volatile("csrc sip, %0" : : "r"(kSieSsie));
         if (g_callbacks && g_callbacks->on_ipi) {
