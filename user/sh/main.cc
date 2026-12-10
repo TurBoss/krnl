@@ -92,11 +92,13 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     sh_print(ring, cons_fd, shm_id, shm_buf, line);
 }
 
-void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, const char* text) {
-    int32_t fd = usr::open(ring, path, abi::kOpenWrite | abi::kOpenCreate);
+void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, const char* text,
+                bool append = false) {
+    const uint32_t flags = abi::kOpenWrite | abi::kOpenCreate | (append ? abi::kOpenAppend : 0u);
+    int32_t fd = usr::open(ring, path, flags);
 #ifndef KRNL_INTERACTIVE
     for (uint32_t tries = 0; fd < 0 && tries < 2000; ++tries) {
-        fd = usr::open(ring, path, abi::kOpenWrite | abi::kOpenCreate);
+        fd = usr::open(ring, path, flags);
     }
 #endif
     if (fd < 0) return;
@@ -694,6 +696,32 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, "\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "df")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/statfs");
+    } else if (starts_with(cmd, "mv ") && cmd[3] != '\0') {
+        const char* p = cmd + 3;
+        char src[64], dst[64];
+        size_t si = 0, di = 0;
+        while (*p && *p != ' ' && si + 1 < sizeof(src)) src[si++] = *p++;
+        src[si] = '\0';
+        while (*p == ' ') ++p;
+        while (*p && *p != ' ' && di + 1 < sizeof(dst)) dst[di++] = *p++;
+        dst[di] = '\0';
+        int32_t r = abi::kErrInval;
+        if (si > 0 && di > 0) {
+            r = abi::kErrAgain;
+            while (r == abi::kErrAgain) {
+                abi::Sqe sq = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(src),
+                                            static_cast<uint32_t>(si), 0, 95);
+                sq.aux[0] = reinterpret_cast<uintptr_t>(dst);
+                sq.aux[1] = di;
+                r = usr::ring_call(ring, sq);
+            }
+        }
+        pos = 0;
+        pos = usr::append_str(line, pos, r == 0 ? "[sh] mv OK\n" : "[sh] mv FAIL\n");
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "free")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/meminfo");
     } else if (cmd_eq(cmd, "shmtest")) {
@@ -1052,12 +1080,19 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (starts_with(cmd, "echo ") && cmd[5] != '\0') {
-        // Support generic "echo <text> > <path>" and "echo <text>"
+        // Support generic "echo <text> >> <path>", "echo <text> > <path>", and "echo <text>"
         const char* body = cmd + 5;
         const char* redir = nullptr;
+        bool is_append = false;
         for (const char* p = body; *p != '\0'; ++p) {
+            if (p[0] == ' ' && p[1] == '>' && p[2] == '>' && p[3] == ' ' && p[4] != '\0') {
+                redir = p;
+                is_append = true;
+                break;
+            }
             if (p[0] == ' ' && p[1] == '>' && p[2] == ' ' && p[3] != '\0') {
                 redir = p;
+                is_append = false;
                 break;
             }
         }
@@ -1067,7 +1102,7 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             if (tlen >= sizeof(text)) tlen = sizeof(text) - 1;
             for (size_t i = 0; i < tlen; ++i) text[i] = body[i];
             text[tlen] = '\0';
-            write_path(ring, shm_id, shm_buf, redir + 3, text);
+            write_path(ring, shm_id, shm_buf, redir + (is_append ? 4 : 3), text, is_append);
         } else {
             pos = 0;
             pos = usr::append_str(line, pos, "[sh] ");
@@ -1169,6 +1204,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pipetest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo persistent-disk-ok > /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/persist");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo line1 > /fs/log");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo +line2 >> /fs/log");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mv /fs/log /fs/log2");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/log2");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "df");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /fs");

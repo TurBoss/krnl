@@ -44,6 +44,7 @@ enum class OpCode : uint8_t {
     kSleep     = 26, // blocks task for op_flags milliseconds (woken by timer tick) -> 0
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
     kShmUnmap  = 28, // unmaps SHM object (handle = shm_id, addr = user VA) and frees page when refcount==0 -> 0
+    kRename    = 29, // renames file via prefix-mounted server (addr/len=src, aux[0]/aux[1]=dst) -> 0
 };
 
 enum SqeFlags : uint8_t {
@@ -54,6 +55,7 @@ enum OpenFlags : uint32_t {
     kOpenRead   = 1u << 0,
     kOpenWrite  = 1u << 1,
     kOpenCreate = 1u << 2,
+    kOpenAppend = 1u << 3,
 };
 
 enum CapBits : uint32_t {

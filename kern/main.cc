@@ -869,6 +869,75 @@ int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return handle_prefix_meta_op(t, sqe, abi::OpCode::kUnlink, should_resched);
 }
 
+int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (t->pending_ipc_done) {
+        t->pending_ipc_done = false;
+        return t->pending_ipc_status;
+    }
+    if (sqe.len == 0 || sqe.len > 64 || sqe.aux[1] == 0 || sqe.aux[1] > 64) {
+        return abi::kErrInval;
+    }
+    char raw_src[65], raw_dst[65];
+    if (!g_hal->copy_from_user(raw_src, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
+        !g_hal->copy_from_user(raw_dst, static_cast<hal::VirtAddr>(sqe.aux[0]), static_cast<size_t>(sqe.aux[1]))) {
+        return abi::kErrPerm;
+    }
+    raw_src[sqe.len] = '\0';
+    raw_dst[sqe.aux[1]] = '\0';
+    char norm_src[64], norm_dst[64];
+    const char* src = raw_src;
+    size_t slen = sqe.len;
+    if (raw_src[0] != '/') { resolve_cwd_path(t, raw_src, sqe.len, norm_src, &slen); src = norm_src; }
+    const char* dst = raw_dst;
+    size_t dlen = static_cast<size_t>(sqe.aux[1]);
+    if (raw_dst[0] != '/') { resolve_cwd_path(t, raw_dst, dlen, norm_dst, &dlen); dst = norm_dst; }
+
+    int32_t best_svc = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        if (g_services[i].active && g_services[i].is_prefix && g_services[i].path_len > best_len &&
+            prefix_matches(src, slen, g_services[i].path, g_services[i].path_len) &&
+            prefix_matches(dst, dlen, g_services[i].path, g_services[i].path_len)) {
+            best_svc = static_cast<int32_t>(i);
+            best_len = g_services[i].path_len;
+        }
+    }
+    if (best_svc < 0) return abi::kErrNoEnt;
+    ServiceEndpoint& svc = g_services[best_svc];
+    if (svc.tail - svc.head >= kServiceQueueCap) {
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+    const char* ssub = src + best_len + 1;
+    const size_t sslen = slen - best_len - 1;
+    const char* dsub = dst + best_len + 1;
+    const size_t dslen = dlen - best_len - 1;
+    if (sslen + dslen + 2 > sizeof(abi::IpcMsg::data)) return abi::kErrInval;
+
+    abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+    msg.req_id = g_next_req_id++;
+    msg.client_id = t->id;
+    msg.op = static_cast<uint32_t>(abi::OpCode::kRename);
+    msg.len = static_cast<uint32_t>(sslen);
+    msg.shm_id = 0;
+    msg.shm_offset = 0;
+    msg.file_offset = static_cast<uint32_t>(dslen);
+    msg.fid = 0;
+    for (size_t i = 0; i < sslen; ++i) msg.data[i] = ssub[i];
+    msg.data[sslen] = '\0';
+    for (size_t i = 0; i < dslen; ++i) msg.data[sslen + 1 + i] = dsub[i];
+    msg.data[sslen + 1 + dslen] = '\0';
+    ++svc.tail;
+    wake_service_waiters(static_cast<uint32_t>(best_svc));
+    t->state = TaskState::kBlocked;
+    t->blocked_svc_idx = -1;
+    t->blocked_req_id = msg.req_id;
+    t->blocked_needs_reply = true;
+    t->pending_ipc_done = false;
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
 int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
@@ -2285,6 +2354,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         case abi::OpCode::kUnlink:
             return handle_unlink(t, sqe, should_resched);
+        case abi::OpCode::kRename:
+            return handle_rename(t, sqe, should_resched);
         case abi::OpCode::kRead:
             return handle_read(t, sqe, should_resched);
         case abi::OpCode::kWrite:

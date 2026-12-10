@@ -202,6 +202,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kVerPath[]     = "/etc/version";
     static constexpr char kLsPath[]      = "/fs/ls";
     static constexpr char kCachePath[]   = "/fs/cache";
+    static constexpr char kStatfsPath[]  = "/fs/statfs";
     static constexpr char kFsRoot[]      = "/fs";
     const int32_t ep_motd   = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kMotdPath),
@@ -215,6 +216,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_cache  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kCachePath),
                                                                  sizeof(kCachePath) - 1, 0, 108));
+    const int32_t ep_statfs = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                 reinterpret_cast<uintptr_t>(kStatfsPath),
+                                                                 sizeof(kStatfsPath) - 1, 0, 109));
     // Prefix-mounted Plan 9 block-allocated filesystem at /fs (op_flags = 1 -> prefix mount).
     const int32_t ep_fsroot = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kFsRoot),
@@ -249,6 +253,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     struct OpenFid {
         bool     used;
+        bool     append;
         uint32_t inode_idx;
     };
 
@@ -475,6 +480,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         for (size_t fi = 1; fi < kMaxOpenFids; ++fi) {
                             if (!fids[fi].used) {
                                 fids[fi].used = true;
+                                fids[fi].append = (msg.file_offset & abi::kOpenAppend) != 0;
                                 fids[fi].inode_idx = static_cast<uint32_t>(ino);
                                 reply_code = static_cast<int32_t>(fi);
                                 break;
@@ -542,6 +548,44 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         flush_super();
                         reply_code = abi::kErrOk;
                     }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+                    const char* src = msg.data;
+                    const char* dst = msg.data + msg.len + 1;
+                    const int32_t ino = find_inode(src);
+                    if (ino < 0) {
+                        reply_code = abi::kErrNoEnt;
+                    } else if (!parent_dir_ok(dst)) {
+                        reply_code = abi::kErrInval;
+                    } else {
+                        const int32_t old_dst = find_inode(dst);
+                        if (old_dst >= 0 && old_dst != ino) {
+                            for (size_t b = 0; b < kDirectBlocks; ++b) {
+                                if (sb.inodes[old_dst].sectors[b] != 0) free_sector(sb.inodes[old_dst].sectors[b]);
+                                sb.inodes[old_dst].sectors[b] = 0;
+                            }
+                            if (sb.inodes[old_dst].indirect != 0) {
+                                cached_read_sector(sb.inodes[old_dst].indirect, ind_scratch);
+                                const auto* ptrs = reinterpret_cast<const uint16_t*>(ind_scratch);
+                                for (size_t b = 0; b < kIndirectEntries; ++b) {
+                                    if (ptrs[b] != 0) free_sector(ptrs[b]);
+                                }
+                                free_sector(sb.inodes[old_dst].indirect);
+                                sb.inodes[old_dst].indirect = 0;
+                            }
+                            sb.inodes[old_dst].used = 0;
+                            sb.inodes[old_dst].kind = 0;
+                            sb.inodes[old_dst].size = 0;
+                            sb.inodes[old_dst].name[0] = '\0';
+                        }
+                        size_t ni = 0;
+                        while (ni + 1 < sizeof(sb.inodes[ino].name) && dst[ni] != '\0') {
+                            sb.inodes[ino].name[ni] = dst[ni];
+                            ++ni;
+                        }
+                        sb.inodes[ino].name[ni] = '\0';
+                        flush_super();
+                        reply_code = abi::kErrOk;
+                    }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids) {
                         fids[msg.fid].used = false;
@@ -556,7 +600,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (cbuf) wsrc = cbuf + msg.shm_offset;
                         }
                         constexpr size_t kMaxFileBytes = kMaxFileBlocks * 512;
-                        const size_t base_off = msg.file_offset;
+                        const size_t base_off = (fids[msg.fid].append && msg.file_offset == 0)
+                                                    ? sb.inodes[ino].size
+                                                    : msg.file_offset;
                         if (base_off < kMaxFileBytes) {
                             if (base_off + wlen > kMaxFileBytes) wlen = kMaxFileBytes - base_off;
                             size_t written = 0;
@@ -660,7 +706,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
 
-            char cache_buf[48];
+            char cache_buf[80];
             const char* src = motd;
             size_t src_len = motd_len;
             if (static_cast<int32_t>(msg.reserved) == ep_ver) {
@@ -675,6 +721,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 p = usr::append_uint(cache_buf, p, cache_hits);
                 p = usr::append_str(cache_buf, p, " misses=");
                 p = usr::append_uint(cache_buf, p, cache_misses);
+                cache_buf[p] = '\0';
+                src = cache_buf;
+                src_len = p;
+            } else if (static_cast<int32_t>(msg.reserved) == ep_statfs) {
+                uint32_t sec_used = 0;
+                for (uint32_t b = 0; b < kMaxDataSectors; ++b) {
+                    if ((sb.block_bitmap[b >> 6] & (1ULL << (b & 63u))) != 0) ++sec_used;
+                }
+                uint32_t ino_used = 0;
+                for (size_t i = 0; i < kMaxInodes; ++i) {
+                    if (sb.inodes[i].used) ++ino_used;
+                }
+                size_t p = 0;
+                p = usr::append_str(cache_buf, p, "sectors=");
+                p = usr::append_uint(cache_buf, p, sec_used);
+                p = usr::append_str(cache_buf, p, "/");
+                p = usr::append_uint(cache_buf, p, kMaxDataSectors);
+                p = usr::append_str(cache_buf, p, " inodes=");
+                p = usr::append_uint(cache_buf, p, ino_used);
+                p = usr::append_str(cache_buf, p, "/");
+                p = usr::append_uint(cache_buf, p, kMaxInodes);
                 cache_buf[p] = '\0';
                 src = cache_buf;
                 src_len = p;
