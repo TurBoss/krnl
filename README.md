@@ -53,6 +53,7 @@ To avoid per-operation trap and context-switch overhead, user processes communic
 - **Current Bring-Up Targets:**
   - `riscv64` / `qemu-virt` (OpenSBI, Sv39 paging, 16550A UART, SBI TIME/SRST): `make ARCH=riscv64 run`
   - `x86` (32-bit `i386`) / `pc-bios` (Multiboot, GDT/TSS, 4 MiB PSE paging, 8259A PIC, 8253/8254 PIT, COM1): `make ARCH=x86 run`
+  - `x86_64` / `efi` (UEFI `BOOTX64.EFI` via OVMF, `ExitBootServices`, 64-bit GDT/TSS, 4-level paging, 8259A PIC, 8253/8254 PIT, COM1): `make ARCH=x86_64 run`
 - **32-Bit & Cross-Architecture Portability:** Built from day one with explicit fixed-width types (`uint32_t`, `uint64_t`, `uintptr_t`, `size_t`) and word-size-agnostic HAL/microkernel interfaces so 32-bit targets remain first-class alongside 64-bit targets.
 
 ## Prototyping Roadmap
