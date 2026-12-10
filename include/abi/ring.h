@@ -48,6 +48,13 @@ enum class OpCode : uint8_t {
     kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
     kSignal    = 32, // delivers asynchronous signal (handle = task_id, op_flags = Signal) -> 0
+    kProtect   = 33, // updates page protections (addr=va, len=bytes, op_flags=ProtFlags, W^X enforced) -> 0
+};
+
+enum ProtFlags : uint32_t {
+    kProtRead  = 1u << 0,
+    kProtWrite = 1u << 1,
+    kProtExec  = 1u << 2,
 };
 
 enum SqeFlags : uint8_t {

@@ -106,6 +106,77 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // W^X & kProtect RO fault test mode (op_flags=7):
+    // 1. Multi-page kMap(8192, R|W) succeeds and writes both pages.
+    // 2. W^X violation (kMap R|W|X and kProtect R|W|X) must return kErrPerm.
+    // 3. kProtect(R) succeeds, readback matches, and writing to the RO page must fault!
+    if (mode == 7u) {
+        uint64_t va = 0;
+        abi::Sqe m1 = usr::make_sqe(abi::OpCode::kMap, 0, 0, 8192, abi::kProtRead | abi::kProtWrite, 40);
+        m1.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        const int32_t rm1 = usr::ring_call(ring, m1);
+
+        uint64_t va_wx = 0;
+        abi::Sqe mwx = usr::make_sqe(abi::OpCode::kMap, 0, 0, 4096,
+                                     abi::kProtRead | abi::kProtWrite | abi::kProtExec, 41);
+        mwx.aux[0] = reinterpret_cast<uintptr_t>(&va_wx);
+        const int32_t rwx1 = usr::ring_call(ring, mwx);
+
+        const int32_t rwx2 = usr::ring_call(ring, usr::make_sqe(
+            abi::OpCode::kProtect, 0, static_cast<uintptr_t>(va), 8192,
+            abi::kProtRead | abi::kProtWrite | abi::kProtExec, 42));
+
+        if (rm1 != abi::kErrOk || va == 0 || rwx1 != abi::kErrPerm || rwx2 != abi::kErrPerm) {
+            usr::queue_exit(ring, 2);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+
+        volatile uint32_t* p0 = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
+        volatile uint32_t* p1 = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va + 4096));
+        *p0 = 0x12345678u;
+        *p1 = 0xCAFEBABEu;
+
+        const int32_t rro = usr::ring_call(ring, usr::make_sqe(
+            abi::OpCode::kProtect, 0, static_cast<uintptr_t>(va), 8192, abi::kProtRead, 43));
+        if (rro != abi::kErrOk || *p0 != 0x12345678u || *p1 != 0xCAFEBABEu) {
+            usr::queue_exit(ring, 3);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+
+        // Intentional write to read-only page: must trigger hardware page fault & kernel kill!
+        *p1 = 0xDEADBEEFu;
+        usr::queue_exit(ring, 4);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
+    // kUnmap PTE-invalidation fault test mode (op_flags=8):
+    // Maps a page, writes it, unmaps it, then reads it — must trigger hardware fault!
+    if (mode == 8u) {
+        uint64_t va = 0;
+        abi::Sqe m1 = usr::make_sqe(abi::OpCode::kMap, 0, 0, 4096, abi::kProtRead | abi::kProtWrite, 44);
+        m1.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        if (usr::ring_call(ring, m1) != abi::kErrOk || va == 0) {
+            usr::queue_exit(ring, 2);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
+        *p = 0x55AA55AAu;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(va), 4096, 0, 45)) != abi::kErrOk) {
+            usr::queue_exit(ring, 3);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        // Intentional read from unmapped page: must trigger hardware page fault!
+        (void)*p;
+        usr::queue_exit(ring, 4);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Core 1 U-mode worker path: batch 3 kNop + kExit directly to Core 1's local kernel instance.
     if (task_id == 100) {
         usr::ring_push(ring, usr::make_sqe(abi::OpCode::kNop, 0, 0, 0, 0, 1));

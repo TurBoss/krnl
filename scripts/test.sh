@@ -71,6 +71,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
         '\[sh\] smp_xcore_pipe OK \(rx=hello-from-core1! exit=0\)' \
+        '\[sh\] vm_wx OK \(wx=EPERM ro_fault=[1-9][0-9]* unmap_fault=[1-9][0-9]*\)' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
         '\[sh\] stat /fs/sub kind=2 size=0' \

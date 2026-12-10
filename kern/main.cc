@@ -2524,18 +2524,33 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.len == 0 || sqe.len > 262144) {
         return abi::kErrInval;
     }
+    // Enforce W^X on requested page protections (default op_flags==0 -> R|W).
+    uint32_t map_flags = hal::kMapRead | hal::kMapWrite;
+    if (sqe.op_flags != 0) {
+        if ((sqe.op_flags & abi::kProtWrite) && (sqe.op_flags & abi::kProtExec)) {
+            return abi::kErrPerm;
+        }
+        map_flags = 0;
+        if (sqe.op_flags & abi::kProtRead)  map_flags |= hal::kMapRead;
+        if (sqe.op_flags & abi::kProtWrite) map_flags |= hal::kMapWrite;
+        if (sqe.op_flags & abi::kProtExec)  map_flags |= hal::kMapExec;
+        if (map_flags == 0) {
+            return abi::kErrInval;
+        }
+    }
     const size_t num_pages = (sqe.len + page_sz - 1) / page_sz;
+    const hal::VirtAddr guard_limit = g_boot->user_vbase + g_boot->user_vsize - 2 * page_sz;
     hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
     if (base_va == 0) {
         base_va = t->heap_next;
-        if (base_va + num_pages * page_sz > g_boot->user_vbase + g_boot->user_vsize - 2 * page_sz) {
+        if (base_va + num_pages * page_sz > guard_limit) {
             return abi::kErrNoMem;
         }
         t->heap_next += num_pages * page_sz;
     } else {
         if ((base_va & (page_sz - 1)) != 0 ||
             base_va < g_boot->user_vbase ||
-            base_va + num_pages * page_sz > g_boot->user_vbase + g_boot->user_vsize - page_sz) {
+            base_va + num_pages * page_sz > guard_limit) {
             return abi::kErrInval;
         }
     }
@@ -2545,8 +2560,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrNoMem;
         }
         g_hal->phys_zero(pa, page_sz);
-        if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa,
-                                    hal::kMapRead | hal::kMapWrite)) {
+        if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
             g_pmm.free_page(pa);
             return abi::kErrInval;
         }
@@ -2575,6 +2589,7 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
     size_t freed = 0;
     for (size_t i = 0; i < t->owned_page_count; ++i) {
         if (t->owned_pages[i] != 0 && t->owned_vas[i] >= start_va && t->owned_vas[i] < end_va) {
+            g_hal->aspace_map_page(t->aspace, t->owned_vas[i], 0, 0);
             g_pmm.free_page(t->owned_pages[i]);
             t->owned_pages[i] = 0;
             t->owned_vas[i] = 0;
@@ -2582,6 +2597,35 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
         }
     }
     return (freed > 0) ? abi::kErrOk : abi::kErrInval;
+}
+
+int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
+    const uint32_t page_sz = g_boot->page_size;
+    if (sqe.len == 0 || (sqe.addr & (page_sz - 1)) != 0) {
+        return abi::kErrInval;
+    }
+    if ((sqe.op_flags & abi::kProtWrite) && (sqe.op_flags & abi::kProtExec)) {
+        return abi::kErrPerm;
+    }
+    uint32_t map_flags = 0;
+    if (sqe.op_flags & abi::kProtRead)  map_flags |= hal::kMapRead;
+    if (sqe.op_flags & abi::kProtWrite) map_flags |= hal::kMapWrite;
+    if (sqe.op_flags & abi::kProtExec)  map_flags |= hal::kMapExec;
+    if (map_flags == 0) {
+        return abi::kErrInval;
+    }
+    const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(sqe.addr);
+    const hal::VirtAddr end_va = start_va + ((sqe.len + page_sz - 1) & ~(static_cast<size_t>(page_sz) - 1));
+    size_t updated = 0;
+    for (size_t i = 0; i < t->owned_page_count; ++i) {
+        if (t->owned_pages[i] != 0 && t->owned_vas[i] >= start_va && t->owned_vas[i] < end_va) {
+            if (!g_hal->aspace_map_page(t->aspace, t->owned_vas[i], t->owned_pages[i], map_flags)) {
+                return abi::kErrInval;
+            }
+            ++updated;
+        }
+    }
+    return (updated > 0) ? abi::kErrOk : abi::kErrInval;
 }
 
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
@@ -2706,6 +2750,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrOk;
         case abi::OpCode::kSignal:
             return handle_signal(t, sqe);
+        case abi::OpCode::kProtect:
+            return handle_protect(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;

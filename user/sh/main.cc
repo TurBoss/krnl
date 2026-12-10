@@ -637,6 +637,32 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    } else if (cmd_eq(cmd, "vmtest")) {
+        static constexpr char kMod[] = "hello";
+        const int32_t c1 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                              reinterpret_cast<uintptr_t>(kMod),
+                                                              sizeof(kMod) - 1, 7u, 91));
+        const int32_t rc1 = (c1 >= 0) ? usr::wait(ring, c1) : -1;
+        const int32_t c2 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                              reinterpret_cast<uintptr_t>(kMod),
+                                                              sizeof(kMod) - 1, 8u, 92));
+        const int32_t rc2 = (c2 >= 0) ? usr::wait(ring, c2) : -1;
+        pos = 0;
+        if (rc1 >= 128 && rc2 >= 128) {
+            pos = usr::append_str(line, pos, "[sh] vm_wx OK (wx=EPERM ro_fault=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(rc1));
+            pos = usr::append_str(line, pos, " unmap_fault=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(rc2));
+            pos = usr::append_str(line, pos, ")\n");
+        } else {
+            pos = usr::append_str(line, pos, "[sh] vm_wx FAIL (rc1=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(rc1 >= 0 ? rc1 : 999));
+            pos = usr::append_str(line, pos, " rc2=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(rc2 >= 0 ? rc2 : 999));
+            pos = usr::append_str(line, pos, ")\n");
+        }
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "captest")) {
         static constexpr char kMod[] = "hello";
         const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -1600,6 +1626,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd | wc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smpschedtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vmtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).

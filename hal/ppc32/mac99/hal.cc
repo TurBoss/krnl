@@ -178,10 +178,22 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     const uint32_t hash = (vsid ^ page_idx) & 0x3FFu; // 1024 PTEGs in 64 KiB HTAB
 
     const uint32_t pte0 = (1u << 31) | (vsid << 7) | api; // V=1, H=0
-    const uint32_t wimg = (flags & hal::kMapDevice) ? 0x28u : 0x00u; // CI+G for MMIO
-    const uint32_t pte1 = (static_cast<uint32_t>(pa) & ~0xFFFu) | (1u << 8) | (1u << 7) | wimg | 2u; // R|C|PP=2 (RW)
-
     uint32_t* pteg = &g_htab[hash * 16]; // 8 PTEs * 2 words = 16 words per PTEG
+    if (flags == 0) {
+        for (size_t i = 0; i < 8; ++i) {
+            if (pteg[i * 2] == pte0) {
+                pteg[i * 2] = 0;
+                asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
+                return true;
+            }
+        }
+        return true;
+    }
+
+    const uint32_t wimg = (flags & hal::kMapDevice) ? 0x28u : 0x00u; // CI+G for MMIO
+    const uint32_t pp = (flags & hal::kMapWrite) ? 2u : 3u; // With Kp=1: PP=2 is RW, PP=3 is RO
+    const uint32_t pte1 = (static_cast<uint32_t>(pa) & ~0xFFFu) | (1u << 8) | (1u << 7) | wimg | pp;
+
     for (size_t i = 0; i < 8; ++i) {
         if ((pteg[i * 2] & (1u << 31)) == 0 || pteg[i * 2] == pte0) {
             pteg[i * 2 + 1] = pte1;

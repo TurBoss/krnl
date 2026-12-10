@@ -258,11 +258,17 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0 || pa >= 0x100000000ULL) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
+    const size_t slot = aspace - 1;
+    if (flags == 0) {
+        g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = 0;
+        asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+        return true;
+    }
+
     uint32_t pte = static_cast<uint32_t>(pa) | (1u << 0) | (1u << 2); // Present | User
     if (flags & hal::kMapWrite) pte |= (1u << 1);
     if (flags & hal::kMapDevice) pte |= (1u << 4); // PCD (cache disable)
 
-    const size_t slot = aspace - 1;
     g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = pte;
     asm volatile("invlpg (%0)" : : "r"(va) : "memory");
     return true;

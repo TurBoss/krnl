@@ -211,11 +211,25 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
+    const size_t slot = aspace - 1;
+    if (flags == 0) {
+        g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = 0;
+        asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+        return true;
+    }
+
     uint64_t pte = pa | (1ULL << 0) | (1ULL << 2); // Present | User
     if (flags & hal::kMapWrite) pte |= (1ULL << 1);
     if (flags & hal::kMapDevice) pte |= (1ULL << 4); // PCD
+    // Set NX (bit 63) only if IA32_EFER.NXE (bit 11) is enabled by firmware/CPU.
+    if ((flags & hal::kMapExec) == 0) {
+        uint32_t efer_lo = 0, efer_hi = 0;
+        asm volatile("rdmsr" : "=a"(efer_lo), "=d"(efer_hi) : "c"(0xC0000080u));
+        if (efer_lo & (1u << 11)) {
+            pte |= (1ULL << 63);
+        }
+    }
 
-    const size_t slot = aspace - 1;
     g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = pte;
     asm volatile("invlpg (%0)" : : "r"(va) : "memory");
     return true;

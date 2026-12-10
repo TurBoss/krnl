@@ -74,6 +74,11 @@ bool load_segment(const hal::HalOps& ops,
         return false;
     }
 
+    // Enforce W^X: reject ELF segments that are simultaneously writable and executable.
+    if ((p_flags & kPfW) && (p_flags & kPfX)) {
+        return false;
+    }
+
     uint32_t map_flags = 0;
     if (p_flags & kPfR) map_flags |= hal::kMapRead;
     if (p_flags & kPfW) map_flags |= hal::kMapWrite;

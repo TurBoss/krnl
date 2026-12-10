@@ -232,6 +232,7 @@ constexpr uint64_t kAttrDev   = 0ULL << 2;
 constexpr uint64_t kAttrNorm  = 1ULL << 2;
 constexpr uint64_t kApEl1Rw   = 0ULL << 6;
 constexpr uint64_t kApEl0Rw   = 1ULL << 6;
+constexpr uint64_t kApEl0Ro   = 3ULL << 6;
 constexpr uint64_t kShInner   = 3ULL << 8;
 constexpr uint64_t kAf        = 1ULL << 10;
 constexpr uint64_t kPxn       = 1ULL << 53;
@@ -291,12 +292,19 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
-    uint64_t attr = (flags & hal::kMapDevice) ? kAttrDev : (kAttrNorm | kShInner);
-    uint64_t pte = pa | kDescValid | kDescPage | attr | kApEl0Rw | kAf;
-    if ((flags & hal::kMapExec) == 0) pte |= kUxn | kPxn;
-
     const size_t slot = aspace - 1;
     const size_t idx = (va - kUserVirtBase) >> 12;
+    if (flags == 0) {
+        g_aspace_l3[slot][idx] = 0;
+        asm volatile("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
+        return true;
+    }
+
+    uint64_t attr = (flags & hal::kMapDevice) ? kAttrDev : (kAttrNorm | kShInner);
+    uint64_t ap = (flags & hal::kMapWrite) ? kApEl0Rw : kApEl0Ro;
+    uint64_t pte = pa | kDescValid | kDescPage | attr | ap | kAf;
+    if ((flags & hal::kMapExec) == 0) pte |= kUxn | kPxn;
+
     g_aspace_l3[slot][idx] = pte;
     asm volatile("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
     return true;

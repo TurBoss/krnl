@@ -286,13 +286,19 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
+    const size_t slot = aspace - 1;
+    const size_t idx = (va - kUserVirtBase) >> 12;
+    if (flags == 0) {
+        g_aspace_l0[slot][idx] = 0;
+        asm volatile("sfence.vma" ::: "memory");
+        return true;
+    }
+
     uint64_t pte_flags = kPteV | kPteU | kPteA | kPteD;
     if (flags & hal::kMapRead)  pte_flags |= kPteR;
     if (flags & hal::kMapWrite) pte_flags |= kPteW;
     if (flags & hal::kMapExec)  pte_flags |= kPteX;
 
-    const size_t slot = aspace - 1;
-    const size_t idx = (va - kUserVirtBase) >> 12;
     g_aspace_l0[slot][idx] = make_pte(static_cast<uintptr_t>(pa), pte_flags);
     asm volatile("sfence.vma" ::: "memory");
     return true;

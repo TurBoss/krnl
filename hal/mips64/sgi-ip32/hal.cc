@@ -183,10 +183,14 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     // MIPS64 EntryLo format: PFN[bits 35:6] | C[5:3] | D[2] | V[1] | G[0]
     // CCA = 2 (uncached) for device MMIO, CCA = 3 (cacheable noncoherent) for RAM.
-    const uint64_t cca = (flags & hal::kMapDevice) ? 2ULL : 3ULL;
-    const uint64_t dirty = ((flags & hal::kMapWrite) || (flags & hal::kMapDevice)) ? (1ULL << 2) : 0ULL;
-    const uint64_t entry_lo = ((pa >> 12) << 6) | (cca << 3) | dirty | (1ULL << 1);
-    g_aspace_pt[aspace][idx] = entry_lo;
+    if (flags == 0) {
+        g_aspace_pt[aspace][idx] = 0;
+    } else {
+        const uint64_t cca = (flags & hal::kMapDevice) ? 2ULL : 3ULL;
+        const uint64_t dirty = ((flags & hal::kMapWrite) || (flags & hal::kMapDevice)) ? (1ULL << 2) : 0ULL;
+        const uint64_t entry_lo = ((pa >> 12) << 6) | (cca << 3) | dirty | (1ULL << 1);
+        g_aspace_pt[aspace][idx] = entry_lo;
+    }
 
     // If this even/odd VPN2 pair is already cached in the hardware TLB, update it in place
     // so a previously invalid sibling half never triggers a spurious TLB Invalid fault.
