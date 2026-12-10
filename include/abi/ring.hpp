@@ -29,6 +29,8 @@ enum class OpCode : uint8_t {
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
     kDmaAlloc  = 13, // capability-gated: maps 4 KiB DMA page at addr, writes uint64_t phys to aux[0]
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
+    kIrqClaim  = 15, // capability-gated: claims hardware IRQ (handle = irq) -> 0
+    kIrqPoll   = 16, // returns pending IRQ count for claimed IRQ (handle = irq)
 };
 
 enum SqeFlags : uint8_t {
@@ -50,6 +52,8 @@ struct ConsoleDevInfo {
     uint32_t kind;
     uint32_t io_port;
     uint64_t mmio_va;
+    uint32_t irq;
+    uint32_t reserved;
 };
 
 struct BlkDevInfo {

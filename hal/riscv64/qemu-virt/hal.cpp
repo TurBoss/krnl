@@ -10,6 +10,8 @@ extern const uint8_t g_mod_fs_srv_start[];
 extern const uint8_t g_mod_fs_srv_end[];
 extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
+extern const uint8_t g_mod_sh_start[];
+extern const uint8_t g_mod_sh_end[];
 
 void hal_trap_entry();
 void hal_secondary_start();
@@ -41,11 +43,16 @@ constexpr uint64_t kSstatusSie = 1ULL << 1;
 constexpr uint64_t kSstatusSum = 1ULL << 18;
 constexpr uint64_t kSieSsie = 1ULL << 1;
 constexpr uint64_t kSieStie = 1ULL << 5;
+constexpr uint64_t kSieSeie = 1ULL << 9;
 
 constexpr uint64_t kScauseInterrupt = 1ULL << 63;
 constexpr uint64_t kScauseSSoft = kScauseInterrupt | 1ULL;
 constexpr uint64_t kScauseSTimer = kScauseInterrupt | 5ULL;
+constexpr uint64_t kScauseSExt = kScauseInterrupt | 9ULL;
 constexpr uint64_t kScauseUmodeEcall = 8ULL;
+
+constexpr uintptr_t kPlicBase = 0x0c000000;
+constexpr uint32_t kUartIrq = 10;
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L2[64] (64 GiB)
 constexpr size_t    kUserVirtSize = 2 * 1024 * 1024;       // 2 MiB per-process window (512 x 4 KiB)
@@ -67,7 +74,18 @@ uint32_t g_aspace_count = 0;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
-hal::BootModule g_boot_modules[4];
+hal::BootModule g_boot_modules[5];
+
+bool irq_enable(hal::IrqId irq) {
+    if (irq == 0 || irq >= 64) return false;
+    *reinterpret_cast<volatile uint32_t*>(kPlicBase + irq * 4) = 1; // Priority 1
+    // Context 1 = Hart 0 S-mode enable bitmask at 0x0c002080, threshold at 0x0c201000.
+    volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x2080 + (irq / 32) * 4);
+    *en |= (1u << (irq % 32));
+    *reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x201000) = 0;
+    asm volatile("csrs sie, %0" : : "r"(kSieSeie));
+    return true;
+}
 
 hal::PhysAddr probe_virtio_blk_mmio() {
     for (uint32_t i = 0; i < 8; ++i) {
@@ -412,6 +430,16 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
+    if (frame->scause == kScauseSExt) {
+        volatile uint32_t* claim = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x201004);
+        const uint32_t irq = *claim;
+        if (irq != 0 && g_callbacks && g_callbacks->on_irq) {
+            g_callbacks->on_irq(irq);
+        }
+        *claim = irq;
+        return;
+    }
+
     const bool is_boot_cpu = (current_cpu_id() == g_boot_hart_id);
     if (is_boot_cpu && g_current_task) *g_current_task = *frame;
     TrapFrame* caller = is_boot_cpu ? g_current_task : nullptr;
@@ -485,6 +513,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .data = g_mod_hello_start,
         .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
     };
+    g_boot_modules[4] = hal::BootModule{
+        .name = "sh",
+        .data = g_mod_sh_start,
+        .size = static_cast<size_t>(g_mod_sh_end - g_mod_sh_start),
+    };
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -492,6 +525,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .register_callbacks = register_callbacks,
+        .irq_enable = irq_enable,
         .aspace_create = aspace_create,
         .aspace_map_page = aspace_map_page,
         .aspace_switch = aspace_switch,
@@ -522,10 +556,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 4,
+        .module_count = 5,
         .cpu_count = g_cpu_count,
         .console_kind = 1, // kConsole16550Mmio
         .console_io_port = 0,
+        .console_irq = kUartIrq,
+        .reserved_pad = 0,
         .console_phys = kUartBase,
         .blk_mmio_phys = probe_virtio_blk_mmio(),
         .arch_name = "riscv64",

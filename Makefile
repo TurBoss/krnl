@@ -112,7 +112,8 @@ USER_ELFS := \
 	$(USER_DIR)/cons-srv.elf \
 	$(USER_DIR)/blk-srv.elf \
 	$(USER_DIR)/fs-srv.elf \
-	$(USER_DIR)/hello.elf
+	$(USER_DIR)/hello.elf \
+	$(USER_DIR)/sh.elf
 
 .PHONY: all run test clean
 
@@ -190,6 +191,11 @@ $(USER_DIR)/hello.elf: user/hello/main.cpp user/common/ring_client.hpp include/a
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cpp -o $(USER_DIR)/hello.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o
+
+$(USER_DIR)/sh.elf: user/sh/main.cpp user/common/ring_client.hpp include/abi/ring.hpp include/abi/syscall.hpp $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cpp -o $(USER_DIR)/sh.o
+	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)

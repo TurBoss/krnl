@@ -62,19 +62,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    // Claim direct hardware UART capability via kDevMap.
+    // Claim direct hardware UART capability + console IRQ delegation.
     abi::ConsoleDevInfo dev{};
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
                                        reinterpret_cast<uintptr_t>(&dev),
                                        sizeof(dev), 0, 100));
+    const int32_t irq_ok = (dev.irq != 0)
+        ? usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, dev.irq, 0, 0, 0, 106))
+        : -1;
 
     static constexpr char kPath[] = "/dev/cons";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kPath),
                                                           sizeof(kPath) - 1, 0, 101));
 
-    static constexpr char kReady[] = "[cons-srv] driving UART directly from U-mode (zero-copy SHM ready)\n";
-    hw_write(dev, kReady, sizeof(kReady) - 1);
+    if (irq_ok == 0) {
+        static constexpr char kReady[] = "[cons-srv] driving UART directly from U-mode (zero-copy SHM + IRQ delegated)\n";
+        hw_write(dev, kReady, sizeof(kReady) - 1);
+    } else {
+        static constexpr char kReady[] = "[cons-srv] driving UART directly from U-mode (zero-copy SHM ready)\n";
+        hw_write(dev, kReady, sizeof(kReady) - 1);
+    }
 
     abi::IpcMsg msg;
     for (;;) {

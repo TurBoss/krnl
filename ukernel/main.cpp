@@ -17,6 +17,10 @@ hal::PhysAddr g_shm_pages[kMaxShmObjects];
 uint32_t g_shm_count = 0;
 uint32_t g_zero_copy_writes = 0;
 
+constexpr size_t kMaxDelegatedIrqs = 64;
+volatile uint32_t g_irq_pending[kMaxDelegatedIrqs];
+uint32_t g_irq_owner[kMaxDelegatedIrqs];
+
 // Lock-free SPSC inter-core message ring for multi-kernel SMP messaging.
 struct InterCoreMsg {
     uint32_t kind;
@@ -514,6 +518,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         .kind = g_boot->console_kind,
         .io_port = g_boot->console_io_port,
         .mmio_va = 0,
+        .irq = g_boot->console_irq,
+        .reserved = 0,
     };
 
     if (g_boot->console_phys != 0) {
@@ -597,6 +603,29 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     return ok ? static_cast<int32_t>(new_id) : abi::kErrNoMem;
 }
 
+int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
+    if ((t->caps & (kCapConsole | kCapBlk)) == 0) {
+        return abi::kErrPerm;
+    }
+    const hal::IrqId irq = sqe.handle;
+    if (irq >= kMaxDelegatedIrqs) {
+        return abi::kErrInval;
+    }
+    g_irq_owner[irq] = t->id + 1;
+    g_irq_pending[irq] = 0;
+    return g_hal->irq_enable(irq) ? abi::kErrOk : abi::kErrInval;
+}
+
+int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe) {
+    const hal::IrqId irq = sqe.handle;
+    if (irq >= kMaxDelegatedIrqs || g_irq_owner[irq] != t->id + 1) {
+        return abi::kErrPerm;
+    }
+    const uint32_t count = g_irq_pending[irq];
+    g_irq_pending[irq] = 0;
+    return static_cast<int32_t>(count);
+}
+
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
@@ -632,6 +661,10 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_dma_alloc(t, sqe);
         case abi::OpCode::kSpawn:
             return handle_spawn(t, sqe);
+        case abi::OpCode::kIrqClaim:
+            return handle_irq_claim(t, sqe);
+        case abi::OpCode::kIrqPoll:
+            return handle_irq_poll(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
@@ -736,11 +769,18 @@ void secondary_kernel_main(hal::CpuId /*cpu_id*/) {
     g_hal->cpu_idle();
 }
 
+void on_irq(hal::IrqId irq) {
+    if (irq < kMaxDelegatedIrqs && g_irq_owner[irq] != 0) {
+        g_irq_pending[irq] = g_irq_pending[irq] + 1;
+    }
+}
+
 const hal::KernelCallbacks g_callbacks{
     .on_timer_tick = on_timer_tick,
     .on_syscall = on_syscall,
     .on_user_fault = on_user_fault,
     .on_ipi = on_ipi,
+    .on_irq = on_irq,
 };
 
 const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) {
@@ -864,11 +904,12 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
         kwrite(")\n");
     }
 
-    // Spawn user-space servers + initial client (which dynamically spawns a peer via kSpawn).
+    // Spawn user-space servers + initial clients (hello + Plan 9 shell sh).
     spawn_elf_task(boot, 0, "cons-srv", kCapConsole | kCapServer, true);
     spawn_elf_task(boot, 1, "blk-srv", kCapBlk | kCapServer, true);
     spawn_elf_task(boot, 2, "fs-srv", kCapServer, true);
     spawn_elf_task(boot, 3, "hello", 0, false);
+    spawn_elf_task(boot, 4, "sh", 0, false);
 
     g_current_idx = 0;
     ops.task_set_current(&g_tasks[0].ctx, g_tasks[0].aspace);

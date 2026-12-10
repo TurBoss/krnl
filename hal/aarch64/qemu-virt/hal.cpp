@@ -9,6 +9,8 @@ extern const uint8_t g_mod_fs_srv_start[];
 extern const uint8_t g_mod_fs_srv_end[];
 extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
+extern const uint8_t g_mod_sh_start[];
+extern const uint8_t g_mod_sh_end[];
 
 void hal_vectors();
 void hal_secondary_start();
@@ -35,6 +37,7 @@ constexpr uintptr_t kGiccEoir = kGiccBase + 0x010;
 
 constexpr uint32_t kIpiSgi   = 0;
 constexpr uint32_t kTimerIrq = 30;
+constexpr uint32_t kUartIrq  = 33; // PL011 UART0 SPI 1 (32 + 1)
 
 uint32_t g_cpu_count = 1;
 
@@ -91,7 +94,13 @@ void timer_set_next(uint64_t deadline_ticks) {
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
-hal::BootModule g_boot_modules[4];
+hal::BootModule g_boot_modules[5];
+
+bool irq_enable(hal::IrqId irq) {
+    if (irq >= 128) return false;
+    mmio_write32(kGicdIsenabler + (irq / 32) * 4, 1u << (irq % 32));
+    return true;
+}
 
 hal::PhysAddr probe_virtio_blk_mmio() {
     for (uint32_t i = 0; i < 32; ++i) {
@@ -406,6 +415,8 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
             g_callbacks->on_ipi(current_cpu_id());
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
+        } else if (irq < 1020 && g_callbacks && g_callbacks->on_irq) {
+            g_callbacks->on_irq(irq);
         }
         mmio_write32(kGiccEoir, iar);
         if (caller && g_current_task) *frame = *g_current_task;
@@ -483,6 +494,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .data = g_mod_hello_start,
         .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
     };
+    g_boot_modules[4] = hal::BootModule{
+        .name = "sh",
+        .data = g_mod_sh_start,
+        .size = static_cast<size_t>(g_mod_sh_end - g_mod_sh_start),
+    };
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -490,6 +506,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .register_callbacks = register_callbacks,
+        .irq_enable = irq_enable,
         .aspace_create = aspace_create,
         .aspace_map_page = aspace_map_page,
         .aspace_switch = aspace_switch,
@@ -520,10 +537,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 4,
+        .module_count = 5,
         .cpu_count = g_cpu_count,
         .console_kind = 2, // kConsolePl011Mmio
         .console_io_port = 0,
+        .console_irq = kUartIrq,
+        .reserved_pad = 0,
         .console_phys = kUartBase,
         .blk_mmio_phys = probe_virtio_blk_mmio(),
         .arch_name = "aarch64",

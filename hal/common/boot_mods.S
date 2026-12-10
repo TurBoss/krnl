@@ -31,3 +31,10 @@ g_mod_fs_srv_end:
 g_mod_hello_start:
     .incbin "hello.elf"
 g_mod_hello_end:
+
+.balign 16
+.global g_mod_sh_start
+.global g_mod_sh_end
+g_mod_sh_start:
+    .incbin "sh.elf"
+g_mod_sh_end:

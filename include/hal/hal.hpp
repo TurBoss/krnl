@@ -13,7 +13,7 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 7;
+inline constexpr uint32_t kAbiVersion = 8;
 inline constexpr size_t kMaxMemRegions = 16;
 inline constexpr size_t kMaxBootModules = 8;
 inline constexpr AspaceId kInvalidAspace = 0;
@@ -66,6 +66,8 @@ struct BootInfo {
     uint32_t cpu_count;
     uint32_t console_kind;     // abi::ConsoleDevKind
     uint32_t console_io_port;
+    uint32_t console_irq;
+    uint32_t reserved_pad;
     PhysAddr console_phys;
     PhysAddr blk_mmio_phys;    // Physical address of VirtIO-MMIO block device (or 0)
     const char* arch_name;
@@ -78,6 +80,7 @@ struct KernelCallbacks {
     intptr_t (*on_syscall)(Word num, Word arg0, Word arg1, Word arg2);
     void (*on_user_fault)(Word cause, VirtAddr pc, VirtAddr fault_addr);
     void (*on_ipi)(CpuId cpu_id);
+    void (*on_irq)(IrqId irq);
 };
 
 // Direct-call operations table exported by the same-privilege HAL.
@@ -87,6 +90,7 @@ struct HalOps {
     uint64_t (*timer_now)();
     void (*timer_set_next)(uint64_t deadline_ticks);
     void (*register_callbacks)(const KernelCallbacks* callbacks);
+    bool (*irq_enable)(IrqId irq);
 
     // Per-process address space management.
     AspaceId (*aspace_create)();

@@ -9,6 +9,8 @@ extern const uint8_t g_mod_fs_srv_start[];
 extern const uint8_t g_mod_fs_srv_end[];
 extern const uint8_t g_mod_hello_start[];
 extern const uint8_t g_mod_hello_end[];
+extern const uint8_t g_mod_sh_start[];
+extern const uint8_t g_mod_sh_end[];
 
 void hal_gdt_flush(uint64_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
@@ -71,12 +73,18 @@ constexpr size_t   kMaxAspaces = 8;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
-hal::BootModule g_boot_modules[4];
+hal::BootModule g_boot_modules[5];
 
 inline void outb(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
 inline uint8_t inb(uint16_t port) { uint8_t v; asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
 inline void outw(uint16_t port, uint16_t val) { asm volatile("outw %0, %1" : : "a"(val), "Nd"(port)); }
 inline void io_wait() { outb(0x80, 0); }
+
+bool irq_enable(hal::IrqId irq) {
+    if (irq >= 8) return false;
+    outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
+    return true;
+}
 
 void serial_init() {
     outb(kCom1 + 1, 0x00); outb(kCom1 + 3, 0x80);
@@ -434,6 +442,11 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .data = g_mod_hello_start,
         .size = static_cast<size_t>(g_mod_hello_end - g_mod_hello_start),
     };
+    g_boot_modules[4] = hal::BootModule{
+        .name = "sh",
+        .data = g_mod_sh_start,
+        .size = static_cast<size_t>(g_mod_sh_end - g_mod_sh_start),
+    };
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -441,6 +454,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .register_callbacks = register_callbacks,
+        .irq_enable = irq_enable,
         .aspace_create = aspace_create,
         .aspace_map_page = aspace_map_page,
         .aspace_switch = aspace_switch,
@@ -471,10 +485,12 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .mem_regions = g_mem_regions,
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
-        .module_count = 4,
+        .module_count = 5,
         .cpu_count = 1,
         .console_kind = 3, // kConsoleCom1Io
         .console_io_port = kCom1,
+        .console_irq = 4,
+        .reserved_pad = 0,
         .console_phys = 0,
         .blk_mmio_phys = 0,
         .arch_name = "x86_64",
