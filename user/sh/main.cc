@@ -1398,6 +1398,90 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                        : "[sh] posix_libc FAIL\n");
 }
 
+[[gnu::noinline]] int32_t exec_file_elf(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
+                                        const char* path, const char* args,
+                                        char* out_buf, size_t out_cap) {
+    abi::StatInfo st{};
+    int32_t sr = abi::kErrAgain;
+    while (sr == abi::kErrAgain) {
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                    static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
+        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+        sr = usr::ring_call(ring, sq);
+    }
+    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 98304) return -1;
+    const size_t total = static_cast<size_t>(st.size);
+    uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(total));
+    if (!elf_buf) return -1;
+    const int32_t rfd = usr::open(ring, path, abi::kOpenRead);
+    if (rfd < 0) {
+        usr::free(elf_buf);
+        return -1;
+    }
+    size_t rtot = 0;
+    while (rtot < total) {
+        const size_t chunk = (total - rtot > 1536) ? 1536 : (total - rtot);
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd),
+                                    0, static_cast<uint32_t>(chunk), 0, 249);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = 2560;
+        rd.aux[1] = rtot;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n <= 0) break;
+        for (int32_t i = 0; i < n; ++i) elf_buf[rtot + static_cast<size_t>(i)] = static_cast<uint8_t>(shm_buf[2560 + i]);
+        rtot += static_cast<size_t>(n);
+    }
+    usr::close(ring, rfd);
+    if (rtot != total) {
+        usr::free(elf_buf);
+        return -1;
+    }
+    int32_t p[2] = {-1, -1};
+    const bool capture = (out_buf != nullptr && out_cap > 0);
+    if (capture) {
+        out_buf[0] = '\0';
+        if (usr::pipe(ring, p) != 0) {
+            usr::free(elf_buf);
+            return -1;
+        }
+    }
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                reinterpret_cast<uintptr_t>(elf_buf),
+                                static_cast<uint32_t>(rtot),
+                                2u | abi::kSpawnElfBuf, 250);
+    if (args != nullptr && args[0] != '\0') {
+        sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+        sp.aux[1] = static_cast<uint64_t>(usr::cstr_len(args));
+    }
+    if (capture) {
+        sp.aux[2] = (1ULL << 32) | static_cast<uint64_t>(p[1]);
+    }
+    const int32_t tid = usr::ring_call(ring, sp);
+    usr::free(elf_buf);
+    if (capture) usr::close(ring, p[1]);
+    if (tid < 0) {
+        if (capture) usr::close(ring, p[0]);
+        return -1;
+    }
+    if (capture) {
+        size_t got = 0;
+        while (got + 1 < out_cap) {
+            const int32_t n = usr::read(ring, p[0], out_buf + got, out_cap - 1 - got);
+            if (n == abi::kErrAgain) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 251));
+                continue;
+            }
+            if (n <= 0) break;
+            got += static_cast<size_t>(n);
+        }
+        out_buf[got] = '\0';
+        usr::close(ring, p[0]);
+    }
+    return usr::wait(ring, tid);
+}
+
 [[gnu::noinline]] void run_ext2test(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     // 1. Start ext2-srv via /proc/svc service manager.
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
@@ -1606,6 +1690,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
     // 6. Verify MBR partition device /dev/blk0p2 (when real VirtIO disk is present).
     bool mbr_ok = true;
+    bool bin_ok = true;
     {
         const int32_t p2 = usr::p9_open(ring, "/dev/blk0p2", abi::kOpenRead);
         if (p2 >= 0) {
@@ -1621,12 +1706,38 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             mbr_ok = (pn >= 0 &&
                       static_cast<uint8_t>(shm_buf[2560 + 56]) == 0x53u &&
                       static_cast<uint8_t>(shm_buf[2560 + 57]) == 0xEFu);
+
+            // 7. Execute disk-backed POSIX libc utilities from /ext2/bin/{cat,ls,lspci}.
+            char cap[256]{};
+            const int32_t cat_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
+                                                 "/ext2/bin/cat /ext2/etc/hostname", cap, sizeof(cap));
+            const bool cat_ok = (cat_rc == 0 && cap[0] == 'k' && cap[1] == 'r' && cap[2] == 'n' && cap[3] == 'l');
+
+            char lscap[256]{};
+            const int32_t ls_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ls",
+                                                "/ext2/bin/ls /ext2/bin", lscap, sizeof(lscap));
+            auto has_sub = [](const char* h, const char* n) -> bool {
+                const size_t nl = usr::cstr_len(n);
+                for (size_t i = 0; h[i] != '\0'; ++i) {
+                    size_t j = 0;
+                    while (j < nl && h[i + j] == n[j]) ++j;
+                    if (j == nl) return true;
+                }
+                return false;
+            };
+            const bool ls_ok = (ls_rc == 0 && has_sub(lscap, "cat") && has_sub(lscap, "ls") && has_sub(lscap, "lspci"));
+
+            char pcicap[256]{};
+            const int32_t pci_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/lspci",
+                                                 "/ext2/bin/lspci", pcicap, sizeof(pcicap));
+            const bool pci_ok = (pci_rc == 0 && pcicap[0] != '\0');
+            bin_ok = (cat_ok && ls_ok && pci_ok);
         }
     }
 
     sh_print(ring, cons_fd, shm_id, shm_buf,
-             (host_ok && mkdir_ok && wr_ok && unlink_ok && rename_ok && exec_rc == 0 && mbr_ok)
-                 ? "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK)\n"
+             (host_ok && mkdir_ok && wr_ok && unlink_ok && rename_ok && exec_rc == 0 && mbr_ok && bin_ok)
+                 ? "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK)\n"
                  : "[sh] ext2_rw FAIL\n");
 }
 
@@ -3388,13 +3499,39 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             sh_print(ring, cons_fd, shm_id, shm_buf, line);
         }
     } else if (cmd[0] != '\0') {
-        pos = 0;
-        pos = usr::append_str(line, pos, "[sh] unknown command: ");
-        pos = usr::append_str(line, pos, cmd);
-        pos = usr::append_str(line, pos, " (try 'help')\n");
-        line[pos] = '\0';
-        sh_print(ring, cons_fd, shm_id, shm_buf, line);
-        g_last_status = 127;
+        // Try executing an external ELF via absolute path or PATH (/ext2/bin:/fs/bin).
+        char prog[64]{};
+        size_t plen = 0;
+        while (cmd[plen] != '\0' && cmd[plen] != ' ' && cmd[plen] != '\t' && plen + 1 < sizeof(prog)) {
+            prog[plen] = cmd[plen];
+            ++plen;
+        }
+        prog[plen] = '\0';
+        int32_t rc = -1;
+        if (prog[0] == '/') {
+            rc = exec_file_elf(ring, shm_id, shm_buf, prog, cmd, nullptr, 0);
+        } else {
+            static constexpr const char* kDirs[] = {"/ext2/bin/", "/fs/bin/"};
+            for (size_t d = 0; d < 2 && rc < 0; ++d) {
+                char full[96]{};
+                size_t fp = 0;
+                fp = usr::append_str(full, fp, kDirs[d]);
+                fp = usr::append_str(full, fp, prog);
+                full[fp] = '\0';
+                rc = exec_file_elf(ring, shm_id, shm_buf, full, cmd, nullptr, 0);
+            }
+        }
+        if (rc >= 0) {
+            g_last_status = rc;
+        } else {
+            pos = 0;
+            pos = usr::append_str(line, pos, "[sh] unknown command: ");
+            pos = usr::append_str(line, pos, cmd);
+            pos = usr::append_str(line, pos, " (try 'help')\n");
+            line[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+            g_last_status = 127;
+        }
     }
 }
 
@@ -3468,7 +3605,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t env_init_fd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
     if (env_init_fd >= 0) {
-        static constexpr char kDefEnv[] = "PATH=/fs/bin:/boot";
+        static constexpr char kDefEnv[] = "PATH=/ext2/bin:/fs/bin:/boot";
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(env_init_fd),
                                            reinterpret_cast<uintptr_t>(kDefEnv),
                                            sizeof(kDefEnv) - 1, 0, 14));

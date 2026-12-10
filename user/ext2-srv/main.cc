@@ -1070,9 +1070,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint16_t mode = rd_le16(raw + 0);
+                const uint32_t size = rd_le32(raw + 4);
+                const uint32_t kind = ((mode & 0xF000u) == 0x4000u) ? 2u : 1u;
                 abi::StatInfo st{};
-                st.size = rd_le32(raw + 4);
-                st.kind = ((mode & 0xF000u) == 0x4000u) ? 2u : 1u;
+                st.size = size;
+                st.kind = kind;
                 if (msg.shm_id != 0) {
                     char* dst = map_client_shm(ring, msg.shm_id);
                     if (dst) {
@@ -1080,6 +1082,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
                     }
                 }
+                reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
             }
         } else {
             reply_status = abi::kErrNotImpl;

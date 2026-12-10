@@ -197,6 +197,11 @@ USER_ELFS := \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/devmgr.elf
 
+EXT2_BIN_ELFS := \
+	$(USER_DIR)/ext2_cat.elf \
+	$(USER_DIR)/ext2_ls.elf \
+	$(USER_DIR)/ext2_lspci.elf
+
 .PHONY: all run test clean
 
 ifeq ($(ARCH),x86_64)
@@ -209,7 +214,7 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
-all: $(TARGET)
+all: $(TARGET) $(EXT2_BIN_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB)
 	@mkdir -p $(dir $@)
@@ -233,7 +238,7 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
-all: $(TARGET)
+all: $(TARGET) $(EXT2_BIN_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
@@ -251,15 +256,18 @@ endif
 
 endif
 
-$(DISK_IMG): Makefile
+$(DISK_IMG): Makefile $(EXT2_BIN_ELFS)
 	@rm -rf build/rootfs build/ext2root build/ext2.img
-	@mkdir -p build/rootfs/etc build/ext2root/etc
+	@mkdir -p build/rootfs/etc build/ext2root/etc build/ext2root/bin
 	@printf 'Welcome to krnl planB USTAR FS!\n' > build/rootfs/etc/motd
 	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > build/rootfs/etc/version
 	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
 	@truncate -s 3145728 $@
 	@printf 'hello from real Linux ext2!' > build/ext2root/etc/hello.txt
 	@printf 'krnl\n' > build/ext2root/etc/hostname
+	@cp $(USER_DIR)/ext2_cat.elf build/ext2root/bin/cat
+	@cp $(USER_DIR)/ext2_ls.elf build/ext2root/bin/ls
+	@cp $(USER_DIR)/ext2_lspci.elf build/ext2root/bin/lspci
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 2048
 	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,4096); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
@@ -390,6 +398,21 @@ $(USER_DIR)/libctest.elf: user/libctest/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_cat.elf: user/ext2bin/cat.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/cat.cc -o $(USER_DIR)/ext2_cat.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_cat.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_ls.elf: user/ext2bin/ls.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/ls.cc -o $(USER_DIR)/ext2_ls.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_ls.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_lspci.elf: user/ext2bin/lspci.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/lspci.cc -o $(USER_DIR)/ext2_lspci.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_lspci.o $(LIBC_LIB)
 
 $(USER_DIR)/ext2-srv.elf: user/ext2-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

@@ -27,6 +27,8 @@ pid_t g_pid = 0;
 uint32_t g_shm_id = 0;
 char* g_shm_buf = nullptr;
 
+int g_cons_fd = -1;
+
 abi::IoRing& libc_ring() {
     if (!g_ring_ready) {
         usr::ring_init(g_ring);
@@ -50,6 +52,33 @@ bool ensure_libc_shm() {
     g_shm_id = static_cast<uint32_t>(sid);
     g_shm_buf = reinterpret_cast<char*>(va);
     return true;
+}
+
+ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
+    if (offset == 0) {
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) {
+            r = usr::p9_read(libc_ring(), fd, buf, count);
+        }
+        if (r != abi::kErrInval) return static_cast<ssize_t>(r);
+    }
+    if (count > 0 && ensure_libc_shm()) {
+        const size_t n = (count > 4095u) ? 4095u : count;
+        g_shm_buf[0] = '\0';
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(n), 0, 2);
+        sq.flags = abi::kSqeFlagShm;
+        sq.aux[0] = g_shm_id;
+        sq.offset = 0;
+        sq.aux[1] = offset;
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+        if (r > 0) {
+            const size_t cp = (static_cast<size_t>(r) < n) ? static_cast<size_t>(r) : n;
+            memcpy(buf, g_shm_buf, cp);
+        }
+        return static_cast<ssize_t>(r);
+    }
+    return -1;
 }
 
 struct SockSlot {
@@ -186,31 +215,14 @@ int open(const char* path, int flags) {
 }
 
 ssize_t read(int fd, void* buf, size_t count) {
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) {
-        r = usr::p9_read(libc_ring(), fd, buf, count);
-    }
-    if (r == abi::kErrInval && count > 0 && ensure_libc_shm()) {
-        const size_t n = (count > 4095u) ? 4095u : count;
-        g_shm_buf[0] = '\0';
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(n), 0, 2);
-        sq.flags = abi::kSqeFlagShm;
-        sq.aux[0] = g_shm_id;
-        sq.offset = 0;
-        r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
-        if (r > 0) {
-            const size_t cp = (static_cast<size_t>(r) < n) ? static_cast<size_t>(r) : n;
-            memcpy(buf, g_shm_buf, cp);
-        }
-    }
-    return static_cast<ssize_t>(r);
+    return read_at(fd, buf, count, 0);
 }
 
 ssize_t write(int fd, const void* buf, size_t count) {
+    int target_fd = fd;
     if (count > 0 && count <= 4096u && ensure_libc_shm()) {
         memcpy(g_shm_buf, buf, count);
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(count), 0, 2);
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(target_fd), 0, static_cast<uint32_t>(count), 0, 2);
         sq.flags = abi::kSqeFlagShm;
         sq.aux[0] = g_shm_id;
         sq.offset = 0;
@@ -220,9 +232,23 @@ ssize_t write(int fd, const void* buf, size_t count) {
     }
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) {
-        r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+        r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(target_fd),
                                                       reinterpret_cast<uintptr_t>(buf),
                                                       static_cast<uint32_t>(count), 0, 2));
+    }
+    if (r == abi::kErrBadFd && (fd == 1 || fd == 2)) {
+        if (g_cons_fd < 0) {
+            g_cons_fd = open("/dev/cons", O_WRONLY);
+        }
+        if (g_cons_fd >= 0 && count > 0 && count <= 4096u && ensure_libc_shm()) {
+            memcpy(g_shm_buf, buf, count);
+            abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_cons_fd), 0, static_cast<uint32_t>(count), 0, 2);
+            sq.flags = abi::kSqeFlagShm;
+            sq.aux[0] = g_shm_id;
+            sq.offset = 0;
+            r = abi::kErrAgain;
+            while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+        }
     }
     return static_cast<ssize_t>(r);
 }
@@ -687,7 +713,7 @@ size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
         stream->eof = true;
         return 0;
     }
-    const ssize_t r = read(stream->fd, ptr, want);
+    const ssize_t r = read_at(stream->fd, ptr, want, stream->offset);
     if (r <= 0) { stream->eof = true; return 0; }
     stream->offset += static_cast<uint32_t>(r);
     return static_cast<size_t>(r) / size;
