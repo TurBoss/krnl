@@ -127,6 +127,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
         '\[sh\] ps mounts args env cwd meminfo top svc 0/ ' \
         '\[sh\] .*ticks time bus' \
+        '\[sh\] cd: /nonexistent: no such directory' \
+        '\[sh\] cd: /fs/persist: not a directory' \
         '\[sh\] \$ cd /fs' \
         '\[sh\] /fs$' \
         '\[sh\] \$ cat persist' \

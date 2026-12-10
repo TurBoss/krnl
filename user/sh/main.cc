@@ -3177,8 +3177,22 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/cwd");
     } else if (starts_with(cmd, "cd ") && cmd[3] != '\0') {
         const char* dir = cmd + 3;
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kChdir, 0, reinterpret_cast<uintptr_t>(dir),
-                                           static_cast<uint32_t>(usr::cstr_len(dir)), 0, 95));
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) {
+            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kChdir, 0, reinterpret_cast<uintptr_t>(dir),
+                                                   static_cast<uint32_t>(usr::cstr_len(dir)), 0, 95));
+        }
+        if (r < 0) {
+            pos = 0;
+            pos = usr::append_str(line, pos, "[sh] cd: ");
+            pos = usr::append_str(line, pos, dir);
+            pos = usr::append_str(line, pos, (r == abi::kErrNoEnt) ? ": no such directory\n" : ": not a directory\n");
+            line[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+            g_last_status = 1;
+        } else {
+            g_last_status = 0;
+        }
     } else if (starts_with(cmd, "sleep ") && cmd[6] != '\0') {
         const uint32_t ms = parse_u32(cmd + 6);
         uint64_t t0 = 0, t1 = 0;
@@ -3814,6 +3828,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rshtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /proc");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls /dev");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /nonexistent");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs/persist");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cd /fs");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pwd");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ls");

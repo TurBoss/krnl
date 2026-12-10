@@ -3429,7 +3429,7 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
     return abi::kErrNoEnt;
 }
 
-int32_t handle_chdir(Task* t, const abi::Sqe& sqe) {
+int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (sqe.len == 0 || sqe.len >= 64) {
         return abi::kErrInval;
     }
@@ -3438,8 +3438,109 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     raw[sqe.len] = '\0';
-    resolve_cwd_path(t, raw, sqe.len, t->cwd, &t->cwd_len);
-    return abi::kErrOk;
+    char cand[64];
+    size_t cand_len = 0;
+    resolve_cwd_path(t, raw, sqe.len, cand, &cand_len);
+    if (cand_len > 1 && cand[cand_len - 1] == '/') {
+        --cand_len;
+        cand[cand_len] = '\0';
+    }
+
+    auto commit_cwd = [&]() -> int32_t {
+        for (size_t i = 0; i <= cand_len; ++i) t->cwd[i] = cand[i];
+        t->cwd_len = cand_len;
+        return abi::kErrOk;
+    };
+
+    if (t->pending_ipc_done) {
+        t->pending_ipc_done = false;
+        const int32_t st = t->pending_ipc_status;
+        if (st < 0) return st;
+        const uint32_t kind = (static_cast<uint32_t>(st) >> 28) & 0xFu;
+        if (kind != 2u) return abi::kErrInval;
+        return commit_cwd();
+    }
+
+    // 1. Built-in kernel virtual directories.
+    if (str_eq(cand, cand_len, "/")     || str_eq(cand, cand_len, "/proc") ||
+        str_eq(cand, cand_len, "/dev")  || str_eq(cand, cand_len, "/net")  ||
+        str_eq(cand, cand_len, "/tmp")  || str_eq(cand, cand_len, "/etc")  ||
+        str_eq(cand, cand_len, "/boot") || str_eq(cand, cand_len, "/srv")) {
+        return commit_cwd();
+    }
+    // 2. /proc/<pid> for an active task.
+    if (cand_len > 6 && prefix_matches(cand, cand_len, "/proc", 5)) {
+        bool all_digits = true;
+        uint32_t pid = 0;
+        for (size_t i = 6; i < cand_len; ++i) {
+            if (cand[i] < '0' || cand[i] > '9') { all_digits = false; break; }
+            pid = pid * 10u + static_cast<uint32_t>(cand[i] - '0');
+        }
+        if (all_digits && find_task_by_id(pid) != nullptr) {
+            return commit_cwd();
+        }
+    }
+    // 3. Exact prefix service mountpoints (e.g. /fs, /ext2, /dev/pts, /net/tcp) or namespace binds.
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        if (g_services[i].active && g_services[i].is_prefix &&
+            str_eq(cand, cand_len, g_services[i].path)) {
+            return commit_cwd();
+        }
+    }
+    for (size_t i = 0; i < kMaxTaskBinds; ++i) {
+        if (t->binds[i].active && str_eq(cand, cand_len, t->binds[i].alias)) {
+            return commit_cwd();
+        }
+    }
+    for (size_t i = 0; i < kMaxBinds; ++i) {
+        if (g_binds[i].active && str_eq(cand, cand_len, g_binds[i].alias)) {
+            return commit_cwd();
+        }
+    }
+    // 4. Subdirectory inside a prefix-mounted server (e.g. /fs/sub, /ext2/bin): validate via kStat IPC.
+    int32_t best_svc = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        if (g_services[i].active && g_services[i].is_prefix &&
+            g_services[i].path_len > best_len &&
+            prefix_matches(cand, cand_len, g_services[i].path, g_services[i].path_len)) {
+            best_svc = static_cast<int32_t>(i);
+            best_len = g_services[i].path_len;
+        }
+    }
+    if (best_svc >= 0) {
+        ServiceEndpoint& svc = g_services[best_svc];
+        if (svc.tail - svc.head >= kServiceQueueCap) {
+            *should_resched = true;
+            return abi::kErrAgain;
+        }
+        const char* sub = cand + best_len + 1;
+        size_t sub_len = cand_len - best_len - 1;
+        if (sub_len >= sizeof(abi::IpcMsg::data)) sub_len = sizeof(abi::IpcMsg::data) - 1;
+        abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+        msg.req_id = g_next_req_id++;
+        msg.client_id = t->id;
+        msg.client_uid = t->uid;
+        msg.client_gid = t->gid;
+        msg.op = static_cast<uint32_t>(abi::OpCode::kStat);
+        msg.len = static_cast<uint32_t>(sub_len);
+        msg.shm_id = 0;
+        msg.shm_offset = 0;
+        msg.file_offset = 0;
+        msg.fid = 0;
+        for (size_t i = 0; i < sub_len; ++i) msg.data[i] = sub[i];
+        msg.data[sub_len] = '\0';
+        ++svc.tail;
+        wake_service_waiters(static_cast<uint32_t>(best_svc));
+        t->state = TaskState::kBlocked;
+        t->blocked_svc_idx = -1;
+        t->blocked_req_id = msg.req_id;
+        t->blocked_needs_reply = true;
+        t->pending_ipc_done = false;
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+    return abi::kErrNoEnt;
 }
 
 int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -4161,7 +4262,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kSleep:
             return handle_sleep(t, sqe, should_resched);
         case abi::OpCode::kChdir:
-            return handle_chdir(t, sqe);
+            return handle_chdir(t, sqe, should_resched);
         case abi::OpCode::kWait:
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:
