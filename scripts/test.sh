@@ -21,6 +21,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] \$ cat /tmp/note' \
         '\[sh\] hello from Plan 9 tmpfs!' \
         '\[sh\] \$ cat /net/mac' \
+        '\[sh\] \$ cat /net/arp' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \
@@ -70,6 +71,12 @@ for arch in "${TARGETS[@]}"; do
         fi
         if ! echo "${out}" | grep -Eq "\[sh\] 52:54:00:12:34:56 \(tx=1\)"; then
             echo "FAIL (${arch}): missing virtio-net MAC / TX DMA output"
+            echo "--- Full output ---"
+            echo "${out}"
+            exit 1
+        fi
+        if ! echo "${out}" | grep -Eq "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1"; then
+            echo "FAIL (${arch}): missing real ARP reply / UDP TX output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1

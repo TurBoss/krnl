@@ -96,6 +96,8 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         cat_path(ring, cons_fd, shm_id, shm_buf, "/tmp/note");
     } else if (cmd_eq(cmd, "cat /net/mac")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/mac");
+    } else if (cmd_eq(cmd, "cat /net/arp")) {
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/arp");
     } else if (cmd_eq(cmd, "ticks")) {
         uint64_t t = 0;
         usr::p9_read(ring, ticks_fd, &t, sizeof(t));
@@ -130,6 +132,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello tmpfs > /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/mac");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/arp");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ticks");
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
 
