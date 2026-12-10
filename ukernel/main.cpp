@@ -7,9 +7,15 @@
 namespace {
 
 const hal::HalOps* g_hal = nullptr;
+const hal::BootInfo* g_boot = nullptr;
 ukernel::Pmm g_pmm;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
+
+constexpr size_t kMaxShmObjects = 16;
+hal::PhysAddr g_shm_pages[kMaxShmObjects];
+uint32_t g_shm_count = 0;
+uint32_t g_zero_copy_writes = 0;
 
 // Lock-free SPSC inter-core message ring for multi-kernel SMP messaging.
 struct InterCoreMsg {
@@ -186,6 +192,8 @@ void schedule_next() {
         kwrite_uint(g_context_switches);
         kwrite(", ipc_replies=");
         kwrite_uint(g_ipc_replies);
+        kwrite(", zero_copy=");
+        kwrite_uint(g_zero_copy_writes);
         kwrite(", timer_ticks=");
         kwrite_uint(g_timer_ticks);
         kwrite("). Shutting down.\n");
@@ -281,15 +289,32 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     if (svc.tail - svc.head >= kServiceQueueCap) {
         return abi::kErrAgain;
     }
-    uint32_t len = sqe.len;
-    if (len > sizeof(abi::IpcMsg::data)) {
-        len = sizeof(abi::IpcMsg::data);
-    }
+
     abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
     msg.req_id = g_next_req_id++;
     msg.client_id = t->id;
     msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
+
+    if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+        const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+        if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
+            return abi::kErrInval;
+        }
+        msg.len = sqe.len;
+        msg.shm_id = shm_id;
+        msg.shm_offset = static_cast<uint32_t>(sqe.offset);
+        ++g_zero_copy_writes;
+        ++svc.tail;
+        return static_cast<int32_t>(sqe.len);
+    }
+
+    uint32_t len = sqe.len;
+    if (len > sizeof(abi::IpcMsg::data)) {
+        len = sizeof(abi::IpcMsg::data);
+    }
     msg.len = len;
+    msg.shm_id = 0;
+    msg.shm_offset = 0;
     if (len > 0 && !g_hal->copy_from_user(msg.data, static_cast<hal::VirtAddr>(sqe.addr), len)) {
         return abi::kErrPerm;
     }
@@ -358,23 +383,61 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& /*sqe*/) {
     return abi::kErrOk;
 }
 
-int32_t handle_hw_console_write(Task* t, const abi::Sqe& sqe) {
+int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapConsole) == 0) {
         return abi::kErrPerm;
     }
-    char buf[128];
-    uint32_t remaining = sqe.len;
-    uint64_t user_ptr = sqe.addr;
-    while (remaining > 0) {
-        size_t chunk = remaining > sizeof(buf) ? sizeof(buf) : remaining;
-        if (!g_hal->copy_from_user(buf, static_cast<hal::VirtAddr>(user_ptr), chunk)) {
-            return abi::kErrPerm;
-        }
-        g_hal->console_write(buf, chunk);
-        user_ptr += chunk;
-        remaining -= static_cast<uint32_t>(chunk);
+    if (sqe.len < sizeof(abi::ConsoleDevInfo)) {
+        return abi::kErrInval;
     }
-    return static_cast<int32_t>(sqe.len);
+
+    abi::ConsoleDevInfo info{
+        .kind = g_boot->console_kind,
+        .io_port = g_boot->console_io_port,
+        .mmio_va = 0,
+    };
+
+    if (g_boot->console_phys != 0) {
+        const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x100000; // +1 MiB in server aspace
+        if (!g_hal->aspace_map_page(t->aspace, mmio_va, g_boot->console_phys,
+                                    hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+            return abi::kErrNoMem;
+        }
+        info.mmio_va = static_cast<uint64_t>(mmio_va);
+    }
+    if (g_boot->console_io_port != 0) {
+        g_hal->task_grant_io(&t->ctx);
+    }
+
+    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+        return abi::kErrPerm;
+    }
+    return abi::kErrOk;
+}
+
+int32_t handle_shm_create() {
+    if (g_shm_count >= kMaxShmObjects) {
+        return abi::kErrNoMem;
+    }
+    const hal::PhysAddr pa = g_pmm.alloc_page();
+    if (pa == 0) {
+        return abi::kErrNoMem;
+    }
+    g_hal->phys_zero(pa, g_boot->page_size);
+    g_shm_pages[g_shm_count++] = pa;
+    return static_cast<int32_t>(g_shm_count); // 1-based shm_id
+}
+
+int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle == 0 || sqe.handle > g_shm_count) {
+        return abi::kErrInval;
+    }
+    const hal::PhysAddr pa = g_shm_pages[sqe.handle - 1];
+    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
+    if (!g_hal->aspace_map_page(t->aspace, va, pa, hal::kMapRead | hal::kMapWrite)) {
+        return abi::kErrInval;
+    }
+    return abi::kErrOk;
 }
 
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -400,8 +463,12 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         case abi::OpCode::kIpcReply:
             return handle_ipc_reply(t, sqe);
-        case abi::OpCode::kHwConsoleWrite:
-            return handle_hw_console_write(t, sqe);
+        case abi::OpCode::kDevMap:
+            return handle_dev_map(t, sqe);
+        case abi::OpCode::kShmCreate:
+            return handle_shm_create();
+        case abi::OpCode::kShmMap:
+            return handle_shm_map(t, sqe);
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
@@ -582,6 +649,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
 extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
                                           const hal::BootInfo& boot) {
     g_hal = &ops;
+    g_boot = &boot;
     g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
 
     kwrite("[ukernel] krnl booting on ");

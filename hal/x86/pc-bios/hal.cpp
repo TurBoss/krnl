@@ -361,6 +361,11 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->user_ss = 0x23;
 }
 
+void task_grant_io(hal::TaskContext* ctx) {
+    auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
+    f->eflags |= 0x00003000u; // IOPL=3 for authorized Ring-3 driver server
+}
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
     g_current_aspace = aspace;
@@ -449,6 +454,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
+        .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
         .cpu_start = cpu_start,
@@ -472,6 +478,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .modules = g_boot_modules,
         .module_count = 2,
         .cpu_count = 1,
+        .console_kind = 3, // kConsoleCom1Io
+        .console_io_port = kCom1,
+        .console_phys = 0,
         .arch_name = "i386",
         .platform_name = "pc-bios",
     };

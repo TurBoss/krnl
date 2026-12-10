@@ -1,14 +1,26 @@
 #include "../common/ring_client.hpp"
 
+namespace {
+
+uintptr_t client_shm_va() {
+#if __SIZEOF_POINTER__ == 8
+    return 0x0000001000080000ULL;
+#else
+    return 0x10080000U;
+#endif
+}
+
+} // namespace
+
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    // Verify capability enforcement: unprivileged client cannot call kHwConsoleWrite.
-    static constexpr char kDenied[] = "denied";
-    const int32_t cap_check = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kHwConsoleWrite, 0,
-                                                                 reinterpret_cast<uintptr_t>(kDenied),
-                                                                 sizeof(kDenied) - 1, 0, 99));
+    // Verify capability enforcement: unprivileged client cannot call kDevMap.
+    abi::ConsoleDevInfo dev{};
+    const int32_t cap_check = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                                                 reinterpret_cast<uintptr_t>(&dev),
+                                                                 sizeof(dev), 0, 99));
 
     int32_t cons_fd = abi::kErrNoEnt;
     while (cons_fd < 0) {
@@ -16,16 +28,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     }
     const int32_t ticks_fd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
 
-    char hello[96];
-    size_t pos = 0;
-    pos = usr::append_str(hello, pos, "[user #");
-    pos = usr::append_uint(hello, pos, task_id);
-    pos = usr::append_str(hello, pos, "] Hello via cons-srv IPC! (direct_hw=");
-    pos = usr::append_str(hello, pos, (cap_check == abi::kErrPerm) ? "EPERM" : "ERR");
-    pos = usr::append_str(hello, pos, ")\n");
-    hello[pos] = '\0';
+    // Allocate & map a 4 KiB shared-memory page for zero-copy IPC writes to cons-srv.
+    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 10));
+    const uintptr_t shm_va = client_shm_va();
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id), shm_va, 4096, 0, 11));
 
-    usr::queue_write(ring, cons_fd, hello, 10);
+    char* shm_buf = reinterpret_cast<char*>(shm_va);
+    size_t pos = 0;
+    pos = usr::append_str(shm_buf, pos, "[user #");
+    pos = usr::append_uint(shm_buf, pos, task_id);
+    pos = usr::append_str(shm_buf, pos, "] Hello via zero-copy SHM IPC! (dev_map=");
+    pos = usr::append_str(shm_buf, pos, (cap_check == abi::kErrPerm) ? "EPERM" : "ERR");
+    pos = usr::append_str(shm_buf, pos, ")\n");
+
+    abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
+                                0, static_cast<uint32_t>(pos), 0, 12);
+    zc.flags = abi::kSqeFlagShm;
+    zc.aux[0] = static_cast<uint64_t>(shm_id);
+    zc.offset = 0;
+    usr::ring_push(ring, zc);
     abi::sys_ring_enter(&ring, 0);
     abi::Cqe cqe;
     while (usr::ring_pop_cqe(ring, cqe)) {
@@ -36,16 +57,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
     }
 
-    char done[80];
-    pos = 0;
-    pos = usr::append_str(done, pos, "[user #");
-    pos = usr::append_uint(done, pos, task_id);
-    pos = usr::append_str(done, pos, "] Done at ticks=");
-    pos = usr::append_uint(done, pos, ticks);
-    pos = usr::append_str(done, pos, "\n");
-    done[pos] = '\0';
+    // Write final message at offset 256 in the same zero-copy shared page.
+    size_t pos2 = 0;
+    pos2 = usr::append_str(shm_buf + 256, pos2, "[user #");
+    pos2 = usr::append_uint(shm_buf + 256, pos2, task_id);
+    pos2 = usr::append_str(shm_buf + 256, pos2, "] Done at ticks=");
+    pos2 = usr::append_uint(shm_buf + 256, pos2, ticks);
+    pos2 = usr::append_str(shm_buf + 256, pos2, "\n");
 
-    usr::queue_write(ring, cons_fd, done, 20);
+    abi::Sqe zc2 = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
+                                 0, static_cast<uint32_t>(pos2), 0, 20);
+    zc2.flags = abi::kSqeFlagShm;
+    zc2.aux[0] = static_cast<uint64_t>(shm_id);
+    zc2.offset = 256;
+    usr::ring_push(ring, zc2);
     usr::queue_close(ring, ticks_fd, 21);
     usr::queue_close(ring, cons_fd, 22);
     usr::queue_exit(ring, 0);

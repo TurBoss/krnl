@@ -14,12 +14,12 @@ for arch in "${TARGETS[@]}"; do
         "\[ukernel\] spawned task #0 \(cons-srv\) aspace=1" \
         "\[ukernel\] spawned task #1 \(hello\) aspace=2" \
         "\[ukernel\] spawned task #2 \(hello\) aspace=3" \
-        "\[cons-srv\] serving /dev/cons in isolated ELF aspace" \
-        "\[user #1\] Hello via cons-srv IPC! \(direct_hw=EPERM\)" \
-        "\[user #2\] Hello via cons-srv IPC! \(direct_hw=EPERM\)" \
+        "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM ready\)" \
+        "\[user #1\] Hello via zero-copy SHM IPC! \(dev_map=EPERM\)" \
+        "\[user #2\] Hello via zero-copy SHM IPC! \(dev_map=EPERM\)" \
         "\[user #1\] Done at ticks=" \
         "\[user #2\] Done at ticks=" \
-        "\[ukernel\] all client tasks exited \(switches=[0-9]+, ipc_replies=4,"
+        "\[ukernel\] all client tasks exited \(switches=[0-9]+, ipc_replies=4, zero_copy=4,"
     do
         if ! echo "${out}" | grep -Eq "${pattern}"; then
             echo "FAIL (${arch}): missing expected pattern: ${pattern}"

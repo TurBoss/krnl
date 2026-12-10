@@ -13,7 +13,7 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 5;
+inline constexpr uint32_t kAbiVersion = 6;
 inline constexpr size_t kMaxMemRegions = 16;
 inline constexpr size_t kMaxBootModules = 8;
 inline constexpr AspaceId kInvalidAspace = 0;
@@ -64,6 +64,9 @@ struct BootInfo {
     const BootModule* modules;
     uint32_t module_count;
     uint32_t cpu_count;
+    uint32_t console_kind;     // abi::ConsoleDevKind
+    uint32_t console_io_port;
+    PhysAddr console_phys;
     const char* arch_name;
     const char* platform_name;
 };
@@ -97,6 +100,7 @@ struct HalOps {
 
     // Task context & preemptive switching.
     void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
+    void (*task_grant_io)(TaskContext* ctx);
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();
 

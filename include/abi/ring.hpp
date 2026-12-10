@@ -8,28 +8,45 @@ namespace abi {
 inline constexpr uint32_t kRingCapacity = 16; // Power of two
 inline constexpr uint32_t kRingMask = kRingCapacity - 1;
 
-// Minimal syscall numbers (passed in arch syscall register).
 enum class Syscall : uint32_t {
     kRingEnter = 1, // arg0 = user ring addr, arg1 = flags
 };
 
-// Plan 9-style uniform operations + multi-server IPC opcodes submitted via SQ.
+// Plan 9-style uniform operations + capability-gated device/SHM/IPC opcodes.
 enum class OpCode : uint8_t {
-    kNop            = 0,
-    kOpen           = 1, // addr = path ptr, len = path len, op_flags = OpenFlags -> result = fd
-    kRead           = 2, // handle = fd, addr = buf ptr, len = max bytes, offset = offset -> result = bytes read
-    kWrite          = 3, // handle = fd, addr = buf ptr, len = bytes, offset = offset -> result = bytes written
-    kClose          = 4, // handle = fd -> result = 0
-    kExit           = 5, // op_flags = exit code
-    kServe          = 6, // addr = service path, len = path len -> result = endpoint handle
-    kIpcRecv        = 7, // handle = endpoint, addr = IpcMsg* buf, len = sizeof(IpcMsg) -> result = bytes or kErrAgain
-    kIpcReply       = 8, // handle = req_id, op_flags = status -> result = 0
-    kHwConsoleWrite = 9, // capability-gated raw console output (cons-srv only)
+    kNop       = 0,
+    kOpen      = 1,  // addr = path ptr, len = path len, op_flags = OpenFlags -> fd
+    kRead      = 2,  // handle = fd, addr = buf ptr, len = max bytes -> bytes read
+    kWrite     = 3,  // handle = fd, addr = buf ptr (or flags=kSqeFlagShm, aux[0]=shm_id, offset=off), len -> bytes
+    kClose     = 4,  // handle = fd -> 0
+    kExit      = 5,  // op_flags = exit code
+    kServe     = 6,  // addr = service path, len = path len -> endpoint handle
+    kIpcRecv   = 7,  // handle = endpoint, addr = IpcMsg* buf, len = sizeof(IpcMsg) -> bytes or kErrAgain
+    kIpcReply  = 8,  // handle = req_id, op_flags = status -> 0
+    kDevMap    = 9,  // capability-gated: maps console MMIO / grants I/O port, writes ConsoleDevInfo to addr
+    kShmCreate = 10, // allocates a 4 KiB shared memory object -> shm_id
+    kShmMap    = 11, // handle = shm_id, addr = desired user VA -> 0
+};
+
+enum SqeFlags : uint8_t {
+    kSqeFlagShm = 1u << 0, // Zero-copy write: aux[0] = shm_id, offset = byte offset
 };
 
 enum OpenFlags : uint32_t {
     kOpenRead  = 1u << 0,
     kOpenWrite = 1u << 1,
+};
+
+enum ConsoleDevKind : uint32_t {
+    kConsole16550Mmio = 1,
+    kConsolePl011Mmio = 2,
+    kConsoleCom1Io    = 3,
+};
+
+struct ConsoleDevInfo {
+    uint32_t kind;
+    uint32_t io_port;
+    uint64_t mmio_va;
 };
 
 enum ErrCode : int32_t {
@@ -49,10 +66,11 @@ struct IpcMsg {
     uint32_t client_id;
     uint32_t op;
     uint32_t len;
-    char     data[128];
+    uint32_t shm_id;     // Non-zero when zero-copy SHM payload is used
+    uint32_t shm_offset; // Offset into shared 4 KiB page
+    char     data[120];  // Inline fallback payload when shm_id == 0
 };
 
-// Fixed-width 64-byte Submission Queue Entry (identical layout on 32-bit and 64-bit).
 struct alignas(64) Sqe {
     uint8_t  opcode;
     uint8_t  flags;
@@ -68,7 +86,6 @@ struct alignas(64) Sqe {
 
 static_assert(sizeof(Sqe) == 64, "Sqe must be 64 bytes");
 
-// Fixed-width 16-byte Completion Queue Entry (identical layout on 32-bit and 64-bit).
 struct alignas(16) Cqe {
     uint64_t user_data;
     int32_t  result;
@@ -77,12 +94,11 @@ struct alignas(16) Cqe {
 
 static_assert(sizeof(Cqe) == 16, "Cqe must be 16 bytes");
 
-// Shared-memory Submission/Completion Ring between user process and microkernel.
 struct alignas(64) IoRing {
-    uint32_t sq_head; // Updated by kernel (consumer)
-    uint32_t sq_tail; // Updated by user (producer)
-    uint32_t cq_head; // Updated by user (consumer)
-    uint32_t cq_tail; // Updated by kernel (producer)
+    uint32_t sq_head;
+    uint32_t sq_tail;
+    uint32_t cq_head;
+    uint32_t cq_tail;
     uint32_t capacity;
     uint32_t mask;
     uint32_t reserved[10];
