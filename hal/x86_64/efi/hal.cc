@@ -563,5 +563,5 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .platform_name = "efi",
     };
 
-    ukernel_main(ops, boot);
+    kern_main(ops, boot);
 }

@@ -1,6 +1,6 @@
 #include "elf.h"
 
-namespace ukernel {
+namespace kern {
 
 namespace {
 
@@ -168,4 +168,4 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
     return res;
 }
 
-} // namespace ukernel
+} // namespace kern

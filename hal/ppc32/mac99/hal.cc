@@ -409,5 +409,5 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .platform_name = "mac99",
     };
 
-    ukernel_main(ops, boot);
+    kern_main(ops, boot);
 }

@@ -123,5 +123,5 @@ struct HalOps {
 
 } // namespace hal
 
-extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
+extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
                                           const hal::BootInfo& boot);

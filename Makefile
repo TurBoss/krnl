@@ -74,8 +74,8 @@ else
   $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64)
 endif
 
-UKERNEL_DIR := build/$(ARCH)/ukernel
-UKERNEL_LIB := build/$(ARCH)/libukernel.a
+KERN_DIR := build/$(ARCH)/kern
+KERN_LIB := build/$(ARCH)/libkern.a
 USER_DIR    := build/$(ARCH)/user
 BUILD_DIR   := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
@@ -123,11 +123,11 @@ USER_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
-UKERNEL_OBJS := \
-	$(UKERNEL_DIR)/mem.o \
-	$(UKERNEL_DIR)/pmm.o \
-	$(UKERNEL_DIR)/elf.o \
-	$(UKERNEL_DIR)/main.o
+KERN_OBJS := \
+	$(KERN_DIR)/mem.o \
+	$(KERN_DIR)/pmm.o \
+	$(KERN_DIR)/elf.o \
+	$(KERN_DIR)/main.o
 
 USER_ELFS := \
 	$(USER_DIR)/cons-srv.elf \
@@ -152,9 +152,9 @@ HAL_OBJS := \
 
 all: $(TARGET)
 
-$(TARGET): $(HAL_OBJS) $(UKERNEL_LIB)
+$(TARGET): $(HAL_OBJS) $(KERN_LIB)
 	@mkdir -p $(dir $@)
-	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(HAL_OBJS) $(UKERNEL_LIB)
+	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(HAL_OBJS) $(KERN_LIB)
 
 run: $(TARGET) build/disk.img
 	$(QEMU) $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
@@ -176,8 +176,8 @@ HAL_OBJS := \
 
 all: $(TARGET)
 
-$(TARGET): $(HAL_OBJS) $(UKERNEL_LIB) $(HAL_DIR)/linker.ld
-	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(UKERNEL_LIB)
+$(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
 
 $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
@@ -197,39 +197,39 @@ build/disk.img: Makefile
 	@truncate -s 65536 $@
 
 # Standalone per-ISA user-space ELF binaries.
-$(USER_DIR)/cons-srv.elf: user/cons-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/cons-srv.elf: user/cons-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/cons-srv/main.cpp -o $(USER_DIR)/cons-srv.o
+	$(CXX) $(USER_CXXFLAGS) -c user/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o
 
-$(USER_DIR)/blk-srv.elf: user/blk-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/blk-srv.elf: user/blk-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/blk-srv/main.cpp -o $(USER_DIR)/blk-srv.o
+	$(CXX) $(USER_CXXFLAGS) -c user/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o
 
-$(USER_DIR)/fs-srv.elf: user/fs-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/fs-srv.elf: user/fs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/fs-srv/main.cpp -o $(USER_DIR)/fs-srv.o
+	$(CXX) $(USER_CXXFLAGS) -c user/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o
 
-$(USER_DIR)/net-srv.elf: user/net-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/net-srv.elf: user/net-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/net-srv/main.cpp -o $(USER_DIR)/net-srv.o
+	$(CXX) $(USER_CXXFLAGS) -c user/net-srv/main.cc -o $(USER_DIR)/net-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/net-srv.o
 
-$(USER_DIR)/hello.elf: user/hello/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cpp -o $(USER_DIR)/hello.o
+	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cc -o $(USER_DIR)/hello.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o
 
-$(USER_DIR)/sh.elf: user/sh/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/sh.elf: user/sh/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cpp -o $(USER_DIR)/sh.o
+	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cc -o $(USER_DIR)/sh.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o
 
-$(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cpp user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
+$(USER_DIR)/tmpfs-srv.elf: user/tmpfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/tmpfs-srv/main.cpp -o $(USER_DIR)/tmpfs-srv.o
+	$(CXX) $(USER_CXXFLAGS) -c user/tmpfs-srv/main.cc -o $(USER_DIR)/tmpfs-srv.o
 	$(LD) -T $(USER_LD) --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
@@ -240,29 +240,29 @@ $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cpp include/hal/hal.h
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc include/hal/hal.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # Platform-independent microkernel archive (built once per ISA).
-$(UKERNEL_DIR)/mem.o: ukernel/mem.cpp
+$(KERN_DIR)/mem.o: kern/mem.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(UKERNEL_DIR)/pmm.o: ukernel/pmm.cpp ukernel/pmm.h include/hal/hal.h
+$(KERN_DIR)/pmm.o: kern/pmm.cc kern/pmm.h include/hal/hal.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(UKERNEL_DIR)/elf.o: ukernel/elf.cpp ukernel/elf.h ukernel/pmm.h include/hal/hal.h
+$(KERN_DIR)/elf.o: kern/elf.cc kern/elf.h kern/pmm.h include/hal/hal.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(UKERNEL_DIR)/main.o: ukernel/main.cpp ukernel/pmm.h ukernel/elf.h include/hal/hal.h include/abi/ring.h include/abi/syscall.h
+$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h include/hal/hal.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(UKERNEL_LIB): $(UKERNEL_OBJS)
-	$(AR) rcs $@ $(UKERNEL_OBJS)
+$(KERN_LIB): $(KERN_OBJS)
+	$(AR) rcs $@ $(KERN_OBJS)
 
 test:
 	@bash scripts/test.sh

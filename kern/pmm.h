@@ -2,7 +2,7 @@
 
 #include "hal/hal.h"
 
-namespace ukernel {
+namespace kern {
 
 // Minimal, word-size-agnostic physical page frame allocator (bitmap-backed).
 // Manages up to 32768 pages (128 MiB at 4 KiB/page) in 4 KiB of static BSS.
@@ -31,4 +31,4 @@ private:
     uint32_t bitmap_[kMaxPages / 32]{};
 };
 
-} // namespace ukernel
+} // namespace kern

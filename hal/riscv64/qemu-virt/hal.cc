@@ -588,5 +588,5 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .platform_name = "qemu-virt",
     };
 
-    ukernel_main(ops, boot);
+    kern_main(ops, boot);
 }

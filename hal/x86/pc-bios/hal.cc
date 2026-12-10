@@ -582,5 +582,5 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .platform_name = "pc-bios",
     };
 
-    ukernel_main(ops, boot);
+    kern_main(ops, boot);
 }

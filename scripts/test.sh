@@ -6,14 +6,14 @@ TARGETS=(riscv64 aarch64 x86 x86_64 ppc32)
 for arch in "${TARGETS[@]}"; do
     echo "=== Testing ARCH=${arch} ==="
     out="$(timeout 15 make --no-print-directory ARCH="${arch}" run < /dev/null 2>&1 || true)"
-    echo "${out}" | grep -E "^\[(ukernel|user|cons-srv|sh|smp)" || true
+    echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
 
     for pattern in \
-        "\[ukernel\] krnl booting on" \
-        "\[ukernel\] spawned task #0 \(cons-srv\)" \
-        "\[ukernel\] spawned task #3 \(net-srv\)" \
-        "\[ukernel\] spawned task #5 \(sh\)" \
-        "\[ukernel\] spawned task #6 \(tmpfs-srv\)" \
+        "\[kern\] krnl booting on" \
+        "\[kern\] spawned task #0 \(cons-srv\)" \
+        "\[kern\] spawned task #3 \(net-srv\)" \
+        "\[kern\] spawned task #5 \(sh\)" \
+        "\[kern\] spawned task #6 \(tmpfs-srv\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
         '\[sh\] \$ ls' \
         '\[sh\] \$ cat /etc/motd' \
@@ -25,7 +25,7 @@ for arch in "${TARGETS[@]}"; do
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \
         "\[user #4\] Hello via zero-copy SHM! \(dev_map=EPERM" \
-        "\[ukernel\] all client tasks exited"
+        "\[kern\] all client tasks exited"
     do
         if ! echo "${out}" | grep -Eq "${pattern}"; then
             echo "FAIL (${arch}): missing expected pattern: ${pattern}"

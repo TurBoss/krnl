@@ -8,7 +8,7 @@ namespace {
 
 const hal::HalOps* g_hal = nullptr;
 const hal::BootInfo* g_boot = nullptr;
-ukernel::Pmm g_pmm;
+kern::Pmm g_pmm;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
 
@@ -245,7 +245,7 @@ bool any_server_runnable() {
 
 void schedule_next() {
     if (!any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
-        kwrite("[ukernel] all client tasks exited (switches=");
+        kwrite("[kern] all client tasks exited (switches=");
         kwrite_uint(g_context_switches);
         kwrite(", ipc_replies=");
         kwrite_uint(g_ipc_replies);
@@ -758,7 +758,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
             t->state = TaskState::kExited;
-            kwrite("[ukernel] task #");
+            kwrite("[kern] task #");
             kwrite_uint(t->id);
             kwrite(" exited (code=");
             kwrite_uint(t->exit_code);
@@ -858,7 +858,7 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 }
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
-    kwrite("[ukernel] FATAL trap! task=");
+    kwrite("[kern] FATAL trap! task=");
     kwrite_uint(current_task()->id);
     kwrite(" cause=");
     kwrite_hex(cause);
@@ -937,7 +937,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     if (aspace == hal::kInvalidAspace) {
         return false;
     }
-    const ukernel::ElfLoadResult loaded = ukernel::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size);
+    const kern::ElfLoadResult loaded = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size);
     if (!loaded.ok) {
         return false;
     }
@@ -971,7 +971,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     // Switch to the new aspace briefly so arch init can push initial stack args if needed (e.g. i386 cdecl).
     g_hal->aspace_switch(aspace);
     g_hal->task_init_context(&t.ctx, loaded.entry, stack_va + boot.page_size - 16, id);
-    kwrite("[ukernel] spawned task #");
+    kwrite("[kern] spawned task #");
     kwrite_uint(id);
     kwrite(" (");
     kwrite(mod_name);
@@ -985,13 +985,13 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
 
 } // namespace
 
-extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
+extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
                                           const hal::BootInfo& boot) {
     g_hal = &ops;
     g_boot = &boot;
     g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
 
-    kwrite("[ukernel] krnl booting on ");
+    kwrite("[kern] krnl booting on ");
     kwrite(boot.arch_name);
     kwrite(" (");
     kwrite_uint(boot.word_bits);
@@ -1000,7 +1000,7 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     kwrite("\n");
 
     g_pmm.init(boot.mem_regions, boot.mem_region_count);
-    kwrite("[ukernel] pmm: regions=");
+    kwrite("[kern] pmm: regions=");
     kwrite_uint(boot.mem_region_count);
     kwrite(" usable_kib=");
     kwrite_uint(g_pmm.total_usable_bytes() >> 10);
@@ -1020,7 +1020,7 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
         // Load a dedicated U-mode worker ELF into its own isolated aspace for Core 1!
         const hal::BootModule* mod = find_module(boot, "hello");
         const hal::AspaceId c1_aspace = ops.aspace_create();
-        const ukernel::ElfLoadResult c1_elf = ukernel::load_elf(ops, g_pmm, c1_aspace, mod->data, mod->size);
+        const kern::ElfLoadResult c1_elf = kern::load_elf(ops, g_pmm, c1_aspace, mod->data, mod->size);
         const hal::PhysAddr c1_stack_pa = g_pmm.alloc_page();
         ops.phys_zero(c1_stack_pa, boot.page_size);
         const hal::VirtAddr c1_stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
@@ -1072,7 +1072,7 @@ extern "C" [[noreturn]] void ukernel_main(const hal::HalOps& ops,
     ops.task_set_current(&g_tasks[0].ctx, g_tasks[0].aspace);
     ops.timer_set_next(ops.timer_now() + g_tick_interval);
 
-    kwrite("[ukernel] starting multi-server user space...\n");
+    kwrite("[kern] starting multi-server user space...\n");
     ops.task_run_current();
 
     for (;;) {

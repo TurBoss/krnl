@@ -3,7 +3,7 @@
 #include "hal/hal.h"
 #include "pmm.h"
 
-namespace ukernel {
+namespace kern {
 
 struct ElfLoadResult {
     bool ok;
@@ -19,4 +19,4 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                        const uint8_t* elf_data,
                        size_t elf_size);
 
-} // namespace ukernel
+} // namespace kern

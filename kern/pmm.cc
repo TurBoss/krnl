@@ -1,6 +1,6 @@
 #include "pmm.h"
 
-namespace ukernel {
+namespace kern {
 
 bool Pmm::is_free(size_t idx) const {
     return (bitmap_[idx / 32] & (1u << (idx % 32))) != 0;
@@ -120,4 +120,4 @@ void Pmm::free_page(hal::PhysAddr pa) {
     }
 }
 
-} // namespace ukernel
+} // namespace kern

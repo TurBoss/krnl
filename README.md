@@ -26,7 +26,7 @@ Responsibilities kept in the HAL are strictly minimal:
 - Timers and inter-processor interrupts (IPIs)
 - Minimal early platform hooks (e.g., early console / unavoidable boot-time pinctrl or bus quirks)
 
-### 2. Microkernel (`ukernel`)
+### 2. Microkernel (`kern`)
 A minimal, ISA-specific microkernel built on top of the HAL contract. It provides:
 - Address space and memory protection primitives
 - Thread/execution contexts and scheduling
@@ -57,7 +57,7 @@ To avoid per-operation trap and context-switch overhead, user processes communic
   - `x86_64` / `efi` (UEFI `BOOTX64.EFI` via OVMF, `ExitBootServices`, 64-bit GDT/TSS, 4-level paging, PCI bus discovery, user-space COM1 + VirtIO-PCI legacy blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=x86_64 run`
   - `ppc32` (32-bit big-endian PowerPC G4) / `mac99` (OpenBIOS, Book-S BAT + 64 KiB Hashed Page Table + Segment Register VSID aspaces, Decrementer timer, user-space KeyLargo ESCC Z8530 UART TX/RX, CUDA poweroff): `make ARCH=ppc32 run`
 - **Automated Smoke Test:** `make test` runs all five targets in QEMU, verifying PMM (single & contiguous DMA), ELF loading, per-process address spaces, 2-core SMP IPIs & Core 1 U-mode, event-driven IPC blocking/wakeup, Plan 9 `bind`, `kSpawn`, IRQ delegation, zero-copy SHM IPC, user-space UART (`cons-srv`), multi-file USTAR FS (`fs-srv`: `/fs/ls`, `/etc/motd`, `/etc/version`), writable RAM FS (`tmpfs-srv`: `/tmp/note`), VirtIO-MMIO & VirtIO-PCI block (`blk-srv`), VirtIO-MMIO & VirtIO-PCI net with real ARP/IPv4/UDP (`net-srv`: `/net/mac`, `/net/arp`), and Plan 9 shell (`sh`).
-- **Per-ISA Decoupled Build:** `ukernel` compiles once per ISA into `build/<arch>/libukernel.a` and links against board-specific HALs strictly through `hal::HalOps` and `hal::BootInfo`.
+- **Per-ISA Decoupled Build:** `kern` compiles once per ISA into `build/<arch>/libkern.a` and links against board-specific HALs strictly through `hal::HalOps` and `hal::BootInfo`.
 - **32-Bit & Cross-Architecture Portability:** Built from day one with explicit fixed-width types (`uint32_t`, `uint64_t`, `uintptr_t`, `size_t`) and word-size-agnostic HAL/microkernel interfaces so 32-bit targets remain first-class alongside 64-bit targets.
 
 ## Prototyping Roadmap
