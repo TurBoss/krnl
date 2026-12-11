@@ -209,20 +209,35 @@ struct NetStack {
     }
 
     bool query_dns_server(abi::IoRing& ring, const uint8_t gw_mac[6],
-                          uint8_t* out_rcode, bool* out_has_a, uint8_t out_a_ip[4]) {
+                          uint8_t* out_rcode, bool* out_has_a, uint8_t out_a_ip[4],
+                          const char* hostname = "localhost") {
         *out_rcode = 0xFF;
         *out_has_a = false;
-        static constexpr uint8_t kDnsQuery[] = {
-            0x4B, 0x52, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            9, 'l','o','c','a','l','h','o','s','t', 0,
-            0x00, 0x01, 0x00, 0x01
-        };
-        constexpr size_t kDnsLen = sizeof(kDnsQuery);
-        constexpr size_t kUdpLen = 8 + kDnsLen;
-        constexpr size_t kIpLen = 20 + kUdpLen;
-        constexpr size_t kFrameLen = (14 + kIpLen) < 60 ? 60 : (14 + kIpLen);
+        uint8_t dns_q[96]{};
+        dns_q[0] = 0x4B; dns_q[1] = 0x52;
+        dns_q[2] = 0x01; dns_q[3] = 0x00;
+        dns_q[4] = 0x00; dns_q[5] = 0x01;
+        size_t qpos = 12;
+        const char* hp = (hostname && hostname[0] != '\0') ? hostname : "localhost";
+        while (*hp != '\0' && qpos + 2 < sizeof(dns_q) - 5) {
+            const char* dot = hp;
+            while (*dot != '\0' && *dot != '.') ++dot;
+            size_t llen = static_cast<size_t>(dot - hp);
+            if (llen > 63) llen = 63;
+            if (qpos + 1 + llen >= sizeof(dns_q) - 5) break;
+            dns_q[qpos++] = static_cast<uint8_t>(llen);
+            for (size_t i = 0; i < llen; ++i) dns_q[qpos++] = static_cast<uint8_t>(hp[i]);
+            hp = (*dot == '.') ? (dot + 1) : dot;
+        }
+        dns_q[qpos++] = 0;
+        dns_q[qpos++] = 0x00; dns_q[qpos++] = 0x01; // QTYPE=A
+        dns_q[qpos++] = 0x00; dns_q[qpos++] = 0x01; // QCLASS=IN
+        const size_t kDnsLen = qpos;
+        const size_t kUdpLen = 8 + kDnsLen;
+        const size_t kIpLen = 20 + kUdpLen;
+        const size_t kFrameLen = (14 + kIpLen) < 60 ? 60 : (14 + kIpLen);
 
-        uint8_t pkt[kFrameLen]{};
+        uint8_t pkt[160]{};
         for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
         for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
         pkt[12] = 0x08; pkt[13] = 0x00;
@@ -247,7 +262,7 @@ struct NetStack {
         udp[4] = static_cast<uint8_t>((kUdpLen >> 8) & 0xFF);
         udp[5] = static_cast<uint8_t>(kUdpLen & 0xFF);
         udp[6] = 0; udp[7] = 0;
-        for (size_t i = 0; i < kDnsLen; ++i) udp[8 + i] = kDnsQuery[i];
+        for (size_t i = 0; i < kDnsLen; ++i) udp[8 + i] = dns_q[i];
 
         tx_frame(ring, pkt, kFrameLen);
 
@@ -1072,6 +1087,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (h_eq(hn, "gateway")) {
                     size_t rp = usr::append_str(dns_res_str, 0, "10.0.2.2\n");
                     dns_res_str[rp] = '\0';
+                } else if (ok && gw_ready) {
+                    uint8_t rcode = 0xFF;
+                    bool has_a = false;
+                    uint8_t a_ip[4]{};
+                    if (dev.query_dns_server(ring, saved_gw_mac, &rcode, &has_a, a_ip, hn) && has_a) {
+                        size_t rp = 0;
+                        for (size_t k = 0; k < 4; ++k) {
+                            if (k > 0) dns_res_str[rp++] = '.';
+                            rp = usr::append_uint(dns_res_str, rp, a_ip[k]);
+                        }
+                        dns_res_str[rp++] = '\n';
+                        dns_res_str[rp] = '\0';
+                    } else {
+                        size_t rp = usr::append_str(dns_res_str, 0, "0.0.0.0\n");
+                        dns_res_str[rp] = '\0';
+                    }
                 } else {
                     size_t rp = usr::append_str(dns_res_str, 0, "127.0.0.1\n");
                     dns_res_str[rp] = '\0';

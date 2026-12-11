@@ -2494,6 +2494,13 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 const bool df_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/df",
                                                   "/ext2/bin/df", df_out, sizeof(df_out)) == 0 &&
                                     str_contains(df_out, "blocks=") && str_contains(df_out, "inodes="));
+                char if_out[128]{}, pg_out[128]{};
+                const bool net_tools_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ifconfig",
+                                                         "/ext2/bin/ifconfig", if_out, sizeof(if_out)) == 0 &&
+                                           str_contains(if_out, "ip=") &&
+                                           exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ping",
+                                                         "/ext2/bin/ping gateway", pg_out, sizeof(pg_out)) == 0 &&
+                                           str_contains(pg_out, "10.0.2.2"));
                 // Sparse triple-indirect block (i_block[14]) E2E check: lbn = 12 + 256 + 65536 + 1 = 65805.
                 bool tind_ok = false;
                 {
@@ -2532,7 +2539,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         while (tul == abi::kErrAgain) tul = usr::unlink(ring, kTindPath);
                     }
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && tind_ok);
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && tind_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);
