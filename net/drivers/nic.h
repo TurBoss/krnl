@@ -55,6 +55,7 @@ NicDev* probe_ether_ipc(abi::IoRing& ring);
 NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq);
 NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
 // Bus-agnostic NIC discovery (BootInfo MMIO + /dev/pci driver table).
 NicDev* probe_nic(abi::IoRing& ring);

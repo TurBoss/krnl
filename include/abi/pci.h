@@ -104,6 +104,11 @@ constexpr uint16_t kPciDevQemuNvme         = 0x0010u;
 constexpr uint16_t kPciDevBochsVga         = 0x1111u;
 constexpr uint16_t kPciDevRealtek8139      = 0x8139u;
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
+constexpr uint16_t kPciDevRtl8111          = 0x8168u; // RTL8111/8168/8411 PCIe GbE
+constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
+constexpr uint16_t kPciDevRtl8136          = 0x8136u; // RTL8101E/8102E/8106E PCIe FE
+constexpr uint16_t kPciDevRtl8169          = 0x8169u; // RTL8169 PCI GbE
+constexpr uint16_t kPciDevRtl8167          = 0x8167u; // RTL8169SC/8110SC GbE
 constexpr uint16_t kPciDevAppleUniNorth    = 0x001Fu;
 constexpr uint16_t kPciDevAppleUniNorth2   = 0x0020u;
 constexpr uint16_t kPciDevAppleSungem      = 0x0021u;
@@ -159,8 +164,15 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     }
     if (vendor == kPciVendBochs && device == kPciDevBochsVga) return "qemu-vga";
     if (vendor == kPciVendRealtek) {
-        if (device == kPciDevRealtek8139) return "rtl8139";
-        if (device == kPciDevRealtek8168) return "r8169";
+        switch (device) {
+            case kPciDevRealtek8139: return "rtl8139";
+            case kPciDevRtl8111:
+            case kPciDevRtl8161:
+            case kPciDevRtl8136:
+            case kPciDevRtl8169:
+            case kPciDevRtl8167:     return "rtl8111";
+            default: break;
+        }
     }
     if (vendor == kPciVendApple) {
         switch (device) {
