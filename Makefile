@@ -232,7 +232,11 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_cp.elf \
 	$(USER_DIR)/ext2_mv.elf \
 	$(USER_DIR)/ext2_rm.elf \
-	$(USER_DIR)/ext2_mkdir.elf
+	$(USER_DIR)/ext2_mkdir.elf \
+	$(USER_DIR)/ext2_ln.elf \
+	$(USER_DIR)/ext2_chmod.elf \
+	$(USER_DIR)/ext2_stat.elf \
+	$(USER_DIR)/ext2_sync.elf
 
 .PHONY: all run test clean
 
@@ -318,6 +322,10 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_mv.elf build/ext2root/bin/mv
 	@cp $(USER_DIR)/ext2_rm.elf build/ext2root/bin/rm
 	@cp $(USER_DIR)/ext2_mkdir.elf build/ext2root/bin/mkdir
+	@cp $(USER_DIR)/ext2_ln.elf build/ext2root/bin/ln
+	@cp $(USER_DIR)/ext2_chmod.elf build/ext2root/bin/chmod
+	@cp $(USER_DIR)/ext2_stat.elf build/ext2root/bin/stat
+	@cp $(USER_DIR)/ext2_sync.elf build/ext2root/bin/sync
 	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
 	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv

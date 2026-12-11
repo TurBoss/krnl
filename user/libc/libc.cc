@@ -1027,4 +1027,60 @@ int dns_resolve(const char* host, uint32_t* ipv4_be_out) {
     return parse_dotted_ipv4(resp, ipv4_be_out) ? 0 : -1;
 }
 
+static int write_ctl_cmd(const char* ctl_path, const char* cmd) {
+    const int fd = open(ctl_path, O_WRONLY);
+    if (fd < 0) return -1;
+    const size_t n = strlen(cmd);
+    const ssize_t r = write(fd, cmd, n);
+    close(fd);
+    return (r > 0) ? 0 : -1;
+}
+
+int symlink(const char* target, const char* linkpath) {
+    if (!target || !linkpath) return -1;
+    if (strncmp(linkpath, "/ext2/", 6) == 0) {
+        char cmd[128]{};
+        const char* t = (strncmp(target, "/ext2/", 6) == 0) ? (target + 6) : target;
+        snprintf(cmd, sizeof(cmd), "symlink %s %s", linkpath + 6, t);
+        return write_ctl_cmd("/ext2/.ctl", cmd);
+    }
+    if (strncmp(linkpath, "/fs/", 4) == 0) {
+        char cmd[128]{};
+        snprintf(cmd, sizeof(cmd), "symlink %s %s", linkpath + 4, target);
+        return write_ctl_cmd("/fs/ctl", cmd);
+    }
+    return -1;
+}
+
+int chmod(const char* path, uint32_t mode) {
+    if (!path) return -1;
+    char oct[8]{};
+    oct[0] = '0';
+    oct[1] = static_cast<char>('0' + ((mode >> 6) & 7u));
+    oct[2] = static_cast<char>('0' + ((mode >> 3) & 7u));
+    oct[3] = static_cast<char>('0' + (mode & 7u));
+    oct[4] = '\0';
+    if (strncmp(path, "/ext2/", 6) == 0) {
+        char cmd[128]{};
+        snprintf(cmd, sizeof(cmd), "chmod %s %s", oct, path + 6);
+        return write_ctl_cmd("/ext2/.ctl", cmd);
+    }
+    if (strncmp(path, "/fs/", 4) == 0) {
+        char cmd[128]{};
+        snprintf(cmd, sizeof(cmd), "chmod %s %s", oct, path + 4);
+        return write_ctl_cmd("/fs/ctl", cmd);
+    }
+    return -1;
+}
+
+int fsync(int /*fd*/) {
+    sync();
+    return 0;
+}
+
+void sync(void) {
+    (void)write_ctl_cmd("/ext2/.ctl", "sync");
+    (void)write_ctl_cmd("/fs/ctl", "sync");
+}
+
 } // extern "C"

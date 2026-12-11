@@ -2386,39 +2386,33 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                          gout[0] != '\0' && starts_with(wout, "lines=1 "));
             }
 
-            // 14. ext2-srv symlinks, chmod permissions, and fsync via /ext2/.ctl.
+            // 14. ext2-srv symlinks, chmod permissions, stat, and fsync via POSIX /ext2/bin/{ln,chmod,stat,sync}.
             bool ext2_meta_ok = false;
             {
-                auto ext2_ctl = [&](const char* cmd_s) -> bool {
-                    int32_t cfd = usr::open(ring, "/ext2/.ctl", abi::kOpenWrite);
-                    while (cfd == abi::kErrAgain) cfd = usr::open(ring, "/ext2/.ctl", abi::kOpenWrite);
-                    if (cfd < 0) return false;
-                    int32_t wr = abi::kErrAgain;
-                    while (wr == abi::kErrAgain) {
-                        wr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
-                                                                reinterpret_cast<uintptr_t>(cmd_s),
-                                                                static_cast<uint32_t>(usr::cstr_len(cmd_s)), 0, 256));
-                    }
-                    usr::close(ring, cfd);
-                    return wr > 0;
-                };
                 bool sym_ok = false;
-                if (ext2_ctl("symlink link.txt etc/hello.txt")) {
-                    char lcat[64]{};
+                if (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ln",
+                                  "/ext2/bin/ln -s /ext2/etc/hello.txt /ext2/link.txt", nullptr, 0) == 0) {
+                    char lcat[64]{}, lstat[64]{};
                     const int32_t lrc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                       "/ext2/bin/cat /ext2/link.txt", lcat, sizeof(lcat));
-                    sym_ok = (lrc == 0 && starts_with(lcat, "hello from real Linux ext2!"));
+                    const int32_t src = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
+                                                      "/ext2/bin/stat /ext2/link.txt", lstat, sizeof(lstat));
+                    sym_ok = (lrc == 0 && src == 0 &&
+                              starts_with(lcat, "hello from real Linux ext2!") &&
+                              str_contains(lstat, "kind=file"));
                     static constexpr char kLnk[] = "/ext2/link.txt";
                     int32_t ul = abi::kErrAgain;
                     while (ul == abi::kErrAgain) ul = usr::unlink(ring, kLnk);
                 }
                 bool perm_ok = false;
                 write_path(ring, shm_id, shm_buf, "/ext2/perm.txt", "ro-test", false);
-                if (ext2_ctl("chmod 0444 perm.txt")) {
+                if (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/chmod",
+                                  "/ext2/bin/chmod 0444 /ext2/perm.txt", nullptr, 0) == 0) {
                     int32_t wdeny = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
                     while (wdeny == abi::kErrAgain) wdeny = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
                     if (wdeny >= 0) usr::close(ring, wdeny);
-                    const bool restored = ext2_ctl("chmod 0644 perm.txt");
+                    const bool restored = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/chmod",
+                                                         "/ext2/bin/chmod 0644 /ext2/perm.txt", nullptr, 0) == 0);
                     int32_t wok = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
                     while (wok == abi::kErrAgain) wok = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
                     if (wok >= 0) usr::close(ring, wok);
@@ -2427,7 +2421,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 static constexpr char kPerm[] = "/ext2/perm.txt";
                 int32_t ul = abi::kErrAgain;
                 while (ul == abi::kErrAgain) ul = usr::unlink(ring, kPerm);
-                const bool sync_ok = ext2_ctl("sync");
+                const bool sync_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/sync",
+                                                    "/ext2/bin/sync", nullptr, 0) == 0);
                 ext2_meta_ok = (sym_ok && perm_ok && sync_ok);
             }
 
