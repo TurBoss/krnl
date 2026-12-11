@@ -381,7 +381,7 @@ echo "PASS (smp4)"
 echo "=== Testing x86_64 UEFI Q35 (ACPI MADT + IOAPIC + AHCI + GOP) ==="
 rm -f build/test-disk.img build/x86_64-efi/esp/NvVars
 make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
-q35_out="$(timeout 20 qemu-system-x86_64 -machine q35 -smp 2 -nographic -no-reboot -m 128M \
+q35_out="$(timeout 25 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device ide-hd,drive=hd0,bus=ide.0 \
@@ -390,7 +390,8 @@ q35_out="$(timeout 20 qemu-system-x86_64 -machine q35 -smp 2 -nographic -no-rebo
     -device pcie-root-port,id=rp0,slot=1 \
     -netdev user,id=net0 -device e1000,netdev=net0,bus=rp0,mac=52:54:00:12:34:56 < /dev/null 2>&1 || true)"
 for pat in \
-    '\[acpi\] madt cpus=2 lapic=0xfee00000 ioapic=0xfec00000 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
+    '\[acpi\] madt cpus=4 lapic=0xfee00000 ioapic=0xfec00000 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
+    '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK' \
     '\[sh\] ether_drv OK \(drv=e1000-drv' \
