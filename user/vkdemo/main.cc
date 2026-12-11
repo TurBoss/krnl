@@ -293,6 +293,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                    VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE};
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr,
                                              VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS};
+    VkPipelineDepthStencilStateCreateInfo ds_nowr{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr,
+                                                  VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS};
+    VkPipelineColorBlendAttachmentState blend_att{VK_TRUE, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+    VkPipelineColorBlendStateCreateInfo blend_ci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 1u, &blend_att};
 
     VkPipelineShaderStageCreateInfo stages_tex[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, VK_SHADER_STAGE_VERTEX_BIT, vs_mod, "main"},
@@ -302,16 +306,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, VK_SHADER_STAGE_VERTEX_BIT, vs_mod, "main"},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, VK_SHADER_STAGE_FRAGMENT_BIT, fs_col_mod, "main"},
     };
-    VkGraphicsPipelineCreateInfo gpci[2] = {
-        {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 2u, stages_tex, &vi, &ia, &rs_cull, &ds, layout, rp},
-        {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 2u, stages_col, &vi, &ia, &rs_none, &ds, layout, rp},
+    VkGraphicsPipelineCreateInfo gpci[3] = {
+        {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 2u, stages_tex, &vi, &ia, &rs_cull, &ds, layout, rp, nullptr},
+        {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 2u, stages_col, &vi, &ia, &rs_none, &ds, layout, rp, nullptr},
+        {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 2u, stages_col, &vi, &ia, &rs_none, &ds_nowr, layout, rp, &blend_ci},
     };
-    VkPipeline pipes[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    vkCreateGraphicsPipelines(dev, 2u, gpci, pipes);
+    VkPipeline pipes[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    vkCreateGraphicsPipelines(dev, 3u, gpci, pipes);
 
-    // Allocate vertex buffer (36 cube verts + 3 tri verts = 39 verts)
-    VkBuffer vbuf = VK_NULL_HANDLE;
-    VkDeviceMemory vmem = VK_NULL_HANDLE;
+    // Allocate vertex buffer (36 cube verts + 3 tri verts = 39 verts) + index buffer (36 uint16 indices)
+    VkBuffer vbuf = VK_NULL_HANDLE, ibuf = VK_NULL_HANDLE;
+    VkDeviceMemory vmem = VK_NULL_HANDLE, imem = VK_NULL_HANDLE;
     const VkDeviceSize vb_bytes = 39u * sizeof(VkDemoVert);
     VkBufferCreateInfo vbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, vb_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
     vkCreateBuffer(dev, &vbci, &vbuf);
@@ -324,6 +329,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const uint32_t cube_vcount = build_cube_mesh(verts);
     const uint32_t tri_vcount  = build_tri_mesh(verts + cube_vcount);
     vkUnmapMemory(dev, vmem);
+
+    const VkDeviceSize ib_bytes = 36u * sizeof(uint16_t);
+    VkBufferCreateInfo ibci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, ib_bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
+    vkCreateBuffer(dev, &ibci, &ibuf);
+    VkMemoryAllocateInfo imai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ib_bytes, 0u};
+    vkAllocateMemory(dev, &imai, &imem);
+    vkBindBufferMemory(dev, ibuf, imem, 0u);
+    void* imap = nullptr;
+    vkMapMemory(dev, imem, 0u, ib_bytes, &imap);
+    auto* idxs = static_cast<uint16_t*>(imap);
+    for (uint16_t i = 0u; i < 36u; ++i) idxs[i] = i;
+    vkUnmapMemory(dev, imem);
 
     // Allocate 64x64 staging buffer + VkImage for texture
     VkBuffer tbuf = VK_NULL_HANDLE;
@@ -343,6 +360,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     VkImageCreateInfo ici_img{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, VK_FORMAT_B8G8R8A8_UNORM, {64u, 64u},
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
     vkCreateImage(dev, &ici_img, &tex_img);
+
+    // Descriptor set binding tex_img + frame fence
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 1u};
+    vkCreateDescriptorSetLayout(dev, &dslci, &dsl);
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 2u};
+    vkCreateDescriptorPool(dev, &dpci, &dpool);
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 1u, &dsl};
+    vkAllocateDescriptorSets(dev, &dsai, &dset);
+    VkDescriptorImageInfo dii{tex_img};
+    VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dii};
+    vkUpdateDescriptorSets(dev, 1u, &wds);
+
+    VkFence frame_fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
+    vkCreateFence(dev, &fci, &frame_fence);
 
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0u};
@@ -386,36 +421,56 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                    {{0, 0}, {props.screenWidth, props.screenHeight}}, 2u, clears};
         vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdSetViewport(cmd, 0u, 1u, &vp);
+        VkRect2D full_sc{{0, 0}, {props.screenWidth, props.screenHeight}};
+        vkCmdSetScissor(cmd, 0u, 1u, &full_sc);
         vkCmdBindVertexBuffers(cmd, 0u, 1u, &vbuf, &vb_off);
+        vkCmdBindIndexBuffer(cmd, ibuf, 0u, VK_INDEX_TYPE_UINT16);
 
-        // Textured Vulkan cube
+        // Textured Vulkan cube (indexed draw + descriptor set + live SPIR-V FS)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[0]);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0u, 1u, &dset);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, mvp_cube.m);
-        vkCmdDraw(cmd, cube_vcount, 1u, 0u, 0u);
+        vkCmdDrawIndexed(cmd, cube_vcount, 1u, 0u, 0, 0u);
 
         // Gouraud-shaded Vulkan triangle
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[1]);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, mvp_tri.m);
         vkCmdDraw(cmd, tri_vcount, 1u, cube_vcount, 0u);
 
+        // Scissored alpha-blended accent triangle
+        VkRect2D mid_sc{{static_cast<int32_t>(props.screenWidth / 3u), static_cast<int32_t>(props.screenHeight / 3u)},
+                        {props.screenWidth / 3u, props.screenHeight / 3u}};
+        vkCmdSetScissor(cmd, 0u, 1u, &mid_sc);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[2]);
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, mvp_tri.m);
+        vkCmdDraw(cmd, tri_vcount, 1u, cube_vcount, 0u);
+
         vkCmdEndRenderPass(cmd);
         vkEndCommandBuffer(cmd);
 
-        vkQueueSubmit(queue, 1u, &sub);
+        vkResetFences(dev, 1u, &frame_fence);
+        vkQueueSubmit(queue, 1u, &sub, frame_fence);
+        vkWaitForFences(dev, 1u, &frame_fence, VK_TRUE, 0xFFFFFFFFFFFFFFFFULL);
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1u, &swapchain, &img_idx};
         vkQueuePresentKHR(queue, &pi);
         ++rendered;
     }
 
     vkDeviceWaitIdle(dev);
+    vkDestroyFence(dev, frame_fence);
+    vkDestroyDescriptorPool(dev, dpool);
+    vkDestroyDescriptorSetLayout(dev, dsl);
     vkDestroyCommandPool(dev, pool);
     vkDestroyImage(dev, tex_img);
     vkDestroyBuffer(dev, tbuf);
     vkFreeMemory(dev, tmem);
+    vkDestroyBuffer(dev, ibuf);
+    vkFreeMemory(dev, imem);
     vkDestroyBuffer(dev, vbuf);
     vkFreeMemory(dev, vmem);
     vkDestroyPipeline(dev, pipes[0]);
     vkDestroyPipeline(dev, pipes[1]);
+    vkDestroyPipeline(dev, pipes[2]);
     vkDestroyPipelineLayout(dev, layout);
     vkDestroyRenderPass(dev, rp);
     vkDestroyShaderModule(dev, vs_mod);

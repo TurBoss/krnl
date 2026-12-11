@@ -50,6 +50,7 @@ constexpr uint32_t kVirglCcmdClear               = 7u;
 constexpr uint32_t kVirglCcmdDrawVbo             = 8u;
 constexpr uint32_t kVirglCcmdResourceInlineWrite = 9u;
 constexpr uint32_t kVirglCcmdSetSamplerViews     = 10u;
+constexpr uint32_t kVirglCcmdSetScissorState     = 15u;
 constexpr uint32_t kVirglCcmdBindSamplerStates   = 18u;
 constexpr uint32_t kVirglCcmdBindShader          = 31u;
 
@@ -94,8 +95,13 @@ constexpr uint32_t kObjVe        = 9u;
 constexpr uint32_t kObjVs        = 10u;
 constexpr uint32_t kObjFsGouraud = 11u;
 constexpr uint32_t kObjFsTex     = 12u;
-constexpr uint32_t kObjSamp      = 13u;
-constexpr uint32_t kObjSview     = 14u;
+constexpr uint32_t kObjSamp          = 13u;
+constexpr uint32_t kObjSview         = 14u;
+constexpr uint32_t kObjBlendAlpha    = 15u;
+constexpr uint32_t kObjBlendAdd      = 16u;
+constexpr uint32_t kObjRsScissor     = 17u;
+constexpr uint32_t kObjUserShaderBase = 32u;
+constexpr uint32_t kMaxUserShaders    = 16u;
 
 constexpr uint32_t kVboMaxVerts  = 192u; // 64 triangles per batch (192 * 48 = 9216 bytes)
 
@@ -222,6 +228,9 @@ struct VirtioGpuDev {
     uint16_t  qsz = 16, avail_idx = 0, last_used_idx = 0;
     uint32_t  tex_w = 0, tex_h = 0;
     uint32_t  bound_cbuf = 0, bound_fs = 0, bound_dsa = 0;
+    uint32_t  bound_blend = 0, bound_rs = 0;
+    uint32_t  user_fs = 0;
+    bool      user_shader_created[kMaxUserShaders]{};
     bool      bound_zbuf = false;
 
     // Batched VirGL command buffer & vertex buffer
@@ -640,20 +649,23 @@ bool vgpu_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t /*pit
     const bool use_z = (z_vram_off != 0xFFFFFFFFu);
     const uint32_t dsa = use_z ? (z_write ? kObjDsaZW : kObjDsaZNoW) : kObjDsaNoZ;
 
+    const uint32_t want_fs = d->user_fs ? d->user_fs : kObjFsGouraud;
     if (d->vtx_cnt + 3u > kVboMaxVerts ||
         (d->vtx_cnt > 0 && (d->batch_cbuf != csurf || d->batch_zbuf != use_z ||
-                            d->batch_fs != kObjFsGouraud || d->batch_dsa != dsa))) {
+                            d->batch_fs != want_fs || d->batch_dsa != dsa))) {
         vgpu_flush_verts(d);
     }
     d->batch_cbuf = csurf;
     d->batch_zbuf = use_z;
-    d->batch_fs   = kObjFsGouraud;
+    d->batch_fs   = want_fs;
     d->batch_dsa  = dsa;
 
     const float inv_w = 2.0f / static_cast<float>(d->base.width),
                 inv_h = 2.0f / static_cast<float>(d->base.height);
     auto push_v = [&](int32_t x, int32_t y, int32_t z16, uint32_t rgb) {
         const float zf = (z16 < 0) ? 0.0f : ((z16 > 65535) ? 1.0f : (static_cast<float>(z16) / 65535.0f));
+        const uint32_t a8 = (rgb >> 24) & 0xFFu;
+        const float af = (a8 == 0u) ? 1.0f : (static_cast<float>(a8) / 255.0f);
         d->verts[d->vtx_cnt++] = VirglVertex{
             static_cast<float>(x) * inv_w - 1.0f,
             static_cast<float>(y) * inv_h - 1.0f,
@@ -661,7 +673,7 @@ bool vgpu_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t /*pit
             static_cast<float>((rgb >> 16) & 0xFFu) / 255.0f,
             static_cast<float>((rgb >> 8) & 0xFFu) / 255.0f,
             static_cast<float>(rgb & 0xFFu) / 255.0f,
-            1.0f,
+            af,
             0.0f, 0.0f, 0.0f, 1.0f,
         };
     };
@@ -683,14 +695,15 @@ bool vgpu_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t /*pitch_p
     const bool use_z = (z_vram_off != 0xFFFFFFFFu);
     const uint32_t dsa = use_z ? (z_write ? kObjDsaZW : kObjDsaZNoW) : kObjDsaNoZ;
 
+    const uint32_t want_fs = d->user_fs ? d->user_fs : kObjFsTex;
     if (d->vtx_cnt + 3u > kVboMaxVerts ||
         (d->vtx_cnt > 0 && (d->batch_cbuf != csurf || d->batch_zbuf != use_z ||
-                            d->batch_fs != kObjFsTex || d->batch_dsa != dsa))) {
+                            d->batch_fs != want_fs || d->batch_dsa != dsa))) {
         vgpu_flush_verts(d);
     }
     d->batch_cbuf = csurf;
     d->batch_zbuf = use_z;
-    d->batch_fs   = kObjFsTex;
+    d->batch_fs   = want_fs;
     d->batch_dsa  = dsa;
 
     const float inv_w = 2.0f / static_cast<float>(d->base.width),
@@ -700,12 +713,14 @@ bool vgpu_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t /*pitch_p
         const float xn = static_cast<float>(x) * inv_w - 1.0f,
                     yn = static_cast<float>(y) * inv_h - 1.0f,
                     zn = (z16 < 0) ? 0.0f : ((z16 > 65535) ? 1.0f : (static_cast<float>(z16) / 65535.0f));
+        const uint32_t a8 = (rgb >> 24) & 0xFFu;
+        const float af = (a8 == 0u) ? 1.0f : (static_cast<float>(a8) / 255.0f);
         d->verts[d->vtx_cnt++] = VirglVertex{
             xn * w_clip, yn * w_clip, zn * w_clip, w_clip,
             static_cast<float>((rgb >> 16) & 0xFFu) / 255.0f,
             static_cast<float>((rgb >> 8) & 0xFFu) / 255.0f,
             static_cast<float>(rgb & 0xFFu) / 255.0f,
-            1.0f,
+            af,
             static_cast<float>(u16) / 65536.0f,
             static_cast<float>(v16) / 65536.0f,
             0.0f, 1.0f,
@@ -714,6 +729,78 @@ bool vgpu_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t /*pitch_p
     push_v(x0, y0, z0, rgb0, u0, v0, q0);
     push_v(x1, y1, z1, rgb1, u1, v1, q1);
     push_v(x2, y2, z2, rgb2, u2, v2, q2);
+    return true;
+}
+
+void vgpu_hw_set_3d_state(FbDev* self, uint32_t state_flags,
+                          uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
+    vgpu_flush_verts(d);
+    const uint32_t want_blend = ((state_flags & 4u) != 0u)
+        ? (((state_flags & 8u) != 0u) ? kObjBlendAdd : kObjBlendAlpha)
+        : kObjBlend;
+    if (d->bound_blend != want_blend) {
+        cb_reserve(d, 2u);
+        cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjBlend, 1u));
+        cb_push(d, want_blend);
+        d->bound_blend = want_blend;
+    }
+    const bool sc_en = ((state_flags & 16u) != 0u);
+    const uint32_t want_rs = sc_en ? kObjRsScissor : kObjRs;
+    if (d->bound_rs != want_rs) {
+        cb_reserve(d, 2u);
+        cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjRasterizer, 1u));
+        cb_push(d, want_rs);
+        d->bound_rs = want_rs;
+    }
+    if (sc_en) {
+        const uint32_t x0 = (sx < d->base.width) ? sx : d->base.width;
+        const uint32_t y0 = (sy < d->base.height) ? sy : d->base.height;
+        const uint32_t x1 = (sx + sw <= d->base.width) ? (sx + sw) : d->base.width;
+        const uint32_t y1 = (sy + sh <= d->base.height) ? (sy + sh) : d->base.height;
+        cb_reserve(d, 4u);
+        cb_push(d, virgl_cmd0(kVirglCcmdSetScissorState, 0u, 3u));
+        cb_push(d, 0u);
+        cb_push(d, (x0 & 0xFFFFu) | ((y0 & 0xFFFFu) << 16));
+        cb_push(d, (x1 & 0xFFFFu) | ((y1 & 0xFFFFu) << 16));
+    }
+}
+
+bool vgpu_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
+                           const char* tgsi, size_t len) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
+    if (!tgsi || len == 0u || len >= 1024u || shader_id == 0u || shader_id > kMaxUserShaders) return false;
+    vgpu_flush_verts(d);
+    const uint32_t slot = shader_id - 1u;
+    const uint32_t handle = kObjUserShaderBase + slot;
+    if (d->user_shader_created[slot]) {
+        cb_reserve(d, 2u);
+        cb_push(d, virgl_cmd0(kVirglCcmdDestroyObject, kVirglObjShader, 1u));
+        cb_push(d, handle);
+        d->user_shader_created[slot] = false;
+    }
+    char zbuf[1024];
+    for (size_t i = 0u; i < len; ++i) zbuf[i] = tgsi[i];
+    zbuf[len] = '\0';
+    const uint32_t ptype = (stage == 0u) ? kPipeShaderVertex : kPipeShaderFrag;
+    emit_create_shader(d, handle, ptype, zbuf);
+    if (!vgpu_submit_cb(d)) return false;
+    d->user_shader_created[slot] = true;
+    return true;
+}
+
+bool vgpu_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
+    vgpu_flush_verts(d);
+    if (stage == 1u) {
+        if (shader_id == 0u) {
+            d->user_fs = 0u;
+        } else if (shader_id <= kMaxUserShaders && d->user_shader_created[shader_id - 1u]) {
+            d->user_fs = kObjUserShaderBase + (shader_id - 1u);
+        } else {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -787,29 +874,40 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     create_surf(kSurfBack,  kResBack,  kVirglFmtB8G8R8X8Unorm);
     create_surf(kSurfDepth, kResDepth, kVirglFmtZ16Unorm);
 
-    // 4. Blend state (no blend, RGBA colormask = 0xF).
-    cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjBlend, 11u));
-    cb_push(d, kObjBlend);
-    cb_push(d, 0u); // S0
-    cb_push(d, 0u); // S1
-    cb_push(d, 0xFu << 27); // S2(0): colormask RGBA
-    for (uint32_t i = 1; i < 8u; ++i) cb_push(d, 0u);
+    // 4. Blend states: opaque, standard alpha (SRC_ALPHA, 1-SRC_ALPHA), additive (ONE, ONE).
+    auto create_blend = [&](uint32_t handle, uint32_t s2_0) {
+        cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjBlend, 11u));
+        cb_push(d, handle);
+        cb_push(d, 0u); // S0
+        cb_push(d, 0u); // S1
+        cb_push(d, s2_0);
+        for (uint32_t i = 1; i < 8u; ++i) cb_push(d, 0u);
+    };
+    create_blend(kObjBlend, 0xFu << 27);
+    create_blend(kObjBlendAlpha, 1u | (3u << 4) | (0x13u << 9) | (1u << 17) | (0x13u << 22) | (0xFu << 27));
+    create_blend(kObjBlendAdd,   1u | (1u << 4) | (1u << 9)    | (1u << 17) | (1u << 22)    | (0xFu << 27));
     cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjBlend, 1u));
     cb_push(d, kObjBlend);
+    d->bound_blend = kObjBlend;
 
-    // 5. Rasterizer state (depth_clip=1, clip_halfz=1, cull=none, half_pixel_center=1, bottom_edge_rule=1).
-    cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjRasterizer, 9u));
-    cb_push(d, kObjRs);
-    cb_push(d, (1u << 1) | (1u << 2) | (1u << 29) | (1u << 30));
-    cb_push(d, f32_bits(1.0f)); // point_size
-    cb_push(d, 0u);             // sprite_coord_enable
-    cb_push(d, 0u);             // S3
-    cb_push(d, f32_bits(1.0f)); // line_width
-    cb_push(d, 0u);             // offset_units
-    cb_push(d, 0u);             // offset_scale
-    cb_push(d, 0u);             // offset_clamp
+    // 5. Rasterizer states: normal and scissor-enabled (bit 14 = VIRGL_OBJ_RS_S0_SCISSOR).
+    auto create_rs = [&](uint32_t handle, bool scissor) {
+        cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjRasterizer, 9u));
+        cb_push(d, handle);
+        cb_push(d, (1u << 1) | (1u << 2) | (scissor ? (1u << 14) : 0u) | (1u << 29) | (1u << 30));
+        cb_push(d, f32_bits(1.0f)); // point_size
+        cb_push(d, 0u);             // sprite_coord_enable
+        cb_push(d, 0u);             // S3
+        cb_push(d, f32_bits(1.0f)); // line_width
+        cb_push(d, 0u);             // offset_units
+        cb_push(d, 0u);             // offset_scale
+        cb_push(d, 0u);             // offset_clamp
+    };
+    create_rs(kObjRs, false);
+    create_rs(kObjRsScissor, true);
     cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjRasterizer, 1u));
     cb_push(d, kObjRs);
+    d->bound_rs = kObjRs;
 
     // 6. DSA states: NoZ, Z+Write (LESS), Z+NoWrite (LESS).
     auto create_dsa = [&](uint32_t handle, bool en, bool wr) {
@@ -993,6 +1091,9 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_upload_tex      = vgpu_hw_upload_tex;
     d.base.hw_draw_gouraud_tri = vgpu_hw_draw_gouraud_tri;
     d.base.hw_draw_tex_tri    = vgpu_hw_draw_tex_tri;
+    d.base.hw_set_3d_state    = vgpu_hw_set_3d_state;
+    d.base.hw_create_shader   = vgpu_hw_create_shader;
+    d.base.hw_bind_shader     = vgpu_hw_bind_shader;
     d.base.hw_set_scanout     = vgpu_hw_set_scanout;
     d.base.hw_wait_idle       = vgpu_hw_wait_idle;
 

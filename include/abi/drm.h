@@ -37,6 +37,9 @@ constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/
 // 3D pipeline state flags (GpuCmdOp::k3dSetState)
 constexpr uint32_t k3dStateDepthTest  = 1u << 0; // Enable Z < Zbuf depth test
 constexpr uint32_t k3dStateDepthWrite = 1u << 1; // Enable Z buffer write on pass
+constexpr uint32_t k3dStateBlend      = 1u << 2; // Enable alpha blending (SRC_ALPHA, 1-SRC_ALPHA)
+constexpr uint32_t k3dStateBlendAdd   = 1u << 3; // Additive blending (ONE, ONE) when k3dStateBlend is set
+constexpr uint32_t k3dStateScissor    = 1u << 4; // Enable scissor clip rectangle
 
 // Special GEM handle 0 always refers to the active CRTC scanout framebuffer.
 constexpr uint32_t kDrmHandleScanout = 0u;
@@ -98,6 +101,9 @@ enum class GpuCmdOp : uint16_t {
     k3dClearDepth   = 0x0105, // [hdr, zbuf_handle, z16] (3 words)
     k3dDrawTrisZ    = 0x0106, // [hdr, dst_handle, tri_count, GpuVertex3dZ[3*tri_count]...]
     k3dDrawTexTrisZ = 0x0107, // [hdr, dst_handle, tex_handle, tri_count, GpuTexVertex3dZ[3*tri_count]...]
+    k3dSetScissor   = 0x0108, // [hdr, x, y, w, h] (5 words)
+    k3dCreateShader = 0x0109, // [hdr, shader_id, stage (0=VS,1=FS), tgsi_len, packed_tgsi...]
+    k3dBindShader   = 0x010A, // [hdr, stage (0=VS,1=FS), shader_id (0=default)] (3 words)
 };
 
 struct alignas(4) GpuVertex3d {

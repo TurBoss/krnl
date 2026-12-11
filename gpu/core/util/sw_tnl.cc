@@ -32,7 +32,8 @@ ScreenVertex to_screen(const ClipVertex& c, const ViewportState& vp) {
     float zc = vp.min_depth + nz * (vp.max_depth - vp.min_depth);
     if (zc < 0.0f) zc = 0.0f;
     if (zc > 1.0f) zc = 1.0f;
-    const uint32_t rgb = (static_cast<uint32_t>(clamp_u8(c.r)) << 16) |
+    const uint32_t rgb = (static_cast<uint32_t>(clamp_u8(c.a)) << 24) |
+                         (static_cast<uint32_t>(clamp_u8(c.r)) << 16) |
                          (static_cast<uint32_t>(clamp_u8(c.g)) << 8)  |
                          static_cast<uint32_t>(clamp_u8(c.b));
     return ScreenVertex{
@@ -61,13 +62,13 @@ Mat4 mat4_mul(const Mat4& a, const Mat4& b) {
 }
 
 ClipVertex transform_vertex(const Mat4& mvp, float px, float py, float pz,
-                            float r, float g, float b, float u, float v) {
+                            float r, float g, float b, float u, float v, float a) {
     return ClipVertex{
         mvp.m[0] * px + mvp.m[4] * py + mvp.m[8]  * pz + mvp.m[12],
         mvp.m[1] * px + mvp.m[5] * py + mvp.m[9]  * pz + mvp.m[13],
         mvp.m[2] * px + mvp.m[6] * py + mvp.m[10] * pz + mvp.m[14],
         mvp.m[3] * px + mvp.m[7] * py + mvp.m[11] * pz + mvp.m[15],
-        r, g, b, 1.0f, u, v,
+        r, g, b, a, u, v,
     };
 }
 

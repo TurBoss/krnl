@@ -812,14 +812,14 @@ $(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h 
 	$(CXX) $(USER_CXXFLAGS) -c user/tri3d/main.cc -o $(USER_DIR)/tri3d.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tri3d.o $(USER_LIB)
 
-$(USER_DIR)/gl_ctx.o: gpu/gl/gl_ctx.cc gpu/gl/gl.h gpu/core/util/sw_tnl.h gpu/core/state.h include/abi/drm.h include/abi/endian.h user/common/math.h user/common/ring_client.h
+$(USER_DIR)/gl_ctx.o: gpu/gl/gl_ctx.cc gpu/gl/gl.h gpu/core/ir/ir.h gpu/core/util/sw_tnl.h gpu/core/state.h include/abi/drm.h include/abi/endian.h user/common/math.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gldemo.elf: user/gldemo/main.cc gpu/gl/gl.h $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_sw_tnl.o user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gldemo.elf: user/gldemo/main.cc gpu/gl/gl.h $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_ir_ff.o $(USER_DIR)/gpu_ir_opt.o $(USER_DIR)/gpu_ir_tgsi.o $(USER_DIR)/gpu_sw_tnl.o user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_sw_tnl.o $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_ir_ff.o $(USER_DIR)/gpu_ir_opt.o $(USER_DIR)/gpu_ir_tgsi.o $(USER_DIR)/gpu_sw_tnl.o $(USER_LIB)
 
 $(USER_DIR)/vk_core.o: gpu/vk/vk_core.cc gpu/vk/vulkan.h gpu/core/ir/ir.h gpu/core/util/sw_tnl.h gpu/core/state.h include/abi/drm.h include/abi/endian.h user/common/ring_client.h
 	@mkdir -p $(dir $@)

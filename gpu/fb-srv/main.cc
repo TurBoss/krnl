@@ -129,6 +129,7 @@ constexpr size_t kMaxDrmClients = 8;
 struct DrmClientCtx {
     bool         used = false;
     uint32_t     client_pid = 0u, zbuf_handle = 0u, state_flags = 0u;
+    uint32_t     sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
     abi::DrmResp last_resp{};
 };
 
@@ -281,7 +282,8 @@ void surf_clear_z16(fb::FbDev* dev, const SurfaceView& zbuf, uint16_t z16) {
 void surf_draw_gouraud_tri(fb::FbDev* dev, const SurfaceView& s, const SurfaceView* zbuf, bool z_write,
                            int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
                            int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                           int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2) {
+                           int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2,
+                           const gpu::core::util::SwRasterState& rs) {
     if (!s.pixels) return;
     const bool use_z = (zbuf && zbuf->pixels && zbuf->bpp == 16u &&
                         zbuf->width == s.width && zbuf->height == s.height);
@@ -296,13 +298,14 @@ void surf_draw_gouraud_tri(fb::FbDev* dev, const SurfaceView& s, const SurfaceVi
         : gpu::core::util::SwDepthSurface{};
     gpu::core::util::sw_draw_gouraud_tri(
         {s.pixels, s.width, s.height, s.stride}, use_z ? &sw_z : nullptr, z_write,
-        x0, y0, z0, rgb0, x1, y1, z1, rgb1, x2, y2, z2, rgb2);
+        x0, y0, z0, rgb0, x1, y1, z1, rgb1, x2, y2, z2, rgb2, rs);
 }
 
 void surf_draw_tex_tri(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView& tex, const SurfaceView* zbuf, bool z_write,
                        int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
                        int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                       int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) {
+                       int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2,
+                       const gpu::core::util::SwRasterState& rs) {
     if (!dst.pixels || !tex.pixels || tex.width == 0 || tex.height == 0) return;
     const bool use_z = (zbuf && zbuf->pixels && zbuf->bpp == 16u &&
                         zbuf->width == dst.width && zbuf->height == dst.height);
@@ -323,7 +326,7 @@ void surf_draw_tex_tri(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView
         {dst.pixels, dst.width, dst.height, dst.stride},
         {tex.pixels, tex.width, tex.height, tex.stride},
         use_z ? &sw_z : nullptr, z_write,
-        x0, y0, z0, rgb0, u0, v0, q0, x1, y1, z1, rgb1, u1, v1, q1, x2, y2, z2, rgb2, u2, v2, q2);
+        x0, y0, z0, rgb0, u0, v0, q0, x1, y1, z1, rgb1, u1, v1, q1, x2, y2, z2, rgb2, u2, v2, q2, rs);
 }
 
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes) {
@@ -380,6 +383,26 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (op == abi::GpuCmdOp::k3dSetState && words >= 3u) {
             cctx.zbuf_handle = arg(1);
             cctx.state_flags = arg(2);
+            if (dev->hw_set_3d_state) {
+                dev->hw_set_3d_state(dev, cctx.state_flags, cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h);
+            }
+        } else if (op == abi::GpuCmdOp::k3dSetScissor && words >= 5u) {
+            cctx.sc_x = arg(1);
+            cctx.sc_y = arg(2);
+            cctx.sc_w = arg(3);
+            cctx.sc_h = arg(4);
+            if (dev->hw_set_3d_state) {
+                dev->hw_set_3d_state(dev, cctx.state_flags, cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h);
+            }
+        } else if (op == abi::GpuCmdOp::k3dCreateShader && words >= 4u) {
+            const uint32_t sid = arg(1), stage = arg(2), tlen = arg(3);
+            if (tlen > 0u && tlen <= (static_cast<size_t>(words) - 4u) * 4u && dev->hw_create_shader) {
+                dev->hw_create_shader(dev, sid, stage, reinterpret_cast<const char*>(cs + off + 16u), tlen);
+            }
+        } else if (op == abi::GpuCmdOp::k3dBindShader && words >= 3u) {
+            if (dev->hw_bind_shader) {
+                dev->hw_bind_shader(dev, arg(1), arg(2));
+            }
         } else if (op == abi::GpuCmdOp::k3dClearDepth && words >= 3u) {
             SurfaceView zbuf{};
             if (resolve_surface(dev, arg(1), &zbuf)) {
@@ -388,13 +411,18 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (op == abi::GpuCmdOp::k3dDrawTris && words >= 3u) {
             SurfaceView dst{};
             const uint32_t tri_cnt = arg(2);
+            const gpu::core::util::SwRasterState rs{
+                (cctx.state_flags & abi::k3dStateBlend) != 0u,
+                (cctx.state_flags & abi::k3dStateBlendAdd) != 0u,
+                (cctx.state_flags & abi::k3dStateScissor) != 0u,
+                cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h};
             if (3u + tri_cnt * 9u <= words && resolve_surface(dev, arg(1), &dst)) {
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(3u + ti * 9u);
                     surf_draw_gouraud_tri(dev, dst, nullptr, false,
                                           static_cast<int32_t>(arg(b + 0)), static_cast<int32_t>(arg(b + 1)), 0, arg(b + 2),
                                           static_cast<int32_t>(arg(b + 3)), static_cast<int32_t>(arg(b + 4)), 0, arg(b + 5),
-                                          static_cast<int32_t>(arg(b + 6)), static_cast<int32_t>(arg(b + 7)), 0, arg(b + 8));
+                                          static_cast<int32_t>(arg(b + 6)), static_cast<int32_t>(arg(b + 7)), 0, arg(b + 8), rs);
                 }
             }
         } else if (op == abi::GpuCmdOp::k3dDrawTrisZ && words >= 3u) {
@@ -403,13 +431,18 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
                                 cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
+            const gpu::core::util::SwRasterState rs{
+                (cctx.state_flags & abi::k3dStateBlend) != 0u,
+                (cctx.state_flags & abi::k3dStateBlendAdd) != 0u,
+                (cctx.state_flags & abi::k3dStateScissor) != 0u,
+                cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h};
             if (3u + tri_cnt * 12u <= words && resolve_surface(dev, arg(1), &dst)) {
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(3u + ti * 12u);
                     surf_draw_gouraud_tri(dev, dst, want_z ? &zbuf : nullptr, z_write,
                                           static_cast<int32_t>(arg(b + 0)), static_cast<int32_t>(arg(b + 1)), static_cast<int32_t>(arg(b + 2)),  arg(b + 3),
                                           static_cast<int32_t>(arg(b + 4)), static_cast<int32_t>(arg(b + 5)), static_cast<int32_t>(arg(b + 6)),  arg(b + 7),
-                                          static_cast<int32_t>(arg(b + 8)), static_cast<int32_t>(arg(b + 9)), static_cast<int32_t>(arg(b + 10)), arg(b + 11));
+                                          static_cast<int32_t>(arg(b + 8)), static_cast<int32_t>(arg(b + 9)), static_cast<int32_t>(arg(b + 10)), arg(b + 11), rs);
                 }
             }
         } else if (op == abi::GpuCmdOp::kTexUpload && words >= 6u) {
@@ -440,6 +473,11 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (op == abi::GpuCmdOp::k3dDrawTexTris && words >= 4u) {
             SurfaceView dst{}, tex{};
             const uint32_t tri_cnt = arg(3);
+            const gpu::core::util::SwRasterState rs{
+                (cctx.state_flags & abi::k3dStateBlend) != 0u,
+                (cctx.state_flags & abi::k3dStateBlendAdd) != 0u,
+                (cctx.state_flags & abi::k3dStateScissor) != 0u,
+                cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h};
             if (4u + tri_cnt * 18u <= words &&
                 resolve_surface(dev, arg(1), &dst) &&
                 resolve_surface(dev, arg(2), &tex)) {
@@ -451,7 +489,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                       static_cast<int32_t>(arg(b + 6)),  static_cast<int32_t>(arg(b + 7)),  0, arg(b + 8),
                                       static_cast<int32_t>(arg(b + 9)),  static_cast<int32_t>(arg(b + 10)), static_cast<int32_t>(arg(b + 11)),
                                       static_cast<int32_t>(arg(b + 12)), static_cast<int32_t>(arg(b + 13)), 0, arg(b + 14),
-                                      static_cast<int32_t>(arg(b + 15)), static_cast<int32_t>(arg(b + 16)), static_cast<int32_t>(arg(b + 17)));
+                                      static_cast<int32_t>(arg(b + 15)), static_cast<int32_t>(arg(b + 16)), static_cast<int32_t>(arg(b + 17)), rs);
                 }
             }
         } else if (op == abi::GpuCmdOp::k3dDrawTexTrisZ && words >= 4u) {
@@ -460,6 +498,11 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
                                 cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
+            const gpu::core::util::SwRasterState rs{
+                (cctx.state_flags & abi::k3dStateBlend) != 0u,
+                (cctx.state_flags & abi::k3dStateBlendAdd) != 0u,
+                (cctx.state_flags & abi::k3dStateScissor) != 0u,
+                cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h};
             if (4u + tri_cnt * 21u <= words &&
                 resolve_surface(dev, arg(1), &dst) &&
                 resolve_surface(dev, arg(2), &tex)) {
@@ -471,7 +514,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                       static_cast<int32_t>(arg(b + 7)),  static_cast<int32_t>(arg(b + 8)),  static_cast<int32_t>(arg(b + 9)),  arg(b + 10),
                                       static_cast<int32_t>(arg(b + 11)), static_cast<int32_t>(arg(b + 12)), static_cast<int32_t>(arg(b + 13)),
                                       static_cast<int32_t>(arg(b + 14)), static_cast<int32_t>(arg(b + 15)), static_cast<int32_t>(arg(b + 16)), arg(b + 17),
-                                      static_cast<int32_t>(arg(b + 18)), static_cast<int32_t>(arg(b + 19)), static_cast<int32_t>(arg(b + 20)));
+                                      static_cast<int32_t>(arg(b + 18)), static_cast<int32_t>(arg(b + 19)), static_cast<int32_t>(arg(b + 20)), rs);
                 }
             }
         }

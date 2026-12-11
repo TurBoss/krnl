@@ -51,6 +51,12 @@ struct FbDev {
     bool (*hw_upload_tex)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                           const uint32_t* pixels) = nullptr;
+    // Optional 3D pipeline state (blend/scissor) and programmable shader hooks (VirGL).
+    void (*hw_set_3d_state)(FbDev* self, uint32_t state_flags,
+                            uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) = nullptr;
+    bool (*hw_create_shader)(FbDev* self, uint32_t shader_id, uint32_t stage,
+                             const char* tgsi, size_t len) = nullptr;
+    bool (*hw_bind_shader)(FbDev* self, uint32_t stage, uint32_t shader_id) = nullptr;
     // Reserved for future full WARP / VirGL 3D command stream submission.
     bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
 };

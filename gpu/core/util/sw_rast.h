@@ -16,6 +16,13 @@ struct SwDepthSurface {
     uint32_t           width = 0u, height = 0u, stride = 0u;
 };
 
+struct SwRasterState {
+    bool     blend_en   = false;
+    bool     blend_add  = false;
+    bool     scissor_en = false;
+    uint32_t sx = 0u, sy = 0u, sw = 0u, sh = 0u;
+};
+
 // Fast 64-bit aligned color clear (from mesa-remeber swrast f02f120).
 void sw_clear_color32(const SwSurface& dst, uint32_t rgb);
 
@@ -26,7 +33,8 @@ void sw_clear_depth16(const SwDepthSurface& zbuf, uint16_t z16);
 void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool z_write,
                          int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
                          int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                         int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2);
+                         int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2,
+                         const SwRasterState& rs = SwRasterState{});
 
 // Fast perspective-correct textured + Gouraud triangle rasterizer:
 // - 16-pixel perspective runs (1/w divided once per 16 pixels, affine inside run)
@@ -36,6 +44,7 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                      const SwDepthSurface* zbuf, bool z_write,
                      int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
                      int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                     int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2);
+                     int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2,
+                     const SwRasterState& rs = SwRasterState{});
 
 } // namespace gpu::core::util

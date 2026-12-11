@@ -473,4 +473,106 @@ do
 done
 echo "PASS (x86_64-pxe)"
 
+if [ -r /dev/dri/renderD128 ]; then
+    echo "=== Testing x86_64 VirtIO-GPU VirGL 3D (OpenGL gldemo + Vulkan SPIR-V vkdemo) ==="
+    make -s ARCH=x86_64 INTERACTIVE=1 GUI=0 -j8
+    virgl_out="$(LIBGL_DRIVERS_PATH=/usr/lib64/dri LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+        python3 - <<'PYEOF'
+import os, socket, struct, subprocess, sys, time
+vnc_sock = "/tmp/krnl_test_virgl_vnc.sock"
+mon_sock = "/tmp/krnl_test_virgl_mon.sock"
+for p in (vnc_sock, mon_sock):
+    if os.path.exists(p): os.unlink(p)
+cmd = [
+    "qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-no-reboot", "-m", "256M",
+    "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd",
+    "-drive", "format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide",
+    "-display", "egl-headless", "-vnc", f"unix:{vnc_sock}", "-vga", "none",
+    "-device", "virtio-vga-gl,id=gpu0", "-serial", "stdio",
+    "-monitor", f"unix:{mon_sock},server,nowait",
+]
+proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+for _ in range(50):
+    if os.path.exists(vnc_sock): break
+    time.sleep(0.1)
+vnc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+vnc.connect(vnc_sock)
+ver = vnc.recv(12); vnc.sendall(ver); vnc.recv(16); vnc.sendall(b"\x01"); vnc.recv(4); vnc.sendall(b"\x01")
+sinit = vnc.recv(64)
+vw, vh = struct.unpack(">HH", sinit[:4])
+vnc.sendall(struct.pack(">BBHii", 2, 0, 2, 0, -223))
+time.sleep(4.5)
+proc.stdin.write(b"echo start fb-srv > /proc/svc\n"); proc.stdin.flush()
+time.sleep(1.0)
+proc.stdin.write(b"gldemo 2\n"); proc.stdin.flush()
+time.sleep(2.0)
+proc.stdin.write(b"vkdemo 2\n"); proc.stdin.flush()
+time.sleep(2.0)
+vnc.settimeout(1.5)
+vnc.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, vw, vh))
+raw = b""
+try:
+    while len(raw) < 1280 * 800 * 4 + 256:
+        chunk = vnc.recv(65536)
+        if not chunk: break
+        raw += chunk
+except socket.timeout:
+    pass
+def parse_rfb(buf):
+    pos, rects = 0, []
+    while pos + 4 <= len(buf) and buf[pos] == 0:
+        nrects = struct.unpack(">H", buf[pos + 2:pos + 4])[0]; pos += 4
+        for _ in range(nrects):
+            if pos + 12 > len(buf): return rects
+            rx, ry, rw, rh, enc = struct.unpack(">HHHHi", buf[pos:pos + 12]); pos += 12
+            if enc == -223: rects.append(("resize", rw, rh, b""))
+            elif enc == 0 and pos + rw * rh * 4 <= len(buf):
+                rects.append(("raw", rw, rh, buf[pos:pos + rw * rh * 4])); pos += rw * rh * 4
+    return rects
+rects = parse_rfb(raw)
+for kind, rw, rh, _ in rects:
+    if kind == "resize":
+        vnc.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, rw, rh))
+        raw2 = b""
+        try:
+            while len(raw2) < rw * rh * 4 + 64:
+                chunk = vnc.recv(65536)
+                if not chunk: break
+                raw2 += chunk
+        except socket.timeout:
+            pass
+        rects = parse_rfb(raw2); break
+uniq = set()
+for kind, rw, rh, px in rects:
+    if kind == "raw":
+        for o in range(0, len(px), 4 * 16):
+            uniq.add((px[o + 2], px[o + 1], px[o]))
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(mon_sock); time.sleep(0.1); s.sendall(b"quit\n"); s.close(); vnc.close()
+out, _ = proc.communicate(timeout=5)
+print(out.decode(errors="replace"))
+print(f"VIRGL_UNIQUE_COLORS={len(uniq)}")
+PYEOF
+    )"
+    for pat in \
+        '\[gldemo\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 zbuf=1' \
+        '\[gldemo\] done rendered=2' \
+        '\[vkdemo\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 spirv=OK tgsi_len=[1-9][0-9]*' \
+        '\[vkdemo\] done rendered=2' \
+        'VIRGL_UNIQUE_COLORS=[1-9][0-9]{2,}'
+    do
+        if ! grep -Eq "${pat}" <<<"${virgl_out}"; then
+            echo "FAIL (x86_64-virgl): missing expected pattern: ${pat}"
+            echo "${virgl_out}"
+            exit 1
+        fi
+    done
+    if grep -Eq 'Illegal command buffer|failed to dispatch' <<<"${virgl_out}"; then
+        echo "FAIL (x86_64-virgl): virglrenderer error detected"
+        echo "${virgl_out}"
+        exit 1
+    fi
+    echo "PASS (x86_64-virgl)"
+fi
+
 echo "=== ALL TARGETS PASSED ==="

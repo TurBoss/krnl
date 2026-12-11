@@ -55,36 +55,42 @@ void build_checker_tex(uint32_t* dst, uint32_t w, uint32_t h) {
 void draw_textured_cube() {
     glBegin(GL_QUADS);
     // Front (+Z)
+    glNormal3f(0.0f, 0.0f, 1.0f);
     glColor3f(1.0f, 1.0f, 1.0f);
     glTexCoord2f(0.0f, 0.0f); glVertex3f(-1.0f, -1.0f,  1.0f);
     glTexCoord2f(1.0f, 0.0f); glVertex3f( 1.0f, -1.0f,  1.0f);
     glTexCoord2f(1.0f, 1.0f); glVertex3f( 1.0f,  1.0f,  1.0f);
     glTexCoord2f(0.0f, 1.0f); glVertex3f(-1.0f,  1.0f,  1.0f);
     // Back (-Z)
+    glNormal3f(0.0f, 0.0f, -1.0f);
     glColor3f(0.95f, 0.85f, 0.85f);
     glTexCoord2f(0.0f, 0.0f); glVertex3f( 1.0f, -1.0f, -1.0f);
     glTexCoord2f(1.0f, 0.0f); glVertex3f(-1.0f, -1.0f, -1.0f);
     glTexCoord2f(1.0f, 1.0f); glVertex3f(-1.0f,  1.0f, -1.0f);
     glTexCoord2f(0.0f, 1.0f); glVertex3f( 1.0f,  1.0f, -1.0f);
     // Top (+Y)
+    glNormal3f(0.0f, 1.0f, 0.0f);
     glColor3f(0.85f, 1.0f, 0.90f);
     glTexCoord2f(0.0f, 0.0f); glVertex3f(-1.0f,  1.0f,  1.0f);
     glTexCoord2f(1.0f, 0.0f); glVertex3f( 1.0f,  1.0f,  1.0f);
     glTexCoord2f(1.0f, 1.0f); glVertex3f( 1.0f,  1.0f, -1.0f);
     glTexCoord2f(0.0f, 1.0f); glVertex3f(-1.0f,  1.0f, -1.0f);
     // Bottom (-Y)
+    glNormal3f(0.0f, -1.0f, 0.0f);
     glColor3f(0.85f, 0.85f, 1.0f);
     glTexCoord2f(0.0f, 0.0f); glVertex3f(-1.0f, -1.0f, -1.0f);
     glTexCoord2f(1.0f, 0.0f); glVertex3f( 1.0f, -1.0f, -1.0f);
     glTexCoord2f(1.0f, 1.0f); glVertex3f( 1.0f, -1.0f,  1.0f);
     glTexCoord2f(0.0f, 1.0f); glVertex3f(-1.0f, -1.0f,  1.0f);
     // Right (+X)
+    glNormal3f(1.0f, 0.0f, 0.0f);
     glColor3f(1.0f, 0.95f, 0.80f);
     glTexCoord2f(0.0f, 0.0f); glVertex3f( 1.0f, -1.0f,  1.0f);
     glTexCoord2f(1.0f, 0.0f); glVertex3f( 1.0f, -1.0f, -1.0f);
     glTexCoord2f(1.0f, 1.0f); glVertex3f( 1.0f,  1.0f, -1.0f);
     glTexCoord2f(0.0f, 1.0f); glVertex3f( 1.0f,  1.0f,  1.0f);
     // Left (-X)
+    glNormal3f(-1.0f, 0.0f, 0.0f);
     glColor3f(0.80f, 0.95f, 1.0f);
     glTexCoord2f(0.0f, 0.0f); glVertex3f(-1.0f, -1.0f, -1.0f);
     glTexCoord2f(1.0f, 0.0f); glVertex3f(-1.0f, -1.0f,  1.0f);
@@ -93,26 +99,27 @@ void draw_textured_cube() {
     glEnd();
 }
 
-void draw_colored_pyramid() {
-    glBegin(GL_TRIANGLES);
-    // Front
-    glColor3f(1.0f, 0.2f, 0.2f); glVertex3f( 0.0f,  0.9f,  0.0f);
-    glColor3f(0.2f, 1.0f, 0.2f); glVertex3f(-0.7f, -0.6f,  0.7f);
-    glColor3f(0.2f, 0.4f, 1.0f); glVertex3f( 0.7f, -0.6f,  0.7f);
-    // Right
-    glColor3f(1.0f, 0.2f, 0.2f); glVertex3f( 0.0f,  0.9f,  0.0f);
-    glColor3f(0.2f, 0.4f, 1.0f); glVertex3f( 0.7f, -0.6f,  0.7f);
-    glColor3f(1.0f, 1.0f, 0.2f); glVertex3f( 0.7f, -0.6f, -0.7f);
-    // Back
-    glColor3f(1.0f, 0.2f, 0.2f); glVertex3f( 0.0f,  0.9f,  0.0f);
-    glColor3f(1.0f, 1.0f, 0.2f); glVertex3f( 0.7f, -0.6f, -0.7f);
-    glColor3f(1.0f, 0.2f, 1.0f); glVertex3f(-0.7f, -0.6f, -0.7f);
-    // Left
-    glColor3f(1.0f, 0.2f, 0.2f); glVertex3f( 0.0f,  0.9f,  0.0f);
-    glColor3f(1.0f, 0.2f, 1.0f); glVertex3f(-0.7f, -0.6f, -0.7f);
-    glColor3f(0.2f, 1.0f, 0.2f); glVertex3f(-0.7f, -0.6f,  0.7f);
-    glEnd();
-}
+struct GlPyrVert { float x, y, z, r, g, b; };
+
+constexpr GlPyrVert kPyrVerts[5] = {
+    { 0.0f,  0.9f,  0.0f, 1.0f, 0.2f, 0.2f},
+    {-0.7f, -0.6f,  0.7f, 0.2f, 1.0f, 0.2f},
+    { 0.7f, -0.6f,  0.7f, 0.2f, 0.4f, 1.0f},
+    { 0.7f, -0.6f, -0.7f, 1.0f, 1.0f, 0.2f},
+    {-0.7f, -0.6f, -0.7f, 1.0f, 0.2f, 1.0f},
+};
+
+constexpr uint16_t kPyrIndices[12] = {
+    0, 1, 2,
+    0, 2, 3,
+    0, 3, 4,
+    0, 4, 1,
+};
+
+constexpr const char* kGlslFragTex =
+    "uniform sampler2D u_tex;\n"
+    "varying vec4 v_col; varying vec2 v_uv;\n"
+    "void main() { gl_FragColor = texture2D(u_tex, v_uv) * v_col; }\n";
 
 static uint32_t g_tex_pixels[64u * 64u];
 
@@ -165,6 +172,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     glBindTexture(GL_TEXTURE_2D, tex_id);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_BGRA, GL_UNSIGNED_BYTE, g_tex_pixels);
 
+    // Upload pyramid into VBO + IBO
+    GLuint bufs[2] = {0u, 0u};
+    glGenBuffers(2, bufs);
+    glBindBuffer(GL_ARRAY_BUFFER, bufs[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(kPyrVerts), kPyrVerts, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kPyrIndices), kPyrIndices, GL_STATIC_DRAW);
+
+    // Compile & link GLSL ES fragment shader (GfxIr -> TGSI -> VirGL)
+    GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fs, 1, &kGlslFragTex, nullptr);
+    glCompileShader(fs);
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+
+    const GLfloat light_dir[4] = {0.4f, 0.6f, 0.8f, 0.0f};
+    glLightfv(GL_LIGHT0, GL_POSITION, light_dir);
+
     uint32_t rendered = 0u;
     for (uint32_t f = 0u; f < max_frames; ++f) {
         GLfloat angle = static_cast<GLfloat>(f) * 2.5f + 25.0f;
@@ -175,23 +201,59 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         glLoadIdentity();
         glTranslatef(0.0f, 0.0f, -5.2f);
 
-        // Textured spinning cube on the left/center
+        // Textured lit spinning cube using GLSL shader + directional light
         glPushMatrix();
         glTranslatef(-1.1f, 0.0f, 0.0f);
         glRotatef(angle, 0.0f, 1.0f, 0.0f);
         glRotatef(angle * 0.65f, 1.0f, 0.0f, 0.0f);
         glEnable(GL_TEXTURE_2D);
+        glEnable(GL_LIGHTING);
+        glEnable(GL_LIGHT0);
         glBindTexture(GL_TEXTURE_2D, tex_id);
+        glUseProgram(prog);
         draw_textured_cube();
+        glUseProgram(0u);
+        glDisable(GL_LIGHTING);
         glPopMatrix();
 
-        // Gouraud colored spinning pyramid on the right
+        // Indexed VBO Gouraud pyramid on the right
         glPushMatrix();
         glTranslatef(1.5f, 0.0f, 0.0f);
         glRotatef(-angle * 1.2f, 0.0f, 1.0f, 0.0f);
         glRotatef(18.0f, 1.0f, 0.0f, 0.0f);
         glDisable(GL_TEXTURE_2D);
-        draw_colored_pyramid();
+        glBindBuffer(GL_ARRAY_BUFFER, bufs[0]);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(3, sizeof(GlPyrVert), reinterpret_cast<const void*>(0));
+        glColorPointer(3, sizeof(GlPyrVert), reinterpret_cast<const void*>(12));
+        glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(0));
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glPopMatrix();
+
+        // Alpha-blended + scissored translucent glass overlay in front
+        glPushMatrix();
+        glTranslatef(0.0f, 0.0f, 1.2f);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(static_cast<GLint>(w / 4u), static_cast<GLint>(h / 4u),
+                  static_cast<GLsizei>(w / 2u), static_cast<GLsizei>(h / 2u));
+        glDisable(GL_CULL_FACE);
+        glDepthMask(GL_FALSE);
+        glBegin(GL_QUADS);
+        glColor4f(0.15f, 0.85f, 0.95f, 0.40f);
+        glVertex3f(-1.2f, -0.55f, 0.0f);
+        glVertex3f( 1.2f, -0.55f, 0.0f);
+        glVertex3f( 1.2f,  0.55f, 0.0f);
+        glVertex3f(-1.2f,  0.55f, 0.0f);
+        glEnd();
+        glDepthMask(GL_TRUE);
+        glEnable(GL_CULL_FACE);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
         glPopMatrix();
 
         glSwapBuffers(false);

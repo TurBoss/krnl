@@ -31,21 +31,29 @@ struct VkDeviceMemory_T;
 struct VkImage_T;
 struct VkCommandPool_T;
 struct VkCommandBuffer_T;
+struct VkDescriptorSetLayout_T;
+struct VkDescriptorPool_T;
+struct VkDescriptorSet_T;
+struct VkFence_T;
 
-using VkInstance       = VkInstance_T*;
-using VkPhysicalDevice = VkPhysicalDevice_T*;
-using VkDevice         = VkDevice_T*;
-using VkQueue          = VkQueue_T*;
-using VkSwapchainKHR   = VkSwapchainKHR_T*;
-using VkRenderPass     = VkRenderPass_T*;
-using VkShaderModule   = VkShaderModule_T*;
-using VkPipelineLayout = VkPipelineLayout_T*;
-using VkPipeline       = VkPipeline_T*;
-using VkBuffer         = VkBuffer_T*;
-using VkDeviceMemory   = VkDeviceMemory_T*;
-using VkImage          = VkImage_T*;
-using VkCommandPool    = VkCommandPool_T*;
-using VkCommandBuffer  = VkCommandBuffer_T*;
+using VkInstance            = VkInstance_T*;
+using VkPhysicalDevice      = VkPhysicalDevice_T*;
+using VkDevice              = VkDevice_T*;
+using VkQueue               = VkQueue_T*;
+using VkSwapchainKHR        = VkSwapchainKHR_T*;
+using VkRenderPass          = VkRenderPass_T*;
+using VkShaderModule        = VkShaderModule_T*;
+using VkPipelineLayout      = VkPipelineLayout_T*;
+using VkPipeline            = VkPipeline_T*;
+using VkBuffer              = VkBuffer_T*;
+using VkDeviceMemory        = VkDeviceMemory_T*;
+using VkImage               = VkImage_T*;
+using VkCommandPool         = VkCommandPool_T*;
+using VkCommandBuffer       = VkCommandBuffer_T*;
+using VkDescriptorSetLayout = VkDescriptorSetLayout_T*;
+using VkDescriptorPool      = VkDescriptorPool_T*;
+using VkDescriptorSet       = VkDescriptorSet_T*;
+using VkFence               = VkFence_T*;
 
 enum VkResult : int32_t {
     VK_SUCCESS                      = 0,
@@ -74,15 +82,41 @@ enum VkStructureType : uint32_t {
     VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO      = 22,
     VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO = 23,
     VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO = 25,
+    VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO   = 26,
     VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO            = 28,
     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO              = 30,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO        = 32,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO              = 33,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO             = 34,
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET                     = 35,
     VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO                  = 38,
     VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO                 = 39,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO             = 40,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO                = 42,
     VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO                   = 43,
+    VK_STRUCTURE_TYPE_FENCE_CREATE_INFO                        = 8,
     VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR                = 1000001000,
     VK_STRUCTURE_TYPE_PRESENT_INFO_KHR                         = 1000001001,
+};
+
+enum VkBlendFactor : uint32_t {
+    VK_BLEND_FACTOR_ZERO                = 0,
+    VK_BLEND_FACTOR_ONE                 = 1,
+    VK_BLEND_FACTOR_SRC_ALPHA           = 6,
+    VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA = 7,
+};
+
+enum VkBlendOp : uint32_t {
+    VK_BLEND_OP_ADD = 0,
+};
+
+enum VkIndexType : uint32_t {
+    VK_INDEX_TYPE_UINT16 = 0,
+    VK_INDEX_TYPE_UINT32 = 1,
+};
+
+enum VkDescriptorType : uint32_t {
+    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER = 1,
 };
 
 enum VkFormat : uint32_t {
@@ -135,6 +169,7 @@ enum VkPipelineBindPoint : uint32_t {
 
 enum VkBufferUsageFlagBits : uint32_t {
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT  = 0x00000001u,
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT  = 0x00000040u,
     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT = 0x00000080u,
 };
 
@@ -305,6 +340,59 @@ struct VkPipelineDepthStencilStateCreateInfo {
     VkCompareOp     depthCompareOp;
 };
 
+struct VkPipelineColorBlendAttachmentState {
+    VkBool32      blendEnable;
+    VkBlendFactor srcColorBlendFactor;
+    VkBlendFactor dstColorBlendFactor;
+    VkBlendOp     colorBlendOp;
+};
+
+struct VkPipelineColorBlendStateCreateInfo {
+    VkStructureType                            sType;
+    const void*                                pNext;
+    uint32_t                                   attachmentCount;
+    const VkPipelineColorBlendAttachmentState* pAttachments;
+};
+
+struct VkDescriptorSetLayoutCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    uint32_t        bindingCount;
+};
+
+struct VkDescriptorPoolCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    uint32_t        maxSets;
+};
+
+struct VkDescriptorSetAllocateInfo {
+    VkStructureType              sType;
+    const void*                  pNext;
+    VkDescriptorPool             descriptorPool;
+    uint32_t                     descriptorSetCount;
+    const VkDescriptorSetLayout* pSetLayouts;
+};
+
+struct VkDescriptorImageInfo {
+    VkImage image;
+};
+
+struct VkWriteDescriptorSet {
+    VkStructureType              sType;
+    const void*                  pNext;
+    VkDescriptorSet              dstSet;
+    uint32_t                     dstBinding;
+    VkDescriptorType             descriptorType;
+    const VkDescriptorImageInfo* pImageInfo;
+};
+
+struct VkFenceCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+};
+
 struct VkPipelineLayoutCreateInfo {
     VkStructureType sType;
     const void*     pNext;
@@ -322,6 +410,7 @@ struct VkGraphicsPipelineCreateInfo {
     const VkPipelineDepthStencilStateCreateInfo*  pDepthStencilState;
     VkPipelineLayout                              layout;
     VkRenderPass                                  renderPass;
+    const VkPipelineColorBlendStateCreateInfo*    pColorBlendState = nullptr;
 };
 
 struct VkRenderPassCreateInfo {
@@ -405,6 +494,18 @@ VkResult vkCreateGraphicsPipelines(VkDevice device, uint32_t createInfoCount,
                                    const VkGraphicsPipelineCreateInfo* pCreateInfos, VkPipeline* pPipelines);
 void     vkDestroyPipeline(VkDevice device, VkPipeline pipeline);
 
+// Descriptor Sets & Fences
+VkResult vkCreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo, VkDescriptorSetLayout* pLayout);
+void     vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout);
+VkResult vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo* pCreateInfo, VkDescriptorPool* pPool);
+void     vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool pool);
+VkResult vkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo* pAllocateInfo, VkDescriptorSet* pSets);
+void     vkUpdateDescriptorSets(VkDevice device, uint32_t writeCount, const VkWriteDescriptorSet* pWrites);
+VkResult vkCreateFence(VkDevice device, const VkFenceCreateInfo* pCreateInfo, VkFence* pFence);
+void     vkDestroyFence(VkDevice device, VkFence fence);
+VkResult vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout);
+VkResult vkResetFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences);
+
 // Command Buffers & Queue Submission
 VkResult vkCreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo, VkCommandPool* pPool);
 void     vkDestroyCommandPool(VkDevice device, VkCommandPool pool);
@@ -414,13 +515,19 @@ VkResult vkEndCommandBuffer(VkCommandBuffer cmdBuf);
 void     vkCmdBeginRenderPass(VkCommandBuffer cmdBuf, const VkRenderPassBeginInfo* pBeginInfo, VkSubpassContents contents);
 void     vkCmdEndRenderPass(VkCommandBuffer cmdBuf);
 void     vkCmdBindPipeline(VkCommandBuffer cmdBuf, VkPipelineBindPoint bindPoint, VkPipeline pipeline);
+void     vkCmdBindDescriptorSets(VkCommandBuffer cmdBuf, VkPipelineBindPoint bindPoint, VkPipelineLayout layout,
+                                 uint32_t firstSet, uint32_t setCount, const VkDescriptorSet* pSets);
 void     vkCmdSetViewport(VkCommandBuffer cmdBuf, uint32_t firstViewport, uint32_t viewportCount, const VkViewport* pViewports);
+void     vkCmdSetScissor(VkCommandBuffer cmdBuf, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors);
 void     vkCmdPushConstants(VkCommandBuffer cmdBuf, VkPipelineLayout layout, VkFlags stageFlags,
                             uint32_t offset, uint32_t size, const void* pValues);
 void     vkCmdBindVertexBuffers(VkCommandBuffer cmdBuf, uint32_t firstBinding, uint32_t bindingCount,
                                 const VkBuffer* pBuffers, const VkDeviceSize* pOffsets);
+void     vkCmdBindIndexBuffer(VkCommandBuffer cmdBuf, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType);
 void     vkCmdCopyBufferToImage(VkCommandBuffer cmdBuf, VkBuffer srcBuffer, VkImage dstImage,
                                 uint32_t regionCount, const VkBufferImageCopy* pRegions);
 void     vkCmdDraw(VkCommandBuffer cmdBuf, uint32_t vertexCount, uint32_t instanceCount,
                    uint32_t firstVertex, uint32_t firstInstance);
-VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits);
+void     vkCmdDrawIndexed(VkCommandBuffer cmdBuf, uint32_t indexCount, uint32_t instanceCount,
+                          uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
+VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence = VK_NULL_HANDLE);

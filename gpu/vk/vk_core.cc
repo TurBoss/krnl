@@ -96,6 +96,24 @@ struct VkShaderModule_T {
     IrModule ir{};
     char     tgsi[1024]{};
     size_t   tgsi_len = 0u;
+    uint32_t gpu_shader_id = 0u;
+};
+
+struct VkDescriptorSetLayout_T {
+    bool active = false;
+};
+
+struct VkDescriptorPool_T {
+    bool active = false;
+};
+
+struct VkDescriptorSet_T {
+    bool    active = false;
+    VkImage bound_image = nullptr;
+};
+
+struct VkFence_T {
+    bool active = false, signaled = false;
 };
 
 struct VkRenderPass_T {
@@ -114,6 +132,7 @@ struct VkPipeline_T {
     RasterState       raster{};
     DepthStencilState depth{};
     FixedFuncKey      ff_key{};
+    bool              blend_en = false, blend_add = false;
     VkShaderModule    vs = nullptr;
     VkShaderModule    fs = nullptr;
 };
@@ -127,16 +146,20 @@ enum class CmdKind : uint8_t {
     kBeginRenderPass = 1,
     kEndRenderPass,
     kBindPipeline,
+    kBindDescriptorSet,
     kSetViewport,
+    kSetScissor,
     kPushConstants,
     kBindVertexBuffer,
+    kBindIndexBuffer,
     kCopyBufferToImage,
     kDraw,
+    kDrawIndexed,
 };
 
 struct RecordedCmd {
     CmdKind     kind = CmdKind::kEndRenderPass;
-    uint32_t    u0 = 0u, u1 = 0u;
+    uint32_t    u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
     uint64_t    offset = 0u;
     const void* ptr = nullptr;
     const void* ptr2 = nullptr;
@@ -165,6 +188,13 @@ struct VkDevice_T {
     VkShaderModule_T   shaders[kMaxShaders]{};
     VkPipeline_T       pipes[kMaxPipelines]{};
     VkCommandBuffer_T  cmd_bufs[kMaxCmdBufs]{};
+
+    VkDevice_T& operator=(const VkDevice_T&) = default;
+    VkDescriptorSetLayout_T desc_layout{};
+    VkDescriptorPool_T      desc_pool{};
+    VkDescriptorSet_T       desc_sets[4]{};
+    VkFence_T               fences[4]{};
+    uint32_t                next_gpu_shader_id = 1u;
 
     uint32_t  bound_tex_gem = 0u;
     uint8_t   cs[3968]{};
@@ -338,7 +368,7 @@ void upload_texture_2d(VkDevice_T& d, VkImage_T& img, const uint32_t* pixels) {
 
 ClipVertex fetch_vertex(const uint8_t* base, const VertexLayout& vl, uint32_t idx, const Mat4& mvp) {
     float pos[3] = {0.0f, 0.0f, 0.0f};
-    float col[3] = {1.0f, 1.0f, 1.0f};
+    float col[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     float uv[2]  = {0.0f, 0.0f};
     const uint8_t* vptr = base + static_cast<size_t>(idx) * vl.stride;
     for (uint8_t a = 0u; a < vl.attrib_count; ++a) {
@@ -347,12 +377,13 @@ ClipVertex fetch_vertex(const uint8_t* base, const VertexLayout& vl, uint32_t id
             pos[0] = f[0]; pos[1] = f[1]; pos[2] = f[2];
         } else if (vl.attribs[a].location == 1u) {
             col[0] = f[0]; col[1] = f[1]; col[2] = f[2];
+            if (vl.attribs[a].format == PixelFormat::kR32G32B32A32Float) col[3] = f[3];
         } else if (vl.attribs[a].location == 2u) {
             uv[0] = f[0]; uv[1] = f[1];
         }
     }
     return gpu::core::util::transform_vertex(mvp, pos[0], pos[1], pos[2],
-                                             col[0], col[1], col[2], uv[0], uv[1]);
+                                             col[0], col[1], col[2], uv[0], uv[1], col[3]);
 }
 
 } // namespace
@@ -441,6 +472,7 @@ VkResult vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInf
     d.active = true;
     d.phys = physicalDevice;
     d.queue.dev = &d;
+    d.next_gpu_shader_id = 1u;
     g_mem_arena_used = 0u;
     *pDevice = &d;
     return VK_SUCCESS;
@@ -652,6 +684,27 @@ VkResult vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* p
             gpu::core::ir::optimize(sm.ir);
             sm.tgsi_len = gpu::core::ir::emit_tgsi(sm.ir, sm.tgsi, sizeof(sm.tgsi));
             if (sm.tgsi_len == 0u) return VK_ERROR_INVALID_SHADER_NV;
+            sm.gpu_shader_id = 0u;
+            if (sm.ir.stage == gpu::core::ir::ShaderStage::kFragment && device->phys) {
+                const uint32_t gpu_id = device->next_gpu_shader_id++;
+                const uint32_t twords = static_cast<uint32_t>((sm.tgsi_len + 3u) / 4u);
+                flush_tri_batch(*device);
+                cs_reserve(*device, (4u + twords) * 4u);
+                cs_push(*device, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dCreateShader, static_cast<uint16_t>(4u + twords)));
+                cs_push(*device, gpu_id);
+                cs_push(*device, 1u); // fragment stage
+                cs_push(*device, static_cast<uint32_t>(sm.tgsi_len));
+                for (uint32_t w = 0u; w < twords; ++w) {
+                    uint32_t v = 0u;
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        const size_t idx = static_cast<size_t>(w) * 4u + b;
+                        if (idx < sm.tgsi_len) v |= static_cast<uint32_t>(static_cast<uint8_t>(sm.tgsi[idx])) << (b * 8u);
+                    }
+                    cs_push(*device, v);
+                }
+                cs_flush(*device);
+                sm.gpu_shader_id = gpu_id;
+            }
             sm.active = true;
             *pShaderModule = &sm;
             return VK_SUCCESS;
@@ -761,6 +814,13 @@ VkResult vkCreateGraphicsPipelines(VkDevice device, uint32_t createInfoCount,
             slot->depth.depth_func = static_cast<CompareOp>(info.pDepthStencilState->depthCompareOp);
         }
 
+        if (info.pColorBlendState && info.pColorBlendState->attachmentCount > 0u && info.pColorBlendState->pAttachments) {
+            const auto& att = info.pColorBlendState->pAttachments[0];
+            slot->blend_en = (att.blendEnable == VK_TRUE);
+            slot->blend_add = (att.srcColorBlendFactor == VK_BLEND_FACTOR_ONE &&
+                               att.dstColorBlendFactor == VK_BLEND_FACTOR_ONE);
+        }
+
         pPipelines[ci] = slot;
     }
     return VK_SUCCESS;
@@ -841,6 +901,93 @@ void vkCmdBindPipeline(VkCommandBuffer cmdBuf, VkPipelineBindPoint /*bindPoint*/
     c.ptr = pipeline;
 }
 
+VkResult vkCreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo* /*pCreateInfo*/, VkDescriptorSetLayout* pLayout) {
+    if (!device || !pLayout) return VK_ERROR_INITIALIZATION_FAILED;
+    device->desc_layout.active = true;
+    *pLayout = &device->desc_layout;
+    return VK_SUCCESS;
+}
+
+void vkDestroyDescriptorSetLayout(VkDevice /*device*/, VkDescriptorSetLayout layout) {
+    if (layout) layout->active = false;
+}
+
+VkResult vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo* /*pCreateInfo*/, VkDescriptorPool* pPool) {
+    if (!device || !pPool) return VK_ERROR_INITIALIZATION_FAILED;
+    device->desc_pool.active = true;
+    *pPool = &device->desc_pool;
+    return VK_SUCCESS;
+}
+
+void vkDestroyDescriptorPool(VkDevice /*device*/, VkDescriptorPool pool) {
+    if (pool) pool->active = false;
+}
+
+VkResult vkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo* pAllocateInfo, VkDescriptorSet* pSets) {
+    if (!device || !pAllocateInfo || !pSets) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t n = 0u; n < pAllocateInfo->descriptorSetCount; ++n) {
+        VkDescriptorSet_T* slot = nullptr;
+        for (size_t i = 0u; i < 4u; ++i) {
+            if (!device->desc_sets[i].active) { slot = &device->desc_sets[i]; break; }
+        }
+        if (!slot) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        *slot = VkDescriptorSet_T{true, nullptr};
+        pSets[n] = slot;
+    }
+    return VK_SUCCESS;
+}
+
+void vkUpdateDescriptorSets(VkDevice /*device*/, uint32_t writeCount, const VkWriteDescriptorSet* pWrites) {
+    if (!pWrites) return;
+    for (uint32_t i = 0u; i < writeCount; ++i) {
+        if (pWrites[i].dstSet && pWrites[i].dstSet->active && pWrites[i].pImageInfo) {
+            pWrites[i].dstSet->bound_image = pWrites[i].pImageInfo->image;
+        }
+    }
+}
+
+VkResult vkCreateFence(VkDevice device, const VkFenceCreateInfo* /*pCreateInfo*/, VkFence* pFence) {
+    if (!device || !pFence) return VK_ERROR_INITIALIZATION_FAILED;
+    for (size_t i = 0u; i < 4u; ++i) {
+        if (!device->fences[i].active) {
+            device->fences[i] = VkFence_T{true, false};
+            *pFence = &device->fences[i];
+            return VK_SUCCESS;
+        }
+    }
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+void vkDestroyFence(VkDevice /*device*/, VkFence fence) {
+    if (fence) fence->active = false;
+}
+
+VkResult vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 /*waitAll*/, uint64_t /*timeout*/) {
+    if (!device || !pFences) return VK_ERROR_INITIALIZATION_FAILED;
+    vkDeviceWaitIdle(device);
+    for (uint32_t i = 0u; i < fenceCount; ++i) {
+        if (pFences[i]) pFences[i]->signaled = true;
+    }
+    return VK_SUCCESS;
+}
+
+VkResult vkResetFences(VkDevice /*device*/, uint32_t fenceCount, const VkFence* pFences) {
+    if (!pFences) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0u; i < fenceCount; ++i) {
+        if (pFences[i]) pFences[i]->signaled = false;
+    }
+    return VK_SUCCESS;
+}
+
+void vkCmdBindDescriptorSets(VkCommandBuffer cmdBuf, VkPipelineBindPoint /*bindPoint*/, VkPipelineLayout /*layout*/,
+                             uint32_t /*firstSet*/, uint32_t setCount, const VkDescriptorSet* pSets) {
+    if (!cmdBuf || !cmdBuf->recording || setCount == 0u || !pSets || cmdBuf->cmd_count >= kMaxCmdEntries) return;
+    RecordedCmd& c = cmdBuf->cmds[cmdBuf->cmd_count++];
+    c = RecordedCmd{};
+    c.kind = CmdKind::kBindDescriptorSet;
+    c.ptr = pSets[0];
+}
+
 void vkCmdSetViewport(VkCommandBuffer cmdBuf, uint32_t /*firstViewport*/, uint32_t viewportCount, const VkViewport* pViewports) {
     if (!cmdBuf || !cmdBuf->recording || viewportCount == 0u || !pViewports || cmdBuf->cmd_count >= kMaxCmdEntries) return;
     RecordedCmd& c = cmdBuf->cmds[cmdBuf->cmd_count++];
@@ -849,6 +996,17 @@ void vkCmdSetViewport(VkCommandBuffer cmdBuf, uint32_t /*firstViewport*/, uint32
     c.f[0] = pViewports[0].x;        c.f[1] = pViewports[0].y;
     c.f[2] = pViewports[0].width;    c.f[3] = pViewports[0].height;
     c.f[4] = pViewports[0].minDepth; c.f[5] = pViewports[0].maxDepth;
+}
+
+void vkCmdSetScissor(VkCommandBuffer cmdBuf, uint32_t /*firstScissor*/, uint32_t scissorCount, const VkRect2D* pScissors) {
+    if (!cmdBuf || !cmdBuf->recording || scissorCount == 0u || !pScissors || cmdBuf->cmd_count >= kMaxCmdEntries) return;
+    RecordedCmd& c = cmdBuf->cmds[cmdBuf->cmd_count++];
+    c = RecordedCmd{};
+    c.kind = CmdKind::kSetScissor;
+    c.u0 = pScissors[0].offset.x > 0 ? static_cast<uint32_t>(pScissors[0].offset.x) : 0u;
+    c.u1 = pScissors[0].offset.y > 0 ? static_cast<uint32_t>(pScissors[0].offset.y) : 0u;
+    c.u2 = pScissors[0].extent.width;
+    c.u3 = pScissors[0].extent.height;
 }
 
 void vkCmdPushConstants(VkCommandBuffer cmdBuf, VkPipelineLayout /*layout*/, VkFlags /*stageFlags*/,
@@ -874,6 +1032,16 @@ void vkCmdBindVertexBuffers(VkCommandBuffer cmdBuf, uint32_t /*firstBinding*/, u
     c.offset = pOffsets ? pOffsets[0] : 0u;
 }
 
+void vkCmdBindIndexBuffer(VkCommandBuffer cmdBuf, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType) {
+    if (!cmdBuf || !cmdBuf->recording || !buffer || cmdBuf->cmd_count >= kMaxCmdEntries) return;
+    RecordedCmd& c = cmdBuf->cmds[cmdBuf->cmd_count++];
+    c = RecordedCmd{};
+    c.kind = CmdKind::kBindIndexBuffer;
+    c.ptr = buffer;
+    c.offset = offset;
+    c.u0 = static_cast<uint32_t>(indexType);
+}
+
 void vkCmdCopyBufferToImage(VkCommandBuffer cmdBuf, VkBuffer srcBuffer, VkImage dstImage,
                             uint32_t regionCount, const VkBufferImageCopy* pRegions) {
     if (!cmdBuf || !cmdBuf->recording || regionCount == 0u || !pRegions || cmdBuf->cmd_count >= kMaxCmdEntries) return;
@@ -895,7 +1063,18 @@ void vkCmdDraw(VkCommandBuffer cmdBuf, uint32_t vertexCount, uint32_t /*instance
     c.u1 = firstVertex;
 }
 
-VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits) {
+void vkCmdDrawIndexed(VkCommandBuffer cmdBuf, uint32_t indexCount, uint32_t /*instanceCount*/,
+                      uint32_t firstIndex, int32_t vertexOffset, uint32_t /*firstInstance*/) {
+    if (!cmdBuf || !cmdBuf->recording || cmdBuf->cmd_count >= kMaxCmdEntries) return;
+    RecordedCmd& c = cmdBuf->cmds[cmdBuf->cmd_count++];
+    c = RecordedCmd{};
+    c.kind = CmdKind::kDrawIndexed;
+    c.u0 = indexCount;
+    c.u1 = firstIndex;
+    c.u2 = static_cast<uint32_t>(vertexOffset);
+}
+
+VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
     if (!queue || !queue->dev || !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T& d = *queue->dev;
 
@@ -903,7 +1082,24 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
     Mat4 mvp = Mat4::identity();
     const VkPipeline_T* cur_pipe = nullptr;
     const VkBuffer_T* cur_vb = nullptr;
-    VkDeviceSize cur_vb_off = 0u;
+    const VkBuffer_T* cur_ib = nullptr;
+    VkDeviceSize cur_vb_off = 0u, cur_ib_off = 0u;
+    VkIndexType cur_ib_type = VK_INDEX_TYPE_UINT16;
+    bool scissor_en = false;
+
+    auto emit_pipe_state = [&]() {
+        if (!cur_pipe) return;
+        uint32_t fl = 0u;
+        if (cur_pipe->depth.depth_test && d.swapchain.z_bo != 0u) fl |= abi::k3dStateDepthTest;
+        if (cur_pipe->depth.depth_write && d.swapchain.z_bo != 0u) fl |= abi::k3dStateDepthWrite;
+        if (cur_pipe->blend_en) fl |= abi::k3dStateBlend;
+        if (cur_pipe->blend_en && cur_pipe->blend_add) fl |= abi::k3dStateBlendAdd;
+        if (scissor_en) fl |= abi::k3dStateScissor;
+        cs_reserve(d, 12u);
+        cs_push(d, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetState, 3u));
+        cs_push(d, d.swapchain.z_bo);
+        cs_push(d, fl);
+    };
 
     for (uint32_t s = 0u; s < submitCount; ++s) {
         for (uint32_t cb = 0u; cb < pSubmits[s].commandBufferCount; ++cb) {
@@ -924,6 +1120,7 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                 }
                 case CmdKind::kBeginRenderPass: {
                     flush_tri_batch(d);
+                    scissor_en = false;
                     const uint32_t rgb = pack_rgba_u32(c.f[0], c.f[1], c.f[2]);
                     float z = c.f[3];
                     if (z < 0.0f) z = 0.0f;
@@ -944,23 +1141,43 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                 }
                 case CmdKind::kEndRenderPass:
                     flush_tri_batch(d);
+                    // Unbind user fragment shader at end of pass
+                    cs_reserve(d, 12u);
+                    cs_push(d, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dBindShader, 3u));
+                    cs_push(d, 1u);
+                    cs_push(d, 0u);
                     break;
                 case CmdKind::kBindPipeline: {
                     flush_tri_batch(d);
                     cur_pipe = static_cast<const VkPipeline_T*>(c.ptr);
                     if (cur_pipe) {
-                        uint32_t fl = 0u;
-                        if (cur_pipe->depth.depth_test && d.swapchain.z_bo != 0u) fl |= abi::k3dStateDepthTest;
-                        if (cur_pipe->depth.depth_write && d.swapchain.z_bo != 0u) fl |= abi::k3dStateDepthWrite;
+                        emit_pipe_state();
+                        const uint32_t fs_gpu_id = (cur_pipe->fs && cur_pipe->fs->active) ? cur_pipe->fs->gpu_shader_id : 0u;
                         cs_reserve(d, 12u);
-                        cs_push(d, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetState, 3u));
-                        cs_push(d, d.swapchain.z_bo);
-                        cs_push(d, fl);
+                        cs_push(d, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dBindShader, 3u));
+                        cs_push(d, 1u);
+                        cs_push(d, fs_gpu_id);
+                    }
+                    break;
+                }
+                case CmdKind::kBindDescriptorSet: {
+                    flush_tri_batch(d);
+                    const auto* ds = static_cast<const VkDescriptorSet_T*>(c.ptr);
+                    if (ds && ds->active && ds->bound_image && ds->bound_image->active) {
+                        d.bound_tex_gem = ds->bound_image->gem_handle;
                     }
                     break;
                 }
                 case CmdKind::kSetViewport:
                     vp = ViewportState{c.f[0], c.f[1], c.f[2], c.f[3], c.f[4], c.f[5]};
+                    break;
+                case CmdKind::kSetScissor:
+                    flush_tri_batch(d);
+                    scissor_en = (c.u0 != 0u || c.u1 != 0u || c.u2 < d.swapchain.width || c.u3 < d.swapchain.height);
+                    cs_reserve(d, 20u);
+                    cs_push(d, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetScissor, 5u));
+                    cs_push(d, c.u0); cs_push(d, c.u1); cs_push(d, c.u2); cs_push(d, c.u3);
+                    emit_pipe_state();
                     break;
                 case CmdKind::kPushConstants:
                     if (c.u0 == 0u && c.u1 >= 64u) {
@@ -970,6 +1187,11 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                 case CmdKind::kBindVertexBuffer:
                     cur_vb = static_cast<const VkBuffer_T*>(c.ptr);
                     cur_vb_off = c.offset;
+                    break;
+                case CmdKind::kBindIndexBuffer:
+                    cur_ib = static_cast<const VkBuffer_T*>(c.ptr);
+                    cur_ib_off = c.offset;
+                    cur_ib_type = static_cast<VkIndexType>(c.u0);
                     break;
                 case CmdKind::kDraw: {
                     if (!cur_pipe || !cur_vb || !cur_vb->mem || cur_pipe->vlayout.stride == 0u) break;
@@ -990,6 +1212,33 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                     }
                     break;
                 }
+                case CmdKind::kDrawIndexed: {
+                    if (!cur_pipe || !cur_vb || !cur_vb->mem || !cur_ib || !cur_ib->mem || cur_pipe->vlayout.stride == 0u) break;
+                    const uint8_t* vbase = cur_vb->mem->ptr + cur_vb->mem_off + cur_vb_off;
+                    const uint8_t* ibase = cur_ib->mem->ptr + cur_ib->mem_off + cur_ib_off;
+                    const uint32_t icnt = c.u0, ifirst = c.u1;
+                    const int32_t voff = static_cast<int32_t>(c.u2);
+                    const bool tex_en = cur_pipe->ff_key.has_tex0 && d.bound_tex_gem != 0u;
+                    const uint32_t tgem = tex_en ? d.bound_tex_gem : 0u;
+                    auto rd_idx = [&](uint32_t pos) -> uint32_t {
+                        const uint32_t raw = (cur_ib_type == VK_INDEX_TYPE_UINT32)
+                            ? reinterpret_cast<const uint32_t*>(ibase)[ifirst + pos]
+                            : static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(ibase)[ifirst + pos]);
+                        return static_cast<uint32_t>(static_cast<int32_t>(raw) + voff);
+                    };
+                    for (uint32_t k = 0u; k + 2u < icnt; k += 3u) {
+                        ClipVertex cv0 = fetch_vertex(vbase, cur_pipe->vlayout, rd_idx(k), mvp);
+                        ClipVertex cv1 = fetch_vertex(vbase, cur_pipe->vlayout, rd_idx(k + 1u), mvp);
+                        ClipVertex cv2 = fetch_vertex(vbase, cur_pipe->vlayout, rd_idx(k + 2u), mvp);
+                        ScreenTri clipped[2]{};
+                        const size_t n = gpu::core::util::clip_and_project_tri(
+                            cv0, cv1, cv2, vp, cur_pipe->raster.cull, clipped);
+                        for (size_t t = 0u; t < n; ++t) {
+                            push_screen_tri(d, clipped[t], tex_en, tgem);
+                        }
+                    }
+                    break;
+                }
                 }
             }
         }
@@ -997,5 +1246,6 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
 
     flush_tri_batch(d);
     cs_flush(d);
+    if (fence && fence->active) fence->signaled = true;
     return VK_SUCCESS;
 }

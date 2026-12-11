@@ -38,7 +38,7 @@ Mat4 mat4_mul(const Mat4& a, const Mat4& b);
 
 // Transform a model-space point (px, py, pz, 1) by MVP matrix into clip space.
 ClipVertex transform_vertex(const Mat4& mvp, float px, float py, float pz,
-                            float r, float g, float b, float u, float v);
+                            float r, float g, float b, float u, float v, float a = 1.0f);
 
 // Clip a clip-space triangle against the near plane (z >= 0, clip_half_z=true),
 // apply backface culling if configured, perspective-divide, and map to screen space.

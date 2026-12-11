@@ -23,6 +23,27 @@ inline uint32_t modulate_rb_g(uint32_t texel, uint32_t dr, uint32_t dg, uint32_t
     return (((tr * dr) >> 8) << 16) | (((tg * dg) >> 8) << 8) | ((tb * db) >> 8);
 }
 
+inline uint32_t extract_alpha(uint32_t argb) {
+    const uint32_t a = (argb >> 24) & 0xFFu;
+    return (a == 0u) ? 255u : a;
+}
+
+inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive) {
+    if (additive) {
+        uint32_t r = ((dst_rgb >> 16) & 0xFFu) + ((src_rgb >> 16) & 0xFFu);
+        uint32_t g = ((dst_rgb >> 8)  & 0xFFu) + ((src_rgb >> 8)  & 0xFFu);
+        uint32_t b = (dst_rgb & 0xFFu) + (src_rgb & 0xFFu);
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
+        return (r << 16) | (g << 8) | b;
+    }
+    const uint32_t ia = 255u - a;
+    const uint32_t rb = ((((src_rgb & 0x00FF00FFu) * a + (dst_rgb & 0x00FF00FFu) * ia) >> 8) & 0x00FF00FFu);
+    const uint32_t g  = ((((src_rgb & 0x0000FF00u) * a + (dst_rgb & 0x0000FF00u) * ia) >> 8) & 0x0000FF00u);
+    return rb | g;
+}
+
 } // namespace
 
 void sw_clear_color32(const SwSurface& dst, uint32_t rgb) {
@@ -63,7 +84,8 @@ void sw_clear_depth16(const SwDepthSurface& zbuf, uint16_t z16) {
 void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool z_write,
                          int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
                          int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                         int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2) {
+                         int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2,
+                         const SwRasterState& rs) {
     if (!dst.pixels) return;
     struct Vtx { int32_t x, y, z, r, g, b; };
     auto make_v = [](int32_t x, int32_t y, int32_t z, uint32_t rgb) -> Vtx {
@@ -72,6 +94,7 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
                    static_cast<int32_t>((rgb >> 8) & 0xFFu),
                    static_cast<int32_t>(rgb & 0xFFu)};
     };
+    const uint32_t alpha = (extract_alpha(rgb0) + extract_alpha(rgb1) + extract_alpha(rgb2)) / 3u;
     Vtx p0 = make_v(x0, y0, z0, rgb0), p1 = make_v(x1, y1, z1, rgb1), p2 = make_v(x2, y2, z2, rgb2);
     auto swap_v = [](Vtx& a, Vtx& b) { Vtx tmp = a; a = b; b = tmp; };
     if (p0.y > p1.y) swap_v(p0, p1);
@@ -80,8 +103,17 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
     if (p2.y == p0.y) return;
 
     const bool use_z = (zbuf && zbuf->depth && zbuf->width >= dst.width && zbuf->height >= dst.height);
-    const int32_t max_w = static_cast<int32_t>(dst.width), max_h = static_cast<int32_t>(dst.height);
-    const int32_t y_start = (p0.y < 0) ? 0 : p0.y, y_end = (p2.y >= max_h) ? (max_h - 1) : p2.y;
+    int32_t clip_x0 = 0, clip_y0 = 0;
+    int32_t clip_x1 = static_cast<int32_t>(dst.width), clip_y1 = static_cast<int32_t>(dst.height);
+    if (rs.scissor_en) {
+        if (static_cast<int32_t>(rs.sx) > clip_x0) clip_x0 = static_cast<int32_t>(rs.sx);
+        if (static_cast<int32_t>(rs.sy) > clip_y0) clip_y0 = static_cast<int32_t>(rs.sy);
+        if (static_cast<int32_t>(rs.sx + rs.sw) < clip_x1) clip_x1 = static_cast<int32_t>(rs.sx + rs.sw);
+        if (static_cast<int32_t>(rs.sy + rs.sh) < clip_y1) clip_y1 = static_cast<int32_t>(rs.sy + rs.sh);
+        if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1) return;
+    }
+    const int32_t y_start = (p0.y < clip_y0) ? clip_y0 : p0.y;
+    const int32_t y_end   = (p2.y >= clip_y1) ? (clip_y1 - 1) : p2.y;
     const int32_t dy02 = p2.y - p0.y, dy01 = p1.y - p0.y, dy12 = p2.y - p1.y;
 
     for (int32_t y = y_start; y <= y_end; ++y) {
@@ -115,7 +147,7 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
             tmp = bA; bA = bB; bB = tmp;
         }
         const int32_t dx = xB - xA;
-        int32_t xL = xA < 0 ? 0 : xA, xR = xB > max_w ? max_w : xB;
+        int32_t xL = xA < clip_x0 ? clip_x0 : xA, xR = xB > clip_x1 ? clip_x1 : xB;
         if (xL >= xR) continue;
 
         volatile uint32_t* line = dst.pixels + static_cast<uint32_t>(y) * dst.stride;
@@ -145,7 +177,9 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
             const uint32_t r = static_cast<uint32_t>((rc >> 16) & 0xFF);
             const uint32_t g = static_cast<uint32_t>((gc >> 16) & 0xFF);
             const uint32_t b = static_cast<uint32_t>((bc >> 16) & 0xFF);
-            line[x] = abi::cpu_to_le32((r << 16) | (g << 8) | b);
+            uint32_t out_rgb = (r << 16) | (g << 8) | b;
+            if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add);
+            line[x] = abi::cpu_to_le32(out_rgb);
             zc += dz; rc += dr; gc += dg; bc += db;
         }
     }
@@ -155,9 +189,11 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                      const SwDepthSurface* zbuf, bool z_write,
                      int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
                      int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                     int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) {
+                     int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2,
+                     const SwRasterState& rs) {
     if (!dst.pixels || !tex.pixels || tex.width == 0u || tex.height == 0u) return;
 
+    const uint32_t alpha = (extract_alpha(rgb0) + extract_alpha(rgb1) + extract_alpha(rgb2)) / 3u;
     const bool white_mod = ((rgb0 & 0x00FFFFFFu) == 0x00FFFFFFu) &&
                            ((rgb1 & 0x00FFFFFFu) == 0x00FFFFFFu) &&
                            ((rgb2 & 0x00FFFFFFu) == 0x00FFFFFFu);
@@ -197,8 +233,17 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
     const float ds_dx = grad_x(p0.s, p1.s, p2.s), dt_dx = grad_x(p0.t, p1.t, p2.t), dq_dx = grad_x(p0.q, p1.q, p2.q);
 
     const bool use_z = (zbuf && zbuf->depth && zbuf->width >= dst.width && zbuf->height >= dst.height);
-    const int32_t max_w = static_cast<int32_t>(dst.width), max_h = static_cast<int32_t>(dst.height);
-    const int32_t y_start = (p0.y < 0) ? 0 : p0.y, y_end = (p2.y >= max_h) ? (max_h - 1) : p2.y;
+    int32_t clip_x0 = 0, clip_y0 = 0;
+    int32_t clip_x1 = static_cast<int32_t>(dst.width), clip_y1 = static_cast<int32_t>(dst.height);
+    if (rs.scissor_en) {
+        if (static_cast<int32_t>(rs.sx) > clip_x0) clip_x0 = static_cast<int32_t>(rs.sx);
+        if (static_cast<int32_t>(rs.sy) > clip_y0) clip_y0 = static_cast<int32_t>(rs.sy);
+        if (static_cast<int32_t>(rs.sx + rs.sw) < clip_x1) clip_x1 = static_cast<int32_t>(rs.sx + rs.sw);
+        if (static_cast<int32_t>(rs.sy + rs.sh) < clip_y1) clip_y1 = static_cast<int32_t>(rs.sy + rs.sh);
+        if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1) return;
+    }
+    const int32_t y_start = (p0.y < clip_y0) ? clip_y0 : p0.y;
+    const int32_t y_end   = (p2.y >= clip_y1) ? (clip_y1 - 1) : p2.y;
     const float inv_dy02 = 1.0f / dy02;
     const float inv_dy01 = (p1.y > p0.y) ? (1.0f / dy01) : 0.0f;
     const float inv_dy12 = (p2.y > p1.y) ? (1.0f / static_cast<float>(p2.y - p1.y)) : 0.0f;
@@ -234,14 +279,14 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
         if (xA > xB) {
             xL = xB; xR = xA; zL = zB; rL = rB; gL = gB; bL = bB; sL = sB; tL = tB; qL = qB;
         }
-        if (xL < 0) {
-            const float skip = static_cast<float>(-xL);
+        if (xL < clip_x0) {
+            const float skip = static_cast<float>(clip_x0 - xL);
             zL += skip * dz_dx;
             rL += skip * dr_dx; gL += skip * dg_dx; bL += skip * db_dx;
             sL += skip * ds_dx; tL += skip * dt_dx; qL += skip * dq_dx;
-            xL = 0;
+            xL = clip_x0;
         }
-        if (xR > max_w) xR = max_w;
+        if (xR > clip_x1) xR = clip_x1;
         if (xL >= xR) continue;
 
         volatile uint32_t* line = dst.pixels + static_cast<uint32_t>(y) * dst.stride;
@@ -283,9 +328,10 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                     ? (static_cast<uint32_t>(iv) & th_mask)
                     : static_cast<uint32_t>(iv < 0 ? 0 : (iv >= static_cast<int32_t>(tex.height) ? static_cast<int32_t>(tex.height - 1u) : iv));
                 const uint32_t texel = abi::le32_to_cpu(tex.pixels[ty * tex.stride + tx]);
-                const uint32_t out_rgb = white_mod
+                uint32_t out_rgb = white_mod
                     ? (texel & 0x00FFFFFFu)
                     : modulate_rb_g(texel, clamp_c255(rL), clamp_c255(gL), clamp_c255(bL));
+                if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add);
                 line[x] = abi::cpu_to_le32(out_rgb);
                 u_cur += du; v_cur += dv;
                 zL += dz_dx; rL += dr_dx; gL += dg_dx; bL += db_dx;
@@ -294,6 +340,27 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
             u_cur = u_next; v_cur = v_next;
         }
     }
+}
+
+inline uint32_t extract_alpha(uint32_t argb) {
+    const uint32_t a = (argb >> 24) & 0xFFu;
+    return (a == 0u) ? 255u : a;
+}
+
+inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive) {
+    if (additive) {
+        uint32_t r = ((dst_rgb >> 16) & 0xFFu) + ((src_rgb >> 16) & 0xFFu);
+        uint32_t g = ((dst_rgb >> 8)  & 0xFFu) + ((src_rgb >> 8)  & 0xFFu);
+        uint32_t b = (dst_rgb & 0xFFu) + (src_rgb & 0xFFu);
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
+        return (r << 16) | (g << 8) | b;
+    }
+    const uint32_t ia = 255u - a;
+    const uint32_t rb = ((((src_rgb & 0x00FF00FFu) * a + (dst_rgb & 0x00FF00FFu) * ia) >> 8) & 0x00FF00FFu);
+    const uint32_t g  = ((((src_rgb & 0x0000FF00u) * a + (dst_rgb & 0x0000FF00u) * ia) >> 8) & 0x0000FF00u);
+    return rb | g;
 }
 
 } // namespace gpu::core::util
