@@ -55,7 +55,7 @@ constexpr uint32_t kFbOff     = 0x0400;
 constexpr uint32_t kCtbaOff   = 0x0800;
 constexpr uint32_t kBounceOff = 0x1000;
 
-bool ahci_exec_dma(AhciDev* d, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
+bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
     if (!d || d->port == 0 || phys_buf == 0 || byte_len == 0 || (byte_len & 511u) != 0) return false;
     const uint32_t nsecs = byte_len / 512u;
     if (nsecs == 0 || nsecs > 256u) return false;
@@ -99,42 +99,46 @@ bool ahci_exec_dma(AhciDev* d, bool is_write, uint64_t sector, uint64_t phys_buf
     for (int t = 0; t < 2000000; ++t) {
         if ((a_r32(d->port + 0x38) & 1u) == 0) {
             const uint32_t is = a_r32(d->port + 0x10);
+            if (is != 0) a_w32(d->port + 0x10, is); // Clear PxIS status bits
             if ((is & (1u << 30)) != 0) return false; // TFES error
             blk_mb();
             return true;
+        }
+        if ((t & 0x3FFF) == 0x3FFF) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 123));
         }
         blk_mb();
     }
     return false;
 }
 
-bool ahci_io_direct_batch(BlkDev* self, abi::IoRing& /*ring*/, const DirectReq* reqs, size_t count) {
+bool ahci_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
     auto* d = reinterpret_cast<AhciDev*>(self);
     bool all_ok = true;
     for (size_t i = 0; i < count; ++i) {
-        if (!ahci_exec_dma(d, reqs[i].is_write, reqs[i].sector, reqs[i].phys_buf, reqs[i].byte_len)) {
+        if (!ahci_exec_dma(d, ring, reqs[i].is_write, reqs[i].sector, reqs[i].phys_buf, reqs[i].byte_len)) {
             all_ok = false;
         }
     }
     return all_ok;
 }
 
-bool ahci_read_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, char* out_buf, size_t len) {
+bool ahci_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
     auto* d = reinterpret_cast<AhciDev*>(self);
-    if (!ahci_exec_dma(d, false, sector, d->dma_pa + kBounceOff, 512)) return false;
+    if (!ahci_exec_dma(d, ring, false, sector, d->dma_pa + kBounceOff, 512)) return false;
     const auto* src = reinterpret_cast<const volatile char*>(d->dma_va + kBounceOff);
     const size_t n = (len > 512) ? 512 : len;
     for (size_t i = 0; i < n; ++i) out_buf[i] = src[i];
     return true;
 }
 
-bool ahci_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, const char* in_buf, size_t len) {
+bool ahci_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) {
     auto* d = reinterpret_cast<AhciDev*>(self);
     auto* dst = reinterpret_cast<volatile char*>(d->dma_va + kBounceOff);
     const size_t n = (len > 512) ? 512 : len;
     for (size_t i = 0; i < n; ++i) dst[i] = in_buf[i];
     for (size_t i = n; i < 512; ++i) dst[i] = 0;
-    return ahci_exec_dma(d, true, sector, d->dma_pa + kBounceOff, 512);
+    return ahci_exec_dma(d, ring, true, sector, d->dma_pa + kBounceOff, 512);
 }
 
 } // namespace

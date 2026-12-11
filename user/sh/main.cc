@@ -1954,7 +1954,47 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                             has_sub(fcat, "hello from real Linux ext2!"));
             }
 
-            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok);
+            // 11. Exercise ext2 double-indirect block (i_block[13]) at offset 272 KiB (lbn=272), read back, unlink.
+            bool dind_ok = false;
+            {
+                static constexpr char kBigPath[] = "/ext2/dind.bin";
+                static constexpr char kMagic[] = "DIND-OK!";
+                int32_t dfd = abi::kErrAgain;
+                while (dfd == abi::kErrAgain) {
+                    dfd = usr::open(ring, kBigPath, abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc);
+                }
+                if (dfd >= 0) {
+                    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
+                                                reinterpret_cast<uintptr_t>(kMagic), sizeof(kMagic) - 1, 0, 254);
+                    wr.aux[1] = 272u * 1024u; // Logical block 272 -> i_block[13] double-indirect
+                    int32_t wn = abi::kErrAgain;
+                    while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wr);
+                    usr::close(ring, dfd);
+                    int32_t rfd = abi::kErrAgain;
+                    while (rfd == abi::kErrAgain) rfd = usr::open(ring, kBigPath, abi::kOpenRead);
+                    if (rfd >= 0) {
+                        shm_buf[2560] = '\0';
+                        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0,
+                                                    static_cast<uint32_t>(sizeof(kMagic) - 1), 0, 255);
+                        rd.flags = abi::kSqeFlagShm;
+                        rd.aux[0] = shm_id;
+                        rd.offset = 2560;
+                        rd.aux[1] = 272u * 1024u;
+                        int32_t rn = abi::kErrAgain;
+                        while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd);
+                        usr::close(ring, rfd);
+                        dind_ok = (wn == static_cast<int32_t>(sizeof(kMagic) - 1) &&
+                                   rn == static_cast<int32_t>(sizeof(kMagic) - 1) &&
+                                   shm_buf[2560] == 'D' && shm_buf[2561] == 'I' &&
+                                   shm_buf[2562] == 'N' && shm_buf[2563] == 'D' &&
+                                   shm_buf[2567] == '!');
+                    }
+                    int32_t ul = abi::kErrAgain;
+                    while (ul == abi::kErrAgain) ul = usr::unlink(ring, kBigPath);
+                }
+            }
+
+            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok);
         }
     }
 
