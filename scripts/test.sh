@@ -387,9 +387,10 @@ q35_out="$(timeout 20 qemu-system-x86_64 -machine q35 -smp 2 -nographic -no-rebo
     -device ide-hd,drive=hd0,bus=ide.0 \
     -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=none,id=esp0 \
     -device ide-hd,drive=esp0,bus=ide.1,bootindex=1 \
-    -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56 < /dev/null 2>&1 || true)"
+    -device pcie-root-port,id=rp0,slot=1 \
+    -netdev user,id=net0 -device e1000,netdev=net0,bus=rp0,mac=52:54:00:12:34:56 < /dev/null 2>&1 || true)"
 for pat in \
-    '\[acpi\] madt cpus=2 lapic=0xfee00000 ioapic=0xfec00000 iso0=2' \
+    '\[acpi\] madt cpus=2 lapic=0xfee00000 ioapic=0xfec00000 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK' \
     '\[sh\] ether_drv OK \(drv=e1000-drv' \

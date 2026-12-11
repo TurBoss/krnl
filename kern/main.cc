@@ -273,41 +273,40 @@ constexpr size_t kMaxPciDevices = 24;
 PciDevice g_pci_devs[kMaxPciDevices];
 size_t g_pci_dev_count = 0;
 
-void enumerate_pci_bus() {
-    g_pci_dev_count = 0;
-    if (!g_hal || !g_hal->pci_read32) return;
+void enumerate_pci_bus_num(uint8_t bus) {
+    if (!g_hal || !g_hal->pci_read32 || bus >= 16) return;
     for (uint8_t slot = 0; slot < 32 && g_pci_dev_count < kMaxPciDevices; ++slot) {
-        const uint32_t id0 = g_hal->pci_read32(0, slot, 0, abi::kPciRegVendorId);
+        const uint32_t id0 = g_hal->pci_read32(bus, slot, 0, abi::kPciRegVendorId);
         const uint16_t v0 = static_cast<uint16_t>(id0 & 0xFFFFu);
         if (v0 == 0xFFFFu || v0 == 0x0000u) continue;
-        const uint8_t hdr0 = static_cast<uint8_t>((g_hal->pci_read32(0, slot, 0, abi::kPciRegHeaderType) >> 16) & 0xFFu);
+        const uint8_t hdr0 = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, 0, abi::kPciRegHeaderType) >> 16) & 0xFFu);
         const uint8_t max_func = ((hdr0 & 0x80u) != 0) ? 8u : 1u;
         for (uint8_t func = 0; func < max_func && g_pci_dev_count < kMaxPciDevices; ++func) {
-            const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(0, slot, func, abi::kPciRegVendorId);
+            const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(bus, slot, func, abi::kPciRegVendorId);
             const uint16_t vend = static_cast<uint16_t>(id & 0xFFFFu);
             if (vend == 0xFFFFu || vend == 0x0000u) continue;
-            const uint32_t cmd_sts = g_hal->pci_read32(0, slot, func, abi::kPciRegCommand);
-            const uint32_t cls_reg = g_hal->pci_read32(0, slot, func, abi::kPciRegClassRev);
+            const uint32_t cmd_sts = g_hal->pci_read32(bus, slot, func, abi::kPciRegCommand);
+            const uint32_t cls_reg = g_hal->pci_read32(bus, slot, func, abi::kPciRegClassRev);
             const uint8_t hdr_type = static_cast<uint8_t>(
-                (g_hal->pci_read32(0, slot, func, abi::kPciRegHeaderType) >> 16) & 0x7Fu);
-            const uint32_t bar0 = g_hal->pci_read32(0, slot, func, abi::kPciRegBar0);
-            const uint32_t irq_reg = g_hal->pci_read32(0, slot, func, abi::kPciRegIrq);
+                (g_hal->pci_read32(bus, slot, func, abi::kPciRegHeaderType) >> 16) & 0x7Fu);
+            const uint32_t bar0 = g_hal->pci_read32(bus, slot, func, abi::kPciRegBar0);
+            const uint32_t irq_reg = g_hal->pci_read32(bus, slot, func, abi::kPciRegIrq);
             const uint32_t subsys = (hdr_type == 0)
-                ? g_hal->pci_read32(0, slot, func, abi::kPciRegSubsys) : 0u;
+                ? g_hal->pci_read32(bus, slot, func, abi::kPciRegSubsys) : 0u;
             const uint8_t caps_ptr = (((cmd_sts >> 16) & abi::kPciStsCapList) != 0)
-                ? static_cast<uint8_t>(g_hal->pci_read32(0, slot, func, abi::kPciRegCapPtr) & 0xFCu) : 0u;
+                ? static_cast<uint8_t>(g_hal->pci_read32(bus, slot, func, abi::kPciRegCapPtr) & 0xFCu) : 0u;
 
             const uint8_t bar0_is_io = static_cast<uint8_t>(bar0 & 1u);
             const uint32_t bar0_addr = bar0_is_io ? (bar0 & ~0x3u) : (bar0 & ~0xFu);
             uint32_t bar0_size = 0;
             if (hdr_type == 0 && bar0 != 0u && bar0 != 0xFFFFFFFFu && g_hal->pci_write32) {
                 const uint32_t saved_cmd = cmd_sts & 0xFFFFu;
-                g_hal->pci_write32(0, slot, func, abi::kPciRegCommand,
+                g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand,
                                    saved_cmd & ~static_cast<uint32_t>(abi::kPciCmdIoSpace | abi::kPciCmdMemSpace));
-                g_hal->pci_write32(0, slot, func, abi::kPciRegBar0, 0xFFFFFFFFu);
-                const uint32_t mask = g_hal->pci_read32(0, slot, func, abi::kPciRegBar0);
-                g_hal->pci_write32(0, slot, func, abi::kPciRegBar0, bar0);
-                g_hal->pci_write32(0, slot, func, abi::kPciRegCommand, saved_cmd);
+                g_hal->pci_write32(bus, slot, func, abi::kPciRegBar0, 0xFFFFFFFFu);
+                const uint32_t mask = g_hal->pci_read32(bus, slot, func, abi::kPciRegBar0);
+                g_hal->pci_write32(bus, slot, func, abi::kPciRegBar0, bar0);
+                g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand, saved_cmd);
                 if (bar0_is_io) {
                     const uint32_t m = mask & ~0x3u;
                     if (m != 0u && m != 0xFFFFFFFCu) bar0_size = (~m + 1u) & 0xFFFFu;
@@ -319,7 +318,7 @@ void enumerate_pci_bus() {
 
             PciDevice& d = g_pci_devs[g_pci_dev_count++];
             d = PciDevice{};
-            d.bus           = 0;
+            d.bus           = bus;
             d.slot          = slot;
             d.func          = func;
             d.irq           = static_cast<uint8_t>(irq_reg & 0xFFu);
@@ -337,9 +336,9 @@ void enumerate_pci_bus() {
             d.bar0          = bar0;
             d.bar0_addr     = bar0_addr;
             d.bar0_size     = bar0_size;
-            d.bar2_addr     = (hdr_type == 0) ? (g_hal->pci_read32(0, slot, func, 0x18) & ~0xFu) : 0u;
-            d.bar4_addr     = (hdr_type == 0) ? (g_hal->pci_read32(0, slot, func, 0x20) & ~0xFu) : 0u;
-            d.bar5_addr     = (hdr_type == 0) ? (g_hal->pci_read32(0, slot, func, 0x24) & ~0xFu) : 0u;
+            d.bar2_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x18) & ~0xFu) : 0u;
+            d.bar4_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x20) & ~0xFu) : 0u;
+            d.bar5_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x24) & ~0xFu) : 0u;
             d.owner_pid     = 0;
             d.virtio        = abi::VirtioPciCaps{};
             d.driver[0]     = '\0';
@@ -348,21 +347,21 @@ void enumerate_pci_bus() {
             if (vend == abi::kPciVendVirtio && caps_ptr != 0) {
                 uint8_t cp = caps_ptr;
                 for (int hops = 0; hops < 24 && cp >= 0x40u; ++hops) {
-                    const uint32_t w0 = g_hal->pci_read32(0, slot, func, cp);
+                    const uint32_t w0 = g_hal->pci_read32(bus, slot, func, cp);
                     const uint8_t cap_id = static_cast<uint8_t>(w0 & 0xFFu);
                     const uint8_t next   = static_cast<uint8_t>((w0 >> 8) & 0xFCu);
                     const uint8_t cfg_ty = static_cast<uint8_t>((w0 >> 24) & 0xFFu);
                     if (cap_id == abi::kPciCapIdVendor) {
-                        const uint32_t w1 = g_hal->pci_read32(0, slot, func, static_cast<uint8_t>(cp + 4));
+                        const uint32_t w1 = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 4));
                         const uint8_t bar = static_cast<uint8_t>(w1 & 0xFFu);
-                        const uint32_t off = g_hal->pci_read32(0, slot, func, static_cast<uint8_t>(cp + 8));
+                        const uint32_t off = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 8));
                         if (cfg_ty == abi::kVirtioPciCapCommonCfg) {
                             d.virtio.bar_idx = bar;
                             d.virtio.common_off = off;
                             d.virtio.valid = 1;
                         } else if (cfg_ty == abi::kVirtioPciCapNotifyCfg) {
                             d.virtio.notify_off = off;
-                            d.virtio.notify_mult = g_hal->pci_read32(0, slot, func, static_cast<uint8_t>(cp + 16));
+                            d.virtio.notify_mult = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 16));
                         } else if (cfg_ty == abi::kVirtioPciCapIsrCfg) {
                             d.virtio.isr_off = off;
                         } else if (cfg_ty == abi::kVirtioPciCapDeviceCfg) {
@@ -373,8 +372,21 @@ void enumerate_pci_bus() {
                     cp = next;
                 }
             }
+
+            // Recurse into PCI-to-PCI / PCIe Root Port bridges (Header Type 1, class 06:04).
+            if (hdr_type == 1 && d.cls == 0x06u && d.sub == 0x04u) {
+                const uint8_t sec_bus = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, func, 0x18) >> 8) & 0xFFu);
+                if (sec_bus > bus && sec_bus < 16) {
+                    enumerate_pci_bus_num(sec_bus);
+                }
+            }
         }
     }
+}
+
+void enumerate_pci_bus() {
+    g_pci_dev_count = 0;
+    enumerate_pci_bus_num(0);
 }
 
 struct FdEntry {

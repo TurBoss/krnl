@@ -131,6 +131,8 @@ inline void io_wait() { outb(0x80, 0); }
 
 uint64_t g_acpi_lapic_addr = 0;
 uint64_t g_ioapic_base = 0;
+uint64_t g_pcie_ecam_base = 0;
+uint8_t  g_pcie_ecam_end_bus = 0;
 uint32_t g_acpi_cpu_count = 0;
 uint8_t  g_acpi_cpu_apic_ids[hal::kMaxCpus]{};
 uint32_t g_irq_to_gsi[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
@@ -180,6 +182,7 @@ void probe_acpi_madt(EfiSystemTable* st) {
 
     const uint8_t rev = rsdp[15];
     const uint8_t* madt = nullptr;
+    const uint8_t* mcfg = nullptr;
     if (rev >= 2) {
         uint64_t xsdt_pa = 0;
         for (int i = 0; i < 8; ++i) xsdt_pa |= static_cast<uint64_t>(rsdp[24 + i]) << (i * 8);
@@ -192,12 +195,13 @@ void probe_acpi_madt(EfiSystemTable* st) {
                 for (int i = 0; i < 8; ++i) pa |= static_cast<uint64_t>(xsdt[off + i]) << (i * 8);
                 if (pa != 0 && pa < 0x1000000000ULL) {
                     const auto* h = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
-                    if (h[0] == 'A' && h[1] == 'P' && h[2] == 'I' && h[3] == 'C') { madt = h; break; }
+                    if (h[0] == 'A' && h[1] == 'P' && h[2] == 'I' && h[3] == 'C') madt = h;
+                    if (h[0] == 'M' && h[1] == 'C' && h[2] == 'F' && h[3] == 'G') mcfg = h;
                 }
             }
         }
     }
-    if (!madt) {
+    if (!madt || !mcfg) {
         uint32_t rsdt_pa = 0;
         for (int i = 0; i < 4; ++i) rsdt_pa |= static_cast<uint32_t>(rsdp[16 + i]) << (i * 8);
         if (rsdt_pa != 0) {
@@ -209,8 +213,21 @@ void probe_acpi_madt(EfiSystemTable* st) {
                 for (int i = 0; i < 4; ++i) pa |= static_cast<uint32_t>(rsdt[off + i]) << (i * 8);
                 if (pa != 0) {
                     const auto* h = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
-                    if (h[0] == 'A' && h[1] == 'P' && h[2] == 'I' && h[3] == 'C') { madt = h; break; }
+                    if (!madt && h[0] == 'A' && h[1] == 'P' && h[2] == 'I' && h[3] == 'C') madt = h;
+                    if (!mcfg && h[0] == 'M' && h[1] == 'C' && h[2] == 'F' && h[3] == 'G') mcfg = h;
                 }
+            }
+        }
+    }
+    if (mcfg) {
+        uint32_t clen = 0;
+        for (int i = 0; i < 4; ++i) clen |= static_cast<uint32_t>(mcfg[4 + i]) << (i * 8);
+        if (clen >= 60) {
+            uint64_t ecam = 0;
+            for (int i = 0; i < 8; ++i) ecam |= static_cast<uint64_t>(mcfg[44 + i]) << (i * 8);
+            if (ecam != 0 && ecam < 0x1000000000ULL) {
+                g_pcie_ecam_base = ecam;
+                g_pcie_ecam_end_bus = mcfg[55];
             }
         }
     }
@@ -419,9 +436,15 @@ void init_paging() {
             g_kern_pdpt[g] = (g << 30) | kPresent | kRw | kPs2M | kGlobal;
         }
     }
-    // Mark Local APIC (0xFEE00000) and IOAPIC (0xFEC00000) 2 MiB MMIO windows uncacheable (PCD).
+    // Mark Local APIC (0xFEE00000), IOAPIC (0xFEC00000), and PCIe ECAM (<4 GiB) uncacheable (PCD).
     g_kern_pd[3][(0xFEE00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
     g_kern_pd[3][(0xFEC00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
+    if (g_pcie_ecam_base != 0 && g_pcie_ecam_base < 0x100000000ULL) {
+        for (uint64_t b = 0; b < 8; ++b) {
+            const uint64_t a = g_pcie_ecam_base + (b << 21);
+            if (a < 0x100000000ULL) g_kern_pd[a >> 30][(a >> 21) & 511u] |= kPcd;
+        }
+    }
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     uint64_t cr4 = 0;
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
@@ -975,6 +998,14 @@ inline uint32_t inl(uint16_t port) {
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    if (g_pcie_ecam_base != 0 && bus <= g_pcie_ecam_end_bus && bus < 16) {
+        const uintptr_t addr = static_cast<uintptr_t>(g_pcie_ecam_base) |
+                               (static_cast<uintptr_t>(bus) << 20) |
+                               (static_cast<uintptr_t>(slot) << 15) |
+                               (static_cast<uintptr_t>(func) << 12) |
+                               (static_cast<uintptr_t>(offset) & 0xFCu);
+        return *reinterpret_cast<const volatile uint32_t*>(addr);
+    }
     const uint32_t addr = (1u << 31) |
                           (static_cast<uint32_t>(bus) << 16) |
                           (static_cast<uint32_t>(slot) << 11) |
@@ -985,6 +1016,15 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
 }
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
+    if (g_pcie_ecam_base != 0 && bus <= g_pcie_ecam_end_bus && bus < 16) {
+        const uintptr_t addr = static_cast<uintptr_t>(g_pcie_ecam_base) |
+                               (static_cast<uintptr_t>(bus) << 20) |
+                               (static_cast<uintptr_t>(slot) << 15) |
+                               (static_cast<uintptr_t>(func) << 12) |
+                               (static_cast<uintptr_t>(offset) & 0xFCu);
+        *reinterpret_cast<volatile uint32_t*>(addr) = val;
+        return;
+    }
     const uint32_t addr = (1u << 31) |
                           (static_cast<uint32_t>(bus) << 16) |
                           (static_cast<uint32_t>(slot) << 11) |
@@ -1190,6 +1230,10 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         put_s(" lapic="); put_x(g_acpi_lapic_addr);
         put_s(" ioapic="); put_x(g_ioapic_base);
         put_s(" iso0="); put_u(g_irq_to_gsi[0]);
+        if (g_pcie_ecam_base != 0) {
+            put_s(" ecam="); put_x(g_pcie_ecam_base);
+            put_s(" buses=0.."); put_u(g_pcie_ecam_end_bus);
+        }
         put_s("\n");
     }
 
