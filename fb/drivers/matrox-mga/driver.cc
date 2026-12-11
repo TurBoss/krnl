@@ -1,0 +1,497 @@
+#include "abi/font8x8.h"
+#include "drivers/fb_drv.h"
+
+// Native Matrox MGA (G200 / G400 / G450 / G550) KMS Modesetting & Hardware 2D Acceleration Driver.
+// Register layout & sequences verified against Linux matroxfb_accel.c, mgag200_mode.c, and mga_drv.h.
+// BAR0 = VRAM linear framebuffer aperture (up to 16 MiB mapped); BAR1 = 16 KiB MMIO control registers
+// (0x0000..0x1BFF ILOAD/DMAWIN, 0x1C00..0x1DFF 2D/3D Drawing Engine, 0x1E00..0x1FFF Status/WARP,
+//  0x1FC0..0x1FDF VGA/CRTC/CRTCEXT, 0x2CB4..0x2CB8 SRCORG/DSTORG, 0x3C00..0x3C0F MGA1064 RAMDAC).
+
+namespace fb {
+namespace {
+
+// --- MMIO Register Offsets (BAR1) ---
+constexpr uintptr_t kMgaIload       = 0x0000; // Pseudo-DMA / ILOAD aperture (also 3D DMAWIN)
+constexpr uintptr_t kMgaDwgCtl      = 0x1C00; // Drawing Control
+constexpr uintptr_t kMgaMAccess     = 0x1C04; // Memory Access (pixel depth)
+constexpr uintptr_t kMgaPlnWt       = 0x1C1C; // Plane Write Mask
+constexpr uintptr_t kMgaBCol        = 0x1C20; // Background Color
+constexpr uintptr_t kMgaFCol        = 0x1C24; // Foreground Color
+constexpr uintptr_t kMgaSgn         = 0x1C58; // Sign register (blit direction)
+constexpr uintptr_t kMgaAr0         = 0x1C60; // Address Register 0
+constexpr uintptr_t kMgaAr3         = 0x1C6C; // Address Register 3
+constexpr uintptr_t kMgaAr5         = 0x1C74; // Address Register 5 (source pitch)
+constexpr uintptr_t kMgaCxBndry     = 0x1C80; // Clipping X Boundary
+constexpr uintptr_t kMgaFxBndry     = 0x1C84; // Fill X Boundary
+constexpr uintptr_t kMgaYDstLen     = 0x1C88; // Y Destination & Length
+constexpr uintptr_t kMgaPitch       = 0x1C8C; // Destination Pitch (in pixels)
+constexpr uintptr_t kMgaYDstOrg     = 0x1C94; // Y Destination Origin (legacy)
+constexpr uintptr_t kMgaYTop        = 0x1C98; // Clipping Y Top
+constexpr uintptr_t kMgaYBot        = 0x1C9C; // Clipping Y Bottom
+constexpr uintptr_t kMgaExec        = 0x0100; // OR with drawing register to trigger execution
+
+constexpr uintptr_t kMgaFifoStatus  = 0x1E10; // Low 8 bits = free FIFO slots
+constexpr uintptr_t kMgaStatus      = 0x1E14; // Bit 16 (0x10000) = Drawing Engine Busy
+constexpr uintptr_t kMgaOpMode      = 0x1E54; // Operating Mode / Endian Swapper
+
+// VGA / CRTC / CRTCEXT / RAMDAC registers (MMIO mapped inside BAR1)
+constexpr uintptr_t kMgaMiscOut     = 0x1FC2;
+constexpr uintptr_t kMgaSeqIndex    = 0x1FC4;
+constexpr uintptr_t kMgaSeqData     = 0x1FC5;
+constexpr uintptr_t kMgaMiscIn      = 0x1FCC;
+constexpr uintptr_t kMgaCrtcIndex   = 0x1FD4;
+constexpr uintptr_t kMgaCrtcData    = 0x1FD5;
+constexpr uintptr_t kMgaInsts1      = 0x1FDA;
+constexpr uintptr_t kMgaExtVgaIdx   = 0x1FDE;
+constexpr uintptr_t kMgaExtVgaData  = 0x1FDF;
+
+// G200 / G400 / G550 linear VRAM origin registers (byte offset in VRAM)
+constexpr uintptr_t kMgaSrcOrg      = 0x2CB4;
+constexpr uintptr_t kMgaDstOrg      = 0x2CB8;
+
+// MGA1064 integrated RAMDAC (indexed via 0x3C00 / 0x3C0A)
+constexpr uintptr_t kMgaDacIdx      = 0x3C00;
+constexpr uintptr_t kMgaDacData     = 0x3C0A;
+constexpr uint8_t   kDacXMulCtrl    = 0x19;
+constexpr uint8_t   kDacXPixPllCM   = 0x4C;
+constexpr uint8_t   kDacXPixPllCN   = 0x4D;
+constexpr uint8_t   kDacXPixPllCP   = 0x4E;
+
+// DWGCTL flags (matroxfb_base.h)
+constexpr uint32_t kDwgTrap         = 0x00000004u;
+constexpr uint32_t kDwgBitBlt       = 0x00000008u;
+constexpr uint32_t kDwgILoad        = 0x00000009u;
+constexpr uint32_t kDwgLinear       = 0x00000080u;
+constexpr uint32_t kDwgSolid        = 0x00000800u;
+constexpr uint32_t kDwgArZero       = 0x00001000u;
+constexpr uint32_t kDwgSgnZero      = 0x00002000u;
+constexpr uint32_t kDwgShiftZero    = 0x00004000u;
+constexpr uint32_t kDwgReplace      = 0x000C0000u;
+constexpr uint32_t kDwgBfCol        = 0x04000000u;
+constexpr uint32_t kDwgBMonoWf      = 0x08000000u;
+
+struct MgaDev {
+    FbDev     base;
+    uintptr_t mmio = 0;
+    uint16_t  device_id = 0;
+    uint32_t  scanout_vram_off = 0;
+    uint32_t  cur_pitch_px = 0;
+};
+
+MgaDev g_mga{};
+
+inline void mga_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+inline uint8_t r8(uintptr_t mmio, uintptr_t off) {
+    return *reinterpret_cast<volatile uint8_t*>(mmio + off);
+}
+inline uint32_t r32(uintptr_t mmio, uintptr_t off) {
+    return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off));
+}
+inline void w8(uintptr_t mmio, uintptr_t off, uint8_t v) {
+    *reinterpret_cast<volatile uint8_t*>(mmio + off) = v;
+    mga_mb();
+}
+inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
+    *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
+    mga_mb();
+}
+
+inline uint8_t r_crtc(uintptr_t mmio, uint8_t idx) {
+    w8(mmio, kMgaCrtcIndex, idx);
+    return r8(mmio, kMgaCrtcData);
+}
+inline void w_crtc(uintptr_t mmio, uint8_t idx, uint8_t val) {
+    w8(mmio, kMgaCrtcIndex, idx);
+    w8(mmio, kMgaCrtcData, val);
+}
+inline uint8_t r_ecrt(uintptr_t mmio, uint8_t idx) {
+    w8(mmio, kMgaExtVgaIdx, idx);
+    return r8(mmio, kMgaExtVgaData);
+}
+inline void w_ecrt(uintptr_t mmio, uint8_t idx, uint8_t val) {
+    w8(mmio, kMgaExtVgaIdx, idx);
+    w8(mmio, kMgaExtVgaData, val);
+}
+inline void w_seq(uintptr_t mmio, uint8_t idx, uint8_t val) {
+    w8(mmio, kMgaSeqIndex, idx);
+    w8(mmio, kMgaSeqData, val);
+}
+inline void w_dac(uintptr_t mmio, uint8_t idx, uint8_t val) {
+    w8(mmio, kMgaDacIdx, idx);
+    w8(mmio, kMgaDacData, val);
+}
+
+inline void mga_fifo(uintptr_t mmio, uint32_t slots) {
+    for (uint32_t spin = 0; spin < 200000u; ++spin) {
+        if ((r32(mmio, kMgaFifoStatus) & 0xFFu) >= slots) return;
+    }
+}
+
+void mga_wait_idle_mmio(uintptr_t mmio) {
+    (void)r32(mmio, kMgaStatus);
+    for (uint32_t spin = 0; spin < 1000000u; ++spin) {
+        if ((r32(mmio, kMgaStatus) & 0x10000u) == 0u) return;
+    }
+}
+
+void mga_wait_idle(FbDev* self) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    mga_wait_idle_mmio(m->mmio);
+}
+
+void mga_init_2d(MgaDev* m) {
+    const uintptr_t mmio = m->mmio;
+    mga_wait_idle_mmio(mmio);
+    mga_fifo(mmio, 10);
+    w32(mmio, kMgaPitch, m->cur_pitch_px);
+    w32(mmio, kMgaYDstOrg, 0u);
+    w32(mmio, kMgaPlnWt, 0xFFFFFFFFu);
+    w32(mmio, kMgaSrcOrg, 0u);
+    w32(mmio, kMgaDstOrg, 0u);
+    w32(mmio, kMgaOpMode, 0x00000004u); // Little-endian DMA_BLIT
+    w32(mmio, kMgaCxBndry, 0xFFFF0000u);
+    w32(mmio, kMgaYTop, 0u);
+    w32(mmio, kMgaYBot, 0x01FFFFFFu);
+    w32(mmio, kMgaMAccess, 0x00000002u); // 32-bpp (PW32)
+}
+
+// --- Hardware KMS Modesetting (CRTC + CRTCEXT + MGA1064 Pixel PLL C) ---
+
+struct VesaMode {
+    uint32_t w, h, pixclk_khz;
+    uint32_t hsync_start, hsync_end, htotal;
+    uint32_t vsync_start, vsync_end, vtotal;
+    bool nhsync, nvsync;
+};
+
+constexpr VesaMode kVesaModes[] = {
+    {  640,  480,  25175,  656,  752,  800,  490,  492,  525, true,  true  },
+    {  800,  600,  40000,  840,  968, 1056,  601,  605,  628, false, false },
+    { 1024,  768,  65000, 1048, 1184, 1344,  771,  777,  806, true,  true  },
+    { 1280, 1024, 108000, 1328, 1440, 1688, 1025, 1028, 1066, false, false },
+};
+
+void mga_program_pixpllc(MgaDev* m, uint32_t clock_khz) {
+    // G400/G450/G550 reference clock = 27.0 MHz; G200 = 14.318 MHz (mgag200_g200.c).
+    const uint32_t ref_clk = (m->device_id == abi::kPciDevMatroxG200) ? 14318u : 27000u;
+    const uint32_t vco_min = 50000u;
+    uint32_t testp = 0;
+    while (testp < 8u && (clock_khz * (testp + 1u)) < vco_min) {
+        testp = (testp << 1) | 1u;
+    }
+    const uint32_t p = testp + 1u;
+    const uint32_t target_vco = clock_khz * p;
+    uint32_t best_delta = 0xFFFFFFFFu;
+    uint32_t best_m = 1u, best_n = 8u;
+    for (uint32_t tm = 1u; tm <= 31u; ++tm) {
+        for (uint32_t tn = 7u; tn <= 127u; ++tn) {
+            const uint32_t fvco = (ref_clk * (tn + 1u)) / (tm + 1u);
+            const uint32_t d = (fvco >= target_vco) ? (fvco - target_vco) : (target_vco - fvco);
+            if (d < best_delta) {
+                best_delta = d;
+                best_m = tm + 1u;
+                best_n = tn + 1u;
+            }
+        }
+    }
+    const uint32_t fvco = (ref_clk * best_n) / best_m;
+    uint8_t s = 3u;
+    if (fvco < 100000u) s = 0u;
+    else if (fvco < 140000u) s = 1u;
+    else if (fvco < 180000u) s = 2u;
+
+    uint8_t misc = r8(m->mmio, kMgaMiscIn);
+    misc = static_cast<uint8_t>((misc & ~0x0Cu) | 0x08u); // Select MGA Pixel PLL C
+    w8(m->mmio, kMgaMiscOut, misc);
+
+    w_dac(m->mmio, kDacXPixPllCM, static_cast<uint8_t>(best_m - 1u));
+    w_dac(m->mmio, kDacXPixPllCN, static_cast<uint8_t>(best_n - 1u));
+    w_dac(m->mmio, kDacXPixPllCP, static_cast<uint8_t>((s << 3) | (p - 1u)));
+}
+
+bool mga_hw_set_scanout(FbDev* self, uint32_t vram_off) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (vram_off >= m->base.vram_bytes) return false;
+    if (vram_off != m->scanout_vram_off) {
+        // Wait briefly for vertical retrace (INSTS1 bit 3) for tear-free page flip.
+        for (uint32_t spin = 0; spin < 100000u; ++spin) {
+            if ((r8(m->mmio, kMgaInsts1) & 0x08u) != 0u) break;
+        }
+    }
+    // mgag200_set_startadd(): startadd = byte_offset / 8; CRTCEXT0 written last to latch.
+    const uint32_t startadd = vram_off / 8u;
+    const uint8_t crtcc = static_cast<uint8_t>((startadd >> 8) & 0xFFu);
+    const uint8_t crtcd = static_cast<uint8_t>(startadd & 0xFFu);
+    uint8_t crtcext0 = r_ecrt(m->mmio, 0x00);
+    crtcext0 &= 0xB0u;
+    crtcext0 |= static_cast<uint8_t>(((startadd >> 14) & 0x40u) | ((startadd >> 16) & 0x0Fu));
+    w_crtc(m->mmio, 0x0C, crtcc);
+    w_crtc(m->mmio, 0x0D, crtcd);
+    w_ecrt(m->mmio, 0x00, crtcext0);
+    m->scanout_vram_off = vram_off;
+    return true;
+}
+
+bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (bpp != 32u) return false;
+    // If already in the requested mode, just ensure scanout origin & 2D engine are synced.
+    if (m->base.width == width && m->base.height == height && m->base.bpp == bpp) {
+        mga_init_2d(m);
+        return true;
+    }
+    const VesaMode* mode = nullptr;
+    for (const auto& vm : kVesaModes) {
+        if (vm.w == width && vm.h == height) { mode = &vm; break; }
+    }
+    if (!mode) return false;
+
+    const uintptr_t mmio = m->mmio;
+    mga_wait_idle_mmio(mmio);
+
+    // Unlock CRTC 0..7
+    w_seq(mmio, 0x02, 0x0Fu);
+    w_seq(mmio, 0x03, 0x00u);
+    w_seq(mmio, 0x04, 0x0Eu);
+    uint8_t crtc11 = r_crtc(mmio, 0x11);
+    w_crtc(mmio, 0x11, static_cast<uint8_t>(crtc11 & ~0x80u));
+
+    uint32_t hdispend = mode->w / 8u - 1u;
+    uint32_t hsyncstr = mode->hsync_start / 8u - 1u;
+    uint32_t hsyncend = mode->hsync_end / 8u - 1u;
+    uint32_t htotal   = mode->htotal / 8u - 1u;
+    if ((htotal & 0x07u) == 0x06u || (htotal & 0x07u) == 0x04u) ++htotal;
+    uint32_t hblkstr  = hdispend;
+    uint32_t hblkend  = htotal;
+
+    uint32_t vdispend = mode->h - 1u;
+    uint32_t vsyncstr = mode->vsync_start - 1u;
+    uint32_t vsyncend = mode->vsync_end - 1u;
+    uint32_t vtotal   = mode->vtotal - 2u;
+    uint32_t vblkstr  = vdispend;
+    uint32_t vblkend  = vtotal + 1u;
+    uint32_t linecomp = vdispend;
+
+    w_crtc(mmio, 0x00, static_cast<uint8_t>(htotal - 4u));
+    w_crtc(mmio, 0x01, static_cast<uint8_t>(hdispend));
+    w_crtc(mmio, 0x02, static_cast<uint8_t>(hblkstr));
+    w_crtc(mmio, 0x03, static_cast<uint8_t>((hblkend & 0x1Fu) | 0x80u));
+    w_crtc(mmio, 0x04, static_cast<uint8_t>(hsyncstr));
+    w_crtc(mmio, 0x05, static_cast<uint8_t>(((hblkend & 0x20u) << 2) | (hsyncend & 0x1Fu)));
+    w_crtc(mmio, 0x06, static_cast<uint8_t>(vtotal & 0xFFu));
+    w_crtc(mmio, 0x07, static_cast<uint8_t>(
+        ((vtotal & 0x100u) >> 8) | ((vdispend & 0x100u) >> 7) |
+        ((vsyncstr & 0x100u) >> 6) | ((vblkstr & 0x100u) >> 5) |
+        ((linecomp & 0x100u) >> 4) | ((vtotal & 0x200u) >> 4) |
+        ((vdispend & 0x200u) >> 3) | ((vsyncstr & 0x200u) >> 2)));
+    w_crtc(mmio, 0x09, static_cast<uint8_t>(((vblkstr & 0x200u) >> 4) | ((linecomp & 0x200u) >> 3)));
+    w_crtc(mmio, 0x10, static_cast<uint8_t>(vsyncstr & 0xFFu));
+    w_crtc(mmio, 0x11, static_cast<uint8_t>((vsyncend & 0x0Fu) | 0x20u));
+    w_crtc(mmio, 0x12, static_cast<uint8_t>(vdispend & 0xFFu));
+    w_crtc(mmio, 0x14, 0x00u);
+    w_crtc(mmio, 0x15, static_cast<uint8_t>(vblkstr & 0xFFu));
+    w_crtc(mmio, 0x16, static_cast<uint8_t>(vblkend & 0xFFu));
+    w_crtc(mmio, 0x17, 0xC3u);
+    w_crtc(mmio, 0x18, static_cast<uint8_t>(linecomp & 0xFFu));
+
+    const uint8_t crtcext1 = static_cast<uint8_t>(
+        (((htotal - 4u) & 0x100u) >> 8) | ((hblkstr & 0x100u) >> 7) |
+        ((hsyncstr & 0x100u) >> 6) | (hblkend & 0x40u));
+    const uint8_t crtcext2 = static_cast<uint8_t>(
+        ((vtotal & 0xC00u) >> 10) | ((vdispend & 0x400u) >> 8) |
+        ((vblkstr & 0xC00u) >> 7) | ((vsyncstr & 0xC00u) >> 5) |
+        ((linecomp & 0x400u) >> 3));
+    w_ecrt(mmio, 0x01, crtcext1);
+    w_ecrt(mmio, 0x02, crtcext2);
+    w_ecrt(mmio, 0x05, 0x00u);
+
+    // 32-bpp format: CRTCEXT3 MGAMODE (0x80) | scale=3 (32-bpp), DAC XMULCTRL=0x07 (32-bpp).
+    uint8_t crtcext3 = r_ecrt(mmio, 0x03);
+    crtcext3 = static_cast<uint8_t>((crtcext3 & ~0x07u) | 0x83u);
+    w_ecrt(mmio, 0x03, crtcext3);
+    w_dac(mmio, kDacXMulCtrl, 0x07u);
+
+    // Pitch in 16-byte units (CRTC 0x13 + CRTCEXT0 bits 5..4).
+    const uint32_t pitch = width * 4u;
+    const uint32_t offset = pitch / 16u;
+    w_crtc(mmio, 0x13, static_cast<uint8_t>(offset & 0xFFu));
+    uint8_t crtcext0 = r_ecrt(mmio, 0x00);
+    crtcext0 = static_cast<uint8_t>((crtcext0 & ~0x30u) | ((offset >> 4) & 0x30u));
+    w_ecrt(mmio, 0x00, crtcext0);
+
+    // Sync polarity + Pixel PLL C.
+    uint8_t misc = static_cast<uint8_t>(r8(mmio, kMgaMiscIn) | 0x01u);
+    if (mode->nhsync) misc |= 0x40u; else misc &= ~0x40u;
+    if (mode->nvsync) misc |= 0x80u; else misc &= ~0x80u;
+    w8(mmio, kMgaMiscOut, misc);
+    mga_program_pixpllc(m, mode->pixclk_khz);
+
+    m->base.width    = width;
+    m->base.height   = height;
+    m->base.bpp      = 32u;
+    m->base.pitch    = pitch;
+    m->base.fb_bytes = static_cast<size_t>(pitch) * height;
+    m->cur_pitch_px  = width;
+    mga_hw_set_scanout(self, 0u);
+    mga_init_2d(m);
+    return true;
+}
+
+// --- Hardware 2D Acceleration Engine ---
+
+bool mga_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                      uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (w == 0 || h == 0) return true;
+    const uintptr_t mmio = m->mmio;
+    mga_fifo(mmio, 8);
+    w32(mmio, kMgaMAccess, 0x00000002u);
+    w32(mmio, kMgaPitch, pitch_px);
+    w32(mmio, kMgaDstOrg, dst_vram_off);
+    w32(mmio, kMgaDwgCtl, kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
+    w32(mmio, kMgaFCol, rgb & 0x00FFFFFFu);
+    w32(mmio, kMgaFxBndry, ((x + w) << 16) | (x & 0xFFFFu));
+    w32(mmio, kMgaYDstLen | kMgaExec, (y << 16) | (h & 0xFFFFu));
+    mga_wait_idle_mmio(mmio);
+    return true;
+}
+
+bool mga_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+                    uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (w == 0 || h == 0) return true;
+    const uintptr_t mmio = m->mmio;
+    const uint32_t wm1 = w - 1u;
+    uint32_t start = 0, end = 0, y_dst = dy;
+
+    mga_fifo(mmio, 10);
+    w32(mmio, kMgaMAccess, 0x00000002u);
+    w32(mmio, kMgaPitch, pitch_px);
+    w32(mmio, kMgaSrcOrg, src_vram_off);
+    w32(mmio, kMgaDstOrg, dst_vram_off);
+
+    const bool forward = (dst_vram_off != src_vram_off) ||
+                         (dy < sy) || (dy == sy && dx <= sx);
+    if (forward) {
+        w32(mmio, kMgaDwgCtl, kDwgBitBlt | kDwgShiftZero | kDwgSgnZero | kDwgBfCol | kDwgReplace);
+        w32(mmio, kMgaAr5, pitch_px);
+        start = sy * pitch_px + sx;
+        end = start + wm1;
+    } else {
+        w32(mmio, kMgaDwgCtl, kDwgBitBlt | kDwgShiftZero | kDwgBfCol | kDwgReplace);
+        w32(mmio, kMgaSgn, 5u);
+        w32(mmio, kMgaAr5, static_cast<uint32_t>(-static_cast<int32_t>(pitch_px)));
+        end = (sy + h - 1u) * pitch_px + sx;
+        start = end + wm1;
+        y_dst = dy + h - 1u;
+    }
+    w32(mmio, kMgaAr0, end);
+    w32(mmio, kMgaAr3, start);
+    w32(mmio, kMgaFxBndry, ((dx + wm1) << 16) | (dx & 0xFFFFu));
+    w32(mmio, kMgaYDstLen | kMgaExec, (y_dst << 16) | (h & 0xFFFFu));
+    mga_wait_idle_mmio(mmio);
+    return true;
+}
+
+bool mga_hw_draw_text8x8(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                         uint32_t x, uint32_t y, uint32_t fg_rgb, uint32_t bg_rgb,
+                         const char* text, uint32_t len) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (len == 0 || y + 8u > m->base.height) return true;
+    const uintptr_t mmio = m->mmio;
+    volatile uint32_t* iload = reinterpret_cast<volatile uint32_t*>(mmio + kMgaIload);
+
+    // Hardware 1-bpp monochrome expansion via ILOAD (32x less PCI bus traffic than 32-bpp writes).
+    uint32_t done = 0;
+    while (done < len) {
+        const uint32_t gx = x + done * 8u;
+        if (gx + 8u > m->base.width) break;
+        uint32_t chunk = len - done;
+        const uint32_t max_fit = (m->base.width - gx) / 8u;
+        if (chunk > max_fit) chunk = max_fit;
+        if (chunk > 64u) chunk = 64u;
+        if (chunk == 0) break;
+
+        uint8_t bits[8u * 64u + 4u]{};
+        for (uint32_t r = 0; r < 8u; ++r) {
+            for (uint32_t i = 0; i < chunk; ++i) {
+                bits[r * chunk + i] = abi::lookup_glyph8x8(text[done + i])[r];
+            }
+        }
+        const uint32_t px_w = chunk * 8u;
+        const uint32_t words = (8u * chunk + 3u) / 4u;
+
+        mga_fifo(mmio, 10);
+        w32(mmio, kMgaMAccess, 0x00000002u);
+        w32(mmio, kMgaPitch, pitch_px);
+        w32(mmio, kMgaDstOrg, dst_vram_off);
+        w32(mmio, kMgaDwgCtl, kDwgILoad | kDwgSgnZero | kDwgShiftZero |
+                              kDwgBMonoWf | kDwgLinear | kDwgReplace);
+        w32(mmio, kMgaFCol, fg_rgb & 0x00FFFFFFu);
+        w32(mmio, kMgaBCol, bg_rgb & 0x00FFFFFFu);
+        w32(mmio, kMgaFxBndry, ((gx + px_w - 1u) << 16) | (gx & 0xFFFFu));
+        w32(mmio, kMgaAr0, 8u * px_w - 1u);
+        w32(mmio, kMgaAr3, 0u);
+        w32(mmio, kMgaYDstLen | kMgaExec, (y << 16) | 8u);
+
+        for (uint32_t w = 0; w < words; ++w) {
+            iload[0] = abi::cpu_to_le32(abi::rd_le32(bits + w * 4u));
+        }
+        mga_mb();
+        mga_wait_idle_mmio(mmio);
+        done += chunk;
+    }
+    return true;
+}
+
+} // namespace
+
+FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (pinfo.mmio_va == 0 || pinfo.mmio2_va == 0) return nullptr;
+
+    MgaDev& m = g_mga;
+    m = MgaDev{};
+    m.mmio      = static_cast<uintptr_t>(pinfo.mmio2_va);
+    m.device_id = pinfo.device;
+
+    const size_t mapped_vram = (pinfo.bar0_size != 0 && pinfo.bar0_size < 16u * 1024u * 1024u)
+        ? static_cast<size_t>(pinfo.bar0_size) : (16u * 1024u * 1024u);
+
+    m.base.name            = (pinfo.device == abi::kPciDevMatroxG400) ? "matrox-g400"
+                           : (pinfo.device == abi::kPciDevMatroxG200) ? "matrox-g200"
+                           : "matrox-mga";
+    m.base.hw_present      = true;
+    m.base.hw_2d_accel     = true;
+    m.base.hw_3d_accel     = false; // Next milestone: WARP / 3D pipeline
+    m.base.pixels          = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
+    m.base.vram_bytes      = mapped_vram;
+    m.base.hw_fill_rect    = mga_hw_fill_rect;
+    m.base.hw_blit_2d      = mga_hw_blit_2d;
+    m.base.hw_draw_text8x8 = mga_hw_draw_text8x8;
+    m.base.hw_set_mode     = mga_hw_set_mode;
+    m.base.hw_set_scanout  = mga_hw_set_scanout;
+    m.base.hw_wait_idle    = mga_wait_idle;
+
+    // Check if the bootloader already initialized a 32-bpp VBE mode so we adopt it seamlessly.
+    abi::FbBootInfo binfo{};
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                           reinterpret_cast<uintptr_t>(&binfo),
+                                           sizeof(binfo), 6, 111)) == 0 &&
+        binfo.present && binfo.width > 0 && binfo.height > 0 && binfo.bpp == 32u) {
+        m.base.width    = binfo.width;
+        m.base.height   = binfo.height;
+        m.base.pitch    = binfo.pitch;
+        m.base.bpp      = binfo.bpp;
+        m.base.fb_bytes = static_cast<size_t>(binfo.pitch) * binfo.height;
+        m.cur_pitch_px  = binfo.pitch / 4u;
+        mga_init_2d(&m);
+        return &m.base;
+    }
+
+    // No VBE mode active: natively modeset 1024x768x32@60Hz via CRTC + CRTCEXT + MGA1064 PLL.
+    if (!mga_hw_set_mode(&m.base, 1024u, 768u, 32u)) return nullptr;
+    return &m.base;
+}
+
+} // namespace fb

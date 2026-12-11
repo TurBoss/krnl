@@ -69,8 +69,9 @@ void fb_fill_rect(fb::FbDev* dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h
     if (x >= dev->width || y >= dev->height) return;
     if (x + w > dev->width) w = dev->width - x;
     if (y + h > dev->height) h = dev->height - y;
-    const uint32_t px = abi::cpu_to_le32(rgb & 0x00FFFFFFu);
     const uint32_t stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
+    if (dev->hw_fill_rect && dev->hw_fill_rect(dev, 0u, stride, x, y, w, h, rgb)) return;
+    const uint32_t px = abi::cpu_to_le32(rgb & 0x00FFFFFFu);
     for (uint32_t row = y; row < y + h; ++row) {
         volatile uint32_t* line = dev->pixels + row * stride;
         for (uint32_t col = x; col < x + w; ++col) {
@@ -86,6 +87,11 @@ void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb) {
         return;
     }
     const uint32_t stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
+    if (dev->hw_blit_2d &&
+        dev->hw_blit_2d(dev, 0u, 0u, stride, 0u, 0u, 0u, dy, dev->width, dev->height - dy)) {
+        fb_fill_rect(dev, 0, dev->height - dy, dev->width, dy, rgb);
+        return;
+    }
     for (uint32_t row = 0; row + dy < dev->height; ++row) {
         volatile uint32_t* dst = dev->pixels + row * stride;
         const volatile uint32_t* src = dev->pixels + (row + dy) * stride;
@@ -117,41 +123,52 @@ GemBo    g_gem_bos[kMaxGemBos];
 uint32_t g_next_gem_handle = 1;
 uint32_t g_active_crtc_handle = abi::kDrmHandleScanout;
 uint32_t g_drm_fence_seq = 0;
+uint32_t g_vram_next_off = 0;
 abi::DrmResp g_last_drm_resp{};
 
 struct SurfaceView {
     volatile uint32_t* pixels = nullptr;
-    uint32_t width  = 0;
-    uint32_t height = 0;
-    uint32_t stride = 0; // pixels per row
+    uint32_t width    = 0;
+    uint32_t height   = 0;
+    uint32_t stride   = 0; // pixels per row
+    uint32_t vram_off = 0;
+    bool     is_vram  = false;
 };
 
 bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out) {
     if (!dev || !dev->pixels) return false;
     if (handle == abi::kDrmHandleScanout) {
-        out->pixels = dev->pixels;
-        out->width  = dev->width;
-        out->height = dev->height;
-        out->stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
+        out->pixels   = dev->pixels;
+        out->width    = dev->width;
+        out->height   = dev->height;
+        out->stride   = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
+        out->vram_off = 0u;
+        out->is_vram  = dev->hw_present;
         return true;
     }
     for (size_t i = 0; i < kMaxGemBos; ++i) {
         if (g_gem_bos[i].used && g_gem_bos[i].handle == handle && g_gem_bos[i].pixels) {
-            out->pixels = g_gem_bos[i].pixels;
-            out->width  = g_gem_bos[i].width;
-            out->height = g_gem_bos[i].height;
-            out->stride = (g_gem_bos[i].pitch >= g_gem_bos[i].width * 4u)
-                              ? (g_gem_bos[i].pitch / 4u) : g_gem_bos[i].width;
+            out->pixels   = g_gem_bos[i].pixels;
+            out->width    = g_gem_bos[i].width;
+            out->height   = g_gem_bos[i].height;
+            out->stride   = (g_gem_bos[i].pitch >= g_gem_bos[i].width * 4u)
+                                ? (g_gem_bos[i].pitch / 4u) : g_gem_bos[i].width;
+            out->vram_off = g_gem_bos[i].vram_off;
+            out->is_vram  = ((g_gem_bos[i].flags & (abi::kGemFlagVram | abi::kGemFlagScanout)) != 0u) && dev->hw_present;
             return true;
         }
     }
     return false;
 }
 
-void surf_fill_rect(const SurfaceView& s, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+void surf_fill_rect(fb::FbDev* dev, const SurfaceView& s, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     if (!s.pixels || x >= s.width || y >= s.height) return;
     if (x + w > s.width) w = s.width - x;
     if (y + h > s.height) h = s.height - y;
+    if (s.is_vram && dev->hw_fill_rect &&
+        dev->hw_fill_rect(dev, s.vram_off, s.stride, x, y, w, h, rgb)) {
+        return;
+    }
     const uint32_t px = abi::cpu_to_le32(rgb & 0x00FFFFFFu);
     for (uint32_t row = y; row < y + h; ++row) {
         volatile uint32_t* line = s.pixels + row * s.stride;
@@ -161,7 +178,7 @@ void surf_fill_rect(const SurfaceView& s, uint32_t x, uint32_t y, uint32_t w, ui
     }
 }
 
-void surf_blit_2d(const SurfaceView& dst, const SurfaceView& src,
+void surf_blit_2d(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView& src,
                   uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     if (!dst.pixels || !src.pixels) return;
     if (dx >= dst.width || dy >= dst.height || sx >= src.width || sy >= src.height) return;
@@ -169,6 +186,10 @@ void surf_blit_2d(const SurfaceView& dst, const SurfaceView& src,
     if (sx + w > src.width)  w = src.width - sx;
     if (dy + h > dst.height) h = dst.height - dy;
     if (sy + h > src.height) h = src.height - sy;
+    if (dst.is_vram && src.is_vram && dst.stride == src.stride && dev->hw_blit_2d &&
+        dev->hw_blit_2d(dev, dst.vram_off, src.vram_off, dst.stride, dx, dy, sx, sy, w, h)) {
+        return;
+    }
     for (uint32_t row = 0; row < h; ++row) {
         volatile uint32_t* dline = dst.pixels + (dy + row) * dst.stride + dx;
         const volatile uint32_t* sline = src.pixels + (sy + row) * src.stride + sx;
@@ -178,9 +199,13 @@ void surf_blit_2d(const SurfaceView& dst, const SurfaceView& src,
     }
 }
 
-void surf_draw_text8x8(const SurfaceView& s, uint32_t x, uint32_t y,
+void surf_draw_text8x8(fb::FbDev* dev, const SurfaceView& s, uint32_t x, uint32_t y,
                        uint32_t fg_rgb, uint32_t bg_rgb, const char* text, uint32_t len) {
     if (!s.pixels || y + 8u > s.height) return;
+    if (s.is_vram && dev->hw_draw_text8x8 &&
+        dev->hw_draw_text8x8(dev, s.vram_off, s.stride, x, y, fg_rgb, bg_rgb, text, len)) {
+        return;
+    }
     const uint32_t fg = abi::cpu_to_le32(fg_rgb & 0x00FFFFFFu);
     const uint32_t bg = abi::cpu_to_le32(bg_rgb & 0x00FFFFFFu);
     for (uint32_t i = 0; i < len; ++i) {
@@ -220,12 +245,12 @@ int32_t exec_drm_cs(fb::FbDev* dev, const uint8_t* cs, size_t cs_bytes) {
         } else if (op == abi::GpuCmdOp::kFillRect && words >= 7u) {
             SurfaceView dst{};
             if (resolve_surface(dev, arg(1), &dst)) {
-                surf_fill_rect(dst, arg(2), arg(3), arg(4), arg(5), arg(6));
+                surf_fill_rect(dev, dst, arg(2), arg(3), arg(4), arg(5), arg(6));
             }
         } else if (op == abi::GpuCmdOp::kBlit2d && words >= 9u) {
             SurfaceView dst{}, src{};
             if (resolve_surface(dev, arg(1), &dst) && resolve_surface(dev, arg(2), &src)) {
-                surf_blit_2d(dst, src, arg(3), arg(4), arg(5), arg(6), arg(7), arg(8));
+                surf_blit_2d(dev, dst, src, arg(3), arg(4), arg(5), arg(6), arg(7), arg(8));
             }
         } else if (op == abi::GpuCmdOp::kDrawText8x8 && words >= 7u) {
             SurfaceView dst{};
@@ -233,17 +258,19 @@ int32_t exec_drm_cs(fb::FbDev* dev, const uint8_t* cs, size_t cs_bytes) {
             const size_t text_off = off + 7u * 4u;
             if (text_off + tlen <= off + static_cast<size_t>(words) * 4u &&
                 resolve_surface(dev, arg(1), &dst)) {
-                surf_draw_text8x8(dst, arg(2), arg(3), arg(4), arg(5),
+                surf_draw_text8x8(dev, dst, arg(2), arg(3), arg(4), arg(5),
                                   reinterpret_cast<const char*>(cs + text_off), tlen);
             }
         } else if (op == abi::GpuCmdOp::kPresent && words >= 6u) {
             SurfaceView dst{}, src{};
             if (resolve_surface(dev, abi::kDrmHandleScanout, &dst) &&
                 resolve_surface(dev, arg(1), &src)) {
-                if (src.pixels != dst.pixels) {
+                if (src.is_vram && dev->hw_set_scanout) {
+                    dev->hw_set_scanout(dev, src.vram_off);
+                } else if (src.pixels != dst.pixels) {
                     const uint32_t w = arg(4) ? arg(4) : src.width;
                     const uint32_t h = arg(5) ? arg(5) : src.height;
-                    surf_blit_2d(dst, src, arg(2), arg(3), arg(2), arg(3), w, h);
+                    surf_blit_2d(dev, dst, src, arg(2), arg(3), arg(2), arg(3), w, h);
                 }
             }
         }
@@ -268,21 +295,23 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, const char* buf, size_t l
     resp.height = dev->height;
     resp.pitch = dev->pitch;
     resp.bpp = dev->bpp;
-    resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel;
+    resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel |
+                (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
 
+    const size_t vram_total = dev->vram_bytes ? dev->vram_bytes : dev->fb_bytes;
     const auto op = static_cast<abi::DrmOp>(req.op);
     if (op == abi::DrmOp::kGetResources) {
         resp.status = 0;
         resp.handle = g_active_crtc_handle;
-        resp.size = static_cast<uint32_t>(dev->fb_bytes);
+        resp.size = static_cast<uint32_t>(vram_total);
         resp.fence_seq = g_drm_fence_seq;
     } else if (op == abi::DrmOp::kGemCreate) {
         const uint32_t w = req.width ? req.width : dev->width;
         const uint32_t h = req.height ? req.height : dev->height;
         const uint32_t bpp = req.bpp ? req.bpp : 32u;
-        const uint32_t pitch = w * (bpp / 8u);
+        const uint32_t pitch = (w == dev->width) ? dev->pitch : (w * (bpp / 8u));
         const uint32_t bytes = pitch * h;
         size_t slot = kMaxGemBos;
         for (size_t i = 0; i < kMaxGemBos; ++i) {
@@ -291,9 +320,18 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, const char* buf, size_t l
         if (slot == kMaxGemBos || bytes == 0) {
             resp.status = abi::kErrNoMem;
         } else if ((req.flags & abi::kGemFlagVram) != 0u || (req.flags & abi::kGemFlagScanout) != 0u) {
-            if (!dev->pixels || bytes > dev->fb_bytes) {
+            uint32_t voff = 0u;
+            if ((req.flags & abi::kGemFlagScanout) != 0u && g_vram_next_off == 0u) {
+                voff = 0u;
+            } else {
+                const uint32_t min_off = static_cast<uint32_t>((dev->fb_bytes + 4095u) & ~4095u);
+                voff = (g_vram_next_off > min_off) ? g_vram_next_off : min_off;
+            }
+            const uint32_t aligned_sz = (bytes + 4095u) & ~4095u;
+            if (!dev->pixels || static_cast<size_t>(voff) + bytes > vram_total) {
                 resp.status = abi::kErrNoMem;
             } else {
+                if (voff + aligned_sz > g_vram_next_off) g_vram_next_off = voff + aligned_sz;
                 GemBo& bo = g_gem_bos[slot];
                 bo = GemBo{};
                 bo.used = true;
@@ -301,11 +339,11 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, const char* buf, size_t l
                 bo.flags = req.flags;
                 bo.width = w;
                 bo.height = h;
-                bo.pitch = (w == dev->width) ? dev->pitch : pitch;
+                bo.pitch = pitch;
                 bo.bpp = bpp;
-                bo.size = bo.pitch * h;
-                bo.vram_off = 0;
-                bo.pixels = dev->pixels;
+                bo.size = bytes;
+                bo.vram_off = voff;
+                bo.pixels = dev->pixels + (voff / 4u);
                 resp.status = 0;
                 resp.handle = bo.handle;
                 resp.width = bo.width;
@@ -360,9 +398,24 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, const char* buf, size_t l
             }
         }
     } else if (op == abi::DrmOp::kModeSetCrtc) {
+        if (req.width != 0 && req.height != 0 &&
+            (req.width != dev->width || req.height != dev->height) && dev->hw_set_mode) {
+            if (!dev->hw_set_mode(dev, req.width, req.height, req.bpp ? req.bpp : 32u)) {
+                resp.status = abi::kErrInval;
+                g_last_drm_resp = resp;
+                return;
+            }
+            resp.width = dev->width;
+            resp.height = dev->height;
+            resp.pitch = dev->pitch;
+            resp.bpp = dev->bpp;
+        }
         SurfaceView s{};
         if (resolve_surface(dev, req.handle, &s)) {
             g_active_crtc_handle = req.handle;
+            if (s.is_vram && dev->hw_set_scanout) {
+                dev->hw_set_scanout(dev, s.vram_off);
+            }
             ++g_drm_fence_seq;
             resp.status = 0;
             resp.handle = g_active_crtc_handle;
@@ -374,10 +427,12 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, const char* buf, size_t l
         SurfaceView dst{}, src{};
         if (resolve_surface(dev, abi::kDrmHandleScanout, &dst) &&
             resolve_surface(dev, req.handle, &src)) {
-            if (src.pixels != dst.pixels) {
+            if (src.is_vram && dev->hw_set_scanout) {
+                dev->hw_set_scanout(dev, src.vram_off);
+            } else if (src.pixels != dst.pixels) {
                 const uint32_t w = req.width ? req.width : src.width;
                 const uint32_t h = req.height ? req.height : src.height;
-                surf_blit_2d(dst, src, req.x, req.y, 0, 0, w, h);
+                surf_blit_2d(dev, dst, src, req.x, req.y, 0, 0, w, h);
             }
             ++g_drm_fence_seq;
             resp.status = 0;

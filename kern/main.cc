@@ -266,6 +266,7 @@ struct PciDevice {
     uint32_t bar0;
     uint32_t bar0_addr;
     uint32_t bar0_size;
+    uint32_t bar1_addr;
     uint32_t bar2_addr;
     uint32_t bar4_addr;
     uint32_t bar5_addr;
@@ -341,6 +342,7 @@ void enumerate_pci_bus_num(uint8_t bus) {
             d.bar0          = bar0;
             d.bar0_addr     = bar0_addr;
             d.bar0_size     = bar0_size;
+            d.bar1_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x14) & ~0xFu) : 0u;
             d.bar2_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x18) & ~0xFu) : 0u;
             d.bar4_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x20) & ~0xFu) : 0u;
             d.bar5_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x24) & ~0xFu) : 0u;
@@ -3014,16 +3016,36 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 }
                 if (d.cls == abi::kPciClassDisplay && map_bar != 0) {
                     const hal::PhysAddr fb_pa = static_cast<hal::PhysAddr>(map_bar) & ~0xFFFULL;
-                    const hal::VirtAddr fb_va = g_boot->user_vbase + 0x40000u;
-                    // Map 320 KiB (80 pages) of linear framebuffer (fits 320x240x32 = 300 KiB inside 2 MiB VA).
-                    for (size_t p = 0; p < 80u; ++p) {
+                    const bool is_matrox = (d.vendor == abi::kPciVendMatrox);
+                    const bool use_hires = (is_matrox && g_boot->fb_vsize >= 4096u);
+                    const hal::VirtAddr fb_va = use_hires
+                        ? (g_boot->user_vbase + g_boot->user_vsize)
+                        : (g_boot->user_vbase + 0x40000u);
+                    size_t fb_pages = 80u;
+                    if (use_hires) {
+                        const uint32_t vram_bytes = (d.bar0_size != 0 && d.bar0_size < g_boot->fb_vsize)
+                            ? d.bar0_size : g_boot->fb_vsize;
+                        fb_pages = vram_bytes / 4096u;
+                    }
+                    for (size_t p = 0; p < fb_pages; ++p) {
                         if (!g_hal->aspace_map_page(t->aspace, fb_va + p * 4096u, fb_pa + p * 4096u,
                                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
                             return abi::kErrNoMem;
                         }
                     }
                     info.mmio_va = static_cast<uint64_t>(fb_va);
-                    if (d.bar2_addr != 0) {
+                    if (is_matrox && d.bar1_addr != 0) {
+                        // Matrox MGA BAR1 = 16 KiB MMIO control registers (ILOAD + 2D/3D + CRTC + DAC).
+                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar1_addr) & ~0xFFFULL;
+                        const hal::VirtAddr r_va = g_boot->user_vbase + 0x104000u;
+                        for (size_t p = 0; p < 4u; ++p) {
+                            if (!g_hal->aspace_map_page(t->aspace, r_va + p * 4096u, r_pa + p * 4096u,
+                                                        hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+                                return abi::kErrNoMem;
+                            }
+                        }
+                        info.mmio2_va = static_cast<uint64_t>(r_va);
+                    } else if (d.bar2_addr != 0) {
                         const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar2_addr) & ~0xFFFULL;
                         const hal::VirtAddr r_va = g_boot->user_vbase + 0x104000u;
                         if (g_hal->aspace_map_page(t->aspace, r_va, r_pa,

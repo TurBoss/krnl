@@ -74,6 +74,7 @@ constexpr uint16_t kPciVendIntel    = 0x8086u;
 constexpr uint16_t kPciVendQemu     = 0x1B36u;
 constexpr uint16_t kPciVendBochs    = 0x1234u;
 constexpr uint16_t kPciVendRealtek  = 0x10ECu;
+constexpr uint16_t kPciVendMatrox   = 0x102Bu;
 constexpr uint16_t kPciVendApple    = 0x106Bu;
 
 // Common VirtIO PCI Device IDs (Transitional 0x1000..0x103F, Modern 0x1040+)
@@ -103,6 +104,9 @@ constexpr uint16_t kPciDevQemuXhci         = 0x000Du;
 constexpr uint16_t kPciDevQemuNvme         = 0x0010u;
 constexpr uint16_t kPciDevBochsVga         = 0x1111u;
 constexpr uint16_t kPciDevRealtek8139      = 0x8139u;
+constexpr uint16_t kPciDevMatroxG200       = 0x0521u;
+constexpr uint16_t kPciDevMatroxG400       = 0x0525u;
+constexpr uint16_t kPciDevMatroxG550       = 0x2527u;
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
 constexpr uint16_t kPciDevRtl8111          = 0x8168u; // RTL8111/8168/8411 PCIe GbE
 constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
@@ -163,6 +167,14 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         }
     }
     if (vendor == kPciVendBochs && device == kPciDevBochsVga) return "qemu-vga";
+    if (vendor == kPciVendMatrox) {
+        switch (device) {
+            case kPciDevMatroxG200: return "matrox-g200";
+            case kPciDevMatroxG400: return "matrox-g400";
+            case kPciDevMatroxG550: return "matrox-g550";
+            default: return "matrox-mga";
+        }
+    }
     if (vendor == kPciVendRealtek) {
         switch (device) {
             case kPciDevRealtek8139: return "rtl8139";

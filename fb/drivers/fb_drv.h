@@ -9,15 +9,33 @@ namespace fb {
 struct FbDev {
     const char* name = nullptr;
     bool hw_present = false;
+    bool hw_2d_accel = false;
+    bool hw_3d_accel = false;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t pitch = 0; // bytes per scanline
     uint32_t bpp = 32;
     volatile uint32_t* pixels = nullptr;
-    size_t fb_bytes = 0;
+    size_t fb_bytes = 0;   // active scanout size
+    size_t vram_bytes = 0; // total mapped VRAM aperture (for multi-BO / double-buffering / 3D)
+
+    // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in fb-srv).
+    bool (*hw_fill_rect)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                         uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) = nullptr;
+    bool (*hw_blit_2d)(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+                       uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) = nullptr;
+    bool (*hw_draw_text8x8)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                            uint32_t x, uint32_t y, uint32_t fg_rgb, uint32_t bg_rgb,
+                            const char* text, uint32_t len) = nullptr;
+    bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
+    bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off) = nullptr;
+    void (*hw_wait_idle)(FbDev* self) = nullptr;
+    // Reserved for next milestone: Matrox G400 WARP / 3D command stream submission.
+    bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
 };
 
 FbDev* probe_boot_fb(abi::IoRing& ring);
+FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_fb(abi::IoRing& ring);
 
