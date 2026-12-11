@@ -2643,7 +2643,34 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     tdu_ok = (trc == 0 && drc == 0 && urc == 0 &&
                               starts_with(dout, "epoch=") && starts_with(uout, "krnl 0.16 "));
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok);
+                // /ext2/bin/{dmesg,top,free} + /dev/acpi E2E check.
+                bool diag_ok = false;
+                {
+                    char dm[64]{}, tp[64]{}, fr[64]{}, ac[128]{};
+                    const int32_t dmr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/dmesg",
+                                                      "/ext2/bin/dmesg", dm, sizeof(dm));
+                    const int32_t tpr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/top",
+                                                      "/ext2/bin/top", tp, sizeof(tp));
+                    const int32_t frr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/free",
+                                                      "/ext2/bin/free", fr, sizeof(fr));
+                    bool acpi_ok = false;
+                    const int32_t afd = usr::p9_open(ring, "/dev/acpi", abi::kOpenRead);
+                    if (afd >= 0) {
+                        const int32_t an = usr::p9_read(ring, afd, ac, sizeof(ac) - 1);
+                        usr::close(ring, afd);
+                        if (an > 0) {
+                            ac[an] = '\0';
+                            acpi_ok = starts_with(ac, "acpi=");
+                            if (starts_with(ac, "acpi=ok")) {
+                                sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+                                sh_print(ring, cons_fd, shm_id, shm_buf, ac);
+                            }
+                        }
+                    }
+                    diag_ok = (dmr == 0 && tpr == 0 && frr == 0 && acpi_ok &&
+                               dm[0] != '\0' && tp[0] != '\0' && fr[0] != '\0');
+                }
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);

@@ -240,6 +240,7 @@ enum class FdKind : uint8_t {
     kSocket      = 21,// Bidirectional local stream socket (service_idx=in_pipe, server_fid=out_pipe)
     kDevUrandom  = 22,// Virtual /dev/urandom (kernel xoshiro256** CSPRNG)
     kDevPci      = 23,// Virtual /dev/pci (platform-independent PCI bus enumeration)
+    kDevAcpi     = 24,// Virtual /dev/acpi (ACPI MADT/IOAPIC/MCFG ECAM hardware summary)
 };
 
 struct PciDevice {
@@ -1274,6 +1275,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/dev/pci")) {
         return alloc_fd(t, FdKind::kDevPci, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/acpi")) {
+        return alloc_fd(t, FdKind::kDevAcpi, 0, sqe.op_flags);
+    }
     // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
     size_t dir_len = resolved_len;
     if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
@@ -2009,6 +2013,52 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(copy_len);
     }
+    if (fd.kind == FdKind::kDevAcpi) {
+        char buf[192];
+        size_t pos = 0;
+        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
+        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        auto putu = [&](uint32_t v) {
+            char tmp[12];
+            size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
+            while (n > 0) putc(tmp[--n]);
+        };
+        auto puthex64 = [&](uint64_t v) {
+            static constexpr char kH[] = "0123456789abcdef";
+            puts("0x");
+            bool started = false;
+            for (int i = 15; i >= 0; --i) {
+                const uint32_t d = static_cast<uint32_t>((v >> (i * 4)) & 0xFu);
+                if (d != 0 || started || i == 0) { putc(kH[d]); started = true; }
+            }
+        };
+        if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) {
+            puts("acpi=ok cpus="); putu(g_boot->acpi_cpu_count ? g_boot->acpi_cpu_count : g_boot->cpu_count);
+            puts(" lapic="); puthex64(g_boot->acpi_lapic_base);
+            puts(" ioapic="); puthex64(g_boot->acpi_ioapic_base);
+            puts(" ecam="); puthex64(g_boot->acpi_ecam_base);
+            puts(" bus=0.."); putu(g_boot->acpi_ecam_end_bus);
+            putc('\n');
+        } else {
+            puts("acpi=none cpus="); putu(g_boot->cpu_count); putc('\n');
+        }
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) return abi::kErrInval;
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
+            return abi::kErrPerm;
+        }
+        return static_cast<int32_t>(copy_len);
+    }
     if (fd.kind == FdKind::kDevPci) {
         char buf[1024];
         size_t pos = 0;
@@ -2306,7 +2356,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             if (pos > 0) putc(' ');
-            puts("ticks time bus klog rtc");
+            puts("ticks time bus klog rtc pci acpi");
             if (abi::atomic_load_acq(&g_core1_online) != 0) puts(" remote");
         } else if (fd.server_fid == 3) { // /net
             list_svc_prefix("/net", 4);

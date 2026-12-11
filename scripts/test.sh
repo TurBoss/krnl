@@ -395,6 +395,7 @@ for pat in \
     '\[acpi\] madt cpus=4 lapic=0xfee00000 ioapic=0xfec00000 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
     '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
     '\[sh\] persistent-disk-ok' \
+    '\[sh\] acpi=ok cpus=4 lapic=0xfee00000 ioapic=0xfec00000 ecam=0x[0-9a-f]+ bus=0\.\.[0-9]+' \
     '\[sh\] ext2_rw OK' \
     '\[sh\] ether_drv OK \(drv=e1000-drv' \
     '\[sh\] blk_drv OK \(drv=ahci-drv' \

@@ -1348,6 +1348,12 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .fb_pitch = g_gop_fb_pitch,
         .fb_bpp = g_gop_fb_bpp,
         .fb_vsize = kFbApertureSize,
+        .phys_map_base = 0,
+        .acpi_lapic_base = g_acpi_lapic_addr,
+        .acpi_ioapic_base = g_ioapic_base,
+        .acpi_ecam_base = g_pcie_ecam_base,
+        .acpi_ecam_end_bus = g_pcie_ecam_end_bus,
+        .acpi_cpu_count = g_acpi_cpu_count,
     };
 
     kern_main(ops, boot);

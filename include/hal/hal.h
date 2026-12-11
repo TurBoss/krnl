@@ -85,6 +85,11 @@ struct BootInfo {
     uint32_t fb_bpp = 0;       // Bits per pixel
     size_t   fb_vsize = 0;     // Dedicated high-res FB aperture size above user_vbase+user_vsize (0 = use user window)
     uintptr_t phys_map_base = 0; // Kernel direct-map base for physical RAM (0 = identity, KSEG0 on mips64)
+    PhysAddr acpi_lapic_base = 0;  // ACPI MADT Local APIC physical base (or 0)
+    PhysAddr acpi_ioapic_base = 0; // ACPI MADT IOAPIC physical base (or 0)
+    PhysAddr acpi_ecam_base = 0;   // ACPI MCFG PCIe ECAM physical base (or 0)
+    uint32_t acpi_ecam_end_bus = 0;// ACPI MCFG PCIe ECAM end bus
+    uint32_t acpi_cpu_count = 0;   // ACPI MADT enabled CPU count
 };
 
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.
