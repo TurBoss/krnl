@@ -77,6 +77,23 @@ void fb_fill_rect(fb::FbDev* dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h
     }
 }
 
+void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb) {
+    if (!dev || !dev->pixels || dy == 0) return;
+    if (dy >= dev->height) {
+        fb_fill_rect(dev, 0, 0, dev->width, dev->height, rgb);
+        return;
+    }
+    const uint32_t stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
+    for (uint32_t row = 0; row + dy < dev->height; ++row) {
+        volatile uint32_t* dst = dev->pixels + row * stride;
+        const volatile uint32_t* src = dev->pixels + (row + dy) * stride;
+        for (uint32_t col = 0; col < dev->width; ++col) {
+            dst[col] = src[col];
+        }
+    }
+    fb_fill_rect(dev, 0, dev->height - dy, dev->width, dy, rgb);
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -161,6 +178,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint32_t y = parse_dec(buf, msg.len, &pos);
                     const uint32_t rgb = parse_hex32(buf, msg.len, &pos);
                     fb_fill_rect(dev, x, y, 1, 1, rgb);
+                    reply_code = static_cast<int32_t>(msg.len);
+                } else if (starts_with(buf, msg.len, "scroll ")) {
+                    size_t pos = 7;
+                    const uint32_t dy = parse_dec(buf, msg.len, &pos);
+                    const uint32_t rgb = parse_hex32(buf, msg.len, &pos);
+                    fb_scroll_up(dev, dy, rgb);
                     reply_code = static_cast<int32_t>(msg.len);
                 } else {
                     reply_code = abi::kErrInval;

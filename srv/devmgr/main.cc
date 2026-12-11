@@ -37,7 +37,7 @@ constexpr DriverRule kDriverTable[] = {
     {abi::kPciVendQemu,    abi::kPciDevQemuNvme,        0, 1, "blk-srv",  "blk",    "nvme-drv"},
     {abi::kPciVendApple,   abi::kPciDevAppleKeyLargo,   0, 1, "macio",    "bus",    nullptr},
     {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0, "fb-srv",   "gpu",    "bochs-vbe-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0, "fb-srv",   "gpu",    nullptr},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0, "fb-srv",   "gpu",    "virtio-gpu-drv"},
     {abi::kPciVendVirtio,  abi::kPciDevVirtioInpModern, 0, 0, "hid-srv",  "hid",    "virtio-input-drv"},
     {abi::kPciVendQemu,    abi::kPciDevQemuXhci,        0, 0, "hid-srv",  "usb",    "xhci-drv"},
     {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb,    0, 0, "usb-srv",  "usb",    nullptr},

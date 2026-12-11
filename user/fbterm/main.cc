@@ -153,13 +153,22 @@ void fb_clear_screen(abi::IoRing& ring, int32_t cfd, uint32_t shm_id, char* shm_
     usr::ring_call(ring, wr);
 }
 
+void fb_scroll_line(abi::IoRing& ring, int32_t cfd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kScr[] = "scroll 8 101820";
+    for (size_t k = 0; k < sizeof(kScr) - 1; ++k) shm_buf[k] = kScr[k];
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kScr) - 1, 0, 31);
+    wr.flags = abi::kSqeFlagShm;
+    wr.aux[0] = shm_id;
+    usr::ring_call(ring, wr);
+}
+
 void term_write(abi::IoRing& ring, int32_t cfd, int32_t dfd, uint32_t shm_id, char* shm_buf,
                 uint32_t width, uint32_t height, uint32_t pitch, TermState& ts, const char* s) {
     auto wrap_if_bottom = [&]() {
         if (ts.cy + 8 > height) {
-            fb_clear_screen(ring, cfd, shm_id, shm_buf);
+            fb_scroll_line(ring, cfd, shm_id, shm_buf);
             ts.cx = 0;
-            ts.cy = 0;
+            ts.cy = (height >= 8u) ? (height - 8u) : 0u;
         }
     };
     for (size_t i = 0; s[i] != '\0'; ++i) {
@@ -612,6 +621,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         }
+        // Verify accelerated scroll-up shifts the green 'A' from y=16 to y=8.
+        fb_scroll_line(ring, cfd, static_cast<uint32_t>(shm_id), shm_buf);
+        abi::Sqe srd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 32, 0, 22);
+        srd.flags = abi::kSqeFlagShm;
+        srd.aux[0] = static_cast<uint32_t>(shm_id);
+        srd.aux[1] = 8u * pitch;
+        int32_t sn = abi::kErrAgain;
+        while (sn == abi::kErrAgain) sn = usr::ring_call(ring, srd);
+        bool scroll_ok = false;
+        if (sn >= 32) {
+            for (int i = 0; i < 8; ++i) {
+                if (abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf + i * 4)) == kAnsiColors[2]) {
+                    scroll_ok = true;
+                    break;
+                }
+            }
+        }
         close_fd(ring, pty_s);
         close_fd(ring, pty_m);
         close_fd(ring, pty_ctl);
@@ -619,7 +645,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         close_fd(ring, mfd);
         close_fd(ring, dfd);
         close_fd(ring, cfd);
-        usr::queue_exit(ring, (fg_found && pty_ok && ansi_ok) ? 0 : 3);
+        usr::queue_exit(ring, (fg_found && pty_ok && ansi_ok && scroll_ok) ? 0 : 3);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
