@@ -401,6 +401,7 @@ enum class TaskState : uint8_t {
     kRunnable = 1,
     kExited   = 2,
     kBlocked  = 3,
+    kStopped  = 4,
 };
 
 constexpr size_t kMaxFds = 16;
@@ -2234,6 +2235,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         };
         const char st = (target->state == TaskState::kRunnable) ? 'R'
                       : (target->state == TaskState::kBlocked)  ? 'B'
+                      : (target->state == TaskState::kStopped)  ? 'T'
                       : (target->state == TaskState::kExited)   ? 'Z' : '?';
         puts("pid="); putu(target->id);
         puts(" name="); puts(target->name);
@@ -2417,6 +2419,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             putc(' ');
             const char st = (g_tasks[i].state == TaskState::kRunnable) ? 'R'
                           : (g_tasks[i].state == TaskState::kBlocked)  ? 'B'
+                          : (g_tasks[i].state == TaskState::kStopped)  ? 'T'
                           : (g_tasks[i].state == TaskState::kExited)   ? 'Z' : '?';
             putc(st);
             putc(i + 1 < g_task_count ? ' ' : '\0');
@@ -3642,6 +3645,14 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
     Task& t = g_tasks[task_idx];
     if (t.state == TaskState::kUnused || t.state == TaskState::kExited) return;
     if (sig == 0 || sig > 31) return;
+    if (sig == abi::kSigTstp) {
+        t.state = TaskState::kStopped;
+        return;
+    }
+    if (sig == abi::kSigCont) {
+        if (t.state == TaskState::kStopped) t.state = TaskState::kRunnable;
+        return;
+    }
     const hal::VirtAddr handler = (sig == abi::kSigKill) ? abi::kSigDfl : t.sig_handlers[sig];
     if (handler == abi::kSigIgn) return;
     if (handler != abi::kSigDfl && t.sig_stack_top != 0) {

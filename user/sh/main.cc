@@ -2515,6 +2515,40 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     while (ul2 == abi::kErrAgain) ul2 = usr::unlink(ring, kSuTmp);
                     sort_ok = (surc == 0 && cmd_eq(su, "a\nb\nc"));
                 }
+                bool sig_job_ok = false;
+                {
+                    char ps_out[128]{};
+                    const bool ps_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ps",
+                                                      "/ext2/bin/ps", ps_out, sizeof(ps_out)) == 0 &&
+                                        str_contains(ps_out, "#0 init"));
+                    static constexpr char kHMod[] = "hello";
+                    const int32_t jpid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                                            reinterpret_cast<uintptr_t>(kHMod),
+                                                                            sizeof(kHMod) - 1, 6u, 257));
+                    bool stop_ok = false, cont_ok = false;
+                    if (jpid > 0) {
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(jpid),
+                                                           0, 0, abi::kSigTstp, 258));
+                        char spath[32]{};
+                        size_t sp = usr::append_str(spath, 0, "/proc/");
+                        sp = usr::append_uint(spath, sp, static_cast<uint64_t>(jpid));
+                        sp = usr::append_str(spath, sp, "/status");
+                        spath[sp] = '\0';
+                        const int32_t sfd = usr::p9_open(ring, spath, abi::kOpenRead);
+                        if (sfd >= 0) {
+                            char sbuf[96]{};
+                            const int32_t sn = usr::p9_read(ring, sfd, sbuf, sizeof(sbuf) - 1);
+                            usr::close(ring, sfd);
+                            if (sn > 0) { sbuf[sn] = '\0'; stop_ok = str_contains(sbuf, "state=T"); }
+                        }
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(jpid),
+                                                           0, 0, abi::kSigCont, 259));
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(jpid),
+                                                           0, 0, abi::kSigTerm, 260));
+                        cont_ok = (usr::wait(ring, jpid) == static_cast<int32_t>(128 + abi::kSigTerm));
+                    }
+                    sig_job_ok = (ps_ok && stop_ok && cont_ok);
+                }
                 // Sparse triple-indirect block (i_block[14]) E2E check: lbn = 12 + 256 + 65536 + 1 = 65805.
                 bool tind_ok = false;
                 {
@@ -2553,7 +2587,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         while (tul == abi::kErrAgain) tul = usr::unlink(ring, kTindPath);
                     }
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && tind_ok);
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);
@@ -3808,6 +3842,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (jidx < 8) {
             const int32_t pid = g_jobs[jidx].pid;
             g_jobs[jidx].stopped = false;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid),
+                                               0, 0, abi::kSigCont, 95));
             const int32_t code = usr::wait(ring, pid);
             job_remove(pid);
             if (pid == g_last_bg_pid) g_last_bg_pid = -1;
@@ -3835,6 +3871,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         }
         if (jidx < 8) {
             g_jobs[jidx].stopped = false;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(g_jobs[jidx].pid),
+                                               0, 0, abi::kSigCont, 95));
             g_last_status = 0;
             pos = 0;
             pos = usr::append_str(line, pos, "[sh] bg pid=");

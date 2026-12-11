@@ -1146,4 +1146,12 @@ int system(const char* command) {
     return st;
 }
 
+int kill(pid_t pid, int sig) {
+    if (pid <= 0 || sig <= 0 || sig > 31) return -1;
+    const int32_t r = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSignal,
+                                                           static_cast<uint32_t>(pid), 0, 0,
+                                                           static_cast<uint32_t>(sig), 241));
+    return (r == 0) ? 0 : -1;
+}
+
 } // extern "C"

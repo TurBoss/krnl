@@ -163,6 +163,8 @@ enum Signal : uint32_t {
     kSigUsr1 = 10,
     kSigAlrm = 14,
     kSigTerm = 15,
+    kSigCont = 18,
+    kSigTstp = 20,
 };
 
 inline constexpr uint64_t kSigDfl = 0;
