@@ -4477,6 +4477,9 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         write_path(ring, shm_id, shm_buf, "/tmp/note", "hello from planB tmpfs!");
     } else if (cmd_eq(cmd, "ping 10.0.2.2")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/net/ping");
+    } else if (starts_with(cmd, "ping ") && cmd[5] != '\0') {
+        write_path(ring, shm_id, shm_buf, "/net/ping", cmd + 5);
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/ping");
     } else if (cmd_eq(cmd, "smptest")) {
         static constexpr char kMod[] = "hello";
         const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -6405,7 +6408,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/version");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello tmpfs > /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /tmp/note");
-    for (int tries = 0; tries < 200; ++tries) {
+    for (int tries = 0; tries < 600; ++tries) {
         const int32_t mfd = usr::p9_open(ring, "/net/mac", abi::kOpenRead);
         if (mfd >= 0) { usr::close(ring, mfd); break; }
         int32_t sr = abi::kErrAgain;
@@ -6414,6 +6417,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     }
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/mac");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/dhcp");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/arp");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ping 10.0.2.2");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/tcp");

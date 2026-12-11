@@ -41,14 +41,84 @@ uint16_t ipv4_checksum(const uint8_t* hdr, size_t len) {
     for (size_t i = 0; i + 1 < len; i += 2) {
         sum += (static_cast<uint32_t>(hdr[i]) << 8) | hdr[i + 1];
     }
+    if ((len & 1u) != 0u) {
+        sum += static_cast<uint32_t>(hdr[len - 1]) << 8;
+    }
     while ((sum >> 16) != 0) {
         sum = (sum & 0xFFFFu) + (sum >> 16);
     }
     return static_cast<uint16_t>(~sum & 0xFFFFu);
 }
 
+uint16_t udp_ipv4_checksum(const uint8_t src_ip[4], const uint8_t dst_ip[4],
+                           const uint8_t* udp, size_t udp_len) {
+    uint32_t sum = 0;
+    sum += (static_cast<uint32_t>(src_ip[0]) << 8) | src_ip[1];
+    sum += (static_cast<uint32_t>(src_ip[2]) << 8) | src_ip[3];
+    sum += (static_cast<uint32_t>(dst_ip[0]) << 8) | dst_ip[1];
+    sum += (static_cast<uint32_t>(dst_ip[2]) << 8) | dst_ip[3];
+    sum += 17u;
+    sum += static_cast<uint32_t>(udp_len);
+    for (size_t i = 0; i + 1 < udp_len; i += 2) {
+        sum += (static_cast<uint32_t>(udp[i]) << 8) | udp[i + 1];
+    }
+    if ((udp_len & 1u) != 0u) {
+        sum += static_cast<uint32_t>(udp[udp_len - 1]) << 8;
+    }
+    while ((sum >> 16) != 0) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    const uint16_t res = static_cast<uint16_t>(~sum & 0xFFFFu);
+    return (res == 0u) ? 0xFFFFu : res;
+}
+
+size_t append_ip(char* dst, size_t pos, const uint8_t ip[4]) {
+    for (size_t k = 0; k < 4; ++k) {
+        if (k > 0) dst[pos++] = '.';
+        pos = usr::append_uint(dst, pos, ip[k]);
+    }
+    return pos;
+}
+
+uint8_t mask_to_prefix(const uint8_t m[4]) {
+    uint32_t v = (static_cast<uint32_t>(m[0]) << 24) |
+                 (static_cast<uint32_t>(m[1]) << 16) |
+                 (static_cast<uint32_t>(m[2]) << 8) | m[3];
+    uint8_t bits = 0;
+    while ((v & 0x80000000u) != 0u) {
+        ++bits;
+        v <<= 1;
+    }
+    return bits;
+}
+
+bool parse_ipv4_str(const char* s, size_t len, uint8_t out[4]) {
+    size_t pos = 0;
+    for (size_t oct = 0; oct < 4; ++oct) {
+        uint32_t val = 0;
+        bool any = false;
+        while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
+            val = val * 10u + static_cast<uint32_t>(s[pos++] - '0');
+            any = true;
+        }
+        if (!any || val > 255u) return false;
+        out[oct] = static_cast<uint8_t>(val);
+        if (oct < 3) {
+            if (pos >= len || s[pos] != '.') return false;
+            ++pos;
+        }
+    }
+    return true;
+}
+
 struct NetStack {
     net::NicDev* nic = nullptr;
+    uint8_t my_ip[4]     = {10, 0, 2, 15};
+    uint8_t gw_ip[4]     = {10, 0, 2, 2};
+    uint8_t dns_ip[4]    = {10, 0, 2, 3};
+    uint8_t subnet[4]    = {255, 255, 255, 0};
+    uint8_t prefix_len   = 24;
+    bool    dhcp_leased  = false;
 
     void tx_frame(abi::IoRing& ring, const uint8_t* frame, size_t len) {
         nic->tx_frame(nic, ring, frame, len);
@@ -66,19 +136,204 @@ struct NetStack {
 
     void rx_repost(uint32_t tok) { nic->rx_repost(nic, tok); }
 
+    void sleep_10ms(abi::IoRing& ring) {
+        int32_t sr = abi::kErrAgain;
+        while (sr == abi::kErrAgain) {
+            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
+        }
+    }
+
     void wait_rx_step(abi::IoRing& ring, uint32_t spins, uint32_t max_irq_spins, uint32_t max_sleep_spins) {
         net::nic_mb();
         if (!rx_has_pending() && nic->irq_id != 0 && spins < max_irq_spins) {
             net::nic_wait_rx_irq(nic, ring);
         } else if (nic->needs_rx_poll_sleep && !rx_has_pending() && spins < max_sleep_spins) {
-            int32_t sr = abi::kErrAgain;
-            while (sr == abi::kErrAgain) {
-                sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
-            }
+            sleep_10ms(ring);
         }
     }
 
-    bool resolve_arp_gateway(abi::IoRing& ring, uint8_t gw_mac_out[6]) {
+    // RFC 2131 DHCP client: DISCOVER -> OFFER -> REQUEST -> ACK.
+    bool run_dhcp(abi::IoRing& ring) {
+        const uint32_t xid = 0x4B520000u |
+                             (static_cast<uint32_t>(nic->mac[4]) << 8) |
+                             static_cast<uint32_t>(nic->mac[5]);
+
+        auto send_dhcp = [&](uint8_t msg_type, const uint8_t* req_ip, const uint8_t* srv_id) {
+            static uint8_t pkt[384];
+            for (size_t i = 0; i < sizeof(pkt); ++i) pkt[i] = 0;
+            for (size_t i = 0; i < 6; ++i) pkt[i] = 0xFF;
+            for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
+            pkt[12] = 0x08; pkt[13] = 0x00;
+
+            uint8_t* bootp = pkt + 14 + 20 + 8;
+            bootp[0] = 1; // BOOTREQUEST
+            bootp[1] = 1; // Ethernet
+            bootp[2] = 6; // HLEN
+            bootp[3] = 0; // HOPS
+            bootp[4] = static_cast<uint8_t>((xid >> 24) & 0xFF);
+            bootp[5] = static_cast<uint8_t>((xid >> 16) & 0xFF);
+            bootp[6] = static_cast<uint8_t>((xid >> 8) & 0xFF);
+            bootp[7] = static_cast<uint8_t>(xid & 0xFF);
+            bootp[10] = 0x80; bootp[11] = 0x00; // Broadcast flag
+            for (size_t i = 0; i < 6; ++i) bootp[28 + i] = nic->mac[i];
+            bootp[236] = 0x63; bootp[237] = 0x82; bootp[238] = 0x53; bootp[239] = 0x63;
+            size_t opt = 240;
+            bootp[opt++] = 53; bootp[opt++] = 1; bootp[opt++] = msg_type;
+            if (req_ip) {
+                bootp[opt++] = 50; bootp[opt++] = 4;
+                for (size_t i = 0; i < 4; ++i) bootp[opt++] = req_ip[i];
+            }
+            if (srv_id) {
+                bootp[opt++] = 54; bootp[opt++] = 4;
+                for (size_t i = 0; i < 4; ++i) bootp[opt++] = srv_id[i];
+            }
+            bootp[opt++] = 55; bootp[opt++] = 3; bootp[opt++] = 1; bootp[opt++] = 3; bootp[opt++] = 6;
+            bootp[opt++] = 255;
+            if (opt < 300) opt = 300;
+
+            const size_t udp_len = 8 + opt;
+            const size_t ip_len  = 20 + udp_len;
+            const size_t flen    = 14 + ip_len;
+
+            uint8_t* ip = pkt + 14;
+            ip[0] = 0x45;
+            ip[2] = static_cast<uint8_t>((ip_len >> 8) & 0xFF);
+            ip[3] = static_cast<uint8_t>(ip_len & 0xFF);
+            ip[4] = 0x00; ip[5] = static_cast<uint8_t>(0x10 + msg_type);
+            ip[6] = 0x00; ip[7] = 0x00;
+            ip[8] = 64;
+            ip[9] = 17;
+            ip[16] = 255; ip[17] = 255; ip[18] = 255; ip[19] = 255;
+            const uint16_t ip_csum = ipv4_checksum(ip, 20);
+            ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFF);
+            ip[11] = static_cast<uint8_t>(ip_csum & 0xFF);
+
+            uint8_t* udp = ip + 20;
+            udp[0] = 0x00; udp[1] = 68;
+            udp[2] = 0x00; udp[3] = 67;
+            udp[4] = static_cast<uint8_t>((udp_len >> 8) & 0xFF);
+            udp[5] = static_cast<uint8_t>(udp_len & 0xFF);
+            udp[6] = 0; udp[7] = 0;
+            const uint16_t ucsum = udp_ipv4_checksum(ip + 12, ip + 16, udp, udp_len);
+            udp[6] = static_cast<uint8_t>((ucsum >> 8) & 0xFF);
+            udp[7] = static_cast<uint8_t>(ucsum & 0xFF);
+
+            tx_frame(ring, pkt, flen);
+        };
+
+        auto wait_dhcp_reply = [&](uint8_t want_type, uint8_t yiaddr_out[4], uint8_t srv_out[4],
+                                   uint8_t mask_out[4], uint8_t gw_out[4], uint8_t dns_out[4],
+                                   bool* has_gw, bool* has_dns, bool* has_mask) -> bool {
+            const uint32_t max_ticks = nic->needs_rx_poll_sleep ? 100u : 20u;
+            for (uint32_t tick = 0; tick < max_ticks; ++tick) {
+                for (uint32_t sub = 0; sub < 200u; ++sub) {
+                    const volatile uint8_t* f = nullptr;
+                    uint32_t rlen = 0, tok = 0;
+                    while (rx_pop(&f, &rlen, &tok)) {
+                        bool matched = false;
+                        if (f && rlen >= 14 + 20 + 8 + 244 &&
+                            f[12] == 0x08 && f[13] == 0x00 && f[23] == 17) {
+                            const size_t ihl = static_cast<size_t>(f[14] & 0x0Fu) * 4u;
+                            const size_t uoff = 14u + ihl;
+                            if (ihl >= 20u && uoff + 8u + 244u <= rlen) {
+                                const uint16_t sport = static_cast<uint16_t>((f[uoff] << 8) | f[uoff + 1]);
+                                const uint16_t dport = static_cast<uint16_t>((f[uoff + 2] << 8) | f[uoff + 3]);
+                                const size_t boff = uoff + 8u;
+                                const uint32_t rx_xid = (static_cast<uint32_t>(f[boff + 4]) << 24) |
+                                                        (static_cast<uint32_t>(f[boff + 5]) << 16) |
+                                                        (static_cast<uint32_t>(f[boff + 6]) << 8) |
+                                                        static_cast<uint32_t>(f[boff + 7]);
+                                if (sport == 67u && dport == 68u && f[boff] == 2u && rx_xid == xid &&
+                                    f[boff + 236] == 0x63 && f[boff + 237] == 0x82 &&
+                                    f[boff + 238] == 0x53 && f[boff + 239] == 0x63) {
+                                    uint8_t mtype = 0;
+                                    bool got_srv = false;
+                                    size_t op = boff + 240u;
+                                    while (op < rlen) {
+                                        const uint8_t code = f[op++];
+                                        if (code == 0) continue;
+                                        if (code == 255) break;
+                                        if (op >= rlen) break;
+                                        const uint8_t olen = f[op++];
+                                        if (op + olen > rlen) break;
+                                        if (code == 53 && olen == 1) {
+                                            mtype = f[op];
+                                        } else if (code == 54 && olen == 4) {
+                                            for (size_t k = 0; k < 4; ++k) srv_out[k] = f[op + k];
+                                            got_srv = true;
+                                        } else if (code == 1 && olen == 4) {
+                                            for (size_t k = 0; k < 4; ++k) mask_out[k] = f[op + k];
+                                            *has_mask = true;
+                                        } else if (code == 3 && olen >= 4) {
+                                            for (size_t k = 0; k < 4; ++k) gw_out[k] = f[op + k];
+                                            *has_gw = true;
+                                        } else if (code == 6 && olen >= 4) {
+                                            for (size_t k = 0; k < 4; ++k) dns_out[k] = f[op + k];
+                                            *has_dns = true;
+                                        }
+                                        op += olen;
+                                    }
+                                    if (mtype == want_type) {
+                                        for (size_t k = 0; k < 4; ++k) yiaddr_out[k] = f[boff + 16 + k];
+                                        if (!got_srv) {
+                                            for (size_t k = 0; k < 4; ++k) srv_out[k] = f[26 + k];
+                                        }
+                                        matched = true;
+                                    }
+                                }
+                            }
+                        }
+                        rx_repost(tok);
+                        if (matched) return true;
+                    }
+                    net::nic_mb();
+                }
+                if (nic->irq_id != 0 && tick < 2u && !rx_has_pending()) {
+                    net::nic_wait_rx_irq(nic, ring);
+                } else if (!rx_has_pending()) {
+                    sleep_10ms(ring);
+                }
+            }
+            return false;
+        };
+
+        uint8_t offered_ip[4]{}, srv_id[4]{}, mask[4]{255, 255, 255, 0}, gw[4]{}, dns[4]{};
+        bool has_gw = false, has_dns = false, has_mask = false;
+        bool got_offer = false;
+        for (uint32_t attempt = 0; attempt < 3u && !got_offer; ++attempt) {
+            send_dhcp(1u, nullptr, nullptr); // DHCPDISCOVER
+            got_offer = wait_dhcp_reply(2u, offered_ip, srv_id, mask, gw, dns, &has_gw, &has_dns, &has_mask);
+        }
+        if (!got_offer) return false;
+
+        uint8_t ack_ip[4]{}, ack_srv[4]{};
+        bool got_ack = false;
+        for (uint32_t attempt = 0; attempt < 2u && !got_ack; ++attempt) {
+            send_dhcp(3u, offered_ip, srv_id); // DHCPREQUEST
+            got_ack = wait_dhcp_reply(5u, ack_ip, ack_srv, mask, gw, dns, &has_gw, &has_dns, &has_mask);
+        }
+        if (!got_ack) return false;
+
+        for (size_t k = 0; k < 4; ++k) my_ip[k] = ack_ip[k];
+        if (has_mask) {
+            for (size_t k = 0; k < 4; ++k) subnet[k] = mask[k];
+            prefix_len = mask_to_prefix(subnet);
+        }
+        if (has_gw) {
+            for (size_t k = 0; k < 4; ++k) gw_ip[k] = gw[k];
+        } else {
+            for (size_t k = 0; k < 4; ++k) gw_ip[k] = srv_id[k];
+        }
+        if (has_dns) {
+            for (size_t k = 0; k < 4; ++k) dns_ip[k] = dns[k];
+        } else {
+            for (size_t k = 0; k < 4; ++k) dns_ip[k] = gw_ip[k];
+        }
+        dhcp_leased = true;
+        return true;
+    }
+
+    bool resolve_arp(abi::IoRing& ring, const uint8_t target_ip[4], uint8_t mac_out[6]) {
         uint8_t arp[60]{};
         for (size_t i = 0; i < 6; ++i) arp[i] = 0xFF;
         for (size_t i = 0; i < 6; ++i) arp[6 + i] = nic->mac[i];
@@ -89,29 +344,35 @@ struct NetStack {
         arp[19] = 4;
         arp[20] = 0x00; arp[21] = 0x01;
         for (size_t i = 0; i < 6; ++i) arp[22 + i] = nic->mac[i];
-        arp[28] = 10; arp[29] = 0; arp[30] = 2; arp[31] = 15;
-        arp[38] = 10; arp[39] = 0; arp[40] = 2; arp[41] = 2;
+        for (size_t i = 0; i < 4; ++i) arp[28 + i] = my_ip[i];
+        for (size_t i = 0; i < 4; ++i) arp[38 + i] = target_ip[i];
 
-        tx_frame(ring, arp, sizeof(arp));
-
-        for (uint32_t spins = 0; spins < 5000000u; ++spins) {
-            wait_rx_step(ring, spins, 8, 120);
-            const volatile uint8_t* f = nullptr;
-            uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
-                if (f && rlen >= 42) {
-                    if (f[12] == 0x08 && f[13] == 0x06 &&
-                        f[20] == 0x00 && f[21] == 0x02 &&
-                        f[28] == 10 && f[29] == 0 && f[30] == 2 && f[31] == 2) {
-                        for (size_t i = 0; i < 6; ++i) gw_mac_out[i] = f[22 + i];
-                        rx_repost(tok);
-                        return true;
+        for (uint32_t attempt = 0; attempt < 2u; ++attempt) {
+            tx_frame(ring, arp, sizeof(arp));
+            for (uint32_t spins = 0; spins < (nic->needs_rx_poll_sleep ? 120u : 5000000u); ++spins) {
+                wait_rx_step(ring, spins, 8, 120);
+                const volatile uint8_t* f = nullptr;
+                uint32_t rlen = 0, tok = 0;
+                while (rx_pop(&f, &rlen, &tok)) {
+                    if (f && rlen >= 42) {
+                        if (f[12] == 0x08 && f[13] == 0x06 &&
+                            f[20] == 0x00 && f[21] == 0x02 &&
+                            f[28] == target_ip[0] && f[29] == target_ip[1] &&
+                            f[30] == target_ip[2] && f[31] == target_ip[3]) {
+                            for (size_t i = 0; i < 6; ++i) mac_out[i] = f[22 + i];
+                            rx_repost(tok);
+                            return true;
+                        }
                     }
+                    rx_repost(tok);
                 }
-                rx_repost(tok);
             }
         }
         return false;
+    }
+
+    bool resolve_arp_gateway(abi::IoRing& ring, uint8_t gw_mac_out[6]) {
+        return resolve_arp(ring, gw_ip, gw_mac_out);
     }
 
     void send_udp_probe(abi::IoRing& ring, const uint8_t gw_mac[6]) {
@@ -136,8 +397,8 @@ struct NetStack {
         ip[8] = 64;
         ip[9] = 17;
         ip[10] = 0; ip[11] = 0;
-        ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
-        ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 2;
+        for (size_t i = 0; i < 4; ++i) ip[12 + i] = my_ip[i];
+        for (size_t i = 0; i < 4; ++i) ip[16 + i] = gw_ip[i];
         const uint16_t csum = ipv4_checksum(ip, 20);
         ip[10] = static_cast<uint8_t>((csum >> 8) & 0xFF);
         ip[11] = static_cast<uint8_t>(csum & 0xFF);
@@ -153,7 +414,7 @@ struct NetStack {
         tx_frame(ring, pkt, kFrameLen);
     }
 
-    bool ping_gateway(abi::IoRing& ring, const uint8_t gw_mac[6]) {
+    bool ping_host(abi::IoRing& ring, const uint8_t dst_ip[4], const uint8_t dst_mac[6], uint16_t seq = 1u) {
         static constexpr char kPayload[] = "krnl-icmp-echo";
         constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
         constexpr size_t kIcmpLen = 8 + kPayloadLen;
@@ -161,7 +422,7 @@ struct NetStack {
         constexpr size_t kFrameLen = (14 + kIpLen) < 60 ? 60 : (14 + kIpLen);
 
         uint8_t pkt[kFrameLen]{};
-        for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
+        for (size_t i = 0; i < 6; ++i) pkt[i] = dst_mac[i];
         for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
         pkt[12] = 0x08; pkt[13] = 0x00;
 
@@ -169,12 +430,12 @@ struct NetStack {
         ip[0] = 0x45;
         ip[2] = static_cast<uint8_t>((kIpLen >> 8) & 0xFF);
         ip[3] = static_cast<uint8_t>(kIpLen & 0xFF);
-        ip[4] = 0x00; ip[5] = 0x02;
+        ip[4] = 0x00; ip[5] = static_cast<uint8_t>(0x02 + (seq & 0xFFu));
         ip[6] = 0x40; ip[7] = 0x00;
         ip[8] = 64;
         ip[9] = 1;
-        ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
-        ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 2;
+        for (size_t i = 0; i < 4; ++i) ip[12 + i] = my_ip[i];
+        for (size_t i = 0; i < 4; ++i) ip[16 + i] = dst_ip[i];
         const uint16_t ip_csum = ipv4_checksum(ip, 20);
         ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFF);
         ip[11] = static_cast<uint8_t>(ip_csum & 0xFF);
@@ -183,7 +444,8 @@ struct NetStack {
         icmp[0] = 8;
         icmp[1] = 0;
         icmp[4] = 0x12; icmp[5] = 0x34;
-        icmp[6] = 0x00; icmp[7] = 0x01;
+        icmp[6] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+        icmp[7] = static_cast<uint8_t>(seq & 0xFF);
         for (size_t i = 0; i < kPayloadLen; ++i) icmp[8 + i] = static_cast<uint8_t>(kPayload[i]);
         const uint16_t icmp_csum = ipv4_checksum(icmp, kIcmpLen);
         icmp[2] = static_cast<uint8_t>((icmp_csum >> 8) & 0xFF);
@@ -191,16 +453,19 @@ struct NetStack {
 
         tx_frame(ring, pkt, kFrameLen);
 
-        for (uint32_t spins = 0; spins < 5000000u; ++spins) {
+        const uint32_t max_spins = nic->needs_rx_poll_sleep ? 120u : 5000000u;
+        for (uint32_t spins = 0; spins < max_spins; ++spins) {
             wait_rx_step(ring, spins, 8, 120);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
                 if (f && rlen >= 42) {
                     if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 1 &&
-                        f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 2 &&
+                        f[26] == dst_ip[0] && f[27] == dst_ip[1] &&
+                        f[28] == dst_ip[2] && f[29] == dst_ip[3] &&
                         f[34] == 0 && f[38] == 0x12 && f[39] == 0x34 &&
-                        f[40] == 0x00 && f[41] == 0x01) {
+                        f[40] == static_cast<uint8_t>((seq >> 8) & 0xFF) &&
+                        f[41] == static_cast<uint8_t>(seq & 0xFF)) {
                         rx_repost(tok);
                         return true;
                     }
@@ -209,6 +474,10 @@ struct NetStack {
             }
         }
         return false;
+    }
+
+    bool ping_gateway(abi::IoRing& ring, const uint8_t gw_mac[6]) {
+        return ping_host(ring, gw_ip, gw_mac, 1u);
     }
 
     bool query_dns_server(abi::IoRing& ring, const uint8_t gw_mac[6],
@@ -253,8 +522,8 @@ struct NetStack {
         ip[6] = 0x40; ip[7] = 0x00;
         ip[8] = 64;
         ip[9] = 17;
-        ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
-        ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 3;
+        for (size_t i = 0; i < 4; ++i) ip[12 + i] = my_ip[i];
+        for (size_t i = 0; i < 4; ++i) ip[16 + i] = dns_ip[i];
         const uint16_t ip_csum = ipv4_checksum(ip, 20);
         ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFF);
         ip[11] = static_cast<uint8_t>(ip_csum & 0xFF);
@@ -276,7 +545,8 @@ struct NetStack {
             while (rx_pop(&f, &rlen, &tok)) {
                 if (f && rlen >= 54) {
                     if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 &&
-                        f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 3 &&
+                        f[26] == dns_ip[0] && f[27] == dns_ip[1] &&
+                        f[28] == dns_ip[2] && f[29] == dns_ip[3] &&
                         f[34] == 0x00 && f[35] == 0x35 &&
                         f[42] == 0x4B && f[43] == 0x52 && (f[44] & 0x80u) != 0) {
                         const uint32_t udp_len = (static_cast<uint32_t>(f[38]) << 8) | f[39];
@@ -346,8 +616,8 @@ struct NetStack {
             ip[4] = 0x00; ip[5] = 0x07;
             ip[6] = 0x40; ip[7] = 0x00;
             ip[8] = 64; ip[9] = 17;
-            ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
-            ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 2;
+            for (size_t i = 0; i < 4; ++i) ip[12 + i] = my_ip[i];
+            for (size_t i = 0; i < 4; ++i) ip[16 + i] = gw_ip[i];
             const uint16_t csum = ipv4_checksum(ip, 20);
             ip[10] = static_cast<uint8_t>((csum >> 8) & 0xFF);
             ip[11] = static_cast<uint8_t>(csum & 0xFF);
@@ -382,7 +652,8 @@ struct NetStack {
                 uint32_t rlen = 0, tok = 0;
                 while (rx_pop(&f, &rlen, &tok)) {
                     if (f && rlen >= 46 && f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 &&
-                        f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 2) {
+                        f[26] == gw_ip[0] && f[27] == gw_ip[1] &&
+                        f[28] == gw_ip[2] && f[29] == gw_ip[3]) {
                         const uint16_t sport = static_cast<uint16_t>((f[34] << 8) | f[35]);
                         const uint16_t dport = static_cast<uint16_t>((f[36] << 8) | f[37]);
                         const uint16_t ulen  = static_cast<uint16_t>((f[38] << 8) | f[39]);
@@ -734,11 +1005,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uint8_t saved_gw_mac[6]{};
 
     if (ok) {
+        dev.run_dhcp(ring);
+
         size_t pos = append_mac(mac_str, 0, dev.nic->mac);
         pos = usr::append_str(mac_str, pos, " (tx=1)");
         mac_str[pos] = '\0';
         size_t ipos = 0;
-        ipos = usr::append_str(ip_str, ipos, "ip=10.0.2.15/24 gw=10.0.2.2 dns=10.0.2.3 mac=");
+        ipos = usr::append_str(ip_str, ipos, "ip=");
+        ipos = append_ip(ip_str, ipos, dev.my_ip);
+        ip_str[ipos++] = '/';
+        ipos = usr::append_uint(ip_str, ipos, dev.prefix_len);
+        ipos = usr::append_str(ip_str, ipos, " gw=");
+        ipos = append_ip(ip_str, ipos, dev.gw_ip);
+        ipos = usr::append_str(ip_str, ipos, " dns=");
+        ipos = append_ip(ip_str, ipos, dev.dns_ip);
+        ipos = usr::append_str(ip_str, ipos, " mac=");
         ipos = append_mac(ip_str, ipos, dev.nic->mac);
         ip_str[ipos] = '\0';
 
@@ -748,17 +1029,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             gw_ok = true;
             dev.send_udp_probe(ring, gw_mac);
             size_t apos = 0;
-            apos = usr::append_str(arp_str, apos, "gw=10.0.2.2 mac=");
+            apos = usr::append_str(arp_str, apos, "gw=");
+            apos = append_ip(arp_str, apos, dev.gw_ip);
+            apos = usr::append_str(arp_str, apos, " mac=");
             apos = append_mac(arp_str, apos, gw_mac);
             apos = usr::append_str(arp_str, apos, " udp_tx=1");
             arp_str[apos] = '\0';
 
             if (dev.ping_gateway(ring, gw_mac)) {
-                static constexpr char kPingOk[] = "10.0.2.2 icmp_echo_reply seq=1 ok";
-                for (size_t i = 0; i < sizeof(kPingOk); ++i) ping_str[i] = kPingOk[i];
+                size_t ppos = append_ip(ping_str, 0, dev.gw_ip);
+                ppos = usr::append_str(ping_str, ppos, " icmp_echo_reply seq=1 ok");
+                ping_str[ppos] = '\0';
             } else {
-                static constexpr char kPingTo[] = "10.0.2.2 icmp_timeout";
-                for (size_t i = 0; i < sizeof(kPingTo); ++i) ping_str[i] = kPingTo[i];
+                size_t ppos = append_ip(ping_str, 0, dev.gw_ip);
+                ppos = usr::append_str(ping_str, ppos, " icmp_timeout");
+                ping_str[ppos] = '\0';
             }
 
             if (gw_ok) {
@@ -769,15 +1054,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             bool dns_has_a = false;
             uint8_t dns_a_ip[4]{};
             if (dev.query_dns_server(ring, gw_mac, &dns_rcode, &dns_has_a, dns_a_ip)) {
-                size_t dpos = 0;
-                dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_rx=1 rcode=");
+                size_t dpos = append_ip(dns_str, 0, dev.dns_ip);
+                dpos = usr::append_str(dns_str, dpos, " dns_rx=1 rcode=");
                 dpos = usr::append_uint(dns_str, dpos, dns_rcode);
                 if (dns_has_a) {
                     dpos = usr::append_str(dns_str, dpos, " a=");
-                    for (size_t k = 0; k < 4; ++k) {
-                        if (k > 0) dns_str[dpos++] = '.';
-                        dpos = usr::append_uint(dns_str, dpos, dns_a_ip[k]);
-                    }
+                    dpos = append_ip(dns_str, dpos, dns_a_ip);
                 }
                 dpos = usr::append_str(dns_str, dpos, " rx_repost=");
                 dpos = usr::append_uint(dns_str, dpos, dev.nic->rx_reposted);
@@ -785,20 +1067,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 dpos = usr::append_uint(dns_str, dpos, dev.nic->irq_wakeups);
                 dns_str[dpos] = '\0';
             } else {
-                size_t dpos = 0;
-                dpos = usr::append_str(dns_str, dpos, "10.0.2.3 dns_tx=1 rx_repost=");
+                size_t dpos = append_ip(dns_str, 0, dev.dns_ip);
+                dpos = usr::append_str(dns_str, dpos, " dns_tx=1 rx_repost=");
                 dpos = usr::append_uint(dns_str, dpos, dev.nic->rx_reposted);
                 dpos = usr::append_str(dns_str, dpos, " irq=");
                 dpos = usr::append_uint(dns_str, dpos, dev.nic->irq_wakeups);
                 dns_str[dpos] = '\0';
             }
         } else {
-            static constexpr char kNoArp[] = "gw=10.0.2.2 mac=timeout udp_tx=0";
-            for (size_t i = 0; i < sizeof(kNoArp); ++i) arp_str[i] = kNoArp[i];
-            static constexpr char kPingNo[] = "10.0.2.2 no_arp";
-            for (size_t i = 0; i < sizeof(kPingNo); ++i) ping_str[i] = kPingNo[i];
-            static constexpr char kDnsNo[] = "10.0.2.3 no_arp";
-            for (size_t i = 0; i < sizeof(kDnsNo); ++i) dns_str[i] = kDnsNo[i];
+            size_t apos = usr::append_str(arp_str, 0, "gw=");
+            apos = append_ip(arp_str, apos, dev.gw_ip);
+            apos = usr::append_str(arp_str, apos, " mac=timeout udp_tx=0");
+            arp_str[apos] = '\0';
+            size_t ppos = append_ip(ping_str, 0, dev.gw_ip);
+            ppos = usr::append_str(ping_str, ppos, " no_arp");
+            ping_str[ppos] = '\0';
+            size_t dpos = append_ip(dns_str, 0, dev.dns_ip);
+            dpos = usr::append_str(dns_str, dpos, " no_arp");
+            dns_str[dpos] = '\0';
         }
     } else {
         static constexpr char kNoNet[] = "NO-VIRTIO-NET";
@@ -846,9 +1132,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uint8_t* tftp_buf = nullptr;
     size_t tftp_len = 0;
     char dhcp_str[96]{};
-    if (ok && gw_ready) {
-        static constexpr char kDhcpOk[] = "dhcp=OK ip=10.0.2.15/24 gw=10.0.2.2 dns=10.0.2.3";
-        for (size_t i = 0; i < sizeof(kDhcpOk); ++i) dhcp_str[i] = kDhcpOk[i];
+    if (ok && (dev.dhcp_leased || gw_ready)) {
+        size_t dp = usr::append_str(dhcp_str, 0, dev.dhcp_leased ? "dhcp=OK(lease) ip=" : "dhcp=OK ip=");
+        dp = append_ip(dhcp_str, dp, dev.my_ip);
+        dhcp_str[dp++] = '/';
+        dp = usr::append_uint(dhcp_str, dp, dev.prefix_len);
+        dp = usr::append_str(dhcp_str, dp, " gw=");
+        dp = append_ip(dhcp_str, dp, dev.gw_ip);
+        dp = usr::append_str(dhcp_str, dp, " dns=");
+        dp = append_ip(dhcp_str, dp, dev.dns_ip);
+        dhcp_str[dp] = '\0';
     } else {
         static constexpr char kDhcpLo[] = "dhcp=loopback ip=127.0.0.1/8";
         for (size_t i = 0; i < sizeof(kDhcpLo); ++i) dhcp_str[i] = kDhcpLo[i];
@@ -1216,6 +1509,57 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
                                                    static_cast<uint32_t>(rstat), 105));
+                continue;
+            }
+            if (ep == ep_ping && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                char ip_in[32]{};
+                size_t ilen = msg.len < sizeof(ip_in) - 1 ? msg.len : sizeof(ip_in) - 1;
+                const char* in_src = msg.data;
+                if (msg.shm_id != 0) {
+                    const char* s = map_client_shm(ring, msg.shm_id);
+                    if (s) in_src = s + msg.shm_offset;
+                }
+                for (size_t i = 0; i < ilen; ++i) ip_in[i] = in_src[i];
+                while (ilen > 0 && (ip_in[ilen - 1] == '\n' || ip_in[ilen - 1] == '\r' || ip_in[ilen - 1] == ' ')) {
+                    --ilen;
+                }
+                ip_in[ilen] = '\0';
+                uint8_t target_ip[4]{};
+                if (ok && gw_ready && parse_ipv4_str(ip_in, ilen, target_ip)) {
+                    uint8_t target_mac[6]{};
+                    bool same_subnet = true;
+                    for (size_t k = 0; k < 4; ++k) {
+                        if ((target_ip[k] & dev.subnet[k]) != (dev.my_ip[k] & dev.subnet[k])) {
+                            same_subnet = false;
+                        }
+                    }
+                    bool have_mac = false;
+                    if (same_subnet) {
+                        have_mac = dev.resolve_arp(ring, target_ip, target_mac);
+                    } else {
+                        for (size_t k = 0; k < 6; ++k) target_mac[k] = saved_gw_mac[k];
+                        have_mac = true;
+                    }
+                    static uint16_t s_ping_seq = 1u;
+                    ++s_ping_seq;
+                    if (!have_mac) {
+                        size_t ppos = append_ip(ping_str, 0, target_ip);
+                        ppos = usr::append_str(ping_str, ppos, " no_arp");
+                        ping_str[ppos] = '\0';
+                    } else if (dev.ping_host(ring, target_ip, target_mac, s_ping_seq)) {
+                        size_t ppos = append_ip(ping_str, 0, target_ip);
+                        ppos = usr::append_str(ping_str, ppos, " icmp_echo_reply seq=");
+                        ppos = usr::append_uint(ping_str, ppos, s_ping_seq);
+                        ppos = usr::append_str(ping_str, ppos, " ok");
+                        ping_str[ppos] = '\0';
+                    } else {
+                        size_t ppos = append_ip(ping_str, 0, target_ip);
+                        ppos = usr::append_str(ping_str, ppos, " icmp_timeout");
+                        ping_str[ppos] = '\0';
+                    }
+                }
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                                                   static_cast<uint32_t>(msg.len), 105));
                 continue;
             }
             if (ep == ep_dns && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {

@@ -22,6 +22,7 @@ constexpr uintptr_t kRegIsr       = 0x3E; // Interrupt Status Register (16-bit, 
 constexpr uintptr_t kRegTcr       = 0x40; // Transmit Configuration Register (32-bit)
 constexpr uintptr_t kRegRcr       = 0x44; // Receive Configuration Register (32-bit)
 constexpr uintptr_t kRegCr9346    = 0x50; // 93C46 / Config register unlock (8-bit)
+constexpr uintptr_t kRegPhyStatus = 0x6C; // PHY Status (bit 1 = LinkStatus)
 constexpr uintptr_t kRegRms       = 0xDA; // Rx Packet Maximum Size (16-bit)
 constexpr uintptr_t kRegCPlusCmd  = 0xE0; // C+ Command Register (16-bit)
 constexpr uintptr_t kRegRdsarLo   = 0xE4; // RX Descriptor Start Address Lo
@@ -257,14 +258,25 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(d.mmio, kRegMar0, 0xFFFFFFFFu);
     w32(d.mmio, kRegMar4, 0xFFFFFFFFu);
 
+    // Enable Transmitter & Receiver BEFORE TCR/RCR (required on RTL8168/8111 silicon).
+    w8(d.mmio, kRegCmd, static_cast<uint8_t>(kCmdRe | kCmdTe));
+
     // TCR: standard IEEE 802.3 IFG (3 << 24) | unlimited TX DMA burst (7 << 8).
     w32(d.mmio, kRegTcr, (3u << 24) | (7u << 8));
     // RCR: APM | AM | AB (0x0E) | unlimited RX DMA burst (7 << 8) | no RX FIFO threshold (7 << 13).
     w32(d.mmio, kRegRcr, 0x0Eu | (7u << 8) | (7u << 13));
 
-    // Enable Transmitter & Receiver, then re-lock config registers.
-    w8(d.mmio, kRegCmd, static_cast<uint8_t>(kCmdRe | kCmdTe));
+    // Re-lock config registers.
     w8(d.mmio, kRegCr9346, kCr9346Normal);
+
+    // Wait briefly (up to 500ms) for PHY link-up if not already linked.
+    for (uint32_t i = 0; i < 50u; ++i) {
+        if ((r8(d.mmio, kRegPhyStatus) & 0x02u) != 0u) break;
+        int32_t sr = abi::kErrAgain;
+        while (sr == abi::kErrAgain) {
+            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 114));
+        }
+    }
 
     // 6. Enable RX/TX interrupts and claim PCI IRQ.
     w16(d.mmio, kRegIsr, 0xFFFFu);
@@ -276,7 +288,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     d.base.name                = "rtl8111";
-    d.base.needs_rx_poll_sleep = false;
+    d.base.needs_rx_poll_sleep = true;
     d.base.tx_frame            = rtl8111_tx_frame;
     d.base.tx_frame_direct     = rtl8111_tx_frame_direct;
     d.base.rx_has_pending      = rtl8111_rx_has_pending;
