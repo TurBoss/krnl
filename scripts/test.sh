@@ -378,4 +378,31 @@ do
 done
 echo "PASS (smp4)"
 
+echo "=== Testing x86_64 UEFI Q35 (ACPI MADT + IOAPIC + AHCI + GOP) ==="
+rm -f build/test-disk.img
+make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
+q35_out="$(timeout 20 qemu-system-x86_64 -machine q35 -smp 2 -nographic -no-reboot -m 128M \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device ide-hd,drive=hd0,bus=ide.0 \
+    -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=none,id=esp0 \
+    -device ide-hd,drive=esp0,bus=ide.1,bootindex=1 \
+    -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56 < /dev/null 2>&1 || true)"
+for pat in \
+    '\[acpi\] madt cpus=2 lapic=0xfee00000 ioapic=0xfec00000 iso0=2' \
+    '\[sh\] persistent-disk-ok' \
+    '\[sh\] ext2_rw OK' \
+    '\[sh\] ether_drv OK \(drv=e1000-drv' \
+    '\[sh\] blk_drv OK \(drv=ahci-drv' \
+    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 px=0x112233 fbterm=OK\)' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${q35_out}"; then
+        echo "FAIL (x86_64-q35): missing expected pattern: ${pat}"
+        echo "${q35_out}"
+        exit 1
+    fi
+done
+echo "PASS (x86_64-q35)"
+
 echo "=== ALL TARGETS PASSED ==="

@@ -79,6 +79,18 @@ struct EfiGop {
     EfiGopMode* mode;
 };
 
+struct EfiGuid {
+    uint32_t d1;
+    uint16_t d2;
+    uint16_t d3;
+    uint8_t  d4[8];
+};
+
+struct EfiConfigurationTable {
+    EfiGuid vendor_guid;
+    void*   vendor_table;
+};
+
 struct EfiSystemTable {
     EfiTableHeader hdr;
     uint16_t* firmware_vendor;
@@ -106,7 +118,7 @@ constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
 constexpr size_t   kUserVirtSize = 2 * 1024 * 1024;        // 2 MiB private per-process user window
 constexpr size_t   kFbApertureSize = 16 * 1024 * 1024;     // 16 MiB high-res GOP FB aperture above user window
-constexpr size_t   kMaxAspaces = 16;
+constexpr size_t   kMaxAspaces = 24;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
@@ -117,8 +129,156 @@ inline uint8_t inb(uint16_t port) { uint8_t v; asm volatile("inb %1, %0" : "=a"(
 inline void outw(uint16_t port, uint16_t val) { asm volatile("outw %0, %1" : : "a"(val), "Nd"(port)); }
 inline void io_wait() { outb(0x80, 0); }
 
+uint64_t g_acpi_lapic_addr = 0;
+uint64_t g_ioapic_base = 0;
+uint32_t g_acpi_cpu_count = 0;
+uint8_t  g_acpi_cpu_apic_ids[hal::kMaxCpus]{};
+uint32_t g_irq_to_gsi[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+bool     g_irq_level_low[16]{};
+bool     g_use_ioapic = false;
+
+inline void ioapic_w32(uint32_t reg, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t*>(g_ioapic_base + 0x00) = reg;
+    *reinterpret_cast<volatile uint32_t*>(g_ioapic_base + 0x10) = val;
+}
+
+void ioapic_set_redir(uint32_t gsi, uint8_t vector, bool masked, bool level_low) {
+    if (g_ioapic_base == 0 || gsi >= 24) return;
+    uint32_t lo = vector;
+    if (level_low) lo |= (1u << 13) | (1u << 15); // Active-low | Level-triggered
+    if (masked)    lo |= (1u << 16);              // Mask bit
+    ioapic_w32(0x10u + gsi * 2u + 1u, 0u);        // Destination LAPIC ID 0
+    ioapic_w32(0x10u + gsi * 2u, lo);
+}
+
+void probe_acpi_madt(EfiSystemTable* st) {
+    if (!st || !st->configuration_table || st->number_of_table_entries == 0) return;
+    static constexpr EfiGuid kAcpi20Guid = {
+        0x8868e871u, 0xe4f1u, 0x11d3u, {0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81}
+    };
+    static constexpr EfiGuid kAcpi10Guid = {
+        0xeb9d2d30u, 0x2d88u, 0x11d3u, {0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}
+    };
+    auto guid_eq = [](const EfiGuid& a, const EfiGuid& b) -> bool {
+        if (a.d1 != b.d1 || a.d2 != b.d2 || a.d3 != b.d3) return false;
+        for (int i = 0; i < 8; ++i) if (a.d4[i] != b.d4[i]) return false;
+        return true;
+    };
+    const auto* tbls = reinterpret_cast<const EfiConfigurationTable*>(st->configuration_table);
+    const uint8_t* rsdp = nullptr;
+    for (uint64_t i = 0; i < st->number_of_table_entries; ++i) {
+        if (guid_eq(tbls[i].vendor_guid, kAcpi20Guid)) {
+            rsdp = reinterpret_cast<const uint8_t*>(tbls[i].vendor_table);
+            break;
+        }
+        if (!rsdp && guid_eq(tbls[i].vendor_guid, kAcpi10Guid)) {
+            rsdp = reinterpret_cast<const uint8_t*>(tbls[i].vendor_table);
+        }
+    }
+    if (!rsdp) return;
+    if (rsdp[0] != 'R' || rsdp[1] != 'S' || rsdp[2] != 'D' || rsdp[3] != ' ') return;
+
+    const uint8_t rev = rsdp[15];
+    const uint8_t* madt = nullptr;
+    if (rev >= 2) {
+        uint64_t xsdt_pa = 0;
+        for (int i = 0; i < 8; ++i) xsdt_pa |= static_cast<uint64_t>(rsdp[24 + i]) << (i * 8);
+        if (xsdt_pa != 0 && xsdt_pa < 0x100000000ULL) {
+            const auto* xsdt = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(xsdt_pa));
+            uint32_t len = 0;
+            for (int i = 0; i < 4; ++i) len |= static_cast<uint32_t>(xsdt[4 + i]) << (i * 8);
+            for (uint32_t off = 36; off + 8 <= len; off += 8) {
+                uint64_t pa = 0;
+                for (int i = 0; i < 8; ++i) pa |= static_cast<uint64_t>(xsdt[off + i]) << (i * 8);
+                if (pa != 0 && pa < 0x100000000ULL) {
+                    const auto* h = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
+                    if (h[0] == 'A' && h[1] == 'P' && h[2] == 'I' && h[3] == 'C') { madt = h; break; }
+                }
+            }
+        }
+    }
+    if (!madt) {
+        uint32_t rsdt_pa = 0;
+        for (int i = 0; i < 4; ++i) rsdt_pa |= static_cast<uint32_t>(rsdp[16 + i]) << (i * 8);
+        if (rsdt_pa != 0) {
+            const auto* rsdt = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rsdt_pa));
+            uint32_t len = 0;
+            for (int i = 0; i < 4; ++i) len |= static_cast<uint32_t>(rsdt[4 + i]) << (i * 8);
+            for (uint32_t off = 36; off + 4 <= len; off += 4) {
+                uint32_t pa = 0;
+                for (int i = 0; i < 4; ++i) pa |= static_cast<uint32_t>(rsdt[off + i]) << (i * 8);
+                if (pa != 0) {
+                    const auto* h = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
+                    if (h[0] == 'A' && h[1] == 'P' && h[2] == 'I' && h[3] == 'C') { madt = h; break; }
+                }
+            }
+        }
+    }
+    if (!madt) return;
+
+    uint32_t mlen = 0, lapic32 = 0;
+    for (int i = 0; i < 4; ++i) {
+        mlen    |= static_cast<uint32_t>(madt[4 + i]) << (i * 8);
+        lapic32 |= static_cast<uint32_t>(madt[36 + i]) << (i * 8);
+    }
+    g_acpi_lapic_addr = lapic32;
+    uint32_t off = 44;
+    while (off + 2 <= mlen) {
+        const uint8_t etype = madt[off];
+        const uint8_t elen  = madt[off + 1];
+        if (elen < 2 || off + elen > mlen) break;
+        if (etype == 0 && elen >= 8) {
+            // Processor Local APIC
+            const uint8_t apic_id = madt[off + 3];
+            uint32_t flags = 0;
+            for (int i = 0; i < 4; ++i) flags |= static_cast<uint32_t>(madt[off + 4 + i]) << (i * 8);
+            if ((flags & 1u) != 0 && g_acpi_cpu_count < hal::kMaxCpus) {
+                g_acpi_cpu_apic_ids[g_acpi_cpu_count++] = apic_id;
+            }
+        } else if (etype == 1 && elen >= 12) {
+            // I/O APIC
+            uint32_t ioa = 0, gsi_base = 0;
+            for (int i = 0; i < 4; ++i) {
+                ioa      |= static_cast<uint32_t>(madt[off + 4 + i]) << (i * 8);
+                gsi_base |= static_cast<uint32_t>(madt[off + 8 + i]) << (i * 8);
+            }
+            if (gsi_base == 0 && ioa != 0) g_ioapic_base = ioa;
+        } else if (etype == 2 && elen >= 10) {
+            // Interrupt Source Override (ISA IRQ -> GSI)
+            const uint8_t bus_irq = madt[off + 3];
+            uint32_t gsi = 0;
+            for (int i = 0; i < 4; ++i) gsi |= static_cast<uint32_t>(madt[off + 4 + i]) << (i * 8);
+            const uint16_t flags = static_cast<uint16_t>(madt[off + 8] | (madt[off + 9] << 8));
+            if (bus_irq < 16) {
+                g_irq_to_gsi[bus_irq] = gsi;
+                g_irq_level_low[bus_irq] = ((flags & 0x0Cu) == 0x0Cu);
+            }
+        }
+        off += elen;
+    }
+}
+
+void init_ioapic() {
+    if (g_ioapic_base == 0) return;
+    // Mask legacy 8259A PIC completely and route hardware IRQs via ACPI IOAPIC.
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
+    for (uint32_t g = 0; g < 24; ++g) {
+        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + (g < 16 ? g : 15)), true, false);
+    }
+    // Unmask PIT timer IRQ 0 (mapped through MADT ISO, typically GSI 2 -> vector 0x20).
+    ioapic_set_redir(g_irq_to_gsi[0], 0x20, false, false);
+    g_use_ioapic = true;
+}
+
 bool irq_enable(hal::IrqId irq) {
     if (irq >= 16) return false;
+    if (g_use_ioapic) {
+        const uint32_t gsi = g_irq_to_gsi[irq];
+        const bool level_low = g_irq_level_low[irq] || (irq >= 9 && irq <= 11);
+        ioapic_set_redir(gsi, static_cast<uint8_t>(0x20u + irq), false, level_low);
+        return true;
+    }
     if (irq < 8) {
         outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
     } else {
@@ -245,8 +405,9 @@ void init_paging() {
             g_kern_pd[g][i] = ((g << 30) | (i << 21)) | kPresent | kRw | kPs2M | kGlobal;
         }
     }
-    // Mark Local APIC MMIO 2 MiB window (0xFEE00000) uncacheable (PCD).
+    // Mark Local APIC (0xFEE00000) and IOAPIC (0xFEC00000) 2 MiB MMIO windows uncacheable (PCD).
     g_kern_pd[3][(0xFEE00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
+    g_kern_pd[3][(0xFEC00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     uint64_t cr4 = 0;
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
@@ -906,7 +1067,8 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
 
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
-        outb(kPic1Cmd, 0x20);
+        if (g_use_ioapic) lapic_eoi();
+        else outb(kPic1Cmd, 0x20);
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
@@ -914,13 +1076,19 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
 
     if (frame->vector >= 0x21 && frame->vector <= 0x2F) {
         const uint32_t irq = static_cast<uint32_t>(frame->vector - 0x20);
-        if (irq < 8) {
-            outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
+        if (g_use_ioapic) {
+            const bool level_low = g_irq_level_low[irq] || (irq >= 9 && irq <= 11);
+            ioapic_set_redir(g_irq_to_gsi[irq], static_cast<uint8_t>(frame->vector), true, level_low);
+            lapic_eoi();
         } else {
-            outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) | (1u << (irq - 8))));
-            outb(kPic2Cmd, 0x20);
+            if (irq < 8) {
+                outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
+            } else {
+                outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) | (1u << (irq - 8))));
+                outb(kPic2Cmd, 0x20);
+            }
+            outb(kPic1Cmd, 0x20);
         }
-        outb(kPic1Cmd, 0x20);
         if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
@@ -952,6 +1120,7 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
 
 extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_table) {
     probe_uefi_gop(system_table);
+    probe_acpi_madt(system_table);
     exit_uefi_boot_services(image_handle, system_table);
     asm volatile("cli");
 
@@ -961,6 +1130,33 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     calibrate_tsc();
     init_idt_and_pic();
     init_lapic();
+    init_ioapic();
+
+    if (g_acpi_lapic_addr != 0) {
+        auto put_s = [](const char* s) { while (*s) console_putc(*s++); };
+        auto put_u = [&](uint64_t v) {
+            char b[21]; int n = 0;
+            if (v == 0) { console_putc('0'); return; }
+            while (v > 0) { b[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
+            while (n > 0) console_putc(b[--n]);
+        };
+        auto put_x = [&](uint64_t v) {
+            put_s("0x");
+            char b[16]; int n = 0;
+            if (v == 0) { console_putc('0'); return; }
+            while (v > 0) {
+                uint8_t d = static_cast<uint8_t>(v & 0xFu);
+                b[n++] = (d < 10) ? static_cast<char>('0' + d) : static_cast<char>('a' + d - 10);
+                v >>= 4;
+            }
+            while (n > 0) console_putc(b[--n]);
+        };
+        put_s("[acpi] madt cpus="); put_u(g_acpi_cpu_count);
+        put_s(" lapic="); put_x(g_acpi_lapic_addr);
+        put_s(" ioapic="); put_x(g_ioapic_base);
+        put_s(" iso0="); put_u(g_irq_to_gsi[0]);
+        put_s("\n");
+    }
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
