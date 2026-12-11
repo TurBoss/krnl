@@ -423,13 +423,24 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     w32(mmio, kMgaAr3, 0u);
     w32(mmio, kMgaYDstLen | kMgaExec, (y << 16) | (h & 0xFFFFu));
 
+    uint32_t avail = 0;
+    auto push_iload = [&](uint32_t word) {
+        if (avail == 0) {
+            for (uint32_t spin = 0; spin < 200000u; ++spin) {
+                avail = r32(mmio, kMgaFifoStatus) & 0xFFu;
+                if (avail > 0) break;
+            }
+        }
+        iload[0] = word;
+        if (avail > 0) --avail;
+    };
     for (size_t i = 0; i < full_words; ++i) {
-        iload[0] = abi::cpu_to_le32(abi::rd_le32(bits + i * 4u));
+        push_iload(abi::cpu_to_le32(abi::rd_le32(bits + i * 4u)));
     }
     if (rem_bytes > 0) {
         uint8_t tail[4]{};
         for (size_t k = 0; k < rem_bytes; ++k) tail[k] = bits[full_words * 4u + k];
-        iload[0] = abi::cpu_to_le32(abi::rd_le32(tail));
+        push_iload(abi::cpu_to_le32(abi::rd_le32(tail)));
     }
     mga_mb();
     mga_wait_idle_mmio(mmio);

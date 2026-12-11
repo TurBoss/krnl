@@ -70,8 +70,11 @@ bool load_psf1_font(abi::IoRing& ring) {
         if (fd < 0) continue;
         size_t total = 0;
         while (total < sizeof(fbuf)) {
-            const int32_t n = usr::p9_read(ring, fd, reinterpret_cast<char*>(fbuf + total),
-                                           sizeof(fbuf) - total);
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                                        reinterpret_cast<uintptr_t>(fbuf + total),
+                                        static_cast<uint32_t>(sizeof(fbuf) - total), 0, 38);
+            rd.aux[1] = total;
+            const int32_t n = usr::ring_call(ring, rd);
             if (n <= 0) break;
             total += static_cast<size_t>(n);
         }
