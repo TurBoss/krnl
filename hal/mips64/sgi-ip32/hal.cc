@@ -225,8 +225,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     // so a previously invalid sibling half never triggers a spurious TLB Invalid fault.
     const uint64_t entry_hi = (static_cast<uint64_t>(va) & ~0x1FFFULL) | static_cast<uint64_t>(aspace);
     const size_t even_idx = idx & ~static_cast<size_t>(1);
-    const uint64_t lo0 = g_aspace_pt[aspace][even_idx];
-    const uint64_t lo1 = g_aspace_pt[aspace][even_idx + 1];
+    const uint64_t lo0 = g_aspace_pt[aspace][even_idx], lo1 = g_aspace_pt[aspace][even_idx + 1];
 
     uint64_t saved_hi = 0;
     int32_t probe_idx = -1;

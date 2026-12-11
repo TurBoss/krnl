@@ -117,8 +117,7 @@ void init_ppc_mmu() {
     const uint32_t bat1u = 0x80001FFEu;
     const uint32_t bat1l = 0x8000002Au; // WIMG=0101 (I|G), PP=2
     // DBAT2: [0xF0000000, 0x100000000) 256 MiB UniNorth PCI config space, Supervisor-only, CI+G, RW.
-    const uint32_t bat2u = 0xF0001FFEu;
-    const uint32_t bat2l = 0xF000002Au;
+    const uint32_t bat2u = 0xF0001FFEu, bat2l = 0xF000002Au;
 
     asm volatile(
         "mtibatl 0, %0; mtibatu 0, %1\n"
@@ -177,10 +176,8 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
-    const uint32_t vsid = aspace * 31u;
-    const uint32_t page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
-    const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu;
-    const uint32_t hash0 = (vsid ^ page_idx) & 0x3FFu;
+    const uint32_t vsid = aspace * 31u, page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
+    const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu, hash0 = (vsid ^ page_idx) & 0x3FFu;
     const uint32_t hash1 = (~hash0) & 0x3FFu;
 
     const uint32_t pte0_pri = (1u << 31) | (vsid << 7) | api;            // V=1, H=0
@@ -258,8 +255,7 @@ void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
     const auto* s = static_cast<const uint8_t*>(src);
     for (size_t i = 0; i < len; ++i) d[i] = s[i];
     // Flush D-cache & invalidate I-cache for loaded ELF code pages on PowerPC!
-    const uintptr_t start = static_cast<uintptr_t>(pa) & ~31u;
-    const uintptr_t end = static_cast<uintptr_t>(pa) + len;
+    const uintptr_t start = static_cast<uintptr_t>(pa) & ~31u, end = static_cast<uintptr_t>(pa) + len;
     for (uintptr_t a = start; a < end; a += 32) {
         asm volatile("dcbst 0, %0; sync; icbi 0, %0" : : "r"(a) : "memory");
     }
@@ -279,12 +275,9 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if (g_loaded_aspace == 0 || g_loaded_aspace > kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint32_t vsid = g_loaded_aspace * 31u;
-    const uint32_t page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
-    const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu;
-    const uint32_t hash0 = (vsid ^ page_idx) & 0x3FFu;
-    const uint32_t hash1 = (~hash0) & 0x3FFu;
-    const uint32_t pte0_pri = (1u << 31) | (vsid << 7) | api;
+    const uint32_t vsid = g_loaded_aspace * 31u, page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
+    const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu, hash0 = (vsid ^ page_idx) & 0x3FFu;
+    const uint32_t hash1 = (~hash0) & 0x3FFu, pte0_pri = (1u << 31) | (vsid << 7) | api;
     const uint32_t pte0_sec = (1u << 31) | (vsid << 7) | (1u << 6) | api;
     const uint32_t* pteg0 = &g_htab[hash0 * 16];
     const uint32_t* pteg1 = &g_htab[hash1 * 16];
@@ -596,8 +589,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
 
     // Probe UniNorth PCI bus 0 for VirtIO-blk-pci (1AF4:1001) and VirtIO-net-pci (1AF4:1000)
     // and expose their PCI I/O BARs through the UniNorth PCI I/O window (0xF2000000 + io_port).
-    hal::PhysAddr blk_mmio_phys = 0;
-    hal::PhysAddr net_mmio_phys = 0;
+    hal::PhysAddr blk_mmio_phys = 0, net_mmio_phys = 0;
     for (uint8_t slot = 1; slot < 32; ++slot) {
         const uint32_t id = pci_read32(0, slot, 0, 0x00);
         if ((id & 0xFFFFu) != 0x1AF4u) continue;

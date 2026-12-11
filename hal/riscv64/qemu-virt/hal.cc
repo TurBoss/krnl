@@ -122,13 +122,11 @@ void discover_dtb(uintptr_t dtb_addr) {
     if (dtb_addr != 0) {
         const auto* hdr = reinterpret_cast<const uint32_t*>(dtb_addr);
         if (bswap32(hdr[0]) == 0xd00dfeedU) {
-            const uint32_t off_struct = bswap32(hdr[2]);
-            const uint32_t off_strings = bswap32(hdr[3]);
+            const uint32_t off_struct = bswap32(hdr[2]), off_strings = bswap32(hdr[3]);
             const auto* p = reinterpret_cast<const uint32_t*>(dtb_addr + off_struct);
             const char* strings = reinterpret_cast<const char*>(dtb_addr + off_strings);
 
-            bool in_memory_node = false;
-            bool in_cpus_node = false;
+            bool in_memory_node = false, in_cpus_node = false;
             uint32_t dtb_cpus = 0;
             int depth = 0;
             for (;;) {
@@ -153,8 +151,7 @@ void discover_dtb(uintptr_t dtb_addr) {
                         in_cpus_node = false;
                     }
                 } else if (token == 3) {
-                    const uint32_t len = bswap32(*p++);
-                    const uint32_t nameoff = bswap32(*p++);
+                    const uint32_t len = bswap32(*p++), nameoff = bswap32(*p++);
                     const char* prop_name = strings + nameoff;
                     if (in_memory_node && cstr_eq(prop_name, "reg") && len >= 16) {
                         uint64_t base = read_be64(reinterpret_cast<const uint8_t*>(p));
@@ -293,8 +290,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
-    const size_t slot = aspace - 1;
-    const size_t idx = (va - kUserVirtBase) >> 12;
+    const size_t slot = aspace - 1, idx = (va - kUserVirtBase) >> 12;
     const uint64_t asid = aspace;
     if (flags == 0) {
         g_aspace_l0[slot][idx] = 0;
@@ -407,8 +403,7 @@ hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
 alignas(16) const uint8_t g_zero_fpu[544]{};
 
 void fpu_save(uint8_t* p) {
-    uintptr_t fs = (1ULL << 13);
-    uintptr_t fcsr = 0;
+    uintptr_t fs = (1ULL << 13), fcsr = 0;
     asm volatile(
         "csrs sstatus, %[fs]\n"
         ".option push\n"
@@ -430,8 +425,7 @@ void fpu_save(uint8_t* p) {
 }
 
 void fpu_restore(const uint8_t* p) {
-    uintptr_t fs = (1ULL << 13);
-    uintptr_t fcsr = 0;
+    uintptr_t fs = (1ULL << 13), fcsr = 0;
     asm volatile(
         "csrs sstatus, %[fs]\n"
         ".option push\n"
@@ -458,8 +452,7 @@ uint64_t rtc_read_epoch() {
     constexpr uintptr_t kGoldfishRtc = 0x101000UL;
     const uint32_t lo = *reinterpret_cast<const volatile uint32_t*>(kGoldfishRtc + 0x00);
     const uint32_t hi = *reinterpret_cast<const volatile uint32_t*>(kGoldfishRtc + 0x04);
-    const uint64_t ns = (static_cast<uint64_t>(hi) << 32) | lo;
-    const uint64_t sec = ns / 1000000000ULL;
+    const uint64_t ns = (static_cast<uint64_t>(hi) << 32) | lo, sec = ns / 1000000000ULL;
     return (sec >= 1577836800ULL) ? sec : 1767225600ULL;
 }
 
@@ -698,8 +691,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .shutdown = shutdown,
     };
 
-    const hal::PhysAddr blk_phys = probe_virtio_mmio(2);
-    const hal::PhysAddr net_phys = probe_virtio_mmio(1);
+    const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);
     const uint32_t blk_irq = blk_phys ? static_cast<uint32_t>(1 + ((blk_phys - 0x10001000ULL) / 0x1000ULL)) : 0;
     const uint32_t net_irq = net_phys ? static_cast<uint32_t>(1 + ((net_phys - 0x10001000ULL) / 0x1000ULL)) : 0;
 

@@ -431,8 +431,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         }
         if (fb_slot == kMaxFbPtSlots) return false;
         const size_t fb_off = static_cast<size_t>(va - (kUserVirtBase + kUserVirtSize));
-        const size_t pd_off = fb_off >> 22;
-        const size_t pt_idx = (fb_off >> 12) & 0x3FFu;
+        const size_t pd_off = fb_off >> 22, pt_idx = (fb_off >> 12) & 0x3FFu;
         g_aspace_pd[slot][65 + pd_off] = reinterpret_cast<uint32_t>(&g_fb_pt[fb_slot][pd_off][0]) |
                                          (1u << 0) | (1u << 1) | (1u << 2);
         pt_entry = &g_fb_pt[fb_slot][pd_off][pt_idx];
@@ -558,12 +557,8 @@ uint8_t cmos_read(uint8_t reg) {
 uint64_t rtc_read_epoch() {
     // MC146818 PC CMOS RTC via I/O ports 0x70/0x71.
     while ((cmos_read(0x0A) & 0x80u) != 0) {}
-    uint8_t sec   = cmos_read(0x00);
-    uint8_t min   = cmos_read(0x02);
-    uint8_t hour  = cmos_read(0x04);
-    uint8_t day   = cmos_read(0x07);
-    uint8_t month = cmos_read(0x08);
-    uint8_t year  = cmos_read(0x09);
+    uint8_t sec   = cmos_read(0x00), min   = cmos_read(0x02), hour  = cmos_read(0x04);
+    uint8_t day   = cmos_read(0x07), month = cmos_read(0x08), year  = cmos_read(0x09);
     const uint8_t reg_b = cmos_read(0x0B);
     if ((reg_b & 0x04u) == 0) {
         sec   = hal::bcd_to_bin(sec);

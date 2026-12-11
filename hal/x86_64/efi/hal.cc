@@ -242,8 +242,7 @@ void probe_acpi_madt(EfiSystemTable* st) {
     g_acpi_lapic_addr = lapic32;
     uint32_t off = 44;
     while (off + 2 <= mlen) {
-        const uint8_t etype = madt[off];
-        const uint8_t elen  = madt[off + 1];
+        const uint8_t etype = madt[off], elen  = madt[off + 1];
         if (elen < 2 || off + elen > mlen) break;
         if (etype == 0 && elen >= 8) {
             // Processor Local APIC
@@ -375,8 +374,7 @@ void tss_set_io_bitmap(uint32_t cpu, bool allow) {
 }
 
 void write_tss_desc(size_t idx, const Tss64& tss) {
-    const uint64_t base = reinterpret_cast<uint64_t>(&tss);
-    const uint64_t limit = sizeof(Tss64) - 1;
+    const uint64_t base = reinterpret_cast<uint64_t>(&tss), limit = sizeof(Tss64) - 1;
     g_gdt[idx] = (limit & 0xFFFFULL) | ((base & 0xFFFFFFULL) << 16) |
                  (0x89ULL << 40) | (((limit >> 16) & 0xFULL) << 48) | (((base >> 24) & 0xFFULL) << 56);
     g_gdt[idx + 1] = (base >> 32) & 0xFFFFFFFFULL;
@@ -553,8 +551,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     const size_t slot = aspace - 1;
     const uint32_t cpu = current_cpu_id();
-    const size_t off = static_cast<size_t>(va - kUserVirtBase);
-    const size_t pd_idx = off >> 21;
+    const size_t off = static_cast<size_t>(va - kUserVirtBase), pd_idx = off >> 21;
     const size_t pt_idx = (off >> 12) & 0x1FFu;
     uint64_t* pt_entry = nullptr;
     if (pd_idx == 0) {
@@ -844,12 +841,8 @@ uint8_t cmos_read(uint8_t reg) {
 uint64_t rtc_read_epoch() {
     // MC146818 PC CMOS RTC via I/O ports 0x70/0x71.
     while ((cmos_read(0x0A) & 0x80u) != 0) {}
-    uint8_t sec   = cmos_read(0x00);
-    uint8_t min   = cmos_read(0x02);
-    uint8_t hour  = cmos_read(0x04);
-    uint8_t day   = cmos_read(0x07);
-    uint8_t month = cmos_read(0x08);
-    uint8_t year  = cmos_read(0x09);
+    uint8_t sec   = cmos_read(0x00), min   = cmos_read(0x02), hour  = cmos_read(0x04);
+    uint8_t day   = cmos_read(0x07), month = cmos_read(0x08), year  = cmos_read(0x09);
     const uint8_t reg_b = cmos_read(0x0B);
     if ((reg_b & 0x04u) == 0) {
         sec   = hal::bcd_to_bin(sec);
@@ -1239,8 +1232,7 @@ void early_fb_putc(char c) {
         return;
     }
     auto* fb = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(g_gop_fb_phys));
-    const uint32_t fg = 0x00E0F0FFu;
-    const uint32_t bg = 0x00101820u;
+    const uint32_t fg = 0x00E0F0FFu, bg = 0x00101820u;
     const uint8_t pat = (c > ' ') ? static_cast<uint8_t>(0x3Cu) : 0x00u;
     for (uint32_t r = 0; r < 8; ++r) {
         auto* row = reinterpret_cast<volatile uint32_t*>(fb + (g_early_fb_y + r) * g_gop_fb_pitch + g_early_fb_x * 4u);

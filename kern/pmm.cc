@@ -89,8 +89,7 @@ hal::PhysAddr Pmm::alloc_page() {
 hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
     if (num_pages == 0) return 0;
     if (num_pages == 1) return alloc_page();
-    size_t run = 0;
-    size_t start = 0;
+    size_t run = 0, start = 0;
     for (size_t idx = 0; idx < managed_pages_; ++idx) {
         if (is_free(idx)) {
             if (run == 0) start = idx;

@@ -49,7 +49,7 @@ To avoid per-operation trap and context-switch overhead, user processes communic
 
 ## Implementation & Targets
 
-- **Language:** Lightweight (embedded / freestanding) C++ — no exceptions, no RTTI, and no dynamic runtime dependencies, leveraging strong types, `constexpr`, and zero-overhead abstractions.
+- **Language:** Lightweight (embedded / freestanding) C++ — no exceptions, no RTTI, and no dynamic runtime dependencies, leveraging strong types, `constexpr`, and zero-overhead abstractions. See [docs/coding-style.md](docs/coding-style.md) for coding conventions.
 - **Current Bring-Up Targets:**
   - `riscv64` / `qemu-virt` (OpenSBI, 2-core SMP via SBI HSM/IPI + Core 1 U-mode, Sv39 paging, user-space 16550A UART TX/RX + VirtIO-MMIO v2 blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=riscv64 run`
   - `aarch64` / `qemu-virt` (2-core SMP via PSCI/GICv2 SGI + Core 1 U-mode, 39-bit paging, user-space PL011 UART TX/RX + VirtIO-MMIO v2 blk & net RX/TX ARP/IPv4/UDP DMA): `make ARCH=aarch64 run`

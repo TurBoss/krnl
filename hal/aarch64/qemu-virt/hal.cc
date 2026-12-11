@@ -110,8 +110,7 @@ bool irq_enable(hal::IrqId irq) {
 hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
     for (uint32_t i = 0; i < 32; ++i) {
         const uintptr_t base = 0x0a000000ULL + static_cast<uintptr_t>(i) * 0x200ULL;
-        const uint32_t magic = mmio_read32(base + 0x00);
-        const uint32_t dev_id = mmio_read32(base + 0x08);
+        const uint32_t magic = mmio_read32(base + 0x00), dev_id = mmio_read32(base + 0x08);
         if (magic == 0x74726976u && dev_id == want_dev_id) {
             return static_cast<hal::PhysAddr>(base);
         }
@@ -146,13 +145,11 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
     if (dtb_addr != 0) {
         const auto* hdr = reinterpret_cast<const uint32_t*>(dtb_addr);
         if (bswap32(hdr[0]) == 0xd00dfeedU) {
-            const uint32_t off_struct = bswap32(hdr[2]);
-            const uint32_t off_strings = bswap32(hdr[3]);
+            const uint32_t off_struct = bswap32(hdr[2]), off_strings = bswap32(hdr[3]);
             const auto* p = reinterpret_cast<const uint32_t*>(dtb_addr + off_struct);
             const char* strings = reinterpret_cast<const char*>(dtb_addr + off_strings);
 
-            bool in_memory_node = false;
-            bool in_cpus_node = false;
+            bool in_memory_node = false, in_cpus_node = false;
             uint32_t dtb_cpus = 0;
             int depth = 0;
             for (;;) {
@@ -173,8 +170,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                         in_cpus_node = false;
                     }
                 } else if (token == 3) {
-                    const uint32_t len = bswap32(*p++);
-                    const uint32_t nameoff = bswap32(*p++);
+                    const uint32_t len = bswap32(*p++), nameoff = bswap32(*p++);
                     const char* prop_name = strings + nameoff;
                     if (in_memory_node && cstr_eq(prop_name, "reg") && len >= 16) {
                         uint64_t base = read_be64(reinterpret_cast<const uint8_t*>(p));
@@ -301,8 +297,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
-    const size_t slot = aspace - 1;
-    const size_t idx = (va - kUserVirtBase) >> 12;
+    const size_t slot = aspace - 1, idx = (va - kUserVirtBase) >> 12;
     const uint64_t tlbi_arg = (static_cast<uint64_t>(aspace) << 48) |
                               ((static_cast<uint64_t>(va) >> 12) & 0xFFFFFFFFFFFULL);
     if (flags == 0) {
@@ -583,8 +578,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
     TrapFrame* caller = (kind == 0 || kind == 1) ? g_current_task[cpu] : nullptr;
 
     if (kind == 1 || kind == 3) {
-        const uint32_t iar = mmio_read32(kGiccIar);
-        const uint32_t irq = iar & 0x3FFu;
+        const uint32_t iar = mmio_read32(kGiccIar), irq = iar & 0x3FFu;
         if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
             g_callbacks->on_ipi(current_cpu_id());
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
@@ -693,8 +687,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .shutdown = shutdown,
     };
 
-    const hal::PhysAddr blk_phys = probe_virtio_mmio(2);
-    const hal::PhysAddr net_phys = probe_virtio_mmio(1);
+    const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);
     const uint32_t blk_irq = blk_phys ? static_cast<uint32_t>(48 + ((blk_phys - 0x0a000000ULL) / 0x200ULL)) : 0;
     const uint32_t net_irq = net_phys ? static_cast<uint32_t>(48 + ((net_phys - 0x0a000000ULL) / 0x200ULL)) : 0;
 

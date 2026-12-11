@@ -45,8 +45,7 @@ struct alignas(64) InterCoreRing {
     InterCoreMsg slots[8];
 
     bool push(const InterCoreMsg& msg) {
-        const uint32_t t = tail;
-        const uint32_t h = abi::atomic_load_acq(&head);
+        const uint32_t t = tail, h = abi::atomic_load_acq(&head);
         if (t - h >= 8) {
             return false;
         }
@@ -56,8 +55,7 @@ struct alignas(64) InterCoreRing {
     }
 
     bool pop(InterCoreMsg& out) {
-        const uint32_t h = head;
-        const uint32_t t = abi::atomic_load_acq(&tail);
+        const uint32_t h = head, t = abi::atomic_load_acq(&tail);
         if (h == t) {
             return false;
         }
@@ -73,8 +71,7 @@ struct alignas(64) CrossCoreIpcRing {
     abi::IpcMsg slots[8];
 
     bool push(const abi::IpcMsg& msg) {
-        const uint32_t t = tail;
-        const uint32_t h = abi::atomic_load_acq(&head);
+        const uint32_t t = tail, h = abi::atomic_load_acq(&head);
         if (t - h >= 8) {
             return false;
         }
@@ -84,8 +81,7 @@ struct alignas(64) CrossCoreIpcRing {
     }
 
     bool pop(abi::IpcMsg& out) {
-        const uint32_t h = head;
-        const uint32_t t = abi::atomic_load_acq(&tail);
+        const uint32_t h = head, t = abi::atomic_load_acq(&tail);
         if (h == t) {
             return false;
         }
@@ -549,11 +545,7 @@ Task g_tasks[kMaxTasks];
 Core1State g_c1; // Independent local scheduler & service table on Core 1
 
 struct CpuRunq {
-    uint32_t online = 0;
-    uint32_t ipi_pongs = 0;
-    uint32_t timer_ticks = 0;
-    uint32_t reply_val = 0;
-    uint32_t reply_seq = 0;
+    uint32_t online = 0, ipi_pongs = 0, timer_ticks = 0, reply_val = 0, reply_seq = 0;
     InterCoreRing to_cpu{};
 };
 CpuRunq g_cpus[hal::kMaxCpus]{};
@@ -726,8 +718,7 @@ void c0_drain_ic_ring() {
             kwrite(")\n");
             wake_task_waiters(msg.payload);
         } else if (msg.kind == 8) { // kPipeWrite from Core 1 task
-            const uint32_t pidx = msg.payload;
-            const uint32_t len = msg.reserved;
+            const uint32_t pidx = msg.payload, len = msg.reserved;
             if (pidx < kMaxPipes && g_pipes[pidx].active) {
                 Pipe& p = g_pipes[pidx];
                 for (uint32_t i = 0; i < len && i < sizeof(g_xcore_pipe_buf); ++i) {
@@ -1579,9 +1570,7 @@ void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t l
     const auto* bytes = static_cast<const uint8_t*>(src);
     size_t done = 0;
     while (done < len) {
-        const size_t cur = static_cast<size_t>(offset) + done;
-        const size_t pg = cur / psz;
-        const size_t pg_off = cur % psz;
+        const size_t cur = static_cast<size_t>(offset) + done, pg = cur / psz, pg_off = cur % psz;
         size_t chunk = psz - pg_off;
         if (chunk > len - done) chunk = len - done;
         const hal::PhysAddr pa = (pg == 0) ? g_shm_pages[idx] : g_shm_extra_pages[idx][pg];
@@ -2283,8 +2272,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint64_t epoch = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL;
         uint32_t sec_of_day = 0;
         uint64_t days = abi::divmod_u64_u32(epoch, 86400u, &sec_of_day);
-        const uint32_t hour = sec_of_day / 3600u;
-        const uint32_t min  = (sec_of_day % 3600u) / 60u;
+        const uint32_t hour = sec_of_day / 3600u, min  = (sec_of_day % 3600u) / 60u;
         const uint32_t sec  = sec_of_day % 60u;
         uint32_t year = 1970u;
         auto is_leap = [](uint32_t y) { return ((y % 4u) == 0u && (y % 100u) != 0u) || ((y % 400u) == 0u); };
@@ -2338,8 +2326,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             while (n > 0) putc(tmp[--n]);
         };
-        const uint64_t ticks = g_timer_ticks;
-        const uint64_t now = g_hal->timer_now();
+        const uint64_t ticks = g_timer_ticks, now = g_hal->timer_now();
         const uint32_t hz_khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u, nullptr));
         const uint64_t us = (hz_khz > 0) ? abi::divmod_u64_u32(now * 1000ULL, hz_khz, nullptr) : (ticks * 10000ULL);
         puts("uptime_ms=");
@@ -2669,8 +2656,7 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_dup2(Task* t, const abi::Sqe& sqe) {
-    const uint32_t oldfd = sqe.handle;
-    const uint32_t newfd = sqe.op_flags;
+    const uint32_t oldfd = sqe.handle, newfd = sqe.op_flags;
     if (oldfd >= kMaxFds || newfd >= kMaxFds || t->fds[oldfd].kind == FdKind::kNone) {
         return abi::kErrBadFd;
     }
@@ -3228,8 +3214,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         if (sqe.offset >= static_cast<uint64_t>(npages) * page_sz) {
             return abi::kErrInval;
         }
-        const uint32_t off32 = static_cast<uint32_t>(sqe.offset);
-        const uint32_t page_idx = off32 / page_sz;
+        const uint32_t off32 = static_cast<uint32_t>(sqe.offset), page_idx = off32 / page_sz;
         const uint32_t page_off = off32 % page_sz;
         if (page_idx >= npages || sqe.len == 0 || page_off + sqe.len > page_sz) {
             return abi::kErrInval;
@@ -3960,8 +3945,7 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
     if ((caller->caps & (kCapConsole | kCapSuper | kCapSpawn)) == 0) {
         return abi::kErrPerm;
     }
-    const uint32_t target_id = sqe.handle;
-    const uint32_t sig = sqe.op_flags;
+    const uint32_t target_id = sqe.handle, sig = sqe.op_flags;
     if (target_id == 0 || target_id == caller->id || sig == 0 || sig > 31) {
         return abi::kErrInval;
     }
@@ -4123,8 +4107,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         // kWaitAny: reap any exited child/authorized task and return ((tid << 16) | (exit_code & 0xFFFF)).
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kExited && g_tasks[i].id != t->id && can_wait(g_tasks[i])) {
-                const uint32_t tid = g_tasks[i].id;
-                const uint32_t code = g_tasks[i].exit_code;
+                const uint32_t tid = g_tasks[i].id, code = g_tasks[i].exit_code;
                 reap_task(g_tasks[i]);
                 return static_cast<int32_t>((tid << 16) | (code & 0xFFFFu));
             }
@@ -5481,10 +5464,8 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
         return abi::kErrInval;
     }
     intptr_t processed = 0;
-    bool should_resched = false;
-    bool notify_exit = false;
-    uint32_t exit_tid = 0;
-    uint32_t exit_code = 0;
+    bool should_resched = false, notify_exit = false;
+    uint32_t exit_tid = 0, exit_code = 0;
     while (ring.sq_head != ring.sq_tail && !should_resched) {
         const abi::Sqe sqe = ring.sq[ring.sq_head & ring.mask];
         ++ring.sq_head;
@@ -5708,8 +5689,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
             ct->state = TaskState::kExited;
             ct->exit_code = 128u + static_cast<uint32_t>(cause & 0x7Fu);
             const bool notify = (!ct->is_server && ct->id != 100);
-            const uint32_t tid = ct->id;
-            const uint32_t code = ct->exit_code;
+            const uint32_t tid = ct->id, code = ct->exit_code;
             g_hal->aspace_switch(0);
             if (notify) {
                 g_ic_to_core0.push(InterCoreMsg{7, 1, tid, code});
@@ -5905,8 +5885,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     }
 
     // Allocate and map a private 8 KiB (2-page) user stack at the top of this task's address space.
-    const hal::PhysAddr stack_pa = g_pmm.alloc_page();
-    const hal::PhysAddr stack_pa2 = g_pmm.alloc_page();
+    const hal::PhysAddr stack_pa = g_pmm.alloc_page(), stack_pa2 = g_pmm.alloc_page();
     if (stack_pa == 0 || stack_pa2 == 0) {
         if (stack_pa != 0) g_pmm.free_page(stack_pa);
         if (stack_pa2 != 0) g_pmm.free_page(stack_pa2);
@@ -6161,8 +6140,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
             if (c == boot.boot_cpu_id || c == g_sec_cpu_id) continue;
             if (!ops.cpu_start(c, secondary_worker_main)) continue;
             while (abi::atomic_load_acq(&g_cpus[c].online) == 0) {}
-            const uint32_t pseq = abi::atomic_load_acq(&g_cpus[c].reply_seq);
-            const uint32_t ping_val = 0x2000u + c;
+            const uint32_t pseq = abi::atomic_load_acq(&g_cpus[c].reply_seq), ping_val = 0x2000u + c;
             g_cpus[c].to_cpu.push(InterCoreMsg{
                 .kind = 1,
                 .from_cpu = static_cast<uint8_t>(boot.boot_cpu_id),

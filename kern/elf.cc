@@ -200,8 +200,7 @@ bool load_segment(const hal::HalOps& ops,
     if (p_vaddr + load_bias < p_vaddr) return false;
     const uint64_t vaddr = p_vaddr + load_bias;
     if (vaddr + p_memsz < vaddr || vaddr + p_memsz + 0xFFFULL < vaddr) return false;
-    const uint64_t seg_start = vaddr & ~0xFFFULL;
-    const uint64_t seg_end = (vaddr + p_memsz + 0xFFFULL) & ~0xFFFULL;
+    const uint64_t seg_start = vaddr & ~0xFFFULL, seg_end = (vaddr + p_memsz + 0xFFFULL) & ~0xFFFULL;
 
     for (uint64_t page_va = seg_start; page_va < seg_end; page_va += 4096) {
         size_t existing_idx = 0;
@@ -237,8 +236,7 @@ bool load_segment(const hal::HalOps& ops,
         }
 
         // Copy overlapping file bytes into this physical page.
-        const uint64_t file_start = vaddr;
-        const uint64_t file_end = vaddr + p_filesz;
+        const uint64_t file_start = vaddr, file_end = vaddr + p_filesz;
         const uint64_t copy_lo = page_va > file_start ? page_va : file_start;
         const uint64_t copy_hi = (page_va + 4096) < file_end ? (page_va + 4096) : file_end;
         if (copy_hi > copy_lo) {
