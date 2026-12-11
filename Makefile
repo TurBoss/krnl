@@ -212,7 +212,9 @@ EXT2_DRV_ELFS := \
 	$(USER_DIR)/virtio-blk-drv.elf \
 	$(USER_DIR)/ahci-drv.elf \
 	$(USER_DIR)/nvme-drv.elf \
-	$(USER_DIR)/xhci-drv.elf
+	$(USER_DIR)/xhci-drv.elf \
+	$(USER_DIR)/virtio-input-drv.elf \
+	$(USER_DIR)/bochs-vbe-drv.elf
 
 EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_cat.elf \
@@ -305,6 +307,8 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ahci-drv.elf build/ext2root/drv/ahci-drv
 	@cp $(USER_DIR)/nvme-drv.elf build/ext2root/drv/nvme-drv
 	@cp $(USER_DIR)/xhci-drv.elf build/ext2root/drv/xhci-drv
+	@cp $(USER_DIR)/virtio-input-drv.elf build/ext2root/drv/virtio-input-drv
+	@cp $(USER_DIR)/bochs-vbe-drv.elf build/ext2root/drv/bochs-vbe-drv
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 2048
 	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,4096); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
@@ -596,6 +600,16 @@ $(USER_DIR)/xhci-drv.elf: hid/drivers/xhci/main.cc $(USER_DIR)/hid_xhci.o $(USER
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/drivers/xhci/main.cc -o $(USER_DIR)/xhci-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/xhci-drv.o $(USER_DIR)/hid_xhci.o $(USER_DIR)/hid_ps2.o $(USER_LIB)
+
+$(USER_DIR)/virtio-input-drv.elf: hid/drivers/virtio-input/main.cc $(USER_DIR)/hid_virtio.o $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/drivers/virtio-input/main.cc -o $(USER_DIR)/virtio-input-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/virtio-input-drv.o $(USER_DIR)/hid_virtio.o $(USER_DIR)/hid_ps2.o $(USER_LIB)
+
+$(USER_DIR)/bochs-vbe-drv.elf: fb/drivers/bochs-vbe/main.cc $(USER_DIR)/fb_bochs.o fb/drivers/fb_drv.h include/abi/pci.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ifb -c fb/drivers/bochs-vbe/main.cc -o $(USER_DIR)/bochs-vbe-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bochs-vbe-drv.o $(USER_DIR)/fb_bochs.o $(USER_LIB)
 
 $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/drivers/hid_drv.h $(HID_DRV_OBJS) include/abi/input.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

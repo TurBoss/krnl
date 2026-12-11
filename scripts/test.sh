@@ -325,6 +325,8 @@ fb_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M 
 for pat in \
     '\[sh\] hid_input OK \(drv=virtio-input kbd=A mouse=5,2,L\)' \
     '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 drv=bochs-vbe hw=1 px=0x112233 fbterm=OK\)' \
+    '\[sh\] gpu_drv OK \(drv=bochs-vbe-drv 320x200x32 pitch=1280\)' \
+    '\[sh\] hid_drv OK \(drv=virtio-input-drv hw=1\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${fb_out}"; then

@@ -59,7 +59,12 @@ void hid_ipc_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
 } // namespace
 
 HidDev* probe_hid_ipc(abi::IoRing& ring) {
-    const int32_t ev_fd = usr::p9_open(ring, "/dev/xhci0/ev", abi::kOpenRead);
+    const char* name = "xhci-usb";
+    int32_t ev_fd = usr::p9_open(ring, "/dev/xhci0/ev", abi::kOpenRead);
+    if (ev_fd < 0) {
+        ev_fd = usr::p9_open(ring, "/dev/vinput0/ev", abi::kOpenRead);
+        name = "virtio-input";
+    }
     if (ev_fd < 0) return nullptr;
 
     const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 161));
@@ -79,7 +84,7 @@ HidDev* probe_hid_ipc(abi::IoRing& ring) {
     d.shm_id = static_cast<uint32_t>(sid);
     d.shm_buf = reinterpret_cast<char*>(va);
     d.ps2_fallback = probe_ps2(ring);
-    d.base.name = "xhci-usb";
+    d.base.name = name;
     d.base.hw_present = true;
     d.base.poll_hw = hid_ipc_poll_hw;
     d.base.feed_scancode = hid_ipc_feed_scancode;

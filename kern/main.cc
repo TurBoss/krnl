@@ -266,7 +266,7 @@ struct PciDevice {
     uint32_t bar5_addr;
     uint32_t owner_pid;
     abi::VirtioPciCaps virtio;
-    char     driver[16];
+    char     driver[24];
 };
 
 constexpr size_t kMaxPciDevices = 24;
@@ -1522,6 +1522,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
                 d.driver[dn] = '\0';
                 // Optional trailing owner PID: "bind BB:SS.F <drv> <pid>"
                 const char* pidp = drv + dn;
+                while (*pidp != '\0' && *pidp != '\n' && *pidp != ' ') ++pidp;
                 while (*pidp == ' ') ++pidp;
                 uint32_t opid = 0;
                 if (*pidp >= '0' && *pidp <= '9') {

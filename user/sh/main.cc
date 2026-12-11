@@ -2816,6 +2816,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     bool has_e1000_bdf = false;
     bool has_ahci_bdf = false;
     bool has_xhci_bdf = false;
+    bool has_bochs_bdf = false;
+    bool has_vinput_bdf = false;
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (fd >= 0) {
         scratch[0] = '\0';
@@ -2870,6 +2872,18 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '0' &&
                         scratch[i + 14] == '0' && scratch[i + 15] == '0' && scratch[i + 16] == 'd') {
                         has_xhci_bdf = true;
+                    }
+                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
+                        scratch[i + 8] == '1' && scratch[i + 9] == '2' && scratch[i + 10] == '3' &&
+                        scratch[i + 11] == '4' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
+                        scratch[i + 14] == '1' && scratch[i + 15] == '1' && scratch[i + 16] == '1') {
+                        has_bochs_bdf = true;
+                    }
+                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
+                        scratch[i + 8] == '1' && scratch[i + 9] == 'a' && scratch[i + 10] == 'f' &&
+                        scratch[i + 11] == '4' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
+                        scratch[i + 14] == '0' && scratch[i + 15] == '5' && scratch[i + 16] == '2') {
+                        has_vinput_bdf = true;
                     }
                     i = (eol < ulen) ? (eol + 1) : ulen;
                 }
@@ -3237,6 +3251,70 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         uout[up] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, uout);
     }
+
+    auto test_autospawn_drv = [&](const char* role_cmd, const char* dev_path, const char* tag) {
+        int32_t dpid = -1;
+        const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
+        if (dw >= 0) {
+            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
+                                        reinterpret_cast<uintptr_t>(role_cmd),
+                                        static_cast<uint32_t>(usr::cstr_len(role_cmd)), 0, 105);
+            while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+            scratch[0] = '\0';
+            abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 106);
+            rd2.flags = abi::kSqeFlagShm;
+            rd2.aux[0] = shm_id;
+            rd2.offset = kScratchOff;
+            int32_t rn = abi::kErrAgain;
+            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+            usr::close(ring, dw);
+            if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
+                int32_t v = 0;
+                for (int32_t i = 10; i < rn && scratch[i] >= '0' && scratch[i] <= '9'; ++i) {
+                    v = v * 10 + (scratch[i] - '0');
+                }
+                if (v > 0) dpid = v;
+            }
+        }
+        char dinfo[96]{};
+        bool dinfo_ok = false;
+        int32_t dfd = -1;
+        for (int tries = 0; tries < 250; ++tries) {
+            dfd = usr::p9_open(ring, dev_path, abi::kOpenRead);
+            if (dfd >= 0) break;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 107));
+        }
+        if (dfd >= 0) {
+            scratch[0] = '\0';
+            abi::Sqe rdd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 80, 0, 108);
+            rdd.flags = abi::kSqeFlagShm;
+            rdd.aux[0] = shm_id;
+            rdd.offset = kScratchOff;
+            int32_t dn = abi::kErrAgain;
+            while (dn == abi::kErrAgain) dn = usr::ring_call(ring, rdd);
+            usr::close(ring, dfd);
+            if (dn > 0) {
+                size_t dl = 0;
+                while (dl < static_cast<size_t>(dn) && dl + 1 < sizeof(dinfo) && scratch[dl] != '\n') {
+                    dinfo[dl] = scratch[dl];
+                    ++dl;
+                }
+                dinfo[dl] = '\0';
+                dinfo_ok = (dl > 10);
+            }
+        }
+        char dout[160];
+        size_t dp = 0;
+        dp = usr::append_str(dout, dp, "[sh] ");
+        dp = usr::append_str(dout, dp, tag);
+        dp = usr::append_str(dout, dp, (dpid > 0 && dinfo_ok) ? " OK (" : " FAIL (");
+        dp = usr::append_str(dout, dp, dinfo_ok ? dinfo : "none");
+        dp = usr::append_str(dout, dp, ")\n");
+        dout[dp] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, dout);
+    };
+    if (has_bochs_bdf) test_autospawn_drv("autospawn gpu", "/dev/vbe0", "gpu_drv");
+    if (has_vinput_bdf) test_autospawn_drv("autospawn hid", "/dev/vinput0", "hid_drv");
 }
 
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
