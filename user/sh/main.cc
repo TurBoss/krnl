@@ -2268,6 +2268,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     bool has_first_bdf = false;
     bool has_e1000_bdf = false;
     bool has_ahci_bdf = false;
+    bool has_xhci_bdf = false;
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (fd >= 0) {
         scratch[0] = '\0';
@@ -2316,6 +2317,12 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '2' &&
                         scratch[i + 14] == '9' && scratch[i + 15] == '2' && scratch[i + 16] == '2') {
                         has_ahci_bdf = true;
+                    }
+                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
+                        scratch[i + 8] == '1' && scratch[i + 9] == 'b' && scratch[i + 10] == '3' &&
+                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '0' &&
+                        scratch[i + 14] == '0' && scratch[i + 15] == '0' && scratch[i + 16] == 'd') {
+                        has_xhci_bdf = true;
                     }
                     i = (eol < ulen) ? (eol + 1) : ulen;
                 }
@@ -2620,6 +2627,68 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         bp = usr::append_str(bout, bp, mbr_ok ? " mbr=0x55aa)\n" : " mbr=FAIL)\n");
         bout[bp] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, bout);
+    }
+
+    // If an xHCI USB 3.0 controller is present, exercise standalone isolated xhci-drv ELF spawn:
+    if (has_xhci_bdf) {
+        int32_t upid = -1;
+        const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
+        if (dw >= 0) {
+            static constexpr char scmd[] = "autospawn usb";
+            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
+                                        reinterpret_cast<uintptr_t>(scmd),
+                                        sizeof(scmd) - 1, 0, 105);
+            while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+            scratch[0] = '\0';
+            abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 106);
+            rd2.flags = abi::kSqeFlagShm;
+            rd2.aux[0] = shm_id;
+            rd2.offset = kScratchOff;
+            int32_t rn = abi::kErrAgain;
+            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+            usr::close(ring, dw);
+            if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
+                int32_t v = 0;
+                for (int32_t i = 10; i < rn && scratch[i] >= '0' && scratch[i] <= '9'; ++i) {
+                    v = v * 10 + (scratch[i] - '0');
+                }
+                if (v > 0) upid = v;
+            }
+        }
+        char uinfo[96]{};
+        bool uinfo_ok = false;
+        int32_t ufd = -1;
+        for (int tries = 0; tries < 250; ++tries) {
+            ufd = usr::p9_open(ring, "/dev/xhci0", abi::kOpenRead);
+            if (ufd >= 0) break;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 107));
+        }
+        if (ufd >= 0) {
+            scratch[0] = '\0';
+            abi::Sqe rdu = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ufd), 0, 80, 0, 108);
+            rdu.flags = abi::kSqeFlagShm;
+            rdu.aux[0] = shm_id;
+            rdu.offset = kScratchOff;
+            int32_t un = abi::kErrAgain;
+            while (un == abi::kErrAgain) un = usr::ring_call(ring, rdu);
+            usr::close(ring, ufd);
+            if (un > 0) {
+                size_t ul = 0;
+                while (ul < static_cast<size_t>(un) && ul + 1 < sizeof(uinfo) && scratch[ul] != '\n') {
+                    uinfo[ul] = scratch[ul];
+                    ++ul;
+                }
+                uinfo[ul] = '\0';
+                uinfo_ok = (ul > 12);
+            }
+        }
+        char uout[160];
+        size_t up = 0;
+        up = usr::append_str(uout, up, (upid > 0 && uinfo_ok) ? "[sh] usb_drv OK (" : "[sh] usb_drv FAIL (");
+        up = usr::append_str(uout, up, uinfo_ok ? uinfo : "none");
+        up = usr::append_str(uout, up, ")\n");
+        uout[up] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, uout);
     }
 }
 

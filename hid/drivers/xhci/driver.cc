@@ -17,6 +17,20 @@ struct XhciErstEntry {
 };
 
 constexpr uint32_t kRingTrbs = 64;
+constexpr uint32_t kMaxHidSlots = 2;
+
+struct XhciSlotState {
+    uintptr_t ctx_va = 0;
+    uint64_t  ctx_pa = 0;
+    uint32_t  ep0_enq = 0;
+    uint32_t  ep0_pcs = 1;
+    uint32_t  ep1_enq = 0;
+    uint32_t  ep1_pcs = 1;
+    uint8_t   slot_id = 0;
+    bool      is_mouse = false;
+    uint8_t   prev_keys[6]{};
+    uint8_t   prev_btns = 0;
+};
 
 struct XhciDev {
     HidDev base;
@@ -26,19 +40,18 @@ struct XhciDev {
     uintptr_t db_base = 0;
     uintptr_t rt_base = 0;
 
-    uintptr_t dcbaa_va = 0, cmd_va = 0, evt_va = 0, ctx_va = 0;
-    uint64_t  dcbaa_pa = 0, cmd_pa = 0, evt_pa = 0, ctx_pa = 0;
+    uintptr_t dcbaa_va = 0, cmd_va = 0, evt_va = 0;
+    uint64_t  dcbaa_pa = 0, cmd_pa = 0, evt_pa = 0;
 
     uint32_t  cmd_enq = 0;
     uint32_t  cmd_pcs = 1;
     uint32_t  evt_deq = 0;
     uint32_t  evt_ccs = 1;
-    uint32_t  ep0_enq = 0;
-    uint32_t  ep0_pcs = 1;
-    uint32_t  ep1_enq = 0;
-    uint32_t  ep1_pcs = 1;
-    uint8_t   kbd_slot = 0;
-    uint8_t   prev_keys[6]{};
+
+    XhciSlotState slots[kMaxHidSlots]{};
+    uint32_t slot_count = 0;
+    uint8_t  kbd_slot_id = 0;
+    uint8_t  mouse_slot_id = 0;
 };
 
 XhciDev g_xhci{};
@@ -136,22 +149,65 @@ bool submit_cmd(XhciDev* d, abi::IoRing& ring, uint64_t param, uint32_t status, 
     return false;
 }
 
-void queue_kbd_in_trb(XhciDev* d) {
-    if (d->kbd_slot == 0) return;
+void queue_ep1_in_trb(XhciDev* d, XhciSlotState& st) {
+    if (st.slot_id == 0) return;
     // EP1 IN transfer ring lives at ctx_va + 0xC00 (32 TRBs), report buffer at ctx_va + 0xF00.
-    auto* ep1 = reinterpret_cast<volatile XhciTrb*>(d->ctx_va + 0xC00);
-    const uint64_t ep1_pa = d->ctx_pa + 0xC00;
-    const uint64_t buf_pa = d->ctx_pa + 0xF00;
-    if (d->ep1_enq == 31u) {
-        write_trb(&ep1[31], ep1_pa, 0, (6u << 10) | (1u << 1) | d->ep1_pcs);
-        d->ep1_enq = 0;
-        d->ep1_pcs ^= 1u;
+    auto* ep1 = reinterpret_cast<volatile XhciTrb*>(st.ctx_va + 0xC00);
+    const uint64_t ep1_pa = st.ctx_pa + 0xC00;
+    const uint64_t buf_pa = st.ctx_pa + 0xF00;
+    if (st.ep1_enq == 31u) {
+        write_trb(&ep1[31], ep1_pa, 0, (6u << 10) | (1u << 1) | st.ep1_pcs);
+        st.ep1_enq = 0;
+        st.ep1_pcs ^= 1u;
     }
-    // Normal TRB (type=1), IOC=1 (bit 5), 8-byte boot keyboard report.
-    write_trb(&ep1[d->ep1_enq], buf_pa, 8u, (1u << 10) | (1u << 5) | d->ep1_pcs);
-    ++d->ep1_enq;
+    const uint32_t rlen = st.is_mouse ? 4u : 8u;
+    // Normal TRB (type=1), IOC=1 (bit 5).
+    write_trb(&ep1[st.ep1_enq], buf_pa, rlen, (1u << 10) | (1u << 5) | st.ep1_pcs);
+    ++st.ep1_enq;
     xhci_mb();
-    x_w32(d->db_base + static_cast<uintptr_t>(d->kbd_slot) * 4u, 3u); // DCI 3 = EP1 IN
+    x_w32(d->db_base + static_cast<uintptr_t>(st.slot_id) * 4u, 3u); // DCI 3 = EP1 IN
+}
+
+bool ep0_get_config_desc(XhciDev* d, XhciSlotState& st, abi::IoRing& ring, uint8_t* out_proto) {
+    auto* ep0 = reinterpret_cast<volatile XhciTrb*>(st.ctx_va + 0x900u);
+    const uint64_t desc_pa = st.ctx_pa + 0xF40u;
+    auto* desc = reinterpret_cast<volatile uint8_t*>(st.ctx_va + 0xF40u);
+    for (size_t i = 0; i < 64; ++i) desc[i] = 0;
+
+    // GET_DESCRIPTOR: bmRequestType=0x80, bRequest=0x06, wValue=0x0200 (Config), wIndex=0, wLength=32.
+    const uint64_t setup = 0x0020000002000680ULL;
+    write_trb(&ep0[st.ep0_enq++], setup, 8u, (2u << 10) | (3u << 16) | (1u << 6) | st.ep0_pcs); // Setup, TRT=IN(3), IDT
+    write_trb(&ep0[st.ep0_enq++], desc_pa, 32u, (3u << 10) | (1u << 16) | st.ep0_pcs);          // Data IN (DIR=1)
+    write_trb(&ep0[st.ep0_enq++], 0ULL, 0u, (4u << 10) | (1u << 5) | st.ep0_pcs);               // Status OUT (DIR=0), IOC
+    xhci_mb();
+    x_w32(d->db_base + static_cast<uintptr_t>(st.slot_id) * 4u, 1u); // DCI 1 = EP0
+
+    for (uint32_t spin = 0; spin < 100000u; ++spin) {
+        XhciTrb ev{};
+        if (pop_event(d, &ev)) {
+            const uint32_t etype = (ev.control >> 10) & 0x3Fu;
+            const uint32_t ev_slot = (ev.control >> 24) & 0xFFu;
+            if (etype == 32u && ev_slot == st.slot_id) {
+                // Scan descriptors for Interface Descriptor (type 4), HID class (3).
+                size_t off = 0;
+                while (off + 2 <= 32) {
+                    const uint8_t dlen = desc[off];
+                    const uint8_t dtype = desc[off + 1];
+                    if (dlen < 2 || off + dlen > 32) break;
+                    if (dtype == 4u && dlen >= 9 && desc[off + 5] == 3u) {
+                        if (out_proto) *out_proto = desc[off + 7];
+                        return true;
+                    }
+                    off += dlen;
+                }
+                return false;
+            }
+        }
+        if ((spin & 0xFFu) == 0xFFu) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 62));
+        }
+    }
+    return false;
 }
 
 uint8_t usb_hid_to_ascii(uint8_t usage, bool shift) {
@@ -180,30 +236,69 @@ void xhci_poll_hw(HidDev* self, abi::IoRing& /*ring*/, const EventSink& sink) {
     auto* d = reinterpret_cast<XhciDev*>(self);
     XhciTrb ev{};
     while (pop_event(d, &ev)) {
-        const uint32_t etype = (ev.control >> 10) & 0x3Fu;
-        const uint32_t dci   = (ev.control >> 16) & 0x1Fu;
+        const uint32_t etype   = (ev.control >> 10) & 0x3Fu;
+        const uint32_t dci     = (ev.control >> 16) & 0x1Fu;
+        const uint8_t  ev_slot = static_cast<uint8_t>((ev.control >> 24) & 0xFFu);
         if (etype == 32u && dci == 3u) { // Transfer Event on EP1 IN
-            const auto* rep = reinterpret_cast<const volatile uint8_t*>(d->ctx_va + 0xF00);
-            const uint8_t mods = rep[0];
-            const bool shift = (mods & 0x22u) != 0;
-            for (int i = 0; i < 6; ++i) {
-                const uint8_t k = rep[2 + i];
-                if (k == 0) continue;
-                bool was_down = false;
-                for (int j = 0; j < 6; ++j) {
-                    if (d->prev_keys[j] == k) { was_down = true; break; }
+            for (uint32_t s = 0; s < d->slot_count; ++s) {
+                auto& st = d->slots[s];
+                if (st.slot_id != ev_slot) continue;
+                const auto* rep = reinterpret_cast<const volatile uint8_t*>(st.ctx_va + 0xF00);
+                if (st.is_mouse) {
+                    const uint8_t btns = rep[0] & 0x07u;
+                    const int8_t dx = static_cast<int8_t>(rep[1]);
+                    const int8_t dy = static_cast<int8_t>(rep[2]);
+                    if (sink.push_mouse) {
+                        if (dx != 0) {
+                            abi::InputEvent mev{};
+                            mev.type = static_cast<uint16_t>(abi::InputEvType::kRel);
+                            mev.code = 0;
+                            mev.value = dx;
+                            sink.push_mouse(sink.ctx, mev);
+                        }
+                        if (dy != 0) {
+                            abi::InputEvent mev{};
+                            mev.type = static_cast<uint16_t>(abi::InputEvType::kRel);
+                            mev.code = 1;
+                            mev.value = dy;
+                            sink.push_mouse(sink.ctx, mev);
+                        }
+                        for (uint16_t b = 0; b < 3; ++b) {
+                            const uint8_t mask = static_cast<uint8_t>(1u << b);
+                            if ((btns & mask) != (st.prev_btns & mask)) {
+                                abi::InputEvent bev{};
+                                bev.type = static_cast<uint16_t>(abi::InputEvType::kBtn);
+                                bev.code = b;
+                                bev.value = (btns & mask) ? 1 : 0;
+                                sink.push_mouse(sink.ctx, bev);
+                            }
+                        }
+                    }
+                    st.prev_btns = btns;
+                } else {
+                    const uint8_t mods = rep[0];
+                    const bool shift = (mods & 0x22u) != 0;
+                    for (int i = 0; i < 6; ++i) {
+                        const uint8_t k = rep[2 + i];
+                        if (k == 0) continue;
+                        bool was_down = false;
+                        for (int j = 0; j < 6; ++j) {
+                            if (st.prev_keys[j] == k) { was_down = true; break; }
+                        }
+                        if (!was_down && sink.push_kbd) {
+                            abi::InputEvent iev{};
+                            iev.type  = static_cast<uint16_t>(abi::InputEvType::kKey);
+                            iev.code  = k;
+                            iev.value = 1;
+                            iev.ascii = usb_hid_to_ascii(k, shift);
+                            sink.push_kbd(sink.ctx, iev);
+                        }
+                    }
+                    for (int i = 0; i < 6; ++i) st.prev_keys[i] = rep[2 + i];
                 }
-                if (!was_down && sink.push_kbd) {
-                    abi::InputEvent iev{};
-                    iev.type  = static_cast<uint16_t>(abi::InputEvType::kKey);
-                    iev.code  = k;
-                    iev.value = 1;
-                    iev.ascii = usb_hid_to_ascii(k, shift);
-                    sink.push_kbd(sink.ctx, iev);
-                }
+                queue_ep1_in_trb(d, st);
+                break;
             }
-            for (int i = 0; i < 6; ++i) d->prev_keys[i] = rep[2 + i];
-            queue_kbd_in_trb(d);
         }
     }
 }
@@ -253,17 +348,19 @@ HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
          ((x_r32(d.op_base + 0x00) & (1u << 1)) != 0 || (x_r32(d.op_base + 0x04) & (1u << 11)) != 0); ++i) {}
     if ((x_r32(d.op_base + 0x04) & (1u << 11)) != 0) return nullptr;
 
-    // 2. Allocate DMA pages: DCBAA+ERST, Command Ring, Event Ring, Device/Input/EP rings.
+    // 2. Allocate DMA pages: DCBAA+ERST, Command Ring, Event Ring, and per-slot Context/EP pages.
     const uintptr_t base = xhci_dma_va_base();
     d.dcbaa_va = base + 0x0000;
     d.cmd_va   = base + 0x1000;
     d.evt_va   = base + 0x2000;
-    d.ctx_va   = base + 0x3000;
     if (!xhci_alloc_dma(ring, d.dcbaa_va, &d.dcbaa_pa) ||
         !xhci_alloc_dma(ring, d.cmd_va,   &d.cmd_pa)   ||
-        !xhci_alloc_dma(ring, d.evt_va,   &d.evt_pa)   ||
-        !xhci_alloc_dma(ring, d.ctx_va,   &d.ctx_pa)) {
+        !xhci_alloc_dma(ring, d.evt_va,   &d.evt_pa)) {
         return nullptr;
+    }
+    for (uint32_t s = 0; s < kMaxHidSlots; ++s) {
+        d.slots[s].ctx_va = base + 0x3000u + static_cast<uintptr_t>(s) * 0x1000u;
+        if (!xhci_alloc_dma(ring, d.slots[s].ctx_va, &d.slots[s].ctx_pa)) return nullptr;
     }
 
     // 3. Program CONFIG, DCBAAP, CRCR, Interrupter 0 ERST/ERDP/ERSTBA, then Run.
@@ -286,8 +383,8 @@ HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     for (uint32_t i = 0; i < 200000u && (x_r32(d.op_base + 0x04) & 1u) != 0; ++i) {}
     if ((x_r32(d.op_base + 0x04) & 1u) != 0) return nullptr;
 
-    // 4. Scan root hub ports for a connected USB device (e.g. usb-kbd) and enable + address it.
-    for (uint32_t port = 0; port < max_ports && port < 16; ++port) {
+    // 4. Scan root hub ports for connected USB HID devices (boot keyboard + boot mouse).
+    for (uint32_t port = 0; port < max_ports && port < 16 && d.slot_count < kMaxHidSlots; ++port) {
         const uintptr_t portsc_addr = d.op_base + 0x400u + port * 0x10u;
         const uint32_t ps = x_r32(portsc_addr);
         if ((ps & 1u) == 0) continue; // Not connected (CCS=0)
@@ -302,58 +399,61 @@ HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         uint8_t slot_id = 0;
         if (!submit_cmd(&d, ring, 0, 0, (9u << 10), &slot_id) || slot_id == 0) continue;
 
-        // Layout inside ctx_va (4 KiB):
-        // +0x000: Device Context (32B * 32 = 1024B)
-        // +0x400: Input Context  (32B * 33 = 1056B)
-        // +0x900: EP0 Transfer Ring (32 * 16B = 512B)
-        // +0xC00: EP1 IN Transfer Ring (32 * 16B = 512B)
-        // +0xF00: 8-byte HID Boot Keyboard Report
-        auto* dcbaa = reinterpret_cast<volatile uint64_t*>(d.dcbaa_va);
-        dcbaa[slot_id] = abi::cpu_to_le64(d.ctx_pa);
+        auto& st = d.slots[d.slot_count];
+        st.slot_id = slot_id;
+        st.ep0_enq = 0;
+        st.ep0_pcs = 1;
+        st.ep1_enq = 0;
+        st.ep1_pcs = 1;
 
-        auto* in_ctx = reinterpret_cast<volatile uint32_t*>(d.ctx_va + 0x400);
-        // Input Control Context: Add Slot (bit 0) + EP0 (bit 1).
+        auto* dcbaa = reinterpret_cast<volatile uint64_t*>(d.dcbaa_va);
+        dcbaa[slot_id] = abi::cpu_to_le64(st.ctx_pa);
+
+        auto* in_ctx = reinterpret_cast<volatile uint32_t*>(st.ctx_va + 0x400);
         in_ctx[1] = abi::cpu_to_le32((1u << 0) | (1u << 1));
-        // Slot Context (offset +32B = dword 8): Context Entries=1, Speed, Root Hub Port (1-based).
         in_ctx[8] = abi::cpu_to_le32((1u << 27) | (speed << 20));
         in_ctx[9] = abi::cpu_to_le32((port + 1u) << 16);
-        // EP0 Context (offset +64B = dword 16): CErr=3, EPType=4 (Control), MaxPacketSize, TR Dequeue Ptr.
         const uint32_t mps0 = (speed == 4u) ? 512u : ((speed == 3u) ? 64u : 8u);
         in_ctx[17] = abi::cpu_to_le32((3u << 1) | (4u << 3) | (mps0 << 16));
-        const uint64_t ep0_pa = d.ctx_pa + 0x900u;
+        const uint64_t ep0_pa = st.ctx_pa + 0x900u;
         in_ctx[18] = abi::cpu_to_le32(static_cast<uint32_t>((ep0_pa | 1ULL) & 0xFFFFFFFFu));
         in_ctx[19] = abi::cpu_to_le32(static_cast<uint32_t>(ep0_pa >> 32));
-        in_ctx[20] = abi::cpu_to_le32(8u); // Average TRB length
+        in_ctx[20] = abi::cpu_to_le32(8u);
 
-        if (!submit_cmd(&d, ring, d.ctx_pa + 0x400u, 0,
+        if (!submit_cmd(&d, ring, st.ctx_pa + 0x400u, 0,
                         (11u << 10) | (static_cast<uint32_t>(slot_id) << 24))) {
+            st.slot_id = 0;
             continue;
         }
 
+        // Identify HID Boot Keyboard (proto=1) vs Boot Mouse (proto=2) via Configuration Descriptor.
+        uint8_t hid_proto = 1;
+        (void)ep0_get_config_desc(&d, st, ring, &hid_proto);
+        st.is_mouse = (hid_proto == 2u);
+
         // Configure Endpoint 1 IN (DCI=3, Interrupt IN, MaxPacketSize=8, Interval=4).
-        in_ctx[1] = abi::cpu_to_le32((1u << 0) | (1u << 3)); // Add Slot + EP1 IN (DCI 3)
-        in_ctx[8] = abi::cpu_to_le32((3u << 27) | (speed << 20)); // Context Entries = 3
-        // DCI 3 context is at Input Context offset 4 * 32B = 128B = dword 32.
-        in_ctx[32] = abi::cpu_to_le32(4u << 16); // Interval = 4
-        in_ctx[33] = abi::cpu_to_le32((3u << 1) | (7u << 3) | (8u << 16)); // CErr=3, Interrupt IN (7), MPS=8
-        const uint64_t ep1_pa = d.ctx_pa + 0xC00u;
+        in_ctx[1] = abi::cpu_to_le32((1u << 0) | (1u << 3));
+        in_ctx[8] = abi::cpu_to_le32((3u << 27) | (speed << 20));
+        in_ctx[32] = abi::cpu_to_le32(4u << 16);
+        in_ctx[33] = abi::cpu_to_le32((3u << 1) | (7u << 3) | (8u << 16));
+        const uint64_t ep1_pa = st.ctx_pa + 0xC00u;
         in_ctx[34] = abi::cpu_to_le32(static_cast<uint32_t>((ep1_pa | 1ULL) & 0xFFFFFFFFu));
         in_ctx[35] = abi::cpu_to_le32(static_cast<uint32_t>(ep1_pa >> 32));
-        in_ctx[36] = abi::cpu_to_le32((8u << 16) | 8u); // Max ESIT Payload=8, Avg TRB len=8
+        in_ctx[36] = abi::cpu_to_le32((8u << 16) | 8u);
 
-        if (submit_cmd(&d, ring, d.ctx_pa + 0x400u, 0,
+        if (submit_cmd(&d, ring, st.ctx_pa + 0x400u, 0,
                        (12u << 10) | (static_cast<uint32_t>(slot_id) << 24))) {
-            // Send SET_CONFIGURATION(1) on EP0 (Setup Stage + Status Stage).
-            auto* ep0 = reinterpret_cast<volatile XhciTrb*>(d.ctx_va + 0x900u);
-            // Setup packet: bmRequestType=0x00, bRequest=0x09 (SET_CONFIGURATION), wValue=1, wIndex=0, wLength=0.
-            write_trb(&ep0[0], 0x0000000000010900ULL, 8u, (2u << 10) | (1u << 6) | 1u); // Setup + IDT + PCS
-            write_trb(&ep0[1], 0ULL, 0u, (4u << 10) | (1u << 16) | (1u << 5) | 1u);     // Status IN + IOC + PCS
-            d.ep0_enq = 2;
+            auto* ep0 = reinterpret_cast<volatile XhciTrb*>(st.ctx_va + 0x900u);
+            write_trb(&ep0[st.ep0_enq++], 0x0000000000010900ULL, 8u, (2u << 10) | (1u << 6) | st.ep0_pcs);
+            write_trb(&ep0[st.ep0_enq++], 0ULL, 0u, (4u << 10) | (1u << 16) | (1u << 5) | st.ep0_pcs);
             xhci_mb();
             x_w32(d.db_base + static_cast<uintptr_t>(slot_id) * 4u, 1u); // DCI 1 = EP0
-            d.kbd_slot = slot_id;
-            queue_kbd_in_trb(&d);
-            break;
+            if (st.is_mouse) d.mouse_slot_id = slot_id;
+            else d.kbd_slot_id = slot_id;
+            ++d.slot_count;
+            queue_ep1_in_trb(&d, st);
+        } else {
+            st.slot_id = 0;
         }
     }
 
@@ -365,6 +465,14 @@ HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.feed_scancode = xhci_feed_scancode;
     d.base.feed_mouse_byte = xhci_feed_mouse_byte;
     return &d.base;
+}
+
+void xhci_slot_info(const HidDev* dev, uint8_t* kbd_slot, uint8_t* mouse_slot) {
+    if (kbd_slot) *kbd_slot = 0;
+    if (mouse_slot) *mouse_slot = 0;
+    if (!dev || dev != &g_xhci.base) return;
+    if (kbd_slot) *kbd_slot = g_xhci.kbd_slot_id;
+    if (mouse_slot) *mouse_slot = g_xhci.mouse_slot_id;
 }
 
 } // namespace hid

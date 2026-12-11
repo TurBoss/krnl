@@ -38,13 +38,14 @@ constexpr DriverRule kDriverTable[] = {
     {abi::kPciVendApple,   abi::kPciDevAppleKeyLargo,   0, 1, "macio",    "bus",    nullptr},
     {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0, "fb-srv",   "gpu",    nullptr},
     {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0, "fb-srv",   "gpu",    nullptr},
-    {abi::kPciVendQemu,    abi::kPciDevQemuXhci,        0, 0, "hid-srv",  "usb",    nullptr},
+    {abi::kPciVendQemu,    abi::kPciDevQemuXhci,        0, 0, "hid-srv",  "usb",    "xhci-drv"},
     {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb,    0, 0, "usb-srv",  "usb",    nullptr},
     {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb2,   0, 0, "usb-srv",  "usb",    nullptr},
     // Class-based fallbacks
     {0, 0, abi::kPciClassStorage, 1, "blk-srv",  "blk",    nullptr},
     {0, 0, abi::kPciClassNetwork, 1, "net-srv",  "net",    nullptr},
     {0, 0, abi::kPciClassDisplay, 0, "fb-srv",   "gpu",    nullptr},
+    {0, 0, 0x0Cu,                 0, "hid-srv",  "usb",    "xhci-drv"},
     {0, 0, abi::kPciClassBridge,  1, "pci-host", "bridge", nullptr},
 };
 

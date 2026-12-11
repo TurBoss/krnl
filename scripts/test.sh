@@ -428,17 +428,18 @@ do
 done
 echo "PASS (nvme)"
 
-echo "=== Testing xHCI USB 3.0 + USB HID Keyboard (x86, zero-BootInfo) ==="
+echo "=== Testing xHCI USB 3.0 + USB HID Keyboard & Mouse (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 xhci_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
-    -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 \
+    -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] hid_input OK \(drv=xhci-usb kbd=A mouse=5,2,L\)' \
+    '\[sh\] usb_drv OK \(drv=xhci-drv kbd=[1-9] mouse=[1-9]\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${xhci_out}"; then
