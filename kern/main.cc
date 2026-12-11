@@ -13,7 +13,7 @@ kern::Pmm g_pmm;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
 
-constexpr size_t kMaxShmObjects = 32;
+constexpr size_t kMaxShmObjects = 64;
 constexpr size_t kMaxShmPagesPerObj = 4;
 hal::PhysAddr g_shm_pages[kMaxShmObjects];
 hal::PhysAddr g_shm_extra_pages[kMaxShmObjects][kMaxShmPagesPerObj];
@@ -495,7 +495,7 @@ struct Task {
     uint32_t pending_sig_mask;
     bool in_signal;
     hal::TaskContext saved_sig_ctx;
-    uint32_t shm_mask;
+    uint64_t shm_mask;
     uint32_t cpu_ticks;
     uint32_t switches;
     int8_t nice;
@@ -3159,8 +3159,8 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrInval;
         }
     }
-    if (idx < 32 && (t->shm_mask & (1u << idx)) == 0) {
-        t->shm_mask |= (1u << idx);
+    if (idx < 64 && (t->shm_mask & (1ULL << idx)) == 0) {
+        t->shm_mask |= (1ULL << idx);
         ++g_shm_refs[idx];
     }
     return abi::kErrOk;
@@ -3171,8 +3171,8 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     const size_t idx = sqe.handle - 1;
-    if (idx < 32 && (t->shm_mask & (1u << idx)) != 0) {
-        t->shm_mask &= ~(1u << idx);
+    if (idx < 64 && (t->shm_mask & (1ULL << idx)) != 0) {
+        t->shm_mask &= ~(1ULL << idx);
         if (g_shm_refs[idx] > 0) --g_shm_refs[idx];
         if (g_shm_refs[idx] == 0 && g_shm_pages[idx] != 0) {
             const size_t npages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
@@ -3189,9 +3189,9 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
 }
 
 void release_task_shm(Task& t) {
-    for (size_t idx = 0; idx < 32 && idx < kMaxShmObjects; ++idx) {
-        if ((t.shm_mask & (1u << idx)) != 0) {
-            t.shm_mask &= ~(1u << idx);
+    for (size_t idx = 0; idx < 64 && idx < kMaxShmObjects; ++idx) {
+        if ((t.shm_mask & (1ULL << idx)) != 0) {
+            t.shm_mask &= ~(1ULL << idx);
             if (g_shm_refs[idx] > 0) --g_shm_refs[idx];
             if (g_shm_refs[idx] == 0 && g_shm_pages[idx] != 0) {
                 const size_t npages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;

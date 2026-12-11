@@ -2386,7 +2386,52 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                          gout[0] != '\0' && starts_with(wout, "lines=1 "));
             }
 
-            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok);
+            // 14. ext2-srv symlinks, chmod permissions, and fsync via /ext2/.ctl.
+            bool ext2_meta_ok = false;
+            {
+                auto ext2_ctl = [&](const char* cmd_s) -> bool {
+                    int32_t cfd = usr::open(ring, "/ext2/.ctl", abi::kOpenWrite);
+                    while (cfd == abi::kErrAgain) cfd = usr::open(ring, "/ext2/.ctl", abi::kOpenWrite);
+                    if (cfd < 0) return false;
+                    int32_t wr = abi::kErrAgain;
+                    while (wr == abi::kErrAgain) {
+                        wr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
+                                                                reinterpret_cast<uintptr_t>(cmd_s),
+                                                                static_cast<uint32_t>(usr::cstr_len(cmd_s)), 0, 256));
+                    }
+                    usr::close(ring, cfd);
+                    return wr > 0;
+                };
+                bool sym_ok = false;
+                if (ext2_ctl("symlink link.txt etc/hello.txt")) {
+                    char lcat[64]{};
+                    const int32_t lrc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
+                                                      "/ext2/bin/cat /ext2/link.txt", lcat, sizeof(lcat));
+                    sym_ok = (lrc == 0 && starts_with(lcat, "hello from real Linux ext2!"));
+                    static constexpr char kLnk[] = "/ext2/link.txt";
+                    int32_t ul = abi::kErrAgain;
+                    while (ul == abi::kErrAgain) ul = usr::unlink(ring, kLnk);
+                }
+                bool perm_ok = false;
+                write_path(ring, shm_id, shm_buf, "/ext2/perm.txt", "ro-test", false);
+                if (ext2_ctl("chmod 0444 perm.txt")) {
+                    int32_t wdeny = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
+                    while (wdeny == abi::kErrAgain) wdeny = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
+                    if (wdeny >= 0) usr::close(ring, wdeny);
+                    const bool restored = ext2_ctl("chmod 0644 perm.txt");
+                    int32_t wok = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
+                    while (wok == abi::kErrAgain) wok = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
+                    if (wok >= 0) usr::close(ring, wok);
+                    perm_ok = (wdeny == abi::kErrPerm && restored && wok >= 0);
+                }
+                static constexpr char kPerm[] = "/ext2/perm.txt";
+                int32_t ul = abi::kErrAgain;
+                while (ul == abi::kErrAgain) ul = usr::unlink(ring, kPerm);
+                const bool sync_ok = ext2_ctl("sync");
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok);
+            }
+
+            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);
         }
     }
 
@@ -4665,7 +4710,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 static constexpr char kRst[] = "reset";
                 while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pc),
                                                           reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 98)) == abi::kErrAgain) {}
-                static constexpr char kTabSeq[] = "fet\t\n";
+                static constexpr char kTabSeq[] = "hist\t\n";
                 while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
                                                           reinterpret_cast<uintptr_t>(kTabSeq), sizeof(kTabSeq) - 1, 0, 98)) == abi::kErrAgain) {}
                 read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e1_dbg, sizeof(e1_dbg));
@@ -4675,7 +4720,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
                                                           reinterpret_cast<uintptr_t>(kHistSeq), sizeof(kHistSeq) - 1, 0, 98)) == abi::kErrAgain) {}
                 read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e2_dbg, sizeof(e2_dbg));
-                lineedit_ok = cmd_eq(e1_dbg, "fetch") && cmd_eq(e2_dbg, "h!i");
+                lineedit_ok = cmd_eq(e1_dbg, "history") && cmd_eq(e2_dbg, "h!i");
                 while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pc),
                                                           reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 98)) == abi::kErrAgain) {}
             }

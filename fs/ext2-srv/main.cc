@@ -24,7 +24,7 @@ uintptr_t client_shm_base_va() {
 #endif
 }
 
-constexpr size_t kMaxMappedShm = 32;
+constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
@@ -585,7 +585,8 @@ struct Ext2Fs {
         return false;
     }
 
-    uint32_t resolve_path(const char* rel, size_t rlen) {
+    uint32_t resolve_path(const char* rel, size_t rlen, int depth = 0) {
+        if (depth > 8) return 0;
         uint32_t cur = kExt2RootIno;
         size_t p = 0;
         while (p < rlen) {
@@ -595,8 +596,42 @@ struct Ext2Fs {
             while (p < rlen && rel[p] != '/') ++p;
             cur = dir_lookup(cur, rel + start, p - start);
             if (cur == 0) return 0;
+            uint8_t sraw[128];
+            if (read_inode(cur, sraw) && (rd_le16(sraw + 0) & 0xF000u) == 0xA000u) {
+                const uint32_t slen = rd_le32(sraw + 4);
+                char target[128]{};
+                size_t tlen = (slen < sizeof(target) - 1) ? slen : (sizeof(target) - 1);
+                if (slen <= 60u) {
+                    for (size_t k = 0; k < tlen; ++k) target[k] = static_cast<char>(sraw[40 + k]);
+                } else {
+                    const uint32_t blk = rd_le32(sraw + 40);
+                    static uint8_t sblk[4096];
+                    if (blk == 0 || !read_block(blk, sblk)) return 0;
+                    for (size_t k = 0; k < tlen; ++k) target[k] = static_cast<char>(sblk[k]);
+                }
+                target[tlen] = '\0';
+                const char* tp = target;
+                size_t tl = tlen;
+                if (tl >= 6 && tp[0] == '/' && tp[1] == 'e' && tp[2] == 'x' && tp[3] == 't' && tp[4] == '2' && tp[5] == '/') {
+                    tp += 6; tl -= 6;
+                } else if (tl >= 1 && tp[0] == '/') {
+                    ++tp; --tl;
+                }
+                cur = resolve_path(tp, tl, depth + 1);
+                if (cur == 0) return 0;
+            }
         }
         return cur;
+    }
+
+    bool fsync_all() {
+        flush_super_and_gd();
+        if (!g_use_mem_disk) {
+            abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
+            sync.aux[1] = 0;
+            while (usr::ring_call(*ring, sync) == abi::kErrAgain) {}
+        }
+        return true;
     }
 
     bool resolve_parent(const char* rel, size_t rlen, uint32_t* parent_ino,
@@ -723,7 +758,9 @@ struct OpenFid {
 };
 
 constexpr size_t kMaxFids = 16;
+constexpr uint32_t kCtlFid = kMaxFids + 1;
 OpenFid g_fids[kMaxFids];
+char g_ctl_resp[32] = "ok\n";
 
 } // namespace
 
@@ -775,52 +812,80 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             const char* rel = msg.data;
             const size_t rlen = msg.len;
-            uint32_t ino = fs.resolve_path(rel, rlen);
-            if (ino == 0 && (msg.file_offset & abi::kOpenCreate) != 0) {
-                uint32_t parent_ino = 0;
-                const char* leaf = nullptr;
-                size_t leaf_len = 0;
-                if (fs.resolve_parent(rel, rlen, &parent_ino, &leaf, &leaf_len)) {
-                    const uint32_t nino = fs.alloc_inode();
-                    if (nino != 0) {
-                        uint8_t raw[128]{};
-                        wr_le16(raw + 0, 0x81A4u); // regular file 0644
-                        wr_le16(raw + 26, 1u);     // i_links_count = 1
-                        if (fs.write_inode(nino, raw) &&
-                            fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 1u)) {
-                            ino = nino;
+            if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
+                reply_status = static_cast<int32_t>(kCtlFid);
+            } else {
+                uint32_t ino = fs.resolve_path(rel, rlen);
+                bool existed = (ino != 0);
+                if (ino == 0 && (msg.file_offset & abi::kOpenCreate) != 0) {
+                    uint32_t parent_ino = 0;
+                    const char* leaf = nullptr;
+                    size_t leaf_len = 0;
+                    if (fs.resolve_parent(rel, rlen, &parent_ino, &leaf, &leaf_len)) {
+                        const uint32_t nino = fs.alloc_inode();
+                        if (nino != 0) {
+                            uint8_t raw[128]{};
+                            wr_le16(raw + 0, 0x81A4u); // regular file 0644
+                            wr_le16(raw + 26, 1u);     // i_links_count = 1
+                            if (fs.write_inode(nino, raw) &&
+                                fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 1u)) {
+                                ino = nino;
+                            } else {
+                                fs.free_inode(nino);
+                            }
+                        }
+                    }
+                }
+                if (ino == 0) {
+                    reply_status = abi::kErrNoEnt;
+                } else {
+                    bool perm_ok = true;
+                    if (existed && (msg.file_offset & abi::kOpenWrite) != 0) {
+                        uint8_t praw[128];
+                        if (fs.read_inode(ino, praw)) {
+                            const uint16_t pmode = rd_le16(praw + 0);
+                            if ((pmode & 0xF000u) == 0x8000u && (pmode & 0222u) == 0u) {
+                                perm_ok = false;
+                            }
+                        }
+                    }
+                    if (!perm_ok) {
+                        reply_status = abi::kErrPerm;
+                    } else {
+                        // O_TRUNC on existing regular file: free data blocks and reset size to 0.
+                        if ((msg.file_offset & abi::kOpenTrunc) != 0 && (msg.file_offset & abi::kOpenWrite) != 0) {
+                            uint8_t traw[128];
+                            if (fs.read_inode(ino, traw) && (rd_le16(traw + 0) & 0xF000u) == 0x8000u) {
+                                fs.free_inode_blocks(traw);
+                                fs.write_inode(ino, traw);
+                            }
+                        }
+                        int32_t slot = -1;
+                        for (size_t i = 0; i < kMaxFids; ++i) {
+                            if (!g_fids[i].used) { slot = static_cast<int32_t>(i); break; }
+                        }
+                        if (slot < 0) {
+                            reply_status = abi::kErrNoMem;
                         } else {
-                            fs.free_inode(nino);
+                            g_fids[slot].used = true;
+                            g_fids[slot].ino = ino;
+                            reply_status = slot + 1; // 1-based fid
                         }
                     }
                 }
             }
-            if (ino == 0) {
-                reply_status = abi::kErrNoEnt;
-            } else {
-                // O_TRUNC on existing regular file: free data blocks and reset size to 0.
-                if ((msg.file_offset & abi::kOpenTrunc) != 0 && (msg.file_offset & abi::kOpenWrite) != 0) {
-                    uint8_t traw[128];
-                    if (fs.read_inode(ino, traw) && (rd_le16(traw + 0) & 0xF000u) == 0x8000u) {
-                        fs.free_inode_blocks(traw);
-                        fs.write_inode(ino, traw);
-                    }
-                }
-                int32_t slot = -1;
-                for (size_t i = 0; i < kMaxFids; ++i) {
-                    if (!g_fids[i].used) { slot = static_cast<int32_t>(i); break; }
-                }
-                if (slot < 0) {
-                    reply_status = abi::kErrNoMem;
-                } else {
-                    g_fids[slot].used = true;
-                    g_fids[slot].ino = ino;
-                    reply_status = slot + 1; // 1-based fid
-                }
-            }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
-            if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
+            if (fid == kCtlFid) {
+                const size_t rlen = usr::cstr_len(g_ctl_resp);
+                const size_t n = (msg.len < rlen) ? msg.len : rlen;
+                char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id) : nullptr;
+                if (dst) {
+                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = g_ctl_resp[i];
+                    if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                }
+                reply_status = static_cast<int32_t>(n);
+            } else if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
                 reply_status = abi::kErrBadFd;
             } else {
                 uint8_t ino_raw[128];
@@ -896,7 +961,91 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             const uint32_t fid = msg.fid;
-            if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
+            if (fid == kCtlFid) {
+                const char* src = msg.data;
+                if (msg.shm_id != 0) {
+                    const char* cbuf = map_client_shm(ring, msg.shm_id);
+                    if (cbuf) src = cbuf + msg.shm_offset;
+                }
+                char cmd[128]{};
+                size_t clen = (msg.len < sizeof(cmd) - 1) ? msg.len : (sizeof(cmd) - 1);
+                for (size_t i = 0; i < clen; ++i) cmd[i] = src[i];
+                while (clen > 0 && (cmd[clen - 1] == '\n' || cmd[clen - 1] == '\r')) --clen;
+                cmd[clen] = '\0';
+                bool ok_ctl = false;
+                if (clen >= 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
+                    ok_ctl = fs.fsync_all();
+                } else if (clen > 8 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'm' &&
+                           cmd[3] == 'l' && cmd[4] == 'i' && cmd[5] == 'n' && cmd[6] == 'k' && cmd[7] == ' ') {
+                    const char* p = cmd + 8;
+                    const char* sp = p;
+                    while (*sp && *sp != ' ') ++sp;
+                    if (*sp == ' ' && sp[1] != '\0') {
+                        const size_t llen = static_cast<size_t>(sp - p);
+                        const char* tgt = sp + 1;
+                        const size_t tlen = usr::cstr_len(tgt);
+                        uint32_t parent_ino = 0;
+                        const char* leaf = nullptr;
+                        size_t leaf_len = 0;
+                        if (tlen > 0 && fs.resolve_parent(p, llen, &parent_ino, &leaf, &leaf_len) &&
+                            fs.dir_lookup(parent_ino, leaf, leaf_len) == 0) {
+                            const uint32_t nino = fs.alloc_inode();
+                            if (nino != 0) {
+                                uint8_t raw[128]{};
+                                wr_le16(raw + 0, 0xA1FFu); // S_IFLNK | 0777
+                                wr_le32(raw + 4, static_cast<uint32_t>(tlen));
+                                wr_le16(raw + 26, 1u);
+                                bool data_ok = true;
+                                if (tlen <= 60u) {
+                                    for (size_t k = 0; k < tlen; ++k) raw[40 + k] = static_cast<uint8_t>(tgt[k]);
+                                } else {
+                                    const uint32_t blk = fs.alloc_block();
+                                    if (blk == 0) {
+                                        data_ok = false;
+                                    } else {
+                                        static uint8_t sblk[4096];
+                                        for (uint32_t k = 0; k < fs.block_size; ++k) sblk[k] = 0;
+                                        for (size_t k = 0; k < tlen && k < fs.block_size; ++k) sblk[k] = static_cast<uint8_t>(tgt[k]);
+                                        data_ok = fs.write_block(blk, sblk);
+                                        wr_le32(raw + 28, fs.sec_per_blk);
+                                        wr_le32(raw + 40, blk);
+                                    }
+                                }
+                                if (data_ok && fs.write_inode(nino, raw) &&
+                                    fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 7u)) {
+                                    ok_ctl = true;
+                                } else {
+                                    fs.free_inode(nino);
+                                }
+                            }
+                        }
+                    }
+                } else if (clen > 6 && cmd[0] == 'c' && cmd[1] == 'h' && cmd[2] == 'm' &&
+                           cmd[3] == 'o' && cmd[4] == 'd' && cmd[5] == ' ') {
+                    const char* p = cmd + 6;
+                    uint16_t perm = 0;
+                    while (*p >= '0' && *p <= '7') {
+                        perm = static_cast<uint16_t>((perm << 3) | static_cast<uint16_t>(*p - '0'));
+                        ++p;
+                    }
+                    while (*p == ' ') ++p;
+                    if (*p != '\0') {
+                        const uint32_t ino = fs.resolve_path(p, usr::cstr_len(p));
+                        uint8_t raw[128];
+                        if (ino != 0 && fs.read_inode(ino, raw)) {
+                            const uint16_t cur_mode = rd_le16(raw + 0);
+                            wr_le16(raw + 0, static_cast<uint16_t>((cur_mode & 0xF000u) | (perm & 0x0FFFu)));
+                            ok_ctl = fs.write_inode(ino, raw);
+                        }
+                    }
+                }
+                g_ctl_resp[0] = ok_ctl ? 'o' : 'e';
+                g_ctl_resp[1] = ok_ctl ? 'k' : 'r';
+                g_ctl_resp[2] = ok_ctl ? '\n' : 'r';
+                g_ctl_resp[3] = ok_ctl ? '\0' : '\n';
+                g_ctl_resp[4] = '\0';
+                reply_status = ok_ctl ? static_cast<int32_t>(msg.len) : abi::kErrInval;
+            } else if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
                 reply_status = abi::kErrBadFd;
             } else {
                 const uint32_t ino = g_fids[fid - 1].ino;
@@ -1009,10 +1158,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 uint8_t raw[128];
                 if (fs.read_inode(rem_ino, raw)) {
-                    fs.free_inode_blocks(raw);
+                    const uint16_t rmode = rd_le16(raw + 0);
+                    const uint32_t rsize = rd_le32(raw + 4);
+                    const bool is_dir = ((rmode & 0xF000u) == 0x4000u);
+                    if (!((rmode & 0xF000u) == 0xA000u && rsize <= 60u)) {
+                        fs.free_inode_blocks(raw);
+                    }
                     for (size_t z = 0; z < 128; ++z) raw[z] = 0;
                     fs.write_inode(rem_ino, raw);
                     fs.free_inode(rem_ino);
+                    if (is_dir) {
+                        uint8_t prow[128];
+                        if (fs.read_inode(parent_ino, prow)) {
+                            const uint16_t pl = rd_le16(prow + 26);
+                            if (pl > 1) wr_le16(prow + 26, static_cast<uint16_t>(pl - 1u));
+                            fs.write_inode(parent_ino, prow);
+                        }
+                        if (fs.bg_used_dirs > 0) --fs.bg_used_dirs;
+                        fs.flush_super_and_gd();
+                    }
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {

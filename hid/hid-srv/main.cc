@@ -12,7 +12,7 @@ uintptr_t shm_va_base() {
 #endif
 }
 
-constexpr size_t kMaxMappedShm = 32;
+constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
