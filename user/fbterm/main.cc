@@ -66,7 +66,8 @@ bool load_psf1_font(abi::IoRing& ring) {
     };
     static uint8_t fbuf[4100];
     for (const char* path : kPaths) {
-        const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+        int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+        while (fd == abi::kErrAgain) fd = usr::p9_open(ring, path, abi::kOpenRead);
         if (fd < 0) continue;
         size_t total = 0;
         while (total < sizeof(fbuf)) {
@@ -74,7 +75,8 @@ bool load_psf1_font(abi::IoRing& ring) {
                                         reinterpret_cast<uintptr_t>(fbuf + total),
                                         static_cast<uint32_t>(sizeof(fbuf) - total), 0, 38);
             rd.aux[1] = total;
-            const int32_t n = usr::ring_call(ring, rd);
+            int32_t n = usr::ring_call(ring, rd);
+            while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
             if (n <= 0) break;
             total += static_cast<size_t>(n);
         }
