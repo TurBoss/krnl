@@ -1,10 +1,8 @@
-#include "../common/ring_client.h"
-#include "usr/usr.h"
+#include "libc/stdio.h"
+#include "libc/string.h"
+#include "libc/unistd.h"
 
-extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
-    abi::IoRing ring;
-    usr::ring_init(ring);
-
+extern "C" int main(void) {
     uint64_t lines = 0;
     uint64_t words = 0;
     uint64_t bytes = 0;
@@ -12,12 +10,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     char buf[128];
     for (;;) {
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) {
-            n = usr::read(ring, 0, buf, sizeof(buf));
-        }
+        const ssize_t n = read(0, buf, sizeof(buf));
         if (n <= 0) break;
-        for (int32_t i = 0; i < n; ++i) {
+        for (ssize_t i = 0; i < n; ++i) {
             const char c = buf[i];
             ++bytes;
             if (c == '\n') ++lines;
@@ -33,19 +28,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (bytes > 0 && lines == 0) lines = 1;
 
     char out[96];
-    size_t pos = 0;
-    pos = usr::append_str(out, pos, "lines=");
-    pos = usr::append_uint(out, pos, lines);
-    pos = usr::append_str(out, pos, " words=");
-    pos = usr::append_uint(out, pos, words);
-    pos = usr::append_str(out, pos, " bytes=");
-    pos = usr::append_uint(out, pos, bytes);
-    out[pos] = '\0';
-
-    usr::write(ring, 1, out, pos);
-    usr::close(ring, 0);
-    usr::close(ring, 1);
-    usr::queue_exit(ring, 0);
-    abi::sys_ring_enter(&ring, 0);
-    for (;;) {}
+    const int n = snprintf(out, sizeof(out), "lines=%u words=%u bytes=%u",
+                           static_cast<unsigned>(lines),
+                           static_cast<unsigned>(words),
+                           static_cast<unsigned>(bytes));
+    if (n > 0) write(1, out, static_cast<size_t>(n));
+    close(0);
+    close(1);
+    return 0;
 }

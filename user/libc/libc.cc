@@ -191,20 +191,16 @@ FILE* stderr = &g_stderr_obj;
     usr::ring_init(g_ring);
     g_ring_ready = true;
     int argc = 0;
-    const int afd = open("/proc/args", O_RDONLY);
-    if (afd >= 0) {
-        const ssize_t n = read(afd, g_arg_raw, sizeof(g_arg_raw) - 1);
-        close(afd);
-        if (n > 0) {
-            g_arg_raw[n] = '\0';
-            char* p = g_arg_raw;
-            while (*p != '\0' && argc < 15) {
-                while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
-                if (*p == '\0') break;
-                g_argv[argc++] = p;
-                while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') ++p;
-                if (*p != '\0') *p++ = '\0';
-            }
+    const ssize_t n = readfile(AT_FDCWD, "/proc/args", g_arg_raw, sizeof(g_arg_raw) - 1, 0);
+    if (n > 0) {
+        g_arg_raw[n] = '\0';
+        char* p = g_arg_raw;
+        while (*p != '\0' && argc < 15) {
+            while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
+            if (*p == '\0') break;
+            g_argv[argc++] = p;
+            while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') ++p;
+            if (*p != '\0') *p++ = '\0';
         }
     }
     g_argv[argc] = nullptr;
@@ -1002,10 +998,7 @@ int snprintf(char* buf, size_t cap, const char* fmt, ...) {
 
 char* getenv(const char* name) {
     if (!name || name[0] == '\0') return nullptr;
-    const int efd = open("/proc/env", O_RDONLY);
-    if (efd < 0) return nullptr;
-    const ssize_t n = read(efd, g_env_buf, sizeof(g_env_buf) - 1);
-    close(efd);
+    const ssize_t n = readfile(AT_FDCWD, "/proc/env", g_env_buf, sizeof(g_env_buf) - 1, 0);
     if (n <= 0) return nullptr;
     g_env_buf[n] = '\0';
     const size_t nlen = strlen(name);
@@ -1372,8 +1365,11 @@ int kill(pid_t pid, int sig) {
 }
 
 int usleep(uint32_t usec) {
+    if (usec == 0) {
+        usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 242));
+        return 0;
+    }
     uint32_t ms = (usec + 999u) / 1000u;
-    if (ms == 0) ms = 1u;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) {
         r = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 242));
