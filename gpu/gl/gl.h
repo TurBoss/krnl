@@ -61,20 +61,23 @@ constexpr GLenum GL_GEQUAL   = 0x0206u;
 constexpr GLenum GL_ALWAYS   = 0x0207u;
 
 // Enable / Disable capabilities
-constexpr GLenum GL_CULL_FACE      = 0x0B44u;
-constexpr GLenum GL_LIGHTING       = 0x0B50u;
-constexpr GLenum GL_COLOR_MATERIAL = 0x0B57u;
-constexpr GLenum GL_FOG            = 0x0B60u;
-constexpr GLenum GL_DEPTH_TEST     = 0x0B71u;
-constexpr GLenum GL_NORMALIZE      = 0x0BA1u;
-constexpr GLenum GL_ALPHA_TEST     = 0x0BC0u;
-constexpr GLenum GL_BLEND          = 0x0BE2u;
-constexpr GLenum GL_SCISSOR_TEST   = 0x0C11u;
-constexpr GLenum GL_TEXTURE_2D     = 0x0DE1u;
-constexpr GLenum GL_LIGHT0         = 0x4000u;
-constexpr GLenum GL_LIGHT1         = 0x4001u;
-constexpr GLenum GL_LIGHT2         = 0x4002u;
-constexpr GLenum GL_LIGHT3         = 0x4003u;
+constexpr GLenum GL_CULL_FACE               = 0x0B44u;
+constexpr GLenum GL_LIGHTING                = 0x0B50u;
+constexpr GLenum GL_COLOR_MATERIAL          = 0x0B57u;
+constexpr GLenum GL_FOG                     = 0x0B60u;
+constexpr GLenum GL_DEPTH_TEST              = 0x0B71u;
+constexpr GLenum GL_NORMALIZE               = 0x0BA1u;
+constexpr GLenum GL_ALPHA_TEST              = 0x0BC0u;
+constexpr GLenum GL_BLEND                   = 0x0BE2u;
+constexpr GLenum GL_SCISSOR_TEST            = 0x0C11u;
+constexpr GLenum GL_TEXTURE_2D              = 0x0DE1u;
+constexpr GLenum GL_RESCALE_NORMAL          = 0x803Au;
+constexpr GLenum GL_MULTISAMPLE             = 0x809Du;
+constexpr GLenum GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809Eu;
+constexpr GLenum GL_LIGHT0                  = 0x4000u;
+constexpr GLenum GL_LIGHT1                  = 0x4001u;
+constexpr GLenum GL_LIGHT2                  = 0x4002u;
+constexpr GLenum GL_LIGHT3                  = 0x4003u;
 
 // Face winding & culling & polygon mode
 constexpr GLenum GL_FRONT          = 0x0404u;
@@ -90,11 +93,18 @@ constexpr GLenum GL_FILL           = 0x1B02u;
 constexpr GLenum GL_FLAT   = 0x1D00u;
 constexpr GLenum GL_SMOOTH = 0x1D01u;
 
-// Blend factors
-constexpr GLenum GL_ZERO                = 0x0000u;
-constexpr GLenum GL_ONE                 = 0x0001u;
-constexpr GLenum GL_SRC_ALPHA           = 0x0302u;
-constexpr GLenum GL_ONE_MINUS_SRC_ALPHA = 0x0303u;
+// Blend factors & equations (GL 1.1 / 1.2)
+constexpr GLenum GL_ZERO                     = 0x0000u;
+constexpr GLenum GL_ONE                      = 0x0001u;
+constexpr GLenum GL_SRC_COLOR                = 0x0300u;
+constexpr GLenum GL_SRC_ALPHA                = 0x0302u;
+constexpr GLenum GL_ONE_MINUS_SRC_ALPHA      = 0x0303u;
+constexpr GLenum GL_DST_COLOR                = 0x0306u;
+constexpr GLenum GL_FUNC_ADD                 = 0x8006u;
+constexpr GLenum GL_MIN                      = 0x8007u;
+constexpr GLenum GL_MAX                      = 0x8008u;
+constexpr GLenum GL_FUNC_SUBTRACT            = 0x800Au;
+constexpr GLenum GL_FUNC_REVERSE_SUBTRACT    = 0x800Bu;
 
 // Matrix modes
 constexpr GLenum GL_MODELVIEW  = 0x1700u;
@@ -108,8 +118,11 @@ constexpr GLenum GL_SPECULAR            = 0x1202u;
 constexpr GLenum GL_POSITION            = 0x1203u;
 constexpr GLenum GL_EMISSION            = 0x1600u;
 constexpr GLenum GL_SHININESS           = 0x1601u;
-constexpr GLenum GL_AMBIENT_AND_DIFFUSE = 0x1602u;
-constexpr GLenum GL_LIGHT_MODEL_AMBIENT = 0x0B53u;
+constexpr GLenum GL_AMBIENT_AND_DIFFUSE      = 0x1602u;
+constexpr GLenum GL_LIGHT_MODEL_AMBIENT      = 0x0B53u;
+constexpr GLenum GL_LIGHT_MODEL_COLOR_CONTROL = 0x81F8u;
+constexpr GLenum GL_SINGLE_COLOR             = 0x81F9u;
+constexpr GLenum GL_SEPARATE_SPECULAR_COLOR  = 0x81FAu;
 
 // Fog parameters & modes
 constexpr GLenum GL_EXP         = 0x0800u;
@@ -121,27 +134,61 @@ constexpr GLenum GL_FOG_END     = 0x0B64u;
 constexpr GLenum GL_FOG_MODE    = 0x0B65u;
 constexpr GLenum GL_FOG_COLOR   = 0x0B66u;
 
-// Texture formats, parameters & env modes
-constexpr GLenum GL_RGB                  = 0x1907u;
-constexpr GLenum GL_RGBA                 = 0x1908u;
-constexpr GLenum GL_BGRA                 = 0x80E1u;
-constexpr GLenum GL_UNSIGNED_BYTE        = 0x1401u;
-constexpr GLenum GL_UNSIGNED_SHORT       = 0x1403u;
-constexpr GLenum GL_UNSIGNED_INT         = 0x1405u;
-constexpr GLenum GL_FLOAT                = 0x1406u;
-constexpr GLenum GL_NEAREST              = 0x2600u;
-constexpr GLenum GL_TEXTURE_MAG_FILTER   = 0x2800u;
-constexpr GLenum GL_TEXTURE_MIN_FILTER   = 0x2801u;
-constexpr GLenum GL_TEXTURE_WRAP_S       = 0x2802u;
-constexpr GLenum GL_TEXTURE_WRAP_T       = 0x2803u;
-constexpr GLenum GL_CLAMP                = 0x2900u;
-constexpr GLenum GL_REPEAT               = 0x2901u;
-constexpr GLenum GL_CLAMP_TO_EDGE        = 0x812Fu;
-constexpr GLenum GL_TEXTURE_ENV          = 0x2300u;
-constexpr GLenum GL_TEXTURE_ENV_MODE     = 0x2200u;
-constexpr GLenum GL_MODULATE             = 0x2100u;
-constexpr GLenum GL_DECAL                = 0x2101u;
-constexpr GLenum GL_REPLACE              = 0x1E01u;
+// Texture formats, parameters, multitexture & combiners (GL 1.1 / 1.2 / 1.3)
+constexpr GLenum GL_RGB                        = 0x1907u;
+constexpr GLenum GL_RGBA                       = 0x1908u;
+constexpr GLenum GL_BGR                        = 0x80E0u;
+constexpr GLenum GL_BGRA                       = 0x80E1u;
+constexpr GLenum GL_UNSIGNED_BYTE              = 0x1401u;
+constexpr GLenum GL_UNSIGNED_SHORT             = 0x1403u;
+constexpr GLenum GL_UNSIGNED_INT               = 0x1405u;
+constexpr GLenum GL_FLOAT                      = 0x1406u;
+constexpr GLenum GL_UNSIGNED_SHORT_4_4_4_4     = 0x8033u;
+constexpr GLenum GL_UNSIGNED_SHORT_5_5_5_1     = 0x8034u;
+constexpr GLenum GL_UNSIGNED_SHORT_5_6_5       = 0x8363u;
+constexpr GLenum GL_NEAREST                    = 0x2600u;
+constexpr GLenum GL_TEXTURE_MAG_FILTER         = 0x2800u;
+constexpr GLenum GL_TEXTURE_MIN_FILTER         = 0x2801u;
+constexpr GLenum GL_TEXTURE_WRAP_S             = 0x2802u;
+constexpr GLenum GL_TEXTURE_WRAP_T             = 0x2803u;
+constexpr GLenum GL_TEXTURE_MIN_LOD            = 0x813Au;
+constexpr GLenum GL_TEXTURE_MAX_LOD            = 0x813Bu;
+constexpr GLenum GL_TEXTURE_BASE_LEVEL         = 0x813Cu;
+constexpr GLenum GL_TEXTURE_MAX_LEVEL          = 0x813Du;
+constexpr GLenum GL_CLAMP                      = 0x2900u;
+constexpr GLenum GL_REPEAT                     = 0x2901u;
+constexpr GLenum GL_CLAMP_TO_EDGE              = 0x812Fu;
+constexpr GLenum GL_TEXTURE_ENV                = 0x2300u;
+constexpr GLenum GL_TEXTURE_ENV_MODE           = 0x2200u;
+constexpr GLenum GL_TEXTURE_ENV_COLOR          = 0x2201u;
+constexpr GLenum GL_MODULATE                   = 0x2100u;
+constexpr GLenum GL_DECAL                      = 0x2101u;
+constexpr GLenum GL_ADD                        = 0x0104u;
+constexpr GLenum GL_REPLACE                    = 0x1E01u;
+constexpr GLenum GL_TEXTURE0                   = 0x84C0u;
+constexpr GLenum GL_TEXTURE1                   = 0x84C1u;
+constexpr GLenum GL_ACTIVE_TEXTURE             = 0x84E0u;
+constexpr GLenum GL_CLIENT_ACTIVE_TEXTURE      = 0x84E1u;
+constexpr GLenum GL_MAX_TEXTURE_UNITS          = 0x84E2u;
+constexpr GLenum GL_COMBINE                    = 0x8570u;
+constexpr GLenum GL_COMBINE_RGB                = 0x8571u;
+constexpr GLenum GL_COMBINE_ALPHA              = 0x8572u;
+constexpr GLenum GL_RGB_SCALE                  = 0x8573u;
+constexpr GLenum GL_ALPHA_SCALE                = 0x0D1Cu;
+constexpr GLenum GL_ADD_SIGNED                 = 0x8574u;
+constexpr GLenum GL_INTERPOLATE                = 0x8575u;
+constexpr GLenum GL_SUBTRACT                   = 0x84E7u;
+constexpr GLenum GL_CONSTANT                   = 0x8576u;
+constexpr GLenum GL_PRIMARY_COLOR              = 0x8577u;
+constexpr GLenum GL_PREVIOUS                   = 0x8578u;
+constexpr GLenum GL_SOURCE0_RGB                = 0x8580u;
+constexpr GLenum GL_SOURCE1_RGB                = 0x8581u;
+constexpr GLenum GL_SOURCE2_RGB                = 0x8582u;
+constexpr GLenum GL_OPERAND0_RGB               = 0x8590u;
+constexpr GLenum GL_OPERAND1_RGB               = 0x8591u;
+constexpr GLenum GL_OPERAND2_RGB               = 0x8592u;
+constexpr GLenum GL_DOT3_RGB                   = 0x86AEu;
+constexpr GLenum GL_DOT3_RGBA                  = 0x86AFu;
 
 // Client state arrays
 constexpr GLenum GL_VERTEX_ARRAY        = 0x8074u;
@@ -195,6 +242,9 @@ void           glViewport(GLint x, GLint y, GLsizei width, GLsizei height);
 void           glDepthRange(GLclampd znear, GLclampd zfar);
 void           glScissor(GLint x, GLint y, GLsizei width, GLsizei height);
 void           glBlendFunc(GLenum sfactor, GLenum dfactor);
+void           glBlendColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a);
+void           glBlendEquation(GLenum mode);
+void           glSampleCoverage(GLclampf value, GLboolean invert);
 void           glAlphaFunc(GLenum func, GLclampf ref);
 void           glDepthFunc(GLenum func);
 void           glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a);
@@ -225,9 +275,11 @@ void           glGetBooleanv(GLenum pname, GLboolean* params);
 void glMatrixMode(GLenum mode);
 void glLoadIdentity();
 void glLoadMatrixf(const GLfloat* m16);
+void glLoadTransposeMatrixf(const GLfloat* m16);
 void glPushMatrix();
 void glPopMatrix();
 void glMultMatrixf(const GLfloat* m16);
+void glMultTransposeMatrixf(const GLfloat* m16);
 void glTranslatef(GLfloat x, GLfloat y, GLfloat z);
 void glScalef(GLfloat x, GLfloat y, GLfloat z);
 void glRotatef(GLfloat angle_deg, GLfloat x, GLfloat y, GLfloat z);
@@ -240,6 +292,7 @@ void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz);
 void glNormal3fv(const GLfloat* v);
 void glLightfv(GLenum light, GLenum pname, const GLfloat* params);
 void glLightModelfv(GLenum pname, const GLfloat* params);
+void glLightModeli(GLenum pname, GLint param);
 void glMaterialfv(GLenum face, GLenum pname, const GLfloat* params);
 void glMaterialf(GLenum face, GLenum pname, GLfloat param);
 void glColorMaterial(GLenum face, GLenum mode);
@@ -247,7 +300,11 @@ void glFogi(GLenum pname, GLint param);
 void glFogf(GLenum pname, GLfloat param);
 void glFogfv(GLenum pname, const GLfloat* params);
 
-// Textures
+// Textures & Multitexture (GL 1.1 / 1.2 / 1.3)
+void glActiveTexture(GLenum texture);
+void glClientActiveTexture(GLenum texture);
+void glMultiTexCoord2f(GLenum target, GLfloat s, GLfloat t);
+void glMultiTexCoord2fv(GLenum target, const GLfloat* v);
 void glGenTextures(GLsizei n, GLuint* textures);
 void glDeleteTextures(GLsizei n, const GLuint* textures);
 void glBindTexture(GLenum target, GLuint texture);
@@ -255,12 +312,19 @@ void glTexParameteri(GLenum target, GLenum pname, GLint param);
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param);
 void glTexEnvi(GLenum target, GLenum pname, GLint param);
 void glTexEnvf(GLenum target, GLenum pname, GLfloat param);
+void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params);
 void glTexImage2D(GLenum target, GLint level, GLint internalformat,
                   GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const void* pixels);
 void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                      GLsizei width, GLsizei height, GLenum format, GLenum type,
                      const void* pixels);
+void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
+                            GLsizei width, GLsizei height, GLint border,
+                            GLsizei imageSize, const void* data);
+void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                               GLsizei width, GLsizei height, GLenum format,
+                               GLsizei imageSize, const void* data);
 
 // Immediate-mode geometry
 void glBegin(GLenum mode);
@@ -303,6 +367,7 @@ void glNormalPointer(GLsizei stride, const void* ptr);
 void glTexCoordPointer(GLint size, GLsizei stride, const void* ptr);
 void glDrawArrays(GLenum mode, GLint first, GLsizei count);
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices);
+void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices);
 
 // Shaders & Programs (GLSL ES -> GfxIr -> TGSI)
 GLuint glCreateShader(GLenum type);

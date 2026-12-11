@@ -417,7 +417,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 (cctx.state_flags & abi::k3dStateScissor) != 0u,
                 cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h,
                 (cctx.state_flags & abi::k3dStateDepthLeq) != 0u,
-                (cctx.state_flags & abi::k3dStateAlphaTest) != 0u};
+                (cctx.state_flags & abi::k3dStateAlphaTest) != 0u,
+                (cctx.state_flags & abi::k3dStateBlendMul) != 0u};
             if (3u + tri_cnt * 9u <= words && resolve_surface(dev, arg(1), &dst)) {
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(3u + ti * 9u);
@@ -439,7 +440,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 (cctx.state_flags & abi::k3dStateScissor) != 0u,
                 cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h,
                 (cctx.state_flags & abi::k3dStateDepthLeq) != 0u,
-                (cctx.state_flags & abi::k3dStateAlphaTest) != 0u};
+                (cctx.state_flags & abi::k3dStateAlphaTest) != 0u,
+                (cctx.state_flags & abi::k3dStateBlendMul) != 0u};
             if (3u + tri_cnt * 12u <= words && resolve_surface(dev, arg(1), &dst)) {
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(3u + ti * 12u);
@@ -483,7 +485,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 (cctx.state_flags & abi::k3dStateScissor) != 0u,
                 cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h,
                 (cctx.state_flags & abi::k3dStateDepthLeq) != 0u,
-                (cctx.state_flags & abi::k3dStateAlphaTest) != 0u};
+                (cctx.state_flags & abi::k3dStateAlphaTest) != 0u,
+                (cctx.state_flags & abi::k3dStateBlendMul) != 0u};
             if (4u + tri_cnt * 18u <= words &&
                 resolve_surface(dev, arg(1), &dst) &&
                 resolve_surface(dev, arg(2), &tex)) {
@@ -510,7 +513,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 (cctx.state_flags & abi::k3dStateScissor) != 0u,
                 cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h,
                 (cctx.state_flags & abi::k3dStateDepthLeq) != 0u,
-                (cctx.state_flags & abi::k3dStateAlphaTest) != 0u};
+                (cctx.state_flags & abi::k3dStateAlphaTest) != 0u,
+                (cctx.state_flags & abi::k3dStateBlendMul) != 0u};
             if (4u + tri_cnt * 21u <= words &&
                 resolve_surface(dev, arg(1), &dst) &&
                 resolve_surface(dev, arg(2), &tex)) {

@@ -28,7 +28,12 @@ inline uint32_t extract_alpha(uint32_t argb) {
     return (a == 0u) ? 255u : a;
 }
 
-inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive) {
+inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive, bool multiply) {
+    if (multiply) {
+        const uint32_t dr = (dst_rgb >> 16) & 0xFFu, dg = (dst_rgb >> 8) & 0xFFu, db = dst_rgb & 0xFFu;
+        const uint32_t sr = (src_rgb >> 16) & 0xFFu, sg = (src_rgb >> 8) & 0xFFu, sb = src_rgb & 0xFFu;
+        return (((dr * sr) >> 8) << 16) | (((dg * sg) >> 8) << 8) | ((db * sb) >> 8);
+    }
     if (additive) {
         uint32_t r = ((dst_rgb >> 16) & 0xFFu) + ((src_rgb >> 16) & 0xFFu);
         uint32_t g = ((dst_rgb >> 8)  & 0xFFu) + ((src_rgb >> 8)  & 0xFFu);
@@ -179,7 +184,7 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
             const uint32_t g = static_cast<uint32_t>((gc >> 16) & 0xFF);
             const uint32_t b = static_cast<uint32_t>((bc >> 16) & 0xFF);
             uint32_t out_rgb = (r << 16) | (g << 8) | b;
-            if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add);
+            if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul);
             line[x] = abi::cpu_to_le32(out_rgb);
             zc += dz; rc += dr; gc += dg; bc += db;
         }
@@ -342,7 +347,7 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                 uint32_t out_rgb = white_mod
                     ? (texel & 0x00FFFFFFu)
                     : modulate_rb_g(texel, clamp_c255(rL), clamp_c255(gL), clamp_c255(bL));
-                if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add);
+                if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul);
                 line[x] = abi::cpu_to_le32(out_rgb);
                 u_cur += du; v_cur += dv;
                 zL += dz_dx; rL += dr_dx; gL += dg_dx; bL += db_dx;
@@ -358,7 +363,12 @@ inline uint32_t extract_alpha(uint32_t argb) {
     return (a == 0u) ? 255u : a;
 }
 
-inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive) {
+inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive, bool multiply) {
+    if (multiply) {
+        const uint32_t dr = (dst_rgb >> 16) & 0xFFu, dg = (dst_rgb >> 8) & 0xFFu, db = dst_rgb & 0xFFu;
+        const uint32_t sr = (src_rgb >> 16) & 0xFFu, sg = (src_rgb >> 8) & 0xFFu, sb = src_rgb & 0xFFu;
+        return (((dr * sr) >> 8) << 16) | (((dg * sg) >> 8) << 8) | ((db * sb) >> 8);
+    }
     if (additive) {
         uint32_t r = ((dst_rgb >> 16) & 0xFFu) + ((src_rgb >> 16) & 0xFFu);
         uint32_t g = ((dst_rgb >> 8)  & 0xFFu) + ((src_rgb >> 8)  & 0xFFu);

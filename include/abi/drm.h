@@ -42,6 +42,7 @@ constexpr uint32_t k3dStateBlendAdd   = 1u << 3; // Additive blending (ONE, ONE)
 constexpr uint32_t k3dStateScissor    = 1u << 4; // Enable scissor clip rectangle
 constexpr uint32_t k3dStateDepthLeq   = 1u << 5; // Use Z <= Zbuf (GL_LEQUAL) instead of Z < Zbuf (GL_LESS)
 constexpr uint32_t k3dStateAlphaTest  = 1u << 6; // Discard fragments with alpha < 0.5 (GL_ALPHA_TEST)
+constexpr uint32_t k3dStateBlendMul   = 1u << 7; // Multiplicative blend (DST_COLOR, ZERO) for lightmaps/multitexture
 
 // Special GEM handle 0 always refers to the active CRTC scanout framebuffer.
 constexpr uint32_t kDrmHandleScanout = 0u;

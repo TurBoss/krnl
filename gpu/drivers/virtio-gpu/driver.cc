@@ -81,7 +81,8 @@ constexpr uint32_t kResFront     = 1u;
 constexpr uint32_t kResBack      = 2u;
 constexpr uint32_t kResDepth     = 3u;
 constexpr uint32_t kResVbo       = 4u;
-constexpr uint32_t kResTex       = 5u;
+constexpr uint32_t kResTexBase   = 8u;
+constexpr uint32_t kMaxVirglTex  = 8u;
 
 constexpr uint32_t kSurfFront    = 1u;
 constexpr uint32_t kSurfBack     = 2u;
@@ -96,12 +97,15 @@ constexpr uint32_t kObjVs        = 10u;
 constexpr uint32_t kObjFsGouraud = 11u;
 constexpr uint32_t kObjFsTex     = 12u;
 constexpr uint32_t kObjSamp          = 13u;
-constexpr uint32_t kObjSview         = 14u;
 constexpr uint32_t kObjBlendAlpha    = 15u;
 constexpr uint32_t kObjBlendAdd      = 16u;
 constexpr uint32_t kObjRsScissor     = 17u;
+constexpr uint32_t kObjBlendMul      = 18u;
+constexpr uint32_t kObjDsaZWLeq       = 19u;
+constexpr uint32_t kObjDsaZNoWLeq     = 20u;
 constexpr uint32_t kObjUserShaderBase = 32u;
 constexpr uint32_t kMaxUserShaders    = 16u;
+constexpr uint32_t kObjSviewBase      = 64u;
 
 constexpr uint32_t kVboMaxVerts  = 192u; // 64 triangles per batch (192 * 48 = 9216 bytes)
 
@@ -221,15 +225,22 @@ uintptr_t vgpu_dummy_fb_va() {
 #endif
 }
 
+struct VirglTexSlot {
+    bool     used = false;
+    uint32_t vram_off = 0u, w = 0u, h = 0u, res_id = 0u, sview_id = 0u;
+};
+
 struct VirtioGpuDev {
     FbDev     base;
     uintptr_t cfg = 0, notify = 0, isr = 0, dma_va = 0;
     uint64_t  dma_pa = 0;
     uint16_t  qsz = 16, avail_idx = 0, last_used_idx = 0;
-    uint32_t  tex_w = 0, tex_h = 0;
+    VirglTexSlot tex_slots[kMaxVirglTex]{};
+    uint32_t  bound_sview = 0u;
     uint32_t  bound_cbuf = 0, bound_fs = 0, bound_dsa = 0;
     uint32_t  bound_blend = 0, bound_rs = 0;
     uint32_t  user_fs = 0;
+    bool      depth_leq = false;
     bool      user_shader_created[kMaxUserShaders]{};
     bool      bound_zbuf = false;
 
@@ -487,52 +498,78 @@ bool vgpu_create_res_3d(VirtioGpuDev* d, uint32_t res_id, uint32_t target, uint3
     return true;
 }
 
-bool vgpu_ensure_tex_res(VirtioGpuDev* d, uint32_t tw, uint32_t th) {
-    if (d->tex_w == tw && d->tex_h == th) return true;
+VirglTexSlot* vgpu_find_tex_slot(VirtioGpuDev* d, uint32_t vram_off, uint32_t tw, uint32_t th) {
+    for (uint32_t i = 0u; i < kMaxVirglTex; ++i) {
+        if (d->tex_slots[i].used && d->tex_slots[i].vram_off == vram_off &&
+            d->tex_slots[i].w == tw && d->tex_slots[i].h == th) {
+            return &d->tex_slots[i];
+        }
+    }
+    return nullptr;
+}
+
+VirglTexSlot* vgpu_ensure_tex_res(VirtioGpuDev* d, uint32_t vram_off, uint32_t tw, uint32_t th) {
+    if (VirglTexSlot* existing = vgpu_find_tex_slot(d, vram_off, tw, th)) return existing;
     vgpu_flush_verts(d);
     vgpu_submit_cb(d);
-    if (d->tex_w != 0) {
-        // Destroy old sampler view & detach/unref old texture resource.
+
+    uint32_t idx = kMaxVirglTex;
+    for (uint32_t i = 0u; i < kMaxVirglTex; ++i) {
+        if (d->tex_slots[i].used && d->tex_slots[i].vram_off == vram_off) { idx = i; break; }
+    }
+    if (idx == kMaxVirglTex) {
+        for (uint32_t i = 0u; i < kMaxVirglTex; ++i) {
+            if (!d->tex_slots[i].used) { idx = i; break; }
+        }
+    }
+    if (idx == kMaxVirglTex) idx = 0u;
+
+    VirglTexSlot& slot = d->tex_slots[idx];
+    const uint32_t res_id = kResTexBase + idx;
+    const uint32_t sview_id = kObjSviewBase + idx;
+    if (slot.used) {
         cb_push(d, virgl_cmd0(kVirglCcmdDestroyObject, kVirglObjSamplerView, 1u));
-        cb_push(d, kObjSview);
+        cb_push(d, sview_id);
         vgpu_submit_cb(d);
+        if (d->bound_sview == sview_id) d->bound_sview = 0u;
 
         VgpuCtrlHdr resp{};
         VgpuCtxResource det{};
         det.hdr.type    = abi::cpu_to_le32(kVgpuCmdCtxDetachResource);
         det.hdr.ctx_id  = abi::cpu_to_le32(kCtxId);
-        det.resource_id = abi::cpu_to_le32(kResTex);
+        det.resource_id = abi::cpu_to_le32(res_id);
         vgpu_send_cmd(d, &det, sizeof(det), &resp, sizeof(resp));
 
         VgpuResourceUnref ur{};
         ur.hdr.type    = abi::cpu_to_le32(kVgpuCmdResourceUnref);
-        ur.resource_id = abi::cpu_to_le32(kResTex);
+        ur.resource_id = abi::cpu_to_le32(res_id);
         vgpu_send_cmd(d, &ur, sizeof(ur), &resp, sizeof(resp));
+        slot.used = false;
     }
 
-    if (!vgpu_create_res_3d(d, kResTex, kPipeTexture2d, kVirglFmtB8G8R8A8Unorm,
+    if (!vgpu_create_res_3d(d, res_id, kPipeTexture2d, kVirglFmtB8G8R8A8Unorm,
                             kVirglBindSamplerView, tw, th, 0u)) {
-        return false;
+        return nullptr;
     }
 
-    // Create & bind sampler view 1 for FS slot 0.
     cb_reserve(d, 11u);
     cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjSamplerView, 6u));
-    cb_push(d, kObjSview);
-    cb_push(d, kResTex);
+    cb_push(d, sview_id);
+    cb_push(d, res_id);
     cb_push(d, kVirglFmtB8G8R8A8Unorm);
-    cb_push(d, 0u); // first_layer | (last_layer << 16)
-    cb_push(d, 0u); // first_level | (last_level << 8)
-    cb_push(d, 0u | (1u << 3) | (2u << 6) | (3u << 9)); // RGBA swizzle
+    cb_push(d, 0u);
+    cb_push(d, 0u);
+    cb_push(d, 0u | (1u << 3) | (2u << 6) | (3u << 9));
 
     cb_push(d, virgl_cmd0(kVirglCcmdSetSamplerViews, 0u, 3u));
     cb_push(d, kPipeShaderFrag);
-    cb_push(d, 0u); // start_slot
-    cb_push(d, kObjSview);
+    cb_push(d, 0u);
+    cb_push(d, sview_id);
+    if (!vgpu_submit_cb(d)) return nullptr;
 
-    d->tex_w = tw;
-    d->tex_h = th;
-    return vgpu_submit_cb(d);
+    slot = VirglTexSlot{true, vram_off, tw, th, res_id, sview_id};
+    d->bound_sview = sview_id;
+    return &slot;
 }
 
 inline uint32_t csurf_for_vram_off(uint32_t vram_off) {
@@ -615,16 +652,17 @@ bool vgpu_hw_clear_z16(FbDev* self, uint32_t /*z_vram_off*/, uint32_t /*pitch_px
     return true;
 }
 
-bool vgpu_hw_upload_tex(FbDev* self, uint32_t /*tex_vram_off*/, uint32_t tex_w, uint32_t tex_h,
+bool vgpu_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
                         uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* pixels) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     if (!pixels || w == 0 || h == 0) return false;
-    if (!vgpu_ensure_tex_res(d, tex_w, tex_h)) return false;
+    VirglTexSlot* slot = vgpu_ensure_tex_res(d, tex_vram_off, tex_w, tex_h);
+    if (!slot) return false;
     vgpu_flush_verts(d);
     const uint32_t count = w * h;
     cb_reserve(d, 12u + count);
     cb_push(d, virgl_cmd0(kVirglCcmdResourceInlineWrite, 0u, 11u + count));
-    cb_push(d, kResTex);
+    cb_push(d, slot->res_id);
     cb_push(d, 0u);     // level
     cb_push(d, 0u);     // usage
     cb_push(d, w * 4u); // stride
@@ -647,7 +685,9 @@ bool vgpu_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t /*pit
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     const uint32_t csurf = csurf_for_vram_off(dst_vram_off);
     const bool use_z = (z_vram_off != 0xFFFFFFFFu);
-    const uint32_t dsa = use_z ? (z_write ? kObjDsaZW : kObjDsaZNoW) : kObjDsaNoZ;
+    const uint32_t dsa = use_z
+        ? (d->depth_leq ? (z_write ? kObjDsaZWLeq : kObjDsaZNoWLeq) : (z_write ? kObjDsaZW : kObjDsaZNoW))
+        : kObjDsaNoZ;
 
     const uint32_t want_fs = d->user_fs ? d->user_fs : kObjFsGouraud;
     if (d->vtx_cnt + 3u > kVboMaxVerts ||
@@ -685,15 +725,27 @@ bool vgpu_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t /*pit
 
 bool vgpu_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t /*pitch_px*/,
                           uint32_t z_vram_off, bool z_write,
-                          uint32_t /*tex_vram_off*/, uint32_t tex_w, uint32_t tex_h,
+                          uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
                           int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
                           int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
                           int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (d->tex_w != tex_w || d->tex_h != tex_h) return false;
+    VirglTexSlot* slot = vgpu_find_tex_slot(d, tex_vram_off, tex_w, tex_h);
+    if (!slot) return false;
+    if (d->bound_sview != slot->sview_id) {
+        vgpu_flush_verts(d);
+        cb_reserve(d, 4u);
+        cb_push(d, virgl_cmd0(kVirglCcmdSetSamplerViews, 0u, 3u));
+        cb_push(d, kPipeShaderFrag);
+        cb_push(d, 0u);
+        cb_push(d, slot->sview_id);
+        d->bound_sview = slot->sview_id;
+    }
     const uint32_t csurf = csurf_for_vram_off(dst_vram_off);
     const bool use_z = (z_vram_off != 0xFFFFFFFFu);
-    const uint32_t dsa = use_z ? (z_write ? kObjDsaZW : kObjDsaZNoW) : kObjDsaNoZ;
+    const uint32_t dsa = use_z
+        ? (d->depth_leq ? (z_write ? kObjDsaZWLeq : kObjDsaZNoWLeq) : (z_write ? kObjDsaZW : kObjDsaZNoW))
+        : kObjDsaNoZ;
 
     const uint32_t want_fs = d->user_fs ? d->user_fs : kObjFsTex;
     if (d->vtx_cnt + 3u > kVboMaxVerts ||
@@ -736,8 +788,10 @@ void vgpu_hw_set_3d_state(FbDev* self, uint32_t state_flags,
                           uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     vgpu_flush_verts(d);
+    d->depth_leq = ((state_flags & 32u) != 0u);
     const uint32_t want_blend = ((state_flags & 4u) != 0u)
-        ? (((state_flags & 8u) != 0u) ? kObjBlendAdd : kObjBlendAlpha)
+        ? (((state_flags & 128u) != 0u) ? kObjBlendMul
+            : (((state_flags & 8u) != 0u) ? kObjBlendAdd : kObjBlendAlpha))
         : kObjBlend;
     if (d->bound_blend != want_blend) {
         cb_reserve(d, 2u);
@@ -886,6 +940,8 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     create_blend(kObjBlend, 0xFu << 27);
     create_blend(kObjBlendAlpha, 1u | (3u << 4) | (0x13u << 9) | (1u << 17) | (0x13u << 22) | (0xFu << 27));
     create_blend(kObjBlendAdd,   1u | (1u << 4) | (1u << 9)    | (1u << 17) | (1u << 22)    | (0xFu << 27));
+    // Multiplicative blend: SRC=PIPE_BLENDFACTOR_DST_COLOR(5), DST=PIPE_BLENDFACTOR_ZERO(0x11)
+    create_blend(kObjBlendMul,   1u | (5u << 4) | (0x11u << 9) | (1u << 17) | (0x11u << 22) | (0xFu << 27));
     cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjBlend, 1u));
     cb_push(d, kObjBlend);
     d->bound_blend = kObjBlend;
@@ -909,18 +965,20 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     cb_push(d, kObjRs);
     d->bound_rs = kObjRs;
 
-    // 6. DSA states: NoZ, Z+Write (LESS), Z+NoWrite (LESS).
-    auto create_dsa = [&](uint32_t handle, bool en, bool wr) {
+    // 6. DSA states: NoZ, Z+Write (LESS/LEQUAL), Z+NoWrite (LESS/LEQUAL).
+    auto create_dsa = [&](uint32_t handle, bool en, bool wr, uint32_t func) {
         cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjDsa, 5u));
         cb_push(d, handle);
-        cb_push(d, (en ? 1u : 0u) | (wr ? 2u : 0u) | (kPipeFuncLess << 2));
+        cb_push(d, (en ? 1u : 0u) | (wr ? 2u : 0u) | (func << 2));
         cb_push(d, 0u);
         cb_push(d, 0u);
         cb_push(d, 0u);
     };
-    create_dsa(kObjDsaNoZ,  false, false);
-    create_dsa(kObjDsaZW,   true,  true);
-    create_dsa(kObjDsaZNoW, true,  false);
+    create_dsa(kObjDsaNoZ,     false, false, kPipeFuncLess);
+    create_dsa(kObjDsaZW,      true,  true,  kPipeFuncLess);
+    create_dsa(kObjDsaZNoW,    true,  false, kPipeFuncLess);
+    create_dsa(kObjDsaZWLeq,   true,  true,  3u); // PIPE_FUNC_LEQUAL = 3
+    create_dsa(kObjDsaZNoWLeq, true,  false, 3u);
     emit_bind_dsa(d, kObjDsaNoZ);
 
     // 7. Vertex elements (3 x vec4 float: pos, color, uv).

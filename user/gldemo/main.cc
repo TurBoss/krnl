@@ -52,50 +52,22 @@ void build_checker_tex(uint32_t* dst, uint32_t w, uint32_t h) {
     }
 }
 
+void emit_mt_quad(float x0, float y0, float z0, float x1, float y1, float z1,
+                  float x2, float y2, float z2, float x3, float y3, float z3) {
+    glMultiTexCoord2f(GL_TEXTURE0, 0.0f, 0.0f); glMultiTexCoord2f(GL_TEXTURE1, 0.0f, 0.0f); glVertex3f(x0, y0, z0);
+    glMultiTexCoord2f(GL_TEXTURE0, 1.0f, 0.0f); glMultiTexCoord2f(GL_TEXTURE1, 1.0f, 0.0f); glVertex3f(x1, y1, z1);
+    glMultiTexCoord2f(GL_TEXTURE0, 1.0f, 1.0f); glMultiTexCoord2f(GL_TEXTURE1, 1.0f, 1.0f); glVertex3f(x2, y2, z2);
+    glMultiTexCoord2f(GL_TEXTURE0, 0.0f, 1.0f); glMultiTexCoord2f(GL_TEXTURE1, 0.0f, 1.0f); glVertex3f(x3, y3, z3);
+}
+
 void draw_textured_cube() {
     glBegin(GL_QUADS);
-    // Front (+Z)
-    glNormal3f(0.0f, 0.0f, 1.0f);
-    glColor3f(1.0f, 1.0f, 1.0f);
-    glTexCoord2f(0.0f, 0.0f); glVertex3f(-1.0f, -1.0f,  1.0f);
-    glTexCoord2f(1.0f, 0.0f); glVertex3f( 1.0f, -1.0f,  1.0f);
-    glTexCoord2f(1.0f, 1.0f); glVertex3f( 1.0f,  1.0f,  1.0f);
-    glTexCoord2f(0.0f, 1.0f); glVertex3f(-1.0f,  1.0f,  1.0f);
-    // Back (-Z)
-    glNormal3f(0.0f, 0.0f, -1.0f);
-    glColor3f(0.95f, 0.85f, 0.85f);
-    glTexCoord2f(0.0f, 0.0f); glVertex3f( 1.0f, -1.0f, -1.0f);
-    glTexCoord2f(1.0f, 0.0f); glVertex3f(-1.0f, -1.0f, -1.0f);
-    glTexCoord2f(1.0f, 1.0f); glVertex3f(-1.0f,  1.0f, -1.0f);
-    glTexCoord2f(0.0f, 1.0f); glVertex3f( 1.0f,  1.0f, -1.0f);
-    // Top (+Y)
-    glNormal3f(0.0f, 1.0f, 0.0f);
-    glColor3f(0.85f, 1.0f, 0.90f);
-    glTexCoord2f(0.0f, 0.0f); glVertex3f(-1.0f,  1.0f,  1.0f);
-    glTexCoord2f(1.0f, 0.0f); glVertex3f( 1.0f,  1.0f,  1.0f);
-    glTexCoord2f(1.0f, 1.0f); glVertex3f( 1.0f,  1.0f, -1.0f);
-    glTexCoord2f(0.0f, 1.0f); glVertex3f(-1.0f,  1.0f, -1.0f);
-    // Bottom (-Y)
-    glNormal3f(0.0f, -1.0f, 0.0f);
-    glColor3f(0.85f, 0.85f, 1.0f);
-    glTexCoord2f(0.0f, 0.0f); glVertex3f(-1.0f, -1.0f, -1.0f);
-    glTexCoord2f(1.0f, 0.0f); glVertex3f( 1.0f, -1.0f, -1.0f);
-    glTexCoord2f(1.0f, 1.0f); glVertex3f( 1.0f, -1.0f,  1.0f);
-    glTexCoord2f(0.0f, 1.0f); glVertex3f(-1.0f, -1.0f,  1.0f);
-    // Right (+X)
-    glNormal3f(1.0f, 0.0f, 0.0f);
-    glColor3f(1.0f, 0.95f, 0.80f);
-    glTexCoord2f(0.0f, 0.0f); glVertex3f( 1.0f, -1.0f,  1.0f);
-    glTexCoord2f(1.0f, 0.0f); glVertex3f( 1.0f, -1.0f, -1.0f);
-    glTexCoord2f(1.0f, 1.0f); glVertex3f( 1.0f,  1.0f, -1.0f);
-    glTexCoord2f(0.0f, 1.0f); glVertex3f( 1.0f,  1.0f,  1.0f);
-    // Left (-X)
-    glNormal3f(-1.0f, 0.0f, 0.0f);
-    glColor3f(0.80f, 0.95f, 1.0f);
-    glTexCoord2f(0.0f, 0.0f); glVertex3f(-1.0f, -1.0f, -1.0f);
-    glTexCoord2f(1.0f, 0.0f); glVertex3f(-1.0f, -1.0f,  1.0f);
-    glTexCoord2f(1.0f, 1.0f); glVertex3f(-1.0f,  1.0f,  1.0f);
-    glTexCoord2f(0.0f, 1.0f); glVertex3f(-1.0f,  1.0f, -1.0f);
+    glNormal3f(0.0f, 0.0f, 1.0f);  glColor3f(1.0f, 1.0f, 1.0f);   emit_mt_quad(-1,-1, 1,  1,-1, 1,  1, 1, 1, -1, 1, 1);
+    glNormal3f(0.0f, 0.0f, -1.0f); glColor3f(0.95f, 0.85f, 0.85f); emit_mt_quad( 1,-1,-1, -1,-1,-1, -1, 1,-1,  1, 1,-1);
+    glNormal3f(0.0f, 1.0f, 0.0f);  glColor3f(0.85f, 1.0f, 0.90f);  emit_mt_quad(-1, 1, 1,  1, 1, 1,  1, 1,-1, -1, 1,-1);
+    glNormal3f(0.0f, -1.0f, 0.0f); glColor3f(0.85f, 0.85f, 1.0f);  emit_mt_quad(-1,-1,-1,  1,-1,-1,  1,-1, 1, -1,-1, 1);
+    glNormal3f(1.0f, 0.0f, 0.0f);  glColor3f(1.0f, 0.95f, 0.80f);  emit_mt_quad( 1,-1, 1,  1,-1,-1,  1, 1,-1,  1, 1, 1);
+    glNormal3f(-1.0f, 0.0f, 0.0f); glColor3f(0.80f, 0.95f, 1.0f);  emit_mt_quad(-1,-1,-1, -1,-1, 1, -1, 1, 1, -1, 1,-1);
     glEnd();
 }
 
@@ -167,9 +139,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     glPerspective(55.0f, static_cast<GLfloat>(w) / static_cast<GLfloat>(h > 0u ? h : 1u), 0.1f, 100.0f);
 
     build_checker_tex(g_tex_pixels, 64u, 64u);
-    GLuint tex_id = 0u;
-    glGenTextures(1, &tex_id);
-    glBindTexture(GL_TEXTURE_2D, tex_id);
+    GLuint tex_ids[2] = {0u, 0u};
+    glGenTextures(2, tex_ids);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex_ids[0]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
@@ -180,6 +153,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uint32_t patch[16u * 16u];
     for (uint32_t i = 0u; i < 256u; ++i) patch[i] = 0xFFFFE040u;
     glTexSubImage2D(GL_TEXTURE_2D, 0, 24, 24, 16, 16, GL_BGRA, GL_UNSIGNED_BYTE, patch);
+
+    // GL 1.2 RGB565 radial lightmap texture on GL_TEXTURE1 (GL 1.3 multitexture + GL_COMBINE)
+    uint16_t lmap565[32u * 32u];
+    for (uint32_t y = 0u; y < 32u; ++y) {
+        for (uint32_t x = 0u; x < 32u; ++x) {
+            const int32_t dx = static_cast<int32_t>(x) - 16, dy = static_cast<int32_t>(y) - 16;
+            int32_t d2 = dx * dx + dy * dy;
+            int32_t lum = 255 - (d2 * 2) / 3;
+            if (lum < 96) lum = 96;
+            const uint16_t r5 = static_cast<uint16_t>((lum * 31) / 255);
+            const uint16_t g6 = static_cast<uint16_t>((lum * 63) / 255);
+            const uint16_t b5 = static_cast<uint16_t>((lum * 31) / 255);
+            lmap565[y * 32u + x] = static_cast<uint16_t>((r5 << 11) | (g6 << 5) | b5);
+        }
+    }
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex_ids[1]);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 32, 32, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, lmap565);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, static_cast<GLint>(GL_COMBINE));
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, static_cast<GLint>(GL_MODULATE));
+    glActiveTexture(GL_TEXTURE0);
 
     // Compile a GL 1.1 display list (flat-shaded star fan + wireframe line loop)
     GLuint star_list = glGenLists(1);
@@ -244,21 +240,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         glLoadIdentity();
         glTranslatef(0.0f, 0.0f, -5.2f);
 
-        // Textured lit spinning cube using GLSL shader + directional light + linear fog
+        // Textured lit spinning cube using GL 1.3 2-TMU multitexture (diffuse + RGB565 lightmap) + linear fog
         glPushMatrix();
         glTranslatef(-1.1f, 0.0f, 0.0f);
         glRotatef(angle, 0.0f, 1.0f, 0.0f);
         glRotatef(angle * 0.65f, 1.0f, 0.0f, 0.0f);
+        glActiveTexture(GL_TEXTURE0);
         glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, tex_ids[0]);
+        glActiveTexture(GL_TEXTURE1);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, tex_ids[1]);
+        glActiveTexture(GL_TEXTURE0);
         glEnable(GL_LIGHTING);
         glEnable(GL_LIGHT0);
         glEnable(GL_FOG);
-        glBindTexture(GL_TEXTURE_2D, tex_id);
         glUseProgram(prog);
         draw_textured_cube();
         glUseProgram(0u);
         glDisable(GL_FOG);
         glDisable(GL_LIGHTING);
+        glActiveTexture(GL_TEXTURE1);
+        glDisable(GL_TEXTURE_2D);
+        glActiveTexture(GL_TEXTURE0);
         glPopMatrix();
 
         // Display-list spinning flat-shaded star + wireframe border above center
@@ -283,7 +287,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         glEnableClientState(GL_COLOR_ARRAY);
         glVertexPointer(3, sizeof(GlPyrVert), reinterpret_cast<const void*>(0));
         glColorPointer(3, sizeof(GlPyrVert), reinterpret_cast<const void*>(12));
-        glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(0));
+        glDrawRangeElements(GL_TRIANGLES, 0u, 4u, 12, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(0));
         glDisableClientState(GL_VERTEX_ARRAY);
         glDisableClientState(GL_COLOR_ARRAY);
         glPopMatrix();
@@ -336,18 +340,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     glDeleteLists(star_list, 1);
     glDeleteBuffers(2, bufs);
-    glDeleteTextures(1, &tex_id);
+    glDeleteTextures(2, tex_ids);
+    GLint max_tmu = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_UNITS, &max_tmu);
     const char* gl_ver = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     const GLenum gl_err = glGetError();
 
     glDestroyContext();
 
     {
-        char done[128];
+        char done[160];
         size_t p = usr::append_str(done, 0u, "[gldemo] done rendered=");
         p = usr::append_uint(done, p, rendered);
         p = usr::append_str(done, p, " ver=");
         p = usr::append_str(done, p, gl_ver ? gl_ver : "?");
+        p = usr::append_str(done, p, " tmu=");
+        p = usr::append_uint(done, p, static_cast<uint32_t>(max_tmu));
         p = usr::append_str(done, p, " err=");
         p = usr::append_uint(done, p, gl_err);
         p = usr::append_str(done, p, "\n");

@@ -23,6 +23,7 @@ struct SwRasterState {
     uint32_t sx = 0u, sy = 0u, sw = 0u, sh = 0u;
     bool     depth_leq  = false;
     bool     alpha_test = false;
+    bool     blend_mul  = false;
 };
 
 // Fast 64-bit aligned color clear (from mesa-remeber swrast f02f120).
