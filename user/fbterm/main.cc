@@ -235,10 +235,85 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
     const int32_t mfd = usr::p9_open(ring, "/dev/mouse", abi::kOpenRead);
+    const int32_t pty_ctl = usr::p9_open(ring, "/dev/pts/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+    const int32_t pty_m   = usr::p9_open(ring, "/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite);
+    const int32_t pty_s   = usr::p9_open(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite);
+    if (pty_ctl >= 0) {
+        static constexpr char kRst[] = "reset";
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_ctl),
+                                           reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 19));
+    }
+
     int32_t mx = static_cast<int32_t>(width / 2);
     int32_t my = static_cast<int32_t>(height / 2);
+    bool cursor_drawn = false;
+    bool running = true;
 
-    auto poll_input_once = [&]() {
+    auto str_eq = [](const char* a, const char* b) -> bool {
+        while (*a && *b) { if (*a++ != *b++) return false; }
+        return *a == '\0' && *b == '\0';
+    };
+
+    auto run_pty_cmd = [&](const char* cmd) {
+        if (cmd[0] == '\0') {
+            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "$ ", kFg, kBg);
+            return;
+        }
+        if (str_eq(cmd, "exit") || str_eq(cmd, "quit")) {
+            running = false;
+            return;
+        }
+        if (str_eq(cmd, "clear")) {
+            static constexpr char kClr[] = "clear 101820";
+            for (size_t i = 0; i < sizeof(kClr) - 1; ++i) shm_buf[i] = kClr[i];
+            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kClr) - 1, 0, 24);
+            wr.flags = abi::kSqeFlagShm;
+            wr.aux[0] = static_cast<uint32_t>(shm_id);
+            usr::ring_call(ring, wr);
+            cx = 0; cy = 0;
+            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "$ ", kFg, kBg);
+            return;
+        }
+        if (str_eq(cmd, "help")) {
+            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy,
+                     "CMDS: HELP UNAME FREE LSPCI CAT CLEAR EXIT\n$ ", kFg, kBg);
+            return;
+        }
+        if (str_eq(cmd, "uname")) {
+            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy,
+                     "KRNL PLANB\n$ ", kFg, kBg);
+            return;
+        }
+        const char* read_path = nullptr;
+        if (str_eq(cmd, "free")) read_path = "/proc/meminfo";
+        else if (str_eq(cmd, "lspci")) read_path = "/dev/pci";
+        else if (cmd[0] == 'c' && cmd[1] == 'a' && cmd[2] == 't' && cmd[3] == ' ' && cmd[4] != '\0') {
+            read_path = cmd + 4;
+        }
+        if (read_path) {
+            const int32_t rfd = usr::p9_open(ring, read_path, abi::kOpenRead);
+            if (rfd >= 0) {
+                char fbuf[192]{};
+                const int32_t fn = usr::p9_read(ring, rfd, fbuf, sizeof(fbuf) - 1);
+                close_fd(ring, rfd);
+                if (fn > 0) {
+                    fbuf[fn] = '\0';
+                    draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, fbuf, kFg, kBg);
+                    if (fbuf[fn - 1] != '\n') {
+                        draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "\n", kFg, kBg);
+                    }
+                }
+            } else {
+                draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "ENOENT\n", kFg, kBg);
+            }
+            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "$ ", kFg, kBg);
+            return;
+        }
+        draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "UNKNOWN\n$ ", kFg, kBg);
+    };
+
+    auto poll_input_once = [&]() -> bool {
+        bool pty_handled = false;
         if (kfd >= 0) {
             abi::Sqe krd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, 120, 0, 20);
             krd.flags = abi::kSqeFlagShm;
@@ -251,11 +326,44 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 for (size_t i = 0; i < n; ++i) {
                     if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kKey) &&
                         evs[i].value == 1 && evs[i].ascii != 0) {
-                        char ch_s[2] = {static_cast<char>(evs[i].ascii), '\0'};
-                        draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf,
-                                 width, pitch, &cx, &cy, ch_s, kFg, kBg);
+                        const char ch = static_cast<char>(evs[i].ascii);
+                        if (ch == '\b' || ch == 127) {
+                            if (cx >= 8) {
+                                cx -= 8;
+                                draw_char(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, pitch, cx, cy, ' ', kFg, kBg);
+                            }
+                        } else {
+                            char ch_s[2] = {ch, '\0'};
+                            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf,
+                                     width, pitch, &cx, &cy, ch_s, kFg, kBg);
+                        }
+                        if (pty_m >= 0) {
+                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_m),
+                                                               reinterpret_cast<uintptr_t>(&ch), 1, 0, 25));
+                        }
                     }
                 }
+            }
+        }
+        if (pty_s >= 0) {
+            shm_buf[512] = '\0';
+            abi::Sqe prd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_s), 0, 120, 0, 26);
+            prd.flags = abi::kSqeFlagShm;
+            prd.aux[0] = static_cast<uint32_t>(shm_id);
+            prd.offset = 512;
+            int32_t pn = abi::kErrAgain;
+            while (pn == abi::kErrAgain) pn = usr::ring_call(ring, prd);
+            if (pn > 0 && shm_buf[512] != '\0') {
+                char cmd[120]{};
+                size_t cl = 0;
+                while (cl + 1 < sizeof(cmd) && cl < static_cast<size_t>(pn) &&
+                       shm_buf[512 + cl] != '\0' && shm_buf[512 + cl] != '\n' && shm_buf[512 + cl] != '\r') {
+                    cmd[cl] = shm_buf[512 + cl];
+                    ++cl;
+                }
+                cmd[cl] = '\0';
+                run_pty_cmd(cmd);
+                pty_handled = true;
             }
         }
         if (mfd >= 0) {
@@ -265,6 +373,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             int32_t mn = abi::kErrAgain;
             while (mn == abi::kErrAgain) mn = usr::ring_call(ring, mrd);
             if (mn > 0) {
+                if (cursor_drawn) {
+                    uint32_t bg4[4] = {kBg, kBg, kBg, kBg};
+                    for (uint32_t r = 0; r < 4; ++r) {
+                        fb_write_span(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf,
+                                      (static_cast<uint32_t>(my) + r) * pitch + static_cast<uint32_t>(mx) * 4u,
+                                      bg4, 4);
+                    }
+                }
                 const size_t n = static_cast<size_t>(mn) / sizeof(abi::InputEvent);
                 const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
                 for (size_t i = 0; i < n; ++i) {
@@ -277,19 +393,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (my < 0) my = 0;
                 if (mx + 4 >= static_cast<int32_t>(width)) mx = static_cast<int32_t>(width) - 5;
                 if (my + 4 >= static_cast<int32_t>(height)) my = static_cast<int32_t>(height) - 5;
-                // Draw 4x4 white mouse pointer dot.
                 uint32_t cur[4] = {0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu};
                 for (uint32_t r = 0; r < 4; ++r) {
                     fb_write_span(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf,
                                   (static_cast<uint32_t>(my) + r) * pitch + static_cast<uint32_t>(mx) * 4u,
                                   cur, 4);
                 }
+                cursor_drawn = true;
             }
         }
+        return pty_handled;
     };
 
     if (once_mode) {
-        poll_input_once();
+        // Self-test: feed "uname\n" through /dev/pts/0/master -> slave -> framebuffer render.
+        bool pty_ok = true;
+        if (pty_m >= 0 && pty_s >= 0) {
+            static constexpr char kTestCmd[] = "uname\n";
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_m),
+                                               reinterpret_cast<uintptr_t>(kTestCmd), sizeof(kTestCmd) - 1, 0, 27));
+            pty_ok = poll_input_once();
+        } else {
+            poll_input_once();
+        }
         // Verify rendered 'K' glyph at (0,0) has foreground pixels in /dev/fb0/data.
         abi::Sqe vrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 32, 0, 22);
         vrd.flags = abi::kSqeFlagShm;
@@ -305,20 +431,33 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         }
+        close_fd(ring, pty_s);
+        close_fd(ring, pty_m);
+        close_fd(ring, pty_ctl);
         close_fd(ring, kfd);
         close_fd(ring, mfd);
         close_fd(ring, dfd);
         close_fd(ring, cfd);
-        usr::queue_exit(ring, fg_found ? 0 : 3);
+        usr::queue_exit(ring, (fg_found && pty_ok) ? 0 : 3);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
 
-    for (;;) {
+    while (running) {
         poll_input_once();
         int32_t sr = abi::kErrAgain;
         while (sr == abi::kErrAgain) {
-            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 23));
+            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 15, 23));
         }
     }
+    close_fd(ring, pty_s);
+    close_fd(ring, pty_m);
+    close_fd(ring, pty_ctl);
+    close_fd(ring, kfd);
+    close_fd(ring, mfd);
+    close_fd(ring, dfd);
+    close_fd(ring, cfd);
+    usr::queue_exit(ring, 0);
+    abi::sys_ring_enter(&ring, 0);
+    for (;;) {}
 }
