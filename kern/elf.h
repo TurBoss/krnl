@@ -5,15 +5,17 @@
 
 namespace kern {
 
+constexpr size_t kMaxElfPages = 112;
+
 struct ElfLoadResult {
     bool ok;
     bool is_pie;
     hal::VirtAddr load_bias;
     hal::VirtAddr entry;
     hal::VirtAddr max_vaddr;
-    hal::PhysAddr pages[16];
-    hal::VirtAddr vas[16];
-    uint8_t flags[16];
+    hal::PhysAddr pages[kMaxElfPages];
+    hal::VirtAddr vas[kMaxElfPages];
+    uint8_t flags[kMaxElfPages];
     size_t page_count;
 };
 

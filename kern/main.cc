@@ -418,7 +418,7 @@ enum class TaskState : uint8_t {
 
 constexpr size_t kMaxFds = 16;
 constexpr size_t kMaxTasks = 32;
-constexpr size_t kMaxTaskPages = 128;
+constexpr size_t kMaxTaskPages = 256;
 constexpr uint8_t kPageFlagLazy   = 1u << 5;
 constexpr uint8_t kPageFlagShared = 1u << 6;
 constexpr uint8_t kPageFlagCow    = 1u << 7;
@@ -1653,6 +1653,17 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
         for (size_t i = 0; i < g_pci_dev_count; ++i) {
             PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
+                const bool dev_allowed =
+                    ((t->caps & abi::kCapSuper) != 0) ||
+                    ((t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn)) ||
+                    (d.owner_pid != 0 && d.owner_pid == t->id) ||
+                    (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
+                    (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
+                    (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
+                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
+                    (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
+                     (t->caps & kCapConsole) != 0);
+                if (!dev_allowed) return abi::kErrPerm;
                 if (is_unbind) {
                     d.driver[0] = '\0';
                     d.owner_pid = 0;
@@ -3029,8 +3040,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 for (int lim = 0; cap >= 0x40 && lim < 32; ++lim) {
                     const uint32_t hdr = g_hal->pci_read32(bus, slot, func, cap);
                     if ((hdr & 0xFFu) == 0x05u) { // MSI Capability
+#if defined(__i386__) || defined(__x86_64__)
                         const bool is64 = ((hdr >> 16) & (1u << 7)) != 0;
                         const uint32_t vec = static_cast<uint32_t>(sqe.aux[1]) & 0xFFu;
+                        if (vec < 0x30u || vec > 0xEFu || vec == 0x80u) return abi::kErrInval;
                         g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 4), 0xFEE00000u);
                         if (is64) {
                             g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 8), 0u);
@@ -3038,6 +3051,9 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         } else {
                             g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 8), vec);
                         }
+#else
+                        return abi::kErrNotImpl;
+#endif
                         g_hal->pci_write32(bus, slot, func, cap, hdr | (1u << 16)); // MSI Enable
                         return abi::kErrOk;
                     }
@@ -3396,10 +3412,37 @@ void close_task_fds(Task& t) {
     }
 }
 
+void kill_aspace_threads(hal::AspaceId aspace, const Task* exclude) {
+    if (aspace == hal::kInvalidAspace) return;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        Task& th = g_tasks[i];
+        if (&th != exclude && th.state != TaskState::kUnused && th.is_thread && th.aspace == aspace) {
+            close_task_fds(th);
+            th.aspace = hal::kInvalidAspace;
+            th.is_thread = false;
+            th.owned_page_count = 0;
+            th.blocked_futex_va = 0;
+            th.state = TaskState::kUnused;
+        }
+    }
+}
+
 void reap_task(Task& child) {
+    const uint32_t slot = static_cast<uint32_t>(&child - g_tasks);
+    if (slot < 32) {
+        const uint32_t bit = 1u << slot;
+        for (size_t q = 0; q < kMaxDelegatedIrqs; ++q) {
+            g_irq_owner[q] &= ~bit;
+            g_irq_pending_mask[q] &= ~bit;
+        }
+    }
+    for (size_t i = 0; i < g_pci_dev_count; ++i) {
+        if (g_pci_devs[i].owner_pid == child.id) g_pci_devs[i].owner_pid = 0;
+    }
     close_task_fds(child);
     if (!child.is_thread) {
         if (child.aspace != hal::kInvalidAspace) {
+            kill_aspace_threads(child.aspace, &child);
             g_hal->aspace_destroy(child.aspace);
             child.aspace = hal::kInvalidAspace;
         }
@@ -3622,6 +3665,8 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     // Dynamic multi-kernel spawn onto Core 1 when kSpawnCore1 is set or caller is pinned to Core 1.
     if (!from_elf_buf && ((sqe.op_flags & abi::kSpawnCore1) != 0 || caller->cpu_affinity == 0x2u) &&
         abi::atomic_load_acq(&g_core1_online) != 0) {
+        c0_drain_ic_ring();
+        if (g_c1_remote_rec.tid != 0) return abi::kErrAgain;
         const hal::BootModule* mod = find_module(*g_boot, name);
         if (!mod) return abi::kErrNoEnt;
         const hal::AspaceId aspace = g_hal->aspace_create();
@@ -4604,6 +4649,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
 
     // Tear down the old address space while preserving PID, FDs, CWD, env, binds, and credentials!
     const hal::AspaceId old_aspace = t->aspace;
+    kill_aspace_threads(old_aspace, t);
     g_hal->aspace_switch(new_aspace);
     if (old_aspace != hal::kInvalidAspace) g_hal->aspace_destroy(old_aspace);
     for (size_t i = 0; i < t->owned_page_count; ++i) {
@@ -4645,7 +4691,33 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
 
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
     const hal::IrqId irq = sqe.handle;
-    if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->id, irq)) {
+    bool irq_allowed = ((t->caps & abi::kCapSuper) != 0) || task_owns_pci_dev(t->id, irq);
+    if (!irq_allowed && (t->caps & kCapConsole) != 0 &&
+        (irq == g_boot->console_irq || irq == 1u || irq == 12u)) {
+        irq_allowed = true;
+    }
+    if (!irq_allowed && (t->caps & kCapBlk) != 0 && irq == g_boot->blk_irq) {
+        irq_allowed = true;
+    }
+    if (!irq_allowed && (t->caps & kCapNet) != 0 && irq == g_boot->net_irq) {
+        irq_allowed = true;
+    }
+    if (!irq_allowed) {
+        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+            const PciDevice& d = g_pci_devs[i];
+            if (d.irq != irq) continue;
+            if ((d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
+                (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
+                (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
+                (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
+                (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
+                 (t->caps & kCapConsole) != 0)) {
+                irq_allowed = true;
+                break;
+            }
+        }
+    }
+    if (!irq_allowed) {
         return abi::kErrPerm;
     }
     const uint32_t slot = static_cast<uint32_t>(t - g_tasks);
@@ -5274,33 +5346,39 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
                 should_resched = true;
             }
         } else if (op == abi::OpCode::kServe) {
-            char path[32];
-            const size_t n = (sqe.len < sizeof(path) - 1) ? sqe.len : sizeof(path) - 1;
-            if (!g_hal->copy_from_user(path, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+            if ((t->caps & kCapServer) == 0) {
+                res = abi::kErrPerm;
+            } else if (g_c1.services[0].active && g_c1.services[0].owner_task_idx != g_c1.current_idx) {
                 res = abi::kErrPerm;
             } else {
-                path[n] = '\0';
-                ServiceEndpoint& svc = g_c1.services[0];
-                svc.active = true;
-                svc.is_prefix = false;
-                svc.remote_cpu = 0;
-                svc.owner_task_idx = static_cast<uint32_t>(g_c1.current_idx);
-                svc.head = 0;
-                svc.tail = 0;
-                for (size_t i = 0; i <= n; ++i) {
-                    svc.path[i] = path[i];
-                    g_xcore_mount_path[i] = path[i];
+                char path[32];
+                const size_t n = (sqe.len < sizeof(path) - 1) ? sqe.len : sizeof(path) - 1;
+                if (!g_hal->copy_from_user(path, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+                    res = abi::kErrPerm;
+                } else {
+                    path[n] = '\0';
+                    ServiceEndpoint& svc = g_c1.services[0];
+                    svc.active = true;
+                    svc.is_prefix = false;
+                    svc.remote_cpu = 0;
+                    svc.owner_task_idx = static_cast<uint32_t>(g_c1.current_idx);
+                    svc.head = 0;
+                    svc.tail = 0;
+                    for (size_t i = 0; i <= n; ++i) {
+                        svc.path[i] = path[i];
+                        g_xcore_mount_path[i] = path[i];
+                    }
+                    svc.path_len = n;
+                    g_xcore_mount_len = static_cast<uint32_t>(n);
+                    g_ic_to_core0.push(InterCoreMsg{
+                        .kind = 4, // kRegisterMount
+                        .from_cpu = 1,
+                        .payload = 0,
+                        .reserved = 0,
+                    });
+                    g_hal->ipi_send(g_boot->boot_cpu_id);
+                    res = 0;
                 }
-                svc.path_len = n;
-                g_xcore_mount_len = static_cast<uint32_t>(n);
-                g_ic_to_core0.push(InterCoreMsg{
-                    .kind = 4, // kRegisterMount
-                    .from_cpu = 1,
-                    .payload = 0,
-                    .reserved = 0,
-                });
-                g_hal->ipi_send(g_boot->boot_cpu_id);
-                res = 0;
             }
         } else if (op == abi::OpCode::kIpcRecv) {
             c1_drain_ic_ring();
@@ -5470,6 +5548,24 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 }
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
+    if (g_hal->cpu_id && g_hal->cpu_id() != g_boot->boot_cpu_id) {
+        // H6: isolate Core 1 user faults without touching Core 0 scheduler state.
+        if (g_c1.current_idx < g_c1.task_count) {
+            Task* ct = &g_c1.tasks[g_c1.current_idx];
+            ct->state = TaskState::kExited;
+            ct->exit_code = 128u + static_cast<uint32_t>(cause & 0x7Fu);
+            const bool notify = (!ct->is_server && ct->id != 100);
+            const uint32_t tid = ct->id;
+            const uint32_t code = ct->exit_code;
+            g_hal->aspace_switch(0);
+            if (notify) {
+                g_ic_to_core0.push(InterCoreMsg{7, 1, tid, code});
+                g_hal->ipi_send(g_boot->boot_cpu_id);
+            }
+        }
+        c1_schedule_next();
+        return;
+    }
     Task* t = current_task();
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
