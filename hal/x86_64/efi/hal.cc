@@ -28,6 +28,7 @@ void hal_spurious_entry();
 void hal_syscall_entry();
 void hal_exc_gp_entry();
 void hal_exc_pf_entry();
+void hal_exc_err_entry();
 void hal_exc_default_entry();
 extern uint8_t hal_ap_trampoline_start[];
 extern uint8_t hal_ap_trampoline_end[];
@@ -448,6 +449,10 @@ void init_paging() {
         }
     }
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
+    uint64_t cr0 = 0;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= (1ULL << 16); // CR0.WP: enforce read-only/CoW page protection in Ring 0
+    asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
     uint64_t cr4 = 0;
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
     cr4 |= (1ULL << 7); // CR4.PGE (preserve kernel global TLB entries across CR3 switches)
@@ -599,8 +604,14 @@ void set_idt_gate(uint8_t vec, void (*handler)(), uint8_t type_attr) {
 
 void init_idt_and_pic() {
     for (uint16_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(i), hal_exc_default_entry, 0x8E);
+    set_idt_gate(8,  hal_exc_err_entry, 0x8E);
+    set_idt_gate(10, hal_exc_err_entry, 0x8E);
+    set_idt_gate(11, hal_exc_err_entry, 0x8E);
+    set_idt_gate(12, hal_exc_err_entry, 0x8E);
     set_idt_gate(13, hal_exc_gp_entry, 0x8E);
     set_idt_gate(14, hal_exc_pf_entry, 0x8E);
+    set_idt_gate(17, hal_exc_err_entry, 0x8E);
+    set_idt_gate(21, hal_exc_err_entry, 0x8E);
     void (*const irq_entries[16])() = {
         hal_irq0_entry, hal_irq1_entry, hal_irq2_entry, hal_irq3_entry,
         hal_irq4_entry, hal_irq5_entry, hal_irq6_entry, hal_irq7_entry,
@@ -804,19 +815,49 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
     return addr >= kUserVirtBase && addr <= end && len <= end - addr;
 }
 
+bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
+    const uint32_t cpu = current_cpu_id();
+    const hal::AspaceId aspace = g_loaded_aspace[cpu];
+    if (aspace == 0 || aspace > kMaxAspaces) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t pte = g_aspace_pt[aspace - 1][(va - kUserVirtBase) >> 12];
+    if ((pte & ((1ULL << 0) | (1ULL << 2))) != ((1ULL << 0) | (1ULL << 2))) return false;
+    if (write && (pte & (1ULL << 1)) == 0) return false;
+    *out_pa = (pte & 0x000FFFFFFFFFF000ULL) | (va & 0xFFFULL);
+    return true;
+}
+
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
     if (!user_range_valid(src_user, len)) return false;
     auto* d = static_cast<uint8_t*>(dst);
-    const auto* s = reinterpret_cast<const uint8_t*>(src_user);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    size_t done = 0;
+    while (done < len) {
+        const hal::VirtAddr va = src_user + done;
+        hal::PhysAddr pa = 0;
+        if (!translate_user_page(va, false, &pa)) return false;
+        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
+        if (chunk > len - done) chunk = len - done;
+        const auto* s = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
+        for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
+        done += chunk;
+    }
     return true;
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     if (!user_range_valid(dst_user, len)) return false;
-    auto* d = reinterpret_cast<uint8_t*>(dst_user);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    size_t done = 0;
+    while (done < len) {
+        const hal::VirtAddr va = dst_user + done;
+        hal::PhysAddr pa = 0;
+        if (!translate_user_page(va, true, &pa)) return false;
+        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
+        if (chunk > len - done) chunk = len - done;
+        auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+        for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
+        done += chunk;
+    }
     return true;
 }
 
@@ -1208,11 +1249,13 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         return;
     }
 
+    if (!from_user) halt();
+
     uint64_t cr2 = 0;
     asm volatile("mov %%cr2, %0" : "=r"(cr2));
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->vector, frame->rip, cr2);
-        if (from_user && g_current_task[cpu]) {
+        if (g_current_task[cpu]) {
             *frame = *g_current_task[cpu];
             return;
         }

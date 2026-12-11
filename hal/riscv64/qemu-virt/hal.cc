@@ -34,7 +34,6 @@ constexpr uint64_t kPteD = 1ULL << 7;
 
 constexpr uint64_t kSatpModeSv39 = 8ULL << 60;
 constexpr uint64_t kSstatusSie = 1ULL << 1;
-constexpr uint64_t kSstatusSum = 1ULL << 18;
 constexpr uint64_t kSieSsie = 1ULL << 1;
 constexpr uint64_t kSieStie = 1ULL << 5;
 constexpr uint64_t kSieSeie = 1ULL << 9;
@@ -346,23 +345,50 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
     return addr >= kUserVirtBase && addr <= end && len <= end - addr;
 }
 
+bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
+    const hal::AspaceId aspace = g_loaded_aspace[cpu];
+    if (aspace == 0 || aspace > kMaxAspaces) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t pte = g_aspace_l0[aspace - 1][(va - kUserVirtBase) >> 12];
+    constexpr uint64_t kReq = (1ULL << 0) | (1ULL << 4); // V | U
+    if ((pte & kReq) != kReq) return false;
+    if (write && (pte & (1ULL << 2)) == 0) return false; // W
+    *out_pa = ((pte >> 10) << 12) | (va & 0xFFFULL);
+    return true;
+}
+
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
     if (!user_range_valid(src_user, len)) return false;
-    asm volatile("csrs sstatus, %0" : : "r"(kSstatusSum) : "memory");
     auto* d = static_cast<uint8_t*>(dst);
-    const auto* s = reinterpret_cast<const uint8_t*>(src_user);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
-    asm volatile("csrc sstatus, %0" : : "r"(kSstatusSum) : "memory");
+    size_t done = 0;
+    while (done < len) {
+        const hal::VirtAddr va = src_user + done;
+        hal::PhysAddr pa = 0;
+        if (!translate_user_page(va, false, &pa)) return false;
+        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
+        if (chunk > len - done) chunk = len - done;
+        const auto* s = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
+        for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
+        done += chunk;
+    }
     return true;
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     if (!user_range_valid(dst_user, len)) return false;
-    asm volatile("csrs sstatus, %0" : : "r"(kSstatusSum) : "memory");
-    auto* d = reinterpret_cast<uint8_t*>(dst_user);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
-    asm volatile("csrc sstatus, %0" : : "r"(kSstatusSum) : "memory");
+    size_t done = 0;
+    while (done < len) {
+        const hal::VirtAddr va = dst_user + done;
+        hal::PhysAddr pa = 0;
+        if (!translate_user_page(va, true, &pa)) return false;
+        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
+        if (chunk > len - done) chunk = len - done;
+        auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+        for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
+        done += chunk;
+    }
     return true;
 }
 
@@ -522,12 +548,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
-    if (g_current_task[cpu]) *g_current_task[cpu] = *frame;
-    TrapFrame* caller = g_current_task[cpu];
+    const bool from_user = (frame->sstatus & (1ULL << 8)) == 0;
+    if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
+    TrapFrame* caller = from_user ? g_current_task[cpu] : nullptr;
 
     if (frame->scause == kScauseSTimer) {
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
-        if (g_current_task[cpu]) *frame = *g_current_task[cpu];
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -541,9 +568,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         } else if (caller) {
             caller->a0 = static_cast<uintptr_t>(-1);
         }
-        if (g_current_task[cpu]) *frame = *g_current_task[cpu];
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
+
+    if (!from_user) halt();
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->scause, frame->sepc, frame->stval);

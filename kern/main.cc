@@ -1499,6 +1499,56 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return abi::kErrAgain;
 }
 
+bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap = nullptr) {
+    if (shm_id == 0 || shm_id > g_shm_count) return false;
+    const uint32_t idx = shm_id - 1u;
+    if (g_shm_pages[idx] == 0) return false;
+    const uint64_t pages = (g_shm_page_counts[idx] > 0) ? g_shm_page_counts[idx] : 1u;
+    const uint64_t cap = pages * g_boot->page_size;
+    if (offset > cap || static_cast<uint64_t>(len) > cap - offset) return false;
+    if (out_cap) *out_cap = cap;
+    return true;
+}
+
+void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len) {
+    const uint32_t idx = shm_id - 1u;
+    const size_t psz = g_boot->page_size;
+    const auto* bytes = static_cast<const uint8_t*>(src);
+    size_t done = 0;
+    while (done < len) {
+        const size_t cur = static_cast<size_t>(offset) + done;
+        const size_t pg = cur / psz;
+        const size_t pg_off = cur % psz;
+        size_t chunk = psz - pg_off;
+        if (chunk > len - done) chunk = len - done;
+        const hal::PhysAddr pa = (pg == 0) ? g_shm_pages[idx] : g_shm_extra_pages[idx][pg];
+        g_hal->phys_write(pa + pg_off, bytes + done, chunk);
+        done += chunk;
+    }
+}
+
+int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len, bool nul_terminate_shm = true) {
+    const size_t copy_len = (data_len < sqe.len) ? data_len : sqe.len;
+    if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+        const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+        if (!validate_shm_range(shm_id, sqe.offset, sqe.len)) {
+            return abi::kErrInval;
+        }
+        if (copy_len > 0) {
+            shm_write_bytes(shm_id, sqe.offset, data, copy_len);
+        }
+        if (nul_terminate_shm && copy_len < sqe.len) {
+            const char nul = '\0';
+            shm_write_bytes(shm_id, sqe.offset + copy_len, &nul, 1);
+        }
+        return static_cast<int32_t>(copy_len);
+    }
+    if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), data, copy_len)) {
+        return abi::kErrPerm;
+    }
+    return static_cast<int32_t>(copy_len);
+}
+
 int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
@@ -1642,10 +1692,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
 
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-        const uint64_t shm_cap = (shm_id > 0 && shm_id <= g_shm_count)
-            ? static_cast<uint64_t>(g_shm_page_counts[shm_id - 1] > 0 ? g_shm_page_counts[shm_id - 1] : 1u) * g_boot->page_size
-            : 0u;
-        if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > shm_cap) {
+        if (!validate_shm_range(shm_id, sqe.offset, sqe.len)) {
             return abi::kErrInval;
         }
         msg.len = sqe.len;
@@ -1766,21 +1813,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             else { puts("vfs"); }
         }
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcTop) {
         char buf[512];
@@ -1817,21 +1850,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             putc(')');
         }
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcMeminfo) {
         char buf[160];
@@ -1866,84 +1885,23 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" demand="); putu(g_demand_faults);
         puts(" stack="); putu(g_stack_grows);
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcCwd) {
-        const size_t copy_len = (t->cwd_len < sqe.len) ? t->cwd_len : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, t->cwd, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), t->cwd, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, t->cwd, t->cwd_len);
     }
     if (fd.kind == FdKind::kProcArgs) {
-        const size_t copy_len = (t->args_len < sqe.len) ? t->args_len : sqe.len;
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), t->args, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, t->args, t->args_len, false);
     }
     if (fd.kind == FdKind::kProcEnv) {
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const size_t copy_len = (t->env_len < sqe.len) ? t->env_len : sqe.len;
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, t->env, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        const size_t copy_len = (t->env_len < sqe.len) ? t->env_len : sqe.len;
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), t->env, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, t->env, t->env_len);
     }
     if (fd.kind == FdKind::kBootElf) {
         if (fd.server_fid >= g_boot->module_count) return abi::kErrNoEnt;
         const hal::BootModule* mod = &g_boot->modules[fd.server_fid];
         const size_t off = static_cast<size_t>(sqe.aux[1]);
         if (off >= mod->size) return 0;
-        size_t n = mod->size - off;
-        if (n > sqe.len) n = sqe.len;
-        if (sqe.flags & abi::kSqeFlagShm) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + n > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            g_hal->phys_write(pa, mod->data + off, n);
-            return static_cast<int32_t>(n);
-        }
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), mod->data + off, n)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(n);
+        return emit_read_result(sqe, mod->data + off, mod->size - off, false);
     }
     if (fd.kind == FdKind::kDevBus) {
         char buf[320];
@@ -2020,24 +1978,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         }
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) {
-                const char nul = '\0';
-                g_hal->phys_write(pa + copy_len, &nul, 1);
-            }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kDevKlog) {
         const size_t off = static_cast<size_t>(sqe.aux[1]);
@@ -2048,27 +1989,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         for (size_t i = 0; i < copy_len; ++i) {
             tmp[i] = g_klog[(g_klog_head + off + i) % kKlogCap];
         }
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, tmp, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), tmp, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, tmp, copy_len);
     }
     if (fd.kind == FdKind::kDevNull) {
         if ((sqe.flags & abi::kSqeFlagShm) != 0 && sqe.len > 0) {
             const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id > 0 && shm_id <= g_shm_count && sqe.offset < g_boot->page_size) {
+            if (validate_shm_range(shm_id, sqe.offset, 1u)) {
                 const char nul = '\0';
-                g_hal->phys_write(g_shm_pages[shm_id - 1] + sqe.offset, &nul, 1);
+                shm_write_bytes(shm_id, sqe.offset, &nul, 1);
             }
         }
         return 0;
@@ -2078,11 +2006,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         size_t rem = (sqe.len > g_boot->page_size) ? g_boot->page_size : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
             const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + rem > g_boot->page_size) return abi::kErrInval;
+            if (!validate_shm_range(shm_id, sqe.offset, static_cast<uint32_t>(rem))) return abi::kErrInval;
             size_t done = 0;
             while (done < rem) {
                 const size_t c = (rem - done > sizeof(kZeros)) ? sizeof(kZeros) : (rem - done);
-                g_hal->phys_write(g_shm_pages[shm_id - 1] + sqe.offset + done, kZeros, c);
+                shm_write_bytes(shm_id, sqe.offset + done, kZeros, c);
                 done += c;
             }
             return static_cast<int32_t>(rem);
@@ -2113,17 +2041,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" ticks="); putu(g_timer_ticks);
         putc('\n');
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) return abi::kErrInval;
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) return abi::kErrPerm;
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcCpuinfo) {
         char buf[160];
@@ -2143,17 +2061,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" acpi="); putc((g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? '1' : '0');
         putc('\n');
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) return abi::kErrInval;
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) return abi::kErrPerm;
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kDevAcpi) {
         char buf[192];
@@ -2187,19 +2095,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             puts("acpi=none cpus="); putu(g_boot->cpu_count); putc('\n');
         }
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) return abi::kErrInval;
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kDevPci) {
         static char buf[4096];
@@ -2239,21 +2135,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         }
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kDevUrandom) {
         static uint64_t s[4] = {0, 0, 0, 0};
@@ -2289,18 +2171,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 rbuf[i] = static_cast<uint8_t>((w >> (b * 8)) & 0xFFu);
             }
         }
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + n > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            g_hal->phys_write(g_shm_pages[shm_id - 1] + sqe.offset, rbuf, n);
-            return static_cast<int32_t>(n);
-        }
-        if (n > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), rbuf, n)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(n);
+        return emit_read_result(sqe, rbuf, n, false);
     }
     if (fd.kind == FdKind::kDevRtc) {
         const uint64_t epoch = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL;
@@ -2343,17 +2214,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         putu(year); putc('-'); put2(month); putc('-'); put2(day); putc(' ');
         put2(hour); putc(':'); put2(min); putc(':'); put2(sec); puts(" UTC");
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) return abi::kErrInval;
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) return abi::kErrPerm;
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kDevTime) {
         char buf[96];
@@ -2382,21 +2243,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" us=");
         putu(us);
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcStatus) {
         Task* target = find_task_by_id(fd.server_fid);
@@ -2445,21 +2292,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         puts(" aff="); putx(target->cpu_affinity);
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kVfsDir) {
         char buf[256];
@@ -2532,21 +2365,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         }
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcMounts) {
         char buf[384];
@@ -2568,24 +2387,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (pos > 0) putc(' ');
         puts("/dev/ticks /dev/time /dev/bus /proc/ps /proc/mounts");
         buf[pos] = '\0';
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) {
-                return abi::kErrInval;
-            }
-            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
-            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
-            if (copy_len < sqe.len) {
-                const char nul = '\0';
-                g_hal->phys_write(pa + copy_len, &nul, 1);
-            }
-            return static_cast<int32_t>(copy_len);
-        }
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcPs) {
         char buf[384];
@@ -2649,10 +2451,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-        const uint64_t shm_cap = (shm_id > 0 && shm_id <= g_shm_count)
-            ? static_cast<uint64_t>(g_shm_page_counts[shm_id - 1] > 0 ? g_shm_page_counts[shm_id - 1] : 1u) * g_boot->page_size
-            : 0u;
-        if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > shm_cap) {
+        if (!validate_shm_range(shm_id, sqe.offset, sqe.len)) {
             return abi::kErrInval;
         }
         abi::IpcMsg msg{};
@@ -4248,8 +4047,12 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
     if (map_flags == 0) {
         return abi::kErrInval;
     }
+    const size_t aligned_len = (static_cast<size_t>(sqe.len) + page_sz - 1u) & ~(static_cast<size_t>(page_sz) - 1u);
     const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(sqe.addr);
-    const hal::VirtAddr end_va = start_va + ((sqe.len + page_sz - 1) & ~(static_cast<size_t>(page_sz) - 1));
+    if (aligned_len == 0 || start_va + aligned_len < start_va) {
+        return abi::kErrInval;
+    }
+    const hal::VirtAddr end_va = start_va + aligned_len;
     if (t->pinned_ring_ptr != nullptr &&
         t->pinned_ring_va + sizeof(abi::IoRing) > start_va && t->pinned_ring_va < end_va) {
         t->pinned_ring_ptr = nullptr;
@@ -4258,10 +4061,18 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
     size_t updated = 0;
     for (size_t i = 0; i < t->owned_page_count; ++i) {
         if (t->owned_pages[i] != 0 && t->owned_vas[i] >= start_va && t->owned_vas[i] < end_va) {
-            if (!g_hal->aspace_map_page(t->aspace, t->owned_vas[i], t->owned_pages[i], map_flags)) {
+            const uint8_t cur_flags = t->owned_flags[i];
+            const bool is_shared = (cur_flags & kPageFlagShared) != 0;
+            const bool is_cow = !is_shared && (((cur_flags & kPageFlagCow) != 0) ||
+                                               (g_pmm.ref_count(t->owned_pages[i]) > 1));
+            const uint32_t hw_flags = is_cow ? (map_flags & ~hal::kMapWrite) : map_flags;
+            if (!g_hal->aspace_map_page(t->aspace, t->owned_vas[i], t->owned_pages[i], hw_flags)) {
                 return abi::kErrInval;
             }
-            t->owned_flags[i] = static_cast<uint8_t>(map_flags);
+            uint8_t new_flags = static_cast<uint8_t>(map_flags);
+            if (is_shared) new_flags |= kPageFlagShared;
+            if (is_cow && (map_flags & hal::kMapWrite) != 0) new_flags |= kPageFlagCow;
+            t->owned_flags[i] = new_flags;
             ++updated;
         }
     }

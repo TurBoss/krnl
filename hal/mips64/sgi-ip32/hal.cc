@@ -173,7 +173,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     // Targeted per-ASID TLB invalidation (preserves TLB entries of all other active processes).
     uint64_t saved_hi = 0;
     asm volatile("dmfc0 %0, $10" : "=r"(saved_hi));
-    for (uint32_t idx = 0; idx < 48; ++idx) {
+    for (uint32_t idx = 0; idx < 64; ++idx) {
         uint64_t ehi = 0;
         asm volatile(
             "mtc0 %1, $0\n"
@@ -276,12 +276,13 @@ void phys_zero(hal::PhysAddr pa, size_t len) {
     for (size_t i = 0; i < len; ++i) d[i] = 0;
 }
 
-bool translate_user_byte(hal::VirtAddr va, hal::PhysAddr* pa_out) {
+bool translate_user_byte(hal::VirtAddr va, bool write, hal::PhysAddr* pa_out) {
     if (g_current_aspace == hal::kInvalidAspace || g_current_aspace > kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const size_t idx = static_cast<size_t>((va - kUserVirtBase) >> 12);
     const uint64_t entry_lo = g_aspace_pt[g_current_aspace][idx];
     if ((entry_lo & 2ULL) == 0) return false; // V bit not set
+    if (write && (entry_lo & 4ULL) == 0) return false; // D bit not set (RO/CoW page)
     const uint64_t page_pa = (entry_lo >> 6) << 12;
     *pa_out = page_pa | (static_cast<uint64_t>(va) & 0xFFFULL);
     return true;
@@ -291,7 +292,7 @@ bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
     auto* d = static_cast<uint8_t*>(dst);
     for (size_t i = 0; i < len; ++i) {
         hal::PhysAddr pa = 0;
-        if (!translate_user_byte(src_user + i, &pa)) return false;
+        if (!translate_user_byte(src_user + i, false, &pa)) return false;
         d[i] = *reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(kKseg0Base + pa));
     }
     return true;
@@ -301,7 +302,7 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     const auto* s = static_cast<const uint8_t*>(src);
     for (size_t i = 0; i < len; ++i) {
         hal::PhysAddr pa = 0;
-        if (!translate_user_byte(dst_user + i, &pa)) return false;
+        if (!translate_user_byte(dst_user + i, true, &pa)) return false;
         *reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(kKseg0Base + pa)) = s[i];
     }
     return true;

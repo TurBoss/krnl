@@ -377,19 +377,50 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
     return addr >= kUserVirtBase && addr <= end && len <= end - addr;
 }
 
+bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
+    const hal::AspaceId aspace = g_loaded_aspace[cpu];
+    if (aspace == 0 || aspace > kMaxAspaces) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t pte = g_aspace_l3[aspace - 1][(va - kUserVirtBase) >> 12];
+    if ((pte & (kDescValid | kDescPage)) != (kDescValid | kDescPage)) return false;
+    if ((pte & (1ULL << 6)) == 0) return false; // AP[1]=0 means EL1-only
+    if (write && (pte & (1ULL << 7)) != 0) return false; // AP[2]=1 means read-only
+    *out_pa = (pte & 0x0000FFFFFFFFF000ULL) | (va & 0xFFFULL);
+    return true;
+}
+
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
     if (!user_range_valid(src_user, len)) return false;
     auto* d = static_cast<uint8_t*>(dst);
-    const auto* s = reinterpret_cast<const uint8_t*>(src_user);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    size_t done = 0;
+    while (done < len) {
+        const hal::VirtAddr va = src_user + done;
+        hal::PhysAddr pa = 0;
+        if (!translate_user_page(va, false, &pa)) return false;
+        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
+        if (chunk > len - done) chunk = len - done;
+        const auto* s = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
+        for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
+        done += chunk;
+    }
     return true;
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     if (!user_range_valid(dst_user, len)) return false;
-    auto* d = reinterpret_cast<uint8_t*>(dst_user);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    size_t done = 0;
+    while (done < len) {
+        const hal::VirtAddr va = dst_user + done;
+        hal::PhysAddr pa = 0;
+        if (!translate_user_page(va, true, &pa)) return false;
+        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
+        if (chunk > len - done) chunk = len - done;
+        auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+        for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
+        done += chunk;
+    }
     return true;
 }
 
@@ -511,6 +542,8 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
         if (caller && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
+
+    if (kind != 0) halt();
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(esr, frame->elr_el1, far);

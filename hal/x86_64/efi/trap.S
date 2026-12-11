@@ -25,6 +25,7 @@
 .global hal_syscall_entry
 .global hal_exc_gp_entry
 .global hal_exc_pf_entry
+.global hal_exc_err_entry
 .global hal_exc_default_entry
 .global hal_ap_trampoline_start
 .global hal_ap_trampoline_end
@@ -68,6 +69,20 @@ hal_enter_user_mode_asm:
     pushq $0x23           /* CS: Ring 3 64-bit code selector (0x20 | 3) */
     pushq %rcx            /* RIP */
     mov %r8, %rdi
+    xor %rax, %rax
+    xor %rbx, %rbx
+    xor %rcx, %rcx
+    xor %rdx, %rdx
+    xor %rsi, %rsi
+    xor %rbp, %rbp
+    xor %r8, %r8
+    xor %r9, %r9
+    xor %r10, %r10
+    xor %r11, %r11
+    xor %r12, %r12
+    xor %r13, %r13
+    xor %r14, %r14
+    xor %r15, %r15
     iretq
 
 .macro IRQ_STUB num vec
@@ -122,12 +137,18 @@ hal_exc_pf_entry:
     pushq $14             /* #PF */
     jmp hal_trap_common
 
+hal_exc_err_entry:
+    /* CPU already pushed error code (vectors 8, 10, 11, 12, 17, 21) */
+    pushq $0xFE
+    jmp hal_trap_common
+
 hal_exc_default_entry:
     pushq $0              /* dummy error code */
     pushq $0xFF           /* generic exception */
     jmp hal_trap_common
 
 hal_trap_common:
+    cld
     pushq %r15
     pushq %r14
     pushq %r13

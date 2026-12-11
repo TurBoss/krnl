@@ -22,6 +22,7 @@
 .global hal_syscall_entry
 .global hal_exc_gp_entry
 .global hal_exc_pf_entry
+.global hal_exc_err_entry
 .global hal_exc_default_entry
 
 /* void hal_gdt_flush(uint32_t gdt_ptr_addr) */
@@ -54,6 +55,13 @@ hal_enter_user_mode_asm:
     pushl $0x00000202     /* EFLAGS: IF=1, IOPL=0, reserved bit 1=1 */
     pushl $0x1B           /* CS: Ring 3 code selector (0x18 | 3) */
     pushl %eax            /* EIP */
+    xor %eax, %eax
+    xor %ebx, %ebx
+    xor %ecx, %ecx
+    xor %edx, %edx
+    xor %esi, %esi
+    xor %edi, %edi
+    xor %ebp, %ebp
     iret
 
 /*
@@ -102,12 +110,18 @@ hal_exc_pf_entry:
     pushl $14             /* #PF */
     jmp hal_trap_common
 
+hal_exc_err_entry:
+    /* CPU already pushed error code (vectors 8, 10, 11, 12, 17, 21) */
+    pushl $0xFE
+    jmp hal_trap_common
+
 hal_exc_default_entry:
     pushl $0              /* dummy error code */
     pushl $0xFF           /* generic exception */
     jmp hal_trap_common
 
 hal_trap_common:
+    cld
     pusha
     push %ds
     push %es

@@ -276,19 +276,62 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
     return addr >= kUserVirtBase && addr <= end && len <= end - addr;
 }
 
+bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
+    if (g_loaded_aspace == 0 || g_loaded_aspace > kMaxAspaces) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint32_t vsid = g_loaded_aspace * 31u;
+    const uint32_t page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
+    const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu;
+    const uint32_t hash0 = (vsid ^ page_idx) & 0x3FFu;
+    const uint32_t hash1 = (~hash0) & 0x3FFu;
+    const uint32_t pte0_pri = (1u << 31) | (vsid << 7) | api;
+    const uint32_t pte0_sec = (1u << 31) | (vsid << 7) | (1u << 6) | api;
+    const uint32_t* pteg0 = &g_htab[hash0 * 16];
+    const uint32_t* pteg1 = &g_htab[hash1 * 16];
+    uint32_t pte1 = 0;
+    bool found = false;
+    for (size_t i = 0; i < 8; ++i) {
+        if (pteg0[i * 2] == pte0_pri) { pte1 = pteg0[i * 2 + 1]; found = true; break; }
+        if (pteg1[i * 2] == pte0_sec) { pte1 = pteg1[i * 2 + 1]; found = true; break; }
+    }
+    if (!found) return false;
+    const uint32_t pp = pte1 & 3u;
+    if (write && pp != 2u) return false;
+    *out_pa = (pte1 & ~0xFFFu) | (static_cast<uint32_t>(va) & 0xFFFu);
+    return true;
+}
+
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
     if (!user_range_valid(src_user, len)) return false;
     auto* d = static_cast<uint8_t*>(dst);
-    const auto* s = reinterpret_cast<const uint8_t*>(src_user);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    size_t done = 0;
+    while (done < len) {
+        const hal::VirtAddr va = src_user + done;
+        hal::PhysAddr pa = 0;
+        if (!translate_user_page(va, false, &pa)) return false;
+        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFu);
+        if (chunk > len - done) chunk = len - done;
+        const auto* s = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
+        for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
+        done += chunk;
+    }
     return true;
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     if (!user_range_valid(dst_user, len)) return false;
-    auto* d = reinterpret_cast<uint8_t*>(dst_user);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    size_t done = 0;
+    while (done < len) {
+        const hal::VirtAddr va = dst_user + done;
+        hal::PhysAddr pa = 0;
+        if (!translate_user_page(va, true, &pa)) return false;
+        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFu);
+        if (chunk > len - done) chunk = len - done;
+        auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+        for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
+        done += chunk;
+    }
     return true;
 }
 
@@ -396,12 +439,13 @@ void ipi_send(hal::CpuId) {}
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
-    if (g_current_task) *g_current_task = *frame;
-    TrapFrame* caller = g_current_task;
+    const bool from_user = (frame->srr1 & (1u << 14)) != 0; // MSR.PR
+    if (from_user && g_current_task) *g_current_task = *frame;
+    TrapFrame* caller = from_user ? g_current_task : nullptr;
 
     if (frame->vector == 0x900) { // Decrementer timer interrupt
-        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
-        if (g_current_task) *frame = *g_current_task;
+        if (from_user && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (from_user && g_current_task) *frame = *g_current_task;
         return;
     }
 
@@ -413,9 +457,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         } else if (caller) {
             caller->r[3] = static_cast<uint32_t>(-1);
         }
-        if (g_current_task) *frame = *g_current_task;
+        if (from_user && g_current_task) *frame = *g_current_task;
         return;
     }
+
+    if (!from_user) halt();
 
     uint32_t dar = 0;
     asm volatile("mfdar %0" : "=r"(dar));
@@ -436,7 +482,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
 
     install_vector(0x300, hal_vec_dsi);
     install_vector(0x400, hal_vec_isi);
+    install_vector(0x500, hal_vec_prog);
+    install_vector(0x600, hal_vec_prog);
     install_vector(0x700, hal_vec_prog);
+    install_vector(0x800, hal_vec_prog);
     install_vector(0x900, hal_vec_dec);
     install_vector(0xC00, hal_vec_sc);
 
