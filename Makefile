@@ -204,7 +204,8 @@ USER_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
 	$(USER_DIR)/virtio-net-drv.elf \
 	$(USER_DIR)/virtio-blk-drv.elf \
-	$(USER_DIR)/ahci-drv.elf
+	$(USER_DIR)/ahci-drv.elf \
+	$(USER_DIR)/nvme-drv.elf
 
 EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_cat.elf \
@@ -321,7 +322,8 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_probe.o \
 	$(USER_DIR)/blk_ipc.o \
 	$(USER_DIR)/blk_virtio.o \
-	$(USER_DIR)/blk_ahci.o
+	$(USER_DIR)/blk_ahci.o \
+	$(USER_DIR)/blk_nvme.o
 
 $(USER_DIR)/blk_probe.o: blk/drivers/probe.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
@@ -338,6 +340,15 @@ $(USER_DIR)/blk_virtio.o: blk/drivers/virtio-blk/driver.cc blk/drivers/blk_drv.h
 $(USER_DIR)/blk_ahci.o: blk/drivers/ahci/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_nvme.o: blk/drivers/nvme/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/nvme-drv.elf: blk/drivers/nvme/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_nvme.o blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/nvme/main.cc -o $(USER_DIR)/nvme-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nvme-drv.o $(USER_DIR)/blk_nvme.o $(USER_LIB)
 
 $(USER_DIR)/virtio-blk-drv.elf: blk/drivers/virtio-blk/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_virtio.o blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

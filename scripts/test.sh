@@ -405,4 +405,25 @@ do
 done
 echo "PASS (x86_64-q35)"
 
+echo "=== Testing NVMe PCIe Storage + ext2 (x86, zero-BootInfo) ==="
+rm -f build/test-disk.img
+make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+nvme_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device nvme,drive=hd0,serial=krnl-nvme \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
+    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+for pat in \
+    '\[sh\] persistent-disk-ok' \
+    '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${nvme_out}"; then
+        echo "FAIL (nvme): missing expected pattern: ${pat}"
+        echo "${nvme_out}"
+        exit 1
+    fi
+done
+echo "PASS (nvme)"
+
 echo "=== ALL TARGETS PASSED ==="

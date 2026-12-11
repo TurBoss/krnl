@@ -199,3 +199,10 @@ g_mod_virtio_blk_drv_end:
 g_mod_ahci_drv_start:
     .incbin "ahci-drv.elf"
 g_mod_ahci_drv_end:
+
+.balign 16
+.global g_mod_nvme_drv_start
+.global g_mod_nvme_drv_end
+g_mod_nvme_drv_start:
+    .incbin "nvme-drv.elf"
+g_mod_nvme_drv_end:

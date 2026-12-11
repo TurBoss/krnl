@@ -2783,6 +2783,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
+                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
                      (t->caps & kCapConsole) != 0);
                 if (!allowed) {
@@ -2854,8 +2855,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const hal::PhysAddr page_pa = static_cast<hal::PhysAddr>(map_bar) & ~0xFFFULL;
                     const uint64_t sub_off = static_cast<uint64_t>(map_bar) & 0xFFFULL;
                     const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 32768u;
+                    const bool is_nvme = (d.cls == abi::kPciClassStorage && d.sub == 0x08u);
+                    const bool is_xhci = (d.cls == 0x0Cu && d.sub == 0x03u);
                     const size_t np = (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000)
-                        ? 8u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u));
+                        ? 8u : ((is_nvme || is_xhci) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u)));
                     for (size_t p = 0; p < np; ++p) {
                         if (!g_hal->aspace_map_page(t->aspace, mmio_va + p * 4096u, page_pa + p * 4096u,
                                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
@@ -2904,6 +2907,47 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
         return abi::kErrOk;
+    }
+
+    if (sqe.op_flags == 7) {
+        // op_flags == 7: enable PCIe MSI (cap ID 0x05) for a scoped PCI device (aux[0]=bdf, aux[1]=vector).
+        if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
+        const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
+        const uint8_t bus  = static_cast<uint8_t>((bdf >> 8) & 0xFFu);
+        const uint8_t slot = static_cast<uint8_t>((bdf >> 3) & 0x1Fu);
+        const uint8_t func = static_cast<uint8_t>(bdf & 0x7u);
+        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+            const PciDevice& d = g_pci_devs[i];
+            if (d.bus == bus && d.slot == slot && d.func == func) {
+                const bool allowed = ((t->caps & abi::kCapSuper) != 0) ||
+                                     (d.owner_pid != 0 && d.owner_pid == t->id) ||
+                                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
+                                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0);
+                if (!allowed) return abi::kErrPerm;
+                const uint32_t status = g_hal->pci_read32(bus, slot, func, 0x04) >> 16;
+                if ((status & (1u << 4)) == 0) return abi::kErrNotImpl;
+                uint8_t cap = static_cast<uint8_t>(g_hal->pci_read32(bus, slot, func, 0x34) & 0xFCu);
+                for (int lim = 0; cap >= 0x40 && lim < 32; ++lim) {
+                    const uint32_t hdr = g_hal->pci_read32(bus, slot, func, cap);
+                    if ((hdr & 0xFFu) == 0x05u) { // MSI Capability
+                        const bool is64 = ((hdr >> 16) & (1u << 7)) != 0;
+                        const uint32_t vec = static_cast<uint32_t>(sqe.aux[1]) & 0xFFu;
+                        g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 4), 0xFEE00000u);
+                        if (is64) {
+                            g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 8), 0u);
+                            g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 12), vec);
+                        } else {
+                            g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 8), vec);
+                        }
+                        g_hal->pci_write32(bus, slot, func, cap, hdr | (1u << 16)); // MSI Enable
+                        return abi::kErrOk;
+                    }
+                    cap = static_cast<uint8_t>((hdr >> 8) & 0xFCu);
+                }
+                return abi::kErrNoEnt;
+            }
+        }
+        return abi::kErrNoEnt;
     }
 
     if (sqe.op_flags == 5) {

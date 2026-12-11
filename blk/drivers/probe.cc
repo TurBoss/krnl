@@ -13,6 +13,7 @@ constexpr PciBlkDriverEntry kPciBlkDrivers[] = {
     {abi::kPciVendVirtio, abi::kPciDevVirtioBlkLegacy, probe_virtio_blk_pci},
     {abi::kPciVendVirtio, abi::kPciDevVirtioBlkModern, probe_virtio_blk_pci},
     {abi::kPciVendIntel,  abi::kPciDevIntelIch9Ahci,   probe_ahci_pci},
+    {0x1B36u,             0x0010u,                     probe_nvme_pci},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {
@@ -85,6 +86,25 @@ BlkDev* probe_blk(abi::IoRing& ring) {
                 if (usr::ring_call(ring, q) == 0 && pinfo.present) {
                     if (BlkDev* d = drv.probe(ring, pinfo)) return d;
                 }
+            }
+        }
+        // Class-based NVMe discovery (class=01:08) for any vendor's real PCIe NVMe SSD.
+        for (size_t k = 17; k + 11 <= ll; ++k) {
+            if (ln[k] == 'c' && ln[k + 1] == 'l' && ln[k + 2] == 's' && ln[k + 3] == '=' &&
+                ln[k + 4] == '0' && ln[k + 5] == '1' && ln[k + 6] == ':' &&
+                ln[k + 7] == '0' && ln[k + 8] == '8') {
+                const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
+                const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
+                const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
+                abi::PciDevInfo pinfo{};
+                abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                           reinterpret_cast<uintptr_t>(&pinfo),
+                                           sizeof(pinfo), 3, 109);
+                q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
+                if (usr::ring_call(ring, q) == 0 && pinfo.present) {
+                    if (BlkDev* d = probe_nvme_pci(ring, pinfo)) return d;
+                }
+                break;
             }
         }
     }
