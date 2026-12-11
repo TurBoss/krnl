@@ -18,33 +18,34 @@ struct DriverRule {
     uint8_t     bind_now; // 1 = bind & enable bus master, 0 = available/unloaded
     const char* driver;
     const char* role;
+    const char* drv_elf;  // Standalone isolated driver ELF in /ext2/drv/ (or nullptr)
 };
 
 constexpr DriverRule kDriverTable[] = {
     // Exact QEMU / VirtIO / PC / PowerMac PCI IDs
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkLegacy, 0, 1, "blk-srv",  "blk"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkModern, 0, 1, "blk-srv",  "blk"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetLegacy, 0, 1, "net-srv",  "net"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetModern, 0, 1, "net-srv",  "net"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      0, 1, "net-srv",  "net"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     0, 1, "net-srv",  "net"},
-    {abi::kPciVendRealtek, abi::kPciDevRealtek8139,     0, 1, "net-srv",  "net"},
-    {abi::kPciVendRealtek, abi::kPciDevRealtek8168,     0, 1, "net-srv",  "net"},
-    {abi::kPciVendApple,   abi::kPciDevAppleSungem,     0, 1, "net-srv",  "net"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelPiix3Ide,   0, 1, "blk-srv",  "blk"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelIch9Ahci,   0, 1, "blk-srv",  "blk"},
-    {abi::kPciVendQemu,    abi::kPciDevQemuNvme,        0, 1, "blk-srv",  "blk"},
-    {abi::kPciVendApple,   abi::kPciDevAppleKeyLargo,   0, 1, "macio",    "bus"},
-    {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0, "fb-srv",   "gpu"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0, "fb-srv",   "gpu"},
-    {abi::kPciVendQemu,    abi::kPciDevQemuXhci,        0, 0, "usb-srv",  "usb"},
-    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb,    0, 0, "usb-srv",  "usb"},
-    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb2,   0, 0, "usb-srv",  "usb"},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkLegacy, 0, 1, "blk-srv",  "blk",    "virtio-blk-drv"},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkModern, 0, 1, "blk-srv",  "blk",    "virtio-blk-drv"},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetLegacy, 0, 1, "net-srv",  "net",    "virtio-net-drv"},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetModern, 0, 1, "net-srv",  "net",    "virtio-net-drv"},
+    {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      0, 1, "net-srv",  "net",    "e1000-drv"},
+    {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     0, 1, "net-srv",  "net",    "e1000-drv"},
+    {abi::kPciVendRealtek, abi::kPciDevRealtek8139,     0, 1, "net-srv",  "net",    nullptr},
+    {abi::kPciVendRealtek, abi::kPciDevRealtek8168,     0, 1, "net-srv",  "net",    nullptr},
+    {abi::kPciVendApple,   abi::kPciDevAppleSungem,     0, 1, "net-srv",  "net",    nullptr},
+    {abi::kPciVendIntel,   abi::kPciDevIntelPiix3Ide,   0, 1, "blk-srv",  "blk",    nullptr},
+    {abi::kPciVendIntel,   abi::kPciDevIntelIch9Ahci,   0, 1, "blk-srv",  "blk",    "ahci-drv"},
+    {abi::kPciVendQemu,    abi::kPciDevQemuNvme,        0, 1, "blk-srv",  "blk",    "nvme-drv"},
+    {abi::kPciVendApple,   abi::kPciDevAppleKeyLargo,   0, 1, "macio",    "bus",    nullptr},
+    {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0, "fb-srv",   "gpu",    nullptr},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0, "fb-srv",   "gpu",    nullptr},
+    {abi::kPciVendQemu,    abi::kPciDevQemuXhci,        0, 0, "hid-srv",  "usb",    nullptr},
+    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb,    0, 0, "usb-srv",  "usb",    nullptr},
+    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb2,   0, 0, "usb-srv",  "usb",    nullptr},
     // Class-based fallbacks
-    {0, 0, abi::kPciClassStorage, 1, "blk-srv",  "blk"},
-    {0, 0, abi::kPciClassNetwork, 1, "net-srv",  "net"},
-    {0, 0, abi::kPciClassDisplay, 0, "fb-srv",   "gpu"},
-    {0, 0, abi::kPciClassBridge,  1, "pci-host", "bridge"},
+    {0, 0, abi::kPciClassStorage, 1, "blk-srv",  "blk",    nullptr},
+    {0, 0, abi::kPciClassNetwork, 1, "net-srv",  "net",    nullptr},
+    {0, 0, abi::kPciClassDisplay, 0, "fb-srv",   "gpu",    nullptr},
+    {0, 0, abi::kPciClassBridge,  1, "pci-host", "bridge", nullptr},
 };
 
 bool parse_hex_u16(const char* s, int digits, uint16_t& out) {
@@ -297,6 +298,63 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
     return usr::ring_call(ring, sp);
 }
 
+int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {
+    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
+    if (fd < 0) return -1;
+    char pci_buf[1024]{};
+    const int32_t n = usr::p9_read(ring, fd, pci_buf, sizeof(pci_buf) - 1);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 116));
+    if (n <= 0) return -1;
+    pci_buf[n] = '\0';
+
+    auto role_eq = [](const char* a, const char* b) -> bool {
+        while (*a && *b) { if (*a++ != *b++) return false; }
+        return *a == '\0' && (*b == '\0' || *b == '\n' || *b == ' ');
+    };
+
+    const char* p = pci_buf;
+    while (*p != '\0') {
+        const char* line = p;
+        while (*p != '\0' && *p != '\n') ++p;
+        const size_t llen = static_cast<size_t>(p - line);
+        if (*p == '\n') ++p;
+        if (llen < 27) continue;
+        uint16_t vend = 0, dev = 0, cls16 = 0;
+        if (!parse_hex_u16(line + 8, 4, vend) || line[12] != ':' || !parse_hex_u16(line + 13, 4, dev)) continue;
+        if (line[18] == 'c' && line[19] == 'l' && line[20] == 's' && line[21] == '=') {
+            parse_hex_u16(line + 22, 2, cls16);
+        }
+        const DriverRule* rule = match_driver(vend, dev, static_cast<uint8_t>(cls16));
+        if (!rule || !rule->drv_elf || !role_eq(rule->role, want_role)) continue;
+
+        char bdf_str[8];
+        for (size_t k = 0; k < 7; ++k) bdf_str[k] = line[k];
+        bdf_str[7] = '\0';
+        const int32_t pid = spawn_driver_proc(ring, bdf_str, rule->drv_elf, true, 0);
+        if (pid > 0) {
+            const int32_t wfd = usr::p9_open(ring, "/dev/pci", abi::kOpenWrite);
+            if (wfd >= 0) {
+                char bcmd[64];
+                size_t bp = 0;
+                bp = usr::append_str(bcmd, bp, "bind ");
+                bp = usr::append_str(bcmd, bp, bdf_str);
+                bcmd[bp++] = ' ';
+                bp = usr::append_str(bcmd, bp, rule->drv_elf);
+                bcmd[bp++] = ' ';
+                bp = usr::append_uint(bcmd, bp, static_cast<uint32_t>(pid));
+                bcmd[bp++] = '\n';
+                bcmd[bp] = '\0';
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
+                                                   reinterpret_cast<uintptr_t>(bcmd),
+                                                   static_cast<uint32_t>(bp), 0, 117));
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 118));
+            }
+            return pid;
+        }
+    }
+    return -1;
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -418,6 +476,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 110));
                     }
                     // Record spawned PID in report so synchronous readers get it in FIFO order.
+                    size_t rp = 0;
+                    rp = usr::append_str(report, rp, "spawn_pid=");
+                    rp = usr::append_uint(report, rp, static_cast<uint32_t>(child_pid));
+                    report[rp++] = '\n';
+                    report[rp] = '\0';
+                    report_len = rp;
+                }
+                reply_rc = child_pid;
+            } else if (clen >= 11 && cmd[0] == 'a' && cmd[1] == 'u' && cmd[2] == 't' &&
+                       cmd[3] == 'o' && cmd[4] == 's' && cmd[5] == 'p' && cmd[6] == 'a' &&
+                       cmd[7] == 'w' && cmd[8] == 'n' && cmd[9] == ' ') {
+                const int32_t child_pid = autospawn_by_role(ring, cmd + 10);
+                if (child_pid > 0) {
                     size_t rp = 0;
                     rp = usr::append_str(report, rp, "spawn_pid=");
                     rp = usr::append_uint(report, rp, static_cast<uint32_t>(child_pid));

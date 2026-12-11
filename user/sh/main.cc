@@ -2246,9 +2246,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     uint32_t first_bdf = 0;
     char first_bdf_str[8]{};
     bool has_first_bdf = false;
-    char e1000_bdf_str[8]{};
     bool has_e1000_bdf = false;
-    char ahci_bdf_str[8]{};
     bool has_ahci_bdf = false;
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (fd >= 0) {
@@ -2291,16 +2289,12 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
                         scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
                         scratch[i + 14] == '0' && scratch[i + 15] == '0' && scratch[i + 16] == 'e') {
-                        for (size_t k = 0; k < 7; ++k) e1000_bdf_str[k] = scratch[i + k];
-                        e1000_bdf_str[7] = '\0';
                         has_e1000_bdf = true;
                     }
                     if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
                         scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
                         scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '2' &&
                         scratch[i + 14] == '9' && scratch[i + 15] == '2' && scratch[i + 16] == '2') {
-                        for (size_t k = 0; k < 7; ++k) ahci_bdf_str[k] = scratch[i + k];
-                        ahci_bdf_str[7] = '\0';
                         has_ahci_bdf = true;
                     }
                     i = (eol < ulen) ? (eol + 1) : ulen;
@@ -2405,15 +2399,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         int32_t epid = -1;
         const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
         if (dw >= 0) {
-            char scmd[48];
-            size_t sp = 0;
-            sp = usr::append_str(scmd, sp, "spawn ");
-            sp = usr::append_str(scmd, sp, e1000_bdf_str);
-            sp = usr::append_str(scmd, sp, " e1000-drv srv");
-            scmd[sp] = '\0';
+            static constexpr char scmd[] = "autospawn net";
             abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
                                         reinterpret_cast<uintptr_t>(scmd),
-                                        static_cast<uint32_t>(sp), 0, 96);
+                                        sizeof(scmd) - 1, 0, 96);
             while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
             scratch[0] = '\0';
             abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 97);
@@ -2528,15 +2517,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         int32_t apid = -1;
         const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
         if (dw >= 0) {
-            char scmd[48];
-            size_t sp = 0;
-            sp = usr::append_str(scmd, sp, "spawn ");
-            sp = usr::append_str(scmd, sp, ahci_bdf_str);
-            sp = usr::append_str(scmd, sp, " ahci-drv srv");
-            scmd[sp] = '\0';
+            static constexpr char scmd[] = "autospawn blk";
             abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
                                         reinterpret_cast<uintptr_t>(scmd),
-                                        static_cast<uint32_t>(sp), 0, 101);
+                                        sizeof(scmd) - 1, 0, 101);
             while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
             scratch[0] = '\0';
             abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 102);
