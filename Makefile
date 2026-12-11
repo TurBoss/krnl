@@ -200,7 +200,9 @@ USER_ELFS := \
 	$(USER_DIR)/devmgr.elf \
 	$(USER_DIR)/hid-srv.elf \
 	$(USER_DIR)/fb-srv.elf \
-	$(USER_DIR)/fbterm.elf \
+	$(USER_DIR)/fbterm.elf
+
+EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
 	$(USER_DIR)/virtio-net-drv.elf \
 	$(USER_DIR)/virtio-blk-drv.elf \
@@ -226,7 +228,7 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
-all: $(TARGET) $(EXT2_BIN_ELFS)
+all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB)
 	@mkdir -p $(dir $@)
@@ -255,7 +257,7 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
-all: $(TARGET) $(EXT2_BIN_ELFS)
+all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
@@ -273,9 +275,9 @@ endif
 
 endif
 
-$(DISK_IMG): Makefile $(EXT2_BIN_ELFS)
+$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@rm -rf build/rootfs build/ext2root build/ext2.img
-	@mkdir -p build/rootfs/etc build/ext2root/etc build/ext2root/bin
+	@mkdir -p build/rootfs/etc build/ext2root/etc build/ext2root/bin build/ext2root/drv
 	@printf 'Welcome to krnl planB USTAR FS!\n' > build/rootfs/etc/motd
 	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > build/rootfs/etc/version
 	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
@@ -288,6 +290,11 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS)
 	@cp $(USER_DIR)/ext2_lspci.elf build/ext2root/bin/lspci
 	@cp $(USER_DIR)/ext2_httpd.elf build/ext2root/bin/httpd
 	@cp $(USER_DIR)/ext2_nc.elf build/ext2root/bin/nc
+	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
+	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
+	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv
+	@cp $(USER_DIR)/ahci-drv.elf build/ext2root/drv/ahci-drv
+	@cp $(USER_DIR)/nvme-drv.elf build/ext2root/drv/nvme-drv
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 2048
 	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,4096); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
