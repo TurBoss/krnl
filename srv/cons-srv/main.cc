@@ -175,6 +175,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         uint32_t s2m_h;
         uint32_t s2m_t;
         uint32_t fg_pid;
+        bool     raw;
     };
     static Pty ptys[kMaxPtys]{};
     auto pty_eq = [](const char* a, const char* b) -> bool {
@@ -273,18 +274,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (role == 0) { // master write -> slave RX through line discipline
                             for (size_t i = 0; i < n; ++i) {
                                 char c = src[i];
-                                if (c == 0x03) {
-                                    pty.m2s_h = pty.m2s_t;
-                                    if (pty.fg_pid != 0) {
-                                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, pty.fg_pid,
-                                                                           0, 0, abi::kSigInt, 111));
+                                if (!pty.raw) {
+                                    if (c == 0x03) {
+                                        pty.m2s_h = pty.m2s_t;
+                                        if (pty.fg_pid != 0) {
+                                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, pty.fg_pid,
+                                                                               0, 0, abi::kSigInt, 111));
+                                        }
+                                        continue;
                                     }
-                                    continue;
-                                }
-                                if (c == '\r') c = '\n';
-                                if (c == '\b' || c == 0x7F) {
-                                    if (pty.m2s_t > pty.m2s_h) --pty.m2s_t;
-                                    continue;
+                                    if (c == '\r') c = '\n';
+                                    if (c == '\b' || c == 0x7F) {
+                                        if (pty.m2s_t > pty.m2s_h) --pty.m2s_t;
+                                        continue;
+                                    }
                                 }
                                 if (pty.m2s_t - pty.m2s_h < kRxCap) {
                                     pty.m2s[pty.m2s_t % kRxCap] = c;
@@ -298,11 +301,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     ++pty.s2m_t;
                                 }
                             }
-                        } else { // ctl write: "reset" or "fg <pid>"
+                        } else { // ctl write: "reset", "rawon", "rawoff", or "fg <pid>"
                             if (n >= 5 && src[0] == 'r' && src[1] == 'e' && src[2] == 's' && src[3] == 'e' && src[4] == 't') {
                                 pty.m2s_h = pty.m2s_t = 0;
                                 pty.s2m_h = pty.s2m_t = 0;
                                 pty.fg_pid = 0;
+                                pty.raw = false;
+                            } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' && src[3] == 'o' && src[4] == 'n') {
+                                pty.raw = true;
+                            } else if (n >= 6 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' && src[3] == 'o' && src[4] == 'f' && src[5] == 'f') {
+                                pty.raw = false;
                             } else if (n > 3 && src[0] == 'f' && src[1] == 'g' && src[2] == ' ') {
                                 uint32_t pid = 0;
                                 for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
@@ -322,18 +330,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     ++pty.s2m_h;
                                     ++got;
                                 }
-                            } else if (role == 1) { // slave read <- master TX (m2s, line-buffered)
-                                bool has_nl = (pty.m2s_t - pty.m2s_h >= kRxCap);
-                                for (uint32_t i = pty.m2s_h; i != pty.m2s_t && !has_nl; ++i) {
-                                    if (pty.m2s[i % kRxCap] == '\n') has_nl = true;
-                                }
-                                if (has_nl) {
+                            } else if (role == 1) { // slave read <- master TX (m2s)
+                                if (pty.raw) {
                                     while (got < msg.len && pty.m2s_h != pty.m2s_t) {
-                                        const char c = pty.m2s[pty.m2s_h % kRxCap];
+                                        dst[msg.shm_offset + got] = pty.m2s[pty.m2s_h % kRxCap];
                                         ++pty.m2s_h;
-                                        dst[msg.shm_offset + got] = c;
                                         ++got;
-                                        if (c == '\n') break;
+                                    }
+                                } else {
+                                    bool has_nl = (pty.m2s_t - pty.m2s_h >= kRxCap);
+                                    for (uint32_t i = pty.m2s_h; i != pty.m2s_t && !has_nl; ++i) {
+                                        if (pty.m2s[i % kRxCap] == '\n') has_nl = true;
+                                    }
+                                    if (has_nl) {
+                                        while (got < msg.len && pty.m2s_h != pty.m2s_t) {
+                                            const char c = pty.m2s[pty.m2s_h % kRxCap];
+                                            ++pty.m2s_h;
+                                            dst[msg.shm_offset + got] = c;
+                                            ++got;
+                                            if (c == '\n') break;
+                                        }
                                     }
                                 }
                             } else { // ctl read

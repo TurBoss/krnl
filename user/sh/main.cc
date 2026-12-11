@@ -633,6 +633,253 @@ void record_history(const char* cmd) {
     ++g_hist_count;
 }
 
+[[gnu::noinline]] size_t read_interactive_line(abi::IoRing& ring, int32_t cons_fd, const char* ctl_path,
+                                               uint32_t shm_id, char* shm_buf, const char* prompt,
+                                               char* out, size_t out_cap) {
+    auto send_ctl = [&](const char* s) {
+        if (!ctl_path || ctl_path[0] == '\0') return;
+        int32_t cfd = usr::p9_open(ring, ctl_path, abi::kOpenWrite);
+        while (cfd == abi::kErrAgain) cfd = usr::p9_open(ring, ctl_path, abi::kOpenWrite);
+        if (cfd >= 0) {
+            int32_t wr = abi::kErrAgain;
+            while (wr == abi::kErrAgain) {
+                wr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
+                                                        reinterpret_cast<uintptr_t>(s),
+                                                        static_cast<uint32_t>(usr::cstr_len(s)), 0, 92));
+            }
+            usr::close(ring, cfd);
+        }
+    };
+    send_ctl("rawon");
+    sh_print(ring, cons_fd, shm_id, shm_buf, prompt);
+
+    size_t len = 0;
+    size_t cur = 0;
+    size_t hist_pos = g_hist_count;
+    int esc = 0; // 0=normal, 1=ESC, 2=CSI
+    out[0] = '\0';
+
+    auto redraw = [&]() {
+        char rline[220]{};
+        size_t rp = 0;
+        rline[rp++] = '\r';
+        rp = usr::append_str(rline, rp, prompt);
+        for (size_t k = 0; k < len && rp + 8 < sizeof(rline); ++k) rline[rp++] = out[k];
+        rp = usr::append_str(rline, rp, "\x1b[K");
+        rline[rp] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, rline);
+        if (cur < len) {
+            char mv[16]{};
+            size_t mp = usr::append_str(mv, 0, "\x1b[");
+            mp = usr::append_uint(mv, mp, static_cast<uint64_t>(len - cur));
+            mv[mp++] = 'D';
+            mv[mp] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, mv);
+        }
+    };
+
+    auto try_tab_complete = [&]() {
+        if (cur != len) return;
+        size_t ws = len;
+        while (ws > 0 && out[ws - 1] != ' ' && out[ws - 1] != '\t') --ws;
+        const char* word = out + ws;
+        const size_t wlen = len - ws;
+        if (wlen == 0) return;
+
+        // Check if word contains '/' -> directory entry completion; otherwise command completion.
+        size_t last_slash = wlen;
+        for (size_t k = 0; k < wlen; ++k) {
+            if (word[k] == '/') last_slash = k;
+        }
+        char match[64]{};
+        auto match_in_dir = [&](const char* dir, const char* pfx, size_t plen) -> bool {
+            int32_t dfd = usr::open(ring, dir, abi::kOpenRead);
+            while (dfd == abi::kErrAgain) dfd = usr::open(ring, dir, abi::kOpenRead);
+            if (dfd < 0) return false;
+            shm_buf[2560] = '\0';
+            abi::Sqe drd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 512, 0, 93);
+            drd.flags = abi::kSqeFlagShm;
+            drd.aux[0] = shm_id;
+            drd.offset = 2560;
+            int32_t dn = abi::kErrAgain;
+            while (dn == abi::kErrAgain) dn = usr::ring_call(ring, drd);
+            usr::close(ring, dfd);
+            if (dn <= 0) return false;
+            shm_buf[2560 + (dn < 512 ? dn : 511)] = '\0';
+            const char* p = shm_buf + 2560;
+            while (*p) {
+                while (*p == ' ' || *p == '\n' || *p == '\r') ++p;
+                if (!*p) break;
+                const char* s = p;
+                while (*p && *p != ' ' && *p != '\n' && *p != '\r') ++p;
+                const size_t elen = static_cast<size_t>(p - s);
+                if (elen >= plen) {
+                    bool ok = true;
+                    for (size_t k = 0; k < plen; ++k) {
+                        if (s[k] != pfx[k]) { ok = false; break; }
+                    }
+                    if (ok && elen < sizeof(match)) {
+                        for (size_t k = 0; k < elen; ++k) match[k] = s[k];
+                        match[elen] = '\0';
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        bool found = false;
+        size_t pfx_len = wlen;
+        if (last_slash < wlen) {
+            char dir[64]{};
+            if (last_slash == 0) { dir[0] = '/'; dir[1] = '\0'; }
+            else {
+                size_t dl = (last_slash < sizeof(dir) - 1) ? last_slash : sizeof(dir) - 1;
+                for (size_t k = 0; k < dl; ++k) dir[k] = word[k];
+                dir[dl] = '\0';
+            }
+            const char* pfx = word + last_slash + 1;
+            pfx_len = wlen - last_slash - 1;
+            found = match_in_dir(dir, pfx, pfx_len);
+        } else {
+            static constexpr const char* kBuiltins[] = {
+                "ls", "cat", "cd", "pwd", "echo", "env", "export", "history",
+                "help", "ps", "top", "free", "df", "mounts", "clear", "exit"
+            };
+            for (const char* b : kBuiltins) {
+                if (starts_with(b, word)) {
+                    size_t bl = usr::cstr_len(b);
+                    for (size_t k = 0; k <= bl && k < sizeof(match); ++k) match[k] = b[k];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) found = match_in_dir("/ext2/bin", word, wlen);
+        }
+        if (found) {
+            const char* suffix = match + pfx_len;
+            for (size_t k = 0; suffix[k] != '\0' && len + 1 < out_cap; ++k) {
+                out[len++] = suffix[k];
+                ++cur;
+            }
+            out[len] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, suffix);
+        }
+    };
+
+    bool done = false;
+    while (!done) {
+        shm_buf[2560] = '\0';
+        abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 32, 0, 90);
+        crd.flags = abi::kSqeFlagShm;
+        crd.aux[0] = shm_id;
+        crd.aux[1] = 1;
+        crd.offset = 2560;
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) r = usr::ring_call(ring, crd);
+        if (r <= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
+            continue;
+        }
+        char rchunk[32];
+        const int32_t rc = (r > 32) ? 32 : r;
+        for (int32_t k = 0; k < rc; ++k) rchunk[k] = shm_buf[2560 + k];
+        for (int32_t i = 0; i < rc && !done; ++i) {
+            const char ch = rchunk[i];
+            if (esc == 1) {
+                esc = (ch == '[') ? 2 : 0;
+                continue;
+            }
+            if (esc == 2) {
+                esc = 0;
+                if (ch == 'A') { // Up arrow -> older history
+                    const size_t min_h = (g_hist_count > 16) ? (g_hist_count - 16) : 0;
+                    if (hist_pos > min_h) {
+                        --hist_pos;
+                        const char* h = g_history[hist_pos % 16];
+                        len = 0;
+                        while (h[len] != '\0' && len + 1 < out_cap) { out[len] = h[len]; ++len; }
+                        out[len] = '\0';
+                        cur = len;
+                        redraw();
+                    }
+                } else if (ch == 'B') { // Down arrow -> newer history
+                    if (hist_pos < g_hist_count) {
+                        ++hist_pos;
+                        len = 0;
+                        if (hist_pos < g_hist_count) {
+                            const char* h = g_history[hist_pos % 16];
+                            while (h[len] != '\0' && len + 1 < out_cap) { out[len] = h[len]; ++len; }
+                        }
+                        out[len] = '\0';
+                        cur = len;
+                        redraw();
+                    }
+                } else if (ch == 'C') { // Right arrow
+                    if (cur < len) {
+                        ++cur;
+                        sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[C");
+                    }
+                } else if (ch == 'D') { // Left arrow
+                    if (cur > 0) {
+                        --cur;
+                        sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[D");
+                    }
+                }
+                continue;
+            }
+            if (ch == '\x1b') { esc = 1; continue; }
+            if (ch == '\r' || ch == '\n') {
+                sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+                done = true;
+                break;
+            }
+            if (ch == 0x03) { // Ctrl-C
+                sh_print(ring, cons_fd, shm_id, shm_buf, "^C\n");
+                len = 0;
+                cur = 0;
+                out[0] = '\0';
+                sh_print(ring, cons_fd, shm_id, shm_buf, prompt);
+                continue;
+            }
+            if (ch == 0x0C) { // Ctrl-L clear screen
+                sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[2J\x1b[H");
+                redraw();
+                continue;
+            }
+            if (ch == '\t') {
+                try_tab_complete();
+                continue;
+            }
+            if (ch == '\b' || ch == 0x7F) {
+                if (cur > 0) {
+                    for (size_t k = cur - 1; k + 1 < len; ++k) out[k] = out[k + 1];
+                    --len;
+                    --cur;
+                    out[len] = '\0';
+                    redraw();
+                }
+                continue;
+            }
+            if (ch >= 0x20 && ch < 0x7F && len + 1 < out_cap) {
+                for (size_t k = len; k > cur; --k) out[k] = out[k - 1];
+                out[cur] = ch;
+                ++len;
+                ++cur;
+                out[len] = '\0';
+                if (cur == len) {
+                    char s[2] = {ch, '\0'};
+                    sh_print(ring, cons_fd, shm_id, shm_buf, s);
+                } else {
+                    redraw();
+                }
+            }
+        }
+    }
+    send_ctl("rawoff");
+    return len;
+}
+
 void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                    uint32_t shm_id, char* shm_buf, const char* cmdline);
 [[gnu::noinline]] int32_t exec_file_elf(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
@@ -4309,11 +4556,48 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             sig_exit = usr::wait(ring, child);
             ctl_write("fg 0");
         }
+        // 4. Interactive line editing over /dev/pts/0: Up-arrow history + Left-arrow edit + Tab completion.
+        bool lineedit_ok = false;
+        char e1_dbg[64]{}, e2_dbg[64]{};
+        {
+            int32_t pm = usr::p9_open(ring, "/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite);
+            while (pm == abi::kErrAgain) pm = usr::p9_open(ring, "/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite);
+            int32_t ps = usr::p9_open(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite);
+            while (ps == abi::kErrAgain) ps = usr::p9_open(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite);
+            int32_t pc = usr::p9_open(ring, "/dev/pts/0/ctl", abi::kOpenWrite);
+            while (pc == abi::kErrAgain) pc = usr::p9_open(ring, "/dev/pts/0/ctl", abi::kOpenWrite);
+            if (pm >= 0 && ps >= 0 && pc >= 0) {
+                static constexpr char kRst[] = "reset";
+                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pc),
+                                                          reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 98)) == abi::kErrAgain) {}
+                static constexpr char kTabSeq[] = "fet\t\n";
+                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
+                                                          reinterpret_cast<uintptr_t>(kTabSeq), sizeof(kTabSeq) - 1, 0, 98)) == abi::kErrAgain) {}
+                read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e1_dbg, sizeof(e1_dbg));
+
+                record_history("hi");
+                static constexpr char kHistSeq[] = "\x1b[A\x1b[D!\n";
+                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
+                                                          reinterpret_cast<uintptr_t>(kHistSeq), sizeof(kHistSeq) - 1, 0, 98)) == abi::kErrAgain) {}
+                read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e2_dbg, sizeof(e2_dbg));
+                lineedit_ok = cmd_eq(e1_dbg, "fetch") && cmd_eq(e2_dbg, "h!i");
+            }
+            if (pc >= 0) usr::close(ring, pc);
+            if (ps >= 0) usr::close(ring, ps);
+            if (pm >= 0) usr::close(ring, pm);
+        }
+
         pos = 0;
-        pos = usr::append_str(line, pos, (edit_ok && raw_ok && sig_exit == 130)
+        pos = usr::append_str(line, pos, (edit_ok && raw_ok && sig_exit == 130 && lineedit_ok)
                                          ? "[sh] tty_sigint OK (edit=ac raw=OK sigint_exit="
                                          : "[sh] tty_sigint FAIL (sigint_exit=");
         pos = usr::append_uint(line, pos, static_cast<uint64_t>(sig_exit >= 0 ? sig_exit : 0));
+        if (!lineedit_ok) {
+            pos = usr::append_str(line, pos, " e1=");
+            pos = usr::append_str(line, pos, e1_dbg);
+            pos = usr::append_str(line, pos, " e2=");
+            pos = usr::append_str(line, pos, e2_dbg);
+        }
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
@@ -5053,35 +5337,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             usr::close(ring, cons_fd);
             cons_fd = pfd;
         }
+        char pty_ctl[48]{};
+        size_t pcl = usr::cstr_len(argp + 6);
+        if (pcl > 5 && cmd_eq(argp + 6 + pcl - 5, "slave") && pcl < sizeof(pty_ctl)) {
+            for (size_t k = 0; k < pcl - 5; ++k) pty_ctl[k] = argp[6 + k];
+            size_t cp = usr::append_str(pty_ctl, pcl - 5, "ctl");
+            pty_ctl[cp] = '\0';
+        }
         sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
                  "krnl sh (type 'help' or 'exit')\n");
         for (;;) {
-            sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "$ ");
             char rx_cmd[128]{};
-            size_t rn = 0;
-            for (;;) {
-                shm_buf[2560] = '\0';
-                abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 120, 0, 90);
-                crd.flags = abi::kSqeFlagShm;
-                crd.aux[0] = static_cast<uint32_t>(shm_id);
-                crd.aux[1] = 1;
-                crd.offset = 2560;
-                int32_t r = abi::kErrAgain;
-                while (r == abi::kErrAgain) r = usr::ring_call(ring, crd);
-                if (r > 0 && shm_buf[2560] != '\0') {
-                    rn = 0;
-                    while (rn + 1 < sizeof(rx_cmd) && rn < static_cast<size_t>(r) &&
-                           shm_buf[2560 + rn] != '\0' && shm_buf[2560 + rn] != '\n' && shm_buf[2560 + rn] != '\r') {
-                        rx_cmd[rn] = shm_buf[2560 + rn];
-                        ++rn;
-                    }
-                    rx_cmd[rn] = '\0';
-                    break;
-                }
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
-            }
+            const size_t rn = read_interactive_line(ring, cons_fd, pty_ctl,
+                                                    static_cast<uint32_t>(shm_id), shm_buf, "$ ",
+                                                    rx_cmd, sizeof(rx_cmd));
             if (cmd_eq(rx_cmd, "exit") || cmd_eq(rx_cmd, "quit")) break;
-            if (rn > 0) run_cmd_chain(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, rx_cmd);
+            if (rn > 0) {
+                record_history(rx_cmd);
+                run_cmd_chain(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, rx_cmd);
+            }
         }
         usr::queue_close(ring, ticks_fd, 60);
         usr::queue_close(ring, cons_fd, 61);
@@ -5102,28 +5376,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
              "\n[sh] krnl planB interactive shell (type 'help', or 'exit' to shutdown)\n");
     for (;;) {
-        sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "krnl$ ");
-        char rx_cmd[128];
-        size_t rn = 0;
-        for (;;) {
-            shm_buf[2560] = '\0';
-            abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 120, 0, 90);
-            crd.flags = abi::kSqeFlagShm;
-            crd.aux[0] = static_cast<uint32_t>(shm_id);
-            crd.aux[1] = 1; // Blocking IRQ-driven line read in cons-srv
-            crd.offset = 2560;
-            usr::ring_call(ring, crd);
-            if (shm_buf[2560] != '\0') {
-                rn = 0;
-                while (rn + 1 < sizeof(rx_cmd) && shm_buf[2560 + rn] != '\0' &&
-                       shm_buf[2560 + rn] != '\n' && shm_buf[2560 + rn] != '\r') {
-                    rx_cmd[rn] = shm_buf[2560 + rn];
-                    ++rn;
-                }
-                rx_cmd[rn] = '\0';
-                break;
-            }
-        }
+        char rx_cmd[128]{};
+        const size_t rn = read_interactive_line(ring, cons_fd, "/dev/consctl",
+                                                static_cast<uint32_t>(shm_id), shm_buf, "krnl$ ",
+                                                rx_cmd, sizeof(rx_cmd));
         if (cmd_eq(rx_cmd, "exit") || cmd_eq(rx_cmd, "quit")) {
             sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
             break;
