@@ -68,12 +68,28 @@ constexpr uintptr_t kMgaCrtcData    = 0x1FD5;
 constexpr uintptr_t kMgaExtVgaIdx   = 0x1FDE;
 constexpr uintptr_t kMgaExtVgaData  = 0x1FDF;
 
-// G200 / G400 / G550 linear VRAM origin & 3D alpha/stencil control registers
+// G200 / G400 / G550 linear VRAM origin & 3D alpha/stencil control registers (mgaregs.h)
+constexpr uintptr_t kMgaAlphaStart  = 0x2C70;
+constexpr uintptr_t kMgaAlphaXInc   = 0x2C74;
+constexpr uintptr_t kMgaAlphaYInc   = 0x2C78;
 constexpr uintptr_t kMgaAlphaCtrl   = 0x2C7C;
 constexpr uintptr_t kMgaSrcOrg      = 0x2CB4;
 constexpr uintptr_t kMgaDstOrg      = 0x2CB8;
 constexpr uintptr_t kMgaStencil     = 0x2CC8;
 constexpr uintptr_t kMgaStencilCtl  = 0x2CCC;
+
+// MGAREG_ALPHACTRL bitfields (mesa-remeber mgaregs.h / mgastate.c)
+constexpr uint32_t kAcSrcOne           = 0x00000001u;
+constexpr uint32_t kAcSrcDstColor      = 0x00000002u;
+constexpr uint32_t kAcSrcSrcAlpha      = 0x00000004u;
+constexpr uint32_t kAcDstZero          = 0x00000000u;
+constexpr uint32_t kAcDstOne           = 0x00000010u;
+constexpr uint32_t kAcDstOmSrcAlpha    = 0x00000050u;
+constexpr uint32_t kAcAmodeAlphaChan   = 0x00000100u;
+constexpr uint32_t kAcAtEn             = 0x00001000u;
+constexpr uint32_t kAcAtModeAgte       = 0x0000E000u;
+constexpr uint32_t kAcAlphaSelFromTex  = 0x00000000u;
+constexpr uint32_t kAcAlphaSelDiffused = 0x01000000u;
 
 // MGA1064 integrated RAMDAC (indexed via 0x3C00 / 0x3C0A)
 constexpr uintptr_t kMgaDacIdx      = 0x3C00;
@@ -116,7 +132,8 @@ constexpr uintptr_t kMgaTDualStage1 = 0x2CFC;
 constexpr uint32_t kDwgILoad        = 0x00000009u;
 constexpr uint32_t kDwgAtypeZI      = 0x00000030u; // Gouraud-interpolated RGB + Z-test & Z-write
 constexpr uint32_t kDwgAtypeI       = 0x00000070u; // Gouraud-interpolated RGB, no Z-write
-constexpr uint32_t kDwgZModeZlt     = 0x00000400u; // Z < Zbuf passes depth test
+constexpr uint32_t kDwgZModeZlt     = 0x00000400u; // Z < Zbuf passes depth test (DC_zmode_zlt)
+constexpr uint32_t kDwgZModeZlte    = 0x00000500u; // Z <= Zbuf passes depth test (DC_zmode_zlte)
 constexpr uint32_t kDwgLinear       = 0x00000080u;
 constexpr uint32_t kDwgSolid        = 0x00000800u;
 constexpr uint32_t kDwgArZero       = 0x00001000u;
@@ -135,6 +152,9 @@ struct MgaDev {
     uint32_t  last_tex_off = 0xFFFFFFFFu;
     uint32_t  last_tex_w = 0;
     uint32_t  last_tex_h = 0;
+    uint32_t  state_flags = 0u;
+    uint32_t  sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
+    bool      scissor_active = false;
 };
 
 MgaDev g_mga{};
@@ -472,10 +492,57 @@ bool mga_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     return true;
 }
 
+uint32_t mga_build_alphactrl(const MgaDev* m, bool textured, uint32_t vtx_alpha) {
+    uint32_t ac = kAcAmodeAlphaChan;
+    if ((m->state_flags & 4u) != 0u) { // k3dStateBlend
+        if ((m->state_flags & 128u) != 0u) { // k3dStateBlendMul (DST_COLOR, ZERO)
+            ac |= kAcSrcDstColor | kAcDstZero;
+        } else if ((m->state_flags & 8u) != 0u) { // k3dStateBlendAdd (ONE, ONE)
+            ac |= kAcSrcOne | kAcDstOne;
+        } else { // standard SRC_ALPHA, 1 - SRC_ALPHA
+            ac |= kAcSrcSrcAlpha | kAcDstOmSrcAlpha;
+        }
+    } else {
+        ac |= kAcSrcOne | kAcDstZero;
+    }
+    if ((m->state_flags & 64u) != 0u) { // k3dStateAlphaTest (alpha >= 128)
+        ac |= kAcAtEn | kAcAtModeAgte | (128u << 16);
+    }
+    ac |= (textured && vtx_alpha == 255u) ? kAcAlphaSelFromTex : kAcAlphaSelDiffused;
+    return ac;
+}
+
+void mga_apply_clip(MgaDev* m, uint32_t pitch_px, bool allow_scissor) {
+    const bool want_sc = allow_scissor && ((m->state_flags & 16u) != 0u) && m->sc_w > 0u && m->sc_h > 0u;
+    if (!want_sc && !m->scissor_active) return;
+    uint32_t x0 = 0u, y0 = 0u, x1 = m->base.width, y1 = m->base.height;
+    if (want_sc) {
+        x0 = (m->sc_x < m->base.width) ? m->sc_x : (m->base.width > 0u ? m->base.width - 1u : 0u);
+        y0 = (m->sc_y < m->base.height) ? m->sc_y : (m->base.height > 0u ? m->base.height - 1u : 0u);
+        x1 = (m->sc_x + m->sc_w <= m->base.width) ? (m->sc_x + m->sc_w) : m->base.width;
+        y1 = (m->sc_y + m->sc_h <= m->base.height) ? (m->sc_y + m->sc_h) : m->base.height;
+        if (x1 <= x0) x1 = x0 + 1u;
+        if (y1 <= y0) y1 = y0 + 1u;
+    }
+    mga_fifo(m->mmio, 4);
+    w32_fast(m->mmio, kMgaCxBndry, (x0 & 0xFFFu) | (((x1 - 1u) & 0xFFFu) << 16));
+    w32_fast(m->mmio, kMgaYTop,    y0 * pitch_px);
+    w32_fast(m->mmio, kMgaYBot,    (y1 - 1u) * pitch_px);
+    m->scissor_active = want_sc;
+}
+
+void mga_hw_set_3d_state(FbDev* self, uint32_t state_flags,
+                         uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    m->state_flags = state_flags;
+    m->sc_x = sx; m->sc_y = sy; m->sc_w = sw; m->sc_h = sh;
+}
+
 bool mga_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (w == 0 || h == 0) return true;
+    mga_apply_clip(m, pitch_px, false);
     const uintptr_t mmio = m->mmio;
     mga_fifo(mmio, 8);
     w32(mmio, kMgaMAccess, 0x00000002u);
@@ -681,7 +748,11 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     const float fdx = cx - static_cast<float>(x0), fdy = cy - static_cast<float>(y0);
 
     const bool use_z = (z_vram_off != 0xFFFFFFFFu);
-    const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | kDwgZModeZlt) : kDwgAtypeI;
+    const uint32_t z_cmp = ((m->state_flags & 32u) != 0u) ? kDwgZModeZlte : kDwgZModeZlt;
+    const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
+    auto vtx_a = [](uint32_t c) -> uint32_t { const uint32_t a = (c >> 24) & 0xFFu; return a ? a : 255u; };
+    const uint32_t avg_a = (vtx_a(rgb0) + vtx_a(rgb1) + vtx_a(rgb2)) / 3u;
+    mga_apply_clip(m, pitch_px, true);
 
     const uintptr_t mmio = m->mmio;
     if (use_z) {
@@ -696,12 +767,15 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
         w32_fast(mmio, kMgaDr3,  clamp_zslope(dz_dy));
     }
 
-    mga_fifo(mmio, 16);
-    w32_fast(mmio, kMgaMAccess,   0x00000002u); // PW32 | ZW16
-    w32_fast(mmio, kMgaPitch,     pitch_px);
-    w32_fast(mmio, kMgaDstOrg,    dst_vram_off);
-    w32_fast(mmio, kMgaAlphaCtrl, 0x00000101u); // AC_src_one | AC_dst_zero | AC_amode_alpha_channel
-    w32_fast(mmio, kMgaDwgCtl,    kDwgTrap | z_bits | kDwgShiftZero | kDwgReplace);
+    mga_fifo(mmio, 20);
+    w32_fast(mmio, kMgaMAccess,    0x00000002u); // PW32 | ZW16
+    w32_fast(mmio, kMgaPitch,      pitch_px);
+    w32_fast(mmio, kMgaDstOrg,     dst_vram_off);
+    w32_fast(mmio, kMgaAlphaStart, avg_a << 15);
+    w32_fast(mmio, kMgaAlphaXInc,  0u);
+    w32_fast(mmio, kMgaAlphaYInc,  0u);
+    w32_fast(mmio, kMgaAlphaCtrl,  mga_build_alphactrl(m, false, avg_a));
+    w32_fast(mmio, kMgaDwgCtl,     kDwgTrap | z_bits | kDwgShiftZero | kDwgReplace);
     w32_fast(mmio, kMgaDr4,       clamp_c15(r0 + fdx * dr_dx + fdy * dr_dy));
     w32_fast(mmio, kMgaDr6,       clamp_cslope(dr_dx * kScale15));
     w32_fast(mmio, kMgaDr7,       clamp_cslope(dr_dy * kScale15));
@@ -806,7 +880,11 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t texctl = 0x02000006u | 0x00000100u | ((tex_w & 0x7FFu) << 9) | (is_g400 ? 0u : 0x20000000u);
 
     const bool use_z = (z_vram_off != 0xFFFFFFFFu);
-    const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | kDwgZModeZlt) : kDwgAtypeI;
+    const uint32_t z_cmp = ((m->state_flags & 32u) != 0u) ? kDwgZModeZlte : kDwgZModeZlt;
+    const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
+    auto vtx_a = [](uint32_t c) -> uint32_t { const uint32_t a = (c >> 24) & 0xFFu; return a ? a : 255u; };
+    const uint32_t avg_a = (vtx_a(rgb0) + vtx_a(rgb1) + vtx_a(rgb2)) / 3u;
+    mga_apply_clip(m, pitch_px, true);
 
     const uintptr_t mmio = m->mmio;
     if (m->last_tex_off != tex_vram_off || m->last_tex_w != tex_w || m->last_tex_h != tex_h) {
@@ -845,14 +923,17 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         w32_fast(mmio, kMgaDr3,  clamp_zslope(dz_dy));
     }
 
-    mga_fifo(mmio, 16);
-    w32_fast(mmio, kMgaMAccess, 0x00000002u); // PW32 | ZW16
-    w32_fast(mmio, kMgaPitch, pitch_px);
-    w32_fast(mmio, kMgaSrcOrg, dst_vram_off);
-    w32_fast(mmio, kMgaDstOrg, dst_vram_off);
-    w32_fast(mmio, kMgaFCol, 0u);
-    w32_fast(mmio, kMgaAlphaCtrl, 0x00000101u); // AC_src_one | AC_dst_zero | AC_amode_alpha_channel | AC_alphasel_fromtex
-    w32_fast(mmio, kMgaDwgCtl, kDwgTexTrap | z_bits | kDwgShiftZero | kDwgReplace);
+    mga_fifo(mmio, 20);
+    w32_fast(mmio, kMgaMAccess,    0x00000002u); // PW32 | ZW16
+    w32_fast(mmio, kMgaPitch,      pitch_px);
+    w32_fast(mmio, kMgaSrcOrg,     dst_vram_off);
+    w32_fast(mmio, kMgaDstOrg,     dst_vram_off);
+    w32_fast(mmio, kMgaFCol,       0u);
+    w32_fast(mmio, kMgaAlphaStart, avg_a << 15);
+    w32_fast(mmio, kMgaAlphaXInc,  0u);
+    w32_fast(mmio, kMgaAlphaYInc,  0u);
+    w32_fast(mmio, kMgaAlphaCtrl,  mga_build_alphactrl(m, true, avg_a));
+    w32_fast(mmio, kMgaDwgCtl,     kDwgTexTrap | z_bits | kDwgShiftZero | kDwgReplace);
     w32_fast(mmio, kMgaDr4,  clamp_c15(p0.r + fdx * dr_dx + fdy * dr_dy));
     w32_fast(mmio, kMgaDr6,  clamp_cslope(dr_dx * kScale15));
     w32_fast(mmio, kMgaDr7,  clamp_cslope(dr_dy * kScale15));
@@ -922,6 +1003,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.base.hw_clear_z16       = mga_hw_clear_z16;
     m.base.hw_draw_gouraud_tri = mga_hw_draw_gouraud_tri;
     m.base.hw_draw_tex_tri     = mga_hw_draw_tex_tri;
+    m.base.hw_set_3d_state     = mga_hw_set_3d_state;
 
     // Check if the bootloader already initialized a 32-bpp VBE mode so we adopt it seamlessly.
     abi::FbBootInfo binfo{};
