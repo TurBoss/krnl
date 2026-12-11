@@ -26,6 +26,7 @@ struct HidDev {
 
 HidDev* probe_ps2(abi::IoRing& ring);
 HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 HidDev* probe_hid(abi::IoRing& ring);
 
 } // namespace hid

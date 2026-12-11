@@ -233,9 +233,11 @@ $(TARGET): $(HAL_OBJS) $(KERN_LIB)
 	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(HAL_OBJS) $(KERN_LIB)
 
 run: $(TARGET) $(DISK_IMG)
+	@rm -f $(ESP_DIR)/NvVars
 	$(QEMU) $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
 
 run-kvm: $(TARGET) $(DISK_IMG)
+	@rm -f $(ESP_DIR)/NvVars
 	$(QEMU) -enable-kvm -cpu host $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
 
 else
@@ -532,7 +534,8 @@ $(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/ring_client.h include/abi
 HID_DRV_OBJS := \
 	$(USER_DIR)/hid_probe.o \
 	$(USER_DIR)/hid_ps2.o \
-	$(USER_DIR)/hid_virtio.o
+	$(USER_DIR)/hid_virtio.o \
+	$(USER_DIR)/hid_xhci.o
 
 $(USER_DIR)/hid_probe.o: hid/drivers/probe.cc hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
@@ -543,6 +546,10 @@ $(USER_DIR)/hid_ps2.o: hid/drivers/ps2/driver.cc hid/drivers/hid_drv.h include/a
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
 $(USER_DIR)/hid_virtio.o: hid/drivers/virtio-input/driver.cc hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
+
+$(USER_DIR)/hid_xhci.o: hid/drivers/xhci/driver.cc hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 

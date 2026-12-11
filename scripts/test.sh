@@ -379,7 +379,7 @@ done
 echo "PASS (smp4)"
 
 echo "=== Testing x86_64 UEFI Q35 (ACPI MADT + IOAPIC + AHCI + GOP) ==="
-rm -f build/test-disk.img
+rm -f build/test-disk.img build/x86_64-efi/esp/NvVars
 make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
 q35_out="$(timeout 20 qemu-system-x86_64 -machine q35 -smp 2 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
@@ -425,5 +425,26 @@ do
     fi
 done
 echo "PASS (nvme)"
+
+echo "=== Testing xHCI USB 3.0 + USB HID Keyboard (x86, zero-BootInfo) ==="
+rm -f build/test-disk.img
+make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+xhci_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device virtio-blk-pci,drive=hd0,disable-modern=on \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
+    -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 \
+    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+for pat in \
+    '\[sh\] hid_input OK \(drv=xhci-usb kbd=A mouse=5,2,L\)' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${xhci_out}"; then
+        echo "FAIL (xhci): missing expected pattern: ${pat}"
+        echo "${xhci_out}"
+        exit 1
+    fi
+done
+echo "PASS (xhci)"
 
 echo "=== ALL TARGETS PASSED ==="
