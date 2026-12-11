@@ -228,24 +228,28 @@ void timer_set_next(uint64_t deadline_ticks) {
     asm volatile("ecall" : "+r"(a0) : "r"(a6), "r"(a7) : "memory");
 }
 
+hal::AspaceId g_loaded_aspace[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+
 uint64_t make_pte(uintptr_t phys, uint64_t flags) {
     return ((static_cast<uint64_t>(phys) >> 12) << 10) | flags;
 }
 
 void init_sv39_mmu() {
-    // L2[0]: 1 GiB MMIO [0x00000000, 0x40000000), supervisor-only (U=0).
-    g_kern_l2[0] = make_pte(0x00000000, kPteV | kPteR | kPteW | kPteA | kPteD);
+    constexpr uint64_t kPteG = 1ULL << 5; // Global mapping (preserved across ASID switches)
+    // L2[0]: 1 GiB MMIO [0x00000000, 0x40000000), supervisor-only (U=0, G=1).
+    g_kern_l2[0] = make_pte(0x00000000, kPteV | kPteR | kPteW | kPteG | kPteA | kPteD);
     // L2[2]: 1 GiB RAM [0x80000000, 0xc0000000), 2 MiB supervisor-only pages (skipping OpenSBI at L1[0]).
     g_kern_l2[2] = make_pte(reinterpret_cast<uintptr_t>(g_kern_l1), kPteV);
     for (size_t i = 1; i < 64; ++i) { // 126 MiB RAM identity-mapped for kernel + phys_write
         g_kern_l1[i] = make_pte(0x80000000ULL + i * 0x200000ULL,
-                                kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
+                                kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD);
     }
 
     g_kernel_satp = kSatpModeSv39 | (reinterpret_cast<uintptr_t>(g_kern_l2) >> 12);
     asm volatile("sfence.vma" ::: "memory");
     asm volatile("csrw satp, %0" : : "r"(g_kernel_satp) : "memory");
     asm volatile("sfence.vma" ::: "memory");
+    g_loaded_aspace[current_cpu_id() & 1u] = 0;
 }
 
 hal::AspaceId aspace_create() {
@@ -271,7 +275,10 @@ void aspace_destroy(hal::AspaceId aspace) {
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_l0[slot][i] = 0;
     g_aspace_used[slot] = false;
-    asm volatile("sfence.vma" ::: "memory");
+    if (g_loaded_aspace[0] == aspace) g_loaded_aspace[0] = 0xFFFFFFFFu;
+    if (g_loaded_aspace[1] == aspace) g_loaded_aspace[1] = 0xFFFFFFFFu;
+    const uint64_t asid = aspace;
+    asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
@@ -281,9 +288,10 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     const size_t slot = aspace - 1;
     const size_t idx = (va - kUserVirtBase) >> 12;
+    const uint64_t asid = aspace;
     if (flags == 0) {
         g_aspace_l0[slot][idx] = 0;
-        asm volatile("sfence.vma" ::: "memory");
+        asm volatile("sfence.vma %0, %1" : : "r"(va), "r"(asid) : "memory");
         return true;
     }
 
@@ -293,18 +301,25 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (flags & hal::kMapExec)  pte_flags |= kPteX;
 
     g_aspace_l0[slot][idx] = make_pte(static_cast<uintptr_t>(pa), pte_flags);
-    asm volatile("sfence.vma" ::: "memory");
+    asm volatile("sfence.vma %0, %1" : : "r"(va), "r"(asid) : "memory");
     return true;
 }
 
 void aspace_switch(hal::AspaceId aspace) {
+    const uint32_t cpu = current_cpu_id() & 1u;
+    if (g_loaded_aspace[cpu] == aspace) return;
+    g_loaded_aspace[cpu] = aspace;
     uint64_t satp = g_kernel_satp;
     if (aspace > 0 && aspace <= kMaxAspaces) {
         const size_t slot = aspace - 1;
         satp = kSatpModeSv39 | (static_cast<uint64_t>(aspace) << 44) |
                (reinterpret_cast<uintptr_t>(g_aspace_l2[slot]) >> 12);
     }
-    asm volatile("csrw satp, %0; sfence.vma" : : "r"(satp) : "memory");
+    asm volatile("csrw satp, %0" : : "r"(satp) : "memory");
+    if (cpu != (g_boot_hart & 1u) && aspace > 0) {
+        const uint64_t asid = aspace;
+        asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
+    }
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {

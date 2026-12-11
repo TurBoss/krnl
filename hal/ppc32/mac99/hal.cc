@@ -221,12 +221,13 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         }
     }
     // Insert into primary PTEG, falling back to secondary PTEG (H=1) if primary is full.
+    // Fresh PTE inserts never had a cached valid TLB entry, so eieio+sync suffices (no tlbie).
     for (size_t i = 0; i < 8; ++i) {
         if ((pteg0[i * 2] & (1u << 31)) == 0) {
             pteg0[i * 2 + 1] = pte1;
             asm volatile("eieio" ::: "memory");
             pteg0[i * 2] = pte0_pri;
-            asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
+            asm volatile("sync" ::: "memory");
             return true;
         }
     }
@@ -235,14 +236,18 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
             pteg1[i * 2 + 1] = pte1;
             asm volatile("eieio" ::: "memory");
             pteg1[i * 2] = pte0_sec;
-            asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
+            asm volatile("sync" ::: "memory");
             return true;
         }
     }
     return false;
 }
 
+hal::AspaceId g_loaded_aspace = 0xFFFFFFFFu;
+
 void aspace_switch(hal::AspaceId aspace) {
+    if (g_loaded_aspace == aspace) return;
+    g_loaded_aspace = aspace;
     // Switch Segment Register 1 (0x10000000..0x1FFFFFFF) to VSID = aspace * 31.
     const uint32_t sr1 = (1u << 29) | ((aspace * 31u) & 0xFFFFFFu); // Kp=1 (user accessible via PP=2)
     asm volatile("mtsr 1, %0; isync" : : "r"(sr1) : "memory");

@@ -203,23 +203,47 @@ alignas(4096) uint64_t g_aspace_pdpt[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pd[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pt[kMaxAspaces][512];
 uint8_t g_aspace_used[kMaxAspaces];
+uint8_t g_pcid_dirty[kMaxAspaces];
+hal::AspaceId g_loaded_aspace[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+bool g_nxe_enabled = false;
+bool g_pcid_enabled = false;
 
 void init_paging() {
     constexpr uint64_t kPresent = 1ULL << 0;
     constexpr uint64_t kRw      = 1ULL << 1;
     constexpr uint64_t kPcd     = 1ULL << 4;
     constexpr uint64_t kPs2M    = 1ULL << 7;
+    constexpr uint64_t kGlobal  = 1ULL << 8;
+
+    // Cache IA32_EFER.NXE once instead of running rdmsr on every aspace_map_page.
+    uint32_t efer_lo = 0, efer_hi = 0;
+    asm volatile("rdmsr" : "=a"(efer_lo), "=d"(efer_hi) : "c"(0xC0000080u));
+    g_nxe_enabled = (efer_lo & (1u << 11)) != 0;
+
+    // Probe CPUID.01H for PCID (ECX[17]); PGE (EDX[13]) is architectural on x86_64.
+    uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    const bool has_pcid = (ecx & (1u << 17)) != 0;
 
     g_kern_pml4[0] = reinterpret_cast<uint64_t>(&g_kern_pdpt[0]) | kPresent | kRw;
     for (uint64_t g = 0; g < 4; ++g) {
         g_kern_pdpt[g] = reinterpret_cast<uint64_t>(&g_kern_pd[g][0]) | kPresent | kRw;
         for (uint64_t i = 0; i < 512; ++i) {
-            g_kern_pd[g][i] = ((g << 30) | (i << 21)) | kPresent | kRw | kPs2M;
+            g_kern_pd[g][i] = ((g << 30) | (i << 21)) | kPresent | kRw | kPs2M | kGlobal;
         }
     }
     // Mark Local APIC MMIO 2 MiB window (0xFEE00000) uncacheable (PCD).
     g_kern_pd[3][(0xFEE00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
+    uint64_t cr4 = 0;
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 7); // CR4.PGE (preserve kernel global TLB entries across CR3 switches)
+    if (has_pcid) {
+        cr4 |= (1ULL << 17); // CR4.PCIDE (zero-flush CR3 switch via PCID + NOFLUSH bit 63)
+        g_pcid_enabled = true;
+    }
+    asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    g_loaded_aspace[0] = 0;
 }
 
 hal::AspaceId aspace_create() {
@@ -242,6 +266,7 @@ hal::AspaceId aspace_create() {
     g_aspace_pml4[slot][0] = reinterpret_cast<uint64_t>(&g_aspace_pdpt[slot][0]) | kPresent | kRw | kUser;
     g_aspace_pdpt[slot][64] = reinterpret_cast<uint64_t>(&g_aspace_pd[slot][0]) | kPresent | kRw | kUser;
     g_aspace_pd[slot][0] = reinterpret_cast<uint64_t>(&g_aspace_pt[slot][0]) | kPresent | kRw | kUser;
+    g_pcid_dirty[slot] = 1;
     return static_cast<hal::AspaceId>(slot + 1);
 }
 
@@ -249,8 +274,13 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_pt[slot][i] = 0;
+    g_pcid_dirty[slot] = 1;
+    if (g_loaded_aspace[0] == aspace) g_loaded_aspace[0] = 0xFFFFFFFFu;
+    if (g_loaded_aspace[1] == aspace) g_loaded_aspace[1] = 0xFFFFFFFFu;
     __atomic_clear(&g_aspace_used[slot], __ATOMIC_RELEASE);
 }
+
+hal::CpuId current_cpu_id();
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
@@ -258,33 +288,49 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
     const size_t slot = aspace - 1;
+    const uint32_t cpu = current_cpu_id() & 1u;
     if (flags == 0) {
         g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = 0;
-        asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+        if (g_loaded_aspace[cpu] == aspace) {
+            asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+        } else if (g_pcid_enabled) {
+            g_pcid_dirty[slot] = 1;
+        }
         return true;
     }
 
     uint64_t pte = pa | (1ULL << 0) | (1ULL << 2); // Present | User
     if (flags & hal::kMapWrite) pte |= (1ULL << 1);
     if (flags & hal::kMapDevice) pte |= (1ULL << 4); // PCD
-    // Set NX (bit 63) only if IA32_EFER.NXE (bit 11) is enabled by firmware/CPU.
-    if ((flags & hal::kMapExec) == 0) {
-        uint32_t efer_lo = 0, efer_hi = 0;
-        asm volatile("rdmsr" : "=a"(efer_lo), "=d"(efer_hi) : "c"(0xC0000080u));
-        if (efer_lo & (1u << 11)) {
-            pte |= (1ULL << 63);
-        }
+    if ((flags & hal::kMapExec) == 0 && g_nxe_enabled) {
+        pte |= (1ULL << 63);
     }
 
     g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = pte;
-    asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    if (g_loaded_aspace[cpu] == aspace) {
+        asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    } else if (g_pcid_enabled) {
+        g_pcid_dirty[slot] = 1;
+    }
     return true;
 }
 
 void aspace_switch(hal::AspaceId aspace) {
+    const uint32_t cpu = current_cpu_id() & 1u;
+    if (g_loaded_aspace[cpu] == aspace) return;
+    g_loaded_aspace[cpu] = aspace;
     uint64_t cr3 = reinterpret_cast<uint64_t>(&g_kern_pml4[0]);
     if (aspace > 0 && aspace <= kMaxAspaces) {
-        cr3 = reinterpret_cast<uint64_t>(&g_aspace_pml4[aspace - 1][0]);
+        const size_t slot = aspace - 1;
+        cr3 = reinterpret_cast<uint64_t>(&g_aspace_pml4[slot][0]);
+        if (g_pcid_enabled && cpu == 0) {
+            cr3 |= static_cast<uint64_t>(aspace);
+            if (!g_pcid_dirty[slot]) {
+                cr3 |= (1ULL << 63); // NOFLUSH: keep cached TLB entries for this PCID
+            } else {
+                g_pcid_dirty[slot] = 0;
+            }
+        }
     }
     asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }

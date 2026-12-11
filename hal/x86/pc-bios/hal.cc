@@ -208,26 +208,37 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
     }
 }
 
+hal::AspaceId g_loaded_aspace = 0xFFFFFFFFu;
+
 void init_paging_pse() {
     constexpr uint32_t kPdePresent = 1u << 0;
     constexpr uint32_t kPdeRw      = 1u << 1;
     constexpr uint32_t kPdePs4M    = 1u << 7;
+    constexpr uint32_t kPdeGlobal  = 1u << 8;
 
-    // Identity-map [0, 128 MiB) as Ring-0-only 4 MiB PSE pages (covers kernel + all PMM RAM).
+    // Probe CPUID.01H:EDX[13] (PGE) so kernel 4 MiB pages stay pinned across CR3 switches.
+    uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    const bool has_pge = (edx & (1u << 13)) != 0;
+    const uint32_t gbit = has_pge ? kPdeGlobal : 0u;
+
+    // Identity-map [0, 128 MiB) as Ring-0-only 4 MiB PSE+Global pages (covers kernel + all PMM RAM).
     for (uint32_t i = 0; i < 32; ++i) {
-        g_kern_pd[i] = (i * 0x00400000u) | kPdePresent | kPdeRw | kPdePs4M;
+        g_kern_pd[i] = (i * 0x00400000u) | kPdePresent | kPdeRw | kPdePs4M | gbit;
     }
 
     const uint32_t pd_phys = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
+    const uint32_t cr4_bits = has_pge ? 0x00000090u : 0x00000010u; // PSE | (PGE)
     asm volatile(
         "mov %0, %%cr3\n"
         "mov %%cr4, %%eax\n"
-        "or $0x00000010, %%eax\n"
+        "or %1, %%eax\n"
         "mov %%eax, %%cr4\n"
         "mov %%cr0, %%eax\n"
         "or $0x80000000, %%eax\n"
         "mov %%eax, %%cr0\n"
-        : : "r"(pd_phys) : "eax", "memory");
+        : : "r"(pd_phys), "r"(cr4_bits) : "eax", "memory");
+    g_loaded_aspace = 0;
 }
 
 hal::AspaceId aspace_create() {
@@ -251,6 +262,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 1024; ++i) g_aspace_pt[slot][i] = 0;
+    if (g_loaded_aspace == aspace) g_loaded_aspace = 0xFFFFFFFFu;
     g_aspace_used[slot] = false;
 }
 
@@ -262,7 +274,9 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     const size_t slot = aspace - 1;
     if (flags == 0) {
         g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = 0;
-        asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+        if (g_loaded_aspace == aspace) {
+            asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+        }
         return true;
     }
 
@@ -271,11 +285,15 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (flags & hal::kMapDevice) pte |= (1u << 4); // PCD (cache disable)
 
     g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = pte;
-    asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    if (g_loaded_aspace == aspace) {
+        asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    }
     return true;
 }
 
 void aspace_switch(hal::AspaceId aspace) {
+    if (g_loaded_aspace == aspace) return;
+    g_loaded_aspace = aspace;
     uint32_t cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
     if (aspace > 0 && aspace <= kMaxAspaces) {
         cr3 = reinterpret_cast<uint32_t>(&g_aspace_pd[aspace - 1][0]);

@@ -165,14 +165,43 @@ hal::AspaceId aspace_create() {
     return hal::kInvalidAspace;
 }
 
+hal::AspaceId g_loaded_aspace = hal::kInvalidAspace;
+
 void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == hal::kInvalidAspace || aspace > kMaxAspaces) return;
     for (size_t p = 0; p < 1024; ++p) g_aspace_pt[aspace][p] = 0;
-    tlb_init();
-    if (g_current_aspace != hal::kInvalidAspace) {
-        const uint64_t entry_hi = static_cast<uint64_t>(g_current_aspace);
-        asm volatile("dmtc0 %0, $10; nop; nop" : : "r"(entry_hi) : "memory");
+    // Targeted per-ASID TLB invalidation (preserves TLB entries of all other active processes).
+    uint64_t saved_hi = 0;
+    asm volatile("dmfc0 %0, $10" : "=r"(saved_hi));
+    for (uint32_t idx = 0; idx < 48; ++idx) {
+        uint64_t ehi = 0;
+        asm volatile(
+            "mtc0 %1, $0\n"
+            "nop; nop\n"
+            "tlbr\n"
+            "nop; nop\n"
+            "dmfc0 %0, $10\n"
+            : "=r"(ehi)
+            : "r"(idx)
+            : "memory");
+        if ((ehi & 0xFFULL) == static_cast<uint64_t>(aspace)) {
+            const uint64_t dummy_hi = 0xFFFFFFFF80000000ULL + (static_cast<uint64_t>(idx) << 13);
+            const uint64_t zero = 0;
+            asm volatile(
+                "dmtc0 %0, $10\n"
+                "dmtc0 %1, $2\n"
+                "dmtc0 %1, $3\n"
+                "nop; nop\n"
+                "tlbwi\n"
+                "nop; nop\n"
+                :
+                : "r"(dummy_hi), "r"(zero)
+                : "memory");
+        }
     }
+    asm volatile("dmtc0 %0, $10; nop; nop" : : "r"(saved_hi) : "memory");
+    if (g_current_aspace == aspace) g_current_aspace = hal::kInvalidAspace;
+    if (g_loaded_aspace == aspace) g_loaded_aspace = hal::kInvalidAspace;
     g_aspace_used[aspace - 1] = false;
 }
 
@@ -229,6 +258,8 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 void aspace_switch(hal::AspaceId aspace) {
     if (aspace == hal::kInvalidAspace || aspace > kMaxAspaces) return;
     g_current_aspace = aspace;
+    if (g_loaded_aspace == aspace) return;
+    g_loaded_aspace = aspace;
     const uint64_t entry_hi = static_cast<uint64_t>(aspace);
     asm volatile("dmtc0 %0, $10; nop; nop" : : "r"(entry_hi) : "memory");
 }

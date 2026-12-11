@@ -200,7 +200,7 @@ hal_ap_trampoline_start:
     mov %ax, %gs
 
     mov %cr4, %eax
-    or $0x20, %eax        /* CR4.PAE */
+    or $0xA0, %eax        /* CR4.PAE | CR4.PGE */
     mov %eax, %cr4
 
     mov 0x8F00, %eax      /* CR3 (kernel PML4 < 4 GiB) */

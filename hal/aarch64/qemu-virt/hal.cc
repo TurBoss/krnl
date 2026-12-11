@@ -228,8 +228,10 @@ constexpr uint64_t kApEl0Rw   = 1ULL << 6;
 constexpr uint64_t kApEl0Ro   = 3ULL << 6;
 constexpr uint64_t kShInner   = 3ULL << 8;
 constexpr uint64_t kAf        = 1ULL << 10;
+constexpr uint64_t kNg        = 1ULL << 11; // Non-Global (tagged by TTBR0_EL1.ASID)
 constexpr uint64_t kPxn       = 1ULL << 53;
 constexpr uint64_t kUxn       = 1ULL << 54;
+hal::AspaceId g_loaded_aspace[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
 
 void init_aarch64_mmu() {
     g_kern_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
@@ -279,7 +281,10 @@ void aspace_destroy(hal::AspaceId aspace) {
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_l3[slot][i] = 0;
     g_aspace_used[slot] = false;
-    asm volatile("dsb ish; tlbi vmalle1; dsb ish; isb" ::: "memory");
+    if (g_loaded_aspace[0] == aspace) g_loaded_aspace[0] = 0xFFFFFFFFu;
+    if (g_loaded_aspace[1] == aspace) g_loaded_aspace[1] = 0xFFFFFFFFu;
+    const uint64_t arg = static_cast<uint64_t>(aspace) << 48;
+    asm volatile("dsb ishst; tlbi aside1is, %0; dsb ish; isb" : : "r"(arg) : "memory");
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
@@ -289,29 +294,34 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     const size_t slot = aspace - 1;
     const size_t idx = (va - kUserVirtBase) >> 12;
+    const uint64_t tlbi_arg = (static_cast<uint64_t>(aspace) << 48) |
+                              ((static_cast<uint64_t>(va) >> 12) & 0xFFFFFFFFFFFULL);
     if (flags == 0) {
         g_aspace_l3[slot][idx] = 0;
-        asm volatile("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
+        asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
         return true;
     }
 
     uint64_t attr = (flags & hal::kMapDevice) ? kAttrDev : (kAttrNorm | kShInner);
     uint64_t ap = (flags & hal::kMapWrite) ? kApEl0Rw : kApEl0Ro;
-    uint64_t pte = pa | kDescValid | kDescPage | attr | ap | kAf;
+    uint64_t pte = pa | kDescValid | kDescPage | attr | ap | kAf | kNg;
     if ((flags & hal::kMapExec) == 0) pte |= kUxn | kPxn;
 
     g_aspace_l3[slot][idx] = pte;
-    asm volatile("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
+    asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
     return true;
 }
 
 void aspace_switch(hal::AspaceId aspace) {
+    const uint32_t cpu = current_cpu_id() & 1u;
+    if (g_loaded_aspace[cpu] == aspace) return;
+    g_loaded_aspace[cpu] = aspace;
     uint64_t ttbr = reinterpret_cast<uint64_t>(&g_kern_l1[0]);
     if (aspace > 0 && aspace <= kMaxAspaces) {
         const size_t slot = aspace - 1;
         ttbr = (static_cast<uint64_t>(aspace) << 48) | reinterpret_cast<uint64_t>(&g_aspace_l1[slot][0]);
     }
-    asm volatile("msr ttbr0_el1, %0; isb; tlbi vmalle1; dsb ish; isb" : : "r"(ttbr) : "memory");
+    asm volatile("msr ttbr0_el1, %0; isb" : : "r"(ttbr) : "memory");
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {

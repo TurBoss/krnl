@@ -4851,6 +4851,9 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
     }
     intptr_t processed = 0;
     bool should_resched = false;
+    bool notify_exit = false;
+    uint32_t exit_tid = 0;
+    uint32_t exit_code = 0;
     while (ring.sq_head != ring.sq_tail && !should_resched) {
         const abi::Sqe sqe = ring.sq[ring.sq_head & ring.mask];
         ++ring.sq_head;
@@ -4998,13 +5001,9 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
         } else if (op == abi::OpCode::kExit) {
             t->state = TaskState::kExited;
             if (!t->is_server && t->id != 100) {
-                g_ic_to_core0.push(InterCoreMsg{
-                    .kind = 7, // kTaskExited
-                    .from_cpu = 1,
-                    .payload = t->id,
-                    .reserved = sqe.op_flags,
-                });
-                g_hal->ipi_send(g_boot->boot_cpu_id);
+                notify_exit = true;
+                exit_tid = t->id;
+                exit_code = sqe.op_flags;
             }
             should_resched = true;
         } else {
@@ -5015,7 +5014,20 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
         ++ring.cq_tail;
         ++processed;
     }
-    g_hal->copy_to_user(ring_user_addr, &ring, sizeof(ring));
+    if (t->state != TaskState::kExited) {
+        g_hal->copy_to_user(ring_user_addr, &ring, sizeof(ring));
+    }
+    if (notify_exit) {
+        // Switch Core 1 off t->aspace before notifying Core 0 to destroy it, then schedule.
+        g_hal->aspace_switch(0);
+        g_ic_to_core0.push(InterCoreMsg{
+            .kind = 7, // kTaskExited
+            .from_cpu = 1,
+            .payload = exit_tid,
+            .reserved = exit_code,
+        });
+        g_hal->ipi_send(g_boot->boot_cpu_id);
+    }
     if (should_resched) {
         c1_schedule_next();
     }
