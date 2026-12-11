@@ -274,12 +274,12 @@ struct PciDevice {
     char     driver[24];
 };
 
-constexpr size_t kMaxPciDevices = 24;
+constexpr size_t kMaxPciDevices = 48;
 PciDevice g_pci_devs[kMaxPciDevices];
 size_t g_pci_dev_count = 0;
 
 void enumerate_pci_bus_num(uint8_t bus) {
-    if (!g_hal || !g_hal->pci_read32 || bus >= 16) return;
+    if (!g_hal || !g_hal->pci_read32) return;
     for (uint8_t slot = 0; slot < 32 && g_pci_dev_count < kMaxPciDevices; ++slot) {
         const uint32_t id0 = g_hal->pci_read32(bus, slot, 0, abi::kPciRegVendorId);
         const uint16_t v0 = static_cast<uint16_t>(id0 & 0xFFFFu);
@@ -381,7 +381,7 @@ void enumerate_pci_bus_num(uint8_t bus) {
             // Recurse into PCI-to-PCI / PCIe Root Port bridges (Header Type 1, class 06:04).
             if (hdr_type == 1 && d.cls == 0x06u && d.sub == 0x04u) {
                 const uint8_t sec_bus = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, func, 0x18) >> 8) & 0xFFu);
-                if (sec_bus > bus && sec_bus < 16) {
+                if (sec_bus > bus) {
                     enumerate_pci_bus_num(sec_bus);
                 }
             }
@@ -2171,7 +2171,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(copy_len);
     }
     if (fd.kind == FdKind::kDevPci) {
-        char buf[1024];
+        static char buf[4096];
         size_t pos = 0;
         auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
         auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };

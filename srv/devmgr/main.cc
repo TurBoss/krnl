@@ -119,7 +119,7 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
         report[report_len] = '\0';
         return;
     }
-    char pci_buf[1024]{};
+    static char pci_buf[4096];
     const int32_t n = usr::p9_read(ring, fd, pci_buf, sizeof(pci_buf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 58));
     if (n <= 0) {
@@ -303,7 +303,7 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
 int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (fd < 0) return -1;
-    char pci_buf[1024]{};
+    static char pci_buf[4096];
     const int32_t n = usr::p9_read(ring, fd, pci_buf, sizeof(pci_buf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 116));
     if (n <= 0) return -1;

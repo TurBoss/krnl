@@ -642,6 +642,18 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
         return;
     }
+    if (cmd_eq(path, "/dev/pci")) {
+        static char pbuf[4096];
+        const int32_t pn = usr::p9_read(ring, fd, pbuf, sizeof(pbuf) - 1);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
+        if (pn > 0) {
+            pbuf[pn] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+            sh_print(ring, cons_fd, shm_id, shm_buf, pbuf);
+            if (pbuf[pn - 1] != '\n') sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+        }
+        return;
+    }
     char* buf = shm_buf + 2560;
     buf[0] = '\0';
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 512, 0, 51);
@@ -6388,6 +6400,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/ls");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mounts");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/bus");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/pci");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/version");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello tmpfs > /tmp/note");

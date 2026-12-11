@@ -62,7 +62,7 @@ NicDev* probe_nic(abi::IoRing& ring) {
     // 2. Zero-BootInfo PCI discovery via /dev/pci against the registered driver table.
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (pfd < 0) return nullptr;
-    char pbuf[1024]{};
+    static char pbuf[4096];
     const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
     if (pn <= 0) return nullptr;
