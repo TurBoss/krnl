@@ -505,6 +505,9 @@ struct Task {
     uint8_t pending_ipc_svc;
     uint8_t pending_ipc_op;
     uint32_t pending_open_flags;
+    int32_t chain_fd_plus1;
+    int32_t chain_err;
+    bool chain_failed;
     hal::VirtAddr heap_next;
     uint64_t sleep_until_tick;
     uint64_t alarm_tick;
@@ -5032,6 +5035,72 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     return nullptr;
 }
 
+int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& raw_sqe, bool* should_resched, bool* retry_in_place) {
+    *retry_in_place = false;
+    abi::Sqe sqe = raw_sqe;
+    const bool linked = (sqe.flags & abi::kSqeFlagLink) != 0;
+    const bool use_last_fd = (sqe.flags & abi::kSqeFlagLastFd) != 0;
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+
+    if (t->chain_failed) {
+        int32_t res = t->chain_err;
+        if (op == abi::OpCode::kClose && use_last_fd && t->chain_fd_plus1 > 0) {
+            sqe.handle = static_cast<uint32_t>(t->chain_fd_plus1 - 1);
+            res = dispatch_sqe(t, sqe, should_resched);
+            if (res == abi::kErrAgain && *should_resched) {
+                *retry_in_place = true;
+                return res;
+            }
+            t->chain_fd_plus1 = 0;
+        }
+        if (!linked) {
+            t->chain_failed = false;
+            t->chain_err = 0;
+            t->chain_fd_plus1 = 0;
+        }
+        return res;
+    }
+
+    int32_t res = abi::kErrOk;
+    if (use_last_fd) {
+        if (t->chain_fd_plus1 <= 0) {
+            res = abi::kErrBadFd;
+        } else {
+            sqe.handle = static_cast<uint32_t>(t->chain_fd_plus1 - 1);
+            res = dispatch_sqe(t, sqe, should_resched);
+        }
+    } else {
+        res = dispatch_sqe(t, sqe, should_resched);
+    }
+
+    if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd)) {
+        *retry_in_place = true;
+        return res;
+    }
+
+    if (op == abi::OpCode::kOpen && linked) {
+        if (res >= 0) {
+            t->chain_fd_plus1 = res + 1;
+        } else {
+            t->chain_fd_plus1 = 0;
+            t->chain_failed = true;
+            t->chain_err = res;
+        }
+    } else if (res < 0 && linked) {
+        t->chain_failed = true;
+        t->chain_err = res;
+    }
+    if (op == abi::OpCode::kClose && use_last_fd) {
+        t->chain_fd_plus1 = 0;
+    }
+    if (!linked) {
+        t->chain_failed = false;
+        t->chain_err = 0;
+        t->chain_fd_plus1 = 0;
+    }
+    return res;
+}
+
 intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     Task* t = current_task();
 
@@ -5084,11 +5153,16 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             }
 
             int32_t res = 0;
+            bool retry_in_place = false;
             if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
                 res = handle_fork(t, ring_user_addr, &forked_child);
                 fork_cq_idx = k_ring->cq_tail & k_ring->mask;
             } else {
-                res = dispatch_sqe(t, sqe, &should_resched);
+                res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
+            }
+            if (retry_in_place) {
+                --k_ring->sq_head;
+                break;
             }
 
             k_ring->cq[k_ring->cq_tail & k_ring->mask] = abi::Cqe{
@@ -5197,11 +5271,16 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         }
 
         int32_t res = 0;
+        bool retry_in_place = false;
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
             res = handle_fork(t, ring_user_addr, &forked_child);
             fork_local_idx = processed;
         } else {
-            res = dispatch_sqe(t, sqe, &should_resched);
+            res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
+        }
+        if (retry_in_place) {
+            --hdr.sq_head;
+            break;
         }
 
         cq_local[processed++] = abi::Cqe{

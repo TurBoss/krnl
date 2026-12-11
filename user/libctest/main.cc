@@ -189,5 +189,45 @@ extern "C" int main(void) {
         }
     }
 
-    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok) ? 0 : 1;
+    // 8. Batched readfile/writefile (kernel attr file, IPC small/large files, dirfd, ENOENT cancel).
+    bool rf_ok = false;
+    {
+        uint8_t rbuf[8]{};
+        const ssize_t rn = readfile(AT_FDCWD, "/dev/urandom", rbuf, sizeof(rbuf), 0);
+        bool rnz = false;
+        for (size_t i = 0; i < sizeof(rbuf); ++i) if (rbuf[i] != 0) rnz = true;
+
+        const char* msg = "batch-io";
+        const ssize_t wn = writefile(AT_FDCWD, "/fs/lctmp/rf.txt", msg, 8, 0);
+        char sbuf[32]{};
+        const ssize_t sn = readfile(AT_FDCWD, "/fs/lctmp/rf.txt", sbuf, sizeof(sbuf) - 1, 0);
+
+        bool dirfd_ok = false;
+        const int dfd = open("/fs/lctmp", O_RDONLY);
+        if (dfd >= 0) {
+            char dbuf[32]{};
+            const ssize_t dn = readfile(dfd, "rf.txt", dbuf, sizeof(dbuf) - 1, 0);
+            dirfd_ok = (dn >= 8 && strcmp(dbuf, "batch-io") == 0);
+            close(dfd);
+        }
+
+        // Large (> 104B) writefile + readfile exercising the 3-SQE SHM batch path.
+        char lsrc[160]{};
+        for (size_t i = 0; i < sizeof(lsrc); ++i) lsrc[i] = static_cast<char>('A' + (i % 26));
+        const ssize_t lwn = writefile(AT_FDCWD, "/fs/lctmp/rf_big.txt", lsrc, sizeof(lsrc), 0);
+        char ldst[160]{};
+        const ssize_t lrn = readfile(AT_FDCWD, "/fs/lctmp/rf_big.txt", ldst, sizeof(ldst), 0);
+        const bool big_ok = (lwn == static_cast<ssize_t>(sizeof(lsrc)) &&
+                             lrn == static_cast<ssize_t>(sizeof(ldst)) &&
+                             memcmp(lsrc, ldst, sizeof(lsrc)) == 0);
+
+        const ssize_t miss = readfile(AT_FDCWD, "/fs/lctmp/no_such_file", sbuf, sizeof(sbuf), 0);
+        unlink("/fs/lctmp/rf.txt");
+        unlink("/fs/lctmp/rf_big.txt");
+
+        rf_ok = (rn == 8 && rnz && wn == 8 && sn >= 8 && strcmp(sbuf, "batch-io") == 0 &&
+                 dirfd_ok && big_ok && miss == -1);
+    }
+
+    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok && rf_ok) ? 0 : 1;
 }

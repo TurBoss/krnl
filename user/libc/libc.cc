@@ -29,6 +29,57 @@ uint32_t g_shm_id = 0;
 char* g_shm_buf = nullptr;
 
 int g_cons_fd = -1;
+constexpr int kMaxTrackedFds = 32;
+char g_fd_paths[kMaxTrackedFds][128]{};
+
+void track_fd_path(int fd, const char* path) {
+    if (fd < 0 || fd >= kMaxTrackedFds || !path) return;
+    size_t i = 0;
+    while (path[i] != '\0' && i + 1 < sizeof(g_fd_paths[fd])) {
+        g_fd_paths[fd][i] = path[i];
+        ++i;
+    }
+    g_fd_paths[fd][i] = '\0';
+}
+
+const char* resolve_dirfd_path(int dirfd, const char* pathname, char* out, size_t cap) {
+    if (!pathname || pathname[0] == '\0') return nullptr;
+    if (dirfd == AT_FDCWD || pathname[0] == '/') return pathname;
+    if (dirfd < 0 || dirfd >= kMaxTrackedFds || g_fd_paths[dirfd][0] == '\0') return nullptr;
+    const char* base = g_fd_paths[dirfd];
+    size_t pos = 0;
+    for (size_t i = 0; base[i] != '\0' && pos + 1 < cap; ++i) out[pos++] = base[i];
+    if (pos > 0 && out[pos - 1] != '/' && pos + 1 < cap) out[pos++] = '/';
+    for (size_t i = 0; pathname[i] != '\0' && pos + 1 < cap; ++i) out[pos++] = pathname[i];
+    out[pos] = '\0';
+    return out;
+}
+
+uint32_t to_kern_open_flags(int flags) {
+    uint32_t kf = 0;
+    if (flags & O_RDONLY) kf |= abi::kOpenRead;
+    if (flags & O_WRONLY) kf |= abi::kOpenWrite;
+    if (flags & O_CREAT)  kf |= abi::kOpenCreate;
+    if (flags & O_APPEND) kf |= abi::kOpenAppend;
+    if (flags & O_TRUNC)  kf |= abi::kOpenTrunc;
+    return kf;
+}
+
+bool ring_batch_3(abi::IoRing& ring, const abi::Sqe& s0, const abi::Sqe& s1, const abi::Sqe& s2,
+                  int32_t out_res[3]) {
+    usr::ring_push(ring, s0);
+    usr::ring_push(ring, s1);
+    usr::ring_push(ring, s2);
+    uint32_t got = 0;
+    for (int spins = 0; got < 3 && spins < 4096; ++spins) {
+        abi::sys_ring_enter(&ring, 0);
+        abi::Cqe cqe;
+        while (got < 3 && usr::ring_pop_cqe(ring, cqe)) {
+            out_res[got++] = cqe.result;
+        }
+    }
+    return got == 3;
+}
 
 abi::IoRing& libc_ring() {
     if (!g_ring_ready) {
@@ -202,18 +253,154 @@ void* memset(void* dst, int c, size_t n) {
     return dst;
 }
 
+void* memmove(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    if (d < s) {
+        for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    } else if (d > s) {
+        for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1];
+    }
+    return dst;
+}
+
+int memcmp(const void* a, const void* b, size_t n) {
+    const auto* x = static_cast<const uint8_t*>(a);
+    const auto* y = static_cast<const uint8_t*>(b);
+    for (size_t i = 0; i < n; ++i) {
+        if (x[i] != y[i]) return static_cast<int>(x[i]) - static_cast<int>(y[i]);
+    }
+    return 0;
+}
+
 int open(const char* path, int flags) {
-    uint32_t kf = 0;
-    if (flags & O_RDONLY) kf |= abi::kOpenRead;
-    if (flags & O_WRONLY) kf |= abi::kOpenWrite;
-    if (flags & O_CREAT)  kf |= abi::kOpenCreate;
-    if (flags & O_APPEND) kf |= abi::kOpenAppend;
-    if (flags & O_TRUNC)  kf |= abi::kOpenTrunc;
+    if (!path) return -1;
+    const uint32_t kf = to_kern_open_flags(flags);
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) {
         r = usr::p9_open(libc_ring(), path, kf);
     }
+    if (r >= 0) track_fd_path(static_cast<int>(r), path);
     return static_cast<int>(r);
+}
+
+int openat(int dirfd, const char* path, int flags) {
+    char joined[192];
+    const char* resolved = resolve_dirfd_path(dirfd, path, joined, sizeof(joined));
+    if (!resolved) return -1;
+    return open(resolved, flags);
+}
+
+ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int flags) {
+    if (!buf && count > 0) return -1;
+    char joined[192];
+    const char* path = resolve_dirfd_path(dirfd, pathname, joined, sizeof(joined));
+    if (!path) return -1;
+    const uint32_t kf = to_kern_open_flags(flags) | abi::kOpenRead;
+    const uint32_t plen = static_cast<uint32_t>(strlen(path));
+
+    // Native 3-SQE linked batch: kOpen -> kRead(kSqeFlagLastFd) -> kClose(kSqeFlagLastFd).
+    abi::Sqe s_open = usr::make_sqe(abi::OpCode::kOpen, 0, reinterpret_cast<uintptr_t>(path), plen, kf, 101);
+    s_open.flags = abi::kSqeFlagLink;
+    abi::Sqe s_read = usr::make_sqe(abi::OpCode::kRead, 0, reinterpret_cast<uintptr_t>(buf),
+                                    static_cast<uint32_t>(count), 0, 102);
+    s_read.flags = abi::kSqeFlagLink | abi::kSqeFlagLastFd;
+    abi::Sqe s_close = usr::make_sqe(abi::OpCode::kClose, 0, 0, 0, 0, 103);
+    s_close.flags = abi::kSqeFlagLastFd;
+
+    int32_t res[3]{-1, -1, -1};
+    if (!ring_batch_3(libc_ring(), s_open, s_read, s_close, res)) return -1;
+    if (res[0] < 0) return -1;
+    if (res[1] >= 0) return static_cast<ssize_t>(res[1]);
+
+    // If inline IPC read returned kErrInval (e.g. count > 104 on an IPC-backed VFS file),
+    // retry with a single 3-SQE zero-copy SHM batch for up to 2047 bytes.
+    if (res[1] == abi::kErrInval && count > 0) {
+        if (count <= 2047u && ensure_libc_shm()) {
+            g_shm_buf[0] = '\0';
+            abi::Sqe s_rshm = usr::make_sqe(abi::OpCode::kRead, 0, 0, static_cast<uint32_t>(count), 0, 104);
+            s_rshm.flags = abi::kSqeFlagShm | abi::kSqeFlagLink | abi::kSqeFlagLastFd;
+            s_rshm.aux[0] = g_shm_id;
+            s_rshm.offset = 0;
+            s_rshm.aux[1] = 0;
+            int32_t sres[3]{-1, -1, -1};
+            if (!ring_batch_3(libc_ring(), s_open, s_rshm, s_close, sres) || sres[0] < 0 || sres[1] < 0) {
+                return -1;
+            }
+            const size_t cp = (static_cast<size_t>(sres[1]) < count) ? static_cast<size_t>(sres[1]) : count;
+            if (cp > 0) memcpy(buf, g_shm_buf, cp);
+            return static_cast<ssize_t>(cp);
+        }
+        // Fallback for large (> 2047B) IPC-backed files.
+        const int fd = open(path, (flags & ~O_WRONLY) | O_RDONLY);
+        if (fd < 0) return -1;
+        size_t total = 0;
+        auto* dst = static_cast<uint8_t*>(buf);
+        while (total < count) {
+            const ssize_t n = pread(fd, dst + total, count - total, total);
+            if (n <= 0) break;
+            total += static_cast<size_t>(n);
+        }
+        close(fd);
+        return static_cast<ssize_t>(total);
+    }
+    return -1;
+}
+
+ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count, int flags) {
+    if (!buf && count > 0) return -1;
+    char joined[192];
+    const char* path = resolve_dirfd_path(dirfd, pathname, joined, sizeof(joined));
+    if (!path) return -1;
+    const uint32_t kf = (flags == 0)
+        ? (abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc)
+        : (to_kern_open_flags(flags) | abi::kOpenWrite);
+    const uint32_t plen = static_cast<uint32_t>(strlen(path));
+
+    abi::Sqe s_open = usr::make_sqe(abi::OpCode::kOpen, 0, reinterpret_cast<uintptr_t>(path), plen, kf, 111);
+    s_open.flags = abi::kSqeFlagLink;
+    abi::Sqe s_close = usr::make_sqe(abi::OpCode::kClose, 0, 0, 0, 0, 113);
+    s_close.flags = abi::kSqeFlagLastFd;
+
+    // Small attribute/file writes (<= 104B) fit inline in a single 3-SQE linked batch without SHM copy.
+    if (count <= 104u) {
+        abi::Sqe s_write = usr::make_sqe(abi::OpCode::kWrite, 0, reinterpret_cast<uintptr_t>(buf),
+                                         static_cast<uint32_t>(count), 0, 112);
+        s_write.flags = abi::kSqeFlagLink | abi::kSqeFlagLastFd;
+        int32_t res[3]{-1, -1, -1};
+        if (ring_batch_3(libc_ring(), s_open, s_write, s_close, res) && res[0] >= 0 && res[1] >= 0) {
+            return static_cast<ssize_t>(res[1]);
+        }
+        if (res[0] < 0) return -1;
+    }
+
+    // Up to 2048B: single 3-SQE zero-copy SHM batch (kOpen -> kWrite(SHM) -> kClose).
+    if (count > 0 && count <= 2048u && ensure_libc_shm()) {
+        memcpy(g_shm_buf + 2048, buf, count);
+        abi::Sqe s_wshm = usr::make_sqe(abi::OpCode::kWrite, 0, 0, static_cast<uint32_t>(count), 0, 114);
+        s_wshm.flags = abi::kSqeFlagShm | abi::kSqeFlagLink | abi::kSqeFlagLastFd;
+        s_wshm.aux[0] = g_shm_id;
+        s_wshm.offset = 2048;
+        int32_t sres[3]{-1, -1, -1};
+        if (ring_batch_3(libc_ring(), s_open, s_wshm, s_close, sres) && sres[0] >= 0 && sres[1] >= 0) {
+            return static_cast<ssize_t>(sres[1]);
+        }
+        if (sres[0] < 0) return -1;
+    }
+
+    // Fallback for > 2048B or kernel-only files that reject SHM writes.
+    const int fd = open(path, (flags == 0) ? (O_WRONLY | O_CREAT | O_TRUNC) : (flags | O_WRONLY));
+    if (fd < 0) return -1;
+    size_t total = 0;
+    const auto* src = static_cast<const uint8_t*>(buf);
+    while (total < count) {
+        const size_t chunk = ((count - total) > 2048u) ? 2048u : (count - total);
+        const ssize_t n = pwrite(fd, src + total, chunk, total);
+        if (n <= 0) break;
+        total += static_cast<size_t>(n);
+    }
+    close(fd);
+    return (total == count) ? static_cast<ssize_t>(total) : -1;
 }
 
 ssize_t read(int fd, void* buf, size_t count) {
@@ -304,6 +491,7 @@ int close(int fd) {
         s.listen_fd = -1;
         return 0;
     }
+    if (fd >= 0 && fd < kMaxTrackedFds) g_fd_paths[fd][0] = '\0';
     return static_cast<int>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 3)));
 }
 
@@ -328,10 +516,7 @@ int chdir(const char* path) {
 
 char* getcwd(char* buf, size_t size) {
     if (!buf || size < 2) return nullptr;
-    const int fd = open("/proc/cwd", O_RDONLY);
-    if (fd < 0) return nullptr;
-    const ssize_t n = read(fd, buf, size - 1);
-    close(fd);
+    const ssize_t n = readfile(AT_FDCWD, "/proc/cwd", buf, size - 1, 0);
     if (n <= 0) return nullptr;
     buf[n] = '\0';
     return buf;

@@ -6,13 +6,18 @@
 extern "C" {
 #endif
 
+#ifndef _KRNL_SSIZE_T_DEFINED
+#define _KRNL_SSIZE_T_DEFINED
 typedef int32_t ssize_t;
+#endif
 typedef int32_t pid_t;
 
 ssize_t read(int fd, void* buf, size_t count);
 ssize_t write(int fd, const void* buf, size_t count);
 ssize_t pread(int fd, void* buf, size_t count, size_t offset);
 ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset);
+ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int flags);
+ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count, int flags);
 int close(int fd);
 int dup2(int oldfd, int newfd);
 int chdir(const char* path);
