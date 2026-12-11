@@ -545,6 +545,7 @@ extern "C" [[noreturn]] void hal_main() {
         .net_irq          = 0,
         .arch_name        = "mips64",
         .platform_name    = "sgi-ip32-arcs",
+        .phys_map_base    = kKseg0Base,
     };
 
     kern_main(ops, boot);

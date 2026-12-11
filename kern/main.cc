@@ -450,6 +450,8 @@ struct Task {
     hal::VirtAddr owned_vas[kMaxTaskPages];
     uint8_t owned_flags[kMaxTaskPages];
     size_t owned_page_count;
+    hal::VirtAddr pinned_ring_va;
+    abi::IoRing* pinned_ring_ptr;
     char name[16];
     char args[128];
     size_t args_len;
@@ -3244,6 +3246,8 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.pending_ipc_status = 0;
     t.pending_ipc_svc = 0;
     t.owned_page_count = 0;
+    t.pinned_ring_va = 0;
+    t.pinned_ring_ptr = nullptr;
     t.args[0] = '\0';
     t.args_len = 0;
     if (parent && parent->env_len > 0) {
@@ -3909,6 +3913,11 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
     }
     const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(sqe.addr);
     const hal::VirtAddr end_va = start_va + ((sqe.len + page_sz - 1) & ~(static_cast<size_t>(page_sz) - 1));
+    if (t->pinned_ring_ptr != nullptr &&
+        t->pinned_ring_va + sizeof(abi::IoRing) > start_va && t->pinned_ring_va < end_va) {
+        t->pinned_ring_ptr = nullptr;
+        t->pinned_ring_va = 0;
+    }
     size_t freed = 0;
     for (size_t i = 0; i < t->owned_page_count; ++i) {
         const bool is_lazy = (t->owned_pages[i] == 0 && (t->owned_flags[i] & kPageFlagLazy) != 0);
@@ -3943,6 +3952,11 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
     }
     const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(sqe.addr);
     const hal::VirtAddr end_va = start_va + ((sqe.len + page_sz - 1) & ~(static_cast<size_t>(page_sz) - 1));
+    if (t->pinned_ring_ptr != nullptr &&
+        t->pinned_ring_va + sizeof(abi::IoRing) > start_va && t->pinned_ring_va < end_va) {
+        t->pinned_ring_ptr = nullptr;
+        t->pinned_ring_va = 0;
+    }
     size_t updated = 0;
     for (size_t i = 0; i < t->owned_page_count; ++i) {
         if (t->owned_pages[i] != 0 && t->owned_vas[i] >= start_va && t->owned_vas[i] < end_va) {
@@ -3993,6 +4007,8 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.pending_ipc_status = 0;
     t.pending_ipc_svc = 0;
     t.owned_page_count = 0;
+    t.pinned_ring_va = 0;
+    t.pinned_ring_ptr = nullptr;
     t.args[0] = '\0';
     t.args_len = 0;
     for (size_t i = 0; i <= parent->env_len; ++i) t.env[i] = parent->env[i];
@@ -4102,6 +4118,10 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     const hal::VirtAddr ring_pg0 = ring_user_addr & ~page_mask;
     const hal::VirtAddr ring_pg1 = (ring_user_addr + sizeof(abi::IoRing) - 1) & ~page_mask;
     Task& child = g_tasks[slot];
+    parent->pinned_ring_ptr = nullptr;
+    parent->pinned_ring_va = 0;
+    child.pinned_ring_ptr = nullptr;
+    child.pinned_ring_va = 0;
     child.aspace = aspace;
     child.id = g_next_task_id++;
     child.caps = parent->caps & ~kCapSuper;
@@ -4261,6 +4281,8 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
 
 int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     if (t->is_thread) return abi::kErrInval;
+    t->pinned_ring_ptr = nullptr;
+    t->pinned_ring_va = 0;
     const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
     const uint8_t* elf_data = nullptr;
     size_t elf_size = 0;
@@ -4577,9 +4599,114 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return abi::kErrNotImpl;
 }
 
+abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
+    if (t->pinned_ring_ptr != nullptr && t->pinned_ring_va == ring_user_addr) {
+        return t->pinned_ring_ptr;
+    }
+    const uint32_t page_sz = g_boot->page_size;
+    const hal::VirtAddr page_off = ring_user_addr & static_cast<hal::VirtAddr>(page_sz - 1);
+    if ((ring_user_addr & 0x3Fu) != 0 || page_off + sizeof(abi::IoRing) > page_sz) {
+        return nullptr;
+    }
+    const hal::VirtAddr page_va = ring_user_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
+    for (size_t i = 0; i < t->owned_page_count; ++i) {
+        if (t->owned_pages[i] != 0 &&
+            t->owned_vas[i] == page_va &&
+            (t->owned_flags[i] & hal::kMapWrite) != 0 &&
+            (t->owned_flags[i] & (kPageFlagCow | kPageFlagLazy)) == 0) {
+            const uintptr_t kva = g_boot->phys_map_base +
+                                  static_cast<uintptr_t>(t->owned_pages[i]) +
+                                  static_cast<uintptr_t>(page_off);
+            t->pinned_ring_va = ring_user_addr;
+            t->pinned_ring_ptr = reinterpret_cast<abi::IoRing*>(kva);
+            return t->pinned_ring_ptr;
+        }
+    }
+    return nullptr;
+}
+
 intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     Task* t = current_task();
-    // Partial ring copy: read only the 24-byte header + active SQEs instead of all 1344 bytes.
+
+    // Zero-copy kernel-pinned IoRing fast path: read/write SQEs & CQEs directly in kernel RAM.
+    if (abi::IoRing* k_ring = resolve_pinned_ring(t, ring_user_addr)) {
+        if (k_ring->capacity != abi::kRingCapacity || k_ring->mask != abi::kRingMask) {
+            return abi::kErrInval;
+        }
+        uint32_t processed = 0;
+        bool should_resched = false;
+        Task* forked_child = nullptr;
+        uint32_t fork_cq_idx = 0;
+        while (k_ring->sq_head != k_ring->sq_tail && !should_resched) {
+            const abi::Sqe sqe = k_ring->sq[k_ring->sq_head & k_ring->mask];
+            ++k_ring->sq_head;
+
+            if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kSigReturn) {
+                if (!t->in_signal) {
+                    k_ring->cq[k_ring->cq_tail & k_ring->mask] =
+                        abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
+                    ++k_ring->cq_tail;
+                    ++processed;
+                    continue;
+                }
+                t->ctx = t->saved_sig_ctx;
+                t->in_signal = false;
+                if (t->pending_sig_mask != 0) {
+                    for (uint32_t s = 1; s < 32; ++s) {
+                        if ((t->pending_sig_mask & (1u << s)) != 0) {
+                            t->pending_sig_mask &= ~(1u << s);
+                            deliver_signal(g_current_idx, s);
+                            break;
+                        }
+                    }
+                }
+                return static_cast<intptr_t>(g_hal->ctx_get_retval(&t->ctx));
+            }
+
+            if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kExec) {
+                hal::Word exec_arg = 0;
+                const int32_t eres = handle_exec(t, sqe, &exec_arg);
+                if (eres == abi::kErrOk) {
+                    return static_cast<intptr_t>(exec_arg);
+                }
+                k_ring->cq[k_ring->cq_tail & k_ring->mask] =
+                    abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
+                ++k_ring->cq_tail;
+                ++processed;
+                continue;
+            }
+
+            int32_t res = 0;
+            if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
+                res = handle_fork(t, ring_user_addr, &forked_child);
+                fork_cq_idx = k_ring->cq_tail & k_ring->mask;
+            } else {
+                res = dispatch_sqe(t, sqe, &should_resched);
+            }
+
+            k_ring->cq[k_ring->cq_tail & k_ring->mask] = abi::Cqe{
+                .user_data = sqe.user_data,
+                .result = res,
+                .flags = 0,
+            };
+            ++k_ring->cq_tail;
+            ++processed;
+            if (forked_child != nullptr) {
+                abi::IoRing child_ring = *k_ring;
+                child_ring.cq[fork_cq_idx].result = 0;
+                g_hal->aspace_switch(forked_child->aspace);
+                g_hal->copy_to_user(ring_user_addr, &child_ring, sizeof(child_ring));
+                g_hal->aspace_switch(t->aspace);
+                break;
+            }
+        }
+        if (should_resched) {
+            schedule_next();
+        }
+        return static_cast<intptr_t>(processed);
+    }
+
+    // Fallback partial ring copy (for COW/page-straddling rings): read only 24B header + active SQEs.
     struct RingHdr {
         uint32_t sq_head;
         uint32_t sq_tail;
@@ -5254,6 +5381,8 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     if (!is_server) g_seen_client_task = true;
     t.state = TaskState::kRunnable;
     t.owned_page_count = 0;
+    t.pinned_ring_va = 0;
+    t.pinned_ring_ptr = nullptr;
     for (size_t i = 0; i < loaded.page_count && t.owned_page_count < kMaxTaskPages; ++i) {
         t.owned_pages[t.owned_page_count] = loaded.pages[i];
         t.owned_vas[t.owned_page_count] = loaded.vas[i];

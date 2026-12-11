@@ -82,6 +82,7 @@ struct BootInfo {
     uint32_t fb_height = 0;
     uint32_t fb_pitch = 0;     // Bytes per scanline
     uint32_t fb_bpp = 0;       // Bits per pixel
+    uintptr_t phys_map_base = 0; // Kernel direct-map base for physical RAM (0 = identity, KSEG0 on mips64)
 };
 
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.

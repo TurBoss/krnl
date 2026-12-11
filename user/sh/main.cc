@@ -1912,12 +1912,44 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         svc_ok = (ok_cnt == kSvcIters);
     }
 
-    char out[160];
+    // 3. Measure batched async io_uring throughput: 64 batches x 8 SQEs = 512 ops in 64 traps.
+    uint64_t batch_us = 0;
+    bool batch_ok = false;
+    {
+        constexpr uint32_t kBatches = 64;
+        constexpr uint32_t kBatchSz = 8;
+        uint64_t tbuf[kBatchSz]{};
+        const int32_t tfd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
+        if (tfd >= 0) {
+            const uint64_t t0 = read_time_us(ring);
+            uint32_t ok_ops = 0;
+            for (uint32_t b = 0; b < kBatches; ++b) {
+                for (uint32_t k = 0; k < kBatchSz; ++k) {
+                    usr::ring_push(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(tfd),
+                                                       reinterpret_cast<uintptr_t>(&tbuf[k]),
+                                                       sizeof(uint64_t), 0, 130 + k));
+                }
+                abi::sys_ring_enter(&ring, 0);
+                abi::Cqe cqe;
+                while (usr::ring_pop_cqe(ring, cqe)) {
+                    if (cqe.result == static_cast<int32_t>(sizeof(uint64_t))) ++ok_ops;
+                }
+            }
+            const uint64_t t1 = read_time_us(ring);
+            usr::close(ring, tfd);
+            batch_us = (t1 > t0) ? (t1 - t0) : 1ULL;
+            batch_ok = (ok_ops == kBatches * kBatchSz);
+        }
+    }
+
+    char out[192];
     size_t pos = 0;
-    pos = usr::append_str(out, pos, (fs_ok && svc_ok) ? "[sh] ipc_bench OK (fs500=" : "[sh] ipc_bench FAIL (fs500=");
+    pos = usr::append_str(out, pos, (fs_ok && svc_ok && batch_ok) ? "[sh] ipc_bench OK (fs500=" : "[sh] ipc_bench FAIL (fs500=");
     pos = usr::append_uint(out, pos, fs_us);
     pos = usr::append_str(out, pos, "us svc250=");
     pos = usr::append_uint(out, pos, svc_us);
+    pos = usr::append_str(out, pos, "us batch512=");
+    pos = usr::append_uint(out, pos, batch_us);
     pos = usr::append_str(out, pos, "us)\n");
     out[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
