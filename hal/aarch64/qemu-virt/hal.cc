@@ -263,7 +263,7 @@ void init_aarch64_mmu() {
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
     asm volatile("msr sctlr_el1, %0" : : "r"(sctlr));
-    asm volatile("isb");
+    asm volatile("msr cpacr_el1, xzr; isb" ::: "memory");
 }
 
 hal::AspaceId aspace_create() {
@@ -567,6 +567,7 @@ extern "C" [[noreturn]] void hal_secondary_main(uintptr_t entry_ptr) {
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
     asm volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
+    asm volatile("msr cpacr_el1, xzr; isb" ::: "memory");
 
     asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
     mmio_write32(kGicdIsenabler, (1u << kIpiSgi) | (1u << kTimerIrq));

@@ -1301,6 +1301,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return alloc_fd(t, FdKind::kDevTime, 0, sqe.op_flags);
     }
     if (str_eq(resolved, resolved_len, "/dev/klog")) {
+        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
         return alloc_fd(t, FdKind::kDevKlog, 0, sqe.op_flags);
     }
     if (str_eq(resolved, resolved_len, "/dev/rtc")) {
@@ -2631,8 +2632,21 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
         }
     } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices &&
                g_services[fd.service_idx].active && g_services[fd.service_idx].is_prefix) {
+        // M1: only notify the server when the last open fd referencing (service_idx, server_fid) closes.
+        bool still_referenced = false;
+        for (size_t ti = 0; ti < g_task_count && !still_referenced; ++ti) {
+            if (g_tasks[ti].state == TaskState::kUnused) continue;
+            for (size_t fi = 0; fi < kMaxFds; ++fi) {
+                if (&g_tasks[ti] == t && fi == sqe.handle) continue;
+                const FdEntry& o = g_tasks[ti].fds[fi];
+                if (o.kind == FdKind::kService && o.service_idx == fd.service_idx && o.server_fid == fd.server_fid) {
+                    still_referenced = true;
+                    break;
+                }
+            }
+        }
         ServiceEndpoint& svc = g_services[fd.service_idx];
-        if (svc.tail - svc.head < kServiceQueueCap) {
+        if (!still_referenced && svc.tail - svc.head < kServiceQueueCap) {
             abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
             msg = abi::IpcMsg{};
             msg.req_id = g_next_req_id++;

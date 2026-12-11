@@ -348,13 +348,31 @@ struct [[gnu::packed]] DescriptorPtr32 { uint16_t limit; uint32_t base; };
 struct [[gnu::packed]] Tss64 {
     uint32_t reserved0; uint64_t rsp0, rsp1, rsp2, reserved1, ist[7], reserved2;
     uint16_t reserved3, iomap_base;
+    uint8_t  iomap[8193];
 };
 
 uint64_t g_gdt[5 + 2 * hal::kMaxCpus];
 Tss64 g_tss[hal::kMaxCpus]{};
+bool g_tss_io_open[hal::kMaxCpus]{};
 DescriptorPtr64 g_gdt_ptr{};
 alignas(16) uint8_t g_trap_stack[hal::kMaxCpus][16384];
 alignas(16) uint8_t g_ap_boot_stack[hal::kMaxCpus][16384];
+
+void tss_set_io_bitmap(uint32_t cpu, bool allow) {
+    if (cpu >= hal::kMaxCpus || allow == g_tss_io_open[cpu]) return;
+    g_tss_io_open[cpu] = allow;
+    const uint8_t fill = allow ? 0x00u : 0xFFu;
+    for (size_t i = 0; i < 8192; ++i) g_tss[cpu].iomap[i] = fill;
+    g_tss[cpu].iomap[8192] = 0xFFu;
+    if (allow) {
+        auto deny = [&](uint16_t port) { g_tss[cpu].iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
+        for (uint16_t p = 0x20; p <= 0x21; ++p) deny(p);
+        for (uint16_t p = 0x40; p <= 0x43; ++p) deny(p);
+        for (uint16_t p = 0x70; p <= 0x71; ++p) deny(p);
+        for (uint16_t p = 0xA0; p <= 0xA1; ++p) deny(p);
+        for (uint16_t p = 0xCF8; p <= 0xCFF; ++p) deny(p);
+    }
+}
 
 void write_tss_desc(size_t idx, const Tss64& tss) {
     const uint64_t base = reinterpret_cast<uint64_t>(&tss);
@@ -373,7 +391,9 @@ void init_gdt_and_tss() {
 
     for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
         g_tss[c].rsp0 = reinterpret_cast<uint64_t>(&g_trap_stack[c][sizeof(g_trap_stack[c])]);
-        g_tss[c].iomap_base = sizeof(Tss64);
+        g_tss[c].iomap_base = static_cast<uint16_t>(__builtin_offsetof(Tss64, iomap));
+        for (size_t i = 0; i < sizeof(g_tss[c].iomap); ++i) g_tss[c].iomap[i] = 0xFFu;
+        g_tss_io_open[c] = false;
         write_tss_desc(5u + c * 2u, g_tss[c]); // selector 0x28 + c*0x10
     }
 
@@ -391,8 +411,11 @@ alignas(4096) uint64_t g_aspace_pml4[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pdpt[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pd[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pt[kMaxAspaces][512];
-alignas(4096) uint64_t g_fb_pt[8][512]; // Shared 16 MiB high-res GOP framebuffer aperture [0x200000..0x1200000)
+constexpr size_t kMaxFbPtSlots = 2;
+alignas(4096) uint64_t g_fb_pt[kMaxFbPtSlots][8][512]; // Per-aspace 16 MiB GOP framebuffer aperture
+hal::AspaceId g_fb_pt_owner[kMaxFbPtSlots]{};
 uint8_t g_aspace_used[kMaxAspaces];
+uint8_t g_aspace_io_allowed[kMaxAspaces];
 uint8_t g_pcid_dirty[kMaxAspaces];
 hal::AspaceId g_loaded_aspace[hal::kMaxCpus] = {
     0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
@@ -451,7 +474,7 @@ void init_paging() {
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     uint64_t cr0 = 0;
     asm volatile("mov %%cr0, %0" : "=r"(cr0));
-    cr0 |= (1ULL << 16); // CR0.WP: enforce read-only/CoW page protection in Ring 0
+    cr0 |= (1ULL << 16) | (1ULL << 3); // CR0.WP (CoW/RO in Ring 0) | CR0.TS (trap FPU/SIMD leaks)
     asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
     uint64_t cr4 = 0;
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
@@ -459,6 +482,14 @@ void init_paging() {
     if (has_pcid) {
         cr4 |= (1ULL << 17); // CR4.PCIDE (zero-flush CR3 switch via PCID + NOFLUSH bit 63)
         g_pcid_enabled = true;
+    }
+    uint32_t max_leaf = 0, lb = 0, lc = 0, ld = 0;
+    asm volatile("cpuid" : "+a"(max_leaf), "=b"(lb), "=c"(lc), "=d"(ld));
+    if (max_leaf >= 7u) {
+        uint32_t a7 = 7u, b7 = 0, c7 = 0, d7 = 0;
+        asm volatile("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "+d"(d7));
+        if (b7 & (1u << 7))  cr4 |= (1ULL << 20); // CR4.SMEP
+        if (b7 & (1u << 20)) cr4 |= (1ULL << 21); // CR4.SMAP
     }
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     g_loaded_aspace[0] = 0;
@@ -485,6 +516,7 @@ hal::AspaceId aspace_create() {
     g_aspace_pdpt[slot][64] = reinterpret_cast<uint64_t>(&g_aspace_pd[slot][0]) | kPresent | kRw | kUser;
     g_aspace_pd[slot][0] = reinterpret_cast<uint64_t>(&g_aspace_pt[slot][0]) | kPresent | kRw | kUser;
     g_pcid_dirty[slot] = 1;
+    g_aspace_io_allowed[slot] = 0;
     return static_cast<hal::AspaceId>(slot + 1);
 }
 
@@ -492,7 +524,17 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_pt[slot][i] = 0;
+    for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
+        if (g_fb_pt_owner[f] == aspace) {
+            for (size_t d = 0; d < 8; ++d) {
+                g_aspace_pd[slot][1 + d] = 0;
+                for (size_t i = 0; i < 512; ++i) g_fb_pt[f][d][i] = 0;
+            }
+            g_fb_pt_owner[f] = 0;
+        }
+    }
     g_pcid_dirty[slot] = 1;
+    g_aspace_io_allowed[slot] = 0;
     if (g_loaded_aspace[0] == aspace) g_loaded_aspace[0] = 0xFFFFFFFFu;
     for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
         if (g_loaded_aspace[c] == aspace) g_loaded_aspace[c] = 0xFFFFFFFFu;
@@ -516,11 +558,21 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (pd_idx == 0) {
         pt_entry = &g_aspace_pt[slot][pt_idx];
     } else if (pd_idx <= 8) {
+        size_t fb_slot = kMaxFbPtSlots;
+        for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
+            if (g_fb_pt_owner[f] == aspace) { fb_slot = f; break; }
+        }
+        if (fb_slot == kMaxFbPtSlots) {
+            for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
+                if (g_fb_pt_owner[f] == 0) { g_fb_pt_owner[f] = aspace; fb_slot = f; break; }
+            }
+        }
+        if (fb_slot == kMaxFbPtSlots) return false;
         if (g_aspace_pd[slot][pd_idx] == 0) {
             g_aspace_pd[slot][pd_idx] =
-                reinterpret_cast<uint64_t>(&g_fb_pt[pd_idx - 1][0]) | (1ULL << 0) | (1ULL << 1) | (1ULL << 2);
+                reinterpret_cast<uint64_t>(&g_fb_pt[fb_slot][pd_idx - 1][0]) | (1ULL << 0) | (1ULL << 1) | (1ULL << 2);
         }
-        pt_entry = &g_fb_pt[pd_idx - 1][pt_idx];
+        pt_entry = &g_fb_pt[fb_slot][pd_idx - 1][pt_idx];
     } else {
         return false;
     }
@@ -891,9 +943,14 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame64*>(ctx)->rax;
 }
 
-void task_grant_io(hal::TaskContext* ctx) {
-    auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
-    f->rflags |= 0x00003000ULL; // IOPL=3 for authorized Ring-3 driver server
+void task_grant_io(hal::TaskContext* /*ctx*/) {
+    // H7: keep IOPL=0 (no cli/sti or PCI 0xCF8/0xCF9); grant device ports via TSS I/O bitmap.
+    const uint32_t cpu = current_cpu_id();
+    const hal::AspaceId aspace = g_current_aspace[cpu];
+    if (aspace > 0 && aspace <= kMaxAspaces) {
+        g_aspace_io_allowed[aspace - 1] = 1;
+        tss_set_io_bitmap(cpu, true);
+    }
 }
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
@@ -901,6 +958,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     g_current_task[cpu] = reinterpret_cast<TrapFrame64*>(ctx->storage);
     g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
+    const bool io_ok = (aspace > 0 && aspace <= kMaxAspaces) ? (g_aspace_io_allowed[aspace - 1] != 0) : false;
+    tss_set_io_bitmap(cpu, io_ok);
 }
 
 [[noreturn]] void task_run_current() {
