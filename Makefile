@@ -206,7 +206,8 @@ USER_ELFS := \
 	$(USER_DIR)/fb-srv.elf \
 	$(USER_DIR)/fbterm.elf \
 	$(USER_DIR)/tri3d.elf \
-	$(USER_DIR)/gldemo.elf
+	$(USER_DIR)/gldemo.elf \
+	$(USER_DIR)/vkdemo.elf
 
 EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
@@ -740,6 +741,7 @@ $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/drivers/hid_drv.h $(HID_DRV_OBJ
 GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_ir_opt.o \
 	$(USER_DIR)/gpu_ir_ff.o \
+	$(USER_DIR)/gpu_ir_spirv.o \
 	$(USER_DIR)/gpu_ir_tgsi.o \
 	$(USER_DIR)/gpu_sw_tnl.o \
 	$(USER_DIR)/gpu_sw_rast.o
@@ -756,6 +758,10 @@ $(USER_DIR)/gpu_ir_opt.o: gpu/core/ir/opt.cc gpu/core/ir/ir.h gpu/core/state.h g
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/gpu_ir_ff.o: gpu/core/ir/lower_ff.cc gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gpu_ir_spirv.o: gpu/core/ir/parse_spirv.cc gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -814,6 +820,15 @@ $(USER_DIR)/gldemo.elf: user/gldemo/main.cc gpu/gl/gl.h $(USER_DIR)/gl_ctx.o $(U
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_sw_tnl.o $(USER_LIB)
+
+$(USER_DIR)/vk_core.o: gpu/vk/vk_core.cc gpu/vk/vulkan.h gpu/core/ir/ir.h gpu/core/util/sw_tnl.h gpu/core/state.h include/abi/drm.h include/abi/endian.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/vkdemo.elf: user/vkdemo/main.cc gpu/vk/vulkan.h $(USER_DIR)/vk_core.o $(USER_DIR)/gpu_ir_spirv.o $(USER_DIR)/gpu_ir_opt.o $(USER_DIR)/gpu_ir_tgsi.o $(USER_DIR)/gpu_sw_tnl.o user/common/math.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/vkdemo/main.cc -o $(USER_DIR)/vkdemo.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vkdemo.o $(USER_DIR)/vk_core.o $(USER_DIR)/gpu_ir_spirv.o $(USER_DIR)/gpu_ir_opt.o $(USER_DIR)/gpu_ir_tgsi.o $(USER_DIR)/gpu_sw_tnl.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS) assets/font8x16.psf assets/font8x8.psf
 	@mkdir -p $(dir $@)

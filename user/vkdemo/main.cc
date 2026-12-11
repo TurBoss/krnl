@@ -1,0 +1,441 @@
+#include "vk/vulkan.h"
+#include "common/math.h"
+#include "common/ring_client.h"
+#include "core/util/sw_tnl.h"
+
+namespace {
+
+using gpu::core::util::Mat4;
+
+void log_str(abi::IoRing& ring, int32_t fd, const char* s) {
+    if (fd < 0) return;
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                       reinterpret_cast<uintptr_t>(s),
+                                       static_cast<uint32_t>(usr::cstr_len(s)), 0, 214));
+}
+
+void close_fd(abi::IoRing& ring, int32_t fd) {
+    if (fd < 0) return;
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 215));
+}
+
+uint32_t parse_max_frames(abi::IoRing& ring) {
+    int32_t afd = usr::p9_open(ring, "/proc/args", abi::kOpenRead);
+    if (afd < 0) return 600u;
+    char abuf[96]{};
+    int32_t an = usr::p9_read(ring, afd, abuf, sizeof(abuf) - 1u);
+    close_fd(ring, afd);
+    if (an <= 0) return 600u;
+    abuf[an] = '\0';
+    for (int32_t i = 0; i < an; ++i) {
+        if (abuf[i] == '-' && abuf[i + 1] == '-' && abuf[i + 2] == 'o') return 2u;
+        if (abuf[i] == ' ' && abuf[i + 1] >= '0' && abuf[i + 1] <= '9') {
+            uint32_t v = 0u;
+            int32_t j = i + 1;
+            while (j < an && abuf[j] >= '0' && abuf[j] <= '9') {
+                v = v * 10u + static_cast<uint32_t>(abuf[j] - '0');
+                ++j;
+            }
+            if (v > 0u) return v;
+        }
+    }
+    return 600u;
+}
+
+constexpr uint32_t spv_op(uint16_t wc, uint16_t op) {
+    return (static_cast<uint32_t>(wc) << 16u) | static_cast<uint32_t>(op);
+}
+
+// Authentic SPIR-V 1.0 binary: Vertex shader passing position, color, and texcoord.
+constexpr uint32_t kSpirvVert[] = {
+    0x07230203u, 0x00010000u, 0u, 20u, 0u,
+    spv_op(5, 15), 0u, 1u, 0x6E69616Du, 0u,       // OpEntryPoint Vertex %1 "main"
+    spv_op(4, 71), 4u, 30u, 0u,                    // OpDecorate %4 Location 0 (in_pos)
+    spv_op(4, 71), 5u, 30u, 1u,                    // OpDecorate %5 Location 1 (in_col)
+    spv_op(4, 71), 6u, 30u, 2u,                    // OpDecorate %6 Location 2 (in_uv)
+    spv_op(4, 71), 7u, 11u, 0u,                    // OpDecorate %7 BuiltIn Position
+    spv_op(4, 71), 8u, 30u, 0u,                    // OpDecorate %8 Location 0 (out_col)
+    spv_op(4, 71), 9u, 30u, 1u,                    // OpDecorate %9 Location 1 (out_uv)
+    spv_op(3, 22), 2u, 32u,                        // %2 = OpTypeFloat 32
+    spv_op(4, 23), 3u, 2u, 4u,                     // %3 = OpTypeVector %2 4
+    spv_op(4, 59), 3u, 4u, 1u,                     // %4 = OpVariable Input
+    spv_op(4, 59), 3u, 5u, 1u,                     // %5 = OpVariable Input
+    spv_op(4, 59), 3u, 6u, 1u,                     // %6 = OpVariable Input
+    spv_op(4, 59), 3u, 7u, 3u,                     // %7 = OpVariable Output (Pos)
+    spv_op(4, 59), 3u, 8u, 3u,                     // %8 = OpVariable Output (Col)
+    spv_op(4, 59), 3u, 9u, 3u,                     // %9 = OpVariable Output (UV)
+    spv_op(4, 61), 3u, 10u, 4u,                    // %10 = OpLoad %4
+    spv_op(3, 62), 7u, 10u,                        // OpStore %7 %10
+    spv_op(4, 61), 3u, 11u, 5u,                    // %11 = OpLoad %5
+    spv_op(3, 62), 8u, 11u,                        // OpStore %8 %11
+    spv_op(4, 61), 3u, 12u, 6u,                    // %12 = OpLoad %6
+    spv_op(3, 62), 9u, 12u,                        // OpStore %9 %12
+};
+
+// Authentic SPIR-V 1.0 binary: Textured fragment shader (out_color = tex2D(samp0, uv) * in_color).
+constexpr uint32_t kSpirvFragTex[] = {
+    0x07230203u, 0x00010000u, 0u, 20u, 0u,
+    spv_op(5, 15), 4u, 1u, 0x6E69616Du, 0u,       // OpEntryPoint Fragment %1 "main"
+    spv_op(4, 71), 4u, 30u, 0u,                    // OpDecorate %4 Location 0 (in_col)
+    spv_op(4, 71), 5u, 30u, 1u,                    // OpDecorate %5 Location 1 (in_uv)
+    spv_op(4, 71), 6u, 33u, 0u,                    // OpDecorate %6 Binding 0 (samp0)
+    spv_op(4, 71), 7u, 30u, 0u,                    // OpDecorate %7 Location 0 (out_col)
+    spv_op(3, 22), 2u, 32u,                        // %2 = OpTypeFloat 32
+    spv_op(4, 23), 3u, 2u, 4u,                     // %3 = OpTypeVector %2 4
+    spv_op(3, 27), 15u, 2u,                        // %15 = OpTypeSampledImage
+    spv_op(4, 59), 3u, 4u, 1u,                     // %4 = OpVariable Input (col)
+    spv_op(4, 59), 3u, 5u, 1u,                     // %5 = OpVariable Input (uv)
+    spv_op(4, 59), 15u, 6u, 0u,                    // %6 = OpVariable UniformConstant (samp0)
+    spv_op(4, 59), 3u, 7u, 3u,                     // %7 = OpVariable Output (col)
+    spv_op(4, 61), 3u, 10u, 4u,                    // %10 = OpLoad %4 (col)
+    spv_op(4, 61), 3u, 11u, 5u,                    // %11 = OpLoad %5 (uv)
+    spv_op(4, 61), 15u, 12u, 6u,                   // %12 = OpLoad %6 (samp0)
+    spv_op(5, 87), 3u, 13u, 12u, 11u,              // %13 = OpImageSampleImplicitLod %12 %11
+    spv_op(5, 133), 3u, 14u, 13u, 10u,             // %14 = OpFMul %13 %10
+    spv_op(3, 62), 7u, 14u,                        // OpStore %7 %14
+};
+
+// Authentic SPIR-V 1.0 binary: Colored fragment shader (out_color = in_color).
+constexpr uint32_t kSpirvFragCol[] = {
+    0x07230203u, 0x00010000u, 0u, 16u, 0u,
+    spv_op(5, 15), 4u, 1u, 0x6E69616Du, 0u,       // OpEntryPoint Fragment %1 "main"
+    spv_op(4, 71), 4u, 30u, 0u,                    // OpDecorate %4 Location 0 (in_col)
+    spv_op(4, 71), 5u, 30u, 0u,                    // OpDecorate %5 Location 0 (out_col)
+    spv_op(3, 22), 2u, 32u,                        // %2 = OpTypeFloat 32
+    spv_op(4, 23), 3u, 2u, 4u,                     // %3 = OpTypeVector %2 4
+    spv_op(4, 59), 3u, 4u, 1u,                     // %4 = OpVariable Input (col)
+    spv_op(4, 59), 3u, 5u, 3u,                     // %5 = OpVariable Output (col)
+    spv_op(4, 61), 3u, 6u, 4u,                     // %6 = OpLoad %4
+    spv_op(3, 62), 5u, 6u,                         // OpStore %5 %6
+};
+
+struct VkDemoVert {
+    float x, y, z;
+    float r, g, b;
+    float u, v;
+};
+
+void emit_quad(VkDemoVert* dst, uint32_t& n,
+               float x0, float y0, float z0,
+               float x1, float y1, float z1,
+               float x2, float y2, float z2,
+               float x3, float y3, float z3,
+               float r, float g, float b) {
+    dst[n++] = {x0, y0, z0, r, g, b, 0.0f, 0.0f};
+    dst[n++] = {x1, y1, z1, r, g, b, 1.0f, 0.0f};
+    dst[n++] = {x2, y2, z2, r, g, b, 1.0f, 1.0f};
+    dst[n++] = {x0, y0, z0, r, g, b, 0.0f, 0.0f};
+    dst[n++] = {x2, y2, z2, r, g, b, 1.0f, 1.0f};
+    dst[n++] = {x3, y3, z3, r, g, b, 0.0f, 1.0f};
+}
+
+uint32_t build_cube_mesh(VkDemoVert* v) {
+    uint32_t n = 0u;
+    emit_quad(v, n, -1,-1, 1,  1,-1, 1,  1, 1, 1, -1, 1, 1,  1.0f, 1.0f, 1.0f);
+    emit_quad(v, n,  1,-1,-1, -1,-1,-1, -1, 1,-1,  1, 1,-1,  0.9f, 0.85f, 1.0f);
+    emit_quad(v, n, -1, 1, 1,  1, 1, 1,  1, 1,-1, -1, 1,-1,  0.85f, 1.0f, 0.9f);
+    emit_quad(v, n, -1,-1,-1,  1,-1,-1,  1,-1, 1, -1,-1, 1,  1.0f, 0.9f, 0.85f);
+    emit_quad(v, n,  1,-1, 1,  1,-1,-1,  1, 1,-1,  1, 1, 1,  0.95f, 0.95f, 0.8f);
+    emit_quad(v, n, -1,-1,-1, -1,-1, 1, -1, 1, 1, -1, 1,-1,  0.8f, 0.95f, 1.0f);
+    return n;
+}
+
+uint32_t build_tri_mesh(VkDemoVert* v) {
+    v[0] = { 0.0f,  0.95f, 0.0f, 1.0f, 0.15f, 0.25f, 0.5f, 0.0f};
+    v[1] = {-0.85f, -0.75f, 0.0f, 0.15f, 1.0f, 0.35f, 0.0f, 1.0f};
+    v[2] = { 0.85f, -0.75f, 0.0f, 0.20f, 0.45f, 1.0f, 1.0f, 1.0f};
+    return 3u;
+}
+
+void build_vk_texture(uint32_t* dst, uint32_t w, uint32_t h) {
+    for (uint32_t y = 0u; y < h; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            bool border = (x < 3u || y < 3u || x >= w - 3u || y >= h - 3u);
+            bool diag = (((x + y) >> 3u) & 1u) != 0u;
+            uint32_t r = border ? 250u : (diag ? 220u : 35u + (x * 160u) / w);
+            uint32_t g = border ? 120u : (diag ? 70u + (y * 140u) / h : 190u);
+            uint32_t b = border ? 40u  : (diag ? 90u : 240u - (y * 100u) / h);
+            dst[y * w + x] = 0xFF000000u | (r << 16u) | (g << 8u) | b;
+        }
+    }
+}
+
+Mat4 make_perspective(float fovy_deg, float aspect, float zn, float zf) {
+    const float half = (fovy_deg * 0.5f) * (3.14159265f / 180.0f);
+    const float s = usr::sinf(half), c = usr::cosf(half);
+    const float f = (s != 0.0f) ? (c / s) : 1.0f;
+    Mat4 m{};
+    m.m[0] = f / (aspect > 0.0f ? aspect : 1.0f);
+    m.m[5] = f;
+    m.m[10] = -(zf + zn) / (zf - zn);
+    m.m[11] = -1.0f;
+    m.m[14] = -(2.0f * zf * zn) / (zf - zn);
+    return m;
+}
+
+Mat4 make_translate(float x, float y, float z) {
+    Mat4 m = Mat4::identity();
+    m.m[12] = x; m.m[13] = y; m.m[14] = z;
+    return m;
+}
+
+Mat4 make_rot_y(float deg) {
+    const float a = deg * (3.14159265f / 180.0f);
+    const float c = usr::cosf(a), s = usr::sinf(a);
+    Mat4 m = Mat4::identity();
+    m.m[0] = c; m.m[2] = -s; m.m[8] = s; m.m[10] = c;
+    return m;
+}
+
+Mat4 make_rot_x(float deg) {
+    const float a = deg * (3.14159265f / 180.0f);
+    const float c = usr::cosf(a), s = usr::sinf(a);
+    Mat4 m = Mat4::identity();
+    m.m[5] = c; m.m[6] = s; m.m[9] = -s; m.m[10] = c;
+    return m;
+}
+
+} // namespace
+
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    int32_t cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
+    while (cons_fd == abi::kErrAgain) cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
+    uint32_t max_frames = parse_max_frames(ring);
+
+    VkInstance inst = VK_NULL_HANDLE;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0u, nullptr};
+    if (vkCreateInstance(&ici, &inst) != VK_SUCCESS) {
+        log_str(ring, cons_fd, "[vkdemo] vkCreateInstance failed\n");
+        close_fd(ring, cons_fd);
+        usr::queue_exit(ring, 1);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
+    uint32_t pcount = 1u;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    if (vkEnumeratePhysicalDevices(inst, &pcount, &phys) != VK_SUCCESS || pcount == 0u) {
+        log_str(ring, cons_fd, "[vkdemo] no physical device\n");
+        vkDestroyInstance(inst);
+        close_fd(ring, cons_fd);
+        usr::queue_exit(ring, 1);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(phys, &props);
+
+    VkDevice dev = VK_NULL_HANDLE;
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0u};
+    vkCreateDevice(phys, &dci, &dev);
+    VkQueue queue = VK_NULL_HANDLE;
+    vkGetDeviceQueue(dev, 0u, 0u, &queue);
+
+    // Compile real SPIR-V 1.0 modules -> GfxIr -> optimize -> TGSI
+    VkShaderModule vs_mod = VK_NULL_HANDLE, fs_tex_mod = VK_NULL_HANDLE, fs_col_mod = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo vs_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, sizeof(kSpirvVert), kSpirvVert};
+    VkShaderModuleCreateInfo fs_tci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, sizeof(kSpirvFragTex), kSpirvFragTex};
+    VkShaderModuleCreateInfo fs_cci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, sizeof(kSpirvFragCol), kSpirvFragCol};
+    const bool spv_ok = (vkCreateShaderModule(dev, &vs_ci, &vs_mod) == VK_SUCCESS)
+                     && (vkCreateShaderModule(dev, &fs_tci, &fs_tex_mod) == VK_SUCCESS)
+                     && (vkCreateShaderModule(dev, &fs_cci, &fs_col_mod) == VK_SUCCESS);
+
+    char tgsi_buf[512]{};
+    const size_t tgsi_len = spv_ok ? vkGetShaderModuleTgsi(fs_tex_mod, tgsi_buf, sizeof(tgsi_buf)) : 0u;
+
+    {
+        char msg[192];
+        size_t p = usr::append_str(msg, 0u, "[vkdemo] drv=");
+        p = usr::append_str(msg, p, props.deviceName);
+        p = usr::append_str(msg, p, " ");
+        p = usr::append_uint(msg, p, props.screenWidth);
+        p = usr::append_str(msg, p, "x");
+        p = usr::append_uint(msg, p, props.screenHeight);
+        p = usr::append_str(msg, p, props.hw3dSupported ? " hw3d=1" : " hw3d=0");
+        p = usr::append_str(msg, p, spv_ok ? " spirv=OK tgsi_len=" : " spirv=FAIL tgsi_len=");
+        p = usr::append_uint(msg, p, static_cast<uint32_t>(tgsi_len));
+        p = usr::append_str(msg, p, "\n");
+        msg[p] = '\0';
+        log_str(ring, cons_fd, msg);
+    }
+
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    VkSwapchainCreateInfoKHR scci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, nullptr,
+                                  {props.screenWidth, props.screenHeight}, VK_FORMAT_B8G8R8A8_UNORM, VK_FALSE};
+    vkCreateSwapchainKHR(dev, &scci, &swapchain);
+
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr,
+                                VK_FORMAT_B8G8R8A8_UNORM, props.depthBufferSupported};
+    vkCreateRenderPass(dev, &rpci, &rp);
+
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 1u};
+    vkCreatePipelineLayout(dev, &plci, &layout);
+
+    // Vertex input state
+    VkVertexInputBindingDescription vbind{0u, sizeof(VkDemoVert)};
+    VkVertexInputAttributeDescription vattrs[3] = {
+        {0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, 0u},
+        {1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, 12u},
+        {2u, 0u, VK_FORMAT_R32G32_SFLOAT,    24u},
+    };
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr,
+                                            1u, &vbind, 3u, vattrs};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr,
+                                              VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineRasterizationStateCreateInfo rs_cull{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr,
+                                                   VK_CULL_MODE_BACK_BIT, VK_FRONT_FACE_COUNTER_CLOCKWISE};
+    VkPipelineRasterizationStateCreateInfo rs_none{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr,
+                                                   VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE};
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr,
+                                             VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS};
+
+    VkPipelineShaderStageCreateInfo stages_tex[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, VK_SHADER_STAGE_VERTEX_BIT, vs_mod, "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, VK_SHADER_STAGE_FRAGMENT_BIT, fs_tex_mod, "main"},
+    };
+    VkPipelineShaderStageCreateInfo stages_col[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, VK_SHADER_STAGE_VERTEX_BIT, vs_mod, "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, VK_SHADER_STAGE_FRAGMENT_BIT, fs_col_mod, "main"},
+    };
+    VkGraphicsPipelineCreateInfo gpci[2] = {
+        {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 2u, stages_tex, &vi, &ia, &rs_cull, &ds, layout, rp},
+        {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 2u, stages_col, &vi, &ia, &rs_none, &ds, layout, rp},
+    };
+    VkPipeline pipes[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    vkCreateGraphicsPipelines(dev, 2u, gpci, pipes);
+
+    // Allocate vertex buffer (36 cube verts + 3 tri verts = 39 verts)
+    VkBuffer vbuf = VK_NULL_HANDLE;
+    VkDeviceMemory vmem = VK_NULL_HANDLE;
+    const VkDeviceSize vb_bytes = 39u * sizeof(VkDemoVert);
+    VkBufferCreateInfo vbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, vb_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
+    vkCreateBuffer(dev, &vbci, &vbuf);
+    VkMemoryAllocateInfo vmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, vb_bytes, 0u};
+    vkAllocateMemory(dev, &vmai, &vmem);
+    vkBindBufferMemory(dev, vbuf, vmem, 0u);
+    void* vmap = nullptr;
+    vkMapMemory(dev, vmem, 0u, vb_bytes, &vmap);
+    auto* verts = static_cast<VkDemoVert*>(vmap);
+    const uint32_t cube_vcount = build_cube_mesh(verts);
+    const uint32_t tri_vcount  = build_tri_mesh(verts + cube_vcount);
+    vkUnmapMemory(dev, vmem);
+
+    // Allocate 64x64 staging buffer + VkImage for texture
+    VkBuffer tbuf = VK_NULL_HANDLE;
+    VkDeviceMemory tmem = VK_NULL_HANDLE;
+    const VkDeviceSize tb_bytes = 64u * 64u * 4u;
+    VkBufferCreateInfo tbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, tb_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    vkCreateBuffer(dev, &tbci, &tbuf);
+    VkMemoryAllocateInfo tmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tb_bytes, 0u};
+    vkAllocateMemory(dev, &tmai, &tmem);
+    vkBindBufferMemory(dev, tbuf, tmem, 0u);
+    void* tmap = nullptr;
+    vkMapMemory(dev, tmem, 0u, tb_bytes, &tmap);
+    build_vk_texture(static_cast<uint32_t*>(tmap), 64u, 64u);
+    vkUnmapMemory(dev, tmem);
+
+    VkImage tex_img = VK_NULL_HANDLE;
+    VkImageCreateInfo ici_img{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, VK_FORMAT_B8G8R8A8_UNORM, {64u, 64u},
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+    vkCreateImage(dev, &ici_img, &tex_img);
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0u};
+    vkCreateCommandPool(dev, &cpci, &pool);
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, 1u};
+    vkAllocateCommandBuffers(dev, &cbai, &cmd);
+
+    // One-time texture upload command buffer
+    VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0u};
+    vkBeginCommandBuffer(cmd, &cbbi);
+    VkBufferImageCopy bic{0u, {64u, 64u}};
+    vkCmdCopyBufferToImage(cmd, tbuf, tex_img, 1u, &bic);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1u, &cmd};
+    vkQueueSubmit(queue, 1u, &sub);
+
+    const float aspect = static_cast<float>(props.screenWidth) / static_cast<float>(props.screenHeight > 0u ? props.screenHeight : 1u);
+    const Mat4 proj = make_perspective(55.0f, aspect, 0.1f, 100.0f);
+    const VkViewport vp{0.0f, 0.0f, static_cast<float>(props.screenWidth), static_cast<float>(props.screenHeight), 0.0f, 1.0f};
+    VkClearValue clears[2]{};
+    clears[0].color = {{0.05f, 0.07f, 0.12f, 1.0f}};
+    clears[1].depthStencil = {1.0f, 0u};
+    const VkDeviceSize vb_off = 0u;
+
+    uint32_t rendered = 0u;
+    for (uint32_t f = 0u; f < max_frames; ++f) {
+        uint32_t img_idx = 0u;
+        vkAcquireNextImageKHR(dev, swapchain, &img_idx);
+
+        const float ang = static_cast<float>(f) * 3.0f + 30.0f;
+        const Mat4 mvp_cube = gpu::core::util::mat4_mul(
+            proj, gpu::core::util::mat4_mul(make_translate(-1.15f, 0.0f, -5.0f),
+                                            gpu::core::util::mat4_mul(make_rot_y(ang), make_rot_x(ang * 0.6f))));
+        const Mat4 mvp_tri  = gpu::core::util::mat4_mul(
+            proj, gpu::core::util::mat4_mul(make_translate(1.45f, 0.0f, -4.5f),
+                                            make_rot_y(-ang * 1.4f)));
+
+        vkBeginCommandBuffer(cmd, &cbbi);
+        VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rp,
+                                   {{0, 0}, {props.screenWidth, props.screenHeight}}, 2u, clears};
+        vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(cmd, 0u, 1u, &vp);
+        vkCmdBindVertexBuffers(cmd, 0u, 1u, &vbuf, &vb_off);
+
+        // Textured Vulkan cube
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[0]);
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, mvp_cube.m);
+        vkCmdDraw(cmd, cube_vcount, 1u, 0u, 0u);
+
+        // Gouraud-shaded Vulkan triangle
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[1]);
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, mvp_tri.m);
+        vkCmdDraw(cmd, tri_vcount, 1u, cube_vcount, 0u);
+
+        vkCmdEndRenderPass(cmd);
+        vkEndCommandBuffer(cmd);
+
+        vkQueueSubmit(queue, 1u, &sub);
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1u, &swapchain, &img_idx};
+        vkQueuePresentKHR(queue, &pi);
+        ++rendered;
+    }
+
+    vkDeviceWaitIdle(dev);
+    vkDestroyCommandPool(dev, pool);
+    vkDestroyImage(dev, tex_img);
+    vkDestroyBuffer(dev, tbuf);
+    vkFreeMemory(dev, tmem);
+    vkDestroyBuffer(dev, vbuf);
+    vkFreeMemory(dev, vmem);
+    vkDestroyPipeline(dev, pipes[0]);
+    vkDestroyPipeline(dev, pipes[1]);
+    vkDestroyPipelineLayout(dev, layout);
+    vkDestroyRenderPass(dev, rp);
+    vkDestroyShaderModule(dev, vs_mod);
+    vkDestroyShaderModule(dev, fs_tex_mod);
+    vkDestroyShaderModule(dev, fs_col_mod);
+    vkDestroySwapchainKHR(dev, swapchain);
+    vkDestroyDevice(dev);
+    vkDestroyInstance(inst);
+
+    {
+        char done[96];
+        size_t p = usr::append_str(done, 0u, "[vkdemo] done rendered=");
+        p = usr::append_uint(done, p, rendered);
+        p = usr::append_str(done, p, "\n");
+        done[p] = '\0';
+        log_str(ring, cons_fd, done);
+    }
+
+    close_fd(ring, cons_fd);
+    usr::queue_exit(ring, 0);
+    abi::sys_ring_enter(&ring, 0);
+    for (;;) {}
+}

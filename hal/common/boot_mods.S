@@ -199,3 +199,10 @@ g_mod_tri3d_end:
 g_mod_gldemo_start:
     .incbin "gldemo.elf"
 g_mod_gldemo_end:
+
+.balign 16
+.global g_mod_vkdemo_start
+.global g_mod_vkdemo_end
+g_mod_vkdemo_start:
+    .incbin "vkdemo.elf"
+g_mod_vkdemo_end:

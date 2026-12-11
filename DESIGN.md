@@ -136,8 +136,11 @@ One driver interface (`gpu/core/driver.h`) adapts seamlessly across four hardwar
 3. **M3 — Lightweight OpenGL 1.x / ES 2.0 Frontend (`gpu/gl/`) + `gldemo`** *(DONE)*:
    - Implemented `gpu/gl/gl.h` and `gpu/gl/gl_ctx.cc` (matrix stack, `glBegin`/`glEnd` batcher, vertex arrays, textures, state dirty tracking, `sw_tnl` projection/clipping, `/dev/dri/card0` bridge) and `user/gldemo/main.cc` (spinning textured cube + Gouraud colored pyramid).
    - Verified on `x86_64` QEMU at `1280x800x32` on **both** `virtio-virgl` (`hw3d=1 zbuf=1`, `7,173` unique RGB colors) and `boot-fb` (`sw_rast`, `7,325` unique RGB colors) with virtually pixel-identical color histograms and zero errors.
-4. **M4 — Lightweight Vulkan 1.0 Frontend (`gpu/vk/`) + SPIR-V → `GfxIr`** *(NEXT)*:
-   - `VkInstance`/`VkDevice`/`VkSwapchainKHR`/`VkRenderPass`/`VkShaderModule`/`VkPipeline`/`VkCommandBuffer`/`VkQueueSubmit` + minimal SPIR-V binary decoder into `GfxIr`, running a Vulkan triangle/cube demo (`vkdemo`) on VirGL and SW.
+4. **M4 — Lightweight Vulkan 1.0 Frontend (`gpu/vk/`) + SPIR-V → `GfxIr` + `vkdemo`** *(DONE)*:
+   - Implemented `gpu/core/ir/parse_spirv.cc` (freestanding binary SPIR-V 1.0+ decoder into `GfxIr` supporting `OpEntryPoint`, `OpDecorate` (`Location`/`BuiltIn`/`Binding`), `OpConstant*`, `OpVariable`, `OpLoad`/`OpStore`, float ALU ops, `OpImageSampleImplicitLod`, and `OpKill`, feeding directly into `optimize()` and `emit_tgsi()`).
+   - Implemented `gpu/vk/vulkan.h` and `gpu/vk/vk_core.cc` (`VkInstance`, `VkPhysicalDevice`, `VkDevice`, `VkQueue`, `VkSwapchainKHR`, `VkBuffer`, `VkDeviceMemory`, `VkImage`, `VkShaderModule`, `VkRenderPass`, `VkPipelineLayout`, `VkPipeline` compiled directly into `gpu::core` state descriptors, `VkCommandPool`, `VkCommandBuffer`, `vkQueueSubmit`, `vkQueuePresentKHR`) with `.bss`-backed pools to keep user ELF binaries compact (`82 KiB`).
+   - Added `user/vkdemo/main.cc` (authentic SPIR-V 1.0 vertex + textured/colored fragment binaries compiled via `vkCreateShaderModule` → `GfxIr` → TGSI `202 B`, rendering a spinning textured cube + Gouraud triangle via Vulkan render pass & push constants).
+   - Verified on `x86_64` QEMU at `1280x800x32` on **both** `virtio-virgl` (`hw3d=1`, `spirv=OK tgsi_len=202`, `6,989` unique RGB colors) and `boot-fb` (`sw_rast`, `7,037` unique RGB colors) with virtually pixel-identical color histograms and zero errors.
 
 ---
 

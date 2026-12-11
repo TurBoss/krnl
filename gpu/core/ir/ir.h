@@ -153,6 +153,10 @@ void optimize(IrModule& mod);
 void lower_fixed_func_vs(const FixedFuncKey& key, IrModule& out);
 void lower_fixed_func_fs(const FixedFuncKey& key, IrModule& out);
 
+// Decode a binary SPIR-V 1.0+ shader module into GfxIr.
+// Returns true on valid SPIR-V with a supported vertex or fragment entry point.
+bool parse_spirv(const uint32_t* words, size_t word_count, IrModule& out);
+
 // Emit VirGL-compatible ASCII TGSI text from an optimized IrModule.
 // Returns length excluding NUL terminator (0 on overflow/error).
 size_t emit_tgsi(const IrModule& mod, char* out, size_t out_cap);
