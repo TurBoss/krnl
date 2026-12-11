@@ -331,6 +331,9 @@ void surf_draw_tex_tri(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView
 
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes) {
     if (!dev || !cs || cs_bytes < 4u) return abi::kErrInval;
+    if (dev->hw_set_3d_state) {
+        dev->hw_set_3d_state(dev, cctx.state_flags, cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h);
+    }
     size_t off = 0;
     while (off + 4u <= cs_bytes) {
         const uint32_t hdr = abi::rd_le32(cs + off);
