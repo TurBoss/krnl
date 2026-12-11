@@ -144,8 +144,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t  rad3 = static_cast<int32_t>((H < W ? H : W) * 14u / 100u);
     const int32_t  orb  = static_cast<int32_t>((H < W ? H : W) * 32u / 100u);
 
-    // Allocate primary scanout BO + optional hardware double-buffer backbuffer BO in VRAM.
-    uint32_t bo[2] = {abi::kDrmHandleScanout, abi::kDrmHandleScanout}, tex_bo = 0u;
+    // Allocate primary scanout BO + double-buffer backbuffer BO + 16-bit Z-buffer BO in VRAM.
+    uint32_t bo[2] = {abi::kDrmHandleScanout, abi::kDrmHandleScanout}, z_bo = 0u, tex_bo = 0u;
     bool double_buf = false;
     {
         abi::DrmReq gc{};
@@ -164,6 +164,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 bo[1] = r1.handle;
                 double_buf = true;
             }
+        }
+        // Allocate 16-bit hardware/software depth (Z) buffer BO.
+        abi::DrmReq zgc{};
+        zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+        zgc.flags = abi::kGemFlagVram | abi::kGemFlagDepth;
+        zgc.width = W;
+        zgc.height = H;
+        zgc.bpp = 16u;
+        abi::DrmResp zr{};
+        if (drm_call(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, zgc, &zr) && zr.handle != 0) {
+            z_bo = zr.handle;
         }
         // Allocate 64x64x32 VRAM texture BO and upload procedural crate/checkerboard texture.
         abi::DrmReq tgc{};
@@ -223,6 +234,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         p = usr::append_uint(msg, p, (res.caps & abi::kDrmCap3dAccel) ? 1u : 0u);
         p = usr::append_str(msg, p, " dblbuf=");
         p = usr::append_uint(msg, p, double_buf ? 1u : 0u);
+        p = usr::append_str(msg, p, " zbuf=");
+        p = usr::append_uint(msg, p, z_bo ? 1u : 0u);
         p = usr::append_str(msg, p, " tex=");
         p = usr::append_uint(msg, p, tex_bo ? 1u : 0u);
         p = usr::append_str(msg, p, " frames=");
@@ -252,27 +265,38 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         uint8_t cs[1280];
         size_t pos = 0;
         auto push_u32 = [&](uint32_t v) { abi::wr_le32(cs + pos, v); pos += 4u; };
-        auto push_vtx = [&](int32_t x, int32_t y, uint32_t rgb) {
+        auto push_vtx_z = [&](int32_t x, int32_t y, int32_t z, uint32_t rgb) {
             push_u32(static_cast<uint32_t>(x));
             push_u32(static_cast<uint32_t>(y));
+            push_u32(static_cast<uint32_t>(z));
             push_u32(rgb);
         };
-        auto push_tex_vtx = [&](int32_t x, int32_t y, uint32_t rgb, int32_t u16, int32_t v16, int32_t q16) {
+        auto push_tex_vtx_z = [&](int32_t x, int32_t y, int32_t z, uint32_t rgb, int32_t u16, int32_t v16, int32_t q16) {
             push_u32(static_cast<uint32_t>(x));
             push_u32(static_cast<uint32_t>(y));
+            push_u32(static_cast<uint32_t>(z));
             push_u32(rgb);
             push_u32(static_cast<uint32_t>(u16));
             push_u32(static_cast<uint32_t>(v16));
             push_u32(static_cast<uint32_t>(q16));
         };
 
-        // 1. Clear backbuffer to deep space navy.
+        // 1. Clear backbuffer to deep space navy + clear 16-bit depth buffer to 0xFFFF (far).
         push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
         push_u32(target);
         push_u32(0x00080C18u);
 
-        // 2. Submit 3 spinning Gouraud-shaded colored triangles.
-        push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawTris, 3u + 3u * 9u));
+        if (z_bo != 0u) {
+            push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClearDepth, 3u));
+            push_u32(z_bo);
+            push_u32(0xFFFFu);
+            push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetState, 3u));
+            push_u32(z_bo);
+            push_u32(abi::k3dStateDepthTest | abi::k3dStateDepthWrite);
+        }
+
+        // 2. Submit 3 spinning Gouraud-shaded colored triangles with real 3D Z-buffer depths.
+        push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawTrisZ, 3u + 3u * 12u));
         push_u32(target);
         push_u32(3u);
 
@@ -282,38 +306,40 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     t = static_cast<float>(frame);
         constexpr float kStep120 = usr::kTwoPi / 3.0f;
 
-        // Triangle 1: large RGB rainbow rotating clockwise
+        // Triangle 1: large RGB rainbow rotating clockwise in the background (z ~ 52000)
         const float a1 = t * 0.045f;
         for (uint32_t k = 0; k < 3u; ++k) {
             const float ang = a1 + static_cast<float>(k) * kStep120;
             const int32_t vx = static_cast<int32_t>(fcx + fr1 * usr::cosf(ang)),
                           vy = static_cast<int32_t>(fcy + fr1 * usr::sinf(ang));
             const uint32_t col = (k == 0) ? 0x00FF2020u : (k == 1 ? 0x0020FF40u : 0x002060FFu);
-            push_vtx(vx, vy, col);
+            push_vtx_z(vx, vy, 52000, col);
         }
 
-        // Triangle 2: medium CMY triangle counter-rotating
+        // Triangle 2: medium CMY triangle tilted in Z (22000..44000) so it slices right through the cube!
         const float a2 = -t * 0.07f;
         for (uint32_t k = 0; k < 3u; ++k) {
             const float ang = a2 + static_cast<float>(k) * kStep120;
             const int32_t vx = static_cast<int32_t>(fcx + fr2 * usr::cosf(ang)),
-                          vy = static_cast<int32_t>(fcy + fr2 * usr::sinf(ang));
+                          vy = static_cast<int32_t>(fcy + fr2 * usr::sinf(ang)),
+                          vz = 33000 + static_cast<int32_t>(11000.0f * usr::cosf(ang));
             const uint32_t col = (k == 0) ? 0x0000FFFFu : (k == 1 ? 0x00FF00FFu : 0x00FFFF00u);
-            push_vtx(vx, vy, col);
+            push_vtx_z(vx, vy, vz, col);
         }
 
-        // Triangle 3: orbiting gold/violet/aqua triangle
+        // Triangle 3: orbiting gold/violet/aqua triangle orbiting in Z around the cube (18000..48000)
         const float oa = t * 0.06f, ox = fcx + forb * usr::cosf(oa),
                     oy = fcy + forb * usr::sinf(oa), a3 = t * 0.12f;
+        const int32_t oz = 33000 + static_cast<int32_t>(15000.0f * usr::sinf(oa));
         for (uint32_t k = 0; k < 3u; ++k) {
             const float ang = a3 + static_cast<float>(k) * kStep120;
             const int32_t vx = static_cast<int32_t>(ox + fr3 * usr::cosf(ang)),
                           vy = static_cast<int32_t>(oy + fr3 * usr::sinf(ang));
             const uint32_t col = (k == 0) ? 0x00FFD020u : (k == 1 ? 0x00A020FFu : 0x0020FFE0u);
-            push_vtx(vx, vy, col);
+            push_vtx_z(vx, vy, oz, col);
         }
 
-        // 3. Submit spinning, perspective-projected, directional-lit, textured 3D cube!
+        // 3. Submit spinning, perspective-projected, directional-lit, Z-buffered textured 3D cube!
         if (tex_bo != 0u) {
             static constexpr float kCubeV[8][3] = {
                 {-1.0f, -1.0f, -1.0f}, { 1.0f, -1.0f, -1.0f}, { 1.0f,  1.0f, -1.0f}, {-1.0f,  1.0f, -1.0f},
@@ -346,13 +372,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             };
 
             const float focal = static_cast<float>(H < W ? H : W) * 0.68f;
-            int32_t px[8], py[8], pq[8];
+            int32_t px[8], py[8], pz[8], pq[8];
             for (uint32_t i = 0; i < 8u; ++i) {
                 float x3 = 0.0f, y3 = 0.0f, z3 = 0.0f;
                 rot3(kCubeV[i][0], kCubeV[i][1], kCubeV[i][2], x3, y3, z3);
-                const float inv_z = 1.0f / (z3 + 3.8f);
+                const float z_cam = z3 + 3.8f;
+                const float inv_z = 1.0f / z_cam;
                 px[i] = static_cast<int32_t>(fcx + x3 * focal * inv_z);
                 py[i] = static_cast<int32_t>(fcy + y3 * focal * inv_z);
+                // Map z_cam in [1.8, 5.8] -> 16-bit depth [0, 65535] (centered ~33000)
+                float zn = (z_cam - 1.8f) * (65535.0f / 4.0f);
+                if (zn < 0.0f) zn = 0.0f;
+                if (zn > 65535.0f) zn = 65535.0f;
+                pz[i] = static_cast<int32_t>(zn);
                 pq[i] = static_cast<int32_t>(inv_z * 65536.0f);
             }
 
@@ -376,32 +408,33 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const uint32_t lit = static_cast<uint32_t>((0.38f + 0.62f * ndl) * 255.0f);
                 const uint32_t rgb = (lit << 16) | (lit << 8) | lit;
 
-                // Quad -> 2 perspective-correct textured triangles: (0,1,2) and (0,2,3)
-                push_tex_vtx(px[i0], py[i0], rgb,     0,     0, pq[i0]);
-                push_tex_vtx(px[i1], py[i1], rgb, 65536,     0, pq[i1]);
-                push_tex_vtx(px[i2], py[i2], rgb, 65536, 65536, pq[i2]);
+                // Quad -> 2 perspective-correct Z-buffered textured triangles: (0,1,2) and (0,2,3)
+                push_tex_vtx_z(px[i0], py[i0], pz[i0], rgb,     0,     0, pq[i0]);
+                push_tex_vtx_z(px[i1], py[i1], pz[i1], rgb, 65536,     0, pq[i1]);
+                push_tex_vtx_z(px[i2], py[i2], pz[i2], rgb, 65536, 65536, pq[i2]);
 
-                push_tex_vtx(px[i0], py[i0], rgb,     0,     0, pq[i0]);
-                push_tex_vtx(px[i2], py[i2], rgb, 65536, 65536, pq[i2]);
-                push_tex_vtx(px[i3], py[i3], rgb,     0, 65536, pq[i3]);
+                push_tex_vtx_z(px[i0], py[i0], pz[i0], rgb,     0,     0, pq[i0]);
+                push_tex_vtx_z(px[i2], py[i2], pz[i2], rgb, 65536, 65536, pq[i2]);
+                push_tex_vtx_z(px[i3], py[i3], pz[i3], rgb,     0, 65536, pq[i3]);
                 vis_tris += 2u;
             }
             if (vis_tris > 0u) {
-                abi::wr_le32(cs + cmd_hdr_pos, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawTexTris,
-                                                                static_cast<uint16_t>(4u + vis_tris * 18u)));
+                abi::wr_le32(cs + cmd_hdr_pos, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawTexTrisZ,
+                                                                static_cast<uint16_t>(4u + vis_tris * 21u)));
                 abi::wr_le32(cs + cmd_hdr_pos + 12u, vis_tris);
             } else {
                 pos = cmd_hdr_pos;
             }
         }
 
-        // 4. Append hardware CRTC page flip (kPresent) into the same command stream -> 1 IPC/frame!
-        push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 6u));
+        // 4. Append VBLANK-synced hardware CRTC page flip (kPresent) into the same command stream -> 1 IPC/frame!
+        push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
         push_u32(target);
         push_u32(0u);
         push_u32(0u);
         push_u32(0u);
         push_u32(0u);
+        push_u32(abi::kPageFlipFlagVsync);
 
         drm_submit_cs(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, cs, pos);
 
@@ -452,6 +485,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             abi::DrmReq cl{};
             cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);
             cl.handle = tex_bo;
+            abi::DrmResp clr{};
+            drm_call(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, cl, &clr);
+        }
+        if (z_bo != 0u) {
+            abi::DrmReq cl{};
+            cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);
+            cl.handle = z_bo;
             abi::DrmResp clr{};
             drm_call(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, cl, &clr);
         }

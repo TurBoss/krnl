@@ -29,6 +29,14 @@ constexpr uint32_t kDrmCap3dAccel    = 1u << 4; // 3D command stream (future Vir
 constexpr uint32_t kGemFlagShm       = 1u << 0; // Kernel SHM-backed (zero-copy CPU mmap)
 constexpr uint32_t kGemFlagVram      = 1u << 1; // Hardware VRAM-backed (scanout/offscreen)
 constexpr uint32_t kGemFlagScanout   = 1u << 2; // Primary scanout framebuffer BO
+constexpr uint32_t kGemFlagDepth     = 1u << 3; // 16-bit depth (Z) buffer BO
+
+// Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
+constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
+
+// 3D pipeline state flags (GpuCmdOp::k3dSetState)
+constexpr uint32_t k3dStateDepthTest  = 1u << 0; // Enable Z < Zbuf depth test
+constexpr uint32_t k3dStateDepthWrite = 1u << 1; // Enable Z buffer write on pass
 
 // Special GEM handle 0 always refers to the active CRTC scanout framebuffer.
 constexpr uint32_t kDrmHandleScanout = 0u;
@@ -80,13 +88,16 @@ enum class GpuCmdOp : uint16_t {
     kFillRect     = 0x0001, // [hdr, dst_handle, x, y, w, h, rgb] (7 words)
     kBlit2d       = 0x0002, // [hdr, dst_handle, src_handle, dst_x, dst_y, src_x, src_y, w, h] (9 words)
     kBlitMono1bpp = 0x0003, // [hdr, dst_handle, x, y, w, h, fg_rgb, bg_rgb, packed_1bpp_bits...] (8+N words)
-    kPresent      = 0x0004, // [hdr, src_handle, x, y, w, h] (6 words)
-    // 3D Engine (0x0100+, hardware Matrox G400 Gouraud / TMU textured / future WARP & VirGL)
-    k3dClear       = 0x0100, // [hdr, dst_handle, rgb] (3 words)
-    k3dSetState    = 0x0101,
-    k3dDrawTris    = 0x0102, // [hdr, dst_handle, tri_count, (x0,y0,rgb0, x1,y1,rgb1, x2,y2,rgb2)...]
-    kTexUpload     = 0x0103, // [hdr, tex_handle, x, y, w, h, packed_argb8888_pixels...] (6+w*h words)
-    k3dDrawTexTris = 0x0104, // [hdr, dst_handle, tex_handle, tri_count, GpuTexVertex3d[3*tri_count]...]
+    kPresent      = 0x0004, // [hdr, src_handle, x, y, w, h, (optional flags)] (6 or 7 words)
+    // 3D Engine (0x0100+, hardware Matrox G400 Gouraud / TMU textured / Z-buffer)
+    k3dClear        = 0x0100, // [hdr, dst_handle, rgb] (3 words)
+    k3dSetState     = 0x0101, // [hdr, zbuf_handle, state_flags] (3 words)
+    k3dDrawTris     = 0x0102, // [hdr, dst_handle, tri_count, GpuVertex3d[3*tri_count]...]
+    kTexUpload      = 0x0103, // [hdr, tex_handle, x, y, w, h, packed_argb8888_pixels...] (6+w*h words)
+    k3dDrawTexTris  = 0x0104, // [hdr, dst_handle, tex_handle, tri_count, GpuTexVertex3d[3*tri_count]...]
+    k3dClearDepth   = 0x0105, // [hdr, zbuf_handle, z16] (3 words)
+    k3dDrawTrisZ    = 0x0106, // [hdr, dst_handle, tri_count, GpuVertex3dZ[3*tri_count]...]
+    k3dDrawTexTrisZ = 0x0107, // [hdr, dst_handle, tex_handle, tri_count, GpuTexVertex3dZ[3*tri_count]...]
 };
 
 struct alignas(4) GpuVertex3d {
@@ -95,6 +106,14 @@ struct alignas(4) GpuVertex3d {
     uint32_t rgb; // 0x00RRGGBB
 };
 static_assert(sizeof(GpuVertex3d) == 12, "GpuVertex3d must be 12 bytes");
+
+struct alignas(4) GpuVertex3dZ {
+    int32_t  x;
+    int32_t  y;
+    int32_t  z;   // 16-bit depth 0..65535 (0 = near, 65535 = far)
+    uint32_t rgb; // 0x00RRGGBB
+};
+static_assert(sizeof(GpuVertex3dZ) == 16, "GpuVertex3dZ must be 16 bytes");
 
 struct alignas(4) GpuTexVertex3d {
     int32_t  x;   // screen X (pixels)
@@ -105,6 +124,17 @@ struct alignas(4) GpuTexVertex3d {
     int32_t  q;   // perspective 1/w in 16.16 fixed-point (65536 = 1.0 affine)
 };
 static_assert(sizeof(GpuTexVertex3d) == 24, "GpuTexVertex3d must be 24 bytes");
+
+struct alignas(4) GpuTexVertex3dZ {
+    int32_t  x;   // screen X (pixels)
+    int32_t  y;   // screen Y (pixels)
+    int32_t  z;   // 16-bit depth 0..65535 (0 = near, 65535 = far)
+    uint32_t rgb; // diffuse lighting modulation 0x00RRGGBB (0x00FFFFFF = unlit/full)
+    int32_t  u;   // normalized U in 16.16 fixed-point (65536 = 1.0)
+    int32_t  v;   // normalized V in 16.16 fixed-point (65536 = 1.0)
+    int32_t  q;   // perspective 1/w in 16.16 fixed-point (65536 = 1.0 affine)
+};
+static_assert(sizeof(GpuTexVertex3dZ) == 28, "GpuTexVertex3dZ must be 28 bytes");
 
 inline constexpr uint32_t gpu_cmd_hdr(GpuCmdOp op, uint16_t words) {
     return static_cast<uint32_t>(static_cast<uint16_t>(op)) |

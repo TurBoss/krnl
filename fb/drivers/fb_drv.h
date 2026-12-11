@@ -29,19 +29,24 @@ struct FbDev {
                              uint32_t fg_rgb, uint32_t bg_rgb,
                              const uint8_t* bits, size_t bits_len) = nullptr;
     bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
-    bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off) = nullptr;
+    bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
-    // Hardware 3D Gouraud-shaded triangle rasterizer (Matrox G400 DR4..DR15 + DWG_TRAP).
+    // Hardware 16-bit depth (Z) buffer clear (Matrox G400 PW16 solid fill).
+    bool (*hw_clear_z16)(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
+                         uint32_t w, uint32_t h, uint16_t z16) = nullptr;
+    // Hardware 3D Gouraud-shaded triangle rasterizer (Matrox G400 DR0..DR15 + DWG_TRAP, optional 16-bit Z).
     bool (*hw_draw_gouraud_tri)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                int32_t x0, int32_t y0, uint32_t rgb0,
-                                int32_t x1, int32_t y1, uint32_t rgb1,
-                                int32_t x2, int32_t y2, uint32_t rgb2) = nullptr;
-    // Hardware 3D perspective-correct textured + Gouraud-modulated triangle rasterizer (Matrox G400 TMU).
+                                uint32_t z_vram_off, bool z_write,
+                                int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
+                                int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
+                                int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2) = nullptr;
+    // Hardware 3D perspective-correct textured + Gouraud-modulated triangle rasterizer (Matrox G400 TMU + Z).
     bool (*hw_draw_tex_tri)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                            uint32_t z_vram_off, bool z_write,
                             uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                            int32_t x0, int32_t y0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                            int32_t x1, int32_t y1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                            int32_t x2, int32_t y2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) = nullptr;
+                            int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
+                            int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
+                            int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) = nullptr;
     // Reserved for future full WARP / VirGL 3D command stream submission.
     bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
 };

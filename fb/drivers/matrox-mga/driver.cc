@@ -13,6 +13,7 @@ namespace {
 constexpr uintptr_t kMgaIload       = 0x0000; // Pseudo-DMA / ILOAD aperture (also 3D DMAWIN)
 constexpr uintptr_t kMgaDwgCtl      = 0x1C00; // Drawing Control
 constexpr uintptr_t kMgaMAccess     = 0x1C04; // Memory Access (pixel depth)
+constexpr uintptr_t kMgaZOrg        = 0x1C0C; // 16/32-bit Depth (Z) buffer VRAM origin
 constexpr uintptr_t kMgaPlnWt       = 0x1C1C; // Plane Write Mask
 constexpr uintptr_t kMgaBCol        = 0x1C20; // Background Color
 constexpr uintptr_t kMgaFCol        = 0x1C24; // Foreground Color
@@ -35,6 +36,9 @@ constexpr uintptr_t kMgaYTop        = 0x1C98; // Clipping Y Top
 constexpr uintptr_t kMgaYBot        = 0x1C9C; // Clipping Y Bottom
 constexpr uintptr_t kMgaFxLeft      = 0x1CA8; // Trapezoid Left X
 constexpr uintptr_t kMgaFxRight     = 0x1CAC; // Trapezoid Right X
+constexpr uintptr_t kMgaDr0         = 0x1CC0; // Depth Z start (u16.15)
+constexpr uintptr_t kMgaDr2         = 0x1CC8; // Depth dZ/dX (s16.15)
+constexpr uintptr_t kMgaDr3         = 0x1CCC; // Depth dZ/dY (s16.15)
 constexpr uintptr_t kMgaDr4         = 0x1CD0; // Gouraud Red start (s8.15)
 constexpr uintptr_t kMgaDr6         = 0x1CD8; // Gouraud Red dX (s8.15)
 constexpr uintptr_t kMgaDr7         = 0x1CDC; // Gouraud Red dY (s8.15)
@@ -109,7 +113,9 @@ constexpr uintptr_t kMgaTexOrg4     = 0x2CB0;
 constexpr uintptr_t kMgaTDualStage0 = 0x2CF8;
 constexpr uintptr_t kMgaTDualStage1 = 0x2CFC;
 constexpr uint32_t kDwgILoad        = 0x00000009u;
-constexpr uint32_t kDwgAtypeI       = 0x00000070u; // Gouraud-interpolated RGB, no Z-compare
+constexpr uint32_t kDwgAtypeZI      = 0x00000030u; // Gouraud-interpolated RGB + Z-test & Z-write
+constexpr uint32_t kDwgAtypeI       = 0x00000070u; // Gouraud-interpolated RGB, no Z-write
+constexpr uint32_t kDwgZModeZlt     = 0x00000400u; // Z < Zbuf passes depth test
 constexpr uint32_t kDwgLinear       = 0x00000080u;
 constexpr uint32_t kDwgSolid        = 0x00000800u;
 constexpr uint32_t kDwgArZero       = 0x00001000u;
@@ -289,20 +295,31 @@ void mga_program_pixpllc(MgaDev* m, uint32_t clock_khz) {
     w_dac(m->mmio, kDacXPixPllCP, static_cast<uint8_t>((s << 3) | (p - 1u)));
 }
 
-bool mga_hw_set_scanout(FbDev* self, uint32_t vram_off) {
+bool mga_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (vram_off >= m->base.vram_bytes) return false;
-    mga_wait_idle_mmio(m->mmio);
+    const uintptr_t mmio = m->mmio;
+    mga_wait_idle_mmio(mmio);
     // mgag200_set_startadd(): startadd = byte_offset / 8; CRTCEXT0 written last (hardware latches at VBLANK).
     const uint32_t startadd = vram_off / 8u;
     const uint8_t crtcc = static_cast<uint8_t>((startadd >> 8) & 0xFFu);
     const uint8_t crtcd = static_cast<uint8_t>(startadd & 0xFFu);
-    uint8_t crtcext0 = r_ecrt(m->mmio, 0x00);
+    uint8_t crtcext0 = r_ecrt(mmio, 0x00);
     crtcext0 &= 0xB0u;
     crtcext0 |= static_cast<uint8_t>(((startadd >> 14) & 0x40u) | ((startadd >> 16) & 0x0Fu));
-    w_crtc(m->mmio, 0x0C, crtcc);
-    w_crtc(m->mmio, 0x0D, crtcd);
-    w_ecrt(m->mmio, 0x00, crtcext0);
+    w_crtc(mmio, 0x0C, crtcc);
+    w_crtc(mmio, 0x0D, crtcd);
+    w_ecrt(mmio, 0x00, crtcext0);
+    if (vsync && vram_off != m->scanout_vram_off) {
+        // Wait for the VBLANK edge (MGAREG_STATUS bit 3 = STAT_vsyncsts) so CRTC latches the new
+        // frontbuffer before the client clears the old frontbuffer (tear/flicker-free 60 Hz double buffering).
+        for (uint32_t spin = 0; spin < 200000u; ++spin) {
+            if ((r32(mmio, kMgaStatus) & 0x08u) == 0u) break;
+        }
+        for (uint32_t spin = 0; spin < 200000u; ++spin) {
+            if ((r32(mmio, kMgaStatus) & 0x08u) != 0u) break;
+        }
+    }
     m->scanout_vram_off = vram_off;
     return true;
 }
@@ -407,12 +424,30 @@ bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     m->base.pitch    = pitch;
     m->base.fb_bytes = static_cast<size_t>(pitch) * height;
     m->cur_pitch_px  = width;
-    mga_hw_set_scanout(self, 0u);
+    mga_hw_set_scanout(self, 0u, false);
     mga_init_2d(m);
     return true;
 }
 
 // --- Hardware 2D Acceleration Engine ---
+
+bool mga_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
+                      uint32_t w, uint32_t h, uint16_t z16) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (w == 0 || h == 0) return true;
+    const uintptr_t mmio = m->mmio;
+    const uint32_t zrep = (static_cast<uint32_t>(z16) << 16) | static_cast<uint32_t>(z16);
+    mga_fifo(mmio, 8);
+    w32_fast(mmio, kMgaMAccess, 0x00000001u); // 16-bpp (PW16)
+    w32_fast(mmio, kMgaPitch, pitch_px);
+    w32_fast(mmio, kMgaDstOrg, z_vram_off);
+    w32_fast(mmio, kMgaDwgCtl, kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
+    w32_fast(mmio, kMgaFCol, zrep);
+    w32_fast(mmio, kMgaFxBndry, (w << 16) | 0u);
+    w32_fast(mmio, kMgaYDstLen | kMgaExec, (0u << 16) | (h & 0xFFFFu));
+    mga_mb();
+    return true;
+}
 
 bool mga_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
@@ -573,20 +608,34 @@ inline uint32_t clamp_cslope(float v) {
     return static_cast<uint32_t>(static_cast<int32_t>(v));
 }
 
+inline uint32_t clamp_z15(float v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 2147483647.0f) return 0x7FFFFFFFu;
+    return static_cast<uint32_t>(v);
+}
+
+inline uint32_t clamp_zslope(float v) {
+    if (v >= 2147483647.0f) return 0x7FFFFFFFu;
+    if (v <= -2147483648.0f) return 0x80000000u;
+    return static_cast<uint32_t>(static_cast<int32_t>(v));
+}
+
 bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                             int32_t x0, int32_t y0, uint32_t rgb0,
-                             int32_t x1, int32_t y1, uint32_t rgb1,
-                             int32_t x2, int32_t y2, uint32_t rgb2) {
+                             uint32_t z_vram_off, bool z_write,
+                             int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
+                             int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
+                             int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2) {
     auto* m = reinterpret_cast<MgaDev*>(self);
-    auto swap_v = [](int32_t& ax, int32_t& ay, uint32_t& ac,
-                     int32_t& bx, int32_t& by, uint32_t& bc) {
+    auto swap_v = [](int32_t& ax, int32_t& ay, int32_t& az, uint32_t& ac,
+                     int32_t& bx, int32_t& by, int32_t& bz, uint32_t& bc) {
         int32_t tx = ax; ax = bx; bx = tx;
         int32_t ty = ay; ay = by; by = ty;
+        int32_t tz = az; az = bz; bz = tz;
         uint32_t tc = ac; ac = bc; bc = tc;
     };
-    if (y0 > y1) swap_v(x0, y0, rgb0, x1, y1, rgb1);
-    if (y1 > y2) swap_v(x1, y1, rgb1, x2, y2, rgb2);
-    if (y0 > y1) swap_v(x0, y0, rgb0, x1, y1, rgb1);
+    if (y0 > y1) swap_v(x0, y0, z0, rgb0, x1, y1, z1, rgb1);
+    if (y1 > y2) swap_v(x1, y1, z1, rgb1, x2, y2, z2, rgb2);
+    if (y0 > y1) swap_v(x0, y0, z0, rgb0, x1, y1, z1, rgb1);
     if (y2 <= y0) return true;
 
     const int32_t cross = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
@@ -608,13 +657,28 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     const float dr_dy = grad_y(r0, r1, r2), dg_dy = grad_y(g0, g1, g2), db_dy = grad_y(b0, b1, b2);
     const float fdx = cx - static_cast<float>(x0), fdy = cy - static_cast<float>(y0);
 
+    const bool use_z = (z_vram_off != 0xFFFFFFFFu);
+    const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | kDwgZModeZlt) : kDwgAtypeI;
+
     const uintptr_t mmio = m->mmio;
+    if (use_z) {
+        const float fz0 = static_cast<float>(z0) * kScale15,
+                    fz1 = static_cast<float>(z1) * kScale15,
+                    fz2 = static_cast<float>(z2) * kScale15;
+        const float dz_dx = grad_x(fz0, fz1, fz2), dz_dy = grad_y(fz0, fz1, fz2);
+        mga_fifo(mmio, 8);
+        w32_fast(mmio, kMgaZOrg, z_vram_off);
+        w32_fast(mmio, kMgaDr0,  clamp_z15(fz0 + fdx * dz_dx + fdy * dz_dy));
+        w32_fast(mmio, kMgaDr2,  clamp_zslope(dz_dx));
+        w32_fast(mmio, kMgaDr3,  clamp_zslope(dz_dy));
+    }
+
     mga_fifo(mmio, 16);
-    w32_fast(mmio, kMgaMAccess,   0x00000002u);
+    w32_fast(mmio, kMgaMAccess,   0x00000002u); // PW32 | ZW16
     w32_fast(mmio, kMgaPitch,     pitch_px);
     w32_fast(mmio, kMgaDstOrg,    dst_vram_off);
     w32_fast(mmio, kMgaAlphaCtrl, 0x00000101u); // AC_src_one | AC_dst_zero | AC_amode_alpha_channel
-    w32_fast(mmio, kMgaDwgCtl,    kDwgTrap | kDwgAtypeI | kDwgShiftZero | kDwgReplace);
+    w32_fast(mmio, kMgaDwgCtl,    kDwgTrap | z_bits | kDwgShiftZero | kDwgReplace);
     w32_fast(mmio, kMgaDr4,       clamp_c15(r0 + fdx * dr_dx + fdy * dr_dy));
     w32_fast(mmio, kMgaDr6,       clamp_cslope(dr_dx * kScale15));
     w32_fast(mmio, kMgaDr7,       clamp_cslope(dr_dy * kScale15));
@@ -643,7 +707,7 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     return true;
 }
 
-// --- Hardware 3D Perspective-Correct Textured + Gouraud-Lit Triangle Rasterizer (TMU + Hardware Trapezoids) ---
+// --- Hardware 3D Perspective-Correct Textured + Gouraud-Lit Triangle Rasterizer (TMU + Hardware Trapezoids + Z) ---
 
 uint32_t log2_pow2(uint32_t v) {
     uint32_t lg = 0;
@@ -652,20 +716,21 @@ uint32_t log2_pow2(uint32_t v) {
 }
 
 bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                         uint32_t z_vram_off, bool z_write,
                          uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                         int32_t x0, int32_t y0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                         int32_t x1, int32_t y1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                         int32_t x2, int32_t y2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) {
+                         int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
+                         int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
+                         int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (tex_w < 8u || tex_h < 8u || (tex_w & (tex_w - 1u)) != 0u || (tex_h & (tex_h - 1u)) != 0u) {
         return false;
     }
 
-    struct Vtx { int32_t x, y; float r, g, b, u, v, q; };
-    auto make_v = [](int32_t x, int32_t y, uint32_t rgb, int32_t u16, int32_t v16, int32_t q16) -> Vtx {
+    struct Vtx { int32_t x, y, z; float r, g, b, u, v, q; };
+    auto make_v = [](int32_t x, int32_t y, int32_t z, uint32_t rgb, int32_t u16, int32_t v16, int32_t q16) -> Vtx {
         const float q = (q16 > 0) ? (static_cast<float>(q16) / 65536.0f) : 1.0f;
         return Vtx{
-            x, y,
+            x, y, z,
             static_cast<float>((rgb >> 16) & 0xFFu),
             static_cast<float>((rgb >> 8) & 0xFFu),
             static_cast<float>(rgb & 0xFFu),
@@ -674,9 +739,9 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
             q,
         };
     };
-    Vtx p0 = make_v(x0, y0, rgb0, u0, v0, q0),
-        p1 = make_v(x1, y1, rgb1, u1, v1, q1),
-        p2 = make_v(x2, y2, rgb2, u2, v2, q2);
+    Vtx p0 = make_v(x0, y0, z0, rgb0, u0, v0, q0),
+        p1 = make_v(x1, y1, z1, rgb1, u1, v1, q1),
+        p2 = make_v(x2, y2, z2, rgb2, u2, v2, q2);
     auto swap_v = [](Vtx& a, Vtx& b) { Vtx tmp = a; a = b; b = tmp; };
     if (p0.y > p1.y) swap_v(p0, p1);
     if (p1.y > p2.y) swap_v(p1, p2);
@@ -717,6 +782,9 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t texheight = ((tex_h - 1u) << 18) | (((10u - log2_h - 8u) & 63u) << 9) | ((log2_h + 4u) & 63u);
     const uint32_t texctl = 0x02000006u | 0x00000100u | ((tex_w & 0x7FFu) << 9) | (is_g400 ? 0u : 0x20000000u);
 
+    const bool use_z = (z_vram_off != 0xFFFFFFFFu);
+    const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | kDwgZModeZlt) : kDwgAtypeI;
+
     const uintptr_t mmio = m->mmio;
     if (m->last_tex_off != tex_vram_off || m->last_tex_w != tex_w || m->last_tex_h != tex_h) {
         mga_fifo(mmio, 16);
@@ -742,14 +810,26 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         m->last_tex_h   = tex_h;
     }
 
+    if (use_z) {
+        const float fz0 = static_cast<float>(p0.z) * kScale15,
+                    fz1 = static_cast<float>(p1.z) * kScale15,
+                    fz2 = static_cast<float>(p2.z) * kScale15;
+        const float dz_dx = grad_x(fz0, fz1, fz2), dz_dy = grad_y(fz0, fz1, fz2);
+        mga_fifo(mmio, 8);
+        w32_fast(mmio, kMgaZOrg, z_vram_off);
+        w32_fast(mmio, kMgaDr0,  clamp_z15(fz0 + fdx * dz_dx + fdy * dz_dy));
+        w32_fast(mmio, kMgaDr2,  clamp_zslope(dz_dx));
+        w32_fast(mmio, kMgaDr3,  clamp_zslope(dz_dy));
+    }
+
     mga_fifo(mmio, 16);
-    w32_fast(mmio, kMgaMAccess, 0x00000002u);
+    w32_fast(mmio, kMgaMAccess, 0x00000002u); // PW32 | ZW16
     w32_fast(mmio, kMgaPitch, pitch_px);
     w32_fast(mmio, kMgaSrcOrg, dst_vram_off);
     w32_fast(mmio, kMgaDstOrg, dst_vram_off);
     w32_fast(mmio, kMgaFCol, 0u);
     w32_fast(mmio, kMgaAlphaCtrl, 0x00000101u); // AC_src_one | AC_dst_zero | AC_amode_alpha_channel | AC_alphasel_fromtex
-    w32_fast(mmio, kMgaDwgCtl, kDwgTexTrap | kDwgAtypeI | kDwgShiftZero | kDwgReplace);
+    w32_fast(mmio, kMgaDwgCtl, kDwgTexTrap | z_bits | kDwgShiftZero | kDwgReplace);
     w32_fast(mmio, kMgaDr4,  clamp_c15(p0.r + fdx * dr_dx + fdy * dr_dy));
     w32_fast(mmio, kMgaDr6,  clamp_cslope(dr_dx * kScale15));
     w32_fast(mmio, kMgaDr7,  clamp_cslope(dr_dy * kScale15));
@@ -816,6 +896,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.base.hw_set_mode        = mga_hw_set_mode;
     m.base.hw_set_scanout     = mga_hw_set_scanout;
     m.base.hw_wait_idle       = mga_wait_idle;
+    m.base.hw_clear_z16       = mga_hw_clear_z16;
     m.base.hw_draw_gouraud_tri = mga_hw_draw_gouraud_tri;
     m.base.hw_draw_tex_tri     = mga_hw_draw_tex_tri;
 
