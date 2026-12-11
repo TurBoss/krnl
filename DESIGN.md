@@ -137,3 +137,31 @@ One driver interface (`gpu/core/driver.h`) adapts seamlessly across four hardwar
 4. **M4 — Lightweight Vulkan 1.0 Frontend (`gpu/vk/`) + SPIR-V → `GfxIr`**:
    - `VkInstance`/`VkDevice`/`VkSwapchain`/`VkRenderPass`/`VkPipeline`/`VkCommandBuffer`/`VkQueueSubmit` + minimal SPIR-V binary decoder into `GfxIr`, running a Vulkan triangle & textured cube on VirGL and SW.
 
+---
+
+## 4. Lessons & Optimizations from Prior 3D Drivers (`mesa-remeber`, `xf86-video-parhelia`, `intel-poulsbo`)
+
+Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact, Matrox Mystique/G200/G400, Matrox Parhelia, Intel Poulsbo (PowerVR SGX), and `swrast` — to bake directly into `gpu/core/` from the start:
+
+### 4.1 Software Rasterizer & Hybrid CPU Fallback (`swrast`, `impact`, `tga`)
+- **16-pixel perspective runs & register-resident inner loop**: Step perspective `1/w` once per 16 pixels, load 4-byte texels in one 32-bit load, pack two channels per multiply (`d8f7b6e`), and store directly into the framebuffer without intermediate span buffers (`64ed3d9`, `05a2c30`, `5b7265f`).
+- **Early-Z before texel fetch + state-specialized fast paths**: Run the depth test *before* texture sampling (`170384d`); fold `GL_MODULATE` with white diffuse color into `GL_REPLACE` (`4933ed1`); step fog terms by additions (`05c984d`); use 64-bit fills for color/depth clears (`f02f120`); skip per-span setup for short spans (`0fbb13d`).
+- **Row-bounded CPU readback/writeback & clear-without-readback**: When a HW driver falls back to CPU rasterization, track dirty `[min_y, max_y]` rows, skip GPU readback entirely after a full clear (allocate a clean host shadow copy), and write back only touched rows (`eba537d`, `1b979cc`, `e50843c`).
+- **CPU reference oracle**: Always keep Tier-0 (`sw_tnl` + `sw_rast`) runnable on the exact same geometry and state as Tier-1..3 hardware (`parhelia 85602f9`) for instant pixel-level bisection.
+
+### 4.2 Vertex Pipeline, Native VBO Fetch & Batching (`tnl`, `mga`, `sgx`, `parhelia`)
+- **Zero-copy native VBO fetch**: Fetch static vertex buffers directly from GPU-resident GEM BOs (`mga 6a8e150`, `sgx 9b0f1c45`) instead of re-copying into transient staging buffers every frame.
+- **Dynamic attribute trimming**: Omit fog, specular, and unused texcoord slots from the hardware vertex format when disabled (`mga 6a74f8c`).
+- **Share T&L across multi-draw & group by batch-break rules**: Share one pipeline validation across consecutive non-indexed draws (`tnl 39b3921`); extend draw batches only across compatible primitive/object types (`sgx c4616d05`) and respect hardware overlap/drain rules (`parhelia e588c15`, `6bed148`); pack two `uint16_t` sequential indices per 32-bit store (`sgx 0bc53446`).
+
+### 4.3 Shader Compiler, Variant Caching & Register Metadata (`sgx`, `usse-cc`, `parhelia`)
+- **Last-variant fast-path cache & uniform generation counters**: Cache the last matched shader variant key (`sgx dfda8085`) and skip uniform buffer comparison/re-upload when the client's uniform generation counter is unchanged (`sgx 3c27f411`, `3ed4a83e`).
+- **Explicit resource metadata on compiled IR**: Every compiled `GfxIr` shader must export exact `temp_count`, `in_count`, `out_count`, and `sampler_mask` (missing temp-register allocation broke `SMP` on SGX) so backends allocate exact hardware register slots.
+- **Explicit `GL_REPLACE` vs vertex-color gating**: Keep `has_color` and `modulate_tex` orthogonal in `FixedFuncKey` (`parhelia 3f72743`, `90a0ed0`).
+
+### 4.4 Memory Management, Alignment & Submission Robustness (`drm/mga`, `drm/tga`, `drm/impact`, `sgx`)
+- **Clean-shadow eviction & non-stalling transient allocs**: Retain system-RAM shadow copies of read-only VRAM textures/VBOs and evict clean-shadowed BOs first under VRAM pressure with zero readback (`drm/mga af5a0c4`, `311751e`); fail fast on transient VBO allocation rather than stalling on compaction (`drm/mga a5c866a`).
+- **Pitch alignment & tiling/twiddling in `GpuCaps`**: Encode hardware pitch alignment constraints (e.g. 32-pixel pitch multiples on MGA `362bf1f`) and tiled/twiddled texture partial-blit support (`sgx 981e2d8a`) directly in `gpu/core/` surface descriptors.
+- **Bounded submissions & progress-aware hang checks**: Split oversized command buffers (`impact 0ac780c`), emit explicit compiler/memory barriers between MMIO engine stores on x86 (`drm/tga a257014`), and check forward progress in the ring/primary list before declaring a GPU hang (`drm/mga cf4b896`).
+
+
