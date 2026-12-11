@@ -2924,12 +2924,15 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         abi::FbBootInfo info{};
         if (g_boot->fb_phys != 0 && g_boot->fb_width > 0 && g_boot->fb_height > 0 &&
             g_boot->fb_pitch >= g_boot->fb_width * 4u) {
-            constexpr size_t kMaxFbPages = 192u; // 768 KiB window [0x40000..0x100000) inside 2 MiB user VA
+            const bool hi_res_aperture = (g_boot->fb_vsize >= 4096u);
+            const size_t max_fb_pages = hi_res_aperture ? (g_boot->fb_vsize / 4096u) : 192u;
             const size_t total_bytes = static_cast<size_t>(g_boot->fb_pitch) * g_boot->fb_height;
             size_t pages = (total_bytes + 4095u) / 4096u;
-            if (pages > kMaxFbPages) pages = kMaxFbPages;
+            if (pages > max_fb_pages) pages = max_fb_pages;
             const hal::PhysAddr fb_pa = g_boot->fb_phys & ~0xFFFULL;
-            const hal::VirtAddr fb_va = g_boot->user_vbase + 0x40000u;
+            const hal::VirtAddr fb_va = hi_res_aperture
+                ? (g_boot->user_vbase + g_boot->user_vsize)
+                : (g_boot->user_vbase + 0x40000u);
             for (size_t p = 0; p < pages; ++p) {
                 if (!g_hal->aspace_map_page(t->aspace, fb_va + p * 4096u, fb_pa + p * 4096u,
                                             hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {

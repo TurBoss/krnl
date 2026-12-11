@@ -104,7 +104,8 @@ constexpr uint16_t kPitCh0 = 0x40, kPitCmd = 0x43;
 constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
-constexpr size_t   kUserVirtSize = 2 * 1024 * 1024;
+constexpr size_t   kUserVirtSize = 2 * 1024 * 1024;        // 2 MiB private per-process user window
+constexpr size_t   kFbApertureSize = 16 * 1024 * 1024;     // 16 MiB high-res GOP FB aperture above user window
 constexpr size_t   kMaxAspaces = 16;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
@@ -127,20 +128,31 @@ bool irq_enable(hal::IrqId irq) {
     return true;
 }
 
+bool g_has_com1 = true;
+
 void serial_init() {
+    outb(kCom1 + 7, 0xA5);
+    g_has_com1 = (inb(kCom1 + 7) == 0xA5);
+    if (!g_has_com1) return;
     outb(kCom1 + 1, 0x00); outb(kCom1 + 3, 0x80);
     outb(kCom1 + 0, 0x01); outb(kCom1 + 1, 0x00);
     outb(kCom1 + 3, 0x03); outb(kCom1 + 2, 0xC7); outb(kCom1 + 4, 0x0B);
 }
 
 void serial_putc_raw(char c) {
-    while ((inb(kCom1 + 5) & 0x20) == 0) {}
+    if (!g_has_com1) return;
+    for (uint32_t spin = 0; spin < 100000u; ++spin) {
+        if ((inb(kCom1 + 5) & 0x20) != 0) break;
+    }
     outb(kCom1, static_cast<uint8_t>(c));
 }
+
+void early_fb_putc(char c);
 
 void console_putc(char c) {
     if (c == '\n') serial_putc_raw('\r');
     serial_putc_raw(c);
+    if (!g_has_com1) early_fb_putc(c);
 }
 
 uint8_t g_console_lock = 0;
@@ -202,6 +214,7 @@ alignas(4096) uint64_t g_aspace_pml4[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pdpt[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pd[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pt[kMaxAspaces][512];
+alignas(4096) uint64_t g_fb_pt[8][512]; // Shared 16 MiB high-res GOP framebuffer aperture [0x200000..0x1200000)
 uint8_t g_aspace_used[kMaxAspaces];
 uint8_t g_pcid_dirty[kMaxAspaces];
 hal::AspaceId g_loaded_aspace[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -285,12 +298,27 @@ hal::CpuId current_cpu_id();
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize + kFbApertureSize) return false;
 
     const size_t slot = aspace - 1;
     const uint32_t cpu = current_cpu_id() & 1u;
+    const size_t off = static_cast<size_t>(va - kUserVirtBase);
+    const size_t pd_idx = off >> 21;
+    const size_t pt_idx = (off >> 12) & 0x1FFu;
+    uint64_t* pt_entry = nullptr;
+    if (pd_idx == 0) {
+        pt_entry = &g_aspace_pt[slot][pt_idx];
+    } else if (pd_idx <= 8) {
+        if (g_aspace_pd[slot][pd_idx] == 0) {
+            g_aspace_pd[slot][pd_idx] =
+                reinterpret_cast<uint64_t>(&g_fb_pt[pd_idx - 1][0]) | (1ULL << 0) | (1ULL << 1) | (1ULL << 2);
+        }
+        pt_entry = &g_fb_pt[pd_idx - 1][pt_idx];
+    } else {
+        return false;
+    }
     if (flags == 0) {
-        g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = 0;
+        *pt_entry = 0;
         if (g_loaded_aspace[cpu] == aspace) {
             asm volatile("invlpg (%0)" : : "r"(va) : "memory");
         } else if (g_pcid_enabled) {
@@ -306,7 +334,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         pte |= (1ULL << 63);
     }
 
-    g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = pte;
+    *pt_entry = pte;
     if (g_loaded_aspace[cpu] == aspace) {
         asm volatile("invlpg (%0)" : : "r"(va) : "memory");
     } else if (g_pcid_enabled) {
@@ -811,6 +839,40 @@ uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
     return 0;
 }
 
+uint32_t g_early_fb_x = 0;
+uint32_t g_early_fb_y = 0;
+
+void early_fb_putc(char c) {
+    if (g_gop_fb_phys == 0 || g_gop_fb_phys >= 0x100000000ULL ||
+        g_gop_fb_w < 8 || g_gop_fb_h < 8 || g_gop_fb_pitch < g_gop_fb_w * 4u) {
+        return;
+    }
+    if (c == '\r') { g_early_fb_x = 0; return; }
+    if (c == '\n') {
+        g_early_fb_x = 0;
+        g_early_fb_y += 8;
+        if (g_early_fb_y + 8 > g_gop_fb_h) g_early_fb_y = 0;
+        return;
+    }
+    auto* fb = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(g_gop_fb_phys));
+    const uint32_t fg = 0x00E0F0FFu;
+    const uint32_t bg = 0x00101820u;
+    const uint8_t pat = (c > ' ') ? static_cast<uint8_t>(0x3Cu) : 0x00u;
+    for (uint32_t r = 0; r < 8; ++r) {
+        auto* row = reinterpret_cast<volatile uint32_t*>(fb + (g_early_fb_y + r) * g_gop_fb_pitch + g_early_fb_x * 4u);
+        const uint8_t bits = (r == 0 || r == 7) ? 0x00u : ((r == 3) ? static_cast<uint8_t>(c) : pat);
+        for (uint32_t col = 0; col < 8; ++col) {
+            row[col] = (bits & (1u << (7u - col))) ? fg : bg;
+        }
+    }
+    g_early_fb_x += 8;
+    if (g_early_fb_x + 8 > g_gop_fb_w) {
+        g_early_fb_x = 0;
+        g_early_fb_y += 8;
+        if (g_early_fb_y + 8 > g_gop_fb_h) g_early_fb_y = 0;
+    }
+}
+
 } // namespace
 
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId)) {
@@ -973,6 +1035,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .fb_height = g_gop_fb_h,
         .fb_pitch = g_gop_fb_pitch,
         .fb_bpp = g_gop_fb_bpp,
+        .fb_vsize = kFbApertureSize,
     };
 
     kern_main(ops, boot);
