@@ -886,10 +886,53 @@ size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     return static_cast<size_t>(r) / size;
 }
 
+ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
+    if (count == 0) return 0;
+    const auto* src = static_cast<const char*>(buf);
+    size_t done = 0;
+    while (done < count) {
+        const size_t rem = count - done;
+        if (rem <= sizeof(abi::IpcMsg::data)) {
+            abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                        reinterpret_cast<uintptr_t>(src + done),
+                                        static_cast<uint32_t>(rem), 0, 2);
+            sq.aux[1] = offset + static_cast<uint32_t>(done);
+            int32_t r = abi::kErrAgain;
+            while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+            if (r <= 0) return (done > 0) ? static_cast<ssize_t>(done) : static_cast<ssize_t>(r);
+            done += static_cast<size_t>(r);
+        } else if (ensure_libc_shm()) {
+            const size_t chunk = (rem > 2048u) ? 2048u : rem;
+            memcpy(g_shm_buf + 2048, src + done, chunk);
+            abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0,
+                                        static_cast<uint32_t>(chunk), 0, 2);
+            sq.flags = abi::kSqeFlagShm;
+            sq.aux[0] = g_shm_id;
+            sq.offset = 2048;
+            sq.aux[1] = offset + static_cast<uint32_t>(done);
+            int32_t r = abi::kErrAgain;
+            while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+            if (r <= 0) return (done > 0) ? static_cast<ssize_t>(done) : static_cast<ssize_t>(r);
+            // Sync barrier so the server consumes g_shm_buf+2048 before we reuse it.
+            abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 0, 0, 3);
+            sync.flags = abi::kSqeFlagShm;
+            sync.aux[0] = g_shm_id;
+            sync.offset = 0;
+            while (usr::ring_call(libc_ring(), sync) == abi::kErrAgain) {}
+            done += static_cast<size_t>(r);
+        } else {
+            return (done > 0) ? static_cast<ssize_t>(done) : -1;
+        }
+    }
+    return static_cast<ssize_t>(done);
+}
+
 size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
     if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
     const size_t total = size * nmemb;
-    const ssize_t w = write(stream->fd, ptr, total);
+    const ssize_t w = stream->is_std
+        ? write(stream->fd, ptr, total)
+        : write_at(stream->fd, ptr, total, stream->offset);
     if (w <= 0) return 0;
     stream->offset += static_cast<uint32_t>(w);
     return static_cast<size_t>(w) / size;
@@ -903,6 +946,10 @@ char* fgets(char* s, int size, FILE* stream) {
     for (size_t i = 0; i < n; ++i) {
         if (s[i] == '\n') {
             s[i + 1] = '\0';
+            if (!stream->is_std && i + 1 < n) {
+                stream->offset -= static_cast<uint32_t>(n - (i + 1));
+                stream->eof = false;
+            }
             break;
         }
     }

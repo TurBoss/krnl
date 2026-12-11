@@ -1802,7 +1802,27 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                           has_sub(httpcap, "hello from real Linux ext2!") &&
                           has_sub(rccap, "httpd_port=8082"));
             }
-            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok);
+            // 9. Disk-backed POSIX /ext2/bin/ed interactive/scripted line editor on /ext2.
+            char edcap[128]{};
+            const int32_t ed_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ed",
+                                                "/ext2/bin/ed /ext2/edtest.txt -e a:alpha;a:beta;2c:krnl;p;w;q",
+                                                edcap, sizeof(edcap));
+            char ed2cap[128]{};
+            const int32_t ed2_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ed",
+                                                 "/ext2/bin/ed /ext2/edtest.txt -e 1c:hello;p;w;q",
+                                                 ed2cap, sizeof(ed2cap));
+            char edcat[128]{};
+            const int32_t edcat_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
+                                                   "/ext2/bin/cat /ext2/edtest.txt",
+                                                   edcat, sizeof(edcat));
+            static constexpr char kEdTest[] = "/ext2/edtest.txt";
+            (void)usr::unlink(ring, kEdTest);
+            const bool ed_ok = (ed_rc == 0 && ed2_rc == 0 && edcat_rc == 0 &&
+                                has_sub(edcap, "alpha\nkrnl\n") &&
+                                has_sub(ed2cap, "hello\nkrnl\n") &&
+                                has_sub(edcat, "hello\nkrnl\n"));
+
+            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok);
         }
     }
 
