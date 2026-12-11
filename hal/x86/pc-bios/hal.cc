@@ -209,7 +209,38 @@ bool irq_enable(hal::IrqId irq) {
 struct [[gnu::packed]] MultibootInfo {
     uint32_t flags, mem_lower, mem_upper, boot_device, cmdline;
     uint32_t mods_count, mods_addr, syms[4], mmap_length, mmap_addr;
+    uint32_t drives_length, drives_addr, config_table, boot_loader_name, apm_table;
+    uint32_t vbe_control_info, vbe_mode_info;
+    uint16_t vbe_mode, vbe_interface_seg, vbe_interface_off, vbe_interface_len;
+    uint64_t framebuffer_addr;
+    uint32_t framebuffer_pitch, framebuffer_width, framebuffer_height;
+    uint8_t  framebuffer_bpp, framebuffer_type;
 };
+
+struct [[gnu::packed]] VbeModeInfo {
+    uint16_t attributes;
+    uint8_t  win_a, win_b;
+    uint16_t granularity, win_size, seg_a, seg_b;
+    uint32_t win_func_ptr;
+    uint16_t pitch;
+    uint16_t width, height;
+    uint8_t  w_char, y_char, planes, bpp, banks;
+    uint8_t  memory_model, bank_size, image_pages, reserved0;
+    uint8_t  red_mask, red_pos, green_mask, green_pos, blue_mask, blue_pos;
+    uint8_t  rsvd_mask, rsvd_pos, direct_color_attrs;
+    uint32_t phys_base_ptr;
+    uint32_t offscreen_mem_off;
+    uint16_t offscreen_mem_size;
+    uint16_t lin_pitch;
+};
+
+uint64_t g_vbe_fb_phys = 0;
+uint32_t g_vbe_fb_w = 0;
+uint32_t g_vbe_fb_h = 0;
+uint32_t g_vbe_fb_pitch = 0;
+uint32_t g_vbe_fb_bpp = 0;
+constexpr uint32_t kFbApertureSize = 16u * 1024u * 1024u; // 16 MiB shared VBE FB window
+alignas(4096) uint32_t g_fb_pt[4][1024];
 
 struct [[gnu::packed]] MultibootMmapEntry {
     uint32_t size;
@@ -241,6 +272,27 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                     }
                 }
                 off += e->size + sizeof(e->size);
+            }
+        }
+        if ((mb->flags & (1u << 12)) != 0 && mb->framebuffer_type == 1u &&
+            mb->framebuffer_addr != 0 && mb->framebuffer_addr < 0x100000000ULL &&
+            mb->framebuffer_bpp == 32u && mb->framebuffer_width > 0 && mb->framebuffer_height > 0 &&
+            mb->framebuffer_pitch >= mb->framebuffer_width * 4u) {
+            g_vbe_fb_phys  = mb->framebuffer_addr;
+            g_vbe_fb_w     = mb->framebuffer_width;
+            g_vbe_fb_h     = mb->framebuffer_height;
+            g_vbe_fb_pitch = mb->framebuffer_pitch;
+            g_vbe_fb_bpp   = mb->framebuffer_bpp;
+        } else if ((mb->flags & (1u << 11)) != 0 && mb->vbe_mode_info != 0) {
+            const auto* vmi = reinterpret_cast<const VbeModeInfo*>(mb->vbe_mode_info);
+            const uint32_t pitch = (vmi->lin_pitch != 0) ? vmi->lin_pitch : vmi->pitch;
+            if ((vmi->attributes & 0x80u) != 0 && vmi->bpp == 32u && vmi->phys_base_ptr != 0 &&
+                vmi->width > 0 && vmi->height > 0 && pitch >= static_cast<uint32_t>(vmi->width) * 4u) {
+                g_vbe_fb_phys  = static_cast<uint64_t>(vmi->phys_base_ptr);
+                g_vbe_fb_w     = vmi->width;
+                g_vbe_fb_h     = vmi->height;
+                g_vbe_fb_pitch = pitch;
+                g_vbe_fb_bpp   = vmi->bpp;
             }
         }
     }
@@ -316,11 +368,25 @@ void aspace_destroy(hal::AspaceId aspace) {
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0 || pa >= 0x100000000ULL) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
     const size_t slot = aspace - 1;
+    uint32_t* pt_entry = nullptr;
+    if (va >= kUserVirtBase && va < kUserVirtBase + kUserVirtSize) {
+        pt_entry = &g_aspace_pt[slot][(va - kUserVirtBase) >> 12];
+    } else if (va >= kUserVirtBase + kUserVirtSize &&
+               va < kUserVirtBase + kUserVirtSize + kFbApertureSize) {
+        const size_t fb_off = static_cast<size_t>(va - (kUserVirtBase + kUserVirtSize));
+        const size_t pd_off = fb_off >> 22;
+        const size_t pt_idx = (fb_off >> 12) & 0x3FFu;
+        g_aspace_pd[slot][65 + pd_off] = reinterpret_cast<uint32_t>(&g_fb_pt[pd_off][0]) |
+                                         (1u << 0) | (1u << 1) | (1u << 2);
+        pt_entry = &g_fb_pt[pd_off][pt_idx];
+    } else {
+        return false;
+    }
+
     if (flags == 0) {
-        g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = 0;
+        *pt_entry = 0;
         if (g_loaded_aspace == aspace) {
             asm volatile("invlpg (%0)" : : "r"(va) : "memory");
         }
@@ -331,7 +397,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (flags & hal::kMapWrite) pte |= (1u << 1);
     if (flags & hal::kMapDevice) pte |= (1u << 4); // PCD (cache disable)
 
-    g_aspace_pt[slot][(va - kUserVirtBase) >> 12] = pte;
+    *pt_entry = pte;
     if (g_loaded_aspace == aspace) {
         asm volatile("invlpg (%0)" : : "r"(va) : "memory");
     }
@@ -702,6 +768,12 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .net_irq = 0,
         .arch_name = "i386",
         .platform_name = "pc-bios",
+        .fb_phys = g_vbe_fb_phys,
+        .fb_width = g_vbe_fb_w,
+        .fb_height = g_vbe_fb_h,
+        .fb_pitch = g_vbe_fb_pitch,
+        .fb_bpp = g_vbe_fb_bpp,
+        .fb_vsize = kFbApertureSize,
     };
 
     kern_main(ops, boot);

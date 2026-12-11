@@ -1,8 +1,17 @@
 .section .multiboot, "a"
 .align 4
 .long 0x1BADB002              /* Multiboot 1 magic */
-.long 0x00000003              /* Flags: page align + memory map */
-.long -(0x1BADB002 + 3)       /* Checksum */
+.long 0x00000007              /* Flags: page align + memory map + video mode */
+.long -(0x1BADB002 + 7)       /* Checksum */
+.long 0                       /* header_addr (unused) */
+.long 0                       /* load_addr (unused) */
+.long 0                       /* load_end_addr (unused) */
+.long 0                       /* bss_end_addr (unused) */
+.long 0                       /* entry_addr (unused) */
+.long 0                       /* mode_type: 0 = linear graphics */
+.long 1024                    /* preferred width */
+.long 768                     /* preferred height */
+.long 32                      /* preferred bpp */
 
 .section .text.boot, "ax"
 .code32
