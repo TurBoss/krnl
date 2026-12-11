@@ -24,9 +24,10 @@ struct FbDev {
                          uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) = nullptr;
     bool (*hw_blit_2d)(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
                        uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) = nullptr;
-    bool (*hw_draw_text8x8)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                            uint32_t x, uint32_t y, uint32_t fg_rgb, uint32_t bg_rgb,
-                            const char* text, uint32_t len) = nullptr;
+    bool (*hw_blit_mono1bpp)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                             uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                             uint32_t fg_rgb, uint32_t bg_rgb,
+                             const uint8_t* bits, size_t bits_len) = nullptr;
     bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;

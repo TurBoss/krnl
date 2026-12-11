@@ -1,5 +1,4 @@
 #include "abi/drm.h"
-#include "abi/font8x8.h"
 #include "common/ring_client.h"
 #include "drivers/fb_drv.h"
 
@@ -199,30 +198,34 @@ void surf_blit_2d(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView& src
     }
 }
 
-void surf_draw_text8x8(fb::FbDev* dev, const SurfaceView& s, uint32_t x, uint32_t y,
-                       uint32_t fg_rgb, uint32_t bg_rgb, const char* text, uint32_t len) {
-    if (!s.pixels || y + 8u > s.height) return;
-    if (s.is_vram && dev->hw_draw_text8x8 &&
-        dev->hw_draw_text8x8(dev, s.vram_off, s.stride, x, y, fg_rgb, bg_rgb, text, len)) {
+void surf_blit_mono1bpp(fb::FbDev* dev, const SurfaceView& s,
+                        uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                        uint32_t fg_rgb, uint32_t bg_rgb,
+                        const uint8_t* bits, size_t bits_len) {
+    if (!s.pixels || !bits || w == 0 || h == 0 || (w & 7u) != 0u) return;
+    if (x + w > s.width || y + h > s.height) return;
+    const size_t row_bytes = w / 8u;
+    if (bits_len < row_bytes * h) return;
+    if (s.is_vram && dev->hw_blit_mono1bpp &&
+        dev->hw_blit_mono1bpp(dev, s.vram_off, s.stride, x, y, w, h, fg_rgb, bg_rgb, bits, bits_len)) {
         return;
     }
     const uint32_t fg = abi::cpu_to_le32(fg_rgb & 0x00FFFFFFu);
     const uint32_t bg = abi::cpu_to_le32(bg_rgb & 0x00FFFFFFu);
-    for (uint32_t i = 0; i < len; ++i) {
-        const uint32_t gx = x + i * 8u;
-        if (gx + 8u > s.width) break;
-        const uint8_t* bits = abi::lookup_glyph8x8(text[i]);
-        for (uint32_t r = 0; r < 8u; ++r) {
-            volatile uint32_t* dst = s.pixels + (y + r) * s.stride + gx;
-            const uint8_t m = bits[r];
-            dst[0] = (m & 0x80u) ? fg : bg;
-            dst[1] = (m & 0x40u) ? fg : bg;
-            dst[2] = (m & 0x20u) ? fg : bg;
-            dst[3] = (m & 0x10u) ? fg : bg;
-            dst[4] = (m & 0x08u) ? fg : bg;
-            dst[5] = (m & 0x04u) ? fg : bg;
-            dst[6] = (m & 0x02u) ? fg : bg;
-            dst[7] = (m & 0x01u) ? fg : bg;
+    for (uint32_t r = 0; r < h; ++r) {
+        volatile uint32_t* dst = s.pixels + (y + r) * s.stride + x;
+        const uint8_t* src_row = bits + r * row_bytes;
+        for (size_t bx = 0; bx < row_bytes; ++bx) {
+            const uint8_t m = src_row[bx];
+            volatile uint32_t* p = dst + bx * 8u;
+            p[0] = (m & 0x80u) ? fg : bg;
+            p[1] = (m & 0x40u) ? fg : bg;
+            p[2] = (m & 0x20u) ? fg : bg;
+            p[3] = (m & 0x10u) ? fg : bg;
+            p[4] = (m & 0x08u) ? fg : bg;
+            p[5] = (m & 0x04u) ? fg : bg;
+            p[6] = (m & 0x02u) ? fg : bg;
+            p[7] = (m & 0x01u) ? fg : bg;
         }
     }
 }
@@ -252,14 +255,13 @@ int32_t exec_drm_cs(fb::FbDev* dev, const uint8_t* cs, size_t cs_bytes) {
             if (resolve_surface(dev, arg(1), &dst) && resolve_surface(dev, arg(2), &src)) {
                 surf_blit_2d(dev, dst, src, arg(3), arg(4), arg(5), arg(6), arg(7), arg(8));
             }
-        } else if (op == abi::GpuCmdOp::kDrawText8x8 && words >= 7u) {
+        } else if (op == abi::GpuCmdOp::kBlitMono1bpp && words >= 8u) {
             SurfaceView dst{};
-            const uint32_t tlen = arg(6);
-            const size_t text_off = off + 7u * 4u;
-            if (text_off + tlen <= off + static_cast<size_t>(words) * 4u &&
-                resolve_surface(dev, arg(1), &dst)) {
-                surf_draw_text8x8(dev, dst, arg(2), arg(3), arg(4), arg(5),
-                                  reinterpret_cast<const char*>(cs + text_off), tlen);
+            const size_t bits_off = off + 8u * 4u;
+            const size_t bits_len = static_cast<size_t>(words - 8u) * 4u;
+            if (resolve_surface(dev, arg(1), &dst)) {
+                surf_blit_mono1bpp(dev, dst, arg(2), arg(3), arg(4), arg(5),
+                                   arg(6), arg(7), cs + bits_off, bits_len);
             }
         } else if (op == abi::GpuCmdOp::kPresent && words >= 6u) {
             SurfaceView dst{}, src{};

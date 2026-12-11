@@ -1,4 +1,3 @@
-#include "abi/font8x8.h"
 #include "drivers/fb_drv.h"
 
 // Native Matrox MGA (G200 / G400 / G450 / G550) KMS Modesetting & Hardware 2D Acceleration Driver.
@@ -394,54 +393,46 @@ bool mga_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
     return true;
 }
 
-bool mga_hw_draw_text8x8(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                         uint32_t x, uint32_t y, uint32_t fg_rgb, uint32_t bg_rgb,
-                         const char* text, uint32_t len) {
+bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                          uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                          uint32_t fg_rgb, uint32_t bg_rgb,
+                          const uint8_t* bits, size_t bits_len) {
     auto* m = reinterpret_cast<MgaDev*>(self);
-    if (len == 0 || y + 8u > m->base.height) return true;
+    if (!bits || w == 0 || h == 0 || (w & 7u) != 0u) return false;
+    if (x + w > m->base.width || y + h > m->base.height) return false;
+    const size_t row_bytes = w / 8u;
+    const size_t need_bytes = row_bytes * h;
+    if (bits_len < need_bytes) return false;
+
     const uintptr_t mmio = m->mmio;
     volatile uint32_t* iload = reinterpret_cast<volatile uint32_t*>(mmio + kMgaIload);
+    const size_t full_words = need_bytes / 4u;
+    const size_t rem_bytes = need_bytes & 3u;
 
     // Hardware 1-bpp monochrome expansion via ILOAD (32x less PCI bus traffic than 32-bpp writes).
-    uint32_t done = 0;
-    while (done < len) {
-        const uint32_t gx = x + done * 8u;
-        if (gx + 8u > m->base.width) break;
-        uint32_t chunk = len - done;
-        const uint32_t max_fit = (m->base.width - gx) / 8u;
-        if (chunk > max_fit) chunk = max_fit;
-        if (chunk > 64u) chunk = 64u;
-        if (chunk == 0) break;
+    mga_fifo(mmio, 10);
+    w32(mmio, kMgaMAccess, 0x00000002u);
+    w32(mmio, kMgaPitch, pitch_px);
+    w32(mmio, kMgaDstOrg, dst_vram_off);
+    w32(mmio, kMgaDwgCtl, kDwgILoad | kDwgSgnZero | kDwgShiftZero |
+                          kDwgBMonoWf | kDwgLinear | kDwgReplace);
+    w32(mmio, kMgaFCol, fg_rgb & 0x00FFFFFFu);
+    w32(mmio, kMgaBCol, bg_rgb & 0x00FFFFFFu);
+    w32(mmio, kMgaFxBndry, ((x + w - 1u) << 16) | (x & 0xFFFFu));
+    w32(mmio, kMgaAr0, h * w - 1u);
+    w32(mmio, kMgaAr3, 0u);
+    w32(mmio, kMgaYDstLen | kMgaExec, (y << 16) | (h & 0xFFFFu));
 
-        uint8_t bits[8u * 64u + 4u]{};
-        for (uint32_t r = 0; r < 8u; ++r) {
-            for (uint32_t i = 0; i < chunk; ++i) {
-                bits[r * chunk + i] = abi::lookup_glyph8x8(text[done + i])[r];
-            }
-        }
-        const uint32_t px_w = chunk * 8u;
-        const uint32_t words = (8u * chunk + 3u) / 4u;
-
-        mga_fifo(mmio, 10);
-        w32(mmio, kMgaMAccess, 0x00000002u);
-        w32(mmio, kMgaPitch, pitch_px);
-        w32(mmio, kMgaDstOrg, dst_vram_off);
-        w32(mmio, kMgaDwgCtl, kDwgILoad | kDwgSgnZero | kDwgShiftZero |
-                              kDwgBMonoWf | kDwgLinear | kDwgReplace);
-        w32(mmio, kMgaFCol, fg_rgb & 0x00FFFFFFu);
-        w32(mmio, kMgaBCol, bg_rgb & 0x00FFFFFFu);
-        w32(mmio, kMgaFxBndry, ((gx + px_w - 1u) << 16) | (gx & 0xFFFFu));
-        w32(mmio, kMgaAr0, 8u * px_w - 1u);
-        w32(mmio, kMgaAr3, 0u);
-        w32(mmio, kMgaYDstLen | kMgaExec, (y << 16) | 8u);
-
-        for (uint32_t w = 0; w < words; ++w) {
-            iload[0] = abi::cpu_to_le32(abi::rd_le32(bits + w * 4u));
-        }
-        mga_mb();
-        mga_wait_idle_mmio(mmio);
-        done += chunk;
+    for (size_t i = 0; i < full_words; ++i) {
+        iload[0] = abi::cpu_to_le32(abi::rd_le32(bits + i * 4u));
     }
+    if (rem_bytes > 0) {
+        uint8_t tail[4]{};
+        for (size_t k = 0; k < rem_bytes; ++k) tail[k] = bits[full_words * 4u + k];
+        iload[0] = abi::cpu_to_le32(abi::rd_le32(tail));
+    }
+    mga_mb();
+    mga_wait_idle_mmio(mmio);
     return true;
 }
 
@@ -468,7 +459,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.base.vram_bytes      = mapped_vram;
     m.base.hw_fill_rect    = mga_hw_fill_rect;
     m.base.hw_blit_2d      = mga_hw_blit_2d;
-    m.base.hw_draw_text8x8 = mga_hw_draw_text8x8;
+    m.base.hw_blit_mono1bpp = mga_hw_blit_mono1bpp;
     m.base.hw_set_mode     = mga_hw_set_mode;
     m.base.hw_set_scanout  = mga_hw_set_scanout;
     m.base.hw_wait_idle    = mga_wait_idle;

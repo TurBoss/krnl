@@ -389,6 +389,8 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/virtio-input-drv.elf build/ext2root/drv/virtio-input-drv
 	@cp $(USER_DIR)/bochs-vbe-drv.elf build/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf build/ext2root/drv/virtio-gpu-drv
+	@cp assets/font8x16.psf build/ext2root/etc/font8x16.psf
+	@cp assets/font8x8.psf build/ext2root/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 2048
 	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,4096); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
@@ -537,6 +539,8 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@cp $(USER_DIR)/ext2_cat.elf build/pxe-ext2/bin/cat
 	@cp $(USER_DIR)/ext2_ls.elf build/pxe-ext2/bin/ls
 	@cp $(USER_DIR)/ext2_ps.elf build/pxe-ext2/bin/ps
+	@cp assets/font8x16.psf build/pxe-ext2/etc/font8x16.psf
+	@cp assets/font8x8.psf build/pxe-ext2/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 256
 
 run-pxe: pxe-stage
@@ -745,7 +749,7 @@ $(USER_DIR)/fb_probe.o: fb/drivers/probe.cc fb/drivers/fb_drv.h include/abi/pci.
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ifb -c $< -o $@
 
-$(USER_DIR)/fb_matrox.o: fb/drivers/matrox-mga/driver.cc fb/drivers/fb_drv.h include/abi/font8x8.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_matrox.o: fb/drivers/matrox-mga/driver.cc fb/drivers/fb_drv.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ifb -c $< -o $@
 
@@ -753,19 +757,19 @@ $(USER_DIR)/fb_bochs.o: fb/drivers/bochs-vbe/driver.cc fb/drivers/fb_drv.h inclu
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ifb -c $< -o $@
 
-$(USER_DIR)/fb-srv.elf: fb/fb-srv/main.cc fb/drivers/fb_drv.h include/abi/drm.h include/abi/font8x8.h $(FB_DRV_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fb-srv.elf: fb/fb-srv/main.cc fb/drivers/fb_drv.h include/abi/drm.h $(FB_DRV_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ifb -c fb/fb-srv/main.cc -o $(USER_DIR)/fb-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fb-srv.o $(FB_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/fbterm.elf: user/fbterm/main.cc include/abi/drm.h include/abi/font8x8.h include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fbterm.elf: user/fbterm/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/fbterm/main.cc -o $(USER_DIR)/fbterm.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbterm.o $(USER_LIB)
 
-$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
+$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS) assets/font8x16.psf assets/font8x8.psf
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -I$(USER_DIR) -c $< -o $@
+	$(AS) $(ASFLAGS) -I$(USER_DIR) -Iassets -c $< -o $@
 
 $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)

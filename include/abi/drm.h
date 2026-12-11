@@ -79,7 +79,7 @@ enum class GpuCmdOp : uint16_t {
     // 2D Engine (0x0001..0x00FF)
     kFillRect     = 0x0001, // [hdr, dst_handle, x, y, w, h, rgb] (7 words)
     kBlit2d       = 0x0002, // [hdr, dst_handle, src_handle, dst_x, dst_y, src_x, src_y, w, h] (9 words)
-    kDrawText8x8  = 0x0003, // [hdr, dst_handle, x, y, fg_rgb, bg_rgb, len, packed_chars...]
+    kBlitMono1bpp = 0x0003, // [hdr, dst_handle, x, y, w, h, fg_rgb, bg_rgb, packed_1bpp_bits...] (8+N words)
     kPresent      = 0x0004, // [hdr, src_handle, x, y, w, h] (6 words)
     // 3D Engine (0x0100+, reserved for VirGL / hardware 3D backends)
     k3dClear      = 0x0100, // [hdr, dst_handle, rgba, depth_bits]

@@ -51,6 +51,10 @@ extern const uint8_t g_mod_fb_srv_start[];
 extern const uint8_t g_mod_fb_srv_end[];
 extern const uint8_t g_mod_fbterm_start[];
 extern const uint8_t g_mod_fbterm_end[];
+extern const uint8_t g_mod_font8x16_start[];
+extern const uint8_t g_mod_font8x16_end[];
+extern const uint8_t g_mod_font8x8_start[];
+extern const uint8_t g_mod_font8x8_end[];
 }
 
 namespace hal {
@@ -85,7 +89,9 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("devmgr",    g_mod_devmgr_start,    g_mod_devmgr_end);
     add("hid-srv",   g_mod_hid_srv_start,   g_mod_hid_srv_end);
     add("fb-srv",    g_mod_fb_srv_start,    g_mod_fb_srv_end);
-    add("fbterm",    g_mod_fbterm_start,    g_mod_fbterm_end);
+    add("fbterm",       g_mod_fbterm_start,   g_mod_fbterm_end);
+    add("font8x16.psf", g_mod_font8x16_start, g_mod_font8x16_end);
+    add("font8x8.psf",  g_mod_font8x8_start,  g_mod_font8x8_end);
     return n;
 }
 

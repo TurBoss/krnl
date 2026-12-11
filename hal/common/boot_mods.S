@@ -171,3 +171,17 @@ g_mod_fb_srv_end:
 g_mod_fbterm_start:
     .incbin "fbterm.elf"
 g_mod_fbterm_end:
+
+.balign 16
+.global g_mod_font8x16_start
+.global g_mod_font8x16_end
+g_mod_font8x16_start:
+    .incbin "font8x16.psf"
+g_mod_font8x16_end:
+
+.balign 16
+.global g_mod_font8x8_start
+.global g_mod_font8x8_end
+g_mod_font8x8_start:
+    .incbin "font8x8.psf"
+g_mod_font8x8_end:
