@@ -199,7 +199,8 @@ USER_ELFS := \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/devmgr.elf \
 	$(USER_DIR)/hid-srv.elf \
-	$(USER_DIR)/fb-srv.elf
+	$(USER_DIR)/fb-srv.elf \
+	$(USER_DIR)/fbterm.elf
 
 EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_cat.elf \
@@ -363,7 +364,7 @@ $(USER_DIR)/sh.elf: user/sh/main.cc user/common/ring_client.h include/usr/usr.h 
 	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cc -o $(USER_DIR)/sh.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o $(USER_LIB)
 
-.PHONY: FORCE run-sh
+.PHONY: FORCE run-sh run-gui
 $(USER_DIR)/.interactive_mode: FORCE
 	@mkdir -p $(dir $@)
 	@prev=$$(cat $@ 2>/dev/null || true); \
@@ -371,6 +372,9 @@ $(USER_DIR)/.interactive_mode: FORCE
 
 run-sh:
 	$(MAKE) --no-print-directory ARCH=$(ARCH) INTERACTIVE=1 run
+
+run-gui: $(TARGET) $(DISK_IMG)
+	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -device bochs-display -kernel $(TARGET)
 
 $(USER_DIR)/tmpfs-srv.elf: fs/tmpfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -502,6 +506,11 @@ $(USER_DIR)/fb-srv.elf: fb/fb-srv/main.cc fb/drivers/fb_drv.h $(FB_DRV_OBJS) use
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ifb -c fb/fb-srv/main.cc -o $(USER_DIR)/fb-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fb-srv.o $(FB_DRV_OBJS) $(USER_LIB)
+
+$(USER_DIR)/fbterm.elf: user/fbterm/main.cc include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/fbterm/main.cc -o $(USER_DIR)/fbterm.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbterm.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS)
 	@mkdir -p $(dir $@)

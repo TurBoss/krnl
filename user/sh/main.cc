@@ -1897,14 +1897,34 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         }
     }
 
-    char out[160]{};
+    // Exercise fbterm (8x8 bitmap font + /dev/kbd + /dev/mouse rendering to /dev/fb0/data).
+    bool fbterm_ok = false;
+    if (ok) {
+        static constexpr char kFbTerm[] = "fbterm";
+        static constexpr char kFbArg[]  = "--once";
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                    reinterpret_cast<uintptr_t>(kFbTerm), sizeof(kFbTerm) - 1, 0, 91);
+        sp.aux[0] = reinterpret_cast<uintptr_t>(kFbArg);
+        sp.aux[1] = sizeof(kFbArg) - 1;
+        const int32_t ftid = usr::ring_call(ring, sp);
+        if (ftid > 0) {
+            int32_t wres = abi::kErrAgain;
+            while (wres == abi::kErrAgain) {
+                wres = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(ftid), 0, 0, 0, 92));
+            }
+            fbterm_ok = (wres == 0);
+        }
+    }
+    ok = ok && fbterm_ok;
+
+    char out[192]{};
     size_t pos = usr::append_str(out, 0, ok ? "[sh] fb_gfx OK (" : "[sh] fb_gfx FAIL (");
     pos = usr::append_str(out, pos, ctl_info);
     pos = usr::append_str(out, pos, " px=");
     static constexpr char kHex[] = "0123456789abcdef";
     out[pos++] = '0'; out[pos++] = 'x';
     for (int s = 20; s >= 0; s -= 4) out[pos++] = kHex[(px_val >> s) & 0xFu];
-    pos = usr::append_str(out, pos, ")\n");
+    pos = usr::append_str(out, pos, fbterm_ok ? " fbterm=OK)\n" : " fbterm=FAIL)\n");
     out[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }

@@ -104,7 +104,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
         char* shm = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id) : nullptr;
-        char* buf = shm ? (shm + msg.shm_offset) : nullptr;
+        char* buf = shm ? (shm + msg.shm_offset) : msg.data;
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (ep == ep_ctl && buf) {

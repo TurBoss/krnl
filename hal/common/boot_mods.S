@@ -164,3 +164,10 @@ g_mod_hid_srv_end:
 g_mod_fb_srv_start:
     .incbin "fb-srv.elf"
 g_mod_fb_srv_end:
+
+.balign 16
+.global g_mod_fbterm_start
+.global g_mod_fbterm_end
+g_mod_fbterm_start:
+    .incbin "fbterm.elf"
+g_mod_fbterm_end:
