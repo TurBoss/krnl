@@ -241,6 +241,10 @@ enum class FdKind : uint8_t {
     kDevUrandom  = 22,// Virtual /dev/urandom (kernel xoshiro256** CSPRNG)
     kDevPci      = 23,// Virtual /dev/pci (platform-independent PCI bus enumeration)
     kDevAcpi     = 24,// Virtual /dev/acpi (ACPI MADT/IOAPIC/MCFG ECAM hardware summary)
+    kDevNull     = 25,// Virtual /dev/null (discards writes, EOF on read)
+    kDevZero     = 26,// Virtual /dev/zero (zero-filled reads, discards writes)
+    kProcUptime  = 27,// Virtual /proc/uptime (uptime in seconds, ms, and ticks)
+    kProcCpuinfo = 28,// Virtual /proc/cpuinfo (arch, platform, CPUs, page_size, acpi)
 };
 
 struct PciDevice {
@@ -1278,6 +1282,18 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/dev/acpi")) {
         return alloc_fd(t, FdKind::kDevAcpi, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/null")) {
+        return alloc_fd(t, FdKind::kDevNull, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/zero")) {
+        return alloc_fd(t, FdKind::kDevZero, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/uptime")) {
+        return alloc_fd(t, FdKind::kProcUptime, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/cpuinfo")) {
+        return alloc_fd(t, FdKind::kProcCpuinfo, 0, sqe.op_flags);
+    }
     // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
     size_t dir_len = resolved_len;
     if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
@@ -1468,6 +1484,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     const FdEntry& fd = t->fds[sqe.handle];
     if ((fd.flags & abi::kOpenWrite) == 0) {
         return abi::kErrPerm;
+    }
+    if (fd.kind == FdKind::kDevNull || fd.kind == FdKind::kDevZero) {
+        return static_cast<int32_t>(sqe.len);
     }
     if (fd.kind == FdKind::kDevPci) {
         if ((t->caps & (abi::kCapSuper | abi::kCapServer)) == 0) {
@@ -2013,6 +2032,98 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(copy_len);
     }
+    if (fd.kind == FdKind::kDevNull) {
+        if ((sqe.flags & abi::kSqeFlagShm) != 0 && sqe.len > 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id > 0 && shm_id <= g_shm_count && sqe.offset < g_boot->page_size) {
+                const char nul = '\0';
+                g_hal->phys_write(g_shm_pages[shm_id - 1] + sqe.offset, &nul, 1);
+            }
+        }
+        return 0;
+    }
+    if (fd.kind == FdKind::kDevZero) {
+        static const uint8_t kZeros[256]{};
+        size_t rem = (sqe.len > g_boot->page_size) ? g_boot->page_size : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + rem > g_boot->page_size) return abi::kErrInval;
+            size_t done = 0;
+            while (done < rem) {
+                const size_t c = (rem - done > sizeof(kZeros)) ? sizeof(kZeros) : (rem - done);
+                g_hal->phys_write(g_shm_pages[shm_id - 1] + sqe.offset + done, kZeros, c);
+                done += c;
+            }
+            return static_cast<int32_t>(rem);
+        }
+        size_t done = 0;
+        while (done < rem) {
+            const size_t c = (rem - done > sizeof(kZeros)) ? sizeof(kZeros) : (rem - done);
+            if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), kZeros, c)) return abi::kErrPerm;
+            done += c;
+        }
+        return static_cast<int32_t>(rem);
+    }
+    if (fd.kind == FdKind::kProcUptime) {
+        char buf[96];
+        size_t pos = 0;
+        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
+        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        auto putu = [&](uint64_t v) {
+            char tmp[21]; size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) { uint32_t rem = 0; v = abi::divmod_u64_u32(v, 10u, &rem); tmp[n++] = static_cast<char>('0' + rem); }
+            while (n > 0) putc(tmp[--n]);
+        };
+        const uint64_t ms = g_timer_ticks * 10ULL;
+        const uint64_t sec = abi::divmod_u64_u32(ms, 1000u, nullptr);
+        puts("uptime_s="); putu(sec);
+        puts(" uptime_ms="); putu(ms);
+        puts(" ticks="); putu(g_timer_ticks);
+        putc('\n');
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) return abi::kErrInval;
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) return abi::kErrPerm;
+        return static_cast<int32_t>(copy_len);
+    }
+    if (fd.kind == FdKind::kProcCpuinfo) {
+        char buf[160];
+        size_t pos = 0;
+        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
+        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        auto putu = [&](uint32_t v) {
+            char tmp[12]; size_t n = 0;
+            if (v == 0) { putc('0'); return; }
+            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
+            while (n > 0) putc(tmp[--n]);
+        };
+        puts("arch="); puts(g_boot->arch_name ? g_boot->arch_name : "unknown");
+        puts(" platform="); puts(g_boot->platform_name ? g_boot->platform_name : "unknown");
+        puts(" cpus="); putu(g_boot->cpu_count);
+        puts(" page_size="); putu(g_boot->page_size);
+        puts(" acpi="); putc((g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? '1' : '0');
+        putc('\n');
+        buf[pos] = '\0';
+        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + sqe.len > g_boot->page_size) return abi::kErrInval;
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            if (copy_len > 0) g_hal->phys_write(pa, buf, copy_len);
+            if (copy_len < sqe.len) { const char nul = '\0'; g_hal->phys_write(pa + copy_len, &nul, 1); }
+            return static_cast<int32_t>(copy_len);
+        }
+        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) return abi::kErrPerm;
+        return static_cast<int32_t>(copy_len);
+    }
     if (fd.kind == FdKind::kDevAcpi) {
         char buf[192];
         size_t pos = 0;
@@ -2342,7 +2453,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            puts("ps mounts args env cwd meminfo top");
+            puts("ps mounts args env cwd meminfo top uptime cpuinfo");
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -2356,7 +2467,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             if (pos > 0) putc(' ');
-            puts("ticks time bus klog rtc pci acpi");
+            puts("ticks time bus klog rtc pci acpi null zero");
             if (abi::atomic_load_acq(&g_core1_online) != 0) puts(" remote");
         } else if (fd.server_fid == 3) { // /net
             list_svc_prefix("/net", 4);

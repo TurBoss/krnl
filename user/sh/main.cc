@@ -2731,7 +2731,44 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                             }
                         }
                     }
-                    diag_ok = (dmr == 0 && tpr == 0 && frr == 0 && acpi_ok &&
+                    bool vdev_ok = false;
+                    {
+                        const int32_t nfd = usr::p9_open(ring, "/dev/null", abi::kOpenRead | abi::kOpenWrite);
+                        const int32_t zfd = usr::p9_open(ring, "/dev/zero", abi::kOpenRead);
+                        const int32_t ufd = usr::p9_open(ring, "/proc/uptime", abi::kOpenRead);
+                        const int32_t cfd2 = usr::p9_open(ring, "/proc/cpuinfo", abi::kOpenRead);
+                        bool n_ok = false, z_ok = false, u_ok = false, c_ok = false;
+                        if (nfd >= 0) {
+                            static constexpr char kD[] = "discard";
+                            const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(nfd),
+                                                                                 reinterpret_cast<uintptr_t>(kD), sizeof(kD) - 1, 0, 268));
+                            char nb[8]{};
+                            const int32_t r = usr::p9_read(ring, nfd, nb, sizeof(nb));
+                            usr::close(ring, nfd);
+                            n_ok = (w == static_cast<int32_t>(sizeof(kD) - 1) && r == 0);
+                        }
+                        if (zfd >= 0) {
+                            char zb[16];
+                            for (size_t k = 0; k < sizeof(zb); ++k) zb[k] = 'X';
+                            const int32_t r = usr::p9_read(ring, zfd, zb, sizeof(zb));
+                            usr::close(ring, zfd);
+                            z_ok = (r == 16 && zb[0] == 0 && zb[15] == 0);
+                        }
+                        if (ufd >= 0) {
+                            char ub[64]{};
+                            const int32_t r = usr::p9_read(ring, ufd, ub, sizeof(ub) - 1);
+                            usr::close(ring, ufd);
+                            u_ok = (r > 0 && starts_with(ub, "uptime_s="));
+                        }
+                        if (cfd2 >= 0) {
+                            char cb[96]{};
+                            const int32_t r = usr::p9_read(ring, cfd2, cb, sizeof(cb) - 1);
+                            usr::close(ring, cfd2);
+                            c_ok = (r > 0 && starts_with(cb, "arch="));
+                        }
+                        vdev_ok = (n_ok && z_ok && u_ok && c_ok);
+                    }
+                    diag_ok = (dmr == 0 && tpr == 0 && frr == 0 && acpi_ok && vdev_ok &&
                                dm[0] != '\0' && tp[0] != '\0' && fr[0] != '\0');
                 }
                 // Hard link (i_links_count refcounting) + ext2 stat metadata (mode/nlink/mtime) E2E check.
