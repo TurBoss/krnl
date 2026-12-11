@@ -28,6 +28,8 @@ int execv(const char* path, char* const argv[]);
 int execve(const char* path, char* const argv[], char* const envp[]);
 pid_t getpid(void);
 int kill(pid_t pid, int sig);
+unsigned int sleep(unsigned int seconds);
+int usleep(uint32_t usec);
 void _exit(int status) __attribute__((noreturn));
 
 #ifdef __cplusplus

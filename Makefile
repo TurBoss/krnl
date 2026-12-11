@@ -255,7 +255,14 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_env.elf \
 	$(USER_DIR)/ext2_find.elf \
 	$(USER_DIR)/ext2_tree.elf \
-	$(USER_DIR)/ext2_du.elf
+	$(USER_DIR)/ext2_du.elf \
+	$(USER_DIR)/ext2_cut.elf \
+	$(USER_DIR)/ext2_tr.elf \
+	$(USER_DIR)/ext2_tee.elf \
+	$(USER_DIR)/ext2_sleep.elf \
+	$(USER_DIR)/ext2_echo.elf \
+	$(USER_DIR)/ext2_true.elf \
+	$(USER_DIR)/ext2_false.elf
 
 .PHONY: all run test clean
 
@@ -364,6 +371,13 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_find.elf build/ext2root/bin/find
 	@cp $(USER_DIR)/ext2_tree.elf build/ext2root/bin/tree
 	@cp $(USER_DIR)/ext2_du.elf build/ext2root/bin/du
+	@cp $(USER_DIR)/ext2_cut.elf build/ext2root/bin/cut
+	@cp $(USER_DIR)/ext2_tr.elf build/ext2root/bin/tr
+	@cp $(USER_DIR)/ext2_tee.elf build/ext2root/bin/tee
+	@cp $(USER_DIR)/ext2_sleep.elf build/ext2root/bin/sleep
+	@cp $(USER_DIR)/ext2_echo.elf build/ext2root/bin/echo
+	@cp $(USER_DIR)/ext2_true.elf build/ext2root/bin/true
+	@cp $(USER_DIR)/ext2_false.elf build/ext2root/bin/false
 	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
 	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv

@@ -694,7 +694,7 @@ pid_t waitpid(pid_t pid, int* status, int /*options*/) {
 }
 
 void _exit(int status) {
-    usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kExit, 0, 0, static_cast<uint32_t>(status), 0, 7));
+    usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, static_cast<uint32_t>(status), 7));
     for (;;) {}
 }
 
@@ -1184,6 +1184,21 @@ int kill(pid_t pid, int sig) {
                                                            static_cast<uint32_t>(pid), 0, 0,
                                                            static_cast<uint32_t>(sig), 241));
     return (r == 0) ? 0 : -1;
+}
+
+int usleep(uint32_t usec) {
+    uint32_t ms = (usec + 999u) / 1000u;
+    if (ms == 0) ms = 1u;
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) {
+        r = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 242));
+    }
+    return 0;
+}
+
+unsigned int sleep(unsigned int seconds) {
+    if (seconds > 0) usleep(seconds * 1000000u);
+    return 0;
 }
 
 } // extern "C"

@@ -2802,7 +2802,30 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                  str_contains(tout2, "|-- hello.txt") &&
                                  str_contains(duout, " /ext2/etc"));
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok && tar_ok && dirent_ok);
+                // /ext2/bin/{cut,tr,tee,sleep,echo,true,false} POSIX text/pipeline utilities E2E check.
+                bool text_ok = false;
+                {
+                    char cout[64]{}, eout2[64]{};
+                    const int32_t r_cut = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cut",
+                                                        "/ext2/bin/cut -d f -f 2 /ext2/etc/hello.txt", cout, sizeof(cout));
+                    const int32_t r_echo = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/echo",
+                                                         "/ext2/bin/echo -n hi-echo", eout2, sizeof(eout2));
+                    const int32_t r_slp = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/sleep",
+                                                        "/ext2/bin/sleep 10", nullptr, 0);
+                    const int32_t r_tr  = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/true",
+                                                        "/ext2/bin/true", nullptr, 0);
+                    const int32_t r_fa  = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/false",
+                                                        "/ext2/bin/false", nullptr, 0);
+                    // Verify /ext2/bin/tr and /ext2/bin/tee exist on ext2.
+                    const int32_t f_tr = usr::open(ring, "/ext2/bin/tr", abi::kOpenRead);
+                    const int32_t f_tee = usr::open(ring, "/ext2/bin/tee", abi::kOpenRead);
+                    const bool bins_present = (f_tr >= 0 && f_tee >= 0);
+                    if (f_tr >= 0) usr::close(ring, f_tr);
+                    if (f_tee >= 0) usr::close(ring, f_tee);
+                    text_ok = (r_cut == 0 && r_echo == 0 && r_slp == 0 && r_tr == 0 && r_fa == 1 &&
+                               bins_present && starts_with(cout, "rom real") && starts_with(eout2, "hi-echo"));
+                }
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok && tar_ok && dirent_ok && text_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);
