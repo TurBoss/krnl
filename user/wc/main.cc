@@ -3,9 +3,7 @@
 #include "libc/unistd.h"
 
 extern "C" int main(void) {
-    uint64_t lines = 0;
-    uint64_t words = 0;
-    uint64_t bytes = 0;
+    uint64_t lines = 0, words = 0, bytes = 0;
     bool in_word = false;
 
     char buf[128];

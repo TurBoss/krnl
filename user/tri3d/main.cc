@@ -196,8 +196,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     int32_t kfd = once_mode ? -1 : usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
     while (!once_mode && kfd == abi::kErrAgain) kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
 
-    uint32_t cur_buf = double_buf ? 1u : 0u;
-    uint32_t rendered = 0u;
+    uint32_t cur_buf = double_buf ? 1u : 0u, rendered = 0u;
 
     for (uint32_t frame = 0; frame < max_frames; ++frame) {
         const uint32_t target = bo[cur_buf];
@@ -220,21 +219,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         push_u32(target);
         push_u32(3u);
 
-        const float fcx = static_cast<float>(cx);
-        const float fcy = static_cast<float>(cy);
-        const float fr1 = static_cast<float>(rad1);
-        const float fr2 = static_cast<float>(rad2);
-        const float fr3 = static_cast<float>(rad3);
-        const float forb = static_cast<float>(orb);
-        const float t = static_cast<float>(frame);
+        const float fcx = static_cast<float>(cx), fcy = static_cast<float>(cy),
+                    fr1 = static_cast<float>(rad1), fr2 = static_cast<float>(rad2),
+                    fr3 = static_cast<float>(rad3), forb = static_cast<float>(orb),
+                    t = static_cast<float>(frame);
         constexpr float kStep120 = usr::kTwoPi / 3.0f;
 
         // Triangle 1: large RGB rainbow rotating clockwise
         const float a1 = t * 0.045f;
         for (uint32_t k = 0; k < 3u; ++k) {
             const float ang = a1 + static_cast<float>(k) * kStep120;
-            const int32_t vx = static_cast<int32_t>(fcx + fr1 * usr::cosf(ang));
-            const int32_t vy = static_cast<int32_t>(fcy + fr1 * usr::sinf(ang));
+            const int32_t vx = static_cast<int32_t>(fcx + fr1 * usr::cosf(ang)),
+                          vy = static_cast<int32_t>(fcy + fr1 * usr::sinf(ang));
             const uint32_t col = (k == 0) ? 0x00FF2020u : (k == 1 ? 0x0020FF40u : 0x002060FFu);
             push_vtx(vx, vy, col);
         }
@@ -243,21 +239,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const float a2 = -t * 0.07f;
         for (uint32_t k = 0; k < 3u; ++k) {
             const float ang = a2 + static_cast<float>(k) * kStep120;
-            const int32_t vx = static_cast<int32_t>(fcx + fr2 * usr::cosf(ang));
-            const int32_t vy = static_cast<int32_t>(fcy + fr2 * usr::sinf(ang));
+            const int32_t vx = static_cast<int32_t>(fcx + fr2 * usr::cosf(ang)),
+                          vy = static_cast<int32_t>(fcy + fr2 * usr::sinf(ang));
             const uint32_t col = (k == 0) ? 0x0000FFFFu : (k == 1 ? 0x00FF00FFu : 0x00FFFF00u);
             push_vtx(vx, vy, col);
         }
 
         // Triangle 3: orbiting gold/violet/aqua triangle
-        const float oa = t * 0.06f;
-        const float ox = fcx + forb * usr::cosf(oa);
-        const float oy = fcy + forb * usr::sinf(oa);
-        const float a3 = t * 0.12f;
+        const float oa = t * 0.06f, ox = fcx + forb * usr::cosf(oa),
+                    oy = fcy + forb * usr::sinf(oa), a3 = t * 0.12f;
         for (uint32_t k = 0; k < 3u; ++k) {
             const float ang = a3 + static_cast<float>(k) * kStep120;
-            const int32_t vx = static_cast<int32_t>(ox + fr3 * usr::cosf(ang));
-            const int32_t vy = static_cast<int32_t>(oy + fr3 * usr::sinf(ang));
+            const int32_t vx = static_cast<int32_t>(ox + fr3 * usr::cosf(ang)),
+                          vy = static_cast<int32_t>(oy + fr3 * usr::sinf(ang));
             const uint32_t col = (k == 0) ? 0x00FFD020u : (k == 1 ? 0x00A020FFu : 0x0020FFE0u);
             push_vtx(vx, vy, col);
         }

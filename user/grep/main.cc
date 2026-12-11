@@ -29,8 +29,7 @@ extern "C" int main(int argc, char** argv) {
     in[in_len] = '\0';
 
     char out[256];
-    size_t out_len = 0;
-    size_t line_start = 0;
+    size_t out_len = 0, line_start = 0;
     for (size_t i = 0; i <= in_len; ++i) {
         if (i == in_len || in[i] == '\n') {
             const size_t llen = i - line_start;

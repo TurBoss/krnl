@@ -15,9 +15,9 @@ int parse_id(const char* s) {
 
 extern "C" int main(void) {
     // Open & reset PTY pair 0 (/dev/pts/0/{ctl,master,slave}).
-    const int pty_ctl = open("/dev/pts/0/ctl", O_RDWR);
-    const int pty_m   = open("/dev/pts/0/master", O_RDWR);
-    const int pty_s   = open("/dev/pts/0/slave", O_RDWR);
+    const int pty_ctl = open("/dev/pts/0/ctl", O_RDWR),
+              pty_m   = open("/dev/pts/0/master", O_RDWR),
+              pty_s   = open("/dev/pts/0/slave", O_RDWR);
     if (pty_ctl < 0 || pty_m < 0 || pty_s < 0) return 2;
     write(pty_ctl, "reset", 5);
 

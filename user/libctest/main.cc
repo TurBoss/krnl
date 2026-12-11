@@ -147,8 +147,7 @@ extern "C" int main(void) {
     // 7. POSIX poll() + chdir()/getcwd() + fork()+dup2()+execv() from disk (/fs/bin/wc).
     bool exec_ok = false;
     {
-        int in_p[2] = {-1, -1};
-        int out_p[2] = {-1, -1};
+        int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
         char cwd_buf[64]{};
         const bool cd_ok = (chdir("/nonexistent") != 0 && chdir("/fs") == 0 &&
                             getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr && strcmp(cwd_buf, "/fs") == 0 &&

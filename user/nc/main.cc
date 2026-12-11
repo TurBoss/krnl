@@ -50,8 +50,7 @@ extern "C" int main(int argc, char** argv) {
         snprintf(data_path, sizeof(data_path), "/net/tcp/%s/data", acc_id);
         snprintf(actl_path, sizeof(actl_path), "/net/tcp/%s/ctl", acc_id);
 
-        const int adata = open(data_path, O_RDWR);
-        const int actl = open(actl_path, O_RDWR);
+        const int adata = open(data_path, O_RDWR), actl = open(actl_path, O_RDWR);
 
         char stream[256]{};
         size_t slen = 0;
