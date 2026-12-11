@@ -70,3 +70,70 @@ Verified on headless QEMU 11.0.2 (`-display egl-headless -device virtio-vga-gl` 
 2. **Async Multi-Slot SHM Ring + Timeline Fences**: Replace per-submit `kRead(DrmResp)` with a lock-free SPSC SHM submission ring (64–256 KiB) and explicit fence waits (`kPoll` / `kFenceWait`), allowing 2–3 frames in flight.
 3. **Per-Client DRM Contexts & DMA-BUF-Style Sharing**: Key GEM handle tables, VirGL `ctx_id`s, and responses by client `fid`, and add `kGemExport`/`kGemImport` for zero-copy compositor sharing.
 4. **UMD / KMD Split & Async Hardware Queues**: Move shader/command encoding into a client-side UMD library (e.g. Mesa Gallium / Vulkan ICD); keep `gpu-srv` focused on memory management, KMS, scheduling, and async multi-descriptor `controlq` / PPGTT doorbell submission.
+
+---
+
+## 3. Unified C++20 GL / Vulkan 3D Stack Architecture (From Scratch)
+
+Goal: Build a clean, modern, lightweight, freestanding C++20 graphics stack (no exceptions, no RTTI, no STL bloat) with **one shared state tracker, one SSA shader IR/compiler, and one utility library** powering every 3D driver from vintage rasterizers (Matrox G400) to modern programmable GPUs (VirGL, Vulkan-class hardware).
+
+### 3.1 Layered Architecture & Directory Layout
+```text
+gpu/
+  core/                    # Shared state, compiler, and utilities (used by ALL frontends & drivers)
+    state.h                # Canonical pipeline state objects + dirty-bit tracking
+    caps.h                 # Hardware capability tiers (Tier 0 SW .. Tier 3 Programmable)
+    driver.h               # Unified GpuDriver interface (BOs, textures, pipelines, draw, fences)
+    ir/                    # Compact arena-allocated SSA Shader IR (GfxIr)
+      ir.h                 # ~25 core ops (ALU, TEX, LOAD/STORE, CF), flat uint32_t pool
+      opt.cc               # Constant folding, copy-prop, algebraic simplify, DCE
+      lower_ff.cc          # Lower GL fixed-function T&L + lighting + TexEnv -> GfxIr
+      emit_tgsi.cc         # GfxIr -> ASCII TGSI backend (for VirGL)
+      parse_spirv.cc       # Minimal SPIR-V binary -> GfxIr frontend (for Vulkan)
+      parse_glsl.cc        # Minimal GLSL-ES/1.20 -> GfxIr frontend (for GL 2.0)
+    util/                  # Shared driver utilities
+      format.h             # Pixel format table (bpp, swizzle, pack/unpack, depth/stencil)
+      vram_alloc.h         # Sub-allocator / ring allocator for VRAM & dynamic VBO streaming
+      sw_tnl.cc            # CPU vertex transform, lighting, frustum clipping (for Tier 1 GPUs)
+      sw_rast.cc           # Perspective-correct + 16/24-bit Z software rasterizer (Tier 0)
+      cmd_ring.h           # Lock-free SPSC SHM command ring + timeline fence helpers
+  gl/                      # Lightweight OpenGL 1.x–2.1 / ES 2.0 frontend (libgl)
+    gl.h / gl_ctx.cc       # Matrix stack, glBegin/glEnd batcher, VBOs, textures, dirty-state flush
+  vk/                      # Lightweight Vulkan 1.0+ frontend (libvk)
+    vk.h / vk_device.cc    # VkInstance, VkDevice, VkPipeline -> core::PipelineState, VkCommandBuffer
+  drivers/                 # Hardware backends implementing gpu/core/driver.h
+    matrox-mga/            # Tier 1: HW 2D/3D rasterizer + TMU + 16-bit Z (uses core/util/sw_tnl)
+    virtio-gpu/            # Tier 3: VirGL programmable pipeline (uses core/ir/emit_tgsi)
+    bochs-vbe/             # Tier 0: dumb linear FB (uses core/util/sw_rast)
+    boot-fb/               # Tier 0: Multiboot VBE / UEFI GOP (uses core/util/sw_rast)
+  fb-srv/                  # User-space KMS/DRM/GEM server (per-fd contexts, BOs, fences, scanout)
+```
+
+### 3.2 Hardware Capability Tiers (Vintage → Modern)
+One driver interface (`gpu/core/driver.h`) adapts seamlessly across four hardware generations without duplicating frontend or compiler logic:
+- **Tier 0 — Dumb Framebuffer** (`boot-fb`, `bochs-vbe`, `mem-fb`): `core/util/sw_tnl` + `core/util/sw_rast` execute the full pipeline in software and present to scanout.
+- **Tier 1 — Vintage HW Rasterizer (No HW T&L / No Shaders)** (`matrox-mga`, 3dfx, Rage128): `core/util/sw_tnl` performs vertex transform, lighting, fog, and frustum clipping on the CPU, then submits clipped screen-space triangles + `BlendState`/`DepthStencilState`/`SamplerState` to the hardware rasterizer.
+- **Tier 2 — Fixed-Function T&L + Combiners** (NV10/20, R100/200): Driver receives model-space VBOs, transform matrices, and lowered combiner stages directly.
+- **Tier 3 — Modern Programmable GPU** (`virtio-virgl`, future AMD/Intel/Apple): Driver consumes compiled `GfxIr` shaders (emitted to TGSI or native GPU ISA), GPU-resident VBOs/IBOs/textures, immutable pipeline objects, and async fences.
+
+### 3.3 Shared State & Shader IR Design
+- **Canonical State Objects (`gpu/core/state.h`)**:
+  - `BlendState`, `RasterState`, `DepthStencilState`, `VertexLayout`, `SamplerState`, `FramebufferState`, `ViewportState`.
+  - **Vulkan** compiles `VkGraphicsPipelineCreateInfo` directly into a `core::PipelineDesc` (zero runtime diffing).
+  - **OpenGL** mutates a `GlContext` with a 32-bit `DirtyMask`; on draw, it validates only dirty fields into the exact same `core::PipelineDesc` (and hashes/caches immutable driver pipeline handles).
+- **Compact SSA IR (`GfxIr`)**:
+  - Flat `uint32_t` arena (zero `malloc`/heap churn per instruction), vec4/scalar SSA values, ~25 core opcodes (`MOV`, `ADD`, `MUL`, `MAD`, `DP3`, `DP4`, `RCP`, `RSQ`, `MIN`, `MAX`, `CLAMP`, `SLT`, `CMP`, `TEX`, `LOAD_IN`, `LOAD_UBO`, `STORE_OUT`, `KILL`, `IF`/`ELSE`/`ENDIF`, `LOOP`).
+  - One optimization pipeline (`const_fold` → `copy_prop` → `alg_opt` → `dce`) benefits every frontend (GL fixed-function, GLSL, SPIR-V) and every backend (TGSI, native ISA, SW).
+
+### 3.4 Phased Implementation Milestones
+1. **M1 — `gpu/core/` Foundation + `GfxIr` + TGSI Emitter**:
+   - Define `core/state.h`, `core/caps.h`, `core/driver.h`, `core/util/format.h`, `core/util/sw_tnl.cc`, and `core/ir/` (`ir.h`, `opt.cc`, `lower_ff.cc`, `emit_tgsi.cc`).
+   - Refactor `virtio-gpu` (Tier 3, using `emit_tgsi.cc`), `matrox-mga` (Tier 1, using `sw_tnl.cc`), and `fb-srv` SW fallback (Tier 0) onto `core/` types.
+2. **M2 — Client-Mapped BOs + Async SHM Ring + Per-fd Contexts**:
+   - Upgrade `/dev/dri/card0` to per-client contexts, multi-page mapped GEM BOs, SPSC SHM submission ring, and timeline fences.
+3. **M3 — Lightweight OpenGL 1.x / ES 2.0 Frontend (`gpu/gl/`)**:
+   - Matrix stack, VBOs, textures, `glDrawArrays`/`glDrawElements`, fixed-function T&L lowered to `GfxIr` (Tier 3) or `sw_tnl` (Tier 1/0).
+   - Port `tri3d` (and add a classic spinning gears / textured lit scene demo) to standard GL calls running on VirGL, Matrox G400, and SW!
+4. **M4 — Lightweight Vulkan 1.0 Frontend (`gpu/vk/`) + SPIR-V → `GfxIr`**:
+   - `VkInstance`/`VkDevice`/`VkSwapchain`/`VkRenderPass`/`VkPipeline`/`VkCommandBuffer`/`VkQueueSubmit` + minimal SPIR-V binary decoder into `GfxIr`, running a Vulkan triangle & textured cube on VirGL and SW.
+
