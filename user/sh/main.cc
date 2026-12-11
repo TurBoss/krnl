@@ -2125,6 +2125,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     uint32_t first_bdf = 0;
     char first_bdf_str[8]{};
     bool has_first_bdf = false;
+    char e1000_bdf_str[8]{};
+    bool has_e1000_bdf = false;
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (fd >= 0) {
         scratch[0] = '\0';
@@ -2157,6 +2159,20 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 }
                 for (uint32_t i = 0; i < ulen; ++i) {
                     if (scratch[i] == '\n') ++devs;
+                }
+                // Detect Intel e1000 (8086:100e) BDF for standalone isolated driver spawn test.
+                for (uint32_t i = 0; i + 17 <= ulen; ) {
+                    uint32_t eol = i;
+                    while (eol < ulen && scratch[eol] != '\n') ++eol;
+                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
+                        scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
+                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
+                        scratch[i + 14] == '0' && scratch[i + 15] == '0' && scratch[i + 16] == 'e') {
+                        for (size_t k = 0; k < 7; ++k) e1000_bdf_str[k] = scratch[i + k];
+                        e1000_bdf_str[7] = '\0';
+                        has_e1000_bdf = true;
+                    }
+                    i = (eol < ulen) ? (eol + 1) : ulen;
                 }
             }
         }
@@ -2250,6 +2266,130 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     pos = usr::append_str(out, pos, spawn_ok ? " spawn=OK)\n" : " spawn=FAIL)\n");
     out[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
+
+    // If an Intel e1000 NIC is present, exercise dynamic standalone isolated driver ELF spawn:
+    // devmgr spawns e1000-drv with ONLY kCapServer (0x2, no kCapNet), binds owner_pid in /dev/pci,
+    // and e1000-drv serves /dev/ether0/{addr,data}.
+    if (has_e1000_bdf) {
+        int32_t epid = -1;
+        const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
+        if (dw >= 0) {
+            char scmd[48];
+            size_t sp = 0;
+            sp = usr::append_str(scmd, sp, "spawn ");
+            sp = usr::append_str(scmd, sp, e1000_bdf_str);
+            sp = usr::append_str(scmd, sp, " e1000-drv srv");
+            scmd[sp] = '\0';
+            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
+                                        reinterpret_cast<uintptr_t>(scmd),
+                                        static_cast<uint32_t>(sp), 0, 96);
+            while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+            scratch[0] = '\0';
+            abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 97);
+            rd2.flags = abi::kSqeFlagShm;
+            rd2.aux[0] = shm_id;
+            rd2.offset = kScratchOff;
+            int32_t rn = abi::kErrAgain;
+            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+            usr::close(ring, dw);
+            if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
+                int32_t v = 0;
+                for (int32_t i = 10; i < rn && scratch[i] >= '0' && scratch[i] <= '9'; ++i) {
+                    v = v * 10 + (scratch[i] - '0');
+                }
+                if (v > 0) epid = v;
+            }
+        }
+
+        char mac_str[24]{};
+        bool mac_ok = false;
+        int32_t afd = -1;
+        for (int tries = 0; tries < 250; ++tries) {
+            afd = usr::p9_open(ring, "/dev/ether0/addr", abi::kOpenRead);
+            if (afd >= 0) break;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 98));
+        }
+        if (afd >= 0) {
+            scratch[0] = '\0';
+            abi::Sqe rda = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(afd), 0, 32, 0, 99);
+            rda.flags = abi::kSqeFlagShm;
+            rda.aux[0] = shm_id;
+            rda.offset = kScratchOff;
+            int32_t an = abi::kErrAgain;
+            while (an == abi::kErrAgain) an = usr::ring_call(ring, rda);
+            usr::close(ring, afd);
+            if (an >= 17) {
+                size_t ml = 0;
+                while (ml < 17 && scratch[ml] != '\n' && scratch[ml] != '\0') {
+                    mac_str[ml] = scratch[ml];
+                    ++ml;
+                }
+                mac_str[ml] = '\0';
+                mac_ok = (ml == 17 && mac_str[2] == ':' && mac_str[5] == ':');
+            }
+        }
+
+        // Verify least-privilege caps=0x2 (kCapServer only, zero kCapNet) via /proc/<epid>/status.
+        bool caps_ok = false;
+        if (epid > 0) {
+            char spath[32];
+            size_t sp = 0;
+            sp = usr::append_str(spath, sp, "/proc/");
+            sp = usr::append_uint(spath, sp, static_cast<uint32_t>(epid));
+            sp = usr::append_str(spath, sp, "/status");
+            spath[sp] = '\0';
+            const int32_t stfd = usr::p9_open(ring, spath, abi::kOpenRead);
+            if (stfd >= 0) {
+                char stbuf[160]{};
+                const int32_t stn = usr::p9_read(ring, stfd, stbuf, sizeof(stbuf) - 1);
+                usr::close(ring, stfd);
+                if (stn > 0) {
+                    stbuf[stn] = '\0';
+                    static constexpr char kNeedle[] = "caps=0x2";
+                    for (int32_t i = 0; i + 8 <= stn; ++i) {
+                        bool m = true;
+                        for (int32_t j = 0; j < 8; ++j) {
+                            if (stbuf[i + j] != kNeedle[j]) { m = false; break; }
+                        }
+                        if (m && (i + 8 == stn || stbuf[i + 8] == ' ' || stbuf[i + 8] == '\n' || stbuf[i + 8] == '\0')) {
+                            caps_ok = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify raw Ethernet TX via /dev/ether0/data.
+        bool tx_ok = false;
+        const int32_t efd = usr::p9_open(ring, "/dev/ether0/data", abi::kOpenRead | abi::kOpenWrite);
+        if (efd >= 0) {
+            auto* f = reinterpret_cast<uint8_t*>(scratch);
+            for (size_t i = 0; i < 60; ++i) f[i] = 0;
+            for (size_t i = 0; i < 6; ++i) f[i] = 0xFFu;
+            f[12] = 0x88u; f[13] = 0xB5u; // IEEE 802.1 local experimental EtherType
+            abi::Sqe wre = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(efd), 0, 60, 0, 100);
+            wre.flags = abi::kSqeFlagShm;
+            wre.aux[0] = shm_id;
+            wre.offset = kScratchOff;
+            int32_t wn = abi::kErrAgain;
+            while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wre);
+            usr::close(ring, efd);
+            tx_ok = (wn == 60);
+        }
+
+        char eout[128];
+        size_t ep = 0;
+        ep = usr::append_str(eout, ep, (epid > 0 && mac_ok && caps_ok && tx_ok)
+                                           ? "[sh] ether_drv OK (drv=e1000-drv pid="
+                                           : "[sh] ether_drv FAIL (drv=e1000-drv pid=");
+        ep = usr::append_uint(eout, ep, epid > 0 ? static_cast<uint32_t>(epid) : 0u);
+        ep = usr::append_str(eout, ep, caps_ok ? " caps=0x2 mac=" : " caps=ERR mac=");
+        ep = usr::append_str(eout, ep, mac_ok ? mac_str : "none");
+        ep = usr::append_str(eout, ep, tx_ok ? " tx=OK)\n" : " tx=FAIL)\n");
+        eout[ep] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, eout);
+    }
 }
 
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,

@@ -288,19 +288,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 uint32_t smode = 0;
                 const char* modep = mp + ml;
                 while (*modep == ' ') ++modep;
-                while (*modep >= '0' && *modep <= '9') {
-                    smode = smode * 10u + static_cast<uint32_t>(*modep - '0');
-                    ++modep;
+                const bool as_srv = (modep[0] == 's' && modep[1] == 'r' && modep[2] == 'v' &&
+                                     (modep[3] == '\0' || modep[3] == ' ' || modep[3] == '\n'));
+                if (!as_srv) {
+                    while (*modep >= '0' && *modep <= '9') {
+                        smode = smode * 10u + static_cast<uint32_t>(*modep - '0');
+                        ++modep;
+                    }
                 }
                 char args[16];
                 args[0] = 'p'; args[1] = 'c'; args[2] = 'i'; args[3] = '=';
                 for (size_t k = 0; k < 7; ++k) args[4 + k] = bdf_str[k];
                 args[11] = '\0';
 
-                abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                            reinterpret_cast<uintptr_t>(mod),
-                                            static_cast<uint32_t>(ml),
-                                            (smode & 0xFFu) | abi::kSpawnNoCaps, 108);
+                abi::Sqe sp = as_srv
+                    ? usr::make_sqe(abi::OpCode::kSpawn, abi::kCapServer,
+                                    reinterpret_cast<uintptr_t>(mod),
+                                    static_cast<uint32_t>(ml),
+                                    abi::kSpawnServer, 108)
+                    : usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                    reinterpret_cast<uintptr_t>(mod),
+                                    static_cast<uint32_t>(ml),
+                                    (smode & 0xFFu) | abi::kSpawnNoCaps, 108);
                 sp.aux[0] = reinterpret_cast<uintptr_t>(args);
                 sp.aux[1] = 11;
                 const int32_t child_pid = usr::ring_call(ring, sp);

@@ -2933,8 +2933,19 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq = 0) {
+    if (tid == 0) return false;
+    for (size_t i = 0; i < g_pci_dev_count; ++i) {
+        if (g_pci_devs[i].owner_pid == tid &&
+            (match_irq == 0 || g_pci_devs[i].irq == match_irq)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
-    if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0) {
+    if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->id)) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
@@ -3340,7 +3351,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         ++new_id;
     }
     const bool spawn_srv = (sqe.op_flags & abi::kSpawnServer) != 0;
-    if (spawn_srv && (caller->caps & kCapSuper) == 0) {
+    if (spawn_srv && (caller->caps & (kCapSuper | kCapServer)) == 0) {
         return abi::kErrPerm;
     }
     const uint32_t child_caps = (sqe.handle != 0)
@@ -4305,10 +4316,10 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
 }
 
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
-    if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0) {
+    const hal::IrqId irq = sqe.handle;
+    if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->id, irq)) {
         return abi::kErrPerm;
     }
-    const hal::IrqId irq = sqe.handle;
     const uint32_t slot = static_cast<uint32_t>(t - g_tasks);
     if (irq >= kMaxDelegatedIrqs || slot >= 32) {
         return abi::kErrInval;

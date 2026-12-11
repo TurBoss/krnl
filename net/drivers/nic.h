@@ -51,6 +51,7 @@ inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
 }
 
 // Per-driver probe entry points (implemented in net/drivers/<name>/driver.cc).
+NicDev* probe_ether_ipc(abi::IoRing& ring);
 NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq);
 NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

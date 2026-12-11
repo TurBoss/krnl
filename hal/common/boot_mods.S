@@ -171,3 +171,10 @@ g_mod_fb_srv_end:
 g_mod_fbterm_start:
     .incbin "fbterm.elf"
 g_mod_fbterm_end:
+
+.balign 16
+.global g_mod_e1000_drv_start
+.global g_mod_e1000_drv_end
+g_mod_e1000_drv_start:
+    .incbin "e1000-drv.elf"
+g_mod_e1000_drv_end:
