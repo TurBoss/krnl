@@ -220,6 +220,33 @@ ssize_t read(int fd, void* buf, size_t count) {
     return read_at(fd, buf, count, 0);
 }
 
+ssize_t pread(int fd, void* buf, size_t count, size_t offset) {
+    return read_at(fd, buf, count, static_cast<uint32_t>(offset));
+}
+
+ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
+    if (count == 0) return 0;
+    if (count <= 2048u && ensure_libc_shm()) {
+        memcpy(g_shm_buf + 2048, buf, count);
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(count), 0, 2);
+        sq.flags = abi::kSqeFlagShm;
+        sq.aux[0] = g_shm_id;
+        sq.offset = 2048;
+        sq.aux[1] = static_cast<uint32_t>(offset);
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+        if (r > 0) {
+            abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 0, 0, 3);
+            sync.flags = abi::kSqeFlagShm;
+            sync.aux[0] = g_shm_id;
+            sync.offset = 0;
+            while (usr::ring_call(libc_ring(), sync) == abi::kErrAgain) {}
+        }
+        return static_cast<ssize_t>(r);
+    }
+    return -1;
+}
+
 ssize_t write(int fd, const void* buf, size_t count) {
     int target_fd = fd;
     if (count > 0 && count <= 2048u && ensure_libc_shm()) {

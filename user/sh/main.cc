@@ -2750,7 +2750,40 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                 starts_with(hc, "hello from real Linux ext2!") &&
                                 str_contains(hs2, "nlink=1"));
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok);
+                // /ext2/bin/{tar,hexdump,env} round-trip USTAR archive E2E check.
+                bool tar_ok = false;
+                {
+                    char tout[64]{}, xcat[64]{}, hout[96]{}, eout[96]{};
+                    const int32_t c1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tar",
+                                                     "/ext2/bin/tar -cf /ext2/a.tar /ext2/etc/hello.txt", nullptr, 0);
+                    const int32_t c2 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tar",
+                                                     "/ext2/bin/tar -tf /ext2/a.tar", tout, sizeof(tout));
+                    const int32_t c3 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/mkdir",
+                                                     "/ext2/bin/mkdir /ext2/tdir", nullptr, 0);
+                    const int32_t c4 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tar",
+                                                     "/ext2/bin/tar -xf /ext2/a.tar /ext2/tdir", nullptr, 0);
+                    const int32_t c5 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
+                                                     "/ext2/bin/cat /ext2/tdir/hello.txt", xcat, sizeof(xcat));
+                    const int32_t c6 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/hexdump",
+                                                     "/ext2/bin/hexdump /ext2/etc/hello.txt", hout, sizeof(hout));
+                    const int32_t c7 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/env",
+                                                     "/ext2/bin/env", eout, sizeof(eout));
+                    static constexpr char kTarArc[] = "/ext2/a.tar";
+                    static constexpr char kTarOut[] = "/ext2/tdir/hello.txt";
+                    static constexpr char kTarDir[] = "/ext2/tdir";
+                    int32_t u = abi::kErrAgain;
+                    while (u == abi::kErrAgain) u = usr::unlink(ring, kTarOut);
+                    u = abi::kErrAgain;
+                    while (u == abi::kErrAgain) u = usr::unlink(ring, kTarDir);
+                    u = abi::kErrAgain;
+                    while (u == abi::kErrAgain) u = usr::unlink(ring, kTarArc);
+                    tar_ok = (c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0 && c5 == 0 && c6 == 0 && c7 == 0 &&
+                              starts_with(tout, "hello.txt 27") &&
+                              starts_with(xcat, "hello from real Linux ext2!") &&
+                              starts_with(hout, "00000000  68 65 6c 6c 6f") &&
+                              str_contains(eout, "PATH="));
+                }
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok && tar_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);

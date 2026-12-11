@@ -11,6 +11,8 @@ typedef int32_t pid_t;
 
 ssize_t read(int fd, void* buf, size_t count);
 ssize_t write(int fd, const void* buf, size_t count);
+ssize_t pread(int fd, void* buf, size_t count, size_t offset);
+ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset);
 int close(int fd);
 int dup2(int oldfd, int newfd);
 int chdir(const char* path);
