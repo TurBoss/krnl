@@ -242,6 +242,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     int32_t kfd = once_mode ? -1 : usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
     while (!once_mode && kfd == abi::kErrAgain) kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
 
+    auto read_ticks = [&]() -> uint32_t {
+        uint32_t tv = 0;
+        const int32_t tfd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
+        if (tfd >= 0) {
+            usr::p9_read(ring, tfd, &tv, sizeof(tv));
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(tfd), 0, 0, 0, 19));
+        }
+        return tv;
+    };
+    const uint32_t t_start = read_ticks();
     uint32_t cur_buf = double_buf ? 1u : 0u, rendered = 0u;
 
     for (uint32_t frame = 0; frame < max_frames; ++frame) {
@@ -404,8 +414,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (double_buf) cur_buf ^= 1u;
         ++rendered;
 
-        // Check for 'q' or ESC to exit early.
-        if (kfd >= 0) {
+        // Check for 'q' or ESC every 8 frames to avoid per-frame hid-srv IPC overhead.
+        if (kfd >= 0 && (rendered & 7u) == 0u) {
             for (size_t z = 0; z < 60; ++z) shm_buf[z] = 0;
             abi::Sqe krd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, 60, 0, 20);
             krd.flags = abi::kSqeFlagShm;
@@ -468,9 +478,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     {
-        char done[64]{};
+        const uint32_t dt_ms = (read_ticks() - t_start) * 10u;
+        const uint32_t fps = (dt_ms > 0) ? ((rendered * 1000u) / dt_ms) : 0u;
+        char done[96]{};
         size_t p = usr::append_str(done, 0, "[tri3d] done rendered=");
         p = usr::append_uint(done, p, rendered);
+        p = usr::append_str(done, p, " ms=");
+        p = usr::append_uint(done, p, dt_ms);
+        p = usr::append_str(done, p, " fps=");
+        p = usr::append_uint(done, p, fps);
         done[p++] = '\n';
         done[p] = '\0';
         log_str(ring, cons_fd, done);
