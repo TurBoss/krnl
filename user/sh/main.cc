@@ -1153,6 +1153,62 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             i = j;
             continue;
         }
+        if (!in_squote && src[i] == '$' && src[i + 1] == '{') {
+            size_t j = i + 2;
+            char body[96]{};
+            size_t bl = 0;
+            while (src[j] != '\0' && src[j] != '}' && bl + 1 < sizeof(body)) body[bl++] = src[j++];
+            if (src[j] == '}') ++j;
+            body[bl] = '\0';
+            // Split into name and optional op (:- / - / :+ / +) + word.
+            size_t nlen = 0;
+            while (nlen < bl && body[nlen] != ':' && body[nlen] != '-' && body[nlen] != '+') ++nlen;
+            const char* op = body + nlen;
+            const char* word = nullptr;
+            char op_kind = 0; // '-' or '+'
+            if (op[0] == ':' && (op[1] == '-' || op[1] == '+')) { op_kind = op[1]; word = op + 2; }
+            else if (op[0] == '-' || op[0] == '+') { op_kind = op[0]; word = op + 1; }
+
+            char val[64]{};
+            size_t vlen = 0;
+            bool is_set = false;
+            if (nlen == 1 && body[0] >= '1' && body[0] <= '9') {
+                const size_t idx = static_cast<size_t>(body[0] - '1');
+                if (idx < g_pos_argc) {
+                    is_set = true;
+                    for (size_t k = 0; g_pos_args[idx][k] != '\0' && vlen + 1 < sizeof(val); ++k) val[vlen++] = g_pos_args[idx][k];
+                }
+            } else if (nlen == 1 && body[0] == '#') {
+                is_set = true;
+                vlen = usr::append_uint(val, 0, g_pos_argc);
+            } else if (nlen > 0) {
+                size_t vs = 0, vl = 0;
+                if (lookup_env(body, nlen, vs, vl)) {
+                    is_set = true;
+                    for (size_t k = 0; k < vl && vlen + 1 < sizeof(val); ++k) val[vlen++] = env_buf[vs + k];
+                }
+            }
+            val[vlen] = '\0';
+            if (op_kind == '-') {
+                if (is_set && vlen > 0) {
+                    for (size_t k = 0; k < vlen && out + 1 < dst_cap; ++k) dst[out++] = val[k];
+                } else if (word) {
+                    char wexp[64]{};
+                    expand_vars(ring, shm_id, shm_buf, word, wexp, sizeof(wexp));
+                    for (size_t k = 0; wexp[k] != '\0' && out + 1 < dst_cap; ++k) dst[out++] = wexp[k];
+                }
+            } else if (op_kind == '+') {
+                if (is_set && vlen > 0 && word) {
+                    char wexp[64]{};
+                    expand_vars(ring, shm_id, shm_buf, word, wexp, sizeof(wexp));
+                    for (size_t k = 0; wexp[k] != '\0' && out + 1 < dst_cap; ++k) dst[out++] = wexp[k];
+                }
+            } else {
+                for (size_t k = 0; k < vlen && out + 1 < dst_cap; ++k) dst[out++] = val[k];
+            }
+            i = j;
+            continue;
+        }
         if (!in_squote && src[i] == '$' && src[i + 1] == '?') {
             uint64_t val = static_cast<uint64_t>(g_last_status >= 0 ? g_last_status : 1);
             char num[16];
@@ -1286,8 +1342,11 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         "echo \"$N;ok\" > /fs/etc/rc.w\n"
         "echo $(echo cmdsub-ok) > /fs/etc/rc.sub\n"
         "echo hello-pipe | upper | grep HELLO > /fs/etc/rc.mp\n"
-        "greet() { echo hi-$1-$2-$#-$@ > /fs/etc/rc.fn; }\n"
-        "greet krnl os\n"
+        "greet() { shift; echo hi-$1-$#-${UNSET_V:-def} > /fs/etc/rc.fn; }\n"
+        "greet drop krnl os\n"
+        "export TMPV=123\n"
+        "unset TMPV\n"
+        "echo ${TMPV:-gone} > /fs/etc/rc.un\n"
         "echo rv-ok > /fs/etc/rc.in\n"
         "read RV < /fs/etc/rc.in\n"
         "case $RV in foo|bar) echo bad > /fs/etc/rc.cs ;; rv-*) echo case-$RV > /fs/etc/rc.cs ;; *) echo miss > /fs/etc/rc.cs ;; esac\n";
@@ -1323,7 +1382,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         out[n] = '\0';
         return n;
     };
-    char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{}, out5[48]{}, out6[48]{}, out7[48]{}, out8[48]{}, out9[48]{};
+    char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{}, out5[48]{}, out6[48]{}, out7[48]{}, out8[48]{}, out9[48]{}, out10[48]{};
     read_small("/fs/etc/rc.out", out1, sizeof(out1));
     read_small("/fs/etc/rc.st", out2, sizeof(out2));
     read_small("/fs/etc/rc.if", out3, sizeof(out3));
@@ -1333,10 +1392,11 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     read_small("/fs/etc/rc.mp", out7, sizeof(out7));
     read_small("/fs/etc/rc.fn", out8, sizeof(out8));
     read_small("/fs/etc/rc.cs", out9, sizeof(out9));
+    read_small("/fs/etc/rc.un", out10, sizeof(out10));
     const bool ok = cmd_eq(out1, "hello-rc-ok") && cmd_eq(out2, "status=1") &&
                     cmd_eq(out3, "if-ok") && cmd_eq(out4, "abc") && cmd_eq(out5, "3;ok") &&
                     cmd_eq(out6, "cmdsub-ok") && cmd_eq(out7, "HELLO-PIPE") &&
-                    cmd_eq(out8, "hi-krnl-os-2-krnl os") && cmd_eq(out9, "case-rv-ok");
+                    cmd_eq(out8, "hi-krnl-2-def") && cmd_eq(out9, "case-rv-ok") && cmd_eq(out10, "gone");
     char msg[128];
     size_t pos = 0;
     if (ok) {
@@ -5543,6 +5603,68 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             ++plen;
         }
         prog[plen] = '\0';
+        if (cmd_eq(prog, "shift")) {
+            size_t n = 1;
+            const char* sp = ext_cmd + plen;
+            while (*sp == ' ' || *sp == '\t') ++sp;
+            if (*sp >= '0' && *sp <= '9') {
+                n = 0;
+                while (*sp >= '0' && *sp <= '9') { n = n * 10 + static_cast<size_t>(*sp - '0'); ++sp; }
+            }
+            if (n > g_pos_argc) {
+                g_last_status = 1;
+            } else {
+                for (size_t a = n; a < g_pos_argc; ++a) {
+                    for (size_t k = 0; k < sizeof(g_pos_args[0]); ++k) g_pos_args[a - n][k] = g_pos_args[a][k];
+                }
+                g_pos_argc -= n;
+                g_last_status = 0;
+            }
+            return;
+        }
+        if (cmd_eq(prog, "unset")) {
+            const char* up = ext_cmd + plen;
+            while (*up == ' ' || *up == '\t') ++up;
+            char key[32]{};
+            size_t kl = 0;
+            while (*up != '\0' && *up != ' ' && *up != '\t' && kl + 1 < sizeof(key)) key[kl++] = *up++;
+            key[kl] = '\0';
+            if (kl > 0) {
+                char ebuf[192]{}, nbuf[192]{};
+                size_t elen = 0, nlen = 0;
+                const int32_t rfd = usr::p9_open(ring, "/proc/env", abi::kOpenRead);
+                if (rfd >= 0) {
+                    const int32_t n = usr::p9_read(ring, rfd, ebuf, sizeof(ebuf) - 1);
+                    usr::close(ring, rfd);
+                    if (n > 0) elen = static_cast<size_t>(n);
+                }
+                size_t p = 0;
+                while (p < elen) {
+                    while (p < elen && ebuf[p] == ' ') ++p;
+                    size_t st = p;
+                    while (p < elen && ebuf[p] != ' ' && ebuf[p] != '\n') ++p;
+                    size_t tl = p - st;
+                    if (tl == 0) continue;
+                    bool is_key = (tl > kl && ebuf[st + kl] == '=');
+                    if (is_key) {
+                        for (size_t m = 0; m < kl; ++m) if (ebuf[st + m] != key[m]) { is_key = false; break; }
+                    }
+                    if (!is_key) {
+                        if (nlen > 0 && nlen + 1 < sizeof(nbuf)) nbuf[nlen++] = ' ';
+                        for (size_t m = 0; m < tl && nlen + 1 < sizeof(nbuf); ++m) nbuf[nlen++] = ebuf[st + m];
+                    }
+                }
+                const int32_t wfd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
+                if (wfd >= 0) {
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd),
+                                                       reinterpret_cast<uintptr_t>(nbuf),
+                                                       static_cast<uint32_t>(nlen), 0, 267));
+                    usr::close(ring, wfd);
+                }
+            }
+            g_last_status = 0;
+            return;
+        }
         if (cmd_eq(prog, "set") && starts_with(ext_cmd + plen, " --")) {
             const char* ap = ext_cmd + plen + 3;
             g_pos_argc = 0;
@@ -6051,7 +6173,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
     if (argp[0] == '/') {
-        run_script_file(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, argp);
+        char spath[64]{};
+        size_t sl = 0;
+        while (argp[sl] != '\0' && argp[sl] != ' ' && argp[sl] != '\t' && sl + 1 < sizeof(spath)) {
+            spath[sl] = argp[sl];
+            ++sl;
+        }
+        spath[sl] = '\0';
+        const char* ap = argp + sl;
+        g_pos_argc = 0;
+        while (*ap != '\0' && g_pos_argc < 9) {
+            while (*ap == ' ' || *ap == '\t') ++ap;
+            if (*ap == '\0') break;
+            size_t al = 0;
+            while (*ap != '\0' && *ap != ' ' && *ap != '\t' && al + 1 < sizeof(g_pos_args[0])) {
+                g_pos_args[g_pos_argc][al++] = *ap++;
+            }
+            g_pos_args[g_pos_argc][al] = '\0';
+            ++g_pos_argc;
+        }
+        run_script_file(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, spath);
         usr::queue_close(ring, ticks_fd, 60);
         usr::queue_close(ring, cons_fd, 61);
         usr::queue_exit(ring, static_cast<uint32_t>(g_last_status));
