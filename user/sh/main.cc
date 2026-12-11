@@ -835,7 +835,7 @@ void record_history(const char* cmd) {
 
     bool done = false;
     while (!done) {
-        shm_buf[2560] = '\0';
+        for (int32_t z = 0; z < 32; ++z) shm_buf[2560 + z] = '\0';
         abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 32, 0, 90);
         crd.flags = abi::kSqeFlagShm;
         crd.aux[0] = shm_id;
@@ -843,13 +843,17 @@ void record_history(const char* cmd) {
         crd.offset = 2560;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(ring, crd);
-        if (r <= 0) {
+        if (r <= 0 || shm_buf[2560] == '\0') {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
             continue;
         }
         char rchunk[32];
-        const int32_t rc = (r > 32) ? 32 : r;
-        for (int32_t k = 0; k < rc; ++k) rchunk[k] = shm_buf[2560 + k];
+        int32_t rc = 0;
+        const int32_t lim = (r > 32) ? 32 : r;
+        while (rc < lim && shm_buf[2560 + rc] != '\0') {
+            rchunk[rc] = shm_buf[2560 + rc];
+            ++rc;
+        }
         for (int32_t i = 0; i < rc && !done; ++i) {
             const char ch = rchunk[i];
             if (esc == 1) {
