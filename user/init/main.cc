@@ -84,7 +84,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     ManagedSvc daemons[7] = {
         {"syslogd",  abi::kCapBind, -1},
         {"httpd",    abi::kCapBind, -1},
-        {"rshd",     abi::kCapSpawn | abi::kCapBind, -1},
+        {"rshd",     0u, -1},
         {"ext2-srv", abi::kCapServer, -1},
         {"devmgr",   abi::kCapServer | abi::kCapSpawn, -1},
         {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1},

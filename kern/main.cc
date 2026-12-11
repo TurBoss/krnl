@@ -1352,11 +1352,19 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return alloc_fd(t, FdKind::kVfsDir, 0, sqe.op_flags, 1);
         }
         if (any && str_eq(resolved + p, dir_len - p, "/status")) {
-            if (!find_task_by_id(pid)) return abi::kErrNoEnt;
+            Task* target = find_task_by_id(pid);
+            if (!target) return abi::kErrNoEnt;
+            if ((t->caps & kCapSuper) == 0 && target->id != t->id && target->uid != t->uid) {
+                return abi::kErrPerm;
+            }
             return alloc_fd(t, FdKind::kProcStatus, 0, sqe.op_flags, pid);
         }
         if (any && str_eq(resolved + p, dir_len - p, "/fds")) {
-            if (!find_task_by_id(pid)) return abi::kErrNoEnt;
+            Task* target = find_task_by_id(pid);
+            if (!target) return abi::kErrNoEnt;
+            if ((t->caps & kCapSuper) == 0 && target->id != t->id && target->uid != t->uid) {
+                return abi::kErrPerm;
+            }
             return alloc_fd(t, FdKind::kProcFds, 0, sqe.op_flags, pid);
         }
     }
@@ -2209,39 +2217,62 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kDevUrandom) {
-        static uint64_t s[4] = {0, 0, 0, 0};
-        auto splitmix64 = [](uint64_t& x) -> uint64_t {
-            uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
-            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-            return z ^ (z >> 31);
+        // M6: ChaCha20 CSPRNG seeded from timer, RTC, and scheduler jitter.
+        static uint32_t key[8]{};
+        static uint32_t ctr = 0;
+        static bool seeded = false;
+        auto rotl32 = [](uint32_t v, int n) -> uint32_t { return (v << n) | (v >> (32 - n)); };
+        auto qr = [&](uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+            a += b; d ^= a; d = rotl32(d, 16);
+            c += d; b ^= c; b = rotl32(b, 12);
+            a += b; d ^= a; d = rotl32(d, 8);
+            c += d; b ^= c; b = rotl32(b, 7);
         };
-        if (s[0] == 0 && s[1] == 0) {
-            uint64_t seed = g_hal->timer_now() ^ (static_cast<uint64_t>(g_context_switches) << 32) ^
-                            (g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 0x517cc1b727220a95ULL);
-            s[0] = splitmix64(seed);
-            s[1] = splitmix64(seed);
-            s[2] = splitmix64(seed);
-            s[3] = splitmix64(seed);
+        auto chacha_block = [&](uint32_t out[16]) {
+            uint32_t st[16] = {
+                0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+                ctr++, static_cast<uint32_t>(g_hal->timer_now()),
+                static_cast<uint32_t>(g_context_switches), static_cast<uint32_t>(g_timer_ticks),
+            };
+            for (int i = 0; i < 16; ++i) out[i] = st[i];
+            for (int r = 0; r < 10; ++r) {
+                qr(out[0], out[4], out[8],  out[12]); qr(out[1], out[5], out[9],  out[13]);
+                qr(out[2], out[6], out[10], out[14]); qr(out[3], out[7], out[11], out[15]);
+                qr(out[0], out[5], out[10], out[15]); qr(out[1], out[6], out[11], out[12]);
+                qr(out[2], out[7], out[8],  out[13]); qr(out[3], out[4], out[9],  out[14]);
+            }
+            for (int i = 0; i < 16; ++i) out[i] += st[i];
+        };
+        if (!seeded) {
+            uint64_t t0 = g_hal->timer_now();
+            uint64_t ep = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 0x517cc1b727220a95ULL;
+            key[0] = static_cast<uint32_t>(t0); key[1] = static_cast<uint32_t>(t0 >> 32);
+            key[2] = static_cast<uint32_t>(ep); key[3] = static_cast<uint32_t>(ep >> 32);
+            key[4] = g_context_switches ^ 0x9e3779b9u;
+            key[5] = static_cast<uint32_t>(g_timer_ticks) ^ 0x7f4a7c15u;
+            key[6] = t->id ^ 0xbf58476du;
+            key[7] = g_ipc_replies ^ 0x94d049bbu;
+            seeded = true;
         }
-        // Mix fresh timer/switch jitter on every read.
-        s[0] ^= g_hal->timer_now() ^ static_cast<uint64_t>(g_context_switches);
-        auto next64 = [&]() -> uint64_t {
-            const uint64_t res = ((s[1] * 5ULL) << 7 | (s[1] * 5ULL) >> 57) * 9ULL;
-            const uint64_t t64 = s[1] << 17;
-            s[2] ^= s[0]; s[3] ^= s[1]; s[1] ^= s[2]; s[0] ^= s[3];
-            s[2] ^= t64;
-            s[3] = (s[3] << 45) | (s[3] >> 19);
-            return res;
-        };
+        key[0] ^= static_cast<uint32_t>(g_hal->timer_now());
+        key[1] ^= g_context_switches;
         const size_t n = (sqe.len > 256) ? 256 : sqe.len;
         uint8_t rbuf[256];
-        for (size_t i = 0; i < n; ) {
-            const uint64_t w = next64();
-            for (size_t b = 0; b < 8 && i < n; ++b, ++i) {
-                rbuf[i] = static_cast<uint8_t>((w >> (b * 8)) & 0xFFu);
+        size_t pos = 0;
+        while (pos < n) {
+            uint32_t blk[16];
+            chacha_block(blk);
+            for (size_t w = 0; w < 16 && pos < n; ++w) {
+                for (size_t b = 0; b < 4 && pos < n; ++b) {
+                    rbuf[pos++] = static_cast<uint8_t>((blk[w] >> (b * 8)) & 0xFFu);
+                }
             }
         }
+        // Fast key erasure (forward secrecy).
+        uint32_t rk[16];
+        chacha_block(rk);
+        for (int i = 0; i < 8; ++i) key[i] = rk[i];
         return emit_read_result(sqe, rbuf, n, false);
     }
     if (fd.kind == FdKind::kDevRtc) {
@@ -2967,8 +2998,12 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 32768u;
                     const bool is_nvme = (d.cls == abi::kPciClassStorage && d.sub == 0x08u);
                     const bool is_xhci = (d.cls == 0x0Cu && d.sub == 0x03u);
-                    const size_t np = (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000)
+                    size_t np = (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000)
                         ? 8u : ((is_nvme || is_xhci) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u)));
+                    if (map_bar == d.bar0_addr && d.bar0_size != 0) {
+                        const size_t bar_pages = (static_cast<size_t>(d.bar0_size) + 4095u) / 4096u;
+                        if (bar_pages < np) np = bar_pages;
+                    }
                     for (size_t p = 0; p < np; ++p) {
                         if (!g_hal->aspace_map_page(t->aspace, mmio_va + p * 4096u, page_pa + p * 4096u,
                                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
@@ -3192,8 +3227,17 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         return abi::kErrOk;
     }
     size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
-    if (num_pages > 16) {
+    if (num_pages > 16 || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
+    }
+    const hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
+    const hal::VirtAddr uend = g_boot->user_vbase + g_boot->user_vsize;
+    if (base_va < g_boot->user_vbase || base_va >= uend ||
+        num_pages * static_cast<size_t>(page_sz) > static_cast<size_t>(uend - base_va)) {
+        return abi::kErrInval;
+    }
+    if (t->owned_page_count + num_pages > kMaxTaskPages) {
+        return abi::kErrNoMem;
     }
     const hal::PhysAddr pa = g_pmm.alloc_contiguous(num_pages);
     if (pa == 0) {
@@ -3201,11 +3245,23 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     }
     for (size_t i = 0; i < num_pages; ++i) {
         const hal::PhysAddr p = pa + static_cast<hal::PhysAddr>(i) * page_sz;
-        const hal::VirtAddr v = static_cast<hal::VirtAddr>(sqe.addr) + static_cast<hal::VirtAddr>(i) * page_sz;
+        const hal::VirtAddr v = base_va + static_cast<hal::VirtAddr>(i) * page_sz;
         g_hal->phys_zero(p, page_sz);
         if (!g_hal->aspace_map_page(t->aspace, v, p, hal::kMapRead | hal::kMapWrite)) {
+            for (size_t j = 0; j < i; ++j) {
+                g_hal->aspace_map_page(t->aspace, base_va + static_cast<hal::VirtAddr>(j) * page_sz, 0, 0);
+            }
+            for (size_t j = 0; j < num_pages; ++j) {
+                g_pmm.free_page(pa + static_cast<hal::PhysAddr>(j) * page_sz);
+            }
             return abi::kErrInval;
         }
+    }
+    for (size_t i = 0; i < num_pages; ++i) {
+        t->owned_pages[t->owned_page_count] = pa + static_cast<hal::PhysAddr>(i) * page_sz;
+        t->owned_vas[t->owned_page_count] = base_va + static_cast<hal::VirtAddr>(i) * page_sz;
+        t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
+        ++t->owned_page_count;
     }
     if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
         return abi::kErrPerm;
@@ -5161,7 +5217,11 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 }
             }
         }
-        return g_hal->copy_to_user(ring_user_addr, &hdr, 16);
+        // M8: write only kernel-owned sq_head and cq_tail (never overwrite user-owned sq_tail/cq_head).
+        if (!g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &hdr.sq_head, sizeof(hdr.sq_head))) {
+            return false;
+        }
+        return g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &hdr.cq_tail, sizeof(hdr.cq_tail));
     };
 
     if (!write_ring_out(cq_local)) {
