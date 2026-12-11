@@ -166,11 +166,9 @@ extern "C" int main(void) {
 
             const pid_t cpid = fork();
             if (cpid == 0) {
-                dup2(in_p[0], 0);
-                dup2(out_p[1], 1);
-                close(in_p[0]);
-                close(out_p[0]);
-                close(out_p[1]);
+                if (in_p[0] != 0) { dup2(in_p[0], 0); close(in_p[0]); }
+                if (out_p[1] != 1) { dup2(out_p[1], 1); close(out_p[1]); }
+                if (out_p[0] != 0 && out_p[0] != 1) close(out_p[0]);
                 char* const argv[] = {const_cast<char*>("/fs/bin/wc"), nullptr};
                 execv("/fs/bin/wc", argv);
                 _exit(127);

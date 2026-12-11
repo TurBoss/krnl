@@ -262,7 +262,8 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_sleep.elf \
 	$(USER_DIR)/ext2_echo.elf \
 	$(USER_DIR)/ext2_true.elf \
-	$(USER_DIR)/ext2_false.elf
+	$(USER_DIR)/ext2_false.elf \
+	$(USER_DIR)/ext2_rmdir.elf
 
 .PHONY: all run test clean
 
@@ -378,6 +379,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_echo.elf build/ext2root/bin/echo
 	@cp $(USER_DIR)/ext2_true.elf build/ext2root/bin/true
 	@cp $(USER_DIR)/ext2_false.elf build/ext2root/bin/false
+	@cp $(USER_DIR)/ext2_rmdir.elf build/ext2root/bin/rmdir
 	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
 	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv

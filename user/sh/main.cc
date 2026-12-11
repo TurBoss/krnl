@@ -2862,7 +2862,41 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     text_ok = (r_cut == 0 && r_echo == 0 && r_slp == 0 && r_tr == 0 && r_fa == 1 &&
                                bins_present && starts_with(cout, "rom real") && starts_with(eout2, "hi-echo"));
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok && tar_ok && dirent_ok && text_ok);
+                // ext2 rmdir ENOTEMPTY + cross-dir directory rename (.. & parent nlink update) E2E check.
+                bool rmdir_ok = false;
+                {
+                    static constexpr char kD1[] = "/ext2/rd1";
+                    static constexpr char kD1s[] = "/ext2/rd1/sub";
+                    static constexpr char kD2[] = "/ext2/rd2";
+                    static constexpr char kD2s[] = "/ext2/rd2/sub";
+                    auto mk_sync = [&](const char* p, size_t n) {
+                        int32_t r = abi::kErrAgain;
+                        while (r == abi::kErrAgain) {
+                            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
+                                                                   reinterpret_cast<uintptr_t>(p),
+                                                                   static_cast<uint32_t>(n), 0, 269));
+                        }
+                        return r == 0;
+                    };
+                    bool m1 = mk_sync(kD1, sizeof(kD1) - 1) && mk_sync(kD1s, sizeof(kD1s) - 1) && mk_sync(kD2, sizeof(kD2) - 1);
+                    // Non-empty rmdir must fail!
+                    const int32_t r_nonempty = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/rmdir",
+                                                             "/ext2/bin/rmdir /ext2/rd1", nullptr, 0);
+                    // Cross-directory directory rename (/ext2/rd1/sub -> /ext2/rd2/sub).
+                    abi::Sqe rsq = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(kD1s),
+                                                 sizeof(kD1s) - 1, 0, 270);
+                    rsq.aux[0] = reinterpret_cast<uintptr_t>(kD2s);
+                    rsq.aux[1] = sizeof(kD2s) - 1;
+                    int32_t rn = abi::kErrAgain;
+                    while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rsq);
+                    // Now /ext2/rd1 is empty -> rmdir succeeds; then remove /ext2/rd2/sub and /ext2/rd2.
+                    const int32_t r_e1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/rmdir",
+                                                       "/ext2/bin/rmdir /ext2/rd1", nullptr, 0);
+                    int32_t u1 = abi::kErrAgain; while (u1 == abi::kErrAgain) u1 = usr::unlink(ring, kD2s);
+                    int32_t u2 = abi::kErrAgain; while (u2 == abi::kErrAgain) u2 = usr::unlink(ring, kD2);
+                    rmdir_ok = (m1 && r_nonempty != 0 && rn == 0 && r_e1 == 0 && u1 == 0 && u2 == 0);
+                }
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok && tar_ok && dirent_ok && text_ok && rmdir_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);

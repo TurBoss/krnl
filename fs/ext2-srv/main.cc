@@ -654,6 +654,53 @@ struct Ext2Fs {
         return write_inode(dir_ino, ino_raw);
     }
 
+    bool dir_is_empty(uint32_t dir_ino) {
+        uint8_t ino_raw[128];
+        if (!read_inode(dir_ino, ino_raw)) return true;
+        const uint32_t dsize = rd_le32(ino_raw + 4);
+        const uint32_t nblks = (dsize + block_size - 1) / block_size;
+        static uint8_t dbuf[4096];
+        for (uint32_t b = 0; b < nblks; ++b) {
+            const uint32_t phys = get_inode_block(ino_raw, b);
+            if (phys == 0 || !read_block(phys, dbuf)) continue;
+            uint32_t off = 0;
+            while (off + 8 <= block_size) {
+                const uint32_t eino = rd_le32(dbuf + off);
+                const uint16_t rlen = rd_le16(dbuf + off + 4);
+                const uint8_t nlen = dbuf[off + 6];
+                if (rlen < 8 || off + rlen > block_size) break;
+                if (eino != 0) {
+                    const bool is_dot = (nlen == 1 && dbuf[off + 8] == '.');
+                    const bool is_dotdot = (nlen == 2 && dbuf[off + 8] == '.' && dbuf[off + 9] == '.');
+                    if (!is_dot && !is_dotdot) return false;
+                }
+                off += rlen;
+            }
+        }
+        return true;
+    }
+
+    void dir_set_dotdot(uint32_t dir_ino, uint32_t new_parent) {
+        uint8_t ino_raw[128];
+        if (!read_inode(dir_ino, ino_raw)) return;
+        const uint32_t phys = get_inode_block(ino_raw, 0);
+        if (phys == 0) return;
+        static uint8_t dbuf[4096];
+        if (!read_block(phys, dbuf)) return;
+        uint32_t off = 0;
+        while (off + 8 <= block_size) {
+            const uint16_t rlen = rd_le16(dbuf + off + 4);
+            const uint8_t nlen = dbuf[off + 6];
+            if (rlen < 8 || off + rlen > block_size) break;
+            if (nlen == 2 && dbuf[off + 8] == '.' && dbuf[off + 9] == '.') {
+                wr_le32(dbuf + off, new_parent);
+                write_block(phys, dbuf);
+                return;
+            }
+            off += rlen;
+        }
+    }
+
     bool dir_remove_entry(uint32_t dir_ino, const char* name, size_t nlen, uint32_t* removed_ino) {
         uint8_t ino_raw[128];
         if (!read_inode(dir_ino, ino_raw)) return false;
@@ -1470,10 +1517,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const char* leaf = nullptr;
             size_t leaf_len = 0;
             uint32_t rem_ino = 0;
-            if (!fs.resolve_parent(msg.data, msg.len, &parent_ino, &leaf, &leaf_len) ||
-                !fs.dir_remove_entry(parent_ino, leaf, leaf_len, &rem_ino)) {
+            if (!fs.resolve_parent(msg.data, msg.len, &parent_ino, &leaf, &leaf_len)) {
                 reply_status = abi::kErrNoEnt;
             } else {
+                const uint32_t chk_ino = fs.dir_lookup(parent_ino, leaf, leaf_len);
+                uint8_t chk_raw[128];
+                if (chk_ino == 0 || !fs.read_inode(chk_ino, chk_raw)) {
+                    reply_status = abi::kErrNoEnt;
+                } else if ((rd_le16(chk_raw + 0) & 0xF000u) == 0x4000u && !fs.dir_is_empty(chk_ino)) {
+                    reply_status = abi::kErrInval; // ENOTEMPTY
+                } else if (!fs.dir_remove_entry(parent_ino, leaf, leaf_len, &rem_ino)) {
+                    reply_status = abi::kErrNoEnt;
+                } else {
                 uint8_t raw[128];
                 if (fs.read_inode(rem_ino, raw)) {
                     const uint16_t rmode = rd_le16(raw + 0);
@@ -1502,6 +1557,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             fs.flush_super_and_gd();
                         }
                     }
+                }
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
@@ -1549,6 +1605,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_status = abi::kErrNoMem;
                     } else if (!fs.dir_remove_entry(sp, sleaf, sleaf_len, &moved_ino)) {
                         reply_status = abi::kErrInval;
+                    } else if (ftype == 2u && sp != dp) {
+                        // Cross-directory move of a subdirectory: update ".." and parent link counts.
+                        fs.dir_set_dotdot(ino, dp);
+                        uint8_t srow[128], drow[128];
+                        if (fs.read_inode(sp, srow)) {
+                            const uint16_t sl = rd_le16(srow + 26);
+                            if (sl > 1) wr_le16(srow + 26, static_cast<uint16_t>(sl - 1u));
+                            fs.write_inode(sp, srow);
+                        }
+                        if (fs.read_inode(dp, drow)) {
+                            wr_le16(drow + 26, static_cast<uint16_t>(rd_le16(drow + 26) + 1u));
+                            fs.write_inode(dp, drow);
+                        }
                     }
                 }
             }
