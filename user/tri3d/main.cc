@@ -230,6 +230,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         p = usr::append_uint(msg, p, (res.caps & abi::kDrmCap3dAccel) ? 1u : 0u);
         p = usr::append_str(msg, p, " dblbuf=");
         p = usr::append_uint(msg, p, double_buf ? 1u : 0u);
+        p = usr::append_str(msg, p, " tex=");
+        p = usr::append_uint(msg, p, tex_bo ? 1u : 0u);
         p = usr::append_str(msg, p, " frames=");
         p = usr::append_uint(msg, p, max_frames);
         msg[p++] = '\n';

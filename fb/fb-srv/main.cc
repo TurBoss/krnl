@@ -114,6 +114,7 @@ struct GemBo {
     uint32_t  size     = 0;
     uint32_t  shm_id   = 0;
     uint32_t  vram_off = 0;
+    bool      is_kmap  = false;
     volatile uint32_t* pixels = nullptr;
 };
 
@@ -607,7 +608,39 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, const char* buf, size_t l
             }
             const uint32_t aligned_sz = (bytes + 4095u) & ~4095u;
             if (!dev->pixels || static_cast<size_t>(voff) + bytes > vram_total) {
-                resp.status = abi::kErrNoMem;
+                // Fallback for devices without offscreen VRAM (e.g. bochs-vbe / boot-fb):
+                // back non-scanout texture/offscreen BOs with anonymous kMap RAM pages.
+                if ((req.flags & abi::kGemFlagScanout) == 0u && aligned_sz <= 256u * 1024u) {
+                    uint64_t va = 0;
+                    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, aligned_sz,
+                                                abi::kProtRead | abi::kProtWrite, 202);
+                    mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
+                    if (usr::ring_call(ring, mp) == 0 && va != 0) {
+                        GemBo& bo = g_gem_bos[slot];
+                        bo = GemBo{};
+                        bo.used = true;
+                        bo.handle = g_next_gem_handle++;
+                        bo.flags = req.flags & ~abi::kGemFlagVram;
+                        bo.width = w;
+                        bo.height = h;
+                        bo.pitch = pitch;
+                        bo.bpp = bpp;
+                        bo.size = bytes;
+                        bo.is_kmap = true;
+                        bo.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
+                        resp.status = 0;
+                        resp.handle = bo.handle;
+                        resp.width = bo.width;
+                        resp.height = bo.height;
+                        resp.pitch = bo.pitch;
+                        resp.bpp = bo.bpp;
+                        resp.size = bo.size;
+                    } else {
+                        resp.status = abi::kErrNoMem;
+                    }
+                } else {
+                    resp.status = abi::kErrNoMem;
+                }
             } else {
                 if (voff + aligned_sz > g_vram_next_off) g_vram_next_off = voff + aligned_sz;
                 GemBo& bo = g_gem_bos[slot];
@@ -670,6 +703,12 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, const char* buf, size_t l
         for (size_t i = 0; i < kMaxGemBos; ++i) {
             if (g_gem_bos[i].used && g_gem_bos[i].handle == req.handle) {
                 if (g_active_crtc_handle == req.handle) g_active_crtc_handle = abi::kDrmHandleScanout;
+                if (g_gem_bos[i].is_kmap && g_gem_bos[i].pixels) {
+                    const uint32_t unmap_sz = (g_gem_bos[i].size + 4095u) & ~4095u;
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0,
+                                                       reinterpret_cast<uintptr_t>(g_gem_bos[i].pixels),
+                                                       unmap_sz, 0, 203));
+                }
                 g_gem_bos[i] = GemBo{};
                 uint32_t max_end = 0u;
                 for (size_t j = 0; j < kMaxGemBos; ++j) {
