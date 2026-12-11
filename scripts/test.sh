@@ -452,4 +452,24 @@ do
 done
 echo "PASS (xhci)"
 
+echo "=== Testing x86_64 Diskless UEFI TFTP Net-Boot (no local ext2 disk) ==="
+rm -f build/x86_64-efi/esp/NvVars
+make -s ARCH=x86_64 pxe-stage
+pxe_out="$(timeout 25 qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+    -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide \
+    -netdev user,id=net0,tftp=$(pwd)/build/pxe,bootfile=BOOTX64.EFI \
+    -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on < /dev/null 2>&1 || true)"
+for pat in \
+    '\[sh\] pxe_tftp OK \(diskless_ext2=OK\)' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${pxe_out}"; then
+        echo "FAIL (x86_64-pxe): missing expected pattern: ${pat}"
+        echo "${pxe_out}"
+        exit 1
+    fi
+done
+echo "PASS (x86_64-pxe)"
+
 echo "=== ALL TARGETS PASSED ==="

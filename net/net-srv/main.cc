@@ -20,11 +20,14 @@ uintptr_t shm_va_base() {
 #endif
 }
 
+constexpr size_t kTftpCap = 256u * 1024u;
+
 constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
+    if (g_shm_va[shm_id] != 0) return reinterpret_cast<char*>(g_shm_va[shm_id]);
     const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * 4096;
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
         return nullptr;
@@ -316,6 +319,104 @@ struct NetStack {
                     }
                 }
                 rx_repost(tok);
+            }
+        }
+        return false;
+    }
+
+    // RFC 1350 TFTP RRQ download from 10.0.2.2:69 (octet mode) over wire UDP.
+    bool tftp_get(abi::IoRing& ring, const uint8_t gw_mac[6], const char* fname,
+                  uint8_t* dst, size_t dst_cap, size_t* out_len) {
+        *out_len = 0;
+        if (!fname || fname[0] == '\0' || !dst || dst_cap == 0) return false;
+        const uint16_t cli_port = 54321u;
+        auto send_udp = [&](uint16_t dport, const uint8_t* pay, size_t plen) {
+            const size_t udp_len = 8 + plen;
+            const size_t ip_len = 20 + udp_len;
+            const size_t flen = (14 + ip_len < 60) ? 60 : (14 + ip_len);
+            uint8_t pkt[160]{};
+            if (flen > sizeof(pkt)) return;
+            for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
+            for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
+            pkt[12] = 0x08; pkt[13] = 0x00;
+            uint8_t* ip = pkt + 14;
+            ip[0] = 0x45;
+            ip[2] = static_cast<uint8_t>((ip_len >> 8) & 0xFF);
+            ip[3] = static_cast<uint8_t>(ip_len & 0xFF);
+            ip[4] = 0x00; ip[5] = 0x07;
+            ip[6] = 0x40; ip[7] = 0x00;
+            ip[8] = 64; ip[9] = 17;
+            ip[12] = 10; ip[13] = 0; ip[14] = 2; ip[15] = 15;
+            ip[16] = 10; ip[17] = 0; ip[18] = 2; ip[19] = 2;
+            const uint16_t csum = ipv4_checksum(ip, 20);
+            ip[10] = static_cast<uint8_t>((csum >> 8) & 0xFF);
+            ip[11] = static_cast<uint8_t>(csum & 0xFF);
+            uint8_t* udp = ip + 20;
+            udp[0] = static_cast<uint8_t>((cli_port >> 8) & 0xFF);
+            udp[1] = static_cast<uint8_t>(cli_port & 0xFF);
+            udp[2] = static_cast<uint8_t>((dport >> 8) & 0xFF);
+            udp[3] = static_cast<uint8_t>(dport & 0xFF);
+            udp[4] = static_cast<uint8_t>((udp_len >> 8) & 0xFF);
+            udp[5] = static_cast<uint8_t>(udp_len & 0xFF);
+            for (size_t i = 0; i < plen; ++i) udp[8 + i] = pay[i];
+            tx_frame(ring, pkt, flen);
+        };
+
+        uint8_t rrq[96]{};
+        size_t rp = 0;
+        rrq[rp++] = 0; rrq[rp++] = 1; // Opcode = RRQ
+        for (size_t i = 0; fname[i] != '\0' && rp + 8 < sizeof(rrq); ++i) rrq[rp++] = static_cast<uint8_t>(fname[i]);
+        rrq[rp++] = 0;
+        static constexpr char kMode[] = "octet";
+        for (size_t i = 0; i < sizeof(kMode); ++i) rrq[rp++] = static_cast<uint8_t>(kMode[i]);
+        send_udp(69u, rrq, rp);
+
+        uint16_t expect_blk = 1;
+        size_t total = 0;
+        for (uint32_t blk_iter = 0; blk_iter < 600; ++blk_iter) {
+            bool got_blk = false;
+            bool done = false;
+            for (uint32_t spins = 0; spins < 2000000u; ++spins) {
+                wait_rx_step(ring, spins, 8, 40);
+                const volatile uint8_t* f = nullptr;
+                uint32_t rlen = 0, tok = 0;
+                while (rx_pop(&f, &rlen, &tok)) {
+                    if (f && rlen >= 46 && f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 &&
+                        f[26] == 10 && f[27] == 0 && f[28] == 2 && f[29] == 2) {
+                        const uint16_t sport = static_cast<uint16_t>((f[34] << 8) | f[35]);
+                        const uint16_t dport = static_cast<uint16_t>((f[36] << 8) | f[37]);
+                        const uint16_t ulen  = static_cast<uint16_t>((f[38] << 8) | f[39]);
+                        if (dport == cli_port && ulen >= 12 && 34u + ulen <= rlen) {
+                            const uint16_t op = static_cast<uint16_t>((f[42] << 8) | f[43]);
+                            if (op == 5u) { // TFTP ERROR
+                                rx_repost(tok);
+                                return false;
+                            }
+                            if (op == 3u) { // TFTP DATA
+                                const uint16_t blk = static_cast<uint16_t>((f[44] << 8) | f[45]);
+                                const size_t dlen = static_cast<size_t>(ulen - 12u);
+                                if (blk == expect_blk) {
+                                    for (size_t k = 0; k < dlen && total < dst_cap; ++k) {
+                                        dst[total++] = f[46 + k];
+                                    }
+                                    uint8_t ack[4] = {0, 4, static_cast<uint8_t>(blk >> 8), static_cast<uint8_t>(blk & 0xFF)};
+                                    send_udp(sport, ack, 4);
+                                    ++expect_blk;
+                                    got_blk = true;
+                                    if (dlen < 512u || total >= dst_cap) done = true;
+                                }
+                            }
+                        }
+                    }
+                    rx_repost(tok);
+                    if (got_blk) break;
+                }
+                if (got_blk) break;
+            }
+            if (!got_blk) return false;
+            if (done) {
+                *out_len = total;
+                return true;
             }
         }
         return false;
@@ -716,6 +817,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kDnsPath[]  = "/net/dns";
     static constexpr char kIpPath[]   = "/net/ip";
     static constexpr char kDhcpPath[] = "/net/dhcp";
+    static constexpr char kTftpPath[] = "/net/tftp";
     static constexpr char kUdpPath[]  = "/net/udp";
     const int32_t ep_mac  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kMacPath),
@@ -738,6 +840,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_dhcp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kDhcpPath),
                                                                sizeof(kDhcpPath) - 1, 0, 112));
+    const int32_t ep_tftp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kTftpPath),
+                                                               sizeof(kTftpPath) - 1, 0, 113));
+    uint8_t* tftp_buf = nullptr;
+    size_t tftp_len = 0;
     char dhcp_str[96]{};
     if (ok && gw_ready) {
         static constexpr char kDhcpOk[] = "dhcp=OK ip=10.0.2.15/24 gw=10.0.2.2 dns=10.0.2.3";
@@ -1061,6 +1168,56 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
 
+            if (ep == ep_tftp) {
+                int32_t rstat = abi::kErrNoEnt;
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                    if (!tftp_buf) {
+#if __SIZEOF_POINTER__ == 8
+                        const uintptr_t tva = 0x0000001000180000ULL;
+#else
+                        const uintptr_t tva = 0x10180000U;
+#endif
+                        abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, tva,
+                                                     static_cast<uint32_t>(kTftpCap),
+                                                     abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 114);
+                        if (usr::ring_call(ring, msq) == 0) {
+                            tftp_buf = reinterpret_cast<uint8_t*>(tva);
+                        }
+                    }
+                    const char* fsrc = msg.data;
+                    if (msg.shm_id != 0) {
+                        const char* base = map_client_shm(ring, msg.shm_id);
+                        if (base) fsrc = base + msg.shm_offset;
+                    }
+                    char fname[64]{};
+                    size_t fl = (msg.len < sizeof(fname) - 1) ? msg.len : (sizeof(fname) - 1);
+                    for (size_t i = 0; i < fl; ++i) fname[i] = fsrc[i];
+                    while (fl > 0 && (fname[fl - 1] == '\n' || fname[fl - 1] == '\r' || fname[fl - 1] == ' ')) --fl;
+                    fname[fl] = '\0';
+                    tftp_len = 0;
+                    if (tftp_buf && ok && gw_ready && dev.tftp_get(ring, saved_gw_mac, fname, tftp_buf, kTftpCap, &tftp_len)) {
+                        rstat = static_cast<int32_t>(tftp_len);
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+                    const size_t off = msg.file_offset;
+                    size_t n = 0;
+                    if (tftp_buf && off < tftp_len) {
+                        n = tftp_len - off;
+                        if (n > msg.len) n = msg.len;
+                        if (msg.shm_id != 0) {
+                            char* dst = map_client_shm(ring, msg.shm_id);
+                            if (dst) {
+                                for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = static_cast<char>(tftp_buf[off + i]);
+                                if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                            }
+                        }
+                    }
+                    rstat = static_cast<int32_t>(n);
+                }
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                                                   static_cast<uint32_t>(rstat), 105));
+                continue;
+            }
             if (ep == ep_dns && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                 const char* qsrc = msg.data;
                 if (msg.shm_id != 0) {

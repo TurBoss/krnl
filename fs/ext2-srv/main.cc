@@ -46,15 +46,20 @@ uint32_t g_ext2_base_sector = 0u;
 constexpr uint32_t kExt2RootIno    = 2u;
 
 // Fallback in-memory ext2 disk for non-VirtIO targets (ppc32/mips64) when LBA 2048 has no ext2 superblock.
-constexpr uint32_t kMemDiskBlocks = 128; // 128 KiB (128 x 1024B blocks)
+constexpr uint32_t kMemDiskBlocks = 128; // 128 KiB built-in fallback
+constexpr uint32_t kTftpDiskBlocks = 256; // 256 KiB TFTP diskless RAM-disk
 alignas(16) uint8_t g_mem_disk[kMemDiskBlocks * 1024];
+uint8_t* g_tftp_disk = nullptr;
 bool g_use_mem_disk = false;
+char g_ctl_resp[32] = "ok\n";
 
 bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* shm_buf,
                      uint32_t part_sector, uint8_t out[512]) {
     if (g_use_mem_disk) {
-        if (part_sector >= kMemDiskBlocks * 2) return false;
-        const uint8_t* src = g_mem_disk + static_cast<size_t>(part_sector) * 512;
+        const uint32_t max_sec = g_tftp_disk ? (kTftpDiskBlocks * 2) : (kMemDiskBlocks * 2);
+        if (part_sector >= max_sec) return false;
+        const uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+        const uint8_t* src = base + static_cast<size_t>(part_sector) * 512;
         for (size_t i = 0; i < 512; ++i) out[i] = src[i];
         return true;
     }
@@ -73,8 +78,10 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
 bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* shm_buf,
                       uint32_t part_sector, const uint8_t in[512]) {
     if (g_use_mem_disk) {
-        if (part_sector >= kMemDiskBlocks * 2) return false;
-        uint8_t* dst = g_mem_disk + static_cast<size_t>(part_sector) * 512;
+        const uint32_t max_sec = g_tftp_disk ? (kTftpDiskBlocks * 2) : (kMemDiskBlocks * 2);
+        if (part_sector >= max_sec) return false;
+        uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+        uint8_t* dst = base + static_cast<size_t>(part_sector) * 512;
         for (size_t i = 0; i < 512; ++i) dst[i] = in[i];
         return true;
     }
@@ -136,8 +143,10 @@ struct Ext2Fs {
         const uint32_t start_sec = blk * sec_per_blk;
         const uint32_t off_bytes = static_cast<uint32_t>(slot) * 1024u;
         if (g_use_mem_disk) {
-            if (blk >= kMemDiskBlocks) return false;
-            uint8_t* mem = g_mem_disk + static_cast<size_t>(blk) * 1024u;
+            const uint32_t max_blk = g_tftp_disk ? kTftpDiskBlocks : kMemDiskBlocks;
+            if (blk >= max_blk) return false;
+            uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+            uint8_t* mem = base + static_cast<size_t>(blk) * 1024u;
             uint8_t* buf = reinterpret_cast<uint8_t*>(shm_buf) + off_bytes;
             if (is_write) {
                 for (size_t i = 0; i < block_size; ++i) mem[i] = buf[i];
@@ -799,12 +808,79 @@ struct Ext2Fs {
         for (size_t i = 0; i < sizeof(kHello) - 1; ++i) fdat[i] = static_cast<uint8_t>(kHello[i]);
     }
 
+    bool try_tftp_ramdisk() {
+        int32_t tfd = abi::kErrNoEnt;
+        for (int tries = 0; tries < 200 && tfd < 0; ++tries) {
+            tfd = usr::p9_open(*ring, "/net/tftp", abi::kOpenRead | abi::kOpenWrite);
+            if (tfd < 0) {
+                usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 309));
+            }
+        }
+        if (tfd < 0) return false;
+        static constexpr char kImgName[] = "ext2-net.img";
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(tfd),
+                                    reinterpret_cast<uintptr_t>(kImgName), sizeof(kImgName) - 1, 0, 310);
+        int32_t wres = abi::kErrAgain;
+        while (wres == abi::kErrAgain) wres = usr::ring_call(*ring, wr);
+        if (wres <= 0) {
+            usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(tfd), 0, 0, 0, 311));
+            return false;
+        }
+        // First synchronous read blocks until net-srv finishes TFTP RRQ download.
+        abi::Sqe rd0 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(tfd), 0, 1024u, 0, 313);
+        rd0.flags = abi::kSqeFlagShm;
+        rd0.aux[0] = shm_id;
+        rd0.offset = 0;
+        rd0.aux[1] = 0;
+        int32_t rn0 = abi::kErrAgain;
+        while (rn0 == abi::kErrAgain) rn0 = usr::ring_call(*ring, rd0);
+        if (rn0 <= 0) {
+            usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(tfd), 0, 0, 0, 311));
+            return false;
+        }
+#if __SIZEOF_POINTER__ == 8
+        const uintptr_t tva = 0x0000001000180000ULL;
+#else
+        const uintptr_t tva = 0x10180000U;
+#endif
+        abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, tva, kTftpDiskBlocks * 1024u,
+                                     abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 312);
+        if (usr::ring_call(*ring, msq) != 0) {
+            usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(tfd), 0, 0, 0, 311));
+            return false;
+        }
+        auto* ram = reinterpret_cast<uint8_t*>(tva);
+        for (int32_t i = 0; i < rn0; ++i) ram[static_cast<uint32_t>(i)] = static_cast<uint8_t>(shm_buf[i]);
+        uint32_t off = static_cast<uint32_t>(rn0);
+        while (off < kTftpDiskBlocks * 1024u) {
+            uint32_t chunk = kTftpDiskBlocks * 1024u - off;
+            if (chunk > 1024u) chunk = 1024u;
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(tfd), 0, chunk, 0, 313);
+            rd.flags = abi::kSqeFlagShm;
+            rd.aux[0] = shm_id;
+            rd.offset = 0;
+            rd.aux[1] = off;
+            int32_t rn = abi::kErrAgain;
+            while (rn == abi::kErrAgain) rn = usr::ring_call(*ring, rd);
+            if (rn <= 0) break;
+            for (int32_t i = 0; i < rn; ++i) ram[off + static_cast<uint32_t>(i)] = static_cast<uint8_t>(shm_buf[i]);
+            off += static_cast<uint32_t>(rn);
+        }
+        usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(tfd), 0, 0, 0, 311));
+        if (off < 2048u || rd_le16(ram + 1024 + 56) != kExt2Magic) return false;
+        g_tftp_disk = ram;
+        g_use_mem_disk = true;
+        return true;
+    }
+
     bool mount() {
         bool ok = blk_read_sector(*ring, blk_fd, shm_id, shm_buf, 2, sb_raw) &&
                   blk_read_sector(*ring, blk_fd, shm_id, shm_buf, 3, sb_raw + 512) &&
                   rd_le16(sb_raw + 56) == kExt2Magic;
         if (!ok) {
-            format_mem_fallback();
+            if (!try_tftp_ramdisk()) {
+                format_mem_fallback();
+            }
             blk_read_sector(*ring, blk_fd, shm_id, shm_buf, 2, sb_raw);
             blk_read_sector(*ring, blk_fd, shm_id, shm_buf, 3, sb_raw + 512);
         }
@@ -842,7 +918,7 @@ constexpr size_t kMaxFids = 16;
 constexpr uint32_t kCtlFid = kMaxFids + 1;
 constexpr uint32_t kStatFsFid = kMaxFids + 2;
 OpenFid g_fids[kMaxFids];
-char g_ctl_resp[32] = "ok\n";
+
 
 } // namespace
 

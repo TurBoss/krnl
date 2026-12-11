@@ -2060,11 +2060,17 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         usr::close(ring, sfd);
     }
 
-    // 2. Read host-created /ext2/etc/hello.txt (from mke2fs -d).
+    // 2. Read host-created /ext2/etc/hello.txt (from mke2fs -d or diskless TFTP ext2-net.img).
     int32_t hfd = abi::kErrNoEnt;
     for (int tries = 0; tries < 200 && hfd < 0; ++tries) {
         hfd = usr::p9_open(ring, "/ext2/etc/hello.txt", abi::kOpenRead);
-        if (hfd < 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 236));
+        if (hfd < 0) {
+            if (tries < 30) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 236));
+            } else {
+                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20u, 236)) == abi::kErrAgain) {}
+            }
+        }
     }
     bool host_ok = false;
     if (hfd >= 0) {
@@ -2594,6 +2600,22 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         }
     }
 
+    {
+        const int32_t pfd = usr::open(ring, "/ext2/etc/pxe.txt", abi::kOpenRead);
+        if (pfd >= 0) {
+            shm_buf[2560] = '\0';
+            abi::Sqe prd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pfd), 0, 32, 0, 261);
+            prd.flags = abi::kSqeFlagShm;
+            prd.aux[0] = shm_id;
+            prd.offset = 2560;
+            int32_t pn = abi::kErrAgain;
+            while (pn == abi::kErrAgain) pn = usr::ring_call(ring, prd);
+            usr::close(ring, pfd);
+            if (pn >= 0 && starts_with(shm_buf + 2560, "tftp-diskless-ok")) {
+                sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] pxe_tftp OK (diskless_ext2=OK)\n");
+            }
+        }
+    }
     if (host_ok && mkdir_ok && wr_ok && unlink_ok && rename_ok && exec_rc == 0 && mbr_ok && bin_ok) {
         sh_print(ring, cons_fd, shm_id, shm_buf,
                  "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK)\n");

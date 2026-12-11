@@ -480,7 +480,27 @@ $(USER_DIR)/sh.elf: user/sh/main.cc user/common/ring_client.h include/usr/usr.h 
 	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cc -o $(USER_DIR)/sh.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o $(USER_LIB)
 
-.PHONY: FORCE run-sh run-gui
+.PHONY: FORCE run-sh run-gui run-pxe pxe-stage
+
+pxe-stage: all $(EXT2_BIN_ELFS)
+	@mkdir -p build/pxe
+	@cp -f build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI build/pxe/BOOTX64.EFI 2>/dev/null || true
+	@printf 'pxe-tftp-ok\n' > build/pxe/pxe.txt
+	@rm -rf build/pxe-ext2 && mkdir -p build/pxe-ext2/etc build/pxe-ext2/bin
+	@printf 'hello from real Linux ext2!' > build/pxe-ext2/etc/hello.txt
+	@printf 'tftp-diskless-ok\n' > build/pxe-ext2/etc/pxe.txt
+	@cp $(USER_DIR)/ext2_cat.elf build/pxe-ext2/bin/cat
+	@cp $(USER_DIR)/ext2_ls.elf build/pxe-ext2/bin/ls
+	@cp $(USER_DIR)/ext2_ps.elf build/pxe-ext2/bin/ps
+	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 256
+
+run-pxe: pxe-stage
+	@rm -f build/x86_64-efi/esp/NvVars
+	qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
+		-drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+		-drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide \
+		-netdev user,id=net0,tftp=$(CURDIR)/build/pxe,bootfile=BOOTX64.EFI \
+		-device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 $(USER_DIR)/.interactive_mode: FORCE
 	@mkdir -p $(dir $@)
 	@prev=$$(cat $@ 2>/dev/null || true); \
