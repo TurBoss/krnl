@@ -1,0 +1,202 @@
+#include "drivers/blk_drv.h"
+
+namespace blk {
+namespace {
+
+struct AhciCmdHeader {
+    uint16_t flags; // bits 4:0 = CFL (in dwords), bit 6 = W (write)
+    uint16_t prdtl; // number of PRDT entries
+    uint32_t prdbc; // bytes transferred
+    uint32_t ctba;  // Command Table Base Address (low)
+    uint32_t ctbau; // Command Table Base Address (high)
+    uint32_t rsv[4];
+};
+
+struct AhciPrdtEntry {
+    uint32_t dba;   // Data Base Address (low)
+    uint32_t dbau;  // Data Base Address (high)
+    uint32_t rsv;
+    uint32_t dbc;   // Byte count - 1 (bits 21:0)
+};
+
+struct AhciCmdTable {
+    uint8_t cfis[64];
+    uint8_t acmd[16];
+    uint8_t rsv[48];
+    AhciPrdtEntry prdt[1];
+};
+
+struct AhciDev {
+    BlkDev base;
+    uintptr_t abar = 0;
+    uintptr_t port = 0;
+    uintptr_t dma_va = 0;
+    uint64_t  dma_pa = 0;
+};
+
+AhciDev g_ahci{};
+
+inline uint32_t a_r32(uintptr_t addr) {
+    return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(addr));
+}
+
+inline void a_w32(uintptr_t addr, uint32_t v) {
+    *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(v);
+    blk_mb();
+}
+
+// DMA page layout inside 8 KiB contiguous allocation:
+//   0x0000..0x03FF: Command List (1 KiB, 1024-byte aligned)
+//   0x0400..0x04FF: Received FIS (256 B, 256-byte aligned)
+//   0x0800..0x08FF: Command Table 0 (256 B, 128-byte aligned)
+//   0x1000..0x1FFF: 4 KiB bounce buffer for non-direct sector I/O
+constexpr uint32_t kClbOff    = 0x0000;
+constexpr uint32_t kFbOff     = 0x0400;
+constexpr uint32_t kCtbaOff   = 0x0800;
+constexpr uint32_t kBounceOff = 0x1000;
+
+bool ahci_exec_dma(AhciDev* d, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
+    if (!d || d->port == 0 || phys_buf == 0 || byte_len == 0 || (byte_len & 511u) != 0) return false;
+    const uint32_t nsecs = byte_len / 512u;
+    if (nsecs == 0 || nsecs > 256u) return false;
+
+    // Wait for BSY (bit 7) and DRQ (bit 3) to clear.
+    for (int t = 0; t < 100000; ++t) {
+        if ((a_r32(d->port + 0x20) & 0x88u) == 0) break;
+    }
+    a_w32(d->port + 0x10, 0xFFFFFFFFu); // Clear PxIS
+
+    auto* hdr = reinterpret_cast<volatile AhciCmdHeader*>(d->dma_va + kClbOff);
+    hdr[0].flags = abi::cpu_to_le16(static_cast<uint16_t>(5u | (is_write ? (1u << 6) : 0u)));
+    hdr[0].prdtl = abi::cpu_to_le16(1u);
+    hdr[0].prdbc = 0;
+    hdr[0].ctba  = abi::cpu_to_le32(static_cast<uint32_t>((d->dma_pa + kCtbaOff) & 0xFFFFFFFFu));
+    hdr[0].ctbau = abi::cpu_to_le32(static_cast<uint32_t>((d->dma_pa + kCtbaOff) >> 32));
+
+    auto* tbl = reinterpret_cast<volatile AhciCmdTable*>(d->dma_va + kCtbaOff);
+    for (size_t i = 0; i < 64; ++i) tbl->cfis[i] = 0;
+    tbl->cfis[0]  = 0x27u; // FIS_TYPE_REG_H2D
+    tbl->cfis[1]  = 0x80u; // Command bit = 1
+    tbl->cfis[2]  = is_write ? 0x35u : 0x25u; // WRITE_DMA_EXT / READ_DMA_EXT
+    tbl->cfis[4]  = static_cast<uint8_t>(sector & 0xFFu);
+    tbl->cfis[5]  = static_cast<uint8_t>((sector >> 8) & 0xFFu);
+    tbl->cfis[6]  = static_cast<uint8_t>((sector >> 16) & 0xFFu);
+    tbl->cfis[7]  = 0x40u; // Device: LBA mode
+    tbl->cfis[8]  = static_cast<uint8_t>((sector >> 24) & 0xFFu);
+    tbl->cfis[9]  = static_cast<uint8_t>((sector >> 32) & 0xFFu);
+    tbl->cfis[10] = static_cast<uint8_t>((sector >> 40) & 0xFFu);
+    tbl->cfis[12] = static_cast<uint8_t>(nsecs & 0xFFu);
+    tbl->cfis[13] = static_cast<uint8_t>((nsecs >> 8) & 0xFFu);
+
+    tbl->prdt[0].dba  = abi::cpu_to_le32(static_cast<uint32_t>(phys_buf & 0xFFFFFFFFu));
+    tbl->prdt[0].dbau = abi::cpu_to_le32(static_cast<uint32_t>(phys_buf >> 32));
+    tbl->prdt[0].rsv  = 0;
+    tbl->prdt[0].dbc  = abi::cpu_to_le32((byte_len - 1u) | (1u << 31));
+
+    blk_mb();
+    a_w32(d->port + 0x38, 1u); // PxCI = slot 0
+
+    for (int t = 0; t < 2000000; ++t) {
+        if ((a_r32(d->port + 0x38) & 1u) == 0) {
+            const uint32_t is = a_r32(d->port + 0x10);
+            if ((is & (1u << 30)) != 0) return false; // TFES error
+            blk_mb();
+            return true;
+        }
+        blk_mb();
+    }
+    return false;
+}
+
+bool ahci_io_direct_batch(BlkDev* self, abi::IoRing& /*ring*/, const DirectReq* reqs, size_t count) {
+    auto* d = reinterpret_cast<AhciDev*>(self);
+    bool all_ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        if (!ahci_exec_dma(d, reqs[i].is_write, reqs[i].sector, reqs[i].phys_buf, reqs[i].byte_len)) {
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+bool ahci_read_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, char* out_buf, size_t len) {
+    auto* d = reinterpret_cast<AhciDev*>(self);
+    if (!ahci_exec_dma(d, false, sector, d->dma_pa + kBounceOff, 512)) return false;
+    const auto* src = reinterpret_cast<const volatile char*>(d->dma_va + kBounceOff);
+    const size_t n = (len > 512) ? 512 : len;
+    for (size_t i = 0; i < n; ++i) out_buf[i] = src[i];
+    return true;
+}
+
+bool ahci_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, const char* in_buf, size_t len) {
+    auto* d = reinterpret_cast<AhciDev*>(self);
+    auto* dst = reinterpret_cast<volatile char*>(d->dma_va + kBounceOff);
+    const size_t n = (len > 512) ? 512 : len;
+    for (size_t i = 0; i < n; ++i) dst[i] = in_buf[i];
+    for (size_t i = n; i < 512; ++i) dst[i] = 0;
+    return ahci_exec_dma(d, true, sector, d->dma_pa + kBounceOff, 512);
+}
+
+} // namespace
+
+BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (pinfo.mmio_va == 0) return nullptr;
+    AhciDev& d = g_ahci;
+    d = AhciDev{};
+    d.abar = static_cast<uintptr_t>(pinfo.mmio_va);
+
+    // Enable AHCI mode (GHC.AE = bit 31).
+    a_w32(d.abar + 0x04, a_r32(d.abar + 0x04) | (1u << 31));
+
+    // Find first implemented port with an active SATA drive (SSTS.DET=3, SIG=0x00000101).
+    const uint32_t pi = a_r32(d.abar + 0x0C);
+    uintptr_t found_port = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        if ((pi & (1u << i)) == 0) continue;
+        const uintptr_t p = d.abar + 0x100u + static_cast<uintptr_t>(i) * 0x80u;
+        const uint32_t ssts = a_r32(p + 0x28);
+        if ((ssts & 0x0Fu) != 3u) continue;
+        const uint32_t sig = a_r32(p + 0x24);
+        if (sig == 0x00000101u) {
+            found_port = p;
+            break;
+        }
+    }
+    if (found_port == 0) return nullptr;
+    d.port = found_port;
+
+    // Stop command engine before reprogramming CLB/FB.
+    a_w32(d.port + 0x18, a_r32(d.port + 0x18) & ~((1u << 0) | (1u << 4)));
+    for (int t = 0; t < 100000; ++t) {
+        if ((a_r32(d.port + 0x18) & ((1u << 14) | (1u << 15))) == 0) break;
+    }
+
+    d.dma_va = blk_dma_va_base();
+    uint64_t pa = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, d.dma_va, 8192, 0, 101);
+    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return nullptr;
+    d.dma_pa = pa;
+
+    auto* z = reinterpret_cast<volatile uint8_t*>(d.dma_va);
+    for (size_t i = 0; i < 4096; ++i) z[i] = 0;
+
+    a_w32(d.port + 0x00, static_cast<uint32_t>((d.dma_pa + kClbOff) & 0xFFFFFFFFu));
+    a_w32(d.port + 0x04, static_cast<uint32_t>((d.dma_pa + kClbOff) >> 32));
+    a_w32(d.port + 0x08, static_cast<uint32_t>((d.dma_pa + kFbOff) & 0xFFFFFFFFu));
+    a_w32(d.port + 0x0C, static_cast<uint32_t>((d.dma_pa + kFbOff) >> 32));
+    a_w32(d.port + 0x10, 0xFFFFFFFFu); // Clear PxIS
+    a_w32(d.port + 0x30, 0xFFFFFFFFu); // Clear PxSERR
+
+    // Start FIS receive (FRE) and Command List processing (ST).
+    a_w32(d.port + 0x18, a_r32(d.port + 0x18) | (1u << 4));
+    a_w32(d.port + 0x18, a_r32(d.port + 0x18) | (1u << 0));
+
+    d.base.name = "ahci-sata";
+    d.base.read_sector = ahci_read_sector;
+    d.base.write_sector = ahci_write_sector;
+    d.base.io_direct_batch = ahci_io_direct_batch;
+    return &d.base;
+}
+
+} // namespace blk

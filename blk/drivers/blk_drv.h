@@ -37,6 +37,7 @@ inline void blk_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 // Per-driver probe entry points (implemented in blk/drivers/<name>/driver.cc).
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq);
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
 // Bus-agnostic block device discovery (BootInfo MMIO + /dev/pci driver table).
 BlkDev* probe_blk(abi::IoRing& ring);

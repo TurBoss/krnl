@@ -12,6 +12,7 @@ struct PciBlkDriverEntry {
 constexpr PciBlkDriverEntry kPciBlkDrivers[] = {
     {abi::kPciVendVirtio, abi::kPciDevVirtioBlkLegacy, probe_virtio_blk_pci},
     {abi::kPciVendVirtio, abi::kPciDevVirtioBlkModern, probe_virtio_blk_pci},
+    {abi::kPciVendIntel,  abi::kPciDevIntelIch9Ahci,   probe_ahci_pci},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {

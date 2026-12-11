@@ -333,4 +333,25 @@ do
 done
 echo "PASS (bochs-vbe+virtio-input)"
 
+echo "=== Testing Intel ICH9 AHCI SATA + ext2 (x86, zero-BootInfo) ==="
+rm -f build/test-disk.img
+make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+ahci_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device ahci,id=ahci -device ide-hd,drive=hd0,bus=ahci.0 \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
+    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+for pat in \
+    '\[sh\] persistent-disk-ok' \
+    '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${ahci_out}"; then
+        echo "FAIL (ahci): missing expected pattern: ${pat}"
+        echo "${ahci_out}"
+        exit 1
+    fi
+done
+echo "PASS (ahci)"
+
 echo "=== ALL TARGETS PASSED ==="

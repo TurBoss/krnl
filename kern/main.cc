@@ -263,6 +263,7 @@ struct PciDevice {
     uint32_t bar0_size;
     uint32_t bar2_addr;
     uint32_t bar4_addr;
+    uint32_t bar5_addr;
     uint32_t owner_pid;
     abi::VirtioPciCaps virtio;
     char     driver[16];
@@ -338,6 +339,7 @@ void enumerate_pci_bus() {
             d.bar0_size     = bar0_size;
             d.bar2_addr     = (hdr_type == 0) ? (g_hal->pci_read32(0, slot, func, 0x18) & ~0xFu) : 0u;
             d.bar4_addr     = (hdr_type == 0) ? (g_hal->pci_read32(0, slot, func, 0x20) & ~0xFu) : 0u;
+            d.bar5_addr     = (hdr_type == 0) ? (g_hal->pci_read32(0, slot, func, 0x24) & ~0xFu) : 0u;
             d.owner_pid     = 0;
             d.virtio        = abi::VirtioPciCaps{};
             d.driver[0]     = '\0';
@@ -2759,11 +2761,13 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.bar2_addr  = d.bar2_addr;
                 info.owner_pid  = d.owner_pid;
                 info.virtio     = d.virtio;
-                const uint32_t map_bar = (d.virtio.valid && d.virtio.bar_idx == 4 && d.bar4_addr != 0)
-                    ? d.bar4_addr : (!d.bar0_is_io ? d.bar0_addr : 0u);
+                const bool is_ahci = (d.cls == abi::kPciClassStorage && d.sub == 0x06u && d.bar5_addr != 0);
+                const uint32_t map_bar = is_ahci ? d.bar5_addr
+                    : ((d.virtio.valid && d.virtio.bar_idx == 4 && d.bar4_addr != 0)
+                        ? d.bar4_addr : (!d.bar0_is_io ? d.bar0_addr : 0u));
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
-                    const uint32_t need = 0x04u | (d.bar0_is_io ? 0x01u : 0x02u);
+                    const uint32_t need = 0x04u | ((d.bar0_is_io && !is_ahci) ? 0x01u : 0x02u);
                     const uint32_t next_cs = (cs | need) & ~(1u << 10);
                     if (next_cs != cs) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
@@ -2796,7 +2800,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const uint64_t sub_off = static_cast<uint64_t>(map_bar) & 0xFFFULL;
                     const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 32768u;
                     const size_t np = (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000)
-                        ? 8u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u);
+                        ? 8u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u));
                     for (size_t p = 0; p < np; ++p) {
                         if (!g_hal->aspace_map_page(t->aspace, mmio_va + p * 4096u, page_pa + p * 4096u,
                                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
