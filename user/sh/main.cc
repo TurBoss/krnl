@@ -2490,7 +2490,49 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 while (ul == abi::kErrAgain) ul = usr::unlink(ring, kPerm);
                 const bool sync_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/sync",
                                                     "/ext2/bin/sync", nullptr, 0) == 0);
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok);
+                char df_out[128]{};
+                const bool df_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/df",
+                                                  "/ext2/bin/df", df_out, sizeof(df_out)) == 0 &&
+                                    str_contains(df_out, "blocks=") && str_contains(df_out, "inodes="));
+                // Sparse triple-indirect block (i_block[14]) E2E check: lbn = 12 + 256 + 65536 + 1 = 65805.
+                bool tind_ok = false;
+                {
+                    static constexpr char kTindPath[] = "/ext2/tind.bin";
+                    static constexpr char kTMagic[] = "TIND-OK!";
+                    int32_t tfd = abi::kErrAgain;
+                    while (tfd == abi::kErrAgain) {
+                        tfd = usr::open(ring, kTindPath, abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc);
+                    }
+                    if (tfd >= 0) {
+                        const uint64_t toff = 65805ULL * 1024ULL;
+                        abi::Sqe tw = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(tfd),
+                                                    reinterpret_cast<uintptr_t>(kTMagic), sizeof(kTMagic) - 1, 0, 254);
+                        tw.aux[1] = toff;
+                        int32_t wn = abi::kErrAgain;
+                        while (wn == abi::kErrAgain) wn = usr::ring_call(ring, tw);
+                        usr::close(ring, tfd);
+                        int32_t rfd = abi::kErrAgain;
+                        while (rfd == abi::kErrAgain) rfd = usr::open(ring, kTindPath, abi::kOpenRead);
+                        if (rfd >= 0) {
+                            shm_buf[2560] = '\0';
+                            abi::Sqe tr = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0,
+                                                        static_cast<uint32_t>(sizeof(kTMagic) - 1), 0, 255);
+                            tr.flags = abi::kSqeFlagShm;
+                            tr.aux[0] = shm_id;
+                            tr.offset = 2560;
+                            tr.aux[1] = toff;
+                            int32_t rn = abi::kErrAgain;
+                            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, tr);
+                            usr::close(ring, rfd);
+                            tind_ok = (wn == 8 && rn == 8 &&
+                                       shm_buf[2560] == 'T' && shm_buf[2561] == 'I' &&
+                                       shm_buf[2562] == 'N' && shm_buf[2567] == '!');
+                        }
+                        int32_t tul = abi::kErrAgain;
+                        while (tul == abi::kErrAgain) tul = usr::unlink(ring, kTindPath);
+                    }
+                }
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && tind_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);

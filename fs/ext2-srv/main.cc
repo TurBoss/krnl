@@ -357,20 +357,37 @@ struct Ext2Fs {
             if (!read_block(ind, ibuf)) return 0;
             return rd_le32(ibuf + (lbn - 12) * 4);
         }
-        // Double-indirect (i_block[13]): supports files up to > 64 MiB (1 KiB blocks).
-        const uint32_t dind = rd_le32(ino_raw + 40 + 13 * 4);
-        if (dind == 0) return 0;
         const uint32_t rel = lbn - 12 - ppb;
-        const uint32_t l1_idx = rel / ppb;
-        const uint32_t l2_idx = rel % ppb;
-        if (l1_idx >= ppb) return 0;
-        static uint8_t d1buf[4096];
-        if (!read_block(dind, d1buf)) return 0;
-        const uint32_t l2_blk = rd_le32(d1buf + l1_idx * 4);
-        if (l2_blk == 0) return 0;
-        static uint8_t d2buf[4096];
-        if (!read_block(l2_blk, d2buf)) return 0;
-        return rd_le32(d2buf + l2_idx * 4);
+        const uint32_t dind_cap = ppb * ppb;
+        if (rel < dind_cap) {
+            // Double-indirect (i_block[13]): supports files up to > 64 MiB (1 KiB blocks).
+            const uint32_t dind = rd_le32(ino_raw + 40 + 13 * 4);
+            if (dind == 0) return 0;
+            const uint32_t l1_idx = rel / ppb;
+            const uint32_t l2_idx = rel % ppb;
+            static uint8_t d1buf[4096];
+            if (!read_block(dind, d1buf)) return 0;
+            const uint32_t l2_blk = rd_le32(d1buf + l1_idx * 4);
+            if (l2_blk == 0) return 0;
+            static uint8_t d2buf[4096];
+            if (!read_block(l2_blk, d2buf)) return 0;
+            return rd_le32(d2buf + l2_idx * 4);
+        }
+        // Triple-indirect (i_block[14]): supports files up to > 16 GiB (1 KiB blocks).
+        const uint32_t tind = rd_le32(ino_raw + 40 + 14 * 4);
+        if (tind == 0) return 0;
+        const uint32_t rel3 = rel - dind_cap;
+        const uint32_t t1_idx = rel3 / dind_cap;
+        const uint32_t t2_idx = (rel3 / ppb) % ppb;
+        const uint32_t t3_idx = rel3 % ppb;
+        if (t1_idx >= ppb) return 0;
+        static uint8_t t1buf[4096], t2buf[4096], t3buf[4096];
+        if (!read_block(tind, t1buf)) return 0;
+        const uint32_t t2_blk = rd_le32(t1buf + t1_idx * 4);
+        if (t2_blk == 0 || !read_block(t2_blk, t2buf)) return 0;
+        const uint32_t t3_blk = rd_le32(t2buf + t2_idx * 4);
+        if (t3_blk == 0 || !read_block(t3_blk, t3buf)) return 0;
+        return rd_le32(t3buf + t3_idx * 4);
     }
 
     bool set_inode_block(uint8_t ino_raw[128], uint32_t lbn, uint32_t blk) {
@@ -393,30 +410,66 @@ struct Ext2Fs {
             return write_block(ind, ibuf);
         }
         const uint32_t rel = lbn - 12 - ppb;
-        const uint32_t l1_idx = rel / ppb;
-        const uint32_t l2_idx = rel % ppb;
-        if (l1_idx >= ppb) return false;
-        uint32_t dind = rd_le32(ino_raw + 40 + 13 * 4);
-        if (dind == 0) {
-            dind = alloc_block();
-            if (dind == 0) return false;
-            wr_le32(ino_raw + 40 + 13 * 4, dind);
+        const uint32_t dind_cap = ppb * ppb;
+        if (rel < dind_cap) {
+            const uint32_t l1_idx = rel / ppb;
+            const uint32_t l2_idx = rel % ppb;
+            uint32_t dind = rd_le32(ino_raw + 40 + 13 * 4);
+            if (dind == 0) {
+                dind = alloc_block();
+                if (dind == 0) return false;
+                wr_le32(ino_raw + 40 + 13 * 4, dind);
+                wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
+            }
+            static uint8_t d1buf[4096];
+            if (!read_block(dind, d1buf)) return false;
+            uint32_t l2_blk = rd_le32(d1buf + l1_idx * 4);
+            if (l2_blk == 0) {
+                l2_blk = alloc_block();
+                if (l2_blk == 0) return false;
+                wr_le32(d1buf + l1_idx * 4, l2_blk);
+                if (!write_block(dind, d1buf)) return false;
+                wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
+            }
+            static uint8_t d2buf[4096];
+            if (!read_block(l2_blk, d2buf)) return false;
+            wr_le32(d2buf + l2_idx * 4, blk);
+            return write_block(l2_blk, d2buf);
+        }
+        const uint32_t rel3 = rel - dind_cap;
+        const uint32_t t1_idx = rel3 / dind_cap;
+        const uint32_t t2_idx = (rel3 / ppb) % ppb;
+        const uint32_t t3_idx = rel3 % ppb;
+        if (t1_idx >= ppb) return false;
+        uint32_t tind = rd_le32(ino_raw + 40 + 14 * 4);
+        if (tind == 0) {
+            tind = alloc_block();
+            if (tind == 0) return false;
+            wr_le32(ino_raw + 40 + 14 * 4, tind);
             wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
         }
-        static uint8_t d1buf[4096];
-        if (!read_block(dind, d1buf)) return false;
-        uint32_t l2_blk = rd_le32(d1buf + l1_idx * 4);
-        if (l2_blk == 0) {
-            l2_blk = alloc_block();
-            if (l2_blk == 0) return false;
-            wr_le32(d1buf + l1_idx * 4, l2_blk);
-            if (!write_block(dind, d1buf)) return false;
+        static uint8_t t1buf[4096], t2buf[4096], t3buf[4096];
+        if (!read_block(tind, t1buf)) return false;
+        uint32_t t2_blk = rd_le32(t1buf + t1_idx * 4);
+        if (t2_blk == 0) {
+            t2_blk = alloc_block();
+            if (t2_blk == 0) return false;
+            wr_le32(t1buf + t1_idx * 4, t2_blk);
+            if (!write_block(tind, t1buf)) return false;
             wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
         }
-        static uint8_t d2buf[4096];
-        if (!read_block(l2_blk, d2buf)) return false;
-        wr_le32(d2buf + l2_idx * 4, blk);
-        return write_block(l2_blk, d2buf);
+        if (!read_block(t2_blk, t2buf)) return false;
+        uint32_t t3_blk = rd_le32(t2buf + t2_idx * 4);
+        if (t3_blk == 0) {
+            t3_blk = alloc_block();
+            if (t3_blk == 0) return false;
+            wr_le32(t2buf + t2_idx * 4, t3_blk);
+            if (!write_block(t2_blk, t2buf)) return false;
+            wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
+        }
+        if (!read_block(t3_blk, t3buf)) return false;
+        wr_le32(t3buf + t3_idx * 4, blk);
+        return write_block(t3_blk, t3buf);
     }
 
     void free_inode_blocks(uint8_t raw[128]) {
@@ -458,6 +511,34 @@ struct Ext2Fs {
             }
             free_block(dind);
             wr_le32(raw + 40 + 13 * 4, 0);
+        }
+        const uint32_t tind = rd_le32(raw + 40 + 14 * 4);
+        if (tind != 0) {
+            static uint8_t t1buf[4096], t2buf[4096], t3buf[4096];
+            if (read_block(tind, t1buf)) {
+                for (uint32_t k1 = 0; k1 < ppb; ++k1) {
+                    const uint32_t t2 = rd_le32(t1buf + k1 * 4);
+                    if (t2 != 0) {
+                        if (read_block(t2, t2buf)) {
+                            for (uint32_t k2 = 0; k2 < ppb; ++k2) {
+                                const uint32_t t3 = rd_le32(t2buf + k2 * 4);
+                                if (t3 != 0) {
+                                    if (read_block(t3, t3buf)) {
+                                        for (uint32_t k3 = 0; k3 < ppb; ++k3) {
+                                            const uint32_t p = rd_le32(t3buf + k3 * 4);
+                                            if (p != 0) free_block(p);
+                                        }
+                                    }
+                                    free_block(t3);
+                                }
+                            }
+                        }
+                        free_block(t2);
+                    }
+                }
+            }
+            free_block(tind);
+            wr_le32(raw + 40 + 14 * 4, 0);
         }
         wr_le32(raw + 4, 0);
         wr_le32(raw + 28, 0);
@@ -759,6 +840,7 @@ struct OpenFid {
 
 constexpr size_t kMaxFids = 16;
 constexpr uint32_t kCtlFid = kMaxFids + 1;
+constexpr uint32_t kStatFsFid = kMaxFids + 2;
 OpenFid g_fids[kMaxFids];
 char g_ctl_resp[32] = "ok\n";
 
@@ -814,6 +896,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const size_t rlen = msg.len;
             if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
                 reply_status = static_cast<int32_t>(kCtlFid);
+            } else if (rlen == 7 && rel[0] == '.' && rel[1] == 's' && rel[2] == 't' && rel[3] == 'a' &&
+                       rel[4] == 't' && rel[5] == 'f' && rel[6] == 's') {
+                reply_status = static_cast<int32_t>(kStatFsFid);
             } else {
                 uint32_t ino = fs.resolve_path(rel, rlen);
                 bool existed = (ino != 0);
@@ -876,7 +961,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
-            if (fid == kCtlFid) {
+            if (fid == kStatFsFid) {
+                char sbuf[96]{};
+                size_t sp = 0;
+                const uint32_t used_b = (fs.blocks_count >= fs.free_blocks_count) ? (fs.blocks_count - fs.free_blocks_count) : 0u;
+                const uint32_t used_i = (fs.inodes_count >= fs.free_inodes_count) ? (fs.inodes_count - fs.free_inodes_count) : 0u;
+                sp = usr::append_str(sbuf, sp, "blocks=");
+                sp = usr::append_uint(sbuf, sp, used_b);
+                sbuf[sp++] = '/';
+                sp = usr::append_uint(sbuf, sp, fs.blocks_count);
+                sp = usr::append_str(sbuf, sp, " inodes=");
+                sp = usr::append_uint(sbuf, sp, used_i);
+                sbuf[sp++] = '/';
+                sp = usr::append_uint(sbuf, sp, fs.inodes_count);
+                sp = usr::append_str(sbuf, sp, " blksize=");
+                sp = usr::append_uint(sbuf, sp, fs.block_size);
+                sbuf[sp++] = '\n';
+                sbuf[sp] = '\0';
+                const size_t n = (msg.len < sp) ? msg.len : sp;
+                char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id) : nullptr;
+                if (dst) {
+                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = sbuf[i];
+                    if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                }
+                reply_status = static_cast<int32_t>(n);
+            } else if (fid == kCtlFid) {
                 const size_t rlen = usr::cstr_len(g_ctl_resp);
                 const size_t n = (msg.len < rlen) ? msg.len : rlen;
                 char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id) : nullptr;
