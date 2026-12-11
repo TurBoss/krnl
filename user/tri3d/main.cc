@@ -152,7 +152,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t  orb  = static_cast<int32_t>((H < W ? H : W) * 32u / 100u);
 
     // Allocate primary scanout BO + optional hardware double-buffer backbuffer BO in VRAM.
-    uint32_t bo[2] = {abi::kDrmHandleScanout, abi::kDrmHandleScanout};
+    uint32_t bo[2] = {abi::kDrmHandleScanout, abi::kDrmHandleScanout}, tex_bo = 0u;
     bool double_buf = false;
     {
         abi::DrmReq gc{};
@@ -170,6 +170,50 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (drm_call(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, gc, &r1) && r1.handle != 0) {
                 bo[1] = r1.handle;
                 double_buf = true;
+            }
+        }
+        // Allocate 64x64x32 VRAM texture BO and upload procedural crate/checkerboard texture.
+        abi::DrmReq tgc{};
+        tgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+        tgc.flags = abi::kGemFlagVram;
+        tgc.width = 64u;
+        tgc.height = 64u;
+        tgc.bpp = 32u;
+        abi::DrmResp tr{};
+        if (drm_call(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, tgc, &tr) && tr.handle != 0) {
+            tex_bo = tr.handle;
+            for (uint32_t strip_y = 0; strip_y < 64u; strip_y += 4u) {
+                uint8_t tcs[(6u + 64u * 4u) * 4u];
+                abi::wr_le32(tcs + 0u,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUpload, 6u + 64u * 4u));
+                abi::wr_le32(tcs + 4u,  tex_bo);
+                abi::wr_le32(tcs + 8u,  0u);
+                abi::wr_le32(tcs + 12u, strip_y);
+                abi::wr_le32(tcs + 16u, 64u);
+                abi::wr_le32(tcs + 20u, 4u);
+                size_t tp = 24u;
+                for (uint32_t ry = 0; ry < 4u; ++ry) {
+                    const uint32_t ty = strip_y + ry;
+                    for (uint32_t tx = 0; tx < 64u; ++tx) {
+                        uint32_t px = 0x00FFFFFFu;
+                        const bool border = (tx < 4u || tx >= 60u || ty < 4u || ty >= 60u);
+                        const bool inner  = (tx < 7u || tx >= 57u || ty < 7u || ty >= 57u);
+                        const bool diag   = ((tx + ty >= 61u && tx + ty <= 66u) ||
+                                             (tx >= ty && tx - ty <= 2u) || (ty > tx && ty - tx <= 2u));
+                        if (border) {
+                            px = 0x00E8B838u; // gold metallic frame
+                        } else if (inner) {
+                            px = 0x00303848u; // dark bevel
+                        } else if (diag) {
+                            px = 0x0028E0FFu; // bright cyan cross-brace
+                        } else {
+                            const bool chk = (((tx >> 3) ^ (ty >> 3)) & 1u) != 0u;
+                            px = chk ? 0x00D85030u : 0x002858B8u; // warm orange / cobalt checker
+                        }
+                        abi::wr_le32(tcs + tp, px);
+                        tp += 4u;
+                    }
+                }
+                drm_submit_cs(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, tcs, tp);
             }
         }
     }
@@ -200,13 +244,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     for (uint32_t frame = 0; frame < max_frames; ++frame) {
         const uint32_t target = bo[cur_buf];
-        uint8_t cs[256];
+        uint8_t cs[1280];
         size_t pos = 0;
         auto push_u32 = [&](uint32_t v) { abi::wr_le32(cs + pos, v); pos += 4u; };
         auto push_vtx = [&](int32_t x, int32_t y, uint32_t rgb) {
             push_u32(static_cast<uint32_t>(x));
             push_u32(static_cast<uint32_t>(y));
             push_u32(rgb);
+        };
+        auto push_tex_vtx = [&](int32_t x, int32_t y, uint32_t rgb, int32_t u16, int32_t v16, int32_t q16) {
+            push_u32(static_cast<uint32_t>(x));
+            push_u32(static_cast<uint32_t>(y));
+            push_u32(rgb);
+            push_u32(static_cast<uint32_t>(u16));
+            push_u32(static_cast<uint32_t>(v16));
+            push_u32(static_cast<uint32_t>(q16));
         };
 
         // 1. Clear backbuffer to deep space navy.
@@ -254,6 +306,88 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                           vy = static_cast<int32_t>(oy + fr3 * usr::sinf(ang));
             const uint32_t col = (k == 0) ? 0x00FFD020u : (k == 1 ? 0x00A020FFu : 0x0020FFE0u);
             push_vtx(vx, vy, col);
+        }
+
+        // 3. Submit spinning, perspective-projected, directional-lit, textured 3D cube!
+        if (tex_bo != 0u) {
+            static constexpr float kCubeV[8][3] = {
+                {-1.0f, -1.0f, -1.0f}, { 1.0f, -1.0f, -1.0f}, { 1.0f,  1.0f, -1.0f}, {-1.0f,  1.0f, -1.0f},
+                {-1.0f, -1.0f,  1.0f}, { 1.0f, -1.0f,  1.0f}, { 1.0f,  1.0f,  1.0f}, {-1.0f,  1.0f,  1.0f},
+            };
+            static constexpr uint8_t kCubeF[6][4] = {
+                {0, 1, 2, 3}, // -Z front
+                {5, 4, 7, 6}, // +Z back
+                {4, 0, 3, 7}, // -X left
+                {1, 5, 6, 2}, // +X right
+                {4, 5, 1, 0}, // -Y top
+                {3, 2, 6, 7}, // +Y bottom
+            };
+            static constexpr float kCubeN[6][3] = {
+                { 0.0f,  0.0f, -1.0f}, { 0.0f,  0.0f,  1.0f},
+                {-1.0f,  0.0f,  0.0f}, { 1.0f,  0.0f,  0.0f},
+                { 0.0f, -1.0f,  0.0f}, { 0.0f,  1.0f,  0.0f},
+            };
+
+            const float rx = t * 0.031f, ry = t * 0.047f, rz = t * 0.019f;
+            const float sx = usr::sinf(rx), cxr = usr::cosf(rx),
+                        sy = usr::sinf(ry), cyr = usr::cosf(ry),
+                        sz = usr::sinf(rz), czr = usr::cosf(rz);
+            auto rot3 = [&](float x, float y, float z, float& ox3, float& oy3, float& oz3) {
+                const float y1 = y * cxr - z * sx, z1 = y * sx + z * cxr;
+                const float x2 = x * cyr + z1 * sy, z2 = -x * sy + z1 * cyr;
+                ox3 = x2 * czr - y1 * sz;
+                oy3 = x2 * sz + y1 * czr;
+                oz3 = z2;
+            };
+
+            const float focal = static_cast<float>(H < W ? H : W) * 0.68f;
+            int32_t px[8], py[8], pq[8];
+            for (uint32_t i = 0; i < 8u; ++i) {
+                float x3 = 0.0f, y3 = 0.0f, z3 = 0.0f;
+                rot3(kCubeV[i][0], kCubeV[i][1], kCubeV[i][2], x3, y3, z3);
+                const float inv_z = 1.0f / (z3 + 3.8f);
+                px[i] = static_cast<int32_t>(fcx + x3 * focal * inv_z);
+                py[i] = static_cast<int32_t>(fcy + y3 * focal * inv_z);
+                pq[i] = static_cast<int32_t>(inv_z * 65536.0f);
+            }
+
+            const size_t cmd_hdr_pos = pos;
+            push_u32(0u); // patched below with actual visible tri count
+            push_u32(target);
+            push_u32(tex_bo);
+            push_u32(0u);
+            uint32_t vis_tris = 0u;
+
+            for (uint32_t f = 0; f < 6u; ++f) {
+                const uint8_t i0 = kCubeF[f][0], i1 = kCubeF[f][1], i2 = kCubeF[f][2], i3 = kCubeF[f][3];
+                const int32_t cross = (px[i1] - px[i0]) * (py[i2] - py[i0]) -
+                                      (py[i1] - py[i0]) * (px[i2] - px[i0]);
+                if (cross <= 0) continue; // backface cull
+
+                float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+                rot3(kCubeN[f][0], kCubeN[f][1], kCubeN[f][2], nx, ny, nz);
+                float ndl = nx * 0.40f + ny * (-0.45f) + nz * (-0.79f);
+                if (ndl < 0.0f) ndl = 0.0f;
+                const uint32_t lit = static_cast<uint32_t>((0.38f + 0.62f * ndl) * 255.0f);
+                const uint32_t rgb = (lit << 16) | (lit << 8) | lit;
+
+                // Quad -> 2 perspective-correct textured triangles: (0,1,2) and (0,2,3)
+                push_tex_vtx(px[i0], py[i0], rgb,     0,     0, pq[i0]);
+                push_tex_vtx(px[i1], py[i1], rgb, 65536,     0, pq[i1]);
+                push_tex_vtx(px[i2], py[i2], rgb, 65536, 65536, pq[i2]);
+
+                push_tex_vtx(px[i0], py[i0], rgb,     0,     0, pq[i0]);
+                push_tex_vtx(px[i2], py[i2], rgb, 65536, 65536, pq[i2]);
+                push_tex_vtx(px[i3], py[i3], rgb,     0, 65536, pq[i3]);
+                vis_tris += 2u;
+            }
+            if (vis_tris > 0u) {
+                abi::wr_le32(cs + cmd_hdr_pos, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawTexTris,
+                                                                static_cast<uint16_t>(4u + vis_tris * 18u)));
+                abi::wr_le32(cs + cmd_hdr_pos + 12u, vis_tris);
+            } else {
+                pos = cmd_hdr_pos;
+            }
         }
 
         drm_submit_cs(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, cs, pos);
@@ -308,6 +442,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::DrmResp pfr{};
         drm_call(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, pf, &pfr);
 
+        if (tex_bo != 0u) {
+            abi::DrmReq cl{};
+            cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);
+            cl.handle = tex_bo;
+            abi::DrmResp clr{};
+            drm_call(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, cl, &clr);
+        }
         if (double_buf && bo[1] != abi::kDrmHandleScanout) {
             abi::DrmReq cl{};
             cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);

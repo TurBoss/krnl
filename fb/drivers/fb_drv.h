@@ -36,6 +36,12 @@ struct FbDev {
                                 int32_t x0, int32_t y0, uint32_t rgb0,
                                 int32_t x1, int32_t y1, uint32_t rgb1,
                                 int32_t x2, int32_t y2, uint32_t rgb2) = nullptr;
+    // Hardware 3D perspective-correct textured + Gouraud-modulated triangle rasterizer (Matrox G400 TMU).
+    bool (*hw_draw_tex_tri)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                            uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                            int32_t x0, int32_t y0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
+                            int32_t x1, int32_t y1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
+                            int32_t x2, int32_t y2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) = nullptr;
     // Reserved for future full WARP / VirGL 3D command stream submission.
     bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
 };

@@ -350,6 +350,114 @@ void surf_draw_gouraud_tri(fb::FbDev* dev, const SurfaceView& s,
     }
 }
 
+void surf_draw_tex_tri(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView& tex,
+                       int32_t x0, int32_t y0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
+                       int32_t x1, int32_t y1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
+                       int32_t x2, int32_t y2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) {
+    if (!dst.pixels || !tex.pixels || tex.width == 0 || tex.height == 0) return;
+    if (dst.is_vram && tex.is_vram && dev && dev->hw_draw_tex_tri) {
+        if (dev->hw_draw_tex_tri(dev, dst.vram_off, dst.stride, tex.vram_off, tex.width, tex.height,
+                                 x0, y0, rgb0, u0, v0, q0, x1, y1, rgb1, u1, v1, q1, x2, y2, rgb2, u2, v2, q2)) {
+            return;
+        }
+    }
+
+    struct Vtx { int32_t x, y; float r, g, b, s, t, q; };
+    auto make_v = [](int32_t x, int32_t y, uint32_t rgb, int32_t u16, int32_t v16, int32_t q16) -> Vtx {
+        const float q = (q16 > 0) ? (static_cast<float>(q16) / 65536.0f) : 1.0f;
+        return Vtx{
+            x, y,
+            static_cast<float>((rgb >> 16) & 0xFFu),
+            static_cast<float>((rgb >> 8) & 0xFFu),
+            static_cast<float>(rgb & 0xFFu),
+            (static_cast<float>(u16) / 65536.0f) * q,
+            (static_cast<float>(v16) / 65536.0f) * q,
+            q,
+        };
+    };
+    Vtx p0 = make_v(x0, y0, rgb0, u0, v0, q0),
+        p1 = make_v(x1, y1, rgb1, u1, v1, q1),
+        p2 = make_v(x2, y2, rgb2, u2, v2, q2);
+    auto swap_v = [](Vtx& a, Vtx& b) { Vtx tmp = a; a = b; b = tmp; };
+    if (p0.y > p1.y) swap_v(p0, p1);
+    if (p1.y > p2.y) swap_v(p1, p2);
+    if (p0.y > p1.y) swap_v(p0, p1);
+    if (p2.y == p0.y) return;
+
+    const float dy02 = static_cast<float>(p2.y - p0.y), dy01 = static_cast<float>(p1.y - p0.y);
+    const float area = static_cast<float>(p1.x - p0.x) * dy02 - static_cast<float>(p2.x - p0.x) * dy01;
+    if (area > -0.5f && area < 0.5f) return;
+    const float inv_area = 1.0f / area;
+
+    auto grad_x = [&](float a0, float a1, float a2) -> float {
+        return ((a1 - a0) * dy02 - (a2 - a0) * dy01) * inv_area;
+    };
+    const float dr_dx = grad_x(p0.r, p1.r, p2.r), dg_dx = grad_x(p0.g, p1.g, p2.g), db_dx = grad_x(p0.b, p1.b, p2.b);
+    const float ds_dx = grad_x(p0.s, p1.s, p2.s), dt_dx = grad_x(p0.t, p1.t, p2.t), dq_dx = grad_x(p0.q, p1.q, p2.q);
+
+    const int32_t max_w = static_cast<int32_t>(dst.width), max_h = static_cast<int32_t>(dst.height);
+    const int32_t y_start = (p0.y < 0) ? 0 : p0.y, y_end = (p2.y >= max_h) ? (max_h - 1) : p2.y;
+    const float inv_dy02 = 1.0f / dy02;
+    const float inv_dy01 = (p1.y > p0.y) ? (1.0f / dy01) : 0.0f;
+    const float inv_dy12 = (p2.y > p1.y) ? (1.0f / static_cast<float>(p2.y - p1.y)) : 0.0f;
+    const float twf = static_cast<float>(tex.width), thf = static_cast<float>(tex.height);
+    const uint32_t tw_mask = tex.width - 1u, th_mask = tex.height - 1u;
+    const bool pow2 = ((tex.width & tw_mask) == 0u) && ((tex.height & th_mask) == 0u);
+
+    for (int32_t y = y_start; y <= y_end; ++y) {
+        const float fA = static_cast<float>(y - p0.y) * inv_dy02;
+        int32_t xA = p0.x + static_cast<int32_t>(static_cast<float>(p2.x - p0.x) * fA);
+        float rA = p0.r + (p2.r - p0.r) * fA, gA = p0.g + (p2.g - p0.g) * fA, bA = p0.b + (p2.b - p0.b) * fA;
+        float sA = p0.s + (p2.s - p0.s) * fA, tA = p0.t + (p2.t - p0.t) * fA, qA = p0.q + (p2.q - p0.q) * fA;
+
+        int32_t xB = p1.x;
+        float rB = p1.r, gB = p1.g, bB = p1.b, sB = p1.s, tB = p1.t, qB = p1.q;
+        if (y < p1.y && p1.y > p0.y) {
+            const float fB = static_cast<float>(y - p0.y) * inv_dy01;
+            xB = p0.x + static_cast<int32_t>(static_cast<float>(p1.x - p0.x) * fB);
+            rB = p0.r + (p1.r - p0.r) * fB; gB = p0.g + (p1.g - p0.g) * fB; bB = p0.b + (p1.b - p0.b) * fB;
+            sB = p0.s + (p1.s - p0.s) * fB; tB = p0.t + (p1.t - p0.t) * fB; qB = p0.q + (p1.q - p0.q) * fB;
+        } else if (p2.y > p1.y) {
+            const float fB = static_cast<float>(y - p1.y) * inv_dy12;
+            xB = p1.x + static_cast<int32_t>(static_cast<float>(p2.x - p1.x) * fB);
+            rB = p1.r + (p2.r - p1.r) * fB; gB = p1.g + (p2.g - p1.g) * fB; bB = p1.b + (p2.b - p1.b) * fB;
+            sB = p1.s + (p2.s - p1.s) * fB; tB = p1.t + (p2.t - p1.t) * fB; qB = p1.q + (p2.q - p1.q) * fB;
+        }
+
+        int32_t xL = xA, xR = xB;
+        float rL = rA, gL = gA, bL = bA, sL = sA, tL = tA, qL = qA;
+        if (xA > xB) {
+            xL = xB; xR = xA; rL = rB; gL = gB; bL = bB; sL = sB; tL = tB; qL = qB;
+        }
+        if (xL < 0) {
+            const float skip = static_cast<float>(-xL);
+            rL += skip * dr_dx; gL += skip * dg_dx; bL += skip * db_dx;
+            sL += skip * ds_dx; tL += skip * dt_dx; qL += skip * dq_dx;
+            xL = 0;
+        }
+        if (xR > max_w) xR = max_w;
+        volatile uint32_t* line = dst.pixels + static_cast<uint32_t>(y) * dst.stride;
+        for (int32_t x = xL; x < xR; ++x) {
+            const float inv_q = (qL > 1e-6f) ? (1.0f / qL) : 1.0f;
+            int32_t iu = static_cast<int32_t>(sL * inv_q * twf);
+            int32_t iv = static_cast<int32_t>(tL * inv_q * thf);
+            uint32_t tx = pow2 ? (static_cast<uint32_t>(iu) & tw_mask)
+                               : static_cast<uint32_t>(iu < 0 ? 0 : (iu >= static_cast<int32_t>(tex.width) ? static_cast<int32_t>(tex.width - 1u) : iu));
+            uint32_t ty = pow2 ? (static_cast<uint32_t>(iv) & th_mask)
+                               : static_cast<uint32_t>(iv < 0 ? 0 : (iv >= static_cast<int32_t>(tex.height) ? static_cast<int32_t>(tex.height - 1u) : iv));
+            const uint32_t texel = abi::le32_to_cpu(tex.pixels[ty * tex.stride + tx]);
+            const uint32_t tr = (texel >> 16) & 0xFFu, tg = (texel >> 8) & 0xFFu, tb = texel & 0xFFu;
+            const uint32_t dr = (rL <= 0.0f) ? 0u : ((rL >= 255.0f) ? 255u : static_cast<uint32_t>(rL));
+            const uint32_t dg = (gL <= 0.0f) ? 0u : ((gL >= 255.0f) ? 255u : static_cast<uint32_t>(gL));
+            const uint32_t db = (bL <= 0.0f) ? 0u : ((bL >= 255.0f) ? 255u : static_cast<uint32_t>(bL));
+            const uint32_t out_rgb = (((tr * dr) >> 8) << 16) | (((tg * dg) >> 8) << 8) | ((tb * db) >> 8);
+            line[x] = abi::cpu_to_le32(out_rgb);
+            rL += dr_dx; gL += dg_dx; bL += db_dx;
+            sL += ds_dx; tL += dt_dx; qL += dq_dx;
+        }
+    }
+}
+
 int32_t exec_drm_cs(fb::FbDev* dev, const uint8_t* cs, size_t cs_bytes) {
     if (!dev || !cs || cs_bytes < 4u) return abi::kErrInval;
     size_t off = 0;
@@ -410,6 +518,37 @@ int32_t exec_drm_cs(fb::FbDev* dev, const uint8_t* cs, size_t cs_bytes) {
                                           static_cast<int32_t>(arg(b + 0)), static_cast<int32_t>(arg(b + 1)), arg(b + 2),
                                           static_cast<int32_t>(arg(b + 3)), static_cast<int32_t>(arg(b + 4)), arg(b + 5),
                                           static_cast<int32_t>(arg(b + 6)), static_cast<int32_t>(arg(b + 7)), arg(b + 8));
+                }
+            }
+        } else if (op == abi::GpuCmdOp::kTexUpload && words >= 6u) {
+            SurfaceView tex{};
+            const uint32_t x = arg(2), y = arg(3), w = arg(4), h = arg(5);
+            if (w > 0 && h > 0 && static_cast<uint64_t>(w) * h <= words - 6u &&
+                resolve_surface(dev, arg(1), &tex) && tex.pixels &&
+                x + w <= tex.width && y + h <= tex.height) {
+                for (uint32_t row = 0; row < h; ++row) {
+                    volatile uint32_t* dst_row = tex.pixels + (y + row) * tex.stride + x;
+                    for (uint32_t col = 0; col < w; ++col) {
+                        const uint32_t px = arg(static_cast<uint16_t>(6u + row * w + col));
+                        dst_row[col] = abi::cpu_to_le32(px);
+                    }
+                }
+            }
+        } else if (op == abi::GpuCmdOp::k3dDrawTexTris && words >= 4u) {
+            SurfaceView dst{}, tex{};
+            const uint32_t tri_cnt = arg(3);
+            if (4u + tri_cnt * 18u <= words &&
+                resolve_surface(dev, arg(1), &dst) &&
+                resolve_surface(dev, arg(2), &tex)) {
+                for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
+                    const uint16_t b = static_cast<uint16_t>(4u + ti * 18u);
+                    surf_draw_tex_tri(dev, dst, tex,
+                                      static_cast<int32_t>(arg(b + 0)),  static_cast<int32_t>(arg(b + 1)),  arg(b + 2),
+                                      static_cast<int32_t>(arg(b + 3)),  static_cast<int32_t>(arg(b + 4)),  static_cast<int32_t>(arg(b + 5)),
+                                      static_cast<int32_t>(arg(b + 6)),  static_cast<int32_t>(arg(b + 7)),  arg(b + 8),
+                                      static_cast<int32_t>(arg(b + 9)),  static_cast<int32_t>(arg(b + 10)), static_cast<int32_t>(arg(b + 11)),
+                                      static_cast<int32_t>(arg(b + 12)), static_cast<int32_t>(arg(b + 13)), arg(b + 14),
+                                      static_cast<int32_t>(arg(b + 15)), static_cast<int32_t>(arg(b + 16)), static_cast<int32_t>(arg(b + 17)));
                 }
             }
         }
