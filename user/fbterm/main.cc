@@ -355,8 +355,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     }
 
-    const int32_t cfd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
-    const int32_t dfd = usr::p9_open(ring, "/dev/fb0/data", abi::kOpenRead | abi::kOpenWrite);
+    auto open_wait = [&](const char* path, uint32_t flags, int max_tries) -> int32_t {
+        int32_t fd = abi::kErrNoEnt;
+        for (int tries = 0; tries < max_tries && fd < 0; ++tries) {
+            fd = usr::p9_open(ring, path, flags);
+            while (fd == abi::kErrAgain) fd = usr::p9_open(ring, path, flags);
+            if (fd < 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 18));
+            }
+        }
+        return fd;
+    };
+
+    const int32_t cfd = open_wait("/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite, 200);
+    const int32_t dfd = open_wait("/dev/fb0/data", abi::kOpenRead | abi::kOpenWrite, 200);
     if (cfd < 0 || dfd < 0) {
         usr::queue_exit(ring, 2);
         abi::sys_ring_enter(&ring, 0);
@@ -420,11 +432,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                    "KRNL FBTERM\n$ ");
     }
 
-    const int32_t kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
-    const int32_t mfd = usr::p9_open(ring, "/dev/mouse", abi::kOpenRead);
-    const int32_t pty_ctl = usr::p9_open(ring, "/dev/pts/0/ctl", abi::kOpenRead | abi::kOpenWrite);
-    const int32_t pty_m   = usr::p9_open(ring, "/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite);
-    const int32_t pty_s   = once_mode ? usr::p9_open(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite) : -1;
+    const int32_t kfd = open_wait("/dev/kbd", abi::kOpenRead, 200);
+    const int32_t mfd = open_wait("/dev/mouse", abi::kOpenRead, 50);
+    const int32_t pty_ctl = open_wait("/dev/pts/0/ctl", abi::kOpenRead | abi::kOpenWrite, 100);
+    const int32_t pty_m   = open_wait("/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite, 100);
+    const int32_t pty_s   = once_mode ? open_wait("/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite, 100) : -1;
     if (pty_ctl >= 0) {
         static constexpr char kRst[] = "reset";
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_ctl),
@@ -505,6 +517,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto poll_input_once = [&]() -> bool {
         bool pty_handled = false;
         if (kfd >= 0) {
+            for (size_t z = 0; z < 120; ++z) shm_buf[z] = 0;
             abi::Sqe krd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, 120, 0, 20);
             krd.flags = abi::kSqeFlagShm;
             krd.aux[0] = static_cast<uint32_t>(shm_id);
@@ -514,6 +527,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const size_t n = static_cast<size_t>(kn) / sizeof(abi::InputEvent);
                 const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
                 for (size_t i = 0; i < n; ++i) {
+                    if (evs[i].type == 0) break;
                     if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kKey) && evs[i].value == 1) {
                         if (evs[i].ascii != 0) {
                             const char ch = static_cast<char>(evs[i].ascii);
@@ -586,12 +600,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
         if (mfd >= 0) {
+            for (size_t z = 0; z < 120; ++z) shm_buf[z] = 0;
             abi::Sqe mrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(mfd), 0, 120, 0, 21);
             mrd.flags = abi::kSqeFlagShm;
             mrd.aux[0] = static_cast<uint32_t>(shm_id);
             int32_t mn = abi::kErrAgain;
             while (mn == abi::kErrAgain) mn = usr::ring_call(ring, mrd);
-            if (mn > 0) {
+            const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
+            if (mn > 0 && evs[0].type != 0) {
                 if (cursor_drawn) {
                     uint32_t bg4[4] = {kBg, kBg, kBg, kBg};
                     for (uint32_t r = 0; r < 4; ++r) {
@@ -601,8 +617,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
                 const size_t n = static_cast<size_t>(mn) / sizeof(abi::InputEvent);
-                const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
                 for (size_t i = 0; i < n; ++i) {
+                    if (evs[i].type == 0) break;
                     if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kRel)) {
                         if (evs[i].code == 0) mx += evs[i].value;
                         else if (evs[i].code == 1) my += evs[i].value;

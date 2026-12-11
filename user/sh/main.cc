@@ -6198,7 +6198,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
     if (starts_with(argp, "--pty ") && argp[6] != '\0') {
-        const int32_t pfd = usr::p9_open(ring, argp + 6, abi::kOpenRead | abi::kOpenWrite);
+        const int32_t pfd = usr::open(ring, argp + 6, abi::kOpenRead | abi::kOpenWrite);
         if (pfd >= 0) {
             usr::close(ring, cons_fd);
             cons_fd = pfd;
