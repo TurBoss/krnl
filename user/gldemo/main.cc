@@ -170,7 +170,50 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     GLuint tex_id = 0u;
     glGenTextures(1, &tex_id);
     glBindTexture(GL_TEXTURE_2D, tex_id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_BGRA, GL_UNSIGNED_BYTE, g_tex_pixels);
+
+    // Patch a bright 16x16 emblem into the center via glTexSubImage2D
+    uint32_t patch[16u * 16u];
+    for (uint32_t i = 0u; i < 256u; ++i) patch[i] = 0xFFFFE040u;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 24, 24, 16, 16, GL_BGRA, GL_UNSIGNED_BYTE, patch);
+
+    // Compile a GL 1.1 display list (flat-shaded star fan + wireframe line loop)
+    GLuint star_list = glGenLists(1);
+    glNewList(star_list, GL_COMPILE);
+    glShadeModel(GL_FLAT);
+    glBegin(GL_TRIANGLE_FAN);
+    glColor3ub(255, 240, 90); glVertex3f(0.0f, 0.0f, 0.0f);
+    glColor3ub(255, 110, 40); glVertex3f( 0.0f,  0.55f, 0.0f);
+    glColor3ub(255, 190, 40); glVertex3f(-0.18f,  0.18f, 0.0f);
+    glColor3ub(255, 110, 40); glVertex3f(-0.55f,  0.0f, 0.0f);
+    glColor3ub(255, 190, 40); glVertex3f(-0.18f, -0.18f, 0.0f);
+    glColor3ub(255, 110, 40); glVertex3f( 0.0f, -0.55f, 0.0f);
+    glColor3ub(255, 190, 40); glVertex3f( 0.18f, -0.18f, 0.0f);
+    glColor3ub(255, 110, 40); glVertex3f( 0.55f,  0.0f, 0.0f);
+    glColor3ub(255, 190, 40); glVertex3f( 0.18f,  0.18f, 0.0f);
+    glColor3ub(255, 110, 40); glVertex3f( 0.0f,  0.55f, 0.0f);
+    glEnd();
+    glShadeModel(GL_SMOOTH);
+    glBegin(GL_LINE_LOOP);
+    glColor3f(1.0f, 1.0f, 1.0f);
+    glVertex3f(-0.6f, -0.6f, 0.0f); glVertex3f( 0.6f, -0.6f, 0.0f);
+    glVertex3f( 0.6f,  0.6f, 0.0f); glVertex3f(-0.6f,  0.6f, 0.0f);
+    glEnd();
+    glEndList();
+
+    // Configure GL 1.1 lighting, color material, and linear fog
+    glEnable(GL_COLOR_MATERIAL);
+    glFrontFace(GL_CCW);
+    glDepthFunc(GL_LEQUAL);
+    const GLfloat fog_col[4] = {0.06f, 0.08f, 0.14f, 1.0f};
+    glFogi(GL_FOG_MODE, static_cast<GLint>(GL_LINEAR));
+    glFogf(GL_FOG_START, 3.5f);
+    glFogf(GL_FOG_END, 11.0f);
+    glFogfv(GL_FOG_COLOR, fog_col);
 
     // Upload pyramid into VBO + IBO
     GLuint bufs[2] = {0u, 0u};
@@ -201,7 +244,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         glLoadIdentity();
         glTranslatef(0.0f, 0.0f, -5.2f);
 
-        // Textured lit spinning cube using GLSL shader + directional light
+        // Textured lit spinning cube using GLSL shader + directional light + linear fog
         glPushMatrix();
         glTranslatef(-1.1f, 0.0f, 0.0f);
         glRotatef(angle, 0.0f, 1.0f, 0.0f);
@@ -209,11 +252,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         glEnable(GL_TEXTURE_2D);
         glEnable(GL_LIGHTING);
         glEnable(GL_LIGHT0);
+        glEnable(GL_FOG);
         glBindTexture(GL_TEXTURE_2D, tex_id);
         glUseProgram(prog);
         draw_textured_cube();
         glUseProgram(0u);
+        glDisable(GL_FOG);
         glDisable(GL_LIGHTING);
+        glPopMatrix();
+
+        // Display-list spinning flat-shaded star + wireframe border above center
+        glPushMatrix();
+        glTranslatef(0.0f, 1.25f, 0.2f);
+        glRotatef(angle * 1.5f, 0.0f, 0.0f, 1.0f);
+        glDisable(GL_TEXTURE_2D);
+        glDisable(GL_CULL_FACE);
+        glCallList(star_list);
+        glEnable(GL_CULL_FACE);
         glPopMatrix();
 
         // Indexed VBO Gouraud pyramid on the right
@@ -256,16 +311,45 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         glDisable(GL_BLEND);
         glPopMatrix();
 
+        // 2D orthographic HUD bar using glOrtho + glRectf
+        glMatrixMode(GL_PROJECTION);
+        glPushMatrix();
+        glLoadIdentity();
+        glOrtho(0.0, static_cast<GLdouble>(w), static_cast<GLdouble>(h), 0.0, -1.0, 1.0);
+        glMatrixMode(GL_MODELVIEW);
+        glPushMatrix();
+        glLoadIdentity();
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glColor3ub(40, 220, 140);
+        glRectf(24.0f, 20.0f, 224.0f, 36.0f);
+        glEnable(GL_CULL_FACE);
+        glEnable(GL_DEPTH_TEST);
+        glPopMatrix();
+        glMatrixMode(GL_PROJECTION);
+        glPopMatrix();
+        glMatrixMode(GL_MODELVIEW);
+
         glSwapBuffers(false);
         ++rendered;
     }
 
+    glDeleteLists(star_list, 1);
+    glDeleteBuffers(2, bufs);
+    glDeleteTextures(1, &tex_id);
+    const char* gl_ver = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    const GLenum gl_err = glGetError();
+
     glDestroyContext();
 
     {
-        char done[96];
+        char done[128];
         size_t p = usr::append_str(done, 0u, "[gldemo] done rendered=");
         p = usr::append_uint(done, p, rendered);
+        p = usr::append_str(done, p, " ver=");
+        p = usr::append_str(done, p, gl_ver ? gl_ver : "?");
+        p = usr::append_str(done, p, " err=");
+        p = usr::append_uint(done, p, gl_err);
         p = usr::append_str(done, p, "\n");
         done[p] = '\0';
         log_str(ring, cons_fd, done);

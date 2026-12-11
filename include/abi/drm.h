@@ -35,11 +35,13 @@ constexpr uint32_t kGemFlagDepth     = 1u << 3; // 16-bit depth (Z) buffer BO
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
 
 // 3D pipeline state flags (GpuCmdOp::k3dSetState)
-constexpr uint32_t k3dStateDepthTest  = 1u << 0; // Enable Z < Zbuf depth test
+constexpr uint32_t k3dStateDepthTest  = 1u << 0; // Enable Z depth test
 constexpr uint32_t k3dStateDepthWrite = 1u << 1; // Enable Z buffer write on pass
 constexpr uint32_t k3dStateBlend      = 1u << 2; // Enable alpha blending (SRC_ALPHA, 1-SRC_ALPHA)
 constexpr uint32_t k3dStateBlendAdd   = 1u << 3; // Additive blending (ONE, ONE) when k3dStateBlend is set
 constexpr uint32_t k3dStateScissor    = 1u << 4; // Enable scissor clip rectangle
+constexpr uint32_t k3dStateDepthLeq   = 1u << 5; // Use Z <= Zbuf (GL_LEQUAL) instead of Z < Zbuf (GL_LESS)
+constexpr uint32_t k3dStateAlphaTest  = 1u << 6; // Discard fragments with alpha < 0.5 (GL_ALPHA_TEST)
 
 // Special GEM handle 0 always refers to the active CRTC scanout framebuffer.
 constexpr uint32_t kDrmHandleScanout = 0u;

@@ -168,7 +168,8 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
             if (zline) {
                 const int32_t zi = zc >> 16;
                 const uint16_t zu = (zi <= 0) ? 0u : ((zi >= 65535) ? 65535u : static_cast<uint16_t>(zi));
-                if (zu >= abi::le16_to_cpu(zline[x])) {
+                const uint16_t zb = abi::le16_to_cpu(zline[x]);
+                if (rs.depth_leq ? (zu > zb) : (zu >= zb)) {
                     zc += dz; rc += dr; gc += dg; bc += db;
                     continue;
                 }
@@ -313,12 +314,13 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                 // Early depth test BEFORE texel fetch (mesa-remeber swrast 170384d).
                 if (zline) {
                     const uint16_t zu = (zL <= 0.0f) ? 0u : ((zL >= 65535.0f) ? 65535u : static_cast<uint16_t>(zL));
-                    if (zu >= abi::le16_to_cpu(zline[x])) {
+                    const uint16_t zb = abi::le16_to_cpu(zline[x]);
+                    if (rs.depth_leq ? (zu > zb) : (zu >= zb)) {
                         u_cur += du; v_cur += dv;
                         zL += dz_dx; rL += dr_dx; gL += dg_dx; bL += db_dx;
                         continue;
                     }
-                    if (z_write) zline[x] = abi::cpu_to_le16(zu);
+                    if (z_write && !rs.alpha_test) zline[x] = abi::cpu_to_le16(zu);
                 }
                 const int32_t iu = u_cur >> 16, iv = v_cur >> 16;
                 const uint32_t tx = pow2
@@ -328,6 +330,15 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                     ? (static_cast<uint32_t>(iv) & th_mask)
                     : static_cast<uint32_t>(iv < 0 ? 0 : (iv >= static_cast<int32_t>(tex.height) ? static_cast<int32_t>(tex.height - 1u) : iv));
                 const uint32_t texel = abi::le32_to_cpu(tex.pixels[ty * tex.stride + tx]);
+                if (rs.alpha_test && (((texel >> 24) & 0xFFu) < 128u)) {
+                    u_cur += du; v_cur += dv;
+                    zL += dz_dx; rL += dr_dx; gL += dg_dx; bL += db_dx;
+                    continue;
+                }
+                if (zline && z_write && rs.alpha_test) {
+                    const uint16_t zu = (zL <= 0.0f) ? 0u : ((zL >= 65535.0f) ? 65535u : static_cast<uint16_t>(zL));
+                    zline[x] = abi::cpu_to_le16(zu);
+                }
                 uint32_t out_rgb = white_mod
                     ? (texel & 0x00FFFFFFu)
                     : modulate_rb_g(texel, clamp_c255(rL), clamp_c255(gL), clamp_c255(bL));

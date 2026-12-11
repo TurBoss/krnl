@@ -44,6 +44,7 @@ ClipVertex transform_vertex(const Mat4& mvp, float px, float py, float pz,
 // apply backface culling if configured, perspective-divide, and map to screen space.
 // Writes 0, 1, or 2 triangles into out_tris[2]; returns triangle count.
 size_t clip_and_project_tri(const ClipVertex& c0, const ClipVertex& c1, const ClipVertex& c2,
-                            const ViewportState& vp, CullMode cull, ScreenTri out_tris[2]);
+                            const ViewportState& vp, CullMode cull, ScreenTri out_tris[2],
+                            bool front_ccw = true);
 
 } // namespace gpu::core::util
