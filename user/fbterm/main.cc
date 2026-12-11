@@ -1,4 +1,6 @@
+#include "abi/drm.h"
 #include "abi/endian.h"
+#include "abi/font8x8.h"
 #include "abi/input.h"
 #include "common/ring_client.h"
 
@@ -12,146 +14,12 @@ uintptr_t shm_va() {
 #endif
 }
 
-// Full 95-glyph 8x8 monochrome bitmap font for printable ASCII 0x20..0x7E (MSB = leftmost pixel).
-constexpr uint8_t kFont[95][8] = {
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // ' ' 0x20
-    {0x18,0x18,0x18,0x18,0x18,0x00,0x18,0x00}, // '!'
-    {0x6C,0x6C,0x24,0x00,0x00,0x00,0x00,0x00}, // '"'
-    {0x36,0x7F,0x36,0x36,0x7F,0x36,0x00,0x00}, // '#'
-    {0x18,0x3E,0x60,0x3C,0x06,0x7C,0x18,0x00}, // '$'
-    {0x62,0x64,0x08,0x10,0x26,0x46,0x00,0x00}, // '%'
-    {0x38,0x6C,0x38,0x76,0xDC,0xCC,0x76,0x00}, // '&'
-    {0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00}, // '''
-    {0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00}, // '('
-    {0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00}, // ')'
-    {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00}, // '*'
-    {0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00}, // '+'
-    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30}, // ','
-    {0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00}, // '-'
-    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00}, // '.'
-    {0x06,0x0C,0x18,0x30,0x60,0x40,0x00,0x00}, // '/'
-    {0x3C,0x66,0x6E,0x76,0x66,0x66,0x3C,0x00}, // '0'
-    {0x18,0x38,0x18,0x18,0x18,0x18,0x7E,0x00}, // '1'
-    {0x3C,0x66,0x06,0x1C,0x30,0x60,0x7E,0x00}, // '2'
-    {0x3C,0x66,0x06,0x1C,0x06,0x66,0x3C,0x00}, // '3'
-    {0x0C,0x1C,0x3C,0x6C,0x7E,0x0C,0x0C,0x00}, // '4'
-    {0x7E,0x60,0x7C,0x06,0x06,0x66,0x3C,0x00}, // '5'
-    {0x3C,0x60,0x7C,0x66,0x66,0x66,0x3C,0x00}, // '6'
-    {0x7E,0x06,0x0C,0x18,0x30,0x30,0x30,0x00}, // '7'
-    {0x3C,0x66,0x66,0x3C,0x66,0x66,0x3C,0x00}, // '8'
-    {0x3C,0x66,0x66,0x3E,0x06,0x0C,0x38,0x00}, // '9'
-    {0x00,0x18,0x18,0x00,0x18,0x18,0x00,0x00}, // ':'
-    {0x00,0x18,0x18,0x00,0x18,0x18,0x30,0x00}, // ';'
-    {0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00}, // '<'
-    {0x00,0x00,0x7E,0x00,0x7E,0x00,0x00,0x00}, // '='
-    {0x60,0x30,0x18,0x0C,0x18,0x30,0x60,0x00}, // '>'
-    {0x3C,0x66,0x06,0x1C,0x18,0x00,0x18,0x00}, // '?'
-    {0x3C,0x66,0x6E,0x6E,0x60,0x62,0x3C,0x00}, // '@'
-    {0x18,0x3C,0x66,0x66,0x7E,0x66,0x66,0x00}, // 'A'
-    {0x7C,0x66,0x66,0x7C,0x66,0x66,0x7C,0x00}, // 'B'
-    {0x3C,0x66,0x60,0x60,0x60,0x66,0x3C,0x00}, // 'C'
-    {0x78,0x6C,0x66,0x66,0x66,0x6C,0x78,0x00}, // 'D'
-    {0x7E,0x60,0x60,0x78,0x60,0x60,0x7E,0x00}, // 'E'
-    {0x7E,0x60,0x60,0x78,0x60,0x60,0x60,0x00}, // 'F'
-    {0x3C,0x66,0x60,0x6E,0x66,0x66,0x3E,0x00}, // 'G'
-    {0x66,0x66,0x66,0x7E,0x66,0x66,0x66,0x00}, // 'H'
-    {0x3C,0x18,0x18,0x18,0x18,0x18,0x3C,0x00}, // 'I'
-    {0x1E,0x0C,0x0C,0x0C,0x6C,0x6C,0x38,0x00}, // 'J'
-    {0x66,0x6C,0x78,0x70,0x78,0x6C,0x66,0x00}, // 'K'
-    {0x60,0x60,0x60,0x60,0x60,0x60,0x7E,0x00}, // 'L'
-    {0x63,0x77,0x7F,0x6B,0x63,0x63,0x63,0x00}, // 'M'
-    {0x66,0x76,0x7E,0x7E,0x6E,0x66,0x66,0x00}, // 'N'
-    {0x3C,0x66,0x66,0x66,0x66,0x66,0x3C,0x00}, // 'O'
-    {0x7C,0x66,0x66,0x7C,0x60,0x60,0x60,0x00}, // 'P'
-    {0x3C,0x66,0x66,0x66,0x6A,0x6C,0x36,0x00}, // 'Q'
-    {0x7C,0x66,0x66,0x7C,0x6C,0x66,0x66,0x00}, // 'R'
-    {0x3C,0x66,0x60,0x3C,0x06,0x66,0x3C,0x00}, // 'S'
-    {0x7E,0x18,0x18,0x18,0x18,0x18,0x18,0x00}, // 'T'
-    {0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00}, // 'U'
-    {0x66,0x66,0x66,0x66,0x66,0x3C,0x18,0x00}, // 'V'
-    {0x63,0x63,0x63,0x6B,0x7F,0x77,0x63,0x00}, // 'W'
-    {0x66,0x66,0x3C,0x18,0x3C,0x66,0x66,0x00}, // 'X'
-    {0x66,0x66,0x66,0x3C,0x18,0x18,0x18,0x00}, // 'Y'
-    {0x7E,0x06,0x0C,0x18,0x30,0x60,0x7E,0x00}, // 'Z'
-    {0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00}, // '['
-    {0x40,0x60,0x30,0x18,0x0C,0x06,0x00,0x00}, // '\'
-    {0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00}, // ']'
-    {0x18,0x3C,0x66,0x00,0x00,0x00,0x00,0x00}, // '^'
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x7E,0x00}, // '_'
-    {0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00}, // '`'
-    {0x00,0x00,0x3C,0x06,0x3E,0x66,0x3E,0x00}, // 'a'
-    {0x60,0x60,0x7C,0x66,0x66,0x66,0x7C,0x00}, // 'b'
-    {0x00,0x00,0x3C,0x60,0x60,0x60,0x3C,0x00}, // 'c'
-    {0x06,0x06,0x3E,0x66,0x66,0x66,0x3E,0x00}, // 'd'
-    {0x00,0x00,0x3C,0x66,0x7E,0x60,0x3C,0x00}, // 'e'
-    {0x1C,0x30,0x7C,0x30,0x30,0x30,0x30,0x00}, // 'f'
-    {0x00,0x00,0x3E,0x66,0x66,0x3E,0x06,0x3C}, // 'g'
-    {0x60,0x60,0x7C,0x66,0x66,0x66,0x66,0x00}, // 'h'
-    {0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00}, // 'i'
-    {0x0C,0x00,0x1C,0x0C,0x0C,0x0C,0x6C,0x38}, // 'j'
-    {0x60,0x60,0x66,0x6C,0x78,0x6C,0x66,0x00}, // 'k'
-    {0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00}, // 'l'
-    {0x00,0x00,0x66,0x7F,0x6B,0x63,0x63,0x00}, // 'm'
-    {0x00,0x00,0x7C,0x66,0x66,0x66,0x66,0x00}, // 'n'
-    {0x00,0x00,0x3C,0x66,0x66,0x66,0x3C,0x00}, // 'o'
-    {0x00,0x00,0x7C,0x66,0x66,0x7C,0x60,0x60}, // 'p'
-    {0x00,0x00,0x3E,0x66,0x66,0x3E,0x06,0x06}, // 'q'
-    {0x00,0x00,0x7C,0x66,0x60,0x60,0x60,0x00}, // 'r'
-    {0x00,0x00,0x3E,0x60,0x3C,0x06,0x7C,0x00}, // 's'
-    {0x30,0x30,0x7C,0x30,0x30,0x30,0x1C,0x00}, // 't'
-    {0x00,0x00,0x66,0x66,0x66,0x66,0x3E,0x00}, // 'u'
-    {0x00,0x00,0x66,0x66,0x66,0x3C,0x18,0x00}, // 'v'
-    {0x00,0x00,0x63,0x63,0x6B,0x7F,0x36,0x00}, // 'w'
-    {0x00,0x00,0x66,0x3C,0x18,0x3C,0x66,0x00}, // 'x'
-    {0x00,0x00,0x66,0x66,0x66,0x3E,0x06,0x3C}, // 'y'
-    {0x00,0x00,0x7E,0x0C,0x18,0x30,0x7E,0x00}, // 'z'
-    {0x0E,0x18,0x18,0x70,0x18,0x18,0x0E,0x00}, // '{'
-    {0x18,0x18,0x18,0x00,0x18,0x18,0x18,0x00}, // '|'
-    {0x70,0x18,0x18,0x0E,0x18,0x18,0x70,0x00}, // '}'
-    {0x32,0x4C,0x00,0x00,0x00,0x00,0x00,0x00}, // '~' 0x7E
-};
-
-const uint8_t* lookup_glyph(char c) {
-    const uint8_t uc = static_cast<uint8_t>(c);
-    if (uc >= 0x20u && uc <= 0x7Eu) return kFont[uc - 0x20u];
-    return kFont[0];
-}
-
-uint32_t parse_dec(const char* s, size_t* pos) {
-    uint32_t v = 0;
-    while (s[*pos] >= '0' && s[*pos] <= '9') {
-        v = v * 10u + static_cast<uint32_t>(s[*pos] - '0');
-        ++(*pos);
-    }
-    return v;
-}
-
-void fb_write_span(abi::IoRing& ring, int32_t dfd, uint32_t /*shm_id*/, char* /*shm_buf*/,
-                   uint32_t off, const uint32_t* px, uint32_t count) {
-    uint8_t tmp[32];
-    if (count > 8) count = 8;
-    const uint32_t bytes = count * 4u;
-    for (uint32_t i = 0; i < count; ++i) {
-        abi::wr_le32(tmp + i * 4u, px[i]);
-    }
-    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
-                                reinterpret_cast<uintptr_t>(tmp), bytes, 0, 30);
-    wr.aux[1] = off;
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
-}
-
-void draw_char(abi::IoRing& ring, int32_t dfd, uint32_t shm_id, char* shm_buf,
-               uint32_t pitch, uint32_t x, uint32_t y, char c, uint32_t fg, uint32_t bg) {
-    const uint8_t* bits = lookup_glyph(c);
-    uint32_t row_px[8];
-    for (uint32_t r = 0; r < 8; ++r) {
-        const uint8_t m = bits[r];
-        for (uint32_t col = 0; col < 8; ++col) {
-            row_px[col] = (m & (0x80u >> col)) ? fg : bg;
-        }
-        fb_write_span(ring, dfd, shm_id, shm_buf, (y + r) * pitch + x * 4u, row_px, 8);
-    }
+uintptr_t gem_shm_va() {
+#if __SIZEOF_POINTER__ == 8
+    return 0x0000001000124000ULL;
+#else
+    return 0x10124000U;
+#endif
 }
 
 constexpr uint32_t kDefaultFg = 0x00E0F0FFu;
@@ -180,26 +48,221 @@ struct TermState {
     bool has_param = false;
 };
 
-void fb_clear_screen(abi::IoRing& ring, int32_t cfd, uint32_t shm_id, char* shm_buf) {
-    static constexpr char kClr[] = "clear 101820";
-    for (size_t k = 0; k < sizeof(kClr) - 1; ++k) shm_buf[k] = kClr[k];
-    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kClr) - 1, 0, 31);
-    wr.flags = abi::kSqeFlagShm;
-    wr.aux[0] = shm_id;
-    usr::ring_call(ring, wr);
+// DRM/GEM/KMS state + RAM character-cell grid (eliminates per-char IPCs & VRAM scroll reads).
+int32_t  g_drm_fd = -1;
+uint32_t g_scanout_handle = abi::kDrmHandleScanout;
+uint32_t g_grid_cols = 40;
+uint32_t g_grid_rows = 25;
+
+constexpr uint32_t kMaxGridCols = 160;
+constexpr uint32_t kMaxGridRows = 100;
+
+struct TermCell {
+    char     ch;
+    uint8_t  fg_idx; // 0..7 = kAnsiColors, 8 = kDefaultFg
+    uint8_t  bg_idx; // 0..7 = kAnsiColors, 8 = kDefaultBg
+};
+
+TermCell g_cells[kMaxGridRows][kMaxGridCols];
+uint16_t g_row_drawn[kMaxGridRows];
+uint8_t  g_row_dirty[kMaxGridRows];
+
+uint8_t rgb_to_idx(uint32_t rgb, bool is_fg) {
+    if (is_fg && rgb == kDefaultFg) return 8u;
+    if (!is_fg && rgb == kDefaultBg) return 8u;
+    for (uint8_t i = 0; i < 8u; ++i) {
+        if (kAnsiColors[i] == rgb) return i;
+    }
+    return 8u;
 }
 
-void fb_scroll_line(abi::IoRing& ring, int32_t cfd, uint32_t shm_id, char* shm_buf) {
-    static constexpr char kScr[] = "scroll 8 101820";
-    for (size_t k = 0; k < sizeof(kScr) - 1; ++k) shm_buf[k] = kScr[k];
-    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kScr) - 1, 0, 31);
-    wr.flags = abi::kSqeFlagShm;
-    wr.aux[0] = shm_id;
-    usr::ring_call(ring, wr);
+uint32_t idx_to_rgb(uint8_t idx, bool is_fg) {
+    if (idx < 8u) return kAnsiColors[idx];
+    return is_fg ? kDefaultFg : kDefaultBg;
 }
 
-void term_write(abi::IoRing& ring, int32_t cfd, int32_t dfd, uint32_t shm_id, char* shm_buf,
-                uint32_t width, uint32_t height, uint32_t pitch, TermState& ts, const char* s) {
+void grid_clear_all() {
+    for (uint32_t r = 0; r < kMaxGridRows; ++r) {
+        for (uint32_t c = 0; c < kMaxGridCols; ++c) {
+            g_cells[r][c] = TermCell{' ', 8u, 8u};
+        }
+        g_row_drawn[r] = 0;
+        g_row_dirty[r] = 0;
+    }
+}
+
+bool drm_call(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
+              const abi::DrmReq& req, abi::DrmResp* resp_out) {
+    if (g_drm_fd < 0) return false;
+    const auto* rb = reinterpret_cast<const uint8_t*>(&req);
+    for (size_t i = 0; i < sizeof(req); ++i) shm_buf[i] = static_cast<char>(rb[i]);
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_drm_fd),
+                                0, sizeof(req), 0, 32);
+    wr.flags = abi::kSqeFlagShm;
+    wr.aux[0] = shm_id;
+    int32_t wres = abi::kErrAgain;
+    while (wres == abi::kErrAgain) wres = usr::ring_call(ring, wr);
+    if (wres < 0) return false;
+    if (!resp_out) return true;
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g_drm_fd),
+                                0, sizeof(abi::DrmResp), 0, 33);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = shm_id;
+    int32_t rres = abi::kErrAgain;
+    while (rres == abi::kErrAgain) rres = usr::ring_call(ring, rd);
+    if (rres < static_cast<int32_t>(sizeof(abi::DrmResp))) return false;
+    auto* db = reinterpret_cast<uint8_t*>(resp_out);
+    for (size_t i = 0; i < sizeof(abi::DrmResp); ++i) db[i] = static_cast<uint8_t>(shm_buf[i]);
+    return resp_out->status == 0;
+}
+
+void drm_submit_cs(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
+                   const uint8_t* cs, size_t cs_bytes) {
+    if (g_drm_fd < 0 || cs_bytes == 0 || sizeof(abi::DrmReq) + cs_bytes > 4096u) return;
+    abi::DrmReq req{};
+    req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
+    req.cs_bytes = static_cast<uint32_t>(cs_bytes);
+    const auto* rb = reinterpret_cast<const uint8_t*>(&req);
+    for (size_t i = 0; i < sizeof(req); ++i) shm_buf[i] = static_cast<char>(rb[i]);
+    for (size_t i = 0; i < cs_bytes; ++i) shm_buf[sizeof(req) + i] = static_cast<char>(cs[i]);
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_drm_fd),
+                                0, static_cast<uint32_t>(sizeof(req) + cs_bytes), 0, 34);
+    wr.flags = abi::kSqeFlagShm;
+    wr.aux[0] = shm_id;
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
+    if (r < 0) return;
+    // Synchronize on GPU fence by reading the DrmResp completion packet.
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g_drm_fd),
+                                0, sizeof(abi::DrmResp), 0, 35);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = shm_id;
+    int32_t rr = abi::kErrAgain;
+    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+}
+
+// Flush all dirty rows from the RAM cell grid to fb-srv using batched 2D CS commands.
+void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
+    if (g_drm_fd < 0) return;
+    static uint8_t cs[3840];
+    size_t pos = 0;
+
+    auto flush_batch = [&]() {
+        if (pos > 0) {
+            drm_submit_cs(ring, shm_id, shm_buf, cs, pos);
+            pos = 0;
+        }
+    };
+    auto push_u32 = [&](uint32_t v) {
+        abi::wr_le32(cs + pos, v);
+        pos += 4u;
+    };
+
+    for (uint32_t r = 0; r < g_grid_rows; ++r) {
+        if (!g_row_dirty[r]) continue;
+        g_row_dirty[r] = 0;
+
+        // Find last non-default cell on this row.
+        uint32_t last = 0;
+        for (uint32_t c = 0; c < g_grid_cols; ++c) {
+            if (g_cells[r][c].ch != ' ' || g_cells[r][c].bg_idx != 8u) {
+                last = c + 1u;
+            }
+        }
+
+        // Emit kDrawText8x8 runs for consecutive cells sharing (fg_idx, bg_idx).
+        uint32_t c = 0;
+        while (c < last) {
+            const uint8_t fgi = g_cells[r][c].fg_idx;
+            const uint8_t bgi = g_cells[r][c].bg_idx;
+            uint32_t run_end = c + 1u;
+            while (run_end < last &&
+                   g_cells[r][run_end].fg_idx == fgi &&
+                   g_cells[r][run_end].bg_idx == bgi &&
+                   (run_end - c) < 160u) {
+                ++run_end;
+            }
+            const uint32_t tlen = run_end - c;
+            const uint32_t text_words = (tlen + 3u) / 4u;
+            const uint16_t words = static_cast<uint16_t>(7u + text_words);
+            if (pos + static_cast<size_t>(words) * 4u > sizeof(cs)) flush_batch();
+            push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::kDrawText8x8, words));
+            push_u32(g_scanout_handle);
+            push_u32(c * 8u);
+            push_u32(r * 8u);
+            push_u32(idx_to_rgb(fgi, true));
+            push_u32(idx_to_rgb(bgi, false));
+            push_u32(tlen);
+            for (uint32_t k = 0; k < tlen; ++k) cs[pos + k] = static_cast<uint8_t>(g_cells[r][c + k].ch);
+            for (uint32_t k = tlen; k < text_words * 4u; ++k) cs[pos + k] = 0;
+            pos += text_words * 4u;
+            c = run_end;
+        }
+
+        // Clear any trailing cells left over from a previously longer line (zero VRAM reads).
+        if (last < g_row_drawn[r]) {
+            if (pos + 7u * 4u > sizeof(cs)) flush_batch();
+            push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::kFillRect, 7u));
+            push_u32(g_scanout_handle);
+            push_u32(last * 8u);
+            push_u32(r * 8u);
+            push_u32((g_row_drawn[r] - last) * 8u);
+            push_u32(8u);
+            push_u32(kDefaultBg);
+        }
+        g_row_drawn[r] = static_cast<uint16_t>(last);
+    }
+    flush_batch();
+}
+
+void draw_char(abi::IoRing& ring, int32_t /*dfd*/, uint32_t shm_id, char* shm_buf,
+               uint32_t /*pitch*/, uint32_t x, uint32_t y, char c, uint32_t fg, uint32_t bg) {
+    const uint32_t col = x / 8u;
+    const uint32_t row = y / 8u;
+    if (row < g_grid_rows && col < g_grid_cols) {
+        g_cells[row][col] = TermCell{c, rgb_to_idx(fg, true), rgb_to_idx(bg, false)};
+        g_row_dirty[row] = 1;
+        term_flush(ring, shm_id, shm_buf);
+    }
+}
+
+void fb_clear_screen(abi::IoRing& ring, int32_t /*cfd*/, uint32_t shm_id, char* shm_buf) {
+    grid_clear_all();
+    uint8_t cs[7u * 4u];
+    abi::wr_le32(cs + 0,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kFillRect, 7u));
+    abi::wr_le32(cs + 4,  g_scanout_handle);
+    abi::wr_le32(cs + 8,  0u);
+    abi::wr_le32(cs + 12, 0u);
+    abi::wr_le32(cs + 16, g_grid_cols * 8u);
+    abi::wr_le32(cs + 20, g_grid_rows * 8u);
+    abi::wr_le32(cs + 24, kDefaultBg);
+    drm_submit_cs(ring, shm_id, shm_buf, cs, sizeof(cs));
+}
+
+void fb_scroll_line(abi::IoRing& ring, int32_t /*cfd*/, uint32_t shm_id, char* shm_buf) {
+    if (g_grid_rows < 2u) return;
+    for (uint32_t r = 0; r + 1u < g_grid_rows; ++r) {
+        bool changed = (g_row_drawn[r] != g_row_drawn[r + 1u]);
+        for (uint32_t c = 0; c < g_grid_cols; ++c) {
+            const TermCell& nc = g_cells[r + 1u][c];
+            if (g_cells[r][c].ch != nc.ch || g_cells[r][c].fg_idx != nc.fg_idx ||
+                g_cells[r][c].bg_idx != nc.bg_idx) {
+                g_cells[r][c] = nc;
+                changed = true;
+            }
+        }
+        if (changed) g_row_dirty[r] = 1;
+    }
+    const uint32_t bot = g_grid_rows - 1u;
+    for (uint32_t c = 0; c < g_grid_cols; ++c) {
+        g_cells[bot][c] = TermCell{' ', 8u, 8u};
+    }
+    if (g_row_drawn[bot] > 0) g_row_dirty[bot] = 1;
+    term_flush(ring, shm_id, shm_buf);
+}
+
+void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id, char* shm_buf,
+                uint32_t width, uint32_t height, uint32_t /*pitch*/, TermState& ts, const char* s) {
     auto wrap_if_bottom = [&]() {
         if (ts.cy + 8 > height) {
             fb_scroll_line(ring, cfd, shm_id, shm_buf);
@@ -278,8 +341,12 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t dfd, uint32_t shm_id, ch
                     ts.cy = 0;
                 }
             } else if (ch == 'K') {
-                for (uint32_t x = ts.cx; x + 8u <= width; x += 8u) {
-                    draw_char(ring, dfd, shm_id, shm_buf, pitch, x, ts.cy, ' ', ts.fg, ts.bg);
+                const uint32_t row = ts.cy / 8u;
+                if (row < g_grid_rows) {
+                    for (uint32_t col = ts.cx / 8u; col < g_grid_cols; ++col) {
+                        g_cells[row][col] = TermCell{' ', 8u, 8u};
+                    }
+                    g_row_dirty[row] = 1;
                 }
             }
             continue;
@@ -307,9 +374,17 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t dfd, uint32_t shm_id, ch
             ts.cy += 8;
             wrap_if_bottom();
         }
-        draw_char(ring, dfd, shm_id, shm_buf, pitch, ts.cx, ts.cy, ch, ts.fg, ts.bg);
+        {
+            const uint32_t col = ts.cx / 8u;
+            const uint32_t row = ts.cy / 8u;
+            if (row < g_grid_rows && col < g_grid_cols) {
+                g_cells[row][col] = TermCell{ch, rgb_to_idx(ts.fg, true), rgb_to_idx(ts.bg, false)};
+                g_row_dirty[row] = 1;
+            }
+        }
         ts.cx += 8;
     }
+    term_flush(ring, shm_id, shm_buf);
 }
 
 inline void close_fd(abi::IoRing& ring, int32_t fd) {
@@ -369,51 +444,51 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t cfd = open_wait("/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite, 200);
     const int32_t dfd = open_wait("/dev/fb0/data", abi::kOpenRead | abi::kOpenWrite, 200);
-    if (cfd < 0 || dfd < 0) {
+    g_drm_fd = open_wait("/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite, 200);
+    if (cfd < 0 || dfd < 0 || g_drm_fd < 0) {
         usr::queue_exit(ring, 2);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
 
-    // Parse WxHxBPP pitch=P from /dev/fb0/ctl.
+    // Query display resources & bind primary scanout GEM BO via /dev/dri/card0.
     uint32_t width = 320, height = 200, pitch = 1280;
+    bool drm_ok = false;
     {
-        abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, 128, 0, 10);
-        crd.flags = abi::kSqeFlagShm;
-        crd.aux[0] = static_cast<uint32_t>(shm_id);
-        int32_t cn = abi::kErrAgain;
-        while (cn == abi::kErrAgain) cn = usr::ring_call(ring, crd);
-        if (cn > 0) {
-            shm_buf[cn < 128 ? cn : 127] = '\0';
-            size_t p = 0;
-            const uint32_t w = parse_dec(shm_buf, &p);
-            if (shm_buf[p] == 'x') {
-                ++p;
-                const uint32_t h = parse_dec(shm_buf, &p);
-                if (w > 0 && h > 0) { width = w; height = h; pitch = w * 4u; }
-            }
-            for (size_t i = 0; shm_buf[i] != '\0'; ++i) {
-                if (shm_buf[i] == 'p' && shm_buf[i + 1] == 'i' && shm_buf[i + 2] == 't' &&
-                    shm_buf[i + 3] == 'c' && shm_buf[i + 4] == 'h' && shm_buf[i + 5] == '=') {
-                    size_t pp = i + 6;
-                    const uint32_t pt = parse_dec(shm_buf, &pp);
-                    if (pt >= width * 4u) pitch = pt;
-                    break;
-                }
+        abi::DrmReq q{};
+        q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
+        abi::DrmResp r{};
+        if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, q, &r) &&
+            r.width > 0 && r.height > 0 && (r.caps & abi::kDrmCap2dAccel) != 0u) {
+            width = r.width;
+            height = r.height;
+            pitch = (r.pitch >= width * 4u) ? r.pitch : (width * 4u);
+            abi::DrmReq gc{};
+            gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+            gc.flags = abi::kGemFlagScanout | abi::kGemFlagVram;
+            gc.width = width;
+            gc.height = height;
+            gc.bpp = 32;
+            abi::DrmResp gr{};
+            if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, gc, &gr) && gr.handle != 0) {
+                g_scanout_handle = gr.handle;
+                abi::DrmReq ms{};
+                ms.op = static_cast<uint32_t>(abi::DrmOp::kModeSetCrtc);
+                ms.handle = g_scanout_handle;
+                ms.width = width;
+                ms.height = height;
+                abi::DrmResp mr{};
+                drm_ok = drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, ms, &mr);
             }
         }
     }
+    g_grid_cols = width / 8u;
+    g_grid_rows = height / 8u;
+    if (g_grid_cols > kMaxGridCols) g_grid_cols = kMaxGridCols;
+    if (g_grid_rows > kMaxGridRows) g_grid_rows = kMaxGridRows;
 
-    // Clear framebuffer to dark slate (0x101820) via /dev/fb0/ctl.
-    {
-        static constexpr char kClr[] = "clear 101820";
-        for (size_t i = 0; i < sizeof(kClr) - 1; ++i) shm_buf[i] = kClr[i];
-        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kClr) - 1, 0, 11);
-        wr.flags = abi::kSqeFlagShm;
-        wr.aux[0] = static_cast<uint32_t>(shm_id);
-        usr::ring_call(ring, wr);
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 12));
-    }
+    // Clear framebuffer via DRM 2D FillRect command stream.
+    fb_clear_screen(ring, cfd, static_cast<uint32_t>(shm_id), shm_buf);
 
     constexpr uint32_t kFg = kDefaultFg;
     constexpr uint32_t kBg = kDefaultBg;
@@ -608,13 +683,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             while (mn == abi::kErrAgain) mn = usr::ring_call(ring, mrd);
             const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
             if (mn > 0 && evs[0].type != 0) {
+                auto drm_rect = [&](uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh, uint32_t rgb) {
+                    uint8_t rcs[7u * 4u];
+                    abi::wr_le32(rcs + 0,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kFillRect, 7u));
+                    abi::wr_le32(rcs + 4,  g_scanout_handle);
+                    abi::wr_le32(rcs + 8,  rx);
+                    abi::wr_le32(rcs + 12, ry);
+                    abi::wr_le32(rcs + 16, rw);
+                    abi::wr_le32(rcs + 20, rh);
+                    abi::wr_le32(rcs + 24, rgb);
+                    drm_submit_cs(ring, static_cast<uint32_t>(shm_id), shm_buf, rcs, sizeof(rcs));
+                };
                 if (cursor_drawn) {
-                    uint32_t bg4[4] = {kBg, kBg, kBg, kBg};
-                    for (uint32_t r = 0; r < 4; ++r) {
-                        fb_write_span(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf,
-                                      (static_cast<uint32_t>(my) + r) * pitch + static_cast<uint32_t>(mx) * 4u,
-                                      bg4, 4);
-                    }
+                    drm_rect(static_cast<uint32_t>(mx), static_cast<uint32_t>(my), 4u, 4u, kBg);
                 }
                 const size_t n = static_cast<size_t>(mn) / sizeof(abi::InputEvent);
                 for (size_t i = 0; i < n; ++i) {
@@ -628,12 +709,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (my < 0) my = 0;
                 if (mx + 4 >= static_cast<int32_t>(width)) mx = static_cast<int32_t>(width) - 5;
                 if (my + 4 >= static_cast<int32_t>(height)) my = static_cast<int32_t>(height) - 5;
-                uint32_t cur[4] = {0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu};
-                for (uint32_t r = 0; r < 4; ++r) {
-                    fb_write_span(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf,
-                                  (static_cast<uint32_t>(my) + r) * pitch + static_cast<uint32_t>(mx) * 4u,
-                                  cur, 4);
-                }
+                drm_rect(static_cast<uint32_t>(mx), static_cast<uint32_t>(my), 4u, 4u, 0x00FFFFFFu);
                 cursor_drawn = true;
             }
         }
@@ -701,14 +777,67 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         }
+        // Verify GEM SHM BO allocation + CPU zero-copy write + 2D Blit2d + PageFlip + GemClose.
+        bool gem_blit_ok = false;
+        if (drm_ok) {
+            abi::DrmReq gc{};
+            gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+            gc.flags = abi::kGemFlagShm;
+            gc.width = 4;
+            gc.height = 4;
+            gc.bpp = 32;
+            abi::DrmResp gr{};
+            if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, gc, &gr) &&
+                gr.handle != 0 && gr.shm_id != 0) {
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, gr.shm_id,
+                                                       gem_shm_va(), 4096, 0, 35)) == 0) {
+                    auto* gp = reinterpret_cast<volatile uint32_t*>(gem_shm_va());
+                    for (uint32_t i = 0; i < 16u; ++i) gp[i] = abi::cpu_to_le32(0x00AABBCCu);
+                    uint8_t bcs[9u * 4u];
+                    abi::wr_le32(bcs + 0,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kBlit2d, 9u));
+                    abi::wr_le32(bcs + 4,  g_scanout_handle);
+                    abi::wr_le32(bcs + 8,  gr.handle);
+                    abi::wr_le32(bcs + 12, 16u);
+                    abi::wr_le32(bcs + 16, 0u);
+                    abi::wr_le32(bcs + 20, 0u);
+                    abi::wr_le32(bcs + 24, 0u);
+                    abi::wr_le32(bcs + 28, 4u);
+                    abi::wr_le32(bcs + 32, 4u);
+                    drm_submit_cs(ring, static_cast<uint32_t>(shm_id), shm_buf, bcs, sizeof(bcs));
+
+                    abi::DrmReq pf{};
+                    pf.op = static_cast<uint32_t>(abi::DrmOp::kPageFlip);
+                    pf.handle = g_scanout_handle;
+                    abi::DrmResp pfr{};
+                    const bool flip_ok = drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, pf, &pfr);
+
+                    abi::Sqe brd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 16, 0, 36);
+                    brd.flags = abi::kSqeFlagShm;
+                    brd.aux[0] = static_cast<uint32_t>(shm_id);
+                    brd.aux[1] = 16u * 4u;
+                    int32_t bn = abi::kErrAgain;
+                    while (bn == abi::kErrAgain) bn = usr::ring_call(ring, brd);
+                    if (flip_ok && bn >= 4 &&
+                        abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf)) == 0x00AABBCCu) {
+                        gem_blit_ok = true;
+                    }
+                }
+                abi::DrmReq cl{};
+                cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);
+                cl.handle = gr.handle;
+                abi::DrmResp clr{};
+                drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, cl, &clr);
+            }
+        }
         close_fd(ring, pty_s);
         close_fd(ring, pty_m);
         close_fd(ring, pty_ctl);
         close_fd(ring, kfd);
         close_fd(ring, mfd);
+        close_fd(ring, g_drm_fd);
         close_fd(ring, dfd);
         close_fd(ring, cfd);
-        usr::queue_exit(ring, (fg_found && pty_ok && ansi_ok && scroll_ok) ? 0 : 3);
+        usr::queue_exit(ring, (fg_found && pty_ok && ansi_ok && scroll_ok && drm_ok && gem_blit_ok) ? 0 : 3);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
@@ -725,6 +854,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     close_fd(ring, pty_ctl);
     close_fd(ring, kfd);
     close_fd(ring, mfd);
+    close_fd(ring, g_drm_fd);
     close_fd(ring, dfd);
     close_fd(ring, cfd);
     usr::queue_exit(ring, 0);

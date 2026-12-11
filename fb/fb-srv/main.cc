@@ -1,3 +1,5 @@
+#include "abi/drm.h"
+#include "abi/font8x8.h"
 #include "common/ring_client.h"
 #include "drivers/fb_drv.h"
 
@@ -94,6 +96,316 @@ void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb) {
     fb_fill_rect(dev, 0, dev->height - dy, dev->width, dy, rgb);
 }
 
+// --- DRM / GEM / KMS / 2D-3D Command Stream Engine ---
+
+struct GemBo {
+    bool      used     = false;
+    uint32_t  handle   = 0;
+    uint32_t  flags    = 0;
+    uint32_t  width    = 0;
+    uint32_t  height   = 0;
+    uint32_t  pitch    = 0;
+    uint32_t  bpp      = 32;
+    uint32_t  size     = 0;
+    uint32_t  shm_id   = 0;
+    uint32_t  vram_off = 0;
+    volatile uint32_t* pixels = nullptr;
+};
+
+constexpr size_t kMaxGemBos = 16;
+GemBo    g_gem_bos[kMaxGemBos];
+uint32_t g_next_gem_handle = 1;
+uint32_t g_active_crtc_handle = abi::kDrmHandleScanout;
+uint32_t g_drm_fence_seq = 0;
+abi::DrmResp g_last_drm_resp{};
+
+struct SurfaceView {
+    volatile uint32_t* pixels = nullptr;
+    uint32_t width  = 0;
+    uint32_t height = 0;
+    uint32_t stride = 0; // pixels per row
+};
+
+bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out) {
+    if (!dev || !dev->pixels) return false;
+    if (handle == abi::kDrmHandleScanout) {
+        out->pixels = dev->pixels;
+        out->width  = dev->width;
+        out->height = dev->height;
+        out->stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
+        return true;
+    }
+    for (size_t i = 0; i < kMaxGemBos; ++i) {
+        if (g_gem_bos[i].used && g_gem_bos[i].handle == handle && g_gem_bos[i].pixels) {
+            out->pixels = g_gem_bos[i].pixels;
+            out->width  = g_gem_bos[i].width;
+            out->height = g_gem_bos[i].height;
+            out->stride = (g_gem_bos[i].pitch >= g_gem_bos[i].width * 4u)
+                              ? (g_gem_bos[i].pitch / 4u) : g_gem_bos[i].width;
+            return true;
+        }
+    }
+    return false;
+}
+
+void surf_fill_rect(const SurfaceView& s, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    if (!s.pixels || x >= s.width || y >= s.height) return;
+    if (x + w > s.width) w = s.width - x;
+    if (y + h > s.height) h = s.height - y;
+    const uint32_t px = abi::cpu_to_le32(rgb & 0x00FFFFFFu);
+    for (uint32_t row = y; row < y + h; ++row) {
+        volatile uint32_t* line = s.pixels + row * s.stride;
+        for (uint32_t col = x; col < x + w; ++col) {
+            line[col] = px;
+        }
+    }
+}
+
+void surf_blit_2d(const SurfaceView& dst, const SurfaceView& src,
+                  uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    if (!dst.pixels || !src.pixels) return;
+    if (dx >= dst.width || dy >= dst.height || sx >= src.width || sy >= src.height) return;
+    if (dx + w > dst.width)  w = dst.width - dx;
+    if (sx + w > src.width)  w = src.width - sx;
+    if (dy + h > dst.height) h = dst.height - dy;
+    if (sy + h > src.height) h = src.height - sy;
+    for (uint32_t row = 0; row < h; ++row) {
+        volatile uint32_t* dline = dst.pixels + (dy + row) * dst.stride + dx;
+        const volatile uint32_t* sline = src.pixels + (sy + row) * src.stride + sx;
+        for (uint32_t col = 0; col < w; ++col) {
+            dline[col] = sline[col];
+        }
+    }
+}
+
+void surf_draw_text8x8(const SurfaceView& s, uint32_t x, uint32_t y,
+                       uint32_t fg_rgb, uint32_t bg_rgb, const char* text, uint32_t len) {
+    if (!s.pixels || y + 8u > s.height) return;
+    const uint32_t fg = abi::cpu_to_le32(fg_rgb & 0x00FFFFFFu);
+    const uint32_t bg = abi::cpu_to_le32(bg_rgb & 0x00FFFFFFu);
+    for (uint32_t i = 0; i < len; ++i) {
+        const uint32_t gx = x + i * 8u;
+        if (gx + 8u > s.width) break;
+        const uint8_t* bits = abi::lookup_glyph8x8(text[i]);
+        for (uint32_t r = 0; r < 8u; ++r) {
+            volatile uint32_t* dst = s.pixels + (y + r) * s.stride + gx;
+            const uint8_t m = bits[r];
+            dst[0] = (m & 0x80u) ? fg : bg;
+            dst[1] = (m & 0x40u) ? fg : bg;
+            dst[2] = (m & 0x20u) ? fg : bg;
+            dst[3] = (m & 0x10u) ? fg : bg;
+            dst[4] = (m & 0x08u) ? fg : bg;
+            dst[5] = (m & 0x04u) ? fg : bg;
+            dst[6] = (m & 0x02u) ? fg : bg;
+            dst[7] = (m & 0x01u) ? fg : bg;
+        }
+    }
+}
+
+int32_t exec_drm_cs(fb::FbDev* dev, const uint8_t* cs, size_t cs_bytes) {
+    if (!dev || !cs || cs_bytes < 4u) return abi::kErrInval;
+    size_t off = 0;
+    while (off + 4u <= cs_bytes) {
+        const uint32_t hdr = abi::rd_le32(cs + off);
+        const abi::GpuCmdOp op = abi::gpu_cmd_op(hdr);
+        const uint16_t words = abi::gpu_cmd_words(hdr);
+        if (words == 0 || off + static_cast<size_t>(words) * 4u > cs_bytes) {
+            return abi::kErrInval;
+        }
+        auto arg = [&](uint16_t idx) -> uint32_t {
+            return abi::rd_le32(cs + off + static_cast<size_t>(idx) * 4u);
+        };
+        if (op == abi::GpuCmdOp::kNop) {
+            // No-op
+        } else if (op == abi::GpuCmdOp::kFillRect && words >= 7u) {
+            SurfaceView dst{};
+            if (resolve_surface(dev, arg(1), &dst)) {
+                surf_fill_rect(dst, arg(2), arg(3), arg(4), arg(5), arg(6));
+            }
+        } else if (op == abi::GpuCmdOp::kBlit2d && words >= 9u) {
+            SurfaceView dst{}, src{};
+            if (resolve_surface(dev, arg(1), &dst) && resolve_surface(dev, arg(2), &src)) {
+                surf_blit_2d(dst, src, arg(3), arg(4), arg(5), arg(6), arg(7), arg(8));
+            }
+        } else if (op == abi::GpuCmdOp::kDrawText8x8 && words >= 7u) {
+            SurfaceView dst{};
+            const uint32_t tlen = arg(6);
+            const size_t text_off = off + 7u * 4u;
+            if (text_off + tlen <= off + static_cast<size_t>(words) * 4u &&
+                resolve_surface(dev, arg(1), &dst)) {
+                surf_draw_text8x8(dst, arg(2), arg(3), arg(4), arg(5),
+                                  reinterpret_cast<const char*>(cs + text_off), tlen);
+            }
+        } else if (op == abi::GpuCmdOp::kPresent && words >= 6u) {
+            SurfaceView dst{}, src{};
+            if (resolve_surface(dev, abi::kDrmHandleScanout, &dst) &&
+                resolve_surface(dev, arg(1), &src)) {
+                if (src.pixels != dst.pixels) {
+                    const uint32_t w = arg(4) ? arg(4) : src.width;
+                    const uint32_t h = arg(5) ? arg(5) : src.height;
+                    surf_blit_2d(dst, src, arg(2), arg(3), arg(2), arg(3), w, h);
+                }
+            }
+        }
+        off += static_cast<size_t>(words) * 4u;
+    }
+    return 0;
+}
+
+void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, const char* buf, size_t len) {
+    abi::DrmResp resp{};
+    resp.status = abi::kErrInval;
+    if (!dev || !buf || len < sizeof(abi::DrmReq)) {
+        g_last_drm_resp = resp;
+        return;
+    }
+    abi::DrmReq req{};
+    auto* dst_b = reinterpret_cast<uint8_t*>(&req);
+    for (size_t i = 0; i < sizeof(req); ++i) dst_b[i] = static_cast<uint8_t>(buf[i]);
+
+    resp.op = req.op;
+    resp.width = dev->width;
+    resp.height = dev->height;
+    resp.pitch = dev->pitch;
+    resp.bpp = dev->bpp;
+    resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel;
+    const char* dname = dev->name ? dev->name : "none";
+    for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
+
+    const auto op = static_cast<abi::DrmOp>(req.op);
+    if (op == abi::DrmOp::kGetResources) {
+        resp.status = 0;
+        resp.handle = g_active_crtc_handle;
+        resp.size = static_cast<uint32_t>(dev->fb_bytes);
+        resp.fence_seq = g_drm_fence_seq;
+    } else if (op == abi::DrmOp::kGemCreate) {
+        const uint32_t w = req.width ? req.width : dev->width;
+        const uint32_t h = req.height ? req.height : dev->height;
+        const uint32_t bpp = req.bpp ? req.bpp : 32u;
+        const uint32_t pitch = w * (bpp / 8u);
+        const uint32_t bytes = pitch * h;
+        size_t slot = kMaxGemBos;
+        for (size_t i = 0; i < kMaxGemBos; ++i) {
+            if (!g_gem_bos[i].used) { slot = i; break; }
+        }
+        if (slot == kMaxGemBos || bytes == 0) {
+            resp.status = abi::kErrNoMem;
+        } else if ((req.flags & abi::kGemFlagVram) != 0u || (req.flags & abi::kGemFlagScanout) != 0u) {
+            if (!dev->pixels || bytes > dev->fb_bytes) {
+                resp.status = abi::kErrNoMem;
+            } else {
+                GemBo& bo = g_gem_bos[slot];
+                bo = GemBo{};
+                bo.used = true;
+                bo.handle = g_next_gem_handle++;
+                bo.flags = req.flags;
+                bo.width = w;
+                bo.height = h;
+                bo.pitch = (w == dev->width) ? dev->pitch : pitch;
+                bo.bpp = bpp;
+                bo.size = bo.pitch * h;
+                bo.vram_off = 0;
+                bo.pixels = dev->pixels;
+                resp.status = 0;
+                resp.handle = bo.handle;
+                resp.width = bo.width;
+                resp.height = bo.height;
+                resp.pitch = bo.pitch;
+                resp.bpp = bo.bpp;
+                resp.size = bo.size;
+                resp.vram_off = bo.vram_off;
+            }
+        } else {
+            // SHM-backed zero-copy CPU-mappable GEM BO (up to 4096 bytes per BO page).
+            if (bytes > 4096u) {
+                resp.status = abi::kErrNoMem;
+            } else {
+                const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 201));
+                char* va = (sid > 0) ? map_client_shm(ring, static_cast<uint32_t>(sid)) : nullptr;
+                if (!va) {
+                    resp.status = abi::kErrNoMem;
+                } else {
+                    for (size_t i = 0; i < 4096u; ++i) va[i] = 0;
+                    GemBo& bo = g_gem_bos[slot];
+                    bo = GemBo{};
+                    bo.used = true;
+                    bo.handle = g_next_gem_handle++;
+                    bo.flags = req.flags | abi::kGemFlagShm;
+                    bo.width = w;
+                    bo.height = h;
+                    bo.pitch = pitch;
+                    bo.bpp = bpp;
+                    bo.size = bytes;
+                    bo.shm_id = static_cast<uint32_t>(sid);
+                    bo.pixels = reinterpret_cast<volatile uint32_t*>(va);
+                    resp.status = 0;
+                    resp.handle = bo.handle;
+                    resp.width = bo.width;
+                    resp.height = bo.height;
+                    resp.pitch = bo.pitch;
+                    resp.bpp = bo.bpp;
+                    resp.size = bo.size;
+                    resp.shm_id = bo.shm_id;
+                }
+            }
+        }
+    } else if (op == abi::DrmOp::kGemClose) {
+        resp.status = abi::kErrNoEnt;
+        for (size_t i = 0; i < kMaxGemBos; ++i) {
+            if (g_gem_bos[i].used && g_gem_bos[i].handle == req.handle) {
+                if (g_active_crtc_handle == req.handle) g_active_crtc_handle = abi::kDrmHandleScanout;
+                g_gem_bos[i] = GemBo{};
+                resp.status = 0;
+                break;
+            }
+        }
+    } else if (op == abi::DrmOp::kModeSetCrtc) {
+        SurfaceView s{};
+        if (resolve_surface(dev, req.handle, &s)) {
+            g_active_crtc_handle = req.handle;
+            ++g_drm_fence_seq;
+            resp.status = 0;
+            resp.handle = g_active_crtc_handle;
+            resp.fence_seq = g_drm_fence_seq;
+        } else {
+            resp.status = abi::kErrNoEnt;
+        }
+    } else if (op == abi::DrmOp::kPageFlip) {
+        SurfaceView dst{}, src{};
+        if (resolve_surface(dev, abi::kDrmHandleScanout, &dst) &&
+            resolve_surface(dev, req.handle, &src)) {
+            if (src.pixels != dst.pixels) {
+                const uint32_t w = req.width ? req.width : src.width;
+                const uint32_t h = req.height ? req.height : src.height;
+                surf_blit_2d(dst, src, req.x, req.y, 0, 0, w, h);
+            }
+            ++g_drm_fence_seq;
+            resp.status = 0;
+            resp.handle = req.handle;
+            resp.fence_seq = g_drm_fence_seq;
+        } else {
+            resp.status = abi::kErrNoEnt;
+        }
+    } else if (op == abi::DrmOp::kCsSubmit) {
+        const uint8_t* cs_ptr = nullptr;
+        size_t cs_len = req.cs_bytes;
+        if (req.cs_shm_id != 0) {
+            char* cshm = map_client_shm(ring, req.cs_shm_id);
+            if (cshm && req.cs_shm_off + cs_len <= 4096u) {
+                cs_ptr = reinterpret_cast<const uint8_t*>(cshm + req.cs_shm_off);
+            }
+        } else if (sizeof(abi::DrmReq) + cs_len <= len) {
+            cs_ptr = reinterpret_cast<const uint8_t*>(buf + sizeof(abi::DrmReq));
+        }
+        resp.status = exec_drm_cs(dev, cs_ptr, cs_len);
+        if (resp.status == 0) {
+            ++g_drm_fence_seq;
+            resp.fence_seq = g_drm_fence_seq;
+        }
+    }
+    g_last_drm_resp = resp;
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -104,12 +416,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     static constexpr char kCtlPath[]  = "/dev/fb0/ctl";
     static constexpr char kDataPath[] = "/dev/fb0/data";
+    static constexpr char kDrmPath[]  = "/dev/dri/card0";
 
     // Register ctl first so control writes drain ahead of data reads in kIpcRecvAny.
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100));
     const int32_t ep_data = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDataPath), sizeof(kDataPath) - 1, 0, 101));
+    const int32_t ep_drm = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, 0, 102));
 
     abi::IpcMsg msg{};
     for (;;) {
@@ -145,6 +460,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const size_t n = (p < msg.len) ? p : msg.len;
                 for (size_t i = 0; i < n; ++i) buf[i] = out[i];
                 if (n < msg.len) buf[n] = '\0';
+                reply_code = static_cast<int32_t>(n);
+            } else if (ep == ep_drm && buf) {
+                const size_t n = (sizeof(g_last_drm_resp) < msg.len) ? sizeof(g_last_drm_resp) : msg.len;
+                const auto* src = reinterpret_cast<const uint8_t*>(&g_last_drm_resp);
+                for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(src[i]);
                 reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_data && buf && dev && dev->pixels) {
                 const size_t off = static_cast<size_t>(msg.file_offset);
@@ -188,13 +508,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     reply_code = abi::kErrInval;
                 }
+            } else if (ep == ep_drm && buf) {
+                handle_drm_req(ring, dev, buf, msg.len);
+                reply_code = (g_last_drm_resp.status == 0) ? static_cast<int32_t>(msg.len) : g_last_drm_resp.status;
             } else if (ep == ep_data && buf && dev && dev->pixels) {
                 const size_t off = static_cast<size_t>(msg.file_offset);
                 if (off < dev->fb_bytes) {
                     size_t n = msg.len;
                     if (n > dev->fb_bytes - off) n = dev->fb_bytes - off;
-                    auto* dst = reinterpret_cast<volatile uint8_t*>(dev->pixels) + off;
-                    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<uint8_t>(buf[i]);
+                    if ((off & 3u) == 0u && (n & 3u) == 0u) {
+                        auto* dst32 = dev->pixels + (off / 4u);
+                        const auto* src8 = reinterpret_cast<const uint8_t*>(buf);
+                        const size_t words = n / 4u;
+                        for (size_t i = 0; i < words; ++i) {
+                            dst32[i] = abi::cpu_to_le32(abi::rd_le32(src8 + i * 4u));
+                        }
+                    } else {
+                        auto* dst = reinterpret_cast<volatile uint8_t*>(dev->pixels) + off;
+                        for (size_t i = 0; i < n; ++i) dst[i] = static_cast<uint8_t>(buf[i]);
+                    }
                     reply_code = static_cast<int32_t>(n);
                 }
             } else {

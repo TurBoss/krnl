@@ -748,12 +748,12 @@ $(USER_DIR)/fb_bochs.o: fb/drivers/bochs-vbe/driver.cc fb/drivers/fb_drv.h inclu
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ifb -c $< -o $@
 
-$(USER_DIR)/fb-srv.elf: fb/fb-srv/main.cc fb/drivers/fb_drv.h $(FB_DRV_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fb-srv.elf: fb/fb-srv/main.cc fb/drivers/fb_drv.h include/abi/drm.h include/abi/font8x8.h $(FB_DRV_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ifb -c fb/fb-srv/main.cc -o $(USER_DIR)/fb-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fb-srv.o $(FB_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/fbterm.elf: user/fbterm/main.cc include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fbterm.elf: user/fbterm/main.cc include/abi/drm.h include/abi/font8x8.h include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/fbterm/main.cc -o $(USER_DIR)/fbterm.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbterm.o $(USER_LIB)
