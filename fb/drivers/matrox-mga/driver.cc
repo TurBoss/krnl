@@ -50,6 +50,7 @@ constexpr uintptr_t kMgaFogCol      = 0x1CF4; // Fog color
 constexpr uintptr_t kMgaDr14        = 0x1CF8; // Gouraud Blue dX (s8.15)
 constexpr uintptr_t kMgaDr15        = 0x1CFC; // Gouraud Blue dY (s8.15)
 constexpr uintptr_t kMgaWFlag       = 0x1DC4; // WARP / 3D flag register 0
+constexpr uintptr_t kMgaWiAddr2     = 0x1DD8; // WARP instruction address 2 (G400, 0 = suspend)
 constexpr uintptr_t kMgaWFlag1      = 0x1DE0; // WARP / 3D flag register 1 (G400)
 constexpr uintptr_t kMgaExec        = 0x0100; // OR with drawing register to trigger execution
 
@@ -222,16 +223,38 @@ void mga_init_2d(MgaDev* m) {
     w32(mmio, kMgaFogCol, 0u);
     w32(mmio, kMgaWFlag, 0u);
     if (m->device_id != abi::kPciDevMatroxG200) {
+        // Suspend WARP engine first (MGA_WIADDR2 = MGA_WMODE_SUSPEND) so no stale WARP
+        // microcode can fetch over PCI/AGP on cold boot, zero TMU state, and toggle
+        // TEXCTL2 with LEN|EXEC=0 (no 1-pixel trap draw) to reset the G400 TMU pipe.
+        w32(mmio, kMgaWiAddr2, 0u);
         w32(mmio, kMgaWFlag1, 0u);
         w32(mmio, kMgaStencil, 0u);
         w32(mmio, kMgaStencilCtl, 0u);
-        // G400 TMU/WARP pipe flush (from Linux DRM mga_submit.c mga_g400_emit_pipe).
+        mga_fifo(mmio, 16);
+        w32(mmio, kMgaTexOrg, 0u);
+        w32(mmio, kMgaTexOrg1, 0u);
+        w32(mmio, kMgaTexOrg2, 0u);
+        w32(mmio, kMgaTexOrg3, 0u);
+        w32(mmio, kMgaTexOrg4, 0u);
+        w32(mmio, kMgaTexCtl, 0x00000006u);
+        w32(mmio, kMgaTexCtl2, 0x00008000u);
+        w32(mmio, kMgaTexWidth, 0u);
+        w32(mmio, kMgaTexHeight, 0u);
+        w32(mmio, kMgaTexFilter, 0x01E00000u);
+        w32(mmio, kMgaTDualStage0, 0u);
+        w32(mmio, kMgaTDualStage1, 0u);
+        w32(mmio, kMgaAlphaCtrl, 0x00000001u);
         mga_fifo(mmio, 12);
-        w32(mmio, kMgaYDst, 0u);
-        w32(mmio, kMgaFxLeft, 0u);
-        w32(mmio, kMgaFxRight, 1u);
-        w32(mmio, kMgaDwgCtl, kDwgTexTrap | kDwgAtypeI | kDwgArZero | kDwgSgnZero | kDwgReplace | (15u << 20));
-        w32(mmio, kMgaLen | kMgaExec, 1u);
+        w32(mmio, kMgaTmr0, 0u);
+        w32(mmio, kMgaTmr1, 0u);
+        w32(mmio, kMgaTmr2, 0u);
+        w32(mmio, kMgaTmr3, 0u);
+        w32(mmio, kMgaTmr4, 0u);
+        w32(mmio, kMgaTmr5, 0u);
+        w32(mmio, kMgaTmr6, 0u);
+        w32(mmio, kMgaTmr7, 0u);
+        w32(mmio, kMgaTmr8, 0x01000000u);
+        mga_fifo(mmio, 8);
         w32(mmio, kMgaTexCtl2, 0x00008000u);
         w32(mmio, kMgaLen | kMgaExec, 0u);
         w32(mmio, kMgaTexCtl2, 0x00008080u);

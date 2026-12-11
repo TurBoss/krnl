@@ -55,7 +55,16 @@ bool drm_submit_cs(abi::IoRing& ring, int32_t drm_fd, uint32_t shm_id, char* shm
     wr.aux[0] = shm_id;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
-    return r >= 0;
+    if (r < 0) return false;
+    // Wait for fb-srv to finish consuming shm_buf before the caller overwrites it
+    // (kWrite with kSqeFlagShm is async fire-and-forget).
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(drm_fd),
+                                0, sizeof(abi::DrmResp), 0, 13);
+    rd.flags = abi::kSqeFlagShm;
+    rd.aux[0] = shm_id;
+    int32_t rr = abi::kErrAgain;
+    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+    return rr >= static_cast<int32_t>(sizeof(abi::DrmResp));
 }
 
 void log_str(abi::IoRing& ring, int32_t cons_fd, const char* s) {
