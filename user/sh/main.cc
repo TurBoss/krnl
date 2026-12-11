@@ -73,6 +73,8 @@ struct ShFunc {
     char body[160];
 };
 ShFunc g_funcs[8]{};
+char g_pos_args[9][48]{};
+size_t g_pos_argc = 0;
 
 void func_define(const char* name, const char* body) {
     size_t slot = 8;
@@ -1159,6 +1161,33 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             i += 2;
             continue;
         }
+        if (!in_squote && src[i] == '$' && src[i + 1] == '#') {
+            char num[16];
+            size_t npos = usr::append_uint(num, 0, g_pos_argc);
+            for (size_t k = 0; k < npos && out + 1 < dst_cap; ++k) dst[out++] = num[k];
+            i += 2;
+            continue;
+        }
+        if (!in_squote && src[i] == '$' && (src[i + 1] == '@' || src[i + 1] == '*')) {
+            for (size_t a = 0; a < g_pos_argc; ++a) {
+                if (a > 0 && out + 1 < dst_cap) dst[out++] = ' ';
+                for (size_t k = 0; g_pos_args[a][k] != '\0' && out + 1 < dst_cap; ++k) {
+                    dst[out++] = g_pos_args[a][k];
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if (!in_squote && src[i] == '$' && src[i + 1] >= '1' && src[i + 1] <= '9') {
+            const size_t idx = static_cast<size_t>(src[i + 1] - '1');
+            if (idx < g_pos_argc) {
+                for (size_t k = 0; g_pos_args[idx][k] != '\0' && out + 1 < dst_cap; ++k) {
+                    dst[out++] = g_pos_args[idx][k];
+                }
+            }
+            i += 2;
+            continue;
+        }
         if (!in_squote && src[i] == '$' && ((src[i + 1] >= 'A' && src[i + 1] <= 'Z') ||
                               (src[i + 1] >= 'a' && src[i + 1] <= 'z') || src[i + 1] == '_')) {
             size_t j = i + 1;
@@ -1191,7 +1220,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         g_last_status = 1;
         return;
     }
-    static char script[1024];
+    static char script[1536];
     shm_buf[2560] = '\0';
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, sizeof(script) - 1, 0, 199);
     rd.flags = abi::kSqeFlagShm;
@@ -1257,8 +1286,11 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         "echo \"$N;ok\" > /fs/etc/rc.w\n"
         "echo $(echo cmdsub-ok) > /fs/etc/rc.sub\n"
         "echo hello-pipe | upper | grep HELLO > /fs/etc/rc.mp\n"
-        "greet() { echo hi-$1 > /fs/etc/rc.fn; }\n"
-        "greet krnl\n";
+        "greet() { echo hi-$1-$2-$#-$@ > /fs/etc/rc.fn; }\n"
+        "greet krnl os\n"
+        "echo rv-ok > /fs/etc/rc.in\n"
+        "read RV < /fs/etc/rc.in\n"
+        "case $RV in foo|bar) echo bad > /fs/etc/rc.cs ;; rv-*) echo case-$RV > /fs/etc/rc.cs ;; *) echo miss > /fs/etc/rc.cs ;; esac\n";
     write_path(ring, shm_id, shm_buf, "/fs/etc/rc", kScript, false);
     run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, "/fs/etc/rc");
 
@@ -1291,7 +1323,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         out[n] = '\0';
         return n;
     };
-    char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{}, out5[48]{}, out6[48]{}, out7[48]{}, out8[48]{};
+    char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{}, out5[48]{}, out6[48]{}, out7[48]{}, out8[48]{}, out9[48]{};
     read_small("/fs/etc/rc.out", out1, sizeof(out1));
     read_small("/fs/etc/rc.st", out2, sizeof(out2));
     read_small("/fs/etc/rc.if", out3, sizeof(out3));
@@ -1300,9 +1332,11 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     read_small("/fs/etc/rc.sub", out6, sizeof(out6));
     read_small("/fs/etc/rc.mp", out7, sizeof(out7));
     read_small("/fs/etc/rc.fn", out8, sizeof(out8));
+    read_small("/fs/etc/rc.cs", out9, sizeof(out9));
     const bool ok = cmd_eq(out1, "hello-rc-ok") && cmd_eq(out2, "status=1") &&
                     cmd_eq(out3, "if-ok") && cmd_eq(out4, "abc") && cmd_eq(out5, "3;ok") &&
-                    cmd_eq(out6, "cmdsub-ok") && cmd_eq(out7, "HELLO-PIPE") && cmd_eq(out8, "hi-krnl");
+                    cmd_eq(out6, "cmdsub-ok") && cmd_eq(out7, "HELLO-PIPE") &&
+                    cmd_eq(out8, "hi-krnl-os-2-krnl os") && cmd_eq(out9, "case-rv-ok");
     char msg[128];
     size_t pos = 0;
     if (ok) {
@@ -5466,23 +5500,104 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             ++plen;
         }
         prog[plen] = '\0';
-        if (const ShFunc* fn = func_find(prog)) {
-            const char* arg1 = ext_cmd + plen;
-            while (*arg1 == ' ' || *arg1 == '\t') ++arg1;
-            char fbody[192]{};
-            size_t fb = 0;
-            for (size_t k = 0; fn->body[k] != '\0' && fb + 1 < sizeof(fbody); ) {
-                if (fn->body[k] == '$' && fn->body[k + 1] == '1') {
-                    for (size_t a = 0; arg1[a] != '\0' && arg1[a] != ' ' && fb + 1 < sizeof(fbody); ++a) {
-                        fbody[fb++] = arg1[a];
+        if (cmd_eq(prog, "set") && starts_with(ext_cmd + plen, " --")) {
+            const char* ap = ext_cmd + plen + 3;
+            g_pos_argc = 0;
+            while (*ap != '\0' && g_pos_argc < 9) {
+                while (*ap == ' ' || *ap == '\t') ++ap;
+                if (*ap == '\0') break;
+                size_t al = 0;
+                while (*ap != '\0' && *ap != ' ' && *ap != '\t' && al + 1 < sizeof(g_pos_args[0])) {
+                    g_pos_args[g_pos_argc][al++] = *ap++;
+                }
+                g_pos_args[g_pos_argc][al] = '\0';
+                ++g_pos_argc;
+            }
+            g_last_status = 0;
+            return;
+        }
+        if (cmd_eq(prog, "read")) {
+            const char* rp = ext_cmd + plen;
+            while (*rp == ' ' || *rp == '\t') ++rp;
+            char vname[32]{};
+            size_t vl = 0;
+            while (*rp != '\0' && *rp != ' ' && *rp != '\t' && *rp != '<' && vl + 1 < sizeof(vname)) vname[vl++] = *rp++;
+            vname[vl] = '\0';
+            while (*rp == ' ' || *rp == '\t') ++rp;
+            const char* in_path = nullptr;
+            char ipbuf[64]{};
+            if (*rp == '<') {
+                ++rp;
+                while (*rp == ' ' || *rp == '\t') ++rp;
+                size_t il = 0;
+                while (*rp != '\0' && *rp != ' ' && *rp != '\t' && il + 1 < sizeof(ipbuf)) ipbuf[il++] = *rp++;
+                ipbuf[il] = '\0';
+                if (il > 0) in_path = ipbuf;
+            }
+            char val[96]{};
+            size_t val_len = 0;
+            if (in_path) {
+                const int32_t ifd = usr::open(ring, in_path, abi::kOpenRead);
+                if (ifd >= 0) {
+                    shm_buf[2560] = '\0';
+                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ifd), 0, sizeof(val) - 1, 0, 265);
+                    rd.flags = abi::kSqeFlagShm; rd.aux[0] = shm_id; rd.offset = 2560;
+                    int32_t rr = abi::kErrAgain;
+                    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+                    usr::close(ring, ifd);
+                    for (size_t k = 0; shm_buf[2560 + k] != '\0' && shm_buf[2560 + k] != '\n' &&
+                                       shm_buf[2560 + k] != '\r' && val_len + 1 < sizeof(val); ++k) {
+                        val[val_len++] = shm_buf[2560 + k];
                     }
-                    k += 2;
-                } else {
-                    fbody[fb++] = fn->body[k++];
+                }
+            } else {
+                while (val_len + 1 < sizeof(val)) {
+                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 1, 0, 266);
+                    rd.flags = abi::kSqeFlagShm; rd.aux[0] = shm_id; rd.offset = 2560;
+                    int32_t rr = abi::kErrAgain;
+                    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+                    if (rr <= 0) break;
+                    char c = shm_buf[2560];
+                    if (c == '\n' || c == '\r') break;
+                    val[val_len++] = c;
                 }
             }
-            fbody[fb] = '\0';
-            run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, fbody);
+            val[val_len] = '\0';
+            if (vl > 0) {
+                char ecmd[144]{};
+                size_t ep = usr::append_str(ecmd, 0, "export ");
+                ep = usr::append_str(ecmd, ep, vname);
+                ecmd[ep++] = '=';
+                ep = usr::append_str(ecmd, ep, val);
+                ecmd[ep] = '\0';
+                run_cmd_single(ring, cons_fd, ticks_fd, shm_id, shm_buf, ecmd);
+            }
+            g_last_status = 0;
+            return;
+        }
+        if (const ShFunc* fn = func_find(prog)) {
+            char saved_args[9][48]{};
+            const size_t saved_argc = g_pos_argc;
+            for (size_t a = 0; a < saved_argc; ++a) {
+                for (size_t k = 0; k < sizeof(saved_args[0]); ++k) saved_args[a][k] = g_pos_args[a][k];
+            }
+            g_pos_argc = 0;
+            const char* ap = ext_cmd + plen;
+            while (*ap != '\0' && g_pos_argc < 9) {
+                while (*ap == ' ' || *ap == '\t') ++ap;
+                if (*ap == '\0') break;
+                size_t al = 0;
+                while (*ap != '\0' && *ap != ' ' && *ap != '\t' && al + 1 < sizeof(g_pos_args[0])) {
+                    g_pos_args[g_pos_argc][al++] = *ap++;
+                }
+                g_pos_args[g_pos_argc][al] = '\0';
+                ++g_pos_argc;
+            }
+            run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, fn->body);
+            g_pos_argc = saved_argc;
+            for (size_t a = 0; a < saved_argc; ++a) {
+                for (size_t k = 0; k < sizeof(saved_args[0]); ++k) g_pos_args[a][k] = saved_args[a][k];
+            }
             return;
         }
         char rcap[512]{};
@@ -5645,6 +5760,82 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 exp_cmd[ep] = '\0';
                 run_cmd_single(ring, cons_fd, ticks_fd, shm_id, shm_buf, exp_cmd);
                 run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, body_buf);
+            }
+            return;
+        }
+    }
+
+    // Inline case: case <word> in <pat>) <body> ;; ... esac
+    if (starts_with(cmdline, "case ")) {
+        const char* p_in   = find_kw(cmdline + 5, " in ");
+        const char* p_esac = find_kw(cmdline + 5, " esac");
+        if (p_in && p_esac && p_in < p_esac) {
+            char raw_w[64]{};
+            size_t wl = static_cast<size_t>(p_in - (cmdline + 5));
+            while (wl > 0 && (cmdline[5 + wl - 1] == ' ' || cmdline[5 + wl - 1] == '\t')) --wl;
+            if (wl >= sizeof(raw_w)) wl = sizeof(raw_w) - 1;
+            for (size_t k = 0; k < wl; ++k) raw_w[k] = cmdline[5 + k];
+            raw_w[wl] = '\0';
+            char word[64]{};
+            expand_vars(ring, shm_id, shm_buf, raw_w, word, sizeof(word));
+
+            auto pat_match = [](const char* pat, const char* str) -> bool {
+                if (pat[0] == '*' && pat[1] == '\0') return true;
+                size_t pl = usr::cstr_len(pat);
+                size_t sl = usr::cstr_len(str);
+                if (pl > 0 && pat[pl - 1] == '*') {
+                    if (sl < pl - 1) return false;
+                    for (size_t k = 0; k < pl - 1; ++k) if (pat[k] != str[k]) return false;
+                    return true;
+                }
+                if (pl > 0 && pat[0] == '*') {
+                    if (sl < pl - 1) return false;
+                    for (size_t k = 0; k < pl - 1; ++k) if (pat[1 + k] != str[sl - (pl - 1) + k]) return false;
+                    return true;
+                }
+                return cmd_eq(pat, str);
+            };
+
+            const char* p = p_in + 4;
+            while (p < p_esac) {
+                while (p < p_esac && (*p == ' ' || *p == '\t' || *p == ';')) ++p;
+                if (p >= p_esac) break;
+                const char* rparen = p;
+                while (rparen < p_esac && *rparen != ')') ++rparen;
+                if (rparen >= p_esac) break;
+                const char* body_start = rparen + 1;
+                const char* semi2 = body_start;
+                while (semi2 + 1 < p_esac && !(semi2[0] == ';' && semi2[1] == ';')) ++semi2;
+                const char* body_end = (semi2 + 1 < p_esac && semi2[0] == ';' && semi2[1] == ';') ? semi2 : p_esac;
+
+                // Test '|'-separated alternatives in [p, rparen).
+                bool matched = false;
+                const char* ap = p;
+                while (ap < rparen && !matched) {
+                    const char* bar = ap;
+                    while (bar < rparen && *bar != '|') ++bar;
+                    char alt[48]{};
+                    size_t al = static_cast<size_t>(bar - ap);
+                    while (al > 0 && (ap[al - 1] == ' ' || ap[al - 1] == '\t')) --al;
+                    size_t lead = 0;
+                    while (lead < al && (ap[lead] == ' ' || ap[lead] == '\t')) ++lead;
+                    size_t cl = al - lead;
+                    if (cl >= sizeof(alt)) cl = sizeof(alt) - 1;
+                    for (size_t k = 0; k < cl; ++k) alt[k] = ap[lead + k];
+                    alt[cl] = '\0';
+                    if (pat_match(alt, word)) matched = true;
+                    ap = (bar < rparen) ? (bar + 1) : rparen;
+                }
+                if (matched) {
+                    char body_buf[160]{};
+                    size_t bl = static_cast<size_t>(body_end - body_start);
+                    if (bl >= sizeof(body_buf)) bl = sizeof(body_buf) - 1;
+                    for (size_t k = 0; k < bl; ++k) body_buf[k] = body_start[k];
+                    body_buf[bl] = '\0';
+                    run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, body_buf);
+                    return;
+                }
+                p = (body_end + 1 < p_esac && body_end[0] == ';' && body_end[1] == ';') ? (body_end + 2) : p_esac;
             }
             return;
         }
