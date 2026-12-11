@@ -736,12 +736,34 @@ $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/drivers/hid_drv.h $(HID_DRV_OBJ
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/hid-srv/main.cc -o $(USER_DIR)/hid-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hid-srv.o $(HID_DRV_OBJS) $(USER_LIB)
 
+GPU_CORE_OBJS := \
+	$(USER_DIR)/gpu_ir_opt.o \
+	$(USER_DIR)/gpu_ir_ff.o \
+	$(USER_DIR)/gpu_ir_tgsi.o \
+	$(USER_DIR)/gpu_sw_tnl.o
+
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_virgl.o \
 	$(USER_DIR)/fb_bochs.o
+
+$(USER_DIR)/gpu_ir_opt.o: gpu/core/ir/opt.cc gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gpu_ir_ff.o: gpu/core/ir/lower_ff.cc gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gpu_ir_tgsi.o: gpu/core/ir/emit_tgsi.cc gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gpu_sw_tnl.o: gpu/core/util/sw_tnl.cc gpu/core/util/sw_tnl.h gpu/core/state.h gpu/core/util/format.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc gpu/drivers/fb_drv.h user/common/ring_client.h include/abi/ring.h
 	@mkdir -p $(dir $@)
@@ -755,7 +777,7 @@ $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc gpu/drivers/fb_drv.h i
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc gpu/drivers/fb_drv.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc gpu/drivers/fb_drv.h gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -763,10 +785,10 @@ $(USER_DIR)/fb_bochs.o: gpu/drivers/bochs-vbe/driver.cc gpu/drivers/fb_drv.h inc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb-srv.elf: gpu/fb-srv/main.cc gpu/drivers/fb_drv.h include/abi/drm.h $(FB_DRV_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fb-srv.elf: gpu/fb-srv/main.cc gpu/drivers/fb_drv.h include/abi/drm.h $(FB_DRV_OBJS) $(GPU_CORE_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c gpu/fb-srv/main.cc -o $(USER_DIR)/fb-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fb-srv.o $(FB_DRV_OBJS) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fb-srv.o $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(USER_LIB)
 
 $(USER_DIR)/fbterm.elf: user/fbterm/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

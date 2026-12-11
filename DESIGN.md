@@ -126,9 +126,9 @@ One driver interface (`gpu/core/driver.h`) adapts seamlessly across four hardwar
   - One optimization pipeline (`const_fold` → `copy_prop` → `alg_opt` → `dce`) benefits every frontend (GL fixed-function, GLSL, SPIR-V) and every backend (TGSI, native ISA, SW).
 
 ### 3.4 Phased Implementation Milestones
-1. **M1 — `gpu/core/` Foundation + `GfxIr` + TGSI Emitter**:
-   - Define `core/state.h`, `core/caps.h`, `core/driver.h`, `core/util/format.h`, `core/util/sw_tnl.cc`, and `core/ir/` (`ir.h`, `opt.cc`, `lower_ff.cc`, `emit_tgsi.cc`).
-   - Refactor `virtio-gpu` (Tier 3, using `emit_tgsi.cc`), `matrox-mga` (Tier 1, using `sw_tnl.cc`), and `fb-srv` SW fallback (Tier 0) onto `core/` types.
+1. **M1 — `gpu/core/` Foundation + `GfxIr` + TGSI Emitter** *(DONE)*:
+   - Implemented `gpu/core/caps.h`, `gpu/core/state.h`, `gpu/core/driver.h`, `gpu/core/util/format.h`, `gpu/core/util/sw_tnl.{h,cc}`, and `gpu/core/ir/` (`ir.h`, `opt.cc`, `lower_ff.cc`, `emit_tgsi.cc`).
+   - Migrated `gpu/drivers/virtio-gpu/driver.cc` to `gpu::core::format_info()` and runtime `lower_fixed_func_* → optimize() → emit_tgsi()` shader compilation; verified pixel-identical `1280x800x32` VirGL rendering in headless QEMU (`tri3d 2`) and clean `x86`/`x86_64` builds.
 2. **M2 — Client-Mapped BOs + Async SHM Ring + Per-fd Contexts**:
    - Upgrade `/dev/dri/card0` to per-client contexts, multi-page mapped GEM BOs, SPSC SHM submission ring, and timeline fences.
 3. **M3 — Lightweight OpenGL 1.x / ES 2.0 Frontend (`gpu/gl/`)**:

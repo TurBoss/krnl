@@ -1,3 +1,5 @@
+#include "core/ir/ir.h"
+#include "core/util/format.h"
 #include "drivers/fb_drv.h"
 
 // Native VirtIO-GPU 3D (VirGL) Driver for QEMU virtio-gpu-gl-pci / virtio-vga-gl.
@@ -51,11 +53,11 @@ constexpr uint32_t kVirglCcmdSetSamplerViews     = 10u;
 constexpr uint32_t kVirglCcmdBindSamplerStates   = 18u;
 constexpr uint32_t kVirglCcmdBindShader          = 31u;
 
-constexpr uint32_t kVirglFmtB8G8R8A8Unorm     = 1u;
-constexpr uint32_t kVirglFmtB8G8R8X8Unorm     = 2u;
-constexpr uint32_t kVirglFmtZ16Unorm          = 16u;
-constexpr uint32_t kVirglFmtR32G32B32A32Float = 31u;
-constexpr uint32_t kVirglFmtR8Unorm           = 64u;
+constexpr uint32_t kVirglFmtB8G8R8A8Unorm     = gpu::core::format_info(gpu::core::PixelFormat::kB8G8R8A8Unorm).virgl_fmt;
+constexpr uint32_t kVirglFmtB8G8R8X8Unorm     = gpu::core::format_info(gpu::core::PixelFormat::kB8G8R8X8Unorm).virgl_fmt;
+constexpr uint32_t kVirglFmtZ16Unorm          = gpu::core::format_info(gpu::core::PixelFormat::kZ16Unorm).virgl_fmt;
+constexpr uint32_t kVirglFmtR32G32B32A32Float = gpu::core::format_info(gpu::core::PixelFormat::kR32G32B32A32Float).virgl_fmt;
+constexpr uint32_t kVirglFmtR8Unorm           = gpu::core::format_info(gpu::core::PixelFormat::kR8Unorm).virgl_fmt;
 
 constexpr uint32_t kVirglBindDepthStencil  = 1u << 0;
 constexpr uint32_t kVirglBindRenderTarget  = 1u << 1;
@@ -866,40 +868,29 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
 
     if (!vgpu_submit_cb(d)) return false;
 
-    // 11. Create & bind TGSI shaders (VS, FS_GOURAUD, FS_TEX).
-    static constexpr char kVsTgsi[] =
-        "VERT\n"
-        "DCL IN[0]\n"
-        "DCL IN[1]\n"
-        "DCL IN[2]\n"
-        "DCL OUT[0], POSITION\n"
-        "DCL OUT[1], COLOR\n"
-        "DCL OUT[2], GENERIC[0]\n"
-        "0: MOV OUT[0], IN[0]\n"
-        "1: MOV OUT[1], IN[1]\n"
-        "2: MOV OUT[2], IN[2]\n"
-        "3: END\n";
-    static constexpr char kFsGouraudTgsi[] =
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL OUT[0], COLOR\n"
-        "0: MOV OUT[0], IN[0]\n"
-        "1: END\n";
-    static constexpr char kFsTexTgsi[] =
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL SVIEW[0], 2D, FLOAT\n"
-        "DCL TEMP[0]\n"
-        "0: TEX TEMP[0], IN[1], SAMP[0], 2D\n"
-        "1: MUL OUT[0], TEMP[0], IN[0]\n"
-        "2: END\n";
+    // 11. Compile & bind TGSI shaders via shared gpu/core/ir (GfxIr -> optimize -> emit_tgsi).
+    auto compile_and_emit = [&](uint32_t handle, gpu::core::ir::ShaderStage stage,
+                                const gpu::core::FixedFuncKey& key) -> bool {
+        gpu::core::ir::IrModule mod{};
+        if (stage == gpu::core::ir::ShaderStage::kVertex) gpu::core::ir::lower_fixed_func_vs(key, mod);
+        else gpu::core::ir::lower_fixed_func_fs(key, mod);
+        gpu::core::ir::optimize(mod);
+        char tgsi_buf[512];
+        if (gpu::core::ir::emit_tgsi(mod, tgsi_buf, sizeof(tgsi_buf)) == 0u) return false;
+        const uint32_t ptype = (stage == gpu::core::ir::ShaderStage::kVertex)
+                                   ? kPipeShaderVertex : kPipeShaderFrag;
+        emit_create_shader(d, handle, ptype, tgsi_buf);
+        return true;
+    };
 
-    emit_create_shader(d, kObjVs,        kPipeShaderVertex, kVsTgsi);
-    emit_create_shader(d, kObjFsGouraud, kPipeShaderFrag,   kFsGouraudTgsi);
-    emit_create_shader(d, kObjFsTex,     kPipeShaderFrag,   kFsTexTgsi);
+    const gpu::core::FixedFuncKey kVsKey{true, true, true, true};
+    const gpu::core::FixedFuncKey kFsGouraudKey{true, false, false, true};
+    const gpu::core::FixedFuncKey kFsTexKey{true, true, true, true};
+    if (!compile_and_emit(kObjVs,        gpu::core::ir::ShaderStage::kVertex,   kVsKey) ||
+        !compile_and_emit(kObjFsGouraud, gpu::core::ir::ShaderStage::kFragment, kFsGouraudKey) ||
+        !compile_and_emit(kObjFsTex,     gpu::core::ir::ShaderStage::kFragment, kFsTexKey)) {
+        return false;
+    }
     cb_push(d, virgl_cmd0(kVirglCcmdBindShader, 0u, 2u));
     cb_push(d, kObjVs);
     cb_push(d, kPipeShaderVertex);
