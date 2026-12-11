@@ -45,9 +45,11 @@ struct BootModule {
     size_t size;
 };
 
-// Opaque, arch-independent storage for a user task's saved register state.
+// Opaque, arch-independent storage for a user task's saved integer + FPU/SIMD register state.
 struct alignas(16) TaskContext {
     uint8_t storage[320];
+    alignas(16) uint8_t fpu[544];
+    uint8_t fpu_valid;
 };
 
 // Platform-normalized boot information passed from the pre-loaded HAL to the microkernel.

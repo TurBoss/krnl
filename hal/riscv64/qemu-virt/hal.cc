@@ -403,6 +403,54 @@ struct TrapFrame {
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame* g_current_task[hal::kMaxCpus]{};
+hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
+alignas(16) const uint8_t g_zero_fpu[544]{};
+
+void fpu_save(uint8_t* p) {
+    uintptr_t fs = (1ULL << 13);
+    uintptr_t fcsr = 0;
+    asm volatile(
+        "csrs sstatus, %[fs]\n"
+        ".option push\n"
+        ".option arch, +d\n"
+        "fsd f0,   0(%[p])\n"  "fsd f1,   8(%[p])\n"  "fsd f2,  16(%[p])\n"  "fsd f3,  24(%[p])\n"
+        "fsd f4,  32(%[p])\n"  "fsd f5,  40(%[p])\n"  "fsd f6,  48(%[p])\n"  "fsd f7,  56(%[p])\n"
+        "fsd f8,  64(%[p])\n"  "fsd f9,  72(%[p])\n"  "fsd f10, 80(%[p])\n"  "fsd f11, 88(%[p])\n"
+        "fsd f12, 96(%[p])\n"  "fsd f13,104(%[p])\n"  "fsd f14,112(%[p])\n"  "fsd f15,120(%[p])\n"
+        "fsd f16,128(%[p])\n"  "fsd f17,136(%[p])\n"  "fsd f18,144(%[p])\n"  "fsd f19,152(%[p])\n"
+        "fsd f20,160(%[p])\n"  "fsd f21,168(%[p])\n"  "fsd f22,176(%[p])\n"  "fsd f23,184(%[p])\n"
+        "fsd f24,192(%[p])\n"  "fsd f25,200(%[p])\n"  "fsd f26,208(%[p])\n"  "fsd f27,216(%[p])\n"
+        "fsd f28,224(%[p])\n"  "fsd f29,232(%[p])\n"  "fsd f30,240(%[p])\n"  "fsd f31,248(%[p])\n"
+        "frcsr %[fcsr]\n"
+        "sd %[fcsr], 256(%[p])\n"
+        ".option pop\n"
+        : [fcsr] "=&r"(fcsr)
+        : [p] "r"(p), [fs] "r"(fs)
+        : "memory");
+}
+
+void fpu_restore(const uint8_t* p) {
+    uintptr_t fs = (1ULL << 13);
+    uintptr_t fcsr = 0;
+    asm volatile(
+        "csrs sstatus, %[fs]\n"
+        ".option push\n"
+        ".option arch, +d\n"
+        "fld f0,   0(%[p])\n"  "fld f1,   8(%[p])\n"  "fld f2,  16(%[p])\n"  "fld f3,  24(%[p])\n"
+        "fld f4,  32(%[p])\n"  "fld f5,  40(%[p])\n"  "fld f6,  48(%[p])\n"  "fld f7,  56(%[p])\n"
+        "fld f8,  64(%[p])\n"  "fld f9,  72(%[p])\n"  "fld f10, 80(%[p])\n"  "fld f11, 88(%[p])\n"
+        "fld f12, 96(%[p])\n"  "fld f13,104(%[p])\n"  "fld f14,112(%[p])\n"  "fld f15,120(%[p])\n"
+        "fld f16,128(%[p])\n"  "fld f17,136(%[p])\n"  "fld f18,144(%[p])\n"  "fld f19,152(%[p])\n"
+        "fld f20,160(%[p])\n"  "fld f21,168(%[p])\n"  "fld f22,176(%[p])\n"  "fld f23,184(%[p])\n"
+        "fld f24,192(%[p])\n"  "fld f25,200(%[p])\n"  "fld f26,208(%[p])\n"  "fld f27,216(%[p])\n"
+        "fld f28,224(%[p])\n"  "fld f29,232(%[p])\n"  "fld f30,240(%[p])\n"  "fld f31,248(%[p])\n"
+        "ld %[fcsr], 256(%[p])\n"
+        "fscsr %[fcsr]\n"
+        ".option pop\n"
+        : [fcsr] "=&r"(fcsr)
+        : [p] "r"(p), [fs] "r"(fs)
+        : "memory");
+}
 hal::AspaceId g_current_aspace[hal::kMaxCpus]{};
 
 uint64_t rtc_read_epoch() {
@@ -423,10 +471,11 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
+    ctx->fpu_valid = 0;
     f->sepc = entry;
     f->sp = user_sp;
     f->a0 = arg0;
-    f->sstatus = (1ULL << 5); // SPIE=1, SPP=0
+    f->sstatus = (1ULL << 5) | (1ULL << 13); // SPIE=1, SPP=0, FS=Initial (FPU enabled)
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -437,6 +486,15 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
+    if (g_current_ctx[cpu] && g_current_ctx[cpu] != ctx) {
+        fpu_save(g_current_ctx[cpu]->fpu);
+        g_current_ctx[cpu]->fpu_valid = 1;
+    }
+    if (ctx != g_current_ctx[cpu]) {
+        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
+        else fpu_restore(g_zero_fpu);
+    }
+    g_current_ctx[cpu] = ctx;
     g_current_task[cpu] = reinterpret_cast<TrapFrame*>(ctx->storage);
     g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);

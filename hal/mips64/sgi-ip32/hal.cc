@@ -48,8 +48,8 @@ constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL;
 constexpr size_t    kUserVirtSize = 4 * 1024 * 1024;
 constexpr size_t    kMaxAspaces   = 16;
 
-// CP0_Status for User mode: IM7 (timer) | KX | UX | KSU=User(2) | EXL | IE
-constexpr uint64_t kUserStatus = (1ULL << 15) | (1ULL << 7) | (1ULL << 5) | (2ULL << 3) | (1ULL << 1) | (1ULL << 0);
+// CP0_Status for User mode: CU1 (FPU) | FR (32x64-bit FPR) | IM7 (timer) | KX | UX | KSU=User(2) | EXL | IE
+constexpr uint64_t kUserStatus = (1ULL << 29) | (1ULL << 26) | (1ULL << 15) | (1ULL << 7) | (1ULL << 5) | (2ULL << 3) | (1ULL << 1) | (1ULL << 0);
 
 uint32_t g_last_count = 0;
 uint64_t g_count_hi = 0;
@@ -320,6 +320,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
+    ctx->fpu_valid = 0;
     f->gpr[4]  = static_cast<uint64_t>(arg0);    // $a0
     f->gpr[25] = static_cast<uint64_t>(entry);   // $t9 (MIPS64 PIC entry)
     f->gpr[29] = static_cast<uint64_t>(user_sp); // $sp
@@ -333,7 +334,75 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
 
 void task_grant_io(hal::TaskContext*) {}
 
+hal::TaskContext* g_current_ctx = nullptr;
+alignas(16) const uint8_t g_zero_fpu[544]{};
+
+void fpu_save(uint8_t* p) {
+    uint32_t st = 0, st_fp = 0, fcsr = 0;
+    asm volatile(
+        ".set push\n"
+        ".set hardfloat\n"
+        ".set fp=64\n"
+        "mfc0 %[st], $12\n"
+        "or %[st_fp], %[st], %[mask]\n"
+        "mtc0 %[st_fp], $12\n"
+        "nop; nop; nop; nop\n"
+        "sdc1 $f0,   0(%[p])\n"  "sdc1 $f1,   8(%[p])\n"  "sdc1 $f2,  16(%[p])\n"  "sdc1 $f3,  24(%[p])\n"
+        "sdc1 $f4,  32(%[p])\n"  "sdc1 $f5,  40(%[p])\n"  "sdc1 $f6,  48(%[p])\n"  "sdc1 $f7,  56(%[p])\n"
+        "sdc1 $f8,  64(%[p])\n"  "sdc1 $f9,  72(%[p])\n"  "sdc1 $f10, 80(%[p])\n"  "sdc1 $f11, 88(%[p])\n"
+        "sdc1 $f12, 96(%[p])\n"  "sdc1 $f13,104(%[p])\n"  "sdc1 $f14,112(%[p])\n"  "sdc1 $f15,120(%[p])\n"
+        "sdc1 $f16,128(%[p])\n"  "sdc1 $f17,136(%[p])\n"  "sdc1 $f18,144(%[p])\n"  "sdc1 $f19,152(%[p])\n"
+        "sdc1 $f20,160(%[p])\n"  "sdc1 $f21,168(%[p])\n"  "sdc1 $f22,176(%[p])\n"  "sdc1 $f23,184(%[p])\n"
+        "sdc1 $f24,192(%[p])\n"  "sdc1 $f25,200(%[p])\n"  "sdc1 $f26,208(%[p])\n"  "sdc1 $f27,216(%[p])\n"
+        "sdc1 $f28,224(%[p])\n"  "sdc1 $f29,232(%[p])\n"  "sdc1 $f30,240(%[p])\n"  "sdc1 $f31,248(%[p])\n"
+        "cfc1 %[fcsr], $31\n"
+        "sw %[fcsr], 256(%[p])\n"
+        "mtc0 %[st], $12\n"
+        "nop; nop; nop; nop\n"
+        ".set pop\n"
+        : [st] "=&r"(st), [st_fp] "=&r"(st_fp), [fcsr] "=&r"(fcsr)
+        : [p] "r"(p), [mask] "r"((1u << 29) | (1u << 26))
+        : "memory");
+}
+
+void fpu_restore(const uint8_t* p) {
+    uint32_t st = 0, st_fp = 0, fcsr = 0;
+    asm volatile(
+        ".set push\n"
+        ".set hardfloat\n"
+        ".set fp=64\n"
+        "mfc0 %[st], $12\n"
+        "or %[st_fp], %[st], %[mask]\n"
+        "mtc0 %[st_fp], $12\n"
+        "nop; nop; nop; nop\n"
+        "ldc1 $f0,   0(%[p])\n"  "ldc1 $f1,   8(%[p])\n"  "ldc1 $f2,  16(%[p])\n"  "ldc1 $f3,  24(%[p])\n"
+        "ldc1 $f4,  32(%[p])\n"  "ldc1 $f5,  40(%[p])\n"  "ldc1 $f6,  48(%[p])\n"  "ldc1 $f7,  56(%[p])\n"
+        "ldc1 $f8,  64(%[p])\n"  "ldc1 $f9,  72(%[p])\n"  "ldc1 $f10, 80(%[p])\n"  "ldc1 $f11, 88(%[p])\n"
+        "ldc1 $f12, 96(%[p])\n"  "ldc1 $f13,104(%[p])\n"  "ldc1 $f14,112(%[p])\n"  "ldc1 $f15,120(%[p])\n"
+        "ldc1 $f16,128(%[p])\n"  "ldc1 $f17,136(%[p])\n"  "ldc1 $f18,144(%[p])\n"  "ldc1 $f19,152(%[p])\n"
+        "ldc1 $f20,160(%[p])\n"  "ldc1 $f21,168(%[p])\n"  "ldc1 $f22,176(%[p])\n"  "ldc1 $f23,184(%[p])\n"
+        "ldc1 $f24,192(%[p])\n"  "ldc1 $f25,200(%[p])\n"  "ldc1 $f26,208(%[p])\n"  "ldc1 $f27,216(%[p])\n"
+        "ldc1 $f28,224(%[p])\n"  "ldc1 $f29,232(%[p])\n"  "ldc1 $f30,240(%[p])\n"  "ldc1 $f31,248(%[p])\n"
+        "lw %[fcsr], 256(%[p])\n"
+        "ctc1 %[fcsr], $31\n"
+        "mtc0 %[st], $12\n"
+        "nop; nop; nop; nop\n"
+        ".set pop\n"
+        : [st] "=&r"(st), [st_fp] "=&r"(st_fp), [fcsr] "=&r"(fcsr)
+        : [p] "r"(p), [mask] "r"((1u << 29) | (1u << 26))
+        : "memory");
+}
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
+    if (g_current_ctx && g_current_ctx != ctx) {
+        fpu_save(g_current_ctx->fpu);
+        g_current_ctx->fpu_valid = 1;
+    }
+    if (ctx != g_current_ctx) {
+        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
+        else fpu_restore(g_zero_fpu);
+    }
+    g_current_ctx = ctx;
     g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
     g_current_aspace = aspace;
     aspace_switch(aspace);

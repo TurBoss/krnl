@@ -263,7 +263,8 @@ void init_aarch64_mmu() {
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
     asm volatile("msr sctlr_el1, %0" : : "r"(sctlr));
-    asm volatile("msr cpacr_el1, xzr; isb" ::: "memory");
+    const uint64_t cpacr = (3ULL << 20); // FPEN = 0b11: enable EL0/EL1 hardware FP/SIMD
+    asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
 }
 
 hal::AspaceId aspace_create() {
@@ -360,6 +361,68 @@ struct TrapFrame {
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame* g_current_task[hal::kMaxCpus]{};
+hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
+alignas(16) const uint8_t g_zero_fpu[544]{};
+
+void fpu_save(uint8_t* p) {
+    uint64_t fpcr = 0, fpsr = 0;
+    asm volatile(
+        ".arch_extension fp\n"
+        "stp q0,  q1,  [%[p], #0]\n"
+        "stp q2,  q3,  [%[p], #32]\n"
+        "stp q4,  q5,  [%[p], #64]\n"
+        "stp q6,  q7,  [%[p], #96]\n"
+        "stp q8,  q9,  [%[p], #128]\n"
+        "stp q10, q11, [%[p], #160]\n"
+        "stp q12, q13, [%[p], #192]\n"
+        "stp q14, q15, [%[p], #224]\n"
+        "stp q16, q17, [%[p], #256]\n"
+        "stp q18, q19, [%[p], #288]\n"
+        "stp q20, q21, [%[p], #320]\n"
+        "stp q22, q23, [%[p], #352]\n"
+        "stp q24, q25, [%[p], #384]\n"
+        "stp q26, q27, [%[p], #416]\n"
+        "stp q28, q29, [%[p], #448]\n"
+        "stp q30, q31, [%[p], #480]\n"
+        "mrs %[fpcr], fpcr\n"
+        "mrs %[fpsr], fpsr\n"
+        "str %[fpcr], [%[p], #512]\n"
+        "str %[fpsr], [%[p], #520]\n"
+        ".arch_extension nofp\n"
+        : [fpcr] "=&r"(fpcr), [fpsr] "=&r"(fpsr)
+        : [p] "r"(p)
+        : "memory");
+}
+
+void fpu_restore(const uint8_t* p) {
+    uint64_t fpcr = 0, fpsr = 0;
+    asm volatile(
+        ".arch_extension fp\n"
+        "ldp q0,  q1,  [%[p], #0]\n"
+        "ldp q2,  q3,  [%[p], #32]\n"
+        "ldp q4,  q5,  [%[p], #64]\n"
+        "ldp q6,  q7,  [%[p], #96]\n"
+        "ldp q8,  q9,  [%[p], #128]\n"
+        "ldp q10, q11, [%[p], #160]\n"
+        "ldp q12, q13, [%[p], #192]\n"
+        "ldp q14, q15, [%[p], #224]\n"
+        "ldp q16, q17, [%[p], #256]\n"
+        "ldp q18, q19, [%[p], #288]\n"
+        "ldp q20, q21, [%[p], #320]\n"
+        "ldp q22, q23, [%[p], #352]\n"
+        "ldp q24, q25, [%[p], #384]\n"
+        "ldp q26, q27, [%[p], #416]\n"
+        "ldp q28, q29, [%[p], #448]\n"
+        "ldp q30, q31, [%[p], #480]\n"
+        "ldr %[fpcr], [%[p], #512]\n"
+        "ldr %[fpsr], [%[p], #520]\n"
+        "msr fpcr, %[fpcr]\n"
+        "msr fpsr, %[fpsr]\n"
+        ".arch_extension nofp\n"
+        : [fpcr] "=&r"(fpcr), [fpsr] "=&r"(fpsr)
+        : [p] "r"(p)
+        : "memory");
+}
 hal::AspaceId g_current_aspace[hal::kMaxCpus]{};
 
 uint64_t rtc_read_epoch() {
@@ -428,6 +491,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
+    ctx->fpu_valid = 0;
     f->x[0] = arg0;
     f->sp_el0 = user_sp;
     f->elr_el1 = entry;
@@ -442,6 +506,15 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
+    if (g_current_ctx[cpu] && g_current_ctx[cpu] != ctx) {
+        fpu_save(g_current_ctx[cpu]->fpu);
+        g_current_ctx[cpu]->fpu_valid = 1;
+    }
+    if (ctx != g_current_ctx[cpu]) {
+        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
+        else fpu_restore(g_zero_fpu);
+    }
+    g_current_ctx[cpu] = ctx;
     g_current_task[cpu] = reinterpret_cast<TrapFrame*>(ctx->storage);
     g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
@@ -567,7 +640,8 @@ extern "C" [[noreturn]] void hal_secondary_main(uintptr_t entry_ptr) {
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
     asm volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
-    asm volatile("msr cpacr_el1, xzr; isb" ::: "memory");
+    const uint64_t cpacr = (3ULL << 20); // FPEN = 0b11: enable EL0/EL1 hardware FP/SIMD
+    asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
 
     asm volatile("msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
     mmio_write32(kGicdIsenabler, (1u << kIpiSgi) | (1u << kTimerIrq));

@@ -474,11 +474,12 @@ void init_paging() {
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     uint64_t cr0 = 0;
     asm volatile("mov %%cr0, %0" : "=r"(cr0));
-    cr0 |= (1ULL << 16) | (1ULL << 3); // CR0.WP (CoW/RO in Ring 0) | CR0.TS (trap FPU/SIMD leaks)
+    cr0 &= ~((1ULL << 2) | (1ULL << 3)); // clear EM, TS
+    cr0 |= (1ULL << 16) | (1ULL << 5) | (1ULL << 1); // CR0.WP | CR0.NE | CR0.MP
     asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
     uint64_t cr4 = 0;
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
-    cr4 |= (1ULL << 7); // CR4.PGE (preserve kernel global TLB entries across CR3 switches)
+    cr4 |= (1ULL << 7) | (1ULL << 9) | (1ULL << 10); // CR4.PGE | OSFXSR | OSXMMEXCPT
     if (has_pcid) {
         cr4 |= (1ULL << 17); // CR4.PCIDE (zero-flush CR3 switch via PCID + NOFLUSH bit 63)
         g_pcid_enabled = true;
@@ -492,6 +493,7 @@ void init_paging() {
         if (b7 & (1u << 20)) cr4 |= (1ULL << 21); // CR4.SMAP
     }
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    asm volatile("fninit" ::: "memory");
     g_loaded_aspace[0] = 0;
 }
 
@@ -922,6 +924,9 @@ struct TrapFrame64 {
 
 static_assert(sizeof(TrapFrame64) <= sizeof(hal::TaskContext), "TaskContext too small");
 TrapFrame64* g_current_task[hal::kMaxCpus]{};
+hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
+alignas(16) uint8_t g_zero_fxsave[512]{};
+bool g_zero_fxsave_ready = false;
 hal::AspaceId g_current_aspace[hal::kMaxCpus] = {
     hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace,
     hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace,
@@ -931,10 +936,11 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame64); ++i) bytes[i] = 0;
+    ctx->fpu_valid = 0;
     f->rip = static_cast<uint64_t>(entry);
     f->cs = 0x23;
     f->rflags = 0x00000202;
-    f->rsp = static_cast<uint64_t>(user_sp);
+    f->rsp = (static_cast<uint64_t>(user_sp) & ~0xFULL) - 8ULL;
     f->ss = 0x1B;
     f->rdi = static_cast<uint64_t>(arg0);
 }
@@ -955,6 +961,23 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     const uint32_t cpu = current_cpu_id();
+    if (!g_zero_fxsave_ready) {
+        g_zero_fxsave_ready = true;
+        asm volatile("fninit; fxsave64 %0" : "=m"(g_zero_fxsave) :: "memory");
+        for (size_t i = 160; i < 416; ++i) g_zero_fxsave[i] = 0;
+    }
+    if (g_current_ctx[cpu] && g_current_ctx[cpu] != ctx) {
+        asm volatile("fxsave64 %0" : "=m"(*g_current_ctx[cpu]->fpu) :: "memory");
+        g_current_ctx[cpu]->fpu_valid = 1;
+    }
+    if (ctx != g_current_ctx[cpu]) {
+        if (ctx->fpu_valid) {
+            asm volatile("fxrstor64 %0" : : "m"(*ctx->fpu) : "memory");
+        } else {
+            asm volatile("fxrstor64 %0" : : "m"(g_zero_fxsave) : "memory");
+        }
+    }
+    g_current_ctx[cpu] = ctx;
     g_current_task[cpu] = reinterpret_cast<TrapFrame64*>(ctx->storage);
     g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
@@ -1239,6 +1262,14 @@ void early_fb_putc(char c) {
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId)) {
     hal_gdt_flush(reinterpret_cast<uint64_t>(&g_gdt_ptr));
     asm volatile("lidt %0" : : "m"(g_idt_ptr));
+    uint64_t cr0 = 0, cr4 = 0;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 = (cr0 & ~((1ULL << 2) | (1ULL << 3))) | (1ULL << 16) | (1ULL << 5) | (1ULL << 1);
+    asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 9) | (1ULL << 10);
+    asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    asm volatile("fninit");
     init_lapic();
     const uint32_t cpu = current_cpu_id();
     const uint16_t tss_sel = static_cast<uint16_t>(0x28u + cpu * 0x10u);

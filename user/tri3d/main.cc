@@ -1,6 +1,7 @@
 #include "abi/drm.h"
 #include "abi/endian.h"
 #include "abi/input.h"
+#include "common/math.h"
 #include "common/ring_client.h"
 
 namespace {
@@ -11,31 +12,6 @@ uintptr_t shm_va() {
 #else
     return 0x10120000U;
 #endif
-}
-
-// Quarter-wave sine table (0..64 -> 0..pi/2) in Q12 fixed point (4096 = 1.0).
-constexpr int16_t kSinQ12[65] = {
-       0,  101,  201,  301,  401,  501,  601,  700,
-     799,  897,  995, 1092, 1189, 1285, 1380, 1474,
-    1567, 1660, 1751, 1842, 1931, 2019, 2106, 2191,
-    2275, 2358, 2439, 2519, 2598, 2675, 2750, 2824,
-    2896, 2967, 3035, 3102, 3166, 3229, 3290, 3349,
-    3406, 3461, 3513, 3564, 3612, 3659, 3703, 3745,
-    3784, 3822, 3857, 3889, 3920, 3948, 3973, 3996,
-    4017, 4036, 4052, 4065, 4076, 4085, 4091, 4095,
-    4096,
-};
-
-int32_t isin_q12(uint32_t angle) {
-    const uint32_t a = angle & 255u;
-    if (a <= 64u)  return kSinQ12[a];
-    if (a <= 128u) return kSinQ12[128u - a];
-    if (a <= 192u) return -kSinQ12[a - 128u];
-    return -kSinQ12[256u - a];
-}
-
-int32_t icos_q12(uint32_t angle) {
-    return isin_q12(angle + 64u);
 }
 
 bool drm_call(abi::IoRing& ring, int32_t drm_fd, uint32_t shm_id, char* shm_buf,
@@ -244,35 +220,44 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         push_u32(target);
         push_u32(3u);
 
+        const float fcx = static_cast<float>(cx);
+        const float fcy = static_cast<float>(cy);
+        const float fr1 = static_cast<float>(rad1);
+        const float fr2 = static_cast<float>(rad2);
+        const float fr3 = static_cast<float>(rad3);
+        const float forb = static_cast<float>(orb);
+        const float t = static_cast<float>(frame);
+        constexpr float kStep120 = usr::kTwoPi / 3.0f;
+
         // Triangle 1: large RGB rainbow rotating clockwise
-        const uint32_t a1 = (frame * 2u) & 255u;
+        const float a1 = t * 0.045f;
         for (uint32_t k = 0; k < 3u; ++k) {
-            const uint32_t ang = (a1 + k * 85u) & 255u;
-            const int32_t vx = static_cast<int32_t>(cx) + (rad1 * icos_q12(ang)) / 4096;
-            const int32_t vy = static_cast<int32_t>(cy) + (rad1 * isin_q12(ang)) / 4096;
+            const float ang = a1 + static_cast<float>(k) * kStep120;
+            const int32_t vx = static_cast<int32_t>(fcx + fr1 * usr::cosf(ang));
+            const int32_t vy = static_cast<int32_t>(fcy + fr1 * usr::sinf(ang));
             const uint32_t col = (k == 0) ? 0x00FF2020u : (k == 1 ? 0x0020FF40u : 0x002060FFu);
             push_vtx(vx, vy, col);
         }
 
         // Triangle 2: medium CMY triangle counter-rotating
-        const uint32_t a2 = (256u - ((frame * 3u) & 255u)) & 255u;
+        const float a2 = -t * 0.07f;
         for (uint32_t k = 0; k < 3u; ++k) {
-            const uint32_t ang = (a2 + k * 85u) & 255u;
-            const int32_t vx = static_cast<int32_t>(cx) + (rad2 * icos_q12(ang)) / 4096;
-            const int32_t vy = static_cast<int32_t>(cy) + (rad2 * isin_q12(ang)) / 4096;
+            const float ang = a2 + static_cast<float>(k) * kStep120;
+            const int32_t vx = static_cast<int32_t>(fcx + fr2 * usr::cosf(ang));
+            const int32_t vy = static_cast<int32_t>(fcy + fr2 * usr::sinf(ang));
             const uint32_t col = (k == 0) ? 0x0000FFFFu : (k == 1 ? 0x00FF00FFu : 0x00FFFF00u);
             push_vtx(vx, vy, col);
         }
 
         // Triangle 3: orbiting gold/violet/aqua triangle
-        const uint32_t oa = (frame * 3u) & 255u;
-        const int32_t ox = static_cast<int32_t>(cx) + (orb * icos_q12(oa)) / 4096;
-        const int32_t oy = static_cast<int32_t>(cy) + (orb * isin_q12(oa)) / 4096;
-        const uint32_t a3 = (frame * 5u) & 255u;
+        const float oa = t * 0.06f;
+        const float ox = fcx + forb * usr::cosf(oa);
+        const float oy = fcy + forb * usr::sinf(oa);
+        const float a3 = t * 0.12f;
         for (uint32_t k = 0; k < 3u; ++k) {
-            const uint32_t ang = (a3 + k * 85u) & 255u;
-            const int32_t vx = ox + (rad3 * icos_q12(ang)) / 4096;
-            const int32_t vy = oy + (rad3 * isin_q12(ang)) / 4096;
+            const float ang = a3 + static_cast<float>(k) * kStep120;
+            const int32_t vx = static_cast<int32_t>(ox + fr3 * usr::cosf(ang));
+            const int32_t vy = static_cast<int32_t>(oy + fr3 * usr::sinf(ang));
             const uint32_t col = (k == 0) ? 0x00FFD020u : (k == 1 ? 0x00A020FFu : 0x0020FFE0u);
             push_vtx(vx, vy, col);
         }

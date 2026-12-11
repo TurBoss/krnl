@@ -12,8 +12,8 @@ ifeq ($(ARCH),riscv64)
   TRIPLE      := riscv64-unknown-none-elf
   USER_TRIPLE := riscv64-unknown-none-elf
   ARCHFLAGS       := -march=rv64imac -mabi=lp64 -mcmodel=medany
-  USER_AFLAGS     := -march=rv64imac -mabi=lp64 -mcmodel=medany
-  USER_PIE_AFLAGS := -march=rv64imac -mabi=lp64 -mcmodel=medany
+  USER_AFLAGS     := -march=rv64imafdc -mabi=lp64d -mcmodel=medany
+  USER_PIE_AFLAGS := -march=rv64imafdc -mabi=lp64d -mcmodel=medany
   USER_LD     := user/user64.ld
   QEMU        := qemu-system-riscv64
   QEMUFLAGS   := -machine virt -smp 2 -nographic -bios default -m 128M \
@@ -27,8 +27,8 @@ else ifeq ($(ARCH),aarch64)
   TRIPLE      := aarch64-unknown-none-elf
   USER_TRIPLE := aarch64-unknown-none-elf
   ARCHFLAGS       := -mcpu=cortex-a57 -mgeneral-regs-only
-  USER_AFLAGS     := -mcpu=cortex-a57 -mgeneral-regs-only
-  USER_PIE_AFLAGS := -mcpu=cortex-a57 -mgeneral-regs-only
+  USER_AFLAGS     := -mcpu=cortex-a57
+  USER_PIE_AFLAGS := -mcpu=cortex-a57
   USER_LD     := user/user64.ld
   QEMU        := qemu-system-aarch64
   QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp 2 -nographic -m 128M \
@@ -42,8 +42,8 @@ else ifeq ($(ARCH),x86)
   TRIPLE      := i686-unknown-none-elf
   USER_TRIPLE := i686-unknown-none-elf
   ARCHFLAGS       := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
-  USER_AFLAGS     := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
-  USER_PIE_AFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  USER_AFLAGS     := -march=i686 -mno-mmx -mno-sse -mno-sse2
+  USER_PIE_AFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-i386
   QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M \
@@ -56,8 +56,8 @@ else ifeq ($(ARCH),ppc32)
   TRIPLE      := powerpc-unknown-none-elf
   USER_TRIPLE := powerpc-unknown-none-elf
   ARCHFLAGS       := -mcpu=7400 -msoft-float -mbig-endian
-  USER_AFLAGS     := -mcpu=7400 -msoft-float -mbig-endian
-  USER_PIE_AFLAGS := -mcpu=7400 -msoft-float -mbig-endian
+  USER_AFLAGS     := -mcpu=7400 -mno-altivec -mbig-endian
+  USER_PIE_AFLAGS := -mcpu=7400 -mno-altivec -mbig-endian
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-ppc
   QEMUFLAGS   := -machine mac99 -nographic -m 128M \
@@ -70,8 +70,8 @@ else ifeq ($(ARCH),mips64)
   TRIPLE      := mips64-unknown-none-elf
   USER_TRIPLE := mips64-unknown-none-elf
   ARCHFLAGS       := -march=mips4 -mabi=64 -msoft-float -EB -mno-abicalls -G 0
-  USER_AFLAGS     := -march=mips4 -mabi=64 -msoft-float -EB -mno-abicalls -G 0
-  USER_PIE_AFLAGS := -march=mips4 -mabi=64 -msoft-float -EB -G 0
+  USER_AFLAGS     := -march=mips4 -mabi=64 -mhard-float -EB -mno-abicalls -G 0
+  USER_PIE_AFLAGS := -march=mips4 -mabi=64 -mhard-float -EB -G 0
   USER_LD     := user/user64.ld
   GXEMUL      := gxemul
   GXEMULFLAGS := -E sgi -e ip32 -M 64 -q
@@ -80,8 +80,8 @@ else ifeq ($(ARCH),x86_64)
   TRIPLE      := x86_64-unknown-windows
   USER_TRIPLE := x86_64-unknown-none-elf
   ARCHFLAGS       := -mno-red-zone -mno-stack-arg-probe -mno-mmx -mno-sse -mno-sse2 -msoft-float
-  USER_AFLAGS     := -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float -mcmodel=large
-  USER_PIE_AFLAGS := -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -msoft-float -mcmodel=small
+  USER_AFLAGS     := -mno-red-zone -mcmodel=large
+  USER_PIE_AFLAGS := -mno-red-zone -mcmodel=small
   USER_LD     := user/user64.ld
   OVMF        ?= /usr/share/qemu/edk2-x86_64-code.fd
   QEMU        := qemu-system-x86_64
@@ -768,7 +768,7 @@ $(USER_DIR)/fbterm.elf: user/fbterm/main.cc include/abi/drm.h include/abi/input.
 	$(CXX) $(USER_CXXFLAGS) -c user/fbterm/main.cc -o $(USER_DIR)/fbterm.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbterm.o $(USER_LIB)
 
-$(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/math.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/tri3d/main.cc -o $(USER_DIR)/tri3d.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tri3d.o $(USER_LIB)

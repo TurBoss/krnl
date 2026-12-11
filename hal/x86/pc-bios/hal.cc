@@ -366,8 +366,10 @@ void init_paging_pse() {
         "or %1, %%eax\n"
         "mov %%eax, %%cr4\n"
         "mov %%cr0, %%eax\n"
-        "or $0x8001000C, %%eax\n"
+        "and $0xFFFFFFF3, %%eax\n"
+        "or $0x80010022, %%eax\n"
         "mov %%eax, %%cr0\n"
+        "fninit\n"
         : : "r"(pd_phys), "r"(cr4_bits) : "eax", "memory");
     g_loaded_aspace = 0;
 }
@@ -634,12 +636,14 @@ struct TrapFrame {
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 TrapFrame* g_current_task = nullptr;
+hal::TaskContext* g_current_ctx = nullptr;
 hal::AspaceId g_current_aspace = hal::kInvalidAspace;
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
+    ctx->fpu_valid = 0;
     uint32_t stack_frame[2] = {0, static_cast<uint32_t>(arg0)};
     const uint32_t sp = static_cast<uint32_t>(user_sp) - sizeof(stack_frame);
     copy_to_user(sp, stack_frame, sizeof(stack_frame));
@@ -665,6 +669,18 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
 }
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
+    if (g_current_ctx && g_current_ctx != ctx) {
+        asm volatile("fnsave %0" : "=m"(*g_current_ctx->fpu) :: "memory");
+        g_current_ctx->fpu_valid = 1;
+    }
+    if (ctx != g_current_ctx) {
+        if (ctx->fpu_valid) {
+            asm volatile("frstor %0" : : "m"(*ctx->fpu) : "memory");
+        } else {
+            asm volatile("fninit" ::: "memory");
+        }
+    }
+    g_current_ctx = ctx;
     g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
     g_current_aspace = aspace;
     aspace_switch(aspace);

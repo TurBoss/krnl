@@ -137,11 +137,12 @@ hal_enter_user_mode_asm:
     csrw sscratch, a2
     csrw sepc, a0
 
-    /* Clear SPP (bit 8 -> U-mode), set SPIE (bit 5 -> enable interrupts on sret) */
+    /* Clear SPP (bit 8 -> U-mode), set SPIE (bit 5) and FS=Initial (bit 13 -> FPU enabled) */
     csrr t0, sstatus
-    li t1, ~(1 << 8)
+    li t1, ~((1 << 8) | (3 << 13))
     and t0, t0, t1
-    ori t0, t0, (1 << 5)
+    li t1, (1 << 5) | (1 << 13)
+    or t0, t0, t1
     csrw sstatus, t0
 
     mv sp, a1

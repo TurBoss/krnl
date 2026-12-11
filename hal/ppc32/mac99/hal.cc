@@ -357,10 +357,11 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
+    ctx->fpu_valid = 0;
     f->r[1] = static_cast<uint32_t>(user_sp);
     f->r[3] = static_cast<uint32_t>(arg0);
     f->srr0 = static_cast<uint32_t>(entry);
-    f->srr1 = 0x0000D030u; // EE | PR | ME | IR | DR
+    f->srr1 = 0x0000F030u; // EE | PR | FP | ME | IR | DR
 }
 
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
@@ -369,7 +370,68 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
 
 void task_grant_io(hal::TaskContext*) {}
 
+hal::TaskContext* g_current_ctx = nullptr;
+alignas(16) const uint8_t g_zero_fpu[544]{};
+
+void fpu_save(uint8_t* p) {
+    uint32_t msr = 0, msr_fp = 0;
+    asm volatile(
+        "mfmsr %[msr]\n"
+        "ori %[msr_fp], %[msr], 0x2000\n"
+        "mtmsr %[msr_fp]\n"
+        "isync\n"
+        "stfd 0,   0(%[p])\n"  "stfd 1,   8(%[p])\n"  "stfd 2,  16(%[p])\n"  "stfd 3,  24(%[p])\n"
+        "stfd 4,  32(%[p])\n"  "stfd 5,  40(%[p])\n"  "stfd 6,  48(%[p])\n"  "stfd 7,  56(%[p])\n"
+        "stfd 8,  64(%[p])\n"  "stfd 9,  72(%[p])\n"  "stfd 10, 80(%[p])\n"  "stfd 11, 88(%[p])\n"
+        "stfd 12, 96(%[p])\n"  "stfd 13,104(%[p])\n"  "stfd 14,112(%[p])\n"  "stfd 15,120(%[p])\n"
+        "stfd 16,128(%[p])\n"  "stfd 17,136(%[p])\n"  "stfd 18,144(%[p])\n"  "stfd 19,152(%[p])\n"
+        "stfd 20,160(%[p])\n"  "stfd 21,168(%[p])\n"  "stfd 22,176(%[p])\n"  "stfd 23,184(%[p])\n"
+        "stfd 24,192(%[p])\n"  "stfd 25,200(%[p])\n"  "stfd 26,208(%[p])\n"  "stfd 27,216(%[p])\n"
+        "stfd 28,224(%[p])\n"  "stfd 29,232(%[p])\n"  "stfd 30,240(%[p])\n"  "stfd 31,248(%[p])\n"
+        "mffs 0\n"
+        "stfd 0, 256(%[p])\n"
+        "lfd 0, 0(%[p])\n"
+        "mtmsr %[msr]\n"
+        "isync\n"
+        : [msr] "=&r"(msr), [msr_fp] "=&r"(msr_fp)
+        : [p] "b"(p)
+        : "memory");
+}
+
+void fpu_restore(const uint8_t* p) {
+    uint32_t msr = 0, msr_fp = 0;
+    asm volatile(
+        "mfmsr %[msr]\n"
+        "ori %[msr_fp], %[msr], 0x2000\n"
+        "mtmsr %[msr_fp]\n"
+        "isync\n"
+        "lfd 0, 256(%[p])\n"
+        "mtfsf 0xFF, 0\n"
+        "lfd 0,   0(%[p])\n"  "lfd 1,   8(%[p])\n"  "lfd 2,  16(%[p])\n"  "lfd 3,  24(%[p])\n"
+        "lfd 4,  32(%[p])\n"  "lfd 5,  40(%[p])\n"  "lfd 6,  48(%[p])\n"  "lfd 7,  56(%[p])\n"
+        "lfd 8,  64(%[p])\n"  "lfd 9,  72(%[p])\n"  "lfd 10, 80(%[p])\n"  "lfd 11, 88(%[p])\n"
+        "lfd 12, 96(%[p])\n"  "lfd 13,104(%[p])\n"  "lfd 14,112(%[p])\n"  "lfd 15,120(%[p])\n"
+        "lfd 16,128(%[p])\n"  "lfd 17,136(%[p])\n"  "lfd 18,144(%[p])\n"  "lfd 19,152(%[p])\n"
+        "lfd 20,160(%[p])\n"  "lfd 21,168(%[p])\n"  "lfd 22,176(%[p])\n"  "lfd 23,184(%[p])\n"
+        "lfd 24,192(%[p])\n"  "lfd 25,200(%[p])\n"  "lfd 26,208(%[p])\n"  "lfd 27,216(%[p])\n"
+        "lfd 28,224(%[p])\n"  "lfd 29,232(%[p])\n"  "lfd 30,240(%[p])\n"  "lfd 31,248(%[p])\n"
+        "mtmsr %[msr]\n"
+        "isync\n"
+        : [msr] "=&r"(msr), [msr_fp] "=&r"(msr_fp)
+        : [p] "b"(p)
+        : "memory");
+}
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
+    if (g_current_ctx && g_current_ctx != ctx) {
+        fpu_save(g_current_ctx->fpu);
+        g_current_ctx->fpu_valid = 1;
+    }
+    if (ctx != g_current_ctx) {
+        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
+        else fpu_restore(g_zero_fpu);
+    }
+    g_current_ctx = ctx;
     g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
     g_current_aspace = aspace;
     aspace_switch(aspace);
