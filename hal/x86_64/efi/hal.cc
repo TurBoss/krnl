@@ -183,14 +183,14 @@ void probe_acpi_madt(EfiSystemTable* st) {
     if (rev >= 2) {
         uint64_t xsdt_pa = 0;
         for (int i = 0; i < 8; ++i) xsdt_pa |= static_cast<uint64_t>(rsdp[24 + i]) << (i * 8);
-        if (xsdt_pa != 0 && xsdt_pa < 0x100000000ULL) {
+        if (xsdt_pa != 0 && xsdt_pa < 0x1000000000ULL) {
             const auto* xsdt = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(xsdt_pa));
             uint32_t len = 0;
             for (int i = 0; i < 4; ++i) len |= static_cast<uint32_t>(xsdt[4 + i]) << (i * 8);
             for (uint32_t off = 36; off + 8 <= len; off += 8) {
                 uint64_t pa = 0;
                 for (int i = 0; i < 8; ++i) pa |= static_cast<uint64_t>(xsdt[off + i]) << (i * 8);
-                if (pa != 0 && pa < 0x100000000ULL) {
+                if (pa != 0 && pa < 0x1000000000ULL) {
                     const auto* h = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
                     if (h[0] == 'A' && h[1] == 'P' && h[2] == 'I' && h[3] == 'C') { madt = h; break; }
                 }
@@ -393,16 +393,30 @@ void init_paging() {
     asm volatile("rdmsr" : "=a"(efer_lo), "=d"(efer_hi) : "c"(0xC0000080u));
     g_nxe_enabled = (efer_lo & (1u << 11)) != 0;
 
-    // Probe CPUID.01H for PCID (ECX[17]); PGE (EDX[13]) is architectural on x86_64.
+    // Probe CPUID.01H for PCID (ECX[17]) and CPUID.80000001H for 1 GiB pages (EDX[26]).
     uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
     asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
     const bool has_pcid = (ecx & (1u << 17)) != 0;
+    uint32_t eeax = 0x80000000u, eebx = 0, eecx = 0, eedx = 0;
+    asm volatile("cpuid" : "+a"(eeax), "=b"(eebx), "=c"(eecx), "=d"(eedx));
+    bool has_1g = false;
+    if (eeax >= 0x80000001u) {
+        eeax = 0x80000001u; eebx = eecx = eedx = 0;
+        asm volatile("cpuid" : "+a"(eeax), "=b"(eebx), "=c"(eecx), "=d"(eedx));
+        has_1g = (eedx & (1u << 26)) != 0;
+    }
 
     g_kern_pml4[0] = reinterpret_cast<uint64_t>(&g_kern_pdpt[0]) | kPresent | kRw;
     for (uint64_t g = 0; g < 4; ++g) {
         g_kern_pdpt[g] = reinterpret_cast<uint64_t>(&g_kern_pd[g][0]) | kPresent | kRw;
         for (uint64_t i = 0; i < 512; ++i) {
             g_kern_pd[g][i] = ((g << 30) | (i << 21)) | kPresent | kRw | kPs2M | kGlobal;
+        }
+    }
+    // Identity-map [4 GiB, 64 GiB) via 1 GiB global pages for >4 GiB RAM, ACPI, and PCIe64/GOP BARs.
+    if (has_1g) {
+        for (uint64_t g = 4; g < 64; ++g) {
+            g_kern_pdpt[g] = (g << 30) | kPresent | kRw | kPs2M | kGlobal;
         }
     }
     // Mark Local APIC (0xFEE00000) and IOAPIC (0xFEC00000) 2 MiB MMIO windows uncacheable (PCD).
@@ -910,14 +924,35 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
         if (bs->get_memory_map(&map_size, g_efi_mmap_buf, &map_key, &desc_size, &desc_version) == 0) {
             if (bs->exit_boot_services(image_handle, map_key) == 0) {
                 g_mem_region_count = 0;
+                // Pass 1: collect < 4 GiB conventional RAM first so DMA & AP trampoline stay < 4 GiB.
                 for (uint64_t off = 0;
                      desc_size > 0 && off + desc_size <= map_size && g_mem_region_count < hal::kMaxMemRegions;
                      off += desc_size) {
                     const auto* d = reinterpret_cast<const EfiMemoryDescriptor*>(g_efi_mmap_buf + off);
-                    if (d->type == 7 && d->number_of_pages > 0 && d->physical_start >= 0x100000ULL) {
+                    if (d->type == 7 && d->number_of_pages > 0 &&
+                        d->physical_start >= 0x100000ULL && d->physical_start < 0x100000000ULL) {
+                        uint64_t sz = d->number_of_pages * 4096ULL;
+                        if (d->physical_start + sz > 0x100000000ULL) sz = 0x100000000ULL - d->physical_start;
                         g_mem_regions[g_mem_region_count++] = hal::MemRegion{
                             .base = d->physical_start,
-                            .size = d->number_of_pages * 4096ULL,
+                            .size = sz,
+                            .kind = hal::kMemUsable,
+                            .reserved = 0,
+                        };
+                    }
+                }
+                // Pass 2: record > 4 GiB conventional RAM (within [4 GiB, 64 GiB) identity map).
+                for (uint64_t off = 0;
+                     desc_size > 0 && off + desc_size <= map_size && g_mem_region_count < hal::kMaxMemRegions;
+                     off += desc_size) {
+                    const auto* d = reinterpret_cast<const EfiMemoryDescriptor*>(g_efi_mmap_buf + off);
+                    if (d->type == 7 && d->number_of_pages > 0 &&
+                        d->physical_start >= 0x100000000ULL && d->physical_start < 0x1000000000ULL) {
+                        uint64_t sz = d->number_of_pages * 4096ULL;
+                        if (d->physical_start + sz > 0x1000000000ULL) sz = 0x1000000000ULL - d->physical_start;
+                        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
+                            .base = d->physical_start,
+                            .size = sz,
                             .kind = hal::kMemUsable,
                             .reserved = 0,
                         };
@@ -1004,7 +1039,7 @@ uint32_t g_early_fb_x = 0;
 uint32_t g_early_fb_y = 0;
 
 void early_fb_putc(char c) {
-    if (g_gop_fb_phys == 0 || g_gop_fb_phys >= 0x100000000ULL ||
+    if (g_gop_fb_phys == 0 || g_gop_fb_phys >= 0x1000000000ULL ||
         g_gop_fb_w < 8 || g_gop_fb_h < 8 || g_gop_fb_pitch < g_gop_fb_w * 4u) {
         return;
     }
