@@ -2940,10 +2940,15 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.virtio     = d.virtio;
                 const bool is_ahci = (d.cls == abi::kPciClassStorage && d.sub == 0x06u && d.bar5_addr != 0);
                 const bool is_rtl_mmio = (d.vendor == abi::kPciVendRealtek && d.bar0_is_io && d.bar2_addr != 0);
+                const uint32_t virtio_bar = d.virtio.valid
+                    ? (d.virtio.bar_idx == 4 ? d.bar4_addr
+                        : (d.virtio.bar_idx == 2 ? d.bar2_addr
+                            : (d.virtio.bar_idx == 1 ? d.bar1_addr
+                                : (d.virtio.bar_idx == 5 ? d.bar5_addr : d.bar0_addr))))
+                    : 0u;
                 const uint32_t map_bar = is_ahci ? d.bar5_addr
                     : (is_rtl_mmio ? d.bar2_addr
-                        : ((d.virtio.valid && d.virtio.bar_idx == 4 && d.bar4_addr != 0)
-                            ? d.bar4_addr : (!d.bar0_is_io ? d.bar0_addr : 0u)));
+                        : (virtio_bar != 0 ? virtio_bar : (!d.bar0_is_io ? d.bar0_addr : 0u)));
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
                     const uint32_t need = is_rtl_mmio ? 0x07u
@@ -2963,7 +2968,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const hal::VirtAddr fb_va = use_hires
                         ? (g_boot->user_vbase + g_boot->user_vsize)
                         : (g_boot->user_vbase + 0x40000u);
-                    size_t fb_pages = 80u;
+                    size_t fb_pages = d.virtio.valid ? 4u : 80u;
                     if (use_hires) {
                         const uint32_t vram_bytes = (d.bar0_size != 0 && d.bar0_size < g_boot->fb_vsize)
                             ? d.bar0_size : g_boot->fb_vsize;

@@ -562,6 +562,17 @@ int32_t exec_drm_cs(fb::FbDev* dev, const uint8_t* cs, size_t cs_bytes) {
             if (w > 0 && h > 0 && static_cast<uint64_t>(w) * h <= words - 6u &&
                 resolve_surface(dev, arg(1), &tex) && tex.pixels &&
                 x + w <= tex.width && y + h <= tex.height) {
+                if (dev->hw_upload_tex && static_cast<uint64_t>(w) * h <= 512u) {
+                    uint32_t tmp[512];
+                    const uint32_t count = w * h;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        tmp[i] = arg(static_cast<uint16_t>(6u + i));
+                    }
+                    if (dev->hw_upload_tex(dev, tex.vram_off, tex.width, tex.height, x, y, w, h, tmp)) {
+                        off += static_cast<size_t>(words) * 4u;
+                        continue;
+                    }
+                }
                 for (uint32_t row = 0; row < h; ++row) {
                     volatile uint32_t* dst_row = tex.pixels + (y + row) * tex.stride + x;
                     for (uint32_t col = 0; col < w; ++col) {

@@ -13,6 +13,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxG400, probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200, probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG550, probe_matrox_mga_pci},
+    {abi::kPciVendVirtio, abi::kPciDevVirtioGpuModern, probe_virtio_gpu_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {

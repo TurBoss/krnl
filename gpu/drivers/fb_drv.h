@@ -47,12 +47,17 @@ struct FbDev {
                             int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
                             int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
                             int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) = nullptr;
+    // Optional hardware texture upload hook (used by VirtIO-GPU VirGL host textures).
+    bool (*hw_upload_tex)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                          uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                          const uint32_t* pixels) = nullptr;
     // Reserved for future full WARP / VirGL 3D command stream submission.
     bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
 };
 
 FbDev* probe_boot_fb(abi::IoRing& ring);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_fb(abi::IoRing& ring);
 
