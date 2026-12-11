@@ -231,6 +231,9 @@ $(TARGET): $(HAL_OBJS) $(KERN_LIB)
 run: $(TARGET) $(DISK_IMG)
 	$(QEMU) $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
 
+run-kvm: $(TARGET) $(DISK_IMG)
+	$(QEMU) -enable-kvm -cpu host $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
+
 else
 
 TARGET := $(BUILD_DIR)/krnl.elf

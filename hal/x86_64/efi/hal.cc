@@ -452,9 +452,61 @@ uint32_t detect_cpu_count() {
 
 uint64_t g_pit_ticks = 0;
 uint32_t g_pit_armed_delta = 0;
+uint64_t g_tsc_base = 0;
+uint64_t g_pit_per_tsc_fp32 = 0;
 const hal::KernelCallbacks* g_callbacks = nullptr;
 
-uint64_t timer_now() { return g_pit_ticks; }
+inline uint64_t rdtsc64() {
+    uint32_t lo = 0, hi = 0;
+    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+void calibrate_tsc() {
+    // 1. Prefer hypervisor paravirtualized TSC frequency leaf (CPUID 0x40000010, exact kHz on KVM).
+    uint32_t eax = 0x40000000u, ebx = 0, ecx = 0, edx = 0;
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    if (eax >= 0x40000010u && eax < 0x40010000u) {
+        uint32_t teax = 0x40000010u, tebx = 0, tecx = 0, tedx = 0;
+        asm volatile("cpuid" : "+a"(teax), "=b"(tebx), "=c"(tecx), "=d"(tedx));
+        if (teax >= 100000u) { // >= 100 MHz in kHz
+            const uint64_t tsc_hz = static_cast<uint64_t>(teax) * 1000ULL;
+            g_tsc_base = rdtsc64();
+            g_pit_per_tsc_fp32 = (kPitBaseHz << 32) / tsc_hz;
+            return;
+        }
+    }
+
+    // 2. Fallback: calibrate TSC against PIT channel 2 one-shot countdown (11932 ticks = 10 ms).
+    constexpr uint16_t kPitCh2 = 0x42;
+    constexpr uint16_t kPort61 = 0x61;
+    constexpr uint16_t kCalTicks = 11932;
+    const uint8_t p61 = static_cast<uint8_t>((inb(kPort61) & 0xFCu) | 0x01u); // gate2=1, speaker=0
+    outb(kPort61, static_cast<uint8_t>(p61 & ~0x01u)); // gate2=0
+    outb(kPitCmd, 0xB0u);                              // ch2, lobyte/hibyte, mode 0 (one-shot)
+    outb(kPitCh2, static_cast<uint8_t>(kCalTicks & 0xFFu));
+    outb(kPitCh2, static_cast<uint8_t>((kCalTicks >> 8) & 0xFFu));
+    outb(kPort61, p61);                                // gate2=1 starts countdown
+    const uint64_t t0 = rdtsc64();
+    for (uint32_t spin = 0; spin < 50000000u; ++spin) {
+        if ((inb(kPort61) & 0x20u) != 0) break;        // OUT2 goes high when count reaches 0
+    }
+    const uint64_t t1 = rdtsc64();
+    outb(kPort61, static_cast<uint8_t>(p61 & ~0x01u));
+    const uint64_t dt = (t1 > t0) ? (t1 - t0) : 0ULL;
+    if (dt >= 1000ULL) {
+        g_tsc_base = t1;
+        g_pit_per_tsc_fp32 = (static_cast<uint64_t>(kCalTicks) << 32) / dt;
+    }
+}
+
+uint64_t timer_now() {
+    if (g_pit_per_tsc_fp32 != 0) {
+        const uint64_t dt = rdtsc64() - g_tsc_base;
+        return static_cast<uint64_t>((static_cast<unsigned __int128>(dt) * g_pit_per_tsc_fp32) >> 32);
+    }
+    return g_pit_ticks;
+}
 
 void timer_set_next(uint64_t deadline_ticks) {
     if (current_cpu_id() != 0) {
@@ -464,7 +516,8 @@ void timer_set_next(uint64_t deadline_ticks) {
         lapic_w32(0x380, 100000u);     // Initial count (~10ms on QEMU LAPIC)
         return;
     }
-    uint64_t delta = (deadline_ticks > g_pit_ticks) ? (deadline_ticks - g_pit_ticks) : 1;
+    const uint64_t now = timer_now();
+    uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1;
     if (delta > 65535) delta = 65535;
     g_pit_armed_delta = static_cast<uint32_t>(delta);
     outb(kPitCmd, 0x30);
@@ -843,6 +896,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     serial_init();
     init_gdt_and_tss();
     init_paging();
+    calibrate_tsc();
     init_idt_and_pic();
     init_lapic();
 
