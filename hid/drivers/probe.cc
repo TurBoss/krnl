@@ -19,6 +19,9 @@ uint16_t parse_hex_n(const char* s, int digs) {
 } // namespace
 
 HidDev* probe_hid(abi::IoRing& ring) {
+    // 0. Prefer an already-running isolated USB HID driver (e.g. /ext2/drv/xhci-drv).
+    if (HidDev* ipc = probe_hid_ipc(ring)) return ipc;
+
     // 1. Scan /dev/pci for VirtIO-Input (1af4:1052).
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (pfd >= 0) {

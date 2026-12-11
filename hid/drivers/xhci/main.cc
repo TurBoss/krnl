@@ -83,10 +83,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     hid::xhci_slot_info(hdev, &kbd_slot, &mouse_slot);
 
     static constexpr char kDevPath[] = "/dev/xhci0";
+    static constexpr char kEvPath[]  = "/dev/xhci0/ev";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kDevPath),
                                                           sizeof(kDevPath) - 1, 0, 11));
-    if (ep < 0) {
+    const int32_t ep_ev = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                             reinterpret_cast<uintptr_t>(kEvPath),
+                                                             sizeof(kEvPath) - 1, 0, 12));
+    if (ep < 0 || ep_ev < 0) {
         drv_exit(ring, 4);
     }
 
@@ -98,6 +102,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     p = usr::append_uint(info, p, mouse_slot);
     p = usr::append_str(info, p, "\n");
     info[p] = '\0';
+
+    struct EvQueue {
+        abi::InputEvent buf[32]{};
+        size_t count = 0;
+    } evq{};
+    auto push_ev = [](void* ctx, const abi::InputEvent& ev) {
+        auto* q = static_cast<EvQueue*>(ctx);
+        if (q->count < 32) q->buf[q->count++] = ev;
+    };
+    const hid::EventSink sink{push_ev, push_ev, &evq};
 
     usr::ShmCache shm_cache{};
 #if __SIZEOF_POINTER__ == 8
@@ -113,7 +127,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uintptr_t reply_addr = 0;
     uint32_t reply_len = 0;
     for (;;) {
-        const int32_t r = usr::ipc_reply_and_recv(ring, static_cast<uint32_t>(ep), &msg,
+        const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg,
                                                   has_reply, reply_req_id, reply_status,
                                                   reply_addr, reply_len);
         has_reply = false;
@@ -121,11 +135,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         reply_len = 0;
         if (r <= 0) continue;
 
+        const int32_t msg_ep = static_cast<int32_t>(msg.reserved);
         int32_t status = abi::kErrOk;
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             status = 1;
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if (msg.file_offset >= p) {
+            if (msg_ep == ep_ev) {
+                if (hdev->poll_hw) hdev->poll_hw(hdev, ring, sink);
+                const size_t avail_bytes = evq.count * sizeof(abi::InputEvent);
+                const size_t n = (msg.len < avail_bytes) ? (msg.len - (msg.len % sizeof(abi::InputEvent))) : avail_bytes;
+                if (n > 0 && msg.shm_id != 0) {
+                    char* dst = shm_cache.map(ring, msg.shm_id);
+                    if (dst) {
+                        const auto* src = reinterpret_cast<const char*>(evq.buf);
+                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = src[i];
+                        const size_t popped = n / sizeof(abi::InputEvent);
+                        for (size_t i = popped; i < evq.count; ++i) evq.buf[i - popped] = evq.buf[i];
+                        evq.count -= popped;
+                        status = static_cast<int32_t>(n);
+                    } else {
+                        status = abi::kErrNoMem;
+                    }
+                } else {
+                    status = 0;
+                }
+            } else if (msg.file_offset >= p) {
                 status = 0;
             } else {
                 const size_t avail = p - msg.file_offset;
