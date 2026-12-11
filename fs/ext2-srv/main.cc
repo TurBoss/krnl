@@ -51,7 +51,7 @@ constexpr uint32_t kTftpDiskBlocks = 256; // 256 KiB TFTP diskless RAM-disk
 alignas(16) uint8_t g_mem_disk[kMemDiskBlocks * 1024];
 uint8_t* g_tftp_disk = nullptr;
 bool g_use_mem_disk = false;
-char g_ctl_resp[32] = "ok\n";
+char g_ctl_resp[96] = "ok\n";
 
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
     const int32_t fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenRead);
@@ -1180,6 +1180,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 while (clen > 0 && (cmd[clen - 1] == '\n' || cmd[clen - 1] == '\r')) --clen;
                 cmd[clen] = '\0';
                 bool ok_ctl = false;
+                bool custom_resp = false;
                 if (clen >= 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
                     ok_ctl = fs.fsync_all();
                 } else if (clen > 8 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'm' &&
@@ -1289,12 +1290,71 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         }
                     }
+                } else if (clen > 5 && cmd[0] == 'l' && cmd[1] == 'i' && cmd[2] == 'n' &&
+                           cmd[3] == 'k' && cmd[4] == ' ') {
+                    const char* p = cmd + 5;
+                    while (*p == ' ') ++p;
+                    const char* sp = p;
+                    while (*sp && *sp != ' ') ++sp;
+                    if (*sp == ' ' && sp[1] != '\0') {
+                        const size_t slen = static_cast<size_t>(sp - p);
+                        const char* dst = sp + 1;
+                        while (*dst == ' ') ++dst;
+                        const size_t dlen = usr::cstr_len(dst);
+                        const uint32_t sino = fs.resolve_path(p, slen);
+                        uint32_t dp = 0;
+                        const char* dleaf = nullptr;
+                        size_t dleaf_len = 0;
+                        uint8_t sraw[128];
+                        if (sino != 0 && dlen > 0 && fs.read_inode(sino, sraw) &&
+                            (rd_le16(sraw + 0) & 0xF000u) != 0x4000u &&
+                            fs.resolve_parent(dst, dlen, &dp, &dleaf, &dleaf_len) &&
+                            fs.dir_lookup(dp, dleaf, dleaf_len) == 0) {
+                            const uint8_t ft = ((rd_le16(sraw + 0) & 0xF000u) == 0xA000u) ? 7u : 1u;
+                            if (fs.dir_add_entry(dp, sino, dleaf, dleaf_len, ft)) {
+                                wr_le16(sraw + 26, static_cast<uint16_t>(rd_le16(sraw + 26) + 1u));
+                                wr_le32(sraw + 12, read_rtc_epoch(ring));
+                                ok_ctl = fs.write_inode(sino, sraw);
+                            }
+                        }
+                    }
+                } else if (clen > 5 && cmd[0] == 's' && cmd[1] == 't' && cmd[2] == 'a' &&
+                           cmd[3] == 't' && cmd[4] == ' ') {
+                    const char* p = cmd + 5;
+                    while (*p == ' ') ++p;
+                    if (*p != '\0') {
+                        const uint32_t ino = fs.resolve_path(p, usr::cstr_len(p));
+                        uint8_t raw[128];
+                        if (ino != 0 && fs.read_inode(ino, raw)) {
+                            const uint16_t mode = rd_le16(raw + 0) & 0x0FFFu;
+                            const uint32_t size = rd_le32(raw + 4);
+                            const uint32_t mtime = rd_le32(raw + 16);
+                            const uint16_t nlink = rd_le16(raw + 26);
+                            size_t rp = usr::append_str(g_ctl_resp, 0, "mode=0");
+                            g_ctl_resp[rp++] = static_cast<char>('0' + ((mode >> 9) & 7u));
+                            g_ctl_resp[rp++] = static_cast<char>('0' + ((mode >> 6) & 7u));
+                            g_ctl_resp[rp++] = static_cast<char>('0' + ((mode >> 3) & 7u));
+                            g_ctl_resp[rp++] = static_cast<char>('0' + (mode & 7u));
+                            rp = usr::append_str(g_ctl_resp, rp, " nlink=");
+                            rp = usr::append_uint(g_ctl_resp, rp, nlink);
+                            rp = usr::append_str(g_ctl_resp, rp, " size=");
+                            rp = usr::append_uint(g_ctl_resp, rp, size);
+                            rp = usr::append_str(g_ctl_resp, rp, " mtime=");
+                            rp = usr::append_uint(g_ctl_resp, rp, mtime);
+                            g_ctl_resp[rp++] = '\n';
+                            g_ctl_resp[rp] = '\0';
+                            ok_ctl = true;
+                            custom_resp = true;
+                        }
+                    }
                 }
-                g_ctl_resp[0] = ok_ctl ? 'o' : 'e';
-                g_ctl_resp[1] = ok_ctl ? 'k' : 'r';
-                g_ctl_resp[2] = ok_ctl ? '\n' : 'r';
-                g_ctl_resp[3] = ok_ctl ? '\0' : '\n';
-                g_ctl_resp[4] = '\0';
+                if (!custom_resp) {
+                    g_ctl_resp[0] = ok_ctl ? 'o' : 'e';
+                    g_ctl_resp[1] = ok_ctl ? 'k' : 'r';
+                    g_ctl_resp[2] = ok_ctl ? '\n' : 'r';
+                    g_ctl_resp[3] = ok_ctl ? '\0' : '\n';
+                    g_ctl_resp[4] = '\0';
+                }
                 reply_status = ok_ctl ? static_cast<int32_t>(msg.len) : abi::kErrInval;
             } else if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
                 reply_status = abi::kErrBadFd;
@@ -1418,22 +1478,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (fs.read_inode(rem_ino, raw)) {
                     const uint16_t rmode = rd_le16(raw + 0);
                     const uint32_t rsize = rd_le32(raw + 4);
+                    const uint16_t rnlink = rd_le16(raw + 26);
                     const bool is_dir = ((rmode & 0xF000u) == 0x4000u);
-                    if (!((rmode & 0xF000u) == 0xA000u && rsize <= 60u)) {
-                        fs.free_inode_blocks(raw);
-                    }
-                    for (size_t z = 0; z < 128; ++z) raw[z] = 0;
-                    fs.write_inode(rem_ino, raw);
-                    fs.free_inode(rem_ino);
-                    if (is_dir) {
-                        uint8_t prow[128];
-                        if (fs.read_inode(parent_ino, prow)) {
-                            const uint16_t pl = rd_le16(prow + 26);
-                            if (pl > 1) wr_le16(prow + 26, static_cast<uint16_t>(pl - 1u));
-                            fs.write_inode(parent_ino, prow);
+                    if (!is_dir && rnlink > 1u) {
+                        wr_le16(raw + 26, static_cast<uint16_t>(rnlink - 1u));
+                        wr_le32(raw + 12, read_rtc_epoch(ring));
+                        fs.write_inode(rem_ino, raw);
+                    } else {
+                        if (!((rmode & 0xF000u) == 0xA000u && rsize <= 60u)) {
+                            fs.free_inode_blocks(raw);
                         }
-                        if (fs.bg_used_dirs > 0) --fs.bg_used_dirs;
-                        fs.flush_super_and_gd();
+                        for (size_t z = 0; z < 128; ++z) raw[z] = 0;
+                        fs.write_inode(rem_ino, raw);
+                        fs.free_inode(rem_ino);
+                        if (is_dir) {
+                            uint8_t prow[128];
+                            if (fs.read_inode(parent_ino, prow)) {
+                                const uint16_t pl = rd_le16(prow + 26);
+                                if (pl > 1) wr_le16(prow + 26, static_cast<uint16_t>(pl - 1u));
+                                fs.write_inode(parent_ino, prow);
+                            }
+                            if (fs.bg_used_dirs > 0) --fs.bg_used_dirs;
+                            fs.flush_super_and_gd();
+                        }
                     }
                 }
             }

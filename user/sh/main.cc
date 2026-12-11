@@ -2730,7 +2730,27 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                     diag_ok = (dmr == 0 && tpr == 0 && frr == 0 && acpi_ok &&
                                dm[0] != '\0' && tp[0] != '\0' && fr[0] != '\0');
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok);
+                // Hard link (i_links_count refcounting) + ext2 stat metadata (mode/nlink/mtime) E2E check.
+                bool hlink_ok = false;
+                {
+                    char hs[96]{}, hc[64]{}, hs2[96]{};
+                    const int32_t lrc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ln",
+                                                      "/ext2/bin/ln /ext2/etc/hello.txt /ext2/hl.txt", nullptr, 0);
+                    const int32_t src1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
+                                                       "/ext2/bin/stat /ext2/hl.txt", hs, sizeof(hs));
+                    const int32_t crc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
+                                                      "/ext2/bin/cat /ext2/hl.txt", hc, sizeof(hc));
+                    static constexpr char kHlPath[] = "/ext2/hl.txt";
+                    int32_t ul = abi::kErrAgain;
+                    while (ul == abi::kErrAgain) ul = usr::unlink(ring, kHlPath);
+                    const int32_t src2 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
+                                                       "/ext2/bin/stat /ext2/etc/hello.txt", hs2, sizeof(hs2));
+                    hlink_ok = (lrc == 0 && src1 == 0 && crc == 0 && src2 == 0 &&
+                                str_contains(hs, "nlink=2") && str_contains(hs, "mtime=") &&
+                                starts_with(hc, "hello from real Linux ext2!") &&
+                                str_contains(hs2, "nlink=1"));
+                }
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);
