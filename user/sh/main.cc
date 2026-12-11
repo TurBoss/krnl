@@ -1822,7 +1822,32 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                 has_sub(ed2cap, "hello\nkrnl\n") &&
                                 has_sub(edcat, "hello\nkrnl\n"));
 
-            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok);
+            // 10. Disk-backed POSIX /ext2/bin/fetch HTTP download directly to /ext2/fetched.txt.
+            bool fetch_ok = false;
+            const int32_t fpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/ext2/bin/httpd",
+                                                   "/ext2/bin/httpd 8083 --once");
+            if (fpid > 0) {
+                int32_t slp2 = abi::kErrAgain;
+                while (slp2 == abi::kErrAgain) {
+                    slp2 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 253));
+                }
+                char fcap[128]{};
+                const int32_t frc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/fetch",
+                                                  "/ext2/bin/fetch http://127.0.0.1:8083/etc/hello.txt -o /ext2/fetched.txt",
+                                                  fcap, sizeof(fcap));
+                const int32_t hrc2 = usr::wait(ring, fpid);
+                char fcat[128]{};
+                const int32_t fcat_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
+                                                      "/ext2/bin/cat /ext2/fetched.txt",
+                                                      fcat, sizeof(fcat));
+                static constexpr char kFetched[] = "/ext2/fetched.txt";
+                (void)usr::unlink(ring, kFetched);
+                fetch_ok = (frc == 0 && hrc2 == 0 && fcat_rc == 0 &&
+                            has_sub(fcap, "fetch: 27 bytes -> /ext2/fetched.txt") &&
+                            has_sub(fcat, "hello from real Linux ext2!"));
+            }
+
+            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok);
         }
     }
 

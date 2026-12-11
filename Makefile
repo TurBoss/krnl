@@ -216,7 +216,8 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_lspci.elf \
 	$(USER_DIR)/ext2_httpd.elf \
 	$(USER_DIR)/ext2_nc.elf \
-	$(USER_DIR)/ext2_ed.elf
+	$(USER_DIR)/ext2_ed.elf \
+	$(USER_DIR)/ext2_fetch.elf
 
 .PHONY: all run test clean
 
@@ -286,13 +287,14 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@truncate -s 3145728 $@
 	@printf 'hello from real Linux ext2!' > build/ext2root/etc/hello.txt
 	@printf 'krnl\n' > build/ext2root/etc/hostname
-	@printf '# krnl ext2 rc\nhostname=krnl\nhttpd_port=8082\n' > build/ext2root/etc/rc
+	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > build/ext2root/etc/rc
 	@cp $(USER_DIR)/ext2_cat.elf build/ext2root/bin/cat
 	@cp $(USER_DIR)/ext2_ls.elf build/ext2root/bin/ls
 	@cp $(USER_DIR)/ext2_lspci.elf build/ext2root/bin/lspci
 	@cp $(USER_DIR)/ext2_httpd.elf build/ext2root/bin/httpd
 	@cp $(USER_DIR)/ext2_nc.elf build/ext2root/bin/nc
 	@cp $(USER_DIR)/ext2_ed.elf build/ext2root/bin/ed
+	@cp $(USER_DIR)/ext2_fetch.elf build/ext2root/bin/fetch
 	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
 	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv
@@ -536,6 +538,11 @@ $(USER_DIR)/ext2_ed.elf: user/ext2bin/ed.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/ed.cc -o $(USER_DIR)/ext2_ed.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_ed.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_fetch.elf: user/ext2bin/fetch.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/fetch.cc -o $(USER_DIR)/ext2_fetch.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_fetch.o $(LIBC_LIB)
 
 $(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
