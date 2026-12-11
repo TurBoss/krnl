@@ -192,3 +192,10 @@ g_mod_font8x8_end:
 g_mod_tri3d_start:
     .incbin "tri3d.elf"
 g_mod_tri3d_end:
+
+.balign 16
+.global g_mod_gldemo_start
+.global g_mod_gldemo_end
+g_mod_gldemo_start:
+    .incbin "gldemo.elf"
+g_mod_gldemo_end:

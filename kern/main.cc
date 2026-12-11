@@ -267,10 +267,10 @@ struct PciDevice {
     uint32_t bar0;
     uint32_t bar0_addr;
     uint32_t bar0_size;
-    uint32_t bar1_addr;
-    uint32_t bar2_addr;
-    uint32_t bar4_addr;
-    uint32_t bar5_addr;
+    uint64_t bar1_addr;
+    uint64_t bar2_addr;
+    uint64_t bar4_addr;
+    uint64_t bar5_addr;
     uint32_t owner_pid;
     abi::VirtioPciCaps virtio;
     char     driver[24];
@@ -343,10 +343,21 @@ void enumerate_pci_bus_num(uint8_t bus) {
             d.bar0          = bar0;
             d.bar0_addr     = bar0_addr;
             d.bar0_size     = bar0_size;
-            d.bar1_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x14) & ~0xFu) : 0u;
-            d.bar2_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x18) & ~0xFu) : 0u;
-            d.bar4_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x20) & ~0xFu) : 0u;
-            d.bar5_addr     = (hdr_type == 0) ? (g_hal->pci_read32(bus, slot, func, 0x24) & ~0xFu) : 0u;
+            auto read_mem_bar = [&](uint8_t reg) -> uint64_t {
+                if (hdr_type != 0) return 0ull;
+                const uint32_t lo = g_hal->pci_read32(bus, slot, func, reg);
+                if ((lo & 1u) != 0u) return static_cast<uint64_t>(lo & ~0x3u);
+                uint64_t addr = static_cast<uint64_t>(lo & ~0xFu);
+                if ((lo & 0x6u) == 0x4u && reg <= 0x20u) {
+                    const uint32_t hi = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(reg + 4u));
+                    addr |= (static_cast<uint64_t>(hi) << 32);
+                }
+                return addr;
+            };
+            d.bar1_addr     = read_mem_bar(0x14);
+            d.bar2_addr     = read_mem_bar(0x18);
+            d.bar4_addr     = read_mem_bar(0x20);
+            d.bar5_addr     = read_mem_bar(0x24);
             d.owner_pid     = 0;
             d.virtio        = abi::VirtioPciCaps{};
             d.driver[0]     = '\0';
@@ -2935,20 +2946,20 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.present    = 1;
                 info.bar0_addr  = d.bar0_addr;
                 info.bar0_size  = d.bar0_size;
-                info.bar2_addr  = d.bar2_addr;
+                info.bar2_addr  = static_cast<uint32_t>(d.bar2_addr);
                 info.owner_pid  = d.owner_pid;
                 info.virtio     = d.virtio;
                 const bool is_ahci = (d.cls == abi::kPciClassStorage && d.sub == 0x06u && d.bar5_addr != 0);
                 const bool is_rtl_mmio = (d.vendor == abi::kPciVendRealtek && d.bar0_is_io && d.bar2_addr != 0);
-                const uint32_t virtio_bar = d.virtio.valid
+                const uint64_t virtio_bar = d.virtio.valid
                     ? (d.virtio.bar_idx == 4 ? d.bar4_addr
                         : (d.virtio.bar_idx == 2 ? d.bar2_addr
                             : (d.virtio.bar_idx == 1 ? d.bar1_addr
-                                : (d.virtio.bar_idx == 5 ? d.bar5_addr : d.bar0_addr))))
-                    : 0u;
-                const uint32_t map_bar = is_ahci ? d.bar5_addr
+                                : (d.virtio.bar_idx == 5 ? d.bar5_addr : static_cast<uint64_t>(d.bar0_addr)))))
+                    : 0ull;
+                const uint64_t map_bar = is_ahci ? d.bar5_addr
                     : (is_rtl_mmio ? d.bar2_addr
-                        : (virtio_bar != 0 ? virtio_bar : (!d.bar0_is_io ? d.bar0_addr : 0u)));
+                        : (virtio_bar != 0 ? virtio_bar : (!d.bar0_is_io ? static_cast<uint64_t>(d.bar0_addr) : 0ull)));
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
                     const uint32_t need = is_rtl_mmio ? 0x07u

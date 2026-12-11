@@ -205,7 +205,8 @@ USER_ELFS := \
 	$(USER_DIR)/hid-srv.elf \
 	$(USER_DIR)/fb-srv.elf \
 	$(USER_DIR)/fbterm.elf \
-	$(USER_DIR)/tri3d.elf
+	$(USER_DIR)/tri3d.elf \
+	$(USER_DIR)/gldemo.elf
 
 EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
@@ -740,7 +741,8 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_ir_opt.o \
 	$(USER_DIR)/gpu_ir_ff.o \
 	$(USER_DIR)/gpu_ir_tgsi.o \
-	$(USER_DIR)/gpu_sw_tnl.o
+	$(USER_DIR)/gpu_sw_tnl.o \
+	$(USER_DIR)/gpu_sw_rast.o
 
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
@@ -762,6 +764,10 @@ $(USER_DIR)/gpu_ir_tgsi.o: gpu/core/ir/emit_tgsi.cc gpu/core/ir/ir.h gpu/core/st
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/gpu_sw_tnl.o: gpu/core/util/sw_tnl.cc gpu/core/util/sw_tnl.h gpu/core/state.h gpu/core/util/format.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gpu_sw_rast.o: gpu/core/util/sw_rast.cc gpu/core/util/sw_rast.h gpu/core/state.h include/abi/endian.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -799,6 +805,15 @@ $(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h 
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/tri3d/main.cc -o $(USER_DIR)/tri3d.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tri3d.o $(USER_LIB)
+
+$(USER_DIR)/gl_ctx.o: gpu/gl/gl_ctx.cc gpu/gl/gl.h gpu/core/util/sw_tnl.h gpu/core/state.h include/abi/drm.h include/abi/endian.h user/common/math.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gldemo.elf: user/gldemo/main.cc gpu/gl/gl.h $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_sw_tnl.o user/common/ring_client.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_sw_tnl.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS) assets/font8x16.psf assets/font8x8.psf
 	@mkdir -p $(dir $@)

@@ -129,13 +129,15 @@ One driver interface (`gpu/core/driver.h`) adapts seamlessly across four hardwar
 1. **M1 — `gpu/core/` Foundation + `GfxIr` + TGSI Emitter** *(DONE)*:
    - Implemented `gpu/core/caps.h`, `gpu/core/state.h`, `gpu/core/driver.h`, `gpu/core/util/format.h`, `gpu/core/util/sw_tnl.{h,cc}`, and `gpu/core/ir/` (`ir.h`, `opt.cc`, `lower_ff.cc`, `emit_tgsi.cc`).
    - Migrated `gpu/drivers/virtio-gpu/driver.cc` to `gpu::core::format_info()` and runtime `lower_fixed_func_* → optimize() → emit_tgsi()` shader compilation; verified pixel-identical `1280x800x32` VirGL rendering in headless QEMU (`tri3d 2`) and clean `x86`/`x86_64` builds.
-2. **M2 — Client-Mapped BOs + Async SHM Ring + Per-fd Contexts**:
-   - Upgrade `/dev/dri/card0` to per-client contexts, multi-page mapped GEM BOs, SPSC SHM submission ring, and timeline fences.
-3. **M3 — Lightweight OpenGL 1.x / ES 2.0 Frontend (`gpu/gl/`)**:
-   - Matrix stack, VBOs, textures, `glDrawArrays`/`glDrawElements`, fixed-function T&L lowered to `GfxIr` (Tier 3) or `sw_tnl` (Tier 1/0).
-   - Port `tri3d` (and add a classic spinning gears / textured lit scene demo) to standard GL calls running on VirGL, Matrox G400, and SW!
-4. **M4 — Lightweight Vulkan 1.0 Frontend (`gpu/vk/`) + SPIR-V → `GfxIr`**:
-   - `VkInstance`/`VkDevice`/`VkSwapchain`/`VkRenderPass`/`VkPipeline`/`VkCommandBuffer`/`VkQueueSubmit` + minimal SPIR-V binary decoder into `GfxIr`, running a Vulkan triangle & textured cube on VirGL and SW.
+2. **M2 — Shared Fast `sw_rast` + `ShaderVariantCache` + Per-Client DRM Contexts** *(DONE)*:
+   - Extracted `gpu/core/util/sw_rast.{h,cc}` with 64-bit aligned color/Z clears, 16-pixel perspective runs, early-Z before texel fetch, single 32-bit texel load, 2-channel packed multiply, and white-modulate → `GL_REPLACE` folding; removed ~219 lines of duplicate rasterizer code from `gpu/fb-srv/main.cc`.
+   - Added `gpu/core/ir/variant_cache.h` (last-variant fast-path cache) and per-client `DrmClientCtx` table keyed by `msg.client_id` in `gpu/fb-srv/main.cc`.
+   - Fixed 64-bit PCI memory BAR parsing (`uint64_t` + high-32-bit read for 64-bit BARs) in `kern/main.cc` so `virtio-vga-gl` (BAR4 > 4 GiB under OVMF UEFI) probes natively on `x86_64`.
+3. **M3 — Lightweight OpenGL 1.x / ES 2.0 Frontend (`gpu/gl/`) + `gldemo`** *(DONE)*:
+   - Implemented `gpu/gl/gl.h` and `gpu/gl/gl_ctx.cc` (matrix stack, `glBegin`/`glEnd` batcher, vertex arrays, textures, state dirty tracking, `sw_tnl` projection/clipping, `/dev/dri/card0` bridge) and `user/gldemo/main.cc` (spinning textured cube + Gouraud colored pyramid).
+   - Verified on `x86_64` QEMU at `1280x800x32` on **both** `virtio-virgl` (`hw3d=1 zbuf=1`, `7,173` unique RGB colors) and `boot-fb` (`sw_rast`, `7,325` unique RGB colors) with virtually pixel-identical color histograms and zero errors.
+4. **M4 — Lightweight Vulkan 1.0 Frontend (`gpu/vk/`) + SPIR-V → `GfxIr`** *(NEXT)*:
+   - `VkInstance`/`VkDevice`/`VkSwapchainKHR`/`VkRenderPass`/`VkShaderModule`/`VkPipeline`/`VkCommandBuffer`/`VkQueueSubmit` + minimal SPIR-V binary decoder into `GfxIr`, running a Vulkan triangle/cube demo (`vkdemo`) on VirGL and SW.
 
 ---
 
