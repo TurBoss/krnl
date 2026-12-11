@@ -38,9 +38,13 @@ _start:
  */
 hal_secondary_start:
     msr  daifset, #0xf
-    adrp x1, _secondary_stack_top
-    add  x1, x1, :lo12:_secondary_stack_top
-    mov  sp, x1
+    mrs  x1, mpidr_el1
+    and  x1, x1, #7
+    add  x1, x1, #1
+    lsl  x1, x1, #14
+    adrp x2, g_cpu_stacks
+    add  x2, x2, :lo12:g_cpu_stacks
+    add  sp, x2, x1
     bl   hal_secondary_main
 4:
     wfe

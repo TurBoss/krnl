@@ -231,7 +231,14 @@ constexpr uint64_t kAf        = 1ULL << 10;
 constexpr uint64_t kNg        = 1ULL << 11; // Non-Global (tagged by TTBR0_EL1.ASID)
 constexpr uint64_t kPxn       = 1ULL << 53;
 constexpr uint64_t kUxn       = 1ULL << 54;
-hal::AspaceId g_loaded_aspace[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+extern "C" {
+alignas(16) uint8_t g_cpu_stacks[hal::kMaxCpus][16384];
+}
+
+hal::AspaceId g_loaded_aspace[hal::kMaxCpus] = {
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+};
 
 void init_aarch64_mmu() {
     g_kern_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
@@ -281,8 +288,9 @@ void aspace_destroy(hal::AspaceId aspace) {
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_l3[slot][i] = 0;
     g_aspace_used[slot] = false;
-    if (g_loaded_aspace[0] == aspace) g_loaded_aspace[0] = 0xFFFFFFFFu;
-    if (g_loaded_aspace[1] == aspace) g_loaded_aspace[1] = 0xFFFFFFFFu;
+    for (size_t c = 0; c < hal::kMaxCpus; ++c) {
+        if (g_loaded_aspace[c] == aspace) g_loaded_aspace[c] = 0xFFFFFFFFu;
+    }
     const uint64_t arg = static_cast<uint64_t>(aspace) << 48;
     asm volatile("dsb ishst; tlbi aside1is, %0; dsb ish; isb" : : "r"(arg) : "memory");
 }
@@ -313,7 +321,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 }
 
 void aspace_switch(hal::AspaceId aspace) {
-    const uint32_t cpu = current_cpu_id() & 1u;
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     if (g_loaded_aspace[cpu] == aspace) return;
     g_loaded_aspace[cpu] = aspace;
     uint64_t ttbr = reinterpret_cast<uint64_t>(&g_kern_l1[0]);
@@ -351,8 +359,8 @@ struct TrapFrame {
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 const hal::KernelCallbacks* g_callbacks = nullptr;
-TrapFrame* g_current_task[2] = {nullptr, nullptr};
-hal::AspaceId g_current_aspace[2] = {hal::kInvalidAspace, hal::kInvalidAspace};
+TrapFrame* g_current_task[hal::kMaxCpus]{};
+hal::AspaceId g_current_aspace[hal::kMaxCpus]{};
 
 uint64_t rtc_read_epoch() {
     // ARM PL031 RTC at 0x09010000 on QEMU virt: RTCDR (+0x00) gives Unix epoch seconds.
@@ -402,14 +410,14 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    const uint32_t cpu = current_cpu_id() & 1u;
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     g_current_task[cpu] = reinterpret_cast<TrapFrame*>(ctx->storage);
     g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
-    const uint32_t cpu = current_cpu_id() & 1u;
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     aspace_switch(g_current_aspace[cpu]);
     hal_enter_user_mode_asm(g_current_task[cpu]->elr_el1, g_current_task[cpu]->sp_el0, g_current_task[cpu]->x[0]);
 }
@@ -466,7 +474,7 @@ void ipi_send(hal::CpuId target_cpu) {
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
-    const uint32_t cpu = current_cpu_id() & 1u;
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     if (g_current_task[cpu] && (kind == 0 || kind == 1)) *g_current_task[cpu] = *frame;
     TrapFrame* caller = (kind == 0 || kind == 1) ? g_current_task[cpu] : nullptr;
 

@@ -357,4 +357,25 @@ do
 done
 echo "PASS (ahci)"
 
+echo "=== Testing 4-core SMP (riscv64 -smp 4) ==="
+rm -f build/test-disk.img
+make -s ARCH=riscv64 DISK_IMG=build/test-disk.img build/test-disk.img
+smp4_out="$(timeout 15 qemu-system-riscv64 -machine virt -smp 4 -nographic -m 128M \
+    -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
+    -device virtio-blk-device,drive=hd0 \
+    -netdev user,id=net0 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 \
+    -kernel build/riscv64-qemu-virt/krnl.elf < /dev/null 2>&1 || true)"
+for pat in \
+    '\[kern\] pmm: .*cpus=4' \
+    '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
+    '\[sh\] exit 0'
+do
+    if ! grep -Eq "${pat}" <<<"${smp4_out}"; then
+        echo "FAIL (smp4): missing expected pattern: ${pat}"
+        echo "${smp4_out}"
+        exit 1
+    fi
+done
+echo "PASS (smp4)"
+
 echo "=== ALL TARGETS PASSED ==="

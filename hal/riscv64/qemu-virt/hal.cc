@@ -228,7 +228,14 @@ void timer_set_next(uint64_t deadline_ticks) {
     asm volatile("ecall" : "+r"(a0) : "r"(a6), "r"(a7) : "memory");
 }
 
-hal::AspaceId g_loaded_aspace[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+extern "C" {
+alignas(16) uint8_t g_cpu_stacks[hal::kMaxCpus][16384];
+}
+
+hal::AspaceId g_loaded_aspace[hal::kMaxCpus] = {
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+};
 
 uint64_t make_pte(uintptr_t phys, uint64_t flags) {
     return ((static_cast<uint64_t>(phys) >> 12) << 10) | flags;
@@ -249,7 +256,7 @@ void init_sv39_mmu() {
     asm volatile("sfence.vma" ::: "memory");
     asm volatile("csrw satp, %0" : : "r"(g_kernel_satp) : "memory");
     asm volatile("sfence.vma" ::: "memory");
-    g_loaded_aspace[current_cpu_id() & 1u] = 0;
+    g_loaded_aspace[current_cpu_id() % hal::kMaxCpus] = 0;
 }
 
 hal::AspaceId aspace_create() {
@@ -275,8 +282,9 @@ void aspace_destroy(hal::AspaceId aspace) {
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_l0[slot][i] = 0;
     g_aspace_used[slot] = false;
-    if (g_loaded_aspace[0] == aspace) g_loaded_aspace[0] = 0xFFFFFFFFu;
-    if (g_loaded_aspace[1] == aspace) g_loaded_aspace[1] = 0xFFFFFFFFu;
+    for (size_t c = 0; c < hal::kMaxCpus; ++c) {
+        if (g_loaded_aspace[c] == aspace) g_loaded_aspace[c] = 0xFFFFFFFFu;
+    }
     const uint64_t asid = aspace;
     asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
 }
@@ -306,7 +314,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 }
 
 void aspace_switch(hal::AspaceId aspace) {
-    const uint32_t cpu = current_cpu_id() & 1u;
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     if (g_loaded_aspace[cpu] == aspace) return;
     g_loaded_aspace[cpu] = aspace;
     uint64_t satp = g_kernel_satp;
@@ -316,7 +324,7 @@ void aspace_switch(hal::AspaceId aspace) {
                (reinterpret_cast<uintptr_t>(g_aspace_l2[slot]) >> 12);
     }
     asm volatile("csrw satp, %0" : : "r"(satp) : "memory");
-    if (cpu != (g_boot_hart & 1u) && aspace > 0) {
+    if (current_cpu_id() != g_boot_hart && aspace > 0) {
         const uint64_t asid = aspace;
         asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
     }
@@ -368,8 +376,8 @@ struct TrapFrame {
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 const hal::KernelCallbacks* g_callbacks = nullptr;
-TrapFrame* g_current_task[2] = {nullptr, nullptr};
-hal::AspaceId g_current_aspace[2] = {hal::kInvalidAspace, hal::kInvalidAspace};
+TrapFrame* g_current_task[hal::kMaxCpus]{};
+hal::AspaceId g_current_aspace[hal::kMaxCpus]{};
 
 uint64_t rtc_read_epoch() {
     // QEMU virt Goldfish RTC at 0x101000: TIME_LOW (+0x00) latches TIME_HIGH (+0x04), in nanoseconds.
@@ -402,18 +410,18 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
 void task_grant_io(hal::TaskContext* /*ctx*/) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    const uint32_t cpu = current_cpu_id() & 1u;
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     g_current_task[cpu] = reinterpret_cast<TrapFrame*>(ctx->storage);
     g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
-    const uint32_t cpu = current_cpu_id() & 1u;
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     aspace_switch(g_current_aspace[cpu]);
     const uintptr_t trap_sp = (current_cpu_id() == g_boot_hart)
         ? reinterpret_cast<uintptr_t>(_trap_stack_top)
-        : reinterpret_cast<uintptr_t>(_secondary_trap_stack_top);
+        : reinterpret_cast<uintptr_t>(&g_cpu_stacks[cpu][16384]);
     asm volatile("csrs sie, %0" : : "r"(kSieStie | kSieSsie));
     hal_enter_user_mode_asm(g_current_task[cpu]->sepc, g_current_task[cpu]->sp,
                             trap_sp, g_current_task[cpu]->a0);
@@ -481,9 +489,12 @@ void ipi_send(hal::CpuId target_cpu) {
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
     // Restore authoritative kernel hart ID into tp from the per-core kernel stack.
-    const bool is_secondary = reinterpret_cast<uintptr_t>(frame) >=
-                              reinterpret_cast<uintptr_t>(_secondary_stack_bottom);
-    const uintptr_t hart = is_secondary ? (g_boot_hart ^ 1u) : g_boot_hart;
+    const uintptr_t faddr = reinterpret_cast<uintptr_t>(frame);
+    const uintptr_t sbase = reinterpret_cast<uintptr_t>(&g_cpu_stacks[0][0]);
+    const uintptr_t send  = sbase + sizeof(g_cpu_stacks);
+    const uintptr_t hart = (faddr >= sbase && faddr < send)
+        ? ((faddr - sbase) >> 14)
+        : g_boot_hart;
     asm volatile("mv tp, %0" : : "r"(hart));
 
     if (frame->scause == kScauseSSoft) {
@@ -510,7 +521,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
-    const uint32_t cpu = current_cpu_id() & 1u;
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     if (g_current_task[cpu]) *g_current_task[cpu] = *frame;
     TrapFrame* caller = g_current_task[cpu];
 

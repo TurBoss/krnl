@@ -37,7 +37,11 @@ _start:
  */
 hal_secondary_start:
     csrw sie, zero
-    la sp, _secondary_stack_top
+    andi t0, a0, 7
+    addi t0, t0, 1
+    slli t0, t0, 14
+    la   sp, g_cpu_stacks
+    add  sp, sp, t0
     call hal_secondary_main
 4:
     wfi

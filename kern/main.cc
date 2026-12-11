@@ -511,6 +511,18 @@ struct alignas(64) Core1State {
 
 Task g_tasks[kMaxTasks];
 Core1State g_c1; // Independent local scheduler & service table on Core 1
+
+struct CpuRunq {
+    uint32_t online = 0;
+    uint32_t ipi_pongs = 0;
+    uint32_t timer_ticks = 0;
+    uint32_t reply_val = 0;
+    uint32_t reply_seq = 0;
+    InterCoreRing to_cpu{};
+};
+CpuRunq g_cpus[hal::kMaxCpus]{};
+uint32_t g_online_cpu_mask = 1u;
+uint32_t g_online_cpu_count = 1u;
 Task g_xcore_spawn_task; // Handoff slot for dynamic Core 1 kSpawn
 ServiceEndpoint g_services[kMaxServices];
 NamespaceBind g_binds[kMaxBinds];
@@ -4901,7 +4913,21 @@ void c1_schedule_next() {
 }
 
 void on_timer_tick() {
-    if (g_hal->cpu_id() != g_boot->boot_cpu_id) {
+    const hal::CpuId cur_cpu = g_hal->cpu_id();
+    if (cur_cpu != g_boot->boot_cpu_id) {
+        if (cur_cpu != g_sec_cpu_id && cur_cpu < hal::kMaxCpus) {
+            ++g_cpus[cur_cpu].timer_ticks;
+            g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
+            InterCoreMsg msg{};
+            while (g_cpus[cur_cpu].to_cpu.pop(msg)) {
+                if (msg.kind == 1) {
+                    g_cpus[cur_cpu].reply_val = msg.payload + 1;
+                    abi::atomic_store_rel(&g_cpus[cur_cpu].reply_seq, g_cpus[cur_cpu].reply_seq + 1);
+                    ++g_cpus[cur_cpu].ipi_pongs;
+                }
+            }
+            return;
+        }
         ++g_c1.timer_ticks;
         g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
         c1_drain_ic_ring();
@@ -5262,12 +5288,28 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
 }
 
 void on_ipi(hal::CpuId cpu_id) {
-    if (cpu_id != g_boot->boot_cpu_id) {
+    if (cpu_id == g_boot->boot_cpu_id) {
+        c0_drain_ic_ring();
+    } else if (cpu_id == g_sec_cpu_id) {
         __atomic_fetch_add(&g_core1_ipi_count, 1, __ATOMIC_RELAXED);
         c1_drain_ic_ring();
-    } else {
-        c0_drain_ic_ring();
+    } else if (cpu_id < hal::kMaxCpus) {
+        InterCoreMsg msg{};
+        while (g_cpus[cpu_id].to_cpu.pop(msg)) {
+            if (msg.kind == 1) {
+                g_cpus[cpu_id].reply_val = msg.payload + 1;
+                abi::atomic_store_rel(&g_cpus[cpu_id].reply_seq, g_cpus[cpu_id].reply_seq + 1);
+                ++g_cpus[cpu_id].ipi_pongs;
+            }
+        }
     }
+}
+
+void secondary_worker_main(hal::CpuId cpu_id) {
+    if (cpu_id < hal::kMaxCpus) {
+        abi::atomic_store_rel(&g_cpus[cpu_id].online, 1);
+    }
+    g_hal->cpu_idle();
 }
 
 void secondary_kernel_main(hal::CpuId /*cpu_id*/) {
@@ -5581,6 +5623,36 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         kwrite("[smp] core 0 <-> core 1 inter-core IPI ping/pong OK (reply=");
         kwrite_hex(g_c0_remote_reply_val);
         kwrite(")\n");
+
+        g_online_cpu_mask = (1u << boot.boot_cpu_id) | (1u << g_sec_cpu_id);
+        g_online_cpu_count = 2;
+        bool ipi_all_ok = true;
+        const uint32_t max_c = (boot.cpu_count < hal::kMaxCpus)
+                                   ? boot.cpu_count
+                                   : static_cast<uint32_t>(hal::kMaxCpus);
+        for (uint32_t c = 0; c < max_c; ++c) {
+            if (c == boot.boot_cpu_id || c == g_sec_cpu_id) continue;
+            if (!ops.cpu_start(c, secondary_worker_main)) continue;
+            while (abi::atomic_load_acq(&g_cpus[c].online) == 0) {}
+            const uint32_t pseq = abi::atomic_load_acq(&g_cpus[c].reply_seq);
+            const uint32_t ping_val = 0x2000u + c;
+            g_cpus[c].to_cpu.push(InterCoreMsg{
+                .kind = 1,
+                .from_cpu = static_cast<uint8_t>(boot.boot_cpu_id),
+                .payload = ping_val,
+                .reserved = 0,
+            });
+            ops.ipi_send(c);
+            while (abi::atomic_load_acq(&g_cpus[c].reply_seq) == pseq) {}
+            if (g_cpus[c].reply_val != ping_val + 1) ipi_all_ok = false;
+            g_online_cpu_mask |= (1u << c);
+            ++g_online_cpu_count;
+        }
+        kwrite("[smp] online_cpus=");
+        kwrite_uint(g_online_cpu_count);
+        kwrite(" mask=");
+        kwrite_hex(g_online_cpu_mask);
+        kwrite(ipi_all_ok ? " ipi_all=OK\n" : " ipi_all=FAIL\n");
     }
 
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
