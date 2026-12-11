@@ -53,6 +53,24 @@ uint8_t* g_tftp_disk = nullptr;
 bool g_use_mem_disk = false;
 char g_ctl_resp[32] = "ok\n";
 
+uint32_t read_rtc_epoch(abi::IoRing& ring) {
+    const int32_t fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenRead);
+    if (fd < 0) return 1767225600u;
+    char buf[48]{};
+    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 316));
+    if (n <= 6) return 1767225600u;
+    buf[n] = '\0';
+    if (buf[0] == 'e' && buf[1] == 'p' && buf[2] == 'o' && buf[3] == 'c' && buf[4] == 'h' && buf[5] == '=') {
+        uint32_t v = 0;
+        for (size_t i = 6; buf[i] >= '0' && buf[i] <= '9'; ++i) {
+            v = v * 10u + static_cast<uint32_t>(buf[i] - '0');
+        }
+        if (v > 0) return v;
+    }
+    return 1767225600u;
+}
+
 bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* shm_buf,
                      uint32_t part_sector, uint8_t out[512]) {
     if (g_use_mem_disk) {
@@ -986,7 +1004,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const uint32_t nino = fs.alloc_inode();
                         if (nino != 0) {
                             uint8_t raw[128]{};
+                            const uint32_t now = read_rtc_epoch(ring);
                             wr_le16(raw + 0, 0x81A4u); // regular file 0644
+                            wr_le32(raw + 8, now);     // i_atime
+                            wr_le32(raw + 12, now);    // i_ctime
+                            wr_le32(raw + 16, now);    // i_mtime
                             wr_le16(raw + 26, 1u);     // i_links_count = 1
                             if (fs.write_inode(nino, raw) &&
                                 fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 1u)) {
@@ -1177,8 +1199,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             const uint32_t nino = fs.alloc_inode();
                             if (nino != 0) {
                                 uint8_t raw[128]{};
+                                const uint32_t now = read_rtc_epoch(ring);
                                 wr_le16(raw + 0, 0xA1FFu); // S_IFLNK | 0777
                                 wr_le32(raw + 4, static_cast<uint32_t>(tlen));
+                                wr_le32(raw + 8, now);
+                                wr_le32(raw + 12, now);
+                                wr_le32(raw + 16, now);
                                 wr_le16(raw + 26, 1u);
                                 bool data_ok = true;
                                 if (tlen <= 60u) {
@@ -1220,7 +1246,47 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (ino != 0 && fs.read_inode(ino, raw)) {
                             const uint16_t cur_mode = rd_le16(raw + 0);
                             wr_le16(raw + 0, static_cast<uint16_t>((cur_mode & 0xF000u) | (perm & 0x0FFFu)));
+                            wr_le32(raw + 12, read_rtc_epoch(ring));
                             ok_ctl = fs.write_inode(ino, raw);
+                        }
+                    }
+                } else if (clen > 6 && cmd[0] == 't' && cmd[1] == 'o' && cmd[2] == 'u' &&
+                           cmd[3] == 'c' && cmd[4] == 'h' && cmd[5] == ' ') {
+                    const char* p = cmd + 6;
+                    while (*p == ' ') ++p;
+                    if (*p != '\0') {
+                        const size_t plen = usr::cstr_len(p);
+                        uint32_t ino = fs.resolve_path(p, plen);
+                        const uint32_t now = read_rtc_epoch(ring);
+                        if (ino == 0) {
+                            uint32_t parent_ino = 0;
+                            const char* leaf = nullptr;
+                            size_t leaf_len = 0;
+                            if (fs.resolve_parent(p, plen, &parent_ino, &leaf, &leaf_len)) {
+                                const uint32_t nino = fs.alloc_inode();
+                                if (nino != 0) {
+                                    uint8_t raw[128]{};
+                                    wr_le16(raw + 0, 0x81A4u);
+                                    wr_le32(raw + 8, now);
+                                    wr_le32(raw + 12, now);
+                                    wr_le32(raw + 16, now);
+                                    wr_le16(raw + 26, 1u);
+                                    if (fs.write_inode(nino, raw) &&
+                                        fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 1u)) {
+                                        ok_ctl = true;
+                                    } else {
+                                        fs.free_inode(nino);
+                                    }
+                                }
+                            }
+                        } else {
+                            uint8_t raw[128];
+                            if (fs.read_inode(ino, raw)) {
+                                wr_le32(raw + 8, now);
+                                wr_le32(raw + 12, now);
+                                wr_le32(raw + 16, now);
+                                ok_ctl = fs.write_inode(ino, raw);
+                            }
                         }
                     }
                 }
@@ -1283,6 +1349,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (end_off > rd_le32(ino_raw + 4)) {
                         wr_le32(ino_raw + 4, end_off);
                     }
+                    const uint32_t now = read_rtc_epoch(ring);
+                    wr_le32(ino_raw + 12, now);
+                    wr_le32(ino_raw + 16, now);
                     fs.write_inode(ino, ino_raw);
                     if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(written);
                 }
@@ -1315,8 +1384,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     fs.write_block(blk, dbuf);
 
                     uint8_t raw[128]{};
+                    const uint32_t now = read_rtc_epoch(ring);
                     wr_le16(raw + 0, 0x41EDu); // dir 0755
                     wr_le32(raw + 4, fs.block_size);
+                    wr_le32(raw + 8, now);
+                    wr_le32(raw + 12, now);
+                    wr_le32(raw + 16, now);
                     wr_le16(raw + 26, 2u);     // i_links_count = 2 (. and parent)
                     wr_le32(raw + 28, fs.sec_per_blk);
                     wr_le32(raw + 40, blk);

@@ -243,7 +243,10 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_sort.elf \
 	$(USER_DIR)/ext2_uniq.elf \
 	$(USER_DIR)/ext2_ps.elf \
-	$(USER_DIR)/ext2_kill.elf
+	$(USER_DIR)/ext2_kill.elf \
+	$(USER_DIR)/ext2_touch.elf \
+	$(USER_DIR)/ext2_date.elf \
+	$(USER_DIR)/ext2_uname.elf
 
 .PHONY: all run test clean
 
@@ -340,6 +343,9 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_uniq.elf build/ext2root/bin/uniq
 	@cp $(USER_DIR)/ext2_ps.elf build/ext2root/bin/ps
 	@cp $(USER_DIR)/ext2_kill.elf build/ext2root/bin/kill
+	@cp $(USER_DIR)/ext2_touch.elf build/ext2root/bin/touch
+	@cp $(USER_DIR)/ext2_date.elf build/ext2root/bin/date
+	@cp $(USER_DIR)/ext2_uname.elf build/ext2root/bin/uname
 	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
 	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv

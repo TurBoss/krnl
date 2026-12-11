@@ -2627,7 +2627,23 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         while (tul == abi::kErrAgain) tul = usr::unlink(ring, kTindPath);
                     }
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok);
+                // /ext2/bin/{touch,date,uname} + ext2 RTC timestamp E2E check.
+                bool tdu_ok = false;
+                {
+                    char dout[64]{}, uout[64]{};
+                    const int32_t trc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/touch",
+                                                      "/ext2/bin/touch /ext2/touched.txt", nullptr, 0);
+                    const int32_t drc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/date",
+                                                      "/ext2/bin/date", dout, sizeof(dout));
+                    const int32_t urc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/uname",
+                                                      "/ext2/bin/uname -a", uout, sizeof(uout));
+                    static constexpr char kTouchPath[] = "/ext2/touched.txt";
+                    int32_t ul = abi::kErrAgain;
+                    while (ul == abi::kErrAgain) ul = usr::unlink(ring, kTouchPath);
+                    tdu_ok = (trc == 0 && drc == 0 && urc == 0 &&
+                              starts_with(dout, "epoch=") && starts_with(uout, "krnl 0.16 "));
+                }
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);
