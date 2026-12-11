@@ -55,14 +55,7 @@ bool drm_submit_cs(abi::IoRing& ring, int32_t drm_fd, uint32_t shm_id, char* shm
     wr.aux[0] = shm_id;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
-    if (r < 0) return false;
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(drm_fd),
-                                0, sizeof(abi::DrmResp), 0, 13);
-    rd.flags = abi::kSqeFlagShm;
-    rd.aux[0] = shm_id;
-    int32_t rr = abi::kErrAgain;
-    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
-    return rr >= static_cast<int32_t>(sizeof(abi::DrmResp));
+    return r >= 0;
 }
 
 void log_str(abi::IoRing& ring, int32_t cons_fd, const char* s) {
@@ -402,14 +395,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
-        drm_submit_cs(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, cs, pos);
+        // 4. Append hardware CRTC page flip (kPresent) into the same command stream -> 1 IPC/frame!
+        push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 6u));
+        push_u32(target);
+        push_u32(0u);
+        push_u32(0u);
+        push_u32(0u);
+        push_u32(0u);
 
-        // 3. Hardware CRTC page flip (VBLANK-synced on Matrox G400).
-        abi::DrmReq pf{};
-        pf.op = static_cast<uint32_t>(abi::DrmOp::kPageFlip);
-        pf.handle = target;
-        abi::DrmResp pfr{};
-        drm_call(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, pf, &pfr);
+        drm_submit_cs(ring, drm_fd, static_cast<uint32_t>(shm_id), shm_buf, cs, pos);
 
         if (double_buf) cur_buf ^= 1u;
         ++rendered;

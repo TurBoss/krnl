@@ -60,7 +60,6 @@ constexpr uintptr_t kMgaSeqData     = 0x1FC5;
 constexpr uintptr_t kMgaMiscIn      = 0x1FCC;
 constexpr uintptr_t kMgaCrtcIndex   = 0x1FD4;
 constexpr uintptr_t kMgaCrtcData    = 0x1FD5;
-constexpr uintptr_t kMgaInsts1      = 0x1FDA;
 constexpr uintptr_t kMgaExtVgaIdx   = 0x1FDE;
 constexpr uintptr_t kMgaExtVgaData  = 0x1FDF;
 
@@ -126,6 +125,9 @@ struct MgaDev {
     uint16_t  device_id = 0;
     uint32_t  scanout_vram_off = 0;
     uint32_t  cur_pitch_px = 0;
+    uint32_t  last_tex_off = 0xFFFFFFFFu;
+    uint32_t  last_tex_w = 0;
+    uint32_t  last_tex_h = 0;
 };
 
 MgaDev g_mga{};
@@ -177,7 +179,8 @@ inline void w_dac(uintptr_t mmio, uint8_t idx, uint8_t val) {
 
 inline void mga_fifo(uintptr_t mmio, uint32_t slots) {
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        if ((r32(mmio, kMgaFifoStatus) & 0xFFu) >= slots) return;
+        const uint32_t fs = r32(mmio, kMgaFifoStatus);
+        if ((fs & 0x200u) != 0u || (fs & 0x7Fu) >= slots) return;
     }
 }
 
@@ -290,13 +293,7 @@ bool mga_hw_set_scanout(FbDev* self, uint32_t vram_off) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (vram_off >= m->base.vram_bytes) return false;
     mga_wait_idle_mmio(m->mmio);
-    if (vram_off != m->scanout_vram_off) {
-        // Wait briefly for vertical retrace (INSTS1 bit 3) for tear-free page flip.
-        for (uint32_t spin = 0; spin < 100000u; ++spin) {
-            if ((r8(m->mmio, kMgaInsts1) & 0x08u) != 0u) break;
-        }
-    }
-    // mgag200_set_startadd(): startadd = byte_offset / 8; CRTCEXT0 written last to latch.
+    // mgag200_set_startadd(): startadd = byte_offset / 8; CRTCEXT0 written last (hardware latches at VBLANK).
     const uint32_t startadd = vram_off / 8u;
     const uint8_t crtcc = static_cast<uint8_t>((startadd >> 8) & 0xFFu);
     const uint8_t crtcd = static_cast<uint8_t>(startadd & 0xFFu);
@@ -631,7 +628,7 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     const MgaEdge e02 = make_edge(x0, y0, x2, y2);
     const MgaEdge e01 = make_edge(x0, y0, x1, y1);
     const MgaEdge e12 = make_edge(x1, y1, x2, y2);
-    mga_fifo(mmio, 20);
+    mga_fifo(mmio, 16);
     w32_fast(mmio, kMgaYDst, static_cast<uint32_t>(y0));
     if (cross > 0) {
         emit_left_edge(mmio, e02);
@@ -721,33 +718,38 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t texctl = 0x02000006u | 0x00000100u | ((tex_w & 0x7FFu) << 9) | (is_g400 ? 0u : 0x20000000u);
 
     const uintptr_t mmio = m->mmio;
-    mga_fifo(mmio, 24);
+    if (m->last_tex_off != tex_vram_off || m->last_tex_w != tex_w || m->last_tex_h != tex_h) {
+        mga_fifo(mmio, 16);
+        w32_fast(mmio, kMgaTexCtl2, is_g400 ? 0x00008010u : 0x00000010u);
+        w32_fast(mmio, kMgaTexCtl, texctl);
+        w32_fast(mmio, kMgaTexFilter, 0x02100022u); // TF_fthres(0x10) | TF_filteralpha | bilinear
+        w32_fast(mmio, kMgaTexBorder, 0x00000000u);
+        w32_fast(mmio, kMgaTexOrg, is_g400 ? (tex_vram_off | 0x4u) : tex_vram_off);
+        w32_fast(mmio, kMgaTexOrg1, is_g400 ? (tex_w * tex_h * 4u) : tex_vram_off);
+        w32_fast(mmio, kMgaTexOrg2, 0u);
+        w32_fast(mmio, kMgaTexOrg3, 0u);
+        w32_fast(mmio, kMgaTexOrg4, 0u);
+        w32_fast(mmio, kMgaTexWidth, texwidth);
+        w32_fast(mmio, kMgaTexHeight, texheight);
+        w32_fast(mmio, kMgaTexTrans, 0x0000FFFFu);
+        w32_fast(mmio, kMgaTexTransHi, 0x0000FFFFu);
+        if (is_g400) {
+            w32_fast(mmio, kMgaTDualStage0, 0x40600000u); // GL_MODULATE: tex * diffuse (Gouraud lit), alpha = diffuse
+            w32_fast(mmio, kMgaTDualStage1, 0x40600000u);
+        }
+        m->last_tex_off = tex_vram_off;
+        m->last_tex_w   = tex_w;
+        m->last_tex_h   = tex_h;
+    }
+
+    mga_fifo(mmio, 16);
     w32_fast(mmio, kMgaMAccess, 0x00000002u);
     w32_fast(mmio, kMgaPitch, pitch_px);
     w32_fast(mmio, kMgaSrcOrg, dst_vram_off);
     w32_fast(mmio, kMgaDstOrg, dst_vram_off);
     w32_fast(mmio, kMgaFCol, 0u);
-    w32_fast(mmio, kMgaTexCtl2, is_g400 ? 0x00008010u : 0x00000010u);
-    w32_fast(mmio, kMgaTexCtl, texctl);
-    w32_fast(mmio, kMgaTexFilter, 0x02100022u); // TF_fthres(0x10) | TF_filteralpha | bilinear
-    w32_fast(mmio, kMgaTexBorder, 0x00000000u);
-    w32_fast(mmio, kMgaTexOrg, is_g400 ? (tex_vram_off | 0x4u) : tex_vram_off);
-    w32_fast(mmio, kMgaTexOrg1, is_g400 ? (tex_w * tex_h * 4u) : tex_vram_off);
-    w32_fast(mmio, kMgaTexOrg2, 0u);
-    w32_fast(mmio, kMgaTexOrg3, 0u);
-    w32_fast(mmio, kMgaTexOrg4, 0u);
-    w32_fast(mmio, kMgaTexWidth, texwidth);
-    w32_fast(mmio, kMgaTexHeight, texheight);
-    w32_fast(mmio, kMgaTexTrans, 0x0000FFFFu);
-    w32_fast(mmio, kMgaTexTransHi, 0x0000FFFFu);
-    if (is_g400) {
-        w32_fast(mmio, kMgaTDualStage0, 0x40600000u); // GL_MODULATE: tex * diffuse (Gouraud lit), alpha = diffuse
-        w32_fast(mmio, kMgaTDualStage1, 0x40600000u);
-    }
     w32_fast(mmio, kMgaAlphaCtrl, 0x00000101u); // AC_src_one | AC_dst_zero | AC_amode_alpha_channel | AC_alphasel_fromtex
     w32_fast(mmio, kMgaDwgCtl, kDwgTexTrap | kDwgAtypeI | kDwgShiftZero | kDwgReplace);
-
-    mga_fifo(mmio, 20);
     w32_fast(mmio, kMgaDr4,  clamp_c15(p0.r + fdx * dr_dx + fdy * dr_dy));
     w32_fast(mmio, kMgaDr6,  clamp_cslope(dr_dx * kScale15));
     w32_fast(mmio, kMgaDr7,  clamp_cslope(dr_dy * kScale15));
@@ -757,6 +759,8 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     w32_fast(mmio, kMgaDr12, clamp_c15(p0.b + fdx * db_dx + fdy * db_dy));
     w32_fast(mmio, kMgaDr14, clamp_cslope(db_dx * kScale15));
     w32_fast(mmio, kMgaDr15, clamp_cslope(db_dy * kScale15));
+
+    mga_fifo(mmio, 16);
     w32_fast(mmio, kMgaTmr0, static_cast<uint32_t>(static_cast<int32_t>(ds_dx * kScale24)));
     w32_fast(mmio, kMgaTmr1, static_cast<uint32_t>(static_cast<int32_t>(ds_dy * kScale24)));
     w32_fast(mmio, kMgaTmr2, static_cast<uint32_t>(static_cast<int32_t>(dt_dx * kScale24)));
@@ -770,7 +774,7 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const MgaEdge e02 = make_edge(p0.x, p0.y, p2.x, p2.y);
     const MgaEdge e01 = make_edge(p0.x, p0.y, p1.x, p1.y);
     const MgaEdge e12 = make_edge(p1.x, p1.y, p2.x, p2.y);
-    mga_fifo(mmio, 20);
+    mga_fifo(mmio, 16);
     w32_fast(mmio, kMgaYDst, static_cast<uint32_t>(p0.y));
     if (cross > 0) {
         emit_left_edge(mmio, e02);
