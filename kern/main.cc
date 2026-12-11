@@ -536,14 +536,27 @@ bool any_pending_service_msgs() {
     return false;
 }
 
+size_t g_handoff_target = kMaxTasks;
+
 void wake_service_waiters(uint32_t svc_idx) {
     const uint32_t owner = g_services[svc_idx].owner_task_idx;
+    if (owner < g_task_count) {
+        Task& ot = g_tasks[owner];
+        if (ot.state == TaskState::kBlocked &&
+            (ot.blocked_svc_idx == static_cast<int32_t>(svc_idx) || ot.blocked_svc_idx == -2)) {
+            ot.state = TaskState::kRunnable;
+            ot.blocked_svc_idx = -1;
+            g_handoff_target = owner;
+            return;
+        }
+    }
     for (size_t i = 0; i < g_task_count; ++i) {
         if (g_tasks[i].state == TaskState::kBlocked &&
             (g_tasks[i].blocked_svc_idx == static_cast<int32_t>(svc_idx) ||
              (g_tasks[i].blocked_svc_idx == -2 && i == owner))) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_svc_idx = -1;
+            g_handoff_target = i;
         }
     }
 }
@@ -555,6 +568,7 @@ void wake_req_waiters(uint32_t req_id, int32_t reply_status) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_req_id = 0;
             g_tasks[i].blocked_xcore = false;
+            g_handoff_target = i;
             if (g_tasks[i].blocked_needs_reply) {
                 g_tasks[i].blocked_needs_reply = false;
                 g_tasks[i].pending_ipc_done = true;
@@ -723,6 +737,28 @@ void schedule_next() {
     }
 
     for (;;) {
+        // Direct IPC handoff (L4-style fast path): switch straight to the just-woken
+        // server or client in O(1), unless a core server's async queue is >= half full.
+        if (g_handoff_target < g_task_count) {
+            const size_t target = g_handoff_target;
+            g_handoff_target = kMaxTasks;
+            bool queue_pressure = false;
+            for (size_t i = 0; i < 8; ++i) {
+                if (g_services[i].active && g_services[i].remote_cpu == 0 &&
+                    (g_services[i].tail - g_services[i].head) >= (kServiceQueueCap / 2)) {
+                    queue_pressure = true;
+                    break;
+                }
+            }
+            if (!queue_pressure && target != g_current_idx && g_tasks[target].state == TaskState::kRunnable) {
+                g_current_idx = target;
+                g_tasks[target].time_slice = slice_for_nice(g_tasks[target].nice);
+                ++g_context_switches;
+                ++g_tasks[target].switches;
+                g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
+                return;
+            }
+        }
         // Low-latency microkernel priority: prefer runnable servers with pending IPC messages.
         for (size_t i = 0; i < kMaxServices; ++i) {
             if (g_services[i].active && g_services[i].remote_cpu == 0 &&
@@ -2116,10 +2152,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             while (n > 0) putc(tmp[--n]);
         };
         const uint64_t ticks = g_timer_ticks;
+        const uint64_t now = g_hal->timer_now();
+        const uint32_t hz_khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u, nullptr));
+        const uint64_t us = (hz_khz > 0) ? abi::divmod_u64_u32(now * 1000ULL, hz_khz, nullptr) : (ticks * 10000ULL);
         puts("uptime_ms=");
         putu(ticks * 10ULL);
         puts(" ticks=");
         putu(ticks);
+        puts(" us=");
+        putu(us);
         buf[pos] = '\0';
         const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
@@ -4538,29 +4579,62 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     Task* t = current_task();
-    abi::IoRing ring{};
-    if (!g_hal->copy_from_user(&ring, ring_user_addr, sizeof(ring))) {
+    // Partial ring copy: read only the 24-byte header + active SQEs instead of all 1344 bytes.
+    struct RingHdr {
+        uint32_t sq_head;
+        uint32_t sq_tail;
+        uint32_t cq_head;
+        uint32_t cq_tail;
+        uint32_t capacity;
+        uint32_t mask;
+    };
+    RingHdr hdr{};
+    if (!g_hal->copy_from_user(&hdr, ring_user_addr, sizeof(hdr))) {
         return abi::kErrPerm;
     }
-    if (ring.capacity != abi::kRingCapacity || ring.mask != abi::kRingMask) {
+    if (hdr.capacity != abi::kRingCapacity || hdr.mask != abi::kRingMask) {
         return abi::kErrInval;
     }
 
-    intptr_t processed = 0;
+    uint32_t pending = hdr.sq_tail - hdr.sq_head;
+    if (pending > abi::kRingCapacity) {
+        pending = abi::kRingCapacity;
+    }
+
+    abi::Sqe sq_local[abi::kRingCapacity];
+    if (pending > 0) {
+        const hal::VirtAddr sq_base = ring_user_addr + offsetof(abi::IoRing, sq);
+        const uint32_t start = hdr.sq_head & hdr.mask;
+        const uint32_t first = (start + pending <= abi::kRingCapacity)
+                                   ? pending
+                                   : (abi::kRingCapacity - start);
+        if (!g_hal->copy_from_user(&sq_local[0], sq_base + start * sizeof(abi::Sqe),
+                                   first * sizeof(abi::Sqe))) {
+            return abi::kErrPerm;
+        }
+        if (pending > first) {
+            if (!g_hal->copy_from_user(&sq_local[first], sq_base,
+                                       (pending - first) * sizeof(abi::Sqe))) {
+                return abi::kErrPerm;
+            }
+        }
+    }
+
+    abi::Cqe cq_local[abi::kRingCapacity];
+    const uint32_t orig_cq_tail = hdr.cq_tail;
+    uint32_t processed = 0;
     bool should_resched = false;
     Task* forked_child = nullptr;
-    uint32_t fork_cq_idx = 0;
-    while (ring.sq_head != ring.sq_tail && !should_resched) {
-        const uint32_t sq_idx = ring.sq_head & ring.mask;
-        const abi::Sqe sqe = ring.sq[sq_idx];
-        ++ring.sq_head;
+    uint32_t fork_local_idx = 0;
+
+    for (uint32_t i = 0; i < pending && !should_resched; ++i) {
+        const abi::Sqe& sqe = sq_local[i];
+        ++hdr.sq_head;
 
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kSigReturn) {
             if (!t->in_signal) {
-                const uint32_t cq_idx = ring.cq_tail & ring.mask;
-                ring.cq[cq_idx] = abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
-                ++ring.cq_tail;
-                ++processed;
+                cq_local[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
+                ++hdr.cq_tail;
                 continue;
             }
             t->ctx = t->saved_sig_ctx;
@@ -4583,46 +4657,64 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             if (eres == abi::kErrOk) {
                 return static_cast<intptr_t>(exec_arg);
             }
-            const uint32_t cq_idx = ring.cq_tail & ring.mask;
-            ring.cq[cq_idx] = abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
-            ++ring.cq_tail;
-            ++processed;
+            cq_local[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
+            ++hdr.cq_tail;
             continue;
         }
 
         int32_t res = 0;
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
             res = handle_fork(t, ring_user_addr, &forked_child);
-            fork_cq_idx = ring.cq_tail & ring.mask;
+            fork_local_idx = processed;
         } else {
             res = dispatch_sqe(t, sqe, &should_resched);
         }
 
-        const uint32_t cq_idx = ring.cq_tail & ring.mask;
-        ring.cq[cq_idx] = abi::Cqe{
+        cq_local[processed++] = abi::Cqe{
             .user_data = sqe.user_data,
             .result = res,
             .flags = 0,
         };
-        ++ring.cq_tail;
-        ++processed;
+        ++hdr.cq_tail;
         if (forked_child != nullptr) break;
     }
 
-    if (!g_hal->copy_to_user(ring_user_addr, &ring, sizeof(ring))) {
+    auto write_ring_out = [&](const abi::Cqe* cqes) -> bool {
+        if (processed > 0) {
+            const hal::VirtAddr cq_base = ring_user_addr + offsetof(abi::IoRing, cq);
+            const uint32_t start = orig_cq_tail & hdr.mask;
+            const uint32_t first = (start + processed <= abi::kRingCapacity)
+                                       ? processed
+                                       : (abi::kRingCapacity - start);
+            if (!g_hal->copy_to_user(cq_base + start * sizeof(abi::Cqe), &cqes[0],
+                                     first * sizeof(abi::Cqe))) {
+                return false;
+            }
+            if (processed > first) {
+                if (!g_hal->copy_to_user(cq_base, &cqes[first],
+                                         (processed - first) * sizeof(abi::Cqe))) {
+                    return false;
+                }
+            }
+        }
+        return g_hal->copy_to_user(ring_user_addr, &hdr, 16);
+    };
+
+    if (!write_ring_out(cq_local)) {
         return abi::kErrPerm;
     }
     if (forked_child != nullptr) {
-        abi::IoRing child_ring = ring;
-        child_ring.cq[fork_cq_idx].result = 0;
+        abi::Cqe child_cq[abi::kRingCapacity];
+        for (uint32_t i = 0; i < processed; ++i) child_cq[i] = cq_local[i];
+        child_cq[fork_local_idx].result = 0;
         g_hal->aspace_switch(forked_child->aspace);
-        g_hal->copy_to_user(ring_user_addr, &child_ring, sizeof(child_ring));
+        write_ring_out(child_cq);
         g_hal->aspace_switch(t->aspace);
     }
     if (should_resched) {
         schedule_next();
     }
-    return processed;
+    return static_cast<intptr_t>(processed);
 }
 
 void c1_drain_ic_ring() {

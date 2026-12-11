@@ -224,44 +224,53 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
 
+    usr::ShmCache shm_cache{};
+    shm_cache.init(devmgr_shm_va());
     abi::IpcMsg msg{};
+    bool has_reply = false;
+    uint32_t reply_req_id = 0;
+    uint32_t reply_status = 0;
+    uintptr_t reply_addr = 0;
+    uint32_t reply_len = 0;
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             static_cast<uint32_t>(ep),
-                                                             reinterpret_cast<uintptr_t>(&msg),
-                                                             sizeof(msg), 0, 102));
+        const int32_t r = usr::ipc_reply_and_recv(ring, static_cast<uint32_t>(ep), &msg,
+                                                  has_reply, reply_req_id, reply_status,
+                                                  reply_addr, reply_len);
+        has_reply = false;
+        reply_addr = 0;
+        reply_len = 0;
         if (r <= 0) continue;
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (msg.shm_id != 0) {
-                const uintptr_t va = devmgr_shm_va();
+                char* base = shm_cache.map(ring, msg.shm_id);
                 size_t n = 0;
-                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, msg.shm_id, va, 4096, 0, 103)) == 0) {
-                    char* dst = reinterpret_cast<char*>(va) + msg.shm_offset;
+                if (base) {
+                    char* dst = base + msg.shm_offset;
                     n = report_len < msg.len ? report_len : msg.len;
                     for (size_t i = 0; i < n; ++i) dst[i] = report[i];
                     if (n < msg.len) dst[n] = '\0';
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, msg.shm_id, va, 4096, 0, 104));
                 }
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
-                                                   static_cast<uint32_t>(n), 105));
+                has_reply = true;
+                reply_req_id = msg.req_id;
+                reply_status = static_cast<uint32_t>(n);
             } else {
                 const size_t n = report_len < msg.len ? report_len : msg.len;
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                                   reinterpret_cast<uintptr_t>(report),
-                                                   static_cast<uint32_t>(n),
-                                                   static_cast<uint32_t>(n), 105));
+                has_reply = true;
+                reply_req_id = msg.req_id;
+                reply_addr = reinterpret_cast<uintptr_t>(report);
+                reply_len = static_cast<uint32_t>(n);
+                reply_status = static_cast<uint32_t>(n);
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             char cmd[96]{};
             size_t clen = 0;
             if (msg.shm_id != 0 && msg.len > 0) {
-                const uintptr_t va = devmgr_shm_va();
-                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, msg.shm_id, va, 4096, 0, 103)) == 0) {
-                    const char* src = reinterpret_cast<const char*>(va) + msg.shm_offset;
+                char* base = shm_cache.map(ring, msg.shm_id);
+                if (base) {
+                    const char* src = base + msg.shm_offset;
                     clen = (msg.len < sizeof(cmd) - 1) ? msg.len : (sizeof(cmd) - 1);
                     for (size_t i = 0; i < clen; ++i) cmd[i] = src[i];
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, msg.shm_id, va, 4096, 0, 104));
                 }
             } else if (msg.len > 0) {
                 clen = (msg.len < sizeof(cmd) - 1) ? msg.len : (sizeof(cmd) - 1);
@@ -343,11 +352,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 scan_and_bind(ring, report, sizeof(report), report_len);
             }
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
-                                               static_cast<uint32_t>(reply_rc), 106));
+            has_reply = true;
+            reply_req_id = msg.req_id;
+            reply_status = static_cast<uint32_t>(reply_rc);
         } else {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
-                                               abi::kErrOk, 107));
+            has_reply = true;
+            reply_req_id = msg.req_id;
+            reply_status = abi::kErrOk;
         }
     }
 }

@@ -80,6 +80,52 @@ inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
     return ring_pop_cqe(ring, cqe) ? cqe.result : abi::kErrInval;
 }
 
+// Batched server Reply+Recv in a single sys_ring_enter (L4 ReplyWait equivalent):
+// submits optional kIpcReply + kIpcRecv together, cutting server traps per RPC in half
+// and enabling immediate direct IPC handoff when the receive queue is empty.
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcMsg* msg_out,
+                                  bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
+                                  uintptr_t reply_addr = 0, uint32_t reply_len = 0) {
+    if (has_reply) {
+        ring_push(ring, make_sqe(abi::OpCode::kIpcReply, reply_req_id, reply_addr, reply_len, reply_status, 240));
+    }
+    ring_push(ring, make_sqe(abi::OpCode::kIpcRecv, recv_ep,
+                             reinterpret_cast<uintptr_t>(msg_out), sizeof(*msg_out), 0, 241));
+    abi::sys_ring_enter(&ring, 0);
+    int32_t recv_res = abi::kErrAgain;
+    abi::Cqe cqe;
+    while (ring_pop_cqe(ring, cqe)) {
+        if (cqe.user_data == 241) {
+            recv_res = cqe.result;
+        }
+    }
+    return recv_res;
+}
+
+// Persistent per-server client SHM mapping cache (avoids per-RPC kShmMap/kShmUnmap + TLB flush).
+struct ShmCache {
+    static constexpr size_t kMaxIds = 64;
+    uintptr_t base_va = 0;
+    uintptr_t slots[kMaxIds]{};
+
+    void init(uintptr_t base) {
+        base_va = base;
+        for (size_t i = 0; i < kMaxIds; ++i) slots[i] = 0;
+    }
+
+    char* map(abi::IoRing& ring, uint32_t shm_id) {
+        if (shm_id == 0 || shm_id >= kMaxIds) return nullptr;
+        if (slots[shm_id] == 0) {
+            const uintptr_t va = base_va + static_cast<uintptr_t>(shm_id) * 4096;
+            if (ring_call(ring, make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
+                return nullptr;
+            }
+            slots[shm_id] = va;
+        }
+        return reinterpret_cast<char*>(slots[shm_id]);
+    }
+};
+
 inline int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
     return ring_call(ring, make_sqe(abi::OpCode::kOpen, 0,
                                     reinterpret_cast<uintptr_t>(path),

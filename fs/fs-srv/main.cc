@@ -496,11 +496,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     abi::IpcMsg msg;
+    bool has_reply = false;
+    uint32_t reply_req_id = 0;
+    uint32_t reply_status = 0;
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             abi::kIpcRecvAny,
-                                                             reinterpret_cast<uintptr_t>(&msg),
-                                                             sizeof(msg), 0, 105));
+        const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg,
+                                                  has_reply, reply_req_id, reply_status);
+        has_reply = false;
         if (r > 0) {
             if (static_cast<int32_t>(msg.reserved) == ep_fsroot) {
                 int32_t reply_code = abi::kErrOk;
@@ -803,8 +805,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                 }
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                                   0, 0, static_cast<uint32_t>(reply_code), 106));
+                has_reply = true;
+                reply_req_id = msg.req_id;
+                reply_status = static_cast<uint32_t>(reply_code);
                 continue;
             }
 
@@ -1054,8 +1057,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                     ctl_resp[ctl_resp_len] = '\0';
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                                       0, 0, abi::kErrOk, 106));
+                    has_reply = true;
+                    reply_req_id = msg.req_id;
+                    reply_status = abi::kErrOk;
                     continue;
                 }
                 src = ctl_resp;
@@ -1097,8 +1101,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                 }
             }
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                               0, 0, abi::kErrOk, 106));
+            has_reply = true;
+            reply_req_id = msg.req_id;
+            reply_status = abi::kErrOk;
         }
     }
 }

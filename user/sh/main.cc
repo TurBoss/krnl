@@ -1834,6 +1834,95 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     }
 }
 
+[[gnu::noinline]] uint64_t read_time_us(abi::IoRing& ring) {
+    const int32_t fd = usr::p9_open(ring, "/dev/time", abi::kOpenRead);
+    if (fd < 0) return 0;
+    char buf[96]{};
+    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
+    usr::close(ring, fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    for (int32_t i = 0; i + 3 < n; ++i) {
+        if (buf[i] == 'u' && buf[i + 1] == 's' && buf[i + 2] == '=') {
+            uint64_t v = 0;
+            for (int32_t j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) {
+                v = v * 10ULL + static_cast<uint64_t>(buf[j] - '0');
+            }
+            return v;
+        }
+    }
+    return 0;
+}
+
+[[gnu::noinline]] void run_ipctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    constexpr uint32_t kFsIters = 500;
+    constexpr uint32_t kSvcIters = 250;
+    constexpr uint32_t kScratchOff = 2560;
+
+    // 1. Measure synchronous zero-copy SHM IPC round-trips to fs-srv (/etc/version).
+    uint64_t fs_us = 0;
+    bool fs_ok = false;
+    const int32_t vfd = usr::p9_open(ring, "/etc/version", abi::kOpenRead);
+    if (vfd >= 0) {
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(vfd), 0, 64, 0, 120);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = kScratchOff;
+        // Warmup 2 RPCs.
+        for (uint32_t i = 0; i < 2; ++i) {
+            int32_t r = abi::kErrAgain;
+            while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+        }
+        const uint64_t t0 = read_time_us(ring);
+        uint32_t ok_cnt = 0;
+        for (uint32_t i = 0; i < kFsIters; ++i) {
+            int32_t r = abi::kErrAgain;
+            while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+            if (r > 0) ++ok_cnt;
+        }
+        const uint64_t t1 = read_time_us(ring);
+        usr::close(ring, vfd);
+        fs_us = (t1 > t0) ? (t1 - t0) : 1ULL;
+        fs_ok = (ok_cnt == kFsIters);
+    }
+
+    // 2. Measure synchronous zero-copy SHM IPC round-trips to init (/proc/svc).
+    uint64_t svc_us = 0;
+    bool svc_ok = false;
+    const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenRead);
+    if (sfd >= 0) {
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd), 0, 128, 0, 121);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.offset = kScratchOff;
+        for (uint32_t i = 0; i < 2; ++i) {
+            int32_t r = abi::kErrAgain;
+            while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+        }
+        const uint64_t t0 = read_time_us(ring);
+        uint32_t ok_cnt = 0;
+        for (uint32_t i = 0; i < kSvcIters; ++i) {
+            int32_t r = abi::kErrAgain;
+            while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+            if (r > 0) ++ok_cnt;
+        }
+        const uint64_t t1 = read_time_us(ring);
+        usr::close(ring, sfd);
+        svc_us = (t1 > t0) ? (t1 - t0) : 1ULL;
+        svc_ok = (ok_cnt == kSvcIters);
+    }
+
+    char out[160];
+    size_t pos = 0;
+    pos = usr::append_str(out, pos, (fs_ok && svc_ok) ? "[sh] ipc_bench OK (fs500=" : "[sh] ipc_bench FAIL (fs500=");
+    pos = usr::append_uint(out, pos, fs_us);
+    pos = usr::append_str(out, pos, "us svc250=");
+    pos = usr::append_uint(out, pos, svc_us);
+    pos = usr::append_str(out, pos, "us)\n");
+    out[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
+}
+
 [[gnu::noinline]] void run_fbtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
     if (sfd >= 0) {
@@ -3133,6 +3222,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_hidtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "fbtest")) {
         run_fbtest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "ipctest")) {
+        run_ipctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
         char resp[64]{};
         fs_ctl_cmd(ring, shm_id, shm_buf, "sync", resp, sizeof(resp));
@@ -4246,6 +4337,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pcitest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hidtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "fbtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ipctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo last-line-ok | tail 1");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 

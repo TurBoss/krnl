@@ -134,11 +134,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     abi::IpcMsg msg;
+    bool has_reply = false;
+    uint32_t reply_req_id = 0;
+    uint32_t reply_status = 0;
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             abi::kIpcRecvAny,
-                                                             reinterpret_cast<uintptr_t>(&msg),
-                                                             sizeof(msg), 0, 104));
+        const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg,
+                                                  has_reply, reply_req_id, reply_status);
+        has_reply = false;
         if (r > 0) {
             const int32_t cur_ep = static_cast<int32_t>(msg.reserved);
             int32_t reply_code = abi::kErrOk;
@@ -259,8 +261,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
             }
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                               0, 0, static_cast<uint32_t>(reply_code), 105));
+            has_reply = true;
+            reply_req_id = msg.req_id;
+            reply_status = static_cast<uint32_t>(reply_code);
         }
     }
 }
