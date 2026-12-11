@@ -34,6 +34,7 @@ int accept(int sockfd, struct sockaddr* addr, uint32_t* addrlen);
 int connect(int sockfd, const struct sockaddr* addr, uint32_t addrlen);
 ssize_t send(int sockfd, const void* buf, size_t len, int flags);
 ssize_t recv(int sockfd, void* buf, size_t len, int flags);
+int dns_resolve(const char* host, uint32_t* ipv4_be_out);
 
 #ifdef __cplusplus
 }

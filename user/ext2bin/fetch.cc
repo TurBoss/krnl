@@ -87,7 +87,9 @@ extern "C" int main(int argc, char** argv) {
     struct sockaddr_in sin{};
     sin.sin_family = AF_INET;
     sin.sin_port = abi::cpu_to_be16(static_cast<uint16_t>(port));
-    sin.sin_addr.s_addr = abi::cpu_to_be32(parse_ipv4(host));
+    if (dns_resolve(host, &sin.sin_addr.s_addr) != 0) {
+        sin.sin_addr.s_addr = abi::cpu_to_be32(parse_ipv4(host));
+    }
     if (connect(s, reinterpret_cast<const struct sockaddr*>(&sin), sizeof(sin)) != 0) {
         close(s);
         fprintf(stderr, "fetch: connect failed\n");

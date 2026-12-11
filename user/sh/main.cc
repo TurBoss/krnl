@@ -2286,7 +2286,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 }
                 char fcap[128]{};
                 const int32_t frc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/fetch",
-                                                  "/ext2/bin/fetch http://127.0.0.1:8083/etc/hello.txt -o /ext2/fetched.txt",
+                                                  "/ext2/bin/fetch http://localhost:8083/etc/hello.txt -o /ext2/fetched.txt",
                                                   fcap, sizeof(fcap));
                 const int32_t hrc2 = usr::wait(ring, fpid);
                 char fcat[128]{};

@@ -988,4 +988,43 @@ int puts(const char* s) {
     return static_cast<int>(n + 1);
 }
 
+static bool parse_dotted_ipv4(const char* s, uint32_t* be_out) {
+    uint32_t parts[4] = {0, 0, 0, 0};
+    int idx = 0;
+    bool has_digit = false;
+    for (const char* p = s; *p != '\0' && *p != '\n' && *p != '\r'; ++p) {
+        if (*p == '.') {
+            if (!has_digit || idx >= 3) return false;
+            ++idx;
+            has_digit = false;
+        } else if (*p >= '0' && *p <= '9') {
+            parts[idx] = parts[idx] * 10u + static_cast<uint32_t>(*p - '0');
+            if (parts[idx] > 255u) return false;
+            has_digit = true;
+        } else {
+            return false;
+        }
+    }
+    if (idx != 3 || !has_digit) return false;
+    const uint32_t h = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    *be_out = abi::cpu_to_be32(h);
+    return true;
+}
+
+int dns_resolve(const char* host, uint32_t* ipv4_be_out) {
+    if (!host || !ipv4_be_out || host[0] == '\0') return -1;
+    if (parse_dotted_ipv4(host, ipv4_be_out)) return 0;
+    const int fd = open("/net/dns", O_RDWR);
+    if (fd < 0) return -1;
+    char q[80]{};
+    const int qn = snprintf(q, sizeof(q), "resolve %s", host);
+    if (qn > 0) write(fd, q, static_cast<size_t>(qn));
+    char resp[32]{};
+    const ssize_t rn = read(fd, resp, sizeof(resp) - 1);
+    close(fd);
+    if (rn <= 0) return -1;
+    resp[rn] = '\0';
+    return parse_dotted_ipv4(resp, ipv4_be_out) ? 0 : -1;
+}
+
 } // extern "C"

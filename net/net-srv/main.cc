@@ -593,6 +593,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     char ping_str[64];
     char tcp_str[48];
     char dns_str[64];
+    char dns_res_str[32] = "127.0.0.1\n";
+    bool dns_queried = false;
     char ip_str[96];
     for (size_t i = 0; i < sizeof(mac_str); ++i) mac_str[i] = 0;
     for (size_t i = 0; i < sizeof(arp_str); ++i) arp_str[i] = 0;
@@ -1026,9 +1028,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
                     const uint32_t kind = msg.fid & 0xFu;
-                    if (id < kMaxConns && kind == 1) {
+                    if (id < kMaxConns && (kind == 1 || (kind == 3 && table[id].state == ConnState::kClosed))) {
+                        if (!is_udp && table[id].wire_tcp && ok && gw_ready && table[id].state == ConnState::kEstablished) {
+                            dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                 table[id].src_port, table[id].dst_port,
+                                                 table[id].seq, table[id].ack, 0x11, nullptr, 0);
+                        }
                         table[id].state = ConnState::kFree;
+                        table[id].wire_tcp = false;
                         table[id].rx_len = 0;
+                        table[id].peer_id = -1;
                     }
                 }
 
@@ -1037,6 +1046,43 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
 
+            if (ep == ep_dns && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                const char* qsrc = msg.data;
+                if (msg.shm_id != 0) {
+                    const char* base = map_client_shm(ring, msg.shm_id);
+                    if (base) qsrc = base + msg.shm_offset;
+                }
+                char qhost[64]{};
+                size_t ql = (msg.len < sizeof(qhost) - 1) ? msg.len : (sizeof(qhost) - 1);
+                for (size_t i = 0; i < ql; ++i) qhost[i] = qsrc[i];
+                while (ql > 0 && (qhost[ql - 1] == '\n' || qhost[ql - 1] == '\r' || qhost[ql - 1] == ' ')) --ql;
+                qhost[ql] = '\0';
+                const char* hn = qhost;
+                if (ql > 8 && qhost[0] == 'r' && qhost[1] == 'e' && qhost[2] == 's' && qhost[3] == 'o' &&
+                    qhost[4] == 'l' && qhost[5] == 'v' && qhost[6] == 'e' && qhost[7] == ' ') {
+                    hn = qhost + 8;
+                }
+                auto h_eq = [](const char* a, const char* b) -> bool {
+                    while (*a && *b) { if (*a++ != *b++) return false; }
+                    return *a == '\0' && *b == '\0';
+                };
+                if (h_eq(hn, "localhost")) {
+                    size_t rp = usr::append_str(dns_res_str, 0, "127.0.0.1\n");
+                    dns_res_str[rp] = '\0';
+                } else if (h_eq(hn, "gateway")) {
+                    size_t rp = usr::append_str(dns_res_str, 0, "10.0.2.2\n");
+                    dns_res_str[rp] = '\0';
+                } else {
+                    size_t rp = usr::append_str(dns_res_str, 0, "127.0.0.1\n");
+                    dns_res_str[rp] = '\0';
+                }
+                dns_queried = true;
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                                                   static_cast<uint32_t>(msg.len), 105));
+                continue;
+            }
+            const bool is_dns_q = (ep == ep_dns && dns_queried);
+            if (is_dns_q) dns_queried = false;
             const char* src = mac_str;
             if (ep == ep_arp) {
                 src = arp_str;
@@ -1045,7 +1091,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (ep == ep_tcp) {
                 src = tcp_str;
             } else if (ep == ep_dns) {
-                src = dns_str;
+                src = is_dns_q ? dns_res_str : dns_str;
             } else if (ep == ep_ip) {
                 src = ip_str;
             } else if (ep == ep_dhcp) {
@@ -1053,17 +1099,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 (void)ep_mac;
             }
+            size_t n = usr::cstr_len(src);
+            if (n > msg.len) n = msg.len;
             if (msg.shm_id != 0) {
                 char* dst = map_client_shm(ring, msg.shm_id);
                 if (dst) {
-                    size_t n = usr::cstr_len(src);
-                    if (n > msg.len) n = msg.len;
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = src[i];
                     if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                 }
             }
+            const uint32_t rstat = is_dns_q ? static_cast<uint32_t>(n) : static_cast<uint32_t>(abi::kErrOk);
+            const uintptr_t raddr = (msg.shm_id == 0 && is_dns_q) ? reinterpret_cast<uintptr_t>(src) : 0;
+            const uint32_t rlen = (msg.shm_id == 0 && is_dns_q) ? static_cast<uint32_t>(n) : 0;
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                               0, 0, abi::kErrOk, 105));
+                                               raddr, rlen, rstat, 105));
         }
     }
 }

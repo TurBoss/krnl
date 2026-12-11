@@ -38,7 +38,9 @@ extern "C" int main(int argc, char** argv) {
     struct sockaddr_in sin{};
     sin.sin_family = AF_INET;
     sin.sin_port = abi::cpu_to_be16(static_cast<uint16_t>(port));
-    sin.sin_addr.s_addr = abi::cpu_to_be32(ip);
+    if (dns_resolve(argv[1], &sin.sin_addr.s_addr) != 0) {
+        sin.sin_addr.s_addr = abi::cpu_to_be32(ip);
+    }
     if (connect(s, reinterpret_cast<const struct sockaddr*>(&sin), sizeof(sin)) != 0) {
         close(s);
         return 1;
