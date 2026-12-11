@@ -1083,4 +1083,67 @@ void sync(void) {
     (void)write_ctl_cmd("/fs/ctl", "sync");
 }
 
+char* strchr(const char* s, int c) {
+    const char ch = static_cast<char>(c);
+    for (; *s != '\0'; ++s) {
+        if (*s == ch) return const_cast<char*>(s);
+    }
+    return (ch == '\0') ? const_cast<char*>(s) : nullptr;
+}
+
+char* strtok(char* str, const char* delim) {
+    static char* saved = nullptr;
+    char* p = str ? str : saved;
+    if (!p) return nullptr;
+    while (*p != '\0' && strchr(delim, *p) != nullptr) ++p;
+    if (*p == '\0') { saved = nullptr; return nullptr; }
+    char* tok = p;
+    while (*p != '\0' && strchr(delim, *p) == nullptr) ++p;
+    if (*p != '\0') {
+        *p = '\0';
+        saved = p + 1;
+    } else {
+        saved = nullptr;
+    }
+    return tok;
+}
+
+void qsort(void* base, size_t nmemb, size_t size, int (*compar)(const void*, const void*)) {
+    if (!base || nmemb < 2 || size == 0 || !compar) return;
+    auto* bytes = static_cast<uint8_t*>(base);
+    auto swap_elem = [&](size_t a, size_t b) {
+        uint8_t* pa = bytes + a * size;
+        uint8_t* pb = bytes + b * size;
+        for (size_t k = 0; k < size; ++k) {
+            const uint8_t tmp = pa[k];
+            pa[k] = pb[k];
+            pb[k] = tmp;
+        }
+    };
+    for (size_t gap = nmemb / 2; gap > 0; gap /= 2) {
+        for (size_t i = gap; i < nmemb; ++i) {
+            for (size_t j = i; j >= gap && compar(bytes + (j - gap) * size, bytes + j * size) > 0; j -= gap) {
+                swap_elem(j - gap, j);
+            }
+        }
+    }
+}
+
+int system(const char* command) {
+    if (!command) return 1;
+    static constexpr char kShMod[] = "sh";
+    char args[192]{};
+    const int alen = snprintf(args, sizeof(args), "sh -c %s", command);
+    if (alen <= 0) return -1;
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kShMod),
+                                sizeof(kShMod) - 1, 2u, 240);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+    sp.aux[1] = static_cast<uint64_t>(alen);
+    const int32_t pid = usr::ring_call(g_ring, sp);
+    if (pid < 0) return -1;
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return st;
+}
+
 } // extern "C"

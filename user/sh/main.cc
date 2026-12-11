@@ -2501,6 +2501,20 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                            exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ping",
                                                          "/ext2/bin/ping gateway", pg_out, sizeof(pg_out)) == 0 &&
                                            str_contains(pg_out, "10.0.2.2"));
+                bool sort_ok = false;
+                {
+                    write_path(ring, shm_id, shm_buf, "/ext2/s.txt", "c\na\nb\na\n", false);
+                    run_cmd_chain(ring, cons_fd, 0, shm_id, shm_buf, "cat /ext2/s.txt | sort | uniq > /ext2/su.txt");
+                    char su[32]{};
+                    const int32_t surc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
+                                                       "/ext2/bin/cat /ext2/su.txt", su, sizeof(su));
+                    static constexpr char kSTmp[] = "/ext2/s.txt";
+                    static constexpr char kSuTmp[] = "/ext2/su.txt";
+                    int32_t ul1 = abi::kErrAgain, ul2 = abi::kErrAgain;
+                    while (ul1 == abi::kErrAgain) ul1 = usr::unlink(ring, kSTmp);
+                    while (ul2 == abi::kErrAgain) ul2 = usr::unlink(ring, kSuTmp);
+                    sort_ok = (surc == 0 && cmd_eq(su, "a\nb\nc"));
+                }
                 // Sparse triple-indirect block (i_block[14]) E2E check: lbn = 12 + 256 + 65536 + 1 = 65805.
                 bool tind_ok = false;
                 {
@@ -2539,7 +2553,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         while (tul == abi::kErrAgain) tul = usr::unlink(ring, kTindPath);
                     }
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && tind_ok);
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && tind_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);

@@ -12,6 +12,8 @@ void free(void* ptr);
 int atoi(const char* s);
 char* getenv(const char* name);
 int setenv(const char* name, const char* value, int overwrite);
+void qsort(void* base, size_t nmemb, size_t size, int (*compar)(const void*, const void*));
+int system(const char* command);
 void exit(int status) __attribute__((noreturn));
 
 #ifdef __cplusplus
