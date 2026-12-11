@@ -620,6 +620,17 @@ void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* p
 }
 
 static int32_t g_last_status = 0;
+static char g_history[16][96]{};
+static size_t g_hist_count = 0;
+
+void record_history(const char* cmd) {
+    if (!cmd || cmd[0] == '\0') return;
+    char* dst = g_history[g_hist_count % 16];
+    size_t i = 0;
+    while (cmd[i] != '\0' && i + 1 < 96) { dst[i] = cmd[i]; ++i; }
+    dst[i] = '\0';
+    ++g_hist_count;
+}
 
 void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                    uint32_t shm_id, char* shm_buf, const char* cmdline);
@@ -628,9 +639,114 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     static char env_buf[192];
     bool env_loaded = false;
     size_t env_len = 0;
+    auto load_env = [&]() {
+        if (env_loaded) return;
+        env_loaded = true;
+        const int32_t efd = usr::p9_open(ring, "/proc/env", abi::kOpenRead);
+        if (efd >= 0) {
+            const int32_t n = usr::p9_read(ring, efd, env_buf, sizeof(env_buf) - 1);
+            usr::close(ring, efd);
+            if (n > 0) env_len = static_cast<size_t>(n);
+        }
+    };
+    auto lookup_env = [&](const char* key, size_t klen, size_t& vstart, size_t& vlen) -> bool {
+        load_env();
+        size_t p = 0;
+        bool found = false;
+        while (p < env_len) {
+            while (p < env_len && env_buf[p] == ' ') ++p;
+            size_t start = p;
+            while (p < env_len && env_buf[p] != ' ' && env_buf[p] != '\n') ++p;
+            size_t tok_len = p - start;
+            if (tok_len > klen && env_buf[start + klen] == '=') {
+                bool match = true;
+                for (size_t m = 0; m < klen; ++m) {
+                    if (env_buf[start + m] != key[m]) { match = false; break; }
+                }
+                if (match) {
+                    vstart = start + klen + 1;
+                    vlen = tok_len - (klen + 1);
+                    found = true;
+                }
+            }
+        }
+        return found;
+    };
+    auto parse_arith_atom = [&](const char*& p) -> int32_t {
+        while (*p == ' ' || *p == '\t') ++p;
+        bool neg = false;
+        if (*p == '-') { neg = true; ++p; }
+        else if (*p == '+') { ++p; }
+        if (*p == '$') ++p;
+        if (*p >= '0' && *p <= '9') {
+            int32_t v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+            return neg ? -v : v;
+        }
+        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || *p == '_') {
+            char key[32]{};
+            size_t kl = 0;
+            while (((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                    (*p >= '0' && *p <= '9') || *p == '_') && kl + 1 < sizeof(key)) {
+                key[kl++] = *p++;
+            }
+            size_t vs = 0, vl = 0;
+            int32_t v = 0;
+            if (lookup_env(key, kl, vs, vl)) {
+                bool vn = false;
+                size_t k = 0;
+                if (k < vl && env_buf[vs + k] == '-') { vn = true; ++k; }
+                while (k < vl && env_buf[vs + k] >= '0' && env_buf[vs + k] <= '9') {
+                    v = v * 10 + (env_buf[vs + k] - '0');
+                    ++k;
+                }
+                if (vn) v = -v;
+            }
+            return neg ? -v : v;
+        }
+        return 0;
+    };
+
     size_t out = 0;
+    bool in_squote = false;
+    bool in_dquote = false;
     for (size_t i = 0; src[i] != '\0' && out + 1 < dst_cap;) {
-        if (src[i] == '$' && src[i + 1] == '?') {
+        if (src[i] == '\'' && !in_dquote) {
+            in_squote = !in_squote;
+            ++i;
+            continue;
+        }
+        if (src[i] == '"' && !in_squote) {
+            in_dquote = !in_dquote;
+            ++i;
+            continue;
+        }
+        if (!in_squote && src[i] == '$' && src[i + 1] == '(' && src[i + 2] == '(') {
+            const char* p = src + i + 3;
+            int32_t acc = parse_arith_atom(p);
+            while (*p != '\0' && !(p[0] == ')' && p[1] == ')')) {
+                while (*p == ' ' || *p == '\t') ++p;
+                if (p[0] == ')' && p[1] == ')') break;
+                const char op = *p++;
+                const int32_t rhs = parse_arith_atom(p);
+                if (op == '+') acc += rhs;
+                else if (op == '-') acc -= rhs;
+                else if (op == '*') acc *= rhs;
+                else if (op == '/' && rhs != 0) acc /= rhs;
+                else if (op == '%' && rhs != 0) acc %= rhs;
+            }
+            if (p[0] == ')' && p[1] == ')') p += 2;
+            if (acc < 0 && out + 1 < dst_cap) {
+                dst[out++] = '-';
+                acc = -acc;
+            }
+            char num[16];
+            const size_t npos = usr::append_uint(num, 0, static_cast<uint32_t>(acc));
+            for (size_t k = 0; k < npos && out + 1 < dst_cap; ++k) dst[out++] = num[k];
+            i = static_cast<size_t>(p - src);
+            continue;
+        }
+        if (!in_squote && src[i] == '$' && src[i + 1] == '?') {
             uint64_t val = static_cast<uint64_t>(g_last_status >= 0 ? g_last_status : 1);
             char num[16];
             size_t npos = usr::append_uint(num, 0, val);
@@ -638,7 +754,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             i += 2;
             continue;
         }
-        if (src[i] == '$' && ((src[i + 1] >= 'A' && src[i + 1] <= 'Z') ||
+        if (!in_squote && src[i] == '$' && ((src[i + 1] >= 'A' && src[i + 1] <= 'Z') ||
                               (src[i + 1] >= 'a' && src[i + 1] <= 'z') || src[i + 1] == '_')) {
             size_t j = i + 1;
             char key[32]{};
@@ -649,39 +765,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 key[klen++] = src[j++];
             }
             key[klen] = '\0';
-            if (!env_loaded) {
-                env_loaded = true;
-                const int32_t efd = usr::p9_open(ring, "/proc/env", abi::kOpenRead);
-                if (efd >= 0) {
-                    const int32_t n = usr::p9_read(ring, efd, env_buf, sizeof(env_buf) - 1);
-                    usr::close(ring, efd);
-                    if (n > 0) env_len = static_cast<size_t>(n);
-                }
-            }
-            size_t p = 0;
-            size_t best_val_start = 0;
-            size_t best_val_len = 0;
-            bool found_key = false;
-            while (p < env_len) {
-                while (p < env_len && env_buf[p] == ' ') ++p;
-                size_t start = p;
-                while (p < env_len && env_buf[p] != ' ' && env_buf[p] != '\n') ++p;
-                size_t tok_len = p - start;
-                if (tok_len > klen && env_buf[start + klen] == '=') {
-                    bool match = true;
-                    for (size_t m = 0; m < klen; ++m) {
-                        if (env_buf[start + m] != key[m]) { match = false; break; }
-                    }
-                    if (match) {
-                        best_val_start = start + klen + 1;
-                        best_val_len = tok_len - (klen + 1);
-                        found_key = true;
-                    }
-                }
-            }
-            if (found_key) {
-                for (size_t m = 0; m < best_val_len && out + 1 < dst_cap; ++m) {
-                    dst[out++] = env_buf[best_val_start + m];
+            size_t vs = 0, vl = 0;
+            if (lookup_env(key, klen, vs, vl)) {
+                for (size_t m = 0; m < vl && out + 1 < dst_cap; ++m) {
+                    dst[out++] = env_buf[vs + m];
                 }
             }
             i = j;
@@ -759,7 +846,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         "false && echo bad > /fs/etc/rc.out\n"
         "false || echo status=$? > /fs/etc/rc.st\n"
         "if [ -f /fs/etc/rc ] && [ $GREET = hello-rc ]; then echo if-ok > /fs/etc/rc.if; else echo if-bad > /fs/etc/rc.if; fi\n"
-        "for k in a b c; do echo $k >> /fs/etc/rc.for; done\n";
+        "for k in a b c; do echo $k >> /fs/etc/rc.for; done\n"
+        "export N=0\n"
+        "while [ $N -lt 3 ]; do export N=$((N + 1)); done\n"
+        "echo \"$N;ok\" > /fs/etc/rc.w\n";
     write_path(ring, shm_id, shm_buf, "/fs/etc/rc", kScript, false);
     run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, "/fs/etc/rc");
 
@@ -792,13 +882,14 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         out[n] = '\0';
         return n;
     };
-    char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{};
+    char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{}, out5[48]{};
     read_small("/fs/etc/rc.out", out1, sizeof(out1));
     read_small("/fs/etc/rc.st", out2, sizeof(out2));
     read_small("/fs/etc/rc.if", out3, sizeof(out3));
     read_small("/fs/etc/rc.for", out4, sizeof(out4));
+    read_small("/fs/etc/rc.w", out5, sizeof(out5));
     const bool ok = cmd_eq(out1, "hello-rc-ok") && cmd_eq(out2, "status=1") &&
-                    cmd_eq(out3, "if-ok") && cmd_eq(out4, "abc");
+                    cmd_eq(out3, "if-ok") && cmd_eq(out4, "abc") && cmd_eq(out5, "3;ok");
     char msg[128];
     size_t pos = 0;
     if (ok) {
@@ -3385,6 +3476,19 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_cowtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sigtest")) {
         run_sigtest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "history")) {
+        const size_t total = g_hist_count;
+        const size_t start = (total > 16) ? (total - 16) : 0;
+        for (size_t idx = start; idx < total; ++idx) {
+            pos = 0;
+            pos = usr::append_uint(line, pos, idx + 1);
+            pos = usr::append_str(line, pos, " ");
+            pos = usr::append_str(line, pos, g_history[idx % 16]);
+            line[pos++] = '\n';
+            line[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        }
+        g_last_status = 0;
     } else if (cmd_eq(cmd, "true")) {
         g_last_status = 0;
     } else if (cmd_eq(cmd, "false")) {
@@ -4546,6 +4650,30 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         }
     }
 
+    // Inline loop: while <cond>; do <body>; done
+    if (starts_with(cmdline, "while ")) {
+        const char* p_do   = find_kw(cmdline + 6, "; do ");
+        const char* p_done = find_kw(cmdline + 6, "; done");
+        if (p_do && p_done && p_do < p_done) {
+            char cond_buf[160]{};
+            size_t cl = static_cast<size_t>(p_do - (cmdline + 6));
+            if (cl >= sizeof(cond_buf)) cl = sizeof(cond_buf) - 1;
+            for (size_t k = 0; k < cl; ++k) cond_buf[k] = cmdline[6 + k];
+            cond_buf[cl] = '\0';
+            char body_buf[160]{};
+            size_t bl = static_cast<size_t>(p_done - (p_do + 5));
+            if (bl >= sizeof(body_buf)) bl = sizeof(body_buf) - 1;
+            for (size_t k = 0; k < bl; ++k) body_buf[k] = p_do[5 + k];
+            body_buf[bl] = '\0';
+            for (int iter = 0; iter < 64; ++iter) {
+                run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, cond_buf);
+                if (g_last_status != 0) break;
+                run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, body_buf);
+            }
+            return;
+        }
+    }
+
     size_t i = 0;
     int prev_op = 0; // 0 = start, 1 = ';', 2 = '&&', 3 = '||'
     while (cmdline[i] != '\0') {
@@ -4554,10 +4682,15 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         char seg[160]{};
         size_t sl = 0;
         int next_op = 0;
+        bool sq = false, dq = false;
         while (cmdline[i] != '\0') {
-            if (cmdline[i] == ';') { next_op = 1; ++i; break; }
-            if (cmdline[i] == '&' && cmdline[i + 1] == '&') { next_op = 2; i += 2; break; }
-            if (cmdline[i] == '|' && cmdline[i + 1] == '|') { next_op = 3; i += 2; break; }
+            if (cmdline[i] == '\'' && !dq) { sq = !sq; }
+            else if (cmdline[i] == '"' && !sq) { dq = !dq; }
+            if (!sq && !dq) {
+                if (cmdline[i] == ';') { next_op = 1; ++i; break; }
+                if (cmdline[i] == '&' && cmdline[i + 1] == '&') { next_op = 2; i += 2; break; }
+                if (cmdline[i] == '|' && cmdline[i + 1] == '|') { next_op = 3; i += 2; break; }
+            }
             if (sl + 1 < sizeof(seg)) seg[sl++] = cmdline[i];
             ++i;
         }
@@ -4584,6 +4717,7 @@ void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     pos = usr::append_str(pfx, pos, "\n");
     pfx[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, pfx);
+    record_history(cmd);
     run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, cmd);
 }
 
