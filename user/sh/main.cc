@@ -1946,12 +1946,13 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
     char* scratch = shm_buf + 2560;
     constexpr uint32_t kScratchOff = 2560;
+    char drv_name[32] = "none";
     char kbd_ch = '?';
     int32_t mdx = 0, mdy = 0, mbtn = 0;
     bool ctl_ok = false;
 
     if (cfd >= 0) {
-        // Check /dev/hidctl status string.
+        // Check /dev/hidctl status string ("drv=<name> hw=...").
         abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, 128, 0, 88);
         crd.flags = abi::kSqeFlagShm;
         crd.aux[0] = shm_id;
@@ -1961,6 +1962,14 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (cn > 0) {
             scratch[cn < 128 ? cn : 127] = '\0';
             ctl_ok = (scratch[0] == 'd' && scratch[1] == 'r' && scratch[2] == 'v' && scratch[3] == '=');
+            if (ctl_ok) {
+                size_t di = 0;
+                while (di + 1 < sizeof(drv_name) && scratch[4 + di] != '\0' && scratch[4 + di] != ' ') {
+                    drv_name[di] = scratch[4 + di];
+                    ++di;
+                }
+                drv_name[di] = '\0';
+            }
         }
 
         // Inject Shift+A (Set-1: 0x2A make LShift, 0x1E make 'a', 0x9E break 'a', 0xAA break LShift).
@@ -2033,8 +2042,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
     const bool ok = ctl_ok && kbd_ch == 'A' && mdx == 5 && mdy == 2 && mbtn == 1;
     char out[96]{};
-    size_t pos = usr::append_str(out, 0, ok ? "[sh] hid_input OK (drv=ps2-i8042 kbd="
-                                            : "[sh] hid_input FAIL (drv=ps2-i8042 kbd=");
+    size_t pos = usr::append_str(out, 0, ok ? "[sh] hid_input OK (drv="
+                                            : "[sh] hid_input FAIL (drv=");
+    pos = usr::append_str(out, pos, drv_name);
+    pos = usr::append_str(out, pos, " kbd=");
     out[pos++] = kbd_ch;
     pos = usr::append_str(out, pos, " mouse=");
     pos = usr::append_uint(out, pos, static_cast<uint32_t>(mdx));

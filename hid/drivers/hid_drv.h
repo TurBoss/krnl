@@ -1,6 +1,8 @@
 #pragma once
 
+#include "abi/endian.h"
 #include "abi/input.h"
+#include "abi/pci.h"
 #include "common/ring_client.h"
 
 namespace hid {
@@ -23,5 +25,7 @@ struct HidDev {
 };
 
 HidDev* probe_ps2(abi::IoRing& ring);
+HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+HidDev* probe_hid(abi::IoRing& ring);
 
 } // namespace hid

@@ -2725,7 +2725,9 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     (d.owner_pid != 0 && d.owner_pid == t->id) ||
                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
-                    (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0);
+                    (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
+                    (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
+                     (t->caps & kCapConsole) != 0);
                 if (!allowed) {
                     return abi::kErrPerm;
                 }
@@ -2928,7 +2930,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
-    if ((t->caps & (kCapBlk | kCapNet)) == 0) {
+    if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
