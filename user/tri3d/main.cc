@@ -209,7 +209,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             const bool chk = (((tx >> 3) ^ (ty >> 3)) & 1u) != 0u;
                             px = chk ? 0x00D85030u : 0x002858B8u; // warm orange / cobalt checker
                         }
-                        abi::wr_le32(tcs + tp, px);
+                        abi::wr_le32(tcs + tp, 0xFF000000u | px);
                         tp += 4u;
                     }
                 }

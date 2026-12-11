@@ -16,10 +16,14 @@ constexpr uintptr_t kMgaMAccess     = 0x1C04; // Memory Access (pixel depth)
 constexpr uintptr_t kMgaPlnWt       = 0x1C1C; // Plane Write Mask
 constexpr uintptr_t kMgaBCol        = 0x1C20; // Background Color
 constexpr uintptr_t kMgaFCol        = 0x1C24; // Foreground Color
-constexpr uintptr_t kMgaSgn         = 0x1C58; // Sign register (blit direction)
-constexpr uintptr_t kMgaAr0         = 0x1C60; // Address Register 0
+constexpr uintptr_t kMgaSgn         = 0x1C58; // Sign register (blit / trapezoid edge signs)
+constexpr uintptr_t kMgaAr0         = 0x1C60; // Address Register 0 (trap dyL)
+constexpr uintptr_t kMgaAr1         = 0x1C64; // Address Register 1 (trap errL)
+constexpr uintptr_t kMgaAr2         = 0x1C68; // Address Register 2 (trap -|dxL|)
 constexpr uintptr_t kMgaAr3         = 0x1C6C; // Address Register 3
-constexpr uintptr_t kMgaAr5         = 0x1C74; // Address Register 5 (source pitch)
+constexpr uintptr_t kMgaAr4         = 0x1C70; // Address Register 4 (trap errR)
+constexpr uintptr_t kMgaAr5         = 0x1C74; // Address Register 5 (source pitch / trap -|dxR|)
+constexpr uintptr_t kMgaAr6         = 0x1C78; // Address Register 6 (trap dyR)
 constexpr uintptr_t kMgaCxBndry     = 0x1C80; // Clipping X Boundary
 constexpr uintptr_t kMgaFxBndry     = 0x1C84; // Fill X Boundary
 constexpr uintptr_t kMgaYDstLen     = 0x1C88; // Y Destination & Length
@@ -27,6 +31,8 @@ constexpr uintptr_t kMgaPitch       = 0x1C8C; // Destination Pitch (in pixels)
 constexpr uintptr_t kMgaYDstOrg     = 0x1C94; // Y Destination Origin (legacy)
 constexpr uintptr_t kMgaYTop        = 0x1C98; // Clipping Y Top
 constexpr uintptr_t kMgaYBot        = 0x1C9C; // Clipping Y Bottom
+constexpr uintptr_t kMgaFxLeft      = 0x1CA8; // Trapezoid Left X (signed 16-bit)
+constexpr uintptr_t kMgaFxRight     = 0x1CAC; // Trapezoid Right X (signed 16-bit)
 constexpr uintptr_t kMgaDr4         = 0x1CD0; // Gouraud Red start (s8.15)
 constexpr uintptr_t kMgaDr6         = 0x1CD8; // Gouraud Red dX (s8.15)
 constexpr uintptr_t kMgaDr7         = 0x1CDC; // Gouraud Red dY (s8.15)
@@ -34,8 +40,11 @@ constexpr uintptr_t kMgaDr8         = 0x1CE0; // Gouraud Green start (s8.15)
 constexpr uintptr_t kMgaDr10        = 0x1CE8; // Gouraud Green dX (s8.15)
 constexpr uintptr_t kMgaDr11        = 0x1CEC; // Gouraud Green dY (s8.15)
 constexpr uintptr_t kMgaDr12        = 0x1CF0; // Gouraud Blue start (s8.15)
+constexpr uintptr_t kMgaFogCol      = 0x1CF4; // Fog color
 constexpr uintptr_t kMgaDr14        = 0x1CF8; // Gouraud Blue dX (s8.15)
 constexpr uintptr_t kMgaDr15        = 0x1CFC; // Gouraud Blue dY (s8.15)
+constexpr uintptr_t kMgaWFlag       = 0x1DC4; // WARP / 3D flag register 0
+constexpr uintptr_t kMgaWFlag1      = 0x1DE0; // WARP / 3D flag register 1 (G400)
 constexpr uintptr_t kMgaExec        = 0x0100; // OR with drawing register to trigger execution
 
 constexpr uintptr_t kMgaFifoStatus  = 0x1E10; // Low 8 bits = free FIFO slots
@@ -53,10 +62,12 @@ constexpr uintptr_t kMgaInsts1      = 0x1FDA;
 constexpr uintptr_t kMgaExtVgaIdx   = 0x1FDE;
 constexpr uintptr_t kMgaExtVgaData  = 0x1FDF;
 
-// G200 / G400 / G550 linear VRAM origin & 3D alpha control registers
+// G200 / G400 / G550 linear VRAM origin & 3D alpha/stencil control registers
 constexpr uintptr_t kMgaAlphaCtrl   = 0x2C7C;
 constexpr uintptr_t kMgaSrcOrg      = 0x2CB4;
 constexpr uintptr_t kMgaDstOrg      = 0x2CB8;
+constexpr uintptr_t kMgaStencil     = 0x2CC8;
+constexpr uintptr_t kMgaStencilCtl  = 0x2CCC;
 
 // MGA1064 integrated RAMDAC (indexed via 0x3C00 / 0x3C0A)
 constexpr uintptr_t kMgaDacIdx      = 0x3C00;
@@ -182,18 +193,28 @@ void mga_wait_idle(FbDev* self) {
 
 void mga_init_2d(MgaDev* m) {
     const uintptr_t mmio = m->mmio;
+    const uint32_t max_x = (m->base.width > 0) ? (m->base.width - 1u) : 0x0FFFu;
+    const uint32_t max_y = (m->base.height > 0 && m->cur_pitch_px > 0)
+        ? ((m->base.height - 1u) * m->cur_pitch_px) : 0x01FFFFFFu;
     mga_wait_idle_mmio(mmio);
-    mga_fifo(mmio, 10);
+    mga_fifo(mmio, 16);
     w32(mmio, kMgaPitch, m->cur_pitch_px);
     w32(mmio, kMgaYDstOrg, 0u);
     w32(mmio, kMgaPlnWt, 0xFFFFFFFFu);
     w32(mmio, kMgaSrcOrg, 0u);
     w32(mmio, kMgaDstOrg, 0u);
     w32(mmio, kMgaOpMode, 0x00000004u); // Little-endian DMA_BLIT
-    w32(mmio, kMgaCxBndry, 0xFFFF0000u);
+    w32(mmio, kMgaCxBndry, (max_x << 16) | 0u);
     w32(mmio, kMgaYTop, 0u);
-    w32(mmio, kMgaYBot, 0x01FFFFFFu);
+    w32(mmio, kMgaYBot, max_y);
     w32(mmio, kMgaMAccess, 0x00000002u); // 32-bpp (PW32)
+    w32(mmio, kMgaFogCol, 0u);
+    w32(mmio, kMgaWFlag, 0u);
+    if (m->device_id != abi::kPciDevMatroxG200) {
+        w32(mmio, kMgaWFlag1, 0u);
+        w32(mmio, kMgaStencil, 0u);
+        w32(mmio, kMgaStencilCtl, 0u);
+    }
 }
 
 // --- Hardware KMS Modesetting (CRTC + CRTCEXT + MGA1064 Pixel PLL C) ---
@@ -488,7 +509,31 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     return true;
 }
 
-// --- Hardware 3D Gouraud-Shaded Triangle Rasterizer (DR4..DR15 + DWG_TRAP | ATYPE_I) ---
+// --- Hardware 3D Gouraud-Shaded Triangle Rasterizer (True Hardware Trapezoids: AR0..AR6 + DR4..DR15 + DWG_TRAP) ---
+
+inline uint32_t clamp_c15(float v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 255.0f) return (255u << 15) | 0x7FFFu;
+    return static_cast<uint32_t>(v * 32768.0f);
+}
+
+inline void mga_emit_trap_edges(uintptr_t mmio, int32_t xLt, int32_t dxL, int32_t dyL,
+                                int32_t xRt, int32_t dxR, int32_t dyR, int32_t y_top, int32_t h) {
+    uint32_t sgn = 0u;
+    int32_t adxL = dxL, adxR = dxR;
+    if (adxL < 0) { sgn |= 0x00000002u; adxL = -adxL; } // S_sdxl_neg
+    if (adxR < 0) { sgn |= 0x00000020u; adxR = -adxR; } // S_sdxr_neg
+    w32_fast(mmio, kMgaSgn,     sgn);
+    w32_fast(mmio, kMgaAr0,     static_cast<uint32_t>(dyL) & 0x3FFFFu);
+    w32_fast(mmio, kMgaAr1,     static_cast<uint32_t>(dyL >> 1) & 0xFFFFFFu);
+    w32_fast(mmio, kMgaAr2,     static_cast<uint32_t>(-adxL) & 0x3FFFFu);
+    w32_fast(mmio, kMgaAr4,     static_cast<uint32_t>(dyR >> 1) & 0xFFFFFFu);
+    w32_fast(mmio, kMgaAr5,     static_cast<uint32_t>(-adxR) & 0x3FFFFu);
+    w32_fast(mmio, kMgaAr6,     static_cast<uint32_t>(dyR) & 0x3FFFFu);
+    w32_fast(mmio, kMgaFxLeft,  static_cast<uint32_t>(xLt) & 0xFFFFu);
+    w32_fast(mmio, kMgaFxRight, static_cast<uint32_t>(xRt) & 0xFFFFu);
+    w32_fast(mmio, kMgaYDstLen | kMgaExec, (static_cast<uint32_t>(y_top) << 16) | static_cast<uint32_t>(h));
+}
 
 bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                              int32_t x0, int32_t y0, uint32_t rgb0,
@@ -504,10 +549,12 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     if (y0 > y1) swap_v(x0, y0, rgb0, x1, y1, rgb1);
     if (y1 > y2) swap_v(x1, y1, rgb1, x2, y2, rgb2);
     if (y0 > y1) swap_v(x0, y0, rgb0, x1, y1, rgb1);
-    if (y2 == y0) return true;
+    const int32_t max_h = static_cast<int32_t>(m->base.height);
+    if (y2 <= y0 || y2 <= 0 || y0 >= max_h) return true;
 
-    const float dy02 = static_cast<float>(y2 - y0), dy01 = static_cast<float>(y1 - y0);
-    const float area = static_cast<float>(x1 - x0) * dy02 - static_cast<float>(x2 - x0) * dy01;
+    const float dx1 = static_cast<float>(x1 - x0), dy1 = static_cast<float>(y1 - y0),
+                dx2 = static_cast<float>(x2 - x0), dy2 = static_cast<float>(y2 - y0);
+    const float area = dx1 * dy2 - dx2 * dy1;
     if (area > -0.5f && area < 0.5f) return true;
     const float inv_area = 1.0f / area;
 
@@ -515,86 +562,62 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     const float r1 = static_cast<float>((rgb1 >> 16) & 0xFFu), g1 = static_cast<float>((rgb1 >> 8) & 0xFFu), b1 = static_cast<float>(rgb1 & 0xFFu);
     const float r2 = static_cast<float>((rgb2 >> 16) & 0xFFu), g2 = static_cast<float>((rgb2 >> 8) & 0xFFu), b2 = static_cast<float>(rgb2 & 0xFFu);
     constexpr float kScale15 = 32768.0f;
-    auto grad_x = [&](float c0, float c1, float c2) -> float {
-        return ((c1 - c0) * dy02 - (c2 - c0) * dy01) * inv_area;
-    };
+    auto grad_x = [&](float c0, float c1, float c2) -> float { return ((c1 - c0) * dy2 - (c2 - c0) * dy1) * inv_area; };
+    auto grad_y = [&](float c0, float c1, float c2) -> float { return (dx1 * (c2 - c0) - dx2 * (c1 - c0)) * inv_area; };
     const float dr_dx = grad_x(r0, r1, r2), dg_dx = grad_x(g0, g1, g2), db_dx = grad_x(b0, b1, b2);
+    const float dr_dy = grad_y(r0, r1, r2), dg_dy = grad_y(g0, g1, g2), db_dy = grad_y(b0, b1, b2);
 
     const uintptr_t mmio = m->mmio;
-    mga_fifo(mmio, 12);
-    w32_fast(mmio, kMgaMAccess, 0x00000002u);
-    w32_fast(mmio, kMgaPitch, pitch_px);
-    w32_fast(mmio, kMgaDstOrg, dst_vram_off);
-    w32_fast(mmio, kMgaAlphaCtrl, 0x00000001u); // AC_src_one | AC_dst_zero (opaque)
-    w32_fast(mmio, kMgaDwgCtl, kDwgTrap | kDwgAtypeI | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
-    w32_fast(mmio, kMgaDr6,  static_cast<uint32_t>(static_cast<int32_t>(dr_dx * kScale15)) & 0xFFFFFFu);
-    w32_fast(mmio, kMgaDr7,  0u);
-    w32_fast(mmio, kMgaDr10, static_cast<uint32_t>(static_cast<int32_t>(dg_dx * kScale15)) & 0xFFFFFFu);
-    w32_fast(mmio, kMgaDr11, 0u);
-    w32_fast(mmio, kMgaDr14, static_cast<uint32_t>(static_cast<int32_t>(db_dx * kScale15)) & 0xFFFFFFu);
-    w32_fast(mmio, kMgaDr15, 0u);
+    mga_fifo(mmio, 16);
+    w32_fast(mmio, kMgaMAccess,   0x00000002u);
+    w32_fast(mmio, kMgaPitch,     pitch_px);
+    w32_fast(mmio, kMgaDstOrg,    dst_vram_off);
+    w32_fast(mmio, kMgaAlphaCtrl, 0x00000101u); // AC_src_one | AC_dst_zero | AC_amode_alpha_channel
+    w32_fast(mmio, kMgaDwgCtl,    kDwgTrap | kDwgAtypeI | kDwgShiftZero | kDwgReplace);
+    w32_fast(mmio, kMgaDr6,       static_cast<uint32_t>(static_cast<int32_t>(dr_dx * kScale15)) & 0xFFFFFFu);
+    w32_fast(mmio, kMgaDr7,       static_cast<uint32_t>(static_cast<int32_t>(dr_dy * kScale15)) & 0xFFFFFFu);
+    w32_fast(mmio, kMgaDr10,      static_cast<uint32_t>(static_cast<int32_t>(dg_dx * kScale15)) & 0xFFFFFFu);
+    w32_fast(mmio, kMgaDr11,      static_cast<uint32_t>(static_cast<int32_t>(dg_dy * kScale15)) & 0xFFFFFFu);
+    w32_fast(mmio, kMgaDr14,      static_cast<uint32_t>(static_cast<int32_t>(db_dx * kScale15)) & 0xFFFFFFu);
+    w32_fast(mmio, kMgaDr15,      static_cast<uint32_t>(static_cast<int32_t>(db_dy * kScale15)) & 0xFFFFFFu);
 
-    const int32_t max_w = static_cast<int32_t>(m->base.width), max_h = static_cast<int32_t>(m->base.height);
-    const int32_t y_start = (y0 < 0) ? 0 : y0, y_end = (y2 >= max_h) ? (max_h - 1) : y2;
-    const float inv_dy02 = 1.0f / dy02;
-    const float inv_dy01 = (y1 > y0) ? (1.0f / dy01) : 0.0f;
-    const float inv_dy12 = (y2 > y1) ? (1.0f / static_cast<float>(y2 - y1)) : 0.0f;
-
-    auto clamp_c15 = [](float v) -> uint32_t {
-        if (v <= 0.0f) return 0u;
-        if (v >= 255.0f) return (255u << 15) | 0x7FFFu;
-        return static_cast<uint32_t>(v * kScale15);
+    auto emit_gtrap = [&](int32_t y_top, int32_t y_bot,
+                          int32_t xLt, int32_t dxL, int32_t dyL,
+                          int32_t xRt, int32_t dxR, int32_t dyR) {
+        if (y_bot <= y_top || y_bot <= 0 || y_top >= max_h) return;
+        if (y_top < 0) {
+            const int32_t skip = -y_top;
+            xLt += (dxL * skip) / dyL;
+            xRt += (dxR * skip) / dyR;
+            y_top = 0;
+        }
+        if (y_bot > max_h) y_bot = max_h;
+        const int32_t h = y_bot - y_top;
+        if (h <= 0) return;
+        const float fx = static_cast<float>(xLt - x0), fy = static_cast<float>(y_top - y0);
+        mga_fifo(mmio, 16);
+        w32_fast(mmio, kMgaDr4,  clamp_c15(r0 + fx * dr_dx + fy * dr_dy));
+        w32_fast(mmio, kMgaDr8,  clamp_c15(g0 + fx * dg_dx + fy * dg_dy));
+        w32_fast(mmio, kMgaDr12, clamp_c15(b0 + fx * db_dx + fy * db_dy));
+        mga_emit_trap_edges(mmio, xLt, dxL, dyL, xRt, dxR, dyR, y_top, h);
     };
 
-    uint32_t fifo_avail = 0;
-    for (int32_t y = y_start; y <= y_end; ++y) {
-        const float fA = static_cast<float>(y - y0) * inv_dy02;
-        int32_t xA = x0 + static_cast<int32_t>(static_cast<float>(x2 - x0) * fA);
-        float rA = r0 + (r2 - r0) * fA, gA = g0 + (g2 - g0) * fA, bA = b0 + (b2 - b0) * fA;
-
-        int32_t xB = x1;
-        float rB = r1, gB = g1, bB = b1;
-        if (y < y1 && y1 > y0) {
-            const float fB = static_cast<float>(y - y0) * inv_dy01;
-            xB = x0 + static_cast<int32_t>(static_cast<float>(x1 - x0) * fB);
-            rB = r0 + (r1 - r0) * fB; gB = g0 + (g1 - g0) * fB; bB = b0 + (b1 - b0) * fB;
-        } else if (y2 > y1) {
-            const float fB = static_cast<float>(y - y1) * inv_dy12;
-            xB = x1 + static_cast<int32_t>(static_cast<float>(x2 - x1) * fB);
-            rB = r1 + (r2 - r1) * fB; gB = g1 + (g2 - g1) * fB; bB = b1 + (b2 - b1) * fB;
-        }
-
-        int32_t xL = xA, xR = xB;
-        float rL = rA, gL = gA, bL = bA;
-        if (xA > xB) {
-            xL = xB; xR = xA; rL = rB; gL = gB; bL = bB;
-        }
-        if (xL < 0) {
-            const float skip = static_cast<float>(-xL);
-            rL += skip * dr_dx; gL += skip * dg_dx; bL += skip * db_dx;
-            xL = 0;
-        }
-        if (xR > max_w) xR = max_w;
-        if (xR <= xL) continue;
-
-        if (fifo_avail < 5u) {
-            for (uint32_t spin = 0; spin < 200000u; ++spin) {
-                fifo_avail = r32(mmio, kMgaFifoStatus) & 0xFFu;
-                if (fifo_avail >= 5u) break;
-            }
-        }
-        w32_fast(mmio, kMgaDr4,  clamp_c15(rL));
-        w32_fast(mmio, kMgaDr8,  clamp_c15(gL));
-        w32_fast(mmio, kMgaDr12, clamp_c15(bL));
-        w32_fast(mmio, kMgaFxBndry, (static_cast<uint32_t>(xR) << 16) | static_cast<uint32_t>(xL));
-        w32_fast(mmio, kMgaYDstLen | kMgaExec, (static_cast<uint32_t>(y) << 16) | 1u);
-        if (fifo_avail >= 5u) fifo_avail -= 5u;
+    const int32_t dy02 = y2 - y0, dx02 = x2 - x0;
+    const int32_t x_mid = x0 + (dx02 * (y1 - y0)) / dy02;
+    if (area > 0.0f) {
+        // Long edge p0->p2 is on the LEFT, p1 is on the RIGHT.
+        if (y1 > y0) emit_gtrap(y0, y1, x0, dx02, dy02, x0, x1 - x0, y1 - y0);
+        if (y2 > y1) emit_gtrap(y1, y2, x_mid, dx02, dy02, x1, x2 - x1, y2 - y1);
+    } else {
+        // Long edge p0->p2 is on the RIGHT, p1 is on the LEFT.
+        if (y1 > y0) emit_gtrap(y0, y1, x0, x1 - x0, y1 - y0, x0, dx02, dy02);
+        if (y2 > y1) emit_gtrap(y1, y2, x1, x2 - x1, y2 - y1, x_mid, dx02, dy02);
     }
     mga_mb();
     return true;
 }
 
-// --- Hardware 3D Perspective-Correct Textured + Gouraud-Lit Triangle Rasterizer (TMU + DWG_TEXTURE_TRAP) ---
+// --- Hardware 3D Perspective-Correct Textured + Gouraud-Lit Triangle Rasterizer (TMU + True Hardware Trapezoids) ---
 
 uint32_t log2_pow2(uint32_t v) {
     uint32_t lg = 0;
@@ -632,36 +655,45 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (p0.y > p1.y) swap_v(p0, p1);
     if (p1.y > p2.y) swap_v(p1, p2);
     if (p0.y > p1.y) swap_v(p0, p1);
-    if (p2.y == p0.y) return true;
+    const int32_t max_h = static_cast<int32_t>(m->base.height);
+    if (p2.y <= p0.y || p2.y <= 0 || p0.y >= max_h) return true;
 
-    const float dy02 = static_cast<float>(p2.y - p0.y), dy01 = static_cast<float>(p1.y - p0.y);
-    const float area = static_cast<float>(p1.x - p0.x) * dy02 - static_cast<float>(p2.x - p0.x) * dy01;
+    const float dx1 = static_cast<float>(p1.x - p0.x), dy1 = static_cast<float>(p1.y - p0.y),
+                dx2 = static_cast<float>(p2.x - p0.x), dy2 = static_cast<float>(p2.y - p0.y);
+    const float area = dx1 * dy2 - dx2 * dy1;
     if (area > -0.5f && area < 0.5f) return true;
     const float inv_area = 1.0f / area;
 
-    auto grad_x = [&](float a0, float a1, float a2) -> float {
-        return ((a1 - a0) * dy02 - (a2 - a0) * dy01) * inv_area;
-    };
+    auto grad_x = [&](float a0, float a1, float a2) -> float { return ((a1 - a0) * dy2 - (a2 - a0) * dy1) * inv_area; };
+    auto grad_y = [&](float a0, float a1, float a2) -> float { return (dx1 * (a2 - a0) - dx2 * (a1 - a0)) * inv_area; };
     const float dr_dx = grad_x(p0.r, p1.r, p2.r), dg_dx = grad_x(p0.g, p1.g, p2.g), db_dx = grad_x(p0.b, p1.b, p2.b);
+    const float dr_dy = grad_y(p0.r, p1.r, p2.r), dg_dy = grad_y(p0.g, p1.g, p2.g), db_dy = grad_y(p0.b, p1.b, p2.b);
     const float ds_dx = grad_x(p0.s, p1.s, p2.s), dt_dx = grad_x(p0.t, p1.t, p2.t), dq_dx = grad_x(p0.q, p1.q, p2.q);
+    const float ds_dy = grad_y(p0.s, p1.s, p2.s), dt_dy = grad_y(p0.t, p1.t, p2.t), dq_dy = grad_y(p0.q, p1.q, p2.q);
 
-    constexpr float kScale15 = 32768.0f, kScale20 = 1048576.0f;
+    // Matrox MGA-G200/G400 direct-TMR (non-WARP) specification:
+    //   TMR0,1,6 (S) and TMR2,3,7 (T) = signed 12.20 (s_frac = 20)
+    //   TMR4,5,8 (Q)                  = signed 16.16 (q_frac = 16)
+    //   tw  = log2(tex_w) + (4 - s_frac + q_frac) = log2(tex_w)
+    //   rfw = 8 - log2(tex_w) - (q_frac - 16)     = 8 - log2(tex_w)
+    constexpr float kScale15 = 32768.0f, kScale16 = 65536.0f, kScale20 = 1048576.0f;
     const bool is_g400 = (m->device_id != abi::kPciDevMatroxG200);
-    const uint32_t log2_w = log2_pow2(tex_w), log2_h = log2_pow2(tex_h), ofs = is_g400 ? 11u : 28u;
-    const uint32_t texwidth  = ((tex_w - 1u) << 18) | (((10u - log2_w - 8u) & 63u) << 9) | ((log2_w + ofs) & 63u);
-    const uint32_t texheight = ((tex_h - 1u) << 18) | (((10u - log2_h - 8u) & 63u) << 9) | ((log2_h + ofs) & 63u);
+    const uint32_t log2_w = log2_pow2(tex_w), log2_h = log2_pow2(tex_h);
+    const uint32_t texwidth  = ((tex_w - 1u) << 18) | (((8u - log2_w) & 63u) << 9) | (log2_w & 63u);
+    const uint32_t texheight = ((tex_h - 1u) << 18) | (((8u - log2_h) & 63u) << 9) | (log2_h & 63u);
     const uint32_t texctl = 0x00000006u | 0x00000100u | ((tex_w & 0x7FFu) << 9) | (is_g400 ? 0u : 0x20000000u);
 
     const uintptr_t mmio = m->mmio;
     mga_fifo(mmio, 32);
     w32_fast(mmio, kMgaMAccess, 0x00000002u);
     w32_fast(mmio, kMgaPitch, pitch_px);
+    w32_fast(mmio, kMgaSrcOrg, dst_vram_off);
     w32_fast(mmio, kMgaDstOrg, dst_vram_off);
-    // TEXCTL2 MUST be written before TEXCTL/TEXORG/TEXWIDTH/TEXHEIGHT (bit 31 selects TMU0 vs TMU1,
-    // bit 15 = MGA_G400_TC2_MAGIC is required on G400 to enable the texture unit).
+    w32_fast(mmio, kMgaFCol, 0u);
+    // TEXCTL2 MUST be written before TEXCTL/TEXORG/TEXWIDTH/TEXHEIGHT (bit 15 = MGA_G400_TC2_MAGIC).
     w32_fast(mmio, kMgaTexCtl2, is_g400 ? 0x00008010u : 0x00000010u);
     w32_fast(mmio, kMgaTexCtl, texctl);
-    w32_fast(mmio, kMgaTexFilter, 0x00000022u); // TF_minfilter_bilin | TF_magfilter_bilin
+    w32_fast(mmio, kMgaTexFilter, 0x02000022u); // TF_fthres(0x10) | TF_minfilter_bilin | TF_magfilter_bilin
     w32_fast(mmio, kMgaTexBorder, 0x00000000u);
     w32_fast(mmio, kMgaTexOrg, is_g400 ? (tex_vram_off | 0x4u) : tex_vram_off);
     w32_fast(mmio, kMgaTexOrg1, is_g400 ? (tex_w * tex_h * 4u) : tex_vram_off);
@@ -677,83 +709,55 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         w32_fast(mmio, kMgaTDualStage0, 0x40600000u);
         w32_fast(mmio, kMgaTDualStage1, 0x40600000u);
     }
-    w32_fast(mmio, kMgaAlphaCtrl, is_g400 ? 0x02000001u : 0x00000001u);
-    w32_fast(mmio, kMgaDwgCtl, kDwgTexTrap | kDwgAtypeI | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
+    // AC_src_one | AC_dst_zero | AC_amode_alpha_channel | AC_alphasel_fromtex (matches Mesa mgastate.c)
+    w32_fast(mmio, kMgaAlphaCtrl, 0x00000101u);
+    w32_fast(mmio, kMgaDwgCtl, kDwgTexTrap | kDwgAtypeI | kDwgShiftZero | kDwgReplace);
+    mga_fifo(mmio, 16);
     w32_fast(mmio, kMgaDr6,  static_cast<uint32_t>(static_cast<int32_t>(dr_dx * kScale15)) & 0xFFFFFFu);
-    w32_fast(mmio, kMgaDr7,  0u);
+    w32_fast(mmio, kMgaDr7,  static_cast<uint32_t>(static_cast<int32_t>(dr_dy * kScale15)) & 0xFFFFFFu);
     w32_fast(mmio, kMgaDr10, static_cast<uint32_t>(static_cast<int32_t>(dg_dx * kScale15)) & 0xFFFFFFu);
-    w32_fast(mmio, kMgaDr11, 0u);
+    w32_fast(mmio, kMgaDr11, static_cast<uint32_t>(static_cast<int32_t>(dg_dy * kScale15)) & 0xFFFFFFu);
     w32_fast(mmio, kMgaDr14, static_cast<uint32_t>(static_cast<int32_t>(db_dx * kScale15)) & 0xFFFFFFu);
-    w32_fast(mmio, kMgaDr15, 0u);
+    w32_fast(mmio, kMgaDr15, static_cast<uint32_t>(static_cast<int32_t>(db_dy * kScale15)) & 0xFFFFFFu);
     w32_fast(mmio, kMgaTmr0, static_cast<uint32_t>(static_cast<int32_t>(ds_dx * kScale20)));
-    w32_fast(mmio, kMgaTmr1, 0u);
+    w32_fast(mmio, kMgaTmr1, static_cast<uint32_t>(static_cast<int32_t>(ds_dy * kScale20)));
     w32_fast(mmio, kMgaTmr2, static_cast<uint32_t>(static_cast<int32_t>(dt_dx * kScale20)));
-    w32_fast(mmio, kMgaTmr3, 0u);
-    w32_fast(mmio, kMgaTmr4, static_cast<uint32_t>(static_cast<int32_t>(dq_dx * kScale20)));
-    w32_fast(mmio, kMgaTmr5, 0u);
+    w32_fast(mmio, kMgaTmr3, static_cast<uint32_t>(static_cast<int32_t>(dt_dy * kScale20)));
+    w32_fast(mmio, kMgaTmr4, static_cast<uint32_t>(static_cast<int32_t>(dq_dx * kScale16)));
+    w32_fast(mmio, kMgaTmr5, static_cast<uint32_t>(static_cast<int32_t>(dq_dy * kScale16)));
 
-    const int32_t max_w = static_cast<int32_t>(m->base.width), max_h = static_cast<int32_t>(m->base.height);
-    const int32_t y_start = (p0.y < 0) ? 0 : p0.y, y_end = (p2.y >= max_h) ? (max_h - 1) : p2.y;
-    const float inv_dy02 = 1.0f / dy02;
-    const float inv_dy01 = (p1.y > p0.y) ? (1.0f / dy01) : 0.0f;
-    const float inv_dy12 = (p2.y > p1.y) ? (1.0f / static_cast<float>(p2.y - p1.y)) : 0.0f;
-
-    auto clamp_c15 = [](float v) -> uint32_t {
-        if (v <= 0.0f) return 0u;
-        if (v >= 255.0f) return (255u << 15) | 0x7FFFu;
-        return static_cast<uint32_t>(v * kScale15);
+    auto emit_ttrap = [&](int32_t y_top, int32_t y_bot,
+                          int32_t xLt, int32_t dxL, int32_t dyL,
+                          int32_t xRt, int32_t dxR, int32_t dyR) {
+        if (y_bot <= y_top || y_bot <= 0 || y_top >= max_h) return;
+        if (y_top < 0) {
+            const int32_t skip = -y_top;
+            xLt += (dxL * skip) / dyL;
+            xRt += (dxR * skip) / dyR;
+            y_top = 0;
+        }
+        if (y_bot > max_h) y_bot = max_h;
+        const int32_t h = y_bot - y_top;
+        if (h <= 0) return;
+        const float fx = static_cast<float>(xLt - p0.x), fy = static_cast<float>(y_top - p0.y);
+        mga_fifo(mmio, 18);
+        w32_fast(mmio, kMgaDr4,  clamp_c15(p0.r + fx * dr_dx + fy * dr_dy));
+        w32_fast(mmio, kMgaDr8,  clamp_c15(p0.g + fx * dg_dx + fy * dg_dy));
+        w32_fast(mmio, kMgaDr12, clamp_c15(p0.b + fx * db_dx + fy * db_dy));
+        w32_fast(mmio, kMgaTmr6, static_cast<uint32_t>(static_cast<int32_t>((p0.s + fx * ds_dx + fy * ds_dy) * kScale20)));
+        w32_fast(mmio, kMgaTmr7, static_cast<uint32_t>(static_cast<int32_t>((p0.t + fx * dt_dx + fy * dt_dy) * kScale20)));
+        w32_fast(mmio, kMgaTmr8, static_cast<uint32_t>(static_cast<int32_t>((p0.q + fx * dq_dx + fy * dq_dy) * kScale16)));
+        mga_emit_trap_edges(mmio, xLt, dxL, dyL, xRt, dxR, dyR, y_top, h);
     };
 
-    uint32_t fifo_avail = 0;
-    for (int32_t y = y_start; y <= y_end; ++y) {
-        const float fA = static_cast<float>(y - p0.y) * inv_dy02;
-        int32_t xA = p0.x + static_cast<int32_t>(static_cast<float>(p2.x - p0.x) * fA);
-        float rA = p0.r + (p2.r - p0.r) * fA, gA = p0.g + (p2.g - p0.g) * fA, bA = p0.b + (p2.b - p0.b) * fA;
-        float sA = p0.s + (p2.s - p0.s) * fA, tA = p0.t + (p2.t - p0.t) * fA, qA = p0.q + (p2.q - p0.q) * fA;
-
-        int32_t xB = p1.x;
-        float rB = p1.r, gB = p1.g, bB = p1.b, sB = p1.s, tB = p1.t, qB = p1.q;
-        if (y < p1.y && p1.y > p0.y) {
-            const float fB = static_cast<float>(y - p0.y) * inv_dy01;
-            xB = p0.x + static_cast<int32_t>(static_cast<float>(p1.x - p0.x) * fB);
-            rB = p0.r + (p1.r - p0.r) * fB; gB = p0.g + (p1.g - p0.g) * fB; bB = p0.b + (p1.b - p0.b) * fB;
-            sB = p0.s + (p1.s - p0.s) * fB; tB = p0.t + (p1.t - p0.t) * fB; qB = p0.q + (p1.q - p0.q) * fB;
-        } else if (p2.y > p1.y) {
-            const float fB = static_cast<float>(y - p1.y) * inv_dy12;
-            xB = p1.x + static_cast<int32_t>(static_cast<float>(p2.x - p1.x) * fB);
-            rB = p1.r + (p2.r - p1.r) * fB; gB = p1.g + (p2.g - p1.g) * fB; bB = p1.b + (p2.b - p1.b) * fB;
-            sB = p1.s + (p2.s - p1.s) * fB; tB = p1.t + (p2.t - p1.t) * fB; qB = p1.q + (p2.q - p1.q) * fB;
-        }
-
-        int32_t xL = xA, xR = xB;
-        float rL = rA, gL = gA, bL = bA, sL = sA, tL = tA, qL = qA;
-        if (xA > xB) {
-            xL = xB; xR = xA; rL = rB; gL = gB; bL = bB; sL = sB; tL = tB; qL = qB;
-        }
-        if (xL < 0) {
-            const float skip = static_cast<float>(-xL);
-            rL += skip * dr_dx; gL += skip * dg_dx; bL += skip * db_dx;
-            sL += skip * ds_dx; tL += skip * dt_dx; qL += skip * dq_dx;
-            xL = 0;
-        }
-        if (xR > max_w) xR = max_w;
-        if (xR <= xL) continue;
-
-        if (fifo_avail < 8u) {
-            for (uint32_t spin = 0; spin < 200000u; ++spin) {
-                fifo_avail = r32(mmio, kMgaFifoStatus) & 0xFFu;
-                if (fifo_avail >= 8u) break;
-            }
-        }
-        w32_fast(mmio, kMgaDr4,  clamp_c15(rL));
-        w32_fast(mmio, kMgaDr8,  clamp_c15(gL));
-        w32_fast(mmio, kMgaDr12, clamp_c15(bL));
-        w32_fast(mmio, kMgaTmr6, static_cast<uint32_t>(static_cast<int32_t>(sL * kScale20)));
-        w32_fast(mmio, kMgaTmr7, static_cast<uint32_t>(static_cast<int32_t>(tL * kScale20)));
-        w32_fast(mmio, kMgaTmr8, static_cast<uint32_t>(static_cast<int32_t>(qL * kScale20)));
-        w32_fast(mmio, kMgaFxBndry, (static_cast<uint32_t>(xR) << 16) | static_cast<uint32_t>(xL));
-        w32_fast(mmio, kMgaYDstLen | kMgaExec, (static_cast<uint32_t>(y) << 16) | 1u);
-        if (fifo_avail >= 8u) fifo_avail -= 8u;
+    const int32_t dy02 = p2.y - p0.y, dx02 = p2.x - p0.x;
+    const int32_t x_mid = p0.x + (dx02 * (p1.y - p0.y)) / dy02;
+    if (area > 0.0f) {
+        if (p1.y > p0.y) emit_ttrap(p0.y, p1.y, p0.x, dx02, dy02, p0.x, p1.x - p0.x, p1.y - p0.y);
+        if (p2.y > p1.y) emit_ttrap(p1.y, p2.y, x_mid, dx02, dy02, p1.x, p2.x - p1.x, p2.y - p1.y);
+    } else {
+        if (p1.y > p0.y) emit_ttrap(p0.y, p1.y, p0.x, p1.x - p0.x, p1.y - p0.y, p0.x, dx02, dy02);
+        if (p2.y > p1.y) emit_ttrap(p1.y, p2.y, p1.x, p2.x - p1.x, p2.y - p1.y, x_mid, dx02, dy02);
     }
     mga_mb();
     return true;
