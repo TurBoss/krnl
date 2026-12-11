@@ -700,9 +700,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             while (pn == abi::kErrAgain) pn = usr::ring_call(ring, mrd);
             if (pn > 0) {
                 if (pn > 240) pn = 240;
-                shm_buf[512 + pn] = '\0';
+                char pty_out[244];
+                for (int32_t k = 0; k < pn; ++k) pty_out[k] = shm_buf[512 + k];
+                pty_out[pn] = '\0';
                 term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf,
-                           width, height, pitch, ts, shm_buf + 512);
+                           width, height, pitch, ts, pty_out);
             }
         }
         if (pty_s >= 0) {
