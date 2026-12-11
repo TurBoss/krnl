@@ -33,6 +33,70 @@ uint32_t g_tx_shm_id = 0;
 char* g_tx_shm_buf = nullptr;
 int32_t g_last_bg_pid = -1;
 
+struct Job {
+    bool    used;
+    int32_t pid;
+    bool    stopped;
+    char    cmd[48];
+};
+Job g_jobs[8]{};
+
+void job_add(int32_t pid, const char* cmd) {
+    if (pid < 0) return;
+    for (size_t i = 0; i < 8; ++i) {
+        if (!g_jobs[i].used) {
+            g_jobs[i].used = true;
+            g_jobs[i].pid = pid;
+            g_jobs[i].stopped = false;
+            size_t k = 0;
+            while (cmd[k] != '\0' && k + 1 < sizeof(g_jobs[i].cmd)) {
+                g_jobs[i].cmd[k] = cmd[k];
+                ++k;
+            }
+            g_jobs[i].cmd[k] = '\0';
+            return;
+        }
+    }
+}
+
+void job_remove(int32_t pid) {
+    for (size_t i = 0; i < 8; ++i) {
+        if (g_jobs[i].used && g_jobs[i].pid == pid) {
+            g_jobs[i].used = false;
+        }
+    }
+}
+
+struct ShFunc {
+    bool used;
+    char name[32];
+    char body[160];
+};
+ShFunc g_funcs[8]{};
+
+void func_define(const char* name, const char* body) {
+    size_t slot = 8;
+    for (size_t i = 0; i < 8; ++i) {
+        if (g_funcs[i].used && cmd_eq(g_funcs[i].name, name)) { slot = i; break; }
+        if (!g_funcs[i].used && slot == 8) slot = i;
+    }
+    if (slot == 8) slot = 0;
+    g_funcs[slot].used = true;
+    size_t nl = 0;
+    while (name[nl] != '\0' && nl + 1 < sizeof(g_funcs[slot].name)) { g_funcs[slot].name[nl] = name[nl]; ++nl; }
+    g_funcs[slot].name[nl] = '\0';
+    size_t bl = 0;
+    while (body[bl] != '\0' && bl + 1 < sizeof(g_funcs[slot].body)) { g_funcs[slot].body[bl] = body[bl]; ++bl; }
+    g_funcs[slot].body[bl] = '\0';
+}
+
+const ShFunc* func_find(const char* name) {
+    for (size_t i = 0; i < 8; ++i) {
+        if (g_funcs[i].used && cmd_eq(g_funcs[i].name, name)) return &g_funcs[i];
+    }
+    return nullptr;
+}
+
 struct ThreadTestState {
     usr::Mutex lock;
     volatile uint32_t go{0};
@@ -1127,7 +1191,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         g_last_status = 1;
         return;
     }
-    static char script[512];
+    static char script[1024];
     shm_buf[2560] = '\0';
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, sizeof(script) - 1, 0, 199);
     rd.flags = abi::kSqeFlagShm;
@@ -1192,7 +1256,9 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         "while [ $N -lt 3 ]; do export N=$((N + 1)); done\n"
         "echo \"$N;ok\" > /fs/etc/rc.w\n"
         "echo $(echo cmdsub-ok) > /fs/etc/rc.sub\n"
-        "echo hello-pipe | upper | grep HELLO > /fs/etc/rc.mp\n";
+        "echo hello-pipe | upper | grep HELLO > /fs/etc/rc.mp\n"
+        "greet() { echo hi-$1 > /fs/etc/rc.fn; }\n"
+        "greet krnl\n";
     write_path(ring, shm_id, shm_buf, "/fs/etc/rc", kScript, false);
     run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, "/fs/etc/rc");
 
@@ -1225,7 +1291,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         out[n] = '\0';
         return n;
     };
-    char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{}, out5[48]{}, out6[48]{}, out7[48]{};
+    char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{}, out5[48]{}, out6[48]{}, out7[48]{}, out8[48]{};
     read_small("/fs/etc/rc.out", out1, sizeof(out1));
     read_small("/fs/etc/rc.st", out2, sizeof(out2));
     read_small("/fs/etc/rc.if", out3, sizeof(out3));
@@ -1233,9 +1299,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     read_small("/fs/etc/rc.w", out5, sizeof(out5));
     read_small("/fs/etc/rc.sub", out6, sizeof(out6));
     read_small("/fs/etc/rc.mp", out7, sizeof(out7));
+    read_small("/fs/etc/rc.fn", out8, sizeof(out8));
     const bool ok = cmd_eq(out1, "hello-rc-ok") && cmd_eq(out2, "status=1") &&
                     cmd_eq(out3, "if-ok") && cmd_eq(out4, "abc") && cmd_eq(out5, "3;ok") &&
-                    cmd_eq(out6, "cmdsub-ok") && cmd_eq(out7, "HELLO-PIPE");
+                    cmd_eq(out6, "cmdsub-ok") && cmd_eq(out7, "HELLO-PIPE") && cmd_eq(out8, "hi-krnl");
     char msg[128];
     size_t pos = 0;
     if (ok) {
@@ -3393,6 +3460,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                                                reinterpret_cast<uintptr_t>(mod_name),
                                                                static_cast<uint32_t>(usr::cstr_len(mod_name)), 2, 82));
         g_last_bg_pid = pid;
+        job_add(pid, base);
         pos = 0;
         pos = usr::append_str(line, pos, pid >= 0 ? "[sh] bg pid=" : "[sh] bg FAIL pid=");
         pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid >= 0 ? pid : 0));
@@ -3649,9 +3717,75 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     if (cmd_eq(cmd, "help")) {
         sh_print(ring, cons_fd, shm_id, shm_buf,
                  "[sh] commands: help ls [ls /] cat <p> cp <s> <d> exec <p> stat <p> mkdir <p> rm <p> echo <t> [> <p>] <cmd>|<cmd> [><p>] <cmd>& wait [pid] ps ping 10.0.2.2 ticks exit\n");
+    } else if (cmd_eq(cmd, "jobs")) {
+        for (size_t i = 0; i < 8; ++i) {
+            if (!g_jobs[i].used) continue;
+            pos = 0;
+            pos = usr::append_str(line, pos, "[sh] [");
+            pos = usr::append_uint(line, pos, i + 1);
+            pos = usr::append_str(line, pos, g_jobs[i].stopped ? "] Stopped pid=" : "] Running pid=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(g_jobs[i].pid));
+            pos = usr::append_str(line, pos, " ");
+            pos = usr::append_str(line, pos, g_jobs[i].cmd);
+            pos = usr::append_str(line, pos, "\n");
+            line[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        }
+        g_last_status = 0;
+    } else if (cmd_eq(cmd, "fg") || (starts_with(cmd, "fg ") && cmd[3] != '\0')) {
+        size_t jidx = 8;
+        if (starts_with(cmd, "fg ")) {
+            const uint32_t jn = parse_u32(cmd + 3);
+            if (jn >= 1 && jn <= 8 && g_jobs[jn - 1].used) jidx = jn - 1;
+        } else {
+            for (size_t i = 8; i > 0; --i) {
+                if (g_jobs[i - 1].used) { jidx = i - 1; break; }
+            }
+        }
+        if (jidx < 8) {
+            const int32_t pid = g_jobs[jidx].pid;
+            g_jobs[jidx].stopped = false;
+            const int32_t code = usr::wait(ring, pid);
+            job_remove(pid);
+            if (pid == g_last_bg_pid) g_last_bg_pid = -1;
+            g_last_status = code;
+            pos = 0;
+            pos = usr::append_str(line, pos, "[sh] fg pid=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid));
+            pos = usr::append_str(line, pos, " exit=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(code >= 0 ? code : 99));
+            pos = usr::append_str(line, pos, "\n");
+            line[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        } else {
+            g_last_status = 1;
+        }
+    } else if (cmd_eq(cmd, "bg") || (starts_with(cmd, "bg ") && cmd[3] != '\0')) {
+        size_t jidx = 8;
+        if (starts_with(cmd, "bg ")) {
+            const uint32_t jn = parse_u32(cmd + 3);
+            if (jn >= 1 && jn <= 8 && g_jobs[jn - 1].used) jidx = jn - 1;
+        } else {
+            for (size_t i = 8; i > 0; --i) {
+                if (g_jobs[i - 1].used) { jidx = i - 1; break; }
+            }
+        }
+        if (jidx < 8) {
+            g_jobs[jidx].stopped = false;
+            g_last_status = 0;
+            pos = 0;
+            pos = usr::append_str(line, pos, "[sh] bg pid=");
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(g_jobs[jidx].pid));
+            pos = usr::append_str(line, pos, " resumed\n");
+            line[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        } else {
+            g_last_status = 1;
+        }
     } else if (cmd_eq(cmd, "wait") || (starts_with(cmd, "wait ") && cmd[5] != '\0')) {
         const int32_t pid = starts_with(cmd, "wait ") ? static_cast<int32_t>(parse_u32(cmd + 5)) : g_last_bg_pid;
         const int32_t code = (pid >= 0) ? usr::wait(ring, pid) : -1;
+        job_remove(pid);
         if (pid == g_last_bg_pid) g_last_bg_pid = -1;
         pos = 0;
         pos = usr::append_str(line, pos, "[sh] wait pid=");
@@ -5209,6 +5343,25 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             ++plen;
         }
         prog[plen] = '\0';
+        if (const ShFunc* fn = func_find(prog)) {
+            const char* arg1 = ext_cmd + plen;
+            while (*arg1 == ' ' || *arg1 == '\t') ++arg1;
+            char fbody[192]{};
+            size_t fb = 0;
+            for (size_t k = 0; fn->body[k] != '\0' && fb + 1 < sizeof(fbody); ) {
+                if (fn->body[k] == '$' && fn->body[k + 1] == '1') {
+                    for (size_t a = 0; arg1[a] != '\0' && arg1[a] != ' ' && fb + 1 < sizeof(fbody); ++a) {
+                        fbody[fb++] = arg1[a];
+                    }
+                    k += 2;
+                } else {
+                    fbody[fb++] = fn->body[k++];
+                }
+            }
+            fbody[fb] = '\0';
+            run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, fbody);
+            return;
+        }
         char rcap[512]{};
         char* cap_ptr = redir_path ? rcap : nullptr;
         const size_t cap_sz = redir_path ? sizeof(rcap) : 0u;
@@ -5258,6 +5411,45 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     // Trim leading whitespace.
     while (*cmdline == ' ' || *cmdline == '\t') ++cmdline;
     if (*cmdline == '\0' || *cmdline == '#') return;
+
+    // Shell function definition: <name>() { <body> }
+    {
+        size_t fn_len = 0;
+        while (((cmdline[fn_len] >= 'A' && cmdline[fn_len] <= 'Z') ||
+                (cmdline[fn_len] >= 'a' && cmdline[fn_len] <= 'z') ||
+                (cmdline[fn_len] >= '0' && cmdline[fn_len] <= '9') ||
+                cmdline[fn_len] == '_') && fn_len < 31) {
+            ++fn_len;
+        }
+        if (fn_len > 0 && cmdline[fn_len] == '(' && cmdline[fn_len + 1] == ')') {
+            const char* p = cmdline + fn_len + 2;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p == '{') {
+                ++p;
+                while (*p == ' ' || *p == '\t') ++p;
+                const char* end = p;
+                const char* close_brace = nullptr;
+                while (*end != '\0') {
+                    if (*end == '}') close_brace = end;
+                    ++end;
+                }
+                if (close_brace && close_brace > p) {
+                    char fname[32]{};
+                    for (size_t k = 0; k < fn_len; ++k) fname[k] = cmdline[k];
+                    fname[fn_len] = '\0';
+                    char fbody[160]{};
+                    size_t bl = static_cast<size_t>(close_brace - p);
+                    while (bl > 0 && (p[bl - 1] == ' ' || p[bl - 1] == '\t' || p[bl - 1] == ';')) --bl;
+                    if (bl >= sizeof(fbody)) bl = sizeof(fbody) - 1;
+                    for (size_t k = 0; k < bl; ++k) fbody[k] = p[k];
+                    fbody[bl] = '\0';
+                    func_define(fname, fbody);
+                    g_last_status = 0;
+                    return;
+                }
+            }
+        }
+    }
 
     // Inline conditional: if <cond>; then <body1>[; else <body2>]; fi
     if (starts_with(cmdline, "if ")) {
