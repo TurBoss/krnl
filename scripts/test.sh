@@ -346,6 +346,7 @@ ahci_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128
 for pat in \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
+    '\[sh\] blk_drv OK \(drv=ahci-drv pid=[0-9]+ caps=0x2 mbr=0x55aa\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${ahci_out}"; then

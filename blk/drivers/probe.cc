@@ -31,6 +31,9 @@ uint16_t parse_hex_n(const char* s, int digs) {
 } // namespace
 
 BlkDev* probe_blk(abi::IoRing& ring) {
+    // 0. Prefer a standalone isolated raw-block driver server (/dev/rawblk0) if present.
+    if (BlkDev* d = probe_blk_ipc(ring)) return d;
+
     // 1. Check platform-mapped MMIO/BootInfo block device (riscv64/aarch64 virtio-mmio, ppc32 PCI-MMIO).
     abi::BlkDevInfo info{};
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,

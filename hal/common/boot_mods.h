@@ -53,6 +53,12 @@ extern const uint8_t g_mod_fbterm_start[];
 extern const uint8_t g_mod_fbterm_end[];
 extern const uint8_t g_mod_e1000_drv_start[];
 extern const uint8_t g_mod_e1000_drv_end[];
+extern const uint8_t g_mod_virtio_net_drv_start[];
+extern const uint8_t g_mod_virtio_net_drv_end[];
+extern const uint8_t g_mod_virtio_blk_drv_start[];
+extern const uint8_t g_mod_virtio_blk_drv_end[];
+extern const uint8_t g_mod_ahci_drv_start[];
+extern const uint8_t g_mod_ahci_drv_end[];
 }
 
 namespace hal {
@@ -88,7 +94,10 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("hid-srv",   g_mod_hid_srv_start,   g_mod_hid_srv_end);
     add("fb-srv",    g_mod_fb_srv_start,    g_mod_fb_srv_end);
     add("fbterm",    g_mod_fbterm_start,    g_mod_fbterm_end);
-    add("e1000-drv", g_mod_e1000_drv_start, g_mod_e1000_drv_end);
+    add("e1000-drv",      g_mod_e1000_drv_start,      g_mod_e1000_drv_end);
+    add("virtio-net-drv", g_mod_virtio_net_drv_start, g_mod_virtio_net_drv_end);
+    add("virtio-blk-drv", g_mod_virtio_blk_drv_start, g_mod_virtio_blk_drv_end);
+    add("ahci-drv",       g_mod_ahci_drv_start,       g_mod_ahci_drv_end);
     return n;
 }
 

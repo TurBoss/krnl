@@ -178,3 +178,24 @@ g_mod_fbterm_end:
 g_mod_e1000_drv_start:
     .incbin "e1000-drv.elf"
 g_mod_e1000_drv_end:
+
+.balign 16
+.global g_mod_virtio_net_drv_start
+.global g_mod_virtio_net_drv_end
+g_mod_virtio_net_drv_start:
+    .incbin "virtio-net-drv.elf"
+g_mod_virtio_net_drv_end:
+
+.balign 16
+.global g_mod_virtio_blk_drv_start
+.global g_mod_virtio_blk_drv_end
+g_mod_virtio_blk_drv_start:
+    .incbin "virtio-blk-drv.elf"
+g_mod_virtio_blk_drv_end:
+
+.balign 16
+.global g_mod_ahci_drv_start
+.global g_mod_ahci_drv_end
+g_mod_ahci_drv_start:
+    .incbin "ahci-drv.elf"
+g_mod_ahci_drv_end:

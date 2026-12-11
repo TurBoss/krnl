@@ -35,6 +35,7 @@ inline uintptr_t blk_dma_va_base() {
 inline void blk_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 // Per-driver probe entry points (implemented in blk/drivers/<name>/driver.cc).
+BlkDev* probe_blk_ipc(abi::IoRing& ring);
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq);
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

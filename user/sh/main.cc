@@ -2248,6 +2248,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
     bool has_first_bdf = false;
     char e1000_bdf_str[8]{};
     bool has_e1000_bdf = false;
+    char ahci_bdf_str[8]{};
+    bool has_ahci_bdf = false;
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (fd >= 0) {
         scratch[0] = '\0';
@@ -2292,6 +2294,14 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         for (size_t k = 0; k < 7; ++k) e1000_bdf_str[k] = scratch[i + k];
                         e1000_bdf_str[7] = '\0';
                         has_e1000_bdf = true;
+                    }
+                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
+                        scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
+                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '2' &&
+                        scratch[i + 14] == '9' && scratch[i + 15] == '2' && scratch[i + 16] == '2') {
+                        for (size_t k = 0; k < 7; ++k) ahci_bdf_str[k] = scratch[i + k];
+                        ahci_bdf_str[7] = '\0';
+                        has_ahci_bdf = true;
                     }
                     i = (eol < ulen) ? (eol + 1) : ulen;
                 }
@@ -2510,6 +2520,102 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         ep = usr::append_str(eout, ep, tx_ok ? " tx=OK)\n" : " tx=FAIL)\n");
         eout[ep] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, eout);
+    }
+
+    // If an Intel ICH9 AHCI controller is present, exercise standalone isolated ahci-drv ELF spawn:
+    // devmgr spawns ahci-drv with ONLY kCapServer (0x2, no kCapBlk) serving /dev/rawblk0.
+    if (has_ahci_bdf) {
+        int32_t apid = -1;
+        const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
+        if (dw >= 0) {
+            char scmd[48];
+            size_t sp = 0;
+            sp = usr::append_str(scmd, sp, "spawn ");
+            sp = usr::append_str(scmd, sp, ahci_bdf_str);
+            sp = usr::append_str(scmd, sp, " ahci-drv srv");
+            scmd[sp] = '\0';
+            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
+                                        reinterpret_cast<uintptr_t>(scmd),
+                                        static_cast<uint32_t>(sp), 0, 101);
+            while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+            scratch[0] = '\0';
+            abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 102);
+            rd2.flags = abi::kSqeFlagShm;
+            rd2.aux[0] = shm_id;
+            rd2.offset = kScratchOff;
+            int32_t rn = abi::kErrAgain;
+            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+            usr::close(ring, dw);
+            if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
+                int32_t v = 0;
+                for (int32_t i = 10; i < rn && scratch[i] >= '0' && scratch[i] <= '9'; ++i) {
+                    v = v * 10 + (scratch[i] - '0');
+                }
+                if (v > 0) apid = v;
+            }
+        }
+
+        bool caps_ok = false;
+        if (apid > 0) {
+            char spath[32];
+            size_t sp = 0;
+            sp = usr::append_str(spath, sp, "/proc/");
+            sp = usr::append_uint(spath, sp, static_cast<uint32_t>(apid));
+            sp = usr::append_str(spath, sp, "/status");
+            spath[sp] = '\0';
+            const int32_t stfd = usr::p9_open(ring, spath, abi::kOpenRead);
+            if (stfd >= 0) {
+                char stbuf[160]{};
+                const int32_t stn = usr::p9_read(ring, stfd, stbuf, sizeof(stbuf) - 1);
+                usr::close(ring, stfd);
+                if (stn > 0) {
+                    stbuf[stn] = '\0';
+                    static constexpr char kNeedle[] = "caps=0x2";
+                    for (int32_t i = 0; i + 8 <= stn; ++i) {
+                        bool m = true;
+                        for (int32_t j = 0; j < 8; ++j) {
+                            if (stbuf[i + j] != kNeedle[j]) { m = false; break; }
+                        }
+                        if (m && (i + 8 == stn || stbuf[i + 8] == ' ' || stbuf[i + 8] == '\n' || stbuf[i + 8] == '\0')) {
+                            caps_ok = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        bool mbr_ok = false;
+        int32_t rfd = -1;
+        for (int tries = 0; tries < 250; ++tries) {
+            rfd = usr::p9_open(ring, "/dev/rawblk0", abi::kOpenRead);
+            if (rfd >= 0) break;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 103));
+        }
+        if (rfd >= 0) {
+            for (size_t i = 0; i < 512; ++i) scratch[i] = 0;
+            abi::Sqe rdb = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0, 512, 0, 104);
+            rdb.flags = abi::kSqeFlagShm;
+            rdb.aux[0] = shm_id;
+            rdb.offset = kScratchOff;
+            rdb.aux[1] = 0; // sector 0 (MBR)
+            int32_t bn = abi::kErrAgain;
+            while (bn == abi::kErrAgain) bn = usr::ring_call(ring, rdb);
+            usr::close(ring, rfd);
+            const auto* b = reinterpret_cast<const uint8_t*>(scratch);
+            mbr_ok = (bn == 512 && b[510] == 0x55u && b[511] == 0xAAu);
+        }
+
+        char bout[128];
+        size_t bp = 0;
+        bp = usr::append_str(bout, bp, (apid > 0 && caps_ok && mbr_ok)
+                                           ? "[sh] blk_drv OK (drv=ahci-drv pid="
+                                           : "[sh] blk_drv FAIL (drv=ahci-drv pid=");
+        bp = usr::append_uint(bout, bp, apid > 0 ? static_cast<uint32_t>(apid) : 0u);
+        bp = usr::append_str(bout, bp, caps_ok ? " caps=0x2" : " caps=ERR");
+        bp = usr::append_str(bout, bp, mbr_ok ? " mbr=0x55aa)\n" : " mbr=FAIL)\n");
+        bout[bp] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, bout);
     }
 }
 
