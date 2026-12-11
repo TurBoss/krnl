@@ -12,7 +12,7 @@ const char* host_arch() {
 #elif defined(__i386__)
     return "x86";
 #elif defined(__powerpc__)
-    return "ppc32";
+    return "ppc";
 #elif defined(__mips__)
     return "mips64";
 #else

@@ -25,4 +25,4 @@
 - **Indentation**: 4 spaces, no tabs (except Makefiles).
 - **Braces & control flow**: K&R opening braces on the same line; single-line `if (...) return ...;` / `break;` / `continue;` allowed for concise guards.
 - **Constants & namespaces**: Prefer `constexpr` over `#define` in C++ code; keep file-local helpers in anonymous `namespace { ... }`.
-- **Zero warnings**: All 6 architectures (`riscv64`, `aarch64`, `x86`, `x86_64`, `ppc32`, `mips64`) must compile cleanly with `-Wall -Wextra -Werror`.
+- **Zero warnings**: All 6 architectures (`riscv64`, `aarch64`, `x86`, `x86_64`, `ppc`, `mips64`) must compile cleanly with `-Wall -Wextra -Werror`.

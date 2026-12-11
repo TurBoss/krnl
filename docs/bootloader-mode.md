@@ -9,7 +9,7 @@ Reuse the `krnl` microkernel, `io_uring` ABI, planB namespace, PIE ELF loader (`
 ## Why `krnl` Fits Naturally
 
 1. **Same-privilege HAL abstraction:** `kern/` never touches MMU hardware, TLBs, or firmware structures directly; all platform interactions go through `hal::HalOps`. A bootloader-mode HAL can preserve firmware state cleanly without altering the microkernel core.
-2. **PIE (`ET_DYN`) dynamic relocation:** `kern/elf.cc` already loads and relocates `ET_DYN` user binaries at arbitrary base addresses (`pie_bias`) across all 6 ISAs (`riscv64`, `aarch64`, `x86`, `x86_64`, `ppc32`, `mips64`), removing the requirement for a fixed virtual address space.
+2. **PIE (`ET_DYN`) dynamic relocation:** `kern/elf.cc` already loads and relocates `ET_DYN` user binaries at arbitrary base addresses (`pie_bias`) across all 6 ISAs (`riscv64`, `aarch64`, `x86`, `x86_64`, `ppc`, `mips64`), removing the requirement for a fixed virtual address space.
 3. **Existing SGI ARCS groundwork:** `hal/mips64/sgi-ip32/hal.cc` already parses the ARCS System Parameter Block (`0xFFFFFFFF80001000`) and invokes `FirmwareVector` for `GetMemoryDescriptor` (preserving firmware memory regions) and `PowerDown`.
 4. **planB `/fw/*` namespace:** Firmware I/O and filesystem calls map cleanly onto a virtual namespace (`/fw/*` or `/dev/fw`), letting `sh`, `ls`, `cat`, and the ELF loader inspect firmware disks, SGI DVH volume headers, CD-ROMs, and TFTP without needing native storage/NIC drivers during early boot.
 
@@ -49,7 +49,7 @@ When **zero** MMU, TLB, or exception-vector takeover is desired (for example, ke
 | **SGI MIPS (IP22/IP32)** | ARCS32 SPB (`0xFFFFFFFF80001000`, 4-byte sign-extended vectors) | `Open` (`0x58`), `Close` (`0x5C`), `Read` (`0x60`), `Write` (`0x68`), `Seek` (`0x6C`), `GetDirectoryEntry` (`0x54`), `GetEnvironmentVariable` | `GetMemoryDescriptor` (`0x48`), `KSEG0` bounce buffers `< 256 MiB` |
 | **SGI MIPS (IP27/IP30)** | ARCS64 SPB (8-byte vectors) | Same ARCS vector table (64-bit pointers) | `GetMemoryDescriptor` |
 | **`x86_64` UEFI** | `EFI_SYSTEM_TABLE` (pre-`ExitBootServices`) | `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`, `EFI_BLOCK_IO_PROTOCOL`, `EFI_GOP` | `BootServices->AllocatePages` |
-| **PowerMac `ppc32`** | Open Firmware client interface (`r5`) | `finddevice`, `open`, `close`, `read`, `seek`, `getprop` | `claim` / `release` |
+| **PowerMac `ppc`** | Open Firmware client interface (`r5`) | `finddevice`, `open`, `close`, `read`, `seek`, `getprop` | `claim` / `release` |
 
 ---
 

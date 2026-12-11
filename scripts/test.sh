@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TARGETS=(riscv64 aarch64 x86 x86_64 ppc32 mips64)
+TARGETS=(riscv64 aarch64 x86 x86_64 ppc mips64)
 
 for arch in "${TARGETS[@]}"; do
     rm -f build/test-disk.img
@@ -245,7 +245,7 @@ for arch in "${TARGETS[@]}"; do
             exit 1
         fi
     fi
-    if [[ "${arch}" == "ppc32" ]]; then
+    if [[ "${arch}" == "ppc" ]]; then
         for netpat in \
             "\[sh\] 52:54:00:12:34:56 \(tx=1\)" \
             "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1" \
@@ -255,7 +255,7 @@ for arch in "${TARGETS[@]}"; do
             "virtio-blk\(.*virtio-net\("
         do
             if ! grep -Eq "${netpat}" <<<"${out}" && ! grep -Eq "${netpat}" <<<"${sh_out}"; then
-                echo "FAIL (ppc32): missing real VirtIO-net-pci pattern: ${netpat}"
+                echo "FAIL (ppc): missing real VirtIO-net-pci pattern: ${netpat}"
                 exit 1
             fi
         done
@@ -267,7 +267,7 @@ for arch in "${TARGETS[@]}"; do
             exit 1
         fi
     fi
-    if [[ "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc32" ]]; then
+    if [[ "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" ]]; then
         if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]* bound=[1-9][0-9]* blk=1 net=1 spawn=OK\)' <<<"${out}"; then
             echo "FAIL (${arch}): expected PCI blk + net devices bound by devmgr"
             exit 1
@@ -275,7 +275,7 @@ for arch in "${TARGETS[@]}"; do
     fi
 
     # Verify the modified ext2 partition passes Linux e2fsck with zero errors on VirtIO-blk targets!
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc32" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" ]]; then
         dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 count=4096 status=none
         if ! /sbin/e2fsck -fn build/test-ext2.img >/dev/null 2>&1; then
             echo "FAIL (${arch}): host e2fsck reported errors on modified ext2 partition!"

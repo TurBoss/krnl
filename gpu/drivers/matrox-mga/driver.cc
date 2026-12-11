@@ -918,7 +918,7 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
 
     const float dx1 = static_cast<float>(x1 - x0), dy1 = static_cast<float>(y1 - y0),
                 dx2 = static_cast<float>(x2 - x0), dy2 = static_cast<float>(y2 - y0);
-    const float inv_area = 1.0f / static_cast<float>(cross);
+    const float inv_area = 1.0f / static_cast<float>(static_cast<int32_t>(cross));
     const float cx = static_cast<float>((cross < 0 && y1 == y0) ? x1 : x0);
     const float cy = static_cast<float>(y0);
 
@@ -1055,7 +1055,7 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
 
     const float dx1 = static_cast<float>(p1.x - p0.x), dy1 = static_cast<float>(p1.y - p0.y),
                 dx2 = static_cast<float>(p2.x - p0.x), dy2 = static_cast<float>(p2.y - p0.y);
-    const float inv_area = 1.0f / static_cast<float>(cross);
+    const float inv_area = 1.0f / static_cast<float>(static_cast<int32_t>(cross));
     const float cx = static_cast<float>((cross < 0 && p1.y == p0.y) ? p1.x : p0.x);
     const float cy = static_cast<float>(p0.y);
     const float fdx = cx - static_cast<float>(p0.x), fdy = cy - static_cast<float>(p0.y);

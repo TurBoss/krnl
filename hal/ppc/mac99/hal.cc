@@ -644,7 +644,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .net_io_port = 0,
         .blk_irq = 0,
         .net_irq = 0,
-        .arch_name = "ppc32",
+        .arch_name = "ppc",
         .platform_name = "mac99",
     };
 

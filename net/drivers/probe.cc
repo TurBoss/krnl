@@ -39,7 +39,7 @@ NicDev* probe_nic(abi::IoRing& ring) {
     // 0. Prefer a standalone isolated Ethernet driver server (/dev/ether0/{addr,data}) if present.
     if (NicDev* d = probe_ether_ipc(ring)) return d;
 
-    // 1. Check platform-mapped MMIO/BootInfo NIC (riscv64/aarch64 virtio-mmio, ppc32 PCI-MMIO).
+    // 1. Check platform-mapped MMIO/BootInfo NIC (riscv64/aarch64 virtio-mmio, ppc PCI-MMIO).
     abi::BlkDevInfo net{};
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
                                            reinterpret_cast<uintptr_t>(&net),

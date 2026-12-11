@@ -51,7 +51,7 @@ else ifeq ($(ARCH),x86)
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev user,id=net0 \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
-else ifeq ($(ARCH),ppc32)
+else ifeq ($(ARCH),ppc)
   PLATFORM    ?= mac99
   TRIPLE      := powerpc-unknown-none-elf
   USER_TRIPLE := powerpc-unknown-none-elf
@@ -91,7 +91,7 @@ else ifeq ($(ARCH),x86_64)
                  -netdev user,id=net0 \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc32, mips64)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc, mips64)
 endif
 
 KERN_DIR := build/$(ARCH)/kern

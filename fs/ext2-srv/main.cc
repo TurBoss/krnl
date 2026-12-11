@@ -46,7 +46,7 @@ constexpr uint16_t kExt2Magic      = 0xEF53u;
 uint32_t g_ext2_base_sector = 0u;
 constexpr uint32_t kExt2RootIno    = 2u;
 
-// Fallback in-memory ext2 disk for non-VirtIO targets (ppc32/mips64) when LBA 2048 has no ext2 superblock.
+// Fallback in-memory ext2 disk for non-VirtIO targets (ppc/mips64) when LBA 2048 has no ext2 superblock.
 constexpr uint32_t kMemDiskBlocks = 128; // 128 KiB built-in fallback
 constexpr uint32_t kTftpDiskBlocks = 256; // 256 KiB TFTP diskless RAM-disk
 alignas(16) uint8_t g_mem_disk[kMemDiskBlocks * 1024];

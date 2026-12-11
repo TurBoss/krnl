@@ -325,7 +325,7 @@ bool apply_pie_relocs(const hal::HalOps& ops,
 
     constexpr bool kIs64 = (sizeof(WordT) == 8);
 
-    // Apply DT_RELA relative relocations (riscv64, aarch64, x86_64, ppc32).
+    // Apply DT_RELA relative relocations (riscv64, aarch64, x86_64, ppc).
     if (rela_va != 0 && rela_sz != 0) {
         if (rela_ent < sizeof(Rela)) return false;
         size_t table_off = 0;

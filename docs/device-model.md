@@ -4,7 +4,7 @@
 In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least-privilege hardware isolation**. Device matching, driver lifecycle management, and actual I/O protocol handling live in user-space services communicating over the planB namespace and `io_uring` IPC.
 
 ## 1. Bus Enumeration Layer (Kernel + HAL)
-- **PCI / PCIe (`/dev/pci`):** Each HAL implements `hal::HalOps::pci_read32` / `pci_write32` (ECAM on `riscv64`/`aarch64`, legacy `0xCF8`/`0xCFC` on `x86`/`x86_64`, UniNorth on `ppc32`, stub on `mips64`).
+- **PCI / PCIe (`/dev/pci`):** Each HAL implements `hal::HalOps::pci_read32` / `pci_write32` (ECAM on `riscv64`/`aarch64`, legacy `0xCF8`/`0xCFC` on `x86`/`x86_64`, UniNorth on `ppc`, stub on `mips64`).
 - The kernel scans bus 0 (and later bridges) for multi-function devices, probes BAR0 type (I/O vs MMIO) and size, reads IRQ line, subsystem IDs, and PCI capabilities pointer, and exposes a parseable text table at `/dev/pci`.
 - Writing `bind <bus>:<slot>.<func> <driver>` to `/dev/pci` (requiring `kCapSuper` or `kCapServer`) enables PCI Bus Master + I/O/MEM decode in the device's Command register and records the bound driver name.
 - **Platform / Non-PCI Buses (`/dev/bus`):** Exports non-PCI hardware (e.g., VirtIO-MMIO on `riscv64`/`aarch64`, console UARTs, SGI MACE/IOC3) using the same uniform discovery model.
