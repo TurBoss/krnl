@@ -98,6 +98,29 @@ void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
 #endif
 }
 
+void hw_configure_uart(const abi::ConsoleDevInfo& dev, uint32_t baud) {
+    if (baud == 0) baud = 115200u;
+    uint32_t div = 115200u / baud;
+    if (div == 0) div = 1;
+    if (div > 65535u) div = 65535u;
+#if defined(__i386__) || defined(__x86_64__)
+    if (dev.kind == abi::kConsoleCom1Io) {
+        const uint16_t port = static_cast<uint16_t>(dev.io_port);
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x00)), "Nd"(static_cast<uint16_t>(port + 1)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x80)), "Nd"(static_cast<uint16_t>(port + 3)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(div & 0xFFu)), "Nd"(static_cast<uint16_t>(port + 0)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>((div >> 8) & 0xFFu)), "Nd"(static_cast<uint16_t>(port + 1)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x03)), "Nd"(static_cast<uint16_t>(port + 3)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0xC7)), "Nd"(static_cast<uint16_t>(port + 2)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x0B)), "Nd"(static_cast<uint16_t>(port + 4)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x01)), "Nd"(static_cast<uint16_t>(port + 1)));
+    }
+#else
+    (void)dev;
+    (void)div;
+#endif
+}
+
 // Per-shm_id zero-copy mapping cache inside cons-srv's private address space.
 constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
@@ -164,6 +187,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uint32_t rx_tail = 0;
     bool raw_mode = false;
     uint32_t fg_pid = 0;
+    uint32_t baud_rate = 115200u;
 
     // Pseudo-terminal (PTY) pairs served at /dev/pts/{0,1}/{master,slave,ctl}.
     constexpr size_t kMaxPtys = 2;
@@ -397,14 +421,36 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
                         }
                         fg_pid = pid;
+                    } else if (n > 5 && src[0] == 'b' && src[1] == 'a' && src[2] == 'u' &&
+                               src[3] == 'd' && src[4] == ' ') {
+                        uint32_t b = 0;
+                        for (size_t i = 5; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
+                            b = b * 10u + static_cast<uint32_t>(src[i] - '0');
+                        }
+                        if (b >= 300u && b <= 115200u) {
+                            baud_rate = b;
+                            hw_configure_uart(dev, baud_rate);
+                        }
+                    } else if (n >= 5 && src[0] == 'c' && src[1] == 'o' && src[2] == 'm' &&
+                               src[3] == ' ' && src[4] >= '1' && src[4] <= '4') {
+                        static constexpr uint16_t kComPorts[4] = {0x3F8u, 0x2F8u, 0x3E8u, 0x2E8u};
+                        static constexpr uint32_t kComIrqs[4]  = {4u, 3u, 4u, 3u};
+                        const uint32_t cidx = static_cast<uint32_t>(src[4] - '1');
+                        if (dev.kind == abi::kConsoleCom1Io) {
+                            dev.io_port = kComPorts[cidx];
+                            dev.irq = kComIrqs[cidx];
+                            hw_configure_uart(dev, baud_rate);
+                        }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
                     char* base = map_client_shm(ring, msg.shm_id);
                     if (base) {
-                        char st[48];
+                        char st[64];
                         size_t pos = 0;
                         pos = usr::append_str(st, pos, raw_mode ? "mode=raw fg=" : "mode=cooked fg=");
                         pos = usr::append_uint(st, pos, fg_pid);
+                        pos = usr::append_str(st, pos, " baud=");
+                        pos = usr::append_uint(st, pos, baud_rate);
                         const size_t n = pos < msg.len ? pos : msg.len;
                         for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[i];
                         if (n < msg.len) base[msg.shm_offset + n] = '\0';

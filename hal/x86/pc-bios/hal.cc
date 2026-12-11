@@ -61,6 +61,48 @@ inline void outw(uint16_t port, uint16_t val) {
 
 inline void io_wait() { outb(0x80, 0); }
 
+constexpr uintptr_t kVgaTextBase = 0xB8000u;
+constexpr uint32_t  kVgaCols = 80;
+constexpr uint32_t  kVgaRows = 25;
+uint32_t g_vga_row = 0;
+uint32_t g_vga_col = 0;
+
+void vga_putc(char c) {
+    auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
+    if (c == '\r') {
+        g_vga_col = 0;
+        return;
+    }
+    if (c == '\n') {
+        g_vga_col = 0;
+        ++g_vga_row;
+    } else if (c == '\b') {
+        if (g_vga_col > 0) {
+            --g_vga_col;
+            vga[g_vga_row * kVgaCols + g_vga_col] = 0x0720u;
+        }
+        return;
+    } else if (c >= 0x20 && c < 0x7F) {
+        vga[g_vga_row * kVgaCols + g_vga_col] = static_cast<uint16_t>(0x0700u | static_cast<uint8_t>(c));
+        ++g_vga_col;
+        if (g_vga_col >= kVgaCols) {
+            g_vga_col = 0;
+            ++g_vga_row;
+        }
+    }
+    if (g_vga_row >= kVgaRows) {
+        for (uint32_t r = 1; r < kVgaRows; ++r) {
+            for (uint32_t col = 0; col < kVgaCols; ++col) {
+                vga[(r - 1) * kVgaCols + col] = vga[r * kVgaCols + col];
+            }
+        }
+        for (uint32_t col = 0; col < kVgaCols; ++col) {
+            vga[(kVgaRows - 1) * kVgaCols + col] = 0x0720u;
+        }
+        g_vga_row = kVgaRows - 1;
+    }
+}
+
 void serial_init() {
     outb(kCom1 + 1, 0x00);
     outb(kCom1 + 3, 0x80);
@@ -69,6 +111,10 @@ void serial_init() {
     outb(kCom1 + 3, 0x03);
     outb(kCom1 + 2, 0xC7);
     outb(kCom1 + 4, 0x0B);
+    auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
+    for (uint32_t i = 0; i < kVgaCols * kVgaRows; ++i) vga[i] = 0x0720u;
+    g_vga_row = 0;
+    g_vga_col = 0;
 }
 
 void serial_putc_raw(char c) {
@@ -79,6 +125,7 @@ void serial_putc_raw(char c) {
 void console_putc(char c) {
     if (c == '\n') serial_putc_raw('\r');
     serial_putc_raw(c);
+    vga_putc(c);
 }
 
 void console_write(const char* str, size_t len) {

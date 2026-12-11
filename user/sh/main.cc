@@ -4664,6 +4664,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         const bool edit_ok = (rbuf[0] == 'a' && rbuf[1] == 'c' && rbuf[2] == '\n');
 
         // 2. Raw/cooked mode toggle via /dev/consctl.
+        ctl_write("baud 115200");
         ctl_write("rawon");
         const int32_t ctl_fd = usr::p9_open(ring, "/dev/consctl", abi::kOpenRead);
         bool raw_ok = false;
@@ -4675,7 +4676,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             q.offset = 2560;
             usr::ring_call(ring, q);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ctl_fd), 0, 0, 0, 96));
-            raw_ok = starts_with(rbuf, "mode=raw");
+            raw_ok = starts_with(rbuf, "mode=raw") && str_contains(rbuf, "baud=115200");
         }
         ctl_write("rawoff");
 
