@@ -2787,7 +2787,22 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                               starts_with(hout, "00000000  68 65 6c 6c 6f") &&
                               str_contains(eout, "PATH="));
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok && tar_ok);
+                // /ext2/bin/{find,tree,du} (<dirent.h> DT_DIR/DT_REG recursive walk) E2E check.
+                bool dirent_ok = false;
+                {
+                    char fout[128]{}, tout2[128]{}, duout[64]{};
+                    const int32_t fr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/find",
+                                                     "/ext2/bin/find /ext2/etc -name *.txt", fout, sizeof(fout));
+                    const int32_t tr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tree",
+                                                     "/ext2/bin/tree /ext2/etc", tout2, sizeof(tout2));
+                    const int32_t dr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/du",
+                                                     "/ext2/bin/du /ext2/etc", duout, sizeof(duout));
+                    dirent_ok = (fr == 0 && tr == 0 && dr == 0 &&
+                                 str_contains(fout, "/ext2/etc/hello.txt") &&
+                                 str_contains(tout2, "|-- hello.txt") &&
+                                 str_contains(duout, " /ext2/etc"));
+                }
+                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok && tar_ok && dirent_ok);
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);

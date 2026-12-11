@@ -515,7 +515,12 @@ struct dirent* readdir(DIR* d) {
         ++d->pos;
     }
     d->ent.d_name[k] = '\0';
+    d->ent.d_type = (k > 0 && d->ent.d_name[k - 1] == '/') ? DT_DIR : DT_REG;
     return &d->ent;
+}
+
+void rewinddir(DIR* d) {
+    if (d) d->pos = 0;
 }
 
 int closedir(DIR* d) {
