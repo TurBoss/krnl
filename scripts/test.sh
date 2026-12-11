@@ -82,7 +82,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] fork_exec OK \(fork_pipe=OK exec_exit=0\)' \
         '\[sh\] cow_fork OK \(faults=[2-9][0-9]* exit=0\)' \
         '\[sh\] sig_handler OK \(usr1=OK alrm=OK ign=OK exit=0\)' \
-        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK rc=/fs/etc/rc\)' \
+        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/fs/etc/rc\)' \
         '\[sh\] fs_sym_lock OK \(symlink=OK rmdir=ENOTEMPTY/ok flock=EAGAIN/sh2\)' \
         '\[sh\] multiuser_svc OK \(login=guest/root svc_start=OK svc_stop=OK\)' \
         '\[sh\] nc_stream OK \(rx=NC-OK:part1-part2-END exit=0\)' \

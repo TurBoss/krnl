@@ -606,7 +606,7 @@ void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* p
     if (fd < 0) return;
     char* buf = shm_buf + 3072;
     size_t n = 0;
-    while (text[n] != '\0' && n < 200) {
+    while (text[n] != '\0' && n < 1000) {
         buf[n] = text[n];
         ++n;
     }
@@ -659,6 +659,9 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 }
             }
             size_t p = 0;
+            size_t best_val_start = 0;
+            size_t best_val_len = 0;
+            bool found_key = false;
             while (p < env_len) {
                 while (p < env_len && env_buf[p] == ' ') ++p;
                 size_t start = p;
@@ -670,11 +673,15 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         if (env_buf[start + m] != key[m]) { match = false; break; }
                     }
                     if (match) {
-                        for (size_t m = klen + 1; m < tok_len && out + 1 < dst_cap; ++m) {
-                            dst[out++] = env_buf[start + m];
-                        }
-                        break;
+                        best_val_start = start + klen + 1;
+                        best_val_len = tok_len - (klen + 1);
+                        found_key = true;
                     }
+                }
+            }
+            if (found_key) {
+                for (size_t m = 0; m < best_val_len && out + 1 < dst_cap; ++m) {
+                    dst[out++] = env_buf[best_val_start + m];
                 }
             }
             i = j;
@@ -750,7 +757,9 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         "export GREET=hello-rc\n"
         "true && echo $GREET-ok > /fs/etc/rc.out\n"
         "false && echo bad > /fs/etc/rc.out\n"
-        "false || echo status=$? > /fs/etc/rc.st\n";
+        "false || echo status=$? > /fs/etc/rc.st\n"
+        "if [ -f /fs/etc/rc ] && [ $GREET = hello-rc ]; then echo if-ok > /fs/etc/rc.if; else echo if-bad > /fs/etc/rc.if; fi\n"
+        "for k in a b c; do echo $k >> /fs/etc/rc.for; done\n";
     write_path(ring, shm_id, shm_buf, "/fs/etc/rc", kScript, false);
     run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, "/fs/etc/rc");
 
@@ -783,21 +792,28 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         out[n] = '\0';
         return n;
     };
-    char out1[48]{}, out2[48]{};
+    char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{};
     read_small("/fs/etc/rc.out", out1, sizeof(out1));
     read_small("/fs/etc/rc.st", out2, sizeof(out2));
-    const bool ok = cmd_eq(out1, "hello-rc-ok") && cmd_eq(out2, "status=1");
-    char msg[96];
+    read_small("/fs/etc/rc.if", out3, sizeof(out3));
+    read_small("/fs/etc/rc.for", out4, sizeof(out4));
+    const bool ok = cmd_eq(out1, "hello-rc-ok") && cmd_eq(out2, "status=1") &&
+                    cmd_eq(out3, "if-ok") && cmd_eq(out4, "abc");
+    char msg[128];
     size_t pos = 0;
     if (ok) {
         pos = usr::append_str(msg, pos, "[sh] sh_script OK (var=");
         pos = usr::append_str(msg, pos, out1);
-        pos = usr::append_str(msg, pos, " chain=OK rc=/fs/etc/rc)\n");
+        pos = usr::append_str(msg, pos, " chain=OK if=OK for=abc rc=/fs/etc/rc)\n");
     } else {
         pos = usr::append_str(msg, pos, "[sh] sh_script FAIL (o1=");
         pos = usr::append_str(msg, pos, out1);
         pos = usr::append_str(msg, pos, " o2=");
         pos = usr::append_str(msg, pos, out2);
+        pos = usr::append_str(msg, pos, " o3=");
+        pos = usr::append_str(msg, pos, out3);
+        pos = usr::append_str(msg, pos, " o4=");
+        pos = usr::append_str(msg, pos, out4);
         pos = usr::append_str(msg, pos, ")\n");
     }
     msg[pos] = '\0';
@@ -3377,6 +3393,60 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, cmd + 3);
     } else if (starts_with(cmd, "source ") && cmd[7] != '\0') {
         run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, cmd + 7);
+    } else if (starts_with(cmd, ". ") && cmd[2] != '\0') {
+        run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, cmd + 2);
+    } else if (starts_with(cmd, "test ") || starts_with(cmd, "[ ")) {
+        const char* p = starts_with(cmd, "test ") ? (cmd + 5) : (cmd + 2);
+        char toks[4][64]{};
+        int nt = 0;
+        while (*p != '\0' && nt < 4) {
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p == '\0') break;
+            size_t tl = 0;
+            while (*p != '\0' && *p != ' ' && *p != '\t' && tl + 1 < 64) toks[nt][tl++] = *p++;
+            toks[nt][tl] = '\0';
+            if (cmd[0] == '[' && cmd_eq(toks[nt], "]")) break;
+            ++nt;
+        }
+        bool cond = false;
+        auto parse_i32 = [](const char* s) -> int32_t {
+            bool neg = false;
+            if (*s == '-') { neg = true; ++s; }
+            int32_t v = 0;
+            while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); ++s; }
+            return neg ? -v : v;
+        };
+        if (nt == 1) {
+            cond = (toks[0][0] != '\0');
+        } else if (nt == 2) {
+            if (cmd_eq(toks[0], "-n")) cond = (toks[1][0] != '\0');
+            else if (cmd_eq(toks[0], "-z")) cond = (toks[1][0] == '\0');
+            else if (cmd_eq(toks[0], "-f") || cmd_eq(toks[0], "-d") || cmd_eq(toks[0], "-e")) {
+                abi::StatInfo st{};
+                int32_t sr = abi::kErrAgain;
+                while (sr == abi::kErrAgain) {
+                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(toks[1]),
+                                                static_cast<uint32_t>(usr::cstr_len(toks[1])), 0, 204);
+                    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+                    sr = usr::ring_call(ring, sq);
+                }
+                if (sr == 0) {
+                    if (cmd_eq(toks[0], "-f")) cond = (st.kind == 1);
+                    else if (cmd_eq(toks[0], "-d")) cond = (st.kind == 2);
+                    else cond = true;
+                }
+            }
+        } else if (nt >= 3) {
+            if (cmd_eq(toks[1], "=") || cmd_eq(toks[1], "==")) cond = cmd_eq(toks[0], toks[2]);
+            else if (cmd_eq(toks[1], "!=")) cond = !cmd_eq(toks[0], toks[2]);
+            else if (cmd_eq(toks[1], "-eq")) cond = (parse_i32(toks[0]) == parse_i32(toks[2]));
+            else if (cmd_eq(toks[1], "-ne")) cond = (parse_i32(toks[0]) != parse_i32(toks[2]));
+            else if (cmd_eq(toks[1], "-lt")) cond = (parse_i32(toks[0]) < parse_i32(toks[2]));
+            else if (cmd_eq(toks[1], "-gt")) cond = (parse_i32(toks[0]) > parse_i32(toks[2]));
+        }
+        g_last_status = cond ? 0 : 1;
+    } else if (starts_with(cmd, "source ") && cmd[7] != '\0') {
+        run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, cmd + 7);
     } else if (cmd_eq(cmd, "scripttest")) {
         run_scripttest(ring, cons_fd, ticks_fd, shm_id, shm_buf);
     } else if (starts_with(cmd, "ln -s ") && cmd[6] != '\0') {
@@ -4386,6 +4456,96 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
 void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                    uint32_t shm_id, char* shm_buf, const char* cmdline) {
+    auto find_kw = [](const char* s, const char* kw) -> const char* {
+        const size_t kl = usr::cstr_len(kw);
+        for (size_t i = 0; s[i] != '\0'; ++i) {
+            size_t j = 0;
+            while (j < kl && s[i + j] == kw[j]) ++j;
+            if (j == kl) return s + i;
+        }
+        return nullptr;
+    };
+
+    // Trim leading whitespace.
+    while (*cmdline == ' ' || *cmdline == '\t') ++cmdline;
+    if (*cmdline == '\0' || *cmdline == '#') return;
+
+    // Inline conditional: if <cond>; then <body1>[; else <body2>]; fi
+    if (starts_with(cmdline, "if ")) {
+        const char* p_then = find_kw(cmdline + 3, "; then ");
+        const char* p_fi   = find_kw(cmdline + 3, "; fi");
+        if (p_then && p_fi && p_then < p_fi) {
+            char cond_buf[160]{};
+            size_t cl = static_cast<size_t>(p_then - (cmdline + 3));
+            if (cl >= sizeof(cond_buf)) cl = sizeof(cond_buf) - 1;
+            for (size_t k = 0; k < cl; ++k) cond_buf[k] = cmdline[3 + k];
+            cond_buf[cl] = '\0';
+            run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, cond_buf);
+
+            const char* body_start = p_then + 7;
+            const char* p_else = find_kw(body_start, "; else ");
+            char branch[160]{};
+            const char* bsrc = nullptr;
+            size_t blen = 0;
+            if (g_last_status == 0) {
+                bsrc = body_start;
+                blen = static_cast<size_t>(((p_else && p_else < p_fi) ? p_else : p_fi) - body_start);
+            } else if (p_else && p_else < p_fi) {
+                bsrc = p_else + 7;
+                blen = static_cast<size_t>(p_fi - bsrc);
+            }
+            if (bsrc && blen > 0) {
+                if (blen >= sizeof(branch)) blen = sizeof(branch) - 1;
+                for (size_t k = 0; k < blen; ++k) branch[k] = bsrc[k];
+                branch[blen] = '\0';
+                run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, branch);
+            }
+            return;
+        }
+    }
+
+    // Inline loop: for <var> in <w1> <w2> ...; do <body>; done
+    if (starts_with(cmdline, "for ")) {
+        const char* p = cmdline + 4;
+        while (*p == ' ' || *p == '\t') ++p;
+        char var_name[32]{};
+        size_t vl = 0;
+        while (*p != '\0' && *p != ' ' && *p != '\t' && vl + 1 < sizeof(var_name)) var_name[vl++] = *p++;
+        var_name[vl] = '\0';
+        while (*p == ' ' || *p == '\t') ++p;
+        const char* p_do   = find_kw(p, "; do ");
+        const char* p_done = find_kw(p, "; done");
+        if (vl > 0 && starts_with(p, "in ") && p_do && p_done && p_do < p_done) {
+            const char* list_p = p + 3;
+            char body_buf[160]{};
+            size_t bl = static_cast<size_t>(p_done - (p_do + 5));
+            if (bl >= sizeof(body_buf)) bl = sizeof(body_buf) - 1;
+            for (size_t k = 0; k < bl; ++k) body_buf[k] = p_do[5 + k];
+            body_buf[bl] = '\0';
+
+            while (list_p < p_do) {
+                while (list_p < p_do && (*list_p == ' ' || *list_p == '\t')) ++list_p;
+                if (list_p >= p_do) break;
+                char item[48]{};
+                size_t il = 0;
+                while (list_p < p_do && *list_p != ' ' && *list_p != '\t' && il + 1 < sizeof(item)) {
+                    item[il++] = *list_p++;
+                }
+                item[il] = '\0';
+                char exp_cmd[96]{};
+                size_t ep = 0;
+                ep = usr::append_str(exp_cmd, ep, "export ");
+                ep = usr::append_str(exp_cmd, ep, var_name);
+                exp_cmd[ep++] = '=';
+                ep = usr::append_str(exp_cmd, ep, item);
+                exp_cmd[ep] = '\0';
+                run_cmd_single(ring, cons_fd, ticks_fd, shm_id, shm_buf, exp_cmd);
+                run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, body_buf);
+            }
+            return;
+        }
+    }
+
     size_t i = 0;
     int prev_op = 0; // 0 = start, 1 = ';', 2 = '&&', 3 = '||'
     while (cmdline[i] != '\0') {
@@ -4459,6 +4619,83 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                            reinterpret_cast<uintptr_t>(kDefEnv),
                                            sizeof(kDefEnv) - 1, 0, 14));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(env_init_fd), 0, 0, 0, 14));
+    }
+
+    // Check /proc/args for CLI modes: "sh -c <cmd>", "sh --pty <slave>", or "sh <script>".
+    char cli_args[128]{};
+    {
+        const int32_t afd = usr::p9_open(ring, "/proc/args", abi::kOpenRead);
+        if (afd >= 0) {
+            const int32_t an = usr::p9_read(ring, afd, cli_args, sizeof(cli_args) - 1);
+            usr::close(ring, afd);
+            if (an > 0) cli_args[an] = '\0';
+        }
+    }
+    const char* argp = cli_args;
+    while (*argp == ' ' || *argp == '\t') ++argp;
+    // Skip argv[0] ("sh") if present.
+    if (argp[0] == 's' && argp[1] == 'h' && (argp[2] == ' ' || argp[2] == '\t' || argp[2] == '\0')) {
+        argp += 2;
+        while (*argp == ' ' || *argp == '\t') ++argp;
+    }
+
+    if (starts_with(argp, "-c ") && argp[3] != '\0') {
+        run_cmd_chain(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, argp + 3);
+        usr::queue_close(ring, ticks_fd, 60);
+        usr::queue_close(ring, cons_fd, 61);
+        usr::queue_exit(ring, static_cast<uint32_t>(g_last_status));
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+    if (starts_with(argp, "--pty ") && argp[6] != '\0') {
+        const int32_t pfd = usr::p9_open(ring, argp + 6, abi::kOpenRead | abi::kOpenWrite);
+        if (pfd >= 0) {
+            usr::close(ring, cons_fd);
+            cons_fd = pfd;
+        }
+        sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
+                 "krnl sh (type 'help' or 'exit')\n");
+        for (;;) {
+            sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "$ ");
+            char rx_cmd[128]{};
+            size_t rn = 0;
+            for (;;) {
+                shm_buf[2560] = '\0';
+                abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 120, 0, 90);
+                crd.flags = abi::kSqeFlagShm;
+                crd.aux[0] = static_cast<uint32_t>(shm_id);
+                crd.aux[1] = 1;
+                crd.offset = 2560;
+                int32_t r = abi::kErrAgain;
+                while (r == abi::kErrAgain) r = usr::ring_call(ring, crd);
+                if (r > 0 && shm_buf[2560] != '\0') {
+                    rn = 0;
+                    while (rn + 1 < sizeof(rx_cmd) && rn < static_cast<size_t>(r) &&
+                           shm_buf[2560 + rn] != '\0' && shm_buf[2560 + rn] != '\n' && shm_buf[2560 + rn] != '\r') {
+                        rx_cmd[rn] = shm_buf[2560 + rn];
+                        ++rn;
+                    }
+                    rx_cmd[rn] = '\0';
+                    break;
+                }
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
+            }
+            if (cmd_eq(rx_cmd, "exit") || cmd_eq(rx_cmd, "quit")) break;
+            if (rn > 0) run_cmd_chain(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, rx_cmd);
+        }
+        usr::queue_close(ring, ticks_fd, 60);
+        usr::queue_close(ring, cons_fd, 61);
+        usr::queue_exit(ring, 0);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+    if (argp[0] == '/') {
+        run_script_file(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, argp);
+        usr::queue_close(ring, ticks_fd, 60);
+        usr::queue_close(ring, cons_fd, 61);
+        usr::queue_exit(ring, static_cast<uint32_t>(g_last_status));
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
     }
 
 #ifdef KRNL_INTERACTIVE

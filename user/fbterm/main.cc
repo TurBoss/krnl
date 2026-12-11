@@ -237,11 +237,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t mfd = usr::p9_open(ring, "/dev/mouse", abi::kOpenRead);
     const int32_t pty_ctl = usr::p9_open(ring, "/dev/pts/0/ctl", abi::kOpenRead | abi::kOpenWrite);
     const int32_t pty_m   = usr::p9_open(ring, "/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite);
-    const int32_t pty_s   = usr::p9_open(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite);
+    const int32_t pty_s   = once_mode ? usr::p9_open(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite) : -1;
     if (pty_ctl >= 0) {
         static constexpr char kRst[] = "reset";
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_ctl),
                                            reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 19));
+    }
+    int32_t sh_pid = -1;
+    if (!once_mode && pty_m >= 0) {
+        static constexpr char kShMod[]  = "sh";
+        static constexpr char kShArgs[] = "sh --pty /dev/pts/0/slave";
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kShMod),
+                                    sizeof(kShMod) - 1, 2u, 27);
+        sp.aux[0] = reinterpret_cast<uintptr_t>(kShArgs);
+        sp.aux[1] = sizeof(kShArgs) - 1;
+        sh_pid = usr::ring_call(ring, sp);
     }
 
     int32_t mx = static_cast<int32_t>(width / 2);
@@ -343,6 +353,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                 }
+            }
+        }
+        if (!once_mode && sh_pid > 0 && pty_m >= 0) {
+            shm_buf[512] = '\0';
+            abi::Sqe mrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_m), 0, 240, 0, 28);
+            mrd.flags = abi::kSqeFlagShm;
+            mrd.aux[0] = static_cast<uint32_t>(shm_id);
+            mrd.offset = 512;
+            int32_t pn = abi::kErrAgain;
+            while (pn == abi::kErrAgain) pn = usr::ring_call(ring, mrd);
+            if (pn > 0) {
+                if (pn > 240) pn = 240;
+                shm_buf[512 + pn] = '\0';
+                draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf,
+                         width, pitch, &cx, &cy, shm_buf + 512, kFg, kBg);
             }
         }
         if (pty_s >= 0) {
