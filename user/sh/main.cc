@@ -2369,7 +2369,24 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 redir_ok = (pc_rc == 0 && pcat[0] != '\0' && pp_rc == 0 && has_fetch);
             }
 
-            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok);
+            // 13. POSIX /ext2/bin/* coreutils E2E: mkdir, cp, mv, grep, wc, rm.
+            bool cu_ok = false;
+            {
+                const int32_t r1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/mkdir", "/ext2/bin/mkdir /ext2/cu", nullptr, 0);
+                const int32_t r2 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cp", "/ext2/bin/cp /ext2/etc/hello.txt /ext2/cu/a", nullptr, 0);
+                const int32_t r3 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/mv", "/ext2/bin/mv /ext2/cu/a /ext2/cu/b", nullptr, 0);
+                char gout[64]{}, wout[64]{};
+                const int32_t r4 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/grep", "/ext2/bin/grep ext2 /ext2/cu/b", gout, sizeof(gout));
+                const int32_t r5 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/wc", "/ext2/bin/wc /ext2/cu/b", wout, sizeof(wout));
+                const int32_t r6 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/rm", "/ext2/bin/rm /ext2/cu/b", nullptr, 0);
+                static constexpr char kCuDir[] = "/ext2/cu";
+                int32_t ul = abi::kErrAgain;
+                while (ul == abi::kErrAgain) ul = usr::unlink(ring, kCuDir);
+                cu_ok = (r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r5 == 0 && r6 == 0 &&
+                         gout[0] != '\0' && starts_with(wout, "lines=1 "));
+            }
+
+            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok);
         }
     }
 
@@ -4659,6 +4676,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                                           reinterpret_cast<uintptr_t>(kHistSeq), sizeof(kHistSeq) - 1, 0, 98)) == abi::kErrAgain) {}
                 read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e2_dbg, sizeof(e2_dbg));
                 lineedit_ok = cmd_eq(e1_dbg, "fetch") && cmd_eq(e2_dbg, "h!i");
+                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pc),
+                                                          reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 98)) == abi::kErrAgain) {}
             }
             if (pc >= 0) usr::close(ring, pc);
             if (ps >= 0) usr::close(ring, ps);
