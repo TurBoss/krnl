@@ -81,11 +81,18 @@ enum class GpuCmdOp : uint16_t {
     kBlit2d       = 0x0002, // [hdr, dst_handle, src_handle, dst_x, dst_y, src_x, src_y, w, h] (9 words)
     kBlitMono1bpp = 0x0003, // [hdr, dst_handle, x, y, w, h, fg_rgb, bg_rgb, packed_1bpp_bits...] (8+N words)
     kPresent      = 0x0004, // [hdr, src_handle, x, y, w, h] (6 words)
-    // 3D Engine (0x0100+, reserved for VirGL / hardware 3D backends)
-    k3dClear      = 0x0100, // [hdr, dst_handle, rgba, depth_bits]
+    // 3D Engine (0x0100+, hardware Matrox G400 Gouraud / future WARP & VirGL backends)
+    k3dClear      = 0x0100, // [hdr, dst_handle, rgb] (3 words)
     k3dSetState   = 0x0101,
-    k3dDrawTris   = 0x0102,
+    k3dDrawTris   = 0x0102, // [hdr, dst_handle, tri_count, (x0,y0,rgb0, x1,y1,rgb1, x2,y2,rgb2)...]
 };
+
+struct alignas(4) GpuVertex3d {
+    int32_t  x;
+    int32_t  y;
+    uint32_t rgb; // 0x00RRGGBB
+};
+static_assert(sizeof(GpuVertex3d) == 12, "GpuVertex3d must be 12 bytes");
 
 inline constexpr uint32_t gpu_cmd_hdr(GpuCmdOp op, uint16_t words) {
     return static_cast<uint32_t>(static_cast<uint16_t>(op)) |

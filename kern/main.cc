@@ -1363,6 +1363,26 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         return abi::kErrPerm;
     }
     path[sqe.len] = '\0';
+    if (op == abi::OpCode::kStat && sqe.len > 6 && prefix_matches(path, sqe.len, "/boot", 5)) {
+        const char* mname = path + 6;
+        const size_t mlen = sqe.len - 6;
+        for (uint32_t i = 0; i < g_boot->module_count; ++i) {
+            if (str_eq(mname, mlen, g_boot->modules[i].name)) {
+                if (sqe.aux[0] != 0) {
+                    abi::StatInfo info{};
+                    info.inode = i + 1u;
+                    info.kind = 1u;
+                    info.size = static_cast<uint32_t>(g_boot->modules[i].size);
+                    info.blocks = (info.size + 511u) / 512u;
+                    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &info, sizeof(info))) {
+                        return abi::kErrPerm;
+                    }
+                }
+                return abi::kErrOk;
+            }
+        }
+        return abi::kErrNoEnt;
+    }
     int32_t best_svc = -1;
     size_t best_len = 0;
     for (size_t i = 0; i < kMaxServices; ++i) {
@@ -1911,6 +1931,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (off >= mod->size) return 0;
         size_t n = mod->size - off;
         if (n > sqe.len) n = sqe.len;
+        if (sqe.flags & abi::kSqeFlagShm) {
+            const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+            if (shm_id == 0 || shm_id > g_shm_count || sqe.offset + n > g_boot->page_size) {
+                return abi::kErrInval;
+            }
+            const hal::PhysAddr pa = g_shm_pages[shm_id - 1] + sqe.offset;
+            g_hal->phys_write(pa, mod->data + off, n);
+            return static_cast<int32_t>(n);
+        }
         if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), mod->data + off, n)) {
             return abi::kErrPerm;
         }

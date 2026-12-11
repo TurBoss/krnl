@@ -31,7 +31,12 @@ struct FbDev {
     bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
-    // Reserved for next milestone: Matrox G400 WARP / 3D command stream submission.
+    // Hardware 3D Gouraud-shaded triangle rasterizer (Matrox G400 DR4..DR15 + DWG_TRAP).
+    bool (*hw_draw_gouraud_tri)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                                int32_t x0, int32_t y0, uint32_t rgb0,
+                                int32_t x1, int32_t y1, uint32_t rgb1,
+                                int32_t x2, int32_t y2, uint32_t rgb2) = nullptr;
+    // Reserved for future full WARP / VirGL 3D command stream submission.
     bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
 };
 

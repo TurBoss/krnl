@@ -1019,8 +1019,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (prog[0] == '/') {
             rc = exec_file_elf(ring, shm_id, shm_buf, prog, subcmd, out, out_cap);
         } else {
-            static constexpr const char* kDirs[] = {"/ext2/bin/", "/fs/bin/"};
-            for (size_t d = 0; d < 2 && rc < 0; ++d) {
+            static constexpr const char* kDirs[] = {"/ext2/bin/", "/fs/bin/", "/boot/"};
+            for (size_t d = 0; d < 3 && rc < 0; ++d) {
                 char full[96]{};
                 size_t fp = usr::append_str(full, 0, kDirs[d]);
                 fp = usr::append_str(full, fp, prog);
@@ -5953,8 +5953,8 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (prog[0] == '/') {
             rc = exec_file_elf(ring, shm_id, shm_buf, prog, ext_cmd, cap_ptr, cap_sz);
         } else {
-            static constexpr const char* kDirs[] = {"/ext2/bin/", "/fs/bin/"};
-            for (size_t d = 0; d < 2 && rc < 0; ++d) {
+            static constexpr const char* kDirs[] = {"/ext2/bin/", "/fs/bin/", "/boot/"};
+            for (size_t d = 0; d < 3 && rc < 0; ++d) {
                 char full[96]{};
                 size_t fp = 0;
                 fp = usr::append_str(full, fp, kDirs[d]);

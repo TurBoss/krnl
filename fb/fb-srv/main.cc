@@ -230,6 +230,126 @@ void surf_blit_mono1bpp(fb::FbDev* dev, const SurfaceView& s,
     }
 }
 
+void surf_draw_gouraud_tri(fb::FbDev* dev, const SurfaceView& s,
+                           int32_t x0, int32_t y0, uint32_t rgb0,
+                           int32_t x1, int32_t y1, uint32_t rgb1,
+                           int32_t x2, int32_t y2, uint32_t rgb2) {
+    if (!s.pixels) return;
+    if (s.is_vram && dev->hw_draw_gouraud_tri &&
+        dev->hw_draw_gouraud_tri(dev, s.vram_off, s.stride,
+                                 x0, y0, rgb0, x1, y1, rgb1, x2, y2, rgb2)) {
+        return;
+    }
+    auto swap_v = [](int32_t& ax, int32_t& ay, uint32_t& ac,
+                     int32_t& bx, int32_t& by, uint32_t& bc) {
+        int32_t tx = ax; ax = bx; bx = tx;
+        int32_t ty = ay; ay = by; by = ty;
+        uint32_t tc = ac; ac = bc; bc = tc;
+    };
+    if (y0 > y1) swap_v(x0, y0, rgb0, x1, y1, rgb1);
+    if (y1 > y2) swap_v(x1, y1, rgb1, x2, y2, rgb2);
+    if (y0 > y1) swap_v(x0, y0, rgb0, x1, y1, rgb1);
+    if (y2 == y0) return;
+
+    const int64_t area = static_cast<int64_t>(x1 - x0) * (y2 - y0) -
+                         static_cast<int64_t>(x2 - x0) * (y1 - y0);
+    if (area == 0) return;
+
+    const int32_t r0 = static_cast<int32_t>((rgb0 >> 16) & 0xFFu);
+    const int32_t g0 = static_cast<int32_t>((rgb0 >> 8) & 0xFFu);
+    const int32_t b0 = static_cast<int32_t>(rgb0 & 0xFFu);
+    const int32_t r1 = static_cast<int32_t>((rgb1 >> 16) & 0xFFu);
+    const int32_t g1 = static_cast<int32_t>((rgb1 >> 8) & 0xFFu);
+    const int32_t b1 = static_cast<int32_t>(rgb1 & 0xFFu);
+    const int32_t r2 = static_cast<int32_t>((rgb2 >> 16) & 0xFFu);
+    const int32_t g2 = static_cast<int32_t>((rgb2 >> 8) & 0xFFu);
+    const int32_t b2 = static_cast<int32_t>(rgb2 & 0xFFu);
+
+    auto div_s64 = [](int64_t n, int64_t d) -> int32_t {
+        if (d == 0) return 0;
+        bool neg = false;
+        uint64_t un = (n < 0) ? (neg = !neg, static_cast<uint64_t>(-n)) : static_cast<uint64_t>(n);
+        uint64_t ud = (d < 0) ? (neg = !neg, static_cast<uint64_t>(-d)) : static_cast<uint64_t>(d);
+        uint64_t q = 0, r = 0;
+        for (int bit = 63; bit >= 0; --bit) {
+            r = (r << 1) | ((un >> bit) & 1u);
+            if (r >= ud) { r -= ud; q |= (1ULL << bit); }
+        }
+        return neg ? -static_cast<int32_t>(q) : static_cast<int32_t>(q);
+    };
+    auto grad_x = [&](int32_t c0, int32_t c1, int32_t c2) -> int32_t {
+        const int64_t num = (static_cast<int64_t>(c1 - c0) * (y2 - y0) -
+                             static_cast<int64_t>(c2 - c0) * (y1 - y0)) * 32768LL;
+        return div_s64(num, area);
+    };
+    const int32_t dr_dx = grad_x(r0, r1, r2);
+    const int32_t dg_dx = grad_x(g0, g1, g2);
+    const int32_t db_dx = grad_x(b0, b1, b2);
+
+    const int32_t max_w = static_cast<int32_t>(s.width);
+    const int32_t max_h = static_cast<int32_t>(s.height);
+    const int32_t y_start = (y0 < 0) ? 0 : y0;
+    const int32_t y_end   = (y2 >= max_h) ? (max_h - 1) : y2;
+    const int32_t dy02 = y2 - y0;
+
+    auto clamp8 = [](int32_t v) -> uint32_t {
+        const int32_t c = v >> 15;
+        if (c < 0) return 0u;
+        if (c > 255) return 255u;
+        return static_cast<uint32_t>(c);
+    };
+    auto lerp_c15 = [](int32_t c0, int32_t c1, int32_t t, int32_t dy) -> int32_t {
+        return (c0 << 15) + ((((c1 - c0) * t) * 2048) / dy) * 16;
+    };
+
+    for (int32_t y = y_start; y <= y_end; ++y) {
+        const int32_t tA = y - y0;
+        int32_t xA = x0 + ((x2 - x0) * tA) / dy02;
+        int32_t rA = lerp_c15(r0, r2, tA, dy02);
+        int32_t gA = lerp_c15(g0, g2, tA, dy02);
+        int32_t bA = lerp_c15(b0, b2, tA, dy02);
+
+        int32_t xB = 0, rB = 0, gB = 0, bB = 0;
+        if (y < y1 && y1 > y0) {
+            const int32_t dy01 = y1 - y0;
+            const int32_t tB = y - y0;
+            xB = x0 + ((x1 - x0) * tB) / dy01;
+            rB = lerp_c15(r0, r1, tB, dy01);
+            gB = lerp_c15(g0, g1, tB, dy01);
+            bB = lerp_c15(b0, b1, tB, dy01);
+        } else if (y2 > y1) {
+            const int32_t dy12 = y2 - y1;
+            const int32_t tB = y - y1;
+            xB = x1 + ((x2 - x1) * tB) / dy12;
+            rB = lerp_c15(r1, r2, tB, dy12);
+            gB = lerp_c15(g1, g2, tB, dy12);
+            bB = lerp_c15(b1, b2, tB, dy12);
+        } else {
+            xB = x1; rB = r1 << 15; gB = g1 << 15; bB = b1 << 15;
+        }
+
+        int32_t xL = xA, xR = xB, rL = rA, gL = gA, bL = bA;
+        if (xA > xB) {
+            xL = xB; xR = xA; rL = rB; gL = gB; bL = bB;
+        }
+        if (xL < 0) {
+            rL += (-xL) * dr_dx;
+            gL += (-xL) * dg_dx;
+            bL += (-xL) * db_dx;
+            xL = 0;
+        }
+        if (xR > max_w) xR = max_w;
+        volatile uint32_t* line = s.pixels + static_cast<uint32_t>(y) * s.stride;
+        for (int32_t x = xL; x < xR; ++x) {
+            const uint32_t rgb = (clamp8(rL) << 16) | (clamp8(gL) << 8) | clamp8(bL);
+            line[x] = abi::cpu_to_le32(rgb);
+            rL += dr_dx;
+            gL += dg_dx;
+            bL += db_dx;
+        }
+    }
+}
+
 int32_t exec_drm_cs(fb::FbDev* dev, const uint8_t* cs, size_t cs_bytes) {
     if (!dev || !cs || cs_bytes < 4u) return abi::kErrInval;
     size_t off = 0;
@@ -273,6 +393,23 @@ int32_t exec_drm_cs(fb::FbDev* dev, const uint8_t* cs, size_t cs_bytes) {
                     const uint32_t w = arg(4) ? arg(4) : src.width;
                     const uint32_t h = arg(5) ? arg(5) : src.height;
                     surf_blit_2d(dev, dst, src, arg(2), arg(3), arg(2), arg(3), w, h);
+                }
+            }
+        } else if (op == abi::GpuCmdOp::k3dClear && words >= 3u) {
+            SurfaceView dst{};
+            if (resolve_surface(dev, arg(1), &dst)) {
+                surf_fill_rect(dev, dst, 0u, 0u, dst.width, dst.height, arg(2));
+            }
+        } else if (op == abi::GpuCmdOp::k3dDrawTris && words >= 3u) {
+            SurfaceView dst{};
+            const uint32_t tri_cnt = arg(2);
+            if (3u + tri_cnt * 9u <= words && resolve_surface(dev, arg(1), &dst)) {
+                for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
+                    const uint16_t b = static_cast<uint16_t>(3u + ti * 9u);
+                    surf_draw_gouraud_tri(dev, dst,
+                                          static_cast<int32_t>(arg(b + 0)), static_cast<int32_t>(arg(b + 1)), arg(b + 2),
+                                          static_cast<int32_t>(arg(b + 3)), static_cast<int32_t>(arg(b + 4)), arg(b + 5),
+                                          static_cast<int32_t>(arg(b + 6)), static_cast<int32_t>(arg(b + 7)), arg(b + 8));
                 }
             }
         }
@@ -395,6 +532,15 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, const char* buf, size_t l
             if (g_gem_bos[i].used && g_gem_bos[i].handle == req.handle) {
                 if (g_active_crtc_handle == req.handle) g_active_crtc_handle = abi::kDrmHandleScanout;
                 g_gem_bos[i] = GemBo{};
+                uint32_t max_end = 0u;
+                for (size_t j = 0; j < kMaxGemBos; ++j) {
+                    if (g_gem_bos[j].used &&
+                        (g_gem_bos[j].flags & (abi::kGemFlagVram | abi::kGemFlagScanout)) != 0u) {
+                        const uint32_t end = g_gem_bos[j].vram_off + ((g_gem_bos[j].size + 4095u) & ~4095u);
+                        if (end > max_end) max_end = end;
+                    }
+                }
+                g_vram_next_off = max_end;
                 resp.status = 0;
                 break;
             }

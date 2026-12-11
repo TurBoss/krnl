@@ -204,7 +204,8 @@ USER_ELFS := \
 	$(USER_DIR)/devmgr.elf \
 	$(USER_DIR)/hid-srv.elf \
 	$(USER_DIR)/fb-srv.elf \
-	$(USER_DIR)/fbterm.elf
+	$(USER_DIR)/fbterm.elf \
+	$(USER_DIR)/tri3d.elf
 
 EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
@@ -766,6 +767,11 @@ $(USER_DIR)/fbterm.elf: user/fbterm/main.cc include/abi/drm.h include/abi/input.
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/fbterm/main.cc -o $(USER_DIR)/fbterm.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbterm.o $(USER_LIB)
+
+$(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/tri3d/main.cc -o $(USER_DIR)/tri3d.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tri3d.o $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS) assets/font8x16.psf assets/font8x8.psf
 	@mkdir -p $(dir $@)

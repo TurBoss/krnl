@@ -185,3 +185,10 @@ g_mod_font8x16_end:
 g_mod_font8x8_start:
     .incbin "font8x8.psf"
 g_mod_font8x8_end:
+
+.balign 16
+.global g_mod_tri3d_start
+.global g_mod_tri3d_end
+g_mod_tri3d_start:
+    .incbin "tri3d.elf"
+g_mod_tri3d_end:

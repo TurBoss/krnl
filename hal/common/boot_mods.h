@@ -55,6 +55,8 @@ extern const uint8_t g_mod_font8x16_start[];
 extern const uint8_t g_mod_font8x16_end[];
 extern const uint8_t g_mod_font8x8_start[];
 extern const uint8_t g_mod_font8x8_end[];
+extern const uint8_t g_mod_tri3d_start[];
+extern const uint8_t g_mod_tri3d_end[];
 }
 
 namespace hal {
@@ -92,6 +94,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("fbterm",       g_mod_fbterm_start,   g_mod_fbterm_end);
     add("font8x16.psf", g_mod_font8x16_start, g_mod_font8x16_end);
     add("font8x8.psf",  g_mod_font8x8_start,  g_mod_font8x8_end);
+    add("tri3d",        g_mod_tri3d_start,    g_mod_tri3d_end);
     return n;
 }
 

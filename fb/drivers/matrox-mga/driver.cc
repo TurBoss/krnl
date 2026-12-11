@@ -27,6 +27,15 @@ constexpr uintptr_t kMgaPitch       = 0x1C8C; // Destination Pitch (in pixels)
 constexpr uintptr_t kMgaYDstOrg     = 0x1C94; // Y Destination Origin (legacy)
 constexpr uintptr_t kMgaYTop        = 0x1C98; // Clipping Y Top
 constexpr uintptr_t kMgaYBot        = 0x1C9C; // Clipping Y Bottom
+constexpr uintptr_t kMgaDr4         = 0x1CD0; // Gouraud Red start (s8.15)
+constexpr uintptr_t kMgaDr6         = 0x1CD8; // Gouraud Red dX (s8.15)
+constexpr uintptr_t kMgaDr7         = 0x1CDC; // Gouraud Red dY (s8.15)
+constexpr uintptr_t kMgaDr8         = 0x1CE0; // Gouraud Green start (s8.15)
+constexpr uintptr_t kMgaDr10        = 0x1CE8; // Gouraud Green dX (s8.15)
+constexpr uintptr_t kMgaDr11        = 0x1CEC; // Gouraud Green dY (s8.15)
+constexpr uintptr_t kMgaDr12        = 0x1CF0; // Gouraud Blue start (s8.15)
+constexpr uintptr_t kMgaDr14        = 0x1CF8; // Gouraud Blue dX (s8.15)
+constexpr uintptr_t kMgaDr15        = 0x1CFC; // Gouraud Blue dY (s8.15)
 constexpr uintptr_t kMgaExec        = 0x0100; // OR with drawing register to trigger execution
 
 constexpr uintptr_t kMgaFifoStatus  = 0x1E10; // Low 8 bits = free FIFO slots
@@ -44,7 +53,8 @@ constexpr uintptr_t kMgaInsts1      = 0x1FDA;
 constexpr uintptr_t kMgaExtVgaIdx   = 0x1FDE;
 constexpr uintptr_t kMgaExtVgaData  = 0x1FDF;
 
-// G200 / G400 / G550 linear VRAM origin registers (byte offset in VRAM)
+// G200 / G400 / G550 linear VRAM origin & 3D alpha control registers
+constexpr uintptr_t kMgaAlphaCtrl   = 0x2C7C;
 constexpr uintptr_t kMgaSrcOrg      = 0x2CB4;
 constexpr uintptr_t kMgaDstOrg      = 0x2CB8;
 
@@ -60,6 +70,7 @@ constexpr uint8_t   kDacXPixPllCP   = 0x4E;
 constexpr uint32_t kDwgTrap         = 0x00000004u;
 constexpr uint32_t kDwgBitBlt       = 0x00000008u;
 constexpr uint32_t kDwgILoad        = 0x00000009u;
+constexpr uint32_t kDwgAtypeI       = 0x00000070u; // Gouraud-interpolated RGB, no Z-compare
 constexpr uint32_t kDwgLinear       = 0x00000080u;
 constexpr uint32_t kDwgSolid        = 0x00000800u;
 constexpr uint32_t kDwgArZero       = 0x00001000u;
@@ -447,6 +458,139 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     return true;
 }
 
+// --- Hardware 3D Gouraud-Shaded Triangle Rasterizer (DR4..DR15 + DWG_TRAP | ATYPE_I) ---
+
+bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                             int32_t x0, int32_t y0, uint32_t rgb0,
+                             int32_t x1, int32_t y1, uint32_t rgb1,
+                             int32_t x2, int32_t y2, uint32_t rgb2) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    auto swap_v = [](int32_t& ax, int32_t& ay, uint32_t& ac,
+                     int32_t& bx, int32_t& by, uint32_t& bc) {
+        int32_t tx = ax; ax = bx; bx = tx;
+        int32_t ty = ay; ay = by; by = ty;
+        uint32_t tc = ac; ac = bc; bc = tc;
+    };
+    if (y0 > y1) swap_v(x0, y0, rgb0, x1, y1, rgb1);
+    if (y1 > y2) swap_v(x1, y1, rgb1, x2, y2, rgb2);
+    if (y0 > y1) swap_v(x0, y0, rgb0, x1, y1, rgb1);
+    if (y2 == y0) return true;
+
+    const int64_t area = static_cast<int64_t>(x1 - x0) * (y2 - y0) -
+                         static_cast<int64_t>(x2 - x0) * (y1 - y0);
+    if (area == 0) return true;
+
+    const int32_t r0 = static_cast<int32_t>((rgb0 >> 16) & 0xFFu);
+    const int32_t g0 = static_cast<int32_t>((rgb0 >> 8) & 0xFFu);
+    const int32_t b0 = static_cast<int32_t>(rgb0 & 0xFFu);
+    const int32_t r1 = static_cast<int32_t>((rgb1 >> 16) & 0xFFu);
+    const int32_t g1 = static_cast<int32_t>((rgb1 >> 8) & 0xFFu);
+    const int32_t b1 = static_cast<int32_t>(rgb1 & 0xFFu);
+    const int32_t r2 = static_cast<int32_t>((rgb2 >> 16) & 0xFFu);
+    const int32_t g2 = static_cast<int32_t>((rgb2 >> 8) & 0xFFu);
+    const int32_t b2 = static_cast<int32_t>(rgb2 & 0xFFu);
+
+    auto div_s64 = [](int64_t n, int64_t d) -> int32_t {
+        if (d == 0) return 0;
+        bool neg = false;
+        uint64_t un = (n < 0) ? (neg = !neg, static_cast<uint64_t>(-n)) : static_cast<uint64_t>(n);
+        uint64_t ud = (d < 0) ? (neg = !neg, static_cast<uint64_t>(-d)) : static_cast<uint64_t>(d);
+        uint64_t q = 0, r = 0;
+        for (int bit = 63; bit >= 0; --bit) {
+            r = (r << 1) | ((un >> bit) & 1u);
+            if (r >= ud) { r -= ud; q |= (1ULL << bit); }
+        }
+        return neg ? -static_cast<int32_t>(q) : static_cast<int32_t>(q);
+    };
+    auto grad_x = [&](int32_t c0, int32_t c1, int32_t c2) -> int32_t {
+        const int64_t num = (static_cast<int64_t>(c1 - c0) * (y2 - y0) -
+                             static_cast<int64_t>(c2 - c0) * (y1 - y0)) * 32768LL;
+        return div_s64(num, area);
+    };
+    const int32_t dr_dx = grad_x(r0, r1, r2);
+    const int32_t dg_dx = grad_x(g0, g1, g2);
+    const int32_t db_dx = grad_x(b0, b1, b2);
+
+    const uintptr_t mmio = m->mmio;
+    mga_fifo(mmio, 12);
+    w32(mmio, kMgaMAccess, 0x00000002u);
+    w32(mmio, kMgaPitch, pitch_px);
+    w32(mmio, kMgaDstOrg, dst_vram_off);
+    w32(mmio, kMgaAlphaCtrl, 0x00000001u); // AC_src_one | AC_dst_zero (opaque)
+    w32(mmio, kMgaDwgCtl, kDwgTrap | kDwgAtypeI | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
+    w32(mmio, kMgaDr6,  static_cast<uint32_t>(dr_dx) & 0xFFFFFFu);
+    w32(mmio, kMgaDr7,  0u);
+    w32(mmio, kMgaDr10, static_cast<uint32_t>(dg_dx) & 0xFFFFFFu);
+    w32(mmio, kMgaDr11, 0u);
+    w32(mmio, kMgaDr14, static_cast<uint32_t>(db_dx) & 0xFFFFFFu);
+    w32(mmio, kMgaDr15, 0u);
+
+    const int32_t max_w = static_cast<int32_t>(m->base.width);
+    const int32_t max_h = static_cast<int32_t>(m->base.height);
+    const int32_t y_start = (y0 < 0) ? 0 : y0;
+    const int32_t y_end   = (y2 >= max_h) ? (max_h - 1) : y2;
+    const int32_t dy02 = y2 - y0;
+
+    auto clamp_c15 = [](int32_t v) -> uint32_t {
+        if (v < 0) return 0u;
+        constexpr int32_t kMax = (255 << 15) | 0x7FFF;
+        if (v > kMax) return static_cast<uint32_t>(kMax);
+        return static_cast<uint32_t>(v);
+    };
+    auto lerp_c15 = [](int32_t c0, int32_t c1, int32_t t, int32_t dy) -> int32_t {
+        return (c0 << 15) + ((((c1 - c0) * t) * 2048) / dy) * 16;
+    };
+
+    for (int32_t y = y_start; y <= y_end; ++y) {
+        const int32_t tA = y - y0;
+        int32_t xA = x0 + ((x2 - x0) * tA) / dy02;
+        int32_t rA = lerp_c15(r0, r2, tA, dy02);
+        int32_t gA = lerp_c15(g0, g2, tA, dy02);
+        int32_t bA = lerp_c15(b0, b2, tA, dy02);
+
+        int32_t xB = 0, rB = 0, gB = 0, bB = 0;
+        if (y < y1 && y1 > y0) {
+            const int32_t dy01 = y1 - y0;
+            const int32_t tB = y - y0;
+            xB = x0 + ((x1 - x0) * tB) / dy01;
+            rB = lerp_c15(r0, r1, tB, dy01);
+            gB = lerp_c15(g0, g1, tB, dy01);
+            bB = lerp_c15(b0, b1, tB, dy01);
+        } else if (y2 > y1) {
+            const int32_t dy12 = y2 - y1;
+            const int32_t tB = y - y1;
+            xB = x1 + ((x2 - x1) * tB) / dy12;
+            rB = lerp_c15(r1, r2, tB, dy12);
+            gB = lerp_c15(g1, g2, tB, dy12);
+            bB = lerp_c15(b1, b2, tB, dy12);
+        } else {
+            xB = x1; rB = r1 << 15; gB = g1 << 15; bB = b1 << 15;
+        }
+
+        int32_t xL = xA, xR = xB, rL = rA, gL = gA, bL = bA;
+        if (xA > xB) {
+            xL = xB; xR = xA; rL = rB; gL = gB; bL = bB;
+        }
+        if (xL < 0) {
+            rL += (-xL) * dr_dx;
+            gL += (-xL) * dg_dx;
+            bL += (-xL) * db_dx;
+            xL = 0;
+        }
+        if (xR > max_w) xR = max_w;
+        if (xR <= xL) continue;
+
+        mga_fifo(mmio, 6);
+        w32(mmio, kMgaDr4,  clamp_c15(rL));
+        w32(mmio, kMgaDr8,  clamp_c15(gL));
+        w32(mmio, kMgaDr12, clamp_c15(bL));
+        w32(mmio, kMgaFxBndry, (static_cast<uint32_t>(xR) << 16) | static_cast<uint32_t>(xL));
+        w32(mmio, kMgaYDstLen | kMgaExec, (static_cast<uint32_t>(y) << 16) | 1u);
+    }
+    mga_wait_idle_mmio(mmio);
+    return true;
+}
+
 } // namespace
 
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -463,17 +607,18 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.base.name            = (pinfo.device == abi::kPciDevMatroxG400) ? "matrox-g400"
                            : (pinfo.device == abi::kPciDevMatroxG200) ? "matrox-g200"
                            : "matrox-mga";
-    m.base.hw_present      = true;
-    m.base.hw_2d_accel     = true;
-    m.base.hw_3d_accel     = false; // Next milestone: WARP / 3D pipeline
-    m.base.pixels          = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
-    m.base.vram_bytes      = mapped_vram;
-    m.base.hw_fill_rect    = mga_hw_fill_rect;
-    m.base.hw_blit_2d      = mga_hw_blit_2d;
-    m.base.hw_blit_mono1bpp = mga_hw_blit_mono1bpp;
-    m.base.hw_set_mode     = mga_hw_set_mode;
-    m.base.hw_set_scanout  = mga_hw_set_scanout;
-    m.base.hw_wait_idle    = mga_wait_idle;
+    m.base.hw_present         = true;
+    m.base.hw_2d_accel        = true;
+    m.base.hw_3d_accel        = true;
+    m.base.pixels             = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
+    m.base.vram_bytes         = mapped_vram;
+    m.base.hw_fill_rect       = mga_hw_fill_rect;
+    m.base.hw_blit_2d         = mga_hw_blit_2d;
+    m.base.hw_blit_mono1bpp   = mga_hw_blit_mono1bpp;
+    m.base.hw_set_mode        = mga_hw_set_mode;
+    m.base.hw_set_scanout     = mga_hw_set_scanout;
+    m.base.hw_wait_idle       = mga_wait_idle;
+    m.base.hw_draw_gouraud_tri = mga_hw_draw_gouraud_tri;
 
     // Check if the bootloader already initialized a 32-bpp VBE mode so we adopt it seamlessly.
     abi::FbBootInfo binfo{};
