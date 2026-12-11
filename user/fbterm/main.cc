@@ -118,18 +118,36 @@ void draw_char(abi::IoRing& ring, int32_t dfd, uint32_t shm_id, char* shm_buf,
     }
 }
 
-void draw_str(abi::IoRing& ring, int32_t dfd, uint32_t shm_id, char* shm_buf,
-              uint32_t width, uint32_t pitch, uint32_t* cx, uint32_t* cy,
+void draw_str(abi::IoRing& ring, int32_t cfd, int32_t dfd, uint32_t shm_id, char* shm_buf,
+              uint32_t width, uint32_t height, uint32_t pitch, uint32_t* cx, uint32_t* cy,
               const char* s, uint32_t fg, uint32_t bg) {
+    auto wrap_if_bottom = [&]() {
+        if (*cy + 8 > height) {
+            static constexpr char kClr[] = "clear 101820";
+            for (size_t k = 0; k < sizeof(kClr) - 1; ++k) shm_buf[k] = kClr[k];
+            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd), 0, sizeof(kClr) - 1, 0, 31);
+            wr.flags = abi::kSqeFlagShm;
+            wr.aux[0] = shm_id;
+            usr::ring_call(ring, wr);
+            *cx = 0;
+            *cy = 0;
+        }
+    };
     for (size_t i = 0; s[i] != '\0'; ++i) {
+        if (s[i] == '\r') {
+            *cx = 0;
+            continue;
+        }
         if (s[i] == '\n') {
             *cx = 0;
             *cy += 8;
+            wrap_if_bottom();
             continue;
         }
         if (*cx + 8 > width) {
             *cx = 0;
             *cy += 8;
+            wrap_if_bottom();
         }
         draw_char(ring, dfd, shm_id, shm_buf, pitch, *cx, *cy, s[i], fg, bg);
         *cx += 8;
@@ -230,7 +248,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr uint32_t kFg = 0x00E0F0FFu;
     constexpr uint32_t kBg = 0x00101820u;
     uint32_t cx = 0, cy = 0;
-    draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy,
+    draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy,
              "KRNL FBTERM\n$ ", kFg, kBg);
 
     const int32_t kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
@@ -266,7 +284,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto run_pty_cmd = [&](const char* cmd) {
         if (cmd[0] == '\0') {
-            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "$ ", kFg, kBg);
+            draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy, "$ ", kFg, kBg);
             return;
         }
         if (str_eq(cmd, "exit") || str_eq(cmd, "quit")) {
@@ -281,16 +299,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             wr.aux[0] = static_cast<uint32_t>(shm_id);
             usr::ring_call(ring, wr);
             cx = 0; cy = 0;
-            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "$ ", kFg, kBg);
+            draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy, "$ ", kFg, kBg);
             return;
         }
         if (str_eq(cmd, "help")) {
-            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy,
+            draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy,
                      "CMDS: HELP UNAME FREE LSPCI CAT CLEAR EXIT\n$ ", kFg, kBg);
             return;
         }
         if (str_eq(cmd, "uname")) {
-            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy,
+            draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy,
                      "KRNL PLANB\n$ ", kFg, kBg);
             return;
         }
@@ -308,18 +326,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 close_fd(ring, rfd);
                 if (fn > 0) {
                     fbuf[fn] = '\0';
-                    draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, fbuf, kFg, kBg);
+                    draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy, fbuf, kFg, kBg);
                     if (fbuf[fn - 1] != '\n') {
-                        draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "\n", kFg, kBg);
+                        draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy, "\n", kFg, kBg);
                     }
                 }
             } else {
-                draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "ENOENT\n", kFg, kBg);
+                draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy, "ENOENT\n", kFg, kBg);
             }
-            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "$ ", kFg, kBg);
+            draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy, "$ ", kFg, kBg);
             return;
         }
-        draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, pitch, &cx, &cy, "UNKNOWN\n$ ", kFg, kBg);
+        draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, &cx, &cy, "UNKNOWN\n$ ", kFg, kBg);
     };
 
     auto poll_input_once = [&]() -> bool {
@@ -344,8 +362,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         } else {
                             char ch_s[2] = {ch, '\0'};
-                            draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf,
-                                     width, pitch, &cx, &cy, ch_s, kFg, kBg);
+                            draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf,
+                                     width, height, pitch, &cx, &cy, ch_s, kFg, kBg);
                         }
                         if (pty_m >= 0) {
                             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_m),
@@ -366,8 +384,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (pn > 0) {
                 if (pn > 240) pn = 240;
                 shm_buf[512 + pn] = '\0';
-                draw_str(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf,
-                         width, pitch, &cx, &cy, shm_buf + 512, kFg, kBg);
+                draw_str(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf,
+                         width, height, pitch, &cx, &cy, shm_buf + 512, kFg, kBg);
             }
         }
         if (pty_s >= 0) {

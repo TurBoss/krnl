@@ -128,6 +128,7 @@ CXXFLAGS := \
 ASFLAGS := $(COMMON_FLAGS)
 
 INTERACTIVE ?= 0
+GUI ?= 0
 
 USER_CXXFLAGS := \
 	--target=$(USER_TRIPLE) \
@@ -168,6 +169,9 @@ USER_PIE_CXXFLAGS := \
 
 ifeq ($(INTERACTIVE),1)
 USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
+endif
+ifeq ($(GUI),1)
+USER_CXXFLAGS += -DKRNL_GUI=1
 endif
 
 KERN_OBJS := \
@@ -436,13 +440,20 @@ $(USER_DIR)/sh.elf: user/sh/main.cc user/common/ring_client.h include/usr/usr.h 
 $(USER_DIR)/.interactive_mode: FORCE
 	@mkdir -p $(dir $@)
 	@prev=$$(cat $@ 2>/dev/null || true); \
-	if [ "$$prev" != "$(INTERACTIVE)" ]; then echo "$(INTERACTIVE)" > $@; fi
+	if [ "$$prev" != "$(INTERACTIVE):$(GUI)" ]; then echo "$(INTERACTIVE):$(GUI)" > $@; fi
 
 run-sh:
 	$(MAKE) --no-print-directory ARCH=$(ARCH) INTERACTIVE=1 run
 
-run-gui: $(TARGET) $(DISK_IMG)
+run-gui:
+ifeq ($(ARCH),x86_64)
+	$(MAKE) --no-print-directory ARCH=x86_64 GUI=1 $(TARGET) $(DISK_IMG)
+	@rm -f $(ESP_DIR)/NvVars
+	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -drive format=raw,file=fat:rw:$(ESP_DIR)
+else
+	$(MAKE) --no-print-directory ARCH=$(ARCH) GUI=1 $(TARGET) $(DISK_IMG)
 	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -device bochs-display -kernel $(TARGET)
+endif
 
 $(USER_DIR)/tmpfs-srv.elf: fs/tmpfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -454,7 +465,7 @@ $(USER_DIR)/wc.elf: user/wc/main.cc user/common/ring_client.h include/abi/ring.h
 	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(USER_LIB)
 
-$(USER_DIR)/init.elf: user/init/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/init.elf: user/init/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)
