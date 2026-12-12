@@ -159,6 +159,13 @@ g_mod_hid_srv_start:
 g_mod_hid_srv_end:
 
 .balign 16
+.global g_mod_snd_srv_start
+.global g_mod_snd_srv_end
+g_mod_snd_srv_start:
+    .incbin "snd-srv.elf"
+g_mod_snd_srv_end:
+
+.balign 16
 .global g_mod_fb_srv_start
 .global g_mod_fb_srv_end
 g_mod_fb_srv_start:

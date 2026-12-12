@@ -13,9 +13,11 @@ inline SetupPacket make_setup(uint8_t bm, uint8_t req, uint16_t val, uint16_t id
     return s;
 }
 
-void parse_config_for_hid(UsbBus* bus, const UsbDevice& dev, const uint8_t* cfg, uint16_t total_len) {
+void parse_config_descriptors(UsbBus* bus, const UsbDevice& dev, const uint8_t* cfg, uint16_t total_len) {
     uint16_t off = 0;
-    uint8_t cur_iface = 0, cur_cls = 0, cur_sub = 0, cur_proto = 0;
+    uint8_t cur_iface = 0, cur_alt = 0, cur_cls = 0, cur_sub = 0, cur_proto = 0;
+    uint8_t aud_ch = 2u, aud_bits = 16u;
+    uint32_t aud_rate = 48000u;
     while (off + 2u <= total_len) {
         const uint8_t bLen  = cfg[off];
         const uint8_t bType = cfg[off + 1u];
@@ -23,17 +25,29 @@ void parse_config_for_hid(UsbBus* bus, const UsbDevice& dev, const uint8_t* cfg,
 
         if (bType == kDescInterface && bLen >= 9u) {
             cur_iface = cfg[off + 2u];
+            cur_alt   = cfg[off + 3u];
             cur_cls   = cfg[off + 5u];
             cur_sub   = cfg[off + 6u];
             cur_proto = cfg[off + 7u];
+            aud_ch = 2u; aud_bits = 16u; aud_rate = 48000u;
+        } else if (bType == kDescCsInterface && cur_cls == kClassAudio && cur_sub == kSubClassAudioStream && bLen >= 11u) {
+            // UAC1 Format Type I descriptor (subtype 2, format type 1)
+            if (cfg[off + 2u] == 0x02u && cfg[off + 3u] == 0x01u) {
+                aud_ch   = cfg[off + 4u] ? cfg[off + 4u] : 2u;
+                aud_bits = cfg[off + 6u] ? cfg[off + 6u] : 16u;
+                const uint32_t r = static_cast<uint32_t>(cfg[off + 8u]) |
+                                   (static_cast<uint32_t>(cfg[off + 9u]) << 8) |
+                                   (static_cast<uint32_t>(cfg[off + 10u]) << 16);
+                if (r >= 8000u && r <= 96000u) aud_rate = r;
+            }
         } else if (bType == kDescEndpoint && bLen >= 7u) {
             const uint8_t ep_addr = cfg[off + 2u];
             const uint8_t ep_attr = cfg[off + 3u];
             const uint16_t max_p  = abi::rd_le16(cfg + off + 4u) & 0x07FFu;
             const uint8_t interval = cfg[off + 6u];
             const bool is_in   = (ep_addr & 0x80u) != 0u;
-            const bool is_intr = (ep_attr & 0x03u) == 0x03u;
-            if (is_in && is_intr && cur_cls == kClassHid && cur_sub == kSubClassBoot) {
+            const uint8_t xtype = ep_attr & 0x03u;
+            if (is_in && xtype == 0x03u && cur_cls == kClassHid && cur_sub == kSubClassBoot) {
                 UsbHidEndpoint ep{};
                 ep.present   = true;
                 ep.dev_addr  = dev.addr;
@@ -49,6 +63,20 @@ void parse_config_for_hid(UsbBus* bus, const UsbDevice& dev, const uint8_t* cfg,
                 } else if (cur_proto == kProtoMouse && !bus->mouse.present) {
                     bus->mouse = ep;
                 }
+            } else if (!is_in && xtype == 0x01u && cur_cls == kClassAudio &&
+                       cur_sub == kSubClassAudioStream && cur_alt != 0u && !bus->audio.present) {
+                UsbAudioEndpoint aep{};
+                aep.present     = true;
+                aep.dev_addr    = dev.addr;
+                aep.speed       = dev.speed;
+                aep.iface_num   = cur_iface;
+                aep.alt_setting = cur_alt;
+                aep.ep_num      = ep_addr & 0x0Fu;
+                aep.max_pkt     = (max_p > 0u && max_p <= 512u) ? max_p : 192u;
+                aep.sample_rate = aud_rate;
+                aep.channels    = aud_ch;
+                aep.bits        = aud_bits;
+                bus->audio      = aep;
             }
         }
         off = static_cast<uint16_t>(off + bLen);
@@ -68,7 +96,7 @@ void enumerate_device(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus,
                       uint8_t port, UsbSpeed speed, uint8_t* next_addr, uint8_t depth) {
     if (out_bus->dev_count >= kMaxUsbDevices || *next_addr >= 127u) return;
 
-    uint8_t cfg_buf[256]{};
+    uint8_t cfg_buf[512]{};
     uint8_t dev_desc[18]{};
     const uint16_t init_mps = (speed == UsbSpeed::kHigh) ? 64u : 8u;
 
@@ -114,7 +142,7 @@ void enumerate_device(UsbHcd* hcd, abi::IoRing& ring, UsbBus* out_bus,
     if (hcd->control_xfer(hcd, addr, speed, mps0, set_cfg, nullptr, 0u) < 0) return;
 
     const bool had_kbd = out_bus->kbd.present, had_mouse = out_bus->mouse.present;
-    parse_config_for_hid(out_bus, d, cfg_buf, total_len);
+    parse_config_descriptors(out_bus, d, cfg_buf, total_len);
     if (!had_kbd && out_bus->kbd.present) init_hid_boot_ep(hcd, d, out_bus->kbd);
     if (!had_mouse && out_bus->mouse.present) init_hid_boot_ep(hcd, d, out_bus->mouse);
 

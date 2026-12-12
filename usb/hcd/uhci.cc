@@ -46,8 +46,9 @@ struct UhciDmaMem {
     uint8_t  pad[96];              // 0x12A0..0x12FF
     uint8_t  setup_buf[8];         // 0x1300..0x1307
     uint8_t  pad2[56];             // 0x1308..0x133F
-    uint8_t  data_buf[320];        // 0x1340..0x147F
-    uint8_t  intr_buf[64];         // 0x1480..0x14BF
+    uint8_t  data_buf[512];        // 0x1340..0x153F
+    uint8_t  intr_buf[64];         // 0x1540..0x157F
+    uint8_t  isoc_buf[512];        // 0x1580..0x177F
 };
 static_assert(sizeof(UhciDmaMem) <= 8192);
 
@@ -265,6 +266,32 @@ int32_t uhci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
     return static_cast<int32_t>(got);
 }
 
+int32_t uhci_isoc_out(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
+                      uint16_t max_pkt, const void* buf, uint16_t len) {
+    auto* d = reinterpret_cast<UhciDev*>(hcd);
+    if (!buf || len == 0u || len > sizeof(d->dma->isoc_buf) || speed == UsbSpeed::kLow) return -1;
+    if (len > max_pkt) len = max_pkt;
+
+    const auto* src = static_cast<const uint8_t*>(buf);
+    for (uint16_t i = 0; i < len; ++i) d->dma->isoc_buf[i] = src[i];
+
+    const uint32_t qh_ptr = dma_off(d, &d->dma->qh) | 2u;
+    d->dma->intr_td.link     = qh_ptr;
+    d->dma->intr_td.ctrl_sts = (1u << 25) | (1u << 23); // IOS=1 | Active=1
+    d->dma->intr_td.token    = uhci_token(kPidOut, addr, ep_num, 0u, len);
+    d->dma->intr_td.buffer   = dma_off(d, d->dma->isoc_buf);
+    usb_mb();
+
+    const uint16_t slot = static_cast<uint16_t>((inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) + 2u) & 0x03FFu);
+    d->dma->frame_list[slot] = dma_off(d, &d->dma->intr_td);
+    usb_mb();
+
+    uhci_wait_frames(d->io_base, 3u);
+    d->dma->frame_list[slot] = qh_ptr;
+    usb_mb();
+    return static_cast<int32_t>(len);
+}
+
 } // namespace
 
 UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -316,6 +343,7 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.port_reset   = uhci_port_reset;
     d.base.control_xfer = uhci_control_xfer;
     d.base.intr_in      = uhci_intr_in;
+    d.base.isoc_out     = uhci_isoc_out;
     return &d.base;
 }
 #else

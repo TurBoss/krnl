@@ -1,0 +1,33 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "abi/audio.h"
+#include "abi/endian.h"
+#include "abi/pci.h"
+#include "abi/ring.h"
+#include "common/ring_client.h"
+
+namespace snd {
+
+struct SndDev {
+    const char* name = "none";
+    bool        hw_present = false;
+    uint32_t    sample_rate = 48000u;
+    uint16_t    channels = 2u;
+    uint16_t    bits = 16u;
+    uint8_t     volume = 100u; // 0..100
+    uint64_t    frames_played = 0u;
+
+    // Write interleaved S16_LE PCM bytes to hardware; returns bytes accepted (>=0) or <0 on error.
+    int32_t (*write_pcm)(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) = nullptr;
+    // Set output volume (0..100).
+    bool    (*set_volume)(SndDev* self, uint8_t vol) = nullptr;
+};
+
+SndDev* probe_snd(abi::IoRing& ring);
+SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+SndDev* probe_usb_audio_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+
+} // namespace snd

@@ -23,6 +23,7 @@ constexpr uintptr_t kOhciRhStatus     = 0x50;
 constexpr uintptr_t kOhciRhPortStatus = 0x54;
 
 constexpr uint32_t kOhciCtrlPle  = 1u << 2;
+constexpr uint32_t kOhciCtrlIe   = 1u << 3;
 constexpr uint32_t kOhciCtrlCle  = 1u << 4;
 constexpr uint32_t kOhciCtrlOper = 2u << 6;
 constexpr uint32_t kOhciCtrlIr   = 1u << 8;
@@ -58,21 +59,34 @@ struct [[gnu::packed]] OhciTd {
 };
 static_assert(sizeof(OhciTd) == 16);
 
+struct [[gnu::packed]] OhciIsoTd {
+    uint32_t flags;
+    uint32_t bp0;
+    uint32_t next_td;
+    uint32_t be;
+    uint16_t offset_psw[8];
+};
+static_assert(sizeof(OhciIsoTd) == 32);
+
 constexpr size_t kOhciMaxCtrlTds = 40;
 
 struct OhciDmaPage {
-    OhciHcca hcca;                     // 0x000..0x0FF (256-byte aligned)
-    OhciEd   ctrl_ed;                  // 0x100..0x10F
-    OhciEd   intr_ed;                  // 0x110..0x11F
-    OhciTd   dummy_td;                 // 0x120..0x12F
-    OhciTd   intr_dummy_td;            // 0x130..0x13F
-    OhciTd   ctrl_tds[kOhciMaxCtrlTds];// 0x140..0x3BF (40 * 16 = 640 B)
-    OhciTd   intr_td;                  // 0x3C0..0x3CF
-    uint8_t  pad[48];                  // 0x3D0..0x3FF
-    uint8_t  setup_buf[8];             // 0x400..0x407
-    uint8_t  pad2[56];                 // 0x408..0x43F
-    uint8_t  data_buf[320];            // 0x440..0x57F
-    uint8_t  intr_buf[64];             // 0x580..0x5BF
+    OhciHcca  hcca;                     // 0x000..0x0FF (256-byte aligned)
+    OhciEd    ctrl_ed;                  // 0x100..0x10F
+    OhciEd    intr_ed;                  // 0x110..0x11F
+    OhciTd    dummy_td;                 // 0x120..0x12F
+    OhciTd    intr_dummy_td;            // 0x130..0x13F
+    OhciTd    ctrl_tds[kOhciMaxCtrlTds];// 0x140..0x3BF (40 * 16 = 640 B)
+    OhciTd    intr_td;                  // 0x3C0..0x3CF
+    OhciEd    isoc_ed;                  // 0x3D0..0x3DF
+    uint8_t   pad[32];                  // 0x3E0..0x3FF (32-byte align IsoTD)
+    OhciIsoTd isoc_td;                  // 0x400..0x41F
+    OhciIsoTd isoc_dummy_td;            // 0x420..0x43F
+    uint8_t   setup_buf[8];             // 0x440..0x447
+    uint8_t   pad2[56];                 // 0x448..0x47F
+    uint8_t   data_buf[512];            // 0x480..0x67F
+    uint8_t   intr_buf[64];             // 0x680..0x6BF
+    uint8_t   isoc_buf[512];            // 0x6C0..0x8BF
 };
 static_assert(sizeof(OhciDmaPage) <= 4096);
 
@@ -259,7 +273,7 @@ int32_t ohci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
     d->dma->intr_ed.flags   = abi::cpu_to_le32(ed_flags | (1u << 14));
     d->dma->intr_ed.tail_p  = abi::cpu_to_le32(dummy_pa);
     d->dma->intr_ed.head_p  = abi::cpu_to_le32(td_pa);
-    d->dma->intr_ed.next_ed = 0u;
+    d->dma->intr_ed.next_ed = abi::cpu_to_le32(dma_off(d, &d->dma->isoc_ed));
     usb_mb();
     d->dma->intr_ed.flags   = abi::cpu_to_le32(ed_flags);
     usb_mb();
@@ -295,6 +309,58 @@ int32_t ohci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
     auto* dst = static_cast<uint8_t*>(buf);
     for (uint16_t i = 0; i < got && i < len; ++i) dst[i] = d->dma->intr_buf[i];
     return static_cast<int32_t>(got);
+}
+
+int32_t ohci_isoc_out(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
+                      uint16_t max_pkt, const void* buf, uint16_t len) {
+    auto* d = reinterpret_cast<OhciDev*>(hcd);
+    if (!buf || len == 0u || len > sizeof(d->dma->isoc_buf) || speed == UsbSpeed::kLow) return -1;
+    if (len > max_pkt) len = max_pkt;
+
+    const auto* src = static_cast<const uint8_t*>(buf);
+    for (uint16_t i = 0; i < len; ++i) d->dma->isoc_buf[i] = src[i];
+
+    const uint32_t bp0      = dma_off(d, d->dma->isoc_buf);
+    const uint32_t dummy_pa = dma_off(d, &d->dma->isoc_dummy_td);
+    const uint32_t td_pa    = dma_off(d, &d->dma->isoc_td);
+    const uint16_t cur_fn   = abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(&d->dma->hcca.frame_num));
+    const uint16_t sf       = static_cast<uint16_t>(cur_fn + 2u);
+
+    d->dma->isoc_td.flags         = abi::cpu_to_le32((0xFu << 28) | (0u << 24) | (7u << 21) | sf); // FC=0 (1 pkt)
+    d->dma->isoc_td.bp0           = abi::cpu_to_le32(bp0 & ~0x0FFFu);
+    d->dma->isoc_td.next_td       = abi::cpu_to_le32(dummy_pa);
+    d->dma->isoc_td.be            = abi::cpu_to_le32(bp0 + len - 1u);
+    d->dma->isoc_td.offset_psw[0] = abi::cpu_to_le16(static_cast<uint16_t>((0xEu << 12) | (bp0 & 0x0FFFu)));
+
+    // Isochronous ED: F=1 (bit 15), D=1 (OUT, bits 12:11)
+    const uint32_t ed_flags = (static_cast<uint32_t>(addr) & 0x7Fu) |
+                              ((static_cast<uint32_t>(ep_num) & 0xFu) << 7) |
+                              (1u << 11) | (1u << 15) |
+                              ((static_cast<uint32_t>(max_pkt) & 0x7FFu) << 16);
+    d->dma->isoc_ed.flags   = abi::cpu_to_le32(ed_flags | (1u << 14));
+    d->dma->isoc_ed.tail_p  = abi::cpu_to_le32(dummy_pa);
+    d->dma->isoc_ed.head_p  = abi::cpu_to_le32(td_pa);
+    d->dma->isoc_ed.next_ed = 0u;
+    usb_mb();
+    d->dma->isoc_ed.flags   = abi::cpu_to_le32(ed_flags);
+    usb_mb();
+
+    // Wait up to 4 SOF frames (~4 ms) for the 1-frame Isochronous TD to retire
+    w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
+    uint32_t frames = 0;
+    for (uint32_t spin = 0; spin < 400000u; ++spin) {
+        const uint32_t hp = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->isoc_ed.head_p));
+        if ((hp & ~0xFu) == dummy_pa || (hp & 1u) != 0u) break;
+        if ((r32(d->mmio, kOhciIntrStatus) & kOhciIntrSf) != 0u) {
+            w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
+            if (++frames >= 4u) break;
+        }
+    }
+
+    d->dma->isoc_ed.flags  = abi::cpu_to_le32(ed_flags | (1u << 14));
+    d->dma->isoc_ed.head_p = abi::cpu_to_le32(dummy_pa);
+    usb_mb();
+    return static_cast<int32_t>(len);
 }
 
 } // namespace
@@ -337,8 +403,11 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if ((r32(d.mmio, kOhciCmdStatus) & kOhciCmdHcr) == 0u) break;
     }
 
-    // Link Periodic Interrupt Table (all 32 slots -> intr_ed with sKip=1)
-    d.dma->intr_ed.flags = abi::cpu_to_le32(1u << 14); // sKip=1
+    // Link Periodic Interrupt Table (all 32 slots -> intr_ed -> isoc_ed, both sKip=1)
+    d.dma->isoc_ed.flags   = abi::cpu_to_le32(1u << 14); // sKip=1
+    d.dma->isoc_ed.next_ed = 0u;
+    d.dma->intr_ed.flags   = abi::cpu_to_le32(1u << 14); // sKip=1
+    d.dma->intr_ed.next_ed = abi::cpu_to_le32(dma_off(&d, &d.dma->isoc_ed));
     const uint32_t intr_ed_pa = dma_off(&d, &d.dma->intr_ed);
     for (size_t i = 0; i < 32u; ++i) d.dma->hcca.int_table[i] = abi::cpu_to_le32(intr_ed_pa);
     usb_mb();
@@ -348,7 +417,7 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(d.mmio, kOhciBulkHeadEd, 0u);
     w32(d.mmio, kOhciFmInterval, (0x2778u << 16) | 0x2EDFu);
     w32(d.mmio, kOhciPeriodicSt, 0x2A2Fu);
-    w32(d.mmio, kOhciControl,    kOhciCtrlOper | kOhciCtrlCle | kOhciCtrlPle);
+    w32(d.mmio, kOhciControl,    kOhciCtrlOper | kOhciCtrlCle | kOhciCtrlPle | kOhciCtrlIe);
 
     // Global power on root hub ports
     const uint8_t ndp = static_cast<uint8_t>(r32(d.mmio, kOhciRhDescA) & 0xFFu);
@@ -360,6 +429,7 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.port_reset   = ohci_port_reset;
     d.base.control_xfer = ohci_control_xfer;
     d.base.intr_in      = ohci_intr_in;
+    d.base.isoc_out     = ohci_isoc_out;
     return &d.base;
 }
 

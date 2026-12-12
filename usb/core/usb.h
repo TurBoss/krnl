@@ -36,6 +36,7 @@ static_assert(sizeof(SetupPacket) == 8);
 constexpr uint8_t kReqGetDescriptor   = 0x06u;
 constexpr uint8_t kReqSetAddress      = 0x05u;
 constexpr uint8_t kReqSetConfig       = 0x09u;
+constexpr uint8_t kReqSetInterface    = 0x0Bu;
 constexpr uint8_t kReqHidSetIdle      = 0x0Au;
 constexpr uint8_t kReqHidSetProtocol  = 0x0Bu;
 
@@ -43,11 +44,27 @@ constexpr uint8_t kDescDevice         = 0x01u;
 constexpr uint8_t kDescConfig         = 0x02u;
 constexpr uint8_t kDescInterface      = 0x04u;
 constexpr uint8_t kDescEndpoint       = 0x05u;
+constexpr uint8_t kDescCsInterface    = 0x24u;
 
+constexpr uint8_t kClassAudio         = 0x01u;
+constexpr uint8_t kSubClassAudioStream = 0x02u;
 constexpr uint8_t kClassHid           = 0x03u;
 constexpr uint8_t kSubClassBoot       = 0x01u;
 constexpr uint8_t kProtoKeyboard      = 0x01u;
 constexpr uint8_t kProtoMouse         = 0x02u;
+
+struct UsbAudioEndpoint {
+    bool     present = false;
+    uint8_t  dev_addr = 0;
+    UsbSpeed speed = UsbSpeed::kFull;
+    uint8_t  iface_num = 0;
+    uint8_t  alt_setting = 0;
+    uint8_t  ep_num = 0;
+    uint16_t max_pkt = 192;
+    uint32_t sample_rate = 48000u;
+    uint8_t  channels = 2u;
+    uint8_t  bits = 16u;
+};
 
 struct UsbHidEndpoint {
     bool     present = false;
@@ -85,14 +102,18 @@ struct UsbHcd {
     // returns >0 bytes received, 0 if NAK/no data yet, <0 on error.
     int32_t (*intr_in)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
                        uint16_t max_pkt, uint8_t* toggle, void* buf, uint16_t len) = nullptr;
+    // Synchronous 1-frame Isochronous-OUT transfer (for USB Audio PCM streaming).
+    int32_t (*isoc_out)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
+                        uint16_t max_pkt, const void* buf, uint16_t len) = nullptr;
 };
 
 struct UsbBus {
-    UsbHcd*        hcd = nullptr;
-    UsbDevice      devs[kMaxUsbDevices]{};
-    uint8_t        dev_count = 0;
-    UsbHidEndpoint kbd{};
-    UsbHidEndpoint mouse{};
+    UsbHcd*          hcd = nullptr;
+    UsbDevice        devs[kMaxUsbDevices]{};
+    uint8_t          dev_count = 0;
+    UsbHidEndpoint   kbd{};
+    UsbHidEndpoint   mouse{};
+    UsbAudioEndpoint audio{};
 };
 
 inline void usb_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }

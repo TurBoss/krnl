@@ -198,5 +198,21 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Shared Boot Keyboard (8-byte report) + Boot Mouse (3/4-byte report) driver plugged into `hid-srv` via `hid/drivers/probe.cc`.
   - Verified on `x86_64` QEMU with real monitor `sendkey` + `mouse_move`/`mouse_button` events: **3/3 PASS** (`ohci-usb`, `uhci-usb` with USB Hub Port 2.1, `ehci-usb` — all reporting `kbd_q=2 mouse_q=4`).
 
+---
+
+## 6. Audio Subsystem (`snd/`: Intel HDA + USB Audio Class 1.0)
+
+- **Audio ABI & Server (`include/abi/audio.h`, `snd/drivers/snd_drv.h`, `snd/snd-srv/main.cc`)**:
+  - Isolated user-space `snd-srv` (spawnable via `echo start snd-srv > /proc/svc`) serving `/dev/dsp` (raw interleaved `S16_LE` PCM playback) and `/dev/sndctl` (`drv=`, `rate=`, `ch=`, `bits=`, `vol=`, `frames=`, plus `vol <0..100>` and `beep` 440 Hz test tone commands).
+- **Intel HDA Driver (`snd/drivers/hda/driver.cc`, PCI `cls=04:03`, BAR0 16 KiB MMIO)**:
+  - Full CORB/RIRB 256-entry codec command ring (with `RIRBSTS` ack), AFG/DAC/Pin Complex widget graph discovery, EAPD + amp unmute, hardware volume control, and Output Stream 0 (`OSD0`) 2 × 4 KiB BDL circular DMA ring (`48 kHz` `16-bit` stereo).
+- **USB Audio Class 1.0 Driver (`snd/drivers/usb-audio/driver.cc` + OHCI/UHCI `isoc_out`)**:
+  - Targets both **C-Media CM6501** (on bare-metal nForce3 OHCI) and QEMU `usb-audio`.
+  - Parses UAC1 Format Type I + AudioStreaming descriptors, selects alternate setting (`SET_INTERFACE`), programs sample rate (`SET_CUR`), and streams 1 ms PCM packets over **OHCI IsoTD** (`usb/hcd/ohci.cc`) or **UHCI IsoTD** (`usb/hcd/uhci.cc`).
+- **Verification (`x86_64` QEMU with `-audiodev wav`)**:
+  - **Intel HDA**: `drv=intel-hda hw=1 rate=48000 ch=2 bits=16 vol=80 frames=2048`, WAV capture verified real non-zero PCM waveform (`peak=3464`) — **PASS**.
+  - **USB Audio (OHCI + `usb-audio`)**: `drv=usb-audio hw=1 rate=48000 ch=2 bits=16 vol=80 frames=2048`, WAV capture verified real non-zero PCM waveform (`nonzero_samples=3840`, `peak=9036`) — **PASS**.
+
+
 
 

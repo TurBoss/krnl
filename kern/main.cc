@@ -1672,6 +1672,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
+                    (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
                      (t->caps & kCapConsole) != 0);
@@ -2915,6 +2916,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
+                    (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
                      (t->caps & kCapConsole) != 0);
@@ -3024,8 +3026,9 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x10C000u + static_cast<hal::VirtAddr>(i) * 32768u;
                     const bool is_nvme = (d.cls == abi::kPciClassStorage && d.sub == 0x08u);
                     const bool is_xhci = (d.cls == 0x0Cu && d.sub == 0x03u);
+                    const bool is_hda  = (d.cls == abi::kPciClassMultimedia && d.sub == 0x03u);
                     size_t np = (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000)
-                        ? 8u : ((is_nvme || is_xhci) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u)));
+                        ? 8u : ((is_nvme || is_xhci || is_hda) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u)));
                     if (map_bar == d.bar0_addr && d.bar0_size != 0) {
                         const size_t bar_pages = (static_cast<size_t>(d.bar0_size) + 4095u) / 4096u;
                         if (bar_pages < np) np = bar_pages;

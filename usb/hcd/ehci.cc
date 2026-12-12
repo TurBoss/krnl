@@ -53,8 +53,8 @@ struct EhciDmaPage {
     EhciQtd qtds[kEhciMaxQtds];   // 0x080..0x27F (16 * 32 = 512 B)
     uint8_t setup_buf[8];         // 0x280..0x287
     uint8_t pad[56];              // 0x288..0x2BF
-    uint8_t data_buf[320];        // 0x2C0..0x3FF
-    uint8_t intr_buf[64];         // 0x400..0x43F
+    uint8_t data_buf[512];        // 0x2C0..0x4BF
+    uint8_t intr_buf[64];         // 0x4C0..0x4FF
 };
 static_assert(sizeof(EhciDmaPage) <= 4096);
 
