@@ -58,12 +58,36 @@ BlkDev* probe_blk(abi::IoRing& ring) {
     // 2. Zero-BootInfo PCI discovery via /dev/pci against the registered block driver table.
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (pfd < 0) return nullptr;
-    char pbuf[1024]{};
+    char pbuf[2048]{};
     const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
     if (pn <= 0) return nullptr;
     pbuf[pn] = '\0';
 
+    auto match_cls = [](const char* ln, size_t ll, const char* tag) -> bool {
+        for (size_t k = 17; k + 9 <= ll; ++k) {
+            bool ok = true;
+            for (size_t j = 0; j < 9; ++j) {
+                if (ln[k + j] != tag[j]) { ok = false; break; }
+            }
+            if (ok) return true;
+        }
+        return false;
+    };
+
+    auto map_bdf = [&](const char* ln, abi::PciDevInfo* out) -> bool {
+        const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
+        const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
+        const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
+        *out = abi::PciDevInfo{};
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                   reinterpret_cast<uintptr_t>(out),
+                                   sizeof(*out), 3, 109);
+        q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
+        return usr::ring_call(ring, q) == 0 && out->present != 0;
+    };
+
+    // Pass 1: VirtIO-blk, NVMe (cls=01:08), and any vendor's AHCI SATA (cls=01:06, e.g. Intel ICH9, JMicron JMB363).
     const char* p = pbuf;
     while (*p != '\0') {
         const char* ln = p;
@@ -75,36 +99,38 @@ BlkDev* probe_blk(abi::IoRing& ring) {
         const uint16_t did  = parse_hex_n(ln + 13, 4);
         for (const auto& drv : kPciBlkDrivers) {
             if (drv.vendor == vend && drv.device == did) {
-                const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
-                const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
-                const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
                 abi::PciDevInfo pinfo{};
-                abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                           reinterpret_cast<uintptr_t>(&pinfo),
-                                           sizeof(pinfo), 3, 109);
-                q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
-                if (usr::ring_call(ring, q) == 0 && pinfo.present) {
+                if (map_bdf(ln, &pinfo)) {
                     if (BlkDev* d = drv.probe(ring, pinfo)) return d;
                 }
             }
         }
-        // Class-based NVMe discovery (class=01:08) for any vendor's real PCIe NVMe SSD.
-        for (size_t k = 17; k + 11 <= ll; ++k) {
-            if (ln[k] == 'c' && ln[k + 1] == 'l' && ln[k + 2] == 's' && ln[k + 3] == '=' &&
-                ln[k + 4] == '0' && ln[k + 5] == '1' && ln[k + 6] == ':' &&
-                ln[k + 7] == '0' && ln[k + 8] == '8') {
-                const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
-                const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
-                const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
-                abi::PciDevInfo pinfo{};
-                abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                           reinterpret_cast<uintptr_t>(&pinfo),
-                                           sizeof(pinfo), 3, 109);
-                q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
-                if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                    if (BlkDev* d = probe_nvme_pci(ring, pinfo)) return d;
-                }
-                break;
+        if (match_cls(ln, ll, "cls=01:08")) {
+            abi::PciDevInfo pinfo{};
+            if (map_bdf(ln, &pinfo)) {
+                if (BlkDev* d = probe_nvme_pci(ring, pinfo)) return d;
+            }
+        }
+        if (match_cls(ln, ll, "cls=01:06")) {
+            abi::PciDevInfo pinfo{};
+            if (map_bdf(ln, &pinfo)) {
+                if (BlkDev* d = probe_ahci_pci(ring, pinfo)) return d;
+            }
+        }
+    }
+
+    // Pass 2: PATA / IDE controllers (cls=01:01, e.g. PIIX3/PIIX4, NVIDIA nForce3 PATA/SATA-IDE).
+    p = pbuf;
+    while (*p != '\0') {
+        const char* ln = p;
+        while (*p != '\0' && *p != '\n') ++p;
+        const size_t ll = static_cast<size_t>(p - ln);
+        if (*p == '\n') ++p;
+        if (ll < 26 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
+        if (match_cls(ln, ll, "cls=01:01")) {
+            abi::PciDevInfo pinfo{};
+            if (map_bdf(ln, &pinfo)) {
+                if (BlkDev* d = probe_pata_pci(ring, pinfo)) return d;
             }
         }
     }

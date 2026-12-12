@@ -213,6 +213,17 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - **Intel HDA**: `drv=intel-hda hw=1 rate=48000 ch=2 bits=16 vol=80 frames=2048`, WAV capture verified real non-zero PCM waveform (`peak=3464`) — **PASS**.
   - **USB Audio (OHCI + `usb-audio`)**: `drv=usb-audio hw=1 rate=48000 ch=2 bits=16 vol=80 frames=2048`, WAV capture verified real non-zero PCM waveform (`nonzero_samples=3840`, `peak=9036`) — **PASS**.
 
+---
+
+## 7. Storage Updates: Class-Based AHCI & Native PATA/IDE (`blk/drivers/pata/`)
+
+- **Class-Based AHCI Discovery (`blk/drivers/probe.cc`)**:
+  - Extended PCI storage probing to match any vendor's AHCI controller by PCI class (`cls=01:06`, e.g. Intel ICH9, JMicron JMB363 `197b:2363`) in Pass 1 alongside VirtIO-blk and NVMe (`cls=01:08`), with `/dev/pci` buffer enlarged to 2 KiB for multi-bridge boards.
+- **Native PATA / IDE Driver (`blk/drivers/pata/driver.cc`, PCI `cls=01:01`)**:
+  - Supports compatibility (`0x1F0`/`0x170`) and PCI native-mode channels, `IDENTIFY DEVICE` across Primary/Secondary Master/Slave (skipping ATAPI optical drives and preferring non-FAT data disks over a read-only UEFI FAT ESP), LBA28 + LBA48 addressing, **zero-copy Bus Master IDE (BMIDE BAR4) DMA** (`io_direct_batch` + single-sector DMA), and automatic PIO fallback.
+  - Verified on `x86_64` QEMU: both **PATA BMIDE DMA** (`if=ide,index=1`) and **AHCI** (`ich9-ahci`) mounted `/fs`, persisted file writes to raw disk images, and read them back cleanly (**PASS**).
+
+
 
 
 
