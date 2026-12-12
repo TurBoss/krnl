@@ -121,9 +121,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
 
     snd::SndDev* probed[snd::kMaxSndCards]{};
-    size_t card_count = snd::probe_all_snd(ring, probed, snd::kMaxSndCards);
+    const size_t card_count = snd::probe_all_snd(ring, probed, snd::kMaxSndCards);
     if (card_count == 0) {
-        card_count = 1; // Virtual PCM fallback card 0
+        usr::queue_exit(ring, 0);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
     }
 
     CardState cards[snd::kMaxSndCards]{};
@@ -183,7 +185,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 p = usr::append_str(out, p, "card=");
                 p = usr::append_uint(out, p, static_cast<uint32_t>(ctl_idx));
                 p = usr::append_str(out, p, " drv=");
-                p = usr::append_str(out, p, (c.drv && c.drv->name) ? c.drv->name : "virtual-pcm");
+                p = usr::append_str(out, p, (c.drv && c.drv->name) ? c.drv->name : "unknown");
                 p = usr::append_str(out, p, " hw=");
                 p = usr::append_uint(out, p, (c.drv && c.drv->hw_present) ? 1u : 0u);
                 p = usr::append_str(out, p, " rate=");

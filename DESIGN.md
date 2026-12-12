@@ -410,7 +410,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Verified existing writable FAT32 (`fs/fat-srv/main.cc`: `kWrite`, `kMkdir`, `kUnlink`, `kRename`, SFN/LFN) and ext4 extent write support (`fs/ext2-srv/main.cc`: `EXT4_FEATURE_INCOMPAT_EXTENTS` leaf extent creation/merging).
   - **Live `x86_64` QEMU Verification**: `/ext2/bin/vmmtest` → `vmmtest OK (16MiB_sparse=PASS madvise=PASS mremap=PASS file_demand=PASS vfs_msync=PASS va=0x1000400000)` (`exit=0`) — **PASS**.
 - **Multi-Card ALSA-Style Audio Server (`snd/snd-srv/main.cc`, `snd/drivers/probe.cc`) & Native `rivr` Player (`user/rivr/aplay.rv` -> `/ext2/bin/aplay`)**:
-  - Upgraded `snd::probe_all_snd()` to enumerate up to `kMaxSndCards = 4` audio controllers (Intel HDA + USB Audio, with `virtual-pcm` fallback card 0) and expose a clean ALSA-style `/dev/snd/` hierarchy without legacy OSS aliases:
+  - Upgraded `snd::probe_all_snd()` to enumerate up to `kMaxSndCards = 4` hardware audio controllers (Intel HDA + USB Audio; exits cleanly if no audio hardware is present) and expose a clean ALSA-style `/dev/snd/` hierarchy without legacy OSS aliases:
     - `/dev/snd/pcmC<N>D0p` — per-card PCM playback stream with software S16_LE volume/mute scaling (`write_pcm_scaled`).
     - `/dev/snd/controlC<N>` — per-card mixer & telemetry (`card=`, `drv=`, `hw=`, `rate=`, `ch=`, `bits=`, `vol=`, `mute=`, `frames=`, plus `vol`, `mute`, `rate`, `beep`).
     - `/dev/snd/seq` — sequencer / note synthesizer (`card <N>`, `note <freq_hz> <dur_ms>`, reporting `cards=`, `active_card=`, `events=`).
