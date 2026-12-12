@@ -79,6 +79,7 @@ constexpr uint16_t kPciVendBochs    = 0x1234u;
 constexpr uint16_t kPciVendRealtek  = 0x10ECu;
 constexpr uint16_t kPciVendMatrox   = 0x102Bu;
 constexpr uint16_t kPciVendApple    = 0x106Bu;
+constexpr uint16_t kPciVend3Com     = 0x10B7u;
 
 // Common VirtIO PCI Device IDs (Transitional 0x1000..0x103F, Modern 0x1040+)
 constexpr uint16_t kPciDevVirtioNetLegacy  = 0x1000u;
@@ -116,6 +117,12 @@ constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
 constexpr uint16_t kPciDevRtl8136          = 0x8136u; // RTL8101E/8102E/8106E PCIe FE
 constexpr uint16_t kPciDevRtl8169          = 0x8169u; // RTL8169 PCI GbE
 constexpr uint16_t kPciDevRtl8167          = 0x8167u; // RTL8169SC/8110SC GbE
+constexpr uint16_t kPciDev3Com3c905B       = 0x9055u; // 3Com 3c905B-TX Cyclone
+constexpr uint16_t kPciDev3Com3c905BCombo  = 0x9058u; // 3Com 3c905B-Combo
+constexpr uint16_t kPciDev3Com3c905BFx     = 0x905Au; // 3Com 3c905B-FX
+constexpr uint16_t kPciDev3Com3c905C       = 0x9200u; // 3Com 3c905C-TX/TX-M Tornado
+constexpr uint16_t kPciDev3Com3c920B       = 0x9201u; // 3Com 3c920B-EMB Tornado
+constexpr uint16_t kPciDev3Com3c980        = 0x9805u; // 3Com 3c980-TX Server
 constexpr uint16_t kPciDevAppleUniNorth    = 0x001Fu;
 constexpr uint16_t kPciDevAppleUniNorth2   = 0x0020u;
 constexpr uint16_t kPciDevAppleSungem      = 0x0021u;
@@ -187,6 +194,17 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevRtl8169:
             case kPciDevRtl8167:     return "rtl8111";
             default: break;
+        }
+    }
+    if (vendor == kPciVend3Com) {
+        switch (device) {
+            case kPciDev3Com3c905C:      return "3com-3c905c";
+            case kPciDev3Com3c905B:
+            case kPciDev3Com3c905BCombo:
+            case kPciDev3Com3c905BFx:    return "3com-3c905b";
+            case kPciDev3Com3c920B:      return "3com-3c920b";
+            case kPciDev3Com3c980:       return "3com-3c980";
+            default:                     return "3com-nic";
         }
     }
     if (vendor == kPciVendApple) {

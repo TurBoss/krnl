@@ -527,7 +527,8 @@ NET_DRV_OBJS := \
 	$(USER_DIR)/net_virtio.o \
 	$(USER_DIR)/net_e1000.o \
 	$(USER_DIR)/net_rtl8111.o \
-	$(USER_DIR)/net_rtl8139.o
+	$(USER_DIR)/net_rtl8139.o \
+	$(USER_DIR)/net_3c90x.o
 
 $(USER_DIR)/net_probe.o: net/drivers/probe.cc net/drivers/nic.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
@@ -550,6 +551,10 @@ $(USER_DIR)/net_rtl8111.o: net/drivers/rtl8111/driver.cc net/drivers/nic.h user/
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
 $(USER_DIR)/net_rtl8139.o: net/drivers/rtl8139/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net_3c90x.o: net/drivers/3c90x/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 

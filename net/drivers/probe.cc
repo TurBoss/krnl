@@ -20,6 +20,12 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendRealtek, abi::kPciDevRtl8136,         probe_rtl8111_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8169,         probe_rtl8111_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8167,         probe_rtl8111_pci},
+    {abi::kPciVend3Com,    abi::kPciDev3Com3c905C,      probe_3c90x_pci},
+    {abi::kPciVend3Com,    abi::kPciDev3Com3c905B,      probe_3c90x_pci},
+    {abi::kPciVend3Com,    abi::kPciDev3Com3c905BCombo, probe_3c90x_pci},
+    {abi::kPciVend3Com,    abi::kPciDev3Com3c905BFx,    probe_3c90x_pci},
+    {abi::kPciVend3Com,    abi::kPciDev3Com3c920B,      probe_3c90x_pci},
+    {abi::kPciVend3Com,    abi::kPciDev3Com3c980,       probe_3c90x_pci},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {
