@@ -1,8 +1,8 @@
-// aplay: native rivr RIFF/WAVE audio player, tone generator & mixer control
+// aplay: native rivr RIFF/WAVE audio player, tone generator & /dev/audioctl control
 // Usage:
-//   aplay --selftest            (generate WAV, play to /dev/audio, test /dev/mixer & /dev/sndctl)
+//   aplay --selftest            (generate WAV, play to /dev/audio, test /dev/audioctl)
 //   aplay --tone [freq] [ms]    (stream S16_LE stereo tone to /dev/audio)
-//   aplay --mixer [vol]         (set/query /dev/mixer and /dev/sndctl)
+//   aplay --ctl [vol]           (set/query /dev/audioctl)
 //   aplay <file.wav>            (parse RIFF/WAVE and play PCM to /dev/audio)
 import std;
 import sys;
@@ -69,9 +69,8 @@ fn isize play_tone(u32 freq, u32 ms) {
     if (freq < 20) freq = 440;
     if (ms == 0) ms = 100;
     i64 afd = krnl_open("/dev/audio", O_WRONLY);
-    if (afd < 0) afd = krnl_open("/dev/dsp", O_WRONLY);
     if afd < 0 {
-        print("aplay: cannot open /dev/audio or /dev/dsp");
+        print("aplay: cannot open /dev/audio");
         return 1;
     }
     u32 rate = 48000;
@@ -125,8 +124,8 @@ fn isize play_wav(*u8 path, *u32 out_frames) {
         return 1;
     }
 
-    // Configure sample rate via /dev/mixer if available
-    i64 mfd = krnl_open("/dev/mixer", O_WRONLY);
+    // Configure sample rate via /dev/audioctl if available
+    i64 mfd = krnl_open("/dev/audioctl", O_WRONLY);
     if mfd >= 0 {
         if sr == 44100 {
             krnl_write(mfd, "rate 44100\n", 11);
@@ -139,7 +138,6 @@ fn isize play_wav(*u8 path, *u32 out_frames) {
     }
 
     i64 afd = krnl_open("/dev/audio", O_WRONLY);
-    if (afd < 0) afd = krnl_open("/dev/dsp", O_WRONLY);
     if afd < 0 {
         krnl_close(fd);
         print("aplay: cannot open /dev/audio");
@@ -167,11 +165,11 @@ fn isize play_wav(*u8 path, *u32 out_frames) {
     0
 }
 
-fn isize cmd_mixer(*u8 vol_arg) {
+fn isize cmd_ctl(*u8 vol_arg) {
     if vol_arg != 0 as usize as *u8 {
-        i64 mfd = krnl_open("/dev/mixer", O_WRONLY);
-        if mfd < 0 {
-            print("aplay: cannot open /dev/mixer");
+        i64 cfd = krnl_open("/dev/audioctl", O_WRONLY);
+        if cfd < 0 {
+            print("aplay: cannot open /dev/audioctl");
             return 1;
         }
         [32]u8 cmd;
@@ -183,45 +181,36 @@ fn isize cmd_mixer(*u8 vol_arg) {
             p += 1; i += 1;
         }
         cmd[p] = '\n'; p += 1;
-        krnl_write(mfd, &cmd[0], p as i64);
-        krnl_close(mfd);
+        krnl_write(cfd, &cmd[0], p as i64);
+        krnl_close(cfd);
     }
-    [256]u8 mbuf;
-    i64 rfd = krnl_open("/dev/mixer", O_RDONLY);
+    [256]u8 cbuf;
+    i64 rfd = krnl_open("/dev/audioctl", O_RDONLY);
     if rfd >= 0 {
-        i64 n = krnl_read(rfd, &mbuf[0], 255);
+        i64 n = krnl_read(rfd, &cbuf[0], 255);
         krnl_close(rfd);
         if n > 0 {
-            mbuf[n as isize] = 0;
-            printf("mixer: %s", &mbuf[0]);
-        }
-    }
-    i64 cfd = krnl_open("/dev/sndctl", O_RDONLY);
-    if cfd >= 0 {
-        i64 n = krnl_read(cfd, &mbuf[0], 255);
-        krnl_close(cfd);
-        if n > 0 {
-            mbuf[n as isize] = 0;
-            printf("sndctl: %s", &mbuf[0]);
+            cbuf[n as isize] = 0;
+            printf("audioctl: %s", &cbuf[0]);
         }
     }
     0
 }
 
 fn isize run_selftest() {
-    // 1. Test /dev/mixer set & query
-    bool mixer_ok = false;
-    i64 mfd = krnl_open("/dev/mixer", O_WRONLY);
+    // 1. Test /dev/audioctl set & query
+    bool vol_ok = false;
+    i64 mfd = krnl_open("/dev/audioctl", O_WRONLY);
     if mfd >= 0 {
         krnl_write(mfd, "vol 75\n", 7);
         krnl_close(mfd);
-        i64 mr = krnl_open("/dev/mixer", O_RDONLY);
+        i64 mr = krnl_open("/dev/audioctl", O_RDONLY);
         if mr >= 0 {
-            [128]u8 mb;
-            i64 mn = krnl_read(mr, &mb[0], 127);
+            [160]u8 mb;
+            i64 mn = krnl_read(mr, &mb[0], 159);
             krnl_close(mr);
             if (mn > 0 && has_substr(&mb[0], mn as isize, "vol=75")) {
-                mixer_ok = true;
+                vol_ok = true;
             }
         }
     }
@@ -267,11 +256,11 @@ fn isize run_selftest() {
         }
     }
 
-    // 4. Verify /dev/sndctl reports frames > 0
+    // 4. Verify /dev/audioctl reports frames > 0
     bool ctl_ok = false;
     [160]u8 cbuf;
     cbuf[0] = 0;
-    i64 cfd = krnl_open("/dev/sndctl", O_RDONLY);
+    i64 cfd = krnl_open("/dev/audioctl", O_RDONLY);
     if cfd >= 0 {
         i64 cn = krnl_read(cfd, &cbuf[0], 159);
         krnl_close(cfd);
@@ -284,12 +273,12 @@ fn isize run_selftest() {
         }
     }
 
-    if mixer_ok && wav_ok && ctl_ok {
-        printf("aplay OK (mixer_vol75=PASS wav_frames=%d sndctl=PASS)\n", played_frames as i64);
+    if vol_ok && wav_ok && ctl_ok {
+        printf("aplay OK (ctl_vol75=PASS wav_frames=%d audioctl=PASS)\n", played_frames as i64);
         return 0;
     }
-    printf("aplay FAIL (mixer=%d wav_wr=%d wav_play=%d frames=%d ctl=%d cbuf='%s')\n",
-           mixer_ok as i64, wav_written as i64, wav_ok as i64, played_frames as i64, ctl_ok as i64, &cbuf[0]);
+    printf("aplay FAIL (vol=%d wav_wr=%d wav_play=%d frames=%d ctl=%d cbuf='%s')\n",
+           vol_ok as i64, wav_written as i64, wav_ok as i64, played_frames as i64, ctl_ok as i64, &cbuf[0]);
     1
 }
 
@@ -302,9 +291,9 @@ fn isize main(isize argc, **u8 argv) {
         u32 ms   = if (argc >= 4) parse_u32(argv[3]) else 100;
         return play_tone(freq, ms);
     }
-    if str_eq(argv[1], "--mixer") {
+    if str_eq(argv[1], "--ctl") {
         *u8 v = if (argc >= 3) argv[2] else 0 as usize as *u8;
-        return cmd_mixer(v);
+        return cmd_ctl(v);
     }
     u32 frames = 0;
     isize rc = play_wav(argv[1], &frames);

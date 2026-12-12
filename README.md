@@ -5,6 +5,7 @@ A high-performance, **multi-server, multi-kernel** operating system focused on *
 ## Goals
 
 - **Minimalism:** Keep the trusted computing base (TCB) as small and auditable as possible.
+- **No Legacy Bloat:** Do not add redundant backward-compatibility aliases or old-fashioned compatibility shims; expose one clean, canonical interface per subsystem (e.g., `/dev/audio` + `/dev/audioctl` rather than duplicating OSS `/dev/dsp` + `/dev/mixer`).
 - **Portability:** Run a single microkernel per ISA across widely varying hardware platforms—from modern RISC-V, ARM64, and x86_64 machines to classic workstation architectures such as SGI MIPS.
 - **Security:** Enforce strong isolation via capability-based IPC and isolated user-space servers.
 - **Performance:** Zero-overhead HAL invocation, fast register-passing IPC, and lock-free/shared-nothing multi-kernel scaling across cores.

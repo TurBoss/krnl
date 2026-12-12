@@ -4,6 +4,12 @@ Persistent record of architectural decisions, hardware research findings, benchm
 
 ---
 
+## 0. Core Design Principles
+
+- **No Redundant Backward-Compatibility Aliases / Legacy Shims**: `krnl` does not carry old-fashioned compatibility duplicates (such as OSS `/dev/dsp` + `/dev/mixer` alongside `/dev/audio` + `/dev/audioctl`). Every subsystem exposes a single clean, canonical Plan 9-style file/control interface.
+
+---
+
 ## 1. GPU / DRM / KMS Subsystem (`gpu/`)
 
 ### 1.1 Current Architecture
@@ -203,7 +209,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 ## 6. Audio Subsystem (`snd/`: Intel HDA + USB Audio Class 1.0)
 
 - **Audio ABI & Server (`include/abi/audio.h`, `snd/drivers/snd_drv.h`, `snd/snd-srv/main.cc`)**:
-  - Isolated user-space `snd-srv` (spawnable via `echo start snd-srv > /proc/svc`) serving `/dev/dsp` (raw interleaved `S16_LE` PCM playback) and `/dev/sndctl` (`drv=`, `rate=`, `ch=`, `bits=`, `vol=`, `frames=`, plus `vol <0..100>` and `beep` 440 Hz test tone commands).
+  - Isolated user-space `snd-srv` (spawnable via `echo start snd-srv > /proc/svc`) serving `/dev/audio` (raw interleaved `S16_LE` PCM playback) and `/dev/audioctl` (`drv=`, `hw=`, `rate=`, `ch=`, `bits=`, `vol=`, `mute=`, `frames=`, plus `vol <0..100>`, `mute <0|1>`, `rate <8000..96000>`, and `beep` test tone commands).
 - **Intel HDA Driver (`snd/drivers/hda/driver.cc`, PCI `cls=04:03`, BAR0 16 KiB MMIO)**:
   - Full CORB/RIRB 256-entry codec command ring (with `RIRBSTS` ack), AFG/DAC/Pin Complex widget graph discovery, EAPD + amp unmute, hardware volume control, and Output Stream 0 (`OSD0`) 2 × 4 KiB BDL circular DMA ring (`48 kHz` `16-bit` stereo).
 - **USB Audio Class 1.0 Driver (`snd/drivers/usb-audio/driver.cc` + OHCI/UHCI `isoc_out`)**:
@@ -404,12 +410,11 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Verified existing writable FAT32 (`fs/fat-srv/main.cc`: `kWrite`, `kMkdir`, `kUnlink`, `kRename`, SFN/LFN) and ext4 extent write support (`fs/ext2-srv/main.cc`: `EXT4_FEATURE_INCOMPAT_EXTENTS` leaf extent creation/merging).
   - **Live `x86_64` QEMU Verification**: `/ext2/bin/vmmtest` → `vmmtest OK (16MiB_sparse=PASS madvise=PASS mremap=PASS file_demand=PASS vfs_msync=PASS va=0x1000400000)` (`exit=0`) — **PASS**.
 - **Audio Server Polish (`snd/snd-srv/main.cc`) & Native `rivr` WAV/Tone Player (`user/rivr/aplay.rv` -> `/ext2/bin/aplay`)**:
-  - Upgraded `snd-srv` to expose `/dev/dsp`, `/dev/audio`, `/dev/sndctl`, and `/dev/mixer` (`vol <0..100>`, `mute <0|1>`, `rate <8000..96000>`), software S16_LE PCM volume/mute scaling (`write_pcm_scaled`), `frames_played` accounting, virtual PCM sink fallback when no HDA/USB audio hardware is present, and proper `kStat -> kErrInval` handling for unsized device nodes.
-  - Added native `rivr` audio player `user/rivr/aplay.rv` (`/ext2/bin/aplay`) supporting real RIFF/WAVE `.wav` parsing & streaming, `--tone [freq] [ms]` S16_LE stereo synthesis, `--mixer [vol]` control/status, and `--selftest`.
+  - Consolidated `snd-srv` to a single clean Plan 9-style pair — `/dev/audio` (PCM stream) and `/dev/audioctl` (status + `vol <0..100>`, `mute <0|1>`, `rate <8000..96000>`, `beep` control) — removing redundant legacy OSS aliases (`/dev/dsp`, `/dev/mixer`, `/dev/sndctl`), with S16_LE software volume/mute scaling (`write_pcm_scaled`), `frames_played` accounting, virtual PCM sink fallback when no HDA/USB audio hardware is present, and proper `kStat -> kErrInval` handling for unsized device nodes.
+  - Added native `rivr` audio player `user/rivr/aplay.rv` (`/ext2/bin/aplay`) supporting real RIFF/WAVE `.wav` parsing & streaming, `--tone [freq] [ms]` S16_LE stereo synthesis, `--ctl [vol]` control/status, and `--selftest`.
   - **Live `x86_64` QEMU Verification (Intel HDA `-device intel-hda -device hda-duplex`)**:
-    - `/ext2/bin/aplay aplay --selftest` → `aplay OK (mixer_vol75=PASS wav_frames=480 sndctl=PASS)` (`exit=0`) — **PASS**.
-    - `/ext2/bin/aplay aplay --mixer` → `mixer: vol=75 mute=0 rate=48000 ch=2 bits=16` / `sndctl: drv=intel-hda hw=1 rate=48000 ch=2 bits=16 vol=75 mute=0 frames=480` (`exit=0`) — **PASS**.
-    - `/ext2/bin/aplay aplay --tone 880 20` → `aplay: tone 880Hz 20ms (960 frames)` (`exit=0`), followed by `--mixer 50` → `vol=50 ... frames=1440` — **PASS**.
+    - `/ext2/bin/aplay aplay --selftest` → `aplay OK (ctl_vol75=PASS wav_frames=480 audioctl=PASS)` (`exit=0`) — **PASS**.
+    - `/ext2/bin/aplay aplay --ctl` / `--tone 880 20` / `--ctl 50` → `drv=intel-hda hw=1 rate=48000 ch=2 bits=16 vol=75 -> 50`, `frames=480 -> 1440` (`exit=0`) — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
 

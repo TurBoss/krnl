@@ -119,19 +119,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (drv->volume)      mx.volume = drv->volume;
     }
 
-    static constexpr char kDspPath[]   = "/dev/dsp";
     static constexpr char kAudioPath[] = "/dev/audio";
-    static constexpr char kCtlPath[]   = "/dev/sndctl";
-    static constexpr char kMixerPath[] = "/dev/mixer";
+    static constexpr char kCtlPath[]   = "/dev/audioctl";
 
-    const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 241));
-    const int32_t ep_dsp = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDspPath), sizeof(kDspPath) - 1, 0, 242));
     const int32_t ep_audio = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kAudioPath), sizeof(kAudioPath) - 1, 0, 243));
-    const int32_t ep_mixer = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMixerPath), sizeof(kMixerPath) - 1, 0, 244));
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kAudioPath), sizeof(kAudioPath) - 1, 0, 241));
+    const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 242));
 
     abi::IpcMsg msg{};
     for (;;) {
@@ -146,50 +140,37 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         char* buf = shm ? (shm + msg.shm_offset) : nullptr;
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if ((ep == ep_ctl || ep == ep_mixer) && buf) {
+            if (ep == ep_ctl && buf) {
                 char out[192]{};
                 size_t p = 0;
-                if (ep == ep_mixer) {
-                    p = usr::append_str(out, p, "vol=");
-                    p = usr::append_uint(out, p, mx.volume);
-                    p = usr::append_str(out, p, " mute=");
-                    p = usr::append_uint(out, p, mx.mute);
-                    p = usr::append_str(out, p, " rate=");
-                    p = usr::append_uint(out, p, mx.sample_rate);
-                    p = usr::append_str(out, p, " ch=");
-                    p = usr::append_uint(out, p, mx.channels);
-                    p = usr::append_str(out, p, " bits=");
-                    p = usr::append_uint(out, p, mx.bits);
-                    p = usr::append_str(out, p, "\n");
-                } else {
-                    p = usr::append_str(out, p, "drv=");
-                    p = usr::append_str(out, p, (drv && drv->name) ? drv->name : "virtual-pcm");
-                    p = usr::append_str(out, p, " hw=");
-                    p = usr::append_uint(out, p, (drv && drv->hw_present) ? 1u : 0u);
-                    p = usr::append_str(out, p, " rate=");
-                    p = usr::append_uint(out, p, mx.sample_rate);
-                    p = usr::append_str(out, p, " ch=");
-                    p = usr::append_uint(out, p, mx.channels);
-                    p = usr::append_str(out, p, " bits=");
-                    p = usr::append_uint(out, p, mx.bits);
-                    p = usr::append_str(out, p, " vol=");
-                    p = usr::append_uint(out, p, mx.volume);
-                    p = usr::append_str(out, p, " mute=");
-                    p = usr::append_uint(out, p, mx.mute);
-                    p = usr::append_str(out, p, " frames=");
-                    p = usr::append_uint(out, p, static_cast<uint32_t>(mx.frames_played));
-                    p = usr::append_str(out, p, "\n");
-                }
+                p = usr::append_str(out, p, "drv=");
+                p = usr::append_str(out, p, (drv && drv->name) ? drv->name : "virtual-pcm");
+                p = usr::append_str(out, p, " hw=");
+                p = usr::append_uint(out, p, (drv && drv->hw_present) ? 1u : 0u);
+                p = usr::append_str(out, p, " rate=");
+                p = usr::append_uint(out, p, mx.sample_rate);
+                p = usr::append_str(out, p, " ch=");
+                p = usr::append_uint(out, p, mx.channels);
+                p = usr::append_str(out, p, " bits=");
+                p = usr::append_uint(out, p, mx.bits);
+                p = usr::append_str(out, p, " vol=");
+                p = usr::append_uint(out, p, mx.volume);
+                p = usr::append_str(out, p, " mute=");
+                p = usr::append_uint(out, p, mx.mute);
+                p = usr::append_str(out, p, " frames=");
+                p = usr::append_uint(out, p, static_cast<uint32_t>(mx.frames_played));
+                p = usr::append_str(out, p, "\n");
                 const size_t n = (p < msg.len) ? p : msg.len;
                 for (size_t i = 0; i < n; ++i) buf[i] = out[i];
+                if (n < msg.len) buf[n] = '\0';
                 reply_code = static_cast<int32_t>(n);
             } else {
                 reply_code = abi::kErrInval;
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-            if ((ep == ep_dsp || ep == ep_audio) && buf && msg.len > 0) {
+            if (ep == ep_audio && buf && msg.len > 0) {
                 reply_code = write_pcm_scaled(drv, mx, ring, buf, msg.len);
-            } else if ((ep == ep_ctl || ep == ep_mixer) && buf && msg.len > 0) {
+            } else if (ep == ep_ctl && buf && msg.len > 0) {
                 if (starts_with(buf, msg.len, "beep")) {
                     play_test_beep(drv, mx, ring);
                     reply_code = static_cast<int32_t>(msg.len);
