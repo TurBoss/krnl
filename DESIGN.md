@@ -240,6 +240,24 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Both `x86_64` and `ppc` compile cleanly with `-Wall -Wextra -Werror`.
   - Live `x86_64` QEMU end-to-end persistence tests (boot `/fs/etc/motd`, mount `ext2`, write marker file, `cat` readback, `sync`, verify bytes persisted in raw host disk image): **3/3 PASS** (`virtio-scsi-pci`, `am53c974`, `lsi53c895a`).
 
+---
+
+## 9. `rivr` Compiler Sub-Project & `x86-64-krnl` Syscall Port (`rivr/`)
+
+- **Git Submodule**: Added `https://github.com/rxrbln/rivr` as a git submodule at `rivr/`.
+- **Compiler Target (`--target x86-64-krnl`)**:
+  - `rivr/codegen/target.h`, `rivr/codegen/emit.cc`, `rivr/codegen/x86/x86.h`, `rivr/codegen/x86/emit.cc`, `rivr/comp/main.cc`:
+    - Sets ELF64 `baseAddr = 0x1000000000` (matching `krnl`'s `user_vbase` and `user/user64.ld`, with W^X `.text` / `.rodata` / `.data+.bss` `PT_LOAD` segments).
+    - Emits `int $0x80` (`0xCD 0x80`) for `SYSCALL` (`RAX = 1` `kRingEnter`, `RDI = IoRing*`, `RSI = flags`), matching `include/abi/syscall.h`.
+    - Emits a self-contained `krnl` `_start` stub that invokes `main()`, allocates and zeroes a 64-byte-aligned 1344-byte `abi::IoRing` on the stack, populates a single `kExit` (`opcode = 5`, `op_flags = exit_code`) SQE, and invokes `int $0x80`.
+  - `rivr/comp/compile.cc`: Resolves `-krnl` target imports against `rivr/lib/krnl/` before the default Linux `rivr/lib/`, keeping all existing Linux/macOS targets completely untouched.
+- **`krnl` IoRing Runtime (`rivr/lib/sys/x86-64-krnl.rv`, `rivr/lib/krnl/std/io.rv`, `rivr/lib/krnl/std/sys.rv`)**:
+  - Implements `KrnlSqe` (64 B), `KrnlCqe` (16 B), `KrnlRing` (1344 B), `krnl_ring_call`, lazy `/dev/cons` open for `stdout`/`stderr` (chunked to 96 B inline IPC writes), `open`/`read`/`write`/`close`/`pipe`/`dup2`/`poll`, and `map`/`unmap`/`protect`/`alloc`/`free`/`exit` over `krnl`'s `IoRing`.
+- **Verification (`user/rivr/hello.rv` on `x86_64` QEMU)**:
+  - Compiled natively with `rivr/build/rivr --target x86-64-krnl -O2 user/rivr/hello.rv -o build/x86_64/user/hello_rivr.elf` (`3.8 KiB` `.text`), packaged into `/ext2/bin/hello_rivr`, and executed on `krnl` `x86_64` QEMU:
+    - Printed `Hello from rivr on krnl x86-64!` and `rivr printf OK: sum(1..10)=55, sizeof(KrnlRing)=1344` and exited cleanly with `code=0` (**PASS**).
+
+
 
 
 

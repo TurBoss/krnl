@@ -384,6 +384,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_true.elf build/ext2root/bin/true
 	@cp $(USER_DIR)/ext2_false.elf build/ext2root/bin/false
 	@cp $(USER_DIR)/ext2_rmdir.elf build/ext2root/bin/rmdir
+	@if [ -f $(USER_DIR)/hello_rivr.elf ]; then cp $(USER_DIR)/hello_rivr.elf build/ext2root/bin/hello_rivr; fi
 	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
 	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv

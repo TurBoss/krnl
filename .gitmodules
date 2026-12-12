@@ -1,0 +1,3 @@
+[submodule "rivr"]
+	path = rivr
+	url = https://github.com/rxrbln/rivr
