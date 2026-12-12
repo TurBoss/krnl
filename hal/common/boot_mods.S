@@ -89,6 +89,13 @@ g_mod_hexdump_start:
 g_mod_hexdump_end:
 
 .balign 16
+.global g_mod_hello_rivr_start
+.global g_mod_hello_rivr_end
+g_mod_hello_rivr_start:
+    .incbin "hello_rivr.elf"
+g_mod_hello_rivr_end:
+
+.balign 16
 .global g_mod_httpd_start
 .global g_mod_httpd_end
 g_mod_httpd_start:

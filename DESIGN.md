@@ -242,20 +242,27 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 
 ---
 
-## 9. `rivr` Compiler Sub-Project & `x86-64-krnl` Syscall Port (`rivr/`)
+## 9. `rivr` Compiler Sub-Project & All-6-Arch `krnl` Syscall Port (`rivr/`)
 
 - **Git Submodule**: Added `https://github.com/rxrbln/rivr` as a git submodule at `rivr/`.
-- **Compiler Target (`--target x86-64-krnl`)**:
-  - `rivr/codegen/target.h`, `rivr/codegen/emit.cc`, `rivr/codegen/x86/x86.h`, `rivr/codegen/x86/emit.cc`, `rivr/comp/main.cc`:
-    - Sets ELF64 `baseAddr = 0x1000000000` (matching `krnl`'s `user_vbase` and `user/user64.ld`, with W^X `.text` / `.rodata` / `.data+.bss` `PT_LOAD` segments).
-    - Emits `int $0x80` (`0xCD 0x80`) for `SYSCALL` (`RAX = 1` `kRingEnter`, `RDI = IoRing*`, `RSI = flags`), matching `include/abi/syscall.h`.
-    - Emits a self-contained `krnl` `_start` stub that invokes `main()`, allocates and zeroes a 64-byte-aligned 1344-byte `abi::IoRing` on the stack, populates a single `kExit` (`opcode = 5`, `op_flags = exit_code`) SQE, and invokes `int $0x80`.
-  - `rivr/comp/compile.cc`: Resolves `-krnl` target imports against `rivr/lib/krnl/` before the default Linux `rivr/lib/`, keeping all existing Linux/macOS targets completely untouched.
-- **`krnl` IoRing Runtime (`rivr/lib/sys/x86-64-krnl.rv`, `rivr/lib/krnl/std/io.rv`, `rivr/lib/krnl/std/sys.rv`)**:
-  - Implements `KrnlSqe` (64 B), `KrnlCqe` (16 B), `KrnlRing` (1344 B), `krnl_ring_call`, lazy `/dev/cons` open for `stdout`/`stderr` (chunked to 96 B inline IPC writes), `open`/`read`/`write`/`close`/`pipe`/`dup2`/`poll`, and `map`/`unmap`/`protect`/`alloc`/`free`/`exit` over `krnl`'s `IoRing`.
-- **Verification (`user/rivr/hello.rv` on `x86_64` QEMU)**:
-  - Compiled natively with `rivr/build/rivr --target x86-64-krnl -O2 user/rivr/hello.rv -o build/x86_64/user/hello_rivr.elf` (`3.8 KiB` `.text`), packaged into `/ext2/bin/hello_rivr`, and executed on `krnl` `x86_64` QEMU:
-    - Printed `Hello from rivr on krnl x86-64!` and `rivr printf OK: sum(1..10)=55, sizeof(KrnlRing)=1344` and exited cleanly with `code=0` (**PASS**).
+- **6 Native `*-krnl` Compiler Targets (`rivr/codegen/`, wired in `Makefile` via `RIVR_TARGET`)**:
+  - **`x86-64-krnl`** (`x86_64`, ELF64 LE, `baseAddr = 0x1000000000`, `pageSize = 4096`, `int $0x80` `RAX=1 RDI=ring RSI=flags`).
+  - **`rv64-krnl`** (`riscv64`, ELF64 LE, `baseAddr = 0x1000000000`, `pageSize = 4096`, `ecall` `a7=1 a0=ring a1=flags`).
+  - **`arm64-krnl`** (`aarch64`, ELF64 LE, `baseAddr = 0x1000000000`, `pageSize = 4096`, `svc #0` `x8=1 x0=ring x1=flags`).
+  - **`i386-krnl`** (`x86`, ELF32 LE, `baseAddr = 0x10000000`, `pageSize = 4096`, `int $0x80` `eax=1 ebx=ring ecx=flags`).
+  - **`ppc-krnl`** (`ppc`, ELF32 BE, `baseAddr = 0x10000000`, `pageSize = 4096`, `sc` `r0=1 r3=ring r4=flags`, raw `sc` without Linux `cr0.SO` negation).
+  - **`mips64-krnl`** (`mips64`, ELF64 BE, `baseAddr = 0x1000000000`, `pageSize = 4096`, `syscall` `$v0=1 $a0=ring $a1=flags`, raw `syscall` without Linux `$a3` negation).
+  - Every `*-krnl` target emits a self-contained `_start` stub that invokes `main()`, zeroes a 64-byte-aligned 1344-byte `abi::IoRing` on the stack, populates `kExit` (`opcode = 5`, `op_flags = exit_code`), and invokes the architecture's `kRingEnter` trap.
+  - `rivr/comp/compile.cc`: Resolves `-krnl` target imports against `rivr/lib/krnl/` before default Linux `rivr/lib/`, keeping all existing Linux/macOS targets untouched.
+- **Shared `krnl` IoRing Runtime (`rivr/lib/sys/krnl.rv` + 6 thin `lib/sys/*-krnl.rv` wrappers + `rivr/lib/krnl/std/{io,sys}.rv`)**:
+  - Single portable `KrnlSqe` (64 B) / `KrnlCqe` (16 B) / `KrnlRing` (1344 B) implementation shared across all 6 architectures (32-bit & 64-bit, LE & BE), with lazy `/dev/cons` open, 96 B inline IPC write chunking, `open`/`read`/`write`/`close`/`pipe`/`dup2`/`poll`, and `map`/`unmap`/`protect`/`alloc`/`free`/`exit`.
+- **Full 6-Architecture Verification (`user/rivr/hello.rv`, built into both `/boot/hello_rivr` and `/ext2/bin/hello_rivr`)**:
+  - `x86_64` (QEMU, 64-bit LE): `Hello from rivr on krnl!` / `rivr printf OK: bits=64 sum(1..10)=55 sizeof(KrnlRing)=1344`, `exit=0` — **PASS**
+  - `riscv64` (QEMU, 64-bit LE): `Hello from rivr on krnl!` / `rivr printf OK: bits=64 sum(1..10)=55 sizeof(KrnlRing)=1344`, `exit=0` — **PASS**
+  - `aarch64` (QEMU, 64-bit LE): `Hello from rivr on krnl!` / `rivr printf OK: bits=64 sum(1..10)=55 sizeof(KrnlRing)=1344`, `exit=0` — **PASS**
+  - `x86` (QEMU, 32-bit LE): `Hello from rivr on krnl!` / `rivr printf OK: bits=32 sum(1..10)=55 sizeof(KrnlRing)=1344`, `exit=0` — **PASS**
+  - `ppc` (QEMU Mac99, 32-bit BE): `Hello from rivr on krnl!` / `rivr printf OK: bits=32 sum(1..10)=55 sizeof(KrnlRing)=1344`, `exit=0` — **PASS**
+  - `mips64` (gxemul SGI IP32, 64-bit BE): `Hello from rivr on krnl!` / `rivr printf OK: bits=64 sum(1..10)=55 sizeof(KrnlRing)=1344`, `exit=0` — **PASS**
 
 
 

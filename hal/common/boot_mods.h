@@ -27,6 +27,8 @@ extern const uint8_t g_mod_head_start[];
 extern const uint8_t g_mod_head_end[];
 extern const uint8_t g_mod_hexdump_start[];
 extern const uint8_t g_mod_hexdump_end[];
+extern const uint8_t g_mod_hello_rivr_start[];
+extern const uint8_t g_mod_hello_rivr_end[];
 extern const uint8_t g_mod_httpd_start[];
 extern const uint8_t g_mod_httpd_end[];
 extern const uint8_t g_mod_rshd_start[];
@@ -86,6 +88,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("grep",      g_mod_grep_start,      g_mod_grep_end);
     add("head",      g_mod_head_start,      g_mod_head_end);
     add("hexdump",   g_mod_hexdump_start,   g_mod_hexdump_end);
+    add("hello_rivr", g_mod_hello_rivr_start, g_mod_hello_rivr_end);
     add("httpd",     g_mod_httpd_start,     g_mod_httpd_end);
     add("rshd",      g_mod_rshd_start,      g_mod_rshd_end);
     add("tail",      g_mod_tail_start,      g_mod_tail_end);

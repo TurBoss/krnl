@@ -1,12 +1,13 @@
-// Hello World in rivr compiled natively for krnl x86-64 (IoRing syscall ABI)
+// Hello World in rivr compiled natively for krnl (all 6 architectures, IoRing syscall ABI)
 import std;
 
 fn isize main() {
-    print("Hello from rivr on krnl x86-64!");
+    print("Hello from rivr on krnl!");
     i64 sum = 0;
     for (i64 i = 1; i <= 10; i += 1) {
         sum += i;
     }
-    printf("rivr printf OK: sum(1..10)=%d, sizeof(KrnlRing)=%d\n", sum, sizeof(KrnlRing) as i64);
+    printf("rivr printf OK: bits=%d sum(1..10)=%d sizeof(KrnlRing)=%d\n",
+           (sizeof(usize) * 8) as i64, sum, sizeof(KrnlRing) as i64);
     0
 }

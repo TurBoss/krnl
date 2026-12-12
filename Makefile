@@ -15,6 +15,7 @@ ifeq ($(ARCH),riscv64)
   USER_AFLAGS     := -march=rv64imafdc -mabi=lp64d -mcmodel=medany
   USER_PIE_AFLAGS := -march=rv64imafdc -mabi=lp64d -mcmodel=medany
   USER_LD     := user/user64.ld
+  RIVR_TARGET := rv64-krnl
   QEMU        := qemu-system-riscv64
   QEMUFLAGS   := -machine virt -smp 2 -nographic -bios default -m 128M \
                  -global virtio-mmio.force-legacy=false \
@@ -30,6 +31,7 @@ else ifeq ($(ARCH),aarch64)
   USER_AFLAGS     := -mcpu=cortex-a57
   USER_PIE_AFLAGS := -mcpu=cortex-a57
   USER_LD     := user/user64.ld
+  RIVR_TARGET := arm64-krnl
   QEMU        := qemu-system-aarch64
   QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp 2 -nographic -m 128M \
                  -global virtio-mmio.force-legacy=false \
@@ -45,6 +47,7 @@ else ifeq ($(ARCH),x86)
   USER_AFLAGS     := -march=i686 -mno-mmx -mno-sse -mno-sse2
   USER_PIE_AFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2
   USER_LD     := user/user32.ld
+  RIVR_TARGET := i386-krnl
   QEMU        := qemu-system-i386
   QEMUFLAGS   := -machine pc -nographic -no-reboot -m 128M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
@@ -59,6 +62,7 @@ else ifeq ($(ARCH),ppc)
   USER_AFLAGS     := -mcpu=7400 -mno-altivec -mbig-endian
   USER_PIE_AFLAGS := -mcpu=7400 -mno-altivec -mbig-endian
   USER_LD     := user/user32.ld
+  RIVR_TARGET := ppc-krnl
   QEMU        := qemu-system-ppc
   QEMUFLAGS   := -machine mac99 -nographic -m 128M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
@@ -73,6 +77,7 @@ else ifeq ($(ARCH),mips64)
   USER_AFLAGS     := -march=mips4 -mabi=64 -mhard-float -EB -mno-abicalls -G 0
   USER_PIE_AFLAGS := -march=mips4 -mabi=64 -mhard-float -EB -G 0
   USER_LD     := user/user64.ld
+  RIVR_TARGET := mips64-krnl
   GXEMUL      := gxemul
   GXEMULFLAGS := -E sgi -e ip32 -M 64 -q
 else ifeq ($(ARCH),x86_64)
@@ -83,6 +88,7 @@ else ifeq ($(ARCH),x86_64)
   USER_AFLAGS     := -mno-red-zone -mcmodel=large
   USER_PIE_AFLAGS := -mno-red-zone -mcmodel=small
   USER_LD     := user/user64.ld
+  RIVR_TARGET := x86-64-krnl
   OVMF        ?= /usr/share/qemu/edk2-x86_64-code.fd
   QEMU        := qemu-system-x86_64
   QEMUFLAGS   := -machine pc -smp 2 -nographic -no-reboot -m 128M -drive if=pflash,format=raw,readonly=on,file=$(OVMF) \
@@ -193,6 +199,7 @@ USER_ELFS := \
 	$(USER_DIR)/grep.elf \
 	$(USER_DIR)/head.elf \
 	$(USER_DIR)/hexdump.elf \
+	$(USER_DIR)/hello_rivr.elf \
 	$(USER_DIR)/httpd.elf \
 	$(USER_DIR)/rshd.elf \
 	$(USER_DIR)/tail.elf \
@@ -267,7 +274,8 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_echo.elf \
 	$(USER_DIR)/ext2_true.elf \
 	$(USER_DIR)/ext2_false.elf \
-	$(USER_DIR)/ext2_rmdir.elf
+	$(USER_DIR)/ext2_rmdir.elf \
+	$(USER_DIR)/hello_rivr.elf
 
 .PHONY: all run test clean
 
@@ -384,7 +392,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_true.elf build/ext2root/bin/true
 	@cp $(USER_DIR)/ext2_false.elf build/ext2root/bin/false
 	@cp $(USER_DIR)/ext2_rmdir.elf build/ext2root/bin/rmdir
-	@if [ -f $(USER_DIR)/hello_rivr.elf ]; then cp $(USER_DIR)/hello_rivr.elf build/ext2root/bin/hello_rivr; fi
+	@cp $(USER_DIR)/hello_rivr.elf build/ext2root/bin/hello_rivr
 	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
 	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv
@@ -707,6 +715,13 @@ $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_$*.o $(LIBC_LIB)
+
+rivr/build/rivr:
+	$(MAKE) -C rivr -j8
+
+$(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv rivr/build/rivr rivr/lib/sys/krnl.rv rivr/lib/krnl/std/io.rv rivr/lib/krnl/std/sys.rv
+	@mkdir -p $(dir $@)
+	rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@
 
 $(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
