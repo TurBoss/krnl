@@ -1,3 +1,7 @@
+/* MIPS64 SGI IP32 early boot entry and CP0 setup */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 .section .text.boot, "ax"
 .set noreorder
 .set noat

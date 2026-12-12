@@ -1,3 +1,7 @@
+// Shared entry template for standalone isolated block driver servers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #pragma once
 
 #include "drivers/blk_drv.h"

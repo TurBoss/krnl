@@ -1,3 +1,7 @@
+// Block device server exposing raw disks and MBR/GPT/APM partitions under /dev/blk*
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "abi/endian.h"
 #include "common/ring_client.h"
 #include "drivers/blk_drv.h"

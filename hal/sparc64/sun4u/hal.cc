@@ -1,3 +1,7 @@
+// SPARC64 Sun4u HAL (Open Firmware, Sabre/Simba PCI, UltraSPARC MMU)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "../../common/boot_mods.h"

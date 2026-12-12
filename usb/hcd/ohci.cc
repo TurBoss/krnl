@@ -1,3 +1,7 @@
+// USB 1.1 OHCI host controller driver (control, interrupt, bulk)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "core/usb.h"
 
 // Native OHCI 1.0a USB 1.1 Host Controller Driver (PCI cls=0C:03 prog_if=0x10).

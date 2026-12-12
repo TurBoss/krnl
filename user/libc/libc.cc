@@ -1,3 +1,7 @@
+// Minimal freestanding POSIX libc implementation over IoRing
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "libc/unistd.h"
 #include "libc/fcntl.h"
 #include "libc/sys/wait.h"

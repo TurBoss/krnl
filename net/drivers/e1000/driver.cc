@@ -1,3 +1,7 @@
+// Intel e1000 / 8254x PCI Gigabit Ethernet driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/nic.h"
 
 namespace net {

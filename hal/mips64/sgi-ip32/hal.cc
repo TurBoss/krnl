@@ -1,3 +1,7 @@
+// MIPS64 SGI O2 (IP32) HAL (CRIME/MACE, 16550 UART, TLB, PCI)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "abi/ring.h"
 #include "hal/hal.h"
 #include "../../common/boot_mods.h"

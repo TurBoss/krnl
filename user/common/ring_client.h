@@ -1,3 +1,7 @@
+// Header-only IoRing client, Plan 9 VFS, SHM cache, and IPC helpers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #pragma once
 
 #include "abi/ring.h"

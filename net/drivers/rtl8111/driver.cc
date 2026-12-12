@@ -1,3 +1,7 @@
+// Realtek RTL8111/RTL8168 PCIe Gigabit Ethernet driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/nic.h"
 
 // Realtek RTL8111 / RTL8168 / RTL8169 / RTL8101E PCIe Gigabit/Fast Ethernet driver.

@@ -1,3 +1,7 @@
+// VirtIO-SCSI PCI host bus adapter driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "scsi/scsi.h"
 
 // Native VirtIO-SCSI 1.0 Modern PCI HBA Driver (1af4:1048 / 1af4:1004).

@@ -1,5 +1,7 @@
 // ping: native rivr ICMP echo client over /net/ping
-// Usage: ping [ip]
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 import std;
 import std.io;
 

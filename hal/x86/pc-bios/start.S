@@ -1,3 +1,7 @@
+/* x86 32-bit Multiboot entry and protected-mode setup */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 .section .multiboot, "a"
 .align 4
 .long 0x1BADB002              /* Multiboot 1 magic */

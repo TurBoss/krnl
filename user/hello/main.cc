@@ -1,3 +1,7 @@
+// Minimal user-space hello world verification program
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "../../include/abi/pci.h"
 #include "../common/ring_client.h"
 

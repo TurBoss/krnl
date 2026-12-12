@@ -1,3 +1,7 @@
+// Built-in static HTTP/1.1 server over /net/tcp
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "libc/fcntl.h"
 #include "libc/poll.h"
 #include "libc/stdio.h"

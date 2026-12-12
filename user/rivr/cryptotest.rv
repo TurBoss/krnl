@@ -1,4 +1,7 @@
 // cryptotest: RFC 8439 ChaCha20-Poly1305 AEAD + RFC 7748 X25519 self-test in rivr
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 import std;
 import std.crypto.chacha;
 

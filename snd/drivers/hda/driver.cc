@@ -1,3 +1,7 @@
+// Intel High Definition Audio (HDA) PCI controller driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/snd_drv.h"
 
 // Native Intel High Definition Audio (HDA, PCI cls=04:03, BAR0 MMIO) Driver.

@@ -1,3 +1,7 @@
+// VirtIO-GPU 2D/3D VirGL and hardware cursor driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "abi/cursor.h"
 #include "core/ir/ir.h"
 #include "core/util/format.h"

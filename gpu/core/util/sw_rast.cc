@@ -1,3 +1,7 @@
+// Software 3D triangle rasterizer with Z-buffer and texture sampling
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "core/util/sw_rast.h"
 #include "abi/endian.h"
 

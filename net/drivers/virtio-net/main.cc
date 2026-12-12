@@ -1,3 +1,7 @@
+// Standalone isolated VirtIO-Net driver server
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/nic.h"
 
 namespace net {

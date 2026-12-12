@@ -1,3 +1,7 @@
+// HID keyboard and mouse input event ABI structures
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #pragma once
 
 #include <stdint.h>

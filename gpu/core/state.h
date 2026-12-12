@@ -1,3 +1,7 @@
+// GPU blend, depth-stencil, rasterizer, and sampler state descriptors
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #pragma once
 
 #include "core/util/format.h"

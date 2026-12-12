@@ -1,3 +1,7 @@
+// Shared Open Firmware (IEEE 1275) client interface helpers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #pragma once
 
 // Shared IEEE 1275 Open Firmware / PowerMac mac99 (KeyLargo + UniNorth + CUDA) HAL glue

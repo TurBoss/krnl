@@ -1,3 +1,7 @@
+/* SPARC64 Sun4u trap table and user-mode context switch */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 .section .text.traptable, "ax"
 .balign 32768
 .global hal_trap_table

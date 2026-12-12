@@ -1,3 +1,7 @@
+// AArch64 QEMU virt HAL (GIC, PL011, PL031 RTC, MMU, PCIe ECAM, SMP)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "../../common/boot_mods.h"

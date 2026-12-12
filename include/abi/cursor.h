@@ -1,3 +1,7 @@
+// Portable binary mouse cursor (.cur) format decoder and encoder
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #pragma once
 
 #include <stddef.h>

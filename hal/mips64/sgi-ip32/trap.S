@@ -1,3 +1,7 @@
+/* MIPS64 exception vectors and user-mode trap entry/exit */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 .section .text, "ax"
 .set noreorder
 .set noat

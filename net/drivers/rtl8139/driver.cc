@@ -1,3 +1,7 @@
+// Realtek RTL8139 PCI Fast Ethernet driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/nic.h"
 
 // Realtek RTL8139 (10ec:8139) Fast Ethernet PCI NIC driver.

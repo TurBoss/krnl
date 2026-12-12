@@ -1,3 +1,7 @@
+// x86 32-bit PC BIOS HAL (PIC, 16550 UART, CMOS RTC, 2-level paging, PCI)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "hal/hal.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"

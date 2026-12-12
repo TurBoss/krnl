@@ -1,3 +1,7 @@
+// Apple/Sun GEM (GMAC) PCI Gigabit Ethernet driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/nic.h"
 
 // Apple UniNorth / K2 SunGEM (106b:0021 / 0032 / 004c) Fast/Gigabit Ethernet PCI NIC driver.

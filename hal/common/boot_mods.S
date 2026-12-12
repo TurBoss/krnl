@@ -1,3 +1,7 @@
+/* Embedded boot module ELF and asset binary table */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 #if defined(_WIN32)
 .section .rdata, "dr"
 #else

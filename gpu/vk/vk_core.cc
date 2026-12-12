@@ -1,3 +1,7 @@
+// Vulkan 1.0 freestanding client implementation over /dev/drm0
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "vk/vulkan.h"
 #include "abi/drm.h"
 #include "abi/endian.h"

@@ -1,3 +1,7 @@
+// PowerPC 64-bit Mac99 (970) HAL (OpenPIC, SLB/HTAB MMU, UniNorth PCI)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "../../common/boot_mods.h"

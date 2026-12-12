@@ -1,3 +1,7 @@
+// Hexadecimal and ASCII file dump utility
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "libc/unistd.h"
 
 extern "C" int main(void) {

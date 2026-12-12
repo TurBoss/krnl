@@ -1,3 +1,7 @@
+// 3Com 3c905C Boomerang/Cyclone/Tornado PCI Ethernet driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/nic.h"
 
 // 3Com 3c905B / 3c905C-TX-M (Cyclone / Tornado) Fast Ethernet PCI NIC driver.

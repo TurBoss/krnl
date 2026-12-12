@@ -1,3 +1,7 @@
+// Symbios Logic / NCR 53C8xx PCI SCSI HBA driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "scsi/scsi.h"
 
 // Native Symbios Logic / NCR 53C8xx (53C810 / 53C875 / 53C895A) SCSI HBA Driver

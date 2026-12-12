@@ -1,3 +1,7 @@
+// NCR/AMD 53C9x Classic ESP SCSI HBA driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "scsi/scsi.h"
 
 // Native Classic NCR 53C9x / ESP + AMD Am53C974 PCscsi / Tekram DC-390 HBA Driver

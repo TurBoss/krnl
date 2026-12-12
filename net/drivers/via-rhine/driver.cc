@@ -1,3 +1,7 @@
+// VIA Rhine (VT86C100A/VT6102/VT6105) PCI Fast Ethernet driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/nic.h"
 
 // VIA Rhine (VT86C100A Rhine-I / VT6102 Rhine-II / VT6105 & VT6105M Rhine-III)

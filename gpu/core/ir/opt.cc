@@ -1,3 +1,7 @@
+// GfxIr shader optimization passes (DCE, copy/constant propagation)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "core/ir/ir.h"
 
 namespace gpu::core::ir {

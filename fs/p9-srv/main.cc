@@ -1,3 +1,7 @@
+// VirtIO-9P (9P2000.L) host filesystem client server
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "common/ring_client.h"
 #include "abi/endian.h"
 #include "abi/pci.h"

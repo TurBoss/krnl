@@ -1,3 +1,7 @@
+// ATI Radeon RV100 (7000/VE) KMS, 2D/3D rasterizer, DDC/EDID, and CP DMA driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "abi/cursor.h"
 #include "abi/drm.h"
 #include "drivers/fb_drv.h"

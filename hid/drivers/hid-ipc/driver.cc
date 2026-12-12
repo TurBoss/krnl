@@ -1,3 +1,7 @@
+// IPC proxy HID driver delegating events to standalone HID driver servers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/hid_drv.h"
 
 namespace hid {

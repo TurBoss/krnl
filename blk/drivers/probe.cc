@@ -1,3 +1,7 @@
+// Block device discovery and multi-disk probe dispatcher
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/blk_drv.h"
 #include "scsi/scsi.h"
 

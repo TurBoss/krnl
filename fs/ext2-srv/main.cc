@@ -1,3 +1,7 @@
+// ext2/ext4 filesystem server with extent, htree, and journaling support
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "common/ring_client.h"
 #include "abi/endian.h"
 

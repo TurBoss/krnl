@@ -1,3 +1,7 @@
+// Legacy PCI/ISA PATA (IDE) PIO/Bus-Master block driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/blk_drv.h"
 
 // Native PATA / IDE Block Driver (PCI cls=01:01: PIIX3/PIIX4, NVIDIA nForce3 PATA/SATA-IDE).

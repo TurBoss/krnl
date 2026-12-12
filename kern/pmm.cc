@@ -1,3 +1,7 @@
+// Bitmap physical page-frame allocator with contiguous DMA allocation
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "pmm.h"
 
 namespace kern {

@@ -1,3 +1,7 @@
+// FAT12/FAT16/FAT32 filesystem server with VFAT LFN support
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "common/ring_client.h"
 #include "abi/endian.h"
 

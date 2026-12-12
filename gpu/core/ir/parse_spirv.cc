@@ -1,3 +1,7 @@
+// Freestanding binary SPIR-V 1.0+ decoder to GfxIr
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "core/ir/ir.h"
 
 namespace gpu::core::ir {

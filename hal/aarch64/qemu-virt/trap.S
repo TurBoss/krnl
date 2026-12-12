@@ -1,3 +1,7 @@
+/* AArch64 exception vector table and user-mode trap entry/exit */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 .section .text, "ax"
 .global hal_vectors
 .global hal_enter_user_mode_asm

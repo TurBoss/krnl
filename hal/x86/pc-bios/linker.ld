@@ -1,3 +1,7 @@
+/* x86 32-bit PC BIOS Multiboot kernel linker script */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 OUTPUT_ARCH(i386)
 ENTRY(_start)
 

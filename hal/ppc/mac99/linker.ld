@@ -1,3 +1,7 @@
+/* PowerPC 32-bit Mac99 kernel linker script */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 OUTPUT_ARCH(powerpc:common)
 ENTRY(_start)
 

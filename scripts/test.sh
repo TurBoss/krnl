@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Multi-architecture build and headless QEMU smoke-test runner
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+
 set -euo pipefail
 
 TARGETS=(riscv64 aarch64 x86 x86_64 ppc mips64)

@@ -1,3 +1,7 @@
+// Disk-resident minimal static HTTP server
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"

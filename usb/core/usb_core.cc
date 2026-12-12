@@ -1,3 +1,7 @@
+// USB bus enumeration, descriptor parsing, and hub port management
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "core/usb.h"
 
 namespace usb {

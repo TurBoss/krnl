@@ -1,3 +1,7 @@
+// GfxIr to ASCII TGSI shader backend for VirtIO-VirGL
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "core/ir/ir.h"
 
 namespace gpu::core::ir {

@@ -1,3 +1,7 @@
+/* 32-bit 8 KiB-aligned static user-space ELF linker script (SPARC64/compat) */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 ENTRY(_start)
 
 SECTIONS

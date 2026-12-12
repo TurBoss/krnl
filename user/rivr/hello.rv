@@ -1,4 +1,7 @@
-// Hello World in rivr compiled natively for krnl (all 6 architectures, IoRing syscall ABI)
+// Hello World in rivr compiled natively for krnl over the IoRing syscall ABI
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 import std;
 
 fn isize main() {

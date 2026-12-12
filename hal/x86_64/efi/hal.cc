@@ -1,3 +1,7 @@
+// x86_64 UEFI HAL (LAPIC/IOAPIC, MSI/MSI-X, CMOS RTC, 4-level paging, SMP)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "hal/hal.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"

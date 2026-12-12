@@ -1,3 +1,7 @@
+/* RISC-V 64-bit supervisor trap vector and user-mode context switch */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 .section .text, "ax"
 .align 2
 .global hal_trap_entry

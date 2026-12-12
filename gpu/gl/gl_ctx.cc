@@ -1,3 +1,7 @@
+// OpenGL 1.3 client context, state machine, and DRM command submission
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "gl/gl.h"
 #include "abi/drm.h"
 #include "abi/endian.h"

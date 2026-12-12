@@ -1,3 +1,7 @@
+// User-space utility to print the kernel log (/proc/kmsg)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/unistd.h"

@@ -1,5 +1,7 @@
 // httpget: native rivr HTTP/1.1 client over Plan 9 /net/tcp/clone
-// Usage: httpget [host] [port] [path]
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 import std;
 import std.io;
 import std.string;

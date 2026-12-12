@@ -1,3 +1,7 @@
+// USB 3.0 xHCI host controller driver (control, interrupt, bulk, hubs, MSI-X)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "core/usb.h"
 #include "abi/endian.h"
 #include "abi/pci.h"

@@ -1,5 +1,7 @@
-// vmmtest: real dynamic VMM self-test in rivr (16 MiB sparse mmap, dynamic PTs,
-// madvise MADV_DONTNEED, zero-copy mremap grow/shrink, demand-paged file mmap)
+// vmmtest: dynamic VMM self-test in rivr (sparse mmap, madvise, mremap, file mmap)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 import std;
 import sys;
 

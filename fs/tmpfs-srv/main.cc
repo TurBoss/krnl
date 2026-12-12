@@ -1,3 +1,7 @@
+// Volatile RAM-backed tmpfs filesystem server
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "common/ring_client.h"
 
 namespace {

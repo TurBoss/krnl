@@ -1,3 +1,7 @@
+// Generic SCSI disk command and inquiry/capacity core
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "scsi/scsi.h"
 
 namespace blk::scsi {

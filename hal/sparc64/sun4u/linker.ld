@@ -1,3 +1,7 @@
+/* SPARC64 Sun4u kernel linker script */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 OUTPUT_ARCH(sparc:v9)
 ENTRY(_start)
 

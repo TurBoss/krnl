@@ -1,3 +1,7 @@
+// Adaptec AHA-2940 / AIC-7xxx PCI SCSI HBA driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "scsi/scsi.h"
 
 // Native Adaptec AHA-2940 / AIC-78xx (aic7xxx) SCSI HBA Driver

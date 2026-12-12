@@ -1,3 +1,7 @@
+// Standalone xHCI USB boot-protocol keyboard and mouse driver
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/hid_drv.h"
 
 namespace hid {

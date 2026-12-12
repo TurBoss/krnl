@@ -1,3 +1,7 @@
+// NFSv4.0 network filesystem client server over TCP
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "abi/endian.h"
 #include "common/ring_client.h"
 

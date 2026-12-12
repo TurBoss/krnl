@@ -1,3 +1,7 @@
+// Standalone isolated xHCI HID driver server
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "abi/endian.h"
 #include "abi/pci.h"
 #include "abi/ring.h"

@@ -1,3 +1,7 @@
+/* SPARC64 Sun4u Open Firmware boot entry */
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
+/* SPDX-License-Identifier: GPL-2.0-only */
+
 .section .text.boot, "ax"
 .global _start
 

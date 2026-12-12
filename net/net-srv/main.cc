@@ -1,3 +1,7 @@
+// Dual-stack IPv4/IPv6 TCP/UDP/ICMP/DHCP/DNS/SNTP network server (/net/*)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "abi/endian.h"
 #include "common/ring_client.h"
 #include "drivers/nic.h"

@@ -1,3 +1,7 @@
+// HID input device discovery and driver probe dispatcher
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "core/usb_hid.h"
 #include "drivers/hid_drv.h"
 

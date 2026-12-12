@@ -1,3 +1,7 @@
+// Microkernel core: IoRing dispatcher, IPC, capabilities, VMM, and scheduler
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "abi/pci.h"
 #include "abi/ring.h"
 #include "abi/syscall.h"

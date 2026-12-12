@@ -1,3 +1,7 @@
+// HID input multiplexer server exposing /dev/kbd and /dev/mouse
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "abi/input.h"
 #include "common/ring_client.h"
 #include "drivers/hid_drv.h"

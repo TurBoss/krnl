@@ -1,3 +1,7 @@
+// RISC-V 64-bit QEMU virt HAL (PLIC, 16550 UART, Goldfish RTC, Sv39, PCIe)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "../../common/boot_mods.h"

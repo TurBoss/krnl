@@ -1,3 +1,7 @@
+// Vulkan 1.0 SPIR-V triangle rendering demo application
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "vk/vulkan.h"
 #include "common/math.h"
 #include "common/ring_client.h"

@@ -1,3 +1,7 @@
+// Audio hardware discovery and multi-card probe dispatcher
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
 #include "drivers/snd_drv.h"
 
 namespace snd {
