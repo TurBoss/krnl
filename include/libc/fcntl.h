@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,7 +13,7 @@ extern "C" {
 
 #ifndef _KRNL_SSIZE_T_DEFINED
 #define _KRNL_SSIZE_T_DEFINED
-typedef int32_t ssize_t;
+typedef intptr_t ssize_t;
 #endif
 
 #define AT_FDCWD    (-100)
@@ -24,9 +25,19 @@ typedef int32_t ssize_t;
 #define O_APPEND    0x08
 #define O_TRUNC     0x10
 #define O_DIRECTORY 0x20
+#define O_NONBLOCK  0x40
+#define O_NDELAY    O_NONBLOCK
+#define O_EXCL      0x80
 
-int open(const char* path, int flags);
-int openat(int dirfd, const char* path, int flags);
+#define F_GETFD     1
+#define F_SETFD     2
+#define F_GETFL     3
+#define F_SETFL     4
+#define FD_CLOEXEC  1
+
+int     open(const char* path, int flags, ...);
+int     openat(int dirfd, const char* path, int flags, ...);
+int     fcntl(int fd, int cmd, ...);
 ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int flags);
 ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count, int flags);
 

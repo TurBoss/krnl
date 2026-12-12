@@ -497,7 +497,11 @@ enum class TaskState : uint8_t {
 
 constexpr size_t kMaxFds = 16;
 constexpr size_t kMaxTasks = 32;
+#if __SIZEOF_POINTER__ == 8
+constexpr size_t kMaxTaskPages = 384;
+#else
 constexpr size_t kMaxTaskPages = 256;
+#endif
 constexpr uint8_t kPageFlagLazy   = 1u << 5;
 constexpr uint8_t kPageFlagShared = 1u << 6;
 constexpr uint8_t kPageFlagCow    = 1u << 7;
@@ -3942,7 +3946,11 @@ void reap_task(Task& child) {
     child.state = TaskState::kUnused;
 }
 
+#if __SIZEOF_POINTER__ == 8
+alignas(16) static uint8_t g_elf_stage[2097152];
+#else
 alignas(16) static uint8_t g_elf_stage[524288];
+#endif
 
 bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
@@ -4040,6 +4048,34 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         t.owned_flags[t.owned_page_count] = elf.flags[i];
         ++t.owned_page_count;
     }
+    if (elf.bss_end > elf.bss_start) {
+        t.vmas[0].kind      = VmaKind::kAnon;
+        t.vmas[0].flags     = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite | kPageFlagLazy);
+        t.vmas[0].has_guard = 0;
+        t.vmas[0].svc_fd    = 0xFFu;
+        t.vmas[0].file_off  = 0;
+        t.vmas[0].mod_idx   = 0xFFFFFFFFu;
+        t.vmas[0].start     = elf.bss_start;
+        t.vmas[0].end       = elf.bss_end;
+    }
+    const hal::VirtAddr min_mmap = (elf.max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
+    if (min_mmap > t.mmap_next) t.mmap_next = min_mmap;
+#if __SIZEOF_POINTER__ == 8
+    // 1 MiB demand-paged user stack growth region below the initial 16 KiB stack (guard page below).
+    if (boot.user_vsize >= 4ULL * 1024 * 1024) {
+        const hal::VirtAddr st_top  = boot.user_vbase + boot.user_vsize;
+        const hal::VirtAddr st_init = st_top - 4u * boot.page_size;
+        const hal::VirtAddr st_low  = st_top - 256u * boot.page_size;
+        t.vmas[1].kind      = VmaKind::kAnon;
+        t.vmas[1].flags     = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite | kPageFlagLazy);
+        t.vmas[1].has_guard = 0;
+        t.vmas[1].svc_fd    = 0xFFu;
+        t.vmas[1].file_off  = 0;
+        t.vmas[1].mod_idx   = 0xFFFFFFFFu;
+        t.vmas[1].start     = st_low;
+        t.vmas[1].end       = st_init;
+    }
+#endif
 
     constexpr size_t kUserStackPages = 4; // 16 KiB user stack
     const hal::VirtAddr stack_top = boot.user_vbase + boot.user_vsize;

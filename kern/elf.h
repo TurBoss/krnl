@@ -9,7 +9,11 @@
 
 namespace kern {
 
+#if __SIZEOF_POINTER__ == 8
+constexpr size_t kMaxElfPages = 320;
+#else
 constexpr size_t kMaxElfPages = 112;
+#endif
 
 struct ElfLoadResult {
     bool ok;
@@ -17,6 +21,8 @@ struct ElfLoadResult {
     hal::VirtAddr load_bias;
     hal::VirtAddr entry;
     hal::VirtAddr max_vaddr;
+    hal::VirtAddr bss_start;
+    hal::VirtAddr bss_end;
     hal::PhysAddr pages[kMaxElfPages];
     hal::VirtAddr vas[kMaxElfPages];
     uint8_t flags[kMaxElfPages];

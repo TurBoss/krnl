@@ -567,6 +567,25 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - `exec /ext2/bin/curl curl --http1.1 -k https://10.0.2.2:18443/` reached the host OpenSSL server over wire TCP and transmitted TLS `ClientHello` — **verified wire TLS path**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 26. Standard `libGL`, Extended C99/POSIX `libc` + `libm`, `libSDL` Bridge & TyrQuake Port
+
+- **Standard C/C++ `libGL.a` (`gpu/gl/gl.h`, `gpu/gl/gl_ctx.cc`, `include/GL/gl.h`, `include/GL/glext.h`, `Makefile`)**:
+  - Made `gpu/gl/gl.h` C99 + C++20 compatible (`typedef`, `#define`, `extern "C"`, no `<stdbool.h>` pollution) and added umbrella `<GL/gl.h>` + `<GL/glext.h>`.
+  - Fixed standard GL 1.1 signatures (`glVertexPointer`, `glColorPointer` with `GL_UNSIGNED_BYTE`, `glNormalPointer`, `glTexCoordPointer`, `glFrustum`), raised pools (`512` textures, `64` VBOs, `512 KiB` VBO arena), added `GL_LUMINANCE`/`GL_ALPHA`/`GL_INTENSITY`/`GL_LUMINANCE_ALPHA` & wide-row tiled texture uploads, `glColor4ubv`, `glDrawBuffer`, `glReadBuffer`, `glReadPixels`, `glPolygonOffset`, `glGetTexParameterfv`, `glCopyTexSubImage2D`, `glMapBuffer`/`glUnmapBuffer`, `glGenerateMipmap`, and `krnl_gl_get_proc_address()`.
+  - Packaged `build/$(ARCH)/libGL.a` (`USER_GL_LIB`) in `Makefile`.
+- **Extended C99/POSIX `libc.a` & Freestanding `libm` (`include/libc/*`, `user/libc/{libc,math,posix_ext}.cc`)**:
+  - Added standard headers (`assert.h`, `ctype.h`, `errno.h`, `inttypes.h`, `math.h`, `setjmp.h`, `signal.h`, `time.h`, `termios.h`, `ifaddrs.h`, `netdb.h`, `net/if.h`, `netinet/in.h`, `arpa/inet.h`, `sys/{types,time,mman,ipc,ioctl,param}.h`).
+  - Implemented freestanding double/float C99 `libm` (`user/libc/math.cc`), POSIX/C99 string/conversion/time/clock/select/inet/socket/signal/x86_64 `setjmp`/`longjmp` (`user/libc/posix_ext.cc`), full `vsnprintf` (width/precision/flags/floats, 32-bit-safe without `__udivdi3`/`__fixunsdfdi`), binary-safe looped `fread`/`fseek`/`ftell`/`lseek`/`fstat`/`mmap`/`munmap`, POSIX stdio fd 0/1/2 bootstrap in `_start`, SHM `read_at` for all tracked fds, and inline small `write()` (`<= 48 B`).
+- **Minimal `libSDL.a` Bridge (`include/SDL/{SDL,SDL_audio,SDL_endian}.h`, `user/libsdl/sdl.cc`)**:
+  - Bridges SDL2 video/OpenGL (`SDL_CreateWindow`, `SDL_GL_CreateContext`, `SDL_GL_SwapWindow`, `SDL_GL_GetProcAddress`), input (`SDL_PollEvent` over `/dev/kbd` & `/dev/mouse`), and audio (`SDL_OpenAudio` over `/dev/snd/pcmC0D0p`) onto `krnl` primitives.
+- **Kernel Large-ELF & VMA Fixes (`kern/elf.{h,cc}`, `kern/main.cc`, `user/sh/main.cc`)**:
+  - Raised 64-bit `kMaxElfPages` (`320`), `kMaxTaskPages` (`384`), and `g_elf_stage` / `sh` `disk_exec` (`2 MiB`).
+  - Added lazy demand-paged anonymous VMAs for large (> 512 KiB) ELF `.bss` segments and 1 MiB 64-bit user stack growth, advanced `t.mmap_next` cleanly above `elf.max_vaddr`, and relocated 64-bit `libc`/`libGL` SHM windows to `0x1018180000ULL` / `0x1018240000ULL`.
+- **Live `x86_64` QEMU Verification (Unmodified TyrQuake 0.71 `tyr-glquake` + `id1/pak0.pak`)**:
+  - Cross-compiled unmodified `tyrquake.git` (`USE_SDL=Y CD_TARGET=null USE_X86_ASM=N`) against `krnl`'s `libc.a`, `libGL.a`, and `libSDL.a` (zero source patches, zero undefined symbols, 978 KiB stripped ELF).
+  - Live-booted on `x86_64` QEMU (`nvme` + `ext2-srv` + `fb-srv`): `UDP_Init: Success`, `32.0 megabyte heap`, `Added packfile /ext2/id1/pak0.pak (339 files)`, `GL_VENDOR: krnl`, `GL_VERSION: 1.5 krnl-gl`, `ARB multitexture` + `GL Buffer Objects Enabled!`, `Sound Initialized: 16 bits @ 44100Hz`, `======= Quake Initialized =======`, `Playing demo from demo1.dem.`, rendered & swapped frames (`1280x800` screendump with 53 sampled colors) — **PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly including `libc.a`, `libGL.a`, and `libSDL.a` with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
 
 
 

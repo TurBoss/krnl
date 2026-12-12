@@ -3,26 +3,60 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
+
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define S_IFMT  0xF000u
-#define S_IFREG 0x8000u
-#define S_IFDIR 0x4000u
+#ifndef _KRNL_MODE_T_DEFINED
+#define _KRNL_MODE_T_DEFINED
+typedef uint32_t mode_t;
+#endif
+#ifndef _KRNL_TIME_T_DEFINED
+#define _KRNL_TIME_T_DEFINED
+typedef int64_t time_t;
+#endif
+
+#define S_IFMT   0xF000u
+#define S_IFREG  0x8000u
+#define S_IFDIR  0x4000u
+#define S_IFCHR  0x2000u
+#define S_IFBLK  0x6000u
+#define S_IFIFO  0x1000u
+#define S_IFLNK  0xA000u
 #define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
 #define S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
+#define S_ISCHR(m) (((m) & S_IFMT) == S_IFCHR)
+#define S_ISLNK(m) (((m) & S_IFMT) == S_IFLNK)
+
+#define S_IRWXU 0700u
+#define S_IRUSR 0400u
+#define S_IWUSR 0200u
+#define S_IXUSR 0100u
+#define S_IRWXG 0070u
+#define S_IRGRP 0040u
+#define S_IWGRP 0020u
+#define S_IXGRP 0010u
+#define S_IRWXO 0007u
+#define S_IROTH 0004u
+#define S_IWOTH 0002u
+#define S_IXOTH 0001u
 
 struct stat {
     uint32_t st_ino;
     uint32_t st_mode;
     uint32_t st_size;
     uint32_t st_blocks;
+    time_t   st_atime;
+    time_t   st_mtime;
+    time_t   st_ctime;
 };
 
 int stat(const char* path, struct stat* st);
+int fstat(int fd, struct stat* st);
+int lstat(const char* path, struct stat* st);
 int mkdir(const char* path, uint32_t mode);
 int chmod(const char* path, uint32_t mode);
 

@@ -187,9 +187,6 @@ bool load_segment(const hal::HalOps& ops,
     if (p_memsz == 0 || p_filesz > p_memsz || !checked_range(p_offset, p_filesz, elf_size)) {
         return false;
     }
-    if (p_memsz > static_cast<uint64_t>(kMaxElfPages) * static_cast<uint64_t>(Pmm::kPageSize)) {
-        return false;
-    }
 
     // Enforce W^X: reject ELF segments that are simultaneously writable and executable.
     if ((p_flags & kPfW) && (p_flags & kPfX)) {
@@ -207,6 +204,21 @@ bool load_segment(const hal::HalOps& ops,
     constexpr uint64_t kPgMask = kPgSz - 1ULL;
     if (vaddr + p_memsz < vaddr || vaddr + p_memsz + kPgMask < vaddr) return false;
     const uint64_t seg_start = vaddr & ~kPgMask, seg_end = (vaddr + p_memsz + kPgMask) & ~kPgMask;
+
+#if __SIZEOF_POINTER__ == 8
+    // Large pure zero-initialized .bss segment (> 512 KiB): defer to a demand-paged anonymous VMA.
+    if (p_filesz == 0 && (map_flags & hal::kMapExec) == 0 && res.bss_start == 0 &&
+        seg_end - seg_start > 512ULL * 1024 && seg_end - seg_start <= 64ULL * 1024 * 1024) {
+        res.bss_start = static_cast<hal::VirtAddr>(seg_start);
+        res.bss_end   = static_cast<hal::VirtAddr>(seg_end);
+        if (res.bss_end > res.max_vaddr) res.max_vaddr = res.bss_end;
+        return true;
+    }
+#endif
+
+    if (p_memsz > static_cast<uint64_t>(kMaxElfPages) * static_cast<uint64_t>(Pmm::kPageSize)) {
+        return false;
+    }
 
     for (uint64_t page_va = seg_start; page_va < seg_end; page_va += kPgSz) {
         size_t existing_idx = 0;
@@ -432,7 +444,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                        const uint8_t* elf_data,
                        size_t elf_size,
                        hal::VirtAddr pie_bias) {
-    ElfLoadResult res{false, false, 0, 0, 0, {}, {}, {}, 0};
+    ElfLoadResult res{};
     if (!elf_data || elf_size < 16) {
         return res;
     }

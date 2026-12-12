@@ -503,10 +503,18 @@ $(USER_LIB): $(LIBUSR_OBJS)
 
 $(USER_DIR)/libc.o: user/libc/libc.cc include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(LIBC_LIB): $(USER_DIR)/libc.o
-	$(AR) rcs $@ $(USER_DIR)/libc.o
+$(USER_DIR)/libc_math.o: user/libc/math.cc include/libc/math.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_posix.o
+	$(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
 $(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
@@ -1074,14 +1082,29 @@ $(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h 
 	$(CXX) $(USER_CXXFLAGS) -c user/tri3d/main.cc -o $(USER_DIR)/tri3d.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tri3d.o $(USER_LIB)
 
+USER_GL_LIB  := build/$(ARCH)/libGL.a
+USER_SDL_LIB := build/$(ARCH)/libSDL.a
+
 $(USER_DIR)/gl_ctx.o: gpu/gl/gl_ctx.cc gpu/gl/gl.h gpu/core/ir/ir.h gpu/core/util/sw_tnl.h gpu/core/state.h include/abi/drm.h include/abi/endian.h user/common/math.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gldemo.elf: user/gldemo/main.cc gpu/gl/gl.h $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_ir_ff.o $(USER_DIR)/gpu_ir_opt.o $(USER_DIR)/gpu_ir_tgsi.o $(USER_DIR)/gpu_sw_tnl.o user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_ir_ff.o $(USER_DIR)/gpu_ir_opt.o $(USER_DIR)/gpu_ir_tgsi.o $(USER_DIR)/gpu_sw_tnl.o
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $^
+
+$(USER_DIR)/sdl.o: user/libsdl/sdl.cc include/SDL/SDL.h include/SDL/SDL_audio.h include/SDL/SDL_endian.h include/GL/gl.h include/abi/input.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(USER_SDL_LIB): $(USER_DIR)/sdl.o
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $^
+
+$(USER_DIR)/gldemo.elf: user/gldemo/main.cc gpu/gl/gl.h $(USER_GL_LIB) user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_ir_ff.o $(USER_DIR)/gpu_ir_opt.o $(USER_DIR)/gpu_ir_tgsi.o $(USER_DIR)/gpu_sw_tnl.o $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_GL_LIB) $(USER_LIB)
 
 $(USER_DIR)/vk_core.o: gpu/vk/vk_core.cc gpu/vk/vulkan.h gpu/core/ir/ir.h gpu/core/util/sw_tnl.h gpu/core/state.h include/abi/drm.h include/abi/endian.h user/common/ring_client.h
 	@mkdir -p $(dir $@)

@@ -1,0 +1,334 @@
+// Minimal SDL2 bridge over krnl libGL, /dev/kbd, /dev/mouse, and /dev/snd
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "SDL/SDL.h"
+#include "GL/gl.h"
+#include "abi/input.h"
+#include "libc/fcntl.h"
+#include "libc/stdlib.h"
+#include "libc/string.h"
+#include "libc/unistd.h"
+
+struct SDL_Window {
+    int w, h;
+    Uint32 flags;
+};
+
+struct SDL_Renderer {
+    SDL_Window* win;
+};
+
+struct SDL_Texture {
+    int w, h;
+    uint32_t* pixels;
+};
+
+namespace {
+
+SDL_Window      g_win{};
+SDL_Renderer    g_ren{};
+bool            g_gl_ready = false;
+int             g_swap_interval = 0;
+SDL_bool        g_rel_mouse = SDL_FALSE;
+int             g_kbd_fd = -1;
+int             g_mouse_fd = -1;
+int             g_snd_fd = -1;
+bool            g_audio_paused = true;
+SDL_AudioSpec   g_audio_spec{};
+uint8_t         g_audio_buf[2048]{};
+bool            g_sent_focus = false;
+
+SDL_Keycode translate_krnl_key(const abi::InputEvent& ev) {
+    if (ev.ascii >= 0x20 && ev.ascii <= 0x7E) {
+        if (ev.ascii >= 'A' && ev.ascii <= 'Z') return static_cast<SDL_Keycode>(ev.ascii - 'A' + 'a');
+        return static_cast<SDL_Keycode>(ev.ascii);
+    }
+    if (ev.ascii == '\r' || ev.ascii == '\n') return SDLK_RETURN;
+    if (ev.ascii == '\b' || ev.ascii == 0x7F) return SDLK_BACKSPACE;
+    if (ev.ascii == '\t') return SDLK_TAB;
+    if (ev.ascii == 27)   return SDLK_ESCAPE;
+    switch (ev.code) {
+    case 1:   return SDLK_ESCAPE;
+    case 14:  return SDLK_BACKSPACE;
+    case 15:  return SDLK_TAB;
+    case 28:  return SDLK_RETURN;
+    case 29:  return SDLK_LCTRL;
+    case 42:  return SDLK_LSHIFT;
+    case 54:  return SDLK_RSHIFT;
+    case 56:  return SDLK_LALT;
+    case 59:  return SDLK_F1;
+    case 60:  return SDLK_F2;
+    case 61:  return SDLK_F3;
+    case 62:  return SDLK_F4;
+    case 63:  return SDLK_F5;
+    case 64:  return SDLK_F6;
+    case 65:  return SDLK_F7;
+    case 66:  return SDLK_F8;
+    case 67:  return SDLK_F9;
+    case 68:  return SDLK_F10;
+    case 71:  return SDLK_HOME;
+    case 72:  return SDLK_UP;
+    case 73:  return SDLK_PAGEUP;
+    case 75:  return SDLK_LEFT;
+    case 77:  return SDLK_RIGHT;
+    case 79:  return SDLK_END;
+    case 80:  return SDLK_DOWN;
+    case 81:  return SDLK_PAGEDOWN;
+    case 82:  return SDLK_INSERT;
+    case 83:  return SDLK_DELETE;
+    default:  return SDLK_UNKNOWN;
+    }
+}
+
+void pump_audio_slice() {
+    if (g_snd_fd < 0 || g_audio_paused || !g_audio_spec.callback) return;
+    const int n = static_cast<int>(sizeof(g_audio_buf));
+    memset(g_audio_buf, g_audio_spec.silence, sizeof(g_audio_buf));
+    g_audio_spec.callback(g_audio_spec.userdata, g_audio_buf, n);
+    (void)write(g_snd_fd, g_audio_buf, sizeof(g_audio_buf));
+}
+
+} // namespace
+
+extern "C" {
+
+int SDL_Init(Uint32 flags) {
+    return SDL_InitSubSystem(flags);
+}
+
+int SDL_InitSubSystem(Uint32 flags) {
+    if (flags & SDL_INIT_VIDEO) {
+        if (!g_gl_ready) g_gl_ready = glCreateContext();
+        if (g_kbd_fd < 0)   g_kbd_fd   = open("/dev/kbd", O_RDONLY);
+        if (g_mouse_fd < 0) g_mouse_fd = open("/dev/mouse", O_RDONLY);
+    }
+    return 0;
+}
+
+void SDL_Quit(void) {
+    SDL_CloseAudio();
+    if (g_kbd_fd >= 0)   { close(g_kbd_fd); g_kbd_fd = -1; }
+    if (g_mouse_fd >= 0) { close(g_mouse_fd); g_mouse_fd = -1; }
+    if (g_gl_ready)      { glDestroyContext(); g_gl_ready = false; }
+}
+
+const char* SDL_GetError(void) { return ""; }
+
+int SDL_GetNumVideoDisplays(void) { return 1; }
+int SDL_GetNumDisplayModes(int /*displayIndex*/) { return 2; }
+
+int SDL_GetDisplayMode(int /*displayIndex*/, int modeIndex, SDL_DisplayMode* mode) {
+    if (!mode) return -1;
+    mode->format = SDL_PIXELFORMAT_ARGB8888;
+    mode->refresh_rate = 60;
+    mode->driverdata = nullptr;
+    if (modeIndex == 0 && g_gl_ready && glGetWidth() > 0 && glGetHeight() > 0) {
+        mode->w = static_cast<int>(glGetWidth());
+        mode->h = static_cast<int>(glGetHeight());
+    } else if (modeIndex == 0) {
+        mode->w = 1280;
+        mode->h = 800;
+    } else {
+        mode->w = 640;
+        mode->h = 480;
+    }
+    return 0;
+}
+
+int SDL_GetDesktopDisplayMode(int displayIndex, SDL_DisplayMode* mode) {
+    return SDL_GetDisplayMode(displayIndex, 0, mode);
+}
+
+int SDL_GetWindowDisplayIndex(SDL_Window* /*window*/) { return 0; }
+
+SDL_PixelFormat* SDL_AllocFormat(Uint32 pixel_format) {
+    auto* f = static_cast<SDL_PixelFormat*>(calloc(1, sizeof(SDL_PixelFormat)));
+    if (!f) return nullptr;
+    f->format = pixel_format ? pixel_format : SDL_PIXELFORMAT_ARGB8888;
+    f->BitsPerPixel = 32;
+    f->BytesPerPixel = 4;
+    f->Rmask = 0x00FF0000u;
+    f->Gmask = 0x0000FF00u;
+    f->Bmask = 0x000000FFu;
+    f->Amask = 0xFF000000u;
+    return f;
+}
+
+void SDL_FreeFormat(SDL_PixelFormat* format) { free(format); }
+const char* SDL_GetPixelFormatName(Uint32 /*format*/) { return "SDL_PIXELFORMAT_ARGB8888"; }
+
+Uint32 SDL_MapRGB(const SDL_PixelFormat* /*format*/, Uint8 r, Uint8 g, Uint8 b) {
+    return 0xFF000000u | (static_cast<Uint32>(r) << 16) | (static_cast<Uint32>(g) << 8) | b;
+}
+
+SDL_Surface* SDL_CreateRGBSurfaceFrom(void* pixels, int width, int height, int depth, int pitch,
+                                      Uint32 Rmask, Uint32 Gmask, Uint32 Bmask, Uint32 Amask) {
+    auto* s = static_cast<SDL_Surface*>(calloc(1, sizeof(SDL_Surface)));
+    if (!s) return nullptr;
+    s->format = SDL_AllocFormat(SDL_PIXELFORMAT_ARGB8888);
+    if (s->format) {
+        s->format->BitsPerPixel = static_cast<Uint8>(depth);
+        s->format->BytesPerPixel = static_cast<Uint8>((depth + 7) / 8);
+        s->format->Rmask = Rmask; s->format->Gmask = Gmask;
+        s->format->Bmask = Bmask; s->format->Amask = Amask;
+    }
+    s->w = width; s->h = height; s->pitch = pitch; s->pixels = pixels;
+    return s;
+}
+
+void SDL_FreeSurface(SDL_Surface* surface) {
+    if (!surface) return;
+    if (surface->format) SDL_FreeFormat(surface->format);
+    free(surface);
+}
+
+SDL_Window* SDL_CreateWindow(const char* /*title*/, int /*x*/, int /*y*/, int w, int h, Uint32 flags) {
+    if (!g_gl_ready) g_gl_ready = glCreateContext();
+    g_win.w = (g_gl_ready && glGetWidth() > 0) ? static_cast<int>(glGetWidth()) : w;
+    g_win.h = (g_gl_ready && glGetHeight() > 0) ? static_cast<int>(glGetHeight()) : h;
+    g_win.flags = flags;
+    return &g_win;
+}
+
+void SDL_DestroyWindow(SDL_Window* /*window*/) {}
+void SDL_SetWindowIcon(SDL_Window* /*window*/, SDL_Surface* /*icon*/) {}
+
+SDL_Renderer* SDL_CreateRenderer(SDL_Window* window, int /*index*/, Uint32 /*flags*/) {
+    g_ren.win = window;
+    return &g_ren;
+}
+void SDL_DestroyRenderer(SDL_Renderer* /*renderer*/) {}
+
+int SDL_GetRendererInfo(SDL_Renderer* /*renderer*/, SDL_RendererInfo* info) {
+    if (!info) return -1;
+    memset(info, 0, sizeof(*info));
+    info->name = "krnl-drm";
+    info->num_texture_formats = 1;
+    info->texture_formats[0] = SDL_PIXELFORMAT_ARGB8888;
+    info->max_texture_width = 2048;
+    info->max_texture_height = 2048;
+    return 0;
+}
+
+SDL_Texture* SDL_CreateTexture(SDL_Renderer* /*renderer*/, Uint32 /*format*/, int /*access*/, int w, int h) {
+    auto* t = static_cast<SDL_Texture*>(calloc(1, sizeof(SDL_Texture)));
+    if (!t) return nullptr;
+    t->w = w; t->h = h;
+    t->pixels = static_cast<uint32_t*>(calloc(static_cast<size_t>(w) * static_cast<size_t>(h), 4));
+    return t;
+}
+
+int SDL_LockTexture(SDL_Texture* texture, const SDL_Rect* /*rect*/, void** pixels, int* pitch) {
+    if (!texture || !texture->pixels) return -1;
+    if (pixels) *pixels = texture->pixels;
+    if (pitch)  *pitch  = texture->w * 4;
+    return 0;
+}
+void SDL_UnlockTexture(SDL_Texture* /*texture*/) {}
+int SDL_RenderCopy(SDL_Renderer* /*renderer*/, SDL_Texture* /*texture*/,
+                   const SDL_Rect* /*srcrect*/, const SDL_Rect* /*dstrect*/) { return 0; }
+void SDL_RenderPresent(SDL_Renderer* /*renderer*/) {
+    if (g_gl_ready) glSwapBuffers(g_swap_interval != 0);
+}
+
+int SDL_GL_SetAttribute(SDL_GLattr /*attr*/, int /*value*/) { return 0; }
+
+SDL_GLContext SDL_GL_CreateContext(SDL_Window* /*window*/) {
+    if (!g_gl_ready) g_gl_ready = glCreateContext();
+    return g_gl_ready ? reinterpret_cast<SDL_GLContext>(&g_win) : nullptr;
+}
+
+void SDL_GL_DeleteContext(SDL_GLContext /*context*/) {}
+int SDL_GL_MakeCurrent(SDL_Window* /*window*/, SDL_GLContext /*context*/) { return 0; }
+int SDL_GL_SetSwapInterval(int interval) { g_swap_interval = interval; return 0; }
+
+void SDL_GL_SwapWindow(SDL_Window* /*window*/) {
+    if (g_gl_ready) glSwapBuffers(g_swap_interval != 0);
+    pump_audio_slice();
+}
+
+void* SDL_GL_GetProcAddress(const char* proc) {
+    return krnl_gl_get_proc_address(proc);
+}
+
+int SDL_PollEvent(SDL_Event* event) {
+    if (!event) return 0;
+    memset(event, 0, sizeof(*event));
+    if (!g_sent_focus) {
+        g_sent_focus = true;
+        event->type = SDL_WINDOWEVENT;
+        event->window.type = SDL_WINDOWEVENT;
+        event->window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
+        return 1;
+    }
+    if (g_kbd_fd >= 0) {
+        abi::InputEvent ev{};
+        if (read(g_kbd_fd, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev)) &&
+            ev.type == static_cast<uint16_t>(abi::InputEvType::kKey)) {
+            event->type = ev.value ? SDL_KEYDOWN : SDL_KEYUP;
+            event->key.type = event->type;
+            event->key.state = ev.value ? 1 : 0;
+            event->key.keysym.sym = translate_krnl_key(ev);
+            event->key.keysym.scancode = static_cast<SDL_Scancode>(ev.code);
+            return 1;
+        }
+    }
+    if (g_mouse_fd >= 0) {
+        abi::InputEvent ev{};
+        if (read(g_mouse_fd, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
+            if (ev.type == static_cast<uint16_t>(abi::InputEvType::kBtn)) {
+                event->type = ev.value ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+                event->button.type = event->type;
+                event->button.button = static_cast<Uint8>(ev.code == 0 ? SDL_BUTTON_LEFT
+                                                          : (ev.code == 1 ? SDL_BUTTON_RIGHT : SDL_BUTTON_MIDDLE));
+                event->button.state = ev.value ? 1 : 0;
+                return 1;
+            }
+            if (ev.type == static_cast<uint16_t>(abi::InputEvType::kRel)) {
+                if (ev.code == 2) {
+                    event->type = SDL_MOUSEWHEEL;
+                    event->wheel.type = SDL_MOUSEWHEEL;
+                    event->wheel.y = ev.value;
+                } else {
+                    event->type = SDL_MOUSEMOTION;
+                    event->motion.type = SDL_MOUSEMOTION;
+                    event->motion.xrel = (ev.code == 0) ? ev.value : 0;
+                    event->motion.yrel = (ev.code == 1) ? ev.value : 0;
+                }
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int SDL_SetRelativeMouseMode(SDL_bool enabled) { g_rel_mouse = enabled; return 0; }
+SDL_bool SDL_GetRelativeMouseMode(void) { return g_rel_mouse; }
+void SDL_WarpMouseInWindow(SDL_Window* /*window*/, int /*x*/, int /*y*/) {}
+const char* SDL_GetKeyName(SDL_Keycode /*key*/) { return ""; }
+const char* SDL_GetScancodeName(SDL_Scancode /*scancode*/) { return ""; }
+
+int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained) {
+    if (!desired) return -1;
+    g_audio_spec = *desired;
+    g_audio_spec.freq = 44100;
+    g_audio_spec.format = AUDIO_S16LSB;
+    g_audio_spec.channels = 2;
+    g_audio_spec.samples = 512;
+    g_audio_spec.silence = 0;
+    g_audio_spec.size = 2048;
+    if (obtained) *obtained = g_audio_spec;
+    g_snd_fd = open("/dev/snd/pcmC0D0p", O_WRONLY);
+    return 0;
+}
+
+void SDL_PauseAudio(int pause_on) { g_audio_paused = (pause_on != 0); }
+void SDL_LockAudio(void) {}
+void SDL_UnlockAudio(void) {}
+void SDL_CloseAudio(void) {
+    g_audio_paused = true;
+    if (g_snd_fd >= 0) { close(g_snd_fd); g_snd_fd = -1; }
+}
+
+} // extern "C"

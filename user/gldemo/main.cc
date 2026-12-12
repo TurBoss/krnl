@@ -289,8 +289,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
-        glVertexPointer(3, sizeof(GlPyrVert), reinterpret_cast<const void*>(0));
-        glColorPointer(3, sizeof(GlPyrVert), reinterpret_cast<const void*>(12));
+        glVertexPointer(3, GL_FLOAT, sizeof(GlPyrVert), reinterpret_cast<const void*>(0));
+        glColorPointer(3, GL_FLOAT, sizeof(GlPyrVert), reinterpret_cast<const void*>(12));
         glDrawRangeElements(GL_TRIANGLES, 0u, 4u, 12, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(0));
         glDisableClientState(GL_VERTEX_ARRAY);
         glDisableClientState(GL_COLOR_ARRAY);

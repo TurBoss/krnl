@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,34 +13,70 @@ extern "C" {
 
 #ifndef _KRNL_SSIZE_T_DEFINED
 #define _KRNL_SSIZE_T_DEFINED
-typedef int32_t ssize_t;
+typedef intptr_t ssize_t;
 #endif
+#ifndef _KRNL_PID_T_DEFINED
+#define _KRNL_PID_T_DEFINED
 typedef int32_t pid_t;
+#endif
+#ifndef _KRNL_OFF_T_DEFINED
+#define _KRNL_OFF_T_DEFINED
+typedef int64_t off_t;
+#endif
+#ifndef _KRNL_UID_T_DEFINED
+#define _KRNL_UID_T_DEFINED
+typedef uint32_t uid_t;
+typedef uint32_t gid_t;
+#endif
+
+#define STDIN_FILENO  0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
+
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
 
 ssize_t read(int fd, void* buf, size_t count);
 ssize_t write(int fd, const void* buf, size_t count);
 ssize_t pread(int fd, void* buf, size_t count, size_t offset);
 ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset);
+off_t   lseek(int fd, off_t offset, int whence);
 ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int flags);
 ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count, int flags);
-int close(int fd);
-int dup2(int oldfd, int newfd);
-int chdir(const char* path);
-char* getcwd(char* buf, size_t size);
-int unlink(const char* path);
-int rename(const char* oldpath, const char* newpath);
-int symlink(const char* target, const char* linkpath);
-int fsync(int fd);
-void sync(void);
-int pipe(int fds[2]);
-pid_t fork(void);
-int execv(const char* path, char* const argv[]);
-int execve(const char* path, char* const argv[], char* const envp[]);
-pid_t getpid(void);
-int kill(pid_t pid, int sig);
+int     close(int fd);
+int     dup(int oldfd);
+int     dup2(int oldfd, int newfd);
+int     isatty(int fd);
+int     access(const char* path, int mode);
+int     chdir(const char* path);
+char*   getcwd(char* buf, size_t size);
+int     unlink(const char* path);
+int     rmdir(const char* path);
+int     rename(const char* oldpath, const char* newpath);
+int     symlink(const char* target, const char* linkpath);
+int     fsync(int fd);
+void    sync(void);
+int     pipe(int fds[2]);
+pid_t   fork(void);
+int     execv(const char* path, char* const argv[]);
+int     execve(const char* path, char* const argv[], char* const envp[]);
+pid_t   getpid(void);
+uid_t   getuid(void);
+uid_t   geteuid(void);
+gid_t   getgid(void);
+int     gethostname(char* name, size_t len);
+int     kill(pid_t pid, int sig);
 unsigned int sleep(unsigned int seconds);
-int usleep(uint32_t usec);
-void _exit(int status) __attribute__((noreturn));
+int     usleep(uint32_t usec);
+void    _exit(int status) __attribute__((noreturn));
 
 #ifdef __cplusplus
 }

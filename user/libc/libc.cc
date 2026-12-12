@@ -12,6 +12,10 @@
 #include "libc/stdlib.h"
 #include "libc/stdio.h"
 #include "libc/poll.h"
+#include "libc/ctype.h"
+#include "libc/errno.h"
+#include "libc/math.h"
+#include "libc/sys/mman.h"
 #include "abi/endian.h"
 #include "../common/ring_client.h"
 
@@ -20,7 +24,9 @@ extern "C" int main(int argc, char** argv);
 struct krnl_file {
     int      fd;
     bool     eof;
+    bool     err;
     bool     is_std;
+    int      unget_ch;
     uint32_t offset;
 };
 
@@ -35,9 +41,11 @@ char* g_shm_buf = nullptr;
 int g_cons_fd = -1;
 constexpr int kMaxTrackedFds = 32;
 char g_fd_paths[kMaxTrackedFds][128]{};
+uint32_t g_fd_offsets[kMaxTrackedFds]{};
 
 void track_fd_path(int fd, const char* path) {
     if (fd < 0 || fd >= kMaxTrackedFds || !path) return;
+    g_fd_offsets[fd] = 0;
     size_t i = 0;
     while (path[i] != '\0' && i + 1 < sizeof(g_fd_paths[fd])) {
         g_fd_paths[fd][i] = path[i];
@@ -98,7 +106,7 @@ bool ensure_libc_shm() {
     const int32_t sid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 9));
     if (sid <= 0) return false;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    const uintptr_t va = 0x0000001000180000ULL;
+    const uintptr_t va = 0x0000001018180000ULL;
 #else
     const uintptr_t va = 0x10180000U;
 #endif
@@ -111,16 +119,9 @@ bool ensure_libc_shm() {
 }
 
 ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
-    if (offset == 0) {
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) {
-            r = usr::p9_read(libc_ring(), fd, buf, count);
-        }
-        if (r != abi::kErrInval) return static_cast<ssize_t>(r);
-    }
-    if (count > 0 && ensure_libc_shm()) {
-        const size_t n = (count > 2047u) ? 2047u : count;
-        g_shm_buf[0] = '\0';
+    if (count == 0) return 0;
+    if (fd >= 0 && fd < kMaxTrackedFds && g_fd_paths[fd][0] != '\0' && ensure_libc_shm()) {
+        const size_t n = (count > 2048u) ? 2048u : count;
         abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(n), 0, 2);
         sq.flags = abi::kSqeFlagShm;
         sq.aux[0] = g_shm_id;
@@ -131,10 +132,15 @@ ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
         if (r > 0) {
             const size_t cp = (static_cast<size_t>(r) < n) ? static_cast<size_t>(r) : n;
             memcpy(buf, g_shm_buf, cp);
+            return static_cast<ssize_t>(cp);
         }
-        return static_cast<ssize_t>(r);
+        if (r == 0) return 0;
     }
-    return -1;
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) {
+        r = usr::p9_read(libc_ring(), fd, buf, count);
+    }
+    return static_cast<ssize_t>(r);
 }
 
 struct SockSlot {
@@ -149,9 +155,9 @@ constexpr int kSockFdBase = 100;
 constexpr int kMaxSocks = 8;
 SockSlot g_socks[kMaxSocks];
 
-krnl_file g_stdin_obj  = {0, false, true, 0};
-krnl_file g_stdout_obj = {1, false, true, 0};
-krnl_file g_stderr_obj = {2, false, true, 0};
+krnl_file g_stdin_obj  = {0, false, false, true, -1, 0};
+krnl_file g_stdout_obj = {1, false, false, true, -1, 0};
+krnl_file g_stderr_obj = {2, false, false, true, -1, 0};
 
 char g_arg_raw[128];
 char* g_argv[16];
@@ -194,6 +200,19 @@ FILE* stderr = &g_stderr_obj;
     g_pid = static_cast<pid_t>(task_id & 0xFFFFu);
     usr::ring_init(g_ring);
     g_ring_ready = true;
+    // Ensure POSIX stdin(0)/stdout(1)/stderr(2) are bound so user open() starts at fd >= 3.
+    for (int sfd = 0; sfd < 3; ++sfd) {
+        const int32_t probe = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kWrite,
+                                                                   static_cast<uint32_t>(sfd), 0, 0, 0, 1));
+        if (probe == abi::kErrBadFd) {
+            const int32_t cfd = usr::p9_open(g_ring, "/dev/cons",
+                                             sfd == 0 ? abi::kOpenRead : abi::kOpenWrite);
+            if (cfd >= 0 && cfd != sfd) {
+                dup2(cfd, sfd);
+                close(cfd);
+            }
+        }
+    }
     int argc = 0;
     const ssize_t n = readfile(AT_FDCWD, "/proc/args", g_arg_raw, sizeof(g_arg_raw) - 1, 0);
     if (n > 0) {
@@ -273,21 +292,25 @@ int memcmp(const void* a, const void* b, size_t n) {
     return 0;
 }
 
-int open(const char* path, int flags) {
-    if (!path) return -1;
+int open(const char* path, int flags, ...) {
+    if (!path) { errno = EINVAL; return -1; }
     const uint32_t kf = to_kern_open_flags(flags);
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) {
         r = usr::p9_open(libc_ring(), path, kf);
     }
-    if (r >= 0) track_fd_path(static_cast<int>(r), path);
+    if (r >= 0) {
+        track_fd_path(static_cast<int>(r), path);
+    } else {
+        errno = ENOENT;
+    }
     return static_cast<int>(r);
 }
 
-int openat(int dirfd, const char* path, int flags) {
+int openat(int dirfd, const char* path, int flags, ...) {
     char joined[192];
     const char* resolved = resolve_dirfd_path(dirfd, path, joined, sizeof(joined));
-    if (!resolved) return -1;
+    if (!resolved) { errno = ENOENT; return -1; }
     return open(resolved, flags);
 }
 
@@ -404,8 +427,57 @@ ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count
 }
 
 ssize_t read(int fd, void* buf, size_t count) {
+    if (fd >= 0 && fd < kMaxTrackedFds && g_fd_paths[fd][0] != '\0') {
+        auto* dst = static_cast<uint8_t*>(buf);
+        size_t total = 0;
+        while (total < count) {
+            const ssize_t r = read_at(fd, dst + total, count - total, g_fd_offsets[fd]);
+            if (r <= 0) break;
+            g_fd_offsets[fd] += static_cast<uint32_t>(r);
+            total += static_cast<size_t>(r);
+            if (static_cast<size_t>(r) < 2047u && total < count) {
+                // Might be a short server chunk or EOF; loop once more only if needed for large reads.
+                if (count <= 2047u) break;
+            }
+        }
+        return static_cast<ssize_t>(total);
+    }
     return read_at(fd, buf, count, 0);
 }
+
+off_t lseek(int fd, off_t offset, int whence) {
+    if (fd < 0 || fd >= kMaxTrackedFds) { errno = EBADF; return -1; }
+    int64_t base = 0;
+    if (whence == SEEK_SET) {
+        base = 0;
+    } else if (whence == SEEK_CUR) {
+        base = static_cast<int64_t>(g_fd_offsets[fd]);
+    } else if (whence == SEEK_END) {
+        struct stat st{};
+        if (g_fd_paths[fd][0] != '\0' && stat(g_fd_paths[fd], &st) == 0) {
+            base = static_cast<int64_t>(st.st_size);
+        } else {
+            base = static_cast<int64_t>(g_fd_offsets[fd]);
+        }
+    } else {
+        errno = EINVAL;
+        return -1;
+    }
+    const int64_t np = base + offset;
+    if (np < 0) { errno = EINVAL; return -1; }
+    g_fd_offsets[fd] = static_cast<uint32_t>(np);
+    return static_cast<off_t>(np);
+}
+
+int fstat(int fd, struct stat* st) {
+    if (!st || fd < 0 || fd >= kMaxTrackedFds || g_fd_paths[fd][0] == '\0') {
+        errno = EBADF;
+        return -1;
+    }
+    return stat(g_fd_paths[fd], st);
+}
+
+int lstat(const char* path, struct stat* st) { return stat(path, st); }
 
 ssize_t pread(int fd, void* buf, size_t count, size_t offset) {
     return read_at(fd, buf, count, static_cast<uint32_t>(offset));
@@ -436,7 +508,7 @@ ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
 
 ssize_t write(int fd, const void* buf, size_t count) {
     int target_fd = fd;
-    if (count > 0 && count <= 2048u && ensure_libc_shm()) {
+    if (count > sizeof(abi::IpcMsg::data) && count <= 2048u && ensure_libc_shm()) {
         memcpy(g_shm_buf + 2048, buf, count);
         abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(target_fd), 0, static_cast<uint32_t>(count), 0, 2);
         sq.flags = abi::kSqeFlagShm;
@@ -456,14 +528,23 @@ ssize_t write(int fd, const void* buf, size_t count) {
         if (g_cons_fd < 0) {
             g_cons_fd = open("/dev/cons", O_WRONLY);
         }
-        if (g_cons_fd >= 0 && count > 0 && count <= 4096u && ensure_libc_shm()) {
-            memcpy(g_shm_buf, buf, count);
-            abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_cons_fd), 0, static_cast<uint32_t>(count), 0, 2);
-            sq.flags = abi::kSqeFlagShm;
-            sq.aux[0] = g_shm_id;
-            sq.offset = 0;
-            r = abi::kErrAgain;
-            while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+        if (g_cons_fd >= 0 && count > 0) {
+            if (count <= sizeof(abi::IpcMsg::data)) {
+                r = abi::kErrAgain;
+                while (r == abi::kErrAgain) {
+                    r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_cons_fd),
+                                                                  reinterpret_cast<uintptr_t>(buf),
+                                                                  static_cast<uint32_t>(count), 0, 2));
+                }
+            } else if (count <= 4096u && ensure_libc_shm()) {
+                memcpy(g_shm_buf, buf, count);
+                abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_cons_fd), 0, static_cast<uint32_t>(count), 0, 2);
+                sq.flags = abi::kSqeFlagShm;
+                sq.aux[0] = g_shm_id;
+                sq.offset = 0;
+                r = abi::kErrAgain;
+                while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+            }
         }
     }
     return static_cast<ssize_t>(r);
@@ -944,26 +1025,24 @@ int atoi(const char* s) {
     return neg ? -v : v;
 }
 
+static uint64_t u64_divmod(uint64_t n, uint32_t d, uint32_t* rem_out) {
+    uint64_t q = 0, r = 0;
+    for (int i = 63; i >= 0; --i) {
+        r = (r << 1) | ((n >> i) & 1ULL);
+        if (r >= d) { r -= d; q |= (1ULL << i); }
+    }
+    if (rem_out) *rem_out = static_cast<uint32_t>(r);
+    return q;
+}
+
 int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
     size_t pos = 0;
     auto emit = [&](char c) {
         if (cap > 0 && pos + 1 < cap) buf[pos] = c;
         ++pos;
     };
-    auto emit_str = [&](const char* s) {
-        if (!s) s = "(null)";
-        while (*s) emit(*s++);
-    };
-    auto emit_u = [&](uint32_t v, uint32_t base) {
-        static constexpr char kDig[] = "0123456789abcdef";
-        char tmp[16];
-        size_t n = 0;
-        if (v == 0) { emit('0'); return; }
-        while (v > 0) {
-            tmp[n++] = kDig[v % base];
-            v /= base;
-        }
-        while (n > 0) emit(tmp[--n]);
+    auto emit_pad = [&](int count, char ch) {
+        for (int k = 0; k < count; ++k) emit(ch);
     };
     for (size_t i = 0; fmt[i] != '\0'; ++i) {
         if (fmt[i] != '%') {
@@ -972,24 +1051,146 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
         }
         ++i;
         if (fmt[i] == '\0') break;
-        if (fmt[i] == 's') {
-            emit_str(va_arg(ap, const char*));
-        } else if (fmt[i] == 'd') {
-            int v = va_arg(ap, int);
-            if (v < 0) { emit('-'); emit_u(static_cast<uint32_t>(-v), 10); }
-            else emit_u(static_cast<uint32_t>(v), 10);
-        } else if (fmt[i] == 'u') {
-            emit_u(va_arg(ap, uint32_t), 10);
-        } else if (fmt[i] == 'x') {
-            emit_u(va_arg(ap, uint32_t), 16);
-        } else if (fmt[i] == 'c') {
-            emit(static_cast<char>(va_arg(ap, int)));
-        } else if (fmt[i] == '%') {
+        bool left = false, plus = false, space = false, zero = false, alt = false;
+        while (true) {
+            if (fmt[i] == '-') { left = true; ++i; }
+            else if (fmt[i] == '+') { plus = true; ++i; }
+            else if (fmt[i] == ' ') { space = true; ++i; }
+            else if (fmt[i] == '0') { zero = true; ++i; }
+            else if (fmt[i] == '#') { alt = true; ++i; }
+            else break;
+        }
+        (void)alt;
+        int width = 0;
+        if (fmt[i] == '*') { width = va_arg(ap, int); if (width < 0) { left = true; width = -width; } ++i; }
+        else while (fmt[i] >= '0' && fmt[i] <= '9') { width = width * 10 + (fmt[i++] - '0'); }
+        int prec = -1;
+        if (fmt[i] == '.') {
+            ++i;
+            prec = 0;
+            if (fmt[i] == '*') { prec = va_arg(ap, int); if (prec < 0) prec = -1; ++i; }
+            else while (fmt[i] >= '0' && fmt[i] <= '9') { prec = prec * 10 + (fmt[i++] - '0'); }
+        }
+        int lmod = 0;
+        if (fmt[i] == 'l') { lmod = 1; ++i; if (fmt[i] == 'l') { lmod = 2; ++i; } }
+        else if (fmt[i] == 'h') { ++i; if (fmt[i] == 'h') ++i; }
+        else if (fmt[i] == 'z' || fmt[i] == 't') { lmod = (sizeof(size_t) == 8) ? 2 : 0; ++i; }
+
+        const char spec = fmt[i];
+        if (spec == '\0') break;
+        if (spec == '%') {
             emit('%');
+        } else if (spec == 'c') {
+            const char ch = static_cast<char>(va_arg(ap, int));
+            if (!left && width > 1) emit_pad(width - 1, ' ');
+            emit(ch);
+            if (left && width > 1) emit_pad(width - 1, ' ');
+        } else if (spec == 's') {
+            const char* s = va_arg(ap, const char*);
+            if (!s) s = "(null)";
+            size_t len = strlen(s);
+            if (prec >= 0 && static_cast<size_t>(prec) < len) len = static_cast<size_t>(prec);
+            const int pad = (width > static_cast<int>(len)) ? (width - static_cast<int>(len)) : 0;
+            if (!left) emit_pad(pad, ' ');
+            for (size_t k = 0; k < len; ++k) emit(s[k]);
+            if (left) emit_pad(pad, ' ');
+        } else if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o' || spec == 'p') {
+            bool is_signed = (spec == 'd' || spec == 'i');
+            uint64_t uv = 0;
+            bool neg = false;
+            if (spec == 'p') {
+                uv = reinterpret_cast<uintptr_t>(va_arg(ap, void*));
+            } else if (is_signed) {
+                int64_t sv = (lmod == 2) ? va_arg(ap, long long) : (lmod == 1) ? va_arg(ap, long) : va_arg(ap, int);
+                if (sv < 0) { neg = true; uv = static_cast<uint64_t>(-sv); }
+                else uv = static_cast<uint64_t>(sv);
+            } else {
+                uv = (lmod == 2) ? va_arg(ap, unsigned long long) : (lmod == 1) ? va_arg(ap, unsigned long) : va_arg(ap, unsigned int);
+            }
+            const uint32_t base = (spec == 'x' || spec == 'X' || spec == 'p') ? 16u : (spec == 'o' ? 8u : 10u);
+            const char* digs = (spec == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
+            char tmp[32];
+            int n = 0;
+            if (uv == 0) {
+                if (prec != 0) tmp[n++] = '0';
+            } else {
+                while (uv > 0) { uint32_t rem = 0; uv = u64_divmod(uv, base, &rem); tmp[n++] = digs[rem]; }
+            }
+            const char* pfx = "";
+            if (spec == 'p') pfx = "0x";
+            else if (neg) pfx = "-";
+            else if (plus && is_signed) pfx = "+";
+            else if (space && is_signed) pfx = " ";
+            const int plen = static_cast<int>(strlen(pfx));
+            const int zpad = (prec > n) ? (prec - n) : 0;
+            const int total = plen + zpad + n;
+            const int pad = (width > total) ? (width - total) : 0;
+            if (!left && (!zero || prec >= 0)) emit_pad(pad, ' ');
+            for (int k = 0; k < plen; ++k) emit(pfx[k]);
+            if (!left && zero && prec < 0) emit_pad(pad, '0');
+            emit_pad(zpad, '0');
+            while (n > 0) emit(tmp[--n]);
+            if (left) emit_pad(pad, ' ');
+        } else if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G') {
+            double v = va_arg(ap, double);
+            char fbuf[64];
+            int fp = 0;
+            if (isnan(v)) {
+                fbuf[fp++] = 'n'; fbuf[fp++] = 'a'; fbuf[fp++] = 'n';
+            } else if (isinf(v)) {
+                if (v < 0.0) fbuf[fp++] = '-';
+                fbuf[fp++] = 'i'; fbuf[fp++] = 'n'; fbuf[fp++] = 'f';
+            } else {
+                if (v < 0.0) { fbuf[fp++] = '-'; v = -v; }
+                else if (plus) fbuf[fp++] = '+';
+                else if (space) fbuf[fp++] = ' ';
+                int p = (prec >= 0) ? prec : 6;
+                if (p > 9) p = 9;
+                uint32_t scale_i = 1u;
+                for (int k = 0; k < p; ++k) scale_i *= 10u;
+                uint32_t ipart = static_cast<uint32_t>(static_cast<int32_t>(v));
+                const double frac_d = (v - static_cast<double>(static_cast<int32_t>(ipart))) * static_cast<double>(scale_i) + 0.5;
+                uint32_t fpart = static_cast<uint32_t>(static_cast<int32_t>(frac_d));
+                if (fpart >= scale_i) { fpart -= scale_i; ++ipart; }
+                char itmp[16];
+                int in = 0;
+                uint32_t t = ipart;
+                if (t == 0) itmp[in++] = '0';
+                else while (t > 0) { itmp[in++] = static_cast<char>('0' + (t % 10u)); t /= 10u; }
+                while (in > 0 && fp < 60) fbuf[fp++] = itmp[--in];
+                if (p > 0 && fp < 60) {
+                    fbuf[fp++] = '.';
+                    char ftmp[16];
+                    uint32_t ft = fpart;
+                    for (int k = p - 1; k >= 0; --k) { ftmp[k] = static_cast<char>('0' + (ft % 10u)); ft /= 10u; }
+                    int flen = p;
+                    if (spec == 'g' || spec == 'G') {
+                        while (flen > 0 && ftmp[flen - 1] == '0') --flen;
+                        if (flen == 0) --fp; // drop trailing '.'
+                    }
+                    for (int k = 0; k < flen && fp < 62; ++k) fbuf[fp++] = ftmp[k];
+                }
+            }
+            const int pad = (width > fp) ? (width - fp) : 0;
+            if (!left) emit_pad(pad, zero ? '0' : ' ');
+            for (int k = 0; k < fp; ++k) emit(fbuf[k]);
+            if (left) emit_pad(pad, ' ');
         }
     }
     if (cap > 0) buf[(pos < cap) ? pos : (cap - 1)] = '\0';
     return static_cast<int>(pos);
+}
+
+int vsprintf(char* buf, const char* fmt, va_list ap) {
+    return vsnprintf(buf, 65536u, fmt, ap);
+}
+
+int sprintf(char* buf, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(buf, 65536u, fmt, ap);
+    va_end(ap);
+    return n;
 }
 
 int snprintf(char* buf, size_t cap, const char* fmt, ...) {
@@ -1051,12 +1252,22 @@ FILE* fopen(const char* path, const char* mode) {
     int flags = O_RDONLY;
     if (mode[0] == 'w') flags = O_WRONLY | O_CREAT | O_TRUNC;
     else if (mode[0] == 'a') flags = O_WRONLY | O_CREAT | O_APPEND;
-    else if (mode[0] == 'r' && mode[1] == '+') flags = O_RDWR;
+    else if (mode[0] == 'r' && (mode[1] == '+' || (mode[1] == 'b' && mode[2] == '+'))) flags = O_RDWR;
     const int fd = open(path, flags);
     if (fd < 0) return nullptr;
     auto* f = static_cast<krnl_file*>(calloc(1, sizeof(krnl_file)));
     if (!f) { close(fd); return nullptr; }
     f->fd = fd;
+    f->unget_ch = -1;
+    return f;
+}
+
+FILE* fdopen(int fd, const char* /*mode*/) {
+    if (fd < 0) return nullptr;
+    auto* f = static_cast<krnl_file*>(calloc(1, sizeof(krnl_file)));
+    if (!f) return nullptr;
+    f->fd = fd;
+    f->unget_ch = -1;
     return f;
 }
 
@@ -1067,37 +1278,83 @@ int fclose(FILE* stream) {
     return rc;
 }
 
+int fflush(FILE* /*stream*/) { return 0; }
+int fileno(FILE* stream) { return stream ? stream->fd : -1; }
+int setvbuf(FILE* /*stream*/, char* /*buf*/, int /*mode*/, size_t /*size*/) { return 0; }
+int feof(FILE* stream) { return (stream && stream->eof) ? 1 : 0; }
+int ferror(FILE* stream) { return (stream && stream->err) ? 1 : 0; }
+void clearerr(FILE* stream) { if (stream) { stream->eof = false; stream->err = false; } }
+
+int fseek(FILE* stream, long offset, int whence) {
+    if (!stream) return -1;
+    int64_t base = 0;
+    if (whence == SEEK_SET) base = 0;
+    else if (whence == SEEK_CUR) base = static_cast<int64_t>(stream->offset);
+    else if (whence == SEEK_END) {
+        struct stat st{};
+        if (fstat(stream->fd, &st) == 0) base = static_cast<int64_t>(st.st_size);
+        else base = static_cast<int64_t>(stream->offset);
+    } else return -1;
+    const int64_t np = base + static_cast<int64_t>(offset);
+    if (np < 0) return -1;
+    stream->offset = static_cast<uint32_t>(np);
+    stream->eof = false;
+    stream->unget_ch = -1;
+    return 0;
+}
+
+long ftell(FILE* stream) {
+    if (!stream) return -1L;
+    return static_cast<long>(stream->offset);
+}
+
+void rewind(FILE* stream) {
+    if (stream) { fseek(stream, 0, SEEK_SET); clearerr(stream); }
+}
+
 size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
-    if (!ptr || !stream || size == 0 || nmemb == 0 || stream->eof) return 0;
+    if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
     const size_t want = size * nmemb;
-    if (ensure_libc_shm()) {
-        const size_t n = (want > 4095u) ? 4095u : want;
-        g_shm_buf[0] = '\0';
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(stream->fd), 0, static_cast<uint32_t>(n), 0, 2);
-        sq.flags = abi::kSqeFlagShm;
-        sq.aux[0] = g_shm_id;
-        sq.offset = 0;
-        sq.aux[1] = stream->offset;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
-        if (r > 0) {
-            size_t got = static_cast<size_t>(r);
-            if (got > n) got = n;
-            // Clamp to actual NUL-terminated bytes if server wrote shorter string.
-            size_t actual = 0;
-            while (actual < got && g_shm_buf[actual] != '\0') ++actual;
-            if (actual == 0) { stream->eof = true; return 0; }
-            memcpy(ptr, g_shm_buf, actual);
-            stream->offset += static_cast<uint32_t>(actual);
-            return actual / size;
-        }
-        stream->eof = true;
-        return 0;
+    auto* dst = static_cast<uint8_t*>(ptr);
+    size_t done = 0;
+    if (stream->unget_ch >= 0 && done < want) {
+        dst[done++] = static_cast<uint8_t>(stream->unget_ch);
+        stream->unget_ch = -1;
     }
-    const ssize_t r = read_at(stream->fd, ptr, want, stream->offset);
-    if (r <= 0) { stream->eof = true; return 0; }
-    stream->offset += static_cast<uint32_t>(r);
-    return static_cast<size_t>(r) / size;
+    while (done < want) {
+        const ssize_t r = read_at(stream->fd, dst + done, want - done, stream->offset);
+        if (r <= 0) {
+            stream->eof = true;
+            break;
+        }
+        done += static_cast<size_t>(r);
+        stream->offset += static_cast<uint32_t>(r);
+    }
+    return done / size;
+}
+
+int fgetc(FILE* stream) {
+    unsigned char ch = 0;
+    return (fread(&ch, 1, 1, stream) == 1) ? static_cast<int>(ch) : EOF;
+}
+int getc(FILE* stream) { return fgetc(stream); }
+int getchar(void) { return fgetc(stdin); }
+int ungetc(int c, FILE* stream) {
+    if (!stream || c == EOF) return EOF;
+    stream->unget_ch = static_cast<unsigned char>(c);
+    stream->eof = false;
+    return c;
+}
+int fputc(int c, FILE* stream) {
+    const unsigned char ch = static_cast<unsigned char>(c);
+    return (fwrite(&ch, 1, 1, stream) == 1) ? static_cast<int>(ch) : EOF;
+}
+int putc(int c, FILE* stream) { return fputc(c, stream); }
+int putchar(int c) { return fputc(c, stdout); }
+int fputs(const char* s, FILE* stream) {
+    if (!s || !stream) return EOF;
+    const size_t n = strlen(s);
+    return (fwrite(s, 1, n, stream) == n) ? static_cast<int>(n) : EOF;
 }
 
 ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
@@ -1170,28 +1427,111 @@ char* fgets(char* s, int size, FILE* stream) {
     return s;
 }
 
-int fprintf(FILE* stream, const char* fmt, ...) {
-    char buf[256];
-    va_list ap;
-    va_start(ap, fmt);
+int vfprintf(FILE* stream, const char* fmt, va_list ap) {
+    char buf[1024];
     const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
     if (n <= 0) return n;
     const size_t len = (static_cast<size_t>(n) < sizeof(buf)) ? static_cast<size_t>(n) : (sizeof(buf) - 1);
     fwrite(buf, 1, len, stream);
     return n;
 }
 
-int printf(const char* fmt, ...) {
-    char buf[256];
+int fprintf(FILE* stream, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    const int n = vfprintf(stream, fmt, ap);
     va_end(ap);
-    if (n <= 0) return n;
-    const size_t len = (static_cast<size_t>(n) < sizeof(buf)) ? static_cast<size_t>(n) : (sizeof(buf) - 1);
-    write(1, buf, len);
     return n;
+}
+
+int vprintf(const char* fmt, va_list ap) {
+    return vfprintf(stdout, fmt, ap);
+}
+
+int printf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int vsscanf(const char* str, const char* fmt, va_list ap) {
+    if (!str || !fmt) return 0;
+    int assigned = 0;
+    const char* s = str;
+    for (const char* f = fmt; *f; ++f) {
+        if (isspace(static_cast<unsigned char>(*f))) {
+            while (isspace(static_cast<unsigned char>(*s))) ++s;
+            continue;
+        }
+        if (*f != '%') {
+            if (*s != *f) break;
+            ++s;
+            continue;
+        }
+        ++f;
+        if (*f == '%') { if (*s != '%') break; ++s; continue; }
+        bool is_long = false;
+        if (*f == 'l') { is_long = true; ++f; }
+        if (*f == 'd' || *f == 'i' || *f == 'u' || *f == 'x') {
+            while (isspace(static_cast<unsigned char>(*s))) ++s;
+            char* end = nullptr;
+            const int base = (*f == 'x') ? 16 : (*f == 'i' ? 0 : 10);
+            const long v = strtol(s, &end, base);
+            if (end == s) break;
+            s = end;
+            if (is_long) *va_arg(ap, long*) = v;
+            else *va_arg(ap, int*) = static_cast<int>(v);
+            ++assigned;
+        } else if (*f == 'f' || *f == 'g' || *f == 'e') {
+            while (isspace(static_cast<unsigned char>(*s))) ++s;
+            char* end = nullptr;
+            const double v = strtod(s, &end);
+            if (end == s) break;
+            s = end;
+            if (is_long) *va_arg(ap, double*) = v;
+            else *va_arg(ap, float*) = static_cast<float>(v);
+            ++assigned;
+        } else if (*f == 's') {
+            while (isspace(static_cast<unsigned char>(*s))) ++s;
+            if (*s == '\0') break;
+            char* dst = va_arg(ap, char*);
+            while (*s && !isspace(static_cast<unsigned char>(*s))) *dst++ = *s++;
+            *dst = '\0';
+            ++assigned;
+        } else if (*f == 'c') {
+            if (*s == '\0') break;
+            *va_arg(ap, char*) = *s++;
+            ++assigned;
+        }
+    }
+    return assigned;
+}
+
+int sscanf(const char* str, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsscanf(str, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int fscanf(FILE* stream, const char* fmt, ...) {
+    char line[256]{};
+    if (!fgets(line, sizeof(line), stream)) return EOF;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsscanf(line, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int remove(const char* path) { return unlink(path); }
+
+void perror(const char* s) {
+    if (s && s[0]) fprintf(stderr, "%s: %s\n", s, strerror(errno));
+    else fprintf(stderr, "%s\n", strerror(errno));
 }
 
 int puts(const char* s) {
@@ -1385,5 +1725,64 @@ unsigned int sleep(unsigned int seconds) {
     if (seconds > 0) usleep(seconds * 1000000u);
     return 0;
 }
+
+void* mmap(void* /*addr*/, size_t length, int prot, int /*flags*/, int /*fd*/, off_t /*offset*/) {
+    if (length == 0) return MAP_FAILED;
+    const size_t aligned = (length + 4095u) & ~static_cast<size_t>(4095u);
+    uint32_t kprot = 0;
+    if (prot & PROT_READ)  kprot |= abi::kProtRead;
+    if (prot & PROT_WRITE) kprot |= abi::kProtWrite;
+    if (prot & PROT_EXEC)  kprot |= abi::kProtExec;
+    uint64_t va = 0;
+    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(aligned), kprot, 250);
+    mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    if (usr::ring_call(libc_ring(), mp) != 0 || va == 0) return MAP_FAILED;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(va));
+}
+
+int munmap(void* addr, size_t length) {
+    if (!addr || length == 0) return -1;
+    const size_t aligned = (length + 4095u) & ~static_cast<size_t>(4095u);
+    abi::Sqe um = usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(addr),
+                                static_cast<uint32_t>(aligned), 0, 251);
+    return (usr::ring_call(libc_ring(), um) == 0) ? 0 : -1;
+}
+
+int mprotect(void* /*addr*/, size_t /*len*/, int /*prot*/) { return 0; }
+
+ssize_t sendto(int sockfd, const void* buf, size_t len, int flags,
+               const struct sockaddr* dest_addr, socklen_t addrlen) {
+    if (dest_addr && addrlen >= sizeof(struct sockaddr_in)) {
+        (void)connect(sockfd, dest_addr, addrlen);
+    }
+    return send(sockfd, buf, len, flags);
+}
+
+ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags,
+                 struct sockaddr* src_addr, socklen_t* addrlen) {
+    if (src_addr && addrlen && *addrlen >= sizeof(struct sockaddr_in)) {
+        memset(src_addr, 0, sizeof(struct sockaddr_in));
+        src_addr->sa_family = AF_INET;
+        *addrlen = sizeof(struct sockaddr_in);
+    }
+    return recv(sockfd, buf, len, flags);
+}
+
+int getsockname(int /*sockfd*/, struct sockaddr* addr, socklen_t* addrlen) {
+    if (addr && addrlen && *addrlen >= sizeof(struct sockaddr_in)) {
+        memset(addr, 0, sizeof(struct sockaddr_in));
+        addr->sa_family = AF_INET;
+        *addrlen = sizeof(struct sockaddr_in);
+        return 0;
+    }
+    return -1;
+}
+
+int setsockopt(int /*sockfd*/, int /*level*/, int /*optname*/, const void* /*optval*/, socklen_t /*optlen*/) { return 0; }
+int getsockopt(int /*sockfd*/, int /*level*/, int /*optname*/, void* optval, socklen_t* optlen) {
+    if (optval && optlen && *optlen >= sizeof(int)) { *static_cast<int*>(optval) = 0; *optlen = sizeof(int); }
+    return 0;
+}
+int shutdown(int /*sockfd*/, int /*how*/) { return 0; }
 
 } // extern "C"

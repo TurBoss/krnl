@@ -4376,7 +4376,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
             sr = usr::ring_call(ring, sq);
         }
-        size_t total = (sr == 0 && st.kind == 1 && st.size <= 524288) ? st.size : 0;
+        size_t total = (sr == 0 && st.kind == 1 && st.size <= 2097152) ? st.size : 0;
         const size_t map_len = (total + 4095u) & ~size_t(4095u);
         uint64_t mapped_va = 0;
         if (total >= 52) {
