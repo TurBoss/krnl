@@ -15,13 +15,14 @@ uintptr_t shm_va_base() {
 }
 
 constexpr size_t kMaxMappedShm = 64;
+constexpr uintptr_t kShmSlotStride = 0x40000u; // 256 KiB per SHM slot (supports multi-page client SHMs)
 uintptr_t g_shm_va[kMaxMappedShm];
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
     if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * 4096;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
+        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * kShmSlotStride;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 0, 0, 200)) != 0) {
             return nullptr;
         }
         g_shm_va[shm_id] = va;
@@ -40,7 +41,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr uint32_t kRamdiskBaseSec = 64;
     constexpr uint32_t kRamdiskSectors = 448; // 224 KiB demand-zero fallback RAM disk for non-VirtIO targets
     if (!dev) {
-        const uintptr_t rd_va = shm_va_base() + 0x40000u;
+        const uintptr_t rd_va = shm_va_base() + kMaxMappedShm * kShmSlotStride;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, rd_va,
                                                kRamdiskSectors * 512u,
                                                abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 107)) == 0) {
@@ -165,7 +166,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
                         bool done_direct = false;
                         // Zero-copy direct-DMA fast path with 2-request doorbell batching.
-                        if (dev && (msg.len & 511u) == 0 && msg.len <= 4096u) {
+                        if (dev && dev->io_direct_batch && (msg.len & 511u) == 0 && msg.len <= 4096u) {
                             uint64_t shm_pa = 0;
                             abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, msg.shm_id, 0, msg.len, 1, 110);
                             pin.offset = msg.shm_offset;

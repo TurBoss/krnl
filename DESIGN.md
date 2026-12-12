@@ -223,6 +223,24 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Supports compatibility (`0x1F0`/`0x170`) and PCI native-mode channels, `IDENTIFY DEVICE` across Primary/Secondary Master/Slave (skipping ATAPI optical drives and preferring non-FAT data disks over a read-only UEFI FAT ESP), LBA28 + LBA48 addressing, **zero-copy Bus Master IDE (BMIDE BAR4) DMA** (`io_direct_batch` + single-sector DMA), and automatic PIO fallback.
   - Verified on `x86_64` QEMU: both **PATA BMIDE DMA** (`if=ide,index=1`) and **AHCI** (`ich9-ahci`) mounted `/fs`, persisted file writes to raw disk images, and read them back cleanly (**PASS**).
 
+---
+
+## 8. Unified SCSI Mid-Layer & 4 Native SCSI HBA Drivers (`blk/scsi/`)
+
+- **Shared SCSI CDB Mid-Layer (`blk/scsi/scsi.h`, `blk/scsi/scsi_core.cc`)**:
+  - HBA-agnostic `ScsiHba` interface (`exec_cdb(hba, ring, target, lun, cdb, cdb_len, dir, buf, buf_len, out_status)`) that attaches any SCSI HBA directly to `blk-srv` as a `BlkDev`.
+  - Automatic SCSI bus scan across targets (`0..max_targets-1`, skipping `host_id`): `INQUIRY` (36 B, filtering for Direct-Access Block Devices `PDT=0x00`), `TEST UNIT READY` + automatic `CHECK CONDITION` → `REQUEST SENSE` (18 B) Unit Attention clearing, `READ CAPACITY(10)` (big-endian `last_lba` / `block_size`), and `READ(10)` / `WRITE(10)`.
+  - Fixed multi-page client SHM mapping in `blk/blk-srv/main.cc` (`kShmMap` with `len = 0` and 256 KiB slot stride) so `ext2-srv` multi-page buffer caches work seamlessly with both zero-copy (`io_direct_batch`) and CDB-backed (`read_sector`/`write_sector`) block drivers.
+- **4 Native SCSI HBA Drivers (`blk/scsi/`, wired into `blk/drivers/probe.cc` and `kern/main.cc` PCI BAR1 MMIO mapping)**:
+  1. **`virtio-scsi-pci` (`blk/scsi/virtio_scsi.cc`, `1af4:1048` / `1af4:1004`)**: VirtIO 1.0 modern PCI transport (`requestq` vq 2, 16-KiB DMA ring + `VirtioScsiReqHeader` / `VirtioScsiRespHeader` + 4 KiB bounce buffer, `io_direct_batch`-free clean CDB dispatch).
+  2. **Classic ESP / NCR 53C9x (`blk/scsi/esp.cc`, AMD Am53C974 / Tekram DC-390 `1022:2020`, BAR0 I/O)**: Full classic ESP state machine (`SELECT_ATN` + `IDENTIFY`, PIO FIFO for CDB/status/msg, PCI Bus Master DMA for `DATA_IN`/`DATA_OUT` transfers via `0x40..0x5F` DMA engine).
+  3. **Symbios Logic / NCR 53C8xx (`blk/scsi/lsi53c8xx.cc`, 53C810 / 53C875 / 53C895A, PCI vendor `0x1000`, BAR1 MMIO)**: Endian-clean SCRIPTS DMA engine with dynamic phase-dispatch loop (`JUMP WHEN DATA_IN/OUT / STATUS / MSG_IN`) and full **Disconnect / Reselect** (`0x04` Disconnect → `WAIT DISCONNECT` → `WAIT RESELECT` → `IDENTIFY` → resume) for asynchronous disk I/O; explicit `DMODE (0x38) = 0x00` (PCI Memory space for both DMA source & destination) and `DCNTL (0x3B) = 0x01`.
+  4. **Adaptec AHA-2940 / AIC-78xx (`blk/scsi/aic7xxx.cc`, PCI vendors `0x9004` / `0x9005`, BAR1 MMIO)**: Sequencer pause/reset (`HCNTRL` / `SEQCTL`), SCSI bus arbitration/selection (`SCSISEQ`), phase-driven PIO state machine (`SSTAT1` / `SCSIDATL` / `SXFRCTL0`) targeting real Adaptec AHA-2940 / AIC-7850/7870/7880/789x hardware.
+- **Verification (`x86_64` QEMU + `ppc` big-endian build)**:
+  - Both `x86_64` and `ppc` compile cleanly with `-Wall -Wextra -Werror`.
+  - Live `x86_64` QEMU end-to-end persistence tests (boot `/fs/etc/motd`, mount `ext2`, write marker file, `cat` readback, `sync`, verify bytes persisted in raw host disk image): **3/3 PASS** (`virtio-scsi-pci`, `am53c974`, `lsi53c895a`).
+
+
 
 
 

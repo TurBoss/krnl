@@ -1,4 +1,5 @@
 #include "drivers/blk_drv.h"
+#include "scsi/scsi.h"
 
 namespace blk {
 namespace {
@@ -12,6 +13,8 @@ struct PciBlkDriverEntry {
 constexpr PciBlkDriverEntry kPciBlkDrivers[] = {
     {abi::kPciVendVirtio, abi::kPciDevVirtioBlkLegacy, probe_virtio_blk_pci},
     {abi::kPciVendVirtio, abi::kPciDevVirtioBlkModern, probe_virtio_blk_pci},
+    {abi::kPciVendVirtio, 0x1004u,                     scsi::probe_virtio_scsi_pci},
+    {abi::kPciVendVirtio, 0x1048u,                     scsi::probe_virtio_scsi_pci},
     {abi::kPciVendIntel,  abi::kPciDevIntelIch9Ahci,   probe_ahci_pci},
     {0x1B36u,             0x0010u,                     probe_nvme_pci},
 };
@@ -115,6 +118,15 @@ BlkDev* probe_blk(abi::IoRing& ring) {
             abi::PciDevInfo pinfo{};
             if (map_bdf(ln, &pinfo)) {
                 if (BlkDev* d = probe_ahci_pci(ring, pinfo)) return d;
+            }
+        }
+        // Class-based SCSI HBA discovery (cls=01:00: ESP/Am53C974, Symbios 53C8xx, Adaptec AHA-2940).
+        if (match_cls(ln, ll, "cls=01:00")) {
+            abi::PciDevInfo pinfo{};
+            if (map_bdf(ln, &pinfo)) {
+                if (BlkDev* d = scsi::probe_esp_pci(ring, pinfo)) return d;
+                if (BlkDev* d = scsi::probe_lsi53c8xx_pci(ring, pinfo)) return d;
+                if (BlkDev* d = scsi::probe_aic7xxx_pci(ring, pinfo)) return d;
             }
         }
     }

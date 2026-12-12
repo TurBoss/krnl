@@ -2955,6 +2955,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.virtio     = d.virtio;
                 const bool is_ahci = (d.cls == abi::kPciClassStorage && d.sub == 0x06u && d.bar5_addr != 0);
                 const bool is_pata = (d.cls == abi::kPciClassStorage && d.sub == 0x01u);
+                const bool is_scsi_mmio = (!d.virtio.valid && d.cls == abi::kPciClassStorage && d.sub == 0x00u && d.bar0_is_io && d.bar1_addr != 0);
                 const bool is_rtl_mmio = (d.vendor == abi::kPciVendRealtek && d.bar0_is_io && d.bar2_addr != 0);
                 const bool is_uhci = (d.cls == abi::kPciClassSerial && d.sub == 0x03u && d.prog_if == 0x00u && d.bar4_addr != 0);
                 const uint64_t virtio_bar = d.virtio.valid
@@ -2965,10 +2966,11 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     : 0ull;
                 const uint64_t map_bar = is_ahci ? d.bar5_addr
                     : (is_rtl_mmio ? d.bar2_addr
-                        : (virtio_bar != 0 ? virtio_bar : (!d.bar0_is_io ? static_cast<uint64_t>(d.bar0_addr) : 0ull)));
+                        : (is_scsi_mmio ? d.bar1_addr
+                            : (virtio_bar != 0 ? virtio_bar : (!d.bar0_is_io ? static_cast<uint64_t>(d.bar0_addr) : 0ull))));
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
-                    const uint32_t need = (is_rtl_mmio || is_uhci || is_pata) ? 0x07u
+                    const uint32_t need = (is_rtl_mmio || is_scsi_mmio || is_uhci || is_pata) ? 0x07u
                         : (0x04u | ((d.bar0_is_io && !is_ahci) ? 0x01u : 0x02u));
                     const uint32_t next_cs = (cs | need) & ~(1u << 10);
                     if (next_cs != cs) {
