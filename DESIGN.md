@@ -266,7 +266,8 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 - **33 POSIX User Tools Replaced with `rivr/tests/tools/*.rv`**:
   - Replaced `user/ext2bin/` C++ implementations in `Makefile` (`RIVR_TOOLS`, compiled with `-Os`) with 33 native `rivr/tests/tools/*.rv` utilities: `cat`, `chmod`, `cp`, `cut`, `du`, `echo`, `ed`, `false`, `find`, `grep`, `head`, `hexdump`, `kill`, `ln`, `ls`, `mkdir`, `mv`, `rm`, `rmdir`, `sleep`, `sort`, `stat`, `sync`, `tail`, `tar`, `tee`, `touch`, `tr`, `tree`, `true`, `uname`, `uniq`, `wc` (retaining 13 `krnl`-specific `/proc`/`/net`/`/dev/pci` utilities in `user/ext2bin/`).
   - Upgraded `kern/main.cc` `spawn_elf_bytes()` to allocate a 16 KiB (4-page) user stack, lay out a standard SysV `argc`/`argv` initial stack frame, and enlarge `g_elf_stage` (and `user/sh/main.cc` ELF load cap) to 160 KiB; bumped `ext2.img` to 4 MiB (`disk.img` to 5 MiB).
-  - Extended `rivr/lib/sys/krnl.rv` with lazy 4 KiB SHM I/O, per-fd offset & `kStat`-backed file size/EOF tracking, pipe-aware `stdout`/`stderr` fallback to `/dev/cons`, and native batched 3-SQE `krnl_readfile` / `krnl_writefile` (`kOpen` → `kRead`/`kWrite` → `kClose` in one `sys_ring_enter`) + 4-SQE `krnl_ctl_query` (`kOpen(RW)` → `kWrite` → `kRead(SHM)` → `kClose`).
+  - Extended `rivr/lib/sys/krnl.rv` with lazy 4 KiB SHM I/O, per-fd offset & `kStat`-backed file size/EOF tracking, pipe-aware `stdout`/`stderr` fallback to `/dev/cons`, binary-safe 4-SQE `krnl_readfile` (`kStat` → `kOpen` → `kRead(SHM)` → `kClose` in one `sys_ring_enter`, with streaming fallback >2048 B), 3-SQE `krnl_writefile` (`kOpen(O_WRONLY|O_CREAT|O_TRUNC)` → `kWrite` → `kClose`, with 0-byte & >2048 B fallback), and 4-SQE `krnl_ctl_query` (`kOpen(RW)` → `kWrite` → `kRead(SHM)` → `kClose`).
+  - Added portable `std.io::readfile` / `std.io::writefile` in `rivr/lib/std/io.rv` (with native batched `krnl` override in `rivr/lib/krnl/std/io.rv`) and wired fast paths directly into `rivr/tests/tools/{cat,wc,cp,ed,uptime}.rv` (`cat`/`wc` 1-syscall small-file read, `cp` 2-syscall small-file copy via `readfile` + `writefile`, `ed` 1-syscall small-file write, `uptime` `/proc/*` `readfile`).
   - Wired all 6 feature-parity hooks in `rivr/lib/krnl/std/{fs,sys,proc,io}.rv` + per-target `KRNL_ARCH` in `rivr/lib/sys/*-krnl.rv`:
     1. `ln -s` / `ln` (`symlink` & hard `link` via `/ext2/.ctl` & `/fs/ctl`),
     2. `chmod` (real ext2/fs permissions via `/ext2/.ctl` & `/fs/ctl`),
@@ -274,7 +275,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
     4. `stat` / `touch` (real `mode`, `nlink`, `size`, `mtime` via batched 4-SQE `krnl_ctl_query` to `/ext2/.ctl`),
     5. `uname -m` (exact per-arch `KRNL_ARCH`: `x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `mips64`),
     6. `find -exec` (real `std.proc::spawn()` via `kSpawnElfBuf` + `kWait`).
-  - **Live `x86_64` QEMU Verification**: 14/14 core Unix tools + 6/6 parity features (`ln -s`, `ln` hard link with `Links: 2`, `chmod 0751`, `stat` showing `0751`, `sync`, `touch`, `uname -m` → `x86_64`, and `find /ext2/etc -name hello.txt -exec /ext2/bin/wc {} +` → `0 5 27 /ext2/etc/hello.txt`) all **PASS**.
+  - **Verification**: 5/5 upstream `rivr` host test suites (`cat`, `wc`, `cp`, `ed`, `uptime`) **PASS**; live `x86_64` QEMU verified 14/14 core Unix tools, 6/6 parity features, and batched `readfile`/`writefile` end-to-end (`cat`, `wc`, `cp /ext2/etc/hello.txt /ext2/etc/copy.txt`, `cat`/`wc`/`stat` on `copy.txt` → `27` bytes, `0 5 27`) — all **PASS**.
 
 
 
