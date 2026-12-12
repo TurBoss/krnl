@@ -54,25 +54,19 @@ uint8_t* g_tftp_disk = nullptr;
 bool g_use_mem_disk = false;
 char g_ctl_resp[96] = "ok\n";
 
-int32_t g_rtc_fd = -1;
-
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
-    if (g_rtc_fd < 0) {
-        g_rtc_fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenRead);
-        if (g_rtc_fd < 0) return 1767225600u;
-    }
-    char buf[48]{};
-    const int32_t n = usr::p9_read(ring, g_rtc_fd, buf, sizeof(buf) - 1);
-    if (n <= 6) return 1767225600u;
+    const int32_t fd = usr::p9_open(ring, "/proc/rtc", abi::kOpenRead);
+    if (fd < 0) return 1767225600u;
+    char buf[32]{};
+    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 206));
+    if (n <= 0) return 1767225600u;
     buf[n] = '\0';
-    if (buf[0] == 'e' && buf[1] == 'p' && buf[2] == 'o' && buf[3] == 'c' && buf[4] == 'h' && buf[5] == '=') {
-        uint32_t v = 0;
-        for (size_t i = 6; buf[i] >= '0' && buf[i] <= '9'; ++i) {
-            v = v * 10u + static_cast<uint32_t>(buf[i] - '0');
-        }
-        if (v > 0) return v;
+    uint32_t v = 0;
+    for (size_t i = 0; buf[i] >= '0' && buf[i] <= '9'; ++i) {
+        v = v * 10u + static_cast<uint32_t>(buf[i] - '0');
     }
-    return 1767225600u;
+    return (v > 0) ? v : 1767225600u;
 }
 
 bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* shm_buf,

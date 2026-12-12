@@ -702,11 +702,20 @@ struct Fat32Fs {
         return pos;
     }
 
-    bool update_entry(const DirEntryLoc& loc) {
+    bool update_entry(const DirEntryLoc& loc, uint16_t fat_date = 0, uint16_t fat_time = 0) {
         size_t slot = 0;
         uint8_t* p = sec_get(loc.entry_sec, &slot);
         if (!p) return false;
         uint8_t* e = p + loc.entry_off;
+        if (fat_date != 0) {
+            if (rd_le16(e + 16) == 0) {
+                wr_le16(e + 14, fat_time); // DIR_CrtTime
+                wr_le16(e + 16, fat_date); // DIR_CrtDate
+            }
+            wr_le16(e + 18, fat_date); // DIR_LstAccDate
+            wr_le16(e + 22, fat_time); // DIR_WrtTime
+            wr_le16(e + 24, fat_date); // DIR_WrtDate
+        }
         wr_le16(e + 20, static_cast<uint16_t>((loc.first_clus >> 16) & 0xFFFFu));
         wr_le16(e + 26, static_cast<uint16_t>(loc.first_clus & 0xFFFFu));
         wr_le32(e + 28, loc.size);
@@ -714,6 +723,42 @@ struct Fat32Fs {
         return true;
     }
 };
+
+void read_rtc_fat_datetime(abi::IoRing& ring, uint16_t* out_date, uint16_t* out_time) {
+    *out_date = 0; *out_time = 0;
+    const int32_t fd = usr::p9_open(ring, "/proc/rtc", abi::kOpenRead);
+    if (fd < 0) return;
+    char buf[32]{};
+    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 206));
+    if (n <= 0) return;
+    uint64_t secs = 0;
+    for (int32_t i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; ++i) {
+        secs = secs * 10ULL + static_cast<uint64_t>(buf[i] - '0');
+    }
+    if (secs < 315532800ULL) return; // < 1980-01-01
+    uint32_t tod = 0;
+    const uint64_t days = abi::divmod_u64_u32(secs, 86400u, &tod);
+    const uint32_t hh = tod / 3600u;
+    const uint32_t mm = (tod % 3600u) / 60u;
+    const uint32_t ss = tod % 60u;
+    // Civil from days (Howard Hinnant, 32-bit unsigned safe for 1980..2107)
+    const uint32_t z = static_cast<uint32_t>(days) + 719468u;
+    const uint32_t era = z / 146097u;
+    const uint32_t doe = z - era * 146097u;
+    const uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    uint32_t y = yoe + era * 400u;
+    const uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    const uint32_t mp = (5u * doy + 2u) / 153u;
+    const uint32_t d = doy - (153u * mp + 2u) / 5u + 1u;
+    const uint32_t m = mp + (mp < 10u ? 3u : static_cast<uint32_t>(-9));
+    if (m <= 2u) ++y;
+    if (y >= 1980u && y <= 2107u) {
+        *out_date = static_cast<uint16_t>((((y - 1980u) & 0x7Fu) << 9) |
+                                          ((m & 0x0Fu) << 5) | (d & 0x1Fu));
+        *out_time = static_cast<uint16_t>(((hh & 0x1Fu) << 11) | ((mm & 0x3Fu) << 5) | ((ss >> 1) & 0x1Fu));
+    }
+}
 
 struct OpenFid {
     bool used;
@@ -840,7 +885,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (loc.first_clus >= 2u) fs.free_chain(loc.first_clus);
                         loc.first_clus = 0;
                         loc.size = 0;
-                        fs.update_entry(loc);
+                        uint16_t fdate = 0, ftime = 0;
+                        read_rtc_fat_datetime(ring, &fdate, &ftime);
+                        fs.update_entry(loc, fdate, ftime);
                     }
                     int32_t slot = -1;
                     for (size_t i = 0; i < kMaxFids; ++i) {
@@ -1003,7 +1050,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (foff + static_cast<uint32_t>(written) > f.loc.size) {
                     f.loc.size = foff + static_cast<uint32_t>(written);
                 }
-                fs.update_entry(f.loc);
+                uint16_t fdate = 0, ftime = 0;
+                read_rtc_fat_datetime(ring, &fdate, &ftime);
+                fs.update_entry(f.loc, fdate, ftime);
                 if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(written);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {

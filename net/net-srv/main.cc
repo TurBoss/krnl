@@ -2033,7 +2033,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (!is_udp && table[id].wire_tcp && ok &&
                                 (table[id].is_v6 ? dev.ip6_gw_ready : gw_ready) &&
                                 table[id].state == ConnState::kEstablished && table[id].rx_len < msg.len) {
-                                for (int poll = 0; poll < 2 && table[id].rx_len < msg.len; ++poll) {
+                                for (int poll = 0; poll < 16 && table[id].rx_len < msg.len; ++poll) {
                                     const size_t rx_avail = (sizeof(table[id].rx_buf) - 1 > table[id].rx_len)
                                         ? (sizeof(table[id].rx_buf) - 1 - table[id].rx_len) : 0u;
                                     if (rx_avail == 0) break;

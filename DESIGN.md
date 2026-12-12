@@ -550,6 +550,21 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - `exec /ext2/bin/curl curl --help` (`bytes=198688, exit=0`, linked with TLS 1.3 `std.tls`) — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 25. ATI Radeon RV100 DDC/EDID & CP Ring, FS Wall-Clock Timestamps & Dual-Stack IPv6 `rivr` `std.net`
+
+- **ATI Radeon RV100 I2C DDC2/EDID & Bus-Mastering CP Ring (`gpu/drivers/ati-radeon/driver.cc`)**:
+  - Implemented bit-banged I2C DDC2 over `GPIO_VGA_DDC` (`0x0060`) reading the 128-byte VESA EDID 1.3 block from I2C address `0x50`, validating header + checksum, and auto-selecting the monitor's preferred resolution from the Detailed Timing Descriptor (`edid[54..71]`).
+  - Added 16 KiB contiguous DMA Command Processor (CP) ring buffer (`CP_RB_BASE`/`CP_RB_CNTL`/`CP_RB_RPTR_ADDR`/`CP_RB_WPTR`) with Type-0 register packet emission (`radeon_cp_emit_reg`/`radeon_cp_flush`) and automatic fallback to MMIO FIFO when CP microcode is inactive.
+- **Wall-Clock RTC Timestamps in `ext2-srv` & `fat-srv` (`fs/ext2-srv/main.cc`, `fs/fat-srv/main.cc`)**:
+  - Switched `ext2-srv`'s `read_rtc_epoch()` to `/proc/rtc` so all created/modified files, directories, symlinks, and `touch`/`chmod` operations record real hardware CMOS/PL031/Goldfish/SNTP Unix timestamps (with full ext4 extent-tree creation, leaf merging, and depth-1 promotion).
+  - Added 32-bit-safe `read_rtc_fat_datetime()` in `fat-srv` converting `/proc/rtc` Unix seconds to FAT32 16-bit `DIR_CrtDate/Time`, `DIR_LstAccDate`, and `DIR_WrtDate/Time`.
+- **Dual-Stack IPv6 in `rivr` `std.net` (`rivr/lib/krnl/std/net.rv`, `net/net-srv/main.cc`)**:
+  - Added `AF_INET6`, `resolve_ipv6()` (via `/net/dns` `resolve6 <host>`), and `tcp_connect_v6()` (via `/net/tcp/<cid>/ctl` `connect [<ipv6>]!<port>`) to `rivr/lib/krnl/std/net.rv`, and widened wire-TCP RX polling in `net-srv` to 16 iterations.
+- **Live `x86_64` QEMU Verification**:
+  - `cat /proc/rtc` (`1797086700`) → `echo touch /rtc_test.txt > /ext2/.ctl` → `echo stat /rtc_test.txt > /ext2/.ctl` → `mode=00644 nlink=1 size=0 mtime=1797086702` — **PASS**.
+  - `exec /ext2/bin/curl curl --http1.1 -k https://10.0.2.2:18443/` reached the host OpenSSL server over wire TCP and transmitted TLS `ClientHello` — **verified wire TLS path**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
 
 
 

@@ -17,6 +17,7 @@ constexpr uintptr_t kRegCrtcGenCntl       = 0x0050;
 constexpr uintptr_t kRegCrtcExtCntl       = 0x0054;
 constexpr uintptr_t kRegDacCntl           = 0x0058;
 constexpr uintptr_t kRegCrtcStatus        = 0x005C;
+constexpr uintptr_t kRegGpioVgaDdc        = 0x0060;
 constexpr uintptr_t kRegPaletteIndex      = 0x00B0;
 constexpr uintptr_t kRegPaletteData       = 0x00B4;
 constexpr uintptr_t kRegConfigMemSize     = 0x00F8;
@@ -43,6 +44,23 @@ constexpr uintptr_t kRegCurClr1           = 0x0270;
 
 constexpr uintptr_t kRegSurfaceCntl       = 0x0B00;
 constexpr uintptr_t kRegRbbmStatus        = 0x0E40;
+
+// Command Processor (CP) Bus-Mastering Ring Buffer Registers (R100/RV100)
+constexpr uintptr_t kRegCpRbBase          = 0x0700;
+constexpr uintptr_t kRegCpRbCntl          = 0x0704;
+constexpr uintptr_t kRegCpRbRptrAddr      = 0x070C;
+constexpr uintptr_t kRegCpRbRptr          = 0x0710;
+constexpr uintptr_t kRegCpRbWptr          = 0x0714;
+constexpr uintptr_t kRegCpCsqCntl         = 0x0740;
+constexpr uint32_t  kCpRingDwords         = 2048u; // 8 KiB ring buffer (power of 2)
+
+uintptr_t radeon_dma_va_base() {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    return 0x00000010001E0000ULL;
+#else
+    return 0x101E0000U;
+#endif
+}
 
 // 2D GUI Engine Registers (R100/RV100/RV200)
 constexpr uintptr_t kRegSrcPitchOffset    = 0x1428;
@@ -160,6 +178,13 @@ struct RadeonDev {
     // 3D pipeline state (blend / scissor / depth func)
     uint32_t  state_flags = 0u;
     uint32_t  sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
+    // Bus-mastering CP ring buffer (8 KiB ring + 4B RPTR writeback in 16 KiB DMA)
+    bool      cp_enabled = false;
+    uintptr_t cp_dma_va = 0;
+    uint32_t  cp_dma_pa = 0;
+    uint32_t  cp_wptr = 0;
+    // EDID preferred mode (0 if no DDC monitor responded)
+    uint32_t  edid_w = 0, edid_h = 0;
 };
 
 RadeonDev g_radeon{};
@@ -172,6 +197,121 @@ inline uint32_t r32(uintptr_t mmio, uintptr_t off) {
 inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
     rad_mb();
+}
+
+// --- I2C Bit-Banged DDC2 / VESA EDID 1.3 Probing (GPIO_VGA_DDC = 0x0060) ---
+void ddc_delay(uintptr_t mmio) {
+    for (int i = 0; i < 64; ++i) (void)r32(mmio, kRegGpioVgaDdc);
+}
+
+void ddc_set(uintptr_t mmio, bool sda_hi, bool scl_hi) {
+    // Active-low open-drain: EN=1 drives 0, EN=0 releases line high (pull-up).
+    uint32_t v = (1u << 24) | (1u << 25); // GPIO_MASK_0 | GPIO_MASK_1
+    if (!sda_hi) v |= (1u << 16);
+    if (!scl_hi) v |= (1u << 17);
+    w32(mmio, kRegGpioVgaDdc, v);
+    ddc_delay(mmio);
+}
+
+bool ddc_get_sda(uintptr_t mmio) {
+    return (r32(mmio, kRegGpioVgaDdc) & (1u << 8)) != 0u;
+}
+
+bool ddc_write_byte(uintptr_t mmio, uint8_t b) {
+    for (int i = 7; i >= 0; --i) {
+        const bool bit = ((b >> i) & 1u) != 0u;
+        ddc_set(mmio, bit, false);
+        ddc_set(mmio, bit, true);
+        ddc_set(mmio, bit, false);
+    }
+    ddc_set(mmio, true, false);
+    ddc_set(mmio, true, true);
+    const bool ack = !ddc_get_sda(mmio);
+    ddc_set(mmio, true, false);
+    return ack;
+}
+
+uint8_t ddc_read_byte(uintptr_t mmio, bool ack) {
+    uint8_t b = 0;
+    ddc_set(mmio, true, false);
+    for (int i = 7; i >= 0; --i) {
+        ddc_set(mmio, true, true);
+        if (ddc_get_sda(mmio)) b |= static_cast<uint8_t>(1u << i);
+        ddc_set(mmio, true, false);
+    }
+    ddc_set(mmio, !ack, false);
+    ddc_set(mmio, !ack, true);
+    ddc_set(mmio, !ack, false);
+    ddc_set(mmio, true, false);
+    return b;
+}
+
+bool radeon_read_edid(uintptr_t mmio, uint32_t* out_w, uint32_t* out_h) {
+    // I2C Start -> Write 0xA0 -> Offset 0x00 -> Repeated Start -> Read 0xA1 x 128B -> Stop
+    ddc_set(mmio, true, true);
+    ddc_set(mmio, false, true);
+    ddc_set(mmio, false, false);
+    if (!ddc_write_byte(mmio, 0xA0u) || !ddc_write_byte(mmio, 0x00u)) {
+        ddc_set(mmio, false, true);
+        ddc_set(mmio, true, true);
+        return false;
+    }
+    ddc_set(mmio, true, true);
+    ddc_set(mmio, false, true);
+    ddc_set(mmio, false, false);
+    if (!ddc_write_byte(mmio, 0xA1u)) {
+        ddc_set(mmio, false, true);
+        ddc_set(mmio, true, true);
+        return false;
+    }
+    uint8_t edid[128]{};
+    uint8_t csum = 0;
+    for (size_t i = 0; i < 128u; ++i) {
+        edid[i] = ddc_read_byte(mmio, i < 127u);
+        csum = static_cast<uint8_t>(csum + edid[i]);
+    }
+    ddc_set(mmio, false, true);
+    ddc_set(mmio, true, true);
+
+    static constexpr uint8_t kEdidHdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    for (size_t i = 0; i < 8u; ++i) if (edid[i] != kEdidHdr[i]) return false;
+    if (csum != 0u) return false;
+
+    // Preferred Detailed Timing Descriptor at bytes 54..71
+    const uint16_t pclk = static_cast<uint16_t>(edid[54] | (static_cast<uint16_t>(edid[55]) << 8));
+    if (pclk == 0u) return false;
+    const uint32_t hact = static_cast<uint32_t>(edid[56]) | (static_cast<uint32_t>(edid[58] & 0xF0u) << 4);
+    const uint32_t vact = static_cast<uint32_t>(edid[59]) | (static_cast<uint32_t>(edid[61] & 0xF0u) << 4);
+    if (hact < 640u || vact < 480u) return false;
+    if (out_w) *out_w = hact;
+    if (out_h) *out_h = vact;
+    return true;
+}
+
+// --- Bus-Mastering Command Processor (CP) Type-0 Packet Emission ---
+void radeon_cp_emit_reg(RadeonDev* r, uintptr_t reg, uint32_t val) {
+    if (!r->cp_enabled) {
+        w32(r->mmio, reg, val);
+        return;
+    }
+    auto* ring = reinterpret_cast<volatile uint32_t*>(r->cp_dma_va);
+    const uint32_t w0 = r->cp_wptr;
+    const uint32_t w1 = (w0 + 1u) & (kCpRingDwords - 1u);
+    ring[w0] = abi::cpu_to_le32(static_cast<uint32_t>((reg >> 2) & 0x3FFFu)); // Type-0, count=1
+    ring[w1] = abi::cpu_to_le32(val);
+    r->cp_wptr = (w1 + 1u) & (kCpRingDwords - 1u);
+}
+
+void radeon_cp_flush(RadeonDev* r) {
+    if (!r->cp_enabled) return;
+    rad_mb();
+    w32(r->mmio, kRegCpRbWptr, r->cp_wptr);
+    auto* rptr_wb = reinterpret_cast<volatile uint32_t*>(r->cp_dma_va + kCpRingDwords * 4u);
+    for (uint32_t spin = 0; spin < 200000u; ++spin) {
+        rad_mb();
+        const uint32_t cur = abi::le32_to_cpu(*rptr_wb) & (kCpRingDwords - 1u);
+        if (cur == r->cp_wptr || (r32(r->mmio, kRegCpRbRptr) & (kCpRingDwords - 1u)) == r->cp_wptr) break;
+    }
 }
 
 inline uint32_t r_pll(uintptr_t mmio, uint8_t idx) {
@@ -642,7 +782,41 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_cursor_set  = radeon_hw_cursor_set;
     r.base.hw_cursor_move = radeon_hw_cursor_move;
 
-    // Adopt firmware/bootloader 32bpp mode if already active; otherwise natively modeset 1024x768x32@60Hz.
+    // Allocate 16 KiB contiguous <4 GiB DMA memory for the CP bus-mastering ring buffer.
+    // Activates automatically if CP microcode is already running; otherwise uses MMIO FIFO.
+    uint64_t dma_pa = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, radeon_dma_va_base(), 16384u, 0, 132);
+    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
+    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_pa + 16384u <= 0x100000000ULL) {
+        r.cp_dma_va = radeon_dma_va_base();
+        r.cp_dma_pa = static_cast<uint32_t>(dma_pa);
+        auto* z = reinterpret_cast<uint8_t*>(r.cp_dma_va);
+        for (size_t i = 0; i < 16384u; ++i) z[i] = 0;
+        if ((r32(r.mmio, kRegCpCsqCntl) & 0xF0000000u) != 0u) {
+            w32(r.mmio, kRegCpRbBase, r.cp_dma_pa);
+            w32(r.mmio, kRegCpRbCntl, 10u); // log2(2048) - 1 = 10
+            w32(r.mmio, kRegCpRbRptrAddr, r.cp_dma_pa + kCpRingDwords * 4u);
+            w32(r.mmio, kRegCpRbWptr, 0u);
+            r.cp_wptr = 0u;
+            r.cp_enabled = true;
+            radeon_cp_emit_reg(&r, kRegDpWriteMask, 0xFFFFFFFFu);
+            radeon_cp_flush(&r);
+        }
+    }
+
+    // Probe monitor native resolution via I2C DDC2 / VESA EDID 1.3 (GPIO_VGA_DDC).
+    uint32_t pref_w = 1024u, pref_h = 768u;
+    if (radeon_read_edid(r.mmio, &r.edid_w, &r.edid_h)) {
+        for (const auto& cand : kRadeonModes) {
+            if (cand.width == r.edid_w && cand.height == r.edid_h) {
+                pref_w = cand.width;
+                pref_h = cand.height;
+                break;
+            }
+        }
+    }
+
+    // Adopt firmware/bootloader 32bpp mode if already active; otherwise natively modeset EDID/1024x768.
     abi::FbBootInfo binfo{};
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
                                            reinterpret_cast<uintptr_t>(&binfo),
@@ -657,7 +831,7 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return &r.base;
     }
 
-    if (!radeon_hw_set_mode(&r.base, 1024u, 768u, 32u)) return nullptr;
+    if (!radeon_hw_set_mode(&r.base, pref_w, pref_h, 32u)) return nullptr;
     return &r.base;
 }
 
