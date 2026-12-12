@@ -201,11 +201,15 @@ struct GlContext {
     uint8_t   cs[kGlCsBytes];
     size_t    cs_pos;
 
-    // Batched screen-space triangles
+    // Batched screen-space triangles (pass 0 + multitexture pass 1)
     ScreenTri tri_batch[kMaxBatchTris];
     size_t    tri_count;
     bool      batch_tex;
     uint32_t  batch_tex_gem;
+    ScreenTri tri_batch1[kMaxBatchTris];
+    size_t    tri_count1;
+    uint32_t  batch_tex1_gem;
+    bool      in_pass1;
 
     // Immediate-mode state
     bool      in_begin;
@@ -359,9 +363,9 @@ void emit_state_if_dirty() {
     else if (g.depth_func == GL_NOTEQUAL) fl |= abi::k3dStateDepthNeq;
     if (g.alpha_test) fl |= abi::k3dStateAlphaTest;
     if (g.color_sum_en) fl |= abi::k3dStateColorSum;
-    const GlTexUnit& tu0 = g.tex_units[0];
-    if (tu0.tex_2d && tu0.bound_tex > 0u && tu0.bound_tex <= kMaxGlTextures) {
-        const GlTexture& tx = g.textures[tu0.bound_tex - 1u];
+    const GlTexUnit& tu = g.tex_units[g.in_pass1 ? 1u : 0u];
+    if (tu.tex_2d && tu.bound_tex > 0u && tu.bound_tex <= kMaxGlTextures) {
+        const GlTexture& tx = g.textures[tu.bound_tex - 1u];
         if (tx.mag_filter == GL_LINEAR || tx.min_filter == GL_LINEAR ||
             tx.min_filter == GL_LINEAR_MIPMAP_NEAREST || tx.min_filter == GL_LINEAR_MIPMAP_LINEAR) {
             fl |= abi::k3dStateTexFilterLin;
@@ -370,8 +374,8 @@ void emit_state_if_dirty() {
         if (tx.wrap_t == GL_CLAMP_TO_EDGE || tx.wrap_t == GL_CLAMP) fl |= abi::k3dStateTexClampV;
         if (tx.wrap_s == GL_MIRRORED_REPEAT) fl |= abi::k3dStateTexMirrorU;
         if (tx.wrap_t == GL_MIRRORED_REPEAT) fl |= abi::k3dStateTexMirrorV;
-        if (tu0.env_mode == GL_ADD) fl |= abi::k3dStateTexAdd;
-        if (tu0.rgb_scale >= 1.9f) fl |= abi::k3dStateTexMod2x;
+        if (tu.env_mode == GL_ADD) fl |= abi::k3dStateTexAdd;
+        if (tu.rgb_scale >= 1.9f) fl |= abi::k3dStateTexMod2x;
     }
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetState, 3u));
     cs_push(g.z_bo);
@@ -420,6 +424,47 @@ void flush_tris() {
         }
     }
     g.tri_count = 0u;
+
+    // Flush batched GL 1.3 multitexture pass 1 (lightmap / detail) in one command.
+    if (g.tri_count1 > 0u && g.batch_tex1_gem != 0u) {
+        const bool saved_blend = g.blend_en, saved_add = g.blend_add, saved_mul = g.blend_mul, saved_zw = g.depth_write;
+        const GLenum saved_df = g.depth_func;
+        const GLenum op1 = (g.tex_units[1].env_mode == GL_COMBINE) ? g.tex_units[1].combine_rgb : g.tex_units[1].env_mode;
+        g.blend_en = true;
+        g.blend_add = (op1 == GL_ADD || op1 == GL_ADD_SIGNED);
+        g.blend_mul = (!g.blend_add && (op1 == GL_MODULATE || op1 == GL_DOT3_RGB || op1 == GL_DOT3_RGBA));
+        g.depth_write = false;
+        g.depth_func = GL_LEQUAL;
+        g.in_pass1 = true;
+        g.state_dirty = true;
+        emit_state_if_dirty();
+
+        const size_t words = 4u + g.tri_count1 * 21u;
+        cs_reserve(words * 4u);
+        cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawTexTrisZ, static_cast<uint16_t>(words)));
+        cs_push(target);
+        cs_push(g.batch_tex1_gem);
+        cs_push(static_cast<uint32_t>(g.tri_count1));
+        for (size_t i = 0; i < g.tri_count1; ++i) {
+            for (int k = 0; k < 3; ++k) {
+                const auto& v = g.tri_batch1[i].v[k];
+                cs_push(static_cast<uint32_t>(v.x));
+                cs_push(static_cast<uint32_t>(v.y));
+                cs_push(static_cast<uint32_t>(v.z16));
+                cs_push(v.rgb);
+                cs_push(static_cast<uint32_t>(v.u16));
+                cs_push(static_cast<uint32_t>(v.v16));
+                cs_push(static_cast<uint32_t>(v.q16));
+            }
+        }
+        g.tri_count1 = 0u;
+        g.batch_tex1_gem = 0u;
+
+        g.blend_en = saved_blend; g.blend_add = saved_add; g.blend_mul = saved_mul;
+        g.depth_write = saved_zw; g.depth_func = saved_df;
+        g.in_pass1 = false;
+        g.state_dirty = true;
+    }
 }
 
 Mat4& cur_matrix() {
@@ -601,6 +646,14 @@ void submit_model_tri(GlImmVert a, GlImmVert b, GlImmVert c) {
     ScreenTri out_tris[2]{};
     const CullMode cm = g.cull_en ? g.cull_mode : CullMode::kNone;
     const size_t n = gpu::core::util::clip_and_project_tri(c0, c1, c2, g.vp, cm, out_tris, g.front_ccw);
+    if (g.poly_mode == GL_FILL && n > 0u) {
+        if (g.tri_count > 0u &&
+            (g.batch_tex != use_tex0 || g.batch_tex_gem != tgem0 || g.batch_tex1_gem != tgem1 ||
+             g.tri_count + n > kMaxBatchTris || (tgem1 != 0u && g.tri_count1 + n > kMaxBatchTris))) {
+            flush_tris();
+        }
+        g.batch_tex1_gem = tgem1;
+    }
     for (size_t i = 0; i < n; ++i) {
         if (g.poly_mode == GL_LINE) {
             emit_screen_line(out_tris[i].v[0], out_tris[i].v[1]);
@@ -615,30 +668,16 @@ void submit_model_tri(GlImmVert a, GlImmVert b, GlImmVert c) {
         }
     }
 
-    // GL 1.3 Multitexture Pass 1 (GL_TEXTURE1: lightmap / detail / combiner pass)
+    // GL 1.3 Multitexture Pass 1 (batched in tri_batch1 and flushed alongside pass 0)
     if (tgem1 != 0u && g.poly_mode == GL_FILL && n > 0u) {
-        flush_tris();
-        const bool saved_blend = g.blend_en, saved_add = g.blend_add, saved_mul = g.blend_mul, saved_zw = g.depth_write;
-        const GLenum saved_df = g.depth_func;
-        const GLenum op1 = (g.tex_units[1].env_mode == GL_COMBINE) ? g.tex_units[1].combine_rgb : g.tex_units[1].env_mode;
-        g.blend_en = true;
-        g.blend_add = (op1 == GL_ADD || op1 == GL_ADD_SIGNED);
-        g.blend_mul = (!g.blend_add && (op1 == GL_MODULATE || op1 == GL_DOT3_RGB || op1 == GL_DOT3_RGBA));
-        g.depth_write = false;
-        g.depth_func = GL_LEQUAL;
-        g.state_dirty = true;
-
         const ClipVertex m0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, 1.0f, 1.0f, 1.0f, a.u1, a.v1, 1.0f);
         const ClipVertex m1 = gpu::core::util::transform_vertex(mvp, b.x, b.y, b.z, 1.0f, 1.0f, 1.0f, b.u1, b.v1, 1.0f);
         const ClipVertex m2 = gpu::core::util::transform_vertex(mvp, c.x, c.y, c.z, 1.0f, 1.0f, 1.0f, c.u1, c.v1, 1.0f);
         ScreenTri mt[2]{};
         const size_t mn = gpu::core::util::clip_and_project_tri(m0, m1, m2, g.vp, cm, mt, g.front_ccw);
-        for (size_t i = 0; i < mn; ++i) push_screen_tri_raw(mt[i], true, tgem1);
-        flush_tris();
-
-        g.blend_en = saved_blend; g.blend_add = saved_add; g.blend_mul = saved_mul;
-        g.depth_write = saved_zw; g.depth_func = saved_df;
-        g.state_dirty = true;
+        for (size_t i = 0; i < mn && g.tri_count1 < kMaxBatchTris; ++i) {
+            g.tri_batch1[g.tri_count1++] = mt[i];
+        }
     }
 }
 

@@ -50,13 +50,27 @@ SDL_Keycode translate_krnl_key(const abi::InputEvent& ev) {
     if (ev.ascii == 27)   return SDLK_ESCAPE;
     switch (ev.code) {
     case 1:   return SDLK_ESCAPE;
+    case 2:   return '1';  case 3:  return '2';  case 4:  return '3';  case 5:  return '4';
+    case 6:   return '5';  case 7:  return '6';  case 8:  return '7';  case 9:  return '8';
+    case 10:  return '9';  case 11: return '0';  case 12: return '-';  case 13: return '=';
     case 14:  return SDLK_BACKSPACE;
     case 15:  return SDLK_TAB;
+    case 16:  return 'q';  case 17: return 'w';  case 18: return 'e';  case 19: return 'r';
+    case 20:  return 't';  case 21: return 'y';  case 22: return 'u';  case 23: return 'i';
+    case 24:  return 'o';  case 25: return 'p';  case 26: return '[';  case 27: return ']';
     case 28:  return SDLK_RETURN;
     case 29:  return SDLK_LCTRL;
+    case 30:  return 'a';  case 31: return 's';  case 32: return 'd';  case 33: return 'f';
+    case 34:  return 'g';  case 35: return 'h';  case 36: return 'j';  case 37: return 'k';
+    case 38:  return 'l';  case 39: return ';';  case 40: return '\''; case 41: return '`';
     case 42:  return SDLK_LSHIFT;
+    case 43:  return '\\';
+    case 44:  return 'z';  case 45: return 'x';  case 46: return 'c';  case 47: return 'v';
+    case 48:  return 'b';  case 49: return 'n';  case 50: return 'm';  case 51: return ',';
+    case 52:  return '.';  case 53: return '/';
     case 54:  return SDLK_RSHIFT;
     case 56:  return SDLK_LALT;
+    case 57:  return ' ';
     case 59:  return SDLK_F1;
     case 60:  return SDLK_F2;
     case 61:  return SDLK_F3;
@@ -77,6 +91,8 @@ SDL_Keycode translate_krnl_key(const abi::InputEvent& ev) {
     case 81:  return SDLK_PAGEDOWN;
     case 82:  return SDLK_INSERT;
     case 83:  return SDLK_DELETE;
+    case 87:  return SDLK_F11;
+    case 88:  return SDLK_F12;
     default:  return SDLK_UNKNOWN;
     }
 }
@@ -271,6 +287,11 @@ int SDL_PollEvent(SDL_Event* event) {
             event->key.state = ev.value ? 1 : 0;
             event->key.keysym.sym = translate_krnl_key(ev);
             event->key.keysym.scancode = static_cast<SDL_Scancode>(ev.code);
+            Uint16 mod = 0;
+            if (ev.mods & abi::kModShift) mod |= 0x0001u;
+            if (ev.mods & abi::kModCtrl)  mod |= 0x0040u;
+            if (ev.mods & abi::kModAlt)   mod |= 0x0100u;
+            event->key.keysym.mod = mod;
             return 1;
         }
     }
@@ -312,7 +333,7 @@ const char* SDL_GetScancodeName(SDL_Scancode /*scancode*/) { return ""; }
 int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained) {
     if (!desired) return -1;
     g_audio_spec = *desired;
-    g_audio_spec.freq = 44100;
+    g_audio_spec.freq = 48000;
     g_audio_spec.format = AUDIO_S16LSB;
     g_audio_spec.channels = 2;
     g_audio_spec.samples = 512;

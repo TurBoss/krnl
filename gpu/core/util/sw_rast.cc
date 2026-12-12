@@ -32,10 +32,17 @@ inline uint32_t extract_alpha(uint32_t argb) {
     return (a == 0u) ? 255u : a;
 }
 
-inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive, bool multiply) {
+inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive, bool multiply, bool mod2x = false) {
     if (multiply) {
         const uint32_t dr = (dst_rgb >> 16) & 0xFFu, dg = (dst_rgb >> 8) & 0xFFu, db = dst_rgb & 0xFFu;
         const uint32_t sr = (src_rgb >> 16) & 0xFFu, sg = (src_rgb >> 8) & 0xFFu, sb = src_rgb & 0xFFu;
+        if (mod2x) {
+            uint32_t r = (dr * sr) >> 7, g = (dg * sg) >> 7, b = (db * sb) >> 7;
+            if (r > 255u) r = 255u;
+            if (g > 255u) g = 255u;
+            if (b > 255u) b = 255u;
+            return (r << 16) | (g << 8) | b;
+        }
         return (((dr * sr) >> 8) << 16) | (((dg * sg) >> 8) << 8) | ((db * sb) >> 8);
     }
     if (additive) {
@@ -332,13 +339,35 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                     if (z_write && !rs.alpha_test) zline[x] = abi::cpu_to_le16(zu);
                 }
                 const int32_t iu = u_cur >> 16, iv = v_cur >> 16;
-                const uint32_t tx = pow2
-                    ? (static_cast<uint32_t>(iu) & tw_mask)
-                    : static_cast<uint32_t>(iu < 0 ? 0 : (iu >= static_cast<int32_t>(tex.width) ? static_cast<int32_t>(tex.width - 1u) : iu));
-                const uint32_t ty = pow2
-                    ? (static_cast<uint32_t>(iv) & th_mask)
-                    : static_cast<uint32_t>(iv < 0 ? 0 : (iv >= static_cast<int32_t>(tex.height) ? static_cast<int32_t>(tex.height - 1u) : iv));
-                const uint32_t texel = abi::le32_to_cpu(tex.pixels[ty * tex.stride + tx]);
+                uint32_t texel;
+                if (rs.tex_filter_lin && pow2) {
+                    const uint32_t x0 = static_cast<uint32_t>(iu) & tw_mask;
+                    const uint32_t y0 = static_cast<uint32_t>(iv) & th_mask;
+                    const uint32_t x1 = (x0 + 1u) & tw_mask;
+                    const uint32_t y1 = (y0 + 1u) & th_mask;
+                    const uint32_t fx = static_cast<uint32_t>((u_cur >> 8) & 0xFF);
+                    const uint32_t fy = static_cast<uint32_t>((v_cur >> 8) & 0xFF);
+                    const uint32_t ifx = 256u - fx, ify = 256u - fy;
+                    const uint32_t c00 = abi::le32_to_cpu(tex.pixels[y0 * tex.stride + x0]);
+                    const uint32_t c10 = abi::le32_to_cpu(tex.pixels[y0 * tex.stride + x1]);
+                    const uint32_t c01 = abi::le32_to_cpu(tex.pixels[y1 * tex.stride + x0]);
+                    const uint32_t c11 = abi::le32_to_cpu(tex.pixels[y1 * tex.stride + x1]);
+                    const uint32_t rb0 = (((c00 & 0x00FF00FFu) * ifx + (c10 & 0x00FF00FFu) * fx) >> 8) & 0x00FF00FFu;
+                    const uint32_t rb1 = (((c01 & 0x00FF00FFu) * ifx + (c11 & 0x00FF00FFu) * fx) >> 8) & 0x00FF00FFu;
+                    const uint32_t rb  = ((rb0 * ify + rb1 * fy) >> 8) & 0x00FF00FFu;
+                    const uint32_t ag0 = ((((c00 >> 8) & 0x00FF00FFu) * ifx + ((c10 >> 8) & 0x00FF00FFu) * fx) >> 8) & 0x00FF00FFu;
+                    const uint32_t ag1 = ((((c01 >> 8) & 0x00FF00FFu) * ifx + ((c11 >> 8) & 0x00FF00FFu) * fx) >> 8) & 0x00FF00FFu;
+                    const uint32_t ag  = ((ag0 * ify + ag1 * fy) & 0xFF00FF00u);
+                    texel = rb | ag;
+                } else {
+                    const uint32_t tx = pow2
+                        ? (static_cast<uint32_t>(iu) & tw_mask)
+                        : static_cast<uint32_t>(iu < 0 ? 0 : (iu >= static_cast<int32_t>(tex.width) ? static_cast<int32_t>(tex.width - 1u) : iu));
+                    const uint32_t ty = pow2
+                        ? (static_cast<uint32_t>(iv) & th_mask)
+                        : static_cast<uint32_t>(iv < 0 ? 0 : (iv >= static_cast<int32_t>(tex.height) ? static_cast<int32_t>(tex.height - 1u) : iv));
+                    texel = abi::le32_to_cpu(tex.pixels[ty * tex.stride + tx]);
+                }
                 if (rs.alpha_test && (((texel >> 24) & 0xFFu) < 128u)) {
                     u_cur += du; v_cur += dv;
                     zL += dz_dx; rL += dr_dx; gL += dg_dx; bL += db_dx;
@@ -351,7 +380,7 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                 uint32_t out_rgb = white_mod
                     ? (texel & 0x00FFFFFFu)
                     : modulate_rb_g(texel, clamp_c255(rL), clamp_c255(gL), clamp_c255(bL));
-                if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul);
+                if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul, rs.tex_mod2x);
                 line[x] = abi::cpu_to_le32(out_rgb);
                 u_cur += du; v_cur += dv;
                 zL += dz_dx; rL += dr_dx; gL += dg_dx; bL += db_dx;
@@ -360,32 +389,6 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
             u_cur = u_next; v_cur = v_next;
         }
     }
-}
-
-inline uint32_t extract_alpha(uint32_t argb) {
-    const uint32_t a = (argb >> 24) & 0xFFu;
-    return (a == 0u) ? 255u : a;
-}
-
-inline uint32_t blend_pixel(uint32_t dst_rgb, uint32_t src_rgb, uint32_t a, bool additive, bool multiply) {
-    if (multiply) {
-        const uint32_t dr = (dst_rgb >> 16) & 0xFFu, dg = (dst_rgb >> 8) & 0xFFu, db = dst_rgb & 0xFFu;
-        const uint32_t sr = (src_rgb >> 16) & 0xFFu, sg = (src_rgb >> 8) & 0xFFu, sb = src_rgb & 0xFFu;
-        return (((dr * sr) >> 8) << 16) | (((dg * sg) >> 8) << 8) | ((db * sb) >> 8);
-    }
-    if (additive) {
-        uint32_t r = ((dst_rgb >> 16) & 0xFFu) + ((src_rgb >> 16) & 0xFFu);
-        uint32_t g = ((dst_rgb >> 8)  & 0xFFu) + ((src_rgb >> 8)  & 0xFFu);
-        uint32_t b = (dst_rgb & 0xFFu) + (src_rgb & 0xFFu);
-        if (r > 255u) r = 255u;
-        if (g > 255u) g = 255u;
-        if (b > 255u) b = 255u;
-        return (r << 16) | (g << 8) | b;
-    }
-    const uint32_t ia = 255u - a;
-    const uint32_t rb = ((((src_rgb & 0x00FF00FFu) * a + (dst_rgb & 0x00FF00FFu) * ia) >> 8) & 0x00FF00FFu);
-    const uint32_t g  = ((((src_rgb & 0x0000FF00u) * a + (dst_rgb & 0x0000FF00u) * ia) >> 8) & 0x0000FF00u);
-    return rb | g;
 }
 
 } // namespace gpu::core::util

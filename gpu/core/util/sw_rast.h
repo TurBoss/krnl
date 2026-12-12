@@ -21,13 +21,15 @@ struct SwDepthSurface {
 };
 
 struct SwRasterState {
-    bool     blend_en   = false;
-    bool     blend_add  = false;
-    bool     scissor_en = false;
+    bool     blend_en       = false;
+    bool     blend_add      = false;
+    bool     scissor_en     = false;
     uint32_t sx = 0u, sy = 0u, sw = 0u, sh = 0u;
-    bool     depth_leq  = false;
-    bool     alpha_test = false;
-    bool     blend_mul  = false;
+    bool     depth_leq      = false;
+    bool     alpha_test     = false;
+    bool     blend_mul      = false;
+    bool     tex_mod2x      = false;
+    bool     tex_filter_lin = false;
 };
 
 // Fast 64-bit aligned color clear (from mesa-remeber swrast f02f120).

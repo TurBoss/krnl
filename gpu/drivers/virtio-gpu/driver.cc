@@ -94,7 +94,11 @@ constexpr uint32_t kResDepth     = 3u;
 constexpr uint32_t kResVbo       = 4u;
 constexpr uint32_t kResCursor    = 5u;
 constexpr uint32_t kResTexBase   = 8u;
-constexpr uint32_t kMaxVirglTex  = 8u;
+#if __SIZEOF_POINTER__ == 8
+constexpr uint32_t kMaxVirglTex  = 512u;
+#else
+constexpr uint32_t kMaxVirglTex  = 32u;
+#endif
 
 constexpr uint32_t kSurfFront    = 1u;
 constexpr uint32_t kSurfBack     = 2u;
@@ -115,6 +119,7 @@ constexpr uint32_t kObjRsScissor     = 17u;
 constexpr uint32_t kObjBlendMul      = 18u;
 constexpr uint32_t kObjDsaZWLeq       = 19u;
 constexpr uint32_t kObjDsaZNoWLeq     = 20u;
+constexpr uint32_t kObjBlendMul2x     = 21u;
 constexpr uint32_t kObjUserShaderBase = 32u;
 constexpr uint32_t kMaxUserShaders    = 16u;
 constexpr uint32_t kObjSviewBase      = 64u;
@@ -849,7 +854,8 @@ void vgpu_hw_set_3d_state(FbDev* self, uint32_t state_flags,
     vgpu_flush_verts(d);
     d->depth_leq = ((state_flags & 32u) != 0u);
     const uint32_t want_blend = ((state_flags & 4u) != 0u)
-        ? (((state_flags & 128u) != 0u) ? kObjBlendMul
+        ? (((state_flags & 128u) != 0u)
+            ? (((state_flags & (1u << 21)) != 0u) ? kObjBlendMul2x : kObjBlendMul)
             : (((state_flags & 8u) != 0u) ? kObjBlendAdd : kObjBlendAlpha))
         : kObjBlend;
     if (d->bound_blend != want_blend) {
@@ -1001,6 +1007,8 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     create_blend(kObjBlendAdd,   1u | (1u << 4) | (1u << 9)    | (1u << 17) | (1u << 22)    | (0xFu << 27));
     // Multiplicative blend: SRC=PIPE_BLENDFACTOR_DST_COLOR(5), DST=PIPE_BLENDFACTOR_ZERO(0x11)
     create_blend(kObjBlendMul,   1u | (5u << 4) | (0x11u << 9) | (1u << 17) | (0x11u << 22) | (0xFu << 27));
+    // 2x overbright multiply: SRC=DST_COLOR(5), DST=SRC_COLOR(2) -> 2 * src * dst
+    create_blend(kObjBlendMul2x, 1u | (5u << 4) | (2u << 9)    | (1u << 17) | (0x11u << 22) | (0xFu << 27));
     cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjBlend, 1u));
     cb_push(d, kObjBlend);
     d->bound_blend = kObjBlend;
@@ -1333,7 +1341,7 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.pitch              = w * 4u;
     d.base.pixels             = reinterpret_cast<volatile uint32_t*>(dummy_va);
     d.base.fb_bytes           = static_cast<size_t>(d.base.pitch) * h;
-    d.base.vram_bytes         = 16u * 1024u * 1024u;
+    d.base.vram_bytes         = 64u * 1024u * 1024u;
     d.base.hw_fill_rect       = vgpu_hw_fill_rect;
     d.base.hw_clear_z16       = vgpu_hw_clear_z16;
     d.base.hw_upload_tex      = vgpu_hw_upload_tex;

@@ -247,7 +247,15 @@ void surf_blit_2d(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView& src
     for (uint32_t row = 0; row < h; ++row) {
         volatile uint32_t* dline = dst.pixels + (dy + row) * dst.stride + dx;
         const volatile uint32_t* sline = src.pixels + (sy + row) * src.stride + sx;
-        for (uint32_t col = 0; col < w; ++col) {
+        uint32_t col = 0u;
+        if (((reinterpret_cast<uintptr_t>(dline) | reinterpret_cast<uintptr_t>(sline)) & 7u) == 0u) {
+            auto* d64 = reinterpret_cast<volatile uint64_t*>(dline);
+            const auto* s64 = reinterpret_cast<const volatile uint64_t*>(sline);
+            const uint32_t pairs = w >> 1;
+            for (uint32_t i = 0; i < pairs; ++i) d64[i] = s64[i];
+            col = pairs << 1;
+        }
+        for (; col < w; ++col) {
             dline[col] = sline[col];
         }
     }
@@ -437,7 +445,9 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h,
                 (cctx.state_flags & abi::k3dStateDepthLeq) != 0u,
                 (cctx.state_flags & abi::k3dStateAlphaTest) != 0u,
-                (cctx.state_flags & abi::k3dStateBlendMul) != 0u};
+                (cctx.state_flags & abi::k3dStateBlendMul) != 0u,
+                (cctx.state_flags & abi::k3dStateTexMod2x) != 0u,
+                (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u};
             if (3u + tri_cnt * 9u <= words && resolve_surface(dev, arg(1), &dst)) {
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(3u + ti * 9u);
@@ -460,7 +470,9 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h,
                 (cctx.state_flags & abi::k3dStateDepthLeq) != 0u,
                 (cctx.state_flags & abi::k3dStateAlphaTest) != 0u,
-                (cctx.state_flags & abi::k3dStateBlendMul) != 0u};
+                (cctx.state_flags & abi::k3dStateBlendMul) != 0u,
+                (cctx.state_flags & abi::k3dStateTexMod2x) != 0u,
+                (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u};
             if (3u + tri_cnt * 12u <= words && resolve_surface(dev, arg(1), &dst)) {
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(3u + ti * 12u);
@@ -476,13 +488,27 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             if (w > 0 && h > 0 && static_cast<uint64_t>(w) * h <= words - 6u &&
                 resolve_surface(dev, arg(1), &tex) && tex.pixels &&
                 x + w <= tex.width && y + h <= tex.height) {
-                if (dev->hw_upload_tex && static_cast<uint64_t>(w) * h <= 512u) {
+                if (dev->hw_upload_tex) {
                     uint32_t tmp[512];
-                    const uint32_t count = w * h;
-                    for (uint32_t i = 0; i < count; ++i) {
-                        tmp[i] = arg(static_cast<uint16_t>(6u + i));
+                    const uint32_t tw = (w <= 512u) ? w : 512u;
+                    const uint32_t srows = (tw > 0u) ? (512u / tw) : 1u;
+                    bool hw_ok = true;
+                    for (uint32_t sy = 0u; sy < h && hw_ok; sy += srows) {
+                        const uint32_t rh = (sy + srows <= h) ? srows : (h - sy);
+                        for (uint32_t sx = 0u; sx < w && hw_ok; sx += tw) {
+                            const uint32_t rw = (sx + tw <= w) ? tw : (w - sx);
+                            for (uint32_t rr = 0u; rr < rh; ++rr) {
+                                for (uint32_t rc = 0u; rc < rw; ++rc) {
+                                    tmp[rr * rw + rc] = arg(static_cast<uint16_t>(6u + (sy + rr) * w + (sx + rc)));
+                                }
+                            }
+                            if (!dev->hw_upload_tex(dev, tex.vram_off, tex.width, tex.height,
+                                                    x + sx, y + sy, rw, rh, tmp)) {
+                                hw_ok = false;
+                            }
+                        }
                     }
-                    if (dev->hw_upload_tex(dev, tex.vram_off, tex.width, tex.height, x, y, w, h, tmp)) {
+                    if (hw_ok) {
                         off += static_cast<size_t>(words) * 4u;
                         continue;
                     }
@@ -505,7 +531,9 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h,
                 (cctx.state_flags & abi::k3dStateDepthLeq) != 0u,
                 (cctx.state_flags & abi::k3dStateAlphaTest) != 0u,
-                (cctx.state_flags & abi::k3dStateBlendMul) != 0u};
+                (cctx.state_flags & abi::k3dStateBlendMul) != 0u,
+                (cctx.state_flags & abi::k3dStateTexMod2x) != 0u,
+                (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u};
             if (4u + tri_cnt * 18u <= words &&
                 resolve_surface(dev, arg(1), &dst) &&
                 resolve_surface(dev, arg(2), &tex)) {
@@ -533,7 +561,9 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h,
                 (cctx.state_flags & abi::k3dStateDepthLeq) != 0u,
                 (cctx.state_flags & abi::k3dStateAlphaTest) != 0u,
-                (cctx.state_flags & abi::k3dStateBlendMul) != 0u};
+                (cctx.state_flags & abi::k3dStateBlendMul) != 0u,
+                (cctx.state_flags & abi::k3dStateTexMod2x) != 0u,
+                (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u};
             if (4u + tri_cnt * 21u <= words &&
                 resolve_surface(dev, arg(1), &dst) &&
                 resolve_surface(dev, arg(2), &tex)) {
