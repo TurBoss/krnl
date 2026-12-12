@@ -237,6 +237,7 @@ USER_ELFS := \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso-srv.elf \
 	$(USER_DIR)/p9-srv.elf \
+	$(USER_DIR)/nfs-srv.elf \
 	$(USER_DIR)/hfs-srv.elf \
 	$(USER_DIR)/devmgr.elf \
 	$(USER_DIR)/hid-srv.elf \
@@ -812,6 +813,11 @@ $(USER_DIR)/p9-srv.elf: fs/p9-srv/main.cc user/common/ring_client.h include/abi/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/p9-srv/main.cc -o $(USER_DIR)/p9-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/p9-srv.o $(USER_LIB)
+
+$(USER_DIR)/nfs-srv.elf: fs/nfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c fs/nfs-srv/main.cc -o $(USER_DIR)/nfs-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nfs-srv.o $(USER_LIB)
 
 $(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

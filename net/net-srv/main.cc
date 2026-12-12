@@ -1430,6 +1430,43 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                             rbuf[rlen] = '\0';
                         } else if (kind == 3) { // data -> drain FIFO TCP stream buffer
+                            if (!is_udp && table[id].wire_tcp && ok && gw_ready &&
+                                table[id].state == ConnState::kEstablished && table[id].rx_len < msg.len) {
+                                for (int poll = 0; poll < 2 && table[id].rx_len < msg.len; ++poll) {
+                                    const size_t rx_avail = (sizeof(table[id].rx_buf) - 1 > table[id].rx_len)
+                                        ? (sizeof(table[id].rx_buf) - 1 - table[id].rx_len) : 0u;
+                                    if (rx_avail == 0) break;
+                                    uint8_t rflags = 0;
+                                    uint32_t rseq = 0;
+                                    size_t rplen = 0;
+                                    if (!dev.wait_tcp_reply(ring, table[id].dst_ip, table[id].dst_port,
+                                                            table[id].src_port, &rflags, &rseq,
+                                                            table[id].rx_buf + table[id].rx_len, rx_avail, &rplen)) {
+                                        break;
+                                    }
+                                    if (rplen > 0) {
+                                        if (rseq == table[id].ack) {
+                                            table[id].rx_len += rplen;
+                                            table[id].rx_buf[table[id].rx_len] = '\0';
+                                            table[id].ack = rseq + static_cast<uint32_t>(rplen);
+                                        }
+                                        const size_t rem_w = (sizeof(table[id].rx_buf) - 1 > table[id].rx_len)
+                                            ? (sizeof(table[id].rx_buf) - 1 - table[id].rx_len) : 0u;
+                                        dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                             table[id].src_port, table[id].dst_port,
+                                                             table[id].seq, table[id].ack, 0x10, nullptr, 0,
+                                                             static_cast<uint16_t>(rem_w));
+                                    }
+                                    if ((rflags & 0x01u) != 0) {
+                                        ++table[id].ack;
+                                        dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                             table[id].src_port, table[id].dst_port,
+                                                             table[id].seq, table[id].ack, 0x10, nullptr, 0, 0);
+                                        table[id].state = ConnState::kClosed;
+                                        break;
+                                    }
+                                }
+                            }
                             rlen = table[id].rx_len;
                             if (rlen > msg.len) rlen = msg.len;
                             if (rlen > sizeof(rbuf) - 1) rlen = sizeof(rbuf) - 1;

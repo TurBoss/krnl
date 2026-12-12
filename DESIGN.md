@@ -420,6 +420,19 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
     - `/ext2/bin/aplay aplay --ctl` / `--tone 880 20` / `--seq 660 10` / `--ctl 50` → verified `card=0 drv=intel-hda hw=1 ... vol=75 -> 50`, `frames=960 -> 2400`, `/dev/snd/seq: cards=1 active_card=0 events=2` (`exit=0`) — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 17. Native NFSv4.1 Client Filesystem Server (`fs/nfs-srv/main.cc`)
+
+- **Isolated User-Space NFSv4.1 (RFC 8881) Client (`fs/nfs-srv/main.cc`, ~720 lines)**:
+  - Spawnable on demand via `echo start nfs-srv > /proc/svc` (`user/init/main.cc`, `hal/common/boot_mods.{S,h}`, `Makefile`), serving `/nfs/ctl` (`mount <ip> [port] [export]`, `umount`, status telemetry) and `/nfs` (`kServe` prefix mount).
+  - Implements freestanding **XDR** (RFC 4506) big-endian codec, **ONC-RPC v2** (RFC 5531) Record-Marked TCP transport over `/net/tcp` with `AUTH_SYS`, full **NFSv4.1 session setup** (`EXCHANGE_ID`, `CREATE_SESSION`, `SEQUENCE`, `RECLAIM_COMPLETE`), and batched `COMPOUND` VFS operations (`PUTROOTFH`, `PUTFH`, `SAVEFH`, `GETFH`, `LOOKUP`, `GETATTR`, `READDIR`, `OPEN`/`CLOSE`, `READ`, `WRITE`+`COMMIT`, `CREATE` mkdir, `REMOVE`, `RENAME`).
+  - Improved `net/net-srv/main.cc` wire-TCP `kRead` (`kind == 3`) to poll `dev.wait_tcp_reply()` and send TCP ACKs when `rx_len < msg.len`, ensuring reliable multi-packet RPC streaming over `/net/tcp/<cid>/data`.
+- **Live `x86_64` QEMU End-to-End Verification (virtio-net TCP `10.0.2.2:20490` -> RFC 8881 NFSv4.1 server)**:
+  - `echo mount 10.0.2.2 20490 /export > /nfs/ctl` → `mounted=1 server=10.0.2.2:20490 export=/export rpcs=3` — **PASS**.
+  - `ls /nfs` → `hello.txt`; `cat /nfs/hello.txt` → `Hello from NFSv4.1 server!` — **PASS**.
+  - `echo NFS41-WRITE-OK > /nfs/out.txt` + `cat /nfs/out.txt` → `NFS41-WRITE-OK` — **PASS**.
+  - `mkdir /nfs/subdir` + `ls /nfs` → `hello.txt out.txt subdir`; `rm /nfs/out.txt` + `ls /nfs` → `hello.txt subdir` (`rpcs=25`, `exit=0`) — **PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
 
 
 
