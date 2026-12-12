@@ -1,5 +1,5 @@
 ARCH ?= riscv64
-DISK_IMG ?= build/disk.img
+DISK_IMG ?= build/$(ARCH)/disk.img
 
 CXX     := clang++
 AS      := clang
@@ -337,75 +337,75 @@ endif
 endif
 
 $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
-	@rm -rf build/rootfs build/ext2root build/ext2.img
-	@mkdir -p build/rootfs/etc build/ext2root/etc build/ext2root/bin build/ext2root/drv
-	@printf 'Welcome to krnl planB USTAR FS!\n' > build/rootfs/etc/motd
-	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > build/rootfs/etc/version
-	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
+	@rm -rf build/$(ARCH)/rootfs build/$(ARCH)/ext2root build/$(ARCH)/ext2.img
+	@mkdir -p $(dir $@) build/$(ARCH)/rootfs/etc build/$(ARCH)/ext2root/etc build/$(ARCH)/ext2root/bin build/$(ARCH)/ext2root/drv
+	@printf 'Welcome to krnl planB USTAR FS!\n' > build/$(ARCH)/rootfs/etc/motd
+	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > build/$(ARCH)/rootfs/etc/version
+	@tar --format=ustar -C build/$(ARCH)/rootfs -cf $@ etc/motd etc/version
 	@truncate -s 5242880 $@
-	@printf 'hello from real Linux ext2!' > build/ext2root/etc/hello.txt
-	@printf 'krnl\n' > build/ext2root/etc/hostname
-	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > build/ext2root/etc/rc
-	@cp $(USER_DIR)/ext2_cat.elf build/ext2root/bin/cat
-	@cp $(USER_DIR)/ext2_ls.elf build/ext2root/bin/ls
-	@cp $(USER_DIR)/ext2_lspci.elf build/ext2root/bin/lspci
-	@cp $(USER_DIR)/ext2_httpd.elf build/ext2root/bin/httpd
-	@cp $(USER_DIR)/ext2_nc.elf build/ext2root/bin/nc
-	@cp $(USER_DIR)/ext2_ed.elf build/ext2root/bin/ed
-	@cp $(USER_DIR)/ext2_fetch.elf build/ext2root/bin/fetch
-	@cp $(USER_DIR)/ext2_grep.elf build/ext2root/bin/grep
-	@cp $(USER_DIR)/ext2_wc.elf build/ext2root/bin/wc
-	@cp $(USER_DIR)/ext2_head.elf build/ext2root/bin/head
-	@cp $(USER_DIR)/ext2_tail.elf build/ext2root/bin/tail
-	@cp $(USER_DIR)/ext2_cp.elf build/ext2root/bin/cp
-	@cp $(USER_DIR)/ext2_mv.elf build/ext2root/bin/mv
-	@cp $(USER_DIR)/ext2_rm.elf build/ext2root/bin/rm
-	@cp $(USER_DIR)/ext2_mkdir.elf build/ext2root/bin/mkdir
-	@cp $(USER_DIR)/ext2_ln.elf build/ext2root/bin/ln
-	@cp $(USER_DIR)/ext2_chmod.elf build/ext2root/bin/chmod
-	@cp $(USER_DIR)/ext2_stat.elf build/ext2root/bin/stat
-	@cp $(USER_DIR)/ext2_sync.elf build/ext2root/bin/sync
-	@cp $(USER_DIR)/ext2_df.elf build/ext2root/bin/df
-	@cp $(USER_DIR)/ext2_ifconfig.elf build/ext2root/bin/ifconfig
-	@cp $(USER_DIR)/ext2_ping.elf build/ext2root/bin/ping
-	@cp $(USER_DIR)/ext2_sort.elf build/ext2root/bin/sort
-	@cp $(USER_DIR)/ext2_uniq.elf build/ext2root/bin/uniq
-	@cp $(USER_DIR)/ext2_ps.elf build/ext2root/bin/ps
-	@cp $(USER_DIR)/ext2_kill.elf build/ext2root/bin/kill
-	@cp $(USER_DIR)/ext2_touch.elf build/ext2root/bin/touch
-	@cp $(USER_DIR)/ext2_date.elf build/ext2root/bin/date
-	@cp $(USER_DIR)/ext2_uname.elf build/ext2root/bin/uname
-	@cp $(USER_DIR)/ext2_dmesg.elf build/ext2root/bin/dmesg
-	@cp $(USER_DIR)/ext2_top.elf build/ext2root/bin/top
-	@cp $(USER_DIR)/ext2_free.elf build/ext2root/bin/free
-	@cp $(USER_DIR)/ext2_tar.elf build/ext2root/bin/tar
-	@cp $(USER_DIR)/ext2_hexdump.elf build/ext2root/bin/hexdump
-	@cp $(USER_DIR)/ext2_env.elf build/ext2root/bin/env
-	@cp $(USER_DIR)/ext2_find.elf build/ext2root/bin/find
-	@cp $(USER_DIR)/ext2_tree.elf build/ext2root/bin/tree
-	@cp $(USER_DIR)/ext2_du.elf build/ext2root/bin/du
-	@cp $(USER_DIR)/ext2_cut.elf build/ext2root/bin/cut
-	@cp $(USER_DIR)/ext2_tr.elf build/ext2root/bin/tr
-	@cp $(USER_DIR)/ext2_tee.elf build/ext2root/bin/tee
-	@cp $(USER_DIR)/ext2_sleep.elf build/ext2root/bin/sleep
-	@cp $(USER_DIR)/ext2_echo.elf build/ext2root/bin/echo
-	@cp $(USER_DIR)/ext2_true.elf build/ext2root/bin/true
-	@cp $(USER_DIR)/ext2_false.elf build/ext2root/bin/false
-	@cp $(USER_DIR)/ext2_rmdir.elf build/ext2root/bin/rmdir
-	@cp $(USER_DIR)/hello_rivr.elf build/ext2root/bin/hello_rivr
-	@cp $(USER_DIR)/e1000-drv.elf build/ext2root/drv/e1000-drv
-	@cp $(USER_DIR)/virtio-net-drv.elf build/ext2root/drv/virtio-net-drv
-	@cp $(USER_DIR)/virtio-blk-drv.elf build/ext2root/drv/virtio-blk-drv
-	@cp $(USER_DIR)/ahci-drv.elf build/ext2root/drv/ahci-drv
-	@cp $(USER_DIR)/nvme-drv.elf build/ext2root/drv/nvme-drv
-	@cp $(USER_DIR)/xhci-drv.elf build/ext2root/drv/xhci-drv
-	@cp $(USER_DIR)/virtio-input-drv.elf build/ext2root/drv/virtio-input-drv
-	@cp $(USER_DIR)/bochs-vbe-drv.elf build/ext2root/drv/bochs-vbe-drv
-	@cp $(USER_DIR)/virtio-gpu-drv.elf build/ext2root/drv/virtio-gpu-drv
-	@cp assets/font8x16.psf build/ext2root/etc/font8x16.psf
-	@cp assets/font8x8.psf build/ext2root/etc/font8x8.psf
-	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 4096
-	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
+	@printf 'hello from real Linux ext2!' > build/$(ARCH)/ext2root/etc/hello.txt
+	@printf 'krnl\n' > build/$(ARCH)/ext2root/etc/hostname
+	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > build/$(ARCH)/ext2root/etc/rc
+	@cp $(USER_DIR)/ext2_cat.elf build/$(ARCH)/ext2root/bin/cat
+	@cp $(USER_DIR)/ext2_ls.elf build/$(ARCH)/ext2root/bin/ls
+	@cp $(USER_DIR)/ext2_lspci.elf build/$(ARCH)/ext2root/bin/lspci
+	@cp $(USER_DIR)/ext2_httpd.elf build/$(ARCH)/ext2root/bin/httpd
+	@cp $(USER_DIR)/ext2_nc.elf build/$(ARCH)/ext2root/bin/nc
+	@cp $(USER_DIR)/ext2_ed.elf build/$(ARCH)/ext2root/bin/ed
+	@cp $(USER_DIR)/ext2_fetch.elf build/$(ARCH)/ext2root/bin/fetch
+	@cp $(USER_DIR)/ext2_grep.elf build/$(ARCH)/ext2root/bin/grep
+	@cp $(USER_DIR)/ext2_wc.elf build/$(ARCH)/ext2root/bin/wc
+	@cp $(USER_DIR)/ext2_head.elf build/$(ARCH)/ext2root/bin/head
+	@cp $(USER_DIR)/ext2_tail.elf build/$(ARCH)/ext2root/bin/tail
+	@cp $(USER_DIR)/ext2_cp.elf build/$(ARCH)/ext2root/bin/cp
+	@cp $(USER_DIR)/ext2_mv.elf build/$(ARCH)/ext2root/bin/mv
+	@cp $(USER_DIR)/ext2_rm.elf build/$(ARCH)/ext2root/bin/rm
+	@cp $(USER_DIR)/ext2_mkdir.elf build/$(ARCH)/ext2root/bin/mkdir
+	@cp $(USER_DIR)/ext2_ln.elf build/$(ARCH)/ext2root/bin/ln
+	@cp $(USER_DIR)/ext2_chmod.elf build/$(ARCH)/ext2root/bin/chmod
+	@cp $(USER_DIR)/ext2_stat.elf build/$(ARCH)/ext2root/bin/stat
+	@cp $(USER_DIR)/ext2_sync.elf build/$(ARCH)/ext2root/bin/sync
+	@cp $(USER_DIR)/ext2_df.elf build/$(ARCH)/ext2root/bin/df
+	@cp $(USER_DIR)/ext2_ifconfig.elf build/$(ARCH)/ext2root/bin/ifconfig
+	@cp $(USER_DIR)/ext2_ping.elf build/$(ARCH)/ext2root/bin/ping
+	@cp $(USER_DIR)/ext2_sort.elf build/$(ARCH)/ext2root/bin/sort
+	@cp $(USER_DIR)/ext2_uniq.elf build/$(ARCH)/ext2root/bin/uniq
+	@cp $(USER_DIR)/ext2_ps.elf build/$(ARCH)/ext2root/bin/ps
+	@cp $(USER_DIR)/ext2_kill.elf build/$(ARCH)/ext2root/bin/kill
+	@cp $(USER_DIR)/ext2_touch.elf build/$(ARCH)/ext2root/bin/touch
+	@cp $(USER_DIR)/ext2_date.elf build/$(ARCH)/ext2root/bin/date
+	@cp $(USER_DIR)/ext2_uname.elf build/$(ARCH)/ext2root/bin/uname
+	@cp $(USER_DIR)/ext2_dmesg.elf build/$(ARCH)/ext2root/bin/dmesg
+	@cp $(USER_DIR)/ext2_top.elf build/$(ARCH)/ext2root/bin/top
+	@cp $(USER_DIR)/ext2_free.elf build/$(ARCH)/ext2root/bin/free
+	@cp $(USER_DIR)/ext2_tar.elf build/$(ARCH)/ext2root/bin/tar
+	@cp $(USER_DIR)/ext2_hexdump.elf build/$(ARCH)/ext2root/bin/hexdump
+	@cp $(USER_DIR)/ext2_env.elf build/$(ARCH)/ext2root/bin/env
+	@cp $(USER_DIR)/ext2_find.elf build/$(ARCH)/ext2root/bin/find
+	@cp $(USER_DIR)/ext2_tree.elf build/$(ARCH)/ext2root/bin/tree
+	@cp $(USER_DIR)/ext2_du.elf build/$(ARCH)/ext2root/bin/du
+	@cp $(USER_DIR)/ext2_cut.elf build/$(ARCH)/ext2root/bin/cut
+	@cp $(USER_DIR)/ext2_tr.elf build/$(ARCH)/ext2root/bin/tr
+	@cp $(USER_DIR)/ext2_tee.elf build/$(ARCH)/ext2root/bin/tee
+	@cp $(USER_DIR)/ext2_sleep.elf build/$(ARCH)/ext2root/bin/sleep
+	@cp $(USER_DIR)/ext2_echo.elf build/$(ARCH)/ext2root/bin/echo
+	@cp $(USER_DIR)/ext2_true.elf build/$(ARCH)/ext2root/bin/true
+	@cp $(USER_DIR)/ext2_false.elf build/$(ARCH)/ext2root/bin/false
+	@cp $(USER_DIR)/ext2_rmdir.elf build/$(ARCH)/ext2root/bin/rmdir
+	@cp $(USER_DIR)/hello_rivr.elf build/$(ARCH)/ext2root/bin/hello_rivr
+	@cp $(USER_DIR)/e1000-drv.elf build/$(ARCH)/ext2root/drv/e1000-drv
+	@cp $(USER_DIR)/virtio-net-drv.elf build/$(ARCH)/ext2root/drv/virtio-net-drv
+	@cp $(USER_DIR)/virtio-blk-drv.elf build/$(ARCH)/ext2root/drv/virtio-blk-drv
+	@cp $(USER_DIR)/ahci-drv.elf build/$(ARCH)/ext2root/drv/ahci-drv
+	@cp $(USER_DIR)/nvme-drv.elf build/$(ARCH)/ext2root/drv/nvme-drv
+	@cp $(USER_DIR)/xhci-drv.elf build/$(ARCH)/ext2root/drv/xhci-drv
+	@cp $(USER_DIR)/virtio-input-drv.elf build/$(ARCH)/ext2root/drv/virtio-input-drv
+	@cp $(USER_DIR)/bochs-vbe-drv.elf build/$(ARCH)/ext2root/drv/bochs-vbe-drv
+	@cp $(USER_DIR)/virtio-gpu-drv.elf build/$(ARCH)/ext2root/drv/virtio-gpu-drv
+	@cp assets/font8x16.psf build/$(ARCH)/ext2root/etc/font8x16.psf
+	@cp assets/font8x8.psf build/$(ARCH)/ext2root/etc/font8x8.psf
+	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/$(ARCH)/ext2root build/$(ARCH)/ext2.img 4096
+	@dd if=build/$(ARCH)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,8192); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
 LIBUSR_OBJS := \

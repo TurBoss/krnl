@@ -394,6 +394,24 @@ bool apply_pie_relocs(const hal::HalOps& ops,
 
 } // namespace
 
+constexpr uint16_t host_elf_machine() {
+#if defined(__x86_64__)
+    return 62u;  // EM_X86_64
+#elif defined(__i386__)
+    return 3u;   // EM_386
+#elif defined(__aarch64__)
+    return 183u; // EM_AARCH64
+#elif defined(__riscv)
+    return 243u; // EM_RISCV
+#elif defined(__powerpc__)
+    return 20u;  // EM_PPC
+#elif defined(__mips__)
+    return 8u;   // EM_MIPS
+#else
+    return 0u;
+#endif
+}
+
 ElfLoadResult load_elf(const hal::HalOps& ops,
                        Pmm& pmm,
                        hal::AspaceId aspace,
@@ -412,6 +430,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
     if (elf_class == 1 && sizeof(hal::Word) == 4) {
         if (elf_size < sizeof(Elf32Ehdr)) return res;
         const auto* eh = reinterpret_cast<const Elf32Ehdr*>(elf_data);
+        if (eh->e_machine != host_elf_machine()) return res;
         if (eh->e_type != kEtExec && eh->e_type != kEtDyn) return res;
         const bool is_pie = (eh->e_type == kEtDyn);
         const uint64_t bias = is_pie
@@ -447,6 +466,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
     if (elf_class == 2 && sizeof(hal::Word) == 8) {
         if (elf_size < sizeof(Elf64Ehdr)) return res;
         const auto* eh = reinterpret_cast<const Elf64Ehdr*>(elf_data);
+        if (eh->e_machine != host_elf_machine()) return res;
         if (eh->e_type != kEtExec && eh->e_type != kEtDyn) return res;
         const bool is_pie = (eh->e_type == kEtDyn);
         const uint64_t bias = is_pie
