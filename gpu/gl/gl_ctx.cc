@@ -41,8 +41,8 @@ constexpr size_t kGlShmBytes       = 65536u;
 constexpr size_t kMaxBatchTris     = 256;
 constexpr size_t kVboArenaBytes    = 8u * 1024u * 1024u;
 #elif defined(__i386__)
-constexpr size_t kGlShmBytes       = 4096u;
-constexpr size_t kMaxBatchTris     = 42;
+constexpr size_t kGlShmBytes       = 65536u;
+constexpr size_t kMaxBatchTris     = 256;
 constexpr size_t kVboArenaBytes    = 4u * 1024u * 1024u;
 #else
 constexpr size_t kGlShmBytes       = 4096u;

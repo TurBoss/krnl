@@ -18,7 +18,7 @@ uintptr_t shm_va_base() {
 #endif
 }
 
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+#if (__SIZEOF_POINTER__ == 8 && !defined(__sparc__)) || defined(__i386__)
 constexpr size_t kFbShmMaxBytes = 65536u;
 constexpr uintptr_t kFbShmStride = 65536u;
 #else
