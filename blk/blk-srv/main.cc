@@ -263,12 +263,35 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uint32_t cache_dirty = 0;
     uint32_t cache_flushes = 0;
     uint32_t cache_evictions = 0;
+    uint32_t cache_dma_multi = 0;
+
+    // Allocate a 4 KiB contiguous DMA bounce page for single-doorbell multi-sector (up to 8 sectors) DMA
+    uintptr_t cache_dma_va =
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+        0x0000001000180000ULL;
+#else
+        0x10180000U;
+#endif
+    uint64_t cache_dma_pa = 0;
+    if (dev && dev->io_direct_batch) {
+        abi::Sqe dsqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, cache_dma_va, 4096u, 0, 108);
+        dsqe.aux[0] = reinterpret_cast<uintptr_t>(&cache_dma_pa);
+        if (usr::ring_call(ring, dsqe) != 0) cache_dma_pa = 0;
+    }
 
     auto hw_write_raw = [&](uint32_t sec, const void* src, uint32_t bytes) {
         mb();
         const uint32_t nsec = (bytes + 511u) / 512u;
         const auto* s = reinterpret_cast<const uint8_t*>(src);
-        if (dev) {
+        if (dev && dev->io_direct_batch && cache_dma_pa != 0 && (bytes & 511u) == 0 && bytes <= 4096u) {
+            auto* b = reinterpret_cast<uint8_t*>(cache_dma_va);
+            for (uint32_t i = 0; i < bytes; ++i) b[i] = s[i];
+            blk::DirectReq req{true, sec, cache_dma_pa, bytes, 0};
+            mb();
+            dev->io_direct_batch(dev, ring, &req, 1);
+            mb();
+            if (nsec > 1u) ++cache_dma_multi;
+        } else if (dev) {
             for (uint32_t i = 0; i < nsec; ++i) {
                 const uint32_t chunk = (bytes - i * 512u > 512u) ? 512u : (bytes - i * 512u);
                 dev->write_sector(dev, ring, sec + i, reinterpret_cast<const char*>(s + i * 512u), chunk);
@@ -283,7 +306,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto hw_read_raw = [&](uint32_t sec, void* dst, uint32_t bytes) {
         const uint32_t nsec = (bytes + 511u) / 512u;
         auto* d = reinterpret_cast<uint8_t*>(dst);
-        if (dev) {
+        if (dev && dev->io_direct_batch && cache_dma_pa != 0 && (bytes & 511u) == 0 && bytes <= 4096u) {
+            blk::DirectReq req{false, sec, cache_dma_pa, bytes, 0};
+            mb();
+            dev->io_direct_batch(dev, ring, &req, 1);
+            mb();
+            const auto* b = reinterpret_cast<const uint8_t*>(cache_dma_va);
+            for (uint32_t i = 0; i < bytes; ++i) d[i] = b[i];
+            if (nsec > 1u) ++cache_dma_multi;
+        } else if (dev) {
             for (uint32_t i = 0; i < nsec; ++i) {
                 const uint32_t chunk = (bytes - i * 512u > 512u) ? 512u : (bytes - i * 512u);
                 if (!dev->read_sector(dev, ring, sec + i, reinterpret_cast<char*>(d + i * 512u), chunk)) {
@@ -404,6 +435,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         pos = usr::append_uint(ctxt, pos, cache_flushes);
                         pos = usr::append_str(ctxt, pos, " evictions=");
                         pos = usr::append_uint(ctxt, pos, cache_evictions);
+                        pos = usr::append_str(ctxt, pos, " dma_multi=");
+                        pos = usr::append_uint(ctxt, pos, cache_dma_multi);
                         pos = usr::append_str(ctxt, pos, " slots=");
                         pos = usr::append_uint(ctxt, pos, kCacheSlots);
                         ctxt[pos++] = '\n';

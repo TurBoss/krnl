@@ -450,6 +450,21 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - `/ext2/bin/vmmtest` + `/proc/cpuinfo` (`-smp 4`) → `vmmtest OK`, `cpus=4 online=4 ... tlb_shootdowns=7`, `cpu1: tlb=7` — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 19. 15 More Shared `rivr` Tools, `termios` Raw Mode, `Ctrl-C` Foreground `SIGINT`, 512 KiB ELF Exec & Multi-Sector 4 KiB DMA
+
+- **Shared `rivr` User-Space Tools (`Makefile`, `rivr/lib/krnl/std/{termios,net,proc,sys}.rv`)**:
+  - Added `rivr/lib/krnl/std/termios.rv` (`Termios`, `Winsize`, `tcgetattr`/`tcsetattr` over `/dev/consctl` `rawon`/`rawoff`, `Tty` RAII raw/cbreak guard, ANSI/VT100 key decoder).
+  - Completed `tcp_accept()` in `rivr/lib/krnl/std/net.rv` over `/net/tcp/<cid>/listen` + `/net/tcp/<acc_cid>/data`, `umask()` in `rivr/lib/krnl/std/sys.rv`, and `run_sh()`, `ProcInfo`, `list_procs()` (parsing live `/proc/ps`), `WNOHANG` `waitpid()`, and foreground `fg <tid>`/`fg 0` registration on `/dev/consctl` (for `Ctrl-C` -> `SIGINT` delivery) in `rivr/lib/krnl/std/proc.rv`.
+  - Enabled 15 additional shared tools directly from `rivr/tests/tools/` with zero duplicated code: `awk`, `curl`, `df`, `diff`, `free`, `gzip`, `ps`, `scp`, `sed`, `sh`, `sshd`, `telnet`, `top`, `unzip`, and `vi` (50+ shared `rivr` tools in an 8 MiB ext2 partition inside `disk.img`).
+- **512 KiB `kMap` ELF Exec & SysV `envp` (`kern/main.cc`, `user/sh/main.cc`)**:
+  - Expanded `g_elf_stage` to 512 KiB, switched `user/sh/main.cc` `disk_exec` loaders from `usr::malloc` to `OpCode::kMap`/`kUnmap`, switched `/proc/ps` to `emit_read_result()` (supporting SHM reads), added trailing `envp[0] = NULL` to the initial SysV user stack frame, and added quoted argument parsing in `spawn_task`.
+- **4 KiB Multi-Sector DMA Batching (`blk/blk-srv/main.cc`)**:
+  - Allocated a 4 KiB contiguous DMA bounce page (`kDmaAlloc`) in `blk-srv` so `hw_read_raw` and `hw_write_raw` issue single-doorbell multi-sector (up to 8 sectors = 4 KiB) DMA transfers via `dev->io_direct_batch` (tracked via `dma_multi=` in `/dev/blk0.ctl`).
+- **Live `-smp 4` `x86_64` QEMU Verification**:
+  - `/ext2/bin/sh` (`bytes=167456, exit=0`), `/ext2/bin/awk` (`bytes=134840, exit=0`), `/ext2/bin/ps ps -e` (10 live tasks, `exit=0`), `/ext2/bin/curl curl --help` (`bytes=194224, exit=0`), `/ext2/bin/sshd sshd --help` (`bytes=96544, exit=0`) — **ALL PASS**.
+  - `/dev/blk0.ctl` → `dma_multi=623` (623 single-doorbell multi-sector 4 KiB DMA transfers) — **PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
 
 
 

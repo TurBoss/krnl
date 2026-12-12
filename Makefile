@@ -317,6 +317,17 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_mount.elf \
 	$(USER_DIR)/ext2_umount.elf \
 	$(USER_DIR)/ext2_ssh.elf \
+	$(USER_DIR)/ext2_sshd.elf \
+	$(USER_DIR)/ext2_scp.elf \
+	$(USER_DIR)/ext2_curl.elf \
+	$(USER_DIR)/ext2_telnet.elf \
+	$(USER_DIR)/ext2_vi.elf \
+	$(USER_DIR)/ext2_sh.elf \
+	$(USER_DIR)/ext2_gzip.elf \
+	$(USER_DIR)/ext2_unzip.elf \
+	$(USER_DIR)/ext2_diff.elf \
+	$(USER_DIR)/ext2_sed.elf \
+	$(USER_DIR)/ext2_awk.elf \
 	$(USER_DIR)/hello_rivr.elf
 
 .PHONY: all run test clean
@@ -445,6 +456,17 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_mount.elf build/$(ARCH)/ext2root/bin/mount
 	@cp $(USER_DIR)/ext2_umount.elf build/$(ARCH)/ext2root/bin/umount
 	@cp $(USER_DIR)/ext2_ssh.elf build/$(ARCH)/ext2root/bin/ssh
+	@cp $(USER_DIR)/ext2_sshd.elf build/$(ARCH)/ext2root/bin/sshd
+	@cp $(USER_DIR)/ext2_scp.elf build/$(ARCH)/ext2root/bin/scp
+	@cp $(USER_DIR)/ext2_curl.elf build/$(ARCH)/ext2root/bin/curl
+	@cp $(USER_DIR)/ext2_telnet.elf build/$(ARCH)/ext2root/bin/telnet
+	@cp $(USER_DIR)/ext2_vi.elf build/$(ARCH)/ext2root/bin/vi
+	@cp $(USER_DIR)/ext2_sh.elf build/$(ARCH)/ext2root/bin/sh
+	@cp $(USER_DIR)/ext2_gzip.elf build/$(ARCH)/ext2root/bin/gzip
+	@cp $(USER_DIR)/ext2_unzip.elf build/$(ARCH)/ext2root/bin/unzip
+	@cp $(USER_DIR)/ext2_diff.elf build/$(ARCH)/ext2root/bin/diff
+	@cp $(USER_DIR)/ext2_sed.elf build/$(ARCH)/ext2root/bin/sed
+	@cp $(USER_DIR)/ext2_awk.elf build/$(ARCH)/ext2root/bin/awk
 	@cp $(USER_DIR)/hello_rivr.elf build/$(ARCH)/ext2root/bin/hello_rivr
 	@cp $(USER_DIR)/e1000-drv.elf build/$(ARCH)/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/$(ARCH)/ext2root/drv/virtio-net-drv
@@ -457,9 +479,9 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/virtio-gpu-drv.elf build/$(ARCH)/ext2root/drv/virtio-gpu-drv
 	@cp assets/font8x16.psf build/$(ARCH)/ext2root/etc/font8x16.psf
 	@cp assets/font8x8.psf build/$(ARCH)/ext2root/etc/font8x8.psf
-	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/$(ARCH)/ext2root build/$(ARCH)/ext2.img 4096
+	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/$(ARCH)/ext2root build/$(ARCH)/ext2.img 8192
 	@dd if=build/$(ARCH)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
-	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,8192); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
+	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,16384); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
@@ -771,9 +793,10 @@ $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
 RIVR_TOOLS := \
-	cat chmod cp cut du echo ed false find grep head hexdump kill ln ls \
-	mkdir mount mv rm rmdir sleep sort ssh stat sync tail tar tee touch tr \
-	tree true umount uname uniq wc
+	awk cat chmod cp curl cut df diff du echo ed false find free grep gzip \
+	head hexdump kill ln ls mkdir mount mv ps rm rmdir scp sed sh sleep \
+	sort ssh sshd stat sync tail tar tee telnet top touch tr tree true \
+	umount uname uniq unzip vi wc
 
 RIVR_RUNTIME_DEPS := \
 	rivr/build/rivr \
@@ -782,6 +805,7 @@ RIVR_RUNTIME_DEPS := \
 	rivr/lib/krnl/std/sys.rv \
 	rivr/lib/krnl/std/fs.rv \
 	rivr/lib/krnl/std/net.rv \
+	rivr/lib/krnl/std/termios.rv \
 	rivr/lib/krnl/std/signal.rv \
 	rivr/lib/krnl/std/proc.rv
 

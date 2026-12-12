@@ -2730,11 +2730,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             putc(st);
             putc(i + 1 < g_task_count ? ' ' : '\0');
         }
-        const size_t copy_len = (pos < sqe.len) ? pos : sqe.len;
-        if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), buf, copy_len)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(copy_len);
+        return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kRemote) {
         if (sqe.len < sizeof(uint32_t)) {
@@ -3826,7 +3822,7 @@ void reap_task(Task& child) {
     child.state = TaskState::kUnused;
 }
 
-alignas(16) static uint8_t g_elf_stage[163840];
+alignas(16) static uint8_t g_elf_stage[524288];
 
 bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
@@ -3991,16 +3987,24 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         while (pos < alen && argc < 15) {
             while (pos < alen && (arg_copy[pos] == ' ' || arg_copy[pos] == '\t' || arg_copy[pos] == '\n')) ++pos;
             if (pos >= alen) break;
-            argv_vas[argc++] = static_cast<hal::Word>(str_va + pos);
-            while (pos < alen && arg_copy[pos] != ' ' && arg_copy[pos] != '\t' && arg_copy[pos] != '\n') ++pos;
-            if (pos < alen) arg_copy[pos++] = '\0';
+            if (arg_copy[pos] == '"' || arg_copy[pos] == '\'') {
+                const char q = arg_copy[pos++];
+                argv_vas[argc++] = static_cast<hal::Word>(str_va + pos);
+                while (pos < alen && arg_copy[pos] != q) ++pos;
+                if (pos < alen) arg_copy[pos++] = '\0';
+            } else {
+                argv_vas[argc++] = static_cast<hal::Word>(str_va + pos);
+                while (pos < alen && arg_copy[pos] != ' ' && arg_copy[pos] != '\t' && arg_copy[pos] != '\n') ++pos;
+                if (pos < alen) arg_copy[pos++] = '\0';
+            }
         }
         g_hal->copy_to_user(str_va, arg_copy, alen + 1);
-        hal::Word frame[18]{};
+        hal::Word frame[20]{};
         frame[0] = static_cast<hal::Word>(argc);
         for (size_t i = 0; i < argc; ++i) frame[1 + i] = argv_vas[i];
-        frame[1 + argc] = 0;
-        const size_t frame_bytes = (argc + 2) * sizeof(hal::Word);
+        frame[1 + argc] = 0; // argv[argc] = NULL
+        frame[2 + argc] = 0; // envp[0] = NULL
+        const size_t frame_bytes = (argc + 3) * sizeof(hal::Word);
         init_sp = (str_va - frame_bytes) & ~static_cast<hal::VirtAddr>(15);
         g_hal->copy_to_user(init_sp, frame, frame_bytes);
     }
