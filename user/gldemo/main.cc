@@ -338,6 +338,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ++rendered;
     }
 
+    // GL 1.4 / 1.5 verification: occlusion query, separate blend, secondary color sum, mirrored repeat, VBO query
+    GLuint qid = 0u, q_samples = 0u;
+    glGenQueries(1, &qid);
+    glBeginQuery(GL_SAMPLES_PASSED, qid);
+    glEnable(GL_COLOR_SUM);
+    glSecondaryColor3f(0.25f, 0.25f, 0.25f);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(GL_MIRRORED_REPEAT));
+    glBegin(GL_TRIANGLES);
+    glColor3f(0.5f, 0.5f, 0.5f);
+    glVertex3f(-0.5f, -0.5f, -2.0f);
+    glVertex3f( 0.5f, -0.5f, -2.0f);
+    glVertex3f( 0.0f,  0.5f, -2.0f);
+    glEnd();
+    glDisable(GL_COLOR_SUM);
+    glEndQuery(GL_SAMPLES_PASSED);
+    glGetQueryObjectuiv(qid, GL_QUERY_RESULT, &q_samples);
+    glDeleteQueries(1, &qid);
+    GLint vbo_sz = 0;
+    glBindBuffer(GL_ARRAY_BUFFER, bufs[0]);
+    if (glIsBuffer(bufs[0])) glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &vbo_sz);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
     glDeleteLists(star_list, 1);
     glDeleteBuffers(2, bufs);
     glDeleteTextures(2, tex_ids);
@@ -349,13 +372,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     glDestroyContext();
 
     {
-        char done[160];
+        char done[192];
         size_t p = usr::append_str(done, 0u, "[gldemo] done rendered=");
         p = usr::append_uint(done, p, rendered);
         p = usr::append_str(done, p, " ver=");
         p = usr::append_str(done, p, gl_ver ? gl_ver : "?");
         p = usr::append_str(done, p, " tmu=");
         p = usr::append_uint(done, p, static_cast<uint32_t>(max_tmu));
+        p = usr::append_str(done, p, " qpx=");
+        p = usr::append_uint(done, p, q_samples);
+        p = usr::append_str(done, p, " vbo=");
+        p = usr::append_uint(done, p, static_cast<uint32_t>(vbo_sz));
         p = usr::append_str(done, p, " err=");
         p = usr::append_uint(done, p, gl_err);
         p = usr::append_str(done, p, "\n");

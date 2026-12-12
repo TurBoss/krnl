@@ -562,9 +562,16 @@ struct alignas(64) Core1State {
 Task g_tasks[kMaxTasks];
 Core1State g_c1; // Independent local scheduler & service table on Core 1
 
-struct CpuRunq {
+struct alignas(64) CpuRunq {
     uint32_t online = 0, ipi_pongs = 0, timer_ticks = 0, reply_val = 0, reply_seq = 0;
+    uint32_t switches = 0, syscalls = 0, tasks_run = 0, handoff_ready = 0;
+    size_t task_count = 0, current_idx = 0;
     InterCoreRing to_cpu{};
+    InterCoreRing from_cpu{};
+    Task tasks[2]{};
+    Task handoff_task{};
+    RemoteExitRecord remote_rec{};
+    char pipe_buf[64]{};
 };
 CpuRunq g_cpus[hal::kMaxCpus]{};
 uint32_t g_online_cpu_mask = 1u;
@@ -770,6 +777,55 @@ void c0_drain_ic_ring() {
             if (pidx < kMaxPipes && g_pipes[pidx].active) {
                 if (g_pipes[pidx].write_open > 0) --g_pipes[pidx].write_open;
                 wake_pipe_waiters(static_cast<uint8_t>(pidx), 0);
+            }
+        }
+    }
+    // Drain per-CPU lock-free SPSC rings from secondary worker cores (2..N-1).
+    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+        if (c == g_boot->boot_cpu_id || c == g_sec_cpu_id) continue;
+        if (abi::atomic_load_acq(&g_cpus[c].online) == 0) continue;
+        while (g_cpus[c].from_cpu.pop(msg)) {
+            if (msg.kind == 7) {
+                ++g_cpus[c].tasks_run;
+                RemoteExitRecord& rec = g_cpus[c].remote_rec;
+                rec.valid = true;
+                rec.tid = msg.payload;
+                rec.exit_code = msg.reserved;
+                if (rec.aspace != hal::kInvalidAspace) {
+                    g_hal->aspace_destroy(rec.aspace);
+                    rec.aspace = hal::kInvalidAspace;
+                }
+                for (size_t i = 0; i < rec.page_count; ++i) {
+                    if (rec.pages[i] != 0) {
+                        g_pmm.free_page(rec.pages[i]);
+                        rec.pages[i] = 0;
+                    }
+                }
+                rec.page_count = 0;
+                kwrite("[smp] core ");
+                kwrite_uint(c);
+                kwrite(" dynamically executed & reaped task #");
+                kwrite_uint(msg.payload);
+                kwrite("\n");
+                wake_task_waiters(msg.payload);
+            } else if (msg.kind == 8) {
+                const uint32_t pidx = msg.payload, len = msg.reserved;
+                if (pidx < kMaxPipes && g_pipes[pidx].active) {
+                    Pipe& p = g_pipes[pidx];
+                    for (uint32_t i = 0; i < len && i < sizeof(g_cpus[c].pipe_buf); ++i) {
+                        if (p.tail - p.head < kPipeBufCap) {
+                            p.buf[p.tail % kPipeBufCap] = static_cast<uint8_t>(g_cpus[c].pipe_buf[i]);
+                            ++p.tail;
+                        }
+                    }
+                    wake_pipe_waiters(static_cast<uint8_t>(pidx), 1);
+                }
+            } else if (msg.kind == 9) {
+                const uint32_t pidx = msg.payload;
+                if (pidx < kMaxPipes && g_pipes[pidx].active) {
+                    if (g_pipes[pidx].write_open > 0) --g_pipes[pidx].write_open;
+                    wake_pipe_waiters(static_cast<uint8_t>(pidx), 0);
+                }
             }
         }
     }
@@ -2156,7 +2212,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcCpuinfo) {
-        char buf[160];
+        char buf[512];
         size_t pos = 0;
         auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
         auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
@@ -2169,9 +2225,31 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts("arch="); puts(g_boot->arch_name ? g_boot->arch_name : "unknown");
         puts(" platform="); puts(g_boot->platform_name ? g_boot->platform_name : "unknown");
         puts(" cpus="); putu(g_boot->cpu_count);
+        puts(" online="); putu(g_online_cpu_count);
         puts(" page_size="); putu(g_boot->page_size);
         puts(" acpi="); putc((g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? '1' : '0');
         putc('\n');
+        for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+            if ((g_online_cpu_mask & (1u << c)) == 0) continue;
+            puts("cpu"); putu(c);
+            if (c == g_boot->boot_cpu_id) {
+                puts(": ticks="); putu(static_cast<uint32_t>(g_timer_ticks));
+                puts(" switches="); putu(g_context_switches);
+                puts(" ipc="); putu(g_ipc_replies);
+            } else if (c == g_sec_cpu_id) {
+                puts(": ticks="); putu(g_c1.timer_ticks);
+                puts(" switches="); putu(g_c1.switches);
+                puts(" tasks="); putu(g_c1_tasks_run);
+                puts(" ipi="); putu(g_core1_ipi_count);
+            } else {
+                puts(": ticks="); putu(g_cpus[c].timer_ticks);
+                puts(" switches="); putu(g_cpus[c].switches);
+                puts(" syscalls="); putu(g_cpus[c].syscalls);
+                puts(" tasks="); putu(g_cpus[c].tasks_run);
+                puts(" ipi="); putu(g_cpus[c].ipi_pongs);
+            }
+            putc('\n');
+        }
         buf[pos] = '\0';
         return emit_read_result(sqe, buf, pos);
     }
@@ -2987,6 +3065,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 const bool is_pata = (d.cls == abi::kPciClassStorage && d.sub == 0x01u);
                 const bool is_scsi_mmio = (!d.virtio.valid && d.cls == abi::kPciClassStorage && d.sub == 0x00u && d.bar0_is_io && d.bar1_addr != 0);
                 const bool is_rtl_mmio = (d.vendor == abi::kPciVendRealtek && d.bar0_is_io && d.bar2_addr != 0);
+                const bool is_rtl8139_mmio = (d.vendor == abi::kPciVendRealtek && d.device == abi::kPciDevRealtek8139 && d.bar0_is_io && d.bar1_addr != 0);
                 const bool is_uhci = (d.cls == abi::kPciClassSerial && d.sub == 0x03u && d.prog_if == 0x00u && d.bar4_addr != 0);
                 const uint64_t virtio_bar = d.virtio.valid
                     ? (d.virtio.bar_idx == 4 ? d.bar4_addr
@@ -2996,11 +3075,12 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     : 0ull;
                 const uint64_t map_bar = is_ahci ? d.bar5_addr
                     : (is_rtl_mmio ? d.bar2_addr
-                        : (is_scsi_mmio ? d.bar1_addr
-                            : (virtio_bar != 0 ? virtio_bar : (!d.bar0_is_io ? static_cast<uint64_t>(d.bar0_addr) : 0ull))));
+                        : (is_rtl8139_mmio ? d.bar1_addr
+                            : (is_scsi_mmio ? d.bar1_addr
+                                : (virtio_bar != 0 ? virtio_bar : (!d.bar0_is_io ? static_cast<uint64_t>(d.bar0_addr) : 0ull)))));
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
-                    const uint32_t need = (is_rtl_mmio || is_scsi_mmio || is_uhci || is_pata) ? 0x07u
+                    const uint32_t need = (is_rtl_mmio || is_rtl8139_mmio || is_scsi_mmio || is_uhci || is_pata) ? 0x07u
                         : (0x04u | ((d.bar0_is_io && !is_ahci) ? 0x01u : 0x02u));
                     const uint32_t next_cs = (cs | need) & ~(1u << 10);
                     if (next_cs != cs) {
@@ -3060,7 +3140,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const bool is_nvme = (d.cls == abi::kPciClassStorage && d.sub == 0x08u);
                     const bool is_xhci = (d.cls == 0x0Cu && d.sub == 0x03u);
                     const bool is_hda  = (d.cls == abi::kPciClassMultimedia && d.sub == 0x03u);
-                    size_t np = (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000)
+                    size_t np = (d.vendor == abi::kPciVendIntel && (d.device == abi::kPciDevIntelE1000 || d.device == abi::kPciDevIntelE1000e))
                         ? 8u : ((is_nvme || is_xhci || is_hda) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u)));
                     if (map_bar == d.bar0_addr && d.bar0_size != 0) {
                         const size_t bar_pages = (static_cast<size_t>(d.bar0_size) + 4095u) / 4096u;
@@ -3854,6 +3934,93 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
                      : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : (caller->caps & ~kCapSuper)));
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 16));
 
+    // Dynamic multi-kernel spawn onto any online secondary worker core (2..N-1)
+    // when caller affinity targets a worker core, or as load-balanced overflow from kSpawnCore1.
+    if (!from_elf_buf && g_online_cpu_count > 2u) {
+        uint32_t target_worker = hal::kMaxCpus;
+        const uint32_t worker_mask = caller->cpu_affinity & g_online_cpu_mask &
+                                     ~((1u << g_boot->boot_cpu_id) | (1u << g_sec_cpu_id));
+        if (worker_mask != 0 && (caller->cpu_affinity & ((1u << g_boot->boot_cpu_id) | (1u << g_sec_cpu_id))) == 0) {
+            for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+                if ((worker_mask & (1u << c)) != 0 && abi::atomic_load_acq(&g_cpus[c].online) != 0) {
+                    target_worker = c;
+                    break;
+                }
+            }
+        } else if ((sqe.op_flags & abi::kSpawnCore1) != 0 && g_c1_remote_rec.tid != 0) {
+            c0_drain_ic_ring();
+            for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+                if (c == g_boot->boot_cpu_id || c == g_sec_cpu_id) continue;
+                if (abi::atomic_load_acq(&g_cpus[c].online) != 0 &&
+                    g_cpus[c].remote_rec.tid == 0 &&
+                    abi::atomic_load_acq(&g_cpus[c].handoff_ready) == 0) {
+                    target_worker = c;
+                    break;
+                }
+            }
+        }
+        if (target_worker < hal::kMaxCpus) {
+            c0_drain_ic_ring();
+            CpuRunq& wcpu = g_cpus[target_worker];
+            if (wcpu.remote_rec.tid != 0 || abi::atomic_load_acq(&wcpu.handoff_ready) != 0) {
+                return abi::kErrAgain;
+            }
+            const hal::BootModule* mod = find_module(*g_boot, name);
+            if (!mod) return abi::kErrNoEnt;
+            const hal::AspaceId aspace = g_hal->aspace_create();
+            if (aspace == hal::kInvalidAspace) return abi::kErrNoMem;
+            const hal::VirtAddr pie_bias = g_boot->user_vbase + 0x40000;
+            const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size, pie_bias);
+            if (!elf.ok) {
+                g_hal->aspace_destroy(aspace);
+                return abi::kErrNoMem;
+            }
+            const hal::PhysAddr stack_pa = g_pmm.alloc_page();
+            if (stack_pa == 0) {
+                g_hal->aspace_destroy(aspace);
+                return abi::kErrNoMem;
+            }
+            g_hal->phys_zero(stack_pa, g_boot->page_size);
+            const hal::VirtAddr stack_va = g_boot->user_vbase + g_boot->user_vsize - g_boot->page_size;
+            g_hal->aspace_map_page(aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite);
+
+            wcpu.remote_rec.valid = false;
+            wcpu.remote_rec.tid = new_id;
+            wcpu.remote_rec.exit_code = 0;
+            wcpu.remote_rec.aspace = aspace;
+            wcpu.remote_rec.page_count = 0;
+            for (size_t i = 0; i < elf.page_count && wcpu.remote_rec.page_count < 16; ++i) {
+                wcpu.remote_rec.pages[wcpu.remote_rec.page_count++] = elf.pages[i];
+            }
+            if (wcpu.remote_rec.page_count < 16) {
+                wcpu.remote_rec.pages[wcpu.remote_rec.page_count++] = stack_pa;
+            }
+            wcpu.handoff_task = Task{};
+            wcpu.handoff_task.aspace = aspace;
+            wcpu.handoff_task.id = new_id;
+            wcpu.handoff_task.caps = child_caps;
+            wcpu.handoff_task.is_server = false;
+            wcpu.handoff_task.state = TaskState::kRunnable;
+            wcpu.handoff_task.blocked_svc_idx = -1;
+            for (size_t i = 0; i < args_len; ++i) wcpu.handoff_task.args[i] = args_buf[i];
+            wcpu.handoff_task.args[args_len] = '\0';
+            wcpu.handoff_task.args_len = args_len;
+            if ((sqe.aux[2] & (1ULL << 32)) != 0) {
+                const uint32_t out_fd = static_cast<uint32_t>(sqe.aux[2] & 0xFFFFu);
+                if (out_fd < kMaxFds && caller->fds[out_fd].kind == FdKind::kPipeWrite) {
+                    wcpu.handoff_task.fds[1] = caller->fds[out_fd];
+                    ++g_pipes[caller->fds[out_fd].service_idx].write_open;
+                }
+            }
+            g_hal->task_init_context(&wcpu.handoff_task.ctx, elf.entry,
+                                     stack_va + g_boot->page_size - 16, entry_arg);
+            g_next_task_id = new_id + 1;
+            abi::atomic_store_rel(&wcpu.handoff_ready, 1u);
+            g_hal->ipi_send(target_worker);
+            return static_cast<int32_t>(new_id);
+        }
+    }
+
     // Dynamic multi-kernel spawn onto Core 1 when kSpawnCore1 is set or caller is pinned to Core 1.
     if (!from_elf_buf && ((sqe.op_flags & abi::kSpawnCore1) != 0 || caller->cpu_affinity == 0x2u) &&
         abi::atomic_load_acq(&g_core1_online) != 0) {
@@ -4295,6 +4462,23 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_xcore = true;
         *should_resched = true;
         return abi::kErrAgain;
+    }
+    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+        if (c == g_boot->boot_cpu_id || c == g_sec_cpu_id) continue;
+        RemoteExitRecord& rec = g_cpus[c].remote_rec;
+        if (rec.tid == target_id && rec.tid != 0) {
+            if (rec.valid) {
+                const int32_t code = static_cast<int32_t>(rec.exit_code);
+                rec.valid = false;
+                rec.tid = 0;
+                return code;
+            }
+            t->state = TaskState::kBlocked;
+            t->blocked_wait_tid = static_cast<int32_t>(target_id);
+            t->blocked_xcore = true;
+            *should_resched = true;
+            return abi::kErrAgain;
+        }
     }
     Task* child = find_task_by_id(target_id);
     if (!child) {
@@ -5079,7 +5263,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (sqe.op_flags == 0u) {
                 return static_cast<int32_t>(target->cpu_affinity);
             }
-            const uint32_t avail = (abi::atomic_load_acq(&g_core1_online) != 0) ? 0x3u : 0x1u;
+            const uint32_t avail = g_online_cpu_mask;
             const uint32_t masked = sqe.op_flags & avail;
             if (masked == 0u || (sqe.op_flags & ~avail) != 0u) return abi::kErrInval;
             if (target != t && t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
@@ -6055,10 +6239,112 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
     return processed;
 }
 
+void worker_wait_next_task(hal::CpuId cpu_id) {
+    CpuRunq& cpu = g_cpus[cpu_id];
+    for (;;) {
+        InterCoreMsg msg{};
+        while (cpu.to_cpu.pop(msg)) {
+            if (msg.kind == 1) {
+                cpu.reply_val = msg.payload + 1;
+                abi::atomic_store_rel(&cpu.reply_seq, cpu.reply_seq + 1);
+                ++cpu.ipi_pongs;
+            }
+        }
+        if (abi::atomic_load_acq(&cpu.handoff_ready) != 0) {
+            const size_t next_slot = (cpu.task_count == 0) ? 0u : (cpu.current_idx ^ 1u);
+            cpu.tasks[next_slot] = cpu.handoff_task;
+            cpu.current_idx = next_slot;
+            if (cpu.task_count <= next_slot) cpu.task_count = next_slot + 1;
+            ++cpu.switches;
+            abi::atomic_store_rel(&cpu.handoff_ready, 0u);
+            g_hal->task_set_current(&cpu.tasks[next_slot].ctx, cpu.tasks[next_slot].aspace);
+            g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
+            return;
+        }
+    }
+}
+
+intptr_t handle_worker_ring_enter(hal::CpuId cpu_id, hal::VirtAddr ring_user_addr) {
+    CpuRunq& cpu = g_cpus[cpu_id];
+    Task* t = &cpu.tasks[cpu.current_idx];
+    abi::IoRing ring{};
+    if (!g_hal->copy_from_user(&ring, ring_user_addr, sizeof(ring))) {
+        return abi::kErrInval;
+    }
+    intptr_t processed = 0;
+    bool notify_c0 = false;
+    bool exited = false;
+    const uint32_t sq_tail_snap = ring.sq_tail;
+    while (ring.sq_head != sq_tail_snap && processed < static_cast<intptr_t>(abi::kRingCapacity)) {
+        const abi::Sqe sqe = ring.sq[ring.sq_head & abi::kRingMask];
+        ++ring.sq_head;
+        ++cpu.syscalls;
+        int32_t res = abi::kErrNotImpl;
+        const abi::OpCode op = static_cast<abi::OpCode>(sqe.opcode);
+        if (op == abi::OpCode::kYield || op == abi::OpCode::kNop) {
+            res = abi::kErrOk;
+        } else if (op == abi::OpCode::kWrite && sqe.handle == 1 &&
+                   t->fds[1].kind == FdKind::kPipeWrite && sqe.len > 0) {
+            const uint32_t n = (sqe.len < sizeof(cpu.pipe_buf)) ? sqe.len : static_cast<uint32_t>(sizeof(cpu.pipe_buf));
+            if (g_hal->copy_from_user(cpu.pipe_buf, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+                cpu.from_cpu.push(InterCoreMsg{8, cpu_id, t->fds[1].service_idx, n});
+                notify_c0 = true;
+                res = static_cast<int32_t>(n);
+            } else {
+                res = abi::kErrInval;
+            }
+        } else if (op == abi::OpCode::kClose) {
+            if (sqe.handle < kMaxFds && t->fds[sqe.handle].kind == FdKind::kPipeWrite) {
+                cpu.from_cpu.push(InterCoreMsg{9, cpu_id, t->fds[sqe.handle].service_idx, 0});
+                notify_c0 = true;
+                t->fds[sqe.handle].kind = FdKind::kNone;
+            }
+            res = abi::kErrOk;
+        } else if (op == abi::OpCode::kExit) {
+            if (t->fds[1].kind == FdKind::kPipeWrite) {
+                cpu.from_cpu.push(InterCoreMsg{9, cpu_id, t->fds[1].service_idx, 0});
+                t->fds[1].kind = FdKind::kNone;
+            }
+            t->state = TaskState::kExited;
+            t->exit_code = sqe.op_flags;
+            cpu.from_cpu.push(InterCoreMsg{7, cpu_id, t->id, t->exit_code});
+            notify_c0 = true;
+            exited = true;
+            res = abi::kErrOk;
+        }
+        ring.cq[ring.cq_tail & abi::kRingMask] = abi::Cqe{
+            .user_data = sqe.user_data,
+            .result = res,
+            .flags = 0,
+        };
+        ++ring.cq_tail;
+        ++processed;
+        if (exited) break;
+    }
+    if (!exited) {
+        g_hal->copy_to_user(ring_user_addr, &ring, sizeof(ring));
+    }
+    if (notify_c0) {
+        g_hal->ipi_send(g_boot->boot_cpu_id);
+    }
+    if (exited) {
+        g_hal->aspace_switch(0);
+        worker_wait_next_task(cpu_id);
+    }
+    return processed;
+}
+
 intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word /*arg2*/) {
     if (num == static_cast<hal::Word>(abi::Syscall::kRingEnter)) {
-        if (g_hal->cpu_id() != g_boot->boot_cpu_id) {
-            return handle_core1_ring_enter(static_cast<hal::VirtAddr>(arg0));
+        const hal::CpuId cur_cpu = g_hal->cpu_id();
+        if (cur_cpu != g_boot->boot_cpu_id) {
+            if (cur_cpu == g_sec_cpu_id) {
+                return handle_core1_ring_enter(static_cast<hal::VirtAddr>(arg0));
+            }
+            if (cur_cpu < hal::kMaxCpus) {
+                return handle_worker_ring_enter(cur_cpu, static_cast<hal::VirtAddr>(arg0));
+            }
+            return abi::kErrInval;
         }
         return handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
     }
@@ -6067,6 +6353,19 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
     if (g_hal->cpu_id && g_hal->cpu_id() != g_boot->boot_cpu_id) {
+        const hal::CpuId cur_cpu = g_hal->cpu_id();
+        if (cur_cpu != g_sec_cpu_id && cur_cpu < hal::kMaxCpus) {
+            CpuRunq& cpu = g_cpus[cur_cpu];
+            Task* ct = &cpu.tasks[cpu.current_idx];
+            ct->state = TaskState::kExited;
+            ct->exit_code = 128u + static_cast<uint32_t>(cause & 0x7Fu);
+            const uint32_t tid = ct->id, code = ct->exit_code;
+            g_hal->aspace_switch(0);
+            cpu.from_cpu.push(InterCoreMsg{7, cur_cpu, tid, code});
+            g_hal->ipi_send(g_boot->boot_cpu_id);
+            worker_wait_next_task(cur_cpu);
+            return;
+        }
         // H6: isolate Core 1 user faults without touching Core 0 scheduler state.
         if (g_c1.current_idx < g_c1.task_count) {
             Task* ct = &g_c1.tasks[g_c1.current_idx];
@@ -6193,6 +6492,8 @@ void on_ipi(hal::CpuId cpu_id) {
 void secondary_worker_main(hal::CpuId cpu_id) {
     if (cpu_id < hal::kMaxCpus) {
         abi::atomic_store_rel(&g_cpus[cpu_id].online, 1);
+        worker_wait_next_task(cpu_id);
+        g_hal->task_run_current();
     }
     g_hal->cpu_idle();
 }

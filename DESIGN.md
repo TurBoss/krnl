@@ -307,6 +307,28 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - **`rivr` & Per-Arch Disk Images (`Makefile`, `rivr/`)**: Moved disk images to per-arch `build/$(ARCH)/disk.img`; fixed `g_krnl_fd_opened[32]` in `rivr/lib/sys/krnl.rv` (preventing `fd=1`/`fd=2` regular file writes from being misrouted as `stdout`) and `O_APPEND` offset init; added `std.sys::OS_NAME` (`"krnl"` on `krnl` targets so `uname -o` reports `krnl`).
   - **Full 6-Arch Build & Live Boot Verification**: All 6 architectures (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `mips64`) build cleanly with `-Wall -Wextra -Werror` and boot live (QEMU / `gxemul`) — **6/6 PASS**.
 
+---
+
+## 11. N-Core SMP Scaling, Networking (RTL8139 / e1000e / Sliding-Window TCP), APM/GPT/NVMe Storage & GL 1.4/1.5 + Matrox G400 Wiring
+
+- **N-Core Shared-Nothing SMP Scheduler (`kern/main.cc`)**:
+  - Extended `CpuRunq g_cpus[hal::kMaxCpus]` with per-CPU alternating 2-slot U-mode runqueues (`tasks[2]`), lock-free SPSC `from_cpu` completion/pipe rings, per-CPU `RemoteExitRecord`, `worker_wait_next_task()`, `handle_worker_ring_enter()`, and worker fault isolation across all secondary cores `2..N-1` (zero lock contention on Core 0).
+  - Updated `kSetAffinity` to accept all online CPUs in `g_online_cpu_mask`, generalized `handle_spawn()` and `handle_wait()` to dispatch and reap tasks on any online core `0..N-1`, and expanded `/proc/cpuinfo` to report per-CPU ticks, switches, syscalls, tasks run, and IPI counts.
+  - **Verification**: 4-core `x86_64` QEMU (`-smp 4`): `[smp] online_cpus=4 mask=0xf ipi_all=OK` — **PASS**.
+- **Realtek RTL8139, Intel e1000e & Sliding-Window TCP (`net/drivers/rtl8139/driver.cc`, `net/drivers/probe.cc`, `net/net-srv/main.cc`)**:
+  - Implemented native DMA-backed Realtek RTL8139 (`10ec:8139`) driver over architecture-independent BAR1 MMIO (8 KiB + 16 + 1500 RX ring, 4 round-robin TX DMA descriptors) and wired Intel e1000e (`8086:10d3`, 32 KiB MMIO mapping in `kern/main.cc`).
+  - Upgraded `net-srv` TCP to 4 KiB per-connection RX buffers, dynamic advertised `rcv_wnd`, 1460-byte MSS segmentation, 3-attempt retransmit, duplicate/out-of-order sequence filtering, and clean FIN handling.
+  - **Verification (`x86_64` QEMU)**: Both `-device rtl8139` and `-device e1000e` obtained DHCP leases (`10.0.2.15/24`), resolved DNS (`dns_rx=1 rcode=0`), and passed TCP loopback/listen suites — **2/2 PASS**.
+- **Apple Partition Map (APM), Full Multi-Sector GPT, EBR Extended Partitions & NVMe (`blk/blk-srv/main.cc`)**:
+  - Expanded partition support to 16 partitions (`/dev/blk0p1..p16`) plus human-readable `/dev/blk0.parts` table (`scheme=APM|GPT|MBR`).
+  - Added full **Apple Partition Map (APM)** parser (`"ER"` Driver Descriptor Map with big-endian `sbBlkSize` 512/2048 + `"PM"` entries with `pmPyPartStart`/`pmPartBlkCnt`/`pmParType` scaling), multi-sector **GPT** parser (up to 128 entries across multiple sectors with GUID type labels), and **MBR + EBR** extended/logical chain parser.
+  - **Verification (`x86_64` QEMU)**: **NVMe PCIe** (`-device nvme`), **Apple Partition Map** (3 partitions: `Apple_partition_map`, `Apple_Bootstrap`, `Apple_UNIX_SVR2`), and **6-partition multi-sector GPT** — **3/3 PASS**.
+- **OpenGL 1.4 / 1.5 & Matrox G400 Hardware Wiring (`include/abi/drm.h`, `gpu/gl/{gl.h,gl_ctx.cc}`, `gpu/drivers/matrox-mga/driver.cc`, `user/gldemo/main.cc`)**:
+  - Implemented GL 1.4 (`glBlendFuncSeparate`, `GL_COLOR_SUM` + `glSecondaryColor3f/3fv/Pointer`, `glFogCoordf/fv/Pointer`, `glMultiDrawArrays`/`glMultiDrawElements`, `glPointParameterf/fv`, `GL_MIRRORED_REPEAT`, `GL_INCR_WRAP`/`GL_DECR_WRAP`) and GL 1.5 (`glIsBuffer`, `glGetBufferSubData`, `glGetBufferParameteriv`, `GL_SAMPLES_PASSED` occlusion queries `glGenQueries`/`glBeginQuery`/`glEndQuery`/`glGetQueryObjectiv/uiv`, `GL_VERSION` = `"1.5 krnl-gl"`).
+  - Wired extended 3D hardware state flags in `include/abi/drm.h` directly to Matrox G400 registers in `gpu/drivers/matrox-mga/driver.cc`: all 7 hardware `DWGCTL` Z-compare modes (`GL_ALWAYS`..`GL_GEQUAL`), extended `ALPHACTRL` blend factors (`DST_ALPHA`, `ONE_MINUS_DST_ALPHA`, `ONE_MINUS_DST_COLOR`, `ONE_MINUS_SRC_COLOR`), `TEXCTL` U/V clamp bits, `TEXFILTER` bilinear vs nearest, G400 `TDualStage0/1` `GL_MODULATE`/`GL_ADD`/`GL_RGB_SCALE=2.0`, and `GL_MIRRORED_REPEAT` UV folding with dirty-state invalidation.
+- **Full 6-Arch Build & Live Boot Verification**: All 6 architectures (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `mips64`) compiled cleanly with `-Wall -Wextra -Werror` and live-booted to `[sh] exit 0` — **6/6 PASS**.
+
+
 
 
 

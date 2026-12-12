@@ -62,77 +62,186 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     bind_sqe.aux[1] = sizeof(kDevPath) - 1;
     usr::ring_call(ring, bind_sqe);
 
-    // Parse standard MBR/GPT partition table at sector 0 and expose /dev/blk0pN.
-    struct MbrPart {
+    // Parse Apple Partition Map (APM), GPT, or MBR (+ EBR extended) partition table
+    // and expose /dev/blk0p1..p16 plus /dev/blk0.parts.
+    constexpr size_t kMaxParts = 16;
+    struct DiskPart {
         bool     valid;
         uint8_t  type;
         uint32_t start_lba;
         uint32_t sectors;
         int32_t  ep;
+        char     label[24];
     };
-    MbrPart parts[4]{};
+    static constexpr const char* kPartPaths[kMaxParts] = {
+        "/dev/blk0p1",  "/dev/blk0p2",  "/dev/blk0p3",  "/dev/blk0p4",
+        "/dev/blk0p5",  "/dev/blk0p6",  "/dev/blk0p7",  "/dev/blk0p8",
+        "/dev/blk0p9",  "/dev/blk0p10", "/dev/blk0p11", "/dev/blk0p12",
+        "/dev/blk0p13", "/dev/blk0p14", "/dev/blk0p15", "/dev/blk0p16",
+    };
+    DiskPart parts[kMaxParts]{};
+    const char* part_scheme = "none";
+    auto register_part = [&](size_t idx, uint8_t ptype, uint32_t start, uint32_t count, const char* lbl) {
+        if (idx >= kMaxParts || count == 0) return;
+        parts[idx].valid = true;
+        parts[idx].type = ptype;
+        parts[idx].start_lba = start;
+        parts[idx].sectors = count;
+        size_t j = 0;
+        if (lbl) {
+            while (lbl[j] != '\0' && j + 1 < sizeof(parts[idx].label)) {
+                parts[idx].label[j] = lbl[j];
+                ++j;
+            }
+        }
+        parts[idx].label[j] = '\0';
+        parts[idx].ep = usr::ring_call(ring, usr::make_sqe(
+            abi::OpCode::kServe, 0,
+            reinterpret_cast<uintptr_t>(kPartPaths[idx]),
+            usr::cstr_len(kPartPaths[idx]), 0, 103));
+    };
     if (dev) {
         char sec0[512]{};
-        if (dev->read_sector(dev, ring, 0, sec0, 512) &&
-            static_cast<uint8_t>(sec0[510]) == 0x55u &&
-            static_cast<uint8_t>(sec0[511]) == 0xAAu) {
-            static constexpr const char* kPartPaths[4] = {
-                "/dev/blk0p1", "/dev/blk0p2", "/dev/blk0p3", "/dev/blk0p4"
-            };
-            bool parsed_gpt = false;
-            if (static_cast<uint8_t>(sec0[446 + 4]) == 0xEEu) {
-                char gpt_hdr[512]{};
-                if (dev->read_sector(dev, ring, 1, gpt_hdr, 512) &&
-                    gpt_hdr[0] == 'E' && gpt_hdr[1] == 'F' && gpt_hdr[2] == 'I' && gpt_hdr[3] == ' ' &&
-                    gpt_hdr[4] == 'P' && gpt_hdr[5] == 'A' && gpt_hdr[6] == 'R' && gpt_hdr[7] == 'T') {
-                    const uint64_t ent_lba = abi::rd_le64(reinterpret_cast<const uint8_t*>(gpt_hdr + 72));
-                    const uint32_t ent_cnt = abi::rd_le32(reinterpret_cast<const uint8_t*>(gpt_hdr + 80));
-                    const uint32_t ent_sz  = abi::rd_le32(reinterpret_cast<const uint8_t*>(gpt_hdr + 84));
-                    char gpt_ent[512]{};
-                    if (ent_sz == 128u && ent_cnt > 0 && dev->read_sector(dev, ring, ent_lba, gpt_ent, 512)) {
-                        parsed_gpt = true;
-                        const size_t lim = (ent_cnt < 4u) ? ent_cnt : 4u;
-                        for (size_t i = 0; i < lim; ++i) {
-                            const uint8_t* e = reinterpret_cast<const uint8_t*>(gpt_ent + i * 128);
-                            bool nonempty = false;
-                            for (size_t g = 0; g < 16; ++g) if (e[g] != 0) { nonempty = true; break; }
-                            if (!nonempty) continue;
-                            const uint64_t first = abi::rd_le64(e + 32);
-                            const uint64_t last  = abi::rd_le64(e + 40);
-                            if (first > 0 && last >= first) {
-                                parts[i].valid = true;
-                                parts[i].type = 0x83u;
-                                parts[i].start_lba = static_cast<uint32_t>(first);
-                                parts[i].sectors = static_cast<uint32_t>(last - first + 1u);
-                                parts[i].ep = usr::ring_call(ring, usr::make_sqe(
-                                    abi::OpCode::kServe, 0,
-                                    reinterpret_cast<uintptr_t>(kPartPaths[i]),
-                                    usr::cstr_len(kPartPaths[i]), 0, 103));
+        if (dev->read_sector(dev, ring, 0, sec0, 512)) {
+            bool parsed = false;
+            // 1. Apple Partition Map (APM): "ER" Driver Descriptor Map at block 0 or "PM" at block 1.
+            uint32_t apm_blk_sz = 512u;
+            bool try_apm = false;
+            if (sec0[0] == 'E' && sec0[1] == 'R') {
+                const uint16_t bsz = abi::rd_be16(reinterpret_cast<const uint8_t*>(sec0 + 2));
+                if (bsz == 512u || bsz == 2048u) {
+                    apm_blk_sz = bsz;
+                    try_apm = true;
+                }
+            }
+            char sec1[512]{};
+            const uint32_t sec_per_blk = apm_blk_sz / 512u;
+            if (!try_apm && dev->read_sector(dev, ring, 1, sec1, 512) && sec1[0] == 'P' && sec1[1] == 'M') {
+                try_apm = true;
+            }
+            if (try_apm && dev->read_sector(dev, ring, sec_per_blk, sec1, 512) &&
+                sec1[0] == 'P' && sec1[1] == 'M') {
+                const uint32_t map_cnt = abi::rd_be32(reinterpret_cast<const uint8_t*>(sec1 + 4));
+                if (map_cnt > 0 && map_cnt <= 256u) {
+                    parsed = true;
+                    part_scheme = "APM";
+                    size_t pidx = 0;
+                    for (uint32_t m = 0; m < map_cnt && pidx < kMaxParts; ++m) {
+                        char psec[512]{};
+                        if (!dev->read_sector(dev, ring, (1u + m) * sec_per_blk, psec, 512)) break;
+                        if (psec[0] != 'P' || psec[1] != 'M') break;
+                        const uint32_t pstart = abi::rd_be32(reinterpret_cast<const uint8_t*>(psec + 8)) * sec_per_blk;
+                        const uint32_t pcount = abi::rd_be32(reinterpret_cast<const uint8_t*>(psec + 12)) * sec_per_blk;
+                        char ptype_str[24]{};
+                        for (size_t k = 0; k < 23 && psec[48 + k] != '\0'; ++k) ptype_str[k] = psec[48 + k];
+                        // Skip Apple_Free gaps; expose partition map & all real Apple/Unix partitions.
+                        if (ptype_str[0] == 'A' && ptype_str[6] == 'F' && ptype_str[7] == 'r' &&
+                            ptype_str[8] == 'e' && ptype_str[9] == 'e') {
+                            continue;
+                        }
+                        uint8_t code = 0xAFu; // Apple HFS/APM default
+                        if (ptype_str[0] == 'A' && ptype_str[6] == 'U' && ptype_str[7] == 'N') code = 0x83u;
+                        register_part(pidx++, code, pstart, pcount, ptype_str);
+                    }
+                }
+            }
+            // 2. GPT (GUID Partition Table): protective MBR (0xEE) or "EFI PART" at LBA 1.
+            if (!parsed && static_cast<uint8_t>(sec0[510]) == 0x55u && static_cast<uint8_t>(sec0[511]) == 0xAAu) {
+                bool has_ee = false;
+                for (size_t i = 0; i < 4; ++i) {
+                    if (static_cast<uint8_t>(sec0[446 + i * 16 + 4]) == 0xEEu) has_ee = true;
+                }
+                if (has_ee) {
+                    char gpt_hdr[512]{};
+                    if (dev->read_sector(dev, ring, 1, gpt_hdr, 512) &&
+                        gpt_hdr[0] == 'E' && gpt_hdr[1] == 'F' && gpt_hdr[2] == 'I' && gpt_hdr[3] == ' ' &&
+                        gpt_hdr[4] == 'P' && gpt_hdr[5] == 'A' && gpt_hdr[6] == 'R' && gpt_hdr[7] == 'T') {
+                        const uint64_t ent_lba = abi::rd_le64(reinterpret_cast<const uint8_t*>(gpt_hdr + 72));
+                        const uint32_t ent_cnt = abi::rd_le32(reinterpret_cast<const uint8_t*>(gpt_hdr + 80));
+                        const uint32_t ent_sz  = abi::rd_le32(reinterpret_cast<const uint8_t*>(gpt_hdr + 84));
+                        if (ent_sz >= 128u && ent_sz <= 512u && (512u % ent_sz) == 0 && ent_cnt > 0) {
+                            parsed = true;
+                            part_scheme = "GPT";
+                            const uint32_t per_sec = 512u / ent_sz;
+                            const uint32_t max_ent = (ent_cnt < 128u) ? ent_cnt : 128u;
+                            size_t pidx = 0;
+                            char gpt_ent[512]{};
+                            uint32_t loaded_sec = 0xFFFFFFFFu;
+                            for (uint32_t i = 0; i < max_ent && pidx < kMaxParts; ++i) {
+                                const uint32_t s_idx = i / per_sec;
+                                if (s_idx != loaded_sec) {
+                                    if (!dev->read_sector(dev, ring, ent_lba + s_idx, gpt_ent, 512)) break;
+                                    loaded_sec = s_idx;
+                                }
+                                const uint8_t* e = reinterpret_cast<const uint8_t*>(gpt_ent + (i % per_sec) * ent_sz);
+                                bool nonempty = false;
+                                for (size_t g = 0; g < 16; ++g) if (e[g] != 0) { nonempty = true; break; }
+                                if (!nonempty) continue;
+                                const uint64_t first = abi::rd_le64(e + 32);
+                                const uint64_t last  = abi::rd_le64(e + 40);
+                                if (first > 0 && last >= first) {
+                                    const uint32_t g0 = abi::rd_le32(e);
+                                    const char* glbl = (g0 == 0xC12A7328u) ? "EFI_System"
+                                                     : (g0 == 0x0FC63DAFu) ? "Linux_FS"
+                                                     : (g0 == 0xEBD0A0A2u) ? "Basic_Data"
+                                                     : (g0 == 0x48465300u) ? "Apple_HFS+"
+                                                                           : "GPT_Part";
+                                    const uint8_t pcode = (g0 == 0xC12A7328u) ? 0xEFu
+                                                        : (g0 == 0xEBD0A0A2u) ? 0x0Cu
+                                                        : (g0 == 0x48465300u) ? 0xAFu : 0x83u;
+                                    register_part(pidx++, pcode, static_cast<uint32_t>(first),
+                                                  static_cast<uint32_t>(last - first + 1u), glbl);
+                                }
                             }
                         }
                     }
                 }
             }
-            if (!parsed_gpt) {
+            // 3. Standard MBR (+ EBR extended/logical partitions 0x05/0x0F).
+            if (!parsed && static_cast<uint8_t>(sec0[510]) == 0x55u && static_cast<uint8_t>(sec0[511]) == 0xAAu) {
+                part_scheme = "MBR";
+                uint32_t ext_base = 0;
                 for (size_t i = 0; i < 4; ++i) {
                     const uint8_t* e = reinterpret_cast<const uint8_t*>(sec0 + 446 + i * 16);
                     const uint8_t ptype = e[4];
                     const uint32_t start = abi::rd_le32(e + 8);
                     const uint32_t count = abi::rd_le32(e + 12);
-                    if (ptype != 0 && count > 0) {
-                        parts[i].valid = true;
-                        parts[i].type = ptype;
-                        parts[i].start_lba = start;
-                        parts[i].sectors = count;
-                        parts[i].ep = usr::ring_call(ring, usr::make_sqe(
-                            abi::OpCode::kServe, 0,
-                            reinterpret_cast<uintptr_t>(kPartPaths[i]),
-                            usr::cstr_len(kPartPaths[i]), 0, 103));
+                    if (ptype == 0 || count == 0) continue;
+                    if (ptype == 0x05u || ptype == 0x0Fu) {
+                        ext_base = start;
+                        continue;
+                    }
+                    const char* mlbl = (ptype == 0x83u) ? "Linux"
+                                     : (ptype == 0x0Bu || ptype == 0x0Cu) ? "FAT32"
+                                     : (ptype == 0xEFu) ? "EFI" : "MBR";
+                    register_part(i, ptype, start, count, mlbl);
+                }
+                if (ext_base != 0) {
+                    uint32_t ebr_lba = ext_base;
+                    size_t log_idx = 4;
+                    for (int chain = 0; chain < 12 && log_idx < kMaxParts; ++chain) {
+                        char ebr[512]{};
+                        if (!dev->read_sector(dev, ring, ebr_lba, ebr, 512) ||
+                            static_cast<uint8_t>(ebr[510]) != 0x55u ||
+                            static_cast<uint8_t>(ebr[511]) != 0xAAu) break;
+                        const uint8_t* e0 = reinterpret_cast<const uint8_t*>(ebr + 446);
+                        if (e0[4] != 0 && abi::rd_le32(e0 + 12) > 0) {
+                            register_part(log_idx++, e0[4], ebr_lba + abi::rd_le32(e0 + 8),
+                                          abi::rd_le32(e0 + 12), "Logical");
+                        }
+                        const uint8_t* e1 = reinterpret_cast<const uint8_t*>(ebr + 446 + 16);
+                        const uint32_t next_off = abi::rd_le32(e1 + 8);
+                        if (e1[4] == 0 || next_off == 0) break;
+                        ebr_lba = ext_base + next_off;
                     }
                 }
             }
         }
     }
+    static constexpr char kPartsInfoPath[] = "/dev/blk0.parts";
+    const int32_t ep_parts = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPartsInfoPath),
+        sizeof(kPartsInfoPath) - 1, 0, 104));
 
     abi::IpcMsg msg;
     bool has_reply = false;
@@ -151,11 +260,44 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r > 0) {
             const int32_t cur_ep = static_cast<int32_t>(msg.reserved);
             int32_t reply_code = abi::kErrOk;
-            {
+            if (cur_ep == ep_parts) {
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0 && msg.len > 0) {
+                    char* dst = map_client_shm(ring, msg.shm_id);
+                    if (dst && msg.shm_offset <= 262144u && msg.len <= 262144u - msg.shm_offset) {
+                        static char ptxt[1024];
+                        size_t pos = 0;
+                        pos = usr::append_str(ptxt, pos, "scheme=");
+                        pos = usr::append_str(ptxt, pos, part_scheme);
+                        ptxt[pos++] = '\n';
+                        for (size_t i = 0; i < kMaxParts; ++i) {
+                            if (!parts[i].valid) continue;
+                            if (pos + 80 >= sizeof(ptxt)) break;
+                            pos = usr::append_str(ptxt, pos, kPartPaths[i]);
+                            pos = usr::append_str(ptxt, pos, " lba=");
+                            pos = usr::append_uint(ptxt, pos, parts[i].start_lba);
+                            pos = usr::append_str(ptxt, pos, " sectors=");
+                            pos = usr::append_uint(ptxt, pos, parts[i].sectors);
+                            pos = usr::append_str(ptxt, pos, " type=");
+                            pos = usr::append_str(ptxt, pos, parts[i].label[0] ? parts[i].label : "part");
+                            ptxt[pos++] = '\n';
+                        }
+                        const size_t off = msg.file_offset;
+                        size_t n = 0;
+                        if (off < pos) {
+                            n = pos - off;
+                            if (n > msg.len) n = msg.len;
+                            for (size_t k = 0; k < n; ++k) dst[msg.shm_offset + k] = ptxt[off + k];
+                        }
+                        reply_code = static_cast<int32_t>(n);
+                    } else {
+                        reply_code = abi::kErrInval;
+                    }
+                }
+            } else {
                 uint32_t lba_base = 0;
                 uint32_t lba_limit = 0xFFFFFFFFu;
                 bool valid_ep = (cur_ep == ep_disk);
-                for (size_t i = 0; i < 4; ++i) {
+                for (size_t i = 0; i < kMaxParts; ++i) {
                     if (parts[i].valid && cur_ep == parts[i].ep) {
                         lba_base = parts[i].start_lba;
                         lba_limit = parts[i].sectors;
@@ -192,7 +334,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     const int32_t ep2 = static_cast<int32_t>(msg2.reserved);
                                     uint32_t base2 = 0, lim2 = 0xFFFFFFFFu;
                                     bool ok2 = (ep2 == ep_disk);
-                                    for (size_t i = 0; i < 4; ++i) {
+                                    for (size_t i = 0; i < kMaxParts; ++i) {
                                         if (parts[i].valid && ep2 == parts[i].ep) {
                                             base2 = parts[i].start_lba;
                                             lim2 = parts[i].sectors;

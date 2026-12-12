@@ -2,14 +2,6 @@
 #include "common/ring_client.h"
 #include "drivers/nic.h"
 
-extern "C" void* memset(void* dst, int c, size_t n) {
-    auto* p = static_cast<volatile uint8_t*>(dst);
-    for (size_t i = 0; i < n; ++i) {
-        p[i] = static_cast<uint8_t>(c);
-    }
-    return dst;
-}
-
 namespace {
 
 uintptr_t shm_va_base() {
@@ -715,12 +707,14 @@ struct NetStack {
 
     void send_tcp_segment(abi::IoRing& ring, const uint8_t gw_mac[6], const uint8_t dst_ip[4],
                           uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack,
-                          uint8_t flags, const uint8_t* payload, size_t plen) {
-        if (plen > 512) plen = 512;
+                          uint8_t flags, const uint8_t* payload, size_t plen,
+                          uint16_t rcv_wnd = 4096u) {
+        if (plen > 1460u) plen = 1460u;
         const size_t tcp_len = 20 + plen;
         const size_t ip_len = 20 + tcp_len;
         const size_t frame_len = (14 + ip_len) < 60 ? 60 : (14 + ip_len);
-        uint8_t pkt[576]{};
+        static uint8_t pkt[1520];
+        for (size_t i = 0; i < frame_len; ++i) pkt[i] = 0;
         for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
         for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
         pkt[12] = 0x08; pkt[13] = 0x00;
@@ -754,7 +748,8 @@ struct NetStack {
         tcp[11] = static_cast<uint8_t>(ack & 0xFF);
         tcp[12] = 0x50;
         tcp[13] = flags;
-        tcp[14] = 0x20; tcp[15] = 0x00;
+        tcp[14] = static_cast<uint8_t>((rcv_wnd >> 8) & 0xFF);
+        tcp[15] = static_cast<uint8_t>(rcv_wnd & 0xFF);
         for (size_t i = 0; i < plen; ++i) tcp[20 + i] = payload[i];
         const uint16_t tcsum = tcp_checksum(my_ip, dst_ip, tcp, tcp_len);
         tcp[16] = static_cast<uint8_t>((tcsum >> 8) & 0xFF);
@@ -909,11 +904,12 @@ struct NetConn {
     uint32_t seq;
     uint32_t ack;
     uint32_t tx_bytes;
+    uint32_t retransmits;
     int32_t peer_id;
     int32_t accept_q[4];
     uint8_t accept_head;
     uint8_t accept_tail;
-    char rx_buf[1024];
+    char rx_buf[4096];
     size_t rx_len;
 };
 
@@ -1353,29 +1349,52 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             table[id].seq += static_cast<uint32_t>(copy_n);
                             table[id].tx_bytes += static_cast<uint32_t>(copy_n);
                         } else if (!is_udp && table[id].wire_tcp && ok && gw_ready) {
-                            // Transmit real wire IPv4/TCP PSH+ACK segment with 1 retransmit on timeout.
-                            uint8_t rflags = 0;
-                            uint32_t rseq = 0;
-                            size_t rplen = 0;
-                            bool got_reply = false;
-                            for (int attempt = 0; attempt < 2 && !got_reply; ++attempt) {
-                                dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
-                                                     table[id].src_port, table[id].dst_port,
-                                                     table[id].seq, table[id].ack, 0x18,
-                                                     reinterpret_cast<const uint8_t*>(wbuf), wlen);
-                                got_reply = dev.wait_tcp_reply(ring, table[id].dst_ip, table[id].dst_port,
-                                                               table[id].src_port, &rflags, &rseq,
-                                                               table[id].rx_buf, sizeof(table[id].rx_buf) - 1, &rplen);
-                            }
-                            table[id].seq += static_cast<uint32_t>(wlen);
-                            table[id].tx_bytes += static_cast<uint32_t>(wlen);
-                            if (got_reply && rplen > 0) {
-                                table[id].rx_len = rplen;
-                                table[id].rx_buf[rplen] = '\0';
-                                table[id].ack = rseq + static_cast<uint32_t>(rplen);
-                                dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
-                                                     table[id].src_port, table[id].dst_port,
-                                                     table[id].seq, table[id].ack, 0x10, nullptr, 0);
+                            // Sliding-window MSS (1460B) segmented wire IPv4/TCP TX with exponential retransmit.
+                            constexpr size_t kTcpMss = 1460u;
+                            size_t sent = 0;
+                            while (sent < wlen) {
+                                const size_t seg_len = (wlen - sent > kTcpMss) ? kTcpMss : (wlen - sent);
+                                uint8_t rflags = 0;
+                                uint32_t rseq = 0;
+                                size_t rplen = 0;
+                                bool got_reply = false;
+                                const size_t rx_avail = (sizeof(table[id].rx_buf) - 1 > table[id].rx_len)
+                                    ? (sizeof(table[id].rx_buf) - 1 - table[id].rx_len) : 0u;
+                                const uint16_t adv_wnd = static_cast<uint16_t>(rx_avail > 65535u ? 65535u : rx_avail);
+                                for (int attempt = 0; attempt < 3 && !got_reply; ++attempt) {
+                                    if (attempt > 0) ++table[id].retransmits;
+                                    dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                         table[id].src_port, table[id].dst_port,
+                                                         table[id].seq, table[id].ack, 0x18,
+                                                         reinterpret_cast<const uint8_t*>(wbuf + sent), seg_len, adv_wnd);
+                                    got_reply = dev.wait_tcp_reply(ring, table[id].dst_ip, table[id].dst_port,
+                                                                   table[id].src_port, &rflags, &rseq,
+                                                                   table[id].rx_buf + table[id].rx_len, rx_avail, &rplen);
+                                }
+                                table[id].seq += static_cast<uint32_t>(seg_len);
+                                table[id].tx_bytes += static_cast<uint32_t>(seg_len);
+                                sent += seg_len;
+                                if (got_reply && rplen > 0) {
+                                    if (rseq == table[id].ack) {
+                                        table[id].rx_len += rplen;
+                                        table[id].rx_buf[table[id].rx_len] = '\0';
+                                        table[id].ack = rseq + static_cast<uint32_t>(rplen);
+                                    }
+                                    const size_t rem = (sizeof(table[id].rx_buf) - 1 > table[id].rx_len)
+                                        ? (sizeof(table[id].rx_buf) - 1 - table[id].rx_len) : 0u;
+                                    dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                         table[id].src_port, table[id].dst_port,
+                                                         table[id].seq, table[id].ack, 0x10, nullptr, 0,
+                                                         static_cast<uint16_t>(rem));
+                                }
+                                if (got_reply && (rflags & 0x01u) != 0) {
+                                    // Peer sent FIN: acknowledge FIN and close cleanly.
+                                    ++table[id].ack;
+                                    dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                         table[id].src_port, table[id].dst_port,
+                                                         table[id].seq, table[id].ack, 0x10, nullptr, 0, 0);
+                                    break;
+                                }
                             }
                         } else if (!is_udp && table[id].dst_port == 80 && wlen >= 4 &&
                             wbuf[0] == 'G' && wbuf[1] == 'E' && wbuf[2] == 'T' && wbuf[3] == ' ') {

@@ -352,11 +352,72 @@ void      glCallList(GLuint list);
 GLboolean glIsList(GLuint list);
 
 // Buffer objects (GL 1.5 VBO / IBO)
-void glGenBuffers(GLsizei n, GLuint* buffers);
-void glDeleteBuffers(GLsizei n, const GLuint* buffers);
-void glBindBuffer(GLenum target, GLuint buffer);
-void glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum usage);
-void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void* data);
+void      glGenBuffers(GLsizei n, GLuint* buffers);
+void      glDeleteBuffers(GLsizei n, const GLuint* buffers);
+void      glBindBuffer(GLenum target, GLuint buffer);
+void      glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum usage);
+void      glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void* data);
+GLboolean glIsBuffer(GLuint buffer);
+void      glGetBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, void* data);
+void      glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params);
+
+// GL 1.4 enums & entry points
+constexpr GLenum GL_MIRRORED_REPEAT            = 0x8370;
+constexpr GLenum GL_COLOR_SUM                  = 0x8458;
+constexpr GLenum GL_SECONDARY_COLOR_ARRAY      = 0x845E;
+constexpr GLenum GL_FOG_COORD_SRC              = 0x8450;
+constexpr GLenum GL_FOG_COORD                  = 0x8451;
+constexpr GLenum GL_FRAGMENT_DEPTH             = 0x8452;
+constexpr GLenum GL_FOG_COORD_ARRAY            = 0x8457;
+constexpr GLenum GL_POINT_SIZE_MIN             = 0x8126;
+constexpr GLenum GL_POINT_SIZE_MAX             = 0x8127;
+constexpr GLenum GL_POINT_FADE_THRESHOLD_SIZE  = 0x8128;
+constexpr GLenum GL_POINT_DISTANCE_ATTENUATION = 0x8129;
+constexpr GLenum GL_GENERATE_MIPMAP            = 0x8191;
+constexpr GLenum GL_INCR_WRAP                  = 0x8507;
+constexpr GLenum GL_DECR_WRAP                  = 0x8508;
+constexpr GLenum GL_CONSTANT_COLOR             = 0x8001;
+constexpr GLenum GL_ONE_MINUS_CONSTANT_COLOR   = 0x8002;
+constexpr GLenum GL_CONSTANT_ALPHA             = 0x8003;
+constexpr GLenum GL_ONE_MINUS_CONSTANT_ALPHA   = 0x8004;
+constexpr GLenum GL_ONE_MINUS_SRC_COLOR        = 0x0301;
+constexpr GLenum GL_DST_ALPHA                  = 0x0304;
+constexpr GLenum GL_ONE_MINUS_DST_ALPHA        = 0x0305;
+constexpr GLenum GL_ONE_MINUS_DST_COLOR        = 0x0307;
+constexpr GLenum GL_LINEAR_MIPMAP_NEAREST      = 0x2701;
+constexpr GLenum GL_LINEAR_MIPMAP_LINEAR       = 0x2703;
+
+// GL 1.5 enums & occlusion queries
+constexpr GLenum GL_SAMPLES_PASSED             = 0x8914;
+constexpr GLenum GL_QUERY_RESULT               = 0x8866;
+constexpr GLenum GL_QUERY_RESULT_AVAILABLE     = 0x8867;
+constexpr GLenum GL_BUFFER_SIZE                = 0x8764;
+constexpr GLenum GL_BUFFER_USAGE               = 0x8765;
+constexpr GLenum GL_SRC0_RGB                   = 0x8580;
+constexpr GLenum GL_SRC1_RGB                   = 0x8581;
+constexpr GLenum GL_SRC2_RGB                   = 0x8582;
+constexpr GLenum GL_SRC0_ALPHA                 = 0x8588;
+constexpr GLenum GL_SRC1_ALPHA                 = 0x8589;
+constexpr GLenum GL_SRC2_ALPHA                 = 0x858A;
+
+void      glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha);
+void      glSecondaryColor3f(GLfloat r, GLfloat g, GLfloat b);
+void      glSecondaryColor3fv(const GLfloat* v);
+void      glSecondaryColorPointer(GLint size, GLenum type, GLsizei stride, const void* ptr);
+void      glFogCoordf(GLfloat coord);
+void      glFogCoordfv(const GLfloat* coord);
+void      glFogCoordPointer(GLenum type, GLsizei stride, const void* ptr);
+void      glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount);
+void      glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices, GLsizei drawcount);
+void      glPointParameterf(GLenum pname, GLfloat param);
+void      glPointParameterfv(GLenum pname, const GLfloat* params);
+void      glGenQueries(GLsizei n, GLuint* ids);
+void      glDeleteQueries(GLsizei n, const GLuint* ids);
+GLboolean glIsQuery(GLuint id);
+void      glBeginQuery(GLenum target, GLuint id);
+void      glEndQuery(GLenum target);
+void      glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params);
+void      glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params);
 
 // Vertex arrays & indexed draws
 void glEnableClientState(GLenum array);

@@ -41,8 +41,23 @@ constexpr uint32_t k3dStateBlend      = 1u << 2; // Enable alpha blending (SRC_A
 constexpr uint32_t k3dStateBlendAdd   = 1u << 3; // Additive blending (ONE, ONE) when k3dStateBlend is set
 constexpr uint32_t k3dStateScissor    = 1u << 4; // Enable scissor clip rectangle
 constexpr uint32_t k3dStateDepthLeq   = 1u << 5; // Use Z <= Zbuf (GL_LEQUAL) instead of Z < Zbuf (GL_LESS)
-constexpr uint32_t k3dStateAlphaTest  = 1u << 6; // Discard fragments with alpha < 0.5 (GL_ALPHA_TEST)
-constexpr uint32_t k3dStateBlendMul   = 1u << 7; // Multiplicative blend (DST_COLOR, ZERO) for lightmaps/multitexture
+constexpr uint32_t k3dStateAlphaTest    = 1u << 6;  // Discard fragments with alpha < 0.5 (GL_ALPHA_TEST)
+constexpr uint32_t k3dStateBlendMul     = 1u << 7;  // Multiplicative blend (DST_COLOR, ZERO) for lightmaps/multitexture
+constexpr uint32_t k3dStateTexFilterLin = 1u << 8;  // Bilinear texture filtering (GL_LINEAR vs GL_NEAREST)
+constexpr uint32_t k3dStateTexClampU    = 1u << 9;  // GL_CLAMP_TO_EDGE on U
+constexpr uint32_t k3dStateTexClampV    = 1u << 10; // GL_CLAMP_TO_EDGE on V
+constexpr uint32_t k3dStateTexMirrorU   = 1u << 11; // GL 1.4 GL_MIRRORED_REPEAT on U
+constexpr uint32_t k3dStateTexMirrorV   = 1u << 12; // GL 1.4 GL_MIRRORED_REPEAT on V
+constexpr uint32_t k3dStateBlendSrcCol  = 1u << 13; // Extended blend: (ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR)
+constexpr uint32_t k3dStateBlendDstA    = 1u << 14; // Extended blend: (DST_ALPHA, ONE_MINUS_DST_ALPHA)
+constexpr uint32_t k3dStateDepthAlways  = 1u << 15; // GL_ALWAYS depth func
+constexpr uint32_t k3dStateDepthGeq     = 1u << 16; // GL_GEQUAL depth func
+constexpr uint32_t k3dStateDepthGt      = 1u << 17; // GL_GREATER depth func
+constexpr uint32_t k3dStateDepthEq      = 1u << 18; // GL_EQUAL depth func
+constexpr uint32_t k3dStateDepthNeq     = 1u << 19; // GL_NOTEQUAL depth func
+constexpr uint32_t k3dStateColorSum     = 1u << 20; // GL 1.4 GL_COLOR_SUM secondary specular color addition
+constexpr uint32_t k3dStateTexMod2x     = 1u << 21; // GL 1.3/1.4 GL_RGB_SCALE=2.0 (G400 TDualStage 2x modulate)
+constexpr uint32_t k3dStateTexAdd       = 1u << 22; // GL 1.3/1.4 GL_ADD texture env (G400 TDualStage add)
 
 // Special GEM handle 0 always refers to the active CRTC scanout framebuffer.
 constexpr uint32_t kDrmHandleScanout = 0u;

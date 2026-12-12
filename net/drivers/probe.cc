@@ -13,6 +13,8 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendVirtio,  abi::kPciDevVirtioNetLegacy, probe_virtio_net_pci},
     {abi::kPciVendVirtio,  abi::kPciDevVirtioNetModern, probe_virtio_net_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      probe_e1000_pci},
+    {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     probe_e1000_pci},
+    {abi::kPciVendRealtek, abi::kPciDevRealtek8139,     probe_rtl8139_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8111,         probe_rtl8111_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8161,         probe_rtl8111_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8136,         probe_rtl8111_pci},

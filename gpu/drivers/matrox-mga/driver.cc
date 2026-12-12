@@ -1,3 +1,4 @@
+#include "abi/drm.h"
 #include "drivers/fb_drv.h"
 
 // Native Matrox MGA (G200 / G400 / G450 / G550) KMS Modesetting & Hardware 2D Acceleration Driver.
@@ -102,10 +103,14 @@ constexpr uintptr_t kMgaStencilCtl  = 0x2CCC;
 // MGAREG_ALPHACTRL bitfields (mesa-remeber mgaregs.h / mgastate.c)
 constexpr uint32_t kAcSrcOne           = 0x00000001u;
 constexpr uint32_t kAcSrcDstColor      = 0x00000002u;
+constexpr uint32_t kAcSrcOmDstColor    = 0x00000003u;
 constexpr uint32_t kAcSrcSrcAlpha      = 0x00000004u;
+constexpr uint32_t kAcSrcDstAlpha      = 0x00000006u;
 constexpr uint32_t kAcDstZero          = 0x00000000u;
 constexpr uint32_t kAcDstOne           = 0x00000010u;
+constexpr uint32_t kAcDstOmSrcColor    = 0x00000030u;
 constexpr uint32_t kAcDstOmSrcAlpha    = 0x00000050u;
+constexpr uint32_t kAcDstOmDstAlpha    = 0x00000070u;
 constexpr uint32_t kAcAmodeAlphaChan   = 0x00000100u;
 constexpr uint32_t kAcAtEn             = 0x00001000u;
 constexpr uint32_t kAcAtModeAgte       = 0x0000E000u;
@@ -153,8 +158,13 @@ constexpr uintptr_t kMgaTDualStage1 = 0x2CFC;
 constexpr uint32_t kDwgILoad        = 0x00000009u;
 constexpr uint32_t kDwgAtypeZI      = 0x00000030u; // Gouraud-interpolated RGB + Z-test & Z-write
 constexpr uint32_t kDwgAtypeI       = 0x00000070u; // Gouraud-interpolated RGB, no Z-write
+constexpr uint32_t kDwgZModeNoZcmp  = 0x00000000u; // GL_ALWAYS
+constexpr uint32_t kDwgZModeZe      = 0x00000200u; // GL_EQUAL
+constexpr uint32_t kDwgZModeZne     = 0x00000300u; // GL_NOTEQUAL
 constexpr uint32_t kDwgZModeZlt     = 0x00000400u; // Z < Zbuf passes depth test (DC_zmode_zlt)
 constexpr uint32_t kDwgZModeZlte    = 0x00000500u; // Z <= Zbuf passes depth test (DC_zmode_zlte)
+constexpr uint32_t kDwgZModeZgt     = 0x00000600u; // GL_GREATER
+constexpr uint32_t kDwgZModeZgte    = 0x00000700u; // GL_GEQUAL
 constexpr uint32_t kDwgLinear       = 0x00000080u;
 constexpr uint32_t kDwgSolid        = 0x00000800u;
 constexpr uint32_t kDwgArZero       = 0x00001000u;
@@ -662,20 +672,34 @@ bool mga_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     return true;
 }
 
+uint32_t mga_zmode_bits(uint32_t sf) {
+    if ((sf & abi::k3dStateDepthAlways) != 0u) return kDwgZModeNoZcmp;
+    if ((sf & abi::k3dStateDepthGeq) != 0u)    return kDwgZModeZgte;
+    if ((sf & abi::k3dStateDepthGt) != 0u)     return kDwgZModeZgt;
+    if ((sf & abi::k3dStateDepthEq) != 0u)     return kDwgZModeZe;
+    if ((sf & abi::k3dStateDepthNeq) != 0u)    return kDwgZModeZne;
+    if ((sf & abi::k3dStateDepthLeq) != 0u)    return kDwgZModeZlte;
+    return kDwgZModeZlt;
+}
+
 uint32_t mga_build_alphactrl(const MgaDev* m, bool textured, uint32_t vtx_alpha) {
     uint32_t ac = kAcAmodeAlphaChan;
-    if ((m->state_flags & 4u) != 0u) { // k3dStateBlend
-        if ((m->state_flags & 128u) != 0u) { // k3dStateBlendMul (DST_COLOR, ZERO)
+    if ((m->state_flags & abi::k3dStateBlend) != 0u) {
+        if ((m->state_flags & abi::k3dStateBlendMul) != 0u) {
             ac |= kAcSrcDstColor | kAcDstZero;
-        } else if ((m->state_flags & 8u) != 0u) { // k3dStateBlendAdd (ONE, ONE)
+        } else if ((m->state_flags & abi::k3dStateBlendSrcCol) != 0u) {
+            ac |= kAcSrcOmDstColor | kAcDstOmSrcColor;
+        } else if ((m->state_flags & abi::k3dStateBlendDstA) != 0u) {
+            ac |= kAcSrcDstAlpha | kAcDstOmDstAlpha;
+        } else if ((m->state_flags & abi::k3dStateBlendAdd) != 0u) {
             ac |= kAcSrcOne | kAcDstOne;
-        } else { // standard SRC_ALPHA, 1 - SRC_ALPHA
+        } else {
             ac |= kAcSrcSrcAlpha | kAcDstOmSrcAlpha;
         }
     } else {
         ac |= kAcSrcOne | kAcDstZero;
     }
-    if ((m->state_flags & 64u) != 0u) { // k3dStateAlphaTest (alpha >= 128)
+    if ((m->state_flags & abi::k3dStateAlphaTest) != 0u) {
         ac |= kAcAtEn | kAcAtModeAgte | (128u << 16);
     }
     ac |= (textured && vtx_alpha == 255u) ? kAcAlphaSelFromTex : kAcAlphaSelDiffused;
@@ -685,6 +709,11 @@ uint32_t mga_build_alphactrl(const MgaDev* m, bool textured, uint32_t vtx_alpha)
 void mga_hw_set_3d_state(FbDev* self, uint32_t state_flags,
                          uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
     auto* m = reinterpret_cast<MgaDev*>(self);
+    constexpr uint32_t kTexStateMask = abi::k3dStateTexFilterLin | abi::k3dStateTexClampU |
+                                       abi::k3dStateTexClampV | abi::k3dStateTexMod2x | abi::k3dStateTexAdd;
+    if ((m->state_flags & kTexStateMask) != (state_flags & kTexStateMask)) {
+        m->last_tex_off = 0xFFFFFFFFu; // Force TMU register reprogram on wrap/filter/env change
+    }
     m->state_flags = state_flags;
     m->sc_x = sx; m->sc_y = sy; m->sc_w = sw; m->sc_h = sh;
 }
@@ -932,7 +961,7 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     const float dr_dy = grad_y(r0, r1, r2), dg_dy = grad_y(g0, g1, g2), db_dy = grad_y(b0, b1, b2);
     const float fdx = cx - static_cast<float>(x0), fdy = cy - static_cast<float>(y0);
 
-    const uint32_t z_cmp = ((m->state_flags & 32u) != 0u) ? kDwgZModeZlte : kDwgZModeZlt;
+    const uint32_t z_cmp = mga_zmode_bits(m->state_flags);
     const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
     auto vtx_a = [](uint32_t c) -> uint32_t { const uint32_t a = (c >> 24) & 0xFFu; return a ? a : 255u; };
     const uint32_t avg_a = (vtx_a(rgb0) + vtx_a(rgb1) + vtx_a(rgb2)) / 3u;
@@ -1044,6 +1073,20 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                           static_cast<int64_t>(p2.x - p0.x) * (p1.y - p0.y);
     if (cross == 0) return true;
 
+    // GL 1.4 GL_MIRRORED_REPEAT UV folding before perspective setup.
+    auto mirror_coord = [](float c) -> float {
+        int32_t fl = static_cast<int32_t>(c);
+        if (c < static_cast<float>(fl)) --fl;
+        float f = c - static_cast<float>(fl);
+        return ((fl & 1) != 0) ? (1.0f - f) : f;
+    };
+    if ((m->state_flags & abi::k3dStateTexMirrorU) != 0u) {
+        p0.u = mirror_coord(p0.u); p1.u = mirror_coord(p1.u); p2.u = mirror_coord(p2.u);
+    }
+    if ((m->state_flags & abi::k3dStateTexMirrorV) != 0u) {
+        p0.v = mirror_coord(p0.v); p1.v = mirror_coord(p1.v); p2.v = mirror_coord(p2.v);
+    }
+
     // Normalize Q by max(q0, q1, q2) and encode s*q, t*q, q in signed 8.24 (per Mesa myst_tris.c).
     float qmax = p0.q;
     if (p1.q > qmax) qmax = p1.q;
@@ -1073,9 +1116,18 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t log2_w = log2_pow2(tex_w), log2_h = log2_pow2(tex_h);
     const uint32_t texwidth  = ((tex_w - 1u) << 18) | (((10u - log2_w - 8u) & 63u) << 9) | ((log2_w + 4u) & 63u);
     const uint32_t texheight = ((tex_h - 1u) << 18) | (((10u - log2_h - 8u) & 63u) << 9) | ((log2_h + 4u) & 63u);
-    const uint32_t texctl = 0x02000006u | 0x00000100u | ((tex_w & 0x7FFu) << 9) | (is_g400 ? 0u : 0x20000000u);
+    const uint32_t clamp_bits =
+        (((m->state_flags & abi::k3dStateTexClampU) != 0u) ? 0x00200000u : 0u) |
+        (((m->state_flags & abi::k3dStateTexClampV) != 0u) ? 0x00400000u : 0u);
+    const uint32_t texctl = 0x02000006u | 0x00000100u | clamp_bits | ((tex_w & 0x7FFu) << 9) | (is_g400 ? 0u : 0x20000000u);
+    const uint32_t texfilter = ((m->state_flags & abi::k3dStateTexFilterLin) != 0u) ? 0x02100022u : 0x02100000u;
+    const uint32_t tdual = ((m->state_flags & abi::k3dStateTexAdd) != 0u)
+        ? 0x40600400u // G400 TDualStage GL_ADD (tex + diffuse)
+        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u)
+            ? 0x40680000u // G400 TDualStage GL_MODULATE * 2.0 (GL_RGB_SCALE=2)
+            : 0x40600000u); // G400 TDualStage GL_MODULATE
 
-    const uint32_t z_cmp = ((m->state_flags & 32u) != 0u) ? kDwgZModeZlte : kDwgZModeZlt;
+    const uint32_t z_cmp = mga_zmode_bits(m->state_flags);
     const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
     auto vtx_a = [](uint32_t c) -> uint32_t { const uint32_t a = (c >> 24) & 0xFFu; return a ? a : 255u; };
     const uint32_t avg_a = (vtx_a(rgb0) + vtx_a(rgb1) + vtx_a(rgb2)) / 3u;
@@ -1084,7 +1136,7 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (m->last_tex_off != tex_vram_off || m->last_tex_w != tex_w || m->last_tex_h != tex_h) {
         mga_emit(m, kMgaTexCtl2, is_g400 ? 0x00008010u : 0x00000010u);
         mga_emit(m, kMgaTexCtl, texctl);
-        mga_emit(m, kMgaTexFilter, 0x02100022u); // TF_fthres(0x10) | TF_filteralpha | bilinear
+        mga_emit(m, kMgaTexFilter, texfilter);
         mga_emit(m, kMgaTexBorder, 0x00000000u);
         mga_emit(m, kMgaTexOrg, is_g400 ? (tex_vram_off | 0x4u) : tex_vram_off);
         mga_emit(m, kMgaTexOrg1, is_g400 ? (tex_w * tex_h * 4u) : tex_vram_off);
@@ -1096,8 +1148,8 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         mga_emit(m, kMgaTexTrans, 0x0000FFFFu);
         mga_emit(m, kMgaTexTransHi, 0x0000FFFFu);
         if (is_g400) {
-            mga_emit(m, kMgaTDualStage0, 0x40600000u); // GL_MODULATE: tex * diffuse (Gouraud lit), alpha = diffuse
-            mga_emit(m, kMgaTDualStage1, 0x40600000u);
+            mga_emit(m, kMgaTDualStage0, tdual);
+            mga_emit(m, kMgaTDualStage1, tdual);
         }
         m->last_tex_off = tex_vram_off;
         m->last_tex_w   = tex_w;
