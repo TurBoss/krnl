@@ -44,11 +44,13 @@ Mat4 mat4_mul(const Mat4& a, const Mat4& b);
 ClipVertex transform_vertex(const Mat4& mvp, float px, float py, float pz,
                             float r, float g, float b, float u, float v, float a = 1.0f);
 
-// Clip a clip-space triangle against the near plane (z >= 0, clip_half_z=true),
+constexpr size_t kMaxClippedTris = 8;
+
+// Clip a clip-space triangle against all 6 homogeneous frustum planes ([-w, w]^3),
 // apply backface culling if configured, perspective-divide, and map to screen space.
-// Writes 0, 1, or 2 triangles into out_tris[2]; returns triangle count.
+// Writes up to kMaxClippedTris triangles into out_tris; returns triangle count.
 size_t clip_and_project_tri(const ClipVertex& c0, const ClipVertex& c1, const ClipVertex& c2,
-                            const ViewportState& vp, CullMode cull, ScreenTri out_tris[2],
+                            const ViewportState& vp, CullMode cull, ScreenTri out_tris[kMaxClippedTris],
                             bool front_ccw = true);
 
 } // namespace gpu::core::util

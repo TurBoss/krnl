@@ -649,7 +649,7 @@ void submit_model_tri(GlImmVert a, GlImmVert b, GlImmVert c) {
     const ClipVertex c1 = gpu::core::util::transform_vertex(mvp, b.x, b.y, b.z, b.r, b.g, b.b, b.u, b.v, b.a);
     const ClipVertex c2 = gpu::core::util::transform_vertex(mvp, c.x, c.y, c.z, c.r, c.g, c.b, c.u, c.v, c.a);
 
-    ScreenTri out_tris[2]{};
+    ScreenTri out_tris[gpu::core::util::kMaxClippedTris]{};
     const CullMode cm = g.cull_en ? g.cull_mode : CullMode::kNone;
     const size_t n = gpu::core::util::clip_and_project_tri(c0, c1, c2, g.vp, cm, out_tris, g.front_ccw);
     if (g.poly_mode == GL_FILL && n > 0u) {
@@ -679,7 +679,7 @@ void submit_model_tri(GlImmVert a, GlImmVert b, GlImmVert c) {
         const ClipVertex m0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, 1.0f, 1.0f, 1.0f, a.u1, a.v1, 1.0f);
         const ClipVertex m1 = gpu::core::util::transform_vertex(mvp, b.x, b.y, b.z, 1.0f, 1.0f, 1.0f, b.u1, b.v1, 1.0f);
         const ClipVertex m2 = gpu::core::util::transform_vertex(mvp, c.x, c.y, c.z, 1.0f, 1.0f, 1.0f, c.u1, c.v1, 1.0f);
-        ScreenTri mt[2]{};
+        ScreenTri mt[gpu::core::util::kMaxClippedTris]{};
         const size_t mn = gpu::core::util::clip_and_project_tri(m0, m1, m2, g.vp, cm, mt, g.front_ccw);
         for (size_t i = 0; i < mn && g.tri_count1 < kMaxBatchTris; ++i) {
             g.tri_batch1[g.tri_count1++] = mt[i];
@@ -693,7 +693,7 @@ void submit_model_line(const GlImmVert& a, const GlImmVert& b) {
     const ClipVertex c0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, a.r, a.g, a.b, a.u, a.v, a.a);
     const ClipVertex c1 = gpu::core::util::transform_vertex(mvp, b.x, b.y, b.z, b.r, b.g, b.b, b.u, b.v, b.a);
     if (c0.w <= 1e-4f || c1.w <= 1e-4f) return;
-    ScreenTri tmp[2]{};
+    ScreenTri tmp[gpu::core::util::kMaxClippedTris]{};
     if (gpu::core::util::clip_and_project_tri(c0, c1, c1, g.vp, CullMode::kNone, tmp) > 0u) {
         emit_screen_line(tmp[0].v[0], tmp[0].v[1]);
     }
@@ -704,7 +704,7 @@ void submit_model_point(const GlImmVert& a) {
     const Mat4& mvp = get_mvp();
     const ClipVertex c0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, a.r, a.g, a.b, a.u, a.v, a.a);
     if (c0.w <= 1e-4f || c0.z < 0.0f) return;
-    ScreenTri tmp[2]{};
+    ScreenTri tmp[gpu::core::util::kMaxClippedTris]{};
     if (gpu::core::util::clip_and_project_tri(c0, c0, c0, g.vp, CullMode::kNone, tmp) > 0u) {
         emit_screen_point(tmp[0].v[0]);
     }

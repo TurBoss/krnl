@@ -13,6 +13,8 @@ namespace {
 uintptr_t shm_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001018000000ULL;
+#elif defined(__i386__)
+    return 0x18000000U;
 #else
     return 0x10120000U;
 #endif
@@ -317,6 +319,7 @@ void surf_draw_gouraud_tri(fb::FbDev* dev, const SurfaceView& s, const SurfaceVi
                                  x0, y0, z0, rgb0, x1, y1, z1, rgb1, x2, y2, z2, rgb2)) {
         return;
     }
+    if (s.is_vram && dev && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     const gpu::core::util::SwDepthSurface sw_z = use_z
         ? gpu::core::util::SwDepthSurface{reinterpret_cast<volatile uint16_t*>(zbuf->pixels), zbuf->width, zbuf->height, zbuf->stride}
         : gpu::core::util::SwDepthSurface{};
@@ -343,6 +346,7 @@ void surf_draw_tex_tri(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView
             return;
         }
     }
+    if (dst.is_vram && dev && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     const gpu::core::util::SwDepthSurface sw_z = use_z
         ? gpu::core::util::SwDepthSurface{reinterpret_cast<volatile uint16_t*>(zbuf->pixels), zbuf->width, zbuf->height, zbuf->stride}
         : gpu::core::util::SwDepthSurface{};

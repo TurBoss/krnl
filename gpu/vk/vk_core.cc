@@ -1207,7 +1207,7 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                         ClipVertex cv0 = fetch_vertex(base, cur_pipe->vlayout, vfirst + k, mvp);
                         ClipVertex cv1 = fetch_vertex(base, cur_pipe->vlayout, vfirst + k + 1u, mvp);
                         ClipVertex cv2 = fetch_vertex(base, cur_pipe->vlayout, vfirst + k + 2u, mvp);
-                        ScreenTri clipped[2]{};
+                        ScreenTri clipped[gpu::core::util::kMaxClippedTris]{};
                         const size_t n = gpu::core::util::clip_and_project_tri(
                             cv0, cv1, cv2, vp, cur_pipe->raster.cull, clipped);
                         for (size_t t = 0u; t < n; ++t) {
@@ -1234,7 +1234,7 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                         ClipVertex cv0 = fetch_vertex(vbase, cur_pipe->vlayout, rd_idx(k), mvp);
                         ClipVertex cv1 = fetch_vertex(vbase, cur_pipe->vlayout, rd_idx(k + 1u), mvp);
                         ClipVertex cv2 = fetch_vertex(vbase, cur_pipe->vlayout, rd_idx(k + 2u), mvp);
-                        ScreenTri clipped[2]{};
+                        ScreenTri clipped[gpu::core::util::kMaxClippedTris]{};
                         const size_t n = gpu::core::util::clip_and_project_tri(
                             cv0, cv1, cv2, vp, cur_pipe->raster.cull, clipped);
                         for (size_t t = 0u; t < n; ++t) {

@@ -80,6 +80,8 @@ inline uint8_t mga_dmareg(uintptr_t reg) {
 uintptr_t mga_dma_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x00000010001C0000ULL;
+#elif defined(__i386__)
+    return 0x20000000U;
 #else
     return 0x101C0000U;
 #endif
@@ -113,6 +115,7 @@ constexpr uint32_t kAcSrcSrcAlpha      = 0x00000004u;
 constexpr uint32_t kAcSrcDstAlpha      = 0x00000006u;
 constexpr uint32_t kAcDstZero          = 0x00000000u;
 constexpr uint32_t kAcDstOne           = 0x00000010u;
+constexpr uint32_t kAcDstSrcColor      = 0x00000020u;
 constexpr uint32_t kAcDstOmSrcColor    = 0x00000030u;
 constexpr uint32_t kAcDstOmSrcAlpha    = 0x00000050u;
 constexpr uint32_t kAcDstOmDstAlpha    = 0x00000070u;
@@ -224,6 +227,7 @@ struct MgaDev {
     uint32_t  last_fcol = 0xFFFFFFFFu, last_alpha_start = 0xFFFFFFFFu;
     uint32_t  last_alphactrl = 0xFFFFFFFFu, last_dwgctl = 0xFFFFFFFFu;
     uint32_t  last_cxbndry = 0xFFFFFFFFu, last_ytop = 0xFFFFFFFFu, last_ybot = 0xFFFFFFFFu;
+    uint32_t  fifo_avail = 0u;
     bool      alpha_inc_zeroed = false;
 };
 
@@ -367,8 +371,16 @@ void mga_dma_flush(MgaDev* m) {
 
 inline void mga_emit(MgaDev* m, uintptr_t reg, uint32_t val) {
     if (!m->dma_enabled) {
-        mga_fifo(m->mmio, 1);
+        if (m->fifo_avail == 0u) {
+            for (uint32_t spin = 0; spin < 200000u; ++spin) {
+                const uint32_t fs = r32(m->mmio, kMgaFifoStatus);
+                if ((fs & 0x200u) != 0u) { m->fifo_avail = 64u; break; }
+                const uint32_t slots = fs & 0x7Fu;
+                if (slots > 0u) { m->fifo_avail = slots; break; }
+            }
+        }
         w32_fast(m->mmio, reg, val);
+        if (m->fifo_avail > 0u) --m->fifo_avail;
         return;
     }
     m->pend_reg[m->pend_cnt] = reg;
@@ -710,7 +722,11 @@ uint32_t mga_build_alphactrl(const MgaDev* m, bool textured, uint32_t vtx_alpha)
     uint32_t ac = kAcAmodeAlphaChan;
     if ((m->state_flags & abi::k3dStateBlend) != 0u) {
         if ((m->state_flags & abi::k3dStateBlendMul) != 0u) {
-            ac |= kAcSrcDstColor | kAcDstZero;
+            if ((m->state_flags & abi::k3dStateTexMod2x) != 0u) {
+                ac |= kAcSrcDstColor | kAcDstSrcColor; // 2 * src * dst overbright lightmap blend
+            } else {
+                ac |= kAcSrcDstColor | kAcDstZero;
+            }
         } else if ((m->state_flags & abi::k3dStateBlendSrcCol) != 0u) {
             ac |= kAcSrcOmDstColor | kAcDstOmSrcColor;
         } else if ((m->state_flags & abi::k3dStateBlendDstA) != 0u) {
@@ -1147,7 +1163,7 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t texfilter = ((m->state_flags & abi::k3dStateTexFilterLin) != 0u) ? 0x02100022u : 0x02100000u;
     const uint32_t tdual = ((m->state_flags & abi::k3dStateTexAdd) != 0u)
         ? 0x40600400u // G400 TDualStage GL_ADD (tex + diffuse)
-        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u)
+        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u && (m->state_flags & abi::k3dStateBlendMul) == 0u)
             ? 0x40680000u // G400 TDualStage GL_MODULATE * 2.0 (GL_RGB_SCALE=2)
             : 0x40600000u); // G400 TDualStage GL_MODULATE
 
@@ -1163,7 +1179,7 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         mga_emit(m, kMgaTexFilter, texfilter);
         mga_emit(m, kMgaTexBorder, 0x00000000u);
         mga_emit(m, kMgaTexOrg, is_g400 ? (tex_vram_off | 0x4u) : tex_vram_off);
-        mga_emit(m, kMgaTexOrg1, is_g400 ? (tex_w * tex_h * 4u) : tex_vram_off);
+        mga_emit(m, kMgaTexOrg1, is_g400 ? (tex_vram_off | 0x4u) : tex_vram_off);
         mga_emit(m, kMgaTexOrg2, 0u);
         mga_emit(m, kMgaTexOrg3, 0u);
         mga_emit(m, kMgaTexOrg4, 0u);
