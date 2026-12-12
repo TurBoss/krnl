@@ -70,16 +70,21 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count) {
 }
 
 hal::PhysAddr Pmm::alloc_page() {
-    for (size_t w = 0; w < (managed_pages_ + 31) / 32; ++w) {
-        if (bitmap_[w] != 0) {
-            for (size_t b = 0; b < 32; ++b) {
-                size_t idx = w * 32 + b;
-                if (idx < managed_pages_ && is_free(idx)) {
-                    set_used(idx);
-                    refcnt_[idx] = 1;
-                    --free_pages_;
-                    return base_addr_ + static_cast<hal::PhysAddr>(idx) * kPageSize;
-                }
+    const size_t nwords = (managed_pages_ + 31) / 32;
+    if (nwords == 0) return 0;
+    size_t start = (next_hint_ < nwords) ? next_hint_ : 0;
+    for (size_t pass = 0; pass < nwords; ++pass) {
+        const size_t w = (start + pass < nwords) ? (start + pass) : (start + pass - nwords);
+        const uint32_t bits = bitmap_[w];
+        if (bits != 0) {
+            const size_t b = static_cast<size_t>(__builtin_ctz(bits));
+            const size_t idx = w * 32 + b;
+            if (idx < managed_pages_) {
+                set_used(idx);
+                refcnt_[idx] = 1;
+                --free_pages_;
+                next_hint_ = w;
+                return base_addr_ + static_cast<hal::PhysAddr>(idx) * kPageSize;
             }
         }
     }
@@ -114,12 +119,12 @@ void Pmm::retain_page(hal::PhysAddr pa) {
     uint64_t idx64 = (pa - base_addr_) >> 12;
     if (idx64 >= managed_pages_) return;
     size_t idx = static_cast<size_t>(idx64);
-    if (!is_free(idx) && refcnt_[idx] < 255) {
+    if (!is_free(idx) && refcnt_[idx] < 65535u) {
         ++refcnt_[idx];
     }
 }
 
-uint8_t Pmm::ref_count(hal::PhysAddr pa) const {
+uint16_t Pmm::ref_count(hal::PhysAddr pa) const {
     if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return 0;
     uint64_t idx64 = (pa - base_addr_) >> 12;
     if (idx64 >= managed_pages_) return 0;

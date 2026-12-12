@@ -716,16 +716,15 @@ struct NetStack {
     void send_tcp_segment(abi::IoRing& ring, const uint8_t gw_mac[6], const uint8_t dst_ip[4],
                           uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack,
                           uint8_t flags, const uint8_t* payload, size_t plen) {
-        if (plen > 64) plen = 64;
+        if (plen > 512) plen = 512;
         const size_t tcp_len = 20 + plen;
         const size_t ip_len = 20 + tcp_len;
         const size_t frame_len = (14 + ip_len) < 60 ? 60 : (14 + ip_len);
-        uint8_t pkt[128]{};
+        uint8_t pkt[576]{};
         for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
         for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
         pkt[12] = 0x08; pkt[13] = 0x00;
 
-        static constexpr uint8_t kSrcIp[4] = {10, 0, 2, 15};
         uint8_t* ip = pkt + 14;
         ip[0] = 0x45;
         ip[2] = static_cast<uint8_t>((ip_len >> 8) & 0xFF);
@@ -734,7 +733,7 @@ struct NetStack {
         ip[6] = 0x40; ip[7] = 0x00;
         ip[8] = 64;
         ip[9] = 6;
-        for (size_t i = 0; i < 4; ++i) ip[12 + i] = kSrcIp[i];
+        for (size_t i = 0; i < 4; ++i) ip[12 + i] = my_ip[i];
         for (size_t i = 0; i < 4; ++i) ip[16 + i] = dst_ip[i];
         const uint16_t ip_csum = ipv4_checksum(ip, 20);
         ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFF);
@@ -757,7 +756,7 @@ struct NetStack {
         tcp[13] = flags;
         tcp[14] = 0x20; tcp[15] = 0x00;
         for (size_t i = 0; i < plen; ++i) tcp[20 + i] = payload[i];
-        const uint16_t tcsum = tcp_checksum(kSrcIp, dst_ip, tcp, tcp_len);
+        const uint16_t tcsum = tcp_checksum(my_ip, dst_ip, tcp, tcp_len);
         tcp[16] = static_cast<uint8_t>((tcsum >> 8) & 0xFF);
         tcp[17] = static_cast<uint8_t>(tcsum & 0xFF);
 
@@ -787,7 +786,7 @@ struct NetStack {
                             if (out_payload && out_plen && max_payload > 0) {
                                 const uint32_t ip_tot = (static_cast<uint32_t>(f[16]) << 8) | f[17];
                                 const uint32_t tcp_hlen = static_cast<uint32_t>((f[46] >> 4) & 0xFu) * 4u;
-                                if (ip_tot > 20u + tcp_hlen && 14u + ip_tot <= rlen) {
+                                if (tcp_hlen >= 20u && ip_tot > 20u + tcp_hlen && 14u + ip_tot <= rlen) {
                                     size_t plen = ip_tot - 20u - tcp_hlen;
                                     if (plen > max_payload) plen = max_payload;
                                     const size_t data_off = 34u + tcp_hlen;

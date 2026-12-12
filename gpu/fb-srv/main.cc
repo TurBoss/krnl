@@ -570,8 +570,17 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         const uint32_t w = req.width ? req.width : dev->width;
         const uint32_t h = req.height ? req.height : dev->height;
         const uint32_t bpp = req.bpp ? req.bpp : ((req.flags & abi::kGemFlagDepth) ? 16u : 32u);
-        const uint32_t pitch = (w == dev->width && bpp == dev->bpp) ? dev->pitch : (w * (bpp / 8u));
-        const uint32_t bytes = pitch * h;
+        if ((bpp != 16u && bpp != 32u) || w == 0 || h == 0 || w > 4096u || h > 4096u) {
+            resp.status = abi::kErrInval;
+            cctx.last_resp = resp;
+            return;
+        }
+        const uint64_t pitch64 = (w == dev->width && bpp == dev->bpp)
+                                     ? static_cast<uint64_t>(dev->pitch)
+                                     : (static_cast<uint64_t>(w) * (bpp / 8u));
+        const uint64_t bytes64 = pitch64 * static_cast<uint64_t>(h);
+        const uint32_t pitch = static_cast<uint32_t>(pitch64);
+        const uint32_t bytes = (bytes64 <= 64u * 1024u * 1024u) ? static_cast<uint32_t>(bytes64) : 0u;
         size_t slot = kMaxGemBos;
         for (size_t i = 0; i < kMaxGemBos; ++i) {
             if (!g_gem_bos[i].used) { slot = i; break; }

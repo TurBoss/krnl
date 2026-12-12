@@ -3269,13 +3269,16 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         if (shm_id == 0 || shm_id > g_shm_count || g_shm_pages[shm_id - 1] == 0) {
             return abi::kErrInval;
         }
+        if (!shm_can_access(g_current_idx, shm_id)) {
+            return abi::kErrPerm;
+        }
         const uint32_t npages = g_shm_page_counts[shm_id - 1] > 0 ? g_shm_page_counts[shm_id - 1] : 1u;
         if (sqe.offset >= static_cast<uint64_t>(npages) * page_sz) {
             return abi::kErrInval;
         }
         const uint32_t off32 = static_cast<uint32_t>(sqe.offset), page_idx = off32 / page_sz;
         const uint32_t page_off = off32 % page_sz;
-        if (page_idx >= npages || sqe.len == 0 || page_off + sqe.len > page_sz) {
+        if (page_idx >= npages || sqe.len == 0 || sqe.len > page_sz - page_off) {
             return abi::kErrInval;
         }
         const hal::PhysAddr base_pa = (page_idx == 0)
@@ -3970,6 +3973,34 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
         svc.remote_cpu = 0;
         svc.path[0] = '\0';
         svc.path_len = 0;
+    }
+    // Wake any client blocked on an already-popped in-flight single or batch request to this server.
+    const uint32_t match_owner = remote_only ? kReqOwnerCore1 : owner_idx;
+    for (size_t ti = 0; ti < g_task_count; ++ti) {
+        Task& ct = g_tasks[ti];
+        if (ct.state != TaskState::kBlocked || ct.blocked_req_owner != match_owner) continue;
+        if (ct.batch_count > 0) {
+            for (uint8_t k = 0; k < ct.batch_count; ++k) {
+                if (ct.batch_req_ids[k] != 0) {
+                    ct.batch_results[k] = abi::kErrReset;
+                    ct.batch_req_ids[k] = 0;
+                }
+            }
+            ct.batch_done = ct.batch_count;
+            ct.batch_ready = true;
+            ct.blocked_req_owner = 0;
+            ct.state = TaskState::kRunnable;
+        } else if (ct.blocked_req_id != 0) {
+            ct.state = TaskState::kRunnable;
+            ct.blocked_req_id = 0;
+            ct.blocked_req_owner = 0;
+            ct.blocked_xcore = false;
+            if (ct.blocked_needs_reply) {
+                ct.blocked_needs_reply = false;
+                ct.pending_ipc_done = true;
+                ct.pending_ipc_status = abi::kErrReset;
+            }
+        }
     }
     if (!remote_only && owner_idx < g_task_count) {
         const uint32_t dead_pid = g_tasks[owner_idx].id;
@@ -5095,8 +5126,18 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kSigAction: {
             const uint32_t sig = sqe.handle;
             if (sig == 0 || sig > 31 || sig == abi::kSigKill) return abi::kErrInval;
-            t->sig_handlers[sig] = static_cast<hal::VirtAddr>(sqe.addr);
-            if (sqe.aux[0] != 0) t->sig_stack_top = static_cast<hal::VirtAddr>(sqe.aux[0]);
+            const hal::VirtAddr h = static_cast<hal::VirtAddr>(sqe.addr);
+            if (h > 1 && (h < g_boot->user_vbase || h >= g_boot->user_vbase + g_boot->user_vsize)) {
+                return abi::kErrPerm;
+            }
+            if (sqe.aux[0] != 0) {
+                const hal::VirtAddr st = static_cast<hal::VirtAddr>(sqe.aux[0]);
+                if (st < g_boot->user_vbase || st > g_boot->user_vbase + g_boot->user_vsize) {
+                    return abi::kErrPerm;
+                }
+                t->sig_stack_top = st;
+            }
+            t->sig_handlers[sig] = h;
             return abi::kErrOk;
         }
         case abi::OpCode::kFork:

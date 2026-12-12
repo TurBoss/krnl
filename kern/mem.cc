@@ -5,18 +5,47 @@ extern "C" {
 
 void* memset(void* dst, int c, size_t n) {
     auto* p = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < n; ++i) {
-        p[i] = static_cast<uint8_t>(c);
+    const uint8_t b = static_cast<uint8_t>(c);
+    while (n > 0 && (reinterpret_cast<uintptr_t>(p) & (sizeof(uintptr_t) - 1u)) != 0) {
+        *p++ = b;
+        --n;
     }
+    if (n >= sizeof(uintptr_t)) {
+        uintptr_t w = b;
+        w |= (w << 8);
+        w |= (w << 16);
+#if __SIZEOF_POINTER__ == 8
+        w |= (w << 32);
+#endif
+        auto* wp = reinterpret_cast<uintptr_t*>(p);
+        while (n >= sizeof(uintptr_t)) {
+            *wp++ = w;
+            n -= sizeof(uintptr_t);
+        }
+        p = reinterpret_cast<uint8_t*>(wp);
+    }
+    while (n-- > 0) *p++ = b;
     return dst;
 }
 
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i) {
-        d[i] = s[i];
+    if (((reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s)) & (sizeof(uintptr_t) - 1u)) == 0) {
+        while (n > 0 && (reinterpret_cast<uintptr_t>(d) & (sizeof(uintptr_t) - 1u)) != 0) {
+            *d++ = *s++;
+            --n;
+        }
+        auto* dw = reinterpret_cast<uintptr_t*>(d);
+        const auto* sw = reinterpret_cast<const uintptr_t*>(s);
+        while (n >= sizeof(uintptr_t)) {
+            *dw++ = *sw++;
+            n -= sizeof(uintptr_t);
+        }
+        d = reinterpret_cast<uint8_t*>(dw);
+        s = reinterpret_cast<const uint8_t*>(sw);
     }
+    while (n-- > 0) *d++ = *s++;
     return dst;
 }
 

@@ -15,7 +15,7 @@ public:
     hal::PhysAddr alloc_page();
     hal::PhysAddr alloc_contiguous(size_t num_pages);
     void retain_page(hal::PhysAddr pa);
-    uint8_t ref_count(hal::PhysAddr pa) const;
+    uint16_t ref_count(hal::PhysAddr pa) const;
     void free_page(hal::PhysAddr pa);
 
     uint64_t total_usable_bytes() const { return total_usable_bytes_; }
@@ -29,9 +29,10 @@ private:
     hal::PhysAddr base_addr_ = 0;
     size_t managed_pages_ = 0;
     size_t free_pages_ = 0;
+    size_t next_hint_ = 0;
     uint64_t total_usable_bytes_ = 0;
     uint32_t bitmap_[kMaxPages / 32]{};
-    uint8_t refcnt_[kMaxPages]{};
+    uint16_t refcnt_[kMaxPages]{};
 };
 
 } // namespace kern

@@ -327,13 +327,13 @@ bool apply_pie_relocs(const hal::HalOps& ops,
 
     // Apply DT_RELA relative relocations (riscv64, aarch64, x86_64, ppc).
     if (rela_va != 0 && rela_sz != 0) {
-        if (rela_ent < sizeof(Rela)) return false;
+        if (rela_ent < sizeof(Rela) || rela_ent > rela_sz) return false;
         size_t table_off = 0;
         if (!vaddr_to_file_off<Phdr>(elf_data, elf_size, phoff, phentsize, phnum,
                                      rela_va, static_cast<size_t>(rela_sz), table_off)) {
             return false;
         }
-        for (uint64_t pos = 0; pos + sizeof(Rela) <= rela_sz; pos += rela_ent) {
+        for (uint64_t pos = 0; pos <= rela_sz - sizeof(Rela); ) {
             const auto* r = reinterpret_cast<const Rela*>(elf_data + table_off + static_cast<size_t>(pos));
             if (!is_relative_reloc(machine, static_cast<uint64_t>(r->r_info), kIs64)) {
                 return false;
@@ -341,18 +341,20 @@ bool apply_pie_relocs(const hal::HalOps& ops,
             const hal::VirtAddr target_va = static_cast<hal::VirtAddr>(load_bias + r->r_offset);
             const WordT patched = static_cast<WordT>(static_cast<int64_t>(load_bias) + static_cast<int64_t>(r->r_addend));
             if (!write_loaded_bytes(ops, res, target_va, &patched, sizeof(patched))) return false;
+            if (pos > rela_sz - rela_ent) break;
+            pos += rela_ent;
         }
     }
 
     // Apply DT_REL relative relocations (x86, mips64).
     if (rel_va != 0 && rel_sz != 0) {
-        if (rel_ent < sizeof(Rel)) return false;
+        if (rel_ent < sizeof(Rel) || rel_ent > rel_sz) return false;
         size_t table_off = 0;
         if (!vaddr_to_file_off<Phdr>(elf_data, elf_size, phoff, phentsize, phnum,
                                      rel_va, static_cast<size_t>(rel_sz), table_off)) {
             return false;
         }
-        for (uint64_t pos = 0; pos + sizeof(Rel) <= rel_sz; pos += rel_ent) {
+        for (uint64_t pos = 0; pos <= rel_sz - sizeof(Rel); ) {
             const auto* r = reinterpret_cast<const Rel*>(elf_data + table_off + static_cast<size_t>(pos));
             if (!is_relative_reloc(machine, static_cast<uint64_t>(r->r_info), kIs64)) {
                 return false;
@@ -368,6 +370,8 @@ bool apply_pie_relocs(const hal::HalOps& ops,
             }
             const WordT patched = static_cast<WordT>(addend + static_cast<WordT>(load_bias));
             if (!write_loaded_bytes(ops, res, target_va, &patched, sizeof(patched))) return false;
+            if (pos > rel_sz - rel_ent) break;
+            pos += rel_ent;
         }
     }
 

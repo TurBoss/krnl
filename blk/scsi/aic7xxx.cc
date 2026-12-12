@@ -60,10 +60,12 @@ bool aic_wait_req(uintptr_t mmio, uint8_t* out_sig) {
 
 bool aic_xfer_byte(uintptr_t mmio, uint8_t phase, bool is_in, uint8_t* byte) {
     w8(mmio, kAicScsiSigO, phase);
+    bool ready = false;
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        if ((r8(mmio, kAicSstat0) & 0x02u) != 0u) break; // SPIORDY
+        if ((r8(mmio, kAicSstat0) & 0x02u) != 0u) { ready = true; break; } // SPIORDY
         if ((r8(mmio, kAicSstat1) & 0x08u) != 0u) return false; // BUSFREE
     }
+    if (!ready) return false;
     if (is_in) {
         *byte = r8(mmio, kAicScsiDatL);
     } else {

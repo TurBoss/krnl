@@ -37,11 +37,13 @@ bool scsi_exec_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lu
 
 bool scsi_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
     auto* d = reinterpret_cast<ScsiDiskDev*>(self);
-    if (!d->hba || !out_buf || len < 512u || sector > 0xFFFFFFFFULL) return false;
-    if (d->sectors > 0 && sector >= d->sectors) return false;
+    if (!d->hba || !out_buf || len < 512u || (len & 511u) != 0 || (len / 512u) > 0xFFFFu || sector > 0xFFFFFFFFULL) {
+        return false;
+    }
+    const uint16_t cnt = static_cast<uint16_t>(len / 512u);
+    if (d->sectors > 0 && (sector >= d->sectors || cnt > d->sectors - sector)) return false;
 
     const uint32_t lba = static_cast<uint32_t>(sector);
-    const uint16_t cnt = static_cast<uint16_t>(len / 512u);
     uint8_t cdb[10] = {
         kScsiOpRead10, 0u,
         static_cast<uint8_t>((lba >> 24) & 0xFFu),
@@ -59,11 +61,13 @@ bool scsi_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* ou
 
 bool scsi_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) {
     auto* d = reinterpret_cast<ScsiDiskDev*>(self);
-    if (!d->hba || !in_buf || len < 512u || sector > 0xFFFFFFFFULL) return false;
-    if (d->sectors > 0 && sector >= d->sectors) return false;
+    if (!d->hba || !in_buf || len < 512u || (len & 511u) != 0 || (len / 512u) > 0xFFFFu || sector > 0xFFFFFFFFULL) {
+        return false;
+    }
+    const uint16_t cnt = static_cast<uint16_t>(len / 512u);
+    if (d->sectors > 0 && (sector >= d->sectors || cnt > d->sectors - sector)) return false;
 
     const uint32_t lba = static_cast<uint32_t>(sector);
-    const uint16_t cnt = static_cast<uint16_t>(len / 512u);
     uint8_t cdb[10] = {
         kScsiOpWrite10, 0u,
         static_cast<uint8_t>((lba >> 24) & 0xFFu),
