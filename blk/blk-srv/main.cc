@@ -136,12 +136,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     abi::IpcMsg msg;
     bool has_reply = false;
+    bool has_pending_msg = false;
     uint32_t reply_req_id = 0;
     uint32_t reply_status = 0;
     for (;;) {
-        const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg,
-                                                  has_reply, reply_req_id, reply_status);
-        has_reply = false;
+        int32_t r = 1;
+        if (has_pending_msg) {
+            has_pending_msg = false;
+        } else {
+            r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg,
+                                        has_reply, reply_req_id, reply_status);
+            has_reply = false;
+        }
         if (r > 0) {
             const int32_t cur_ep = static_cast<int32_t>(msg.reserved);
             int32_t reply_code = abi::kErrOk;
@@ -158,6 +164,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
                 if (valid_ep && msg.shm_id != 0 && msg.len > 0) {
+                    if (msg.len > 16384u || msg.shm_offset > 262144u || msg.len > 262144u - msg.shm_offset) {
+                        reply_code = abi::kErrInval;
+                    } else {
                     const uint32_t nsecs = (msg.len + 511u) / 512u;
                     if (msg.file_offset >= lba_limit || nsecs > lba_limit - msg.file_offset) {
                         reply_code = abi::kErrInval;
@@ -208,10 +217,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         mb();
                                         dev->io_direct_batch(dev, ring, batch, 1);
                                         mb();
-                                        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, abi::kErrOk, 105));
-                                        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg2.req_id, 0, 0, abi::kErrOk, 106));
-                                        abi::sys_ring_enter(&ring, 0);
-                                        ring.cq_head = ring.cq_tail;
+                                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, abi::kErrOk, 105));
+                                        msg = msg2;
+                                        has_pending_msg = true;
+                                        has_reply = false;
                                         continue;
                                     }
                                 }
@@ -237,7 +246,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     if (dev) {
                                         dev->write_sector(dev, ring, phys_sec, target, msg.len);
                                     } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
-                                               phys_sec + nsecs <= kRamdiskBaseSec + kRamdiskSectors) {
+                                               phys_sec - kRamdiskBaseSec <= kRamdiskSectors &&
+                                               nsecs <= kRamdiskSectors - (phys_sec - kRamdiskBaseSec)) {
                                         const size_t n = msg.len > 4096u ? 4096u : msg.len;
                                         uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
                                         for (size_t i = 0; i < n; ++i) slot[i] = static_cast<uint8_t>(target[i]);
@@ -248,7 +258,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                             for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
                                         }
                                     } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
-                                               phys_sec + nsecs <= kRamdiskBaseSec + kRamdiskSectors) {
+                                               phys_sec - kRamdiskBaseSec <= kRamdiskSectors &&
+                                               nsecs <= kRamdiskSectors - (phys_sec - kRamdiskBaseSec)) {
                                         const size_t n = msg.len > 4096u ? 4096u : msg.len;
                                         const uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
                                         for (size_t i = 0; i < n; ++i) target[i] = static_cast<char>(slot[i]);
@@ -259,6 +270,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 }
                             }
                         }
+                    }
                     }
                 }
             }

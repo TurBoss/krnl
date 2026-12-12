@@ -3400,13 +3400,30 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
+    if (idx < kMaxShmObjects && (t->shm_mask & (1ULL << idx)) != 0) {
+        return abi::kErrInval; // Prevent duplicate mapping overwriting shm_vas[idx] (UAF)
+    }
     const size_t total_pages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
     size_t map_pages = total_pages;
     if (sqe.len > 0) {
-        const size_t req_pages = (sqe.len + page_sz - 1u) / page_sz;
-        if (req_pages < map_pages) map_pages = req_pages;
+        if (sqe.len > total_pages * page_sz) {
+            map_pages = total_pages;
+        } else {
+            const size_t req_pages = (static_cast<uint64_t>(sqe.len) + page_sz - 1u) / page_sz;
+            if (req_pages < map_pages) map_pages = req_pages;
+        }
     }
     const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
+    const uint64_t map_bytes = static_cast<uint64_t>(map_pages) * page_sz;
+    if ((va & (page_sz - 1u)) != 0 || va < g_boot->user_vbase ||
+        map_bytes > g_boot->user_vsize || va > g_boot->user_vbase + g_boot->user_vsize - map_bytes) {
+        return abi::kErrPerm;
+    }
+    if (t->pinned_ring_ptr != nullptr &&
+        t->pinned_ring_va < va + map_bytes && t->pinned_ring_va + sizeof(abi::IoRing) > va) {
+        t->pinned_ring_ptr = nullptr;
+        t->pinned_ring_va = 0;
+    }
     for (size_t p = 0; p < map_pages; ++p) {
         const hal::PhysAddr pa = (p == 0) ? pa0 : g_shm_extra_pages[idx][p];
         if (!g_hal->aspace_map_page(t->aspace, va + p * page_sz, pa, hal::kMapRead | hal::kMapWrite)) {
@@ -3576,6 +3593,17 @@ void reap_task(Task& child) {
     }
     child.owned_page_count = 0;
     child.blocked_futex_va = 0;
+    child.chain_fd_plus1 = 0;
+    child.chain_err = 0;
+    child.chain_failed = false;
+    child.batch_count = 0;
+    child.batch_done = 0;
+    child.batch_ready = false;
+    child.pinned_ring_ptr = nullptr;
+    child.pinned_ring_va = 0;
+    for (size_t s = 0; s < kMaxServices; ++s) {
+        if (g_services[s].last_client_slot == slot) g_services[s].last_client_slot = kMaxTasks;
+    }
     child.state = TaskState::kUnused;
 }
 
@@ -5193,6 +5221,12 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     if (t->chain_failed) return false;
     if (t->batch_ready) {
         const uint8_t n = t->batch_count;
+        if (n == 0 || n > avail) {
+            t->batch_count = 0;
+            t->batch_done = 0;
+            t->batch_ready = false;
+            return false;
+        }
         for (uint8_t k = 0; k < n; ++k) out_res[k] = t->batch_results[k];
         *out_n = n;
         t->batch_count = 0;
@@ -5351,21 +5385,22 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         bool should_resched = false;
         Task* forked_child = nullptr;
         uint32_t fork_cq_idx = 0;
-        while (k_ring->sq_head != k_ring->sq_tail && !should_resched) {
-            const uint32_t avail = static_cast<uint32_t>(k_ring->sq_tail - k_ring->sq_head);
+        const uint32_t sq_tail_snap = k_ring->sq_tail;
+        while (k_ring->sq_head != sq_tail_snap && processed < abi::kRingCapacity && !should_resched) {
+            const uint32_t avail = static_cast<uint32_t>(sq_tail_snap - k_ring->sq_head);
             if (avail >= 2u || t->batch_ready) {
-                abi::Sqe batch_sqes[Task::kMaxIpcBatch];
+                abi::Sqe batch_sqes[Task::kMaxIpcBatch]{};
                 const uint32_t copy_n = (avail < Task::kMaxIpcBatch) ? avail : static_cast<uint32_t>(Task::kMaxIpcBatch);
                 for (uint32_t b = 0; b < copy_n; ++b) {
-                    batch_sqes[b] = k_ring->sq[(k_ring->sq_head + b) & k_ring->mask];
+                    batch_sqes[b] = k_ring->sq[(k_ring->sq_head + b) & abi::kRingMask];
                 }
                 uint32_t bn = 0;
-                int32_t bres[Task::kMaxIpcBatch];
+                int32_t bres[Task::kMaxIpcBatch]{};
                 bool retry_batch = false;
                 if (try_linked_ipc_batch(t, batch_sqes, copy_n, &bn, bres, &should_resched, &retry_batch)) {
                     if (retry_batch) break;
                     for (uint32_t b = 0; b < bn; ++b) {
-                        k_ring->cq[k_ring->cq_tail & k_ring->mask] =
+                        k_ring->cq[k_ring->cq_tail & abi::kRingMask] =
                             abi::Cqe{.user_data = batch_sqes[b].user_data, .result = bres[b], .flags = 0};
                         ++k_ring->cq_tail;
                     }
@@ -5374,12 +5409,12 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                     continue;
                 }
             }
-            const abi::Sqe sqe = k_ring->sq[k_ring->sq_head & k_ring->mask];
+            const abi::Sqe sqe = k_ring->sq[k_ring->sq_head & abi::kRingMask];
             ++k_ring->sq_head;
 
             if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kSigReturn) {
                 if (!t->in_signal) {
-                    k_ring->cq[k_ring->cq_tail & k_ring->mask] =
+                    k_ring->cq[k_ring->cq_tail & abi::kRingMask] =
                         abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
                     ++k_ring->cq_tail;
                     ++processed;
@@ -5405,7 +5440,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 if (eres == abi::kErrOk) {
                     return static_cast<intptr_t>(exec_arg);
                 }
-                k_ring->cq[k_ring->cq_tail & k_ring->mask] =
+                k_ring->cq[k_ring->cq_tail & abi::kRingMask] =
                     abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
                 ++k_ring->cq_tail;
                 ++processed;
@@ -5416,7 +5451,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             bool retry_in_place = false;
             if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
                 res = handle_fork(t, ring_user_addr, &forked_child);
-                fork_cq_idx = k_ring->cq_tail & k_ring->mask;
+                fork_cq_idx = k_ring->cq_tail & abi::kRingMask;
             } else {
                 res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
             }
@@ -5425,7 +5460,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 break;
             }
 
-            k_ring->cq[k_ring->cq_tail & k_ring->mask] = abi::Cqe{
+            k_ring->cq[k_ring->cq_tail & abi::kRingMask] = abi::Cqe{
                 .user_data = sqe.user_data,
                 .result = res,
                 .flags = 0,
@@ -5830,20 +5865,31 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
                 res = abi::kErrInval;
             } else {
                 const size_t idx = sqe.handle - 1;
-                const hal::PhysAddr pa = g_shm_pages[idx];
-                if (pa == 0) {
-                    res = abi::kErrInval;
-                } else if ((g_shm_allowed_mask[idx] & kShmAllowCore1) == 0) {
+                if ((g_shm_allowed_mask[idx] & kShmAllowCore1) == 0) {
                     res = abi::kErrPerm;
+                } else if (idx < kMaxShmObjects && (t->shm_mask & (1ULL << idx)) != 0) {
+                    res = abi::kErrInval;
                 } else {
-                    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
-                    if (g_hal->aspace_map_page(t->aspace, va, pa, hal::kMapRead | hal::kMapWrite)) {
-                        if ((t->shm_mask & (1ULL << idx)) == 0) {
-                            t->shm_mask |= (1ULL << idx);
-                            __atomic_fetch_add(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
+                    // Atomic CAS retain (ref > 0 -> ref + 1) to prevent cross-core UAF with Core 0 free.
+                    uint32_t cur_ref = __atomic_load_n(&g_shm_refs[idx], __ATOMIC_ACQUIRE);
+                    bool retained = false;
+                    while (cur_ref > 0) {
+                        if (__atomic_compare_exchange_n(&g_shm_refs[idx], &cur_ref, cur_ref + 1u,
+                                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                            retained = true;
+                            break;
                         }
+                    }
+                    const hal::PhysAddr pa = retained ? g_shm_pages[idx] : 0;
+                    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
+                    if (!retained || pa == 0) {
+                        if (retained) __atomic_fetch_sub(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
+                        res = abi::kErrInval;
+                    } else if (g_hal->aspace_map_page(t->aspace, va, pa, hal::kMapRead | hal::kMapWrite)) {
+                        t->shm_mask |= (1ULL << idx);
                         res = abi::kErrOk;
                     } else {
+                        __atomic_fetch_sub(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
                         res = abi::kErrPerm;
                     }
                 }

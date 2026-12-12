@@ -70,8 +70,9 @@ uintptr_t client_shm_base_va() {
 constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
+    if (off > 4096u || len > 4096u - off) return nullptr;
     if (g_shm_va[shm_id] == 0) {
         const uintptr_t va = client_shm_base_va() + static_cast<uintptr_t>(shm_id) * 4096;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
@@ -695,12 +696,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
                         const uint32_t ino = fids[msg.fid].inode_idx;
+                        if (ino >= kMaxInodes || inodes[ino].kind != 1) {
+                            reply_status = abi::kErrInval;
+                        } else {
                         const char* wsrc = msg.data;
                         size_t wlen = msg.len;
+                        bool shm_ok = true;
                         if (msg.shm_id != 0) {
-                            const char* cbuf = map_client_shm(ring, msg.shm_id);
+                            const char* cbuf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                             if (cbuf) wsrc = cbuf + msg.shm_offset;
+                            else { shm_ok = false; reply_status = abi::kErrInval; }
+                        } else if (wlen > sizeof(msg.data)) {
+                            wlen = sizeof(msg.data);
                         }
+                        if (shm_ok) {
                         constexpr size_t kMaxFileBytes = kMaxFileBlocks * 512;
                         const size_t base_off = (fids[msg.fid].append && msg.file_offset == 0)
                                                     ? inodes[ino].size
@@ -736,11 +745,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             flush_inode(ino);
                             flush_super();
                         }
+                        }
+                        }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
                         const uint32_t ino = fids[msg.fid].inode_idx;
-                        char* dst = map_client_shm(ring, msg.shm_id);
+                        char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                         if (dst && (ino == 0xFFFFFFFFu || inodes[ino].kind == 2)) {
                             // Directory listing for /fs/. (root) or /fs/<dir>
                             char dbuf[192];
@@ -855,7 +866,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const char* wsrc = msg.data;
                     size_t wlen = msg.len;
                     if (msg.shm_id != 0) {
-                        const char* cbuf = map_client_shm(ring, msg.shm_id);
+                        const char* cbuf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                         if (cbuf) wsrc = cbuf + msg.shm_offset;
                     }
                     char cmd[64]{};
@@ -1092,7 +1103,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
 
             if (msg.shm_id != 0) {
-                char* dst = map_client_shm(ring, msg.shm_id);
+                char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                 if (dst) {
                     size_t n = src_len < msg.len ? src_len : msg.len;
                     for (size_t i = 0; i < n; ++i) {

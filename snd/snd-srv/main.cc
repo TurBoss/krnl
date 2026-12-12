@@ -15,8 +15,9 @@ uintptr_t shm_va_base() {
 constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
+    if (off > 4096u || len > 4096u - off) return nullptr;
     if (g_shm_va[shm_id] == 0) {
         const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * 4096u;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096u, 0, 240)) != 0) {
@@ -89,7 +90,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
-        char* shm = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id) : nullptr;
+        char* shm = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
         char* buf = shm ? (shm + msg.shm_offset) : nullptr;
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {

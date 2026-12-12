@@ -753,10 +753,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         size_t cs_len = req.cs_bytes;
         if (req.cs_shm_id != 0) {
             char* cshm = map_client_shm(ring, req.cs_shm_id);
-            if (cshm && req.cs_shm_off + cs_len <= 4096u) {
+            if (cshm && req.cs_shm_off <= 4096u && cs_len <= 4096u - req.cs_shm_off) {
                 cs_ptr = reinterpret_cast<const uint8_t*>(cshm + req.cs_shm_off);
             }
-        } else if (sizeof(abi::DrmReq) + cs_len <= len) {
+        } else if (len >= sizeof(abi::DrmReq) && cs_len <= len - sizeof(abi::DrmReq)) {
             cs_ptr = reinterpret_cast<const uint8_t*>(buf + sizeof(abi::DrmReq));
         }
         resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len);
@@ -797,7 +797,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
-        char* shm = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id) : nullptr;
+        char* shm = nullptr;
+        if (msg.shm_id != 0) {
+            if (msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
+                                                   0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
+                continue;
+            }
+            shm = map_client_shm(ring, msg.shm_id);
+            if (!shm) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
+                                                   0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
+                continue;
+            }
+        } else if (msg.len > sizeof(msg.data)) {
+            msg.len = sizeof(msg.data);
+        }
         char* buf = shm ? (shm + msg.shm_offset) : msg.data;
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {

@@ -13,8 +13,9 @@ uintptr_t shm_base_va() {
 #endif
 }
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
+    if (off > 4096u || len > 4096u - off) return nullptr;
     if (g_shm_va[shm_id] == 0) {
         const uintptr_t va = shm_base_va() + static_cast<uintptr_t>(shm_id) * 4096;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
@@ -56,13 +57,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 size_t n = msg.len;
                 if (n > sizeof(storage) - 1) n = sizeof(storage) - 1;
                 if (msg.shm_id != 0) {
-                    const char* src = map_client_shm(ring, msg.shm_id);
+                    const char* src = map_client_shm(ring, msg.shm_id, msg.shm_offset, static_cast<uint32_t>(n));
                     if (src) {
                         for (size_t i = 0; i < n; ++i) storage[i] = src[msg.shm_offset + i];
                         stored_len = n;
                         storage[stored_len] = '\0';
                     }
                 } else {
+                    if (n > sizeof(msg.data)) n = sizeof(msg.data);
                     for (size_t i = 0; i < n; ++i) storage[i] = msg.data[i];
                     stored_len = n;
                     storage[stored_len] = '\0';
@@ -77,7 +79,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                 if (msg.shm_id != 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id);
+                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                     if (dst) {
                         size_t n = stored_len < msg.len ? stored_len : msg.len;
                         for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = storage[i];

@@ -25,8 +25,9 @@ constexpr size_t kTftpCap = 256u * 1024u;
 constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
+    if (off > 4096u || len > 4096u - off) return nullptr;
     if (g_shm_va[shm_id] != 0) return reinterpret_cast<char*>(g_shm_va[shm_id]);
     const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * 4096;
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
@@ -1217,13 +1218,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t wlen = msg.len;
                     if (wlen > sizeof(wbuf) - 1) wlen = sizeof(wbuf) - 1;
                     if (msg.shm_id != 0) {
-                        const char* src = map_client_shm(ring, msg.shm_id);
+                        const char* src = map_client_shm(ring, msg.shm_id, msg.shm_offset, static_cast<uint32_t>(wlen));
                         if (src) {
                             for (size_t i = 0; i < wlen; ++i) wbuf[i] = src[msg.shm_offset + i];
                         } else {
                             wlen = 0;
                         }
                     } else {
+                        if (wlen > sizeof(msg.data)) wlen = sizeof(msg.data);
                         for (size_t i = 0; i < wlen; ++i) wbuf[i] = msg.data[i];
                     }
                     wbuf[wlen] = '\0';
@@ -1433,7 +1435,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                     if (msg.shm_id != 0) {
-                        char* dst = map_client_shm(ring, msg.shm_id);
+                        char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                         if (dst) {
                             size_t n = (rlen < msg.len) ? rlen : msg.len;
                             for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = rbuf[i];
@@ -1479,7 +1481,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     const char* fsrc = msg.data;
                     if (msg.shm_id != 0) {
-                        const char* base = map_client_shm(ring, msg.shm_id);
+                        const char* base = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                         if (base) fsrc = base + msg.shm_offset;
                     }
                     char fname[64]{};
@@ -1498,7 +1500,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         n = tftp_len - off;
                         if (n > msg.len) n = msg.len;
                         if (msg.shm_id != 0) {
-                            char* dst = map_client_shm(ring, msg.shm_id);
+                            char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                             if (dst) {
                                 for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = static_cast<char>(tftp_buf[off + i]);
                                 if (n < msg.len) dst[msg.shm_offset + n] = '\0';
@@ -1516,7 +1518,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 size_t ilen = msg.len < sizeof(ip_in) - 1 ? msg.len : sizeof(ip_in) - 1;
                 const char* in_src = msg.data;
                 if (msg.shm_id != 0) {
-                    const char* s = map_client_shm(ring, msg.shm_id);
+                    const char* s = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                     if (s) in_src = s + msg.shm_offset;
                 }
                 for (size_t i = 0; i < ilen; ++i) ip_in[i] = in_src[i];
@@ -1565,7 +1567,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (ep == ep_dns && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                 const char* qsrc = msg.data;
                 if (msg.shm_id != 0) {
-                    const char* base = map_client_shm(ring, msg.shm_id);
+                    const char* base = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                     if (base) qsrc = base + msg.shm_offset;
                 }
                 char qhost[64]{};
@@ -1634,7 +1636,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             size_t n = usr::cstr_len(src);
             if (n > msg.len) n = msg.len;
             if (msg.shm_id != 0) {
-                char* dst = map_client_shm(ring, msg.shm_id);
+                char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                 if (dst) {
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = src[i];
                     if (n < msg.len) dst[msg.shm_offset + n] = '\0';
