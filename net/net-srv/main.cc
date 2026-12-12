@@ -2116,8 +2116,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             size_t n = (rlen < msg.len) ? rlen : msg.len;
                             for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = rbuf[i];
                             if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                            rlen = n;
+                        } else {
+                            rlen = 0;
                         }
                     }
+                    reply_status = static_cast<int32_t>(rlen);
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
                     const uint32_t kind = msg.fid & 0xFu;

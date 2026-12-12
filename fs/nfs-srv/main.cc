@@ -543,9 +543,12 @@ struct NfsClient {
             enc.put_u32(0u); // eia_client_impl_id len = 0
 
             XdrDec dec(nullptr, 0);
-            uint32_t cst = 1, nres = 0;
-            if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok || nres < 1) {
-                if (cst != kNfs4Ok) { last_err = "exch_id"; last_status = cst; }
+            uint32_t cst = 0, nres = 0;
+            if (!call_compound(ring, enc, dec, &cst, &nres)) {
+                close_tcp(ring); return false;
+            }
+            if (cst != kNfs4Ok || nres < 1) {
+                last_err = "exch_id"; last_status = cst;
                 close_tcp(ring); return false;
             }
             const uint32_t op = dec.get_u32();
@@ -578,9 +581,12 @@ struct NfsClient {
             enc.put_u32(0u);          // AUTH_NONE
 
             XdrDec dec(nullptr, 0);
-            uint32_t cst = 1, nres = 0;
-            if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok || nres < 1) {
-                if (cst != kNfs4Ok) { last_err = "csess"; last_status = cst; }
+            uint32_t cst = 0, nres = 0;
+            if (!call_compound(ring, enc, dec, &cst, &nres)) {
+                close_tcp(ring); return false;
+            }
+            if (cst != kNfs4Ok || nres < 1) {
+                last_err = "csess"; last_status = cst;
                 close_tcp(ring); return false;
             }
             const uint32_t op = dec.get_u32();
@@ -619,9 +625,12 @@ struct NfsClient {
             enc.put_u32(kOpGetFh);
 
             XdrDec dec(nullptr, 0);
-            uint32_t cst = 1, nres = 0;
-            if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok || nres < 4u + comps) {
-                if (cst != kNfs4Ok) { last_err = "lookup"; last_status = cst; }
+            uint32_t cst = 0, nres = 0;
+            if (!call_compound(ring, enc, dec, &cst, &nres)) {
+                close_tcp(ring); return false;
+            }
+            if (cst != kNfs4Ok || nres < 4u + comps) {
+                last_err = "lookup"; last_status = cst;
                 close_tcp(ring); return false;
             }
             if (!parse_sequence(dec)) { close_tcp(ring); return false; }
