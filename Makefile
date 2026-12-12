@@ -54,6 +54,21 @@ else ifeq ($(ARCH),x86)
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev user,id=net0 \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+else ifeq ($(ARCH),ppc64)
+  PLATFORM    ?= mac99
+  TRIPLE      := powerpc64-unknown-none-elf
+  USER_TRIPLE := powerpc64-unknown-none-elf
+  ARCHFLAGS       := -mcpu=970 -mabi=elfv2 -msoft-float -mbig-endian
+  USER_AFLAGS     := -mcpu=970 -mabi=elfv2 -mno-altivec -mbig-endian
+  USER_PIE_AFLAGS := -mcpu=970 -mabi=elfv2 -mno-altivec -mbig-endian
+  USER_LD     := user/user64.ld
+  RIVR_TARGET := ppc64-krnl
+  QEMU        := qemu-system-ppc64
+  QEMUFLAGS   := -machine mac99 -cpu 970 -nographic -m 128M \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev user,id=net0 \
+                 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else ifeq ($(ARCH),ppc)
   PLATFORM    ?= mac99
   TRIPLE      := powerpc-unknown-none-elf
@@ -97,7 +112,7 @@ else ifeq ($(ARCH),x86_64)
                  -netdev user,id=net0 \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc, mips64)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc, ppc64, mips64)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -211,6 +226,7 @@ USER_ELFS := \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso-srv.elf \
 	$(USER_DIR)/p9-srv.elf \
+	$(USER_DIR)/hfs-srv.elf \
 	$(USER_DIR)/devmgr.elf \
 	$(USER_DIR)/hid-srv.elf \
 	$(USER_DIR)/snd-srv.elf \
@@ -528,7 +544,8 @@ NET_DRV_OBJS := \
 	$(USER_DIR)/net_e1000.o \
 	$(USER_DIR)/net_rtl8111.o \
 	$(USER_DIR)/net_rtl8139.o \
-	$(USER_DIR)/net_3c90x.o
+	$(USER_DIR)/net_3c90x.o \
+	$(USER_DIR)/net_sungem.o
 
 $(USER_DIR)/net_probe.o: net/drivers/probe.cc net/drivers/nic.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
@@ -555,6 +572,10 @@ $(USER_DIR)/net_rtl8139.o: net/drivers/rtl8139/driver.cc net/drivers/nic.h user/
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
 $(USER_DIR)/net_3c90x.o: net/drivers/3c90x/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net_sungem.o: net/drivers/sungem/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
@@ -758,6 +779,11 @@ $(USER_DIR)/p9-srv.elf: fs/p9-srv/main.cc user/common/ring_client.h include/abi/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/p9-srv/main.cc -o $(USER_DIR)/p9-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/p9-srv.o $(USER_LIB)
+
+$(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c fs/hfs-srv/main.cc -o $(USER_DIR)/hfs-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hfs-srv.o $(USER_LIB)
 
 $(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

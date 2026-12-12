@@ -328,6 +328,26 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Wired extended 3D hardware state flags in `include/abi/drm.h` directly to Matrox G400 registers in `gpu/drivers/matrox-mga/driver.cc`: all 7 hardware `DWGCTL` Z-compare modes (`GL_ALWAYS`..`GL_GEQUAL`), extended `ALPHACTRL` blend factors (`DST_ALPHA`, `ONE_MINUS_DST_ALPHA`, `ONE_MINUS_DST_COLOR`, `ONE_MINUS_SRC_COLOR`), `TEXCTL` U/V clamp bits, `TEXFILTER` bilinear vs nearest, G400 `TDualStage0/1` `GL_MODULATE`/`GL_ADD`/`GL_RGB_SCALE=2.0`, and `GL_MIRRORED_REPEAT` UV folding with dirty-state invalidation.
 - **Full 6-Arch Build & Live Boot Verification**: All 6 architectures (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `mips64`) compiled cleanly with `-Wall -Wextra -Werror` and live-booted to `[sh] exit 0` — **6/6 PASS**.
 
+---
+
+## 12. Apple SunGEM NIC, ACPI/CUDA Poweroff & Reboot, PCI MSI, HFS+ Server & 7th Architecture (`ppc64` / PowerPC 970)
+
+- **Apple SunGEM Ethernet (`net/drivers/sungem/driver.cc`)**:
+  - Native Bus-Master DMA driver for Apple UniNorth / K2 SunGEM (`106b:0021`, `0032`, `004c`) over 32 KiB BAR0 MMIO with 16-byte 32-entry GEM TX/RX descriptor rings, Open Firmware MAC preservation, and IRQ claim/ack.
+- **ACPI Poweroff/Reboot (`/dev/power`) & PCI MSI/MSI-X (`kern/main.cc`, `include/hal/hal.h`, `hal/x86_64/efi/hal.cc`, `hal/common/ieee1275.h`)**:
+  - Added `hal::HalOps::reboot` (x86_64 PCI `0xCF9` + 8042 `0xFE` + triple-fault fallback; PowerMac CUDA `0x11` reset), ACPI PM1a_CNT S5 `shutdown()`, and privileged `/dev/power` (`poweroff`/`halt`/`reboot`/`reset`).
+  - Generalized PCI capability walking in `kern/main.cc` to detect MSI (`0x05`) and MSI-X (`0x11`) capabilities across all PCI devices and report them in `/dev/pci`.
+- **HFS+ / HFSX Read-Only Filesystem Server (`fs/hfs-srv/main.cc`, mounted at `/hfs`)**:
+  - Parses big-endian HFS+ Volume Header (`"H+"`/`"HX"` at LBA 2), Catalog B-Tree Header & Leaf node linked lists, UTF-16BE filenames, folder/file records, and 8-extent data forks; supports batched linked IPC (`op_flags=3`) and auto-probes `/dev/blk0p1..p8` + `/dev/blk0`.
+  - Bumped `kMaxBootModules` from 32 to 48 in `include/hal/hal.h`.
+  - **Verification (`x86_64` QEMU, real Apple Partition Map disk with `Apple_HFS` partition)**: `/dev/blk0.parts` reported `scheme=APM`, `hfs-srv` auto-mounted `/dev/blk0p2`, `cat /hfs/.ctl` → `hfs+ bsz=4096 blocks=256`, `ls /hfs` → `System/`, `cat /hfs/System/HelloMac.txt` → `Hello from HFS+ on Apple Partition Map!` — **PASS**.
+- **Shared IEEE 1275 Open Firmware Glue (`hal/common/ieee1275.h`) & `ppc64` (PowerPC 970 / G5) Port (`hal/ppc64/mac99/`, `rivr` `ppc64-krnl`)**:
+  - Factored shared Mac99 IEEE 1275 / KeyLargo ESCC Z8530 serial / UniNorth PCI / CUDA poweroff & reboot glue into `hal/common/ieee1275.h`, shared cleanly between `hal/ppc/mac99/` (32-bit G4) and `hal/ppc64/mac99/` (64-bit G5 / PowerPC 970).
+  - Implemented 64-bit Big-Endian ELFv2 `hal/ppc64/mac99/{start.S,trap.S,hal.cc,linker.ld}`: 64-bit Real-Mode kernel + 64-bit Translated User-Mode via PowerPC 970 SLB (`slbia`/`slbmte`) and 256 KiB Book-S 64-bit Hashed Page Table (`g_htab`, `SDR1`), ELFv2 TOC (`r2`) & global entry (`r12`) handoff, and `rfid` trap return.
+  - Added `ppc64-krnl` target to `rivr` (`rivr/codegen/ppc/emit.cc`, `rivr/codegen/cpu.cc`, `rivr/lib/sys/ppc64-krnl.rv`) with 64-bit ELFv2 TOC setup and 64-bit `rldicr` stack alignment; all 33 `rivr` POSIX tools build cleanly for `ppc64`.
+  - **Full 7-Arch Verification**: All **7/7 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`) build cleanly with `-Wall -Wextra -Werror`; live-boot verified `ppc64` on `qemu-system-ppc64 -machine mac99 -cpu 970` (`[kern] krnl booting on ppc64 (64-bit) / mac99`, `persistent-disk-ok`, `switches=3988`, `[sh] exit 0`, CUDA shutdown) as well as `ppc` and `x86_64` — **ALL PASS**.
+
+
 
 
 

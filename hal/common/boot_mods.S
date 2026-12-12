@@ -173,6 +173,13 @@ g_mod_p9_srv_start:
 g_mod_p9_srv_end:
 
 .balign 16
+.global g_mod_hfs_srv_start
+.global g_mod_hfs_srv_end
+g_mod_hfs_srv_start:
+    .incbin "hfs-srv.elf"
+g_mod_hfs_srv_end:
+
+.balign 16
 .global g_mod_devmgr_start
 .global g_mod_devmgr_end
 g_mod_devmgr_start:

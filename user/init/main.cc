@@ -81,7 +81,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"net-srv",   abi::kCapNet | abi::kCapServer,     -1},
         {"tmpfs-srv", abi::kCapServer,                    -1},
     };
-    ManagedSvc daemons[11] = {
+    ManagedSvc daemons[12] = {
         {"syslogd",  abi::kCapBind, -1},
         {"httpd",    abi::kCapBind, -1},
         {"rshd",     0u, -1},
@@ -93,6 +93,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"fat-srv",  abi::kCapServer, -1},
         {"iso-srv",  abi::kCapServer, -1},
         {"p9-srv",   abi::kCapBlk | abi::kCapServer, -1},
+        {"hfs-srv",  abi::kCapServer, -1},
     };
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.

@@ -11,6 +11,8 @@ const char* host_arch() {
     return "x86_64";
 #elif defined(__i386__)
     return "x86";
+#elif defined(__powerpc64__)
+    return "ppc64";
 #elif defined(__powerpc__)
     return "ppc";
 #elif defined(__mips__)

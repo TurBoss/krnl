@@ -246,6 +246,7 @@ enum class FdKind : uint8_t {
     kDevZero     = 26,// Virtual /dev/zero (zero-filled reads, discards writes)
     kProcUptime  = 27,// Virtual /proc/uptime (uptime in seconds, ms, and ticks)
     kProcCpuinfo = 28,// Virtual /proc/cpuinfo (arch, platform, CPUs, page_size, acpi)
+    kDevPower    = 29,// Virtual /dev/power (write "poweroff" or "reboot")
 };
 
 struct PciDevice {
@@ -262,6 +263,8 @@ struct PciDevice {
     uint8_t  sub;
     uint8_t  prog_if;
     uint8_t  caps_ptr;
+    uint8_t  msi_cap;
+    uint8_t  msix_cap;
     uint8_t  bar0_is_io;
     uint8_t  hdr_type;
     uint32_t bar0;
@@ -359,18 +362,24 @@ void enumerate_pci_bus_num(uint8_t bus) {
             d.bar4_addr     = read_mem_bar(0x20);
             d.bar5_addr     = read_mem_bar(0x24);
             d.owner_pid     = 0;
+            d.msi_cap       = 0;
+            d.msix_cap      = 0;
             d.virtio        = abi::VirtioPciCaps{};
             d.driver[0]     = '\0';
 
-            // Parse VirtIO-PCI Modern vendor-specific capability list (Cap ID 0x09).
-            if (vend == abi::kPciVendVirtio && caps_ptr != 0) {
+            // Parse PCI capability list (MSI 0x05, MSI-X 0x11, and VirtIO-PCI Modern 0x09).
+            if (caps_ptr != 0) {
                 uint8_t cp = caps_ptr;
                 for (int hops = 0; hops < 24 && cp >= 0x40u; ++hops) {
                     const uint32_t w0 = g_hal->pci_read32(bus, slot, func, cp);
                     const uint8_t cap_id = static_cast<uint8_t>(w0 & 0xFFu);
                     const uint8_t next   = static_cast<uint8_t>((w0 >> 8) & 0xFCu);
                     const uint8_t cfg_ty = static_cast<uint8_t>((w0 >> 24) & 0xFFu);
-                    if (cap_id == abi::kPciCapIdVendor) {
+                    if (cap_id == abi::kPciCapIdMsi) {
+                        d.msi_cap = cp;
+                    } else if (cap_id == abi::kPciCapIdMsix) {
+                        d.msix_cap = cp;
+                    } else if (vend == abi::kPciVendVirtio && cap_id == abi::kPciCapIdVendor) {
                         const uint32_t w1 = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 4));
                         const uint8_t bar = static_cast<uint8_t>(w1 & 0xFFu);
                         const uint32_t off = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 8));
@@ -1415,6 +1424,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/cpuinfo")) {
         return alloc_fd(t, FdKind::kProcCpuinfo, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/power")) {
+        return alloc_fd(t, FdKind::kDevPower, 0, sqe.op_flags);
+    }
     // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
     size_t dir_len = resolved_len;
     if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
@@ -1704,6 +1716,30 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     }
     if (fd.kind == FdKind::kDevNull || fd.kind == FdKind::kDevZero) {
         return static_cast<int32_t>(sqe.len);
+    }
+    if (fd.kind == FdKind::kDevPower) {
+        if ((t->caps & abi::kCapSuper) == 0 && t->uid != 0) return abi::kErrPerm;
+        char cmd[16]{};
+        size_t n = sqe.len < sizeof(cmd) - 1 ? sqe.len : sizeof(cmd) - 1;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
+            if (!validate_shm_range(sid, sqe.offset, n) || sid - 1u >= kMaxShmObjects ||
+                (t->shm_mask & (1ULL << (sid - 1u))) == 0 ||
+                !g_hal->copy_from_user(cmd, t->shm_vas[sid - 1u] + static_cast<hal::VirtAddr>(sqe.offset), n)) {
+                return abi::kErrInval;
+            }
+        } else if (n > 0 && !g_hal->copy_from_user(cmd, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+            return abi::kErrInval;
+        }
+        while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' || cmd[n - 1] == ' ')) --n;
+        if (str_eq(cmd, n, "reboot") || str_eq(cmd, n, "reset")) {
+            if (g_hal->reboot) g_hal->reboot();
+            g_hal->shutdown();
+        }
+        if (str_eq(cmd, n, "poweroff") || str_eq(cmd, n, "halt")) {
+            g_hal->shutdown();
+        }
+        return abi::kErrInval;
     }
     if (fd.kind == FdKind::kDevPci) {
         if ((t->caps & (abi::kCapSuper | abi::kCapServer)) == 0) {
@@ -2316,6 +2352,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 puts(" bar0=0x"); puthex(d.bar0_addr, 8);
                 putc('('); puts(d.bar0_is_io ? "io" : "mmio");
                 if (d.bar0_size != 0) { putc(','); putu(d.bar0_size); }
+                if (d.msi_cap != 0) puts(",msi");
+                if (d.msix_cap != 0) puts(",msix");
                 putc(')');
                 puts(" irq="); putu(d.irq);
                 puts(" bm="); putc(((d.cmd & abi::kPciCmdBusMaster) != 0) ? '1' : '0');
@@ -3141,7 +3179,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const bool is_nvme = (d.cls == abi::kPciClassStorage && d.sub == 0x08u);
                     const bool is_xhci = (d.cls == 0x0Cu && d.sub == 0x03u);
                     const bool is_hda  = (d.cls == abi::kPciClassMultimedia && d.sub == 0x03u);
-                    size_t np = (d.vendor == abi::kPciVendIntel && (d.device == abi::kPciDevIntelE1000 || d.device == abi::kPciDevIntelE1000e))
+                    size_t np = ((d.vendor == abi::kPciVendIntel && (d.device == abi::kPciDevIntelE1000 || d.device == abi::kPciDevIntelE1000e)) ||
+                                 (d.vendor == abi::kPciVendApple && (d.device == abi::kPciDevAppleSungem || d.device == abi::kPciDevAppleSungem2 || d.device == abi::kPciDevAppleK2Gmac)))
                         ? 8u : ((is_nvme || is_xhci || is_hda) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u)));
                     if (map_bar == d.bar0_addr && d.bar0_size != 0) {
                         const size_t bar_pages = (static_cast<size_t>(d.bar0_size) + 4095u) / 4096u;

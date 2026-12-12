@@ -5,8 +5,10 @@
 
 namespace abi {
 
-// VirtIO-PCI Modern capability types (PCI Capability ID 0x09, Vendor-Specific)
+// PCI Capability IDs
+constexpr uint8_t kPciCapIdMsi           = 0x05u;
 constexpr uint8_t kPciCapIdVendor        = 0x09u;
+constexpr uint8_t kPciCapIdMsix          = 0x11u;
 constexpr uint8_t kVirtioPciCapCommonCfg = 1u;
 constexpr uint8_t kVirtioPciCapNotifyCfg = 2u;
 constexpr uint8_t kVirtioPciCapIsrCfg    = 3u;
@@ -126,6 +128,8 @@ constexpr uint16_t kPciDev3Com3c980        = 0x9805u; // 3Com 3c980-TX Server
 constexpr uint16_t kPciDevAppleUniNorth    = 0x001Fu;
 constexpr uint16_t kPciDevAppleUniNorth2   = 0x0020u;
 constexpr uint16_t kPciDevAppleSungem      = 0x0021u;
+constexpr uint16_t kPciDevAppleSungem2     = 0x0032u;
+constexpr uint16_t kPciDevAppleK2Gmac      = 0x004Cu;
 constexpr uint16_t kPciDevAppleKeyLargo    = 0x0022u;
 constexpr uint16_t kPciDevAppleOhciUsb     = 0x0019u;
 constexpr uint16_t kPciDevAppleOhciUsb2    = 0x003Fu;

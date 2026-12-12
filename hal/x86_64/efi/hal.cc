@@ -1050,9 +1050,31 @@ void ipi_send(hal::CpuId target_cpu) {
     for (;;) asm volatile("hlt");
 }
 
+uint16_t g_acpi_pm1a_cnt = 0;
+
 [[noreturn]] void shutdown() {
+    if (g_acpi_pm1a_cnt != 0) {
+        outw(g_acpi_pm1a_cnt, static_cast<uint16_t>((5u << 10) | (1u << 13))); // SLP_TYPa=5 | SLP_EN
+    }
     outw(0x604, 0x2000);
     outw(0xB004, 0x2000);
+    outw(0x4004, 0x3400);
+    halt();
+}
+
+[[noreturn]] void reboot() {
+    asm volatile("cli");
+    // 1. PCI Reset Control Register (0xCF9): full cold reset
+    outb(0xCF9, 0x02);
+    outb(0xCF9, 0x06);
+    // 2. 8042 PS/2 keyboard controller CPU reset pulse
+    for (int i = 0; i < 10000; ++i) {
+        if ((inb(0x64) & 0x02u) == 0u) break;
+    }
+    outb(0x64, 0xFE);
+    // 3. Fallback: triple-fault via null IDT
+    struct { uint16_t lim; uint64_t base; } __attribute__((packed)) null_idtr{0, 0};
+    asm volatile("lidt %0; int3" : : "m"(null_idtr));
     halt();
 }
 
@@ -1430,6 +1452,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .reboot = reboot,
     };
 
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.

@@ -407,6 +407,8 @@ constexpr uint16_t host_elf_machine() {
     return 183u; // EM_AARCH64
 #elif defined(__riscv)
     return 243u; // EM_RISCV
+#elif defined(__powerpc64__)
+    return 21u;  // EM_PPC64
 #elif defined(__powerpc__)
     return 20u;  // EM_PPC
 #elif defined(__mips__)

@@ -26,6 +26,9 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVend3Com,    abi::kPciDev3Com3c905BFx,    probe_3c90x_pci},
     {abi::kPciVend3Com,    abi::kPciDev3Com3c920B,      probe_3c90x_pci},
     {abi::kPciVend3Com,    abi::kPciDev3Com3c980,       probe_3c90x_pci},
+    {abi::kPciVendApple,   abi::kPciDevAppleSungem,     probe_sungem_pci},
+    {abi::kPciVendApple,   abi::kPciDevAppleSungem2,    probe_sungem_pci},
+    {abi::kPciVendApple,   abi::kPciDevAppleK2Gmac,     probe_sungem_pci},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {
