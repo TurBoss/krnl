@@ -522,6 +522,16 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - `cat /net/ip6`, `echo fec0::2 > /net/ping6` → `pong6 fec0:0:0:0:0:0:0:2 seq=1 hop=255`, `echo resolve6 gateway > /net/dns` → `fec0::2` — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 23. Bare-Metal VIA Rhine NIC & ATI Radeon RV100 (7000/VE) KMS Modesetting Drivers
+
+- **VIA Rhine Fast Ethernet PCI NIC (`net/drivers/via-rhine/driver.cc`, `net/drivers/probe.cc`, `include/abi/pci.h`, `kern/main.cc`, `Makefile`)**:
+  - Supports VIA VT86C100A Rhine-I (`1106:3043`), VT6102 Rhine-II (`1106:3065`), VT6105/VT6105LOM Rhine-III (`1106:3106`), and VT6105M (`1106:3053`) via architecture-independent BAR1 MMIO (`is_via_mmio` in `kern/main.cc` `handle_dev_map`).
+  - Implements D3-to-D0 `STICKHW` wakeup, `CR1.SFRST` + `MISC_CR1` software reset, EEPROM MAC reload (`EECSR`), 16-byte circular Bus-Master DMA RX (8x1536B) and 4-byte-aligned TX (4-slot) descriptor rings, `MAR0..MAR7` multicast acceptance (for IPv6 NDP/SLAAC), `CR0`/`CR1` TX demand kick across Rhine-I/II/III, and PCI IRQ claim/ack.
+- **ATI Radeon RV100 (7000/VE) KMS Modesetting, 2D Accel & HW Cursor (`gpu/drivers/ati-radeon/driver.cc`, `gpu/drivers/probe.cc`, `include/abi/pci.h`, `kern/main.cc`, `Makefile`)**:
+  - Supports ATI Radeon 7000/VE RV100 QY/QZ (`1002:5159`/`515A`), Mobility M6 LY/LZ (`1002:4C59`/`4C5A`), and Radeon 7500 RV200 (`1002:5157`) with BAR0 high-res linear VRAM aperture + 64 KiB BAR2 MMIO register mapping in `kern/main.cc`.
+  - Implements native CRTC1 VESA modesetting (`640x480`, `800x600`, `1024x768`, `1280x1024` @ 60Hz 32bpp xRGB8888), 27.00 MHz Primary Pixel PLL (`PPLL_REF_DIV`/`PPLL_DIV_3`/`VCLK_ECP_CNTL`), 8-bit linear RAMDAC gamma LUT, big-endian `SURFACE_CNTL` (`NONSURF_AP0_SWP_32BPP`), VSync `CRTC_OFFSET` page-flipping, 2D GUI Engine solid fill + screen-to-screen BitBlt + `RB2D_DSTCACHE_CTLSTAT` flush, and 64x64 2bpp hardware mouse cursor (`CUR_OFFSET`, `CUR_HORZ_VERT_POSN/OFF`, `CUR_CLR0/1`, `CRTC_GEN_CNTL.CRTC_CUR_EN`).
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
 
 
 

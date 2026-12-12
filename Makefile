@@ -607,6 +607,7 @@ NET_DRV_OBJS := \
 	$(USER_DIR)/net_rtl8111.o \
 	$(USER_DIR)/net_rtl8139.o \
 	$(USER_DIR)/net_3c90x.o \
+	$(USER_DIR)/net_rhine.o \
 	$(USER_DIR)/net_sungem.o
 
 $(USER_DIR)/net_probe.o: net/drivers/probe.cc net/drivers/nic.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
@@ -634,6 +635,10 @@ $(USER_DIR)/net_rtl8139.o: net/drivers/rtl8139/driver.cc net/drivers/nic.h user/
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
 $(USER_DIR)/net_3c90x.o: net/drivers/3c90x/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net_rhine.o: net/drivers/via-rhine/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
@@ -995,6 +1000,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_matrox.o \
+	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_virgl.o \
 	$(USER_DIR)/fb_bochs.o
 
@@ -1031,6 +1037,10 @@ $(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc gpu/drivers/fb_drv.h include/abi/pc
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc gpu/drivers/fb_drv.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc gpu/drivers/fb_drv.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

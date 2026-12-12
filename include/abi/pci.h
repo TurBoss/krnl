@@ -83,6 +83,8 @@ constexpr uint16_t kPciVendRealtek  = 0x10ECu;
 constexpr uint16_t kPciVendMatrox   = 0x102Bu;
 constexpr uint16_t kPciVendApple    = 0x106Bu;
 constexpr uint16_t kPciVend3Com     = 0x10B7u;
+constexpr uint16_t kPciVendVia      = 0x1106u;
+constexpr uint16_t kPciVendAti      = 0x1002u;
 
 // Common VirtIO PCI Device IDs (Transitional 0x1000..0x103F, Modern 0x1040+)
 constexpr uint16_t kPciDevVirtioNetLegacy  = 0x1000u;
@@ -126,6 +128,15 @@ constexpr uint16_t kPciDev3Com3c905BFx     = 0x905Au; // 3Com 3c905B-FX
 constexpr uint16_t kPciDev3Com3c905C       = 0x9200u; // 3Com 3c905C-TX/TX-M Tornado
 constexpr uint16_t kPciDev3Com3c920B       = 0x9201u; // 3Com 3c920B-EMB Tornado
 constexpr uint16_t kPciDev3Com3c980        = 0x9805u; // 3Com 3c980-TX Server
+constexpr uint16_t kPciDevViaRhine1        = 0x3043u; // VIA VT86C100A Rhine-I
+constexpr uint16_t kPciDevViaRhine2        = 0x3065u; // VIA VT6102 Rhine-II
+constexpr uint16_t kPciDevViaRhine3        = 0x3106u; // VIA VT6105/VT6105LOM Rhine-III
+constexpr uint16_t kPciDevViaRhine3M       = 0x3053u; // VIA VT6105M Rhine-III Management
+constexpr uint16_t kPciDevAtiRv100Qy       = 0x5159u; // ATI Radeon 7000/VE (RV100 QY)
+constexpr uint16_t kPciDevAtiRv100Qz       = 0x515Au; // ATI Radeon 7000/VE (RV100 QZ)
+constexpr uint16_t kPciDevAtiM6Ly          = 0x4C59u; // ATI Radeon Mobility M6 (RV100 LY)
+constexpr uint16_t kPciDevAtiM6Lz          = 0x4C5Au; // ATI Radeon Mobility M6 (RV100 LZ)
+constexpr uint16_t kPciDevAtiRv200         = 0x5157u; // ATI Radeon 7500 (RV200 QW)
 constexpr uint16_t kPciDevAppleUniNorth    = 0x001Fu;
 constexpr uint16_t kPciDevAppleUniNorth2   = 0x0020u;
 constexpr uint16_t kPciDevAppleSungem      = 0x0021u;
@@ -210,6 +221,25 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDev3Com3c920B:      return "3com-3c920b";
             case kPciDev3Com3c980:       return "3com-3c980";
             default:                     return "3com-nic";
+        }
+    }
+    if (vendor == kPciVendVia) {
+        switch (device) {
+            case kPciDevViaRhine1:       return "via-rhine1";
+            case kPciDevViaRhine2:       return "via-rhine2";
+            case kPciDevViaRhine3:       return "via-rhine3";
+            case kPciDevViaRhine3M:      return "via-rhine3m";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendAti) {
+        switch (device) {
+            case kPciDevAtiRv100Qy:
+            case kPciDevAtiRv100Qz:      return "ati-radeon-rv100";
+            case kPciDevAtiM6Ly:
+            case kPciDevAtiM6Lz:         return "ati-radeon-m6";
+            case kPciDevAtiRv200:        return "ati-radeon-rv200";
+            default:                     return "ati-radeon";
         }
     }
     if (vendor == kPciVendApple) {
