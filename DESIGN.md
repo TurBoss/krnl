@@ -396,6 +396,23 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - **Live `x86_64` QEMU Verification**: `/ext2/bin/rsh` ran cleanly inside `krnl` (`exit=0`) — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) + all 42 `rivr` tools build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 16. VFS File-Backed `mmap`/`MS_SYNC` Writeback, Audio Mixer Polish & Native `rivr` `aplay`
+
+- **VFS File-Backed `MAP_SHARED` `mmap` & `MS_SYNC` (`kAdvSync`) Dirty Writeback (`kern/main.cc`, `user/rivr/vmmtest.rv`)**:
+  - Extended per-task `Vma` metadata with `svc_fd` (`0xFF` for boot modules, open VFS service descriptor otherwise) so `handle_map(kMapFile | kMapShared)` accepts `FdKind::kService` descriptors alongside boot ELF modules without kernel-to-user upcall deadlocks.
+  - Implemented `handle_advise(abi::kAdvSync)` (`MS_SYNC`): validates `VmaKind::kFile` + `kPageFlagShared`, returns `(svc_fd << 32) | (file_off + delta)` via `sqe.aux[0]` and `svc_fd` as the completion result so userland flushes dirty pages cleanly back to the VFS server.
+  - Verified existing writable FAT32 (`fs/fat-srv/main.cc`: `kWrite`, `kMkdir`, `kUnlink`, `kRename`, SFN/LFN) and ext4 extent write support (`fs/ext2-srv/main.cc`: `EXT4_FEATURE_INCOMPAT_EXTENTS` leaf extent creation/merging).
+  - **Live `x86_64` QEMU Verification**: `/ext2/bin/vmmtest` → `vmmtest OK (16MiB_sparse=PASS madvise=PASS mremap=PASS file_demand=PASS vfs_msync=PASS va=0x1000400000)` (`exit=0`) — **PASS**.
+- **Audio Server Polish (`snd/snd-srv/main.cc`) & Native `rivr` WAV/Tone Player (`user/rivr/aplay.rv` -> `/ext2/bin/aplay`)**:
+  - Upgraded `snd-srv` to expose `/dev/dsp`, `/dev/audio`, `/dev/sndctl`, and `/dev/mixer` (`vol <0..100>`, `mute <0|1>`, `rate <8000..96000>`), software S16_LE PCM volume/mute scaling (`write_pcm_scaled`), `frames_played` accounting, virtual PCM sink fallback when no HDA/USB audio hardware is present, and proper `kStat -> kErrInval` handling for unsized device nodes.
+  - Added native `rivr` audio player `user/rivr/aplay.rv` (`/ext2/bin/aplay`) supporting real RIFF/WAVE `.wav` parsing & streaming, `--tone [freq] [ms]` S16_LE stereo synthesis, `--mixer [vol]` control/status, and `--selftest`.
+  - **Live `x86_64` QEMU Verification (Intel HDA `-device intel-hda -device hda-duplex`)**:
+    - `/ext2/bin/aplay aplay --selftest` → `aplay OK (mixer_vol75=PASS wav_frames=480 sndctl=PASS)` (`exit=0`) — **PASS**.
+    - `/ext2/bin/aplay aplay --mixer` → `mixer: vol=75 mute=0 rate=48000 ch=2 bits=16` / `sndctl: drv=intel-hda hw=1 rate=48000 ch=2 bits=16 vol=75 mute=0 frames=480` (`exit=0`) — **PASS**.
+    - `/ext2/bin/aplay aplay --tone 880 20` → `aplay: tone 880Hz 20ms (960 frames)` (`exit=0`), followed by `--mixer 50` → `vol=50 ... frames=1440` — **PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
+
 
 
 

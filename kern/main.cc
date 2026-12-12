@@ -448,9 +448,9 @@ struct Vma {
     VmaKind       kind;
     uint8_t       flags;     // hal::kMapRead/Write/Exec | kPageFlagLazy | kPageFlagShared | kPageFlagCow
     uint8_t       has_guard; // 1 = unmapped guard page at [end, end + page_sz)
-    uint8_t       reserved;
-    uint32_t      file_off;  // byte offset into backing boot module
-    uint32_t      mod_idx;   // g_boot->modules index (for kFile)
+    uint8_t       svc_fd;    // open VFS service fd for kFile (0xFF = boot module / none)
+    uint32_t      file_off;  // byte offset into backing file / boot module
+    uint32_t      mod_idx;   // g_boot->modules index (for boot module kFile, 0xFFFFFFFF otherwise)
     hal::VirtAddr start;     // inclusive page-aligned VA
     hal::VirtAddr end;       // exclusive page-aligned VA
 };
@@ -4632,16 +4632,24 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     }
     const hal::BootModule* file_mod = nullptr;
     uint32_t file_mod_idx = 0xFFFFFFFFu;
+    uint8_t file_svc_fd = 0xFFu;
     size_t file_off = 0;
     if (is_file) {
-        if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind != FdKind::kBootElf) {
+        if (sqe.handle >= kMaxFds) {
             return abi::kErrBadFd;
         }
-        const uint32_t mi = t->fds[sqe.handle].service_idx;
-        if (mi >= g_boot->module_count) return abi::kErrBadFd;
-        file_mod = &g_boot->modules[mi];
-        file_mod_idx = mi;
-        file_off = static_cast<size_t>(sqe.aux[1]);
+        if (t->fds[sqe.handle].kind == FdKind::kBootElf) {
+            const uint32_t mi = t->fds[sqe.handle].service_idx;
+            if (mi >= g_boot->module_count) return abi::kErrBadFd;
+            file_mod = &g_boot->modules[mi];
+            file_mod_idx = mi;
+            file_off = static_cast<size_t>(sqe.aux[1]);
+        } else if (use_vma && t->fds[sqe.handle].kind == FdKind::kService) {
+            file_svc_fd = static_cast<uint8_t>(sqe.handle);
+            file_off = static_cast<size_t>(sqe.aux[1]);
+        } else {
+            return abi::kErrBadFd;
+        }
     }
     const size_t num_pages = (static_cast<size_t>(sqe.len) + page_sz - 1u) / page_sz;
     const size_t map_bytes = num_pages * page_sz;
@@ -4713,7 +4721,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         v->kind      = is_file ? VmaKind::kFile : VmaKind::kAnon;
         v->flags     = vflags;
         v->has_guard = is_guard ? 1u : 0u;
-        v->reserved  = 0;
+        v->svc_fd    = file_svc_fd;
         v->file_off  = static_cast<uint32_t>(file_off);
         v->mod_idx   = file_mod_idx;
         v->start     = base_va;
@@ -5032,6 +5040,24 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
             }
         }
         return abi::kErrOk;
+    }
+    if (sqe.op_flags == abi::kAdvSync) {
+        for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+            Vma& v = t->vmas[i];
+            if (v.kind != VmaKind::kFile || v.end <= start_va || v.start >= end_va) continue;
+            if (v.svc_fd != 0xFFu && (v.flags & kPageFlagShared) != 0) {
+                const uint32_t rel_off = v.file_off + static_cast<uint32_t>(start_va - v.start);
+                if (sqe.aux[0] != 0) {
+                    const uint64_t meta = (static_cast<uint64_t>(v.svc_fd) << 32) | static_cast<uint64_t>(rel_off);
+                    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &meta, sizeof(meta))) {
+                        return abi::kErrPerm;
+                    }
+                }
+                return static_cast<int32_t>(v.svc_fd);
+            }
+            return abi::kErrOk;
+        }
+        return abi::kErrInval;
     }
     return abi::kErrInval;
 }

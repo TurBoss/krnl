@@ -1,0 +1,315 @@
+// aplay: native rivr RIFF/WAVE audio player, tone generator & mixer control
+// Usage:
+//   aplay --selftest            (generate WAV, play to /dev/audio, test /dev/mixer & /dev/sndctl)
+//   aplay --tone [freq] [ms]    (stream S16_LE stereo tone to /dev/audio)
+//   aplay --mixer [vol]         (set/query /dev/mixer and /dev/sndctl)
+//   aplay <file.wav>            (parse RIFF/WAVE and play PCM to /dev/audio)
+import std;
+import sys;
+
+fn bool str_eq(*u8 a, *u8 b) {
+    isize i = 0;
+    while a[i] != 0 && b[i] != 0 {
+        if (a[i] != b[i]) return false;
+        i += 1;
+    }
+    a[i] == 0 && b[i] == 0
+}
+
+fn isize str_len(*u8 s) {
+    isize n = 0;
+    while (s[n] != 0) n += 1;
+    n
+}
+
+fn u32 parse_u32(*u8 s) {
+    u32 v = 0;
+    isize i = 0;
+    while s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + (s[i] - '0') as u32;
+        i += 1;
+    }
+    v
+}
+
+fn u16 rd_u16_le(*u8 p) {
+    (p[0] as u16) | ((p[1] as u16) << 8)
+}
+
+fn u32 rd_u32_le(*u8 p) {
+    (p[0] as u32) | ((p[1] as u32) << 8) | ((p[2] as u32) << 16) | ((p[3] as u32) << 24)
+}
+
+fn wr_u16_le(*u8 p, u16 v) {
+    p[0] = (v & 0xff) as u8;
+    p[1] = ((v >> 8) & 0xff) as u8;
+}
+
+fn wr_u32_le(*u8 p, u32 v) {
+    p[0] = (v & 0xff) as u8;
+    p[1] = ((v >> 8) & 0xff) as u8;
+    p[2] = ((v >> 16) & 0xff) as u8;
+    p[3] = ((v >> 24) & 0xff) as u8;
+}
+
+fn bool has_substr(*u8 hay, isize hlen, *u8 needle) {
+    isize nlen = str_len(needle);
+    if (nlen == 0 || nlen > hlen) return false;
+    for (isize i = 0; i + nlen <= hlen; i += 1) {
+        bool ok = true;
+        for (isize j = 0; j < nlen; j += 1) {
+            if (hay[i + j] != needle[j]) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    false
+}
+
+fn isize play_tone(u32 freq, u32 ms) {
+    if (freq < 20) freq = 440;
+    if (ms == 0) ms = 100;
+    i64 afd = krnl_open("/dev/audio", O_WRONLY);
+    if (afd < 0) afd = krnl_open("/dev/dsp", O_WRONLY);
+    if afd < 0 {
+        print("aplay: cannot open /dev/audio or /dev/dsp");
+        return 1;
+    }
+    u32 rate = 48000;
+    u32 total_frames = (rate * ms) / 1000;
+    u32 half_period = rate / (freq * 2);
+    if (half_period == 0) half_period = 1;
+
+    [1024]u8 pcm; // 256 stereo S16_LE frames per chunk
+    u32 sent = 0;
+    while sent < total_frames {
+        u32 chunk = total_frames - sent;
+        if (chunk > 256) chunk = 256;
+        for (u32 i = 0; i < chunk; i += 1) {
+            u32 f = sent + i;
+            u16 samp = if (((f / half_period) & 1) == 0) 6000 as u16 else (0 - 6000) as u16;
+            isize off = (i * 4) as isize;
+            wr_u16_le(&pcm[off], samp);
+            wr_u16_le(&pcm[off + 2], samp);
+        }
+        i64 w = krnl_write(afd, &pcm[0], (chunk * 4) as i64);
+        if (w <= 0) break;
+        sent += chunk;
+    }
+    krnl_close(afd);
+    printf("aplay: tone %dHz %dms (%d frames)\n", freq as i64, ms as i64, sent as i64);
+    0
+}
+
+fn isize play_wav(*u8 path, *u32 out_frames) {
+    i64 fd = krnl_open(path, O_RDONLY);
+    if fd < 0 {
+        printf("aplay: cannot open %s\n", path);
+        return 1;
+    }
+    [44]u8 hdr;
+    i64 hn = krnl_read(fd, &hdr[0], 44);
+    if hn < 44 || hdr[0] != 'R' || hdr[1] != 'I' || hdr[2] != 'F' || hdr[3] != 'F' ||
+       hdr[8] != 'W' || hdr[9] != 'A' || hdr[10] != 'V' || hdr[11] != 'E' {
+        krnl_close(fd);
+        print("aplay: invalid RIFF/WAVE header");
+        return 1;
+    }
+    u16 fmt = rd_u16_le(&hdr[20]);
+    u16 ch  = rd_u16_le(&hdr[22]);
+    u32 sr  = rd_u32_le(&hdr[24]);
+    u16 bps = rd_u16_le(&hdr[34]);
+    u32 data_sz = rd_u32_le(&hdr[40]);
+    if fmt != 1 || ch == 0 || bps == 0 {
+        krnl_close(fd);
+        print("aplay: unsupported WAV format (PCM only)");
+        return 1;
+    }
+
+    // Configure sample rate via /dev/mixer if available
+    i64 mfd = krnl_open("/dev/mixer", O_WRONLY);
+    if mfd >= 0 {
+        if sr == 44100 {
+            krnl_write(mfd, "rate 44100\n", 11);
+        } else if sr == 22050 {
+            krnl_write(mfd, "rate 22050\n", 11);
+        } else {
+            krnl_write(mfd, "rate 48000\n", 11);
+        }
+        krnl_close(mfd);
+    }
+
+    i64 afd = krnl_open("/dev/audio", O_WRONLY);
+    if (afd < 0) afd = krnl_open("/dev/dsp", O_WRONLY);
+    if afd < 0 {
+        krnl_close(fd);
+        print("aplay: cannot open /dev/audio");
+        return 1;
+    }
+
+    [1024]u8 buf;
+    u32 rem = data_sz;
+    u32 played_bytes = 0;
+    while rem > 0 {
+        u32 want = if (rem > 1024) 1024 else rem;
+        i64 r = krnl_read(fd, &buf[0], want as i64);
+        if (r <= 0) break;
+        i64 w = krnl_write(afd, &buf[0], r);
+        if (w <= 0) break;
+        played_bytes += w as u32;
+        if (w as u32 >= rem) { rem = 0; } else { rem -= w as u32; }
+    }
+    krnl_close(afd);
+    krnl_close(fd);
+
+    u32 frame_sz = (ch as u32) * ((bps as u32) / 8);
+    u32 frames = if (frame_sz > 0) played_bytes / frame_sz else 0;
+    if (out_frames != 0 as usize as *u32) *out_frames = frames;
+    0
+}
+
+fn isize cmd_mixer(*u8 vol_arg) {
+    if vol_arg != 0 as usize as *u8 {
+        i64 mfd = krnl_open("/dev/mixer", O_WRONLY);
+        if mfd < 0 {
+            print("aplay: cannot open /dev/mixer");
+            return 1;
+        }
+        [32]u8 cmd;
+        cmd[0] = 'v'; cmd[1] = 'o'; cmd[2] = 'l'; cmd[3] = ' ';
+        isize p = 4;
+        isize i = 0;
+        while vol_arg[i] != 0 && p < 30 {
+            cmd[p] = vol_arg[i];
+            p += 1; i += 1;
+        }
+        cmd[p] = '\n'; p += 1;
+        krnl_write(mfd, &cmd[0], p as i64);
+        krnl_close(mfd);
+    }
+    [256]u8 mbuf;
+    i64 rfd = krnl_open("/dev/mixer", O_RDONLY);
+    if rfd >= 0 {
+        i64 n = krnl_read(rfd, &mbuf[0], 255);
+        krnl_close(rfd);
+        if n > 0 {
+            mbuf[n as isize] = 0;
+            printf("mixer: %s", &mbuf[0]);
+        }
+    }
+    i64 cfd = krnl_open("/dev/sndctl", O_RDONLY);
+    if cfd >= 0 {
+        i64 n = krnl_read(cfd, &mbuf[0], 255);
+        krnl_close(cfd);
+        if n > 0 {
+            mbuf[n as isize] = 0;
+            printf("sndctl: %s", &mbuf[0]);
+        }
+    }
+    0
+}
+
+fn isize run_selftest() {
+    // 1. Test /dev/mixer set & query
+    bool mixer_ok = false;
+    i64 mfd = krnl_open("/dev/mixer", O_WRONLY);
+    if mfd >= 0 {
+        krnl_write(mfd, "vol 75\n", 7);
+        krnl_close(mfd);
+        i64 mr = krnl_open("/dev/mixer", O_RDONLY);
+        if mr >= 0 {
+            [128]u8 mb;
+            i64 mn = krnl_read(mr, &mb[0], 127);
+            krnl_close(mr);
+            if (mn > 0 && has_substr(&mb[0], mn as isize, "vol=75")) {
+                mixer_ok = true;
+            }
+        }
+    }
+
+    // 2. Write a valid 48kHz 16-bit stereo RIFF/WAVE file (480 frames = 1920 bytes) to /fs/test.wav
+    *u8 wav_path = "/fs/test.wav";
+    u32 nframes = 480;
+    u32 data_sz = nframes * 4;
+    bool wav_written = false;
+    i64 wfd = krnl_open(wav_path, O_RDWR | O_CREAT | O_TRUNC);
+    if wfd >= 0 {
+        [1964]u8 wav;
+        wav[0] = 'R'; wav[1] = 'I'; wav[2] = 'F'; wav[3] = 'F';
+        wr_u32_le(&wav[4], 36 + data_sz);
+        wav[8] = 'W'; wav[9] = 'A'; wav[10] = 'V'; wav[11] = 'E';
+        wav[12] = 'f'; wav[13] = 'm'; wav[14] = 't'; wav[15] = ' ';
+        wr_u32_le(&wav[16], 16);        // fmt chunk size
+        wr_u16_le(&wav[20], 1);         // PCM
+        wr_u16_le(&wav[22], 2);         // stereo
+        wr_u32_le(&wav[24], 48000);     // sample rate
+        wr_u32_le(&wav[28], 48000 * 4); // byte rate
+        wr_u16_le(&wav[32], 4);         // block align
+        wr_u16_le(&wav[34], 16);        // bits per sample
+        wav[36] = 'd'; wav[37] = 'a'; wav[38] = 't'; wav[39] = 'a';
+        wr_u32_le(&wav[40], data_sz);
+        for (u32 i = 0; i < nframes; i += 1) {
+            u16 samp = if (((i / 54) & 1) == 0) 5000 as u16 else (0 - 5000) as u16;
+            isize off = 44 + (i * 4) as isize;
+            wr_u16_le(&wav[off], samp);
+            wr_u16_le(&wav[off + 2], samp);
+        }
+        i64 wn = krnl_write(wfd, &wav[0], (44 + data_sz) as i64);
+        krnl_close(wfd);
+        if (wn == (44 + data_sz) as i64) wav_written = true;
+    }
+
+    // 3. Play /fs/test.wav via real RIFF/WAVE parser -> /dev/audio
+    u32 played_frames = 0;
+    bool wav_ok = false;
+    if wav_written {
+        if (play_wav(wav_path, &played_frames) == 0 && played_frames == nframes) {
+            wav_ok = true;
+        }
+    }
+
+    // 4. Verify /dev/sndctl reports frames > 0
+    bool ctl_ok = false;
+    [160]u8 cbuf;
+    cbuf[0] = 0;
+    i64 cfd = krnl_open("/dev/sndctl", O_RDONLY);
+    if cfd >= 0 {
+        i64 cn = krnl_read(cfd, &cbuf[0], 159);
+        krnl_close(cfd);
+        if cn > 0 {
+            cbuf[cn as isize] = 0;
+            if (has_substr(&cbuf[0], cn as isize, "frames=") &&
+                !has_substr(&cbuf[0], cn as isize, "frames=0\n")) {
+                ctl_ok = true;
+            }
+        }
+    }
+
+    if mixer_ok && wav_ok && ctl_ok {
+        printf("aplay OK (mixer_vol75=PASS wav_frames=%d sndctl=PASS)\n", played_frames as i64);
+        return 0;
+    }
+    printf("aplay FAIL (mixer=%d wav_wr=%d wav_play=%d frames=%d ctl=%d cbuf='%s')\n",
+           mixer_ok as i64, wav_written as i64, wav_ok as i64, played_frames as i64, ctl_ok as i64, &cbuf[0]);
+    1
+}
+
+fn isize main(isize argc, **u8 argv) {
+    if (argc < 2 || str_eq(argv[1], "--selftest")) {
+        return run_selftest();
+    }
+    if str_eq(argv[1], "--tone") {
+        u32 freq = if (argc >= 3) parse_u32(argv[2]) else 440;
+        u32 ms   = if (argc >= 4) parse_u32(argv[3]) else 100;
+        return play_tone(freq, ms);
+    }
+    if str_eq(argv[1], "--mixer") {
+        *u8 v = if (argc >= 3) argv[2] else 0 as usize as *u8;
+        return cmd_mixer(v);
+    }
+    u32 frames = 0;
+    isize rc = play_wav(argv[1], &frames);
+    if (rc == 0) {
+        printf("aplay: played %s (%d frames)\n", argv[1], frames as i64);
+    }
+    rc
+}
