@@ -323,7 +323,7 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_ssh.elf \
 	$(USER_DIR)/ext2_sshd.elf \
 	$(USER_DIR)/ext2_scp.elf \
-	$(USER_DIR)/ext2_curl.elf \
+	$(USER_DIR)/ext2_rurl.elf \
 	$(USER_DIR)/ext2_telnet.elf \
 	$(USER_DIR)/ext2_vi.elf \
 	$(USER_DIR)/ext2_sh.elf \
@@ -461,7 +461,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_ssh.elf build/$(ARCH)/ext2root/bin/ssh
 	@cp $(USER_DIR)/ext2_sshd.elf build/$(ARCH)/ext2root/bin/sshd
 	@cp $(USER_DIR)/ext2_scp.elf build/$(ARCH)/ext2root/bin/scp
-	@cp $(USER_DIR)/ext2_curl.elf build/$(ARCH)/ext2root/bin/curl
+	@cp $(USER_DIR)/ext2_rurl.elf build/$(ARCH)/ext2root/bin/rurl
 	@cp $(USER_DIR)/ext2_telnet.elf build/$(ARCH)/ext2root/bin/telnet
 	@cp $(USER_DIR)/ext2_vi.elf build/$(ARCH)/ext2root/bin/vi
 	@cp $(USER_DIR)/ext2_sh.elf build/$(ARCH)/ext2root/bin/sh
@@ -819,7 +819,7 @@ $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
 RIVR_TOOLS := \
-	awk cat chmod cp curl cut date df diff du echo ed false find free grep \
+	awk cat chmod cp rurl cut date df diff du echo ed false find free grep \
 	gzip head hexdump kill ln ls mkdir mount mv nc ps rm rmdir scp sed sh \
 	sleep sort ssh sshd stat sync tail tar tee telnet top touch tr tree \
 	true umount uname uniq unzip vi wc

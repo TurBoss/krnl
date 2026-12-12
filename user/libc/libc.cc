@@ -490,19 +490,12 @@ ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
     if (count <= 2048u && ensure_libc_shm()) {
         memcpy(g_shm_buf + 2048, buf, count);
         abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(count), 0, 2);
-        sq.flags = abi::kSqeFlagShm;
+        sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         sq.aux[0] = g_shm_id;
         sq.offset = 2048;
         sq.aux[1] = static_cast<uint32_t>(offset);
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
-        if (r > 0) {
-            abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 1u, 0, 3);
-            sync.flags = abi::kSqeFlagShm;
-            sync.aux[0] = g_shm_id;
-            sync.offset = 0;
-            while (usr::ring_call(libc_ring(), sync) == abi::kErrAgain) {}
-        }
         return static_cast<ssize_t>(r);
     }
     return -1;
@@ -510,40 +503,40 @@ ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
 
 ssize_t write(int fd, const void* buf, size_t count) {
     int target_fd = fd;
-    if (fd >= 0 && fd < kMaxTrackedFds && g_fd_paths[fd][0] != '\0' && count > 0) {
-        const char* fp = g_fd_paths[fd];
-        const bool is_special = (strncmp(fp, "/dev/", 5) == 0 ||
-                                 strncmp(fp, "/proc/", 6) == 0 ||
-                                 strncmp(fp, "/net/", 5) == 0);
-        if (!is_special) {
-            const auto* p = static_cast<const uint8_t*>(buf);
-            size_t done = 0;
-            while (done < count) {
-                const size_t ch = (count - done > 1024u) ? 1024u : (count - done);
-                const ssize_t w = pwrite(fd, p + done, ch, g_fd_offsets[fd]);
-                if (w <= 0) return (done > 0) ? static_cast<ssize_t>(done) : w;
-                g_fd_offsets[fd] += static_cast<uint32_t>(w);
-                done += static_cast<size_t>(w);
-                if (static_cast<size_t>(w) < ch) break;
+    if (count == 0) return 0;
+    int32_t r = 0;
+    if (count > sizeof(abi::IpcMsg::data) && ensure_libc_shm()) {
+        const auto* p = static_cast<const uint8_t*>(buf);
+        size_t done = 0;
+        while (done < count) {
+            const size_t ch = (count - done > 1024u) ? 1024u : (count - done);
+            const size_t off = (fd >= 0 && fd < kMaxTrackedFds) ? g_fd_offsets[fd] : 0u;
+            const ssize_t w = pwrite(target_fd, p + done, ch, off);
+            if (w <= 0) {
+                if (done > 0) return static_cast<ssize_t>(done);
+                r = static_cast<int32_t>(w);
+                break;
             }
-            return static_cast<ssize_t>(done);
+            if (fd >= 0 && fd < kMaxTrackedFds) g_fd_offsets[fd] += static_cast<uint32_t>(w);
+            done += static_cast<size_t>(w);
+            if (static_cast<size_t>(w) < ch) return static_cast<ssize_t>(done);
         }
-    }
-    if (count > sizeof(abi::IpcMsg::data) && count <= 2048u && ensure_libc_shm()) {
-        memcpy(g_shm_buf + 2048, buf, count);
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(target_fd), 0, static_cast<uint32_t>(count), 0, 2);
-        sq.flags = abi::kSqeFlagShm;
-        sq.aux[0] = g_shm_id;
-        sq.offset = 2048;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
-        if (r >= 0) return static_cast<ssize_t>(r);
-    }
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) {
-        r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(target_fd),
-                                                      reinterpret_cast<uintptr_t>(buf),
-                                                      static_cast<uint32_t>(count), 0, 2));
+        if (done > 0) return static_cast<ssize_t>(done);
+    } else {
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(target_fd),
+                                    reinterpret_cast<uintptr_t>(buf),
+                                    static_cast<uint32_t>(count), 0, 2);
+        if (fd >= 0 && fd < kMaxTrackedFds) {
+            sq.flags = abi::kSqeFlagWaitReply;
+            sq.aux[1] = g_fd_offsets[fd];
+        }
+        r = abi::kErrAgain;
+        while (r == abi::kErrAgain) {
+            r = usr::ring_call(libc_ring(), sq);
+        }
+        if (r > 0 && fd >= 0 && fd < kMaxTrackedFds) {
+            g_fd_offsets[fd] += static_cast<uint32_t>(r);
+        }
     }
     if (r == abi::kErrBadFd && (fd == 1 || fd == 2)) {
         if (g_cons_fd < 0) {

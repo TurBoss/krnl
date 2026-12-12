@@ -90,9 +90,10 @@ enum AdviseOp : uint32_t {
 };
 
 enum SqeFlags : uint8_t {
-    kSqeFlagShm    = 1u << 0, // Zero-copy read/write: aux[0] = shm_id, offset = byte offset
-    kSqeFlagLink   = 1u << 1, // Linked SQE chain: retry on kErrAgain in-place, cancel rest on error
-    kSqeFlagLastFd = 1u << 2, // Substitute handle with fd produced by preceding kOpen in chain
+    kSqeFlagShm       = 1u << 0, // Zero-copy read/write: aux[0] = shm_id, offset = byte offset
+    kSqeFlagLink      = 1u << 1, // Linked SQE chain: retry on kErrAgain in-place, cancel rest on error
+    kSqeFlagLastFd    = 1u << 2, // Substitute handle with fd produced by preceding kOpen in chain
+    kSqeFlagWaitReply = 1u << 3, // Synchronous kWrite: block until server sends kIpcReply
 };
 
 enum OpenFlags : uint32_t {

@@ -1825,7 +1825,14 @@ int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len,
     return static_cast<int32_t>(copy_len);
 }
 
-int32_t handle_write(Task* t, const abi::Sqe& sqe) {
+int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kWrite)) {
+        t->pending_ipc_done = false;
+        t->pending_ipc_op = 0;
+        if (t->pending_ipc_status < 0) return t->pending_ipc_status;
+        if (t->pending_ipc_status > 0) return t->pending_ipc_status;
+        return static_cast<int32_t>(sqe.len);
+    }
     if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
     }
@@ -2048,15 +2055,27 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
             if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
             ++g_zero_copy_writes;
             g_hal->ipi_send(g_sec_cpu_id);
-            return static_cast<int32_t>(sqe.len);
+        } else {
+            if (svc.tail - svc.head >= kServiceQueueCap) {
+                return abi::kErrAgain;
+            }
+            svc.queue[svc.tail % kServiceQueueCap] = msg;
+            ++g_zero_copy_writes;
+            ++svc.tail;
+            wake_service_waiters(fd.service_idx);
         }
-        if (svc.tail - svc.head >= kServiceQueueCap) {
+        if ((sqe.flags & abi::kSqeFlagWaitReply) != 0) {
+            t->state = TaskState::kBlocked;
+            t->blocked_svc_idx = -1;
+            t->blocked_req_id = msg.req_id;
+            t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
+            t->blocked_needs_reply = true;
+            t->blocked_xcore = (svc.remote_cpu != 0);
+            t->pending_ipc_done = false;
+            t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
+            *should_resched = true;
             return abi::kErrAgain;
         }
-        svc.queue[svc.tail % kServiceQueueCap] = msg;
-        ++g_zero_copy_writes;
-        ++svc.tail;
-        wake_service_waiters(fd.service_idx);
         return static_cast<int32_t>(sqe.len);
     }
 
@@ -2073,14 +2092,26 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
     if (svc.remote_cpu != 0) {
         if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
         g_hal->ipi_send(g_sec_cpu_id);
-        return static_cast<int32_t>(len);
+    } else {
+        if (svc.tail - svc.head >= kServiceQueueCap) {
+            return abi::kErrAgain;
+        }
+        svc.queue[svc.tail % kServiceQueueCap] = msg;
+        ++svc.tail;
+        wake_service_waiters(fd.service_idx);
     }
-    if (svc.tail - svc.head >= kServiceQueueCap) {
+    if ((sqe.flags & abi::kSqeFlagWaitReply) != 0) {
+        t->state = TaskState::kBlocked;
+        t->blocked_svc_idx = -1;
+        t->blocked_req_id = msg.req_id;
+        t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
+        t->blocked_needs_reply = true;
+        t->blocked_xcore = (svc.remote_cpu != 0);
+        t->pending_ipc_done = false;
+        t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
+        *should_resched = true;
         return abi::kErrAgain;
     }
-    svc.queue[svc.tail % kServiceQueueCap] = msg;
-    ++svc.tail;
-    wake_service_waiters(fd.service_idx);
     return static_cast<int32_t>(len);
 }
 
@@ -5882,7 +5913,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kRead:
             return handle_read(t, sqe, should_resched);
         case abi::OpCode::kWrite:
-            return handle_write(t, sqe);
+            return handle_write(t, sqe, should_resched);
         case abi::OpCode::kClose:
             return handle_close(t, sqe);
         case abi::OpCode::kServe:
