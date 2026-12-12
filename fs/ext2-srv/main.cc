@@ -143,6 +143,8 @@ struct Ext2Fs {
     uint16_t inode_size;
     uint16_t desc_size;
     uint32_t num_groups;
+    uint32_t feature_incompat;
+    bool     is_ext4;
 
     // Group 0 cached counters (kept in sync with gd_raw for statfs/compat).
     uint32_t bg_block_bitmap;
@@ -410,7 +412,175 @@ struct Ext2Fs {
         }
     }
 
+    static constexpr uint32_t kExt4ExtentsFl = 0x00080000u;
+    static constexpr uint16_t kExt4ExtentMagic = 0xF30Au;
+
+    static void ext4_init_inode_extents(uint8_t raw[128]) {
+        wr_le32(raw + 32, rd_le32(raw + 32) | kExt4ExtentsFl);
+        wr_le16(raw + 40, kExt4ExtentMagic); // eh_magic
+        wr_le16(raw + 42, 0u);               // eh_entries
+        wr_le16(raw + 44, 4u);               // eh_max (inline in inode)
+        wr_le16(raw + 46, 0u);               // eh_depth
+        wr_le32(raw + 48, 0u);               // eh_generation
+    }
+
+    uint32_t ext4_get_block_node(const uint8_t* node, uint32_t lbn, int guard) {
+        if (guard > 6 || rd_le16(node + 0) != kExt4ExtentMagic) return 0;
+        const uint16_t entries = rd_le16(node + 2);
+        const uint16_t depth   = rd_le16(node + 6);
+        if (depth == 0) {
+            for (uint16_t i = 0; i < entries; ++i) {
+                const uint8_t* ex = node + 12 + i * 12;
+                const uint32_t ee_block = rd_le32(ex + 0);
+                const uint16_t raw_len  = rd_le16(ex + 4);
+                const bool unwritten    = (raw_len > 32768u);
+                const uint32_t ee_len   = unwritten ? static_cast<uint32_t>(raw_len - 32768u) : raw_len;
+                const uint32_t start_lo = rd_le32(ex + 8);
+                if (lbn >= ee_block && lbn < ee_block + ee_len) {
+                    return unwritten ? 0u : (start_lo + (lbn - ee_block));
+                }
+            }
+            return 0;
+        }
+        // Internal index node: pick last entry with ei_block <= lbn.
+        uint32_t child_blk = 0;
+        for (uint16_t i = 0; i < entries; ++i) {
+            const uint8_t* ix = node + 12 + i * 12;
+            const uint32_t ei_block = rd_le32(ix + 0);
+            if (ei_block <= lbn) child_blk = rd_le32(ix + 4);
+            else break;
+        }
+        if (child_blk == 0) return 0;
+        uint8_t nbuf[4096];
+        if (!read_block(child_blk, nbuf)) return 0;
+        return ext4_get_block_node(nbuf, lbn, guard + 1);
+    }
+
+    bool ext4_set_block(uint8_t ino_raw[128], uint32_t lbn, uint32_t phys) {
+        uint8_t* hdr = ino_raw + 40;
+        if (rd_le16(hdr + 0) != kExt4ExtentMagic) return false;
+        uint16_t entries = rd_le16(hdr + 2);
+        uint16_t eh_max  = rd_le16(hdr + 4);
+        uint16_t depth   = rd_le16(hdr + 6);
+
+        if (depth == 0) {
+            // Try merging onto an existing contiguous leaf extent.
+            for (uint16_t i = 0; i < entries; ++i) {
+                uint8_t* ex = hdr + 12 + i * 12;
+                const uint32_t eb = rd_le32(ex + 0);
+                const uint16_t el = rd_le16(ex + 4);
+                const uint32_t sp = rd_le32(ex + 8);
+                if (eb + el == lbn && sp + el == phys && el < 32767u) {
+                    wr_le16(ex + 4, static_cast<uint16_t>(el + 1u));
+                    return true;
+                }
+            }
+            if (entries < eh_max) {
+                // Insert sorted by logical block.
+                uint16_t ins = entries;
+                while (ins > 0 && rd_le32(hdr + 12 + (ins - 1u) * 12) > lbn) {
+                    uint8_t* dst = hdr + 12 + ins * 12;
+                    uint8_t* src = hdr + 12 + (ins - 1u) * 12;
+                    for (int k = 0; k < 12; ++k) dst[k] = src[k];
+                    --ins;
+                }
+                uint8_t* ex = hdr + 12 + ins * 12;
+                wr_le32(ex + 0, lbn);
+                wr_le16(ex + 4, 1u);
+                wr_le16(ex + 6, 0u);
+                wr_le32(ex + 8, phys);
+                wr_le16(hdr + 2, static_cast<uint16_t>(entries + 1u));
+                return true;
+            }
+            // Promote inline depth-0 root to depth-1 external leaf block.
+            const uint32_t leaf_blk = alloc_block();
+            if (leaf_blk == 0) return false;
+            static uint8_t lbuf[4096];
+            for (uint32_t k = 0; k < block_size; ++k) lbuf[k] = 0;
+            const uint16_t leaf_max = static_cast<uint16_t>((block_size - 12u) / 12u);
+            wr_le16(lbuf + 0, kExt4ExtentMagic);
+            wr_le16(lbuf + 2, entries);
+            wr_le16(lbuf + 4, leaf_max);
+            wr_le16(lbuf + 6, 0u);
+            for (uint16_t i = 0; i < entries; ++i) {
+                for (int k = 0; k < 12; ++k) lbuf[12 + i * 12 + k] = hdr[12 + i * 12 + k];
+            }
+            if (!write_block(leaf_blk, lbuf)) return false;
+            wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + sec_per_blk);
+            wr_le16(hdr + 2, 1u); // 1 index entry
+            wr_le16(hdr + 6, 1u); // depth = 1
+            wr_le32(hdr + 12 + 0, rd_le32(lbuf + 12)); // ei_block
+            wr_le32(hdr + 12 + 4, leaf_blk);           // ei_leaf_lo
+            wr_le16(hdr + 12 + 8, 0u);                 // ei_leaf_hi
+            wr_le16(hdr + 12 + 10, 0u);
+            depth = 1;
+            entries = 1;
+        }
+        if (depth == 1 && entries > 0) {
+            const uint32_t leaf_blk = rd_le32(hdr + 12 + (entries - 1u) * 12 + 4);
+            static uint8_t lbuf[4096];
+            if (leaf_blk == 0 || !read_block(leaf_blk, lbuf)) return false;
+            if (rd_le16(lbuf + 0) != kExt4ExtentMagic) return false;
+            uint16_t le = rd_le16(lbuf + 2);
+            const uint16_t lmax = rd_le16(lbuf + 4);
+            for (uint16_t i = 0; i < le; ++i) {
+                uint8_t* ex = lbuf + 12 + i * 12;
+                const uint32_t eb = rd_le32(ex + 0);
+                const uint16_t el = rd_le16(ex + 4);
+                const uint32_t sp = rd_le32(ex + 8);
+                if (eb + el == lbn && sp + el == phys && el < 32767u) {
+                    wr_le16(ex + 4, static_cast<uint16_t>(el + 1u));
+                    return write_block(leaf_blk, lbuf);
+                }
+            }
+            if (le >= lmax) return false;
+            uint16_t ins = le;
+            while (ins > 0 && rd_le32(lbuf + 12 + (ins - 1u) * 12) > lbn) {
+                uint8_t* dst = lbuf + 12 + ins * 12;
+                uint8_t* src = lbuf + 12 + (ins - 1u) * 12;
+                for (int k = 0; k < 12; ++k) dst[k] = src[k];
+                --ins;
+            }
+            uint8_t* ex = lbuf + 12 + ins * 12;
+            wr_le32(ex + 0, lbn);
+            wr_le16(ex + 4, 1u);
+            wr_le16(ex + 6, 0u);
+            wr_le32(ex + 8, phys);
+            wr_le16(lbuf + 2, static_cast<uint16_t>(le + 1u));
+            return write_block(leaf_blk, lbuf);
+        }
+        return false;
+    }
+
+    void ext4_free_node(const uint8_t* node, int guard) {
+        if (guard > 6 || rd_le16(node + 0) != kExt4ExtentMagic) return;
+        const uint16_t entries = rd_le16(node + 2);
+        const uint16_t depth   = rd_le16(node + 6);
+        if (depth == 0) {
+            for (uint16_t i = 0; i < entries; ++i) {
+                const uint8_t* ex = node + 12 + i * 12;
+                const uint16_t raw_len = rd_le16(ex + 4);
+                const uint32_t len = (raw_len > 32768u) ? static_cast<uint32_t>(raw_len - 32768u) : raw_len;
+                const uint32_t start = rd_le32(ex + 8);
+                for (uint32_t b = 0; b < len; ++b) free_block(start + b);
+            }
+            return;
+        }
+        for (uint16_t i = 0; i < entries; ++i) {
+            const uint32_t child = rd_le32(node + 12 + i * 12 + 4);
+            if (child != 0) {
+                uint8_t nbuf[4096];
+                if (read_block(child, nbuf)) ext4_free_node(nbuf, guard + 1);
+                free_block(child);
+            }
+        }
+    }
+
     uint32_t get_inode_block(const uint8_t ino_raw[128], uint32_t lbn) {
+        if ((rd_le32(ino_raw + 32) & kExt4ExtentsFl) != 0 &&
+            rd_le16(ino_raw + 40) == kExt4ExtentMagic) {
+            return ext4_get_block_node(ino_raw + 40, lbn, 0);
+        }
         if (lbn < 12) {
             return rd_le32(ino_raw + 40 + lbn * 4);
         }
@@ -456,6 +626,10 @@ struct Ext2Fs {
     }
 
     bool set_inode_block(uint8_t ino_raw[128], uint32_t lbn, uint32_t blk) {
+        if ((rd_le32(ino_raw + 32) & kExt4ExtentsFl) != 0 &&
+            rd_le16(ino_raw + 40) == kExt4ExtentMagic) {
+            return ext4_set_block(ino_raw, lbn, blk);
+        }
         if (lbn < 12) {
             wr_le32(ino_raw + 40 + lbn * 4, blk);
             return true;
@@ -538,6 +712,14 @@ struct Ext2Fs {
     }
 
     void free_inode_blocks(uint8_t raw[128]) {
+        if ((rd_le32(raw + 32) & kExt4ExtentsFl) != 0 &&
+            rd_le16(raw + 40) == kExt4ExtentMagic) {
+            ext4_free_node(raw + 40, 0);
+            ext4_init_inode_extents(raw);
+            wr_le32(raw + 4, 0);
+            wr_le32(raw + 28, 0);
+            return;
+        }
         const uint32_t ppb = block_size / 4;
         for (uint32_t b = 0; b < 12; ++b) {
             const uint32_t p = rd_le32(raw + 40 + b * 4);
@@ -1013,7 +1195,11 @@ struct Ext2Fs {
         const uint32_t rev = rd_le32(sb_raw + 76);
         inode_size        = (rev >= 1) ? rd_le16(sb_raw + 88) : 128u;
         if (inode_size < 128) inode_size = 128;
-        desc_size = 32u;
+        feature_incompat  = (rev >= 1) ? rd_le32(sb_raw + 96) : 0u;
+        is_ext4           = (feature_incompat & 0x40u) != 0; // EXT4_FEATURE_INCOMPAT_EXTENTS
+        desc_size         = ((feature_incompat & 0x80u) != 0) ? rd_le16(sb_raw + 254) : 32u;
+        if (desc_size < 32u) desc_size = 32u;
+        if (desc_size > 64u) desc_size = 64u;
         const uint32_t data_blks = (blocks_count > first_data_block) ? (blocks_count - first_data_block) : 1u;
         num_groups = (data_blks + blocks_per_group - 1u) / blocks_per_group;
         const uint32_t max_groups = block_size / desc_size;
@@ -1160,6 +1346,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             wr_le32(raw + 12, now);    // i_ctime
                             wr_le32(raw + 16, now);    // i_mtime
                             wr_le16(raw + 26, 1u);     // i_links_count = 1
+                            if (fs.is_ext4) Ext2Fs::ext4_init_inode_extents(raw);
                             if (fs.write_inode(nino, raw) &&
                                 fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 1u)) {
                                 ino = nino;
@@ -1622,7 +1809,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     wr_le32(raw + 16, now);
                     wr_le16(raw + 26, 2u);     // i_links_count = 2 (. and parent)
                     wr_le32(raw + 28, fs.sec_per_blk);
-                    wr_le32(raw + 40, blk);
+                    if (fs.is_ext4) {
+                        Ext2Fs::ext4_init_inode_extents(raw);
+                        fs.set_inode_block(raw, 0, blk);
+                    } else {
+                        wr_le32(raw + 40, blk);
+                    }
                     fs.write_inode(nino, raw);
 
                     fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 2u);
