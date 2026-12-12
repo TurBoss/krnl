@@ -740,9 +740,10 @@ uint32_t mga_build_alphactrl(const MgaDev* m, bool textured, uint32_t vtx_alpha)
         ac |= kAcSrcOne | kAcDstZero;
     }
     if ((m->state_flags & abi::k3dStateAlphaTest) != 0u) {
-        ac |= kAcAtEn | kAcAtModeAgte | (128u << 16);
+        ac |= kAcAtEn | kAcAtModeAgte | (16u << 16);
     }
-    ac |= (textured && vtx_alpha == 255u) ? kAcAlphaSelFromTex : kAcAlphaSelDiffused;
+    const bool is_g400 = (m->device_id != abi::kPciDevMatroxG200);
+    ac |= (textured && (is_g400 || vtx_alpha == 255u)) ? kAcAlphaSelFromTex : kAcAlphaSelDiffused;
     return ac;
 }
 
@@ -1122,9 +1123,26 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     };
     if ((m->state_flags & abi::k3dStateTexMirrorU) != 0u) {
         p0.u = mirror_coord(p0.u); p1.u = mirror_coord(p1.u); p2.u = mirror_coord(p2.u);
+    } else if ((m->state_flags & abi::k3dStateTexClampU) == 0u) {
+        // Wrap repeated U into small positive range so 8.24 TMR6/TMR0 never overflows on large brushes.
+        float umin = p0.u;
+        if (p1.u < umin) umin = p1.u;
+        if (p2.u < umin) umin = p2.u;
+        int32_t fl = static_cast<int32_t>(umin);
+        if (umin < static_cast<float>(fl)) --fl;
+        const float shift = static_cast<float>(fl);
+        p0.u -= shift; p1.u -= shift; p2.u -= shift;
     }
     if ((m->state_flags & abi::k3dStateTexMirrorV) != 0u) {
         p0.v = mirror_coord(p0.v); p1.v = mirror_coord(p1.v); p2.v = mirror_coord(p2.v);
+    } else if ((m->state_flags & abi::k3dStateTexClampV) == 0u) {
+        float vmin = p0.v;
+        if (p1.v < vmin) vmin = p1.v;
+        if (p2.v < vmin) vmin = p2.v;
+        int32_t fl = static_cast<int32_t>(vmin);
+        if (vmin < static_cast<float>(fl)) --fl;
+        const float shift = static_cast<float>(fl);
+        p0.v -= shift; p1.v -= shift; p2.v -= shift;
     }
 
     // Normalize Q by max(q0, q1, q2) and encode s*q, t*q, q in signed 8.24 (per Mesa myst_tris.c).

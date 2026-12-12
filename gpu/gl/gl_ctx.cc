@@ -639,9 +639,9 @@ void submit_model_tri(GlImmVert a, GlImmVert b, GlImmVert c) {
     const uint32_t tgem1 = unit_tex_gem(1u);
     const bool use_tex0 = (tgem0 != 0u);
     if (use_tex0 && g.tex_units[0].env_mode == GL_REPLACE) {
-        a.r = a.g = a.b = 1.0f;
-        b.r = b.g = b.b = 1.0f;
-        c.r = c.g = c.b = 1.0f;
+        a.r = a.g = a.b = a.a = 1.0f;
+        b.r = b.g = b.b = b.a = 1.0f;
+        c.r = c.g = c.b = c.a = 1.0f;
     }
 
     const Mat4& mvp = get_mvp();
@@ -676,13 +676,26 @@ void submit_model_tri(GlImmVert a, GlImmVert b, GlImmVert c) {
 
     // GL 1.3 Multitexture Pass 1 (batched in tri_batch1 and flushed alongside pass 0)
     if (tgem1 != 0u && g.poly_mode == GL_FILL && n > 0u) {
-        const ClipVertex m0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, 1.0f, 1.0f, 1.0f, a.u1, a.v1, 1.0f);
-        const ClipVertex m1 = gpu::core::util::transform_vertex(mvp, b.x, b.y, b.z, 1.0f, 1.0f, 1.0f, b.u1, b.v1, 1.0f);
-        const ClipVertex m2 = gpu::core::util::transform_vertex(mvp, c.x, c.y, c.z, 1.0f, 1.0f, 1.0f, c.u1, c.v1, 1.0f);
-        ScreenTri mt[gpu::core::util::kMaxClippedTris]{};
-        const size_t mn = gpu::core::util::clip_and_project_tri(m0, m1, m2, g.vp, cm, mt, g.front_ccw);
-        for (size_t i = 0; i < mn && g.tri_count1 < kMaxBatchTris; ++i) {
-            g.tri_batch1[g.tri_count1++] = mt[i];
+        const bool unclipped = (n == 1u &&
+            c0.w > 1e-4f && c1.w > 1e-4f && c2.w > 1e-4f &&
+            c0.x >= -c0.w && c0.x <= c0.w && c0.y >= -c0.w && c0.y <= c0.w && c0.z >= -c0.w && c0.z <= c0.w &&
+            c1.x >= -c1.w && c1.x <= c1.w && c1.y >= -c1.w && c1.y <= c1.w && c1.z >= -c1.w && c1.z <= c1.w &&
+            c2.x >= -c2.w && c2.x <= c2.w && c2.y >= -c2.w && c2.y <= c2.w && c2.z >= -c2.w && c2.z <= c2.w);
+        if (unclipped && g.tri_count1 < kMaxBatchTris) {
+            ScreenTri st = out_tris[0];
+            st.v[0].rgb = 0xFFFFFFFFu; st.v[0].u16 = static_cast<int32_t>(a.u1 * 65536.0f); st.v[0].v16 = static_cast<int32_t>(a.v1 * 65536.0f);
+            st.v[1].rgb = 0xFFFFFFFFu; st.v[1].u16 = static_cast<int32_t>(b.u1 * 65536.0f); st.v[1].v16 = static_cast<int32_t>(b.v1 * 65536.0f);
+            st.v[2].rgb = 0xFFFFFFFFu; st.v[2].u16 = static_cast<int32_t>(c.u1 * 65536.0f); st.v[2].v16 = static_cast<int32_t>(c.v1 * 65536.0f);
+            g.tri_batch1[g.tri_count1++] = st;
+        } else {
+            const ClipVertex m0{c0.x, c0.y, c0.z, c0.w, 1.0f, 1.0f, 1.0f, 1.0f, a.u1, a.v1};
+            const ClipVertex m1{c1.x, c1.y, c1.z, c1.w, 1.0f, 1.0f, 1.0f, 1.0f, b.u1, b.v1};
+            const ClipVertex m2{c2.x, c2.y, c2.z, c2.w, 1.0f, 1.0f, 1.0f, 1.0f, c.u1, c.v1};
+            ScreenTri mt[gpu::core::util::kMaxClippedTris]{};
+            const size_t mn = gpu::core::util::clip_and_project_tri(m0, m1, m2, g.vp, cm, mt, g.front_ccw);
+            for (size_t i = 0; i < mn && g.tri_count1 < kMaxBatchTris; ++i) {
+                g.tri_batch1[g.tri_count1++] = mt[i];
+            }
         }
     }
 }
