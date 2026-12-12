@@ -497,7 +497,7 @@ enum class TaskState : uint8_t {
 
 constexpr size_t kMaxFds = 16;
 constexpr size_t kMaxTasks = 32;
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 || defined(__i386__)
 constexpr size_t kMaxTaskPages = 384;
 #else
 constexpr size_t kMaxTaskPages = 256;
@@ -3954,11 +3954,41 @@ void reap_task(Task& child) {
     child.state = TaskState::kUnused;
 }
 
-#if __SIZEOF_POINTER__ == 8
-alignas(16) static uint8_t g_elf_stage[2097152];
+struct DynamicElfStage {
+    hal::PhysAddr pa = 0;
+    size_t pages = 0;
+    uint8_t* data = nullptr;
+
+    bool alloc_and_copy(hal::VirtAddr user_va, size_t len) {
+        if (len < 52) return false;
+        pages = (len + kern::Pmm::kPageSize - 1u) / kern::Pmm::kPageSize;
+        if (pages == 0 || pages > g_pmm.free_pages()) { pages = 0; return false; }
+        pa = g_pmm.alloc_contiguous(pages);
+        if (pa == 0) { pages = 0; return false; }
+#ifdef __mips__
+        constexpr uintptr_t kDirectBase = 0xFFFFFFFF80000000ULL;
 #else
-alignas(16) static uint8_t g_elf_stage[524288];
+        constexpr uintptr_t kDirectBase = 0;
 #endif
+        data = reinterpret_cast<uint8_t*>(kDirectBase + static_cast<uintptr_t>(pa));
+        if (!g_hal->copy_from_user(data, user_va, len)) {
+            release();
+            return false;
+        }
+        return true;
+    }
+
+    void release() {
+        if (pa != 0 && pages > 0) {
+            g_pmm.free_contiguous(pa, pages);
+            pa = 0;
+            pages = 0;
+            data = nullptr;
+        }
+    }
+
+    ~DynamicElfStage() { release(); }
+};
 
 bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
@@ -4191,13 +4221,11 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
+    DynamicElfStage elf_stage;
     char name[32];
     if (from_elf_buf) {
-        if (sqe.len < 52 || sqe.len > sizeof(g_elf_stage)) {
-            return abi::kErrInval;
-        }
-        if (!g_hal->copy_from_user(g_elf_stage, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
-            return abi::kErrPerm;
+        if (!elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+            return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
         }
         static constexpr char kDynName[] = "elf-exec";
         for (size_t i = 0; i < sizeof(kDynName); ++i) name[i] = kDynName[i];
@@ -4392,8 +4420,9 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     }
 
     const bool ok = from_elf_buf
-        ? spawn_elf_bytes(*g_boot, new_id, name, g_elf_stage, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_buf, args_len)
+        ? spawn_elf_bytes(*g_boot, new_id, name, elf_stage.data, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_buf, args_len)
         : spawn_elf_task(*g_boot, new_id, name, child_caps, spawn_srv, entry_arg, caller);
+    elf_stage.release();
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
     if (!ok) return abi::kErrNoMem;
@@ -4821,7 +4850,7 @@ bool vma_range_overlaps(const Task* t, hal::VirtAddr start, hal::VirtAddr end) {
 int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
     const bool use_vma = (g_hal->aspace_query_page != nullptr);
-    const uint64_t max_map_len = use_vma ? (64ULL * 1024 * 1024) : 262144ULL;
+    const uint64_t max_map_len = use_vma ? static_cast<uint64_t>(g_boot->user_vsize) : 262144ULL;
     if (sqe.len == 0 || sqe.len > max_map_len) {
         return abi::kErrInval;
     }
@@ -5649,13 +5678,15 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     t->pinned_ring_ptr = nullptr;
     t->pinned_ring_va = 0;
     const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
+    DynamicElfStage elf_stage;
     const uint8_t* elf_data = nullptr;
     size_t elf_size = 0;
     char name[32]{};
     if (from_elf_buf) {
-        if (sqe.len < 52 || sqe.len > sizeof(g_elf_stage)) return abi::kErrInval;
-        if (!g_hal->copy_from_user(g_elf_stage, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return abi::kErrPerm;
-        elf_data = g_elf_stage;
+        if (!elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+            return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
+        }
+        elf_data = elf_stage.data;
         elf_size = sqe.len;
         static constexpr char kDyn[] = "elf-exec";
         for (size_t i = 0; i < sizeof(kDyn); ++i) name[i] = kDyn[i];
@@ -5810,8 +5841,21 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t bit = 1u << slot;
     if ((g_irq_pending_mask[irq] & bit) != 0) {
         g_irq_pending_mask[irq] &= ~bit;
+        t->sleep_until_tick = 0;
         g_hal->irq_enable(irq);
         return 1;
+    }
+    if (sqe.op_flags > 0) {
+        if (t->sleep_until_tick != 0 && g_timer_ticks >= t->sleep_until_tick) {
+            t->sleep_until_tick = 0;
+            t->blocked_irq = -1;
+            return 0;
+        }
+        if (t->sleep_until_tick == 0) {
+            uint32_t delta_ticks = (sqe.op_flags + 9u) / 10u;
+            if (delta_ticks == 0) delta_ticks = 1;
+            t->sleep_until_tick = g_timer_ticks + static_cast<uint64_t>(delta_ticks);
+        }
     }
     g_hal->irq_enable(irq);
     t->state = TaskState::kBlocked;
@@ -6646,6 +6690,7 @@ void on_timer_tick() {
         if (g_tasks[i].state == TaskState::kBlocked &&
             g_tasks[i].sleep_until_tick != 0 &&
             g_timer_ticks >= g_tasks[i].sleep_until_tick) {
+            g_tasks[i].blocked_irq = -1;
             g_tasks[i].state = TaskState::kRunnable;
         }
         if ((g_tasks[i].state == TaskState::kRunnable || g_tasks[i].state == TaskState::kBlocked) &&
@@ -7243,6 +7288,7 @@ void on_irq(hal::IrqId irq) {
                 g_tasks[i].blocked_irq == static_cast<int32_t>(irq)) {
                 g_tasks[i].state = TaskState::kRunnable;
                 g_tasks[i].blocked_irq = -1;
+                g_tasks[i].sleep_until_tick = 0;
             }
         }
     }
@@ -7467,7 +7513,11 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     kwrite(boot.platform_name);
     kwrite("\n");
 
-    g_pmm.init(boot.mem_regions, boot.mem_region_count);
+#ifdef __mips__
+    g_pmm.init(boot.mem_regions, boot.mem_region_count, 0xFFFFFFFF80000000ULL);
+#else
+    g_pmm.init(boot.mem_regions, boot.mem_region_count, 0);
+#endif
     enumerate_pci_bus();
     kwrite("[kern] pmm: regions=");
     kwrite_uint(boot.mem_region_count);

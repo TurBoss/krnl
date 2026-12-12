@@ -9,7 +9,7 @@
 
 namespace kern {
 
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 || defined(__i386__)
 constexpr size_t kMaxElfPages = 320;
 #else
 constexpr size_t kMaxElfPages = 112;

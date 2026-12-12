@@ -204,23 +204,25 @@ bool load_segment(const hal::HalOps& ops,
     constexpr uint64_t kPgMask = kPgSz - 1ULL;
     if (vaddr + p_memsz < vaddr || vaddr + p_memsz + kPgMask < vaddr) return false;
     const uint64_t seg_start = vaddr & ~kPgMask, seg_end = (vaddr + p_memsz + kPgMask) & ~kPgMask;
+    uint64_t load_end = seg_end;
 
-#if __SIZEOF_POINTER__ == 8
-    // Large pure zero-initialized .bss segment (> 512 KiB): defer to a demand-paged anonymous VMA.
-    if (p_filesz == 0 && (map_flags & hal::kMapExec) == 0 && res.bss_start == 0 &&
-        seg_end - seg_start > 512ULL * 1024 && seg_end - seg_start <= 64ULL * 1024 * 1024) {
-        res.bss_start = static_cast<hal::VirtAddr>(seg_start);
-        res.bss_end   = static_cast<hal::VirtAddr>(seg_end);
-        if (res.bss_end > res.max_vaddr) res.max_vaddr = res.bss_end;
-        return true;
+    // Large zero-initialized .bss (pure or tail of .data+.bss, > 256 KiB): defer to a demand-paged anonymous VMA.
+    if (ops.aspace_query_page != nullptr && (map_flags & hal::kMapExec) == 0 && res.bss_start == 0) {
+        const uint64_t data_end = (p_filesz == 0) ? seg_start : ((vaddr + p_filesz + kPgMask) & ~kPgMask);
+        if (seg_end > data_end && seg_end - data_end > 256ULL * 1024) {
+            res.bss_start = static_cast<hal::VirtAddr>(data_end);
+            res.bss_end   = static_cast<hal::VirtAddr>(seg_end);
+            if (res.bss_end > res.max_vaddr) res.max_vaddr = res.bss_end;
+            load_end = data_end;
+            if (load_end <= seg_start) return true;
+        }
     }
-#endif
 
-    if (p_memsz > static_cast<uint64_t>(kMaxElfPages) * static_cast<uint64_t>(Pmm::kPageSize)) {
+    if (load_end - seg_start > static_cast<uint64_t>(kMaxElfPages) * static_cast<uint64_t>(Pmm::kPageSize)) {
         return false;
     }
 
-    for (uint64_t page_va = seg_start; page_va < seg_end; page_va += kPgSz) {
+    for (uint64_t page_va = seg_start; page_va < load_end; page_va += kPgSz) {
         size_t existing_idx = 0;
         hal::PhysAddr pa = find_loaded_pa(res, static_cast<hal::VirtAddr>(page_va), &existing_idx);
         if (pa != 0) {

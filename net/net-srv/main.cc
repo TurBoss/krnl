@@ -1140,11 +1140,36 @@ struct NetStack {
                         uint8_t* out_flags, uint32_t* out_seq,
                         char* out_payload = nullptr, size_t max_payload = 0, size_t* out_plen = nullptr) {
         if (out_plen) *out_plen = 0;
-        for (uint32_t spins = 0; spins < 500000u; ++spins) {
-            wait_rx_step(ring, spins, 2, 0);
+        for (uint32_t spins = 0; spins < 200000u; ++spins) {
+            wait_rx_step(ring, spins, 4, 0);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
+                if (f && rlen >= 42 && f[12] == 0x08 && f[13] == 0x06 &&
+                    f[20] == 0x00 && f[21] == 0x01 &&
+                    f[38] == my_ip[0] && f[39] == my_ip[1] &&
+                    f[40] == my_ip[2] && f[41] == my_ip[3]) {
+                    // Reply to incoming ARP request for our IP so peers never lose our MAC.
+                    uint8_t reply[42]{};
+                    for (size_t i = 0; i < 6; ++i) {
+                        reply[i] = f[6 + i];
+                        reply[6 + i] = nic->mac[i];
+                        reply[22 + i] = nic->mac[i];
+                        reply[32 + i] = f[22 + i];
+                    }
+                    reply[12] = 0x08; reply[13] = 0x06;
+                    reply[14] = 0x00; reply[15] = 0x01;
+                    reply[16] = 0x08; reply[17] = 0x00;
+                    reply[18] = 6;    reply[19] = 4;
+                    reply[20] = 0x00; reply[21] = 0x02;
+                    for (size_t i = 0; i < 4; ++i) {
+                        reply[28 + i] = my_ip[i];
+                        reply[38 + i] = f[28 + i];
+                    }
+                    rx_repost(tok);
+                    tx_frame(ring, reply, sizeof(reply));
+                    continue;
+                }
                 if (f && rlen >= 54) {
                     if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 6 &&
                         f[26] == dst_ip[0] && f[27] == dst_ip[1] &&
@@ -2050,8 +2075,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else if (kind == 3) { // data -> drain FIFO TCP stream buffer
                             if (!is_udp && table[id].wire_tcp && ok &&
                                 (table[id].is_v6 ? dev.ip6_gw_ready : gw_ready) &&
-                                table[id].state == ConnState::kEstablished && table[id].rx_len < msg.len) {
-                                for (int poll = 0; poll < 16 && table[id].rx_len < msg.len; ++poll) {
+                                table[id].state == ConnState::kEstablished && table[id].rx_len == 0) {
+                                for (int poll = 0; poll < 4 && table[id].rx_len == 0; ++poll) {
                                     const size_t rx_avail = (sizeof(table[id].rx_buf) - 1 > table[id].rx_len)
                                         ? (sizeof(table[id].rx_buf) - 1 - table[id].rx_len) : 0u;
                                     if (rx_avail == 0) break;

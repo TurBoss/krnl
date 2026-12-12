@@ -1,4 +1,4 @@
-// Bitmap physical page-frame allocator with contiguous DMA allocation
+// Dynamically-sized bitmap physical page-frame allocator with contiguous DMA allocation
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,7 +7,7 @@
 namespace kern {
 
 bool Pmm::is_free(size_t idx) const {
-    return (bitmap_[idx / 32] & (1u << (idx % 32))) != 0;
+    return bitmap_ != nullptr && (bitmap_[idx / 32] & (1u << (idx % 32))) != 0;
 }
 
 void Pmm::set_free(size_t idx) {
@@ -18,62 +18,83 @@ void Pmm::set_used(size_t idx) {
     bitmap_[idx / 32] &= ~(1u << (idx % 32));
 }
 
-void Pmm::init(const hal::MemRegion* regions, uint32_t count) {
+void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base) {
     base_addr_ = 0;
     managed_pages_ = 0;
     free_pages_ = 0;
+    next_hint_ = 0;
     total_usable_bytes_ = 0;
-    for (size_t i = 0; i < kMaxPages / 32; ++i) {
-        bitmap_[i] = 0;
-    }
-    for (size_t i = 0; i < kMaxPages; ++i) {
-        refcnt_[i] = 0;
-    }
+    bitmap_ = nullptr;
+    refcnt_ = nullptr;
 
-    // Pick the lowest usable region base as the bitmap origin.
+    // Pass 1: discover usable physical address span.
     bool found = false;
+    hal::PhysAddr max_end = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        if (regions[i].kind != hal::kMemUsable || regions[i].size < kPageSize) {
-            continue;
-        }
+        if (regions[i].kind != hal::kMemUsable || regions[i].size < kPageSize) continue;
         total_usable_bytes_ += regions[i].size;
-        hal::PhysAddr aligned_base = (regions[i].base + kPageSize - 1) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
-        if (!found || aligned_base < base_addr_) {
-            base_addr_ = aligned_base;
+        const hal::PhysAddr start = (regions[i].base + kPageSize - 1) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
+        const hal::PhysAddr end   = (regions[i].base + regions[i].size) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
+        if (end <= start) continue;
+        if (!found || start < base_addr_) {
+            base_addr_ = start;
             found = true;
         }
+        if (end > max_end) max_end = end;
     }
-    if (!found) {
-        return;
-    }
+    if (!found || max_end <= base_addr_) return;
 
+    const uint64_t span_pages64 = (max_end - base_addr_) >> kPageShift;
+    const size_t cap_pages = static_cast<size_t>(span_pages64);
+    const size_t bitmap_words = (cap_pages + 31) / 32;
+    const size_t bitmap_bytes = bitmap_words * sizeof(uint32_t);
+    const size_t refcnt_bytes = cap_pages * sizeof(uint16_t);
+    const size_t meta_bytes = (bitmap_bytes + refcnt_bytes + kPageSize - 1) & ~(kPageSize - 1);
+
+    // Pass 2: carve metadata storage from the first usable region that fits.
+    hal::PhysAddr meta_pa = 0;
+    bool have_meta = false;
     for (uint32_t i = 0; i < count; ++i) {
-        if (regions[i].kind != hal::kMemUsable || regions[i].size < kPageSize) {
-            continue;
+        if (regions[i].kind != hal::kMemUsable || regions[i].size < meta_bytes) continue;
+        const hal::PhysAddr start = (regions[i].base + kPageSize - 1) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
+        const hal::PhysAddr end   = (regions[i].base + regions[i].size) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
+        if (end > start && (end - start) >= meta_bytes) {
+            meta_pa = start;
+            have_meta = true;
+            break;
         }
-        hal::PhysAddr start = (regions[i].base + kPageSize - 1) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
-        hal::PhysAddr end = (regions[i].base + regions[i].size) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
-        if (end <= start || start < base_addr_) {
-            continue;
-        }
+    }
+    if (!have_meta) return;
+
+    const uintptr_t meta_va = phys_direct_base + static_cast<uintptr_t>(meta_pa);
+    bitmap_ = reinterpret_cast<uint32_t*>(meta_va);
+    refcnt_ = reinterpret_cast<uint16_t*>(meta_va + bitmap_bytes);
+    for (size_t i = 0; i < bitmap_words; ++i) bitmap_[i] = 0;
+    for (size_t i = 0; i < cap_pages; ++i) refcnt_[i] = 0;
+
+    // Pass 3: populate free bitmap, excluding the metadata pages themselves.
+    const hal::PhysAddr meta_end = meta_pa + meta_bytes;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (regions[i].kind != hal::kMemUsable || regions[i].size < kPageSize) continue;
+        const hal::PhysAddr start = (regions[i].base + kPageSize - 1) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
+        const hal::PhysAddr end   = (regions[i].base + regions[i].size) & ~static_cast<hal::PhysAddr>(kPageSize - 1);
+        if (end <= start || start < base_addr_) continue;
         for (hal::PhysAddr p = start; p < end; p += kPageSize) {
-            uint64_t idx64 = (p - base_addr_) >> kPageShift;
-            if (idx64 >= kMaxPages) {
-                break;
-            }
-            size_t idx = static_cast<size_t>(idx64);
+            if (p >= meta_pa && p < meta_end) continue;
+            const uint64_t idx64 = (p - base_addr_) >> kPageShift;
+            if (idx64 >= cap_pages) break;
+            const size_t idx = static_cast<size_t>(idx64);
             if (!is_free(idx)) {
                 set_free(idx);
                 ++free_pages_;
-                if (idx + 1 > managed_pages_) {
-                    managed_pages_ = idx + 1;
-                }
+                if (idx + 1 > managed_pages_) managed_pages_ = idx + 1;
             }
         }
     }
 }
 
 hal::PhysAddr Pmm::alloc_page() {
+    if (!bitmap_) return 0;
     const size_t nwords = (managed_pages_ + 31) / 32;
     if (nwords == 0) return 0;
     size_t start = (next_hint_ < nwords) ? next_hint_ : 0;
@@ -96,7 +117,7 @@ hal::PhysAddr Pmm::alloc_page() {
 }
 
 hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
-    if (num_pages == 0) return 0;
+    if (!bitmap_ || num_pages == 0) return 0;
     if (num_pages == 1) return alloc_page();
     size_t run = 0, start = 0;
     for (size_t idx = 0; idx < managed_pages_; ++idx) {
@@ -118,8 +139,14 @@ hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
     return 0;
 }
 
+void Pmm::free_contiguous(hal::PhysAddr pa, size_t num_pages) {
+    for (size_t i = 0; i < num_pages; ++i) {
+        free_page(pa + static_cast<hal::PhysAddr>(i) * kPageSize);
+    }
+}
+
 void Pmm::retain_page(hal::PhysAddr pa) {
-    if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return;
+    if (!bitmap_ || pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return;
     uint64_t idx64 = (pa - base_addr_) >> kPageShift;
     if (idx64 >= managed_pages_) return;
     size_t idx = static_cast<size_t>(idx64);
@@ -129,7 +156,7 @@ void Pmm::retain_page(hal::PhysAddr pa) {
 }
 
 uint16_t Pmm::ref_count(hal::PhysAddr pa) const {
-    if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return 0;
+    if (!bitmap_ || pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return 0;
     uint64_t idx64 = (pa - base_addr_) >> kPageShift;
     if (idx64 >= managed_pages_) return 0;
     size_t idx = static_cast<size_t>(idx64);
@@ -137,7 +164,7 @@ uint16_t Pmm::ref_count(hal::PhysAddr pa) const {
 }
 
 void Pmm::free_page(hal::PhysAddr pa) {
-    if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) {
+    if (!bitmap_ || pa < base_addr_ || (pa & (kPageSize - 1)) != 0) {
         return;
     }
     uint64_t idx64 = (pa - base_addr_) >> kPageShift;

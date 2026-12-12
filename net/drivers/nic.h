@@ -47,7 +47,8 @@ inline void nic_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
     if (!nic || nic->irq_id == 0) return;
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 0, 108));
+    // Bounded 20 ms IRQ wait so missed/shared/masked IRQs can never deadlock net-srv.
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 20u, 108));
     ++nic->irq_wakeups;
     if (nic->ack_irq) nic->ack_irq(nic);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, nic->irq_id, 0, 0, 0, 109));

@@ -46,11 +46,10 @@ constexpr uint16_t kPitCmd = 0x43;
 
 constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
-constexpr uintptr_t kUserVirtBase = 0x10000000; // PD[64] (256 MiB)
-constexpr size_t    kUserVirtSize = 64 * 1024 * 1024; // 64 MiB per-process window (PD[64..79])
-constexpr size_t    kFbPdBase     = 64 + (kUserVirtSize >> 22); // PD[80..83] (0x14000000..0x15000000)
-constexpr size_t    kMaxExtraPts  = 48; // 48 dynamic 4 KiB PTs (192 MiB total extra user VA across tasks)
-constexpr size_t    kMaxAspaces = 16;
+constexpr uintptr_t kUserVirtBase   = 0x10000000u; // PD[64] (256 MiB)
+constexpr size_t    kUserVirtSize   = 0xAC000000u; // 2.75 GiB per-process user window (0x10000000..0xBC000000)
+constexpr uint32_t  kFbApertureSize = 0x04000000u; // 64 MiB per-aspace VBE/GPU FB aperture (0xBC000000..0xC0000000)
+constexpr size_t    kMaxAspaces     = 64;
 
 inline void outb(uint16_t port, uint8_t val) {
     asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -214,11 +213,7 @@ void init_gdt_and_tss() {
 }
 
 alignas(4096) uint32_t g_kern_pd[1024];
-alignas(4096) uint32_t g_aspace_pd[kMaxAspaces][1024];
-alignas(4096) uint32_t g_aspace_pt[kMaxAspaces][1024];
-alignas(4096) uint32_t g_extra_pt[kMaxExtraPts][1024];
-hal::AspaceId g_extra_pt_owner[kMaxExtraPts];
-uint16_t      g_extra_pt_pdidx[kMaxExtraPts];
+uint32_t* g_aspace_pd[kMaxAspaces];
 bool g_aspace_used[kMaxAspaces];
 bool g_aspace_io_allowed[kMaxAspaces];
 
@@ -270,10 +265,6 @@ uint32_t g_vbe_fb_w = 0;
 uint32_t g_vbe_fb_h = 0;
 uint32_t g_vbe_fb_pitch = 0;
 uint32_t g_vbe_fb_bpp = 0;
-constexpr uint32_t kFbApertureSize = 16u * 1024u * 1024u; // 16 MiB per-aspace VBE FB window
-constexpr size_t kMaxFbPtSlots = 2;
-alignas(4096) uint32_t g_fb_pt[kMaxFbPtSlots][4][1024];
-hal::AspaceId g_fb_pt_owner[kMaxFbPtSlots]{};
 
 struct [[gnu::packed]] MultibootMmapEntry {
     uint32_t size;
@@ -294,6 +285,7 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                 const auto* e = reinterpret_cast<const MultibootMmapEntry*>(mb->mmap_addr + off);
                 if (e->type == 1 && e->len > 0) {
                     uint64_t end = e->addr + e->len;
+                    if (end > kUserVirtBase) end = kUserVirtBase; // Clamp to 256 MiB Ring-0 identity window
                     if (end > reserved_end) {
                         uint64_t base = e->addr < reserved_end ? reserved_end : e->addr;
                         g_mem_regions[g_mem_region_count++] = hal::MemRegion{
@@ -341,6 +333,7 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
 }
 
 hal::AspaceId g_loaded_aspace = 0xFFFFFFFFu;
+const hal::KernelCallbacks* g_callbacks = nullptr;
 
 void init_paging_pse() {
     constexpr uint32_t kPdePresent = 1u << 0;
@@ -354,8 +347,8 @@ void init_paging_pse() {
     const bool has_pge = (edx & (1u << 13)) != 0;
     const uint32_t gbit = has_pge ? kPdeGlobal : 0u;
 
-    // Identity-map [0, 128 MiB) as Ring-0-only 4 MiB PSE+Global pages (covers kernel + all PMM RAM).
-    for (uint32_t i = 0; i < 32; ++i) {
+    // Identity-map [0, 256 MiB) as Ring-0-only 4 MiB PSE+Global pages (covers kernel + all PMM RAM).
+    for (uint32_t i = 0; i < 64; ++i) {
         g_kern_pd[i] = (i * 0x00400000u) | kPdePresent | kPdeRw | kPdePs4M | gbit;
     }
 
@@ -384,45 +377,44 @@ void init_paging_pse() {
 }
 
 hal::AspaceId aspace_create() {
+    if (!g_callbacks || !g_callbacks->alloc_pt_page) return hal::kInvalidAspace;
     size_t slot = kMaxAspaces;
     for (size_t i = 0; i < kMaxAspaces; ++i) {
         if (!g_aspace_used[i]) { slot = i; break; }
     }
     if (slot == kMaxAspaces) return hal::kInvalidAspace;
+    const hal::PhysAddr pd_pa = g_callbacks->alloc_pt_page();
+    if (pd_pa == 0 || pd_pa >= kUserVirtBase) return hal::kInvalidAspace;
+    auto* pd = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(pd_pa));
+    for (size_t i = 0; i < 64; ++i) pd[i] = g_kern_pd[i];
+    for (size_t i = 64; i < 1024; ++i) pd[i] = 0;
+    g_aspace_pd[slot] = pd;
     g_aspace_used[slot] = true;
     g_aspace_io_allowed[slot] = false;
-    for (size_t i = 0; i < 1024; ++i) {
-        g_aspace_pd[slot][i] = g_kern_pd[i];
-        g_aspace_pt[slot][i] = 0;
-    }
-    // PD[64] (0x10000000): 4 MiB private Ring-3 user window.
-    g_aspace_pd[slot][64] = reinterpret_cast<uint32_t>(&g_aspace_pt[slot][0]) |
-                            (1u << 0) | (1u << 1) | (1u << 2);
     return static_cast<hal::AspaceId>(slot + 1);
 }
 
 void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
-    for (size_t i = 0; i < 1024; ++i) g_aspace_pt[slot][i] = 0;
-    for (size_t e = 0; e < kMaxExtraPts; ++e) {
-        if (g_extra_pt_owner[e] == aspace) {
-            g_aspace_pd[slot][g_extra_pt_pdidx[e]] = 0;
-            for (size_t i = 0; i < 1024; ++i) g_extra_pt[e][i] = 0;
-            g_extra_pt_owner[e] = 0;
-            g_extra_pt_pdidx[e] = 0;
-        }
-    }
-    for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
-        if (g_fb_pt_owner[f] == aspace) {
-            for (size_t d = 0; d < 4; ++d) {
-                g_aspace_pd[slot][kFbPdBase + d] = 0;
-                for (size_t i = 0; i < 1024; ++i) g_fb_pt[f][d][i] = 0;
+    uint32_t* pd = g_aspace_pd[slot];
+    if (pd) {
+        if (g_callbacks && g_callbacks->free_pt_page) {
+            for (size_t i = 64; i < 1024; ++i) {
+                if ((pd[i] & 1u) != 0u) {
+                    g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pd[i] & ~0xFFFu));
+                    pd[i] = 0;
+                }
             }
-            g_fb_pt_owner[f] = 0;
+            g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(pd)));
         }
+        g_aspace_pd[slot] = nullptr;
     }
-    if (g_loaded_aspace == aspace) g_loaded_aspace = 0xFFFFFFFFu;
+    if (g_loaded_aspace == aspace) {
+        g_loaded_aspace = 0;
+        const uint32_t cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
+        asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    }
     g_aspace_io_allowed[slot] = false;
     g_aspace_used[slot] = false;
 }
@@ -430,59 +422,29 @@ void aspace_destroy(hal::AspaceId aspace) {
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0 || pa >= 0x100000000ULL) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize + kFbApertureSize) return false;
 
     const size_t slot = aspace - 1;
-    uint32_t* pt_entry = nullptr;
-    if (va >= kUserVirtBase && va < kUserVirtBase + kUserVirtSize) {
-        const size_t pd_idx = static_cast<size_t>(va >> 22);
-        const size_t pt_idx = static_cast<size_t>((va >> 12) & 0x3FFu);
-        if (pd_idx == 64u) {
-            pt_entry = &g_aspace_pt[slot][pt_idx];
-        } else {
-            uint32_t pde = g_aspace_pd[slot][pd_idx];
-            uint32_t* pt = nullptr;
-            if ((pde & 1u) != 0u) {
-                pt = reinterpret_cast<uint32_t*>(pde & ~0xFFFu);
-            } else {
-                if (flags == 0) return true;
-                for (size_t e = 0; e < kMaxExtraPts; ++e) {
-                    if (g_extra_pt_owner[e] == 0) {
-                        g_extra_pt_owner[e] = aspace;
-                        g_extra_pt_pdidx[e] = static_cast<uint16_t>(pd_idx);
-                        for (size_t i = 0; i < 1024; ++i) g_extra_pt[e][i] = 0;
-                        pt = &g_extra_pt[e][0];
-                        g_aspace_pd[slot][pd_idx] = reinterpret_cast<uint32_t>(pt) |
-                                                    (1u << 0) | (1u << 1) | (1u << 2);
-                        break;
-                    }
-                }
-            }
-            if (!pt) return false;
-            pt_entry = &pt[pt_idx];
-        }
-    } else if (va >= kUserVirtBase + kUserVirtSize &&
-               va < kUserVirtBase + kUserVirtSize + kFbApertureSize) {
-        size_t fb_slot = kMaxFbPtSlots;
-        for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
-            if (g_fb_pt_owner[f] == aspace) { fb_slot = f; break; }
-        }
-        if (fb_slot == kMaxFbPtSlots) {
-            for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
-                if (g_fb_pt_owner[f] == 0) { g_fb_pt_owner[f] = aspace; fb_slot = f; break; }
-            }
-        }
-        if (fb_slot == kMaxFbPtSlots) return false;
-        const size_t fb_off = static_cast<size_t>(va - (kUserVirtBase + kUserVirtSize));
-        const size_t pd_off = fb_off >> 22, pt_idx = (fb_off >> 12) & 0x3FFu;
-        g_aspace_pd[slot][kFbPdBase + pd_off] = reinterpret_cast<uint32_t>(&g_fb_pt[fb_slot][pd_off][0]) |
-                                         (1u << 0) | (1u << 1) | (1u << 2);
-        pt_entry = &g_fb_pt[fb_slot][pd_off][pt_idx];
+    uint32_t* pd = g_aspace_pd[slot];
+    if (!pd) return false;
+
+    const size_t pd_idx = static_cast<size_t>(va >> 22);
+    const size_t pt_idx = static_cast<size_t>((va >> 12) & 0x3FFu);
+    uint32_t* pt = nullptr;
+    if ((pd[pd_idx] & 1u) != 0u) {
+        pt = reinterpret_cast<uint32_t*>(pd[pd_idx] & ~0xFFFu);
     } else {
-        return false;
+        if (flags == 0) return true;
+        if (!g_callbacks || !g_callbacks->alloc_pt_page) return false;
+        const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
+        if (pt_pa == 0 || pt_pa >= kUserVirtBase) return false;
+        pt = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(pt_pa));
+        for (size_t i = 0; i < 1024; ++i) pt[i] = 0;
+        pd[pd_idx] = static_cast<uint32_t>(pt_pa) | (1u << 0) | (1u << 1) | (1u << 2);
     }
 
     if (flags == 0) {
-        *pt_entry = 0;
+        pt[pt_idx] = 0;
         if (g_loaded_aspace == aspace) {
             asm volatile("invlpg (%0)" : : "r"(va) : "memory");
         }
@@ -493,9 +455,29 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (flags & hal::kMapWrite) pte |= (1u << 1);
     if (flags & hal::kMapDevice) pte |= (1u << 4); // PCD (cache disable)
 
-    *pt_entry = pte;
+    pt[pt_idx] = pte;
     if (g_loaded_aspace == aspace) {
         asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    }
+    return true;
+}
+
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    if (aspace == 0 || aspace > kMaxAspaces || (va & 0xFFF) != 0) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize + kFbApertureSize) return false;
+    const uint32_t* pd = g_aspace_pd[aspace - 1];
+    if (!pd) return false;
+    const uint32_t pde = pd[va >> 22];
+    if ((pde & 1u) == 0u) return false;
+    const auto* pt = reinterpret_cast<const uint32_t*>(pde & ~0xFFFu);
+    const uint32_t pte = pt[(va >> 12) & 0x3FFu];
+    if ((pte & 1u) == 0u) return false;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte & ~0xFFFu);
+    if (out_flags) {
+        uint32_t f = hal::kMapRead | hal::kMapExec;
+        if (pte & (1u << 1)) f |= hal::kMapWrite;
+        if (pte & (1u << 4)) f |= hal::kMapDevice;
+        *out_flags = f;
     }
     return true;
 }
@@ -504,8 +486,8 @@ void aspace_switch(hal::AspaceId aspace) {
     if (g_loaded_aspace == aspace) return;
     g_loaded_aspace = aspace;
     uint32_t cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
-    if (aspace > 0 && aspace <= kMaxAspaces) {
-        cr3 = reinterpret_cast<uint32_t>(&g_aspace_pd[aspace - 1][0]);
+    if (aspace > 0 && aspace <= kMaxAspaces && g_aspace_pd[aspace - 1] != nullptr) {
+        cr3 = reinterpret_cast<uint32_t>(g_aspace_pd[aspace - 1]);
     }
     asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
@@ -578,7 +560,6 @@ void init_idt_and_pic() {
 
 uint64_t g_pit_ticks = 0;
 uint32_t g_pit_armed_delta = 0;
-const hal::KernelCallbacks* g_callbacks = nullptr;
 
 uint64_t timer_now() { return g_pit_ticks; }
 
@@ -888,6 +869,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = []() -> uint64_t {
             auto cmos = [](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); };
             for (int t = 0; t < 100000 && (cmos(0x0A) & 0x80u) != 0u; ++t) {}

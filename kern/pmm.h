@@ -8,8 +8,9 @@
 
 namespace kern {
 
-// Minimal, word-size-agnostic physical page frame allocator (bitmap-backed).
-// Manages up to 32768 pages (128 MiB at 4 KiB/page) in 4 KiB of static BSS.
+// Dynamically-sized, word-size-agnostic physical page frame allocator.
+// Places its bitmap and per-page refcount table in discovered usable RAM at boot
+// so static kernel BSS stays minimal while scaling to all installed memory.
 class Pmm {
 public:
 #ifdef __sparc__
@@ -19,21 +20,18 @@ public:
     static constexpr size_t kPageSize  = 4096;
     static constexpr size_t kPageShift = 12;
 #endif
-#if __SIZEOF_POINTER__ == 8
-    static constexpr size_t kMaxPages  = 131072; // Up to 512 MiB (4 KiB) / 1 GiB (8 KiB)
-#else
-    static constexpr size_t kMaxPages  = 32768;  // Up to 128 MiB
-#endif
 
-    void init(const hal::MemRegion* regions, uint32_t count);
+    void init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base = 0);
     hal::PhysAddr alloc_page();
     hal::PhysAddr alloc_contiguous(size_t num_pages);
+    void free_contiguous(hal::PhysAddr pa, size_t num_pages);
     void retain_page(hal::PhysAddr pa);
     uint16_t ref_count(hal::PhysAddr pa) const;
     void free_page(hal::PhysAddr pa);
 
     uint64_t total_usable_bytes() const { return total_usable_bytes_; }
     size_t free_pages() const { return free_pages_; }
+    size_t managed_pages() const { return managed_pages_; }
 
 private:
     bool is_free(size_t idx) const;
@@ -45,8 +43,8 @@ private:
     size_t free_pages_ = 0;
     size_t next_hint_ = 0;
     uint64_t total_usable_bytes_ = 0;
-    uint32_t bitmap_[kMaxPages / 32]{};
-    uint16_t refcnt_[kMaxPages]{};
+    uint32_t* bitmap_ = nullptr;
+    uint16_t* refcnt_ = nullptr;
 };
 
 } // namespace kern

@@ -295,7 +295,7 @@ struct NfsClient {
         size_t off = 0;
         while (off < len) {
             size_t chunk = len - off;
-            if (chunk > 256u) chunk = 256u;
+            if (chunk > 1460u) chunk = 1460u;
             for (size_t i = 0; i < chunk; ++i) g_tcp_shm_buf[2048u + i] = data[off + i];
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 213);
@@ -319,7 +319,7 @@ struct NfsClient {
         int empty_tries = 0;
         while (off < len) {
             size_t chunk = len - off;
-            if (chunk > 256u) chunk = 256u;
+            if (chunk > 2048u) chunk = 2048u;
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 215);
             sqe.flags = abi::kSqeFlagShm;
@@ -401,9 +401,21 @@ struct NfsClient {
         if (ctl_fd < 0) { close_tcp(ring); return false; }
 
         // Use a privileged/reserved source port (< 1024) so Linux nfsd accepts without 'insecure'.
-        static uint16_t next_priv_port = 768u;
+        // Seed from /dev/urandom on first connect so reboots never collide with stale server sockets.
+        static uint16_t next_priv_port = 0u;
+        if (next_priv_port == 0u) {
+            uint16_t rnd = 0u;
+            const int32_t ufd = open_retry(ring, "/dev/urandom", abi::kOpenRead);
+            if (ufd >= 0) {
+                abi::Sqe rsq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ufd),
+                                             reinterpret_cast<uintptr_t>(&rnd), 2u, 0, 223);
+                (void)usr::ring_call(ring, rsq);
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ufd), 0, 0, 0, 224));
+            }
+            next_priv_port = static_cast<uint16_t>(700u + (rnd % 320u));
+        }
         const uint16_t lport = next_priv_port;
-        next_priv_port = (next_priv_port < 1020u) ? static_cast<uint16_t>(next_priv_port + 1u) : 768u;
+        next_priv_port = (next_priv_port < 1019u) ? static_cast<uint16_t>(next_priv_port + 1u) : 700u;
 
         char cmd[96]{};
         p = usr::append_str(cmd, 0, "connect ");
@@ -538,11 +550,18 @@ struct NfsClient {
         last_err = "none"; last_status = 0;
         if (!connect_tcp(ring, ip, port)) return false;
 
-        // 1. EXCHANGE_ID
+        // 1. EXCHANGE_ID (use unique verifier per boot/mount so server never returns NFS4ERR_COMPLETE_ALREADY)
         {
             XdrEnc enc = begin_compound(1u);
             enc.put_u32(kOpExchangeId);
-            const uint8_t verf[8] = {'K','R','N','L','4','1','0','1'};
+            uint8_t verf[8] = {'K','R','N','L','4','1','0','1'};
+            const int32_t ufd = open_retry(ring, "/dev/urandom", abi::kOpenRead);
+            if (ufd >= 0) {
+                abi::Sqe rsq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ufd),
+                                             reinterpret_cast<uintptr_t>(verf), 8u, 0, 223);
+                (void)usr::ring_call(ring, rsq);
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ufd), 0, 0, 0, 224));
+            }
             enc.put_fixed(verf, 8);
             enc.put_cstr("krnl-nfs41-client");
             enc.put_u32(0u); // eia_flags
@@ -730,8 +749,8 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok) return false;
-        if (!parse_sequence(dec)) return false;
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return false;
+        if (!parse_sequence(dec) || cst != kNfs4Ok) return false;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
         for (uint32_t i = 0; i < comps; ++i) {
             if (dec.get_u32() != kOpLookup || dec.get_u32() != kNfs4Ok) return false;
@@ -761,7 +780,7 @@ struct NfsClient {
         enc.put_opaque(dir_fh.data, dir_fh.len);
         enc.put_u32(kOpOpen);
         enc.put_u32(0u);        // seqid (ignored in NFSv4.1)
-        enc.put_u32(access);    // share_access
+        enc.put_u32(access | 0x00000400u); // share_access | OPEN4_SHARE_ACCESS_WANT_NO_DELEG
         enc.put_u32(0u);        // share_deny = NONE
         enc.put_u64(client_id); // owner.clientid
         enc.put_cstr("krnl");   // owner.owner
@@ -782,8 +801,8 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok) return false;
-        if (!parse_sequence(dec)) return false;
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return false;
+        if (!parse_sequence(dec) || cst != kNfs4Ok) return false;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
         if (dec.get_u32() != kOpOpen || dec.get_u32() != kNfs4Ok) return false;
         out_sid->seqid = dec.get_u32();
@@ -795,9 +814,14 @@ struct NfsClient {
         const uint32_t abm = dec.get_u32();
         if (!dec.ok || abm > 16u) return false;
         for (uint32_t i = 0; i < abm && dec.ok; ++i) (void)dec.get_u32();
-        // delegation (expect OPEN_DELEGATE_NONE = 0)
+        // delegation: OPEN_DELEGATE_NONE (0) or OPEN_DELEGATE_NONE_EXT (3)
         const uint32_t deleg = dec.get_u32();
-        if (deleg != 0u) return false;
+        if (deleg == 3u) {
+            const uint32_t why = dec.get_u32();
+            if (why == 1u || why == 2u) (void)dec.get_u32(); // ond_server_will_push_deleg / signal_avail
+        } else if (deleg != 0u) {
+            return false;
+        }
         if (dec.get_u32() != kOpGetFh || dec.get_u32() != kNfs4Ok) return false;
         out_fh->len = dec.get_opaque(out_fh->data, sizeof(out_fh->data));
         return dec.ok && out_fh->len > 0 && out_fh->len <= kMaxFhLen;
@@ -823,7 +847,7 @@ struct NfsClient {
     int32_t read_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
                       uint64_t offset, uint32_t count, char* dst) {
         if (!mounted) return abi::kErrInval;
-        if (count > 2048u) count = 2048u;
+        if (count > 1280u) count = 1280u;
         XdrEnc enc = begin_compound(3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
@@ -836,8 +860,8 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok) return abi::kErrInval;
-        if (!parse_sequence(dec)) return abi::kErrInval;
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return abi::kErrInval;
+        if (!parse_sequence(dec) || cst != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpRead || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         (void)dec.get_u32(); // eof
@@ -849,7 +873,7 @@ struct NfsClient {
     int32_t write_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
                        uint64_t offset, const char* src, uint32_t count) {
         if (!mounted) return abi::kErrInval;
-        if (count > 2048u) count = 2048u;
+        if (count > 1280u) count = 1280u;
         XdrEnc enc = begin_compound(4u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
@@ -866,8 +890,8 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok) return abi::kErrInval;
-        if (!parse_sequence(dec)) return abi::kErrInval;
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return abi::kErrInval;
+        if (!parse_sequence(dec) || cst != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpWrite || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         const uint32_t wrote = dec.get_u32();
@@ -892,8 +916,8 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok) return 0;
-        if (!parse_sequence(dec)) return 0;
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return 0;
+        if (!parse_sequence(dec) || cst != kNfs4Ok) return 0;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return 0;
         if (dec.get_u32() != kOpReadDir || dec.get_u32() != kNfs4Ok) return 0;
         dec.skip(8); // cookieverf
@@ -934,8 +958,8 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok) return false;
-        return parse_sequence(dec);
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return false;
+        return parse_sequence(dec) && cst == kNfs4Ok;
     }
 
     bool remove_at(abi::IoRing& ring, const NfsFh& dir_fh, const char* name, size_t nlen) {
@@ -949,8 +973,8 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok) return false;
-        return parse_sequence(dec);
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return false;
+        return parse_sequence(dec) && cst == kNfs4Ok;
     }
 
     bool rename_at(abi::IoRing& ring, const NfsFh& src_dir, const char* old_n, size_t olen,
@@ -969,8 +993,8 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres) || cst != kNfs4Ok) return false;
-        return parse_sequence(dec);
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return false;
+        return parse_sequence(dec) && cst == kNfs4Ok;
     }
 };
 
