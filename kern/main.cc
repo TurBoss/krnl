@@ -2085,6 +2085,13 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kRead)) {
+        t->pending_ipc_done = false;
+        t->pending_ipc_op = 0;
+        if (t->pending_ipc_status < 0) return t->pending_ipc_status;
+        if (t->pending_ipc_status > 0) return t->pending_ipc_status;
+        return static_cast<int32_t>(sqe.len);
+    }
     if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
     }
@@ -2910,11 +2917,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
-        t->blocked_needs_reply = false;
+        t->blocked_needs_reply = true;
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
+        t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRead);
         *should_resched = true;
-        return static_cast<int32_t>(sqe.len);
+        return abi::kErrAgain;
     }
     return abi::kErrNotImpl;
 }

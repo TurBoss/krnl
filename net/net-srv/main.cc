@@ -2135,7 +2135,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             rlen = 0;
                         }
                     }
-                    reply_status = static_cast<int32_t>(rlen);
+                    if (kind == 3) {
+                        reply_status = (rlen > 0) ? static_cast<int32_t>(rlen) : abi::kErrAgain;
+                    } else {
+                        reply_status = static_cast<int32_t>(rlen);
+                    }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
                     const uint32_t kind = msg.fid & 0xFu;
