@@ -342,7 +342,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@printf 'Welcome to krnl planB USTAR FS!\n' > build/rootfs/etc/motd
 	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > build/rootfs/etc/version
 	@tar --format=ustar -C build/rootfs -cf $@ etc/motd etc/version
-	@truncate -s 3145728 $@
+	@truncate -s 5242880 $@
 	@printf 'hello from real Linux ext2!' > build/ext2root/etc/hello.txt
 	@printf 'krnl\n' > build/ext2root/etc/hostname
 	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > build/ext2root/etc/rc
@@ -404,9 +404,9 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/virtio-gpu-drv.elf build/ext2root/drv/virtio-gpu-drv
 	@cp assets/font8x16.psf build/ext2root/etc/font8x16.psf
 	@cp assets/font8x8.psf build/ext2root/etc/font8x8.psf
-	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 2048
+	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/ext2root build/ext2.img 4096
 	@dd if=build/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
-	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,4096); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
+	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,8192); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
@@ -676,16 +676,6 @@ $(USER_DIR)/libctest.elf: user/libctest/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(LIBC_LIB)
 
-$(USER_DIR)/ext2_cat.elf: user/ext2bin/cat.cc $(LIBC_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/cat.cc -o $(USER_DIR)/ext2_cat.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_cat.o $(LIBC_LIB)
-
-$(USER_DIR)/ext2_ls.elf: user/ext2bin/ls.cc $(LIBC_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/ls.cc -o $(USER_DIR)/ext2_ls.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_ls.o $(LIBC_LIB)
-
 $(USER_DIR)/ext2_lspci.elf: user/ext2bin/lspci.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/lspci.cc -o $(USER_DIR)/ext2_lspci.o
@@ -701,15 +691,28 @@ $(USER_DIR)/ext2_nc.elf: user/ext2bin/nc.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/nc.cc -o $(USER_DIR)/ext2_nc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_nc.o $(LIBC_LIB)
 
-$(USER_DIR)/ext2_ed.elf: user/ext2bin/ed.cc $(LIBC_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/ed.cc -o $(USER_DIR)/ext2_ed.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_ed.o $(LIBC_LIB)
-
 $(USER_DIR)/ext2_fetch.elf: user/ext2bin/fetch.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/fetch.cc -o $(USER_DIR)/ext2_fetch.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_fetch.o $(LIBC_LIB)
+
+RIVR_TOOLS := \
+	cat chmod cp cut du echo ed false find grep head hexdump kill ln ls \
+	mkdir mv rm rmdir sleep sort stat sync tail tar tee touch tr tree \
+	true uname uniq wc
+
+RIVR_RUNTIME_DEPS := \
+	rivr/build/rivr \
+	rivr/lib/sys/krnl.rv \
+	rivr/lib/krnl/std/io.rv \
+	rivr/lib/krnl/std/sys.rv \
+	rivr/lib/krnl/std/fs.rv \
+	rivr/lib/krnl/std/signal.rv \
+	rivr/lib/krnl/std/proc.rv
+
+$(RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
+	@mkdir -p $(dir $@)
+	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -719,7 +722,7 @@ $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 rivr/build/rivr:
 	$(MAKE) -C rivr -j8
 
-$(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv rivr/build/rivr rivr/lib/sys/krnl.rv rivr/lib/krnl/std/io.rv rivr/lib/krnl/std/sys.rv
+$(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@
 

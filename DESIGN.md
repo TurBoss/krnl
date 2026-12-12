@@ -263,6 +263,11 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - `x86` (QEMU, 32-bit LE): `Hello from rivr on krnl!` / `rivr printf OK: bits=32 sum(1..10)=55 sizeof(KrnlRing)=1344`, `exit=0` — **PASS**
   - `ppc` (QEMU Mac99, 32-bit BE): `Hello from rivr on krnl!` / `rivr printf OK: bits=32 sum(1..10)=55 sizeof(KrnlRing)=1344`, `exit=0` — **PASS**
   - `mips64` (gxemul SGI IP32, 64-bit BE): `Hello from rivr on krnl!` / `rivr printf OK: bits=64 sum(1..10)=55 sizeof(KrnlRing)=1344`, `exit=0` — **PASS**
+- **33 POSIX User Tools Replaced with `rivr/tests/tools/*.rv`**:
+  - Replaced `user/ext2bin/` C++ implementations in `Makefile` (`RIVR_TOOLS`, compiled with `-Os`) with 33 native `rivr/tests/tools/*.rv` utilities: `cat`, `chmod`, `cp`, `cut`, `du`, `echo`, `ed`, `false`, `find`, `grep`, `head`, `hexdump`, `kill`, `ln`, `ls`, `mkdir`, `mv`, `rm`, `rmdir`, `sleep`, `sort`, `stat`, `sync`, `tail`, `tar`, `tee`, `touch`, `tr`, `tree`, `true`, `uname`, `uniq`, `wc` (retaining 13 `krnl`-specific `/proc`/`/net`/`/dev/pci` utilities in `user/ext2bin/`).
+  - Upgraded `kern/main.cc` `spawn_elf_bytes()` to allocate a 16 KiB (4-page) user stack, lay out a standard SysV `argc`/`argv` initial stack frame, and enlarge `g_elf_stage` (and `user/sh/main.cc` ELF load cap) to 160 KiB; bumped `ext2.img` to 4 MiB (`disk.img` to 5 MiB).
+  - Extended `rivr/lib/sys/krnl.rv` with lazy 4 KiB SHM I/O, per-fd offset & `kStat`-backed file size/EOF tracking, and pipe-aware `stdout`/`stderr` fallback to `/dev/cons`; added `rivr/lib/krnl/std/{fs,signal,proc}.rv` and `nanosleep`/`sync`/`uname` in `std/sys.rv`.
+  - **Live `x86_64` QEMU Verification (14/14 PASS)**: `echo`, `cat`, `wc`, `grep`, `ls`, `uname -a`, `mkdir`, `cp`, `cat` (copied file), `mv`, `stat` (`Size: 27`), `rm`, `rmdir`, `false` (`code=1`) all passed end-to-end on `/ext2`.
 
 
 

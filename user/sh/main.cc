@@ -2040,7 +2040,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
         sr = usr::ring_call(ring, sq);
     }
-    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 98304) return -1;
+    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 163840) return -1;
     const size_t total = static_cast<size_t>(st.size);
     uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(total));
     if (!elf_buf) return -1;
@@ -2087,7 +2087,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
         sr = usr::ring_call(ring, sq);
     }
-    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 98304) return -1;
+    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 163840) return -1;
     const size_t total = static_cast<size_t>(st.size);
     uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(total));
     if (!elf_buf) return -1;
@@ -4057,7 +4057,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
                         rstat = usr::ring_call(ring, sq);
                     }
-                    if (rstat == 0 && st.kind == 1 && st.size >= 52 && st.size <= 98304) {
+                    if (rstat == 0 && st.kind == 1 && st.size >= 52 && st.size <= 163840) {
                         sr = 0;
                         is_ext2_bin = (d == 0);
                         break;
@@ -4277,7 +4277,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             const int32_t dfd = usr::open(ring, dst, abi::kOpenWrite | abi::kOpenCreate);
             if (sfd >= 0 && dfd >= 0) {
                 const bool is_boot = starts_with(src, "/boot/");
-                size_t total_limit = 98304;
+                size_t total_limit = 163840;
                 if (!is_boot) {
                     abi::StatInfo sst{};
                     int32_t sr = abi::kErrAgain;
@@ -4356,7 +4356,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
             sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
             sr = usr::ring_call(ring, sq);
         }
-        size_t total = (sr == 0 && st.kind == 1 && st.size <= 98304) ? st.size : 0;
+        size_t total = (sr == 0 && st.kind == 1 && st.size <= 163840) ? st.size : 0;
         uint8_t* elf_buf = (total >= 52) ? static_cast<uint8_t*>(usr::malloc(total)) : nullptr;
         int32_t exit_code = -1;
         if (elf_buf != nullptr) {
@@ -4405,13 +4405,13 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "exectest")) {
         const int32_t efd = usr::p9_open(ring, "/boot/hello", abi::kOpenRead);
-        uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(98304));
+        uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(163840));
         size_t total = 0;
         if (efd >= 0 && elf_buf != nullptr) {
-            while (total < 98304) {
+            while (total < 163840) {
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(efd),
                                             reinterpret_cast<uintptr_t>(elf_buf + total),
-                                            static_cast<uint32_t>(98304 - total), 0, 86);
+                                            static_cast<uint32_t>(163840 - total), 0, 86);
                 rd.aux[1] = total;
                 const int32_t n = usr::ring_call(ring, rd);
                 if (n <= 0) break;

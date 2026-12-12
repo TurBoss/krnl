@@ -3549,11 +3549,12 @@ void reap_task(Task& child) {
     child.state = TaskState::kUnused;
 }
 
-alignas(16) static uint8_t g_elf_stage[98304];
+alignas(16) static uint8_t g_elf_stage[163840];
 
 bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
-                     bool is_server, hal::Word entry_arg = 0, const Task* parent = nullptr) {
+                     bool is_server, hal::Word entry_arg = 0, const Task* parent = nullptr,
+                     const char* init_args = nullptr, size_t init_args_len = 0) {
     if (elf_size < 52 || elf_data[0] != 0x7Fu || elf_data[1] != 'E' ||
         elf_data[2] != 'L' || elf_data[3] != 'F') {
         return false;
@@ -3645,25 +3646,30 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         ++t.owned_page_count;
     }
 
-    const hal::PhysAddr stack_pa = g_pmm.alloc_page();
-    if (stack_pa == 0) {
-        g_hal->aspace_destroy(aspace);
-        t.state = TaskState::kUnused;
-        return false;
-    }
-    g_hal->phys_zero(stack_pa, boot.page_size);
-    const hal::VirtAddr stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
-    if (!g_hal->aspace_map_page(aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite)) {
-        g_pmm.free_page(stack_pa);
-        g_hal->aspace_destroy(aspace);
-        t.state = TaskState::kUnused;
-        return false;
-    }
-    if (t.owned_page_count < kMaxTaskPages) {
-        t.owned_pages[t.owned_page_count] = stack_pa;
-        t.owned_vas[t.owned_page_count] = stack_va;
-        t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
-        ++t.owned_page_count;
+    constexpr size_t kUserStackPages = 4; // 16 KiB user stack
+    const hal::VirtAddr stack_top = boot.user_vbase + boot.user_vsize;
+    const hal::VirtAddr stack_base = stack_top - static_cast<hal::VirtAddr>(kUserStackPages * boot.page_size);
+    for (size_t spg = 0; spg < kUserStackPages; ++spg) {
+        const hal::PhysAddr spa = g_pmm.alloc_page();
+        if (spa == 0) {
+            g_hal->aspace_destroy(aspace);
+            t.state = TaskState::kUnused;
+            return false;
+        }
+        g_hal->phys_zero(spa, boot.page_size);
+        const hal::VirtAddr sva = stack_base + static_cast<hal::VirtAddr>(spg * boot.page_size);
+        if (!g_hal->aspace_map_page(aspace, sva, spa, hal::kMapRead | hal::kMapWrite)) {
+            g_pmm.free_page(spa);
+            g_hal->aspace_destroy(aspace);
+            t.state = TaskState::kUnused;
+            return false;
+        }
+        if (t.owned_page_count < kMaxTaskPages) {
+            t.owned_pages[t.owned_page_count] = spa;
+            t.owned_vas[t.owned_page_count] = sva;
+            t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
+            ++t.owned_page_count;
+        }
     }
 
     size_t nlen = 0;
@@ -3684,8 +3690,43 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     copy_task_ns(t, parent);
 
     g_hal->aspace_switch(aspace);
+    // Populate SysV initial stack frame (argc, argv[0..argc-1], NULL + arg strings) at top of stack.
+    hal::VirtAddr init_sp = stack_top - 16;
+    {
+        char arg_copy[256];
+        size_t alen = 0;
+        if (init_args && init_args_len > 0) {
+            alen = init_args_len < sizeof(arg_copy) - 1 ? init_args_len : sizeof(arg_copy) - 1;
+            for (size_t i = 0; i < alen; ++i) arg_copy[i] = init_args[i];
+        } else {
+            while (alen < sizeof(arg_copy) - 1 && name[alen] != '\0') {
+                arg_copy[alen] = name[alen];
+                ++alen;
+            }
+        }
+        arg_copy[alen] = '\0';
+        const hal::VirtAddr str_va = stack_top - sizeof(arg_copy);
+        hal::Word argv_vas[16]{};
+        size_t argc = 0;
+        size_t pos = 0;
+        while (pos < alen && argc < 15) {
+            while (pos < alen && (arg_copy[pos] == ' ' || arg_copy[pos] == '\t' || arg_copy[pos] == '\n')) ++pos;
+            if (pos >= alen) break;
+            argv_vas[argc++] = static_cast<hal::Word>(str_va + pos);
+            while (pos < alen && arg_copy[pos] != ' ' && arg_copy[pos] != '\t' && arg_copy[pos] != '\n') ++pos;
+            if (pos < alen) arg_copy[pos++] = '\0';
+        }
+        g_hal->copy_to_user(str_va, arg_copy, alen + 1);
+        hal::Word frame[18]{};
+        frame[0] = static_cast<hal::Word>(argc);
+        for (size_t i = 0; i < argc; ++i) frame[1 + i] = argv_vas[i];
+        frame[1 + argc] = 0;
+        const size_t frame_bytes = (argc + 2) * sizeof(hal::Word);
+        init_sp = (str_va - frame_bytes) & ~static_cast<hal::VirtAddr>(15);
+        g_hal->copy_to_user(init_sp, frame, frame_bytes);
+    }
     const hal::Word arg = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(task_id);
-    g_hal->task_init_context(&t.ctx, elf.entry, stack_va + boot.page_size - 16, arg);
+    g_hal->task_init_context(&t.ctx, elf.entry, init_sp, arg);
     if (task_id >= g_next_task_id) g_next_task_id = task_id + 1;
 
     kwrite("[kern] spawned task #");
@@ -3817,7 +3858,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     }
 
     const bool ok = from_elf_buf
-        ? spawn_elf_bytes(*g_boot, new_id, name, g_elf_stage, sqe.len, child_caps, spawn_srv, entry_arg, caller)
+        ? spawn_elf_bytes(*g_boot, new_id, name, g_elf_stage, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_buf, args_len)
         : spawn_elf_task(*g_boot, new_id, name, child_caps, spawn_srv, entry_arg, caller);
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
