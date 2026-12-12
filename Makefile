@@ -314,6 +314,9 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_httpsget.elf \
 	$(USER_DIR)/ext2_rsh.elf \
 	$(USER_DIR)/ext2_aplay.elf \
+	$(USER_DIR)/ext2_mount.elf \
+	$(USER_DIR)/ext2_umount.elf \
+	$(USER_DIR)/ext2_ssh.elf \
 	$(USER_DIR)/hello_rivr.elf
 
 .PHONY: all run test clean
@@ -439,6 +442,9 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_httpsget.elf build/$(ARCH)/ext2root/bin/httpsget
 	@cp $(USER_DIR)/ext2_rsh.elf build/$(ARCH)/ext2root/bin/rsh
 	@cp $(USER_DIR)/ext2_aplay.elf build/$(ARCH)/ext2root/bin/aplay
+	@cp $(USER_DIR)/ext2_mount.elf build/$(ARCH)/ext2root/bin/mount
+	@cp $(USER_DIR)/ext2_umount.elf build/$(ARCH)/ext2root/bin/umount
+	@cp $(USER_DIR)/ext2_ssh.elf build/$(ARCH)/ext2root/bin/ssh
 	@cp $(USER_DIR)/hello_rivr.elf build/$(ARCH)/ext2root/bin/hello_rivr
 	@cp $(USER_DIR)/e1000-drv.elf build/$(ARCH)/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/$(ARCH)/ext2root/drv/virtio-net-drv
@@ -766,8 +772,8 @@ $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%
 
 RIVR_TOOLS := \
 	cat chmod cp cut du echo ed false find grep head hexdump kill ln ls \
-	mkdir mv rm rmdir sleep sort stat sync tail tar tee touch tr tree \
-	true uname uniq wc
+	mkdir mount mv rm rmdir sleep sort ssh stat sync tail tar tee touch tr \
+	tree true umount uname uniq wc
 
 RIVR_RUNTIME_DEPS := \
 	rivr/build/rivr \
@@ -775,6 +781,7 @@ RIVR_RUNTIME_DEPS := \
 	rivr/lib/krnl/std/io.rv \
 	rivr/lib/krnl/std/sys.rv \
 	rivr/lib/krnl/std/fs.rv \
+	rivr/lib/krnl/std/net.rv \
 	rivr/lib/krnl/std/signal.rv \
 	rivr/lib/krnl/std/proc.rv
 

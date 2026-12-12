@@ -589,7 +589,7 @@ Core1State g_c1; // Independent local scheduler & service table on Core 1
 
 struct alignas(64) CpuRunq {
     uint32_t online = 0, ipi_pongs = 0, timer_ticks = 0, reply_val = 0, reply_seq = 0;
-    uint32_t switches = 0, syscalls = 0, tasks_run = 0, handoff_ready = 0;
+    uint32_t switches = 0, syscalls = 0, tasks_run = 0, handoff_ready = 0, tlb_flushes = 0;
     size_t task_count = 0, current_idx = 0;
     InterCoreRing to_cpu{};
     InterCoreRing from_cpu{};
@@ -601,6 +601,33 @@ struct alignas(64) CpuRunq {
 CpuRunq g_cpus[hal::kMaxCpus]{};
 uint32_t g_online_cpu_mask = 1u;
 uint32_t g_online_cpu_count = 1u;
+uint32_t g_tlb_shootdowns = 0u;
+uint32_t g_c1_tlb_flushes = 0u;
+uint32_t g_worker_rr = 0u;
+
+void tlb_shootdown_broadcast(uint32_t aspace) {
+    if (g_online_cpu_count <= 1u || !g_hal || !g_hal->ipi_send) return;
+    ++g_tlb_shootdowns;
+    const InterCoreMsg msg{
+        .kind = 9, // kTlbShootdown
+        .from_cpu = static_cast<uint16_t>(g_boot->boot_cpu_id),
+        .payload = static_cast<uint32_t>(aspace),
+        .reserved = 0,
+    };
+    if (abi::atomic_load_acq(&g_core1_online) != 0) {
+        if (g_ic_to_core1.push(msg)) {
+            g_hal->ipi_send(g_sec_cpu_id);
+        }
+    }
+    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+        if (c == g_boot->boot_cpu_id || c == g_sec_cpu_id) continue;
+        if (abi::atomic_load_acq(&g_cpus[c].online) != 0) {
+            if (g_cpus[c].to_cpu.push(msg)) {
+                g_hal->ipi_send(c);
+            }
+        }
+    }
+}
 Task g_xcore_spawn_task; // Handoff slot for dynamic Core 1 kSpawn
 ServiceEndpoint g_services[kMaxServices];
 NamespaceBind g_binds[kMaxBinds];
@@ -1701,14 +1728,20 @@ void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t l
 }
 
 int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len, bool nul_terminate_shm = true) {
-    const size_t copy_len = (data_len < sqe.len) ? data_len : sqe.len;
+    const size_t file_off = ((sqe.flags & abi::kSqeFlagShm) != 0) ? static_cast<size_t>(sqe.aux[1]) : 0u;
+    if (file_off >= data_len) {
+        return 0;
+    }
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(data) + file_off;
+    const size_t rem = data_len - file_off;
+    const size_t copy_len = (rem < sqe.len) ? rem : sqe.len;
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
         if (!validate_shm_range(shm_id, sqe.offset, sqe.len)) {
             return abi::kErrInval;
         }
         if (copy_len > 0) {
-            shm_write_bytes(shm_id, sqe.offset, data, copy_len);
+            shm_write_bytes(shm_id, sqe.offset, ptr, copy_len);
         }
         if (nul_terminate_shm && copy_len < sqe.len) {
             const char nul = '\0';
@@ -1716,7 +1749,7 @@ int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len,
         }
         return static_cast<int32_t>(copy_len);
     }
-    if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), data, copy_len)) {
+    if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), ptr, copy_len)) {
         return abi::kErrPerm;
     }
     return static_cast<int32_t>(copy_len);
@@ -2281,6 +2314,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" online="); putu(g_online_cpu_count);
         puts(" page_size="); putu(g_boot->page_size);
         puts(" acpi="); putc((g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? '1' : '0');
+        puts(" tlb_shootdowns="); putu(g_tlb_shootdowns);
         putc('\n');
         for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
             if ((g_online_cpu_mask & (1u << c)) == 0) continue;
@@ -2294,12 +2328,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 puts(" switches="); putu(g_c1.switches);
                 puts(" tasks="); putu(g_c1_tasks_run);
                 puts(" ipi="); putu(g_core1_ipi_count);
+                puts(" tlb="); putu(g_c1_tlb_flushes);
             } else {
                 puts(": ticks="); putu(g_cpus[c].timer_ticks);
                 puts(" switches="); putu(g_cpus[c].switches);
                 puts(" syscalls="); putu(g_cpus[c].syscalls);
                 puts(" tasks="); putu(g_cpus[c].tasks_run);
                 puts(" ipi="); putu(g_cpus[c].ipi_pongs);
+                puts(" tlb="); putu(g_cpus[c].tlb_flushes);
             }
             putc('\n');
         }
@@ -2634,7 +2670,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcMounts) {
-        char buf[384];
+        char buf[1024];
         size_t pos = 0;
         auto putc = [&](char c) {
             if (pos + 1 < sizeof(buf)) buf[pos++] = c;
@@ -2644,14 +2680,24 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         };
         for (size_t i = 0; i < kMaxServices; ++i) {
             if (g_services[i].active) {
-                if (pos > 0) putc(' ');
-                puts(g_services[i].path);
-                if (g_services[i].is_prefix) puts("/*");
-                if (g_services[i].remote_cpu != 0) puts("@c1");
+                const char* src = "srv";
+                if (g_services[i].owner_task_idx < g_task_count && g_tasks[g_services[i].owner_task_idx].name[0] != '\0') {
+                    src = g_tasks[g_services[i].owner_task_idx].name;
+                }
+                const char* fstype = g_services[i].is_prefix ? "p9fs" : "devfs";
+                if (str_eq(g_services[i].path, g_services[i].path_len, "/ext2")) fstype = "ext2";
+                else if (str_eq(g_services[i].path, g_services[i].path_len, "/fat")) fstype = "vfat";
+                else if (str_eq(g_services[i].path, g_services[i].path_len, "/nfs")) fstype = "nfs4";
+                else if (str_eq(g_services[i].path, g_services[i].path_len, "/tmp")) fstype = "tmpfs";
+                else if (str_eq(g_services[i].path, g_services[i].path_len, "/fs")) fstype = "ramfs";
+                puts(src); putc(' ');
+                puts(g_services[i].path); putc(' ');
+                puts(fstype);
+                puts(g_services[i].remote_cpu != 0 ? " rw,c1 0 0\n" : " rw 0 0\n");
             }
         }
-        if (pos > 0) putc(' ');
-        puts("/dev/ticks /dev/time /dev/bus /proc/ps /proc/mounts");
+        puts("proc /proc procfs ro 0 0\n");
+        puts("dev /dev devfs rw 0 0\n");
         buf[pos] = '\0';
         return emit_read_result(sqe, buf, pos);
     }
@@ -4038,12 +4084,14 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
             }
         } else if ((sqe.op_flags & abi::kSpawnCore1) != 0 && g_c1_remote_rec.tid != 0) {
             c0_drain_ic_ring();
-            for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+            for (uint32_t step = 0; step < hal::kMaxCpus; ++step) {
+                const uint32_t c = (g_worker_rr + step) % hal::kMaxCpus;
                 if (c == g_boot->boot_cpu_id || c == g_sec_cpu_id) continue;
                 if (abi::atomic_load_acq(&g_cpus[c].online) != 0 &&
                     g_cpus[c].remote_rec.tid == 0 &&
                     abi::atomic_load_acq(&g_cpus[c].handoff_ready) == 0) {
                     target_worker = c;
+                    g_worker_rr = (c + 1u) % hal::kMaxCpus;
                     break;
                 }
             }
@@ -4835,7 +4883,11 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
             ++freed;
         }
     }
-    return (freed > 0) ? abi::kErrOk : abi::kErrInval;
+    if (freed > 0) {
+        tlb_shootdown_broadcast(t->aspace);
+        return abi::kErrOk;
+    }
+    return abi::kErrInval;
 }
 
 int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
@@ -5009,6 +5061,7 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
             }
             v.flags |= kPageFlagLazy;
         }
+        tlb_shootdown_broadcast(t->aspace);
         return abi::kErrOk;
     }
     if (sqe.op_flags == abi::kAdvWillNeed) {
@@ -6314,6 +6367,14 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 void c1_drain_ic_ring() {
     InterCoreMsg msg{};
     while (g_ic_to_core1.pop(msg)) {
+        if (msg.kind == 9) { // kTlbShootdown
+            ++g_c1_tlb_flushes;
+            if (g_c1.task_count > 0 && g_c1.current_idx < g_c1.task_count) {
+                g_hal->task_set_current(&g_c1.tasks[g_c1.current_idx].ctx,
+                                        g_c1.tasks[g_c1.current_idx].aspace);
+            }
+            continue;
+        }
         if (msg.kind == 6) { // kSpawnTask dynamically on Core 1
             const size_t slot = (g_c1.current_idx == 2) ? 3 : 2;
             if (g_c1.task_count <= slot) g_c1.task_count = slot + 1;
@@ -6379,6 +6440,12 @@ void on_timer_tick() {
                     g_cpus[cur_cpu].reply_val = msg.payload + 1;
                     abi::atomic_store_rel(&g_cpus[cur_cpu].reply_seq, g_cpus[cur_cpu].reply_seq + 1);
                     ++g_cpus[cur_cpu].ipi_pongs;
+                } else if (msg.kind == 9) { // kTlbShootdown
+                    ++g_cpus[cur_cpu].tlb_flushes;
+                    if (g_cpus[cur_cpu].task_count > 0 && g_cpus[cur_cpu].current_idx < g_cpus[cur_cpu].task_count) {
+                        g_hal->task_set_current(&g_cpus[cur_cpu].tasks[g_cpus[cur_cpu].current_idx].ctx,
+                                                g_cpus[cur_cpu].tasks[g_cpus[cur_cpu].current_idx].aspace);
+                    }
                 }
             }
             return;

@@ -7,6 +7,7 @@ Persistent record of architectural decisions, hardware research findings, benchm
 ## 0. Core Design Principles
 
 - **No Redundant Backward-Compatibility Aliases / Legacy Shims**: `krnl` does not carry old-fashioned compatibility duplicates (such as legacy OSS `/dev/dsp` + `/dev/mixer`). Every subsystem exposes a single clean, modern, multi-device interface (e.g., ALSA-style `/dev/snd/pcmC<N>D0p`, `/dev/snd/controlC<N>`, `/dev/snd/seq`).
+- **No User-Space Tool Duplication**: Shared POSIX/network user-space tools (`mount`, `umount`, `ssh`, `cat`, `ls`, `tar`, etc.) live exclusively in `rivr/tests/tools/` and are enabled on `krnl` via the `rivr/lib/krnl/` runtime overlay (`std.net`, `std.sys`, `std.fs`, `std.io`).
 
 ---
 
@@ -431,6 +432,22 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - `ls /nfs` → `hello.txt`; `cat /nfs/hello.txt` → `Hello from NFSv4.1 server!` — **PASS**.
   - `echo NFS41-WRITE-OK > /nfs/out.txt` + `cat /nfs/out.txt` → `NFS41-WRITE-OK` — **PASS**.
   - `mkdir /nfs/subdir` + `ls /nfs` → `hello.txt out.txt subdir`; `rm /nfs/out.txt` + `ls /nfs` → `hello.txt subdir` (`rpcs=25`, `exit=0`) — **PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
+## 18. Shared `rivr` `mount`/`umount`/`ssh`, `blk-srv` LRU Block Cache & 4-Core SMP TLB Shootdowns
+
+- **Shared `rivr` Tools Without Duplication (`rivr/lib/krnl/std/{net,sys}.rv`, `rivr/lib/sys/krnl.rv`, `Makefile`)**:
+  - Added `rivr/lib/krnl/std/net.rv` implementing `std.net` (`parse_ipv4`, `resolve_ipv4` via `/net/dns`, `tcp_connect`, `tcp_listen`, `sock_send`) over `krnl`'s Plan 9 `/net/tcp` + `/net/dns` interface, enabling upstream `rivr/tests/tools/ssh.rv` (101 KiB, RFC 4251–4254/5656 OpenSSH-compatible SSH-2 client) on `krnl` with zero duplicated code.
+  - Added `mount()` / `umount2()` and `MS_*` / `MNT_*` flags in `rivr/lib/krnl/std/sys.rv` (supporting NFSv4.1 `/nfs/ctl` mounts + Plan 9 `kBind` mounts + `sync()` flushing `/dev/blk0.ctl`), upgraded `/proc/mounts` in `kern/main.cc` to 6-column format, fixed `emit_read_result()` EOF offset slicing and `krnl_read()` `fd == 0` offset tracking when `fd 0` is an opened file, and enabled `rivr/tests/tools/{mount,umount,ssh}.rv` in `RIVR_TOOLS`.
+- **LRU Block Cache & Multi-Sector Writeback (`blk/blk-srv/main.cc`)**:
+  - Added a 64-slot (32 KiB) LRU sector cache with dirty-sector coalescing (up to 8 contiguous sectors = 4 KiB per DMA flush), high-watermark auto-writeback (`dirty >= 48`), clean-first LRU eviction, and `/dev/blk0.ctl` (`hits=`, `misses=`, `dirty=`, `flushes=`, `evictions=`, `slots=64`, plus `sync`/`flush` writeback command).
+- **N-Core SMP & TLB Shootdown IPIs (`kern/main.cc`)**:
+  - Added `tlb_shootdown_broadcast()` (`InterCoreMsg::kind = 9`) invoked on `handle_unmap` and `handle_advise(kAdvDontNeed)`, handled on Core 1 and all worker CPUs `2..N-1`, round-robin worker CPU dispatch (`g_worker_rr`), and `tlb_shootdowns=` + per-CPU `tlb=` counters in `/proc/cpuinfo`.
+- **Live `-smp 4` `x86_64` QEMU Verification**:
+  - `/ext2/bin/mount` → lists all mounted services (`ext2-srv on /ext2 type ext2 (rw)`, `blk-srv on /dev/blk0.ctl type devfs (rw)`, `proc on /proc type procfs (ro)`, `exit=0`) — **PASS**.
+  - `/ext2/bin/ssh ssh --help` → runs shared OpenSSH-compatible `rivr` SSH-2 client (`bytes=101496, exit=0`) — **PASS**.
+  - `/dev/blk0.ctl` → `hits=8 misses=431 dirty=17 flushes=4 evictions=367 slots=64` — **PASS**.
+  - `/ext2/bin/vmmtest` + `/proc/cpuinfo` (`-smp 4`) → `vmmtest OK`, `cpus=4 online=4 ... tlb_shootdowns=7`, `cpu1: tlb=7` — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
 

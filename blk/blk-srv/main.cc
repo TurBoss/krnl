@@ -242,6 +242,134 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_parts = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPartsInfoPath),
         sizeof(kPartsInfoPath) - 1, 0, 104));
+    static constexpr char kBlkCtlPath[] = "/dev/blk0.ctl";
+    const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kBlkCtlPath),
+        sizeof(kBlkCtlPath) - 1, 0, 107));
+
+    // 64-entry (32 KiB) LRU block cache with dirty-sector coalescing & multi-sector writeback
+    struct CacheSlot {
+        bool     valid = false;
+        bool     dirty = false;
+        uint32_t lba = 0;
+        uint32_t tick = 0;
+        uint8_t  data[512]{};
+    };
+    static constexpr size_t kCacheSlots = 64;
+    static CacheSlot g_cache[kCacheSlots]{};
+    uint32_t cache_tick = 1;
+    uint32_t cache_hits = 0;
+    uint32_t cache_misses = 0;
+    uint32_t cache_dirty = 0;
+    uint32_t cache_flushes = 0;
+    uint32_t cache_evictions = 0;
+
+    auto hw_write_raw = [&](uint32_t sec, const void* src, uint32_t bytes) {
+        mb();
+        const uint32_t nsec = (bytes + 511u) / 512u;
+        const auto* s = reinterpret_cast<const uint8_t*>(src);
+        if (dev) {
+            for (uint32_t i = 0; i < nsec; ++i) {
+                const uint32_t chunk = (bytes - i * 512u > 512u) ? 512u : (bytes - i * 512u);
+                dev->write_sector(dev, ring, sec + i, reinterpret_cast<const char*>(s + i * 512u), chunk);
+            }
+        } else if (ramdisk && sec >= kRamdiskBaseSec &&
+                   sec - kRamdiskBaseSec <= kRamdiskSectors &&
+                   nsec <= kRamdiskSectors - (sec - kRamdiskBaseSec)) {
+            uint8_t* slot = ramdisk + (sec - kRamdiskBaseSec) * 512u;
+            for (size_t i = 0; i < bytes; ++i) slot[i] = s[i];
+        }
+    };
+    auto hw_read_raw = [&](uint32_t sec, void* dst, uint32_t bytes) {
+        const uint32_t nsec = (bytes + 511u) / 512u;
+        auto* d = reinterpret_cast<uint8_t*>(dst);
+        if (dev) {
+            for (uint32_t i = 0; i < nsec; ++i) {
+                const uint32_t chunk = (bytes - i * 512u > 512u) ? 512u : (bytes - i * 512u);
+                if (!dev->read_sector(dev, ring, sec + i, reinterpret_cast<char*>(d + i * 512u), chunk)) {
+                    for (uint32_t b = 0; b < chunk; ++b) d[i * 512u + b] = 0;
+                }
+            }
+        } else if (ramdisk && sec >= kRamdiskBaseSec &&
+                   sec - kRamdiskBaseSec <= kRamdiskSectors &&
+                   nsec <= kRamdiskSectors - (sec - kRamdiskBaseSec)) {
+            const uint8_t* slot = ramdisk + (sec - kRamdiskBaseSec) * 512u;
+            for (size_t i = 0; i < bytes; ++i) d[i] = slot[i];
+        } else {
+            for (size_t i = 0; i < bytes; ++i) d[i] = 0;
+        }
+        mb();
+    };
+    auto cache_find = [&](uint32_t lba) -> int32_t {
+        for (size_t i = 0; i < kCacheSlots; ++i) {
+            if (g_cache[i].valid && g_cache[i].lba == lba) return static_cast<int32_t>(i);
+        }
+        return -1;
+    };
+    auto cache_flush_all = [&]() {
+        static uint8_t wbatch[4096];
+        for (;;) {
+            // Find lowest dirty LBA
+            int32_t best = -1;
+            uint32_t best_lba = 0xFFFFFFFFu;
+            for (size_t i = 0; i < kCacheSlots; ++i) {
+                if (g_cache[i].valid && g_cache[i].dirty && g_cache[i].lba < best_lba) {
+                    best_lba = g_cache[i].lba;
+                    best = static_cast<int32_t>(i);
+                }
+            }
+            if (best < 0) break;
+            // Coalesce up to 8 contiguous dirty sectors (4 KiB) into one DMA write
+            uint32_t run = 0;
+            while (run < 8u) {
+                const int32_t idx = cache_find(best_lba + run);
+                if (idx < 0 || !g_cache[idx].dirty) break;
+                for (size_t b = 0; b < 512u; ++b) wbatch[run * 512u + b] = g_cache[idx].data[b];
+                g_cache[idx].dirty = false;
+                if (cache_dirty > 0) --cache_dirty;
+                ++run;
+            }
+            hw_write_raw(best_lba, wbatch, run * 512u);
+            ++cache_flushes;
+        }
+    };
+    auto cache_alloc_slot = [&](uint32_t lba) -> size_t {
+        for (size_t i = 0; i < kCacheSlots; ++i) {
+            if (!g_cache[i].valid) {
+                g_cache[i].valid = true;
+                g_cache[i].dirty = false;
+                g_cache[i].lba = lba;
+                g_cache[i].tick = ++cache_tick;
+                return i;
+            }
+        }
+        // Evict least-recently-used slot (prefer clean slots first)
+        size_t victim = 0;
+        uint32_t oldest = 0xFFFFFFFFu;
+        bool found_clean = false;
+        for (size_t i = 0; i < kCacheSlots; ++i) {
+            if (!g_cache[i].dirty && (!found_clean || g_cache[i].tick < oldest)) {
+                found_clean = true;
+                oldest = g_cache[i].tick;
+                victim = i;
+            }
+        }
+        if (!found_clean) {
+            for (size_t i = 0; i < kCacheSlots; ++i) {
+                if (g_cache[i].tick < oldest) { oldest = g_cache[i].tick; victim = i; }
+            }
+            hw_write_raw(g_cache[victim].lba, g_cache[victim].data, 512u);
+            g_cache[victim].dirty = false;
+            if (cache_dirty > 0) --cache_dirty;
+            ++cache_flushes;
+        }
+        ++cache_evictions;
+        g_cache[victim].valid = true;
+        g_cache[victim].dirty = false;
+        g_cache[victim].lba = lba;
+        g_cache[victim].tick = ++cache_tick;
+        return victim;
+    };
 
     abi::IpcMsg msg;
     bool has_reply = false;
@@ -260,7 +388,39 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r > 0) {
             const int32_t cur_ep = static_cast<int32_t>(msg.reserved);
             int32_t reply_code = abi::kErrOk;
-            if (cur_ep == ep_parts) {
+            if (cur_ep == ep_ctl) {
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0 && msg.len > 0) {
+                    char* dst = map_client_shm(ring, msg.shm_id);
+                    if (dst && msg.shm_offset <= 262144u && msg.len <= 262144u - msg.shm_offset) {
+                        char ctxt[192]{};
+                        size_t pos = 0;
+                        pos = usr::append_str(ctxt, pos, "hits=");
+                        pos = usr::append_uint(ctxt, pos, cache_hits);
+                        pos = usr::append_str(ctxt, pos, " misses=");
+                        pos = usr::append_uint(ctxt, pos, cache_misses);
+                        pos = usr::append_str(ctxt, pos, " dirty=");
+                        pos = usr::append_uint(ctxt, pos, cache_dirty);
+                        pos = usr::append_str(ctxt, pos, " flushes=");
+                        pos = usr::append_uint(ctxt, pos, cache_flushes);
+                        pos = usr::append_str(ctxt, pos, " evictions=");
+                        pos = usr::append_uint(ctxt, pos, cache_evictions);
+                        pos = usr::append_str(ctxt, pos, " slots=");
+                        pos = usr::append_uint(ctxt, pos, kCacheSlots);
+                        ctxt[pos++] = '\n';
+                        const size_t n = (pos < msg.len) ? pos : msg.len;
+                        for (size_t k = 0; k < n; ++k) dst[msg.shm_offset + k] = ctxt[k];
+                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                        reply_code = static_cast<int32_t>(n);
+                    } else {
+                        reply_code = abi::kErrInval;
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                    cache_flush_all();
+                    reply_code = static_cast<int32_t>(msg.len);
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
+                    reply_code = abi::kErrInval;
+                }
+            } else if (cur_ep == ep_parts) {
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0 && msg.len > 0) {
                     char* dst = map_client_shm(ring, msg.shm_id);
                     if (dst && msg.shm_offset <= 262144u && msg.len <= 262144u - msg.shm_offset) {
@@ -315,100 +475,69 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         const uint32_t phys_sec = lba_base + msg.file_offset;
                         const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
-                        bool done_direct = false;
-                        // Zero-copy direct-DMA fast path with 2-request doorbell batching.
-                        if (dev && dev->io_direct_batch && (msg.len & 511u) == 0 && msg.len <= 4096u) {
-                            uint64_t shm_pa = 0;
-                            abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, msg.shm_id, 0, msg.len, 1, 110);
-                            pin.offset = msg.shm_offset;
-                            pin.aux[0] = reinterpret_cast<uintptr_t>(&shm_pa);
-                            if (usr::ring_call(ring, pin) == 0 && shm_pa != 0) {
-                                blk::DirectReq batch[2]{};
-                                batch[0] = {is_write, phys_sec, shm_pa, msg.len, msg.req_id};
-                                size_t bcnt = 1;
-                                abi::IpcMsg msg2{};
-                                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                                       abi::kIpcRecvAny,
-                                                                       reinterpret_cast<uintptr_t>(&msg2),
-                                                                       sizeof(msg2), 1, 111)) > 0) {
-                                    const int32_t ep2 = static_cast<int32_t>(msg2.reserved);
-                                    uint32_t base2 = 0, lim2 = 0xFFFFFFFFu;
-                                    bool ok2 = (ep2 == ep_disk);
-                                    for (size_t i = 0; i < kMaxParts; ++i) {
-                                        if (parts[i].valid && ep2 == parts[i].ep) {
-                                            base2 = parts[i].start_lba;
-                                            lim2 = parts[i].sectors;
-                                            ok2 = true;
-                                            break;
+                        bool done_cached = false;
+                        // LRU sector cache for <= 4 KiB sector-aligned I/O (zero-I/O read hits + dirty write coalescing)
+                        if ((msg.len & 511u) == 0 && msg.len <= 4096u) {
+                            char* dst = map_client_shm(ring, msg.shm_id);
+                            if (dst) {
+                                uint8_t* target = reinterpret_cast<uint8_t*>(dst + msg.shm_offset);
+                                if (is_write) {
+                                    for (uint32_t s = 0; s < nsecs; ++s) {
+                                        int32_t idx = cache_find(phys_sec + s);
+                                        if (idx < 0) {
+                                            idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
+                                            ++cache_misses;
+                                        } else {
+                                            g_cache[idx].tick = ++cache_tick;
+                                            ++cache_hits;
                                         }
+                                        for (size_t b = 0; b < 512u; ++b) g_cache[idx].data[b] = target[s * 512u + b];
+                                        if (!g_cache[idx].dirty) { g_cache[idx].dirty = true; ++cache_dirty; }
                                     }
-                                    const uint32_t n2 = (msg2.len + 511u) / 512u;
-                                    uint64_t pa2 = 0;
-                                    if (ok2 && msg2.shm_id != 0 && msg2.len > 0 && (msg2.len & 511u) == 0 &&
-                                        msg2.len <= 4096u && msg2.file_offset < lim2 && n2 <= lim2 - msg2.file_offset) {
-                                        abi::Sqe pin2 = usr::make_sqe(abi::OpCode::kDmaAlloc, msg2.shm_id, 0, msg2.len, 1, 112);
-                                        pin2.offset = msg2.shm_offset;
-                                        pin2.aux[0] = reinterpret_cast<uintptr_t>(&pa2);
-                                        if (usr::ring_call(ring, pin2) == 0 && pa2 != 0) {
-                                            batch[1] = {msg2.op == static_cast<uint32_t>(abi::OpCode::kWrite),
-                                                        base2 + msg2.file_offset, pa2, msg2.len, msg2.req_id};
-                                            bcnt = 2;
+                                    if (cache_dirty >= 48u) cache_flush_all();
+                                    done_cached = true;
+                                } else {
+                                    bool all_hit = true;
+                                    for (uint32_t s = 0; s < nsecs; ++s) {
+                                        if (cache_find(phys_sec + s) < 0) { all_hit = false; break; }
+                                    }
+                                    if (all_hit) {
+                                        for (uint32_t s = 0; s < nsecs; ++s) {
+                                            const int32_t idx = cache_find(phys_sec + s);
+                                            g_cache[idx].tick = ++cache_tick;
+                                            for (size_t b = 0; b < 512u; ++b) target[s * 512u + b] = g_cache[idx].data[b];
+                                            ++cache_hits;
                                         }
-                                    }
-                                    if (bcnt == 1) {
                                         mb();
-                                        dev->io_direct_batch(dev, ring, batch, 1);
-                                        mb();
-                                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, abi::kErrOk, 105));
-                                        msg = msg2;
-                                        has_pending_msg = true;
-                                        has_reply = false;
-                                        continue;
+                                        done_cached = true;
+                                    } else {
+                                        // Flush dirty slots overlapping this range, read whole run in one DMA, populate cache
+                                        for (uint32_t s = 0; s < nsecs; ++s) {
+                                            const int32_t idx = cache_find(phys_sec + s);
+                                            if (idx >= 0 && g_cache[idx].dirty) { cache_flush_all(); break; }
+                                        }
+                                        hw_read_raw(phys_sec, target, msg.len);
+                                        for (uint32_t s = 0; s < nsecs; ++s) {
+                                            int32_t idx = cache_find(phys_sec + s);
+                                            if (idx < 0) idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
+                                            else g_cache[idx].tick = ++cache_tick;
+                                            for (size_t b = 0; b < 512u; ++b) g_cache[idx].data[b] = target[s * 512u + b];
+                                            ++cache_misses;
+                                        }
+                                        done_cached = true;
                                     }
                                 }
-                                mb();
-                                dev->io_direct_batch(dev, ring, batch, bcnt);
-                                mb();
-                                if (bcnt == 2) {
-                                    usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcReply, batch[0].req_id, 0, 0, abi::kErrOk, 105));
-                                    usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcReply, batch[1].req_id, 0, 0, abi::kErrOk, 106));
-                                    abi::sys_ring_enter(&ring, 0);
-                                    ring.cq_head = ring.cq_tail;
-                                    continue;
-                                }
-                                done_direct = true;
                             }
                         }
-                        if (!done_direct) {
+                        if (!done_cached) {
+                            if (cache_dirty > 0) cache_flush_all();
                             char* dst = map_client_shm(ring, msg.shm_id);
                             if (dst) {
                                 char* target = dst + msg.shm_offset;
                                 if (is_write) {
-                                    mb();
-                                    if (dev) {
-                                        dev->write_sector(dev, ring, phys_sec, target, msg.len);
-                                    } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
-                                               phys_sec - kRamdiskBaseSec <= kRamdiskSectors &&
-                                               nsecs <= kRamdiskSectors - (phys_sec - kRamdiskBaseSec)) {
-                                        const size_t n = msg.len > 4096u ? 4096u : msg.len;
-                                        uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
-                                        for (size_t i = 0; i < n; ++i) slot[i] = static_cast<uint8_t>(target[i]);
-                                    }
+                                    hw_write_raw(phys_sec, target, msg.len);
                                 } else {
-                                    if (dev) {
-                                        if (!dev->read_sector(dev, ring, phys_sec, target, msg.len)) {
-                                            for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
-                                        }
-                                    } else if (ramdisk && phys_sec >= kRamdiskBaseSec &&
-                                               phys_sec - kRamdiskBaseSec <= kRamdiskSectors &&
-                                               nsecs <= kRamdiskSectors - (phys_sec - kRamdiskBaseSec)) {
-                                        const size_t n = msg.len > 4096u ? 4096u : msg.len;
-                                        const uint8_t* slot = ramdisk + (phys_sec - kRamdiskBaseSec) * 512u;
-                                        for (size_t i = 0; i < n; ++i) target[i] = static_cast<char>(slot[i]);
-                                    } else {
-                                        for (size_t i = 0; i < msg.len; ++i) target[i] = 0;
-                                    }
-                                    mb();
+                                    hw_read_raw(phys_sec, target, msg.len);
                                 }
                             }
                         }
