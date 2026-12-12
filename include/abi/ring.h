@@ -65,8 +65,6 @@ enum class OpCode : uint8_t {
     kSetAffinity = 47, // gets/sets task CPU affinity bitmask (handle=tid or 0=self, op_flags=mask or 0=query)
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
     kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open) -> newfd
-    kReadFile    = 50, // fused 1-IPC open+read(SHM)+close -> exact bytes read or -errno
-    kWriteFile   = 51, // fused 1-IPC open+write(SHM)+close -> exact bytes written or -errno
 };
 
 enum ProtFlags : uint32_t {
@@ -187,6 +185,11 @@ enum ErrCode : int32_t {
 };
 
 // Fixed-width IPC message delivered from microkernel to a user-space Plan 9 server.
+enum IpcMsgFlags : uint32_t {
+    kIpcFlagLink    = 1u << 16, // next IpcMsg in server queue is linked to this one
+    kIpcFlagLastFid = 1u << 17, // substitute fid opened by preceding linked kOpen
+};
+
 struct IpcMsg {
     uint32_t req_id;
     uint32_t client_id;

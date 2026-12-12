@@ -460,7 +460,7 @@ struct NamespaceBind {
 struct ServiceEndpoint {
     bool active;
     bool is_prefix;
-    bool supports_fused;
+    bool supports_batch;
     uint32_t remote_cpu;
     char path[32];
     size_t path_len;
@@ -516,6 +516,12 @@ struct Task {
     int32_t chain_fd_plus1;
     int32_t chain_err;
     bool chain_failed;
+    static constexpr size_t kMaxIpcBatch = 8;
+    uint32_t batch_req_ids[kMaxIpcBatch];
+    int32_t batch_results[kMaxIpcBatch];
+    uint8_t batch_count;
+    uint8_t batch_done;
+    bool batch_ready;
     hal::VirtAddr heap_next;
     uint64_t sleep_until_tick;
     uint64_t alarm_tick;
@@ -618,6 +624,24 @@ void wake_service_waiters(uint32_t svc_idx) {
 void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner) {
     if (req_id == 0) return;
     for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].batch_count > 0 &&
+            (caller_owner == kReqOwnerAny || g_tasks[i].blocked_req_owner == caller_owner)) {
+            for (uint8_t k = 0; k < g_tasks[i].batch_count; ++k) {
+                if (g_tasks[i].batch_req_ids[k] == req_id) {
+                    g_tasks[i].batch_results[k] = reply_status;
+                    g_tasks[i].batch_req_ids[k] = 0;
+                    ++g_tasks[i].batch_done;
+                    if (g_tasks[i].batch_done == g_tasks[i].batch_count) {
+                        g_tasks[i].state = TaskState::kRunnable;
+                        g_tasks[i].blocked_req_owner = 0;
+                        g_tasks[i].batch_ready = true;
+                        g_handoff_target = i;
+                    }
+                    return;
+                }
+            }
+        }
         if (g_tasks[i].state == TaskState::kBlocked &&
             g_tasks[i].blocked_req_id == req_id &&
             (caller_owner == kReqOwnerAny || g_tasks[i].blocked_req_owner == caller_owner)) {
@@ -927,7 +951,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
             g_services[i].head = 0;
             g_services[i].tail = 0;
             g_services[i].is_prefix = (sqe.op_flags & 1u) != 0;
-            g_services[i].supports_fused = (sqe.op_flags & 2u) != 0;
+            g_services[i].supports_batch = (sqe.op_flags & 2u) != 0;
             g_services[i].active = true;
             return static_cast<int32_t>(i);
         }
@@ -2851,7 +2875,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             ServiceEndpoint& svc = g_services[i];
             if (svc.active && svc.owner_task_idx == g_current_idx && svc.head != svc.tail) {
                 abi::IpcMsg msg = svc.queue[svc.head % kServiceQueueCap];
-                msg.reserved = static_cast<uint32_t>(i);
+                msg.reserved = (msg.reserved & 0xFFFF0000u) | (static_cast<uint32_t>(i) & 0xFFFFu);
                 if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &msg, sizeof(msg))) {
                     return abi::kErrPerm;
                 }
@@ -2881,7 +2905,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         return abi::kErrAgain;
     }
     abi::IpcMsg msg = svc.queue[svc.head % kServiceQueueCap];
-    msg.reserved = sqe.handle;
+    msg.reserved = (msg.reserved & 0xFFFF0000u) | (sqe.handle & 0xFFFFu);
     if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &msg, sizeof(msg))) {
         return abi::kErrPerm;
     }
@@ -5046,8 +5070,6 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kFork:
         case abi::OpCode::kExec:
         case abi::OpCode::kSigReturn:
-        case abi::OpCode::kReadFile:
-        case abi::OpCode::kWriteFile:
             return abi::kErrNotImpl;
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
@@ -5158,42 +5180,49 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& raw_sqe, bool* should_resch
     return res;
 }
 
-// Fuses a 3-SQE linked open -> read/write(SHM) -> close chain into a single
-// OpCode::kReadFile / OpCode::kWriteFile IPC to any server advertising supports_fused.
-bool try_fused_file_batch(Task* t, const abi::Sqe& s0, const abi::Sqe& s1, const abi::Sqe& s2,
-                          int32_t* out_r0, int32_t* out_r1, int32_t* out_r2,
+// Enqueues an entire linked kOpen -> (kRead|kWrite)* -> kClose SQE chain to a
+// batch-capable server in one go (standard Plan 9 ops, single client<->server round-trip).
+bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
+                          uint32_t* out_n, int32_t* out_res,
                           bool* should_resched, bool* retry_in_place) {
     *retry_in_place = false;
     if (t->chain_failed) return false;
+    if (t->batch_ready) {
+        const uint8_t n = t->batch_count;
+        for (uint8_t k = 0; k < n; ++k) out_res[k] = t->batch_results[k];
+        *out_n = n;
+        t->batch_count = 0;
+        t->batch_done = 0;
+        t->batch_ready = false;
+        return true;
+    }
+    if (avail < 2u) return false;
+    const abi::Sqe& s0 = sqes[0];
     if (static_cast<abi::OpCode>(s0.opcode) != abi::OpCode::kOpen ||
         (s0.flags & abi::kSqeFlagLink) == 0 || (s0.flags & abi::kSqeFlagLastFd) != 0) {
         return false;
     }
-    const auto op1 = static_cast<abi::OpCode>(s1.opcode);
-    const uint8_t need1 = abi::kSqeFlagShm | abi::kSqeFlagLink | abi::kSqeFlagLastFd;
-    if ((op1 != abi::OpCode::kRead && op1 != abi::OpCode::kWrite) || (s1.flags & need1) != need1) {
-        return false;
-    }
-    if (static_cast<abi::OpCode>(s2.opcode) != abi::OpCode::kClose ||
-        (s2.flags & abi::kSqeFlagLastFd) == 0 || (s2.flags & abi::kSqeFlagLink) != 0) {
-        return false;
-    }
-    const auto fused_op = (op1 == abi::OpCode::kRead) ? abi::OpCode::kReadFile : abi::OpCode::kWriteFile;
-    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(fused_op)) {
-        t->pending_ipc_done = false;
-        t->pending_ipc_op = 0;
-        const int32_t st = t->pending_ipc_status;
-        if (st >= 0) {
-            *out_r0 = 0;
-            *out_r1 = st;
-            *out_r2 = 0;
-        } else {
-            *out_r0 = st;
-            *out_r1 = st;
-            *out_r2 = st;
+
+    uint32_t n = 1;
+    const uint32_t limit = (avail < Task::kMaxIpcBatch) ? avail : static_cast<uint32_t>(Task::kMaxIpcBatch);
+    while (n < limit) {
+        const abi::Sqe& sk = sqes[n];
+        if ((sk.flags & abi::kSqeFlagLastFd) == 0) return false;
+        const auto opk = static_cast<abi::OpCode>(sk.opcode);
+        const bool is_linked = (sk.flags & abi::kSqeFlagLink) != 0;
+        if (opk == abi::OpCode::kClose) {
+            if (is_linked) return false;
+            ++n;
+            break;
         }
-        return true;
+        if (opk != abi::OpCode::kRead && opk != abi::OpCode::kWrite) return false;
+        if (!is_linked) return false;
+        ++n;
     }
+    if (n < 2u || static_cast<abi::OpCode>(sqes[n - 1u].opcode) != abi::OpCode::kClose) {
+        return false;
+    }
+
     if (s0.len == 0 || s0.len > 64) return false;
     char raw_path[65];
     if (!g_hal->copy_from_user(raw_path, static_cast<hal::VirtAddr>(s0.addr), s0.len)) return false;
@@ -5205,7 +5234,7 @@ bool try_fused_file_batch(Task* t, const abi::Sqe& s0, const abi::Sqe& s1, const
     int32_t best_svc = -1;
     size_t best_len = 0;
     for (size_t i = 0; i < kMaxServices; ++i) {
-        if (g_services[i].active && g_services[i].is_prefix && g_services[i].supports_fused &&
+        if (g_services[i].active && g_services[i].is_prefix && g_services[i].supports_batch &&
             g_services[i].remote_cpu == 0 && g_services[i].path_len > best_len &&
             (prefix_matches(norm_path, resolved_len, g_services[i].path, g_services[i].path_len) ||
              str_eq(norm_path, resolved_len, g_services[i].path))) {
@@ -5215,11 +5244,8 @@ bool try_fused_file_batch(Task* t, const abi::Sqe& s0, const abi::Sqe& s1, const
     }
     if (best_svc < 0) return false;
 
-    const uint32_t shm_id = static_cast<uint32_t>(s1.aux[0]);
-    if (!validate_shm_range(shm_id, s1.offset, s1.len)) return false;
-
     ServiceEndpoint& svc = g_services[best_svc];
-    if (svc.tail - svc.head >= kServiceQueueCap) {
+    if (kServiceQueueCap - (svc.tail - svc.head) < n) {
         *should_resched = true;
         *retry_in_place = true;
         return true;
@@ -5233,36 +5259,77 @@ bool try_fused_file_batch(Task* t, const abi::Sqe& s0, const abi::Sqe& s1, const
     }
     if (rel_len >= sizeof(abi::IpcMsg::data)) return false;
 
+    // Pre-build and validate all N standard IpcMsgs before touching svc.queue.
+    abi::IpcMsg msgs[Task::kMaxIpcBatch]{};
+    uint32_t shms_to_grant[Task::kMaxIpcBatch]{};
+    uint32_t shm_cnt = 0;
+
+    msgs[0].op = static_cast<uint32_t>(abi::OpCode::kOpen);
+    msgs[0].len = static_cast<uint32_t>(rel_len);
+    msgs[0].file_offset = s0.op_flags;
+    msgs[0].reserved = abi::kIpcFlagLink;
+    for (size_t k = 0; k < rel_len; ++k) msgs[0].data[k] = rel[k];
+    msgs[0].data[rel_len] = '\0';
+
+    for (uint32_t j = 1; j < n; ++j) {
+        const abi::Sqe& sj = sqes[j];
+        const auto opj = static_cast<abi::OpCode>(sj.opcode);
+        msgs[j].op = static_cast<uint32_t>(opj);
+        msgs[j].reserved = abi::kIpcFlagLastFid | ((j + 1u < n) ? abi::kIpcFlagLink : 0u);
+        if (opj == abi::OpCode::kRead) {
+            if ((sj.flags & abi::kSqeFlagShm) == 0) return false;
+            const uint32_t sid = static_cast<uint32_t>(sj.aux[0]);
+            if (!validate_shm_range(sid, sj.offset, sj.len)) return false;
+            msgs[j].len = sj.len;
+            msgs[j].shm_id = sid;
+            msgs[j].shm_offset = static_cast<uint32_t>(sj.offset);
+            msgs[j].file_offset = static_cast<uint32_t>(sj.aux[1]);
+            shms_to_grant[shm_cnt++] = sid;
+        } else if (opj == abi::OpCode::kWrite) {
+            if ((sj.flags & abi::kSqeFlagShm) != 0) {
+                const uint32_t sid = static_cast<uint32_t>(sj.aux[0]);
+                if (!validate_shm_range(sid, sj.offset, sj.len)) return false;
+                msgs[j].len = sj.len;
+                msgs[j].shm_id = sid;
+                msgs[j].shm_offset = static_cast<uint32_t>(sj.offset);
+                msgs[j].file_offset = static_cast<uint32_t>(sj.aux[1]);
+                shms_to_grant[shm_cnt++] = sid;
+            } else {
+                if (sj.len > sizeof(abi::IpcMsg::data)) return false;
+                if (sj.len > 0 && !g_hal->copy_from_user(msgs[j].data, static_cast<hal::VirtAddr>(sj.addr), sj.len)) {
+                    return false;
+                }
+                msgs[j].len = sj.len;
+                msgs[j].file_offset = static_cast<uint32_t>(sj.offset);
+            }
+        }
+    }
+
     svc.last_client_slot = g_current_idx;
-    shm_grant(svc.owner_task_idx, shm_id);
+    for (uint32_t s = 0; s < shm_cnt; ++s) shm_grant(svc.owner_task_idx, shms_to_grant[s]);
 
-    abi::IpcMsg msg{};
-    msg.req_id = g_next_req_id++;
-    msg.client_id = t->id;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
-    msg.op = static_cast<uint32_t>(fused_op);
-    msg.len = s1.len;
-    msg.shm_id = shm_id;
-    msg.shm_offset = static_cast<uint32_t>(s1.offset);
-    msg.file_offset = s0.op_flags;
-    msg.fid = static_cast<uint32_t>(rel_len);
-    for (size_t k = 0; k < rel_len; ++k) msg.data[k] = rel[k];
-    msg.data[rel_len] = '\0';
-
-    svc.queue[svc.tail % kServiceQueueCap] = msg;
-    ++svc.tail;
+    for (uint32_t j = 0; j < n; ++j) {
+        const uint32_t rid = g_next_req_id++;
+        msgs[j].req_id = rid;
+        msgs[j].client_id = t->id;
+        msgs[j].client_uid = t->uid;
+        msgs[j].client_gid = t->gid;
+        t->batch_req_ids[j] = rid;
+        t->batch_results[j] = 0;
+        svc.queue[svc.tail % kServiceQueueCap] = msgs[j];
+        ++svc.tail;
+    }
     wake_service_waiters(static_cast<uint32_t>(best_svc));
 
     t->state = TaskState::kBlocked;
     t->blocked_svc_idx = -1;
-    t->blocked_req_id = msg.req_id;
+    t->blocked_req_id = 0;
     t->blocked_req_owner = svc.owner_task_idx;
-    t->blocked_needs_reply = true;
+    t->blocked_needs_reply = false;
     t->blocked_xcore = false;
-    t->pending_ipc_done = false;
-    t->pending_ipc_op = static_cast<uint8_t>(fused_op);
-    t->pending_ipc_svc = static_cast<uint8_t>(best_svc);
+    t->batch_count = static_cast<uint8_t>(n);
+    t->batch_done = 0;
+    t->batch_ready = false;
     *should_resched = true;
     *retry_in_place = true;
     return true;
@@ -5281,22 +5348,25 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         Task* forked_child = nullptr;
         uint32_t fork_cq_idx = 0;
         while (k_ring->sq_head != k_ring->sq_tail && !should_resched) {
-            if (static_cast<uint32_t>(k_ring->sq_tail - k_ring->sq_head) >= 3u) {
-                const abi::Sqe s0 = k_ring->sq[k_ring->sq_head & k_ring->mask];
-                const abi::Sqe s1 = k_ring->sq[(k_ring->sq_head + 1u) & k_ring->mask];
-                const abi::Sqe s2 = k_ring->sq[(k_ring->sq_head + 2u) & k_ring->mask];
-                int32_t r0 = 0, r1 = 0, r2 = 0;
+            const uint32_t avail = static_cast<uint32_t>(k_ring->sq_tail - k_ring->sq_head);
+            if (avail >= 2u || t->batch_ready) {
+                abi::Sqe batch_sqes[Task::kMaxIpcBatch];
+                const uint32_t copy_n = (avail < Task::kMaxIpcBatch) ? avail : static_cast<uint32_t>(Task::kMaxIpcBatch);
+                for (uint32_t b = 0; b < copy_n; ++b) {
+                    batch_sqes[b] = k_ring->sq[(k_ring->sq_head + b) & k_ring->mask];
+                }
+                uint32_t bn = 0;
+                int32_t bres[Task::kMaxIpcBatch];
                 bool retry_batch = false;
-                if (try_fused_file_batch(t, s0, s1, s2, &r0, &r1, &r2, &should_resched, &retry_batch)) {
+                if (try_linked_ipc_batch(t, batch_sqes, copy_n, &bn, bres, &should_resched, &retry_batch)) {
                     if (retry_batch) break;
-                    k_ring->cq[k_ring->cq_tail & k_ring->mask] = abi::Cqe{.user_data = s0.user_data, .result = r0, .flags = 0};
-                    ++k_ring->cq_tail;
-                    k_ring->cq[k_ring->cq_tail & k_ring->mask] = abi::Cqe{.user_data = s1.user_data, .result = r1, .flags = 0};
-                    ++k_ring->cq_tail;
-                    k_ring->cq[k_ring->cq_tail & k_ring->mask] = abi::Cqe{.user_data = s2.user_data, .result = r2, .flags = 0};
-                    ++k_ring->cq_tail;
-                    k_ring->sq_head += 3u;
-                    processed += 3u;
+                    for (uint32_t b = 0; b < bn; ++b) {
+                        k_ring->cq[k_ring->cq_tail & k_ring->mask] =
+                            abi::Cqe{.user_data = batch_sqes[b].user_data, .result = bres[b], .flags = 0};
+                        ++k_ring->cq_tail;
+                    }
+                    k_ring->sq_head += bn;
+                    processed += bn;
                     continue;
                 }
             }
@@ -5422,20 +5492,18 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     uint32_t fork_local_idx = 0;
 
     for (uint32_t i = 0; i < pending && !should_resched; ++i) {
-        if (i + 3u <= pending) {
-            int32_t r0 = 0, r1 = 0, r2 = 0;
+        if (pending - i >= 2u || t->batch_ready) {
+            uint32_t bn = 0;
+            int32_t bres[Task::kMaxIpcBatch];
             bool retry_batch = false;
-            if (try_fused_file_batch(t, sq_local[i], sq_local[i + 1u], sq_local[i + 2u],
-                                     &r0, &r1, &r2, &should_resched, &retry_batch)) {
+            if (try_linked_ipc_batch(t, &sq_local[i], pending - i, &bn, bres, &should_resched, &retry_batch)) {
                 if (retry_batch) break;
-                cq_local[processed++] = abi::Cqe{.user_data = sq_local[i].user_data, .result = r0, .flags = 0};
-                ++hdr.cq_tail;
-                cq_local[processed++] = abi::Cqe{.user_data = sq_local[i + 1u].user_data, .result = r1, .flags = 0};
-                ++hdr.cq_tail;
-                cq_local[processed++] = abi::Cqe{.user_data = sq_local[i + 2u].user_data, .result = r2, .flags = 0};
-                ++hdr.cq_tail;
-                hdr.sq_head += 3u;
-                i += 2u;
+                for (uint32_t b = 0; b < bn; ++b) {
+                    cq_local[processed++] = abi::Cqe{.user_data = sq_local[i + b].user_data, .result = bres[b], .flags = 0};
+                    ++hdr.cq_tail;
+                }
+                hdr.sq_head += bn;
+                i += bn - 1u;
                 continue;
             }
         }
