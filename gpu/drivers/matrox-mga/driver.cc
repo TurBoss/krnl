@@ -1174,16 +1174,21 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t log2_w = log2_pow2(tex_w), log2_h = log2_pow2(tex_h);
     const uint32_t texwidth  = ((tex_w - 1u) << 18) | (((10u - log2_w - 8u) & 63u) << 9) | ((log2_w + 4u) & 63u);
     const uint32_t texheight = ((tex_h - 1u) << 18) | (((10u - log2_h - 8u) & 63u) << 9) | ((log2_h + 4u) & 63u);
+    // Exact G400 TEXCTL clamp bits from Mesa mgaregs.h: TMC_clampu_enable (bit 28), TMC_clampv_enable (bit 27).
     const uint32_t clamp_bits =
-        (((m->state_flags & abi::k3dStateTexClampU) != 0u) ? 0x00200000u : 0u) |
-        (((m->state_flags & abi::k3dStateTexClampV) != 0u) ? 0x00400000u : 0u);
+        (((m->state_flags & abi::k3dStateTexClampU) != 0u) ? 0x10000000u : 0u) |
+        (((m->state_flags & abi::k3dStateTexClampV) != 0u) ? 0x08000000u : 0u);
     const uint32_t texctl = 0x02000006u | 0x00000100u | clamp_bits | ((tex_w & 0x7FFu) << 9) | (is_g400 ? 0u : 0x20000000u);
     const uint32_t texfilter = ((m->state_flags & abi::k3dStateTexFilterLin) != 0u) ? 0x02100022u : 0x02100000u;
+    // Exact G400 TDUALSTAGE0 bits from Mesa mgaregs.h:
+    //   TD0_alpha_sel_mul (0xC0000000) = tex_alpha * diffuse_alpha
+    //   TD0_color_sel_mul (0x00600000), TD0_color_modbright_2x (0x00008000)
+    //   TD0_color_sel_add (0x00400000) | TD0_color_add_add (0x00020000)
     const uint32_t tdual = ((m->state_flags & abi::k3dStateTexAdd) != 0u)
-        ? 0x40600400u // G400 TDualStage GL_ADD (tex + diffuse)
+        ? 0xC0420000u // G400 TDualStage GL_ADD (tex + diffuse, alpha = tex * diff)
         : (((m->state_flags & abi::k3dStateTexMod2x) != 0u && (m->state_flags & abi::k3dStateBlendMul) == 0u)
-            ? 0x40680000u // G400 TDualStage GL_MODULATE * 2.0 (GL_RGB_SCALE=2)
-            : 0x40600000u); // G400 TDualStage GL_MODULATE
+            ? 0xC0608000u // G400 TDualStage GL_MODULATE * 2.0 (GL_RGB_SCALE=2)
+            : 0xC0600000u); // G400 TDualStage GL_MODULATE (tex * diffuse, alpha = tex * diff)
 
     const uint32_t z_cmp = mga_zmode_bits(m->state_flags);
     const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
@@ -1197,7 +1202,7 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         mga_emit(m, kMgaTexFilter, texfilter);
         mga_emit(m, kMgaTexBorder, 0x00000000u);
         mga_emit(m, kMgaTexOrg, is_g400 ? (tex_vram_off | 0x4u) : tex_vram_off);
-        mga_emit(m, kMgaTexOrg1, is_g400 ? (tex_vram_off | 0x4u) : tex_vram_off);
+        mga_emit(m, kMgaTexOrg1, is_g400 ? (tex_w * tex_h * 4u) : tex_vram_off);
         mga_emit(m, kMgaTexOrg2, 0u);
         mga_emit(m, kMgaTexOrg3, 0u);
         mga_emit(m, kMgaTexOrg4, 0u);
