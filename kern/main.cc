@@ -1701,7 +1701,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
-                     (t->caps & kCapConsole) != 0);
+                     (t->caps & kCapConsole) != 0) ||
+                    (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
+                     (t->caps & kCapBlk) != 0);
                 if (!dev_allowed) return abi::kErrPerm;
                 if (is_unbind) {
                     d.driver[0] = '\0';
@@ -2945,7 +2947,9 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
-                     (t->caps & kCapConsole) != 0);
+                     (t->caps & kCapConsole) != 0) ||
+                    (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
+                     (t->caps & kCapBlk) != 0);
                 if (!allowed) {
                     return abi::kErrPerm;
                 }
