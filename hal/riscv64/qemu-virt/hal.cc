@@ -48,7 +48,7 @@ constexpr uintptr_t kPlicBase = 0x0c000000;
 constexpr uint32_t kUartIrq = 10;
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L2[64] (64 GiB)
-constexpr size_t    kUserVirtSize = 2 * 1024 * 1024;       // 2 MiB per-process window (512 x 4 KiB)
+constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process VA space (dynamic Sv39 L0 PTs)
 constexpr size_t    kMaxAspaces = 16;
 
 uint32_t g_cpu_count = 1;
@@ -273,10 +273,37 @@ hal::AspaceId aspace_create() {
     return static_cast<hal::AspaceId>(slot + 1);
 }
 
+const hal::KernelCallbacks* g_callbacks = nullptr;
+
+uint64_t* walk_or_alloc_sv39_pte(size_t slot, hal::VirtAddr va, bool allocate) {
+    const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
+    const size_t l1_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
+    const size_t l0_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
+    if (l1_idx == 0) return &g_aspace_l0[slot][l0_idx];
+    uint64_t& l1e = g_aspace_l1[slot][l1_idx];
+    if ((l1e & kPteV) == 0) {
+        if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
+        const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
+        if (pt_pa == 0) return nullptr;
+        auto* p = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(pt_pa));
+        for (size_t i = 0; i < 512; ++i) p[i] = 0;
+        l1e = make_pte(static_cast<uintptr_t>(pt_pa), kPteV);
+    }
+    auto* l0 = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>((l1e >> 10) << 12));
+    return &l0[l0_idx];
+}
+
 void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_l0[slot][i] = 0;
+    for (size_t d = 1; d < 512; ++d) {
+        if ((g_aspace_l1[slot][d] & kPteV) != 0) {
+            const hal::PhysAddr pt_pa = static_cast<hal::PhysAddr>((g_aspace_l1[slot][d] >> 10) << 12);
+            g_aspace_l1[slot][d] = 0;
+            if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pt_pa);
+        }
+    }
     g_aspace_used[slot] = false;
     for (size_t c = 0; c < hal::kMaxCpus; ++c) {
         if (g_loaded_aspace[c] == aspace) g_loaded_aspace[c] = 0xFFFFFFFFu;
@@ -285,15 +312,34 @@ void aspace_destroy(hal::AspaceId aspace) {
     asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
 }
 
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    if (aspace == 0 || aspace > kMaxAspaces) return false;
+    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace - 1, va, false);
+    if (!pte_ptr || (*pte_ptr & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
+    const uint64_t pte = *pte_ptr;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>((pte >> 10) << 12);
+    if (out_flags) {
+        uint32_t f = 0;
+        if (pte & kPteR) f |= hal::kMapRead;
+        if (pte & kPteW) f |= hal::kMapWrite;
+        if (pte & kPteX) f |= hal::kMapExec;
+        *out_flags = f;
+    }
+    return true;
+}
+
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
-    const size_t slot = aspace - 1, idx = (va - kUserVirtBase) >> 12;
+    const size_t slot = aspace - 1;
     const uint64_t asid = aspace;
+    uint64_t* pte_ptr = walk_or_alloc_sv39_pte(slot, va, flags != 0);
+    if (!pte_ptr) return (flags == 0);
     if (flags == 0) {
-        g_aspace_l0[slot][idx] = 0;
+        *pte_ptr = 0;
         asm volatile("sfence.vma %0, %1" : : "r"(va), "r"(asid) : "memory");
         return true;
     }
@@ -303,7 +349,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (flags & hal::kMapWrite) pte_flags |= kPteW;
     if (flags & hal::kMapExec)  pte_flags |= kPteX;
 
-    g_aspace_l0[slot][idx] = make_pte(static_cast<uintptr_t>(pa), pte_flags);
+    *pte_ptr = make_pte(static_cast<uintptr_t>(pa), pte_flags);
     asm volatile("sfence.vma %0, %1" : : "r"(va), "r"(asid) : "memory");
     return true;
 }
@@ -346,7 +392,9 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const hal::AspaceId aspace = g_loaded_aspace[cpu];
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t pte = g_aspace_l0[aspace - 1][(va - kUserVirtBase) >> 12];
+    const uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace - 1, va & ~0xFFFULL, false);
+    if (!pte_ptr) return false;
+    const uint64_t pte = *pte_ptr;
     constexpr uint64_t kReq = (1ULL << 0) | (1ULL << 4); // V | U
     if ((pte & kReq) != kReq) return false;
     if (write && (pte & (1ULL << 2)) == 0) return false; // W
@@ -397,7 +445,7 @@ struct TrapFrame {
 };
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
-const hal::KernelCallbacks* g_callbacks = nullptr;
+// g_callbacks declared above for dynamic Sv39 PT allocation.
 TrapFrame* g_current_task[hal::kMaxCpus]{};
 hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
 alignas(16) const uint8_t g_zero_fpu[544]{};
@@ -689,6 +737,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .aspace_query_page = aspace_query_page,
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);

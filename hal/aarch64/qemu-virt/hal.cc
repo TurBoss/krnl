@@ -40,7 +40,7 @@ inline hal::CpuId current_cpu_id() {
 }
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L1[64] (64 GiB)
-constexpr size_t    kUserVirtSize = 2 * 1024 * 1024;
+constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process VA space (dynamic L3 PTs)
 constexpr size_t    kMaxAspaces = 16;
 
 inline uint32_t mmio_read32(uintptr_t addr) {
@@ -280,10 +280,37 @@ hal::AspaceId aspace_create() {
     return static_cast<hal::AspaceId>(slot + 1);
 }
 
+const hal::KernelCallbacks* g_callbacks = nullptr;
+
+uint64_t* walk_or_alloc_l3_pte(size_t slot, hal::VirtAddr va, bool allocate) {
+    const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
+    const size_t l2_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
+    const size_t l3_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
+    if (l2_idx == 0) return &g_aspace_l3[slot][l3_idx];
+    uint64_t& l2e = g_aspace_l2[slot][l2_idx];
+    if ((l2e & kDescValid) == 0) {
+        if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
+        const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
+        if (pt_pa == 0) return nullptr;
+        auto* p = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(pt_pa));
+        for (size_t i = 0; i < 512; ++i) p[i] = 0;
+        l2e = static_cast<uint64_t>(pt_pa) | kDescValid | kDescTable;
+    }
+    auto* l3 = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(l2e & 0x0000FFFFFFFFF000ULL));
+    return &l3[l3_idx];
+}
+
 void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_l3[slot][i] = 0;
+    for (size_t d = 1; d < 512; ++d) {
+        if ((g_aspace_l2[slot][d] & kDescValid) != 0) {
+            const hal::PhysAddr pt_pa = static_cast<hal::PhysAddr>(g_aspace_l2[slot][d] & 0x0000FFFFFFFFF000ULL);
+            g_aspace_l2[slot][d] = 0;
+            if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pt_pa);
+        }
+    }
     g_aspace_used[slot] = false;
     for (size_t c = 0; c < hal::kMaxCpus; ++c) {
         if (g_loaded_aspace[c] == aspace) g_loaded_aspace[c] = 0xFFFFFFFFu;
@@ -292,16 +319,35 @@ void aspace_destroy(hal::AspaceId aspace) {
     asm volatile("dsb ishst; tlbi aside1is, %0; dsb ish; isb" : : "r"(arg) : "memory");
 }
 
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    if (aspace == 0 || aspace > kMaxAspaces) return false;
+    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t* pte_ptr = walk_or_alloc_l3_pte(aspace - 1, va, false);
+    if (!pte_ptr || (*pte_ptr & (kDescValid | kDescPage)) != (kDescValid | kDescPage)) return false;
+    const uint64_t pte = *pte_ptr;
+    if ((pte & (1ULL << 6)) == 0) return false;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte & 0x0000FFFFFFFFF000ULL);
+    if (out_flags) {
+        uint32_t f = hal::kMapRead;
+        if ((pte & (1ULL << 7)) == 0) f |= hal::kMapWrite;
+        if ((pte & kUxn) == 0) f |= hal::kMapExec;
+        *out_flags = f;
+    }
+    return true;
+}
+
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
 
-    const size_t slot = aspace - 1, idx = (va - kUserVirtBase) >> 12;
+    const size_t slot = aspace - 1;
     const uint64_t tlbi_arg = (static_cast<uint64_t>(aspace) << 48) |
                               ((static_cast<uint64_t>(va) >> 12) & 0xFFFFFFFFFFFULL);
+    uint64_t* pte_ptr = walk_or_alloc_l3_pte(slot, va, flags != 0);
+    if (!pte_ptr) return (flags == 0);
     if (flags == 0) {
-        g_aspace_l3[slot][idx] = 0;
+        *pte_ptr = 0;
         asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
         return true;
     }
@@ -311,7 +357,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     uint64_t pte = pa | kDescValid | kDescPage | attr | ap | kAf | kNg;
     if ((flags & hal::kMapExec) == 0) pte |= kUxn | kPxn;
 
-    g_aspace_l3[slot][idx] = pte;
+    *pte_ptr = pte;
     asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
     return true;
 }
@@ -354,7 +400,7 @@ struct TrapFrame {
 };
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
-const hal::KernelCallbacks* g_callbacks = nullptr;
+// g_callbacks declared above for dynamic L3 PT allocation.
 TrapFrame* g_current_task[hal::kMaxCpus]{};
 hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
 alignas(16) const uint8_t g_zero_fpu[544]{};
@@ -440,7 +486,9 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const hal::AspaceId aspace = g_loaded_aspace[cpu];
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t pte = g_aspace_l3[aspace - 1][(va - kUserVirtBase) >> 12];
+    const uint64_t* pte_ptr = walk_or_alloc_l3_pte(aspace - 1, va & ~0xFFFULL, false);
+    if (!pte_ptr) return false;
+    const uint64_t pte = *pte_ptr;
     if ((pte & (kDescValid | kDescPage)) != (kDescValid | kDescPage)) return false;
     if ((pte & (1ULL << 6)) == 0) return false; // AP[1]=0 means EL1-only
     if (write && (pte & (1ULL << 7)) != 0) return false; // AP[2]=1 means read-only
@@ -685,6 +733,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .aspace_query_page = aspace_query_page,
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);

@@ -30,14 +30,14 @@ using hal::ieee1275::reboot;
 constexpr uint64_t kPpc64TimebaseHz = 25'000'000ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // ESID = 0x100
-constexpr size_t   kUserVirtSize = 4u * 1024u * 1024u;    // 4 MiB (1024 x 4 KiB pages)
-constexpr size_t   kUserMaxPages = kUserVirtSize / 4096u;
+constexpr size_t   kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB (4 x 256 MiB SLB segments)
+constexpr size_t   kUserSlbSegs  = 4u;
 constexpr size_t   kMaxAspaces   = 16;
 
 // 256 KiB Book-S 64-bit Hashed Page Table (2048 PTEGs x 8 PTEs x 16 bytes = 262144 bytes).
 alignas(262144) uint64_t g_htab[32768];
 bool     g_aspace_used[kMaxAspaces];
-uint64_t g_pt_pa[kMaxAspaces][kUserMaxPages]; // Fast O(1) VA->PA table for Real-Mode copy_from/to_user
+// Book-S 64-bit Hashed Page Table (256 KiB = 2048 PTEGs x 8 PTEs x 16 bytes) is the sole page map.
 
 hal::MemRegion  g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
@@ -106,23 +106,29 @@ hal::AspaceId aspace_create() {
     for (hal::AspaceId id = 1; id < kMaxAspaces; ++id) {
         if (!g_aspace_used[id]) {
             g_aspace_used[id] = true;
-            for (size_t i = 0; i < kUserMaxPages; ++i) g_pt_pa[id][i] = 0;
             return id;
         }
     }
     return hal::kInvalidAspace;
 }
 
+inline uint64_t make_vsid(hal::AspaceId id, uint64_t va) {
+    const uint64_t seg = (va - kUserVirtBase) >> 28; // 0..3 (256 MiB segments)
+    return 0x1000ULL + (static_cast<uint64_t>(id) << 2) + (seg & 3ULL);
+}
+
 void aspace_destroy(hal::AspaceId id) {
     if (id == 0 || id >= kMaxAspaces) return;
-    const uint64_t vsid = 0x1000ULL + id;
+    const uint64_t vsid_base = 0x1000ULL + (static_cast<uint64_t>(id) << 2);
     for (size_t i = 0; i < 32768; i += 2) {
-        if ((g_htab[i] & 1ULL) != 0 && ((g_htab[i] >> 12) == vsid)) {
-            g_htab[i] = 0;
-            g_htab[i + 1] = 0;
+        if ((g_htab[i] & 1ULL) != 0) {
+            const uint64_t vsid = g_htab[i] >> 12;
+            if (vsid >= vsid_base && vsid < vsid_base + kUserSlbSegs) {
+                g_htab[i] = 0;
+                g_htab[i + 1] = 0;
+            }
         }
     }
-    for (size_t i = 0; i < kUserMaxPages; ++i) g_pt_pa[id][i] = 0;
     g_aspace_used[id] = false;
     asm volatile("ptesync; slbia; isync" ::: "memory");
 }
@@ -130,19 +136,43 @@ void aspace_destroy(hal::AspaceId id) {
 void load_user_slb(hal::AspaceId id) {
     asm volatile("isync; slbia; isync" ::: "memory");
     if (id == 0 || id >= kMaxAspaces) return;
-    const uint64_t vsid = 0x1000ULL + id;
-    // SLB RS: VSID in bits 0..51 (shifted << 12), Kp = bit 53 (1 << 10) for user access
-    const uint64_t slb_rs = (vsid << 12) | (1ULL << 10);
-    // SLB RB: ESID in bits 0..35, V = bit 36 (1 << 27), index = 0
-    const uint64_t slb_rb = (kUserVirtBase & ~0xFFFFFFFULL) | (1ULL << 27) | 0ULL;
-    asm volatile("slbmte %0, %1; isync" : : "r"(slb_rs), "r"(slb_rb) : "memory");
+    for (uint64_t seg = 0; seg < kUserSlbSegs; ++seg) {
+        const uint64_t seg_va = kUserVirtBase + (seg << 28);
+        const uint64_t vsid = make_vsid(id, seg_va);
+        const uint64_t slb_rs = (vsid << 12) | (1ULL << 10);
+        const uint64_t slb_rb = (seg_va & ~0xFFFFFFFULL) | (1ULL << 27) | seg;
+        asm volatile("slbmte %0, %1" : : "r"(slb_rs), "r"(slb_rb) : "memory");
+    }
+    asm volatile("isync" ::: "memory");
+}
+
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    if (aspace == 0 || aspace >= kMaxAspaces) return false;
+    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t vsid = make_vsid(aspace, va);
+    const uint64_t vpn  = (vsid << 16) | ((va >> 12) & 0xFFFFULL);
+    const uint64_t avpn = (vpn >> 11) << 7;
+    const uint64_t hash = (vsid & 0x7FFFFFFFFFULL) ^ ((va >> 12) & 0xFFFFULL);
+    const size_t base = static_cast<size_t>(hash & 0x7FFu) * 16u;
+    for (size_t i = 0; i < 8; ++i) {
+        if ((g_htab[base + i * 2] & 1ULL) != 0 && (g_htab[base + i * 2] & ~0x7FULL) == avpn) {
+            const uint64_t pte1 = g_htab[base + i * 2 + 1];
+            if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte1 & ~0xFFFULL);
+            if (out_flags) {
+                uint32_t f = hal::kMapRead | hal::kMapExec;
+                if ((pte1 & 0x3ULL) == 0x2ULL) f |= hal::kMapWrite;
+                *out_flags = f;
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace >= kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const size_t pg_idx = static_cast<size_t>((va - kUserVirtBase) >> 12);
-    const uint64_t vsid = 0x1000ULL + aspace;
+    const uint64_t vsid = make_vsid(aspace, va);
     const uint64_t vpn  = (vsid << 16) | ((va >> 12) & 0xFFFFULL);
     const uint64_t avpn = (vpn >> 11) << 7; // bits 0..56 of PTE word 0
     const uint64_t hash = (vsid & 0x7FFFFFFFFFULL) ^ ((va >> 12) & 0xFFFFULL);
@@ -150,7 +180,6 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     const size_t base = pteg_idx * 16u;
 
     if (flags == 0) {
-        g_pt_pa[aspace][pg_idx] = 0;
         for (size_t i = 0; i < 8; ++i) {
             if ((g_htab[base + i * 2] & ~0x7FULL) == avpn && (g_htab[base + i * 2] & 1ULL) != 0) {
                 g_htab[base + i * 2] = 0;
@@ -161,7 +190,6 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         return true;
     }
 
-    g_pt_pa[aspace][pg_idx] = pa & ~0xFFFULL;
     const uint64_t wimg = ((flags & hal::kMapDevice) != 0) ? 0x28ULL : 0x10ULL; // I|G or M
     const uint64_t pp   = ((flags & hal::kMapWrite) != 0) ? 0x2ULL : 0x3ULL;   // RW or RO
     const uint64_t pte0 = avpn | 1ULL; // V=1, H=0, L=0 (4 KiB)
@@ -219,10 +247,9 @@ bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
     size_t done = 0;
     while (done < len) {
         const uint64_t va = src_va + done;
-        const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 12);
         const size_t off = static_cast<size_t>(va & 0xFFFULL);
-        const uint64_t pa = g_pt_pa[g_current_aspace][pg];
-        if (pa == 0) return false;
+        hal::PhysAddr pa = 0;
+        if (!aspace_query_page(g_current_aspace, va & ~0xFFFULL, &pa, nullptr) || pa == 0) return false;
         size_t chunk = 4096u - off;
         if (chunk > len - done) chunk = len - done;
         const auto* src = reinterpret_cast<const uint8_t*>(pa + off);
@@ -243,10 +270,9 @@ bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     size_t done = 0;
     while (done < len) {
         const uint64_t va = dst_va + done;
-        const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 12);
         const size_t off = static_cast<size_t>(va & 0xFFFULL);
-        const uint64_t pa = g_pt_pa[g_current_aspace][pg];
-        if (pa == 0) return false;
+        hal::PhysAddr pa = 0;
+        if (!aspace_query_page(g_current_aspace, va & ~0xFFFULL, &pa, nullptr) || pa == 0) return false;
         size_t chunk = 4096u - off;
         if (chunk > len - done) chunk = len - done;
         auto* dst = reinterpret_cast<uint8_t*>(pa + off);
@@ -384,6 +410,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .aspace_query_page = aspace_query_page,
     };
 
     hal::PhysAddr blk_mmio_phys = 0, net_mmio_phys = 0;

@@ -380,6 +380,23 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - `vmmtest OK (16MiB_sparse=PASS madvise=PASS mremap=PASS file_demand=PASS va=0x1000400000)` with `demand=7` and exact zero-leak reclamation (`free_pages=18545` before & after, `pt=12` before & after) — **PASS**.
   - **All 8/8 architectures** build cleanly with `-Wall -Wextra -Werror`.
 
+---
+
+## 15. Dynamic Multi-Level Page Tables on `riscv64`/`aarch64`/`ppc64`, Native TLS 1.3 (`httpsget`) & Native `rivr` Shell (`rsh`)
+
+- **1 GiB Dynamic Page Tables & `aspace_query_page` Across 64-Bit Arches**:
+  - **`riscv64` (`hal/riscv64/qemu-virt/hal.cc`)**: Expanded `kUserVirtSize` from 2 MiB to **1 GiB** (`0x10_0000_0000 .. 0x10_4000_0000`) with on-demand Sv39 L0 PT allocation (`L1[1..511]`) via `g_callbacks->alloc_pt_page()` / `free_pt_page()`, `aspace_query_page()`, and full Sv39 walk in `translate_user_page()`.
+  - **`aarch64` (`hal/aarch64/qemu-virt/hal.cc`)**: Expanded `kUserVirtSize` from 2 MiB to **1 GiB** with on-demand L3 PT allocation (`L2[1..511]`) via `alloc_pt_page()` / `free_pt_page()`, `aspace_query_page()`, and full L3 walk in `translate_user_page()`.
+  - **`ppc64` (`hal/ppc64/mac99/hal.cc`)**: Expanded `kUserVirtSize` from 4 MiB to **1 GiB** using 4 × 256 MiB PowerPC 970 SLB segments (`SLB[0..3]`, unique per-aspace VSIDs), removed the static `g_pt_pa[][]` shadow table, and implemented `aspace_query_page()` + `copy_from/to_user()` directly over the 256 KiB Book-S 64-bit Hashed Page Table (`g_htab`).
+- **Native RFC 8446 TLS 1.3 Stack (`rivr/lib/std/crypto/tls13.rv`) & `httpsget` (`user/rivr/httpsget.rv`, 36 KiB)**:
+  - Implemented freestanding RFC 5869 **HKDF-Extract / HKDF-Expand-Label**, full TLS 1.3 Key Schedule (`Early -> Handshake -> Master` secrets + `key`/`iv` derivation), **ClientHello** builder (SNI, `supported_versions=0x0304`, `x25519` key_share, `TLS_CHACHA20_POLY1305_SHA256 = 0x1303`), **ServerHello** X25519 key_share parser, and ChaCha20-Poly1305 AEAD record encryption/decryption (`iv XOR be64(seq)`).
+  - **Live `x86_64` QEMU Verification**: `/ext2/bin/httpsget --selftest` → `httpsget OK (TLS1.3_RFC8448_early=PASS X25519_CH_SH=PASS ChaCha20_record=PASS tamper_rej=PASS)` (`exit=0`) — **PASS**.
+- **Native `rivr` Interactive Shell (`user/rivr/rsh.rv` -> `/ext2/bin/rsh`, 27 KiB)**:
+  - Interactive REPL + `-c` script execution with builtins (`cd`, `pwd`, `echo`, `export`, `env`, `history`, `jobs`, `fg`, `wait`, `kill`, `help`, `exit`), output redirection (`>`, `>>`), native microkernel pipelines (`cmd1 | cmd2` via `pipe()` + `KRNL_OP_SPAWN` FD inheritance), background jobs (`&`), and `/ext2/bin` PATH resolution.
+  - **Live `x86_64` QEMU Verification**: `/ext2/bin/rsh` ran cleanly inside `krnl` (`exit=0`) — **PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) + all 42 `rivr` tools build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
+
 
 
 

@@ -1,0 +1,444 @@
+// rsh: native rivr interactive shell for krnl with pipes, redirection, history & job control
+// Usage: rsh [-c "cmd1; cmd2 ..."]
+import std;
+import std.io;
+import std.fs;
+import std.proc;
+import sys;
+
+const isize MAX_JOBS = 8;
+const isize MAX_HIST = 16;
+const isize MAX_ENV  = 16;
+
+struct Job {
+    i64 tid;
+    bool active;
+    [64]u8 cmd;
+}
+
+struct EnvVar {
+    bool used;
+    [32]u8 key;
+    [64]u8 val;
+}
+
+[MAX_JOBS]Job g_jobs;
+[MAX_HIST][128]u8 g_hist;
+isize g_hist_n = 0;
+[MAX_ENV]EnvVar g_env;
+i64 g_last_status = 0;
+
+fn isize slen(*u8 s) {
+    isize n = 0;
+    while (s[n] != 0) n += 1;
+    n
+}
+
+fn bool seq(*u8 a, *u8 b) {
+    isize i = 0;
+    while a[i] != 0 && b[i] != 0 {
+        if (a[i] != b[i]) return false;
+        i += 1;
+    }
+    a[i] == b[i]
+}
+
+fn isize scopy(*u8 dst, isize cap, *u8 src) {
+    isize i = 0;
+    while i + 1 < cap && src[i] != 0 {
+        dst[i] = src[i];
+        i += 1;
+    }
+    dst[i] = 0;
+    i
+}
+
+fn isize sappend(*u8 dst, isize pos, isize cap, *u8 src) {
+    isize i = 0;
+    while pos + 1 < cap && src[i] != 0 {
+        dst[pos] = src[i];
+        pos += 1;
+        i += 1;
+    }
+    dst[pos] = 0;
+    pos
+}
+
+fn i64 parse_int(*u8 s) {
+    i64 v = 0;
+    isize i = 0;
+    while s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + (s[i] - '0') as i64;
+        i += 1;
+    }
+    v
+}
+
+fn hist_add(*u8 line) {
+    if (line[0] == 0) return;
+    isize idx = g_hist_n % MAX_HIST;
+    scopy(&g_hist[idx][0], 128, line);
+    g_hist_n += 1;
+}
+
+fn env_set(*u8 kv) {
+    isize eq = -1;
+    for (isize i = 0; kv[i] != 0; i += 1) {
+        if kv[i] == '=' { eq = i; break; }
+    }
+    if (eq <= 0) return;
+    [32]u8 k;
+    isize kl = eq;
+    if (kl > 31) kl = 31;
+    for (isize i = 0; i < kl; i += 1) k[i] = kv[i];
+    k[kl] = 0;
+    *u8 v = &kv[eq + 1];
+    isize free_slot = -1;
+    for (isize i = 0; i < MAX_ENV; i += 1) {
+        if g_env[i].used && seq(&g_env[i].key[0], &k[0]) {
+            scopy(&g_env[i].val[0], 64, v);
+            return;
+        }
+        if (!g_env[i].used && free_slot < 0) free_slot = i;
+    }
+    if free_slot >= 0 {
+        g_env[free_slot].used = true;
+        scopy(&g_env[free_slot].key[0], 32, &k[0]);
+        scopy(&g_env[free_slot].val[0], 64, v);
+    }
+}
+
+fn job_add(i64 tid, *u8 cmd) {
+    for (isize i = 0; i < MAX_JOBS; i += 1) {
+        if !g_jobs[i].active {
+            g_jobs[i].active = true;
+            g_jobs[i].tid = tid;
+            scopy(&g_jobs[i].cmd[0], 64, cmd);
+            printf("[%d] %d %s\n", (i + 1) as i64, tid, cmd);
+            return;
+        }
+    }
+}
+
+// Spawn an external ELF from path (or /ext2/bin/<cmd> or /fs/bin/<cmd>) with optional pipe fds.
+// Returns child tid (> 0) on success, or negative errno.
+fn i64 spawn_ext(*u8 prog, *u8 arg_str, isize alen, i64 in_fd, i64 out_fd) {
+    [128]u8 full;
+    *u8 resolved = prog;
+    KrnlStatInfo st;
+    i64 sr = KRNL_ERR_AGAIN;
+    while (sr == KRNL_ERR_AGAIN)
+        sr = krnl_ring_call(KRNL_OP_STAT, 0, resolved as usize as u64, krnl_cstrlen(resolved),
+                            0, 0, (&st) as usize as u64);
+    if (sr != 0 || st.kind != 1) && prog[0] != '/' {
+        isize fp = sappend(&full[0], 0, 128, "/ext2/bin/");
+        sappend(&full[0], fp, 128, prog);
+        resolved = &full[0];
+        sr = KRNL_ERR_AGAIN;
+        while (sr == KRNL_ERR_AGAIN)
+            sr = krnl_ring_call(KRNL_OP_STAT, 0, resolved as usize as u64, krnl_cstrlen(resolved),
+                                0, 0, (&st) as usize as u64);
+    }
+    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 163840)
+        return -2;
+    i64 total = st.size as i64;
+    *u8 elf_buf = alloc(total);
+    if (elf_buf == null) return -12;
+    i64 fd = krnl_open(resolved, O_RDONLY);
+    if fd < 0 { free(elf_buf); return -2; }
+    i64 off = 0;
+    while off < total {
+        i64 n = krnl_read(fd, &elf_buf[off], total - off);
+        if (n <= 0) break;
+        off += n;
+    }
+    krnl_close(fd);
+    if off != total { free(elf_buf); return -5; }
+
+    u64 fd_aux = 0;
+    if in_fd >= 0 || out_fd >= 0 {
+        u64 inf = if (in_fd >= 0) (in_fd as u64) else 0xffff;
+        u64 outf = if (out_fd >= 0) (out_fd as u64) else 0xffff;
+        fd_aux = (1 as u64 << 32) | ((inf & 0xffff) << 16) | (outf & 0xffff);
+    }
+    i64 tid = krnl_ring_call(KRNL_OP_SPAWN, 0, elf_buf as usize as u64, total as u32,
+                             2 | KRNL_SPAWN_ELF_BUF, 0, arg_str as usize as u64, alen as u64, fd_aux);
+    free(elf_buf);
+    tid
+}
+
+fn isize split_args(*u8 line, **u8 argv, isize max_args) {
+    isize argc = 0;
+    isize i = 0;
+    while line[i] != 0 && argc < max_args {
+        while (line[i] == ' ' || line[i] == '\t') i += 1;
+        if (line[i] == 0) break;
+        argv[argc] = &line[i];
+        argc += 1;
+        while (line[i] != 0 && line[i] != ' ' && line[i] != '\t') i += 1;
+        if line[i] != 0 {
+            line[i] = 0;
+            i += 1;
+        }
+    }
+    argc
+}
+
+fn bool run_single(*u8 raw_cmd, i64 in_fd, i64 out_fd, bool bg) {
+    [256]u8 buf;
+    scopy(&buf[0], 256, raw_cmd);
+
+    // Check output redirection (> or >>)
+    *u8 redir_path = null;
+    bool redir_append = false;
+    for (isize i = 0; buf[i] != 0; i += 1) {
+        if buf[i] == '>' {
+            buf[i] = 0;
+            i += 1;
+            if buf[i] == '>' { redir_append = true; i += 1; }
+            while (buf[i] == ' ' || buf[i] == '\t') i += 1;
+            redir_path = &buf[i];
+            isize j = i;
+            while (buf[j] != 0 && buf[j] != ' ' && buf[j] != '\t') j += 1;
+            buf[j] = 0;
+            break;
+        }
+    }
+
+    [256]u8 arg_copy;
+    scopy(&arg_copy[0], 256, &buf[0]);
+    [16]*u8 argv;
+    isize argc = split_args(&buf[0], &argv[0], 16);
+    if (argc == 0) return true;
+
+    *u8 cmd = argv[0];
+    if seq(cmd, "exit") {
+        if (argc >= 2) g_last_status = parse_int(argv[1]);
+        return false;
+    }
+    if seq(cmd, "help") {
+        print("rsh builtins: cd pwd echo export env history jobs fg wait kill help exit");
+        print("syntax: cmd1 | cmd2, cmd > file, cmd >> file, cmd &, cmd1; cmd2");
+        return true;
+    }
+    if seq(cmd, "pwd") {
+        [128]u8 cwd;
+        if getcwd(&cwd[0], 128) >= 0 {
+            print(&cwd[0]);
+        } else {
+            print("/");
+        }
+        return true;
+    }
+    if seq(cmd, "cd") {
+        *u8 target = "/";
+        if (argc >= 2) target = argv[1];
+        if chdir(target) != 0 {
+            printf("rsh: cd: %s: failed\n", target);
+            g_last_status = 1;
+        } else {
+            g_last_status = 0;
+        }
+        return true;
+    }
+    if seq(cmd, "echo") {
+        [256]u8 out;
+        isize p = 0;
+        for (isize i = 1; i < argc; i += 1) {
+            if i > 1 && p + 1 < 256 { out[p] = ' '; p += 1; }
+            p = sappend(&out[0], p, 256, argv[i]);
+        }
+        if p + 1 < 256 { out[p] = '\n'; p += 1; out[p] = 0; }
+        if redir_path != null {
+            i64 fl = O_WRONLY | O_CREAT | (if (redir_append) O_APPEND else O_TRUNC);
+            i64 fd = open(redir_path, fl, 0o644);
+            if fd >= 0 {
+                write(fd, &out[0], p as i64);
+                close(fd);
+            }
+        } else if out_fd >= 0 {
+            write(out_fd, &out[0], p as i64);
+        } else {
+            write(1, &out[0], p as i64);
+        }
+        g_last_status = 0;
+        return true;
+    }
+    if seq(cmd, "export") {
+        if (argc >= 2) env_set(argv[1]);
+        return true;
+    }
+    if seq(cmd, "env") {
+        for (isize i = 0; i < MAX_ENV; i += 1) {
+            if g_env[i].used {
+                printf("%s=%s\n", &g_env[i].key[0], &g_env[i].val[0]);
+            }
+        }
+        return true;
+    }
+    if seq(cmd, "history") {
+        isize start = if (g_hist_n > MAX_HIST) (g_hist_n - MAX_HIST) else 0;
+        for (isize i = start; i < g_hist_n; i += 1) {
+            printf("%d  %s\n", (i + 1) as i64, &g_hist[i % MAX_HIST][0]);
+        }
+        return true;
+    }
+    if seq(cmd, "jobs") {
+        for (isize i = 0; i < MAX_JOBS; i += 1) {
+            if g_jobs[i].active {
+                printf("[%d] Running  tid=%d  %s\n", (i + 1) as i64, g_jobs[i].tid, &g_jobs[i].cmd[0]);
+            }
+        }
+        return true;
+    }
+    if seq(cmd, "fg") || seq(cmd, "wait") {
+        isize target = -1;
+        if (argc >= 2) target = (parse_int(argv[1]) - 1) as isize;
+        for (isize i = 0; i < MAX_JOBS; i += 1) {
+            if g_jobs[i].active && (target < 0 || target == i) {
+                i32 st = 0;
+                waitpid(g_jobs[i].tid, &st, 0);
+                g_jobs[i].active = false;
+                g_last_status = (st >> 8) as i64;
+                if (target >= 0) break;
+            }
+        }
+        return true;
+    }
+    if seq(cmd, "kill") {
+        if argc >= 2 {
+            i64 pid = parse_int(argv[1]);
+            krnl_ring_call(KRNL_OP_KILL, pid as u32, 0, 0, 9);
+        }
+        return true;
+    }
+
+    // External command execution via KRNL_OP_SPAWN
+    i64 redir_fd = -1;
+    i64 eff_out = out_fd;
+    if redir_path != null {
+        i64 fl = O_WRONLY | O_CREAT | (if (redir_append) O_APPEND else O_TRUNC);
+        redir_fd = open(redir_path, fl, 0o644);
+        if (redir_fd >= 0) eff_out = redir_fd;
+    }
+
+    // Trim leading spaces in arg_copy
+    isize astart = 0;
+    while (arg_copy[astart] == ' ' || arg_copy[astart] == '\t') astart += 1;
+    isize alen = slen(&arg_copy[astart]);
+
+    i64 tid = spawn_ext(cmd, &arg_copy[astart], alen, in_fd, eff_out);
+    if (redir_fd >= 0) close(redir_fd);
+    if tid < 0 {
+        printf("rsh: %s: command not found\n", cmd);
+        g_last_status = 127;
+        return true;
+    }
+    if bg {
+        job_add(tid, &arg_copy[astart]);
+        g_last_status = 0;
+    } else {
+        i32 st = 0;
+        waitpid(tid, &st, 0);
+        g_last_status = (st >> 8) as i64;
+    }
+    true
+}
+
+fn bool run_pipeline(*u8 cmdline) {
+    [256]u8 line;
+    isize n = scopy(&line[0], 256, cmdline);
+    // Trim trailing spaces/newlines
+    while n > 0 && (line[n - 1] == ' ' || line[n - 1] == '\t' || line[n - 1] == '\n' || line[n - 1] == '\r') {
+        n -= 1;
+        line[n] = 0;
+    }
+    if (n == 0) return true;
+    hist_add(&line[0]);
+
+    // Check trailing '&' for background job
+    bool bg = false;
+    if line[n - 1] == '&' {
+        bg = true;
+        n -= 1;
+        line[n] = 0;
+    }
+
+    // Check for pipe '|'
+    isize pipe_pos = -1;
+    for (isize i = 0; i < n; i += 1) {
+        if line[i] == '|' { pipe_pos = i; break; }
+    }
+    if pipe_pos < 0 {
+        return run_single(&line[0], -1, -1, bg);
+    }
+
+    line[pipe_pos] = 0;
+    *u8 left  = &line[0];
+    *u8 right = &line[pipe_pos + 1];
+    [2]i32 fds;
+    if pipe(&fds[0]) != 0 {
+        print("rsh: pipe failed");
+        return true;
+    }
+    // Run left writing into fds[1], then close fds[1], then run right reading from fds[0]
+    run_single(left, -1, fds[1] as i64, false);
+    close(fds[1] as i64);
+    bool cont = run_single(right, fds[0] as i64, -1, bg);
+    close(fds[0] as i64);
+    cont
+}
+
+fn bool run_line(*u8 input) {
+    [256]u8 buf;
+    scopy(&buf[0], 256, input);
+    isize start = 0;
+    for (isize i = 0; ; i += 1) {
+        if buf[i] == ';' || buf[i] == 0 {
+            bool end = (buf[i] == 0);
+            buf[i] = 0;
+            if (!run_pipeline(&buf[start])) return false;
+            if (end) break;
+            start = i + 1;
+        }
+    }
+    true
+}
+
+fn isize main(isize argc, **u8 argv) {
+    env_set("PATH=/ext2/bin:/fs/bin:/boot");
+    env_set("SHELL=/ext2/bin/rsh");
+
+    if argc >= 3 && seq(argv[1], "-c") {
+        [256]u8 joined;
+        isize jp = 0;
+        joined[0] = 0;
+        for (isize i = 2; i < argc; i += 1) {
+            if i > 2 && jp + 1 < 256 { joined[jp] = ' '; jp += 1; }
+            jp = sappend(&joined[0], jp, 256, argv[i]);
+        }
+        run_line(&joined[0]);
+        return g_last_status as isize;
+    }
+
+    print("rsh (native rivr shell on krnl) - type 'help' or 'exit'");
+    [256]u8 line;
+    while true {
+        write(1, "rsh$ ", 5);
+        isize pos = 0;
+        while pos + 1 < 256 {
+            u8 ch = 0;
+            i64 r = read(0, &ch, 1);
+            if (r <= 0) {
+                if (pos == 0) return g_last_status as isize;
+                break;
+            }
+            if (ch == '\n' || ch == '\r') break;
+            line[pos] = ch;
+            pos += 1;
+        }
+        line[pos] = 0;
+        if (!run_line(&line[0])) break;
+    }
+    g_last_status as isize
+}

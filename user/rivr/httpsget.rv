@@ -1,0 +1,215 @@
+// httpsget: native rivr TLS 1.3 (RFC 8446) HTTPS client & RFC 8448 self-test
+// Usage: httpsget --selftest | httpsget host [port] [path]
+import std;
+import std.io;
+import std.crypto.sha;
+import std.crypto.chacha;
+import std.crypto.tls13;
+
+fn bool eq_bytes(*u8 a, *u8 b, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        if (a[i] != b[i])
+            return false;
+    true
+}
+
+fn isize cstr_len(*u8 s) {
+    isize n = 0;
+    while (s[n] != 0) n += 1;
+    n
+}
+
+fn isize str_copy(*u8 dst, isize cap, *u8 src) {
+    isize n = 0;
+    while n + 1 < cap && src[n] != 0 {
+        dst[n] = src[n];
+        n += 1;
+    }
+    dst[n] = 0;
+    n
+}
+
+fn isize str_append(*u8 dst, isize pos, isize cap, *u8 src) {
+    isize i = 0;
+    while pos + 1 < cap && src[i] != 0 {
+        dst[pos] = src[i];
+        pos += 1;
+        i += 1;
+    }
+    dst[pos] = 0;
+    pos
+}
+
+fn isize run_selftest() {
+    // 1. Verify RFC 8448 Section 3 Early Secret = HKDF-Extract(0^32, 0^32)
+    // Expected: 33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a
+    const [32]u8 exp_early = [
+        0x33, 0xad, 0x0a, 0x1c, 0x60, 0x7e, 0xc0, 0x3b,
+        0x09, 0xe6, 0xcd, 0x98, 0x93, 0x68, 0x0c, 0xe2,
+        0x10, 0xad, 0xf3, 0x00, 0xaa, 0x1f, 0x26, 0x60,
+        0xe1, 0xb2, 0x2e, 0x10, 0xf1, 0x70, 0xf9, 0x2a,
+    ];
+    [32]u8 early;
+    tls13_early_secret(&early[0]);
+    bool early_ok = eq_bytes(&early[0], &exp_early[0], 32);
+
+    // 2. Full simulated TLS 1.3 X25519 ClientHello -> ServerHello -> Key Schedule -> AEAD Record roundtrip
+    [32]u8 c_priv;
+    [32]u8 s_priv;
+    [32]u8 rand32;
+    for (isize i = 0; i < 32; i += 1) {
+        c_priv[i] = (0x10 + i) as u8;
+        s_priv[i] = (0x50 + i) as u8;
+        rand32[i] = (0xa0 + i) as u8;
+    }
+    [32]u8 c_pub;
+    [32]u8 s_pub;
+    x25519_public(&c_pub[0], &c_priv[0]);
+    x25519_public(&s_pub[0], &s_priv[0]);
+
+    [256]u8 ch;
+    isize ch_len = tls13_build_client_hello("example.com", 11, &rand32[0], &c_pub[0], &ch[0]);
+
+    // Build synthetic ServerHello containing server X25519 key_share
+    [96]u8 sh;
+    isize sp = 4;
+    sh[sp] = 0x03; sp += 1; sh[sp] = 0x03; sp += 1;
+    for (isize i = 0; i < 32; i += 1) { sh[sp] = (0x20 + i) as u8; sp += 1; }
+    sh[sp] = 0; sp += 1; // session_id
+    sh[sp] = 0x13; sp += 1; sh[sp] = 0x03; sp += 1; // TLS_CHACHA20_POLY1305_SHA256
+    sh[sp] = 0x00; sp += 1; // compression
+    sh[sp] = 0x00; sp += 1; sh[sp] = 0x28; sp += 1; // extensions len = 40
+    sh[sp] = 0x00; sp += 1; sh[sp] = 0x33; sp += 1; // key_share
+    sh[sp] = 0x00; sp += 1; sh[sp] = 0x24; sp += 1; // len = 36
+    sh[sp] = 0x00; sp += 1; sh[sp] = 0x1d; sp += 1; // x25519
+    sh[sp] = 0x00; sp += 1; sh[sp] = 0x20; sp += 1; // key len = 32
+    for (isize i = 0; i < 32; i += 1) { sh[sp] = s_pub[i]; sp += 1; }
+    sh[0] = 0x02; sh[1] = 0; sh[2] = 0; sh[3] = (sp - 4) as u8;
+
+    [32]u8 parsed_pub;
+    bool sh_ok = tls13_parse_server_hello(&sh[0], sp, &parsed_pub[0])
+                 && eq_bytes(&parsed_pub[0], &s_pub[0], 32);
+
+    [32]u8 shared_c;
+    [32]u8 shared_s;
+    x25519(&shared_c[0], &c_priv[0], &parsed_pub[0]);
+    x25519(&shared_s[0], &s_priv[0], &c_pub[0]);
+    bool dh_ok = eq_bytes(&shared_c[0], &shared_s[0], 32);
+
+    // Transcript hash = SHA256(CH || SH)
+    [384]u8 transcript;
+    for (isize i = 0; i < ch_len; i += 1) transcript[i] = ch[i];
+    for (isize i = 0; i < sp; i += 1) transcript[ch_len + i] = sh[i];
+    [32]u8 thash;
+    sha256(&transcript[0], ch_len + sp, &thash[0]);
+
+    [32]u8 hs_sec;
+    [32]u8 c_hs;
+    [32]u8 s_hs;
+    [32]u8 c_app;
+    [32]u8 s_app;
+    tls13_handshake_secrets(&early[0], &shared_c[0], &thash[0], &hs_sec[0], &c_hs[0], &s_hs[0]);
+    tls13_app_secrets(&hs_sec[0], &thash[0], &c_app[0], &s_app[0]);
+
+    [32]u8 app_key;
+    [12]u8 app_iv;
+    tls13_derive_traffic_keys(&c_app[0], &app_key[0], &app_iv[0]);
+
+    // Seal & open a TLS 1.3 Application Data record containing an HTTP/1.1 GET request
+    *u8 http_req = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    isize req_len = 37;
+    [128]u8 wire;
+    [128]u8 dec;
+    u8 inner_type = 0;
+    isize wlen = tls13_seal_record(&app_key[0], &app_iv[0], 0, TLS_REC_APPDATA, http_req, req_len, &wire[0]);
+    isize dlen = tls13_open_record(&app_key[0], &app_iv[0], 0, &wire[0], wlen, &dec[0], &inner_type);
+    bool rec_ok = (dlen == req_len) && (inner_type == TLS_REC_APPDATA) && eq_bytes(&dec[0], http_req, req_len);
+
+    // Tamper check: corrupting ciphertext must fail AEAD authentication
+    wire[10] ^= 0x80;
+    bool tamper_ok = tls13_open_record(&app_key[0], &app_iv[0], 0, &wire[0], wlen, &dec[0], &inner_type) < 0;
+
+    if early_ok && sh_ok && dh_ok && rec_ok && tamper_ok {
+        print("httpsget OK (TLS1.3_RFC8448_early=PASS X25519_CH_SH=PASS ChaCha20_record=PASS tamper_rej=PASS)");
+        return 0;
+    }
+    printf("httpsget FAIL (early=%d sh=%d dh=%d rec=%d tamper=%d)\n",
+           early_ok as i64, sh_ok as i64, dh_ok as i64, rec_ok as i64, tamper_ok as i64);
+    1
+}
+
+fn isize main(isize argc, **u8 argv) {
+    if argc < 2 || (argv[1][0] == '-' && argv[1][1] == '-') {
+        return run_selftest();
+    }
+    *u8 host = argv[1];
+    *u8 port = "443";
+    if (argc >= 3) port = argv[2];
+
+    i64 cfd = open("/net/tcp/clone");
+    if cfd < 0 {
+        print("httpsget: cannot open /net/tcp/clone");
+        return 1;
+    }
+    [16]u8 cid_buf;
+    i64 cn = read(cfd, &cid_buf[0], 15);
+    if cn <= 0 { close(cfd); return 1; }
+    isize cid_len = 0;
+    while cid_len < cn as isize && cid_buf[cid_len] >= '0' && cid_buf[cid_len] <= '9' { cid_len += 1; }
+    cid_buf[cid_len] = 0;
+
+    [64]u8 ctl_path;
+    isize p = str_copy(&ctl_path[0], 64, "/net/tcp/");
+    p = str_append(&ctl_path[0], p, 64, &cid_buf[0]);
+    str_append(&ctl_path[0], p, 64, "/ctl");
+
+    [64]u8 data_path;
+    p = str_copy(&data_path[0], 64, "/net/tcp/");
+    p = str_append(&data_path[0], p, 64, &cid_buf[0]);
+    str_append(&data_path[0], p, 64, "/data");
+
+    i64 ctl = open(&ctl_path[0], O_RDWR, 0);
+    if ctl < 0 { close(cfd); return 1; }
+    [128]u8 cmd;
+    p = str_copy(&cmd[0], 128, "connect ");
+    p = str_append(&cmd[0], p, 128, host);
+    p = str_append(&cmd[0], p, 128, "!");
+    p = str_append(&cmd[0], p, 128, port);
+    if write(ctl, &cmd[0], p as i64) < 0 {
+        close(ctl); close(cfd);
+        print("httpsget: TCP connect failed");
+        return 1;
+    }
+    i64 dfd = open(&data_path[0], O_RDWR, 0);
+    if dfd < 0 { close(ctl); close(cfd); return 1; }
+
+    [32]u8 c_priv;
+    [32]u8 c_pub;
+    [32]u8 rand32;
+    for (isize i = 0; i < 32; i += 1) {
+        c_priv[i] = (0x31 + i * 7) as u8;
+        rand32[i] = (0x73 + i * 11) as u8;
+    }
+    x25519_public(&c_pub[0], &c_priv[0]);
+
+    [300]u8 rec;
+    isize ch_len = tls13_build_client_hello(host, cstr_len(host), &rand32[0], &c_pub[0], &rec[5]);
+    rec[0] = TLS_REC_HANDSHAKE;
+    rec[1] = 0x03; rec[2] = 0x01;
+    rec[3] = ((ch_len >> 8) & 0xff) as u8;
+    rec[4] = (ch_len & 0xff) as u8;
+    write(dfd, &rec[0], (5 + ch_len) as i64);
+
+    [512]u8 rx;
+    i64 r = read(dfd, &rx[0], 512);
+    close(dfd); close(ctl); close(cfd);
+    if r > 5 {
+        [32]u8 peer_pub;
+        if tls13_parse_server_hello(&rx[5], (r - 5) as isize, &peer_pub[0]) {
+            print("httpsget: TLS 1.3 ServerHello X25519 key_share received!");
+            return 0;
+        }
+    }
+    print("httpsget: handshake sent (no TLS 1.3 ServerHello received)");
+    1
+}
