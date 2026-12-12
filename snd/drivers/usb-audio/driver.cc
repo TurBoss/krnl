@@ -68,6 +68,7 @@ SndDev* probe_usb_audio_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (pinfo.prog_if == usb::kProgIfOhci)      hcd = usb::probe_ohci_pci(ring, pinfo);
     else if (pinfo.prog_if == usb::kProgIfUhci) hcd = usb::probe_uhci_pci(ring, pinfo);
     else if (pinfo.prog_if == usb::kProgIfEhci) hcd = usb::probe_ehci_pci(ring, pinfo);
+    else if (pinfo.prog_if == usb::kProgIfXhci) hcd = usb::probe_xhci_pci(ring, pinfo);
     else return nullptr;
     if (!hcd || !hcd->isoc_out) return nullptr;
 

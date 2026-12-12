@@ -465,6 +465,20 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - `/dev/blk0.ctl` → `dma_multi=623` (623 single-doorbell multi-sector 4 KiB DMA transfers) — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 20. Tool Deduplication, Dual-Stack IPv6 (SLAAC/NDP/ICMPv6/UDPv6) & USB 3.x xHCI Host Controller Driver
+
+- **User-Space Tool Deduplication (`user/ext2bin/`, `user/rivr/`, `Makefile`)**:
+  - Removed 40 dead/duplicated C++ files in `user/ext2bin/` and 2 duplicated `.rv` files (`user/rivr/nc.rv`, `user/rivr/rsh.rv`) superseded by shared `rivr/tests/tools/` (added `date` and `nc` to `RIVR_TOOLS`). Only 6 `krnl`-specific C++ tools (`dmesg`, `env`, `fetch`, `httpd`, `ifconfig`, `lspci`) remain in `user/ext2bin/`.
+  - **Live `x86_64` QEMU Verification**: `/ext2/bin/date` (`Thu Jan  1 00:00:00 UTC 1970`, `exit=0`), `/ext2/bin/nc nc --help` (`exit=0`) — **PASS**.
+- **Dual-Stack IPv6 Networking (`net/net-srv/main.cc`)**:
+  - Implemented RFC 4291 EUI-64 link-local (`fe80::`) derivation from NIC MAC, RFC 8200 IPv6 framing (`0x86DD`), RFC 2460 pseudo-header checksum, RFC 4861 **NDP** (Router Solicitation/Advertisement SLAAC prefix learning + Neighbor Solicitation/Advertisement), RFC 4443 **ICMPv6** Echo Request/Reply (`ping6`), and **UDPv6** (`send_udp6`), exposed via `/net/ip6` and `/net/ping6`.
+  - **Live `x86_64` QEMU Verification (virtio-net)**:
+    - `cat /net/ip6` → `ll=fe80:0:0:0:5054:ff:fe12:3456 global=fec0:0:0:0:5054:ff:fe12:3456 slaac=1 tx6=1 rx6=1 ndp=1` — **PASS**.
+    - `cat /net/ping6` → `pong6 fec0:0:0:0:0:0:0:2 seq=1 hop=255` — **PASS**.
+- **USB 3.x xHCI Host Controller Driver (`usb/hcd/xhci.cc`)**:
+  - Implemented freestanding xHCI (`cls=0c:03:30`) host controller driver: Capability/Operational/Runtime/Doorbell MMIO register setup, HCRST reset, 16 KiB DMA ring layout (DCBAA, Command Ring, Event Ring + ERST, Input Context, per-slot Device Context + EP0 & Interrupt-IN Transfer Rings), `Enable Slot` / `Address Device` / `Configure Endpoint` TRB commands, control & interrupt-IN transfers, wired into `usb/core/usb.h`, `usb/core/usb_hid.cc`, `snd/drivers/usb-audio/driver.cc`, and `Makefile`.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
 
 
 

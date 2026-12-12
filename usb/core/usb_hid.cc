@@ -140,6 +140,7 @@ hid::HidDev* probe_usb_hid_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     if (pinfo.prog_if == kProgIfOhci)      hcd = probe_ohci_pci(ring, pinfo);
     else if (pinfo.prog_if == kProgIfUhci) hcd = probe_uhci_pci(ring, pinfo);
     else if (pinfo.prog_if == kProgIfEhci) hcd = probe_ehci_pci(ring, pinfo);
+    else if (pinfo.prog_if == kProgIfXhci) hcd = probe_xhci_pci(ring, pinfo);
     else return nullptr;
     if (!hcd) return nullptr;
 

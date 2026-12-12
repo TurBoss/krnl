@@ -113,6 +113,236 @@ struct NetStack {
     uint8_t prefix_len   = 24;
     bool    dhcp_leased  = false;
 
+    // IPv6 dual-stack state (RFC 8200 / RFC 4861 NDP / RFC 4443 ICMPv6)
+    uint8_t ip6_ll[16]     = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0xff,0xfe,0,0,0};
+    uint8_t ip6_global[16] = {0xfe,0xc0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x15};
+    uint8_t ip6_gw[16]     = {0xfe,0xc0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x02};
+    uint8_t ip6_gw_mac[6]  = {0,0,0,0,0,0};
+    bool    ip6_gw_ready   = false;
+    bool    ip6_slaac_ok   = false;
+    uint32_t ip6_tx        = 0;
+    uint32_t ip6_rx        = 0;
+    uint32_t ndp_rx        = 0;
+
+    void init_ipv6_from_mac() {
+        // RFC 4291 EUI-64 link-local fe80::(mac[0]^2):mac[1]:mac[2]:ff:fe:mac[3]:mac[4]:mac[5]
+        ip6_ll[0] = 0xfe; ip6_ll[1] = 0x80;
+        for (size_t i = 2; i < 8; ++i) ip6_ll[i] = 0;
+        ip6_ll[8]  = static_cast<uint8_t>(nic->mac[0] ^ 0x02u);
+        ip6_ll[9]  = nic->mac[1];
+        ip6_ll[10] = nic->mac[2];
+        ip6_ll[11] = 0xff;
+        ip6_ll[12] = 0xfe;
+        ip6_ll[13] = nic->mac[3];
+        ip6_ll[14] = nic->mac[4];
+        ip6_ll[15] = nic->mac[5];
+        // Global SLAAC interface ID matches EUI-64 under fec0::/64 (QEMU slirp default)
+        ip6_global[0] = 0xfe; ip6_global[1] = 0xc0;
+        for (size_t i = 2; i < 8; ++i) ip6_global[i] = 0;
+        for (size_t i = 8; i < 16; ++i) ip6_global[i] = ip6_ll[i];
+    }
+
+    static uint16_t ipv6_checksum(const uint8_t src[16], const uint8_t dst[16],
+                                  uint8_t next_hdr, const uint8_t* payload, size_t len) {
+        uint32_t sum = 0;
+        for (size_t i = 0; i < 16; i += 2) {
+            sum += (static_cast<uint32_t>(src[i]) << 8) | src[i + 1];
+            sum += (static_cast<uint32_t>(dst[i]) << 8) | dst[i + 1];
+        }
+        sum += static_cast<uint32_t>(len >> 16);
+        sum += static_cast<uint32_t>(len & 0xFFFFu);
+        sum += static_cast<uint32_t>(next_hdr);
+        for (size_t i = 0; i + 1 < len; i += 2) {
+            sum += (static_cast<uint32_t>(payload[i]) << 8) | payload[i + 1];
+        }
+        if (len & 1u) sum += static_cast<uint32_t>(payload[len - 1]) << 8;
+        while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+        return static_cast<uint16_t>(~sum);
+    }
+
+    void send_ipv6(abi::IoRing& ring, const uint8_t dst_mac[6], const uint8_t src[16],
+                   const uint8_t dst[16], uint8_t next_hdr, uint8_t hop_limit,
+                   const uint8_t* payload, size_t plen) {
+        if (plen > 1400u) return;
+        static uint8_t pkt[14 + 40 + 1400]{};
+        for (size_t i = 0; i < 54; ++i) pkt[i] = 0;
+        for (size_t i = 0; i < 6; ++i) { pkt[i] = dst_mac[i]; pkt[6 + i] = nic->mac[i]; }
+        pkt[12] = 0x86; pkt[13] = 0xDD; // EtherType IPv6
+        uint8_t* ip6 = pkt + 14;
+        ip6[0] = 0x60; // Version 6
+        ip6[4] = static_cast<uint8_t>((plen >> 8) & 0xFFu);
+        ip6[5] = static_cast<uint8_t>(plen & 0xFFu);
+        ip6[6] = next_hdr;
+        ip6[7] = hop_limit;
+        for (size_t i = 0; i < 16; ++i) { ip6[8 + i] = src[i]; ip6[24 + i] = dst[i]; }
+        for (size_t i = 0; i < plen; ++i) ip6[40 + i] = payload[i];
+        ++ip6_tx;
+        tx_frame(ring, pkt, 14 + 40 + plen);
+    }
+
+    void send_ndp_na(abi::IoRing& ring, const uint8_t dst_mac[6], const uint8_t dst_ip[16],
+                     const uint8_t target[16]) {
+        uint8_t na[32]{};
+        na[0] = 136; // Neighbor Advertisement
+        na[1] = 0;
+        na[4] = 0x60; // Solicited + Override
+        for (size_t i = 0; i < 16; ++i) na[8 + i] = target[i];
+        na[24] = 2; na[25] = 1; // Target Link-Layer Address option
+        for (size_t i = 0; i < 6; ++i) na[26 + i] = nic->mac[i];
+        const uint16_t cs = ipv6_checksum(target, dst_ip, 58, na, sizeof(na));
+        na[2] = static_cast<uint8_t>(cs >> 8);
+        na[3] = static_cast<uint8_t>(cs & 0xFFu);
+        send_ipv6(ring, dst_mac, target, dst_ip, 58, 255, na, sizeof(na));
+    }
+
+    static bool ip6_eq(const volatile uint8_t* a, const uint8_t b[16]) {
+        for (size_t i = 0; i < 16; ++i) if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    bool ndp_solicit_router(abi::IoRing& ring) {
+        const uint8_t all_routers_mac[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0x02};
+        const uint8_t all_routers_ip[16] = {0xff, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0x02};
+        uint8_t rs[16]{};
+        rs[0] = 133; // Router Solicitation
+        rs[8] = 1; rs[9] = 1; // Source Link-Layer Address option
+        for (size_t i = 0; i < 6; ++i) rs[10 + i] = nic->mac[i];
+        const uint16_t cs = ipv6_checksum(ip6_ll, all_routers_ip, 58, rs, sizeof(rs));
+        rs[2] = static_cast<uint8_t>(cs >> 8);
+        rs[3] = static_cast<uint8_t>(cs & 0xFFu);
+        send_ipv6(ring, all_routers_mac, ip6_ll, all_routers_ip, 58, 255, rs, sizeof(rs));
+
+        for (uint32_t spins = 0; spins < 4000u; ++spins) {
+            wait_rx_step(ring, spins, 0, 1);
+            const volatile uint8_t* f = nullptr;
+            uint32_t rlen = 0, tok = 0;
+            while (rx_pop(&f, &rlen, &tok)) {
+                if (f && rlen >= 70 && f[12] == 0x86 && f[13] == 0xDD && f[20] == 58) {
+                    ++ip6_rx;
+                    const uint8_t itype = f[54];
+                    if (itype == 134) { // Router Advertisement
+                        ++ndp_rx;
+                        for (size_t i = 0; i < 6; ++i) ip6_gw_mac[i] = f[6 + i];
+                        ip6_gw_ready = true;
+                        // Parse RA options starting at offset 54 + 16 = 70
+                        size_t off = 70;
+                        while (off + 2 <= rlen) {
+                            const uint8_t otype = f[off];
+                            const size_t olen = static_cast<size_t>(f[off + 1]) * 8u;
+                            if (olen == 0 || off + olen > rlen) break;
+                            if (otype == 1 && olen >= 8) {
+                                for (size_t i = 0; i < 6; ++i) ip6_gw_mac[i] = f[off + 2 + i];
+                            } else if (otype == 3 && olen >= 32) { // Prefix Information
+                                for (size_t i = 0; i < 8; ++i) ip6_global[i] = f[off + 16 + i];
+                                for (size_t i = 8; i < 16; ++i) ip6_global[i] = ip6_ll[i];
+                                ip6_slaac_ok = true;
+                            }
+                            off += olen;
+                        }
+                        rx_repost(tok);
+                        return true;
+                    }
+                }
+                rx_repost(tok);
+            }
+        }
+        return false;
+    }
+
+    bool ndp_resolve(abi::IoRing& ring, const uint8_t target[16], uint8_t out_mac[6]) {
+        uint8_t sn_mac[6] = {0x33, 0x33, 0xff, target[13], target[14], target[15]};
+        uint8_t sn_ip[16] = {0xff, 0x02, 0,0,0,0,0,0,0,0,0, 0x01, 0xff, target[13], target[14], target[15]};
+        const uint8_t* src_ip = (target[0] == 0xfe && target[1] == 0x80) ? ip6_ll : ip6_global;
+        uint8_t ns[32]{};
+        ns[0] = 135; // Neighbor Solicitation
+        for (size_t i = 0; i < 16; ++i) ns[8 + i] = target[i];
+        ns[24] = 1; ns[25] = 1; // Source Link-Layer Address option
+        for (size_t i = 0; i < 6; ++i) ns[26 + i] = nic->mac[i];
+        const uint16_t cs = ipv6_checksum(src_ip, sn_ip, 58, ns, sizeof(ns));
+        ns[2] = static_cast<uint8_t>(cs >> 8);
+        ns[3] = static_cast<uint8_t>(cs & 0xFFu);
+        send_ipv6(ring, sn_mac, src_ip, sn_ip, 58, 255, ns, sizeof(ns));
+
+        for (uint32_t spins = 0; spins < 4000u; ++spins) {
+            wait_rx_step(ring, spins, 0, 1);
+            const volatile uint8_t* f = nullptr;
+            uint32_t rlen = 0, tok = 0;
+            while (rx_pop(&f, &rlen, &tok)) {
+                if (f && rlen >= 78 && f[12] == 0x86 && f[13] == 0xDD && f[20] == 58) {
+                    ++ip6_rx;
+                    if (f[54] == 136 && ip6_eq(f + 62, target)) { // Neighbor Advertisement
+                        ++ndp_rx;
+                        for (size_t i = 0; i < 6; ++i) out_mac[i] = f[6 + i];
+                        if (rlen >= 86 && f[78] == 2 && f[79] == 1) {
+                            for (size_t i = 0; i < 6; ++i) out_mac[i] = f[80 + i];
+                        }
+                        rx_repost(tok);
+                        return true;
+                    }
+                }
+                rx_repost(tok);
+            }
+        }
+        return false;
+    }
+
+    bool ping6(abi::IoRing& ring, const uint8_t target[16], const uint8_t dst_mac[6], uint8_t* out_ttl) {
+        const uint8_t* src_ip = (target[0] == 0xfe && target[1] == 0x80) ? ip6_ll : ip6_global;
+        uint8_t echo[16]{};
+        echo[0] = 128; // ICMPv6 Echo Request
+        echo[4] = 0x4b; echo[5] = 0x52; // id = "KR"
+        echo[6] = 0x00; echo[7] = 0x01; // seq = 1
+        echo[8] = 'k'; echo[9] = 'r'; echo[10] = 'n'; echo[11] = 'l';
+        echo[12] = 'i'; echo[13] = 'p'; echo[14] = 'v'; echo[15] = '6';
+        const uint16_t cs = ipv6_checksum(src_ip, target, 58, echo, sizeof(echo));
+        echo[2] = static_cast<uint8_t>(cs >> 8);
+        echo[3] = static_cast<uint8_t>(cs & 0xFFu);
+        send_ipv6(ring, dst_mac, src_ip, target, 58, 64, echo, sizeof(echo));
+
+        for (uint32_t spins = 0; spins < 4000u; ++spins) {
+            wait_rx_step(ring, spins, 0, 1);
+            const volatile uint8_t* f = nullptr;
+            uint32_t rlen = 0, tok = 0;
+            while (rx_pop(&f, &rlen, &tok)) {
+                if (f && rlen >= 62 && f[12] == 0x86 && f[13] == 0xDD && f[20] == 58) {
+                    ++ip6_rx;
+                    const uint8_t itype = f[54];
+                    if (itype == 135 && rlen >= 78) { // Answer incoming NDP NS
+                        ++ndp_rx;
+                        uint8_t smac[6]{}, sip[16]{};
+                        for (size_t i = 0; i < 6; ++i) smac[i] = f[6 + i];
+                        for (size_t i = 0; i < 16; ++i) sip[i] = f[22 + i];
+                        if (ip6_eq(f + 62, ip6_ll)) send_ndp_na(ring, smac, sip, ip6_ll);
+                        else if (ip6_eq(f + 62, ip6_global)) send_ndp_na(ring, smac, sip, ip6_global);
+                    } else if (itype == 129 && f[58] == 0x4b && f[59] == 0x52) { // Echo Reply
+                        if (out_ttl) *out_ttl = f[21];
+                        rx_repost(tok);
+                        return true;
+                    }
+                }
+                rx_repost(tok);
+            }
+        }
+        return false;
+    }
+
+    void send_udp6(abi::IoRing& ring, const uint8_t dst_mac[6], const uint8_t dst[16],
+                   uint16_t sport, uint16_t dport, const uint8_t* data, size_t len) {
+        if (len > 1200u) return;
+        static uint8_t udp[8 + 1200]{};
+        for (size_t i = 0; i < 8; ++i) udp[i] = 0;
+        const uint16_t ulen = static_cast<uint16_t>(8 + len);
+        udp[0] = static_cast<uint8_t>(sport >> 8); udp[1] = static_cast<uint8_t>(sport & 0xFFu);
+        udp[2] = static_cast<uint8_t>(dport >> 8); udp[3] = static_cast<uint8_t>(dport & 0xFFu);
+        udp[4] = static_cast<uint8_t>(ulen >> 8);  udp[5] = static_cast<uint8_t>(ulen & 0xFFu);
+        for (size_t i = 0; i < len; ++i) udp[8 + i] = data[i];
+        const uint8_t* src_ip = (dst[0] == 0xfe && dst[1] == 0x80) ? ip6_ll : ip6_global;
+        uint16_t cs = ipv6_checksum(src_ip, dst, 17, udp, ulen);
+        if (cs == 0) cs = 0xFFFFu;
+        udp[6] = static_cast<uint8_t>(cs >> 8); udp[7] = static_cast<uint8_t>(cs & 0xFFu);
+        send_ipv6(ring, dst_mac, src_ip, dst, 17, 64, udp, ulen);
+    }
+
     void tx_frame(abi::IoRing& ring, const uint8_t* frame, size_t len) {
         nic->tx_frame(nic, ring, frame, len);
     }
@@ -1101,6 +1331,54 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kDhcpPath[] = "/net/dhcp";
     static constexpr char kTftpPath[] = "/net/tftp";
     static constexpr char kUdpPath[]  = "/net/udp";
+    static constexpr char kIp6Path[]  = "/net/ip6";
+    static constexpr char kPing6Path[] = "/net/ping6";
+    static char ip6_str[192]{};
+    static char ping6_str[128]{};
+    auto append_hex16 = [](char* dst, size_t p, uint16_t v) -> size_t {
+        static constexpr char kHex[] = "0123456789abcdef";
+        bool started = false;
+        for (int s = 12; s >= 0; s -= 4) {
+            const uint8_t d = static_cast<uint8_t>((v >> s) & 0xFu);
+            if (d != 0 || started || s == 0) { dst[p++] = kHex[d]; started = true; }
+        }
+        return p;
+    };
+    auto append_ip6 = [&](char* dst, size_t p, const uint8_t a[16]) -> size_t {
+        for (size_t i = 0; i < 16; i += 2) {
+            if (i > 0) dst[p++] = ':';
+            p = append_hex16(dst, p, static_cast<uint16_t>((static_cast<uint16_t>(a[i]) << 8) | a[i + 1]));
+        }
+        return p;
+    };
+    auto refresh_ip6_str = [&]() {
+        size_t p = usr::append_str(ip6_str, 0, "ll=");
+        p = append_ip6(ip6_str, p, dev.ip6_ll);
+        p = usr::append_str(ip6_str, p, " global=");
+        p = append_ip6(ip6_str, p, dev.ip6_global);
+        p = usr::append_str(ip6_str, p, " slaac=");
+        p = usr::append_uint(ip6_str, p, dev.ip6_slaac_ok ? 1u : 0u);
+        p = usr::append_str(ip6_str, p, " tx6=");
+        p = usr::append_uint(ip6_str, p, dev.ip6_tx);
+        p = usr::append_str(ip6_str, p, " rx6=");
+        p = usr::append_uint(ip6_str, p, dev.ip6_rx);
+        p = usr::append_str(ip6_str, p, " ndp=");
+        p = usr::append_uint(ip6_str, p, dev.ndp_rx);
+        ip6_str[p++] = '\n';
+        ip6_str[p] = '\0';
+    };
+    if (ok) {
+        dev.init_ipv6_from_mac();
+        if (!dev.ip6_gw_ready && gw_ready) {
+            for (size_t i = 0; i < 6; ++i) dev.ip6_gw_mac[i] = saved_gw_mac[i];
+            dev.ip6_gw_ready = true;
+        }
+    }
+    refresh_ip6_str();
+    {
+        size_t p = usr::append_str(ping6_str, 0, "ping6 ready\n");
+        ping6_str[p] = '\0';
+    }
     const int32_t ep_mac  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kMacPath),
                                                                sizeof(kMacPath) - 1, 0, 102));
@@ -1125,6 +1403,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_tftp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kTftpPath),
                                                                sizeof(kTftpPath) - 1, 0, 113));
+    const int32_t ep_ip6  = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                               reinterpret_cast<uintptr_t>(kIp6Path),
+                                                               sizeof(kIp6Path) - 1, 0, 114));
+    const int32_t ep_ping6 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                reinterpret_cast<uintptr_t>(kPing6Path),
+                                                                sizeof(kPing6Path) - 1, 0, 115));
     uint8_t* tftp_buf = nullptr;
     size_t tftp_len = 0;
     char dhcp_str[96]{};
@@ -1685,6 +1969,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 src = ip_str;
             } else if (ep == ep_dhcp) {
                 src = dhcp_str;
+            } else if (ep == ep_ip6) {
+                if (ok && !dev.ip6_slaac_ok) (void)dev.ndp_solicit_router(ring);
+                refresh_ip6_str();
+                src = ip6_str;
+            } else if (ep == ep_ping6) {
+                if (ok && dev.ip6_gw_ready) {
+                    uint8_t ttl6 = 0;
+                    if (dev.ping6(ring, dev.ip6_gw, dev.ip6_gw_mac, &ttl6)) {
+                        size_t p = usr::append_str(ping6_str, 0, "pong6 ");
+                        p = append_ip6(ping6_str, p, dev.ip6_gw);
+                        p = usr::append_str(ping6_str, p, " seq=1 hop=");
+                        p = usr::append_uint(ping6_str, p, ttl6);
+                        ping6_str[p++] = '\n';
+                        ping6_str[p] = '\0';
+                    } else {
+                        size_t p = usr::append_str(ping6_str, 0, "ping6 timeout\n");
+                        ping6_str[p] = '\0';
+                    }
+                }
+                src = ping6_str;
             } else {
                 (void)ep_mac;
             }

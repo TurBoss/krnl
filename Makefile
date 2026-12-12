@@ -312,7 +312,6 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_tftp.elf \
 	$(USER_DIR)/ext2_vmmtest.elf \
 	$(USER_DIR)/ext2_httpsget.elf \
-	$(USER_DIR)/ext2_rsh.elf \
 	$(USER_DIR)/ext2_aplay.elf \
 	$(USER_DIR)/ext2_mount.elf \
 	$(USER_DIR)/ext2_umount.elf \
@@ -451,7 +450,6 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_tftp.elf build/$(ARCH)/ext2root/bin/tftp
 	@cp $(USER_DIR)/ext2_vmmtest.elf build/$(ARCH)/ext2root/bin/vmmtest
 	@cp $(USER_DIR)/ext2_httpsget.elf build/$(ARCH)/ext2root/bin/httpsget
-	@cp $(USER_DIR)/ext2_rsh.elf build/$(ARCH)/ext2root/bin/rsh
 	@cp $(USER_DIR)/ext2_aplay.elf build/$(ARCH)/ext2root/bin/aplay
 	@cp $(USER_DIR)/ext2_mount.elf build/$(ARCH)/ext2root/bin/mount
 	@cp $(USER_DIR)/ext2_umount.elf build/$(ARCH)/ext2root/bin/umount
@@ -786,17 +784,17 @@ $(USER_DIR)/ext2_fetch.elf: user/ext2bin/fetch.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/fetch.cc -o $(USER_DIR)/ext2_fetch.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_fetch.o $(LIBC_LIB)
 
-KRNL_RIVR_TOOLS := cryptotest httpget nc nslookup ping tftp vmmtest httpsget rsh aplay
+KRNL_RIVR_TOOLS := cryptotest httpget nslookup ping tftp vmmtest httpsget aplay
 
 $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%.rv $(RIVR_RUNTIME_DEPS) rivr/lib/std/crypto/chacha.rv rivr/lib/std/crypto/tls13.rv
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
 RIVR_TOOLS := \
-	awk cat chmod cp curl cut df diff du echo ed false find free grep gzip \
-	head hexdump kill ln ls mkdir mount mv ps rm rmdir scp sed sh sleep \
-	sort ssh sshd stat sync tail tar tee telnet top touch tr tree true \
-	umount uname uniq unzip vi wc
+	awk cat chmod cp curl cut date df diff du echo ed false find free grep \
+	gzip head hexdump kill ln ls mkdir mount mv nc ps rm rmdir scp sed sh \
+	sleep sort ssh sshd stat sync tail tar tee telnet top touch tr tree \
+	true umount uname uniq unzip vi wc
 
 RIVR_RUNTIME_DEPS := \
 	rivr/build/rivr \
@@ -865,7 +863,8 @@ USB_CORE_OBJS := \
 	$(USER_DIR)/usb_hid.o \
 	$(USER_DIR)/usb_ohci.o \
 	$(USER_DIR)/usb_uhci.o \
-	$(USER_DIR)/usb_ehci.o
+	$(USER_DIR)/usb_ehci.o \
+	$(USER_DIR)/usb_xhci.o
 
 HID_DRV_OBJS := \
 	$(USER_DIR)/hid_probe.o \
@@ -892,6 +891,10 @@ $(USER_DIR)/usb_uhci.o: usb/hcd/uhci.cc usb/core/usb.h include/abi/pci.h include
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
 $(USER_DIR)/usb_ehci.o: usb/hcd/ehci.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
+
+$(USER_DIR)/usb_xhci.o: usb/hcd/xhci.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
@@ -947,7 +950,8 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/usb_core.o \
 	$(USER_DIR)/usb_ohci.o \
 	$(USER_DIR)/usb_uhci.o \
-	$(USER_DIR)/usb_ehci.o
+	$(USER_DIR)/usb_ehci.o \
+	$(USER_DIR)/usb_xhci.o
 
 $(USER_DIR)/snd_probe.o: snd/drivers/probe.cc snd/drivers/snd_drv.h include/abi/audio.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
