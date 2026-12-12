@@ -235,7 +235,7 @@ USER_ELFS := \
 	$(USER_DIR)/libctest.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
-	$(USER_DIR)/iso-srv.elf \
+	$(USER_DIR)/iso9660-srv.elf \
 	$(USER_DIR)/p9-srv.elf \
 	$(USER_DIR)/nfs-srv.elf \
 	$(USER_DIR)/wm-srv.elf \
@@ -849,10 +849,10 @@ $(USER_DIR)/fat-srv.elf: fs/fat-srv/main.cc user/common/ring_client.h include/ab
 	$(CXX) $(USER_CXXFLAGS) -c fs/fat-srv/main.cc -o $(USER_DIR)/fat-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fat-srv.o $(USER_LIB)
 
-$(USER_DIR)/iso-srv.elf: fs/iso-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/iso9660-srv.elf: fs/iso9660-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c fs/iso-srv/main.cc -o $(USER_DIR)/iso-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/iso-srv.o $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -c fs/iso9660-srv/main.cc -o $(USER_DIR)/iso9660-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/iso9660-srv.o $(USER_LIB)
 
 $(USER_DIR)/p9-srv.elf: fs/p9-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h include/abi/pci.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

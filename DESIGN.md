@@ -301,7 +301,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 - **FAT32 + VFAT LFN Server (`fs/fat-srv/main.cc`, mounted at `/fat`)**:
   - Full read/write FAT32 server with VFAT Long File Name (LFN) UCS-2 decode/encode, 8.3 short-name generation + checksum, cluster chain allocation/freeing, 32-slot write-back sector cache, `.ctl sync`, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real FAT32 partition `/dev/blk0p3`)**: `mkdir /fat/LongDirName`, `cp`, `ls`, `cat`, `mv` to `/fat/RenamedLong.txt`, `stat`, `rm`, `rmdir` — **PASS**.
-- **ISO 9660 + Rock Ridge Server (`fs/iso-srv/main.cc`, mounted at `/iso`)**:
+- **ISO 9660 + Rock Ridge Server (`fs/iso9660-srv/main.cc`, mounted at `/iso`)**:
   - Read-only ISO 9660 server with Primary Volume Descriptor parsing, Rock Ridge SUSP `NM` (long POSIX filenames) and `PX` (mode/nlink/uid/gid) extensions, 8-slot 2 KiB block cache, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real `xorriso -as mkisofs -R` partition `/dev/blk0p4`)**: `ls /iso`, `ls /iso/docs`, `cat /iso/docs/HelloRockRidge.txt`, `stat` — **PASS**.
 - **VirtIO-9P / 9P2000.L Host-Share Server (`fs/p9-srv/main.cc`, mounted at `/host`)**:

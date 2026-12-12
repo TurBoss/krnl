@@ -159,11 +159,11 @@ g_mod_fat_srv_start:
 g_mod_fat_srv_end:
 
 .balign 16
-.global g_mod_iso_srv_start
-.global g_mod_iso_srv_end
-g_mod_iso_srv_start:
-    .incbin "iso-srv.elf"
-g_mod_iso_srv_end:
+.global g_mod_iso9660_srv_start
+.global g_mod_iso9660_srv_end
+g_mod_iso9660_srv_start:
+    .incbin "iso9660-srv.elf"
+g_mod_iso9660_srv_end:
 
 .balign 16
 .global g_mod_p9_srv_start

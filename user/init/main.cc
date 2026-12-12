@@ -91,7 +91,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"fb-srv",   abi::kCapConsole | abi::kCapServer, -1},
         {"snd-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"fat-srv",  abi::kCapServer, -1},
-        {"iso-srv",  abi::kCapServer, -1},
+        {"iso9660-srv", abi::kCapServer, -1},
         {"p9-srv",   abi::kCapBlk | abi::kCapServer, -1},
         {"nfs-srv",  abi::kCapServer, -1},
         {"hfs-srv",  abi::kCapServer, -1},
