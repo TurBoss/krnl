@@ -1,3 +1,4 @@
+#include "abi/cursor.h"
 #include "abi/drm.h"
 #include "drivers/fb_drv.h"
 
@@ -491,62 +492,14 @@ bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t b
     return true;
 }
 
-// Built-in 16x16 arrow cursor (1=black outline, 2=white fill, .=transparent)
-constexpr const char* kRadArrow16[16] = {
-    "1...............",
-    "11..............",
-    "121.............",
-    "1221............",
-    "12221...........",
-    "122221..........",
-    "1222221.........",
-    "12222221........",
-    "122222221.......",
-    "1222222221......",
-    "12222211111.....",
-    "1221221.........",
-    "121.1221........",
-    "11..1221........",
-    "1....1221.......",
-    ".....111........",
-};
-
 bool radeon_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
     auto* r = reinterpret_cast<RadeonDev*>(self);
     if (!r->base.pixels || r->base.vram_bytes < 16384u) return false;
     const uint32_t cur_off = static_cast<uint32_t>((r->base.vram_bytes - 4096u) & ~0xFFFu);
+    uint8_t enc[1024];
+    abi::cursor::encode_2bpp_and_xor_lsb(argb64x64, abi::cursor::Shape::kArrow, enc);
     auto* dst = reinterpret_cast<volatile uint8_t*>(r->base.pixels) + cur_off;
-
-    // RV100 CRTC1 2bpp mono cursor (64x64, 16 bytes/row: 8B AND mask + 8B XOR color, LSB-first).
-    // AND=1,XOR=0 -> transparent; AND=0,XOR=0 -> CUR_CLR0 (black); AND=0,XOR=1 -> CUR_CLR1 (white).
-    for (uint32_t y = 0; y < 64u; ++y) {
-        uint8_t and_m[8];
-        uint8_t xor_m[8]{};
-        for (uint32_t b = 0; b < 8u; ++b) and_m[b] = 0xFFu;
-        for (uint32_t x = 0; x < 64u; ++x) {
-            int kind = 0; // 0=transparent, 1=black, 2=white
-            if (argb64x64 != nullptr) {
-                const uint32_t px = argb64x64[y * 64u + x];
-                if ((px >> 24) >= 128u) {
-                    const uint32_t lum = ((px >> 16) & 0xFFu) + ((px >> 8) & 0xFFu) + (px & 0xFFu);
-                    kind = (lum >= 384u) ? 2 : 1;
-                }
-            } else if (y < 16u && x < 16u) {
-                const char c = kRadArrow16[y][x];
-                if (c == '1') kind = 1;
-                else if (c == '2') kind = 2;
-            }
-            if (kind != 0) {
-                const uint8_t bit = static_cast<uint8_t>(1u << (x & 7u));
-                and_m[x >> 3] &= static_cast<uint8_t>(~bit);
-                if (kind == 2) xor_m[x >> 3] |= bit;
-            }
-        }
-        for (uint32_t b = 0; b < 8u; ++b) {
-            dst[y * 16u + b]      = and_m[b];
-            dst[y * 16u + 8u + b] = xor_m[b];
-        }
-    }
+    for (size_t i = 0; i < sizeof(enc); ++i) dst[i] = enc[i];
     rad_mb();
 
     w32(r->mmio, kRegCurClr0, 0x00000000u);

@@ -1,3 +1,4 @@
+#include "abi/cursor.h"
 #include "core/ir/ir.h"
 #include "core/util/format.h"
 #include "drivers/fb_drv.h"
@@ -1113,25 +1114,6 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     return vgpu_hw_set_scanout(&d->base, 0u, false);
 }
 
-constexpr const char* kVgpuArrow16[16] = {
-    "1...............",
-    "11..............",
-    "121.............",
-    "1221............",
-    "12221...........",
-    "122221..........",
-    "1222221.........",
-    "12222221........",
-    "122222221.......",
-    "1222222221......",
-    "12222211111.....",
-    "1221221.........",
-    "121.1221........",
-    "11..1221........",
-    "1....1221.......",
-    ".....111........",
-};
-
 bool vgpu_send_cursor_cmd(VirtioGpuDev* d, const VgpuUpdateCursor& cmd) {
     if (d->cur_qsz == 0 || d->cur_dma_va == 0) return false;
     constexpr uint32_t kCurOffDesc  = 0x0000u;
@@ -1177,17 +1159,9 @@ bool vgpu_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, 
     if (argb64x64 != nullptr) {
         for (uint32_t i = 0; i < 64u * 64u; ++i) pix[i] = abi::cpu_to_le32(argb64x64[i]);
     } else {
-        for (uint32_t y = 0; y < 64u; ++y) {
-            for (uint32_t x = 0; x < 64u; ++x) {
-                uint32_t col = 0x00000000u;
-                if (y < 16u && x < 16u) {
-                    const char c = kVgpuArrow16[y][x];
-                    if (c == '1') col = 0xFF000000u;
-                    else if (c == '2') col = 0xFFFFFFFFu;
-                }
-                pix[y * 64u + x] = abi::cpu_to_le32(col);
-            }
-        }
+        static uint32_t tmp[64u * 64u];
+        abi::cursor::render_argb64x64(abi::cursor::Shape::kArrow, tmp);
+        for (uint32_t i = 0; i < 64u * 64u; ++i) pix[i] = abi::cpu_to_le32(tmp[i]);
     }
     mb();
 

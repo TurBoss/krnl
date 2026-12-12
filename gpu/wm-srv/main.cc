@@ -1,3 +1,4 @@
+#include "abi/cursor.h"
 #include "common/ring_client.h"
 
 namespace {
@@ -121,9 +122,17 @@ struct WmState {
             p = usr::append_str(buf, p, " 1");
             fb_cmd(ring, buf, p);
         } else {
-            // Software fallback arrow cursor
-            draw_rect(ring, static_cast<uint32_t>(cur_x), static_cast<uint32_t>(cur_y), 10, 10, 0x000000u);
-            draw_rect(ring, static_cast<uint32_t>(cur_x + 1), static_cast<uint32_t>(cur_y + 1), 8, 8, 0xFFFFFFu);
+            // Software fallback cursor rendered from shared abi::cursor glyph library
+            for (uint32_t gy = 0; gy < abi::cursor::kGlyphSize; ++gy) {
+                for (uint32_t gx = 0; gx < abi::cursor::kGlyphSize; ++gx) {
+                    const uint8_t s = abi::cursor::sample_shape(abi::cursor::Shape::kArrow, gx, gy);
+                    if (s != 0u) {
+                        draw_rect(ring, static_cast<uint32_t>(cur_x) + gx,
+                                  static_cast<uint32_t>(cur_y) + gy, 1u, 1u,
+                                  (s == 2u) ? 0xFFFFFFu : 0x000000u);
+                    }
+                }
+            }
         }
     }
 

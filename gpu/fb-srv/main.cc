@@ -1,3 +1,4 @@
+#include "abi/cursor.h"
 #include "abi/drm.h"
 #include "common/ring_client.h"
 #include "core/util/sw_rast.h"
@@ -893,6 +894,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint32_t dy = parse_dec(buf, msg.len, &pos);
                     const uint32_t rgb = parse_hex32(buf, msg.len, &pos);
                     fb_scroll_up(dev, dy, rgb);
+                    reply_code = static_cast<int32_t>(msg.len);
+                } else if (starts_with(buf, msg.len, "cursor_shape ")) {
+                    size_t pos = 13;
+                    const uint32_t sh_id = parse_dec(buf, msg.len, &pos);
+                    const auto sh = (sh_id <= 3u) ? static_cast<abi::cursor::Shape>(sh_id) : abi::cursor::Shape::kArrow;
+                    if (dev->hw_cursor && dev->hw_cursor_set) {
+                        static uint32_t cbuf[64u * 64u];
+                        uint32_t hx = 0, hy = 0;
+                        abi::cursor::default_hotspot(sh, &hx, &hy);
+                        abi::cursor::render_argb64x64(sh, cbuf);
+                        dev->hw_cursor_set(dev, cbuf, hx, hy);
+                    }
                     reply_code = static_cast<int32_t>(msg.len);
                 } else if (starts_with(buf, msg.len, "cursor ")) {
                     static bool cursor_inited = false;
