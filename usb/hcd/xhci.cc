@@ -71,6 +71,7 @@ struct XhciHcd {
     uintptr_t    db_base = 0;
     bool         csz64 = false;
     uint8_t      max_slots = 0;
+    uint32_t     irq_id = 0;
 
     uintptr_t    dma_va = 0;
     uint64_t     dma_pa = 0;
@@ -126,6 +127,10 @@ struct XhciHcd {
                 evt_deq = (evt_deq + 1u) % kRingTrbs;
                 if (evt_deq == 0) evt_cycle ^= 1u;
                 w64(rt_base + 0x38u, (dma_pa + kOffEvt + static_cast<uint64_t>(evt_deq) * 16u) | (1ULL << 3));
+                w32(rt_base + 0x20u, mm32(rt_base + 0x20u) | 1u); // Clear IMAN.IP
+                if (irq_id != 0 && ring) {
+                    usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 212));
+                }
 
                 if (type == want_type && (want_slot == 0 || sid == want_slot)) {
                     if (out_cc) *out_cc = cc;
@@ -134,7 +139,10 @@ struct XhciHcd {
                     return true;
                 }
             }
-            if ((p & 63u) == 63u && ring) usb_delay(*ring, 1);
+            if ((p & 63u) == 63u && ring) {
+                if (irq_id != 0) (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq_id, 0, 0, 0, 213));
+                usb_delay(*ring, 1);
+            }
         }
         return false;
     }
@@ -495,6 +503,83 @@ int32_t xhci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed /*speed*/, uint8_t ep
     return static_cast<int32_t>(done);
 }
 
+bool xhci_hub_child_attach(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port,
+                           uint8_t hub_nports, UsbSpeed child_speed) {
+    auto* x = reinterpret_cast<XhciHcd*>(hcd);
+    XhciSlot* parent = x->find_slot_by_addr(hub_addr);
+    if (!parent || hub_port == 0 || hub_port > 15u) return false;
+
+    size_t idx = kMaxXhciSlots;
+    for (size_t i = 0; i < kMaxXhciSlots; ++i) {
+        if (!x->slots[i].active) { idx = i; break; }
+    }
+    if (idx >= kMaxXhciSlots) return false;
+
+    // Mark parent hub Slot Context with Hub=1 & Number of Ports via Configure Endpoint
+    const size_t csz = x->csz64 ? 64u : 32u;
+    auto* in_ctx = reinterpret_cast<uint8_t*>(x->dma_va + XhciHcd::kOffInCtx);
+    for (size_t i = 0; i < 2048u; ++i) in_ctx[i] = 0;
+    auto* icc = reinterpret_cast<uint32_t*>(in_ctx);
+    icc[1] = abi::cpu_to_le32(1u << 0); // Slot Context only
+    auto* psc = reinterpret_cast<uint32_t*>(in_ctx + csz);
+    psc[0] = abi::cpu_to_le32((1u << 27) | (1u << 26) | (static_cast<uint32_t>(parent->speed_id) << 20)); // Hub=1
+    psc[1] = abi::cpu_to_le32((static_cast<uint32_t>(hub_nports) << 24) | (static_cast<uint32_t>(parent->port) << 16));
+    uint32_t cc = 0;
+    (void)x->submit_cmd(x->dma_pa + XhciHcd::kOffInCtx, 0, kTrbCfgEp,
+                        static_cast<uint32_t>(parent->slot_id) << 24, nullptr, &cc);
+
+    // Enable Slot + Address Device for the downstream hub child
+    uint8_t sid = 0;
+    if (!x->submit_cmd(0, 0, kTrbEnableSlot, 0, &sid, &cc) || sid == 0 || sid > x->max_slots) {
+        return false;
+    }
+
+    auto* dev_ctx = reinterpret_cast<uint8_t*>(x->dma_va + XhciHcd::kOffDevCtx + idx * 2048u);
+    auto* ep0_rng = reinterpret_cast<uint8_t*>(x->dma_va + XhciHcd::kOffEp0 + idx * 512u);
+    for (size_t i = 0; i < 2048u; ++i) { dev_ctx[i] = 0; in_ctx[i] = 0; }
+    for (size_t i = 0; i < 512u; ++i) ep0_rng[i] = 0;
+
+    auto* dcbaa = reinterpret_cast<uint64_t*>(x->dma_va + XhciHcd::kOffDcbaa);
+    dcbaa[sid] = abi::cpu_to_le64(x->dma_pa + XhciHcd::kOffDevCtx + idx * 2048u);
+
+    const uint8_t spd_id = (child_speed == UsbSpeed::kLow) ? 2u
+                         : ((child_speed == UsbSpeed::kHigh) ? 3u : 1u);
+    const uint16_t mps = (spd_id == 3u) ? 64u : 8u;
+
+    icc[1] = abi::cpu_to_le32((1u << 0) | (1u << 1));
+    auto* sc = reinterpret_cast<uint32_t*>(in_ctx + csz);
+    sc[0] = abi::cpu_to_le32((1u << 27) | (static_cast<uint32_t>(spd_id) << 20) | (hub_port & 0xFu));
+    sc[1] = abi::cpu_to_le32(static_cast<uint32_t>(parent->port) << 16);
+    if (parent->speed_id == 3u && (spd_id == 1u || spd_id == 2u)) {
+        // High-Speed hub TT fields (Parent Hub Slot ID + Parent Port Number)
+        sc[2] = abi::cpu_to_le32(static_cast<uint32_t>(parent->slot_id) | (static_cast<uint32_t>(hub_port) << 8));
+    }
+
+    auto* ep0 = reinterpret_cast<uint32_t*>(in_ctx + csz * 2u);
+    ep0[1] = abi::cpu_to_le32((3u << 1) | (4u << 3) | (static_cast<uint32_t>(mps) << 16));
+    const uint64_t ep0_pa = (x->dma_pa + XhciHcd::kOffEp0 + idx * 512u) | 1ULL;
+    ep0[2] = abi::cpu_to_le32(static_cast<uint32_t>(ep0_pa & 0xFFFFFFFFu));
+    ep0[3] = abi::cpu_to_le32(static_cast<uint32_t>(ep0_pa >> 32));
+    ep0[4] = abi::cpu_to_le32(8u);
+
+    usb_mb();
+    if (!x->submit_cmd(x->dma_pa + XhciHcd::kOffInCtx, 0, kTrbAddrDev,
+                       static_cast<uint32_t>(sid) << 24, nullptr, &cc)) {
+        return false;
+    }
+
+    x->slots[idx] = XhciSlot{};
+    x->slots[idx].active = true;
+    x->slots[idx].slot_id = sid;
+    x->slots[idx].port = parent->port;
+    x->slots[idx].usb_addr = 0;
+    x->slots[idx].speed_id = spd_id;
+    x->slots[idx].ep0_cycle = 1;
+    x->slots[idx].intr_cycle = 1;
+    x->last_reset_slot = static_cast<int32_t>(idx);
+    return true;
+}
+
 } // namespace
 
 UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -565,9 +650,18 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(g_xhci.rt_base + 0x28u, 1u); // ERSTSZ = 1
     w64(g_xhci.rt_base + 0x38u, dma_pa + XhciHcd::kOffEvt); // ERDP
     w64(g_xhci.rt_base + 0x30u, dma_pa + XhciHcd::kOffErst); // ERSTBA
+    w32(g_xhci.rt_base + 0x24u, 0u); // IMOD = 0
+    w32(g_xhci.rt_base + 0x20u, 3u); // IMAN.IP clear + IMAN.IE = 1
 
-    // Start xHCI (USBCMD.RS = 1)
-    w32(g_xhci.op_base + 0x00u, 1u);
+    // Claim PCI IRQ for interrupt-driven completions if available
+    if (pinfo.irq > 0 && pinfo.irq < 32u) {
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 214)) == 0) {
+            g_xhci.irq_id = pinfo.irq;
+        }
+    }
+
+    // Start xHCI (USBCMD.RS = 1 | USBCMD.INTE = 1)
+    w32(g_xhci.op_base + 0x00u, (1u << 0) | (1u << 2));
     for (int i = 0; i < 100 && (mm32(g_xhci.op_base + 0x04u) & 1u) != 0; ++i) usb_delay(ring, 1);
 
     g_xhci.base.name = "xhci";
@@ -577,6 +671,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     g_xhci.base.intr_in = xhci_intr_in;
     g_xhci.base.isoc_out = nullptr;
     g_xhci.base.bulk_xfer = xhci_bulk_xfer;
+    g_xhci.base.hub_child_attach = xhci_hub_child_attach;
     return &g_xhci.base;
 }
 

@@ -840,6 +840,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     p = usr::append_str(out, p, dev->name ? dev->name : "none");
                     p = usr::append_str(out, p, " hw=");
                     p = usr::append_uint(out, p, dev->hw_present ? 1u : 0u);
+                    p = usr::append_str(out, p, " hw_cursor=");
+                    p = usr::append_uint(out, p, dev->hw_cursor ? 1u : 0u);
                 } else {
                     p = usr::append_str(out, p, "NO-FB");
                 }
@@ -891,6 +893,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint32_t dy = parse_dec(buf, msg.len, &pos);
                     const uint32_t rgb = parse_hex32(buf, msg.len, &pos);
                     fb_scroll_up(dev, dy, rgb);
+                    reply_code = static_cast<int32_t>(msg.len);
+                } else if (starts_with(buf, msg.len, "cursor ")) {
+                    static bool cursor_inited = false;
+                    size_t pos = 7;
+                    const int32_t cx = static_cast<int32_t>(parse_dec(buf, msg.len, &pos));
+                    const int32_t cy = static_cast<int32_t>(parse_dec(buf, msg.len, &pos));
+                    uint32_t vis = 1u;
+                    if (pos < msg.len) vis = parse_dec(buf, msg.len, &pos);
+                    if (dev->hw_cursor && dev->hw_cursor_set && dev->hw_cursor_move) {
+                        if (!cursor_inited) {
+                            dev->hw_cursor_set(dev, nullptr, 0u, 0u);
+                            cursor_inited = true;
+                        }
+                        dev->hw_cursor_move(dev, cx, cy, vis != 0u);
+                    }
                     reply_code = static_cast<int32_t>(msg.len);
                 } else {
                     reply_code = abi::kErrInval;

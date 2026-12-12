@@ -117,9 +117,25 @@ constexpr uint32_t kAcAtModeAgte       = 0x0000E000u;
 constexpr uint32_t kAcAlphaSelFromTex  = 0x00000000u;
 constexpr uint32_t kAcAlphaSelDiffused = 0x01000000u;
 
-// MGA1064 integrated RAMDAC (indexed via 0x3C00 / 0x3C0A)
+// MGA1064 integrated RAMDAC (indexed via 0x3C00 / 0x3C0A) + HW Cursor registers
 constexpr uintptr_t kMgaDacIdx      = 0x3C00;
 constexpr uintptr_t kMgaDacData     = 0x3C0A;
+constexpr uintptr_t kMgaCurPosXL    = 0x3C0C;
+constexpr uintptr_t kMgaCurPosXH    = 0x3C0D;
+constexpr uintptr_t kMgaCurPosYL    = 0x3C0E;
+constexpr uintptr_t kMgaCurPosYH    = 0x3C0F;
+constexpr uint8_t   kDacXCurAddL    = 0x04;
+constexpr uint8_t   kDacXCurAddH    = 0x05;
+constexpr uint8_t   kDacXCurCtrl    = 0x06;
+constexpr uint8_t   kDacXCurCol0R   = 0x08;
+constexpr uint8_t   kDacXCurCol0G   = 0x09;
+constexpr uint8_t   kDacXCurCol0B   = 0x0A;
+constexpr uint8_t   kDacXCurCol1R   = 0x0C;
+constexpr uint8_t   kDacXCurCol1G   = 0x0D;
+constexpr uint8_t   kDacXCurCol1B   = 0x0E;
+constexpr uint8_t   kDacXCurCol2R   = 0x10;
+constexpr uint8_t   kDacXCurCol2G   = 0x11;
+constexpr uint8_t   kDacXCurCol2B   = 0x12;
 constexpr uint8_t   kDacXMulCtrl    = 0x19;
 constexpr uint8_t   kDacXPixPllCM   = 0x4C;
 constexpr uint8_t   kDacXPixPllCN   = 0x4D;
@@ -180,6 +196,9 @@ struct MgaDev {
     uint16_t  device_id = 0;
     uint32_t  scanout_vram_off = 0;
     uint32_t  cur_pitch_px = 0;
+    uint32_t  cursor_vram_off = 0;
+    uint32_t  cursor_hot_x = 0, cursor_hot_y = 0;
+    bool      cursor_ready = false;
 
     // Primary PCI bus-mastering DMA ping-pong ring (2 x 8 KiB contiguous DMA slots)
     bool      dma_enabled = false;
@@ -1217,6 +1236,92 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     return true;
 }
 
+// Built-in 16x16 crisp arrow cursor (0=transparent, 1=black outline, 2=white fill)
+constexpr const char* kMgaArrow16[16] = {
+    "1...............",
+    "11..............",
+    "121.............",
+    "1221............",
+    "12221...........",
+    "122221..........",
+    "1222221.........",
+    "12222221........",
+    "122222221.......",
+    "1222222221......",
+    "12222211111.....",
+    "1221221.........",
+    "121.1221........",
+    "11..1221........",
+    "1....1221.......",
+    ".....111........",
+};
+
+bool mga_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (!m->base.pixels || m->base.vram_bytes < 8192u) return false;
+    const uint32_t cur_off = static_cast<uint32_t>((m->base.vram_bytes - 4096u) & ~0xFFFu);
+    auto* dst = reinterpret_cast<volatile uint8_t*>(m->base.pixels) + cur_off;
+
+    // MGA1064 XGA 3-color mode (XCURCTRL = 0x03): 64x64, 16 bytes/row:
+    // bytes 0..7 = plane 0 (LSB, 8 pixels/byte MSB-first), bytes 8..15 = plane 1 (MSB).
+    // 00=color0 (black), 01=color1 (white), 10=transparent, 11=color2 (accent).
+    for (uint32_t y = 0; y < 64u; ++y) {
+        uint8_t p0[8]{};
+        uint8_t p1[8]{};
+        for (uint32_t x = 0; x < 64u; ++x) {
+            uint8_t code = 2u; // transparent
+            if (argb64x64 != nullptr) {
+                const uint32_t px = argb64x64[y * 64u + x];
+                const uint8_t a = static_cast<uint8_t>(px >> 24);
+                if (a >= 128u) {
+                    const uint32_t lum = ((px >> 16) & 0xFFu) + ((px >> 8) & 0xFFu) + (px & 0xFFu);
+                    code = (lum >= 384u) ? 1u : 0u;
+                }
+            } else if (y < 16u && x < 16u) {
+                const char c = kMgaArrow16[y][x];
+                if (c == '1') code = 0u;      // black outline
+                else if (c == '2') code = 1u; // white fill
+            }
+            const uint8_t bit = static_cast<uint8_t>(1u << (7u - (x & 7u)));
+            if (code & 1u) p0[x >> 3] |= bit;
+            if (code & 2u) p1[x >> 3] |= bit;
+        }
+        for (uint32_t b = 0; b < 8u; ++b) {
+            dst[y * 16u + b]      = p0[b];
+            dst[y * 16u + 8u + b] = p1[b];
+        }
+    }
+    mga_mb();
+
+    // Program MGA1064 cursor VRAM address & 3-color palette
+    w_dac(m->mmio, kDacXCurCtrl, 0x00u);
+    w_dac(m->mmio, kDacXCurAddL, static_cast<uint8_t>((cur_off >> 10) & 0xFFu));
+    w_dac(m->mmio, kDacXCurAddH, static_cast<uint8_t>((cur_off >> 18) & 0x3Fu));
+    w_dac(m->mmio, kDacXCurCol0R, 0x00u); w_dac(m->mmio, kDacXCurCol0G, 0x00u); w_dac(m->mmio, kDacXCurCol0B, 0x00u);
+    w_dac(m->mmio, kDacXCurCol1R, 0xFFu); w_dac(m->mmio, kDacXCurCol1G, 0xFFu); w_dac(m->mmio, kDacXCurCol1B, 0xFFu);
+    w_dac(m->mmio, kDacXCurCol2R, 0x38u); w_dac(m->mmio, kDacXCurCol2G, 0xB2u); w_dac(m->mmio, kDacXCurCol2B, 0xACu);
+    m->cursor_vram_off = cur_off;
+    m->cursor_hot_x = hot_x < 64u ? hot_x : 0u;
+    m->cursor_hot_y = hot_y < 64u ? hot_y : 0u;
+    m->cursor_ready = true;
+    return true;
+}
+
+bool mga_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (!m->cursor_ready) return false;
+    int32_t px = x + 64 - static_cast<int32_t>(m->cursor_hot_x);
+    int32_t py = y + 64 - static_cast<int32_t>(m->cursor_hot_y);
+    if (px < 0) px = 0;
+    if (py < 0) py = 0;
+    w8(m->mmio, kMgaCurPosXL, static_cast<uint8_t>(px & 0xFF));
+    w8(m->mmio, kMgaCurPosXH, static_cast<uint8_t>((px >> 8) & 0x0F));
+    w8(m->mmio, kMgaCurPosYL, static_cast<uint8_t>(py & 0xFF));
+    w8(m->mmio, kMgaCurPosYH, static_cast<uint8_t>((py >> 8) & 0x0F));
+    w_dac(m->mmio, kDacXCurCtrl, visible ? 0x03u : 0x00u);
+    return true;
+}
+
 } // namespace
 
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -1236,6 +1341,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.base.hw_present         = true;
     m.base.hw_2d_accel        = true;
     m.base.hw_3d_accel        = true;
+    m.base.hw_cursor          = true;
     m.base.pixels             = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
     m.base.vram_bytes         = mapped_vram;
     m.base.hw_fill_rect       = mga_hw_fill_rect;
@@ -1248,6 +1354,8 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.base.hw_draw_gouraud_tri = mga_hw_draw_gouraud_tri;
     m.base.hw_draw_tex_tri     = mga_hw_draw_tex_tri;
     m.base.hw_set_3d_state     = mga_hw_set_3d_state;
+    m.base.hw_cursor_set       = mga_hw_cursor_set;
+    m.base.hw_cursor_move      = mga_hw_cursor_move;
 
     // Allocate 16 KiB contiguous <4 GiB DMA memory for 2 x 8 KiB ping-pong primary DMA ring.
     // Falls back seamlessly to MMIO FIFO if DMA allocation is unavailable or >4 GiB.

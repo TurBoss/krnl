@@ -180,6 +180,13 @@ g_mod_nfs_srv_start:
 g_mod_nfs_srv_end:
 
 .balign 16
+.global g_mod_wm_srv_start
+.global g_mod_wm_srv_end
+g_mod_wm_srv_start:
+    .incbin "wm-srv.elf"
+g_mod_wm_srv_end:
+
+.balign 16
 .global g_mod_hfs_srv_start
 .global g_mod_hfs_srv_end
 g_mod_hfs_srv_start:

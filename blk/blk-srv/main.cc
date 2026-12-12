@@ -36,7 +36,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    blk::BlkDev* dev = blk::probe_blk(ring);
+    blk::BlkDev* devs[2]{};
+    const size_t dev_cnt = blk::probe_blk_all(ring, devs, 2);
+    blk::BlkDev* dev = devs[0];
+    blk::BlkDev* dev1 = (dev_cnt > 1) ? devs[1] : nullptr;
     uint8_t* ramdisk = nullptr;
     constexpr uint32_t kRamdiskBaseSec = 64;
     constexpr uint32_t kRamdiskSectors = 448; // 224 KiB demand-zero fallback RAM disk for non-VirtIO targets
@@ -53,6 +56,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_disk = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kDevPath),
                                                                sizeof(kDevPath) - 1, 0, 102));
+
+    int32_t ep_disk1 = -1;
+    if (dev1) {
+        static constexpr char kDev1Path[] = "/dev/blk1";
+        ep_disk1 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                      reinterpret_cast<uintptr_t>(kDev1Path),
+                                                      sizeof(kDev1Path) - 1, 0, 102));
+    }
 
     static constexpr char kAlias[] = "/disk0";
     abi::Sqe bind_sqe = usr::make_sqe(abi::OpCode::kBind, 0,
@@ -441,6 +452,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         pos = usr::append_uint(ctxt, pos, cache_dma_multi);
                         pos = usr::append_str(ctxt, pos, " slots=");
                         pos = usr::append_uint(ctxt, pos, kCacheSlots);
+                        if (dev1) {
+                            pos = usr::append_str(ctxt, pos, " blk1=");
+                            pos = usr::append_str(ctxt, pos, dev1->name ? dev1->name : "disk");
+                        }
                         ctxt[pos++] = '\n';
                         const size_t n = (pos < msg.len) ? pos : msg.len;
                         for (size_t k = 0; k < n; ++k) dst[msg.shm_offset + k] = ctxt[k];
@@ -487,6 +502,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         reply_code = abi::kErrInval;
                     }
+                }
+            } else if (ep_disk1 >= 0 && cur_ep == ep_disk1 && dev1) {
+                if (msg.shm_id != 0 && msg.len > 0 && msg.len <= 16384u &&
+                    msg.shm_offset <= 262144u && msg.len <= 262144u - msg.shm_offset) {
+                    char* dst = map_client_shm(ring, msg.shm_id);
+                    if (dst) {
+                        const uint32_t nsecs = (msg.len + 511u) / 512u;
+                        const bool is_w = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
+                        char* ptr = dst + msg.shm_offset;
+                        for (uint32_t s = 0; s < nsecs; ++s) {
+                            const uint32_t ch = (msg.len - s * 512u > 512u) ? 512u : (msg.len - s * 512u);
+                            if (is_w) dev1->write_sector(dev1, ring, msg.file_offset + s, ptr + s * 512u, ch);
+                            else dev1->read_sector(dev1, ring, msg.file_offset + s, ptr + s * 512u, ch);
+                        }
+                        reply_code = static_cast<int32_t>(msg.len);
+                    } else {
+                        reply_code = abi::kErrInval;
+                    }
+                } else {
+                    reply_code = abi::kErrInval;
                 }
             } else {
                 uint32_t lba_base = 0;

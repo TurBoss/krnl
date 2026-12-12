@@ -17,14 +17,20 @@ constexpr uint16_t kVringDescFWrite = 2u;
 constexpr uint32_t kVgpuFeatVirgl = 1u << 0;
 
 constexpr uint32_t kVgpuCmdGetDisplayInfo       = 0x0100u;
+constexpr uint32_t kVgpuCmdResourceCreate2d     = 0x0101u;
 constexpr uint32_t kVgpuCmdResourceUnref        = 0x0102u;
 constexpr uint32_t kVgpuCmdSetScanout           = 0x0103u;
 constexpr uint32_t kVgpuCmdResourceFlush        = 0x0104u;
+constexpr uint32_t kVgpuCmdTransferToHost2d     = 0x0105u;
+constexpr uint32_t kVgpuCmdResourceAttachBack   = 0x0106u;
 constexpr uint32_t kVgpuCmdCtxCreate            = 0x0200u;
 constexpr uint32_t kVgpuCmdCtxAttachResource    = 0x0202u;
 constexpr uint32_t kVgpuCmdCtxDetachResource    = 0x0203u;
 constexpr uint32_t kVgpuCmdResourceCreate3d     = 0x0204u;
 constexpr uint32_t kVgpuCmdSubmit3d             = 0x0207u;
+constexpr uint32_t kVgpuCmdUpdateCursor         = 0x0300u;
+constexpr uint32_t kVgpuCmdMoveCursor           = 0x0301u;
+constexpr uint32_t kVgpuFmtB8G8R8A8Unorm2d      = 1u;
 
 constexpr uint32_t kVgpuRespOkNoData      = 0x1100u;
 constexpr uint32_t kVgpuRespOkDisplayInfo = 0x1101u;
@@ -81,6 +87,7 @@ constexpr uint32_t kResFront     = 1u;
 constexpr uint32_t kResBack      = 2u;
 constexpr uint32_t kResDepth     = 3u;
 constexpr uint32_t kResVbo       = 4u;
+constexpr uint32_t kResCursor    = 5u;
 constexpr uint32_t kResTexBase   = 8u;
 constexpr uint32_t kMaxVirglTex  = 8u;
 
@@ -194,6 +201,39 @@ struct VgpuCmdSubmit3d {
     uint32_t    size, pad;
 };
 
+struct VgpuResourceCreate2d {
+    VgpuCtrlHdr hdr;
+    uint32_t    resource_id, format, width, height;
+};
+
+struct VgpuMemEntry {
+    uint64_t addr;
+    uint32_t length, padding;
+};
+
+struct VgpuResourceAttachBacking {
+    VgpuCtrlHdr  hdr;
+    uint32_t     resource_id, nr_entries;
+    VgpuMemEntry entry;
+};
+
+struct VgpuTransferToHost2d {
+    VgpuCtrlHdr hdr;
+    VgpuRect    r;
+    uint64_t    offset;
+    uint32_t    resource_id, padding;
+};
+
+struct VgpuCursorPos {
+    uint32_t scanout_id, x, y, padding;
+};
+
+struct VgpuUpdateCursor {
+    VgpuCtrlHdr   hdr;
+    VgpuCursorPos pos;
+    uint32_t      resource_id, hot_x, hot_y, padding;
+};
+
 struct VirglVertex {
     float x, y, z, w;
     float r, g, b, a;
@@ -225,6 +265,14 @@ uintptr_t vgpu_dummy_fb_va() {
 #endif
 }
 
+uintptr_t vgpu_cursor_dma_va() {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    return 0x00000010001A0000ULL;
+#else
+    return 0x101A0000U;
+#endif
+}
+
 struct VirglTexSlot {
     bool     used = false;
     uint32_t vram_off = 0u, w = 0u, h = 0u, res_id = 0u, sview_id = 0u;
@@ -235,6 +283,12 @@ struct VirtioGpuDev {
     uintptr_t cfg = 0, notify = 0, isr = 0, dma_va = 0;
     uint64_t  dma_pa = 0;
     uint16_t  qsz = 16, avail_idx = 0, last_used_idx = 0;
+    // Cursor queue (virtqueue 1) + 64x64 BGRA DMA backing
+    uintptr_t cur_notify = 0, cur_dma_va = 0;
+    uint64_t  cur_dma_pa = 0;
+    uint16_t  cur_qsz = 0, cur_avail_idx = 0, cur_last_used_idx = 0;
+    bool      cur_res_created = false;
+    uint32_t  cur_hot_x = 0, cur_hot_y = 0;
     VirglTexSlot tex_slots[kMaxVirglTex]{};
     uint32_t  bound_sview = 0u;
     uint32_t  bound_cbuf = 0, bound_fs = 0, bound_dsa = 0;
@@ -1059,6 +1113,140 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     return vgpu_hw_set_scanout(&d->base, 0u, false);
 }
 
+constexpr const char* kVgpuArrow16[16] = {
+    "1...............",
+    "11..............",
+    "121.............",
+    "1221............",
+    "12221...........",
+    "122221..........",
+    "1222221.........",
+    "12222221........",
+    "122222221.......",
+    "1222222221......",
+    "12222211111.....",
+    "1221221.........",
+    "121.1221........",
+    "11..1221........",
+    "1....1221.......",
+    ".....111........",
+};
+
+bool vgpu_send_cursor_cmd(VirtioGpuDev* d, const VgpuUpdateCursor& cmd) {
+    if (d->cur_qsz == 0 || d->cur_dma_va == 0) return false;
+    constexpr uint32_t kCurOffDesc  = 0x0000u;
+    constexpr uint32_t kCurOffAvail = 0x0200u;
+    constexpr uint32_t kCurOffUsed  = 0x0300u;
+    constexpr uint32_t kCurOffCmd   = 0x0400u;
+    auto* dst = reinterpret_cast<uint8_t*>(d->cur_dma_va + kCurOffCmd);
+    const auto* src = reinterpret_cast<const uint8_t*>(&cmd);
+    for (size_t i = 0; i < sizeof(cmd); ++i) dst[i] = src[i];
+
+    auto* desc = reinterpret_cast<volatile VirtqDesc*>(d->cur_dma_va + kCurOffDesc);
+    desc[0].addr  = abi::cpu_to_le64(d->cur_dma_pa + kCurOffCmd);
+    desc[0].len   = abi::cpu_to_le32(static_cast<uint32_t>(sizeof(cmd)));
+    desc[0].flags = 0;
+    desc[0].next  = 0;
+
+    auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->cur_dma_va + kCurOffAvail + 2u);
+    auto* avail_ring    = reinterpret_cast<volatile uint16_t*>(d->cur_dma_va + kCurOffAvail + 4u);
+    auto* used_idx_ptr  = reinterpret_cast<volatile uint16_t*>(d->cur_dma_va + kCurOffUsed + 2u);
+
+    avail_ring[d->cur_avail_idx % d->cur_qsz] = 0;
+    ++d->cur_avail_idx;
+    mb();
+    *avail_idx_ptr = abi::cpu_to_le16(d->cur_avail_idx);
+    mb();
+    w16(d->cur_notify, 1u);
+
+    for (uint32_t spin = 0; spin < 4000000u; ++spin) {
+        mb();
+        if (abi::le16_to_cpu(*used_idx_ptr) != d->cur_last_used_idx) {
+            ++d->cur_last_used_idx;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool vgpu_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
+    if (d->cur_qsz == 0 || d->cur_dma_va == 0) return false;
+    constexpr uint32_t kCurOffPix = 0x1000u; // 64*64*4 = 16384 bytes
+    auto* pix = reinterpret_cast<uint32_t*>(d->cur_dma_va + kCurOffPix);
+    if (argb64x64 != nullptr) {
+        for (uint32_t i = 0; i < 64u * 64u; ++i) pix[i] = abi::cpu_to_le32(argb64x64[i]);
+    } else {
+        for (uint32_t y = 0; y < 64u; ++y) {
+            for (uint32_t x = 0; x < 64u; ++x) {
+                uint32_t col = 0x00000000u;
+                if (y < 16u && x < 16u) {
+                    const char c = kVgpuArrow16[y][x];
+                    if (c == '1') col = 0xFF000000u;
+                    else if (c == '2') col = 0xFFFFFFFFu;
+                }
+                pix[y * 64u + x] = abi::cpu_to_le32(col);
+            }
+        }
+    }
+    mb();
+
+    if (!d->cur_res_created) {
+        VgpuResourceCreate2d c2d{};
+        c2d.hdr.type    = abi::cpu_to_le32(kVgpuCmdResourceCreate2d);
+        c2d.resource_id = abi::cpu_to_le32(kResCursor);
+        c2d.format      = abi::cpu_to_le32(kVgpuFmtB8G8R8A8Unorm2d);
+        c2d.width       = abi::cpu_to_le32(64u);
+        c2d.height      = abi::cpu_to_le32(64u);
+        VgpuCtrlHdr resp{};
+        if (!vgpu_send_cmd(d, &c2d, sizeof(c2d), &resp, sizeof(resp))) return false;
+
+        VgpuResourceAttachBacking ab{};
+        ab.hdr.type     = abi::cpu_to_le32(kVgpuCmdResourceAttachBack);
+        ab.resource_id  = abi::cpu_to_le32(kResCursor);
+        ab.nr_entries   = abi::cpu_to_le32(1u);
+        ab.entry.addr   = abi::cpu_to_le64(d->cur_dma_pa + kCurOffPix);
+        ab.entry.length = abi::cpu_to_le32(64u * 64u * 4u);
+        if (!vgpu_send_cmd(d, &ab, sizeof(ab), &resp, sizeof(resp))) return false;
+        d->cur_res_created = true;
+    }
+
+    VgpuTransferToHost2d xfer{};
+    xfer.hdr.type    = abi::cpu_to_le32(kVgpuCmdTransferToHost2d);
+    xfer.r.width     = abi::cpu_to_le32(64u);
+    xfer.r.height    = abi::cpu_to_le32(64u);
+    xfer.resource_id = abi::cpu_to_le32(kResCursor);
+    VgpuCtrlHdr resp{};
+    if (!vgpu_send_cmd(d, &xfer, sizeof(xfer), &resp, sizeof(resp))) return false;
+
+    d->cur_hot_x = hot_x < 64u ? hot_x : 0u;
+    d->cur_hot_y = hot_y < 64u ? hot_y : 0u;
+
+    VgpuUpdateCursor uc{};
+    uc.hdr.type       = abi::cpu_to_le32(kVgpuCmdUpdateCursor);
+    uc.pos.scanout_id = 0;
+    uc.resource_id    = abi::cpu_to_le32(kResCursor);
+    uc.hot_x          = abi::cpu_to_le32(d->cur_hot_x);
+    uc.hot_y          = abi::cpu_to_le32(d->cur_hot_y);
+    return vgpu_send_cursor_cmd(d, uc);
+}
+
+bool vgpu_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
+    if (!d->cur_res_created) return false;
+    const uint32_t cx = (x < 0) ? 0u : static_cast<uint32_t>(x);
+    const uint32_t cy = (y < 0) ? 0u : static_cast<uint32_t>(y);
+    VgpuUpdateCursor uc{};
+    uc.hdr.type       = abi::cpu_to_le32(visible ? kVgpuCmdMoveCursor : kVgpuCmdUpdateCursor);
+    uc.pos.scanout_id = 0;
+    uc.pos.x          = abi::cpu_to_le32(cx);
+    uc.pos.y          = abi::cpu_to_le32(cy);
+    uc.resource_id    = abi::cpu_to_le32(visible ? kResCursor : 0u);
+    uc.hot_x          = abi::cpu_to_le32(d->cur_hot_x);
+    uc.hot_y          = abi::cpu_to_le32(d->cur_hot_y);
+    return vgpu_send_cursor_cmd(d, uc);
+}
+
 } // namespace
 
 FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -1109,6 +1297,35 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(d.cfg + 0x30, static_cast<uint32_t>(used_pa));
     w32(d.cfg + 0x34, static_cast<uint32_t>(used_pa >> 32));
     w16(d.cfg + 0x1C, 1u); // queue_enable
+
+    // Set up optional cursorq (queue 1) with 20 KiB DMA (4 KiB rings + 16 KiB 64x64 BGRA backing).
+    w16(d.cfg + 0x16, 1u);
+    const uint16_t cur_max_q = r16(d.cfg + 0x18);
+    if (cur_max_q >= 2u) {
+        uint64_t cur_pa = 0;
+        const uintptr_t cur_va = vgpu_cursor_dma_va();
+        abi::Sqe csqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, cur_va, 20480u, 0, 132);
+        csqe.aux[0] = reinterpret_cast<uintptr_t>(&cur_pa);
+        if (usr::ring_call(ring, csqe) == 0 && cur_pa != 0) {
+            d.cur_dma_va = cur_va;
+            d.cur_dma_pa = cur_pa;
+            d.cur_qsz    = (cur_max_q < 16u) ? cur_max_q : 16u;
+            w16(d.cfg + 0x18, d.cur_qsz);
+            const uint16_t cnoff = r16(d.cfg + 0x1E);
+            d.cur_notify = bar_va + pinfo.virtio.notify_off + static_cast<uintptr_t>(cnoff) * pinfo.virtio.notify_mult;
+            const uint64_t cdesc  = cur_pa + 0x0000u;
+            const uint64_t cavail = cur_pa + 0x0200u;
+            const uint64_t cused  = cur_pa + 0x0300u;
+            w32(d.cfg + 0x20, static_cast<uint32_t>(cdesc));
+            w32(d.cfg + 0x24, static_cast<uint32_t>(cdesc >> 32));
+            w32(d.cfg + 0x28, static_cast<uint32_t>(cavail));
+            w32(d.cfg + 0x2C, static_cast<uint32_t>(cavail >> 32));
+            w32(d.cfg + 0x30, static_cast<uint32_t>(cused));
+            w32(d.cfg + 0x34, static_cast<uint32_t>(cused >> 32));
+            w16(d.cfg + 0x1C, 1u); // queue_enable
+        }
+    }
+
     w8(d.cfg + 0x14, 1u | 2u | 8u | 4u); // DRIVER_OK
 
     // Query host display dimensions.
@@ -1137,6 +1354,7 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_present         = true;
     d.base.hw_2d_accel        = true;
     d.base.hw_3d_accel        = true;
+    d.base.hw_cursor          = (d.cur_qsz > 0);
     d.base.width              = w;
     d.base.height             = h;
     d.base.bpp                = 32u;
@@ -1154,6 +1372,8 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_bind_shader     = vgpu_hw_bind_shader;
     d.base.hw_set_scanout     = vgpu_hw_set_scanout;
     d.base.hw_wait_idle       = vgpu_hw_wait_idle;
+    d.base.hw_cursor_set      = vgpu_hw_cursor_set;
+    d.base.hw_cursor_move     = vgpu_hw_cursor_move;
 
     if (!vgpu_init_virgl_pipeline(&d)) return nullptr;
     return &d.base;

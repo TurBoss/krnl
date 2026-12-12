@@ -121,6 +121,8 @@ struct UsbHcd {
     // Synchronous Bulk-IN / Bulk-OUT transfer (for USB Mass Storage BOT).
     int32_t (*bulk_xfer)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
                          uint16_t max_pkt, uint8_t* toggle, void* buf, uint32_t len) = nullptr;
+    bool    (*hub_child_attach)(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port,
+                                uint8_t hub_nports, UsbSpeed child_speed) = nullptr;
 };
 
 struct UsbBus {

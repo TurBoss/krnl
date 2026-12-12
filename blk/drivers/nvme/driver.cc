@@ -141,9 +141,16 @@ bool nvme_io_one(NvmeDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, 
             d->iocq_head = static_cast<uint16_t>((d->iocq_head + 1u) % kQDepth);
             if (d->iocq_head == 0) d->iocq_phase ^= 1u;
             nv_w32(d->mmio, 0x1000u + 3u * d->dstrd_bytes, d->iocq_head); // I/O CQ #1 Head Doorbell
+            if (d->base.irq_id != 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 123));
+            }
             return ((st >> 1) & 0x7FFu) == 0;
         }
-        if ((spin & 0x3FFFu) == 0x3FFFu) {
+        if ((spin & 0xFFu) == 0xFFu) {
+            if (d->base.irq_id != 0 &&
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 124)) > 0) {
+                ++d->base.irq_wakeups;
+            }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 122));
         }
     }
@@ -216,12 +223,12 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     for (uint32_t i = 0; i < 500000u && (nv_r32(d.mmio, 0x1C) & 1u) == 0; ++i) {}
     if ((nv_r32(d.mmio, 0x1C) & 1u) == 0) return nullptr;
 
-    // 4. Create I/O Completion Queue #1 (opcode 0x05, PC=1).
+    // 4. Create I/O Completion Queue #1 (opcode 0x05, PC=1 | IEN=1).
     NvmeSqe ccq{};
     ccq.cdw0  = 0x05u | (static_cast<uint32_t>(d.next_cid++) << 16);
     ccq.prp1  = d.iocq_pa;
     ccq.cdw10 = ((kQDepth - 1u) << 16) | 1u;
-    ccq.cdw11 = 1u; // Physically Contiguous (PC=1)
+    ccq.cdw11 = 3u; // Physically Contiguous (PC=1) | Interrupts Enabled (IEN=1)
     if (!nvme_admin_cmd(&d, ring, ccq)) return nullptr;
 
     // 5. Create I/O Submission Queue #1 (opcode 0x01, CQID=1, PC=1).
@@ -232,8 +239,13 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     csq.cdw11 = (1u << 16) | 1u; // CQID=1 | PC=1
     if (!nvme_admin_cmd(&d, ring, csq)) return nullptr;
 
+    nv_w32(d.mmio, 0x10u, 1u); // INTMC: unmask interrupt vector 0
     d.base.name = "nvme-pci";
-    d.base.irq_id = pinfo.irq;
+    if (pinfo.irq > 0 && pinfo.irq < 32u) {
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 125)) == 0) {
+            d.base.irq_id = pinfo.irq;
+        }
+    }
     d.base.read_sector = nvme_read_sector;
     d.base.write_sector = nvme_write_sector;
     d.base.io_direct_batch = nvme_io_direct_batch;

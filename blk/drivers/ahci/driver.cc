@@ -100,11 +100,20 @@ bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector
         if ((a_r32(d->port + 0x38) & 1u) == 0) {
             const uint32_t is = a_r32(d->port + 0x10);
             if (is != 0) a_w32(d->port + 0x10, is); // Clear PxIS status bits
+            const uint32_t gis = a_r32(d->abar + 0x08);
+            if (gis != 0) a_w32(d->abar + 0x08, gis); // Clear global IS
+            if (d->base.irq_id != 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 124));
+            }
             if ((is & (1u << 30)) != 0) return false; // TFES error
             blk_mb();
             return true;
         }
-        if ((t & 0x3FFF) == 0x3FFF) {
+        if ((t & 0xFF) == 0xFF) {
+            if (d->base.irq_id != 0 &&
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 125)) > 0) {
+                ++d->base.irq_wakeups;
+            }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 123));
         }
         blk_mb();
@@ -192,11 +201,20 @@ BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     a_w32(d.port + 0x10, 0xFFFFFFFFu); // Clear PxIS
     a_w32(d.port + 0x30, 0xFFFFFFFFu); // Clear PxSERR
 
+    // Enable port D2H FIS interrupt (PxIE.DHRE) and global AHCI interrupt (GHC.IE)
+    a_w32(d.port + 0x14, 1u);
+    a_w32(d.abar + 0x04, a_r32(d.abar + 0x04) | (1u << 1));
+
     // Start FIS receive (FRE) and Command List processing (ST).
     a_w32(d.port + 0x18, a_r32(d.port + 0x18) | (1u << 4));
     a_w32(d.port + 0x18, a_r32(d.port + 0x18) | (1u << 0));
 
     d.base.name = "ahci-sata";
+    if (pinfo.irq > 0 && pinfo.irq < 32u) {
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 126)) == 0) {
+            d.base.irq_id = pinfo.irq;
+        }
+    }
     d.base.read_sector = ahci_read_sector;
     d.base.write_sector = ahci_write_sector;
     d.base.io_direct_batch = ahci_io_direct_batch;

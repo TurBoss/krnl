@@ -34,9 +34,20 @@ uint16_t parse_hex_n(const char* s, int digs) {
 
 } // namespace
 
-BlkDev* probe_blk(abi::IoRing& ring) {
+size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs) {
+    if (!out_devs || max_devs == 0) return 0;
+    size_t count = 0;
+    auto push = [&](BlkDev* d) -> bool {
+        if (!d) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (out_devs[i] == d) return false;
+        }
+        out_devs[count++] = d;
+        return count >= max_devs;
+    };
+
     // 0. Prefer a standalone isolated raw-block driver server (/dev/rawblk0) if present.
-    if (BlkDev* d = probe_blk_ipc(ring)) return d;
+    if (push(probe_blk_ipc(ring))) return count;
 
     // 1. Check platform-mapped MMIO/BootInfo block device (riscv64/aarch64 virtio-mmio, ppc PCI-MMIO).
     abi::BlkDevInfo info{};
@@ -50,21 +61,19 @@ BlkDev* probe_blk(abi::IoRing& ring) {
             pinfo.bar0_is_io = 1;
             pinfo.bar0_addr = info.io_port;
             pinfo.irq = info.irq;
-            if (BlkDev* d = probe_virtio_blk_pci(ring, pinfo)) return d;
+            if (push(probe_virtio_blk_pci(ring, pinfo))) return count;
         } else if (info.mmio_va != 0) {
-            if (BlkDev* d = probe_virtio_blk_mmio(ring, static_cast<uintptr_t>(info.mmio_va), info.irq)) {
-                return d;
-            }
+            if (push(probe_virtio_blk_mmio(ring, static_cast<uintptr_t>(info.mmio_va), info.irq))) return count;
         }
     }
 
     // 2. Zero-BootInfo PCI discovery via /dev/pci against the registered block driver table.
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (pfd < 0) return nullptr;
+    if (pfd < 0) return count;
     char pbuf[2048]{};
     const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
-    if (pn <= 0) return nullptr;
+    if (pn <= 0) return count;
     pbuf[pn] = '\0';
 
     auto match_cls = [](const char* ln, size_t ll, const char* tag) -> bool {
@@ -90,9 +99,9 @@ BlkDev* probe_blk(abi::IoRing& ring) {
         return usr::ring_call(ring, q) == 0 && out->present != 0;
     };
 
-    // Pass 1: VirtIO-blk, NVMe (cls=01:08), and any vendor's AHCI SATA (cls=01:06, e.g. Intel ICH9, JMicron JMB363).
+    // Pass 1: VirtIO-blk, NVMe (cls=01:08), AHCI SATA (cls=01:06), SCSI HBA (cls=01:00).
     const char* p = pbuf;
-    while (*p != '\0') {
+    while (*p != '\0' && count < max_devs) {
         const char* ln = p;
         while (*p != '\0' && *p != '\n') ++p;
         const size_t ll = static_cast<size_t>(p - ln);
@@ -100,40 +109,41 @@ BlkDev* probe_blk(abi::IoRing& ring) {
         if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
         const uint16_t vend = parse_hex_n(ln + 8, 4);
         const uint16_t did  = parse_hex_n(ln + 13, 4);
+        bool matched_tbl = false;
         for (const auto& drv : kPciBlkDrivers) {
             if (drv.vendor == vend && drv.device == did) {
                 abi::PciDevInfo pinfo{};
                 if (map_bdf(ln, &pinfo)) {
-                    if (BlkDev* d = drv.probe(ring, pinfo)) return d;
+                    if (push(drv.probe(ring, pinfo))) return count;
                 }
+                matched_tbl = true;
+                break;
             }
         }
+        if (matched_tbl) continue;
         if (match_cls(ln, ll, "cls=01:08")) {
             abi::PciDevInfo pinfo{};
             if (map_bdf(ln, &pinfo)) {
-                if (BlkDev* d = probe_nvme_pci(ring, pinfo)) return d;
+                if (push(probe_nvme_pci(ring, pinfo))) return count;
             }
-        }
-        if (match_cls(ln, ll, "cls=01:06")) {
+        } else if (match_cls(ln, ll, "cls=01:06")) {
             abi::PciDevInfo pinfo{};
             if (map_bdf(ln, &pinfo)) {
-                if (BlkDev* d = probe_ahci_pci(ring, pinfo)) return d;
+                if (push(probe_ahci_pci(ring, pinfo))) return count;
             }
-        }
-        // Class-based SCSI HBA discovery (cls=01:00: ESP/Am53C974, Symbios 53C8xx, Adaptec AHA-2940).
-        if (match_cls(ln, ll, "cls=01:00")) {
+        } else if (match_cls(ln, ll, "cls=01:00")) {
             abi::PciDevInfo pinfo{};
             if (map_bdf(ln, &pinfo)) {
-                if (BlkDev* d = scsi::probe_esp_pci(ring, pinfo)) return d;
-                if (BlkDev* d = scsi::probe_lsi53c8xx_pci(ring, pinfo)) return d;
-                if (BlkDev* d = scsi::probe_aic7xxx_pci(ring, pinfo)) return d;
+                if (push(scsi::probe_esp_pci(ring, pinfo))) return count;
+                if (push(scsi::probe_lsi53c8xx_pci(ring, pinfo))) return count;
+                if (push(scsi::probe_aic7xxx_pci(ring, pinfo))) return count;
             }
         }
     }
 
     // Pass 2: USB Mass Storage (BOT / SCSI-over-USB on xHCI cls=0c:03:30)
     p = pbuf;
-    while (*p != '\0') {
+    while (*p != '\0' && count < max_devs) {
         const char* ln = p;
         while (*p != '\0' && *p != '\n') ++p;
         const size_t ll = static_cast<size_t>(p - ln);
@@ -142,14 +152,14 @@ BlkDev* probe_blk(abi::IoRing& ring) {
         if (match_cls(ln, ll, "cls=0c:03")) {
             abi::PciDevInfo pinfo{};
             if (map_bdf(ln, &pinfo)) {
-                if (BlkDev* d = probe_usb_msc_pci(ring, pinfo)) return d;
+                if (push(probe_usb_msc_pci(ring, pinfo))) return count;
             }
         }
     }
 
     // Pass 3: PATA / IDE controllers (cls=01:01, e.g. PIIX3/PIIX4, NVIDIA nForce3 PATA/SATA-IDE).
     p = pbuf;
-    while (*p != '\0') {
+    while (*p != '\0' && count < max_devs) {
         const char* ln = p;
         while (*p != '\0' && *p != '\n') ++p;
         const size_t ll = static_cast<size_t>(p - ln);
@@ -158,11 +168,16 @@ BlkDev* probe_blk(abi::IoRing& ring) {
         if (match_cls(ln, ll, "cls=01:01")) {
             abi::PciDevInfo pinfo{};
             if (map_bdf(ln, &pinfo)) {
-                if (BlkDev* d = probe_pata_pci(ring, pinfo)) return d;
+                if (push(probe_pata_pci(ring, pinfo))) return count;
             }
         }
     }
-    return nullptr;
+    return count;
+}
+
+BlkDev* probe_blk(abi::IoRing& ring) {
+    BlkDev* d = nullptr;
+    return (probe_blk_all(ring, &d, 1) > 0) ? d : nullptr;
 }
 
 } // namespace blk

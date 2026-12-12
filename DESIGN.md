@@ -499,6 +499,29 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - `echo start hid-srv > /proc/svc` → `cat /dev/hidctl` → `drv=xhci-usb hw=1` — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 22. Hardware Mouse Cursors (VirtIO-GPU & Matrox MGA), Dual-Stack TCPv6/DNS `AAAA`, Multi-Disk `/dev/blk0`+`/dev/blk1` & xHCI Hubs, `wm-srv` Compositor & PCIe MSI-X
+
+- **Hardware Mouse Cursor Support (`gpu/drivers/fb_drv.h`, `gpu/drivers/virtio-gpu/driver.cc`, `gpu/drivers/matrox-mga/driver.cc`, `gpu/fb-srv/main.cc`)**:
+  - Added `hw_cursor`, `hw_cursor_set()`, and `hw_cursor_move()` to `FbDev`, exposed `hw_cursor=1|0` on `/dev/fb0/ctl`, and added `cursor <x> <y> [0|1]` control commands.
+  - **VirtIO-GPU (`virtio-virgl`)**: Wired VirtIO 1.0 `cursorq` (virtqueue 1) with 20 KiB DMA (4 KiB rings + 16 KiB 64x64 BGRA8888 backing), `RESOURCE_CREATE_2D`, `RESOURCE_ATTACH_BACKING`, `TRANSFER_TO_HOST_2D`, `UPDATE_CURSOR`, and `MOVE_CURSOR` (built-in 16x16 crisp arrow + custom 64x64 ARGB support).
+  - **Matrox MGA (`matrox-g400`/`g200`)**: Implemented MGA1064 integrated RAMDAC hardware cursor (`XCURADDL/H`, `XCURCTRL` 3-color XGA 2bpp 64x64 plane format in top 4 KiB of VRAM, `XCURCOL0..2`, and direct `CURPOSXL/H/YL/H` registers with 64px hardware bias).
+- **Dual-Stack TCPv6 & DNS `AAAA` (`net/net-srv/main.cc`)**:
+  - Added `parse_ip6()`, `parse_connect6_cmd()` (`connect <ipv6>!port` / `connect [<ipv6>]!port`), `send_tcp6_segment()`, and `wait_tcp6_reply()` wired into Plan 9 `/net/tcp` connect/TX/RX/close.
+  - Extended `query_dns_server()` with QTYPE `28` (`AAAA`) parsing (`resolve6 <host>` / `aaaa <host>` on `/net/dns`) and arbitrary target IPv6 writes on `/net/ping6`.
+- **Multi-Disk `/dev/blk0` + `/dev/blk1` & xHCI USB Hub Support (`blk/drivers/blk_drv.h`, `blk/drivers/probe.cc`, `blk/blk-srv/main.cc`, `usb/core/usb.h`, `usb/core/usb_core.cc`, `usb/hcd/xhci.cc`)**:
+  - Added `probe_blk_all()` so `blk-srv` simultaneously exposes up to 2 storage controllers (`/dev/blk0` + `/dev/blk1`, e.g., NVMe + USB Mass Storage, reported via `blk1=` in `/dev/blk0.ctl`).
+  - Added `UsbHcd::hub_child_attach()` and `xhci_hub_child_attach()` (hub Slot Context `Hub=1` + `Number of Ports`, downstream `Enable Slot` + `Address Device` with `Route String` & HS-hub TT fields).
+- **Windowed Framebuffer Compositor (`gpu/wm-srv/main.cc`, `Makefile`, `hal/common/boot_mods.{S,h}`, `user/init/main.cc`)**:
+  - Added on-demand `wm-srv` compositor serving `/dev/wmctl` (`new`, `move`, `focus`, `print`, `cursor`, `redraw`), reading `/dev/fb0/ctl` via SHM, compositing tiled/overlapping windows + taskbar + terminal text, and driving the GPU hardware mouse cursor (`cursor=hw`) when available with software fallback.
+- **PCIe MSI-X Table Programming & IRQ Integration (`kern/main.cc`, `blk/drivers/{nvme,ahci}/driver.cc`, `usb/hcd/xhci.cc`)**:
+  - Added `x86_64` MSI-X table entry 0 programming (`0xFEE00000`, vector `0x20 + irq`, unmasked) for non-VirtIO PCIe devices, fixed MSI vector base to `0x20 + irq` matching the `x86_64` IDT, and wired `kIrqClaim`/`kIrqPoll` + hardware interrupt enable (`PxIE`/`GHC.IE`, NVMe `CDW11.IEN`/`INTMC`, xHCI `USBCMD.INTE`/`IMAN.IE`) into AHCI, NVMe, and xHCI.
+- **Live `x86_64` QEMU Verification (`virtio-gpu-gl-pci` + `virtio-net-pci` + `nvme` + `qemu-xhci` + `usb-storage`)**:
+  - `cat /dev/blk0.ctl` → `drv=nvme-pci ... blk1=usb-msc` (simultaneous NVMe + USB Mass Storage) — **PASS**.
+  - `cat /dev/fb0/ctl` → `1280x800x32 pitch=5120 fmt=xrgb8888 drv=virtio-virgl hw=1 hw_cursor=1` — **PASS**.
+  - `cat /dev/wmctl` + `echo cursor 300 220 > /dev/wmctl` → `wm=ready res=1280x800 wins=1 focused=0 cursor=hw pos=300,220 redraws=1` (live VirtIO-GPU `cursorq` HW cursor!) — **PASS**.
+  - `cat /net/ip6`, `echo fec0::2 > /net/ping6` → `pong6 fec0:0:0:0:0:0:0:2 seq=1 hop=255`, `echo resolve6 gateway > /net/dns` → `fec0::2` — **PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
 
 
 

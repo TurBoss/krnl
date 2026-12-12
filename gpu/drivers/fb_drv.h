@@ -11,6 +11,7 @@ struct FbDev {
     bool hw_present = false;
     bool hw_2d_accel = false;
     bool hw_3d_accel = false;
+    bool hw_cursor = false;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t pitch = 0; // bytes per scanline
@@ -59,6 +60,9 @@ struct FbDev {
     bool (*hw_bind_shader)(FbDev* self, uint32_t stage, uint32_t shader_id) = nullptr;
     // Reserved for future full WARP / VirGL 3D command stream submission.
     bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
+    // Optional hardware mouse cursor hooks (64x64 ARGB8888; nullptr = built-in arrow).
+    bool (*hw_cursor_set)(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) = nullptr;
+    bool (*hw_cursor_move)(FbDev* self, int32_t x, int32_t y, bool visible) = nullptr;
 };
 
 FbDev* probe_boot_fb(abi::IoRing& ring);
