@@ -364,6 +364,23 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - **Live Verification (`x86_64` QEMU + `virtio-net-pci` + `disk.img`)**: `cryptotest` → `ChaCha20-Poly1305 RFC8439=PASS X25519 RFC7748=PASS`, `ping 10.0.2.2` → `icmp_echo_reply seq=1 ok`, `nslookup example.com` → `10.0.2.3 dns_rx=1 rcode=0`, `nc -u 127.0.0.1 9999 hello-rivr-nc` → `exit=0` — **ALL PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) + all 39 `rivr` tools build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+---
+
+## 14. Dynamic Virtual Memory Manager (1 GiB 4-Level Page Tables, VMA Table, `mremap`, `madvise`, Demand-Paged File `mmap`)
+
+- **Dynamic Multi-Level Page Table Allocation (`include/hal/hal.h`, `hal/x86_64/efi/hal.cc`, `kern/pmm.h`)**:
+  - Added `alloc_pt_page`/`free_pt_page` callbacks to `hal::KernelCallbacks` and `aspace_query_page()` to `hal::HalOps`, and scaled 64-bit `kern::Pmm::kMaxPages` to `131072` (512 MiB at 4 KiB / 1 GiB at 8 KiB).
+  - Upgraded `hal/x86_64/efi/hal.cc` from a fixed 2 MiB static PT to a **1 GiB per-process user VA space** (`0x10_0000_0000 .. 0x10_4000_0000`) plus a dynamically allocated 16 MiB high-res FB aperture in `PDPT[65]`, allocating PD/PT pages on demand from PMM and reclaiming every PT/PD page in `aspace_destroy()`. Updated `translate_user_page()` to walk the full 4-level table.
+- **Per-Task VMA Manager, `mremap`, `madvise`, Guard Pages & Demand-Paged File `mmap` (`include/abi/ring.h`, `kern/main.cc`)**:
+  - Added a 32-entry per-task VMA table (`VmaKind::kAnon`, `VmaKind::kFile`) with automatic VMA splitting/shrinking on `kUnmap`, W^X `kProtect`, `kMapGuard` unmapped guard pages, VMA-aware CoW `kFork` and teardown (`free_task_vmas` on `reap_task`/`kExec`), and `pt=` dynamic PT accounting in `/proc/meminfo`.
+  - Added `OpCode::kRemap` (`mremap` — in-place shrink or zero-copy VA relocation moving resident frames without copying + lazy grown tail) and `OpCode::kAdvise` (`madvise` — `kAdvDontNeed` releasing resident pages back to PMM as lazy demand-zero, and `kAdvWillNeed` prefaulting).
+  - Removed the 256 KiB `kMap` cap (now up to 64 MiB per VMA) and enabled true demand-paged `kMapFile | kMapLazy` faulting in `on_user_fault()`.
+- **Live Verification (`x86_64` QEMU, `-smp 2`, [user/rivr/vmmtest.rv](file:///home/ai/src/krnl/user/rivr/vmmtest.rv))**:
+  - `vm_wx OK`, `cow_fork OK (faults=2 exit=0)`, `mmap_shared OK (shared_fork=OK boot_elf=OK fs_mmap=OK)`.
+  - `vmmtest OK (16MiB_sparse=PASS madvise=PASS mremap=PASS file_demand=PASS va=0x1000400000)` with `demand=7` and exact zero-leak reclamation (`free_pages=18545` before & after, `pt=12` before & after) — **PASS**.
+  - **All 8/8 architectures** build cleanly with `-Wall -Wextra -Werror`.
+
+
 
 
 

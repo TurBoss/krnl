@@ -15,7 +15,11 @@ public:
     static constexpr size_t kPageSize  = 4096;
     static constexpr size_t kPageShift = 12;
 #endif
-    static constexpr size_t kMaxPages = 32768;
+#if __SIZEOF_POINTER__ == 8
+    static constexpr size_t kMaxPages  = 131072; // Up to 512 MiB (4 KiB) / 1 GiB (8 KiB)
+#else
+    static constexpr size_t kMaxPages  = 32768;  // Up to 128 MiB
+#endif
 
     void init(const hal::MemRegion* regions, uint32_t count);
     hal::PhysAddr alloc_page();

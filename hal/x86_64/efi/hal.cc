@@ -117,8 +117,8 @@ constexpr uint16_t kPitCh0 = 0x40, kPitCmd = 0x43;
 constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
-constexpr size_t   kUserVirtSize = 2 * 1024 * 1024;        // 2 MiB private per-process user window
-constexpr size_t   kFbApertureSize = 16 * 1024 * 1024;     // 16 MiB high-res GOP FB aperture above user window
+constexpr size_t   kUserVirtSize = 1024ULL * 1024 * 1024;  // 1 GiB per-process user VA space (dynamic PTs)
+constexpr size_t   kFbApertureSize = 16 * 1024 * 1024;     // 16 MiB high-res GOP FB aperture in PDPT[65]
 constexpr size_t   kMaxAspaces = 24;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
@@ -409,9 +409,9 @@ alignas(4096) uint64_t g_aspace_pml4[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pdpt[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pd[kMaxAspaces][512];
 alignas(4096) uint64_t g_aspace_pt[kMaxAspaces][512];
-constexpr size_t kMaxFbPtSlots = 2;
-alignas(4096) uint64_t g_fb_pt[kMaxFbPtSlots][8][512]; // Per-aspace 16 MiB GOP framebuffer aperture
-hal::AspaceId g_fb_pt_owner[kMaxFbPtSlots]{};
+const hal::KernelCallbacks* g_callbacks = nullptr;
+
+// Dynamic page tables for PD[1..511] and PDPT[65] (FB aperture) are allocated on demand from PMM.
 uint8_t g_aspace_used[kMaxAspaces];
 uint8_t g_aspace_io_allowed[kMaxAspaces];
 uint8_t g_pcid_dirty[kMaxAspaces];
@@ -524,13 +524,34 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 512; ++i) g_aspace_pt[slot][i] = 0;
-    for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
-        if (g_fb_pt_owner[f] == aspace) {
-            for (size_t d = 0; d < 8; ++d) {
-                g_aspace_pd[slot][1 + d] = 0;
-                for (size_t i = 0; i < 512; ++i) g_fb_pt[f][d][i] = 0;
+    // Reclaim all dynamically allocated PT pages in PD[1..511] (1 GiB user window)
+    for (size_t d = 1; d < 512; ++d) {
+        const uint64_t pde = g_aspace_pd[slot][d];
+        if ((pde & 1ULL) != 0) {
+            const uint64_t pt_pa = pde & 0x000FFFFFFFFFF000ULL;
+            g_aspace_pd[slot][d] = 0;
+            if (g_callbacks && g_callbacks->free_pt_page) {
+                g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pt_pa));
             }
-            g_fb_pt_owner[f] = 0;
+        }
+    }
+    // Reclaim dynamically allocated PD + PTs in PDPT[65] (high-res FB aperture)
+    const uint64_t fb_pdpte = g_aspace_pdpt[slot][65];
+    if ((fb_pdpte & 1ULL) != 0) {
+        const uint64_t pd_pa = fb_pdpte & 0x000FFFFFFFFFF000ULL;
+        auto* fb_pd = reinterpret_cast<uint64_t*>(pd_pa);
+        for (size_t d = 0; d < 512; ++d) {
+            if ((fb_pd[d] & 1ULL) != 0) {
+                const uint64_t pt_pa = fb_pd[d] & 0x000FFFFFFFFFF000ULL;
+                fb_pd[d] = 0;
+                if (g_callbacks && g_callbacks->free_pt_page) {
+                    g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pt_pa));
+                }
+            }
+        }
+        g_aspace_pdpt[slot][65] = 0;
+        if (g_callbacks && g_callbacks->free_pt_page) {
+            g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pd_pa));
         }
     }
     g_pcid_dirty[slot] = 1;
@@ -544,6 +565,64 @@ void aspace_destroy(hal::AspaceId aspace) {
 
 hal::CpuId current_cpu_id();
 
+uint64_t* walk_or_alloc_pte(size_t slot, hal::VirtAddr va, bool allocate) {
+    const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
+    const size_t pdpt_off = static_cast<size_t>(off >> 30); // 0 = PDPT[64] (1 GiB), 1 = PDPT[65] (FB)
+    const size_t pd_idx   = static_cast<size_t>((off >> 21) & 0x1FFu);
+    const size_t pt_idx   = static_cast<size_t>((off >> 12) & 0x1FFu);
+
+    uint64_t* pd = nullptr;
+    if (pdpt_off == 0) {
+        pd = &g_aspace_pd[slot][0];
+    } else if (pdpt_off == 1) {
+        uint64_t& pdpte = g_aspace_pdpt[slot][65];
+        if ((pdpte & 1ULL) == 0) {
+            if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
+            const hal::PhysAddr pd_pa = g_callbacks->alloc_pt_page();
+            if (pd_pa == 0) return nullptr;
+            auto* p = reinterpret_cast<uint64_t*>(pd_pa);
+            for (size_t i = 0; i < 512; ++i) p[i] = 0;
+            pdpte = static_cast<uint64_t>(pd_pa) | 0x7ULL; // Present | RW | User
+        }
+        pd = reinterpret_cast<uint64_t*>(pdpte & 0x000FFFFFFFFFF000ULL);
+    } else {
+        return nullptr;
+    }
+
+    if (pdpt_off == 0 && pd_idx == 0) {
+        return &g_aspace_pt[slot][pt_idx];
+    }
+    uint64_t& pde = pd[pd_idx];
+    if ((pde & 1ULL) == 0) {
+        if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
+        const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
+        if (pt_pa == 0) return nullptr;
+        auto* p = reinterpret_cast<uint64_t*>(pt_pa);
+        for (size_t i = 0; i < 512; ++i) p[i] = 0;
+        pde = static_cast<uint64_t>(pt_pa) | 0x7ULL; // Present | RW | User
+    }
+    auto* pt = reinterpret_cast<uint64_t*>(pde & 0x000FFFFFFFFFF000ULL);
+    return &pt[pt_idx];
+}
+
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    if (aspace == 0 || aspace > kMaxAspaces) return false;
+    if ((va & 0xFFF) != 0) return false;
+    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize + kFbApertureSize) return false;
+    const uint64_t* pte_ptr = walk_or_alloc_pte(aspace - 1, va, false);
+    if (!pte_ptr || (*pte_ptr & 1ULL) == 0) return false;
+    const uint64_t pte = *pte_ptr;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte & 0x000FFFFFFFFFF000ULL);
+    if (out_flags) {
+        uint32_t f = hal::kMapRead;
+        if (pte & (1ULL << 1)) f |= hal::kMapWrite;
+        if (pte & (1ULL << 4)) f |= hal::kMapDevice;
+        if ((pte & (1ULL << 63)) == 0) f |= hal::kMapExec;
+        *out_flags = f;
+    }
+    return true;
+}
+
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
@@ -551,29 +630,9 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     const size_t slot = aspace - 1;
     const uint32_t cpu = current_cpu_id();
-    const size_t off = static_cast<size_t>(va - kUserVirtBase), pd_idx = off >> 21;
-    const size_t pt_idx = (off >> 12) & 0x1FFu;
-    uint64_t* pt_entry = nullptr;
-    if (pd_idx == 0) {
-        pt_entry = &g_aspace_pt[slot][pt_idx];
-    } else if (pd_idx <= 8) {
-        size_t fb_slot = kMaxFbPtSlots;
-        for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
-            if (g_fb_pt_owner[f] == aspace) { fb_slot = f; break; }
-        }
-        if (fb_slot == kMaxFbPtSlots) {
-            for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
-                if (g_fb_pt_owner[f] == 0) { g_fb_pt_owner[f] = aspace; fb_slot = f; break; }
-            }
-        }
-        if (fb_slot == kMaxFbPtSlots) return false;
-        if (g_aspace_pd[slot][pd_idx] == 0) {
-            g_aspace_pd[slot][pd_idx] =
-                reinterpret_cast<uint64_t>(&g_fb_pt[fb_slot][pd_idx - 1][0]) | (1ULL << 0) | (1ULL << 1) | (1ULL << 2);
-        }
-        pt_entry = &g_fb_pt[fb_slot][pd_idx - 1][pt_idx];
-    } else {
-        return false;
+    uint64_t* pt_entry = walk_or_alloc_pte(slot, va, flags != 0);
+    if (!pt_entry) {
+        return (flags == 0); // Unmapping a non-existent PT entry is a no-op
     }
     if (flags == 0) {
         *pt_entry = 0;
@@ -762,7 +821,7 @@ uint64_t g_pit_ticks = 0;
 uint32_t g_pit_armed_delta = 0;
 uint64_t g_tsc_base = 0;
 uint64_t g_pit_per_tsc_fp32 = 0;
-const hal::KernelCallbacks* g_callbacks = nullptr;
+// g_callbacks declared above for dynamic page-table allocation.
 
 inline uint64_t rdtsc64() {
     uint32_t lo = 0, hi = 0;
@@ -867,7 +926,9 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const hal::AspaceId aspace = g_loaded_aspace[cpu];
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t pte = g_aspace_pt[aspace - 1][(va - kUserVirtBase) >> 12];
+    const uint64_t* pte_ptr = walk_or_alloc_pte(aspace - 1, va & ~0xFFFULL, false);
+    if (!pte_ptr) return false;
+    const uint64_t pte = *pte_ptr;
     if ((pte & ((1ULL << 0) | (1ULL << 2))) != ((1ULL << 0) | (1ULL << 2))) return false;
     if (write && (pte & (1ULL << 1)) == 0) return false;
     *out_pa = (pte & 0x000FFFFFFFFFF000ULL) | (va & 0xFFFULL);
@@ -1453,6 +1514,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .aspace_query_page = aspace_query_page,
     };
 
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.

@@ -309,6 +309,7 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_httpget.elf \
 	$(USER_DIR)/ext2_nslookup.elf \
 	$(USER_DIR)/ext2_tftp.elf \
+	$(USER_DIR)/ext2_vmmtest.elf \
 	$(USER_DIR)/hello_rivr.elf
 
 .PHONY: all run test clean
@@ -430,6 +431,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_httpget.elf build/$(ARCH)/ext2root/bin/httpget
 	@cp $(USER_DIR)/ext2_nslookup.elf build/$(ARCH)/ext2root/bin/nslookup
 	@cp $(USER_DIR)/ext2_tftp.elf build/$(ARCH)/ext2root/bin/tftp
+	@cp $(USER_DIR)/ext2_vmmtest.elf build/$(ARCH)/ext2root/bin/vmmtest
 	@cp $(USER_DIR)/hello_rivr.elf build/$(ARCH)/ext2root/bin/hello_rivr
 	@cp $(USER_DIR)/e1000-drv.elf build/$(ARCH)/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/$(ARCH)/ext2root/drv/virtio-net-drv
@@ -749,7 +751,7 @@ $(USER_DIR)/ext2_fetch.elf: user/ext2bin/fetch.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/fetch.cc -o $(USER_DIR)/ext2_fetch.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_fetch.o $(LIBC_LIB)
 
-KRNL_RIVR_TOOLS := cryptotest httpget nc nslookup ping tftp
+KRNL_RIVR_TOOLS := cryptotest httpget nc nslookup ping tftp vmmtest
 
 $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%.rv $(RIVR_RUNTIME_DEPS) rivr/lib/std/crypto/chacha.rv
 	@mkdir -p $(dir $@)

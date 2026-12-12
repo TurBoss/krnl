@@ -101,6 +101,8 @@ struct KernelCallbacks {
     void (*on_user_fault)(Word cause, VirtAddr pc, VirtAddr fault_addr);
     void (*on_ipi)(CpuId cpu_id);
     void (*on_irq)(IrqId irq);
+    PhysAddr (*alloc_pt_page)() = nullptr;
+    void (*free_pt_page)(PhysAddr pa) = nullptr;
 };
 
 // Direct-call operations table exported by the same-privilege HAL.
@@ -144,6 +146,7 @@ struct HalOps {
     void (*halt)();
     void (*shutdown)();
     void (*reboot)() = nullptr;
+    bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
 };
 
 } // namespace hal

@@ -1,0 +1,100 @@
+// vmmtest: real dynamic VMM self-test in rivr (16 MiB sparse mmap, dynamic PTs,
+// madvise MADV_DONTNEED, zero-copy mremap grow/shrink, demand-paged file mmap)
+import std;
+import sys;
+
+const u8 OP_MAP    = 18;
+const u8 OP_UNMAP  = 21;
+const u8 OP_REMAP  = 50;
+const u8 OP_ADVISE = 51;
+
+const u32 PROT_R    = 1;
+const u32 PROT_W    = 2;
+const u32 MAP_FILE  = 16;
+const u32 MAP_LAZY  = 32;
+const u32 MAP_GUARD = 64;
+
+const u32 ADV_DONTNEED = 1;
+const u32 ADV_WILLNEED = 2;
+
+fn isize main() {
+    // 1. 16 MiB lazy sparse mmap with guard page (spans 8 dynamic x86_64 Page Tables!)
+    u64 big_va = 0;
+    u32 big_len = 16 * 1024 * 1024;
+    i64 r1 = krnl_ring_call(OP_MAP, 0, 0, big_len, PROT_R | PROT_W | MAP_LAZY | MAP_GUARD,
+                            0, (&big_va) as usize as u64, 0, 0);
+    if r1 != 0 || big_va == 0 {
+        printf("vmmtest FAIL: 16MiB mmap r=%d va=0x%x\n", r1, big_va as i64);
+        return 1;
+    }
+    *u32 p0  = (big_va + 0) as usize as *u32;
+    *u32 p4  = (big_va + 4 * 1024 * 1024) as usize as *u32;
+    *u32 p12 = (big_va + 12 * 1024 * 1024) as usize as *u32;
+    *u32 p16 = (big_va + 16 * 1024 * 1024 - 4096) as usize as *u32;
+    *p0  = 0x11223344;
+    *p4  = 0x55667788;
+    *p12 = 0x99aabbcc;
+    *p16 = 0xdeadbeef;
+    bool sparse_ok = (*p0 == 0x11223344) && (*p4 == 0x55667788) &&
+                     (*p12 == 0x99aabbcc) && (*p16 == 0xdeadbeef);
+
+    // 2. madvise(MADV_DONTNEED) on 4 MiB page: must free frame & re-fault as 0!
+    i64 r2 = krnl_ring_call(OP_ADVISE, 0, big_va + 4 * 1024 * 1024, 4096, ADV_DONTNEED);
+    bool advise_ok = (r2 == 0) && (*p4 == 0) && (*p0 == 0x11223344) && (*p12 == 0x99aabbcc);
+
+    // Unmap the 16 MiB VMA cleanly
+    i64 ru1 = krnl_ring_call(OP_UNMAP, 0, big_va, big_len, 0);
+
+    // 3. Zero-copy mremap: 8 KiB -> 16 KiB grow (preserves data + lazy tail), then shrink to 4 KiB
+    u64 mva = 0;
+    i64 r3 = krnl_ring_call(OP_MAP, 0, 0, 8192, PROT_R | PROT_W, 0, (&mva) as usize as u64, 0, 0);
+    bool remap_ok = false;
+    if r3 == 0 && mva != 0 {
+        *u32 mp0 = mva as usize as *u32;
+        *u32 mp1 = (mva + 4096) as usize as *u32;
+        *mp0 = 0xcafebabe;
+        *mp1 = 0xfeedface;
+        u64 new_va = 0;
+        i64 rg = krnl_ring_call(OP_REMAP, 0, mva, 8192, 0, 0, 16384, (&new_va) as usize as u64, 0);
+        if rg == 0 && new_va != 0 {
+            *u32 np0 = new_va as usize as *u32;
+            *u32 np1 = (new_va + 4096) as usize as *u32;
+            *u32 np3 = (new_va + 12288) as usize as *u32;
+            if *np0 == 0xcafebabe && *np1 == 0xfeedface && *np3 == 0 {
+                *np3 = 0x42424242;
+                u64 shrunk_va = 0;
+                i64 rs = krnl_ring_call(OP_REMAP, 0, new_va, 16384, 0, 0, 4096, (&shrunk_va) as usize as u64, 0);
+                if rs == 0 && shrunk_va == new_va && *np0 == 0xcafebabe {
+                    remap_ok = true;
+                }
+            }
+            krnl_ring_call(OP_UNMAP, 0, new_va, 4096, 0);
+        }
+    }
+
+    // 4. Demand-paged file-backed mmap (/boot/hello -> lazy fault-in of ELF magic 0x7f 'E' 'L' 'F')
+    bool file_ok = false;
+    i64 bfd = krnl_open("/boot/hello", O_RDONLY);
+    if bfd >= 0 {
+        u64 fva = 0;
+        i64 rf = krnl_ring_call(OP_MAP, bfd as u32, 0, 8192, PROT_R | MAP_FILE | MAP_LAZY,
+                                0, (&fva) as usize as u64, 0, 0);
+        if rf == 0 && fva != 0 {
+            *u8 fp = fva as usize as *u8;
+            if fp[0] == 0x7f && fp[1] == 'E' && fp[2] == 'L' && fp[3] == 'F' {
+                file_ok = true;
+            }
+            krnl_ring_call(OP_UNMAP, 0, fva, 8192, 0);
+        }
+        krnl_close(bfd);
+    }
+
+    if sparse_ok && advise_ok && ru1 == 0 && remap_ok && file_ok {
+        printf("vmmtest OK (16MiB_sparse=PASS madvise=PASS mremap=PASS file_demand=PASS va=0x%x)\n",
+               big_va as i64);
+        return 0;
+    }
+    printf("vmmtest FAIL (sparse=%d advise=%d unmap=%d remap=%d file=%d)\n",
+           sparse_ok as i64, advise_ok as i64, (ru1 == 0) as i64, remap_ok as i64, file_ok as i64);
+    1
+}

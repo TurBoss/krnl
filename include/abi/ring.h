@@ -65,6 +65,8 @@ enum class OpCode : uint8_t {
     kSetAffinity = 47, // gets/sets task CPU affinity bitmask (handle=tid or 0=self, op_flags=mask or 0=query)
     kUnshare     = 48, // detaches task into a private planB mount/bind namespace (copy-on-unshare)
     kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open) -> newfd
+    kRemap       = 50, // mremap: addr=old_va, len=old_len, aux[0]=new_len, aux[1]=out_new_va_ptr -> 0
+    kAdvise      = 51, // madvise/msync: addr=va, len=bytes, op_flags=AdviseOp -> 0
 };
 
 enum ProtFlags : uint32_t {
@@ -74,6 +76,13 @@ enum ProtFlags : uint32_t {
     kMapShared = 1u << 3, // MAP_SHARED: preserve shared writable physical frame across kFork (no CoW)
     kMapFile   = 1u << 4, // File-backed kMap: handle = open fd, aux[1] = file offset
     kMapLazy   = 1u << 5, // Demand-zero lazy reservation: allocate & zero page on first fault
+    kMapGuard  = 1u << 6, // Reserve an unmapped guard page immediately after the VMA
+};
+
+enum AdviseOp : uint32_t {
+    kAdvDontNeed = 1, // Release resident anonymous pages back to PMM (re-fault as zero)
+    kAdvWillNeed = 2, // Prefault lazy pages into physical memory
+    kAdvSync     = 3, // Flush dirty MAP_SHARED file-backed pages
 };
 
 enum SqeFlags : uint8_t {

@@ -440,6 +440,20 @@ constexpr uint8_t kPageFlagShared = 1u << 6;
 constexpr uint8_t kPageFlagCow    = 1u << 7;
 static uint32_t g_cow_faults = 0;
 static uint32_t g_demand_faults = 0;
+static uint32_t g_pt_pages_alloc = 0;
+
+constexpr size_t kMaxVmasPerTask = 32;
+enum class VmaKind : uint8_t { kFree = 0, kAnon = 1, kFile = 2 };
+struct Vma {
+    VmaKind       kind;
+    uint8_t       flags;     // hal::kMapRead/Write/Exec | kPageFlagLazy | kPageFlagShared | kPageFlagCow
+    uint8_t       has_guard; // 1 = unmapped guard page at [end, end + page_sz)
+    uint8_t       reserved;
+    uint32_t      file_off;  // byte offset into backing boot module
+    uint32_t      mod_idx;   // g_boot->modules index (for kFile)
+    hal::VirtAddr start;     // inclusive page-aligned VA
+    hal::VirtAddr end;       // exclusive page-aligned VA
+};
 static uint32_t g_stack_grows = 0;
 constexpr size_t kMaxServices = 48;
 constexpr size_t kMaxBinds = 8;
@@ -532,6 +546,8 @@ struct Task {
     uint8_t batch_done;
     bool batch_ready;
     hal::VirtAddr heap_next;
+    hal::VirtAddr mmap_next;
+    Vma vmas[kMaxVmasPerTask];
     uint64_t sleep_until_tick;
     uint64_t alarm_tick;
     hal::VirtAddr sig_handlers[32];
@@ -2087,6 +2103,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" tasks="); putu(active_tasks);
         puts(" cow="); putu(g_cow_faults);
         puts(" demand="); putu(g_demand_faults);
+        puts(" pt="); putu(g_pt_pages_alloc);
         puts(" stack="); putu(g_stack_grows);
         buf[pos] = '\0';
         return emit_read_result(sqe, buf, pos);
@@ -3688,6 +3705,34 @@ void kill_aspace_threads(hal::AspaceId aspace, const Task* exclude) {
     }
 }
 
+void free_task_vmas(Task& t, hal::AspaceId aspace) {
+    if (!g_hal || !g_hal->aspace_query_page || aspace == hal::kInvalidAspace) {
+        for (size_t i = 0; i < kMaxVmasPerTask; ++i) t.vmas[i].kind = VmaKind::kFree;
+        return;
+    }
+    const uint32_t page_sz = g_boot->page_size;
+    for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+        if (t.vmas[i].kind == VmaKind::kFree) continue;
+        for (hal::VirtAddr va = t.vmas[i].start; va < t.vmas[i].end; va += page_sz) {
+            hal::PhysAddr pa = 0;
+            if (g_hal->aspace_query_page(aspace, va, &pa, nullptr) && pa != 0) {
+                g_hal->aspace_map_page(aspace, va, 0, 0);
+                g_pmm.free_page(pa);
+            }
+        }
+        t.vmas[i].kind = VmaKind::kFree;
+        t.vmas[i].start = 0;
+        t.vmas[i].end = 0;
+    }
+}
+
+hal::VirtAddr default_mmap_base() {
+    if (g_boot && g_boot->user_vsize >= 8u * 1024u * 1024u) {
+        return g_boot->user_vbase + 0x400000u; // +4 MiB: cleanly above ELF + low SHM/MMIO
+    }
+    return g_boot ? (g_boot->user_vbase + 0x140000u) : 0;
+}
+
 void reap_task(Task& child) {
     const uint32_t slot = static_cast<uint32_t>(&child - g_tasks);
     if (slot < 32) {
@@ -3704,6 +3749,7 @@ void reap_task(Task& child) {
     if (!child.is_thread) {
         if (child.aspace != hal::kInvalidAspace) {
             kill_aspace_threads(child.aspace, &child);
+            free_task_vmas(child, child.aspace);
             g_hal->aspace_destroy(child.aspace);
             child.aspace = hal::kInvalidAspace;
         }
@@ -3813,6 +3859,8 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         t.cwd_len = 1;
     }
     t.heap_next = boot.user_vbase + 0x140000;
+    t.mmap_next = default_mmap_base();
+    for (size_t i = 0; i < kMaxVmasPerTask; ++i) t.vmas[i].kind = VmaKind::kFree;
     t.is_server = is_server;
     if (!is_server) g_seen_client_task = true;
     t.state = TaskState::kRunnable;
@@ -4539,15 +4587,35 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return abi::kErrAgain;
 }
 
+Vma* alloc_vma_slot(Task* t) {
+    for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+        if (t->vmas[i].kind == VmaKind::kFree) return &t->vmas[i];
+    }
+    return nullptr;
+}
+
+bool vma_range_overlaps(const Task* t, hal::VirtAddr start, hal::VirtAddr end) {
+    const uint32_t page_sz = g_boot->page_size;
+    for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+        if (t->vmas[i].kind == VmaKind::kFree) continue;
+        const hal::VirtAddr vend = t->vmas[i].end + (t->vmas[i].has_guard ? page_sz : 0u);
+        if (start < vend && end > t->vmas[i].start) return true;
+    }
+    return false;
+}
+
 int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
-    if (sqe.len == 0 || sqe.len > 262144) {
+    const bool use_vma = (g_hal->aspace_query_page != nullptr);
+    const uint64_t max_map_len = use_vma ? (64ULL * 1024 * 1024) : 262144ULL;
+    if (sqe.len == 0 || sqe.len > max_map_len) {
         return abi::kErrInval;
     }
     // Enforce W^X on requested page protections (default prot bits == 0 -> R|W).
     const bool is_shared = (sqe.op_flags & abi::kMapShared) != 0;
     const bool is_file = (sqe.op_flags & abi::kMapFile) != 0;
-    const bool is_lazy = (sqe.op_flags & abi::kMapLazy) != 0 && !is_file && !is_shared;
+    const bool is_guard = (sqe.op_flags & abi::kMapGuard) != 0;
+    const bool is_lazy = (sqe.op_flags & abi::kMapLazy) != 0 && (!is_file || use_vma) && !is_shared;
     const uint32_t prot_bits = sqe.op_flags & (abi::kProtRead | abi::kProtWrite | abi::kProtExec);
     uint32_t map_flags = hal::kMapRead | hal::kMapWrite;
     if (prot_bits != 0) {
@@ -4563,6 +4631,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         }
     }
     const hal::BootModule* file_mod = nullptr;
+    uint32_t file_mod_idx = 0xFFFFFFFFu;
     size_t file_off = 0;
     if (is_file) {
         if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind != FdKind::kBootElf) {
@@ -4571,58 +4640,119 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         const uint32_t mi = t->fds[sqe.handle].service_idx;
         if (mi >= g_boot->module_count) return abi::kErrBadFd;
         file_mod = &g_boot->modules[mi];
+        file_mod_idx = mi;
         file_off = static_cast<size_t>(sqe.aux[1]);
     }
-    const size_t num_pages = (sqe.len + page_sz - 1) / page_sz;
-    // Reserve top 16 pages (64 KiB) for stack growth + 1 unmapped guard page below it.
-    const hal::VirtAddr guard_limit = g_boot->user_vbase + g_boot->user_vsize - 17 * page_sz;
+    const size_t num_pages = (static_cast<size_t>(sqe.len) + page_sz - 1u) / page_sz;
+    const size_t map_bytes = num_pages * page_sz;
+    const size_t reserve_bytes = map_bytes + (is_guard ? page_sz : 0u);
+    // Reserve top 16 pages for stack growth + 1 unmapped guard page below it.
+    const hal::VirtAddr guard_limit = g_boot->user_vbase + g_boot->user_vsize - 17u * page_sz;
     hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
     if (base_va == 0) {
-        base_va = t->heap_next;
-        if (base_va + num_pages * page_sz > guard_limit) {
+        hal::VirtAddr& cursor = use_vma ? t->mmap_next : t->heap_next;
+        if (cursor == 0) cursor = default_mmap_base();
+        base_va = cursor;
+        if (base_va + reserve_bytes < base_va || base_va + reserve_bytes > guard_limit) {
             return abi::kErrNoMem;
         }
-        t->heap_next += num_pages * page_sz;
+        cursor += reserve_bytes;
     } else {
-        if ((base_va & (page_sz - 1)) != 0 ||
+        if ((base_va & (page_sz - 1u)) != 0 ||
             base_va < g_boot->user_vbase ||
-            base_va + num_pages * page_sz > guard_limit) {
+            base_va + reserve_bytes < base_va ||
+            base_va + reserve_bytes > guard_limit) {
+            return abi::kErrInval;
+        }
+        if (use_vma && vma_range_overlaps(t, base_va, base_va + reserve_bytes)) {
             return abi::kErrInval;
         }
     }
-    for (size_t i = 0; i < num_pages; ++i) {
-        if (is_lazy) {
-            if (t->owned_page_count >= kMaxTaskPages) {
+
+    if (use_vma) {
+        Vma* v = alloc_vma_slot(t);
+        if (!v) return abi::kErrNoMem;
+        uint8_t vflags = static_cast<uint8_t>(map_flags);
+        if (is_shared) vflags |= kPageFlagShared;
+        if (is_lazy)   vflags |= kPageFlagLazy;
+        if (!is_lazy) {
+            for (size_t i = 0; i < num_pages; ++i) {
+                const hal::PhysAddr pa = g_pmm.alloc_page();
+                if (pa == 0) {
+                    for (size_t j = 0; j < i; ++j) {
+                        hal::PhysAddr rpa = 0;
+                        if (g_hal->aspace_query_page(t->aspace, base_va + j * page_sz, &rpa, nullptr) && rpa != 0) {
+                            g_hal->aspace_map_page(t->aspace, base_va + j * page_sz, 0, 0);
+                            g_pmm.free_page(rpa);
+                        }
+                    }
+                    return abi::kErrNoMem;
+                }
+                g_hal->phys_zero(pa, page_sz);
+                if (file_mod != nullptr) {
+                    const size_t off = file_off + i * page_sz;
+                    if (off < file_mod->size) {
+                        size_t copy_n = file_mod->size - off;
+                        if (copy_n > page_sz) copy_n = page_sz;
+                        g_hal->phys_write(pa, file_mod->data + off, copy_n);
+                    }
+                }
+                if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
+                    g_pmm.free_page(pa);
+                    for (size_t j = 0; j < i; ++j) {
+                        hal::PhysAddr rpa = 0;
+                        if (g_hal->aspace_query_page(t->aspace, base_va + j * page_sz, &rpa, nullptr) && rpa != 0) {
+                            g_hal->aspace_map_page(t->aspace, base_va + j * page_sz, 0, 0);
+                            g_pmm.free_page(rpa);
+                        }
+                    }
+                    return abi::kErrNoMem;
+                }
+            }
+        }
+        v->kind      = is_file ? VmaKind::kFile : VmaKind::kAnon;
+        v->flags     = vflags;
+        v->has_guard = is_guard ? 1u : 0u;
+        v->reserved  = 0;
+        v->file_off  = static_cast<uint32_t>(file_off);
+        v->mod_idx   = file_mod_idx;
+        v->start     = base_va;
+        v->end       = base_va + map_bytes;
+    } else {
+        for (size_t i = 0; i < num_pages; ++i) {
+            if (is_lazy) {
+                if (t->owned_page_count >= kMaxTaskPages) {
+                    return abi::kErrNoMem;
+                }
+                t->owned_pages[t->owned_page_count] = 0;
+                t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
+                t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags | kPageFlagLazy);
+                ++t->owned_page_count;
+                continue;
+            }
+            const hal::PhysAddr pa = g_pmm.alloc_page();
+            if (pa == 0) {
                 return abi::kErrNoMem;
             }
-            t->owned_pages[t->owned_page_count] = 0;
-            t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
-            t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags | kPageFlagLazy);
-            ++t->owned_page_count;
-            continue;
-        }
-        const hal::PhysAddr pa = g_pmm.alloc_page();
-        if (pa == 0) {
-            return abi::kErrNoMem;
-        }
-        g_hal->phys_zero(pa, page_sz);
-        if (file_mod != nullptr) {
-            const size_t off = file_off + i * page_sz;
-            if (off < file_mod->size) {
-                size_t copy_n = file_mod->size - off;
-                if (copy_n > page_sz) copy_n = page_sz;
-                g_hal->phys_write(pa, file_mod->data + off, copy_n);
+            g_hal->phys_zero(pa, page_sz);
+            if (file_mod != nullptr) {
+                const size_t off = file_off + i * page_sz;
+                if (off < file_mod->size) {
+                    size_t copy_n = file_mod->size - off;
+                    if (copy_n > page_sz) copy_n = page_sz;
+                    g_hal->phys_write(pa, file_mod->data + off, copy_n);
+                }
             }
-        }
-        if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
-            g_pmm.free_page(pa);
-            return abi::kErrInval;
-        }
-        if (t->owned_page_count < kMaxTaskPages) {
-            t->owned_pages[t->owned_page_count] = pa;
-            t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
-            t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags | (is_shared ? kPageFlagShared : 0u));
-            ++t->owned_page_count;
+            if (!g_hal->aspace_map_page(t->aspace, base_va + i * page_sz, pa, map_flags)) {
+                g_pmm.free_page(pa);
+                return abi::kErrInval;
+            }
+            if (t->owned_page_count < kMaxTaskPages) {
+                t->owned_pages[t->owned_page_count] = pa;
+                t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
+                t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags | (is_shared ? kPageFlagShared : 0u));
+                ++t->owned_page_count;
+            }
         }
     }
     if (sqe.aux[0] != 0) {
@@ -4636,17 +4766,54 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
 
 int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
-    if (sqe.len == 0 || (sqe.addr & (page_sz - 1)) != 0) {
+    if (sqe.len == 0 || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
     }
     const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(sqe.addr);
-    const hal::VirtAddr end_va = start_va + ((sqe.len + page_sz - 1) & ~(static_cast<size_t>(page_sz) - 1));
+    const hal::VirtAddr end_va = start_va + ((sqe.len + page_sz - 1u) & ~(static_cast<size_t>(page_sz) - 1u));
     if (t->pinned_ring_ptr != nullptr &&
         t->pinned_ring_va + sizeof(abi::IoRing) > start_va && t->pinned_ring_va < end_va) {
         t->pinned_ring_ptr = nullptr;
         t->pinned_ring_va = 0;
     }
     size_t freed = 0;
+    if (g_hal->aspace_query_page != nullptr) {
+        for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+            Vma& v = t->vmas[i];
+            if (v.kind == VmaKind::kFree || v.end <= start_va || v.start >= end_va) continue;
+            const hal::VirtAddr lo = (start_va > v.start) ? start_va : v.start;
+            const hal::VirtAddr hi = (end_va < v.end) ? end_va : v.end;
+            for (hal::VirtAddr va = lo; va < hi; va += page_sz) {
+                hal::PhysAddr pa = 0;
+                if (g_hal->aspace_query_page(t->aspace, va, &pa, nullptr) && pa != 0) {
+                    g_hal->aspace_map_page(t->aspace, va, 0, 0);
+                    g_pmm.free_page(pa);
+                }
+                ++freed;
+            }
+            if (lo == v.start && hi == v.end) {
+                v.kind = VmaKind::kFree;
+                v.start = 0;
+                v.end = 0;
+            } else if (lo == v.start) {
+                if (v.kind == VmaKind::kFile) v.file_off += static_cast<uint32_t>(hi - v.start);
+                v.start = hi;
+            } else if (hi == v.end) {
+                v.end = lo;
+                v.has_guard = 0;
+            } else {
+                // Split VMA around hole [lo, hi)
+                Vma* right = alloc_vma_slot(t);
+                if (right) {
+                    *right = v;
+                    right->start = hi;
+                    if (right->kind == VmaKind::kFile) right->file_off += static_cast<uint32_t>(hi - v.start);
+                }
+                v.end = lo;
+                v.has_guard = 0;
+            }
+        }
+    }
     for (size_t i = 0; i < t->owned_page_count; ++i) {
         const bool is_lazy = (t->owned_pages[i] == 0 && (t->owned_flags[i] & kPageFlagLazy) != 0);
         if ((t->owned_pages[i] != 0 || is_lazy) && t->owned_vas[i] >= start_va && t->owned_vas[i] < end_va) {
@@ -4665,7 +4832,7 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
 
 int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
-    if (sqe.len == 0 || (sqe.addr & (page_sz - 1)) != 0) {
+    if (sqe.len == 0 || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
     }
     if ((sqe.op_flags & abi::kProtWrite) && (sqe.op_flags & abi::kProtExec)) {
@@ -4690,6 +4857,33 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
         t->pinned_ring_va = 0;
     }
     size_t updated = 0;
+    if (g_hal->aspace_query_page != nullptr) {
+        for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+            Vma& v = t->vmas[i];
+            if (v.kind == VmaKind::kFree || v.end <= start_va || v.start >= end_va) continue;
+            const hal::VirtAddr lo = (start_va > v.start) ? start_va : v.start;
+            const hal::VirtAddr hi = (end_va < v.end) ? end_va : v.end;
+            const bool is_shared = (v.flags & kPageFlagShared) != 0;
+            const bool is_cow = !is_shared && ((v.flags & kPageFlagCow) != 0);
+            const uint32_t hw_flags = is_cow ? (map_flags & ~hal::kMapWrite) : map_flags;
+            for (hal::VirtAddr va = lo; va < hi; va += page_sz) {
+                hal::PhysAddr pa = 0;
+                if (g_hal->aspace_query_page(t->aspace, va, &pa, nullptr) && pa != 0) {
+                    const bool pg_cow = is_cow || (!is_shared && g_pmm.ref_count(pa) > 1);
+                    const uint32_t pflags = pg_cow ? (map_flags & ~hal::kMapWrite) : hw_flags;
+                    if (!g_hal->aspace_map_page(t->aspace, va, pa, pflags)) return abi::kErrInval;
+                }
+                ++updated;
+            }
+            if (lo == v.start && hi == v.end) {
+                uint8_t nf = static_cast<uint8_t>(map_flags);
+                if (is_shared) nf |= kPageFlagShared;
+                if (v.flags & kPageFlagLazy) nf |= kPageFlagLazy;
+                if (is_cow && (map_flags & hal::kMapWrite) != 0) nf |= kPageFlagCow;
+                v.flags = nf;
+            }
+        }
+    }
     for (size_t i = 0; i < t->owned_page_count; ++i) {
         if (t->owned_pages[i] != 0 && t->owned_vas[i] >= start_va && t->owned_vas[i] < end_va) {
             const uint8_t cur_flags = t->owned_flags[i];
@@ -4708,6 +4902,138 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
         }
     }
     return (updated > 0) ? abi::kErrOk : abi::kErrInval;
+}
+
+int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
+    if (!g_hal->aspace_query_page) return abi::kErrInval;
+    const uint32_t page_sz = g_boot->page_size;
+    if (sqe.len == 0 || sqe.aux[0] == 0 || (sqe.addr & (page_sz - 1u)) != 0) return abi::kErrInval;
+    const size_t old_bytes = (static_cast<size_t>(sqe.len) + page_sz - 1u) & ~(static_cast<size_t>(page_sz) - 1u);
+    const size_t new_bytes = (static_cast<size_t>(sqe.aux[0]) + page_sz - 1u) & ~(static_cast<size_t>(page_sz) - 1u);
+    if (new_bytes > 64ULL * 1024 * 1024) return abi::kErrInval;
+
+    const hal::VirtAddr old_va = static_cast<hal::VirtAddr>(sqe.addr);
+    Vma* v = nullptr;
+    for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+        if (t->vmas[i].kind != VmaKind::kFree && t->vmas[i].start == old_va &&
+            static_cast<size_t>(t->vmas[i].end - t->vmas[i].start) == old_bytes) {
+            v = &t->vmas[i];
+            break;
+        }
+    }
+    if (!v) return abi::kErrInval;
+
+    // In-place shrink: free tail pages directly without moving the VMA
+    if (new_bytes <= old_bytes) {
+        for (hal::VirtAddr va = old_va + new_bytes; va < old_va + old_bytes; va += page_sz) {
+            hal::PhysAddr pa = 0;
+            if (g_hal->aspace_query_page(t->aspace, va, &pa, nullptr) && pa != 0) {
+                g_hal->aspace_map_page(t->aspace, va, 0, 0);
+                g_pmm.free_page(pa);
+            }
+        }
+        v->end = old_va + new_bytes;
+        if (sqe.aux[1] != 0) {
+            const uint64_t va64 = static_cast<uint64_t>(old_va);
+            if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &va64, sizeof(va64))) return abi::kErrPerm;
+        }
+        return abi::kErrOk;
+    }
+
+    // Grow by relocating zero-copy to a fresh VA range (preserving all resident physical frames!)
+    const hal::VirtAddr guard_limit = g_boot->user_vbase + g_boot->user_vsize - 17u * page_sz;
+    const size_t reserve_bytes = new_bytes + (v->has_guard ? page_sz : 0u);
+    if (t->mmap_next == 0) t->mmap_next = default_mmap_base();
+    const hal::VirtAddr new_va = t->mmap_next;
+    if (new_va + reserve_bytes < new_va || new_va + reserve_bytes > guard_limit) return abi::kErrNoMem;
+
+    for (size_t off = 0; off < old_bytes; off += page_sz) {
+        hal::PhysAddr pa = 0;
+        uint32_t hw_flags = 0;
+        if (g_hal->aspace_query_page(t->aspace, old_va + off, &pa, &hw_flags) && pa != 0) {
+            if (!g_hal->aspace_map_page(t->aspace, new_va + off, pa, hw_flags)) {
+                // Roll back any pages already moved
+                for (size_t r = 0; r < off; r += page_sz) {
+                    hal::PhysAddr rpa = 0;
+                    if (g_hal->aspace_query_page(t->aspace, new_va + r, &rpa, nullptr) && rpa != 0) {
+                        g_hal->aspace_map_page(t->aspace, new_va + r, 0, 0);
+                    }
+                }
+                return abi::kErrNoMem;
+            }
+        }
+    }
+    for (size_t off = 0; off < old_bytes; off += page_sz) {
+        g_hal->aspace_map_page(t->aspace, old_va + off, 0, 0);
+    }
+    t->mmap_next += reserve_bytes;
+    v->start = new_va;
+    v->end   = new_va + new_bytes;
+    v->flags |= kPageFlagLazy; // Grown tail pages fault in on demand
+    if (sqe.aux[1] != 0) {
+        const uint64_t va64 = static_cast<uint64_t>(new_va);
+        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &va64, sizeof(va64))) return abi::kErrPerm;
+    }
+    return abi::kErrOk;
+}
+
+int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
+    if (!g_hal->aspace_query_page) return abi::kErrOk;
+    const uint32_t page_sz = g_boot->page_size;
+    if (sqe.len == 0 || (sqe.addr & (page_sz - 1u)) != 0) return abi::kErrInval;
+    const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(sqe.addr);
+    const size_t aligned_len = (static_cast<size_t>(sqe.len) + page_sz - 1u) & ~(static_cast<size_t>(page_sz) - 1u);
+    const hal::VirtAddr end_va = start_va + aligned_len;
+
+    if (sqe.op_flags == abi::kAdvDontNeed) {
+        for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+            Vma& v = t->vmas[i];
+            if (v.kind != VmaKind::kAnon || (v.flags & kPageFlagShared) != 0) continue;
+            if (v.end <= start_va || v.start >= end_va) continue;
+            const hal::VirtAddr lo = (start_va > v.start) ? start_va : v.start;
+            const hal::VirtAddr hi = (end_va < v.end) ? end_va : v.end;
+            for (hal::VirtAddr va = lo; va < hi; va += page_sz) {
+                hal::PhysAddr pa = 0;
+                if (g_hal->aspace_query_page(t->aspace, va, &pa, nullptr) && pa != 0) {
+                    g_hal->aspace_map_page(t->aspace, va, 0, 0);
+                    g_pmm.free_page(pa);
+                }
+            }
+            v.flags |= kPageFlagLazy;
+        }
+        return abi::kErrOk;
+    }
+    if (sqe.op_flags == abi::kAdvWillNeed) {
+        for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+            Vma& v = t->vmas[i];
+            if (v.kind == VmaKind::kFree || v.end <= start_va || v.start >= end_va) continue;
+            const hal::VirtAddr lo = (start_va > v.start) ? start_va : v.start;
+            const hal::VirtAddr hi = (end_va < v.end) ? end_va : v.end;
+            const uint32_t mflags = static_cast<uint32_t>(v.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
+            for (hal::VirtAddr va = lo; va < hi; va += page_sz) {
+                if (!g_hal->aspace_query_page(t->aspace, va, nullptr, nullptr)) {
+                    const hal::PhysAddr pa = g_pmm.alloc_page();
+                    if (pa == 0) return abi::kErrNoMem;
+                    g_hal->phys_zero(pa, page_sz);
+                    if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
+                        const hal::BootModule& m = g_boot->modules[v.mod_idx];
+                        const size_t off = v.file_off + static_cast<size_t>(va - v.start);
+                        if (off < m.size) {
+                            size_t cn = m.size - off;
+                            if (cn > page_sz) cn = page_sz;
+                            g_hal->phys_write(pa, m.data + off, cn);
+                        }
+                    }
+                    if (!g_hal->aspace_map_page(t->aspace, va, pa, mflags)) {
+                        g_pmm.free_page(pa);
+                        return abi::kErrNoMem;
+                    }
+                }
+            }
+        }
+        return abi::kErrOk;
+    }
+    return abi::kErrInval;
 }
 
 int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
@@ -4907,6 +5233,8 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.in_signal = false;
     child.blocked_futex_va = 0;
     child.heap_next = parent->heap_next;
+    child.mmap_next = parent->mmap_next;
+    for (size_t i = 0; i < kMaxVmasPerTask; ++i) child.vmas[i].kind = VmaKind::kFree;
     child.is_server = false;
     child.is_thread = false;
     child.state = TaskState::kUnused;
@@ -5007,6 +5335,37 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
         }
     }
 
+    // Clone VMA table (zero-copy MAP_SHARED / RO, CoW for writable private resident pages).
+    if (g_hal->aspace_query_page != nullptr) {
+        for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+            Vma& pv = parent->vmas[i];
+            if (pv.kind == VmaKind::kFree) continue;
+            child.vmas[i] = pv;
+            const bool is_shared = (pv.flags & kPageFlagShared) != 0;
+            const uint32_t mflags = static_cast<uint32_t>(pv.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
+            const bool make_cow = !is_shared && ((mflags & hal::kMapWrite) != 0);
+            if (make_cow) {
+                pv.flags |= kPageFlagCow;
+                child.vmas[i].flags |= kPageFlagCow;
+            }
+            const uint32_t hw_flags = make_cow ? (mflags & ~hal::kMapWrite) : mflags;
+            for (hal::VirtAddr va = pv.start; va < pv.end; va += page_sz) {
+                hal::PhysAddr pa = 0;
+                if (g_hal->aspace_query_page(parent->aspace, va, &pa, nullptr) && pa != 0) {
+                    g_pmm.retain_page(pa);
+                    if (!g_hal->aspace_map_page(aspace, va, pa, hw_flags)) {
+                        g_pmm.free_page(pa);
+                        reap_task(child);
+                        return abi::kErrNoMem;
+                    }
+                    if (make_cow) {
+                        g_hal->aspace_map_page(parent->aspace, va, pa, hw_flags);
+                    }
+                }
+            }
+        }
+    }
+
     child.ctx = parent->ctx;
     for (size_t i = 0; i < sizeof(child.name); ++i) child.name[i] = parent->name[i];
     for (size_t i = 0; i <= parent->args_len; ++i) child.args[i] = parent->args[i];
@@ -5100,6 +5459,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     // Tear down the old address space while preserving PID, FDs, CWD, env, binds, and credentials!
     const hal::AspaceId old_aspace = t->aspace;
     kill_aspace_threads(old_aspace, t);
+    free_task_vmas(*t, old_aspace);
     g_hal->aspace_switch(new_aspace);
     if (old_aspace != hal::kInvalidAspace) g_hal->aspace_destroy(old_aspace);
     for (size_t i = 0; i < t->owned_page_count; ++i) {
@@ -5122,6 +5482,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         ++t->owned_page_count;
     }
     t->heap_next = g_boot->user_vbase + 0x140000;
+    t->mmap_next = default_mmap_base();
     for (size_t s = 0; s < 32; ++s) t->sig_handlers[s] = 0;
     t->sig_stack_top = 0;
     t->pending_sig_mask = 0;
@@ -5281,6 +5642,10 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_map(t, sqe);
         case abi::OpCode::kUnmap:
             return handle_unmap(t, sqe);
+        case abi::OpCode::kRemap:
+            return handle_remap(t, sqe);
+        case abi::OpCode::kAdvise:
+            return handle_advise(t, sqe);
         case abi::OpCode::kPipe:
             return handle_pipe(t, sqe);
         case abi::OpCode::kSocketPair:
@@ -6433,6 +6798,60 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     Task* t = current_task();
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
+    // 1. VMA-backed demand paging (lazy anon, demand-paged file) & VMA CoW write faults.
+    if (g_hal->aspace_query_page != nullptr) {
+        for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+            Vma& v = t->vmas[i];
+            if (v.kind == VmaKind::kFree) continue;
+            if (v.has_guard && page_va == v.end) break; // Guard page: always trap!
+            if (page_va < v.start || page_va >= v.end) continue;
+            const uint32_t orig_flags = static_cast<uint32_t>(v.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
+            hal::PhysAddr old_pa = 0;
+            uint32_t hw_flags = 0;
+            if (g_hal->aspace_query_page(t->aspace, page_va, &old_pa, &hw_flags) && old_pa != 0) {
+                // Resident page: resolve CoW write fault if VMA is writable + CoW
+                if ((v.flags & kPageFlagCow) != 0 && (orig_flags & hal::kMapWrite) != 0 &&
+                    (hw_flags & hal::kMapWrite) == 0) {
+                    if (g_pmm.ref_count(old_pa) <= 1) {
+                        g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
+                        ++g_cow_faults;
+                        return;
+                    }
+                    const hal::PhysAddr new_pa = g_pmm.alloc_page();
+                    if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
+                        g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
+                        if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
+                            g_pmm.free_page(old_pa);
+                            ++g_cow_faults;
+                            return;
+                        }
+                    }
+                    if (new_pa != 0) g_pmm.free_page(new_pa);
+                }
+                break;
+            }
+            // Non-resident page inside VMA: demand-zero or demand-paged file fill
+            const hal::PhysAddr new_pa = g_pmm.alloc_page();
+            if (new_pa != 0) {
+                g_hal->phys_zero(new_pa, page_sz);
+                if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
+                    const hal::BootModule& m = g_boot->modules[v.mod_idx];
+                    const size_t off = v.file_off + static_cast<size_t>(page_va - v.start);
+                    if (off < m.size) {
+                        size_t cn = m.size - off;
+                        if (cn > page_sz) cn = page_sz;
+                        g_hal->phys_write(new_pa, m.data + off, cn);
+                    }
+                }
+                if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
+                    ++g_demand_faults;
+                    return;
+                }
+                g_pmm.free_page(new_pa);
+            }
+            break;
+        }
+    }
     for (size_t i = 0; i < t->owned_page_count; ++i) {
         if (t->owned_pages[i] != 0 && t->owned_vas[i] == page_va &&
             (t->owned_flags[i] & kPageFlagCow) != 0) {
@@ -6569,12 +6988,27 @@ void on_irq(hal::IrqId irq) {
     }
 }
 
+hal::PhysAddr pmm_alloc_pt_page() {
+    const hal::PhysAddr pa = g_pmm.alloc_page();
+    if (pa != 0) ++g_pt_pages_alloc;
+    return pa;
+}
+
+void pmm_free_pt_page(hal::PhysAddr pa) {
+    if (pa != 0) {
+        if (g_pt_pages_alloc > 0) --g_pt_pages_alloc;
+        g_pmm.free_page(pa);
+    }
+}
+
 const hal::KernelCallbacks g_callbacks{
     .on_timer_tick = on_timer_tick,
     .on_syscall = on_syscall,
     .on_user_fault = on_user_fault,
     .on_ipi = on_ipi,
     .on_irq = on_irq,
+    .alloc_pt_page = pmm_alloc_pt_page,
+    .free_pt_page = pmm_free_pt_page,
 };
 
 const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) {
@@ -6661,6 +7095,8 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.pending_ipc_status = 0;
     t.pending_ipc_svc = 0;
     t.heap_next = boot.user_vbase + 0x140000;
+    t.mmap_next = default_mmap_base();
+    for (size_t i = 0; i < kMaxVmasPerTask; ++i) t.vmas[i].kind = VmaKind::kFree;
     t.is_server = is_server;
     if (!is_server) g_seen_client_task = true;
     t.state = TaskState::kRunnable;
