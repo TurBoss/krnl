@@ -400,11 +400,18 @@ struct NfsClient {
         ctl_fd = open_retry(ring, ctl_path, abi::kOpenRead | abi::kOpenWrite);
         if (ctl_fd < 0) { close_tcp(ring); return false; }
 
+        // Use a privileged/reserved source port (< 1024) so Linux nfsd accepts without 'insecure'.
+        static uint16_t next_priv_port = 768u;
+        const uint16_t lport = next_priv_port;
+        next_priv_port = (next_priv_port < 1020u) ? static_cast<uint16_t>(next_priv_port + 1u) : 768u;
+
         char cmd[96]{};
         p = usr::append_str(cmd, 0, "connect ");
         p = usr::append_str(cmd, p, ip);
         p = usr::append_str(cmd, p, "!");
         p = usr::append_str(cmd, p, port);
+        p = usr::append_str(cmd, p, "!");
+        p = usr::append_uint(cmd, p, lport);
         cmd[p] = '\0';
         for (size_t i = 0; i < p; ++i) g_tcp_shm_buf[2048u + i] = static_cast<uint8_t>(cmd[i]);
 

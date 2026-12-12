@@ -1310,8 +1310,8 @@ bool sub_eq(const char* a, size_t a_len, const char* b) {
     return i == a_len && b[i] == '\0';
 }
 
-bool parse_connect_cmd(const char* s, size_t len, uint8_t ip_out[4], uint16_t* port_out) {
-    // Format: "connect a.b.c.d!port"
+bool parse_connect_cmd(const char* s, size_t len, uint8_t ip_out[4], uint16_t* port_out, uint16_t* lport_out = nullptr) {
+    // Format: "connect a.b.c.d!port[!lport]" (Plan 9 /net/tcp/N/ctl syntax)
     if (len < 10) return false;
     static constexpr char kPfx[] = "connect ";
     for (size_t i = 0; i < 8; ++i) {
@@ -1342,6 +1342,19 @@ bool parse_connect_cmd(const char* s, size_t len, uint8_t ip_out[4], uint16_t* p
     }
     if (!any_p || port == 0 || port > 65535) return false;
     *port_out = static_cast<uint16_t>(port);
+    if (lport_out) {
+        *lport_out = 0;
+        if (pos < len && s[pos] == '!') {
+            ++pos;
+            uint32_t lp = 0;
+            bool any_lp = false;
+            while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
+                lp = lp * 10 + static_cast<uint32_t>(s[pos++] - '0');
+                any_lp = true;
+            }
+            if (any_lp && lp > 0 && lp <= 65535) *lport_out = static_cast<uint16_t>(lp);
+        }
+    }
     return true;
 }
 
@@ -1778,10 +1791,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             } else {
                                 table[id].state = ConnState::kEstablished;
                             }
-                        } else if (parse_connect_cmd(wbuf, wlen, ip, &port)) {
+                        } else if (uint16_t lport = 0; parse_connect_cmd(wbuf, wlen, ip, &port, &lport)) {
                             table[id].is_v6 = false;
                             for (size_t i = 0; i < 4; ++i) table[id].dst_ip[i] = ip[i];
                             table[id].dst_port = port;
+                            if (lport != 0) table[id].src_port = lport;
                             table[id].rx_len = 0;
                             table[id].wire_tcp = false;
                             table[id].wire_rx_flags = 0;
