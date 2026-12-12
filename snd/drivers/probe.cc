@@ -29,20 +29,22 @@ bool match_cls(const char* ln, size_t ll, const char* tag) {
 
 } // namespace
 
-SndDev* probe_snd(abi::IoRing& ring) {
+size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
+    if (!out || max_cards == 0) return 0;
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (pfd < 0) return nullptr;
+    if (pfd < 0) return 0;
     char pbuf[2048]{};
     const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 230));
-    if (pn <= 0) return nullptr;
+    if (pn <= 0) return 0;
     pbuf[pn] = '\0';
 
-    // Pass 1: Intel HDA PCI Audio Controller (cls=04:03)
-    for (int pass = 0; pass < 2; ++pass) {
+    size_t found = 0;
+    // Pass 0: Intel HDA PCI Audio Controllers (cls=04:03), Pass 1: USB Audio (cls=0c:03)
+    for (int pass = 0; pass < 2 && found < max_cards; ++pass) {
         const char* want_cls = (pass == 0) ? "cls=04:03" : "cls=0c:03";
         const char* p = pbuf;
-        while (*p != '\0') {
+        while (*p != '\0' && found < max_cards) {
             const char* ln = p;
             while (*p != '\0' && *p != '\n') ++p;
             const size_t ll = static_cast<size_t>(p - ln);
@@ -60,11 +62,17 @@ SndDev* probe_snd(abi::IoRing& ring) {
             q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
             if (usr::ring_call(ring, q) == 0 && pinfo.present) {
                 SndDev* d = (pass == 0) ? probe_hda_pci(ring, pinfo) : probe_usb_audio_pci(ring, pinfo);
-                if (d) return d;
+                if (d) {
+                    bool dup = false;
+                    for (size_t i = 0; i < found; ++i) {
+                        if (out[i] == d) { dup = true; break; }
+                    }
+                    if (!dup) out[found++] = d;
+                }
             }
         }
     }
-    return nullptr;
+    return found;
 }
 
 } // namespace snd

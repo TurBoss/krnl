@@ -6,7 +6,7 @@ Persistent record of architectural decisions, hardware research findings, benchm
 
 ## 0. Core Design Principles
 
-- **No Redundant Backward-Compatibility Aliases / Legacy Shims**: `krnl` does not carry old-fashioned compatibility duplicates (such as OSS `/dev/dsp` + `/dev/mixer` alongside `/dev/audio` + `/dev/audioctl`). Every subsystem exposes a single clean, canonical Plan 9-style file/control interface.
+- **No Redundant Backward-Compatibility Aliases / Legacy Shims**: `krnl` does not carry old-fashioned compatibility duplicates (such as legacy OSS `/dev/dsp` + `/dev/mixer`). Every subsystem exposes a single clean, modern, multi-device interface (e.g., ALSA-style `/dev/snd/pcmC<N>D0p`, `/dev/snd/controlC<N>`, `/dev/snd/seq`).
 
 ---
 
@@ -209,7 +209,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 ## 6. Audio Subsystem (`snd/`: Intel HDA + USB Audio Class 1.0)
 
 - **Audio ABI & Server (`include/abi/audio.h`, `snd/drivers/snd_drv.h`, `snd/snd-srv/main.cc`)**:
-  - Isolated user-space `snd-srv` (spawnable via `echo start snd-srv > /proc/svc`) serving `/dev/audio` (raw interleaved `S16_LE` PCM playback) and `/dev/audioctl` (`drv=`, `hw=`, `rate=`, `ch=`, `bits=`, `vol=`, `mute=`, `frames=`, plus `vol <0..100>`, `mute <0|1>`, `rate <8000..96000>`, and `beep` test tone commands).
+  - Isolated user-space `snd-srv` (spawnable via `echo start snd-srv > /proc/svc`) probing up to 4 cards and serving ALSA-style `/dev/snd/pcmC<N>D0p` (interleaved `S16_LE` PCM playback), `/dev/snd/controlC<N>` (`card=`, `drv=`, `hw=`, `rate=`, `ch=`, `bits=`, `vol=`, `mute=`, `frames=`, plus `vol <0..100>`, `mute <0|1>`, `rate <8000..96000>`, `beep`), and `/dev/snd/seq` (`card <N>`, `note <freq_hz> <dur_ms>`).
 - **Intel HDA Driver (`snd/drivers/hda/driver.cc`, PCI `cls=04:03`, BAR0 16 KiB MMIO)**:
   - Full CORB/RIRB 256-entry codec command ring (with `RIRBSTS` ack), AFG/DAC/Pin Complex widget graph discovery, EAPD + amp unmute, hardware volume control, and Output Stream 0 (`OSD0`) 2 × 4 KiB BDL circular DMA ring (`48 kHz` `16-bit` stereo).
 - **USB Audio Class 1.0 Driver (`snd/drivers/usb-audio/driver.cc` + OHCI/UHCI `isoc_out`)**:
@@ -409,12 +409,15 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Implemented `handle_advise(abi::kAdvSync)` (`MS_SYNC`): validates `VmaKind::kFile` + `kPageFlagShared`, returns `(svc_fd << 32) | (file_off + delta)` via `sqe.aux[0]` and `svc_fd` as the completion result so userland flushes dirty pages cleanly back to the VFS server.
   - Verified existing writable FAT32 (`fs/fat-srv/main.cc`: `kWrite`, `kMkdir`, `kUnlink`, `kRename`, SFN/LFN) and ext4 extent write support (`fs/ext2-srv/main.cc`: `EXT4_FEATURE_INCOMPAT_EXTENTS` leaf extent creation/merging).
   - **Live `x86_64` QEMU Verification**: `/ext2/bin/vmmtest` → `vmmtest OK (16MiB_sparse=PASS madvise=PASS mremap=PASS file_demand=PASS vfs_msync=PASS va=0x1000400000)` (`exit=0`) — **PASS**.
-- **Audio Server Polish (`snd/snd-srv/main.cc`) & Native `rivr` WAV/Tone Player (`user/rivr/aplay.rv` -> `/ext2/bin/aplay`)**:
-  - Consolidated `snd-srv` to a single clean Plan 9-style pair — `/dev/audio` (PCM stream) and `/dev/audioctl` (status + `vol <0..100>`, `mute <0|1>`, `rate <8000..96000>`, `beep` control) — removing redundant legacy OSS aliases (`/dev/dsp`, `/dev/mixer`, `/dev/sndctl`), with S16_LE software volume/mute scaling (`write_pcm_scaled`), `frames_played` accounting, virtual PCM sink fallback when no HDA/USB audio hardware is present, and proper `kStat -> kErrInval` handling for unsized device nodes.
-  - Added native `rivr` audio player `user/rivr/aplay.rv` (`/ext2/bin/aplay`) supporting real RIFF/WAVE `.wav` parsing & streaming, `--tone [freq] [ms]` S16_LE stereo synthesis, `--ctl [vol]` control/status, and `--selftest`.
+- **Multi-Card ALSA-Style Audio Server (`snd/snd-srv/main.cc`, `snd/drivers/probe.cc`) & Native `rivr` Player (`user/rivr/aplay.rv` -> `/ext2/bin/aplay`)**:
+  - Upgraded `snd::probe_all_snd()` to enumerate up to `kMaxSndCards = 4` audio controllers (Intel HDA + USB Audio, with `virtual-pcm` fallback card 0) and expose a clean ALSA-style `/dev/snd/` hierarchy without legacy OSS aliases:
+    - `/dev/snd/pcmC<N>D0p` — per-card PCM playback stream with software S16_LE volume/mute scaling (`write_pcm_scaled`).
+    - `/dev/snd/controlC<N>` — per-card mixer & telemetry (`card=`, `drv=`, `hw=`, `rate=`, `ch=`, `bits=`, `vol=`, `mute=`, `frames=`, plus `vol`, `mute`, `rate`, `beep`).
+    - `/dev/snd/seq` — sequencer / note synthesizer (`card <N>`, `note <freq_hz> <dur_ms>`, reporting `cards=`, `active_card=`, `events=`).
+  - Native `rivr` audio player `user/rivr/aplay.rv` (`/ext2/bin/aplay`) supports `-c <card>`, real RIFF/WAVE `.wav` playback, `--tone [freq] [ms]`, `--ctl [vol]`, `--seq <freq> <ms>`, and `--selftest`.
   - **Live `x86_64` QEMU Verification (Intel HDA `-device intel-hda -device hda-duplex`)**:
-    - `/ext2/bin/aplay aplay --selftest` → `aplay OK (ctl_vol75=PASS wav_frames=480 audioctl=PASS)` (`exit=0`) — **PASS**.
-    - `/ext2/bin/aplay aplay --ctl` / `--tone 880 20` / `--ctl 50` → `drv=intel-hda hw=1 rate=48000 ch=2 bits=16 vol=75 -> 50`, `frames=480 -> 1440` (`exit=0`) — **PASS**.
+    - `/ext2/bin/aplay aplay --selftest` → `aplay OK (controlC0_vol75=PASS pcmC0D0p_frames=480 seq=PASS)` (`exit=0`) — **PASS**.
+    - `/ext2/bin/aplay aplay --ctl` / `--tone 880 20` / `--seq 660 10` / `--ctl 50` → verified `card=0 drv=intel-hda hw=1 ... vol=75 -> 50`, `frames=960 -> 2400`, `/dev/snd/seq: cards=1 active_card=0 events=2` (`exit=0`) — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
 
