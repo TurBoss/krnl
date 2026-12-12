@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/syscall.h"
 #include "libc/arpa/inet.h"
 #include "libc/assert.h"
 #include "libc/ctype.h"
@@ -298,26 +299,38 @@ void* bsearch(const void* key, const void* base, size_t nmemb, size_t size,
 int atexit(void (*/*func*/)(void)) { return 0; }
 
 // Time & clock
-static uint64_t read_u64_path(const char* path) {
-    char buf[64]{};
+static uint64_t read_kv_u64_path(const char* path, const char* key) {
+    char buf[96]{};
     const ssize_t n = readfile(AT_FDCWD, path, buf, sizeof(buf) - 1, 0);
     if (n <= 0) return 0;
     buf[n] = '\0';
-    return static_cast<uint64_t>(strtoul(buf, nullptr, 10));
+    const char* p = buf;
+    if (key && key[0]) {
+        const char* found = strstr(buf, key);
+        if (found) p = found + strlen(key);
+    }
+    while (*p && (*p < '0' || *p > '9')) ++p;
+    uint64_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10ULL + static_cast<uint64_t>(*p - '0');
+        ++p;
+    }
+    return val;
 }
 
 int clock_gettime(clockid_t clk_id, struct timespec* tp) {
     if (!tp) { errno = EINVAL; return -1; }
+    const uint64_t us = read_kv_u64_path("/dev/time", "us=");
+    uint32_t rem_us = 0u;
+    const uint64_t up_sec = abi::divmod_u64_u32(us, 1000000u, &rem_us);
     if (clk_id == CLOCK_REALTIME) {
-        const uint64_t sec = read_u64_path("/proc/rtc");
-        const uint64_t ms = read_u64_path("/dev/time");
-        tp->tv_sec = static_cast<time_t>(sec ? sec : (ms / 1000ULL));
-        tp->tv_nsec = static_cast<long>((ms % 1000ULL) * 1000000ULL);
+        const uint64_t sec = read_kv_u64_path("/dev/rtc", "epoch=");
+        tp->tv_sec = static_cast<time_t>(sec ? sec : up_sec);
+        tp->tv_nsec = static_cast<long>(rem_us) * 1000L;
         return 0;
     }
-    const uint64_t ms = read_u64_path("/dev/time");
-    tp->tv_sec = static_cast<time_t>(ms / 1000ULL);
-    tp->tv_nsec = static_cast<long>((ms % 1000ULL) * 1000000ULL);
+    tp->tv_sec = static_cast<time_t>(up_sec);
+    tp->tv_nsec = static_cast<long>(rem_us) * 1000L;
     return 0;
 }
 

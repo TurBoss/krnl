@@ -12,11 +12,19 @@ namespace {
 
 uintptr_t shm_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
+    return 0x0000001018000000ULL;
 #else
     return 0x10120000U;
 #endif
 }
+
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+constexpr size_t kFbShmMaxBytes = 65536u;
+constexpr uintptr_t kFbShmStride = 65536u;
+#else
+constexpr size_t kFbShmMaxBytes = 4096u;
+constexpr uintptr_t kFbShmStride = usr::kShmStride;
+#endif
 
 constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
@@ -24,8 +32,8 @@ uintptr_t g_shm_va[kMaxMappedShm];
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
     if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * usr::kShmStride;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
+        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * kFbShmStride;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 0, 0, 200)) != 0) {
             return nullptr;
         }
         g_shm_va[shm_id] = va;
@@ -128,7 +136,10 @@ struct GemBo {
     volatile uint32_t* pixels = nullptr;
 };
 
-constexpr size_t kMaxGemBos = 16;
+constexpr size_t kMaxGemBos = 512;
+constexpr size_t kTexSlabBytes = 64u * 1024u * 1024u;
+uintptr_t g_tex_slab_va = 0;
+size_t    g_tex_slab_off = 0;
 constexpr size_t kMaxDrmClients = 8;
 
 struct DrmClientCtx {
@@ -603,13 +614,21 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const uint32_t aligned_sz = (bytes + 4095u) & ~4095u;
             if (!dev->pixels || static_cast<size_t>(voff) + bytes > vram_total) {
                 // Fallback for devices without offscreen VRAM (e.g. bochs-vbe / boot-fb):
-                // back non-scanout texture/depth BOs with anonymous kMap RAM pages (up to 2 MiB).
-                if ((req.flags & abi::kGemFlagScanout) == 0u && aligned_sz <= 2u * 1024u * 1024u) {
-                    uint64_t va = 0;
-                    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, aligned_sz,
-                                                abi::kProtRead | abi::kProtWrite, 202);
-                    mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
-                    if (usr::ring_call(ring, mp) == 0 && va != 0) {
+                // carve non-scanout texture/depth BOs from a single lazy-mapped 32 MiB slab.
+                if ((req.flags & abi::kGemFlagScanout) == 0u && aligned_sz <= 8u * 1024u * 1024u) {
+                    if (g_tex_slab_va == 0) {
+                        uint64_t sva = 0;
+                        abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0,
+                                                    static_cast<uint32_t>(kTexSlabBytes),
+                                                    abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 202);
+                        mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
+                        if (usr::ring_call(ring, mp) == 0 && sva != 0) {
+                            g_tex_slab_va = static_cast<uintptr_t>(sva);
+                        }
+                    }
+                    if (g_tex_slab_va != 0 && g_tex_slab_off + aligned_sz <= kTexSlabBytes) {
+                        const uintptr_t va = g_tex_slab_va + g_tex_slab_off;
+                        g_tex_slab_off += aligned_sz;
                         GemBo& bo = g_gem_bos[slot];
                         bo = GemBo{};
                         bo.used = true;
@@ -620,8 +639,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                         bo.pitch = pitch;
                         bo.bpp = bpp;
                         bo.size = bytes;
-                        bo.is_kmap = true;
-                        bo.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
+                        bo.is_kmap = false; // slab-backed, do not individually unmap
+                        bo.pixels = reinterpret_cast<volatile uint32_t*>(va);
                         resp.status = 0;
                         resp.handle = bo.handle;
                         resp.width = bo.width;
@@ -767,7 +786,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         size_t cs_len = req.cs_bytes;
         if (req.cs_shm_id != 0) {
             char* cshm = map_client_shm(ring, req.cs_shm_id);
-            if (cshm && req.cs_shm_off <= 4096u && cs_len <= 4096u - req.cs_shm_off) {
+            if (cshm && req.cs_shm_off <= kFbShmMaxBytes && cs_len <= kFbShmMaxBytes - req.cs_shm_off) {
                 cs_ptr = reinterpret_cast<const uint8_t*>(cshm + req.cs_shm_off);
             }
         } else if (len >= sizeof(abi::DrmReq) && cs_len <= len - sizeof(abi::DrmReq)) {
@@ -813,7 +832,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         int32_t reply_code = 0;
         char* shm = nullptr;
         if (msg.shm_id != 0) {
-            if (msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
+            if (msg.shm_offset > kFbShmMaxBytes || msg.len > kFbShmMaxBytes - msg.shm_offset) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                    0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
                 continue;

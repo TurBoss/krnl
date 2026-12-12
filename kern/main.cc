@@ -19,7 +19,7 @@ volatile uint64_t g_timer_ticks = 0;
 uint64_t g_rtc_base_secs = 0;
 
 constexpr size_t kMaxShmObjects = 64;
-constexpr size_t kMaxShmPagesPerObj = 4;
+constexpr size_t kMaxShmPagesPerObj = 16;
 constexpr uint64_t kShmAllowCore1 = 1ULL << 63;
 constexpr uint32_t kReqOwnerCore1 = 0xFFFFFFFEu;
 constexpr uint32_t kReqOwnerAny   = 0xFFFFFFFFu;
