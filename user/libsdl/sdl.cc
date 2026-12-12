@@ -6,6 +6,7 @@
 #include "GL/gl.h"
 #include "abi/input.h"
 #include "libc/fcntl.h"
+#include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
@@ -259,7 +260,69 @@ void SDL_GL_DeleteContext(SDL_GLContext /*context*/) {}
 int SDL_GL_MakeCurrent(SDL_Window* /*window*/, SDL_GLContext /*context*/) { return 0; }
 int SDL_GL_SetSwapInterval(int interval) { g_swap_interval = interval; return 0; }
 
+void dump_backbuffer_ppm(const char* path) {
+    if (!path || !path[0] || !g_gl_ready) return;
+    const int w = static_cast<int>(glGetWidth());
+    const int h = static_cast<int>(glGetHeight());
+    if (w <= 0 || h <= 0) return;
+    auto* rgb = static_cast<uint8_t*>(malloc(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u));
+    if (!rgb) return;
+    glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+    const int dw = (w >= 512) ? (w / 2) : w;
+    const int dh = (h >= 384) ? (h / 2) : h;
+    const int step = (w >= 512) ? 2 : 1;
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd >= 0) {
+        char hdr[64]{};
+        int p = 0;
+        hdr[p++] = 'P'; hdr[p++] = '6'; hdr[p++] = '\n';
+        auto put_u = [&](int v) {
+            char tmp[16]; int n = 0;
+            if (v == 0) tmp[n++] = '0';
+            else while (v > 0 && n < 15) { tmp[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
+            while (n > 0) hdr[p++] = tmp[--n];
+        };
+        put_u(dw); hdr[p++] = ' '; put_u(dh); hdr[p++] = '\n';
+        hdr[p++] = '2'; hdr[p++] = '5'; hdr[p++] = '5'; hdr[p++] = '\n';
+        (void)write(fd, hdr, static_cast<size_t>(p));
+        // glReadPixels is bottom-up; write rows top-down for PPM.
+        const size_t src_rb = static_cast<size_t>(w) * 3u;
+        const size_t dst_rb = static_cast<size_t>(dw) * 3u;
+        auto* rowbuf = static_cast<uint8_t*>(malloc(dst_rb));
+        if (rowbuf) {
+            for (int dy = 0; dy < dh; ++dy) {
+                const int sy = h - 1 - dy * step;
+                const uint8_t* rptr = rgb + static_cast<size_t>(sy) * src_rb;
+                for (int dx = 0; dx < dw; ++dx) {
+                    const uint8_t* sp = rptr + static_cast<size_t>(dx * step) * 3u;
+                    rowbuf[dx * 3 + 0] = sp[0];
+                    rowbuf[dx * 3 + 1] = sp[1];
+                    rowbuf[dx * 3 + 2] = sp[2];
+                }
+                if (write(fd, rowbuf, dst_rb) <= 0) break;
+            }
+            free(rowbuf);
+        }
+        close(fd);
+        printf("[sdl] dumped %dx%d -> %s\n", dw, dh, path);
+    }
+    free(rgb);
+}
+
 void SDL_GL_SwapWindow(SDL_Window* /*window*/) {
+    static int frame_no = 0;
+    ++frame_no;
+    if (frame_no == 25) {
+        const char* dp = getenv("KRNL_GL_DUMP");
+        if (dp && dp[0]) {
+            dump_backbuffer_ppm(dp);
+            const char* ex = getenv("KRNL_GL_DUMP_EXIT");
+            if (ex && ex[0] == '1') {
+                glDestroyContext();
+                exit(0);
+            }
+        }
+    }
     if (g_gl_ready) glSwapBuffers(g_swap_interval != 0);
     pump_audio_slice();
 }

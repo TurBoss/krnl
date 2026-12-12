@@ -20,6 +20,7 @@ enum class DrmOp : uint32_t {
     kModeSetCrtc  = 4, // Bind GEM handle as active CRTC scanout framebuffer
     kPageFlip     = 5, // Flip / damage-present GEM handle to hardware scanout
     kCsSubmit     = 6, // Submit packed 2D/3D GPU command stream buffer
+    kReadPixels   = 7, // Read rectangle of XRGB8888 pixels from GEM BO / scanout into client SHM
 };
 
 // Capability bits reported in DrmResp::caps

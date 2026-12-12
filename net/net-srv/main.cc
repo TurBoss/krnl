@@ -1765,7 +1765,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
                     const uint32_t kind = msg.fid & 0xFu;
-                    static char wbuf[512];
+                    static char wbuf[2048];
                     size_t wlen = msg.len;
                     if (wlen > sizeof(wbuf) - 1) wlen = sizeof(wbuf) - 1;
                     if (msg.shm_id != 0) {

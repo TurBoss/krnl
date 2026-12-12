@@ -1058,7 +1058,8 @@ void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
     flush_tris();
     GlContext& g = ctx();
     g.sc_x = x > 0 ? static_cast<uint32_t>(x) : 0u;
-    g.sc_y = y > 0 ? static_cast<uint32_t>(y) : 0u;
+    const int32_t top_y = static_cast<int32_t>(g.height) - (y + height);
+    g.sc_y = top_y > 0 ? static_cast<uint32_t>(top_y) : 0u;
     g.sc_w = static_cast<uint32_t>(width);
     g.sc_h = static_cast<uint32_t>(height);
     g.scissor_dirty = true;
@@ -1615,7 +1616,9 @@ void glTexEnvi(GLenum target, GLenum pname, GLint param) {
 
 void glTexEnvf(GLenum target, GLenum pname, GLfloat param) {
     if (target == GL_TEXTURE_ENV && pname == GL_RGB_SCALE) {
+        flush_tris();
         ctx().tex_units[ctx().active_tex_unit].rgb_scale = param;
+        ctx().state_dirty = true;
         return;
     }
     glTexEnvi(target, pname, static_cast<GLint>(param));
@@ -2333,13 +2336,66 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     else *params = 0.0f;
 }
 
-void glReadPixels(GLint /*x*/, GLint /*y*/, GLsizei width, GLsizei height,
+void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
                   GLenum format, GLenum /*type*/, GLvoid* pixels) {
     if (!pixels || width <= 0 || height <= 0) return;
+    GlContext& g = ctx();
+    if (!g.ready || g.shm_buf == nullptr) return;
+    flush_tris();
+    flush_cs();
+
     const size_t bpp = (format == GL_RGB || format == GL_BGR) ? 3u : 4u;
-    const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height) * bpp;
     auto* dst = reinterpret_cast<uint8_t*>(pixels);
-    for (size_t i = 0; i < n; ++i) dst[i] = 0u;
+    const size_t max_rows = (kGlShmBytes - 128u) / (static_cast<size_t>(width) * 4u);
+    const uint32_t strip_h = (max_rows > 0u) ? static_cast<uint32_t>(max_rows) : 1u;
+
+    // OpenGL glReadPixels y=0 is bottom of framebuffer; VRAM y=0 is top.
+    const uint32_t target = (g.bo[g.cur_buf] != 0u) ? g.bo[g.cur_buf] : abi::kDrmHandleScanout;
+    for (GLsizei row0 = 0; row0 < height; row0 += static_cast<GLsizei>(strip_h)) {
+        const uint32_t rh = (row0 + static_cast<GLsizei>(strip_h) <= height)
+            ? strip_h : static_cast<uint32_t>(height - row0);
+        // Bottom-up strip [row0 .. row0+rh) maps to top-down VRAM rows [vram_y .. vram_y+rh).
+        const int32_t vram_y = static_cast<int32_t>(g.height) - (y + row0 + static_cast<int32_t>(rh));
+        if (vram_y < 0 || x < 0 || static_cast<uint32_t>(x) >= g.width ||
+            static_cast<uint32_t>(vram_y) >= g.height) {
+            continue;
+        }
+        abi::DrmReq rp{};
+        rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
+        rp.handle = target;
+        rp.x = static_cast<uint32_t>(x);
+        rp.y = static_cast<uint32_t>(vram_y);
+        rp.width = static_cast<uint32_t>(width);
+        rp.height = rh;
+        rp.cs_shm_id = g.shm_id;
+        rp.cs_shm_off = 128u;
+        rp.cs_bytes = static_cast<uint32_t>(width) * rh * 4u;
+        abi::DrmResp resp{};
+        if (!drm_call(rp, &resp) || resp.status != 0) continue;
+
+        const auto* src = reinterpret_cast<const uint32_t*>(g.shm_buf + 128u);
+        for (uint32_t r = 0; r < rh; ++r) {
+            // VRAM row r corresponds to OpenGL row (row0 + (rh - 1 - r))
+            const size_t gl_row = static_cast<size_t>(row0) + static_cast<size_t>(rh - 1u - r);
+            uint8_t* drow = dst + gl_row * static_cast<size_t>(width) * bpp;
+            const uint32_t* srow = src + static_cast<size_t>(r) * static_cast<size_t>(resp.width);
+            for (uint32_t c = 0; c < resp.width; ++c) {
+                const uint32_t px = srow[c];
+                const uint8_t cr = static_cast<uint8_t>((px >> 16) & 0xFFu);
+                const uint8_t cg = static_cast<uint8_t>((px >> 8) & 0xFFu);
+                const uint8_t cb = static_cast<uint8_t>(px & 0xFFu);
+                if (format == GL_RGB) {
+                    drow[c * 3u + 0u] = cr; drow[c * 3u + 1u] = cg; drow[c * 3u + 2u] = cb;
+                } else if (format == GL_BGR) {
+                    drow[c * 3u + 0u] = cb; drow[c * 3u + 1u] = cg; drow[c * 3u + 2u] = cr;
+                } else if (format == GL_BGRA) {
+                    drow[c * 4u + 0u] = cb; drow[c * 4u + 1u] = cg; drow[c * 4u + 2u] = cr; drow[c * 4u + 3u] = 255u;
+                } else { // GL_RGBA
+                    drow[c * 4u + 0u] = cr; drow[c * 4u + 1u] = cg; drow[c * 4u + 2u] = cb; drow[c * 4u + 3u] = 255u;
+                }
+            }
+        }
+    }
 }
 
 GLvoid* glMapBuffer(GLenum target, GLenum /*access*/) {

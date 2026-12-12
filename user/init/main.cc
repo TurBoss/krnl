@@ -10,7 +10,7 @@ uintptr_t init_shm_va() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000090000ULL;
 #else
-    return 0x10090000U;
+    return 0x18000000U;
 #endif
 }
 
@@ -272,6 +272,96 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         break;
                     }
+                }
+            } else if (starts_with(cmd, "load ")) {
+                // Hot-reload a daemon binary from VFS/NFS: "load fb-srv /nfs/bin/fb-srv"
+                const char* p = cmd + 5;
+                char target[32]{};
+                size_t ti = 0;
+                while (*p && *p != ' ' && ti + 1 < sizeof(target)) target[ti++] = *p++;
+                target[ti] = '\0';
+                while (*p == ' ') ++p;
+                const char* path = p;
+                const size_t plen = usr::cstr_len(path);
+                for (size_t i = 0; plen > 0 && i < sizeof(daemons) / sizeof(daemons[0]); ++i) {
+                    if (!str_eq(daemons[i].name, target)) continue;
+                    if (daemons[i].pid >= 0) {
+                        const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
+                        if (live_pid >= 0) {
+                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
+                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
+                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait,
+                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 25));
+                        }
+                        daemons[i].pid = -1;
+                    }
+                    abi::StatInfo st{};
+                    int32_t sr = abi::kErrAgain;
+                    while (sr == abi::kErrAgain) {
+                        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                                    static_cast<uint32_t>(plen), 0, 26);
+                        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+                        sr = usr::ring_call(ring, sq);
+                    }
+                    const size_t total = (sr == 0 && st.kind == 1) ? st.size : 0;
+                    if (total >= 52) {
+                        const size_t map_len = (total + 4095u) & ~size_t(4095u);
+                        uint64_t mapped_va = 0;
+                        abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(map_len),
+                                                     abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 27);
+                        msq.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
+                        if (usr::ring_call(ring, msq) == 0 && mapped_va != 0) {
+                            auto* elf_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va));
+                            int32_t efd = abi::kErrAgain;
+                            while (efd == abi::kErrAgain) {
+                                efd = usr::p9_open(ring, path, abi::kOpenRead);
+                            }
+                            static int32_t s_rshm = -1;
+                            static char* s_rbuf = nullptr;
+                            if (s_rshm < 0) {
+                                s_rshm = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 27));
+                                if (s_rshm > 0) s_rbuf = shm_cache.map(ring, static_cast<uint32_t>(s_rshm));
+                            }
+                            const int32_t rshm = s_rshm;
+                            char* rbuf = s_rbuf;
+                            if (efd >= 0 && rbuf != nullptr) {
+                                size_t off = 0;
+                                bool ok = true;
+                                while (off < total) {
+                                    size_t chunk = total - off;
+                                    if (chunk > 1024) chunk = 1024;
+                                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(efd),
+                                                                0, static_cast<uint32_t>(chunk), 0, 28);
+                                    rd.flags = abi::kSqeFlagShm;
+                                    rd.aux[0] = static_cast<uint32_t>(rshm);
+                                    rd.offset = 0;
+                                    rd.aux[1] = off;
+                                    int32_t rr = abi::kErrAgain;
+                                    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+                                    if (rr <= 0) { ok = false; break; }
+                                    const size_t got = (static_cast<size_t>(rr) < chunk) ? static_cast<size_t>(rr) : chunk;
+                                    for (size_t bi = 0; bi < got; ++bi) elf_buf[off + bi] = static_cast<uint8_t>(rbuf[bi]);
+                                    off += got;
+                                }
+                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
+                                                                   static_cast<uint32_t>(efd), 0, 0, 0, 29));
+                                if (ok) {
+                                    const uint32_t sfl = abi::kSpawnElfBuf |
+                                        (((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u);
+                                    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, daemons[i].caps,
+                                                                reinterpret_cast<uintptr_t>(elf_buf),
+                                                                static_cast<uint32_t>(total), sfl, 30);
+                                    daemons[i].pid = usr::ring_call(ring, sp);
+                                }
+                            } else if (efd >= 0) {
+                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
+                                                                   static_cast<uint32_t>(efd), 0, 0, 0, 29));
+                            }
+                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va,
+                                                               static_cast<uint32_t>(map_len), 0, 31));
+                        }
+                    }
+                    break;
                 }
             }
             if (msg.req_id != 0) {

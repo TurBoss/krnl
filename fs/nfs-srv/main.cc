@@ -172,7 +172,7 @@ constexpr uint32_t kRpcProcComp   = 1u;
 constexpr uint32_t kNfs4Ok        = 0u;
 
 constexpr uint32_t kOpClose           = 4u;
-constexpr uint32_t kOpCommit          = 5u;
+[[maybe_unused]] constexpr uint32_t kOpCommit          = 5u;
 constexpr uint32_t kOpCreate          = 6u;
 constexpr uint32_t kOpGetAttr         = 9u;
 constexpr uint32_t kOpGetFh           = 10u;
@@ -873,8 +873,8 @@ struct NfsClient {
     int32_t write_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
                        uint64_t offset, const char* src, uint32_t count) {
         if (!mounted) return abi::kErrInval;
-        if (count > 1280u) count = 1280u;
-        XdrEnc enc = begin_compound(4u);
+        if (count > 1024u) count = 1024u;
+        XdrEnc enc = begin_compound(3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
         enc.put_opaque(fh.data, fh.len);
@@ -882,11 +882,8 @@ struct NfsClient {
         enc.put_u32(sid.seqid);
         enc.put_fixed(sid.other, 12);
         enc.put_u64(offset);
-        enc.put_u32(2u); // FILE_SYNC4
+        enc.put_u32(0u); // UNSTABLE4 (avoids per-1280B server fsync stall)
         enc.put_opaque(src, count);
-        enc.put_u32(kOpCommit);
-        enc.put_u64(offset);
-        enc.put_u32(count);
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;

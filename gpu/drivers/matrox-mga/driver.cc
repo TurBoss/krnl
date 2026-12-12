@@ -213,6 +213,7 @@ struct MgaDev {
     bool      dma_in_flight = false;
     uintptr_t dma_va = 0;
     uint32_t  dma_pa = 0;
+    uint32_t  dma_end_pa = 0;
     uint32_t  dma_slot = 0u, dma_tail = 0u;
     uintptr_t pend_reg[4]{};
     uint32_t  pend_val[4]{};
@@ -308,7 +309,9 @@ bool mga_dma_wait(MgaDev* m) {
     if (!m->dma_in_flight) return true;
     const uintptr_t mmio = m->mmio;
     for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-        if ((r32(mmio, kMgaStatus) & kMgaStatusEndPrDma) != 0u) {
+        const uint32_t cur = r32(mmio, kMgaPrimAddress) & ~3u;
+        const uint32_t st  = r32(mmio, kMgaStatus);
+        if (cur == m->dma_end_pa && (st & kMgaStatusEndPrDma) != 0u) {
             m->dma_in_flight = false;
             return true;
         }
@@ -362,8 +365,9 @@ void mga_dma_flush(MgaDev* m) {
 
     const uint32_t slot_pa = m->dma_pa + m->dma_slot * kMgaDmaSlotBytes;
     const uintptr_t mmio = m->mmio;
+    m->dma_end_pa = slot_pa + m->dma_tail;
     w32(mmio, kMgaPrimAddress, slot_pa); // MGA_DMA_GENERAL = 0
-    w32(mmio, kMgaPrimEnd,     slot_pa + m->dma_tail);
+    w32(mmio, kMgaPrimEnd,     m->dma_end_pa);
     m->dma_in_flight = true;
     m->dma_slot ^= 1u;
     m->dma_tail = 0u;
@@ -402,7 +406,9 @@ inline void mga_set_reg(MgaDev* m, uint32_t& cached, uintptr_t reg, uint32_t val
 void mga_wait_idle_mmio(uintptr_t mmio) {
     (void)r32(mmio, kMgaStatus);
     for (uint32_t spin = 0; spin < 1000000u; ++spin) {
-        if ((r32(mmio, kMgaStatus) & kMgaStatusDwgBusy) == 0u) return;
+        const uint32_t st = r32(mmio, kMgaStatus);
+        const uint32_t fs = r32(mmio, kMgaFifoStatus);
+        if ((st & kMgaStatusDwgBusy) == 0u && (fs & 0x200u) != 0u) return;
     }
 }
 
@@ -410,6 +416,8 @@ void mga_wait_idle(FbDev* self) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     mga_dma_flush(m);
     mga_dma_wait(m);
+    mga_wait_idle_mmio(m->mmio);
+    w8(m->mmio, 0x1FFFu, 0u); // MGAREG_CACHEFLUSH: flush G400 3D pixel write cache to VRAM
     mga_wait_idle_mmio(m->mmio);
 }
 
@@ -944,15 +952,15 @@ inline uint32_t clamp_cslope(float v) {
     return static_cast<uint32_t>(static_cast<int32_t>(v));
 }
 
-inline uint32_t clamp_z15(float v) {
-    if (v <= 0.0f) return 0u;
-    if (v >= 2147483647.0f) return 0x7FFFFFFFu;
+inline uint32_t clamp_z15(double v) {
+    if (v <= 0.0) return 0u;
+    if (v >= 2147483647.0) return 0x7FFFFFFFu;
     return static_cast<uint32_t>(v);
 }
 
-inline uint32_t clamp_zslope(float v) {
-    if (v >= 2147483647.0f) return 0x7FFFFFFFu;
-    if (v <= -2147483648.0f) return 0x80000000u;
+inline uint32_t clamp_zslope(double v) {
+    if (v >= 2147483647.0) return 0x7FFFFFFFu;
+    if (v <= -2147483648.0) return 0x80000000u;
     return static_cast<uint32_t>(static_cast<int32_t>(v));
 }
 
@@ -1009,12 +1017,16 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     mga_apply_clip(m, pitch_px, true);
 
     if (use_z) {
-        const float fz0 = static_cast<float>(z0) * kScale15,
-                    fz1 = static_cast<float>(z1) * kScale15,
-                    fz2 = static_cast<float>(z2) * kScale15;
-        const float dz_dx = grad_x(fz0, fz1, fz2), dz_dy = grad_y(fz0, fz1, fz2);
+        // MGA G400 DR0 is signed s15.16 (bit 31 = sign, bits 30:16 = 15-bit Z, bits 15:0 = fraction).
+        constexpr double kScaleZ16 = 65536.0;
+        const double fz0 = static_cast<double>(z0 >> 1) * kScaleZ16,
+                     fz1 = static_cast<double>(z1 >> 1) * kScaleZ16,
+                     fz2 = static_cast<double>(z2 >> 1) * kScaleZ16;
+        const double inv_a = 1.0 / static_cast<double>(cross);
+        const double dz_dx = ((fz1 - fz0) * static_cast<double>(dy2) - (fz2 - fz0) * static_cast<double>(dy1)) * inv_a;
+        const double dz_dy = (static_cast<double>(dx1) * (fz2 - fz0) - static_cast<double>(dx2) * (fz1 - fz0)) * inv_a;
         mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
-        mga_emit(m, kMgaDr0, clamp_z15(fz0 + fdx * dz_dx + fdy * dz_dy));
+        mga_emit(m, kMgaDr0, clamp_z15(fz0 + static_cast<double>(fdx) * dz_dx + static_cast<double>(fdy) * dz_dy));
         mga_emit(m, kMgaDr2, clamp_zslope(dz_dx));
         mga_emit(m, kMgaDr3, clamp_zslope(dz_dy));
     }
@@ -1220,12 +1232,16 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     }
 
     if (use_z) {
-        const float fz0 = static_cast<float>(p0.z) * kScale15,
-                    fz1 = static_cast<float>(p1.z) * kScale15,
-                    fz2 = static_cast<float>(p2.z) * kScale15;
-        const float dz_dx = grad_x(fz0, fz1, fz2), dz_dy = grad_y(fz0, fz1, fz2);
+        // MGA G400 DR0 is signed s15.16 (bit 31 = sign, bits 30:16 = 15-bit Z, bits 15:0 = fraction).
+        constexpr double kScaleZ16 = 65536.0;
+        const double fz0 = static_cast<double>(p0.z >> 1) * kScaleZ16,
+                     fz1 = static_cast<double>(p1.z >> 1) * kScaleZ16,
+                     fz2 = static_cast<double>(p2.z >> 1) * kScaleZ16;
+        const double inv_a = 1.0 / static_cast<double>(cross);
+        const double dz_dx = ((fz1 - fz0) * static_cast<double>(dy2) - (fz2 - fz0) * static_cast<double>(dy1)) * inv_a;
+        const double dz_dy = (static_cast<double>(dx1) * (fz2 - fz0) - static_cast<double>(dx2) * (fz1 - fz0)) * inv_a;
         mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
-        mga_emit(m, kMgaDr0, clamp_z15(fz0 + fdx * dz_dx + fdy * dz_dy));
+        mga_emit(m, kMgaDr0, clamp_z15(fz0 + static_cast<double>(fdx) * dz_dx + static_cast<double>(fdy) * dz_dy));
         mga_emit(m, kMgaDr2, clamp_zslope(dz_dx));
         mga_emit(m, kMgaDr3, clamp_zslope(dz_dy));
     }
