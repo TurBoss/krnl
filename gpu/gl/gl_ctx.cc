@@ -158,7 +158,7 @@ struct GlContext {
     uint32_t  clear_rgb;
     uint16_t  clear_z16;
     bool      depth_test, depth_write, cull_en;
-    bool      blend_en, blend_add, blend_mul, blend_srccol, blend_dsta, scissor_en, alpha_test;
+    bool      blend_en, blend_add, blend_mul, blend_mul2x, blend_srccol, blend_dsta, scissor_en, alpha_test;
     bool      color_sum_en;
     bool      lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en;
     bool      multisample_en, sample_cov_en, sample_cov_inv;
@@ -358,6 +358,7 @@ void emit_state_if_dirty() {
     if (g.blend_en) fl |= abi::k3dStateBlend;
     if (g.blend_en && g.blend_add) fl |= abi::k3dStateBlendAdd;
     if (g.blend_en && g.blend_mul) fl |= abi::k3dStateBlendMul;
+    if (g.blend_en && g.blend_mul2x) fl |= abi::k3dStateTexMod2x;
     if (g.blend_en && g.blend_srccol) fl |= abi::k3dStateBlendSrcCol;
     if (g.blend_en && g.blend_dsta) fl |= abi::k3dStateBlendDstA;
     if (g.scissor_en) fl |= abi::k3dStateScissor;
@@ -1075,7 +1076,9 @@ void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlp
     g.blend_src_a   = sfactorAlpha;
     g.blend_dst_a   = dfactorAlpha;
     g.blend_add     = (sfactorRGB == GL_ONE && dfactorRGB == GL_ONE);
-    g.blend_mul     = ((sfactorRGB == GL_DST_COLOR && dfactorRGB == GL_ZERO) ||
+    g.blend_mul2x   = (sfactorRGB == GL_DST_COLOR && dfactorRGB == GL_SRC_COLOR);
+    g.blend_mul     = (g.blend_mul2x ||
+                       (sfactorRGB == GL_DST_COLOR && dfactorRGB == GL_ZERO) ||
                        (sfactorRGB == GL_ZERO && dfactorRGB == GL_SRC_COLOR));
     g.blend_srccol  = (sfactorRGB == GL_ONE_MINUS_DST_COLOR || dfactorRGB == GL_ONE_MINUS_SRC_COLOR);
     g.blend_dsta    = (sfactorRGB == GL_DST_ALPHA || dfactorRGB == GL_ONE_MINUS_DST_ALPHA);
@@ -1279,7 +1282,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_MAX_TEXTURE_SIZE) {
         params[0] = 1024;
     } else if (pname == GL_MAX_TEXTURE_UNITS) {
-        params[0] = static_cast<GLint>(kMaxTexUnits);
+        params[0] = 2; // Units 0 + 1 are rendered (matches Matrox G400 Dual-TMU); avoids dropped unit-2 passes
     } else if (pname == GL_ACTIVE_TEXTURE) {
         params[0] = static_cast<GLint>(GL_TEXTURE0 + g.active_tex_unit);
     } else if (pname == GL_CLIENT_ACTIVE_TEXTURE) {
