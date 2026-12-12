@@ -278,6 +278,36 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
     6. `find -exec` (real `std.proc::spawn()` via `kSpawnElfBuf` + `kWait`).
   - **Verification**: 5/5 upstream `rivr` host test suites (`cat`, `wc`, `cp`, `ed`, `uptime`) **PASS**; live `x86_64` QEMU verified 14/14 core Unix tools, 6/6 parity features, and batched `readfile`/`writefile` end-to-end (`cat`, `wc`, `cp /ext2/etc/hello.txt /ext2/etc/copy.txt`, `cat`/`wc`/`stat` on `copy.txt` → `27` bytes, `0 5 27`) — all **PASS**.
 
+---
+
+## 10. Multi-Filesystem Suite (`ext2`/`ext4`, `FAT32`, `ISO 9660`, `VirtIO-9P`) & Security/Perf Hardening
+
+- **Full `ext2` + Shared `ext4` Server (`fs/ext2-srv/main.cc`, mounted at `/ext2`)**:
+  - **Variable Block Sizes & Multi-Group Support**: Full support for 1 KiB, 2 KiB, and 4 KiB filesystems (`gd_raw[4096]`, dynamic `cache_slot_count = 16384 / block_size`), multiple block groups (per-group bitmap & inode table indexing, dynamic descriptor sizes).
+  - **Write-Back Dirty Block Cache & Performance**: Deferred write-back block cache (`cache_dirty[]`, `sb_gd_dirty` flushed on `fsync_all()` / `.ctl sync`), persistent `/dev/rtc` fd (eliminating per-write IPC overhead), and per-`client_id` `ClientChain g_chains[16]` for concurrent linked IPC batching (`op_flags=3`).
+  - **Shared `ext4` Support**: Seamless detection of `EXT4_EXTENTS_FL` (`0x80000`), `0xF30A` extent headers, 256-byte inodes (`s_inode_size`), and 64-byte group descriptors (`desc_size = 64` with high 32-bit block addresses). Supports extent tree read, write, automatic depth-0 → depth-1 promotion, extent freeing on truncate/unlink, and extent-backed `kOpen(O_CREAT)` / `kMkdir`.
+  - **POSIX Correctness & Hardening**: `OpenFid::writable` + `S_ISREG` checks, `.` / `..` unlink/rename rejection, proper `kRename` target `free_inode_blocks` / `nlink` / dir-empty checks, `client_uid` permission checks, and strict SHM/inline payload bounds validation.
+  - **Verification (`x86_64` QEMU)**:
+    - 1 KiB `ext2` (`cp`, `mv`, `ln`, `chmod 0751`, `sync`, `stat`, `rm`, `cat`) — **PASS**.
+    - 4 KiB `ext2` (`mke2fs -t ext2 -b 4096`: `cat`, `cp`, `sync`, `cat`, `stat`) — **PASS**.
+    - 4 KiB `ext4` (`mke2fs -t ext4 -b 4096`: `mkdir`, 42 KiB ELF `cp` across 11 × 4K extent blocks, `sync`, `stat`, `exec /ext2/ext4dir/uname_copy uname -m` → `x86_64` `exit=0`, `rm`) — **PASS**.
+- **FAT32 + VFAT LFN Server (`fs/fat-srv/main.cc`, mounted at `/fat`)**:
+  - Full read/write FAT32 server with VFAT Long File Name (LFN) UCS-2 decode/encode, 8.3 short-name generation + checksum, cluster chain allocation/freeing, 32-slot write-back sector cache, `.ctl sync`, and linked IPC batching (`op_flags=3`).
+  - **Verification (`x86_64` QEMU, real FAT32 partition `/dev/blk0p3`)**: `mkdir /fat/LongDirName`, `cp`, `ls`, `cat`, `mv` to `/fat/RenamedLong.txt`, `stat`, `rm`, `rmdir` — **PASS**.
+- **ISO 9660 + Rock Ridge Server (`fs/iso-srv/main.cc`, mounted at `/iso`)**:
+  - Read-only ISO 9660 server with Primary Volume Descriptor parsing, Rock Ridge SUSP `NM` (long POSIX filenames) and `PX` (mode/nlink/uid/gid) extensions, 8-slot 2 KiB block cache, and linked IPC batching (`op_flags=3`).
+  - **Verification (`x86_64` QEMU, real `xorriso -as mkisofs -R` partition `/dev/blk0p4`)**: `ls /iso`, `ls /iso/docs`, `cat /iso/docs/HelloRockRidge.txt`, `stat` — **PASS**.
+- **VirtIO-9P / 9P2000.L Host-Share Server (`fs/p9-srv/main.cc`, mounted at `/host`)**:
+  - Native VirtIO 1.0 Modern PCI transport (`1af4:1009` / `1af4:1049`, whitelisted in `kern/main.cc` for `kCapBlk`) and 9P2000.L client (`Tversion`, `Tattach`, `Twalk`, `Tlopen`, `Tlcreate`, `Tread`, `Twrite`, `Treaddir`, `Tgetattr`, `Tmkdir`, `Tunlinkat`, `Trenameat`, `Tclunk`) with linked IPC batching (`op_flags=3`).
+  - **Verification (`x86_64` QEMU, `-device virtio-9p-pci,mount_tag=host`)**: `ls /host`, `cat`, `mkdir`, `cp`, `mv`, `stat`, `rmdir`, and verified host-side file contents persisted directly on Linux host — **PASS**.
+- **Codebase Security, Bug & Performance Hardening**:
+  - **Kernel & IPC (`kern/main.cc`, `kern/elf.cc`)**: Fixed all 8 Critical and High audit findings — pinned `IoRing` always enforces `abi::kRingMask` + `sq_tail_snap` + `processed < abi::kRingCapacity`; rejected duplicate `kShmMap` and added VA bounds + `pinned_ring_ptr` invalidation; Core 1 `kShmMap` atomic CAS retain; `try_linked_ipc_batch` queue capacity check + `reap_task` batch/chain state cleanup; `cleanup_task_services` wakes blocked single & batch clients with `kErrReset`; `handle_dma_alloc` SHM access & bounds checks; `kSigAction` user VA bounds; ELF `e_machine` validation (`host_elf_machine()`) + `DT_RELA`/`DT_REL` overflow guard.
+  - **Memory & Allocator Performance (`kern/pmm.{h,cc}`, `kern/mem.cc`)**: Upgraded PMM `refcnt_` to 16-bit and added `next_hint_` next-fit allocator with `__builtin_ctz`; upgraded `memset`/`memcpy` to word-wide `uintptr_t` loops.
+  - **Servers & Drivers (`fs/*`, `blk/*`, `snd/*`, `net/*`, `gpu/*`)**: Enforced `off <= 4096 && len <= 4096 - off` SHM bounds and 104-byte inline `msg.data` clamps across all servers; fixed `blk-srv` `has_pending_msg` drop bug, `fb-srv` `kCsSubmit` wraparound & `kGemCreate` overflow, `scsi_core` 16-bit sector count truncation & bounds, `aic7xxx` `SPIORDY` timeout, and `net-srv` `my_ip` / TCP length guards.
+  - **`rivr` & Per-Arch Disk Images (`Makefile`, `rivr/`)**: Moved disk images to per-arch `build/$(ARCH)/disk.img`; fixed `g_krnl_fd_opened[32]` in `rivr/lib/sys/krnl.rv` (preventing `fd=1`/`fd=2` regular file writes from being misrouted as `stdout`) and `O_APPEND` offset init; added `std.sys::OS_NAME` (`"krnl"` on `krnl` targets so `uname -o` reports `krnl`).
+  - **Full 6-Arch Build & Live Boot Verification**: All 6 architectures (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `mips64`) build cleanly with `-Wall -Wextra -Werror` and boot live (QEMU / `gxemul`) — **6/6 PASS**.
+
+
 
 
 

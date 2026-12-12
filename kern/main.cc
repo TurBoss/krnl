@@ -3403,20 +3403,23 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
-    if (idx < kMaxShmObjects && (t->shm_mask & (1ULL << idx)) != 0) {
-        return abi::kErrInval; // Prevent duplicate mapping overwriting shm_vas[idx] (UAF)
-    }
     const size_t total_pages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
     size_t map_pages = total_pages;
     if (sqe.len > 0) {
         if (sqe.len > total_pages * page_sz) {
             map_pages = total_pages;
         } else {
-            const size_t req_pages = (static_cast<uint64_t>(sqe.len) + page_sz - 1u) / page_sz;
+            const size_t req_pages = (sqe.len + page_sz - 1u) / page_sz;
             if (req_pages < map_pages) map_pages = req_pages;
         }
     }
     const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
+    if (idx < kMaxShmObjects && (t->shm_mask & (1ULL << idx)) != 0) {
+        if (t->shm_vas[idx] == va && map_pages <= t->shm_map_pages[idx]) {
+            return abi::kErrOk; // Idempotent re-map at same VA
+        }
+        return abi::kErrInval; // Prevent duplicate mapping overwriting shm_vas[idx] (UAF)
+    }
     const uint64_t map_bytes = static_cast<uint64_t>(map_pages) * page_sz;
     if ((va & (page_sz - 1u)) != 0 || va < g_boot->user_vbase ||
         map_bytes > g_boot->user_vsize || va > g_boot->user_vbase + g_boot->user_vsize - map_bytes) {
@@ -5909,7 +5912,7 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
                 if ((g_shm_allowed_mask[idx] & kShmAllowCore1) == 0) {
                     res = abi::kErrPerm;
                 } else if (idx < kMaxShmObjects && (t->shm_mask & (1ULL << idx)) != 0) {
-                    res = abi::kErrInval;
+                    res = (t->shm_vas[idx] == static_cast<hal::VirtAddr>(sqe.addr)) ? abi::kErrOk : abi::kErrInval;
                 } else {
                     // Atomic CAS retain (ref > 0 -> ref + 1) to prevent cross-core UAF with Core 0 free.
                     uint32_t cur_ref = __atomic_load_n(&g_shm_refs[idx], __ATOMIC_ACQUIRE);
@@ -5927,6 +5930,8 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
                         if (retained) __atomic_fetch_sub(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
                         res = abi::kErrInval;
                     } else if (g_hal->aspace_map_page(t->aspace, va, pa, hal::kMapRead | hal::kMapWrite)) {
+                        t->shm_vas[idx] = va;
+                        t->shm_map_pages[idx] = 1;
                         t->shm_mask |= (1ULL << idx);
                         res = abi::kErrOk;
                     } else {
