@@ -910,6 +910,57 @@ struct NetStack {
         return false;
     }
 
+    // RFC 4330 SNTP client (UDP port 123): returns Unix epoch seconds (NTP epoch - 2208988800).
+    bool sntp_query(abi::IoRing& ring, const uint8_t gw_mac[6], const uint8_t srv_ip[4], uint64_t* out_unix) {
+        if (!out_unix) return false;
+        constexpr size_t kNtpLen = 48u;
+        constexpr size_t kUdpLen = 8u + kNtpLen;
+        constexpr size_t kIpLen  = 20u + kUdpLen;
+        constexpr size_t kFlen   = 14u + kIpLen;
+        uint8_t pkt[kFlen]{};
+        for (size_t i = 0; i < 6; ++i) { pkt[i] = gw_mac[i]; pkt[6 + i] = nic->mac[i]; }
+        pkt[12] = 0x08; pkt[13] = 0x00;
+        uint8_t* ip = pkt + 14;
+        ip[0] = 0x45;
+        ip[2] = static_cast<uint8_t>(kIpLen >> 8); ip[3] = static_cast<uint8_t>(kIpLen & 0xFFu);
+        ip[4] = 0x00; ip[5] = 0x09;
+        ip[6] = 0x40; ip[7] = 0x00;
+        ip[8] = 64; ip[9] = 17;
+        for (size_t i = 0; i < 4; ++i) { ip[12 + i] = my_ip[i]; ip[16 + i] = srv_ip[i]; }
+        const uint16_t ip_csum = ipv4_checksum(ip, 20);
+        ip[10] = static_cast<uint8_t>(ip_csum >> 8); ip[11] = static_cast<uint8_t>(ip_csum & 0xFFu);
+        uint8_t* udp = ip + 20;
+        udp[0] = 0xBF; udp[1] = 0xE3; // sport = 49123
+        udp[2] = 0x00; udp[3] = 0x7B; // dport = 123
+        udp[4] = static_cast<uint8_t>(kUdpLen >> 8); udp[5] = static_cast<uint8_t>(kUdpLen & 0xFFu);
+        udp[8] = 0x23; // LI=0, VN=4, Mode=3 (Client)
+        tx_frame(ring, pkt, kFlen);
+
+        for (uint32_t spins = 0; spins < 4000u; ++spins) {
+            wait_rx_step(ring, spins, 0, 1);
+            const volatile uint8_t* f = nullptr;
+            uint32_t rlen = 0, tok = 0;
+            while (rx_pop(&f, &rlen, &tok)) {
+                if (f && rlen >= 90u && f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 &&
+                    f[34] == 0x00 && f[35] == 0x7B && f[36] == 0xBF && f[37] == 0xE3) {
+                    const volatile uint8_t* ntp = f + 42;
+                    const uint32_t ntp_secs = (static_cast<uint32_t>(ntp[40]) << 24) |
+                                              (static_cast<uint32_t>(ntp[41]) << 16) |
+                                              (static_cast<uint32_t>(ntp[42]) << 8) |
+                                              static_cast<uint32_t>(ntp[43]);
+                    rx_repost(tok);
+                    if (ntp_secs >= 2208988800u) {
+                        *out_unix = static_cast<uint64_t>(ntp_secs - 2208988800u);
+                        return true;
+                    }
+                    return false;
+                }
+                rx_repost(tok);
+            }
+        }
+        return false;
+    }
+
     // RFC 1350 TFTP RRQ download from 10.0.2.2:69 (octet mode) over wire UDP.
     bool tftp_get(abi::IoRing& ring, const uint8_t gw_mac[6], const char* fname,
                   uint8_t* dst, size_t dst_cap, size_t* out_len) {
@@ -1507,8 +1558,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kUdpPath[]  = "/net/udp";
     static constexpr char kIp6Path[]  = "/net/ip6";
     static constexpr char kPing6Path[] = "/net/ping6";
+    static constexpr char kNtpPath[]   = "/net/ntp";
     static char ip6_str[192]{};
     static char ping6_str[128]{};
+    static char ntp_str[64] = "ntp ready\n";
     auto append_hex16 = [](char* dst, size_t p, uint16_t v) -> size_t {
         static constexpr char kHex[] = "0123456789abcdef";
         bool started = false;
@@ -1583,6 +1636,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_ping6 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                 reinterpret_cast<uintptr_t>(kPing6Path),
                                                                 sizeof(kPing6Path) - 1, 0, 115));
+    const int32_t ep_ntp   = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                reinterpret_cast<uintptr_t>(kNtpPath),
+                                                                sizeof(kNtpPath) - 1, 0, 116));
     uint8_t* tftp_buf = nullptr;
     size_t tftp_len = 0;
     char dhcp_str[96]{};
@@ -2263,6 +2319,40 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                    static_cast<uint32_t>(msg.len), 105));
                 continue;
             }
+            if (ep == ep_ntp && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                const char* nsrc = msg.data;
+                if (msg.shm_id != 0) {
+                    const char* base = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+                    if (base) nsrc = base + msg.shm_offset;
+                }
+                uint8_t nip[4]{};
+                if (ok && gw_ready && parse_ipv4_str(nsrc, msg.len, nip)) {
+                    uint64_t usecs = 0;
+                    if (dev.sntp_query(ring, saved_gw_mac, nip, &usecs)) {
+                        size_t p = usr::append_str(ntp_str, 0, "ntp=");
+                        p = usr::append_uint(ntp_str, p, usecs);
+                        p = usr::append_str(ntp_str, p, " synced\n");
+                        ntp_str[p] = '\0';
+                        const int32_t rfd = usr::p9_open(ring, "/proc/rtc", abi::kOpenWrite);
+                        if (rfd >= 0) {
+                            char sbuf[24]{};
+                            size_t sp = usr::append_uint(sbuf, 0, usecs);
+                            sbuf[sp++] = '\n';
+                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(rfd),
+                                                               reinterpret_cast<uintptr_t>(sbuf),
+                                                               static_cast<uint32_t>(sp), 0, 118));
+                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd),
+                                                               0, 0, 0, 119));
+                        }
+                    } else {
+                        size_t p = usr::append_str(ntp_str, 0, "ntp timeout\n");
+                        ntp_str[p] = '\0';
+                    }
+                }
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                                                   static_cast<uint32_t>(msg.len), 105));
+                continue;
+            }
             if (ep == ep_ping6 && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                 const char* psrc = msg.data;
                 if (msg.shm_id != 0) {
@@ -2320,6 +2410,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (ok && !dev.ip6_slaac_ok) (void)dev.ndp_solicit_router(ring);
                 refresh_ip6_str();
                 src = ip6_str;
+            } else if (ep == ep_ntp) {
+                src = ntp_str;
             } else if (ep == ep_ping6) {
                 if (ok && dev.ip6_gw_ready) {
                     uint8_t ttl6 = 0;

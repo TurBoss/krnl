@@ -137,7 +137,7 @@ bool cstr_eq(const char* a, const char* b) {
 
 void discover_dtb_memory(uintptr_t dtb_addr) {
     g_mem_region_count = 0;
-    const uintptr_t reserved_end = 0x40600000;
+    const uintptr_t reserved_end = 0x40A00000;
     if (dtb_addr == 0) {
         dtb_addr = 0x40000000; // QEMU virt places DTB at start of RAM when booting ELF directly
     }
@@ -734,6 +734,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .halt = halt,
         .shutdown = shutdown,
         .aspace_query_page = aspace_query_page,
+        .rtc_unix_secs = []() -> uint64_t {
+            // ARM PL031 RTC at 0x09010000 on QEMU virt (RTCDR = Unix epoch seconds)
+            return static_cast<uint64_t>(*reinterpret_cast<volatile uint32_t*>(0x09010000ULL));
+        },
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);

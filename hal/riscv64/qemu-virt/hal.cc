@@ -117,7 +117,7 @@ bool cstr_eq(const char* a, const char* b) {
 
 void discover_dtb(uintptr_t dtb_addr) {
     g_mem_region_count = 0;
-    const uintptr_t reserved_end = 0x80600000;
+    const uintptr_t reserved_end = 0x80A00000;
 
     if (dtb_addr != 0) {
         const auto* hdr = reinterpret_cast<const uint32_t*>(dtb_addr);
@@ -738,6 +738,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .halt = halt,
         .shutdown = shutdown,
         .aspace_query_page = aspace_query_page,
+        .rtc_unix_secs = []() -> uint64_t {
+            // Goldfish RTC at 0x00101000 on QEMU riscv64 virt (TIME_LOW + TIME_HIGH ns)
+            const uint32_t lo = *reinterpret_cast<volatile uint32_t*>(0x00101000ULL);
+            const uint32_t hi = *reinterpret_cast<volatile uint32_t*>(0x00101004ULL);
+            return ((static_cast<uint64_t>(hi) << 32) | lo) / 1000000000ULL;
+        },
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);

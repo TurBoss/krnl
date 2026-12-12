@@ -39,7 +39,7 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
-    ASSERT(_kernel_end <= 0x40600000, "Kernel image exceeds 4 MiB reserved region")
+    ASSERT(_kernel_end <= 0x40A00000, "Kernel image exceeds 8 MiB reserved region")
 
     /DISCARD/ : {
         *(.eh_frame)

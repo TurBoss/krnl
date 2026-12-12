@@ -1515,6 +1515,20 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .shutdown = shutdown,
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
+        .rtc_unix_secs = []() -> uint64_t {
+            auto cmos = [](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); };
+            for (int t = 0; t < 100000 && (cmos(0x0A) & 0x80u) != 0u; ++t) {}
+            uint8_t s = cmos(0x00), mi = cmos(0x02), h = cmos(0x04);
+            uint8_t d = cmos(0x07), mo = cmos(0x08), y = cmos(0x09);
+            const uint8_t regb = cmos(0x0B);
+            if ((regb & 0x04u) == 0u) {
+                auto bcd = [](uint8_t v) -> uint8_t { return static_cast<uint8_t>((v & 0x0Fu) + ((v >> 4) * 10u)); };
+                s = bcd(s); mi = bcd(mi); h = static_cast<uint8_t>((h & 0x80u) | bcd(h & 0x7Fu));
+                d = bcd(d); mo = bcd(mo); y = bcd(y);
+            }
+            if ((regb & 0x02u) == 0u && (h & 0x80u) != 0u) h = static_cast<uint8_t>(((h & 0x7Fu) + 12u) % 24u);
+            return hal::civil_to_unix(2000u + y, mo, d, h & 0x7Fu, mi, s);
+        },
     };
 
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.

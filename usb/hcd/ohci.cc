@@ -311,6 +311,75 @@ int32_t ohci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
     return static_cast<int32_t>(got);
 }
 
+int32_t ohci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
+                       uint16_t max_pkt, uint8_t* toggle, void* buf, uint32_t len) {
+    auto* d = reinterpret_cast<OhciDev*>(hcd);
+    if (len > 0 && !buf) return -1;
+    if (max_pkt == 0) max_pkt = 64u;
+    const uint32_t max_chunk = (max_pkt < sizeof(d->dma->intr_buf)) ? max_pkt : static_cast<uint32_t>(sizeof(d->dma->intr_buf));
+    const uint32_t dummy_pa = dma_off(d, &d->dma->intr_dummy_td);
+    const uint32_t td_pa    = dma_off(d, &d->dma->intr_td);
+    const uint32_t buf_pa   = dma_off(d, d->dma->intr_buf);
+    const uint32_t dir_code = is_in ? 2u : 1u; // 2=IN, 1=OUT
+    const uint32_t ed_flags = (static_cast<uint32_t>(addr) & 0x7Fu) |
+                              ((static_cast<uint32_t>(ep_num) & 0xFu) << 7) |
+                              (dir_code << 11) |
+                              ((speed == UsbSpeed::kLow ? 1u : 0u) << 13) |
+                              ((static_cast<uint32_t>(max_pkt) & 0x7FFu) << 16);
+
+    uint32_t done_bytes = 0;
+    auto* user_p = static_cast<uint8_t*>(buf);
+    while (done_bytes < len) {
+        const uint32_t chunk = (len - done_bytes > max_chunk) ? max_chunk : (len - done_bytes);
+        if (!is_in) {
+            for (uint32_t i = 0; i < chunk; ++i) d->dma->intr_buf[i] = user_p[done_bytes + i];
+        }
+        const uint32_t tog = toggle ? (*toggle & 1u) : 0u;
+        const uint32_t td_flags = (0xFu << 28) | ((2u | tog) << 24) | (7u << 21) | (dir_code << 19) | (1u << 18);
+        d->dma->intr_td.flags   = abi::cpu_to_le32(td_flags);
+        d->dma->intr_td.cbp     = abi::cpu_to_le32(buf_pa);
+        d->dma->intr_td.next_td = abi::cpu_to_le32(dummy_pa);
+        d->dma->intr_td.be      = abi::cpu_to_le32(buf_pa + chunk - 1u);
+
+        d->dma->intr_ed.flags   = abi::cpu_to_le32(ed_flags | (1u << 14));
+        d->dma->intr_ed.tail_p  = abi::cpu_to_le32(dummy_pa);
+        d->dma->intr_ed.head_p  = abi::cpu_to_le32(td_pa);
+        d->dma->intr_ed.next_ed = abi::cpu_to_le32(dma_off(d, &d->dma->isoc_ed));
+        usb_mb();
+        d->dma->intr_ed.flags   = abi::cpu_to_le32(ed_flags);
+        usb_mb();
+
+        w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
+        uint32_t frames = 0;
+        bool ok = false;
+        for (uint32_t spin = 0; spin < 2000000u; ++spin) {
+            const uint32_t hp = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->intr_ed.head_p));
+            if ((hp & ~0xFu) == dummy_pa || (hp & 1u) != 0u) { ok = true; break; }
+            if ((r32(d->mmio, kOhciIntrStatus) & kOhciIntrSf) != 0u) {
+                w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
+                if (++frames >= 100u) break;
+            }
+        }
+        d->dma->intr_ed.flags  = abi::cpu_to_le32(ed_flags | (1u << 14));
+        d->dma->intr_ed.head_p = abi::cpu_to_le32(dummy_pa);
+        usb_mb();
+        if (!ok) return -1;
+
+        const uint32_t cc = (abi::le32_to_cpu(d->dma->intr_td.flags) >> 28) & 0xFu;
+        if (cc != 0u && cc != 9u) return -1;
+        if (toggle) *toggle ^= 1u;
+
+        const uint32_t final_cbp = abi::le32_to_cpu(d->dma->intr_td.cbp);
+        const uint32_t got = (final_cbp == 0u) ? chunk : (final_cbp - buf_pa);
+        if (is_in) {
+            for (uint32_t i = 0; i < got && i < chunk; ++i) user_p[done_bytes + i] = d->dma->intr_buf[i];
+        }
+        done_bytes += got;
+        if (got < chunk) break;
+    }
+    return static_cast<int32_t>(done_bytes);
+}
+
 int32_t ohci_isoc_out(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
                       uint16_t max_pkt, const void* buf, uint16_t len) {
     auto* d = reinterpret_cast<OhciDev*>(hcd);
@@ -430,6 +499,7 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.control_xfer = ohci_control_xfer;
     d.base.intr_in      = ohci_intr_in;
     d.base.isoc_out     = ohci_isoc_out;
+    d.base.bulk_xfer    = ohci_bulk_xfer;
     return &d.base;
 }
 

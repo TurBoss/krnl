@@ -292,6 +292,61 @@ int32_t uhci_isoc_out(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
     return static_cast<int32_t>(len);
 }
 
+int32_t uhci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
+                       uint16_t max_pkt, uint8_t* toggle, void* buf, uint32_t len) {
+    auto* d = reinterpret_cast<UhciDev*>(hcd);
+    if (len > 0 && !buf) return -1;
+    if (max_pkt == 0) max_pkt = 64u;
+    const uint32_t max_chunk = (max_pkt < sizeof(d->dma->intr_buf)) ? max_pkt : static_cast<uint32_t>(sizeof(d->dma->intr_buf));
+    const uint8_t pid = is_in ? kPidIn : kPidOut;
+
+    uint32_t done_bytes = 0;
+    auto* user_p = static_cast<uint8_t*>(buf);
+    while (done_bytes < len) {
+        const uint32_t chunk = (len - done_bytes > max_chunk) ? max_chunk : (len - done_bytes);
+        if (!is_in) {
+            for (uint32_t i = 0; i < chunk; ++i) d->dma->intr_buf[i] = user_p[done_bytes + i];
+        }
+        const uint32_t tog = toggle ? (*toggle & 1u) : 0u;
+        const uint32_t cs = (3u << 27) | (1u << 29) | (1u << 23) | ((speed == UsbSpeed::kLow) ? (1u << 26) : 0u);
+        d->dma->intr_td.link     = 1u;
+        d->dma->intr_td.ctrl_sts = cs;
+        d->dma->intr_td.token    = uhci_token(pid, addr, ep_num, tog, static_cast<uint16_t>(chunk));
+        d->dma->intr_td.buffer   = dma_off(d, d->dma->intr_buf);
+        usb_mb();
+
+        d->dma->qh.elem = dma_off(d, &d->dma->intr_td);
+        usb_mb();
+
+        uint16_t prev_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
+        uint32_t frames = 0;
+        uint32_t final_cs = cs;
+        for (uint32_t spin = 0; spin < 2000000u; ++spin) {
+            final_cs = *reinterpret_cast<volatile uint32_t*>(&d->dma->intr_td.ctrl_sts);
+            if ((final_cs & (1u << 23)) == 0u) break;
+            const uint16_t cur_fr = inw(static_cast<uint16_t>(d->io_base + kUhciFrNum)) & 0x03FFu;
+            if (cur_fr != prev_fr) {
+                prev_fr = cur_fr;
+                if (++frames >= 100u) break;
+            }
+        }
+        d->dma->qh.elem = 1u;
+        usb_mb();
+
+        if ((final_cs & (1u << 23)) != 0u || (final_cs & 0x00760000u) != 0u) return -1;
+        if (toggle) *toggle ^= 1u;
+
+        const uint32_t al = final_cs & 0x7FFu;
+        const uint32_t got = (al == 0x7FFu) ? 0u : (al + 1u);
+        if (is_in) {
+            for (uint32_t i = 0; i < got && i < chunk; ++i) user_p[done_bytes + i] = d->dma->intr_buf[i];
+        }
+        done_bytes += got;
+        if (got < chunk) break;
+    }
+    return static_cast<int32_t>(done_bytes);
+}
+
 } // namespace
 
 UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -344,6 +399,7 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.control_xfer = uhci_control_xfer;
     d.base.intr_in      = uhci_intr_in;
     d.base.isoc_out     = uhci_isoc_out;
+    d.base.bulk_xfer    = uhci_bulk_xfer;
     return &d.base;
 }
 #else

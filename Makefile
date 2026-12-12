@@ -524,6 +524,9 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/scsi_aic7xxx.o \
 	$(USER_DIR)/blk_usb_msc.o \
 	$(USER_DIR)/usb_core.o \
+	$(USER_DIR)/usb_ohci.o \
+	$(USER_DIR)/usb_uhci.o \
+	$(USER_DIR)/usb_ehci.o \
 	$(USER_DIR)/usb_xhci.o
 
 $(USER_DIR)/blk_probe.o: blk/drivers/probe.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h

@@ -532,6 +532,24 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Implements native CRTC1 VESA modesetting (`640x480`, `800x600`, `1024x768`, `1280x1024` @ 60Hz 32bpp xRGB8888), 27.00 MHz Primary Pixel PLL (`PPLL_REF_DIV`/`PPLL_DIV_3`/`VCLK_ECP_CNTL`), 8-bit linear RAMDAC gamma LUT, big-endian `SURFACE_CNTL` (`NONSURF_AP0_SWP_32BPP`), VSync `CRTC_OFFSET` page-flipping, 2D GUI Engine solid fill + screen-to-screen BitBlt + `RB2D_DSTCACHE_CTLSTAT` flush, and 64x64 2bpp hardware mouse cursor (`CUR_OFFSET`, `CUR_HORZ_VERT_POSN/OFF`, `CUR_CLR0/1`, `CRTC_GEN_CNTL.CRTC_CUR_EN`).
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 24. TLS 1.3 (`rivr` `std.tls`), ATI Radeon RV100 3D Accel, USB Bulk on OHCI/UHCI/EHCI & Hardware RTC / SNTP
+
+- **TLS 1.3 Client (`rivr/lib/std/tls.rv`, `rivr/tests/tools/curl.rv`)**:
+  - Wired `std.crypto.tls13` (RFC 8446 X25519 + ChaCha20-Poly1305 + HKDF-SHA256) directly into `std.tls` (`tls13_connect()` + `is_tls13` record-layer dispatch in `send_record_enc`/`recv_record_enc`, handling middlebox CCS, handshake & application traffic key schedules, and Finished verification) alongside TLS 1.2.
+- **ATI Radeon RV100 Hardware 3D Rasterizer (`gpu/drivers/ati-radeon/driver.cc`)**:
+  - Wired RV100/R100 3D Setup Engine (`SE_CNTL`, `SE_VTX_FMT`, `SE_VF_CNTL`, `SE_PORT_DATA0`), Pixel Pipeline (`PP_CNTL`, `PP_TX*0`), and Render Backend (`RB3D_CNTL`, `RB3D_ZSTENCILCNTL`, `RB3D_BLENDCNTL`, `RE_TOP_LEFT`/`RE_WIDTH_HEIGHT`, `RB3D_DSTCACHE_CTLSTAT`) into `FbDev` (`hw_3d_accel = true`, `hw_clear_z16`, `hw_draw_gouraud_tri`, `hw_draw_tex_tri`, `hw_set_3d_state`).
+- **USB Mass Storage (`bulk_xfer`) on OHCI, UHCI & EHCI (`usb/hcd/{ohci,uhci,ehci}.cc`, `blk/drivers/usb-msc/driver.cc`, `Makefile`)**:
+  - Implemented `ohci_bulk_xfer()`, `uhci_bulk_xfer()`, and `ehci_bulk_xfer()` with data-toggle tracking and packet chunking, and extended `probe_usb_msc_pci()` + `BLK_DRV_OBJS` to support USB Mass Storage flash drives on xHCI, EHCI, OHCI, and UHCI.
+- **Hardware Wall-Clock RTC & SNTP (`include/hal/hal.h`, `hal/{x86_64/efi,x86/pc-bios,aarch64/qemu-virt,riscv64/qemu-virt}/hal.cc`, `kern/main.cc`, `net/net-srv/main.cc`, `rivr/lib/krnl/std/sys.rv`)**:
+  - Added `HalOps::rtc_unix_secs()` reading x86/x86_64 CMOS RTC (`0x70`/`0x71` + `civil_to_unix`), ARM PL031 (`0x09010000`), and RISC-V Goldfish RTC (`0x00101000`).
+  - Added readable/writable `/proc/rtc` in `kern/main.cc`, RFC 4330 SNTP client (`/net/ntp`, UDP port 123, auto-syncing `/proc/rtc`) in `net-srv`, and wired `clock_gettime()`/`clock_settime()` in `rivr/lib/krnl/std/sys.rv`.
+  - Expanded `riscv64` and `aarch64` reserved kernel region from 4 MiB to 8 MiB (`linker.ld` + `hal.cc`).
+- **Live `x86_64` QEMU Verification (`-device usb-ehci,id=ehci -device usb-storage,bus=ehci.0,drive=hd0`)**:
+  - `cat /proc/rtc` → `1797085949`, `exec /ext2/bin/date date` → `Sat Dec 12 14:32:32 UTC 2026` (`exit=0`) — **PASS**.
+  - `cat /dev/blk0.ctl` → `drv=usb-msc ... blk1=pata-dma` (USB 2.0 EHCI Mass Storage reading USTAR + ext2 + executing 52 KiB `date` & 198 KiB `curl` ELF binaries!) — **PASS**.
+  - `exec /ext2/bin/curl curl --help` (`bytes=198688, exit=0`, linked with TLS 1.3 `std.tls`) — **PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
 
 
 

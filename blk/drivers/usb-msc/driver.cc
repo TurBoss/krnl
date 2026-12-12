@@ -113,8 +113,11 @@ bool msc_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, cons
 } // namespace
 
 BlkDev* probe_usb_msc_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.prog_if != usb::kProgIfXhci) return nullptr;
-    usb::UsbHcd* hcd = usb::probe_xhci_pci(ring, pinfo);
+    usb::UsbHcd* hcd = nullptr;
+    if (pinfo.prog_if == usb::kProgIfXhci)      hcd = usb::probe_xhci_pci(ring, pinfo);
+    else if (pinfo.prog_if == usb::kProgIfEhci) hcd = usb::probe_ehci_pci(ring, pinfo);
+    else if (pinfo.prog_if == usb::kProgIfOhci) hcd = usb::probe_ohci_pci(ring, pinfo);
+    else if (pinfo.prog_if == usb::kProgIfUhci) hcd = usb::probe_uhci_pci(ring, pinfo);
     if (!hcd || !hcd->bulk_xfer) return nullptr;
 
     g_msc = UsbMscDev{};

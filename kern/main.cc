@@ -12,6 +12,7 @@ const hal::BootInfo* g_boot = nullptr;
 kern::Pmm g_pmm;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
+uint64_t g_rtc_base_secs = 0;
 
 constexpr size_t kMaxShmObjects = 64;
 constexpr size_t kMaxShmPagesPerObj = 4;
@@ -247,6 +248,7 @@ enum class FdKind : uint8_t {
     kProcUptime  = 27,// Virtual /proc/uptime (uptime in seconds, ms, and ticks)
     kProcCpuinfo = 28,// Virtual /proc/cpuinfo (arch, platform, CPUs, page_size, acpi)
     kDevPower    = 29,// Virtual /dev/power (write "poweroff" or "reboot")
+    kProcRtc     = 30,// Virtual /proc/rtc (read/write Unix epoch wall-clock seconds)
 };
 
 struct PciDevice {
@@ -1524,6 +1526,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/cpuinfo")) {
         return alloc_fd(t, FdKind::kProcCpuinfo, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/rtc")) {
+        return alloc_fd(t, FdKind::kProcRtc, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/dev/power")) {
         return alloc_fd(t, FdKind::kDevPower, 0, sqe.op_flags);
     }
@@ -1821,6 +1826,30 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     if (fd.kind == FdKind::kDevNull || fd.kind == FdKind::kDevZero) {
+        return static_cast<int32_t>(sqe.len);
+    }
+    if (fd.kind == FdKind::kProcRtc) {
+        char cmd[32]{};
+        size_t n = sqe.len < sizeof(cmd) - 1 ? sqe.len : sizeof(cmd) - 1;
+        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+            const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
+            if (!validate_shm_range(sid, sqe.offset, n) || sid - 1u >= kMaxShmObjects ||
+                (t->shm_mask & (1ULL << (sid - 1u))) == 0 ||
+                !g_hal->copy_from_user(cmd, t->shm_vas[sid - 1u] + static_cast<hal::VirtAddr>(sqe.offset), n)) {
+                return abi::kErrInval;
+            }
+        } else if (n > 0 && !g_hal->copy_from_user(cmd, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+            return abi::kErrInval;
+        }
+        uint64_t val = 0;
+        bool any = false;
+        for (size_t i = 0; i < n && cmd[i] >= '0' && cmd[i] <= '9'; ++i) {
+            val = val * 10ULL + static_cast<uint64_t>(cmd[i] - '0');
+            any = true;
+        }
+        if (!any) return abi::kErrInval;
+        const uint64_t elapsed = g_timer_ticks / 100ULL;
+        g_rtc_base_secs = (val > elapsed) ? (val - elapsed) : 0ULL;
         return static_cast<int32_t>(sqe.len);
     }
     if (fd.kind == FdKind::kDevPower) {
@@ -2351,6 +2380,26 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" uptime_ms="); putu(ms);
         puts(" ticks="); putu(g_timer_ticks);
         putc('\n');
+        buf[pos] = '\0';
+        return emit_read_result(sqe, buf, pos);
+    }
+    if (fd.kind == FdKind::kProcRtc) {
+        char buf[32]{};
+        size_t pos = 0;
+        uint64_t now = g_rtc_base_secs + (g_timer_ticks / 100ULL);
+        char tmp[24];
+        size_t n = 0;
+        if (now == 0) {
+            tmp[n++] = '0';
+        } else {
+            while (now > 0 && n < sizeof(tmp)) {
+                uint32_t rem = 0;
+                now = abi::divmod_u64_u32(now, 10u, &rem);
+                tmp[n++] = static_cast<char>('0' + rem);
+            }
+        }
+        while (n > 0) buf[pos++] = tmp[--n];
+        buf[pos++] = '\n';
         buf[pos] = '\0';
         return emit_read_result(sqe, buf, pos);
     }
@@ -7362,6 +7411,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_hal = &ops;
     g_boot = &boot;
     g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
+    if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
 
     kwrite("[kern] krnl booting on ");
     kwrite(boot.arch_name);
