@@ -183,4 +183,20 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 - **Pitch alignment & tiling/twiddling in `GpuCaps`**: Encode hardware pitch alignment constraints (e.g. 32-pixel pitch multiples on MGA `362bf1f`) and tiled/twiddled texture partial-blit support (`sgx 981e2d8a`) directly in `gpu/core/` surface descriptors.
 - **Bounded submissions & progress-aware hang checks**: Split oversized command buffers (`impact 0ac780c`), emit explicit compiler/memory barriers between MMIO engine stores on x86 (`drm/tga a257014`), and check forward progress in the ring/primary list before declaring a GPU hang (`drm/mga cf4b896`).
 
+---
+
+## 5. Unified USB Stack (`usb/`: OHCI, UHCI, EHCI + USB Hub + HID)
+
+- **Shared USB Core (`usb/core/usb.h`, `usb/core/usb_core.cc`)**:
+  - HCD-agnostic `UsbHcd` interface (`port_reset`, `control_xfer`, `intr_in`) with full little-endian wire conversion (`abi::cpu_to_le16`/`le32`) so the same code runs on both little-endian (`x86`/`x86_64`/`aarch64`/`riscv64`) and big-endian (`ppc` Mac99 PowerMac).
+  - Shared root-port + recursive **USB Hub** (`class 0x09`, depth-limited to 2) enumeration (`GET_DESCRIPTOR`, `SET_ADDRESS`, `SET_CONFIGURATION`, `SET_PROTOCOL(Boot)`, `SET_IDLE(0)`).
+- **Host Controller Drivers (`usb/hcd/`)**:
+  - **OHCI 1.0a (`ohci.cc`, `prog_if=0x10`)**: single 4 KiB DMA page (256 B HCCA + Control/Periodic EDs + 40 TDs + buffers), SMM ownership handoff (`OCR`), SOF-frame-bounded polling. Targets Apple Mac99 KeyLargo (`106b:0019`/`003f`), QEMU `pci-ohci`, and NVIDIA nForce3 (`10de:00e7`).
+  - **UHCI 1.1 (`uhci.cc`, `prog_if=0x00`)**: BAR4 I/O port driver (with PCI `LEGSUP` legacy SMI disable in `kern/main.cc`), 8 KiB DMA (4 KiB 1024-entry Frame List + QH/TDs), frame-counter-bounded polling. Targets Intel PIIX3/PIIX4/ICH9.
+  - **EHCI 1.0 (`ehci.cc`, `prog_if=0x20`)**: single 4 KiB DMA page, permanent `H=1` reclamation head QH + Async Advance Doorbell (`IAAD`/`IAA`) unlinking with post-IAA token re-read so boundary completions are never dropped. Targets QEMU `usb-ehci`/`ich9-usb-ehci1` and NVIDIA nForce3 (`10de:00e8`).
+- **USB HID Class Bridge (`usb/core/usb_hid.{h,cc}`)**:
+  - Shared Boot Keyboard (8-byte report) + Boot Mouse (3/4-byte report) driver plugged into `hid-srv` via `hid/drivers/probe.cc`.
+  - Verified on `x86_64` QEMU with real monitor `sendkey` + `mouse_move`/`mouse_button` events: **3/3 PASS** (`ohci-usb`, `uhci-usb` with USB Hub Port 2.1, `ehci-usb` — all reporting `kbd_q=2 mouse_q=4`).
+
+
 

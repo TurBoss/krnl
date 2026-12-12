@@ -1,3 +1,4 @@
+#include "core/usb_hid.h"
 #include "drivers/hid_drv.h"
 
 namespace hid {
@@ -25,7 +26,7 @@ HidDev* probe_hid(abi::IoRing& ring) {
     // 1. Scan /dev/pci for VirtIO-Input (1af4:1052).
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (pfd >= 0) {
-        char pbuf[1024]{};
+        char pbuf[2048]{};
         const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
         if (pn > 0) {
@@ -52,7 +53,7 @@ HidDev* probe_hid(abi::IoRing& ring) {
                         if (HidDev* d = probe_virtio_input_pci(ring, pinfo)) return d;
                     }
                 }
-                // Class-based xHCI USB 3.0 controller discovery (cls=0c:03).
+                // Class-based USB host controller discovery (cls=0c:03: UHCI/OHCI/EHCI/xHCI).
                 for (size_t k = 17; k + 9 <= ll; ++k) {
                     if (ln[k] == 'c' && ln[k + 1] == 'l' && ln[k + 2] == 's' && ln[k + 3] == '=' &&
                         ln[k + 4] == '0' && ln[k + 5] == 'c' && ln[k + 6] == ':' &&
@@ -66,7 +67,11 @@ HidDev* probe_hid(abi::IoRing& ring) {
                                                    sizeof(pinfo), 3, 109);
                         q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
                         if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                            if (HidDev* d = probe_xhci_pci(ring, pinfo)) return d;
+                            if (pinfo.prog_if == usb::kProgIfXhci) {
+                                if (HidDev* d = probe_xhci_pci(ring, pinfo)) return d;
+                            } else {
+                                if (HidDev* d = usb::probe_usb_hid_pci(ring, pinfo)) return d;
+                            }
                         }
                         break;
                     }

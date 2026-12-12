@@ -686,20 +686,48 @@ $(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/ring_client.h include/abi
 	$(CXX) $(USER_CXXFLAGS) -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
 
+USB_CORE_OBJS := \
+	$(USER_DIR)/usb_core.o \
+	$(USER_DIR)/usb_hid.o \
+	$(USER_DIR)/usb_ohci.o \
+	$(USER_DIR)/usb_uhci.o \
+	$(USER_DIR)/usb_ehci.o
+
 HID_DRV_OBJS := \
 	$(USER_DIR)/hid_probe.o \
 	$(USER_DIR)/hid_ipc.o \
 	$(USER_DIR)/hid_ps2.o \
 	$(USER_DIR)/hid_virtio.o \
-	$(USER_DIR)/hid_xhci.o
+	$(USER_DIR)/hid_xhci.o \
+	$(USB_CORE_OBJS)
+
+$(USER_DIR)/usb_core.o: usb/core/usb_core.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
+
+$(USER_DIR)/usb_hid.o: usb/core/usb_hid.cc usb/core/usb_hid.h usb/core/usb.h hid/drivers/hid_drv.h include/abi/input.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iusb -Ihid -c $< -o $@
+
+$(USER_DIR)/usb_ohci.o: usb/hcd/ohci.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
+
+$(USER_DIR)/usb_uhci.o: usb/hcd/uhci.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
+
+$(USER_DIR)/usb_ehci.o: usb/hcd/ehci.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
 $(USER_DIR)/hid_ipc.o: hid/drivers/hid-ipc/driver.cc hid/drivers/hid_drv.h include/abi/input.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
-$(USER_DIR)/hid_probe.o: hid/drivers/probe.cc hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/hid_probe.o: hid/drivers/probe.cc hid/drivers/hid_drv.h usb/core/usb_hid.h usb/core/usb.h include/abi/input.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Ihid -Iusb -c $< -o $@
 
 $(USER_DIR)/hid_ps2.o: hid/drivers/ps2/driver.cc hid/drivers/hid_drv.h include/abi/input.h user/common/ring_client.h
 	@mkdir -p $(dir $@)

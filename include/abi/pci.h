@@ -33,11 +33,14 @@ struct PciDevInfo {
     uint8_t  irq;
     uint8_t  cls;
     uint8_t  sub;
+    uint8_t  prog_if;
     uint8_t  bar0_is_io;
     uint8_t  present;
+    uint8_t  pad[3];
     uint32_t bar0_addr;
     uint32_t bar0_size;
     uint32_t bar2_addr;
+    uint32_t bar4_addr;
     uint32_t owner_pid;
     uint64_t mmio_va;
     uint64_t mmio2_va;
