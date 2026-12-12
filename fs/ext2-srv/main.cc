@@ -54,12 +54,15 @@ uint8_t* g_tftp_disk = nullptr;
 bool g_use_mem_disk = false;
 char g_ctl_resp[96] = "ok\n";
 
+int32_t g_rtc_fd = -1;
+
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
-    const int32_t fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenRead);
-    if (fd < 0) return 1767225600u;
+    if (g_rtc_fd < 0) {
+        g_rtc_fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenRead);
+        if (g_rtc_fd < 0) return 1767225600u;
+    }
     char buf[48]{};
-    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 316));
+    const int32_t n = usr::p9_read(ring, g_rtc_fd, buf, sizeof(buf) - 1);
     if (n <= 6) return 1767225600u;
     buf[n] = '\0';
     if (buf[0] == 'e' && buf[1] == 'p' && buf[2] == 'o' && buf[3] == 'c' && buf[4] == 'h' && buf[5] == '=') {
@@ -138,8 +141,10 @@ struct Ext2Fs {
     uint32_t blocks_per_group;
     uint32_t inodes_per_group;
     uint16_t inode_size;
+    uint16_t desc_size;
+    uint32_t num_groups;
 
-    // Group 0 descriptor (covers up to 8 MiB with 1 KiB blocks).
+    // Group 0 cached counters (kept in sync with gd_raw for statfs/compat).
     uint32_t bg_block_bitmap;
     uint32_t bg_inode_bitmap;
     uint32_t bg_inode_table;
@@ -148,24 +153,37 @@ struct Ext2Fs {
     uint16_t bg_used_dirs;
 
     uint8_t sb_raw[1024];
-    uint8_t gd_raw[1024];
+    uint8_t gd_raw[4096];
+    bool sb_gd_dirty;
 
-    static constexpr size_t kCacheSlots = 16;
-    uint32_t cache_blk[kCacheSlots];
-    uint32_t cache_age[kCacheSlots];
-    bool     cache_valid[kCacheSlots];
+    static constexpr size_t kMaxCacheSlots = 16;
+    size_t   cache_slot_count;
+    uint32_t cache_blk[kMaxCacheSlots];
+    uint32_t cache_age[kMaxCacheSlots];
+    bool     cache_valid[kMaxCacheSlots];
+    bool     cache_dirty[kMaxCacheSlots];
     uint32_t cache_clock;
     uint32_t cache_hits;
     uint32_t cache_misses;
 
+    uint32_t gd_block_bitmap(uint32_t g) const { return rd_le32(gd_raw + g * desc_size + 0); }
+    uint32_t gd_inode_bitmap(uint32_t g) const { return rd_le32(gd_raw + g * desc_size + 4); }
+    uint32_t gd_inode_table(uint32_t g)  const { return rd_le32(gd_raw + g * desc_size + 8); }
+    uint16_t gd_free_blocks(uint32_t g)  const { return rd_le16(gd_raw + g * desc_size + 12); }
+    uint16_t gd_free_inodes(uint32_t g)  const { return rd_le16(gd_raw + g * desc_size + 14); }
+    uint16_t gd_used_dirs(uint32_t g)    const { return rd_le16(gd_raw + g * desc_size + 16); }
+    void set_gd_free_blocks(uint32_t g, uint16_t v) { wr_le16(gd_raw + g * desc_size + 12, v); if (g == 0) bg_free_blocks = v; }
+    void set_gd_free_inodes(uint32_t g, uint16_t v) { wr_le16(gd_raw + g * desc_size + 14, v); if (g == 0) bg_free_inodes = v; }
+    void set_gd_used_dirs(uint32_t g, uint16_t v)   { wr_le16(gd_raw + g * desc_size + 16, v); if (g == 0) bg_used_dirs = v; }
+
     bool blk_io_direct_slot(bool is_write, uint32_t blk, size_t slot) {
         const uint32_t start_sec = blk * sec_per_blk;
-        const uint32_t off_bytes = static_cast<uint32_t>(slot) * 1024u;
+        const uint32_t off_bytes = static_cast<uint32_t>(slot) * block_size;
         if (g_use_mem_disk) {
-            const uint32_t max_blk = g_tftp_disk ? kTftpDiskBlocks : kMemDiskBlocks;
+            const uint32_t max_blk = (g_tftp_disk ? kTftpDiskBlocks : kMemDiskBlocks) * 1024u / block_size;
             if (blk >= max_blk) return false;
             uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
-            uint8_t* mem = base + static_cast<size_t>(blk) * 1024u;
+            uint8_t* mem = base + static_cast<size_t>(blk) * block_size;
             uint8_t* buf = reinterpret_cast<uint8_t*>(shm_buf) + off_bytes;
             if (is_write) {
                 for (size_t i = 0; i < block_size; ++i) mem[i] = buf[i];
@@ -194,7 +212,8 @@ struct Ext2Fs {
     }
 
     size_t cache_pick_slot(uint32_t blk, bool* was_hit) {
-        for (size_t i = 0; i < kCacheSlots; ++i) {
+        const size_t nslots = cache_slot_count ? cache_slot_count : 1u;
+        for (size_t i = 0; i < nslots; ++i) {
             if (cache_valid[i] && cache_blk[i] == blk) {
                 cache_age[i] = ++cache_clock;
                 *was_hit = true;
@@ -203,65 +222,55 @@ struct Ext2Fs {
         }
         size_t victim = 0;
         uint32_t oldest = 0xFFFFFFFFu;
-        for (size_t i = 0; i < kCacheSlots; ++i) {
+        for (size_t i = 0; i < nslots; ++i) {
             if (!cache_valid[i]) { victim = i; break; }
             if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
+        }
+        if (cache_valid[victim] && cache_dirty[victim]) {
+            blk_io_direct_slot(true, cache_blk[victim], victim);
+            cache_dirty[victim] = false;
         }
         *was_hit = false;
         return victim;
     }
 
     uint8_t* cache_get(uint32_t blk, size_t* slot_out = nullptr) {
-        if (block_size != 1024u) return nullptr;
+        if (cache_slot_count == 0) return nullptr;
         bool hit = false;
         const size_t s = cache_pick_slot(blk, &hit);
         if (hit) {
             ++cache_hits;
             if (slot_out) *slot_out = s;
-            return reinterpret_cast<uint8_t*>(shm_buf) + s * 1024u;
+            return reinterpret_cast<uint8_t*>(shm_buf) + s * block_size;
         }
         ++cache_misses;
         if (!blk_io_direct_slot(false, blk, s)) return nullptr;
         cache_valid[s] = true;
+        cache_dirty[s] = false;
         cache_blk[s] = blk;
         cache_age[s] = ++cache_clock;
         if (slot_out) *slot_out = s;
-        return reinterpret_cast<uint8_t*>(shm_buf) + s * 1024u;
+        return reinterpret_cast<uint8_t*>(shm_buf) + s * block_size;
     }
 
     bool read_block(uint32_t blk, uint8_t* out) {
-        if (block_size == 1024u) {
-            const uint8_t* p = cache_get(blk);
-            if (!p) return false;
-            for (size_t i = 0; i < 1024u; ++i) out[i] = p[i];
-            return true;
-        }
-        for (uint32_t s = 0; s < sec_per_blk; ++s) {
-            if (!blk_read_sector(*ring, blk_fd, shm_id, shm_buf, blk * sec_per_blk + s, out + s * 512)) {
-                return false;
-            }
-        }
+        const uint8_t* p = cache_get(blk);
+        if (!p) return false;
+        for (size_t i = 0; i < block_size; ++i) out[i] = p[i];
         return true;
     }
 
     bool write_block(uint32_t blk, const uint8_t* in) {
-        if (block_size == 1024u) {
-            bool hit = false;
-            const size_t s = cache_pick_slot(blk, &hit);
-            uint8_t* dst = reinterpret_cast<uint8_t*>(shm_buf) + s * 1024u;
-            if (in != dst) {
-                for (size_t i = 0; i < 1024u; ++i) dst[i] = in[i];
-            }
-            cache_valid[s] = true;
-            cache_blk[s] = blk;
-            cache_age[s] = ++cache_clock;
-            return blk_io_direct_slot(true, blk, s);
+        bool hit = false;
+        const size_t s = cache_pick_slot(blk, &hit);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(shm_buf) + s * block_size;
+        if (in != dst) {
+            for (size_t i = 0; i < block_size; ++i) dst[i] = in[i];
         }
-        for (uint32_t s = 0; s < sec_per_blk; ++s) {
-            if (!blk_write_sector(*ring, blk_fd, shm_id, shm_buf, blk * sec_per_blk + s, in + s * 512)) {
-                return false;
-            }
-        }
+        cache_valid[s] = true;
+        cache_dirty[s] = true;
+        cache_blk[s] = blk;
+        cache_age[s] = ++cache_clock;
         return true;
     }
 
@@ -276,100 +285,128 @@ struct Ext2Fs {
                 return false;
             }
         }
-        wr_le16(gd_raw + 12, bg_free_blocks);
-        wr_le16(gd_raw + 14, bg_free_inodes);
-        wr_le16(gd_raw + 16, bg_used_dirs);
-        const uint32_t gd_blk = (block_size == 1024) ? 2u : 1u;
+        const uint32_t gd_blk = (block_size == 1024u) ? 2u : 1u;
+        sb_gd_dirty = false;
         return write_block(gd_blk, gd_raw);
     }
 
     bool read_inode(uint32_t ino, uint8_t out[128]) {
-        if (ino == 0 || ino > inodes_per_group) return false;
-        const uint32_t idx = ino - 1;
+        if (ino == 0 || ino > inodes_count || inodes_per_group == 0) return false;
+        const uint32_t g = (ino - 1u) / inodes_per_group;
+        if (g >= num_groups) return false;
+        const uint32_t idx = (ino - 1u) % inodes_per_group;
         const uint32_t byte_off = idx * inode_size;
-        const uint32_t blk = bg_inode_table + (byte_off / block_size);
+        const uint32_t blk = gd_inode_table(g) + (byte_off / block_size);
         const uint32_t off = byte_off % block_size;
-        static uint8_t blk_buf[4096];
-        if (!read_block(blk, blk_buf)) return false;
-        for (size_t i = 0; i < 128; ++i) out[i] = blk_buf[off + i];
+        const uint8_t* p = cache_get(blk);
+        if (!p) return false;
+        for (size_t i = 0; i < 128; ++i) out[i] = p[off + i];
         return true;
     }
 
     bool write_inode(uint32_t ino, const uint8_t in[128]) {
-        if (ino == 0 || ino > inodes_per_group) return false;
-        const uint32_t idx = ino - 1;
+        if (ino == 0 || ino > inodes_count || inodes_per_group == 0) return false;
+        const uint32_t g = (ino - 1u) / inodes_per_group;
+        if (g >= num_groups) return false;
+        const uint32_t idx = (ino - 1u) % inodes_per_group;
         const uint32_t byte_off = idx * inode_size;
-        const uint32_t blk = bg_inode_table + (byte_off / block_size);
+        const uint32_t blk = gd_inode_table(g) + (byte_off / block_size);
         const uint32_t off = byte_off % block_size;
-        static uint8_t blk_buf[4096];
-        if (!read_block(blk, blk_buf)) return false;
-        for (size_t i = 0; i < 128; ++i) blk_buf[off + i] = in[i];
-        return write_block(blk, blk_buf);
+        size_t slot = 0;
+        uint8_t* p = cache_get(blk, &slot);
+        if (!p) return false;
+        for (size_t i = 0; i < 128; ++i) p[off + i] = in[i];
+        cache_dirty[slot] = true;
+        return true;
     }
 
     uint32_t alloc_block() {
         static uint8_t bm[4096];
-        if (!read_block(bg_block_bitmap, bm)) return 0;
-        const uint32_t limit = blocks_count - first_data_block;
-        for (uint32_t i = 0; i < limit && (i / 8) < block_size; ++i) {
-            if ((bm[i / 8] & (1u << (i & 7u))) == 0) {
-                bm[i / 8] |= static_cast<uint8_t>(1u << (i & 7u));
-                if (!write_block(bg_block_bitmap, bm)) return 0;
-                if (free_blocks_count > 0) --free_blocks_count;
-                if (bg_free_blocks > 0) --bg_free_blocks;
-                flush_super_and_gd();
-                const uint32_t blk = first_data_block + i;
-                static uint8_t zbuf[4096];
-                for (uint32_t k = 0; k < block_size; ++k) zbuf[k] = 0;
-                write_block(blk, zbuf);
-                return blk;
+        for (uint32_t g = 0; g < num_groups; ++g) {
+            if (gd_free_blocks(g) == 0) continue;
+            const uint32_t bmb = gd_block_bitmap(g);
+            if (!read_block(bmb, bm)) continue;
+            const uint32_t grp_start = first_data_block + g * blocks_per_group;
+            const uint32_t grp_rem = (grp_start < blocks_count) ? (blocks_count - grp_start) : 0u;
+            const uint32_t limit = (grp_rem < blocks_per_group) ? grp_rem : blocks_per_group;
+            for (uint32_t i = 0; i < limit && (i / 8) < block_size; ++i) {
+                if ((bm[i / 8] & (1u << (i & 7u))) == 0) {
+                    bm[i / 8] |= static_cast<uint8_t>(1u << (i & 7u));
+                    if (!write_block(bmb, bm)) return 0;
+                    if (free_blocks_count > 0) --free_blocks_count;
+                    const uint16_t gf = gd_free_blocks(g);
+                    if (gf > 0) set_gd_free_blocks(g, static_cast<uint16_t>(gf - 1u));
+                    sb_gd_dirty = true;
+                    const uint32_t blk = grp_start + i;
+                    bool hit = false;
+                    const size_t s = cache_pick_slot(blk, &hit);
+                    uint8_t* dst = reinterpret_cast<uint8_t*>(shm_buf) + s * block_size;
+                    for (uint32_t k = 0; k < block_size; ++k) dst[k] = 0;
+                    cache_valid[s] = true;
+                    cache_dirty[s] = true;
+                    cache_blk[s] = blk;
+                    cache_age[s] = ++cache_clock;
+                    return blk;
+                }
             }
         }
         return 0;
     }
 
     void free_block(uint32_t blk) {
-        if (blk < first_data_block || blk >= blocks_count) return;
-        const uint32_t i = blk - first_data_block;
+        if (blk < first_data_block || blk >= blocks_count || blocks_per_group == 0) return;
+        const uint32_t rel = blk - first_data_block;
+        const uint32_t g = rel / blocks_per_group;
+        const uint32_t i = rel % blocks_per_group;
+        if (g >= num_groups || (i / 8) >= block_size) return;
+        const uint32_t bmb = gd_block_bitmap(g);
         static uint8_t bm[4096];
-        if (!read_block(bg_block_bitmap, bm)) return;
+        if (!read_block(bmb, bm)) return;
         if ((bm[i / 8] & (1u << (i & 7u))) != 0) {
             bm[i / 8] &= static_cast<uint8_t>(~(1u << (i & 7u)));
-            write_block(bg_block_bitmap, bm);
+            write_block(bmb, bm);
             ++free_blocks_count;
-            ++bg_free_blocks;
-            flush_super_and_gd();
+            set_gd_free_blocks(g, static_cast<uint16_t>(gd_free_blocks(g) + 1u));
+            sb_gd_dirty = true;
         }
     }
 
     uint32_t alloc_inode() {
         static uint8_t bm[4096];
-        if (!read_block(bg_inode_bitmap, bm)) return 0;
-        // Start after reserved ext2 inodes (1..10); inode 11 is first normal inode.
-        for (uint32_t i = 10; i < inodes_per_group && (i / 8) < block_size; ++i) {
-            if ((bm[i / 8] & (1u << (i & 7u))) == 0) {
-                bm[i / 8] |= static_cast<uint8_t>(1u << (i & 7u));
-                if (!write_block(bg_inode_bitmap, bm)) return 0;
-                if (free_inodes_count > 0) --free_inodes_count;
-                if (bg_free_inodes > 0) --bg_free_inodes;
-                flush_super_and_gd();
-                return i + 1;
+        for (uint32_t g = 0; g < num_groups; ++g) {
+            if (gd_free_inodes(g) == 0) continue;
+            const uint32_t imb = gd_inode_bitmap(g);
+            if (!read_block(imb, bm)) continue;
+            const uint32_t start_i = (g == 0) ? 10u : 0u;
+            for (uint32_t i = start_i; i < inodes_per_group && (i / 8) < block_size; ++i) {
+                if ((bm[i / 8] & (1u << (i & 7u))) == 0) {
+                    bm[i / 8] |= static_cast<uint8_t>(1u << (i & 7u));
+                    if (!write_block(imb, bm)) return 0;
+                    if (free_inodes_count > 0) --free_inodes_count;
+                    const uint16_t gf = gd_free_inodes(g);
+                    if (gf > 0) set_gd_free_inodes(g, static_cast<uint16_t>(gf - 1u));
+                    sb_gd_dirty = true;
+                    return g * inodes_per_group + i + 1u;
+                }
             }
         }
         return 0;
     }
 
     void free_inode(uint32_t ino) {
-        if (ino <= 10 || ino > inodes_per_group) return;
-        const uint32_t i = ino - 1;
+        if (ino <= 10 || ino > inodes_count || inodes_per_group == 0) return;
+        const uint32_t g = (ino - 1u) / inodes_per_group;
+        const uint32_t i = (ino - 1u) % inodes_per_group;
+        if (g >= num_groups || (i / 8) >= block_size) return;
+        const uint32_t imb = gd_inode_bitmap(g);
         static uint8_t bm[4096];
-        if (!read_block(bg_inode_bitmap, bm)) return;
+        if (!read_block(imb, bm)) return;
         if ((bm[i / 8] & (1u << (i & 7u))) != 0) {
             bm[i / 8] &= static_cast<uint8_t>(~(1u << (i & 7u)));
-            write_block(bg_inode_bitmap, bm);
+            write_block(imb, bm);
             ++free_inodes_count;
-            ++bg_free_inodes;
-            flush_super_and_gd();
+            set_gd_free_inodes(g, static_cast<uint16_t>(gd_free_inodes(g) + 1u));
+            sb_gd_dirty = true;
         }
     }
 
@@ -781,7 +818,16 @@ struct Ext2Fs {
     }
 
     bool fsync_all() {
-        flush_super_and_gd();
+        if (sb_gd_dirty) {
+            flush_super_and_gd();
+        }
+        const size_t nslots = cache_slot_count ? cache_slot_count : 1u;
+        for (size_t i = 0; i < nslots; ++i) {
+            if (cache_valid[i] && cache_dirty[i]) {
+                blk_io_direct_slot(true, cache_blk[i], i);
+                cache_dirty[i] = false;
+            }
+        }
         if (!g_use_mem_disk) {
             abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
             sync.aux[1] = 0;
@@ -955,35 +1001,77 @@ struct Ext2Fs {
         free_blocks_count = rd_le32(sb_raw + 12);
         free_inodes_count = rd_le32(sb_raw + 16);
         first_data_block  = rd_le32(sb_raw + 20);
-        block_size        = 1024u << rd_le32(sb_raw + 24);
+        const uint32_t log_bs = rd_le32(sb_raw + 24);
+        if (log_bs > 2u) return false; // support 1 KiB, 2 KiB, 4 KiB blocks
+        block_size        = 1024u << log_bs;
         sec_per_blk       = block_size / 512u;
+        cache_slot_count  = 16384u / block_size;
+        if (cache_slot_count > kMaxCacheSlots) cache_slot_count = kMaxCacheSlots;
         blocks_per_group  = rd_le32(sb_raw + 32);
         inodes_per_group  = rd_le32(sb_raw + 40);
+        if (blocks_per_group == 0 || inodes_per_group == 0) return false;
         const uint32_t rev = rd_le32(sb_raw + 76);
         inode_size        = (rev >= 1) ? rd_le16(sb_raw + 88) : 128u;
         if (inode_size < 128) inode_size = 128;
+        desc_size = 32u;
+        const uint32_t data_blks = (blocks_count > first_data_block) ? (blocks_count - first_data_block) : 1u;
+        num_groups = (data_blks + blocks_per_group - 1u) / blocks_per_group;
+        const uint32_t max_groups = block_size / desc_size;
+        if (num_groups == 0) num_groups = 1u;
+        if (num_groups > max_groups) num_groups = max_groups;
+        sb_gd_dirty = false;
 
-        const uint32_t gd_blk = (block_size == 1024) ? 2u : 1u;
+        const uint32_t gd_blk = (block_size == 1024u) ? 2u : 1u;
         if (!read_block(gd_blk, gd_raw)) return false;
-        bg_block_bitmap = rd_le32(gd_raw + 0);
-        bg_inode_bitmap = rd_le32(gd_raw + 4);
-        bg_inode_table  = rd_le32(gd_raw + 8);
-        bg_free_blocks  = rd_le16(gd_raw + 12);
-        bg_free_inodes  = rd_le16(gd_raw + 14);
-        bg_used_dirs    = rd_le16(gd_raw + 16);
+        bg_block_bitmap = gd_block_bitmap(0);
+        bg_inode_bitmap = gd_inode_bitmap(0);
+        bg_inode_table  = gd_inode_table(0);
+        bg_free_blocks  = gd_free_blocks(0);
+        bg_free_inodes  = gd_free_inodes(0);
+        bg_used_dirs    = gd_used_dirs(0);
         return true;
     }
 };
 
 struct OpenFid {
     bool used;
+    bool writable;
     uint32_t ino;
 };
 
+struct ClientChain {
+    bool active;
+    uint32_t client_id;
+    uint32_t fid;
+    int32_t err;
+};
+
 constexpr size_t kMaxFids = 16;
+constexpr size_t kMaxChains = 16;
 constexpr uint32_t kCtlFid = kMaxFids + 1;
 constexpr uint32_t kStatFsFid = kMaxFids + 2;
 OpenFid g_fids[kMaxFids];
+ClientChain g_chains[kMaxChains];
+
+ClientChain* get_client_chain(uint32_t client_id, bool create) {
+    ClientChain* free_slot = nullptr;
+    for (size_t i = 0; i < kMaxChains; ++i) {
+        if (g_chains[i].active && g_chains[i].client_id == client_id) return &g_chains[i];
+        if (!g_chains[i].active && !free_slot) free_slot = &g_chains[i];
+    }
+    if (create && free_slot) {
+        free_slot->active = true;
+        free_slot->client_id = client_id;
+        free_slot->fid = 0;
+        free_slot->err = 0;
+        return free_slot;
+    }
+    return nullptr;
+}
+
+bool is_dot_or_dotdot(const char* s, size_t n) {
+    return (n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.');
+}
 
 
 } // namespace
@@ -1024,8 +1112,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                sizeof(kExt2Root) - 1, 3, 102));
 
     abi::IpcMsg msg;
-    uint32_t chain_fid = 0;
-    int32_t chain_err = 0;
     for (;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
                                                              static_cast<uint32_t>(ep_root),
@@ -1037,20 +1123,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const uint32_t op = msg.op;
         const bool is_linked = (msg.reserved & abi::kIpcFlagLink) != 0;
         const bool use_last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
+        ClientChain* ch = (is_linked || use_last_fid) ? get_client_chain(msg.client_id, true) : nullptr;
         if (use_last_fid) {
-            msg.fid = chain_fid;
+            msg.fid = ch ? ch->fid : 0u;
         }
 
-        if (chain_err < 0) {
+        if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
-                chain_fid > 0 && chain_fid <= kMaxFids) {
-                g_fids[chain_fid - 1].used = false;
-                chain_fid = 0;
+                ch->fid > 0 && ch->fid <= kMaxFids) {
+                g_fids[ch->fid - 1].used = false;
+                ch->fid = 0;
             }
-            reply_status = chain_err;
+            reply_status = ch->err;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             const char* rel = msg.data;
-            const size_t rlen = msg.len;
+            const size_t rlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
             if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
                 reply_status = static_cast<int32_t>(kCtlFid);
             } else if (rlen == 7 && rel[0] == '.' && rel[1] == 's' && rel[2] == 't' && rel[3] == 'a' &&
@@ -1114,6 +1201,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = abi::kErrNoMem;
                         } else {
                             g_fids[slot].used = true;
+                            g_fids[slot].writable = (msg.file_offset & abi::kOpenWrite) != 0;
                             g_fids[slot].ino = ino;
                             reply_status = slot + 1; // 1-based fid
                         }
@@ -1233,12 +1321,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const uint32_t fid = msg.fid;
             if (fid == kCtlFid) {
                 const char* src = msg.data;
+                size_t avail_len = sizeof(msg.data);
                 if (msg.shm_id != 0) {
                     const char* cbuf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                    if (cbuf) src = cbuf + msg.shm_offset;
+                    if (!cbuf) {
+                        reply_status = abi::kErrInval;
+                        goto send_reply;
+                    }
+                    src = cbuf + msg.shm_offset;
+                    avail_len = msg.len;
                 }
                 char cmd[128]{};
-                size_t clen = (msg.len < sizeof(cmd) - 1) ? msg.len : (sizeof(cmd) - 1);
+                size_t clen = (msg.len < avail_len) ? msg.len : avail_len;
+                if (clen > sizeof(cmd) - 1) clen = sizeof(cmd) - 1;
                 for (size_t i = 0; i < clen; ++i) cmd[i] = src[i];
                 while (clen > 0 && (cmd[clen - 1] == '\n' || cmd[clen - 1] == '\r')) --clen;
                 cmd[clen] = '\0';
@@ -1421,25 +1516,36 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = ok_ctl ? static_cast<int32_t>(msg.len) : abi::kErrInval;
             } else if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
                 reply_status = abi::kErrBadFd;
+            } else if (!g_fids[fid - 1].writable) {
+                reply_status = abi::kErrPerm;
             } else {
                 const uint32_t ino = g_fids[fid - 1].ino;
                 uint8_t ino_raw[128];
                 if (!fs.read_inode(ino, ino_raw)) {
                     reply_status = abi::kErrNoEnt;
+                } else if ((rd_le16(ino_raw + 0) & 0xF000u) != 0x8000u) {
+                    reply_status = abi::kErrInval;
                 } else {
                     const char* src = msg.data;
+                    size_t wlen = msg.len;
                     if (msg.shm_id != 0) {
                         const char* cbuf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                        if (cbuf) src = cbuf + msg.shm_offset;
+                        if (!cbuf) {
+                            reply_status = abi::kErrInval;
+                            goto send_reply;
+                        }
+                        src = cbuf + msg.shm_offset;
+                    } else if (wlen > sizeof(msg.data)) {
+                        wlen = sizeof(msg.data);
                     }
                     const uint32_t foff = msg.file_offset;
                     size_t written = 0;
-                    while (written < msg.len) {
+                    while (written < wlen) {
                         const uint32_t cur = foff + static_cast<uint32_t>(written);
                         const uint32_t lbn = cur / fs.block_size;
                         const uint32_t boff = cur % fs.block_size;
                         size_t chunk = fs.block_size - boff;
-                        if (chunk > msg.len - written) chunk = msg.len - written;
+                        if (chunk > wlen - written) chunk = wlen - written;
                         uint32_t phys = fs.get_inode_block(ino_raw, lbn);
                         bool is_new = false;
                         if (phys == 0) {
@@ -1453,19 +1559,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         bool hit = false;
                         const size_t slot = fs.cache_pick_slot(phys, &hit);
-                        uint8_t* cblk = reinterpret_cast<uint8_t*>(fs.shm_buf) + slot * 1024u;
+                        uint8_t* cblk = reinterpret_cast<uint8_t*>(fs.shm_buf) + slot * fs.block_size;
                         if (is_new) {
                             for (uint32_t k = 0; k < fs.block_size; ++k) cblk[k] = 0;
                         } else if (!hit) {
                             fs.blk_io_direct_slot(false, phys, slot);
                         }
                         fs.cache_valid[slot] = true;
+                        fs.cache_dirty[slot] = true;
                         fs.cache_blk[slot] = phys;
                         fs.cache_age[slot] = ++fs.cache_clock;
                         for (size_t i = 0; i < chunk; ++i) {
                             cblk[boff + i] = static_cast<uint8_t>(src[written + i]);
                         }
-                        fs.blk_io_direct_slot(true, phys, slot);
                         written += chunk;
                     }
                     const uint32_t end_off = foff + static_cast<uint32_t>(written);
@@ -1482,7 +1588,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
             if (fid > 0 && fid <= kMaxFids) g_fids[fid - 1].used = false;
-            if (use_last_fid) chain_fid = 0;
+            if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             uint32_t parent_ino = 0;
             const char* leaf = nullptr;
@@ -1534,13 +1640,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const char* leaf = nullptr;
             size_t leaf_len = 0;
             uint32_t rem_ino = 0;
-            if (!fs.resolve_parent(msg.data, msg.len, &parent_ino, &leaf, &leaf_len)) {
-                reply_status = abi::kErrNoEnt;
+            const size_t ulen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            if (!fs.resolve_parent(msg.data, ulen, &parent_ino, &leaf, &leaf_len) ||
+                is_dot_or_dotdot(leaf, leaf_len)) {
+                reply_status = abi::kErrInval;
             } else {
                 const uint32_t chk_ino = fs.dir_lookup(parent_ino, leaf, leaf_len);
                 uint8_t chk_raw[128];
                 if (chk_ino == 0 || !fs.read_inode(chk_ino, chk_raw)) {
                     reply_status = abi::kErrNoEnt;
+                } else if (msg.client_uid != 0 && msg.client_uid != rd_le16(chk_raw + 2)) {
+                    reply_status = abi::kErrPerm;
                 } else if ((rd_le16(chk_raw + 0) & 0xF000u) == 0x4000u && !fs.dir_is_empty(chk_ino)) {
                     reply_status = abi::kErrInval; // ENOTEMPTY
                 } else if (!fs.dir_remove_entry(parent_ino, leaf, leaf_len, &rem_ino)) {
@@ -1580,6 +1690,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             const char* src = msg.data;
             const size_t slen = msg.len;
+            if (slen == 0 || slen >= sizeof(msg.data) - 1u) {
+                reply_status = abi::kErrInval;
+                goto send_reply;
+            }
             const char* dst = msg.data + slen + 1;
             size_t dlen = 0;
             while (slen + 1 + dlen < sizeof(msg.data) && dst[dlen] != '\0') ++dlen;
@@ -1588,35 +1702,60 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const char* dleaf = nullptr;
             size_t sleaf_len = 0, dleaf_len = 0;
             if (!fs.resolve_parent(src, slen, &sp, &sleaf, &sleaf_len) ||
-                !fs.resolve_parent(dst, dlen, &dp, &dleaf, &dleaf_len)) {
+                !fs.resolve_parent(dst, dlen, &dp, &dleaf, &dleaf_len) ||
+                is_dot_or_dotdot(sleaf, sleaf_len) || is_dot_or_dotdot(dleaf, dleaf_len)) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t ino = fs.dir_lookup(sp, sleaf, sleaf_len);
                 uint8_t raw[128];
                 if (ino == 0 || !fs.read_inode(ino, raw)) {
                     reply_status = abi::kErrNoEnt;
+                } else if (msg.client_uid != 0 && msg.client_uid != rd_le16(raw + 2)) {
+                    reply_status = abi::kErrPerm;
                 } else {
                     const uint16_t mode = rd_le16(raw + 0);
                     const uint8_t ftype = ((mode & 0xF000u) == 0x4000u) ? 2u : 1u;
-                    // If destination exists and is a different inode, remove it first.
                     const uint32_t old_dst = fs.dir_lookup(dp, dleaf, dleaf_len);
+                    bool can_replace = true;
                     if (old_dst != 0 && old_dst != ino) {
+                        uint8_t oraw[128];
+                        if (fs.read_inode(old_dst, oraw) &&
+                            (rd_le16(oraw + 0) & 0xF000u) == 0x4000u && !fs.dir_is_empty(old_dst)) {
+                            can_replace = false;
+                            reply_status = abi::kErrInval;
+                        }
+                    }
+                    if (can_replace && old_dst != 0 && old_dst != ino) {
                         uint32_t rem_ino = 0;
                         if (fs.dir_remove_entry(dp, dleaf, dleaf_len, &rem_ino)) {
                             uint8_t oraw[128];
                             if (fs.read_inode(rem_ino, oraw)) {
-                                for (uint32_t b = 0; b < 12; ++b) {
-                                    const uint32_t p = rd_le32(oraw + 40 + b * 4);
-                                    if (p != 0) fs.free_block(p);
+                                const uint16_t omode = rd_le16(oraw + 0);
+                                const uint32_t osize = rd_le32(oraw + 4);
+                                const uint16_t onlink = rd_le16(oraw + 26);
+                                const bool odir = ((omode & 0xF000u) == 0x4000u);
+                                if (!odir && onlink > 1u) {
+                                    wr_le16(oraw + 26, static_cast<uint16_t>(onlink - 1u));
+                                    fs.write_inode(rem_ino, oraw);
+                                } else {
+                                    if (!((omode & 0xF000u) == 0xA000u && osize <= 60u)) {
+                                        fs.free_inode_blocks(oraw);
+                                    }
+                                    for (size_t z = 0; z < 128; ++z) oraw[z] = 0;
+                                    fs.write_inode(rem_ino, oraw);
+                                    fs.free_inode(rem_ino);
+                                    if (odir && fs.bg_used_dirs > 0) {
+                                        fs.set_gd_used_dirs(0, static_cast<uint16_t>(fs.bg_used_dirs - 1u));
+                                        fs.sb_gd_dirty = true;
+                                    }
                                 }
-                                for (size_t z = 0; z < 128; ++z) oraw[z] = 0;
-                                fs.write_inode(rem_ino, oraw);
-                                fs.free_inode(rem_ino);
                             }
                         }
                     }
                     uint32_t moved_ino = 0;
-                    if (old_dst == ino) {
+                    if (!can_replace) {
+                        // reply_status already set
+                    } else if (old_dst == ino) {
                         reply_status = abi::kErrOk;
                     } else if (!fs.dir_add_entry(dp, ino, dleaf, dleaf_len, ftype)) {
                         reply_status = abi::kErrNoMem;
@@ -1639,7 +1778,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            const uint32_t ino = fs.resolve_path(msg.data, msg.len);
+            const size_t stlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            const uint32_t ino = fs.resolve_path(msg.data, stlen);
             uint8_t raw[128];
             if (ino == 0 || !fs.read_inode(ino, raw)) {
                 reply_status = abi::kErrNoEnt;
@@ -1651,7 +1791,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 st.size = size;
                 st.kind = kind;
                 if (msg.shm_id != 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
                     if (dst) {
                         const auto* s = reinterpret_cast<const uint8_t*>(&st);
                         for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
@@ -1663,17 +1803,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             reply_status = abi::kErrNotImpl;
         }
 
-        if (chain_err == 0 && is_linked) {
+    send_reply:
+        if (ch && ch->err == 0 && is_linked) {
             if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-                if (reply_status >= 0) chain_fid = static_cast<uint32_t>(reply_status);
-                else chain_err = reply_status;
+                if (reply_status >= 0) ch->fid = static_cast<uint32_t>(reply_status);
+                else ch->err = reply_status;
             } else if (reply_status < 0) {
-                chain_err = reply_status;
+                ch->err = reply_status;
             }
         }
-        if (!is_linked) {
-            chain_fid = 0;
-            chain_err = 0;
+        if (ch && !is_linked) {
+            ch->active = false;
+            ch->fid = 0;
+            ch->err = 0;
         }
 
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
