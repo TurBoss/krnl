@@ -152,6 +152,13 @@ g_mod_ext2_srv_start:
 g_mod_ext2_srv_end:
 
 .balign 16
+.global g_mod_fat_srv_start
+.global g_mod_fat_srv_end
+g_mod_fat_srv_start:
+    .incbin "fat-srv.elf"
+g_mod_fat_srv_end:
+
+.balign 16
 .global g_mod_devmgr_start
 .global g_mod_devmgr_end
 g_mod_devmgr_start:
