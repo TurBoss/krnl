@@ -1239,10 +1239,10 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
 
 bool mga_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
     auto* m = reinterpret_cast<MgaDev*>(self);
-    if (!m->base.pixels || m->base.vram_bytes < 8192u) return false;
+    if (!argb64x64 || !m->base.pixels || m->base.vram_bytes < 8192u) return false;
     const uint32_t cur_off = static_cast<uint32_t>((m->base.vram_bytes - 4096u) & ~0xFFFu);
     uint8_t enc[1024];
-    abi::cursor::encode_2bpp_planes_msb(argb64x64, abi::cursor::Shape::kArrow, enc);
+    abi::cursor::encode_2bpp_planes_msb(argb64x64, enc);
     auto* dst = reinterpret_cast<volatile uint8_t*>(m->base.pixels) + cur_off;
     for (size_t i = 0; i < sizeof(enc); ++i) dst[i] = enc[i];
     mga_mb();

@@ -3,14 +3,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Generic freestanding mouse cursor glyph & pixel-format library.
-// Shared across GPU hardware cursor drivers (Matrox MGA, VirtIO-GPU, ATI Radeon)
-// and user-space graphical clients (wm-srv, fbterm, GL/Vulkan apps).
+// Generic freestanding mouse cursor asset decoder & hardware-format encoder.
+// Cursor bitmaps live in assets/cursor.cur (mounted at /boot/cursor.cur),
+// NOT hardcoded in drivers or kernel headers.
 
 namespace abi::cursor {
 
 constexpr uint32_t kCursorSize = 64u;
-constexpr uint32_t kGlyphSize  = 16u;
+constexpr size_t   kAssetHdrBytes = 8u;
 
 enum class Shape : uint8_t {
     kArrow     = 0,
@@ -19,142 +19,79 @@ enum class Shape : uint8_t {
     kWait      = 3,
 };
 
-// 16x16 cursor bitmaps: '.' = transparent, '1' = outline (black), '2' = fill (white)
-inline constexpr const char* kArrow16[kGlyphSize] = {
-    "1...............",
-    "11..............",
-    "121.............",
-    "1221............",
-    "12221...........",
-    "122221..........",
-    "1222221.........",
-    "12222221........",
-    "122222221.......",
-    "1222222221......",
-    "12222211111.....",
-    "1221221.........",
-    "121.1221........",
-    "11..1221........",
-    "1....1221.......",
-    ".....111........",
-};
+// Binary asset format (assets/cursor.cur):
+//   [0..3]  = "KCUR"
+//   [4]     = shape count (4)
+//   [5]     = glyph width/height (16)
+//   [6..7]  = reserved (0)
+//   Per shape (4 + size*size bytes):
+//     [0]   = hot_x
+//     [1]   = hot_y
+//     [2..3]= reserved (0)
+//     [4..] = size*size bytes (0 = transparent, 1 = outline, 2 = fill)
 
-inline constexpr const char* kIbeam16[kGlyphSize] = {
-    "....111.111.....",
-    "....1211121.....",
-    ".....11211......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    ".....11211......",
-    "....1211121.....",
-    "....111.111.....",
-};
-
-inline constexpr const char* kCrosshair16[kGlyphSize] = {
-    "......111.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "111111121111111.",
-    "122222222222221.",
-    "111111121111111.",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......121.......",
-    "......111.......",
-};
-
-inline constexpr const char* kWait16[kGlyphSize] = {
-    "..11111111111...",
-    "..12222222221...",
-    "..11111111111...",
-    "...122222221....",
-    "...121111121....",
-    "....1211121.....",
-    ".....12121......",
-    "......121.......",
-    "......121.......",
-    ".....12121......",
-    "....1221221.....",
-    "...122212221....",
-    "...121111121....",
-    "..11111111111...",
-    "..12222222221...",
-    "..11111111111...",
-};
-
-inline void default_hotspot(Shape shape, uint32_t* out_x, uint32_t* out_y) {
-    if (shape == Shape::kArrow) {
-        if (out_x) *out_x = 0u;
-        if (out_y) *out_y = 0u;
-    } else {
-        if (out_x) *out_x = 7u;
-        if (out_y) *out_y = 7u;
-    }
+inline bool valid_asset(const uint8_t* data, size_t len, uint8_t* out_count = nullptr, uint8_t* out_dim = nullptr) {
+    if (!data || len < kAssetHdrBytes) return false;
+    if (data[0] != 'K' || data[1] != 'C' || data[2] != 'U' || data[3] != 'R') return false;
+    const uint8_t cnt = data[4];
+    const uint8_t dim = data[5];
+    if (cnt == 0 || dim == 0 || dim > kCursorSize) return false;
+    const size_t stride = 4u + static_cast<size_t>(dim) * dim;
+    if (len < kAssetHdrBytes + static_cast<size_t>(cnt) * stride) return false;
+    if (out_count) *out_count = cnt;
+    if (out_dim) *out_dim = dim;
+    return true;
 }
 
-// Returns 0 = transparent, 1 = outline (black), 2 = fill (white).
-inline uint8_t sample_shape(Shape shape, uint32_t x, uint32_t y) {
-    if (x >= kGlyphSize || y >= kGlyphSize) return 0u;
-    const char* const* bmp = (shape == Shape::kIbeam)     ? kIbeam16
-                           : (shape == Shape::kCrosshair) ? kCrosshair16
-                           : (shape == Shape::kWait)      ? kWait16
-                                                          : kArrow16;
-    const char c = bmp[y][x];
-    if (c == '1') return 1u;
-    if (c == '2') return 2u;
-    return 0u;
+inline uint8_t sample_asset(const uint8_t* data, size_t len, Shape shape, uint32_t x, uint32_t y) {
+    uint8_t cnt = 0, dim = 0;
+    if (!valid_asset(data, len, &cnt, &dim)) return 0u;
+    const uint8_t idx = static_cast<uint8_t>(shape);
+    if (idx >= cnt || x >= dim || y >= dim) return 0u;
+    const size_t stride = 4u + static_cast<size_t>(dim) * dim;
+    const uint8_t* entry = data + kAssetHdrBytes + static_cast<size_t>(idx) * stride;
+    return entry[4u + y * dim + x];
 }
 
-// Classify a pixel from an optional 64x64 ARGB8888 source (or fallback Shape):
-// returns 0 = transparent, 1 = dark/outline, 2 = light/fill.
-inline uint8_t classify_pixel(const uint32_t* argb64x64, Shape fallback, uint32_t x, uint32_t y) {
-    if (argb64x64 != nullptr) {
-        const uint32_t px = argb64x64[y * kCursorSize + x];
-        if ((px >> 24) < 128u) return 0u;
-        const uint32_t lum = ((px >> 16) & 0xFFu) + ((px >> 8) & 0xFFu) + (px & 0xFFu);
-        return (lum >= 384u) ? 2u : 1u;
-    }
-    return sample_shape(fallback, x, y);
-}
-
-// Render a built-in Shape into a 64x64 ARGB8888 buffer (host byte order).
-inline void render_argb64x64(Shape shape, uint32_t* out_argb,
-                             uint32_t outline_argb = 0xFF000000u,
-                             uint32_t fill_argb    = 0xFFFFFFFFu) {
-    if (!out_argb) return;
+inline bool decode_asset_argb64x64(const uint8_t* data, size_t len, Shape shape,
+                                   uint32_t* out_argb, uint32_t* out_hot_x, uint32_t* out_hot_y,
+                                   uint32_t outline_argb = 0xFF000000u,
+                                   uint32_t fill_argb    = 0xFFFFFFFFu) {
+    uint8_t cnt = 0, dim = 0;
+    if (!out_argb || !valid_asset(data, len, &cnt, &dim)) return false;
+    const uint8_t idx = (static_cast<uint8_t>(shape) < cnt) ? static_cast<uint8_t>(shape) : 0u;
+    const size_t stride = 4u + static_cast<size_t>(dim) * dim;
+    const uint8_t* entry = data + kAssetHdrBytes + static_cast<size_t>(idx) * stride;
+    if (out_hot_x) *out_hot_x = entry[0];
+    if (out_hot_y) *out_hot_y = entry[1];
     for (uint32_t y = 0; y < kCursorSize; ++y) {
         for (uint32_t x = 0; x < kCursorSize; ++x) {
-            const uint8_t s = sample_shape(shape, x, y);
-            out_argb[y * kCursorSize + x] = (s == 1u) ? outline_argb
-                                          : (s == 2u) ? fill_argb : 0x00000000u;
+            uint32_t col = 0x00000000u;
+            if (x < dim && y < dim) {
+                const uint8_t px = entry[4u + y * dim + x];
+                if (px == 1u) col = outline_argb;
+                else if (px == 2u) col = fill_argb;
+            }
+            out_argb[y * kCursorSize + x] = col;
         }
     }
+    return true;
 }
 
-// Encode 64x64 cursor into 2bpp interleaved planes MSB-first (1024 bytes):
-// Per row (16B): bytes 0..7 = plane 0 (LSB), bytes 8..15 = plane 1 (MSB).
-// Codes: 00 = outline (color0), 01 = fill (color1), 10 = transparent.
+inline uint8_t classify_argb(uint32_t px) {
+    if ((px >> 24) < 128u) return 0u;
+    const uint32_t lum = ((px >> 16) & 0xFFu) + ((px >> 8) & 0xFFu) + (px & 0xFFu);
+    return (lum >= 384u) ? 2u : 1u;
+}
+
+// Encode 64x64 ARGB8888 cursor into 2bpp interleaved planes MSB-first (1024 bytes).
 // Used by Matrox MGA1064 RAMDAC XGA 3-color hardware cursor.
-inline void encode_2bpp_planes_msb(const uint32_t* argb64x64, Shape fallback, uint8_t out[1024]) {
+inline void encode_2bpp_planes_msb(const uint32_t* argb64x64, uint8_t out[1024]) {
     for (uint32_t y = 0; y < kCursorSize; ++y) {
         uint8_t p0[8]{};
         uint8_t p1[8]{};
         for (uint32_t x = 0; x < kCursorSize; ++x) {
-            const uint8_t k = classify_pixel(argb64x64, fallback, x, y);
+            const uint8_t k = argb64x64 ? classify_argb(argb64x64[y * kCursorSize + x]) : 0u;
             const uint8_t code = (k == 1u) ? 0u : ((k == 2u) ? 1u : 2u);
             const uint8_t bit = static_cast<uint8_t>(1u << (7u - (x & 7u)));
             if (code & 1u) p0[x >> 3] |= bit;
@@ -167,17 +104,15 @@ inline void encode_2bpp_planes_msb(const uint32_t* argb64x64, Shape fallback, ui
     }
 }
 
-// Encode 64x64 cursor into 2bpp AND/XOR masks LSB-first (1024 bytes):
-// Per row (16B): bytes 0..7 = AND mask, bytes 8..15 = XOR color.
-// AND=1,XOR=0 -> transparent; AND=0,XOR=0 -> color0 (outline); AND=0,XOR=1 -> color1 (fill).
+// Encode 64x64 ARGB8888 cursor into 2bpp AND/XOR masks LSB-first (1024 bytes).
 // Used by ATI Radeon RV100/R100 CRTC1 hardware cursor.
-inline void encode_2bpp_and_xor_lsb(const uint32_t* argb64x64, Shape fallback, uint8_t out[1024]) {
+inline void encode_2bpp_and_xor_lsb(const uint32_t* argb64x64, uint8_t out[1024]) {
     for (uint32_t y = 0; y < kCursorSize; ++y) {
         uint8_t and_m[8];
         uint8_t xor_m[8]{};
         for (uint32_t b = 0; b < 8u; ++b) and_m[b] = 0xFFu;
         for (uint32_t x = 0; x < kCursorSize; ++x) {
-            const uint8_t k = classify_pixel(argb64x64, fallback, x, y);
+            const uint8_t k = argb64x64 ? classify_argb(argb64x64[y * kCursorSize + x]) : 0u;
             if (k != 0u) {
                 const uint8_t bit = static_cast<uint8_t>(1u << (x & 7u));
                 and_m[x >> 3] &= static_cast<uint8_t>(~bit);

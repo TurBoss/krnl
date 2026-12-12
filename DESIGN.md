@@ -501,8 +501,9 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 
 ## 22. Hardware Mouse Cursors (VirtIO-GPU & Matrox MGA), Dual-Stack TCPv6/DNS `AAAA`, Multi-Disk `/dev/blk0`+`/dev/blk1` & xHCI Hubs, `wm-srv` Compositor & PCIe MSI-X
 
-- **Hardware Mouse Cursor Support (`include/abi/cursor.h`, `gpu/drivers/fb_drv.h`, `gpu/drivers/virtio-gpu/driver.cc`, `gpu/drivers/matrox-mga/driver.cc`, `gpu/drivers/ati-radeon/driver.cc`, `gpu/fb-srv/main.cc`, `gpu/wm-srv/main.cc`)**:
-  - Added shared freestanding cursor library `include/abi/cursor.h` (`abi::cursor::Shape` — `kArrow`, `kIbeam`, `kCrosshair`, `kWait` — plus `default_hotspot()`, `sample_shape()`, `render_argb64x64()`, `encode_2bpp_planes_msb()`, and `encode_2bpp_and_xor_lsb()`) reused across all GPU drivers and graphical clients.
+- **Hardware Mouse Cursor Support (`assets/cursor.cur`, `include/abi/cursor.h`, `gpu/drivers/fb_drv.h`, `gpu/drivers/virtio-gpu/driver.cc`, `gpu/drivers/matrox-mga/driver.cc`, `gpu/drivers/ati-radeon/driver.cc`, `gpu/fb-srv/main.cc`, `gpu/wm-srv/main.cc`)**:
+  - Stored all cursor bitmaps (`kArrow`, `kIbeam`, `kCrosshair`, `kWait`) in `assets/cursor.cur` (1048B binary asset embedded as `/boot/cursor.cur`, matching `assets/font8x16.psf`) with zero cursor bitmaps in any GPU driver or header.
+  - Added freestanding asset decoder & hardware-format encoder in `include/abi/cursor.h` (`decode_asset_argb64x64()`, `sample_asset()`, `encode_2bpp_planes_msb()`, `encode_2bpp_and_xor_lsb()`), loaded from `/boot/cursor.cur` by `fb-srv` and `wm-srv`.
   - Added `hw_cursor`, `hw_cursor_set()`, and `hw_cursor_move()` to `FbDev`, exposed `hw_cursor=1|0` on `/dev/fb0/ctl`, and added `cursor <x> <y> [0|1]` and `cursor_shape <0..3>` control commands.
   - **VirtIO-GPU (`virtio-virgl`)**: Wired VirtIO 1.0 `cursorq` (virtqueue 1) with 20 KiB DMA (4 KiB rings + 16 KiB 64x64 BGRA8888 backing), `RESOURCE_CREATE_2D`, `RESOURCE_ATTACH_BACKING`, `TRANSFER_TO_HOST_2D`, `UPDATE_CURSOR`, and `MOVE_CURSOR` (built-in 16x16 crisp arrow + custom 64x64 ARGB support).
   - **Matrox MGA (`matrox-g400`/`g200`)**: Implemented MGA1064 integrated RAMDAC hardware cursor (`XCURADDL/H`, `XCURCTRL` 3-color XGA 2bpp 64x64 plane format in top 4 KiB of VRAM, `XCURCOL0..2`, and direct `CURPOSXL/H/YL/H` registers with 64px hardware bias).

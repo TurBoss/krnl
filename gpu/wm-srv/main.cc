@@ -90,6 +90,8 @@ struct WmState {
     uint32_t win_count = 0;
     int32_t  focused = -1;
     uint32_t redraws = 0;
+    uint8_t  cur_asset[1280]{};
+    size_t   cur_asset_len = 0;
 
     void fb_cmd(abi::IoRing& ring, const char* cmd, size_t len) {
         if (fbctl_fd < 0 || len == 0) return;
@@ -121,15 +123,19 @@ struct WmState {
             p = usr::append_uint(buf, p, static_cast<uint32_t>(cur_y));
             p = usr::append_str(buf, p, " 1");
             fb_cmd(ring, buf, p);
-        } else {
-            // Software fallback cursor rendered from shared abi::cursor glyph library
-            for (uint32_t gy = 0; gy < abi::cursor::kGlyphSize; ++gy) {
-                for (uint32_t gx = 0; gx < abi::cursor::kGlyphSize; ++gx) {
-                    const uint8_t s = abi::cursor::sample_shape(abi::cursor::Shape::kArrow, gx, gy);
-                    if (s != 0u) {
-                        draw_rect(ring, static_cast<uint32_t>(cur_x) + gx,
-                                  static_cast<uint32_t>(cur_y) + gy, 1u, 1u,
-                                  (s == 2u) ? 0xFFFFFFu : 0x000000u);
+        } else if (cur_asset_len > 0) {
+            // Software fallback cursor rendered from /boot/cursor.cur asset
+            uint8_t cnt = 0, dim = 0;
+            if (abi::cursor::valid_asset(cur_asset, cur_asset_len, &cnt, &dim)) {
+                for (uint32_t gy = 0; gy < dim; ++gy) {
+                    for (uint32_t gx = 0; gx < dim; ++gx) {
+                        const uint8_t s = abi::cursor::sample_asset(cur_asset, cur_asset_len,
+                                                                    abi::cursor::Shape::kArrow, gx, gy);
+                        if (s != 0u) {
+                            draw_rect(ring, static_cast<uint32_t>(cur_x) + gx,
+                                      static_cast<uint32_t>(cur_y) + gy, 1u, 1u,
+                                      (s == 2u) ? 0xFFFFFFu : 0x000000u);
+                        }
                     }
                 }
             }
@@ -236,6 +242,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
                 wm.hw_cursor = contains_str(info, static_cast<size_t>(n), "hw_cursor=1");
+            }
+        }
+    }
+
+    // Load cursor asset from /boot/cursor.cur (or /ext2/etc/cursor.cur)
+    {
+        static constexpr const char* kCurPaths[3] = {
+            "/ext2/etc/cursor.cur", "/fs/etc/cursor.cur", "/boot/cursor.cur",
+        };
+        for (size_t i = 0; i < 3; ++i) {
+            const int32_t cfd = usr::p9_open(ring, kCurPaths[i], abi::kOpenRead);
+            if (cfd >= 0) {
+                const int32_t cn = usr::p9_read(ring, cfd, reinterpret_cast<char*>(wm.cur_asset), sizeof(wm.cur_asset));
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 108));
+                if (cn > 0 && abi::cursor::valid_asset(wm.cur_asset, static_cast<size_t>(cn))) {
+                    wm.cur_asset_len = static_cast<size_t>(cn);
+                    break;
+                }
             }
         }
     }

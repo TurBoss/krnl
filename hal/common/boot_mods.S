@@ -243,6 +243,13 @@ g_mod_font8x8_start:
 g_mod_font8x8_end:
 
 .balign 16
+.global g_mod_cursor_cur_start
+.global g_mod_cursor_cur_end
+g_mod_cursor_cur_start:
+    .incbin "cursor.cur"
+g_mod_cursor_cur_end:
+
+.balign 16
 .global g_mod_tri3d_start
 .global g_mod_tri3d_end
 g_mod_tri3d_start:

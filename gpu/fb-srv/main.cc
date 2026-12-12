@@ -895,31 +895,54 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint32_t rgb = parse_hex32(buf, msg.len, &pos);
                     fb_scroll_up(dev, dy, rgb);
                     reply_code = static_cast<int32_t>(msg.len);
-                } else if (starts_with(buf, msg.len, "cursor_shape ")) {
-                    size_t pos = 13;
-                    const uint32_t sh_id = parse_dec(buf, msg.len, &pos);
-                    const auto sh = (sh_id <= 3u) ? static_cast<abi::cursor::Shape>(sh_id) : abi::cursor::Shape::kArrow;
-                    if (dev->hw_cursor && dev->hw_cursor_set) {
+                } else if (starts_with(buf, msg.len, "cursor_shape ") || starts_with(buf, msg.len, "cursor ")) {
+                    static uint8_t cur_asset[1280]{};
+                    static size_t cur_asset_len = 0;
+                    static bool cur_asset_tried = false;
+                    static bool cursor_inited = false;
+                    auto ensure_cursor_asset = [&]() -> bool {
+                        if (cur_asset_tried) return cur_asset_len > 0;
+                        cur_asset_tried = true;
+                        static constexpr const char* kPaths[3] = {
+                            "/ext2/etc/cursor.cur", "/fs/etc/cursor.cur", "/boot/cursor.cur",
+                        };
+                        for (size_t i = 0; i < 3; ++i) {
+                            const int32_t cfd = usr::p9_open(ring, kPaths[i], abi::kOpenRead);
+                            if (cfd >= 0) {
+                                const int32_t cn = usr::p9_read(ring, cfd, reinterpret_cast<char*>(cur_asset), sizeof(cur_asset));
+                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 129));
+                                if (cn > 0 && abi::cursor::valid_asset(cur_asset, static_cast<size_t>(cn))) {
+                                    cur_asset_len = static_cast<size_t>(cn);
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    };
+                    auto apply_shape = [&](abi::cursor::Shape sh) {
+                        if (!dev->hw_cursor || !dev->hw_cursor_set || !ensure_cursor_asset()) return;
                         static uint32_t cbuf[64u * 64u];
                         uint32_t hx = 0, hy = 0;
-                        abi::cursor::default_hotspot(sh, &hx, &hy);
-                        abi::cursor::render_argb64x64(sh, cbuf);
-                        dev->hw_cursor_set(dev, cbuf, hx, hy);
-                    }
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else if (starts_with(buf, msg.len, "cursor ")) {
-                    static bool cursor_inited = false;
-                    size_t pos = 7;
-                    const int32_t cx = static_cast<int32_t>(parse_dec(buf, msg.len, &pos));
-                    const int32_t cy = static_cast<int32_t>(parse_dec(buf, msg.len, &pos));
-                    uint32_t vis = 1u;
-                    if (pos < msg.len) vis = parse_dec(buf, msg.len, &pos);
-                    if (dev->hw_cursor && dev->hw_cursor_set && dev->hw_cursor_move) {
-                        if (!cursor_inited) {
-                            dev->hw_cursor_set(dev, nullptr, 0u, 0u);
+                        if (abi::cursor::decode_asset_argb64x64(cur_asset, cur_asset_len, sh, cbuf, &hx, &hy)) {
+                            dev->hw_cursor_set(dev, cbuf, hx, hy);
                             cursor_inited = true;
                         }
-                        dev->hw_cursor_move(dev, cx, cy, vis != 0u);
+                    };
+                    if (starts_with(buf, msg.len, "cursor_shape ")) {
+                        size_t pos = 13;
+                        const uint32_t sh_id = parse_dec(buf, msg.len, &pos);
+                        const auto sh = (sh_id <= 3u) ? static_cast<abi::cursor::Shape>(sh_id) : abi::cursor::Shape::kArrow;
+                        apply_shape(sh);
+                    } else {
+                        size_t pos = 7;
+                        const int32_t cx = static_cast<int32_t>(parse_dec(buf, msg.len, &pos));
+                        const int32_t cy = static_cast<int32_t>(parse_dec(buf, msg.len, &pos));
+                        uint32_t vis = 1u;
+                        if (pos < msg.len) vis = parse_dec(buf, msg.len, &pos);
+                        if (dev->hw_cursor && dev->hw_cursor_set && dev->hw_cursor_move) {
+                            if (!cursor_inited) apply_shape(abi::cursor::Shape::kArrow);
+                            dev->hw_cursor_move(dev, cx, cy, vis != 0u);
+                        }
                     }
                     reply_code = static_cast<int32_t>(msg.len);
                 } else {

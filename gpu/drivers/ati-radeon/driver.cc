@@ -494,10 +494,10 @@ bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t b
 
 bool radeon_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
     auto* r = reinterpret_cast<RadeonDev*>(self);
-    if (!r->base.pixels || r->base.vram_bytes < 16384u) return false;
+    if (!argb64x64 || !r->base.pixels || r->base.vram_bytes < 16384u) return false;
     const uint32_t cur_off = static_cast<uint32_t>((r->base.vram_bytes - 4096u) & ~0xFFFu);
     uint8_t enc[1024];
-    abi::cursor::encode_2bpp_and_xor_lsb(argb64x64, abi::cursor::Shape::kArrow, enc);
+    abi::cursor::encode_2bpp_and_xor_lsb(argb64x64, enc);
     auto* dst = reinterpret_cast<volatile uint8_t*>(r->base.pixels) + cur_off;
     for (size_t i = 0; i < sizeof(enc); ++i) dst[i] = enc[i];
     rad_mb();

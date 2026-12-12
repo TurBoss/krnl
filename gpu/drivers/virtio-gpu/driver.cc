@@ -1153,16 +1153,10 @@ bool vgpu_send_cursor_cmd(VirtioGpuDev* d, const VgpuUpdateCursor& cmd) {
 
 bool vgpu_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (d->cur_qsz == 0 || d->cur_dma_va == 0) return false;
+    if (!argb64x64 || d->cur_qsz == 0 || d->cur_dma_va == 0) return false;
     constexpr uint32_t kCurOffPix = 0x1000u; // 64*64*4 = 16384 bytes
     auto* pix = reinterpret_cast<uint32_t*>(d->cur_dma_va + kCurOffPix);
-    if (argb64x64 != nullptr) {
-        for (uint32_t i = 0; i < 64u * 64u; ++i) pix[i] = abi::cpu_to_le32(argb64x64[i]);
-    } else {
-        static uint32_t tmp[64u * 64u];
-        abi::cursor::render_argb64x64(abi::cursor::Shape::kArrow, tmp);
-        for (uint32_t i = 0; i < 64u * 64u; ++i) pix[i] = abi::cpu_to_le32(tmp[i]);
-    }
+    for (uint32_t i = 0; i < 64u * 64u; ++i) pix[i] = abi::cpu_to_le32(argb64x64[i]);
     mb();
 
     if (!d->cur_res_created) {
