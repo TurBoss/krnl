@@ -22,6 +22,8 @@ using gpu::core::util::ScreenTri;
 uintptr_t gl_shm_va() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001018240000ULL;
+#elif defined(__i386__)
+    return 0x13E00000U;
 #else
     return 0x10240000U;
 #endif
@@ -38,6 +40,10 @@ constexpr size_t kMaxGlLights      = 4;
 constexpr size_t kGlShmBytes       = 65536u;
 constexpr size_t kMaxBatchTris     = 256;
 constexpr size_t kVboArenaBytes    = 8u * 1024u * 1024u;
+#elif defined(__i386__)
+constexpr size_t kGlShmBytes       = 4096u;
+constexpr size_t kMaxBatchTris     = 42;
+constexpr size_t kVboArenaBytes    = 4u * 1024u * 1024u;
 #else
 constexpr size_t kGlShmBytes       = 4096u;
 constexpr size_t kMaxBatchTris     = 42;

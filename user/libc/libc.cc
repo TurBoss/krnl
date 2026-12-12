@@ -107,6 +107,8 @@ bool ensure_libc_shm() {
     if (sid <= 0) return false;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     const uintptr_t va = 0x0000001018180000ULL;
+#elif defined(__i386__)
+    const uintptr_t va = 0x13D80000U;
 #else
     const uintptr_t va = 0x10180000U;
 #endif
@@ -1784,5 +1786,41 @@ int getsockopt(int /*sockfd*/, int /*level*/, int /*optname*/, void* optval, soc
     return 0;
 }
 int shutdown(int /*sockfd*/, int /*how*/) { return 0; }
+
+#if __SIZEOF_POINTER__ == 4
+static uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t* rem_out) {
+    if (d == 0) { if (rem_out) *rem_out = 0; return 0; }
+    uint64_t q = 0, r = 0;
+    for (int i = 63; i >= 0; --i) {
+        r = (r << 1) | ((n >> i) & 1ULL);
+        if (r >= d) {
+            r -= d;
+            q |= (1ULL << i);
+        }
+    }
+    if (rem_out) *rem_out = r;
+    return q;
+}
+
+uint64_t __udivdi3(uint64_t a, uint64_t b) { return udivmod64(a, b, nullptr); }
+uint64_t __umoddi3(uint64_t a, uint64_t b) { uint64_t r = 0; udivmod64(a, b, &r); return r; }
+
+int64_t __divdi3(int64_t a, int64_t b) {
+    const bool neg = (a < 0) != (b < 0);
+    const uint64_t ua = (a < 0) ? (0ULL - static_cast<uint64_t>(a)) : static_cast<uint64_t>(a);
+    const uint64_t ub = (b < 0) ? (0ULL - static_cast<uint64_t>(b)) : static_cast<uint64_t>(b);
+    const uint64_t q = udivmod64(ua, ub, nullptr);
+    return neg ? -static_cast<int64_t>(q) : static_cast<int64_t>(q);
+}
+
+int64_t __moddi3(int64_t a, int64_t b) {
+    const bool neg = (a < 0);
+    const uint64_t ua = (a < 0) ? (0ULL - static_cast<uint64_t>(a)) : static_cast<uint64_t>(a);
+    const uint64_t ub = (b < 0) ? (0ULL - static_cast<uint64_t>(b)) : static_cast<uint64_t>(b);
+    uint64_t r = 0;
+    udivmod64(ua, ub, &r);
+    return neg ? -static_cast<int64_t>(r) : static_cast<int64_t>(r);
+}
+#endif
 
 } // extern "C"

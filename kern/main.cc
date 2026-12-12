@@ -4060,9 +4060,8 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     }
     const hal::VirtAddr min_mmap = (elf.max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
     if (min_mmap > t.mmap_next) t.mmap_next = min_mmap;
-#if __SIZEOF_POINTER__ == 8
     // 1 MiB demand-paged user stack growth region below the initial 16 KiB stack (guard page below).
-    if (boot.user_vsize >= 4ULL * 1024 * 1024) {
+    if (boot.user_vsize >= 8ULL * 1024 * 1024) {
         const hal::VirtAddr st_top  = boot.user_vbase + boot.user_vsize;
         const hal::VirtAddr st_init = st_top - 4u * boot.page_size;
         const hal::VirtAddr st_low  = st_top - 256u * boot.page_size;
@@ -4075,7 +4074,6 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         t.vmas[1].start     = st_low;
         t.vmas[1].end       = st_init;
     }
-#endif
 
     constexpr size_t kUserStackPages = 4; // 16 KiB user stack
     const hal::VirtAddr stack_top = boot.user_vbase + boot.user_vsize;

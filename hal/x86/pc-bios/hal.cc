@@ -47,7 +47,9 @@ constexpr uint16_t kPitCmd = 0x43;
 constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uintptr_t kUserVirtBase = 0x10000000; // PD[64] (256 MiB)
-constexpr size_t    kUserVirtSize = 4 * 1024 * 1024; // 4 MiB per-process window (1024 x 4 KiB)
+constexpr size_t    kUserVirtSize = 64 * 1024 * 1024; // 64 MiB per-process window (PD[64..79])
+constexpr size_t    kFbPdBase     = 64 + (kUserVirtSize >> 22); // PD[80..83] (0x14000000..0x15000000)
+constexpr size_t    kMaxExtraPts  = 48; // 48 dynamic 4 KiB PTs (192 MiB total extra user VA across tasks)
 constexpr size_t    kMaxAspaces = 16;
 
 inline void outb(uint16_t port, uint8_t val) {
@@ -214,6 +216,9 @@ void init_gdt_and_tss() {
 alignas(4096) uint32_t g_kern_pd[1024];
 alignas(4096) uint32_t g_aspace_pd[kMaxAspaces][1024];
 alignas(4096) uint32_t g_aspace_pt[kMaxAspaces][1024];
+alignas(4096) uint32_t g_extra_pt[kMaxExtraPts][1024];
+hal::AspaceId g_extra_pt_owner[kMaxExtraPts];
+uint16_t      g_extra_pt_pdidx[kMaxExtraPts];
 bool g_aspace_used[kMaxAspaces];
 bool g_aspace_io_allowed[kMaxAspaces];
 
@@ -400,10 +405,18 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
     for (size_t i = 0; i < 1024; ++i) g_aspace_pt[slot][i] = 0;
+    for (size_t e = 0; e < kMaxExtraPts; ++e) {
+        if (g_extra_pt_owner[e] == aspace) {
+            g_aspace_pd[slot][g_extra_pt_pdidx[e]] = 0;
+            for (size_t i = 0; i < 1024; ++i) g_extra_pt[e][i] = 0;
+            g_extra_pt_owner[e] = 0;
+            g_extra_pt_pdidx[e] = 0;
+        }
+    }
     for (size_t f = 0; f < kMaxFbPtSlots; ++f) {
         if (g_fb_pt_owner[f] == aspace) {
             for (size_t d = 0; d < 4; ++d) {
-                g_aspace_pd[slot][65 + d] = 0;
+                g_aspace_pd[slot][kFbPdBase + d] = 0;
                 for (size_t i = 0; i < 1024; ++i) g_fb_pt[f][d][i] = 0;
             }
             g_fb_pt_owner[f] = 0;
@@ -421,7 +434,32 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     const size_t slot = aspace - 1;
     uint32_t* pt_entry = nullptr;
     if (va >= kUserVirtBase && va < kUserVirtBase + kUserVirtSize) {
-        pt_entry = &g_aspace_pt[slot][(va - kUserVirtBase) >> 12];
+        const size_t pd_idx = static_cast<size_t>(va >> 22);
+        const size_t pt_idx = static_cast<size_t>((va >> 12) & 0x3FFu);
+        if (pd_idx == 64u) {
+            pt_entry = &g_aspace_pt[slot][pt_idx];
+        } else {
+            uint32_t pde = g_aspace_pd[slot][pd_idx];
+            uint32_t* pt = nullptr;
+            if ((pde & 1u) != 0u) {
+                pt = reinterpret_cast<uint32_t*>(pde & ~0xFFFu);
+            } else {
+                if (flags == 0) return true;
+                for (size_t e = 0; e < kMaxExtraPts; ++e) {
+                    if (g_extra_pt_owner[e] == 0) {
+                        g_extra_pt_owner[e] = aspace;
+                        g_extra_pt_pdidx[e] = static_cast<uint16_t>(pd_idx);
+                        for (size_t i = 0; i < 1024; ++i) g_extra_pt[e][i] = 0;
+                        pt = &g_extra_pt[e][0];
+                        g_aspace_pd[slot][pd_idx] = reinterpret_cast<uint32_t>(pt) |
+                                                    (1u << 0) | (1u << 1) | (1u << 2);
+                        break;
+                    }
+                }
+            }
+            if (!pt) return false;
+            pt_entry = &pt[pt_idx];
+        }
     } else if (va >= kUserVirtBase + kUserVirtSize &&
                va < kUserVirtBase + kUserVirtSize + kFbApertureSize) {
         size_t fb_slot = kMaxFbPtSlots;
@@ -436,7 +474,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         if (fb_slot == kMaxFbPtSlots) return false;
         const size_t fb_off = static_cast<size_t>(va - (kUserVirtBase + kUserVirtSize));
         const size_t pd_off = fb_off >> 22, pt_idx = (fb_off >> 12) & 0x3FFu;
-        g_aspace_pd[slot][65 + pd_off] = reinterpret_cast<uint32_t>(&g_fb_pt[fb_slot][pd_off][0]) |
+        g_aspace_pd[slot][kFbPdBase + pd_off] = reinterpret_cast<uint32_t>(&g_fb_pt[fb_slot][pd_off][0]) |
                                          (1u << 0) | (1u << 1) | (1u << 2);
         pt_entry = &g_fb_pt[fb_slot][pd_off][pt_idx];
     } else {
@@ -585,7 +623,10 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if (g_loaded_aspace == 0 || g_loaded_aspace > kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint32_t pte = g_aspace_pt[g_loaded_aspace - 1][(va - kUserVirtBase) >> 12];
+    const uint32_t pde = g_aspace_pd[g_loaded_aspace - 1][va >> 22];
+    if ((pde & ((1u << 0) | (1u << 2))) != ((1u << 0) | (1u << 2))) return false;
+    const auto* pt = reinterpret_cast<const uint32_t*>(pde & ~0xFFFu);
+    const uint32_t pte = pt[(va >> 12) & 0x3FFu];
     if ((pte & ((1u << 0) | (1u << 2))) != ((1u << 0) | (1u << 2))) return false;
     if (write && (pte & (1u << 1)) == 0) return false;
     *out_pa = (pte & ~0xFFFu) | (va & 0xFFFu);
