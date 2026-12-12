@@ -217,19 +217,22 @@ struct NetStack {
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
-                if (f && rlen >= 70 && f[12] == 0x86 && f[13] == 0xDD && f[20] == 58) {
+                if (f && rlen >= 70 && f[12] == 0x86 && f[13] == 0xDD &&
+                    (f[14] >> 4) == 6 && f[20] == 58) {
+                    const size_t ip6_plen = (static_cast<size_t>(f[18]) << 8) | f[19];
+                    const size_t ip6_end = (ip6_plen <= rlen - 54u) ? (54u + ip6_plen) : rlen;
                     ++ip6_rx;
                     const uint8_t itype = f[54];
-                    if (itype == 134) { // Router Advertisement
+                    if (itype == 134 && ip6_end >= 70u) { // Router Advertisement
                         ++ndp_rx;
                         for (size_t i = 0; i < 6; ++i) ip6_gw_mac[i] = f[6 + i];
                         ip6_gw_ready = true;
                         // Parse RA options starting at offset 54 + 16 = 70
                         size_t off = 70;
-                        while (off + 2 <= rlen) {
+                        while (off + 2 <= ip6_end) {
                             const uint8_t otype = f[off];
                             const size_t olen = static_cast<size_t>(f[off + 1]) * 8u;
-                            if (olen == 0 || off + olen > rlen) break;
+                            if (olen == 0 || off + olen > ip6_end) break;
                             if (otype == 1 && olen >= 8) {
                                 for (size_t i = 0; i < 6; ++i) ip6_gw_mac[i] = f[off + 2 + i];
                             } else if (otype == 3 && olen >= 32) { // Prefix Information
@@ -268,7 +271,8 @@ struct NetStack {
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
-                if (f && rlen >= 78 && f[12] == 0x86 && f[13] == 0xDD && f[20] == 58) {
+                if (f && rlen >= 78 && f[12] == 0x86 && f[13] == 0xDD &&
+                    (f[14] >> 4) == 6 && f[20] == 58) {
                     ++ip6_rx;
                     if (f[54] == 136 && ip6_eq(f + 62, target)) { // Neighbor Advertisement
                         ++ndp_rx;
@@ -304,7 +308,8 @@ struct NetStack {
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
-                if (f && rlen >= 62 && f[12] == 0x86 && f[13] == 0xDD && f[20] == 58) {
+                if (f && rlen >= 62 && f[12] == 0x86 && f[13] == 0xDD &&
+                    (f[14] >> 4) == 6 && f[20] == 58) {
                     ++ip6_rx;
                     const uint8_t itype = f[54];
                     if (itype == 135 && rlen >= 78) { // Answer incoming NDP NS

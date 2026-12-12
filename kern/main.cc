@@ -268,7 +268,7 @@ struct PciDevice {
     uint8_t  bar0_is_io;
     uint8_t  hdr_type;
     uint32_t bar0;
-    uint32_t bar0_addr;
+    uint64_t bar0_addr;
     uint32_t bar0_size;
     uint64_t bar1_addr;
     uint64_t bar2_addr;
@@ -307,9 +307,16 @@ void enumerate_pci_bus_num(uint8_t bus) {
                 ? static_cast<uint8_t>(g_hal->pci_read32(bus, slot, func, abi::kPciRegCapPtr) & 0xFCu) : 0u;
 
             const uint8_t bar0_is_io = static_cast<uint8_t>(bar0 & 1u);
-            const uint32_t bar0_addr = bar0_is_io ? (bar0 & ~0x3u) : (bar0 & ~0xFu);
+            const bool bar0_is_64 = (!bar0_is_io && (bar0 & 0x6u) == 0x4u);
+            uint64_t bar0_addr = bar0_is_io ? static_cast<uint64_t>(bar0 & ~0x3u) : static_cast<uint64_t>(bar0 & ~0xFu);
+            if (bar0_is_64 && hdr_type == 0) {
+                const uint32_t bar1_hi = g_hal->pci_read32(bus, slot, func, abi::kPciRegBar1);
+                bar0_addr |= (static_cast<uint64_t>(bar1_hi) << 32);
+            }
             uint32_t bar0_size = 0;
-            if (hdr_type == 0 && bar0 != 0u && bar0 != 0xFFFFFFFFu && g_hal->pci_write32) {
+            uint32_t eff_bar0 = bar0;
+            uint16_t eff_cmd = static_cast<uint16_t>(cmd_sts & 0xFFFFu);
+            if (hdr_type == 0 && bar0 != 0xFFFFFFFFu && g_hal->pci_write32) {
                 const uint32_t saved_cmd = cmd_sts & 0xFFFFu;
                 g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand,
                                    saved_cmd & ~static_cast<uint32_t>(abi::kPciCmdIoSpace | abi::kPciCmdMemSpace));
@@ -325,6 +332,21 @@ void enumerate_pci_bus_num(uint8_t bus) {
                     if (m != 0u && m != 0xFFFFFFF0u) bar0_size = ~m + 1u;
                 }
             }
+            // If firmware left an MMIO BAR0 unassigned (addr == 0, size > 0), assign from PCIe MMIO window
+            static uint64_t g_pci_mmio_next = 0xE0000000ULL;
+            if (!bar0_is_io && bar0_addr == 0 && bar0_size > 0 && bar0_size <= 0x01000000u && g_hal->pci_write32) {
+                const uint64_t align = static_cast<uint64_t>(bar0_size);
+                const uint64_t assigned = (g_pci_mmio_next + align - 1u) & ~(align - 1u);
+                if (assigned + align <= 0xF0000000ULL) {
+                    g_pci_mmio_next = assigned + align;
+                    eff_bar0 = static_cast<uint32_t>(assigned) | (bar0 & 0xFu);
+                    g_hal->pci_write32(bus, slot, func, abi::kPciRegBar0, eff_bar0);
+                    if (bar0_is_64) g_hal->pci_write32(bus, slot, func, abi::kPciRegBar1, static_cast<uint32_t>(assigned >> 32));
+                    eff_cmd = static_cast<uint16_t>(eff_cmd | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster);
+                    g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand, eff_cmd);
+                    bar0_addr = assigned;
+                }
+            }
 
             PciDevice& d = g_pci_devs[g_pci_dev_count++];
             d = PciDevice{};
@@ -336,14 +358,14 @@ void enumerate_pci_bus_num(uint8_t bus) {
             d.device        = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
             d.subsys_vendor = static_cast<uint16_t>(subsys & 0xFFFFu);
             d.subsys_device = static_cast<uint16_t>((subsys >> 16) & 0xFFFFu);
-            d.cmd           = static_cast<uint16_t>(cmd_sts & 0xFFFFu);
+            d.cmd           = eff_cmd;
             d.cls           = static_cast<uint8_t>((cls_reg >> 24) & 0xFFu);
             d.sub           = static_cast<uint8_t>((cls_reg >> 16) & 0xFFu);
             d.prog_if       = static_cast<uint8_t>((cls_reg >> 8) & 0xFFu);
             d.caps_ptr      = caps_ptr;
             d.bar0_is_io    = bar0_is_io;
             d.hdr_type      = hdr_type;
-            d.bar0          = bar0;
+            d.bar0          = eff_bar0;
             d.bar0_addr     = bar0_addr;
             d.bar0_size     = bar0_size;
             auto read_mem_bar = [&](uint8_t reg) -> uint64_t {
@@ -377,6 +399,20 @@ void enumerate_pci_bus_num(uint8_t bus) {
                     const uint8_t cfg_ty = static_cast<uint8_t>((w0 >> 24) & 0xFFu);
                     if (cap_id == abi::kPciCapIdMsi) {
                         d.msi_cap = cp;
+#if defined(__x86_64__)
+                        if (g_hal->pci_write32 && d.irq < 32u && cp <= 0xF0u) {
+                            const uint32_t mc = (w0 >> 16) & 0xFFFFu;
+                            const bool is64 = (mc & (1u << 7)) != 0;
+                            g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cp + 4u), 0xFEE00000u);
+                            if (is64) {
+                                g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cp + 8u), 0u);
+                                g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cp + 12u), 0x40u + d.irq);
+                            } else {
+                                g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cp + 8u), 0x40u + d.irq);
+                            }
+                            g_hal->pci_write32(bus, slot, func, cp, (w0 & 0xFFFFu) | ((mc | 1u) << 16));
+                        }
+#endif
                     } else if (cap_id == abi::kPciCapIdMsix) {
                         d.msix_cap = cp;
                     } else if (vend == abi::kPciVendVirtio && cap_id == abi::kPciCapIdVendor) {
@@ -1840,7 +1876,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
+                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk)) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
                      (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
@@ -2402,7 +2438,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 puthex(d.bus, 2); putc(':'); puthex(d.slot, 2); putc('.'); putu(d.func);
                 putc(' '); puthex(d.vendor, 4); putc(':'); puthex(d.device, 4);
                 puts(" cls="); puthex(d.cls, 2); putc(':'); puthex(d.sub, 2);
-                puts(" bar0=0x"); puthex(d.bar0_addr, 8);
+                puts(" bar0=0x");
+                if (d.bar0_addr > 0xFFFFFFFFULL) puthex(static_cast<uint32_t>(d.bar0_addr >> 32), 8);
+                puthex(static_cast<uint32_t>(d.bar0_addr & 0xFFFFFFFFu), 8);
                 putc('('); puts(d.bar0_is_io ? "io" : "mmio");
                 if (d.bar0_size != 0) { putc(','); putu(d.bar0_size); }
                 if (d.msi_cap != 0) puts(",msi");
@@ -3120,7 +3158,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
+                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk)) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
                      (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
@@ -5103,7 +5141,8 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
             Vma& v = t->vmas[i];
             if (v.kind != VmaKind::kFile || v.end <= start_va || v.start >= end_va) continue;
             if (v.svc_fd != 0xFFu && (v.flags & kPageFlagShared) != 0) {
-                const uint32_t rel_off = v.file_off + static_cast<uint32_t>(start_va - v.start);
+                const hal::VirtAddr eff_start = (start_va > v.start) ? start_va : v.start;
+                const uint32_t rel_off = v.file_off + static_cast<uint32_t>(eff_start - v.start);
                 if (sqe.aux[0] != 0) {
                     const uint64_t meta = (static_cast<uint64_t>(v.svc_fd) << 32) | static_cast<uint64_t>(rel_off);
                     if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &meta, sizeof(meta))) {

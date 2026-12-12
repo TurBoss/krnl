@@ -479,6 +479,26 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Implemented freestanding xHCI (`cls=0c:03:30`) host controller driver: Capability/Operational/Runtime/Doorbell MMIO register setup, HCRST reset, 16 KiB DMA ring layout (DCBAA, Command Ring, Event Ring + ERST, Input Context, per-slot Device Context + EP0 & Interrupt-IN Transfer Rings), `Enable Slot` / `Address Device` / `Configure Endpoint` TRB commands, control & interrupt-IN transfers, wired into `usb/core/usb.h`, `usb/core/usb_hid.cc`, `snd/drivers/usb-audio/driver.cc`, and `Makefile`.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 21. PCIe 64-Bit BAR & MSI Support, USB Mass Storage (BOT/SCSI-over-USB) & Security Hardening Pass
+
+- **PCIe 64-Bit BAR Assignment & MSI Vector Programming (`include/abi/pci.h`, `kern/main.cc`)**:
+  - Upgraded `PciDevice::bar0_addr` to `uint64_t`, added `abi::kPciRegBar1` (`0x14`), decoded full 64-bit MMIO BAR0 (`bar0 | (bar1_hi << 32)`) including above-4 GiB UEFI assignments (e.g., `qemu-xhci` at `0x000000c000000000`), and added fallback PCIe MMIO BAR0 allocation from the `0xE0000000..0xF0000000` window when firmware leaves BAR0 unassigned.
+  - Added 64-bit BAR0 formatting in `/dev/pci`, granted `kCapBlk` access to USB controllers (`cls=0c:03`) in `handle_dev_map`, and enabled `x86_64` PCI MSI capability vector programming (`0xFEE00000`, vector `0x40 + irq`, 32-bit and 64-bit MSI layouts).
+- **USB Mass Storage (BOT / SCSI-over-USB) Driver (`usb/core/usb.h`, `usb/core/usb_core.cc`, `usb/hcd/xhci.cc`, `blk/drivers/usb-msc/driver.cc`, `blk/drivers/probe.cc`, `blk/blk-srv/main.cc`, `Makefile`)**:
+  - Added USB Mass Storage Class (`0x08`/`0x06`/`0x50`) Bulk-IN/OUT endpoint discovery in `usb_core.cc` and `xhci_bulk_xfer()` (lazy `Configure Endpoint` for Bulk-IN `EP=6` / Bulk-OUT `EP=2`, 16-TRB transfer rings per direction, 512B DMA bounce chunks) in `usb/hcd/xhci.cc`.
+  - Implemented `blk/drivers/usb-msc/driver.cc` (31-byte CBW + Data + 13-byte CSW, `INQUIRY`, `TEST UNIT READY`, `READ CAPACITY(10)`, `READ(10)`, `WRITE(10)`), wired into `blk-srv` (`BLK_DRV_OBJS`), prioritized before legacy PATA/IDE in `probe.cc`, and exposed active driver name (`drv=`) in `/dev/blk0.ctl`.
+- **Security & Bug Audit + Hardening Pass**:
+  - **`fs/nfs-srv/main.cc`**: Fixed stack buffer over-read in `readdir_list()` when wire `nlen > 127`, integer-overflow-safe bounds checks in `XdrDec::{skip,get_fixed,get_opaque}`, max fragment limit (64) in `call_compound()`, `bmlen <= 16` + `dec.ok` guards on bitmap loops, `out_fh->len <= kMaxFhLen` checks, and `read_file()` return clamping.
+  - **`usb/hcd/xhci.cc`**: Guarded Input Context `(dci + 2) * csz <= 2048` against 64-byte CSZ OOB writes, validated MMIO `caplen`/`dboff`/`rtsoff`/`max_slots` bounds in `probe_xhci_pci()`, clamped `got <= len` in `xhci_intr_in()`, and null-checked `buf` in `xhci_bulk_xfer()`.
+  - **`blk/drivers/usb-msc/driver.cc` & `blk/blk-srv/main.cc`**: Added 64-bit `total_sectors` + LBA range validation in `usb-msc`, and `uint32_t` LBA wraparound guards in `blk-srv` LRU cache lookup and `cache_flush_all()`.
+  - **`net/net-srv/main.cc`**: Validated IPv6 version nibble (`== 6`) and IPv6 `payload_len` against frame length (`ip6_end`) so RA option parsing ignores Ethernet padding.
+  - **`kern/main.cc`**: Bounded `g_pci_mmio_next` (`<= 0xF0000000`), guarded MSI cap offset (`cp <= 0xF0`), sized unassigned zero BAR0s, and guarded `handle_advise(kAdvSync)` against `start_va < v.start` underflow.
+- **Live `x86_64` QEMU Verification (`-device qemu-xhci,id=xhci -device usb-storage,bus=xhci.0,drive=hd0 -device usb-kbd,bus=xhci.0`)**:
+  - `cat /dev/pci` → `00:04.0 1b36:000d cls=0c:03 bar0=0x000000c000000000(mmio,16384,msix) irq=11 bm=1 name=qemu-xhci` — **PASS**.
+  - `cat /dev/blk0.ctl` → `drv=usb-msc hits=0 misses=8 ... slots=64`, USTAR `motd="Welcome to krnl planB USTAR FS!"`, `echo start ext2-srv > /proc/svc` → `cat /ext2/etc/hello.txt` → `hello from real Linux ext2!` — **PASS**.
+  - `echo start hid-srv > /proc/svc` → `cat /dev/hidctl` → `drv=xhci-usb hw=1` — **PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
 
 
 

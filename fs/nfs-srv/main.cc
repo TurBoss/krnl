@@ -130,13 +130,13 @@ struct XdrDec {
 
     void skip(size_t n) {
         const size_t pad = (4u - (n & 3u)) & 3u;
-        if (!ok || pos + n + pad > len) { ok = false; return; }
+        if (!ok || n > len || pos > len - n || pad > len - pos - n) { ok = false; return; }
         pos += n + pad;
     }
 
     void get_fixed(void* out, size_t n) {
         const size_t pad = (4u - (n & 3u)) & 3u;
-        if (!ok || pos + n + pad > len) { ok = false; return; }
+        if (!ok || n > len || pos > len - n || pad > len - pos - n) { ok = false; return; }
         auto* d = reinterpret_cast<uint8_t*>(out);
         for (size_t i = 0; i < n; ++i) d[i] = buf[pos + i];
         pos += n + pad;
@@ -146,7 +146,7 @@ struct XdrDec {
         const uint32_t n = get_u32();
         if (!ok) return 0;
         const size_t pad = (4u - (n & 3u)) & 3u;
-        if (pos + n + pad > len) { ok = false; return 0; }
+        if (n > len || pos > len - n || pad > len - pos - n) { ok = false; return 0; }
         if (out != nullptr) {
             const size_t cp = (n < cap) ? n : cap;
             auto* d = reinterpret_cast<uint8_t*>(out);
@@ -479,7 +479,7 @@ struct NfsClient {
 
         size_t total = 0;
         bool last = false;
-        while (!last) {
+        for (int frags = 0; !last && frags < 64; ++frags) {
             uint8_t hdr[4]{};
             if (!tcp_read_exact(ring, hdr, 4u)) return false;
             const uint32_t f = (static_cast<uint32_t>(hdr[0]) << 24) |
@@ -488,10 +488,11 @@ struct NfsClient {
                                static_cast<uint32_t>(hdr[3]);
             last = (f & 0x80000000u) != 0;
             const size_t flen = static_cast<size_t>(f & 0x7FFFFFFFu);
-            if (total + flen > sizeof(rx_buf)) return false;
+            if (flen > sizeof(rx_buf) - total) return false;
             if (flen > 0 && !tcp_read_exact(ring, rx_buf + total, flen)) return false;
             total += flen;
         }
+        if (!last) return false;
         ++rpc_count;
 
         XdrDec dec(rx_buf, total);
@@ -636,8 +637,9 @@ struct NfsClient {
     bool parse_getattr(XdrDec& dec, uint32_t* out_type, uint64_t* out_size) {
         if (dec.get_u32() != kOpGetAttr || dec.get_u32() != kNfs4Ok) return false;
         const uint32_t bmlen = dec.get_u32();
+        if (!dec.ok || bmlen > 16u) return false;
         uint32_t bm0 = 0;
-        for (uint32_t i = 0; i < bmlen; ++i) {
+        for (uint32_t i = 0; i < bmlen && dec.ok; ++i) {
             const uint32_t w = dec.get_u32();
             if (i == 0) bm0 = w;
         }
@@ -705,6 +707,7 @@ struct NfsClient {
         if (out_fh) {
             if (dec.get_u32() != kOpGetFh || dec.get_u32() != kNfs4Ok) return false;
             out_fh->len = dec.get_opaque(out_fh->data, sizeof(out_fh->data));
+            if (!dec.ok || out_fh->len == 0 || out_fh->len > kMaxFhLen) return false;
         }
         if (out_type || out_size) {
             if (!parse_getattr(dec, out_type, out_size)) return false;
@@ -758,13 +761,14 @@ struct NfsClient {
         (void)dec.get_u32();
         // attrset bitmap
         const uint32_t abm = dec.get_u32();
-        for (uint32_t i = 0; i < abm; ++i) (void)dec.get_u32();
+        if (!dec.ok || abm > 16u) return false;
+        for (uint32_t i = 0; i < abm && dec.ok; ++i) (void)dec.get_u32();
         // delegation (expect OPEN_DELEGATE_NONE = 0)
         const uint32_t deleg = dec.get_u32();
         if (deleg != 0u) return false;
         if (dec.get_u32() != kOpGetFh || dec.get_u32() != kNfs4Ok) return false;
         out_fh->len = dec.get_opaque(out_fh->data, sizeof(out_fh->data));
-        return dec.ok && out_fh->len > 0;
+        return dec.ok && out_fh->len > 0 && out_fh->len <= kMaxFhLen;
     }
 
     void close_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid) {
@@ -806,7 +810,8 @@ struct NfsClient {
         if (dec.get_u32() != kOpRead || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         (void)dec.get_u32(); // eof
         const uint32_t n = dec.get_opaque(dst, count);
-        return dec.ok ? static_cast<int32_t>(n) : abi::kErrInval;
+        const uint32_t clamped = (n < count) ? n : count;
+        return dec.ok ? static_cast<int32_t>(clamped) : abi::kErrInval;
     }
 
     int32_t write_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
@@ -868,11 +873,13 @@ struct NfsClient {
             const uint32_t nlen = dec.get_opaque(name, sizeof(name) - 1);
             // skip fattr4 (bitmap + opaque vals)
             const uint32_t bmlen = dec.get_u32();
-            for (uint32_t i = 0; i < bmlen; ++i) (void)dec.get_u32();
+            if (!dec.ok || bmlen > 16u) break;
+            for (uint32_t i = 0; i < bmlen && dec.ok; ++i) (void)dec.get_u32();
             dec.get_opaque(nullptr, 0);
             if (!dec.ok) break;
+            const uint32_t copy_len = (nlen < sizeof(name) - 1) ? nlen : static_cast<uint32_t>(sizeof(name) - 1);
             if (pos > 0 && pos + 1 < cap) out[pos++] = ' ';
-            for (uint32_t i = 0; i < nlen && pos + 1 < cap; ++i) out[pos++] = name[i];
+            for (uint32_t i = 0; i < copy_len && pos + 1 < cap; ++i) out[pos++] = name[i];
         }
         out[pos] = '\0';
         return pos;

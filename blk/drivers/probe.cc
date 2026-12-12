@@ -131,7 +131,23 @@ BlkDev* probe_blk(abi::IoRing& ring) {
         }
     }
 
-    // Pass 2: PATA / IDE controllers (cls=01:01, e.g. PIIX3/PIIX4, NVIDIA nForce3 PATA/SATA-IDE).
+    // Pass 2: USB Mass Storage (BOT / SCSI-over-USB on xHCI cls=0c:03:30)
+    p = pbuf;
+    while (*p != '\0') {
+        const char* ln = p;
+        while (*p != '\0' && *p != '\n') ++p;
+        const size_t ll = static_cast<size_t>(p - ln);
+        if (*p == '\n') ++p;
+        if (ll < 26 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
+        if (match_cls(ln, ll, "cls=0c:03")) {
+            abi::PciDevInfo pinfo{};
+            if (map_bdf(ln, &pinfo)) {
+                if (BlkDev* d = probe_usb_msc_pci(ring, pinfo)) return d;
+            }
+        }
+    }
+
+    // Pass 3: PATA / IDE controllers (cls=01:01, e.g. PIIX3/PIIX4, NVIDIA nForce3 PATA/SATA-IDE).
     p = pbuf;
     while (*p != '\0') {
         const char* ln = p;

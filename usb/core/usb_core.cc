@@ -77,6 +77,22 @@ void parse_config_descriptors(UsbBus* bus, const UsbDevice& dev, const uint8_t* 
                 aep.channels    = aud_ch;
                 aep.bits        = aud_bits;
                 bus->audio      = aep;
+            } else if (xtype == 0x02u && cur_cls == 0x08u && cur_sub == 0x06u && cur_proto == 0x50u) {
+                // USB Mass Storage Class (0x08), SCSI Transparent (0x06), Bulk-Only Transport (0x50)
+                if (!bus->msc.present || bus->msc.dev_addr == dev.addr) {
+                    bus->msc.dev_addr = dev.addr;
+                    bus->msc.speed = dev.speed;
+                    bus->msc.iface_num = cur_iface;
+                    const uint16_t mps = (max_p > 0u && max_p <= 1024u) ? max_p : 512u;
+                    if (is_in && bus->msc.ep_in == 0u) {
+                        bus->msc.ep_in = ep_addr & 0x0Fu;
+                        bus->msc.max_pkt_in = mps;
+                    } else if (!is_in && bus->msc.ep_out == 0u) {
+                        bus->msc.ep_out = ep_addr & 0x0Fu;
+                        bus->msc.max_pkt_out = mps;
+                    }
+                    if (bus->msc.ep_in != 0u && bus->msc.ep_out != 0u) bus->msc.present = true;
+                }
             }
         }
         off = static_cast<uint16_t>(off + bLen);

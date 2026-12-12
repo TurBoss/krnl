@@ -61,6 +61,7 @@ constexpr uint8_t kPciRegCommand    = 0x04; // 16-bit Command (lo), 16-bit Statu
 constexpr uint8_t kPciRegClassRev   = 0x08; // Rev(7:0), ProgIF(15:8), Subclass(23:16), Class(31:24)
 constexpr uint8_t kPciRegHeaderType = 0x0C; // CacheLine(7:0), Lat(15:8), HdrType(23:16), BIST(31:24)
 constexpr uint8_t kPciRegBar0       = 0x10; // Base Address Register 0
+constexpr uint8_t kPciRegBar1       = 0x14; // Base Address Register 1 (upper 32 bits of 64-bit BAR0)
 constexpr uint8_t kPciRegSubsys     = 0x2C; // Subsys Vendor(15:0), Subsys Device(31:16)
 constexpr uint8_t kPciRegCapPtr     = 0x34; // Capabilities Pointer (bits 7:0)
 constexpr uint8_t kPciRegIrq        = 0x3C; // Interrupt Line(7:0), Interrupt Pin(15:8)

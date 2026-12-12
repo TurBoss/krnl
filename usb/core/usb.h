@@ -91,6 +91,19 @@ struct UsbDevice {
     uint8_t  config_val = 0;
 };
 
+struct UsbMscEndpoint {
+    bool     present = false;
+    uint8_t  dev_addr = 0;
+    UsbSpeed speed = UsbSpeed::kHigh;
+    uint8_t  iface_num = 0;
+    uint8_t  ep_in = 0;
+    uint8_t  ep_out = 0;
+    uint16_t max_pkt_in = 512;
+    uint16_t max_pkt_out = 512;
+    uint8_t  toggle_in = 0;
+    uint8_t  toggle_out = 0;
+};
+
 struct UsbHcd {
     const char* name = "usb-hcd";
     uint8_t     num_ports = 0;
@@ -105,6 +118,9 @@ struct UsbHcd {
     // Synchronous 1-frame Isochronous-OUT transfer (for USB Audio PCM streaming).
     int32_t (*isoc_out)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
                         uint16_t max_pkt, const void* buf, uint16_t len) = nullptr;
+    // Synchronous Bulk-IN / Bulk-OUT transfer (for USB Mass Storage BOT).
+    int32_t (*bulk_xfer)(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
+                         uint16_t max_pkt, uint8_t* toggle, void* buf, uint32_t len) = nullptr;
 };
 
 struct UsbBus {
@@ -114,6 +130,7 @@ struct UsbBus {
     UsbHidEndpoint   kbd{};
     UsbHidEndpoint   mouse{};
     UsbAudioEndpoint audio{};
+    UsbMscEndpoint   msc{};
 };
 
 inline void usb_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }

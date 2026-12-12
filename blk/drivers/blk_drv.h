@@ -41,6 +41,7 @@ BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+BlkDev* probe_usb_msc_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
 // Bus-agnostic block device discovery (BootInfo MMIO + /dev/pci driver table).
 BlkDev* probe_blk(abi::IoRing& ring);

@@ -56,6 +56,10 @@ struct XhciSlot {
     uint8_t  intr_cycle = 1;
     bool     intr_pending = false;
     uint16_t intr_len = 0;
+    bool     bulk_cfg[2]{};     // [0]=OUT, [1]=IN
+    uint8_t  bulk_dci[2]{};
+    uint8_t  bulk_enq[2]{};
+    uint8_t  bulk_cycle[2]{1, 1};
 };
 
 struct XhciHcd {
@@ -339,12 +343,13 @@ int32_t xhci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed /*speed*/, uint8_t ep_n
     const uint8_t dci = static_cast<uint8_t>(ep_num * 2u + 1u); // IN endpoint DCI
 
     if (!sl->intr_cfg) {
+        const size_t csz = x->csz64 ? 64u : 32u;
+        if ((static_cast<size_t>(dci) + 2u) * csz > 2048u) return -1;
         auto* in_ctx = reinterpret_cast<uint8_t*>(x->dma_va + XhciHcd::kOffInCtx);
         auto* intr_r = reinterpret_cast<uint8_t*>(x->dma_va + XhciHcd::kOffIntr + idx * 512u);
         for (size_t i = 0; i < 2048u; ++i) in_ctx[i] = 0;
         for (size_t i = 0; i < 512u; ++i) intr_r[i] = 0;
 
-        const size_t csz = x->csz64 ? 64u : 32u;
         auto* icc = reinterpret_cast<uint32_t*>(in_ctx);
         icc[1] = abi::cpu_to_le32((1u << 0) | (1u << dci));
 
@@ -398,10 +403,96 @@ int32_t xhci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed /*speed*/, uint8_t ep_n
     }
     sl->intr_pending = false;
     if (cc != 1u && cc != 13u) return 0;
-    const uint16_t got = (rem < sl->intr_len) ? static_cast<uint16_t>(sl->intr_len - rem) : 0u;
-    auto* dst = reinterpret_cast<uint8_t*>(buf);
-    for (uint16_t i = 0; i < got; ++i) dst[i] = buf_va[i];
+    uint16_t got = (rem < sl->intr_len) ? static_cast<uint16_t>(sl->intr_len - rem) : 0u;
+    if (got > len) got = len;
+    if (buf) {
+        auto* dst = reinterpret_cast<uint8_t*>(buf);
+        for (uint16_t i = 0; i < got; ++i) dst[i] = buf_va[i];
+    }
     return static_cast<int32_t>(got);
+}
+
+int32_t xhci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed /*speed*/, uint8_t ep_num, bool is_in,
+                       uint16_t max_pkt, uint8_t* /*toggle*/, void* buf, uint32_t len) {
+    auto* x = reinterpret_cast<XhciHcd*>(hcd);
+    XhciSlot* sl = x->find_slot_by_addr(addr);
+    if (!sl || ep_num == 0 || ep_num > 15 || (len > 0 && !buf)) return -1;
+    const size_t idx = static_cast<size_t>(sl - x->slots);
+    const size_t dir = is_in ? 1u : 0u;
+    const uint8_t dci = static_cast<uint8_t>(ep_num * 2u + dir);
+    // Reuse Intr ring area for Bulk rings on MSC slots (256B = 16 TRBs per direction)
+    const size_t ring_off = XhciHcd::kOffIntr + idx * 512u + dir * 256u;
+
+    if (!sl->bulk_cfg[dir]) {
+        const size_t csz = x->csz64 ? 64u : 32u;
+        if ((static_cast<size_t>(dci) + 2u) * csz > 2048u) return -1;
+        auto* in_ctx = reinterpret_cast<uint8_t*>(x->dma_va + XhciHcd::kOffInCtx);
+        auto* rng    = reinterpret_cast<uint8_t*>(x->dma_va + ring_off);
+        for (size_t i = 0; i < 2048u; ++i) in_ctx[i] = 0;
+        for (size_t i = 0; i < 256u; ++i) rng[i] = 0;
+
+        auto* icc = reinterpret_cast<uint32_t*>(in_ctx);
+        icc[1] = abi::cpu_to_le32((1u << 0) | (1u << dci));
+
+        uint8_t max_dci = dci;
+        if (sl->bulk_dci[dir ^ 1u] > max_dci) max_dci = sl->bulk_dci[dir ^ 1u];
+        auto* sc = reinterpret_cast<uint32_t*>(in_ctx + csz);
+        sc[0] = abi::cpu_to_le32((static_cast<uint32_t>(max_dci) << 27) | (static_cast<uint32_t>(sl->speed_id) << 20));
+        sc[1] = abi::cpu_to_le32(static_cast<uint32_t>(sl->port) << 16);
+
+        const uint32_t ep_type = is_in ? 6u : 2u; // 6=Bulk IN, 2=Bulk OUT
+        auto* ep = reinterpret_cast<uint32_t*>(in_ctx + csz * (static_cast<size_t>(dci) + 1u));
+        ep[1] = abi::cpu_to_le32((3u << 1) | (ep_type << 3) | (static_cast<uint32_t>(max_pkt) << 16));
+        const uint64_t rpa = (x->dma_pa + ring_off) | 1ULL;
+        ep[2] = abi::cpu_to_le32(static_cast<uint32_t>(rpa & 0xFFFFFFFFu));
+        ep[3] = abi::cpu_to_le32(static_cast<uint32_t>(rpa >> 32));
+        ep[4] = abi::cpu_to_le32(static_cast<uint32_t>(max_pkt));
+
+        uint32_t cc = 0;
+        if (!x->submit_cmd(x->dma_pa + XhciHcd::kOffInCtx, 0, kTrbCfgEp,
+                           static_cast<uint32_t>(sl->slot_id) << 24, nullptr, &cc)) {
+            return -1;
+        }
+        sl->bulk_cfg[dir] = true;
+        sl->bulk_dci[dir] = dci;
+        sl->bulk_enq[dir] = 0;
+        sl->bulk_cycle[dir] = 1;
+    }
+
+    uint32_t done = 0;
+    auto* user_p = reinterpret_cast<uint8_t*>(buf);
+    auto* bounce = reinterpret_cast<uint8_t*>(x->dma_va + XhciHcd::kOffData);
+    while (done < len) {
+        const uint32_t chunk = (len - done > 512u) ? 512u : (len - done);
+        if (!is_in) {
+            for (uint32_t i = 0; i < chunk; ++i) bounce[i] = user_p[done + i];
+        }
+        auto* tr = reinterpret_cast<XhciTrb*>(x->dma_va + ring_off);
+        if (sl->bulk_enq[dir] == 15u) {
+            tr[15].param = abi::cpu_to_le64(x->dma_pa + ring_off);
+            tr[15].status = 0;
+            tr[15].ctrl = abi::cpu_to_le32((kTrbLink << 10) | (1u << 1) | sl->bulk_cycle[dir]);
+            sl->bulk_enq[dir] = 0;
+            sl->bulk_cycle[dir] ^= 1u;
+        }
+        const uint8_t e = sl->bulk_enq[dir]++;
+        tr[e].param = abi::cpu_to_le64(x->dma_pa + XhciHcd::kOffData);
+        tr[e].status = abi::cpu_to_le32(chunk);
+        tr[e].ctrl = abi::cpu_to_le32((kTrbNormal << 10) | (1u << 5) | (is_in ? (1u << 2) : 0u) | sl->bulk_cycle[dir]);
+        usb_mb();
+        x->ring_doorbell(sl->slot_id, dci);
+
+        uint32_t cc = 0, rem = 0;
+        if (!x->wait_event(kTrbXferEvent, sl->slot_id, &cc, &rem, nullptr)) return -1;
+        if (cc != 1u && cc != 13u) return -1;
+        const uint32_t got = (rem <= chunk) ? (chunk - rem) : 0u;
+        if (is_in) {
+            for (uint32_t i = 0; i < got; ++i) user_p[done + i] = bounce[i];
+        }
+        done += got;
+        if (got < chunk) break;
+    }
+    return static_cast<int32_t>(done);
 }
 
 } // namespace
@@ -436,12 +527,17 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t hccparams1 = mm32(mmio_va + 0x10u);
     const uint32_t dboff = mm32(mmio_va + 0x14u) & ~0x3u;
     const uint32_t rtsoff = mm32(mmio_va + 0x18u) & ~0x1Fu;
+    if (caplen < 0x20u || dboff < caplen || dboff > 0x3F00u ||
+        rtsoff < caplen || rtsoff > 0x3F00u) {
+        return nullptr;
+    }
 
     g_xhci.op_base = mmio_va + caplen;
     g_xhci.db_base = mmio_va + dboff;
     g_xhci.rt_base = mmio_va + rtsoff;
     g_xhci.csz64 = ((hccparams1 >> 2) & 1u) != 0;
     g_xhci.max_slots = static_cast<uint8_t>(hcsparams1 & 0xFFu);
+    if (g_xhci.max_slots == 0u) return nullptr;
     if (g_xhci.max_slots > 16u) g_xhci.max_slots = 16u;
     const uint8_t nports = static_cast<uint8_t>((hcsparams1 >> 24) & 0xFFu);
 
@@ -480,6 +576,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     g_xhci.base.control_xfer = xhci_control_xfer;
     g_xhci.base.intr_in = xhci_intr_in;
     g_xhci.base.isoc_out = nullptr;
+    g_xhci.base.bulk_xfer = xhci_bulk_xfer;
     return &g_xhci.base;
 }
 

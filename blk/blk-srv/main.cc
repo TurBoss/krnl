@@ -352,7 +352,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (best < 0) break;
             // Coalesce up to 8 contiguous dirty sectors (4 KiB) into one DMA write
             uint32_t run = 0;
-            while (run < 8u) {
+            while (run < 8u && best_lba <= 0xFFFFFFFFu - run) {
                 const int32_t idx = cache_find(best_lba + run);
                 if (idx < 0 || !g_cache[idx].dirty) break;
                 for (size_t b = 0; b < 512u; ++b) wbatch[run * 512u + b] = g_cache[idx].data[b];
@@ -425,7 +425,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (dst && msg.shm_offset <= 262144u && msg.len <= 262144u - msg.shm_offset) {
                         char ctxt[192]{};
                         size_t pos = 0;
-                        pos = usr::append_str(ctxt, pos, "hits=");
+                        pos = usr::append_str(ctxt, pos, "drv=");
+                        pos = usr::append_str(ctxt, pos, (dev && dev->name) ? dev->name : "ramdisk");
+                        pos = usr::append_str(ctxt, pos, " hits=");
                         pos = usr::append_uint(ctxt, pos, cache_hits);
                         pos = usr::append_str(ctxt, pos, " misses=");
                         pos = usr::append_uint(ctxt, pos, cache_misses);
@@ -503,7 +505,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_code = abi::kErrInval;
                     } else {
                     const uint32_t nsecs = (msg.len + 511u) / 512u;
-                    if (msg.file_offset >= lba_limit || nsecs > lba_limit - msg.file_offset) {
+                    if (msg.file_offset >= lba_limit || nsecs > lba_limit - msg.file_offset ||
+                        msg.file_offset > 0xFFFFFFFFu - lba_base ||
+                        nsecs > 0xFFFFFFFFu - (lba_base + msg.file_offset)) {
                         reply_code = abi::kErrInval;
                     } else {
                         const uint32_t phys_sec = lba_base + msg.file_offset;
