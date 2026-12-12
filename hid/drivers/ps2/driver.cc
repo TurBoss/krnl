@@ -145,8 +145,9 @@ void ps2_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     }
     for (int limit = 0; limit < 32; ++limit) {
         const uint8_t st = inb(kPs2Stat);
-        if ((st & 0x01u) == 0) break;
+        if (st == 0xFFu || (st & 0x01u) == 0) break;
         const uint8_t data = inb(kPs2Data);
+        if ((st & 0xC0u) != 0) continue; // Discard parity/timeout error byte
         if ((st & 0x20u) != 0) {
             ps2_feed_mouse_byte(self, data, sink);
         } else {

@@ -136,9 +136,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (ep == ep_kbd && buf) {
-                reply_code = static_cast<int32_t>(state.kbd.pop_bytes(buf, msg.len));
+                const size_t n = state.kbd.pop_bytes(buf, msg.len);
+                if (n == 0) {
+                    for (size_t i = 0; i < msg.len; ++i) buf[i] = 0;
+                }
+                reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_mouse && buf) {
-                reply_code = static_cast<int32_t>(state.mouse.pop_bytes(buf, msg.len));
+                const size_t n = state.mouse.pop_bytes(buf, msg.len);
+                if (n == 0) {
+                    for (size_t i = 0; i < msg.len; ++i) buf[i] = 0;
+                }
+                reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_ctl && buf) {
                 char out[128]{};
                 size_t p = usr::append_str(out, 0, "drv=");

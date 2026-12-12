@@ -1290,8 +1290,8 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.mmio      = static_cast<uintptr_t>(pinfo.mmio2_va);
     m.device_id = pinfo.device;
 
-    const size_t mapped_vram = (pinfo.bar0_size != 0 && pinfo.bar0_size < 16u * 1024u * 1024u)
-        ? static_cast<size_t>(pinfo.bar0_size) : (16u * 1024u * 1024u);
+    const size_t mapped_vram = (pinfo.bar0_size != 0 && pinfo.bar0_size < 32u * 1024u * 1024u)
+        ? static_cast<size_t>(pinfo.bar0_size) : (32u * 1024u * 1024u);
 
     m.base.name            = (pinfo.device == abi::kPciDevMatroxG400) ? "matrox-g400"
                            : (pinfo.device == abi::kPciDevMatroxG200) ? "matrox-g200"
