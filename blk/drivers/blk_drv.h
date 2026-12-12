@@ -25,7 +25,7 @@ struct BlkDev {
 };
 
 inline uintptr_t blk_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000110000ULL;
 #else
     return 0x10110000U;

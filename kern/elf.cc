@@ -127,7 +127,7 @@ bool is_relative_reloc(uint16_t machine, uint64_t r_info, bool is64) {
 }
 
 hal::PhysAddr find_loaded_pa(const ElfLoadResult& res, hal::VirtAddr va, size_t* out_idx = nullptr) {
-    const hal::VirtAddr page_va = va & ~static_cast<hal::VirtAddr>(0xFFF);
+    const hal::VirtAddr page_va = va & ~static_cast<hal::VirtAddr>(Pmm::kPageSize - 1);
     for (size_t i = 0; i < res.page_count; ++i) {
         if (res.vas[i] == page_va) {
             if (out_idx) *out_idx = i;
@@ -149,7 +149,7 @@ bool write_loaded_bytes(const hal::HalOps& ops, const ElfLoadResult& res, hal::V
         const hal::VirtAddr cur = va + done;
         const hal::PhysAddr pa = find_loaded_pa(res, cur);
         if (pa == 0) return false;
-        size_t chunk = 4096u - static_cast<size_t>(cur & 0xFFFu);
+        size_t chunk = Pmm::kPageSize - static_cast<size_t>(cur & (Pmm::kPageSize - 1));
         if (chunk > len - done) chunk = len - done;
         ops.phys_write(pa, bytes + done, chunk);
         done += chunk;
@@ -183,7 +183,7 @@ bool load_segment(const hal::HalOps& ops,
     if (p_memsz == 0 || p_filesz > p_memsz || !checked_range(p_offset, p_filesz, elf_size)) {
         return false;
     }
-    if (p_memsz > static_cast<uint64_t>(kMaxElfPages) * 4096ULL) {
+    if (p_memsz > static_cast<uint64_t>(kMaxElfPages) * static_cast<uint64_t>(Pmm::kPageSize)) {
         return false;
     }
 
@@ -199,10 +199,12 @@ bool load_segment(const hal::HalOps& ops,
 
     if (p_vaddr + load_bias < p_vaddr) return false;
     const uint64_t vaddr = p_vaddr + load_bias;
-    if (vaddr + p_memsz < vaddr || vaddr + p_memsz + 0xFFFULL < vaddr) return false;
-    const uint64_t seg_start = vaddr & ~0xFFFULL, seg_end = (vaddr + p_memsz + 0xFFFULL) & ~0xFFFULL;
+    constexpr uint64_t kPgSz = Pmm::kPageSize;
+    constexpr uint64_t kPgMask = kPgSz - 1ULL;
+    if (vaddr + p_memsz < vaddr || vaddr + p_memsz + kPgMask < vaddr) return false;
+    const uint64_t seg_start = vaddr & ~kPgMask, seg_end = (vaddr + p_memsz + kPgMask) & ~kPgMask;
 
-    for (uint64_t page_va = seg_start; page_va < seg_end; page_va += 4096) {
+    for (uint64_t page_va = seg_start; page_va < seg_end; page_va += kPgSz) {
         size_t existing_idx = 0;
         hal::PhysAddr pa = find_loaded_pa(res, static_cast<hal::VirtAddr>(page_va), &existing_idx);
         if (pa != 0) {
@@ -224,7 +226,7 @@ bool load_segment(const hal::HalOps& ops,
             if (pa == 0) {
                 return false;
             }
-            ops.phys_zero(pa, 4096);
+            ops.phys_zero(pa, Pmm::kPageSize);
             if (!ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), pa, map_flags)) {
                 pmm.free_page(pa);
                 return false;
@@ -238,7 +240,7 @@ bool load_segment(const hal::HalOps& ops,
         // Copy overlapping file bytes into this physical page.
         const uint64_t file_start = vaddr, file_end = vaddr + p_filesz;
         const uint64_t copy_lo = page_va > file_start ? page_va : file_start;
-        const uint64_t copy_hi = (page_va + 4096) < file_end ? (page_va + 4096) : file_end;
+        const uint64_t copy_hi = (page_va + kPgSz) < file_end ? (page_va + kPgSz) : file_end;
         if (copy_hi > copy_lo) {
             const size_t page_off = static_cast<size_t>(copy_lo - page_va);
             const size_t file_off = static_cast<size_t>(p_offset + (copy_lo - vaddr));
@@ -407,6 +409,8 @@ constexpr uint16_t host_elf_machine() {
     return 183u; // EM_AARCH64
 #elif defined(__riscv)
     return 243u; // EM_RISCV
+#elif defined(__sparc__)
+    return 43u;  // EM_SPARCV9
 #elif defined(__powerpc64__)
     return 21u;  // EM_PPC64
 #elif defined(__powerpc__)

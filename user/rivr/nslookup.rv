@@ -1,0 +1,35 @@
+// nslookup: native rivr DNS resolver over /net/dns
+// Usage: nslookup [hostname]
+import std;
+import std.io;
+
+fn isize cstr_len(*u8 s) {
+    isize n = 0;
+    while (s[n] != 0) n += 1;
+    n
+}
+
+fn isize main(isize argc, **u8 argv) {
+    if argc >= 2 {
+        i64 wfd = open("/net/dns", O_WRONLY, 0);
+        if wfd >= 0 {
+            write(wfd, argv[1], cstr_len(argv[1]) as i64);
+            close(wfd);
+        }
+    }
+    i64 fd = open("/net/dns");
+    if fd < 0 {
+        print("nslookup: cannot open /net/dns");
+        return 1;
+    }
+    [256]u8 buf;
+    i64 n = read(fd, &buf[0], 255);
+    close(fd);
+    if n > 0 {
+        write(1, &buf[0], n);
+        if (buf[(n - 1) as isize] != '\n')
+            write(1, "\n", 1);
+        return 0;
+    }
+    1
+}

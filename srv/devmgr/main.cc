@@ -4,7 +4,7 @@
 namespace {
 
 uintptr_t devmgr_shm_va() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000160000ULL;
 #else
     return 0x10160000U;
@@ -212,7 +212,7 @@ int32_t g_io_shm_id = -1;
 uintptr_t g_io_shm_va = 0;
 
 uintptr_t devmgr_io_shm_va() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000140000ULL;
 #else
     return 0x10140000U;

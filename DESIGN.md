@@ -347,6 +347,24 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Added `ppc64-krnl` target to `rivr` (`rivr/codegen/ppc/emit.cc`, `rivr/codegen/cpu.cc`, `rivr/lib/sys/ppc64-krnl.rv`) with 64-bit ELFv2 TOC setup and 64-bit `rldicr` stack alignment; all 33 `rivr` POSIX tools build cleanly for `ppc64`.
   - **Full 7-Arch Verification**: All **7/7 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`) build cleanly with `-Wall -Wextra -Werror`; live-boot verified `ppc64` on `qemu-system-ppc64 -machine mac99 -cpu 970` (`[kern] krnl booting on ppc64 (64-bit) / mac99`, `persistent-disk-ok`, `switches=3988`, `[sh] exit 0`, CUDA shutdown) as well as `ppc` and `x86_64` — **ALL PASS**.
 
+---
+
+## 13. 8th Architecture (`sparc64` / Sun UltraSPARC `sun4u`) & Native `rivr` Crypto + Networking Tools
+
+- **`sparc64` (`sun4u` / Sun UltraSPARC-IIi) Port (`hal/sparc64/sun4u/{start.S,trap.S,hal.cc,linker.ld}`, `user/user32_8k.ld`, `rivr` `sparc64-krnl`)**:
+  - **Native 8 KiB Hardware Pages**: UltraSPARC-IIi (`sun4u`) has a minimum hardware TLB page size of 8 KiB (`0x2000`). Parameterized `kern::Pmm::kPageSize`/`kPageShift` (`8192`/`13` on `__sparc__`, `4096`/`12` elsewhere), `kern/elf.cc`, `g_fork_page_buf`, and `usr::kShmStride` across all 12 user-space servers so SHM, ELF loading, and PMM allocations are natively 8 KiB-aligned.
+  - **4 MiB Locked Kernel TLB & Split Kernel/User Register Windows**: `start.S` locks a 4 MiB Global+Privileged (`V|4M|L|CP|CV|P|W|G = 0x77`) identity TLB entry at `0x00400000..0x007FFFFF` and transitions from OpenBIOS's `0x40004000` VA to `0x00400000`. `trap.S` implements a 32 KiB SPARCv9 trap table (`%tba`) with fast IMMU/DMMU miss handlers (`g_pt_tte[16][512]` via `ASI 0x14`), `WSTATE.NORMAL=0` kernel spill/fill (`stx`/`ldx`) vs `WSTATE.NORMAL=1` user spill/fill (`ASI_AIUP 0x10`), full 320-byte 32-register `TrapFrame64` (`%g/%o/%l/%i` + `%tpc/%tnpc/%tstate/%y`), `%tick_cmpr` + `%asr21` (`CLEAR_SOFTINT`) PIL 14 preemption timer, `ta 0x6d` IoRing syscall ABI, and `cons-srv` U-mode Sabre PCI I/O 16550 UART (`0x1FE020003F8` with sub-page offset in `kern/main.cc`).
+  - **User VA Layout (`0x10000000`, `user/user32_8k.ld`)**: Kept user ELFs in the low 32-bit VA window (`[0x10000000, 0x10400000)`) to satisfy Clang's SPARC64 `R_SPARC_HI22` relocations with 8 KiB section alignment for W^X.
+  - **`rivr` `sparc64-krnl` Target**: Added `sparc64-krnl` backend (`rivr/codegen/sparc/{sparc.h,emit.cc}`, `rivr/codegen/{target.h,emit.cc,cpu.cc}`, `rivr/lib/sys/sparc64-krnl.rv`) emitting raw `ta 0x6d` IoRing syscalls at `baseAddr=0x10000000`, `pageSize=0x2000`.
+  - **Live Verification (`qemu-system-sparc64 -machine sun4u -m 128M -nographic`)**: Booted all 85 tasks (`cons-srv` U-mode UART, `blk-srv`, `fs-srv`, `net-srv`, `tmpfs-srv`, `ext2-srv`, `devmgr`, `hid-srv`, `fb-srv`, `hello_rivr.elf`, `forktest`, `cowtest`, `threadtest`, `httpd`, `rshd`, `sh`) with `switches=5775, ipc_replies=4131, zero_copy=1160, timer_ticks=61` to `[sh] exit 0` — **PASS**.
+- **Native `rivr` Crypto (`rivr/lib/std/crypto/chacha.rv`) & Networking Tools (`user/rivr/{cryptotest,httpget,nc,nslookup,ping,tftp}.rv`)**:
+  - Implemented constant-time freestanding **RFC 8439 ChaCha20-Poly1305 AEAD** (`chacha20_block`, `chacha20_xor`, 5×26-bit limb `Poly1305`, `chacha20_poly1305_seal`/`open`) and **RFC 7748 X25519** Curve25519 ECDH (16×16-bit signed Montgomery ladder) in `rivr/lib/std/crypto/chacha.rv`.
+  - Built 6 native `rivr` utilities installed into `/ext2/bin/` across all 8 architectures: `cryptotest` (27 KiB), `httpget` (19 KiB, Plan 9 `/net/tcp/clone`), `nc` (18 KiB, TCP/UDP clone), `nslookup` (14 KiB, `/net/dns`), `ping` (14 KiB, `/net/ping`), and `tftp` (14 KiB, `/net/tftp`).
+  - Fixed `rivr/lib/sys/krnl.rv` SHM mapping VA to self-relative `image_base + 0x180000` (fixing 2 MiB user window compatibility on `x86_64` and `0x10000000` base on `sparc64`) and inline-to-SHM read fallback for `/net/*`.
+  - **Live Verification (`x86_64` QEMU + `virtio-net-pci` + `disk.img`)**: `cryptotest` → `ChaCha20-Poly1305 RFC8439=PASS X25519 RFC7748=PASS`, `ping 10.0.2.2` → `icmp_echo_reply seq=1 ok`, `nslookup example.com` → `10.0.2.3 dns_rx=1 rcode=0`, `nc -u 127.0.0.1 9999 hello-rivr-nc` → `exit=0` — **ALL PASS**.
+- **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) + all 39 `rivr` tools build cleanly with `-Wall -Wextra -Werror` — **8/8 PASS**.
+
+
 
 
 

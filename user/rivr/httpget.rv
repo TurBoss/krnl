@@ -1,0 +1,115 @@
+// httpget: native rivr HTTP/1.1 client over Plan 9 /net/tcp/clone
+// Usage: httpget [host] [port] [path]
+import std;
+import std.io;
+import std.string;
+
+fn isize str_copy(*u8 dst, isize cap, *u8 src) {
+    isize n = 0;
+    while n + 1 < cap && src[n] != 0 {
+        dst[n] = src[n];
+        n += 1;
+    }
+    dst[n] = 0;
+    n
+}
+
+fn isize str_append(*u8 dst, isize pos, isize cap, *u8 src) {
+    isize i = 0;
+    while pos + 1 < cap && src[i] != 0 {
+        dst[pos] = src[i];
+        pos += 1;
+        i += 1;
+    }
+    dst[pos] = 0;
+    pos
+}
+
+fn isize main(isize argc, **u8 argv) {
+    *u8 host = "127.0.0.1";
+    *u8 port = "80";
+    *u8 path = "/";
+    if (argc >= 2) host = argv[1];
+    if (argc >= 3) port = argv[2];
+    if (argc >= 4) path = argv[3];
+
+    i64 cfd = open("/net/tcp/clone");
+    if cfd < 0 {
+        print("httpget: cannot open /net/tcp/clone");
+        return 1;
+    }
+    [16]u8 cid_buf;
+    i64 cn = read(cfd, &cid_buf[0], 15);
+    if cn <= 0 {
+        close(cfd);
+        print("httpget: cannot read conv id");
+        return 1;
+    }
+    isize cid_len = 0;
+    while cid_len < cn as isize && cid_buf[cid_len] >= '0' && cid_buf[cid_len] <= '9' {
+        cid_len += 1;
+    }
+    cid_buf[cid_len] = 0;
+
+    [64]u8 ctl_path;
+    isize p = str_copy(&ctl_path[0], 64, "/net/tcp/");
+    p = str_append(&ctl_path[0], p, 64, &cid_buf[0]);
+    str_append(&ctl_path[0], p, 64, "/ctl");
+
+    [64]u8 data_path;
+    p = str_copy(&data_path[0], 64, "/net/tcp/");
+    p = str_append(&data_path[0], p, 64, &cid_buf[0]);
+    str_append(&data_path[0], p, 64, "/data");
+
+    i64 ctl = open(&ctl_path[0], O_RDWR, 0);
+    if ctl < 0 {
+        close(cfd);
+        print("httpget: cannot open ctl");
+        return 1;
+    }
+    [128]u8 cmd;
+    p = str_copy(&cmd[0], 128, "connect ");
+    p = str_append(&cmd[0], p, 128, host);
+    p = str_append(&cmd[0], p, 128, "!");
+    p = str_append(&cmd[0], p, 128, port);
+    if write(ctl, &cmd[0], p as i64) < 0 {
+        close(ctl);
+        close(cfd);
+        print("httpget: connect failed");
+        return 1;
+    }
+
+    i64 dfd = open(&data_path[0], O_RDWR, 0);
+    if dfd < 0 {
+        close(ctl);
+        close(cfd);
+        print("httpget: cannot open data");
+        return 1;
+    }
+
+    [256]u8 req;
+    p = str_copy(&req[0], 256, "GET ");
+    p = str_append(&req[0], p, 256, path);
+    p = str_append(&req[0], p, 256, " HTTP/1.0\r\nHost: ");
+    p = str_append(&req[0], p, 256, host);
+    p = str_append(&req[0], p, 256, "\r\n\r\n");
+    write(dfd, &req[0], p as i64);
+
+    [1024]u8 resp;
+    i64 total = 0;
+    while true {
+        i64 r = read(dfd, &resp[0], 1024);
+        if (r <= 0)
+            break;
+        write(1, &resp[0], r);
+        total += r;
+        if (r < 1024)
+            break;
+    }
+
+    close(dfd);
+    close(ctl);
+    close(cfd);
+    if (total > 0) return 0;
+    1
+}

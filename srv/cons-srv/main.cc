@@ -126,7 +126,7 @@ constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
 
 uintptr_t shm_base_va() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000120000ULL;
 #else
     return 0x10120000U;
@@ -136,7 +136,7 @@ uintptr_t shm_base_va() {
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
     if (g_shm_va[shm_id] != 0) return reinterpret_cast<char*>(g_shm_va[shm_id]);
-    const uintptr_t va = shm_base_va() + static_cast<uintptr_t>(shm_id) * 4096;
+    const uintptr_t va = shm_base_va() + static_cast<uintptr_t>(shm_id) * usr::kShmStride;
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
         return nullptr;
     }

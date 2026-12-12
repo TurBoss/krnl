@@ -84,6 +84,17 @@ else ifeq ($(ARCH),ppc)
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev user,id=net0 \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+else ifeq ($(ARCH),sparc64)
+  PLATFORM    ?= sun4u
+  TRIPLE      := sparc64-unknown-none-elf
+  USER_TRIPLE := sparc64-unknown-none-elf
+  ARCHFLAGS       := -mcpu=ultrasparc -msoft-float -mcmodel=medlow
+  USER_AFLAGS     := -mcpu=ultrasparc -mcmodel=medlow
+  USER_PIE_AFLAGS := -mcpu=ultrasparc -mcmodel=medlow
+  USER_LD     := user/user32_8k.ld
+  RIVR_TARGET := sparc64-krnl
+  QEMU        := qemu-system-sparc64
+  QEMUFLAGS   := -machine sun4u -nographic -m 128M
 else ifeq ($(ARCH),mips64)
   PLATFORM    ?= sgi-ip32
   TRIPLE      := mips64-unknown-none-elf
@@ -112,7 +123,7 @@ else ifeq ($(ARCH),x86_64)
                  -netdev user,id=net0 \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc, ppc64, mips64)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc, ppc64, mips64, sparc64)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -294,6 +305,10 @@ EXT2_BIN_ELFS := \
 	$(USER_DIR)/ext2_true.elf \
 	$(USER_DIR)/ext2_false.elf \
 	$(USER_DIR)/ext2_rmdir.elf \
+	$(USER_DIR)/ext2_cryptotest.elf \
+	$(USER_DIR)/ext2_httpget.elf \
+	$(USER_DIR)/ext2_nslookup.elf \
+	$(USER_DIR)/ext2_tftp.elf \
 	$(USER_DIR)/hello_rivr.elf
 
 .PHONY: all run test clean
@@ -411,6 +426,10 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/ext2_true.elf build/$(ARCH)/ext2root/bin/true
 	@cp $(USER_DIR)/ext2_false.elf build/$(ARCH)/ext2root/bin/false
 	@cp $(USER_DIR)/ext2_rmdir.elf build/$(ARCH)/ext2root/bin/rmdir
+	@cp $(USER_DIR)/ext2_cryptotest.elf build/$(ARCH)/ext2root/bin/cryptotest
+	@cp $(USER_DIR)/ext2_httpget.elf build/$(ARCH)/ext2root/bin/httpget
+	@cp $(USER_DIR)/ext2_nslookup.elf build/$(ARCH)/ext2root/bin/nslookup
+	@cp $(USER_DIR)/ext2_tftp.elf build/$(ARCH)/ext2root/bin/tftp
 	@cp $(USER_DIR)/hello_rivr.elf build/$(ARCH)/ext2root/bin/hello_rivr
 	@cp $(USER_DIR)/e1000-drv.elf build/$(ARCH)/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf build/$(ARCH)/ext2root/drv/virtio-net-drv
@@ -700,10 +719,15 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nc.o $(LIBC_LIB)
 
-$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h user/user_pie.ld
+$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h user/user_pie.ld $(USER_LD)
 	@mkdir -p $(dir $@)
+ifeq ($(ARCH),sparc64)
+	$(CXX) $(USER_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
+else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
+endif
 
 $(USER_DIR)/libctest.elf: user/libctest/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -720,15 +744,16 @@ $(USER_DIR)/ext2_httpd.elf: user/ext2bin/httpd.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/httpd.cc -o $(USER_DIR)/ext2_httpd.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_httpd.o $(LIBC_LIB)
 
-$(USER_DIR)/ext2_nc.elf: user/ext2bin/nc.cc $(LIBC_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/nc.cc -o $(USER_DIR)/ext2_nc.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_nc.o $(LIBC_LIB)
-
 $(USER_DIR)/ext2_fetch.elf: user/ext2bin/fetch.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/fetch.cc -o $(USER_DIR)/ext2_fetch.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_fetch.o $(LIBC_LIB)
+
+KRNL_RIVR_TOOLS := cryptotest httpget nc nslookup ping tftp
+
+$(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%.rv $(RIVR_RUNTIME_DEPS) rivr/lib/std/crypto/chacha.rv
+	@mkdir -p $(dir $@)
+	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
 RIVR_TOOLS := \
 	cat chmod cp cut du echo ed false find grep head hexdump kill ln ls \

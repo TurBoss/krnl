@@ -36,7 +36,7 @@ uint16_t parse_hex_n(const char* s, int digs) {
 }
 
 uintptr_t mem_fb_va_base() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000040000ULL;
 #else
     return 0x10040000U;

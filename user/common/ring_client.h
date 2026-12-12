@@ -103,6 +103,11 @@ inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcM
 }
 
 // Persistent per-server client SHM mapping cache (avoids per-RPC kShmMap/kShmUnmap + TLB flush).
+#ifdef __sparc__
+inline constexpr uintptr_t kShmStride = 8192u;
+#else
+inline constexpr uintptr_t kShmStride = 4096u;
+#endif
 struct ShmCache {
     static constexpr size_t kMaxIds = 64;
     uintptr_t base_va = 0;
@@ -116,7 +121,7 @@ struct ShmCache {
     char* map(abi::IoRing& ring, uint32_t shm_id) {
         if (shm_id == 0 || shm_id >= kMaxIds) return nullptr;
         if (slots[shm_id] == 0) {
-            const uintptr_t va = base_va + static_cast<uintptr_t>(shm_id) * 4096;
+            const uintptr_t va = base_va + static_cast<uintptr_t>(shm_id) * kShmStride;
             if (ring_call(ring, make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
                 return nullptr;
             }

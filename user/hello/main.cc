@@ -18,7 +18,7 @@ void test_sig_handler(uintptr_t sig) {
 }
 
 uintptr_t client_shm_va() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000080000ULL;
 #else
     return 0x10080000U;
@@ -354,7 +354,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     // Milestone 69: Copy-on-Write kFork test (mode == 11).
     if (mode == 11u) {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
         constexpr uintptr_t kCowVa = 0x0000001000160000ULL;
 #else
         constexpr uintptr_t kCowVa = 0x10160000U;
@@ -427,7 +427,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     // Milestone 75: MAP_SHARED across kFork + file-backed kMap (mode == 13).
     if (mode == 13u) {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
         constexpr uintptr_t kSharedVa = 0x0000001000170000ULL;
 #else
         constexpr uintptr_t kSharedVa = 0x10170000U;

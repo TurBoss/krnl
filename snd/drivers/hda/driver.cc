@@ -73,7 +73,7 @@ struct HdaDev {
 HdaDev g_hda{};
 
 inline uintptr_t hda_dma_va() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x00000010001E0000ULL;
 #else
     return 0x101E0000U;

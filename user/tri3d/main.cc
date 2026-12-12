@@ -7,7 +7,7 @@
 namespace {
 
 uintptr_t shm_va() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000120000ULL;
 #else
     return 0x10120000U;

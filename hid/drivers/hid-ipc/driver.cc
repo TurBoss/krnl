@@ -14,7 +14,7 @@ struct HidIpcDev {
 HidIpcDev g_hid_ipc{};
 
 uintptr_t hid_ipc_shm_va() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000180000ULL;
 #else
     return 0x10180000U;

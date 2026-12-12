@@ -12,7 +12,7 @@ static uint32_t add_magic(uint32_t x) {
 using FnPtr = uint32_t (*)(uint32_t);
 
 static const char kTag[] = "PIE_OK";
-static const char* const kPtrTable[2] = { kTag, kTag + 4 };
+static const char* kPtrTable[2] = { kTag, kTag + 4 };
 static FnPtr g_fn_ptr = &add_magic;
 
 static void append_str(char* buf, size_t& pos, size_t cap, const char* s) {

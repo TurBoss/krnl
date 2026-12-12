@@ -8,7 +8,13 @@ namespace kern {
 // Manages up to 32768 pages (128 MiB at 4 KiB/page) in 4 KiB of static BSS.
 class Pmm {
 public:
-    static constexpr size_t kPageSize = 4096;
+#ifdef __sparc__
+    static constexpr size_t kPageSize  = 8192;
+    static constexpr size_t kPageShift = 13;
+#else
+    static constexpr size_t kPageSize  = 4096;
+    static constexpr size_t kPageShift = 12;
+#endif
     static constexpr size_t kMaxPages = 32768;
 
     void init(const hal::MemRegion* regions, uint32_t count);

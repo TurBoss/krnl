@@ -210,7 +210,7 @@ inline void w32(uintptr_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t*>
 inline void mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 uintptr_t vgpu_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000180000ULL;
 #else
     return 0x10180000U;
@@ -218,7 +218,7 @@ uintptr_t vgpu_dma_va_base() {
 }
 
 uintptr_t vgpu_dummy_fb_va() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000190000ULL;
 #else
     return 0x10190000U;

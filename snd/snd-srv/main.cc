@@ -5,7 +5,7 @@
 namespace {
 
 uintptr_t shm_va_base() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000120000ULL;
 #else
     return 0x10120000U;
@@ -19,7 +19,7 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
     if (off > 4096u || len > 4096u - off) return nullptr;
     if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * 4096u;
+        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * usr::kShmStride;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096u, 0, 240)) != 0) {
             return nullptr;
         }

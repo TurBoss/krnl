@@ -92,7 +92,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     info[p] = '\0';
 
     usr::ShmCache shm_cache{};
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     shm_cache.init(0x0000001000160000ULL);
 #else
     shm_cache.init(0x10160000U);

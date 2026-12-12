@@ -3355,7 +3355,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
             return abi::kErrNoMem;
         }
-        info.mmio_va = static_cast<uint64_t>(mmio_va);
+        info.mmio_va = static_cast<uint64_t>(mmio_va) +
+                       (static_cast<uint64_t>(g_boot->console_phys) & (static_cast<uint64_t>(g_boot->page_size) - 1ULL));
     }
     if (g_boot->console_io_port != 0) {
         g_hal->task_grant_io(&t->ctx);
@@ -4837,7 +4838,7 @@ int32_t handle_futex_wake(Task* t, const abi::Sqe& sqe) {
     return woken;
 }
 
-alignas(16) static uint8_t g_fork_page_buf[4096];
+alignas(16) static uint8_t g_fork_page_buf[kern::Pmm::kPageSize];
 
 int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_child_out) {
     *forked_child_out = nullptr;
@@ -4927,7 +4928,14 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
         const uint32_t mflags = base_flags != 0
                                     ? static_cast<uint32_t>(base_flags)
                                     : static_cast<uint32_t>(hal::kMapRead | hal::kMapWrite);
+#ifdef __sparc__
+        // SPARCv9 hardware register-window spills write directly to the user stack at TL=1;
+        // eagerly copy stack pages on fork() while keeping all data/heap/BSS pages zero-copy CoW.
+        const bool is_ring_page = (va == ring_pg0 || va == ring_pg1 ||
+                                   va >= g_boot->user_vbase + g_boot->user_vsize - 4u * page_sz);
+#else
         const bool is_ring_page = (va == ring_pg0 || va == ring_pg1);
+#endif
         if (is_ring_page) {
             // Eagerly copy only the IoRing page(s) so kernel CQE writes for parent & child stay isolated.
             const hal::PhysAddr cpa = g_pmm.alloc_page();
@@ -6609,24 +6617,30 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
         return false;
     }
 
-    // Allocate and map a private 8 KiB (2-page) user stack at the top of this task's address space.
-    const hal::PhysAddr stack_pa = g_pmm.alloc_page(), stack_pa2 = g_pmm.alloc_page();
-    if (stack_pa == 0 || stack_pa2 == 0) {
-        if (stack_pa != 0) g_pmm.free_page(stack_pa);
-        if (stack_pa2 != 0) g_pmm.free_page(stack_pa2);
-        g_hal->aspace_destroy(aspace);
-        return false;
-    }
-    g_hal->phys_zero(stack_pa, boot.page_size);
-    g_hal->phys_zero(stack_pa2, boot.page_size);
+    // Allocate and map private user stack at the top of this task's address space.
+    // SPARCv9 uses 192-byte register-window stack frames, so pre-map 4 pages (32 KiB) on __sparc__.
+#ifdef __sparc__
+    constexpr size_t kInitStackPages = 4;
+#else
+    constexpr size_t kInitStackPages = 2;
+#endif
+    hal::PhysAddr stack_pas[kInitStackPages]{};
+    hal::VirtAddr stack_vas[kInitStackPages]{};
     const hal::VirtAddr stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
-    const hal::VirtAddr stack_va2 = stack_va - boot.page_size;
-    if (!g_hal->aspace_map_page(aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite) ||
-        !g_hal->aspace_map_page(aspace, stack_va2, stack_pa2, hal::kMapRead | hal::kMapWrite)) {
-        g_pmm.free_page(stack_pa);
-        g_pmm.free_page(stack_pa2);
-        g_hal->aspace_destroy(aspace);
-        return false;
+    for (size_t sp = 0; sp < kInitStackPages; ++sp) {
+        stack_pas[sp] = g_pmm.alloc_page();
+        stack_vas[sp] = stack_va - static_cast<hal::VirtAddr>(sp * boot.page_size);
+        if (stack_pas[sp] == 0) {
+            for (size_t k = 0; k < sp; ++k) g_pmm.free_page(stack_pas[k]);
+            g_hal->aspace_destroy(aspace);
+            return false;
+        }
+        g_hal->phys_zero(stack_pas[sp], boot.page_size);
+        if (!g_hal->aspace_map_page(aspace, stack_vas[sp], stack_pas[sp], hal::kMapRead | hal::kMapWrite)) {
+            for (size_t k = 0; k <= sp; ++k) g_pmm.free_page(stack_pas[k]);
+            g_hal->aspace_destroy(aspace);
+            return false;
+        }
     }
 
     if (id >= g_next_task_id) g_next_task_id = id + 1;
@@ -6659,15 +6673,9 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
         t.owned_flags[t.owned_page_count] = loaded.flags[i];
         ++t.owned_page_count;
     }
-    if (t.owned_page_count < kMaxTaskPages) {
-        t.owned_pages[t.owned_page_count] = stack_pa;
-        t.owned_vas[t.owned_page_count] = stack_va;
-        t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
-        ++t.owned_page_count;
-    }
-    if (t.owned_page_count < kMaxTaskPages) {
-        t.owned_pages[t.owned_page_count] = stack_pa2;
-        t.owned_vas[t.owned_page_count] = stack_va2;
+    for (size_t sp = 0; sp < kInitStackPages && t.owned_page_count < kMaxTaskPages; ++sp) {
+        t.owned_pages[t.owned_page_count] = stack_pas[sp];
+        t.owned_vas[t.owned_page_count] = stack_vas[sp];
         t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
         ++t.owned_page_count;
     }

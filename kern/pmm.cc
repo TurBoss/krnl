@@ -53,7 +53,7 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count) {
             continue;
         }
         for (hal::PhysAddr p = start; p < end; p += kPageSize) {
-            uint64_t idx64 = (p - base_addr_) >> 12;
+            uint64_t idx64 = (p - base_addr_) >> kPageShift;
             if (idx64 >= kMaxPages) {
                 break;
             }
@@ -116,7 +116,7 @@ hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
 
 void Pmm::retain_page(hal::PhysAddr pa) {
     if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return;
-    uint64_t idx64 = (pa - base_addr_) >> 12;
+    uint64_t idx64 = (pa - base_addr_) >> kPageShift;
     if (idx64 >= managed_pages_) return;
     size_t idx = static_cast<size_t>(idx64);
     if (!is_free(idx) && refcnt_[idx] < 65535u) {
@@ -126,7 +126,7 @@ void Pmm::retain_page(hal::PhysAddr pa) {
 
 uint16_t Pmm::ref_count(hal::PhysAddr pa) const {
     if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return 0;
-    uint64_t idx64 = (pa - base_addr_) >> 12;
+    uint64_t idx64 = (pa - base_addr_) >> kPageShift;
     if (idx64 >= managed_pages_) return 0;
     size_t idx = static_cast<size_t>(idx64);
     return is_free(idx) ? 0 : refcnt_[idx];
@@ -136,7 +136,7 @@ void Pmm::free_page(hal::PhysAddr pa) {
     if (pa < base_addr_ || (pa & (kPageSize - 1)) != 0) {
         return;
     }
-    uint64_t idx64 = (pa - base_addr_) >> 12;
+    uint64_t idx64 = (pa - base_addr_) >> kPageShift;
     if (idx64 >= managed_pages_) {
         return;
     }

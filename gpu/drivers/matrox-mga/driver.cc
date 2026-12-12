@@ -73,7 +73,7 @@ inline uint8_t mga_dmareg(uintptr_t reg) {
 }
 
 uintptr_t mga_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x00000010001C0000ULL;
 #else
     return 0x101C0000U;

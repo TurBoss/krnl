@@ -45,7 +45,7 @@ inline void w32(uintptr_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t*>
 inline void mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 uintptr_t hid_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000110000ULL;
 #else
     return 0x10110000U;
