@@ -1018,9 +1018,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fs.mount();
 
     static constexpr char kExt2Root[] = "/ext2";
+    // op_flags=3: bit 0 = prefix mount, bit 1 = supports fused 1-IPC kReadFile/kWriteFile
     const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kExt2Root),
-                                                               sizeof(kExt2Root) - 1, 1, 102));
+                                                               sizeof(kExt2Root) - 1, 3, 102));
 
     abi::IpcMsg msg;
     for (;;) {
@@ -1032,6 +1033,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         int32_t reply_status = abi::kErrOk;
         const uint32_t op = msg.op;
+
+        const bool fused_ctl = (op == static_cast<uint32_t>(abi::OpCode::kWriteFile) &&
+                                msg.fid == 4 && msg.data[0] == '.' && msg.data[1] == 'c' &&
+                                msg.data[2] == 't' && msg.data[3] == 'l');
 
         if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             const char* rel = msg.data;
@@ -1214,8 +1219,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
             }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-            const uint32_t fid = msg.fid;
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite) || fused_ctl) {
+            const uint32_t fid = fused_ctl ? kCtlFid : msg.fid;
             if (fid == kCtlFid) {
                 const char* src = msg.data;
                 if (msg.shm_id != 0) {
@@ -1467,6 +1472,139 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
             if (fid > 0 && fid <= kMaxFids) g_fids[fid - 1].used = false;
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kReadFile)) {
+            const char* rel = msg.data;
+            const size_t rlen = msg.fid;
+            const uint32_t ino = fs.resolve_path(rel, rlen);
+            if (ino == 0) {
+                reply_status = abi::kErrNoEnt;
+            } else {
+                uint8_t ino_raw[128];
+                if (!fs.read_inode(ino, ino_raw)) {
+                    reply_status = abi::kErrNoEnt;
+                } else if ((rd_le16(ino_raw + 0) & 0xF000u) == 0x4000u) {
+                    reply_status = -21; // EISDIR
+                } else {
+                    char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+                    const uint32_t fsize = rd_le32(ino_raw + 4);
+                    size_t to_read = (fsize < msg.len) ? fsize : msg.len;
+                    size_t copied = 0;
+                    while (copied < to_read) {
+                        const uint32_t cur = static_cast<uint32_t>(copied);
+                        const uint32_t lbn = cur / fs.block_size;
+                        const uint32_t boff = cur % fs.block_size;
+                        size_t chunk = fs.block_size - boff;
+                        if (chunk > to_read - copied) chunk = to_read - copied;
+                        const uint32_t phys = fs.get_inode_block(ino_raw, lbn);
+                        const uint8_t* cblk = (phys != 0) ? fs.cache_get(phys) : nullptr;
+                        if (cblk && dst) {
+                            for (size_t i = 0; i < chunk; ++i) {
+                                dst[msg.shm_offset + copied + i] = static_cast<char>(cblk[boff + i]);
+                            }
+                        } else if (dst) {
+                            for (size_t i = 0; i < chunk; ++i) dst[msg.shm_offset + copied + i] = 0;
+                        }
+                        copied += chunk;
+                    }
+                    reply_status = static_cast<int32_t>(copied);
+                }
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kWriteFile)) {
+            const char* rel = msg.data;
+            const size_t rlen = msg.fid;
+            const uint32_t oflags = msg.file_offset;
+            uint32_t ino = fs.resolve_path(rel, rlen);
+            const bool existed = (ino != 0);
+            if (ino == 0 && (oflags & abi::kOpenCreate) != 0) {
+                uint32_t parent_ino = 0;
+                const char* leaf = nullptr;
+                size_t leaf_len = 0;
+                if (fs.resolve_parent(rel, rlen, &parent_ino, &leaf, &leaf_len)) {
+                    const uint32_t nino = fs.alloc_inode();
+                    if (nino != 0) {
+                        uint8_t raw[128]{};
+                        const uint32_t now = read_rtc_epoch(ring);
+                        wr_le16(raw + 0, 0x81A4u);
+                        wr_le32(raw + 8, now);
+                        wr_le32(raw + 12, now);
+                        wr_le32(raw + 16, now);
+                        wr_le16(raw + 26, 1u);
+                        if (fs.write_inode(nino, raw) &&
+                            fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 1u)) {
+                            ino = nino;
+                        } else {
+                            fs.free_inode(nino);
+                        }
+                    }
+                }
+            }
+            if (ino == 0) {
+                reply_status = abi::kErrNoEnt;
+            } else {
+                uint8_t ino_raw[128];
+                if (!fs.read_inode(ino, ino_raw)) {
+                    reply_status = abi::kErrNoEnt;
+                } else {
+                    const uint16_t pmode = rd_le16(ino_raw + 0);
+                    if (existed && (pmode & 0xF000u) == 0x8000u && (pmode & 0222u) == 0u) {
+                        reply_status = abi::kErrPerm;
+                    } else {
+                        if ((oflags & abi::kOpenTrunc) != 0 && (pmode & 0xF000u) == 0x8000u) {
+                            fs.free_inode_blocks(ino_raw);
+                        }
+                        const char* src = nullptr;
+                        if (msg.shm_id != 0) {
+                            const char* cbuf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+                            if (cbuf) src = cbuf + msg.shm_offset;
+                        }
+                        size_t written = 0;
+                        if (src != nullptr) {
+                            while (written < msg.len) {
+                                const uint32_t cur = static_cast<uint32_t>(written);
+                                const uint32_t lbn = cur / fs.block_size;
+                                const uint32_t boff = cur % fs.block_size;
+                                size_t chunk = fs.block_size - boff;
+                                if (chunk > msg.len - written) chunk = msg.len - written;
+                                uint32_t phys = fs.get_inode_block(ino_raw, lbn);
+                                bool is_new = false;
+                                if (phys == 0) {
+                                    phys = fs.alloc_block();
+                                    if (phys == 0 || !fs.set_inode_block(ino_raw, lbn, phys)) {
+                                        reply_status = abi::kErrNoMem;
+                                        break;
+                                    }
+                                    wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + fs.sec_per_blk);
+                                    is_new = true;
+                                }
+                                bool hit = false;
+                                const size_t slot = fs.cache_pick_slot(phys, &hit);
+                                uint8_t* cblk = reinterpret_cast<uint8_t*>(fs.shm_buf) + slot * 1024u;
+                                if (is_new) {
+                                    for (uint32_t k = 0; k < fs.block_size; ++k) cblk[k] = 0;
+                                } else if (!hit) {
+                                    fs.blk_io_direct_slot(false, phys, slot);
+                                }
+                                fs.cache_valid[slot] = true;
+                                fs.cache_blk[slot] = phys;
+                                fs.cache_age[slot] = ++fs.cache_clock;
+                                for (size_t i = 0; i < chunk; ++i) {
+                                    cblk[boff + i] = static_cast<uint8_t>(src[written + i]);
+                                }
+                                fs.blk_io_direct_slot(true, phys, slot);
+                                written += chunk;
+                            }
+                        }
+                        if (written > rd_le32(ino_raw + 4)) {
+                            wr_le32(ino_raw + 4, static_cast<uint32_t>(written));
+                        }
+                        const uint32_t now = read_rtc_epoch(ring);
+                        wr_le32(ino_raw + 12, now);
+                        wr_le32(ino_raw + 16, now);
+                        fs.write_inode(ino, ino_raw);
+                        if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(written);
+                    }
+                }
+            }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             uint32_t parent_ino = 0;
             const char* leaf = nullptr;

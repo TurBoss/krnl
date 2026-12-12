@@ -460,6 +460,7 @@ struct NamespaceBind {
 struct ServiceEndpoint {
     bool active;
     bool is_prefix;
+    bool supports_fused;
     uint32_t remote_cpu;
     char path[32];
     size_t path_len;
@@ -926,6 +927,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
             g_services[i].head = 0;
             g_services[i].tail = 0;
             g_services[i].is_prefix = (sqe.op_flags & 1u) != 0;
+            g_services[i].supports_fused = (sqe.op_flags & 2u) != 0;
             g_services[i].active = true;
             return static_cast<int32_t>(i);
         }
@@ -5044,6 +5046,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kFork:
         case abi::OpCode::kExec:
         case abi::OpCode::kSigReturn:
+        case abi::OpCode::kReadFile:
+        case abi::OpCode::kWriteFile:
             return abi::kErrNotImpl;
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
@@ -5154,6 +5158,116 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& raw_sqe, bool* should_resch
     return res;
 }
 
+// Fuses a 3-SQE linked open -> read/write(SHM) -> close chain into a single
+// OpCode::kReadFile / OpCode::kWriteFile IPC to any server advertising supports_fused.
+bool try_fused_file_batch(Task* t, const abi::Sqe& s0, const abi::Sqe& s1, const abi::Sqe& s2,
+                          int32_t* out_r0, int32_t* out_r1, int32_t* out_r2,
+                          bool* should_resched, bool* retry_in_place) {
+    *retry_in_place = false;
+    if (t->chain_failed) return false;
+    if (static_cast<abi::OpCode>(s0.opcode) != abi::OpCode::kOpen ||
+        (s0.flags & abi::kSqeFlagLink) == 0 || (s0.flags & abi::kSqeFlagLastFd) != 0) {
+        return false;
+    }
+    const auto op1 = static_cast<abi::OpCode>(s1.opcode);
+    const uint8_t need1 = abi::kSqeFlagShm | abi::kSqeFlagLink | abi::kSqeFlagLastFd;
+    if ((op1 != abi::OpCode::kRead && op1 != abi::OpCode::kWrite) || (s1.flags & need1) != need1) {
+        return false;
+    }
+    if (static_cast<abi::OpCode>(s2.opcode) != abi::OpCode::kClose ||
+        (s2.flags & abi::kSqeFlagLastFd) == 0 || (s2.flags & abi::kSqeFlagLink) != 0) {
+        return false;
+    }
+    const auto fused_op = (op1 == abi::OpCode::kRead) ? abi::OpCode::kReadFile : abi::OpCode::kWriteFile;
+    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(fused_op)) {
+        t->pending_ipc_done = false;
+        t->pending_ipc_op = 0;
+        const int32_t st = t->pending_ipc_status;
+        if (st >= 0) {
+            *out_r0 = 0;
+            *out_r1 = st;
+            *out_r2 = 0;
+        } else {
+            *out_r0 = st;
+            *out_r1 = st;
+            *out_r2 = st;
+        }
+        return true;
+    }
+    if (s0.len == 0 || s0.len > 64) return false;
+    char raw_path[65];
+    if (!g_hal->copy_from_user(raw_path, static_cast<hal::VirtAddr>(s0.addr), s0.len)) return false;
+    raw_path[s0.len] = '\0';
+    char norm_path[64];
+    size_t resolved_len = 0;
+    if (!resolve_task_path(t, raw_path, s0.len, norm_path, &resolved_len)) return false;
+
+    int32_t best_svc = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < kMaxServices; ++i) {
+        if (g_services[i].active && g_services[i].is_prefix && g_services[i].supports_fused &&
+            g_services[i].remote_cpu == 0 && g_services[i].path_len > best_len &&
+            (prefix_matches(norm_path, resolved_len, g_services[i].path, g_services[i].path_len) ||
+             str_eq(norm_path, resolved_len, g_services[i].path))) {
+            best_svc = static_cast<int32_t>(i);
+            best_len = g_services[i].path_len;
+        }
+    }
+    if (best_svc < 0) return false;
+
+    const uint32_t shm_id = static_cast<uint32_t>(s1.aux[0]);
+    if (!validate_shm_range(shm_id, s1.offset, s1.len)) return false;
+
+    ServiceEndpoint& svc = g_services[best_svc];
+    if (svc.tail - svc.head >= kServiceQueueCap) {
+        *should_resched = true;
+        *retry_in_place = true;
+        return true;
+    }
+
+    const char* rel = norm_path + svc.path_len;
+    size_t rel_len = resolved_len - svc.path_len;
+    if (rel_len > 0 && rel[0] == '/') {
+        ++rel;
+        --rel_len;
+    }
+    if (rel_len >= sizeof(abi::IpcMsg::data)) return false;
+
+    svc.last_client_slot = g_current_idx;
+    shm_grant(svc.owner_task_idx, shm_id);
+
+    abi::IpcMsg msg{};
+    msg.req_id = g_next_req_id++;
+    msg.client_id = t->id;
+    msg.client_uid = t->uid;
+    msg.client_gid = t->gid;
+    msg.op = static_cast<uint32_t>(fused_op);
+    msg.len = s1.len;
+    msg.shm_id = shm_id;
+    msg.shm_offset = static_cast<uint32_t>(s1.offset);
+    msg.file_offset = s0.op_flags;
+    msg.fid = static_cast<uint32_t>(rel_len);
+    for (size_t k = 0; k < rel_len; ++k) msg.data[k] = rel[k];
+    msg.data[rel_len] = '\0';
+
+    svc.queue[svc.tail % kServiceQueueCap] = msg;
+    ++svc.tail;
+    wake_service_waiters(static_cast<uint32_t>(best_svc));
+
+    t->state = TaskState::kBlocked;
+    t->blocked_svc_idx = -1;
+    t->blocked_req_id = msg.req_id;
+    t->blocked_req_owner = svc.owner_task_idx;
+    t->blocked_needs_reply = true;
+    t->blocked_xcore = false;
+    t->pending_ipc_done = false;
+    t->pending_ipc_op = static_cast<uint8_t>(fused_op);
+    t->pending_ipc_svc = static_cast<uint8_t>(best_svc);
+    *should_resched = true;
+    *retry_in_place = true;
+    return true;
+}
+
 intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     Task* t = current_task();
 
@@ -5167,6 +5281,25 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         Task* forked_child = nullptr;
         uint32_t fork_cq_idx = 0;
         while (k_ring->sq_head != k_ring->sq_tail && !should_resched) {
+            if (static_cast<uint32_t>(k_ring->sq_tail - k_ring->sq_head) >= 3u) {
+                const abi::Sqe s0 = k_ring->sq[k_ring->sq_head & k_ring->mask];
+                const abi::Sqe s1 = k_ring->sq[(k_ring->sq_head + 1u) & k_ring->mask];
+                const abi::Sqe s2 = k_ring->sq[(k_ring->sq_head + 2u) & k_ring->mask];
+                int32_t r0 = 0, r1 = 0, r2 = 0;
+                bool retry_batch = false;
+                if (try_fused_file_batch(t, s0, s1, s2, &r0, &r1, &r2, &should_resched, &retry_batch)) {
+                    if (retry_batch) break;
+                    k_ring->cq[k_ring->cq_tail & k_ring->mask] = abi::Cqe{.user_data = s0.user_data, .result = r0, .flags = 0};
+                    ++k_ring->cq_tail;
+                    k_ring->cq[k_ring->cq_tail & k_ring->mask] = abi::Cqe{.user_data = s1.user_data, .result = r1, .flags = 0};
+                    ++k_ring->cq_tail;
+                    k_ring->cq[k_ring->cq_tail & k_ring->mask] = abi::Cqe{.user_data = s2.user_data, .result = r2, .flags = 0};
+                    ++k_ring->cq_tail;
+                    k_ring->sq_head += 3u;
+                    processed += 3u;
+                    continue;
+                }
+            }
             const abi::Sqe sqe = k_ring->sq[k_ring->sq_head & k_ring->mask];
             ++k_ring->sq_head;
 
@@ -5289,6 +5422,23 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     uint32_t fork_local_idx = 0;
 
     for (uint32_t i = 0; i < pending && !should_resched; ++i) {
+        if (i + 3u <= pending) {
+            int32_t r0 = 0, r1 = 0, r2 = 0;
+            bool retry_batch = false;
+            if (try_fused_file_batch(t, sq_local[i], sq_local[i + 1u], sq_local[i + 2u],
+                                     &r0, &r1, &r2, &should_resched, &retry_batch)) {
+                if (retry_batch) break;
+                cq_local[processed++] = abi::Cqe{.user_data = sq_local[i].user_data, .result = r0, .flags = 0};
+                ++hdr.cq_tail;
+                cq_local[processed++] = abi::Cqe{.user_data = sq_local[i + 1u].user_data, .result = r1, .flags = 0};
+                ++hdr.cq_tail;
+                cq_local[processed++] = abi::Cqe{.user_data = sq_local[i + 2u].user_data, .result = r2, .flags = 0};
+                ++hdr.cq_tail;
+                hdr.sq_head += 3u;
+                i += 2u;
+                continue;
+            }
+        }
         const abi::Sqe& sqe = sq_local[i];
         ++hdr.sq_head;
 
