@@ -180,6 +180,19 @@ constexpr uint16_t kPciDevIntelG33         = 0x29C2u; // Intel G33/G31 (Gen3 GMA
 constexpr uint16_t kPciDevIntelQ33         = 0x29D2u; // Intel Q33 (Gen3 GMA 3100)
 constexpr uint16_t kPciDevIntelPnvD        = 0xA001u; // Intel Pineview Desktop (Gen3 GMA 3150)
 constexpr uint16_t kPciDevIntelPnvM        = 0xA011u; // Intel Pineview Mobile (Gen3 GMA 3150)
+constexpr uint16_t kPciDevIntelI946GZ      = 0x2972u; // Intel 946GZ (Gen4 GMA 3000)
+constexpr uint16_t kPciDevIntelG35         = 0x2982u; // Intel G35 (Gen4 GMA X3500)
+constexpr uint16_t kPciDevIntelQ965        = 0x2992u; // Intel Q965/Q963 (Gen4 GMA 3000)
+constexpr uint16_t kPciDevIntelG965        = 0x29A2u; // Intel G965 (Gen4 GMA X3000)
+constexpr uint16_t kPciDevIntelGM965       = 0x2A02u; // Intel GM965/GL960 (Gen4 GMA X3100)
+constexpr uint16_t kPciDevIntelGME965      = 0x2A12u; // Intel GME965/GLE960 (Gen4 GMA X3100)
+constexpr uint16_t kPciDevIntelGM45        = 0x2A42u; // Intel GM45/GS45/GL40 (Gen4.5 GMA 4500MHD)
+constexpr uint16_t kPciDevIntelEgl         = 0x2E02u; // Intel Eaglelake IGD (Gen4.5)
+constexpr uint16_t kPciDevIntelQ45         = 0x2E12u; // Intel Q45/Q43 (Gen4.5 GMA 4500)
+constexpr uint16_t kPciDevIntelG45         = 0x2E22u; // Intel G45/G43 (Gen4.5 GMA X4500HD)
+constexpr uint16_t kPciDevIntelG41         = 0x2E32u; // Intel G41 (Gen4.5 GMA X4500)
+constexpr uint16_t kPciDevIntelB43         = 0x2E42u; // Intel B43 (Gen4.5 GMA 4500)
+constexpr uint16_t kPciDevIntelB43Rev      = 0x2E92u; // Intel B43 rev (Gen4.5 GMA 4500)
 constexpr uint16_t kPciDevAppleUniNorth    = 0x001Fu;
 constexpr uint16_t kPciDevAppleUniNorth2   = 0x0020u;
 constexpr uint16_t kPciDevAppleSungem      = 0x0021u;
@@ -224,6 +237,19 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevIntelPiix3Ide:  return "piix3-ide";
             case kPciDevIntelPiix4Acpi: return "piix4-acpi";
             case kPciDevIntelIch9Ahci:  return "ich9-ahci";
+            case kPciDevIntelI946GZ:
+            case kPciDevIntelG35:
+            case kPciDevIntelQ965:
+            case kPciDevIntelG965:
+            case kPciDevIntelGM965:
+            case kPciDevIntelGME965:    return "intel-i965";
+            case kPciDevIntelGM45:
+            case kPciDevIntelEgl:
+            case kPciDevIntelQ45:
+            case kPciDevIntelG45:
+            case kPciDevIntelG41:
+            case kPciDevIntelB43:
+            case kPciDevIntelB43Rev:    return "intel-g45";
             default: break;
         }
     }
