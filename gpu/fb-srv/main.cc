@@ -526,7 +526,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (op == abi::GpuCmdOp::k3dDrawTrisZ && words >= 3u) {
             SurfaceView dst{}, zbuf{};
             const uint32_t tri_cnt = arg(2);
-            const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
+            const bool want_z = ((cctx.state_flags & (abi::k3dStateDepthTest | abi::k3dStateStencilTest)) != 0u) &&
                                 cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             const gpu::core::util::SwRasterState rs{
@@ -619,7 +619,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (op == abi::GpuCmdOp::k3dDrawTexTrisZ && words >= 4u) {
             SurfaceView dst{}, tex{}, zbuf{};
             const uint32_t tri_cnt = arg(3);
-            const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
+            const bool want_z = ((cctx.state_flags & (abi::k3dStateDepthTest | abi::k3dStateStencilTest)) != 0u) &&
                                 cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             const gpu::core::util::SwRasterState rs{
@@ -661,7 +661,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView dst{}, tex0{}, tex1{}, zbuf{};
             const uint32_t tex1_fl = arg(4);
             const uint32_t tri_cnt = arg(5);
-            const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
+            const bool want_z = ((cctx.state_flags & (abi::k3dStateDepthTest | abi::k3dStateStencilTest)) != 0u) &&
                                 cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 27u <= static_cast<uint64_t>(words - 6u) &&
@@ -686,7 +686,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (op == abi::GpuCmdOp::k3dDrawTexTrisF && words >= 4u) {
             SurfaceView dst{}, tex{}, zbuf{};
             const uint32_t tri_cnt = arg(3);
-            const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
+            const bool want_z = ((cctx.state_flags & (abi::k3dStateDepthTest | abi::k3dStateStencilTest)) != 0u) &&
                                 cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 24u <= static_cast<uint64_t>(words - 4u) &&
@@ -705,7 +705,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView dst{}, tex0{}, tex1{}, zbuf{};
             const uint32_t tex1_fl = arg(4);
             const uint32_t tri_cnt = arg(5);
-            const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
+            const bool want_z = ((cctx.state_flags & (abi::k3dStateDepthTest | abi::k3dStateStencilTest)) != 0u) &&
                                 cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 30u <= static_cast<uint64_t>(words - 6u) &&

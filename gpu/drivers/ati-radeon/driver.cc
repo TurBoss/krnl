@@ -253,7 +253,7 @@ constexpr uint32_t kBlendCtlAdd           = 0u << 18;
 constexpr uint32_t kBlendCtlBlend         = 3u << 18; // A * C + (1 - A) * B
 constexpr uint32_t kScale1x               = 0u << 21;
 constexpr uint32_t kScale2x               = 1u << 21;
-constexpr uint32_t kClampTx               = 1u << 25;
+constexpr uint32_t kClampTx               = 1u << 23;
 
 constexpr uint32_t kAArgZero              = 0u;
 constexpr uint32_t kAArgCurrentAlpha      = 1u;
