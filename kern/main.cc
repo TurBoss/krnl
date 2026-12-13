@@ -3261,7 +3261,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args env cwd meminfo top uptime cpuinfo cputopo cmdline";
+            out += "ps mounts args env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -3273,7 +3273,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             if (!out.empty()) out += ' ';
-            out += "ticks time bus klog rtc pci acpi dt isa null zero";
+            out += "ticks time bus klog rtc pci acpi dt isa null zero urandom power";
             if (abi::atomic_load_acq(&g_core1_online) != 0) out += " remote";
         } else if (fd.server_fid == 3) { // /net
             list_svc_prefix("/net", 4);
