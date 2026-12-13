@@ -171,6 +171,28 @@ void ioapic_set_redir(uint32_t gsi, uint8_t vector, bool masked, bool level_low)
 hal::AcpiInfo g_acpi{};
 hal::HpetState g_hpet{};
 
+// Patched by bzImage packager: [0]="KRNLBZ64" magic, [1]=bss_start, [2]=bss_end, [3]=image_end
+extern "C" volatile uint64_t g_bz_meta[4] = {
+    0x4B524E4C425A3634ULL, 0ULL, 0ULL, 0ULL,
+};
+
+void init_acpi_from_rsdp(uint64_t rsdp_pa) {
+    if (rsdp_pa == 0) return;
+    if (!hal::acpi_parse_tables(rsdp_pa, 0x1000000000ULL, g_acpi)) return;
+    g_acpi_lapic_addr   = g_acpi.lapic_base;
+    g_ioapic_base       = g_acpi.ioapic_base;
+    g_pcie_ecam_base    = g_acpi.ecam_base;
+    g_pcie_ecam_end_bus = g_acpi.ecam_end_bus;
+    g_acpi_cpu_count    = g_acpi.cpu_count;
+    for (uint32_t i = 0; i < g_acpi.cpu_count && i < hal::kMaxCpus; ++i) {
+        g_acpi_cpu_apic_ids[i] = g_acpi.apic_ids[i];
+    }
+    for (uint32_t irq = 0; irq < 16u; ++irq) {
+        g_irq_to_gsi[irq]    = g_acpi.iso_gsi[irq];
+        g_irq_level_low[irq] = ((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu);
+    }
+}
+
 void probe_acpi_madt(EfiSystemTable* st) {
     if (!st || !st->configuration_table || st->number_of_table_entries == 0) return;
     static constexpr EfiGuid kAcpi20Guid = {
@@ -195,20 +217,7 @@ void probe_acpi_madt(EfiSystemTable* st) {
             rsdp_pa = reinterpret_cast<uint64_t>(tbls[i].vendor_table);
         }
     }
-    if (rsdp_pa == 0) return;
-    if (!hal::acpi_parse_tables(rsdp_pa, 0x1000000000ULL, g_acpi)) return;
-    g_acpi_lapic_addr   = g_acpi.lapic_base;
-    g_ioapic_base       = g_acpi.ioapic_base;
-    g_pcie_ecam_base    = g_acpi.ecam_base;
-    g_pcie_ecam_end_bus = g_acpi.ecam_end_bus;
-    g_acpi_cpu_count    = g_acpi.cpu_count;
-    for (uint32_t i = 0; i < g_acpi.cpu_count && i < hal::kMaxCpus; ++i) {
-        g_acpi_cpu_apic_ids[i] = g_acpi.apic_ids[i];
-    }
-    for (uint32_t irq = 0; irq < 16u; ++irq) {
-        g_irq_to_gsi[irq]    = g_acpi.iso_gsi[irq];
-        g_irq_level_low[irq] = ((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu);
-    }
+    init_acpi_from_rsdp(rsdp_pa);
 }
 
 void init_ioapic() {
@@ -1491,10 +1500,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     halt();
 }
 
-extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_table) {
-    probe_uefi_gop(system_table);
-    probe_acpi_madt(system_table);
-    exit_uefi_boot_services(image_handle, system_table);
+[[noreturn]] void boot_common(const char* platform_name, hal::PhysAddr platform_blob) {
     asm volatile("cli");
 
     serial_init();
@@ -1615,7 +1621,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
         .boot_cpu_id = 0,
         .page_size = 4096,
-        .platform_blob = reinterpret_cast<hal::PhysAddr>(system_table),
+        .platform_blob = platform_blob,
         .timer_freq_hz = g_hpet.active ? g_hpet.freq_hz : kPitBaseHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
@@ -1636,7 +1642,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .blk_irq = 0,
         .net_irq = 0,
         .arch_name = "x86_64",
-        .platform_name = "efi",
+        .platform_name = platform_name,
         .fb_phys = g_gop_fb_phys,
         .fb_width = g_gop_fb_w,
         .fb_height = g_gop_fb_h,
@@ -1659,4 +1665,131 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     };
 
     kern_main(ops, boot);
+}
+
+extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_table) {
+    probe_uefi_gop(system_table);
+    probe_acpi_madt(system_table);
+    exit_uefi_boot_services(image_handle, system_table);
+    boot_common("efi", reinterpret_cast<hal::PhysAddr>(system_table));
+}
+
+extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t boot_params_pa) {
+    const uint64_t kern_end = (g_bz_meta[3] > 0x100000ULL)
+        ? ((g_bz_meta[3] + 0xFFFFFu) & ~0xFFFFFu)
+        : 0x02000000ULL;
+
+    auto add_usable = [&](uint64_t base, uint64_t size) {
+        if (size == 0ULL || g_mem_region_count >= hal::kMaxMemRegions) return;
+        uint64_t end = base + size;
+        if (end < base) end = 0x1000000000ULL;
+        if (end > 0x1000000000ULL) end = 0x1000000000ULL;
+        if (base < kern_end) base = kern_end;
+        base = (base + 4095ULL) & ~4095ULL;
+        end  = end & ~4095ULL;
+        if (end <= base) return;
+        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
+            .base = base,
+            .size = end - base,
+            .kind = hal::kMemUsable,
+            .reserved = 0,
+        };
+    };
+
+    g_mem_region_count = 0;
+    uint64_t rsdp_pa = 0ULL;
+
+    if (mb_magic == 0x2BADB002u && mb_info_pa != 0u) {
+        // Real-mode bzimage_setup.S handoff: Multiboot1 info at mb_info_pa
+        const auto* mb = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mb_info_pa));
+        auto rd16 = [](const uint8_t* p, size_t off) -> uint16_t {
+            return static_cast<uint16_t>(p[off]) | (static_cast<uint16_t>(p[off + 1]) << 8);
+        };
+        auto rd32 = [](const uint8_t* p, size_t off) -> uint32_t {
+            return static_cast<uint32_t>(p[off]) | (static_cast<uint32_t>(p[off + 1]) << 8) |
+                   (static_cast<uint32_t>(p[off + 2]) << 16) | (static_cast<uint32_t>(p[off + 3]) << 24);
+        };
+        const uint32_t flags = rd32(mb, 0x00);
+        if ((flags & (1u << 6)) != 0u) {
+            const uint32_t mmap_len  = rd32(mb, 0x2C);
+            const uint32_t mmap_addr = rd32(mb, 0x30);
+            uint32_t off = 0;
+            while (off + 24u <= mmap_len) {
+                const auto* e = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mmap_addr + off));
+                const uint32_t esz = rd32(e, 0);
+                const uint64_t base = static_cast<uint64_t>(rd32(e, 4)) | (static_cast<uint64_t>(rd32(e, 8)) << 32);
+                const uint64_t size = static_cast<uint64_t>(rd32(e, 12)) | (static_cast<uint64_t>(rd32(e, 16)) << 32);
+                const uint32_t type = rd32(e, 20);
+                if (type == 1u) add_usable(base, size);
+                off += (esz >= 20u) ? (esz + 4u) : 24u;
+            }
+        }
+        if ((flags & (1u << 11)) != 0u) {
+            const uint32_t vbe_pa = rd32(mb, 0x4C);
+            if (vbe_pa != 0u) {
+                const auto* vbe = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(vbe_pa));
+                const uint32_t pitch = rd16(vbe, 0x10);
+                const uint32_t w     = rd16(vbe, 0x12);
+                const uint32_t h     = rd16(vbe, 0x14);
+                const uint32_t bpp   = vbe[0x19];
+                const uint32_t fb_pa = rd32(vbe, 0x28);
+                if (fb_pa != 0u && w > 0u && h > 0u && bpp == 32u && pitch >= w * 4u) {
+                    g_gop_fb_phys  = fb_pa;
+                    g_gop_fb_w     = w;
+                    g_gop_fb_h     = h;
+                    g_gop_fb_pitch = pitch;
+                    g_gop_fb_bpp   = bpp;
+                }
+            }
+        }
+    } else if (boot_params_pa != 0u) {
+        // Direct 32-bit Linux boot protocol handoff (GRUB/kexec): boot_params at boot_params_pa
+        const auto* bp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(boot_params_pa));
+        auto rd16 = [bp](size_t off) -> uint16_t {
+            return static_cast<uint16_t>(bp[off]) | (static_cast<uint16_t>(bp[off + 1]) << 8);
+        };
+        auto rd32 = [bp](size_t off) -> uint32_t {
+            return static_cast<uint32_t>(bp[off]) | (static_cast<uint32_t>(bp[off + 1]) << 8) |
+                   (static_cast<uint32_t>(bp[off + 2]) << 16) | (static_cast<uint32_t>(bp[off + 3]) << 24);
+        };
+        auto rd64 = [&](size_t off) -> uint64_t {
+            return static_cast<uint64_t>(rd32(off)) | (static_cast<uint64_t>(rd32(off + 4)) << 32);
+        };
+
+        const uint8_t is_vga = bp[0x0F];
+        if (is_vga == 0x23u || is_vga == 0x70u) {
+            const uint32_t w = rd16(0x12);
+            const uint32_t h = rd16(0x14);
+            const uint32_t bpp = rd16(0x16);
+            const uint32_t pitch = rd16(0x24);
+            const uint64_t fb_lo = rd32(0x18);
+            const uint64_t fb_hi = (rd32(0x36) & 2u) ? static_cast<uint64_t>(rd32(0x3A)) : 0ULL;
+            const uint64_t fb_pa = fb_lo | (fb_hi << 32);
+            if (fb_pa != 0ULL && w > 0u && h > 0u && bpp == 32u && pitch >= w * 4u) {
+                g_gop_fb_phys  = fb_pa;
+                g_gop_fb_w     = w;
+                g_gop_fb_h     = h;
+                g_gop_fb_pitch = pitch;
+                g_gop_fb_bpp   = bpp;
+            }
+        }
+
+        const uint32_t e820_n = bp[0x1E8];
+        const uint32_t max_n = (e820_n < 128u) ? e820_n : 128u;
+        for (uint32_t i = 0; i < max_n; ++i) {
+            const size_t eoff = 0x2D0u + static_cast<size_t>(i) * 20u;
+            if (rd32(eoff + 16u) == 1u) add_usable(rd64(eoff), rd64(eoff + 8u));
+        }
+
+        rsdp_pa = rd64(0x070);
+    }
+
+    if (rsdp_pa == 0ULL) rsdp_pa = hal::acpi_find_rsdp_bios();
+    init_acpi_from_rsdp(rsdp_pa);
+
+    if (g_mem_region_count == 0) {
+        add_usable(kern_end, (0x08000000ULL > kern_end) ? (0x08000000ULL - kern_end) : 0x04000000ULL);
+    }
+
+    boot_common("bzimage", static_cast<hal::PhysAddr>(mb_magic == 0x2BADB002u ? mb_info_pa : boot_params_pa));
 }

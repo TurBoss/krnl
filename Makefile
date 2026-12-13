@@ -346,11 +346,27 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
-all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
+all: $(TARGET) $(BUILD_DIR)/krnl.bzImage $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB)
 	@mkdir -p $(dir $@)
 	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(HAL_OBJS) $(KERN_LIB)
+
+$(BUILD_DIR)/hal/bzimage_setup.bin: hal/x86/pc-bios/bzimage_setup.S
+	@mkdir -p $(dir $@)
+	$(AS) --target=i686-unknown-none-elf -march=i686 -ffreestanding -c $< -o $(BUILD_DIR)/hal/bzimage_setup.o
+	$(LD) -m elf_i386 --image-base=0x0 --oformat binary -Ttext 0x0 -o $@ $(BUILD_DIR)/hal/bzimage_setup.o
+
+$(BUILD_DIR)/hal/bzimage_entry.o: $(HAL_DIR)/bzimage_entry.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/krnl_bz.pe: $(BUILD_DIR)/hal/bzimage_entry.o $(HAL_OBJS) $(KERN_LIB)
+	@mkdir -p $(dir $@)
+	$(LLDLINK) /subsystem:native /entry:bzimage_entry_32 /base:0x100000 /fixed /nodefaultlib /opt:ref /out:$@ $(BUILD_DIR)/hal/bzimage_entry.o $(HAL_OBJS) $(KERN_LIB)
+
+$(BUILD_DIR)/krnl.bzImage: $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl_bz.pe scripts/mk_bzimage64.py
+	python3 scripts/mk_bzimage64.py $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl_bz.pe $@
 
 run: $(TARGET) $(DISK_IMG)
 	@rm -f $(ESP_DIR)/NvVars
