@@ -145,50 +145,52 @@ public:
     String& operator+=(const char* s) { append(s); return *this; }
     String& operator+=(const String& other) { append(other); return *this; }
 
-    void append_uint(uint64_t v) {
+    void append_uint(uint64_t v, size_t min_width = 0, char pad = ' ') {
         char tmp[24];
         size_t n = 0;
         if (v == 0) {
-            push_back('0');
-            return;
-        }
-        // Avoid __udivdi3/__umoddi3 on 32-bit freestanding targets.
-        while (v > 0xFFFFFFFFULL) {
-            uint64_t q = 0;
-            uint32_t rem = 0;
-            for (int bit = 63; bit >= 0; --bit) {
-                rem = (rem << 1) | static_cast<uint32_t>((v >> bit) & 1u);
-                if (rem >= 10u) {
-                    rem -= 10u;
-                    q |= (1ULL << bit);
+            tmp[n++] = '0';
+        } else {
+            // Avoid __udivdi3/__umoddi3 on 32-bit freestanding targets.
+            while (v > 0xFFFFFFFFULL) {
+                uint64_t q = 0;
+                uint32_t rem = 0;
+                for (int bit = 63; bit >= 0; --bit) {
+                    rem = (rem << 1) | static_cast<uint32_t>((v >> bit) & 1u);
+                    if (rem >= 10u) {
+                        rem -= 10u;
+                        q |= (1ULL << bit);
+                    }
                 }
+                tmp[n++] = static_cast<char>('0' + rem);
+                v = q;
             }
-            tmp[n++] = static_cast<char>('0' + rem);
-            v = q;
+            uint32_t v32 = static_cast<uint32_t>(v);
+            while (v32 > 0) {
+                tmp[n++] = static_cast<char>('0' + (v32 % 10u));
+                v32 /= 10u;
+            }
+            for (size_t i = 0; i < n / 2; ++i) {
+                const char t = tmp[i];
+                tmp[i] = tmp[n - 1 - i];
+                tmp[n - 1 - i] = t;
+            }
         }
-        uint32_t v32 = static_cast<uint32_t>(v);
-        while (v32 > 0) {
-            tmp[n++] = static_cast<char>('0' + (v32 % 10u));
-            v32 /= 10u;
-        }
-        for (size_t i = 0; i < n / 2; ++i) {
-            const char t = tmp[i];
-            tmp[i] = tmp[n - 1 - i];
-            tmp[n - 1 - i] = t;
-        }
+        while (n < min_width) { push_back(pad); --min_width; }
         append(tmp, n);
     }
 
-    void append_int(int64_t v) {
+    void append_int(int64_t v, size_t min_width = 0, char pad = ' ') {
         if (v < 0) {
             push_back('-');
-            append_uint(static_cast<uint64_t>(-(v + 1)) + 1u);
+            if (min_width > 0) --min_width;
+            append_uint(static_cast<uint64_t>(-(v + 1)) + 1u, min_width, pad);
         } else {
-            append_uint(static_cast<uint64_t>(v));
+            append_uint(static_cast<uint64_t>(v), min_width, pad);
         }
     }
 
-    void append_hex(uint64_t v, bool with_prefix = true) {
+    void append_hex(uint64_t v, bool with_prefix = true, size_t min_width = 0, char pad = '0') {
         static constexpr char kHex[] = "0123456789abcdef";
         if (with_prefix) append("0x", 2);
         char tmp[16];
@@ -201,10 +203,12 @@ public:
                 started = true;
             }
         }
+        while (n < min_width) { push_back(pad); --min_width; }
         append(tmp, n);
     }
 
-    // Minimal printf-style formatter: %s, %c, %u, %d, %x, %lu/%llu, %ld/%lld, %lx/%llx, %p, %%.
+    // Minimal printf-style formatter: %s, %c, %u, %d, %x, %lu/%llu, %ld/%lld, %lx/%llx, %p, %%,
+    // with optional width and '0' zero-padding (e.g. %02u, %04x, %08x).
     void fmt(const char* pattern, ...) {
         if (!pattern) return;
         va_list ap;
@@ -220,6 +224,13 @@ public:
                 push_back('%');
                 continue;
             }
+            char pad = ' ';
+            if (pattern[i] == '0') { pad = '0'; ++i; }
+            size_t width = 0;
+            while (pattern[i] >= '0' && pattern[i] <= '9') {
+                width = width * 10u + static_cast<size_t>(pattern[i] - '0');
+                ++i;
+            }
             int lcount = 0;
             while (pattern[i] == 'l') { ++lcount; ++i; }
             if (pattern[i] == '\0') break;
@@ -234,25 +245,25 @@ public:
                     break;
                 }
                 case 'u': {
-                    if (lcount >= 2) append_uint(va_arg(ap, unsigned long long));
-                    else if (lcount == 1) append_uint(va_arg(ap, unsigned long));
-                    else append_uint(va_arg(ap, unsigned int));
+                    if (lcount >= 2) append_uint(va_arg(ap, unsigned long long), width, pad);
+                    else if (lcount == 1) append_uint(va_arg(ap, unsigned long), width, pad);
+                    else append_uint(va_arg(ap, unsigned int), width, pad);
                     break;
                 }
                 case 'd': {
-                    if (lcount >= 2) append_int(va_arg(ap, long long));
-                    else if (lcount == 1) append_int(va_arg(ap, long));
-                    else append_int(va_arg(ap, int));
+                    if (lcount >= 2) append_int(va_arg(ap, long long), width, pad);
+                    else if (lcount == 1) append_int(va_arg(ap, long), width, pad);
+                    else append_int(va_arg(ap, int), width, pad);
                     break;
                 }
                 case 'x': {
-                    if (lcount >= 2) append_hex(va_arg(ap, unsigned long long), false);
-                    else if (lcount == 1) append_hex(va_arg(ap, unsigned long), false);
-                    else append_hex(va_arg(ap, unsigned int), false);
+                    if (lcount >= 2) append_hex(va_arg(ap, unsigned long long), false, width, pad);
+                    else if (lcount == 1) append_hex(va_arg(ap, unsigned long), false, width, pad);
+                    else append_hex(va_arg(ap, unsigned int), false, width, pad);
                     break;
                 }
                 case 'p': {
-                    append_hex(reinterpret_cast<uintptr_t>(va_arg(ap, const void*)), true);
+                    append_hex(reinterpret_cast<uintptr_t>(va_arg(ap, const void*)), true, width, pad);
                     break;
                 }
                 default:

@@ -2239,82 +2239,43 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kProcFds) {
         Task* target = find_task_by_id(fd.server_fid);
         if (!target) return abi::kErrNoEnt;
-        char buf[192];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
+        kern::String out;
         for (size_t i = 0; i < kMaxFds; ++i) {
-            if (target->fds[i].kind == FdKind::kNone) continue;
-            if (pos > 0) putc(' ');
-            putc(static_cast<char>('0' + i));
-            putc(':');
             const FdKind k = target->fds[i].kind;
+            if (k == FdKind::kNone) continue;
+            if (!out.empty()) out += ' ';
+            out.fmt("%u:", static_cast<unsigned int>(i));
             if (k == FdKind::kService && target->fds[i].service_idx < kMaxServices) {
-                puts("svc(");
-                puts(g_services[target->fds[i].service_idx].path);
-                putc(')');
-            } else if (k == FdKind::kTicks) { puts("ticks"); }
-            else if (k == FdKind::kPipeRead) { puts("pipe-r"); }
-            else if (k == FdKind::kPipeWrite) { puts("pipe-w"); }
-            else if (k == FdKind::kSocket) { puts("sock"); }
-            else { puts("vfs"); }
+                out.fmt("svc(%s)", g_services[target->fds[i].service_idx].path);
+            } else if (k == FdKind::kTicks) { out += "ticks"; }
+            else if (k == FdKind::kPipeRead) { out += "pipe-r"; }
+            else if (k == FdKind::kPipeWrite) { out += "pipe-w"; }
+            else if (k == FdKind::kSocket) { out += "sock"; }
+            else { out += "vfs"; }
         }
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcTop) {
-        char buf[512];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto putu = [&](uint32_t v) {
-            char tmp[12];
-            size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
-            while (n > 0) putc(tmp[--n]);
-        };
+        kern::String out;
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kUnused || g_tasks[i].state == TaskState::kExited) continue;
-            if (pos > 0) putc(' ');
+            if (!out.empty()) out += ' ';
             uint32_t nfd = 0;
             for (size_t f = 0; f < kMaxFds; ++f) {
                 if (g_tasks[i].fds[f].kind != FdKind::kNone) ++nfd;
             }
-            putc('#'); putu(g_tasks[i].id);
-            putc(':'); puts(g_tasks[i].name);
-            putc('(');
-            putc(g_tasks[i].state == TaskState::kRunnable ? 'R' : 'B');
-            puts(",t="); putu(g_tasks[i].cpu_ticks);
-            puts(",sw="); putu(g_tasks[i].switches);
-            puts(",pg="); putu(static_cast<uint32_t>(g_tasks[i].owned_page_count));
-            puts(",fds="); putu(nfd);
-            putc(')');
+            out.fmt("#%u:%s(%c,t=%u,sw=%u,pg=%u,fds=%u)",
+                    g_tasks[i].id, g_tasks[i].name,
+                    g_tasks[i].state == TaskState::kRunnable ? 'R' : 'B',
+                    g_tasks[i].cpu_ticks, g_tasks[i].switches,
+                    static_cast<uint32_t>(g_tasks[i].owned_page_count), nfd);
         }
         if (abi::atomic_load_acq(&g_core1_online) != 0) {
-            puts(" c1(t="); putu(static_cast<uint32_t>(g_c1.timer_ticks));
-            puts(",ran="); putu(g_c1_tasks_run);
-            putc(')');
+            out.fmt(" c1(t=%u,ran=%u)", static_cast<uint32_t>(g_c1.timer_ticks), g_c1_tasks_run);
         }
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcMeminfo) {
-        char buf[160];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto putu = [&](uint64_t v) {
-            char tmp[21];
-            size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) {
-                uint32_t rem = 0;
-                v = abi::divmod_u64_u32(v, 10, &rem);
-                tmp[n++] = static_cast<char>('0' + rem);
-            }
-            while (n > 0) putc(tmp[--n]);
-        };
         uint32_t shm_active = 0;
         for (size_t i = 0; i < g_shm_count && i < kMaxShmObjects; ++i) {
             if (g_shm_pages[i] != 0) ++shm_active;
@@ -2323,17 +2284,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kRunnable || g_tasks[i].state == TaskState::kBlocked) ++active_tasks;
         }
-        puts("free_pages="); putu(g_pmm.free_pages());
-        puts(" total_pages="); putu(g_pmm.total_usable_bytes() >> 12);
-        puts(" shm_active="); putu(shm_active);
-        puts(" c1_cache="); putu(g_c1_pmm.count);
-        puts(" tasks="); putu(active_tasks);
-        puts(" cow="); putu(g_cow_faults);
-        puts(" demand="); putu(g_demand_faults);
-        puts(" pt="); putu(g_pt_pages_alloc);
-        puts(" stack="); putu(g_stack_grows);
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        kern::String out;
+        out.fmt("free_pages=%llu total_pages=%llu shm_active=%u c1_cache=%u tasks=%u cow=%u demand=%u pt=%u stack=%u",
+                static_cast<unsigned long long>(g_pmm.free_pages()),
+                static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 12),
+                shm_active, static_cast<uint32_t>(g_c1_pmm.count), active_tasks,
+                g_cow_faults, g_demand_faults, g_pt_pages_alloc, g_stack_grows);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcCwd) {
         return emit_read_result(sqe, t->cwd, t->cwd_len);
@@ -2352,81 +2309,42 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, mod->data + off, mod->size - off, false);
     }
     if (fd.kind == FdKind::kDevBus) {
-        char buf[320];
-        size_t pos = 0;
-        auto putc = [&](char c) {
-            if (pos + 1 < sizeof(buf)) buf[pos++] = c;
-        };
-        auto puts = [&](const char* s) {
-            for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]);
-        };
-        auto putu = [&](uint64_t v) {
-            char tmp[21];
-            size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) {
-                uint32_t rem = 0;
-                v = abi::divmod_u64_u32(v, 10, &rem);
-                tmp[n++] = static_cast<char>('0' + rem);
-            }
-            while (n > 0) putc(tmp[--n]);
-        };
-        auto putx = [&](uint64_t v) {
-            static constexpr char kH[] = "0123456789abcdef";
-            puts("0x");
-            bool started = false;
-            for (int sh = 60; sh >= 0; sh -= 4) {
-                uint8_t nib = static_cast<uint8_t>((v >> sh) & 0xFu);
-                if (nib != 0 || started || sh == 0) { putc(kH[nib]); started = true; }
-            }
-        };
-        puts("cons(kind=");
-        putu(g_boot->console_kind);
-        if (g_boot->console_phys != 0) { puts(",mmio="); putx(g_boot->console_phys); }
-        else if (g_boot->console_io_port != 0) { puts(",io="); putx(g_boot->console_io_port); }
-        puts(",irq="); putu(g_boot->console_irq); putc(')');
+        kern::String out;
+        out.fmt("cons(kind=%u", g_boot->console_kind);
+        if (g_boot->console_phys != 0) out.fmt(",mmio=0x%llx", static_cast<unsigned long long>(g_boot->console_phys));
+        else if (g_boot->console_io_port != 0) out.fmt(",io=0x%x", g_boot->console_io_port);
+        out.fmt(",irq=%u)", g_boot->console_irq);
         if (g_boot->blk_mmio_phys != 0 || g_boot->blk_io_port != 0) {
-            puts(" virtio-blk(");
-            if (g_boot->blk_mmio_phys != 0) { puts("mmio="); putx(g_boot->blk_mmio_phys); }
-            else { puts("pci_io="); putx(g_boot->blk_io_port); }
-            puts(",irq="); putu(g_boot->blk_irq); putc(')');
+            if (g_boot->blk_mmio_phys != 0) out.fmt(" virtio-blk(mmio=0x%llx,irq=%u)", static_cast<unsigned long long>(g_boot->blk_mmio_phys), g_boot->blk_irq);
+            else out.fmt(" virtio-blk(pci_io=0x%x,irq=%u)", g_boot->blk_io_port, g_boot->blk_irq);
         } else {
             for (size_t i = 0; i < g_pci_dev_count; ++i) {
                 const PciDevice& d = g_pci_devs[i];
                 if (d.vendor == abi::kPciVendVirtio &&
                     (d.device == abi::kPciDevVirtioBlkLegacy || d.device == abi::kPciDevVirtioBlkModern)) {
-                    puts(" virtio-blk(pci=");
-                    putx(d.bar0_addr);
-                    puts(",irq="); putu(d.irq); putc(')');
+                    out.fmt(" virtio-blk(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bar0_addr), d.irq);
                     break;
                 }
             }
         }
         if (g_boot->net_mmio_phys != 0 || g_boot->net_io_port != 0) {
-            puts(" virtio-net(");
-            if (g_boot->net_mmio_phys != 0) { puts("mmio="); putx(g_boot->net_mmio_phys); }
-            else { puts("pci_io="); putx(g_boot->net_io_port); }
-            puts(",irq="); putu(g_boot->net_irq); putc(')');
+            if (g_boot->net_mmio_phys != 0) out.fmt(" virtio-net(mmio=0x%llx,irq=%u)", static_cast<unsigned long long>(g_boot->net_mmio_phys), g_boot->net_irq);
+            else out.fmt(" virtio-net(pci_io=0x%x,irq=%u)", g_boot->net_io_port, g_boot->net_irq);
         } else {
             for (size_t i = 0; i < g_pci_dev_count; ++i) {
                 const PciDevice& d = g_pci_devs[i];
                 if (d.vendor == abi::kPciVendVirtio &&
                     (d.device == abi::kPciDevVirtioNetLegacy || d.device == abi::kPciDevVirtioNetModern)) {
-                    puts(" virtio-net(pci=");
-                    putx(d.bar0_addr);
-                    puts(",irq="); putu(d.irq); putc(')');
+                    out.fmt(" virtio-net(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bar0_addr), d.irq);
                     break;
                 }
                 if (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000) {
-                    puts(" e1000-net(pci=");
-                    putx(d.bar0_addr);
-                    puts(",irq="); putu(d.irq); putc(')');
+                    out.fmt(" e1000-net(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bar0_addr), d.irq);
                     break;
                 }
             }
         }
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevKlog) {
         const size_t off = static_cast<size_t>(sqe.aux[1]);
@@ -2472,44 +2390,20 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(rem);
     }
     if (fd.kind == FdKind::kProcUptime) {
-        char buf[96];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto putu = [&](uint64_t v) {
-            char tmp[21]; size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) { uint32_t rem = 0; v = abi::divmod_u64_u32(v, 10u, &rem); tmp[n++] = static_cast<char>('0' + rem); }
-            while (n > 0) putc(tmp[--n]);
-        };
         const uint64_t ms = g_timer_ticks * 10ULL;
         const uint64_t sec = abi::divmod_u64_u32(ms, 1000u, nullptr);
-        puts("uptime_s="); putu(sec);
-        puts(" uptime_ms="); putu(ms);
-        puts(" ticks="); putu(g_timer_ticks);
-        putc('\n');
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        kern::String out;
+        out.fmt("uptime_s=%llu uptime_ms=%llu ticks=%llu\n",
+                static_cast<unsigned long long>(sec),
+                static_cast<unsigned long long>(ms),
+                static_cast<unsigned long long>(g_timer_ticks));
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcRtc) {
-        char buf[32]{};
-        size_t pos = 0;
-        uint64_t now = g_rtc_base_secs + (g_timer_ticks / 100ULL);
-        char tmp[24];
-        size_t n = 0;
-        if (now == 0) {
-            tmp[n++] = '0';
-        } else {
-            while (now > 0 && n < sizeof(tmp)) {
-                uint32_t rem = 0;
-                now = abi::divmod_u64_u32(now, 10u, &rem);
-                tmp[n++] = static_cast<char>('0' + rem);
-            }
-        }
-        while (n > 0) buf[pos++] = tmp[--n];
-        buf[pos++] = '\n';
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        const uint64_t now = g_rtc_base_secs + abi::divmod_u64_u32(g_timer_ticks, 100u, nullptr);
+        kern::String out;
+        out.fmt("%llu\n", static_cast<unsigned long long>(now));
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcCpuinfo) {
         kern::String out;
@@ -2670,109 +2564,58 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcCmdline) {
-        char buf[260];
-        size_t pos = 0;
-        const char* cl = (g_boot && g_boot->cmdline && g_boot->cmdline[0]) ? g_boot->cmdline : "";
-        while (cl[pos] != '\0' && pos + 2 < sizeof(buf)) {
-            buf[pos] = cl[pos];
-            ++pos;
-        }
-        buf[pos++] = '\n';
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        kern::String out;
+        if (g_boot && g_boot->cmdline && g_boot->cmdline[0]) out += g_boot->cmdline;
+        out += '\n';
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevAcpi) {
-        char buf[256];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto putu = [&](uint64_t v) {
-            char tmp[24];
-            size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) {
-                uint32_t rem = 0;
-                v = abi::divmod_u64_u32(v, 10u, &rem);
-                tmp[n++] = static_cast<char>('0' + rem);
-            }
-            while (n > 0) putc(tmp[--n]);
-        };
-        auto puthex64 = [&](uint64_t v) {
-            static constexpr char kH[] = "0123456789abcdef";
-            puts("0x");
-            bool started = false;
-            for (int i = 15; i >= 0; --i) {
-                const uint32_t d = static_cast<uint32_t>((v >> (i * 4)) & 0xFu);
-                if (d != 0 || started || i == 0) { putc(kH[d]); started = true; }
-            }
-        };
+        kern::String out;
         if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
             g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0) {
-            puts("acpi=ok cpus="); putu(g_boot->acpi_cpu_count ? g_boot->acpi_cpu_count : g_boot->cpu_count);
-            puts(" lapic="); puthex64(g_boot->acpi_lapic_base);
-            puts(" ioapic="); puthex64(g_boot->acpi_ioapic_base);
-            puts(" hpet="); puthex64(g_boot->acpi_hpet_base);
+            out.fmt("acpi=ok cpus=%u lapic=0x%llx ioapic=0x%llx hpet=0x%llx",
+                    g_boot->acpi_cpu_count ? g_boot->acpi_cpu_count : g_boot->cpu_count,
+                    static_cast<unsigned long long>(g_boot->acpi_lapic_base),
+                    static_cast<unsigned long long>(g_boot->acpi_ioapic_base),
+                    static_cast<unsigned long long>(g_boot->acpi_hpet_base));
             if (g_boot->acpi_hpet_hz != 0) {
-                puts(" hpet_hz="); putu(g_boot->acpi_hpet_hz);
+                out.fmt(" hpet_hz=%llu", static_cast<unsigned long long>(g_boot->acpi_hpet_hz));
             }
-            puts(" ecam="); puthex64(g_boot->acpi_ecam_base);
-            puts(" bus=0.."); putu(g_boot->acpi_ecam_end_bus);
-            puts(" pm1a="); puthex64(g_boot->acpi_pm1a_cnt);
-            if (g_boot->acpi_s5_valid) {
-                puts(" s5="); putu(g_boot->acpi_s5_typa);
-            }
-            puts(" aml_objs="); putu(g_boot->acpi_aml_nodes);
-            puts(" prt="); putu(g_boot->acpi_prt_count);
-            putc('\n');
+            out.fmt(" ecam=0x%llx bus=0..%u pm1a=0x%llx",
+                    static_cast<unsigned long long>(g_boot->acpi_ecam_base),
+                    g_boot->acpi_ecam_end_bus,
+                    static_cast<unsigned long long>(g_boot->acpi_pm1a_cnt));
+            if (g_boot->acpi_s5_valid) out.fmt(" s5=%u", g_boot->acpi_s5_typa);
+            out.fmt(" aml_objs=%u prt=%u\n", g_boot->acpi_aml_nodes, g_boot->acpi_prt_count);
         } else {
-            puts("acpi=none cpus="); putu(g_boot->cpu_count); putc('\n');
+            out.fmt("acpi=none cpus=%u\n", g_boot->cpu_count);
         }
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevPci) {
-        static char buf[4096];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto puthex = [&](uint32_t v, int nibs) {
-            static constexpr char kH[] = "0123456789abcdef";
-            for (int i = nibs - 1; i >= 0; --i) {
-                putc(kH[(v >> (i * 4)) & 0xFu]);
-            }
-        };
-        auto putu = [&](uint32_t v) {
-            char tmp[12];
-            size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
-            while (n > 0) putc(tmp[--n]);
-        };
+        kern::String out;
         if (g_pci_dev_count == 0) {
-            puts("none\n");
+            out += "none\n";
         } else {
             for (size_t i = 0; i < g_pci_dev_count; ++i) {
                 const PciDevice& d = g_pci_devs[i];
-                puthex(d.bus, 2); putc(':'); puthex(d.slot, 2); putc('.'); putu(d.func);
-                putc(' '); puthex(d.vendor, 4); putc(':'); puthex(d.device, 4);
-                puts(" cls="); puthex(d.cls, 2); putc(':'); puthex(d.sub, 2);
-                puts(" bar0=0x");
-                if (d.bar0_addr > 0xFFFFFFFFULL) puthex(static_cast<uint32_t>(d.bar0_addr >> 32), 8);
-                puthex(static_cast<uint32_t>(d.bar0_addr & 0xFFFFFFFFu), 8);
-                putc('('); puts(d.bar0_is_io ? "io" : "mmio");
-                if (d.bar0_size != 0) { putc(','); putu(d.bar0_size); }
-                if (d.msi_cap != 0) puts(",msi");
-                if (d.msix_cap != 0) puts(",msix");
-                putc(')');
-                puts(" irq="); putu(d.irq);
-                puts(" bm="); putc(((d.cmd & abi::kPciCmdBusMaster) != 0) ? '1' : '0');
-                puts(" drv="); puts(d.driver[0] != '\0' ? d.driver : "none");
-                puts(" name="); puts(abi::pci_device_name(d.vendor, d.device, d.cls, d.sub));
-                putc('\n');
+                out.fmt("%02x:%02x.%u %04x:%04x cls=%02x:%02x bar0=0x",
+                        d.bus, d.slot, d.func, d.vendor, d.device, d.cls, d.sub);
+                if (d.bar0_addr > 0xFFFFFFFFULL) {
+                    out.fmt("%08x", static_cast<uint32_t>(d.bar0_addr >> 32));
+                }
+                out.fmt("%08x(%s", static_cast<uint32_t>(d.bar0_addr & 0xFFFFFFFFu),
+                        d.bar0_is_io ? "io" : "mmio");
+                if (d.bar0_size != 0) out.fmt(",%u", d.bar0_size);
+                if (d.msi_cap != 0) out += ",msi";
+                if (d.msix_cap != 0) out += ",msix";
+                out.fmt(") irq=%u bm=%u drv=%s name=%s\n",
+                        d.irq, ((d.cmd & abi::kPciCmdBusMaster) != 0) ? 1u : 0u,
+                        d.driver[0] != '\0' ? d.driver : "none",
+                        abi::pci_device_name(d.vendor, d.device, d.cls, d.sub));
             }
         }
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevUrandom) {
         // M6: ChaCha20 CSPRNG seeded from timer, RTC, and scheduler jitter.
@@ -2858,139 +2701,63 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         const uint32_t day = static_cast<uint32_t>(days) + 1u;
 
-        char buf[64];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto put2 = [&](uint32_t v) { putc(static_cast<char>('0' + (v / 10u) % 10u)); putc(static_cast<char>('0' + (v % 10u))); };
-        auto putu = [&](uint64_t v) {
-            char tmp[21]; size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) { uint32_t rem = 0; v = abi::divmod_u64_u32(v, 10u, &rem); tmp[n++] = static_cast<char>('0' + rem); }
-            for (size_t i = 0; i < n; ++i) putc(tmp[n - 1 - i]);
-        };
-        puts("epoch="); putu(epoch); putc(' ');
-        putu(year); putc('-'); put2(month); putc('-'); put2(day); putc(' ');
-        put2(hour); putc(':'); put2(min); putc(':'); put2(sec); puts(" UTC");
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        kern::String out;
+        out.fmt("epoch=%llu %u-%02u-%02u %02u:%02u:%02u UTC",
+                static_cast<unsigned long long>(epoch), year, month, day, hour, min, sec);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevTime) {
-        char buf[96];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto putu = [&](uint64_t v) {
-            char tmp[21];
-            size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) {
-                uint32_t rem = 0;
-                v = abi::divmod_u64_u32(v, 10, &rem);
-                tmp[n++] = static_cast<char>('0' + rem);
-            }
-            while (n > 0) putc(tmp[--n]);
-        };
         const uint64_t ticks = g_timer_ticks, now = g_hal->timer_now();
         const uint32_t hz_khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u, nullptr));
         const uint64_t us = (hz_khz > 0) ? abi::divmod_u64_u32(now * 1000ULL, hz_khz, nullptr) : (ticks * 10000ULL);
-        puts("uptime_ms=");
-        putu(ticks * 10ULL);
-        puts(" ticks=");
-        putu(ticks);
-        puts(" us=");
-        putu(us);
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        kern::String out;
+        out.fmt("uptime_ms=%llu ticks=%llu us=%llu",
+                static_cast<unsigned long long>(ticks * 10ULL),
+                static_cast<unsigned long long>(ticks),
+                static_cast<unsigned long long>(us));
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcStatus) {
         Task* target = find_task_by_id(fd.server_fid);
         if (!target) return abi::kErrNoEnt;
-        char buf[160];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto putu = [&](uint64_t v) {
-            char tmp[21];
-            size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) {
-                uint32_t rem = 0;
-                v = abi::divmod_u64_u32(v, 10, &rem);
-                tmp[n++] = static_cast<char>('0' + rem);
-            }
-            while (n > 0) putc(tmp[--n]);
-        };
-        auto putx = [&](uint32_t v) {
-            static constexpr char kH[] = "0123456789abcdef";
-            puts("0x");
-            bool started = false;
-            for (int sh = 28; sh >= 0; sh -= 4) {
-                uint8_t nib = static_cast<uint8_t>((v >> sh) & 0xFu);
-                if (nib != 0 || started || sh == 0) { putc(kH[nib]); started = true; }
-            }
-        };
         const char st = (target->state == TaskState::kRunnable) ? 'R'
                       : (target->state == TaskState::kBlocked)  ? 'B'
                       : (target->state == TaskState::kStopped)  ? 'T'
                       : (target->state == TaskState::kExited)   ? 'Z' : '?';
-        puts("pid="); putu(target->id);
-        puts(" name="); puts(target->name);
-        puts(" state="); putc(st);
-        puts(" core=0 pages="); putu(target->owned_page_count);
-        puts(" caps="); putx(target->caps);
-        puts(" uid="); putu(target->uid);
-        puts(" gid="); putu(target->gid);
-        puts(" nice=");
-        if (target->nice < 0) {
-            putc('-');
-            putu(static_cast<uint64_t>(-target->nice));
-        } else {
-            putu(static_cast<uint64_t>(target->nice));
-        }
-        puts(" aff="); putx(target->cpu_affinity);
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        kern::String out;
+        out.fmt("pid=%u name=%s state=%c core=0 pages=%u caps=0x%x uid=%u gid=%u nice=%d aff=0x%x",
+                target->id, target->name, st, static_cast<uint32_t>(target->owned_page_count),
+                target->caps, target->uid, target->gid, static_cast<int>(target->nice),
+                target->cpu_affinity);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kVfsDir) {
-        char buf[256];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto putu = [&](uint32_t v) {
-            char tmp[12];
-            size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
-            while (n > 0) putc(tmp[--n]);
-        };
+        kern::String out;
         auto list_svc_prefix = [&](const char* pfx, size_t pfx_len) {
             for (size_t i = 0; i < kMaxServices; ++i) {
                 if (!g_services[i].active) continue;
                 if (!prefix_matches(g_services[i].path, g_services[i].path_len, pfx, pfx_len)) continue;
                 const char* sub = g_services[i].path + pfx_len + 1;
-                if (pos > 0) putc(' ');
-                puts(sub);
-                if (g_services[i].is_prefix) putc('/');
+                if (!out.empty()) out += ' ';
+                out += sub;
+                if (g_services[i].is_prefix) out += '/';
             }
         };
         if (fd.server_fid == 0) { // /proc
-            puts("ps mounts args env cwd meminfo top uptime cpuinfo cmdline");
+            out += "ps mounts args env cwd meminfo top uptime cpuinfo cmdline";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
-                    putc(' ');
-                    putu(g_tasks[i].id);
-                    putc('/');
+                    out.fmt(" %u/", g_tasks[i].id);
                 }
             }
         } else if (fd.server_fid == 1) { // /proc/<pid>
-            puts("status fds");
+            out += "status fds";
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
-            if (pos > 0) putc(' ');
-            puts("ticks time bus klog rtc pci acpi null zero");
-            if (abi::atomic_load_acq(&g_core1_online) != 0) puts(" remote");
+            if (!out.empty()) out += ' ';
+            out += "ticks time bus klog rtc pci acpi null zero";
+            if (abi::atomic_load_acq(&g_core1_online) != 0) out += " remote";
         } else if (fd.server_fid == 3) { // /net
             list_svc_prefix("/net", 4);
         } else if (fd.server_fid == 4) { // /tmp
@@ -2999,94 +2766,60 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             list_svc_prefix("/etc", 4);
         } else if (fd.server_fid == 6) { // /boot
             for (uint32_t i = 0; i < g_boot->module_count; ++i) {
-                if (i > 0) putc(' ');
-                puts(g_boot->modules[i].name);
+                if (i > 0) out += ' ';
+                out += g_boot->modules[i].name;
             }
         } else if (fd.server_fid == 7) { // /
-            puts("boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/");
+            out += "boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/";
         } else if (fd.server_fid == 8) { // /srv
             static constexpr const char* kSrvNames[] = {"cons", "blk", "fs", "net", "tmpfs", "svc"};
             bool first = true;
             for (const char* sn : kSrvNames) {
-                char full[16];
-                size_t fl = 0;
-                full[fl++] = '/'; full[fl++] = 's'; full[fl++] = 'r'; full[fl++] = 'v'; full[fl++] = '/';
-                for (size_t k = 0; sn[k] != '\0'; ++k) full[fl++] = sn[k];
-                full[fl] = '\0';
+                kern::String full("/srv/");
+                full += sn;
                 const char* tgt = nullptr;
                 size_t tlen = 0;
-                if (resolve_srv_target(full, fl, &tgt, &tlen)) {
-                    if (!first) putc(' ');
-                    puts(sn);
+                if (resolve_srv_target(full.c_str(), full.size(), &tgt, &tlen)) {
+                    if (!first) out += ' ';
+                    out += sn;
                     first = false;
                 }
             }
         }
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcMounts) {
-        char buf[1024];
-        size_t pos = 0;
-        auto putc = [&](char c) {
-            if (pos + 1 < sizeof(buf)) buf[pos++] = c;
-        };
-        auto puts = [&](const char* s) {
-            for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]);
-        };
+        kern::String out;
         for (size_t i = 0; i < kMaxServices; ++i) {
-            if (g_services[i].active) {
-                const char* src = "srv";
-                if (g_services[i].owner_task_idx < g_task_count && g_tasks[g_services[i].owner_task_idx].name[0] != '\0') {
-                    src = g_tasks[g_services[i].owner_task_idx].name;
-                }
-                const char* fstype = g_services[i].is_prefix ? "p9fs" : "devfs";
-                if (str_eq(g_services[i].path, g_services[i].path_len, "/ext2")) fstype = "ext2";
-                else if (str_eq(g_services[i].path, g_services[i].path_len, "/fat")) fstype = "vfat";
-                else if (str_eq(g_services[i].path, g_services[i].path_len, "/nfs")) fstype = "nfs4";
-                else if (str_eq(g_services[i].path, g_services[i].path_len, "/tmp")) fstype = "tmpfs";
-                else if (str_eq(g_services[i].path, g_services[i].path_len, "/fs")) fstype = "ramfs";
-                puts(src); putc(' ');
-                puts(g_services[i].path); putc(' ');
-                puts(fstype);
-                puts(g_services[i].remote_cpu != 0 ? " rw,c1 0 0\n" : " rw 0 0\n");
+            if (!g_services[i].active) continue;
+            const char* src = "srv";
+            if (g_services[i].owner_task_idx < g_task_count && g_tasks[g_services[i].owner_task_idx].name[0] != '\0') {
+                src = g_tasks[g_services[i].owner_task_idx].name;
             }
+            const char* fstype = g_services[i].is_prefix ? "p9fs" : "devfs";
+            if (str_eq(g_services[i].path, g_services[i].path_len, "/ext2")) fstype = "ext2";
+            else if (str_eq(g_services[i].path, g_services[i].path_len, "/fat")) fstype = "vfat";
+            else if (str_eq(g_services[i].path, g_services[i].path_len, "/nfs")) fstype = "nfs4";
+            else if (str_eq(g_services[i].path, g_services[i].path_len, "/tmp")) fstype = "tmpfs";
+            else if (str_eq(g_services[i].path, g_services[i].path_len, "/fs")) fstype = "ramfs";
+            out.fmt("%s %s %s %s 0 0\n", src, g_services[i].path, fstype,
+                    g_services[i].remote_cpu != 0 ? "rw,c1" : "rw");
         }
-        puts("proc /proc procfs ro 0 0\n");
-        puts("dev /dev devfs rw 0 0\n");
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        out += "proc /proc procfs ro 0 0\n";
+        out += "dev /dev devfs rw 0 0\n";
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcPs) {
-        char buf[384];
-        size_t pos = 0;
-        auto putc = [&](char c) {
-            if (pos + 1 < sizeof(buf)) buf[pos++] = c;
-        };
-        auto puts = [&](const char* s) {
-            for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]);
-        };
-        auto putu = [&](uint32_t v) {
-            char tmp[12];
-            size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
-            while (n > 0) putc(tmp[--n]);
-        };
+        kern::String out;
         for (size_t i = 0; i < g_task_count; ++i) {
-            putc('#');
-            putu(g_tasks[i].id);
-            putc(' ');
-            puts(g_tasks[i].name);
-            putc(' ');
             const char st = (g_tasks[i].state == TaskState::kRunnable) ? 'R'
                           : (g_tasks[i].state == TaskState::kBlocked)  ? 'B'
                           : (g_tasks[i].state == TaskState::kStopped)  ? 'T'
                           : (g_tasks[i].state == TaskState::kExited)   ? 'Z' : '?';
-            putc(st);
-            putc(i + 1 < g_task_count ? ' ' : '\0');
+            if (i > 0) out += ' ';
+            out.fmt("#%u %s %c", g_tasks[i].id, g_tasks[i].name, st);
         }
-        return emit_read_result(sqe, buf, pos);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kRemote) {
         if (sqe.len < sizeof(uint32_t)) {
