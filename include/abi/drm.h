@@ -137,6 +137,8 @@ enum class GpuCmdOp : uint16_t {
     k3dCreateShader = 0x0109, // [hdr, shader_id, stage (0=VS,1=FS), tgsi_len, packed_tgsi...]
     k3dBindShader       = 0x010A, // [hdr, stage (0=VS,1=FS), shader_id (0=default)] (3 words)
     k3dDrawDualTexTrisZ = 0x010B, // [hdr, dst_h, tex0_h, tex1_h, tex1_flags, tri_cnt, GpuDualTexVertex3dZ[3*N]...]
+    k3dDrawTexTrisF     = 0x010C, // [hdr, dst_h, tex_h, tri_cnt, GpuWarpVtx1F[3*N]...] (float-native WARP)
+    k3dDrawDualTexTrisF = 0x010D, // [hdr, dst_h, tex0_h, tex1_h, tex1_flags, tri_cnt, GpuWarpVtx2F[3*N]...]
 };
 
 struct alignas(4) GpuVertex3d {
@@ -187,6 +189,20 @@ struct alignas(4) GpuDualTexVertex3dZ {
     int32_t  v1;  // TMU1 normalized V in 16.16 fixed-point
 };
 static_assert(sizeof(GpuDualTexVertex3dZ) == 36, "GpuDualTexVertex3dZ must be 36 bytes");
+
+struct alignas(4) GpuWarpVtx1F {
+    float    x, y, z, rhw;
+    uint32_t color, specular;
+    float    u0, v0;
+};
+static_assert(sizeof(GpuWarpVtx1F) == 32, "GpuWarpVtx1F must be 32 bytes");
+
+struct alignas(4) GpuWarpVtx2F {
+    float    x, y, z, rhw;
+    uint32_t color, specular;
+    float    u0, v0, u1, v1;
+};
+static_assert(sizeof(GpuWarpVtx2F) == 40, "GpuWarpVtx2F must be 40 bytes");
 
 inline constexpr uint32_t gpu_cmd_hdr(GpuCmdOp op, uint16_t words) {
     return static_cast<uint32_t>(static_cast<uint16_t>(op)) |

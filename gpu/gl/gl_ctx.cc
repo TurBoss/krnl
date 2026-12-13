@@ -113,6 +113,7 @@ struct GlTexUnit {
     float       env_color[4];
     Mat4        tex_stack[kMatrixStackDepth];
     size_t      tex_top;
+    bool        tex_non_ident;
     float       cur_u, cur_v;
     bool        va_uv_en;
     const void* va_uv_ptr;
@@ -137,6 +138,13 @@ struct DisplayList {
     bool   allocated;
     size_t count;
     DlOp   ops[kMaxDlOps];
+};
+
+struct XformVert {
+    float    cx, cy, cz, cw;
+    float    r, g, b, a;
+    float    u0, v0, u1, v1;
+    uint8_t  outcode;
 };
 
 struct GlContext {
@@ -207,15 +215,20 @@ struct GlContext {
     uint8_t   cs[kGlCsBytes];
     size_t    cs_pos;
 
-    // Batched screen-space triangles (pass 0 + multitexture pass 1)
-    ScreenTri tri_batch[kMaxBatchTris];
-    size_t    tri_count;
-    bool      batch_tex;
-    uint32_t  batch_tex_gem;
-    ScreenTri tri_batch1[kMaxBatchTris];
-    size_t    tri_count1;
-    uint32_t  batch_tex1_gem;
-    bool      in_pass1;
+    // Batched screen-space triangles (pass 0 + multitexture pass 1 + float-native WARP)
+    ScreenTri         tri_batch[kMaxBatchTris];
+    size_t            tri_count;
+    bool              batch_tex;
+    uint32_t          batch_tex_gem;
+    ScreenTri         tri_batch1[kMaxBatchTris];
+    size_t            tri_count1;
+    uint32_t          batch_tex1_gem;
+    bool              in_pass1;
+    abi::GpuWarpVtx2F warp_batch[kMaxBatchTris * 3u];
+    size_t            warp_tri_count;
+    bool              warp_batch_dual;
+    uint32_t          warp_tex0_gem;
+    uint32_t          warp_tex1_gem;
 
     // Immediate-mode state
     bool      in_begin;
@@ -224,6 +237,8 @@ struct GlContext {
     float     cur_nx, cur_ny, cur_nz;
     GlImmVert imm_verts[4];
     GlImmVert first_vert;
+    XformVert imm_xv[4];
+    XformVert first_xv;
     size_t    imm_cnt, strip_idx;
 
     // Vertex array pointers
@@ -297,6 +312,11 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out) {
     return true;
 }
 
+inline uint8_t* cs_buf() {
+    GlContext& g = ctx();
+    return g.shm_buf ? reinterpret_cast<uint8_t*>(g.shm_buf + sizeof(abi::DrmReq)) : g.cs;
+}
+
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
     GlContext& g = ctx();
     if (cs_bytes == 0u || sizeof(abi::DrmReq) + cs_bytes > kGlShmBytes) return false;
@@ -305,37 +325,36 @@ bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes) {
     req.cs_bytes = static_cast<uint32_t>(cs_bytes);
     const auto* rb = reinterpret_cast<const uint8_t*>(&req);
     for (size_t i = 0; i < sizeof(req); ++i) g.shm_buf[i] = static_cast<char>(rb[i]);
-    for (size_t i = 0; i < cs_bytes; ++i) g.shm_buf[sizeof(req) + i] = static_cast<char>(cs[i]);
+    if (cs != reinterpret_cast<const uint8_t*>(g.shm_buf + sizeof(req))) {
+        const auto* src = reinterpret_cast<const uint32_t*>(cs);
+        auto* dst = reinterpret_cast<uint32_t*>(g.shm_buf + sizeof(req));
+        const size_t n32 = cs_bytes >> 2;
+        for (size_t i = 0; i < n32; ++i) dst[i] = src[i];
+        for (size_t i = n32 << 2; i < cs_bytes; ++i) g.shm_buf[sizeof(req) + i] = static_cast<char>(cs[i]);
+    }
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g.drm_fd),
                                 0, static_cast<uint32_t>(sizeof(req) + cs_bytes), 0, 12);
-    wr.flags = abi::kSqeFlagShm;
+    wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
     wr.aux[0] = static_cast<uint32_t>(g.shm_id);
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(g.ring, wr);
-    if (r < 0) return false;
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g.drm_fd),
-                                0, sizeof(abi::DrmResp), 0, 13);
-    rd.flags = abi::kSqeFlagShm;
-    rd.aux[0] = static_cast<uint32_t>(g.shm_id);
-    int32_t rr = abi::kErrAgain;
-    while (rr == abi::kErrAgain) rr = usr::ring_call(g.ring, rd);
-    return rr >= static_cast<int32_t>(sizeof(abi::DrmResp));
+    return r >= 0;
 }
 
 void flush_cs() {
     GlContext& g = ctx();
     if (g.cs_pos == 0u) return;
-    drm_submit_cs(g.cs, g.cs_pos);
+    drm_submit_cs(cs_buf(), g.cs_pos);
     g.cs_pos = 0u;
 }
 
 void cs_reserve(size_t bytes) {
-    if (ctx().cs_pos + bytes > sizeof(ctx().cs)) flush_cs();
+    if (ctx().cs_pos + bytes > kGlCsBytes) flush_cs();
 }
 
 void cs_push(uint32_t v) {
     GlContext& g = ctx();
-    abi::wr_le32(g.cs + g.cs_pos, v);
+    abi::wr_le32(cs_buf() + g.cs_pos, v);
     g.cs_pos += 4u;
 }
 
@@ -390,42 +409,86 @@ void emit_state_if_dirty() {
     g.state_dirty = false;
 }
 
+inline bool tex_hw_ok(size_t u) {
+    const GlContext& g = ctx();
+    const uint32_t tid = g.tex_units[u].bound_tex;
+    if (tid == 0u || tid > kMaxGlTextures) return false;
+    const GlTexture& tx = g.textures[tid - 1u];
+    return tx.width >= 8u && tx.height >= 8u &&
+           (tx.width & (tx.width - 1u)) == 0u && (tx.height & (tx.height - 1u)) == 0u &&
+           tx.wrap_s != GL_MIRRORED_REPEAT && tx.wrap_t != GL_MIRRORED_REPEAT;
+}
+
+inline uint32_t build_tex1_flags() {
+    const GlContext& g = ctx();
+    uint32_t t1fl = 0u;
+    const GlTexUnit& tu1 = g.tex_units[1];
+    const GLenum op1 = (tu1.env_mode == GL_COMBINE) ? tu1.combine_rgb : tu1.env_mode;
+    if (op1 == GL_DECAL) t1fl |= abi::kDualTex1Decal;
+    else if (op1 == GL_ADD || op1 == GL_ADD_SIGNED) t1fl |= abi::kDualTex1Add;
+    else if (tu1.rgb_scale >= 1.9f) t1fl |= abi::kDualTex1Mod2x;
+    if (tu1.bound_tex > 0u && tu1.bound_tex <= kMaxGlTextures) {
+        const GlTexture& tx1 = g.textures[tu1.bound_tex - 1u];
+        if (tx1.mag_filter == GL_LINEAR || tx1.min_filter == GL_LINEAR ||
+            tx1.min_filter == GL_LINEAR_MIPMAP_NEAREST || tx1.min_filter == GL_LINEAR_MIPMAP_LINEAR) {
+            t1fl |= abi::kDualTex1FilterLin;
+        }
+        if (tx1.wrap_s == GL_CLAMP_TO_EDGE || tx1.wrap_s == GL_CLAMP) t1fl |= abi::kDualTex1ClampU;
+        if (tx1.wrap_t == GL_CLAMP_TO_EDGE || tx1.wrap_t == GL_CLAMP) t1fl |= abi::kDualTex1ClampV;
+    }
+    return t1fl;
+}
+
 void flush_tris() {
     GlContext& g = ctx();
+    if (g.warp_tri_count > 0u) {
+        emit_state_if_dirty();
+        const uint32_t target = g.bo[g.cur_buf];
+        if (g.warp_batch_dual) {
+            const uint32_t t1fl = build_tex1_flags();
+            const size_t words = 6u + g.warp_tri_count * 30u;
+            cs_reserve(words * 4u);
+            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawDualTexTrisF, static_cast<uint16_t>(words)));
+            cs_push(target);
+            cs_push(g.warp_tex0_gem);
+            cs_push(g.warp_tex1_gem);
+            cs_push(t1fl);
+            cs_push(static_cast<uint32_t>(g.warp_tri_count));
+            auto* dst = reinterpret_cast<uint32_t*>(cs_buf() + g.cs_pos);
+            const auto* src = reinterpret_cast<const uint32_t*>(g.warp_batch);
+            const size_t n32 = g.warp_tri_count * 30u;
+            for (size_t i = 0; i < n32; ++i) dst[i] = src[i];
+            g.cs_pos += n32 * 4u;
+        } else {
+            const size_t words = 4u + g.warp_tri_count * 24u;
+            cs_reserve(words * 4u);
+            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawTexTrisF, static_cast<uint16_t>(words)));
+            cs_push(target);
+            cs_push(g.warp_tex0_gem);
+            cs_push(static_cast<uint32_t>(g.warp_tri_count));
+            auto* dst = reinterpret_cast<abi::GpuWarpVtx1F*>(cs_buf() + g.cs_pos);
+            const size_t nv = g.warp_tri_count * 3u;
+            for (size_t i = 0; i < nv; ++i) {
+                const auto& s = g.warp_batch[i];
+                dst[i] = abi::GpuWarpVtx1F{s.x, s.y, s.z, s.rhw, s.color, s.specular, s.u0, s.v0};
+            }
+            g.cs_pos += nv * sizeof(abi::GpuWarpVtx1F);
+        }
+        g.warp_tri_count = 0u;
+        g.warp_batch_dual = false;
+        g.warp_tex0_gem = 0u;
+        g.warp_tex1_gem = 0u;
+    }
     if (g.tri_count == 0u) return;
     emit_state_if_dirty();
     const uint32_t target = g.bo[g.cur_buf];
     bool can_dual = g.batch_tex && g.batch_tex_gem != 0u &&
                     g.tri_count1 == g.tri_count && g.batch_tex1_gem != 0u &&
-                    (g.caps & abi::kDrmCapDualTex) != 0u;
-    if (can_dual) {
-        auto tex_hw_ok = [&](size_t u) -> bool {
-            const uint32_t tid = g.tex_units[u].bound_tex;
-            if (tid == 0u || tid > kMaxGlTextures) return false;
-            const GlTexture& tx = g.textures[tid - 1u];
-            return tx.width >= 8u && tx.height >= 8u &&
-                   (tx.width & (tx.width - 1u)) == 0u && (tx.height & (tx.height - 1u)) == 0u &&
-                   tx.wrap_s != GL_MIRRORED_REPEAT && tx.wrap_t != GL_MIRRORED_REPEAT;
-        };
-        can_dual = tex_hw_ok(0u) && tex_hw_ok(1u);
-    }
+                    (g.caps & abi::kDrmCapDualTex) != 0u &&
+                    tex_hw_ok(0u) && tex_hw_ok(1u);
     if (can_dual) {
         // Single-pass hardware Dual-TMU multitexture (Matrox G400/G450/G550 WARP T2GZA)
-        uint32_t t1fl = 0u;
-        const GlTexUnit& tu1 = g.tex_units[1];
-        const GLenum op1 = (tu1.env_mode == GL_COMBINE) ? tu1.combine_rgb : tu1.env_mode;
-        if (op1 == GL_DECAL) t1fl |= abi::kDualTex1Decal;
-        else if (op1 == GL_ADD || op1 == GL_ADD_SIGNED) t1fl |= abi::kDualTex1Add;
-        else if (tu1.rgb_scale >= 1.9f) t1fl |= abi::kDualTex1Mod2x;
-        if (tu1.bound_tex > 0u && tu1.bound_tex <= kMaxGlTextures) {
-            const GlTexture& tx1 = g.textures[tu1.bound_tex - 1u];
-            if (tx1.mag_filter == GL_LINEAR || tx1.min_filter == GL_LINEAR ||
-                tx1.min_filter == GL_LINEAR_MIPMAP_NEAREST || tx1.min_filter == GL_LINEAR_MIPMAP_LINEAR) {
-                t1fl |= abi::kDualTex1FilterLin;
-            }
-            if (tx1.wrap_s == GL_CLAMP_TO_EDGE || tx1.wrap_s == GL_CLAMP) t1fl |= abi::kDualTex1ClampU;
-            if (tx1.wrap_t == GL_CLAMP_TO_EDGE || tx1.wrap_t == GL_CLAMP) t1fl |= abi::kDualTex1ClampV;
-        }
+        const uint32_t t1fl = build_tex1_flags();
         const size_t words = 6u + g.tri_count * 27u;
         cs_reserve(words * 4u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawDualTexTrisZ, static_cast<uint16_t>(words)));
@@ -538,6 +601,7 @@ Mat4& cur_matrix() {
     if (g.mat_mode == GL_PROJECTION) return g.proj_stack[g.proj_top];
     if (g.mat_mode == GL_TEXTURE) {
         GlTexUnit& tu = g.tex_units[g.active_tex_unit];
+        tu.tex_non_ident = true;
         return tu.tex_stack[tu.tex_top];
     }
     return g.mv_stack[g.mv_top];
@@ -580,65 +644,67 @@ void push_screen_tri_raw(const ScreenTri& tri, bool use_tex, uint32_t tgem) {
 GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, float a,
                        float nx, float ny, float nz, float u0, float v0, float u1, float v1) {
     GlContext& g = ctx();
-    const Mat4& mv = g.mv_stack[g.mv_top];
-    const float ex = mv.m[0] * x + mv.m[4] * y + mv.m[8]  * z + mv.m[12];
-    const float ey = mv.m[1] * x + mv.m[5] * y + mv.m[9]  * z + mv.m[13];
-    const float ez = mv.m[2] * x + mv.m[6] * y + mv.m[10] * z + mv.m[14];
+    if (g.lighting_en || g.fog_en) {
+        const Mat4& mv = g.mv_stack[g.mv_top];
+        const float ex = mv.m[0] * x + mv.m[4] * y + mv.m[8]  * z + mv.m[12];
+        const float ey = mv.m[1] * x + mv.m[5] * y + mv.m[9]  * z + mv.m[13];
+        const float ez = mv.m[2] * x + mv.m[6] * y + mv.m[10] * z + mv.m[14];
 
-    if (g.lighting_en) {
-        const float enx = mv.m[0] * nx + mv.m[4] * ny + mv.m[8]  * nz;
-        const float eny = mv.m[1] * nx + mv.m[5] * ny + mv.m[9]  * nz;
-        const float enz = mv.m[2] * nx + mv.m[6] * ny + mv.m[10] * nz;
-        const float nlen = usr::sqrtf(enx * enx + eny * eny + enz * enz);
-        const float invn = (nlen > 1e-5f) ? (1.0f / nlen) : 1.0f;
-        const float nnx = enx * invn, nny = eny * invn, nnz = enz * invn;
+        if (g.lighting_en) {
+            const float enx = mv.m[0] * nx + mv.m[4] * ny + mv.m[8]  * nz;
+            const float eny = mv.m[1] * nx + mv.m[5] * ny + mv.m[9]  * nz;
+            const float enz = mv.m[2] * nx + mv.m[6] * ny + mv.m[10] * nz;
+            const float nlen = usr::sqrtf(enx * enx + eny * eny + enz * enz);
+            const float invn = (nlen > 1e-5f) ? (1.0f / nlen) : 1.0f;
+            const float nnx = enx * invn, nny = eny * invn, nnz = enz * invn;
 
-        const float ma[3] = {g.color_mat_en ? r : g.mat.amb[0],
-                             g.color_mat_en ? g_c : g.mat.amb[1],
-                             g.color_mat_en ? b : g.mat.amb[2]};
-        const float md[3] = {g.color_mat_en ? r : g.mat.diff[0],
-                             g.color_mat_en ? g_c : g.mat.diff[1],
-                             g.color_mat_en ? b : g.mat.diff[2]};
+            const float ma[3] = {g.color_mat_en ? r : g.mat.amb[0],
+                                 g.color_mat_en ? g_c : g.mat.amb[1],
+                                 g.color_mat_en ? b : g.mat.amb[2]};
+            const float md[3] = {g.color_mat_en ? r : g.mat.diff[0],
+                                 g.color_mat_en ? g_c : g.mat.diff[1],
+                                 g.color_mat_en ? b : g.mat.diff[2]};
 
-        float lr = g.mat.emis[0] + ma[0] * g.light_model_amb[0];
-        float lg = g.mat.emis[1] + ma[1] * g.light_model_amb[1];
-        float lb = g.mat.emis[2] + ma[2] * g.light_model_amb[2];
+            float lr = g.mat.emis[0] + ma[0] * g.light_model_amb[0];
+            float lg = g.mat.emis[1] + ma[1] * g.light_model_amb[1];
+            float lb = g.mat.emis[2] + ma[2] * g.light_model_amb[2];
 
-        for (size_t i = 0u; i < kMaxGlLights; ++i) {
-            if (!g.lights[i].enabled) continue;
-            const GlLight& L = g.lights[i];
-            float lx = L.pos[0], ly = L.pos[1], lz = L.pos[2];
-            if (L.pos[3] != 0.0f) { lx -= ex; ly -= ey; lz -= ez; }
-            const float llen = usr::sqrtf(lx * lx + ly * ly + lz * lz);
-            float ndotl = 0.0f;
-            if (llen > 1e-5f) {
-                ndotl = (nnx * lx + nny * ly + nnz * lz) / llen;
-                if (ndotl < 0.0f) ndotl = 0.0f;
+            for (size_t i = 0u; i < kMaxGlLights; ++i) {
+                if (!g.lights[i].enabled) continue;
+                const GlLight& L = g.lights[i];
+                float lx = L.pos[0], ly = L.pos[1], lz = L.pos[2];
+                if (L.pos[3] != 0.0f) { lx -= ex; ly -= ey; lz -= ez; }
+                const float llen = usr::sqrtf(lx * lx + ly * ly + lz * lz);
+                float ndotl = 0.0f;
+                if (llen > 1e-5f) {
+                    ndotl = (nnx * lx + nny * ly + nnz * lz) / llen;
+                    if (ndotl < 0.0f) ndotl = 0.0f;
+                }
+                lr += ma[0] * L.amb[0] + md[0] * L.diff[0] * ndotl;
+                lg += ma[1] * L.amb[1] + md[1] * L.diff[1] * ndotl;
+                lb += ma[2] * L.amb[2] + md[2] * L.diff[2] * ndotl;
             }
-            lr += ma[0] * L.amb[0] + md[0] * L.diff[0] * ndotl;
-            lg += ma[1] * L.amb[1] + md[1] * L.diff[1] * ndotl;
-            lb += ma[2] * L.amb[2] + md[2] * L.diff[2] * ndotl;
+            r = clamp01(lr); g_c = clamp01(lg); b = clamp01(lb);
         }
-        r = clamp01(lr); g_c = clamp01(lg); b = clamp01(lb);
-    }
 
-    if (g.fog_en) {
-        const float dist = (ez < 0.0f) ? -ez : ez;
-        float f = 1.0f;
-        if (g.fog_mode == GL_LINEAR) {
-            const float denom = g.fog_end - g.fog_start;
-            f = (denom > 1e-5f) ? ((g.fog_end - dist) / denom) : 0.0f;
-        } else if (g.fog_mode == GL_EXP) {
-            const float x_f = g.fog_density * dist;
-            f = 1.0f / (1.0f + x_f + 0.5f * x_f * x_f);
-        } else {
-            const float x_f = g.fog_density * dist;
-            f = 1.0f / (1.0f + x_f * x_f);
+        if (g.fog_en) {
+            const float dist = (ez < 0.0f) ? -ez : ez;
+            float f = 1.0f;
+            if (g.fog_mode == GL_LINEAR) {
+                const float denom = g.fog_end - g.fog_start;
+                f = (denom > 1e-5f) ? ((g.fog_end - dist) / denom) : 0.0f;
+            } else if (g.fog_mode == GL_EXP) {
+                const float x_f = g.fog_density * dist;
+                f = 1.0f / (1.0f + x_f + 0.5f * x_f * x_f);
+            } else {
+                const float x_f = g.fog_density * dist;
+                f = 1.0f / (1.0f + x_f * x_f);
+            }
+            f = clamp01(f);
+            r   = f * r   + (1.0f - f) * g.fog_color[0];
+            g_c = f * g_c + (1.0f - f) * g.fog_color[1];
+            b   = f * b   + (1.0f - f) * g.fog_color[2];
         }
-        f = clamp01(f);
-        r   = f * r   + (1.0f - f) * g.fog_color[0];
-        g_c = f * g_c + (1.0f - f) * g.fog_color[1];
-        b   = f * b   + (1.0f - f) * g.fog_color[2];
     }
 
     // GL 1.4 GL_COLOR_SUM: add secondary specular color post-lighting/fog.
@@ -648,13 +714,18 @@ GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, f
         b   = clamp01(b   + g.cur_sec_b);
     }
 
-    // Apply per-unit GL_TEXTURE matrices
-    const Mat4& tm0 = g.tex_units[0].tex_stack[g.tex_units[0].tex_top];
-    const float tu0 = tm0.m[0] * u0 + tm0.m[4] * v0 + tm0.m[12];
-    const float tv0 = tm0.m[1] * u0 + tm0.m[5] * v0 + tm0.m[13];
-    const Mat4& tm1 = g.tex_units[1].tex_stack[g.tex_units[1].tex_top];
-    const float tu1 = tm1.m[0] * u1 + tm1.m[4] * v1 + tm1.m[12];
-    const float tv1 = tm1.m[1] * u1 + tm1.m[5] * v1 + tm1.m[13];
+    // Apply per-unit GL_TEXTURE matrices only when non-identity.
+    float tu0 = u0, tv0 = v0, tu1 = u1, tv1 = v1;
+    if (g.tex_units[0].tex_non_ident) {
+        const Mat4& tm0 = g.tex_units[0].tex_stack[g.tex_units[0].tex_top];
+        tu0 = tm0.m[0] * u0 + tm0.m[4] * v0 + tm0.m[12];
+        tv0 = tm0.m[1] * u0 + tm0.m[5] * v0 + tm0.m[13];
+    }
+    if (g.tex_units[1].tex_non_ident) {
+        const Mat4& tm1 = g.tex_units[1].tex_stack[g.tex_units[1].tex_top];
+        tu1 = tm1.m[0] * u1 + tm1.m[4] * v1 + tm1.m[12];
+        tv1 = tm1.m[1] * u1 + tm1.m[5] * v1 + tm1.m[13];
+    }
     return GlImmVert{x, y, z, r, g_c, b, a, tu0, tv0, tu1, tv1};
 }
 
@@ -685,15 +756,41 @@ void emit_screen_point(const gpu::core::util::ScreenVertex& p) {
     push_screen_tri_raw(ScreenTri{{v0, v2, v3}}, false, 0u);
 }
 
-void submit_model_tri(GlImmVert a, GlImmVert b, GlImmVert c) {
+inline uint8_t xform_outcode(float x, float y, float z, float w) {
+    uint8_t oc = 0u;
+    if (w <= 1e-4f || z + w < 0.0f) oc |= 0x01u;
+    if (w - z < 0.0f)               oc |= 0x02u;
+    if (x + w < 0.0f)               oc |= 0x04u;
+    if (w - x < 0.0f)               oc |= 0x08u;
+    if (y + w < 0.0f)               oc |= 0x10u;
+    if (w - y < 0.0f)               oc |= 0x20u;
+    return oc;
+}
+
+inline XformVert xform_vert(const Mat4& mvp, const GlImmVert& v) {
+    const float cx = mvp.m[0] * v.x + mvp.m[4] * v.y + mvp.m[8]  * v.z + mvp.m[12];
+    const float cy = mvp.m[1] * v.x + mvp.m[5] * v.y + mvp.m[9]  * v.z + mvp.m[13];
+    const float cz = mvp.m[2] * v.x + mvp.m[6] * v.y + mvp.m[10] * v.z + mvp.m[14];
+    const float cw = mvp.m[3] * v.x + mvp.m[7] * v.y + mvp.m[11] * v.z + mvp.m[15];
+    return XformVert{cx, cy, cz, cw, v.r, v.g, v.b, v.a, v.u, v.v, v.u1, v.v1, xform_outcode(cx, cy, cz, cw)};
+}
+
+inline uint32_t pack_rgba_f(float r, float g, float b, float a) {
+    auto c8 = [](float f) -> uint32_t {
+        if (f <= 0.0f) return 0u;
+        if (f >= 1.0f) return 255u;
+        return static_cast<uint32_t>(f * 255.0f);
+    };
+    return (c8(a) << 24) | (c8(r) << 16) | (c8(g) << 8) | c8(b);
+}
+
+void submit_xform_tri(XformVert a, XformVert b, XformVert c) {
     GlContext& g = ctx();
+    // Trivial reject: all 3 vertices outside the same frustum plane.
+    if ((a.outcode & b.outcode & c.outcode) != 0u) return;
     if (!g.color_mask_all) return;
     if (g.depth_test && g.depth_func == GL_NEVER) return;
-    if (g.cull_en && g.cull_mode == CullMode::kNone) return; // GL_FRONT_AND_BACK sentinel handled below
-    if (g.shade_model == GL_FLAT) {
-        a.r = c.r; a.g = c.g; a.b = c.b; a.a = c.a;
-        b.r = c.r; b.g = c.g; b.b = c.b; b.a = c.a;
-    }
+    if (g.cull_en && g.cull_mode == CullMode::kNone) return;
 
     const uint32_t tgem0 = unit_tex_gem(0u);
     const uint32_t tgem1 = unit_tex_gem(1u);
@@ -702,15 +799,67 @@ void submit_model_tri(GlImmVert a, GlImmVert b, GlImmVert c) {
         a.r = a.g = a.b = a.a = 1.0f;
         b.r = b.g = b.b = b.a = 1.0f;
         c.r = c.g = c.b = c.a = 1.0f;
+    } else if (g.shade_model == GL_FLAT) {
+        a.r = c.r; a.g = c.g; a.b = c.b; a.a = c.a;
+        b.r = c.r; b.g = c.g; b.b = c.b; b.a = c.a;
     }
 
-    const Mat4& mvp = get_mvp();
-    const ClipVertex c0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, a.r, a.g, a.b, a.u, a.v, a.a);
-    const ClipVertex c1 = gpu::core::util::transform_vertex(mvp, b.x, b.y, b.z, b.r, b.g, b.b, b.u, b.v, b.a);
-    const ClipVertex c2 = gpu::core::util::transform_vertex(mvp, c.x, c.y, c.z, c.r, c.g, c.b, c.u, c.v, c.a);
+    const CullMode cm = g.cull_en ? g.cull_mode : CullMode::kNone;
+    const bool warp_ok = ((g.caps & abi::kDrmCapDualTex) != 0u) &&
+                         g.poly_mode == GL_FILL && g.active_query == 0u &&
+                         use_tex0 && tex_hw_ok(0u) && (tgem1 == 0u || tex_hw_ok(1u));
+
+    // Fast trivial-accept float WARP path: zero clipping, zero 16.16 fixed-point round-trip!
+    if (warp_ok && (a.outcode | b.outcode | c.outcode) == 0u) {
+        const float hw = g.vp.width * 0.5f, hh = g.vp.height * 0.5f;
+        const float vx = g.vp.x + hw, vy = g.vp.y + hh;
+        const float zmin = g.vp.min_depth, zrng = g.vp.max_depth - g.vp.min_depth;
+        constexpr float kZScale = 65535.0f / 65536.0f;
+
+        const float iw0 = 1.0f / a.cw, iw1 = 1.0f / b.cw, iw2 = 1.0f / c.cw;
+        const float sx0 = vx + a.cx * iw0 * hw, sy0 = vy - a.cy * iw0 * hh;
+        const float sx1 = vx + b.cx * iw1 * hw, sy1 = vy - b.cy * iw1 * hh;
+        const float sx2 = vx + c.cx * iw2 * hw, sy2 = vy - c.cy * iw2 * hh;
+        if (cm != CullMode::kNone) {
+            float cross = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+            if (!g.front_ccw) cross = -cross;
+            if (cm == CullMode::kBack && cross >= 0.0f) return;
+            if (cm == CullMode::kFront && cross <= 0.0f) return;
+        }
+        auto proj_z = [&](float cz, float iw) -> float {
+            float zc = zmin + (cz * iw * 0.5f + 0.5f) * zrng;
+            if (zc < 0.0f) zc = 0.0f;
+            if (zc > 1.0f) zc = 1.0f;
+            return zc * kZScale;
+        };
+        const bool is_dual = (tgem1 != 0u);
+        if (g.tri_count > 0u) flush_tris();
+        if (g.warp_tri_count > 0u &&
+            (g.warp_batch_dual != is_dual || g.warp_tex0_gem != tgem0 ||
+             g.warp_tex1_gem != tgem1 || g.warp_tri_count >= kMaxBatchTris)) {
+            flush_tris();
+        }
+        g.warp_batch_dual = is_dual;
+        g.warp_tex0_gem = tgem0;
+        g.warp_tex1_gem = tgem1;
+        abi::GpuWarpVtx2F* out = g.warp_batch + g.warp_tri_count * 3u;
+        const uint32_t col0 = pack_rgba_f(a.r, a.g, a.b, a.a);
+        const uint32_t col1 = pack_rgba_f(b.r, b.g, b.b, b.a);
+        const uint32_t col2 = pack_rgba_f(c.r, c.g, c.b, c.a);
+        out[0] = abi::GpuWarpVtx2F{sx0, sy0, proj_z(a.cz, iw0), iw0, col0, 0xFF000000u, a.u0, a.v0, a.u1, a.v1};
+        out[1] = abi::GpuWarpVtx2F{sx1, sy1, proj_z(b.cz, iw1), iw1, col1, 0xFF000000u, b.u0, b.v0, b.u1, b.v1};
+        out[2] = abi::GpuWarpVtx2F{sx2, sy2, proj_z(c.cz, iw2), iw2, col2, 0xFF000000u, c.u0, c.v0, c.u1, c.v1};
+        ++g.warp_tri_count;
+        return;
+    }
+
+    if (g.warp_tri_count > 0u) flush_tris();
+
+    const ClipVertex c0{a.cx, a.cy, a.cz, a.cw, a.r, a.g, a.b, a.a, a.u0, a.v0};
+    const ClipVertex c1{b.cx, b.cy, b.cz, b.cw, b.r, b.g, b.b, b.a, b.u0, b.v0};
+    const ClipVertex c2{c.cx, c.cy, c.cz, c.cw, c.r, c.g, c.b, c.a, c.u0, c.v0};
 
     ScreenTri out_tris[gpu::core::util::kMaxClippedTris]{};
-    const CullMode cm = g.cull_en ? g.cull_mode : CullMode::kNone;
     const size_t n = gpu::core::util::clip_and_project_tri(c0, c1, c2, g.vp, cm, out_tris, g.front_ccw);
     if (g.poly_mode == GL_FILL && n > 0u) {
         if (g.tri_count > 0u &&
@@ -736,12 +885,7 @@ void submit_model_tri(GlImmVert a, GlImmVert b, GlImmVert c) {
 
     // GL 1.3 Multitexture Pass 1 (batched in tri_batch1 and flushed alongside pass 0)
     if (tgem1 != 0u && g.poly_mode == GL_FILL && n > 0u) {
-        const bool unclipped = (n == 1u &&
-            c0.w > 1e-4f && c1.w > 1e-4f && c2.w > 1e-4f &&
-            c0.x >= -c0.w && c0.x <= c0.w && c0.y >= -c0.w && c0.y <= c0.w && c0.z >= -c0.w && c0.z <= c0.w &&
-            c1.x >= -c1.w && c1.x <= c1.w && c1.y >= -c1.w && c1.y <= c1.w && c1.z >= -c1.w && c1.z <= c1.w &&
-            c2.x >= -c2.w && c2.x <= c2.w && c2.y >= -c2.w && c2.y <= c2.w && c2.z >= -c2.w && c2.z <= c2.w);
-        if (unclipped && g.tri_count1 < kMaxBatchTris) {
+        if ((a.outcode | b.outcode | c.outcode) == 0u && n == 1u && g.tri_count1 < kMaxBatchTris) {
             ScreenTri st = out_tris[0];
             st.v[0].rgb = 0xFFFFFFFFu; st.v[0].u16 = static_cast<int32_t>(a.u1 * 65536.0f); st.v[0].v16 = static_cast<int32_t>(a.v1 * 65536.0f);
             st.v[1].rgb = 0xFFFFFFFFu; st.v[1].u16 = static_cast<int32_t>(b.u1 * 65536.0f); st.v[1].v16 = static_cast<int32_t>(b.v1 * 65536.0f);
@@ -1377,7 +1521,9 @@ void glMatrixMode(GLenum mode) {
 
 void glLoadIdentity() {
     cur_matrix() = Mat4::identity();
-    ctx().mvp_dirty = true;
+    GlContext& g = ctx();
+    if (g.mat_mode == GL_TEXTURE) g.tex_units[g.active_tex_unit].tex_non_ident = false;
+    else g.mvp_dirty = true;
 }
 
 void glLoadMatrixf(const GLfloat* m16) {
@@ -1841,55 +1987,61 @@ void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
         }
         break;
     case GL_TRIANGLES:
-        g.imm_verts[g.imm_cnt++] = v;
+        g.imm_xv[g.imm_cnt++] = xform_vert(get_mvp(), v);
         if (g.imm_cnt == 3u) {
-            submit_model_tri(g.imm_verts[0], g.imm_verts[1], g.imm_verts[2]);
+            submit_xform_tri(g.imm_xv[0], g.imm_xv[1], g.imm_xv[2]);
             g.imm_cnt = 0u;
         }
         break;
-    case GL_TRIANGLE_STRIP:
+    case GL_TRIANGLE_STRIP: {
+        const XformVert xv = xform_vert(get_mvp(), v);
         if (g.imm_cnt < 2u) {
-            g.imm_verts[g.imm_cnt++] = v;
+            g.imm_xv[g.imm_cnt++] = xv;
         } else {
-            if ((g.strip_idx & 1u) == 0u) submit_model_tri(g.imm_verts[0], g.imm_verts[1], v);
-            else                          submit_model_tri(g.imm_verts[1], g.imm_verts[0], v);
-            g.imm_verts[0] = g.imm_verts[1];
-            g.imm_verts[1] = v;
+            if ((g.strip_idx & 1u) == 0u) submit_xform_tri(g.imm_xv[0], g.imm_xv[1], xv);
+            else                          submit_xform_tri(g.imm_xv[1], g.imm_xv[0], xv);
+            g.imm_xv[0] = g.imm_xv[1];
+            g.imm_xv[1] = xv;
             ++g.strip_idx;
         }
         break;
+    }
     case GL_TRIANGLE_FAN:
-    case GL_POLYGON:
+    case GL_POLYGON: {
+        const XformVert xv = xform_vert(get_mvp(), v);
         if (g.imm_cnt == 0u) {
-            g.first_vert = v;
+            g.first_xv = xv;
             g.imm_cnt = 1u;
         } else if (g.imm_cnt == 1u) {
-            g.imm_verts[0] = v;
+            g.imm_xv[0] = xv;
             g.imm_cnt = 2u;
         } else {
-            submit_model_tri(g.first_vert, g.imm_verts[0], v);
-            g.imm_verts[0] = v;
+            submit_xform_tri(g.first_xv, g.imm_xv[0], xv);
+            g.imm_xv[0] = xv;
         }
         break;
+    }
     case GL_QUADS:
-        g.imm_verts[g.imm_cnt++] = v;
+        g.imm_xv[g.imm_cnt++] = xform_vert(get_mvp(), v);
         if (g.imm_cnt == 4u) {
-            submit_model_tri(g.imm_verts[0], g.imm_verts[1], g.imm_verts[2]);
-            submit_model_tri(g.imm_verts[0], g.imm_verts[2], g.imm_verts[3]);
+            submit_xform_tri(g.imm_xv[0], g.imm_xv[1], g.imm_xv[2]);
+            submit_xform_tri(g.imm_xv[0], g.imm_xv[2], g.imm_xv[3]);
             g.imm_cnt = 0u;
         }
         break;
-    case GL_QUAD_STRIP:
+    case GL_QUAD_STRIP: {
+        const XformVert xv = xform_vert(get_mvp(), v);
         if (g.imm_cnt < 3u) {
-            g.imm_verts[g.imm_cnt++] = v;
+            g.imm_xv[g.imm_cnt++] = xv;
         } else {
-            submit_model_tri(g.imm_verts[0], g.imm_verts[1], v);
-            submit_model_tri(g.imm_verts[0], v, g.imm_verts[2]);
-            g.imm_verts[0] = g.imm_verts[2];
-            g.imm_verts[1] = v;
+            submit_xform_tri(g.imm_xv[0], g.imm_xv[1], xv);
+            submit_xform_tri(g.imm_xv[0], xv, g.imm_xv[2]);
+            g.imm_xv[0] = g.imm_xv[2];
+            g.imm_xv[1] = xv;
             g.imm_cnt = 2u;
         }
         break;
+    }
     default:
         break;
     }
@@ -2073,22 +2225,44 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         for (GLint i = 0; i + 1 < count; ++i) submit_model_line(fetch_va_vert(first + i), fetch_va_vert(first + i + 1));
         if (mode == GL_LINE_LOOP && count >= 2) submit_model_line(fetch_va_vert(first + count - 1), fetch_va_vert(first));
     } else if (mode == GL_TRIANGLES) {
+        const Mat4& mvp = get_mvp();
         for (GLint i = 0; i + 2 < count; i += 3) {
-            submit_model_tri(fetch_va_vert(first + i), fetch_va_vert(first + i + 1), fetch_va_vert(first + i + 2));
+            submit_xform_tri(xform_vert(mvp, fetch_va_vert(first + i)),
+                             xform_vert(mvp, fetch_va_vert(first + i + 1)),
+                             xform_vert(mvp, fetch_va_vert(first + i + 2)));
         }
     } else if (mode == GL_TRIANGLE_STRIP) {
-        for (GLint i = 0; i + 2 < count; ++i) {
-            if ((i & 1) == 0) submit_model_tri(fetch_va_vert(first + i), fetch_va_vert(first + i + 1), fetch_va_vert(first + i + 2));
-            else              submit_model_tri(fetch_va_vert(first + i + 1), fetch_va_vert(first + i), fetch_va_vert(first + i + 2));
+        if (count >= 3) {
+            const Mat4& mvp = get_mvp();
+            XformVert v0 = xform_vert(mvp, fetch_va_vert(first));
+            XformVert v1 = xform_vert(mvp, fetch_va_vert(first + 1));
+            for (GLint i = 2; i < count; ++i) {
+                const XformVert v2 = xform_vert(mvp, fetch_va_vert(first + i));
+                if ((i & 1) == 0) submit_xform_tri(v0, v1, v2);
+                else              submit_xform_tri(v1, v0, v2);
+                v0 = v1; v1 = v2;
+            }
         }
     } else if (mode == GL_TRIANGLE_FAN || mode == GL_POLYGON) {
-        const GlImmVert v0 = fetch_va_vert(first);
-        for (GLint i = 1; i + 1 < count; ++i) submit_model_tri(v0, fetch_va_vert(first + i), fetch_va_vert(first + i + 1));
+        if (count >= 3) {
+            const Mat4& mvp = get_mvp();
+            const XformVert v0 = xform_vert(mvp, fetch_va_vert(first));
+            XformVert prev = xform_vert(mvp, fetch_va_vert(first + 1));
+            for (GLint i = 2; i < count; ++i) {
+                const XformVert cur = xform_vert(mvp, fetch_va_vert(first + i));
+                submit_xform_tri(v0, prev, cur);
+                prev = cur;
+            }
+        }
     } else if (mode == GL_QUADS) {
+        const Mat4& mvp = get_mvp();
         for (GLint i = 0; i + 3 < count; i += 4) {
-            const GlImmVert v0 = fetch_va_vert(first + i), v1 = fetch_va_vert(first + i + 1);
-            const GlImmVert v2 = fetch_va_vert(first + i + 2), v3 = fetch_va_vert(first + i + 3);
-            submit_model_tri(v0, v1, v2); submit_model_tri(v0, v2, v3);
+            const XformVert v0 = xform_vert(mvp, fetch_va_vert(first + i));
+            const XformVert v1 = xform_vert(mvp, fetch_va_vert(first + i + 1));
+            const XformVert v2 = xform_vert(mvp, fetch_va_vert(first + i + 2));
+            const XformVert v3 = xform_vert(mvp, fetch_va_vert(first + i + 3));
+            submit_xform_tri(v0, v1, v2);
+            submit_xform_tri(v0, v2, v3);
         }
     }
 }
@@ -2107,17 +2281,35 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
     if (mode == GL_LINES) {
         for (GLsizei i = 0; i + 1 < count; i += 2) submit_model_line(fetch_va_vert(get_idx(i)), fetch_va_vert(get_idx(i + 1)));
     } else if (mode == GL_TRIANGLES) {
+        const Mat4& mvp = get_mvp();
         for (GLsizei i = 0; i + 2 < count; i += 3) {
-            submit_model_tri(fetch_va_vert(get_idx(i)), fetch_va_vert(get_idx(i + 1)), fetch_va_vert(get_idx(i + 2)));
+            submit_xform_tri(xform_vert(mvp, fetch_va_vert(get_idx(i))),
+                             xform_vert(mvp, fetch_va_vert(get_idx(i + 1))),
+                             xform_vert(mvp, fetch_va_vert(get_idx(i + 2))));
         }
     } else if (mode == GL_TRIANGLE_STRIP) {
-        for (GLsizei i = 0; i + 2 < count; ++i) {
-            if ((i & 1) == 0) submit_model_tri(fetch_va_vert(get_idx(i)), fetch_va_vert(get_idx(i + 1)), fetch_va_vert(get_idx(i + 2)));
-            else              submit_model_tri(fetch_va_vert(get_idx(i + 1)), fetch_va_vert(get_idx(i)), fetch_va_vert(get_idx(i + 2)));
+        if (count >= 3) {
+            const Mat4& mvp = get_mvp();
+            XformVert v0 = xform_vert(mvp, fetch_va_vert(get_idx(0)));
+            XformVert v1 = xform_vert(mvp, fetch_va_vert(get_idx(1)));
+            for (GLsizei i = 2; i < count; ++i) {
+                const XformVert v2 = xform_vert(mvp, fetch_va_vert(get_idx(i)));
+                if ((i & 1) == 0) submit_xform_tri(v0, v1, v2);
+                else              submit_xform_tri(v1, v0, v2);
+                v0 = v1; v1 = v2;
+            }
         }
     } else if (mode == GL_TRIANGLE_FAN || mode == GL_POLYGON) {
-        const GlImmVert v0 = fetch_va_vert(get_idx(0));
-        for (GLsizei i = 1; i + 1 < count; ++i) submit_model_tri(v0, fetch_va_vert(get_idx(i)), fetch_va_vert(get_idx(i + 1)));
+        if (count >= 3) {
+            const Mat4& mvp = get_mvp();
+            const XformVert v0 = xform_vert(mvp, fetch_va_vert(get_idx(0)));
+            XformVert prev = xform_vert(mvp, fetch_va_vert(get_idx(1)));
+            for (GLsizei i = 2; i < count; ++i) {
+                const XformVert cur = xform_vert(mvp, fetch_va_vert(get_idx(i)));
+                submit_xform_tri(v0, prev, cur);
+                prev = cur;
+            }
+        }
     }
 }
 

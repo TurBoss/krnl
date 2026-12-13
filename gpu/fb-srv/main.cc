@@ -613,6 +613,45 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                                      reinterpret_cast<const abi::GpuDualTexVertex3dZ*>(cs + off + 24u), tri_cnt);
                 }
             }
+        } else if (op == abi::GpuCmdOp::k3dDrawTexTrisF && words >= 4u) {
+            SurfaceView dst{}, tex{}, zbuf{};
+            const uint32_t tri_cnt = arg(3);
+            const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
+                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
+            const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
+            if (4u + tri_cnt * 24u <= words &&
+                resolve_surface(dev, arg(1), &dst) &&
+                resolve_surface(dev, arg(2), &tex)) {
+                const bool use_z = want_z && zbuf.is_vram;
+                if (dst.is_vram && tex.is_vram && (!want_z || zbuf.is_vram) && dev->hw_draw_tex_tris_f) {
+                    (void)dev->hw_draw_tex_tris_f(dev, dst.vram_off, dst.stride,
+                                                  use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
+                                                  tex.vram_off, tex.width, tex.height,
+                                                  reinterpret_cast<const abi::GpuWarpVtx1F*>(cs + off + 16u), tri_cnt);
+                }
+            }
+        } else if (op == abi::GpuCmdOp::k3dDrawDualTexTrisF && words >= 6u) {
+            SurfaceView dst{}, tex0{}, tex1{}, zbuf{};
+            const uint32_t tex1_fl = arg(4);
+            const uint32_t tri_cnt = arg(5);
+            const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
+                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
+            const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
+            if (6u + tri_cnt * 30u <= words &&
+                resolve_surface(dev, arg(1), &dst) &&
+                resolve_surface(dev, arg(2), &tex0) &&
+                resolve_surface(dev, arg(3), &tex1)) {
+                const bool use_z = want_z && zbuf.is_vram;
+                if (dst.is_vram && tex0.is_vram && tex1.is_vram && (!want_z || zbuf.is_vram) &&
+                    dev->hw_draw_dual_tex_tris_f) {
+                    (void)dev->hw_draw_dual_tex_tris_f(dev, dst.vram_off, dst.stride,
+                                                       use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
+                                                       tex0.vram_off, tex0.width, tex0.height,
+                                                       tex1.vram_off, tex1.width, tex1.height,
+                                                       tex1_fl,
+                                                       reinterpret_cast<const abi::GpuWarpVtx2F*>(cs + off + 24u), tri_cnt);
+                }
+            }
         }
         off += static_cast<size_t>(words) * 4u;
     }

@@ -66,6 +66,16 @@ struct FbDev {
                                   uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
                                   uint32_t tex1_flags,
                                   const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count) = nullptr;
+    bool (*hw_draw_tex_tris_f)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                               uint32_t z_vram_off, bool z_write,
+                               uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                               const abi::GpuWarpVtx1F* verts, uint32_t tri_count) = nullptr;
+    bool (*hw_draw_dual_tex_tris_f)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                                    uint32_t z_vram_off, bool z_write,
+                                    uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
+                                    uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
+                                    uint32_t tex1_flags,
+                                    const abi::GpuWarpVtx2F* verts, uint32_t tri_count) = nullptr;
     // Optional hardware texture upload hook (used by VirtIO-GPU VirGL host textures).
     bool (*hw_upload_tex)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h,
