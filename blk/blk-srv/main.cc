@@ -636,10 +636,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     ? hw_write_raw(phys_sec, target, msg.len)
                                     : hw_read_raw(phys_sec, target, msg.len);
                                 if (!io_ok) reply_code = abi::kErrInval;
+                            } else {
+                                reply_code = abi::kErrInval;
                             }
+                        }
+                        if (reply_code == abi::kErrOk) {
+                            reply_code = static_cast<int32_t>(msg.len);
                         }
                     }
                     }
+                } else {
+                    reply_code = abi::kErrInval;
                 }
             }
             has_reply = true;
