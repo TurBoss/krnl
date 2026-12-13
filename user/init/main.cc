@@ -117,11 +117,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
 #ifdef KRNL_GUI
-    // Graphical desktop/terminal boot: bring up ext2-srv, hid-srv, fb-srv, then fbterm (-> sh over PTY).
+    // Graphical desktop/terminal boot: bring up ext2-srv, hid-srv, fb-srv, then term (-> sh over PTY).
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
     daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
     daemons[6].pid = spawn_with_caps(ring, daemons[6].name, daemons[6].caps, abi::kSpawnServer);
-    (void)spawn_with_caps(ring, "fbterm", abi::kCapSpawn | abi::kCapBind, 0);
+    (void)spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0);
 #else
     // 3. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7) in a single atomic ring batch
     // so hello (#6) cannot preempt init and claim PID #7 before sh is spawned on slower targets.

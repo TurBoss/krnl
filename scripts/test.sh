@@ -102,7 +102,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
         '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01] spawn=OK\)' \
         '\[sh\] hid_input OK \(drv=ps2-i8042 kbd=A mouse=5,2,L\)' \
-        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] px=0x112233 fbterm=OK\)' \
+        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] px=0x112233 term=OK\)' \
         '\[sh\] ipc_bench OK \(fs500=[0-9]+us svc250=[0-9]+us batch512=[0-9]+us\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
@@ -328,7 +328,7 @@ fb_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M 
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] hid_input OK \(drv=virtio-input kbd=A mouse=5,2,L\)' \
-    '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 drv=bochs-vbe hw=1 px=0x112233 fbterm=OK\)' \
+    '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 drv=bochs-vbe hw=1 px=0x112233 term=OK\)' \
     '\[sh\] gpu_drv OK \(drv=bochs-vbe-drv 320x200x32 pitch=1280\)' \
     '\[sh\] hid_drv OK \(drv=virtio-input-drv hw=1\)' \
     '\[sh\] exit 0'
@@ -403,7 +403,7 @@ for pat in \
     '\[sh\] ext2_rw OK' \
     '\[sh\] ether_drv OK \(drv=e1000-drv' \
     '\[sh\] blk_drv OK \(drv=ahci-drv' \
-    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 px=0x112233 fbterm=OK\)' \
+    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 px=0x112233 term=OK\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${q35_out}"; then

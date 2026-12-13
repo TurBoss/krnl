@@ -116,6 +116,14 @@ struct TermCell {
 TermCell g_cells[kMaxGridRows][kMaxGridCols];
 uint16_t g_row_drawn[kMaxGridRows];
 uint8_t  g_row_dirty[kMaxGridRows];
+bool     g_cur_enabled = false;
+bool     g_cur_visible = false;
+uint32_t g_cur_col = 0;
+uint32_t g_cur_row = 0;
+bool     g_cur_drawn_on = false;
+uint32_t g_cur_drawn_col = 0;
+uint32_t g_cur_drawn_row = 0;
+uint32_t g_cur_blink_ticks = 0;
 
 uint8_t rgb_to_idx(uint32_t rgb, bool is_fg) {
     if (is_fg && rgb == kDefaultFg) return 8u;
@@ -194,6 +202,17 @@ void drm_submit_cs(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
 // Flush all dirty rows from the RAM cell grid to fb-srv using batched 2D CS commands.
 void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
     if (g_drm_fd < 0) return;
+
+    const bool cur_on = g_cur_enabled && g_cur_visible && g_cur_row < g_grid_rows && g_cur_col < g_grid_cols;
+    if (cur_on != g_cur_drawn_on ||
+        (cur_on && (g_cur_row != g_cur_drawn_row || g_cur_col != g_cur_drawn_col))) {
+        if (g_cur_drawn_on && g_cur_drawn_row < g_grid_rows) g_row_dirty[g_cur_drawn_row] = 1;
+        if (cur_on && g_cur_row < g_grid_rows) g_row_dirty[g_cur_row] = 1;
+        g_cur_drawn_on = cur_on;
+        g_cur_drawn_row = g_cur_row;
+        g_cur_drawn_col = g_cur_col;
+    }
+
     static uint8_t cs[3840];
     size_t pos = 0;
 
@@ -212,39 +231,49 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
         if (!g_row_dirty[r]) continue;
         g_row_dirty[r] = 0;
 
-        // Find last non-default cell on this row.
+        const bool row_has_cur = cur_on && (r == g_cur_row);
+
+        // Find last non-default cell on this row (including active text cursor cell).
         uint32_t last = 0;
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
             if (g_cells[r][c].ch != ' ' || g_cells[r][c].bg_idx != 8u) {
                 last = c + 1u;
             }
         }
+        if (row_has_cur && g_cur_col + 1u > last) last = g_cur_col + 1u;
 
-        // Emit kBlitMono1bpp runs for consecutive cells sharing (fg_idx, bg_idx).
+        // Emit kBlitMono1bpp runs for consecutive cells sharing (fg_idx, bg_idx),
+        // rendering the active text cursor cell with inverted fg/bg colors.
         uint32_t c = 0;
         while (c < last) {
+            const bool is_cur = row_has_cur && (c == g_cur_col);
             const uint8_t fgi = g_cells[r][c].fg_idx;
             const uint8_t bgi = g_cells[r][c].bg_idx;
             uint32_t run_end = c + 1u;
-            while (run_end < last &&
-                   g_cells[r][run_end].fg_idx == fgi &&
-                   g_cells[r][run_end].bg_idx == bgi &&
-                   (run_end - c) < 64u) {
-                ++run_end;
+            if (!is_cur) {
+                while (run_end < last &&
+                       !(row_has_cur && run_end == g_cur_col) &&
+                       g_cells[r][run_end].fg_idx == fgi &&
+                       g_cells[r][run_end].bg_idx == bgi &&
+                       (run_end - c) < 64u) {
+                    ++run_end;
+                }
             }
             const uint32_t chunk = run_end - c;
             const uint32_t bits_bytes = chunk * g_font_h;
             const uint32_t bits_words = (bits_bytes + 3u) / 4u;
             const uint16_t words = static_cast<uint16_t>(8u + bits_words);
             if (pos + static_cast<size_t>(words) * 4u > sizeof(cs)) flush_batch();
+            const uint32_t fg_rgb = is_cur ? idx_to_rgb(bgi, false) : idx_to_rgb(fgi, true);
+            const uint32_t bg_rgb = is_cur ? idx_to_rgb(fgi, true)  : idx_to_rgb(bgi, false);
             push_u32(abi::gpu_cmd_hdr(abi::GpuCmdOp::kBlitMono1bpp, words));
             push_u32(g_scanout_handle);
             push_u32(c * kFontW);
             push_u32(r * g_font_h);
             push_u32(chunk * kFontW);
             push_u32(g_font_h);
-            push_u32(idx_to_rgb(fgi, true));
-            push_u32(idx_to_rgb(bgi, false));
+            push_u32(fg_rgb);
+            push_u32(bg_rgb);
             uint8_t* dst_bits = cs + pos;
             for (uint32_t gy = 0; gy < g_font_h; ++gy) {
                 for (uint32_t k = 0; k < chunk; ++k) {
@@ -441,6 +470,12 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
         }
         ts.cx += kFontW;
     }
+    g_cur_col = ts.cx / kFontW;
+    g_cur_row = ts.cy / g_font_h;
+    if (g_cur_enabled) {
+        g_cur_visible = true;
+        g_cur_blink_ticks = 0;
+    }
     term_flush(ring, shm_id, shm_buf);
 }
 
@@ -552,8 +587,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr uint32_t kBg = kDefaultBg;
     TermState ts{};
     if (!once_mode) {
+        g_cur_enabled = true;
+        g_cur_visible = true;
         char bar[80]{};
-        size_t bp = usr::append_str(bar, 0, "\x1b[30;46m krnl fbterm | ");
+        size_t bp = usr::append_str(bar, 0, "\x1b[30;46m krnl term | ");
         bp = usr::append_uint(bar, bp, width);
         bar[bp++] = 'x';
         bp = usr::append_uint(bar, bp, height);
@@ -561,8 +598,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         bar[bp] = '\0';
         term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, bar);
     } else {
+        g_cur_enabled = false;
+        g_cur_visible = false;
         term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts,
-                   "KRNL FBTERM\n$ ");
+                   "KRNL TERM\n$ ");
     }
 
     const int32_t kfd = open_wait("/dev/kbd", abi::kOpenRead, 200);
@@ -885,6 +924,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (wr != abi::kErrAgain) {
                 running = false;
                 break;
+            }
+        }
+        if (g_cur_enabled) {
+            if (++g_cur_blink_ticks >= 33u) { // ~500 ms blink toggle (15 ms sleep per tick)
+                g_cur_blink_ticks = 0;
+                g_cur_visible = !g_cur_visible;
+                term_flush(ring, static_cast<uint32_t>(shm_id), shm_buf);
             }
         }
         int32_t sr = abi::kErrAgain;

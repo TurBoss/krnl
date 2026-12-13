@@ -3221,13 +3221,13 @@ static const char* g_ctl_path = "/dev/consctl";
         }
     }
 
-    // Exercise fbterm (8x8 bitmap font + /dev/kbd + /dev/mouse rendering to /dev/fb0/data).
-    bool fbterm_ok = false;
+    // Exercise term (8x16 PSF font + /dev/kbd + /dev/mouse rendering to /dev/fb0/data).
+    bool term_ok = false;
     if (ok) {
-        static constexpr char kFbTerm[] = "fbterm";
-        static constexpr char kFbArg[]  = "--once";
+        static constexpr char kTerm[]  = "term";
+        static constexpr char kFbArg[] = "--once";
         abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                    reinterpret_cast<uintptr_t>(kFbTerm), sizeof(kFbTerm) - 1, 0, 91);
+                                    reinterpret_cast<uintptr_t>(kTerm), sizeof(kTerm) - 1, 0, 91);
         sp.aux[0] = reinterpret_cast<uintptr_t>(kFbArg);
         sp.aux[1] = sizeof(kFbArg) - 1;
         const int32_t ftid = usr::ring_call(ring, sp);
@@ -3236,10 +3236,10 @@ static const char* g_ctl_path = "/dev/consctl";
             while (wres == abi::kErrAgain) {
                 wres = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(ftid), 0, 0, 0, 92));
             }
-            fbterm_ok = (wres == 0);
+            term_ok = (wres == 0);
         }
     }
-    ok = ok && fbterm_ok;
+    ok = ok && term_ok;
 
     char out[192]{};
     size_t pos = usr::append_str(out, 0, ok ? "[sh] fb_gfx OK (" : "[sh] fb_gfx FAIL (");
@@ -3248,7 +3248,7 @@ static const char* g_ctl_path = "/dev/consctl";
     static constexpr char kHex[] = "0123456789abcdef";
     out[pos++] = '0'; out[pos++] = 'x';
     for (int s = 20; s >= 0; s -= 4) out[pos++] = kHex[(px_val >> s) & 0xFu];
-    pos = usr::append_str(out, pos, fbterm_ok ? " fbterm=OK)\n" : " fbterm=FAIL)\n");
+    pos = usr::append_str(out, pos, term_ok ? " term=OK)\n" : " term=FAIL)\n");
     out[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
