@@ -199,7 +199,7 @@ void drm_submit_cs(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
     while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
 }
 
-// Flush all dirty rows from the RAM cell grid to fb-srv using batched 2D CS commands.
+// Flush all dirty rows from the RAM cell grid to gpu-srv using batched 2D CS commands.
 void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
     if (g_drm_fd < 0) return;
 

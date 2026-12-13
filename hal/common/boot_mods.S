@@ -219,11 +219,11 @@ g_mod_snd_srv_start:
 g_mod_snd_srv_end:
 
 .balign 16
-.global g_mod_fb_srv_start
-.global g_mod_fb_srv_end
-g_mod_fb_srv_start:
-    .incbin "fb-srv.elf"
-g_mod_fb_srv_end:
+.global g_mod_gpu_srv_start
+.global g_mod_gpu_srv_end
+g_mod_gpu_srv_start:
+    .incbin "gpu-srv.elf"
+g_mod_gpu_srv_end:
 
 .balign 16
 .global g_mod_term_start

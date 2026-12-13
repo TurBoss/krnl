@@ -30,7 +30,7 @@ struct FbDev {
     size_t fb_bytes = 0;   // active scanout size
     size_t vram_bytes = 0; // total mapped VRAM aperture (for multi-BO / double-buffering / 3D)
 
-    // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in fb-srv).
+    // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in gpu-srv).
     bool (*hw_fill_rect)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                          uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) = nullptr;
     bool (*hw_blit_2d)(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,

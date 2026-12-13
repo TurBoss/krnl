@@ -60,7 +60,7 @@ bool drm_submit_cs(abi::IoRing& ring, int32_t drm_fd, uint32_t shm_id, char* shm
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
     if (r < 0) return false;
-    // Wait for fb-srv to finish consuming shm_buf before the caller overwrites it
+    // Wait for gpu-srv to finish consuming shm_buf before the caller overwrites it
     // (kWrite with kSqeFlagShm is async fire-and-forget).
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(drm_fd),
                                 0, sizeof(abi::DrmResp), 0, 13);

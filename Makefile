@@ -247,7 +247,7 @@ USER_ELFS := \
 	$(USER_DIR)/devmgr.elf \
 	$(USER_DIR)/hid-srv.elf \
 	$(USER_DIR)/snd-srv.elf \
-	$(USER_DIR)/fb-srv.elf \
+	$(USER_DIR)/gpu-srv.elf \
 	$(USER_DIR)/term.elf \
 	$(USER_DIR)/tri3d.elf \
 	$(USER_DIR)/gldemo.elf \
@@ -1125,10 +1125,10 @@ $(USER_DIR)/fb_bochs.o: gpu/drivers/bochs-vbe/driver.cc gpu/drivers/fb_drv.h inc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb-srv.elf: gpu/fb-srv/main.cc gpu/drivers/fb_drv.h include/abi/drm.h $(FB_DRV_OBJS) $(GPU_CORE_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc gpu/drivers/fb_drv.h include/abi/drm.h $(FB_DRV_OBJS) $(GPU_CORE_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -c gpu/fb-srv/main.cc -o $(USER_DIR)/fb-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fb-srv.o $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c gpu/gpu-srv/main.cc -o $(USER_DIR)/gpu-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(USER_LIB)
 
 $(USER_DIR)/term.elf: user/term/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1217,7 +1217,7 @@ deploy-nfs: all
 	@if [ -f $(BUILD_DIR)/krnl.elf ]; then cp $(BUILD_DIR)/krnl.elf $(NFS_DIR)/$(ARCH)/krnl.elf; fi
 	@if [ -f $(BUILD_DIR)/krnl.bzImage ]; then cp $(BUILD_DIR)/krnl.bzImage $(NFS_DIR)/$(ARCH)/krnl.bzImage; fi
 	@if [ -f $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI ]; then cp $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI $(NFS_DIR)/$(ARCH)/BOOTX64.EFI; fi
-	@for f in fb-srv term gltest tri3d; do \
+	@for f in gpu-srv term gltest tri3d; do \
 		if [ -f $(USER_DIR)/$$f.elf ]; then cp $(USER_DIR)/$$f.elf $(NFS_DIR)/$(ARCH)/bin/$$f; fi; \
 	done
 	@if [ -f build/$(ARCH)/tyr-glquake.strip ]; then cp build/$(ARCH)/tyr-glquake.strip $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; \

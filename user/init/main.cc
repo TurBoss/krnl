@@ -92,7 +92,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"ext2-srv", abi::kCapServer, -1},
         {"devmgr",   abi::kCapServer | abi::kCapSpawn, -1},
         {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1},
-        {"fb-srv",   abi::kCapConsole | abi::kCapServer, -1},
+        {"gpu-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"snd-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"fat-srv",  abi::kCapServer, -1},
         {"iso9660-srv", abi::kCapServer, -1},
@@ -117,7 +117,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
 #ifdef KRNL_GUI
-    // Graphical desktop/terminal boot: bring up ext2-srv, hid-srv, fb-srv, then term (-> sh over PTY).
+    // Graphical desktop/terminal boot: bring up ext2-srv, hid-srv, gpu-srv, then term (-> sh over PTY).
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
     daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
     daemons[6].pid = spawn_with_caps(ring, daemons[6].name, daemons[6].caps, abi::kSpawnServer);
@@ -274,7 +274,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
             } else if (starts_with(cmd, "load ")) {
-                // Hot-reload a daemon binary from VFS/NFS: "load fb-srv /nfs/bin/fb-srv"
+                // Hot-reload a daemon binary from VFS/NFS: "load gpu-srv /nfs/x86/bin/gpu-srv"
                 const char* p = cmd + 5;
                 char target[32]{};
                 size_t ti = 0;

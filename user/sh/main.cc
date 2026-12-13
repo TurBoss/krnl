@@ -3161,7 +3161,7 @@ static const char* g_ctl_path = "/dev/consctl";
 [[gnu::noinline]] void run_fbtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
     if (sfd >= 0) {
-        static constexpr char kStart[] = "start fb-srv";
+        static constexpr char kStart[] = "start gpu-srv";
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(sfd),
                                            reinterpret_cast<uintptr_t>(kStart), sizeof(kStart) - 1, 0, 86));
         usr::close(ring, sfd);
