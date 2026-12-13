@@ -974,7 +974,7 @@ bool r300_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
         w32(d, kRegOvrClr, 0u);
         w32(d, kRegOvrWidLeftRight, 0u);
         w32(d, kRegOvrWidTopBottom, 0u);
-        w32(d, kRegDisplayBaseAddr, 0u);
+        w32(d, kRegDisplayBaseAddr, d->mc_fb_base);
         w32(d, kRegCrtcOffset, 0u);
         w32(d, kRegCrtcOffsetCntl, 0u);
         const uint32_t pitch_chars = pitch_px / 8u;

@@ -899,7 +899,7 @@ bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t b
     w32(r->mmio, kRegOvrClr, 0u);
     w32(r->mmio, kRegOvrWidLeftRight, 0u);
     w32(r->mmio, kRegOvrWidTopBottom, 0u);
-    w32(r->mmio, kRegDisplayBaseAddr, 0u);
+    w32(r->mmio, kRegDisplayBaseAddr, r->mc_fb_base);
     w32(r->mmio, kRegCrtcOffset, 0u);
     w32(r->mmio, kRegCrtcOffsetCntl, 0u);
     const uint32_t pitch_chars = pitch_px / 8u;
@@ -945,6 +945,8 @@ bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t b
     r->scanout_vram_off = 0u;
     radeon_invalidate_cache(r);
     radeon_init_2d(r);
+    (void)radeon_hw_fill_rect(self, 0u, pitch_px, 0u, 0u, width, height, 0x00000000u);
+    radeon_wait_idle(self);
     return true;
 }
 
