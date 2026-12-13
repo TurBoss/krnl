@@ -634,6 +634,7 @@ struct Task {
     abi::IoRing* pinned_ring_ptr;
     char name[16];
     char args[128];
+    bool reserve_stdio;
     size_t args_len;
     char env[192];
     size_t env_len;
@@ -1166,7 +1167,8 @@ void schedule_next() {
 }
 
 int32_t alloc_fd(Task* t, FdKind kind, uint8_t service_idx, uint32_t flags, uint32_t server_fid = 0) {
-    for (size_t i = 0; i < kMaxFds; ++i) {
+    // A missing standard stream must not alias the next file opened by an ELF.
+    for (size_t i = t->reserve_stdio ? 3 : 0; i < kMaxFds; ++i) {
         if (t->fds[i].kind == FdKind::kNone) {
             t->fds[i].kind = kind;
             t->fds[i].service_idx = service_idx;
@@ -2090,6 +2092,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrBadFd;
         }
         Pipe& p = g_pipes[pidx];
+        if (fd.kind == FdKind::kPipeWrite && p.read_open == 0) return abi::kErrReset;
         uint8_t tmp[128];
         uint32_t n = sqe.len;
         if (n > sizeof(tmp)) n = sizeof(tmp);
@@ -4119,6 +4122,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     Task& t = g_tasks[slot];
     t.aspace = aspace;
     t.id = task_id;
+    t.reserve_stdio = true;
     t.caps = caps;
     t.uid = parent ? parent->uid : 0u;
     t.gid = parent ? parent->gid : 0u;
@@ -5590,6 +5594,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.pinned_ring_ptr = nullptr;
     t.args[0] = '\0';
     t.args_len = 0;
+    t.reserve_stdio = parent->reserve_stdio;
     for (size_t i = 0; i <= parent->env_len; ++i) t.env[i] = parent->env[i];
     t.env_len = parent->env_len;
     for (size_t i = 0; i <= parent->cwd_len; ++i) t.cwd[i] = parent->cwd[i];
@@ -5894,6 +5899,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     for (size_t i = 0; i < sizeof(child.name); ++i) child.name[i] = parent->name[i];
     for (size_t i = 0; i <= parent->args_len; ++i) child.args[i] = parent->args[i];
     child.args_len = parent->args_len;
+    child.reserve_stdio = parent->reserve_stdio;
     for (size_t i = 0; i <= parent->env_len; ++i) child.env[i] = parent->env[i];
     child.env_len = parent->env_len;
     for (size_t i = 0; i <= parent->cwd_len; ++i) child.cwd[i] = parent->cwd[i];
@@ -7757,6 +7763,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
         ++ni;
     }
     t.name[ni] = '\0';
+    t.reserve_stdio = false;
     t.args[0] = '\0';
     t.args_len = 0;
     if (parent && parent->env_len > 0) {
