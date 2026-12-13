@@ -5,9 +5,10 @@ import sys
 
 
 def main() -> None:
-    if len(sys.argv) != 4:
-        sys.exit(f"usage: {sys.argv[0]} <bzimage_setup.bin> <krnl_bz.pe> <out.bzImage>")
+    if len(sys.argv) not in (4, 5):
+        sys.exit(f"usage: {sys.argv[0]} <bzimage_setup.bin> <krnl_bz.pe> <out.bzImage> [out_mb.elf]")
     setup_path, pe_path, out_path = sys.argv[1:4]
+    mb_elf_path = sys.argv[4] if len(sys.argv) == 5 else None
 
     setup = bytearray(open(setup_path, "rb").read())
     pe = open(pe_path, "rb").read()
@@ -62,6 +63,52 @@ def main() -> None:
     with open(out_path, "wb") as f:
         f.write(setup)
         f.write(flat)
+
+    if mb_elf_path:
+        # Place 12-byte Multiboot 1 header in unused header space at flat[0x40:0x4C]
+        # (file offset 0x1040, 4-byte aligned, within first 8 KiB of ELF).
+        mb_magic = 0x1BADB002
+        mb_flags = 0x00000003  # page-align + meminfo
+        mb_csum = (-(mb_magic + mb_flags)) & 0xFFFFFFFF
+        struct.pack_into("<III", flat, 0x40, mb_magic, mb_flags, mb_csum)
+
+        # Wrap flattened 0x100000 image in a single-PT_LOAD ELF32 (EM_386) so GRUB,
+        # SYSLINUX mboot.c32, iPXE multiboot, and QEMU -kernel all boot it directly
+        # in 32-bit protected mode -> bzimage_entry_32 -> 64-bit long mode.
+        entry_va = image_base + entry_rva
+        memsz = image_end - image_base
+        ehdr = struct.pack(
+            "<16sHHIIIIIHHHHHH",
+            b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
+            2,          # ET_EXEC
+            3,          # EM_386
+            1,          # EV_CURRENT
+            entry_va,   # e_entry
+            52,         # e_phoff
+            0,          # e_shoff
+            0,          # e_flags
+            52,         # e_ehsize
+            32,         # e_phentsize
+            1,          # e_phnum
+            0, 0, 0,    # shdr fields
+        )
+        phdr = struct.pack(
+            "<IIIIIIII",
+            1,          # PT_LOAD
+            0x1000,     # p_offset
+            image_base, # p_vaddr
+            image_base, # p_paddr
+            len(flat),  # p_filesz
+            memsz,      # p_memsz
+            7,          # PF_R | PF_W | PF_X
+            0x1000,     # p_align
+        )
+        hdr = bytearray(0x1000)
+        hdr[0:52] = ehdr
+        hdr[52:84] = phdr
+        with open(mb_elf_path, "wb") as f:
+            f.write(hdr)
+            f.write(flat)
 
 
 if __name__ == "__main__":
