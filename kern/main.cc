@@ -7735,7 +7735,19 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.pending_ipc_svc = 0;
     t.heap_next = boot.user_vbase + 0x140000;
     t.mmap_next = default_mmap_base();
+    const hal::VirtAddr min_mmap = (loaded.max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
+    if (min_mmap > t.mmap_next) t.mmap_next = min_mmap;
     for (size_t i = 0; i < kMaxVmasPerTask; ++i) t.vmas[i].kind = VmaKind::kFree;
+    if (loaded.bss_end > loaded.bss_start) {
+        t.vmas[0].kind      = VmaKind::kAnon;
+        t.vmas[0].flags     = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite | kPageFlagLazy);
+        t.vmas[0].has_guard = 0;
+        t.vmas[0].svc_fd    = 0xFFu;
+        t.vmas[0].file_off  = 0;
+        t.vmas[0].mod_idx   = 0xFFFFFFFFu;
+        t.vmas[0].start     = loaded.bss_start;
+        t.vmas[0].end       = loaded.bss_end;
+    }
     t.is_server = is_server;
     if (!is_server) g_seen_client_task = true;
     t.state = TaskState::kRunnable;
