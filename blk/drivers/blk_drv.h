@@ -18,6 +18,11 @@ struct DirectReq {
     uint32_t req_id;
 };
 
+struct SgSeg {
+    uint64_t phys_addr;
+    uint32_t byte_len;
+};
+
 struct BlkDev {
     const char* name = nullptr;
     uint32_t irq_id = 0;
@@ -27,6 +32,7 @@ struct BlkDev {
     bool (*read_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) = nullptr;
     bool (*write_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) = nullptr;
     bool (*io_direct_batch)(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) = nullptr;
+    bool (*io_direct_sg)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) = nullptr;
 };
 
 inline uint32_t g_blk_dma_slot = 0;
