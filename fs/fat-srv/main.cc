@@ -184,7 +184,7 @@ struct Fat32Fs {
         sq.flags = abi::kSqeFlagShm;
         sq.aux[0] = shm_id;
         sq.offset = static_cast<uint32_t>(slot) * 512u;
-        sq.aux[1] = sec;
+        sq.aux[1] = static_cast<uint64_t>(sec) << 9;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
         if (r < 0) return false;

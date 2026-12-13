@@ -86,7 +86,7 @@ bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = shm_off;
-    rd.aux[1] = sector;
+    rd.aux[1] = static_cast<uint64_t>(sector) << 9;
     return blk_ring_call_bounded(ring, rd) >= 0;
 }
 
@@ -96,7 +96,7 @@ bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32
     wr.flags = abi::kSqeFlagShm;
     wr.aux[0] = shm_id;
     wr.offset = shm_off;
-    wr.aux[1] = sector;
+    wr.aux[1] = static_cast<uint64_t>(sector) << 9;
     if (blk_ring_call_bounded(ring, wr) < 0) return false;
     // FIFO barrier against blk-srv so SHM buffer is never overwritten before DMA completes.
     abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);

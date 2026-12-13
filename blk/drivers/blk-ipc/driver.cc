@@ -32,9 +32,7 @@ bool ipc_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = d->shm_id;
     rd.offset = 0;
-    rd.aux[1] = sector;
-    // Pass sector via file_offset (kRead uses offset for shm_offset when kSqeFlagShm is set;
-    // blk-srv/rawblk0 read/write uses aux[1] or offset — wait: kern sets msg.file_offset from sqe.aux[1]!).
+    rd.aux[1] = sector << 9; // 64-bit byte offset
     int32_t r = abi::kErrAgain;
     for (uint32_t tries = 0; r == abi::kErrAgain && tries < 10000u; ++tries) {
         r = usr::ring_call(ring, rd);
@@ -58,7 +56,7 @@ bool ipc_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const ch
     wr.flags = abi::kSqeFlagShm;
     wr.aux[0] = d->shm_id;
     wr.offset = 0;
-    wr.aux[1] = sector;
+    wr.aux[1] = sector << 9; // 64-bit byte offset
     int32_t r = abi::kErrAgain;
     for (uint32_t tries = 0; r == abi::kErrAgain && tries < 10000u; ++tries) {
         r = usr::ring_call(ring, wr);

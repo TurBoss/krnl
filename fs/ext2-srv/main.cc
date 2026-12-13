@@ -63,7 +63,7 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 0;
-    rd.aux[1] = g_ext2_base_sector + part_sector;
+    rd.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + part_sector) << 9;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
     if (r < 0) return false;
@@ -86,7 +86,7 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
     wr.flags = abi::kSqeFlagShm;
     wr.aux[0] = shm_id;
     wr.offset = 512;
-    wr.aux[1] = g_ext2_base_sector + part_sector;
+    wr.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + part_sector) << 9;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
     if (r < 0) return false;
@@ -173,7 +173,7 @@ struct Ext2Fs {
         sq.flags = abi::kSqeFlagShm;
         sq.aux[0] = shm_id;
         sq.offset = off_bytes;
-        sq.aux[1] = g_ext2_base_sector + start_sec;
+        sq.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + start_sec) << 9;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
         if (r < 0) return false;

@@ -2127,7 +2127,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
     msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
-    msg.file_offset = static_cast<uint32_t>(sqe.aux[1]);
+    msg.file_offset = sqe.aux[1];
     msg.fid = fd.server_fid;
 
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
@@ -2922,7 +2922,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         msg.len = sqe.len;
         msg.shm_id = shm_id;
         msg.shm_offset = static_cast<uint32_t>(sqe.offset);
-        msg.file_offset = static_cast<uint32_t>(sqe.aux[1]);
+        msg.file_offset = sqe.aux[1];
         msg.fid = fd.server_fid;
         if (svc.remote_cpu != 0) {
             if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
@@ -6706,7 +6706,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
             msgs[j].len = sj.len;
             msgs[j].shm_id = sid;
             msgs[j].shm_offset = static_cast<uint32_t>(sj.offset);
-            msgs[j].file_offset = static_cast<uint32_t>(sj.aux[1]);
+            msgs[j].file_offset = sj.aux[1];
             shms_to_grant[shm_cnt++] = sid;
         } else if (opj == abi::OpCode::kWrite) {
             if ((sj.flags & abi::kSqeFlagShm) != 0) {
@@ -6715,7 +6715,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
                 msgs[j].len = sj.len;
                 msgs[j].shm_id = sid;
                 msgs[j].shm_offset = static_cast<uint32_t>(sj.offset);
-                msgs[j].file_offset = static_cast<uint32_t>(sj.aux[1]);
+                msgs[j].file_offset = sj.aux[1];
                 shms_to_grant[shm_cnt++] = sid;
             } else {
                 if (sj.len > sizeof(abi::IpcMsg::data)) return false;
@@ -6723,7 +6723,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
                     return false;
                 }
                 msgs[j].len = sj.len;
-                msgs[j].file_offset = static_cast<uint32_t>(sj.offset);
+                msgs[j].file_offset = sj.offset;
             }
         }
     }
