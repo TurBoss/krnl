@@ -169,6 +169,25 @@ constexpr uint16_t kPciDevAtiRn50          = 0x515Eu; // ATI ES1000 / RN50 (RV10
 constexpr uint16_t kPciDevAtiM6Ly          = 0x4C59u; // ATI Radeon Mobility M6 (RV100 LY)
 constexpr uint16_t kPciDevAtiM6Lz          = 0x4C5Au; // ATI Radeon Mobility M6 (RV100 LZ)
 constexpr uint16_t kPciDevAtiRv200         = 0x5157u; // ATI Radeon 7500 (RV200 QW)
+constexpr uint16_t kPciDevAmdR600          = 0x9400u; // AMD Radeon HD 2900 XT (R600)
+constexpr uint16_t kPciDevAmdRv610         = 0x94C1u; // AMD Radeon HD 2400 XT (RV610)
+constexpr uint16_t kPciDevAmdRv610Pro      = 0x94C3u; // AMD Radeon HD 2400 PRO (RV610)
+constexpr uint16_t kPciDevAmdRv630Xt       = 0x9588u; // AMD Radeon HD 2600 XT (RV630)
+constexpr uint16_t kPciDevAmdRv630Pro      = 0x9589u; // AMD Radeon HD 2600 PRO (RV630)
+constexpr uint16_t kPciDevAmdRv670Xt       = 0x9501u; // AMD Radeon HD 3870 (RV670)
+constexpr uint16_t kPciDevAmdRv670Pro      = 0x9505u; // AMD Radeon HD 3850 (RV670)
+constexpr uint16_t kPciDevAmdRv620         = 0x95C5u; // AMD Radeon HD 3450 (RV620)
+constexpr uint16_t kPciDevAmdRv635         = 0x9598u; // AMD Radeon HD 3650 (RV635)
+constexpr uint16_t kPciDevAmdRs780         = 0x9610u; // AMD Radeon HD 3200 IGP (RS780)
+constexpr uint16_t kPciDevAmdRs780M        = 0x9612u; // AMD Radeon HD 3200 Mobile IGP (RS780M)
+constexpr uint16_t kPciDevAmdRs880         = 0x9710u; // AMD Radeon HD 4200 IGP (RS880)
+constexpr uint16_t kPciDevAmdRs880D        = 0x9715u; // AMD Radeon HD 4250 IGP (RS880)
+constexpr uint16_t kPciDevAmdRv770Xt       = 0x9440u; // AMD Radeon HD 4870 (RV770)
+constexpr uint16_t kPciDevAmdRv770Pro      = 0x9442u; // AMD Radeon HD 4850 (RV770)
+constexpr uint16_t kPciDevAmdRv730Xt       = 0x9490u; // AMD Radeon HD 4670 (RV730)
+constexpr uint16_t kPciDevAmdRv730Pro      = 0x9498u; // AMD Radeon HD 4650 (RV730)
+constexpr uint16_t kPciDevAmdRv710         = 0x954Fu; // AMD Radeon HD 4350/4550 (RV710)
+constexpr uint16_t kPciDevAmdRv740         = 0x94B3u; // AMD Radeon HD 4770 (RV740)
 constexpr uint16_t kPciDevIntelI915G       = 0x2582u; // Intel 915G (Gen3 GMA 900)
 constexpr uint16_t kPciDevIntelI915GV      = 0x258Au; // Intel E7221 / 915GV (Gen3)
 constexpr uint16_t kPciDevIntelI915GM      = 0x2592u; // Intel 915GM/GMS (Gen3 GMA 900)
@@ -313,6 +332,25 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAtiM6Ly:
             case kPciDevAtiM6Lz:         return "ati-radeon-m6";
             case kPciDevAtiRv200:        return "ati-radeon-rv200";
+            case kPciDevAmdR600:         return "amd-r600";
+            case kPciDevAmdRv610:
+            case kPciDevAmdRv610Pro:     return "amd-rv610";
+            case kPciDevAmdRv630Xt:
+            case kPciDevAmdRv630Pro:     return "amd-rv630";
+            case kPciDevAmdRv670Xt:
+            case kPciDevAmdRv670Pro:     return "amd-rv670";
+            case kPciDevAmdRv620:        return "amd-rv620";
+            case kPciDevAmdRv635:        return "amd-rv635";
+            case kPciDevAmdRs780:
+            case kPciDevAmdRs780M:       return "amd-rs780";
+            case kPciDevAmdRs880:
+            case kPciDevAmdRs880D:       return "amd-rs880";
+            case kPciDevAmdRv770Xt:
+            case kPciDevAmdRv770Pro:     return "amd-rv770";
+            case kPciDevAmdRv730Xt:
+            case kPciDevAmdRv730Pro:     return "amd-rv730";
+            case kPciDevAmdRv710:        return "amd-rv710";
+            case kPciDevAmdRv740:        return "amd-rv740";
             default:                     return "ati-radeon";
         }
     }

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/drm.h"
+#include "drivers/common/gpu_util.h"
 #include "drivers/fb_drv.h"
 
 // Native Intel Gen3 (i915G/GV/GM, i945G/GM/GME, Q35/G33/Q33, Pineview D/M)
@@ -352,18 +353,16 @@ void i915_invalidate_cache(I915Dev* d) {
 inline void i915_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 inline uint32_t r32(uintptr_t mmio, uintptr_t off) {
-    return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off));
+    return mmio_r32(mmio, off);
 }
 
 inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
-    *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
+    mmio_w32(mmio, off, v);
     i915_mb();
 }
 
 inline uint32_t f32_to_u32(float f) {
-    union { float fv; uint32_t uv; } u;
-    u.fv = f;
-    return u.uv;
+    return f2u(f);
 }
 
 inline bool is_g33_or_pnv(I915Gen gen) {
@@ -1716,17 +1715,9 @@ bool i915_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint
                         uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                         const uint32_t* pixels) {
     auto* d = reinterpret_cast<I915Dev*>(self);
-    if (!pixels || w == 0u || h == 0u || tex_w == 0u || tex_h == 0u) return false;
-    if (x + w > tex_w || y + h > tex_h) return false;
-    const size_t end_off = static_cast<size_t>(tex_vram_off) + static_cast<size_t>(tex_w) * tex_h * 4u;
-    if (end_off > d->base.vram_bytes) return false;
-
-    auto* dst = reinterpret_cast<volatile uint32_t*>(
-        reinterpret_cast<uintptr_t>(d->base.pixels) + tex_vram_off);
-    for (uint32_t row = 0; row < h; ++row) {
-        volatile uint32_t* drow = dst + (y + row) * tex_w + x;
-        const uint32_t* srow = pixels + row * w;
-        for (uint32_t col = 0; col < w; ++col) drow[col] = srow[col];
+    if (!upload_tex_linear(d->base.pixels, d->base.vram_bytes, tex_vram_off, tex_w, tex_h,
+                           x, y, w, h, pixels)) {
+        return false;
     }
     i915_mb();
     if (d->ring_ready && d->last_engine == 2u) {
@@ -1739,71 +1730,36 @@ bool i915_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint
 }
 
 // Minimal TGSI Fragment Shader -> Intel Gen3 Pixel Shader ISA compiler
-bool tgsi_parse_reg(const char* p, size_t len, uint32_t* out_type, uint32_t* out_nr,
-                    bool* out_neg, uint32_t* out_mask, PsSrc* out_src) {
-    size_t i = 0;
-    while (i < len && (p[i] == ' ' || p[i] == '\t')) ++i;
-    bool neg = false;
-    if (i < len && p[i] == '-') { neg = true; ++i; }
-    uint32_t rtype = kPsRegR, rnr = 0u;
-    auto match = [&](const char* k, size_t kl) -> bool {
-        if (i + kl > len) return false;
-        for (size_t j = 0; j < kl; ++j) if (p[i + j] != k[j]) return false;
-        i += kl;
-        return true;
-    };
-    if (match("OUT[", 4))       { rtype = kPsRegOc; }
-    else if (match("TEMP[", 5)) { rtype = kPsRegR; }
-    else if (match("IN[", 3))   { rtype = kPsRegT; }
-    else if (match("CONST[", 6)){ rtype = kPsRegConst; }
-    else if (match("SAMP[", 5)) { rtype = kPsRegS; }
-    else return false;
-
-    while (i < len && p[i] >= '0' && p[i] <= '9') {
-        rnr = rnr * 10u + static_cast<uint32_t>(p[i++] - '0');
+bool i915_map_tgsi_reg(const TgsiReg& reg, uint32_t* out_type, uint32_t* out_nr,
+                       uint32_t* out_mask, PsSrc* out_src) {
+    uint32_t rtype = kPsRegR;
+    uint32_t rnr = reg.idx;
+    switch (reg.file) {
+        case TgsiRegFile::kOut:   rtype = kPsRegOc; rnr = 0u; break;
+        case TgsiRegFile::kTemp:  rtype = kPsRegR;  rnr &= 3u; break;
+        case TgsiRegFile::kIn:
+            rtype = kPsRegT;
+            if (rnr == 0u)      rnr = kPsTDiffuse;
+            else if (rnr == 1u) rnr = kPsTTex0;
+            else if (rnr == 2u) rnr = kPsTTex1;
+            else if (rnr == 3u) rnr = kPsTSpecular;
+            break;
+        case TgsiRegFile::kConst: rtype = kPsRegConst; break;
+        case TgsiRegFile::kSamp:  rtype = kPsRegS; break;
+        default: return false;
     }
-    if (i < len && p[i] == ']') ++i;
+    PsSrc src{};
+    src.type = rtype;
+    src.nr = rnr;
+    const uint32_t neg_bit = reg.neg ? kPsNegate : 0u;
+    src.x = static_cast<uint32_t>(reg.swiz[0]) | neg_bit;
+    src.y = static_cast<uint32_t>(reg.swiz[1]) | neg_bit;
+    src.z = static_cast<uint32_t>(reg.swiz[2]) | neg_bit;
+    src.w = static_cast<uint32_t>(reg.swiz[3]) | neg_bit;
 
-    // Map TGSI IN[0]=diffuse, IN[1]=tex0, IN[2]=tex1, IN[3]=specular
-    if (rtype == kPsRegT) {
-        if (rnr == 0u)      rnr = kPsTDiffuse;
-        else if (rnr == 1u) rnr = kPsTTex0;
-        else if (rnr == 2u) rnr = kPsTTex1;
-        else if (rnr == 3u) rnr = kPsTSpecular;
-    } else if (rtype == kPsRegR) {
-        rnr &= 3u; // Gen3 has R0..R3
-    } else if (rtype == kPsRegOc) {
-        rnr = 0u;
-    }
-
-    uint32_t mask = kPsMaskAll;
-    PsSrc src = ps_src_xyzw(rtype, rnr, neg);
-    if (i < len && p[i] == '.') {
-        ++i;
-        mask = 0u;
-        uint32_t sw[4] = {kPsSwizX, kPsSwizY, kPsSwizZ, kPsSwizW};
-        uint32_t cnt = 0u;
-        while (i < len && cnt < 4u) {
-            uint32_t ch = 0xFFu;
-            if (p[i] == 'x' || p[i] == 'r') { ch = kPsSwizX; mask |= 1u; }
-            else if (p[i] == 'y' || p[i] == 'g') { ch = kPsSwizY; mask |= 2u; }
-            else if (p[i] == 'z' || p[i] == 'b') { ch = kPsSwizZ; mask |= 4u; }
-            else if (p[i] == 'w' || p[i] == 'a') { ch = kPsSwizW; mask |= 8u; }
-            else break;
-            sw[cnt++] = ch | (neg ? kPsNegate : 0u);
-            ++i;
-        }
-        if (cnt > 0u) {
-            while (cnt < 4u) { sw[cnt] = sw[cnt - 1u]; ++cnt; }
-            src.x = sw[0]; src.y = sw[1]; src.z = sw[2]; src.w = sw[3];
-        } else {
-            mask = kPsMaskAll;
-        }
-    }
     if (out_type) *out_type = rtype;
     if (out_nr)   *out_nr = rnr;
-    if (out_neg)  *out_neg = neg;
-    if (out_mask) *out_mask = mask;
+    if (out_mask) *out_mask = reg.mask;
     if (out_src)  *out_src = src;
     return true;
 }
@@ -1827,83 +1783,57 @@ bool i915_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
     while (pos < len && ps.insn_count < 31u) {
         size_t nl = pos;
         while (nl < len && tgsi[nl] != '\n') ++nl;
-        const char* ln = tgsi + pos;
-        size_t ll = nl - pos;
+        TgsiInsn ins{};
+        const bool ok = tgsi_parse_line(tgsi + pos, nl - pos, &ins);
         pos = (nl < len) ? (nl + 1u) : len;
-        while (ll > 0u && (ln[0] == ' ' || ln[0] == '\t')) { ++ln; --ll; }
-        if (ll < 3u) continue;
+        if (!ok) continue;
 
-        auto op_is = [&](const char* op, size_t ol) -> bool {
-            if (ll < ol) return false;
-            for (size_t j = 0; j < ol; ++j) if (ln[j] != op[j]) return false;
-            return (ll == ol || ln[ol] == ' ' || ln[ol] == '\t' || ln[ol] == '_');
-        };
-
-        uint32_t ps_op = 0xFFu;
-        bool is_sub = false, is_tex = false, is_kil = false;
-        if (op_is("MOV", 3))      ps_op = kPsOpMov;
-        else if (op_is("ADD", 3)) ps_op = kPsOpAdd;
-        else if (op_is("SUB", 3)) { ps_op = kPsOpAdd; is_sub = true; }
-        else if (op_is("MUL", 3)) ps_op = kPsOpMul;
-        else if (op_is("MAD", 3)) ps_op = kPsOpMad;
-        else if (op_is("DP3", 3)) ps_op = kPsOpDp3;
-        else if (op_is("DP4", 3)) ps_op = kPsOpDp4;
-        else if (op_is("MAX", 3)) ps_op = kPsOpMax;
-        else if (op_is("MIN", 3)) ps_op = kPsOpMin;
-        else if (op_is("RCP", 3)) ps_op = kPsOpRcp;
-        else if (op_is("RSQ", 3)) ps_op = kPsOpRsq;
-        else if (op_is("TEX", 3)) is_tex = true;
-        else if (op_is("KIL", 3)) is_kil = true;
-        else continue;
-
-        size_t sp = 0;
-        while (sp < ll && ln[sp] != ' ' && ln[sp] != '\t') ++sp;
-        const bool sat = (sp >= 4u && ln[sp - 4u] == '_' && ln[sp - 3u] == 'S' && ln[sp - 2u] == 'A' && ln[sp - 1u] == 'T');
-        const char* args = ln + sp;
-        size_t alen = ll - sp;
-
-        // Split comma-separated operands (up to 4)
-        const char* tok[4]{};
-        size_t tlen[4]{};
-        uint32_t ntok = 0u;
-        size_t a = 0;
-        while (a < alen && ntok < 4u) {
-            size_t c = a;
-            while (c < alen && args[c] != ',') ++c;
-            tok[ntok] = args + a;
-            tlen[ntok] = c - a;
-            ++ntok;
-            a = (c < alen) ? (c + 1u) : alen;
-        }
-        if (is_kil && ntok >= 1u) {
+        if (ins.op == TgsiOp::kKil && ins.num_ops >= 1u) {
             uint32_t dt = 0, dn = 0;
-            if (tgsi_parse_reg(tok[0], tlen[0], &dt, &dn, nullptr, nullptr, nullptr)) {
+            if (i915_map_tgsi_reg(ins.ops[0], &dt, &dn, nullptr, nullptr)) {
                 ps.emit_arith(kPsOpTexkill, dt, dn, kPsMaskAll, false, z, z, z);
                 ++emitted;
             }
             continue;
         }
-        if (is_tex && ntok >= 3u) {
+        if (ins.op == TgsiOp::kTex && ins.num_ops >= 3u) {
             uint32_t dt = 0, dn = 0, tt = 0, tn = 0, st = 0, sn = 0;
-            if (tgsi_parse_reg(tok[0], tlen[0], &dt, &dn, nullptr, nullptr, nullptr) &&
-                tgsi_parse_reg(tok[1], tlen[1], &tt, &tn, nullptr, nullptr, nullptr) &&
-                tgsi_parse_reg(tok[2], tlen[2], &st, &sn, nullptr, nullptr, nullptr)) {
+            if (i915_map_tgsi_reg(ins.ops[0], &dt, &dn, nullptr, nullptr) &&
+                i915_map_tgsi_reg(ins.ops[1], &tt, &tn, nullptr, nullptr) &&
+                i915_map_tgsi_reg(ins.ops[2], &st, &sn, nullptr, nullptr)) {
                 ps.emit_texld(dt, dn, sn & 0xFu, tn & 0x1Fu);
                 ++emitted;
             }
             continue;
         }
-        if (ps_op != 0xFFu && ntok >= 2u) {
+
+        uint32_t ps_op = 0xFFu;
+        bool is_sub = false;
+        switch (ins.op) {
+            case TgsiOp::kMov: ps_op = kPsOpMov; break;
+            case TgsiOp::kAdd: ps_op = kPsOpAdd; break;
+            case TgsiOp::kSub: ps_op = kPsOpAdd; is_sub = true; break;
+            case TgsiOp::kMul: ps_op = kPsOpMul; break;
+            case TgsiOp::kMad: ps_op = kPsOpMad; break;
+            case TgsiOp::kDp3: ps_op = kPsOpDp3; break;
+            case TgsiOp::kDp4: ps_op = kPsOpDp4; break;
+            case TgsiOp::kMax: ps_op = kPsOpMax; break;
+            case TgsiOp::kMin: ps_op = kPsOpMin; break;
+            case TgsiOp::kRcp: ps_op = kPsOpRcp; break;
+            case TgsiOp::kRsq: ps_op = kPsOpRsq; break;
+            default: break;
+        }
+        if (ps_op != 0xFFu && ins.num_ops >= 2u) {
             uint32_t dt = 0, dn = 0, dmask = kPsMaskAll;
             PsSrc s0 = z, s1 = z, s2 = z;
-            if (!tgsi_parse_reg(tok[0], tlen[0], &dt, &dn, nullptr, &dmask, nullptr)) continue;
-            if (!tgsi_parse_reg(tok[1], tlen[1], nullptr, nullptr, nullptr, nullptr, &s0)) continue;
-            if (ntok >= 3u) (void)tgsi_parse_reg(tok[2], tlen[2], nullptr, nullptr, nullptr, nullptr, &s1);
-            if (ntok >= 4u) (void)tgsi_parse_reg(tok[3], tlen[3], nullptr, nullptr, nullptr, nullptr, &s2);
+            if (!i915_map_tgsi_reg(ins.ops[0], &dt, &dn, &dmask, nullptr)) continue;
+            if (!i915_map_tgsi_reg(ins.ops[1], nullptr, nullptr, nullptr, &s0)) continue;
+            if (ins.num_ops >= 3u) (void)i915_map_tgsi_reg(ins.ops[2], nullptr, nullptr, nullptr, &s1);
+            if (ins.num_ops >= 4u) (void)i915_map_tgsi_reg(ins.ops[3], nullptr, nullptr, nullptr, &s2);
             if (is_sub) {
                 s1.x ^= kPsNegate; s1.y ^= kPsNegate; s1.z ^= kPsNegate; s1.w ^= kPsNegate;
             }
-            ps.emit_arith(ps_op, dt, dn, dmask, sat, s0, s1, s2);
+            ps.emit_arith(ps_op, dt, dn, dmask, ins.sat, s0, s1, s2);
             ++emitted;
         }
     }

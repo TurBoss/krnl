@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/drm.h"
+#include "drivers/common/gpu_util.h"
 #include "drivers/fb_drv.h"
 
 // Native Intel Gen4 (946GZ/G35/Q965/G965/GM965/GME965 - GMA X3000/X3100/X3500)
@@ -215,22 +216,6 @@ constexpr uint32_t kStencilInvert   = 5u;
 constexpr uint32_t kStencilIncrWrap = 6u;
 constexpr uint32_t kStencilDecrWrap = 7u;
 
-struct Gen4ModeTiming {
-    uint32_t w, h;
-    uint32_t h_sync_start, h_sync_end, h_total;
-    uint32_t v_sync_start, v_sync_end, v_total;
-    uint32_t dotclk_khz;
-    bool hsync_pos;
-    bool vsync_pos;
-};
-
-constexpr Gen4ModeTiming kModes[] = {
-    {  640,  480,  656,  752,  800,  490,  492,  525,  25175, false, false },
-    {  800,  600,  840,  968, 1056,  601,  605,  628,  40000,  true,  true },
-    { 1024,  768, 1048, 1184, 1344,  771,  777,  806,  65000, false, false },
-    { 1280, 1024, 1328, 1440, 1688, 1025, 1028, 1066, 108000,  true,  true },
-};
-
 struct I965Dev {
     FbDev base;
     uintptr_t mmio = 0;
@@ -304,26 +289,15 @@ I965Dev g_i965{};
 
 // --- MMIO Helpers ---
 inline uint32_t r32(const I965Dev* d, uintptr_t reg) {
-    return *reinterpret_cast<volatile uint32_t*>(d->mmio + reg);
+    return mmio_r32(d->mmio, reg);
 }
 
 inline void w32(const I965Dev* d, uintptr_t reg, uint32_t val) {
-    *reinterpret_cast<volatile uint32_t*>(d->mmio + reg) = val;
+    mmio_w32(d->mmio, reg, val);
 }
 
 inline void mmio_flush(const I965Dev* d) {
     (void)r32(d, kRegPrb0Head);
-}
-
-inline uint32_t f2u(float f) {
-    union { float fv; uint32_t uv; } u{f};
-    return u.uv;
-}
-
-void spin_delay(uint32_t loops) {
-    for (uint32_t i = 0; i < loops; ++i) {
-        asm volatile("" ::: "memory");
-    }
 }
 
 uint32_t map_cmp_func(uint32_t f) {
@@ -359,10 +333,6 @@ uint32_t map_tex_format(uint8_t fmt) {
         case 3u: return kSurfFmtB5G5R5A1Unorm;
         default: return kSurfFmtB8G8R8A8Unorm;
     }
-}
-
-uint32_t tex_bpp_bytes(uint8_t fmt) {
-    return (fmt >= 1u && fmt <= 3u) ? 2u : 4u;
 }
 
 // --- Gen4 128-bit EU ISA Instruction Encoder ---
@@ -776,10 +746,7 @@ bool i965_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     auto* d = reinterpret_cast<I965Dev*>(self);
     if (bpp != 32u) return false;
 
-    const Gen4ModeTiming* m = nullptr;
-    for (size_t i = 0; i < sizeof(kModes) / sizeof(kModes[0]); ++i) {
-        if (kModes[i].w == width && kModes[i].h == height) { m = &kModes[i]; break; }
-    }
+    const VesaModeTiming* m = find_vesa_mode(width, height);
     if (!m) return false;
 
     uint32_t fp = 0, dpll = 0;
@@ -1614,19 +1581,10 @@ bool i965_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint
                         uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                         const uint32_t* pixels) {
     auto* d = reinterpret_cast<I965Dev*>(self);
-    if (!pixels || w == 0u || h == 0u || tex_w == 0u || tex_h == 0u) return false;
-    if (x + w > tex_w || y + h > tex_h) return false;
-    const size_t end_off = static_cast<size_t>(tex_vram_off) + static_cast<size_t>(tex_w) * tex_h * 4u;
-    if (end_off > d->base.vram_bytes) return false;
-
-    auto* dst = reinterpret_cast<volatile uint32_t*>(
-        reinterpret_cast<uintptr_t>(d->base.pixels) + tex_vram_off);
-    for (uint32_t row = 0; row < h; ++row) {
-        volatile uint32_t* drow = dst + (y + row) * tex_w + x;
-        const uint32_t* srow = pixels + row * w;
-        for (uint32_t col = 0; col < w; ++col) drow[col] = srow[col];
+    if (!upload_tex_linear(d->base.pixels, d->base.vram_bytes, tex_vram_off, tex_w, tex_h,
+                           x, y, w, h, pixels)) {
+        return false;
     }
-    asm volatile("" ::: "memory");
     if (d->ring_ready && d->last_engine == 2u && i965_ring_wait_space(d, 4u)) {
         i965_ring_emit(d, kCmdPipeControl);
         i965_ring_emit(d, (1u << 10) | (1u << 0)); // TC_FLUSH | DC_FLUSH
@@ -1638,35 +1596,18 @@ bool i965_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint
 }
 
 // Minimal TGSI Fragment Shader -> Intel Gen4/Gen4.5 SIMD8 WM EU compiler
-bool i965_tgsi_reg_base(const char* p, size_t len, uint32_t* out_file, uint32_t* out_grf, bool* out_neg) {
-    size_t i = 0;
-    while (i < len && (p[i] == ' ' || p[i] == '\t')) ++i;
-    bool neg = false;
-    if (i < len && p[i] == '-') { neg = true; ++i; }
-    auto match = [&](const char* k, size_t kl) -> bool {
-        if (i + kl > len) return false;
-        for (size_t j = 0; j < kl; ++j) if (p[i + j] != k[j]) return false;
-        i += kl;
-        return true;
-    };
-    uint32_t file = kEuFileGrf, base = 8u, idx = 0u;
-    if (match("OUT[", 4))       { file = kEuFileMrf; base = 2u; }
-    else if (match("TEMP[", 5)) { file = kEuFileGrf; base = 16u; }
-    else if (match("IN[", 3))   { file = kEuFileGrf; base = 8u; }
-    else if (match("CONST[", 6)){ file = kEuFileGrf; base = 2u; }
-    else if (match("SAMP[", 5)) { file = kEuFileImm; base = 0u; }
-    else return false;
-
-    while (i < len && p[i] >= '0' && p[i] <= '9') {
-        idx = idx * 10u + static_cast<uint32_t>(p[i++] - '0');
+bool i965_map_tgsi_reg(const TgsiReg& reg, uint32_t* out_file, uint32_t* out_grf) {
+    uint32_t file = kEuFileGrf, base = 8u;
+    switch (reg.file) {
+        case TgsiRegFile::kOut:   file = kEuFileMrf; base = 2u; break;
+        case TgsiRegFile::kTemp:  file = kEuFileGrf; base = 16u + (reg.idx & 3u) * 4u; break;
+        case TgsiRegFile::kIn:    file = kEuFileGrf; base = (reg.idx == 0u) ? 8u : 12u; break;
+        case TgsiRegFile::kConst: file = kEuFileGrf; base = 2u; break;
+        case TgsiRegFile::kSamp:  file = kEuFileImm; base = reg.idx & 1u; break;
+        default: return false;
     }
-    if (file == kEuFileGrf && base == 16u) base = 16u + (idx & 3u) * 4u;
-    else if (file == kEuFileGrf && base == 8u) base = (idx == 0u) ? 8u : 12u;
-    else if (file == kEuFileImm) base = idx & 1u;
-
     if (out_file) *out_file = file;
     if (out_grf)  *out_grf = base;
-    if (out_neg)  *out_neg = neg;
     return true;
 }
 
@@ -1688,48 +1629,16 @@ bool i965_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
     while (pos < len && p.count < 88u) {
         size_t nl = pos;
         while (nl < len && tgsi[nl] != '\n') ++nl;
-        const char* ln = tgsi + pos;
-        size_t ll = nl - pos;
+        TgsiInsn ins{};
+        const bool ok = tgsi_parse_line(tgsi + pos, nl - pos, &ins);
         pos = (nl < len) ? (nl + 1u) : len;
-        while (ll > 0u && (ln[0] == ' ' || ln[0] == '\t')) { ++ln; --ll; }
-        if (ll < 3u) continue;
+        if (!ok) continue;
 
-        auto op_is = [&](const char* op, size_t ol) -> bool {
-            if (ll < ol) return false;
-            for (size_t j = 0; j < ol; ++j) if (ln[j] != op[j]) return false;
-            return (ll == ol || ln[ol] == ' ' || ln[ol] == '\t' || ln[ol] == '_');
-        };
-        uint32_t eu_op = 0xFFu;
-        bool is_sub = false, is_tex = false, is_mad = false;
-        if (op_is("MOV", 3))      eu_op = kEuOpMov;
-        else if (op_is("ADD", 3)) eu_op = kEuOpAdd;
-        else if (op_is("SUB", 3)) { eu_op = kEuOpAdd; is_sub = true; }
-        else if (op_is("MUL", 3)) eu_op = kEuOpMul;
-        else if (op_is("MAD", 3)) is_mad = true;
-        else if (op_is("DP3", 3)) eu_op = kEuOpDp3;
-        else if (op_is("DP4", 3)) eu_op = kEuOpDp4;
-        else if (op_is("TEX", 3)) is_tex = true;
-        else continue;
-
-        size_t sp = 0;
-        while (sp < ll && ln[sp] != ' ' && ln[sp] != '\t') ++sp;
-        const char* args = ln + sp;
-        size_t alen = ll - sp;
-        const char* tok[4]{};
-        size_t tlen[4]{};
-        uint32_t ntok = 0u;
-        size_t a = 0;
-        while (a < alen && ntok < 4u) {
-            size_t c = a;
-            while (c < alen && args[c] != ',') ++c;
-            tok[ntok] = args + a; tlen[ntok] = c - a; ++ntok;
-            a = (c < alen) ? (c + 1u) : alen;
-        }
-        if (is_tex && ntok >= 3u) {
+        if (ins.op == TgsiOp::kTex && ins.num_ops >= 3u) {
             uint32_t df = 0, dg = 0, cf = 0, cg = 0, sf = 0, sg = 0;
-            if (i965_tgsi_reg_base(tok[0], tlen[0], &df, &dg, nullptr) &&
-                i965_tgsi_reg_base(tok[1], tlen[1], &cf, &cg, nullptr) &&
-                i965_tgsi_reg_base(tok[2], tlen[2], &sf, &sg, nullptr)) {
+            if (i965_map_tgsi_reg(ins.ops[0], &df, &dg) &&
+                i965_map_tgsi_reg(ins.ops[1], &cf, &cg) &&
+                i965_map_tgsi_reg(ins.ops[2], &sf, &sg)) {
                 const uint32_t sdesc = ((1u + sg) << 0) | (sg << 8);
                 p.emit(eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 1u, kEuTypeF, cf, cg, kEuTypeF, 0, 0, 0));
                 p.emit(eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 2u, kEuTypeF, cf, cg + 1u, kEuTypeF, 0, 0, 0));
@@ -1742,29 +1651,44 @@ bool i965_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
             }
             continue;
         }
-        if (is_mad && ntok >= 4u) {
+        if (ins.op == TgsiOp::kMad && ins.num_ops >= 4u) {
             uint32_t df = 0, dg = 0, f0 = 0, g0 = 0, f1 = 0, g1 = 0, f2 = 0, g2 = 0;
-            if (i965_tgsi_reg_base(tok[0], tlen[0], &df, &dg, nullptr) &&
-                i965_tgsi_reg_base(tok[1], tlen[1], &f0, &g0, nullptr) &&
-                i965_tgsi_reg_base(tok[2], tlen[2], &f1, &g1, nullptr) &&
-                i965_tgsi_reg_base(tok[3], tlen[3], &f2, &g2, nullptr)) {
+            if (i965_map_tgsi_reg(ins.ops[0], &df, &dg) &&
+                i965_map_tgsi_reg(ins.ops[1], &f0, &g0) &&
+                i965_map_tgsi_reg(ins.ops[2], &f1, &g1) &&
+                i965_map_tgsi_reg(ins.ops[3], &f2, &g2)) {
                 for (uint32_t c = 0; c < 4u; ++c) {
                     p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 28u + c, kEuTypeF, f0, g0 + c, kEuTypeF, f1, g1 + c, kEuTypeF));
-                    p.emit(eu_op2(kEuOpAdd, kEuExec8, df, dg + c, kEuTypeF, kEuFileGrf, 28u + c, kEuTypeF, f2, g2 + c, kEuTypeF));
+                    p.emit(eu_op2(kEuOpAdd, kEuExec8, df, dg + c, kEuTypeF, kEuFileGrf, 28u + c, kEuTypeF, f2, g2 + c, kEuTypeF, 0u, false, ins.sat));
                 }
                 ++emitted;
             }
             continue;
         }
-        if (eu_op != 0xFFu && ntok >= 2u) {
+
+        uint32_t eu_op = 0xFFu;
+        bool is_sub = false;
+        switch (ins.op) {
+            case TgsiOp::kMov: eu_op = kEuOpMov; break;
+            case TgsiOp::kAdd: eu_op = kEuOpAdd; break;
+            case TgsiOp::kSub: eu_op = kEuOpAdd; is_sub = true; break;
+            case TgsiOp::kMul: eu_op = kEuOpMul; break;
+            case TgsiOp::kDp3: eu_op = kEuOpDp3; break;
+            case TgsiOp::kDp4: eu_op = kEuOpDp4; break;
+            default: break;
+        }
+        if (eu_op != 0xFFu && ins.num_ops >= 2u) {
             uint32_t df = 0, dg = 0, f0 = 0, g0 = 0, f1 = kEuFileGrf, g1 = 0;
             bool neg1 = false;
-            if (!i965_tgsi_reg_base(tok[0], tlen[0], &df, &dg, nullptr)) continue;
-            if (!i965_tgsi_reg_base(tok[1], tlen[1], &f0, &g0, nullptr)) continue;
-            if (ntok >= 3u) (void)i965_tgsi_reg_base(tok[2], tlen[2], &f1, &g1, &neg1);
+            if (!i965_map_tgsi_reg(ins.ops[0], &df, &dg)) continue;
+            if (!i965_map_tgsi_reg(ins.ops[1], &f0, &g0)) continue;
+            if (ins.num_ops >= 3u) {
+                (void)i965_map_tgsi_reg(ins.ops[2], &f1, &g1);
+                neg1 = ins.ops[2].neg;
+            }
             for (uint32_t c = 0; c < 4u; ++c) {
                 p.emit(eu_op2(eu_op, kEuExec8, df, dg + c, kEuTypeF, f0, g0 + c, kEuTypeF,
-                              f1, g1 + c, kEuTypeF, 0u, is_sub ^ neg1));
+                              f1, g1 + c, kEuTypeF, 0u, is_sub ^ neg1, ins.sat));
             }
             ++emitted;
         }

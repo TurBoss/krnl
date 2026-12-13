@@ -1049,6 +1049,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_radeon.o \
+	$(USER_DIR)/fb_r600.o \
 	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_i965.o \
 	$(USER_DIR)/fb_virgl.o \
@@ -1094,11 +1095,15 @@ $(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc gpu/drivers/fb_drv.h i
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc gpu/drivers/fb_drv.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc gpu/drivers/fb_drv.h gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_i965.o: gpu/drivers/intel-i965/driver.cc gpu/drivers/fb_drv.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc gpu/drivers/fb_drv.h gpu/drivers/common/gpu_util.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_i965.o: gpu/drivers/intel-i965/driver.cc gpu/drivers/fb_drv.h gpu/drivers/common/gpu_util.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
