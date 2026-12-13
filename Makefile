@@ -632,6 +632,8 @@ NET_DRV_OBJS := \
 	$(USER_DIR)/net_ether_ipc.o \
 	$(USER_DIR)/net_virtio.o \
 	$(USER_DIR)/net_e1000.o \
+	$(USER_DIR)/net_e100.o \
+	$(USER_DIR)/net_pcnet32.o \
 	$(USER_DIR)/net_rtl8111.o \
 	$(USER_DIR)/net_rtl8139.o \
 	$(USER_DIR)/net_3c90x.o \
@@ -651,6 +653,14 @@ $(USER_DIR)/net_virtio.o: net/drivers/virtio-net/driver.cc net/drivers/nic.h use
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
 $(USER_DIR)/net_e1000.o: net/drivers/e1000/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net_e100.o: net/drivers/e100/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net_pcnet32.o: net/drivers/pcnet32/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 

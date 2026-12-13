@@ -90,6 +90,7 @@ constexpr uint16_t kPciVendApple    = 0x106Bu;
 constexpr uint16_t kPciVend3Com     = 0x10B7u;
 constexpr uint16_t kPciVendVia      = 0x1106u;
 constexpr uint16_t kPciVendAti      = 0x1002u;
+constexpr uint16_t kPciVendAmd      = 0x1022u;
 
 // Common VirtIO PCI Device IDs (Transitional 0x1000..0x103F, Modern 0x1040+)
 constexpr uint16_t kPciDevVirtioNetLegacy  = 0x1000u;
@@ -108,6 +109,16 @@ constexpr uint16_t kPciDevVirtioInpModern  = 0x1052u;
 // Common QEMU / PC / PowerMac PCI Device IDs
 constexpr uint16_t kPciDevIntelE1000       = 0x100Eu;
 constexpr uint16_t kPciDevIntelE1000e      = 0x10D3u;
+constexpr uint16_t kPciDevIntelE100        = 0x1229u; // Intel PRO/100 (82557/82558/82559, QEMU i82559b)
+constexpr uint16_t kPciDevIntelE100ER      = 0x1209u; // Intel 82559ER (QEMU i82559er)
+constexpr uint16_t kPciDevIntelE100_1029   = 0x1029u; // Intel 82559
+constexpr uint16_t kPciDevIntelE100_1030   = 0x1030u; // Intel 82559 InBusiness
+constexpr uint16_t kPciDevIntelE100_1039   = 0x1039u; // Intel ICH4 PRO/100 VE
+constexpr uint16_t kPciDevIntelE100_1050   = 0x1050u; // Intel ICH5 PRO/100 VE
+constexpr uint16_t kPciDevIntelE100_1064   = 0x1064u; // Intel ICH6/7 PRO/100 VE
+constexpr uint16_t kPciDevIntelE100_2449   = 0x2449u; // Intel ICH2 PRO/100 VE
+constexpr uint16_t kPciDevAmdPcnet32       = 0x2000u; // AMD Am79C970A/971/973 PCnet32 (QEMU -device pcnet)
+constexpr uint16_t kPciDevAmdPcnetHome     = 0x2001u; // AMD Am79C978 HomePNA
 constexpr uint16_t kPciDevIntelI440FX      = 0x1237u;
 constexpr uint16_t kPciDevIntelPiix3Isa    = 0x7000u;
 constexpr uint16_t kPciDevIntelPiix3Ide    = 0x7010u;
