@@ -78,6 +78,9 @@ size_t g_tx_off = 0;
 uint32_t g_tx_shm_id = 0;
 char* g_tx_shm_buf = nullptr;
 bool g_interactive = false;
+// Inherited stdout is not a terminal (sh in a pipeline or redirected): print there, appending.
+bool g_pipe_stdout = false;
+uint32_t g_stdout_off = 0;
 int32_t g_last_bg_pid = -1;
 
 struct Job {
@@ -765,7 +768,13 @@ static bool g_input_eof = false;
 
 inline int32_t tty_or(int32_t fd) { return fd >= 0 ? fd : g_tty_fd; }
 
+bool sh_write_bytes(abi::IoRing& ring, int32_t fd, const char* data, size_t len, uint32_t& offset);
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
+    if (g_pipe_stdout) {
+        sh_write_bytes(ring, 1, s, usr::cstr_len(s), g_stdout_off);
+        return;
+    }
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
     size_t idx = 0;
@@ -1315,6 +1324,20 @@ static const char* g_ctl_path = "/dev/consctl";
     mp = usr::append_uint(msg, mp, static_cast<uint64_t>(pid > 0 ? pid : 0));
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
                                        reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(mp), 0, 252));
+    usr::close(ring, cfd);
+}
+
+// Keys typed ahead of a foreground program belong to it: hand them back to the terminal's input.
+[[gnu::noinline]] void sh_return_typeahead(abi::IoRing& ring, int32_t cons_fd) {
+    if (g_typeahead_len <= 0 || g_typeahead_fd != cons_fd || !g_ctl_path || g_ctl_path[0] == '\0') return;
+    const int32_t cfd = open_retry(ring, g_ctl_path, abi::kOpenWrite);
+    if (cfd < 0) return;
+    char msg[8 + sizeof(g_typeahead)];
+    size_t mp = usr::append_str(msg, 0, "inject ");
+    for (int32_t i = 0; i < g_typeahead_len; ++i) msg[mp++] = g_typeahead[i];
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
+                                           reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(mp), 0, 253)) > 0)
+        g_typeahead_len = 0;
     usr::close(ring, cfd);
 }
 
@@ -4494,19 +4517,29 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     }
     int32_t pids[kMaxStages] = {-1, -1, -1, -1};
     int32_t status = 0;
+    bool fg = false;
     for (size_t i = 0; i < count; ++i) {
         if (!words.parse(stage[i]) || words.count == 0) { status = 2; break; }
-        const bool capture = i + 1 < count || pipeline || outfile >= 0;
+        const bool last = i + 1 == count;
+        // An interactive shell gives the last stage the terminal, so pagers can draw and read keys;
+        // the headless self-test captures it as pipeline_out.
+        const bool to_term = last && outfile < 0 && !g_pipe_stdout && (!pipeline || g_interactive);
+        const bool capture = !last || outfile >= 0 || (pipeline && !to_term && !g_pipe_stdout);
         int32_t pair[2] = {-1, -1};
         if (capture && usr::pipe(ring, pair) != 0) { status = 1; break; }
         if (i == 0 && shell_source) pipe_source = pair[1];
         else {
-            const bool fg = count == 1 && !pipeline;
-            pids[i] = sh_launch(ring, shm_id, shm_buf, words, fg ? tty_or(infile) : infile,
-                                fg ? tty_or(pair[1]) : pair[1], pipeline, g_tty_fd);
+            const bool single = count == 1 && !pipeline;
+            if (last && (single || to_term)) sh_return_typeahead(ring, cons_fd);
+            const int32_t output = capture ? pair[1] : g_pipe_stdout ? 1 : tty_or(-1);
+            pids[i] = sh_launch(ring, shm_id, shm_buf, words, single ? tty_or(infile) : infile, output,
+                                pipeline, g_tty_fd);
             if (pair[1] >= 0) usr::close(ring, pair[1]);
             if (pids[i] < 0) status = pids[i] == abi::kErrNoEnt ? 127 : pids[i] == abi::kErrInval ? 2 : 126;
-            else if (fg) sh_set_fg_pid(ring, pids[i]);
+            else if (last && (single || to_term)) {
+                fg = true;
+                sh_set_fg_pid(ring, pids[i]);
+            }
         }
         if (infile >= 0) usr::close(ring, infile);
         infile = pair[0];
@@ -4531,7 +4564,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     for (size_t i = 0; i < count; ++i) {
         if (pids[i] < 0) continue;
         const int32_t result = wait_retry(ring, pids[i]);
-        if (count == 1 && !pipeline) sh_set_fg_pid(ring, 0);
+        if (fg && i + 1 == count) sh_set_fg_pid(ring, 0);
         if (i + 1 == count && status == 0) status = result;
     }
     return status;
@@ -6582,6 +6615,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::init_heap(&ring);
     // A pipeline reader that exits early must not end the shell.
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigPipe, abi::kSigIgn, 0, 0, 0));
+    // Probe inherited stdout before opening any descriptors of our own.
+    g_pipe_stdout = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kIsatty, 1, 0, 0, 0, 0)) == 0;
 
     int32_t cons_fd = abi::kErrNoEnt;
     while (cons_fd < 0) cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);
@@ -6642,6 +6677,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (pfd >= 0) {
             usr::close(ring, cons_fd);
             cons_fd = g_tty_fd = pfd;
+            g_pipe_stdout = false;
         }
         char pty_ctl[48]{};
         size_t pcl = usr::cstr_len(argp + 6);

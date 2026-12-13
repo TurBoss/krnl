@@ -74,6 +74,14 @@ enum class OpCode : uint8_t {
     kDup2        = 49, // duplicates fd handle -> op_flags (closing op_flags if open) -> newfd
     kRemap       = 50, // mremap: addr=old_va, len=old_len, aux[0]=new_len, aux[1]=out_new_va_ptr -> 0
     kAdvise      = 51, // madvise/msync: addr=va, len=bytes, op_flags=AdviseOp -> 0
+    kIsatty      = 53, // handle = fd -> 1 for a terminal, 0 otherwise (asked of kServeTerminal servers)
+};
+
+// kServe op_flags.
+enum ServeFlags : uint32_t {
+    kServePrefix   = 1u, // serves every path below the registered one
+    kServeBatch    = 2u, // accepts linked request batches
+    kServeTerminal = 4u, // answers kIsatty for its descriptors
 };
 
 enum ProtFlags : uint32_t {

@@ -276,6 +276,7 @@ public:
         const uint32_t idx = (msg.fid - 1u) / 3u, role = (msg.fid - 1u) % 3u;
         if (idx >= ptys_.size() || !ptys_[idx]->used) return static_cast<uint32_t>(abi::kErrBadFd);
         Pty& p = *ptys_[idx];
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kIsatty)) return role == kSlave ? 1u : 0u;
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             closed(idx, role);
             return abi::kErrOk;
@@ -478,9 +479,17 @@ private:
         return static_cast<int32_t>(n);
     }
 
-    // Commands: reset, rawon, rawoff, echoon, echooff, fg <pid>, hangup, free.
+    // Commands: reset, rawon, rawoff, echoon, echooff, fg <pid>, hangup, free, inject <bytes>.
     uint32_t ctl_write(uint32_t idx, const char* src, size_t n) {
         Pty& p = *ptys_[idx];
+        static constexpr char kInject[] = "inject ";
+        constexpr size_t kInjectLen = sizeof(kInject) - 1;
+        size_t m = 0;
+        while (m < kInjectLen && m < n && src[m] == kInject[m]) ++m;
+        if (m == kInjectLen && n > m) {
+            const size_t done = p.m2s.push(src + m, n - m);
+            return done ? static_cast<uint32_t>(n) : static_cast<uint32_t>(abi::kErrAgain);
+        }
         size_t len = n;
         while (len > 0 && (src[len - 1] == '\n' || src[len - 1] == ' ' || src[len - 1] == '\0')) --len;
         auto is = [&](const char* w) {
@@ -545,7 +554,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                               sizeof(kCtlPath) - 1, 0, 107));
     const int32_t ep_pts = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kPtsPath),
-                                                              sizeof(kPtsPath) - 1, 1, 108));
+                                                              sizeof(kPtsPath) - 1, abi::kServePrefix | abi::kServeTerminal, 108));
     const int32_t ep_lp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                              reinterpret_cast<uintptr_t>(kLpPath),
                                                              sizeof(kLpPath) - 1, 0, 111));
@@ -554,10 +563,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                 sizeof(kLpCtlPath) - 1, 0, 112));
     const int32_t ep_tty = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kTtyPath),
-                                                              sizeof(kTtyPath) - 1, 0, 114));
+                                                              sizeof(kTtyPath) - 1, abi::kServeTerminal, 114));
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kPath),
-                                                          sizeof(kPath) - 1, 0, 101));
+                                                          sizeof(kPath) - 1, abi::kServeTerminal, 101));
 
     parport::ParPort lp0{};
     (void)parport::probe(lp0);
@@ -619,7 +628,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (!uarts[i].present) continue;
         uarts[i].ep_data = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kTtySPaths[i]),
-                                                              10, 0, static_cast<uint32_t>(120 + i * 2)));
+                                                              10, abi::kServeTerminal, static_cast<uint32_t>(120 + i * 2)));
         uarts[i].ep_ctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                              reinterpret_cast<uintptr_t>(kTtySCtlPaths[i]),
                                                              13, 0, static_cast<uint32_t>(121 + i * 2)));
@@ -973,7 +982,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
             UartPort& u = uarts[data_u];
-            if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kIsatty)) {
+                reply_status = 1u;
+            } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                 if (msg.shm_id == 0 || !client_page || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
                     reply_status = static_cast<uint32_t>(abi::kErrInval);
                 } else {

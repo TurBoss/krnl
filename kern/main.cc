@@ -842,6 +842,7 @@ struct ServiceEndpoint {
     bool active;
     bool is_prefix;
     bool supports_batch;
+    bool terminal;
     uint32_t remote_cpu;
     char path[32];
     size_t path_len;
@@ -1480,8 +1481,9 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
             g_services[i].last_client_slot = kMaxTasks;
             g_services[i].head = 0;
             g_services[i].tail = 0;
-            g_services[i].is_prefix = (sqe.op_flags & 1u) != 0;
-            g_services[i].supports_batch = (sqe.op_flags & 2u) != 0;
+            g_services[i].is_prefix = (sqe.op_flags & abi::kServePrefix) != 0;
+            g_services[i].supports_batch = (sqe.op_flags & abi::kServeBatch) != 0;
+            g_services[i].terminal = (sqe.op_flags & abi::kServeTerminal) != 0;
             g_services[i].active = true;
             return static_cast<int32_t>(i);
         }
@@ -3451,6 +3453,48 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrAgain;
     }
     return abi::kErrNotImpl;
+}
+
+// Terminal servers answer for their own descriptors, e.g. a PTY slave but not its master.
+int32_t handle_isatty(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kIsatty)) {
+        t->pending_ipc_done = false;
+        t->pending_ipc_op = 0;
+        return t->pending_ipc_status == 1 ? 1 : 0;
+    }
+    if (sqe.handle >= kMaxFds) return abi::kErrBadFd;
+    const FdEntry& fd = t->fds[sqe.handle];
+    // Unbound standard descriptors of disk executables fall back to /dev/cons.
+    if (fd.kind == FdKind::kNone) return t->reserve_stdio && sqe.handle < 3 ? 1 : abi::kErrBadFd;
+    if (fd.kind != FdKind::kService || fd.service_idx >= kMaxServices) return 0;
+    ServiceEndpoint& svc = g_services[fd.service_idx];
+    if (!svc.active || !svc.terminal || svc.remote_cpu != 0) return 0;
+    if (svc.tail - svc.head >= kServiceQueueCap) {
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+    abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+    msg = {};
+    msg.req_id = g_next_req_id++;
+    msg.client_id = t->id;
+    msg.client_uid = t->uid;
+    msg.client_gid = t->gid;
+    msg.op = static_cast<uint32_t>(abi::OpCode::kIsatty);
+    msg.fid = fd.server_fid;
+    ++svc.tail;
+    wake_service_waiters(fd.service_idx);
+    t->state = TaskState::kBlocked;
+    t->blocked_svc_idx = -1;
+    t->blocked_req_id = msg.req_id;
+    t->blocked_req_owner = svc.owner_task_idx;
+    t->blocked_needs_reply = true;
+    t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
+    note_timer_deadline(t->blocked_deadline_ticks);
+    t->blocked_xcore = false;
+    t->pending_ipc_done = false;
+    t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kIsatty);
+    *should_resched = true;
+    return abi::kErrAgain;
 }
 
 int32_t handle_close(Task* t, const abi::Sqe& sqe) {
@@ -7055,6 +7099,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_rename(t, sqe, should_resched);
         case abi::OpCode::kRead:
             return handle_read(t, sqe, should_resched);
+        case abi::OpCode::kIsatty:
+            return handle_isatty(t, sqe, should_resched);
         case abi::OpCode::kWrite:
             return handle_write(t, sqe, should_resched);
         case abi::OpCode::kClose:
