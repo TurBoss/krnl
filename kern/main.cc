@@ -3644,6 +3644,37 @@ bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq = 0) {
     return false;
 }
 
+// Check whether any page in [start_va, start_va + num_pages * page_sz) is already mapped
+// in t->aspace (via hardware page table query, active VMAs, or active SHM mappings).
+bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages) {
+    if (!t || num_pages == 0) return false;
+    const uint32_t page_sz = g_boot->page_size;
+    const hal::VirtAddr bytes = static_cast<hal::VirtAddr>(num_pages) * page_sz;
+    if (bytes / page_sz != num_pages || start_va + bytes < start_va) return true;
+    const hal::VirtAddr end_va = start_va + bytes;
+    if (g_hal && g_hal->aspace_query_page && t->aspace != hal::kInvalidAspace) {
+        for (size_t i = 0; i < num_pages; ++i) {
+            hal::PhysAddr pa = 0;
+            uint32_t fl = 0;
+            if (g_hal->aspace_query_page(t->aspace, start_va + static_cast<hal::VirtAddr>(i) * page_sz, &pa, &fl)) {
+                return true;
+            }
+        }
+    }
+    for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
+        if (t->vmas[i].kind == VmaKind::kFree) continue;
+        const hal::VirtAddr vend = t->vmas[i].end + (t->vmas[i].has_guard ? page_sz : 0u);
+        if (start_va < vend && end_va > t->vmas[i].start) return true;
+    }
+    for (size_t i = 0; i < kMaxShmObjects; ++i) {
+        if ((t->shm_mask & (1ULL << i)) == 0 || t->shm_vas[i] == 0) continue;
+        const hal::VirtAddr sstart = t->shm_vas[i];
+        const hal::VirtAddr send = sstart + static_cast<hal::VirtAddr>(t->shm_map_pages[i]) * page_sz;
+        if (start_va < send && end_va > sstart) return true;
+    }
+    return false;
+}
+
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->id)) {
         return abi::kErrPerm;
@@ -3690,6 +3721,9 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (base_va < g_boot->user_vbase || base_va >= uend ||
         num_pages * static_cast<size_t>(page_sz) > static_cast<size_t>(uend - base_va)) {
         return abi::kErrInval;
+    }
+    if (task_va_range_busy(t, base_va, num_pages)) {
+        return abi::kErrExists;
     }
     if (t->owned_page_count + num_pages > kMaxTaskPages) {
         return abi::kErrNoMem;
@@ -3822,6 +3856,9 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     if ((va & (page_sz - 1u)) != 0 || va < g_boot->user_vbase ||
         map_bytes > g_boot->user_vsize || va > g_boot->user_vbase + g_boot->user_vsize - map_bytes) {
         return abi::kErrPerm;
+    }
+    if (task_va_range_busy(t, va, map_pages)) {
+        return abi::kErrExists;
     }
     if (t->pinned_ring_ptr != nullptr &&
         t->pinned_ring_va < va + map_bytes && t->pinned_ring_va + sizeof(abi::IoRing) > va) {
@@ -5102,6 +5139,19 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
                         base_va = vend;
                         advanced = true;
                         break;
+                    }
+                }
+                if (!advanced) {
+                    for (size_t i = 0; i < kMaxShmObjects; ++i) {
+                        if ((t->shm_mask & (1ULL << i)) == 0 || t->shm_vas[i] == 0) continue;
+                        const hal::VirtAddr sstart = t->shm_vas[i];
+                        const hal::VirtAddr send = sstart + static_cast<hal::VirtAddr>(t->shm_map_pages[i]) * page_sz;
+                        if (base_va < send && base_va + reserve_bytes > sstart) {
+                            if (send <= base_va) return abi::kErrNoMem;
+                            base_va = send;
+                            advanced = true;
+                            break;
+                        }
                     }
                 }
             }
