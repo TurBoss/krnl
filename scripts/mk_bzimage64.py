@@ -77,6 +77,10 @@ def main() -> None:
         # in 32-bit protected mode -> bzimage_entry_32 -> 64-bit long mode.
         entry_va = image_base + entry_rva
         memsz = image_end - image_base
+        # Append a minimal 2-entry section header table (SHT_NULL + SHT_PROGBITS)
+        # so GRUB2's Multiboot ELF loader validates e_shoff / e_shentsize cleanly.
+        pad_len = (-len(flat)) & 3
+        shoff = 0x1000 + len(flat) + pad_len
         ehdr = struct.pack(
             "<16sHHIIIIIHHHHHH",
             b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
@@ -85,12 +89,14 @@ def main() -> None:
             1,          # EV_CURRENT
             entry_va,   # e_entry
             52,         # e_phoff
-            0,          # e_shoff
+            shoff,      # e_shoff
             0,          # e_flags
             52,         # e_ehsize
             32,         # e_phentsize
             1,          # e_phnum
-            0, 0, 0,    # shdr fields
+            40,         # e_shentsize
+            2,          # e_shnum
+            0,          # e_shstrndx (SHN_UNDEF)
         )
         phdr = struct.pack(
             "<IIIIIIII",
@@ -103,12 +109,30 @@ def main() -> None:
             7,          # PF_R | PF_W | PF_X
             0x1000,     # p_align
         )
+        sh_null = struct.pack("<IIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        sh_load = struct.pack(
+            "<IIIIIIIIII",
+            0,          # sh_name
+            1,          # SHT_PROGBITS
+            7,          # SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR
+            image_base, # sh_addr
+            0x1000,     # sh_offset
+            len(flat),  # sh_size
+            0,          # sh_link
+            0,          # sh_info
+            0x1000,     # sh_addralign
+            0,          # sh_entsize
+        )
         hdr = bytearray(0x1000)
         hdr[0:52] = ehdr
         hdr[52:84] = phdr
         with open(mb_elf_path, "wb") as f:
             f.write(hdr)
             f.write(flat)
+            if pad_len:
+                f.write(b"\x00" * pad_len)
+            f.write(sh_null)
+            f.write(sh_load)
 
 
 if __name__ == "__main__":
