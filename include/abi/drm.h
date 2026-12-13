@@ -28,7 +28,8 @@ constexpr uint32_t kDrmCapDumbBuffer = 1u << 0; // CPU-accessible SHM GEM buffer
 constexpr uint32_t kDrmCapVramBo     = 1u << 1; // VRAM-backed scanout/offscreen BOs
 constexpr uint32_t kDrmCapPageFlip   = 1u << 2; // KMS page flip & damage present
 constexpr uint32_t kDrmCap2dAccel    = 1u << 3; // 2D command stream (fill, blit, text)
-constexpr uint32_t kDrmCap3dAccel    = 1u << 4; // 3D command stream (future VirGL/Matrox)
+constexpr uint32_t kDrmCap3dAccel    = 1u << 4; // 3D command stream (VirGL/Matrox)
+constexpr uint32_t kDrmCapDualTex    = 1u << 5; // Single-pass dual-TMU multitexture (Matrox G400/G450/G550)
 
 // GEM allocation flags (DrmReq::flags for kGemCreate)
 constexpr uint32_t kGemFlagShm       = 1u << 0; // Kernel SHM-backed (zero-copy CPU mmap)
@@ -63,6 +64,14 @@ constexpr uint32_t k3dStateDepthNeq     = 1u << 19; // GL_NOTEQUAL depth func
 constexpr uint32_t k3dStateColorSum     = 1u << 20; // GL 1.4 GL_COLOR_SUM secondary specular color addition
 constexpr uint32_t k3dStateTexMod2x     = 1u << 21; // GL 1.3/1.4 GL_RGB_SCALE=2.0 (G400 TDualStage 2x modulate)
 constexpr uint32_t k3dStateTexAdd       = 1u << 22; // GL 1.3/1.4 GL_ADD texture env (G400 TDualStage add)
+
+// Stage-1 texture flags for GpuCmdOp::k3dDrawDualTexTrisZ
+constexpr uint32_t kDualTex1Mod2x     = 1u << 0; // Stage 1 GL_RGB_SCALE=2.0 (2x overbright lightmap)
+constexpr uint32_t kDualTex1Add       = 1u << 1; // Stage 1 GL_ADD
+constexpr uint32_t kDualTex1Decal     = 1u << 2; // Stage 1 GL_DECAL (sky/fullbright alpha blend)
+constexpr uint32_t kDualTex1FilterLin = 1u << 3; // Stage 1 bilinear filtering
+constexpr uint32_t kDualTex1ClampU    = 1u << 4; // Stage 1 GL_CLAMP_TO_EDGE on U
+constexpr uint32_t kDualTex1ClampV    = 1u << 5; // Stage 1 GL_CLAMP_TO_EDGE on V
 
 // Special GEM handle 0 always refers to the active CRTC scanout framebuffer.
 constexpr uint32_t kDrmHandleScanout = 0u;
@@ -126,7 +135,8 @@ enum class GpuCmdOp : uint16_t {
     k3dDrawTexTrisZ = 0x0107, // [hdr, dst_handle, tex_handle, tri_count, GpuTexVertex3dZ[3*tri_count]...]
     k3dSetScissor   = 0x0108, // [hdr, x, y, w, h] (5 words)
     k3dCreateShader = 0x0109, // [hdr, shader_id, stage (0=VS,1=FS), tgsi_len, packed_tgsi...]
-    k3dBindShader   = 0x010A, // [hdr, stage (0=VS,1=FS), shader_id (0=default)] (3 words)
+    k3dBindShader       = 0x010A, // [hdr, stage (0=VS,1=FS), shader_id (0=default)] (3 words)
+    k3dDrawDualTexTrisZ = 0x010B, // [hdr, dst_h, tex0_h, tex1_h, tex1_flags, tri_cnt, GpuDualTexVertex3dZ[3*N]...]
 };
 
 struct alignas(4) GpuVertex3d {
@@ -164,6 +174,19 @@ struct alignas(4) GpuTexVertex3dZ {
     int32_t  q;   // perspective 1/w in 16.16 fixed-point (65536 = 1.0 affine)
 };
 static_assert(sizeof(GpuTexVertex3dZ) == 28, "GpuTexVertex3dZ must be 28 bytes");
+
+struct alignas(4) GpuDualTexVertex3dZ {
+    int32_t  x;   // screen X (pixels)
+    int32_t  y;   // screen Y (pixels)
+    int32_t  z;   // 16-bit depth 0..65535 (0 = near, 65535 = far)
+    uint32_t rgb; // diffuse lighting modulation 0xAARRGGBB
+    int32_t  u0;  // TMU0 normalized U in 16.16 fixed-point
+    int32_t  v0;  // TMU0 normalized V in 16.16 fixed-point
+    int32_t  q;   // perspective 1/w in 16.16 fixed-point
+    int32_t  u1;  // TMU1 normalized U in 16.16 fixed-point
+    int32_t  v1;  // TMU1 normalized V in 16.16 fixed-point
+};
+static_assert(sizeof(GpuDualTexVertex3dZ) == 36, "GpuDualTexVertex3dZ must be 36 bytes");
 
 inline constexpr uint32_t gpu_cmd_hdr(GpuCmdOp op, uint16_t words) {
     return static_cast<uint32_t>(static_cast<uint16_t>(op)) |

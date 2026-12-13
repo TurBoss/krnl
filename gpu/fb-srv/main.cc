@@ -571,6 +571,15 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             if (4u + tri_cnt * 21u <= words &&
                 resolve_surface(dev, arg(1), &dst) &&
                 resolve_surface(dev, arg(2), &tex)) {
+                const bool use_z = want_z && zbuf.is_vram;
+                if (dst.is_vram && tex.is_vram && (!want_z || zbuf.is_vram) && dev->hw_draw_tex_tris &&
+                    dev->hw_draw_tex_tris(dev, dst.vram_off, dst.stride,
+                                          use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
+                                          tex.vram_off, tex.width, tex.height,
+                                          reinterpret_cast<const abi::GpuTexVertex3dZ*>(cs + off + 16u), tri_cnt)) {
+                    off += static_cast<size_t>(words) * 4u;
+                    continue;
+                }
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(4u + ti * 21u);
                     surf_draw_tex_tri(dev, dst, tex, want_z ? &zbuf : nullptr, z_write,
@@ -580,6 +589,28 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                       static_cast<int32_t>(arg(b + 11)), static_cast<int32_t>(arg(b + 12)), static_cast<int32_t>(arg(b + 13)),
                                       static_cast<int32_t>(arg(b + 14)), static_cast<int32_t>(arg(b + 15)), static_cast<int32_t>(arg(b + 16)), arg(b + 17),
                                       static_cast<int32_t>(arg(b + 18)), static_cast<int32_t>(arg(b + 19)), static_cast<int32_t>(arg(b + 20)), rs);
+                }
+            }
+        } else if (op == abi::GpuCmdOp::k3dDrawDualTexTrisZ && words >= 6u) {
+            SurfaceView dst{}, tex0{}, tex1{}, zbuf{};
+            const uint32_t tex1_fl = arg(4);
+            const uint32_t tri_cnt = arg(5);
+            const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
+                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
+            const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
+            if (6u + tri_cnt * 27u <= words &&
+                resolve_surface(dev, arg(1), &dst) &&
+                resolve_surface(dev, arg(2), &tex0) &&
+                resolve_surface(dev, arg(3), &tex1)) {
+                const bool use_z = want_z && zbuf.is_vram;
+                if (dst.is_vram && tex0.is_vram && tex1.is_vram && (!want_z || zbuf.is_vram) &&
+                    dev->hw_draw_dual_tex_tris) {
+                    (void)dev->hw_draw_dual_tex_tris(dev, dst.vram_off, dst.stride,
+                                                     use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
+                                                     tex0.vram_off, tex0.width, tex0.height,
+                                                     tex1.vram_off, tex1.width, tex1.height,
+                                                     tex1_fl,
+                                                     reinterpret_cast<const abi::GpuDualTexVertex3dZ*>(cs + off + 24u), tri_cnt);
                 }
             }
         }
@@ -605,7 +636,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     resp.pitch = dev->pitch;
     resp.bpp = dev->bpp;
     resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel |
-                (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u);
+                (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
+                (dev->hw_dual_tex ? abi::kDrmCapDualTex : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
 
@@ -930,6 +962,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     p = usr::append_uint(out, p, dev->hw_present ? 1u : 0u);
                     p = usr::append_str(out, p, " hw_cursor=");
                     p = usr::append_uint(out, p, dev->hw_cursor ? 1u : 0u);
+                    if (dev->hw_dual_tex) {
+                        p = usr::append_str(out, p, " warp=1");
+                    } else if (dev->hw_warp_info != 0u) {
+                        p = usr::append_str(out, p, " warp_err=");
+                        p = usr::append_uint(out, p, dev->hw_warp_info);
+                    }
                 } else {
                     p = usr::append_str(out, p, "NO-FB");
                 }

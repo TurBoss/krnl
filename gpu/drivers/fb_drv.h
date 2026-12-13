@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/drm.h"
 #include "abi/endian.h"
 #include "abi/pci.h"
 #include "common/ring_client.h"
@@ -15,7 +16,9 @@ struct FbDev {
     bool hw_present = false;
     bool hw_2d_accel = false;
     bool hw_3d_accel = false;
+    bool hw_dual_tex = false;
     bool hw_cursor = false;
+    uint32_t hw_warp_info = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t pitch = 0; // bytes per scanline
@@ -52,6 +55,17 @@ struct FbDev {
                             int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
                             int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
                             int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) = nullptr;
+    // Optional hardware batched 3D WARP triangle rasterizers (Matrox G400/G450/G550 WARP + Dual-TMU).
+    bool (*hw_draw_tex_tris)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                             uint32_t z_vram_off, bool z_write,
+                             uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                             const abi::GpuTexVertex3dZ* verts, uint32_t tri_count) = nullptr;
+    bool (*hw_draw_dual_tex_tris)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                                  uint32_t z_vram_off, bool z_write,
+                                  uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
+                                  uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
+                                  uint32_t tex1_flags,
+                                  const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count) = nullptr;
     // Optional hardware texture upload hook (used by VirtIO-GPU VirGL host textures).
     bool (*hw_upload_tex)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h,

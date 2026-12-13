@@ -56,8 +56,24 @@ constexpr uintptr_t kMgaFogCol      = 0x1CF4; // Fog color
 constexpr uintptr_t kMgaDr14        = 0x1CF8; // Gouraud Blue dX (s8.15)
 constexpr uintptr_t kMgaDr15        = 0x1CFC; // Gouraud Blue dY (s8.15)
 constexpr uintptr_t kMgaWFlag       = 0x1DC4; // WARP / 3D flag register 0
-constexpr uintptr_t kMgaWiAddr2     = 0x1DD8; // WARP instruction address 2 (G400, 0 = suspend)
+constexpr uintptr_t kMgaWGetMsb     = 0x1DC8; // WARP MSB control
+constexpr uintptr_t kMgaWVtxSz      = 0x1DCC; // WARP vertex size
+constexpr uintptr_t kMgaWAcceptSeq  = 0x1DD4; // WARP vertex accept sequence
+constexpr uintptr_t kMgaWiAddr2     = 0x1DD8; // WARP instruction address 2 (G400)
 constexpr uintptr_t kMgaWFlag1      = 0x1DE0; // WARP / 3D flag register 1 (G400)
+constexpr uintptr_t kMgaWMisc       = 0x1E70; // WARP misc control (ucode cache / master)
+constexpr uintptr_t kMgaSecAddress  = 0x2C40; // Secondary DMA start (WARP vertices)
+constexpr uintptr_t kMgaSecEnd      = 0x2C44; // Secondary DMA end (triggers WARP fetch)
+constexpr uintptr_t kMgaDwgSync     = 0x2C4C; // Drawing engine / WARP sync tag
+constexpr uintptr_t kMgaWr49        = 0x2DC4;
+constexpr uintptr_t kMgaWr52        = 0x2DD0;
+constexpr uintptr_t kMgaWr53        = 0x2DD4;
+constexpr uintptr_t kMgaWr54        = 0x2DD8;
+constexpr uintptr_t kMgaWr56        = 0x2DE0;
+constexpr uintptr_t kMgaWr57        = 0x2DE4;
+constexpr uintptr_t kMgaWr60        = 0x2DF0;
+constexpr uintptr_t kMgaWr61        = 0x2DF4;
+constexpr uintptr_t kMgaWr62        = 0x2DF8;
 constexpr uintptr_t kMgaExec        = 0x0100; // OR with drawing register to trigger execution
 
 constexpr uintptr_t kMgaFifoStatus  = 0x1E10; // Low 8 bits = free FIFO slots
@@ -69,7 +85,14 @@ constexpr uintptr_t kMgaDmaPad      = 0x1C54; // No-op register for DMA_BLOCK pa
 
 constexpr uint32_t  kMgaStatusDwgBusy   = 1u << 16;
 constexpr uint32_t  kMgaStatusEndPrDma  = 1u << 17;
-constexpr uint32_t  kMgaDmaSlotBytes    = 8192u; // 2 x 8 KiB ping-pong primary DMA slots (16 KiB total)
+constexpr uint32_t  kMgaDmaSlotBytes    = 8192u;  // 2 x 8 KiB ping-pong primary DMA slots (16 KiB)
+constexpr uint32_t  kMgaWarpUcodeOff    = 16384u; // +16 KiB: G400 WARP microcode (8 KiB)
+constexpr uint32_t  kMgaWarpVtxOff      = 24576u; // +24 KiB: 2 x 20 KiB secondary vertex DMA slots (40 KiB)
+constexpr uint32_t  kMgaWarpVtxSlotBytes = 20480u;
+constexpr uint32_t  kMgaWarpTotalDma    = 65536u; // 64 KiB total contiguous DMA on G400/G450/G550
+constexpr uint32_t  kMgaWarpPipeT1      = 2u;     // MGA_WARP_TGZA (1 TMU, Gouraud, Z, Alpha)
+constexpr uint32_t  kMgaWarpPipeT2      = 10u;    // MGA_WARP_T2GZA (2 TMUs, Gouraud, Z, Alpha)
+constexpr uint32_t  kMgaDwgCtlFlush     = 0x0F0C3076u; // MGA_DWGCTL_FLUSH (T2 -> T1 pipe flush)
 
 inline uint8_t mga_dmareg(uintptr_t reg) {
     if (reg >= 0x1C00u && reg <= 0x1DFFu) return static_cast<uint8_t>((reg - 0x1C00u) >> 2);
@@ -219,6 +242,14 @@ struct MgaDev {
     uint32_t  pend_val[4]{};
     uint32_t  pend_cnt = 0u;
 
+    // G400/G450/G550 WARP hardware triangle setup & Dual-TMU state (conditionalized on is_g400)
+    bool      warp_enabled = false;
+    uint32_t  warp_pipe_pa[2]{}; // [0]=TGZA (pipe 2), [1]=T2GZA (pipe 10)
+    uint32_t  warp_active_pipe = 0xFFu;
+    uint32_t  warp_vtx_slot = 0u;
+    uint32_t  last_tex1_off = 0xFFFFFFFFu, last_tex1_w = 0u, last_tex1_h = 0u, last_tex1_fl = 0xFFFFFFFFu;
+    bool      last_tex_was_warp = false;
+
     // 3D state & dirty-register cache (avoids redundant MMIO/DMA writes per triangle)
     uint32_t  state_flags = 0u;
     uint32_t  sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
@@ -290,6 +321,12 @@ void mga_invalidate_cache(MgaDev* m) {
     m->last_tex_off     = 0xFFFFFFFFu;
     m->last_tex_w       = 0u;
     m->last_tex_h       = 0u;
+    m->last_tex1_off    = 0xFFFFFFFFu;
+    m->last_tex1_w      = 0u;
+    m->last_tex1_h      = 0u;
+    m->last_tex1_fl     = 0xFFFFFFFFu;
+    m->last_tex_was_warp = false;
+    m->warp_active_pipe = 0xFFu;
     m->last_maccess     = 0xFFFFFFFFu;
     m->last_pitch       = 0xFFFFFFFFu;
     m->last_dst_off     = 0xFFFFFFFFu;
@@ -414,11 +451,21 @@ void mga_wait_idle_mmio(uintptr_t mmio) {
 
 void mga_wait_idle(FbDev* self) {
     auto* m = reinterpret_cast<MgaDev*>(self);
+    if (m->dma_enabled && (m->dma_in_flight || m->dma_tail > 0u || m->pend_cnt > 0u || m->warp_active_pipe != 0xFFu)) {
+        // Emit DWGSYNC into primary DMA so ENDPRDMASTS only asserts after WARP + Secondary DMA + DWG complete.
+        while (m->pend_cnt != 0u) mga_emit(m, kMgaDmaPad, 0u);
+        mga_emit(m, kMgaDmaPad,  0u);
+        mga_emit(m, kMgaDmaPad,  0u);
+        mga_emit(m, kMgaDwgSync, 0x00000001u);
+        mga_emit(m, kMgaDwgSync, 0x00000001u);
+    }
     mga_dma_flush(m);
     mga_dma_wait(m);
     mga_wait_idle_mmio(m->mmio);
     w8(m->mmio, 0x1FFFu, 0u); // MGAREG_CACHEFLUSH: flush G400 3D pixel write cache to VRAM
     mga_wait_idle_mmio(m->mmio);
+    // Flush MGA host-read cache (MGA-1064SG 5.1.6) so CPU VRAM reads never return stale pixels.
+    w8(m->mmio, kMgaCrtcIndex, r8(m->mmio, kMgaCrtcIndex));
 }
 
 void mga_init_2d(MgaDev* m) {
@@ -694,6 +741,14 @@ void mga_apply_clip(MgaDev* m, uint32_t pitch_px, bool allow_scissor) {
     mga_set_reg(m, m->last_ybot,    kMgaYBot,    yb);
 }
 
+inline void mga_warp_suspend(MgaDev* m) {
+    if (!m->warp_enabled || m->warp_active_pipe == 0xFFu) return;
+    mga_emit(m, kMgaWiAddr2, 0u); // MGA_WMODE_SUSPEND
+    m->warp_active_pipe = 0xFFu;
+    m->last_tex_off = 0xFFFFFFFFu;
+    m->last_tex1_off = 0xFFFFFFFFu;
+}
+
 bool mga_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                       uint32_t w, uint32_t h, uint16_t z16) {
     auto* m = reinterpret_cast<MgaDev*>(self);
@@ -702,6 +757,7 @@ bool mga_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * pitch_px * 2u > m->base.vram_bytes) {
         return false;
     }
+    mga_warp_suspend(m);
     mga_apply_clip(m, pitch_px, false);
     const uint32_t zrep = (static_cast<uint32_t>(z16) << 16) | static_cast<uint32_t>(z16);
     const uint32_t dwg = kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace;
@@ -777,6 +833,7 @@ bool mga_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_px * 4u > m->base.vram_bytes) {
         return false;
     }
+    mga_warp_suspend(m);
     mga_apply_clip(m, pitch_px, false);
     const uint32_t dwg = kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace;
     mga_set_reg(m, m->last_maccess, kMgaMAccess, 0x00000002u);
@@ -804,6 +861,7 @@ bool mga_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
         static_cast<uint64_t>(src_vram_off) + static_cast<uint64_t>(sy + h) * pitch_px * 4u > m->base.vram_bytes) {
         return false;
     }
+    mga_warp_suspend(m);
     mga_apply_clip(m, pitch_px, false);
     const uint32_t wm1 = w - 1u;
     uint32_t start = 0, end = 0, y_dst = dy;
@@ -851,6 +909,7 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (bits_len < need_bytes) return false;
 
     // Ensure full-screen clip and drain any in-flight primary DMA before switching OPMODE to ILOAD.
+    mga_warp_suspend(m);
     mga_apply_clip(m, pitch_px, false);
     mga_wait_idle(self);
     const uintptr_t mmio = m->mmio;
@@ -1014,6 +1073,7 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
     auto vtx_a = [](uint32_t c) -> uint32_t { const uint32_t a = (c >> 24) & 0xFFu; return a ? a : 255u; };
     const uint32_t avg_a = (vtx_a(rgb0) + vtx_a(rgb1) + vtx_a(rgb2)) / 3u;
+    mga_warp_suspend(m);
     mga_apply_clip(m, pitch_px, true);
 
     if (use_z) {
@@ -1022,11 +1082,16 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
         const double fz0 = static_cast<double>(z0 >> 1) * kScaleZ16,
                      fz1 = static_cast<double>(z1 >> 1) * kScaleZ16,
                      fz2 = static_cast<double>(z2 >> 1) * kScaleZ16;
-        const double inv_a = 1.0 / static_cast<double>(cross);
-        const double dz_dx = ((fz1 - fz0) * static_cast<double>(dy2) - (fz2 - fz0) * static_cast<double>(dy1)) * inv_a;
-        const double dz_dy = (static_cast<double>(dx1) * (fz2 - fz0) - static_cast<double>(dx2) * (fz1 - fz0)) * inv_a;
+        const double ddx1 = static_cast<double>(static_cast<int32_t>(dx1)),
+                     ddy1 = static_cast<double>(static_cast<int32_t>(dy1)),
+                     ddx2 = static_cast<double>(static_cast<int32_t>(dx2)),
+                     ddy2 = static_cast<double>(static_cast<int32_t>(dy2));
+        const double inv_a = 1.0 / (ddx1 * ddy2 - ddx2 * ddy1);
+        const double dz_dx = ((fz1 - fz0) * ddy2 - (fz2 - fz0) * ddy1) * inv_a;
+        const double dz_dy = (ddx1 * (fz2 - fz0) - ddx2 * (fz1 - fz0)) * inv_a;
         mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
-        mga_emit(m, kMgaDr0, clamp_z15(fz0 + static_cast<double>(fdx) * dz_dx + static_cast<double>(fdy) * dz_dy));
+        mga_emit(m, kMgaDr0, clamp_z15(fz0 + static_cast<double>(static_cast<int32_t>(fdx)) * dz_dx +
+                                             static_cast<double>(static_cast<int32_t>(fdy)) * dz_dy));
         mga_emit(m, kMgaDr2, clamp_zslope(dz_dx));
         mga_emit(m, kMgaDr3, clamp_zslope(dz_dy));
     }
@@ -1206,9 +1271,11 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
     auto vtx_a = [](uint32_t c) -> uint32_t { const uint32_t a = (c >> 24) & 0xFFu; return a ? a : 255u; };
     const uint32_t avg_a = (vtx_a(rgb0) + vtx_a(rgb1) + vtx_a(rgb2)) / 3u;
+    mga_warp_suspend(m);
     mga_apply_clip(m, pitch_px, true);
 
-    if (m->last_tex_off != tex_vram_off || m->last_tex_w != tex_w || m->last_tex_h != tex_h) {
+    if (m->last_tex_was_warp || m->last_tex_off != tex_vram_off || m->last_tex_w != tex_w || m->last_tex_h != tex_h) {
+        m->last_tex_was_warp = false;
         mga_emit(m, kMgaTexCtl2, is_g400 ? 0x00008010u : 0x00000010u);
         mga_emit(m, kMgaTexCtl, texctl);
         mga_emit(m, kMgaTexFilter, texfilter);
@@ -1237,11 +1304,16 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         const double fz0 = static_cast<double>(p0.z >> 1) * kScaleZ16,
                      fz1 = static_cast<double>(p1.z >> 1) * kScaleZ16,
                      fz2 = static_cast<double>(p2.z >> 1) * kScaleZ16;
-        const double inv_a = 1.0 / static_cast<double>(cross);
-        const double dz_dx = ((fz1 - fz0) * static_cast<double>(dy2) - (fz2 - fz0) * static_cast<double>(dy1)) * inv_a;
-        const double dz_dy = (static_cast<double>(dx1) * (fz2 - fz0) - static_cast<double>(dx2) * (fz1 - fz0)) * inv_a;
+        const double ddx1 = static_cast<double>(static_cast<int32_t>(dx1)),
+                     ddy1 = static_cast<double>(static_cast<int32_t>(dy1)),
+                     ddx2 = static_cast<double>(static_cast<int32_t>(dx2)),
+                     ddy2 = static_cast<double>(static_cast<int32_t>(dy2));
+        const double inv_a = 1.0 / (ddx1 * ddy2 - ddx2 * ddy1);
+        const double dz_dx = ((fz1 - fz0) * ddy2 - (fz2 - fz0) * ddy1) * inv_a;
+        const double dz_dy = (ddx1 * (fz2 - fz0) - ddx2 * (fz1 - fz0)) * inv_a;
         mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
-        mga_emit(m, kMgaDr0, clamp_z15(fz0 + static_cast<double>(fdx) * dz_dx + static_cast<double>(fdy) * dz_dy));
+        mga_emit(m, kMgaDr0, clamp_z15(fz0 + static_cast<double>(static_cast<int32_t>(fdx)) * dz_dx +
+                                             static_cast<double>(static_cast<int32_t>(fdy)) * dz_dy));
         mga_emit(m, kMgaDr2, clamp_zslope(dz_dx));
         mga_emit(m, kMgaDr3, clamp_zslope(dz_dy));
     }
@@ -1293,6 +1365,436 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         if (p2.y > p1.y) { emit_left_edge(m, e12); emit_trap_run(m, e12, e02, p2.y - p1.y); }
     }
     if (!m->dma_enabled) mga_mb();
+    return true;
+}
+
+// --- Matrox G400/G450/G550 WARP Hardware Triangle Setup & Single-Pass Dual-TMU Multitexture ---
+// Verified against mesa-remeber linux/drivers/gpu/drm/mga/{mga_warp.c,mga_submit.c,mga_drv.h}
+// and mesa/src/mesa/drivers/dri/mga/{mgavb.c,mga_texstate.c,mgastate.c}.
+// Non-WARP trapezoid path above remains intact for older MGA GPUs (G200 / Mystique / Millennium II).
+
+struct MgaWarpVtx1 {
+    float    x, y, z, rhw;
+    uint32_t color;    // 0xAARRGGBB (BGRA in little-endian memory)
+    uint32_t specular; // 0xFF000000 (fog=255, specular=0)
+    float    u0, v0;
+};
+static_assert(sizeof(MgaWarpVtx1) == 32, "MgaWarpVtx1 must be 32 bytes");
+
+struct MgaWarpVtx2 {
+    float    x, y, z, rhw;
+    uint32_t color;    // 0xAARRGGBB
+    uint32_t specular; // 0xFF000000
+    float    u0, v0;
+    float    u1, v1;
+};
+static_assert(sizeof(MgaWarpVtx2) == 40, "MgaWarpVtx2 must be 40 bytes");
+
+inline void mga_align_block(MgaDev* m) {
+    while (m->dma_enabled && m->pend_cnt != 0u) {
+        mga_emit(m, kMgaDmaPad, 0u);
+    }
+}
+
+void mga_g400_emit_warp_pipe(MgaDev* m, uint32_t pipe) {
+    if (m->warp_active_pipe == pipe) return;
+    const bool is_t2 = (pipe == kMgaWarpPipeT2);
+    mga_align_block(m);
+    // Exact G400 WARP pipe-switch DMA_BLOCK sequence (mga_submit.c:312-376)
+    mga_emit(m, kMgaWiAddr2, 0u); // MGA_WMODE_SUSPEND
+    mga_emit(m, kMgaDmaPad,  0u);
+    mga_emit(m, kMgaDmaPad,  0u);
+    mga_emit(m, kMgaDmaPad,  0u);
+
+    if (is_t2) {
+        mga_emit(m, kMgaWVtxSz,     0x00001E09u);
+        mga_emit(m, kMgaDmaPad,     0u);
+        mga_emit(m, kMgaDmaPad,     0u);
+        mga_emit(m, kMgaDmaPad,     0u);
+
+        mga_emit(m, kMgaWAcceptSeq, 0u);
+        mga_emit(m, kMgaWAcceptSeq, 0u);
+        mga_emit(m, kMgaWAcceptSeq, 0u);
+        mga_emit(m, kMgaWAcceptSeq, 0x1E000000u);
+    } else {
+        // Unknown previous pipe (0xFF after reset/2D/Gouraud) or T2 requires flush
+        if (m->warp_active_pipe == kMgaWarpPipeT2 || m->warp_active_pipe == 0xFFu) {
+            mga_emit(m, kMgaYDst,    0u);
+            mga_emit(m, kMgaFxLeft,  0u);
+            mga_emit(m, kMgaFxRight, 1u);
+            mga_emit(m, kMgaDwgCtl,  kMgaDwgCtlFlush);
+
+            mga_emit(m, kMgaLen | kMgaExec, 1u);
+            mga_emit(m, kMgaDmaPad,         0u);
+            mga_emit(m, kMgaTexCtl2,        0x00008000u); // MGA_G400_TC2_MAGIC
+            mga_emit(m, kMgaLen | kMgaExec, 0u);
+
+            mga_emit(m, kMgaTexCtl2,        0x00008080u); // MGA_DUALTEX | MGA_G400_TC2_MAGIC
+            mga_emit(m, kMgaLen | kMgaExec, 0u);
+            mga_emit(m, kMgaTexCtl2,        0x00008000u); // MGA_G400_TC2_MAGIC
+            mga_emit(m, kMgaDmaPad,         0u);
+            m->last_dwgctl = 0xFFFFFFFFu;
+        }
+        mga_emit(m, kMgaWVtxSz,     0x00001807u);
+        mga_emit(m, kMgaDmaPad,     0u);
+        mga_emit(m, kMgaDmaPad,     0u);
+        mga_emit(m, kMgaDmaPad,     0u);
+
+        mga_emit(m, kMgaWAcceptSeq, 0u);
+        mga_emit(m, kMgaWAcceptSeq, 0u);
+        mga_emit(m, kMgaWAcceptSeq, 0u);
+        mga_emit(m, kMgaWAcceptSeq, 0x18000000u);
+    }
+    mga_emit(m, kMgaWFlag,  0u);
+    mga_emit(m, kMgaWFlag1, 0u);
+    mga_emit(m, kMgaWr56,   0x46480000u); // MGA_G400_WR56_MAGIC (12800.0f)
+    mga_emit(m, kMgaDmaPad, 0u);
+
+    mga_emit(m, kMgaWr49,   0u);
+    mga_emit(m, kMgaWr57,   0u);
+    mga_emit(m, kMgaWr53,   0u);
+    mga_emit(m, kMgaWr61,   0u);
+
+    mga_emit(m, kMgaWr54,   0x00000040u); // MGA_G400_WR_MAGIC
+    mga_emit(m, kMgaWr62,   0x00000040u);
+    mga_emit(m, kMgaWr52,   0x00000040u);
+    mga_emit(m, kMgaWr60,   0x00000040u);
+
+    // Hardware bug padding before WIADDR2 start (mga_submit.c:371-376):
+    // WIADDR2 MUST land in slot 3 of a DMA_BLOCK preceded by 3x DMAPAD in slots 0..2.
+    mga_emit(m, kMgaDmaPad, 0xFFFFFFFFu);
+    mga_emit(m, kMgaDmaPad, 0xFFFFFFFFu);
+    mga_emit(m, kMgaDmaPad, 0xFFFFFFFFu);
+    const uint32_t ucode_pa = is_t2 ? m->warp_pipe_pa[1] : m->warp_pipe_pa[0];
+    mga_emit(m, kMgaWiAddr2, ucode_pa | 3u); // MGA_WMODE_START
+    m->warp_active_pipe = pipe;
+    m->last_tex_off  = 0xFFFFFFFFu;
+    m->last_tex1_off = 0xFFFFFFFFu;
+}
+
+void mga_g400_emit_warp_tex0(MgaDev* m, uint32_t tex_off, uint32_t tex_w, uint32_t tex_h, bool dualtex) {
+    if (m->last_tex_was_warp && m->last_tex_off == tex_off &&
+        m->last_tex_w == tex_w && m->last_tex_h == tex_h) {
+        return;
+    }
+    const uint32_t log2_w = log2_pow2(tex_w), log2_h = log2_pow2(tex_h);
+    // G400 WARP texture width/height encoding: ofs = 11, | 0x40 (mga_texstate.c:195-204)
+    const uint32_t tw = ((tex_w - 1u) << 18) | (((10u - log2_w - 8u) & 63u) << 9) | ((log2_w + 11u) | 0x40u);
+    const uint32_t th = ((tex_h - 1u) << 18) | (((10u - log2_h - 8u) & 63u) << 9) | ((log2_h + 11u) | 0x40u);
+    const uint32_t clamp_bits =
+        (((m->state_flags & abi::k3dStateTexClampU) != 0u) ? 0x10000000u : 0u) |
+        (((m->state_flags & abi::k3dStateTexClampV) != 0u) ? 0x08000000u : 0u);
+    const uint32_t texctl = 0x02000006u | 0x00000100u | clamp_bits | ((tex_w & 0x7FFu) << 9);
+    const uint32_t texfilter = ((m->state_flags & abi::k3dStateTexFilterLin) != 0u) ? 0x02100022u : 0x02100000u;
+    const uint32_t tc2 = dualtex ? 0x00008090u : 0x00008010u; // MGA_DUALTEX (0x80) | TC2_MAGIC | ckstransdis
+
+    mga_emit(m, kMgaTexCtl2,   tc2);
+    mga_emit(m, kMgaTexCtl,    texctl);
+    mga_emit(m, kMgaTexFilter, texfilter);
+    mga_emit(m, kMgaTexBorder, 0u);
+    mga_emit(m, kMgaTexOrg,    tex_off | 0x4u);
+    mga_emit(m, kMgaTexOrg1,   tex_w * tex_h * 4u);
+    mga_emit(m, kMgaTexOrg2,   0u);
+    mga_emit(m, kMgaTexOrg3,   0u);
+    mga_emit(m, kMgaTexOrg4,   0u);
+    mga_emit(m, kMgaTexWidth,  tw);
+    mga_emit(m, kMgaTexHeight, th);
+    mga_emit(m, kMgaWr49,      0u);
+    mga_emit(m, kMgaWr57,      0u);
+    mga_emit(m, kMgaWr53,      0u);
+    mga_emit(m, kMgaWr61,      0u);
+    mga_emit(m, kMgaWr52,      0x00000040u);
+    mga_emit(m, kMgaWr60,      0x00000040u);
+    mga_emit(m, kMgaWr54,      tw | 0x40u);
+    mga_emit(m, kMgaWr62,      th | 0x40u);
+    mga_emit(m, kMgaTexTrans,  0x0000FFFFu);
+    mga_emit(m, kMgaTexTransHi, 0x0000FFFFu);
+
+    m->last_tex_was_warp = true;
+    m->last_tex_off = tex_off;
+    m->last_tex_w   = tex_w;
+    m->last_tex_h   = tex_h;
+}
+
+void mga_g400_emit_warp_tex1(MgaDev* m, uint32_t tex_off, uint32_t tex_w, uint32_t tex_h, uint32_t tex1_flags) {
+    if (m->last_tex1_off == tex_off && m->last_tex1_w == tex_w &&
+        m->last_tex1_h == tex_h && m->last_tex1_fl == tex1_flags) {
+        return;
+    }
+    const uint32_t log2_w = log2_pow2(tex_w), log2_h = log2_pow2(tex_h);
+    const uint32_t tw = ((tex_w - 1u) << 18) | (((10u - log2_w - 8u) & 63u) << 9) | ((log2_w + 11u) | 0x40u);
+    const uint32_t th = ((tex_h - 1u) << 18) | (((10u - log2_h - 8u) & 63u) << 9) | ((log2_h + 11u) | 0x40u);
+    const uint32_t clamp_bits =
+        (((tex1_flags & abi::kDualTex1ClampU) != 0u) ? 0x10000000u : 0u) |
+        (((tex1_flags & abi::kDualTex1ClampV) != 0u) ? 0x08000000u : 0u);
+    const uint32_t texctl = 0x02000006u | 0x00000100u | clamp_bits | ((tex_w & 0x7FFu) << 9);
+    const uint32_t texfilter = ((tex1_flags & abi::kDualTex1FilterLin) != 0u) ? 0x02100022u : 0x02100000u;
+
+    mga_emit(m, kMgaTexCtl2,   0x80008090u); // MGA_MAP1_ENABLE | MGA_DUALTEX | TC2_MAGIC | ckstransdis
+    mga_emit(m, kMgaTexCtl,    texctl);
+    mga_emit(m, kMgaTexFilter, texfilter);
+    mga_emit(m, kMgaTexBorder, 0u);
+    mga_emit(m, kMgaTexOrg,    tex_off | 0x4u);
+    mga_emit(m, kMgaTexOrg1,   tex_w * tex_h * 4u);
+    mga_emit(m, kMgaTexOrg2,   0u);
+    mga_emit(m, kMgaTexOrg3,   0u);
+    mga_emit(m, kMgaTexOrg4,   0u);
+    mga_emit(m, kMgaTexWidth,  tw);
+    mga_emit(m, kMgaTexHeight, th);
+    mga_emit(m, kMgaWr49,      0u);
+    mga_emit(m, kMgaWr57,      0u);
+    mga_emit(m, kMgaWr53,      0u);
+    mga_emit(m, kMgaWr61,      0u);
+    mga_emit(m, kMgaWr52,      tw | 0x40u);
+    mga_emit(m, kMgaWr60,      th | 0x40u);
+    mga_emit(m, kMgaTexTrans,  0x0000FFFFu);
+    mga_emit(m, kMgaTexTransHi, 0x0000FFFFu);
+    mga_emit(m, kMgaTexCtl2,   0x00008090u); // Restore Stage 0 selection with MGA_DUALTEX
+
+    m->last_tex1_off = tex_off;
+    m->last_tex1_w   = tex_w;
+    m->last_tex1_h   = tex_h;
+    m->last_tex1_fl  = tex1_flags;
+}
+
+bool mga_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                          uint32_t z_vram_off, bool z_write,
+                          uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                          const abi::GpuTexVertex3dZ* verts, uint32_t tri_count) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (!m->warp_enabled || !m->dma_enabled || !verts || tri_count == 0u) return false;
+    if (pitch_px == 0 || pitch_px > 4096u || dst_vram_off >= m->base.vram_bytes) return false;
+    if ((m->state_flags & (abi::k3dStateTexMirrorU | abi::k3dStateTexMirrorV)) != 0u) return false;
+    if (tex_w < 8u || tex_h < 8u || tex_w > 2048u || tex_h > 2048u ||
+        (tex_w & (tex_w - 1u)) != 0u || (tex_h & (tex_h - 1u)) != 0u) return false;
+    const bool use_z = (z_vram_off != 0xFFFFFFFFu);
+    if (use_z && z_vram_off >= m->base.vram_bytes) return false;
+
+    const uint32_t z_cmp = mga_zmode_bits(m->state_flags);
+    const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
+    const uint32_t tdual0 = ((m->state_flags & abi::k3dStateTexAdd) != 0u)
+        ? 0xC0420000u
+        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u && (m->state_flags & abi::k3dStateBlendMul) == 0u)
+            ? 0xC0608000u : 0xC0600000u);
+
+    constexpr uint32_t kMaxTrisPerKick = kMgaWarpVtxSlotBytes / (sizeof(MgaWarpVtx1) * 3u);
+    uint32_t done = 0u;
+    while (done < tri_count) {
+        const uint32_t batch = (tri_count - done > kMaxTrisPerKick) ? kMaxTrisPerKick : (tri_count - done);
+        const uint32_t vtx_off = kMgaWarpVtxOff + m->warp_vtx_slot * kMgaWarpVtxSlotBytes;
+        auto* out = reinterpret_cast<MgaWarpVtx1*>(m->dma_va + vtx_off);
+        // Ensure previous DMA finished before overwriting this ping-pong vertex slot.
+        if (!mga_dma_wait(m)) return false;
+
+        constexpr float kInv65536 = 1.0f / 65536.0f;
+        for (uint32_t i = 0; i < batch * 3u; ++i) {
+            const auto& sv = verts[done * 3u + i];
+            uint32_t c = sv.rgb;
+            if ((c & 0xFF000000u) == 0u) c |= 0xFF000000u;
+            out[i].x        = static_cast<float>(sv.x);
+            out[i].y        = static_cast<float>(sv.y);
+            out[i].z        = static_cast<float>(sv.z) * kInv65536;
+            out[i].rhw      = (sv.q > 0) ? (static_cast<float>(sv.q) * kInv65536) : 1.0f;
+            out[i].color    = c;
+            out[i].specular = 0xFF000000u;
+            out[i].u0       = static_cast<float>(sv.u) * kInv65536;
+            out[i].v0       = static_cast<float>(sv.v) * kInv65536;
+        }
+        mga_mb();
+
+        mga_apply_clip(m, pitch_px, true);
+        mga_g400_emit_warp_pipe(m, kMgaWarpPipeT1);
+        mga_g400_emit_warp_tex0(m, tex_vram_off, tex_w, tex_h, false);
+        mga_emit(m, kMgaTDualStage0, tdual0);
+        mga_emit(m, kMgaTDualStage1, tdual0);
+        if (use_z) mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
+        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   0x00000002u); // PW32 | ZW16
+        mga_set_reg(m, m->last_pitch,     kMgaPitch,     pitch_px);
+        mga_set_reg(m, m->last_src_off,   kMgaSrcOrg,    dst_vram_off);
+        mga_set_reg(m, m->last_dst_off,   kMgaDstOrg,    dst_vram_off);
+        mga_set_reg(m, m->last_fcol,      kMgaFCol,      0u);
+        mga_set_reg(m, m->last_alphactrl, kMgaAlphaCtrl, mga_build_alphactrl(m, true, 255u));
+        mga_set_reg(m, m->last_dwgctl,    kMgaDwgCtl,    kDwgTexTrap | z_bits | kDwgShiftZero | kDwgReplace);
+
+        const uint32_t vtx_pa = m->dma_pa + vtx_off;
+        const uint32_t vtx_bytes = batch * 3u * static_cast<uint32_t>(sizeof(MgaWarpVtx1));
+        mga_align_block(m);
+        mga_emit(m, kMgaDmaPad,     0u);
+        mga_emit(m, kMgaDmaPad,     0u);
+        mga_emit(m, kMgaSecAddress, vtx_pa | 3u); // MGA_DMA_VERTEX
+        mga_emit(m, kMgaSecEnd,     vtx_pa + vtx_bytes);
+        mga_dma_flush(m);
+        m->warp_vtx_slot ^= 1u;
+        done += batch;
+    }
+    return true;
+}
+
+bool mga_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                               uint32_t z_vram_off, bool z_write,
+                               uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
+                               uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
+                               uint32_t tex1_flags,
+                               const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (!m->warp_enabled || !m->dma_enabled || !verts || tri_count == 0u) return false;
+    if (pitch_px == 0 || pitch_px > 4096u || dst_vram_off >= m->base.vram_bytes) return false;
+    if ((m->state_flags & (abi::k3dStateTexMirrorU | abi::k3dStateTexMirrorV)) != 0u) return false;
+    if (tex0_w < 8u || tex0_h < 8u || tex0_w > 2048u || tex0_h > 2048u ||
+        (tex0_w & (tex0_w - 1u)) != 0u || (tex0_h & (tex0_h - 1u)) != 0u) return false;
+    if (tex1_w < 8u || tex1_h < 8u || tex1_w > 2048u || tex1_h > 2048u ||
+        (tex1_w & (tex1_w - 1u)) != 0u || (tex1_h & (tex1_h - 1u)) != 0u) return false;
+    const bool use_z = (z_vram_off != 0xFFFFFFFFu);
+    if (use_z && z_vram_off >= m->base.vram_bytes) return false;
+
+    const uint32_t z_cmp = mga_zmode_bits(m->state_flags);
+    const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
+    const uint32_t tdual0 = ((m->state_flags & abi::k3dStateTexAdd) != 0u)
+        ? 0xC0420000u : 0xC0600000u; // Stage 0: tex0 * diffuse
+    const uint32_t tdual1 = ((tex1_flags & abi::kDualTex1Decal) != 0u)
+        ? 0x43526A0Bu // Stage 1 GL_DECAL: prev*(1-tex1_a) + tex1*tex1_a, alpha=prev
+        : (((tex1_flags & abi::kDualTex1Add) != 0u)
+            ? 0xC3420003u // Stage 1 GL_ADD: prev + tex1
+            : (((tex1_flags & abi::kDualTex1Mod2x) != 0u)
+                ? 0xC3608003u // Stage 1 GL_MODULATE * 2.0 (Quake overbright lightmap!)
+                : 0xC3600003u)); // Stage 1 GL_MODULATE * 1.0
+
+    constexpr uint32_t kMaxTrisPerKick = kMgaWarpVtxSlotBytes / (sizeof(MgaWarpVtx2) * 3u);
+    uint32_t done = 0u;
+    while (done < tri_count) {
+        const uint32_t batch = (tri_count - done > kMaxTrisPerKick) ? kMaxTrisPerKick : (tri_count - done);
+        const uint32_t vtx_off = kMgaWarpVtxOff + m->warp_vtx_slot * kMgaWarpVtxSlotBytes;
+        auto* out = reinterpret_cast<MgaWarpVtx2*>(m->dma_va + vtx_off);
+        if (!mga_dma_wait(m)) return false;
+
+        constexpr float kInv65536 = 1.0f / 65536.0f;
+        for (uint32_t i = 0; i < batch * 3u; ++i) {
+            const auto& sv = verts[done * 3u + i];
+            uint32_t c = sv.rgb;
+            if ((c & 0xFF000000u) == 0u) c |= 0xFF000000u;
+            out[i].x        = static_cast<float>(sv.x);
+            out[i].y        = static_cast<float>(sv.y);
+            out[i].z        = static_cast<float>(sv.z) * kInv65536;
+            out[i].rhw      = (sv.q > 0) ? (static_cast<float>(sv.q) * kInv65536) : 1.0f;
+            out[i].color    = c;
+            out[i].specular = 0xFF000000u;
+            out[i].u0       = static_cast<float>(sv.u0) * kInv65536;
+            out[i].v0       = static_cast<float>(sv.v0) * kInv65536;
+            out[i].u1       = static_cast<float>(sv.u1) * kInv65536;
+            out[i].v1       = static_cast<float>(sv.v1) * kInv65536;
+        }
+        mga_mb();
+
+        mga_apply_clip(m, pitch_px, true);
+        mga_g400_emit_warp_pipe(m, kMgaWarpPipeT2);
+        mga_g400_emit_warp_tex0(m, tex0_vram_off, tex0_w, tex0_h, true);
+        mga_g400_emit_warp_tex1(m, tex1_vram_off, tex1_w, tex1_h, tex1_flags);
+        mga_emit(m, kMgaTDualStage0, tdual0);
+        mga_emit(m, kMgaTDualStage1, tdual1);
+        if (use_z) mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
+        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   0x00000002u); // PW32 | ZW16
+        mga_set_reg(m, m->last_pitch,     kMgaPitch,     pitch_px);
+        mga_set_reg(m, m->last_src_off,   kMgaSrcOrg,    dst_vram_off);
+        mga_set_reg(m, m->last_dst_off,   kMgaDstOrg,    dst_vram_off);
+        mga_set_reg(m, m->last_fcol,      kMgaFCol,      0u);
+        mga_set_reg(m, m->last_alphactrl, kMgaAlphaCtrl, mga_build_alphactrl(m, true, 255u));
+        mga_set_reg(m, m->last_dwgctl,    kMgaDwgCtl,    kDwgTexTrap | z_bits | kDwgShiftZero | kDwgReplace);
+
+        const uint32_t vtx_pa = m->dma_pa + vtx_off;
+        const uint32_t vtx_bytes = batch * 3u * static_cast<uint32_t>(sizeof(MgaWarpVtx2));
+        mga_align_block(m);
+        mga_emit(m, kMgaDmaPad,     0u);
+        mga_emit(m, kMgaDmaPad,     0u);
+        mga_emit(m, kMgaSecAddress, vtx_pa | 3u); // MGA_DMA_VERTEX
+        mga_emit(m, kMgaSecEnd,     vtx_pa + vtx_bytes);
+        mga_dma_flush(m);
+        m->warp_vtx_slot ^= 1u;
+        done += batch;
+    }
+    return true;
+}
+
+bool mga_g400_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
+    static constexpr const char* kPaths[2] = {
+        "/nfs/firmware/matrox/g400_warp.fw",
+        "/fs/lib/firmware/matrox/g400_warp.fw",
+    };
+    int32_t fd = -1;
+    for (const char* p : kPaths) {
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) r = usr::p9_open(ring, p, abi::kOpenRead);
+        if (r >= 0) { fd = r; break; }
+    }
+    if (fd < 0) { m->base.hw_warp_info = 2u; return false; }
+
+    const int32_t shmid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 132));
+    if (shmid <= 0) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 133));
+        m->base.hw_warp_info = 3u;
+        return false;
+    }
+    const uintptr_t shm_va = mga_dma_va_base() + 0x20000u;
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shmid), shm_va, 4096u, 0, 134)) != 0) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 133));
+        m->base.hw_warp_info = 4u;
+        return false;
+    }
+    static uint8_t fw_buf[20480];
+    size_t fw_len = 0;
+    const auto* sbuf = reinterpret_cast<const uint8_t*>(shm_va);
+    while (fw_len < sizeof(fw_buf)) {
+        size_t ch = sizeof(fw_buf) - fw_len;
+        if (ch > 1024u) ch = 1024u;
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(ch), 0, 135);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = static_cast<uint32_t>(shmid);
+        rd.offset = 0;
+        rd.aux[1] = fw_len;
+        int32_t rr = abi::kErrAgain;
+        while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+        if (rr <= 0) break;
+        const size_t got = (static_cast<size_t>(rr) < ch) ? static_cast<size_t>(rr) : ch;
+        for (size_t i = 0; i < got; ++i) fw_buf[fw_len + i] = sbuf[i];
+        fw_len += got;
+        if (got < ch) break;
+    }
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 136));
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(shmid), shm_va, 4096u, 0, 137));
+
+    // Parse Linux ihex_binrec format: be32 addr, be16 len, data[len], padded to 4 bytes.
+    size_t off = 0, idx = 0;
+    bool got_t1 = false, got_t2 = false;
+    auto* ucode_dst = reinterpret_cast<uint8_t*>(m->dma_va + kMgaWarpUcodeOff);
+    while (off + 6u <= fw_len && idx < 16u) {
+        const uint16_t rec_len = static_cast<uint16_t>((static_cast<uint16_t>(fw_buf[off + 4]) << 8) | fw_buf[off + 5]);
+        if (rec_len == 0u || off + 6u + rec_len > fw_len) break;
+        if (idx == kMgaWarpPipeT1 && rec_len <= 2048u) {
+            for (size_t i = 0; i < rec_len; ++i) ucode_dst[i] = fw_buf[off + 6u + i];
+            m->warp_pipe_pa[0] = m->dma_pa + kMgaWarpUcodeOff;
+            got_t1 = true;
+        } else if (idx == kMgaWarpPipeT2 && rec_len <= 2048u) {
+            for (size_t i = 0; i < rec_len; ++i) ucode_dst[2048u + i] = fw_buf[off + 6u + i];
+            m->warp_pipe_pa[1] = m->dma_pa + kMgaWarpUcodeOff + 2048u;
+            got_t2 = true;
+        }
+        off = (off + 6u + rec_len + 3u) & ~size_t(3u);
+        ++idx;
+    }
+    if (!got_t1 || !got_t2) { m->base.hw_warp_info = 500000u + static_cast<uint32_t>(fw_len); return false; }
+    mga_mb();
+
+    // Initialize G400 WARP engine (mga_warp.c:127-146)
+    const uintptr_t mmio = m->mmio;
+    mga_wait_idle_mmio(mmio);
+    w32(mmio, kMgaWiAddr2,    0u);           // MGA_WMODE_SUSPEND
+    w32(mmio, kMgaWGetMsb,    0x00000E00u);
+    w32(mmio, kMgaWVtxSz,     0x00001807u);
+    w32(mmio, kMgaWAcceptSeq, 0x18000000u);
+    w32(mmio, kMgaWMisc,      0x0000000Bu);  // WUCODECACHE (1<<0) | WMASTER (1<<1) | WCACHEFLUSH (1<<3)
+    const uint32_t wmisc = r32(mmio, kMgaWMisc);
+    if (wmisc != 0x00000003u) { m->base.hw_warp_info = 600000u + (wmisc & 0xFFFFu); return false; }  // Expected WUCODECACHE | WMASTER
+    m->warp_enabled = true;
+    m->warp_active_pipe = 0xFFu;
     return true;
 }
 
@@ -1370,17 +1872,27 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.base.hw_cursor_set       = mga_hw_cursor_set;
     m.base.hw_cursor_move      = mga_hw_cursor_move;
 
-    // Allocate 16 KiB contiguous <4 GiB DMA memory for 2 x 8 KiB ping-pong primary DMA ring.
-    // Falls back seamlessly to MMIO FIFO if DMA allocation is unavailable or >4 GiB.
+    // Allocate contiguous <4 GiB DMA memory:
+    // - G400/G450/G550: 64 KiB (16 KiB primary DMA + 8 KiB WARP ucode + 40 KiB secondary vertex DMA).
+    // - Older MGA (G200 / Mystique): 16 KiB (2 x 8 KiB primary DMA, non-WARP trapezoid path).
+    const bool is_g400 = (pinfo.device != abi::kPciDevMatroxG200);
+    const uint32_t want_dma = is_g400 ? kMgaWarpTotalDma : (kMgaDmaSlotBytes * 2u);
     uint64_t dma_pa = 0;
     abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, mga_dma_va_base(),
-                                     kMgaDmaSlotBytes * 2u, 0, 131);
+                                     want_dma, 0, 131);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
     if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 &&
-        dma_pa + kMgaDmaSlotBytes * 2u <= 0xFFFFFFFFULL && (dma_pa & 0x3Fu) == 0u) {
+        dma_pa + want_dma <= 0xFFFFFFFFULL && (dma_pa & 0x3Fu) == 0u) {
         m.dma_va      = mga_dma_va_base();
         m.dma_pa      = static_cast<uint32_t>(dma_pa);
         m.dma_enabled = true;
+        if (is_g400 && mga_g400_load_warp_fw(ring, &m)) {
+            m.base.hw_dual_tex           = true;
+            m.base.hw_draw_tex_tris      = mga_hw_draw_tex_tris;
+            m.base.hw_draw_dual_tex_tris = mga_hw_draw_dual_tex_tris;
+        }
+    } else {
+        m.base.hw_warp_info = 1u;
     }
 
     // Check if the bootloader already initialized a 32-bpp VBE mode so we adopt it seamlessly.

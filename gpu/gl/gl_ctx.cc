@@ -395,6 +395,65 @@ void flush_tris() {
     if (g.tri_count == 0u) return;
     emit_state_if_dirty();
     const uint32_t target = g.bo[g.cur_buf];
+    bool can_dual = g.batch_tex && g.batch_tex_gem != 0u &&
+                    g.tri_count1 == g.tri_count && g.batch_tex1_gem != 0u &&
+                    (g.caps & abi::kDrmCapDualTex) != 0u;
+    if (can_dual) {
+        auto tex_hw_ok = [&](size_t u) -> bool {
+            const uint32_t tid = g.tex_units[u].bound_tex;
+            if (tid == 0u || tid > kMaxGlTextures) return false;
+            const GlTexture& tx = g.textures[tid - 1u];
+            return tx.width >= 8u && tx.height >= 8u &&
+                   (tx.width & (tx.width - 1u)) == 0u && (tx.height & (tx.height - 1u)) == 0u &&
+                   tx.wrap_s != GL_MIRRORED_REPEAT && tx.wrap_t != GL_MIRRORED_REPEAT;
+        };
+        can_dual = tex_hw_ok(0u) && tex_hw_ok(1u);
+    }
+    if (can_dual) {
+        // Single-pass hardware Dual-TMU multitexture (Matrox G400/G450/G550 WARP T2GZA)
+        uint32_t t1fl = 0u;
+        const GlTexUnit& tu1 = g.tex_units[1];
+        const GLenum op1 = (tu1.env_mode == GL_COMBINE) ? tu1.combine_rgb : tu1.env_mode;
+        if (op1 == GL_DECAL) t1fl |= abi::kDualTex1Decal;
+        else if (op1 == GL_ADD || op1 == GL_ADD_SIGNED) t1fl |= abi::kDualTex1Add;
+        else if (tu1.rgb_scale >= 1.9f) t1fl |= abi::kDualTex1Mod2x;
+        if (tu1.bound_tex > 0u && tu1.bound_tex <= kMaxGlTextures) {
+            const GlTexture& tx1 = g.textures[tu1.bound_tex - 1u];
+            if (tx1.mag_filter == GL_LINEAR || tx1.min_filter == GL_LINEAR ||
+                tx1.min_filter == GL_LINEAR_MIPMAP_NEAREST || tx1.min_filter == GL_LINEAR_MIPMAP_LINEAR) {
+                t1fl |= abi::kDualTex1FilterLin;
+            }
+            if (tx1.wrap_s == GL_CLAMP_TO_EDGE || tx1.wrap_s == GL_CLAMP) t1fl |= abi::kDualTex1ClampU;
+            if (tx1.wrap_t == GL_CLAMP_TO_EDGE || tx1.wrap_t == GL_CLAMP) t1fl |= abi::kDualTex1ClampV;
+        }
+        const size_t words = 6u + g.tri_count * 27u;
+        cs_reserve(words * 4u);
+        cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawDualTexTrisZ, static_cast<uint16_t>(words)));
+        cs_push(target);
+        cs_push(g.batch_tex_gem);
+        cs_push(g.batch_tex1_gem);
+        cs_push(t1fl);
+        cs_push(static_cast<uint32_t>(g.tri_count));
+        for (size_t i = 0; i < g.tri_count; ++i) {
+            for (int k = 0; k < 3; ++k) {
+                const auto& v0 = g.tri_batch[i].v[k];
+                const auto& v1 = g.tri_batch1[i].v[k];
+                cs_push(static_cast<uint32_t>(v0.x));
+                cs_push(static_cast<uint32_t>(v0.y));
+                cs_push(static_cast<uint32_t>(v0.z16));
+                cs_push(v0.rgb);
+                cs_push(static_cast<uint32_t>(v0.u16));
+                cs_push(static_cast<uint32_t>(v0.v16));
+                cs_push(static_cast<uint32_t>(v0.q16));
+                cs_push(static_cast<uint32_t>(v1.u16));
+                cs_push(static_cast<uint32_t>(v1.v16));
+            }
+        }
+        g.tri_count = 0u;
+        g.tri_count1 = 0u;
+        g.batch_tex1_gem = 0u;
+        return;
+    }
     if (g.batch_tex && g.batch_tex_gem != 0u) {
         const size_t words = 4u + g.tri_count * 21u;
         cs_reserve(words * 4u);
