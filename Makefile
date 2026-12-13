@@ -380,6 +380,19 @@ all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
 
+ifeq ($(ARCH),x86)
+all: $(BUILD_DIR)/krnl.bzImage
+
+$(BUILD_DIR)/hal/bzimage_setup.bin: $(HAL_DIR)/bzimage_setup.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $(BUILD_DIR)/hal/bzimage_setup.o
+	$(LD) -m elf_i386 --image-base=0x0 --oformat binary -Ttext 0x0 -o $@ $(BUILD_DIR)/hal/bzimage_setup.o
+
+$(BUILD_DIR)/krnl.bzImage: $(BUILD_DIR)/hal/bzimage_setup.bin $(TARGET)
+	llvm-objcopy -O binary $(TARGET) $(BUILD_DIR)/krnl.bin
+	python3 -c 'import struct,sys; s=bytearray(open(sys.argv[1],"rb").read()); k=open(sys.argv[2],"rb").read(); e=open(sys.argv[3],"rb").read(); entry=struct.unpack_from("<I",e,24)[0]; struct.pack_into("<I",s,0x1F4,(len(k)+15)//16); struct.pack_into("<I",s,0x214,entry); open(sys.argv[4],"wb").write(s+k)' $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl.bin $(TARGET) $@
+endif
+
 $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
