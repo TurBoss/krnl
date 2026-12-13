@@ -8,6 +8,7 @@
 #include "elf.h"
 #include "hal/hal.h"
 #include "pmm.h"
+#include "string.h"
 
 namespace {
 
@@ -2511,33 +2512,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcCpuinfo) {
-        char buf[1536];
-        size_t pos = 0;
-        auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
-        auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto putu = [&](uint32_t v) {
-            char tmp[12]; size_t n = 0;
-            if (v == 0) { putc('0'); return; }
-            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
-            while (n > 0) putc(tmp[--n]);
-        };
-        auto puthex = [&](uint64_t v) {
-            static constexpr char kHex[] = "0123456789abcdef";
-            puts("0x");
-            bool started = false;
-            for (int s = 60; s >= 0; s -= 4) {
-                const uint32_t d = static_cast<uint32_t>((v >> s) & 0xFu);
-                if (d != 0 || started || s == 0) { putc(kHex[d]); started = true; }
-            }
-        };
-        puts("arch="); puts(g_boot->arch_name ? g_boot->arch_name : "unknown");
-        puts(" platform="); puts(g_boot->platform_name ? g_boot->platform_name : "unknown");
-        puts(" cpus="); putu(g_boot->cpu_count);
-        puts(" online="); putu(g_online_cpu_count);
-        puts(" page_size="); putu(g_boot->page_size);
-        puts(" acpi="); putc((g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? '1' : '0');
-        puts(" tlb_shootdowns="); putu(g_tlb_shootdowns);
-        putc('\n');
+        kern::String out;
+        out.fmt("arch=%s platform=%s cpus=%u online=%u page_size=%u acpi=%u tlb_shootdowns=%u\n",
+                g_boot->arch_name ? g_boot->arch_name : "unknown",
+                g_boot->platform_name ? g_boot->platform_name : "unknown",
+                g_boot->cpu_count, g_online_cpu_count, g_boot->page_size,
+                (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? 1u : 0u,
+                g_tlb_shootdowns);
 #if defined(__i386__) || defined(__x86_64__)
         auto cpuid = [](uint32_t leaf, uint32_t sub, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
             asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
@@ -2550,7 +2531,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
             vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
         }
-        puts("vendor_id       : "); puts(vendor); putc('\n');
+        out.fmt("vendor_id       : %s\n", vendor);
 
         uint32_t max_ext = 0, e0b = 0, e0c = 0, e0d = 0;
         cpuid(0x80000000u, 0, max_ext, e0b, e0c, e0d);
@@ -2567,7 +2548,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             const char* bp = brand;
             while (*bp == ' ') ++bp;
-            puts("model name      : "); puts(bp); putc('\n');
+            out.fmt("model name      : %s\n", bp);
         }
         uint32_t f1a = 0, f1b = 0, f1c = 0, f1d = 0;
         if (max_basic >= 1u) {
@@ -2579,14 +2560,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t ext_fam  = (f1a >> 20) & 0xFFu;
             const uint32_t fam = (base_fam == 15u) ? (base_fam + ext_fam) : base_fam;
             const uint32_t mod = (base_fam == 6u || base_fam == 15u) ? ((ext_mod << 4) | base_mod) : base_mod;
-            puts("cpu family      : "); putu(fam);
-            puts("  model: "); putu(mod);
-            puts("  stepping: "); putu(stepping);
-            if ((f1d & (1u << 19)) != 0u) {
-                puts("  clflush: "); putu(((f1b >> 8) & 0xFFu) * 8u); puts("B");
-            }
-            puts("  apic_id: "); putu((f1b >> 24) & 0xFFu);
-            putc('\n');
+            out.fmt("cpu family      : %u  model: %u  stepping: %u", fam, mod, stepping);
+            if ((f1d & (1u << 19)) != 0u) out.fmt("  clflush: %uB", ((f1b >> 8) & 0xFFu) * 8u);
+            out.fmt("  apic_id: %u\n", (f1b >> 24) & 0xFFu);
         }
         if (max_ext >= 0x80000005u) {
             uint32_t a5 = 0, b5 = 0, c5 = 0, d5 = 0;
@@ -2594,8 +2570,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t l1d_kb = (c5 >> 24) & 0xFFu;
             const uint32_t l1i_kb = (d5 >> 24) & 0xFFu;
             if (l1d_kb != 0 || l1i_kb != 0) {
-                puts("cache L1        : "); putu(l1d_kb); puts(" KB data, ");
-                putu(l1i_kb); puts(" KB inst\n");
+                out.fmt("cache L1        : %u KB data, %u KB inst\n", l1d_kb, l1i_kb);
             }
         }
         if (max_ext >= 0x80000006u) {
@@ -2604,16 +2579,16 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t l2_kb = (c6 >> 16) & 0xFFFFu;
             const uint32_t l2_line = c6 & 0xFFu;
             if (l2_kb != 0) {
-                puts("cache L2        : "); putu(l2_kb); puts(" KB");
-                if (l2_line != 0) { puts(" (line "); putu(l2_line); puts("B)"); }
-                putc('\n');
+                out.fmt("cache L2        : %u KB", l2_kb);
+                if (l2_line != 0) out.fmt(" (line %uB)", l2_line);
+                out += '\n';
             }
         }
         uint32_t e1a = 0, e1b = 0, e1c = 0, e1d = 0;
         if (max_ext >= 0x80000001u) cpuid(0x80000001u, 0, e1a, e1b, e1c, e1d);
         if (max_basic >= 1u) {
-            puts("flags           :");
-            auto flag = [&](bool on, const char* name) { if (on) { putc(' '); puts(name); } };
+            out += "flags           :";
+            auto flag = [&](bool on, const char* name) { if (on) { out += ' '; out += name; } };
             flag(f1d & (1u << 0),  "fpu");
             flag(f1d & (1u << 1),  "vme");
             flag(f1d & (1u << 2),  "de");
@@ -2666,43 +2641,33 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             flag(e1c & (1u << 2),  "svm");
             flag(e1c & (1u << 5),  "lzcnt");
             flag(e1c & (1u << 6),  "sse4a");
-            putc('\n');
+            out += '\n';
         }
 #endif
         if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ioapic_base != 0 ||
             g_boot->acpi_ecam_base != 0 || g_boot->acpi_hpet_hz != 0) {
-            puts("hardware        :");
-            if (g_boot->acpi_lapic_base != 0) { puts(" lapic="); puthex(g_boot->acpi_lapic_base); }
-            if (g_boot->acpi_ioapic_base != 0) { puts(" ioapic="); puthex(g_boot->acpi_ioapic_base); }
-            if (g_boot->acpi_ecam_base != 0) { puts(" ecam="); puthex(g_boot->acpi_ecam_base); }
-            if (g_boot->acpi_hpet_hz != 0) { puts(" hpet_hz="); putu(static_cast<uint32_t>(g_boot->acpi_hpet_hz)); }
-            putc('\n');
+            out += "hardware        :";
+            if (g_boot->acpi_lapic_base != 0)  out.fmt(" lapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_lapic_base));
+            if (g_boot->acpi_ioapic_base != 0) out.fmt(" ioapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ioapic_base));
+            if (g_boot->acpi_ecam_base != 0)   out.fmt(" ecam=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ecam_base));
+            if (g_boot->acpi_hpet_hz != 0)     out.fmt(" hpet_hz=%llu", static_cast<unsigned long long>(g_boot->acpi_hpet_hz));
+            out += '\n';
         }
         for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
             if ((g_online_cpu_mask & (1u << c)) == 0) continue;
-            puts("cpu"); putu(c);
             if (c == g_boot->boot_cpu_id) {
-                puts(": ticks="); putu(static_cast<uint32_t>(g_timer_ticks));
-                puts(" switches="); putu(g_context_switches);
-                puts(" ipc="); putu(g_ipc_replies);
+                out.fmt("cpu%u: ticks=%llu switches=%u ipc=%u\n",
+                        c, static_cast<unsigned long long>(g_timer_ticks), g_context_switches, g_ipc_replies);
             } else if (c == g_sec_cpu_id) {
-                puts(": ticks="); putu(g_c1.timer_ticks);
-                puts(" switches="); putu(g_c1.switches);
-                puts(" tasks="); putu(g_c1_tasks_run);
-                puts(" ipi="); putu(g_core1_ipi_count);
-                puts(" tlb="); putu(g_c1_tlb_flushes);
+                out.fmt("cpu%u: ticks=%u switches=%u tasks=%u ipi=%u tlb=%u\n",
+                        c, g_c1.timer_ticks, g_c1.switches, g_c1_tasks_run, g_core1_ipi_count, g_c1_tlb_flushes);
             } else {
-                puts(": ticks="); putu(g_cpus[c].timer_ticks);
-                puts(" switches="); putu(g_cpus[c].switches);
-                puts(" syscalls="); putu(g_cpus[c].syscalls);
-                puts(" tasks="); putu(g_cpus[c].tasks_run);
-                puts(" ipi="); putu(g_cpus[c].ipi_pongs);
-                puts(" tlb="); putu(g_cpus[c].tlb_flushes);
+                out.fmt("cpu%u: ticks=%u switches=%u syscalls=%u tasks=%u ipi=%u tlb=%u\n",
+                        c, g_cpus[c].timer_ticks, g_cpus[c].switches, g_cpus[c].syscalls,
+                        g_cpus[c].tasks_run, g_cpus[c].ipi_pongs, g_cpus[c].tlb_flushes);
             }
-            putc('\n');
         }
-        buf[pos] = '\0';
-        return emit_read_result(sqe, buf, pos);
+        return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcCmdline) {
         char buf[260];
@@ -8010,8 +7975,10 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
 
 #ifdef __mips__
     g_pmm.init(boot.mem_regions, boot.mem_region_count, 0xFFFFFFFF80000000ULL);
+    kern::String::set_allocator(&g_pmm, 0xFFFFFFFF80000000ULL);
 #else
     g_pmm.init(boot.mem_regions, boot.mem_region_count, 0);
+    kern::String::set_allocator(&g_pmm, 0);
 #endif
     enumerate_pci_bus();
     kwrite("[kern] pmm: regions=");
