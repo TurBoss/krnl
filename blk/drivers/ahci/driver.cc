@@ -59,16 +59,92 @@ constexpr uint32_t kFbOff     = 0x0400;
 constexpr uint32_t kCtbaOff   = 0x0800;
 constexpr uint32_t kBounceOff = 0x1000;
 
+constexpr uint32_t kSataSigAta   = 0x00000101u;
+constexpr uint32_t kSataSigAtapi = 0xEB140101u;
+constexpr uint32_t kSataSigSemb  = 0xC33C0101u;
+constexpr uint32_t kSataSigPm    = 0x96690101u;
+
+// PxIS fatal error bits: TFES (30), HBFS (29), HBDS (28), IFS (27)
+constexpr uint32_t kPxIsErrMask = (1u << 30) | (1u << 29) | (1u << 28) | (1u << 27);
+
+bool ahci_port_link_active(uintptr_t port) {
+    const uint32_t ssts = a_r32(port + 0x28);
+    if (ssts == 0xFFFFFFFFu) return false;
+    const uint32_t det = ssts & 0x0Fu;
+    const uint32_t ipm = (ssts >> 8) & 0x0Fu;
+    return (det == 3u && ipm == 1u);
+}
+
+bool ahci_stop_port(uintptr_t port, abi::IoRing& ring) {
+    // AHCI 1.3.1 §10.1.2: clear ST first and wait for CR==0, then clear FRE and wait for FR==0.
+    a_w32(port + 0x18, a_r32(port + 0x18) & ~(1u << 0));
+    bool cr_cleared = false;
+    for (int t = 0; t < 20000; ++t) {
+        if ((a_r32(port + 0x18) & (1u << 15)) == 0) { cr_cleared = true; break; }
+        if ((t & 0xFF) == 0xFF) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 120));
+        }
+    }
+    a_w32(port + 0x18, a_r32(port + 0x18) & ~(1u << 4));
+    bool fr_cleared = false;
+    for (int t = 0; t < 20000; ++t) {
+        if ((a_r32(port + 0x18) & (1u << 14)) == 0) { fr_cleared = true; break; }
+        if ((t & 0xFF) == 0xFF) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 121));
+        }
+    }
+    return cr_cleared && fr_cleared;
+}
+
+bool ahci_start_port(uintptr_t port, abi::IoRing& ring) {
+    // Wait for CR==0 and TFD BSY|DRQ==0 before starting command processing.
+    bool ready = false;
+    for (int t = 0; t < 20000; ++t) {
+        if ((a_r32(port + 0x18) & (1u << 15)) == 0 &&
+            (a_r32(port + 0x20) & 0x88u) == 0) {
+            ready = true;
+            break;
+        }
+        if ((t & 0xFF) == 0xFF) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 122));
+        }
+    }
+    if (!ready) return false;
+    a_w32(port + 0x18, a_r32(port + 0x18) | (1u << 4)); // FRE
+    for (int t = 0; t < 5000; ++t) {
+        if ((a_r32(port + 0x18) & (1u << 14)) != 0) break;
+    }
+    a_w32(port + 0x18, a_r32(port + 0x18) | (1u << 0)); // ST
+    for (int t = 0; t < 20000; ++t) {
+        if ((a_r32(port + 0x18) & (1u << 15)) != 0) return true;
+        if ((t & 0xFF) == 0xFF) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 122));
+        }
+    }
+    return false;
+}
+
 bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
     if (!d || d->port == 0 || phys_buf == 0 || byte_len == 0 || (byte_len & 511u) != 0) return false;
     const uint32_t nsecs = byte_len / 512u;
     if (nsecs == 0 || nsecs > 256u) return false;
+    if (!ahci_port_link_active(d->port)) return false;
 
-    // Wait for BSY (bit 7) and DRQ (bit 3) to clear.
-    for (int t = 0; t < 100000; ++t) {
-        if ((a_r32(d->port + 0x20) & 0x88u) == 0) break;
+    // Wait for BSY (bit 7) and DRQ (bit 3) to clear (strictly bounded).
+    bool tfd_ready = false;
+    for (int t = 0; t < 50000; ++t) {
+        const uint32_t tfd = a_r32(d->port + 0x20);
+        if (tfd == 0xFFFFFFFFu) return false;
+        if ((tfd & 0x88u) == 0) { tfd_ready = true; break; }
+        if ((t & 0xFF) == 0xFF) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 123));
+        }
     }
+    if (!tfd_ready) return false;
+    if ((a_r32(d->port + 0x38) & 1u) != 0) return false; // Slot 0 still active
+
     a_w32(d->port + 0x10, 0xFFFFFFFFu); // Clear PxIS
+    a_w32(d->port + 0x30, 0xFFFFFFFFu); // Clear PxSERR
 
     auto* hdr = reinterpret_cast<volatile AhciCmdHeader*>(d->dma_va + kClbOff);
     hdr[0].flags = abi::cpu_to_le16(static_cast<uint16_t>(5u | (is_write ? (1u << 6) : 0u)));
@@ -100,27 +176,48 @@ bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector
     blk_mb();
     a_w32(d->port + 0x38, 1u); // PxCI = slot 0
 
-    for (int t = 0; t < 2000000; ++t) {
-        if ((a_r32(d->port + 0x38) & 1u) == 0) {
-            const uint32_t is = a_r32(d->port + 0x10);
+    for (int t = 0; t < 200000; ++t) {
+        const uint32_t ci = a_r32(d->port + 0x38);
+        const uint32_t is = a_r32(d->port + 0x10);
+        if ((ci & 1u) == 0) {
             if (is != 0) a_w32(d->port + 0x10, is); // Clear PxIS status bits
             const uint32_t gis = a_r32(d->abar + 0x08);
             if (gis != 0) a_w32(d->abar + 0x08, gis); // Clear global IS
             if (d->base.irq_id != 0) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 124));
             }
-            if ((is & (1u << 30)) != 0) return false; // TFES error
+            const uint32_t tfd = a_r32(d->port + 0x20);
+            if ((is & kPxIsErrMask) != 0 || (tfd & 0x89u) != 0) {
+                a_w32(d->port + 0x30, 0xFFFFFFFFu);
+                return false;
+            }
             blk_mb();
             return true;
+        }
+        if ((is & kPxIsErrMask) != 0) {
+            break; // Fatal task-file / host-bus / interface error
         }
         if ((t & 0xFF) == 0xFF) {
             if (d->base.irq_id != 0 &&
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 125)) > 0) {
                 ++d->base.irq_wakeups;
             }
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 123));
+            if (t >= 4096 && (t & 0x3FF) == 0x3FF) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 123));
+            } else {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 123));
+            }
         }
         blk_mb();
+    }
+
+    // Timeout or fatal error: clear interrupt/error state and restart port engine so slot 0 doesn't wedge.
+    a_w32(d->port + 0x10, 0xFFFFFFFFu);
+    a_w32(d->port + 0x30, 0xFFFFFFFFu);
+    const uint32_t gis = a_r32(d->abar + 0x08);
+    if (gis != 0) a_w32(d->abar + 0x08, gis);
+    if (ahci_stop_port(d->port, ring)) {
+        (void)ahci_start_port(d->port, ring);
     }
     return false;
 }
@@ -162,31 +259,33 @@ BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d = AhciDev{};
     d.abar = static_cast<uintptr_t>(pinfo.mmio_va);
 
-    // Enable AHCI mode (GHC.AE = bit 31).
-    a_w32(d.abar + 0x04, a_r32(d.abar + 0x04) | (1u << 31));
+    const uint32_t ghc = a_r32(d.abar + 0x04);
+    if (ghc == 0xFFFFFFFFu) return nullptr;
 
-    // Find first implemented port with an active SATA drive (SSTS.DET=3, SIG=0x00000101).
+    // Enable AHCI mode (GHC.AE = bit 31).
+    a_w32(d.abar + 0x04, ghc | (1u << 31));
+
+    // Find first implemented port with an active SATA disk (SSTS.DET==3 && SSTS.IPM==1, SIG==0x00000101).
+    // Explicitly reject ATAPI (0xEB140101), SEMB (0xC33C0101), and PM (0x96690101) ports.
     const uint32_t pi = a_r32(d.abar + 0x0C);
+    if (pi == 0 || pi == 0xFFFFFFFFu) return nullptr;
     uintptr_t found_port = 0;
     for (uint32_t i = 0; i < 32; ++i) {
         if ((pi & (1u << i)) == 0) continue;
         const uintptr_t p = d.abar + 0x100u + static_cast<uintptr_t>(i) * 0x80u;
-        const uint32_t ssts = a_r32(p + 0x28);
-        if ((ssts & 0x0Fu) != 3u) continue;
+        if (!ahci_port_link_active(p)) continue;
         const uint32_t sig = a_r32(p + 0x24);
-        if (sig == 0x00000101u) {
-            found_port = p;
-            break;
-        }
+        if (sig == kSataSigAtapi || sig == kSataSigSemb || sig == kSataSigPm) continue;
+        if (sig != kSataSigAta) continue;
+        if (a_r32(p + 0x20) == 0xFFFFFFFFu) continue;
+        found_port = p;
+        break;
     }
     if (found_port == 0) return nullptr;
     d.port = found_port;
 
     // Stop command engine before reprogramming CLB/FB.
-    a_w32(d.port + 0x18, a_r32(d.port + 0x18) & ~((1u << 0) | (1u << 4)));
-    for (int t = 0; t < 100000; ++t) {
-        if ((a_r32(d.port + 0x18) & ((1u << 14) | (1u << 15))) == 0) break;
-    }
+    if (!ahci_stop_port(d.port, ring)) return nullptr;
 
     d.dma_va = blk_dma_va_base();
     uint64_t pa = 0;
@@ -196,7 +295,7 @@ BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.dma_pa = pa;
 
     auto* z = reinterpret_cast<volatile uint8_t*>(d.dma_va);
-    for (size_t i = 0; i < 4096; ++i) z[i] = 0;
+    for (size_t i = 0; i < 8192; ++i) z[i] = 0;
 
     a_w32(d.port + 0x00, static_cast<uint32_t>((d.dma_pa + kClbOff) & 0xFFFFFFFFu));
     a_w32(d.port + 0x04, static_cast<uint32_t>((d.dma_pa + kClbOff) >> 32));
@@ -210,8 +309,7 @@ BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     a_w32(d.abar + 0x04, a_r32(d.abar + 0x04) | (1u << 1));
 
     // Start FIS receive (FRE) and Command List processing (ST).
-    a_w32(d.port + 0x18, a_r32(d.port + 0x18) | (1u << 4));
-    a_w32(d.port + 0x18, a_r32(d.port + 0x18) | (1u << 0));
+    if (!ahci_start_port(d.port, ring)) return nullptr;
 
     d.base.name = "ahci-sata";
     if (pinfo.irq > 0 && pinfo.irq < 32u) {

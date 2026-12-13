@@ -87,6 +87,23 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return reinterpret_cast<char*>(g_shm_va[shm_id]);
 }
 
+constexpr int kBlkIoMaxRetries = 500;
+
+int32_t blk_ring_call_bounded(abi::IoRing& ring, const abi::Sqe& sqe) {
+    int32_t r = abi::kErrAgain;
+    for (int tries = 0; tries < kBlkIoMaxRetries && r == abi::kErrAgain; ++tries) {
+        r = usr::ring_call(ring, sqe);
+        if (r == abi::kErrAgain) {
+            if (tries < 64) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 303));
+            } else {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 303));
+            }
+        }
+    }
+    return r;
+}
+
 bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector, uint32_t shm_off = 0) {
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd),
                                 0, 512, 0, 300);
@@ -94,9 +111,7 @@ bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_
     rd.aux[0] = shm_id;
     rd.offset = shm_off;
     rd.aux[1] = sector;
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
-    return r >= 0;
+    return blk_ring_call_bounded(ring, rd) >= 0;
 }
 
 bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector, uint32_t shm_off = 0) {
@@ -106,16 +121,13 @@ bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32
     wr.aux[0] = shm_id;
     wr.offset = shm_off;
     wr.aux[1] = sector;
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
-    if (r < 0) return false;
+    if (blk_ring_call_bounded(ring, wr) < 0) return false;
     // FIFO barrier against blk-srv so SHM buffer is never overwritten before DMA completes.
     abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
     sync.flags = abi::kSqeFlagShm;
     sync.aux[0] = shm_id;
     sync.offset = 0;
-    while (usr::ring_call(ring, sync) == abi::kErrAgain) {}
-    return true;
+    return blk_ring_call_bounded(ring, sync) >= 0;
 }
 
 } // namespace
@@ -125,11 +137,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
 
     int32_t blk_fd = abi::kErrNoEnt;
-    while (blk_fd < 0) {
+    for (int attempt = 0; attempt < 50; ++attempt) {
         blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite);
+        if (blk_fd >= 0) break;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20u, 9));
+    }
+    if (blk_fd < 0) {
+        usr::queue_exit(ring, 0);
+        abi::sys_ring_enter(&ring, 0);
+        return;
     }
 
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 10));
+    if (shm_id <= 0) {
+        usr::queue_exit(ring, 1);
+        abi::sys_ring_enter(&ring, 0);
+        return;
+    }
     const uintptr_t shm_va = fs_shm_va();
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id), shm_va, 4096, 0, 11));
     char* shm_buf = reinterpret_cast<char*>(shm_va);
@@ -701,7 +725,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
                         const uint32_t ino = fids[msg.fid].inode_idx;
                         if (ino >= kMaxInodes || inodes[ino].kind != 1) {
-                            reply_status = abi::kErrInval;
+                            reply_code = abi::kErrInval;
                         } else {
                         const char* wsrc = msg.data;
                         size_t wlen = msg.len;
@@ -709,7 +733,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (msg.shm_id != 0) {
                             const char* cbuf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                             if (cbuf) wsrc = cbuf + msg.shm_offset;
-                            else { shm_ok = false; reply_status = abi::kErrInval; }
+                            else { shm_ok = false; reply_code = abi::kErrInval; }
                         } else if (wlen > sizeof(msg.data)) {
                             wlen = sizeof(msg.data);
                         }
@@ -1119,6 +1143,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             has_reply = true;
             reply_req_id = msg.req_id;
             reply_status = abi::kErrOk;
+        } else if (r == abi::kErrAgain) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 304));
         }
     }
 }

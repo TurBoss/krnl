@@ -294,7 +294,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (usr::ring_call(ring, dsqe) != 0) cache_dma_pa = 0;
     }
 
-    auto hw_write_raw = [&](uint32_t sec, const void* src, uint32_t bytes) {
+    auto hw_write_raw = [&](uint32_t sec, const void* src, uint32_t bytes) -> bool {
         mb();
         const uint32_t nsec = (bytes + 511u) / 512u;
         const auto* s = reinterpret_cast<const uint8_t*>(src);
@@ -303,37 +303,49 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             for (uint32_t i = 0; i < bytes; ++i) b[i] = s[i];
             blk::DirectReq req{true, sec, cache_dma_pa, bytes, 0};
             mb();
-            dev->io_direct_batch(dev, ring, &req, 1);
+            const bool ok = dev->io_direct_batch(dev, ring, &req, 1);
             mb();
-            if (nsec > 1u) ++cache_dma_multi;
+            if (ok && nsec > 1u) ++cache_dma_multi;
+            return ok;
         } else if (dev) {
             for (uint32_t i = 0; i < nsec; ++i) {
                 const uint32_t chunk = (bytes - i * 512u > 512u) ? 512u : (bytes - i * 512u);
-                dev->write_sector(dev, ring, sec + i, reinterpret_cast<const char*>(s + i * 512u), chunk);
+                if (!dev->write_sector(dev, ring, sec + i, reinterpret_cast<const char*>(s + i * 512u), chunk)) {
+                    return false;
+                }
             }
+            return true;
         } else if (ramdisk && sec >= kRamdiskBaseSec &&
                    sec - kRamdiskBaseSec <= kRamdiskSectors &&
                    nsec <= kRamdiskSectors - (sec - kRamdiskBaseSec)) {
             uint8_t* slot = ramdisk + (sec - kRamdiskBaseSec) * 512u;
             for (size_t i = 0; i < bytes; ++i) slot[i] = s[i];
+            return true;
         }
+        return ramdisk != nullptr;
     };
-    auto hw_read_raw = [&](uint32_t sec, void* dst, uint32_t bytes) {
+    auto hw_read_raw = [&](uint32_t sec, void* dst, uint32_t bytes) -> bool {
         const uint32_t nsec = (bytes + 511u) / 512u;
         auto* d = reinterpret_cast<uint8_t*>(dst);
+        bool ok = true;
         if (dev && dev->io_direct_batch && cache_dma_pa != 0 && (bytes & 511u) == 0 && bytes <= 4096u) {
             blk::DirectReq req{false, sec, cache_dma_pa, bytes, 0};
             mb();
-            dev->io_direct_batch(dev, ring, &req, 1);
+            ok = dev->io_direct_batch(dev, ring, &req, 1);
             mb();
-            const auto* b = reinterpret_cast<const uint8_t*>(cache_dma_va);
-            for (uint32_t i = 0; i < bytes; ++i) d[i] = b[i];
-            if (nsec > 1u) ++cache_dma_multi;
+            if (ok) {
+                const auto* b = reinterpret_cast<const uint8_t*>(cache_dma_va);
+                for (uint32_t i = 0; i < bytes; ++i) d[i] = b[i];
+                if (nsec > 1u) ++cache_dma_multi;
+            } else {
+                for (uint32_t i = 0; i < bytes; ++i) d[i] = 0;
+            }
         } else if (dev) {
             for (uint32_t i = 0; i < nsec; ++i) {
                 const uint32_t chunk = (bytes - i * 512u > 512u) ? 512u : (bytes - i * 512u);
                 if (!dev->read_sector(dev, ring, sec + i, reinterpret_cast<char*>(d + i * 512u), chunk)) {
                     for (uint32_t b = 0; b < chunk; ++b) d[i * 512u + b] = 0;
+                    ok = false;
                 }
             }
         } else if (ramdisk && sec >= kRamdiskBaseSec &&
@@ -343,8 +355,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             for (size_t i = 0; i < bytes; ++i) d[i] = slot[i];
         } else {
             for (size_t i = 0; i < bytes; ++i) d[i] = 0;
+            if (!ramdisk) ok = false;
         }
         mb();
+        return ok;
     };
     auto cache_find = [&](uint32_t lba) -> int32_t {
         for (size_t i = 0; i < kCacheSlots; ++i) {
@@ -354,12 +368,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     auto cache_flush_all = [&]() {
         static uint8_t wbatch[4096];
-        for (;;) {
+        for (size_t iter = 0; iter < kCacheSlots; ++iter) {
             // Find lowest dirty LBA
             int32_t best = -1;
             uint32_t best_lba = 0xFFFFFFFFu;
             for (size_t i = 0; i < kCacheSlots; ++i) {
-                if (g_cache[i].valid && g_cache[i].dirty && g_cache[i].lba < best_lba) {
+                if (g_cache[i].valid && g_cache[i].dirty && (best < 0 || g_cache[i].lba < best_lba)) {
                     best_lba = g_cache[i].lba;
                     best = static_cast<int32_t>(i);
                 }
@@ -375,7 +389,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (cache_dirty > 0) --cache_dirty;
                 ++run;
             }
-            hw_write_raw(best_lba, wbatch, run * 512u);
+            if (run == 0) break;
+            (void)hw_write_raw(best_lba, wbatch, run * 512u);
             ++cache_flushes;
         }
     };
@@ -515,12 +530,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const uint32_t nsecs = (msg.len + 511u) / 512u;
                         const bool is_w = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
                         char* ptr = dst + msg.shm_offset;
+                        bool io_ok = true;
                         for (uint32_t s = 0; s < nsecs; ++s) {
                             const uint32_t ch = (msg.len - s * 512u > 512u) ? 512u : (msg.len - s * 512u);
-                            if (is_w) dev1->write_sector(dev1, ring, msg.file_offset + s, ptr + s * 512u, ch);
-                            else dev1->read_sector(dev1, ring, msg.file_offset + s, ptr + s * 512u, ch);
+                            const bool step_ok = is_w
+                                ? dev1->write_sector(dev1, ring, msg.file_offset + s, ptr + s * 512u, ch)
+                                : dev1->read_sector(dev1, ring, msg.file_offset + s, ptr + s * 512u, ch);
+                            if (!step_ok) { io_ok = false; break; }
                         }
-                        reply_code = static_cast<int32_t>(msg.len);
+                        reply_code = io_ok ? static_cast<int32_t>(msg.len) : abi::kErrInval;
                     } else {
                         reply_code = abi::kErrInval;
                     }
@@ -592,13 +610,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                             const int32_t idx = cache_find(phys_sec + s);
                                             if (idx >= 0 && g_cache[idx].dirty) { cache_flush_all(); break; }
                                         }
-                                        hw_read_raw(phys_sec, target, msg.len);
-                                        for (uint32_t s = 0; s < nsecs; ++s) {
-                                            int32_t idx = cache_find(phys_sec + s);
-                                            if (idx < 0) idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
-                                            else g_cache[idx].tick = ++cache_tick;
-                                            for (size_t b = 0; b < 512u; ++b) g_cache[idx].data[b] = target[s * 512u + b];
-                                            ++cache_misses;
+                                        if (hw_read_raw(phys_sec, target, msg.len)) {
+                                            for (uint32_t s = 0; s < nsecs; ++s) {
+                                                int32_t idx = cache_find(phys_sec + s);
+                                                if (idx < 0) idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
+                                                else g_cache[idx].tick = ++cache_tick;
+                                                for (size_t b = 0; b < 512u; ++b) g_cache[idx].data[b] = target[s * 512u + b];
+                                                ++cache_misses;
+                                            }
+                                        } else {
+                                            reply_code = abi::kErrInval;
                                         }
                                         done_cached = true;
                                     }
@@ -610,11 +631,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             char* dst = map_client_shm(ring, msg.shm_id);
                             if (dst) {
                                 char* target = dst + msg.shm_offset;
-                                if (is_write) {
-                                    hw_write_raw(phys_sec, target, msg.len);
-                                } else {
-                                    hw_read_raw(phys_sec, target, msg.len);
-                                }
+                                const bool io_ok = is_write
+                                    ? hw_write_raw(phys_sec, target, msg.len)
+                                    : hw_read_raw(phys_sec, target, msg.len);
+                                if (!io_ok) reply_code = abi::kErrInval;
                             }
                         }
                     }
@@ -624,6 +644,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             has_reply = true;
             reply_req_id = msg.req_id;
             reply_status = static_cast<uint32_t>(reply_code);
+        } else if (r == abi::kErrAgain) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 199));
         }
     }
 }

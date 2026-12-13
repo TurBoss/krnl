@@ -14,10 +14,40 @@ uintptr_t init_shm_va() {
 #endif
 }
 
+constexpr int kMaxRingRetries = 2000;
+constexpr uint32_t kMaxCrashRestarts = 5;
+
+int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = kMaxRingRetries) {
+    int32_t r = abi::kErrAgain;
+    for (int i = 0; i < max_tries; ++i) {
+        r = usr::ring_call(ring, sq);
+        if (r != abi::kErrAgain) return r;
+        if (i >= 1) {
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+        }
+    }
+    return abi::kErrAgain;
+}
+
+int32_t open_retry(abi::IoRing& ring, const char* path, uint32_t flags, int max_tries = kMaxRingRetries) {
+    return ring_call_retry(ring, usr::make_sqe(abi::OpCode::kOpen, 0,
+                                               reinterpret_cast<uintptr_t>(path),
+                                               static_cast<uint32_t>(usr::cstr_len(path)),
+                                               flags, 1),
+                           max_tries);
+}
+
+void sleep_ms(abi::IoRing& ring, uint32_t ms) {
+    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 32), kMaxRingRetries);
+}
+
 struct ManagedSvc {
     const char* name;
     uint32_t    caps;
     int32_t     pid;
+    uint32_t    crash_count = 0;
+    bool        exited_clean = false;
+    bool        gave_up = false;
 };
 
 bool str_eq(const char* a, const char* b) {
@@ -43,10 +73,13 @@ int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint
 }
 
 int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t fallback) {
-    const int32_t pfd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
+    const int32_t pfd = open_retry(ring, "/proc/ps", abi::kOpenRead, 200);
     if (pfd < 0) return fallback;
     char buf[256]{};
-    const int32_t n = usr::p9_read(ring, pfd, buf, sizeof(buf) - 1);
+    const int32_t n = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pfd),
+                                                          reinterpret_cast<uintptr_t>(buf),
+                                                          static_cast<uint32_t>(sizeof(buf) - 1), 0, 2),
+                                      200);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 28));
     if (n <= 0) return fallback;
     buf[n] = '\0';
@@ -70,6 +103,35 @@ int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t fallback) {
         }
     }
     return found;
+}
+
+void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[5], uint32_t& restarts) {
+    for (size_t i = 0; i < 5; ++i) {
+        if (svcs[i].pid <= 0 || svcs[i].exited_clean || svcs[i].gave_up) continue;
+        // Non-blocking WNOHANG poll (op_flags = 1) to check if the server has exited.
+        const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait,
+                                                             static_cast<uint32_t>(svcs[i].pid),
+                                                             0, 0, 1u, 33));
+        if (w == abi::kErrAgain || w < 0) continue;
+        if (w == 0) {
+            // Clean exit (e.g. fs-srv on a diskless system without /dev/blk0): do not respawn.
+            svcs[i].pid = -1;
+            svcs[i].exited_clean = true;
+            continue;
+        }
+        // Non-zero exit code (crash): apply exponential backoff and cap rapid restarts.
+        ++svcs[i].crash_count;
+        if (svcs[i].crash_count > kMaxCrashRestarts) {
+            svcs[i].pid = -1;
+            svcs[i].gave_up = true;
+            continue;
+        }
+        uint32_t backoff_ms = 50u << (svcs[i].crash_count - 1u);
+        if (backoff_ms > 1000u) backoff_ms = 1000u;
+        sleep_ms(ring, backoff_ms);
+        svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer);
+        ++restarts;
+    }
 }
 
 } // namespace
@@ -151,6 +213,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     uint32_t restarts = 0;
+    uint32_t read_count = 0;
     abi::IpcMsg msg{};
     char reply_buf[192];
     usr::ShmCache shm_cache{};
@@ -168,9 +231,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         has_reply = false;
         reply_addr = 0;
         reply_len = 0;
-        if (r <= 0) continue;
+        if (r <= 0) {
+            supervise_core_svcs(ring, svcs, restarts);
+            continue;
+        }
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+            if ((read_count++ & 255u) == 0u) {
+                supervise_core_svcs(ring, svcs, restarts);
+            }
             size_t pos = 0;
             for (size_t i = 0; i < 5; ++i) {
                 if (i > 0 && pos + 1 < sizeof(reply_buf)) reply_buf[pos++] = ' ';
@@ -208,6 +277,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = static_cast<uint32_t>(pos);
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+            supervise_core_svcs(ring, svcs, restarts);
             char cmd[64];
             size_t clen = 0;
             if (msg.shm_id != 0) {
@@ -230,13 +300,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const char* target = cmd + 8;
                 for (size_t i = 0; i < 5; ++i) {
                     if (str_eq(svcs[i].name, target)) {
+                        if (svcs[i].crash_count >= kMaxCrashRestarts) {
+                            sleep_ms(ring, 500u);
+                        }
                         const int32_t live_pid = find_live_pid(ring, svcs[i].name, svcs[i].pid);
                         if (live_pid >= 0) {
                             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
                                                                static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
-                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 25));
+                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
+                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
+                                                  200);
                         }
+                        svcs[i].exited_clean = false;
+                        svcs[i].gave_up = false;
                         svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer);
                         ++restarts;
                         break;
@@ -265,8 +341,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (live_pid >= 0) {
                                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
                                                                    static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
-                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                                   static_cast<uint32_t>(live_pid), 0, 0, 0, 25));
+                                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
+                                                                          static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
+                                                      200);
                             }
                             daemons[i].pid = -1;
                         }
@@ -290,19 +367,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (live_pid >= 0) {
                             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
                                                                static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
-                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 25));
+                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
+                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
+                                                  200);
                         }
                         daemons[i].pid = -1;
                     }
                     abi::StatInfo st{};
-                    int32_t sr = abi::kErrAgain;
-                    while (sr == abi::kErrAgain) {
-                        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
-                                                    static_cast<uint32_t>(plen), 0, 26);
-                        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-                        sr = usr::ring_call(ring, sq);
-                    }
+                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                                static_cast<uint32_t>(plen), 0, 26);
+                    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+                    const int32_t sr = ring_call_retry(ring, sq);
                     const size_t total = (sr == 0 && st.kind == 1) ? st.size : 0;
                     if (total >= 52) {
                         const size_t map_len = (total + 4095u) & ~size_t(4095u);
@@ -312,10 +387,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         msq.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
                         if (usr::ring_call(ring, msq) == 0 && mapped_va != 0) {
                             auto* elf_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va));
-                            int32_t efd = abi::kErrAgain;
-                            while (efd == abi::kErrAgain) {
-                                efd = usr::p9_open(ring, path, abi::kOpenRead);
-                            }
+                            const int32_t efd = open_retry(ring, path, abi::kOpenRead);
                             static int32_t s_rshm = -1;
                             static char* s_rbuf = nullptr;
                             if (s_rshm < 0) {
@@ -336,8 +408,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     rd.aux[0] = static_cast<uint32_t>(rshm);
                                     rd.offset = 0;
                                     rd.aux[1] = off;
-                                    int32_t rr = abi::kErrAgain;
-                                    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+                                    const int32_t rr = ring_call_retry(ring, rd);
                                     if (rr <= 0) { ok = false; break; }
                                     const size_t got = (static_cast<size_t>(rr) < chunk) ? static_cast<size_t>(rr) : chunk;
                                     for (size_t bi = 0; bi < got; ++bi) elf_buf[off + bi] = static_cast<uint8_t>(rbuf[bi]);

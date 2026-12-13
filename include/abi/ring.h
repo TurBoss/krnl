@@ -196,6 +196,7 @@ enum ErrCode : int32_t {
     kErrNotImpl  = -6,
     kErrAgain    = -7,
     kErrReset    = -8,
+    kErrTimedOut = -110,
 };
 
 // Fixed-width IPC message delivered from microkernel to a user-space Plan 9 server.

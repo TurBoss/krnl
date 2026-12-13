@@ -120,6 +120,20 @@ bool ensure_libc_shm() {
     return true;
 }
 
+constexpr int kMaxRingRetries = 2000;
+
+int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = kMaxRingRetries) {
+    int32_t r = abi::kErrAgain;
+    for (int i = 0; i < max_tries; ++i) {
+        r = usr::ring_call(ring, sq);
+        if (r != abi::kErrAgain) return r;
+        if (i >= 1) {
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+        }
+    }
+    return abi::kErrAgain;
+}
+
 ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
     if (count == 0) return 0;
     if (fd >= 0 && fd < kMaxTrackedFds && g_fd_paths[fd][0] != '\0' && ensure_libc_shm()) {
@@ -129,18 +143,24 @@ ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
         sq.aux[0] = g_shm_id;
         sq.offset = 0;
         sq.aux[1] = offset;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+        const int32_t r = ring_call_retry(libc_ring(), sq);
         if (r > 0) {
             const size_t cp = (static_cast<size_t>(r) < n) ? static_cast<size_t>(r) : n;
             memcpy(buf, g_shm_buf, cp);
             return static_cast<ssize_t>(cp);
         }
         if (r == 0) return 0;
+        if (r == abi::kErrAgain) {
+            errno = EAGAIN;
+            return -1;
+        }
     }
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) {
-        r = usr::p9_read(libc_ring(), fd, buf, count);
+    const int32_t r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                                                                 reinterpret_cast<uintptr_t>(buf),
+                                                                 static_cast<uint32_t>(count), 0, 2));
+    if (r == abi::kErrAgain) {
+        errno = EAGAIN;
+        return -1;
     }
     return static_cast<ssize_t>(r);
 }
@@ -369,16 +389,16 @@ int memcmp(const void* a, const void* b, size_t n) {
 int open(const char* path, int flags, ...) {
     if (!path) { errno = EINVAL; return -1; }
     const uint32_t kf = to_kern_open_flags(flags);
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) {
-        r = usr::p9_open(libc_ring(), path, kf);
-    }
+    const int32_t r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kOpen, 0,
+                                                                 reinterpret_cast<uintptr_t>(path),
+                                                                 static_cast<uint32_t>(strlen(path)),
+                                                                 kf, 1));
     if (r >= 0) {
         track_fd_path(static_cast<int>(r), path);
-    } else {
-        errno = ENOENT;
+        return static_cast<int>(r);
     }
-    return static_cast<int>(r);
+    errno = (r == abi::kErrAgain) ? ETIMEDOUT : ENOENT;
+    return -1;
 }
 
 int openat(int dirfd, const char* path, int flags, ...) {
@@ -566,8 +586,8 @@ ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
         sq.aux[0] = g_shm_id;
         sq.offset = 2048;
         sq.aux[1] = static_cast<uint32_t>(offset);
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+        const int32_t r = ring_call_retry(libc_ring(), sq);
+        if (r == abi::kErrAgain) { errno = EAGAIN; return -1; }
         return static_cast<ssize_t>(r);
     }
     return -1;
@@ -602,10 +622,8 @@ ssize_t write(int fd, const void* buf, size_t count) {
             sq.flags = abi::kSqeFlagWaitReply;
             sq.aux[1] = g_fd_offsets[fd];
         }
-        r = abi::kErrAgain;
-        while (r == abi::kErrAgain) {
-            r = usr::ring_call(libc_ring(), sq);
-        }
+        r = ring_call_retry(libc_ring(), sq);
+        if (r == abi::kErrAgain) { errno = EAGAIN; return -1; }
         if (r > 0 && fd >= 0 && fd < kMaxTrackedFds) {
             g_fd_offsets[fd] += static_cast<uint32_t>(r);
         }
@@ -616,20 +634,18 @@ ssize_t write(int fd, const void* buf, size_t count) {
         }
         if (g_cons_fd >= 0 && count > 0) {
             if (count <= sizeof(abi::IpcMsg::data)) {
-                r = abi::kErrAgain;
-                while (r == abi::kErrAgain) {
-                    r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_cons_fd),
-                                                                  reinterpret_cast<uintptr_t>(buf),
-                                                                  static_cast<uint32_t>(count), 0, 2));
-                }
+                r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_cons_fd),
+                                                               reinterpret_cast<uintptr_t>(buf),
+                                                               static_cast<uint32_t>(count), 0, 2));
+                if (r == abi::kErrAgain) { errno = EAGAIN; return -1; }
             } else if (count <= 4096u && ensure_libc_shm()) {
                 memcpy(g_shm_buf, buf, count);
                 abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_cons_fd), 0, static_cast<uint32_t>(count), 0, 2);
                 sq.flags = abi::kSqeFlagShm;
                 sq.aux[0] = g_shm_id;
                 sq.offset = 0;
-                r = abi::kErrAgain;
-                while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+                r = ring_call_retry(libc_ring(), sq);
+                if (r == abi::kErrAgain) { errno = EAGAIN; return -1; }
             }
         }
     }
@@ -671,14 +687,13 @@ int dup2(int oldfd, int newfd) {
 }
 
 int chdir(const char* path) {
-    if (!path || path[0] == '\0') return -1;
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) {
-        r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kChdir, 0,
-                                                      reinterpret_cast<uintptr_t>(path),
-                                                      static_cast<uint32_t>(strlen(path)), 0, 2));
-    }
-    return (r == 0) ? 0 : -1;
+    if (!path || path[0] == '\0') { errno = EINVAL; return -1; }
+    const int32_t r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kChdir, 0,
+                                                                 reinterpret_cast<uintptr_t>(path),
+                                                                 static_cast<uint32_t>(strlen(path)), 0, 2));
+    if (r == 0) return 0;
+    errno = (r == abi::kErrAgain) ? EAGAIN : ENOENT;
+    return -1;
 }
 
 char* getcwd(char* buf, size_t size) {
@@ -792,23 +807,22 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
         if (timeout_ms > 0 && timeout_ms - elapsed < 10) {
             step = static_cast<uint32_t>(timeout_ms - elapsed);
         }
-        int32_t sr = abi::kErrAgain;
-        while (sr == abi::kErrAgain) {
-            sr = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, step, 2));
-        }
+        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, step, 2));
         if (timeout_ms > 0) elapsed += static_cast<int>(step);
     }
 }
 
 int stat(const char* path, struct stat* st) {
-    if (!path || !st) return -1;
+    if (!path || !st) { errno = EINVAL; return -1; }
     abi::StatInfo ki{};
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
                                 static_cast<uint32_t>(strlen(path)), 0, 11);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&ki);
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
-    if (r < 0) return -1;
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r < 0) {
+        errno = (r == abi::kErrAgain) ? ETIMEDOUT : ENOENT;
+        return -1;
+    }
     st->st_ino = ki.inode;
     st->st_mode = (ki.kind == 2u) ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
     st->st_size = ki.size;
@@ -817,32 +831,35 @@ int stat(const char* path, struct stat* st) {
 }
 
 int mkdir(const char* path, uint32_t /*mode*/) {
-    if (!path) return -1;
+    if (!path) { errno = EINVAL; return -1; }
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(path),
                                 static_cast<uint32_t>(strlen(path)), 0, 12);
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
-    return (r == 0) ? 0 : -1;
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r == 0) return 0;
+    errno = (r == abi::kErrAgain) ? EAGAIN : EIO;
+    return -1;
 }
 
 int unlink(const char* path) {
-    if (!path) return -1;
+    if (!path) { errno = EINVAL; return -1; }
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(path),
                                 static_cast<uint32_t>(strlen(path)), 0, 13);
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
-    return (r == 0) ? 0 : -1;
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r == 0) return 0;
+    errno = (r == abi::kErrAgain) ? EAGAIN : ENOENT;
+    return -1;
 }
 
 int rename(const char* oldpath, const char* newpath) {
-    if (!oldpath || !newpath) return -1;
+    if (!oldpath || !newpath) { errno = EINVAL; return -1; }
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(oldpath),
                                 static_cast<uint32_t>(strlen(oldpath)), 0, 14);
     sq.aux[0] = reinterpret_cast<uintptr_t>(newpath);
     sq.aux[1] = strlen(newpath);
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
-    return (r == 0) ? 0 : -1;
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r == 0) return 0;
+    errno = (r == abi::kErrAgain) ? EAGAIN : EIO;
+    return -1;
 }
 
 struct krnl_dir {
@@ -954,10 +971,7 @@ int accept(int sockfd, struct sockaddr* /*addr*/, uint32_t* /*addrlen*/) {
         idbuf[0] = '\0';
         const ssize_t n = read(s.listen_fd, idbuf, sizeof(idbuf) - 1);
         if (n > 0 && idbuf[0] >= '0' && idbuf[0] <= '9') break;
-        int32_t sr = abi::kErrAgain;
-        while (sr == abi::kErrAgain) {
-            sr = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 2));
-        }
+        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 2));
     }
     if (idbuf[0] < '0' || idbuf[0] > '9') return -1;
     int slot = -1;
@@ -1014,10 +1028,7 @@ ssize_t recv(int sockfd, void* buf, size_t len, int /*flags*/) {
     for (int tries = 0; tries < 100; ++tries) {
         const ssize_t n = read(s.data_fd, buf, len);
         if (n > 0) return n;
-        int32_t sr = abi::kErrAgain;
-        while (sr == abi::kErrAgain) {
-            sr = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 2));
-        }
+        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 2));
     }
     return 0;
 }
@@ -1048,11 +1059,11 @@ pid_t getpid(void) {
 }
 
 pid_t waitpid(pid_t pid, int* status, int /*options*/) {
-    int32_t rc = abi::kErrAgain;
-    while (rc == abi::kErrAgain) {
-        rc = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 6));
+    const int32_t rc = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 6));
+    if (rc < 0) {
+        errno = (rc == abi::kErrAgain) ? EAGAIN : ECHILD;
+        return -1;
     }
-    if (rc < 0) return -1;
     if (status) *status = static_cast<int>(rc);
     return pid;
 }
@@ -1500,8 +1511,8 @@ ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
                                         reinterpret_cast<uintptr_t>(src + done),
                                         static_cast<uint32_t>(rem), 0, 2);
             sq.aux[1] = offset + static_cast<uint32_t>(done);
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+            const int32_t r = ring_call_retry(libc_ring(), sq);
+            if (r == abi::kErrAgain) { errno = EAGAIN; return (done > 0) ? static_cast<ssize_t>(done) : -1; }
             if (r <= 0) return (done > 0) ? static_cast<ssize_t>(done) : static_cast<ssize_t>(r);
             done += static_cast<size_t>(r);
         } else if (ensure_libc_shm()) {
@@ -1513,8 +1524,8 @@ ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
             sq.aux[0] = g_shm_id;
             sq.offset = 2048;
             sq.aux[1] = offset + static_cast<uint32_t>(done);
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
+            const int32_t r = ring_call_retry(libc_ring(), sq);
+            if (r == abi::kErrAgain) { errno = EAGAIN; return (done > 0) ? static_cast<ssize_t>(done) : -1; }
             if (r <= 0) return (done > 0) ? static_cast<ssize_t>(done) : static_cast<ssize_t>(r);
             done += static_cast<size_t>(r);
         } else {
@@ -1850,10 +1861,7 @@ int usleep(uint32_t usec) {
         return 0;
     }
     uint32_t ms = (usec + 999u) / 1000u;
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) {
-        r = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 242));
-    }
+    (void)ring_call_retry(g_ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 242));
     return 0;
 }
 

@@ -32,6 +32,48 @@ bool starts_with(const char* s, const char* pfx) {
     return true;
 }
 
+constexpr int kMaxRingRetries = 2000;
+
+int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = kMaxRingRetries) {
+    int32_t r = abi::kErrAgain;
+    for (int i = 0; i < max_tries; ++i) {
+        r = usr::ring_call(ring, sq);
+        if (r != abi::kErrAgain) return r;
+        if (i >= 1) {
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+        }
+    }
+    return abi::kErrAgain;
+}
+
+int32_t open_retry(abi::IoRing& ring, const char* path, uint32_t flags, int max_tries = kMaxRingRetries) {
+    return ring_call_retry(ring, usr::make_sqe(abi::OpCode::kOpen, 0,
+                                               reinterpret_cast<uintptr_t>(path),
+                                               static_cast<uint32_t>(usr::cstr_len(path)),
+                                               flags, 1),
+                           max_tries);
+}
+
+int32_t read_retry(abi::IoRing& ring, int32_t fd, void* buf, size_t len, int max_tries = kMaxRingRetries) {
+    return ring_call_retry(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                                               reinterpret_cast<uintptr_t>(buf),
+                                               static_cast<uint32_t>(len), 0, 2),
+                           max_tries);
+}
+
+int32_t unlink_retry(abi::IoRing& ring, const char* path, int max_tries = kMaxRingRetries) {
+    return ring_call_retry(ring, usr::make_sqe(abi::OpCode::kUnlink, 0,
+                                               reinterpret_cast<uintptr_t>(path),
+                                               static_cast<uint32_t>(usr::cstr_len(path)),
+                                               0, 908),
+                           max_tries);
+}
+
+int32_t wait_retry(abi::IoRing& ring, int32_t tid, int max_tries = kMaxRingRetries) {
+    return ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(tid), 0, 0, 0, 906),
+                           max_tries);
+}
+
 size_t g_tx_off = 0;
 uint32_t g_tx_shm_id = 0;
 char* g_tx_shm_buf = nullptr;
@@ -143,10 +185,9 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 
 [[gnu::noinline]] void run_mounttest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     char srv_ls[128]{};
-    const int32_t sfd = usr::open(ring, "/srv", abi::kOpenRead);
+    const int32_t sfd = open_retry(ring, "/srv", abi::kOpenRead);
     if (sfd >= 0) {
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) n = usr::read(ring, sfd, srv_ls, sizeof(srv_ls) - 1);
+        int32_t n = read_retry(ring, sfd, srv_ls, sizeof(srv_ls) - 1);
         if (n > 0) srv_ls[n] = '\0';
         usr::close(ring, sfd);
     }
@@ -167,7 +208,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     const int32_t rm2 = usr::ring_call(ring, m2);
 
     char fbuf[64]{};
-    const int32_t ffd = usr::open(ring, "/mnt/disk/persist", abi::kOpenRead);
+    const int32_t ffd = open_retry(ring, "/mnt/disk/persist", abi::kOpenRead);
     if (ffd >= 0) {
         char* sbuf = shm_buf + 2560;
         sbuf[0] = '\0';
@@ -175,8 +216,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        int32_t n = ring_call_retry(ring, rd);
         if (n > 0) {
             if (n > 63) n = 63;
             for (int32_t i = 0; i < n; ++i) fbuf[i] = sbuf[i];
@@ -185,7 +225,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         usr::close(ring, ffd);
     }
     char tbuf[64]{};
-    const int32_t tfd = usr::open(ring, "/mnt/note", abi::kOpenRead);
+    const int32_t tfd = open_retry(ring, "/mnt/note", abi::kOpenRead);
     if (tfd >= 0) {
         char* sbuf = shm_buf + 2560;
         sbuf[0] = '\0';
@@ -193,8 +233,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        int32_t n = ring_call_retry(ring, rd);
         if (n > 0) {
             if (n > 63) n = 63;
             for (int32_t i = 0; i < n; ++i) tbuf[i] = sbuf[i];
@@ -208,7 +247,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     const int32_t ru2 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmount, 0,
                                                            reinterpret_cast<uintptr_t>(kMntNote),
                                                            sizeof(kMntNote) - 1, 0, 167));
-    const int32_t after = usr::open(ring, "/mnt/disk/persist", abi::kOpenRead);
+    const int32_t after = open_retry(ring, "/mnt/disk/persist", abi::kOpenRead);
     const bool ok = (rm1 == abi::kErrOk && rm2 == abi::kErrOk && ru1 == abi::kErrOk && ru2 == abi::kErrOk &&
                      cmd_eq(fbuf, "persistent-disk-ok") && starts_with(tbuf, "hello from planB tmpfs!") &&
                      after == abi::kErrNoEnt && srv_ls[0] != '\0');
@@ -229,7 +268,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 [[gnu::noinline]] void fs_ctl_cmd(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                   const char* cmd, char* out, size_t out_cap) {
     out[0] = '\0';
-    const int32_t cfd = usr::open(ring, "/fs/ctl", abi::kOpenRead | abi::kOpenWrite);
+    const int32_t cfd = open_retry(ring, "/fs/ctl", abi::kOpenRead | abi::kOpenWrite);
     if (cfd < 0) return;
     size_t clen = 0;
     while (cmd[clen] != '\0') ++clen;
@@ -242,8 +281,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 2560;
-    int32_t n = abi::kErrAgain;
-    while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+    int32_t n = ring_call_retry(ring, rd);
     if (n > 0) {
         size_t k = static_cast<size_t>(n);
         if (k >= out_cap) k = out_cap - 1;
@@ -259,7 +297,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     char st[128]{};
     fs_ctl_cmd(ring, shm_id, shm_buf, "stat /fs/persist", st, sizeof(st));
     char lsl[320]{};
-    const int32_t lfd = usr::open(ring, "/fs/lsl", abi::kOpenRead);
+    const int32_t lfd = open_retry(ring, "/fs/lsl", abi::kOpenRead);
     if (lfd >= 0) {
         char* sbuf = shm_buf + 2560;
         sbuf[0] = '\0';
@@ -267,8 +305,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        int32_t n = ring_call_retry(ring, rd);
         if (n > 0) {
             size_t k = static_cast<size_t>(n);
             if (k >= sizeof(lsl)) k = sizeof(lsl) - 1;
@@ -296,8 +333,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                                                            sizeof(kMod) - 1, 0, 175));
     // Give rshd time to open PTY and announce TCP port 2323 (especially on slow GXemul mips64).
     for (int i = 0; i < 16; ++i) {
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 176));
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 176));
     }
 
     auto shm_read = [&](int32_t fd, uint32_t off, uint32_t max_len) {
@@ -306,11 +342,11 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = off;
-        while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+        (void)ring_call_retry(ring, rd);
     };
 
     char rx[64]{};
-    const int32_t cfd = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+    const int32_t cfd = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
     if (cfd >= 0) {
         shm_read(cfd, 2560, 16);
         const uint32_t cid = parse_u32(shm_buf + 2560);
@@ -326,21 +362,21 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         p = usr::append_str(datap, p, "/data");
         datap[p] = '\0';
 
-        const int32_t ctl_fd = usr::open(ring, ctlp, abi::kOpenWrite);
+        const int32_t ctl_fd = open_retry(ring, ctlp, abi::kOpenWrite);
         if (ctl_fd >= 0) {
             static constexpr char kConn[] = "connect 127.0.0.1!2323";
-            while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
+            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
                                                       reinterpret_cast<uintptr_t>(kConn),
-                                                      sizeof(kConn) - 1, 0, 178)) == abi::kErrAgain) {}
+                                                      sizeof(kConn) - 1, 0, 178));
             usr::close(ring, ctl_fd);
         }
-        const int32_t dfd = usr::open(ring, datap, abi::kOpenRead | abi::kOpenWrite);
+        const int32_t dfd = open_retry(ring, datap, abi::kOpenRead | abi::kOpenWrite);
         if (dfd >= 0) {
             // Send "echx\bo pty-rsh-ok\n" to exercise PTY backspace line-editing + remote execution!
             static constexpr char kCmd[] = "echx\bo pty-rsh-ok\n";
-            while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
+            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
                                                       reinterpret_cast<uintptr_t>(kCmd),
-                                                      sizeof(kCmd) - 1, 0, 179)) == abi::kErrAgain) {}
+                                                      sizeof(kCmd) - 1, 0, 179));
             for (int tries = 0; tries < 40; ++tries) {
                 shm_read(dfd, 2560, 63);
                 if (shm_buf[2560] != '\0') {
@@ -355,19 +391,18 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                 if (tries < 15) {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 180));
                 } else {
-                    int32_t sr = abi::kErrAgain;
-                    while (sr == abi::kErrAgain) sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 181));
+                    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 181));
                 }
             }
             static constexpr char kQuit[] = "quit\n";
-            while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
+            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
                                                       reinterpret_cast<uintptr_t>(kQuit),
-                                                      sizeof(kQuit) - 1, 0, 182)) == abi::kErrAgain) {}
+                                                      sizeof(kQuit) - 1, 0, 182));
             usr::close(ring, dfd);
         }
         usr::close(ring, cfd);
     }
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     char out[128];
     size_t pos = 0;
     pos = usr::append_str(out, pos, (rc == 0 && cmd_eq(rx, "pty-rsh-ok"))
@@ -382,12 +417,9 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 
 [[gnu::noinline]] void run_kpfs5test(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     // Create 15 files (proving kpfs v5 scales beyond the old 12-inode limit), stat the 15th, then clean up.
-    int32_t mk = abi::kErrAgain;
     static constexpr char kDir[] = "/fs/many";
-    while (mk == abi::kErrAgain) {
-        mk = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
-                                                sizeof(kDir) - 1, 0, 183));
-    }
+    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
+                                                     sizeof(kDir) - 1, 0, 183));
     uint32_t created = 0;
     for (uint32_t i = 0; i < 15u; ++i) {
         char p[32];
@@ -395,30 +427,27 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         pos = usr::append_str(p, pos, "/fs/many/f");
         pos = usr::append_uint(p, pos, i);
         p[pos] = '\0';
-        const int32_t fd = usr::open(ring, p, abi::kOpenWrite | abi::kOpenCreate);
+        const int32_t fd = open_retry(ring, p, abi::kOpenWrite | abi::kOpenCreate);
         if (fd >= 0) {
             ++created;
             usr::close(ring, fd);
         }
     }
     abi::StatInfo st{};
-    int32_t sr = abi::kErrAgain;
     static constexpr char kLast[] = "/fs/many/f14";
-    while (sr == abi::kErrAgain) {
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(kLast),
-                                    sizeof(kLast) - 1, 0, 184);
-        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-        sr = usr::ring_call(ring, sq);
-    }
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(kLast),
+                                sizeof(kLast) - 1, 0, 184);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+    int32_t sr = ring_call_retry(ring, sq);
     for (uint32_t i = 0; i < 15u; ++i) {
         char p[32];
         size_t pos = 0;
         pos = usr::append_str(p, pos, "/fs/many/f");
         pos = usr::append_uint(p, pos, i);
         p[pos] = '\0';
-        usr::unlink(ring, p);
+        unlink_retry(ring, p);
     }
-    usr::unlink(ring, kDir);
+    unlink_retry(ring, kDir);
     char out[96];
     size_t pos = 0;
     pos = usr::append_str(out, pos, (created == 15u && sr == 0) ? "[sh] kpfs_v5 OK (inodes=" : "[sh] kpfs_v5 FAIL (inodes=");
@@ -430,7 +459,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 
 [[gnu::noinline]] void run_uidtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     // 1. Create /fs/secret as root (uid=0) with mode 0600 (owner-only).
-    const int32_t sfd = usr::open(ring, "/fs/secret", abi::kOpenWrite | abi::kOpenCreate);
+    const int32_t sfd = open_retry(ring, "/fs/secret", abi::kOpenWrite | abi::kOpenCreate);
     if (sfd >= 0) usr::close(ring, sfd);
     char resp[64]{};
     fs_ctl_cmd(ring, shm_id, shm_buf, "chmod 600 /fs/secret", resp, sizeof(resp));
@@ -441,14 +470,14 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     const uint32_t uid = static_cast<uint32_t>(cur) & 0xFFFFu;
 
     // 3. Enforce kpfs rwx: /fs/secret (0600) -> EPERM, /fs/persist (0644) RO -> OK, WR -> EPERM.
-    const int32_t r_sec = usr::open(ring, "/fs/secret", abi::kOpenRead);
-    const int32_t r_pro = usr::open(ring, "/fs/persist", abi::kOpenRead);
+    const int32_t r_sec = open_retry(ring, "/fs/secret", abi::kOpenRead);
+    const int32_t r_pro = open_retry(ring, "/fs/persist", abi::kOpenRead);
     if (r_pro >= 0) usr::close(ring, r_pro);
-    const int32_t r_pwr = usr::open(ring, "/fs/persist", abi::kOpenWrite);
+    const int32_t r_pwr = open_retry(ring, "/fs/persist", abi::kOpenWrite);
 
     // 4. Restore root (uid=0) and clean up /fs/secret.
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0u, 0, 0, 0u, 187));
-    usr::unlink(ring, "/fs/secret");
+    unlink_retry(ring, "/fs/secret");
 
     const bool ok = (rdrop == abi::kErrOk && uid == 1000u &&
                      r_sec == abi::kErrPerm && r_pro >= 0 && r_pwr == abi::kErrPerm);
@@ -459,7 +488,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 
 [[gnu::noinline]] void run_syslogtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     char kbuf[256]{};
-    const int32_t kfd = usr::open(ring, "/dev/klog", abi::kOpenRead);
+    const int32_t kfd = open_retry(ring, "/dev/klog", abi::kOpenRead);
     if (kfd >= 0) {
         const int32_t n = usr::read(ring, kfd, kbuf, sizeof(kbuf) - 1);
         if (n > 0) kbuf[n] = '\0';
@@ -469,10 +498,10 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 0, 190));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
 
     char sbuf[256]{};
-    const int32_t sfd = usr::open(ring, "/fs/var/syslog", abi::kOpenRead);
+    const int32_t sfd = open_retry(ring, "/fs/var/syslog", abi::kOpenRead);
     if (sfd >= 0) {
         char* shm = shm_buf + 2560;
         shm[0] = '\0';
@@ -480,8 +509,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        int32_t n = ring_call_retry(ring, rd);
         if (n > 0) {
             if (n > 240) n = 240;
             for (int32_t i = 0; i < n; ++i) sbuf[i] = shm[i];
@@ -498,7 +526,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 
 [[gnu::noinline]] void run_rtctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     char rbuf[64]{};
-    const int32_t rfd = usr::open(ring, "/dev/rtc", abi::kOpenRead);
+    const int32_t rfd = open_retry(ring, "/dev/rtc", abi::kOpenRead);
     if (rfd >= 0) {
         const int32_t n = usr::read(ring, rfd, rbuf, sizeof(rbuf) - 1);
         if (n > 0) rbuf[n] = '\0';
@@ -516,7 +544,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 9u, 192));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
 
     char out[96];
     size_t pos = 0;
@@ -536,14 +564,14 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 10u, 193));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] fork_exec OK (fork_pipe=OK exec_exit=0)\n"
                        : "[sh] fork_exec FAIL\n");
 }
 
 [[gnu::noinline]] uint32_t read_cow_faults(abi::IoRing& ring) {
-    const int32_t fd = usr::open(ring, "/proc/meminfo", abi::kOpenRead);
+    const int32_t fd = open_retry(ring, "/proc/meminfo", abi::kOpenRead);
     if (fd < 0) return 0;
     char buf[160]{};
     const int32_t n = usr::read(ring, fd, buf, sizeof(buf) - 1);
@@ -570,7 +598,7 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 11u, 194));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     const uint32_t after = read_cow_faults(ring);
     const uint32_t delta = (after >= before) ? (after - before) : 0;
     char out[96];
@@ -597,10 +625,10 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                                                            sizeof(kMod) - 1, 12u, 195));
     int32_t rc = -1;
     if (tid >= 0) {
-        while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30u, 196)) == abi::kErrAgain) {}
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30u, 196));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(tid), 0, 0, abi::kSigTerm, 197));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(tid), 0, 0, abi::kSigUsr1, 198));
-        rc = usr::wait(ring, tid);
+        rc = wait_retry(ring, tid);
     }
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] sig_handler OK (usr1=OK alrm=OK ign=OK exit=0)\n"
@@ -625,15 +653,15 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         zc.flags = abi::kSqeFlagShm;
         zc.aux[0] = sid;
         zc.offset = off;
-        while (usr::ring_call(ring, zc) == abi::kErrAgain) {}
+        (void)ring_call_retry(ring, zc);
     }
 }
 
 void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
-    int32_t fd = usr::open(ring, path, abi::kOpenRead);
+    int32_t fd = open_retry(ring, path, abi::kOpenRead);
 #ifndef KRNL_INTERACTIVE
     for (uint32_t tries = 0; fd < 0 && tries < 2000; ++tries) {
-        fd = usr::open(ring, path, abi::kOpenRead);
+        fd = open_retry(ring, path, abi::kOpenRead);
     }
 #endif
     if (fd < 0) {
@@ -679,11 +707,10 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, const char* text,
                 bool append = false) {
     const uint32_t flags = abi::kOpenWrite | abi::kOpenCreate | (append ? abi::kOpenAppend : abi::kOpenTrunc);
-    int32_t fd = usr::open(ring, path, flags);
-    while (fd == abi::kErrAgain) fd = usr::open(ring, path, flags);
+    int32_t fd = open_retry(ring, path, flags);
 #ifndef KRNL_INTERACTIVE
     for (uint32_t tries = 0; fd < 0 && tries < 2000; ++tries) {
-        fd = usr::open(ring, path, flags);
+        fd = open_retry(ring, path, flags);
     }
 #endif
     if (fd < 0) return;
@@ -698,7 +725,7 @@ void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* p
     wr.flags = abi::kSqeFlagShm;
     wr.aux[0] = shm_id;
     wr.offset = 3072;
-    while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+    (void)ring_call_retry(ring, wr);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 54));
 }
 
@@ -720,15 +747,11 @@ void record_history(const char* cmd) {
                                                char* out, size_t out_cap) {
     auto send_ctl = [&](const char* s) {
         if (!ctl_path || ctl_path[0] == '\0') return;
-        int32_t cfd = usr::p9_open(ring, ctl_path, abi::kOpenWrite);
-        while (cfd == abi::kErrAgain) cfd = usr::p9_open(ring, ctl_path, abi::kOpenWrite);
+        int32_t cfd = open_retry(ring, ctl_path, abi::kOpenWrite);
         if (cfd >= 0) {
-            int32_t wr = abi::kErrAgain;
-            while (wr == abi::kErrAgain) {
-                wr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
+            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
                                                         reinterpret_cast<uintptr_t>(s),
                                                         static_cast<uint32_t>(usr::cstr_len(s)), 0, 92));
-            }
             usr::close(ring, cfd);
         }
     };
@@ -775,16 +798,14 @@ void record_history(const char* cmd) {
         }
         char match[64]{};
         auto match_in_dir = [&](const char* dir, const char* pfx, size_t plen) -> bool {
-            int32_t dfd = usr::open(ring, dir, abi::kOpenRead);
-            while (dfd == abi::kErrAgain) dfd = usr::open(ring, dir, abi::kOpenRead);
+            int32_t dfd = open_retry(ring, dir, abi::kOpenRead);
             if (dfd < 0) return false;
             shm_buf[2560] = '\0';
             abi::Sqe drd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 512, 0, 93);
             drd.flags = abi::kSqeFlagShm;
             drd.aux[0] = shm_id;
             drd.offset = 2560;
-            int32_t dn = abi::kErrAgain;
-            while (dn == abi::kErrAgain) dn = usr::ring_call(ring, drd);
+            int32_t dn = ring_call_retry(ring, drd);
             usr::close(ring, dfd);
             if (dn <= 0) return false;
             shm_buf[2560 + (dn < 512 ? dn : 511)] = '\0';
@@ -878,8 +899,7 @@ void record_history(const char* cmd) {
         crd.aux[0] = shm_id;
         crd.aux[1] = 1;
         crd.offset = 2560;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(ring, crd);
+        int32_t r = ring_call_retry(ring, crd);
         if (r <= 0 || shm_buf[2560] == '\0') {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
             continue;
@@ -1026,8 +1046,7 @@ static const char* g_ctl_path = "/dev/consctl";
             out[r > 0 ? static_cast<size_t>(r) : 0u] = '\0';
         }
     } else if (starts_with(subcmd, "cat ") && subcmd[4] != '\0') {
-        int32_t fd = usr::open(ring, subcmd + 4, abi::kOpenRead);
-        while (fd == abi::kErrAgain) fd = usr::open(ring, subcmd + 4, abi::kOpenRead);
+        int32_t fd = open_retry(ring, subcmd + 4, abi::kOpenRead);
         if (fd >= 0) {
             char* buf = shm_buf + 2560;
             buf[0] = '\0';
@@ -1036,8 +1055,7 @@ static const char* g_ctl_path = "/dev/consctl";
             rd.flags = abi::kSqeFlagShm;
             rd.aux[0] = shm_id;
             rd.offset = 2560;
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+            int32_t r = ring_call_retry(ring, rd);
             usr::close(ring, fd);
             if (r > 0) {
                 size_t n = static_cast<size_t>(r);
@@ -1346,7 +1364,7 @@ static const char* g_ctl_path = "/dev/consctl";
 
 [[gnu::noinline]] void run_script_file(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                        uint32_t shm_id, char* shm_buf, const char* path) {
-    const int32_t fd = usr::open(ring, path, abi::kOpenRead);
+    const int32_t fd = open_retry(ring, path, abi::kOpenRead);
     if (fd < 0) {
         g_last_status = 1;
         return;
@@ -1357,8 +1375,7 @@ static const char* g_ctl_path = "/dev/consctl";
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 2560;
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+    int32_t r = ring_call_retry(ring, rd);
     usr::close(ring, fd);
     if (r < 0) {
         g_last_status = 1;
@@ -1399,11 +1416,8 @@ static const char* g_ctl_path = "/dev/consctl";
         }
     }
     static constexpr char kDir[] = "/fs/etc";
-    int32_t mk = abi::kErrAgain;
-    while (mk == abi::kErrAgain) {
-        mk = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
+    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
                                                 sizeof(kDir) - 1, 0, 200));
-    }
     static constexpr char kScript[] =
         "# krnl boot rc script\n"
         "export GREET=hello-rc\n"
@@ -1441,14 +1455,13 @@ static const char* g_ctl_path = "/dev/consctl";
     auto read_small = [&](const char* p, char* out, size_t cap) -> size_t {
         out[0] = '\0';
         shm_buf[2560] = '\0';
-        const int32_t fd = usr::open(ring, p, abi::kOpenRead);
+        const int32_t fd = open_retry(ring, p, abi::kOpenRead);
         if (fd < 0) return 0;
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(cap - 1), 0, 201);
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+        int32_t r = ring_call_retry(ring, rd);
         usr::close(ring, fd);
         if (r < 0) return 0;
         size_t n = usr::cstr_len(shm_buf + 2560);
@@ -1497,21 +1510,15 @@ static const char* g_ctl_path = "/dev/consctl";
     char resp[64]{};
     // 1. rmdir ENOTEMPTY -> rm child -> rmdir ok
     static constexpr char kDir[] = "/fs/sym_dir";
-    int32_t mk = abi::kErrAgain;
-    while (mk == abi::kErrAgain) {
-        mk = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
+    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
                                                 sizeof(kDir) - 1, 0, 202));
-    }
-    const int32_t tfd = usr::open(ring, "/fs/sym_dir/tmp", abi::kOpenWrite | abi::kOpenCreate);
+    const int32_t tfd = open_retry(ring, "/fs/sym_dir/tmp", abi::kOpenWrite | abi::kOpenCreate);
     if (tfd >= 0) usr::close(ring, tfd);
     fs_ctl_cmd(ring, shm_id, shm_buf, "rmdir /fs/sym_dir", resp, sizeof(resp));
     const bool rmdir_ne = cmd_eq(resp, "ENOTEMPTY");
     static constexpr char kTmp[] = "/fs/sym_dir/tmp";
-    int32_t ul = abi::kErrAgain;
-    while (ul == abi::kErrAgain) {
-        ul = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(kTmp),
+    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(kTmp),
                                                 sizeof(kTmp) - 1, 0, 203));
-    }
     fs_ctl_cmd(ring, shm_id, shm_buf, "rmdir /fs/sym_dir", resp, sizeof(resp));
     const bool rmdir_ok = cmd_eq(resp, "ok");
 
@@ -1520,13 +1527,13 @@ static const char* g_ctl_path = "/dev/consctl";
     bool sym_ok = cmd_eq(resp, "ok");
     if (sym_ok) {
         shm_buf[2560] = '\0';
-        const int32_t sfd = usr::open(ring, "/fs/persist.lnk", abi::kOpenRead);
+        const int32_t sfd = open_retry(ring, "/fs/persist.lnk", abi::kOpenRead);
         if (sfd >= 0) {
             abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd), 0, 64, 0, 204);
             rd.flags = abi::kSqeFlagShm;
             rd.aux[0] = shm_id;
             rd.offset = 2560;
-            while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+            (void)ring_call_retry(ring, rd);
             usr::close(ring, sfd);
             sym_ok = starts_with(shm_buf + 2560, "persistent-disk-ok");
         } else {
@@ -1534,11 +1541,8 @@ static const char* g_ctl_path = "/dev/consctl";
         }
     }
     static constexpr char kLnk[] = "/fs/persist.lnk";
-    ul = abi::kErrAgain;
-    while (ul == abi::kErrAgain) {
-        ul = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(kLnk),
+    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(kLnk),
                                                 sizeof(kLnk) - 1, 0, 205));
-    }
 
     // 3. advisory flock: exclusive conflict -> unlock -> concurrent shared x2 -> unlock
     fs_ctl_cmd(ring, shm_id, shm_buf, "flock ex /fs/persist 10", resp, sizeof(resp));
@@ -1566,13 +1570,13 @@ static const char* g_ctl_path = "/dev/consctl";
                                           const char* want_name, uint32_t want_uid, bool by_name,
                                           char* out_name, size_t out_cap, uint32_t* out_uid, uint32_t* out_gid) {
     shm_buf[2560] = '\0';
-    const int32_t fd = usr::open(ring, "/fs/etc/passwd", abi::kOpenRead);
+    const int32_t fd = open_retry(ring, "/fs/etc/passwd", abi::kOpenRead);
     if (fd < 0) return false;
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 255, 0, 206);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 2560;
-    while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+    (void)ring_call_retry(ring, rd);
     usr::close(ring, fd);
     const char* p = shm_buf + 2560;
     while (*p) {
@@ -1701,7 +1705,7 @@ static const char* g_ctl_path = "/dev/consctl";
         for (uint32_t y = 0; y < 8; ++y) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 218));
         }
-        const int32_t cclone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        const int32_t cclone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
         if (cclone >= 0) {
             char cid[16]{};
             shm_rd(cclone, cid, sizeof(cid));
@@ -1715,8 +1719,8 @@ static const char* g_ctl_path = "/dev/consctl";
             p = usr::append_str(dat_p, p, "/data");
             dat_p[p] = '\0';
 
-            const int32_t cctl = usr::open(ring, ctl_p, abi::kOpenRead | abi::kOpenWrite);
-            const int32_t cdat = usr::open(ring, dat_p, abi::kOpenRead | abi::kOpenWrite);
+            const int32_t cctl = open_retry(ring, ctl_p, abi::kOpenRead | abi::kOpenWrite);
+            const int32_t cdat = open_retry(ring, dat_p, abi::kOpenRead | abi::kOpenWrite);
             for (uint32_t tries = 0; tries < 50; ++tries) {
                 wr_str(cctl, "connect 127.0.0.1!4242");
                 char st[48]{};
@@ -1737,7 +1741,7 @@ static const char* g_ctl_path = "/dev/consctl";
             usr::close(ring, cctl);
             usr::close(ring, cclone);
         }
-        rc = usr::wait(ring, pid);
+        rc = wait_retry(ring, pid);
     }
     const bool ok = (rc == 0 && cmd_eq(rx, "NC-OK:part1-part2-END"));
     char out[96];
@@ -1762,7 +1766,7 @@ static const char* g_ctl_path = "/dev/consctl";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 13u, 221));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] mmap_shared OK (shared_fork=OK boot_elf=OK fs_mmap=OK)\n"
                        : "[sh] mmap_shared FAIL\n");
@@ -1773,7 +1777,7 @@ static const char* g_ctl_path = "/dev/consctl";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 14u, 222));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] socketpair OK (duplex=OK shm_pass=OK hup=OK exit=0)\n"
                        : "[sh] socketpair FAIL\n");
@@ -1806,7 +1810,7 @@ static const char* g_ctl_path = "/dev/consctl";
         }
         dst[pos] = '\0';
         usr::close(ring, p[0]);
-        return usr::wait(ring, tid);
+        return wait_retry(ring, tid);
     };
     const int32_t rc1 = run_once(out1, sizeof(out1));
     const int32_t rc2 = run_once(out2, sizeof(out2));
@@ -1842,7 +1846,7 @@ static const char* g_ctl_path = "/dev/consctl";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 15u, 224));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] demand_paging OK (lazy=OK stack_grow=OK guard=OK exit=0)\n"
                        : "[sh] demand_paging FAIL\n");
@@ -1853,7 +1857,7 @@ static const char* g_ctl_path = "/dev/consctl";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 16u, 225));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] sched_prio OK (prio=OK aff=OK exit=0)\n"
                        : "[sh] sched_prio FAIL\n");
@@ -1864,7 +1868,7 @@ static const char* g_ctl_path = "/dev/consctl";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 17u, 227));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] ns_scale OK (unshare=OK whiteout=OK shm16k=OK exit=0)\n"
                        : "[sh] ns_scale FAIL\n");
@@ -1872,8 +1876,8 @@ static const char* g_ctl_path = "/dev/consctl";
 
 [[gnu::noinline]] void run_rootfstest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     // 1. Copy PIE binary /boot/pietest onto persistent KPFS v6 block storage (/fs/bin/pietest).
-    const int32_t sfd = usr::open(ring, "/boot/pietest", abi::kOpenRead);
-    const int32_t dfd = usr::open(ring, "/fs/bin/pietest", abi::kOpenWrite | abi::kOpenCreate);
+    const int32_t sfd = open_retry(ring, "/boot/pietest", abi::kOpenRead);
+    const int32_t dfd = open_retry(ring, "/fs/bin/pietest", abi::kOpenWrite | abi::kOpenCreate);
     size_t total = 0;
     bool cp_ok = false;
     if (sfd >= 0 && dfd >= 0) {
@@ -1891,18 +1895,14 @@ static const char* g_ctl_path = "/dev/consctl";
             wr.aux[0] = shm_id;
             wr.offset = 2560;
             wr.aux[1] = total;
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
+            int32_t r = ring_call_retry(ring, wr);
             if (r < 0) { cp_ok = false; break; }
             abi::StatInfo dst_st{};
-            int32_t sr = abi::kErrAgain;
             static constexpr char kDst[] = "/fs/bin/pietest";
-            while (sr == abi::kErrAgain) {
-                abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(kDst),
-                                            sizeof(kDst) - 1, 0, 228);
-                sq.aux[0] = reinterpret_cast<uintptr_t>(&dst_st);
-                sr = usr::ring_call(ring, sq);
-            }
+            abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(kDst),
+                                        sizeof(kDst) - 1, 0, 228);
+            sq.aux[0] = reinterpret_cast<uintptr_t>(&dst_st);
+            (void)ring_call_retry(ring, sq);
             total += static_cast<size_t>(n);
         }
     }
@@ -1918,7 +1918,7 @@ static const char* g_ctl_path = "/dev/consctl";
     int32_t rc = -1;
     if (cp_ok && total >= 64) {
         uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(total));
-        const int32_t rfd = elf_buf ? usr::open(ring, "/fs/bin/pietest", abi::kOpenRead) : -1;
+        const int32_t rfd = elf_buf ? open_retry(ring, "/fs/bin/pietest", abi::kOpenRead) : -1;
         size_t rtot = 0;
         if (rfd >= 0) {
             while (rtot < total) {
@@ -1929,7 +1929,7 @@ static const char* g_ctl_path = "/dev/consctl";
                 rd.aux[0] = shm_id;
                 rd.offset = 2560;
                 rd.aux[1] = rtot;
-                while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, rd);
                 for (size_t i = 0; i < chunk; ++i) elf_buf[rtot + i] = static_cast<uint8_t>(shm_buf[2560 + i]);
                 rtot += chunk;
             }
@@ -1937,7 +1937,7 @@ static const char* g_ctl_path = "/dev/consctl";
             abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(elf_buf),
                                         static_cast<uint32_t>(rtot), abi::kSpawnElfBuf, 230);
             const int32_t tid = usr::ring_call(ring, sp);
-            if (tid >= 0) rc = usr::wait(ring, tid);
+            if (tid >= 0) rc = wait_retry(ring, tid);
         }
         if (elf_buf) usr::free(elf_buf);
     }
@@ -1950,7 +1950,7 @@ static const char* g_ctl_path = "/dev/consctl";
 [[gnu::noinline]] void run_net2test(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     // 1. Verify /dev/urandom returns distinct non-zero 16-byte entropy blocks.
     bool rng_ok = false;
-    const int32_t ufd = usr::open(ring, "/dev/urandom", abi::kOpenRead);
+    const int32_t ufd = open_retry(ring, "/dev/urandom", abi::kOpenRead);
     if (ufd >= 0) {
         uint8_t r1[16]{}, r2[16]{};
         const int32_t n1 = usr::p9_read(ring, ufd, r1, sizeof(r1));
@@ -1966,7 +1966,7 @@ static const char* g_ctl_path = "/dev/consctl";
 
     // 2. Verify /net/dhcp endpoint.
     bool dhcp_ok = false;
-    const int32_t dfd = usr::open(ring, "/net/dhcp", abi::kOpenRead);
+    const int32_t dfd = open_retry(ring, "/net/dhcp", abi::kOpenRead);
     if (dfd >= 0) {
         shm_buf[2560] = '\0';
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 64, 0, 231);
@@ -2004,9 +2004,9 @@ static const char* g_ctl_path = "/dev/consctl";
     };
 
     bool backlog_ok = false;
-    const int32_t l_cl = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
-    const int32_t c1_cl = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
-    const int32_t c2_cl = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+    const int32_t l_cl = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+    const int32_t c1_cl = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+    const int32_t c2_cl = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
     if (l_cl >= 0 && c1_cl >= 0 && c2_cl >= 0) {
         char lid[8]{}, c1id[8]{}, c2id[8]{};
         net_rd(l_cl, lid, sizeof(lid));
@@ -2014,15 +2014,15 @@ static const char* g_ctl_path = "/dev/consctl";
         net_rd(c2_cl, c2id, sizeof(c2id));
         char lp[32], c1p[32], c2p[32];
         make_path(lp, lid[0], "ctl");
-        const int32_t l_ctl = usr::open(ring, lp, abi::kOpenWrite);
+        const int32_t l_ctl = open_retry(ring, lp, abi::kOpenWrite);
         net_wr(l_ctl, "announce 9090");
         usr::close(ring, l_ctl);
 
         // Connect BOTH clients before accepting either (tests accept_q backlog!).
         make_path(c1p, c1id[0], "ctl");
         make_path(c2p, c2id[0], "ctl");
-        const int32_t c1_ctl = usr::open(ring, c1p, abi::kOpenWrite);
-        const int32_t c2_ctl = usr::open(ring, c2p, abi::kOpenWrite);
+        const int32_t c1_ctl = open_retry(ring, c1p, abi::kOpenWrite);
+        const int32_t c2_ctl = open_retry(ring, c2p, abi::kOpenWrite);
         net_wr(c1_ctl, "connect 127.0.0.1!9090");
         net_wr(c2_ctl, "connect 127.0.0.1!9090");
         usr::close(ring, c1_ctl);
@@ -2030,7 +2030,7 @@ static const char* g_ctl_path = "/dev/consctl";
 
         // Accept BOTH from backlog!
         make_path(lp, lid[0], "listen");
-        const int32_t l_acc = usr::open(ring, lp, abi::kOpenRead);
+        const int32_t l_acc = open_retry(ring, lp, abi::kOpenRead);
         char a1id[8]{}, a2id[8]{};
         net_rd(l_acc, a1id, sizeof(a1id));
         net_rd(l_acc, a2id, sizeof(a2id));
@@ -2039,8 +2039,8 @@ static const char* g_ctl_path = "/dev/consctl";
         if (a1id[0] >= '0' && a1id[0] <= '7' && a2id[0] >= '0' && a2id[0] <= '7' && a1id[0] != a2id[0]) {
             make_path(c1p, c1id[0], "data");
             make_path(c2p, c2id[0], "data");
-            const int32_t c1_d = usr::open(ring, c1p, abi::kOpenWrite);
-            const int32_t c2_d = usr::open(ring, c2p, abi::kOpenWrite);
+            const int32_t c1_d = open_retry(ring, c1p, abi::kOpenWrite);
+            const int32_t c2_d = open_retry(ring, c2p, abi::kOpenWrite);
             net_wr(c1_d, "C1-OK");
             net_wr(c2_d, "C2-OK");
             usr::close(ring, c1_d);
@@ -2049,8 +2049,8 @@ static const char* g_ctl_path = "/dev/consctl";
             char a1p[32], a2p[32], rx1[16]{}, rx2[16]{};
             make_path(a1p, a1id[0], "data");
             make_path(a2p, a2id[0], "data");
-            const int32_t a1_d = usr::open(ring, a1p, abi::kOpenRead);
-            const int32_t a2_d = usr::open(ring, a2p, abi::kOpenRead);
+            const int32_t a1_d = open_retry(ring, a1p, abi::kOpenRead);
+            const int32_t a2_d = open_retry(ring, a2p, abi::kOpenRead);
             net_rd(a1_d, rx1, sizeof(rx1));
             net_rd(a2_d, rx2, sizeof(rx2));
             usr::close(ring, a1_d);
@@ -2060,8 +2060,8 @@ static const char* g_ctl_path = "/dev/consctl";
 
             make_path(a1p, a1id[0], "ctl");
             make_path(a2p, a2id[0], "ctl");
-            const int32_t a1_c = usr::open(ring, a1p, abi::kOpenWrite);
-            const int32_t a2_c = usr::open(ring, a2p, abi::kOpenWrite);
+            const int32_t a1_c = open_retry(ring, a1p, abi::kOpenWrite);
+            const int32_t a2_c = open_retry(ring, a2p, abi::kOpenWrite);
             net_wr(a1_c, "close");
             net_wr(a2_c, "close");
             usr::close(ring, a1_c);
@@ -2083,7 +2083,7 @@ static const char* g_ctl_path = "/dev/consctl";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                            reinterpret_cast<uintptr_t>(kMod),
                                                            sizeof(kMod) - 1, 0u, 234));
-    const int32_t rc = (tid >= 0) ? usr::wait(ring, tid) : -1;
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] posix_libc OK (fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0)\n"
                        : "[sh] posix_libc FAIL\n");
@@ -2092,13 +2092,10 @@ static const char* g_ctl_path = "/dev/consctl";
 [[gnu::noinline]] int32_t spawn_file_elf_bg(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                             const char* path, const char* args) {
     abi::StatInfo st{};
-    int32_t sr = abi::kErrAgain;
-    while (sr == abi::kErrAgain) {
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
-                                    static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
-        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-        sr = usr::ring_call(ring, sq);
-    }
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+    const int32_t sr = ring_call_retry(ring, sq);
     if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 524288) return -1;
     const size_t total = static_cast<size_t>(st.size);
     const size_t map_len = (total + 4095u) & ~size_t(4095u);
@@ -2108,7 +2105,7 @@ static const char* g_ctl_path = "/dev/consctl";
     msq.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
     if (usr::ring_call(ring, msq) != 0 || mapped_va == 0) return -1;
     uint8_t* elf_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va));
-    const int32_t rfd = usr::open(ring, path, abi::kOpenRead);
+    const int32_t rfd = open_retry(ring, path, abi::kOpenRead);
     if (rfd < 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
         return -1;
@@ -2122,8 +2119,7 @@ static const char* g_ctl_path = "/dev/consctl";
         rd.aux[0] = shm_id;
         rd.offset = 2560;
         rd.aux[1] = rtot;
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        int32_t n = ring_call_retry(ring, rd);
         if (n <= 0) break;
         for (int32_t i = 0; i < n; ++i) elf_buf[rtot + static_cast<size_t>(i)] = static_cast<uint8_t>(shm_buf[2560 + i]);
         rtot += static_cast<size_t>(n);
@@ -2150,13 +2146,10 @@ static const char* g_ctl_path = "/dev/consctl";
                                         const char* path, const char* args,
                                         char* out_buf, size_t out_cap) {
     abi::StatInfo st{};
-    int32_t sr = abi::kErrAgain;
-    while (sr == abi::kErrAgain) {
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
-                                    static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
-        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-        sr = usr::ring_call(ring, sq);
-    }
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+    const int32_t sr = ring_call_retry(ring, sq);
     if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 524288) return -1;
     const size_t total = static_cast<size_t>(st.size);
     const size_t map_len = (total + 4095u) & ~size_t(4095u);
@@ -2166,7 +2159,7 @@ static const char* g_ctl_path = "/dev/consctl";
     msq.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
     if (usr::ring_call(ring, msq) != 0 || mapped_va == 0) return -1;
     uint8_t* elf_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va));
-    const int32_t rfd = usr::open(ring, path, abi::kOpenRead);
+    const int32_t rfd = open_retry(ring, path, abi::kOpenRead);
     if (rfd < 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
         return -1;
@@ -2180,8 +2173,7 @@ static const char* g_ctl_path = "/dev/consctl";
         rd.aux[0] = shm_id;
         rd.offset = 2560;
         rd.aux[1] = rtot;
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        int32_t n = ring_call_retry(ring, rd);
         if (n <= 0) break;
         for (int32_t i = 0; i < n; ++i) elf_buf[rtot + static_cast<size_t>(i)] = static_cast<uint8_t>(shm_buf[2560 + i]);
         rtot += static_cast<size_t>(n);
@@ -2220,20 +2212,23 @@ static const char* g_ctl_path = "/dev/consctl";
     }
     if (capture) {
         size_t got = 0;
+        int again = 0;
         while (got + 1 < out_cap) {
             const int32_t n = usr::read(ring, p[0], out_buf + got, out_cap - 1 - got);
             if (n == abi::kErrAgain) {
+                if (++again >= 20000) break;
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 251));
                 continue;
             }
             if (n <= 0) break;
+            again = 0;
             got += static_cast<size_t>(n);
         }
         out_buf[got] = '\0';
         usr::close(ring, p[0]);
     }
     if (!capture) sh_set_fg_pid(ring, tid);
-    const int32_t rc = usr::wait(ring, tid);
+    const int32_t rc = wait_retry(ring, tid);
     if (!capture) sh_set_fg_pid(ring, 0);
     return rc;
 }
@@ -2256,7 +2251,7 @@ static const char* g_ctl_path = "/dev/consctl";
             if (tries < 30) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 236));
             } else {
-                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20u, 236)) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20u, 236));
             }
         }
     }
@@ -2267,7 +2262,7 @@ static const char* g_ctl_path = "/dev/consctl";
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
-        while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+        (void)ring_call_retry(ring, rd);
         usr::close(ring, hfd);
         host_ok = (shm_buf[2560] == 'h' && shm_buf[2571] == 'r' && shm_buf[2582] == 'e' && shm_buf[2585] == '2');
     }
@@ -2277,15 +2272,12 @@ static const char* g_ctl_path = "/dev/consctl";
     static constexpr char kNote[] = "/ext2/work/note.txt";
     static constexpr char kTmp[]  = "/ext2/work/tmp.txt";
     static constexpr char kBody[] = "written-by-krnl-ext2";
-    int32_t mr = abi::kErrAgain;
-    while (mr == abi::kErrAgain) {
-        mr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
+    int32_t mr = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
                                                 sizeof(kDir) - 1, 0, 237));
-    }
     const bool mkdir_ok = (mr == 0);
 
     bool wr_ok = false;
-    const int32_t nfd = usr::open(ring, kNote, abi::kOpenWrite | abi::kOpenCreate);
+    const int32_t nfd = open_retry(ring, kNote, abi::kOpenWrite | abi::kOpenCreate);
     if (nfd >= 0) {
         for (size_t i = 0; i < sizeof(kBody) - 1; ++i) shm_buf[2560 + i] = kBody[i];
         abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(nfd),
@@ -2293,28 +2285,28 @@ static const char* g_ctl_path = "/dev/consctl";
         wr.flags = abi::kSqeFlagShm;
         wr.aux[0] = shm_id;
         wr.offset = 2560;
-        while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+        (void)ring_call_retry(ring, wr);
         usr::close(ring, nfd);
 
-        const int32_t rfd = usr::open(ring, kNote, abi::kOpenRead);
+        const int32_t rfd = open_retry(ring, kNote, abi::kOpenRead);
         if (rfd >= 0) {
             shm_buf[2560] = '\0';
             abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0, 64, 0, 239);
             rd.flags = abi::kSqeFlagShm;
             rd.aux[0] = shm_id;
             rd.offset = 2560;
-            while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+            (void)ring_call_retry(ring, rd);
             usr::close(ring, rfd);
             wr_ok = (shm_buf[2560] == 'w' && shm_buf[2571] == 'k' && shm_buf[2576] == 'e' && shm_buf[2579] == '2');
         }
     }
 
     bool unlink_ok = false;
-    const int32_t tfd = usr::open(ring, kTmp, abi::kOpenWrite | abi::kOpenCreate);
+    const int32_t tfd = open_retry(ring, kTmp, abi::kOpenWrite | abi::kOpenCreate);
     if (tfd >= 0) {
         usr::close(ring, tfd);
-        const int32_t ur = usr::unlink(ring, kTmp);
-        const int32_t chk = usr::open(ring, kTmp, abi::kOpenRead);
+        const int32_t ur = unlink_retry(ring, kTmp);
+        const int32_t chk = open_retry(ring, kTmp, abi::kOpenRead);
         unlink_ok = (ur == 0 && chk == abi::kErrNoEnt);
     }
 
@@ -2326,22 +2318,21 @@ static const char* g_ctl_path = "/dev/consctl";
                                     sizeof(kNote) - 1, 0, 240);
         rn.aux[0] = reinterpret_cast<uintptr_t>(kNote2);
         rn.aux[1] = sizeof(kNote2) - 1;
-        int32_t rr = abi::kErrAgain;
-        while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rn);
-        if (rr == 0 && usr::open(ring, kNote, abi::kOpenRead) == abi::kErrNoEnt) {
-            const int32_t r2 = usr::open(ring, kNote2, abi::kOpenRead);
+        int32_t rr = ring_call_retry(ring, rn);
+        if (rr == 0 && open_retry(ring, kNote, abi::kOpenRead) == abi::kErrNoEnt) {
+            const int32_t r2 = open_retry(ring, kNote2, abi::kOpenRead);
             if (r2 >= 0) {
                 shm_buf[2560] = '\0';
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(r2), 0, 64, 0, 241);
                 rd.flags = abi::kSqeFlagShm;
                 rd.aux[0] = shm_id;
                 rd.offset = 2560;
-                while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, rd);
                 usr::close(ring, r2);
                 rename_ok = (shm_buf[2560] == 'w' && shm_buf[2579] == '2');
             }
             // Verify O_TRUNC on /ext2/work/note2.txt: truncate 20B -> 8B ("trunc-ok").
-            const int32_t tf = usr::open(ring, kNote2, abi::kOpenWrite | abi::kOpenTrunc);
+            const int32_t tf = open_retry(ring, kNote2, abi::kOpenWrite | abi::kOpenTrunc);
             if (tf >= 0) {
                 static constexpr char kTr[] = "trunc-ok";
                 for (size_t i = 0; i < 8; ++i) shm_buf[2560 + i] = kTr[i];
@@ -2349,16 +2340,16 @@ static const char* g_ctl_path = "/dev/consctl";
                 wr.flags = abi::kSqeFlagShm;
                 wr.aux[0] = shm_id;
                 wr.offset = 2560;
-                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, wr);
                 usr::close(ring, tf);
-                const int32_t r3 = usr::open(ring, kNote2, abi::kOpenRead);
+                const int32_t r3 = open_retry(ring, kNote2, abi::kOpenRead);
                 if (r3 >= 0) {
                     shm_buf[2560] = '\0';
                     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(r3), 0, 64, 0, 241);
                     rd.flags = abi::kSqeFlagShm;
                     rd.aux[0] = shm_id;
                     rd.offset = 2560;
-                    while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+                    (void)ring_call_retry(ring, rd);
                     usr::close(ring, r3);
                     if (shm_buf[2560] != 't' || shm_buf[2567] != 'k' || shm_buf[2568] != '\0') rename_ok = false;
                 } else {
@@ -2374,18 +2365,15 @@ static const char* g_ctl_path = "/dev/consctl";
     static constexpr char kBinDir[]   = "/ext2/bin";
     static constexpr char kBinHello[] = "/ext2/bin/hello";
     {
-        int32_t br = abi::kErrAgain;
-        while (br == abi::kErrAgain) {
-            br = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
                                                     reinterpret_cast<uintptr_t>(kBinDir),
                                                     sizeof(kBinDir) - 1, 0, 242));
-        }
     }
     size_t total = 0;
     bool cp_ok = false;
     {
-        const int32_t sfd = usr::open(ring, "/boot/hello", abi::kOpenRead);
-        const int32_t dfd = usr::open(ring, kBinHello, abi::kOpenWrite | abi::kOpenCreate);
+        const int32_t sfd = open_retry(ring, "/boot/hello", abi::kOpenRead);
+        const int32_t dfd = open_retry(ring, kBinHello, abi::kOpenWrite | abi::kOpenCreate);
         if (sfd >= 0 && dfd >= 0) {
             cp_ok = true;
             while (total < 65536) {
@@ -2401,17 +2389,13 @@ static const char* g_ctl_path = "/dev/consctl";
                 wr.aux[0] = shm_id;
                 wr.offset = 2560;
                 wr.aux[1] = total;
-                int32_t r = abi::kErrAgain;
-                while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
+                int32_t r = ring_call_retry(ring, wr);
                 if (r < 0) { cp_ok = false; break; }
                 abi::StatInfo dst_st{};
-                int32_t sr = abi::kErrAgain;
-                while (sr == abi::kErrAgain) {
-                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(kBinHello),
-                                                sizeof(kBinHello) - 1, 0, 244);
-                    sq.aux[0] = reinterpret_cast<uintptr_t>(&dst_st);
-                    sr = usr::ring_call(ring, sq);
-                }
+                abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(kBinHello),
+                                            sizeof(kBinHello) - 1, 0, 244);
+                sq.aux[0] = reinterpret_cast<uintptr_t>(&dst_st);
+                (void)ring_call_retry(ring, sq);
                 total += static_cast<size_t>(n);
             }
         }
@@ -2421,7 +2405,7 @@ static const char* g_ctl_path = "/dev/consctl";
     int32_t exec_rc = -1;
     if (cp_ok && total > 12288) {
         uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(total));
-        const int32_t rfd = elf_buf ? usr::open(ring, kBinHello, abi::kOpenRead) : -1;
+        const int32_t rfd = elf_buf ? open_retry(ring, kBinHello, abi::kOpenRead) : -1;
         size_t rtot = 0;
         if (rfd >= 0) {
             while (rtot < total) {
@@ -2432,8 +2416,7 @@ static const char* g_ctl_path = "/dev/consctl";
                 rd.aux[0] = shm_id;
                 rd.offset = 2560;
                 rd.aux[1] = rtot;
-                int32_t n = abi::kErrAgain;
-                while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+                int32_t n = ring_call_retry(ring, rd);
                 if (n <= 0) break;
                 for (int32_t i = 0; i < n; ++i) elf_buf[rtot + static_cast<size_t>(i)] = static_cast<uint8_t>(shm_buf[2560 + i]);
                 rtot += static_cast<size_t>(n);
@@ -2445,7 +2428,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                                                    reinterpret_cast<uintptr_t>(elf_buf),
                                                                    static_cast<uint32_t>(rtot),
                                                                    2u | abi::kSpawnElfBuf, 246));
-            if (tid >= 0) exec_rc = usr::wait(ring, tid);
+            if (tid >= 0) exec_rc = wait_retry(ring, tid);
         }
         if (elf_buf) usr::free(elf_buf);
     }
@@ -2461,8 +2444,7 @@ static const char* g_ctl_path = "/dev/consctl";
             rd.aux[0] = shm_id;
             rd.offset = 2560;
             rd.aux[1] = 2; // ext2 superblock sector 2 (offset 1024 inside partition)
-            int32_t pn = abi::kErrAgain;
-            while (pn == abi::kErrAgain) pn = usr::ring_call(ring, rd);
+            int32_t pn = ring_call_retry(ring, rd);
             usr::close(ring, p2);
             // Verify ext2 magic 0xEF53 at offset 56 of superblock.
             mbr_ok = (pn >= 0 &&
@@ -2499,15 +2481,12 @@ static const char* g_ctl_path = "/dev/consctl";
             const int32_t hpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/ext2/bin/httpd",
                                                    "/ext2/bin/httpd 8082 --once");
             if (hpid > 0) {
-                int32_t slp = abi::kErrAgain;
-                while (slp == abi::kErrAgain) {
-                    slp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 252));
-                }
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 252));
                 char httpcap[256]{};
                 const int32_t nc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/nc",
                                                     "/ext2/bin/nc 127.0.0.1 8082 /etc/hello.txt",
                                                     httpcap, sizeof(httpcap));
-                const int32_t hrc = usr::wait(ring, hpid);
+                const int32_t hrc = wait_retry(ring, hpid);
                 char rccap[128]{};
                 const int32_t rc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                     "/ext2/bin/cat /ext2/etc/rc", rccap, sizeof(rccap));
@@ -2530,7 +2509,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                                    "/ext2/bin/cat /ext2/edtest.txt",
                                                    edcat, sizeof(edcat));
             static constexpr char kEdTest[] = "/ext2/edtest.txt";
-            (void)usr::unlink(ring, kEdTest);
+            (void)unlink_retry(ring, kEdTest);
             const bool ed_ok = (ed_rc == 0 && ed2_rc == 0 && edcat_rc == 0 &&
                                 has_sub(edcap, "alpha\nkrnl\n") &&
                                 has_sub(ed2cap, "hello\nkrnl\n") &&
@@ -2541,21 +2520,18 @@ static const char* g_ctl_path = "/dev/consctl";
             const int32_t fpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/ext2/bin/httpd",
                                                    "/ext2/bin/httpd 8083 --once");
             if (fpid > 0) {
-                int32_t slp2 = abi::kErrAgain;
-                while (slp2 == abi::kErrAgain) {
-                    slp2 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 253));
-                }
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 253));
                 char fcap[128]{};
                 const int32_t frc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/fetch",
                                                   "/ext2/bin/fetch http://localhost:8083/etc/hello.txt -o /ext2/fetched.txt",
                                                   fcap, sizeof(fcap));
-                const int32_t hrc2 = usr::wait(ring, fpid);
+                const int32_t hrc2 = wait_retry(ring, fpid);
                 char fcat[128]{};
                 const int32_t fcat_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                       "/ext2/bin/cat /ext2/fetched.txt",
                                                       fcat, sizeof(fcat));
                 static constexpr char kFetched[] = "/ext2/fetched.txt";
-                (void)usr::unlink(ring, kFetched);
+                (void)unlink_retry(ring, kFetched);
                 fetch_ok = (frc == 0 && hrc2 == 0 && fcat_rc == 0 &&
                             has_sub(fcap, "fetch: 27 bytes -> /ext2/fetched.txt") &&
                             has_sub(fcat, "hello from real Linux ext2!"));
@@ -2566,19 +2542,14 @@ static const char* g_ctl_path = "/dev/consctl";
             {
                 static constexpr char kBigPath[] = "/ext2/dind.bin";
                 static constexpr char kMagic[] = "DIND-OK!";
-                int32_t dfd = abi::kErrAgain;
-                while (dfd == abi::kErrAgain) {
-                    dfd = usr::open(ring, kBigPath, abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc);
-                }
+                int32_t dfd = open_retry(ring, kBigPath, abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc);
                 if (dfd >= 0) {
                     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
                                                 reinterpret_cast<uintptr_t>(kMagic), sizeof(kMagic) - 1, 0, 254);
                     wr.aux[1] = 272u * 1024u; // Logical block 272 -> i_block[13] double-indirect
-                    int32_t wn = abi::kErrAgain;
-                    while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wr);
+                    int32_t wn = ring_call_retry(ring, wr);
                     usr::close(ring, dfd);
-                    int32_t rfd = abi::kErrAgain;
-                    while (rfd == abi::kErrAgain) rfd = usr::open(ring, kBigPath, abi::kOpenRead);
+                    int32_t rfd = open_retry(ring, kBigPath, abi::kOpenRead);
                     if (rfd >= 0) {
                         shm_buf[2560] = '\0';
                         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0,
@@ -2587,8 +2558,7 @@ static const char* g_ctl_path = "/dev/consctl";
                         rd.aux[0] = shm_id;
                         rd.offset = 2560;
                         rd.aux[1] = 272u * 1024u;
-                        int32_t rn = abi::kErrAgain;
-                        while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd);
+                        int32_t rn = ring_call_retry(ring, rd);
                         usr::close(ring, rfd);
                         dind_ok = (wn == static_cast<int32_t>(sizeof(kMagic) - 1) &&
                                    rn == static_cast<int32_t>(sizeof(kMagic) - 1) &&
@@ -2596,8 +2566,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                    shm_buf[2562] == 'N' && shm_buf[2563] == 'D' &&
                                    shm_buf[2567] == '!');
                     }
-                    int32_t ul = abi::kErrAgain;
-                    while (ul == abi::kErrAgain) ul = usr::unlink(ring, kBigPath);
+                    (void)unlink_retry(ring, kBigPath);
                 }
             }
 
@@ -2609,16 +2578,14 @@ static const char* g_ctl_path = "/dev/consctl";
                 const int32_t pc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                     "/ext2/bin/cat /ext2/pci.txt", pcat, sizeof(pcat));
                 static constexpr char kPciTmp[] = "/ext2/pci.txt";
-                int32_t ul = abi::kErrAgain;
-                while (ul == abi::kErrAgain) ul = usr::unlink(ring, kPciTmp);
+                (void)unlink_retry(ring, kPciTmp);
 
                 run_cmd_chain(ring, cons_fd, 0, shm_id, shm_buf, "ls /ext2/bin | grep fetch > /ext2/pipe.txt");
                 char pipecat[128]{};
                 const int32_t pp_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                     "/ext2/bin/cat /ext2/pipe.txt", pipecat, sizeof(pipecat));
                 static constexpr char kPipeTmp[] = "/ext2/pipe.txt";
-                ul = abi::kErrAgain;
-                while (ul == abi::kErrAgain) ul = usr::unlink(ring, kPipeTmp);
+                (void)unlink_retry(ring, kPipeTmp);
                 bool has_fetch = false;
                 for (size_t i = 0; pipecat[i] != '\0'; ++i) {
                     if (pipecat[i] == 'f' && pipecat[i + 1] == 'e' && pipecat[i + 2] == 't' &&
@@ -2641,8 +2608,7 @@ static const char* g_ctl_path = "/dev/consctl";
                 const int32_t r5 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/wc", "/ext2/bin/wc /ext2/cu/b", wout, sizeof(wout));
                 const int32_t r6 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/rm", "/ext2/bin/rm /ext2/cu/b", nullptr, 0);
                 static constexpr char kCuDir[] = "/ext2/cu";
-                int32_t ul = abi::kErrAgain;
-                while (ul == abi::kErrAgain) ul = usr::unlink(ring, kCuDir);
+                (void)unlink_retry(ring, kCuDir);
                 cu_ok = (r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r5 == 0 && r6 == 0 &&
                          gout[0] != '\0' && starts_with(wout, "lines=1 "));
             }
@@ -2662,26 +2628,22 @@ static const char* g_ctl_path = "/dev/consctl";
                               starts_with(lcat, "hello from real Linux ext2!") &&
                               str_contains(lstat, "kind=file"));
                     static constexpr char kLnk[] = "/ext2/link.txt";
-                    int32_t ul = abi::kErrAgain;
-                    while (ul == abi::kErrAgain) ul = usr::unlink(ring, kLnk);
+                    (void)unlink_retry(ring, kLnk);
                 }
                 bool perm_ok = false;
                 write_path(ring, shm_id, shm_buf, "/ext2/perm.txt", "ro-test", false);
                 if (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/chmod",
                                   "/ext2/bin/chmod 0444 /ext2/perm.txt", nullptr, 0) == 0) {
-                    int32_t wdeny = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
-                    while (wdeny == abi::kErrAgain) wdeny = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
+                    int32_t wdeny = open_retry(ring, "/ext2/perm.txt", abi::kOpenWrite);
                     if (wdeny >= 0) usr::close(ring, wdeny);
                     const bool restored = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/chmod",
                                                          "/ext2/bin/chmod 0644 /ext2/perm.txt", nullptr, 0) == 0);
-                    int32_t wok = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
-                    while (wok == abi::kErrAgain) wok = usr::open(ring, "/ext2/perm.txt", abi::kOpenWrite);
+                    int32_t wok = open_retry(ring, "/ext2/perm.txt", abi::kOpenWrite);
                     if (wok >= 0) usr::close(ring, wok);
                     perm_ok = (wdeny == abi::kErrPerm && restored && wok >= 0);
                 }
                 static constexpr char kPerm[] = "/ext2/perm.txt";
-                int32_t ul = abi::kErrAgain;
-                while (ul == abi::kErrAgain) ul = usr::unlink(ring, kPerm);
+                (void)unlink_retry(ring, kPerm);
                 const bool sync_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/sync",
                                                     "/ext2/bin/sync", nullptr, 0) == 0);
                 char df_out[128]{};
@@ -2704,9 +2666,8 @@ static const char* g_ctl_path = "/dev/consctl";
                                                        "/ext2/bin/cat /ext2/su.txt", su, sizeof(su));
                     static constexpr char kSTmp[] = "/ext2/s.txt";
                     static constexpr char kSuTmp[] = "/ext2/su.txt";
-                    int32_t ul1 = abi::kErrAgain, ul2 = abi::kErrAgain;
-                    while (ul1 == abi::kErrAgain) ul1 = usr::unlink(ring, kSTmp);
-                    while (ul2 == abi::kErrAgain) ul2 = usr::unlink(ring, kSuTmp);
+                    (void)unlink_retry(ring, kSTmp);
+                    (void)unlink_retry(ring, kSuTmp);
                     sort_ok = (surc == 0 && cmd_eq(su, "a\nb\nc"));
                 }
                 bool sig_job_ok = false;
@@ -2739,7 +2700,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                                            0, 0, abi::kSigCont, 259));
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(jpid),
                                                            0, 0, abi::kSigTerm, 260));
-                        cont_ok = (usr::wait(ring, jpid) == static_cast<int32_t>(128 + abi::kSigTerm));
+                        cont_ok = (wait_retry(ring, jpid) == static_cast<int32_t>(128 + abi::kSigTerm));
                     }
                     sig_job_ok = (ps_ok && stop_ok && cont_ok);
                 }
@@ -2748,20 +2709,15 @@ static const char* g_ctl_path = "/dev/consctl";
                 {
                     static constexpr char kTindPath[] = "/ext2/tind.bin";
                     static constexpr char kTMagic[] = "TIND-OK!";
-                    int32_t tfd = abi::kErrAgain;
-                    while (tfd == abi::kErrAgain) {
-                        tfd = usr::open(ring, kTindPath, abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc);
-                    }
+                    int32_t tfd = open_retry(ring, kTindPath, abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc);
                     if (tfd >= 0) {
                         const uint64_t toff = 65805ULL * 1024ULL;
                         abi::Sqe tw = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(tfd),
                                                     reinterpret_cast<uintptr_t>(kTMagic), sizeof(kTMagic) - 1, 0, 254);
                         tw.aux[1] = toff;
-                        int32_t wn = abi::kErrAgain;
-                        while (wn == abi::kErrAgain) wn = usr::ring_call(ring, tw);
+                        int32_t wn = ring_call_retry(ring, tw);
                         usr::close(ring, tfd);
-                        int32_t rfd = abi::kErrAgain;
-                        while (rfd == abi::kErrAgain) rfd = usr::open(ring, kTindPath, abi::kOpenRead);
+                        int32_t rfd = open_retry(ring, kTindPath, abi::kOpenRead);
                         if (rfd >= 0) {
                             shm_buf[2560] = '\0';
                             abi::Sqe tr = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0,
@@ -2770,15 +2726,13 @@ static const char* g_ctl_path = "/dev/consctl";
                             tr.aux[0] = shm_id;
                             tr.offset = 2560;
                             tr.aux[1] = toff;
-                            int32_t rn = abi::kErrAgain;
-                            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, tr);
+                            int32_t rn = ring_call_retry(ring, tr);
                             usr::close(ring, rfd);
                             tind_ok = (wn == 8 && rn == 8 &&
                                        shm_buf[2560] == 'T' && shm_buf[2561] == 'I' &&
                                        shm_buf[2562] == 'N' && shm_buf[2567] == '!');
                         }
-                        int32_t tul = abi::kErrAgain;
-                        while (tul == abi::kErrAgain) tul = usr::unlink(ring, kTindPath);
+                        (void)unlink_retry(ring, kTindPath);
                     }
                 }
                 // /ext2/bin/{touch,date,uname} + ext2 RTC timestamp E2E check.
@@ -2792,8 +2746,7 @@ static const char* g_ctl_path = "/dev/consctl";
                     const int32_t urc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/uname",
                                                       "/ext2/bin/uname -a", uout, sizeof(uout));
                     static constexpr char kTouchPath[] = "/ext2/touched.txt";
-                    int32_t ul = abi::kErrAgain;
-                    while (ul == abi::kErrAgain) ul = usr::unlink(ring, kTouchPath);
+                    (void)unlink_retry(ring, kTouchPath);
                     tdu_ok = (trc == 0 && drc == 0 && urc == 0 &&
                               starts_with(dout, "epoch=") && starts_with(uout, "krnl 0.16 "));
                 }
@@ -2872,8 +2825,7 @@ static const char* g_ctl_path = "/dev/consctl";
                     const int32_t crc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                       "/ext2/bin/cat /ext2/hl.txt", hc, sizeof(hc));
                     static constexpr char kHlPath[] = "/ext2/hl.txt";
-                    int32_t ul = abi::kErrAgain;
-                    while (ul == abi::kErrAgain) ul = usr::unlink(ring, kHlPath);
+                    (void)unlink_retry(ring, kHlPath);
                     const int32_t src2 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
                                                        "/ext2/bin/stat /ext2/etc/hello.txt", hs2, sizeof(hs2));
                     hlink_ok = (lrc == 0 && src1 == 0 && crc == 0 && src2 == 0 &&
@@ -2902,12 +2854,9 @@ static const char* g_ctl_path = "/dev/consctl";
                     static constexpr char kTarArc[] = "/ext2/a.tar";
                     static constexpr char kTarOut[] = "/ext2/tdir/hello.txt";
                     static constexpr char kTarDir[] = "/ext2/tdir";
-                    int32_t u = abi::kErrAgain;
-                    while (u == abi::kErrAgain) u = usr::unlink(ring, kTarOut);
-                    u = abi::kErrAgain;
-                    while (u == abi::kErrAgain) u = usr::unlink(ring, kTarDir);
-                    u = abi::kErrAgain;
-                    while (u == abi::kErrAgain) u = usr::unlink(ring, kTarArc);
+                    (void)unlink_retry(ring, kTarOut);
+                    (void)unlink_retry(ring, kTarDir);
+                    (void)unlink_retry(ring, kTarArc);
                     tar_ok = (c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0 && c5 == 0 && c6 == 0 && c7 == 0 &&
                               starts_with(tout, "hello.txt 27") &&
                               starts_with(xcat, "hello from real Linux ext2!") &&
@@ -2944,8 +2893,8 @@ static const char* g_ctl_path = "/dev/consctl";
                     const int32_t r_fa  = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/false",
                                                         "/ext2/bin/false", nullptr, 0);
                     // Verify /ext2/bin/tr and /ext2/bin/tee exist on ext2.
-                    const int32_t f_tr = usr::open(ring, "/ext2/bin/tr", abi::kOpenRead);
-                    const int32_t f_tee = usr::open(ring, "/ext2/bin/tee", abi::kOpenRead);
+                    const int32_t f_tr = open_retry(ring, "/ext2/bin/tr", abi::kOpenRead);
+                    const int32_t f_tee = open_retry(ring, "/ext2/bin/tee", abi::kOpenRead);
                     const bool bins_present = (f_tr >= 0 && f_tee >= 0);
                     if (f_tr >= 0) usr::close(ring, f_tr);
                     if (f_tee >= 0) usr::close(ring, f_tee);
@@ -2960,12 +2909,9 @@ static const char* g_ctl_path = "/dev/consctl";
                     static constexpr char kD2[] = "/ext2/rd2";
                     static constexpr char kD2s[] = "/ext2/rd2/sub";
                     auto mk_sync = [&](const char* p, size_t n) {
-                        int32_t r = abi::kErrAgain;
-                        while (r == abi::kErrAgain) {
-                            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
+                        int32_t r = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
                                                                    reinterpret_cast<uintptr_t>(p),
                                                                    static_cast<uint32_t>(n), 0, 269));
-                        }
                         return r == 0;
                     };
                     bool m1 = mk_sync(kD1, sizeof(kD1) - 1) && mk_sync(kD1s, sizeof(kD1s) - 1) && mk_sync(kD2, sizeof(kD2) - 1);
@@ -2977,13 +2923,12 @@ static const char* g_ctl_path = "/dev/consctl";
                                                  sizeof(kD1s) - 1, 0, 270);
                     rsq.aux[0] = reinterpret_cast<uintptr_t>(kD2s);
                     rsq.aux[1] = sizeof(kD2s) - 1;
-                    int32_t rn = abi::kErrAgain;
-                    while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rsq);
+                    int32_t rn = ring_call_retry(ring, rsq);
                     // Now /ext2/rd1 is empty -> rmdir succeeds; then remove /ext2/rd2/sub and /ext2/rd2.
                     const int32_t r_e1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/rmdir",
                                                        "/ext2/bin/rmdir /ext2/rd1", nullptr, 0);
-                    int32_t u1 = abi::kErrAgain; while (u1 == abi::kErrAgain) u1 = usr::unlink(ring, kD2s);
-                    int32_t u2 = abi::kErrAgain; while (u2 == abi::kErrAgain) u2 = usr::unlink(ring, kD2);
+                    int32_t u1 = unlink_retry(ring, kD2s);
+                    int32_t u2 = unlink_retry(ring, kD2);
                     rmdir_ok = (m1 && r_nonempty != 0 && rn == 0 && r_e1 == 0 && u1 == 0 && u2 == 0);
                 }
                 ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok && tar_ok && dirent_ok && text_ok && rmdir_ok);
@@ -2994,15 +2939,14 @@ static const char* g_ctl_path = "/dev/consctl";
     }
 
     {
-        const int32_t pfd = usr::open(ring, "/ext2/etc/pxe.txt", abi::kOpenRead);
+        const int32_t pfd = open_retry(ring, "/ext2/etc/pxe.txt", abi::kOpenRead);
         if (pfd >= 0) {
             shm_buf[2560] = '\0';
             abi::Sqe prd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pfd), 0, 32, 0, 261);
             prd.flags = abi::kSqeFlagShm;
             prd.aux[0] = shm_id;
             prd.offset = 2560;
-            int32_t pn = abi::kErrAgain;
-            while (pn == abi::kErrAgain) pn = usr::ring_call(ring, prd);
+            int32_t pn = ring_call_retry(ring, prd);
             usr::close(ring, pfd);
             if (pn >= 0 && starts_with(shm_buf + 2560, "tftp-diskless-ok")) {
                 sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] pxe_tftp OK (diskless_ext2=OK)\n");
@@ -3073,14 +3017,12 @@ static const char* g_ctl_path = "/dev/consctl";
         rd.offset = kScratchOff;
         // Warmup 2 RPCs.
         for (uint32_t i = 0; i < 2; ++i) {
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+            (void)ring_call_retry(ring, rd);
         }
         const uint64_t t0 = read_time_us(ring);
         uint32_t ok_cnt = 0;
         for (uint32_t i = 0; i < kFsIters; ++i) {
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+            int32_t r = ring_call_retry(ring, rd);
             if (r > 0) ++ok_cnt;
         }
         const uint64_t t1 = read_time_us(ring);
@@ -3099,14 +3041,12 @@ static const char* g_ctl_path = "/dev/consctl";
         rd.aux[0] = shm_id;
         rd.offset = kScratchOff;
         for (uint32_t i = 0; i < 2; ++i) {
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+            (void)ring_call_retry(ring, rd);
         }
         const uint64_t t0 = read_time_us(ring);
         uint32_t ok_cnt = 0;
         for (uint32_t i = 0; i < kSvcIters; ++i) {
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+            int32_t r = ring_call_retry(ring, rd);
             if (r > 0) ++ok_cnt;
         }
         const uint64_t t1 = read_time_us(ring);
@@ -3184,8 +3124,7 @@ static const char* g_ctl_path = "/dev/consctl";
         crd.flags = abi::kSqeFlagShm;
         crd.aux[0] = shm_id;
         crd.offset = kScratchOff;
-        int32_t cn = abi::kErrAgain;
-        while (cn == abi::kErrAgain) cn = usr::ring_call(ring, crd);
+        int32_t cn = ring_call_retry(ring, crd);
         if (cn > 0) {
             const size_t cl = static_cast<size_t>(cn < 95 ? cn : 95);
             size_t i = 0;
@@ -3200,8 +3139,7 @@ static const char* g_ctl_path = "/dev/consctl";
         wr.flags = abi::kSqeFlagShm;
         wr.aux[0] = shm_id;
         wr.offset = kScratchOff;
-        int32_t wn = abi::kErrAgain;
-        while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wr);
+        (void)ring_call_retry(ring, wr);
         usr::close(ring, cfd);
 
         // Read back pixel (0,0) from /dev/fb0/data (separate SHM offset 2624).
@@ -3211,8 +3149,7 @@ static const char* g_ctl_path = "/dev/consctl";
             drd.flags = abi::kSqeFlagShm;
             drd.aux[0] = shm_id;
             drd.offset = kScratchOff + 64;
-            int32_t dn = abi::kErrAgain;
-            while (dn == abi::kErrAgain) dn = usr::ring_call(ring, drd);
+            int32_t dn = ring_call_retry(ring, drd);
             usr::close(ring, dfd);
             if (dn >= 4) {
                 px_val = abi::rd_le32(reinterpret_cast<const uint8_t*>(scratch + 64));
@@ -3232,10 +3169,7 @@ static const char* g_ctl_path = "/dev/consctl";
         sp.aux[1] = sizeof(kFbArg) - 1;
         const int32_t ftid = usr::ring_call(ring, sp);
         if (ftid > 0) {
-            int32_t wres = abi::kErrAgain;
-            while (wres == abi::kErrAgain) {
-                wres = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(ftid), 0, 0, 0, 92));
-            }
+            int32_t wres = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(ftid), 0, 0, 0, 92));
             term_ok = (wres == 0);
         }
     }
@@ -3281,8 +3215,7 @@ static const char* g_ctl_path = "/dev/consctl";
         crd.flags = abi::kSqeFlagShm;
         crd.aux[0] = shm_id;
         crd.offset = kScratchOff;
-        int32_t cn = abi::kErrAgain;
-        while (cn == abi::kErrAgain) cn = usr::ring_call(ring, crd);
+        int32_t cn = ring_call_retry(ring, crd);
         if (cn > 0) {
             scratch[cn < 128 ? cn : 127] = '\0';
             ctl_ok = (scratch[0] == 'd' && scratch[1] == 'r' && scratch[2] == 'v' && scratch[3] == '=');
@@ -3303,8 +3236,7 @@ static const char* g_ctl_path = "/dev/consctl";
         wr1.flags = abi::kSqeFlagShm;
         wr1.aux[0] = shm_id;
         wr1.offset = kScratchOff;
-        int32_t wn = abi::kErrAgain;
-        while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wr1);
+        (void)ring_call_retry(ring, wr1);
 
         // Inject 3-byte PS/2 mouse packet at a separate SHM offset (kWrite IPC is async).
         static constexpr char kMs[] = "ms 29 05 fe";
@@ -3313,8 +3245,7 @@ static const char* g_ctl_path = "/dev/consctl";
         wr2.flags = abi::kSqeFlagShm;
         wr2.aux[0] = shm_id;
         wr2.offset = kScratchOff + 64;
-        wn = abi::kErrAgain;
-        while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wr2);
+        (void)ring_call_retry(ring, wr2);
         usr::close(ring, cfd);
 
         // Read decoded InputEvents from /dev/kbd.
@@ -3324,8 +3255,7 @@ static const char* g_ctl_path = "/dev/consctl";
             krd.flags = abi::kSqeFlagShm;
             krd.aux[0] = shm_id;
             krd.offset = kScratchOff;
-            int32_t kn = abi::kErrAgain;
-            while (kn == abi::kErrAgain) kn = usr::ring_call(ring, krd);
+            int32_t kn = ring_call_retry(ring, krd);
             usr::close(ring, kfd);
             if (kn > 0) {
                 const size_t n_ev = static_cast<size_t>(kn) / sizeof(abi::InputEvent);
@@ -3346,8 +3276,7 @@ static const char* g_ctl_path = "/dev/consctl";
             mrd.flags = abi::kSqeFlagShm;
             mrd.aux[0] = shm_id;
             mrd.offset = kScratchOff;
-            int32_t mn = abi::kErrAgain;
-            while (mn == abi::kErrAgain) mn = usr::ring_call(ring, mrd);
+            int32_t mn = ring_call_retry(ring, mrd);
             usr::close(ring, mfd);
             if (mn > 0) {
                 const size_t n_ev = static_cast<size_t>(mn) / sizeof(abi::InputEvent);
@@ -3415,8 +3344,7 @@ static const char* g_ctl_path = "/dev/consctl";
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = kScratchOff;
-        int32_t dn = abi::kErrAgain;
-        while (dn == abi::kErrAgain) dn = usr::ring_call(ring, rd);
+        int32_t dn = ring_call_retry(ring, rd);
         usr::close(ring, dfd);
         if (dn > 0) {
             const uint32_t ulen = (static_cast<uint32_t>(dn) < kScratchLen) ? static_cast<uint32_t>(dn) : kScratchLen;
@@ -3570,15 +3498,14 @@ static const char* g_ctl_path = "/dev/consctl";
                 abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
                                             reinterpret_cast<uintptr_t>(scmd),
                                             static_cast<uint32_t>(sp), 0, 93);
-                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, wr);
                 // Synchronous FIFO read returns "spawn_pid=<pid>\n" after devmgr completes spawn + bind.
                 scratch[0] = '\0';
                 abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 94);
                 rd2.flags = abi::kSqeFlagShm;
                 rd2.aux[0] = shm_id;
                 rd2.offset = kScratchOff;
-                int32_t rn = abi::kErrAgain;
-                while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+                int32_t rn = ring_call_retry(ring, rd2);
                 usr::close(ring, dw);
                 int32_t cpid = -1;
                 if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
@@ -3589,7 +3516,7 @@ static const char* g_ctl_path = "/dev/consctl";
                     if (v > 0) cpid = v;
                 }
                 if (cpid > 0) {
-                    const int32_t crc = usr::wait(ring, cpid);
+                    const int32_t crc = wait_retry(ring, cpid);
                     abi::PciDevInfo after{};
                     abi::Sqe qa = usr::make_sqe(abi::OpCode::kDevMap, 0,
                                                 reinterpret_cast<uintptr_t>(&after),
@@ -3627,14 +3554,13 @@ static const char* g_ctl_path = "/dev/consctl";
             abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
                                         reinterpret_cast<uintptr_t>(scmd),
                                         sizeof(scmd) - 1, 0, 96);
-            while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+            (void)ring_call_retry(ring, wr);
             scratch[0] = '\0';
             abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 97);
             rd2.flags = abi::kSqeFlagShm;
             rd2.aux[0] = shm_id;
             rd2.offset = kScratchOff;
-            int32_t rn = abi::kErrAgain;
-            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+            int32_t rn = ring_call_retry(ring, rd2);
             usr::close(ring, dw);
             if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
                 int32_t v = 0;
@@ -3659,8 +3585,7 @@ static const char* g_ctl_path = "/dev/consctl";
             rda.flags = abi::kSqeFlagShm;
             rda.aux[0] = shm_id;
             rda.offset = kScratchOff;
-            int32_t an = abi::kErrAgain;
-            while (an == abi::kErrAgain) an = usr::ring_call(ring, rda);
+            int32_t an = ring_call_retry(ring, rda);
             usr::close(ring, afd);
             if (an >= 17) {
                 size_t ml = 0;
@@ -3716,8 +3641,7 @@ static const char* g_ctl_path = "/dev/consctl";
             wre.flags = abi::kSqeFlagShm;
             wre.aux[0] = shm_id;
             wre.offset = kScratchOff;
-            int32_t wn = abi::kErrAgain;
-            while (wn == abi::kErrAgain) wn = usr::ring_call(ring, wre);
+            int32_t wn = ring_call_retry(ring, wre);
             usr::close(ring, efd);
             tx_ok = (wn == 60);
         }
@@ -3745,14 +3669,13 @@ static const char* g_ctl_path = "/dev/consctl";
             abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
                                         reinterpret_cast<uintptr_t>(scmd),
                                         sizeof(scmd) - 1, 0, 101);
-            while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+            (void)ring_call_retry(ring, wr);
             scratch[0] = '\0';
             abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 102);
             rd2.flags = abi::kSqeFlagShm;
             rd2.aux[0] = shm_id;
             rd2.offset = kScratchOff;
-            int32_t rn = abi::kErrAgain;
-            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+            int32_t rn = ring_call_retry(ring, rd2);
             usr::close(ring, dw);
             if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
                 int32_t v = 0;
@@ -3807,8 +3730,7 @@ static const char* g_ctl_path = "/dev/consctl";
             rdb.aux[0] = shm_id;
             rdb.offset = kScratchOff;
             rdb.aux[1] = 0; // sector 0 (MBR)
-            int32_t bn = abi::kErrAgain;
-            while (bn == abi::kErrAgain) bn = usr::ring_call(ring, rdb);
+            int32_t bn = ring_call_retry(ring, rdb);
             usr::close(ring, rfd);
             const auto* b = reinterpret_cast<const uint8_t*>(scratch);
             mbr_ok = (bn == 512 && b[510] == 0x55u && b[511] == 0xAAu);
@@ -3835,14 +3757,13 @@ static const char* g_ctl_path = "/dev/consctl";
             abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
                                         reinterpret_cast<uintptr_t>(scmd),
                                         sizeof(scmd) - 1, 0, 105);
-            while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+            (void)ring_call_retry(ring, wr);
             scratch[0] = '\0';
             abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 106);
             rd2.flags = abi::kSqeFlagShm;
             rd2.aux[0] = shm_id;
             rd2.offset = kScratchOff;
-            int32_t rn = abi::kErrAgain;
-            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+            int32_t rn = ring_call_retry(ring, rd2);
             usr::close(ring, dw);
             if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
                 int32_t v = 0;
@@ -3866,8 +3787,7 @@ static const char* g_ctl_path = "/dev/consctl";
             rdu.flags = abi::kSqeFlagShm;
             rdu.aux[0] = shm_id;
             rdu.offset = kScratchOff;
-            int32_t un = abi::kErrAgain;
-            while (un == abi::kErrAgain) un = usr::ring_call(ring, rdu);
+            int32_t un = ring_call_retry(ring, rdu);
             usr::close(ring, ufd);
             if (un > 0) {
                 size_t ul = 0;
@@ -3895,14 +3815,13 @@ static const char* g_ctl_path = "/dev/consctl";
             abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
                                         reinterpret_cast<uintptr_t>(role_cmd),
                                         static_cast<uint32_t>(usr::cstr_len(role_cmd)), 0, 105);
-            while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+            (void)ring_call_retry(ring, wr);
             scratch[0] = '\0';
             abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 106);
             rd2.flags = abi::kSqeFlagShm;
             rd2.aux[0] = shm_id;
             rd2.offset = kScratchOff;
-            int32_t rn = abi::kErrAgain;
-            while (rn == abi::kErrAgain) rn = usr::ring_call(ring, rd2);
+            int32_t rn = ring_call_retry(ring, rd2);
             usr::close(ring, dw);
             if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
                 int32_t v = 0;
@@ -3926,8 +3845,7 @@ static const char* g_ctl_path = "/dev/consctl";
             rdd.flags = abi::kSqeFlagShm;
             rdd.aux[0] = shm_id;
             rdd.offset = kScratchOff;
-            int32_t dn = abi::kErrAgain;
-            while (dn == abi::kErrAgain) dn = usr::ring_call(ring, rdd);
+            int32_t dn = ring_call_retry(ring, rdd);
             usr::close(ring, dfd);
             if (dn > 0) {
                 size_t dl = 0;
@@ -4047,8 +3965,7 @@ static const char* g_ctl_path = "/dev/consctl";
             for (size_t i = 0; i < n; ++i) cur_data[i] = left[5 + i];
             cur_data[n] = '\0';
         } else if (starts_with(left, "cat ") && left[4] != '\0') {
-            int32_t cfd = usr::open(ring, left + 4, abi::kOpenRead);
-            while (cfd == abi::kErrAgain) cfd = usr::open(ring, left + 4, abi::kOpenRead);
+            int32_t cfd = open_retry(ring, left + 4, abi::kOpenRead);
             if (cfd >= 0) {
                 char* buf = shm_buf + 2560;
                 buf[0] = '\0';
@@ -4056,7 +3973,7 @@ static const char* g_ctl_path = "/dev/consctl";
                 rd.flags = abi::kSqeFlagShm;
                 rd.aux[0] = shm_id;
                 rd.offset = 2560;
-                while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, rd);
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 52));
                 size_t n = 0;
                 while (n + 1 < sizeof(cur_data) && buf[n] != '\0') { cur_data[n] = buf[n]; ++n; }
@@ -4128,13 +4045,10 @@ static const char* g_ctl_path = "/dev/consctl";
                     size_t bp = usr::append_str(bin_path, 0, kRDirs[d]);
                     bp = usr::append_str(bin_path, bp, rcmd);
                     bin_path[bp] = '\0';
-                    int32_t rstat = abi::kErrAgain;
-                    while (rstat == abi::kErrAgain) {
-                        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(bin_path),
-                                                    static_cast<uint32_t>(bp), 0, 86);
-                        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-                        rstat = usr::ring_call(ring, sq);
-                    }
+                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(bin_path),
+                                                static_cast<uint32_t>(bp), 0, 86);
+                    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+                    int32_t rstat = ring_call_retry(ring, sq);
                     if (rstat == 0 && st.kind == 1 && st.size >= 52 && st.size <= 163840) {
                         sr = 0;
                         is_ext2_bin = (d == 0);
@@ -4144,8 +4058,7 @@ static const char* g_ctl_path = "/dev/consctl";
                 if (sr == 0) {
                     uint8_t* elf_buf = static_cast<uint8_t*>(usr::malloc(st.size));
                     if (elf_buf) {
-                        int32_t efd = abi::kErrAgain;
-                        while (efd == abi::kErrAgain) efd = usr::open(ring, bin_path, abi::kOpenRead);
+                        int32_t efd = open_retry(ring, bin_path, abi::kOpenRead);
                         if (efd >= 0) {
                             size_t off = 0;
                             while (off < st.size) {
@@ -4157,7 +4070,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                 rd.aux[0] = shm_id;
                                 rd.offset = 2560;
                                 rd.aux[1] = off;
-                                while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+                                (void)ring_call_retry(ring, rd);
                                 for (size_t i = 0; i < chunk; ++i) elf_buf[off + i] = static_cast<uint8_t>(shm_buf[2560 + i]);
                                 off += chunk;
                             }
@@ -4195,18 +4108,15 @@ static const char* g_ctl_path = "/dev/consctl";
             char next_data[256]{};
             size_t total = 0;
             for (;;) {
-                int32_t n = abi::kErrAgain;
-                while (n == abi::kErrAgain) {
-                    n = usr::read(ring, p2[0], next_data + total, sizeof(next_data) - 1 - total);
-                }
+                int32_t n = read_retry(ring, p2[0], next_data + total, sizeof(next_data) - 1 - total);
                 if (n <= 0) break;
                 total += static_cast<size_t>(n);
                 if (total + 1 >= sizeof(next_data)) break;
             }
             next_data[total] = '\0';
             usr::close(ring, p2[0]);
-            if (pid1 >= 0) usr::wait(ring, pid1);
-            if (pid2 >= 0) last_rc = usr::wait(ring, pid2);
+            if (pid1 >= 0) wait_retry(ring, pid1);
+            if (pid2 >= 0) last_rc = wait_retry(ring, pid2);
             else last_rc = 127;
 
             for (size_t i = 0; i <= total; ++i) cur_data[i] = next_data[i];
@@ -4273,7 +4183,7 @@ static const char* g_ctl_path = "/dev/consctl";
             g_jobs[jidx].stopped = false;
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid),
                                                0, 0, abi::kSigCont, 95));
-            const int32_t code = usr::wait(ring, pid);
+            const int32_t code = wait_retry(ring, pid);
             job_remove(pid);
             if (pid == g_last_bg_pid) g_last_bg_pid = -1;
             g_last_status = code;
@@ -4314,7 +4224,7 @@ static const char* g_ctl_path = "/dev/consctl";
         }
     } else if (cmd_eq(cmd, "wait") || (starts_with(cmd, "wait ") && cmd[5] != '\0')) {
         const int32_t pid = starts_with(cmd, "wait ") ? static_cast<int32_t>(parse_u32(cmd + 5)) : g_last_bg_pid;
-        const int32_t code = (pid >= 0) ? usr::wait(ring, pid) : -1;
+        const int32_t code = (pid >= 0) ? wait_retry(ring, pid) : -1;
         job_remove(pid);
         if (pid == g_last_bg_pid) g_last_bg_pid = -1;
         pos = 0;
@@ -4365,20 +4275,17 @@ static const char* g_ctl_path = "/dev/consctl";
         dst[di] = '\0';
         size_t copied = 0;
         if (si > 0 && di > 0) {
-            const int32_t sfd = usr::open(ring, src, abi::kOpenRead);
-            const int32_t dfd = usr::open(ring, dst, abi::kOpenWrite | abi::kOpenCreate);
+            const int32_t sfd = open_retry(ring, src, abi::kOpenRead);
+            const int32_t dfd = open_retry(ring, dst, abi::kOpenWrite | abi::kOpenCreate);
             if (sfd >= 0 && dfd >= 0) {
                 const bool is_boot = starts_with(src, "/boot/");
                 size_t total_limit = 163840;
                 if (!is_boot) {
                     abi::StatInfo sst{};
-                    int32_t sr = abi::kErrAgain;
-                    while (sr == abi::kErrAgain) {
-                        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(src),
-                                                    static_cast<uint32_t>(si), 0, 86);
-                        sq.aux[0] = reinterpret_cast<uintptr_t>(&sst);
-                        sr = usr::ring_call(ring, sq);
-                    }
+                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(src),
+                                                static_cast<uint32_t>(si), 0, 86);
+                    sq.aux[0] = reinterpret_cast<uintptr_t>(&sst);
+                    int32_t sr = ring_call_retry(ring, sq);
                     total_limit = (sr == 0) ? sst.size : 0;
                 }
                 while (copied < total_limit) {
@@ -4408,16 +4315,13 @@ static const char* g_ctl_path = "/dev/consctl";
                     wr.aux[0] = shm_id;
                     wr.offset = 2560;
                     wr.aux[1] = copied;
-                    while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                    (void)ring_call_retry(ring, wr);
                     // Sync barrier against fs-srv so SHM buffer isn't overwritten mid-write.
                     abi::StatInfo dst_st{};
-                    int32_t sr = abi::kErrAgain;
-                    while (sr == abi::kErrAgain) {
-                        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(dst),
-                                                    static_cast<uint32_t>(di), 0, 87);
-                        sq.aux[0] = reinterpret_cast<uintptr_t>(&dst_st);
-                        sr = usr::ring_call(ring, sq);
-                    }
+                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(dst),
+                                                static_cast<uint32_t>(di), 0, 87);
+                    sq.aux[0] = reinterpret_cast<uintptr_t>(&dst_st);
+                    (void)ring_call_retry(ring, sq);
                     copied += static_cast<size_t>(n);
                 }
             }
@@ -4441,13 +4345,10 @@ static const char* g_ctl_path = "/dev/consctl";
         const size_t args_len = usr::cstr_len(args);
 
         abi::StatInfo st{};
-        int32_t sr = abi::kErrAgain;
-        while (sr == abi::kErrAgain) {
-            abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
-                                        static_cast<uint32_t>(pi), 0, 86);
-            sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-            sr = usr::ring_call(ring, sq);
-        }
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                    static_cast<uint32_t>(pi), 0, 86);
+        sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+        int32_t sr = ring_call_retry(ring, sq);
         size_t total = (sr == 0 && st.kind == 1) ? st.size : 0;
         const size_t map_len = (total + 4095u) & ~size_t(4095u);
         uint64_t mapped_va = 0;
@@ -4460,7 +4361,7 @@ static const char* g_ctl_path = "/dev/consctl";
         uint8_t* elf_buf = (mapped_va != 0) ? reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va)) : nullptr;
         int32_t exit_code = -1;
         if (elf_buf != nullptr) {
-            const int32_t efd = usr::open(ring, path, abi::kOpenRead);
+            const int32_t efd = open_retry(ring, path, abi::kOpenRead);
             if (efd >= 0) {
                 size_t off = 0;
                 bool read_ok = true;
@@ -4473,8 +4374,7 @@ static const char* g_ctl_path = "/dev/consctl";
                     rd.aux[0] = shm_id;
                     rd.offset = 2560;
                     rd.aux[1] = off;
-                    int32_t rr = abi::kErrAgain;
-                    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+                    int32_t rr = ring_call_retry(ring, rd);
                     if (rr <= 0) { read_ok = false; exit_code = 500 - rr; break; }
                     const size_t got = (static_cast<size_t>(rr) < chunk) ? static_cast<size_t>(rr) : chunk;
                     for (size_t i = 0; i < got; ++i) elf_buf[off + i] = static_cast<uint8_t>(shm_buf[2560 + i]);
@@ -4491,7 +4391,7 @@ static const char* g_ctl_path = "/dev/consctl";
                     const int32_t child = usr::ring_call(ring, sp);
                     if (child >= 0) {
                         sh_set_fg_pid(ring, child);
-                        exit_code = usr::wait(ring, child);
+                        exit_code = wait_retry(ring, child);
                         sh_set_fg_pid(ring, 0);
                     } else exit_code = 1000 + static_cast<int32_t>(elf_buf[0]);
                 }
@@ -4534,7 +4434,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                                                      reinterpret_cast<uintptr_t>(elf_buf),
                                                                      static_cast<uint32_t>(total),
                                                                      2u | abi::kSpawnElfBuf, 88));
-            if (child >= 0) exit_code = usr::wait(ring, child);
+            if (child >= 0) exit_code = wait_retry(ring, child);
         }
         if (elf_buf) usr::free(elf_buf);
         pos = 0;
@@ -4550,14 +4450,11 @@ static const char* g_ctl_path = "/dev/consctl";
     } else if (starts_with(cmd, "stat ") && cmd[5] != '\0') {
         const char* path = cmd + 5;
         abi::StatInfo st{};
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) {
-            abi::Sqe sqe = usr::make_sqe(abi::OpCode::kStat, 0,
-                                         reinterpret_cast<uintptr_t>(path),
-                                         static_cast<uint32_t>(usr::cstr_len(path)), 0, 80);
-            sqe.aux[0] = reinterpret_cast<uintptr_t>(&st);
-            r = usr::ring_call(ring, sqe);
-        }
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kStat, 0,
+                                     reinterpret_cast<uintptr_t>(path),
+                                     static_cast<uint32_t>(usr::cstr_len(path)), 0, 80);
+        sqe.aux[0] = reinterpret_cast<uintptr_t>(&st);
+        int32_t r = ring_call_retry(ring, sqe);
         pos = 0;
         pos = usr::append_str(line, pos, "[sh] stat ");
         pos = usr::append_str(line, pos, path);
@@ -4574,14 +4471,11 @@ static const char* g_ctl_path = "/dev/consctl";
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (starts_with(cmd, "mkdir ") && cmd[6] != '\0') {
         const char* path = cmd + 6;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) {
-            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
                                                    reinterpret_cast<uintptr_t>(path),
                                                    static_cast<uint32_t>(usr::cstr_len(path)), 0, 81));
-        }
     } else if (starts_with(cmd, "rm ") && cmd[3] != '\0') {
-        usr::unlink(ring, cmd + 3);
+        unlink_retry(ring, cmd + 3);
     } else if (cmd_eq(cmd, "echo hello tmpfs > /tmp/note")) {
         write_path(ring, shm_id, shm_buf, "/tmp/note", "hello from planB tmpfs!");
     } else if (cmd_eq(cmd, "ping 10.0.2.2")) {
@@ -4596,7 +4490,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                                                  sizeof(kMod) - 1,
                                                                  2u | abi::kSpawnCore1, 89));
         int32_t exit_code = -1;
-        if (child >= 0) exit_code = usr::wait(ring, child);
+        if (child >= 0) exit_code = wait_retry(ring, child);
         pos = 0;
         pos = usr::append_str(line, pos, (exit_code == 0) ? "[sh] smp_spawn OK (tid=" : "[sh] smp_spawn FAIL (tid=");
         pos = usr::append_uint(line, pos, static_cast<uint64_t>(child >= 0 ? child : 0));
@@ -4620,17 +4514,14 @@ static const char* g_ctl_path = "/dev/consctl";
         char rx[64]{};
         size_t total = 0;
         for (;;) {
-            int32_t n = abi::kErrAgain;
-            while (n == abi::kErrAgain) {
-                n = usr::read(ring, p[0], rx + total, sizeof(rx) - 1 - total);
-            }
+            int32_t n = read_retry(ring, p[0], rx + total, sizeof(rx) - 1 - total);
             if (n <= 0) break;
             total += static_cast<size_t>(n);
             if (total + 1 >= sizeof(rx)) break;
         }
         rx[total] = '\0';
         usr::close(ring, p[0]);
-        const int32_t ec = (child >= 0) ? usr::wait(ring, child) : -1;
+        const int32_t ec = (child >= 0) ? wait_retry(ring, child) : -1;
         pos = 0;
         pos = usr::append_str(line, pos, (ec == 0 && cmd_eq(rx, kMsg))
                                          ? "[sh] smp_xcore_pipe OK (rx=" : "[sh] smp_xcore_pipe FAIL (rx=");
@@ -4645,11 +4536,11 @@ static const char* g_ctl_path = "/dev/consctl";
         const int32_t c1 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                               reinterpret_cast<uintptr_t>(kMod),
                                                               sizeof(kMod) - 1, 7u, 91));
-        const int32_t rc1 = (c1 >= 0) ? usr::wait(ring, c1) : -1;
+        const int32_t rc1 = (c1 >= 0) ? wait_retry(ring, c1) : -1;
         const int32_t c2 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                               reinterpret_cast<uintptr_t>(kMod),
                                                               sizeof(kMod) - 1, 8u, 92));
-        const int32_t rc2 = (c2 >= 0) ? usr::wait(ring, c2) : -1;
+        const int32_t rc2 = (c2 >= 0) ? wait_retry(ring, c2) : -1;
         pos = 0;
         if (rc1 >= 128 && rc2 >= 128) {
             pos = usr::append_str(line, pos, "[sh] vm_wx OK (wx=EPERM ro_fault=");
@@ -4695,8 +4586,8 @@ static const char* g_ctl_path = "/dev/consctl";
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 159));
             __atomic_store_n(&st.go, 1u, __ATOMIC_RELEASE);
             woke = usr::futex_wake(ring, &st.go, 2u);
-            if (t1 >= 0) rc1 = usr::wait(ring, t1);
-            if (t2 >= 0) rc2 = usr::wait(ring, t2);
+            if (t1 >= 0) rc1 = wait_retry(ring, t1);
+            if (t2 >= 0) rc2 = wait_retry(ring, t2);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk1), 4096, 0, 160));
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(stk2), 4096, 0, 161));
         }
@@ -4751,7 +4642,7 @@ static const char* g_ctl_path = "/dev/consctl";
         sh_print(ring, cons_fd, shm_id, shm_buf, resp);
         sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
     } else if (starts_with(cmd, "touch ") && cmd[6] != '\0') {
-        const int32_t fd = usr::open(ring, cmd + 6, abi::kOpenWrite | abi::kOpenCreate);
+        const int32_t fd = open_retry(ring, cmd + 6, abi::kOpenWrite | abi::kOpenCreate);
         if (fd >= 0) usr::close(ring, fd);
         sh_print(ring, cons_fd, shm_id, shm_buf, fd >= 0 ? "[sh] touch OK\n" : "[sh] touch FAIL\n");
     } else if (cmd_eq(cmd, "id")) {
@@ -4827,13 +4718,10 @@ static const char* g_ctl_path = "/dev/consctl";
             else if (cmd_eq(toks[0], "-z")) cond = (toks[1][0] == '\0');
             else if (cmd_eq(toks[0], "-f") || cmd_eq(toks[0], "-d") || cmd_eq(toks[0], "-e")) {
                 abi::StatInfo st{};
-                int32_t sr = abi::kErrAgain;
-                while (sr == abi::kErrAgain) {
-                    abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(toks[1]),
-                                                static_cast<uint32_t>(usr::cstr_len(toks[1])), 0, 204);
-                    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-                    sr = usr::ring_call(ring, sq);
-                }
+                abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(toks[1]),
+                                            static_cast<uint32_t>(usr::cstr_len(toks[1])), 0, 204);
+                sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+                int32_t sr = ring_call_retry(ring, sq);
                 if (sr == 0) {
                     if (cmd_eq(toks[0], "-f")) cond = (st.kind == 1);
                     else if (cmd_eq(toks[0], "-d")) cond = (st.kind == 2);
@@ -4970,7 +4858,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                                                  5u | abi::kSpawnNoCaps, 82));
         int32_t exit_code = -1;
         if (child >= 0) {
-            exit_code = usr::wait(ring, child);
+            exit_code = wait_retry(ring, child);
         }
         pos = 0;
         pos = usr::append_str(line, pos, (exit_code == 0)
@@ -5016,7 +4904,7 @@ static const char* g_ctl_path = "/dev/consctl";
     } else if (cmd_eq(cmd, "faulttest")) {
         const int32_t cid = usr::spawn(ring, "hello", 1);
         if (cid >= 0) {
-            const int32_t code = usr::wait(ring, cid);
+            const int32_t code = wait_retry(ring, cid);
             pos = 0;
             pos = usr::append_str(line, pos, "[sh] fault_child reaped (exit=");
             pos = usr::append_uint(line, pos, static_cast<uint64_t>(code));
@@ -5032,8 +4920,8 @@ static const char* g_ctl_path = "/dev/consctl";
         write_path(ring, shm_id, shm_buf, "/fs/alpha.txt", "alpha-block-data");
         write_path(ring, shm_id, shm_buf, "/fs/beta.txt", "beta-block-data");
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/beta.txt");
-        const int32_t ur = usr::unlink(ring, "/fs/alpha.txt");
-        const int32_t after = usr::open(ring, "/fs/alpha.txt", abi::kOpenRead);
+        const int32_t ur = unlink_retry(ring, "/fs/alpha.txt");
+        const int32_t after = open_retry(ring, "/fs/alpha.txt", abi::kOpenRead);
         if (ur == 0 && after == abi::kErrNoEnt) {
             sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] vfs_unlink OK (alpha=ENOENT)\n");
         }
@@ -5043,7 +4931,7 @@ static const char* g_ctl_path = "/dev/consctl";
         for (int i = 0; i < 12; ++i) {
             const int32_t cid = usr::spawn(ring, "hello", 2);
             if (cid < 0) break;
-            if (usr::wait(ring, cid) == 0) ++reaped;
+            if (wait_retry(ring, cid) == 0) ++reaped;
         }
         void* p = usr::map_pages(ring, 4096);
         const int32_t unmap_ok = p
@@ -5167,13 +5055,10 @@ static const char* g_ctl_path = "/dev/consctl";
         const int32_t hpid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                                 reinterpret_cast<uintptr_t>(kMod),
                                                                 sizeof(kMod) - 1, 0, 96));
-        int32_t sr = abi::kErrAgain;
-        while (sr == abi::kErrAgain) {
-            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
-        }
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
         auto http_get = [&](const char* req, char* out, size_t cap) {
             out[0] = '\0';
-            const int32_t cl = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+            const int32_t cl = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
             if (cl < 0) return;
             char* s = shm_buf + 2560;
             s[0] = '\0';
@@ -5181,7 +5066,7 @@ static const char* g_ctl_path = "/dev/consctl";
             rd.flags = abi::kSqeFlagShm;
             rd.aux[0] = shm_id;
             rd.offset = 2560;
-            while (usr::ring_call(ring, rd) == abi::kErrAgain) {}
+            (void)ring_call_retry(ring, rd);
             const uint32_t cid = parse_u32(s);
             char p[48];
             auto mkp = [&](const char* leaf) {
@@ -5193,36 +5078,33 @@ static const char* g_ctl_path = "/dev/consctl";
                 p[k] = '\0';
             };
             mkp("ctl");
-            const int32_t ctl = usr::open(ring, p, abi::kOpenWrite);
+            const int32_t ctl = open_retry(ring, p, abi::kOpenWrite);
             if (ctl >= 0) {
                 static constexpr char kConn[] = "connect 127.0.0.1!8081";
                 abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl),
                                             reinterpret_cast<uintptr_t>(kConn), sizeof(kConn) - 1, 0, 96);
-                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, wr);
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ctl), 0, 0, 0, 96));
             }
             mkp("data");
-            const int32_t dat = usr::open(ring, p, abi::kOpenRead | abi::kOpenWrite);
+            const int32_t dat = open_retry(ring, p, abi::kOpenRead | abi::kOpenWrite);
             if (dat >= 0) {
                 const size_t rlen = usr::cstr_len(req);
                 abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dat),
                                             reinterpret_cast<uintptr_t>(req), static_cast<uint32_t>(rlen), 0, 96);
-                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, wr);
                 for (uint32_t tries = 0; tries < 25; ++tries) {
                     s[0] = '\0';
                     abi::Sqe drd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dat), 0, static_cast<uint32_t>(cap - 1), 0, 96);
                     drd.flags = abi::kSqeFlagShm;
                     drd.aux[0] = shm_id;
                     drd.offset = 2560;
-                    while (usr::ring_call(ring, drd) == abi::kErrAgain) {}
+                    (void)ring_call_retry(ring, drd);
                     if (s[0] != '\0') break;
                     if (tries < 15) {
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 96));
                     } else {
-                        int32_t ws = abi::kErrAgain;
-                        while (ws == abi::kErrAgain) {
-                            ws = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 96));
-                        }
+                        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 96));
                     }
                 }
                 size_t k = 0;
@@ -5231,12 +5113,12 @@ static const char* g_ctl_path = "/dev/consctl";
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dat), 0, 0, 0, 96));
             }
             mkp("ctl");
-            const int32_t ctl2 = usr::open(ring, p, abi::kOpenWrite);
+            const int32_t ctl2 = open_retry(ring, p, abi::kOpenWrite);
             if (ctl2 >= 0) {
                 static constexpr char kCl[] = "close";
                 abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl2),
                                             reinterpret_cast<uintptr_t>(kCl), sizeof(kCl) - 1, 0, 96);
-                while (usr::ring_call(ring, wr) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, wr);
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ctl2), 0, 0, 0, 96));
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cl), 0, 0, 0, 96));
@@ -5251,24 +5133,18 @@ static const char* g_ctl_path = "/dev/consctl";
         for (uint32_t attempt = 0; attempt < 6; ++attempt) {
             http_get("GET /proc/meminfo HTTP/1.1\r\n\r\n", r1, sizeof(r1));
             if (starts_with(r1, "HTTP/1.1")) break;
-            int32_t ws = abi::kErrAgain;
-            while (ws == abi::kErrAgain) {
-                ws = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
-            }
+            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
         }
         for (uint32_t attempt = 0; attempt < 3; ++attempt) {
             http_get("GET /fs/persist HTTP/1.1\r\n\r\n", r2, sizeof(r2));
             if (starts_with(r2, "HTTP/1.1")) break;
-            int32_t ws = abi::kErrAgain;
-            while (ws == abi::kErrAgain) {
-                ws = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
-            }
+            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
         }
         http_get("GET /quit HTTP/1.1\r\n\r\n", r3, sizeof(r3));
         if (!starts_with(r3, "HTTP/1.1") && hpid >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(hpid), 0, 0, 0, 96));
         }
-        const int32_t hexit = (hpid >= 0) ? usr::wait(ring, hpid) : -1;
+        const int32_t hexit = (hpid >= 0) ? wait_retry(ring, hpid) : -1;
         const bool ok1 = starts_with(r1, "HTTP/1.1 200 OK") && has_sub(r1, "free_pages=");
         const bool ok2 = starts_with(r2, "HTTP/1.1 200 OK") && has_sub(r2, "persistent-disk-ok");
         pos = 0;
@@ -5373,36 +5249,33 @@ static const char* g_ctl_path = "/dev/consctl";
             fgcmd[fp] = '\0';
             ctl_write(fgcmd);
             ctl_write("ctrlc");
-            sig_exit = usr::wait(ring, child);
+            sig_exit = wait_retry(ring, child);
             ctl_write("fg 0");
         }
         // 4. Interactive line editing over /dev/pts/0: Up-arrow history + Left-arrow edit + Tab completion.
         bool lineedit_ok = false;
         char e1_dbg[64]{}, e2_dbg[64]{};
         {
-            int32_t pm = usr::p9_open(ring, "/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite);
-            while (pm == abi::kErrAgain) pm = usr::p9_open(ring, "/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite);
-            int32_t ps = usr::p9_open(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite);
-            while (ps == abi::kErrAgain) ps = usr::p9_open(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite);
-            int32_t pc = usr::p9_open(ring, "/dev/pts/0/ctl", abi::kOpenWrite);
-            while (pc == abi::kErrAgain) pc = usr::p9_open(ring, "/dev/pts/0/ctl", abi::kOpenWrite);
+            int32_t pm = open_retry(ring, "/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite);
+            int32_t ps = open_retry(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite);
+            int32_t pc = open_retry(ring, "/dev/pts/0/ctl", abi::kOpenWrite);
             if (pm >= 0 && ps >= 0 && pc >= 0) {
                 static constexpr char kRst[] = "reset";
-                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pc),
-                                                          reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 98)) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pc),
+                                                          reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 98));
                 static constexpr char kTabSeq[] = "hist\t\n";
-                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
-                                                          reinterpret_cast<uintptr_t>(kTabSeq), sizeof(kTabSeq) - 1, 0, 98)) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
+                                                          reinterpret_cast<uintptr_t>(kTabSeq), sizeof(kTabSeq) - 1, 0, 98));
                 read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e1_dbg, sizeof(e1_dbg));
 
                 record_history("hi");
                 static constexpr char kHistSeq[] = "\x1b[A\x1b[D!\n";
-                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
-                                                          reinterpret_cast<uintptr_t>(kHistSeq), sizeof(kHistSeq) - 1, 0, 98)) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
+                                                          reinterpret_cast<uintptr_t>(kHistSeq), sizeof(kHistSeq) - 1, 0, 98));
                 read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e2_dbg, sizeof(e2_dbg));
                 lineedit_ok = cmd_eq(e1_dbg, "history") && cmd_eq(e2_dbg, "h!i");
-                while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pc),
-                                                          reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 98)) == abi::kErrAgain) {}
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pc),
+                                                          reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 98));
             }
             if (pc >= 0) usr::close(ring, pc);
             if (ps >= 0) usr::close(ring, ps);
@@ -5439,14 +5312,11 @@ static const char* g_ctl_path = "/dev/consctl";
         dst[di] = '\0';
         int32_t r = abi::kErrInval;
         if (si > 0 && di > 0) {
-            r = abi::kErrAgain;
-            while (r == abi::kErrAgain) {
-                abi::Sqe sq = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(src),
-                                            static_cast<uint32_t>(si), 0, 95);
-                sq.aux[0] = reinterpret_cast<uintptr_t>(dst);
-                sq.aux[1] = di;
-                r = usr::ring_call(ring, sq);
-            }
+            abi::Sqe sq = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(src),
+                                        static_cast<uint32_t>(si), 0, 95);
+            sq.aux[0] = reinterpret_cast<uintptr_t>(dst);
+            sq.aux[1] = di;
+            r = ring_call_retry(ring, sq);
         }
         pos = 0;
         pos = usr::append_str(line, pos, r == 0 ? "[sh] mv OK\n" : "[sh] mv FAIL\n");
@@ -5479,11 +5349,8 @@ static const char* g_ctl_path = "/dev/consctl";
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/cwd");
     } else if (starts_with(cmd, "cd ") && cmd[3] != '\0') {
         const char* dir = cmd + 3;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) {
-            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kChdir, 0, reinterpret_cast<uintptr_t>(dir),
+        int32_t r = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kChdir, 0, reinterpret_cast<uintptr_t>(dir),
                                                    static_cast<uint32_t>(usr::cstr_len(dir)), 0, 95));
-        }
         if (r < 0) {
             pos = 0;
             pos = usr::append_str(line, pos, "[sh] cd: ");
@@ -5499,10 +5366,7 @@ static const char* g_ctl_path = "/dev/consctl";
         const uint32_t ms = parse_u32(cmd + 6);
         uint64_t t0 = 0, t1 = 0;
         usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) {
-            r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 94));
-        }
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 94));
         usr::p9_read(ring, ticks_fd, &t1, sizeof(t1));
         pos = 0;
         pos = usr::append_str(line, pos, "[sh] sleep ");
@@ -5572,10 +5436,7 @@ static const char* g_ctl_path = "/dev/consctl";
         uint32_t crashed_pid = 0;
         uint32_t crashed_code = 0;
         for (uint32_t tries = 0; tries < 16; ++tries) {
-            int32_t packed = abi::kErrAgain;
-            while (packed == abi::kErrAgain) {
-                packed = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, 0, 99));
-            }
+            int32_t packed = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, 0, 0, 0, 0, 99));
             if (packed > 0) {
                 const uint32_t tid = static_cast<uint32_t>(packed) >> 16;
                 const uint32_t code = static_cast<uint32_t>(packed) & 0xFFFFu;
@@ -5656,12 +5517,12 @@ static const char* g_ctl_path = "/dev/consctl";
         };
 
         int32_t tcp_clone = abi::kErrNoEnt;
-        while (tcp_clone < 0) tcp_clone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        while (tcp_clone < 0) tcp_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
         char cid[16]{};
         shm_rd(tcp_clone, cid, sizeof(cid));
-        int32_t tcp_ctl = usr::open(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t tcp_ctl = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(tcp_ctl, "connect 127.0.0.1!80");
-        int32_t tcp_data = usr::open(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t tcp_data = open_retry(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(tcp_data, "GET / HTTP/1.0\r\n\r\n");
         char http_rx[64]{};
         shm_rd(tcp_data, http_rx, sizeof(http_rx));
@@ -5670,12 +5531,12 @@ static const char* g_ctl_path = "/dev/consctl";
         cl_fd(tcp_ctl);
         cl_fd(tcp_clone);
 
-        int32_t udp_clone = usr::open(ring, "/net/udp/clone", abi::kOpenRead);
+        int32_t udp_clone = open_retry(ring, "/net/udp/clone", abi::kOpenRead);
         char ucid[16]{};
         shm_rd(udp_clone, ucid, sizeof(ucid));
-        int32_t udp_ctl = usr::open(ring, "/net/udp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t udp_ctl = open_retry(ring, "/net/udp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(udp_ctl, "connect 127.0.0.1!9000");
-        int32_t udp_data = usr::open(ring, "/net/udp/0/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t udp_data = open_retry(ring, "/net/udp/0/data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(udp_data, "hello-udp-clone");
         char udp_rx[48]{};
         shm_rd(udp_data, udp_rx, sizeof(udp_rx));
@@ -5683,12 +5544,12 @@ static const char* g_ctl_path = "/dev/consctl";
         cl_fd(udp_ctl);
         cl_fd(udp_clone);
 
-        int32_t w_clone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        int32_t w_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
         char wcid[16]{};
         shm_rd(w_clone, wcid, sizeof(wcid));
-        int32_t w_ctl = usr::open(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t w_ctl = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(w_ctl, "connect 10.0.2.2!80");
-        int32_t w_data = usr::open(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t w_data = open_retry(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(w_data, "GET / HTTP/1.0");
         char wctl_st[64]{};
         shm_rd(w_ctl, wctl_st, sizeof(wctl_st));
@@ -5708,27 +5569,27 @@ static const char* g_ctl_path = "/dev/consctl";
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
 
         // Plan 9 TCP server socket test: announce 8080 -> connect 127.0.0.1!8080 -> listen -> data exchange.
-        int32_t l_clone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        int32_t l_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
         char lcid[16]{};
         shm_rd(l_clone, lcid, sizeof(lcid));
-        int32_t l_ctl = usr::open(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t l_ctl = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(l_ctl, "announce 8080");
         cl_fd(l_ctl);
 
-        int32_t c_clone = usr::open(ring, "/net/tcp/clone", abi::kOpenRead);
+        int32_t c_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
         char ccid[16]{};
         shm_rd(c_clone, ccid, sizeof(ccid));
-        int32_t c_ctl = usr::open(ring, "/net/tcp/1/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t c_ctl = open_retry(ring, "/net/tcp/1/ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(c_ctl, "connect 127.0.0.1!8080");
         cl_fd(c_ctl);
 
-        int32_t l_lis = usr::open(ring, "/net/tcp/0/listen", abi::kOpenRead);
+        int32_t l_lis = open_retry(ring, "/net/tcp/0/listen", abi::kOpenRead);
         char acc_id[16]{};
         shm_rd(l_lis, acc_id, sizeof(acc_id));
         cl_fd(l_lis);
 
-        int32_t c_data = usr::open(ring, "/net/tcp/1/data", abi::kOpenRead | abi::kOpenWrite);
-        int32_t a_data = usr::open(ring, "/net/tcp/2/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t c_data = open_retry(ring, "/net/tcp/1/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t a_data = open_retry(ring, "/net/tcp/2/data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(c_data, "ping-server");
         char srv_rx[32]{};
         shm_rd(a_data, srv_rx, sizeof(srv_rx));
@@ -5737,13 +5598,13 @@ static const char* g_ctl_path = "/dev/consctl";
         shm_rd(c_data, cli_rx, sizeof(cli_rx));
         cl_fd(a_data);
         cl_fd(c_data);
-        int32_t a_ctl = usr::open(ring, "/net/tcp/2/ctl", abi::kOpenWrite);
+        int32_t a_ctl = open_retry(ring, "/net/tcp/2/ctl", abi::kOpenWrite);
         wr_str(a_ctl, "close");
         cl_fd(a_ctl);
-        int32_t c_ctl2 = usr::open(ring, "/net/tcp/1/ctl", abi::kOpenWrite);
+        int32_t c_ctl2 = open_retry(ring, "/net/tcp/1/ctl", abi::kOpenWrite);
         wr_str(c_ctl2, "close");
         cl_fd(c_ctl2);
-        int32_t l_ctl2 = usr::open(ring, "/net/tcp/0/ctl", abi::kOpenWrite);
+        int32_t l_ctl2 = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenWrite);
         wr_str(l_ctl2, "close");
         cl_fd(l_ctl2);
         cl_fd(c_clone);
@@ -5762,31 +5623,24 @@ static const char* g_ctl_path = "/dev/consctl";
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "fstest")) {
         auto call_mkdir = [&](const char* path) -> int32_t {
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) {
-                r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
+            int32_t r = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
                                                        reinterpret_cast<uintptr_t>(path),
                                                        static_cast<uint32_t>(usr::cstr_len(path)), 0, 70));
-            }
             return r;
         };
         auto call_stat = [&](const char* path, abi::StatInfo* st) -> int32_t {
-            int32_t r = abi::kErrAgain;
-            while (r == abi::kErrAgain) {
-                abi::Sqe sqe = usr::make_sqe(abi::OpCode::kStat, 0,
-                                             reinterpret_cast<uintptr_t>(path),
-                                             static_cast<uint32_t>(usr::cstr_len(path)), 0, 71);
-                sqe.aux[0] = reinterpret_cast<uintptr_t>(st);
-                r = usr::ring_call(ring, sqe);
-            }
-            return r;
+            abi::Sqe sqe = usr::make_sqe(abi::OpCode::kStat, 0,
+                                         reinterpret_cast<uintptr_t>(path),
+                                         static_cast<uint32_t>(usr::cstr_len(path)), 0, 71);
+            sqe.aux[0] = reinterpret_cast<uintptr_t>(st);
+            return ring_call_retry(ring, sqe);
         };
 
         call_mkdir("/fs/sub");
         abi::StatInfo dir_st{};
         call_stat("/fs/sub", &dir_st);
 
-        int32_t wfd = usr::open(ring, "/fs/sub/big", abi::kOpenWrite | abi::kOpenCreate);
+        int32_t wfd = open_retry(ring, "/fs/sub/big", abi::kOpenWrite | abi::kOpenCreate);
         for (size_t i = 0; i < 1200; ++i) shm_buf[2048 + i] = 'x';
         shm_buf[2048 + 0] = 'A';
         shm_buf[2048 + 600] = 'B';
@@ -5801,7 +5655,7 @@ static const char* g_ctl_path = "/dev/consctl";
         abi::StatInfo file_st{};
         call_stat("/fs/sub/big", &file_st);
 
-        int32_t rfd = usr::open(ring, "/fs/sub/big", abi::kOpenRead);
+        int32_t rfd = open_retry(ring, "/fs/sub/big", abi::kOpenRead);
         for (size_t i = 0; i < 1200; ++i) shm_buf[2048 + i] = 0;
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0, 1200, 0, 74);
         rd.flags = abi::kSqeFlagShm;
@@ -5814,7 +5668,7 @@ static const char* g_ctl_path = "/dev/consctl";
                               file_st.blocks == 3 && shm_buf[2048] == 'A' &&
                               shm_buf[2048 + 600] == 'B' && shm_buf[2048 + 1199] == 'Z');
 
-        int32_t cfd = usr::open(ring, "/fs/cache", abi::kOpenRead);
+        int32_t cfd = open_retry(ring, "/fs/cache", abi::kOpenRead);
         shm_buf[2560] = '\0';
         abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, 48, 0, 76);
         crd.flags = abi::kSqeFlagShm;
@@ -5992,13 +5846,12 @@ static const char* g_ctl_path = "/dev/consctl";
             char val[96]{};
             size_t val_len = 0;
             if (in_path) {
-                const int32_t ifd = usr::open(ring, in_path, abi::kOpenRead);
+                const int32_t ifd = open_retry(ring, in_path, abi::kOpenRead);
                 if (ifd >= 0) {
                     shm_buf[2560] = '\0';
                     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ifd), 0, sizeof(val) - 1, 0, 265);
                     rd.flags = abi::kSqeFlagShm; rd.aux[0] = shm_id; rd.offset = 2560;
-                    int32_t rr = abi::kErrAgain;
-                    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+                    (void)ring_call_retry(ring, rd);
                     usr::close(ring, ifd);
                     for (size_t k = 0; shm_buf[2560 + k] != '\0' && shm_buf[2560 + k] != '\n' &&
                                        shm_buf[2560 + k] != '\r' && val_len + 1 < sizeof(val); ++k) {
@@ -6009,8 +5862,7 @@ static const char* g_ctl_path = "/dev/consctl";
                 while (val_len + 1 < sizeof(val)) {
                     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 1, 0, 266);
                     rd.flags = abi::kSqeFlagShm; rd.aux[0] = shm_id; rd.offset = 2560;
-                    int32_t rr = abi::kErrAgain;
-                    while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+                    int32_t rr = ring_call_retry(ring, rd);
                     if (rr <= 0) break;
                     char c = shm_buf[2560];
                     if (c == '\n' || c == '\r') break;
@@ -6451,7 +6303,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
     if (starts_with(argp, "--pty ") && argp[6] != '\0') {
-        const int32_t pfd = usr::open(ring, argp + 6, abi::kOpenRead | abi::kOpenWrite);
+        const int32_t pfd = open_retry(ring, argp + 6, abi::kOpenRead | abi::kOpenWrite);
         if (pfd >= 0) {
             usr::close(ring, cons_fd);
             cons_fd = pfd;
@@ -6541,10 +6393,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (int tries = 0; tries < 600; ++tries) {
         const int32_t mfd = usr::p9_open(ring, "/net/mac", abi::kOpenRead);
         if (mfd >= 0) { usr::close(ring, mfd); break; }
-        int32_t sr = abi::kErrAgain;
-        while (sr == abi::kErrAgain) {
-            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 15));
-        }
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 15));
     }
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/mac");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /net/dhcp");
@@ -6612,7 +6461,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "captest");
 
     // Exercise cons-srv RX line ring buffer (/dev/consctl inject -> /dev/cons read -> sh parser).
-    const int32_t ctl_fd = usr::open(ring, "/dev/consctl", abi::kOpenWrite);
+    const int32_t ctl_fd = open_retry(ring, "/dev/consctl", abi::kOpenWrite);
     if (ctl_fd >= 0) {
         static constexpr char kInj[] = "inject stat /fs/sub\n";
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),

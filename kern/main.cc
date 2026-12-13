@@ -212,6 +212,17 @@ bool str_eq(const char* a, size_t a_len, const char* b) {
     return i == a_len && b[i] == '\0';
 }
 
+bool str_starts_with(const char* s, size_t s_len, const char* prefix) {
+    size_t i = 0;
+    while (prefix[i] != '\0') {
+        if (i >= s_len || s[i] != prefix[i]) return false;
+        ++i;
+    }
+    return true;
+}
+
+constexpr uint64_t kIpcReplyTimeoutTicks = 500u; // 5 seconds at 100 Hz
+
 // Capability bits enforced by the microkernel (exported in abi::CapBits).
 constexpr uint32_t kCapConsole = abi::kCapConsole;
 constexpr uint32_t kCapServer  = abi::kCapServer;
@@ -597,6 +608,15 @@ struct ServiceEndpoint {
     uint32_t tail;
 };
 
+bool service_is_streaming(const ServiceEndpoint& svc) {
+    return str_eq(svc.path, svc.path_len, "/dev/cons") ||
+           str_starts_with(svc.path, svc.path_len, "/dev/tty") ||
+           str_starts_with(svc.path, svc.path_len, "/dev/hid") ||
+           str_starts_with(svc.path, svc.path_len, "/dev/pty") ||
+           str_eq(svc.path, svc.path_len, "/net") ||
+           str_starts_with(svc.path, svc.path_len, "/net/");
+}
+
 struct Task {
     hal::TaskContext ctx;
     hal::AspaceId aspace;
@@ -633,6 +653,7 @@ struct Task {
     int32_t blocked_pipe_idx;
     uint8_t blocked_pipe_dir; // 1 = read, 2 = write
     bool blocked_needs_reply;
+    uint64_t blocked_deadline_ticks;
     bool blocked_xcore;
     bool pending_ipc_done;
     int32_t pending_ipc_status;
@@ -818,6 +839,7 @@ void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_own
                     if (g_tasks[i].batch_done == g_tasks[i].batch_count) {
                         g_tasks[i].state = TaskState::kRunnable;
                         g_tasks[i].blocked_req_owner = 0;
+                        g_tasks[i].blocked_deadline_ticks = 0;
                         g_tasks[i].batch_ready = true;
                         g_handoff_target = i;
                     }
@@ -831,6 +853,7 @@ void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_own
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_req_id = 0;
             g_tasks[i].blocked_req_owner = 0;
+            g_tasks[i].blocked_deadline_ticks = 0;
             g_tasks[i].blocked_xcore = false;
             g_handoff_target = i;
             if (g_tasks[i].blocked_needs_reply) {
@@ -1516,6 +1539,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
+        t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
         t->pending_ipc_done = false;
         t->pending_ipc_svc = static_cast<uint8_t>(best_svc);
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kOpen);
@@ -1740,6 +1764,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     t->blocked_req_id = msg.req_id;
     t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
     t->blocked_needs_reply = true;
+    t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
     t->pending_ipc_done = false;
     t->pending_ipc_op = static_cast<uint8_t>(op);
     *should_resched = true;
@@ -1815,6 +1840,7 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     t->blocked_req_id = msg.req_id;
     t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
     t->blocked_needs_reply = true;
+    t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
     t->pending_ipc_done = false;
     t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRename);
     *should_resched = true;
@@ -2132,6 +2158,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             t->blocked_req_id = msg.req_id;
             t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
             t->blocked_needs_reply = true;
+            t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
             t->blocked_xcore = (svc.remote_cpu != 0);
             t->pending_ipc_done = false;
             t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
@@ -2168,6 +2195,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
+        t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
@@ -2833,8 +2861,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             .reserved = 0,
         });
         g_hal->ipi_send(g_sec_cpu_id);
-        while (abi::atomic_load_acq(&g_c0_remote_reply_seq) == prev_seq) {
+        for (uint32_t spin = 0; spin < 50000000u && abi::atomic_load_acq(&g_c0_remote_reply_seq) == prev_seq; ++spin) {
             c0_drain_ic_ring();
+            asm volatile("" ::: "memory");
+        }
+        if (abi::atomic_load_acq(&g_c0_remote_reply_seq) == prev_seq) {
+            return abi::kErrTimedOut;
         }
         const uint32_t val = g_c0_remote_reply_val;
         if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &val, sizeof(uint32_t))) {
@@ -2884,6 +2916,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
+        t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRead);
@@ -3156,6 +3189,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -2;
         t->blocked_req_id = 0;
+        t->blocked_deadline_ticks = 0;
         return abi::kErrAgain;
     }
     if (sqe.handle >= kMaxServices || !g_services[sqe.handle].active) {
@@ -3169,6 +3203,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = static_cast<int32_t>(sqe.handle);
         t->blocked_req_id = 0;
+        t->blocked_deadline_ticks = 0;
         return abi::kErrAgain;
     }
     abi::IpcMsg msg = svc.queue[svc.head % kServiceQueueCap];
@@ -4092,6 +4127,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.blocked_wait_tid = -1;
     t.blocked_irq = -1;
     t.blocked_needs_reply = false;
+    t.blocked_deadline_ticks = 0;
     t.blocked_xcore = false;
     t.pending_ipc_done = false;
     t.pending_ipc_status = 0;
@@ -4319,8 +4355,11 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         args_buf[args_len] = '\0';
     }
     uint32_t new_id = g_next_task_id;
-    while (find_task_by_id(new_id) != nullptr ||
-           (g_c1.task_count >= 2 && g_c1.tasks[1].id == new_id && g_c1.tasks[1].state != TaskState::kExited)) {
+    for (size_t probe = 0; probe < kMaxTasks + 4u; ++probe) {
+        if (find_task_by_id(new_id) == nullptr &&
+            !(g_c1.task_count >= 2 && g_c1.tasks[1].id == new_id && g_c1.tasks[1].state != TaskState::kExited)) {
+            break;
+        }
         ++new_id;
     }
     const bool spawn_srv = (sqe.op_flags & abi::kSpawnServer) != 0;
@@ -4565,11 +4604,13 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
             ct.batch_done = ct.batch_count;
             ct.batch_ready = true;
             ct.blocked_req_owner = 0;
+            ct.blocked_deadline_ticks = 0;
             ct.state = TaskState::kRunnable;
         } else if (ct.blocked_req_id != 0) {
             ct.state = TaskState::kRunnable;
             ct.blocked_req_id = 0;
             ct.blocked_req_owner = 0;
+            ct.blocked_deadline_ticks = 0;
             ct.blocked_xcore = false;
             if (ct.blocked_needs_reply) {
                 ct.blocked_needs_reply = false;
@@ -4602,6 +4643,12 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
             if (t.state == TaskState::kExited) return abi::kErrOk;
             cleanup_task_services(static_cast<uint32_t>(i), false);
             close_task_fds(t);
+            t.blocked_needs_reply = false;
+            t.blocked_deadline_ticks = 0;
+            t.blocked_req_id = 0;
+            t.blocked_req_owner = 0;
+            t.blocked_xcore = false;
+            t.blocked_svc_idx = -1;
             t.exit_code = 137;
             t.state = TaskState::kExited;
             wake_task_waiters(t.id);
@@ -4654,6 +4701,32 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
             t.blocked_pipe_idx = -1;
             t.blocked_wait_tid = -1;
             t.blocked_futex_va = 0;
+            t.blocked_svc_idx = -1;
+            if (t.blocked_needs_reply) {
+                t.blocked_needs_reply = false;
+                t.blocked_deadline_ticks = 0;
+                t.blocked_req_id = 0;
+                t.blocked_req_owner = 0;
+                t.blocked_xcore = false;
+                t.pending_ipc_done = true;
+                t.pending_ipc_status = abi::kErrReset;
+            } else if (t.batch_count > 0) {
+                for (uint8_t k = 0; k < t.batch_count; ++k) {
+                    if (t.batch_req_ids[k] != 0) {
+                        t.batch_results[k] = abi::kErrReset;
+                        t.batch_req_ids[k] = 0;
+                    }
+                }
+                t.batch_done = t.batch_count;
+                t.batch_ready = true;
+                t.blocked_deadline_ticks = 0;
+                t.blocked_req_owner = 0;
+            } else {
+                t.blocked_deadline_ticks = 0;
+                t.blocked_req_id = 0;
+                t.blocked_req_owner = 0;
+                t.blocked_xcore = false;
+            }
             t.state = TaskState::kRunnable;
         }
         return;
@@ -4664,6 +4737,15 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
     t.alarm_tick = 0;
     t.blocked_pipe_idx = -1;
     t.blocked_wait_tid = -1;
+    t.blocked_svc_idx = -1;
+    t.blocked_needs_reply = false;
+    t.blocked_deadline_ticks = 0;
+    t.blocked_req_id = 0;
+    t.blocked_req_owner = 0;
+    t.blocked_xcore = false;
+    t.batch_count = 0;
+    t.batch_done = 0;
+    t.batch_ready = false;
     t.exit_code = 128u + sig;
     t.state = TaskState::kExited;
     wake_task_waiters(t.id);
@@ -4813,6 +4895,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
+        t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kChdir);
         *should_resched = true;
@@ -4993,7 +5076,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         base_va = cursor;
         if (use_vma) {
             bool advanced = true;
-            while (advanced) {
+            for (size_t vma_iter = 0; advanced && vma_iter <= kMaxVmasPerTask; ++vma_iter) {
                 advanced = false;
                 if (base_va + reserve_bytes < base_va || base_va + reserve_bytes > guard_limit) {
                     return abi::kErrNoMem;
@@ -5332,7 +5415,7 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
     if (t->mmap_next == 0) t->mmap_next = default_mmap_base();
     hal::VirtAddr new_va = t->mmap_next;
     bool advanced = true;
-    while (advanced) {
+    for (size_t vma_iter = 0; advanced && vma_iter <= kMaxVmasPerTask; ++vma_iter) {
         advanced = false;
         if (new_va + reserve_bytes < new_va || new_va + reserve_bytes > guard_limit) return abi::kErrNoMem;
         for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
@@ -5496,6 +5579,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
     t.blocked_needs_reply = false;
+    t.blocked_deadline_ticks = 0;
     t.blocked_xcore = false;
     t.pending_ipc_done = false;
     t.pending_ipc_status = 0;
@@ -5634,6 +5718,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.blocked_pipe_idx = -1;
     child.blocked_pipe_dir = 0;
     child.blocked_needs_reply = false;
+    child.blocked_deadline_ticks = 0;
     child.blocked_xcore = false;
     child.pending_ipc_done = false;
     child.pending_ipc_status = 0;
@@ -6485,6 +6570,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     t->blocked_req_id = 0;
     t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = false;
+    t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
     t->blocked_xcore = false;
     t->batch_count = static_cast<uint8_t>(n);
     t->batch_done = 0;
@@ -6889,6 +6975,32 @@ void on_timer_tick() {
             g_tasks[i].blocked_irq = -1;
             g_tasks[i].state = TaskState::kRunnable;
         }
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].blocked_deadline_ticks != 0 &&
+            g_timer_ticks >= g_tasks[i].blocked_deadline_ticks) {
+            if (g_tasks[i].blocked_needs_reply) {
+                g_tasks[i].blocked_needs_reply = false;
+                g_tasks[i].blocked_deadline_ticks = 0;
+                g_tasks[i].blocked_req_id = 0;
+                g_tasks[i].blocked_req_owner = 0;
+                g_tasks[i].blocked_xcore = false;
+                g_tasks[i].pending_ipc_done = true;
+                g_tasks[i].pending_ipc_status = abi::kErrTimedOut;
+                g_tasks[i].state = TaskState::kRunnable;
+            } else if (g_tasks[i].batch_count > 0) {
+                for (uint8_t k = 0; k < g_tasks[i].batch_count; ++k) {
+                    if (g_tasks[i].batch_req_ids[k] != 0) {
+                        g_tasks[i].batch_results[k] = abi::kErrTimedOut;
+                        g_tasks[i].batch_req_ids[k] = 0;
+                    }
+                }
+                g_tasks[i].batch_done = g_tasks[i].batch_count;
+                g_tasks[i].batch_ready = true;
+                g_tasks[i].blocked_deadline_ticks = 0;
+                g_tasks[i].blocked_req_owner = 0;
+                g_tasks[i].state = TaskState::kRunnable;
+            }
+        }
         if ((g_tasks[i].state == TaskState::kRunnable || g_tasks[i].state == TaskState::kBlocked) &&
             g_tasks[i].alarm_tick != 0 &&
             g_timer_ticks >= g_tasks[i].alarm_tick) {
@@ -7022,7 +7134,7 @@ intptr_t handle_core1_ring_enter(hal::VirtAddr ring_user_addr) {
                         // Atomic CAS retain (ref > 0 -> ref + 1) to prevent cross-core UAF with Core 0 free.
                         uint32_t cur_ref = __atomic_load_n(&g_shm_refs[idx], __ATOMIC_ACQUIRE);
                         bool retained = false;
-                        while (cur_ref > 0) {
+                        for (uint32_t cas_tries = 0; cur_ref > 0 && cas_tries < 1024u; ++cas_tries) {
                             if (__atomic_compare_exchange_n(&g_shm_refs[idx], &cur_ref, cur_ref + 1u,
                                                             false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                                 retained = true;
@@ -7484,7 +7596,11 @@ void secondary_worker_main(hal::CpuId cpu_id) {
 
 void secondary_kernel_main(hal::CpuId /*cpu_id*/) {
     abi::atomic_store_rel(&g_core1_online, 1);
-    while (abi::atomic_load_acq(&g_core1_task_ready) == 0) {
+    for (uint32_t sp = 0; sp < 200000000u && abi::atomic_load_acq(&g_core1_task_ready) == 0; ++sp) {
+        asm volatile("" ::: "memory");
+    }
+    if (abi::atomic_load_acq(&g_core1_task_ready) == 0) {
+        g_hal->cpu_idle();
     }
     g_c1.current_idx = 0;
     g_hal->task_set_current(&g_c1.tasks[0].ctx, g_c1.tasks[0].aspace);
@@ -7609,6 +7725,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.blocked_wait_tid = -1;
     t.blocked_irq = -1;
     t.blocked_needs_reply = false;
+    t.blocked_deadline_ticks = 0;
     t.pending_ipc_done = false;
     t.pending_ipc_status = 0;
     t.pending_ipc_svc = 0;
@@ -7810,9 +7927,15 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
 
         abi::atomic_store_rel(&g_core1_task_ready, 1);
 
-        while (abi::atomic_load_acq(&g_core1_u_done) == 0 ||
-               abi::atomic_load_acq(&g_xcore_mount_ready) == 0) {
+        for (uint32_t sp = 0; sp < 50000000u &&
+             (abi::atomic_load_acq(&g_core1_u_done) == 0 ||
+              abi::atomic_load_acq(&g_xcore_mount_ready) == 0); ++sp) {
             c0_drain_ic_ring();
+            asm volatile("" ::: "memory");
+        }
+        if (abi::atomic_load_acq(&g_core1_u_done) == 0 ||
+            abi::atomic_load_acq(&g_xcore_mount_ready) == 0) {
+            kwrite("[smp] WARN: core 1 U-mode/tmpfs startup timed out\n");
         }
         kwrite("[smp] core 1 executed U-mode task (aspace=");
         kwrite_uint(c1_aspace);
@@ -7830,12 +7953,17 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         });
         ops.ipi_send(g_sec_cpu_id);
 
-        while (abi::atomic_load_acq(&g_c0_remote_reply_seq) == prev_seq) {
+        for (uint32_t sp = 0; sp < 50000000u && abi::atomic_load_acq(&g_c0_remote_reply_seq) == prev_seq; ++sp) {
             c0_drain_ic_ring();
+            asm volatile("" ::: "memory");
         }
-        kwrite("[smp] core 0 <-> core 1 inter-core IPI ping/pong OK (reply=");
-        kwrite_hex(g_c0_remote_reply_val);
-        kwrite(")\n");
+        if (abi::atomic_load_acq(&g_c0_remote_reply_seq) == prev_seq) {
+            kwrite("[smp] WARN: core 0 <-> core 1 IPI ping/pong timed out\n");
+        } else {
+            kwrite("[smp] core 0 <-> core 1 inter-core IPI ping/pong OK (reply=");
+            kwrite_hex(g_c0_remote_reply_val);
+            kwrite(")\n");
+        }
 
         g_online_cpu_mask = (1u << boot.boot_cpu_id) | (1u << g_sec_cpu_id);
         g_online_cpu_count = 2;

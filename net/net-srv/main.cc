@@ -266,7 +266,7 @@ struct NetStack {
             wait_rx_step(ring, spins, 4, 15);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
+            for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                 if (f && rlen >= 70 && f[12] == 0x86 && f[13] == 0xDD &&
                     (f[14] >> 4) == 6 && f[20] == 58) {
                     const size_t ip6_plen = (static_cast<size_t>(f[18]) << 8) | f[19];
@@ -320,7 +320,7 @@ struct NetStack {
             wait_rx_step(ring, spins, 4, 15);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
+            for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                 if (f && rlen >= 78 && f[12] == 0x86 && f[13] == 0xDD &&
                     (f[14] >> 4) == 6 && f[20] == 58) {
                     ++ip6_rx;
@@ -357,7 +357,7 @@ struct NetStack {
             wait_rx_step(ring, spins, 4, 15);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
+            for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                 if (f && rlen >= 62 && f[12] == 0x86 && f[13] == 0xDD &&
                     (f[14] >> 4) == 6 && f[20] == 58) {
                     ++ip6_rx;
@@ -437,7 +437,7 @@ struct NetStack {
             wait_rx_step(ring, spins, 4, 20);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
+            for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                 if (f && rlen >= 74 && f[12] == 0x86 && f[13] == 0xDD && (f[14] >> 4) == 6) {
                     ++ip6_rx;
                     const uint8_t nh = f[20];
@@ -498,7 +498,7 @@ struct NetStack {
 
     void sleep_ms(abi::IoRing& ring, uint32_t ms) {
         int32_t sr = abi::kErrAgain;
-        while (sr == abi::kErrAgain) {
+        for (uint32_t tries = 0; tries < 100u && sr == abi::kErrAgain; ++tries) {
             sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 115));
         }
     }
@@ -598,7 +598,7 @@ struct NetStack {
                 for (uint32_t sub = 0; sub < 200u; ++sub) {
                     const volatile uint8_t* f = nullptr;
                     uint32_t rlen = 0, tok = 0;
-                    while (rx_pop(&f, &rlen, &tok)) {
+                    for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                         bool matched = false;
                         if (f && rlen >= 14 + 20 + 8 + 244 &&
                             f[12] == 0x08 && f[13] == 0x00 && f[23] == 17) {
@@ -722,7 +722,7 @@ struct NetStack {
                 wait_rx_step(ring, spins, 8, 120);
                 const volatile uint8_t* f = nullptr;
                 uint32_t rlen = 0, tok = 0;
-                while (rx_pop(&f, &rlen, &tok)) {
+                for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                     if (f && rlen >= 42) {
                         if (f[12] == 0x08 && f[13] == 0x06 &&
                             f[20] == 0x00 && f[21] == 0x02 &&
@@ -893,7 +893,7 @@ struct NetStack {
             wait_rx_step(ring, spins, 8, 120);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
+            for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                 if (f && rlen >= 42) {
                     if (f[12] == 0x08 && f[13] == 0x00 && (f[14] & 0x0Fu) == 5u && f[23] == 1 &&
                         f[26] == dst_ip[0] && f[27] == dst_ip[1] &&
@@ -980,7 +980,7 @@ struct NetStack {
             wait_rx_step(ring, spins, 8, 40);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
+            for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                 if (f && rlen >= 54) {
                     if (f[12] == 0x08 && f[13] == 0x00 && (f[14] & 0x0Fu) == 5u && f[23] == 17 &&
                         f[26] == dns_ip[0] && f[27] == dns_ip[1] &&
@@ -1072,7 +1072,7 @@ struct NetStack {
             wait_rx_step(ring, spins, 4, 15);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
+            for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                 if (f && rlen >= 90u && f[12] == 0x08 && f[13] == 0x00 && (f[14] & 0x0Fu) == 5u && f[23] == 17 &&
                     f[34] == 0x00 && f[35] == 0x7B && f[36] == 0xBF && f[37] == 0xE3) {
                     const volatile uint8_t* ntp = f + 42;
@@ -1150,7 +1150,7 @@ struct NetStack {
                 wait_rx_step(ring, spins, 8, 40);
                 const volatile uint8_t* f = nullptr;
                 uint32_t rlen = 0, tok = 0;
-                while (rx_pop(&f, &rlen, &tok)) {
+                for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                     if (f && rlen >= 46 && f[12] == 0x08 && f[13] == 0x00 && (f[14] & 0x0Fu) == 5u && f[23] == 17 &&
                         f[26] == gw_ip[0] && f[27] == gw_ip[1] &&
                         f[28] == gw_ip[2] && f[29] == gw_ip[3]) {
@@ -1363,7 +1363,7 @@ struct NetStack {
             wait_rx_step(ring, spins, 2, 10);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
+            for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                 demux_rx_frame(ring, f, rlen);
                 rx_repost(tok);
             }
@@ -1378,7 +1378,7 @@ struct NetStack {
             wait_rx_step(ring, spins, 4, 20);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
-            while (rx_pop(&f, &rlen, &tok)) {
+            for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                 if (f && rlen >= 42 && f[12] == 0x08 && f[13] == 0x06 &&
                     f[20] == 0x00 && f[21] == 0x01 &&
                     f[38] == my_ip[0] && f[39] == my_ip[1] &&
@@ -2213,11 +2213,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                           table[id].seq, table[id].ack, 0x10, nullptr, 0,
                                                           static_cast<uint16_t>(rem));
                                 }
+                                if (got_reply && (rflags & 0x04u) != 0) {
+                                    table[id].state = ConnState::kClosed;
+                                    if (sent == 0) reply_status = abi::kErrReset;
+                                    break;
+                                }
                                 if (got_reply && (rflags & 0x01u) != 0) {
                                     ++table[id].ack;
                                     dev.send_tcp6_segment(ring, dev.ip6_gw_mac, table[id].dst_ip6,
                                                           table[id].src_port, table[id].dst_port,
                                                           table[id].seq, table[id].ack, 0x10, nullptr, 0, 0);
+                                    table[id].state = ConnState::kClosed;
                                     break;
                                 }
                             }
@@ -2264,12 +2270,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                          table[id].seq, table[id].ack, 0x10, nullptr, 0,
                                                          static_cast<uint16_t>(rem));
                                 }
+                                if (got_reply && (rflags & 0x04u) != 0) {
+                                    table[id].state = ConnState::kClosed;
+                                    if (sent == 0) reply_status = abi::kErrReset;
+                                    break;
+                                }
                                 if (got_reply && (rflags & 0x01u) != 0) {
                                     // Peer sent FIN: acknowledge FIN and close cleanly.
                                     ++table[id].ack;
                                     dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
                                                          table[id].src_port, table[id].dst_port,
                                                          table[id].seq, table[id].ack, 0x10, nullptr, 0, 0);
+                                    table[id].state = ConnState::kClosed;
                                     break;
                                 }
                             }
@@ -2368,6 +2380,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                  static_cast<uint16_t>(rem_w));
                                         }
                                     }
+                                    if ((rflags & 0x04u) != 0) {
+                                        table[id].state = ConnState::kClosed;
+                                        break;
+                                    }
                                     if ((rflags & 0x01u) != 0) {
                                         ++table[id].ack;
                                         if (table[id].is_v6) {
@@ -2421,7 +2437,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                     if (kind == 3) {
-                        reply_status = (rlen > 0) ? static_cast<int32_t>(rlen) : abi::kErrAgain;
+                        if (rlen > 0) {
+                            reply_status = static_cast<int32_t>(rlen);
+                        } else if (id < kMaxConns &&
+                                   (table[id].state == ConnState::kClosed || table[id].state == ConnState::kFree)) {
+                            reply_status = abi::kErrReset;
+                        } else {
+                            reply_status = abi::kErrAgain;
+                        }
                     } else {
                         reply_status = static_cast<int32_t>(rlen);
                     }
@@ -2766,6 +2789,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const uint32_t rlen = (msg.shm_id == 0 && is_dns_q) ? static_cast<uint32_t>(n) : 0;
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                raddr, rlen, rstat, 105));
+        } else {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 199));
         }
     }
 }

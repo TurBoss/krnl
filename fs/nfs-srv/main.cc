@@ -308,9 +308,15 @@ struct NfsClient {
             sqe.offset = 2048u;
             sqe.aux[0] = g_tcp_shm_id;
             int32_t w = abi::kErrAgain;
-            for (int tries = 0; tries < 2000 && w == abi::kErrAgain; ++tries) {
+            for (int tries = 0; tries < 500 && w == abi::kErrAgain; ++tries) {
                 w = usr::ring_call(ring, sqe);
-                if (w == abi::kErrAgain) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 214));
+                if (w == abi::kErrAgain) {
+                    if (tries < 64) {
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 214));
+                    } else {
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 214));
+                    }
+                }
             }
             if (w <= 0) return false;
             const size_t wrote = (static_cast<size_t>(w) < chunk) ? static_cast<size_t>(w) : chunk;
@@ -332,16 +338,16 @@ struct NfsClient {
             sqe.offset = 0;
             sqe.aux[0] = g_tcp_shm_id;
             const int32_t r = usr::ring_call(ring, sqe);
-            if (r == abi::kErrAgain || r == 0) {
-                if (++empty_tries > 3000) return false;
-                if (empty_tries > 200 && (empty_tries % 10) == 0) {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 216));
+            if (r == abi::kErrAgain) {
+                if (++empty_tries > 600) return false;
+                if (empty_tries > 64) {
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 2u, 216));
                 } else {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 216));
                 }
                 continue;
             }
-            if (r < 0) return false;
+            if (r <= 0) return false;
             empty_tries = 0;
             const size_t got = (static_cast<size_t>(r) < chunk) ? static_cast<size_t>(r) : chunk;
             for (size_t i = 0; i < got; ++i) dst[off + i] = g_tcp_shm_buf[i];
@@ -354,11 +360,17 @@ struct NfsClient {
         size_t len = 0;
         while (path[len] != '\0') ++len;
         int32_t fd = abi::kErrAgain;
-        for (int tries = 0; tries < 2000 && fd == abi::kErrAgain; ++tries) {
+        for (int tries = 0; tries < 500 && fd == abi::kErrAgain; ++tries) {
             fd = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kOpen, 0,
                                                     reinterpret_cast<uintptr_t>(path),
                                                     static_cast<uint32_t>(len), flags, 219));
-            if (fd == abi::kErrAgain) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 220));
+            if (fd == abi::kErrAgain) {
+                if (tries < 64) {
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 220));
+                } else {
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 220));
+                }
+            }
         }
         return fd;
     }
@@ -377,9 +389,15 @@ struct NfsClient {
         rsqe.offset = 0;
         rsqe.aux[0] = g_tcp_shm_id;
         int32_t cn = abi::kErrAgain;
-        for (int tries = 0; tries < 2000 && cn == abi::kErrAgain; ++tries) {
+        for (int tries = 0; tries < 500 && cn == abi::kErrAgain; ++tries) {
             cn = usr::ring_call(ring, rsqe);
-            if (cn == abi::kErrAgain) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 222));
+            if (cn == abi::kErrAgain) {
+                if (tries < 64) {
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 222));
+                } else {
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 222));
+                }
+            }
         }
         if (cn <= 0) { close_tcp(ring); return false; }
         char cid[16]{};
@@ -439,9 +457,15 @@ struct NfsClient {
         wsqe.offset = 2048u;
         wsqe.aux[0] = g_tcp_shm_id;
         int32_t cw = abi::kErrAgain;
-        for (int tries = 0; tries < 2000 && cw == abi::kErrAgain; ++tries) {
+        for (int tries = 0; tries < 500 && cw == abi::kErrAgain; ++tries) {
             cw = usr::ring_call(ring, wsqe);
-            if (cw == abi::kErrAgain) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 218));
+            if (cw == abi::kErrAgain) {
+                if (tries < 64) {
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 218));
+                } else {
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 218));
+                }
+            }
         }
         if (cw < 0) { last_err = "tcp_conn"; last_status = static_cast<uint32_t>(-cw); close_tcp(ring); return false; }
 
@@ -511,7 +535,11 @@ struct NfsClient {
         tx_buf[2] = static_cast<uint8_t>((rm >> 8)  & 0xFFu);
         tx_buf[3] = static_cast<uint8_t>(rm & 0xFFu);
 
-        if (!tcp_write_all(ring, tx_buf, enc.pos + 4u)) { seq_pending = false; last_err = "tx"; return false; }
+        if (!tcp_write_all(ring, tx_buf, enc.pos + 4u)) {
+            seq_pending = false; last_err = "tx";
+            if (mounted) close_tcp(ring);
+            return false;
+        }
         if (seq_pending) {
             ++slot_seq;
             seq_pending = false;
@@ -521,18 +549,34 @@ struct NfsClient {
         bool last = false;
         for (int frags = 0; !last && frags < 64; ++frags) {
             uint8_t hdr[4]{};
-            if (!tcp_read_exact(ring, hdr, 4u)) { last_err = "rx_hdr"; return false; }
+            if (!tcp_read_exact(ring, hdr, 4u)) {
+                last_err = "rx_hdr";
+                if (mounted) close_tcp(ring);
+                return false;
+            }
             const uint32_t f = (static_cast<uint32_t>(hdr[0]) << 24) |
                                (static_cast<uint32_t>(hdr[1]) << 16) |
                                (static_cast<uint32_t>(hdr[2]) << 8) |
                                static_cast<uint32_t>(hdr[3]);
             last = (f & 0x80000000u) != 0;
             const size_t flen = static_cast<size_t>(f & 0x7FFFFFFFu);
-            if (flen > sizeof(rx_buf) - total) { last_err = "rx_big"; last_status = static_cast<uint32_t>(flen); return false; }
-            if (flen > 0 && !tcp_read_exact(ring, rx_buf + total, flen)) { last_err = "rx_body"; return false; }
+            if (flen > sizeof(rx_buf) - total) {
+                last_err = "rx_big"; last_status = static_cast<uint32_t>(flen);
+                if (mounted) close_tcp(ring);
+                return false;
+            }
+            if (flen > 0 && !tcp_read_exact(ring, rx_buf + total, flen)) {
+                last_err = "rx_body";
+                if (mounted) close_tcp(ring);
+                return false;
+            }
             total += flen;
         }
-        if (!last) { last_err = "rx_frag"; return false; }
+        if (!last) {
+            last_err = "rx_frag";
+            if (mounted) close_tcp(ring);
+            return false;
+        }
         ++rpc_count;
 
         XdrDec dec(rx_buf, total);
@@ -543,7 +587,9 @@ struct NfsClient {
         dec.get_opaque(nullptr, 0); // verf body
         const uint32_t astat = dec.get_u32();
         if (!dec.ok || rxid != xid || mtype != 1u || rstat != 0u || astat != 0u) {
-            last_err = "rpc_hdr"; last_status = (rstat << 16) | (astat & 0xFFFFu); return false;
+            last_err = "rpc_hdr"; last_status = (rstat << 16) | (astat & 0xFFFFu);
+            if (mounted && (!dec.ok || rxid != xid)) close_tcp(ring);
+            return false;
         }
 
         const uint32_t cstatus = dec.get_u32();
@@ -1125,7 +1171,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t r = usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
             reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 262));
-        if (r <= 0) continue;
+        if (r <= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 264));
+            continue;
+        }
 
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         const uint32_t op = msg.op;
@@ -1175,6 +1224,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 if (starts_with(src, wlen, "mount ")) {
                     char ip[32]{}, port[12]{}, exp_p[64]{};
+                    for (size_t i = 0; i < kMaxFids; ++i) g_fids[i].used = false;
                     if (parse_mount_cmd(src, wlen, ip, sizeof(ip), port, sizeof(port), exp_p, sizeof(exp_p)) &&
                         g_nfs.mount(ring, ip, port, exp_p)) {
                         reply_status = static_cast<int32_t>(wlen);
@@ -1195,7 +1245,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         if (ep != ep_mnt || !g_nfs.mounted) {
-            reply_status = abi::kErrNoEnt;
+            if (ep == ep_mnt && op == static_cast<uint32_t>(abi::OpCode::kClose) &&
+                msg.fid > 0 && msg.fid <= kMaxFids) {
+                g_fids[msg.fid - 1].used = false;
+                reply_status = abi::kErrOk;
+            } else {
+                reply_status = abi::kErrNoEnt;
+            }
             goto send_reply;
         }
 
