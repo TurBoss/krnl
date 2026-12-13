@@ -122,6 +122,34 @@ bool parse_ipv4_str(const char* s, size_t len, uint8_t out[4]) {
     return true;
 }
 
+constexpr size_t kMaxConns = 8;
+
+enum class ConnState : uint8_t { kFree = 0, kAllocated = 1, kEstablished = 2, kClosed = 3, kListening = 4 };
+
+struct NetConn {
+    ConnState state;
+    bool wire_tcp;
+    bool is_v6;
+    uint8_t wire_rx_flags;
+    uint8_t dst_ip[4];
+    uint8_t dst_ip6[16];
+    uint16_t dst_port;
+    uint16_t src_port;
+    uint32_t seq;
+    uint32_t ack;
+    uint32_t tx_bytes;
+    uint32_t retransmits;
+    int32_t peer_id;
+    int32_t accept_q[4];
+    uint8_t accept_head;
+    uint8_t accept_tail;
+    char rx_buf[4096];
+    size_t rx_len;
+};
+
+NetConn g_tcp_conns[kMaxConns];
+NetConn g_udp_conns[kMaxConns];
+
 struct NetStack {
     net::NicDev* nic = nullptr;
     uint8_t my_ip[4]     = {10, 0, 2, 15};
@@ -130,6 +158,8 @@ struct NetStack {
     uint8_t subnet[4]    = {255, 255, 255, 0};
     uint8_t prefix_len   = 24;
     bool    dhcp_leased  = false;
+    uint8_t gw_mac[6]    = {0, 0, 0, 0, 0, 0};
+    bool    gw_ready     = false;
 
     // IPv6 dual-stack state (RFC 8200 / RFC 4861 NDP / RFC 4443 ICMPv6)
     uint8_t ip6_ll[16]     = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0xff,0xfe,0,0,0};
@@ -441,6 +471,7 @@ struct NetStack {
                         }
                     }
                 }
+                demux_rx_frame(ring, f, rlen);
                 rx_repost(tok);
             }
         }
@@ -691,6 +722,7 @@ struct NetStack {
                             return true;
                         }
                     }
+                    demux_rx_frame(ring, f, rlen);
                     rx_repost(tok);
                 }
             }
@@ -700,6 +732,71 @@ struct NetStack {
 
     bool resolve_arp_gateway(abi::IoRing& ring, uint8_t gw_mac_out[6]) {
         return resolve_arp(ring, gw_ip, gw_mac_out);
+    }
+
+    bool resolve_next_hop_mac(abi::IoRing& ring, const uint8_t target_ip[4], uint8_t out_mac[6]) {
+        if (gw_ready &&
+            target_ip[0] == gw_ip[0] && target_ip[1] == gw_ip[1] &&
+            target_ip[2] == gw_ip[2] && target_ip[3] == gw_ip[3]) {
+            for (size_t k = 0; k < 6; ++k) out_mac[k] = gw_mac[k];
+            return true;
+        }
+        bool same_subnet = true;
+        for (size_t k = 0; k < 4; ++k) {
+            if ((target_ip[k] & subnet[k]) != (my_ip[k] & subnet[k])) {
+                same_subnet = false;
+            }
+        }
+        if (same_subnet) {
+            return resolve_arp(ring, target_ip, out_mac);
+        }
+        if (gw_ready) {
+            for (size_t k = 0; k < 6; ++k) out_mac[k] = gw_mac[k];
+            return true;
+        }
+        return false;
+    }
+
+    void send_udp_frame(abi::IoRing& ring, const uint8_t dst_mac[6], const uint8_t dst_ip[4],
+                        uint16_t sport, uint16_t dport, const uint8_t* payload, size_t plen) {
+        if (plen > 1472u) plen = 1472u;
+        const size_t udp_len = 8u + plen;
+        const size_t ip_len = 20u + udp_len;
+        const size_t frame_len = (14u + ip_len) < 60u ? 60u : (14u + ip_len);
+        static uint8_t pkt[1520];
+        for (size_t i = 0; i < frame_len; ++i) pkt[i] = 0;
+        for (size_t i = 0; i < 6; ++i) pkt[i] = dst_mac[i];
+        for (size_t i = 0; i < 6; ++i) pkt[6 + i] = nic->mac[i];
+        pkt[12] = 0x08; pkt[13] = 0x00;
+
+        uint8_t* ip = pkt + 14;
+        ip[0] = 0x45;
+        ip[2] = static_cast<uint8_t>((ip_len >> 8) & 0xFFu);
+        ip[3] = static_cast<uint8_t>(ip_len & 0xFFu);
+        ip[4] = 0x00; ip[5] = 0x05;
+        ip[6] = 0x40; ip[7] = 0x00;
+        ip[8] = 64;
+        ip[9] = 17;
+        for (size_t i = 0; i < 4; ++i) ip[12 + i] = my_ip[i];
+        for (size_t i = 0; i < 4; ++i) ip[16 + i] = dst_ip[i];
+        const uint16_t ip_csum = ipv4_checksum(ip, 20);
+        ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFFu);
+        ip[11] = static_cast<uint8_t>(ip_csum & 0xFFu);
+
+        uint8_t* udp = ip + 20;
+        udp[0] = static_cast<uint8_t>((sport >> 8) & 0xFFu);
+        udp[1] = static_cast<uint8_t>(sport & 0xFFu);
+        udp[2] = static_cast<uint8_t>((dport >> 8) & 0xFFu);
+        udp[3] = static_cast<uint8_t>(dport & 0xFFu);
+        udp[4] = static_cast<uint8_t>((udp_len >> 8) & 0xFFu);
+        udp[5] = static_cast<uint8_t>(udp_len & 0xFFu);
+        udp[6] = 0; udp[7] = 0;
+        for (size_t i = 0; i < plen; ++i) udp[8 + i] = payload[i];
+        const uint16_t ucsum = udp_ipv4_checksum(my_ip, dst_ip, udp, udp_len);
+        udp[6] = static_cast<uint8_t>((ucsum >> 8) & 0xFFu);
+        udp[7] = static_cast<uint8_t>(ucsum & 0xFFu);
+
+        tx_frame(ring, pkt, frame_len);
     }
 
     void send_udp_probe(abi::IoRing& ring, const uint8_t gw_mac[6]) {
@@ -797,6 +894,7 @@ struct NetStack {
                         return true;
                     }
                 }
+                demux_rx_frame(ring, f, rlen);
                 rx_repost(tok);
             }
         }
@@ -926,6 +1024,7 @@ struct NetStack {
                         return true;
                     }
                 }
+                demux_rx_frame(ring, f, rlen);
                 rx_repost(tok);
             }
         }
@@ -977,6 +1076,7 @@ struct NetStack {
                     }
                     return false;
                 }
+                demux_rx_frame(ring, f, rlen);
                 rx_repost(tok);
             }
         }
@@ -1068,6 +1168,7 @@ struct NetStack {
                             }
                         }
                     }
+                    if (!got_blk) demux_rx_frame(ring, f, rlen);
                     rx_repost(tok);
                     if (got_blk) break;
                 }
@@ -1154,6 +1255,110 @@ struct NetStack {
         tx_frame(ring, pkt, frame_len);
     }
 
+    void demux_rx_frame(abi::IoRing& ring, const volatile uint8_t* f, size_t flen) {
+        if (!f || flen < 34u) return;
+        if (f[12] != 0x08u || f[13] != 0x00u || (f[14] & 0x0Fu) != 5u) return;
+        const uint8_t proto = f[23];
+        const uint32_t ip_tot = (static_cast<uint32_t>(f[16]) << 8) | f[17];
+        if (ip_tot < 20u || 14u + ip_tot > flen) return;
+
+        if (proto == 6u) { // TCP
+            if (flen < 54u || ip_tot < 40u) return;
+            const uint16_t src_port = static_cast<uint16_t>((f[34] << 8) | f[35]);
+            const uint16_t dst_port = static_cast<uint16_t>((f[36] << 8) | f[37]);
+            const uint32_t seg_seq = (static_cast<uint32_t>(f[38]) << 24) |
+                                     (static_cast<uint32_t>(f[39]) << 16) |
+                                     (static_cast<uint32_t>(f[40]) << 8) | f[41];
+            const uint32_t tcp_hlen = static_cast<uint32_t>((f[46] >> 4) & 0x0Fu) * 4u;
+            const uint8_t flags = f[47];
+            if (tcp_hlen < 20u || ip_tot < 20u + tcp_hlen) return;
+            const size_t plen = ip_tot - 20u - tcp_hlen;
+            const size_t data_off = 34u + tcp_hlen;
+
+            for (size_t i = 0; i < kMaxConns; ++i) {
+                NetConn& c = g_tcp_conns[i];
+                if (c.state != ConnState::kEstablished || !c.wire_tcp || c.is_v6) continue;
+                if (c.src_port != dst_port || c.dst_port != src_port) continue;
+                if (c.dst_ip[0] != f[26] || c.dst_ip[1] != f[27] ||
+                    c.dst_ip[2] != f[28] || c.dst_ip[3] != f[29]) continue;
+
+                if (plen > 0) {
+                    if (seg_seq == c.ack) {
+                        const size_t avail = (sizeof(c.rx_buf) - 1u > c.rx_len)
+                            ? (sizeof(c.rx_buf) - 1u - c.rx_len) : 0u;
+                        const size_t cp = (plen < avail) ? plen : avail;
+                        for (size_t k = 0; k < cp; ++k) {
+                            c.rx_buf[c.rx_len + k] = static_cast<char>(f[data_off + k]);
+                        }
+                        c.rx_len += cp;
+                        c.rx_buf[c.rx_len] = '\0';
+                        c.ack = seg_seq + static_cast<uint32_t>(cp);
+                    }
+                    if (gw_ready) {
+                        const size_t rem = (sizeof(c.rx_buf) - 1u > c.rx_len)
+                            ? (sizeof(c.rx_buf) - 1u - c.rx_len) : 0u;
+                        send_tcp_segment(ring, gw_mac, c.dst_ip, c.src_port, c.dst_port,
+                                         c.seq, c.ack, 0x10, nullptr, 0,
+                                         static_cast<uint16_t>(rem));
+                    }
+                }
+                if ((flags & 0x01u) != 0u) {
+                    ++c.ack;
+                    if (gw_ready) {
+                        send_tcp_segment(ring, gw_mac, c.dst_ip, c.src_port, c.dst_port,
+                                         c.seq, c.ack, 0x10, nullptr, 0, 0);
+                    }
+                    c.state = ConnState::kClosed;
+                } else if ((flags & 0x04u) != 0u) {
+                    c.state = ConnState::kClosed;
+                }
+                return;
+            }
+        } else if (proto == 17u) { // UDP
+            if (flen < 42u || ip_tot < 28u) return;
+            const uint16_t src_port = static_cast<uint16_t>((f[34] << 8) | f[35]);
+            const uint16_t dst_port = static_cast<uint16_t>((f[36] << 8) | f[37]);
+            const uint16_t ulen = static_cast<uint16_t>((f[38] << 8) | f[39]);
+            if (ulen < 8u || 34u + ulen > flen) return;
+            const size_t plen = static_cast<size_t>(ulen - 8u);
+            if (plen == 0) return;
+
+            for (size_t i = 0; i < kMaxConns; ++i) {
+                NetConn& c = g_udp_conns[i];
+                if (c.state != ConnState::kEstablished && c.state != ConnState::kAllocated) continue;
+                if (c.is_v6 || c.src_port != dst_port) continue;
+                const bool has_remote = (c.dst_ip[0] | c.dst_ip[1] | c.dst_ip[2] | c.dst_ip[3]) != 0u;
+                if (has_remote) {
+                    if (c.dst_ip[0] != f[26] || c.dst_ip[1] != f[27] ||
+                        c.dst_ip[2] != f[28] || c.dst_ip[3] != f[29]) continue;
+                }
+                if (c.dst_port != 0u && c.dst_port != src_port) continue;
+                const size_t avail = (sizeof(c.rx_buf) - 1u > c.rx_len)
+                    ? (sizeof(c.rx_buf) - 1u - c.rx_len) : 0u;
+                const size_t cp = (plen < avail) ? plen : avail;
+                for (size_t k = 0; k < cp; ++k) {
+                    c.rx_buf[c.rx_len + k] = static_cast<char>(f[42u + k]);
+                }
+                c.rx_len += cp;
+                c.rx_buf[c.rx_len] = '\0';
+                return;
+            }
+        }
+    }
+
+    void poll_udp(abi::IoRing& ring, NetConn& conn) {
+        const uint32_t max_spins = nic->needs_rx_poll_sleep ? 10u : 20000u;
+        for (uint32_t spins = 0; spins < max_spins && conn.rx_len == 0; ++spins) {
+            wait_rx_step(ring, spins, 2, 10);
+            const volatile uint8_t* f = nullptr;
+            uint32_t rlen = 0, tok = 0;
+            while (rx_pop(&f, &rlen, &tok)) {
+                demux_rx_frame(ring, f, rlen);
+                rx_repost(tok);
+            }
+        }
+    }
+
     bool wait_tcp_reply(abi::IoRing& ring, const uint8_t dst_ip[4], uint16_t dport, uint16_t sport,
                         uint8_t* out_flags, uint32_t* out_seq,
                         char* out_payload = nullptr, size_t max_payload = 0, size_t* out_plen = nullptr) {
@@ -1217,6 +1422,7 @@ struct NetStack {
                         }
                     }
                 }
+                demux_rx_frame(ring, f, rlen);
                 rx_repost(tok);
             }
         }
@@ -1310,34 +1516,6 @@ size_t append_mac(char* out, size_t pos, const uint8_t mac[6]) {
     }
     return pos;
 }
-
-constexpr size_t kMaxConns = 8;
-
-enum class ConnState : uint8_t { kFree = 0, kAllocated = 1, kEstablished = 2, kClosed = 3, kListening = 4 };
-
-struct NetConn {
-    ConnState state;
-    bool wire_tcp;
-    bool is_v6;
-    uint8_t wire_rx_flags;
-    uint8_t dst_ip[4];
-    uint8_t dst_ip6[16];
-    uint16_t dst_port;
-    uint16_t src_port;
-    uint32_t seq;
-    uint32_t ack;
-    uint32_t tx_bytes;
-    uint32_t retransmits;
-    int32_t peer_id;
-    int32_t accept_q[4];
-    uint8_t accept_head;
-    uint8_t accept_tail;
-    char rx_buf[4096];
-    size_t rx_len;
-};
-
-NetConn g_tcp_conns[kMaxConns];
-NetConn g_udp_conns[kMaxConns];
 
 // Encode server fid: bit 16 = proto (0=tcp, 1=udp), bits 8..11 = conn_id, bits 0..3 = kind (1=clone, 2=ctl, 3=data)
 constexpr uint32_t make_net_fid(bool is_udp, uint32_t conn_id, uint32_t kind) {
@@ -1559,7 +1737,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
             if (gw_ok) {
                 gw_ready = true;
-                for (size_t i = 0; i < 6; ++i) saved_gw_mac[i] = gw_mac[i];
+                dev.gw_ready = true;
+                for (size_t i = 0; i < 6; ++i) {
+                    saved_gw_mac[i] = gw_mac[i];
+                    dev.gw_mac[i] = gw_mac[i];
+                }
             }
             uint8_t dns_rcode = 0xFF;
             bool dns_has_a = false;
@@ -1751,6 +1933,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = abi::kErrNoMem;
                         } else {
                             table[slot].state = ConnState::kAllocated;
+                            table[slot].wire_tcp = false;
+                            table[slot].is_v6 = false;
+                            table[slot].wire_rx_flags = 0;
+                            for (size_t k = 0; k < 4; ++k) table[slot].dst_ip[k] = 0;
+                            for (size_t k = 0; k < 16; ++k) table[slot].dst_ip6[k] = 0;
                             table[slot].dst_port = 0;
                             table[slot].src_port = static_cast<uint16_t>(40000 + slot);
                             table[slot].seq = 0x1000u + static_cast<uint32_t>(slot) * 0x100u;
@@ -2073,6 +2260,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     break;
                                 }
                             }
+                        } else if (is_udp && ok && table[id].is_v6) {
+                            if (!dev.ip6_gw_ready) (void)dev.ndp_solicit_router(ring);
+                            if (dev.ip6_gw_ready) {
+                                dev.send_udp6(ring, dev.ip6_gw_mac, table[id].dst_ip6,
+                                              table[id].src_port, table[id].dst_port,
+                                              reinterpret_cast<const uint8_t*>(wbuf), wlen);
+                                table[id].tx_bytes += static_cast<uint32_t>(wlen);
+                            } else {
+                                reply_status = abi::kErrInval;
+                            }
+                        } else if (is_udp && ok && !table[id].is_v6 &&
+                                   (table[id].dst_ip[0] | table[id].dst_ip[1] |
+                                    table[id].dst_ip[2] | table[id].dst_ip[3]) != 0u &&
+                                   table[id].dst_ip[0] != 127u) {
+                            uint8_t dst_mac[6]{};
+                            if (dev.resolve_next_hop_mac(ring, table[id].dst_ip, dst_mac)) {
+                                dev.send_udp_frame(ring, dst_mac, table[id].dst_ip,
+                                                   table[id].src_port, table[id].dst_port,
+                                                   reinterpret_cast<const uint8_t*>(wbuf), wlen);
+                                table[id].tx_bytes += static_cast<uint32_t>(wlen);
+                            } else {
+                                reply_status = abi::kErrInval;
+                            }
                         } else if (!is_udp && table[id].dst_port == 80 && wlen >= 4 &&
                             wbuf[0] == 'G' && wbuf[1] == 'E' && wbuf[2] == 'T' && wbuf[3] == ' ') {
                             static constexpr char kResp[] = "HTTP/1.0 200 OK\r\n\r\nkrnl-net-tcp!";
@@ -2089,7 +2299,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
                     const uint32_t kind = msg.fid & 0xFu;
-                    static char rbuf[512];
+                    static char rbuf[4097];
                     size_t rlen = 0;
                     if (id < kMaxConns) {
                         if (kind == 1) { // clone -> ASCII conn id
@@ -2160,6 +2370,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         break;
                                     }
                                 }
+                            } else if (is_udp && ok && !table[id].is_v6 &&
+                                       table[id].dst_ip[0] != 127u && table[id].rx_len == 0) {
+                                dev.poll_udp(ring, table[id]);
                             }
                             rlen = table[id].rx_len;
                             if (rlen > msg.len) rlen = msg.len;

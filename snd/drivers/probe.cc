@@ -44,9 +44,9 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
     pbuf[pn] = '\0';
 
     size_t found = 0;
-    // Pass 0: Intel HDA PCI Audio Controllers (cls=04:03), Pass 1: USB Audio (cls=0c:03)
-    for (int pass = 0; pass < 2 && found < max_cards; ++pass) {
-        const char* want_cls = (pass == 0) ? "cls=04:03" : "cls=0c:03";
+    // Pass 0: Intel HDA (cls=04:03), Pass 1: Intel AC'97 (cls=04:01), Pass 2: USB Audio (cls=0c:03)
+    for (int pass = 0; pass < 3 && found < max_cards; ++pass) {
+        const char* want_cls = (pass == 0) ? "cls=04:03" : ((pass == 1) ? "cls=04:01" : "cls=0c:03");
         const char* p = pbuf;
         while (*p != '\0' && found < max_cards) {
             const char* ln = p;
@@ -65,7 +65,8 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
                                        sizeof(pinfo), 3, 231);
             q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
             if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                SndDev* d = (pass == 0) ? probe_hda_pci(ring, pinfo) : probe_usb_audio_pci(ring, pinfo);
+                SndDev* d = (pass == 0) ? probe_hda_pci(ring, pinfo)
+                          : ((pass == 1) ? probe_ac97_pci(ring, pinfo) : probe_usb_audio_pci(ring, pinfo));
                 if (d) {
                     bool dup = false;
                     for (size_t i = 0; i < found; ++i) {

@@ -126,6 +126,7 @@ void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb) {
 struct GemBo {
     bool      used     = false;
     uint32_t  handle   = 0;
+    uint32_t  owner_pid = 0;
     uint32_t  flags    = 0;
     uint32_t  width    = 0;
     uint32_t  height   = 0;
@@ -151,13 +152,24 @@ struct DrmClientCtx {
     bool         used = false;
     uint32_t     client_pid = 0u, zbuf_handle = 0u, state_flags = 0u;
     uint32_t     sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
+    uint32_t     alpha_func = 4u;
+    uint8_t      alpha_ref = 16u;
+    bool         fog_enabled = false;
+    uint32_t     fog_rgb = 0u;
+    uint32_t     stencil_func = 7u, stencil_sfail = 0u, stencil_zfail = 0u, stencil_zpass = 0u;
+    uint8_t      stencil_ref = 0u, stencil_mask = 0xFFu, stencil_writemask = 0xFFu;
+    bool         z_is_24s8 = false;
     abi::DrmResp last_resp{};
 };
 
 GemBo        g_gem_bos[kMaxGemBos];
 DrmClientCtx g_drm_clients[kMaxDrmClients];
 uint32_t     g_next_gem_handle = 1u, g_active_crtc_handle = abi::kDrmHandleScanout,
-             g_drm_fence_seq = 0u, g_vram_next_off = 0u;
+             g_drm_fence_seq = 0u, g_vram_next_off = 0u, g_last_3d_pid = 0u;
+
+bool bo_accessible(const GemBo& bo, uint32_t pid) {
+    return bo.owner_pid == 0u || bo.owner_pid == pid;
+}
 
 DrmClientCtx& get_drm_client(uint32_t pid) {
     for (size_t i = 0; i < kMaxDrmClients; ++i) {
@@ -190,7 +202,9 @@ struct SurfaceView {
     bool     is_vram  = false;
 };
 
-bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out) {
+bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t client_pid,
+                     bool* out_perm_denied = nullptr) {
+    if (out_perm_denied) *out_perm_denied = false;
     if (!dev || !dev->pixels) return false;
     if (handle == abi::kDrmHandleScanout) {
         out->pixels   = dev->pixels;
@@ -207,6 +221,10 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out) {
     }
     for (size_t i = 0; i < kMaxGemBos; ++i) {
         if (g_gem_bos[i].used && g_gem_bos[i].handle == handle && g_gem_bos[i].pixels) {
+            if (!bo_accessible(g_gem_bos[i], client_pid)) {
+                if (out_perm_denied) *out_perm_denied = true;
+                return false;
+            }
             const uint32_t bps = (g_gem_bos[i].bpp >= 8u) ? (g_gem_bos[i].bpp / 8u) : 4u;
             out->pixels   = g_gem_bos[i].pixels;
             out->width    = g_gem_bos[i].width;
@@ -376,8 +394,25 @@ void surf_draw_tex_tri(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView
 
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes) {
     if (!dev || !cs || cs_bytes < 4u) return abi::kErrInval;
-    if (dev->hw_set_3d_state) {
-        dev->hw_set_3d_state(dev, cctx.state_flags, cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h);
+    if (cctx.client_pid != g_last_3d_pid) {
+        if (dev->hw_set_3d_state) {
+            dev->hw_set_3d_state(dev, cctx.state_flags, cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h);
+        }
+        if (dev->hw_set_alpha_func) {
+            dev->hw_set_alpha_func(dev, cctx.alpha_func, cctx.alpha_ref);
+        }
+        if (dev->hw_set_fog) {
+            dev->hw_set_fog(dev, cctx.fog_enabled, cctx.fog_rgb);
+        }
+        if (dev->hw_set_stencil) {
+            dev->hw_set_stencil(dev, cctx.stencil_func, cctx.stencil_ref, cctx.stencil_mask,
+                                cctx.stencil_writemask, cctx.stencil_sfail, cctx.stencil_zfail,
+                                cctx.stencil_zpass);
+        }
+        if (dev->hw_set_z_format) {
+            dev->hw_set_z_format(dev, cctx.z_is_24s8);
+        }
+        g_last_3d_pid = cctx.client_pid;
     }
     size_t off = 0;
     while (off + 4u <= cs_bytes) {
@@ -394,26 +429,26 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             // No-op
         } else if (op == abi::GpuCmdOp::kFillRect && words >= 7u) {
             SurfaceView dst{};
-            if (resolve_surface(dev, arg(1), &dst)) {
+            if (resolve_surface(dev, arg(1), &dst, cctx.client_pid)) {
                 surf_fill_rect(dev, dst, arg(2), arg(3), arg(4), arg(5), arg(6));
             }
         } else if (op == abi::GpuCmdOp::kBlit2d && words >= 9u) {
             SurfaceView dst{}, src{};
-            if (resolve_surface(dev, arg(1), &dst) && resolve_surface(dev, arg(2), &src)) {
+            if (resolve_surface(dev, arg(1), &dst, cctx.client_pid) && resolve_surface(dev, arg(2), &src, cctx.client_pid)) {
                 surf_blit_2d(dev, dst, src, arg(3), arg(4), arg(5), arg(6), arg(7), arg(8));
             }
         } else if (op == abi::GpuCmdOp::kBlitMono1bpp && words >= 8u) {
             SurfaceView dst{};
             const size_t bits_off = off + 8u * 4u;
             const size_t bits_len = static_cast<size_t>(words - 8u) * 4u;
-            if (resolve_surface(dev, arg(1), &dst)) {
+            if (resolve_surface(dev, arg(1), &dst, cctx.client_pid)) {
                 surf_blit_mono1bpp(dev, dst, arg(2), arg(3), arg(4), arg(5),
                                    arg(6), arg(7), cs + bits_off, bits_len);
             }
         } else if (op == abi::GpuCmdOp::kPresent && words >= 6u) {
             SurfaceView dst{}, src{};
-            if (resolve_surface(dev, abi::kDrmHandleScanout, &dst) &&
-                resolve_surface(dev, arg(1), &src)) {
+            if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.client_pid) &&
+                resolve_surface(dev, arg(1), &src, cctx.client_pid)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
                 if (src.is_vram && dev->hw_set_scanout) {
                     dev->hw_set_scanout(dev, src.vram_off, vsync);
@@ -425,16 +460,19 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             }
         } else if (op == abi::GpuCmdOp::k3dClear && words >= 3u) {
             SurfaceView dst{};
-            if (resolve_surface(dev, arg(1), &dst)) {
+            if (resolve_surface(dev, arg(1), &dst, cctx.client_pid)) {
                 surf_fill_rect(dev, dst, 0u, 0u, dst.width, dst.height, arg(2));
             }
         } else if (op == abi::GpuCmdOp::k3dSetState && words >= 3u) {
             cctx.zbuf_handle = arg(1);
             cctx.state_flags = arg(2);
-            if (dev->hw_set_z_format && cctx.zbuf_handle != 0u) {
+            if (cctx.zbuf_handle != 0u) {
                 SurfaceView zb{};
-                if (resolve_surface(dev, cctx.zbuf_handle, &zb)) {
-                    dev->hw_set_z_format(dev, zb.bpp == 32u);
+                if (resolve_surface(dev, cctx.zbuf_handle, &zb, cctx.client_pid)) {
+                    cctx.z_is_24s8 = (zb.bpp == 32u);
+                    if (dev->hw_set_z_format) {
+                        dev->hw_set_z_format(dev, cctx.z_is_24s8);
+                    }
                 }
             }
             if (dev->hw_set_3d_state) {
@@ -459,7 +497,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             }
         } else if (op == abi::GpuCmdOp::k3dClearDepth && words >= 3u) {
             SurfaceView zbuf{};
-            if (resolve_surface(dev, arg(1), &zbuf)) {
+            if (resolve_surface(dev, arg(1), &zbuf, cctx.client_pid)) {
                 surf_clear_z16(dev, zbuf, static_cast<uint16_t>(arg(2) & 0xFFFFu));
             }
         } else if (op == abi::GpuCmdOp::k3dDrawTris && words >= 3u) {
@@ -476,7 +514,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 (cctx.state_flags & abi::k3dStateTexMod2x) != 0u,
                 (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u};
             if (static_cast<uint64_t>(tri_cnt) * 9u <= static_cast<uint64_t>(words - 3u) &&
-                resolve_surface(dev, arg(1), &dst) && dst.bpp == 32u) {
+                resolve_surface(dev, arg(1), &dst, cctx.client_pid) && dst.bpp == 32u) {
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(3u + ti * 9u);
                     surf_draw_gouraud_tri(dev, dst, nullptr, false,
@@ -489,7 +527,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView dst{}, zbuf{};
             const uint32_t tri_cnt = arg(2);
             const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
-                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
+                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             const gpu::core::util::SwRasterState rs{
                 (cctx.state_flags & abi::k3dStateBlend) != 0u,
@@ -502,7 +540,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 (cctx.state_flags & abi::k3dStateTexMod2x) != 0u,
                 (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u};
             if (static_cast<uint64_t>(tri_cnt) * 12u <= static_cast<uint64_t>(words - 3u) &&
-                resolve_surface(dev, arg(1), &dst) && dst.bpp == 32u) {
+                resolve_surface(dev, arg(1), &dst, cctx.client_pid) && dst.bpp == 32u) {
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(3u + ti * 12u);
                     surf_draw_gouraud_tri(dev, dst, want_z ? &zbuf : nullptr, z_write,
@@ -515,7 +553,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView tex{};
             const uint32_t x = arg(2), y = arg(3), w = arg(4), h = arg(5);
             if (w > 0 && h > 0 && static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= static_cast<uint64_t>(words - 6u) &&
-                resolve_surface(dev, arg(1), &tex) && tex.pixels && tex.bpp == 32u &&
+                resolve_surface(dev, arg(1), &tex, cctx.client_pid) && tex.pixels && tex.bpp == 32u &&
                 x <= tex.width && w <= tex.width - x && y <= tex.height && h <= tex.height - y) {
                 if (tex.is_vram && dev->hw_upload_tex) {
                     uint32_t tmp[512];
@@ -565,8 +603,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 (cctx.state_flags & abi::k3dStateTexMod2x) != 0u,
                 (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u};
             if (static_cast<uint64_t>(tri_cnt) * 18u <= static_cast<uint64_t>(words - 4u) &&
-                resolve_surface(dev, arg(1), &dst) && dst.bpp == 32u &&
-                resolve_surface(dev, arg(2), &tex)) {
+                resolve_surface(dev, arg(1), &dst, cctx.client_pid) && dst.bpp == 32u &&
+                resolve_surface(dev, arg(2), &tex, cctx.client_pid)) {
                 for (uint32_t ti = 0; ti < tri_cnt; ++ti) {
                     const uint16_t b = static_cast<uint16_t>(4u + ti * 18u);
                     surf_draw_tex_tri(dev, dst, tex, nullptr, false,
@@ -582,7 +620,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView dst{}, tex{}, zbuf{};
             const uint32_t tri_cnt = arg(3);
             const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
-                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
+                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             const gpu::core::util::SwRasterState rs{
                 (cctx.state_flags & abi::k3dStateBlend) != 0u,
@@ -595,8 +633,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 (cctx.state_flags & abi::k3dStateTexMod2x) != 0u,
                 (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u};
             if (static_cast<uint64_t>(tri_cnt) * 21u <= static_cast<uint64_t>(words - 4u) &&
-                resolve_surface(dev, arg(1), &dst) && dst.bpp == 32u &&
-                resolve_surface(dev, arg(2), &tex)) {
+                resolve_surface(dev, arg(1), &dst, cctx.client_pid) && dst.bpp == 32u &&
+                resolve_surface(dev, arg(2), &tex, cctx.client_pid)) {
                 const bool use_z = want_z && zbuf.is_vram;
                 if (dst.is_vram && tex.is_vram && (!want_z || zbuf.is_vram) && dev->hw_draw_tex_tris) {
                     if (dev->hw_set_tex_meta) dev->hw_set_tex_meta(dev, 0u, tex.tex_fmt, tex.mip_levels, tex.mip_off);
@@ -624,12 +662,12 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t tex1_fl = arg(4);
             const uint32_t tri_cnt = arg(5);
             const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
-                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
+                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 27u <= static_cast<uint64_t>(words - 6u) &&
-                resolve_surface(dev, arg(1), &dst) && dst.bpp == 32u &&
-                resolve_surface(dev, arg(2), &tex0) &&
-                resolve_surface(dev, arg(3), &tex1)) {
+                resolve_surface(dev, arg(1), &dst, cctx.client_pid) && dst.bpp == 32u &&
+                resolve_surface(dev, arg(2), &tex0, cctx.client_pid) &&
+                resolve_surface(dev, arg(3), &tex1, cctx.client_pid)) {
                 const bool use_z = want_z && zbuf.is_vram;
                 if (dst.is_vram && tex0.is_vram && tex1.is_vram && (!want_z || zbuf.is_vram) &&
                     dev->hw_draw_dual_tex_tris) {
@@ -649,11 +687,11 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView dst{}, tex{}, zbuf{};
             const uint32_t tri_cnt = arg(3);
             const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
-                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
+                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 24u <= static_cast<uint64_t>(words - 4u) &&
-                resolve_surface(dev, arg(1), &dst) && dst.bpp == 32u &&
-                resolve_surface(dev, arg(2), &tex)) {
+                resolve_surface(dev, arg(1), &dst, cctx.client_pid) && dst.bpp == 32u &&
+                resolve_surface(dev, arg(2), &tex, cctx.client_pid)) {
                 const bool use_z = want_z && zbuf.is_vram;
                 if (dst.is_vram && tex.is_vram && (!want_z || zbuf.is_vram) && dev->hw_draw_tex_tris_f) {
                     if (dev->hw_set_tex_meta) dev->hw_set_tex_meta(dev, 0u, tex.tex_fmt, tex.mip_levels, tex.mip_off);
@@ -668,12 +706,12 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t tex1_fl = arg(4);
             const uint32_t tri_cnt = arg(5);
             const bool want_z = ((cctx.state_flags & abi::k3dStateDepthTest) != 0u) &&
-                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf);
+                                cctx.zbuf_handle != 0u && resolve_surface(dev, cctx.zbuf_handle, &zbuf, cctx.client_pid);
             const bool z_write = (cctx.state_flags & abi::k3dStateDepthWrite) != 0u;
             if (static_cast<uint64_t>(tri_cnt) * 30u <= static_cast<uint64_t>(words - 6u) &&
-                resolve_surface(dev, arg(1), &dst) && dst.bpp == 32u &&
-                resolve_surface(dev, arg(2), &tex0) &&
-                resolve_surface(dev, arg(3), &tex1)) {
+                resolve_surface(dev, arg(1), &dst, cctx.client_pid) && dst.bpp == 32u &&
+                resolve_surface(dev, arg(2), &tex0, cctx.client_pid) &&
+                resolve_surface(dev, arg(3), &tex1, cctx.client_pid)) {
                 const bool use_z = want_z && zbuf.is_vram;
                 if (dst.is_vram && tex0.is_vram && tex1.is_vram && (!want_z || zbuf.is_vram) &&
                     dev->hw_draw_dual_tex_tris_f) {
@@ -690,19 +728,23 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 }
             }
         } else if (op == abi::GpuCmdOp::k3dSetAlphaFunc && words >= 3u) {
+            cctx.alpha_func = arg(1);
+            cctx.alpha_ref = static_cast<uint8_t>(arg(2) & 0xFFu);
             if (dev->hw_set_alpha_func) {
-                dev->hw_set_alpha_func(dev, arg(1), static_cast<uint8_t>(arg(2) & 0xFFu));
+                dev->hw_set_alpha_func(dev, cctx.alpha_func, cctx.alpha_ref);
             }
         } else if (op == abi::GpuCmdOp::k3dSetFog && words >= 3u) {
+            cctx.fog_enabled = (arg(1) != 0u);
+            cctx.fog_rgb = arg(2) & 0x00FFFFFFu;
             if (dev->hw_set_fog) {
-                dev->hw_set_fog(dev, arg(1) != 0u, arg(2) & 0x00FFFFFFu);
+                dev->hw_set_fog(dev, cctx.fog_enabled, cctx.fog_rgb);
             }
         } else if (op == abi::GpuCmdOp::kTexUpload16 && words >= 7u) {
             SurfaceView tex{};
             const uint32_t lvl = arg(2), x = arg(3), y = arg(4), w = arg(5), h = arg(6);
             const uint64_t need_words = (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) + 1u) / 2u;
             if (lvl <= 4u && w > 0u && h > 0u && need_words <= static_cast<uint64_t>(words - 7u) &&
-                resolve_surface(dev, arg(1), &tex) && tex.bpp == 16u) {
+                resolve_surface(dev, arg(1), &tex, cctx.client_pid) && tex.bpp == 16u) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
                 const uint32_t byte_off = (lvl == 0u) ? 0u
@@ -726,7 +768,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t lvl = arg(2), x = arg(3), y = arg(4), w = arg(5), h = arg(6);
             if (lvl <= 4u && w > 0u && h > 0u &&
                 static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= static_cast<uint64_t>(words - 7u) &&
-                resolve_surface(dev, arg(1), &tex) && tex.bpp == 32u) {
+                resolve_surface(dev, arg(1), &tex, cctx.client_pid) && tex.bpp == 32u) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
                 const uint32_t byte_off = (lvl == 0u) ? 0u
@@ -769,17 +811,23 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 }
             }
         } else if (op == abi::GpuCmdOp::k3dSetStencil && words >= 8u) {
+            cctx.stencil_func = arg(1);
+            cctx.stencil_ref = static_cast<uint8_t>(arg(2) & 0xFFu);
+            cctx.stencil_mask = static_cast<uint8_t>(arg(3) & 0xFFu);
+            cctx.stencil_writemask = static_cast<uint8_t>(arg(4) & 0xFFu);
+            cctx.stencil_sfail = arg(5);
+            cctx.stencil_zfail = arg(6);
+            cctx.stencil_zpass = arg(7);
             if (dev->hw_set_stencil) {
-                dev->hw_set_stencil(dev, arg(1), static_cast<uint8_t>(arg(2) & 0xFFu),
-                                    static_cast<uint8_t>(arg(3) & 0xFFu),
-                                    static_cast<uint8_t>(arg(4) & 0xFFu),
-                                    arg(5), arg(6), arg(7));
+                dev->hw_set_stencil(dev, cctx.stencil_func, cctx.stencil_ref, cctx.stencil_mask,
+                                    cctx.stencil_writemask, cctx.stencil_sfail, cctx.stencil_zfail,
+                                    cctx.stencil_zpass);
             }
         } else if (op == abi::GpuCmdOp::k3dClearDepthStencil && words >= 4u) {
             SurfaceView zbuf{};
             const uint32_t z24_s8 = arg(2);
             const uint32_t cmask  = arg(3);
-            if (resolve_surface(dev, arg(1), &zbuf) && zbuf.bpp == 32u) {
+            if (resolve_surface(dev, arg(1), &zbuf, cctx.client_pid) && zbuf.bpp == 32u) {
                 if (!(zbuf.is_vram && dev->hw_clear_z24s8 &&
                       dev->hw_clear_z24s8(dev, zbuf.vram_off, zbuf.stride, zbuf.width, zbuf.height, z24_s8, cmask))) {
                     const uint32_t wmask = ((cmask & 1u) ? 0x00FFFFFFu : 0u) | ((cmask & 2u) ? 0xFF000000u : 0u);
@@ -901,6 +949,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                         bo = GemBo{};
                         bo.used = true;
                         bo.handle = g_next_gem_handle++;
+                        bo.owner_pid = cctx.client_pid;
                         bo.flags = req.flags & ~abi::kGemFlagVram;
                         bo.width = w;
                         bo.height = h;
@@ -928,6 +977,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 bo = GemBo{};
                 bo.used = true;
                 bo.handle = g_next_gem_handle++;
+                bo.owner_pid = cctx.client_pid;
                 bo.flags = req.flags;
                 bo.width = w;
                 bo.height = h;
@@ -965,6 +1015,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     bo = GemBo{};
                     bo.used = true;
                     bo.handle = g_next_gem_handle++;
+                    bo.owner_pid = cctx.client_pid;
                     bo.flags = req.flags | abi::kGemFlagShm;
                     bo.width = w;
                     bo.height = h;
@@ -988,6 +1039,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         resp.status = abi::kErrNoEnt;
         for (size_t i = 0; i < kMaxGemBos; ++i) {
             if (g_gem_bos[i].used && g_gem_bos[i].handle == req.handle) {
+                if (!bo_accessible(g_gem_bos[i], cctx.client_pid)) {
+                    resp.status = abi::kErrPerm;
+                    break;
+                }
                 if (g_active_crtc_handle == req.handle) g_active_crtc_handle = abi::kDrmHandleScanout;
                 if (g_gem_bos[i].is_kmap && g_gem_bos[i].pixels) {
                     const uint32_t unmap_sz = (g_gem_bos[i].size + 4095u) & ~4095u;
@@ -1025,7 +1080,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.bpp = dev->bpp;
         }
         SurfaceView s{};
-        if (resolve_surface(dev, req.handle, &s)) {
+        bool perm_denied = false;
+        if (resolve_surface(dev, req.handle, &s, cctx.client_pid, &perm_denied)) {
             g_active_crtc_handle = req.handle;
             if (s.is_vram && dev->hw_set_scanout) {
                 dev->hw_set_scanout(dev, s.vram_off, false);
@@ -1035,12 +1091,13 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.handle = g_active_crtc_handle;
             resp.fence_seq = g_drm_fence_seq;
         } else {
-            resp.status = abi::kErrNoEnt;
+            resp.status = perm_denied ? abi::kErrPerm : abi::kErrNoEnt;
         }
     } else if (op == abi::DrmOp::kPageFlip) {
         SurfaceView dst{}, src{};
-        if (resolve_surface(dev, abi::kDrmHandleScanout, &dst) &&
-            resolve_surface(dev, req.handle, &src)) {
+        bool perm_denied = false;
+        if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.client_pid) &&
+            resolve_surface(dev, req.handle, &src, cctx.client_pid, &perm_denied)) {
             if (src.is_vram && dev->hw_set_scanout) {
                 const bool vsync = (req.flags & abi::kPageFlipFlagVsync) != 0u;
                 dev->hw_set_scanout(dev, src.vram_off, vsync);
@@ -1054,7 +1111,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.handle = req.handle;
             resp.fence_seq = g_drm_fence_seq;
         } else {
-            resp.status = abi::kErrNoEnt;
+            resp.status = perm_denied ? abi::kErrPerm : abi::kErrNoEnt;
         }
     } else if (op == abi::DrmOp::kCsSubmit) {
         const uint8_t* cs_ptr = nullptr;
@@ -1076,8 +1133,11 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
         const uint32_t target_h = (req.handle != 0u) ? req.handle : g_active_crtc_handle;
         SurfaceView s{};
+        bool perm_denied = false;
         char* cshm = (req.cs_shm_id != 0) ? map_client_shm(ring, req.cs_shm_id) : nullptr;
-        if (!resolve_surface(dev, target_h, &s) || s.bpp != 32u || !cshm || req.width == 0 || req.height == 0) {
+        if (!resolve_surface(dev, target_h, &s, cctx.client_pid, &perm_denied)) {
+            resp.status = perm_denied ? abi::kErrPerm : abi::kErrInval;
+        } else if (s.bpp != 32u || !cshm || req.width == 0 || req.height == 0) {
             resp.status = abi::kErrInval;
         } else if (req.x >= s.width || req.y >= s.height) {
             resp.status = abi::kErrInval;

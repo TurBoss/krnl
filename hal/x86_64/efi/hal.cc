@@ -827,7 +827,21 @@ uint32_t cpu_to_apic_id(hal::CpuId cpu) {
     return cpu;
 }
 
-hal::CpuId current_cpu_id() {
+struct alignas(64) CpuLocal {
+    uint32_t cpu_id;
+    uint32_t pad;
+};
+
+CpuLocal g_cpu_local[hal::kMaxCpus]{};
+bool g_gs_base_ready = false;
+
+void init_cpu_gs(uint32_t cpu) {
+    if (cpu >= hal::kMaxCpus) return;
+    g_cpu_local[cpu].cpu_id = cpu;
+    wrmsr(0xC0000101u, reinterpret_cast<uint64_t>(&g_cpu_local[cpu])); // IA32_GS_BASE
+}
+
+hal::CpuId lapic_cpu_id() {
     if (g_lapic_base == 0) return 0;
     const uint32_t hw_apic = lapic_r32(0x020) >> 24;
     if (g_acpi_cpu_count > 0) {
@@ -836,6 +850,13 @@ hal::CpuId current_cpu_id() {
         }
     }
     return (hw_apic < hal::kMaxCpus) ? static_cast<hal::CpuId>(hw_apic) : 0u;
+}
+
+hal::CpuId current_cpu_id() {
+    if (!g_gs_base_ready) return 0;
+    uint32_t id = 0;
+    asm volatile("movl %%gs:0, %0" : "=r"(id));
+    return id;
 }
 
 uint32_t detect_cpu_count() {
@@ -1382,7 +1403,8 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId)) {
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     asm volatile("fninit");
     init_lapic();
-    const uint32_t cpu = current_cpu_id();
+    const uint32_t cpu = lapic_cpu_id();
+    init_cpu_gs(cpu);
     const uint16_t tss_sel = static_cast<uint16_t>(0x28u + cpu * 0x10u);
     asm volatile("ltr %%ax" : : "a"(tss_sel));
     entry(cpu);
@@ -1476,6 +1498,8 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     calibrate_tsc();
     init_idt_and_pic();
     init_lapic();
+    init_cpu_gs(0);
+    g_gs_base_ready = true;
     if (g_acpi_cpu_count > 1 && g_lapic_base != 0) {
         const uint8_t bsp_apic = static_cast<uint8_t>(lapic_r32(0x020) >> 24);
         for (uint32_t i = 1; i < g_acpi_cpu_count; ++i) {

@@ -65,7 +65,7 @@ hal_enter_user_mode_asm:
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %fs
-    mov %ax, %gs
+    /* Keep %gs untouched so kernel IA32_GS_BASE per-CPU pointer stays intact. */
 
     pushq $0x1B           /* SS */
     pushq %rdx            /* RSP */

@@ -1943,6 +1943,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
+                (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk)) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
@@ -3277,6 +3278,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
+                (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk)) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
@@ -5950,6 +5952,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
             if ((d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
                 (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                 (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
+                (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                 (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
                 (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
                  (t->caps & kCapConsole) != 0)) {

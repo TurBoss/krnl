@@ -201,7 +201,10 @@ constexpr uint32_t kOpenAccessRead    = 1u;
 constexpr uint32_t kOpenAccessWrite   = 2u;
 constexpr uint32_t kOpenAccessBoth    = 3u;
 
-constexpr size_t kMaxFhLen = 128;
+constexpr size_t kMaxFhLen    = 128;
+constexpr size_t kMaxNfsRead  = 4096u;
+constexpr size_t kMaxNfsWrite = 4096u;
+constexpr size_t kRpcBufSize  = 6144u;
 
 struct NfsFh {
     uint8_t data[kMaxFhLen]{};
@@ -272,8 +275,8 @@ struct NfsClient {
 
     NfsFh    root_fh{};
 
-    uint8_t  tx_buf[4096]{};
-    uint8_t  rx_buf[4096]{};
+    uint8_t  tx_buf[kRpcBufSize]{};
+    uint8_t  rx_buf[kRpcBufSize]{};
 
     void close_tcp(abi::IoRing& ring) {
         if (data_fd >= 0) {
@@ -309,7 +312,8 @@ struct NfsClient {
                 if (w == abi::kErrAgain) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 214));
             }
             if (w <= 0) return false;
-            off += static_cast<size_t>(w);
+            const size_t wrote = (static_cast<size_t>(w) < chunk) ? static_cast<size_t>(w) : chunk;
+            off += wrote;
         }
         return true;
     }
@@ -598,13 +602,13 @@ struct NfsClient {
             enc.put_u32(create_seq);
             enc.put_u32(0u); // csa_flags
             auto put_chan = [&](uint32_t max_reqs) {
-                enc.put_u32(0u);    // headerpadsize
-                enc.put_u32(4096u); // maxrequestsize
-                enc.put_u32(4096u); // maxresponsesize
-                enc.put_u32(4096u); // maxresponsesize_cached
-                enc.put_u32(16u);   // maxoperations
+                enc.put_u32(0u);                                // headerpadsize
+                enc.put_u32(static_cast<uint32_t>(kRpcBufSize)); // maxrequestsize
+                enc.put_u32(static_cast<uint32_t>(kRpcBufSize)); // maxresponsesize
+                enc.put_u32(static_cast<uint32_t>(kRpcBufSize)); // maxresponsesize_cached
+                enc.put_u32(16u);                               // maxoperations
                 enc.put_u32(max_reqs);
-                enc.put_u32(0u);    // rdma_ird len
+                enc.put_u32(0u);                                // rdma_ird len
             };
             put_chan(4u);
             put_chan(1u);
@@ -859,7 +863,7 @@ struct NfsClient {
     int32_t read_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
                       uint64_t offset, uint32_t count, char* dst) {
         if (!mounted) return abi::kErrInval;
-        if (count > 1280u) count = 1280u;
+        if (count > kMaxNfsRead) count = static_cast<uint32_t>(kMaxNfsRead);
         XdrEnc enc = begin_compound(3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
@@ -885,7 +889,7 @@ struct NfsClient {
     int32_t write_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
                        uint64_t offset, const char* src, uint32_t count) {
         if (!mounted) return abi::kErrInval;
-        if (count > 1024u) count = 1024u;
+        if (count > kMaxNfsWrite) count = static_cast<uint32_t>(kMaxNfsWrite);
         XdrEnc enc = begin_compound(3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
@@ -894,7 +898,7 @@ struct NfsClient {
         enc.put_u32(sid.seqid);
         enc.put_fixed(sid.other, 12);
         enc.put_u64(offset);
-        enc.put_u32(0u); // UNSTABLE4 (avoids per-1280B server fsync stall)
+        enc.put_u32(0u); // UNSTABLE4 (avoids per-chunk server fsync stall)
         enc.put_opaque(src, count);
 
         XdrDec dec(nullptr, 0);
