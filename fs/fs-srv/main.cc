@@ -519,7 +519,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (static_cast<int32_t>(msg.reserved) == ep_fsroot) {
                 int32_t reply_code = abi::kErrOk;
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-                    if (msg.data[0] == '.' && msg.data[1] == '\0') {
+                    const bool root = msg.data[0] == '.' && msg.data[1] == '\0';
+                    const bool exclusive = (msg.file_offset & (abi::kOpenCreate | abi::kOpenExclusive)) ==
+                                           (abi::kOpenCreate | abi::kOpenExclusive);
+                    if (exclusive && (root || find_inode(msg.data) >= 0)) {
+                        reply_code = abi::kErrExists;
+                    } else if (root) {
                         reply_code = abi::kErrNoMem;
                         for (size_t fi = 1; fi < kMaxOpenFids; ++fi) {
                             if (!fids[fi].used) {
@@ -552,7 +557,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         ++ni;
                                     }
                                     inodes[i].name[ni] = '\0';
-                                    inodes[i].mode = 0644u;
+                                    inodes[i].mode = abi::creation_mode(msg.file_offset, 0644u);
                                     inodes[i].mtime = now_ticks();
                                     inodes[i].uid = msg.client_uid;
                                     inodes[i].gid = msg.client_gid;
@@ -596,7 +601,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
                     if (find_inode(msg.data) >= 0) {
-                        reply_code = abi::kErrOk;
+                        reply_code = (msg.file_offset & abi::kCreateMode) ? abi::kErrExists : abi::kErrOk;
                     } else if (!parent_dir_ok(msg.data)) {
                         reply_code = abi::kErrNoEnt;
                     } else {
@@ -614,7 +619,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     ++ni;
                                 }
                                 inodes[i].name[ni] = '\0';
-                                inodes[i].mode = 0755u;
+                                inodes[i].mode = abi::creation_mode(msg.file_offset, 0755u);
                                 inodes[i].mtime = now_ticks();
                                 inodes[i].uid = msg.client_uid;
                                 inodes[i].gid = msg.client_gid;
@@ -626,7 +631,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-                    const int32_t ino = find_inode(msg.data);
+                    int32_t ino = find_inode(msg.data);
+                    if (ino >= 0 && !(msg.file_offset & abi::kStatNoFollow)) ino = resolve_symlink(ino);
                     if (ino < 0) {
                         reply_code = abi::kErrNoEnt;
                     } else {
@@ -950,6 +956,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             ctl_resp_len = q;
                         } else {
                             ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOENT");
+                        }
+                    } else if (wlen > 9 && __builtin_memcmp(cmd, "readlink ", 9) == 0) {
+                        const int32_t ino = find_inode(cmd + 9);
+                        if (ino >= 0 && inodes[ino].kind == 3 && inodes[ino].size < sizeof(ctl_resp)) {
+                            cached_read_sector(inodes[ino].sectors[0], sec_scratch);
+                            ctl_resp_len = inodes[ino].size;
+                            for (size_t i = 0; i < ctl_resp_len; ++i) ctl_resp[i] = static_cast<char>(sec_scratch[i]);
                         }
                     } else if (wlen > 8 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'm' &&
                                cmd[3] == 'l' && cmd[4] == 'i' && cmd[5] == 'n' && cmd[6] == 'k' && cmd[7] == ' ') {

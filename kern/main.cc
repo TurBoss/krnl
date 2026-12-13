@@ -1493,6 +1493,8 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     for (size_t i = 0; i < kMaxServices; ++i) {
         if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(resolved, resolved_len, g_services[i].path)) {
+            if ((sqe.op_flags & (abi::kOpenCreate | abi::kOpenExclusive)) ==
+                (abi::kOpenCreate | abi::kOpenExclusive)) return abi::kErrExists;
             return alloc_fd(t, FdKind::kService, static_cast<uint8_t>(i), sqe.op_flags);
         }
     }
@@ -1754,6 +1756,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     msg.client_id = t->id;
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
+    msg.file_offset = sqe.op_flags;
     msg.op = static_cast<uint32_t>(op);
     msg.len = static_cast<uint32_t>(sub_len);
     for (size_t i = 0; i < sub_len; ++i) msg.data[i] = sub[i];

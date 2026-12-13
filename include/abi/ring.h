@@ -102,7 +102,19 @@ enum OpenFlags : uint32_t {
     kOpenCreate = 1u << 2,
     kOpenAppend = 1u << 3,
     kOpenTrunc  = 1u << 4,
+    kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
 };
+
+// Optional creation permissions for kOpen and kMkdir. Older clients use server defaults.
+inline constexpr uint32_t kCreateMode = 1u << 6;
+inline constexpr uint32_t kCreateModeShift = 8;
+inline constexpr uint32_t kCreateModeMask = 0777u;
+inline constexpr uint32_t kStatNoFollow = 1u << 0;
+
+inline constexpr uint16_t creation_mode(uint32_t flags, uint16_t fallback) {
+    return (flags & kCreateMode) ? static_cast<uint16_t>((flags >> kCreateModeShift) & kCreateModeMask)
+                                 : fallback;
+}
 
 enum CapBits : uint32_t {
     kCapConsole = 1u << 0,
@@ -155,7 +167,7 @@ struct FbBootInfo {
 
 struct StatInfo {
     uint32_t inode;
-    uint32_t kind;   // 1 = file, 2 = directory
+    uint32_t kind;   // 1 = file, 2 = directory, 3 = symbolic link
     uint32_t size;   // byte size
     uint32_t blocks; // 512-byte sectors allocated
 };
@@ -196,6 +208,7 @@ enum ErrCode : int32_t {
     kErrNotImpl  = -6,
     kErrAgain    = -7,
     kErrReset    = -8,
+    kErrExists   = -9,
     kErrTimedOut = -110,
 };
 
@@ -212,7 +225,7 @@ struct IpcMsg {
     uint32_t len;
     uint32_t shm_id;     // Non-zero when zero-copy SHM payload is used
     uint32_t shm_offset; // Offset into shared 4 KiB page
-    uint32_t file_offset;// Byte/sector offset for kRead/kWrite, or open flags for kOpen
+    uint32_t file_offset;// Byte/sector offset for kRead/kWrite, or op_flags for kOpen/kMkdir/kStat
     uint32_t reserved;   // Endpoint index on kIpcRecvAny
     uint32_t fid;        // Server-assigned file handle for prefix-mounted VFS
     uint16_t client_uid; // Caller UID credential

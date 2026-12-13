@@ -32,7 +32,7 @@ constexpr uint32_t kTftpDiskBlocks = 256; // 256 KiB TFTP diskless RAM-disk
 alignas(16) uint8_t g_mem_disk[kMemDiskBlocks * 1024];
 uint8_t* g_tftp_disk = nullptr;
 bool g_use_mem_disk = false;
-char g_ctl_resp[96] = "ok\n";
+char g_ctl_resp[128] = "ok\n";
 
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
     const int32_t fd = usr::p9_open(ring, "/proc/rtc", abi::kOpenRead);
@@ -934,39 +934,54 @@ struct Ext2Fs {
         return false;
     }
 
-    uint32_t resolve_path(const char* rel, size_t rlen, int depth = 0) {
+    int32_t read_link(const uint8_t raw[128], char* out, uint32_t cap) {
+        if ((rd_le16(raw) & 0xF000u) != 0xA000u) return abi::kErrInval;
+        const uint32_t size = rd_le32(raw + 4);
+        const uint32_t count = size < cap ? size : cap;
+        if (size <= 60u && rd_le32(raw + 28) == 0) {
+            for (uint32_t i = 0; i < count; ++i) out[i] = static_cast<char>(raw[40 + i]);
+            return static_cast<int32_t>(count);
+        }
+        uint32_t copied = 0;
+        while (copied < count) {
+            const uint32_t phys = get_inode_block(raw, copied / block_size);
+            const uint8_t* block = phys != 0 ? cache_get(phys) : nullptr;
+            if (!block) return abi::kErrInval;
+            const uint32_t remain = count - copied;
+            const uint32_t chunk = remain < block_size ? remain : block_size;
+            for (uint32_t i = 0; i < chunk; ++i) out[copied + i] = static_cast<char>(block[i]);
+            copied += chunk;
+        }
+        return static_cast<int32_t>(copied);
+    }
+
+    uint32_t resolve_path(const char* rel, size_t rlen, bool follow_final = true,
+                          uint32_t start_ino = kExt2RootIno, int depth = 0) {
         if (depth > 8) return 0;
-        uint32_t cur = kExt2RootIno;
+        uint32_t cur = start_ino;
         size_t p = 0;
         while (p < rlen) {
             while (p < rlen && rel[p] == '/') ++p;
             if (p >= rlen) break;
             size_t start = p;
             while (p < rlen && rel[p] != '/') ++p;
-            cur = dir_lookup(cur, rel + start, p - start);
+            const uint32_t parent = cur;
+            cur = dir_lookup(parent, rel + start, p - start);
             if (cur == 0) return 0;
             uint8_t sraw[128];
-            if (read_inode(cur, sraw) && (rd_le16(sraw + 0) & 0xF000u) == 0xA000u) {
-                const uint32_t slen = rd_le32(sraw + 4);
-                char target[128]{};
-                size_t tlen = (slen < sizeof(target) - 1) ? slen : (sizeof(target) - 1);
-                if (slen <= 60u) {
-                    for (size_t k = 0; k < tlen; ++k) target[k] = static_cast<char>(sraw[40 + k]);
-                } else {
-                    const uint32_t blk = rd_le32(sraw + 40);
-                    static uint8_t sblk[4096];
-                    if (blk == 0 || !read_block(blk, sblk)) return 0;
-                    for (size_t k = 0; k < tlen; ++k) target[k] = static_cast<char>(sblk[k]);
-                }
-                target[tlen] = '\0';
+            if ((p < rlen || follow_final) && read_inode(cur, sraw) && (rd_le16(sraw) & 0xF000u) == 0xA000u) {
+                char target[128];
+                const int32_t tlen = read_link(sraw, target, sizeof(target));
+                if (tlen <= 0 || static_cast<uint32_t>(tlen) >= sizeof(target)) return 0;
                 const char* tp = target;
-                size_t tl = tlen;
-                if (tl >= 6 && tp[0] == '/' && tp[1] == 'e' && tp[2] == 'x' && tp[3] == 't' && tp[4] == '2' && tp[5] == '/') {
-                    tp += 6; tl -= 6;
-                } else if (tl >= 1 && tp[0] == '/') {
-                    ++tp; --tl;
+                size_t tl = static_cast<size_t>(tlen);
+                const uint32_t target_root = tp[0] == '/' ? kExt2RootIno : parent;
+                if (tl >= 5 && tp[0] == '/' && tp[1] == 'e' && tp[2] == 'x' && tp[3] == 't' && tp[4] == '2' &&
+                    (tl == 5 || tp[5] == '/')) {
+                    tp += 5;
+                    tl -= 5;
                 }
-                cur = resolve_path(tp, tl, depth + 1);
+                cur = resolve_path(tp, tl, true, target_root, depth + 1);
                 if (cur == 0) return 0;
             }
         }
@@ -1301,11 +1316,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             const char* rel = msg.data;
             const size_t rlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
-            if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
-                reply_status = static_cast<int32_t>(kCtlFid);
+            const bool exclusive = (msg.file_offset & (abi::kOpenCreate | abi::kOpenExclusive)) ==
+                                   (abi::kOpenCreate | abi::kOpenExclusive);
+            if (exclusive && fs.resolve_path(rel, rlen, false) != 0) {
+                reply_status = abi::kErrExists;
+            } else if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
+                reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kCtlFid);
             } else if (rlen == 7 && rel[0] == '.' && rel[1] == 's' && rel[2] == 't' && rel[3] == 'a' &&
                        rel[4] == 't' && rel[5] == 'f' && rel[6] == 's') {
-                reply_status = static_cast<int32_t>(kStatFsFid);
+                reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kStatFsFid);
             } else {
                 uint32_t ino = fs.resolve_path(rel, rlen);
                 bool existed = (ino != 0);
@@ -1318,7 +1337,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (nino != 0) {
                             uint8_t raw[128]{};
                             const uint32_t now = read_rtc_epoch(ring);
-                            wr_le16(raw + 0, 0x81A4u); // regular file 0644
+                            wr_le16(raw, 0x8000u | abi::creation_mode(msg.file_offset, 0644u));
+                            wr_le16(raw + 2, msg.client_uid);
+                            wr_le16(raw + 24, msg.client_gid);
                             wr_le32(raw + 8, now);     // i_atime
                             wr_le32(raw + 12, now);    // i_ctime
                             wr_le32(raw + 16, now);    // i_mtime
@@ -1496,6 +1517,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 bool custom_resp = false;
                 if (clen >= 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
                     ok_ctl = fs.fsync_all();
+                } else if (clen > 9 && __builtin_memcmp(cmd, "readlink ", 9) == 0) {
+                    const uint32_t ino = fs.resolve_path(cmd + 9, clen - 9, false);
+                    uint8_t raw[128];
+                    if (ino && fs.read_inode(ino, raw) && rd_le32(raw + 4) < sizeof(g_ctl_resp)) {
+                        const int32_t n = fs.read_link(raw, g_ctl_resp, sizeof(g_ctl_resp) - 1);
+                        if (n > 0) {
+                            g_ctl_resp[n] = '\0';
+                            ok_ctl = custom_resp = true;
+                        }
+                    }
                 } else if (clen > 8 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'm' &&
                            cmd[3] == 'l' && cmd[4] == 'i' && cmd[5] == 'n' && cmd[6] == 'k' && cmd[7] == ' ') {
                     const char* p = cmd + 8;
@@ -1648,6 +1679,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             g_ctl_resp[rp++] = static_cast<char>('0' + ((mode >> 6) & 7u));
                             g_ctl_resp[rp++] = static_cast<char>('0' + ((mode >> 3) & 7u));
                             g_ctl_resp[rp++] = static_cast<char>('0' + (mode & 7u));
+                            rp = usr::append_str(g_ctl_resp, rp, " ino=");
+                            rp = usr::append_uint(g_ctl_resp, rp, ino);
                             rp = usr::append_str(g_ctl_resp, rp, " nlink=");
                             rp = usr::append_uint(g_ctl_resp, rp, nlink);
                             rp = usr::append_str(g_ctl_resp, rp, " size=");
@@ -1744,7 +1777,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (!fs.resolve_parent(msg.data, msg.len, &parent_ino, &leaf, &leaf_len)) {
                 reply_status = abi::kErrNoEnt;
             } else if (fs.dir_lookup(parent_ino, leaf, leaf_len) != 0) {
-                reply_status = abi::kErrInval;
+                reply_status = abi::kErrExists;
             } else {
                 const uint32_t nino = fs.alloc_inode();
                 const uint32_t blk = (nino != 0) ? fs.alloc_block() : 0;
@@ -1763,7 +1796,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
                     uint8_t raw[128]{};
                     const uint32_t now = read_rtc_epoch(ring);
-                    wr_le16(raw + 0, 0x41EDu); // dir 0755
+                    wr_le16(raw, 0x4000u | abi::creation_mode(msg.file_offset, 0755u));
+                    wr_le16(raw + 2, msg.client_uid);
+                    wr_le16(raw + 24, msg.client_gid);
                     wr_le32(raw + 4, fs.block_size);
                     wr_le32(raw + 8, now);
                     wr_le32(raw + 12, now);
@@ -1932,14 +1967,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
             const size_t stlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
-            const uint32_t ino = fs.resolve_path(msg.data, stlen);
+            const uint32_t ino = fs.resolve_path(msg.data, stlen, !(msg.file_offset & abi::kStatNoFollow));
             uint8_t raw[128];
             if (ino == 0 || !fs.read_inode(ino, raw)) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint16_t mode = rd_le16(raw + 0);
                 const uint32_t size = rd_le32(raw + 4);
-                const uint32_t kind = ((mode & 0xF000u) == 0x4000u) ? 2u : 1u;
+                const uint16_t type = mode & 0xF000u;
+                const uint32_t kind = type == 0x4000u ? 2u : type == 0xA000u ? 3u : 1u;
                 abi::StatInfo st{};
                 st.size = size;
                 st.kind = kind;
