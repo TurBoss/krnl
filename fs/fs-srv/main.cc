@@ -850,6 +850,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
 
+            // Only /fs/ctl accepts writes among the exact-match endpoints.
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) &&
+                static_cast<int32_t>(msg.reserved) != ep_ctl) {
+                has_reply = true;
+                reply_req_id = msg.req_id;
+                reply_status = abi::kErrPerm;
+                continue;
+            }
+
             char cache_buf[80];
             const char* src = motd;
             size_t src_len = motd_len;
@@ -1130,19 +1139,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 (void)ep_motd;
             }
 
+            reply_status = abi::kErrOk;
             if (msg.shm_id != 0) {
                 char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                 if (dst) {
-                    size_t n = src_len < msg.len ? src_len : msg.len;
+                    const size_t offset = msg.file_offset;
+                    const size_t remaining = offset < src_len ? src_len - offset : 0;
+                    const size_t n = remaining < msg.len ? remaining : msg.len;
+                    reply_status = static_cast<uint32_t>(n);
                     for (size_t i = 0; i < n; ++i) {
-                        dst[msg.shm_offset + i] = src[i];
+                        dst[msg.shm_offset + i] = src[offset + i];
                     }
                     if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                 }
             }
             has_reply = true;
             reply_req_id = msg.req_id;
-            reply_status = abi::kErrOk;
         } else if (r == abi::kErrAgain) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 304));
         }
