@@ -2560,7 +2560,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                                  "/ext2/bin/cat /ext2/etc/hostname", cap, sizeof(cap));
             const bool cat_ok = (cat_rc == 0 && cap[0] == 'k' && cap[1] == 'r' && cap[2] == 'n' && cap[3] == 'l');
 
-            char lscap[256]{};
+            static char lscap[1024];
             const int32_t ls_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ls",
                                                 "/ext2/bin/ls /ext2/bin", lscap, sizeof(lscap));
             auto has_sub = [](const char* h, const char* n) -> bool {
@@ -2845,7 +2845,7 @@ static const char* g_ctl_path = "/dev/consctl";
                     const int32_t trc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/touch",
                                                       "/ext2/bin/touch /ext2/touched.txt", nullptr, 0);
                     const int32_t drc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/date",
-                                                      "/ext2/bin/date", dout, sizeof(dout));
+                                                      "/ext2/bin/date +epoch=%s", dout, sizeof(dout));
                     const int32_t urc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/uname",
                                                       "/ext2/bin/uname -srm", uout, sizeof(uout));
                     static constexpr char kTouchPath[] = "/ext2/touched.txt";
@@ -6389,7 +6389,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t env_init_fd = usr::p9_open(ring, "/proc/env", abi::kOpenWrite);
     if (env_init_fd >= 0) {
-        static constexpr char kDefEnv[] = "PATH=/ext2/bin:/fs/bin:/boot";
+        static constexpr char kDefEnv[] = "PATH=/ext2/bin:/fs/bin:/boot TMPDIR=/ext2/tmp";
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(env_init_fd),
                                            reinterpret_cast<uintptr_t>(kDefEnv),
                                            sizeof(kDefEnv) - 1, 0, 14));
