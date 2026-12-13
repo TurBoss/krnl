@@ -75,6 +75,7 @@ constexpr uint32_t k3dStateTexAdd       = 1u << 22; // GL 1.3/1.4 GL_ADD texture
 constexpr uint32_t k3dStateTexMipmap    = 1u << 23; // Enable hardware mipmap minfilter on TMU0
 constexpr uint32_t k3dStateStencilTest  = 1u << 24; // Enable hardware 8-bit stencil test (GL_STENCIL_TEST)
 constexpr uint32_t k3dStateBlendMul2x   = 1u << 25; // Multiplicative 2x blend (DST_COLOR, SRC_COLOR)
+constexpr uint32_t k3dStateNoColorWrite = 1u << 26; // Disable color buffer writes (glColorMask(FALSE,...))
 
 // Stage-1 texture flags for GpuCmdOp::k3dDrawDualTexTrisZ / k3dDrawDualTexTrisF
 constexpr uint32_t kDualTex1Mod2x     = 1u << 0; // Stage 1 GL_RGB_SCALE=2.0 (2x overbright lightmap)

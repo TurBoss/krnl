@@ -258,7 +258,6 @@ constexpr uint32_t  kGcnImgNumUnorm             = 0u;  // IMG_NUM_FORMAT_UNORM
 constexpr uint32_t  kGcnBufFmt32_32_32_32       = 14u; // BUF_DATA_FORMAT_32_32_32_32
 constexpr uint32_t  kGcnBufNumFloat             = 7u;  // BUF_NUM_FORMAT_FLOAT
 constexpr uint32_t  kGcnDepthFmt16              = 1u;  // Z_16
-constexpr uint32_t  kGcnDepthFmt24              = 2u;  // Z_24
 
 // Compare / Blend / Stencil enums (matching GCN hardware encodings)
 constexpr uint32_t  kGcnCmpNever                = 0u;
@@ -1871,6 +1870,9 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
             gcn_emit_cache_sync(d, kCoherShIcActionEna | kCoherShKcActionEna |
                                    kCoherTcActionEna | kCoherTcl1ActionEna);
         }
+    } else if (d->state_dirty) {
+        gcn_emit_cache_sync(d, kCoherShIcActionEna | kCoherShKcActionEna |
+                               kCoherTcActionEna | kCoherTcl1ActionEna);
     }
 
     if (d->state_dirty || d->last_dst_off != dst_vram_off || d->last_pitch != pitch_px) {
@@ -1883,19 +1885,24 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
                       ((st & abi::k3dStateDepthTest) != 0u);
     const bool z_wr = (z_vram_off != 0xFFFFFFFFu && z_vram_off < d->base.vram_bytes) &&
                       (z_write || ((st & abi::k3dStateDepthWrite) != 0u));
-    const bool has_z = (z_en || z_wr);
+    const bool st_en = (z_vram_off != 0xFFFFFFFFu && z_vram_off < d->base.vram_bytes) &&
+                       d->z24s8 && ((st & abi::k3dStateStencilTest) != 0u);
+    const bool has_z = (z_en || z_wr || st_en);
     if (d->state_dirty || d->last_z_off != (has_z ? z_vram_off : 0xFFFFFFFFu)) {
         if (has_z) {
             const uint64_t db_mc = d->vram_mc_base + z_vram_off;
             const uint32_t pitch_tile = ((pitch_px + 7u) >> 3);
-            const uint32_t slice_tile = pitch_tile * ((fb_h + 7u) >> 3);
-            const uint32_t db_fmt = d->z24s8 ? kGcnDepthFmt24 : kGcnDepthFmt16;
-            pm4_set_context_reg(emit, kCtxDbZInfo, db_fmt & 0x3u);
+            const uint32_t height_tile = ((fb_h + 7u) >> 3);
+            const uint32_t slice_tile = pitch_tile * height_tile;
+            // Inside a 4B/px Z24S8 BO, place Z_16 (2B/px) at offset 0 and S_8 (1B/px) right after it (4KiB aligned).
+            const uint32_t z16_bytes = ((pitch_tile * 8u * height_tile * 8u * 2u) + 4095u) & ~4095u;
+            const uint64_t st_mc = db_mc + z16_bytes;
+            pm4_set_context_reg(emit, kCtxDbZInfo, kGcnDepthFmt16);
             pm4_set_context_reg(emit, kCtxDbStencilInfo, d->z24s8 ? 1u : 0u);
             pm4_set_context_reg(emit, kCtxDbZReadBase, static_cast<uint32_t>(db_mc >> 8));
             pm4_set_context_reg(emit, kCtxDbZWriteBase, static_cast<uint32_t>(db_mc >> 8));
-            pm4_set_context_reg(emit, kCtxDbStencilReadBase, static_cast<uint32_t>(db_mc >> 8));
-            pm4_set_context_reg(emit, kCtxDbStencilWriteBase, static_cast<uint32_t>(db_mc >> 8));
+            pm4_set_context_reg(emit, kCtxDbStencilReadBase, static_cast<uint32_t>(st_mc >> 8));
+            pm4_set_context_reg(emit, kCtxDbStencilWriteBase, static_cast<uint32_t>(st_mc >> 8));
             pm4_set_context_reg(emit, kCtxDbDepthSize, (pitch_tile > 0u ? pitch_tile - 1u : 0u) & 0x7FFu);
             pm4_set_context_reg(emit, kCtxDbDepthSlice, (slice_tile > 0u ? slice_tile - 1u : 0u) & 0x3FFFFFu);
             pm4_set_context_reg(emit, kCtxDbDepthView, 0u);
@@ -1907,7 +1914,8 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
     }
 
     if (d->state_dirty) {
-        pm4_set_context_reg(emit, kCtxCbTargetMask, 0xFu);
+        const uint32_t col_mask = (st & abi::k3dStateNoColorWrite) ? 0u : 0xFu;
+        pm4_set_context_reg(emit, kCtxCbTargetMask, col_mask);
         pm4_set_context_reg(emit, kCtxCbShaderMask, 0xFu);
 
         const bool blend_en = (st & abi::k3dStateBlend) != 0u;
@@ -1934,7 +1942,6 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
         else if (st & abi::k3dStateDepthEq)   z_func = kGcnCmpEqual;
         else if (st & abi::k3dStateDepthNeq)  z_func = kGcnCmpNotEqual;
 
-        const bool st_en = has_z && d->z24s8 && ((st & abi::k3dStateStencilTest) != 0u);
         const uint32_t db_cntl = (st_en ? (1u << 0) : 0u) |
                                  (z_en ? (1u << 1) : 0u) |
                                  (z_wr ? (1u << 2) : 0u) |
@@ -2017,11 +2024,11 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
 
     // Bind VS & PS programs + VB user data
     const uint32_t vs_off = (tex_count >= 2u) ? kShVsTex2 : (tex_count == 1u ? kShVsTex1 : kShVsGouraud);
-    const uint32_t ps_user_sgprs = (ps_pool_off == kShPsDyn3d) ? 6u : 16u;
+    const uint32_t ps_vgprs = (ps_pool_off == kShPsDyn3d) ? 7u : 15u; // 32 VGPRs for dyn PS, 64 for TGSI PS
     gcn_emit_shader_pgm(d, kShSpiPgmLoVs, d->vram_mc_base + d->shader_vram_off + vs_off,
                         (7u << 0) | (1u << 6) | (0xC0u << 12), (8u << 1)); // 32 VGPRs, 16 SGPRs, 8 user SGPRs
     gcn_emit_shader_pgm(d, kShSpiPgmLoPs, d->vram_mc_base + d->shader_vram_off + ps_pool_off,
-                        (7u << 0) | (2u << 6) | (0xC0u << 12), (ps_user_sgprs << 1)); // 32 VGPRs, 24 SGPRs
+                        (ps_vgprs << 0) | (2u << 6) | (0xC0u << 12), (6u << 1)); // 24 SGPRs, 6 user SGPRs
     gcn_emit_vb_user_data(d, vb_mc, vb_bytes, stride);
 }
 
@@ -2172,11 +2179,21 @@ bool gcn_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                         uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u || z_vram_off >= d->base.vram_bytes) return false;
-    if ((clear_mask & 3u) != 3u) return false;
-    for (uint32_t row = 0; row < h; ++row) {
-        const uint64_t dst_mc = d->vram_mc_base + z_vram_off + static_cast<uint64_t>(row) * pitch_px * 4u;
-        if (!gcn_emit_dma_fill(d, dst_mc, z24_s8, w * 4u)) return false;
+    const uint32_t pitch_tile = ((pitch_px + 7u) >> 3);
+    const uint32_t height_tile = ((h + 7u) >> 3);
+    const uint32_t z16_bytes = ((pitch_tile * 8u * height_tile * 8u * 2u) + 4095u) & ~4095u;
+    const uint32_t s8_bytes  = ((pitch_tile * 8u * height_tile * 8u) + 3u) & ~3u;
+    if (clear_mask & 1u) {
+        const uint16_t z16 = static_cast<uint16_t>((z24_s8 >> 8) & 0xFFFFu);
+        const uint32_t zpair = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
+        if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off, zpair, z16_bytes)) return false;
     }
+    if (clear_mask & 2u) {
+        const uint32_t s8 = (z24_s8 >> 24) & 0xFFu;
+        const uint32_t s32 = s8 | (s8 << 8) | (s8 << 16) | (s8 << 24);
+        if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off + z16_bytes, s32, s8_bytes)) return false;
+    }
+    gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
     gcn_ring_commit(d);
     return true;
 }
@@ -2490,18 +2507,80 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (stage != 1u || shader_id == 0u || !tgsi || len == 0u || d->shader_va == 0) return false;
 
+    // Pre-pass: parse IMM[n] FLT32 {0x..., 0x..., 0x..., 0x...} declarations and check TEX usage
+    uint32_t imm_vals[8][4]{};
+    bool uses_tex = false;
+    {
+        size_t pos = 0u;
+        while (pos < len) {
+            size_t nl = pos;
+            while (nl < len && tgsi[nl] != '\n') ++nl;
+            const char* ln = tgsi + pos;
+            const size_t ll = nl - pos;
+            pos = (nl < len) ? (nl + 1u) : len;
+            if (ll >= 4u && ln[0] == 'I' && ln[1] == 'M' && ln[2] == 'M' && ln[3] == '[') {
+                size_t k = 4u;
+                uint32_t idx = 0u;
+                while (k < ll && ln[k] >= '0' && ln[k] <= '9') {
+                    idx = idx * 10u + static_cast<uint32_t>(ln[k++] - '0');
+                }
+                while (k < ll && ln[k] != '{') ++k;
+                if (k < ll && ln[k] == '{' && idx < 8u) {
+                    ++k;
+                    for (uint32_t c = 0u; c < 4u && k < ll; ++c) {
+                        while (k < ll && (ln[k] == ' ' || ln[k] == ',' || ln[k] == '\t')) ++k;
+                        if (k + 2u <= ll && ln[k] == '0' && (ln[k + 1u] == 'x' || ln[k + 1u] == 'X')) {
+                            k += 2u;
+                            uint32_t v = 0u;
+                            while (k < ll) {
+                                const char ch = ln[k];
+                                if (ch >= '0' && ch <= '9') v = (v << 4) | static_cast<uint32_t>(ch - '0');
+                                else if (ch >= 'a' && ch <= 'f') v = (v << 4) | static_cast<uint32_t>(ch - 'a' + 10);
+                                else if (ch >= 'A' && ch <= 'F') v = (v << 4) | static_cast<uint32_t>(ch - 'A' + 10);
+                                else break;
+                                ++k;
+                            }
+                            imm_vals[idx][c] = v;
+                        }
+                    }
+                }
+            } else {
+                TgsiInsn chk{};
+                if (tgsi_parse_line(ln, ll, &chk) && chk.op == TgsiOp::kTex) uses_tex = true;
+            }
+        }
+    }
+
     GcnShaderProg p{};
     p.gen = d->gen;
-    p.s_mov_b32(124u, 16u); // M0 = s16 (SPI prim_mask)
+    p.s_mov_b32(124u, 6u); // M0 = s6 (SPI prim_mask after 6 user SGPRs)
     p.s_wqm_b64(126u, 126u);
-    p.v_interp_attr4(4u,  0u, 0u, 1u); // COLOR
-    p.v_interp_attr4(8u,  1u, 0u, 1u); // SPEC
-    p.v_interp_attr4(12u, 2u, 0u, 1u); // UV0
-    p.v_interp_attr4(16u, 3u, 0u, 1u); // UV1
+    if (uses_tex) {
+        p.s_load_dwords(3u, 8u, 0u, 0u);  // s_load_dwordx8 T#0 into s[8:15]
+        p.s_load_dwords(2u, 16u, 0u, 8u); // s_load_dwordx4 S#0 into s[16:19]
+    }
+    p.v_interp_attr4(4u,  0u, 0u, 1u); // IN[0]: COLOR
+    p.v_interp_attr4(8u,  1u, 0u, 1u); // IN[3]: SPEC
+    p.v_interp_attr4(12u, 2u, 0u, 1u); // IN[1]: UV0
+    p.v_interp_attr4(16u, 3u, 0u, 1u); // IN[2]: UV1
+    if (uses_tex) p.s_waitcnt(15u, 7u, 0u);
+
+    auto load_src = [&](const TgsiReg& reg, uint8_t scratch, uint8_t* out_base) -> bool {
+        if (reg.file == TgsiRegFile::kImm) {
+            const uint32_t ii = reg.idx & 7u;
+            for (uint8_t c = 0u; c < 4u; ++c) {
+                p.v_mov_b32(scratch + c, 255u);
+                p.emit(imm_vals[ii][c]);
+            }
+            *out_base = scratch;
+            return true;
+        }
+        return gcn_map_tgsi_vgpr(reg, out_base);
+    };
 
     size_t pos = 0;
     uint32_t emitted = 0u;
-    while (pos < len && p.count + 16u < GcnShaderProg::kMaxDwords) {
+    while (pos < len && p.count + 24u < GcnShaderProg::kMaxDwords) {
         size_t nl = pos;
         while (nl < len && tgsi[nl] != '\n') ++nl;
         TgsiInsn ins{};
@@ -2511,8 +2590,8 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
 
         if (ins.op == TgsiOp::kTex && ins.num_ops >= 3u) {
             uint8_t dst = 0, coord = 0;
-            if (gcn_map_tgsi_vgpr(ins.ops[0], &dst) && gcn_map_tgsi_vgpr(ins.ops[1], &coord)) {
-                p.mimg_sample(dst, coord, 4u, 12u, 0xFu);
+            if (gcn_map_tgsi_vgpr(ins.ops[0], &dst) && load_src(ins.ops[1], 56u, &coord)) {
+                p.mimg_sample(dst, coord, 8u, 16u, 0xFu);
                 p.s_waitcnt(0u, 7u, 15u);
                 ++emitted;
             }
@@ -2521,8 +2600,8 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
 
         if (ins.op == TgsiOp::kMad && ins.num_ops >= 4u) {
             uint8_t dst = 0, s0 = 0, s1 = 0, s2 = 0;
-            if (gcn_map_tgsi_vgpr(ins.ops[0], &dst) && gcn_map_tgsi_vgpr(ins.ops[1], &s0) &&
-                gcn_map_tgsi_vgpr(ins.ops[2], &s1) && gcn_map_tgsi_vgpr(ins.ops[3], &s2)) {
+            if (gcn_map_tgsi_vgpr(ins.ops[0], &dst) && load_src(ins.ops[1], 56u, &s0) &&
+                load_src(ins.ops[2], 60u, &s1) && load_src(ins.ops[3], 56u, &s2)) {
                 for (uint8_t c = 0; c < 4u; ++c) {
                     if (((ins.ops[0].mask >> c) & 1u) == 0u) continue;
                     p.v_mov_b32(dst + c, 256u + s2 + ins.ops[3].swiz[c]);
@@ -2533,10 +2612,29 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
             continue;
         }
 
+        if ((ins.op == TgsiOp::kDp3 || ins.op == TgsiOp::kDp4) && ins.num_ops >= 3u) {
+            uint8_t dst = 0, s0 = 0, s1 = 0;
+            if (gcn_map_tgsi_vgpr(ins.ops[0], &dst) && load_src(ins.ops[1], 56u, &s0) &&
+                load_src(ins.ops[2], 60u, &s1)) {
+                const uint8_t acc = 56u;
+                p.v_mul_f32(acc, 256u + s0 + ins.ops[1].swiz[0], s1 + ins.ops[2].swiz[0]);
+                p.v_mac_f32(acc, 256u + s0 + ins.ops[1].swiz[1], s1 + ins.ops[2].swiz[1]);
+                p.v_mac_f32(acc, 256u + s0 + ins.ops[1].swiz[2], s1 + ins.ops[2].swiz[2]);
+                if (ins.op == TgsiOp::kDp4) {
+                    p.v_mac_f32(acc, 256u + s0 + ins.ops[1].swiz[3], s1 + ins.ops[2].swiz[3]);
+                }
+                for (uint8_t c = 0; c < 4u; ++c) {
+                    if (((ins.ops[0].mask >> c) & 1u) != 0u) p.v_mov_b32(dst + c, 256u + acc);
+                }
+                ++emitted;
+            }
+            continue;
+        }
+
         if (ins.num_ops >= 2u) {
             uint8_t dst = 0, s0 = 0, s1 = 0;
-            if (!gcn_map_tgsi_vgpr(ins.ops[0], &dst) || !gcn_map_tgsi_vgpr(ins.ops[1], &s0)) continue;
-            const bool has_s1 = (ins.num_ops >= 3u && gcn_map_tgsi_vgpr(ins.ops[2], &s1));
+            if (!gcn_map_tgsi_vgpr(ins.ops[0], &dst) || !load_src(ins.ops[1], 56u, &s0)) continue;
+            const bool has_s1 = (ins.num_ops >= 3u && load_src(ins.ops[2], 60u, &s1));
             for (uint8_t c = 0; c < 4u; ++c) {
                 if (((ins.ops[0].mask >> c) & 1u) == 0u) continue;
                 const uint16_t r0 = static_cast<uint16_t>(256u + s0 + ins.ops[1].swiz[c]);
@@ -2570,7 +2668,7 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
     d->shader_valid[slot] = true;
     d->shader_ids[slot] = shader_id;
     p.upload(d, kShPsTgsiBase + static_cast<uint32_t>(slot) * kShPsTgsiStride);
-    if (d->bound_fs_id == shader_id) d->state_dirty = true;
+    d->state_dirty = true;
     return true;
 }
 
