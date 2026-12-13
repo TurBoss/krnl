@@ -1,4 +1,4 @@
-// Shared ATI/AMD PM4 Command Processor packet builders (R600 / R700 / Evergreen / SI)
+// Shared ATI/AMD PM4 Command Processor packet builders (R600 / R700 / Evergreen / GCN SI-CIK-VI)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -17,9 +17,12 @@ constexpr uint32_t kPm4DrawIndexImmd   = 0x2Eu;
 constexpr uint32_t kPm4NumInstances    = 0x2Fu;
 constexpr uint32_t kPm4WaitRegMem      = 0x3Cu;
 constexpr uint32_t kPm4MemWrite        = 0x3Du;
+constexpr uint32_t kPm4CpDma           = 0x41u; // SI CP DMA
 constexpr uint32_t kPm4SurfaceSync     = 0x43u;
 constexpr uint32_t kPm4EventWrite      = 0x46u;
 constexpr uint32_t kPm4EventWriteEop   = 0x47u;
+constexpr uint32_t kPm4DmaData         = 0x50u; // CIK / VI CP DMA
+constexpr uint32_t kPm4AcquireMem      = 0x58u; // CIK / VI cache sync
 constexpr uint32_t kPm4SetConfigReg    = 0x68u;
 constexpr uint32_t kPm4SetContextReg   = 0x69u;
 constexpr uint32_t kPm4SetAluConst     = 0x6Au;
@@ -28,11 +31,15 @@ constexpr uint32_t kPm4SetLoopConst    = 0x6Cu;
 constexpr uint32_t kPm4SetResource     = 0x6Du;
 constexpr uint32_t kPm4SetSampler      = 0x6Eu;
 constexpr uint32_t kPm4SetCtlConst     = 0x6Fu;
+constexpr uint32_t kPm4SetShReg        = 0x76u; // GCN SH register space (0x0B000)
+constexpr uint32_t kPm4SetUconfigReg   = 0x79u; // CIK / VI UCONFIG register space (0x30000)
 
-// --- R600 / R700 Register Space Base Offsets ---
+// --- R600 / R700 / GCN Register Space Base Offsets ---
 constexpr uint32_t kPm4ConfigRegBase   = 0x08000u;
+constexpr uint32_t kPm4ShRegBase       = 0x0B000u;
 constexpr uint32_t kPm4ContextRegBase  = 0x28000u;
 constexpr uint32_t kPm4AluConstBase    = 0x30000u;
+constexpr uint32_t kPm4UconfigRegBase  = 0x30000u;
 constexpr uint32_t kPm4ResourceBase    = 0x38000u;
 constexpr uint32_t kPm4SamplerBase     = 0x3C000u;
 constexpr uint32_t kPm4CtlConstBase    = 0x3CFF0u;
@@ -144,6 +151,41 @@ inline void pm4_wait_reg_mem(Emit&& emit, uint32_t engine_func,
     emit(poll_addr_hi);
     emit(ref);
     emit(mask);
+    emit(poll_interval);
+}
+
+template <typename Emit>
+inline void pm4_set_sh_reg(Emit&& emit, uint32_t reg, uint32_t val) {
+    emit(pm4_type3(kPm4SetShReg, 2u));
+    emit((reg - kPm4ShRegBase) >> 2);
+    emit(val);
+}
+
+template <typename Emit>
+inline void pm4_set_sh_reg_seq(Emit&& emit, uint32_t reg, const uint32_t* vals, uint32_t n) {
+    emit(pm4_type3(kPm4SetShReg, n + 1u));
+    emit((reg - kPm4ShRegBase) >> 2);
+    for (uint32_t i = 0; i < n; ++i) emit(vals[i]);
+}
+
+template <typename Emit>
+inline void pm4_set_uconfig_reg(Emit&& emit, uint32_t reg, uint32_t val) {
+    emit(pm4_type3(kPm4SetUconfigReg, 2u));
+    emit((reg - kPm4UconfigRegBase) >> 2);
+    emit(val);
+}
+
+template <typename Emit>
+inline void pm4_acquire_mem(Emit&& emit, uint32_t coher_cntl,
+                            uint32_t coher_size_256b, uint32_t coher_size_hi,
+                            uint32_t coher_base_256b, uint32_t coher_base_hi,
+                            uint32_t poll_interval = 10u) {
+    emit(pm4_type3(kPm4AcquireMem, 6u));
+    emit(coher_cntl);
+    emit(coher_size_256b);
+    emit(coher_size_hi);
+    emit(coher_base_256b);
+    emit(coher_base_hi);
     emit(poll_interval);
 }
 

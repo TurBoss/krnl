@@ -176,6 +176,19 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
                 }
             }
         }
+        if (table == kNativeGpuDrivers && vend == abi::kPciVendAti && abi::pci_is_amd_gcn(did)) {
+            const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
+            const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
+            const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
+            abi::PciDevInfo pinfo{};
+            abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                       reinterpret_cast<uintptr_t>(&pinfo),
+                                       sizeof(pinfo), 3, 109);
+            q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
+            if (usr::ring_call(ring, q) == 0 && pinfo.present) {
+                if (FbDev* d = probe_amd_gcn_pci(ring, pinfo)) return d;
+            }
+        }
     }
     return nullptr;
 }

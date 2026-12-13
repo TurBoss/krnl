@@ -190,6 +190,53 @@ constexpr uint16_t kPciDevAmdRv730Xt       = 0x9490u; // AMD Radeon HD 4670 (RV7
 constexpr uint16_t kPciDevAmdRv730Pro      = 0x9498u; // AMD Radeon HD 4650 (RV730)
 constexpr uint16_t kPciDevAmdRv710         = 0x954Fu; // AMD Radeon HD 4350/4550 (RV710)
 constexpr uint16_t kPciDevAmdRv740         = 0x94B3u; // AMD Radeon HD 4770 (RV740)
+// AMD GCN (GFX6 SI / GFX7 CIK / GFX8 VI) representative PCI Device IDs
+constexpr uint16_t kPciDevAmdTahiti        = 0x6798u; // AMD Radeon HD 7970 (SI Tahiti)
+constexpr uint16_t kPciDevAmdPitcairn      = 0x6818u; // AMD Radeon HD 7870 (SI Pitcairn)
+constexpr uint16_t kPciDevAmdVerde         = 0x683Du; // AMD Radeon HD 7770 (SI Cape Verde)
+constexpr uint16_t kPciDevAmdOland         = 0x6610u; // AMD Radeon R7 250 (SI Oland)
+constexpr uint16_t kPciDevAmdHainan        = 0x6660u; // AMD Radeon HD 8670M (SI Hainan)
+constexpr uint16_t kPciDevAmdBonaire       = 0x6658u; // AMD Radeon R7 260X (CIK Bonaire)
+constexpr uint16_t kPciDevAmdHawaii        = 0x67B0u; // AMD Radeon R9 290X (CIK Hawaii)
+constexpr uint16_t kPciDevAmdKabini        = 0x9830u; // AMD Radeon HD 8400 / 8400E (CIK Kabini)
+constexpr uint16_t kPciDevAmdKaveri        = 0x1304u; // AMD Radeon R7 (CIK Kaveri)
+constexpr uint16_t kPciDevAmdMullins       = 0x9850u; // AMD Radeon R3 (CIK Mullins)
+constexpr uint16_t kPciDevAmdTopaz         = 0x6900u; // AMD Radeon R7 M260 (VI Topaz/Iceland)
+constexpr uint16_t kPciDevAmdTonga         = 0x6939u; // AMD Radeon R9 285/380 (VI Tonga)
+constexpr uint16_t kPciDevAmdFiji          = 0x7300u; // AMD Radeon R9 Fury (VI Fiji)
+constexpr uint16_t kPciDevAmdPolaris10     = 0x67DFu; // AMD Radeon RX 480/580 (VI Polaris 10)
+constexpr uint16_t kPciDevAmdPolaris11     = 0x67FFu; // AMD Radeon RX 460/560 (VI Polaris 11)
+constexpr uint16_t kPciDevAmdPolaris12     = 0x699Fu; // AMD Radeon RX 550 (VI Polaris 12)
+constexpr uint16_t kPciDevAmdCarrizo       = 0x9874u; // AMD Radeon R7 (VI Carrizo)
+constexpr uint16_t kPciDevAmdStoney        = 0x98E4u; // AMD Radeon R4/R5 (VI Stoney)
+
+inline constexpr bool pci_is_amd_gcn_si(uint16_t did) {
+    return (did >= 0x6780u && did <= 0x679Fu) || // Tahiti
+           (did >= 0x6800u && did <= 0x683Fu) || // Pitcairn / Verde
+           (did >= 0x6600u && did <= 0x663Fu) || // Oland
+           (did >= 0x6660u && did <= 0x666Fu);   // Hainan
+}
+
+inline constexpr bool pci_is_amd_gcn_cik(uint16_t did) {
+    return (did >= 0x6640u && did <= 0x665Fu) || // Bonaire
+           (did >= 0x67A0u && did <= 0x67BFu) || // Hawaii
+           (did >= 0x9830u && did <= 0x983Fu) || // Kabini (HD 8400E etc.)
+           (did >= 0x1304u && did <= 0x131Du) || // Kaveri
+           (did >= 0x9850u && did <= 0x985Fu);   // Mullins
+}
+
+inline constexpr bool pci_is_amd_gcn_vi(uint16_t did) {
+    return (did >= 0x6900u && did <= 0x693Fu) || // Topaz / Tonga
+           (did == 0x7300u)                   || // Fiji
+           (did >= 0x67C0u && did <= 0x67FFu) || // Polaris 10 / 11
+           (did >= 0x6980u && did <= 0x699Fu) || // Polaris 12
+           (did >= 0x9870u && did <= 0x987Fu) || // Carrizo
+           (did == 0x98E4u);                     // Stoney
+}
+
+inline constexpr bool pci_is_amd_gcn(uint16_t did) {
+    return pci_is_amd_gcn_si(did) || pci_is_amd_gcn_cik(did) || pci_is_amd_gcn_vi(did);
+}
 constexpr uint16_t kPciDevIntelI915G       = 0x2582u; // Intel 915G (Gen3 GMA 900)
 constexpr uint16_t kPciDevIntelI915GV      = 0x258Au; // Intel E7221 / 915GV (Gen3)
 constexpr uint16_t kPciDevIntelI915GM      = 0x2592u; // Intel 915GM/GMS (Gen3 GMA 900)
@@ -353,7 +400,14 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAmdRv730Pro:     return "amd-rv730";
             case kPciDevAmdRv710:        return "amd-rv710";
             case kPciDevAmdRv740:        return "amd-rv740";
-            default:                     return "ati-radeon";
+            default:
+                if (device >= 0x9830u && device <= 0x983Fu) return "amd-kabini";
+                if (device >= 0x1304u && device <= 0x131Du) return "amd-kaveri";
+                if (device >= 0x9850u && device <= 0x985Fu) return "amd-mullins";
+                if (pci_is_amd_gcn_si(device))              return "amd-gcn-si";
+                if (pci_is_amd_gcn_cik(device))             return "amd-gcn-cik";
+                if (pci_is_amd_gcn_vi(device))              return "amd-gcn-vi";
+                return "ati-radeon";
         }
     }
     if (vendor == kPciVendAli) {

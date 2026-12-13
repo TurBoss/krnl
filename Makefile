@@ -1051,6 +1051,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_r300.o \
 	$(USER_DIR)/fb_r600.o \
+	$(USER_DIR)/fb_gcn.o \
 	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_i965.o \
 	$(USER_DIR)/fb_virgl.o \
@@ -1101,6 +1102,10 @@ $(USER_DIR)/fb_r300.o: gpu/drivers/amd-r300/driver.cc gpu/drivers/fb_drv.h gpu/d
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc gpu/drivers/fb_drv.h gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_gcn.o: gpu/drivers/amd-gcn/driver.cc gpu/drivers/fb_drv.h gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h gpu/drivers/common/i2c.h gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

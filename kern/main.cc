@@ -3347,9 +3347,28 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                             }
                         }
                         info.mmio2_va = static_cast<uint64_t>(r_va);
+                    } else if (is_radeon && d.bar5_addr != 0) {
+                        // AMD CIK/VI BAR5 = 256 KiB MMIO register aperture (BAR0=VRAM, BAR2=Doorbell).
+                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar5_addr) & ~0xFFFULL;
+                        size_t r_pages = 64u;
+                        if (d.bar_sizes[5] != 0) {
+                            const size_t bp = (static_cast<size_t>(d.bar_sizes[5]) + 4095u) / 4096u;
+                            if (bp < r_pages) r_pages = bp;
+                        }
+                        if (g_boot->user_vsize < 0x200000u) return abi::kErrNoMem;
+                        const hal::VirtAddr r_va = g_boot->user_vbase + g_boot->user_vsize - 0x100000u;
+                        bool ok_map = true;
+                        for (size_t p = 0; p < r_pages; ++p) {
+                            if (!g_hal->aspace_map_page(t->aspace, r_va + p * 4096u, r_pa + p * 4096u,
+                                                        hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+                                ok_map = false;
+                                break;
+                            }
+                        }
+                        if (ok_map) info.mmio2_va = static_cast<uint64_t>(r_va);
                     } else if (d.bar2_addr != 0) {
                         const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar2_addr) & ~0xFFFULL;
-                        size_t r_pages = is_radeon ? 16u : 1u; // ATI Radeon BAR2 = 64 KiB MMIO registers
+                        size_t r_pages = is_radeon ? 64u : 1u; // ATI/AMD BAR2 = 64 KiB (R100..R700) or 256 KiB (SI)
                         if (d.bar_sizes[2] != 0) {
                             const size_t bp = (static_cast<size_t>(d.bar_sizes[2]) + 4095u) / 4096u;
                             if (bp < r_pages) r_pages = bp;
