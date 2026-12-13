@@ -517,6 +517,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (n > msg.len) n = msg.len;
                             for (size_t k = 0; k < n; ++k) dst[msg.shm_offset + k] = ptxt[off + k];
                         }
+                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                         reply_code = static_cast<int32_t>(n);
                     } else {
                         reply_code = abi::kErrInval;

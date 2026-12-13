@@ -688,18 +688,23 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     }
     char* buf = shm_buf + 2560;
     buf[0] = '\0';
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 512, 0, 51);
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 511, 0, 51);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = 2560;
-    usr::ring_call(ring, rd);
+    const int32_t rn = ring_call_retry(ring, rd);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
+    const size_t n = (rn > 0) ? ((static_cast<size_t>(rn) < 511u) ? static_cast<size_t>(rn) : 511u) : 0u;
+    buf[n] = '\0';
 
     char line[540];
     size_t pos = 0;
     pos = usr::append_str(line, pos, "[sh] ");
-    pos = usr::append_str(line, pos, buf);
-    pos = usr::append_str(line, pos, "\n");
+    for (size_t i = 0; i < n && pos + 2u < sizeof(line); ++i) {
+        if (buf[i] == '\0') break;
+        line[pos++] = buf[i];
+    }
+    if (pos == 5u || line[pos - 1u] != '\n') line[pos++] = '\n';
     line[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, line);
 }
