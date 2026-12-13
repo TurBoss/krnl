@@ -1205,6 +1205,19 @@ $(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h include/hal/hal.h include
 $(KERN_LIB): $(KERN_OBJS)
 	$(AR) rcs $@ $(KERN_OBJS)
 
+NFS_DIR ?= /mnt
+
+deploy-nfs: all
+	@mkdir -p $(NFS_DIR)/$(ARCH)/bin
+	@if [ -f $(BUILD_DIR)/krnl.elf ]; then cp $(BUILD_DIR)/krnl.elf $(NFS_DIR)/$(ARCH)/krnl.elf; fi
+	@if [ -f $(BUILD_DIR)/krnl.bzImage ]; then cp $(BUILD_DIR)/krnl.bzImage $(NFS_DIR)/$(ARCH)/krnl.bzImage; fi
+	@if [ -f $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI ]; then cp $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI $(NFS_DIR)/$(ARCH)/BOOTX64.EFI; fi
+	@for f in fb-srv fbterm gltest; do \
+		if [ -f $(USER_DIR)/$$f.elf ]; then cp $(USER_DIR)/$$f.elf $(NFS_DIR)/$(ARCH)/bin/$$f; fi; \
+	done
+	@if [ -f build/$(ARCH)/tyr-glquake ]; then cp build/$(ARCH)/tyr-glquake $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; fi
+	@echo "Deployed $(ARCH) to $(NFS_DIR)/$(ARCH)/"
+
 test:
 	@bash scripts/test.sh
 

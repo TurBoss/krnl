@@ -837,6 +837,27 @@ void record_history(const char* cmd) {
                 }
             }
             if (!found) found = match_in_dir("/ext2/bin", word, wlen);
+            if (!found) found = match_in_dir(
+#if defined(__i386__)
+                "/nfs/x86/bin"
+#elif defined(__x86_64__)
+                "/nfs/x86_64/bin"
+#elif defined(__riscv)
+                "/nfs/riscv64/bin"
+#elif defined(__aarch64__)
+                "/nfs/aarch64/bin"
+#elif defined(__powerpc64__)
+                "/nfs/ppc64/bin"
+#elif defined(__powerpc__)
+                "/nfs/ppc/bin"
+#elif defined(__mips__)
+                "/nfs/mips64/bin"
+#elif defined(__sparc__)
+                "/nfs/sparc64/bin"
+#else
+                "/nfs/bin"
+#endif
+                , word, wlen);
         }
         if (found) {
             const char* suffix = match + pfx_len;
@@ -1023,8 +1044,28 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (prog[0] == '/') {
             rc = exec_file_elf(ring, shm_id, shm_buf, prog, subcmd, out, out_cap);
         } else {
-            static constexpr const char* kDirs[] = {"/ext2/bin/", "/fs/bin/", "/boot/"};
-            for (size_t d = 0; d < 3 && rc < 0; ++d) {
+            static constexpr const char* kDirs[] = {
+                "/ext2/bin/", "/fs/bin/", "/boot/",
+#if defined(__i386__)
+                "/nfs/x86/bin/",
+#elif defined(__x86_64__)
+                "/nfs/x86_64/bin/",
+#elif defined(__riscv)
+                "/nfs/riscv64/bin/",
+#elif defined(__aarch64__)
+                "/nfs/aarch64/bin/",
+#elif defined(__powerpc64__)
+                "/nfs/ppc64/bin/",
+#elif defined(__powerpc__)
+                "/nfs/ppc/bin/",
+#elif defined(__mips__)
+                "/nfs/mips64/bin/",
+#elif defined(__sparc__)
+                "/nfs/sparc64/bin/",
+#endif
+                "/nfs/bin/"
+            };
+            for (size_t d = 0; d < sizeof(kDirs) / sizeof(kDirs[0]) && rc < 0; ++d) {
                 char full[96]{};
                 size_t fp = usr::append_str(full, 0, kDirs[d]);
                 fp = usr::append_str(full, fp, prog);
@@ -5987,8 +6028,28 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         if (prog[0] == '/') {
             rc = exec_file_elf(ring, shm_id, shm_buf, prog, ext_cmd, cap_ptr, cap_sz);
         } else {
-            static constexpr const char* kDirs[] = {"/ext2/bin/", "/fs/bin/", "/boot/"};
-            for (size_t d = 0; d < 3 && rc < 0; ++d) {
+            static constexpr const char* kDirs[] = {
+                "/ext2/bin/", "/fs/bin/", "/boot/",
+#if defined(__i386__)
+                "/nfs/x86/bin/",
+#elif defined(__x86_64__)
+                "/nfs/x86_64/bin/",
+#elif defined(__riscv)
+                "/nfs/riscv64/bin/",
+#elif defined(__aarch64__)
+                "/nfs/aarch64/bin/",
+#elif defined(__powerpc64__)
+                "/nfs/ppc64/bin/",
+#elif defined(__powerpc__)
+                "/nfs/ppc/bin/",
+#elif defined(__mips__)
+                "/nfs/mips64/bin/",
+#elif defined(__sparc__)
+                "/nfs/sparc64/bin/",
+#endif
+                "/nfs/bin/"
+            };
+            for (size_t d = 0; d < sizeof(kDirs) / sizeof(kDirs[0]) && rc < 0; ++d) {
                 char full[96]{};
                 size_t fp = 0;
                 fp = usr::append_str(full, fp, kDirs[d]);
