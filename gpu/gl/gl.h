@@ -259,7 +259,11 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_MODULATE                   0x2100u
 #define GL_DECAL                      0x2101u
 #define GL_ADD                        0x0104u
+#define GL_KEEP                       0x1E00u
 #define GL_REPLACE                    0x1E01u
+#define GL_INCR                       0x1E02u
+#define GL_DECR                       0x1E03u
+#define GL_INVERT                     0x150Au
 #define GL_TEXTURE0                   0x84C0u
 #define GL_TEXTURE1                   0x84C1u
 #define GL_TEXTURE2                   0x84C2u
@@ -548,6 +552,12 @@ void      glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* coun
 void      glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices, GLsizei drawcount);
 void      glPointParameterf(GLenum pname, GLfloat param);
 void      glPointParameterfv(GLenum pname, const GLfloat* params);
+
+// Stencil buffer (GL 1.0 / hardware 24-bit Z + 8-bit stencil on Matrox G400/G450/G550)
+void      glStencilFunc(GLenum func, GLint ref, GLuint mask);
+void      glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass);
+void      glStencilMask(GLuint mask);
+void      glClearStencil(GLint s);
 void      glGenQueries(GLsizei n, GLuint* ids);
 void      glDeleteQueries(GLsizei n, const GLuint* ids);
 GLboolean glIsQuery(GLuint id);

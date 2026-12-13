@@ -172,10 +172,13 @@ struct GlContext {
     bool      depth_test, depth_write, cull_en;
     bool      blend_en, blend_add, blend_mul, blend_mul2x, blend_srccol, blend_dsta, scissor_en, alpha_test;
     bool      color_sum_en;
-    bool      lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en;
-    bool      multisample_en, sample_cov_en, sample_cov_inv;
+    bool      lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en, stencil_test;
+    bool      multisample_en, sample_cov_en, sample_cov_inv, z_is_24s8;
     bool      front_ccw, color_mask_all;
     GLenum    depth_func, alpha_func, shade_model, poly_mode, blend_eq, color_ctrl;
+    GLenum    stencil_func, stencil_sfail, stencil_zfail, stencil_zpass;
+    uint8_t   stencil_ref, stencil_mask, stencil_writemask, clear_stencil;
+    uint32_t  clear_z24;
     GLenum    blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a;
     GLenum    fog_coord_src;
     float     alpha_ref, point_size, point_size_min, point_size_max, point_fade_thresh, line_width, sample_cov_val;
@@ -186,7 +189,7 @@ struct GlContext {
     GlQuery   queries[kMaxGlQueries];
     uint32_t  active_query;
     uint32_t  sc_x, sc_y, sc_w, sc_h;
-    bool      scissor_dirty, state_dirty, alpha_dirty, fog_dirty;
+    bool      scissor_dirty, state_dirty, alpha_dirty, fog_dirty, stencil_dirty;
     CullMode  cull_mode;
     uint32_t  active_tex_unit, client_tex_unit;
     uint32_t  bound_vbo, bound_ibo, active_prog;
@@ -402,11 +405,46 @@ void emit_state_if_dirty() {
         cs_push(frgb);
         g.fog_dirty = false;
     }
+    if (g.stencil_dirty) {
+        cs_reserve(32u);
+        auto map_func = [](GLenum f) -> uint32_t {
+            switch (f) {
+                case GL_NEVER:    return 0u;
+                case GL_LESS:     return 1u;
+                case GL_EQUAL:    return 2u;
+                case GL_LEQUAL:   return 3u;
+                case GL_GREATER:  return 4u;
+                case GL_NOTEQUAL: return 5u;
+                case GL_GEQUAL:   return 6u;
+                default:          return 7u; // GL_ALWAYS
+            }
+        };
+        auto map_op = [](GLenum o) -> uint32_t {
+            switch (o) {
+                case GL_ZERO:    return 1u;
+                case GL_REPLACE: return 2u;
+                case GL_INCR:    return 3u;
+                case GL_DECR:    return 4u;
+                case GL_INVERT:  return 5u;
+                default:         return 0u; // GL_KEEP
+            }
+        };
+        cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetStencil, 8u));
+        cs_push(map_func(g.stencil_func));
+        cs_push(static_cast<uint32_t>(g.stencil_ref));
+        cs_push(static_cast<uint32_t>(g.stencil_mask));
+        cs_push(static_cast<uint32_t>(g.stencil_writemask));
+        cs_push(map_op(g.stencil_sfail));
+        cs_push(map_op(g.stencil_zfail));
+        cs_push(map_op(g.stencil_zpass));
+        g.stencil_dirty = false;
+    }
     if (!g.state_dirty) return;
     cs_reserve(12u);
     uint32_t fl = 0u;
     if (g.depth_test && g.z_bo != 0u) fl |= abi::k3dStateDepthTest;
     if (g.depth_write && g.z_bo != 0u) fl |= abi::k3dStateDepthWrite;
+    if (g.stencil_test && g.z_is_24s8 && g.z_bo != 0u) fl |= abi::k3dStateStencilTest;
     if (g.blend_en) fl |= abi::k3dStateBlend;
     if (g.blend_en && g.blend_add) fl |= abi::k3dStateBlendAdd;
     if (g.blend_en && g.blend_mul) fl |= abi::k3dStateBlendMul;
@@ -1228,6 +1266,9 @@ bool glCreateContext() {
     g.lights[0].diff[0] = g.lights[0].diff[1] = g.lights[0].diff[2] = g.lights[0].diff[3] = 1.0f;
     g.lights[0].spec[0] = g.lights[0].spec[1] = g.lights[0].spec[2] = g.lights[0].spec[3] = 1.0f;
     g.fog_mode = GL_EXP; g.fog_density = 1.0f; g.fog_start = 0.0f; g.fog_end = 1.0f;
+    g.stencil_func = GL_ALWAYS; g.stencil_sfail = GL_KEEP; g.stencil_zfail = GL_KEEP; g.stencil_zpass = GL_KEEP;
+    g.stencil_ref = 0u; g.stencil_mask = 0xFFu; g.stencil_writemask = 0xFFu; g.clear_stencil = 0u;
+    g.clear_z24 = 0x00FFFFFFu;
 
     usr::ring_init(g.ring);
     const int32_t shm_id = usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(kGlShmBytes), 0, 1));
@@ -1430,24 +1471,96 @@ void glClearColor(GLclampf r, GLclampf g_c, GLclampf b, GLclampf /*a*/) {
 }
 
 void glClearDepth(GLclampd depth) {
-    ctx().clear_z16 = static_cast<uint16_t>(clamp01(static_cast<float>(depth)) * 65535.0f);
+    const float d = clamp01(static_cast<float>(depth));
+    ctx().clear_z16 = static_cast<uint16_t>(d * 65535.0f);
+    ctx().clear_z24 = static_cast<uint32_t>(d * 16777215.0f) & 0x00FFFFFFu;
+}
+
+static void ensure_z24s8() {
+    GlContext& g = ctx();
+    if (g.z_is_24s8 || !g.ready || (g.caps & abi::kDrmCapStencil) == 0u) return;
+    flush_tris();
+    flush_cs();
+    abi::DrmReq zgc{};
+    zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+    zgc.flags = abi::kGemFlagVram | abi::kGemFlagDepth24S8;
+    zgc.width = g.width; zgc.height = g.height; zgc.bpp = 32u;
+    abi::DrmResp zr{};
+    if (drm_call(zgc, &zr) && zr.handle != 0u) {
+        if (g.z_bo != 0u) {
+            abi::DrmReq cl{};
+            cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);
+            cl.handle = g.z_bo;
+            abi::DrmResp clr{};
+            drm_call(cl, &clr);
+        }
+        g.z_bo = zr.handle;
+        g.z_is_24s8 = true;
+        g.state_dirty = true;
+        g.stencil_dirty = true;
+    }
+}
+
+void glClearStencil(GLint s) {
+    ctx().clear_stencil = static_cast<uint8_t>(s & 0xFF);
+}
+
+void glStencilFunc(GLenum func, GLint ref, GLuint mask) {
+    flush_tris();
+    ensure_z24s8();
+    GlContext& g = ctx();
+    g.stencil_func = func;
+    g.stencil_ref  = static_cast<uint8_t>(ref < 0 ? 0 : (ref > 255 ? 255 : ref));
+    g.stencil_mask = static_cast<uint8_t>(mask & 0xFFu);
+    g.stencil_dirty = true;
+}
+
+void glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass) {
+    flush_tris();
+    ensure_z24s8();
+    GlContext& g = ctx();
+    g.stencil_sfail = sfail;
+    g.stencil_zfail = dpfail;
+    g.stencil_zpass = dppass;
+    g.stencil_dirty = true;
+}
+
+void glStencilMask(GLuint mask) {
+    flush_tris();
+    ensure_z24s8();
+    GlContext& g = ctx();
+    g.stencil_writemask = static_cast<uint8_t>(mask & 0xFFu);
+    g.stencil_dirty = true;
 }
 
 void glClear(GLbitfield mask) {
     GlContext& g = ctx();
     if (!g.ready) return;
     flush_tris();
+    if ((mask & GL_STENCIL_BUFFER_BIT) != 0u) ensure_z24s8();
     if ((mask & GL_COLOR_BUFFER_BIT) != 0u) {
         cs_reserve(12u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
         cs_push(g.bo[g.cur_buf]);
         cs_push(g.clear_rgb);
     }
-    if ((mask & GL_DEPTH_BUFFER_BIT) != 0u && g.z_bo != 0u) {
-        cs_reserve(12u);
-        cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClearDepth, 3u));
-        cs_push(g.z_bo);
-        cs_push(static_cast<uint32_t>(g.clear_z16));
+    const bool clr_d = (mask & GL_DEPTH_BUFFER_BIT) != 0u;
+    const bool clr_s = (mask & GL_STENCIL_BUFFER_BIT) != 0u;
+    if ((clr_d || clr_s) && g.z_bo != 0u) {
+        if (g.z_is_24s8) {
+            cs_reserve(16u);
+            const uint32_t z24_s8 = (static_cast<uint32_t>(g.clear_stencil) << 24) | (g.clear_z24 & 0x00FFFFFFu);
+            const uint32_t cmask  = (clr_d ? 1u : 0u) | (clr_s ? 2u : 0u);
+            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClearDepthStencil, 4u));
+            cs_push(g.z_bo);
+            cs_push(z24_s8);
+            cs_push(cmask);
+        } else if (clr_d) {
+            cs_reserve(12u);
+            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClearDepth, 3u));
+            cs_push(g.z_bo);
+            cs_push(static_cast<uint32_t>(g.clear_z16));
+        }
     }
 }
 
@@ -1456,6 +1569,7 @@ void glEnable(GLenum cap) {
     flush_tris();
     GlContext& g = ctx();
     if (cap == GL_DEPTH_TEST)                 { g.depth_test = true; g.state_dirty = true; }
+    else if (cap == GL_STENCIL_TEST)          { ensure_z24s8(); g.stencil_test = true; g.state_dirty = true; g.stencil_dirty = true; }
     else if (cap == GL_TEXTURE_2D)            { g.tex_units[g.active_tex_unit].tex_2d = true; }
     else if (cap == GL_CULL_FACE)             { g.cull_en = true; }
     else if (cap == GL_BLEND)                 { g.blend_en = true; g.state_dirty = true; }
@@ -1477,6 +1591,7 @@ void glDisable(GLenum cap) {
     flush_tris();
     GlContext& g = ctx();
     if (cap == GL_DEPTH_TEST)                 { g.depth_test = false; g.state_dirty = true; }
+    else if (cap == GL_STENCIL_TEST)          { g.stencil_test = false; g.state_dirty = true; }
     else if (cap == GL_TEXTURE_2D)            { g.tex_units[g.active_tex_unit].tex_2d = false; }
     else if (cap == GL_CULL_FACE)             { g.cull_en = false; }
     else if (cap == GL_BLEND)                 { g.blend_en = false; g.state_dirty = true; }
@@ -1496,6 +1611,7 @@ void glDisable(GLenum cap) {
 GLboolean glIsEnabled(GLenum cap) {
     const GlContext& g = ctx();
     if (cap == GL_DEPTH_TEST)                 return g.depth_test ? GL_TRUE : GL_FALSE;
+    if (cap == GL_STENCIL_TEST)               return g.stencil_test ? GL_TRUE : GL_FALSE;
     if (cap == GL_TEXTURE_2D)                 return g.tex_units[g.active_tex_unit].tex_2d ? GL_TRUE : GL_FALSE;
     if (cap == GL_CULL_FACE)                  return g.cull_en ? GL_TRUE : GL_FALSE;
     if (cap == GL_BLEND)                      return g.blend_en ? GL_TRUE : GL_FALSE;

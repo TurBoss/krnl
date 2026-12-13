@@ -426,6 +426,12 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (op == abi::GpuCmdOp::k3dSetState && words >= 3u) {
             cctx.zbuf_handle = arg(1);
             cctx.state_flags = arg(2);
+            if (dev->hw_set_z_format && cctx.zbuf_handle != 0u) {
+                SurfaceView zb{};
+                if (resolve_surface(dev, cctx.zbuf_handle, &zb)) {
+                    dev->hw_set_z_format(dev, zb.bpp == 32u);
+                }
+            }
             if (dev->hw_set_3d_state) {
                 dev->hw_set_3d_state(dev, cctx.state_flags, cctx.sc_x, cctx.sc_y, cctx.sc_w, cctx.sc_h);
             }
@@ -715,12 +721,62 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                     : ((tex.mip_off[lvl - 1u] >= tex.vram_off) ? (tex.mip_off[lvl - 1u] - tex.vram_off) : 0u);
                 if ((lvl == 0u || (lvl < tex.mip_levels && tex.mip_off[lvl - 1u] != 0u)) &&
                     x + w <= lw && y + h <= lh) {
-                    auto* base32 = reinterpret_cast<volatile uint32_t*>(
-                        reinterpret_cast<volatile uint8_t*>(tex.pixels) + byte_off);
-                    for (uint32_t row = 0; row < h; ++row) {
-                        volatile uint32_t* drow = base32 + (y + row) * lw + x;
-                        for (uint32_t col = 0; col < w; ++col) {
-                            drow[col] = abi::cpu_to_le32(arg(static_cast<uint16_t>(7u + row * w + col)));
+                    bool hw_ok = false;
+                    if (dev->hw_upload_tex && tex.is_vram) {
+                        uint32_t tmp[512];
+                        const uint32_t tw = (w <= 512u) ? w : 512u;
+                        const uint32_t srows = (tw > 0u) ? (512u / tw) : 1u;
+                        hw_ok = true;
+                        for (uint32_t sy = 0u; sy < h && hw_ok; sy += srows) {
+                            const uint32_t rh = (sy + srows <= h) ? srows : (h - sy);
+                            for (uint32_t sx = 0u; sx < w && hw_ok; sx += tw) {
+                                const uint32_t rw = (sx + tw <= w) ? tw : (w - sx);
+                                for (uint32_t rr = 0u; rr < rh; ++rr) {
+                                    for (uint32_t rc = 0u; rc < rw; ++rc) {
+                                        tmp[rr * rw + rc] = arg(static_cast<uint16_t>(7u + (sy + rr) * w + (sx + rc)));
+                                    }
+                                }
+                                if (!dev->hw_upload_tex(dev, tex.vram_off + byte_off, lw, lh,
+                                                        x + sx, y + sy, rw, rh, tmp)) {
+                                    hw_ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if (!hw_ok) {
+                        auto* base32 = reinterpret_cast<volatile uint32_t*>(
+                            reinterpret_cast<volatile uint8_t*>(tex.pixels) + byte_off);
+                        for (uint32_t row = 0; row < h; ++row) {
+                            volatile uint32_t* drow = base32 + (y + row) * lw + x;
+                            for (uint32_t col = 0; col < w; ++col) {
+                                drow[col] = abi::cpu_to_le32(arg(static_cast<uint16_t>(7u + row * w + col)));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (op == abi::GpuCmdOp::k3dSetStencil && words >= 8u) {
+            if (dev->hw_set_stencil) {
+                dev->hw_set_stencil(dev, arg(1), static_cast<uint8_t>(arg(2) & 0xFFu),
+                                    static_cast<uint8_t>(arg(3) & 0xFFu),
+                                    static_cast<uint8_t>(arg(4) & 0xFFu),
+                                    arg(5), arg(6), arg(7));
+            }
+        } else if (op == abi::GpuCmdOp::k3dClearDepthStencil && words >= 4u) {
+            SurfaceView zbuf{};
+            const uint32_t z24_s8 = arg(2);
+            const uint32_t cmask  = arg(3);
+            if (resolve_surface(dev, arg(1), &zbuf) && zbuf.bpp == 32u) {
+                if (!(zbuf.is_vram && dev->hw_clear_z24s8 &&
+                      dev->hw_clear_z24s8(dev, zbuf.vram_off, zbuf.stride, zbuf.width, zbuf.height, z24_s8, cmask))) {
+                    const uint32_t wmask = ((cmask & 1u) ? 0x00FFFFFFu : 0u) | ((cmask & 2u) ? 0xFF000000u : 0u);
+                    if (wmask != 0u && zbuf.pixels) {
+                        for (uint32_t row = 0; row < zbuf.height; ++row) {
+                            volatile uint32_t* drow = zbuf.pixels + row * zbuf.stride;
+                            for (uint32_t col = 0; col < zbuf.width; ++col) {
+                                const uint32_t cur = abi::le32_to_cpu(drow[col]);
+                                drow[col] = abi::cpu_to_le32((cur & ~wmask) | (z24_s8 & wmask));
+                            }
                         }
                     }
                 }
@@ -751,7 +807,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
                 (dev->hw_dual_tex ? abi::kDrmCapDualTex : 0u) |
                 (dev->hw_warp1    ? abi::kDrmCapWarp1   : 0u) |
-                (dev->hw_tex16    ? abi::kDrmCapTex16   : 0u);
+                (dev->hw_tex16    ? abi::kDrmCapTex16   : 0u) |
+                (dev->hw_stencil  ? abi::kDrmCapStencil : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
 
@@ -768,7 +825,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         const uint8_t tex_fmt = (req.flags & abi::kGemFlagFmtRgb565)   ? 1u
                               : (req.flags & abi::kGemFlagFmtArgb4444) ? 2u
                               : (req.flags & abi::kGemFlagFmtArgb1555) ? 3u : 0u;
-        const uint32_t bpp = req.bpp ? req.bpp : (((req.flags & abi::kGemFlagDepth) || tex_fmt != 0u) ? 16u : 32u);
+        const bool is_z24s8 = (req.flags & abi::kGemFlagDepth24S8) != 0u;
+        const uint32_t bpp = req.bpp ? req.bpp : (is_z24s8 ? 32u : (((req.flags & abi::kGemFlagDepth) || tex_fmt != 0u) ? 16u : 32u));
         if ((bpp != 16u && bpp != 32u) || w == 0 || h == 0 || w > 4096u || h > 4096u) {
             resp.status = abi::kErrInval;
             cctx.last_resp = resp;
@@ -799,7 +857,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         }
         if (slot == kMaxGemBos || bytes == 0) {
             resp.status = abi::kErrNoMem;
-        } else if ((req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth)) != 0u) {
+        } else if ((req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) != 0u) {
             uint32_t voff = 0u;
             if ((req.flags & abi::kGemFlagScanout) != 0u && g_vram_next_off == 0u) {
                 voff = 0u;

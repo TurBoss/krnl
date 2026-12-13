@@ -32,6 +32,7 @@ constexpr uint32_t kDrmCap3dAccel    = 1u << 4; // 3D command stream (VirGL/Matr
 constexpr uint32_t kDrmCapDualTex    = 1u << 5; // Single-pass dual-TMU multitexture (Matrox G400/G450/G550)
 constexpr uint32_t kDrmCapWarp1      = 1u << 6; // Float-native single-TMU WARP (Matrox G200/G400/G450/G550)
 constexpr uint32_t kDrmCapTex16      = 1u << 7; // Hardware 16-bit textures (RGB565/ARGB4444/ARGB1555) + mipmaps
+constexpr uint32_t kDrmCapStencil    = 1u << 8; // Hardware 24-bit Z + 8-bit stencil (Matrox G400/G450/G550)
 
 // GEM allocation flags (DrmReq::flags for kGemCreate)
 constexpr uint32_t kGemFlagShm         = 1u << 0; // Kernel SHM-backed (zero-copy CPU mmap)
@@ -42,6 +43,7 @@ constexpr uint32_t kGemFlagFmtRgb565   = 1u << 4; // 16-bit RGB565 texture
 constexpr uint32_t kGemFlagFmtArgb4444 = 1u << 5; // 16-bit ARGB4444 texture
 constexpr uint32_t kGemFlagFmtArgb1555 = 1u << 6; // 16-bit ARGB1555 texture
 constexpr uint32_t kGemFlagMipmap      = 1u << 7; // Allocate mipmap chain storage (levels 1..4)
+constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-bit stencil BO
 
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
@@ -71,6 +73,7 @@ constexpr uint32_t k3dStateColorSum     = 1u << 20; // GL 1.4 GL_COLOR_SUM secon
 constexpr uint32_t k3dStateTexMod2x     = 1u << 21; // GL 1.3/1.4 GL_RGB_SCALE=2.0 (G400 TDualStage 2x modulate)
 constexpr uint32_t k3dStateTexAdd       = 1u << 22; // GL 1.3/1.4 GL_ADD texture env (G400 TDualStage add)
 constexpr uint32_t k3dStateTexMipmap    = 1u << 23; // Enable hardware mipmap minfilter on TMU0
+constexpr uint32_t k3dStateStencilTest  = 1u << 24; // Enable hardware 8-bit stencil test (GL_STENCIL_TEST)
 
 // Stage-1 texture flags for GpuCmdOp::k3dDrawDualTexTrisZ / k3dDrawDualTexTrisF
 constexpr uint32_t kDualTex1Mod2x     = 1u << 0; // Stage 1 GL_RGB_SCALE=2.0 (2x overbright lightmap)
@@ -151,6 +154,8 @@ enum class GpuCmdOp : uint16_t {
     k3dSetFog           = 0x010F, // [hdr, enabled (0/1), rgb (0x00RRGGBB)] (3 words)
     kTexUpload16        = 0x0110, // [hdr, tex_h, level, x, y, w, h, packed_u16_pixels...] (7 + ceil(w*h/2) words)
     kTexUploadLevel     = 0x0111, // [hdr, tex_h, level, x, y, w, h, packed_argb8888...] (7 + w*h words)
+    k3dSetStencil       = 0x0112, // [hdr, func, ref, mask, writemask, sfail, zfail, zpass] (8 words)
+    k3dClearDepthStencil= 0x0113, // [hdr, zbuf_h, z24_s8, clear_mask (1=Z, 2=S, 3=both)] (4 words)
 };
 
 struct alignas(4) GpuVertex3d {

@@ -268,6 +268,7 @@ struct PciDevice {
     uint8_t  cls;
     uint8_t  sub;
     uint8_t  prog_if;
+    uint8_t  rev;
     uint8_t  caps_ptr;
     uint8_t  msi_cap;
     uint8_t  msix_cap;
@@ -368,6 +369,7 @@ void enumerate_pci_bus_num(uint8_t bus) {
             d.cls           = static_cast<uint8_t>((cls_reg >> 24) & 0xFFu);
             d.sub           = static_cast<uint8_t>((cls_reg >> 16) & 0xFFu);
             d.prog_if       = static_cast<uint8_t>((cls_reg >> 8) & 0xFFu);
+            d.rev           = static_cast<uint8_t>(cls_reg & 0xFFu);
             d.caps_ptr      = caps_ptr;
             d.bar0_is_io    = bar0_is_io;
             d.hdr_type      = hdr_type;
@@ -3307,6 +3309,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.prog_if    = d.prog_if;
                 info.bar0_is_io = d.bar0_is_io;
                 info.present    = 1;
+                info.rev        = d.rev;
                 info.bar0_addr  = d.bar0_addr;
                 info.bar0_size  = d.bar0_size;
                 info.bar2_addr  = static_cast<uint32_t>(d.bar2_addr);

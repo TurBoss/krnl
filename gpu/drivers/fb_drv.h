@@ -19,6 +19,7 @@ struct FbDev {
     bool hw_dual_tex = false;
     bool hw_warp1 = false;
     bool hw_tex16 = false;
+    bool hw_stencil = false;
     bool hw_cursor = false;
     uint32_t hw_warp_info = 0;
     uint32_t width = 0;
@@ -41,9 +42,11 @@ struct FbDev {
     bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
-    // Hardware 16-bit depth (Z) buffer clear (Matrox G400 PW16 solid fill).
+    // Hardware 16-bit depth (Z) and 24-bit Z + 8-bit stencil buffer clears.
     bool (*hw_clear_z16)(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                          uint32_t w, uint32_t h, uint16_t z16) = nullptr;
+    bool (*hw_clear_z24s8)(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
+                           uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) = nullptr;
     // Hardware 3D Gouraud-shaded triangle rasterizer (Matrox G400 DR0..DR15 + DWG_TRAP, optional 16-bit Z).
     bool (*hw_draw_gouraud_tri)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                                 uint32_t z_vram_off, bool z_write,
@@ -87,6 +90,9 @@ struct FbDev {
                             uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) = nullptr;
     void (*hw_set_alpha_func)(FbDev* self, uint32_t func, uint8_t ref8) = nullptr;
     void (*hw_set_fog)(FbDev* self, bool enabled, uint32_t rgb) = nullptr;
+    void (*hw_set_stencil)(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
+                           uint32_t sfail, uint32_t zfail, uint32_t zpass) = nullptr;
+    void (*hw_set_z_format)(FbDev* self, bool z24s8) = nullptr;
     void (*hw_set_tex_meta)(FbDev* self, uint32_t unit, uint8_t fmt,
                             uint8_t mip_levels, const uint32_t mip_off[4]) = nullptr;
     bool (*hw_create_shader)(FbDev* self, uint32_t shader_id, uint32_t stage,
