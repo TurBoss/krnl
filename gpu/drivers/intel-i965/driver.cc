@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/drm.h"
+#include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
+#include "drivers/common/i2c.h"
 #include "drivers/fb_drv.h"
 
 // Native Intel Gen4 (946GZ/G35/Q965/G965/GM965/GME965 - GMA X3000/X3100/X3500)
@@ -28,6 +30,7 @@ enum class I965Gen : uint8_t {
 };
 
 // --- MMIO Register Offsets (BAR0) ---
+constexpr uintptr_t kRegPgetblCtl  = 0x02020;
 constexpr uintptr_t kRegPrb0Tail   = 0x02030;
 constexpr uintptr_t kRegPrb0Head   = 0x02034;
 constexpr uintptr_t kRegPrb0Start  = 0x02038;
@@ -39,7 +42,11 @@ constexpr uintptr_t kRegIer        = 0x020A0;
 constexpr uintptr_t kRegIir        = 0x020A4;
 constexpr uintptr_t kRegImr        = 0x020A8;
 
-// Display PLL & Pipe A / CRT / Plane A / Cursor A
+// GPIO DDC I2C Bit-Bang Registers
+constexpr uintptr_t kRegGpioA      = 0x05010; // CRT / VGA DDC
+constexpr uintptr_t kRegGpioB      = 0x05014; // LVDS / DVI DDC
+
+// Display PLL & Pipe A / CRT / LVDS / SDVO / Plane A / Cursor A
 constexpr uintptr_t kRegDpllA      = 0x06014;
 constexpr uintptr_t kRegDpllAMd    = 0x0601C;
 constexpr uintptr_t kRegFpa0       = 0x06040;
@@ -54,6 +61,11 @@ constexpr uintptr_t kRegVBlankA    = 0x60010;
 constexpr uintptr_t kRegVSyncA     = 0x60014;
 constexpr uintptr_t kRegPipeASrc   = 0x6001C;
 constexpr uintptr_t kRegAdpa       = 0x61100;
+constexpr uintptr_t kRegSdvob      = 0x61140;
+constexpr uintptr_t kRegSdvoc      = 0x61160;
+constexpr uintptr_t kRegLvds       = 0x61180;
+constexpr uintptr_t kRegPpStatus   = 0x61200;
+constexpr uintptr_t kRegPpControl  = 0x61204;
 
 constexpr uintptr_t kRegPipeAConf  = 0x70008;
 constexpr uintptr_t kRegPipeAStat  = 0x70024;
@@ -68,6 +80,20 @@ constexpr uintptr_t kRegDspATileOf = 0x701A4;
 constexpr uintptr_t kRegVgaCntrl   = 0x71400;
 
 // --- Bitfields ---
+constexpr uint32_t kPgetblEnabled      = 1u << 0;
+constexpr uint32_t kGttPteValid        = 1u << 0;
+constexpr uintptr_t kGttMmioOffGen4    = 0x80000u;  // Gen4 GTTMMADR GTT offset (512 KiB)
+constexpr uintptr_t kGttMmioOffGen45   = 0x200000u; // Gen4.5 GTTMMADR GTT offset (2 MiB)
+constexpr uintptr_t kMmioMappedCap     = 0x80000u;  // Kernel BAR0 mapping cap (512 KiB)
+
+constexpr uint32_t kGpioClkDirMask     = 1u << 0;
+constexpr uint32_t kGpioClkDirOut      = 1u << 1;
+constexpr uint32_t kGpioClkValMask     = 1u << 2;
+constexpr uint32_t kGpioDataDirMask    = 1u << 8;
+constexpr uint32_t kGpioDataDirOut     = 1u << 9;
+constexpr uint32_t kGpioDataValMask    = 1u << 10;
+constexpr uint32_t kGpioDataValIn      = 1u << 12;
+
 constexpr uint32_t kPrb0CtlValid       = 1u << 0;
 constexpr uint32_t kMiModeStopRing     = 1u << 8;
 constexpr uint32_t kMiModeIdle         = 1u << 9;
@@ -78,9 +104,20 @@ constexpr uint32_t kVgaDispDisable     = 1u << 31;
 constexpr uint32_t kDpllVcoEnable      = 1u << 31;
 constexpr uint32_t kDpllVgaModeDis     = 1u << 28;
 constexpr uint32_t kDpllModeDacSerial  = 1u << 26;
+constexpr uint32_t kDpllModeLvds       = 2u << 26;
 constexpr uint32_t kAdpaDacEnable      = 1u << 31;
 constexpr uint32_t kAdpaVsyncHigh      = 1u << 4;
 constexpr uint32_t kAdpaHsyncHigh      = 1u << 3;
+constexpr uint32_t kSdvoEnable         = 1u << 31;
+constexpr uint32_t kSdvoPipeSelMask    = 1u << 30;
+constexpr uint32_t kSdvoVsyncHigh      = 1u << 4;
+constexpr uint32_t kSdvoHsyncHigh      = 1u << 3;
+constexpr uint32_t kSdvoDetected       = 1u << 2;
+constexpr uint32_t kLvdsPortEn         = 1u << 31;
+constexpr uint32_t kLvdsPipeSelMask    = 1u << 30;
+constexpr uint32_t kPpStatusOn         = 1u << 31;
+constexpr uint32_t kPpControlPowerOn   = 1u << 0;
+constexpr uint32_t kPpControlUnlock    = 0xABCD0000u;
 constexpr uint32_t kPipeConfEnable     = 1u << 31;
 constexpr uint32_t kPipeStatVblank     = 1u << 1;
 constexpr uint32_t kDspPlaneEnable     = 1u << 31;
@@ -247,12 +284,21 @@ struct I965Dev {
     bool kernels_uploaded = false;
     bool pipeline_inited = false;
 
-    // Cursor state
+    // Cursor & detected output state
     int32_t cur_x = 0;
     int32_t cur_y = 0;
     uint32_t cur_hot_x = 0;
     uint32_t cur_hot_y = 0;
     bool cur_visible = false;
+    bool lvds_active = false;
+    bool sdvob_active = false;
+    bool sdvoc_active = false;
+
+    // GTT inspection & mapping state
+    bool gtt_enabled = false;
+    uintptr_t gtt_va = 0;
+    uint32_t gtt_max_entries = 0;
+    uint32_t gtt_valid_pages = 0;
 
     // 3D pipeline state
     uint32_t state_flags = 0;
@@ -298,6 +344,60 @@ inline void w32(const I965Dev* d, uintptr_t reg, uint32_t val) {
 
 inline void mmio_flush(const I965Dev* d) {
     (void)r32(d, kRegPrb0Head);
+}
+
+// --- Intel GPIO I2C DDC Bit-Bang Adapter (GPIOA / GPIOB) ---
+struct I965GpioI2cCtx {
+    const I965Dev* dev;
+    uintptr_t reg;
+};
+
+void i965_gpio_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
+    const auto* c = reinterpret_cast<const I965GpioI2cCtx*>(ctx);
+    // Open-drain bit-bang: release high = input (DIR_OUT=0), drive low = output 0 (DIR_OUT=1, VAL_OUT=0).
+    uint32_t v = kGpioClkDirMask | kGpioClkValMask | kGpioDataDirMask | kGpioDataValMask;
+    if (!scl_hi) v |= kGpioClkDirOut;
+    if (!sda_hi) v |= kGpioDataDirOut;
+    w32(c->dev, c->reg, v);
+    (void)r32(c->dev, c->reg);
+}
+
+bool i965_gpio_get_sda(void* ctx) {
+    const auto* c = reinterpret_cast<const I965GpioI2cCtx*>(ctx);
+    return (r32(c->dev, c->reg) & kGpioDataValIn) != 0u;
+}
+
+bool i965_probe_edid_gpio(const I965Dev* d, uintptr_t gpio_reg, EdidModeInfo* out) {
+    I965GpioI2cCtx ctx{d, gpio_reg};
+    I2cBitBangBus bus{};
+    bus.ctx = &ctx;
+    bus.set_lines = i965_gpio_set_lines;
+    bus.get_sda = i965_gpio_get_sda;
+    return edid_read_i2c(bus, out);
+}
+
+// --- Dynamic GTT PTE Inspection & Mapping Helpers ---
+[[maybe_unused]] bool i965_gtt_map_page(I965Dev* d, uint32_t page_idx, uint64_t phys_addr, bool valid) {
+    if (!d || d->gtt_va == 0 || page_idx >= d->gtt_max_entries) return false;
+    uint32_t pte = static_cast<uint32_t>(phys_addr & 0xFFFFF000ULL) |
+                   static_cast<uint32_t>((phys_addr >> 28) & 0xFF0ULL);
+    if (valid) pte |= kGttPteValid;
+    mmio_w32(d->gtt_va, static_cast<uintptr_t>(page_idx) * 4u, pte);
+    (void)mmio_r32(d->gtt_va, static_cast<uintptr_t>(page_idx) * 4u);
+    asm volatile("" ::: "memory");
+    return true;
+}
+
+uint32_t i965_gtt_count_valid_pages(const I965Dev* d, uint32_t max_pages) {
+    if (!d || !d->gtt_enabled || d->gtt_va == 0 || d->gtt_max_entries == 0u) return 0u;
+    const uint32_t limit = (max_pages < d->gtt_max_entries) ? max_pages : d->gtt_max_entries;
+    uint32_t valid = 0u;
+    for (uint32_t p = 0; p < limit; ++p) {
+        const uint32_t pte = mmio_r32(d->gtt_va, static_cast<uintptr_t>(p) * 4u);
+        if ((pte & kGttPteValid) == 0u) break;
+        ++valid;
+    }
+    return valid;
 }
 
 uint32_t map_cmp_func(uint32_t f) {
@@ -702,8 +802,8 @@ void i965_wait_idle(FbDev* self) {
     i965_ring_reset(d);
 }
 
-// --- KMS Modesetting (Pipe A / DPLL A / ADPA CRT / Plane A) ---
-bool i965_calc_dpll(I965Gen gen, uint32_t target_khz, uint32_t* out_fp, uint32_t* out_dpll) {
+// --- KMS Modesetting (Pipe A / DPLL A / ADPA CRT / LVDS / SDVO / Plane A) ---
+bool i965_calc_dpll(I965Gen gen, uint32_t target_khz, bool lvds, uint32_t* out_fp, uint32_t* out_dpll) {
     // Refclk = 96 MHz. Gen4 VCO = 1400..2800 MHz, Gen4.5 (G4X) VCO = 1750..3500 MHz.
     const uint32_t vco_min = (gen == I965Gen::kGen45) ? 1750000u : 1400000u;
     const uint32_t vco_max = (gen == I965Gen::kGen45) ? 3500000u : 2800000u;
@@ -737,8 +837,9 @@ bool i965_calc_dpll(I965Gen gen, uint32_t target_khz, uint32_t* out_fp, uint32_t
 
     *out_fp = ((best_n & 0x3Fu) << 16) | ((best_m1 & 0x3Fu) << 8) | (best_m2 & 0x3Fu);
     const uint32_t p2_bits = (p2 == 5u) ? (1u << 24) : 0u;
-    *out_dpll = kDpllVcoEnable | kDpllVgaModeDis | kDpllModeDacSerial |
-                p2_bits | (1u << (16u + best_p1 - 1u)) | (6u << 9); // DAC/Serial 6x phase
+    const uint32_t dpll_mode = lvds ? kDpllModeLvds : kDpllModeDacSerial;
+    *out_dpll = kDpllVcoEnable | kDpllVgaModeDis | dpll_mode |
+                p2_bits | (1u << (16u + best_p1 - 1u)) | (6u << 9); // DAC/Serial/LVDS 6x phase
     return true;
 }
 
@@ -749,12 +850,29 @@ bool i965_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     const VesaModeTiming* m = find_vesa_mode(width, height);
     if (!m) return false;
 
+    // Detect active LVDS laptop panel and SDVO/HDMI/DVI outputs before touching Pipe A.
+    const uint32_t orig_lvds  = r32(d, kRegLvds);
+    const uint32_t orig_sdvob = r32(d, kRegSdvob);
+    const uint32_t orig_sdvoc = r32(d, kRegSdvoc);
+    const bool lvds_on  = d->lvds_active || ((orig_lvds & kLvdsPortEn) != 0u);
+    const bool sdvob_on = d->sdvob_active || ((orig_sdvob & (kSdvoEnable | kSdvoDetected)) != 0u);
+    const bool sdvoc_on = d->sdvoc_active || ((orig_sdvoc & (kSdvoEnable | kSdvoDetected)) != 0u);
+    if (lvds_on) d->lvds_active = true;
+    if (sdvob_on) d->sdvob_active = true;
+    if (sdvoc_on) d->sdvoc_active = true;
+
     uint32_t fp = 0, dpll = 0;
-    if (!i965_calc_dpll(d->gen, m->dotclk_khz, &fp, &dpll)) return false;
+    if (!i965_calc_dpll(d->gen, m->dotclk_khz, lvds_on, &fp, &dpll)) return false;
 
     const uint32_t pitch = ((width * 4u) + 63u) & ~63u;
     const size_t fb_bytes = static_cast<size_t>(pitch) * height;
     if (fb_bytes > d->base.vram_bytes) return false;
+
+    // Keep LVDS panel power sequencing enabled across modeset so laptop panels are not blanked.
+    if (lvds_on) {
+        const uint32_t pp = r32(d, kRegPpControl);
+        w32(d, kRegPpControl, (pp & 0x0000FFFFu) | kPpControlUnlock | kPpControlPowerOn);
+    }
 
     w32(d, kRegVgaCntrl, kVgaDispDisable);
     w32(d, kRegDspACntr, 0u);
@@ -790,6 +908,28 @@ bool i965_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     if (m->hsync_pos) adpa |= kAdpaHsyncHigh;
     if (m->vsync_pos) adpa |= kAdpaVsyncHigh;
     w32(d, kRegAdpa, adpa);
+
+    if (lvds_on) {
+        // Route Pipe A to LVDS while preserving BIOS panel channel/dither settings.
+        w32(d, kRegLvds, (orig_lvds & ~kLvdsPipeSelMask) | kLvdsPortEn);
+        const uint32_t pp = r32(d, kRegPpControl);
+        w32(d, kRegPpControl, (pp & 0x0000FFFFu) | kPpControlUnlock | kPpControlPowerOn);
+        for (uint32_t i = 0; i < 40000u; ++i) {
+            if ((r32(d, kRegPpStatus) & kPpStatusOn) != 0u) break;
+        }
+    }
+    if (sdvob_on) {
+        uint32_t sdvob = (orig_sdvob & ~(kSdvoPipeSelMask | kSdvoHsyncHigh | kSdvoVsyncHigh)) | kSdvoEnable;
+        if (m->hsync_pos) sdvob |= kSdvoHsyncHigh;
+        if (m->vsync_pos) sdvob |= kSdvoVsyncHigh;
+        w32(d, kRegSdvob, sdvob);
+    }
+    if (sdvoc_on) {
+        uint32_t sdvoc = (orig_sdvoc & ~(kSdvoPipeSelMask | kSdvoHsyncHigh | kSdvoVsyncHigh)) | kSdvoEnable;
+        if (m->hsync_pos) sdvoc |= kSdvoHsyncHigh;
+        if (m->vsync_pos) sdvoc |= kSdvoVsyncHigh;
+        w32(d, kRegSdvoc, sdvoc);
+    }
 
     w32(d, kRegDspALinOff, 0u);
     w32(d, kRegDspATileOf, 0u);
@@ -1763,7 +1903,39 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const char* name = i965_chip_name(pinfo.device, &d.gen);
 
     constexpr size_t kDefaultVramBytes = 32u * 1024u * 1024u;
-    const uint32_t tail_base = static_cast<uint32_t>(kDefaultVramBytes - kTailReserveBytes);
+
+    // Verify GTT enable status via PGETBL_CTL and clamp usable VRAM if readable GTT has <32 MiB valid.
+    d.gtt_enabled = (r32(&d, kRegPgetblCtl) & kPgetblEnabled) != 0u;
+    const uintptr_t gtt_off = (d.gen == I965Gen::kGen45) ? kGttMmioOffGen45 : kGttMmioOffGen4;
+    if (pinfo.bar0_size > gtt_off) {
+        uintptr_t mapped_bar0 = (pinfo.bar0_size < kMmioMappedCap) ? pinfo.bar0_size : kMmioMappedCap;
+        if (pinfo.mmio_va > pinfo.mmio2_va) {
+            const uintptr_t gap = static_cast<uintptr_t>(pinfo.mmio_va - pinfo.mmio2_va);
+            if (mapped_bar0 > gap) mapped_bar0 = gap;
+        }
+        if (mapped_bar0 > gtt_off) {
+            d.gtt_va = d.mmio + gtt_off;
+            d.gtt_max_entries = static_cast<uint32_t>((mapped_bar0 - gtt_off) / 4u);
+        }
+    }
+    size_t total_vram_bytes = kDefaultVramBytes;
+    if (d.gtt_enabled && d.gtt_va != 0) {
+        const uint32_t max_pages = static_cast<uint32_t>(kDefaultVramBytes / 4096u);
+        d.gtt_valid_pages = i965_gtt_count_valid_pages(&d, max_pages);
+        if (d.gtt_valid_pages > 0u) {
+            const size_t gtt_bytes = static_cast<size_t>(d.gtt_valid_pages) * 4096u;
+            if (gtt_bytes < total_vram_bytes && gtt_bytes > kTailReserveBytes) {
+                total_vram_bytes = gtt_bytes;
+            }
+        }
+    }
+
+    // Record BIOS-active LVDS / SDVO / HDMI outputs.
+    d.lvds_active  = (r32(&d, kRegLvds) & kLvdsPortEn) != 0u;
+    d.sdvob_active = (r32(&d, kRegSdvob) & (kSdvoEnable | kSdvoDetected)) != 0u;
+    d.sdvoc_active = (r32(&d, kRegSdvoc) & (kSdvoEnable | kSdvoDetected)) != 0u;
+
+    const uint32_t tail_base = static_cast<uint32_t>(total_vram_bytes - kTailReserveBytes);
     const uintptr_t gmadr_va = static_cast<uintptr_t>(pinfo.mmio_va);
 
     d.base.name        = name;
@@ -1840,7 +2012,22 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return &d.base;
     }
 
-    if (!i965_hw_set_mode(&d.base, 1024u, 768u, 32u)) return nullptr;
+    // Probe monitor EDID over I2C DDC (GPIOA CRT / GPIOB LVDS/DVI) and pick initial mode.
+    EdidModeInfo edid{};
+    const bool got_edid = d.lvds_active
+        ? (i965_probe_edid_gpio(&d, kRegGpioB, &edid) || i965_probe_edid_gpio(&d, kRegGpioA, &edid))
+        : (i965_probe_edid_gpio(&d, kRegGpioA, &edid) || i965_probe_edid_gpio(&d, kRegGpioB, &edid));
+    uint32_t init_w = 1024u, init_h = 768u;
+    if (got_edid) {
+        edid_pick_supported_mode(edid, &init_w, &init_h);
+    }
+    if (!i965_hw_set_mode(&d.base, init_w, init_h, 32u)) {
+        if ((init_w != 1024u || init_h != 768u) &&
+            i965_hw_set_mode(&d.base, 1024u, 768u, 32u)) {
+            return &d.base;
+        }
+        return nullptr;
+    }
     return &d.base;
 }
 

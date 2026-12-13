@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/drm.h"
+#include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
+#include "drivers/common/i2c.h"
 #include "drivers/fb_drv.h"
 
 // Native Intel Gen3 (i915G/GV/GM, i945G/GM/GME, Q35/G33/Q33, Pineview D/M)
@@ -24,7 +26,8 @@ enum class I915Gen : uint8_t {
 };
 
 // --- MMIO Register Offsets (BAR0) ---
-// Primary Ring Buffer 0 (PRB0) & Interrupt / Status
+// GTT, Primary Ring Buffer 0 (PRB0) & Interrupt / Status
+constexpr uintptr_t kRegPgetblCtl  = 0x02020;
 constexpr uintptr_t kRegPrb0Tail   = 0x02030;
 constexpr uintptr_t kRegPrb0Head   = 0x02034;
 constexpr uintptr_t kRegPrb0Start  = 0x02038;
@@ -36,7 +39,11 @@ constexpr uintptr_t kRegIer        = 0x020A0;
 constexpr uintptr_t kRegIir        = 0x020A4;
 constexpr uintptr_t kRegImr        = 0x020A8;
 
-// Display PLL & Pipe A / CRT / Plane A / Cursor A
+// GPIO DDC I2C Bit-Bang Registers
+constexpr uintptr_t kRegGpioA      = 0x05010; // CRT / VGA DDC
+constexpr uintptr_t kRegGpioB      = 0x05014; // LVDS / DVI DDC
+
+// Display PLL & Pipe A / CRT / LVDS / SDVO / Plane A / Cursor A
 constexpr uintptr_t kRegDpllA      = 0x06014;
 constexpr uintptr_t kRegDpllAMd    = 0x0601C;
 constexpr uintptr_t kRegFpa0       = 0x06040;
@@ -51,6 +58,11 @@ constexpr uintptr_t kRegVBlankA    = 0x60010;
 constexpr uintptr_t kRegVSyncA     = 0x60014;
 constexpr uintptr_t kRegPipeASrc   = 0x6001C;
 constexpr uintptr_t kRegAdpa       = 0x61100;
+constexpr uintptr_t kRegSdvob      = 0x61140;
+constexpr uintptr_t kRegSdvoc      = 0x61160;
+constexpr uintptr_t kRegLvds       = 0x61180;
+constexpr uintptr_t kRegPpStatus   = 0x61200;
+constexpr uintptr_t kRegPpControl  = 0x61204;
 
 constexpr uintptr_t kRegPipeAConf  = 0x70008;
 constexpr uintptr_t kRegPipeAStat  = 0x70024;
@@ -64,6 +76,19 @@ constexpr uintptr_t kRegDspASurf   = 0x7019C;
 constexpr uintptr_t kRegVgaCntrl   = 0x71400;
 
 // --- Bitfields ---
+constexpr uint32_t kPgetblEnabled       = 1u << 0;
+constexpr uint32_t kGttPteValid         = 1u << 0;
+constexpr uintptr_t kGttMmioOffG33      = 0x80000u; // G33/Pineview GTTMMADR GTT offset
+constexpr uintptr_t kMmioMappedCap      = 0x80000u; // Kernel BAR0 mapping cap (512 KiB)
+
+constexpr uint32_t kGpioClkDirMask      = 1u << 0;
+constexpr uint32_t kGpioClkDirOut       = 1u << 1;
+constexpr uint32_t kGpioClkValMask      = 1u << 2;
+constexpr uint32_t kGpioDataDirMask     = 1u << 8;
+constexpr uint32_t kGpioDataDirOut      = 1u << 9;
+constexpr uint32_t kGpioDataValMask     = 1u << 10;
+constexpr uint32_t kGpioDataValIn       = 1u << 12;
+
 constexpr uint32_t kPrb0CtlValid        = 1u << 0;
 constexpr uint32_t kMiModeStopRing      = 1u << 8;
 constexpr uint32_t kMiModeIdle          = 1u << 9;
@@ -74,9 +99,20 @@ constexpr uint32_t kVgaDispDisable      = 1u << 31;
 constexpr uint32_t kDpllVcoEnable       = 1u << 31;
 constexpr uint32_t kDpllVgaModeDis      = 1u << 28;
 constexpr uint32_t kDpllModeDacSerial   = 1u << 26;
+constexpr uint32_t kDpllModeLvds        = 2u << 26;
 constexpr uint32_t kAdpaDacEnable       = 1u << 31;
 constexpr uint32_t kAdpaVsyncHigh       = 1u << 4;
 constexpr uint32_t kAdpaHsyncHigh       = 1u << 3;
+constexpr uint32_t kSdvoEnable          = 1u << 31;
+constexpr uint32_t kSdvoPipeSelMask     = 1u << 30;
+constexpr uint32_t kSdvoVsyncHigh       = 1u << 4;
+constexpr uint32_t kSdvoHsyncHigh       = 1u << 3;
+constexpr uint32_t kSdvoDetected        = 1u << 2;
+constexpr uint32_t kLvdsPortEn          = 1u << 31;
+constexpr uint32_t kLvdsPipeSelMask     = 1u << 30;
+constexpr uint32_t kPpStatusOn          = 1u << 31;
+constexpr uint32_t kPpControlPowerOn    = 1u << 0;
+constexpr uint32_t kPpControlUnlock     = 0xABCD0000u;
 constexpr uint32_t kPipeConfEnable      = 1u << 31;
 constexpr uint32_t kPipeStatVblank      = 1u << 1;
 constexpr uint32_t kDspPlaneEnable      = 1u << 31;
@@ -293,6 +329,15 @@ struct I915Dev {
     uint32_t     cursor_hot_x = 0, cursor_hot_y = 0;
     bool         cursor_ready = false;
     bool         cursor_visible = false;
+    bool         lvds_active = false;
+    bool         sdvob_active = false;
+    bool         sdvoc_active = false;
+
+    // GTT inspection & mapping state
+    bool         gtt_enabled = false;
+    uintptr_t    gtt_va = 0;
+    uint32_t     gtt_max_entries = 0;
+    uint32_t     gtt_valid_pages = 0;
 
     // 3D Pipeline State
     uint32_t     state_flags = 0u;
@@ -367,6 +412,62 @@ inline uint32_t f32_to_u32(float f) {
 
 inline bool is_g33_or_pnv(I915Gen gen) {
     return gen == I915Gen::kG33 || gen == I915Gen::kPnv;
+}
+
+// --- Intel GPIO I2C DDC Bit-Bang Adapter (GPIOA / GPIOB) ---
+struct I915GpioI2cCtx {
+    uintptr_t mmio;
+    uintptr_t reg;
+};
+
+void i915_gpio_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
+    const auto* c = reinterpret_cast<const I915GpioI2cCtx*>(ctx);
+    // Open-drain bit-bang: release high = input (DIR_OUT=0), drive low = output 0 (DIR_OUT=1, VAL_OUT=0).
+    uint32_t v = kGpioClkDirMask | kGpioClkValMask | kGpioDataDirMask | kGpioDataValMask;
+    if (!scl_hi) v |= kGpioClkDirOut;
+    if (!sda_hi) v |= kGpioDataDirOut;
+    w32(c->mmio, c->reg, v);
+    (void)r32(c->mmio, c->reg);
+}
+
+bool i915_gpio_get_sda(void* ctx) {
+    const auto* c = reinterpret_cast<const I915GpioI2cCtx*>(ctx);
+    return (r32(c->mmio, c->reg) & kGpioDataValIn) != 0u;
+}
+
+bool i915_probe_edid_gpio(uintptr_t mmio, uintptr_t gpio_reg, EdidModeInfo* out) {
+    I915GpioI2cCtx ctx{mmio, gpio_reg};
+    I2cBitBangBus bus{};
+    bus.ctx = &ctx;
+    bus.set_lines = i915_gpio_set_lines;
+    bus.get_sda = i915_gpio_get_sda;
+    return edid_read_i2c(bus, out);
+}
+
+// --- Dynamic GTT PTE Inspection & Mapping Helpers ---
+[[maybe_unused]] bool i915_gtt_map_page(I915Dev* d, uint32_t page_idx, uint64_t phys_addr, bool valid) {
+    if (!d || d->gtt_va == 0 || page_idx >= d->gtt_max_entries) return false;
+    uint32_t pte = static_cast<uint32_t>(phys_addr & 0xFFFFF000ULL);
+    if (is_g33_or_pnv(d->gen)) {
+        pte |= static_cast<uint32_t>((phys_addr >> 28) & 0xFF0ULL);
+    }
+    if (valid) pte |= kGttPteValid;
+    mmio_w32(d->gtt_va, static_cast<uintptr_t>(page_idx) * 4u, pte);
+    (void)mmio_r32(d->gtt_va, static_cast<uintptr_t>(page_idx) * 4u);
+    i915_mb();
+    return true;
+}
+
+uint32_t i915_gtt_count_valid_pages(const I915Dev* d, uint32_t max_pages) {
+    if (!d || !d->gtt_enabled || d->gtt_va == 0 || d->gtt_max_entries == 0u) return 0u;
+    const uint32_t limit = (max_pages < d->gtt_max_entries) ? max_pages : d->gtt_max_entries;
+    uint32_t valid = 0u;
+    for (uint32_t p = 0; p < limit; ++p) {
+        const uint32_t pte = mmio_r32(d->gtt_va, static_cast<uintptr_t>(p) * 4u);
+        if ((pte & kGttPteValid) == 0u) break;
+        ++valid;
+    }
+    return valid;
 }
 
 // --- Primary Ring Buffer (PRB0) Management ---
@@ -578,6 +679,23 @@ bool i915_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
 
     const uintptr_t mmio = d->mmio;
 
+    // Detect active LVDS laptop panel and SDVO/HDMI/DVI outputs before touching Pipe A.
+    const uint32_t orig_lvds  = r32(mmio, kRegLvds);
+    const uint32_t orig_sdvob = r32(mmio, kRegSdvob);
+    const uint32_t orig_sdvoc = r32(mmio, kRegSdvoc);
+    const bool lvds_on  = d->lvds_active || ((orig_lvds & kLvdsPortEn) != 0u);
+    const bool sdvob_on = d->sdvob_active || ((orig_sdvob & (kSdvoEnable | kSdvoDetected)) != 0u);
+    const bool sdvoc_on = d->sdvoc_active || ((orig_sdvoc & (kSdvoEnable | kSdvoDetected)) != 0u);
+    if (lvds_on) d->lvds_active = true;
+    if (sdvob_on) d->sdvob_active = true;
+    if (sdvoc_on) d->sdvoc_active = true;
+
+    // Keep LVDS panel power sequencing enabled across modeset so laptop panels are not blanked.
+    if (lvds_on) {
+        const uint32_t pp = r32(mmio, kRegPpControl);
+        w32(mmio, kRegPpControl, (pp & 0x0000FFFFu) | kPpControlUnlock | kPpControlPowerOn);
+    }
+
     // 1. Disable legacy VGA plane, Display Plane A, and Pipe A cleanly.
     w32(mmio, kRegVgaCntrl, kVgaDispDisable);
     w32(mmio, kRegDspACntr, 0u);
@@ -592,7 +710,8 @@ bool i915_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
         ? (((1u << (m->pnv_n & 7u)) << 16) | (m->pnv_m2 & 0xFFu))
         : (((m->n & 0x3Fu) << 16) | ((m->m1 & 0x3Fu) << 8) | (m->m2 & 0x3Fu));
     const uint32_t p1_bits = (1u << ((m->p1 - 1u) & 7u)) << 16;
-    const uint32_t dpll = kDpllVcoEnable | kDpllVgaModeDis | kDpllModeDacSerial | p1_bits;
+    const uint32_t dpll_mode = lvds_on ? kDpllModeLvds : kDpllModeDacSerial;
+    const uint32_t dpll = kDpllVcoEnable | kDpllVgaModeDis | dpll_mode | p1_bits;
 
     w32(mmio, kRegFpa0, fp);
     w32(mmio, kRegFpa1, fp);
@@ -616,7 +735,7 @@ bool i915_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     w32(mmio, kRegVSyncA,   ((m->vsync_end - 1u) << 16) | (m->vsync_start - 1u));
     w32(mmio, kRegPipeASrc, ((m->width - 1u) << 16) | (m->height - 1u));
 
-    // 4. Enable Pipe A, linear gamma palette, and CRT DAC (ADPA).
+    // 4. Enable Pipe A, linear gamma palette, CRT DAC (ADPA), and active LVDS/SDVO outputs.
     w32(mmio, kRegPipeAConf, kPipeConfEnable);
     for (uint32_t i = 0; i < 256u; ++i) {
         w32(mmio, kRegPaletteA + i * 4u, (i << 16) | (i << 8) | i);
@@ -625,6 +744,28 @@ bool i915_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     if (m->hsync_pos) adpa |= kAdpaHsyncHigh;
     if (m->vsync_pos) adpa |= kAdpaVsyncHigh;
     w32(mmio, kRegAdpa, adpa);
+
+    if (lvds_on) {
+        // Route Pipe A to LVDS while preserving BIOS panel channel/dither settings.
+        w32(mmio, kRegLvds, (orig_lvds & ~kLvdsPipeSelMask) | kLvdsPortEn);
+        const uint32_t pp = r32(mmio, kRegPpControl);
+        w32(mmio, kRegPpControl, (pp & 0x0000FFFFu) | kPpControlUnlock | kPpControlPowerOn);
+        for (uint32_t i = 0; i < 40000u; ++i) {
+            if ((r32(mmio, kRegPpStatus) & kPpStatusOn) != 0u) break;
+        }
+    }
+    if (sdvob_on) {
+        uint32_t sdvob = (orig_sdvob & ~(kSdvoPipeSelMask | kSdvoHsyncHigh | kSdvoVsyncHigh)) | kSdvoEnable;
+        if (m->hsync_pos) sdvob |= kSdvoHsyncHigh;
+        if (m->vsync_pos) sdvob |= kSdvoVsyncHigh;
+        w32(mmio, kRegSdvob, sdvob);
+    }
+    if (sdvoc_on) {
+        uint32_t sdvoc = (orig_sdvoc & ~(kSdvoPipeSelMask | kSdvoHsyncHigh | kSdvoVsyncHigh)) | kSdvoEnable;
+        if (m->hsync_pos) sdvoc |= kSdvoHsyncHigh;
+        if (m->vsync_pos) sdvoc |= kSdvoVsyncHigh;
+        w32(mmio, kRegSdvoc, sdvoc);
+    }
 
     // 5. Enable Display Plane A (32bpp XRGB8888, linear scanout at VRAM offset 0).
     w32(mmio, kRegDspAStride, pitch_bytes);
@@ -1908,6 +2049,36 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     constexpr size_t kCursorReserveBytes = 16384u;
     constexpr size_t kTailReserveBytes = kRingBytes + kCursorReserveBytes; // 48 KiB
 
+    // Verify GTT enable status via PGETBL_CTL and clamp usable VRAM if readable GTT has <32 MiB valid.
+    d.gtt_enabled = (r32(d.mmio, kRegPgetblCtl) & kPgetblEnabled) != 0u;
+    if (is_g33_or_pnv(d.gen) && pinfo.bar0_size > kGttMmioOffG33) {
+        uintptr_t mapped_bar0 = (pinfo.bar0_size < kMmioMappedCap) ? pinfo.bar0_size : kMmioMappedCap;
+        if (pinfo.mmio_va > pinfo.mmio2_va) {
+            const uintptr_t gap = static_cast<uintptr_t>(pinfo.mmio_va - pinfo.mmio2_va);
+            if (mapped_bar0 > gap) mapped_bar0 = gap;
+        }
+        if (mapped_bar0 > kGttMmioOffG33) {
+            d.gtt_va = d.mmio + kGttMmioOffG33;
+            d.gtt_max_entries = static_cast<uint32_t>((mapped_bar0 - kGttMmioOffG33) / 4u);
+        }
+    }
+    size_t total_vram_bytes = kDefaultVramBytes;
+    if (d.gtt_enabled && d.gtt_va != 0) {
+        const uint32_t max_pages = static_cast<uint32_t>(kDefaultVramBytes / 4096u);
+        d.gtt_valid_pages = i915_gtt_count_valid_pages(&d, max_pages);
+        if (d.gtt_valid_pages > 0u) {
+            const size_t gtt_bytes = static_cast<size_t>(d.gtt_valid_pages) * 4096u;
+            if (gtt_bytes < total_vram_bytes && gtt_bytes > kTailReserveBytes) {
+                total_vram_bytes = gtt_bytes;
+            }
+        }
+    }
+
+    // Record BIOS-active LVDS / SDVO / HDMI outputs.
+    d.lvds_active  = (r32(d.mmio, kRegLvds) & kLvdsPortEn) != 0u;
+    d.sdvob_active = (r32(d.mmio, kRegSdvob) & (kSdvoEnable | kSdvoDetected)) != 0u;
+    d.sdvoc_active = (r32(d.mmio, kRegSdvoc) & (kSdvoEnable | kSdvoDetected)) != 0u;
+
     d.base.name        = name;
     d.base.hw_present  = true;
     d.base.hw_2d_accel = true;
@@ -1918,10 +2089,10 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_stencil  = true;
     d.base.hw_cursor   = true;
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
-    d.cursor_vram_off  = static_cast<uint32_t>(kDefaultVramBytes - kCursorReserveBytes);
-    d.ring_gtt_off     = static_cast<uint32_t>(kDefaultVramBytes - kTailReserveBytes);
+    d.cursor_vram_off  = static_cast<uint32_t>(total_vram_bytes - kCursorReserveBytes);
+    d.ring_gtt_off     = static_cast<uint32_t>(total_vram_bytes - kTailReserveBytes);
     d.ring_va          = static_cast<uintptr_t>(pinfo.mmio_va) + d.ring_gtt_off;
-    d.base.vram_bytes  = kDefaultVramBytes - kTailReserveBytes;
+    d.base.vram_bytes  = total_vram_bytes - kTailReserveBytes;
 
     d.base.hw_fill_rect            = i915_hw_fill_rect;
     d.base.hw_blit_2d              = i915_hw_blit_2d;
@@ -1980,7 +2151,22 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return &d.base;
     }
 
-    if (!i915_hw_set_mode(&d.base, 1024u, 768u, 32u)) return nullptr;
+    // Probe monitor EDID over I2C DDC (GPIOA CRT / GPIOB LVDS/DVI) and pick initial mode.
+    EdidModeInfo edid{};
+    const bool got_edid = d.lvds_active
+        ? (i915_probe_edid_gpio(d.mmio, kRegGpioB, &edid) || i915_probe_edid_gpio(d.mmio, kRegGpioA, &edid))
+        : (i915_probe_edid_gpio(d.mmio, kRegGpioA, &edid) || i915_probe_edid_gpio(d.mmio, kRegGpioB, &edid));
+    uint32_t init_w = 1024u, init_h = 768u;
+    if (got_edid) {
+        edid_pick_supported_mode(edid, &init_w, &init_h);
+    }
+    if (!i915_hw_set_mode(&d.base, init_w, init_h, 32u)) {
+        if ((init_w != 1024u || init_h != 768u) &&
+            i915_hw_set_mode(&d.base, 1024u, 768u, 32u)) {
+            return &d.base;
+        }
+        return nullptr;
+    }
     return &d.base;
 }
 

@@ -27,6 +27,14 @@ void hal_irq12_entry();
 void hal_irq13_entry();
 void hal_irq14_entry();
 void hal_irq15_entry();
+void hal_irq16_entry();
+void hal_irq17_entry();
+void hal_irq18_entry();
+void hal_irq19_entry();
+void hal_irq20_entry();
+void hal_irq21_entry();
+void hal_irq22_entry();
+void hal_irq23_entry();
 void hal_ipi_entry();
 void hal_lapic_timer_entry();
 void hal_spurious_entry();
@@ -161,6 +169,7 @@ void ioapic_set_redir(uint32_t gsi, uint8_t vector, bool masked, bool level_low)
 }
 
 hal::AcpiInfo g_acpi{};
+hal::HpetState g_hpet{};
 
 void probe_acpi_madt(EfiSystemTable* st) {
     if (!st || !st->configuration_table || st->number_of_table_entries == 0) return;
@@ -208,7 +217,7 @@ void init_ioapic() {
     outb(kPic1Data, 0xFF);
     outb(kPic2Data, 0xFF);
     for (uint32_t g = 0; g < 24; ++g) {
-        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + (g < 16 ? g : 15)), true, false);
+        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + g), true, false);
     }
     // Unmask PIT timer IRQ 0 (mapped through MADT ISO, typically GSI 2 -> vector 0x20).
     ioapic_set_redir(g_irq_to_gsi[0], 0x20, false, false);
@@ -216,13 +225,16 @@ void init_ioapic() {
 }
 
 bool irq_enable(hal::IrqId irq) {
-    if (irq >= 16) return false;
     if (g_use_ioapic) {
-        const uint32_t gsi = g_irq_to_gsi[irq];
-        const bool level_low = g_irq_level_low[irq] || (irq >= 9 && irq <= 11);
+        if (irq >= 24u) return false;
+        const uint32_t gsi = (irq < 16u) ? g_irq_to_gsi[irq] : irq;
+        const bool level_low = (irq >= 16u)
+            ? true
+            : (g_irq_level_low[irq] || (irq >= 9u && irq <= 11u));
         ioapic_set_redir(gsi, static_cast<uint8_t>(0x20u + irq), false, level_low);
         return true;
     }
+    if (irq >= 16u) return false;
     if (irq < 8) {
         outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
     } else {
@@ -390,9 +402,16 @@ void init_paging() {
         }
         g_kernel_identity_limit = 0x1000000000ULL; // 64 GiB
     }
-    // Mark Local APIC (0xFEE00000), IOAPIC (0xFEC00000), and PCIe ECAM (<4 GiB) uncacheable (PCD).
+    // Mark Local APIC (0xFEE00000), IOAPIC (0xFEC00000), HPET, and PCIe ECAM (<4 GiB) uncacheable (PCD).
     g_kern_pd[3][(0xFEE00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
     g_kern_pd[3][(0xFEC00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
+    if (g_acpi.hpet_base != 0) {
+        if (g_acpi.hpet_base < 0x100000000ULL) {
+            g_kern_pd[g_acpi.hpet_base >> 30][(g_acpi.hpet_base >> 21) & 511u] |= kPcd;
+        } else if (g_acpi.hpet_base < g_kernel_identity_limit) {
+            g_kern_pdpt[g_acpi.hpet_base >> 30] |= kPcd;
+        }
+    }
     if (g_pcie_ecam_base != 0 && g_pcie_ecam_base < 0x100000000ULL) {
         for (uint64_t b = 0; b < 8; ++b) {
             const uint64_t a = g_pcie_ecam_base + (b << 21);
@@ -679,13 +698,15 @@ void init_idt_and_pic() {
     set_idt_gate(14, hal_exc_pf_entry, 0x8E);
     set_idt_gate(17, hal_exc_err_entry, 0x8E);
     set_idt_gate(21, hal_exc_err_entry, 0x8E);
-    void (*const irq_entries[16])() = {
+    void (*const irq_entries[24])() = {
         hal_irq0_entry, hal_irq1_entry, hal_irq2_entry, hal_irq3_entry,
         hal_irq4_entry, hal_irq5_entry, hal_irq6_entry, hal_irq7_entry,
         hal_irq8_entry, hal_irq9_entry, hal_irq10_entry, hal_irq11_entry,
         hal_irq12_entry, hal_irq13_entry, hal_irq14_entry, hal_irq15_entry,
+        hal_irq16_entry, hal_irq17_entry, hal_irq18_entry, hal_irq19_entry,
+        hal_irq20_entry, hal_irq21_entry, hal_irq22_entry, hal_irq23_entry,
     };
-    for (uint8_t i = 0; i < 16; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
+    for (uint8_t i = 0; i < 24; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
     set_idt_gate(0x80, hal_int80_entry, 0xEE);
     set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
     set_idt_gate(0xF1, hal_lapic_timer_entry, 0x8E);
@@ -864,7 +885,16 @@ void calibrate_tsc() {
     }
 }
 
+void init_hpet() {
+    if (g_acpi.hpet_base != 0 && g_acpi.hpet_base < g_kernel_identity_limit) {
+        (void)hal::hpet_init(g_acpi.hpet_base, g_hpet);
+    }
+}
+
 uint64_t timer_now() {
+    if (g_hpet.active) {
+        return hal::hpet_read_counter(g_hpet);
+    }
     if (g_pit_per_tsc_fp32 != 0) {
         const uint64_t dt = rdtsc64() - g_tsc_base;
         return static_cast<uint64_t>((static_cast<unsigned __int128>(dt) * g_pit_per_tsc_fp32) >> 32);
@@ -881,12 +911,17 @@ void timer_set_next(uint64_t deadline_ticks) {
         return;
     }
     const uint64_t now = timer_now();
-    uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1;
-    if (delta > 65535) delta = 65535;
-    g_pit_armed_delta = static_cast<uint32_t>(delta);
+    const uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1ULL;
+    uint32_t pit_delta = 1u;
+    if (g_hpet.active) {
+        pit_delta = hal::hpet_delta_to_pit(delta, g_hpet);
+    } else {
+        pit_delta = static_cast<uint32_t>(delta > 65535ULL ? 65535ULL : delta);
+    }
+    g_pit_armed_delta = pit_delta;
     outb(kPitCmd, 0x30);
-    outb(kPitCh0, static_cast<uint8_t>(delta & 0xFF));
-    outb(kPitCh0, static_cast<uint8_t>((delta >> 8) & 0xFF));
+    outb(kPitCh0, static_cast<uint8_t>(pit_delta & 0xFFu));
+    outb(kPitCh0, static_cast<uint8_t>((pit_delta >> 8) & 0xFFu));
 }
 
 uint8_t cmos_read(uint8_t reg) {
@@ -1267,6 +1302,18 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32
     outl(0xCFC, val);
 }
 
+uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin, uint8_t legacy_irq) {
+    if (bus == 0u) {
+        uint32_t gsi = 0;
+        if (hal::acpi_lookup_pci_gsi(g_acpi, slot, pin, &gsi)) {
+            if (g_use_ioapic ? (gsi < 24u) : (gsi < 16u)) {
+                return gsi;
+            }
+        }
+    }
+    return legacy_irq;
+}
+
 uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
     if (out_irq) *out_irq = 0;
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.
@@ -1394,13 +1441,16 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         return 0;
     }
 
-    if (frame->vector >= 0x21 && frame->vector <= 0x2F) {
+    if (frame->vector >= 0x21 && frame->vector <= 0x37) {
         const uint32_t irq = static_cast<uint32_t>(frame->vector - 0x20);
         if (g_use_ioapic) {
-            const bool level_low = g_irq_level_low[irq] || (irq >= 9 && irq <= 11);
-            ioapic_set_redir(g_irq_to_gsi[irq], static_cast<uint8_t>(frame->vector), true, level_low);
+            const uint32_t gsi = (irq < 16u) ? g_irq_to_gsi[irq] : irq;
+            const bool level_low = (irq >= 16u)
+                ? true
+                : (g_irq_level_low[irq] || (irq >= 9u && irq <= 11u));
+            ioapic_set_redir(gsi, static_cast<uint8_t>(frame->vector), true, level_low);
             lapic_eoi();
-        } else {
+        } else if (irq < 16u) {
             if (irq < 8) {
                 outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
             } else {
@@ -1450,7 +1500,8 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     serial_init();
     init_gdt_and_tss();
     init_paging();
-    calibrate_tsc();
+    init_hpet();
+    if (!g_hpet.active) calibrate_tsc();
     init_idt_and_pic();
     init_lapic();
     init_cpu_gs(0);
@@ -1494,6 +1545,9 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         if (g_pcie_ecam_base != 0) {
             put_s(" ecam="); put_x(g_pcie_ecam_base);
             put_s(" buses=0.."); put_u(g_pcie_ecam_end_bus);
+        }
+        if (g_hpet.active) {
+            put_s(" hpet_hz="); put_u(g_hpet.freq_hz);
         }
         put_s("\n");
     }
@@ -1545,6 +1599,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
             if ((regb & 0x02u) == 0u && (h & 0x80u) != 0u) h = static_cast<uint8_t>(((h & 0x7Fu) + 12u) % 24u);
             return hal::civil_to_unix(2000u + y, mo, d, h & 0x7Fu, mi, s);
         },
+        .pci_route_irq = pci_route_irq,
     };
 
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.
@@ -1561,7 +1616,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .boot_cpu_id = 0,
         .page_size = 4096,
         .platform_blob = reinterpret_cast<hal::PhysAddr>(system_table),
-        .timer_freq_hz = kPitBaseHz,
+        .timer_freq_hz = g_hpet.active ? g_hpet.freq_hz : kPitBaseHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem_regions,
@@ -1595,6 +1650,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .acpi_ecam_end_bus = g_pcie_ecam_end_bus,
         .acpi_cpu_count = g_acpi_cpu_count,
         .acpi_hpet_base = g_acpi.hpet_base,
+        .acpi_hpet_hz = g_hpet.active ? g_hpet.freq_hz : 0ULL,
         .acpi_pm1a_cnt = g_acpi.pm1a_cnt,
         .acpi_s5_typa = g_acpi.s5_typa,
         .acpi_s5_valid = g_acpi.s5_valid,

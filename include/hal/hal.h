@@ -97,6 +97,7 @@ struct BootInfo {
     uint32_t acpi_ecam_end_bus = 0;// ACPI MCFG PCIe ECAM end bus
     uint32_t acpi_cpu_count = 0;   // ACPI MADT enabled CPU count
     PhysAddr acpi_hpet_base = 0;   // ACPI HPET physical base (or 0)
+    uint64_t acpi_hpet_hz = 0;     // ACPI HPET main counter frequency in Hz (or 0)
     uint16_t acpi_pm1a_cnt = 0;    // ACPI FADT PM1a_CNT I/O port
     uint8_t  acpi_s5_typa = 0;     // AML-parsed DSDT _S5_ SLP_TYPa
     bool     acpi_s5_valid = false;// True if DSDT _S5_ package was parsed by AML interpreter
@@ -159,6 +160,7 @@ struct HalOps {
     void (*reboot)() = nullptr;
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
     uint64_t (*rtc_unix_secs)() = nullptr;
+    uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
 };
 
 // Howard Hinnant's civil-from-days inverse: UTC (Y, M, D, hh, mm, ss) -> Unix epoch seconds.

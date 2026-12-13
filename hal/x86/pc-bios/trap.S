@@ -23,6 +23,14 @@
 .global hal_irq13_entry
 .global hal_irq14_entry
 .global hal_irq15_entry
+.global hal_irq16_entry
+.global hal_irq17_entry
+.global hal_irq18_entry
+.global hal_irq19_entry
+.global hal_irq20_entry
+.global hal_irq21_entry
+.global hal_irq22_entry
+.global hal_irq23_entry
 .global hal_syscall_entry
 .global hal_ipi_entry
 .global hal_spurious_entry
@@ -102,6 +110,14 @@ IRQ_STUB 12, 0x2C
 IRQ_STUB 13, 0x2D
 IRQ_STUB 14, 0x2E
 IRQ_STUB 15, 0x2F
+IRQ_STUB 16, 0x30
+IRQ_STUB 17, 0x31
+IRQ_STUB 18, 0x32
+IRQ_STUB 19, 0x33
+IRQ_STUB 20, 0x34
+IRQ_STUB 21, 0x35
+IRQ_STUB 22, 0x36
+IRQ_STUB 23, 0x37
 
 hal_syscall_entry:
     pushl $0              /* dummy error code */

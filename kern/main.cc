@@ -362,7 +362,13 @@ void enumerate_pci_bus_num(uint8_t bus) {
             d.bus           = bus;
             d.slot          = slot;
             d.func          = func;
-            d.irq           = static_cast<uint8_t>(irq_reg & 0xFFu);
+            const uint8_t legacy_irq = static_cast<uint8_t>(irq_reg & 0xFFu);
+            const uint8_t int_pin    = static_cast<uint8_t>((irq_reg >> 8) & 0xFFu);
+            uint32_t routed_irq = legacy_irq;
+            if (g_hal->pci_route_irq) {
+                routed_irq = g_hal->pci_route_irq(bus, slot, func, int_pin, legacy_irq);
+            }
+            d.irq           = static_cast<uint8_t>(routed_irq & 0xFFu);
             d.vendor        = vend;
             d.device        = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
             d.subsys_vendor = static_cast<uint16_t>(subsys & 0xFFFFu);
@@ -2562,15 +2568,19 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kDevAcpi) {
-        char buf[192];
+        char buf[256];
         size_t pos = 0;
         auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
         auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
-        auto putu = [&](uint32_t v) {
-            char tmp[12];
+        auto putu = [&](uint64_t v) {
+            char tmp[24];
             size_t n = 0;
             if (v == 0) { putc('0'); return; }
-            while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
+            while (v > 0) {
+                uint32_t rem = 0;
+                v = abi::divmod_u64_u32(v, 10u, &rem);
+                tmp[n++] = static_cast<char>('0' + rem);
+            }
             while (n > 0) putc(tmp[--n]);
         };
         auto puthex64 = [&](uint64_t v) {
@@ -2588,6 +2598,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             puts(" lapic="); puthex64(g_boot->acpi_lapic_base);
             puts(" ioapic="); puthex64(g_boot->acpi_ioapic_base);
             puts(" hpet="); puthex64(g_boot->acpi_hpet_base);
+            if (g_boot->acpi_hpet_hz != 0) {
+                puts(" hpet_hz="); putu(g_boot->acpi_hpet_hz);
+            }
             puts(" ecam="); puthex64(g_boot->acpi_ecam_base);
             puts(" bus=0.."); putu(g_boot->acpi_ecam_end_bus);
             puts(" pm1a="); puthex64(g_boot->acpi_pm1a_cnt);

@@ -4,6 +4,10 @@
 
 #include "abi/cursor.h"
 #include "abi/drm.h"
+#include "drivers/common/edid.h"
+#include "drivers/common/gpu_util.h"
+#include "drivers/common/i2c.h"
+#include "drivers/common/pm4.h"
 #include "drivers/fb_drv.h"
 
 // Native ATI Radeon R100 / RV100 / RV200 (Radeon 7000 / VE, 7200, Mobility M6, 7500)
@@ -63,8 +67,8 @@ constexpr uintptr_t kRegCpRbWptr          = 0x0714;
 constexpr uintptr_t kRegCpCsqCntl         = 0x0740;
 constexpr uint32_t  kCpRingDwords         = 2048u; // 8 KiB ring buffer (power of 2)
 
-// CP Packet Headers
-constexpr uint32_t  kCpPkt3DrawImmd       = 0xC0002900u; // CP_PACKET3_3D_DRAW_IMMD
+// CP Packet3 Opcodes (R100/RV100/RV200)
+constexpr uint32_t  kCpOpDrawImmd         = 0x29u; // CP_PACKET3_3D_DRAW_IMMD
 
 // Interrupt & Soft-Reset Bitfields
 constexpr uint32_t  kGenIntSwEn           = 1u << 25; // GEN_INT_CNTL: SW_INT_ENABLE
@@ -280,23 +284,17 @@ struct RadeonTexMeta {
     uint32_t mip_off[4]{};   // VRAM offsets for mip levels 1..4
 };
 
-struct RadeonModeTiming {
-    uint32_t width, height;
-    uint32_t htotal, hsync_start, hsync_wid, hsync_pol;
-    uint32_t vtotal, vsync_start, vsync_wid, vsync_pol;
+struct RadeonPllParams {
+    uint32_t dotclk_khz;
     // R100/RV100 27.00 MHz XTAL PLL parameters: pclk = (27000 * fb_div) / (ref_div * post_div)
     uint32_t ref_div, fb_div, post_code;
 };
 
-constexpr RadeonModeTiming kRadeonModes[] = {
-    // 640x480@60Hz (25.175 MHz VESA -> 25.31 MHz)
-    { 640,  480,  800,  656,  96, 1,  525,  490, 2, 1, 12,  90, 3},
-    // 800x600@60Hz (40.000 MHz VESA -> 39.94 MHz)
-    { 800,  600, 1056,  840, 128, 0,  628,  601, 4, 0, 12,  71, 2},
-    // 1024x768@60Hz (65.000 MHz VESA -> 65.25 MHz)
-    {1024,  768, 1344, 1048, 136, 1,  806,  771, 6, 1, 12, 116, 2},
-    // 1280x1024@60Hz (108.00 MHz VESA -> 108.00 MHz)
-    {1280, 1024, 1688, 1328, 112, 0, 1066, 1025, 3, 0, 12,  96, 1},
+constexpr RadeonPllParams kRadeonPllTable[] = {
+    {  25175u, 12u,  90u, 3u }, // 640x480@60Hz   (25.175 MHz VESA -> 25.31 MHz)
+    {  40000u, 12u,  71u, 2u }, // 800x600@60Hz   (40.000 MHz VESA -> 39.94 MHz)
+    {  65000u, 12u, 116u, 2u }, // 1024x768@60Hz  (65.000 MHz VESA -> 65.25 MHz)
+    { 108000u, 12u,  96u, 1u }, // 1280x1024@60Hz (108.00 MHz VESA -> 108.00 MHz)
 };
 
 struct RadeonDev {
@@ -397,10 +395,10 @@ void radeon_invalidate_cache(RadeonDev* r) {
 inline void rad_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 inline uint32_t r32(uintptr_t mmio, uintptr_t off) {
-    return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off));
+    return mmio_r32(mmio, off);
 }
 inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
-    *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
+    mmio_w32(mmio, off, v);
     rad_mb();
 }
 
@@ -427,92 +425,23 @@ const char* radeon_chip_name(RadeonChipset c) {
 }
 
 // --- I2C Bit-Banged DDC2 / VESA EDID 1.3 Probing (GPIO_VGA_DDC = 0x0060) ---
-void ddc_delay(uintptr_t mmio) {
+void radeon_ddc_delay(void* ctx) {
+    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
     for (int i = 0; i < 64; ++i) (void)r32(mmio, kRegGpioVgaDdc);
 }
 
-void ddc_set(uintptr_t mmio, bool sda_hi, bool scl_hi) {
+void radeon_ddc_set(void* ctx, bool sda_hi, bool scl_hi) {
     // Active-low open-drain: EN=1 drives 0, EN=0 releases line high (pull-up).
+    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
     uint32_t v = (1u << 24) | (1u << 25); // GPIO_MASK_0 | GPIO_MASK_1
     if (!sda_hi) v |= (1u << 16);
     if (!scl_hi) v |= (1u << 17);
     w32(mmio, kRegGpioVgaDdc, v);
-    ddc_delay(mmio);
 }
 
-bool ddc_get_sda(uintptr_t mmio) {
+bool radeon_ddc_get_sda(void* ctx) {
+    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
     return (r32(mmio, kRegGpioVgaDdc) & (1u << 8)) != 0u;
-}
-
-bool ddc_write_byte(uintptr_t mmio, uint8_t b) {
-    for (int i = 7; i >= 0; --i) {
-        const bool bit = ((b >> i) & 1u) != 0u;
-        ddc_set(mmio, bit, false);
-        ddc_set(mmio, bit, true);
-        ddc_set(mmio, bit, false);
-    }
-    ddc_set(mmio, true, false);
-    ddc_set(mmio, true, true);
-    const bool ack = !ddc_get_sda(mmio);
-    ddc_set(mmio, true, false);
-    return ack;
-}
-
-uint8_t ddc_read_byte(uintptr_t mmio, bool ack) {
-    uint8_t b = 0;
-    ddc_set(mmio, true, false);
-    for (int i = 7; i >= 0; --i) {
-        ddc_set(mmio, true, true);
-        if (ddc_get_sda(mmio)) b |= static_cast<uint8_t>(1u << i);
-        ddc_set(mmio, true, false);
-    }
-    ddc_set(mmio, !ack, false);
-    ddc_set(mmio, !ack, true);
-    ddc_set(mmio, !ack, false);
-    ddc_set(mmio, true, false);
-    return b;
-}
-
-bool radeon_read_edid(uintptr_t mmio, uint32_t* out_w, uint32_t* out_h) {
-    // I2C Start -> Write 0xA0 -> Offset 0x00 -> Repeated Start -> Read 0xA1 x 128B -> Stop
-    ddc_set(mmio, true, true);
-    ddc_set(mmio, false, true);
-    ddc_set(mmio, false, false);
-    if (!ddc_write_byte(mmio, 0xA0u) || !ddc_write_byte(mmio, 0x00u)) {
-        ddc_set(mmio, false, true);
-        ddc_set(mmio, true, true);
-        return false;
-    }
-    ddc_set(mmio, true, true);
-    ddc_set(mmio, false, true);
-    ddc_set(mmio, false, false);
-    if (!ddc_write_byte(mmio, 0xA1u)) {
-        ddc_set(mmio, false, true);
-        ddc_set(mmio, true, true);
-        return false;
-    }
-    uint8_t edid[128]{};
-    uint8_t csum = 0;
-    for (size_t i = 0; i < 128u; ++i) {
-        edid[i] = ddc_read_byte(mmio, i < 127u);
-        csum = static_cast<uint8_t>(csum + edid[i]);
-    }
-    ddc_set(mmio, false, true);
-    ddc_set(mmio, true, true);
-
-    static constexpr uint8_t kEdidHdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
-    for (size_t i = 0; i < 8u; ++i) if (edid[i] != kEdidHdr[i]) return false;
-    if (csum != 0u) return false;
-
-    // Preferred Detailed Timing Descriptor at bytes 54..71
-    const uint16_t pclk = static_cast<uint16_t>(edid[54] | (static_cast<uint16_t>(edid[55]) << 8));
-    if (pclk == 0u) return false;
-    const uint32_t hact = static_cast<uint32_t>(edid[56]) | (static_cast<uint32_t>(edid[58] & 0xF0u) << 4);
-    const uint32_t vact = static_cast<uint32_t>(edid[59]) | (static_cast<uint32_t>(edid[61] & 0xF0u) << 4);
-    if (hact < 640u || vact < 480u) return false;
-    if (out_w) *out_w = hact;
-    if (out_h) *out_h = vact;
-    return true;
 }
 
 // --- Forward Declarations ---
@@ -551,7 +480,7 @@ bool radeon_cp_flush(RadeonDev* r) {
 
     if (use_irq) {
         // Emit software-interrupt fence at the tail of the ring batch.
-        radeon_cp_push_raw(r, static_cast<uint32_t>((kRegGenIntStatus >> 2) & 0x3FFFu));
+        radeon_cp_push_raw(r, pm4_type0(static_cast<uint32_t>(kRegGenIntStatus), 1u));
         radeon_cp_push_raw(r, kGenIntSwFire);
     }
 
@@ -612,7 +541,7 @@ void radeon_emit_reg(RadeonDev* r, uintptr_t reg, uint32_t val) {
         w32(r->mmio, reg, val);
         return;
     }
-    radeon_cp_push_raw(r, static_cast<uint32_t>((reg >> 2) & 0x3FFFu)); // Type-0, count=1
+    radeon_cp_push_raw(r, pm4_type0(static_cast<uint32_t>(reg), 1u));
     radeon_cp_push_raw(r, val);
 }
 
@@ -934,11 +863,13 @@ bool radeon_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
 bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     if (bpp != 32u) return false;
     auto* r = reinterpret_cast<RadeonDev*>(self);
-    const RadeonModeTiming* m = nullptr;
-    for (const auto& cand : kRadeonModes) {
-        if (cand.width == width && cand.height == height) { m = &cand; break; }
-    }
+    const VesaModeTiming* m = find_vesa_mode(width, height);
     if (!m) return false;
+    const RadeonPllParams* pll = nullptr;
+    for (const auto& cand : kRadeonPllTable) {
+        if (cand.dotclk_khz == m->dotclk_khz) { pll = &cand; break; }
+    }
+    if (!pll) return false;
 
     const uint32_t pitch_px = (width + 15u) & ~15u; // 64-byte aligned scanline stride
     const size_t fb_bytes = static_cast<size_t>(pitch_px) * 4u * height;
@@ -950,12 +881,16 @@ bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t b
     w32(r->mmio, kRegCrtcExtCntl, kCrtcVgaAtiLinear | kCrtcXcrtCntEn | (1u << 8));
 
     // 2. Program CRTC1 horizontal & vertical VESA timings.
-    const uint32_t h_total_disp = (((m->width / 8u) - 1u) << 16) | ((m->htotal / 8u) - 1u);
-    const uint32_t h_sync = (m->hsync_pol << 23) | (((m->hsync_wid / 8u) & 0x3Fu) << 16) |
-                            ((m->hsync_start - 1u) & 0x1FFFu);
-    const uint32_t v_total_disp = ((m->height - 1u) << 16) | (m->vtotal - 1u);
-    const uint32_t v_sync = (m->vsync_pol << 23) | ((m->vsync_wid & 0x1Fu) << 16) |
-                            ((m->vsync_start - 1u) & 0x0FFFu);
+    const uint32_t hsync_wid = m->h_sync_end - m->h_sync_start;
+    const uint32_t vsync_wid = m->v_sync_end - m->v_sync_start;
+    const uint32_t hsync_pol = m->hsync_pos ? 0u : 1u;
+    const uint32_t vsync_pol = m->vsync_pos ? 0u : 1u;
+    const uint32_t h_total_disp = (((m->w / 8u) - 1u) << 16) | ((m->h_total / 8u) - 1u);
+    const uint32_t h_sync = (hsync_pol << 23) | (((hsync_wid / 8u) & 0x3Fu) << 16) |
+                            ((m->h_sync_start - 1u) & 0x1FFFu);
+    const uint32_t v_total_disp = ((m->h - 1u) << 16) | (m->v_total - 1u);
+    const uint32_t v_sync = (vsync_pol << 23) | ((vsync_wid & 0x1Fu) << 16) |
+                            ((m->v_sync_start - 1u) & 0x0FFFu);
 
     w32(r->mmio, kRegCrtcHTotalDisp, h_total_disp);
     w32(r->mmio, kRegCrtcHSyncStrtWid, h_sync);
@@ -980,12 +915,13 @@ bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t b
     // 4. Program Primary Pixel PLL (PPLL_DIV_3) for target VESA dot clock.
     w_pll(r->mmio, kPllVclkEcpCntl, (r_pll(r->mmio, kPllVclkEcpCntl) & ~3u) | 0u); // CPU clock during switch
     w_pll(r->mmio, kPllPpllCntl, r_pll(r->mmio, kPllPpllCntl) | kPpllReset | kPpllAtomicUpdateEn | kPpllVgaAtomicUpdateEn);
-    w_pll(r->mmio, kPllPpllRefDiv, (r_pll(r->mmio, kPllPpllRefDiv) & ~0x3FFu) | (m->ref_div & 0x3FFu));
-    w_pll(r->mmio, kPllPpllDiv3, (m->fb_div & 0x7FFu) | ((m->post_code & 0x7u) << 16));
+    w_pll(r->mmio, kPllPpllRefDiv, (r_pll(r->mmio, kPllPpllRefDiv) & ~0x3FFu) | (pll->ref_div & 0x3FFu));
+    w_pll(r->mmio, kPllPpllDiv3, (pll->fb_div & 0x7FFu) | ((pll->post_code & 0x7u) << 16));
     w_pll(r->mmio, kPllHTotalCntl, 0u);
     w32(r->mmio, kRegClockCntlIndex, (r32(r->mmio, kRegClockCntlIndex) & ~0x300u) | kPllDivSel3);
     w_pll(r->mmio, kPllPpllCntl, r_pll(r->mmio, kPllPpllCntl) & ~(kPpllReset | kPpllSleep));
-    for (int i = 0; i < 20000; ++i) rad_mb();
+    spin_delay(20000u);
+    rad_mb();
     w_pll(r->mmio, kPllVclkEcpCntl, (r_pll(r->mmio, kPllVclkEcpCntl) & ~3u) | 3u); // VCLK_SRC_PPLL_CLK
 
     // 5. Program 8-bit linear RAMDAC gamma palette (256 entries) & enable primary CRT DAC.
@@ -1056,12 +992,6 @@ bool radeon_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
 }
 
 // --- 3D Pipeline Helpers & State Hooks ---
-inline uint32_t f32_to_u32(float f) {
-    union { float fv; uint32_t uv; } u;
-    u.fv = f;
-    return u.uv;
-}
-
 inline uint32_t rad_log2(uint32_t v) {
     uint32_t l = 0;
     while (v > 1u) { v >>= 1; ++l; }
@@ -1342,7 +1272,7 @@ void radeon_emit_immd_tris(RadeonDev* r, uint32_t vtx_fmt, uint32_t num_verts,
         const uint32_t payload = 2u + total_dwords;
         radeon_cp_reserve(r, 1u + payload);
         if (r->cp_enabled) {
-            radeon_cp_push_raw(r, kCpPkt3DrawImmd | (((payload - 1u) & 0x3FFFu) << 16));
+            radeon_cp_push_raw(r, pm4_type3(kCpOpDrawImmd, payload));
             radeon_cp_push_raw(r, vtx_fmt);
             radeon_cp_push_raw(r, vf_cntl);
             for (uint32_t i = 0; i < total_dwords; ++i) {
@@ -1392,10 +1322,10 @@ bool radeon_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pit
     uint32_t* p = buf;
     auto pack_v = [&](int32_t vx, int32_t vy, int32_t vz, uint32_t argb) {
         const float zf = static_cast<float>(vz < 0 ? 0 : (vz > 65535 ? 65535 : vz)) * (1.0f / 65535.0f);
-        *p++ = f32_to_u32(static_cast<float>(vx));
-        *p++ = f32_to_u32(static_cast<float>(vy));
-        *p++ = f32_to_u32(zf);
-        *p++ = f32_to_u32(1.0f);
+        *p++ = f2u(static_cast<float>(vx));
+        *p++ = f2u(static_cast<float>(vy));
+        *p++ = f2u(zf);
+        *p++ = f2u(1.0f);
         *p++ = (argb & 0xFF000000u) ? argb : (0xFF000000u | argb);
         *p++ = 0xFF000000u; // fog = 1.0 (no fog), specular = 0
     };
@@ -1438,14 +1368,14 @@ bool radeon_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_p
     auto pack_tv = [&](int32_t vx, int32_t vy, int32_t vz, uint32_t argb, int32_t u, int32_t v, int32_t q) {
         const float zf = static_cast<float>(vz < 0 ? 0 : (vz > 65535 ? 65535 : vz)) * (1.0f / 65535.0f);
         const float wf = (q > 0) ? (static_cast<float>(q) * inv_65536) : 1.0f;
-        *p++ = f32_to_u32(static_cast<float>(vx));
-        *p++ = f32_to_u32(static_cast<float>(vy));
-        *p++ = f32_to_u32(zf);
-        *p++ = f32_to_u32(wf);
+        *p++ = f2u(static_cast<float>(vx));
+        *p++ = f2u(static_cast<float>(vy));
+        *p++ = f2u(zf);
+        *p++ = f2u(wf);
         *p++ = (argb & 0xFF000000u) ? argb : (0xFF000000u | argb);
         *p++ = 0xFF000000u;
-        *p++ = f32_to_u32(static_cast<float>(u) * inv_65536);
-        *p++ = f32_to_u32(static_cast<float>(v) * inv_65536);
+        *p++ = f2u(static_cast<float>(u) * inv_65536);
+        *p++ = f2u(static_cast<float>(v) * inv_65536);
     };
     pack_tv(x0, y0, z0, rgb0, u0, v0, q0);
     pack_tv(x1, y1, z1, rgb1, u1, v1, q1);
@@ -1493,14 +1423,14 @@ bool radeon_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
             const auto& v = src[i];
             const float zf = static_cast<float>(v.z < 0 ? 0 : (v.z > 65535 ? 65535 : v.z)) * inv_65535;
             const float wf = (v.q > 0) ? (static_cast<float>(v.q) * inv_65536) : 1.0f;
-            *p++ = f32_to_u32(static_cast<float>(v.x));
-            *p++ = f32_to_u32(static_cast<float>(v.y));
-            *p++ = f32_to_u32(zf);
-            *p++ = f32_to_u32(wf);
+            *p++ = f2u(static_cast<float>(v.x));
+            *p++ = f2u(static_cast<float>(v.y));
+            *p++ = f2u(zf);
+            *p++ = f2u(wf);
             *p++ = (v.rgb & 0xFF000000u) ? v.rgb : (0xFF000000u | v.rgb);
             *p++ = 0xFF000000u;
-            *p++ = f32_to_u32(static_cast<float>(v.u) * inv_65536);
-            *p++ = f32_to_u32(static_cast<float>(v.v) * inv_65536);
+            *p++ = f2u(static_cast<float>(v.u) * inv_65536);
+            *p++ = f2u(static_cast<float>(v.v) * inv_65536);
         }
         radeon_emit_immd_tris(r, kFmt, nverts, buf, nverts * 8u);
         done += batch;
@@ -1594,16 +1524,16 @@ bool radeon_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t p
             const auto& v = src[i];
             const float zf = static_cast<float>(v.z < 0 ? 0 : (v.z > 65535 ? 65535 : v.z)) * inv_65535;
             const float wf = (v.q > 0) ? (static_cast<float>(v.q) * inv_65536) : 1.0f;
-            *p++ = f32_to_u32(static_cast<float>(v.x));
-            *p++ = f32_to_u32(static_cast<float>(v.y));
-            *p++ = f32_to_u32(zf);
-            *p++ = f32_to_u32(wf);
+            *p++ = f2u(static_cast<float>(v.x));
+            *p++ = f2u(static_cast<float>(v.y));
+            *p++ = f2u(zf);
+            *p++ = f2u(wf);
             *p++ = (v.rgb & 0xFF000000u) ? v.rgb : (0xFF000000u | v.rgb);
             *p++ = 0xFF000000u;
-            *p++ = f32_to_u32(static_cast<float>(v.u0) * inv_65536);
-            *p++ = f32_to_u32(static_cast<float>(v.v0) * inv_65536);
-            *p++ = f32_to_u32(static_cast<float>(v.u1) * inv_65536);
-            *p++ = f32_to_u32(static_cast<float>(v.v1) * inv_65536);
+            *p++ = f2u(static_cast<float>(v.u0) * inv_65536);
+            *p++ = f2u(static_cast<float>(v.v0) * inv_65536);
+            *p++ = f2u(static_cast<float>(v.u1) * inv_65536);
+            *p++ = f2u(static_cast<float>(v.v1) * inv_65536);
         }
         radeon_emit_immd_tris(r, kFmt, nverts, buf, nverts * 10u);
         done += batch;
@@ -1753,15 +1683,18 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Probe monitor native resolution via I2C DDC2 / VESA EDID 1.3 (GPIO_VGA_DDC).
+    const I2cBitBangBus ddc_bus{
+        reinterpret_cast<void*>(r.mmio),
+        radeon_ddc_set,
+        radeon_ddc_get_sda,
+        radeon_ddc_delay,
+    };
+    EdidModeInfo edid{};
     uint32_t pref_w = 1024u, pref_h = 768u;
-    if (radeon_read_edid(r.mmio, &r.edid_w, &r.edid_h)) {
-        for (const auto& cand : kRadeonModes) {
-            if (cand.width == r.edid_w && cand.height == r.edid_h) {
-                pref_w = cand.width;
-                pref_h = cand.height;
-                break;
-            }
-        }
+    if (edid_read_i2c(ddc_bus, &edid)) {
+        r.edid_w = edid.width;
+        r.edid_h = edid.height;
+        edid_pick_supported_mode(edid, &pref_w, &pref_h);
     }
 
     // Adopt firmware/bootloader 32bpp mode if already active; otherwise natively modeset EDID/1024x768.

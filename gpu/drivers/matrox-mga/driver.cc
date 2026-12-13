@@ -4,6 +4,9 @@
 
 #include "abi/cursor.h"
 #include "abi/drm.h"
+#include "drivers/common/edid.h"
+#include "drivers/common/gpu_util.h"
+#include "drivers/common/i2c.h"
 #include "drivers/fb_drv.h"
 
 // Native Matrox MGA (G200 / G400 / G450 / G550) KMS Modesetting & Hardware 2D Acceleration Driver.
@@ -193,6 +196,11 @@ constexpr uint8_t   kDacXCurCol2G   = 0x11;
 constexpr uint8_t   kDacXCurCol2B   = 0x12;
 constexpr uint8_t   kDacXMulCtrl    = 0x19;
 constexpr uint8_t   kDacXPixClkCtrl = 0x1A;
+constexpr uint8_t   kDacXGenIoCtrl  = 0x2A; // GPIO direction control (1=output, 0=input/high-Z)
+constexpr uint8_t   kDacXGenIoData  = 0x2B; // GPIO data register (bit 1=DDC1 SCL, bit 3=DDC1 SDA)
+constexpr uint8_t   kMgaDdcSclBit   = 1u << 1;
+constexpr uint8_t   kMgaDdcSdaBit   = 1u << 3;
+constexpr uint8_t   kMgaDdcMask     = kMgaDdcSclBit | kMgaDdcSdaBit;
 constexpr uint8_t   kDacXPixPllCM   = 0x4C;
 constexpr uint8_t   kDacXPixPllCN   = 0x4D;
 constexpr uint8_t   kDacXPixPllCP   = 0x4E;
@@ -333,18 +341,18 @@ inline uint8_t r8(uintptr_t mmio, uintptr_t off) {
     return *reinterpret_cast<volatile uint8_t*>(mmio + off);
 }
 inline uint32_t r32(uintptr_t mmio, uintptr_t off) {
-    return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off));
+    return mmio_r32(mmio, off);
 }
 inline void w8(uintptr_t mmio, uintptr_t off, uint8_t v) {
     *reinterpret_cast<volatile uint8_t*>(mmio + off) = v;
     mga_mb();
 }
 inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
-    *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
+    mmio_w32(mmio, off, v);
     mga_mb();
 }
 inline void w32_fast(uintptr_t mmio, uintptr_t off, uint32_t v) {
-    *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
+    mmio_w32(mmio, off, v);
 }
 
 inline uint8_t r_crtc(uintptr_t mmio, uint8_t idx) {
@@ -666,21 +674,30 @@ void mga_init_2d(MgaDev* m) {
     mga_invalidate_cache(m);
 }
 
+// --- I2C Bit-Banged DDC2B / VESA EDID Probing (MGA1064 XGENIOCTRL/XGENIODATA) ---
+void mga_ddc_delay(void* ctx) {
+    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
+    for (uint32_t i = 0; i < 32u; ++i) (void)r_dac(mmio, kDacXGenIoData);
+    spin_delay(200u);
+}
+
+void mga_ddc_set(void* ctx, bool sda_hi, bool scl_hi) {
+    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
+    // Open-drain I2C: keep XGENIODATA DDC bits 0; XGENIOCTRL=1 drives low, 0 releases high.
+    const uint8_t data = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoData) & ~kMgaDdcMask);
+    w_dac(mmio, kDacXGenIoData, data);
+    uint8_t ctrl = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoCtrl) & ~kMgaDdcMask);
+    if (!sda_hi) ctrl |= kMgaDdcSdaBit;
+    if (!scl_hi) ctrl |= kMgaDdcSclBit;
+    w_dac(mmio, kDacXGenIoCtrl, ctrl);
+}
+
+bool mga_ddc_get_sda(void* ctx) {
+    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
+    return (r_dac(mmio, kDacXGenIoData) & kMgaDdcSdaBit) != 0u;
+}
+
 // --- Hardware KMS Modesetting (CRTC + CRTCEXT + MGA1064 Pixel PLL C) ---
-
-struct VesaMode {
-    uint32_t w, h, pixclk_khz;
-    uint32_t hsync_start, hsync_end, htotal;
-    uint32_t vsync_start, vsync_end, vtotal;
-    bool nhsync, nvsync;
-};
-
-constexpr VesaMode kVesaModes[] = {
-    {  640,  480,  25175,  656,  752,  800,  490,  492,  525, true,  true  },
-    {  800,  600,  40000,  840,  968, 1056,  601,  605,  628, false, false },
-    { 1024,  768,  65000, 1048, 1184, 1344,  771,  777,  806, true,  true  },
-    { 1280, 1024, 108000, 1328, 1440, 1688, 1025, 1028, 1066, false, false },
-};
 
 // G450 / G550 native dual-head DAC Pixel PLL C programming (matroxfb g450_pll.c).
 void mga_g450_program_pixpllc(MgaDev* m, uint32_t clock_khz) {
@@ -923,10 +940,7 @@ bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
         mga_init_2d(m);
         return true;
     }
-    const VesaMode* mode = nullptr;
-    for (const auto& vm : kVesaModes) {
-        if (vm.w == width && vm.h == height) { mode = &vm; break; }
-    }
+    const VesaModeTiming* mode = find_vesa_mode(width, height);
     if (!mode) return false;
 
     const uintptr_t mmio = m->mmio;
@@ -940,17 +954,17 @@ bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     w_crtc(mmio, 0x11, static_cast<uint8_t>(crtc11 & ~0x80u));
 
     uint32_t hdispend = mode->w / 8u - 1u;
-    uint32_t hsyncstr = mode->hsync_start / 8u - 1u;
-    uint32_t hsyncend = mode->hsync_end / 8u - 1u;
-    uint32_t htotal   = mode->htotal / 8u - 1u;
+    uint32_t hsyncstr = mode->h_sync_start / 8u - 1u;
+    uint32_t hsyncend = mode->h_sync_end / 8u - 1u;
+    uint32_t htotal   = mode->h_total / 8u - 1u;
     if ((htotal & 0x07u) == 0x06u || (htotal & 0x07u) == 0x04u) ++htotal;
     uint32_t hblkstr  = hdispend;
     uint32_t hblkend  = htotal;
 
     uint32_t vdispend = mode->h - 1u;
-    uint32_t vsyncstr = mode->vsync_start - 1u;
-    uint32_t vsyncend = mode->vsync_end - 1u;
-    uint32_t vtotal   = mode->vtotal - 2u;
+    uint32_t vsyncstr = mode->v_sync_start - 1u;
+    uint32_t vsyncend = mode->v_sync_end - 1u;
+    uint32_t vtotal   = mode->v_total - 2u;
     uint32_t vblkstr  = vdispend;
     uint32_t vblkend  = vtotal + 1u;
     uint32_t linecomp = vdispend;
@@ -1004,10 +1018,10 @@ bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
 
     // Sync polarity + Pixel PLL C.
     uint8_t misc = static_cast<uint8_t>(r8(mmio, kMgaMiscIn) | 0x01u);
-    if (mode->nhsync) misc |= 0x40u; else misc &= ~0x40u;
-    if (mode->nvsync) misc |= 0x80u; else misc &= ~0x80u;
+    if (!mode->hsync_pos) misc |= 0x40u; else misc &= ~0x40u;
+    if (!mode->vsync_pos) misc |= 0x80u; else misc &= ~0x80u;
     w8(mmio, kMgaMiscOut, misc);
-    mga_program_pixpllc(m, mode->pixclk_khz);
+    mga_program_pixpllc(m, mode->dotclk_khz);
 
     m->base.width    = width;
     m->base.height   = height;
@@ -2034,7 +2048,7 @@ void mga_emit_warp_tex0(MgaDev* m, uint32_t tex_off, uint32_t tex_w, uint32_t te
     const bool lin = (m->state_flags & abi::k3dStateTexFilterLin) != 0u;
     const bool mip = (m->state_flags & abi::k3dStateTexMipmap) != 0u;
     const uint32_t texfilter = mga_texfilter_word(lin, mip, tm.mip_levels);
-    const uint32_t bpp_bytes = (tm.fmt == 0u) ? 4u : 2u;
+    const uint32_t bpp_bytes = tex_bpp_bytes(tm.fmt);
     const uint32_t org1 = (mip && tm.mip_levels > 1u && tm.mip_off[0] != 0u) ? (tm.mip_off[0] | 0x4u) : (tex_w * tex_h * bpp_bytes);
     const uint32_t org2 = (mip && tm.mip_levels > 2u && tm.mip_off[1] != 0u) ? (tm.mip_off[1] | 0x4u) : 0u;
     const uint32_t org3 = (mip && tm.mip_levels > 3u && tm.mip_off[2] != 0u) ? (tm.mip_off[2] | 0x4u) : 0u;
@@ -2104,7 +2118,7 @@ void mga_emit_warp_tex1(MgaDev* m, uint32_t tex_off, uint32_t tex_w, uint32_t te
     const bool lin = (tex1_flags & abi::kDualTex1FilterLin) != 0u;
     const bool mip = (tex1_flags & abi::kDualTex1Mipmap) != 0u;
     const uint32_t texfilter = mga_texfilter_word(lin, mip, tm.mip_levels);
-    const uint32_t bpp_bytes = (tm.fmt == 0u) ? 4u : 2u;
+    const uint32_t bpp_bytes = tex_bpp_bytes(tm.fmt);
     const uint32_t org1 = (mip && tm.mip_levels > 1u && tm.mip_off[0] != 0u) ? (tm.mip_off[0] | 0x4u) : (tex_w * tex_h * bpp_bytes);
     const uint32_t org2 = (mip && tm.mip_levels > 2u && tm.mip_off[1] != 0u) ? (tm.mip_off[1] | 0x4u) : 0u;
     const uint32_t org3 = (mip && tm.mip_levels > 3u && tm.mip_off[2] != 0u) ? (tm.mip_off[2] | 0x4u) : 0u;
@@ -2727,8 +2741,21 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return &m.base;
     }
 
-    // No VBE mode active: natively modeset 1024x768x32@60Hz via CRTC + CRTCEXT + MGA1064 PLL.
-    if (!mga_hw_set_mode(&m.base, 1024u, 768u, 32u)) return nullptr;
+    // No VBE/GOP mode active: probe monitor EDID over DDC2B (G200/G400/G450/G550) and natively modeset.
+    uint32_t pref_w = 1024u, pref_h = 768u;
+    if (!mga_is_storm(&m)) {
+        const I2cBitBangBus ddc_bus{
+            reinterpret_cast<void*>(m.mmio),
+            mga_ddc_set,
+            mga_ddc_get_sda,
+            mga_ddc_delay,
+        };
+        EdidModeInfo edid{};
+        if (edid_read_i2c(ddc_bus, &edid)) {
+            edid_pick_supported_mode(edid, &pref_w, &pref_h);
+        }
+    }
+    if (!mga_hw_set_mode(&m.base, pref_w, pref_h, 32u)) return nullptr;
     return &m.base;
 }
 

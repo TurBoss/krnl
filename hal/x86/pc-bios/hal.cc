@@ -28,6 +28,14 @@ void hal_irq12_entry();
 void hal_irq13_entry();
 void hal_irq14_entry();
 void hal_irq15_entry();
+void hal_irq16_entry();
+void hal_irq17_entry();
+void hal_irq18_entry();
+void hal_irq19_entry();
+void hal_irq20_entry();
+void hal_irq21_entry();
+void hal_irq22_entry();
+void hal_irq23_entry();
 void hal_syscall_entry();
 void hal_ipi_entry();
 void hal_spurious_entry();
@@ -174,6 +182,7 @@ alignas(16) uint8_t g_trap_stack[hal::kMaxCpus][16384];
 alignas(16) uint8_t g_ap_boot_stack[hal::kMaxCpus][16384];
 
 hal::AcpiInfo g_acpi{};
+hal::HpetState g_hpet{};
 uint32_t g_lapic_base = 0;
 uint32_t g_ioapic_base = 0;
 bool g_use_ioapic = false;
@@ -216,7 +225,7 @@ void init_ioapic() {
     outb(kPic1Data, 0xFF);
     outb(kPic2Data, 0xFF);
     for (uint32_t g = 0; g < 24u; ++g) {
-        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + (g < 16u ? g : 15u)), true, false);
+        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + g), true, false);
     }
     ioapic_set_redir(g_acpi.iso_gsi[0], 0x20u, false, false);
     g_use_ioapic = true;
@@ -291,13 +300,16 @@ uint32_t g_mem_region_count = 0;
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
-    if (irq >= 16) return false;
     if (g_use_ioapic) {
-        const uint32_t gsi = g_acpi.iso_gsi[irq];
-        const bool level_low = ((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu) || (irq >= 9u && irq <= 11u);
+        if (irq >= 24u) return false;
+        const uint32_t gsi = (irq < 16u) ? g_acpi.iso_gsi[irq] : irq;
+        const bool level_low = (irq >= 16u)
+            ? true
+            : (((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu) || (irq >= 9u && irq <= 11u));
         ioapic_set_redir(gsi, static_cast<uint8_t>(0x20u + irq), false, level_low);
         return true;
     }
+    if (irq >= 16u) return false;
     if (irq < 8) {
         outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
     } else {
@@ -653,13 +665,15 @@ void init_idt_and_pic() {
     set_idt_gate(14, hal_exc_pf_entry, 0x8E);
     set_idt_gate(17, hal_exc_err_entry, 0x8E);
     set_idt_gate(21, hal_exc_err_entry, 0x8E);
-    void (*const irq_entries[16])() = {
+    void (*const irq_entries[24])() = {
         hal_irq0_entry, hal_irq1_entry, hal_irq2_entry, hal_irq3_entry,
         hal_irq4_entry, hal_irq5_entry, hal_irq6_entry, hal_irq7_entry,
         hal_irq8_entry, hal_irq9_entry, hal_irq10_entry, hal_irq11_entry,
         hal_irq12_entry, hal_irq13_entry, hal_irq14_entry, hal_irq15_entry,
+        hal_irq16_entry, hal_irq17_entry, hal_irq18_entry, hal_irq19_entry,
+        hal_irq20_entry, hal_irq21_entry, hal_irq22_entry, hal_irq23_entry,
     };
-    for (uint8_t i = 0; i < 16; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
+    for (uint8_t i = 0; i < 24; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
     set_idt_gate(0x80, hal_syscall_entry, 0xEE);
     set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
     set_idt_gate(0xFF, hal_spurious_entry, 0x8E);
@@ -683,15 +697,32 @@ void init_idt_and_pic() {
 uint64_t g_pit_ticks = 0;
 uint32_t g_pit_armed_delta = 0;
 
-uint64_t timer_now() { return g_pit_ticks; }
+void init_hpet() {
+    if (g_acpi.hpet_base >= 0xFEC00000ULL && g_acpi.hpet_base <= 0xFEFFF000ULL) {
+        (void)hal::hpet_init(g_acpi.hpet_base, g_hpet);
+    }
+}
+
+uint64_t timer_now() {
+    if (g_hpet.active) return hal::hpet_read_counter(g_hpet);
+    return g_pit_ticks;
+}
 
 void timer_set_next(uint64_t deadline_ticks) {
-    uint64_t delta = (deadline_ticks > g_pit_ticks) ? (deadline_ticks - g_pit_ticks) : 1;
-    if (delta > 65535) delta = 65535;
-    g_pit_armed_delta = static_cast<uint32_t>(delta);
+    uint32_t pit_delta = 1u;
+    if (g_hpet.active) {
+        const uint64_t now = hal::hpet_read_counter(g_hpet);
+        const uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1ULL;
+        pit_delta = hal::hpet_delta_to_pit(delta, g_hpet);
+    } else {
+        uint64_t delta = (deadline_ticks > g_pit_ticks) ? (deadline_ticks - g_pit_ticks) : 1ULL;
+        if (delta > 65535ULL) delta = 65535ULL;
+        pit_delta = static_cast<uint32_t>(delta);
+    }
+    g_pit_armed_delta = pit_delta;
     outb(kPitCmd, 0x30);
-    outb(kPitCh0, static_cast<uint8_t>(delta & 0xFF));
-    outb(kPitCh0, static_cast<uint8_t>((delta >> 8) & 0xFF));
+    outb(kPitCh0, static_cast<uint8_t>(pit_delta & 0xFFu));
+    outb(kPitCh0, static_cast<uint8_t>((pit_delta >> 8) & 0xFFu));
 }
 
 uint8_t cmos_read(uint8_t reg) {
@@ -952,6 +983,18 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32
     outl(0xCFC, val);
 }
 
+uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin, uint8_t legacy_irq) {
+    if (bus == 0u) {
+        uint32_t gsi = 0;
+        if (hal::acpi_lookup_pci_gsi(g_acpi, slot, pin, &gsi)) {
+            if (g_use_ioapic ? (gsi < 24u) : (gsi < 16u)) {
+                return gsi;
+            }
+        }
+    }
+    return legacy_irq;
+}
+
 uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
     if (out_irq) *out_irq = 0;
     for (uint8_t slot = 0; slot < 32; ++slot) {
@@ -1008,13 +1051,16 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
-    if (frame->vector >= 0x21 && frame->vector <= 0x2F) {
+    if (frame->vector >= 0x21 && frame->vector <= 0x37) {
         const uint32_t irq = frame->vector - 0x20;
         if (g_use_ioapic) {
-            const bool level_low = ((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu) || (irq >= 9u && irq <= 11u);
-            ioapic_set_redir(g_acpi.iso_gsi[irq], static_cast<uint8_t>(frame->vector), true, level_low);
+            const uint32_t gsi = (irq < 16u) ? g_acpi.iso_gsi[irq] : irq;
+            const bool level_low = (irq >= 16u)
+                ? true
+                : (((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu) || (irq >= 9u && irq <= 11u));
+            ioapic_set_redir(gsi, static_cast<uint8_t>(frame->vector), true, level_low);
             lapic_eoi();
-        } else {
+        } else if (irq < 16u) {
             if (irq < 8) {
                 outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
             } else {
@@ -1062,6 +1108,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     if (const uint64_t rsdp = hal::acpi_find_rsdp_bios()) {
         (void)hal::acpi_parse_tables(rsdp, 0x10000000ULL, g_acpi);
     }
+    init_hpet();
     init_idt_and_pic();
     if (g_acpi.lapic_base >= 0xFEC00000ULL && g_acpi.lapic_base <= 0xFEFFF000ULL) {
         g_lapic_base = static_cast<uint32_t>(g_acpi.lapic_base);
@@ -1129,6 +1176,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
             if ((regb & 0x02u) == 0u && (h & 0x80u) != 0u) h = static_cast<uint8_t>(((h & 0x7Fu) + 12u) % 24u);
             return hal::civil_to_unix(2000u + y, mo, d, h & 0x7Fu, mi, s);
         },
+        .pci_route_irq = pci_route_irq,
     };
 
     (void)&probe_virtio_pci_io;
@@ -1139,7 +1187,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .boot_cpu_id = 0,
         .page_size = 4096,
         .platform_blob = static_cast<hal::PhysAddr>(multiboot_info),
-        .timer_freq_hz = kPitBaseHz,
+        .timer_freq_hz = g_hpet.active ? g_hpet.freq_hz : kPitBaseHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem_regions,
@@ -1175,6 +1223,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .acpi_ecam_end_bus = g_acpi.ecam_end_bus,
         .acpi_cpu_count = g_acpi.cpu_count,
         .acpi_hpet_base = static_cast<hal::PhysAddr>(g_acpi.hpet_base),
+        .acpi_hpet_hz = g_hpet.active ? g_hpet.freq_hz : 0ULL,
         .acpi_pm1a_cnt = g_acpi.pm1a_cnt,
         .acpi_s5_typa = g_acpi.s5_typa,
         .acpi_s5_valid = g_acpi.s5_valid,

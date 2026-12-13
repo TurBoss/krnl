@@ -506,4 +506,122 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
     return out.valid;
 }
 
+// Looks up a direct PCI GSI in the AML-parsed DSDT _PRT table.
+// `int_pin` is the PCI config 0x3D Interrupt Pin (1=INTA..4=INTD).
+inline bool acpi_lookup_pci_gsi(const AcpiInfo& info, uint8_t slot, uint8_t int_pin, uint32_t* out_gsi) {
+    if (int_pin < 1u || int_pin > 4u || info.prt_count == 0u) return false;
+    const uint8_t pin = static_cast<uint8_t>(int_pin - 1u);
+    for (uint32_t i = 0; i < info.prt_count && i < AcpiInfo::kMaxPrt; ++i) {
+        const AcpiPrtEntry& e = info.prt[i];
+        if (e.dev == slot && e.pin == pin && e.direct != 0u) {
+            if (out_gsi) *out_gsi = e.gsi;
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace acpi_detail {
+
+// Freestanding 64-bit / 32-bit unsigned division without libgcc __udivdi3 on 32-bit targets.
+inline uint64_t div64_u32(uint64_t num, uint32_t den) {
+    if (den == 0u) return 0ULL;
+    uint64_t quot = 0;
+    uint64_t rem = 0;
+    for (int i = 63; i >= 0; --i) {
+        rem = (rem << 1) | ((num >> i) & 1ULL);
+        if (rem >= den) {
+            rem -= den;
+            quot |= (1ULL << i);
+        }
+    }
+    return quot;
+}
+
+} // namespace acpi_detail
+
+// ACPI HPET (High Precision Event Timer) high-resolution monotonic main counter state.
+struct HpetState {
+    uintptr_t base = 0;
+    uint64_t  freq_hz = 0;
+    uint32_t  period_fs = 0;
+    bool      is_64bit = false;
+    bool      active = false;
+    mutable uint32_t last_lo = 0;
+    mutable uint32_t wrap_hi = 0;
+};
+
+// Initializes and enables the HPET main counter at `base_pa` (caller ensures MMIO is mapped uncacheable).
+inline bool hpet_init(uint64_t base_pa, HpetState& out) {
+    out = HpetState{};
+    if (base_pa == 0ULL) return false;
+    const auto base = static_cast<uintptr_t>(base_pa);
+    auto* regs = reinterpret_cast<volatile uint32_t*>(base);
+    const uint32_t cap_lo = regs[0x00u / 4u];
+    const uint32_t period_fs = regs[0x04u / 4u];
+    if (cap_lo == 0xFFFFFFFFu || period_fs == 0u || period_fs > 0x05F5E100u) {
+        return false;
+    }
+    const uint64_t freq_hz = acpi_detail::div64_u32(1000000000000000ULL, period_fs);
+    if (freq_hz < 1000000ULL) return false;
+
+    // Enable main counter (ENABLE_CNF bit 0) while keeping LEG_RT_CNF (bit 1) clear so PIT IRQ0 stays intact.
+    const uint32_t cfg = regs[0x10u / 4u];
+    regs[0x10u / 4u] = (cfg & ~2u) | 1u;
+
+    out.base      = base;
+    out.freq_hz   = freq_hz;
+    out.period_fs = period_fs;
+    out.is_64bit  = (cap_lo & (1u << 13)) != 0u;
+    out.last_lo   = regs[0xF0u / 4u];
+    out.wrap_hi   = 0u;
+    out.active    = true;
+    return true;
+}
+
+// Reads the monotonic HPET main counter (handles 64-bit atomic/hi-lo-hi reads and 32-bit wrap).
+inline uint64_t hpet_read_counter(const HpetState& hpet) {
+    if (!hpet.active || hpet.base == 0u) return 0ULL;
+    if (hpet.is_64bit) {
+        if constexpr (sizeof(uintptr_t) == 8) {
+            return *reinterpret_cast<const volatile uint64_t*>(hpet.base + 0xF0u);
+        } else {
+            const auto* regs = reinterpret_cast<const volatile uint32_t*>(hpet.base);
+            uint32_t hi1 = 0, lo = 0, hi2 = 0;
+            do {
+                hi1 = regs[0xF4u / 4u];
+                lo  = regs[0xF0u / 4u];
+                hi2 = regs[0xF4u / 4u];
+            } while (hi1 != hi2);
+            return (static_cast<uint64_t>(hi1) << 32) | lo;
+        }
+    }
+    const auto* regs = reinterpret_cast<const volatile uint32_t*>(hpet.base);
+    const uint32_t lo = regs[0xF0u / 4u];
+    if (lo < hpet.last_lo) {
+        ++hpet.wrap_hi;
+    }
+    hpet.last_lo = lo;
+    return (static_cast<uint64_t>(hpet.wrap_hi) << 32) | lo;
+}
+
+// Converts an HPET tick delta into a clamped 16-bit PIT channel 0 countdown (1..65535 ticks at 1193182 Hz).
+inline uint32_t hpet_delta_to_pit(uint64_t delta_hpet, const HpetState& hpet) {
+    constexpr uint64_t kPitHz = 1'193'182ULL;
+    if (delta_hpet == 0ULL || hpet.freq_hz == 0ULL) return 1u;
+    // Any delta >= 1 second exceeds the maximum 16-bit PIT period (~54.9 ms).
+    if (delta_hpet >= hpet.freq_hz) return 65535u;
+    uint64_t pit = 0ULL;
+    if (hpet.freq_hz <= 0xFFFFFFFFULL) {
+        pit = acpi_detail::div64_u32(delta_hpet * kPitHz, static_cast<uint32_t>(hpet.freq_hz));
+    } else {
+        // Fallback for hypothetical >4.29 GHz HPET: scale down by 1000.
+        const uint32_t khz = static_cast<uint32_t>(acpi_detail::div64_u32(hpet.freq_hz, 1000u));
+        pit = acpi_detail::div64_u32(acpi_detail::div64_u32(delta_hpet, 1000u) * kPitHz, khz ? khz : 1u);
+    }
+    if (pit < 1ULL) pit = 1ULL;
+    if (pit > 65535ULL) pit = 65535ULL;
+    return static_cast<uint32_t>(pit);
+}
+
 } // namespace hal
