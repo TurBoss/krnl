@@ -132,7 +132,7 @@ constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
 constexpr size_t   kUserVirtSize = 1024ULL * 1024 * 1024;  // 1 GiB per-process user VA space (dynamic PTs)
-constexpr size_t   kFbApertureSize = 16 * 1024 * 1024;     // 16 MiB high-res GOP FB aperture in PDPT[65]
+constexpr size_t   kFbApertureSize = 32 * 1024 * 1024;     // 32 MiB high-res GOP/VRAM aperture in PDPT[65]
 constexpr size_t   kMaxAspaces = 24;
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];

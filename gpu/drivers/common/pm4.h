@@ -131,11 +131,12 @@ inline void pm4_surface_sync(Emit&& emit, uint32_t coher_cntl,
 template <typename Emit>
 inline void pm4_event_write_eop(Emit&& emit, uint32_t event_type, uint32_t event_idx,
                                 uint64_t addr, uint32_t data_sel, uint32_t int_sel,
-                                uint32_t data_lo, uint32_t data_hi = 0u) {
+                                uint32_t data_lo, uint32_t data_hi = 0u,
+                                uint32_t extra_cntl = 0u) {
     emit(pm4_type3(kPm4EventWriteEop, 5u));
-    emit((event_type & 0x3Fu) | ((event_idx & 0xFu) << 8));
+    emit((event_type & 0x3Fu) | ((event_idx & 0xFu) << 8) | extra_cntl);
     emit(static_cast<uint32_t>(addr & 0xFFFFFFFCu));
-    emit(static_cast<uint32_t>((addr >> 32) & 0xFFu) |
+    emit(static_cast<uint32_t>((addr >> 32) & 0xFFFFu) |
          ((int_sel & 0x3u) << 24) | ((data_sel & 0x7u) << 29));
     emit(data_lo);
     emit(data_hi);

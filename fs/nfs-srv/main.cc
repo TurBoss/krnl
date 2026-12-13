@@ -339,7 +339,7 @@ struct NfsClient {
             sqe.aux[0] = g_tcp_shm_id;
             const int32_t r = usr::ring_call(ring, sqe);
             if (r == abi::kErrAgain) {
-                if (++empty_tries > 600) return false;
+                if (++empty_tries > 600) { last_status = static_cast<uint32_t>(-r); return false; }
                 if (empty_tries > 64) {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 2u, 216));
                 } else {
@@ -347,7 +347,7 @@ struct NfsClient {
                 }
                 continue;
             }
-            if (r <= 0) return false;
+            if (r <= 0) { last_status = static_cast<uint32_t>(r < 0 ? -r : 0); return false; }
             empty_tries = 0;
             const size_t got = (static_cast<size_t>(r) < chunk) ? static_cast<size_t>(r) : chunk;
             for (size_t i = 0; i < got; ++i) dst[off + i] = g_tcp_shm_buf[i];

@@ -3340,6 +3340,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         const uint32_t vram_bytes = (fb_bar_size != 0 && fb_bar_size < g_boot->fb_vsize)
                             ? fb_bar_size : g_boot->fb_vsize;
                         fb_pages = vram_bytes / 4096u;
+                        if (!is_intel) info.bar0_size = vram_bytes;
                     }
                     for (size_t p = 0; p < fb_pages; ++p) {
                         if (!g_hal->aspace_map_page(t->aspace, fb_va + p * 4096u, fb_pa + p * 4096u,
