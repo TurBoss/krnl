@@ -527,6 +527,7 @@ struct NfsClient {
     }
 
     // Transmit tx_buf with Record Marking, receive full reply, validate RPC header & COMPOUND status.
+    // Automatically reconnects TCP and retries once if an idle mounted connection was dropped by nfsd.
     bool call_compound(abi::IoRing& ring, const XdrEnc& enc, XdrDec& out_dec, uint32_t* out_status, uint32_t* out_res_ops) {
         if (!enc.ok) { seq_pending = false; return false; }
         const uint32_t rm = 0x80000000u | static_cast<uint32_t>(enc.pos);
@@ -535,49 +536,60 @@ struct NfsClient {
         tx_buf[2] = static_cast<uint8_t>((rm >> 8)  & 0xFFu);
         tx_buf[3] = static_cast<uint8_t>(rm & 0xFFu);
 
-        if (!tcp_write_all(ring, tx_buf, enc.pos + 4u)) {
-            seq_pending = false; last_err = "tx";
-            if (mounted) close_tcp(ring);
-            return false;
-        }
-        if (seq_pending) {
-            ++slot_seq;
-            seq_pending = false;
-        }
+        const bool had_seq = seq_pending;
+        seq_pending = false;
 
         size_t total = 0;
-        bool last = false;
-        for (int frags = 0; !last && frags < 64; ++frags) {
-            uint8_t hdr[4]{};
-            if (!tcp_read_exact(ring, hdr, 4u)) {
-                last_err = "rx_hdr";
+        const int max_attempts = mounted ? 2 : 1;
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            if (mounted && data_fd < 0) {
+                if (!connect_tcp(ring, server_ip, server_port)) return false;
+            }
+            if (!tcp_write_all(ring, tx_buf, enc.pos + 4u)) {
+                last_err = "tx";
                 if (mounted) close_tcp(ring);
+                if (attempt + 1 < max_attempts) continue;
                 return false;
             }
-            const uint32_t f = (static_cast<uint32_t>(hdr[0]) << 24) |
-                               (static_cast<uint32_t>(hdr[1]) << 16) |
-                               (static_cast<uint32_t>(hdr[2]) << 8) |
-                               static_cast<uint32_t>(hdr[3]);
-            last = (f & 0x80000000u) != 0;
-            const size_t flen = static_cast<size_t>(f & 0x7FFFFFFFu);
-            if (flen > sizeof(rx_buf) - total) {
-                last_err = "rx_big"; last_status = static_cast<uint32_t>(flen);
+
+            total = 0;
+            bool last = false;
+            bool rx_ok = true;
+            for (int frags = 0; !last && frags < 64; ++frags) {
+                uint8_t hdr[4]{};
+                if (!tcp_read_exact(ring, hdr, 4u)) {
+                    last_err = "rx_hdr";
+                    rx_ok = false;
+                    break;
+                }
+                const uint32_t f = (static_cast<uint32_t>(hdr[0]) << 24) |
+                                   (static_cast<uint32_t>(hdr[1]) << 16) |
+                                   (static_cast<uint32_t>(hdr[2]) << 8) |
+                                   static_cast<uint32_t>(hdr[3]);
+                last = (f & 0x80000000u) != 0;
+                const size_t flen = static_cast<size_t>(f & 0x7FFFFFFFu);
+                if (flen > sizeof(rx_buf) - total) {
+                    last_err = "rx_big"; last_status = static_cast<uint32_t>(flen);
+                    rx_ok = false;
+                    break;
+                }
+                if (flen > 0 && !tcp_read_exact(ring, rx_buf + total, flen)) {
+                    last_err = "rx_body";
+                    rx_ok = false;
+                    break;
+                }
+                total += flen;
+            }
+            if (!rx_ok || !last) {
+                if (rx_ok && !last) last_err = "rx_frag";
                 if (mounted) close_tcp(ring);
+                if (attempt + 1 < max_attempts) continue;
                 return false;
             }
-            if (flen > 0 && !tcp_read_exact(ring, rx_buf + total, flen)) {
-                last_err = "rx_body";
-                if (mounted) close_tcp(ring);
-                return false;
-            }
-            total += flen;
+            if (had_seq) ++slot_seq;
+            ++rpc_count;
+            break;
         }
-        if (!last) {
-            last_err = "rx_frag";
-            if (mounted) close_tcp(ring);
-            return false;
-        }
-        ++rpc_count;
 
         XdrDec dec(rx_buf, total);
         const uint32_t rxid = dec.get_u32();
