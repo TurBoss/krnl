@@ -261,13 +261,13 @@ constexpr uint32_t kAArgDiffuseAlpha      = 2u;
 constexpr uint32_t kAArgT0Alpha           = 5u;
 constexpr uint32_t kAArgT1Alpha           = 6u;
 
-// 3D SE_VTX_FMT flags (0x2080)
-constexpr uint32_t kVtxFmtXY              = 0x00000001u;
-constexpr uint32_t kVtxFmtW0              = 0x00000002u;
-constexpr uint32_t kVtxFmtPkColor         = 0x00000010u;
-constexpr uint32_t kVtxFmtPkSpec          = 0x00000080u;
-constexpr uint32_t kVtxFmtST0             = 0x00000100u;
-constexpr uint32_t kVtxFmtST1             = 0x00000200u;
+// 3D SE_VTX_FMT flags (0x2080) — R100/RV100/RV200 exact hardware bit positions
+constexpr uint32_t kVtxFmtXY              = 0x00000000u; // XY is implicit/always present
+constexpr uint32_t kVtxFmtW0              = 0x00000001u;
+constexpr uint32_t kVtxFmtPkColor         = 0x00000008u;
+constexpr uint32_t kVtxFmtPkSpec          = 0x00000040u;
+constexpr uint32_t kVtxFmtST0             = 0x00000080u;
+constexpr uint32_t kVtxFmtST1             = 0x00000100u;
 constexpr uint32_t kVtxFmtZ               = 0x80000000u;
 
 // 3D SE_VF_CNTL flags (0x2084)
@@ -1152,8 +1152,8 @@ void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_
         const uint32_t zfunc = ((st & abi::k3dStateDepthTest) != 0u) ? rad_depth_func(st) : 7u; // ALWAYS
         zst |= (zfunc << 4);
         if (z_write) zst |= kZWriteEn;
-    } else if (stencil_on) {
-        zst |= (7u << 4); // Z_TEST_ALWAYS when only stencil is active
+    } else {
+        zst |= (7u << 4); // Z_TEST_ALWAYS when depth test is disabled
     }
     if (stencil_on) {
         zst |= (rad_map_cmp_func(r->stencil_func) << 12) |
