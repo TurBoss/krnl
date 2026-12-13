@@ -616,6 +616,14 @@ struct NfsClient {
 
     // Establish NFSv4.1 session: EXCHANGE_ID -> CREATE_SESSION -> RECLAIM_COMPLETE + PUTROOTFH (+ export LOOKUP) + GETFH
     bool mount(abi::IoRing& ring, const char* ip, const char* port, const char* exp_path) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (mount_once(ring, ip, port, exp_path)) return true;
+            close_tcp(ring);
+        }
+        return false;
+    }
+
+    bool mount_once(abi::IoRing& ring, const char* ip, const char* port, const char* exp_path) {
         last_err = "none"; last_status = 0;
         if (!connect_tcp(ring, ip, port)) return false;
 

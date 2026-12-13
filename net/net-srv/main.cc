@@ -2048,14 +2048,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             table[id].wire_rx_flags = 0;
                             if (!is_udp) {
                                 const bool is_loopback = (ip[0] == 127 && ip[1] == 0 && ip[2] == 0 && ip[3] == 1);
+                                if (!is_loopback && ok && !gw_ready) {
+                                    if (dev.resolve_arp_gateway(ring, saved_gw_mac)) {
+                                        gw_ready = true;
+                                    }
+                                }
                                 if (!is_loopback && ok && gw_ready) {
-                                    // Real wire IPv4/TCP SYN over VirtIO-Net!
-                                    dev.send_tcp_segment(ring, saved_gw_mac, ip, table[id].src_port,
-                                                         port, table[id].seq, 0, 0x02, nullptr, 0);
+                                    // Real wire IPv4/TCP SYN (retry once if switch/ARP drops the first SYN)
+                                    bool syn_ok = false;
                                     uint8_t rflags = 0;
                                     uint32_t rseq = 0;
-                                    if (dev.wait_tcp_reply(ring, ip, port, table[id].src_port, &rflags, &rseq) &&
-                                        (rflags & 0x04u) == 0u && (rflags & 0x12u) == 0x12u) {
+                                    for (int syn_try = 0; syn_try < 2 && !syn_ok; ++syn_try) {
+                                        dev.send_tcp_segment(ring, saved_gw_mac, ip, table[id].src_port,
+                                                             port, table[id].seq, 0, 0x02, nullptr, 0);
+                                        if (dev.wait_tcp_reply(ring, ip, port, table[id].src_port, &rflags, &rseq) &&
+                                            (rflags & 0x04u) == 0u && (rflags & 0x12u) == 0x12u) {
+                                            syn_ok = true;
+                                        }
+                                    }
+                                    if (syn_ok) {
                                         table[id].wire_rx_flags = rflags;
                                         table[id].ack = rseq + 1;
                                         // SYN-ACK received: send ACK to complete 3-way handshake!
