@@ -171,7 +171,7 @@ void pump_audio_slice() {
     if (delta_ms == 0u) return;
     if (delta_ms > 100u) delta_ms = 100u;
     uint32_t bytes = ((delta_ms * 44100u) / 1000u) * 4u;
-    bytes &= ~3u;
+    bytes &= ~31u; // Align to channels * samplebits (2 * 16 = 32 B) for TyrQuake snd_sdl.c
     if (bytes < 512u) bytes = 512u;
     if (bytes > 4096u) bytes = 4096u;
     memset(g_audio_buf, g_audio_spec.silence, bytes);
