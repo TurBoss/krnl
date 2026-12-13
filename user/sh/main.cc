@@ -4228,7 +4228,21 @@ static const char* g_ctl_path = "/dev/consctl";
 
     if (cmd_eq(cmd, "help")) {
         sh_print(ring, cons_fd, shm_id, shm_buf,
-                 "[sh] commands: help ls [ls /] cat <p> cp <s> <d> exec <p> stat <p> mkdir <p> rm <p> echo <t> [> <p>] <cmd>|<cmd> [><p>] <cmd>& wait [pid] ps ping 10.0.2.2 ticks exit\n");
+                 "[sh] commands: help ls [ls /] cat <p> cp <s> <d> exec <p> stat <p> mkdir <p> rm <p> echo <t> [> <p>] <cmd>|<cmd> [><p>] <cmd>& wait [pid] ps ping 10.0.2.2 ticks reboot poweroff exit\n");
+    } else if (cmd_eq(cmd, "reboot") || cmd_eq(cmd, "poweroff") || cmd_eq(cmd, "shutdown") || cmd_eq(cmd, "halt")) {
+        const bool is_reboot = cmd_eq(cmd, "reboot");
+        const char* act = is_reboot ? "reboot" : "poweroff";
+        sh_print(ring, cons_fd, shm_id, shm_buf, is_reboot ? "[sh] rebooting...\n" : "[sh] powering off...\n");
+        const int32_t pfd = usr::p9_open(ring, "/dev/power", abi::kOpenWrite);
+        if (pfd >= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pfd),
+                                               reinterpret_cast<uintptr_t>(act),
+                                               static_cast<uint32_t>(usr::cstr_len(act)), 0, 94));
+            usr::close(ring, pfd);
+        } else {
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] /dev/power unavailable\n");
+        }
+        g_last_status = 0;
     } else if (cmd_eq(cmd, "jobs")) {
         for (size_t i = 0; i < 8; ++i) {
             if (!g_jobs[i].used) continue;
