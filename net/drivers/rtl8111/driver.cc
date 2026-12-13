@@ -60,9 +60,9 @@ constexpr uint32_t kDescRxRes     = 1u << 21; // Receive Error Summary (RX)
 constexpr uint32_t kDescRxCrc     = 1u << 19; // CRC Error (RX)
 constexpr uint32_t kDescLenMask   = 0x3FFFu;
 
-constexpr uint32_t kRingSize      = 32u;
-constexpr uint32_t kRxBufStride   = 2048u;
-constexpr uint32_t kTxBufStride   = 2048u;
+constexpr uint32_t kRingSize      = 16u;
+constexpr uint32_t kRxBufStride   = 1536u;
+constexpr uint32_t kTxBufStride   = 1536u;
 
 struct alignas(16) RtlDesc {
     uint32_t opts1;
@@ -248,11 +248,11 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.rxq_va    = dma_base;
     d.txq_va    = dma_base + 0x1000u;
     d.pkt_va    = dma_base + 0x2000u;
-    d.tx_pkt_va = dma_base + 0x12000u;
+    d.tx_pkt_va = dma_base + 0x8000u;
     if (!nic_alloc_dma(ring, d.rxq_va, 4096, &d.rxq_pa) ||
         !nic_alloc_dma(ring, d.txq_va, 4096, &d.txq_pa) ||
-        !nic_alloc_dma(ring, d.pkt_va, 65536, &d.pkt_pa) ||
-        !nic_alloc_dma(ring, d.tx_pkt_va, 65536, &d.tx_pkt_pa)) {
+        !nic_alloc_dma(ring, d.pkt_va, 24576, &d.pkt_pa) ||
+        !nic_alloc_dma(ring, d.tx_pkt_va, 24576, &d.tx_pkt_pa)) {
         return nullptr;
     }
 

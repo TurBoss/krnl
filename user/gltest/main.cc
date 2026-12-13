@@ -495,7 +495,8 @@ extern "C" int main(int argc, char** argv) {
         const bool fbo_ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
         if (fbo_ok) {
             glViewport(0, 0, 64, 64);
-            glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0.0, 64.0, 64.0, 0.0, -1.0, 1.0);
+            glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0.0, 64.0, 0.0, 64.0, -1.0, 1.0);
+            glMatrixMode(GL_MODELVIEW);
             glDisable(GL_TEXTURE_2D);
             glDisable(GL_BLEND);
             glDisable(GL_DEPTH_TEST);
@@ -506,7 +507,8 @@ extern "C" int main(int argc, char** argv) {
         }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, static_cast<GLsizei>(W), static_cast<GLsizei>(H));
-        glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0.0, static_cast<double>(W), static_cast<double>(H), 0.0, -1.0, 1.0);
+        glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0.0, static_cast<double>(W), 0.0, static_cast<double>(H), -1.0, 1.0);
+        glMatrixMode(GL_MODELVIEW);
         glEnable(GL_TEXTURE_2D);
         glBindTexture(GL_TEXTURE_2D, tex_fbo);
         glColor4f(1.0f, 1.0f, 1.0f, 1.0f);

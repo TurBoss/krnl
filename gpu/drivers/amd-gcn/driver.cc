@@ -282,12 +282,12 @@ constexpr uint32_t  kGcnBlendOneMinusDstCol     = 9u;
 
 constexpr uint32_t  kGcnStencilKeep             = 0u;
 constexpr uint32_t  kGcnStencilZero             = 1u;
-constexpr uint32_t  kGcnStencilReplace          = 2u;
-constexpr uint32_t  kGcnStencilIncrClamp        = 3u;
-constexpr uint32_t  kGcnStencilDecrClamp        = 4u;
-constexpr uint32_t  kGcnStencilInvert           = 5u;
-constexpr uint32_t  kGcnStencilIncrWrap         = 6u;
-constexpr uint32_t  kGcnStencilDecrWrap         = 7u;
+constexpr uint32_t  kGcnStencilReplace          = 3u; // STENCIL_REPLACE_TEST (2 = STENCIL_ONES)
+constexpr uint32_t  kGcnStencilIncrClamp        = 5u; // STENCIL_ADD_CLAMP
+constexpr uint32_t  kGcnStencilDecrClamp        = 6u; // STENCIL_SUB_CLAMP
+constexpr uint32_t  kGcnStencilInvert           = 7u; // STENCIL_INVERT
+constexpr uint32_t  kGcnStencilIncrWrap         = 8u; // STENCIL_ADD_WRAP
+constexpr uint32_t  kGcnStencilDecrWrap         = 9u; // STENCIL_SUB_WRAP
 
 // --- VRAM Reserved Tail Layout (top 512 KiB of mapped VRAM) ---
 // [tail + 0x00000 .. +0x20000): 128 KiB Dynamic Vertex Buffer Pool
