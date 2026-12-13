@@ -840,6 +840,10 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame*>(ctx)->eax;
 }
 
+void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
+    reinterpret_cast<TrapFrame*>(ctx)->eax = value;
+}
+
 void task_grant_io(hal::TaskContext* /*ctx*/) {
     // H7: keep IOPL=0 (no cli/sti or PCI 0xCF8/0xCF9); grant device ports via TSS I/O bitmap.
     const uint32_t cpu = current_cpu_id();
@@ -917,6 +921,11 @@ void ipi_send(hal::CpuId cpu) {
 [[noreturn]] void cpu_idle() {
     asm volatile("sti");
     for (;;) asm volatile("hlt");
+}
+
+void wait_for_interrupt() {
+    // STI defers interrupt delivery until HLT has executed.
+    asm volatile("sti; hlt; cli" ::: "memory");
 }
 
 [[noreturn]] void shutdown() {
@@ -1046,7 +1055,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         g_pit_ticks += g_pit_armed_delta;
         if (g_use_ioapic) lapic_eoi();
         else outb(kPic1Cmd, 0x20);
-        if (from_user && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
@@ -1149,6 +1158,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
+        .ctx_set_retval = ctx_set_retval,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
@@ -1177,6 +1187,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
             return hal::civil_to_unix(2000u + y, mo, d, h & 0x7Fu, mi, s);
         },
         .pci_route_irq = pci_route_irq,
+        .wait_for_interrupt = wait_for_interrupt,
     };
 
     (void)&probe_virtio_pci_io;

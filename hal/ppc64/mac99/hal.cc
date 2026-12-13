@@ -300,6 +300,10 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame64*>(ctx)->r[3];
 }
 
+void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
+    reinterpret_cast<TrapFrame64*>(ctx)->r[3] = value;
+}
+
 void task_grant_io(hal::TaskContext*) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
@@ -402,6 +406,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
+        .ctx_set_retval = ctx_set_retval,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

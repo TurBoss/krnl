@@ -142,6 +142,7 @@ struct HalOps {
     // Task context & preemptive switching.
     void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
     Word (*ctx_get_retval)(const TaskContext* ctx);
+    void (*ctx_set_retval)(TaskContext* ctx, Word value);
     void (*task_grant_io)(TaskContext* ctx);
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();
@@ -161,6 +162,8 @@ struct HalOps {
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
     uint64_t (*rtc_unix_secs)() = nullptr;
     uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
+    // Wait once, servicing pending interrupts. Enter and return with IRQs masked.
+    void (*wait_for_interrupt)() = nullptr;
 };
 
 // Howard Hinnant's civil-from-days inverse: UTC (Y, M, D, hh, mm, ss) -> Unix epoch seconds.

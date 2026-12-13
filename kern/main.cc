@@ -714,6 +714,7 @@ Core1State g_c1; // Independent local scheduler & service table on Core 1
 
 struct alignas(64) CpuRunq {
     uint32_t online = 0, ipi_pongs = 0, timer_ticks = 0, reply_val = 0, reply_seq = 0;
+    volatile bool idle = false;
     uint32_t switches = 0, syscalls = 0, tasks_run = 0, handoff_ready = 0, tlb_flushes = 0;
     size_t task_count = 0, current_idx = 0;
     InterCoreRing to_cpu{};
@@ -885,7 +886,6 @@ void wake_task_waiters(uint32_t exited_tid) {
              g_tasks[i].blocked_wait_tid == 0)) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_wait_tid = -1;
-            g_tasks[i].blocked_xcore = false;
         }
     }
 }
@@ -1051,8 +1051,14 @@ void copy_task_ns(Task& dst, const Task* src) {
     }
 }
 
-void schedule_next() {
-    c0_drain_ic_ring();
+void wait_for_interrupt(hal::CpuId cpu) {
+    if (!g_hal || !g_hal->wait_for_interrupt) return;
+    g_cpus[cpu].idle = true;
+    g_hal->wait_for_interrupt();
+    g_cpus[cpu].idle = false;
+}
+
+void shutdown_if_finished() {
     if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
         kwrite("[kern] all client tasks exited (switches=");
         kwrite_uint(g_context_switches);
@@ -1071,8 +1077,12 @@ void schedule_next() {
         for (;;) {
         }
     }
+}
 
+void schedule_next() {
     for (;;) {
+        c0_drain_ic_ring();
+        shutdown_if_finished();
         // Direct IPC handoff (L4-style fast path): switch straight to the just-woken
         // server or client in O(1), unless a core server's async queue is >= half full.
         if (g_handoff_target < g_task_count) {
@@ -1132,37 +1142,22 @@ void schedule_next() {
             }
             return;
         }
-        if (abi::atomic_load_acq(&g_core1_online) != 0) {
-            bool waiting_req = false;
+        if (g_hal->wait_for_interrupt) {
+            wait_for_interrupt(g_boot->boot_cpu_id);
+        } else {
             for (size_t i = 0; i < g_task_count; ++i) {
-                if (g_tasks[i].state == TaskState::kBlocked &&
-                    (g_tasks[i].blocked_xcore ||
-                     (g_tasks[i].blocked_wait_tid >= 0 &&
-                      static_cast<uint32_t>(g_tasks[i].blocked_wait_tid) == g_c1_remote_rec.tid))) {
-                    waiting_req = true;
-                    break;
+                if (g_tasks[i].state == TaskState::kBlocked && g_tasks[i].blocked_irq >= 0) {
+                    if (i != g_current_idx) {
+                        g_current_idx = i;
+                        ++g_context_switches;
+                        ++g_tasks[i].switches;
+                        g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
+                    }
+                    return;
                 }
             }
-            if (waiting_req) {
-                c0_drain_ic_ring();
-                continue;
-            }
+            return;
         }
-        // If all tasks are blocked (e.g. waiting for a delegated device IRQ), never prematurely
-        // resume a task blocked on an IPC reply; instead run an IRQ-waiting driver task in U-mode
-        // (with interrupts enabled) so hardware IRQs fire and complete the pending IPC cleanly.
-        for (size_t i = 0; i < g_task_count; ++i) {
-            if (g_tasks[i].state == TaskState::kBlocked && g_tasks[i].blocked_irq >= 0) {
-                if (i != g_current_idx) {
-                    g_current_idx = i;
-                    ++g_context_switches;
-                    ++g_tasks[i].switches;
-                    g_hal->task_set_current(&g_tasks[g_current_idx].ctx, g_tasks[g_current_idx].aspace);
-                }
-                return;
-            }
-        }
-        return;
     }
 }
 
@@ -4956,7 +4951,6 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         t->state = TaskState::kBlocked;
         t->blocked_wait_tid = static_cast<int32_t>(target_id);
-        t->blocked_xcore = true;
         *should_resched = true;
         return abi::kErrAgain;
     }
@@ -6922,6 +6916,7 @@ void c1_schedule_next() {
                 return;
             }
         }
+        wait_for_interrupt(g_sec_cpu_id);
     }
 }
 
@@ -6952,6 +6947,7 @@ void on_timer_tick() {
         }
         ++g_c1.timer_ticks;
         g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
+        if (g_cpus[cur_cpu].idle) return;
         c1_drain_ic_ring();
         if (g_c1.task_count > 1) {
             for (size_t step = 1; step <= g_c1.task_count; ++step) {
@@ -6969,7 +6965,8 @@ void on_timer_tick() {
         return;
     }
     g_timer_ticks = g_timer_ticks + 1;
-    if (g_current_idx < g_task_count) {
+    const bool idle = g_cpus[cur_cpu].idle;
+    if (!idle && g_current_idx < g_task_count) {
         ++g_tasks[g_current_idx].cpu_ticks;
         if (g_tasks[g_current_idx].time_slice > 0) {
             --g_tasks[g_current_idx].time_slice;
@@ -7016,6 +7013,8 @@ void on_timer_tick() {
         }
     }
     g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
+    // The interrupted scheduler will rescan the run queue after this IRQ.
+    if (idle) return;
     bool need_preempt = (g_current_idx >= g_task_count ||
                          g_tasks[g_current_idx].state != TaskState::kRunnable ||
                          g_tasks[g_current_idx].time_slice == 0);
@@ -7386,7 +7385,16 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
             }
             return abi::kErrInval;
         }
-        return handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
+        Task* caller = current_task();
+        const bool in_signal = caller->in_signal;
+        const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
+        // An alarm during idle can replace the sleeping caller's context.
+        // Return the syscall result to the interrupted code, preserving the handler argument.
+        if (!in_signal && caller->in_signal && g_hal->ctx_set_retval) {
+            g_hal->ctx_set_retval(&caller->saved_sig_ctx, result);
+            return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
+        }
+        return result;
     }
     return abi::kErrNotImpl;
 }

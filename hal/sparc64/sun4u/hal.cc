@@ -392,6 +392,9 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
+        .ctx_set_retval = [](hal::TaskContext* ctx, hal::Word value) {
+            reinterpret_cast<TrapFrame64*>(ctx)->o[0] = value;
+        },
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

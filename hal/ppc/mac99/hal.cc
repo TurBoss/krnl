@@ -21,6 +21,9 @@ void hal_vec_sc();
 namespace {
 
 using hal::ieee1275::kEsccPage;
+constexpr hal::IrqId kConsoleIrq = 1;
+constexpr uintptr_t kEsccCtrl = kEsccPage + 0x20;
+inline uint8_t mmio_r8(uintptr_t addr) { return *reinterpret_cast<const volatile uint8_t*>(addr); }
 using hal::ieee1275::console_putc;
 using hal::ieee1275::console_write;
 using hal::ieee1275::pci_read32;
@@ -343,6 +346,10 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame*>(ctx)->r[3];
 }
 
+void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) {
+    reinterpret_cast<TrapFrame*>(ctx)->r[3] = value;
+}
+
 void task_grant_io(hal::TaskContext*) {}
 
 hal::TaskContext* g_current_ctx = nullptr;
@@ -423,6 +430,18 @@ void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) {} }
 [[noreturn]] void cpu_idle() { halt(); }
 
+constexpr uint32_t kMsrPow = 1u << 18;
+constexpr uint32_t kMsrEe = 1u << 15;
+
+void wait_for_interrupt() {
+    // A decrementer interrupt here nests inside a user trap. Put its
+    // frame below the live kernel stack, then restore the user trap top.
+    uint32_t msr, trap_top;
+    asm volatile("mfmsr %0" : "=r"(msr));
+    asm volatile("mfsprg %0, 2; mtsprg 2, 1; sync; mtmsr %1; isync; mtsprg 2, %0"
+                 : "=&r"(trap_top) : "r"(msr | kMsrPow | kMsrEe) : "memory");
+}
+
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
@@ -431,7 +450,12 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     TrapFrame* caller = from_user ? g_current_task : nullptr;
 
     if (frame->vector == 0x900) { // Decrementer timer interrupt
-        if (from_user && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (!from_user) frame->srr1 &= ~(kMsrPow | kMsrEe);
+        // The ESCC has no routed interrupt here. Sample RR0 without consuming data.
+        if (g_callbacks && g_callbacks->on_irq && (mmio_r8(kEsccCtrl) & 1u)) {
+            g_callbacks->on_irq(kConsoleIrq);
+        }
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && g_current_task) *frame = *g_current_task;
         return;
     }
@@ -476,6 +500,12 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
     install_vector(0x900, hal_vec_dec);
     install_vector(0xC00, hal_vec_sc);
 
+    // Select 7400 doze mode (HID0.DOZE), keeping the decrementer running.
+    uint32_t hid0;
+    asm volatile("mfspr %0, 1008" : "=r"(hid0));
+    hid0 = (hid0 & ~(3u << 21)) | (1u << 23);
+    asm volatile("sync; mtspr 1008, %0; isync" : : "r"(hid0) : "memory");
+
     init_ppc_mmu();
 
     // 128 MiB RAM: reserve [0x00000000, 0x01800000) (24 MiB for vectors + kernel), usable = 104 MiB.
@@ -506,6 +536,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
+        .ctx_set_retval = ctx_set_retval,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
@@ -518,6 +549,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .wait_for_interrupt = wait_for_interrupt,
     };
 
     hal::PhysAddr blk_mmio_phys = 0, net_mmio_phys = 0;
@@ -539,7 +571,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .cpu_count = 1,
         .console_kind = 4, // kConsoleEsccMmio
         .console_io_port = 0,
-        .console_irq = 1,
+        .console_irq = kConsoleIrq,
         .reserved_pad = 0,
         .console_phys = kEsccPage,
         .blk_mmio_phys = blk_mmio_phys,
