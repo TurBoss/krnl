@@ -7762,8 +7762,17 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
             const hal::PhysAddr p = g_pmm.alloc_page();
             if (p != 0) g_c1_pmm.free_page(p);
         }
-        while (abi::atomic_load_acq(&g_core1_online) == 0) {
+        bool c1_ready = false;
+        for (uint32_t spin = 0; spin < 50000000u; ++spin) {
+            if (abi::atomic_load_acq(&g_core1_online) != 0) {
+                c1_ready = true;
+                break;
+            }
+            asm volatile("" ::: "memory");
         }
+        if (!c1_ready) {
+            kwrite("[smp] core 1 did not come online, continuing UP\n");
+        } else {
 
         // Load Core 1 local tasks: task 0 = U-mode worker (hello), task 1 = real tmpfs-srv server!
         const hal::BootModule* mod = find_module(boot, "hello");
@@ -7837,7 +7846,12 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         for (uint32_t c = 0; c < max_c; ++c) {
             if (c == boot.boot_cpu_id || c == g_sec_cpu_id) continue;
             if (!ops.cpu_start(c, secondary_worker_main)) continue;
-            while (abi::atomic_load_acq(&g_cpus[c].online) == 0) {}
+            bool on = false;
+            for (uint32_t sp = 0; sp < 50000000u; ++sp) {
+                if (abi::atomic_load_acq(&g_cpus[c].online) != 0) { on = true; break; }
+                asm volatile("" ::: "memory");
+            }
+            if (!on) { ipi_all_ok = false; continue; }
             const uint32_t pseq = abi::atomic_load_acq(&g_cpus[c].reply_seq), ping_val = 0x2000u + c;
             g_cpus[c].to_cpu.push(InterCoreMsg{
                 .kind = 1,
@@ -7846,8 +7860,12 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
                 .reserved = 0,
             });
             ops.ipi_send(c);
-            while (abi::atomic_load_acq(&g_cpus[c].reply_seq) == pseq) {}
-            if (g_cpus[c].reply_val != ping_val + 1) ipi_all_ok = false;
+            bool got = false;
+            for (uint32_t sp = 0; sp < 50000000u; ++sp) {
+                if (abi::atomic_load_acq(&g_cpus[c].reply_seq) != pseq) { got = true; break; }
+                asm volatile("" ::: "memory");
+            }
+            if (!got || g_cpus[c].reply_val != ping_val + 1) ipi_all_ok = false;
             g_online_cpu_mask |= (1u << c);
             ++g_online_cpu_count;
         }
@@ -7856,6 +7874,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         kwrite(" mask=");
         kwrite_hex(g_online_cpu_mask);
         kwrite(ipi_all_ok ? " ipi_all=OK\n" : " ipi_all=FAIL\n");
+        }
     }
 
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).

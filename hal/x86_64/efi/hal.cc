@@ -1111,7 +1111,9 @@ bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     *reinterpret_cast<volatile uint64_t*>(0x8F08) = reinterpret_cast<uint64_t>(&g_ap_boot_stack[target_cpu][sizeof(g_ap_boot_stack[0])]);
     *reinterpret_cast<volatile uint64_t*>(0x8F10) = reinterpret_cast<uint64_t>(&hal_secondary_main);
     *reinterpret_cast<volatile uint64_t*>(0x8F18) = reinterpret_cast<uint64_t>(entry);
-    *reinterpret_cast<volatile uint32_t*>(0x8F20) = static_cast<uint32_t>(rdmsr(0xC0000080u) & 0xFFFFFFFFu);
+    // Mask IA32_EFER to writable bits only (SCE|LME|NXE = 0x901); writing read-only LMA (bit 10)
+    // before CR0.PG=1 causes #GP -> triple fault on real AMD64 hardware!
+    *reinterpret_cast<volatile uint32_t*>(0x8F20) = static_cast<uint32_t>(rdmsr(0xC0000080u) & 0x00000901u);
 
     auto* tmp_gdt = reinterpret_cast<volatile uint64_t*>(0x8F28);
     tmp_gdt[0] = 0x0000000000000000ULL; // null
@@ -1123,14 +1125,22 @@ bool cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     tmp_gdtr->base = 0x8F28u;
     asm volatile("mfence" ::: "memory");
 
-    // INIT IPI -> 10ms delay -> SIPI (vector 0x08) -> 200us delay -> SIPI.
-    while ((lapic_r32(0x300) & (1u << 12)) != 0) asm volatile("pause");
+    // INIT IPI (assert + de-assert) -> 10ms delay -> SIPI (vector 0x08) -> 200us delay -> SIPI.
+    auto wait_icr = []() {
+        for (uint32_t i = 0; i < 100000u && (lapic_r32(0x300) & (1u << 12)) != 0; ++i) {
+            asm volatile("pause");
+        }
+    };
+    wait_icr();
     lapic_w32(0x310, apic_id << 24);
-    lapic_w32(0x300, 0x00004500u); // INIT, Level Assert
+    lapic_w32(0x300, 0x0000C500u); // INIT, Level Assert
+    wait_icr();
+    lapic_w32(0x310, apic_id << 24);
+    lapic_w32(0x300, 0x00008500u); // INIT, Level De-assert
     delay_pit_us(10000);
 
     for (int s = 0; s < 2; ++s) {
-        while ((lapic_r32(0x300) & (1u << 12)) != 0) asm volatile("pause");
+        wait_icr();
         lapic_w32(0x310, apic_id << 24);
         lapic_w32(0x300, 0x00004608u); // SIPI, vector 0x08 (0x8000)
         delay_pit_us(200);
@@ -1142,7 +1152,9 @@ void ipi_send(hal::CpuId target_cpu) {
     if (g_lapic_base == 0) return;
     const uint32_t apic_id = cpu_to_apic_id(target_cpu);
     asm volatile("mfence" ::: "memory");
-    while ((lapic_r32(0x300) & (1u << 12)) != 0) asm volatile("pause");
+    for (uint32_t i = 0; i < 100000u && (lapic_r32(0x300) & (1u << 12)) != 0; ++i) {
+        asm volatile("pause");
+    }
     lapic_w32(0x310, apic_id << 24);
     lapic_w32(0x300, 0x000040F0u); // Fixed delivery, vector 0xF0
 }
