@@ -49,6 +49,7 @@ constexpr uint8_t kCr9346Unlock   = 0xC0u;
 constexpr uint16_t kIrqRok        = 1u << 0; // Receive OK
 constexpr uint16_t kIrqTok        = 1u << 2; // Transmit OK
 constexpr uint16_t kIrqRdu        = 1u << 4; // Rx Descriptor Unavailable
+constexpr uint16_t kIrqFovw       = 1u << 6; // Rx FIFO Overflow
 
 // 16-byte C+ TX/RX descriptor flags (opts1)
 constexpr uint32_t kDescOwn       = 1u << 31; // Owned by NIC
@@ -59,9 +60,9 @@ constexpr uint32_t kDescRxRes     = 1u << 21; // Receive Error Summary (RX)
 constexpr uint32_t kDescRxCrc     = 1u << 19; // CRC Error (RX)
 constexpr uint32_t kDescLenMask   = 0x3FFFu;
 
-constexpr uint32_t kRingSize      = 8u;
-constexpr uint32_t kRxBufStride   = 1536u;
-constexpr uint32_t kTxBufStride   = 1536u;
+constexpr uint32_t kRingSize      = 32u;
+constexpr uint32_t kRxBufStride   = 2048u;
+constexpr uint32_t kTxBufStride   = 2048u;
 
 struct alignas(16) RtlDesc {
     uint32_t opts1;
@@ -247,11 +248,11 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.rxq_va    = dma_base;
     d.txq_va    = dma_base + 0x1000u;
     d.pkt_va    = dma_base + 0x2000u;
-    d.tx_pkt_va = dma_base + 0x6000u;
+    d.tx_pkt_va = dma_base + 0x12000u;
     if (!nic_alloc_dma(ring, d.rxq_va, 4096, &d.rxq_pa) ||
         !nic_alloc_dma(ring, d.txq_va, 4096, &d.txq_pa) ||
-        !nic_alloc_dma(ring, d.pkt_va, 16384, &d.pkt_pa) ||
-        !nic_alloc_dma(ring, d.tx_pkt_va, 16384, &d.tx_pkt_pa)) {
+        !nic_alloc_dma(ring, d.pkt_va, 65536, &d.pkt_pa) ||
+        !nic_alloc_dma(ring, d.tx_pkt_va, 65536, &d.tx_pkt_pa)) {
         return nullptr;
     }
 
@@ -308,7 +309,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // 6. Enable RX/TX interrupts and claim PCI IRQ.
     w16(d.mmio, kRegIsr, 0xFFFFu);
-    w16(d.mmio, kRegImr, static_cast<uint16_t>(kIrqRok | kIrqTok | kIrqRdu));
+    w16(d.mmio, kRegImr, static_cast<uint16_t>(kIrqRok | kIrqTok | kIrqRdu | kIrqFovw));
 
     if (pinfo.irq != 0 &&
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102)) == 0) {
