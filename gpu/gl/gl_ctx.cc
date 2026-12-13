@@ -1016,8 +1016,9 @@ void submit_model_point(const GlImmVert& a) {
 }
 
 const uint8_t* resolve_vbo_ptr(const void* ptr, uint32_t vbo_id) {
-    GlContext& g = ctx();
-    if (vbo_id > 0u && vbo_id <= kMaxGlBuffers) {
+    if (vbo_id != 0u) {
+        if (vbo_id > kMaxGlBuffers) return nullptr;
+        GlContext& g = ctx();
         const GlBuffer& bo = g.buffers[vbo_id - 1u];
         if (!bo.ptr) return nullptr;
         const size_t off = static_cast<size_t>(reinterpret_cast<uintptr_t>(ptr));
@@ -2469,6 +2470,15 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             }
         }
     }
+    // Reclaim tail of the VBO arena (full reset when all map VBOs are deleted).
+    size_t max_end = 0u;
+    for (size_t i = 0u; i < kMaxGlBuffers; ++i) {
+        if (g.buffers[i].allocated && g.buffers[i].ptr) {
+            const size_t end = static_cast<size_t>(g.buffers[i].ptr - g_vbo_arena) + g.buffers[i].size;
+            if (end > max_end) max_end = end;
+        }
+    }
+    g_vbo_arena_used = max_end;
 }
 
 void glBindBuffer(GLenum target, GLuint buffer) {
