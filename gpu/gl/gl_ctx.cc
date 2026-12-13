@@ -635,12 +635,17 @@ void flush_tris() {
 
     // Flush batched GL 1.3 multitexture pass 1 (lightmap / detail) in one command.
     if (g.tri_count1 > 0u && g.batch_tex1_gem != 0u) {
-        const bool saved_blend = g.blend_en, saved_add = g.blend_add, saved_mul = g.blend_mul, saved_zw = g.depth_write;
+        const bool saved_blend = g.blend_en, saved_add = g.blend_add, saved_mul = g.blend_mul;
+        const bool saved_mul2x = g.blend_mul2x, saved_srccol = g.blend_srccol, saved_dsta = g.blend_dsta;
+        const bool saved_zw = g.depth_write;
         const GLenum saved_df = g.depth_func;
         const GLenum op1 = (g.tex_units[1].env_mode == GL_COMBINE) ? g.tex_units[1].combine_rgb : g.tex_units[1].env_mode;
         g.blend_en = true;
         g.blend_add = (op1 == GL_ADD || op1 == GL_ADD_SIGNED);
+        g.blend_mul2x = (!g.blend_add && op1 == GL_MODULATE && g.tex_units[1].rgb_scale >= 1.9f);
         g.blend_mul = (!g.blend_add && (op1 == GL_MODULATE || op1 == GL_DOT3_RGB || op1 == GL_DOT3_RGBA));
+        g.blend_srccol = false;
+        g.blend_dsta = false;
         g.depth_write = false;
         g.depth_func = GL_LEQUAL;
         g.in_pass1 = true;
@@ -669,6 +674,7 @@ void flush_tris() {
         g.batch_tex1_gem = 0u;
 
         g.blend_en = saved_blend; g.blend_add = saved_add; g.blend_mul = saved_mul;
+        g.blend_mul2x = saved_mul2x; g.blend_srccol = saved_srccol; g.blend_dsta = saved_dsta;
         g.depth_write = saved_zw; g.depth_func = saved_df;
         g.in_pass1 = false;
         g.state_dirty = true;
@@ -1015,78 +1021,102 @@ void submit_model_point(const GlImmVert& a) {
     }
 }
 
-const uint8_t* resolve_vbo_ptr(const void* ptr, uint32_t vbo_id) {
+const uint8_t* resolve_vbo_elem(const void* ptr, uint32_t vbo_id, size_t idx, size_t stride, size_t elem_bytes) {
     if (vbo_id != 0u) {
         if (vbo_id > kMaxGlBuffers) return nullptr;
         GlContext& g = ctx();
         const GlBuffer& bo = g.buffers[vbo_id - 1u];
         if (!bo.ptr) return nullptr;
         const size_t off = static_cast<size_t>(reinterpret_cast<uintptr_t>(ptr));
-        if (off >= bo.size) return nullptr;
-        return bo.ptr + off;
+        if (off > bo.size || idx > (bo.size - off) / (stride ? stride : 1u)) return nullptr;
+        const size_t pos = off + idx * stride;
+        if (pos > bo.size || elem_bytes > bo.size - pos) return nullptr;
+        return bo.ptr + pos;
     }
-    return reinterpret_cast<const uint8_t*>(ptr);
+    if (!ptr) return nullptr;
+    return reinterpret_cast<const uint8_t*>(ptr) + idx * stride;
 }
 
 GlImmVert fetch_va_vert(GLint idx) {
+    if (idx < 0) return GlImmVert{};
     GlContext& g = ctx();
-    const uint8_t* pbase = resolve_vbo_ptr(g.va_pos_ptr, g.va_pos_vbo);
-    if (!pbase) return GlImmVert{};
-    const size_t ps = g.va_pos_stride ? static_cast<size_t>(g.va_pos_stride)
-                                      : static_cast<size_t>(g.va_pos_sz) * sizeof(float);
-    const auto* pf = reinterpret_cast<const float*>(pbase + static_cast<size_t>(idx) * ps);
-    const float px = pf[0], py = pf[1], pz = (g.va_pos_sz >= 3) ? pf[2] : 0.0f;
+    const size_t uidx = static_cast<size_t>(idx);
+    const size_t pos_comp_bytes = (g.va_pos_type == GL_SHORT) ? sizeof(int16_t)
+                                : (g.va_pos_type == GL_INT)   ? sizeof(int32_t)
+                                : (g.va_pos_type == GL_DOUBLE) ? sizeof(double) : sizeof(float);
+    const size_t pos_sz = (g.va_pos_sz >= 2 && g.va_pos_sz <= 4) ? static_cast<size_t>(g.va_pos_sz) : 3u;
+    const size_t ps = g.va_pos_stride ? static_cast<size_t>(g.va_pos_stride) : pos_sz * pos_comp_bytes;
+    const uint8_t* pe = resolve_vbo_elem(g.va_pos_ptr, g.va_pos_vbo, uidx, ps, pos_sz * pos_comp_bytes);
+    if (!pe) return GlImmVert{};
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    if (g.va_pos_type == GL_SHORT) {
+        const auto* pi = reinterpret_cast<const int16_t*>(pe);
+        px = static_cast<float>(pi[0]); py = static_cast<float>(pi[1]);
+        if (pos_sz >= 3u) pz = static_cast<float>(pi[2]);
+    } else if (g.va_pos_type == GL_INT) {
+        const auto* pi = reinterpret_cast<const int32_t*>(pe);
+        px = static_cast<float>(pi[0]); py = static_cast<float>(pi[1]);
+        if (pos_sz >= 3u) pz = static_cast<float>(pi[2]);
+    } else if (g.va_pos_type == GL_DOUBLE) {
+        const auto* pd = reinterpret_cast<const double*>(pe);
+        px = static_cast<float>(pd[0]); py = static_cast<float>(pd[1]);
+        if (pos_sz >= 3u) pz = static_cast<float>(pd[2]);
+    } else {
+        const auto* pf = reinterpret_cast<const float*>(pe);
+        px = pf[0]; py = pf[1];
+        if (pos_sz >= 3u) pz = pf[2];
+    }
+
     float r = g.cur_r, gc = g.cur_g, b = g.cur_b, a = g.cur_a;
     float nx = g.cur_nx, ny = g.cur_ny, nz = g.cur_nz;
-    float u = g.tex_units[0].cur_u, v = g.tex_units[0].cur_v;
-    (void)u; (void)v;
 
     if (g.va_col_en && (g.va_col_ptr || g.va_col_vbo != 0u)) {
-        const uint8_t* cbase = resolve_vbo_ptr(g.va_col_ptr, g.va_col_vbo);
-        if (cbase) {
-            if (g.va_col_type == GL_UNSIGNED_BYTE) {
-                const size_t cs = g.va_col_stride ? static_cast<size_t>(g.va_col_stride)
-                                                  : static_cast<size_t>(g.va_col_sz);
-                const uint8_t* cb = cbase + static_cast<size_t>(idx) * cs;
-                r = static_cast<float>(cb[0]) / 255.0f;
-                gc = static_cast<float>(cb[1]) / 255.0f;
-                b = static_cast<float>(cb[2]) / 255.0f;
-                if (g.va_col_sz >= 4) a = static_cast<float>(cb[3]) / 255.0f;
+        const size_t csz = (g.va_col_sz >= 3 && g.va_col_sz <= 4) ? static_cast<size_t>(g.va_col_sz) : 3u;
+        const bool is_ub = (g.va_col_type == GL_UNSIGNED_BYTE);
+        const size_t cbytes = csz * (is_ub ? 1u : sizeof(float));
+        const size_t cs = g.va_col_stride ? static_cast<size_t>(g.va_col_stride) : cbytes;
+        const uint8_t* ce = resolve_vbo_elem(g.va_col_ptr, g.va_col_vbo, uidx, cs, cbytes);
+        if (ce) {
+            if (is_ub) {
+                r = static_cast<float>(ce[0]) / 255.0f;
+                gc = static_cast<float>(ce[1]) / 255.0f;
+                b = static_cast<float>(ce[2]) / 255.0f;
+                if (csz >= 4u) a = static_cast<float>(ce[3]) / 255.0f;
             } else {
-                const size_t cs = g.va_col_stride ? static_cast<size_t>(g.va_col_stride)
-                                                  : static_cast<size_t>(g.va_col_sz) * sizeof(float);
-                const auto* cf = reinterpret_cast<const float*>(cbase + static_cast<size_t>(idx) * cs);
+                const auto* cf = reinterpret_cast<const float*>(ce);
                 r = cf[0]; gc = cf[1]; b = cf[2];
-                if (g.va_col_sz >= 4) a = cf[3];
+                if (csz >= 4u) a = cf[3];
             }
         }
     }
     if (g.va_norm_en && (g.va_norm_ptr || g.va_norm_vbo != 0u)) {
-        const uint8_t* nbase = resolve_vbo_ptr(g.va_norm_ptr, g.va_norm_vbo);
-        if (nbase) {
-            const size_t ns = g.va_norm_stride ? static_cast<size_t>(g.va_norm_stride) : 3u * sizeof(float);
-            const auto* nf = reinterpret_cast<const float*>(nbase + static_cast<size_t>(idx) * ns);
+        const size_t ns = g.va_norm_stride ? static_cast<size_t>(g.va_norm_stride) : 3u * sizeof(float);
+        const uint8_t* ne = resolve_vbo_elem(g.va_norm_ptr, g.va_norm_vbo, uidx, ns, 3u * sizeof(float));
+        if (ne) {
+            const auto* nf = reinterpret_cast<const float*>(ne);
             nx = nf[0]; ny = nf[1]; nz = nf[2];
         }
     }
     float u0 = g.tex_units[0].cur_u, v0 = g.tex_units[0].cur_v;
     float u1 = g.tex_units[1].cur_u, v1 = g.tex_units[1].cur_v;
     if (g.tex_units[0].va_uv_en && (g.tex_units[0].va_uv_ptr || g.tex_units[0].va_uv_vbo != 0u)) {
-        const uint8_t* ubase = resolve_vbo_ptr(g.tex_units[0].va_uv_ptr, g.tex_units[0].va_uv_vbo);
-        if (ubase) {
-            const size_t us = g.tex_units[0].va_uv_stride ? static_cast<size_t>(g.tex_units[0].va_uv_stride)
-                                                          : static_cast<size_t>(g.tex_units[0].va_uv_sz) * sizeof(float);
-            const auto* uf = reinterpret_cast<const float*>(ubase + static_cast<size_t>(idx) * us);
-            u0 = uf[0]; v0 = uf[1];
+        const size_t usz = (g.tex_units[0].va_uv_sz >= 1 && g.tex_units[0].va_uv_sz <= 4)
+                         ? static_cast<size_t>(g.tex_units[0].va_uv_sz) : 2u;
+        const size_t us = g.tex_units[0].va_uv_stride ? static_cast<size_t>(g.tex_units[0].va_uv_stride) : usz * sizeof(float);
+        const uint8_t* ue = resolve_vbo_elem(g.tex_units[0].va_uv_ptr, g.tex_units[0].va_uv_vbo, uidx, us, usz * sizeof(float));
+        if (ue) {
+            const auto* uf = reinterpret_cast<const float*>(ue);
+            u0 = uf[0]; if (usz >= 2u) v0 = uf[1];
         }
     }
     if (g.tex_units[1].va_uv_en && (g.tex_units[1].va_uv_ptr || g.tex_units[1].va_uv_vbo != 0u)) {
-        const uint8_t* ubase = resolve_vbo_ptr(g.tex_units[1].va_uv_ptr, g.tex_units[1].va_uv_vbo);
-        if (ubase) {
-            const size_t us = g.tex_units[1].va_uv_stride ? static_cast<size_t>(g.tex_units[1].va_uv_stride)
-                                                          : static_cast<size_t>(g.tex_units[1].va_uv_sz) * sizeof(float);
-            const auto* uf = reinterpret_cast<const float*>(ubase + static_cast<size_t>(idx) * us);
-            u1 = uf[0]; v1 = uf[1];
+        const size_t usz = (g.tex_units[1].va_uv_sz >= 1 && g.tex_units[1].va_uv_sz <= 4)
+                         ? static_cast<size_t>(g.tex_units[1].va_uv_sz) : 2u;
+        const size_t us = g.tex_units[1].va_uv_stride ? static_cast<size_t>(g.tex_units[1].va_uv_stride) : usz * sizeof(float);
+        const uint8_t* ue = resolve_vbo_elem(g.tex_units[1].va_uv_ptr, g.tex_units[1].va_uv_vbo, uidx, us, usz * sizeof(float));
+        if (ue) {
+            const auto* uf = reinterpret_cast<const float*>(ue);
+            u1 = uf[0]; if (usz >= 2u) v1 = uf[1];
         }
     }
     return shade_vertex(px, py, pz, r, gc, b, a, nx, ny, nz, u0, v0, u1, v1);
@@ -1118,6 +1148,7 @@ inline uint16_t argb8888_to_tex16(uint32_t px, uint8_t fmt) {
 void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt,
                         uint32_t xoff, uint32_t yoff,
                         uint32_t w, uint32_t h, GLenum format, GLenum type, const void* pixels) {
+    flush_cs();
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
     const auto* src16 = reinterpret_cast<const uint16_t*>(pixels);
     const auto* src32 = reinterpret_cast<const uint32_t*>(pixels);
@@ -1432,8 +1463,7 @@ void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
     flush_tris();
     GlContext& g = ctx();
     g.vp.x = static_cast<float>(x);
-    const int32_t top_y = static_cast<int32_t>(g.height) - (y + height);
-    g.vp.y = static_cast<float>(top_y > 0 ? top_y : 0);
+    g.vp.y = static_cast<float>(static_cast<int32_t>(g.height) - (y + height));
     g.vp.width = static_cast<float>(width);
     g.vp.height = static_cast<float>(height);
 }
@@ -1634,7 +1664,7 @@ static void set_gl_cap(GLenum cap, bool en) {
         g.state_dirty = true;
         if (en) g.stencil_dirty = true;
     }
-    else if (cap == GL_TEXTURE_2D)            apply(g.tex_units[g.active_tex_unit].tex_2d, false);
+    else if (cap == GL_TEXTURE_2D)            apply(g.tex_units[g.active_tex_unit].tex_2d, true);
     else if (cap == GL_CULL_FACE)             apply(g.cull_en, false);
     else if (cap == GL_BLEND)                 apply(g.blend_en, true);
     else if (cap == GL_SCISSOR_TEST)          apply(g.scissor_en, true);
@@ -1760,7 +1790,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     const GlContext& g = ctx();
     if (pname == GL_VIEWPORT) {
         params[0] = static_cast<GLint>(g.vp.x);
-        params[1] = static_cast<GLint>(g.vp.y);
+        params[1] = static_cast<GLint>(g.height) - static_cast<GLint>(g.vp.y + g.vp.height);
         params[2] = static_cast<GLint>(g.vp.width);
         params[3] = static_cast<GLint>(g.vp.height);
     } else if (pname == GL_MAX_TEXTURE_SIZE) {
@@ -1771,6 +1801,21 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(GL_TEXTURE0 + g.active_tex_unit);
     } else if (pname == GL_CLIENT_ACTIVE_TEXTURE) {
         params[0] = static_cast<GLint>(GL_TEXTURE0 + g.client_tex_unit);
+    } else if (pname == GL_RED_BITS || pname == GL_GREEN_BITS ||
+               pname == GL_BLUE_BITS || pname == GL_ALPHA_BITS) {
+        params[0] = 8;
+    } else if (pname == GL_DEPTH_BITS) {
+        params[0] = g.z_is_24s8 ? 24 : 16;
+    } else if (pname == GL_STENCIL_BITS) {
+        params[0] = g.z_is_24s8 ? 8 : 0;
+    } else if (pname == GL_SUBPIXEL_BITS) {
+        params[0] = 4;
+    } else if (pname == GL_DOUBLEBUFFER) {
+        params[0] = 1;
+    } else if (pname == GL_MAX_ELEMENTS_VERTICES || pname == GL_MAX_ELEMENTS_INDICES) {
+        params[0] = 65536;
+    } else if (pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS) {
+        params[0] = 0;
     } else {
         set_err(GL_INVALID_ENUM);
     }
@@ -1785,7 +1830,10 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
         const GlTexUnit& tu = g.tex_units[g.active_tex_unit];
         for (int i = 0; i < 16; ++i) params[i] = tu.tex_stack[tu.tex_top].m[i];
     } else if (pname == GL_VIEWPORT) {
-        params[0] = g.vp.x; params[1] = g.vp.y; params[2] = g.vp.width; params[3] = g.vp.height;
+        params[0] = g.vp.x;
+        params[1] = static_cast<GLfloat>(g.height) - (g.vp.y + g.vp.height);
+        params[2] = g.vp.width;
+        params[3] = g.vp.height;
     } else set_err(GL_INVALID_ENUM);
 }
 
@@ -1806,11 +1854,19 @@ void glLoadIdentity() {
     else g.mvp_dirty = true;
 }
 
+namespace {
+void mark_matrix_dirty() {
+    GlContext& g = ctx();
+    if (g.mat_mode == GL_TEXTURE) g.tex_units[g.active_tex_unit].tex_non_ident = true;
+    else g.mvp_dirty = true;
+}
+} // namespace
+
 void glLoadMatrixf(const GLfloat* m16) {
     if (!m16) return;
     Mat4& dst = cur_matrix();
     for (int i = 0; i < 16; ++i) dst.m[i] = m16[i];
-    ctx().mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glLoadTransposeMatrixf(const GLfloat* m16) {
@@ -1819,7 +1875,7 @@ void glLoadTransposeMatrixf(const GLfloat* m16) {
     for (int r = 0; r < 4; ++r) {
         for (int c = 0; c < 4; ++c) dst.m[c * 4 + r] = m16[r * 4 + c];
     }
-    ctx().mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glPushMatrix() {
@@ -1849,7 +1905,7 @@ void glPopMatrix() {
     } else {
         if (g.mv_top > 0u) --g.mv_top; else set_err(GL_STACK_UNDERFLOW);
     }
-    g.mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glMultMatrixf(const GLfloat* m16) {
@@ -1857,7 +1913,7 @@ void glMultMatrixf(const GLfloat* m16) {
     Mat4 rhs{};
     for (int i = 0; i < 16; ++i) rhs.m[i] = m16[i];
     cur_matrix() = gpu::core::util::mat4_mul(cur_matrix(), rhs);
-    ctx().mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glMultTransposeMatrixf(const GLfloat* m16) {
@@ -1867,7 +1923,7 @@ void glMultTransposeMatrixf(const GLfloat* m16) {
         for (int c = 0; c < 4; ++c) rhs.m[c * 4 + r] = m16[r * 4 + c];
     }
     cur_matrix() = gpu::core::util::mat4_mul(cur_matrix(), rhs);
-    ctx().mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
@@ -1875,7 +1931,7 @@ void glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
     Mat4 t = Mat4::identity();
     t.m[12] = x; t.m[13] = y; t.m[14] = z;
     cur_matrix() = gpu::core::util::mat4_mul(cur_matrix(), t);
-    ctx().mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glScalef(GLfloat x, GLfloat y, GLfloat z) {
@@ -1883,7 +1939,7 @@ void glScalef(GLfloat x, GLfloat y, GLfloat z) {
     Mat4 s = Mat4::identity();
     s.m[0] = x; s.m[5] = y; s.m[10] = z;
     cur_matrix() = gpu::core::util::mat4_mul(cur_matrix(), s);
-    ctx().mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glRotatef(GLfloat angle_deg, GLfloat x, GLfloat y, GLfloat z) {
@@ -1898,7 +1954,7 @@ void glRotatef(GLfloat angle_deg, GLfloat x, GLfloat y, GLfloat z) {
     r.m[1]  = uy * ux * ic + uz * s; r.m[5] = uy * uy * ic + c;      r.m[9]  = uy * uz * ic - ux * s;
     r.m[2]  = uz * ux * ic - uy * s; r.m[6] = uz * uy * ic + ux * s; r.m[10] = uz * uz * ic + c;
     cur_matrix() = gpu::core::util::mat4_mul(cur_matrix(), r);
-    ctx().mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble znear, GLdouble zfar) {
@@ -1915,7 +1971,7 @@ void glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdou
     o.m[14] = -static_cast<float>(zfar + znear) / fn;
     o.m[15] = 1.0f;
     cur_matrix() = gpu::core::util::mat4_mul(cur_matrix(), o);
-    ctx().mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glFrustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble znear, GLdouble zfar) {
@@ -1933,7 +1989,7 @@ void glFrustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLd
     p.m[11] = -1.0f;
     p.m[14] = -(2.0f * zf * zn) / fn;
     cur_matrix() = gpu::core::util::mat4_mul(cur_matrix(), p);
-    ctx().mvp_dirty = true;
+    mark_matrix_dirty();
 }
 
 void glPerspective(GLfloat fovy_deg, GLfloat aspect, GLfloat znear, GLfloat zfar) {
@@ -2061,6 +2117,12 @@ void glDeleteTextures(GLsizei n, const GLuint* textures) {
         }
         t.allocated = false;
         t.gem_handle = 0u;
+        for (size_t u = 0u; u < kMaxTexUnits; ++u) {
+            if (g.tex_units[u].bound_tex == id) {
+                g.tex_units[u].bound_tex = 0u;
+                g.state_dirty = true;
+            }
+        }
     }
 }
 
@@ -2462,11 +2524,14 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             g.buffers[id - 1u].size = 0u;
             if (g.bound_vbo == id) g.bound_vbo = 0u;
             if (g.bound_ibo == id) g.bound_ibo = 0u;
-            if (g.va_pos_vbo == id) g.va_pos_vbo = 0u;
-            if (g.va_col_vbo == id) g.va_col_vbo = 0u;
-            if (g.va_norm_vbo == id) g.va_norm_vbo = 0u;
+            if (g.va_pos_vbo == id)  { g.va_pos_vbo = 0u;  g.va_pos_ptr = nullptr; }
+            if (g.va_col_vbo == id)  { g.va_col_vbo = 0u;  g.va_col_ptr = nullptr; }
+            if (g.va_norm_vbo == id) { g.va_norm_vbo = 0u; g.va_norm_ptr = nullptr; }
             for (size_t u = 0u; u < kMaxTexUnits; ++u) {
-                if (g.tex_units[u].va_uv_vbo == id) g.tex_units[u].va_uv_vbo = 0u;
+                if (g.tex_units[u].va_uv_vbo == id) {
+                    g.tex_units[u].va_uv_vbo = 0u;
+                    g.tex_units[u].va_uv_ptr = nullptr;
+                }
             }
         }
     }
@@ -2486,12 +2551,14 @@ void glBindBuffer(GLenum target, GLuint buffer) {
     else if (target == GL_ELEMENT_ARRAY_BUFFER) ctx().bound_ibo = buffer;
 }
 
-void glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum /*usage*/) {
+void glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum usage) {
     if (size <= 0) return;
     GlContext& g = ctx();
     const uint32_t bid = (target == GL_ARRAY_BUFFER) ? g.bound_vbo : g.bound_ibo;
     if (bid == 0u || bid > kMaxGlBuffers) return;
     GlBuffer& bo = g.buffers[bid - 1u];
+    bo.allocated = true;
+    bo.usage = usage;
     const size_t sz = (static_cast<size_t>(size) + 15u) & ~size_t{15u};
     if (!bo.ptr || bo.size < sz) {
         if (g_vbo_arena_used + sz > kVboArenaBytes) { set_err(GL_OUT_OF_MEMORY); return; }
@@ -2608,16 +2675,22 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     GlContext& g = ctx();
-    if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count < 2) return;
-    const uint8_t* ibase = resolve_vbo_ptr(indices, g.bound_ibo);
+    if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count <= 0) return;
+    const size_t idx_bytes = (type == GL_UNSIGNED_BYTE) ? 1u : ((type == GL_UNSIGNED_INT) ? 4u : 2u);
+    const uint8_t* ibase = resolve_vbo_elem(indices, g.bound_ibo, 0u, idx_bytes, static_cast<size_t>(count) * idx_bytes);
     if (!ibase) return;
     auto get_idx = [&](GLsizei i) -> GLint {
         if (type == GL_UNSIGNED_BYTE) return static_cast<GLint>(ibase[i]);
         if (type == GL_UNSIGNED_INT)  return static_cast<GLint>(reinterpret_cast<const uint32_t*>(ibase)[i]);
         return static_cast<GLint>(reinterpret_cast<const uint16_t*>(ibase)[i]);
     };
-    if (mode == GL_LINES) {
+    if (mode == GL_POINTS) {
+        for (GLsizei i = 0; i < count; ++i) submit_model_point(fetch_va_vert(get_idx(i)));
+    } else if (mode == GL_LINES) {
         for (GLsizei i = 0; i + 1 < count; i += 2) submit_model_line(fetch_va_vert(get_idx(i)), fetch_va_vert(get_idx(i + 1)));
+    } else if (mode == GL_LINE_STRIP || mode == GL_LINE_LOOP) {
+        for (GLsizei i = 0; i + 1 < count; ++i) submit_model_line(fetch_va_vert(get_idx(i)), fetch_va_vert(get_idx(i + 1)));
+        if (mode == GL_LINE_LOOP && count >= 2) submit_model_line(fetch_va_vert(get_idx(count - 1)), fetch_va_vert(get_idx(0)));
     } else if (mode == GL_TRIANGLES) {
         const Mat4& mvp = get_mvp();
         for (GLsizei i = 0; i + 2 < count; i += 3) {
@@ -2647,6 +2720,16 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
                 submit_xform_tri(v0, prev, cur);
                 prev = cur;
             }
+        }
+    } else if (mode == GL_QUADS) {
+        const Mat4& mvp = get_mvp();
+        for (GLsizei i = 0; i + 3 < count; i += 4) {
+            const XformVert v0 = xform_vert(mvp, fetch_va_vert(get_idx(i)));
+            const XformVert v1 = xform_vert(mvp, fetch_va_vert(get_idx(i + 1)));
+            const XformVert v2 = xform_vert(mvp, fetch_va_vert(get_idx(i + 2)));
+            const XformVert v3 = xform_vert(mvp, fetch_va_vert(get_idx(i + 3)));
+            submit_xform_tri(v0, v1, v2);
+            submit_xform_tri(v0, v2, v3);
         }
     }
 }
