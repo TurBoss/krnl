@@ -119,9 +119,12 @@ constexpr uint32_t kBltDepth32        = 0x3u << 24;
 // --- 3D Pipeline Command Opcodes ---
 constexpr uint32_t k3dCmdMapState          = 0x7D000000u;
 constexpr uint32_t k3dCmdSamplerState      = 0x7D010000u;
+constexpr uint32_t k3dCmdCoordSetBindings  = 0x7D020000u;
 constexpr uint32_t k3dCmdLoadStateImm1     = 0x7D040000u;
 constexpr uint32_t k3dCmdPixelShaderProg   = 0x7D050000u;
 constexpr uint32_t k3dCmdPixelShaderConst  = 0x7D060000u;
+constexpr uint32_t k3dCmdRasterRules       = 0x7D070000u;
+constexpr uint32_t k3dCmdModes4            = 0x7D0D0000u;
 constexpr uint32_t k3dCmdDrawRect          = 0x7D800003u;
 constexpr uint32_t k3dCmdScissorRect0      = 0x7D810001u;
 constexpr uint32_t k3dCmdDstBufVars        = 0x7D850000u;
@@ -197,13 +200,21 @@ constexpr uint32_t kPsRegOc    = 4u; // oC output color
 constexpr uint32_t kPsTTex0    = 0u;
 constexpr uint32_t kPsTTex1    = 1u;
 constexpr uint32_t kPsTDiffuse = 8u;
+constexpr uint32_t kPsTSpecular = 9u;
 constexpr uint32_t kPsTFogW    = 10u;
 
 constexpr uint32_t kPsOpAdd    = 0x01u;
 constexpr uint32_t kPsOpMov    = 0x02u;
 constexpr uint32_t kPsOpMul    = 0x03u;
 constexpr uint32_t kPsOpMad    = 0x04u;
+constexpr uint32_t kPsOpDp3    = 0x06u;
+constexpr uint32_t kPsOpDp4    = 0x07u;
+constexpr uint32_t kPsOpMax    = 0x0Au;
+constexpr uint32_t kPsOpMin    = 0x0Bu;
+constexpr uint32_t kPsOpRcp    = 0x0Eu;
+constexpr uint32_t kPsOpRsq    = 0x0Fu;
 constexpr uint32_t kPsOpTexld  = 0x15u;
+constexpr uint32_t kPsOpTexkill = 0x17u;
 constexpr uint32_t kPsOpDcl    = 0x19u;
 
 constexpr uint32_t kPsSwizX    = 0u;
@@ -245,6 +256,15 @@ struct I915TexMeta {
     uint8_t  mip_levels = 1; // 1..5
     uint32_t mip_off[4]{};
 };
+
+struct I915CompiledShader {
+    bool     valid = false;
+    uint32_t id = 0u;
+    uint32_t insn_count = 0u;
+    uint32_t dwords[96]{};
+};
+
+constexpr size_t kMaxI915Shaders = 16u;
 
 struct I915Dev {
     FbDev        base{};
@@ -290,6 +310,8 @@ struct I915Dev {
     uint32_t     stencil_zpass = 0u;
     I915TexMeta  tex_meta[2]{};
     uint32_t     last_ps_key = 0xFFFFFFFFu;
+    I915CompiledShader shaders[kMaxI915Shaders]{};
+    uint32_t     bound_fs_id = 0u;
 
     // Dirty-state register cache (avoids re-emitting unchanged 3DSTATE_* commands)
     bool         cache_valid = false;
@@ -1029,12 +1051,28 @@ struct PsBuilder {
 };
 
 void i915_emit_pixel_shader(I915Dev* d, uint32_t num_tmus, uint32_t tex1_flags) {
+    // If a custom compiled TGSI fragment shader is bound, emit it directly.
+    if (d->bound_fs_id != 0u) {
+        for (size_t i = 0; i < kMaxI915Shaders; ++i) {
+            if (d->shaders[i].valid && d->shaders[i].id == d->bound_fs_id && d->shaders[i].insn_count > 0u) {
+                const uint32_t ckey = 0x80000000u | d->bound_fs_id;
+                if (d->last_ps_key == ckey) return;
+                const uint32_t n = d->shaders[i].insn_count;
+                i915_ring_emit(d, k3dCmdPixelShaderProg | ((n * 3u - 1u) & 0x1FFu));
+                for (uint32_t w = 0; w < n * 3u; ++w) i915_ring_emit(d, d->shaders[i].dwords[w]);
+                d->last_ps_key = ckey;
+                return;
+            }
+        }
+    }
+
     const uint32_t st = d->state_flags;
     const bool t0_add   = (st & abi::k3dStateTexAdd) != 0u;
     const bool t0_mod2x = !t0_add && (st & abi::k3dStateTexMod2x) != 0u;
     const bool t1_decal = (num_tmus >= 2u) && ((tex1_flags & abi::kDualTex1Decal) != 0u);
     const bool t1_add   = (num_tmus >= 2u) && !t1_decal && ((tex1_flags & abi::kDualTex1Add) != 0u);
     const bool t1_mod2x = (num_tmus >= 2u) && !t1_decal && !t1_add && ((tex1_flags & abi::kDualTex1Mod2x) != 0u);
+    const bool color_sum = (st & abi::k3dStateColorSum) != 0u;
     const bool fog      = d->fog_enabled;
 
     const uint32_t key = (num_tmus & 3u) |
@@ -1043,7 +1081,8 @@ void i915_emit_pixel_shader(I915Dev* d, uint32_t num_tmus, uint32_t tex1_flags) 
                          (t1_decal ? (1u << 4) : 0u) |
                          (t1_add ? (1u << 5) : 0u) |
                          (t1_mod2x ? (1u << 6) : 0u) |
-                         (fog ? (1u << 7) : 0u);
+                         (fog ? (1u << 7) : 0u) |
+                         (color_sum ? (1u << 8) : 0u);
 
     // Emit fog constant C0 only when fog is enabled and fog color changed (or cache invalidated).
     if (fog && (!d->cache_valid || d->last_fog_rgb != d->fog_rgb)) {
@@ -1075,11 +1114,15 @@ void i915_emit_pixel_shader(I915Dev* d, uint32_t num_tmus, uint32_t tex1_flags) 
         ps.emit_dcl_t(kPsTTex1, 0x3u); // XY
         ps.emit_dcl_s(1u);
     }
+    if (color_sum) {
+        ps.emit_dcl_t(kPsTSpecular, kPsMaskRgb); // RGB secondary specular color
+    }
     if (fog) {
         ps.emit_dcl_t(kPsTFogW, 0x1u); // X = fog factor
     }
 
-    const uint32_t final_type = fog ? kPsRegR : kPsRegOc;
+    const bool post_stage = color_sum || fog;
+    const uint32_t final_type = post_stage ? kPsRegR : kPsRegOc;
     const uint32_t final_nr = 0u;
 
     if (num_tmus == 0u) {
@@ -1151,6 +1194,16 @@ void i915_emit_pixel_shader(I915Dev* d, uint32_t num_tmus, uint32_t tex1_flags) 
         } else {
             ps.emit_arith(kPsOpMul, final_type, final_nr, kPsMaskAll, true,
                           ps_src_xyzw(kPsRegR, 0u), ps_src_xyzw(kPsRegR, 1u), z);
+        }
+    }
+
+    if (color_sum) {
+        const uint32_t cs_dst = fog ? kPsRegR : kPsRegOc;
+        ps.emit_arith(kPsOpAdd, cs_dst, 0u, kPsMaskRgb, true,
+                      ps_src_xyzw(kPsRegR, 0u), ps_src_xyzw(kPsRegT, kPsTSpecular), z);
+        if (!fog) {
+            ps.emit_arith(kPsOpMov, kPsRegOc, 0u, kPsMaskA, true,
+                          ps_src_xyzw(kPsRegR, 0u), z, z);
         }
     }
 
@@ -1309,8 +1362,14 @@ void i915_emit_3d_pipeline(I915Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
     }
     d->last_pitch = pitch_px;
 
-    // 3. Draw Rectangle & Scissor Rectangle
+    // 3. Draw Rectangle, Rasterization Rules, Coordinate Bindings & Scissor Rectangle
     if (!d->cache_valid) {
+        // OpenGL pixel-center & top-left fill convention
+        i915_ring_emit(d, k3dCmdRasterRules | (1u << 12) | (1u << 10) | (1u << 8) | (0u << 0));
+        // Default 1:1 texture coordinate set bindings (TC0 -> S0, TC1 -> S1)
+        i915_ring_emit(d, k3dCmdCoordSetBindings | (1u << 3) | (0u << 0));
+        // Clear stale stipple / logic-op modes
+        i915_ring_emit(d, k3dCmdModes4);
         i915_ring_emit(d, k3dCmdDrawRect);
         i915_ring_emit(d, 0u);
         i915_ring_emit(d, 0u);
@@ -1653,6 +1712,225 @@ bool i915_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t p
     return true;
 }
 
+bool i915_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                        uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                        const uint32_t* pixels) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    if (!pixels || w == 0u || h == 0u || tex_w == 0u || tex_h == 0u) return false;
+    if (x + w > tex_w || y + h > tex_h) return false;
+    const size_t end_off = static_cast<size_t>(tex_vram_off) + static_cast<size_t>(tex_w) * tex_h * 4u;
+    if (end_off > d->base.vram_bytes) return false;
+
+    auto* dst = reinterpret_cast<volatile uint32_t*>(
+        reinterpret_cast<uintptr_t>(d->base.pixels) + tex_vram_off);
+    for (uint32_t row = 0; row < h; ++row) {
+        volatile uint32_t* drow = dst + (y + row) * tex_w + x;
+        const uint32_t* srow = pixels + row * w;
+        for (uint32_t col = 0; col < w; ++col) drow[col] = srow[col];
+    }
+    i915_mb();
+    if (d->ring_ready && d->last_engine == 2u) {
+        if (i915_ring_wait_space(d, 2u)) {
+            i915_ring_emit(d, kMiFlush); // Invalidate Gen3 texture & map caches
+            i915_ring_commit(d);
+        }
+    }
+    return true;
+}
+
+// Minimal TGSI Fragment Shader -> Intel Gen3 Pixel Shader ISA compiler
+bool tgsi_parse_reg(const char* p, size_t len, uint32_t* out_type, uint32_t* out_nr,
+                    bool* out_neg, uint32_t* out_mask, PsSrc* out_src) {
+    size_t i = 0;
+    while (i < len && (p[i] == ' ' || p[i] == '\t')) ++i;
+    bool neg = false;
+    if (i < len && p[i] == '-') { neg = true; ++i; }
+    uint32_t rtype = kPsRegR, rnr = 0u;
+    auto match = [&](const char* k, size_t kl) -> bool {
+        if (i + kl > len) return false;
+        for (size_t j = 0; j < kl; ++j) if (p[i + j] != k[j]) return false;
+        i += kl;
+        return true;
+    };
+    if (match("OUT[", 4))       { rtype = kPsRegOc; }
+    else if (match("TEMP[", 5)) { rtype = kPsRegR; }
+    else if (match("IN[", 3))   { rtype = kPsRegT; }
+    else if (match("CONST[", 6)){ rtype = kPsRegConst; }
+    else if (match("SAMP[", 5)) { rtype = kPsRegS; }
+    else return false;
+
+    while (i < len && p[i] >= '0' && p[i] <= '9') {
+        rnr = rnr * 10u + static_cast<uint32_t>(p[i++] - '0');
+    }
+    if (i < len && p[i] == ']') ++i;
+
+    // Map TGSI IN[0]=diffuse, IN[1]=tex0, IN[2]=tex1, IN[3]=specular
+    if (rtype == kPsRegT) {
+        if (rnr == 0u)      rnr = kPsTDiffuse;
+        else if (rnr == 1u) rnr = kPsTTex0;
+        else if (rnr == 2u) rnr = kPsTTex1;
+        else if (rnr == 3u) rnr = kPsTSpecular;
+    } else if (rtype == kPsRegR) {
+        rnr &= 3u; // Gen3 has R0..R3
+    } else if (rtype == kPsRegOc) {
+        rnr = 0u;
+    }
+
+    uint32_t mask = kPsMaskAll;
+    PsSrc src = ps_src_xyzw(rtype, rnr, neg);
+    if (i < len && p[i] == '.') {
+        ++i;
+        mask = 0u;
+        uint32_t sw[4] = {kPsSwizX, kPsSwizY, kPsSwizZ, kPsSwizW};
+        uint32_t cnt = 0u;
+        while (i < len && cnt < 4u) {
+            uint32_t ch = 0xFFu;
+            if (p[i] == 'x' || p[i] == 'r') { ch = kPsSwizX; mask |= 1u; }
+            else if (p[i] == 'y' || p[i] == 'g') { ch = kPsSwizY; mask |= 2u; }
+            else if (p[i] == 'z' || p[i] == 'b') { ch = kPsSwizZ; mask |= 4u; }
+            else if (p[i] == 'w' || p[i] == 'a') { ch = kPsSwizW; mask |= 8u; }
+            else break;
+            sw[cnt++] = ch | (neg ? kPsNegate : 0u);
+            ++i;
+        }
+        if (cnt > 0u) {
+            while (cnt < 4u) { sw[cnt] = sw[cnt - 1u]; ++cnt; }
+            src.x = sw[0]; src.y = sw[1]; src.z = sw[2]; src.w = sw[3];
+        } else {
+            mask = kPsMaskAll;
+        }
+    }
+    if (out_type) *out_type = rtype;
+    if (out_nr)   *out_nr = rnr;
+    if (out_neg)  *out_neg = neg;
+    if (out_mask) *out_mask = mask;
+    if (out_src)  *out_src = src;
+    return true;
+}
+
+bool i915_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
+                           const char* tgsi, size_t len) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    // Stage 1 = fragment shader (Gen3 has programmable pixel shaders, fixed-function vertex pipeline)
+    if (stage != 1u || shader_id == 0u || !tgsi || len == 0u) return false;
+
+    PsBuilder ps{};
+    ps.emit_dcl_t(kPsTDiffuse, kPsMaskAll);
+    ps.emit_dcl_t(kPsTTex0, 0x3u);
+    ps.emit_dcl_s(0u);
+    ps.emit_dcl_t(kPsTTex1, 0x3u);
+    ps.emit_dcl_s(1u);
+    const PsSrc z = ps_src_zero();
+
+    size_t pos = 0;
+    uint32_t emitted = 0u;
+    while (pos < len && ps.insn_count < 31u) {
+        size_t nl = pos;
+        while (nl < len && tgsi[nl] != '\n') ++nl;
+        const char* ln = tgsi + pos;
+        size_t ll = nl - pos;
+        pos = (nl < len) ? (nl + 1u) : len;
+        while (ll > 0u && (ln[0] == ' ' || ln[0] == '\t')) { ++ln; --ll; }
+        if (ll < 3u) continue;
+
+        auto op_is = [&](const char* op, size_t ol) -> bool {
+            if (ll < ol) return false;
+            for (size_t j = 0; j < ol; ++j) if (ln[j] != op[j]) return false;
+            return (ll == ol || ln[ol] == ' ' || ln[ol] == '\t' || ln[ol] == '_');
+        };
+
+        uint32_t ps_op = 0xFFu;
+        bool is_sub = false, is_tex = false, is_kil = false;
+        if (op_is("MOV", 3))      ps_op = kPsOpMov;
+        else if (op_is("ADD", 3)) ps_op = kPsOpAdd;
+        else if (op_is("SUB", 3)) { ps_op = kPsOpAdd; is_sub = true; }
+        else if (op_is("MUL", 3)) ps_op = kPsOpMul;
+        else if (op_is("MAD", 3)) ps_op = kPsOpMad;
+        else if (op_is("DP3", 3)) ps_op = kPsOpDp3;
+        else if (op_is("DP4", 3)) ps_op = kPsOpDp4;
+        else if (op_is("MAX", 3)) ps_op = kPsOpMax;
+        else if (op_is("MIN", 3)) ps_op = kPsOpMin;
+        else if (op_is("RCP", 3)) ps_op = kPsOpRcp;
+        else if (op_is("RSQ", 3)) ps_op = kPsOpRsq;
+        else if (op_is("TEX", 3)) is_tex = true;
+        else if (op_is("KIL", 3)) is_kil = true;
+        else continue;
+
+        size_t sp = 0;
+        while (sp < ll && ln[sp] != ' ' && ln[sp] != '\t') ++sp;
+        const bool sat = (sp >= 4u && ln[sp - 4u] == '_' && ln[sp - 3u] == 'S' && ln[sp - 2u] == 'A' && ln[sp - 1u] == 'T');
+        const char* args = ln + sp;
+        size_t alen = ll - sp;
+
+        // Split comma-separated operands (up to 4)
+        const char* tok[4]{};
+        size_t tlen[4]{};
+        uint32_t ntok = 0u;
+        size_t a = 0;
+        while (a < alen && ntok < 4u) {
+            size_t c = a;
+            while (c < alen && args[c] != ',') ++c;
+            tok[ntok] = args + a;
+            tlen[ntok] = c - a;
+            ++ntok;
+            a = (c < alen) ? (c + 1u) : alen;
+        }
+        if (is_kil && ntok >= 1u) {
+            uint32_t dt = 0, dn = 0;
+            if (tgsi_parse_reg(tok[0], tlen[0], &dt, &dn, nullptr, nullptr, nullptr)) {
+                ps.emit_arith(kPsOpTexkill, dt, dn, kPsMaskAll, false, z, z, z);
+                ++emitted;
+            }
+            continue;
+        }
+        if (is_tex && ntok >= 3u) {
+            uint32_t dt = 0, dn = 0, tt = 0, tn = 0, st = 0, sn = 0;
+            if (tgsi_parse_reg(tok[0], tlen[0], &dt, &dn, nullptr, nullptr, nullptr) &&
+                tgsi_parse_reg(tok[1], tlen[1], &tt, &tn, nullptr, nullptr, nullptr) &&
+                tgsi_parse_reg(tok[2], tlen[2], &st, &sn, nullptr, nullptr, nullptr)) {
+                ps.emit_texld(dt, dn, sn & 0xFu, tn & 0x1Fu);
+                ++emitted;
+            }
+            continue;
+        }
+        if (ps_op != 0xFFu && ntok >= 2u) {
+            uint32_t dt = 0, dn = 0, dmask = kPsMaskAll;
+            PsSrc s0 = z, s1 = z, s2 = z;
+            if (!tgsi_parse_reg(tok[0], tlen[0], &dt, &dn, nullptr, &dmask, nullptr)) continue;
+            if (!tgsi_parse_reg(tok[1], tlen[1], nullptr, nullptr, nullptr, nullptr, &s0)) continue;
+            if (ntok >= 3u) (void)tgsi_parse_reg(tok[2], tlen[2], nullptr, nullptr, nullptr, nullptr, &s1);
+            if (ntok >= 4u) (void)tgsi_parse_reg(tok[3], tlen[3], nullptr, nullptr, nullptr, nullptr, &s2);
+            if (is_sub) {
+                s1.x ^= kPsNegate; s1.y ^= kPsNegate; s1.z ^= kPsNegate; s1.w ^= kPsNegate;
+            }
+            ps.emit_arith(ps_op, dt, dn, dmask, sat, s0, s1, s2);
+            ++emitted;
+        }
+    }
+    if (emitted == 0u) return false;
+
+    size_t slot = kMaxI915Shaders;
+    for (size_t i = 0; i < kMaxI915Shaders; ++i) {
+        if (d->shaders[i].valid && d->shaders[i].id == shader_id) { slot = i; break; }
+        if (!d->shaders[i].valid && slot == kMaxI915Shaders) slot = i;
+    }
+    if (slot >= kMaxI915Shaders) slot = 0u;
+    d->shaders[slot].valid = true;
+    d->shaders[slot].id = shader_id;
+    d->shaders[slot].insn_count = ps.insn_count;
+    for (uint32_t i = 0; i < ps.insn_count * 3u; ++i) d->shaders[slot].dwords[i] = ps.dwords[i];
+    if (d->bound_fs_id == shader_id) d->last_ps_key = 0xFFFFFFFFu;
+    return true;
+}
+
+bool i915_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    if (stage != 1u) return false;
+    d->bound_fs_id = shader_id;
+    d->last_ps_key = 0xFFFFFFFFu;
+    return true;
+}
+
 const char* i915_chip_name(uint16_t dev_id, I915Gen* out_gen) {
     switch (dev_id) {
         case abi::kPciDevIntelI915G:
@@ -1729,12 +2007,15 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_draw_dual_tex_tris   = i915_hw_draw_dual_tex_tris;
     d.base.hw_draw_tex_tris_f      = i915_hw_draw_tex_tris_f;
     d.base.hw_draw_dual_tex_tris_f = i915_hw_draw_dual_tex_tris_f;
+    d.base.hw_upload_tex           = i915_hw_upload_tex;
     d.base.hw_set_3d_state         = i915_hw_set_3d_state;
     d.base.hw_set_alpha_func       = i915_hw_set_alpha_func;
     d.base.hw_set_fog              = i915_hw_set_fog;
     d.base.hw_set_stencil          = i915_hw_set_stencil;
     d.base.hw_set_z_format         = i915_hw_set_z_format;
     d.base.hw_set_tex_meta         = i915_hw_set_tex_meta;
+    d.base.hw_create_shader        = i915_hw_create_shader;
+    d.base.hw_bind_shader          = i915_hw_bind_shader;
     d.base.hw_cursor_set           = i915_hw_cursor_set;
     d.base.hw_cursor_move          = i915_hw_cursor_move;
 

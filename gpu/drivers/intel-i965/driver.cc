@@ -116,17 +116,18 @@ constexpr uint32_t kStSampler0       = 0x0100u; // 16 B (Sampler State 0)
 constexpr uint32_t kStSampler1       = 0x0110u; // 16 B (Sampler State 1)
 constexpr uint32_t kStBorderColor    = 0x0140u; // 64 B (Sampler Default Color)
 constexpr uint32_t kStCcViewport     = 0x0180u; // 32 B (CC Viewport)
+constexpr uint32_t kStCurbeData      = 0x01C0u; // 64 B (CURBE constants: fog RGB + 1.0 + 2.0)
 constexpr uint32_t kStCcState        = 0x0200u; // 64 B (Color Calc State: Depth/Stencil/Alpha/Blend)
 constexpr uint32_t kStVsState        = 0x0240u; // 64 B (VS Unit State)
 constexpr uint32_t kStSfState        = 0x0280u; // 64 B (SF Unit State)
 constexpr uint32_t kStWmState        = 0x02C0u; // 64 B (WM Unit State)
-constexpr uint32_t kStKernelSf0      = 0x0400u; // 512 B (SF EU Kernel: Gouraud)
-constexpr uint32_t kStKernelSf1      = 0x0600u; // 512 B (SF EU Kernel: 1-Tex)
-constexpr uint32_t kStKernelSf2      = 0x0800u; // 512 B (SF EU Kernel: 2-Tex)
-constexpr uint32_t kStKernelWm0      = 0x0C00u; // 512 B (WM EU Kernel: Gouraud)
-constexpr uint32_t kStKernelWm1      = 0x0E00u; // 512 B (WM EU Kernel: 1-Tex Modulate)
-constexpr uint32_t kStKernelWm2      = 0x1000u; // 512 B (WM EU Kernel: 2-Tex Modulate)
-constexpr uint32_t kStKernelWm2Mul2x = 0x1200u; // 512 B (WM EU Kernel: 2-Tex Mul2x)
+constexpr uint32_t kStKernelSf0      = 0x0400u; // 1024 B (SF EU Kernel: Gouraud + Spec/Fog)
+constexpr uint32_t kStKernelSf1      = 0x0800u; // 1024 B (SF EU Kernel: 1-Tex + Spec/Fog)
+constexpr uint32_t kStKernelSf2      = 0x0C00u; // 1024 B (SF EU Kernel: 2-Tex + Spec/Fog)
+constexpr uint32_t kStKernelWmDyn    = 0x1000u; // 2048 B (Dynamic Gen4/Gen4.5 WM EU Kernel)
+constexpr uint32_t kStKernelTgsiBase = 0x2000u; // 16 x 1024 B (Compiled TGSI Fragment Shaders)
+constexpr uint32_t kStKernelTgsiSize = 0x0400u;
+constexpr size_t   kMaxI965Shaders   = 16u;
 
 uintptr_t i965_dma_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
@@ -160,6 +161,7 @@ constexpr uint32_t kCmdStateBaseAddress    = 0x61010004u; // 6 dwords (len-2 = 4
 constexpr uint32_t kCmdStateSip            = 0x61020000u; // 2 dwords
 constexpr uint32_t kCmdUrbFence            = 0x60000001u; // 3 dwords
 constexpr uint32_t kCmdCsUrbState          = 0x60010000u; // 2 dwords
+constexpr uint32_t kCmdConstantBuffer      = 0x60020000u; // 2 dwords (+ valid bit 8)
 constexpr uint32_t kCmdPipelinedPointers   = 0x78000005u; // 7 dwords
 constexpr uint32_t kCmdBindingTablePtrs    = 0x78010004u; // 6 dwords
 constexpr uint32_t kCmdVertexBuffers       = 0x78080003u; // 5 dwords (1 VB)
@@ -282,6 +284,20 @@ struct I965Dev {
     uint8_t tex_mips[2] = {1, 1};
     uint32_t tex_mip_off[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
     bool state_dirty = true;
+
+    // 3D dirty-state cache + custom TGSI shader slots
+    uint32_t last_wm_key = 0xFFFFFFFFu;
+    uint32_t last_fog_rgb = 0xFFFFFFFFu;
+    uint32_t last_dst_off = 0xFFFFFFFFu;
+    uint32_t last_z_off = 0xFFFFFFFFu;
+    uint32_t last_pitch = 0xFFFFFFFFu;
+    uint32_t last_tex_count = 0xFFFFFFFFu;
+    uint32_t last_tex0_off = 0xFFFFFFFFu;
+    uint32_t last_tex1_off = 0xFFFFFFFFu;
+    uint32_t shader_ids[kMaxI965Shaders]{};
+    bool     shader_valid[kMaxI965Shaders]{};
+    uint32_t bound_fs_id = 0u;
+    uint8_t  last_engine = 0u; // 0=flushed, 1=2D, 2=3D
 };
 
 I965Dev g_i965{};
@@ -362,11 +378,13 @@ constexpr uint32_t kEuOpMov  = 0x01u;
 constexpr uint32_t kEuOpSend = 0x31u;
 constexpr uint32_t kEuOpAdd  = 0x40u;
 constexpr uint32_t kEuOpMul  = 0x41u;
+constexpr uint32_t kEuOpMac  = 0x48u;
+constexpr uint32_t kEuOpDp4  = 0x54u;
+constexpr uint32_t kEuOpDp3  = 0x56u;
 constexpr uint32_t kEuOpLine = 0x59u;
 constexpr uint32_t kEuOpPln  = 0x5Au;
 
 // Gen4 Execution Sizes
-constexpr uint32_t kEuExec1 = 0u << 21;
 constexpr uint32_t kEuExec4 = 2u << 21;
 constexpr uint32_t kEuExec8 = 3u << 21;
 
@@ -377,20 +395,21 @@ constexpr uint32_t kEuFileImm = 3u;
 constexpr uint32_t kEuTypeUd  = 0u;
 constexpr uint32_t kEuTypeF   = 7u;
 
-// Helper to build a Gen4 EU instruction with GRF/MRF operands
+// Helper to build a Gen4 EU instruction with GRF/MRF operands (optional src1 negate & saturate)
 EuInst eu_op2(uint32_t op, uint32_t exec_sz,
               uint32_t dst_file, uint32_t dst_reg, uint32_t dst_type,
               uint32_t s0_file, uint32_t s0_reg, uint32_t s0_type,
               uint32_t s1_file, uint32_t s1_reg, uint32_t s1_type,
-              uint32_t mask_ctl = 0u) {
+              uint32_t mask_ctl = 0u, bool neg_s1 = false, bool sat = false) {
     EuInst ins{};
-    ins.dw0 = (op & 0x7Fu) | exec_sz | (mask_ctl << 31);
+    ins.dw0 = (op & 0x7Fu) | exec_sz | (mask_ctl << 31) | (sat ? (1u << 31) : 0u);
     ins.dw1 = (dst_file & 3u) | ((dst_type & 7u) << 2) |
               ((s0_file & 3u) << 5) | ((s0_type & 7u) << 7) |
               ((s1_file & 3u) << 10) | ((s1_type & 7u) << 12) |
               ((dst_reg & 0x7Fu) << 16) | (1u << 29); // hstride=1
     ins.dw2 = ((s0_reg & 0x7Fu) << 0) | (4u << 16) | (3u << 20) | (1u << 23); // <8;8,1>
-    ins.dw3 = ((s1_reg & 0x7Fu) << 0) | (4u << 16) | (3u << 20) | (1u << 23); // <8;8,1>
+    ins.dw3 = ((s1_reg & 0x7Fu) << 0) | (4u << 16) | (3u << 20) | (1u << 23) |
+              (neg_s1 ? (1u << 13) : 0u);
     return ins;
 }
 
@@ -437,117 +456,178 @@ void write_kernel(I965Dev* d, uint32_t pool_off, const EuInst* prog, size_t coun
     }
 }
 
+struct EuProg {
+    EuInst insns[96]{};
+    uint32_t count = 0u;
+    void emit(const EuInst& ins) {
+        if (count < 96u) insns[count++] = ins;
+    }
+    // Emit Gen4.5 single-instruction `pln` or Gen4 `line` + `mac` pair for attribute interpolation.
+    void emit_interp(I965Gen gen, uint32_t dst_file, uint32_t dst_reg, uint32_t coeff_grf, uint32_t xy_grf) {
+        if (gen == I965Gen::kGen45) {
+            emit(eu_op2(kEuOpPln, kEuExec8, dst_file, dst_reg, kEuTypeF,
+                        kEuFileGrf, coeff_grf, kEuTypeF, kEuFileGrf, xy_grf, kEuTypeF));
+        } else {
+            // Gen4 (G965/GM965/G35): line acc0, coeff, x_deltas; mac dst, coeff+1, y_deltas
+            emit(eu_op2(kEuOpLine, kEuExec8, kEuFileGrf, 30, kEuTypeF,
+                        kEuFileGrf, coeff_grf, kEuTypeF, kEuFileGrf, xy_grf, kEuTypeF));
+            emit(eu_op2(kEuOpMac,  kEuExec8, dst_file, dst_reg, kEuTypeF,
+                        kEuFileGrf, coeff_grf, kEuTypeF, kEuFileGrf, xy_grf + 1u, kEuTypeF));
+        }
+    }
+};
+
+// Build a screen-space barycentric plane-equation SF EU kernel for `num_attrs` GRF attributes.
+// Gen4 SF payload: r0 = header, r1 = edge deltas (inv_det, dx10, dy10, dx20, dy20),
+// r3.. = v0 attrs, r3+N.. = v1 attrs, r3+2N.. = v2 attrs.
+void emit_sf_barycentric_kernel(I965Dev* d, uint32_t pool_off, uint32_t num_attrs) {
+    EuProg p{};
+    p.emit(eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u));
+    const uint32_t v0_base = 3u;
+    const uint32_t v1_base = 3u + num_attrs;
+    const uint32_t v2_base = 3u + 2u * num_attrs;
+    for (uint32_t a = 0; a < num_attrs; ++a) {
+        const uint32_t r_d10 = 16u;
+        const uint32_t r_d20 = 17u;
+        const uint32_t r_t0  = 18u;
+        const uint32_t r_t1  = 19u;
+        // d10 = v1 - v0; d20 = v2 - v0
+        p.emit(eu_op2(kEuOpAdd, kEuExec4, kEuFileGrf, r_d10, kEuTypeF,
+                      kEuFileGrf, v1_base + a, kEuTypeF, kEuFileGrf, v0_base + a, kEuTypeF, 0u, true));
+        p.emit(eu_op2(kEuOpAdd, kEuExec4, kEuFileGrf, r_d20, kEuTypeF,
+                      kEuFileGrf, v2_base + a, kEuTypeF, kEuFileGrf, v0_base + a, kEuTypeF, 0u, true));
+        // dAttr/dx = (d10 * dy20 - d20 * dy10) * inv_det -> m[1 + 3*a]
+        p.emit(eu_op2(kEuOpMul, kEuExec4, kEuFileGrf, r_t0, kEuTypeF, kEuFileGrf, r_d10, kEuTypeF, kEuFileGrf, 1u, kEuTypeF));
+        p.emit(eu_op2(kEuOpMul, kEuExec4, kEuFileGrf, r_t1, kEuTypeF, kEuFileGrf, r_d20, kEuTypeF, kEuFileGrf, 1u, kEuTypeF));
+        p.emit(eu_op2(kEuOpAdd, kEuExec4, kEuFileGrf, r_t0, kEuTypeF, kEuFileGrf, r_t0,  kEuTypeF, kEuFileGrf, r_t1, kEuTypeF, 0u, true));
+        p.emit(eu_op2(kEuOpMul, kEuExec4, kEuFileMrf, 1u + a * 2u, kEuTypeF, kEuFileGrf, r_t0, kEuTypeF, kEuFileGrf, 1u, kEuTypeF));
+        // Attr0 = v0 -> m[2 + 2*a]
+        p.emit(eu_op2(kEuOpMov, kEuExec4, kEuFileMrf, 2u + a * 2u, kEuTypeF, kEuFileGrf, v0_base + a, kEuTypeF, 0, 0, 0));
+    }
+    const uint32_t msg_len = 1u + num_attrs * 2u;
+    p.emit(eu_send(kEuExec8, 0, 0, kSfidUrb, msg_len > 15u ? 15u : msg_len, 0u, (1u << 11) | (1u << 12), true));
+    write_kernel(d, pool_off, p.insns, p.count);
+}
+
 void i965_upload_eu_kernels(I965Dev* d) {
     if (d->kernels_uploaded || d->state_va == 0) return;
-
-    // 1. SF Kernel (Gouraud: 1 attribute = RGBA color)
-    // Copies r0 header to m0, computes linear deltas from v0(r3)/v1(r4)/v2(r5) into m1..m2, URB write + EOT.
-    const EuInst sf0[] = {
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u),
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 1, kEuTypeF,  kEuFileGrf, 3, kEuTypeF,  0, 0, 0, 0u),
-        eu_op2(kEuOpAdd, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 4, kEuTypeF,  kEuFileGrf, 3, kEuTypeF),
-        eu_send(kEuExec8, 0, 0, kSfidUrb, 3u, 0u, (1u << 11) | (1u << 12), true),
-    };
-    write_kernel(d, kStKernelSf0, sf0, sizeof(sf0) / sizeof(sf0[0]));
-
-    // 2. SF Kernel (1-Tex: color + UV0)
-    const EuInst sf1[] = {
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u),
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 1, kEuTypeF,  kEuFileGrf, 3, kEuTypeF,  0, 0, 0, 0u),
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 4, kEuTypeF,  0, 0, 0, 0u),
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 3, kEuTypeF,  kEuFileGrf, 5, kEuTypeF,  0, 0, 0, 0u),
-        eu_send(kEuExec8, 0, 0, kSfidUrb, 4u, 0u, (1u << 11) | (1u << 12), true),
-    };
-    write_kernel(d, kStKernelSf1, sf1, sizeof(sf1) / sizeof(sf1[0]));
-
-    // 3. SF Kernel (2-Tex: color + UV0 + UV1)
-    const EuInst sf2[] = {
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u),
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 1, kEuTypeF,  kEuFileGrf, 3, kEuTypeF,  0, 0, 0, 0u),
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 4, kEuTypeF,  0, 0, 0, 0u),
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 3, kEuTypeF,  kEuFileGrf, 5, kEuTypeF,  0, 0, 0, 0u),
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 4, kEuTypeF,  kEuFileGrf, 6, kEuTypeF,  0, 0, 0, 0u),
-        eu_send(kEuExec8, 0, 0, kSfidUrb, 5u, 0u, (1u << 11) | (1u << 12), true),
-    };
-    write_kernel(d, kStKernelSf2, sf2, sizeof(sf2) / sizeof(sf2[0]));
-
-    // 4. WM Kernel (SIMD8 Gouraud: interpolate RGBA from SF payload r2..r5, RT write to binding table 0 + EOT)
-    // Data Port Render Target Write SIMD8: binding_table=0, msg_ctrl=0x08 (SIMD8 single source), msg_type=0x0C (RT Write)
-    const uint32_t kDpRtWriteSimd8 = (0u << 0) | (0x08u << 8) | (0x0Cu << 12);
-    const EuInst wm0[] = {
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 2, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 3, kEuTypeF,  kEuFileGrf, 3, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 4, kEuTypeF,  kEuFileGrf, 4, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 5, kEuTypeF,  kEuFileGrf, 5, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_send(kEuExec8, 0, 0, kSfidDataPort, 6u, 0u, kDpRtWriteSimd8, true),
-    };
-    write_kernel(d, kStKernelWm0, wm0, sizeof(wm0) / sizeof(wm0[0]));
-
-    // 5. WM Kernel (SIMD8 1-Tex Modulate: sample tex0 via binding table 1 / sampler 0, multiply with RGBA, RT write + EOT)
-    const uint32_t kSamplerSimd8T0 = (1u << 0) | (0u << 8) | (0u << 12);
-    const EuInst wm1[] = {
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 1, kEuTypeF,  kEuFileGrf, 6, kEuTypeF,  kEuFileGrf, 1, kEuTypeF), // U0
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 7, kEuTypeF,  kEuFileGrf, 1, kEuTypeF), // V0
-        eu_send(kEuExec8, 12, 0, kSfidSampler, 3u, 4u, kSamplerSimd8T0, false),                                  // r12..r15 = tex0
-        eu_op2(kEuOpPln, kEuExec8, kEuFileGrf, 8,  kEuTypeF, kEuFileGrf, 2, kEuTypeF,  kEuFileGrf, 1, kEuTypeF), // R
-        eu_op2(kEuOpPln, kEuExec8, kEuFileGrf, 9,  kEuTypeF, kEuFileGrf, 3, kEuTypeF,  kEuFileGrf, 1, kEuTypeF), // G
-        eu_op2(kEuOpPln, kEuExec8, kEuFileGrf, 10, kEuTypeF, kEuFileGrf, 4, kEuTypeF,  kEuFileGrf, 1, kEuTypeF), // B
-        eu_op2(kEuOpPln, kEuExec8, kEuFileGrf, 11, kEuTypeF, kEuFileGrf, 5, kEuTypeF,  kEuFileGrf, 1, kEuTypeF), // A
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 2,  kEuTypeF, kEuFileGrf, 12, kEuTypeF, kEuFileGrf, 8,  kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 3,  kEuTypeF, kEuFileGrf, 13, kEuTypeF, kEuFileGrf, 9,  kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 4,  kEuTypeF, kEuFileGrf, 14, kEuTypeF, kEuFileGrf, 10, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 5,  kEuTypeF, kEuFileGrf, 15, kEuTypeF, kEuFileGrf, 11, kEuTypeF),
-        eu_send(kEuExec8, 0, 0, kSfidDataPort, 6u, 0u, kDpRtWriteSimd8, true),
-    };
-    write_kernel(d, kStKernelWm1, wm1, sizeof(wm1) / sizeof(wm1[0]));
-
-    // 6. WM Kernel (SIMD8 2-Tex Modulate: tex0 * tex1 * RGBA)
-    const uint32_t kSamplerSimd8T1 = (2u << 0) | (1u << 8) | (0u << 12);
-    const EuInst wm2[] = {
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 1, kEuTypeF,  kEuFileGrf, 6, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 7, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_send(kEuExec8, 12, 0, kSfidSampler, 3u, 4u, kSamplerSimd8T0, false),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 1, kEuTypeF,  kEuFileGrf, 8, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 9, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_send(kEuExec8, 16, 0, kSfidSampler, 3u, 4u, kSamplerSimd8T1, false),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 12, kEuTypeF, kEuFileGrf, 16, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 3, kEuTypeF,  kEuFileGrf, 13, kEuTypeF, kEuFileGrf, 17, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 4, kEuTypeF,  kEuFileGrf, 14, kEuTypeF, kEuFileGrf, 18, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 5, kEuTypeF,  kEuFileGrf, 15, kEuTypeF, kEuFileGrf, 19, kEuTypeF),
-        eu_send(kEuExec8, 0, 0, kSfidDataPort, 6u, 0u, kDpRtWriteSimd8, true),
-    };
-    write_kernel(d, kStKernelWm2, wm2, sizeof(wm2) / sizeof(wm2[0]));
-
-    // 7. WM Kernel (SIMD8 2-Tex Mul2x: tex0 * tex1 * 2.0)
-    const EuInst wm2_mul2x[] = {
-        eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 1, kEuTypeF,  kEuFileGrf, 6, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 7, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_send(kEuExec8, 12, 0, kSfidSampler, 3u, 4u, kSamplerSimd8T0, false),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 1, kEuTypeF,  kEuFileGrf, 8, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_op2(kEuOpPln, kEuExec8, kEuFileMrf, 2, kEuTypeF,  kEuFileGrf, 9, kEuTypeF,  kEuFileGrf, 1, kEuTypeF),
-        eu_send(kEuExec8, 16, 0, kSfidSampler, 3u, 4u, kSamplerSimd8T1, false),
-        eu_mov_imm_f(kEuExec8, kEuFileGrf, 20, 2.0f),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 12, kEuTypeF, kEuFileGrf, 12, kEuTypeF, kEuFileGrf, 16, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 13, kEuTypeF, kEuFileGrf, 13, kEuTypeF, kEuFileGrf, 17, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 14, kEuTypeF, kEuFileGrf, 14, kEuTypeF, kEuFileGrf, 18, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 2,  kEuTypeF, kEuFileGrf, 12, kEuTypeF, kEuFileGrf, 20, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 3,  kEuTypeF, kEuFileGrf, 13, kEuTypeF, kEuFileGrf, 20, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 4,  kEuTypeF, kEuFileGrf, 14, kEuTypeF, kEuFileGrf, 20, kEuTypeF),
-        eu_op2(kEuOpMul, kEuExec8, kEuFileMrf, 5,  kEuTypeF, kEuFileGrf, 15, kEuTypeF, kEuFileGrf, 19, kEuTypeF),
-        eu_send(kEuExec8, 0, 0, kSfidDataPort, 6u, 0u, kDpRtWriteSimd8, true),
-    };
-    write_kernel(d, kStKernelWm2Mul2x, wm2_mul2x, sizeof(wm2_mul2x) / sizeof(wm2_mul2x[0]));
-
-    // Suppress unused constant warnings while documenting full ISA primitives
-    (void)kEuExec1;
-    (void)kEuExec4;
-    (void)kEuOpLine;
-
+    // Pre-build barycentric plane-equation SF kernels for 1 (color+spec), 2 (+uv0), and 3 (+uv1) attributes.
+    emit_sf_barycentric_kernel(d, kStKernelSf0, 1u);
+    emit_sf_barycentric_kernel(d, kStKernelSf1, 2u);
+    emit_sf_barycentric_kernel(d, kStKernelSf2, 3u);
     d->kernels_uploaded = true;
+}
+
+// Dynamically compile a Gen4 (line+mac) or Gen4.5 (pln) SIMD8 WM fragment kernel into kStKernelWmDyn.
+void i965_compile_wm_kernel(I965Dev* d, uint32_t tex_count, uint32_t tex1_flags) {
+    const uint32_t st = d->state_flags;
+    const bool t0_add    = (st & abi::k3dStateTexAdd) != 0u;
+    const bool t0_mod2x  = !t0_add && ((st & abi::k3dStateTexMod2x) != 0u);
+    const bool t1_decal  = (tex_count >= 2u) && ((tex1_flags & abi::kDualTex1Decal) != 0u);
+    const bool t1_add    = (tex_count >= 2u) && !t1_decal && ((tex1_flags & abi::kDualTex1Add) != 0u);
+    const bool t1_mod2x  = (tex_count >= 2u) && !t1_decal && !t1_add && ((tex1_flags & abi::kDualTex1Mod2x) != 0u);
+    const bool color_sum = (st & abi::k3dStateColorSum) != 0u;
+    const bool fog       = d->fog_enabled;
+
+    const uint32_t key = (tex_count & 3u) |
+                         (t0_add ? (1u << 2) : 0u) |
+                         (t0_mod2x ? (1u << 3) : 0u) |
+                         (t1_decal ? (1u << 4) : 0u) |
+                         (t1_add ? (1u << 5) : 0u) |
+                         (t1_mod2x ? (1u << 6) : 0u) |
+                         (color_sum ? (1u << 7) : 0u) |
+                         (fog ? (1u << 8) : 0u);
+    if (d->last_wm_key == key) return;
+
+    // Gen4/Gen4.5 Data Port Render Target Write SIMD8 & Sampler SIMD8 descriptors
+    const uint32_t kDpRtWriteSimd8 = (0u << 0) | (0x08u << 8) | (0x0Cu << 12);
+    const uint32_t kSamplerSimd8T0 = (1u << 0) | (0u << 8) | (0u << 12);
+    const uint32_t kSamplerSimd8T1 = (2u << 0) | (1u << 8) | (0u << 12);
+
+    EuProg p{};
+    // Copy r0 header to m0
+    p.emit(eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u));
+
+    // Interpolate primary RGBA -> r8..r11 (SF coeffs at r3..r6, xy deltas at r1, CURBE constants at r2)
+    for (uint32_t c = 0; c < 4u; ++c) {
+        p.emit_interp(d->gen, kEuFileGrf, 8u + c, 3u + c, 1u);
+    }
+
+    // Working color starts in r8..r11
+    if (tex_count >= 1u) {
+        // Sample TMU0 -> r12..r15
+        p.emit_interp(d->gen, kEuFileMrf, 1, 7u, 1u); // U0
+        p.emit_interp(d->gen, kEuFileMrf, 2, 8u, 1u); // V0
+        p.emit(eu_send(kEuExec8, 12, 0, kSfidSampler, 3u, 4u, kSamplerSimd8T0, false));
+        if (t0_add) {
+            for (uint32_t c = 0; c < 3u; ++c)
+                p.emit(eu_op2(kEuOpAdd, kEuExec8, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 12u + c, kEuTypeF, 0u, false, true));
+            p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 11u, kEuTypeF, kEuFileGrf, 11u, kEuTypeF, kEuFileGrf, 15u, kEuTypeF));
+        } else if (t0_mod2x) {
+            for (uint32_t c = 0; c < 4u; ++c)
+                p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 12u + c, kEuTypeF));
+            for (uint32_t c = 0; c < 3u; ++c)
+                p.emit(eu_op2(kEuOpAdd, kEuExec8, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, 0u, false, true));
+        } else {
+            for (uint32_t c = 0; c < 4u; ++c)
+                p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 12u + c, kEuTypeF));
+        }
+    }
+
+    if (tex_count >= 2u) {
+        // Sample TMU1 -> r16..r19
+        p.emit_interp(d->gen, kEuFileMrf, 1, 9u,  1u); // U1
+        p.emit_interp(d->gen, kEuFileMrf, 2, 10u, 1u); // V1
+        p.emit(eu_send(kEuExec8, 16, 0, kSfidSampler, 3u, 4u, kSamplerSimd8T1, false));
+        if (t1_decal) {
+            // GL_DECAL: rgb = r8 + r19 * (r16 - r8)
+            for (uint32_t c = 0; c < 3u; ++c) {
+                p.emit(eu_op2(kEuOpAdd, kEuExec8, kEuFileGrf, 20u + c, kEuTypeF, kEuFileGrf, 16u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, 0u, true));
+                p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 20u + c, kEuTypeF, kEuFileGrf, 20u + c, kEuTypeF, kEuFileGrf, 19u, kEuTypeF));
+                p.emit(eu_op2(kEuOpAdd, kEuExec8, kEuFileGrf, 8u + c,  kEuTypeF, kEuFileGrf, 8u + c,  kEuTypeF, kEuFileGrf, 20u + c, kEuTypeF, 0u, false, true));
+            }
+        } else if (t1_add) {
+            for (uint32_t c = 0; c < 3u; ++c)
+                p.emit(eu_op2(kEuOpAdd, kEuExec8, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 16u + c, kEuTypeF, 0u, false, true));
+            p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 11u, kEuTypeF, kEuFileGrf, 11u, kEuTypeF, kEuFileGrf, 19u, kEuTypeF));
+        } else if (t1_mod2x) {
+            p.emit(eu_mov_imm_f(kEuExec8, kEuFileGrf, 20u, 2.0f));
+            for (uint32_t c = 0; c < 4u; ++c)
+                p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 16u + c, kEuTypeF));
+            for (uint32_t c = 0; c < 3u; ++c)
+                p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 20u, kEuTypeF, 0u, false, true));
+        } else {
+            for (uint32_t c = 0; c < 4u; ++c)
+                p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 16u + c, kEuTypeF));
+        }
+    }
+
+    if (color_sum) {
+        // GL 1.4 secondary specular color RGB addition from SF attr r11..r13
+        for (uint32_t c = 0; c < 3u; ++c) {
+            p.emit_interp(d->gen, kEuFileGrf, 20u + c, 11u + c, 1u);
+            p.emit(eu_op2(kEuOpAdd, kEuExec8, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 20u + c, kEuTypeF, 0u, false, true));
+        }
+    }
+
+    if (fog) {
+        // Linear fog blend using CURBE fog RGB (r2) and interpolated fog factor (r14 -> r23)
+        p.emit_interp(d->gen, kEuFileGrf, 23u, 14u, 1u);
+        for (uint32_t c = 0; c < 3u; ++c) {
+            p.emit(eu_op2(kEuOpAdd, kEuExec8, kEuFileGrf, 20u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, kEuFileGrf, 2u, kEuTypeF, 0u, true));
+            p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 20u + c, kEuTypeF, kEuFileGrf, 20u + c, kEuTypeF, kEuFileGrf, 23u, kEuTypeF));
+            p.emit(eu_op2(kEuOpAdd, kEuExec8, kEuFileGrf, 8u + c,  kEuTypeF, kEuFileGrf, 2u, kEuTypeF, kEuFileGrf, 20u + c, kEuTypeF, 0u, false, true));
+        }
+    }
+
+    // Move final RGBA r8..r11 into m2..m5 and emit Render Target Write + EOT
+    for (uint32_t c = 0; c < 4u; ++c) {
+        p.emit(eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 2u + c, kEuTypeF, kEuFileGrf, 8u + c, kEuTypeF, 0, 0, 0));
+    }
+    p.emit(eu_send(kEuExec8, 0, 0, kSfidDataPort, 6u, 0u, kDpRtWriteSimd8, true));
+
+    write_kernel(d, kStKernelWmDyn, p.insns, p.count);
+    d->last_wm_key = key;
 }
 
 // --- Primary Ring Buffer (PRB0) Management ---
@@ -583,6 +663,11 @@ bool i965_ring_init(I965Dev* d) {
     d->ring_ready = true;
     d->pipeline_inited = false;
     d->state_dirty = true;
+    d->last_wm_key = 0xFFFFFFFFu;
+    d->last_fog_rgb = 0xFFFFFFFFu;
+    d->last_dst_off = 0xFFFFFFFFu;
+    d->last_z_off = 0xFFFFFFFFu;
+    d->last_engine = 0u;
     return true;
 }
 
@@ -833,6 +918,7 @@ bool i965_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     i965_ring_emit(d, dst_vram_off);
     i965_ring_emit(d, rgb);
     i965_ring_commit(d);
+    d->last_engine = 1u;
     return true;
 }
 
@@ -853,6 +939,7 @@ bool i965_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
     i965_ring_emit(d, pitch_bytes & 0xFFFFu);
     i965_ring_emit(d, src_vram_off);
     i965_ring_commit(d);
+    d->last_engine = 1u;
     return true;
 }
 
@@ -906,6 +993,7 @@ bool i965_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     i965_ring_emit(d, z_vram_off);
     i965_ring_emit(d, fill);
     i965_ring_commit(d);
+    d->last_engine = 1u;
     return true;
 }
 
@@ -981,15 +1069,16 @@ void write_surface_state(I965Dev* d, uint32_t pool_off, uint32_t gtt_addr,
     s[5] = 0u;
 }
 
-void write_sampler_state(I965Dev* d, uint32_t pool_off, bool filter_linear,
+void write_sampler_state(I965Dev* d, uint32_t pool_off, bool filter_linear, bool mip_en,
                          bool clamp_u, bool clamp_v, bool mirror_u, bool mirror_v) {
     auto* s = reinterpret_cast<volatile uint32_t*>(d->state_va + pool_off);
     const uint32_t filter = filter_linear ? 1u : 0u; // 0 = NEAREST, 1 = LINEAR
+    const uint32_t mip_f  = mip_en ? (filter_linear ? 3u : 1u) : 0u; // 0=NONE, 1=NEAREST, 3=LINEAR
     const uint32_t wrap_u = clamp_u ? 1u : (mirror_u ? 2u : 0u);
     const uint32_t wrap_v = clamp_v ? 1u : (mirror_v ? 2u : 0u);
     // Gen4 SAMPLER_STATE (4 dwords)
-    s[0] = (filter << 17) | (filter << 14) | (0u << 27); // mag/min filter, mip=NONE
-    s[1] = (wrap_u << 6) | (wrap_v << 3) | 0u;           // TCX/TCY/TCZ address control
+    s[0] = (filter << 17) | (filter << 14) | (mip_f << 12); // mag/min/mip filter
+    s[1] = (wrap_u << 6) | (wrap_v << 3) | 0u;              // TCX/TCY/TCZ address control
     s[2] = d->state_gtt_off + kStBorderColor;
     s[3] = 0u;
 }
@@ -1022,15 +1111,29 @@ void i965_build_pipeline_states(I965Dev* d, uint32_t dst_vram_off, uint32_t pitc
 
     const bool filter0 = (d->state_flags & abi::k3dStateTexFilterLin) != 0u;
     const bool filter1 = (tex1_flags & abi::kDualTex1FilterLin) != 0u || filter0;
-    write_sampler_state(d, kStSampler0, filter0,
+    const bool mip0 = ((d->state_flags & abi::k3dStateTexMipmap) != 0u) && (d->tex_mips[0] > 1u);
+    const bool mip1 = ((tex1_flags & abi::kDualTex1Mipmap) != 0u) && (d->tex_mips[1] > 1u);
+    write_sampler_state(d, kStSampler0, filter0, mip0,
                         (d->state_flags & abi::k3dStateTexClampU) != 0u,
                         (d->state_flags & abi::k3dStateTexClampV) != 0u,
                         (d->state_flags & abi::k3dStateTexMirrorU) != 0u,
                         (d->state_flags & abi::k3dStateTexMirrorV) != 0u);
-    write_sampler_state(d, kStSampler1, filter1,
+    write_sampler_state(d, kStSampler1, filter1, mip1,
                         (tex1_flags & abi::kDualTex1ClampU) != 0u,
                         (tex1_flags & abi::kDualTex1ClampV) != 0u,
                         false, false);
+
+    // Update CURBE constants (fog RGB + 1.0 + 2.0) when fog color changes
+    if (d->last_fog_rgb != d->fog_rgb) {
+        auto* cb = reinterpret_cast<volatile uint32_t*>(d->state_va + kStCurbeData);
+        cb[0] = f2u(static_cast<float>((d->fog_rgb >> 16) & 0xFFu) * (1.0f / 255.0f));
+        cb[1] = f2u(static_cast<float>((d->fog_rgb >> 8) & 0xFFu) * (1.0f / 255.0f));
+        cb[2] = f2u(static_cast<float>(d->fog_rgb & 0xFFu) * (1.0f / 255.0f));
+        cb[3] = f2u(1.0f);
+        cb[4] = f2u(2.0f);
+        for (uint32_t i = 5u; i < 16u; ++i) cb[i] = 0u;
+        d->last_fog_rgb = d->fog_rgb;
+    }
 
     auto* vp = reinterpret_cast<volatile uint32_t*>(d->state_va + kStCcViewport);
     vp[0] = f2u(0.0f);
@@ -1110,14 +1213,23 @@ void i965_build_pipeline_states(I965Dev* d, uint32_t dst_vram_off, uint32_t pitc
     // WM Unit State (8 dwords)
     auto* wm = reinterpret_cast<volatile uint32_t*>(d->state_va + kStWmState);
     for (uint32_t i = 0; i < 8u; ++i) wm[i] = 0u;
-    uint32_t wm_kernel = kStKernelWm0;
-    if (tex_count == 1u) wm_kernel = kStKernelWm1;
-    else if (tex_count >= 2u) {
-        wm_kernel = ((tex1_flags & abi::kDualTex1Mod2x) != 0u) ? kStKernelWm2Mul2x : kStKernelWm2;
+    uint32_t wm_kernel = kStKernelWmDyn;
+    bool custom_wm = false;
+    if (d->bound_fs_id != 0u) {
+        for (size_t i = 0; i < kMaxI965Shaders; ++i) {
+            if (d->shader_valid[i] && d->shader_ids[i] == d->bound_fs_id) {
+                wm_kernel = kStKernelTgsiBase + static_cast<uint32_t>(i) * kStKernelTgsiSize;
+                custom_wm = true;
+                break;
+            }
+        }
     }
-    wm[0] = (d->state_gtt_off + wm_kernel) | (3u << 1); // grf_reg_count = 3 (4 blocks = 64 GRFs)
+    if (!custom_wm) {
+        i965_compile_wm_kernel(d, tex_count, tex1_flags);
+    }
+    wm[0] = (d->state_gtt_off + wm_kernel) | (3u << 1); // grf_reg_count = 3 (64 GRFs)
     wm[1] = (3u << 18);                                 // binding_table_entry_count = 3
-    wm[3] = (1u << 18) | (urb_read_len << 11);          // dispatch_grf_start_reg = 1
+    wm[3] = (1u << 18) | (urb_read_len << 11) | (1u << 0); // dispatch_grf_start=1, curbe_read_len=1
     wm[4] = (d->state_gtt_off + kStSampler0) | (tex_count << 27);
     wm[5] = (31u << 25) | (1u << 19) | (1u << 0);       // max_threads=32, thread_dispatch_enable, SIMD8_dispatch
     wm[6] = (tex_count + 1u) << 20;                     // num_sf_outputs
@@ -1128,105 +1240,134 @@ void i965_emit_3d_pipeline(I965Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
                            uint32_t tex_count, uint32_t tex0_off, uint32_t tex0_w, uint32_t tex0_h,
                            uint32_t tex1_off, uint32_t tex1_w, uint32_t tex1_h,
                            uint32_t tex1_flags, uint32_t vb_off, uint32_t vtx_stride_bytes) {
-    i965_build_pipeline_states(d, dst_vram_off, pitch_px, z_vram_off, z_write,
-                               tex_count, tex0_off, tex0_w, tex0_h, tex1_off, tex1_w, tex1_h, tex1_flags);
+    const bool full_setup = !d->pipeline_inited || d->last_engine != 2u;
+    const bool state_changed = full_setup || d->state_dirty ||
+                               d->last_dst_off != dst_vram_off ||
+                               d->last_z_off != z_vram_off ||
+                               d->last_pitch != pitch_px ||
+                               d->last_tex_count != tex_count ||
+                               (tex_count >= 1u && d->last_tex0_off != tex0_off) ||
+                               (tex_count >= 2u && d->last_tex1_off != tex1_off);
 
-    // 1. PIPELINE_SELECT (3D)
-    i965_ring_emit(d, (d->gen == I965Gen::kGen45) ? kCmdPipelineSelectGen45 : kCmdPipelineSelectGen4);
-
-    // 2. STATE_BASE_ADDRESS (6 dwords)
-    i965_ring_emit(d, kCmdStateBaseAddress);
-    i965_ring_emit(d, d->state_gtt_off | 1u); // General State Base
-    i965_ring_emit(d, d->state_gtt_off | 1u); // Surface State Base
-    i965_ring_emit(d, d->state_gtt_off | 1u); // Indirect Object Base
-    i965_ring_emit(d, 0xFFFFF001u);           // General State Upper Bound
-    i965_ring_emit(d, 0xFFFFF001u);           // Indirect Object Upper Bound
-
-    // 3. STATE_SIP (2 dwords)
-    i965_ring_emit(d, kCmdStateSip);
-    i965_ring_emit(d, 0u);
-
-    // 4. URB_FENCE & CS_URB_STATE (Gen4 = 256 URB entries, Gen4.5 = 384 URB entries)
-    const uint32_t urb_vs = 64u, urb_gs = 64u, urb_clp = 64u, urb_sf = 192u, urb_cs = 256u;
-    i965_ring_emit(d, kCmdUrbFence | (1u << 13) | (1u << 12) | (1u << 11) | (1u << 10) | (1u << 9));
-    i965_ring_emit(d, (urb_clp << 20) | (urb_gs << 10) | urb_vs);
-    i965_ring_emit(d, (urb_cs << 10) | urb_sf);
-    i965_ring_emit(d, kCmdCsUrbState);
-    i965_ring_emit(d, (1u << 4) | 0u);
-
-    // 5. 3DSTATE_PIPELINED_POINTERS (7 dwords)
-    i965_ring_emit(d, kCmdPipelinedPointers);
-    i965_ring_emit(d, d->state_gtt_off + kStVsState);
-    i965_ring_emit(d, 0u); // GS disabled
-    i965_ring_emit(d, 0u); // CLIP disabled
-    i965_ring_emit(d, d->state_gtt_off + kStSfState);
-    i965_ring_emit(d, d->state_gtt_off + kStWmState);
-    i965_ring_emit(d, d->state_gtt_off + kStCcState);
-
-    // 6. 3DSTATE_BINDING_TABLE_POINTERS (6 dwords)
-    i965_ring_emit(d, kCmdBindingTablePtrs);
-    i965_ring_emit(d, 0u); // VS
-    i965_ring_emit(d, 0u); // GS
-    i965_ring_emit(d, 0u); // CLIP
-    i965_ring_emit(d, 0u); // SF
-    i965_ring_emit(d, kStBindTable); // WM
-
-    // 7. 3DSTATE_DEPTH_BUFFER
-    const bool use_z = (z_vram_off != 0xFFFFFFFFu);
-    const uint32_t z_fmt = d->z24s8 ? kDepthFmtD24UnormS8Uint : kDepthFmtD16Unorm;
-    const uint32_t z_pitch = pitch_px * (d->z24s8 ? 4u : 2u);
-    const uint32_t rt_h = (d->base.height > 0u) ? d->base.height : 768u;
-    i965_ring_emit(d, (d->gen == I965Gen::kGen45) ? kCmdDepthBufferGen45 : kCmdDepthBufferGen4);
-    i965_ring_emit(d, (use_z ? (1u << 29) : (7u << 29)) | (z_fmt << 18) | ((z_pitch - 1u) & 0x1FFFFu));
-    i965_ring_emit(d, use_z ? z_vram_off : 0u);
-    i965_ring_emit(d, (((rt_h - 1u) & 0x1FFFu) << 19) | (((pitch_px - 1u) & 0x1FFFu) << 6));
-    i965_ring_emit(d, 0u);
-    if (d->gen == I965Gen::kGen45) i965_ring_emit(d, 0u);
-
-    // 8. 3DSTATE_DRAWING_RECTANGLE (4 dwords — integrates scissor rect)
-    uint32_t min_x = 0u, min_y = 0u;
-    uint32_t max_x = (pitch_px > 0u) ? (pitch_px - 1u) : 1023u;
-    uint32_t max_y = (rt_h > 0u) ? (rt_h - 1u) : 767u;
-    if ((d->state_flags & abi::k3dStateScissor) != 0u && d->scissor_w > 0u && d->scissor_h > 0u) {
-        min_x = d->scissor_x;
-        min_y = d->scissor_y;
-        max_x = d->scissor_x + d->scissor_w - 1u;
-        max_y = d->scissor_y + d->scissor_h - 1u;
+    if (state_changed) {
+        i965_build_pipeline_states(d, dst_vram_off, pitch_px, z_vram_off, z_write,
+                                   tex_count, tex0_off, tex0_w, tex0_h, tex1_off, tex1_w, tex1_h, tex1_flags);
     }
-    i965_ring_emit(d, kCmdDrawingRectangle);
-    i965_ring_emit(d, ((min_y & 0xFFFFu) << 16) | (min_x & 0xFFFFu));
-    i965_ring_emit(d, ((max_y & 0xFFFFu) << 16) | (max_x & 0xFFFFu));
-    i965_ring_emit(d, 0u); // Drawing origin (0, 0)
 
-    // 9. 3DSTATE_VERTEX_BUFFERS (5 dwords)
+    if (full_setup) {
+        if (d->last_engine == 1u) i965_ring_emit(d, kMiFlush);
+        // 1. PIPELINE_SELECT (3D)
+        i965_ring_emit(d, (d->gen == I965Gen::kGen45) ? kCmdPipelineSelectGen45 : kCmdPipelineSelectGen4);
+
+        // 2. STATE_BASE_ADDRESS (6 dwords)
+        i965_ring_emit(d, kCmdStateBaseAddress);
+        i965_ring_emit(d, d->state_gtt_off | 1u); // General State Base
+        i965_ring_emit(d, d->state_gtt_off | 1u); // Surface State Base
+        i965_ring_emit(d, d->state_gtt_off | 1u); // Indirect Object Base
+        i965_ring_emit(d, 0xFFFFF001u);           // General State Upper Bound
+        i965_ring_emit(d, 0xFFFFF001u);           // Indirect Object Upper Bound
+
+        // 3. STATE_SIP (2 dwords)
+        i965_ring_emit(d, kCmdStateSip);
+        i965_ring_emit(d, 0u);
+
+        // 4. URB_FENCE & CS_URB_STATE (Gen4 = 256 URB entries, Gen4.5 = 384 URB entries)
+        const uint32_t urb_vs = 64u, urb_gs = 64u, urb_clp = 64u, urb_sf = 192u, urb_cs = 256u;
+        i965_ring_emit(d, kCmdUrbFence | (1u << 13) | (1u << 12) | (1u << 11) | (1u << 10) | (1u << 9));
+        i965_ring_emit(d, (urb_clp << 20) | (urb_gs << 10) | urb_vs);
+        i965_ring_emit(d, (urb_cs << 10) | urb_sf);
+        i965_ring_emit(d, kCmdCsUrbState);
+        i965_ring_emit(d, (1u << 4) | 0u);
+    }
+
+    if (state_changed) {
+        // Upload CURBE constant buffer (fog color + constants)
+        i965_ring_emit(d, kCmdConstantBuffer | (1u << 8));
+        i965_ring_emit(d, (d->state_gtt_off + kStCurbeData) | 0u); // 1 x 64B chunk
+
+        // 5. 3DSTATE_PIPELINED_POINTERS (7 dwords)
+        i965_ring_emit(d, kCmdPipelinedPointers);
+        i965_ring_emit(d, d->state_gtt_off + kStVsState);
+        i965_ring_emit(d, 0u); // GS disabled
+        i965_ring_emit(d, 0u); // CLIP disabled
+        i965_ring_emit(d, d->state_gtt_off + kStSfState);
+        i965_ring_emit(d, d->state_gtt_off + kStWmState);
+        i965_ring_emit(d, d->state_gtt_off + kStCcState);
+
+        // 6. 3DSTATE_BINDING_TABLE_POINTERS (6 dwords)
+        i965_ring_emit(d, kCmdBindingTablePtrs);
+        i965_ring_emit(d, 0u);
+        i965_ring_emit(d, 0u);
+        i965_ring_emit(d, 0u);
+        i965_ring_emit(d, 0u);
+        i965_ring_emit(d, kStBindTable);
+
+        // 7. 3DSTATE_DEPTH_BUFFER
+        const bool use_z = (z_vram_off != 0xFFFFFFFFu);
+        const uint32_t z_fmt = d->z24s8 ? kDepthFmtD24UnormS8Uint : kDepthFmtD16Unorm;
+        const uint32_t z_pitch = pitch_px * (d->z24s8 ? 4u : 2u);
+        const uint32_t rt_h = (d->base.height > 0u) ? d->base.height : 768u;
+        i965_ring_emit(d, (d->gen == I965Gen::kGen45) ? kCmdDepthBufferGen45 : kCmdDepthBufferGen4);
+        i965_ring_emit(d, (use_z ? (1u << 29) : (7u << 29)) | (z_fmt << 18) | ((z_pitch - 1u) & 0x1FFFFu));
+        i965_ring_emit(d, use_z ? z_vram_off : 0u);
+        i965_ring_emit(d, (((rt_h - 1u) & 0x1FFFu) << 19) | (((pitch_px - 1u) & 0x1FFFu) << 6));
+        i965_ring_emit(d, 0u);
+        if (d->gen == I965Gen::kGen45) i965_ring_emit(d, 0u);
+
+        // 8. 3DSTATE_DRAWING_RECTANGLE (4 dwords — integrates scissor rect)
+        uint32_t min_x = 0u, min_y = 0u;
+        uint32_t max_x = (pitch_px > 0u) ? (pitch_px - 1u) : 1023u;
+        uint32_t max_y = (rt_h > 0u) ? (rt_h - 1u) : 767u;
+        if ((d->state_flags & abi::k3dStateScissor) != 0u && d->scissor_w > 0u && d->scissor_h > 0u) {
+            min_x = d->scissor_x;
+            min_y = d->scissor_y;
+            max_x = d->scissor_x + d->scissor_w - 1u;
+            max_y = d->scissor_y + d->scissor_h - 1u;
+        }
+        i965_ring_emit(d, kCmdDrawingRectangle);
+        i965_ring_emit(d, ((min_y & 0xFFFFu) << 16) | (min_x & 0xFFFFu));
+        i965_ring_emit(d, ((max_y & 0xFFFFu) << 16) | (max_x & 0xFFFFu));
+        i965_ring_emit(d, 0u);
+
+        // 10. 3DSTATE_VERTEX_ELEMENTS (XYZW + RGBA + Spec/Fog + optional UV0 + optional UV1)
+        const uint32_t num_elems = 3u + tex_count;
+        i965_ring_emit(d, kCmdVertexElements | ((2u * num_elems - 1u) & 0xFFu));
+        // Elem 0: XYZW (offset 0, R32G32B32A32_FLOAT)
+        i965_ring_emit(d, (0u << 27) | (1u << 26) | (kSurfFmtR32G32B32A32F << 16) | 0u);
+        i965_ring_emit(d, (1u << 28) | (1u << 24) | (1u << 20) | (1u << 16));
+        // Elem 1: Diffuse Color (offset 16, B8G8R8A8_UNORM)
+        i965_ring_emit(d, (0u << 27) | (1u << 26) | (kSurfFmtB8G8R8A8Unorm << 16) | 16u);
+        i965_ring_emit(d, (1u << 28) | (1u << 24) | (1u << 20) | (1u << 16));
+        // Elem 2: Specular RGB + Fog Alpha (offset 20, B8G8R8A8_UNORM)
+        i965_ring_emit(d, (0u << 27) | (1u << 26) | (kSurfFmtB8G8R8A8Unorm << 16) | 20u);
+        i965_ring_emit(d, (1u << 28) | (1u << 24) | (1u << 20) | (1u << 16));
+        if (tex_count >= 1u) {
+            i965_ring_emit(d, (0u << 27) | (1u << 26) | (kSurfFmtR32G32F << 16) | 24u);
+            i965_ring_emit(d, (1u << 28) | (1u << 24) | (2u << 20) | (3u << 16));
+        }
+        if (tex_count >= 2u) {
+            i965_ring_emit(d, (0u << 27) | (1u << 26) | (kSurfFmtR32G32F << 16) | 32u);
+            i965_ring_emit(d, (1u << 28) | (1u << 24) | (2u << 20) | (3u << 16));
+        }
+
+        d->last_dst_off   = dst_vram_off;
+        d->last_z_off     = z_vram_off;
+        d->last_pitch     = pitch_px;
+        d->last_tex_count = tex_count;
+        d->last_tex0_off  = tex0_off;
+        d->last_tex1_off  = tex1_off;
+    }
+
+    // 9. 3DSTATE_VERTEX_BUFFERS (always updated for new VB offset)
     i965_ring_emit(d, kCmdVertexBuffers);
-    i965_ring_emit(d, (0u << 27) | (vtx_stride_bytes & 0x7FFu)); // VB0, vertexdata, stride
+    i965_ring_emit(d, (0u << 27) | (vtx_stride_bytes & 0x7FFu));
     i965_ring_emit(d, vb_off);
     i965_ring_emit(d, d->vb_gtt_off + kVbPoolBytes - 1u);
     i965_ring_emit(d, 0u);
 
-    // 10. 3DSTATE_VERTEX_ELEMENTS (XYZW + RGBA + optional UV0 + optional UV1)
-    const uint32_t num_elems = 2u + tex_count;
-    i965_ring_emit(d, kCmdVertexElements | ((2u * num_elems - 1u) & 0xFFu));
-    // Elem 0: XYZW (offset 0, R32G32B32A32_FLOAT)
-    i965_ring_emit(d, (0u << 27) | (1u << 26) | (kSurfFmtR32G32B32A32F << 16) | 0u);
-    i965_ring_emit(d, (1u << 28) | (1u << 24) | (1u << 20) | (1u << 16));
-    // Elem 1: Color (offset 16, B8G8R8A8_UNORM)
-    i965_ring_emit(d, (0u << 27) | (1u << 26) | (kSurfFmtB8G8R8A8Unorm << 16) | 16u);
-    i965_ring_emit(d, (1u << 28) | (1u << 24) | (1u << 20) | (1u << 16));
-    if (tex_count >= 1u) {
-        // Elem 2: UV0 (offset 24, R32G32_FLOAT)
-        i965_ring_emit(d, (0u << 27) | (1u << 26) | (kSurfFmtR32G32F << 16) | 24u);
-        i965_ring_emit(d, (1u << 28) | (1u << 24) | (2u << 20) | (3u << 16)); // src, src, 0, 1
-    }
-    if (tex_count >= 2u) {
-        // Elem 3: UV1 (offset 32, R32G32_FLOAT)
-        i965_ring_emit(d, (0u << 27) | (1u << 26) | (kSurfFmtR32G32F << 16) | 32u);
-        i965_ring_emit(d, (1u << 28) | (1u << 24) | (2u << 20) | (3u << 16));
-    }
-
     d->pipeline_inited = true;
     d->state_dirty = false;
+    d->last_engine = 2u;
 }
 
 uint32_t i965_alloc_vb(I965Dev* d, uint32_t bytes, volatile uint32_t** out_cpu) {
@@ -1469,6 +1610,189 @@ bool i965_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t p
     return true;
 }
 
+bool i965_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                        uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                        const uint32_t* pixels) {
+    auto* d = reinterpret_cast<I965Dev*>(self);
+    if (!pixels || w == 0u || h == 0u || tex_w == 0u || tex_h == 0u) return false;
+    if (x + w > tex_w || y + h > tex_h) return false;
+    const size_t end_off = static_cast<size_t>(tex_vram_off) + static_cast<size_t>(tex_w) * tex_h * 4u;
+    if (end_off > d->base.vram_bytes) return false;
+
+    auto* dst = reinterpret_cast<volatile uint32_t*>(
+        reinterpret_cast<uintptr_t>(d->base.pixels) + tex_vram_off);
+    for (uint32_t row = 0; row < h; ++row) {
+        volatile uint32_t* drow = dst + (y + row) * tex_w + x;
+        const uint32_t* srow = pixels + row * w;
+        for (uint32_t col = 0; col < w; ++col) drow[col] = srow[col];
+    }
+    asm volatile("" ::: "memory");
+    if (d->ring_ready && d->last_engine == 2u && i965_ring_wait_space(d, 4u)) {
+        i965_ring_emit(d, kCmdPipeControl);
+        i965_ring_emit(d, (1u << 10) | (1u << 0)); // TC_FLUSH | DC_FLUSH
+        i965_ring_emit(d, 0u);
+        i965_ring_emit(d, 0u);
+        i965_ring_commit(d);
+    }
+    return true;
+}
+
+// Minimal TGSI Fragment Shader -> Intel Gen4/Gen4.5 SIMD8 WM EU compiler
+bool i965_tgsi_reg_base(const char* p, size_t len, uint32_t* out_file, uint32_t* out_grf, bool* out_neg) {
+    size_t i = 0;
+    while (i < len && (p[i] == ' ' || p[i] == '\t')) ++i;
+    bool neg = false;
+    if (i < len && p[i] == '-') { neg = true; ++i; }
+    auto match = [&](const char* k, size_t kl) -> bool {
+        if (i + kl > len) return false;
+        for (size_t j = 0; j < kl; ++j) if (p[i + j] != k[j]) return false;
+        i += kl;
+        return true;
+    };
+    uint32_t file = kEuFileGrf, base = 8u, idx = 0u;
+    if (match("OUT[", 4))       { file = kEuFileMrf; base = 2u; }
+    else if (match("TEMP[", 5)) { file = kEuFileGrf; base = 16u; }
+    else if (match("IN[", 3))   { file = kEuFileGrf; base = 8u; }
+    else if (match("CONST[", 6)){ file = kEuFileGrf; base = 2u; }
+    else if (match("SAMP[", 5)) { file = kEuFileImm; base = 0u; }
+    else return false;
+
+    while (i < len && p[i] >= '0' && p[i] <= '9') {
+        idx = idx * 10u + static_cast<uint32_t>(p[i++] - '0');
+    }
+    if (file == kEuFileGrf && base == 16u) base = 16u + (idx & 3u) * 4u;
+    else if (file == kEuFileGrf && base == 8u) base = (idx == 0u) ? 8u : 12u;
+    else if (file == kEuFileImm) base = idx & 1u;
+
+    if (out_file) *out_file = file;
+    if (out_grf)  *out_grf = base;
+    if (out_neg)  *out_neg = neg;
+    return true;
+}
+
+bool i965_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
+                           const char* tgsi, size_t len) {
+    auto* d = reinterpret_cast<I965Dev*>(self);
+    if (stage != 1u || shader_id == 0u || !tgsi || len == 0u || d->state_va == 0) return false;
+
+    const uint32_t kDpRtWriteSimd8 = (0u << 0) | (0x08u << 8) | (0x0Cu << 12);
+    EuProg p{};
+    p.emit(eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 0, kEuTypeUd, kEuFileGrf, 0, kEuTypeUd, 0, 0, 0, 1u));
+    // Interpolate IN[0] (RGBA) -> r8..r11 and IN[1] (UV0) -> r12..r13
+    for (uint32_t c = 0; c < 4u; ++c) p.emit_interp(d->gen, kEuFileGrf, 8u + c, 3u + c, 1u);
+    p.emit_interp(d->gen, kEuFileGrf, 12u, 7u, 1u);
+    p.emit_interp(d->gen, kEuFileGrf, 13u, 8u, 1u);
+
+    size_t pos = 0;
+    uint32_t emitted = 0u;
+    while (pos < len && p.count < 88u) {
+        size_t nl = pos;
+        while (nl < len && tgsi[nl] != '\n') ++nl;
+        const char* ln = tgsi + pos;
+        size_t ll = nl - pos;
+        pos = (nl < len) ? (nl + 1u) : len;
+        while (ll > 0u && (ln[0] == ' ' || ln[0] == '\t')) { ++ln; --ll; }
+        if (ll < 3u) continue;
+
+        auto op_is = [&](const char* op, size_t ol) -> bool {
+            if (ll < ol) return false;
+            for (size_t j = 0; j < ol; ++j) if (ln[j] != op[j]) return false;
+            return (ll == ol || ln[ol] == ' ' || ln[ol] == '\t' || ln[ol] == '_');
+        };
+        uint32_t eu_op = 0xFFu;
+        bool is_sub = false, is_tex = false, is_mad = false;
+        if (op_is("MOV", 3))      eu_op = kEuOpMov;
+        else if (op_is("ADD", 3)) eu_op = kEuOpAdd;
+        else if (op_is("SUB", 3)) { eu_op = kEuOpAdd; is_sub = true; }
+        else if (op_is("MUL", 3)) eu_op = kEuOpMul;
+        else if (op_is("MAD", 3)) is_mad = true;
+        else if (op_is("DP3", 3)) eu_op = kEuOpDp3;
+        else if (op_is("DP4", 3)) eu_op = kEuOpDp4;
+        else if (op_is("TEX", 3)) is_tex = true;
+        else continue;
+
+        size_t sp = 0;
+        while (sp < ll && ln[sp] != ' ' && ln[sp] != '\t') ++sp;
+        const char* args = ln + sp;
+        size_t alen = ll - sp;
+        const char* tok[4]{};
+        size_t tlen[4]{};
+        uint32_t ntok = 0u;
+        size_t a = 0;
+        while (a < alen && ntok < 4u) {
+            size_t c = a;
+            while (c < alen && args[c] != ',') ++c;
+            tok[ntok] = args + a; tlen[ntok] = c - a; ++ntok;
+            a = (c < alen) ? (c + 1u) : alen;
+        }
+        if (is_tex && ntok >= 3u) {
+            uint32_t df = 0, dg = 0, cf = 0, cg = 0, sf = 0, sg = 0;
+            if (i965_tgsi_reg_base(tok[0], tlen[0], &df, &dg, nullptr) &&
+                i965_tgsi_reg_base(tok[1], tlen[1], &cf, &cg, nullptr) &&
+                i965_tgsi_reg_base(tok[2], tlen[2], &sf, &sg, nullptr)) {
+                const uint32_t sdesc = ((1u + sg) << 0) | (sg << 8);
+                p.emit(eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 1u, kEuTypeF, cf, cg, kEuTypeF, 0, 0, 0));
+                p.emit(eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, 2u, kEuTypeF, cf, cg + 1u, kEuTypeF, 0, 0, 0));
+                p.emit(eu_send(kEuExec8, (df == kEuFileGrf) ? dg : 28u, 0, kSfidSampler, 3u, 4u, sdesc, false));
+                if (df == kEuFileMrf) {
+                    for (uint32_t c = 0; c < 4u; ++c)
+                        p.emit(eu_op2(kEuOpMov, kEuExec8, kEuFileMrf, dg + c, kEuTypeF, kEuFileGrf, 28u + c, kEuTypeF, 0, 0, 0));
+                }
+                ++emitted;
+            }
+            continue;
+        }
+        if (is_mad && ntok >= 4u) {
+            uint32_t df = 0, dg = 0, f0 = 0, g0 = 0, f1 = 0, g1 = 0, f2 = 0, g2 = 0;
+            if (i965_tgsi_reg_base(tok[0], tlen[0], &df, &dg, nullptr) &&
+                i965_tgsi_reg_base(tok[1], tlen[1], &f0, &g0, nullptr) &&
+                i965_tgsi_reg_base(tok[2], tlen[2], &f1, &g1, nullptr) &&
+                i965_tgsi_reg_base(tok[3], tlen[3], &f2, &g2, nullptr)) {
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    p.emit(eu_op2(kEuOpMul, kEuExec8, kEuFileGrf, 28u + c, kEuTypeF, f0, g0 + c, kEuTypeF, f1, g1 + c, kEuTypeF));
+                    p.emit(eu_op2(kEuOpAdd, kEuExec8, df, dg + c, kEuTypeF, kEuFileGrf, 28u + c, kEuTypeF, f2, g2 + c, kEuTypeF));
+                }
+                ++emitted;
+            }
+            continue;
+        }
+        if (eu_op != 0xFFu && ntok >= 2u) {
+            uint32_t df = 0, dg = 0, f0 = 0, g0 = 0, f1 = kEuFileGrf, g1 = 0;
+            bool neg1 = false;
+            if (!i965_tgsi_reg_base(tok[0], tlen[0], &df, &dg, nullptr)) continue;
+            if (!i965_tgsi_reg_base(tok[1], tlen[1], &f0, &g0, nullptr)) continue;
+            if (ntok >= 3u) (void)i965_tgsi_reg_base(tok[2], tlen[2], &f1, &g1, &neg1);
+            for (uint32_t c = 0; c < 4u; ++c) {
+                p.emit(eu_op2(eu_op, kEuExec8, df, dg + c, kEuTypeF, f0, g0 + c, kEuTypeF,
+                              f1, g1 + c, kEuTypeF, 0u, is_sub ^ neg1));
+            }
+            ++emitted;
+        }
+    }
+    if (emitted == 0u) return false;
+    p.emit(eu_send(kEuExec8, 0, 0, kSfidDataPort, 6u, 0u, kDpRtWriteSimd8, true));
+
+    size_t slot = kMaxI965Shaders;
+    for (size_t i = 0; i < kMaxI965Shaders; ++i) {
+        if (d->shader_valid[i] && d->shader_ids[i] == shader_id) { slot = i; break; }
+        if (!d->shader_valid[i] && slot == kMaxI965Shaders) slot = i;
+    }
+    if (slot >= kMaxI965Shaders) slot = 0u;
+    d->shader_valid[slot] = true;
+    d->shader_ids[slot] = shader_id;
+    write_kernel(d, kStKernelTgsiBase + static_cast<uint32_t>(slot) * kStKernelTgsiSize, p.insns, p.count);
+    if (d->bound_fs_id == shader_id) d->state_dirty = true;
+    return true;
+}
+
+bool i965_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id) {
+    auto* d = reinterpret_cast<I965Dev*>(self);
+    if (stage != 1u) return false;
+    d->bound_fs_id = shader_id;
+    d->state_dirty = true;
+    return true;
+}
+
 const char* i965_chip_name(uint16_t dev_id, I965Gen* out_gen) {
     switch (dev_id) {
         case abi::kPciDevIntelI946GZ:
@@ -1552,12 +1876,15 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_draw_dual_tex_tris   = i965_hw_draw_dual_tex_tris;
     d.base.hw_draw_tex_tris_f      = i965_hw_draw_tex_tris_f;
     d.base.hw_draw_dual_tex_tris_f = i965_hw_draw_dual_tex_tris_f;
+    d.base.hw_upload_tex           = i965_hw_upload_tex;
     d.base.hw_set_3d_state         = i965_hw_set_3d_state;
     d.base.hw_set_alpha_func       = i965_hw_set_alpha_func;
     d.base.hw_set_fog              = i965_hw_set_fog;
     d.base.hw_set_stencil          = i965_hw_set_stencil;
     d.base.hw_set_z_format         = i965_hw_set_z_format;
     d.base.hw_set_tex_meta         = i965_hw_set_tex_meta;
+    d.base.hw_create_shader        = i965_hw_create_shader;
+    d.base.hw_bind_shader          = i965_hw_bind_shader;
     d.base.hw_cursor_set           = i965_hw_cursor_set;
     d.base.hw_cursor_move          = i965_hw_cursor_move;
 
