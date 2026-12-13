@@ -3646,7 +3646,10 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (t->owned_page_count + num_pages > kMaxTaskPages) {
         return abi::kErrNoMem;
     }
-    const hal::PhysAddr pa = g_pmm.alloc_contiguous(num_pages);
+    // op_flags == 2: 24-bit ISA DMA allocation (< 16 MiB, not crossing a 64 KiB boundary).
+    const hal::PhysAddr pa = (sqe.op_flags == 2)
+        ? g_pmm.alloc_contiguous_below(num_pages, 0x01000000u, 0x10000u)
+        : g_pmm.alloc_contiguous(num_pages);
     if (pa == 0) {
         return abi::kErrNoMem;
     }

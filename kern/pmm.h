@@ -24,6 +24,7 @@ public:
     void init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base = 0);
     hal::PhysAddr alloc_page();
     hal::PhysAddr alloc_contiguous(size_t num_pages);
+    hal::PhysAddr alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary = 0);
     void free_contiguous(hal::PhysAddr pa, size_t num_pages);
     void retain_page(hal::PhysAddr pa);
     uint16_t ref_count(hal::PhysAddr pa) const;

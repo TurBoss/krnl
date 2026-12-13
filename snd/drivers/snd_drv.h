@@ -35,5 +35,6 @@ constexpr size_t kMaxSndCards = 4;
 size_t  probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards);
 SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 SndDev* probe_usb_audio_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+SndDev* probe_sb16_isa(abi::IoRing& ring);
 
 } // namespace snd

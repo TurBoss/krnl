@@ -139,6 +139,41 @@ hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
     return 0;
 }
 
+hal::PhysAddr Pmm::alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary) {
+    if (!bitmap_ || num_pages == 0) return 0;
+    const size_t total_bytes = num_pages * kPageSize;
+    size_t run = 0, start = 0;
+    for (size_t idx = 0; idx < managed_pages_; ++idx) {
+        const hal::PhysAddr pa = base_addr_ + static_cast<hal::PhysAddr>(idx) * kPageSize;
+        if (pa + kPageSize > max_pa) break;
+        if (is_free(idx)) {
+            if (run == 0) start = idx;
+            ++run;
+            if (run == num_pages) {
+                const hal::PhysAddr s_pa = base_addr_ + static_cast<hal::PhysAddr>(start) * kPageSize;
+                const hal::PhysAddr bmask = static_cast<hal::PhysAddr>(boundary - 1u);
+                const bool crosses = (boundary > 0u) && ((boundary & (boundary - 1u)) == 0u) &&
+                    ((s_pa & ~bmask) != ((s_pa + total_bytes - 1u) & ~bmask));
+                if (crosses) {
+                    // Slide window forward by 1 page to avoid crossing the ISA DMA boundary.
+                    ++start;
+                    --run;
+                    continue;
+                }
+                for (size_t k = 0; k < num_pages; ++k) {
+                    set_used(start + k);
+                    refcnt_[start + k] = 1;
+                }
+                free_pages_ -= num_pages;
+                return s_pa;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    return 0;
+}
+
 void Pmm::free_contiguous(hal::PhysAddr pa, size_t num_pages) {
     for (size_t i = 0; i < num_pages; ++i) {
         free_page(pa + static_cast<hal::PhysAddr>(i) * kPageSize);

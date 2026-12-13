@@ -980,6 +980,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_probe.o \
 	$(USER_DIR)/snd_hda.o \
 	$(USER_DIR)/snd_usb_audio.o \
+	$(USER_DIR)/snd_sb16.o \
 	$(USER_DIR)/usb_core.o \
 	$(USER_DIR)/usb_ohci.o \
 	$(USER_DIR)/usb_uhci.o \
@@ -997,6 +998,10 @@ $(USER_DIR)/snd_hda.o: snd/drivers/hda/driver.cc snd/drivers/snd_drv.h include/a
 $(USER_DIR)/snd_usb_audio.o: snd/drivers/usb-audio/driver.cc snd/drivers/snd_drv.h usb/core/usb.h include/abi/audio.h include/abi/pci.h include/abi/endian.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -Iusb -c $< -o $@
+
+$(USER_DIR)/snd_sb16.o: snd/drivers/sb16/driver.cc snd/drivers/snd_drv.h include/abi/audio.h include/abi/endian.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
 $(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/drivers/snd_drv.h $(SND_DRV_OBJS) include/abi/audio.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
