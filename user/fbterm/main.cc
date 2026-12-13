@@ -880,6 +880,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     while (running) {
         poll_input_once();
+        if (sh_pid > 0) {
+            const int32_t wr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(sh_pid), 0, 0, 1u, 24));
+            if (wr != abi::kErrAgain) {
+                running = false;
+                break;
+            }
+        }
         int32_t sr = abi::kErrAgain;
         while (sr == abi::kErrAgain) {
             sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 15, 23));

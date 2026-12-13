@@ -5033,6 +5033,9 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         reap_task(*child);
         return code;
     }
+    if ((sqe.op_flags & 1u) != 0u) {
+        return abi::kErrAgain; // Non-blocking WNOHANG poll
+    }
     t->state = TaskState::kBlocked;
     t->blocked_wait_tid = static_cast<int32_t>(target_id);
     *should_resched = true;
