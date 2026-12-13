@@ -2741,7 +2741,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                                  "/ext2/bin/lspci", pcicap, sizeof(pcicap));
             const bool pci_ok = (pci_rc == 0 && pcicap[0] != '\0');
 
-            // 8. Disk-backed POSIX /ext2/bin/httpd + /ext2/bin/nc serving /ext2/etc/hello.txt + /ext2/etc/rc.
+            // 8. Fetch /etc/hello.txt from the disk-backed httpd and check the port in /ext2/etc/rc.
             bool srv_ok = false;
             const int32_t hpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/ext2/bin/httpd",
                                                    "/ext2/bin/httpd 8082 --once");
@@ -2756,7 +2756,7 @@ static const char* g_ctl_path = "/dev/consctl";
                 const int32_t rc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                     "/ext2/bin/cat /ext2/etc/rc", rccap, sizeof(rccap));
                 srv_ok = (nc_rc == 0 && hrc == 0 && rc_rc == 0 &&
-                          has_sub(httpcap, "HTTP/1.0 200 OK") &&
+                          has_sub(httpcap, "HTTP/1.0 200 OK") && has_sub(httpcap, "Content-Length: 27\r\n") &&
                           has_sub(httpcap, "hello from real Linux ext2!") &&
                           has_sub(rccap, "httpd_port=8082"));
             }
@@ -2911,17 +2911,20 @@ static const char* g_ctl_path = "/dev/consctl";
                 (void)unlink_retry(ring, kPerm);
                 const bool sync_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/sync",
                                                     "/ext2/bin/sync", nullptr, 0) == 0);
-                char df_out[128]{};
+                char df_out[192]{};
                 const bool df_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/df",
-                                                  "/ext2/bin/df", df_out, sizeof(df_out)) == 0 &&
-                                    str_contains(df_out, "blocks=") && str_contains(df_out, "inodes="));
+                                                  "/ext2/bin/df /ext2", df_out, sizeof(df_out)) == 0 &&
+                                    str_contains(df_out, "1K-blocks") && str_contains(df_out, "% /ext2") &&
+                                    exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/df",
+                                                  "/ext2/bin/df -i /ext2", df_out, sizeof(df_out)) == 0 &&
+                                    str_contains(df_out, "Inodes") && str_contains(df_out, "% /ext2"));
                 char if_out[128]{}, pg_out[128]{};
                 const bool net_tools_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ifconfig",
                                                          "/ext2/bin/ifconfig", if_out, sizeof(if_out)) == 0 &&
                                            str_contains(if_out, "ip=") &&
                                            exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ping",
                                                          "/ext2/bin/ping gateway", pg_out, sizeof(pg_out)) == 0 &&
-                                           str_contains(pg_out, "10.0.2.2"));
+                                           str_contains(pg_out, "10.0.2.2 icmp_echo_reply"));
                 bool sort_ok = false;
                 {
                     write_path(ring, shm_id, shm_buf, "/ext2/s.txt", "c\na\nb\na\n", false);
@@ -2939,8 +2942,9 @@ static const char* g_ctl_path = "/dev/consctl";
                 {
                     char ps_out[128]{};
                     const bool ps_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ps",
-                                                      "/ext2/bin/ps", ps_out, sizeof(ps_out)) == 0 &&
-                                        str_contains(ps_out, "#0 init"));
+                                                      "/ext2/bin/ps -p 0 -o comm --no-headers",
+                                                      ps_out, sizeof(ps_out)) == 0 &&
+                                        cmd_eq(ps_out, "init\n"));
                     static constexpr char kHMod[] = "hello";
                     const int32_t jpid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                                             reinterpret_cast<uintptr_t>(kHMod),
