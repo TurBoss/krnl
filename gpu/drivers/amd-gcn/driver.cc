@@ -111,6 +111,13 @@ constexpr uintptr_t kRegCpRb0RptrAddr           = 0xC10C;
 constexpr uintptr_t kRegCpRb0RptrAddrHi         = 0xC110;
 constexpr uintptr_t kRegCpRb0Wptr               = 0xC114;
 constexpr uintptr_t kRegCpRbVmid                = 0xC140;
+constexpr uintptr_t kRegCpPfpUcodeAddr          = 0xC150;
+constexpr uintptr_t kRegCpPfpUcodeData          = 0xC154;
+constexpr uintptr_t kRegCpCeUcodeAddr           = 0xC158;
+constexpr uintptr_t kRegCpCeUcodeData           = 0xC15C;
+constexpr uintptr_t kRegCpMeRamRaddr            = 0xC160;
+constexpr uintptr_t kRegCpMeRamWaddr            = 0xC164;
+constexpr uintptr_t kRegCpMeRamData             = 0xC168;
 constexpr uintptr_t kRegCikCpMeCntl             = 0xC1F4;
 
 constexpr uint32_t  kCpHaltMask                 = (1u << 26) | (1u << 27) | (1u << 28); // CE | PFP | ME
@@ -728,9 +735,196 @@ void gcn_emit_prim_type(GcnDev* d, uint32_t prim) {
     }
 }
 
-// Safe CP probe: only enables ring if CP microcode is already loaded & unhalted by BIOS/GOP
-// and responds to a bounded EOP probe fence. Never wedges bare-metal hardware lacking firmware.
-bool gcn_ring_probe_init(GcnDev* d) {
+// Modern AMDGPU firmware header (common_firmware_header + gfx_firmware_header_v1_0, little-endian)
+struct AmdgpuGfxFwHdr {
+    uint32_t size_bytes;
+    uint32_t header_size_bytes;
+    uint16_t header_version_major;
+    uint16_t header_version_minor;
+    uint16_t ip_version_major;
+    uint16_t ip_version_minor;
+    uint32_t ucode_version;
+    uint32_t ucode_size_bytes;
+    uint32_t ucode_array_offset_bytes;
+    uint32_t crc32;
+    uint32_t ucode_feature_version;
+    uint32_t jt_offset;
+    uint32_t jt_size;
+};
+static_assert(sizeof(AmdgpuGfxFwHdr) == 44, "AmdgpuGfxFwHdr must be 44 bytes");
+
+constexpr size_t kMaxFwBytes = 32u * 1024u;
+uint8_t g_fw_pfp_buf[kMaxFwBytes];
+uint8_t g_fw_ce_buf[kMaxFwBytes];
+uint8_t g_fw_me_buf[kMaxFwBytes];
+
+const char* gcn_chip_fw_prefix(uint16_t dev_id) {
+    if (dev_id >= 0x6780u && dev_id <= 0x679Fu) return "tahiti";
+    if (dev_id >= 0x6800u && dev_id <= 0x681Fu) return "pitcairn";
+    if (dev_id >= 0x6820u && dev_id <= 0x683Fu) return "verde";
+    if (dev_id >= 0x6600u && dev_id <= 0x661Fu) return "oland";
+    if (dev_id >= 0x6660u && dev_id <= 0x666Fu) return "hainan";
+    if (dev_id >= 0x6640u && dev_id <= 0x665Fu) return "bonaire";
+    if (dev_id >= 0x67A0u && dev_id <= 0x67BFu) return "hawaii";
+    if (dev_id >= 0x9830u && dev_id <= 0x983Fu) return "kabini";
+    if (dev_id >= 0x1304u && dev_id <= 0x131Du) return "kaveri";
+    if (dev_id >= 0x9850u && dev_id <= 0x985Fu) return "mullins";
+    if (dev_id >= 0x6900u && dev_id <= 0x690Fu) return "topaz";
+    if (dev_id >= 0x6920u && dev_id <= 0x693Fu) return "tonga";
+    if (dev_id == 0x7300u)                      return "fiji";
+    if (dev_id >= 0x9870u && dev_id <= 0x987Fu) return "carrizo";
+    if (dev_id == 0x98E4u)                      return "stoney";
+    if (dev_id >= 0x67C0u && dev_id <= 0x67DFu) return "polaris10";
+    if (dev_id >= 0x67E0u && dev_id <= 0x67FFu) return "polaris11";
+    if (dev_id >= 0x6980u && dev_id <= 0x699Fu) return "polaris12";
+    return nullptr;
+}
+
+bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
+                      const uint8_t* shm_buf, uint8_t* out, size_t max_bytes, size_t* out_len) {
+    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+    if (fd < 0) return false;
+    size_t pos = 0;
+    bool ok = true;
+    for (uint32_t iter = 0; iter < 64u && pos < max_bytes; ++iter) {
+        const size_t rem = max_bytes - pos;
+        const size_t chunk = (shm_id != 0u && shm_buf != nullptr)
+                                 ? ((rem > 2048u) ? 2048u : rem)
+                                 : ((rem > 64u) ? 64u : rem);
+        abi::Sqe sq{};
+        if (shm_id != 0u && shm_buf != nullptr) {
+            sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0,
+                               static_cast<uint32_t>(chunk), 0, 155);
+            sq.flags  = abi::kSqeFlagShm;
+            sq.aux[0] = shm_id;
+            sq.offset = 0;
+            sq.aux[1] = static_cast<uint64_t>(pos);
+        } else {
+            sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                               reinterpret_cast<uintptr_t>(out + pos),
+                               static_cast<uint32_t>(chunk), 0, 155);
+            sq.aux[1] = static_cast<uint64_t>(pos);
+        }
+        int32_t r = abi::kErrAgain;
+        for (uint32_t retry = 0; retry < 500u && r == abi::kErrAgain; ++retry) {
+            r = usr::ring_call(ring, sq);
+        }
+        if (r < 0) { ok = false; break; }
+        if (r == 0) break;
+        const size_t got = (static_cast<size_t>(r) < chunk) ? static_cast<size_t>(r) : chunk;
+        if (shm_id != 0u && shm_buf != nullptr) {
+            for (size_t i = 0; i < got; ++i) out[pos + i] = shm_buf[i];
+        }
+        pos += got;
+    }
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 155));
+    if (!ok || pos < sizeof(AmdgpuGfxFwHdr)) return false;
+    *out_len = pos;
+    return true;
+}
+
+bool gcn_load_fw_blob(abi::IoRing& ring, const char* chip, const char* part,
+                      uint32_t shm_id, const uint8_t* shm_buf,
+                      uint8_t* buf, size_t max_bytes,
+                      const uint32_t** out_dwords, uint32_t* out_count) {
+    static constexpr const char* kDirs[2] = {
+        "/nfs/firmware/amdgpu/",
+        "/lib/firmware/amdgpu/",
+    };
+    size_t len = 0;
+    bool loaded = false;
+    for (size_t di = 0; di < 2u; ++di) {
+        char path[96]{};
+        size_t p = 0;
+        p = usr::append_str(path, p, kDirs[di]);
+        p = usr::append_str(path, p, chip);
+        p = usr::append_str(path, p, "_");
+        p = usr::append_str(path, p, part);
+        p = usr::append_str(path, p, ".bin");
+        path[p] = '\0';
+        if (gcn_read_fw_file(ring, path, shm_id, shm_buf, buf, max_bytes, &len)) {
+            loaded = true;
+            break;
+        }
+    }
+    if (!loaded || len < sizeof(AmdgpuGfxFwHdr)) return false;
+    AmdgpuGfxFwHdr hdr{};
+    const auto* src = buf;
+    auto* dst = reinterpret_cast<uint8_t*>(&hdr);
+    for (size_t i = 0; i < sizeof(hdr); ++i) dst[i] = src[i];
+    const uint32_t total_sz  = abi::le32_to_cpu(hdr.size_bytes);
+    const uint32_t hdr_sz    = abi::le32_to_cpu(hdr.header_size_bytes);
+    const uint16_t hdr_maj   = abi::le16_to_cpu(hdr.header_version_major);
+    const uint32_t ucode_sz  = abi::le32_to_cpu(hdr.ucode_size_bytes);
+    const uint32_t ucode_off = abi::le32_to_cpu(hdr.ucode_array_offset_bytes);
+    if (total_sz != len || hdr_sz < sizeof(AmdgpuGfxFwHdr) || hdr_maj < 1u) return false;
+    if (ucode_sz == 0u || (ucode_sz & 3u) != 0u || (ucode_off & 3u) != 0u) return false;
+    if (ucode_off > len || ucode_sz > len - ucode_off) return false;
+    *out_dwords = reinterpret_cast<const uint32_t*>(buf + ucode_off);
+    *out_count  = ucode_sz / 4u;
+    return true;
+}
+
+bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
+    const char* chip = gcn_chip_fw_prefix(dev_id);
+    if (!chip) return false;
+
+    uint32_t shm_id = 0;
+    const uintptr_t shm_va = gcn_dma_va_base() + 0x10000u;
+    const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 154));
+    const uint8_t* shm_buf = nullptr;
+    if (sid > 0) {
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid),
+                                               shm_va, 4096u, 0, 154)) == 0) {
+            shm_id  = static_cast<uint32_t>(sid);
+            shm_buf = reinterpret_cast<const uint8_t*>(shm_va);
+        }
+    }
+
+    const uint32_t* pfp_dw = nullptr; uint32_t pfp_cnt = 0;
+    const uint32_t* ce_dw  = nullptr; uint32_t ce_cnt  = 0;
+    const uint32_t* me_dw  = nullptr; uint32_t me_cnt  = 0;
+    const bool ok = gcn_load_fw_blob(ring, chip, "pfp", shm_id, shm_buf, g_fw_pfp_buf, kMaxFwBytes, &pfp_dw, &pfp_cnt) &&
+                    gcn_load_fw_blob(ring, chip, "ce",  shm_id, shm_buf, g_fw_ce_buf,  kMaxFwBytes, &ce_dw,  &ce_cnt) &&
+                    gcn_load_fw_blob(ring, chip, "me",  shm_id, shm_buf, g_fw_me_buf,  kMaxFwBytes, &me_dw,  &me_cnt);
+
+    if (shm_id != 0u) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, shm_id, shm_va, 0, 0, 154));
+    }
+    if (!ok) return false;
+
+    // Halt PFP, CE, and ME before loading microcode RAM
+    const uintptr_t me_cntl_reg = (d->gen == GcnGen::kSi) ? kRegSiCpMeCntl : kRegCikCpMeCntl;
+    w32(d, me_cntl_reg, kCpHaltMask);
+    (void)r32(d, me_cntl_reg);
+
+    // 1. PFP microcode
+    w32(d, kRegCpPfpUcodeAddr, 0u);
+    for (uint32_t i = 0; i < pfp_cnt; ++i) w32(d, kRegCpPfpUcodeData, abi::le32_to_cpu(pfp_dw[i]));
+    w32(d, kRegCpPfpUcodeAddr, 0u);
+
+    // 2. CE microcode
+    w32(d, kRegCpCeUcodeAddr, 0u);
+    for (uint32_t i = 0; i < ce_cnt; ++i) w32(d, kRegCpCeUcodeData, abi::le32_to_cpu(ce_dw[i]));
+    w32(d, kRegCpCeUcodeAddr, 0u);
+
+    // 3. ME microcode
+    w32(d, kRegCpMeRamRaddr, 0u);
+    w32(d, kRegCpMeRamWaddr, 0u);
+    for (uint32_t i = 0; i < me_cnt; ++i) w32(d, kRegCpMeRamData, abi::le32_to_cpu(me_dw[i]));
+    w32(d, kRegCpMeRamRaddr, 0u);
+    w32(d, kRegCpMeRamWaddr, 0u);
+
+    // Unhalt PFP, CE, and ME
+    w32(d, me_cntl_reg, 0u);
+    (void)r32(d, me_cntl_reg);
+    return true;
+}
+
+// Safe CP bring-up: if CP is halted, attempts to load modern headered amdgpu/*.bin
+// (pfp/ce/me) microcode from VFS/NFS; then verifies ring liveness with a bounded EOP fence.
+// Never wedges bare-metal hardware if firmware is absent or CP does not respond.
+bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     if (d->ring_va == 0 || d->wb_va == 0) return false;
 
     const uintptr_t me_cntl_reg = (d->gen == GcnGen::kSi) ? kRegSiCpMeCntl : kRegCikCpMeCntl;
@@ -738,10 +932,13 @@ bool gcn_ring_probe_init(GcnDev* d) {
     const uint32_t grbm_st = r32(d, kRegGrbmStatus);
     if (me_cntl == 0xFFFFFFFFu || grbm_st == 0xFFFFFFFFu) return false;
 
-    // If BIOS/UEFI GOP left CP halted (no PFP/ME firmware loaded), do NOT unhalt or soft-reset CP.
+    bool loaded_ucode = false;
     if ((me_cntl & kCpHaltMask) != 0u) {
-        d->ring_ready = false;
-        return false;
+        if (!gcn_load_cp_microcode(ring, d, dev_id)) {
+            d->ring_ready = false;
+            return false;
+        }
+        loaded_ucode = true;
     }
 
     auto* ring_mem = reinterpret_cast<volatile uint32_t*>(d->ring_va);
@@ -785,7 +982,8 @@ bool gcn_ring_probe_init(GcnDev* d) {
         asm volatile("" ::: "memory");
     }
 
-    // CP did not respond (firmware missing or ring inactive) — fall back cleanly.
+    // CP did not respond — re-halt if we unhalted it and fall back cleanly.
+    if (loaded_ucode) w32(d, me_cntl_reg, kCpHaltMask);
     d->ring_ready = false;
     return false;
 }
@@ -2075,8 +2273,8 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.wb_mc = d.vram_mc_base + tail_base + kWbFallbackRel;
     }
 
-    // Safe CP bring-up: enable HW 2D/3D flags only if CP microcode is live and fence responds
-    if (gcn_ring_probe_init(&d)) {
+    // Safe CP bring-up: load amdgpu/*.bin CP microcode if halted, enable HW 2D/3D if fence responds
+    if (gcn_ring_probe_init(ring, &d, pinfo.device)) {
         d.base.hw_2d_accel = true;
         d.base.hw_3d_accel = true;
         d.base.hw_warp1    = true;
