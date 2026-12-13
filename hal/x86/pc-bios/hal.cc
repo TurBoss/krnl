@@ -265,6 +265,7 @@ uint32_t g_vbe_fb_w = 0;
 uint32_t g_vbe_fb_h = 0;
 uint32_t g_vbe_fb_pitch = 0;
 uint32_t g_vbe_fb_bpp = 0;
+char g_cmdline[256]{};
 
 struct [[gnu::packed]] MultibootMmapEntry {
     uint32_t size;
@@ -298,6 +299,15 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                 }
                 off += e->size + sizeof(e->size);
             }
+        }
+        if ((mb->flags & (1u << 2)) != 0 && mb->cmdline != 0 && mb->cmdline < 0x00800000u) {
+            const auto* src = reinterpret_cast<const char*>(mb->cmdline);
+            size_t i = 0;
+            while (i + 1 < sizeof(g_cmdline) && src[i] != '\0') {
+                g_cmdline[i] = src[i];
+                ++i;
+            }
+            g_cmdline[i] = '\0';
         }
         if ((mb->flags & (1u << 12)) != 0 && mb->framebuffer_type == 1u &&
             mb->framebuffer_addr != 0 && mb->framebuffer_addr < 0x100000000ULL &&
@@ -944,6 +954,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .fb_pitch = g_vbe_fb_pitch,
         .fb_bpp = g_vbe_fb_bpp,
         .fb_vsize = kFbApertureSize,
+        .cmdline = g_cmdline,
     };
 
     kern_main(ops, boot);

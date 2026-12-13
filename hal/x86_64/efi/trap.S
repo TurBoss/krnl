@@ -26,6 +26,7 @@
 .global hal_ipi_entry
 .global hal_lapic_timer_entry
 .global hal_spurious_entry
+.global hal_int80_entry
 .global hal_syscall_entry
 .global hal_exc_gp_entry
 .global hal_exc_pf_entry
@@ -126,10 +127,84 @@ hal_lapic_timer_entry:
 hal_spurious_entry:
     iretq
 
-hal_syscall_entry:
+hal_int80_entry:
     pushq $0              /* dummy error code */
-    pushq $0x80           /* vector 0x80 = syscall */
+    pushq $0x80           /* vector 0x80 = legacy int $0x80 syscall */
     jmp hal_trap_common
+
+/*
+ * Fast-path x86_64 SYSCALL/SYSRET entry (IA32_LSTAR).
+ * On entry from Ring 3:
+ *   rcx = user RIP, r11 = user RFLAGS, rax = syscall num,
+ *   rdi = arg0, rsi = arg1, rdx = arg2, rsp = user RSP, IF = 0 (FMASK).
+ *   %gs:8 = per-CPU kernel trap stack top, %gs:16 = user_rsp_scratch.
+ */
+hal_syscall_entry:
+    movq %rsp, %gs:16     /* save user RSP in CpuLocal::user_rsp_scratch */
+    movq %gs:8, %rsp      /* switch to per-CPU kernel trap stack (16-byte aligned) */
+    cld
+
+    /* Construct exact TrapFrame64 layout matching hal_trap_common */
+    pushq $0x1B           /* ss (Ring 3 data selector) */
+    pushq %gs:16          /* rsp (user RSP) */
+    pushq %r11            /* rflags */
+    pushq $0x23           /* cs (Ring 3 64-bit code selector) */
+    pushq %rcx            /* rip */
+    pushq $0              /* error_code */
+    pushq $0x80           /* vector */
+
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+
+    /* MS x64 ABI: 1st arg in rcx + 32-byte shadow space; rsp is 16-byte aligned */
+    mov %rsp, %rcx
+    sub $32, %rsp
+    call hal_trap_handler
+    add $32, %rsp
+
+    /* Use sysretq only if returning to the same syscall caller with CS=0x23 and canonical user RIP */
+    test %rax, %rax
+    jz .Ltrap_iret
+    cmpq $0x23, 144(%rsp)
+    jne .Ltrap_iret
+    movq 136(%rsp), %rcx
+    shrq $47, %rcx
+    jnz .Ltrap_iret
+
+    popq %rax
+    popq %rbx
+    addq $8, %rsp         /* skip rcx (sysretq loads RIP into rcx) */
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %r8
+    popq %r9
+    popq %r10
+    addq $8, %rsp         /* skip r11 (sysretq loads RFLAGS into r11) */
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    addq $16, %rsp        /* skip vector + error_code */
+    popq %rcx             /* user RIP */
+    addq $8, %rsp         /* skip cs */
+    popq %r11             /* user RFLAGS */
+    popq %rsp             /* user RSP */
+    sysretq
 
 hal_exc_gp_entry:
     /* CPU pushed error code */
@@ -179,6 +254,7 @@ hal_trap_common:
     call hal_trap_handler
     add $32, %rsp
 
+.Ltrap_iret:
     popq %rax
     popq %rbx
     popq %rcx

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/ring_client.h"
+#include "parport.h"
 
 namespace {
 
@@ -163,18 +164,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ? usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, dev.irq, 0, 0, 0, 106))
         : -1;
 
-    static constexpr char kCtlPath[] = "/dev/consctl";
-    static constexpr char kPtsPath[] = "/dev/pts";
-    static constexpr char kPath[]    = "/dev/cons";
+    static constexpr char kCtlPath[]   = "/dev/consctl";
+    static constexpr char kPtsPath[]   = "/dev/pts";
+    static constexpr char kLpPath[]    = "/dev/lp0";
+    static constexpr char kLpCtlPath[] = "/dev/lp0ctl";
+    static constexpr char kPath[]      = "/dev/cons";
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kCtlPath),
                                                               sizeof(kCtlPath) - 1, 0, 107));
     const int32_t ep_pts = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kPtsPath),
                                                               sizeof(kPtsPath) - 1, 1, 108));
+    const int32_t ep_lp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                             reinterpret_cast<uintptr_t>(kLpPath),
+                                                             sizeof(kLpPath) - 1, 0, 111));
+    const int32_t ep_lpctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                reinterpret_cast<uintptr_t>(kLpCtlPath),
+                                                                sizeof(kLpCtlPath) - 1, 0, 112));
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kPath),
                                                           sizeof(kPath) - 1, 0, 101));
+
+    parport::ParPort lp0{};
+    (void)parport::probe(lp0);
 
     if (irq_ok == 0) {
         hw_enable_rx_irq(dev);
@@ -464,6 +476,85 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                    0, 0, reply_status, 103));
+                continue;
+            }
+            if (static_cast<int32_t>(msg.reserved) == ep_lp ||
+                static_cast<int32_t>(msg.reserved) == ep_lpctl) {
+                const bool is_ctl = (static_cast<int32_t>(msg.reserved) == ep_lpctl);
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+                    if (msg.file_offset > 0) {
+                        reply_status = 0u;
+                    } else if (msg.shm_id != 0 && msg.shm_offset <= 4096u && msg.len <= 4096u - msg.shm_offset) {
+                        char* base = map_client_shm(ring, msg.shm_id);
+                        if (base) {
+                            char st[128];
+                            size_t pos = 0;
+                            const uint8_t sr = parport::status(lp0);
+                            pos = usr::append_str(st, pos, "port=0x");
+                            static constexpr char kHex[] = "0123456789abcdef";
+                            st[pos++] = kHex[(lp0.io_base >> 8) & 0xFu];
+                            st[pos++] = kHex[(lp0.io_base >> 4) & 0xFu];
+                            st[pos++] = kHex[lp0.io_base & 0xFu];
+                            pos = usr::append_str(st, pos, " present=");
+                            pos = usr::append_uint(st, pos, lp0.present ? 1u : 0u);
+                            pos = usr::append_str(st, pos, " status=0x");
+                            st[pos++] = kHex[(sr >> 4) & 0xFu];
+                            st[pos++] = kHex[sr & 0xFu];
+                            pos = usr::append_str(st, pos, " busy=");
+                            pos = usr::append_uint(st, pos, (sr & parport::kStatNotBusy) ? 0u : 1u);
+                            pos = usr::append_str(st, pos, " paperout=");
+                            pos = usr::append_uint(st, pos, (sr & parport::kStatPaperOut) ? 1u : 0u);
+                            pos = usr::append_str(st, pos, " select=");
+                            pos = usr::append_uint(st, pos, (sr & parport::kStatSelect) ? 1u : 0u);
+                            pos = usr::append_str(st, pos, " tx=");
+                            pos = usr::append_uint(st, pos, lp0.tx_bytes);
+                            st[pos++] = '\n';
+                            const size_t n = pos < msg.len ? pos : msg.len;
+                            for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[i];
+                            if (n < msg.len) base[msg.shm_offset + n] = '\0';
+                            reply_status = static_cast<uint32_t>(n);
+                        }
+                    }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                    const char* src = msg.data;
+                    size_t n = msg.len;
+                    if (msg.shm_id != 0) {
+                        if (msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
+                            reply_status = static_cast<uint32_t>(abi::kErrInval);
+                            n = 0;
+                        } else {
+                            const char* base = map_client_shm(ring, msg.shm_id);
+                            if (base) src = base + msg.shm_offset;
+                            else n = 0;
+                        }
+                    } else if (n > sizeof(msg.data)) {
+                        n = sizeof(msg.data);
+                    }
+                    if (!lp0.present) {
+                        reply_status = static_cast<uint32_t>(abi::kErrNoEnt);
+                    } else if (is_ctl) {
+                        if ((n >= 5 && src[0] == 'r' && src[1] == 'e' && src[2] == 's' && src[3] == 'e' && src[4] == 't') ||
+                            (n >= 4 && src[0] == 'i' && src[1] == 'n' && src[2] == 'i' && src[3] == 't')) {
+                            parport::reset(lp0);
+                        } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' && src[3] == ' ') {
+                            uint8_t v = 0;
+                            for (size_t i = 4; i < n; ++i) {
+                                const char c = src[i];
+                                if (c >= '0' && c <= '9') v = static_cast<uint8_t>((v << 4) | (c - '0'));
+                                else if (c >= 'a' && c <= 'f') v = static_cast<uint8_t>((v << 4) | (10 + c - 'a'));
+                                else if (c >= 'A' && c <= 'F') v = static_cast<uint8_t>((v << 4) | (10 + c - 'A'));
+                                else break;
+                            }
+                            parport::write_raw(lp0, v);
+                        }
+                        reply_status = static_cast<uint32_t>(n);
+                    } else if (n > 0) {
+                        const size_t sent = parport::write_spp(lp0, reinterpret_cast<const uint8_t*>(src), n);
+                        reply_status = static_cast<uint32_t>(sent);
+                    }
+                }
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
+                                                   0, 0, reply_status, 113));
                 continue;
             }
             (void)ep;

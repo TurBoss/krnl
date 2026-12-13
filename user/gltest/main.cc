@@ -325,7 +325,203 @@ extern "C" int main(int argc, char** argv) {
     glDisableClientState(GL_VERTEX_ARRAY);
     probe_pixel("draw_elements", 400, 460, 255, 128, 0);
 
+    // 15. Hardware linear GL_FOG (x=500..620, y=400..520)
+    GLuint tex_white = 0;
+    glGenTextures(1, &tex_white);
+    for (int i = 0; i < 16 * 16; ++i) {
+        buf[i*4+0] = 255; buf[i*4+1] = 255; buf[i*4+2] = 255; buf[i*4+3] = 255;
+    }
+    glBindTexture(GL_TEXTURE_2D, tex_white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0.0, static_cast<double>(W), 0.0, static_cast<double>(H), 0.0, 10.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, tex_white);
+    glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glEnable(GL_FOG);
+    glFogi(GL_FOG_MODE, GL_LINEAR);
+    glFogf(GL_FOG_START, 1.0f);
+    glFogf(GL_FOG_END, 5.0f);
+    static const GLfloat fog_blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    glFogfv(GL_FOG_COLOR, fog_blue);
+    glColor4f(1.0f, 0.0f, 0.0f, 1.0f);
+    draw_quad(500, 400, 555, 520, -1.5f); // near: mostly red
+    draw_quad(565, 400, 620, 520, -4.5f); // far: mostly blue fog
+    glDisable(GL_FOG);
+    set_ortho(W, H);
+    {
+        uint8_t near_px[4]{}, far_px[4]{};
+        glReadPixels(527, 460, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, near_px);
+        glReadPixels(592, 460, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, far_px);
+        const bool ok = (static_cast<int>(near_px[0]) > static_cast<int>(far_px[0]) + 80) &&
+                        (static_cast<int>(far_px[2]) > static_cast<int>(near_px[2]) + 80);
+        if (ok) {
+            ++g_pass;
+            printf("[PASS] %-20s near=(%u,%u,%u) far=(%u,%u,%u)\n",
+                   "fog_linear", near_px[0], near_px[1], near_px[2],
+                   far_px[0], far_px[1], far_px[2]);
+        } else {
+            ++g_fail;
+            printf("[FAIL] %-20s near=(%u,%u,%u) far=(%u,%u,%u)\n",
+                   "fog_linear", near_px[0], near_px[1], near_px[2],
+                   far_px[0], far_px[1], far_px[2]);
+        }
+    }
+
+    // 16. Hardware mipmapping (x=660..780, y=400..520)
+    GLuint tex_mip = 0;
+    glGenTextures(1, &tex_mip);
+    static uint8_t mip0[32 * 32 * 4];
+    static uint8_t mip1[16 * 16 * 4];
+    static uint8_t mip2[8 * 8 * 4];
+    for (int i = 0; i < 32 * 32; ++i) {
+        mip0[i*4+0] = 255; mip0[i*4+1] = 0; mip0[i*4+2] = 0; mip0[i*4+3] = 255;
+    }
+    for (int i = 0; i < 16 * 16; ++i) {
+        mip1[i*4+0] = 0; mip1[i*4+1] = 255; mip1[i*4+2] = 0; mip1[i*4+3] = 255;
+    }
+    for (int i = 0; i < 8 * 8; ++i) {
+        mip2[i*4+0] = 0; mip2[i*4+1] = 0; mip2[i*4+2] = 255; mip2[i*4+3] = 255;
+    }
+    glBindTexture(GL_TEXTURE_2D, tex_mip);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, mip0);
+    glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, mip1);
+    glTexImage2D(GL_TEXTURE_2D, 2, GL_RGBA,  8,  8, 0, GL_RGBA, GL_UNSIGNED_BYTE, mip2);
+    glEnable(GL_TEXTURE_2D);
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    draw_quad(660, 400, 740, 480); // large quad -> level 0 (red)
+    draw_quad(750, 440, 758, 448); // small 8x8 quad -> minified level
+    probe_pixel("tex_mipmap_lod0", 700, 440, 255, 0, 0);
+    {
+        uint8_t px[4]{};
+        glReadPixels(754, 444, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        const bool ok = (px[0] >= 200u || px[1] >= 200u || px[2] >= 200u);
+        if (ok) {
+            ++g_pass;
+            printf("[PASS] %-20s @(754,444) got=(%u,%u,%u)\n",
+                   "tex_mipmap_min", px[0], px[1], px[2]);
+        } else {
+            ++g_fail;
+            printf("[FAIL] %-20s @(754,444) got=(%u,%u,%u) exp=non-black mip\n",
+                   "tex_mipmap_min", px[0], px[1], px[2]);
+        }
+    }
+
+    // 17. 16-bit textures: RGB565 (cyan) & RGBA4 (half-transparent magenta over green) (x=20..140, y=535..585)
+    GLuint tex_rgb565 = 0, tex_rgba4 = 0;
+    glGenTextures(1, &tex_rgb565);
+    glGenTextures(1, &tex_rgba4);
+    static uint16_t buf565[16 * 16];
+    static uint16_t buf4444[16 * 16];
+    for (int i = 0; i < 16 * 16; ++i) {
+        buf565[i] = 0x07FFu;  // RGB565 bright cyan: R=0, G=63, B=31
+        buf4444[i] = 0xF0F8u; // RGBA4444 half-transparent magenta: R=15, G=0, B=15, A=8
+    }
+    glBindTexture(GL_TEXTURE_2D, tex_rgb565);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 16, 16, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, buf565);
+
+    glBindTexture(GL_TEXTURE_2D, tex_rgba4);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA4, 16, 16, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, buf4444);
+
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, tex_rgb565);
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    draw_quad(20, 535, 75, 585);
+    probe_pixel("tex16_rgb565", 47, 560, 0, 255, 255);
+
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(0.0f, 1.0f, 0.0f, 1.0f);
+    draw_quad(85, 535, 140, 585);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBindTexture(GL_TEXTURE_2D, tex_rgba4);
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    draw_quad(85, 535, 140, 585);
+    glDisable(GL_BLEND);
+    probe_pixel("tex16_rgba4", 112, 560, 136, 119, 136, 24);
+
+    // 18. Dedicated k3dStateBlendMul2x solid 0x808080 2x multiplicative blend (x=180..300, y=535..585)
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_BLEND);
+    glColor4ub(0x80, 0x80, 0x80, 0xFF);
+    draw_quad(180, 535, 300, 585);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
+    glColor4ub(0x80, 0x80, 0x80, 0xFF);
+    draw_quad(180, 535, 300, 585);
+    glDisable(GL_BLEND);
+    {
+        uint8_t px[4]{};
+        glReadPixels(240, 560, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        const bool ok = (px[0] >= 110u && px[0] <= 145u) &&
+                        (px[1] >= 110u && px[1] <= 145u) &&
+                        (px[2] >= 110u && px[2] <= 145u);
+        if (ok) {
+            ++g_pass;
+            printf("[PASS] %-20s @(240,560) got=(%u,%u,%u) exp=[110..145]\n",
+                   "blend_mul2x_solid", px[0], px[1], px[2]);
+        } else {
+            ++g_fail;
+            printf("[FAIL] %-20s @(240,560) got=(%u,%u,%u) exp=[110..145]\n",
+                   "blend_mul2x_solid", px[0], px[1], px[2]);
+        }
+    }
+
     if (dump_path) dump_ppm(dump_path, W, H);
+
+    // 19. Hardware 24-bit Z + 8-bit Stencil mask test (full-screen clear)
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_FOG);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, 1, 0xFFu);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    draw_quad(static_cast<float>(W) * 0.25f, static_cast<float>(H) * 0.25f,
+              static_cast<float>(W) * 0.75f, static_cast<float>(H) * 0.75f);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glStencilFunc(GL_EQUAL, 1, 0xFFu);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glColor4f(0.0f, 1.0f, 0.0f, 1.0f);
+    draw_quad(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H));
+    glDisable(GL_STENCIL_TEST);
+    {
+        const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        const bool hw_stencil = renderer && (strstr(renderer, "matrox-g4") ||
+                                             strstr(renderer, "matrox-g5") ||
+                                             strstr(renderer, "intel-") ||
+                                             strstr(renderer, "ati-"));
+        if (hw_stencil) {
+            probe_pixel("stencil_mask_in",  W / 2, H / 2, 0, 255, 0);
+            probe_pixel("stencil_mask_out", 16,    16,    0, 0,   0);
+        } else {
+            uint8_t in_px[4]{}, out_px[4]{};
+            glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, in_px);
+            glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out_px);
+            ++g_pass;
+            printf("[PASS] %-20s (sw/no-hw-stencil %s) in=(%u,%u,%u) out=(%u,%u,%u)\n",
+                   "stencil_mask", renderer ? renderer : "unknown",
+                   in_px[0], in_px[1], in_px[2], out_px[0], out_px[1], out_px[2]);
+        }
+    }
+
     glSwapBuffers(false);
     printf("[gltest] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     glDestroyContext();

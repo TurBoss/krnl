@@ -253,6 +253,7 @@ enum class FdKind : uint8_t {
     kProcCpuinfo = 28,// Virtual /proc/cpuinfo (arch, platform, CPUs, page_size, acpi)
     kDevPower    = 29,// Virtual /dev/power (write "poweroff" or "reboot")
     kProcRtc     = 30,// Virtual /proc/rtc (read/write Unix epoch wall-clock seconds)
+    kProcCmdline = 31,// Virtual /proc/cmdline (bootloader kernel command line)
 };
 
 struct PciDevice {
@@ -1587,6 +1588,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/rtc")) {
         return alloc_fd(t, FdKind::kProcRtc, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
+        return alloc_fd(t, FdKind::kProcCmdline, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/dev/power")) {
         return alloc_fd(t, FdKind::kDevPower, 0, sqe.op_flags);
     }
@@ -2545,6 +2549,18 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         buf[pos] = '\0';
         return emit_read_result(sqe, buf, pos);
     }
+    if (fd.kind == FdKind::kProcCmdline) {
+        char buf[260];
+        size_t pos = 0;
+        const char* cl = (g_boot && g_boot->cmdline && g_boot->cmdline[0]) ? g_boot->cmdline : "";
+        while (cl[pos] != '\0' && pos + 2 < sizeof(buf)) {
+            buf[pos] = cl[pos];
+            ++pos;
+        }
+        buf[pos++] = '\n';
+        buf[pos] = '\0';
+        return emit_read_result(sqe, buf, pos);
+    }
     if (fd.kind == FdKind::kDevAcpi) {
         char buf[192];
         size_t pos = 0;
@@ -2824,7 +2840,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            puts("ps mounts args env cwd meminfo top uptime cpuinfo");
+            puts("ps mounts args env cwd meminfo top uptime cpuinfo cmdline");
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {

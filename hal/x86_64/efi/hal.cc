@@ -29,6 +29,7 @@ void hal_irq15_entry();
 void hal_ipi_entry();
 void hal_lapic_timer_entry();
 void hal_spurious_entry();
+void hal_int80_entry();
 void hal_syscall_entry();
 void hal_exc_gp_entry();
 void hal_exc_pf_entry();
@@ -763,7 +764,7 @@ void init_idt_and_pic() {
         hal_irq12_entry, hal_irq13_entry, hal_irq14_entry, hal_irq15_entry,
     };
     for (uint8_t i = 0; i < 16; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
-    set_idt_gate(0x80, hal_syscall_entry, 0xEE);
+    set_idt_gate(0x80, hal_int80_entry, 0xEE);
     set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
     set_idt_gate(0xF1, hal_lapic_timer_entry, 0x8E);
     set_idt_gate(0xFF, hal_spurious_entry, 0x8E);
@@ -828,9 +829,15 @@ uint32_t cpu_to_apic_id(hal::CpuId cpu) {
 }
 
 struct alignas(64) CpuLocal {
-    uint32_t cpu_id;
-    uint32_t pad;
+    uint32_t cpu_id;           // %gs:0
+    uint32_t pad;              // %gs:4
+    uint64_t kstack_top;       // %gs:8  (kernel trap stack top for this CPU)
+    uint64_t user_rsp_scratch; // %gs:16 (temporary user RSP save on syscall entry)
 };
+
+static_assert(__builtin_offsetof(CpuLocal, cpu_id) == 0, "CpuLocal::cpu_id offset");
+static_assert(__builtin_offsetof(CpuLocal, kstack_top) == 8, "CpuLocal::kstack_top offset");
+static_assert(__builtin_offsetof(CpuLocal, user_rsp_scratch) == 16, "CpuLocal::user_rsp_scratch offset");
 
 CpuLocal g_cpu_local[hal::kMaxCpus]{};
 bool g_gs_base_ready = false;
@@ -838,7 +845,20 @@ bool g_gs_base_ready = false;
 void init_cpu_gs(uint32_t cpu) {
     if (cpu >= hal::kMaxCpus) return;
     g_cpu_local[cpu].cpu_id = cpu;
+    g_cpu_local[cpu].kstack_top = reinterpret_cast<uint64_t>(&g_trap_stack[cpu][sizeof(g_trap_stack[cpu])]);
+    g_cpu_local[cpu].user_rsp_scratch = 0;
     wrmsr(0xC0000101u, reinterpret_cast<uint64_t>(&g_cpu_local[cpu])); // IA32_GS_BASE
+}
+
+void init_syscall_msrs() {
+    // Enable IA32_EFER.SCE (bit 0) for x86_64 syscall/sysret.
+    wrmsr(0xC0000080u, rdmsr(0xC0000080u) | 1ULL);
+    // IA32_STAR: syscall CS=0x08 (SS=0x10), sysretq CS=0x13+16=0x23 (SS=0x13+8=0x1B).
+    wrmsr(0xC0000081u, (0x0013ULL << 48) | (0x0008ULL << 32));
+    // IA32_LSTAR: 64-bit syscall entry point.
+    wrmsr(0xC0000082u, reinterpret_cast<uint64_t>(&hal_syscall_entry));
+    // IA32_FMASK: clear IF (bit 9) on syscall entry so trap stack switch is interrupt-safe.
+    wrmsr(0xC0000084u, 0x00000200ULL);
 }
 
 hal::CpuId lapic_cpu_id() {
@@ -1405,13 +1425,14 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId)) {
     init_lapic();
     const uint32_t cpu = lapic_cpu_id();
     init_cpu_gs(cpu);
+    init_syscall_msrs();
     const uint16_t tss_sel = static_cast<uint16_t>(0x28u + cpu * 0x10u);
     asm volatile("ltr %%ax" : : "a"(tss_sel));
     entry(cpu);
     cpu_idle();
 }
 
-extern "C" void hal_trap_handler(TrapFrame64* frame) {
+extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     const uint32_t cpu = current_cpu_id();
     const bool from_user = (frame->cs & 3u) == 3u;
     if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
@@ -1421,14 +1442,14 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         lapic_eoi();
         if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(current_cpu_id());
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
-        return;
+        return 0;
     }
 
     if (frame->vector == 0xF1) {
         lapic_eoi();
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
-        return;
+        return 0;
     }
 
     if (frame->vector == 0x20) {
@@ -1437,7 +1458,7 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         else outb(kPic1Cmd, 0x20);
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
-        return;
+        return 0;
     }
 
     if (frame->vector >= 0x21 && frame->vector <= 0x2F) {
@@ -1457,7 +1478,7 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         }
         if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
-        return;
+        return 0;
     }
 
     if (frame->vector == 0x80) {
@@ -1468,8 +1489,9 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         } else if (caller) {
             caller->rax = static_cast<uint64_t>(-1);
         }
+        const bool same_task = (from_user && caller != nullptr && g_current_task[cpu] == caller);
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
-        return;
+        return same_task ? 1ULL : 0ULL;
     }
 
     if (!from_user) halt();
@@ -1480,7 +1502,7 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         g_callbacks->on_user_fault(frame->vector, frame->rip, cr2);
         if (g_current_task[cpu]) {
             *frame = *g_current_task[cpu];
-            return;
+            return 0;
         }
     }
     halt();
@@ -1499,6 +1521,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     init_idt_and_pic();
     init_lapic();
     init_cpu_gs(0);
+    init_syscall_msrs();
     g_gs_base_ready = true;
     if (g_acpi_cpu_count > 1 && g_lapic_base != 0) {
         const uint8_t bsp_apic = static_cast<uint8_t>(lapic_r32(0x020) >> 24);

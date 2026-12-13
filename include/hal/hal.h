@@ -96,6 +96,7 @@ struct BootInfo {
     PhysAddr acpi_ecam_base = 0;   // ACPI MCFG PCIe ECAM physical base (or 0)
     uint32_t acpi_ecam_end_bus = 0;// ACPI MCFG PCIe ECAM end bus
     uint32_t acpi_cpu_count = 0;   // ACPI MADT enabled CPU count
+    const char* cmdline = nullptr; // Bootloader kernel command line (or nullptr)
 };
 
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.

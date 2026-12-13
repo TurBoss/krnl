@@ -10,8 +10,11 @@
  * When entered in 16-bit real mode at cs:0 (= file offset 0x200):
  *   1. Enables A20.
  *   2. Queries BIOS INT 15h E820 and builds a Multiboot 1 info + mmap table
- *      at physical 0x00005000 (mmap entries at 0x00005100).
- *   3. Switches to 32-bit flat protected mode and jumps to code32_start
+ *      at physical 0x00005000 (cmdline at 0x00005080, mmap at 0x00005100,
+ *      optional VBE mode info at 0x00005800).
+ *   3. Copies Linux boot_params cmd_line_ptr (if present) and, if "vbe=1"
+ *      is in cmdline, sets VBE 1024x768x32 linear framebuffer mode (0x4118).
+ *   4. Switches to 32-bit flat protected mode and jumps to code32_start
  *      (_start at 0x00100030) with eax = 0x2BADB002, ebx = 0x00005000.
  */
 
@@ -142,6 +145,80 @@ e820_done:
     movl %eax, %es:(0x2C)       /* mmap_length */
     movl $0x00005100, %es:(0x30)/* mmap_addr */
 no_e820:
+
+    /* Forward Linux boot_params cmd_line_ptr (if in conventional RAM) to phys 0x5080 */
+    movl (hdr_cmd_line_ptr - setup_base), %eax
+    testl %eax, %eax
+    jz vbe_done
+    cmpl $0x00100000, %eax
+    jae vbe_done
+    movw %ax, %si
+    andw $0x000F, %si
+    shrl $4, %eax
+    pushw %ds
+    movw %ax, %ds               /* ds:si = cmd_line_ptr */
+    movw $0x0080, %di           /* es:di = 0x0500:0x0080 = phys 0x5080 */
+    movw $127, %cx
+    cld
+cmdline_copy:
+    lodsb
+    testb %al, %al
+    jz cmdline_nul
+    stosb
+    loop cmdline_copy
+cmdline_nul:
+    xorb %al, %al
+    stosb
+    popw %ds                    /* restore ds = cs */
+    movl $0x00005080, %es:(0x10)/* MultibootInfo::cmdline */
+    orl $(1 << 2), %es:(0x00)   /* flags |= MULTIBOOT_INFO_CMDLINE */
+
+    /* Optional BIOS VBE 1024x768x32 modeset: ONLY if "vbe=1" is in cmdline */
+    movw $0x0080, %bx
+vbe_scan:
+    movb %es:(%bx), %al
+    testb %al, %al
+    jz vbe_done
+    cmpl $0x3D656276, %es:(%bx) /* "vbe=" little-endian */
+    jne vbe_scan_next
+    cmpb $'1', %es:4(%bx)
+    je vbe_modeset
+vbe_scan_next:
+    incw %bx
+    jmp vbe_scan
+
+vbe_modeset:
+    movw $0x0800, %di           /* zero 256-byte VbeModeInfo at phys 0x5800 */
+    xorw %ax, %ax
+    movw $128, %cx
+    rep stosw
+    pushw %ds
+    pushw %es
+    movw $0x4F01, %ax           /* VBE Get Mode Info */
+    movw $0x0118, %cx           /* 1024x768x32 */
+    movw $0x0800, %di           /* es:di = 0x0500:0x0800 = phys 0x5800 */
+    int $0x10
+    popw %es
+    popw %ds
+    cmpw $0x004F, %ax
+    jne vbe_done
+    testb $0x80, %es:(0x0800)   /* ModeAttributes bit 7: linear framebuffer */
+    jz vbe_done
+    cmpb $32, %es:(0x0819)      /* BitsPerPixel == 32 */
+    jne vbe_done
+    pushw %ds
+    pushw %es
+    movw $0x4F02, %ax           /* VBE Set Mode */
+    movw $0x4118, %bx           /* 0x0118 | 0x4000 (linear FB) */
+    int $0x10
+    popw %es
+    popw %ds
+    cmpw $0x004F, %ax
+    jne vbe_done
+    movl $0x00005800, %es:(0x4C)/* MultibootInfo::vbe_mode_info */
+    orl $(1 << 11), %es:(0x00)  /* flags |= MULTIBOOT_INFO_VBE */
+vbe_done:
+    cli
 
     /* Load protected-mode entry address from header (code32_start) into esi */
     movl (hdr_code32_start - setup_base), %esi
