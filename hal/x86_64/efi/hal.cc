@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "../../common/acpi.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"
 
@@ -159,6 +160,8 @@ void ioapic_set_redir(uint32_t gsi, uint8_t vector, bool masked, bool level_low)
     ioapic_w32(0x10u + gsi * 2u, lo);
 }
 
+hal::AcpiInfo g_acpi{};
+
 void probe_acpi_madt(EfiSystemTable* st) {
     if (!st || !st->configuration_table || st->number_of_table_entries == 0) return;
     static constexpr EfiGuid kAcpi20Guid = {
@@ -173,110 +176,29 @@ void probe_acpi_madt(EfiSystemTable* st) {
         return true;
     };
     const auto* tbls = reinterpret_cast<const EfiConfigurationTable*>(st->configuration_table);
-    const uint8_t* rsdp = nullptr;
+    uint64_t rsdp_pa = 0;
     for (uint64_t i = 0; i < st->number_of_table_entries; ++i) {
         if (guid_eq(tbls[i].vendor_guid, kAcpi20Guid)) {
-            rsdp = reinterpret_cast<const uint8_t*>(tbls[i].vendor_table);
+            rsdp_pa = reinterpret_cast<uint64_t>(tbls[i].vendor_table);
             break;
         }
-        if (!rsdp && guid_eq(tbls[i].vendor_guid, kAcpi10Guid)) {
-            rsdp = reinterpret_cast<const uint8_t*>(tbls[i].vendor_table);
+        if (rsdp_pa == 0 && guid_eq(tbls[i].vendor_guid, kAcpi10Guid)) {
+            rsdp_pa = reinterpret_cast<uint64_t>(tbls[i].vendor_table);
         }
     }
-    if (!rsdp) return;
-    if (rsdp[0] != 'R' || rsdp[1] != 'S' || rsdp[2] != 'D' || rsdp[3] != ' ') return;
-
-    const uint8_t rev = rsdp[15];
-    const uint8_t* madt = nullptr;
-    const uint8_t* mcfg = nullptr;
-    if (rev >= 2) {
-        uint64_t xsdt_pa = 0;
-        for (int i = 0; i < 8; ++i) xsdt_pa |= static_cast<uint64_t>(rsdp[24 + i]) << (i * 8);
-        if (xsdt_pa != 0 && xsdt_pa < 0x1000000000ULL) {
-            const auto* xsdt = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(xsdt_pa));
-            uint32_t len = 0;
-            for (int i = 0; i < 4; ++i) len |= static_cast<uint32_t>(xsdt[4 + i]) << (i * 8);
-            for (uint32_t off = 36; off + 8 <= len; off += 8) {
-                uint64_t pa = 0;
-                for (int i = 0; i < 8; ++i) pa |= static_cast<uint64_t>(xsdt[off + i]) << (i * 8);
-                if (pa != 0 && pa < 0x1000000000ULL) {
-                    const auto* h = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
-                    if (h[0] == 'A' && h[1] == 'P' && h[2] == 'I' && h[3] == 'C') madt = h;
-                    if (h[0] == 'M' && h[1] == 'C' && h[2] == 'F' && h[3] == 'G') mcfg = h;
-                }
-            }
-        }
+    if (rsdp_pa == 0) return;
+    if (!hal::acpi_parse_tables(rsdp_pa, 0x1000000000ULL, g_acpi)) return;
+    g_acpi_lapic_addr   = g_acpi.lapic_base;
+    g_ioapic_base       = g_acpi.ioapic_base;
+    g_pcie_ecam_base    = g_acpi.ecam_base;
+    g_pcie_ecam_end_bus = g_acpi.ecam_end_bus;
+    g_acpi_cpu_count    = g_acpi.cpu_count;
+    for (uint32_t i = 0; i < g_acpi.cpu_count && i < hal::kMaxCpus; ++i) {
+        g_acpi_cpu_apic_ids[i] = g_acpi.apic_ids[i];
     }
-    if (!madt || !mcfg) {
-        uint32_t rsdt_pa = 0;
-        for (int i = 0; i < 4; ++i) rsdt_pa |= static_cast<uint32_t>(rsdp[16 + i]) << (i * 8);
-        if (rsdt_pa != 0) {
-            const auto* rsdt = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rsdt_pa));
-            uint32_t len = 0;
-            for (int i = 0; i < 4; ++i) len |= static_cast<uint32_t>(rsdt[4 + i]) << (i * 8);
-            for (uint32_t off = 36; off + 4 <= len; off += 4) {
-                uint32_t pa = 0;
-                for (int i = 0; i < 4; ++i) pa |= static_cast<uint32_t>(rsdt[off + i]) << (i * 8);
-                if (pa != 0) {
-                    const auto* h = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
-                    if (!madt && h[0] == 'A' && h[1] == 'P' && h[2] == 'I' && h[3] == 'C') madt = h;
-                    if (!mcfg && h[0] == 'M' && h[1] == 'C' && h[2] == 'F' && h[3] == 'G') mcfg = h;
-                }
-            }
-        }
-    }
-    if (mcfg) {
-        uint32_t clen = 0;
-        for (int i = 0; i < 4; ++i) clen |= static_cast<uint32_t>(mcfg[4 + i]) << (i * 8);
-        if (clen >= 60) {
-            uint64_t ecam = 0;
-            for (int i = 0; i < 8; ++i) ecam |= static_cast<uint64_t>(mcfg[44 + i]) << (i * 8);
-            if (ecam != 0 && ecam < 0x1000000000ULL) {
-                g_pcie_ecam_base = ecam;
-                g_pcie_ecam_end_bus = mcfg[55];
-            }
-        }
-    }
-    if (!madt) return;
-
-    uint32_t mlen = 0, lapic32 = 0;
-    for (int i = 0; i < 4; ++i) {
-        mlen    |= static_cast<uint32_t>(madt[4 + i]) << (i * 8);
-        lapic32 |= static_cast<uint32_t>(madt[36 + i]) << (i * 8);
-    }
-    g_acpi_lapic_addr = lapic32;
-    uint32_t off = 44;
-    while (off + 2 <= mlen) {
-        const uint8_t etype = madt[off], elen  = madt[off + 1];
-        if (elen < 2 || off + elen > mlen) break;
-        if (etype == 0 && elen >= 8) {
-            // Processor Local APIC
-            const uint8_t apic_id = madt[off + 3];
-            uint32_t flags = 0;
-            for (int i = 0; i < 4; ++i) flags |= static_cast<uint32_t>(madt[off + 4 + i]) << (i * 8);
-            if ((flags & 1u) != 0 && g_acpi_cpu_count < hal::kMaxCpus) {
-                g_acpi_cpu_apic_ids[g_acpi_cpu_count++] = apic_id;
-            }
-        } else if (etype == 1 && elen >= 12) {
-            // I/O APIC
-            uint32_t ioa = 0, gsi_base = 0;
-            for (int i = 0; i < 4; ++i) {
-                ioa      |= static_cast<uint32_t>(madt[off + 4 + i]) << (i * 8);
-                gsi_base |= static_cast<uint32_t>(madt[off + 8 + i]) << (i * 8);
-            }
-            if (gsi_base == 0 && ioa != 0) g_ioapic_base = ioa;
-        } else if (etype == 2 && elen >= 10) {
-            // Interrupt Source Override (ISA IRQ -> GSI)
-            const uint8_t bus_irq = madt[off + 3];
-            uint32_t gsi = 0;
-            for (int i = 0; i < 4; ++i) gsi |= static_cast<uint32_t>(madt[off + 4 + i]) << (i * 8);
-            const uint16_t flags = static_cast<uint16_t>(madt[off + 8] | (madt[off + 9] << 8));
-            if (bus_irq < 16) {
-                g_irq_to_gsi[bus_irq] = gsi;
-                g_irq_level_low[bus_irq] = ((flags & 0x0Cu) == 0x0Cu);
-            }
-        }
-        off += elen;
+    for (uint32_t irq = 0; irq < 16u; ++irq) {
+        g_irq_to_gsi[irq]    = g_acpi.iso_gsi[irq];
+        g_irq_level_low[irq] = ((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu);
     }
 }
 
@@ -1187,11 +1109,14 @@ void ipi_send(hal::CpuId target_cpu) {
     for (;;) asm volatile("hlt");
 }
 
-uint16_t g_acpi_pm1a_cnt = 0;
-
 [[noreturn]] void shutdown() {
-    if (g_acpi_pm1a_cnt != 0) {
-        outw(g_acpi_pm1a_cnt, static_cast<uint16_t>((5u << 10) | (1u << 13))); // SLP_TYPa=5 | SLP_EN
+    if (g_acpi.pm1a_cnt != 0) {
+        const uint16_t typa = g_acpi.s5_valid ? g_acpi.s5_typa : 5u;
+        outw(g_acpi.pm1a_cnt, static_cast<uint16_t>((typa << 10) | (1u << 13)));
+        if (g_acpi.pm1b_cnt != 0) {
+            const uint16_t typb = g_acpi.s5_valid ? g_acpi.s5_typb : 5u;
+            outw(g_acpi.pm1b_cnt, static_cast<uint16_t>((typb << 10) | (1u << 13)));
+        }
     }
     outw(0x604, 0x2000);
     outw(0xB004, 0x2000);
@@ -1201,6 +1126,14 @@ uint16_t g_acpi_pm1a_cnt = 0;
 
 [[noreturn]] void reboot() {
     asm volatile("cli");
+    // 0. ACPI FADT RESET_REG if supported
+    if (g_acpi.reset_supported && g_acpi.reset_addr != 0) {
+        if (g_acpi.reset_space == 1u && g_acpi.reset_addr < 0x10000ULL) {
+            outb(static_cast<uint16_t>(g_acpi.reset_addr), g_acpi.reset_value);
+        } else if (g_acpi.reset_space == 0u && g_acpi.reset_addr < g_kernel_identity_limit) {
+            *reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(g_acpi.reset_addr)) = g_acpi.reset_value;
+        }
+    }
     // 1. PCI Reset Control Register (0xCF9): full cold reset
     outb(0xCF9, 0x02);
     outb(0xCF9, 0x06);
@@ -1661,6 +1594,12 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
         .acpi_ecam_base = g_pcie_ecam_base,
         .acpi_ecam_end_bus = g_pcie_ecam_end_bus,
         .acpi_cpu_count = g_acpi_cpu_count,
+        .acpi_hpet_base = g_acpi.hpet_base,
+        .acpi_pm1a_cnt = g_acpi.pm1a_cnt,
+        .acpi_s5_typa = g_acpi.s5_typa,
+        .acpi_s5_valid = g_acpi.s5_valid,
+        .acpi_aml_nodes = g_acpi.aml_nodes,
+        .acpi_prt_count = g_acpi.prt_count,
     };
 
     kern_main(ops, boot);

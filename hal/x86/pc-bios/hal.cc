@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "../../common/acpi.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"
 
@@ -753,9 +754,39 @@ void ipi_send(hal::CpuId) {}
 [[noreturn]] void halt() { for (;;) asm volatile("cli; hlt"); }
 [[noreturn]] void cpu_idle() { halt(); }
 
+hal::AcpiInfo g_acpi{};
+
 [[noreturn]] void shutdown() {
+    if (g_acpi.pm1a_cnt != 0) {
+        const uint16_t typa = g_acpi.s5_valid ? g_acpi.s5_typa : 5u;
+        outw(g_acpi.pm1a_cnt, static_cast<uint16_t>((typa << 10) | (1u << 13)));
+        if (g_acpi.pm1b_cnt != 0) {
+            const uint16_t typb = g_acpi.s5_valid ? g_acpi.s5_typb : 5u;
+            outw(g_acpi.pm1b_cnt, static_cast<uint16_t>((typb << 10) | (1u << 13)));
+        }
+    }
     outw(0x604, 0x2000);
     outw(0xB004, 0x2000);
+    halt();
+}
+
+[[noreturn]] void reboot() {
+    asm volatile("cli");
+    if (g_acpi.reset_supported && g_acpi.reset_addr != 0) {
+        if (g_acpi.reset_space == 1u && g_acpi.reset_addr < 0x10000ULL) {
+            outb(static_cast<uint16_t>(g_acpi.reset_addr), g_acpi.reset_value);
+        } else if (g_acpi.reset_space == 0u && g_acpi.reset_addr < 0x10000000ULL) {
+            *reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(g_acpi.reset_addr)) = g_acpi.reset_value;
+        }
+    }
+    outb(0xCF9, 0x02);
+    outb(0xCF9, 0x06);
+    for (int i = 0; i < 10000; ++i) {
+        if ((inb(0x64) & 0x02u) == 0u) break;
+    }
+    outb(0x64, 0xFE);
+    struct { uint16_t lim; uint32_t base; } __attribute__((packed)) null_idtr{0, 0};
+    asm volatile("lidt %0; int3" : : "m"(null_idtr));
     halt();
 }
 
@@ -869,6 +900,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     discover_multiboot_memory(multiboot_magic, multiboot_info);
     init_gdt_and_tss();
     init_paging_pse();
+    if (const uint64_t rsdp = hal::acpi_find_rsdp_bios()) {
+        (void)hal::acpi_parse_tables(rsdp, 0x10000000ULL, g_acpi);
+    }
     init_idt_and_pic();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
@@ -902,6 +936,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .reboot = reboot,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = []() -> uint64_t {
             auto cmos = [](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); };
@@ -954,6 +989,18 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .fb_pitch = g_vbe_fb_pitch,
         .fb_bpp = g_vbe_fb_bpp,
         .fb_vsize = kFbApertureSize,
+        .phys_map_base = 0,
+        .acpi_lapic_base = static_cast<hal::PhysAddr>(g_acpi.lapic_base),
+        .acpi_ioapic_base = static_cast<hal::PhysAddr>(g_acpi.ioapic_base),
+        .acpi_ecam_base = static_cast<hal::PhysAddr>(g_acpi.ecam_base),
+        .acpi_ecam_end_bus = g_acpi.ecam_end_bus,
+        .acpi_cpu_count = g_acpi.cpu_count,
+        .acpi_hpet_base = static_cast<hal::PhysAddr>(g_acpi.hpet_base),
+        .acpi_pm1a_cnt = g_acpi.pm1a_cnt,
+        .acpi_s5_typa = g_acpi.s5_typa,
+        .acpi_s5_valid = g_acpi.s5_valid,
+        .acpi_aml_nodes = g_acpi.aml_nodes,
+        .acpi_prt_count = g_acpi.prt_count,
         .cmdline = g_cmdline,
     };
 

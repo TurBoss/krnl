@@ -2582,12 +2582,20 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (d != 0 || started || i == 0) { putc(kH[d]); started = true; }
             }
         };
-        if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) {
+        if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
+            g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0) {
             puts("acpi=ok cpus="); putu(g_boot->acpi_cpu_count ? g_boot->acpi_cpu_count : g_boot->cpu_count);
             puts(" lapic="); puthex64(g_boot->acpi_lapic_base);
             puts(" ioapic="); puthex64(g_boot->acpi_ioapic_base);
+            puts(" hpet="); puthex64(g_boot->acpi_hpet_base);
             puts(" ecam="); puthex64(g_boot->acpi_ecam_base);
             puts(" bus=0.."); putu(g_boot->acpi_ecam_end_bus);
+            puts(" pm1a="); puthex64(g_boot->acpi_pm1a_cnt);
+            if (g_boot->acpi_s5_valid) {
+                puts(" s5="); putu(g_boot->acpi_s5_typa);
+            }
+            puts(" aml_objs="); putu(g_boot->acpi_aml_nodes);
+            puts(" prt="); putu(g_boot->acpi_prt_count);
             putc('\n');
         } else {
             puts("acpi=none cpus="); putu(g_boot->cpu_count); putc('\n');

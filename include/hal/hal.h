@@ -96,6 +96,12 @@ struct BootInfo {
     PhysAddr acpi_ecam_base = 0;   // ACPI MCFG PCIe ECAM physical base (or 0)
     uint32_t acpi_ecam_end_bus = 0;// ACPI MCFG PCIe ECAM end bus
     uint32_t acpi_cpu_count = 0;   // ACPI MADT enabled CPU count
+    PhysAddr acpi_hpet_base = 0;   // ACPI HPET physical base (or 0)
+    uint16_t acpi_pm1a_cnt = 0;    // ACPI FADT PM1a_CNT I/O port
+    uint8_t  acpi_s5_typa = 0;     // AML-parsed DSDT _S5_ SLP_TYPa
+    bool     acpi_s5_valid = false;// True if DSDT _S5_ package was parsed by AML interpreter
+    uint32_t acpi_aml_nodes = 0;   // Number of AML namespace objects parsed in DSDT
+    uint32_t acpi_prt_count = 0;   // Number of PCI _PRT routing entries parsed in DSDT
     const char* cmdline = nullptr; // Bootloader kernel command line (or nullptr)
 };
 

@@ -1,0 +1,509 @@
+// Freestanding ACPI table parser (RSDP/RSDT/XSDT/MADT/FADT/MCFG/HPET) and minimal AML interpreter
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "hal/hal.h"
+
+namespace hal {
+
+struct AcpiPrtEntry {
+    uint8_t  dev;      // PCI device number (address >> 16)
+    uint8_t  pin;      // INTx pin (0=INTA..3=INTD)
+    uint8_t  direct;   // 1 = source is 0 (direct GSI), 0 = link device
+    uint8_t  pad;
+    uint32_t gsi;      // Global System Interrupt (when direct == 1)
+};
+
+struct AcpiInfo {
+    bool     valid = false;
+    uint8_t  revision = 0;
+    uint64_t lapic_base = 0;
+    uint64_t ioapic_base = 0;
+    uint32_t ioapic_gsi_base = 0;
+    uint64_t ecam_base = 0;
+    uint32_t ecam_end_bus = 0;
+    uint64_t hpet_base = 0;
+    uint16_t hpet_min_tick = 0;
+    uint32_t cpu_count = 0;
+    uint8_t  apic_ids[kMaxCpus]{};
+    uint32_t iso_gsi[16]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    uint16_t iso_flags[16]{};
+
+    // FADT power & reset
+    uint16_t pm1a_cnt = 0;
+    uint16_t pm1b_cnt = 0;
+    uint8_t  reset_space = 0xFFu; // 0 = System Memory, 1 = System I/O
+    uint8_t  reset_value = 0;
+    uint64_t reset_addr = 0;
+    bool     reset_supported = false;
+
+    // AML interpreter results (DSDT)
+    bool     s5_valid = false;
+    uint8_t  s5_typa = 0;
+    uint8_t  s5_typb = 0;
+    uint32_t aml_nodes = 0;
+    static constexpr size_t kMaxPrt = 32;
+    uint32_t prt_count = 0;
+    AcpiPrtEntry prt[kMaxPrt]{};
+};
+
+namespace acpi_detail {
+
+inline uint16_t rd16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+inline uint32_t rd32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+inline uint64_t rd64(const uint8_t* p) {
+    return static_cast<uint64_t>(rd32(p)) | (static_cast<uint64_t>(rd32(p + 4)) << 32);
+}
+
+inline bool checksum_ok(const uint8_t* p, size_t len) {
+    uint8_t sum = 0;
+    for (size_t i = 0; i < len; ++i) sum = static_cast<uint8_t>(sum + p[i]);
+    return sum == 0;
+}
+
+inline bool sig_eq(const uint8_t* p, const char s[4]) {
+    return p[0] == static_cast<uint8_t>(s[0]) && p[1] == static_cast<uint8_t>(s[1]) &&
+           p[2] == static_cast<uint8_t>(s[2]) && p[3] == static_cast<uint8_t>(s[3]);
+}
+
+// --- Clean Minimal AML Bytecode Parser / Evaluator (ACPI Spec 20.2) ---
+
+inline bool decode_pkg_len(const uint8_t* buf, size_t end, size_t& pos, size_t& pkg_end) {
+    if (pos >= end) return false;
+    const size_t start = pos;
+    const uint8_t lead = buf[pos++];
+    const uint8_t extra = static_cast<uint8_t>(lead >> 6);
+    if (extra == 0u) {
+        const size_t len = static_cast<size_t>(lead & 0x3Fu);
+        if (len < 1u || start + len > end) return false;
+        pkg_end = start + len;
+        return true;
+    }
+    if (pos + extra > end) return false;
+    size_t len = static_cast<size_t>(lead & 0x0Fu);
+    for (uint8_t i = 0; i < extra; ++i) {
+        len |= static_cast<size_t>(buf[pos++]) << (4u + static_cast<unsigned>(i) * 8u);
+    }
+    if (len < static_cast<size_t>(1u + extra) || start + len > end) return false;
+    pkg_end = start + len;
+    return true;
+}
+
+inline bool is_lead_name_char(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+// Decodes an AML NameString and records its final 4-char NameSeg in seg_out[4].
+inline bool decode_name(const uint8_t* buf, size_t end, size_t& pos, char seg_out[4]) {
+    seg_out[0] = seg_out[1] = seg_out[2] = seg_out[3] = 0;
+    if (pos >= end) return false;
+    if (buf[pos] == '\\') {
+        ++pos;
+    } else {
+        while (pos < end && buf[pos] == '^') ++pos;
+    }
+    if (pos >= end) return false;
+    uint32_t segs = 1u;
+    if (buf[pos] == 0x00u) {
+        ++pos;
+        return true; // NullName
+    } else if (buf[pos] == 0x2Eu) {
+        ++pos;
+        segs = 2u; // DualNamePrefix
+    } else if (buf[pos] == 0x2Fu) {
+        ++pos;
+        if (pos >= end) return false;
+        segs = buf[pos++]; // MultiNamePrefix
+    } else if (!is_lead_name_char(buf[pos])) {
+        return false;
+    }
+    if (segs == 0u || pos + segs * 4u > end) return false;
+    for (uint32_t s = 0; s < segs; ++s) {
+        for (int k = 0; k < 4; ++k) seg_out[k] = static_cast<char>(buf[pos++]);
+    }
+    return true;
+}
+
+inline bool seg_is(const char seg[4], const char lit[4]) {
+    return seg[0] == lit[0] && seg[1] == lit[1] && seg[2] == lit[2] && seg[3] == lit[3];
+}
+
+// Evaluates a constant AML integer DataObject (Zero/One/Ones/Byte/Word/DWord/QWord).
+inline bool eval_aml_int(const uint8_t* buf, size_t end, size_t& pos, uint64_t& val) {
+    if (pos >= end) return false;
+    const uint8_t op = buf[pos++];
+    switch (op) {
+        case 0x00u: val = 0ULL; return true;
+        case 0x01u: val = 1ULL; return true;
+        case 0xFFu: val = ~0ULL; return true;
+        case 0x0Au:
+            if (pos + 1u > end) return false;
+            val = buf[pos++];
+            return true;
+        case 0x0Bu:
+            if (pos + 2u > end) return false;
+            val = rd16(buf + pos);
+            pos += 2u;
+            return true;
+        case 0x0Cu:
+            if (pos + 4u > end) return false;
+            val = rd32(buf + pos);
+            pos += 4u;
+            return true;
+        case 0x0Eu:
+            if (pos + 8u > end) return false;
+            val = rd64(buf + pos);
+            pos += 8u;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Skips any AML DataObject (integer, string, buffer, package, or NameString reference).
+inline bool skip_aml_data(const uint8_t* buf, size_t end, size_t& pos, int depth) {
+    if (pos >= end || depth > 8) return false;
+    uint64_t dummy = 0;
+    size_t save = pos;
+    if (eval_aml_int(buf, end, pos, dummy)) return true;
+    pos = save;
+    const uint8_t op = buf[pos];
+    if (op == 0x0Du) { // StringPrefix
+        ++pos;
+        while (pos < end && buf[pos] != 0u) ++pos;
+        if (pos < end) ++pos;
+        return true;
+    }
+    if (op == 0x11u || op == 0x12u || op == 0x13u) { // BufferOp / PackageOp / VarPackageOp
+        ++pos;
+        size_t pend = 0;
+        if (!decode_pkg_len(buf, end, pos, pend)) return false;
+        pos = pend;
+        return true;
+    }
+    char seg[4]{};
+    if (decode_name(buf, end, pos, seg)) return true;
+    return false;
+}
+
+inline void parse_s5_package(const uint8_t* buf, size_t pos, size_t pend, AcpiInfo& out) {
+    if (pos >= pend) return;
+    const uint8_t count = buf[pos++];
+    if (count < 1u) return;
+    uint64_t typa = 0, typb = 0;
+    if (!eval_aml_int(buf, pend, pos, typa)) return;
+    if (count >= 2u && pos < pend) {
+        (void)eval_aml_int(buf, pend, pos, typb);
+    }
+    out.s5_typa = static_cast<uint8_t>(typa & 0x07u);
+    out.s5_typb = static_cast<uint8_t>(typb & 0x07u);
+    out.s5_valid = true;
+}
+
+inline void parse_prt_package(const uint8_t* buf, size_t pos, size_t pend, AcpiInfo& out) {
+    if (pos >= pend) return;
+    const uint8_t num_entries = buf[pos++];
+    for (uint8_t i = 0; i < num_entries && pos < pend && out.prt_count < AcpiInfo::kMaxPrt; ++i) {
+        if (buf[pos] != 0x12u) break; // Each _PRT entry is a sub-Package
+        ++pos;
+        size_t sub_end = 0;
+        if (!decode_pkg_len(buf, pend, pos, sub_end)) break;
+        size_t sp = pos;
+        pos = sub_end;
+        if (sp >= sub_end) continue;
+        const uint8_t sub_cnt = buf[sp++];
+        if (sub_cnt < 4u) continue;
+        uint64_t addr = 0, pin = 0, src_int = 0, gsi = 0;
+        if (!eval_aml_int(buf, sub_end, sp, addr)) continue;
+        if (!eval_aml_int(buf, sub_end, sp, pin)) continue;
+        size_t src_save = sp;
+        bool is_direct = false;
+        if (eval_aml_int(buf, sub_end, sp, src_int) && src_int == 0ULL) {
+            is_direct = true;
+        } else {
+            sp = src_save;
+            if (!skip_aml_data(buf, sub_end, sp, 1)) continue;
+        }
+        if (!eval_aml_int(buf, sub_end, sp, gsi)) continue;
+        AcpiPrtEntry& e = out.prt[out.prt_count++];
+        e.dev = static_cast<uint8_t>((addr >> 16) & 0x1Fu);
+        e.pin = static_cast<uint8_t>(pin & 0x03u);
+        e.direct = is_direct ? 1u : 0u;
+        e.pad = 0u;
+        e.gsi = static_cast<uint32_t>(gsi);
+    }
+}
+
+inline void walk_aml(const uint8_t* buf, size_t pos, size_t end, int depth, AcpiInfo& out) {
+    if (depth > 16 || pos >= end) return;
+    while (pos < end) {
+        const uint8_t op = buf[pos];
+        if (op == 0x08u) { // NameOp: 0x08 NameString DataRefObject
+            ++pos;
+            char seg[4]{};
+            if (!decode_name(buf, end, pos, seg)) continue;
+            ++out.aml_nodes;
+            if (pos < end && buf[pos] == 0x12u) { // PackageOp
+                size_t p = pos + 1u;
+                size_t pend = 0;
+                if (decode_pkg_len(buf, end, p, pend)) {
+                    if (!out.s5_valid && seg_is(seg, "_S5_")) {
+                        parse_s5_package(buf, p, pend, out);
+                    } else if (out.prt_count == 0u && seg_is(seg, "_PRT")) {
+                        parse_prt_package(buf, p, pend, out);
+                    }
+                    pos = pend;
+                    continue;
+                }
+            }
+            if (!skip_aml_data(buf, end, pos, depth + 1)) ++pos;
+        } else if (op == 0x10u) { // ScopeOp: 0x10 PkgLength NameString TermList
+            ++pos;
+            size_t pend = 0;
+            if (!decode_pkg_len(buf, end, pos, pend)) continue;
+            char seg[4]{};
+            if (decode_name(buf, pend, pos, seg)) {
+                ++out.aml_nodes;
+                walk_aml(buf, pos, pend, depth + 1, out);
+            }
+            pos = pend;
+        } else if (op == 0x14u) { // MethodOp: 0x14 PkgLength NameString MethodFlags TermList
+            ++pos;
+            size_t pend = 0;
+            if (!decode_pkg_len(buf, end, pos, pend)) continue;
+            char seg[4]{};
+            if (decode_name(buf, pend, pos, seg)) ++out.aml_nodes;
+            pos = pend;
+        } else if (op == 0x5Bu && pos + 1u < end) { // ExtOpPrefix
+            const uint8_t eop = buf[pos + 1u];
+            pos += 2u;
+            if (eop == 0x82u) { // DeviceOp: 0x5B 0x82 PkgLength NameString ObjectList
+                size_t pend = 0;
+                if (!decode_pkg_len(buf, end, pos, pend)) continue;
+                char seg[4]{};
+                if (decode_name(buf, pend, pos, seg)) {
+                    ++out.aml_nodes;
+                    walk_aml(buf, pos, pend, depth + 1, out);
+                }
+                pos = pend;
+            } else if (eop == 0x83u || eop == 0x84u || eop == 0x85u) {
+                // ProcessorOp / PowerResOp / ThermalZoneOp: PkgLength ...
+                size_t pend = 0;
+                if (!decode_pkg_len(buf, end, pos, pend)) continue;
+                char seg[4]{};
+                if (decode_name(buf, pend, pos, seg)) {
+                    ++out.aml_nodes;
+                    if (eop == 0x83u && pos + 6u <= pend) pos += 6u; // ProcID(1)+PblkAddr(4)+PblkLen(1)
+                    else if (eop == 0x84u && pos + 3u <= pend) pos += 3u; // SystemLevel(1)+ResOrder(2)
+                    walk_aml(buf, pos, pend, depth + 1, out);
+                }
+                pos = pend;
+            } else if (eop == 0x81u || eop == 0x86u || eop == 0x87u) {
+                // FieldOp / IndexFieldOp / BankFieldOp
+                size_t pend = 0;
+                if (!decode_pkg_len(buf, end, pos, pend)) continue;
+                pos = pend;
+            } else if (eop == 0x80u) {
+                // OpRegionOp: NameString RegionSpace RegionOffset RegionLen
+                char seg[4]{};
+                if (decode_name(buf, end, pos, seg)) {
+                    ++out.aml_nodes;
+                    if (pos < end) ++pos; // RegionSpace
+                    (void)skip_aml_data(buf, end, pos, depth + 1);
+                    (void)skip_aml_data(buf, end, pos, depth + 1);
+                }
+            } else if (eop == 0x01u) { // MutexOp: NameString SyncFlags
+                char seg[4]{};
+                if (decode_name(buf, end, pos, seg) && pos < end) ++pos;
+            } else if (eop == 0x02u) { // EventOp: NameString
+                char seg[4]{};
+                (void)decode_name(buf, end, pos, seg);
+            }
+        } else {
+            ++pos;
+        }
+    }
+}
+
+inline void parse_dsdt(uint64_t dsdt_pa, uint64_t max_phys, AcpiInfo& out) {
+    if (dsdt_pa == 0 || dsdt_pa + 36ULL > max_phys) return;
+    const auto* hdr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(dsdt_pa));
+    if (!sig_eq(hdr, "DSDT")) return;
+    const uint32_t len = rd32(hdr + 4);
+    if (len < 36u || len > 512u * 1024u || dsdt_pa + len > max_phys) return;
+    if (!checksum_ok(hdr, len)) return;
+    walk_aml(hdr, 36u, len, 0, out);
+}
+
+inline void parse_madt(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
+    if (len < 44u) return;
+    out.lapic_base = rd32(tbl + 36);
+    uint32_t off = 44u;
+    while (off + 2u <= len) {
+        const uint8_t type = tbl[off];
+        const uint8_t rlen = tbl[off + 1u];
+        if (rlen < 2u || off + rlen > len) break;
+        if (type == 0u && rlen >= 8u) {
+            const uint8_t apic_id = tbl[off + 3u];
+            const uint32_t flags = rd32(tbl + off + 4u);
+            if ((flags & 1u) != 0u && out.cpu_count < kMaxCpus) {
+                out.apic_ids[out.cpu_count++] = apic_id;
+            }
+        } else if (type == 1u && rlen >= 12u) {
+            if (out.ioapic_base == 0) {
+                out.ioapic_base = rd32(tbl + off + 4u);
+                out.ioapic_gsi_base = rd32(tbl + off + 8u);
+            }
+        } else if (type == 2u && rlen >= 10u) {
+            const uint8_t src_irq = tbl[off + 3u];
+            if (src_irq < 16u) {
+                out.iso_gsi[src_irq] = rd32(tbl + off + 4u);
+                out.iso_flags[src_irq] = rd16(tbl + off + 8u);
+            }
+        } else if (type == 5u && rlen >= 12u) {
+            out.lapic_base = rd64(tbl + off + 4u);
+        }
+        off += rlen;
+    }
+}
+
+inline void parse_fadt(const uint8_t* tbl, uint32_t len, uint64_t max_phys, AcpiInfo& out) {
+    if (len >= 68u) {
+        const uint32_t pm1a = rd32(tbl + 64u);
+        if (pm1a != 0 && pm1a < 0x10000u) out.pm1a_cnt = static_cast<uint16_t>(pm1a);
+    }
+    if (len >= 72u) {
+        const uint32_t pm1b = rd32(tbl + 68u);
+        if (pm1b != 0 && pm1b < 0x10000u) out.pm1b_cnt = static_cast<uint16_t>(pm1b);
+    }
+    if (len >= 129u) {
+        const uint32_t flags = rd32(tbl + 112u);
+        if ((flags & (1u << 10)) != 0u) { // FADT RESET_REG_SUP
+            out.reset_space = tbl[116u];
+            out.reset_addr  = rd64(tbl + 120u);
+            out.reset_value = tbl[128u];
+            if (out.reset_addr != 0) out.reset_supported = true;
+        }
+    }
+    uint64_t dsdt_pa = 0;
+    if (len >= 148u) {
+        const uint64_t x_dsdt = rd64(tbl + 140u);
+        if (x_dsdt != 0 && x_dsdt < max_phys) dsdt_pa = x_dsdt;
+    }
+    if (dsdt_pa == 0 && len >= 44u) {
+        dsdt_pa = rd32(tbl + 40u);
+    }
+    if (dsdt_pa != 0) parse_dsdt(dsdt_pa, max_phys, out);
+}
+
+inline void parse_mcfg(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
+    if (len >= 60u) {
+        out.ecam_base = rd64(tbl + 44u);
+        out.ecam_end_bus = tbl[55u];
+    }
+}
+
+inline void parse_hpet(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
+    if (len >= 56u) {
+        // GenericAddressStructure starts at offset 40: [0]=space_id, [4..11]=address
+        if (tbl[40u] == 0u) {
+            out.hpet_base = rd64(tbl + 44u);
+            out.hpet_min_tick = rd16(tbl + 53u);
+        }
+    }
+}
+
+inline bool scan_rsdp_range(uintptr_t start, uintptr_t end, uint64_t& rsdp_out) {
+    for (uintptr_t a = start; a + 20u <= end; a += 16u) {
+        const auto* p = reinterpret_cast<const uint8_t*>(a);
+        if (p[0] == 'R' && p[1] == 'S' && p[2] == 'D' && p[3] == ' ' &&
+            p[4] == 'P' && p[5] == 'T' && p[6] == 'R' && p[7] == ' ') {
+            if (!checksum_ok(p, 20u)) continue;
+            const uint8_t rev = p[15u];
+            if (rev >= 2u && (a + 36u > end || !checksum_ok(p, 36u))) continue;
+            rsdp_out = static_cast<uint64_t>(a);
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace acpi_detail
+
+// Scans PC BIOS EBDA + 0xE0000..0xFFFFF for the ACPI RSDP.
+inline uint64_t acpi_find_rsdp_bios() {
+    uint64_t rsdp = 0;
+    const uint16_t ebda_seg = *reinterpret_cast<const volatile uint16_t*>(0x040Eu);
+    const uintptr_t ebda = static_cast<uintptr_t>(ebda_seg) << 4;
+    if (ebda >= 0x80000u && ebda < 0xA0000u) {
+        if (acpi_detail::scan_rsdp_range(ebda, ebda + 1024u, rsdp)) return rsdp;
+    }
+    if (acpi_detail::scan_rsdp_range(0xE0000u, 0x100000u, rsdp)) return rsdp;
+    return 0;
+}
+
+// Parses ACPI RSDP -> XSDT/RSDT -> MADT/FADT/MCFG/HPET + DSDT AML into `out`.
+inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out) {
+    out = AcpiInfo{};
+    if (rsdp_pa == 0 || rsdp_pa + 20ULL > max_phys) return false;
+    const auto* rsdp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rsdp_pa));
+    if (!(rsdp[0] == 'R' && rsdp[1] == 'S' && rsdp[2] == 'D' && rsdp[3] == ' ' &&
+          rsdp[4] == 'P' && rsdp[5] == 'T' && rsdp[6] == 'R' && rsdp[7] == ' ')) {
+        return false;
+    }
+    if (!acpi_detail::checksum_ok(rsdp, 20u)) return false;
+
+    const uint8_t rev = rsdp[15u];
+    out.revision = rev;
+    uint64_t sdt_pa = acpi_detail::rd32(rsdp + 16u);
+    bool use_xsdt = false;
+    if (rev >= 2u && rsdp_pa + 36ULL <= max_phys && acpi_detail::checksum_ok(rsdp, 36u)) {
+        const uint64_t xsdt = acpi_detail::rd64(rsdp + 24u);
+        if (xsdt != 0 && xsdt + 36ULL <= max_phys) {
+            sdt_pa = xsdt;
+            use_xsdt = true;
+        }
+    }
+    if (sdt_pa == 0 || sdt_pa + 36ULL > max_phys) return false;
+    const auto* sdt = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(sdt_pa));
+    const uint32_t sdt_len = acpi_detail::rd32(sdt + 4u);
+    if (sdt_len < 36u || sdt_len > 65536u || sdt_pa + sdt_len > max_phys) return false;
+    if (!acpi_detail::checksum_ok(sdt, sdt_len)) return false;
+
+    const uint32_t esz = use_xsdt ? 8u : 4u;
+    const uint32_t cnt = (sdt_len - 36u) / esz;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint64_t tpa = use_xsdt ? acpi_detail::rd64(sdt + 36u + i * 8u)
+                                      : static_cast<uint64_t>(acpi_detail::rd32(sdt + 36u + i * 4u));
+        if (tpa == 0 || tpa + 36ULL > max_phys) continue;
+        const auto* tbl = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(tpa));
+        const uint32_t tlen = acpi_detail::rd32(tbl + 4u);
+        if (tlen < 36u || tlen > 65536u || tpa + tlen > max_phys) continue;
+        if (!acpi_detail::checksum_ok(tbl, tlen)) continue;
+        if (acpi_detail::sig_eq(tbl, "APIC")) {
+            acpi_detail::parse_madt(tbl, tlen, out);
+        } else if (acpi_detail::sig_eq(tbl, "FACP")) {
+            acpi_detail::parse_fadt(tbl, tlen, max_phys, out);
+        } else if (acpi_detail::sig_eq(tbl, "MCFG")) {
+            acpi_detail::parse_mcfg(tbl, tlen, out);
+        } else if (acpi_detail::sig_eq(tbl, "HPET")) {
+            acpi_detail::parse_hpet(tbl, tlen, out);
+        }
+    }
+    out.valid = (out.lapic_base != 0 || out.ecam_base != 0 || out.pm1a_cnt != 0 || out.hpet_base != 0);
+    return out.valid;
+}
+
+} // namespace hal
