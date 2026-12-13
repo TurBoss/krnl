@@ -780,12 +780,19 @@ struct NfsClient {
 
     // OPEN file (existing or create) in parent dir FH
     bool open_file(abi::IoRing& ring, const NfsFh& dir_fh, const char* name, size_t nlen,
-                   uint32_t open_flags, NfsFh* out_fh, NfsStateId* out_sid) {
+                   uint32_t open_flags, uint32_t owner_id, NfsFh* out_fh, NfsStateId* out_sid) {
         if (!mounted) return false;
         const bool want_create = (open_flags & abi::kOpenCreate) != 0;
         const uint32_t access = ((open_flags & abi::kOpenWrite) && (open_flags & abi::kOpenRead))
                                 ? kOpenAccessBoth
                                 : ((open_flags & abi::kOpenWrite) ? kOpenAccessWrite : kOpenAccessRead);
+        uint8_t owner_buf[8] = {
+            'k', 'r', 'n', 'l',
+            static_cast<uint8_t>((owner_id >> 24) & 0xFFu),
+            static_cast<uint8_t>((owner_id >> 16) & 0xFFu),
+            static_cast<uint8_t>((owner_id >> 8) & 0xFFu),
+            static_cast<uint8_t>(owner_id & 0xFFu),
+        };
         XdrEnc enc = begin_compound(4u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
@@ -795,7 +802,7 @@ struct NfsClient {
         enc.put_u32(access | 0x00000400u); // share_access | OPEN4_SHARE_ACCESS_WANT_NO_DELEG
         enc.put_u32(0u);        // share_deny = NONE
         enc.put_u64(client_id); // owner.clientid
-        enc.put_cstr("krnl");   // owner.owner
+        enc.put_opaque(owner_buf, sizeof(owner_buf)); // per-fid open_owner so concurrent opens get distinct stateids
         if (want_create) {
             enc.put_u32(1u);    // OPEN4_CREATE
             enc.put_u32(0u);    // UNCHECKED4
@@ -1215,7 +1222,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     NfsFh dir_fh{};
                     if (!split_parent(msg.data, plen, &par, &parl, &leaf, &leafl) ||
                         !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
-                        !g_nfs.open_file(ring, dir_fh, leaf, leafl, msg.file_offset, &f.fh, &f.sid)) {
+                        !g_nfs.open_file(ring, dir_fh, leaf, leafl, msg.file_offset, fid, &f.fh, &f.sid)) {
                         f.used = false;
                         reply_status = abi::kErrNoEnt;
                     } else {
