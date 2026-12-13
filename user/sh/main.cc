@@ -989,6 +989,17 @@ void record_history(const char* cmd) {
 
 void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                    uint32_t shm_id, char* shm_buf, const char* cmdline);
+[[gnu::noinline]] void sh_set_fg_pid(abi::IoRing& ring, int32_t pid) {
+    const int32_t cfd = usr::p9_open(ring, "/dev/consctl", abi::kOpenWrite);
+    if (cfd < 0) return;
+    char msg[24]{};
+    size_t mp = usr::append_str(msg, 0, "fg ");
+    mp = usr::append_uint(msg, mp, static_cast<uint64_t>(pid > 0 ? pid : 0));
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
+                                       reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(mp), 0, 252));
+    usr::close(ring, cfd);
+}
+
 [[gnu::noinline]] int32_t exec_file_elf(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                         const char* path, const char* args,
                                         char* out_buf, size_t out_cap);
@@ -2218,7 +2229,10 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         out_buf[got] = '\0';
         usr::close(ring, p[0]);
     }
-    return usr::wait(ring, tid);
+    if (!capture) sh_set_fg_pid(ring, tid);
+    const int32_t rc = usr::wait(ring, tid);
+    if (!capture) sh_set_fg_pid(ring, 0);
+    return rc;
 }
 
 [[gnu::noinline]] void run_ext2test(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
@@ -4406,7 +4420,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
         while (*p && *p != ' ' && pi + 1 < sizeof(path)) path[pi++] = *p++;
         path[pi] = '\0';
         while (*p == ' ') ++p;
-        const char* args = p;
+        const char* args = cmd + 5; // Include program path as argv[0] for libc main(argc, argv)
         const size_t args_len = usr::cstr_len(args);
 
         abi::StatInfo st{};
@@ -4458,8 +4472,11 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                         sp.aux[1] = args_len;
                     }
                     const int32_t child = usr::ring_call(ring, sp);
-                    if (child >= 0) exit_code = usr::wait(ring, child);
-                    else exit_code = 1000 + static_cast<int32_t>(elf_buf[0]);
+                    if (child >= 0) {
+                        sh_set_fg_pid(ring, child);
+                        exit_code = usr::wait(ring, child);
+                        sh_set_fg_pid(ring, 0);
+                    } else exit_code = 1000 + static_cast<int32_t>(elf_buf[0]);
                 }
             } else {
                 exit_code = 300 - efd;
