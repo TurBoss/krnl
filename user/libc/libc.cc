@@ -164,6 +164,7 @@ krnl_file g_stderr_obj = {2, false, false, true, -1, 0};
 char g_arg_raw[128];
 char* g_argv[16];
 char g_env_buf[256];
+bool g_env_cached = false;
 char g_env_val[128];
 
 // Simple freestanding free-list heap allocator over kMap.
@@ -758,8 +759,8 @@ int execv(const char* path, char* const argv[]) {
 }
 
 int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
-    if (!fds || nfds == 0 || nfds > 8) return -1;
-    abi::PollFd kfds[8]{};
+    if (!fds || nfds == 0 || nfds > 32) return -1;
+    abi::PollFd kfds[32]{};
     for (nfds_t i = 0; i < nfds; ++i) {
         int raw_fd = fds[i].fd;
         if (raw_fd >= kSockFdBase && raw_fd < kSockFdBase + kMaxSocks) {
@@ -770,21 +771,33 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
         kfds[i].events = static_cast<uint16_t>(fds[i].events);
         kfds[i].revents = 0;
     }
-    const int max_tries = (timeout_ms > 0) ? (timeout_ms / 10 + 1) : ((timeout_ms < 0) ? 100 : 1);
-    for (int t = 0; t < max_tries; ++t) {
-        const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0,
-                                                                    reinterpret_cast<uintptr_t>(kfds),
-                                                                    static_cast<uint32_t>(nfds), 0, 2));
-        if (r < 0) return -1;
-        if (r > 0 || t + 1 >= max_tries) {
+    int elapsed = 0;
+    while (true) {
+        int32_t ready = 0;
+        for (nfds_t off = 0; off < nfds; off += 8) {
+            const uint32_t chunk = static_cast<uint32_t>((nfds - off > 8) ? 8 : (nfds - off));
+            const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0,
+                                                                        reinterpret_cast<uintptr_t>(&kfds[off]),
+                                                                        chunk, 0, 2));
+            if (r < 0) return -1;
+            ready += r;
+        }
+        if (ready > 0 || timeout_ms == 0 || (timeout_ms > 0 && elapsed >= timeout_ms)) {
             for (nfds_t i = 0; i < nfds; ++i) {
                 fds[i].revents = static_cast<short>(kfds[i].revents);
             }
-            return static_cast<int>(r);
+            return static_cast<int>(ready);
         }
-        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 2));
+        uint32_t step = 10u;
+        if (timeout_ms > 0 && timeout_ms - elapsed < 10) {
+            step = static_cast<uint32_t>(timeout_ms - elapsed);
+        }
+        int32_t sr = abi::kErrAgain;
+        while (sr == abi::kErrAgain) {
+            sr = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, step, 2));
+        }
+        if (timeout_ms > 0) elapsed += static_cast<int>(step);
     }
-    return 0;
 }
 
 int stat(const char* path, struct stat* st) {
@@ -1246,15 +1259,28 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
                 if (p > 9) p = 9;
                 uint32_t scale_i = 1u;
                 for (int k = 0; k < p; ++k) scale_i *= 10u;
-                uint32_t ipart = static_cast<uint32_t>(static_cast<int32_t>(v));
-                const double frac_d = (v - static_cast<double>(static_cast<int32_t>(ipart))) * static_cast<double>(scale_i) + 0.5;
-                uint32_t fpart = static_cast<uint32_t>(static_cast<int32_t>(frac_d));
+                constexpr double kB30 = 1073741824.0;
+                constexpr double kMaxVal = kB30 * kB30 - 1024.0; // < 2^60, fits in uint64_t
+                if (v > kMaxVal) v = kMaxVal;
+                const int32_t hi = static_cast<int32_t>(v / kB30);
+                const double rem_d = v - static_cast<double>(hi) * kB30;
+                int32_t lo = static_cast<int32_t>(rem_d);
+                if (lo < 0) lo = 0;
+                uint64_t ipart = (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 30) |
+                                 static_cast<uint64_t>(static_cast<uint32_t>(lo));
+                const double frac_d = (rem_d - static_cast<double>(lo)) *
+                                      static_cast<double>(static_cast<int32_t>(scale_i)) + 0.5;
+                uint32_t fpart = (frac_d > 0.0) ? static_cast<uint32_t>(static_cast<int32_t>(frac_d)) : 0u;
                 if (fpart >= scale_i) { fpart -= scale_i; ++ipart; }
-                char itmp[16];
+                char itmp[24];
                 int in = 0;
-                uint32_t t = ipart;
+                uint64_t t = ipart;
                 if (t == 0) itmp[in++] = '0';
-                else while (t > 0) { itmp[in++] = static_cast<char>('0' + (t % 10u)); t /= 10u; }
+                else while (t > 0) {
+                    uint32_t rem = 0u;
+                    t = abi::divmod_u64_u32(t, 10u, &rem);
+                    itmp[in++] = static_cast<char>('0' + rem);
+                }
                 while (in > 0 && fp < 60) fbuf[fp++] = itmp[--in];
                 if (p > 0 && fp < 60) {
                     fbuf[fp++] = '.';
@@ -1301,9 +1327,16 @@ int snprintf(char* buf, size_t cap, const char* fmt, ...) {
 
 char* getenv(const char* name) {
     if (!name || name[0] == '\0') return nullptr;
-    const ssize_t n = readfile(AT_FDCWD, "/proc/env", g_env_buf, sizeof(g_env_buf) - 1, 0);
-    if (n <= 0) return nullptr;
-    g_env_buf[n] = '\0';
+    if (!g_env_cached) {
+        const ssize_t n = readfile(AT_FDCWD, "/proc/env", g_env_buf, sizeof(g_env_buf) - 1, 0);
+        if (n <= 0) {
+            g_env_buf[0] = '\0';
+        } else {
+            g_env_buf[n] = '\0';
+        }
+        g_env_cached = true;
+    }
+    if (g_env_buf[0] == '\0') return nullptr;
     const size_t nlen = strlen(name);
     const char* p = g_env_buf;
     while (*p != '\0') {
@@ -1342,6 +1375,7 @@ int setenv(const char* name, const char* value, int /*overwrite*/) {
     if (wfd < 0) return -1;
     const ssize_t wr = write(wfd, cur, pos);
     close(wfd);
+    g_env_cached = false;
     return (wr >= 0) ? 0 : -1;
 }
 
@@ -1564,8 +1598,14 @@ int vsscanf(const char* str, const char* fmt, va_list ap) {
         }
         ++f;
         if (*f == '%') { if (*s != '%') break; ++s; continue; }
+        size_t width = 0;
+        while (*f >= '0' && *f <= '9') {
+            width = width * 10u + static_cast<size_t>(*f - '0');
+            ++f;
+        }
         bool is_long = false;
         if (*f == 'l') { is_long = true; ++f; }
+        if (*f == '\0') break;
         if (*f == 'd' || *f == 'i' || *f == 'u' || *f == 'x') {
             while (isspace(static_cast<unsigned char>(*s))) ++s;
             char* end = nullptr;
@@ -1589,7 +1629,11 @@ int vsscanf(const char* str, const char* fmt, va_list ap) {
             while (isspace(static_cast<unsigned char>(*s))) ++s;
             if (*s == '\0') break;
             char* dst = va_arg(ap, char*);
-            while (*s && !isspace(static_cast<unsigned char>(*s))) *dst++ = *s++;
+            size_t count = 0;
+            while (*s && !isspace(static_cast<unsigned char>(*s)) && (width == 0 || count < width)) {
+                *dst++ = *s++;
+                ++count;
+            }
             *dst = '\0';
             ++assigned;
         } else if (*f == 'c') {

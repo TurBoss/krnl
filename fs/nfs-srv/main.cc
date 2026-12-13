@@ -185,6 +185,7 @@ constexpr uint32_t kOpReadDir         = 26u;
 constexpr uint32_t kOpRemove          = 28u;
 constexpr uint32_t kOpRename          = 29u;
 constexpr uint32_t kOpSaveFh          = 32u;
+constexpr uint32_t kOpSetAttr         = 34u;
 constexpr uint32_t kOpWrite           = 38u;
 constexpr uint32_t kOpExchangeId      = 42u;
 constexpr uint32_t kOpCreateSession   = 43u;
@@ -835,7 +836,34 @@ struct NfsClient {
         }
         if (dec.get_u32() != kOpGetFh || dec.get_u32() != kNfs4Ok) return false;
         out_fh->len = dec.get_opaque(out_fh->data, sizeof(out_fh->data));
-        return dec.ok && out_fh->len > 0 && out_fh->len <= kMaxFhLen;
+        if (!dec.ok || out_fh->len == 0 || out_fh->len > kMaxFhLen) return false;
+        if ((open_flags & abi::kOpenTrunc) != 0u) {
+            if (!setattr_size(ring, *out_fh, *out_sid, 0u)) return false;
+        }
+        return true;
+    }
+
+    bool setattr_size(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid, uint64_t new_size) {
+        if (!mounted || fh.len == 0) return false;
+        XdrEnc enc = begin_compound(3u);
+        put_sequence(enc);
+        enc.put_u32(kOpPutFh);
+        enc.put_opaque(fh.data, fh.len);
+        enc.put_u32(kOpSetAttr);
+        enc.put_u32(sid.seqid);
+        enc.put_fixed(sid.other, 12);
+        enc.put_u32(1u);            // attrmask: 1 word
+        enc.put_u32(kFattrSizeBit); // FATTR4_SIZE (4)
+        enc.put_u32(8u);            // attr_vals len = 8
+        enc.put_u64(new_size);
+
+        XdrDec dec(nullptr, 0);
+        uint32_t cst = 1, nres = 0;
+        if (!call_compound(ring, enc, dec, &cst, &nres)) return false;
+        if (!parse_sequence(dec) || cst != kNfs4Ok) return false;
+        if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
+        if (dec.get_u32() != kOpSetAttr || dec.get_u32() != kNfs4Ok) return false;
+        return dec.ok;
     }
 
     void close_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid, bool commit_writes = false) {
@@ -915,40 +943,49 @@ struct NfsClient {
 
     size_t readdir_list(abi::IoRing& ring, const NfsFh& dir_fh, char* out, size_t cap) {
         if (!mounted || cap == 0) return 0;
-        XdrEnc enc = begin_compound(3u);
-        put_sequence(enc);
-        enc.put_u32(kOpPutFh);
-        enc.put_opaque(dir_fh.data, dir_fh.len);
-        enc.put_u32(kOpReadDir);
-        enc.put_u64(0u);            // cookie
-        const uint8_t zero8[8]{};
-        enc.put_fixed(zero8, 8);    // cookieverf
-        enc.put_u32(1024u);         // dircount
-        enc.put_u32(2048u);         // maxcount
-        enc.put_u32(0u);            // attr_request bitmap len = 0
-
-        XdrDec dec(nullptr, 0);
-        uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres)) return 0;
-        if (!parse_sequence(dec) || cst != kNfs4Ok) return 0;
-        if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return 0;
-        if (dec.get_u32() != kOpReadDir || dec.get_u32() != kNfs4Ok) return 0;
-        dec.skip(8); // cookieverf
-
+        uint64_t cookie = 0u;
+        uint8_t cookieverf[8]{};
         size_t pos = 0;
-        while (dec.ok && dec.get_u32() != 0u) {
-            (void)dec.get_u64(); // cookie
-            char name[128]{};
-            const uint32_t nlen = dec.get_opaque(name, sizeof(name) - 1);
-            // skip fattr4 (bitmap + opaque vals)
-            const uint32_t bmlen = dec.get_u32();
-            if (!dec.ok || bmlen > 16u) break;
-            for (uint32_t i = 0; i < bmlen && dec.ok; ++i) (void)dec.get_u32();
-            dec.get_opaque(nullptr, 0);
+        bool eof = false;
+
+        for (uint32_t page = 0; page < 16u && !eof && pos + 1 < cap; ++page) {
+            XdrEnc enc = begin_compound(3u);
+            put_sequence(enc);
+            enc.put_u32(kOpPutFh);
+            enc.put_opaque(dir_fh.data, dir_fh.len);
+            enc.put_u32(kOpReadDir);
+            enc.put_u64(cookie);
+            enc.put_fixed(cookieverf, 8);
+            enc.put_u32(1024u);         // dircount
+            enc.put_u32(2048u);         // maxcount
+            enc.put_u32(0u);            // attr_request bitmap len = 0
+
+            XdrDec dec(nullptr, 0);
+            uint32_t cst = 1, nres = 0;
+            if (!call_compound(ring, enc, dec, &cst, &nres)) break;
+            if (!parse_sequence(dec) || cst != kNfs4Ok) break;
+            if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) break;
+            if (dec.get_u32() != kOpReadDir || dec.get_u32() != kNfs4Ok) break;
+            dec.get_fixed(cookieverf, 8);
+
+            bool got_entry = false;
+            while (dec.ok && dec.get_u32() != 0u) {
+                cookie = dec.get_u64();
+                char name[128]{};
+                const uint32_t nlen = dec.get_opaque(name, sizeof(name) - 1);
+                // skip fattr4 (bitmap + opaque vals)
+                const uint32_t bmlen = dec.get_u32();
+                if (!dec.ok || bmlen > 16u) break;
+                for (uint32_t i = 0; i < bmlen && dec.ok; ++i) (void)dec.get_u32();
+                dec.get_opaque(nullptr, 0);
+                if (!dec.ok) break;
+                got_entry = true;
+                const uint32_t copy_len = (nlen < sizeof(name) - 1) ? nlen : static_cast<uint32_t>(sizeof(name) - 1);
+                if (pos > 0 && pos + 1 < cap) out[pos++] = ' ';
+                for (uint32_t i = 0; i < copy_len && pos + 1 < cap; ++i) out[pos++] = name[i];
+            }
             if (!dec.ok) break;
-            const uint32_t copy_len = (nlen < sizeof(name) - 1) ? nlen : static_cast<uint32_t>(sizeof(name) - 1);
-            if (pos > 0 && pos + 1 < cap) out[pos++] = ' ';
-            for (uint32_t i = 0; i < copy_len && pos + 1 < cap; ++i) out[pos++] = name[i];
+            eof = (dec.get_u32() != 0u) || !got_entry;
         }
         out[pos] = '\0';
         return pos;
@@ -1198,7 +1235,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const OpenFid& f = g_fids[fid - 1];
                     if (f.is_dir) {
-                        char lbuf[512]{};
+                        static char lbuf[2048];
                         const size_t lpos = g_nfs.readdir_list(ring, f.fh, lbuf, sizeof(lbuf));
                         const size_t n = (lpos < msg.len) ? lpos : msg.len;
                         if (dst) {

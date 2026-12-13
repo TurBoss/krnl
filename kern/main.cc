@@ -277,6 +277,7 @@ struct PciDevice {
     uint32_t bar0;
     uint64_t bar0_addr;
     uint32_t bar0_size;
+    uint32_t bar_sizes[6];
     uint64_t bar1_addr;
     uint64_t bar2_addr;
     uint64_t bar4_addr;
@@ -376,6 +377,31 @@ void enumerate_pci_bus_num(uint8_t bus) {
             d.bar0          = eff_bar0;
             d.bar0_addr     = bar0_addr;
             d.bar0_size     = bar0_size;
+            d.bar_sizes[0]  = bar0_size;
+            if (hdr_type == 0 && g_hal->pci_write32) {
+                const uint32_t saved_cmd = eff_cmd;
+                g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand,
+                                   saved_cmd & ~static_cast<uint32_t>(abi::kPciCmdIoSpace | abi::kPciCmdMemSpace));
+                for (uint8_t bi = bar0_is_64 ? 2u : 1u; bi < 6u; ++bi) {
+                    const uint8_t reg = static_cast<uint8_t>(abi::kPciRegBar0 + bi * 4u);
+                    const uint32_t orig = g_hal->pci_read32(bus, slot, func, reg);
+                    if (orig == 0xFFFFFFFFu) continue;
+                    const bool is_io = (orig & 1u) != 0u;
+                    const bool is_64 = (!is_io && (orig & 0x6u) == 0x4u);
+                    g_hal->pci_write32(bus, slot, func, reg, 0xFFFFFFFFu);
+                    const uint32_t mask = g_hal->pci_read32(bus, slot, func, reg);
+                    g_hal->pci_write32(bus, slot, func, reg, orig);
+                    if (is_io) {
+                        const uint32_t m = mask & ~0x3u;
+                        if (m != 0u && m != 0xFFFFFFFCu) d.bar_sizes[bi] = (~m + 1u) & 0xFFFFu;
+                    } else {
+                        const uint32_t m = mask & ~0xFu;
+                        if (m != 0u && m != 0xFFFFFFF0u) d.bar_sizes[bi] = ~m + 1u;
+                    }
+                    if (is_64) ++bi;
+                }
+                g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand, saved_cmd);
+            }
             auto read_mem_bar = [&](uint8_t reg) -> uint64_t {
                 if (hdr_type != 0) return 0ull;
                 const uint32_t lo = g_hal->pci_read32(bus, slot, func, reg);
@@ -672,6 +698,7 @@ uint32_t g_online_cpu_mask = 1u;
 uint32_t g_online_cpu_count = 1u;
 uint32_t g_tlb_shootdowns = 0u;
 uint32_t g_c1_tlb_flushes = 0u;
+volatile uint32_t g_tlb_ack_mask = 0u;
 uint32_t g_worker_rr = 0u;
 
 void tlb_shootdown_broadcast(uint32_t aspace) {
@@ -683,18 +710,38 @@ void tlb_shootdown_broadcast(uint32_t aspace) {
         .payload = static_cast<uint32_t>(aspace),
         .reserved = 0,
     };
-    if (abi::atomic_load_acq(&g_core1_online) != 0) {
+    uint32_t wait_mask = 0u;
+    if (abi::atomic_load_acq(&g_core1_online) != 0 && g_sec_cpu_id < 32u) {
+        const uint32_t bit = 1u << g_sec_cpu_id;
+        __atomic_fetch_or(&g_tlb_ack_mask, bit, __ATOMIC_ACQ_REL);
         if (g_ic_to_core1.push(msg)) {
+            wait_mask |= bit;
             g_hal->ipi_send(g_sec_cpu_id);
+        } else {
+            __atomic_fetch_and(&g_tlb_ack_mask, ~bit, __ATOMIC_ACQ_REL);
         }
     }
-    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+    for (uint32_t c = 0; c < hal::kMaxCpus && c < 32u; ++c) {
         if (c == g_boot->boot_cpu_id || c == g_sec_cpu_id) continue;
         if (abi::atomic_load_acq(&g_cpus[c].online) != 0) {
+            const uint32_t bit = 1u << c;
+            __atomic_fetch_or(&g_tlb_ack_mask, bit, __ATOMIC_ACQ_REL);
             if (g_cpus[c].to_cpu.push(msg)) {
+                wait_mask |= bit;
                 g_hal->ipi_send(c);
+            } else {
+                __atomic_fetch_and(&g_tlb_ack_mask, ~bit, __ATOMIC_ACQ_REL);
             }
         }
+    }
+    if (wait_mask != 0u) {
+        for (uint32_t spin = 0; spin < 50000u; ++spin) {
+            if ((__atomic_load_n(&g_tlb_ack_mask, __ATOMIC_ACQUIRE) & wait_mask) == 0u) break;
+#if defined(__x86_64__) || defined(__i386__)
+            asm volatile("pause");
+#endif
+        }
+        __atomic_fetch_and(&g_tlb_ack_mask, ~wait_mask, __ATOMIC_ACQ_REL);
     }
 }
 Task g_xcore_spawn_task; // Handoff slot for dynamic Core 1 kSpawn
@@ -3338,6 +3385,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         : ((is_rtl8139_mmio || is_3com_mmio || is_via_mmio) ? d.bar1_addr
                             : (is_scsi_mmio ? d.bar1_addr
                                 : (virtio_bar != 0 ? virtio_bar : (!d.bar0_is_io ? static_cast<uint64_t>(d.bar0_addr) : 0ull)))));
+                const uint8_t map_bar_idx = is_ahci ? 5u
+                    : (is_rtl_mmio ? 2u
+                        : ((is_rtl8139_mmio || is_3com_mmio || is_via_mmio || is_scsi_mmio) ? 1u
+                            : (virtio_bar != 0 ? d.virtio.bar_idx : 0u)));
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
                     const uint32_t need = (is_rtl_mmio || is_rtl8139_mmio || is_3com_mmio || is_via_mmio || is_scsi_mmio || is_uhci || is_pata) ? 0x07u
@@ -3365,8 +3416,9 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         : (g_boot->user_vbase + 0x40000u);
                     size_t fb_pages = d.virtio.valid ? 4u : 80u;
                     if (use_hires) {
-                        const uint32_t vram_bytes = (!is_intel && d.bar0_size != 0 && d.bar0_size < g_boot->fb_vsize)
-                            ? d.bar0_size : g_boot->fb_vsize;
+                        const uint32_t fb_bar_size = is_intel ? d.bar_sizes[2] : d.bar_sizes[0];
+                        const uint32_t vram_bytes = (fb_bar_size != 0 && fb_bar_size < g_boot->fb_vsize)
+                            ? fb_bar_size : g_boot->fb_vsize;
                         fb_pages = vram_bytes / 4096u;
                     }
                     for (size_t p = 0; p < fb_pages; ++p) {
@@ -3382,7 +3434,12 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         if (g_boot->user_vsize < 0x200000u) return abi::kErrNoMem;
                         const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar0_addr) & ~0xFFFULL;
                         const hal::VirtAddr r_va = g_boot->user_vbase + g_boot->user_vsize - 0x100000u;
-                        for (size_t p = 0; p < 128u; ++p) {
+                        size_t r_pages = 128u;
+                        if (d.bar_sizes[0] != 0) {
+                            const size_t bp = (static_cast<size_t>(d.bar_sizes[0]) + 4095u) / 4096u;
+                            if (bp < r_pages) r_pages = bp;
+                        }
+                        for (size_t p = 0; p < r_pages; ++p) {
                             if (!g_hal->aspace_map_page(t->aspace, r_va + p * 4096u, r_pa + p * 4096u,
                                                         hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
                                 return abi::kErrNoMem;
@@ -3393,7 +3450,12 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         // Matrox MGA BAR1 = 16 KiB MMIO control registers (ILOAD + 2D/3D + CRTC + DAC).
                         const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar1_addr) & ~0xFFFULL;
                         const hal::VirtAddr r_va = g_boot->user_vbase + 0x104000u;
-                        for (size_t p = 0; p < 4u; ++p) {
+                        size_t r_pages = 4u;
+                        if (d.bar_sizes[1] != 0) {
+                            const size_t bp = (static_cast<size_t>(d.bar_sizes[1]) + 4095u) / 4096u;
+                            if (bp < r_pages) r_pages = bp;
+                        }
+                        for (size_t p = 0; p < r_pages; ++p) {
                             if (!g_hal->aspace_map_page(t->aspace, r_va + p * 4096u, r_pa + p * 4096u,
                                                         hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
                                 return abi::kErrNoMem;
@@ -3402,7 +3464,11 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         info.mmio2_va = static_cast<uint64_t>(r_va);
                     } else if (d.bar2_addr != 0) {
                         const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar2_addr) & ~0xFFFULL;
-                        const size_t r_pages = is_radeon ? 16u : 1u; // ATI Radeon BAR2 = 64 KiB MMIO registers
+                        size_t r_pages = is_radeon ? 16u : 1u; // ATI Radeon BAR2 = 64 KiB MMIO registers
+                        if (d.bar_sizes[2] != 0) {
+                            const size_t bp = (static_cast<size_t>(d.bar_sizes[2]) + 4095u) / 4096u;
+                            if (bp < r_pages) r_pages = bp;
+                        }
                         if (r_pages > 4u && g_boot->user_vsize < 0x200000u) return abi::kErrNoMem;
                         const hal::VirtAddr r_va = (r_pages > 4u)
                             ? (g_boot->user_vbase + g_boot->user_vsize - 0x100000u)
@@ -3427,8 +3493,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     size_t np = ((d.vendor == abi::kPciVendIntel && (d.device == abi::kPciDevIntelE1000 || d.device == abi::kPciDevIntelE1000e)) ||
                                  (d.vendor == abi::kPciVendApple && (d.device == abi::kPciDevAppleSungem || d.device == abi::kPciDevAppleSungem2 || d.device == abi::kPciDevAppleK2Gmac)))
                         ? 8u : ((is_nvme || is_xhci || is_hda) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u)));
-                    if (map_bar == d.bar0_addr && d.bar0_size != 0) {
-                        const size_t bar_pages = (static_cast<size_t>(d.bar0_size) + 4095u) / 4096u;
+                    if (map_bar_idx < 6u && d.bar_sizes[map_bar_idx] != 0) {
+                        const size_t bar_pages = (static_cast<size_t>(d.bar_sizes[map_bar_idx]) + 4095u) / 4096u;
                         if (bar_pages < np) np = bar_pages;
                     }
                     for (size_t p = 0; p < np; ++p) {
@@ -3653,6 +3719,11 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         const uint64_t pa = static_cast<uint64_t>(base_pa) + page_off;
         if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
             return abi::kErrPerm;
+        }
+        const size_t slot = static_cast<size_t>(shm_id - 1u);
+        if (slot < kMaxShmObjects && (t->shm_owned_mask & (1ULL << slot)) == 0) {
+            t->shm_owned_mask |= (1ULL << slot);
+            __atomic_fetch_add(&g_shm_refs[slot], 1u, __ATOMIC_ACQ_REL);
         }
         return abi::kErrOk;
     }
@@ -3919,6 +3990,33 @@ void close_task_fds(Task& t) {
                     g_pipes[fd.server_fid].active = false;
                 }
             }
+        } else if (fd.kind == FdKind::kService && fd.server_fid != 0 &&
+                   fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
+            bool still_referenced = false;
+            for (size_t ti = 0; ti < g_task_count && !still_referenced; ++ti) {
+                if (g_tasks[ti].state == TaskState::kUnused) continue;
+                for (size_t fi = 0; fi < kMaxFds; ++fi) {
+                    if (&g_tasks[ti] == &t && fi == i) continue;
+                    const FdEntry& o = g_tasks[ti].fds[fi];
+                    if (o.kind == FdKind::kService && o.service_idx == fd.service_idx && o.server_fid == fd.server_fid) {
+                        still_referenced = true;
+                        break;
+                    }
+                }
+            }
+            ServiceEndpoint& svc = g_services[fd.service_idx];
+            if (!still_referenced && svc.tail - svc.head < kServiceQueueCap) {
+                abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+                msg = abi::IpcMsg{};
+                msg.req_id = g_next_req_id++;
+                msg.client_id = t.id;
+                msg.client_uid = t.uid;
+                msg.client_gid = t.gid;
+                msg.op = static_cast<uint32_t>(abi::OpCode::kClose);
+                msg.fid = fd.server_fid;
+                ++svc.tail;
+                wake_service_waiters(fd.service_idx);
+            }
         }
         t.fds[i].kind = FdKind::kNone;
         t.fds[i].flags = 0;
@@ -4001,11 +4099,11 @@ void reap_task(Task& child) {
                 child.owned_pages[i] = 0;
             }
         }
-        release_task_shm(child);
     } else {
         child.aspace = hal::kInvalidAspace;
         child.is_thread = false;
     }
+    release_task_shm(child);
     child.owned_page_count = 0;
     child.blocked_futex_va = 0;
     child.chain_fd_plus1 = 0;
@@ -5869,6 +5967,11 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         g_hal->aspace_destroy(new_aspace);
         return abi::kErrInval;
     }
+    if (elf.page_count + 1u > kMaxTaskPages) {
+        g_hal->aspace_destroy(new_aspace);
+        for (size_t i = 0; i < elf.page_count; ++i) g_pmm.free_page(elf.pages[i]);
+        return abi::kErrNoMem;
+    }
     const uint32_t page_sz = g_boot->page_size;
     const hal::PhysAddr stack_pa = g_pmm.alloc_page();
     if (stack_pa == 0) {
@@ -5910,8 +6013,20 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
         ++t->owned_page_count;
     }
+    if (elf.bss_end > elf.bss_start) {
+        t->vmas[0].kind      = VmaKind::kAnon;
+        t->vmas[0].flags     = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite | kPageFlagLazy);
+        t->vmas[0].has_guard = 0;
+        t->vmas[0].svc_fd    = 0xFFu;
+        t->vmas[0].file_off  = 0;
+        t->vmas[0].mod_idx   = 0xFFFFFFFFu;
+        t->vmas[0].start     = elf.bss_start;
+        t->vmas[0].end       = elf.bss_end;
+    }
     t->heap_next = g_boot->user_vbase + 0x140000;
     t->mmap_next = default_mmap_base();
+    const hal::VirtAddr min_mmap = (elf.max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
+    if (min_mmap > t->mmap_next) t->mmap_next = min_mmap;
     for (size_t s = 0; s < 32; ++s) t->sig_handlers[s] = 0;
     t->sig_stack_top = 0;
     t->pending_sig_mask = 0;
@@ -6746,6 +6861,9 @@ void c1_drain_ic_ring() {
                 g_hal->aspace_switch(0);
                 g_hal->aspace_switch(g_c1.tasks[g_c1.current_idx].aspace);
             }
+            if (g_sec_cpu_id < 32u) {
+                __atomic_fetch_and(&g_tlb_ack_mask, ~(1u << g_sec_cpu_id), __ATOMIC_ACQ_REL);
+            }
             continue;
         }
         if (msg.kind == 6) { // kSpawnTask dynamically on Core 1
@@ -6818,6 +6936,9 @@ void on_timer_tick() {
                     if (g_cpus[cur_cpu].task_count > 0 && g_cpus[cur_cpu].current_idx < g_cpus[cur_cpu].task_count) {
                         g_hal->task_set_current(&g_cpus[cur_cpu].tasks[g_cpus[cur_cpu].current_idx].ctx,
                                                 g_cpus[cur_cpu].tasks[g_cpus[cur_cpu].current_idx].aspace);
+                    }
+                    if (cur_cpu < 32u) {
+                        __atomic_fetch_and(&g_tlb_ack_mask, ~(1u << cur_cpu), __ATOMIC_ACQ_REL);
                     }
                 }
             }
@@ -7430,6 +7551,9 @@ void on_ipi(hal::CpuId cpu_id) {
                 if (g_cpus[cpu_id].task_count > 0 && g_cpus[cpu_id].current_idx < g_cpus[cpu_id].task_count) {
                     g_hal->aspace_switch(0);
                     g_hal->aspace_switch(g_cpus[cpu_id].tasks[g_cpus[cpu_id].current_idx].aspace);
+                }
+                if (cpu_id < 32u) {
+                    __atomic_fetch_and(&g_tlb_ack_mask, ~(1u << cpu_id), __ATOMIC_ACQ_REL);
                 }
             }
         }

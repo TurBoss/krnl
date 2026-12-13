@@ -448,7 +448,7 @@ void emit_state_if_dirty() {
     if (g.blend_en) fl |= abi::k3dStateBlend;
     if (g.blend_en && g.blend_add) fl |= abi::k3dStateBlendAdd;
     if (g.blend_en && g.blend_mul) fl |= abi::k3dStateBlendMul;
-    if (g.blend_en && g.blend_mul2x) fl |= abi::k3dStateTexMod2x;
+    if (g.blend_en && g.blend_mul2x) fl |= abi::k3dStateBlendMul2x;
     if (g.blend_en && g.blend_srccol) fl |= abi::k3dStateBlendSrcCol;
     if (g.blend_en && g.blend_dsta) fl |= abi::k3dStateBlendDstA;
     if (g.scissor_en) fl |= abi::k3dStateScissor;
@@ -1017,8 +1017,12 @@ void submit_model_point(const GlImmVert& a) {
 
 const uint8_t* resolve_vbo_ptr(const void* ptr, uint32_t vbo_id) {
     GlContext& g = ctx();
-    if (vbo_id > 0u && vbo_id <= kMaxGlBuffers && g.buffers[vbo_id - 1u].ptr) {
-        return g.buffers[vbo_id - 1u].ptr + reinterpret_cast<uintptr_t>(ptr);
+    if (vbo_id > 0u && vbo_id <= kMaxGlBuffers) {
+        const GlBuffer& bo = g.buffers[vbo_id - 1u];
+        if (!bo.ptr) return nullptr;
+        const size_t off = static_cast<size_t>(reinterpret_cast<uintptr_t>(ptr));
+        if (off >= bo.size) return nullptr;
+        return bo.ptr + off;
     }
     return reinterpret_cast<const uint8_t*>(ptr);
 }
@@ -1026,6 +1030,7 @@ const uint8_t* resolve_vbo_ptr(const void* ptr, uint32_t vbo_id) {
 GlImmVert fetch_va_vert(GLint idx) {
     GlContext& g = ctx();
     const uint8_t* pbase = resolve_vbo_ptr(g.va_pos_ptr, g.va_pos_vbo);
+    if (!pbase) return GlImmVert{};
     const size_t ps = g.va_pos_stride ? static_cast<size_t>(g.va_pos_stride)
                                       : static_cast<size_t>(g.va_pos_sz) * sizeof(float);
     const auto* pf = reinterpret_cast<const float*>(pbase + static_cast<size_t>(idx) * ps);
@@ -1037,43 +1042,51 @@ GlImmVert fetch_va_vert(GLint idx) {
 
     if (g.va_col_en && (g.va_col_ptr || g.va_col_vbo != 0u)) {
         const uint8_t* cbase = resolve_vbo_ptr(g.va_col_ptr, g.va_col_vbo);
-        if (g.va_col_type == GL_UNSIGNED_BYTE) {
-            const size_t cs = g.va_col_stride ? static_cast<size_t>(g.va_col_stride)
-                                              : static_cast<size_t>(g.va_col_sz);
-            const uint8_t* cb = cbase + static_cast<size_t>(idx) * cs;
-            r = static_cast<float>(cb[0]) / 255.0f;
-            gc = static_cast<float>(cb[1]) / 255.0f;
-            b = static_cast<float>(cb[2]) / 255.0f;
-            if (g.va_col_sz >= 4) a = static_cast<float>(cb[3]) / 255.0f;
-        } else {
-            const size_t cs = g.va_col_stride ? static_cast<size_t>(g.va_col_stride)
-                                              : static_cast<size_t>(g.va_col_sz) * sizeof(float);
-            const auto* cf = reinterpret_cast<const float*>(cbase + static_cast<size_t>(idx) * cs);
-            r = cf[0]; gc = cf[1]; b = cf[2];
-            if (g.va_col_sz >= 4) a = cf[3];
+        if (cbase) {
+            if (g.va_col_type == GL_UNSIGNED_BYTE) {
+                const size_t cs = g.va_col_stride ? static_cast<size_t>(g.va_col_stride)
+                                                  : static_cast<size_t>(g.va_col_sz);
+                const uint8_t* cb = cbase + static_cast<size_t>(idx) * cs;
+                r = static_cast<float>(cb[0]) / 255.0f;
+                gc = static_cast<float>(cb[1]) / 255.0f;
+                b = static_cast<float>(cb[2]) / 255.0f;
+                if (g.va_col_sz >= 4) a = static_cast<float>(cb[3]) / 255.0f;
+            } else {
+                const size_t cs = g.va_col_stride ? static_cast<size_t>(g.va_col_stride)
+                                                  : static_cast<size_t>(g.va_col_sz) * sizeof(float);
+                const auto* cf = reinterpret_cast<const float*>(cbase + static_cast<size_t>(idx) * cs);
+                r = cf[0]; gc = cf[1]; b = cf[2];
+                if (g.va_col_sz >= 4) a = cf[3];
+            }
         }
     }
     if (g.va_norm_en && (g.va_norm_ptr || g.va_norm_vbo != 0u)) {
         const uint8_t* nbase = resolve_vbo_ptr(g.va_norm_ptr, g.va_norm_vbo);
-        const size_t ns = g.va_norm_stride ? static_cast<size_t>(g.va_norm_stride) : 3u * sizeof(float);
-        const auto* nf = reinterpret_cast<const float*>(nbase + static_cast<size_t>(idx) * ns);
-        nx = nf[0]; ny = nf[1]; nz = nf[2];
+        if (nbase) {
+            const size_t ns = g.va_norm_stride ? static_cast<size_t>(g.va_norm_stride) : 3u * sizeof(float);
+            const auto* nf = reinterpret_cast<const float*>(nbase + static_cast<size_t>(idx) * ns);
+            nx = nf[0]; ny = nf[1]; nz = nf[2];
+        }
     }
     float u0 = g.tex_units[0].cur_u, v0 = g.tex_units[0].cur_v;
     float u1 = g.tex_units[1].cur_u, v1 = g.tex_units[1].cur_v;
     if (g.tex_units[0].va_uv_en && (g.tex_units[0].va_uv_ptr || g.tex_units[0].va_uv_vbo != 0u)) {
         const uint8_t* ubase = resolve_vbo_ptr(g.tex_units[0].va_uv_ptr, g.tex_units[0].va_uv_vbo);
-        const size_t us = g.tex_units[0].va_uv_stride ? static_cast<size_t>(g.tex_units[0].va_uv_stride)
-                                                      : static_cast<size_t>(g.tex_units[0].va_uv_sz) * sizeof(float);
-        const auto* uf = reinterpret_cast<const float*>(ubase + static_cast<size_t>(idx) * us);
-        u0 = uf[0]; v0 = uf[1];
+        if (ubase) {
+            const size_t us = g.tex_units[0].va_uv_stride ? static_cast<size_t>(g.tex_units[0].va_uv_stride)
+                                                          : static_cast<size_t>(g.tex_units[0].va_uv_sz) * sizeof(float);
+            const auto* uf = reinterpret_cast<const float*>(ubase + static_cast<size_t>(idx) * us);
+            u0 = uf[0]; v0 = uf[1];
+        }
     }
     if (g.tex_units[1].va_uv_en && (g.tex_units[1].va_uv_ptr || g.tex_units[1].va_uv_vbo != 0u)) {
         const uint8_t* ubase = resolve_vbo_ptr(g.tex_units[1].va_uv_ptr, g.tex_units[1].va_uv_vbo);
-        const size_t us = g.tex_units[1].va_uv_stride ? static_cast<size_t>(g.tex_units[1].va_uv_stride)
-                                                      : static_cast<size_t>(g.tex_units[1].va_uv_sz) * sizeof(float);
-        const auto* uf = reinterpret_cast<const float*>(ubase + static_cast<size_t>(idx) * us);
-        u1 = uf[0]; v1 = uf[1];
+        if (ubase) {
+            const size_t us = g.tex_units[1].va_uv_stride ? static_cast<size_t>(g.tex_units[1].va_uv_stride)
+                                                          : static_cast<size_t>(g.tex_units[1].va_uv_sz) * sizeof(float);
+            const auto* uf = reinterpret_cast<const float*>(ubase + static_cast<size_t>(idx) * us);
+            u1 = uf[0]; v1 = uf[1];
+        }
     }
     return shade_vertex(px, py, pz, r, gc, b, a, nx, ny, nz, u0, v0, u1, v1);
 }
@@ -1188,33 +1201,60 @@ void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt,
                 }
                 if ((count & 1u) != 0u) dst16[count] = 0u;
                 drm_submit_cs(tcs, (7u + pwords) * 4u);
-            } else if (level > 0u) {
-                abi::wr_le32(tcs + 0u,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUploadLevel, static_cast<uint16_t>(7u + count)));
-                abi::wr_le32(tcs + 4u,  gem_handle);
-                abi::wr_le32(tcs + 8u,  level);
-                abi::wr_le32(tcs + 12u, xoff + x);
-                abi::wr_le32(tcs + 16u, yoff + y);
-                abi::wr_le32(tcs + 20u, rw);
-                abi::wr_le32(tcs + 24u, rh);
-                for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
-                    for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
-                        abi::wr_le32(tcs + 28u + (rrow * rw + rcol) * 4u, fetch_argb(rrow, rcol));
-                    }
-                }
-                drm_submit_cs(tcs, (7u + count) * 4u);
             } else {
-                abi::wr_le32(tcs + 0u,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUpload, static_cast<uint16_t>(6u + count)));
-                abi::wr_le32(tcs + 4u,  gem_handle);
-                abi::wr_le32(tcs + 8u,  xoff + x);
-                abi::wr_le32(tcs + 12u, yoff + y);
-                abi::wr_le32(tcs + 16u, rw);
-                abi::wr_le32(tcs + 20u, rh);
-                for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
-                    for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
-                        abi::wr_le32(tcs + 24u + (rrow * rw + rcol) * 4u, fetch_argb(rrow, rcol));
+                uint8_t* dst32 = nullptr;
+                uint32_t hdr_words = 0u;
+                if (level > 0u) {
+                    abi::wr_le32(tcs + 0u,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUploadLevel, static_cast<uint16_t>(7u + count)));
+                    abi::wr_le32(tcs + 4u,  gem_handle);
+                    abi::wr_le32(tcs + 8u,  level);
+                    abi::wr_le32(tcs + 12u, xoff + x);
+                    abi::wr_le32(tcs + 16u, yoff + y);
+                    abi::wr_le32(tcs + 20u, rw);
+                    abi::wr_le32(tcs + 24u, rh);
+                    dst32 = tcs + 28u;
+                    hdr_words = 7u;
+                } else {
+                    abi::wr_le32(tcs + 0u,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUpload, static_cast<uint16_t>(6u + count)));
+                    abi::wr_le32(tcs + 4u,  gem_handle);
+                    abi::wr_le32(tcs + 8u,  xoff + x);
+                    abi::wr_le32(tcs + 12u, yoff + y);
+                    abi::wr_le32(tcs + 16u, rw);
+                    abi::wr_le32(tcs + 20u, rh);
+                    dst32 = tcs + 24u;
+                    hdr_words = 6u;
+                }
+                if (type == GL_UNSIGNED_BYTE && format == GL_RGBA) {
+                    for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
+                        const uint8_t* srow = src8 + (static_cast<size_t>(y + rrow) * w + x) * 4u;
+                        uint8_t* drow = dst32 + static_cast<size_t>(rrow) * rw * 4u;
+                        for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
+                            const uint32_t r  = srow[rcol * 4u + 0u];
+                            const uint32_t gg = srow[rcol * 4u + 1u];
+                            const uint32_t b  = srow[rcol * 4u + 2u];
+                            const uint32_t a  = srow[rcol * 4u + 3u];
+                            abi::wr_le32(drow + rcol * 4u, (a << 24) | (r << 16) | (gg << 8) | b);
+                        }
+                    }
+                } else if (type == GL_UNSIGNED_BYTE && format == GL_RGB) {
+                    for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
+                        const uint8_t* srow = src8 + (static_cast<size_t>(y + rrow) * w + x) * 3u;
+                        uint8_t* drow = dst32 + static_cast<size_t>(rrow) * rw * 4u;
+                        for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
+                            const uint32_t r  = srow[rcol * 3u + 0u];
+                            const uint32_t gg = srow[rcol * 3u + 1u];
+                            const uint32_t b  = srow[rcol * 3u + 2u];
+                            abi::wr_le32(drow + rcol * 4u, 0xFF000000u | (r << 16) | (gg << 8) | b);
+                        }
+                    }
+                } else {
+                    for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
+                        for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
+                            abi::wr_le32(dst32 + (rrow * rw + rcol) * 4u, fetch_argb(rrow, rcol));
+                        }
                     }
                 }
-                drm_submit_cs(tcs, (6u + count) * 4u);
+                drm_submit_cs(tcs, (hdr_words + count) * 4u);
             }
         }
     }
@@ -2461,7 +2501,8 @@ void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void
     const uint32_t bid = (target == GL_ARRAY_BUFFER) ? g.bound_vbo : g.bound_ibo;
     if (bid == 0u || bid > kMaxGlBuffers) return;
     GlBuffer& bo = g.buffers[bid - 1u];
-    if (!bo.ptr || static_cast<size_t>(offset + size) > bo.size) return;
+    if (!bo.ptr || static_cast<size_t>(offset) > bo.size ||
+        static_cast<size_t>(size) > bo.size - static_cast<size_t>(offset)) return;
     const auto* src = static_cast<const uint8_t*>(data);
     for (size_t i = 0u; i < static_cast<size_t>(size); ++i) bo.ptr[static_cast<size_t>(offset) + i] = src[i];
 }
@@ -2886,7 +2927,11 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
 
     const size_t bpp = (format == GL_RGB || format == GL_BGR) ? 3u : 4u;
     auto* dst = reinterpret_cast<uint8_t*>(pixels);
-    const size_t max_rows = (kGlShmBytes - 128u) / (static_cast<size_t>(width) * 4u);
+    const uint32_t max_tile_w = static_cast<uint32_t>((kGlShmBytes - 128u) / 4u);
+    if (max_tile_w == 0u) return;
+    const uint32_t tile_w = (static_cast<uint32_t>(width) <= max_tile_w)
+        ? static_cast<uint32_t>(width) : max_tile_w;
+    const size_t max_rows = (kGlShmBytes - 128u) / (static_cast<size_t>(tile_w) * 4u);
     const uint32_t strip_h = (max_rows > 0u) ? static_cast<uint32_t>(max_rows) : 1u;
 
     // OpenGL glReadPixels y=0 is bottom of framebuffer; VRAM y=0 is top.
@@ -2896,42 +2941,50 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
             ? strip_h : static_cast<uint32_t>(height - row0);
         // Bottom-up strip [row0 .. row0+rh) maps to top-down VRAM rows [vram_y .. vram_y+rh).
         const int32_t vram_y = static_cast<int32_t>(g.height) - (y + row0 + static_cast<int32_t>(rh));
-        if (vram_y < 0 || x < 0 || static_cast<uint32_t>(x) >= g.width ||
-            static_cast<uint32_t>(vram_y) >= g.height) {
+        if (vram_y < 0 || static_cast<uint32_t>(vram_y) >= g.height) {
             continue;
         }
-        abi::DrmReq rp{};
-        rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
-        rp.handle = target;
-        rp.x = static_cast<uint32_t>(x);
-        rp.y = static_cast<uint32_t>(vram_y);
-        rp.width = static_cast<uint32_t>(width);
-        rp.height = rh;
-        rp.cs_shm_id = g.shm_id;
-        rp.cs_shm_off = 128u;
-        rp.cs_bytes = static_cast<uint32_t>(width) * rh * 4u;
-        abi::DrmResp resp{};
-        if (!drm_call(rp, &resp) || resp.status != 0) continue;
+        for (GLsizei col0 = 0; col0 < width; col0 += static_cast<GLsizei>(tile_w)) {
+            const uint32_t rw = (col0 + static_cast<GLsizei>(tile_w) <= width)
+                ? tile_w : static_cast<uint32_t>(width - col0);
+            const int32_t vram_x = x + col0;
+            if (vram_x < 0 || static_cast<uint32_t>(vram_x) >= g.width) {
+                continue;
+            }
+            abi::DrmReq rp{};
+            rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
+            rp.handle = target;
+            rp.x = static_cast<uint32_t>(vram_x);
+            rp.y = static_cast<uint32_t>(vram_y);
+            rp.width = rw;
+            rp.height = rh;
+            rp.cs_shm_id = g.shm_id;
+            rp.cs_shm_off = 128u;
+            rp.cs_bytes = rw * rh * 4u;
+            abi::DrmResp resp{};
+            if (!drm_call(rp, &resp) || resp.status != 0) continue;
 
-        const auto* src = reinterpret_cast<const uint32_t*>(g.shm_buf + 128u);
-        for (uint32_t r = 0; r < rh; ++r) {
-            // VRAM row r corresponds to OpenGL row (row0 + (rh - 1 - r))
-            const size_t gl_row = static_cast<size_t>(row0) + static_cast<size_t>(rh - 1u - r);
-            uint8_t* drow = dst + gl_row * static_cast<size_t>(width) * bpp;
-            const uint32_t* srow = src + static_cast<size_t>(r) * static_cast<size_t>(resp.width);
-            for (uint32_t c = 0; c < resp.width; ++c) {
-                const uint32_t px = srow[c];
-                const uint8_t cr = static_cast<uint8_t>((px >> 16) & 0xFFu);
-                const uint8_t cg = static_cast<uint8_t>((px >> 8) & 0xFFu);
-                const uint8_t cb = static_cast<uint8_t>(px & 0xFFu);
-                if (format == GL_RGB) {
-                    drow[c * 3u + 0u] = cr; drow[c * 3u + 1u] = cg; drow[c * 3u + 2u] = cb;
-                } else if (format == GL_BGR) {
-                    drow[c * 3u + 0u] = cb; drow[c * 3u + 1u] = cg; drow[c * 3u + 2u] = cr;
-                } else if (format == GL_BGRA) {
-                    drow[c * 4u + 0u] = cb; drow[c * 4u + 1u] = cg; drow[c * 4u + 2u] = cr; drow[c * 4u + 3u] = 255u;
-                } else { // GL_RGBA
-                    drow[c * 4u + 0u] = cr; drow[c * 4u + 1u] = cg; drow[c * 4u + 2u] = cb; drow[c * 4u + 3u] = 255u;
+            const auto* src = reinterpret_cast<const uint32_t*>(g.shm_buf + 128u);
+            const uint32_t copy_w = (resp.width <= rw) ? resp.width : rw;
+            for (uint32_t r = 0; r < rh; ++r) {
+                // VRAM row r corresponds to OpenGL row (row0 + (rh - 1 - r))
+                const size_t gl_row = static_cast<size_t>(row0) + static_cast<size_t>(rh - 1u - r);
+                uint8_t* drow = dst + (gl_row * static_cast<size_t>(width) + static_cast<size_t>(col0)) * bpp;
+                const uint32_t* srow = src + static_cast<size_t>(r) * static_cast<size_t>(resp.width);
+                for (uint32_t c = 0; c < copy_w; ++c) {
+                    const uint32_t px = srow[c];
+                    const uint8_t cr = static_cast<uint8_t>((px >> 16) & 0xFFu);
+                    const uint8_t cg = static_cast<uint8_t>((px >> 8) & 0xFFu);
+                    const uint8_t cb = static_cast<uint8_t>(px & 0xFFu);
+                    if (format == GL_RGB) {
+                        drow[c * 3u + 0u] = cr; drow[c * 3u + 1u] = cg; drow[c * 3u + 2u] = cb;
+                    } else if (format == GL_BGR) {
+                        drow[c * 3u + 0u] = cb; drow[c * 3u + 1u] = cg; drow[c * 3u + 2u] = cr;
+                    } else if (format == GL_BGRA) {
+                        drow[c * 4u + 0u] = cb; drow[c * 4u + 1u] = cg; drow[c * 4u + 2u] = cr; drow[c * 4u + 3u] = 255u;
+                    } else { // GL_RGBA
+                        drow[c * 4u + 0u] = cr; drow[c * 4u + 1u] = cg; drow[c * 4u + 2u] = cb; drow[c * 4u + 3u] = 255u;
+                    }
                 }
             }
         }

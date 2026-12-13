@@ -131,11 +131,18 @@ bool is_relative_reloc(uint16_t machine, uint64_t r_info, bool is64) {
 }
 
 hal::PhysAddr find_loaded_pa(const ElfLoadResult& res, hal::VirtAddr va, size_t* out_idx = nullptr) {
+    if (res.page_count == 0) return 0;
     const hal::VirtAddr page_va = va & ~static_cast<hal::VirtAddr>(Pmm::kPageSize - 1);
-    for (size_t i = 0; i < res.page_count; ++i) {
-        if (res.vas[i] == page_va) {
-            if (out_idx) *out_idx = i;
-            return res.pages[i] + (va - page_va);
+    const size_t last = res.page_count - 1;
+    if (res.vas[last] == page_va) {
+        if (out_idx) *out_idx = last;
+        return res.pages[last] + (va - page_va);
+    }
+    for (size_t i = last; i > 0; --i) {
+        const size_t idx = i - 1;
+        if (res.vas[idx] == page_va) {
+            if (out_idx) *out_idx = idx;
+            return res.pages[idx] + (va - page_va);
         }
     }
     return 0;

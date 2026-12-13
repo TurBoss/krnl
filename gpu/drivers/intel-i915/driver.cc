@@ -290,9 +290,41 @@ struct I915Dev {
     uint32_t     stencil_zpass = 0u;
     I915TexMeta  tex_meta[2]{};
     uint32_t     last_ps_key = 0xFFFFFFFFu;
+
+    // Dirty-state register cache (avoids re-emitting unchanged 3DSTATE_* commands)
+    bool         cache_valid = false;
+    uint32_t     last_dst_off = 0xFFFFFFFFu;
+    uint32_t     last_pitch = 0xFFFFFFFFu;
+    uint32_t     last_z_off = 0xFFFFFFFFu;
+    bool         last_z24s8 = false;
+    uint32_t     last_s2 = 0u, last_s4 = 0u, last_s5 = 0u, last_s6 = 0u, last_s7 = 0u;
+    uint32_t     last_fog_rgb = 0xFFFFFFFFu;
+    bool         last_sc_en = false;
+    uint32_t     last_sc_xy = 0xFFFFFFFFu, last_sc_wh = 0xFFFFFFFFu;
+    uint32_t     last_tex0_off = 0xFFFFFFFFu, last_tex0_w = 0u, last_tex0_h = 0u;
+    uint32_t     last_tex1_off = 0xFFFFFFFFu, last_tex1_w = 0u, last_tex1_h = 0u;
+    uint32_t     last_tex_flags = 0xFFFFFFFFu;
 };
 
 I915Dev g_i915{};
+
+void i915_invalidate_cache(I915Dev* d) {
+    d->cache_valid    = false;
+    d->last_ps_key    = 0xFFFFFFFFu;
+    d->last_dst_off   = 0xFFFFFFFFu;
+    d->last_pitch     = 0xFFFFFFFFu;
+    d->last_z_off     = 0xFFFFFFFFu;
+    d->last_fog_rgb   = 0xFFFFFFFFu;
+    d->last_sc_xy     = 0xFFFFFFFFu;
+    d->last_sc_wh     = 0xFFFFFFFFu;
+    d->last_tex0_off  = 0xFFFFFFFFu;
+    d->last_tex0_w    = 0u;
+    d->last_tex0_h    = 0u;
+    d->last_tex1_off  = 0xFFFFFFFFu;
+    d->last_tex1_w    = 0u;
+    d->last_tex1_h    = 0u;
+    d->last_tex_flags = 0xFFFFFFFFu;
+}
 
 // --- MMIO & Memory Barrier Helpers ---
 inline void i915_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
@@ -345,8 +377,8 @@ void i915_ring_reset(I915Dev* d) {
     w32(mmio, kRegMiMode, kMiModeMaskStopRing); // Clear STOP_RING
 
     d->ring_tail = 0u;
-    d->last_ps_key = 0xFFFFFFFFu;
     d->last_engine = 0u;
+    i915_invalidate_cache(d);
     if (d->irq_claimed) {
         w32(mmio, kRegIir, kIrqUserInterrupt);
         w32(mmio, kRegHwstam, ~kIrqUserInterrupt);
@@ -385,6 +417,7 @@ bool i915_ring_init(I915Dev* d) {
     d->ring_tail = 0u;
     d->fence_seq = 0u;
     d->last_engine = 0u;
+    i915_invalidate_cache(d);
     d->ring_ready = true;
     return true;
 }
@@ -586,6 +619,7 @@ bool i915_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     d->base.bpp      = 32u;
     d->base.fb_bytes = fb_bytes;
     d->scanout_vram_off = 0u;
+    i915_invalidate_cache(d);
     return true;
 }
 
@@ -666,7 +700,7 @@ bool i915_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     }
 
     if (!i915_ring_wait_space(d, 8u)) return false;
-    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
+    if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
     i915_ring_emit(d, kXyColorBlt | kBltWriteRgb | kBltWriteAlpha | 4u);
     i915_ring_emit(d, kBltDepth32 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
     i915_ring_emit(d, (y << 16) | (x & 0xFFFFu));
@@ -692,7 +726,7 @@ bool i915_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
     }
 
     if (!i915_ring_wait_space(d, 10u)) return false;
-    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
+    if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
     i915_ring_emit(d, kXySrcCopyBlt | kBltWriteRgb | kBltWriteAlpha | 6u);
     i915_ring_emit(d, kBltDepth32 | (0xCCu << 16) | (pitch_bytes & 0xFFFFu));
     i915_ring_emit(d, (dy << 16) | (dx & 0xFFFFu));
@@ -734,7 +768,7 @@ bool i915_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
         const uint32_t data_dwords = ((payload_bytes + 7u) & ~7u) >> 2; // QWORD-aligned immediate data
         const uint32_t total_dwords = 7u + data_dwords;
         if (!i915_ring_wait_space(d, total_dwords + 4u)) return false;
-        if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
+        if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
 
         i915_ring_emit(d, kXyMonoSrcCopyImm | kBltWriteRgb | kBltWriteAlpha | ((5u + data_dwords) & 0xFFu));
         i915_ring_emit(d, kBltDepth32 | (0xCCu << 16) | (pitch_bytes & 0xFFFFu));
@@ -789,7 +823,7 @@ bool i915_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     }
 
     if (!i915_ring_wait_space(d, 8u)) return false;
-    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
+    if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
     const uint32_t fill_val = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
     i915_ring_emit(d, kXyColorBlt | 4u);
     i915_ring_emit(d, kBltDepth16 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
@@ -818,7 +852,7 @@ bool i915_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     if (ch_mask == 0u) return true;
 
     if (!i915_ring_wait_space(d, 8u)) return false;
-    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
+    if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
     i915_ring_emit(d, kXyColorBlt | ch_mask | 4u);
     i915_ring_emit(d, kBltDepth32 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
     i915_ring_emit(d, 0u);
@@ -880,6 +914,10 @@ void i915_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
     for (uint32_t i = 0; i < 4u; ++i) {
         tm.mip_off[i] = mip_off ? mip_off[i] : 0u;
     }
+    d->cache_valid = false;
+    d->last_tex0_off = 0xFFFFFFFFu;
+    d->last_tex1_off = 0xFFFFFFFFu;
+    d->last_tex_flags = 0xFFFFFFFFu;
 }
 
 // --- Gen3 3D State & Programmable Pixel Shader Emission ---
@@ -993,7 +1031,7 @@ struct PsBuilder {
 void i915_emit_pixel_shader(I915Dev* d, uint32_t num_tmus, uint32_t tex1_flags) {
     const uint32_t st = d->state_flags;
     const bool t0_add   = (st & abi::k3dStateTexAdd) != 0u;
-    const bool t0_mod2x = !t0_add && (st & abi::k3dStateTexMod2x) != 0u && (st & abi::k3dStateBlendMul) == 0u;
+    const bool t0_mod2x = !t0_add && (st & abi::k3dStateTexMod2x) != 0u;
     const bool t1_decal = (num_tmus >= 2u) && ((tex1_flags & abi::kDualTex1Decal) != 0u);
     const bool t1_add   = (num_tmus >= 2u) && !t1_decal && ((tex1_flags & abi::kDualTex1Add) != 0u);
     const bool t1_mod2x = (num_tmus >= 2u) && !t1_decal && !t1_add && ((tex1_flags & abi::kDualTex1Mod2x) != 0u);
@@ -1007,8 +1045,8 @@ void i915_emit_pixel_shader(I915Dev* d, uint32_t num_tmus, uint32_t tex1_flags) 
                          (t1_mod2x ? (1u << 6) : 0u) |
                          (fog ? (1u << 7) : 0u);
 
-    // Emit fog constant C0 whenever fog is enabled (fog color can change independently of shader key).
-    if (fog) {
+    // Emit fog constant C0 only when fog is enabled and fog color changed (or cache invalidated).
+    if (fog && (!d->cache_valid || d->last_fog_rgb != d->fog_rgb)) {
         const float fr = static_cast<float>((d->fog_rgb >> 16) & 0xFFu) * (1.0f / 255.0f);
         const float fg = static_cast<float>((d->fog_rgb >> 8) & 0xFFu) * (1.0f / 255.0f);
         const float fb = static_cast<float>(d->fog_rgb & 0xFFu) * (1.0f / 255.0f);
@@ -1019,6 +1057,7 @@ void i915_emit_pixel_shader(I915Dev* d, uint32_t num_tmus, uint32_t tex1_flags) 
         i915_ring_emit(d, f32_to_u32(fg));
         i915_ring_emit(d, f32_to_u32(fb));
         i915_ring_emit(d, f32_to_u32(1.0f));
+        d->last_fog_rgb = d->fog_rgb;
     }
 
     if (d->last_ps_key == key) return;
@@ -1139,6 +1178,19 @@ void i915_emit_tex_state(I915Dev* d, uint32_t num_tmus,
                          uint32_t tex1_off, uint32_t tex1_w, uint32_t tex1_h,
                          uint32_t tex1_flags) {
     if (num_tmus == 0u) return;
+    const uint32_t st = d->state_flags;
+    const uint32_t tex0_sf = st & (abi::k3dStateTexFilterLin | abi::k3dStateTexClampU |
+                                   abi::k3dStateTexClampV | abi::k3dStateTexMirrorU |
+                                   abi::k3dStateTexMirrorV | abi::k3dStateTexMipmap);
+    const uint32_t cur_tex_flags = ((num_tmus & 3u) << 28) | tex0_sf |
+                                   ((num_tmus >= 2u) ? (tex1_flags & 0x7Fu) : 0u);
+    if (d->cache_valid &&
+        d->last_tex_flags == cur_tex_flags &&
+        d->last_tex0_off == tex0_off && d->last_tex0_w == tex0_w && d->last_tex0_h == tex0_h &&
+        (num_tmus < 2u || (d->last_tex1_off == tex1_off && d->last_tex1_w == tex1_w && d->last_tex1_h == tex1_h))) {
+        return;
+    }
+
     const uint32_t mask = (num_tmus >= 2u) ? 0x3u : 0x1u;
 
     // 1. 3DSTATE_MAP_STATE
@@ -1188,7 +1240,6 @@ void i915_emit_tex_state(I915Dev* d, uint32_t num_tmus,
         i915_ring_emit(d, 0u); // border color
     };
 
-    const uint32_t st = d->state_flags;
     const uint32_t wrap0_u = (st & abi::k3dStateTexClampU) ? 2u : ((st & abi::k3dStateTexMirrorU) ? 1u : 0u);
     const uint32_t wrap0_v = (st & abi::k3dStateTexClampV) ? 2u : ((st & abi::k3dStateTexMirrorV) ? 1u : 0u);
     emit_sampler(0u, (st & abi::k3dStateTexFilterLin) != 0u, (st & abi::k3dStateTexMipmap) != 0u, wrap0_u, wrap0_v);
@@ -1199,6 +1250,16 @@ void i915_emit_tex_state(I915Dev* d, uint32_t num_tmus,
         emit_sampler(1u, (tex1_flags & abi::kDualTex1FilterLin) != 0u,
                      (tex1_flags & abi::kDualTex1Mipmap) != 0u, wrap1_u, wrap1_v);
     }
+
+    d->last_tex0_off = tex0_off;
+    d->last_tex0_w   = tex0_w;
+    d->last_tex0_h   = tex0_h;
+    if (num_tmus >= 2u) {
+        d->last_tex1_off = tex1_off;
+        d->last_tex1_w   = tex1_w;
+        d->last_tex1_h   = tex1_h;
+    }
+    d->last_tex_flags = cur_tex_flags;
 }
 
 void i915_emit_3d_pipeline(I915Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
@@ -1216,32 +1277,46 @@ void i915_emit_3d_pipeline(I915Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
 
     if (d->last_engine == 1u) {
         i915_ring_emit(d, kMiFlush);
+        d->cache_valid = false;
     }
     d->last_engine = 2u;
 
-    // 1. Color & Depth Buffer Info
-    i915_ring_emit(d, k3dCmdBufInfo);
-    i915_ring_emit(d, kBuf3dIdColorBack | (color_pitch_bytes & 0x3FFCu));
-    i915_ring_emit(d, dst_vram_off & ~0x3Fu);
+    const uint32_t dst_aligned = dst_vram_off & ~0x3Fu;
+    const uint32_t z_aligned = z_vram_off & ~0x3Fu;
 
-    if (use_z) {
+    // 1. Color & Depth Buffer Info
+    if (!d->cache_valid || d->last_dst_off != dst_aligned || d->last_pitch != pitch_px) {
+        i915_ring_emit(d, k3dCmdBufInfo);
+        i915_ring_emit(d, kBuf3dIdColorBack | (color_pitch_bytes & 0x3FFCu));
+        i915_ring_emit(d, dst_aligned);
+        d->last_dst_off = dst_aligned;
+    }
+
+    if (use_z && (!d->cache_valid || d->last_z_off != z_aligned || d->last_pitch != pitch_px || d->last_z24s8 != d->z_is_24s8)) {
         i915_ring_emit(d, k3dCmdBufInfo);
         i915_ring_emit(d, kBuf3dIdDepth | (depth_pitch_bytes & 0x3FFCu));
-        i915_ring_emit(d, z_vram_off & ~0x3Fu);
+        i915_ring_emit(d, z_aligned);
+        d->last_z_off = z_aligned;
     }
 
     // 2. Destination Buffer Variables
-    const uint32_t dst_vars = kDstOrgHortBiasHalf | kDstOrgVertBiasHalf | kColrBufArgb8888 |
-                              (d->z_is_24s8 ? kDepthFrmt24Fixed8Other : kDepthFrmt16Fixed);
-    i915_ring_emit(d, k3dCmdDstBufVars);
-    i915_ring_emit(d, dst_vars);
+    if (!d->cache_valid || d->last_z24s8 != d->z_is_24s8) {
+        const uint32_t dst_vars = kDstOrgHortBiasHalf | kDstOrgVertBiasHalf | kColrBufArgb8888 |
+                                  (d->z_is_24s8 ? kDepthFrmt24Fixed8Other : kDepthFrmt16Fixed);
+        i915_ring_emit(d, k3dCmdDstBufVars);
+        i915_ring_emit(d, dst_vars);
+        d->last_z24s8 = d->z_is_24s8;
+    }
+    d->last_pitch = pitch_px;
 
     // 3. Draw Rectangle & Scissor Rectangle
-    i915_ring_emit(d, k3dCmdDrawRect);
-    i915_ring_emit(d, 0u);
-    i915_ring_emit(d, 0u);
-    i915_ring_emit(d, (((h - 1u) & 0xFFFFu) << 16) | ((w - 1u) & 0xFFFFu));
-    i915_ring_emit(d, 0u);
+    if (!d->cache_valid) {
+        i915_ring_emit(d, k3dCmdDrawRect);
+        i915_ring_emit(d, 0u);
+        i915_ring_emit(d, 0u);
+        i915_ring_emit(d, (((h - 1u) & 0xFFFFu) << 16) | ((w - 1u) & 0xFFFFu));
+        i915_ring_emit(d, 0u);
+    }
 
     const bool sc_on = ((st & abi::k3dStateScissor) != 0u) && d->sc_w > 0u && d->sc_h > 0u;
     if (sc_on) {
@@ -1249,12 +1324,20 @@ void i915_emit_3d_pipeline(I915Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
         const uint32_t y0 = d->sc_y;
         const uint32_t x1 = d->sc_x + d->sc_w - 1u;
         const uint32_t y1 = d->sc_y + d->sc_h - 1u;
-        i915_ring_emit(d, k3dCmdScissorRect0);
-        i915_ring_emit(d, ((y0 & 0xFFFFu) << 16) | (x0 & 0xFFFFu));
-        i915_ring_emit(d, ((y1 & 0xFFFFu) << 16) | (x1 & 0xFFFFu));
-        i915_ring_emit(d, k3dCmdScissorEnable | 1u);
-    } else {
+        const uint32_t sc_xy = ((y0 & 0xFFFFu) << 16) | (x0 & 0xFFFFu);
+        const uint32_t sc_wh = ((y1 & 0xFFFFu) << 16) | (x1 & 0xFFFFu);
+        if (!d->cache_valid || !d->last_sc_en || d->last_sc_xy != sc_xy || d->last_sc_wh != sc_wh) {
+            i915_ring_emit(d, k3dCmdScissorRect0);
+            i915_ring_emit(d, sc_xy);
+            i915_ring_emit(d, sc_wh);
+            i915_ring_emit(d, k3dCmdScissorEnable | 1u);
+            d->last_sc_en = true;
+            d->last_sc_xy = sc_xy;
+            d->last_sc_wh = sc_wh;
+        }
+    } else if (!d->cache_valid || d->last_sc_en) {
         i915_ring_emit(d, k3dCmdScissorEnable);
+        d->last_sc_en = false;
     }
 
     // 4. LOAD_STATE_IMMEDIATE_1 (S2, S4, S5, S6, S7)
@@ -1286,14 +1369,12 @@ void i915_emit_3d_pipeline(I915Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
     if ((st & abi::k3dStateBlend) != 0u) {
         uint32_t src_f = kBlendSrcAlpha;
         uint32_t dst_f = kBlendInvSrcAlpha;
-        if ((st & abi::k3dStateBlendMul) != 0u) {
-            if ((st & abi::k3dStateTexMod2x) != 0u) {
-                src_f = kBlendDstColor;
-                dst_f = kBlendSrcColor;
-            } else {
-                src_f = kBlendDstColor;
-                dst_f = kBlendZero;
-            }
+        if ((st & abi::k3dStateBlendMul2x) != 0u) {
+            src_f = kBlendDstColor;
+            dst_f = kBlendSrcColor;
+        } else if ((st & abi::k3dStateBlendMul) != 0u) {
+            src_f = kBlendDstColor;
+            dst_f = kBlendZero;
         } else if ((st & abi::k3dStateBlendSrcCol) != 0u) {
             src_f = kBlendInvDstColor;
             dst_f = kBlendInvSrcColor;
@@ -1315,16 +1396,25 @@ void i915_emit_3d_pipeline(I915Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
              (i915_map_stencil_op(d->stencil_zpass) << 20);
     }
 
-    i915_ring_emit(d, k3dCmdLoadStateImm1 | kI1LoadS2 | kI1LoadS4 | kI1LoadS5 | kI1LoadS6 | kI1LoadS7 | 4u);
-    i915_ring_emit(d, s2);
-    i915_ring_emit(d, s4);
-    i915_ring_emit(d, s5);
-    i915_ring_emit(d, s6);
-    i915_ring_emit(d, s7);
+    if (!d->cache_valid || s2 != d->last_s2 || s4 != d->last_s4 || s5 != d->last_s5 ||
+        s6 != d->last_s6 || s7 != d->last_s7) {
+        i915_ring_emit(d, k3dCmdLoadStateImm1 | kI1LoadS2 | kI1LoadS4 | kI1LoadS5 | kI1LoadS6 | kI1LoadS7 | 4u);
+        i915_ring_emit(d, s2);
+        i915_ring_emit(d, s4);
+        i915_ring_emit(d, s5);
+        i915_ring_emit(d, s6);
+        i915_ring_emit(d, s7);
+        d->last_s2 = s2;
+        d->last_s4 = s4;
+        d->last_s5 = s5;
+        d->last_s6 = s6;
+        d->last_s7 = s7;
+    }
 
     // 5. Texture Map & Sampler State + Programmable Pixel Shader
     i915_emit_tex_state(d, num_tmus, tex0_off, tex0_w, tex0_h, tex1_off, tex1_w, tex1_h, tex1_flags);
     i915_emit_pixel_shader(d, num_tmus, tex1_flags);
+    d->cache_valid = true;
 }
 
 // --- Hardware 3D Draw Hooks ---

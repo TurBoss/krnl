@@ -139,7 +139,12 @@ hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
     lock();
     if (!bitmap_ || num_pages > managed_pages_) { unlock(); return 0; }
     size_t run = 0, start = 0;
-    for (size_t idx = 0; idx < managed_pages_; ++idx) {
+    for (size_t idx = 0; idx < managed_pages_; ) {
+        if (bitmap_[idx / 32] == 0u) {
+            idx = (idx & ~size_t(31u)) + 32u;
+            run = 0;
+            continue;
+        }
         if (is_free(idx)) {
             if (run == 0) start = idx;
             ++run;
@@ -156,6 +161,7 @@ hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
         } else {
             run = 0;
         }
+        ++idx;
     }
     unlock();
     return 0;
@@ -167,9 +173,14 @@ hal::PhysAddr Pmm::alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa
     if (!bitmap_ || num_pages > managed_pages_) { unlock(); return 0; }
     const size_t total_bytes = num_pages * kPageSize;
     size_t run = 0, start = 0;
-    for (size_t idx = 0; idx < managed_pages_; ++idx) {
+    for (size_t idx = 0; idx < managed_pages_; ) {
         const hal::PhysAddr pa = base_addr_ + static_cast<hal::PhysAddr>(idx) * kPageSize;
         if (pa + kPageSize > max_pa) break;
+        if (bitmap_[idx / 32] == 0u) {
+            idx = (idx & ~size_t(31u)) + 32u;
+            run = 0;
+            continue;
+        }
         if (is_free(idx)) {
             if (run == 0) start = idx;
             ++run;
@@ -182,6 +193,7 @@ hal::PhysAddr Pmm::alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa
                     // Slide window forward by 1 page to avoid crossing the ISA DMA boundary.
                     ++start;
                     --run;
+                    ++idx;
                     continue;
                 }
                 for (size_t k = 0; k < num_pages; ++k) {
@@ -195,6 +207,7 @@ hal::PhysAddr Pmm::alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa
         } else {
             run = 0;
         }
+        ++idx;
     }
     unlock();
     return 0;

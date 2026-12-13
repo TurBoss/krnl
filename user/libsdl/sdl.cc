@@ -38,7 +38,8 @@ int             g_mouse_fd = -1;
 int             g_snd_fd = -1;
 bool            g_audio_paused = true;
 SDL_AudioSpec   g_audio_spec{};
-uint8_t         g_audio_buf[2048]{};
+uint8_t         g_audio_buf[4096]{};
+uint32_t        g_audio_last_ms = 0;
 bool            g_sent_focus = false;
 
 constexpr size_t kInputBatchCap = 16;
@@ -155,12 +156,27 @@ SDL_Keycode translate_krnl_key(const abi::InputEvent& ev) {
     }
 }
 
+Uint32 sdl_get_ticks_ms() {
+    struct timeval tv{};
+    gettimeofday(&tv, nullptr);
+    return static_cast<Uint32>(static_cast<uint32_t>(tv.tv_sec) * 1000u +
+                               static_cast<uint32_t>(tv.tv_usec) / 1000u);
+}
+
 void pump_audio_slice() {
     if (g_snd_fd < 0 || g_audio_paused || !g_audio_spec.callback) return;
-    const int n = static_cast<int>(sizeof(g_audio_buf));
-    memset(g_audio_buf, g_audio_spec.silence, sizeof(g_audio_buf));
-    g_audio_spec.callback(g_audio_spec.userdata, g_audio_buf, n);
-    (void)write(g_snd_fd, g_audio_buf, sizeof(g_audio_buf));
+    const uint32_t now_ms = sdl_get_ticks_ms();
+    uint32_t delta_ms = (g_audio_last_ms != 0u) ? (now_ms - g_audio_last_ms) : 16u;
+    g_audio_last_ms = now_ms;
+    if (delta_ms == 0u) return;
+    if (delta_ms > 100u) delta_ms = 100u;
+    uint32_t bytes = ((delta_ms * 44100u) / 1000u) * 4u;
+    bytes &= ~3u;
+    if (bytes < 512u) bytes = 512u;
+    if (bytes > 4096u) bytes = 4096u;
+    memset(g_audio_buf, g_audio_spec.silence, bytes);
+    g_audio_spec.callback(g_audio_spec.userdata, g_audio_buf, static_cast<int>(bytes));
+    (void)write(g_snd_fd, g_audio_buf, bytes);
 }
 
 } // namespace
@@ -491,6 +507,8 @@ void SDL_WarpMouseInWindow(SDL_Window* /*window*/, int /*x*/, int /*y*/) {}
 const char* SDL_GetKeyName(SDL_Keycode /*key*/) { return ""; }
 const char* SDL_GetScancodeName(SDL_Scancode /*scancode*/) { return ""; }
 
+Uint32 SDL_GetTicks(void) { return sdl_get_ticks_ms(); }
+
 int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained) {
     if (!desired) return -1;
     g_audio_spec = *desired;
@@ -501,15 +519,20 @@ int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained) {
     g_audio_spec.silence = 0;
     g_audio_spec.size = 2048;
     if (obtained) *obtained = g_audio_spec;
+    g_audio_last_ms = 0u;
     g_snd_fd = open("/dev/snd/pcmC0D0p", O_WRONLY);
     return 0;
 }
 
-void SDL_PauseAudio(int pause_on) { g_audio_paused = (pause_on != 0); }
+void SDL_PauseAudio(int pause_on) {
+    g_audio_paused = (pause_on != 0);
+    g_audio_last_ms = 0u;
+}
 void SDL_LockAudio(void) {}
 void SDL_UnlockAudio(void) {}
 void SDL_CloseAudio(void) {
     g_audio_paused = true;
+    g_audio_last_ms = 0u;
     if (g_snd_fd >= 0) { close(g_snd_fd); g_snd_fd = -1; }
 }
 

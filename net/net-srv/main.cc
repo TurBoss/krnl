@@ -149,6 +149,8 @@ struct NetConn {
 
 NetConn g_tcp_conns[kMaxConns];
 NetConn g_udp_conns[kMaxConns];
+uint16_t g_ephemeral_port = 40000u;
+uint32_t g_tcp_isn = 0x10000u;
 
 struct NetStack {
     net::NicDev* nic = nullptr;
@@ -260,8 +262,8 @@ struct NetStack {
         rs[3] = static_cast<uint8_t>(cs & 0xFFu);
         send_ipv6(ring, all_routers_mac, ip6_ll, all_routers_ip, 58, 255, rs, sizeof(rs));
 
-        for (uint32_t spins = 0; spins < 4000u; ++spins) {
-            wait_rx_step(ring, spins, 0, 1);
+        for (uint32_t spins = 0; spins < 150u; ++spins) {
+            wait_rx_step(ring, spins, 4, 15);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
@@ -314,8 +316,8 @@ struct NetStack {
         ns[3] = static_cast<uint8_t>(cs & 0xFFu);
         send_ipv6(ring, sn_mac, src_ip, sn_ip, 58, 255, ns, sizeof(ns));
 
-        for (uint32_t spins = 0; spins < 4000u; ++spins) {
-            wait_rx_step(ring, spins, 0, 1);
+        for (uint32_t spins = 0; spins < 150u; ++spins) {
+            wait_rx_step(ring, spins, 4, 15);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
@@ -351,8 +353,8 @@ struct NetStack {
         echo[3] = static_cast<uint8_t>(cs & 0xFFu);
         send_ipv6(ring, dst_mac, src_ip, target, 58, 64, echo, sizeof(echo));
 
-        for (uint32_t spins = 0; spins < 4000u; ++spins) {
-            wait_rx_step(ring, spins, 0, 1);
+        for (uint32_t spins = 0; spins < 150u; ++spins) {
+            wait_rx_step(ring, spins, 4, 15);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
@@ -429,10 +431,10 @@ struct NetStack {
                          uint16_t peer_port, uint16_t local_port,
                          uint8_t* out_flags, uint32_t* out_seq,
                          char* out_payload = nullptr, size_t out_cap = 0, size_t* out_plen = nullptr,
-                         uint32_t max_spins = 4000u) {
+                         uint32_t max_spins = 200u) {
         if (out_plen) *out_plen = 0;
         for (uint32_t spins = 0; spins < max_spins; ++spins) {
-            wait_rx_step(ring, spins, 0, 1);
+            wait_rx_step(ring, spins, 4, 20);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
@@ -494,19 +496,28 @@ struct NetStack {
 
     void rx_repost(uint32_t tok) { nic->rx_repost(nic, tok); }
 
-    void sleep_10ms(abi::IoRing& ring) {
+    void sleep_ms(abi::IoRing& ring, uint32_t ms) {
         int32_t sr = abi::kErrAgain;
         while (sr == abi::kErrAgain) {
-            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 115));
+            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 115));
         }
+    }
+
+    void sleep_10ms(abi::IoRing& ring) {
+        sleep_ms(ring, 10u);
     }
 
     void wait_rx_step(abi::IoRing& ring, uint32_t spins, uint32_t max_irq_spins, uint32_t max_sleep_spins) {
         net::nic_mb();
-        if (!rx_has_pending() && nic->irq_id != 0 && spins < max_irq_spins) {
+        if (rx_has_pending()) return;
+        if (nic->irq_id != 0 && spins < max_irq_spins) {
             net::nic_wait_rx_irq(nic, ring);
-        } else if (nic->needs_rx_poll_sleep && !rx_has_pending() && spins < max_sleep_spins) {
+        } else if (nic->needs_rx_poll_sleep && spins < max_sleep_spins) {
             sleep_10ms(ring);
+        } else if (spins < 32u) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 115));
+        } else {
+            sleep_ms(ring, 1u);
         }
     }
 
@@ -707,7 +718,7 @@ struct NetStack {
 
         for (uint32_t attempt = 0; attempt < 2u; ++attempt) {
             tx_frame(ring, arp, sizeof(arp));
-            for (uint32_t spins = 0; spins < (nic->needs_rx_poll_sleep ? 120u : 5000000u); ++spins) {
+            for (uint32_t spins = 0; spins < 120u; ++spins) {
                 wait_rx_step(ring, spins, 8, 120);
                 const volatile uint8_t* f = nullptr;
                 uint32_t rlen = 0, tok = 0;
@@ -877,7 +888,7 @@ struct NetStack {
 
         tx_frame(ring, pkt, kFrameLen);
 
-        const uint32_t max_spins = nic->needs_rx_poll_sleep ? 120u : 5000000u;
+        const uint32_t max_spins = 120u;
         for (uint32_t spins = 0; spins < max_spins; ++spins) {
             wait_rx_step(ring, spins, 8, 120);
             const volatile uint8_t* f = nullptr;
@@ -965,8 +976,8 @@ struct NetStack {
 
         tx_frame(ring, pkt, kFrameLen);
 
-        for (uint32_t spins = 0; spins < 5000000u; ++spins) {
-            wait_rx_step(ring, spins, 0, 40);
+        for (uint32_t spins = 0; spins < 120u; ++spins) {
+            wait_rx_step(ring, spins, 8, 40);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
@@ -1057,8 +1068,8 @@ struct NetStack {
         udp[8] = 0x23; // LI=0, VN=4, Mode=3 (Client)
         tx_frame(ring, pkt, kFlen);
 
-        for (uint32_t spins = 0; spins < 4000u; ++spins) {
-            wait_rx_step(ring, spins, 0, 1);
+        for (uint32_t spins = 0; spins < 150u; ++spins) {
+            wait_rx_step(ring, spins, 4, 15);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
@@ -1135,7 +1146,7 @@ struct NetStack {
         for (uint32_t blk_iter = 0; blk_iter < 600; ++blk_iter) {
             bool got_blk = false;
             bool done = false;
-            for (uint32_t spins = 0; spins < 2000000u; ++spins) {
+            for (uint32_t spins = 0; spins < 120u; ++spins) {
                 wait_rx_step(ring, spins, 8, 40);
                 const volatile uint8_t* f = nullptr;
                 uint32_t rlen = 0, tok = 0;
@@ -1347,7 +1358,7 @@ struct NetStack {
     }
 
     void poll_udp(abi::IoRing& ring, NetConn& conn) {
-        const uint32_t max_spins = nic->needs_rx_poll_sleep ? 10u : 20000u;
+        const uint32_t max_spins = nic->needs_rx_poll_sleep ? 10u : 64u;
         for (uint32_t spins = 0; spins < max_spins && conn.rx_len == 0; ++spins) {
             wait_rx_step(ring, spins, 2, 10);
             const volatile uint8_t* f = nullptr;
@@ -1363,8 +1374,8 @@ struct NetStack {
                         uint8_t* out_flags, uint32_t* out_seq,
                         char* out_payload = nullptr, size_t max_payload = 0, size_t* out_plen = nullptr) {
         if (out_plen) *out_plen = 0;
-        for (uint32_t spins = 0; spins < 200000u; ++spins) {
-            wait_rx_step(ring, spins, 4, 0);
+        for (uint32_t spins = 0; spins < 200u; ++spins) {
+            wait_rx_step(ring, spins, 4, 20);
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
@@ -1939,8 +1950,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             for (size_t k = 0; k < 4; ++k) table[slot].dst_ip[k] = 0;
                             for (size_t k = 0; k < 16; ++k) table[slot].dst_ip6[k] = 0;
                             table[slot].dst_port = 0;
-                            table[slot].src_port = static_cast<uint16_t>(40000 + slot);
-                            table[slot].seq = 0x1000u + static_cast<uint32_t>(slot) * 0x100u;
+                            table[slot].src_port = g_ephemeral_port++;
+                            if (g_ephemeral_port > 60000u || g_ephemeral_port < 40000u) g_ephemeral_port = 40000u;
+                            g_tcp_isn += 0x10001u;
+                            table[slot].seq = g_tcp_isn;
                             table[slot].ack = 0;
                             table[slot].tx_bytes = 0;
                             table[slot].peer_id = -1;
@@ -2416,13 +2429,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
                     const uint32_t kind = msg.fid & 0xFu;
                     if (id < kMaxConns && (kind == 1 || (kind == 3 && table[id].state == ConnState::kClosed))) {
-                        if (!is_udp && table[id].wire_tcp && ok && gw_ready && table[id].state == ConnState::kEstablished) {
-                            dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
-                                                 table[id].src_port, table[id].dst_port,
-                                                 table[id].seq, table[id].ack, 0x11, nullptr, 0);
+                        if (!is_udp && table[id].wire_tcp && ok && table[id].state == ConnState::kEstablished) {
+                            if (table[id].is_v6) {
+                                if (dev.ip6_gw_ready) {
+                                    dev.send_tcp6_segment(ring, dev.ip6_gw_mac, table[id].dst_ip6,
+                                                          table[id].src_port, table[id].dst_port,
+                                                          table[id].seq, table[id].ack, 0x11, nullptr, 0);
+                                }
+                            } else if (gw_ready) {
+                                dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                     table[id].src_port, table[id].dst_port,
+                                                     table[id].seq, table[id].ack, 0x11, nullptr, 0);
+                            }
                         }
                         table[id].state = ConnState::kFree;
                         table[id].wire_tcp = false;
+                        table[id].is_v6 = false;
                         table[id].rx_len = 0;
                         table[id].peer_id = -1;
                     }

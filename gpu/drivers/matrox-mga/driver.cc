@@ -1154,12 +1154,10 @@ uint32_t mga_zmode_bits(uint32_t sf) {
 uint32_t mga_build_alphactrl(const MgaDev* m, bool textured, uint32_t vtx_alpha) {
     uint32_t ac = kAcAmodeAlphaChan;
     if ((m->state_flags & abi::k3dStateBlend) != 0u) {
-        if ((m->state_flags & abi::k3dStateBlendMul) != 0u) {
-            if ((m->state_flags & abi::k3dStateTexMod2x) != 0u) {
-                ac |= kAcSrcDstColor | kAcDstSrcColor; // 2 * src * dst overbright lightmap blend
-            } else {
-                ac |= kAcSrcDstColor | kAcDstZero;
-            }
+        if ((m->state_flags & abi::k3dStateBlendMul2x) != 0u) {
+            ac |= kAcSrcDstColor | kAcDstSrcColor; // 2 * src * dst overbright lightmap blend
+        } else if ((m->state_flags & abi::k3dStateBlendMul) != 0u) {
+            ac |= kAcSrcDstColor | kAcDstZero;
         } else if ((m->state_flags & abi::k3dStateBlendSrcCol) != 0u) {
             ac |= kAcSrcOmDstColor | kAcDstOmSrcColor;
         } else if ((m->state_flags & abi::k3dStateBlendDstA) != 0u) {
@@ -1195,8 +1193,7 @@ void mga_hw_set_3d_state(FbDev* self, uint32_t state_flags,
     auto* m = reinterpret_cast<MgaDev*>(self);
     constexpr uint32_t kTexStateMask = abi::k3dStateTexFilterLin | abi::k3dStateTexClampU |
                                        abi::k3dStateTexClampV | abi::k3dStateTexMod2x |
-                                       abi::k3dStateTexAdd | abi::k3dStateTexMipmap |
-                                       abi::k3dStateBlendMul;
+                                       abi::k3dStateTexAdd | abi::k3dStateTexMipmap;
     if ((m->state_flags & kTexStateMask) != (state_flags & kTexStateMask)) {
         m->last_tex_off = 0xFFFFFFFFu; // Force TMU register reprogram on wrap/filter/env/mip change
     }
@@ -1756,7 +1753,7 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     //   TD0_color_sel_add (0x00400000) | TD0_color_add_add (0x00020000)
     const uint32_t tdual = ((m->state_flags & abi::k3dStateTexAdd) != 0u)
         ? 0xC0420000u // G400 TDualStage GL_ADD (tex + diffuse, alpha = tex * diff)
-        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u && (m->state_flags & abi::k3dStateBlendMul) == 0u)
+        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u)
             ? 0xC0608000u // G400 TDualStage GL_MODULATE * 2.0 (GL_RGB_SCALE=2)
             : 0xC0600000u); // G400 TDualStage GL_MODULATE (tex * diffuse, alpha = tex * diff)
 
@@ -2157,7 +2154,7 @@ bool mga_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
     const uint32_t tdual0 = ((m->state_flags & abi::k3dStateTexAdd) != 0u)
         ? 0xC0420000u
-        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u && (m->state_flags & abi::k3dStateBlendMul) == 0u)
+        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u)
             ? 0xC0608000u : 0xC0600000u);
 
     const uint32_t max_tris_per_kick = m->warp_vtx_slot_bytes / (static_cast<uint32_t>(sizeof(MgaWarpVtx1)) * 3u);
@@ -2236,7 +2233,7 @@ bool mga_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_p
     const uint32_t z_bits = use_z ? ((z_write ? kDwgAtypeZI : kDwgAtypeI) | z_cmp) : kDwgAtypeI;
     const uint32_t tdual0 = ((m->state_flags & abi::k3dStateTexAdd) != 0u)
         ? 0xC0420000u
-        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u && (m->state_flags & abi::k3dStateBlendMul) == 0u)
+        : (((m->state_flags & abi::k3dStateTexMod2x) != 0u)
             ? 0xC0608000u : 0xC0600000u);
 
     const uint32_t max_tris_per_kick = m->warp_vtx_slot_bytes / (static_cast<uint32_t>(sizeof(MgaWarpVtx1)) * 3u);
