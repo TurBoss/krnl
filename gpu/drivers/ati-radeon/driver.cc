@@ -241,13 +241,13 @@ constexpr uint32_t kZWriteEn              = 1u << 30;
 // 3D PP_FOG_COLOR flags (0x1C18)
 constexpr uint32_t kFogUseSpecAlpha       = (0u << 24) | (0u << 25); // FOG_VERTEX | FOG_USE_SPEC_ALPHA
 
-// 3D PP_TXCBLEND / PP_TXABLEND flags
+// 3D PP_TXCBLEND / PP_TXABLEND flags (R100/RV100/RV200 exact hardware enum values)
 constexpr uint32_t kCArgZero              = 0u;
-constexpr uint32_t kCArgCurrentColor      = 1u;
-constexpr uint32_t kCArgDiffuseColor      = 3u;
-constexpr uint32_t kCArgT0Color           = 9u;
-constexpr uint32_t kCArgT1Color           = 11u;
-constexpr uint32_t kCArgT1Alpha           = 12u;
+constexpr uint32_t kCArgCurrentColor      = 2u;
+constexpr uint32_t kCArgDiffuseColor      = 4u;
+constexpr uint32_t kCArgT0Color           = 10u;
+constexpr uint32_t kCArgT1Color           = 12u;
+constexpr uint32_t kCArgT1Alpha           = 13u;
 constexpr uint32_t kCCompArgA             = 1u << 15;
 constexpr uint32_t kBlendCtlAdd           = 0u << 18;
 constexpr uint32_t kBlendCtlBlend         = 3u << 18; // A * C + (1 - A) * B
@@ -1233,8 +1233,10 @@ void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_
     if (r->fog_enabled) {
         radeon_set_reg(r, r->last_pp_fog, kRegPpFogColor, (r->fog_rgb & 0x00FFFFFFu) | kFogUseSpecAlpha);
     }
+    const uint32_t sx1 = sx + sw - 1u;
+    const uint32_t sy1 = sy + sh - 1u;
     radeon_set_reg(r, r->last_re_tl,   kRegReTopLeft, (sy << 16) | (sx & 0xFFFFu));
-    radeon_set_reg(r, r->last_re_wh,   kRegReWidthHeight, (((sh - 1u) & 0xFFFFu) << 16) | ((sw - 1u) & 0xFFFFu));
+    radeon_set_reg(r, r->last_re_wh,   kRegReWidthHeight, ((sy1 & 0xFFFFu) << 16) | (sx1 & 0xFFFFu));
     radeon_set_reg(r, r->last_se_cntl, kRegSeCntl, kSeCntlDefault);
     radeon_set_reg(r, r->last_pp_cntl, kRegPpCntl, pp_cntl);
 
