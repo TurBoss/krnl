@@ -29,10 +29,15 @@ void hal_irq13_entry();
 void hal_irq14_entry();
 void hal_irq15_entry();
 void hal_syscall_entry();
+void hal_ipi_entry();
+void hal_spurious_entry();
 void hal_exc_gp_entry();
 void hal_exc_pf_entry();
 void hal_exc_err_entry();
 void hal_exc_default_entry();
+extern char hal_ap_trampoline_start[];
+extern char hal_ap_trampoline_end[];
+[[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId));
 }
 
 namespace {
@@ -161,15 +166,77 @@ struct [[gnu::packed]] Tss32 {
     uint8_t  iomap[8193];
 };
 
-GdtEntry g_gdt[6];
-Tss32 g_tss{};
+GdtEntry g_gdt[5 + hal::kMaxCpus];
+Tss32 g_tss[hal::kMaxCpus]{};
 DescriptorPtr g_gdt_ptr{};
-bool g_tss_io_open = false;
+bool g_tss_io_open[hal::kMaxCpus]{};
+alignas(16) uint8_t g_trap_stack[hal::kMaxCpus][16384];
+alignas(16) uint8_t g_ap_boot_stack[hal::kMaxCpus][16384];
 
-void tss_set_io_bitmap(bool allow) {
-    if (allow == g_tss_io_open) return;
-    g_tss_io_open = allow;
-    g_tss.iomap_base = allow
+hal::AcpiInfo g_acpi{};
+uint32_t g_lapic_base = 0;
+uint32_t g_ioapic_base = 0;
+bool g_use_ioapic = false;
+uint32_t g_bsp_cr4_bits = 0x00000010u;
+
+inline uint32_t lapic_r32(uint32_t off) {
+    return *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(g_lapic_base + off));
+}
+inline void lapic_w32(uint32_t off, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(g_lapic_base + off)) = val;
+}
+inline void lapic_eoi() {
+    if (g_lapic_base != 0) lapic_w32(0x0B0u, 0u);
+}
+
+void init_lapic() {
+    if (g_lapic_base == 0) return;
+    lapic_w32(0x0F0u, 0x000001FFu); // SVR: APIC software enable + spurious vector 0xFF
+    lapic_w32(0x080u, 0u);          // TPR = 0 (accept all priorities)
+    lapic_w32(0x280u, 0u);          // Clear ESR
+}
+
+inline void ioapic_w32(uint32_t reg, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(g_ioapic_base)) = reg;
+    *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(g_ioapic_base + 0x10u)) = val;
+}
+
+void ioapic_set_redir(uint32_t gsi, uint8_t vector, bool masked, bool level_low) {
+    if (g_ioapic_base == 0 || gsi >= 24u) return;
+    uint32_t lo = vector;
+    if (level_low) lo |= (1u << 13) | (1u << 15); // Active-low | Level-triggered
+    if (masked)    lo |= (1u << 16);
+    const uint32_t bsp_apic = (g_acpi.cpu_count > 0) ? g_acpi.apic_ids[0] : 0u;
+    ioapic_w32(0x10u + gsi * 2u + 1u, bsp_apic << 24);
+    ioapic_w32(0x10u + gsi * 2u, lo);
+}
+
+void init_ioapic() {
+    if (g_ioapic_base == 0 || g_lapic_base == 0) return;
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
+    for (uint32_t g = 0; g < 24u; ++g) {
+        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + (g < 16u ? g : 15u)), true, false);
+    }
+    ioapic_set_redir(g_acpi.iso_gsi[0], 0x20u, false, false);
+    g_use_ioapic = true;
+}
+
+hal::CpuId current_cpu_id() {
+    if (g_lapic_base == 0) return 0;
+    const uint32_t hw_apic = lapic_r32(0x020u) >> 24;
+    if (g_acpi.cpu_count > 0) {
+        for (uint32_t i = 0; i < g_acpi.cpu_count && i < hal::kMaxCpus; ++i) {
+            if (g_acpi.apic_ids[i] == hw_apic) return i;
+        }
+    }
+    return (hw_apic < hal::kMaxCpus) ? static_cast<hal::CpuId>(hw_apic) : 0u;
+}
+
+void tss_set_io_bitmap(uint32_t cpu, bool allow) {
+    if (cpu >= hal::kMaxCpus || allow == g_tss_io_open[cpu]) return;
+    g_tss_io_open[cpu] = allow;
+    g_tss[cpu].iomap_base = allow
         ? static_cast<uint16_t>(__builtin_offsetof(Tss32, iomap))
         : static_cast<uint16_t>(sizeof(Tss32));
 }
@@ -190,22 +257,23 @@ void init_gdt_and_tss() {
     set_gdt_entry(3, 0, 0xFFFFF, 0xFA, 0xCF);
     set_gdt_entry(4, 0, 0xFFFFF, 0xF2, 0xCF);
 
-    g_tss.ss0 = 0x10;
-    g_tss.esp0 = reinterpret_cast<uint32_t>(_trap_stack_top);
-    // Pre-initialize the allowed I/O bitmap once and toggle iomap_base in O(1).
-    for (size_t i = 0; i < 8192; ++i) g_tss.iomap[i] = 0x00u;
-    g_tss.iomap[8192] = 0xFFu;
-    auto deny = [](uint16_t port) { g_tss.iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
-    for (uint16_t p = 0x20; p <= 0x21; ++p) deny(p);   // PIC1
-    for (uint16_t p = 0x40; p <= 0x43; ++p) deny(p);   // PIT
-    for (uint16_t p = 0x70; p <= 0x71; ++p) deny(p);   // CMOS/RTC
-    for (uint16_t p = 0xA0; p <= 0xA1; ++p) deny(p);   // PIC2
-    for (uint16_t p = 0xCF8; p <= 0xCFF; ++p) deny(p); // PCI config & reset (0xCF9)
-    g_tss.iomap_base = static_cast<uint16_t>(sizeof(Tss32));
-    g_tss_io_open = false;
-
-    const uint32_t tss_base = reinterpret_cast<uint32_t>(&g_tss);
-    set_gdt_entry(5, tss_base, sizeof(Tss32) - 1, 0x89, 0x00);
+    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+        g_tss[c].ss0 = 0x10;
+        g_tss[c].esp0 = (c == 0)
+            ? reinterpret_cast<uint32_t>(_trap_stack_top)
+            : reinterpret_cast<uint32_t>(&g_trap_stack[c][sizeof(g_trap_stack[c])]);
+        for (size_t i = 0; i < 8192; ++i) g_tss[c].iomap[i] = 0x00u;
+        g_tss[c].iomap[8192] = 0xFFu;
+        auto deny = [&](uint16_t port) { g_tss[c].iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
+        for (uint16_t p = 0x20; p <= 0x21; ++p) deny(p);   // PIC1
+        for (uint16_t p = 0x40; p <= 0x43; ++p) deny(p);   // PIT
+        for (uint16_t p = 0x70; p <= 0x71; ++p) deny(p);   // CMOS/RTC
+        for (uint16_t p = 0xA0; p <= 0xA1; ++p) deny(p);   // PIC2
+        for (uint16_t p = 0xCF8; p <= 0xCFF; ++p) deny(p); // PCI config & reset (0xCF9)
+        g_tss[c].iomap_base = static_cast<uint16_t>(sizeof(Tss32));
+        g_tss_io_open[c] = false;
+        set_gdt_entry(5u + c, reinterpret_cast<uint32_t>(&g_tss[c]), sizeof(Tss32) - 1, 0x89, 0x00);
+    }
 
     g_gdt_ptr.limit = sizeof(g_gdt) - 1;
     g_gdt_ptr.base = reinterpret_cast<uint32_t>(&g_gdt[0]);
@@ -224,6 +292,12 @@ hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
     if (irq >= 16) return false;
+    if (g_use_ioapic) {
+        const uint32_t gsi = g_acpi.iso_gsi[irq];
+        const bool level_low = ((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu) || (irq >= 9u && irq <= 11u);
+        ioapic_set_redir(gsi, static_cast<uint8_t>(0x20u + irq), false, level_low);
+        return true;
+    }
     if (irq < 8) {
         outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
     } else {
@@ -343,12 +417,17 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
     }
 }
 
-hal::AspaceId g_loaded_aspace = 0xFFFFFFFFu;
+hal::AspaceId g_loaded_aspace[hal::kMaxCpus] = {
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+};
 const hal::KernelCallbacks* g_callbacks = nullptr;
+constexpr size_t kApicPdeIdx = 0xFEC00000u >> 22; // PDE 1019: [0xFEC00000..0xFEFFFFFF] (IOAPIC + LAPIC)
 
 void init_paging_pse() {
     constexpr uint32_t kPdePresent = 1u << 0;
     constexpr uint32_t kPdeRw      = 1u << 1;
+    constexpr uint32_t kPdePcd     = 1u << 4;
     constexpr uint32_t kPdePs4M    = 1u << 7;
     constexpr uint32_t kPdeGlobal  = 1u << 8;
 
@@ -362,6 +441,8 @@ void init_paging_pse() {
     for (uint32_t i = 0; i < 64; ++i) {
         g_kern_pd[i] = (i * 0x00400000u) | kPdePresent | kPdeRw | kPdePs4M | gbit;
     }
+    // Map [0xFEC00000, 0xFF000000) uncacheable (PCD) for IOAPIC (0xFEC00000) & LAPIC (0xFEE00000).
+    g_kern_pd[kApicPdeIdx] = 0xFEC00000u | kPdePresent | kPdeRw | kPdePcd | kPdePs4M | gbit;
 
     const uint32_t pd_phys = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
     uint32_t cr4_bits = has_pge ? 0x00000090u : 0x00000010u; // PSE | (PGE)
@@ -373,6 +454,7 @@ void init_paging_pse() {
         if (b7 & (1u << 7))  cr4_bits |= (1u << 20); // SMEP
         if (b7 & (1u << 20)) cr4_bits |= (1u << 21); // SMAP
     }
+    g_bsp_cr4_bits = cr4_bits;
     asm volatile(
         "mov %0, %%cr3\n"
         "mov %%cr4, %%eax\n"
@@ -384,23 +466,26 @@ void init_paging_pse() {
         "mov %%eax, %%cr0\n"
         "fninit\n"
         : : "r"(pd_phys), "r"(cr4_bits) : "eax", "memory");
-    g_loaded_aspace = 0;
+    g_loaded_aspace[0] = 0;
 }
 
 hal::AspaceId aspace_create() {
     if (!g_callbacks || !g_callbacks->alloc_pt_page) return hal::kInvalidAspace;
     size_t slot = kMaxAspaces;
     for (size_t i = 0; i < kMaxAspaces; ++i) {
-        if (!g_aspace_used[i]) { slot = i; break; }
+        if (!__atomic_test_and_set(&g_aspace_used[i], __ATOMIC_ACQUIRE)) { slot = i; break; }
     }
     if (slot == kMaxAspaces) return hal::kInvalidAspace;
     const hal::PhysAddr pd_pa = g_callbacks->alloc_pt_page();
-    if (pd_pa == 0 || pd_pa >= kUserVirtBase) return hal::kInvalidAspace;
+    if (pd_pa == 0 || pd_pa >= kUserVirtBase) {
+        __atomic_clear(&g_aspace_used[slot], __ATOMIC_RELEASE);
+        return hal::kInvalidAspace;
+    }
     auto* pd = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(pd_pa));
     for (size_t i = 0; i < 64; ++i) pd[i] = g_kern_pd[i];
     for (size_t i = 64; i < 1024; ++i) pd[i] = 0;
+    pd[kApicPdeIdx] = g_kern_pd[kApicPdeIdx];
     g_aspace_pd[slot] = pd;
-    g_aspace_used[slot] = true;
     g_aspace_io_allowed[slot] = false;
     return static_cast<hal::AspaceId>(slot + 1);
 }
@@ -408,10 +493,17 @@ hal::AspaceId aspace_create() {
 void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
+    const uint32_t cpu = current_cpu_id();
+    if (g_loaded_aspace[cpu] == aspace) {
+        g_loaded_aspace[cpu] = 0;
+        const uint32_t cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
+        asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    }
     uint32_t* pd = g_aspace_pd[slot];
     if (pd) {
         if (g_callbacks && g_callbacks->free_pt_page) {
             for (size_t i = 64; i < 1024; ++i) {
+                if (i == kApicPdeIdx) continue;
                 if ((pd[i] & 1u) != 0u) {
                     g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pd[i] & ~0xFFFu));
                     pd[i] = 0;
@@ -421,13 +513,8 @@ void aspace_destroy(hal::AspaceId aspace) {
         }
         g_aspace_pd[slot] = nullptr;
     }
-    if (g_loaded_aspace == aspace) {
-        g_loaded_aspace = 0;
-        const uint32_t cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
-        asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
-    }
     g_aspace_io_allowed[slot] = false;
-    g_aspace_used[slot] = false;
+    __atomic_clear(&g_aspace_used[slot], __ATOMIC_RELEASE);
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
@@ -456,7 +543,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     if (flags == 0) {
         pt[pt_idx] = 0;
-        if (g_loaded_aspace == aspace) {
+        if (g_loaded_aspace[current_cpu_id()] == aspace) {
             asm volatile("invlpg (%0)" : : "r"(va) : "memory");
         }
         return true;
@@ -467,7 +554,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (flags & hal::kMapDevice) pte |= (1u << 4); // PCD (cache disable)
 
     pt[pt_idx] = pte;
-    if (g_loaded_aspace == aspace) {
+    if (g_loaded_aspace[current_cpu_id()] == aspace) {
         asm volatile("invlpg (%0)" : : "r"(va) : "memory");
     }
     return true;
@@ -494,8 +581,9 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
 }
 
 void aspace_switch(hal::AspaceId aspace) {
-    if (g_loaded_aspace == aspace) return;
-    g_loaded_aspace = aspace;
+    const uint32_t cpu = current_cpu_id();
+    if (g_loaded_aspace[cpu] == aspace) return;
+    g_loaded_aspace[cpu] = aspace;
     uint32_t cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
     if (aspace > 0 && aspace <= kMaxAspaces && g_aspace_pd[aspace - 1] != nullptr) {
         cr3 = reinterpret_cast<uint32_t>(g_aspace_pd[aspace - 1]);
@@ -573,6 +661,8 @@ void init_idt_and_pic() {
     };
     for (uint8_t i = 0; i < 16; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
     set_idt_gate(0x80, hal_syscall_entry, 0xEE);
+    set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
+    set_idt_gate(0xFF, hal_spurious_entry, 0x8E);
 
     g_idt_ptr.limit = sizeof(g_idt) - 1;
     g_idt_ptr.base = reinterpret_cast<uint32_t>(&g_idt[0]);
@@ -635,9 +725,10 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     constexpr hal::PhysAddr kKernelIdentityLimit = kUserVirtBase; // 256 MiB Ring-0 identity window
-    if (g_loaded_aspace == 0 || g_loaded_aspace > kMaxAspaces) return false;
+    const hal::AspaceId loaded = g_loaded_aspace[current_cpu_id()];
+    if (loaded == 0 || loaded > kMaxAspaces || !g_aspace_pd[loaded - 1]) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint32_t pde = g_aspace_pd[g_loaded_aspace - 1][va >> 22];
+    const uint32_t pde = g_aspace_pd[loaded - 1][va >> 22];
     if ((pde & ((1u << 0) | (1u << 2))) != ((1u << 0) | (1u << 2))) return false;
     const auto* pt = reinterpret_cast<const uint32_t*>(pde & ~0xFFFu);
     const uint32_t pte = pt[(va >> 12) & 0x3FFu];
@@ -690,9 +781,12 @@ struct TrapFrame {
 };
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
-TrapFrame* g_current_task = nullptr;
-hal::TaskContext* g_current_ctx = nullptr;
-hal::AspaceId g_current_aspace = hal::kInvalidAspace;
+TrapFrame* g_current_task[hal::kMaxCpus]{};
+hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
+hal::AspaceId g_current_aspace[hal::kMaxCpus] = {
+    hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace,
+    hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace,
+};
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
@@ -717,44 +811,82 @@ hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
 
 void task_grant_io(hal::TaskContext* /*ctx*/) {
     // H7: keep IOPL=0 (no cli/sti or PCI 0xCF8/0xCF9); grant device ports via TSS I/O bitmap.
-    if (g_current_aspace > 0 && g_current_aspace <= kMaxAspaces) {
-        g_aspace_io_allowed[g_current_aspace - 1] = true;
-        tss_set_io_bitmap(true);
+    const uint32_t cpu = current_cpu_id();
+    const hal::AspaceId as = g_current_aspace[cpu];
+    if (as > 0 && as <= kMaxAspaces) {
+        g_aspace_io_allowed[as - 1] = true;
+        tss_set_io_bitmap(cpu, true);
     }
 }
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    if (g_current_ctx && g_current_ctx != ctx) {
-        asm volatile("fnsave %0" : "=m"(*g_current_ctx->fpu) :: "memory");
-        g_current_ctx->fpu_valid = 1;
+    const uint32_t cpu = current_cpu_id();
+    if (g_current_ctx[cpu] && g_current_ctx[cpu] != ctx) {
+        asm volatile("fnsave %0" : "=m"(*g_current_ctx[cpu]->fpu) :: "memory");
+        g_current_ctx[cpu]->fpu_valid = 1;
     }
-    if (ctx != g_current_ctx) {
+    if (ctx != g_current_ctx[cpu]) {
         if (ctx->fpu_valid) {
             asm volatile("frstor %0" : : "m"(*ctx->fpu) : "memory");
         } else {
             asm volatile("fninit" ::: "memory");
         }
     }
-    g_current_ctx = ctx;
-    g_current_task = reinterpret_cast<TrapFrame*>(ctx->storage);
-    g_current_aspace = aspace;
+    g_current_ctx[cpu] = ctx;
+    g_current_task[cpu] = reinterpret_cast<TrapFrame*>(ctx->storage);
+    g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
     const bool io_ok = (aspace > 0 && aspace <= kMaxAspaces) ? g_aspace_io_allowed[aspace - 1] : false;
-    tss_set_io_bitmap(io_ok);
+    tss_set_io_bitmap(cpu, io_ok);
 }
 
 [[noreturn]] void task_run_current() {
-    aspace_switch(g_current_aspace);
-    hal_enter_user_mode_asm(g_current_task->eip, g_current_task->user_esp);
+    const uint32_t cpu = current_cpu_id();
+    aspace_switch(g_current_aspace[cpu]);
+    hal_enter_user_mode_asm(g_current_task[cpu]->eip, g_current_task[cpu]->user_esp);
 }
 
-hal::CpuId current_cpu_id() { return 0; }
-bool cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return false; }
-void ipi_send(hal::CpuId) {}
-[[noreturn]] void halt() { for (;;) asm volatile("cli; hlt"); }
-[[noreturn]] void cpu_idle() { halt(); }
+uint32_t cpu_to_apic_id(hal::CpuId cpu) {
+    if (g_acpi.cpu_count > 0 && cpu < g_acpi.cpu_count) return g_acpi.apic_ids[cpu];
+    return cpu;
+}
 
-hal::AcpiInfo g_acpi{};
+bool cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
+    if (g_lapic_base == 0 || cpu == 0 || cpu >= hal::kMaxCpus || cpu >= g_acpi.cpu_count) return false;
+    const size_t tlen = static_cast<size_t>(hal_ap_trampoline_end - hal_ap_trampoline_start);
+    fast_copy(reinterpret_cast<void*>(0x8000u), hal_ap_trampoline_start, tlen);
+    *reinterpret_cast<volatile uint32_t*>(0x8F00u) = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
+    *reinterpret_cast<volatile uint32_t*>(0x8F04u) = g_bsp_cr4_bits;
+    *reinterpret_cast<volatile uint32_t*>(0x8F08u) = reinterpret_cast<uint32_t>(&g_ap_boot_stack[cpu][sizeof(g_ap_boot_stack[cpu])]);
+    *reinterpret_cast<volatile uint32_t*>(0x8F0Cu) = reinterpret_cast<uint32_t>(&hal_secondary_main);
+    *reinterpret_cast<volatile uint32_t*>(0x8F10u) = reinterpret_cast<uint32_t>(entry);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    const uint32_t apic_id = cpu_to_apic_id(cpu);
+    lapic_w32(0x310u, apic_id << 24);
+    lapic_w32(0x300u, 0x00004500u); // INIT IPI
+    for (int d = 0; d < 20000; ++d) io_wait();
+    for (int s = 0; s < 2; ++s) {
+        lapic_w32(0x310u, apic_id << 24);
+        lapic_w32(0x300u, 0x00004608u); // SIPI -> vector 0x08 (0x8000)
+        for (int d = 0; d < 5000; ++d) io_wait();
+    }
+    return true;
+}
+
+void ipi_send(hal::CpuId cpu) {
+    if (g_lapic_base == 0 || cpu >= hal::kMaxCpus) return;
+    const uint32_t apic_id = cpu_to_apic_id(cpu);
+    for (uint32_t spin = 0; spin < 100000u && (lapic_r32(0x300u) & (1u << 12)) != 0u; ++spin) {}
+    lapic_w32(0x310u, apic_id << 24);
+    lapic_w32(0x300u, 0x000040F0u); // Fixed IPI vector 0xF0
+}
+
+[[noreturn]] void halt() { for (;;) asm volatile("cli; hlt"); }
+[[noreturn]] void cpu_idle() {
+    asm volatile("sti");
+    for (;;) asm volatile("hlt");
+}
 
 [[noreturn]] void shutdown() {
     if (g_acpi.pm1a_cnt != 0) {
@@ -842,30 +974,57 @@ uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
 
 } // namespace
 
+extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId)) {
+    hal_gdt_flush(reinterpret_cast<uint32_t>(&g_gdt_ptr));
+    asm volatile("lidt %0" : : "m"(g_idt_ptr));
+    init_lapic();
+    const uint32_t cpu = current_cpu_id();
+    g_loaded_aspace[cpu] = 0;
+    const uint16_t tss_sel = static_cast<uint16_t>(0x28u + cpu * 8u);
+    asm volatile("ltr %%ax" : : "a"(tss_sel));
+    entry(cpu);
+    cpu_idle();
+}
+
 extern "C" void hal_trap_handler(TrapFrame* frame) {
+    const uint32_t cpu = current_cpu_id();
     const bool from_user = (frame->cs & 3u) == 3u;
-    if (from_user && g_current_task) *g_current_task = *frame;
-    TrapFrame* caller = from_user ? g_current_task : nullptr;
+    if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
+    TrapFrame* caller = from_user ? g_current_task[cpu] : nullptr;
+
+    if (frame->vector == 0xF0) {
+        lapic_eoi();
+        if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(cpu);
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
+        return;
+    }
 
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
-        outb(kPic1Cmd, 0x20);
+        if (g_use_ioapic) lapic_eoi();
+        else outb(kPic1Cmd, 0x20);
         if (from_user && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
-        if (from_user && g_current_task) *frame = *g_current_task;
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
     if (frame->vector >= 0x21 && frame->vector <= 0x2F) {
         const uint32_t irq = frame->vector - 0x20;
-        if (irq < 8) {
-            outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
+        if (g_use_ioapic) {
+            const bool level_low = ((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu) || (irq >= 9u && irq <= 11u);
+            ioapic_set_redir(g_acpi.iso_gsi[irq], static_cast<uint8_t>(frame->vector), true, level_low);
+            lapic_eoi();
         } else {
-            outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) | (1u << (irq - 8))));
-            outb(kPic2Cmd, 0x20);
+            if (irq < 8) {
+                outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
+            } else {
+                outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) | (1u << (irq - 8))));
+                outb(kPic2Cmd, 0x20);
+            }
+            outb(kPic1Cmd, 0x20);
         }
-        outb(kPic1Cmd, 0x20);
         if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
-        if (from_user && g_current_task) *frame = *g_current_task;
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -877,7 +1036,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         } else if (caller) {
             caller->eax = static_cast<uint32_t>(-1);
         }
-        if (from_user && g_current_task) *frame = *g_current_task;
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -887,8 +1046,8 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     asm volatile("mov %%cr2, %0" : "=r"(cr2));
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->vector, frame->eip, cr2);
-        if (g_current_task) {
-            *frame = *g_current_task;
+        if (g_current_task[cpu]) {
+            *frame = *g_current_task[cpu];
             return;
         }
     }
@@ -904,6 +1063,24 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         (void)hal::acpi_parse_tables(rsdp, 0x10000000ULL, g_acpi);
     }
     init_idt_and_pic();
+    if (g_acpi.lapic_base >= 0xFEC00000ULL && g_acpi.lapic_base <= 0xFEFFF000ULL) {
+        g_lapic_base = static_cast<uint32_t>(g_acpi.lapic_base);
+        init_lapic();
+        if (g_acpi.cpu_count > 1) {
+            const uint8_t bsp_apic = static_cast<uint8_t>(lapic_r32(0x020u) >> 24);
+            for (uint32_t i = 1; i < g_acpi.cpu_count && i < hal::kMaxCpus; ++i) {
+                if (g_acpi.apic_ids[i] == bsp_apic) {
+                    g_acpi.apic_ids[i] = g_acpi.apic_ids[0];
+                    g_acpi.apic_ids[0] = bsp_apic;
+                    break;
+                }
+            }
+        }
+        if (g_acpi.ioapic_base >= 0xFEC00000ULL && g_acpi.ioapic_base <= 0xFEFFF000ULL) {
+            g_ioapic_base = static_cast<uint32_t>(g_acpi.ioapic_base);
+            init_ioapic();
+        }
+    }
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -969,7 +1146,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
         .module_count = mod_count,
-        .cpu_count = 1,
+        .cpu_count = (g_lapic_base != 0 && g_acpi.cpu_count >= 1u)
+            ? ((g_acpi.cpu_count <= hal::kMaxCpus) ? g_acpi.cpu_count : hal::kMaxCpus)
+            : 1u,
         .console_kind = 3, // kConsoleCom1Io
         .console_io_port = kCom1,
         .console_irq = 4,

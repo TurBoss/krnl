@@ -4534,8 +4534,10 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
                     ++g_pipes[caller->fds[out_fd].service_idx].write_open;
                 }
             }
+            g_hal->aspace_switch(aspace);
             g_hal->task_init_context(&wcpu.handoff_task.ctx, elf.entry,
                                      stack_va + g_boot->page_size - 16, entry_arg);
+            g_hal->aspace_switch(caller->aspace);
             g_next_task_id = new_id + 1;
             abi::atomic_store_rel(&wcpu.handoff_ready, 1u);
             g_hal->ipi_send(target_worker);
@@ -4596,8 +4598,10 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
                 ++g_pipes[caller->fds[out_fd].service_idx].write_open;
             }
         }
+        g_hal->aspace_switch(aspace);
         g_hal->task_init_context(&g_xcore_spawn_task.ctx, elf.entry,
                                  stack_va + g_boot->page_size - 16, entry_arg);
+        g_hal->aspace_switch(caller->aspace);
         g_next_task_id = new_id + 1;
 
         g_ic_to_core1.push(InterCoreMsg{
@@ -7886,7 +7890,9 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         g_c1.tasks[0].aspace = c1_aspace;
         g_c1.tasks[0].id = 100; // Core 1 U-mode worker sentinel ID
         g_c1.tasks[0].state = TaskState::kRunnable;
+        ops.aspace_switch(c1_aspace);
         ops.task_init_context(&g_c1.tasks[0].ctx, c1_elf.entry, c1_stack_va + boot.page_size - 16, 100);
+        ops.aspace_switch(0);
 
         const hal::BootModule* tmpfs_mod = find_module(boot, "tmpfs-srv");
         tmpfs_c1_aspace = ops.aspace_create();
@@ -7900,7 +7906,9 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         g_c1.tasks[1].is_server = true;
         g_c1.tasks[1].state = TaskState::kRunnable;
         g_c1.tasks[1].blocked_svc_idx = -1;
+        ops.aspace_switch(tmpfs_c1_aspace);
         ops.task_init_context(&g_c1.tasks[1].ctx, tmpfs_elf.entry, c1_stack_va + boot.page_size - 16, 5);
+        ops.aspace_switch(0);
         tmpfs_c1_entry = tmpfs_elf.entry;
         g_c1.task_count = 2;
         tmpfs_on_core1 = true;

@@ -24,10 +24,14 @@
 .global hal_irq14_entry
 .global hal_irq15_entry
 .global hal_syscall_entry
+.global hal_ipi_entry
+.global hal_spurious_entry
 .global hal_exc_gp_entry
 .global hal_exc_pf_entry
 .global hal_exc_err_entry
 .global hal_exc_default_entry
+.global hal_ap_trampoline_start
+.global hal_ap_trampoline_end
 
 /* void hal_gdt_flush(uint32_t gdt_ptr_addr) */
 hal_gdt_flush:
@@ -104,6 +108,14 @@ hal_syscall_entry:
     pushl $0x80           /* vector 0x80 = syscall */
     jmp hal_trap_common
 
+hal_ipi_entry:
+    pushl $0
+    pushl $0xF0           /* vector 0xF0 = cross-core IPI */
+    jmp hal_trap_common
+
+hal_spurious_entry:
+    iret
+
 hal_exc_gp_entry:
     /* CPU already pushed error code */
     pushl $13             /* #GP */
@@ -149,3 +161,67 @@ hal_trap_common:
     popa
     add $8, %esp          /* pop vector + error_code */
     iret
+
+/*
+ * 16-bit -> 32-bit AP startup trampoline, copied to physical 0x8000 by cpu_start().
+ * Boot parameters placed by BSP at 0x8F00..0x8F13:
+ *   0x8F00: kernel CR3 (g_kern_pd)
+ *   0x8F04: CR4 bits (PSE | optional PGE/SMEP/SMAP)
+ *   0x8F08: AP boot ESP
+ *   0x8F0C: hal_secondary_main
+ *   0x8F10: entry (secondary_kernel_main)
+ */
+.align 16
+hal_ap_trampoline_start:
+.code16
+    cli
+    cld
+    xor %ax, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    lgdt (0x8000 + (.Lap_gdtr - hal_ap_trampoline_start))
+    mov %cr0, %eax
+    or $1, %eax
+    mov %eax, %cr0
+    ljmpl $0x08, $(0x8000 + (.Lap_pm32 - hal_ap_trampoline_start))
+
+.code32
+.Lap_pm32:
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    mov %ax, %ss
+
+    mov 0x8F00, %eax      /* kernel CR3 */
+    mov %eax, %cr3
+    mov %cr4, %eax
+    or 0x8F04, %eax       /* PSE | optional PGE/SMEP/SMAP */
+    mov %eax, %cr4
+    mov %cr0, %eax
+    and $0xFFFFFFF3, %eax
+    or $0x80010022, %eax  /* PG | WP | NE | MP */
+    mov %eax, %cr0
+    fninit
+
+    mov 0x8F08, %esp      /* AP boot stack */
+    pushl 0x8F10          /* arg0: entry */
+    mov 0x8F0C, %eax      /* hal_secondary_main */
+    call *%eax
+.Lap_halt:
+    cli
+    hlt
+    jmp .Lap_halt
+
+.align 8
+.Lap_gdt:
+    .quad 0x0000000000000000
+    .quad 0x00CF9A000000FFFF /* 0x08: 32-bit flat code */
+    .quad 0x00CF92000000FFFF /* 0x10: 32-bit flat data */
+.Lap_gdt_end:
+.Lap_gdtr:
+    .word (.Lap_gdt_end - .Lap_gdt - 1)
+    .long (0x8000 + (.Lap_gdt - hal_ap_trampoline_start))
+hal_ap_trampoline_end:
