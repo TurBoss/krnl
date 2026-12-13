@@ -765,8 +765,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         reply_code = abi::kErrBadFd;
                     }
-                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
-                    if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+                    if (msg.shm_id == 0 || !client_page) {
+                        reply_code = abi::kErrInval;
+                    } else if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
                         const uint32_t ino = fids[msg.fid].inode_idx;
                         char* dst = client_page;
                         if (dst && (ino == 0xFFFFFFFFu || inodes[ino].kind == 2)) {
@@ -1138,9 +1140,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
 
             reply_status = abi::kErrOk;
-            if (msg.shm_id != 0) {
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                 char* dst = client_page;
-                if (dst) {
+                if (msg.shm_id == 0 || !dst) {
+                    reply_status = static_cast<uint32_t>(abi::kErrInval);
+                } else {
                     const size_t offset = msg.file_offset;
                     const size_t remaining = offset < src_len ? src_len - offset : 0;
                     const size_t n = remaining < msg.len ? remaining : msg.len;

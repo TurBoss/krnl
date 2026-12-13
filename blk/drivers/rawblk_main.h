@@ -116,10 +116,12 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
         has_reply = false;
         if (r <= 0) continue;
 
-        int32_t rc = abi::kErrOk;
+        int32_t rc = abi::kErrInval;
         const bool is_read = (msg.op == static_cast<uint32_t>(abi::OpCode::kRead));
         const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
-        if ((is_read || is_write) && msg.shm_id != 0 && msg.len > 0 && msg.len <= 4096) {
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+            rc = abi::kErrOk;
+        } else if ((is_read || is_write) && msg.shm_id != 0 && msg.len > 0 && msg.len <= 4096) {
             bool done = false;
             if (dev->io_direct_batch) {
                 uint64_t shm_pa = 0;

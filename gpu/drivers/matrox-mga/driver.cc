@@ -2472,7 +2472,12 @@ bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
     int32_t fd = -1;
     for (const char* p : kPaths) {
         int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::p9_open(ring, p, abi::kOpenRead);
+        for (uint32_t tries = 0; tries < 256u && r == abi::kErrAgain; ++tries) {
+            r = usr::p9_open(ring, p, abi::kOpenRead);
+            if (r == abi::kErrAgain) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 138));
+            }
+        }
         if (r >= 0) { fd = r; break; }
     }
     if (fd < 0) { m->base.hw_warp_info = 2u; return false; }
@@ -2501,7 +2506,12 @@ bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
         rd.offset = 0;
         rd.aux[1] = fw_len;
         int32_t rr = abi::kErrAgain;
-        while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+        for (uint32_t tries = 0; tries < 256u && rr == abi::kErrAgain; ++tries) {
+            rr = usr::ring_call(ring, rd);
+            if (rr == abi::kErrAgain) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 139));
+            }
+        }
         if (rr <= 0) break;
         const size_t got = (static_cast<size_t>(rr) < ch) ? static_cast<size_t>(rr) : ch;
         for (size_t i = 0; i < got; ++i) fw_buf[fw_len + i] = sbuf[i];

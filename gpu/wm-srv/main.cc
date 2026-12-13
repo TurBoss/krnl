@@ -289,30 +289,45 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             continue;
         }
         int32_t code = abi::kErrOk;
-        char* shm = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+        char* shm = nullptr;
+        if (msg.shm_id != 0) {
+            shm = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+            if (!shm) {
+                has_reply = true;
+                reply_req_id = msg.req_id;
+                reply_status = static_cast<uint32_t>(abi::kErrInval);
+                continue;
+            }
+        } else if (msg.len > sizeof(msg.data)) {
+            msg.len = sizeof(msg.data);
+        }
         char* buf = shm ? (shm + msg.shm_offset) : msg.data;
 
-        if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && buf) {
-            char out[160]{};
-            size_t p = usr::append_str(out, 0, "wm=ready res=");
-            p = usr::append_uint(out, p, wm.width); out[p++] = 'x';
-            p = usr::append_uint(out, p, wm.height);
-            p = usr::append_str(out, p, " wins=");
-            p = usr::append_uint(out, p, wm.win_count);
-            p = usr::append_str(out, p, " focused=");
-            p = usr::append_uint(out, p, wm.focused >= 0 ? static_cast<uint32_t>(wm.focused) : 0u);
-            p = usr::append_str(out, p, " cursor=");
-            p = usr::append_str(out, p, wm.hw_cursor ? "hw" : "sw");
-            p = usr::append_str(out, p, " pos=");
-            p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_x)); out[p++] = ',';
-            p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_y));
-            p = usr::append_str(out, p, " redraws=");
-            p = usr::append_uint(out, p, wm.redraws);
-            out[p++] = '\n';
-            const size_t n = (p < msg.len) ? p : msg.len;
-            for (size_t i = 0; i < n; ++i) buf[i] = out[i];
-            if (n < msg.len) buf[n] = '\0';
-            code = static_cast<int32_t>(n);
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+            if (!shm) {
+                code = abi::kErrInval;
+            } else {
+                char out[160]{};
+                size_t p = usr::append_str(out, 0, "wm=ready res=");
+                p = usr::append_uint(out, p, wm.width); out[p++] = 'x';
+                p = usr::append_uint(out, p, wm.height);
+                p = usr::append_str(out, p, " wins=");
+                p = usr::append_uint(out, p, wm.win_count);
+                p = usr::append_str(out, p, " focused=");
+                p = usr::append_uint(out, p, wm.focused >= 0 ? static_cast<uint32_t>(wm.focused) : 0u);
+                p = usr::append_str(out, p, " cursor=");
+                p = usr::append_str(out, p, wm.hw_cursor ? "hw" : "sw");
+                p = usr::append_str(out, p, " pos=");
+                p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_x)); out[p++] = ',';
+                p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_y));
+                p = usr::append_str(out, p, " redraws=");
+                p = usr::append_uint(out, p, wm.redraws);
+                out[p++] = '\n';
+                const size_t n = (p < msg.len) ? p : msg.len;
+                for (size_t i = 0; i < n; ++i) buf[i] = out[i];
+                if (n < msg.len) buf[n] = '\0';
+                code = static_cast<int32_t>(n);
+            }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) && buf && msg.len > 0) {
             size_t len = msg.len;
             while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) --len;

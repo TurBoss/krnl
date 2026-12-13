@@ -1395,7 +1395,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
-            if (fid == kStatFsFid) {
+            if (msg.shm_id == 0 || !client_page) {
+                reply_status = abi::kErrInval;
+            } else if (fid == kStatFsFid) {
                 char sbuf[96]{};
                 size_t sp = 0;
                 const uint32_t used_b = (fs.blocks_count >= fs.free_blocks_count) ? (fs.blocks_count - fs.free_blocks_count) : 0u;

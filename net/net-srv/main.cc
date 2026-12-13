@@ -2159,6 +2159,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else {
                             reply_status = abi::kErrInval;
                         }
+                        if (reply_status == abi::kErrOk) {
+                            reply_status = static_cast<int32_t>(wlen);
+                        }
                     } else if (id < kMaxConns && kind == 3 && table[id].state == ConnState::kEstablished) { // data
                         if (!is_udp && table[id].peer_id >= 0 && table[id].peer_id < static_cast<int32_t>(kMaxConns)) {
                             NetConn& peer = table[table[id].peer_id];
@@ -2171,6 +2174,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             peer.rx_buf[peer.rx_len] = '\0';
                             table[id].seq += static_cast<uint32_t>(copy_n);
                             table[id].tx_bytes += static_cast<uint32_t>(copy_n);
+                            reply_status = static_cast<int32_t>(copy_n);
                         } else if (!is_udp && table[id].wire_tcp && table[id].is_v6 && ok && dev.ip6_gw_ready) {
                             constexpr size_t kTcp6Mss = 1360u;
                             size_t sent = 0;
@@ -2226,6 +2230,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     table[id].state = ConnState::kClosed;
                                     break;
                                 }
+                            }
+                            if (reply_status == abi::kErrOk) {
+                                reply_status = static_cast<int32_t>(sent);
                             }
                         } else if (!is_udp && table[id].wire_tcp && !table[id].is_v6 && ok && gw_ready) {
                             // Sliding-window MSS (1460B) segmented wire IPv4/TCP TX with exponential retransmit.
@@ -2285,6 +2292,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     break;
                                 }
                             }
+                            if (reply_status == abi::kErrOk) {
+                                reply_status = static_cast<int32_t>(sent);
+                            }
                         } else if (is_udp && ok && table[id].is_v6) {
                             if (!dev.ip6_gw_ready) (void)dev.ndp_solicit_router(ring);
                             if (dev.ip6_gw_ready) {
@@ -2292,6 +2302,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                               table[id].src_port, table[id].dst_port,
                                               reinterpret_cast<const uint8_t*>(wbuf), wlen);
                                 table[id].tx_bytes += static_cast<uint32_t>(wlen);
+                                reply_status = static_cast<int32_t>(wlen);
                             } else {
                                 reply_status = abi::kErrInval;
                             }
@@ -2305,6 +2316,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                    table[id].src_port, table[id].dst_port,
                                                    reinterpret_cast<const uint8_t*>(wbuf), wlen);
                                 table[id].tx_bytes += static_cast<uint32_t>(wlen);
+                                reply_status = static_cast<int32_t>(wlen);
                             } else {
                                 reply_status = abi::kErrInval;
                             }
@@ -2314,14 +2326,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             table[id].rx_len = sizeof(kResp) - 1;
                             for (size_t i = 0; i < table[id].rx_len; ++i) table[id].rx_buf[i] = kResp[i];
                             table[id].rx_buf[table[id].rx_len] = '\0';
+                            reply_status = static_cast<int32_t>(wlen);
                         } else {
                             // Loopback echo for TCP/UDP data streams.
                             table[id].rx_len = wlen;
                             for (size_t i = 0; i < wlen; ++i) table[id].rx_buf[i] = wbuf[i];
                             table[id].rx_buf[wlen] = '\0';
+                            reply_status = static_cast<int32_t>(wlen);
                         }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+                    char* dst = (msg.shm_id != 0)
+                                    ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len)
+                                    : nullptr;
+                    if (!dst) {
+                        reply_status = abi::kErrInval;
+                    } else {
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
                     const uint32_t kind = msg.fid & 0xFu;
                     static char rbuf[4097];
@@ -2425,17 +2445,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         }
                     }
-                    if (msg.shm_id != 0) {
-                        char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                        if (dst) {
-                            size_t n = (rlen < msg.len) ? rlen : msg.len;
-                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = rbuf[i];
-                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                            rlen = n;
-                        } else {
-                            rlen = 0;
-                        }
-                    }
+                    size_t n = (rlen < msg.len) ? rlen : msg.len;
+                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = rbuf[i];
+                    if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                    rlen = n;
                     if (kind == 3) {
                         if (rlen > 0) {
                             reply_status = static_cast<int32_t>(rlen);
@@ -2447,6 +2460,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     } else {
                         reply_status = static_cast<int32_t>(rlen);
+                    }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     const uint32_t id = (msg.fid >> 8) & 0xFu;
@@ -2483,9 +2497,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     if (!tftp_buf) {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-                        const uintptr_t tva = 0x0000001000180000ULL;
+                        const uintptr_t tva = 0x0000001000200000ULL;
 #else
-                        const uintptr_t tva = 0x10180000U;
+                        const uintptr_t tva = 0x10200000U;
 #endif
                         abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, tva,
                                                      static_cast<uint32_t>(kTftpCap),
@@ -2511,19 +2525,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                     const size_t off = msg.file_offset;
-                    size_t n = 0;
-                    if (tftp_buf && off < tftp_len) {
-                        n = tftp_len - off;
-                        if (n > msg.len) n = msg.len;
-                        if (msg.shm_id != 0) {
-                            char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                            if (dst) {
-                                for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = static_cast<char>(tftp_buf[off + i]);
-                                if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                            }
+                    char* dst = (msg.shm_id != 0)
+                                    ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len)
+                                    : nullptr;
+                    if (!dst) {
+                        rstat = abi::kErrInval;
+                    } else {
+                        size_t n = 0;
+                        if (tftp_buf && off < tftp_len) {
+                            n = tftp_len - off;
+                            if (n > msg.len) n = msg.len;
+                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = static_cast<char>(tftp_buf[off + i]);
+                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                         }
+                        rstat = static_cast<int32_t>(n);
                     }
-                    rstat = static_cast<int32_t>(n);
                 }
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
                                                    static_cast<uint32_t>(rstat), 105));
@@ -2777,16 +2793,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             size_t n = usr::cstr_len(src);
             if (n > msg.len) n = msg.len;
-            if (msg.shm_id != 0) {
-                char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                if (dst) {
-                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = src[i];
-                    if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+            uint32_t rstat = static_cast<uint32_t>(abi::kErrOk);
+            uintptr_t raddr = 0;
+            uint32_t rlen = 0;
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+                if (msg.shm_id != 0) {
+                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+                    if (dst) {
+                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = src[i];
+                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                        rstat = static_cast<uint32_t>(n);
+                    } else {
+                        rstat = static_cast<uint32_t>(abi::kErrInval);
+                    }
+                } else if (is_dns_q) {
+                    rstat = static_cast<uint32_t>(n);
+                    raddr = reinterpret_cast<uintptr_t>(src);
+                    rlen = static_cast<uint32_t>(n);
+                } else {
+                    rstat = static_cast<uint32_t>(abi::kErrInval);
                 }
             }
-            const uint32_t rstat = is_dns_q ? static_cast<uint32_t>(n) : static_cast<uint32_t>(abi::kErrOk);
-            const uintptr_t raddr = (msg.shm_id == 0 && is_dns_q) ? reinterpret_cast<uintptr_t>(src) : 0;
-            const uint32_t rlen = (msg.shm_id == 0 && is_dns_q) ? static_cast<uint32_t>(n) : 0;
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                raddr, rlen, rstat, 105));
         } else {

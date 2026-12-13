@@ -317,6 +317,7 @@ BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             d.base.irq_id = pinfo.irq;
         }
     }
+    d.base.max_dma_bytes = 65536u;
     d.base.read_sector = ahci_read_sector;
     d.base.write_sector = ahci_write_sector;
     d.base.io_direct_batch = ahci_io_direct_batch;

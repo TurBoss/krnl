@@ -36,7 +36,12 @@ bool ipc_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out
     // Pass sector via file_offset (kRead uses offset for shm_offset when kSqeFlagShm is set;
     // blk-srv/rawblk0 read/write uses aux[1] or offset — wait: kern sets msg.file_offset from sqe.aux[1]!).
     int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
+    for (uint32_t tries = 0; r == abi::kErrAgain && tries < 10000u; ++tries) {
+        r = usr::ring_call(ring, rd);
+        if (r == abi::kErrAgain) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 147));
+        }
+    }
     if (r < 0) return false;
     const auto* src = reinterpret_cast<const char*>(d->shm_va);
     for (size_t i = 0; i < len; ++i) out_buf[i] = src[i];
@@ -55,7 +60,12 @@ bool ipc_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const ch
     wr.offset = 0;
     wr.aux[1] = sector;
     int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
+    for (uint32_t tries = 0; r == abi::kErrAgain && tries < 10000u; ++tries) {
+        r = usr::ring_call(ring, wr);
+        if (r == abi::kErrAgain) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 148));
+        }
+    }
     return r >= 0;
 }
 

@@ -91,9 +91,14 @@ struct VirtioBlkDev {
         }
     }
 
-    void wait_completion(abi::IoRing& ring, volatile uint16_t* used_idx_ptr) {
+    bool wait_completion(abi::IoRing& ring, volatile uint16_t* used_idx_ptr) {
         if (base.irq_id != 0) {
-            while (*used_idx_ptr == last_used_idx) {
+            bool completed = false;
+            for (uint32_t tries = 0; tries < 10000u; ++tries) {
+                if (*used_idx_ptr != last_used_idx) {
+                    completed = true;
+                    break;
+                }
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, base.irq_id, 0, 0, 0, 108));
                 ++base.irq_wakeups;
                 blk_mb();
@@ -111,9 +116,16 @@ struct VirtioBlkDev {
                 if (isr != 0) mmio_w32(mmio + 0x064, isr);
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, base.irq_id, 0, 0, 0, 109));
-            return;
+            return completed;
         }
-        while (*used_idx_ptr == last_used_idx) blk_mb();
+        for (uint32_t spins = 0; spins < 2000000u; ++spins) {
+            if (*used_idx_ptr != last_used_idx) return true;
+            if ((spins & 0xFFFu) == 0xFFFu) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 110));
+            }
+            blk_mb();
+        }
+        return *used_idx_ptr != last_used_idx;
     }
 };
 
@@ -164,8 +176,11 @@ bool vblk_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs
     d->notify_queue0();
 
     const uint16_t target_used = static_cast<uint16_t>(d->last_used_idx + static_cast<uint16_t>(count));
-    while (*used_idx_ptr != target_used) {
-        d->wait_completion(ring, used_idx_ptr);
+    for (uint32_t wait_iter = 0; *used_idx_ptr != target_used; ++wait_iter) {
+        if (wait_iter >= 64u || !d->wait_completion(ring, used_idx_ptr)) {
+            d->last_used_idx = *used_idx_ptr;
+            return false;
+        }
         blk_mb();
         d->last_used_idx = *used_idx_ptr;
         if (static_cast<int16_t>(d->last_used_idx - target_used) >= 0) break;
@@ -217,7 +232,10 @@ bool vblk_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* ou
     blk_mb();
     d->notify_queue0();
 
-    d->wait_completion(ring, used_idx_ptr);
+    if (!d->wait_completion(ring, used_idx_ptr)) {
+        d->last_used_idx = *used_idx_ptr;
+        return false;
+    }
     blk_mb();
     d->last_used_idx = *used_idx_ptr;
     if (*stat != 0) return false;
@@ -269,7 +287,10 @@ bool vblk_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
     blk_mb();
     d->notify_queue0();
 
-    d->wait_completion(ring, used_idx_ptr);
+    if (!d->wait_completion(ring, used_idx_ptr)) {
+        d->last_used_idx = *used_idx_ptr;
+        return false;
+    }
     blk_mb();
     d->last_used_idx = *used_idx_ptr;
     return *stat == 0;
@@ -277,6 +298,7 @@ bool vblk_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
 
 void bind_ops(VirtioBlkDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.name = "virtio-blk";
+    d.base.max_dma_bytes = 65536u;
     d.base.read_sector = vblk_read_sector;
     d.base.write_sector = vblk_write_sector;
     d.base.io_direct_batch = vblk_io_direct_batch;

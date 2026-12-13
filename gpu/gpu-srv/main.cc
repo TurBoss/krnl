@@ -1322,7 +1322,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         char* buf = shm ? (shm + msg.shm_offset) : msg.data;
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if (ep == ep_ctl && buf) {
+            if (msg.shm_id == 0 || !shm) {
+                reply_code = abi::kErrInval;
+            } else if (ep == ep_ctl && buf) {
                 char out[128]{};
                 size_t p = 0;
                 if (dev) {

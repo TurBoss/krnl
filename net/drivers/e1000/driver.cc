@@ -67,7 +67,9 @@ void e1000_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, s
     d->tx_tail = (idx + 1u) & 7u;
     nic_mb();
     *reinterpret_cast<volatile uint32_t*>(d->mmio + 0x3818) = abi::cpu_to_le32(d->tx_tail);
-    while ((txd[idx].status & 1u) == 0) nic_mb();
+    for (uint32_t spin = 0; spin < 200000u && (txd[idx].status & 1u) == 0u; ++spin) {
+        nic_mb();
+    }
 }
 
 bool e1000_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
@@ -91,8 +93,10 @@ bool e1000_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uin
     d->tx_tail = (idx + 1u) & 7u;
     nic_mb();
     *reinterpret_cast<volatile uint32_t*>(d->mmio + 0x3818) = abi::cpu_to_le32(d->tx_tail);
-    while ((txd[idx].status & 1u) == 0) nic_mb();
-    return true;
+    for (uint32_t spin = 0; spin < 200000u && (txd[idx].status & 1u) == 0u; ++spin) {
+        nic_mb();
+    }
+    return (txd[idx].status & 1u) != 0u;
 }
 
 bool e1000_rx_has_pending(const NicDev* self) {

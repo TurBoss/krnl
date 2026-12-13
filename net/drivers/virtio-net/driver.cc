@@ -128,6 +128,28 @@ void vnet_ack_irq(NicDev* self) {
     }
 }
 
+bool vnet_wait_tx_done(VirtioNetDev* d, NicDev* self, abi::IoRing& ring,
+                       const volatile uint16_t* used_idx_ptr) {
+    if (d->base.irq_id != 0) {
+        for (uint32_t tries = 0; tries < 50u && *used_idx_ptr == d->txq.last_used_idx; ++tries) {
+            nic_wait_rx_irq(self, ring);
+        }
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 109)) > 0) {
+            ++d->base.irq_wakeups;
+            vnet_ack_irq(self);
+        }
+    } else {
+        for (uint32_t spin = 0; spin < 200000u && *used_idx_ptr == d->txq.last_used_idx; ++spin) {
+            nic_mb();
+        }
+    }
+    nic_mb();
+    const uint16_t cur_used = *used_idx_ptr;
+    const bool completed = (cur_used != d->txq.last_used_idx);
+    d->txq.last_used_idx = cur_used;
+    return completed;
+}
+
 void vnet_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t frame_len) {
     auto* d = reinterpret_cast<VirtioNetDev*>(self);
     constexpr uint32_t kTxBufOff = 0x1800;
@@ -150,18 +172,7 @@ void vnet_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t
     *avail_idx_ptr = ++d->txq.avail_idx;
     nic_mb();
     d->notify_queue(1);
-
-    if (d->base.irq_id != 0) {
-        while (*used_idx_ptr == d->txq.last_used_idx) nic_wait_rx_irq(self, ring);
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 109)) > 0) {
-            ++d->base.irq_wakeups;
-            vnet_ack_irq(self);
-        }
-    } else {
-        while (*used_idx_ptr == d->txq.last_used_idx) nic_mb();
-    }
-    nic_mb();
-    d->txq.last_used_idx = *used_idx_ptr;
+    (void)vnet_wait_tx_done(d, self, ring, used_idx_ptr);
 }
 
 bool vnet_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
@@ -196,18 +207,7 @@ bool vnet_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint
     *avail_idx_ptr = ++d->txq.avail_idx;
     nic_mb();
     d->notify_queue(1);
-
-    if (d->base.irq_id != 0) {
-        while (*used_idx_ptr == d->txq.last_used_idx) nic_wait_rx_irq(self, ring);
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 109)) > 0) {
-            ++d->base.irq_wakeups;
-            vnet_ack_irq(self);
-        }
-    } else {
-        while (*used_idx_ptr == d->txq.last_used_idx) nic_mb();
-    }
-    d->txq.last_used_idx = *used_idx_ptr;
-    return true;
+    return vnet_wait_tx_done(d, self, ring, used_idx_ptr);
 }
 
 bool vnet_rx_has_pending(const NicDev* self) {
