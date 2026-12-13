@@ -11,7 +11,14 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
         return 1;
     }
     char buf[1024];
-    for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) fwrite(buf, 1, n, stdout);
+    bool wrote = false;
+    for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) {
+        if (fwrite(buf, 1, n, stdout) != n) {
+            fclose(f);
+            return 1;
+        }
+        wrote = true;
+    }
     fclose(f);
-    return 0;
+    return wrote ? 0 : 1;
 }
