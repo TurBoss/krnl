@@ -4824,7 +4824,9 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
             if (t.is_server && (caller->caps & kCapSuper) == 0) {
                 return abi::kErrPerm;
             }
-            if ((caller->caps & kCapSuper) == 0 && t.parent_tid != caller->id && t.uid != caller->uid) {
+            if ((caller->caps & kCapSuper) == 0 &&
+                !((caller->caps & kCapConsole) != 0 && sig == abi::kSigInt) &&
+                t.parent_tid != caller->id && t.uid != caller->uid) {
                 return abi::kErrPerm;
             }
             if (t.state == TaskState::kExited) return abi::kErrOk;

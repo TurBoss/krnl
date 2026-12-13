@@ -989,8 +989,11 @@ void record_history(const char* cmd) {
 
 void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                    uint32_t shm_id, char* shm_buf, const char* cmdline);
+static const char* g_ctl_path = "/dev/consctl";
+
 [[gnu::noinline]] void sh_set_fg_pid(abi::IoRing& ring, int32_t pid) {
-    const int32_t cfd = usr::p9_open(ring, "/dev/consctl", abi::kOpenWrite);
+    if (!g_ctl_path || g_ctl_path[0] == '\0') return;
+    const int32_t cfd = usr::p9_open(ring, g_ctl_path, abi::kOpenWrite);
     if (cfd < 0) return;
     char msg[24]{};
     size_t mp = usr::append_str(msg, 0, "fg ");
@@ -6446,6 +6449,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             size_t cp = usr::append_str(pty_ctl, pcl - 5, "ctl");
             pty_ctl[cp] = '\0';
         }
+        g_ctl_path = pty_ctl[0] ? pty_ctl : "";
         sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
                  "krnl sh (type 'help' or 'exit')\n");
         for (;;) {

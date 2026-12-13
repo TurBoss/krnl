@@ -9,30 +9,32 @@ namespace {
 
 // Direct user-space hardware UART driver (no kernel console syscalls!).
 void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c) {
+    constexpr uint32_t kTxSpinLimit = 100000u;
     if (dev.kind == abi::kConsole16550Mmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        while ((*reinterpret_cast<volatile uint8_t*>(base + 5) & (1u << 5)) == 0) {}
+        for (uint32_t s = 0; s < kTxSpinLimit && (*reinterpret_cast<volatile uint8_t*>(base + 5) & (1u << 5)) == 0; ++s) {}
         *reinterpret_cast<volatile uint8_t*>(base + 0) = static_cast<uint8_t>(c);
     } else if (dev.kind == abi::kConsolePl011Mmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        while ((*reinterpret_cast<volatile uint32_t*>(base + 0x18) & (1u << 5)) != 0) {}
+        for (uint32_t s = 0; s < kTxSpinLimit && (*reinterpret_cast<volatile uint32_t*>(base + 0x18) & (1u << 5)) != 0; ++s) {}
         *reinterpret_cast<volatile uint32_t*>(base + 0x00) = static_cast<uint32_t>(static_cast<uint8_t>(c));
     } else if (dev.kind == abi::kConsoleEsccMmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        while ((*reinterpret_cast<volatile uint8_t*>(base + 0x20) & 0x04u) == 0) {}
+        for (uint32_t s = 0; s < kTxSpinLimit && (*reinterpret_cast<volatile uint8_t*>(base + 0x20) & 0x04u) == 0; ++s) {}
         *reinterpret_cast<volatile uint8_t*>(base + 0x30) = static_cast<uint8_t>(c);
     } else if (dev.kind == abi::kConsole16550Stride256) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        while ((*reinterpret_cast<volatile uint8_t*>(base + 0x500) & (1u << 5)) == 0) {}
+        for (uint32_t s = 0; s < kTxSpinLimit && (*reinterpret_cast<volatile uint8_t*>(base + 0x500) & (1u << 5)) == 0; ++s) {}
         *reinterpret_cast<volatile uint8_t*>(base + 0x000) = static_cast<uint8_t>(c);
     }
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {
         const uint16_t port = static_cast<uint16_t>(dev.io_port);
         uint8_t lsr = 0;
-        do {
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
             asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
-        } while ((lsr & 0x20) == 0);
+            if ((lsr & 0x20u) != 0 || lsr == 0xFFu) break;
+        }
         asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(c)), "Nd"(port));
     }
 #endif
@@ -76,7 +78,7 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
         const uint16_t port = static_cast<uint16_t>(dev.io_port);
         uint8_t lsr = 0;
         asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
-        if ((lsr & 0x01u) != 0) {
+        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
             uint8_t ch = 0;
             asm volatile("inb %1, %0" : "=a"(ch) : "Nd"(port));
             *out = static_cast<char>(ch);
@@ -251,8 +253,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto drain_uart_rx = [&]() {
         char ch = 0;
-        while (hw_getc_nonblock(dev, &ch)) {
-            if (raw_mode) {
+        for (uint32_t n = 0; n < 64u && hw_getc_nonblock(dev, &ch); ++n) {
+            if (ch == 0x03 && fg_pid != 0) {
+                hw_write(dev, "^C\n", 3);
+                send_sigint();
+            } else if (raw_mode) {
                 push_rx_char(ch);
             } else if (ch == 0x03) {
                 hw_write(dev, "^C\n", 3);
@@ -283,6 +288,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     abi::IpcMsg msg;
     for (;;) {
+        // Poll UART RX even while no task is reading /dev/cons so Ctrl-C
+        // terminates the running foreground process immediately.
+        drain_uart_rx();
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
                                                              abi::kIpcRecvAny,
                                                              reinterpret_cast<uintptr_t>(&msg),
