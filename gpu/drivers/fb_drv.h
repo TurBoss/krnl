@@ -17,6 +17,8 @@ struct FbDev {
     bool hw_2d_accel = false;
     bool hw_3d_accel = false;
     bool hw_dual_tex = false;
+    bool hw_warp1 = false;
+    bool hw_tex16 = false;
     bool hw_cursor = false;
     uint32_t hw_warp_info = 0;
     uint32_t width = 0;
@@ -80,9 +82,13 @@ struct FbDev {
     bool (*hw_upload_tex)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                           const uint32_t* pixels) = nullptr;
-    // Optional 3D pipeline state (blend/scissor) and programmable shader hooks (VirGL).
+    // Optional 3D pipeline state (blend/scissor/alpha/fog/tex-meta) and programmable shader hooks.
     void (*hw_set_3d_state)(FbDev* self, uint32_t state_flags,
                             uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) = nullptr;
+    void (*hw_set_alpha_func)(FbDev* self, uint32_t func, uint8_t ref8) = nullptr;
+    void (*hw_set_fog)(FbDev* self, bool enabled, uint32_t rgb) = nullptr;
+    void (*hw_set_tex_meta)(FbDev* self, uint32_t unit, uint8_t fmt,
+                            uint8_t mip_levels, const uint32_t mip_off[4]) = nullptr;
     bool (*hw_create_shader)(FbDev* self, uint32_t shader_id, uint32_t stage,
                              const char* tgsi, size_t len) = nullptr;
     bool (*hw_bind_shader)(FbDev* self, uint32_t stage, uint32_t shader_id) = nullptr;

@@ -14,9 +14,14 @@ struct PciFbDriverEntry {
 };
 
 constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
-    {abi::kPciVendMatrox, abi::kPciDevMatroxG400, probe_matrox_mga_pci},
-    {abi::kPciVendMatrox, abi::kPciDevMatroxG200, probe_matrox_mga_pci},
-    {abi::kPciVendMatrox, abi::kPciDevMatroxG550, probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG400,      probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG550,      probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200,      probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200_PCI,  probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatrox2164W,     probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatrox2164W_AGP, probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG,    probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG_2,  probe_matrox_mga_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiRv100Qy, probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiRv100Qz, probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiM6Ly,    probe_ati_radeon_pci},

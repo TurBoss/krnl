@@ -3634,7 +3634,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         return abi::kErrOk;
     }
     size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
-    if (num_pages > 16 || (sqe.addr & (page_sz - 1u)) != 0) {
+    if (num_pages > 64 || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
     }
     const hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);

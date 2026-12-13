@@ -117,9 +117,14 @@ constexpr uint16_t kPciDevQemuXhci         = 0x000Du;
 constexpr uint16_t kPciDevQemuNvme         = 0x0010u;
 constexpr uint16_t kPciDevBochsVga         = 0x1111u;
 constexpr uint16_t kPciDevRealtek8139      = 0x8139u;
-constexpr uint16_t kPciDevMatroxG200       = 0x0521u;
-constexpr uint16_t kPciDevMatroxG400       = 0x0525u;
-constexpr uint16_t kPciDevMatroxG550       = 0x2527u;
+constexpr uint16_t kPciDevMatrox1064SG     = 0x051Au; // Matrox Mystique (MGA-1064SG)
+constexpr uint16_t kPciDevMatrox1064SG_2   = 0x051Eu; // Matrox Mystique 220 (MGA-1064SG)
+constexpr uint16_t kPciDevMatrox2164W      = 0x051Bu; // Matrox Millennium II PCI (MGA-2164W)
+constexpr uint16_t kPciDevMatrox2164W_AGP  = 0x051Fu; // Matrox Millennium II AGP (MGA-2164W)
+constexpr uint16_t kPciDevMatroxG200_PCI   = 0x0520u; // Matrox Millennium G200 PCI
+constexpr uint16_t kPciDevMatroxG200       = 0x0521u; // Matrox Millennium G200 AGP
+constexpr uint16_t kPciDevMatroxG400       = 0x0525u; // Matrox Millennium G400 / G450
+constexpr uint16_t kPciDevMatroxG550       = 0x2527u; // Matrox Millennium G550
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
 constexpr uint16_t kPciDevRtl8111          = 0x8168u; // RTL8111/8168/8411 PCIe GbE
 constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
@@ -199,6 +204,11 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     if (vendor == kPciVendBochs && device == kPciDevBochsVga) return "qemu-vga";
     if (vendor == kPciVendMatrox) {
         switch (device) {
+            case kPciDevMatrox1064SG:
+            case kPciDevMatrox1064SG_2: return "matrox-1064sg";
+            case kPciDevMatrox2164W:
+            case kPciDevMatrox2164W_AGP: return "matrox-2164w";
+            case kPciDevMatroxG200_PCI:
             case kPciDevMatroxG200: return "matrox-g200";
             case kPciDevMatroxG400: return "matrox-g400";
             case kPciDevMatroxG550: return "matrox-g550";

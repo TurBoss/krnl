@@ -84,6 +84,8 @@ struct GlTexture {
     bool     allocated;
     uint32_t gem_handle, width, height;
     GLenum   wrap_s, wrap_t, min_filter, mag_filter;
+    uint8_t  tex_fmt; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
+    bool     has_mips;
 };
 
 struct GlLight {
@@ -102,7 +104,8 @@ struct GlMaterial {
 };
 
 struct GlImmVert {
-    float x, y, z, r, g, b, a, u, v, u1, v1;
+    float   x, y, z, r, g, b, a, u, v, u1, v1;
+    uint8_t fog_f;
 };
 
 struct GlTexUnit {
@@ -145,6 +148,7 @@ struct XformVert {
     float    r, g, b, a;
     float    u0, v0, u1, v1;
     uint8_t  outcode;
+    uint8_t  fog_f;
 };
 
 struct GlContext {
@@ -182,7 +186,7 @@ struct GlContext {
     GlQuery   queries[kMaxGlQueries];
     uint32_t  active_query;
     uint32_t  sc_x, sc_y, sc_w, sc_h;
-    bool      scissor_dirty, state_dirty;
+    bool      scissor_dirty, state_dirty, alpha_dirty, fog_dirty;
     CullMode  cull_mode;
     uint32_t  active_tex_unit, client_tex_unit;
     uint32_t  bound_vbo, bound_ibo, active_prog;
@@ -369,6 +373,35 @@ void emit_state_if_dirty() {
         cs_push(g.sc_h);
         g.scissor_dirty = false;
     }
+    if (g.alpha_dirty) {
+        cs_reserve(12u);
+        uint32_t af = 4u; // GL_GREATER
+        switch (g.alpha_func) {
+            case GL_NEVER:    af = 0u; break;
+            case GL_LESS:     af = 1u; break;
+            case GL_EQUAL:    af = 2u; break;
+            case GL_LEQUAL:   af = 3u; break;
+            case GL_GREATER:  af = 4u; break;
+            case GL_NOTEQUAL: af = 5u; break;
+            case GL_GEQUAL:   af = 6u; break;
+            case GL_ALWAYS:   af = 7u; break;
+            default:          af = 4u; break;
+        }
+        cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetAlphaFunc, 3u));
+        cs_push(af);
+        cs_push(static_cast<uint32_t>(clamp_u8(g.alpha_ref)));
+        g.alpha_dirty = false;
+    }
+    if (g.fog_dirty) {
+        cs_reserve(12u);
+        const uint32_t frgb = (static_cast<uint32_t>(clamp_u8(g.fog_color[0])) << 16) |
+                              (static_cast<uint32_t>(clamp_u8(g.fog_color[1])) << 8) |
+                              static_cast<uint32_t>(clamp_u8(g.fog_color[2]));
+        cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetFog, 3u));
+        cs_push(g.fog_en ? 1u : 0u);
+        cs_push(frgb);
+        g.fog_dirty = false;
+    }
     if (!g.state_dirty) return;
     cs_reserve(12u);
     uint32_t fl = 0u;
@@ -402,6 +435,10 @@ void emit_state_if_dirty() {
         if (tx.wrap_t == GL_MIRRORED_REPEAT) fl |= abi::k3dStateTexMirrorV;
         if (tu.env_mode == GL_ADD) fl |= abi::k3dStateTexAdd;
         if (tu.rgb_scale >= 1.9f) fl |= abi::k3dStateTexMod2x;
+        if (tx.has_mips && (tx.min_filter == GL_NEAREST_MIPMAP_NEAREST || tx.min_filter == GL_LINEAR_MIPMAP_NEAREST ||
+                            tx.min_filter == GL_NEAREST_MIPMAP_LINEAR  || tx.min_filter == GL_LINEAR_MIPMAP_LINEAR)) {
+            fl |= abi::k3dStateTexMipmap;
+        }
     }
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetState, 3u));
     cs_push(g.z_bo);
@@ -435,6 +472,10 @@ inline uint32_t build_tex1_flags() {
         }
         if (tx1.wrap_s == GL_CLAMP_TO_EDGE || tx1.wrap_s == GL_CLAMP) t1fl |= abi::kDualTex1ClampU;
         if (tx1.wrap_t == GL_CLAMP_TO_EDGE || tx1.wrap_t == GL_CLAMP) t1fl |= abi::kDualTex1ClampV;
+        if (tx1.has_mips && (tx1.min_filter == GL_NEAREST_MIPMAP_NEAREST || tx1.min_filter == GL_LINEAR_MIPMAP_NEAREST ||
+                             tx1.min_filter == GL_NEAREST_MIPMAP_LINEAR  || tx1.min_filter == GL_LINEAR_MIPMAP_LINEAR)) {
+            t1fl |= abi::kDualTex1Mipmap;
+        }
     }
     return t1fl;
 }
@@ -644,6 +685,7 @@ void push_screen_tri_raw(const ScreenTri& tri, bool use_tex, uint32_t tgem) {
 GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, float a,
                        float nx, float ny, float nz, float u0, float v0, float u1, float v1) {
     GlContext& g = ctx();
+    uint8_t fog_f = 255u;
     if (g.lighting_en || g.fog_en) {
         const Mat4& mv = g.mv_stack[g.mv_top];
         const float ex = mv.m[0] * x + mv.m[4] * y + mv.m[8]  * z + mv.m[12];
@@ -701,9 +743,13 @@ GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, f
                 f = 1.0f / (1.0f + x_f * x_f);
             }
             f = clamp01(f);
-            r   = f * r   + (1.0f - f) * g.fog_color[0];
-            g_c = f * g_c + (1.0f - f) * g.fog_color[1];
-            b   = f * b   + (1.0f - f) * g.fog_color[2];
+            fog_f = clamp_u8(f);
+            // Use hardware per-pixel WARP fog (TGZAF/T2GZAF) when available; software fallback otherwise.
+            if ((g.caps & abi::kDrmCapWarp1) == 0u) {
+                r   = f * r   + (1.0f - f) * g.fog_color[0];
+                g_c = f * g_c + (1.0f - f) * g.fog_color[1];
+                b   = f * b   + (1.0f - f) * g.fog_color[2];
+            }
         }
     }
 
@@ -726,7 +772,7 @@ GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, f
         tu1 = tm1.m[0] * u1 + tm1.m[4] * v1 + tm1.m[12];
         tv1 = tm1.m[1] * u1 + tm1.m[5] * v1 + tm1.m[13];
     }
-    return GlImmVert{x, y, z, r, g_c, b, a, tu0, tv0, tu1, tv1};
+    return GlImmVert{x, y, z, r, g_c, b, a, tu0, tv0, tu1, tv1, fog_f};
 }
 
 void emit_screen_line(const gpu::core::util::ScreenVertex& a, const gpu::core::util::ScreenVertex& b) {
@@ -772,7 +818,7 @@ inline XformVert xform_vert(const Mat4& mvp, const GlImmVert& v) {
     const float cy = mvp.m[1] * v.x + mvp.m[5] * v.y + mvp.m[9]  * v.z + mvp.m[13];
     const float cz = mvp.m[2] * v.x + mvp.m[6] * v.y + mvp.m[10] * v.z + mvp.m[14];
     const float cw = mvp.m[3] * v.x + mvp.m[7] * v.y + mvp.m[11] * v.z + mvp.m[15];
-    return XformVert{cx, cy, cz, cw, v.r, v.g, v.b, v.a, v.u, v.v, v.u1, v.v1, xform_outcode(cx, cy, cz, cw)};
+    return XformVert{cx, cy, cz, cw, v.r, v.g, v.b, v.a, v.u, v.v, v.u1, v.v1, xform_outcode(cx, cy, cz, cw), v.fog_f};
 }
 
 inline uint32_t pack_rgba_f(float r, float g, float b, float a) {
@@ -805,9 +851,10 @@ void submit_xform_tri(XformVert a, XformVert b, XformVert c) {
     }
 
     const CullMode cm = g.cull_en ? g.cull_mode : CullMode::kNone;
-    const bool warp_ok = ((g.caps & abi::kDrmCapDualTex) != 0u) &&
+    const bool warp_ok = ((g.caps & abi::kDrmCapWarp1) != 0u) &&
                          g.poly_mode == GL_FILL && g.active_query == 0u &&
-                         use_tex0 && tex_hw_ok(0u) && (tgem1 == 0u || tex_hw_ok(1u));
+                         use_tex0 && tex_hw_ok(0u) &&
+                         (tgem1 == 0u || (((g.caps & abi::kDrmCapDualTex) != 0u) && tex_hw_ok(1u)));
 
     // Fast trivial-accept float WARP path: zero clipping, zero 16.16 fixed-point round-trip!
     if (warp_ok && (a.outcode | b.outcode | c.outcode) == 0u) {
@@ -846,9 +893,12 @@ void submit_xform_tri(XformVert a, XformVert b, XformVert c) {
         const uint32_t col0 = pack_rgba_f(a.r, a.g, a.b, a.a);
         const uint32_t col1 = pack_rgba_f(b.r, b.g, b.b, b.a);
         const uint32_t col2 = pack_rgba_f(c.r, c.g, c.b, c.a);
-        out[0] = abi::GpuWarpVtx2F{sx0, sy0, proj_z(a.cz, iw0), iw0, col0, 0xFF000000u, a.u0, a.v0, a.u1, a.v1};
-        out[1] = abi::GpuWarpVtx2F{sx1, sy1, proj_z(b.cz, iw1), iw1, col1, 0xFF000000u, b.u0, b.v0, b.u1, b.v1};
-        out[2] = abi::GpuWarpVtx2F{sx2, sy2, proj_z(c.cz, iw2), iw2, col2, 0xFF000000u, c.u0, c.v0, c.u1, c.v1};
+        const uint32_t sp0 = static_cast<uint32_t>(a.fog_f) << 24;
+        const uint32_t sp1 = static_cast<uint32_t>(b.fog_f) << 24;
+        const uint32_t sp2 = static_cast<uint32_t>(c.fog_f) << 24;
+        out[0] = abi::GpuWarpVtx2F{sx0, sy0, proj_z(a.cz, iw0), iw0, col0, sp0, a.u0, a.v0, a.u1, a.v1};
+        out[1] = abi::GpuWarpVtx2F{sx1, sy1, proj_z(b.cz, iw1), iw1, col1, sp1, b.u0, b.v0, b.u1, b.v1};
+        out[2] = abi::GpuWarpVtx2F{sx2, sy2, proj_z(c.cz, iw2), iw2, col2, sp2, c.u0, c.v0, c.u1, c.v1};
         ++g.warp_tri_count;
         return;
     }
@@ -1000,78 +1050,134 @@ bool str_contains(const char* hay, const char* needle) {
     return false;
 }
 
-void upload_tex_subrect(uint32_t gem_handle, uint32_t xoff, uint32_t yoff,
+inline uint16_t argb8888_to_tex16(uint32_t px, uint8_t fmt) {
+    const uint32_t a = (px >> 24) & 0xFFu, r = (px >> 16) & 0xFFu,
+                   g = (px >> 8) & 0xFFu, b = px & 0xFFu;
+    if (fmt == 1u) { // RGB565
+        return static_cast<uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+    }
+    if (fmt == 2u) { // ARGB4444
+        return static_cast<uint16_t>(((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
+    }
+    // ARGB1555
+    return static_cast<uint16_t>(((a >= 128u ? 1u : 0u) << 15) | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+}
+
+void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt,
+                        uint32_t xoff, uint32_t yoff,
                         uint32_t w, uint32_t h, GLenum format, GLenum type, const void* pixels) {
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
     const auto* src16 = reinterpret_cast<const uint16_t*>(pixels);
     const auto* src32 = reinterpret_cast<const uint32_t*>(pixels);
-    constexpr uint32_t kMaxTexChunkPx = static_cast<uint32_t>(kGlCsBytes / 4u - 6u);
-    const uint32_t tile_w = (w <= kMaxTexChunkPx) ? w : kMaxTexChunkPx;
-    const uint32_t max_rows = (tile_w > 0u) ? (kMaxTexChunkPx / tile_w) : 1u;
+    const bool is16 = (tex_fmt != 0u);
+    const uint32_t max_px = is16 ? static_cast<uint32_t>((kGlCsBytes / 4u - 7u) * 2u)
+                                 : static_cast<uint32_t>(kGlCsBytes / 4u - 7u);
+    const uint32_t tile_w = (w <= max_px) ? w : max_px;
+    const uint32_t max_rows = (tile_w > 0u) ? (max_px / tile_w) : 1u;
     const uint32_t strip_rows = (max_rows > 0u) ? max_rows : 1u;
-    uint8_t* tcs = ctx().cs;
+    uint8_t* tcs = cs_buf();
     for (uint32_t y = 0; y < h; y += strip_rows) {
         const uint32_t rh = (y + strip_rows <= h) ? strip_rows : (h - y);
         for (uint32_t x = 0; x < w; x += tile_w) {
             const uint32_t rw = (x + tile_w <= w) ? tile_w : (w - x);
             const uint32_t count = rw * rh;
-            if (count == 0u || count > kMaxTexChunkPx) continue;
-            abi::wr_le32(tcs + 0u,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUpload, static_cast<uint16_t>(6u + count)));
-            abi::wr_le32(tcs + 4u,  gem_handle);
-            abi::wr_le32(tcs + 8u,  xoff + x);
-            abi::wr_le32(tcs + 12u, yoff + y);
-            abi::wr_le32(tcs + 16u, rw);
-            abi::wr_le32(tcs + 20u, rh);
-            for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
-                for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
-                    const uint32_t i = rrow * rw + rcol;
-                    const size_t pidx = static_cast<size_t>(y + rrow) * w + (x + rcol);
-                    uint32_t px = 0xFFFFFFFFu;
-                    if (type == GL_UNSIGNED_SHORT_5_6_5) {
-                        const uint16_t v = src16[pidx];
-                        const uint32_t r = ((v >> 11) & 0x1Fu) * 255u / 31u;
-                        const uint32_t gg = ((v >> 5) & 0x3Fu) * 255u / 63u;
-                        const uint32_t b = (v & 0x1Fu) * 255u / 31u;
-                        px = 0xFF000000u | (r << 16) | (gg << 8) | b;
-                    } else if (type == GL_UNSIGNED_SHORT_4_4_4_4) {
-                        const uint16_t v = src16[pidx];
-                        const uint32_t r = ((v >> 12) & 0xFu) * 17u, gg = ((v >> 8) & 0xFu) * 17u,
-                                       b = ((v >> 4) & 0xFu) * 17u, a = (v & 0xFu) * 17u;
-                        px = (a << 24) | (r << 16) | (gg << 8) | b;
-                    } else if (type == GL_UNSIGNED_SHORT_5_5_5_1) {
-                        const uint16_t v = src16[pidx];
-                        const uint32_t r = ((v >> 11) & 0x1Fu) * 255u / 31u, gg = ((v >> 6) & 0x1Fu) * 255u / 31u,
-                                       b = ((v >> 1) & 0x1Fu) * 255u / 31u, a = (v & 1u) ? 255u : 0u;
-                        px = (a << 24) | (r << 16) | (gg << 8) | b;
-                    } else if (format == GL_LUMINANCE || format == GL_RED) {
-                        const uint32_t l = src8[pidx];
-                        px = 0xFF000000u | (l << 16) | (l << 8) | l;
-                    } else if (format == GL_ALPHA) {
-                        const uint32_t a = src8[pidx];
-                        px = (a << 24) | 0x00FFFFFFu;
-                    } else if (format == GL_INTENSITY) {
-                        const uint32_t l = src8[pidx];
-                        px = (l << 24) | (l << 16) | (l << 8) | l;
-                    } else if (format == GL_LUMINANCE_ALPHA) {
-                        const uint32_t l = src8[pidx * 2u], a = src8[pidx * 2u + 1u];
-                        px = (a << 24) | (l << 16) | (l << 8) | l;
-                    } else if (format == GL_RGB || format == GL_BGR) {
-                        const size_t idx = pidx * 3u;
-                        const uint32_t c0 = src8[idx], c1 = src8[idx + 1u], c2 = src8[idx + 2u];
-                        px = (format == GL_BGR) ? (0xFF000000u | (c2 << 16) | (c1 << 8) | c0)
-                                                : (0xFF000000u | (c0 << 16) | (c1 << 8) | c2);
-                    } else {
-                        px = src32[pidx];
-                        if (format == GL_RGBA) {
-                            const uint32_t r = px & 0xFFu, gg = (px >> 8) & 0xFFu,
-                                           b = (px >> 16) & 0xFFu, a = (px >> 24) & 0xFFu;
-                            px = (a << 24) | (r << 16) | (gg << 8) | b;
-                        }
-                    }
-                    abi::wr_le32(tcs + 24u + i * 4u, px);
+            if (count == 0u || count > max_px) continue;
+            auto fetch_argb = [&](uint32_t rrow, uint32_t rcol) -> uint32_t {
+                const size_t pidx = static_cast<size_t>(y + rrow) * w + (x + rcol);
+                if (type == GL_UNSIGNED_SHORT_5_6_5) {
+                    const uint16_t v = src16[pidx];
+                    const uint32_t r = ((v >> 11) & 0x1Fu) * 255u / 31u;
+                    const uint32_t gg = ((v >> 5) & 0x3Fu) * 255u / 63u;
+                    const uint32_t b = (v & 0x1Fu) * 255u / 31u;
+                    return 0xFF000000u | (r << 16) | (gg << 8) | b;
                 }
+                if (type == GL_UNSIGNED_SHORT_4_4_4_4) {
+                    const uint16_t v = src16[pidx];
+                    const uint32_t r = ((v >> 12) & 0xFu) * 17u, gg = ((v >> 8) & 0xFu) * 17u,
+                                   b = ((v >> 4) & 0xFu) * 17u, a = (v & 0xFu) * 17u;
+                    return (a << 24) | (r << 16) | (gg << 8) | b;
+                }
+                if (type == GL_UNSIGNED_SHORT_5_5_5_1) {
+                    const uint16_t v = src16[pidx];
+                    const uint32_t r = ((v >> 11) & 0x1Fu) * 255u / 31u, gg = ((v >> 6) & 0x1Fu) * 255u / 31u,
+                                   b = ((v >> 1) & 0x1Fu) * 255u / 31u, a = (v & 1u) ? 255u : 0u;
+                    return (a << 24) | (r << 16) | (gg << 8) | b;
+                }
+                if (format == GL_LUMINANCE || format == GL_RED) {
+                    const uint32_t l = src8[pidx];
+                    return 0xFF000000u | (l << 16) | (l << 8) | l;
+                }
+                if (format == GL_ALPHA) {
+                    const uint32_t a = src8[pidx];
+                    return (a << 24) | 0x00FFFFFFu;
+                }
+                if (format == GL_INTENSITY) {
+                    const uint32_t l = src8[pidx];
+                    return (l << 24) | (l << 16) | (l << 8) | l;
+                }
+                if (format == GL_LUMINANCE_ALPHA) {
+                    const uint32_t l = src8[pidx * 2u], a = src8[pidx * 2u + 1u];
+                    return (a << 24) | (l << 16) | (l << 8) | l;
+                }
+                if (format == GL_RGB || format == GL_BGR) {
+                    const size_t idx = pidx * 3u;
+                    const uint32_t c0 = src8[idx], c1 = src8[idx + 1u], c2 = src8[idx + 2u];
+                    return (format == GL_BGR) ? (0xFF000000u | (c2 << 16) | (c1 << 8) | c0)
+                                              : (0xFF000000u | (c0 << 16) | (c1 << 8) | c2);
+                }
+                uint32_t px = src32[pidx];
+                if (format == GL_RGBA) {
+                    const uint32_t r = px & 0xFFu, gg = (px >> 8) & 0xFFu,
+                                   b = (px >> 16) & 0xFFu, a = (px >> 24) & 0xFFu;
+                    px = (a << 24) | (r << 16) | (gg << 8) | b;
+                }
+                return px;
+            };
+            if (is16) {
+                const uint32_t pwords = (count + 1u) / 2u;
+                abi::wr_le32(tcs + 0u,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUpload16, static_cast<uint16_t>(7u + pwords)));
+                abi::wr_le32(tcs + 4u,  gem_handle);
+                abi::wr_le32(tcs + 8u,  level);
+                abi::wr_le32(tcs + 12u, xoff + x);
+                abi::wr_le32(tcs + 16u, yoff + y);
+                abi::wr_le32(tcs + 20u, rw);
+                abi::wr_le32(tcs + 24u, rh);
+                auto* dst16 = reinterpret_cast<uint16_t*>(tcs + 28u);
+                for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
+                    for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
+                        dst16[rrow * rw + rcol] = argb8888_to_tex16(fetch_argb(rrow, rcol), tex_fmt);
+                    }
+                }
+                if ((count & 1u) != 0u) dst16[count] = 0u;
+                drm_submit_cs(tcs, (7u + pwords) * 4u);
+            } else if (level > 0u) {
+                abi::wr_le32(tcs + 0u,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUploadLevel, static_cast<uint16_t>(7u + count)));
+                abi::wr_le32(tcs + 4u,  gem_handle);
+                abi::wr_le32(tcs + 8u,  level);
+                abi::wr_le32(tcs + 12u, xoff + x);
+                abi::wr_le32(tcs + 16u, yoff + y);
+                abi::wr_le32(tcs + 20u, rw);
+                abi::wr_le32(tcs + 24u, rh);
+                for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
+                    for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
+                        abi::wr_le32(tcs + 28u + (rrow * rw + rcol) * 4u, fetch_argb(rrow, rcol));
+                    }
+                }
+                drm_submit_cs(tcs, (7u + count) * 4u);
+            } else {
+                abi::wr_le32(tcs + 0u,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexUpload, static_cast<uint16_t>(6u + count)));
+                abi::wr_le32(tcs + 4u,  gem_handle);
+                abi::wr_le32(tcs + 8u,  xoff + x);
+                abi::wr_le32(tcs + 12u, yoff + y);
+                abi::wr_le32(tcs + 16u, rw);
+                abi::wr_le32(tcs + 20u, rh);
+                for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
+                    for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
+                        abi::wr_le32(tcs + 24u + (rrow * rw + rcol) * 4u, fetch_argb(rrow, rcol));
+                    }
+                }
+                drm_submit_cs(tcs, (6u + count) * 4u);
             }
-            drm_submit_cs(tcs, (6u + count) * 4u);
         }
     }
 }
@@ -1307,6 +1413,7 @@ void glAlphaFunc(GLenum func, GLclampf ref) {
     flush_tris();
     ctx().alpha_func = func;
     ctx().alpha_ref = clamp01(ref);
+    ctx().alpha_dirty = true;
     ctx().state_dirty = true;
 }
 
@@ -1359,7 +1466,7 @@ void glEnable(GLenum cap) {
     else if (cap == GL_COLOR_MATERIAL)        { g.color_mat_en = true; }
     else if (cap == GL_NORMALIZE)             { g.normalize_en = true; }
     else if (cap == GL_RESCALE_NORMAL)        { g.rescale_norm_en = true; }
-    else if (cap == GL_FOG)                   { g.fog_en = true; }
+    else if (cap == GL_FOG)                   { g.fog_en = true; g.fog_dirty = true; }
     else if (cap == GL_MULTISAMPLE)           { g.multisample_en = true; }
     else if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE) { g.sample_cov_en = true; }
     else if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) { g.lights[cap - GL_LIGHT0].enabled = true; }
@@ -1380,7 +1487,7 @@ void glDisable(GLenum cap) {
     else if (cap == GL_COLOR_MATERIAL)        { g.color_mat_en = false; }
     else if (cap == GL_NORMALIZE)             { g.normalize_en = false; }
     else if (cap == GL_RESCALE_NORMAL)        { g.rescale_norm_en = false; }
-    else if (cap == GL_FOG)                   { g.fog_en = false; }
+    else if (cap == GL_FOG)                   { g.fog_en = false; g.fog_dirty = true; }
     else if (cap == GL_MULTISAMPLE)           { g.multisample_en = false; }
     else if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE) { g.sample_cov_en = false; }
     else if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) { g.lights[cap - GL_LIGHT0].enabled = false; }
@@ -1724,6 +1831,7 @@ void glFogf(GLenum pname, GLfloat param) {
 void glFogfv(GLenum pname, const GLfloat* params) {
     if (pname == GL_FOG_COLOR && params) {
         for (int i = 0; i < 4; ++i) ctx().fog_color[i] = params[i];
+        ctx().fog_dirty = true;
     }
 }
 
@@ -1756,7 +1864,7 @@ void glGenTextures(GLsizei n, GLuint* textures) {
     GLsizei out = 0;
     for (size_t i = 0; i < kMaxGlTextures && out < n; ++i) {
         if (!g.textures[i].allocated) {
-            g.textures[i] = GlTexture{true, 0u, 0u, 0u, GL_REPEAT, GL_REPEAT, GL_NEAREST, GL_NEAREST};
+            g.textures[i] = GlTexture{true, 0u, 0u, 0u, GL_REPEAT, GL_REPEAT, GL_NEAREST, GL_NEAREST, 0u, false};
             textures[out++] = static_cast<GLuint>(i + 1u);
         }
     }
@@ -1836,10 +1944,10 @@ void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
     }
 }
 
-void glTexImage2D(GLenum target, GLint level, GLint /*internalformat*/,
+void glTexImage2D(GLenum target, GLint level, GLint internalformat,
                   GLsizei width, GLsizei height, GLint /*border*/,
                   GLenum format, GLenum type, const void* pixels) {
-    if (level != 0) return;
+    if (level < 0 || level > 4) return;
     GlContext& g = ctx();
     const uint32_t btex = g.tex_units[g.active_tex_unit].bound_tex;
     if (!g.ready || target != GL_TEXTURE_2D || width <= 0 || height <= 0) return;
@@ -1849,7 +1957,32 @@ void glTexImage2D(GLenum target, GLint level, GLint /*internalformat*/,
 
     GlTexture& tex = g.textures[btex - 1u];
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
-    if (tex.gem_handle == 0u || tex.width != w || tex.height != h) {
+    if (level > 0) {
+        if (tex.gem_handle == 0u) return;
+        if (pixels) {
+            upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt,
+                               0u, 0u, w, h, format, type, pixels);
+            tex.has_mips = true;
+            g.state_dirty = true;
+        }
+        return;
+    }
+
+    // Choose 16-bit hardware texture format when supported (2x less PCI/VRAM bandwidth).
+    uint8_t want_fmt = 0u;
+    if ((g.caps & abi::kDrmCapTex16) != 0u && w >= 8u && h >= 8u &&
+        (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u) {
+        if (type == GL_UNSIGNED_SHORT_5_6_5 || format == GL_RGB || format == GL_BGR ||
+            format == GL_LUMINANCE || internalformat == GL_RGB || internalformat == 3) {
+            want_fmt = 1u; // RGB565
+        } else if (type == GL_UNSIGNED_SHORT_4_4_4_4) {
+            want_fmt = 2u; // ARGB4444
+        } else if (type == GL_UNSIGNED_SHORT_5_5_5_1) {
+            want_fmt = 3u; // ARGB1555
+        }
+    }
+
+    if (tex.gem_handle == 0u || tex.width != w || tex.height != h || tex.tex_fmt != want_fmt) {
         if (tex.gem_handle != 0u) {
             abi::DrmReq cl{};
             cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);
@@ -1861,19 +1994,28 @@ void glTexImage2D(GLenum target, GLint level, GLint /*internalformat*/,
         abi::DrmReq tgc{};
         tgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
         tgc.flags = abi::kGemFlagVram;
-        tgc.width = w; tgc.height = h; tgc.bpp = 32u;
+        if (want_fmt == 1u)      tgc.flags |= abi::kGemFlagFmtRgb565;
+        else if (want_fmt == 2u) tgc.flags |= abi::kGemFlagFmtArgb4444;
+        else if (want_fmt == 3u) tgc.flags |= abi::kGemFlagFmtArgb1555;
+        if ((g.caps & abi::kDrmCapTex16) != 0u && w >= 16u && h >= 16u &&
+            (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u) {
+            tgc.flags |= abi::kGemFlagMipmap;
+        }
+        tgc.width = w; tgc.height = h; tgc.bpp = (want_fmt != 0u) ? 16u : 32u;
         abi::DrmResp tr{};
         if (!drm_call(tgc, &tr) || tr.handle == 0u) return;
         tex.gem_handle = tr.handle;
         tex.width = w; tex.height = h;
+        tex.tex_fmt = want_fmt;
+        tex.has_mips = false;
     }
-    if (pixels) upload_tex_subrect(tex.gem_handle, 0u, 0u, w, h, format, type, pixels);
+    if (pixels) upload_tex_subrect(tex.gem_handle, 0u, tex.tex_fmt, 0u, 0u, w, h, format, type, pixels);
 }
 
 void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                      GLsizei width, GLsizei height, GLenum format, GLenum type,
                      const void* pixels) {
-    if (level != 0) return;
+    if (level < 0 || level > 4) return;
     GlContext& g = ctx();
     const uint32_t btex = g.tex_units[g.active_tex_unit].bound_tex;
     if (!g.ready || target != GL_TEXTURE_2D || !pixels || width <= 0 || height <= 0) return;
@@ -1882,7 +2024,8 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
     if (tex.gem_handle == 0u || xoffset < 0 || yoffset < 0) return;
     flush_tris();
     flush_cs();
-    upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
+    upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt,
+                       static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
                        static_cast<uint32_t>(width), static_cast<uint32_t>(height), format, type, pixels);
 }
 
