@@ -1918,7 +1918,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         if (t->pending_ipc_status < 0) return t->pending_ipc_status;
-        if (t->pending_ipc_status > 0) return t->pending_ipc_status;
+        if (t->pending_ipc_status > 0 || (sqe.flags & abi::kSqeFlagWaitReply) != 0) return t->pending_ipc_status;
         return static_cast<int32_t>(sqe.len);
     }
     if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
@@ -2212,7 +2212,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         if (t->pending_ipc_status < 0) return t->pending_ipc_status;
-        if (t->pending_ipc_status > 0) return t->pending_ipc_status;
+        if (t->pending_ipc_status > 0 || (sqe.flags & abi::kSqeFlagWaitReply) != 0) return t->pending_ipc_status;
         return static_cast<int32_t>(sqe.len);
     }
     if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
@@ -6403,7 +6403,10 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
         res = dispatch_sqe(t, sqe, should_resched);
     }
 
-    if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd)) {
+    const bool wait_io = (sqe.flags & abi::kSqeFlagWaitReply) &&
+                         (sqe.opcode == static_cast<uint8_t>(abi::OpCode::kRead) ||
+                          sqe.opcode == static_cast<uint8_t>(abi::OpCode::kWrite));
+    if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd || wait_io)) {
         *retry_in_place = true;
         return res;
     }

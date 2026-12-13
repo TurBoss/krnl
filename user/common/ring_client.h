@@ -79,9 +79,35 @@ inline abi::Sqe make_sqe(abi::OpCode op,
 
 inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
     ring_push(ring, sqe);
-    abi::sys_ring_enter(&ring, 0);
-    abi::Cqe cqe;
-    return ring_pop_cqe(ring, cqe) ? cqe.result : abi::kErrInval;
+    // A synchronous service request stays at the SQ head while the server
+    // runs. Re-enter to collect its reply without submitting a second request.
+    do {
+        abi::sys_ring_enter(&ring, 0);
+        abi::Cqe cqe;
+        if (ring_pop_cqe(ring, cqe)) return cqe.result;
+    } while ((sqe.flags & abi::kSqeFlagWaitReply) && ring.sq_head != ring.sq_tail);
+    return abi::kErrInval;
+}
+
+// Single-request servers only need one client page at a time. Holding a
+// mapping per client pins every short-lived command's SHM object indefinitely.
+inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
+    if (!id || offset > 4096 || len > 4096 - offset) return nullptr;
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    constexpr uintptr_t va = 0x0000001000120000ULL;
+#else
+    constexpr uintptr_t va = 0x10120000U;
+#endif
+    static uint32_t mapped_id = 0;
+    if (id != mapped_id) {
+        if (mapped_id && ring_call(ring, make_sqe(abi::OpCode::kShmUnmap, mapped_id, 0, 0, 0, 201)) != 0)
+            return nullptr;
+        mapped_id = 0;
+        if (ring_call(ring, make_sqe(abi::OpCode::kShmMap, id, va, 4096, 0, 200)) != 0)
+            return nullptr;
+        mapped_id = id;
+    }
+    return reinterpret_cast<char*>(va);
 }
 
 // Batched server Reply+Recv in a single sys_ring_enter (L4 ReplyWait equivalent):
