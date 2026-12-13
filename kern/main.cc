@@ -2803,7 +2803,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 out += g_boot->modules[i].name;
             }
         } else if (fd.server_fid == 7) { // /
-            out += "boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/";
+            out += "boot/ dev/ etc/ ";
+            for (const auto& svc : g_services) {
+                if (svc.active && svc.is_prefix && str_eq(svc.path, svc.path_len, "/ext2")) {
+                    out += "ext2/ ";
+                    break;
+                }
+            }
+            out += "fs/ net/ proc/ srv/ tmp/";
         } else if (fd.server_fid == 8) { // /srv
             static constexpr const char* kSrvNames[] = {"cons", "blk", "fs", "net", "tmpfs", "svc"};
             bool first = true;
