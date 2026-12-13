@@ -364,17 +364,9 @@ alignas(16) uint8_t g_ap_boot_stack[hal::kMaxCpus][16384];
 void tss_set_io_bitmap(uint32_t cpu, bool allow) {
     if (cpu >= hal::kMaxCpus || allow == g_tss_io_open[cpu]) return;
     g_tss_io_open[cpu] = allow;
-    const uint8_t fill = allow ? 0x00u : 0xFFu;
-    for (size_t i = 0; i < 8192; ++i) g_tss[cpu].iomap[i] = fill;
-    g_tss[cpu].iomap[8192] = 0xFFu;
-    if (allow) {
-        auto deny = [&](uint16_t port) { g_tss[cpu].iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
-        for (uint16_t p = 0x20; p <= 0x21; ++p) deny(p);
-        for (uint16_t p = 0x40; p <= 0x43; ++p) deny(p);
-        for (uint16_t p = 0x70; p <= 0x71; ++p) deny(p);
-        for (uint16_t p = 0xA0; p <= 0xA1; ++p) deny(p);
-        for (uint16_t p = 0xCF8; p <= 0xCFF; ++p) deny(p);
-    }
+    g_tss[cpu].iomap_base = allow
+        ? static_cast<uint16_t>(__builtin_offsetof(Tss64, iomap))
+        : static_cast<uint16_t>(sizeof(Tss64));
 }
 
 void write_tss_desc(size_t idx, const Tss64& tss) {
@@ -393,8 +385,16 @@ void init_gdt_and_tss() {
 
     for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
         g_tss[c].rsp0 = reinterpret_cast<uint64_t>(&g_trap_stack[c][sizeof(g_trap_stack[c])]);
-        g_tss[c].iomap_base = static_cast<uint16_t>(__builtin_offsetof(Tss64, iomap));
-        for (size_t i = 0; i < sizeof(g_tss[c].iomap); ++i) g_tss[c].iomap[i] = 0xFFu;
+        // Pre-initialize the allowed I/O bitmap once and toggle iomap_base in O(1).
+        for (size_t i = 0; i < 8192; ++i) g_tss[c].iomap[i] = 0x00u;
+        g_tss[c].iomap[8192] = 0xFFu;
+        auto deny = [&](uint16_t port) { g_tss[c].iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
+        for (uint16_t p = 0x20; p <= 0x21; ++p) deny(p);
+        for (uint16_t p = 0x40; p <= 0x43; ++p) deny(p);
+        for (uint16_t p = 0x70; p <= 0x71; ++p) deny(p);
+        for (uint16_t p = 0xA0; p <= 0xA1; ++p) deny(p);
+        for (uint16_t p = 0xCF8; p <= 0xCFF; ++p) deny(p);
+        g_tss[c].iomap_base = static_cast<uint16_t>(sizeof(Tss64));
         g_tss_io_open[c] = false;
         write_tss_desc(5u + c * 2u, g_tss[c]); // selector 0x28 + c*0x10
     }
@@ -425,6 +425,8 @@ hal::AspaceId g_loaded_aspace[hal::kMaxCpus] = {
 };
 bool g_nxe_enabled = false;
 bool g_pcid_enabled = false;
+uint64_t g_bsp_cr4 = 0;
+hal::PhysAddr g_kernel_identity_limit = 0x100000000ULL; // 4 GiB default, 64 GiB if 1 GiB pages supported
 
 void init_paging() {
     constexpr uint64_t kPresent = 1ULL << 0;
@@ -463,6 +465,7 @@ void init_paging() {
         for (uint64_t g = 4; g < 64; ++g) {
             g_kern_pdpt[g] = (g << 30) | kPresent | kRw | kPs2M | kGlobal;
         }
+        g_kernel_identity_limit = 0x1000000000ULL; // 64 GiB
     }
     // Mark Local APIC (0xFEE00000), IOAPIC (0xFEC00000), and PCIe ECAM (<4 GiB) uncacheable (PCD).
     g_kern_pd[3][(0xFEE00000ULL - 0xC0000000ULL) >> 21] |= kPcd;
@@ -494,6 +497,7 @@ void init_paging() {
         if (b7 & (1u << 7))  cr4 |= (1ULL << 20); // CR4.SMEP
         if (b7 & (1u << 20)) cr4 |= (1ULL << 21); // CR4.SMAP
     }
+    g_bsp_cr4 = cr4;
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     asm volatile("fninit" ::: "memory");
     g_loaded_aspace[0] = 0;
@@ -524,9 +528,16 @@ hal::AspaceId aspace_create() {
     return static_cast<hal::AspaceId>(slot + 1);
 }
 
+hal::CpuId current_cpu_id();
+
 void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
+    const uint32_t cpu = current_cpu_id();
+    if (g_loaded_aspace[cpu] == aspace) {
+        g_loaded_aspace[cpu] = 0;
+        asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
+    }
     for (size_t i = 0; i < 512; ++i) g_aspace_pt[slot][i] = 0;
     // Reclaim all dynamically allocated PT pages in PD[1..511] (1 GiB user window)
     for (size_t d = 1; d < 512; ++d) {
@@ -566,8 +577,6 @@ void aspace_destroy(hal::AspaceId aspace) {
     }
     __atomic_clear(&g_aspace_used[slot], __ATOMIC_RELEASE);
 }
-
-hal::CpuId current_cpu_id();
 
 uint64_t* walk_or_alloc_pte(size_t slot, hal::VirtAddr va, bool allocate) {
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
@@ -684,15 +693,36 @@ void aspace_switch(hal::AspaceId aspace) {
     asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
 
-void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+inline void fast_copy(void* dst, const void* src, size_t len) {
+    using u64_u = uint64_t __attribute__((aligned(1), may_alias));
+    auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    while (len >= 8) {
+        *reinterpret_cast<u64_u*>(d) = *reinterpret_cast<const u64_u*>(s);
+        d += 8;
+        s += 8;
+        len -= 8;
+    }
+    while (len-- > 0) *d++ = *s++;
+}
+
+inline void fast_zero(void* dst, size_t len) {
+    using u64_u = uint64_t __attribute__((aligned(1), may_alias));
+    auto* d = static_cast<uint8_t*>(dst);
+    while (len >= 8) {
+        *reinterpret_cast<u64_u*>(d) = 0;
+        d += 8;
+        len -= 8;
+    }
+    while (len-- > 0) *d++ = 0;
+}
+
+void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
+    fast_copy(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), src, len);
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
+    fast_zero(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), len);
 }
 
 struct [[gnu::packed]] IdtEntry64 {
@@ -934,8 +964,11 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if (!pte_ptr) return false;
     const uint64_t pte = *pte_ptr;
     if ((pte & ((1ULL << 0) | (1ULL << 2))) != ((1ULL << 0) | (1ULL << 2))) return false;
+    if ((pte & (1ULL << 4)) != 0) return false; // Reject PCD (device MMIO) pages
     if (write && (pte & (1ULL << 1)) == 0) return false;
-    *out_pa = (pte & 0x000FFFFFFFFFF000ULL) | (va & 0xFFFULL);
+    const hal::PhysAddr pa = (pte & 0x000FFFFFFFFFF000ULL) | (va & 0xFFFULL);
+    if (pa >= g_kernel_identity_limit) return false;
+    *out_pa = pa;
     return true;
 }
 
@@ -949,8 +982,7 @@ bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
         if (!translate_user_page(va, false, &pa)) return false;
         size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
         if (chunk > len - done) chunk = len - done;
-        const auto* s = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
-        for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
+        fast_copy(d + done, reinterpret_cast<const void*>(static_cast<uintptr_t>(pa)), chunk);
         done += chunk;
     }
     return true;
@@ -966,8 +998,7 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
         if (!translate_user_page(va, true, &pa)) return false;
         size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
         if (chunk > len - done) chunk = len - done;
-        auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
-        for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
+        fast_copy(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), s + done, chunk);
         done += chunk;
     }
     return true;
@@ -1346,7 +1377,8 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId)) {
     cr0 = (cr0 & ~((1ULL << 2) | (1ULL << 3))) | (1ULL << 16) | (1ULL << 5) | (1ULL << 1);
     asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
-    cr4 |= (1ULL << 9) | (1ULL << 10);
+    // Mirror BSP CR4 security & paging features: PGE, OSFXSR, OSXMMEXCPT, PCIDE, SMEP, SMAP.
+    cr4 |= (g_bsp_cr4 & ((1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 17) | (1ULL << 20) | (1ULL << 21)));
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     asm volatile("fninit");
     init_lapic();

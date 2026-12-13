@@ -176,6 +176,8 @@ struct HeapBlk {
 HeapBlk* g_heap_head = nullptr;
 
 HeapBlk* grow_heap(size_t need) {
+    constexpr size_t kMaxHeapMap = 0x7FFFF000u;
+    if (need > kMaxHeapMap - sizeof(HeapBlk) - 4095u) return nullptr;
     const size_t total = (need + sizeof(HeapBlk) + 4095u) & ~static_cast<size_t>(4095u);
     uint64_t va = 0;
     abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(total),
@@ -262,25 +264,94 @@ char* strcpy(char* dst, const char* src) {
 }
 
 void* memcpy(void* dst, const void* src, size_t n) {
+    using WordAlias [[gnu::may_alias]] = uintptr_t;
+    constexpr size_t kW = sizeof(uintptr_t);
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    if (n >= kW && ((reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s)) & (kW - 1u)) == 0u) {
+        while (n > 0 && (reinterpret_cast<uintptr_t>(d) & (kW - 1u)) != 0u) {
+            *d++ = *s++;
+            --n;
+        }
+        auto* dw = reinterpret_cast<WordAlias*>(d);
+        const auto* sw = reinterpret_cast<const WordAlias*>(s);
+        while (n >= kW) {
+            *dw++ = *sw++;
+            n -= kW;
+        }
+        d = reinterpret_cast<uint8_t*>(dw);
+        s = reinterpret_cast<const uint8_t*>(sw);
+    }
+    while (n-- > 0) *d++ = *s++;
     return dst;
 }
 
 void* memset(void* dst, int c, size_t n) {
+    using WordAlias [[gnu::may_alias]] = uintptr_t;
+    constexpr size_t kW = sizeof(uintptr_t);
     auto* d = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < n; ++i) d[i] = static_cast<uint8_t>(c);
+    const uint8_t b = static_cast<uint8_t>(c);
+    if (n >= kW) {
+        while (n > 0 && (reinterpret_cast<uintptr_t>(d) & (kW - 1u)) != 0u) {
+            *d++ = b;
+            --n;
+        }
+        uintptr_t fill = b;
+        fill |= fill << 8;
+        fill |= fill << 16;
+#if __SIZEOF_POINTER__ == 8
+        fill |= fill << 32;
+#endif
+        auto* dw = reinterpret_cast<WordAlias*>(d);
+        while (n >= kW) {
+            *dw++ = fill;
+            n -= kW;
+        }
+        d = reinterpret_cast<uint8_t*>(dw);
+    }
+    while (n-- > 0) *d++ = b;
     return dst;
 }
 
 void* memmove(void* dst, const void* src, size_t n) {
+    using WordAlias [[gnu::may_alias]] = uintptr_t;
+    constexpr size_t kW = sizeof(uintptr_t);
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
     if (d < s) {
-        for (size_t i = 0; i < n; ++i) d[i] = s[i];
+        if (n >= kW && ((reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s)) & (kW - 1u)) == 0u) {
+            while (n > 0 && (reinterpret_cast<uintptr_t>(d) & (kW - 1u)) != 0u) {
+                *d++ = *s++;
+                --n;
+            }
+            auto* dw = reinterpret_cast<WordAlias*>(d);
+            const auto* sw = reinterpret_cast<const WordAlias*>(s);
+            while (n >= kW) {
+                *dw++ = *sw++;
+                n -= kW;
+            }
+            d = reinterpret_cast<uint8_t*>(dw);
+            s = reinterpret_cast<const uint8_t*>(sw);
+        }
+        while (n-- > 0) *d++ = *s++;
     } else if (d > s) {
-        for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1];
+        d += n;
+        s += n;
+        if (n >= kW && ((reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s)) & (kW - 1u)) == 0u) {
+            while (n > 0 && (reinterpret_cast<uintptr_t>(d) & (kW - 1u)) != 0u) {
+                *--d = *--s;
+                --n;
+            }
+            auto* dw = reinterpret_cast<WordAlias*>(d);
+            const auto* sw = reinterpret_cast<const WordAlias*>(s);
+            while (n >= kW) {
+                *--dw = *--sw;
+                n -= kW;
+            }
+            d = reinterpret_cast<uint8_t*>(dw);
+            s = reinterpret_cast<const uint8_t*>(sw);
+        }
+        while (n-- > 0) *--d = *--s;
     }
     return dst;
 }
@@ -929,7 +1000,7 @@ ssize_t recv(int sockfd, void* buf, size_t len, int /*flags*/) {
     if (!s.used || s.data_fd < 0) return -1;
     for (int tries = 0; tries < 100; ++tries) {
         const ssize_t n = read(s.data_fd, buf, len);
-        if (n > 0 && static_cast<const char*>(buf)[0] != '\0') return n;
+        if (n > 0) return n;
         int32_t sr = abi::kErrAgain;
         while (sr == abi::kErrAgain) {
             sr = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 2));
@@ -984,6 +1055,7 @@ void exit(int status) {
 
 void* malloc(size_t size) {
     if (size == 0) return nullptr;
+    if (size > static_cast<size_t>(0x7FFFF000u) - 15u) return nullptr;
     size = (size + 15u) & ~static_cast<size_t>(15u);
     for (HeapBlk* b = g_heap_head; b != nullptr; b = b->next) {
         if (!b->used && b->size >= size) {
@@ -1006,6 +1078,9 @@ void* malloc(size_t size) {
 }
 
 void* calloc(size_t nmemb, size_t size) {
+    if (nmemb == 0u || size == 0u) return malloc(0u);
+    if (nmemb > 0x7FFF0000u || size > 0x7FFF0000u) return nullptr;
+    if (nmemb > 0x7FFF0000u / size) return nullptr;
     const size_t total = nmemb * size;
     void* p = malloc(total);
     if (p) memset(p, 0, total);
@@ -1028,6 +1103,15 @@ void free(void* ptr) {
     if (!ptr) return;
     auto* b = reinterpret_cast<HeapBlk*>(ptr) - 1;
     b->used = false;
+    for (HeapBlk* cur = g_heap_head; cur != nullptr; ) {
+        if (!cur->used && cur->next != nullptr && !cur->next->used &&
+            reinterpret_cast<uint8_t*>(cur + 1) + cur->size == reinterpret_cast<uint8_t*>(cur->next)) {
+            cur->size += sizeof(HeapBlk) + cur->next->size;
+            cur->next = cur->next->next;
+        } else {
+            cur = cur->next;
+        }
+    }
 }
 
 int atoi(const char* s) {
@@ -1391,19 +1475,13 @@ ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
             memcpy(g_shm_buf + 2048, src + done, chunk);
             abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0,
                                         static_cast<uint32_t>(chunk), 0, 2);
-            sq.flags = abi::kSqeFlagShm;
+            sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
             sq.aux[0] = g_shm_id;
             sq.offset = 2048;
             sq.aux[1] = offset + static_cast<uint32_t>(done);
             int32_t r = abi::kErrAgain;
             while (r == abi::kErrAgain) r = usr::ring_call(libc_ring(), sq);
             if (r <= 0) return (done > 0) ? static_cast<ssize_t>(done) : static_cast<ssize_t>(r);
-            // Sync barrier so the server consumes g_shm_buf+2048 before we reuse it.
-            abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 0, 0, 3);
-            sync.flags = abi::kSqeFlagShm;
-            sync.aux[0] = g_shm_id;
-            sync.offset = 0;
-            while (usr::ring_call(libc_ring(), sync) == abi::kErrAgain) {}
             done += static_cast<size_t>(r);
         } else {
             return (done > 0) ? static_cast<ssize_t>(done) : -1;

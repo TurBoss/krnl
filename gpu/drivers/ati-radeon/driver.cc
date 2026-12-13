@@ -102,7 +102,9 @@ constexpr uintptr_t kRegDpBrushFrgdClr    = 0x147C;
 constexpr uintptr_t kRegDpSrcFrgdClr      = 0x15D8;
 constexpr uintptr_t kRegDpSrcBkgdClr      = 0x15DC;
 constexpr uintptr_t kRegDpCntl            = 0x16C0;
+constexpr uintptr_t kRegDpDatatype        = 0x16C4;
 constexpr uintptr_t kRegDpWriteMask       = 0x16CC;
+constexpr uint32_t  kDpBytePixOrder       = 1u << 24;
 constexpr uintptr_t kRegDefaultScBottomR  = 0x16E8;
 constexpr uintptr_t kRegScTopLeft         = 0x16EC;
 constexpr uintptr_t kRegScBottomRight     = 0x16F0;
@@ -223,7 +225,7 @@ constexpr uint32_t kZFmt24S8              = 2u << 0;
 constexpr uint32_t kZWriteEn              = 1u << 30;
 
 // 3D PP_FOG_COLOR flags (0x1C18)
-constexpr uint32_t kFogUseSpecAlpha       = 3u << 25; // FOG_VERTEX | FOG_USE_SPEC_ALPHA
+constexpr uint32_t kFogUseSpecAlpha       = (0u << 24) | (0u << 25); // FOG_VERTEX | FOG_USE_SPEC_ALPHA
 
 // 3D PP_TXCBLEND / PP_TXABLEND flags
 constexpr uint32_t kCArgZero              = 0u;
@@ -329,8 +331,10 @@ struct RadeonDev {
     RadeonTexMeta tex_meta[2]{};
     // Bus-mastering CP ring buffer (8 KiB ring + 4B RPTR writeback in 16 KiB DMA)
     bool          cp_enabled = false;
+    bool          cp_3d_dirty = false;
     uintptr_t     cp_dma_va = 0;
     uint32_t      cp_dma_pa = 0;
+    uint32_t      cp_csq_cntl = 0;
     uint32_t      cp_wptr = 0;
     uint32_t      cp_pending = 0;
     uint32_t      cp_reset_count = 0;
@@ -564,6 +568,7 @@ void radeon_emit_reg(RadeonDev* r, uintptr_t reg, uint32_t val) {
 
 void radeon_engine_reset(RadeonDev* r) {
     const uintptr_t mmio = r->mmio;
+    const uint32_t saved_csq = r->cp_csq_cntl ? r->cp_csq_cntl : r32(mmio, kRegCpCsqCntl);
     w32(mmio, kRegGenIntCntl, 0u);
     radeon_flush_caches_mmio(mmio);
 
@@ -579,6 +584,7 @@ void radeon_engine_reset(RadeonDev* r) {
 
     r->cp_wptr = 0u;
     r->cp_pending = 0u;
+    r->cp_3d_dirty = false;
     ++r->cp_reset_count;
     if (r->cp_reset_count > 3u) {
         r->cp_enabled = false;
@@ -592,6 +598,9 @@ void radeon_engine_reset(RadeonDev* r) {
         w32(mmio, kRegCpRbCntl, 10u); // log2(2048) - 1 = 10
         w32(mmio, kRegCpRbRptrAddr, r->cp_dma_pa + kCpRingDwords * 4u);
         w32(mmio, kRegCpRbWptr, 0u);
+        if (saved_csq != 0u) {
+            w32(mmio, kRegCpCsqCntl, saved_csq);
+        }
         if (r->irq_claimed) {
             w32(mmio, kRegGenIntCntl, kGenIntSwEn);
         }
@@ -628,8 +637,17 @@ void radeon_wait_idle_mmio(RadeonDev* r) {
     radeon_flush_caches_mmio(mmio);
 }
 
+void radeon_cp_flush_3d(RadeonDev* r) {
+    if (r->cp_enabled && r->cp_3d_dirty) {
+        r->cp_3d_dirty = false;
+        radeon_emit_reg(r, kRegWaitUntil, 1u << 17); // WAIT_3D_IDLECLEAN
+        radeon_emit_reg(r, kRegRb3dDstCacheCtl, kDstCacheFlushAll);
+    }
+}
+
 void radeon_wait_idle(FbDev* self) {
     auto* r = reinterpret_cast<RadeonDev*>(self);
+    radeon_cp_flush_3d(r);
     if (r->cp_enabled && r->cp_pending > 0u) {
         (void)radeon_cp_flush(r);
     }
@@ -665,9 +683,10 @@ bool radeon_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (w == 0u || h == 0u) return true;
     auto* r = reinterpret_cast<RadeonDev*>(self);
     if (pitch_px == 0u || pitch_px > 4096u || x + w > pitch_px) return false;
-    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_px * 4u > r->base.vram_bytes) {
+    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(y) + h) * pitch_px * 4u > r->base.vram_bytes) {
         return false;
     }
+    radeon_cp_flush_3d(r);
     radeon_emit_reg(r, kRegDpGuiMasterCntl,
         kGmcDstPitchOffCntl | kGmcDst32Bpp | kGmcBrushSolidColor |
         kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
@@ -684,7 +703,15 @@ bool radeon_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off
                        uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     if (w == 0u || h == 0u) return true;
     auto* r = reinterpret_cast<RadeonDev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u) return false;
+    if (pitch_px == 0u || pitch_px > 4096u || dx > pitch_px || w > pitch_px - dx ||
+        sx > pitch_px || w > pitch_px - sx) return false;
+    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(dy) + h) * pitch_px * 4u > r->base.vram_bytes) {
+        return false;
+    }
+    if (static_cast<uint64_t>(src_vram_off) + (static_cast<uint64_t>(sy) + h) * pitch_px * 4u > r->base.vram_bytes) {
+        return false;
+    }
+    radeon_cp_flush_3d(r);
     uint32_t dir = 3u;
     uint32_t sx_eff = sx, sy_eff = sy, dx_eff = dx, dy_eff = dy;
     if (dst_vram_off == src_vram_off) {
@@ -720,15 +747,17 @@ bool radeon_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     if (bits_len < need_bytes) return false;
 
     // Drain any pending CP ring commands before direct HOST_DATA0 expansion.
+    radeon_cp_flush_3d(r);
     if (r->cp_enabled && r->cp_pending > 0u) {
         (void)radeon_cp_flush(r);
     }
     const uintptr_t mmio = r->mmio;
-    radeon_wait_fifo(mmio, 10u);
+    radeon_wait_fifo(mmio, 11u);
     w32(mmio, kRegDpGuiMasterCntl,
         kGmcDstPitchOffCntl | kGmcBrushNone | kGmcDst32Bpp |
         kGmcSrcDatatypeMonoFgBg | kGmcRop3SrcCopy | kGmcDpSrcSourceHost |
         kGmcClrCmpCntlDis | kGmcAuxClipDis);
+    w32(mmio, kRegDpDatatype, r32(mmio, kRegDpDatatype) | kDpBytePixOrder);
     w32(mmio, kRegDstPitchOffset, radeon_pitch_offset(r->mc_fb_base, dst_vram_off, pitch_px));
     w32(mmio, kRegDpSrcFrgdClr, fg_rgb & 0x00FFFFFFu);
     w32(mmio, kRegDpSrcBkgdClr, bg_rgb & 0x00FFFFFFu);
@@ -774,6 +803,7 @@ bool radeon_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * pitch_px * 2u > r->base.vram_bytes) {
         return false;
     }
+    radeon_cp_flush_3d(r);
     radeon_emit_reg(r, kRegDpGuiMasterCntl,
         kGmcDstPitchOffCntl | kGmcDst16Bpp | kGmcBrushSolidColor |
         kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
@@ -798,6 +828,7 @@ bool radeon_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     const uint32_t wmask = ((clear_mask & 1u) ? 0x00FFFFFFu : 0u) |
                            ((clear_mask & 2u) ? 0xFF000000u : 0u);
     if (wmask == 0u) return true;
+    radeon_cp_flush_3d(r);
     radeon_emit_reg(r, kRegDpGuiMasterCntl,
         kGmcDstPitchOffCntl | kGmcDst32Bpp | kGmcBrushSolidColor |
         kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
@@ -815,6 +846,7 @@ bool radeon_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
 // --- KMS Modesetting & Scanout ---
 bool radeon_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* r = reinterpret_cast<RadeonDev*>(self);
+    radeon_cp_flush_3d(r);
     if (r->cp_enabled && r->cp_pending > 0u) {
         (void)radeon_cp_flush(r);
     }
@@ -1274,8 +1306,7 @@ void radeon_emit_immd_tris(RadeonDev* r, uint32_t vtx_fmt, uint32_t num_verts,
 
 void radeon_finish_3d_draw(RadeonDev* r) {
     if (r->cp_enabled) {
-        radeon_emit_reg(r, kRegWaitUntil, 1u << 17); // WAIT_3D_IDLECLEAN
-        radeon_emit_reg(r, kRegRb3dDstCacheCtl, kDstCacheFlushAll);
+        r->cp_3d_dirty = true;
     } else {
         radeon_wait_idle_mmio(r);
     }
@@ -1289,6 +1320,7 @@ bool radeon_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pit
                                 int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2) {
     auto* r = reinterpret_cast<RadeonDev*>(self);
     if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes) return false;
+    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= r->base.vram_bytes) return false;
     radeon_setup_3d_target(r, dst_vram_off, pitch_px, z_vram_off, z_write, 0u);
 
     constexpr uint32_t kFmt = kVtxFmtXY | kVtxFmtZ | kVtxFmtW0 | kVtxFmtPkColor | kVtxFmtPkSpec;
@@ -1320,7 +1352,9 @@ bool radeon_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_p
                             int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) {
     auto* r = reinterpret_cast<RadeonDev*>(self);
     if (tex_w == 0u || tex_h == 0u || tex_w > 2048u || tex_h > 2048u) return false;
-    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes) return false;
+    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes ||
+        tex_vram_off >= r->base.vram_bytes) return false;
+    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= r->base.vram_bytes) return false;
 
     const uint32_t st = r->state_flags;
     radeon_setup_3d_target(r, dst_vram_off, pitch_px, z_vram_off, z_write, 1u);
@@ -1364,7 +1398,9 @@ bool radeon_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
                              const abi::GpuTexVertex3dZ* verts, uint32_t tri_count) {
     auto* r = reinterpret_cast<RadeonDev*>(self);
     if (!verts || tri_count == 0u || tex_w == 0u || tex_h == 0u || tex_w > 2048u || tex_h > 2048u) return false;
-    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes) return false;
+    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes ||
+        tex_vram_off >= r->base.vram_bytes) return false;
+    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= r->base.vram_bytes) return false;
 
     const uint32_t st = r->state_flags;
     radeon_setup_3d_target(r, dst_vram_off, pitch_px, z_vram_off, z_write, 1u);
@@ -1415,7 +1451,9 @@ bool radeon_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitc
                                const abi::GpuWarpVtx1F* verts, uint32_t tri_count) {
     auto* r = reinterpret_cast<RadeonDev*>(self);
     if (!verts || tri_count == 0u || tex_w == 0u || tex_h == 0u || tex_w > 2048u || tex_h > 2048u) return false;
-    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes) return false;
+    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes ||
+        tex_vram_off >= r->base.vram_bytes) return false;
+    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= r->base.vram_bytes) return false;
 
     const uint32_t st = r->state_flags;
     radeon_setup_3d_target(r, dst_vram_off, pitch_px, z_vram_off, z_write, 1u);
@@ -1453,7 +1491,9 @@ bool radeon_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t p
     if (!verts || tri_count == 0u) return false;
     if (tex0_w == 0u || tex0_h == 0u || tex0_w > 2048u || tex0_h > 2048u) return false;
     if (tex1_w == 0u || tex1_h == 0u || tex1_w > 2048u || tex1_h > 2048u) return false;
-    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes) return false;
+    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes ||
+        tex0_vram_off >= r->base.vram_bytes || tex1_vram_off >= r->base.vram_bytes) return false;
+    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= r->base.vram_bytes) return false;
 
     const uint32_t st = r->state_flags;
     radeon_setup_3d_target(r, dst_vram_off, pitch_px, z_vram_off, z_write, 2u);
@@ -1518,7 +1558,9 @@ bool radeon_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t
     if (!verts || tri_count == 0u) return false;
     if (tex0_w == 0u || tex0_h == 0u || tex0_w > 2048u || tex0_h > 2048u) return false;
     if (tex1_w == 0u || tex1_h == 0u || tex1_w > 2048u || tex1_h > 2048u) return false;
-    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes) return false;
+    if (pitch_px == 0u || pitch_px > 4096u || dst_vram_off >= r->base.vram_bytes ||
+        tex0_vram_off >= r->base.vram_bytes || tex1_vram_off >= r->base.vram_bytes) return false;
+    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= r->base.vram_bytes) return false;
 
     const uint32_t st = r->state_flags;
     radeon_setup_3d_target(r, dst_vram_off, pitch_px, z_vram_off, z_write, 2u);
@@ -1627,7 +1669,9 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         r.cp_dma_pa = static_cast<uint32_t>(dma_pa);
         auto* z = reinterpret_cast<uint8_t*>(r.cp_dma_va);
         for (size_t i = 0; i < 16384u; ++i) z[i] = 0;
-        if ((r32(r.mmio, kRegCpCsqCntl) & 0xF0000000u) != 0u) {
+        const uint32_t csq_cntl = r32(r.mmio, kRegCpCsqCntl);
+        if ((csq_cntl & 0xF0000000u) != 0u) {
+            r.cp_csq_cntl = csq_cntl;
             w32(r.mmio, kRegCpRbBase, r.cp_dma_pa);
             w32(r.mmio, kRegCpRbCntl, 10u); // log2(2048) - 1 = 10
             w32(r.mmio, kRegCpRbRptrAddr, r.cp_dma_pa + kCpRingDwords * 4u);

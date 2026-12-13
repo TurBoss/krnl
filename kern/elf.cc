@@ -204,6 +204,9 @@ bool load_segment(const hal::HalOps& ops,
     constexpr uint64_t kPgMask = kPgSz - 1ULL;
     if (vaddr + p_memsz < vaddr || vaddr + p_memsz + kPgMask < vaddr) return false;
     const uint64_t seg_start = vaddr & ~kPgMask, seg_end = (vaddr + p_memsz + kPgMask) & ~kPgMask;
+    if (sizeof(hal::VirtAddr) == 4 && (vaddr > 0xFFFFFFFFULL || seg_end > 0xFFFFF000ULL)) {
+        return false;
+    }
     uint64_t load_end = seg_end;
 
     // Large zero-initialized .bss (pure or tail of .data+.bss, > 256 KiB): defer to a demand-paged anonymous VMA.
@@ -358,7 +361,9 @@ bool apply_pie_relocs(const hal::HalOps& ops,
             if (!is_relative_reloc(machine, static_cast<uint64_t>(r->r_info), kIs64)) {
                 return false;
             }
-            const hal::VirtAddr target_va = static_cast<hal::VirtAddr>(load_bias + r->r_offset);
+            const uint64_t target64 = load_bias + r->r_offset;
+            if (target64 < load_bias || (!kIs64 && target64 > 0xFFFFFFFFULL)) return false;
+            const hal::VirtAddr target_va = static_cast<hal::VirtAddr>(target64);
             const WordT patched = static_cast<WordT>(static_cast<int64_t>(load_bias) + static_cast<int64_t>(r->r_addend));
             if (!write_loaded_bytes(ops, res, target_va, &patched, sizeof(patched))) return false;
             if (pos > rela_sz - rela_ent) break;
@@ -379,7 +384,9 @@ bool apply_pie_relocs(const hal::HalOps& ops,
             if (!is_relative_reloc(machine, static_cast<uint64_t>(r->r_info), kIs64)) {
                 return false;
             }
-            const hal::VirtAddr target_va = static_cast<hal::VirtAddr>(load_bias + r->r_offset);
+            const uint64_t target64 = load_bias + r->r_offset;
+            if (target64 < load_bias || (!kIs64 && target64 > 0xFFFFFFFFULL)) return false;
+            const hal::VirtAddr target_va = static_cast<hal::VirtAddr>(target64);
             WordT addend = 0;
             size_t addend_off = 0;
             if (vaddr_to_file_off<Phdr>(elf_data, elf_size, phoff, phentsize, phnum,
@@ -484,9 +491,14 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
         }
+        const uint64_t entry64 = bias + eh->e_entry;
+        if (entry64 < bias || entry64 > 0xFFFFFFFFULL) {
+            cleanup_loaded_pages(ops, pmm, aspace, res);
+            return res;
+        }
         res.is_pie = is_pie;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
-        res.entry = static_cast<hal::VirtAddr>(bias + eh->e_entry);
+        res.entry = static_cast<hal::VirtAddr>(entry64);
         res.ok = true;
         return res;
     }
@@ -520,9 +532,14 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
         }
+        const uint64_t entry64 = bias + eh->e_entry;
+        if (entry64 < bias) {
+            cleanup_loaded_pages(ops, pmm, aspace, res);
+            return res;
+        }
         res.is_pie = is_pie;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
-        res.entry = static_cast<hal::VirtAddr>(bias + eh->e_entry);
+        res.entry = static_cast<hal::VirtAddr>(entry64);
         res.ok = true;
         return res;
     }

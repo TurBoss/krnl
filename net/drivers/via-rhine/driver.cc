@@ -61,7 +61,7 @@ constexpr uint32_t kTxCtrlIc        = 1u << 23; // Interrupt on Complete
 constexpr uint32_t kRxRingSize      = 8u;
 constexpr uint32_t kTxRingSize      = 4u;
 constexpr uint32_t kRxBufStride     = 1536u;
-constexpr uint32_t kTxBufOff        = 0x3000u; // After 8 * 1536 = 12288 bytes of RX buffers
+constexpr uint32_t kTxBufStride     = 1536u;
 
 struct alignas(16) RhineDesc {
     uint32_t status;
@@ -78,8 +78,9 @@ struct NicRhine {
     volatile RhineDesc* rx_ring = nullptr;
     volatile RhineDesc* tx_ring = nullptr;
     uint8_t* rx_bufs = nullptr;
-    uint8_t* tx_buf = nullptr;
+    uint8_t* tx_bufs = nullptr;
     uint64_t dma_pa = 0;
+    uint64_t tx_dma_pa = 0;
     uint32_t rx_idx = 0;
     uint32_t tx_idx = 0;
 
@@ -112,10 +113,11 @@ void rhine_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, s
     }
     if ((abi::le32_to_cpu(td.status) & kDescOwn) != 0) return;
 
-    for (size_t i = 0; i < len; ++i) d->tx_buf[i] = frame[i];
-    for (size_t i = len; i < send_len; ++i) d->tx_buf[i] = 0;
+    uint8_t* tx_slot = d->tx_bufs + static_cast<size_t>(idx) * kTxBufStride;
+    for (size_t i = 0; i < len; ++i) tx_slot[i] = frame[i];
+    for (size_t i = len; i < send_len; ++i) tx_slot[i] = 0;
 
-    td.addr   = abi::cpu_to_le32(static_cast<uint32_t>(d->dma_pa + kTxBufOff));
+    td.addr   = abi::cpu_to_le32(static_cast<uint32_t>(d->tx_dma_pa + static_cast<uint64_t>(idx) * kTxBufStride));
     td.ctrl   = abi::cpu_to_le32(static_cast<uint32_t>(send_len) | kDescChain | kTxCtrlStp | kTxCtrlEdp | kTxCtrlIc);
     nic_mb();
     td.status = abi::cpu_to_le32(kDescOwn);
@@ -228,25 +230,36 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    // 4. Allocate 16 KiB contiguous <4 GiB DMA memory:
-    //    0x0000..0x2FFF: 8 x 1536B RX buffers
-    //    0x3000..0x37FF: 1 x 2048B 4-byte-aligned TX bounce buffer
-    //    0x3800..0x387F: 8 x 16B RX descriptors
-    //    0x3900..0x393F: 4 x 16B TX descriptors
+    // 4. Allocate 16 KiB contiguous <4 GiB DMA memory for RX buffers + descriptor rings,
+    //    and 8 KiB <4 GiB DMA memory for 4 per-descriptor 1536B TX bounce buffers:
+    //    dma_va + 0x0000..0x2FFF: 8 x 1536B RX buffers
+    //    dma_va + 0x3800..0x387F: 8 x 16B RX descriptors
+    //    dma_va + 0x3900..0x393F: 4 x 16B TX descriptors
+    //    dma_va + 0x4000..0x57FF: 4 x 1536B per-descriptor 4-byte-aligned TX buffers
     const uintptr_t dma_va = nic_dma_va_base();
+    const uintptr_t tx_dma_va = dma_va + 0x4000u;
     uint64_t dma_pa = 0;
+    uint64_t tx_dma_pa = 0;
     abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va, 16384u, 0, 101);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
     if (usr::ring_call(ring, dma_sqe) != 0 || dma_pa == 0 || dma_pa + 16384u > 0x100000000ULL) {
         return nullptr;
     }
+    abi::Sqe tx_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, tx_dma_va, 8192u, 0, 103);
+    tx_sqe.aux[0] = reinterpret_cast<uintptr_t>(&tx_dma_pa);
+    if (usr::ring_call(ring, tx_sqe) != 0 || tx_dma_pa == 0 || tx_dma_pa + 8192u > 0x100000000ULL) {
+        return nullptr;
+    }
     d.dma_pa = dma_pa;
+    d.tx_dma_pa = tx_dma_pa;
 
     auto* raw = reinterpret_cast<uint8_t*>(dma_va);
     for (size_t i = 0; i < 16384u; ++i) raw[i] = 0;
+    auto* tx_raw = reinterpret_cast<uint8_t*>(tx_dma_va);
+    for (size_t i = 0; i < 8192u; ++i) tx_raw[i] = 0;
 
     d.rx_bufs = raw;
-    d.tx_buf  = raw + kTxBufOff;
+    d.tx_bufs = tx_raw;
     d.rx_ring = reinterpret_cast<volatile RhineDesc*>(dma_va + 0x3800u);
     d.tx_ring = reinterpret_cast<volatile RhineDesc*>(dma_va + 0x3900u);
 
@@ -262,7 +275,7 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     for (uint32_t i = 0; i < kTxRingSize; ++i) {
         const uint32_t next_i = (i + 1u) % kTxRingSize;
-        d.tx_ring[i].addr      = abi::cpu_to_le32(static_cast<uint32_t>(dma_pa + kTxBufOff));
+        d.tx_ring[i].addr      = abi::cpu_to_le32(static_cast<uint32_t>(tx_dma_pa + i * kTxBufStride));
         d.tx_ring[i].next_desc = abi::cpu_to_le32(tx_ring_pa + next_i * sizeof(RhineDesc));
         d.tx_ring[i].ctrl      = abi::cpu_to_le32(kDescChain);
         d.tx_ring[i].status    = 0;

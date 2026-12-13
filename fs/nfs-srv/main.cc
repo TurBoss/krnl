@@ -172,7 +172,7 @@ constexpr uint32_t kRpcProcComp   = 1u;
 constexpr uint32_t kNfs4Ok        = 0u;
 
 constexpr uint32_t kOpClose           = 4u;
-[[maybe_unused]] constexpr uint32_t kOpCommit          = 5u;
+constexpr uint32_t kOpCommit          = 5u;
 constexpr uint32_t kOpCreate          = 6u;
 constexpr uint32_t kOpGetAttr         = 9u;
 constexpr uint32_t kOpGetFh           = 10u;
@@ -265,6 +265,7 @@ struct NfsClient {
     uint32_t create_seq = 0;
     uint8_t  session_id[16]{};
     uint32_t slot_seq = 1;
+    bool     seq_pending = false;
     uint32_t rpc_count = 0;
     const char* last_err = "none";
     uint32_t last_status = 0;
@@ -446,6 +447,7 @@ struct NfsClient {
 
     // Begin an ONC-RPC v2 CALL for NFSv4.1 COMPOUND into tx_buf[4..] (leaving 4B RM header).
     XdrEnc begin_compound(uint32_t num_ops) {
+        seq_pending = false;
         XdrEnc enc(tx_buf + 4, sizeof(tx_buf) - 4);
         const uint32_t cur_xid = ++xid;
         enc.put_u32(cur_xid);
@@ -473,6 +475,7 @@ struct NfsClient {
     }
 
     void put_sequence(XdrEnc& enc) {
+        seq_pending = true;
         enc.put_u32(kOpSequence);
         enc.put_fixed(session_id, 16);
         enc.put_u32(slot_seq);      // sa_sequenceid
@@ -491,20 +494,23 @@ struct NfsClient {
         (void)dec.get_u32();        // sr_highest_slotid
         (void)dec.get_u32();        // sr_target_highest_slotid
         (void)dec.get_u32();        // sr_status_flags
-        ++slot_seq;
         return dec.ok;
     }
 
     // Transmit tx_buf with Record Marking, receive full reply, validate RPC header & COMPOUND status.
     bool call_compound(abi::IoRing& ring, const XdrEnc& enc, XdrDec& out_dec, uint32_t* out_status, uint32_t* out_res_ops) {
-        if (!enc.ok) return false;
+        if (!enc.ok) { seq_pending = false; return false; }
         const uint32_t rm = 0x80000000u | static_cast<uint32_t>(enc.pos);
         tx_buf[0] = static_cast<uint8_t>((rm >> 24) & 0xFFu);
         tx_buf[1] = static_cast<uint8_t>((rm >> 16) & 0xFFu);
         tx_buf[2] = static_cast<uint8_t>((rm >> 8)  & 0xFFu);
         tx_buf[3] = static_cast<uint8_t>(rm & 0xFFu);
 
-        if (!tcp_write_all(ring, tx_buf, enc.pos + 4u)) { last_err = "tx"; return false; }
+        if (!tcp_write_all(ring, tx_buf, enc.pos + 4u)) { seq_pending = false; last_err = "tx"; return false; }
+        if (seq_pending) {
+            ++slot_seq;
+            seq_pending = false;
+        }
 
         size_t total = 0;
         bool last = false;
@@ -701,6 +707,7 @@ struct NfsClient {
         if (bm0 & kFattrTypeBit) ftype = dec.get_u32();
         if (bm0 & kFattrSizeBit) fsize = dec.get_u64();
         const size_t consumed = dec.pos - attr_start;
+        if (!dec.ok || consumed > attr_len) return false;
         if (consumed < attr_len) dec.skip(attr_len - consumed);
         else {
             const size_t pad = (4u - (attr_len & 3u)) & 3u;
@@ -827,12 +834,17 @@ struct NfsClient {
         return dec.ok && out_fh->len > 0 && out_fh->len <= kMaxFhLen;
     }
 
-    void close_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid) {
+    void close_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid, bool commit_writes = false) {
         if (!mounted || fh.len == 0) return;
-        XdrEnc enc = begin_compound(3u);
+        XdrEnc enc = begin_compound(commit_writes ? 4u : 3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
         enc.put_opaque(fh.data, fh.len);
+        if (commit_writes) {
+            enc.put_u32(kOpCommit);
+            enc.put_u64(0u); // offset = 0
+            enc.put_u32(0u); // count = 0 (commit to EOF)
+        }
         enc.put_u32(kOpClose);
         enc.put_u32(0u); // seqid
         enc.put_u32(sid.seqid);
@@ -1003,6 +1015,7 @@ constexpr size_t kMaxFids = 32;
 struct OpenFid {
     bool       used = false;
     bool       is_dir = false;
+    bool       dirty = false;
     NfsFh      fh{};
     NfsStateId sid{};
 };
@@ -1122,6 +1135,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 } else if (starts_with(src, wlen, "umount")) {
                     g_nfs.close_tcp(ring);
+                    for (size_t i = 0; i < kMaxFids; ++i) g_fids[i].used = false;
                     reply_status = static_cast<int32_t>(wlen);
                 } else {
                     reply_status = abi::kErrInval;
@@ -1214,12 +1228,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 reply_status = g_nfs.write_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid,
                                                 msg.file_offset, src, static_cast<uint32_t>(wlen));
+                if (reply_status > 0) g_fids[fid - 1].dirty = true;
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
             if (fid > 0 && fid <= kMaxFids && g_fids[fid - 1].used) {
                 if (!g_fids[fid - 1].is_dir) {
-                    g_nfs.close_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid);
+                    g_nfs.close_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid, g_fids[fid - 1].dirty);
                 }
                 g_fids[fid - 1].used = false;
             }

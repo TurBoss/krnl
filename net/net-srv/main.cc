@@ -33,6 +33,20 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return reinterpret_cast<char*>(va);
 }
 
+const char* resolve_msg_src(abi::IoRing& ring, const abi::IpcMsg& msg, size_t* out_len) {
+    if (msg.shm_id != 0) {
+        const char* base = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+        if (!base) {
+            *out_len = 0;
+            return nullptr;
+        }
+        *out_len = msg.len;
+        return base + msg.shm_offset;
+    }
+    *out_len = (msg.len <= sizeof(msg.data)) ? msg.len : sizeof(msg.data);
+    return msg.data;
+}
+
 uint16_t ipv4_checksum(const uint8_t* hdr, size_t len) {
     uint32_t sum = 0;
     for (size_t i = 0; i + 1 < len; i += 2) {
@@ -773,7 +787,7 @@ struct NetStack {
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
                 if (f && rlen >= 42) {
-                    if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 1 &&
+                    if (f[12] == 0x08 && f[13] == 0x00 && (f[14] & 0x0Fu) == 5u && f[23] == 1 &&
                         f[26] == dst_ip[0] && f[27] == dst_ip[1] &&
                         f[28] == dst_ip[2] && f[29] == dst_ip[3] &&
                         f[34] == 0 && f[38] == 0x12 && f[39] == 0x34 &&
@@ -859,7 +873,7 @@ struct NetStack {
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
                 if (f && rlen >= 54) {
-                    if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 &&
+                    if (f[12] == 0x08 && f[13] == 0x00 && (f[14] & 0x0Fu) == 5u && f[23] == 17 &&
                         f[26] == dns_ip[0] && f[27] == dns_ip[1] &&
                         f[28] == dns_ip[2] && f[29] == dns_ip[3] &&
                         f[34] == 0x00 && f[35] == 0x35 &&
@@ -871,23 +885,27 @@ struct NetStack {
                         *out_rcode = dns[3] & 0x0Fu;
                         const uint16_t qdcount = (static_cast<uint16_t>(dns[4]) << 8) | dns[5];
                         const uint16_t ancount = (static_cast<uint16_t>(dns[6]) << 8) | dns[7];
+                        auto skip_dns_name = [&](size_t& p) -> bool {
+                            while (p < dns_len) {
+                                const uint8_t b = dns[p];
+                                if (b == 0u) { ++p; return true; }
+                                if ((b & 0xC0u) == 0xC0u) {
+                                    if (p + 2u > dns_len) return false;
+                                    p += 2u;
+                                    return true;
+                                }
+                                if ((b & 0xC0u) != 0u) return false;
+                                p += 1u + static_cast<size_t>(b);
+                            }
+                            return false;
+                        };
                         size_t off = 12;
                         for (uint16_t q = 0; q < qdcount && off < dns_len; ++q) {
-                            while (off < dns_len && dns[off] != 0) {
-                                if ((dns[off] & 0xC0u) == 0xC0u) { off += 2; break; }
-                                off += 1u + dns[off];
-                            }
-                            if (off < dns_len && dns[off] == 0) ++off;
-                            off += 4;
+                            if (!skip_dns_name(off) || off + 4u > dns_len) { off = dns_len; break; }
+                            off += 4u;
                         }
-                        for (uint16_t a = 0; a < ancount && off + 12 <= dns_len; ++a) {
-                            if ((dns[off] & 0xC0u) == 0xC0u) {
-                                off += 2;
-                            } else {
-                                while (off < dns_len && dns[off] != 0) off += 1u + dns[off];
-                                if (off < dns_len) ++off;
-                            }
-                            if (off + 10 > dns_len) break;
+                        for (uint16_t a = 0; a < ancount && off + 12u <= dns_len; ++a) {
+                            if (!skip_dns_name(off) || off + 10u > dns_len) break;
                             const uint16_t rtype = (static_cast<uint16_t>(dns[off]) << 8) | dns[off + 1];
                             const uint16_t rclass = (static_cast<uint16_t>(dns[off + 2]) << 8) | dns[off + 3];
                             const uint16_t rdlen = (static_cast<uint16_t>(dns[off + 8]) << 8) | dns[off + 9];
@@ -945,7 +963,7 @@ struct NetStack {
             const volatile uint8_t* f = nullptr;
             uint32_t rlen = 0, tok = 0;
             while (rx_pop(&f, &rlen, &tok)) {
-                if (f && rlen >= 90u && f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 &&
+                if (f && rlen >= 90u && f[12] == 0x08 && f[13] == 0x00 && (f[14] & 0x0Fu) == 5u && f[23] == 17 &&
                     f[34] == 0x00 && f[35] == 0x7B && f[36] == 0xBF && f[37] == 0xE3) {
                     const volatile uint8_t* ntp = f + 42;
                     const uint32_t ntp_secs = (static_cast<uint32_t>(ntp[40]) << 24) |
@@ -1022,7 +1040,7 @@ struct NetStack {
                 const volatile uint8_t* f = nullptr;
                 uint32_t rlen = 0, tok = 0;
                 while (rx_pop(&f, &rlen, &tok)) {
-                    if (f && rlen >= 46 && f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 &&
+                    if (f && rlen >= 46 && f[12] == 0x08 && f[13] == 0x00 && (f[14] & 0x0Fu) == 5u && f[23] == 17 &&
                         f[26] == gw_ip[0] && f[27] == gw_ip[1] &&
                         f[28] == gw_ip[2] && f[29] == gw_ip[3]) {
                         const uint16_t sport = static_cast<uint16_t>((f[34] << 8) | f[35]);
@@ -1171,7 +1189,7 @@ struct NetStack {
                     continue;
                 }
                 if (f && rlen >= 54) {
-                    if (f[12] == 0x08 && f[13] == 0x00 && f[23] == 6 &&
+                    if (f[12] == 0x08 && f[13] == 0x00 && (f[14] & 0x0Fu) == 5u && f[23] == 6 &&
                         f[26] == dst_ip[0] && f[27] == dst_ip[1] &&
                         f[28] == dst_ip[2] && f[29] == dst_ip[3]) {
                         const uint16_t rx_sp = (static_cast<uint16_t>(f[34]) << 8) | f[35];
@@ -1720,7 +1738,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
                     const char* sub = msg.data;
-                    const size_t slen = msg.len;
+                    const size_t slen = (msg.len <= sizeof(msg.data)) ? msg.len : sizeof(msg.data);
                     if (sub_eq(sub, slen, "clone")) {
                         int32_t slot = -1;
                         for (size_t i = 0; i < kMaxConns; ++i) {
@@ -1799,17 +1817,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                           port, table[id].seq, 0, 0x02, nullptr, 0);
                                     uint8_t rflags = 0;
                                     uint32_t rseq = 0;
-                                    if (dev.wait_tcp6_reply(ring, ip6, port, table[id].src_port, &rflags, &rseq)) {
+                                    if (dev.wait_tcp6_reply(ring, ip6, port, table[id].src_port, &rflags, &rseq) &&
+                                        (rflags & 0x04u) == 0u && (rflags & 0x12u) == 0x12u) {
                                         table[id].wire_rx_flags = rflags;
                                         table[id].ack = rseq + 1;
-                                        if ((rflags & 0x12u) == 0x12u) {
-                                            table[id].seq += 1;
-                                            dev.send_tcp6_segment(ring, dev.ip6_gw_mac, ip6, table[id].src_port,
-                                                                  port, table[id].seq, table[id].ack, 0x10, nullptr, 0);
-                                        }
+                                        table[id].seq += 1;
+                                        dev.send_tcp6_segment(ring, dev.ip6_gw_mac, ip6, table[id].src_port,
+                                                              port, table[id].seq, table[id].ack, 0x10, nullptr, 0);
+                                        table[id].wire_tcp = true;
+                                        table[id].state = ConnState::kEstablished;
+                                    } else {
+                                        table[id].wire_rx_flags = rflags;
+                                        table[id].wire_tcp = false;
+                                        table[id].state = ConnState::kClosed;
+                                        reply_status = abi::kErrInval;
                                     }
-                                    table[id].wire_tcp = true;
-                                    table[id].state = ConnState::kEstablished;
                                 } else {
                                     reply_status = abi::kErrInval;
                                 }
@@ -1832,18 +1854,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                          port, table[id].seq, 0, 0x02, nullptr, 0);
                                     uint8_t rflags = 0;
                                     uint32_t rseq = 0;
-                                    if (dev.wait_tcp_reply(ring, ip, port, table[id].src_port, &rflags, &rseq)) {
+                                    if (dev.wait_tcp_reply(ring, ip, port, table[id].src_port, &rflags, &rseq) &&
+                                        (rflags & 0x04u) == 0u && (rflags & 0x12u) == 0x12u) {
                                         table[id].wire_rx_flags = rflags;
                                         table[id].ack = rseq + 1;
-                                        if ((rflags & 0x12u) == 0x12u) {
-                                            // SYN-ACK received: send ACK to complete 3-way handshake!
-                                            table[id].seq += 1;
-                                            dev.send_tcp_segment(ring, saved_gw_mac, ip, table[id].src_port,
-                                                                 port, table[id].seq, table[id].ack, 0x10, nullptr, 0);
-                                        }
+                                        // SYN-ACK received: send ACK to complete 3-way handshake!
+                                        table[id].seq += 1;
+                                        dev.send_tcp_segment(ring, saved_gw_mac, ip, table[id].src_port,
+                                                             port, table[id].seq, table[id].ack, 0x10, nullptr, 0);
+                                        table[id].wire_tcp = true;
+                                        table[id].state = ConnState::kEstablished;
+                                    } else {
+                                        table[id].wire_rx_flags = rflags;
+                                        table[id].wire_tcp = false;
+                                        table[id].state = ConnState::kClosed;
+                                        reply_status = abi::kErrInval;
                                     }
-                                    table[id].wire_tcp = true;
-                                    table[id].state = ConnState::kEstablished;
                                 } else if (is_loopback) {
                                     // Check if a local Plan 9 TCP listener is announced on this port.
                                     int32_t listener = -1;
@@ -1967,6 +1993,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                     table[id].src_port, &rflags, &rseq,
                                                                     table[id].rx_buf + table[id].rx_len, rx_avail, &rplen);
                                 }
+                                if (!got_reply) {
+                                    if (sent == 0) reply_status = abi::kErrAgain;
+                                    break;
+                                }
                                 table[id].seq += static_cast<uint32_t>(seg_len);
                                 table[id].tx_bytes += static_cast<uint32_t>(seg_len);
                                 sent += seg_len;
@@ -2013,6 +2043,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     got_reply = dev.wait_tcp_reply(ring, table[id].dst_ip, table[id].dst_port,
                                                                    table[id].src_port, &rflags, &rseq,
                                                                    table[id].rx_buf + table[id].rx_len, rx_avail, &rplen);
+                                }
+                                if (!got_reply) {
+                                    if (sent == 0) reply_status = abi::kErrAgain;
+                                    break;
                                 }
                                 table[id].seq += static_cast<uint32_t>(seg_len);
                                 table[id].tx_bytes += static_cast<uint32_t>(seg_len);
@@ -2202,14 +2236,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             tftp_buf = reinterpret_cast<uint8_t*>(tva);
                         }
                     }
-                    const char* fsrc = msg.data;
-                    if (msg.shm_id != 0) {
-                        const char* base = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                        if (base) fsrc = base + msg.shm_offset;
-                    }
+                    size_t avail = 0;
+                    const char* fsrc = resolve_msg_src(ring, msg, &avail);
                     char fname[64]{};
-                    size_t fl = (msg.len < sizeof(fname) - 1) ? msg.len : (sizeof(fname) - 1);
-                    for (size_t i = 0; i < fl; ++i) fname[i] = fsrc[i];
+                    size_t fl = (avail < sizeof(fname) - 1) ? avail : (sizeof(fname) - 1);
+                    if (fsrc) {
+                        for (size_t i = 0; i < fl; ++i) fname[i] = fsrc[i];
+                    } else {
+                        fl = 0;
+                    }
                     while (fl > 0 && (fname[fl - 1] == '\n' || fname[fl - 1] == '\r' || fname[fl - 1] == ' ')) --fl;
                     fname[fl] = '\0';
                     tftp_len = 0;
@@ -2237,14 +2272,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
             if (ep == ep_ping && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                size_t avail = 0;
+                const char* in_src = resolve_msg_src(ring, msg, &avail);
                 char ip_in[32]{};
-                size_t ilen = msg.len < sizeof(ip_in) - 1 ? msg.len : sizeof(ip_in) - 1;
-                const char* in_src = msg.data;
-                if (msg.shm_id != 0) {
-                    const char* s = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                    if (s) in_src = s + msg.shm_offset;
+                size_t ilen = avail < sizeof(ip_in) - 1 ? avail : sizeof(ip_in) - 1;
+                if (in_src) {
+                    for (size_t i = 0; i < ilen; ++i) ip_in[i] = in_src[i];
+                } else {
+                    ilen = 0;
                 }
-                for (size_t i = 0; i < ilen; ++i) ip_in[i] = in_src[i];
                 while (ilen > 0 && (ip_in[ilen - 1] == '\n' || ip_in[ilen - 1] == '\r' || ip_in[ilen - 1] == ' ')) {
                     --ilen;
                 }
@@ -2288,14 +2324,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
             if (ep == ep_dns && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                const char* qsrc = msg.data;
-                if (msg.shm_id != 0) {
-                    const char* base = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                    if (base) qsrc = base + msg.shm_offset;
-                }
+                size_t avail = 0;
+                const char* qsrc = resolve_msg_src(ring, msg, &avail);
                 char qhost[64]{};
-                size_t ql = (msg.len < sizeof(qhost) - 1) ? msg.len : (sizeof(qhost) - 1);
-                for (size_t i = 0; i < ql; ++i) qhost[i] = qsrc[i];
+                size_t ql = (avail < sizeof(qhost) - 1) ? avail : (sizeof(qhost) - 1);
+                if (qsrc) {
+                    for (size_t i = 0; i < ql; ++i) qhost[i] = qsrc[i];
+                } else {
+                    ql = 0;
+                }
                 while (ql > 0 && (qhost[ql - 1] == '\n' || qhost[ql - 1] == '\r' || qhost[ql - 1] == ' ')) --ql;
                 qhost[ql] = '\0';
                 const char* hn = qhost;
@@ -2371,13 +2408,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
             if (ep == ep_ntp && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                const char* nsrc = msg.data;
-                if (msg.shm_id != 0) {
-                    const char* base = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                    if (base) nsrc = base + msg.shm_offset;
-                }
+                size_t avail = 0;
+                const char* nsrc = resolve_msg_src(ring, msg, &avail);
                 uint8_t nip[4]{};
-                if (ok && gw_ready && parse_ipv4_str(nsrc, msg.len, nip)) {
+                if (ok && gw_ready && nsrc && parse_ipv4_str(nsrc, avail, nip)) {
                     uint64_t usecs = 0;
                     if (dev.sntp_query(ring, saved_gw_mac, nip, &usecs)) {
                         size_t p = usr::append_str(ntp_str, 0, "ntp=");
@@ -2405,14 +2439,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
             if (ep == ep_ping6 && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                const char* psrc = msg.data;
-                if (msg.shm_id != 0) {
-                    const char* base = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                    if (base) psrc = base + msg.shm_offset;
-                }
+                size_t avail = 0;
+                const char* psrc = resolve_msg_src(ring, msg, &avail);
                 char tgt[64]{};
-                size_t tl = (msg.len < sizeof(tgt) - 1) ? msg.len : (sizeof(tgt) - 1);
-                for (size_t i = 0; i < tl; ++i) tgt[i] = psrc[i];
+                size_t tl = (avail < sizeof(tgt) - 1) ? avail : (sizeof(tgt) - 1);
+                if (psrc) {
+                    for (size_t i = 0; i < tl; ++i) tgt[i] = psrc[i];
+                } else {
+                    tl = 0;
+                }
                 while (tl > 0 && (tgt[tl - 1] == '\n' || tgt[tl - 1] == '\r' || tgt[tl - 1] == ' ')) --tl;
                 uint8_t tip6[16]{};
                 if (ok && parse_ip6(tgt, tl, tip6)) {

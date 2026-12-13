@@ -231,27 +231,36 @@ bool sb_set_volume(SndDev* self, uint8_t vol) {
     return true;
 }
 
-int32_t sb_write_pcm(SndDev* self, abi::IoRing& /*ring*/, const void* pcm, size_t bytes) {
+int32_t sb_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) {
     auto* s = reinterpret_cast<SbDev*>(self);
     if (!pcm || bytes == 0 || !s->dma_buf) return 0;
 
+    if (s->irq != 0) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, s->irq, 0, 0, 0, 239));
+    }
     sb_ack_irq(s);
+    const uint8_t sil = s->is_16bit ? 0u : 0x80u;
     if (!s->dma_running) {
         for (size_t i = 0; i < kSbDmaBufBytes; ++i) {
-            s->dma_buf[i] = s->is_16bit ? 0u : 0x80u;
+            s->dma_buf[i] = sil;
         }
         s->wr_pos = 0u;
         sb_start_dsp_dma(s);
     }
 
     const size_t hw = sb_dma_hw_pos(s);
-    // If write cursor fell behind or wrapped past hw, resync 1 KiB ahead of DMA cursor.
+    // If write cursor fell behind or wrapped past hw, resync 1 KiB ahead of DMA cursor
+    // and silence the gap so stale audio is not played.
     const size_t lead = (s->wr_pos + kSbDmaBufBytes - hw) % kSbDmaBufBytes;
     if (lead < 256u || lead > kSbDmaBufBytes - 512u) {
+        for (size_t i = 0; i < 1024u; ++i) {
+            s->dma_buf[(hw + i) % kSbDmaBufBytes] = sil;
+        }
         s->wr_pos = (hw + 1024u) % kSbDmaBufBytes;
     }
 
     const auto* src = static_cast<const uint8_t*>(pcm);
+    int32_t ret = 0;
     if (s->is_16bit) {
         const size_t n = bytes & ~size_t(3u);
         for (size_t i = 0; i < n; ++i) {
@@ -259,23 +268,32 @@ int32_t sb_write_pcm(SndDev* self, abi::IoRing& /*ring*/, const void* pcm, size_
             if (++s->wr_pos == kSbDmaBufBytes) s->wr_pos = 0u;
         }
         s->base.frames_played += n / 4u;
-        return static_cast<int32_t>(n);
+        ret = static_cast<int32_t>(n);
+    } else {
+        // 8-bit unsigned mono conversion from interleaved S16_LE stereo
+        const size_t frames = bytes / 4u;
+        for (size_t f = 0; f < frames; ++f) {
+            const int16_t l = static_cast<int16_t>(static_cast<uint16_t>(src[f * 4u + 0u]) |
+                                                   (static_cast<uint16_t>(src[f * 4u + 1u]) << 8));
+            const int16_t r = static_cast<int16_t>(static_cast<uint16_t>(src[f * 4u + 2u]) |
+                                                   (static_cast<uint16_t>(src[f * 4u + 3u]) << 8));
+            const int32_t mono = ((static_cast<int32_t>(l) + static_cast<int32_t>(r)) >> 9) + 128;
+            const uint8_t u8 = static_cast<uint8_t>(mono < 0 ? 0 : (mono > 255 ? 255 : mono));
+            s->dma_buf[s->wr_pos] = u8;
+            if (++s->wr_pos == kSbDmaBufBytes) s->wr_pos = 0u;
+        }
+        s->base.frames_played += frames;
+        ret = static_cast<int32_t>(frames * 4u);
     }
 
-    // 8-bit unsigned mono conversion from interleaved S16_LE stereo
-    const size_t frames = bytes / 4u;
-    for (size_t f = 0; f < frames; ++f) {
-        const int16_t l = static_cast<int16_t>(static_cast<uint16_t>(src[f * 4u + 0u]) |
-                                               (static_cast<uint16_t>(src[f * 4u + 1u]) << 8));
-        const int16_t r = static_cast<int16_t>(static_cast<uint16_t>(src[f * 4u + 2u]) |
-                                               (static_cast<uint16_t>(src[f * 4u + 3u]) << 8));
-        const int32_t mono = ((static_cast<int32_t>(l) + static_cast<int32_t>(r)) >> 9) + 128;
-        const uint8_t u8 = static_cast<uint8_t>(mono < 0 ? 0 : (mono > 255 ? 255 : mono));
-        s->dma_buf[s->wr_pos] = u8;
-        if (++s->wr_pos == kSbDmaBufBytes) s->wr_pos = 0u;
+    // Clear unread ring region ahead of wr_pos (up to hw) so auto-init DMA plays silence if writes stop.
+    const size_t hw_now = sb_dma_hw_pos(s);
+    const size_t tail = (hw_now + kSbDmaBufBytes - s->wr_pos) % kSbDmaBufBytes;
+    const size_t clear_n = (tail > 2048u) ? 2048u : tail;
+    for (size_t i = 0; i < clear_n; ++i) {
+        s->dma_buf[(s->wr_pos + i) % kSbDmaBufBytes] = sil;
     }
-    s->base.frames_played += frames;
-    return static_cast<int32_t>(frames * 4u);
+    return ret;
 }
 
 #endif // __i386__ || __x86_64__
@@ -308,7 +326,9 @@ SndDev* probe_sb16_isa(abi::IoRing& ring) {
     uint64_t pa64 = 0;
     abi::Sqe dsq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, static_cast<uint32_t>(kSbDmaBufBytes), 2u, 237);
     dsq.aux[0] = reinterpret_cast<uintptr_t>(&pa64);
-    if (usr::ring_call(ring, dsq) != 0 || pa64 == 0 || pa64 + kSbDmaBufBytes > 0x01000000ULL) {
+    if (usr::ring_call(ring, dsq) != 0 || pa64 == 0 ||
+        pa64 + kSbDmaBufBytes > 0x01000000ULL ||
+        ((pa64 ^ (pa64 + kSbDmaBufBytes - 1u)) & ~0xFFFFULL) != 0ULL) {
         return nullptr;
     }
 
@@ -348,6 +368,10 @@ SndDev* probe_sb16_isa(abi::IoRing& ring) {
     g_sb.base.volume      = 100u;
     g_sb.base.write_pcm   = sb_write_pcm;
     g_sb.base.set_volume  = sb_set_volume;
+
+    if (g_sb.irq != 0) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, g_sb.irq, 0, 0, 0, 238));
+    }
 
     sb_set_volume(&g_sb.base, 100u);
     sb_ack_irq(&g_sb);

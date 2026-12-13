@@ -41,6 +41,62 @@ SDL_AudioSpec   g_audio_spec{};
 uint8_t         g_audio_buf[2048]{};
 bool            g_sent_focus = false;
 
+constexpr size_t kInputBatchCap = 16;
+abi::InputEvent g_kbd_batch[kInputBatchCap]{};
+size_t          g_kbd_head = 0;
+size_t          g_kbd_count = 0;
+abi::InputEvent g_mouse_batch[kInputBatchCap]{};
+size_t          g_mouse_head = 0;
+size_t          g_mouse_count = 0;
+
+SDL_Scancode translate_krnl_scancode(const abi::InputEvent& ev) {
+    // Map PS/2 Set-1 scancodes to USB HID Usage Page 0x07 (SDL2 SDL_SCANCODE_*).
+    switch (ev.code) {
+    case 1:   return 41;  // ESCAPE
+    case 2:   return 30;  case 3:  return 31;  case 4:  return 32;  case 5:  return 33;  // 1..4
+    case 6:   return 34;  case 7:  return 35;  case 8:  return 36;  case 9:  return 37;  // 5..8
+    case 10:  return 38;  case 11: return 39;  case 12: return 45;  case 13: return 46;  // 9, 0, -, =
+    case 14:  return 42;  // BACKSPACE
+    case 15:  return 43;  // TAB
+    case 16:  return 20;  case 17: return 26;  case 18: return 8;   case 19: return 21;  // q, w, e, r
+    case 20:  return 23;  case 21: return 28;  case 22: return 24;  case 23: return 12;  // t, y, u, i
+    case 24:  return 18;  case 25: return 19;  case 26: return 47;  case 27: return 48;  // o, p, [, ]
+    case 28:  return 40;  // RETURN
+    case 29:  return 224; // LCTRL
+    case 30:  return 4;   case 31: return 22;  case 32: return 7;   case 33: return 9;   // a, s, d, f
+    case 34:  return 10;  case 35: return 11;  case 36: return 13;  case 37: return 14;  // g, h, j, k
+    case 38:  return 15;  case 39: return 51;  case 40: return 52;  case 41: return 53;  // l, ;, ', `
+    case 42:  return 225; // LSHIFT
+    case 43:  return 49;  // BACKSLASH
+    case 44:  return 29;  case 45: return 27;  case 46: return 6;   case 47: return 25;  // z, x, c, v
+    case 48:  return 5;   case 49: return 17;  case 50: return 16;  case 51: return 54;  // b, n, m, ,
+    case 52:  return 55;  case 53: return 56;  // ., /
+    case 54:  return 229; // RSHIFT
+    case 55:  return 85;  // KP_MULTIPLY
+    case 56:  return 226; // LALT
+    case 57:  return 44;  // SPACE
+    case 58:  return 57;  // CAPSLOCK
+    case 59:  return 58;  case 60: return 59;  case 61: return 60;  case 62: return 61;  // F1..F4
+    case 63:  return 62;  case 64: return 63;  case 65: return 64;  case 66: return 65;  // F5..F8
+    case 67:  return 66;  case 68: return 67;  // F9, F10
+    case 71:  return 74;  // HOME
+    case 72:  return 82;  // UP
+    case 73:  return 75;  // PAGEUP
+    case 74:  return 86;  // KP_MINUS
+    case 75:  return 80;  // LEFT
+    case 77:  return 79;  // RIGHT
+    case 78:  return 87;  // KP_PLUS
+    case 79:  return 77;  // END
+    case 80:  return 81;  // DOWN
+    case 81:  return 78;  // PAGEDOWN
+    case 82:  return 73;  // INSERT
+    case 83:  return 76;  // DELETE
+    case 87:  return 68;  // F11
+    case 88:  return 69;  // F12
+    default:  return 0;   // SDL_SCANCODE_UNKNOWN
+    }
+}
+
 SDL_Keycode translate_krnl_key(const abi::InputEvent& ev) {
     if (ev.ascii >= 0x20 && ev.ascii <= 0x7E) {
         if (ev.ascii >= 'A' && ev.ascii <= 'Z') return static_cast<SDL_Keycode>(ev.ascii - 'A' + 'a');
@@ -128,6 +184,8 @@ void SDL_Quit(void) {
     SDL_CloseAudio();
     if (g_kbd_fd >= 0)   { close(g_kbd_fd); g_kbd_fd = -1; }
     if (g_mouse_fd >= 0) { close(g_mouse_fd); g_mouse_fd = -1; }
+    g_kbd_head = g_kbd_count = 0;
+    g_mouse_head = g_mouse_count = 0;
     if (g_gl_ready)      { glDestroyContext(); g_gl_ready = false; }
 }
 
@@ -369,25 +427,38 @@ int SDL_PollEvent(SDL_Event* event) {
         if (g_mouse_fd < 0) g_mouse_fd = open("/dev/mouse", O_RDONLY);
     }
     if (g_kbd_fd >= 0) {
-        abi::InputEvent ev{};
-        if (read(g_kbd_fd, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev)) &&
-            ev.type == static_cast<uint16_t>(abi::InputEvType::kKey)) {
-            event->type = ev.value ? SDL_KEYDOWN : SDL_KEYUP;
-            event->key.type = event->type;
-            event->key.state = ev.value ? 1 : 0;
-            event->key.keysym.sym = translate_krnl_key(ev);
-            event->key.keysym.scancode = static_cast<SDL_Scancode>(ev.code);
-            Uint16 mod = 0;
-            if (ev.mods & abi::kModShift) mod |= 0x0001u;
-            if (ev.mods & abi::kModCtrl)  mod |= 0x0040u;
-            if (ev.mods & abi::kModAlt)   mod |= 0x0100u;
-            event->key.keysym.mod = mod;
-            return 1;
+        if (g_kbd_head >= g_kbd_count) {
+            const ssize_t n = read(g_kbd_fd, g_kbd_batch, sizeof(g_kbd_batch));
+            g_kbd_head = 0;
+            g_kbd_count = (n >= static_cast<ssize_t>(sizeof(abi::InputEvent)))
+                ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0;
+        }
+        while (g_kbd_head < g_kbd_count) {
+            const abi::InputEvent ev = g_kbd_batch[g_kbd_head++];
+            if (ev.type == static_cast<uint16_t>(abi::InputEvType::kKey)) {
+                event->type = ev.value ? SDL_KEYDOWN : SDL_KEYUP;
+                event->key.type = event->type;
+                event->key.state = ev.value ? 1 : 0;
+                event->key.keysym.sym = translate_krnl_key(ev);
+                event->key.keysym.scancode = translate_krnl_scancode(ev);
+                Uint16 mod = 0;
+                if (ev.mods & abi::kModShift) mod |= 0x0001u;
+                if (ev.mods & abi::kModCtrl)  mod |= 0x0040u;
+                if (ev.mods & abi::kModAlt)   mod |= 0x0100u;
+                event->key.keysym.mod = mod;
+                return 1;
+            }
         }
     }
     if (g_mouse_fd >= 0) {
-        abi::InputEvent ev{};
-        if (read(g_mouse_fd, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
+        if (g_mouse_head >= g_mouse_count) {
+            const ssize_t n = read(g_mouse_fd, g_mouse_batch, sizeof(g_mouse_batch));
+            g_mouse_head = 0;
+            g_mouse_count = (n >= static_cast<ssize_t>(sizeof(abi::InputEvent)))
+                ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0;
+        }
+        while (g_mouse_head < g_mouse_count) {
+            const abi::InputEvent ev = g_mouse_batch[g_mouse_head++];
             if (ev.type == static_cast<uint16_t>(abi::InputEvType::kBtn)) {
                 event->type = ev.value ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
                 event->button.type = event->type;
@@ -423,7 +494,7 @@ const char* SDL_GetScancodeName(SDL_Scancode /*scancode*/) { return ""; }
 int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained) {
     if (!desired) return -1;
     g_audio_spec = *desired;
-    g_audio_spec.freq = 48000;
+    g_audio_spec.freq = 44100;
     g_audio_spec.format = AUDIO_S16LSB;
     g_audio_spec.channels = 2;
     g_audio_spec.samples = 512;

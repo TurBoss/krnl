@@ -1125,10 +1125,10 @@ bool mga_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     return true;
 }
 
-inline uint32_t mga_3d_maccess(const MgaDev* m, bool use_z) {
+inline uint32_t mga_3d_maccess(const MgaDev* m, bool use_z, bool use_fog) {
     uint32_t ma = 0x00000002u; // PW32
     if (use_z && m->z_is_24s8 && mga_is_g400(m)) ma |= kMgaMaZWidth24;
-    if (m->fog_enabled) ma |= kMgaMaFogEn;
+    if (use_fog && m->fog_enabled) ma |= kMgaMaFogEn;
     return ma;
 }
 
@@ -1195,7 +1195,8 @@ void mga_hw_set_3d_state(FbDev* self, uint32_t state_flags,
     auto* m = reinterpret_cast<MgaDev*>(self);
     constexpr uint32_t kTexStateMask = abi::k3dStateTexFilterLin | abi::k3dStateTexClampU |
                                        abi::k3dStateTexClampV | abi::k3dStateTexMod2x |
-                                       abi::k3dStateTexAdd | abi::k3dStateTexMipmap;
+                                       abi::k3dStateTexAdd | abi::k3dStateTexMipmap |
+                                       abi::k3dStateBlendMul;
     if ((m->state_flags & kTexStateMask) != (state_flags & kTexStateMask)) {
         m->last_tex_off = 0xFFFFFFFFu; // Force TMU register reprogram on wrap/filter/env/mip change
     }
@@ -1248,20 +1249,22 @@ bool mga_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
                        uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                        const uint32_t* pixels) {
     auto* m = reinterpret_cast<MgaDev*>(self);
-    if (!pixels || w == 0 || h == 0 || tex_w < 32u || (tex_w & 31u) != 0u || tex_w > 2048u) return false;
-    if ((tex_vram_off & 31u) != 0u || w * h < 64u) return false;
-    if (x + w > tex_w || y + h > tex_h) return false;
+    if (!pixels || w == 0 || h == 0 || tex_w < 32u || (tex_w & 31u) != 0u || tex_w > 2048u || tex_h == 0u) return false;
+    if ((tex_vram_off & 31u) != 0u || static_cast<uint64_t>(w) * h < 16u) return false;
+    if (x > tex_w || w > tex_w - x || y > tex_h || h > tex_h - y) return false;
     if (static_cast<uint64_t>(tex_vram_off) + static_cast<uint64_t>(tex_h) * tex_w * 4u > m->base.vram_bytes) {
         return false;
     }
 
     mga_warp_suspend(m);
-    mga_apply_clip(m, tex_w, false);
     mga_wait_idle(self);
     const uintptr_t mmio = m->mmio;
     if (m->dma_enabled) w32(mmio, kMgaOpMode, 0x00000004u);
 
-    mga_fifo(mmio, 10);
+    mga_fifo(mmio, 13);
+    w32(mmio, kMgaCxBndry, ((tex_w - 1u) << 16) | 0u);
+    w32(mmio, kMgaYTop, 0u);
+    w32(mmio, kMgaYBot, (tex_h - 1u) * tex_w);
     w32(mmio, kMgaMAccess, 0x00000002u); // PW32
     w32(mmio, kMgaPitch, tex_w);
     w32(mmio, kMgaDstOrg, tex_vram_off);
@@ -1378,7 +1381,8 @@ bool mga_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
     mga_emit(m, kMgaAr3, start);
     mga_emit(m, kMgaFxBndry, ((dx + wm1) << 16) | (dx & 0xFFFFu));
     mga_emit(m, kMgaYDstLen | kMgaExec, (y_dst << 16) | (h & 0xFFFFu));
-    mga_wait_idle(self);
+    if (m->dma_enabled) mga_dma_flush(m);
+    else mga_mb();
     return true;
 }
 
@@ -1584,7 +1588,7 @@ bool mga_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
         mga_emit(m, kMgaDr3, clamp_zslope(dz_dy));
     }
 
-    mga_set_reg(m, m->last_maccess,     kMgaMAccess,    mga_3d_maccess(m, use_z));
+    mga_set_reg(m, m->last_maccess,     kMgaMAccess,    mga_3d_maccess(m, use_z, false));
     mga_apply_stencil(m);
     mga_set_reg(m, m->last_pitch,       kMgaPitch,      pitch_px);
     mga_set_reg(m, m->last_dst_off,     kMgaDstOrg,     dst_vram_off);
@@ -1807,7 +1811,7 @@ bool mga_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         mga_emit(m, kMgaDr3, clamp_zslope(dz_dy));
     }
 
-    mga_set_reg(m, m->last_maccess,     kMgaMAccess,    mga_3d_maccess(m, use_z));
+    mga_set_reg(m, m->last_maccess,     kMgaMAccess,    mga_3d_maccess(m, use_z, false));
     mga_apply_stencil(m);
     mga_set_reg(m, m->last_pitch,       kMgaPitch,      pitch_px);
     mga_set_reg(m, m->last_src_off,     kMgaSrcOrg,     dst_vram_off);
@@ -2194,7 +2198,8 @@ bool mga_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         }
         if (m->fog_enabled) mga_set_reg(m, m->last_fogcol, kMgaFogCol, m->fog_rgb);
         if (use_z) mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
-        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   mga_3d_maccess(m, use_z));
+        const bool use_fog = (pipe == kMgaWarpPipeT1F || pipe == kMgaWarpPipeT2F);
+        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   mga_3d_maccess(m, use_z, use_fog));
         mga_apply_stencil(m);
         mga_set_reg(m, m->last_pitch,     kMgaPitch,     pitch_px);
         mga_set_reg(m, m->last_src_off,   kMgaSrcOrg,    dst_vram_off);
@@ -2260,7 +2265,8 @@ bool mga_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_p
         }
         if (m->fog_enabled) mga_set_reg(m, m->last_fogcol, kMgaFogCol, m->fog_rgb);
         if (use_z) mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
-        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   mga_3d_maccess(m, use_z));
+        const bool use_fog = (pipe == kMgaWarpPipeT1F || pipe == kMgaWarpPipeT2F);
+        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   mga_3d_maccess(m, use_z, use_fog));
         mga_apply_stencil(m);
         mga_set_reg(m, m->last_pitch,     kMgaPitch,     pitch_px);
         mga_set_reg(m, m->last_src_off,   kMgaSrcOrg,    dst_vram_off);
@@ -2349,7 +2355,8 @@ bool mga_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitc
         mga_set_reg(m, m->last_tdual1,    kMgaTDualStage1, tdual1);
         if (m->fog_enabled) mga_set_reg(m, m->last_fogcol, kMgaFogCol, m->fog_rgb);
         if (use_z) mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
-        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   mga_3d_maccess(m, use_z));
+        const bool use_fog = (pipe == kMgaWarpPipeT1F || pipe == kMgaWarpPipeT2F);
+        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   mga_3d_maccess(m, use_z, use_fog));
         mga_apply_stencil(m);
         mga_set_reg(m, m->last_pitch,     kMgaPitch,     pitch_px);
         mga_set_reg(m, m->last_src_off,   kMgaSrcOrg,    dst_vram_off);
@@ -2424,7 +2431,8 @@ bool mga_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pi
         mga_set_reg(m, m->last_tdual1,    kMgaTDualStage1, tdual1);
         if (m->fog_enabled) mga_set_reg(m, m->last_fogcol, kMgaFogCol, m->fog_rgb);
         if (use_z) mga_set_reg(m, m->last_z_off, kMgaZOrg, z_vram_off);
-        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   mga_3d_maccess(m, use_z));
+        const bool use_fog = (pipe == kMgaWarpPipeT1F || pipe == kMgaWarpPipeT2F);
+        mga_set_reg(m, m->last_maccess,   kMgaMAccess,   mga_3d_maccess(m, use_z, use_fog));
         mga_apply_stencil(m);
         mga_set_reg(m, m->last_pitch,     kMgaPitch,     pitch_px);
         mga_set_reg(m, m->last_src_off,   kMgaSrcOrg,    dst_vram_off);

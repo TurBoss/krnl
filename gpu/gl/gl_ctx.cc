@@ -46,7 +46,7 @@ constexpr size_t kMaxBatchTris     = 256;
 constexpr size_t kVboArenaBytes    = 4u * 1024u * 1024u;
 #else
 constexpr size_t kGlShmBytes       = 4096u;
-constexpr size_t kMaxBatchTris     = 42;
+constexpr size_t kMaxBatchTris     = 30;
 constexpr size_t kVboArenaBytes    = 512u * 1024u;
 #endif
 constexpr size_t kGlCsBytes        = kGlShmBytes - 128u;
@@ -872,7 +872,7 @@ void submit_xform_tri(XformVert a, XformVert b, XformVert c) {
     GlContext& g = ctx();
     // Trivial reject: all 3 vertices outside the same frustum plane.
     if ((a.outcode & b.outcode & c.outcode) != 0u) return;
-    if (!g.color_mask_all) return;
+    if (!g.color_mask_all && !g.depth_test && !g.stencil_test) return;
     if (g.depth_test && g.depth_func == GL_NEVER) return;
     if (g.cull_en && g.cull_mode == CullMode::kNone) return;
 
@@ -1451,17 +1451,22 @@ void glSampleCoverage(GLclampf value, GLboolean invert) {
 }
 
 void glAlphaFunc(GLenum func, GLclampf ref) {
+    GlContext& g = ctx();
+    const float r = clamp01(ref);
+    if (g.alpha_func == func && g.alpha_ref == r) return;
     flush_tris();
-    ctx().alpha_func = func;
-    ctx().alpha_ref = clamp01(ref);
-    ctx().alpha_dirty = true;
-    ctx().state_dirty = true;
+    g.alpha_func = func;
+    g.alpha_ref = r;
+    g.alpha_dirty = true;
+    g.state_dirty = true;
 }
 
 void glDepthFunc(GLenum func) {
+    GlContext& g = ctx();
+    if (g.depth_func == func) return;
     flush_tris();
-    ctx().depth_func = func;
-    ctx().state_dirty = true;
+    g.depth_func = func;
+    g.state_dirty = true;
 }
 
 void glClearColor(GLclampf r, GLclampf g_c, GLclampf b, GLclampf /*a*/) {
@@ -1498,6 +1503,12 @@ static void ensure_z24s8() {
         g.z_is_24s8 = true;
         g.state_dirty = true;
         g.stencil_dirty = true;
+        cs_reserve(16u);
+        const uint32_t z24_s8 = (static_cast<uint32_t>(g.clear_stencil) << 24) | (g.clear_z24 & 0x00FFFFFFu);
+        cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClearDepthStencil, 4u));
+        cs_push(g.z_bo);
+        cs_push(z24_s8);
+        cs_push(3u);
     }
 }
 
@@ -1564,48 +1575,50 @@ void glClear(GLbitfield mask) {
     }
 }
 
+static void set_gl_cap(GLenum cap, bool en) {
+    GlContext& g = ctx();
+    auto apply = [&](bool& field, bool mark_state, bool mark_fog = false) {
+        if (field == en) return;
+        flush_tris();
+        field = en;
+        if (mark_state) g.state_dirty = true;
+        if (mark_fog) g.fog_dirty = true;
+    };
+    if (cap == GL_DEPTH_TEST)                 apply(g.depth_test, true);
+    else if (cap == GL_STENCIL_TEST) {
+        if (en) ensure_z24s8();
+        if (g.stencil_test == en) return;
+        flush_tris();
+        g.stencil_test = en;
+        g.state_dirty = true;
+        if (en) g.stencil_dirty = true;
+    }
+    else if (cap == GL_TEXTURE_2D)            apply(g.tex_units[g.active_tex_unit].tex_2d, false);
+    else if (cap == GL_CULL_FACE)             apply(g.cull_en, false);
+    else if (cap == GL_BLEND)                 apply(g.blend_en, true);
+    else if (cap == GL_SCISSOR_TEST)          apply(g.scissor_en, true);
+    else if (cap == GL_COLOR_SUM)             apply(g.color_sum_en, true);
+    else if (cap == GL_ALPHA_TEST)            apply(g.alpha_test, true);
+    else if (cap == GL_LIGHTING)              apply(g.lighting_en, false);
+    else if (cap == GL_COLOR_MATERIAL)        apply(g.color_mat_en, false);
+    else if (cap == GL_NORMALIZE)             apply(g.normalize_en, false);
+    else if (cap == GL_RESCALE_NORMAL)        apply(g.rescale_norm_en, false);
+    else if (cap == GL_FOG)                   apply(g.fog_en, false, true);
+    else if (cap == GL_MULTISAMPLE)           apply(g.multisample_en, false);
+    else if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE) apply(g.sample_cov_en, false);
+    else if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) {
+        apply(g.lights[cap - GL_LIGHT0].enabled, false);
+    }
+}
+
 void glEnable(GLenum cap) {
     if (dl_record(DlOp{DlOpKind::kEnable, cap, {}})) return;
-    flush_tris();
-    GlContext& g = ctx();
-    if (cap == GL_DEPTH_TEST)                 { g.depth_test = true; g.state_dirty = true; }
-    else if (cap == GL_STENCIL_TEST)          { ensure_z24s8(); g.stencil_test = true; g.state_dirty = true; g.stencil_dirty = true; }
-    else if (cap == GL_TEXTURE_2D)            { g.tex_units[g.active_tex_unit].tex_2d = true; }
-    else if (cap == GL_CULL_FACE)             { g.cull_en = true; }
-    else if (cap == GL_BLEND)                 { g.blend_en = true; g.state_dirty = true; }
-    else if (cap == GL_SCISSOR_TEST)          { g.scissor_en = true; g.state_dirty = true; }
-    else if (cap == GL_COLOR_SUM)             { g.color_sum_en = true; g.state_dirty = true; }
-    else if (cap == GL_ALPHA_TEST)            { g.alpha_test = true; g.state_dirty = true; }
-    else if (cap == GL_LIGHTING)              { g.lighting_en = true; }
-    else if (cap == GL_COLOR_MATERIAL)        { g.color_mat_en = true; }
-    else if (cap == GL_NORMALIZE)             { g.normalize_en = true; }
-    else if (cap == GL_RESCALE_NORMAL)        { g.rescale_norm_en = true; }
-    else if (cap == GL_FOG)                   { g.fog_en = true; g.fog_dirty = true; }
-    else if (cap == GL_MULTISAMPLE)           { g.multisample_en = true; }
-    else if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE) { g.sample_cov_en = true; }
-    else if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) { g.lights[cap - GL_LIGHT0].enabled = true; }
+    set_gl_cap(cap, true);
 }
 
 void glDisable(GLenum cap) {
     if (dl_record(DlOp{DlOpKind::kDisable, cap, {}})) return;
-    flush_tris();
-    GlContext& g = ctx();
-    if (cap == GL_DEPTH_TEST)                 { g.depth_test = false; g.state_dirty = true; }
-    else if (cap == GL_STENCIL_TEST)          { g.stencil_test = false; g.state_dirty = true; }
-    else if (cap == GL_TEXTURE_2D)            { g.tex_units[g.active_tex_unit].tex_2d = false; }
-    else if (cap == GL_CULL_FACE)             { g.cull_en = false; }
-    else if (cap == GL_BLEND)                 { g.blend_en = false; g.state_dirty = true; }
-    else if (cap == GL_SCISSOR_TEST)          { g.scissor_en = false; g.state_dirty = true; }
-    else if (cap == GL_COLOR_SUM)             { g.color_sum_en = false; g.state_dirty = true; }
-    else if (cap == GL_ALPHA_TEST)            { g.alpha_test = false; g.state_dirty = true; }
-    else if (cap == GL_LIGHTING)              { g.lighting_en = false; }
-    else if (cap == GL_COLOR_MATERIAL)        { g.color_mat_en = false; }
-    else if (cap == GL_NORMALIZE)             { g.normalize_en = false; }
-    else if (cap == GL_RESCALE_NORMAL)        { g.rescale_norm_en = false; }
-    else if (cap == GL_FOG)                   { g.fog_en = false; g.fog_dirty = true; }
-    else if (cap == GL_MULTISAMPLE)           { g.multisample_en = false; }
-    else if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE) { g.sample_cov_en = false; }
-    else if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) { g.lights[cap - GL_LIGHT0].enabled = false; }
+    set_gl_cap(cap, false);
 }
 
 GLboolean glIsEnabled(GLenum cap) {
@@ -1641,9 +1654,12 @@ void glCullFace(GLenum mode) {
 }
 
 void glDepthMask(GLboolean flag) {
+    GlContext& g = ctx();
+    const bool dw = (flag != GL_FALSE);
+    if (g.depth_write == dw) return;
     flush_tris();
-    ctx().depth_write = (flag != GL_FALSE);
-    ctx().state_dirty = true;
+    g.depth_write = dw;
+    g.state_dirty = true;
 }
 
 void glColorMask(GLboolean r, GLboolean g_c, GLboolean b, GLboolean a) {
@@ -2010,9 +2026,11 @@ void glDeleteTextures(GLsizei n, const GLuint* textures) {
 void glBindTexture(GLenum target, GLuint texture) {
     if (target != GL_TEXTURE_2D) return;
     if (dl_record(DlOp{DlOpKind::kBindTex, texture, {}})) return;
+    GlContext& g = ctx();
+    if (g.tex_units[g.active_tex_unit].bound_tex == texture) return;
     flush_tris();
-    ctx().tex_units[ctx().active_tex_unit].bound_tex = texture;
-    ctx().state_dirty = true;
+    g.tex_units[g.active_tex_unit].bound_tex = texture;
+    g.state_dirty = true;
 }
 
 void glTexParameteri(GLenum target, GLenum pname, GLint param) {
@@ -2396,8 +2414,19 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     if (!buffers || n <= 0) return;
     GlContext& g = ctx();
     for (GLsizei i = 0; i < n; ++i) {
-        if (buffers[i] > 0u && buffers[i] <= kMaxGlBuffers) {
-            g.buffers[buffers[i] - 1u].allocated = false;
+        const GLuint id = buffers[i];
+        if (id > 0u && id <= kMaxGlBuffers) {
+            g.buffers[id - 1u].allocated = false;
+            g.buffers[id - 1u].ptr = nullptr;
+            g.buffers[id - 1u].size = 0u;
+            if (g.bound_vbo == id) g.bound_vbo = 0u;
+            if (g.bound_ibo == id) g.bound_ibo = 0u;
+            if (g.va_pos_vbo == id) g.va_pos_vbo = 0u;
+            if (g.va_col_vbo == id) g.va_col_vbo = 0u;
+            if (g.va_norm_vbo == id) g.va_norm_vbo = 0u;
+            for (size_t u = 0u; u < kMaxTexUnits; ++u) {
+                if (g.tex_units[u].va_uv_vbo == id) g.tex_units[u].va_uv_vbo = 0u;
+            }
         }
     }
 }
@@ -2534,7 +2563,8 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
         : reinterpret_cast<const uint8_t*>(indices);
     if (!ibase) return;
     auto get_idx = [&](GLsizei i) -> GLint {
-        if (type == GL_UNSIGNED_INT) return static_cast<GLint>(reinterpret_cast<const uint32_t*>(ibase)[i]);
+        if (type == GL_UNSIGNED_BYTE) return static_cast<GLint>(ibase[i]);
+        if (type == GL_UNSIGNED_INT)  return static_cast<GLint>(reinterpret_cast<const uint32_t*>(ibase)[i]);
         return static_cast<GLint>(reinterpret_cast<const uint16_t*>(ibase)[i]);
     };
     if (mode == GL_LINES) {

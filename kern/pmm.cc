@@ -6,6 +6,18 @@
 
 namespace kern {
 
+void Pmm::lock() const {
+    while (__atomic_test_and_set(&lock_, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+        asm volatile("pause");
+#endif
+    }
+}
+
+void Pmm::unlock() const {
+    __atomic_clear(&lock_, __ATOMIC_RELEASE);
+}
+
 bool Pmm::is_free(size_t idx) const {
     return bitmap_ != nullptr && (bitmap_[idx / 32] & (1u << (idx % 32))) != 0;
 }
@@ -26,6 +38,7 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     total_usable_bytes_ = 0;
     bitmap_ = nullptr;
     refcnt_ = nullptr;
+    lock_ = 0;
 
     // Pass 1: discover usable physical address span.
     bool found = false;
@@ -94,9 +107,10 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
 }
 
 hal::PhysAddr Pmm::alloc_page() {
-    if (!bitmap_) return 0;
+    lock();
+    if (!bitmap_) { unlock(); return 0; }
     const size_t nwords = (managed_pages_ + 31) / 32;
-    if (nwords == 0) return 0;
+    if (nwords == 0) { unlock(); return 0; }
     size_t start = (next_hint_ < nwords) ? next_hint_ : 0;
     for (size_t pass = 0; pass < nwords; ++pass) {
         const size_t w = (start + pass < nwords) ? (start + pass) : (start + pass - nwords);
@@ -109,16 +123,21 @@ hal::PhysAddr Pmm::alloc_page() {
                 refcnt_[idx] = 1;
                 --free_pages_;
                 next_hint_ = w;
-                return base_addr_ + static_cast<hal::PhysAddr>(idx) * kPageSize;
+                const hal::PhysAddr pa = base_addr_ + static_cast<hal::PhysAddr>(idx) * kPageSize;
+                unlock();
+                return pa;
             }
         }
     }
+    unlock();
     return 0;
 }
 
 hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
-    if (!bitmap_ || num_pages == 0) return 0;
+    if (num_pages == 0) return 0;
     if (num_pages == 1) return alloc_page();
+    lock();
+    if (!bitmap_ || num_pages > managed_pages_) { unlock(); return 0; }
     size_t run = 0, start = 0;
     for (size_t idx = 0; idx < managed_pages_; ++idx) {
         if (is_free(idx)) {
@@ -130,17 +149,22 @@ hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages) {
                     refcnt_[start + k] = 1;
                 }
                 free_pages_ -= num_pages;
-                return base_addr_ + static_cast<hal::PhysAddr>(start) * kPageSize;
+                const hal::PhysAddr pa = base_addr_ + static_cast<hal::PhysAddr>(start) * kPageSize;
+                unlock();
+                return pa;
             }
         } else {
             run = 0;
         }
     }
+    unlock();
     return 0;
 }
 
 hal::PhysAddr Pmm::alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary) {
-    if (!bitmap_ || num_pages == 0) return 0;
+    if (num_pages == 0) return 0;
+    lock();
+    if (!bitmap_ || num_pages > managed_pages_) { unlock(); return 0; }
     const size_t total_bytes = num_pages * kPageSize;
     size_t run = 0, start = 0;
     for (size_t idx = 0; idx < managed_pages_; ++idx) {
@@ -165,12 +189,14 @@ hal::PhysAddr Pmm::alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa
                     refcnt_[start + k] = 1;
                 }
                 free_pages_ -= num_pages;
+                unlock();
                 return s_pa;
             }
         } else {
             run = 0;
         }
     }
+    unlock();
     return 0;
 }
 
@@ -180,42 +206,55 @@ void Pmm::free_contiguous(hal::PhysAddr pa, size_t num_pages) {
     }
 }
 
-void Pmm::retain_page(hal::PhysAddr pa) {
-    if (!bitmap_ || pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return;
+bool Pmm::retain_page(hal::PhysAddr pa) {
+    lock();
+    if (!bitmap_ || pa < base_addr_ || (pa & (kPageSize - 1)) != 0) { unlock(); return false; }
     uint64_t idx64 = (pa - base_addr_) >> kPageShift;
-    if (idx64 >= managed_pages_) return;
+    if (idx64 >= managed_pages_) { unlock(); return false; }
     size_t idx = static_cast<size_t>(idx64);
-    if (!is_free(idx) && refcnt_[idx] < 65535u) {
-        ++refcnt_[idx];
+    if (is_free(idx) || refcnt_[idx] >= 65535u) {
+        unlock();
+        return false;
     }
+    ++refcnt_[idx];
+    unlock();
+    return true;
 }
 
 uint16_t Pmm::ref_count(hal::PhysAddr pa) const {
-    if (!bitmap_ || pa < base_addr_ || (pa & (kPageSize - 1)) != 0) return 0;
+    lock();
+    if (!bitmap_ || pa < base_addr_ || (pa & (kPageSize - 1)) != 0) { unlock(); return 0; }
     uint64_t idx64 = (pa - base_addr_) >> kPageShift;
-    if (idx64 >= managed_pages_) return 0;
+    if (idx64 >= managed_pages_) { unlock(); return 0; }
     size_t idx = static_cast<size_t>(idx64);
-    return is_free(idx) ? 0 : refcnt_[idx];
+    const uint16_t rc = is_free(idx) ? 0 : refcnt_[idx];
+    unlock();
+    return rc;
 }
 
 void Pmm::free_page(hal::PhysAddr pa) {
+    lock();
     if (!bitmap_ || pa < base_addr_ || (pa & (kPageSize - 1)) != 0) {
+        unlock();
         return;
     }
     uint64_t idx64 = (pa - base_addr_) >> kPageShift;
     if (idx64 >= managed_pages_) {
+        unlock();
         return;
     }
     size_t idx = static_cast<size_t>(idx64);
     if (!is_free(idx)) {
         if (refcnt_[idx] > 1) {
             --refcnt_[idx];
+            unlock();
             return;
         }
         refcnt_[idx] = 0;
         set_free(idx);
         ++free_pages_;
     }
+    unlock();
 }
 
 } // namespace kern

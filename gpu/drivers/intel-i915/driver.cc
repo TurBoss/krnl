@@ -199,8 +199,8 @@ constexpr uint32_t kPsTTex1    = 1u;
 constexpr uint32_t kPsTDiffuse = 8u;
 constexpr uint32_t kPsTFogW    = 10u;
 
-constexpr uint32_t kPsOpMov    = 0x01u;
-constexpr uint32_t kPsOpAdd    = 0x02u;
+constexpr uint32_t kPsOpAdd    = 0x01u;
+constexpr uint32_t kPsOpMov    = 0x02u;
 constexpr uint32_t kPsOpMul    = 0x03u;
 constexpr uint32_t kPsOpMad    = 0x04u;
 constexpr uint32_t kPsOpTexld  = 0x15u;
@@ -210,7 +210,7 @@ constexpr uint32_t kPsSwizX    = 0u;
 constexpr uint32_t kPsSwizY    = 1u;
 constexpr uint32_t kPsSwizZ    = 2u;
 constexpr uint32_t kPsSwizW    = 3u;
-constexpr uint32_t kPsSwizZero = 4u;
+constexpr uint32_t kPsSwizZero = 6u;
 constexpr uint32_t kPsNegate   = 8u;
 
 constexpr uint32_t kPsMaskRgb  = 0x7u;
@@ -255,13 +255,16 @@ struct I915Dev {
     uint8_t      irq = 0;
     bool         irq_claimed = false;
 
-    // Primary Ring Buffer (PRB0) + HWS page + DMA cursor
+    // Primary Ring Buffer (PRB0 in GTT/GMADR) + HWS page + DMA cursor
     bool         ring_ready = false;
     uintptr_t    dma_va = 0;
     uint32_t     dma_pa = 0;
+    uintptr_t    ring_va = 0;
+    uint32_t     ring_gtt_off = 0;
     uint32_t     ring_tail = 0; // Byte offset into 32 KiB ring (always 4-byte aligned, 8-byte on commit)
     uint32_t     fence_seq = 0;
     uint32_t     ring_reset_count = 0;
+    uint8_t      last_engine = 0; // 0=flushed, 1=2D blitter, 2=3D pipeline
 
     // Display & HW Cursor state
     uint32_t     scanout_vram_off = 0;
@@ -315,7 +318,7 @@ inline bool is_g33_or_pnv(I915Gen gen) {
 
 // --- Primary Ring Buffer (PRB0) Management ---
 void i915_ring_reset(I915Dev* d) {
-    if (!d->dma_va) return;
+    if (!d->dma_va || !d->ring_va) return;
     const uintptr_t mmio = d->mmio;
     ++d->ring_reset_count;
 
@@ -329,12 +332,12 @@ void i915_ring_reset(I915Dev* d) {
     w32(mmio, kRegPrb0Ctl, 0u);
     w32(mmio, kRegPrb0Head, 0u);
     w32(mmio, kRegPrb0Tail, 0u);
-    auto* rb = reinterpret_cast<uint32_t*>(d->dma_va);
+    auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     for (uint32_t i = 0; i < kRingDwords; ++i) rb[i] = 0u;
     i915_mb();
 
     w32(mmio, kRegHwsPga, (d->dma_pa + kHwsOffset) & ~0xFFFu);
-    w32(mmio, kRegPrb0Start, d->dma_pa & ~0xFFFu);
+    w32(mmio, kRegPrb0Start, d->ring_gtt_off & ~0xFFFu);
     w32(mmio, kRegPrb0Head, 0u);
     w32(mmio, kRegPrb0Tail, 0u);
     // PRB0_CTL: bits 20:12 = (ring_pages - 1) << 12 = (8 - 1) << 12 = 0x7000, bit 0 = RING_VALID
@@ -343,6 +346,7 @@ void i915_ring_reset(I915Dev* d) {
 
     d->ring_tail = 0u;
     d->last_ps_key = 0xFFFFFFFFu;
+    d->last_engine = 0u;
     if (d->irq_claimed) {
         w32(mmio, kRegIir, kIrqUserInterrupt);
         w32(mmio, kRegHwstam, ~kIrqUserInterrupt);
@@ -352,9 +356,11 @@ void i915_ring_reset(I915Dev* d) {
 }
 
 bool i915_ring_init(I915Dev* d) {
-    if (!d->dma_va || !d->dma_pa) return false;
+    if (!d->dma_va || !d->dma_pa || !d->ring_va) return false;
     auto* z = reinterpret_cast<uint8_t*>(d->dma_va);
     for (uint32_t i = 0; i < kDmaTotalBytes; ++i) z[i] = 0u;
+    auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
+    for (uint32_t i = 0; i < kRingDwords; ++i) rb[i] = 0u;
     i915_mb();
 
     const uintptr_t mmio = d->mmio;
@@ -362,7 +368,7 @@ bool i915_ring_init(I915Dev* d) {
     w32(mmio, kRegPrb0Head, 0u);
     w32(mmio, kRegPrb0Tail, 0u);
     w32(mmio, kRegHwsPga, (d->dma_pa + kHwsOffset) & ~0xFFFu);
-    w32(mmio, kRegPrb0Start, d->dma_pa & ~0xFFFu);
+    w32(mmio, kRegPrb0Start, d->ring_gtt_off & ~0xFFFu);
     w32(mmio, kRegPrb0Ctl, ((kRingBytes - 4096u) & 0x001FF000u) | kPrb0CtlValid);
     w32(mmio, kRegMiMode, kMiModeMaskStopRing); // Ensure ring is running
 
@@ -378,6 +384,7 @@ bool i915_ring_init(I915Dev* d) {
 
     d->ring_tail = 0u;
     d->fence_seq = 0u;
+    d->last_engine = 0u;
     d->ring_ready = true;
     return true;
 }
@@ -401,7 +408,7 @@ bool i915_ring_wait_space(I915Dev* d, uint32_t need_dwords) {
 }
 
 inline void i915_ring_emit(I915Dev* d, uint32_t dw) {
-    auto* rb = reinterpret_cast<volatile uint32_t*>(d->dma_va);
+    auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     rb[d->ring_tail >> 2] = abi::cpu_to_le32(dw);
     d->ring_tail = (d->ring_tail + 4u) & kRingMask;
 }
@@ -433,18 +440,17 @@ void i915_wait_idle(FbDev* self) {
         i915_ring_emit(d, kMiUserInterrupt);
     }
     i915_ring_commit(d);
+    d->last_engine = 0u;
 
     auto* hws = reinterpret_cast<volatile uint32_t*>(d->dma_va + kHwsOffset);
     const uintptr_t mmio = d->mmio;
-    const uint32_t expected_tail = d->ring_tail & kRingMask;
 
-    // Fast micro-poll first
+    // Fast micro-poll first (wait for HWS fence retirement, not just ring fetch)
     const uint32_t fast_spins = (d->irq_claimed && d->ring) ? 256u : 400000u;
     for (uint32_t spin = 0; spin < fast_spins; ++spin) {
         i915_mb();
         const uint32_t hws_seq = abi::le32_to_cpu(hws[kHwsFenceIdx]);
-        const uint32_t head = r32(mmio, kRegPrb0Head) & kRingMask;
-        if (static_cast<int32_t>(hws_seq - seq) >= 0 || head == expected_tail) {
+        if (static_cast<int32_t>(hws_seq - seq) >= 0) {
             if (d->irq_claimed) {
                 const uint32_t iir = r32(mmio, kRegIir);
                 if (iir & kIrqUserInterrupt) w32(mmio, kRegIir, kIrqUserInterrupt);
@@ -461,8 +467,7 @@ void i915_wait_idle(FbDev* self) {
             if (iir & kIrqUserInterrupt) w32(mmio, kRegIir, kIrqUserInterrupt);
             i915_mb();
             const uint32_t hws_seq = abi::le32_to_cpu(hws[kHwsFenceIdx]);
-            const uint32_t head = r32(mmio, kRegPrb0Head) & kRingMask;
-            if (static_cast<int32_t>(hws_seq - seq) >= 0 || head == expected_tail) return;
+            if (static_cast<int32_t>(hws_seq - seq) >= 0) return;
         }
     }
 
@@ -470,8 +475,7 @@ void i915_wait_idle(FbDev* self) {
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
         i915_mb();
         const uint32_t hws_seq = abi::le32_to_cpu(hws[kHwsFenceIdx]);
-        const uint32_t head = r32(mmio, kRegPrb0Head) & kRingMask;
-        if (static_cast<int32_t>(hws_seq - seq) >= 0 || head == expected_tail) return;
+        if (static_cast<int32_t>(hws_seq - seq) >= 0) return;
     }
 
     i915_ring_reset(d);
@@ -480,6 +484,11 @@ void i915_wait_idle(FbDev* self) {
 // --- KMS Display Modesetting, Page Flip & VBLANK ---
 bool i915_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<I915Dev*>(self);
+    if (d->ring_ready && d->last_engine != 0u && i915_ring_wait_space(d, 4u)) {
+        i915_ring_emit(d, kMiFlush);
+        i915_ring_commit(d);
+        d->last_engine = 0u;
+    }
     const uintptr_t mmio = d->mmio;
     if (vsync && (r32(mmio, kRegPipeAConf) & kPipeConfEnable) != 0u) {
         // Clear sticky VBLANK status bit in PIPEASTAT, then wait for next VBLANK.
@@ -526,7 +535,7 @@ bool i915_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
 
     // 2. Program DPLL A & FPA0/FPA1 for target VESA dot clock (96 MHz DREFCLK, P2 = /10).
     const uint32_t fp = (d->gen == I915Gen::kPnv)
-        ? (((1u << (m->pnv_n & 7u)) << 16) | (m->pnv_m2 & 0x3Fu))
+        ? (((1u << (m->pnv_n & 7u)) << 16) | (m->pnv_m2 & 0xFFu))
         : (((m->n & 0x3Fu) << 16) | ((m->m1 & 0x3Fu) << 8) | (m->m2 & 0x3Fu));
     const uint32_t p1_bits = (1u << ((m->p1 - 1u) & 7u)) << 16;
     const uint32_t dpll = kDpllVcoEnable | kDpllVgaModeDis | kDpllModeDacSerial | p1_bits;
@@ -588,9 +597,9 @@ uint32_t i915_cursor_hw_base(const I915Dev* d) {
 
 bool i915_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
     auto* d = reinterpret_cast<I915Dev*>(self);
-    if (!argb64x64 || !d->base.pixels || d->base.vram_bytes < 32768u) return false;
+    if (!argb64x64 || !d->base.pixels || d->cursor_vram_off == 0u) return false;
 
-    const uint32_t cur_vram = static_cast<uint32_t>((d->base.vram_bytes - 16384u) & ~0xFFFu);
+    const uint32_t cur_vram = d->cursor_vram_off;
     auto* dst_vram = reinterpret_cast<volatile uint32_t*>(
         reinterpret_cast<volatile uint8_t*>(d->base.pixels) + cur_vram);
     auto* dst_dma = d->dma_va
@@ -657,6 +666,7 @@ bool i915_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     }
 
     if (!i915_ring_wait_space(d, 8u)) return false;
+    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
     i915_ring_emit(d, kXyColorBlt | kBltWriteRgb | kBltWriteAlpha | 4u);
     i915_ring_emit(d, kBltDepth32 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
     i915_ring_emit(d, (y << 16) | (x & 0xFFFFu));
@@ -664,6 +674,7 @@ bool i915_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     i915_ring_emit(d, dst_vram_off);
     i915_ring_emit(d, rgb);
     i915_ring_commit(d);
+    d->last_engine = 1u;
     return true;
 }
 
@@ -681,6 +692,7 @@ bool i915_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
     }
 
     if (!i915_ring_wait_space(d, 10u)) return false;
+    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
     i915_ring_emit(d, kXySrcCopyBlt | kBltWriteRgb | kBltWriteAlpha | 6u);
     i915_ring_emit(d, kBltDepth32 | (0xCCu << 16) | (pitch_bytes & 0xFFFFu));
     i915_ring_emit(d, (dy << 16) | (dx & 0xFFFFu));
@@ -690,6 +702,7 @@ bool i915_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
     i915_ring_emit(d, pitch_bytes & 0xFFFFu);
     i915_ring_emit(d, src_vram_off);
     i915_ring_commit(d);
+    d->last_engine = 1u;
     return true;
 }
 
@@ -720,7 +733,8 @@ bool i915_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
         const uint32_t payload_bytes = band_h * hw_row_bytes;
         const uint32_t data_dwords = ((payload_bytes + 7u) & ~7u) >> 2; // QWORD-aligned immediate data
         const uint32_t total_dwords = 7u + data_dwords;
-        if (!i915_ring_wait_space(d, total_dwords + 2u)) return false;
+        if (!i915_ring_wait_space(d, total_dwords + 4u)) return false;
+        if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
 
         i915_ring_emit(d, kXyMonoSrcCopyImm | kBltWriteRgb | kBltWriteAlpha | ((5u + data_dwords) & 0xFFu));
         i915_ring_emit(d, kBltDepth32 | (0xCCu << 16) | (pitch_bytes & 0xFFFFu));
@@ -758,6 +772,7 @@ bool i915_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
             ++emitted_dw;
         }
         i915_ring_commit(d);
+        d->last_engine = 1u;
         row += band_h;
     }
     return true;
@@ -774,6 +789,7 @@ bool i915_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     }
 
     if (!i915_ring_wait_space(d, 8u)) return false;
+    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
     const uint32_t fill_val = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
     i915_ring_emit(d, kXyColorBlt | 4u);
     i915_ring_emit(d, kBltDepth16 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
@@ -782,6 +798,7 @@ bool i915_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     i915_ring_emit(d, z_vram_off);
     i915_ring_emit(d, fill_val);
     i915_ring_commit(d);
+    d->last_engine = 1u;
     return true;
 }
 
@@ -801,6 +818,7 @@ bool i915_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     if (ch_mask == 0u) return true;
 
     if (!i915_ring_wait_space(d, 8u)) return false;
+    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
     i915_ring_emit(d, kXyColorBlt | ch_mask | 4u);
     i915_ring_emit(d, kBltDepth32 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
     i915_ring_emit(d, 0u);
@@ -808,6 +826,7 @@ bool i915_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     i915_ring_emit(d, z_vram_off);
     i915_ring_emit(d, z24_s8);
     i915_ring_commit(d);
+    d->last_engine = 1u;
     return true;
 }
 
@@ -914,7 +933,7 @@ struct PsBuilder {
     uint32_t insn_count = 0u;
 
     void emit_dcl_t(uint32_t t_nr, uint32_t chan_mask) {
-        const uint32_t dw0 = (kPsOpDcl << 24) | (kPsRegT << 21) | ((t_nr & 0x1Fu) << 16) | ((chan_mask & 0xFu) << 14);
+        const uint32_t dw0 = (kPsOpDcl << 24) | (kPsRegT << 19) | ((t_nr & 0x1Fu) << 14) | ((chan_mask & 0xFu) << 10);
         dwords[insn_count * 3u + 0u] = dw0;
         dwords[insn_count * 3u + 1u] = 0u;
         dwords[insn_count * 3u + 2u] = 0u;
@@ -922,8 +941,8 @@ struct PsBuilder {
     }
 
     void emit_dcl_s(uint32_t s_nr) {
-        // D0_SAMPLE_TYPE_2D = 0 << 14
-        const uint32_t dw0 = (kPsOpDcl << 24) | (kPsRegS << 21) | ((s_nr & 0x1Fu) << 16);
+        // D0_SAMPLE_TYPE_2D = 0 << 22
+        const uint32_t dw0 = (kPsOpDcl << 24) | (kPsRegS << 19) | ((s_nr & 0x1Fu) << 14);
         dwords[insn_count * 3u + 0u] = dw0;
         dwords[insn_count * 3u + 1u] = 0u;
         dwords[insn_count * 3u + 2u] = 0u;
@@ -931,8 +950,8 @@ struct PsBuilder {
     }
 
     void emit_texld(uint32_t dst_type, uint32_t dst_nr, uint32_t s_nr, uint32_t t_nr) {
-        const uint32_t dw0 = (kPsOpTexld << 24) | ((dst_type & 7u) << 21) | ((dst_nr & 0x1Fu) << 16) | ((s_nr & 0xFu) << 2);
-        const uint32_t dw1 = (kPsRegT << 28) | ((t_nr & 0xFu) << 24);
+        const uint32_t dw0 = (kPsOpTexld << 24) | ((dst_type & 7u) << 19) | ((dst_nr & 0x1Fu) << 14) | (s_nr & 0xFu);
+        const uint32_t dw1 = ((kPsRegT & 7u) << 29) | ((t_nr & 0x1Fu) << 24);
         dwords[insn_count * 3u + 0u] = dw0;
         dwords[insn_count * 3u + 1u] = dw1;
         dwords[insn_count * 3u + 2u] = 0u;
@@ -944,10 +963,10 @@ struct PsBuilder {
         const uint32_t dw0 = (op << 24) |
                              (sat ? (1u << 22) : 0u) |
                              ((dst_type & 7u) << 19) |
-                             ((dst_nr & 0xFu) << 15) |
-                             ((mask & 0xFu) << 11) |
-                             ((s0.type & 7u) << 5) |
-                             (s0.nr & 0x1Fu);
+                             ((dst_nr & 0x1Fu) << 14) |
+                             ((mask & 0xFu) << 10) |
+                             ((s0.type & 7u) << 7) |
+                             ((s0.nr & 0x1Fu) << 2);
         const uint32_t dw1 = ((s0.x & 0xFu) << 28) |
                              ((s0.y & 0xFu) << 24) |
                              ((s0.z & 0xFu) << 20) |
@@ -1195,6 +1214,11 @@ void i915_emit_3d_pipeline(I915Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t h = d->base.height ? d->base.height : 768u;
     const uint32_t st = d->state_flags;
 
+    if (d->last_engine == 1u) {
+        i915_ring_emit(d, kMiFlush);
+    }
+    d->last_engine = 2u;
+
     // 1. Color & Depth Buffer Info
     i915_ring_emit(d, k3dCmdBufInfo);
     i915_ring_emit(d, kBuf3dIdColorBack | (color_pitch_bytes & 0x3FFCu));
@@ -1375,9 +1399,10 @@ bool i915_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
     while (done < tri_count) {
         const uint32_t batch = (tri_count - done > max_tris_per_chunk) ? max_tris_per_chunk : (tri_count - done);
         const uint32_t vtx_total_dw = batch * 3u * vtx_dwords;
+        const uint32_t resets_before = d->ring_reset_count;
         if (!i915_ring_wait_space(d, 112u + vtx_total_dw)) return false;
 
-        if (done == 0u) {
+        if (done == 0u || d->ring_reset_count != resets_before) {
             i915_emit_3d_pipeline(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                                   1u, fog, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u);
         }
@@ -1427,9 +1452,10 @@ bool i915_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pit
     while (done < tri_count) {
         const uint32_t batch = (tri_count - done > max_tris_per_chunk) ? max_tris_per_chunk : (tri_count - done);
         const uint32_t vtx_total_dw = batch * 3u * vtx_dwords;
+        const uint32_t resets_before = d->ring_reset_count;
         if (!i915_ring_wait_space(d, 128u + vtx_total_dw)) return false;
 
-        if (done == 0u) {
+        if (done == 0u || d->ring_reset_count != resets_before) {
             i915_emit_3d_pipeline(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                                   2u, fog, tex0_vram_off, tex0_w, tex0_h,
                                   tex1_vram_off, tex1_w, tex1_h, tex1_flags);
@@ -1476,9 +1502,10 @@ bool i915_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     while (done < tri_count) {
         const uint32_t batch = (tri_count - done > max_tris_per_chunk) ? max_tris_per_chunk : (tri_count - done);
         const uint32_t vtx_total_dw = batch * 3u * vtx_dwords;
+        const uint32_t resets_before = d->ring_reset_count;
         if (!i915_ring_wait_space(d, 112u + vtx_total_dw)) return false;
 
-        if (done == 0u) {
+        if (done == 0u || d->ring_reset_count != resets_before) {
             i915_emit_3d_pipeline(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                                   1u, true, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u);
         }
@@ -1516,9 +1543,10 @@ bool i915_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t p
     while (done < tri_count) {
         const uint32_t batch = (tri_count - done > max_tris_per_chunk) ? max_tris_per_chunk : (tri_count - done);
         const uint32_t vtx_total_dw = batch * 3u * vtx_dwords;
+        const uint32_t resets_before = d->ring_reset_count;
         if (!i915_ring_wait_space(d, 128u + vtx_total_dw)) return false;
 
-        if (done == 0u) {
+        if (done == 0u || d->ring_reset_count != resets_before) {
             i915_emit_3d_pipeline(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                                   2u, true, tex0_vram_off, tex0_w, tex0_h,
                                   tex1_vram_off, tex1_w, tex1_h, tex1_flags);
@@ -1576,8 +1604,11 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     const char* name = i915_chip_name(pinfo.device, &d.gen);
 
-    // Mapped linear GMADR graphics aperture (up to 32 MiB mapped by kernel)
+    // Mapped linear GMADR graphics aperture (up to 32 MiB mapped by kernel).
+    // Reserve top 48 KiB: 16 KiB HW cursor at [vram-16K..vram) and 32 KiB PRB0 ring at [vram-48K..vram-16K).
     constexpr size_t kDefaultVramBytes = 32u * 1024u * 1024u;
+    constexpr size_t kCursorReserveBytes = 16384u;
+    constexpr size_t kTailReserveBytes = kRingBytes + kCursorReserveBytes; // 48 KiB
 
     d.base.name        = name;
     d.base.hw_present  = true;
@@ -1589,7 +1620,10 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_stencil  = true;
     d.base.hw_cursor   = true;
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
-    d.base.vram_bytes  = kDefaultVramBytes;
+    d.cursor_vram_off  = static_cast<uint32_t>(kDefaultVramBytes - kCursorReserveBytes);
+    d.ring_gtt_off     = static_cast<uint32_t>(kDefaultVramBytes - kTailReserveBytes);
+    d.ring_va          = static_cast<uintptr_t>(pinfo.mmio_va) + d.ring_gtt_off;
+    d.base.vram_bytes  = kDefaultVramBytes - kTailReserveBytes;
 
     d.base.hw_fill_rect            = i915_hw_fill_rect;
     d.base.hw_blit_2d              = i915_hw_blit_2d;

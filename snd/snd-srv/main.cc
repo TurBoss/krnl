@@ -67,6 +67,7 @@ int32_t write_pcm_scaled(CardState& c, abi::IoRing& ring, const void* data, uint
     if (bytes == 0) return 0;
     const uint32_t frame_bytes = static_cast<uint32_t>(c.channels) * (c.bits / 8u);
     const uint32_t frames = (frame_bytes > 0) ? (bytes / frame_bytes) : 0u;
+    const bool has_hw_mixer = (c.drv && c.drv->set_volume != nullptr);
 
     alignas(4) int16_t scaled[2048];
     uint32_t off = 0;
@@ -75,14 +76,22 @@ int32_t write_pcm_scaled(CardState& c, abi::IoRing& ring, const void* data, uint
         if (chunk > sizeof(scaled)) chunk = sizeof(scaled);
         const auto* src = reinterpret_cast<const uint8_t*>(data) + off;
         if (c.bits == 16) {
-            const uint32_t samples = chunk / 2u;
-            for (uint32_t i = 0; i < samples; ++i) {
-                const int16_t s = static_cast<int16_t>(
-                    static_cast<uint16_t>(src[i * 2u]) | (static_cast<uint16_t>(src[i * 2u + 1u]) << 8));
-                scaled[i] = c.mute ? 0 : static_cast<int16_t>((static_cast<int32_t>(s) * c.volume) / 100);
-            }
-            if (c.drv && c.drv->write_pcm) {
-                (void)c.drv->write_pcm(c.drv, ring, scaled, chunk);
+            chunk &= ~uint32_t(1u);
+            if (chunk == 0u) break;
+            if (!c.mute && (has_hw_mixer || c.volume >= 100u)) {
+                if (c.drv && c.drv->write_pcm) {
+                    (void)c.drv->write_pcm(c.drv, ring, src, chunk);
+                }
+            } else {
+                const uint32_t samples = chunk / 2u;
+                for (uint32_t i = 0; i < samples; ++i) {
+                    const int16_t s = static_cast<int16_t>(
+                        static_cast<uint16_t>(src[i * 2u]) | (static_cast<uint16_t>(src[i * 2u + 1u]) << 8));
+                    scaled[i] = c.mute ? 0 : static_cast<int16_t>((static_cast<int32_t>(s) * c.volume) / 100);
+                }
+                if (c.drv && c.drv->write_pcm) {
+                    (void)c.drv->write_pcm(c.drv, ring, scaled, chunk);
+                }
             }
         } else if (c.drv && c.drv->write_pcm) {
             (void)c.drv->write_pcm(c.drv, ring, src, chunk);
@@ -96,6 +105,7 @@ int32_t write_pcm_scaled(CardState& c, abi::IoRing& ring, const void* data, uint
 
 void play_synth_tone(CardState& c, abi::IoRing& ring, uint32_t freq_hz, uint32_t dur_ms) {
     if (freq_hz < 20u) freq_hz = 440u;
+    if (freq_hz > 24000u) freq_hz = 24000u;
     if (dur_ms == 0u) dur_ms = 20u;
     if (dur_ms > 2000u) dur_ms = 2000u;
     const uint32_t rate = c.sample_rate ? c.sample_rate : 48000u;
@@ -247,7 +257,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (starts_with(buf, msg.len, "rate ")) {
                     size_t pos = 5;
                     const uint32_t rt = parse_dec(buf, msg.len, pos);
-                    if (rt >= 8000u && rt <= 96000u) c.sample_rate = rt;
+                    if (rt >= 8000u && rt <= 96000u) {
+                        c.sample_rate = rt;
+                        if (c.drv) c.drv->sample_rate = rt;
+                    }
                     reply_code = static_cast<int32_t>(msg.len);
                 } else {
                     reply_code = abi::kErrInval;

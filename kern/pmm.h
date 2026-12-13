@@ -26,7 +26,7 @@ public:
     hal::PhysAddr alloc_contiguous(size_t num_pages);
     hal::PhysAddr alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary = 0);
     void free_contiguous(hal::PhysAddr pa, size_t num_pages);
-    void retain_page(hal::PhysAddr pa);
+    bool retain_page(hal::PhysAddr pa);
     uint16_t ref_count(hal::PhysAddr pa) const;
     void free_page(hal::PhysAddr pa);
 
@@ -35,6 +35,8 @@ public:
     size_t managed_pages() const { return managed_pages_; }
 
 private:
+    void lock() const;
+    void unlock() const;
     bool is_free(size_t idx) const;
     void set_free(size_t idx);
     void set_used(size_t idx);
@@ -46,6 +48,7 @@ private:
     uint64_t total_usable_bytes_ = 0;
     uint32_t* bitmap_ = nullptr;
     uint16_t* refcnt_ = nullptr;
+    mutable uint8_t lock_ = 0;
 };
 
 } // namespace kern

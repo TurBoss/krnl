@@ -55,11 +55,13 @@ constexpr uint32_t kDescOwn       = 1u << 31; // Owned by NIC
 constexpr uint32_t kDescEor       = 1u << 30; // End of Ring
 constexpr uint32_t kDescFs        = 1u << 29; // First Segment (TX)
 constexpr uint32_t kDescLs        = 1u << 28; // Last Segment (TX)
+constexpr uint32_t kDescRxRes     = 1u << 21; // Receive Error Summary (RX)
+constexpr uint32_t kDescRxCrc     = 1u << 19; // CRC Error (RX)
 constexpr uint32_t kDescLenMask   = 0x3FFFu;
 
 constexpr uint32_t kRingSize      = 8u;
 constexpr uint32_t kRxBufStride   = 1536u;
-constexpr uint32_t kTxBufOff      = 0x3000u; // After 8 * 1536 = 12288 (0x3000) bytes of RX buffers
+constexpr uint32_t kTxBufStride   = 1536u;
 
 struct alignas(16) RtlDesc {
     uint32_t opts1;
@@ -77,6 +79,8 @@ struct Rtl8111Dev {
     uint64_t  txq_pa = 0;
     uintptr_t pkt_va = 0;
     uint64_t  pkt_pa = 0;
+    uintptr_t tx_pkt_va = 0;
+    uint64_t  tx_pkt_pa = 0;
     uint32_t  tx_cur = 0;
     uint32_t  rx_cur = 0;
 };
@@ -105,15 +109,19 @@ inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
     nic_mb();
 }
 
-void rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len) {
+bool rtl_wait_tx_slot(volatile RtlDesc* txd, uint32_t idx) {
+    for (uint32_t spin = 0; spin < 100000u; ++spin) {
+        if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) return true;
+        nic_mb();
+    }
+    return (abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u;
+}
+
+bool rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len) {
     auto* txd = reinterpret_cast<volatile RtlDesc*>(d->txq_va);
     const uint32_t idx = d->tx_cur;
     const uint32_t eor = (idx + 1u == kRingSize) ? kDescEor : 0u;
-    // Wait briefly if previous TX on this slot is still in flight.
-    for (uint32_t spin = 0; spin < 100000u; ++spin) {
-        if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) break;
-        nic_mb();
-    }
+    if (!rtl_wait_tx_slot(txd, idx)) return false;
     txd[idx].addr  = abi::cpu_to_le64(buf_pa);
     txd[idx].opts2 = 0u;
     nic_mb();
@@ -126,17 +134,22 @@ void rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len) {
         if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) break;
         nic_mb();
     }
+    return true;
 }
 
 void rtl8111_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t frame_len) {
     auto* d = reinterpret_cast<Rtl8111Dev*>(self);
     if (frame_len == 0 || frame_len > 1514u) return;
-    auto* buf = reinterpret_cast<volatile uint8_t*>(d->pkt_va + kTxBufOff);
+    auto* txd = reinterpret_cast<volatile RtlDesc*>(d->txq_va);
+    const uint32_t idx = d->tx_cur;
+    if (!rtl_wait_tx_slot(txd, idx)) return;
+    const uintptr_t off = static_cast<uintptr_t>(idx) * kTxBufStride;
+    auto* buf = reinterpret_cast<volatile uint8_t*>(d->tx_pkt_va + off);
     for (size_t i = 0; i < frame_len; ++i) buf[i] = frame[i];
     // Pad runt frames to minimum 60-byte Ethernet payload (NIC appends 4-byte FCS).
     size_t tx_len = frame_len;
     while (tx_len < 60u) buf[tx_len++] = 0u;
-    rtl_submit_tx(d, d->pkt_pa + kTxBufOff, tx_len);
+    (void)rtl_submit_tx(d, d->tx_pkt_pa + static_cast<uint64_t>(off), tx_len);
 }
 
 bool rtl8111_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
@@ -147,8 +160,7 @@ bool rtl8111_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, u
     pin.offset = shm_off;
     pin.aux[0] = reinterpret_cast<uintptr_t>(&payload_pa);
     if (usr::ring_call(ring, pin) != 0 || payload_pa == 0) return false;
-    rtl_submit_tx(d, payload_pa, frame_len);
-    return true;
+    return rtl_submit_tx(d, payload_pa, frame_len);
 }
 
 bool rtl8111_rx_has_pending(const NicDev* self) {
@@ -157,19 +169,29 @@ bool rtl8111_rx_has_pending(const NicDev* self) {
     return (abi::le32_to_cpu(rxd[d->rx_cur].opts1) & kDescOwn) == 0u;
 }
 
+void rtl8111_rx_repost(NicDev* self, uint32_t token);
+
 bool rtl8111_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out) {
     auto* d = reinterpret_cast<Rtl8111Dev*>(self);
     auto* rxd = reinterpret_cast<volatile RtlDesc*>(d->rxq_va);
-    const uint32_t idx = d->rx_cur;
-    const uint32_t o1 = abi::le32_to_cpu(rxd[idx].opts1);
-    if ((o1 & kDescOwn) != 0u) return false;
-    d->rx_cur = (idx + 1u) & (kRingSize - 1u);
-    uint32_t plen = o1 & kDescLenMask;
-    if (plen >= 4u) plen -= 4u; // Strip 4-byte Ethernet FCS
-    *frame_out = reinterpret_cast<const volatile uint8_t*>(d->pkt_va + static_cast<uintptr_t>(idx) * kRxBufStride);
-    *len_out   = plen;
-    *token_out = idx;
-    return true;
+    for (uint32_t tries = 0; tries < kRingSize; ++tries) {
+        const uint32_t idx = d->rx_cur;
+        const uint32_t o1 = abi::le32_to_cpu(rxd[idx].opts1);
+        if ((o1 & kDescOwn) != 0u) return false;
+        d->rx_cur = (idx + 1u) & (kRingSize - 1u);
+        uint32_t plen = o1 & kDescLenMask;
+        if ((o1 & (kDescRxRes | kDescRxCrc)) != 0u || plen < 18u || plen > kRxBufStride) {
+            rtl8111_rx_repost(self, idx);
+            continue;
+        }
+        plen -= 4u; // Strip 4-byte Ethernet FCS
+        if (plen > kRxBufStride - 4u) plen = kRxBufStride - 4u;
+        *frame_out = reinterpret_cast<const volatile uint8_t*>(d->pkt_va + static_cast<uintptr_t>(idx) * kRxBufStride);
+        *len_out   = plen;
+        *token_out = idx;
+        return true;
+    }
+    return false;
 }
 
 void rtl8111_rx_repost(NicDev* self, uint32_t token) {
@@ -220,14 +242,16 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.mac[4] = static_cast<uint8_t>(mhi & 0xFFu);
     d.base.mac[5] = static_cast<uint8_t>((mhi >> 8) & 0xFFu);
 
-    // 3. Allocate 256-byte-aligned RX ring (4 KiB), TX ring (4 KiB), and packet DMA buffers (16 KiB).
+    // 3. Allocate 256-byte-aligned RX ring (4 KiB), TX ring (4 KiB), RX packet buffers (16 KiB), and TX buffers (16 KiB).
     const uintptr_t dma_base = nic_dma_va_base();
-    d.rxq_va = dma_base;
-    d.txq_va = dma_base + 0x1000u;
-    d.pkt_va = dma_base + 0x2000u;
+    d.rxq_va    = dma_base;
+    d.txq_va    = dma_base + 0x1000u;
+    d.pkt_va    = dma_base + 0x2000u;
+    d.tx_pkt_va = dma_base + 0x6000u;
     if (!nic_alloc_dma(ring, d.rxq_va, 4096, &d.rxq_pa) ||
         !nic_alloc_dma(ring, d.txq_va, 4096, &d.txq_pa) ||
-        !nic_alloc_dma(ring, d.pkt_va, 16384, &d.pkt_pa)) {
+        !nic_alloc_dma(ring, d.pkt_va, 16384, &d.pkt_pa) ||
+        !nic_alloc_dma(ring, d.tx_pkt_va, 16384, &d.tx_pkt_pa)) {
         return nullptr;
     }
 

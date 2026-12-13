@@ -168,17 +168,9 @@ bool g_tss_io_open = false;
 void tss_set_io_bitmap(bool allow) {
     if (allow == g_tss_io_open) return;
     g_tss_io_open = allow;
-    const uint8_t fill = allow ? 0x00u : 0xFFu;
-    for (size_t i = 0; i < 8192; ++i) g_tss.iomap[i] = fill;
-    g_tss.iomap[8192] = 0xFFu;
-    if (allow) {
-        auto deny = [](uint16_t port) { g_tss.iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
-        for (uint16_t p = 0x20; p <= 0x21; ++p) deny(p);   // PIC1
-        for (uint16_t p = 0x40; p <= 0x43; ++p) deny(p);   // PIT
-        for (uint16_t p = 0x70; p <= 0x71; ++p) deny(p);   // CMOS/RTC
-        for (uint16_t p = 0xA0; p <= 0xA1; ++p) deny(p);   // PIC2
-        for (uint16_t p = 0xCF8; p <= 0xCFF; ++p) deny(p); // PCI config & reset (0xCF9)
-    }
+    g_tss.iomap_base = allow
+        ? static_cast<uint16_t>(__builtin_offsetof(Tss32, iomap))
+        : static_cast<uint16_t>(sizeof(Tss32));
 }
 
 void set_gdt_entry(size_t idx, uint32_t base, uint32_t limit, uint8_t access, uint8_t gran) {
@@ -199,8 +191,16 @@ void init_gdt_and_tss() {
 
     g_tss.ss0 = 0x10;
     g_tss.esp0 = reinterpret_cast<uint32_t>(_trap_stack_top);
-    g_tss.iomap_base = static_cast<uint16_t>(__builtin_offsetof(Tss32, iomap));
-    for (size_t i = 0; i < sizeof(g_tss.iomap); ++i) g_tss.iomap[i] = 0xFFu;
+    // Pre-initialize the allowed I/O bitmap once and toggle iomap_base in O(1).
+    for (size_t i = 0; i < 8192; ++i) g_tss.iomap[i] = 0x00u;
+    g_tss.iomap[8192] = 0xFFu;
+    auto deny = [](uint16_t port) { g_tss.iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
+    for (uint16_t p = 0x20; p <= 0x21; ++p) deny(p);   // PIC1
+    for (uint16_t p = 0x40; p <= 0x43; ++p) deny(p);   // PIT
+    for (uint16_t p = 0x70; p <= 0x71; ++p) deny(p);   // CMOS/RTC
+    for (uint16_t p = 0xA0; p <= 0xA1; ++p) deny(p);   // PIC2
+    for (uint16_t p = 0xCF8; p <= 0xCFF; ++p) deny(p); // PCI config & reset (0xCF9)
+    g_tss.iomap_base = static_cast<uint16_t>(sizeof(Tss32));
     g_tss_io_open = false;
 
     const uint32_t tss_base = reinterpret_cast<uint32_t>(&g_tss);
@@ -492,15 +492,36 @@ void aspace_switch(hal::AspaceId aspace) {
     asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
 
-void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
+inline void fast_copy(void* dst, const void* src, size_t len) {
+    using u32_u = uint32_t __attribute__((aligned(1), may_alias));
+    auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    while (len >= 4) {
+        *reinterpret_cast<u32_u*>(d) = *reinterpret_cast<const u32_u*>(s);
+        d += 4;
+        s += 4;
+        len -= 4;
+    }
+    while (len-- > 0) *d++ = *s++;
+}
+
+inline void fast_zero(void* dst, size_t len) {
+    using u32_u = uint32_t __attribute__((aligned(1), may_alias));
+    auto* d = static_cast<uint8_t*>(dst);
+    while (len >= 4) {
+        *reinterpret_cast<u32_u*>(d) = 0;
+        d += 4;
+        len -= 4;
+    }
+    while (len-- > 0) *d++ = 0;
+}
+
+void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
+    fast_copy(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), src, len);
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
+    fast_zero(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), len);
 }
 
 struct [[gnu::packed]] IdtEntry {
@@ -602,6 +623,7 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
 }
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
+    constexpr hal::PhysAddr kKernelIdentityLimit = kUserVirtBase; // 256 MiB Ring-0 identity window
     if (g_loaded_aspace == 0 || g_loaded_aspace > kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint32_t pde = g_aspace_pd[g_loaded_aspace - 1][va >> 22];
@@ -609,8 +631,11 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const auto* pt = reinterpret_cast<const uint32_t*>(pde & ~0xFFFu);
     const uint32_t pte = pt[(va >> 12) & 0x3FFu];
     if ((pte & ((1u << 0) | (1u << 2))) != ((1u << 0) | (1u << 2))) return false;
+    if ((pte & (1u << 4)) != 0) return false; // Reject PCD (device MMIO) pages
     if (write && (pte & (1u << 1)) == 0) return false;
-    *out_pa = (pte & ~0xFFFu) | (va & 0xFFFu);
+    const hal::PhysAddr pa = (pte & ~0xFFFu) | (va & 0xFFFu);
+    if (pa >= kKernelIdentityLimit) return false;
+    *out_pa = pa;
     return true;
 }
 
@@ -624,8 +649,7 @@ bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
         if (!translate_user_page(va, false, &pa)) return false;
         size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFu);
         if (chunk > len - done) chunk = len - done;
-        const auto* s = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
-        for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
+        fast_copy(d + done, reinterpret_cast<const void*>(static_cast<uintptr_t>(pa)), chunk);
         done += chunk;
     }
     return true;
@@ -641,8 +665,7 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
         if (!translate_user_page(va, true, &pa)) return false;
         size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFu);
         if (chunk > len - done) chunk = len - done;
-        auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
-        for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
+        fast_copy(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), s + done, chunk);
         done += chunk;
     }
     return true;

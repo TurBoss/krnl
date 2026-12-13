@@ -19,8 +19,9 @@ uintptr_t shm_va_base() {
 constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
+    if (off > 4096u || len > 4096u - off) return nullptr;
     if (g_shm_va[shm_id] == 0) {
         const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * usr::kShmStride;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
@@ -71,7 +72,7 @@ void sink_push_mouse(void* ctx, const abi::InputEvent& ev) {
     static_cast<HidState*>(ctx)->mouse.push(ev);
 }
 
-uint32_t parse_hex_byte(const char* s, size_t len, size_t* pos) {
+bool parse_hex_byte(const char* s, size_t len, size_t* pos, uint8_t* out) {
     while (*pos < len && s[*pos] == ' ') ++(*pos);
     uint32_t v = 0;
     int digs = 0;
@@ -86,7 +87,9 @@ uint32_t parse_hex_byte(const char* s, size_t len, size_t* pos) {
         ++(*pos);
         ++digs;
     }
-    return v;
+    if (digs == 0) return false;
+    *out = static_cast<uint8_t>(v);
+    return true;
 }
 
 bool starts_with(const char* s, size_t len, const char* pre) {
@@ -120,19 +123,37 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, 0, 102));
 
     abi::IpcMsg msg{};
+    const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
     for (;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104));
-        if (r <= 0) continue;
+            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), hw_poll ? 1u : 0u, 104));
+        if (r <= 0) {
+            if (hw_poll) {
+                drv->poll_hw(drv, ring, sink);
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 2u, 106));
+            }
+            continue;
+        }
 
         if (drv && drv->poll_hw) drv->poll_hw(drv, ring, sink);
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
-        char* shm = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id) : nullptr;
-        if (!shm && msg.len > sizeof(msg.data)) msg.len = sizeof(msg.data);
-        char* buf = shm ? (shm + msg.shm_offset) : msg.data;
+        char* shm = nullptr;
+        char* buf = nullptr;
+        if (msg.shm_id != 0) {
+            shm = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+            if (!shm) {
+                usr::ring_call(ring, usr::make_sqe(
+                    abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
+                continue;
+            }
+            buf = shm + msg.shm_offset;
+        } else {
+            if (msg.len > sizeof(msg.data)) msg.len = sizeof(msg.data);
+            buf = msg.data;
+        }
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (ep == ep_kbd && buf) {
@@ -170,14 +191,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     while (pos < msg.len) {
                         while (pos < msg.len && buf[pos] == ' ') ++pos;
                         if (pos >= msg.len || buf[pos] == '\n') break;
-                        const uint8_t sc = static_cast<uint8_t>(parse_hex_byte(buf, msg.len, &pos));
+                        uint8_t sc = 0;
+                        if (!parse_hex_byte(buf, msg.len, &pos, &sc)) break;
                         drv->feed_scancode(drv, sc, sink);
                     }
                     reply_code = static_cast<int32_t>(msg.len);
                 } else if (starts_with(buf, msg.len, "ms ") && drv && drv->feed_mouse_byte) {
                     size_t pos = 3;
                     for (int k = 0; k < 3 && pos < msg.len; ++k) {
-                        const uint8_t b = static_cast<uint8_t>(parse_hex_byte(buf, msg.len, &pos));
+                        uint8_t b = 0;
+                        if (!parse_hex_byte(buf, msg.len, &pos, &b)) break;
                         drv->feed_mouse_byte(drv, b, sink);
                     }
                     reply_code = static_cast<int32_t>(msg.len);
