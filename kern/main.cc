@@ -3352,16 +3352,17 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     g_hal->task_grant_io(&t->ctx);
                 }
                 if (d.cls == abi::kPciClassDisplay && map_bar != 0) {
-                    const hal::PhysAddr fb_pa = static_cast<hal::PhysAddr>(map_bar) & ~0xFFFULL;
                     const bool is_matrox = (d.vendor == abi::kPciVendMatrox);
                     const bool is_radeon = (d.vendor == abi::kPciVendAti);
-                    const bool use_hires = ((is_matrox || is_radeon) && g_boot->fb_vsize >= 4096u);
+                    const bool is_intel  = (d.vendor == abi::kPciVendIntel && d.bar2_addr != 0);
+                    const hal::PhysAddr fb_pa = static_cast<hal::PhysAddr>(is_intel ? d.bar2_addr : map_bar) & ~0xFFFULL;
+                    const bool use_hires = ((is_matrox || is_radeon || is_intel) && g_boot->fb_vsize >= 4096u);
                     const hal::VirtAddr fb_va = use_hires
                         ? (g_boot->user_vbase + g_boot->user_vsize)
                         : (g_boot->user_vbase + 0x40000u);
                     size_t fb_pages = d.virtio.valid ? 4u : 80u;
                     if (use_hires) {
-                        const uint32_t vram_bytes = (d.bar0_size != 0 && d.bar0_size < g_boot->fb_vsize)
+                        const uint32_t vram_bytes = (!is_intel && d.bar0_size != 0 && d.bar0_size < g_boot->fb_vsize)
                             ? d.bar0_size : g_boot->fb_vsize;
                         fb_pages = vram_bytes / 4096u;
                     }
@@ -3372,7 +3373,18 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         }
                     }
                     info.mmio_va = static_cast<uint64_t>(fb_va);
-                    if (is_matrox && d.bar1_addr != 0) {
+                    if (is_intel) {
+                        // Intel Gen3 i915/i945/G33/Pineview BAR0 = 512 KiB MMIO registers.
+                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar0_addr) & ~0xFFFULL;
+                        const hal::VirtAddr r_va = g_boot->user_vbase + 0x104000u;
+                        for (size_t p = 0; p < 128u; ++p) {
+                            if (!g_hal->aspace_map_page(t->aspace, r_va + p * 4096u, r_pa + p * 4096u,
+                                                        hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+                                return abi::kErrNoMem;
+                            }
+                        }
+                        info.mmio2_va = static_cast<uint64_t>(r_va);
+                    } else if (is_matrox && d.bar1_addr != 0) {
                         // Matrox MGA BAR1 = 16 KiB MMIO control registers (ILOAD + 2D/3D + CRTC + DAC).
                         const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar1_addr) & ~0xFFFULL;
                         const hal::VirtAddr r_va = g_boot->user_vbase + 0x104000u;

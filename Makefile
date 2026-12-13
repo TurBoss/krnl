@@ -1021,6 +1021,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_radeon.o \
+	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_virgl.o \
 	$(USER_DIR)/fb_bochs.o
 
@@ -1061,6 +1062,10 @@ $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc gpu/drivers/fb_drv.h i
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc gpu/drivers/fb_drv.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc gpu/drivers/fb_drv.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
