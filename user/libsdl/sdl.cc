@@ -9,6 +9,7 @@
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/sys/time.h"
 #include "libc/unistd.h"
 
 struct SDL_Window {
@@ -311,7 +312,28 @@ void dump_backbuffer_ppm(const char* path) {
 
 void SDL_GL_SwapWindow(SDL_Window* /*window*/) {
     static int frame_no = 0;
+    static uint64_t fps_t0_us = 0;
     ++frame_no;
+    if (frame_no == 10) {
+        struct timeval tv{};
+        gettimeofday(&tv, nullptr);
+        fps_t0_us = static_cast<uint64_t>(tv.tv_sec) * 1000000ULL + static_cast<uint64_t>(tv.tv_usec);
+    } else if (frame_no == 110) {
+        const char* fe = getenv("KRNL_GL_FPS");
+        if (fe && fe[0] == '1') {
+            struct timeval tv{};
+            gettimeofday(&tv, nullptr);
+            const uint64_t now_us = static_cast<uint64_t>(tv.tv_sec) * 1000000ULL + static_cast<uint64_t>(tv.tv_usec);
+            const uint32_t dt_ms = static_cast<uint32_t>((now_us - fps_t0_us) / 1000ULL);
+            const uint32_t fps10 = (dt_ms > 0u) ? (1000000u / dt_ms) : 0u;
+            printf("[sdl] 100 frames in %u ms -> %u.%u fps\n", dt_ms, fps10 / 10u, fps10 % 10u);
+            const char* ex = getenv("KRNL_GL_FPS_EXIT");
+            if (ex && ex[0] == '1') {
+                glDestroyContext();
+                exit(0);
+            }
+        }
+    }
     if (frame_no == 25) {
         const char* dp = getenv("KRNL_GL_DUMP");
         if (dp && dp[0]) {
@@ -340,6 +362,11 @@ int SDL_PollEvent(SDL_Event* event) {
         event->window.type = SDL_WINDOWEVENT;
         event->window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
         return 1;
+    }
+    static uint32_t hid_retry = 0;
+    if ((g_kbd_fd < 0 || g_mouse_fd < 0) && (++hid_retry & 63u) == 1u) {
+        if (g_kbd_fd < 0)   g_kbd_fd   = open("/dev/kbd", O_RDONLY);
+        if (g_mouse_fd < 0) g_mouse_fd = open("/dev/mouse", O_RDONLY);
     }
     if (g_kbd_fd >= 0) {
         abi::InputEvent ev{};
