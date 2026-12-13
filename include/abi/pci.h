@@ -91,6 +91,8 @@ constexpr uint16_t kPciVend3Com     = 0x10B7u;
 constexpr uint16_t kPciVendVia      = 0x1106u;
 constexpr uint16_t kPciVendAti      = 0x1002u;
 constexpr uint16_t kPciVendAmd      = 0x1022u;
+constexpr uint16_t kPciVendAli      = 0x10B9u;
+constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // Common VirtIO PCI Device IDs (Transitional 0x1000..0x103F, Modern 0x1040+)
 constexpr uint16_t kPciDevVirtioNetLegacy  = 0x1000u;
@@ -352,6 +354,12 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAmdRv710:        return "amd-rv710";
             case kPciDevAmdRv740:        return "amd-rv740";
             default:                     return "ati-radeon";
+        }
+    }
+    if (vendor == kPciVendAli) {
+        switch (device) {
+            case kPciDevAliM5455:        return "ali-m5455-ac97";
+            default: break;
         }
     }
     if (vendor == kPciVendApple) {

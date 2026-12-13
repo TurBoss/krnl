@@ -2511,7 +2511,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, buf, pos);
     }
     if (fd.kind == FdKind::kProcCpuinfo) {
-        char buf[512];
+        char buf[1536];
         size_t pos = 0;
         auto putc = [&](char c) { if (pos + 1 < sizeof(buf)) buf[pos++] = c; };
         auto puts = [&](const char* s) { for (size_t i = 0; s[i] != '\0'; ++i) putc(s[i]); };
@@ -2521,6 +2521,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             while (v > 0) { tmp[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
             while (n > 0) putc(tmp[--n]);
         };
+        auto puthex = [&](uint64_t v) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            puts("0x");
+            bool started = false;
+            for (int s = 60; s >= 0; s -= 4) {
+                const uint32_t d = static_cast<uint32_t>((v >> s) & 0xFu);
+                if (d != 0 || started || s == 0) { putc(kHex[d]); started = true; }
+            }
+        };
         puts("arch="); puts(g_boot->arch_name ? g_boot->arch_name : "unknown");
         puts(" platform="); puts(g_boot->platform_name ? g_boot->platform_name : "unknown");
         puts(" cpus="); putu(g_boot->cpu_count);
@@ -2529,6 +2538,146 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         puts(" acpi="); putc((g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? '1' : '0');
         puts(" tlb_shootdowns="); putu(g_tlb_shootdowns);
         putc('\n');
+#if defined(__i386__) || defined(__x86_64__)
+        auto cpuid = [](uint32_t leaf, uint32_t sub, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+            asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
+        };
+        uint32_t max_basic = 0, vb = 0, vc = 0, vd = 0;
+        cpuid(0, 0, max_basic, vb, vc, vd);
+        char vendor[13]{};
+        for (int i = 0; i < 4; ++i) {
+            vendor[i]     = static_cast<char>((vb >> (i * 8)) & 0xFFu);
+            vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
+            vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
+        }
+        puts("vendor_id       : "); puts(vendor); putc('\n');
+
+        uint32_t max_ext = 0, e0b = 0, e0c = 0, e0d = 0;
+        cpuid(0x80000000u, 0, max_ext, e0b, e0c, e0d);
+        if (max_ext >= 0x80000004u) {
+            char brand[49]{};
+            for (uint32_t l = 0; l < 3; ++l) {
+                uint32_t r[4]{};
+                cpuid(0x80000002u + l, 0, r[0], r[1], r[2], r[3]);
+                for (int w = 0; w < 4; ++w) {
+                    for (int k = 0; k < 4; ++k) {
+                        brand[l * 16 + w * 4 + k] = static_cast<char>((r[w] >> (k * 8)) & 0xFFu);
+                    }
+                }
+            }
+            const char* bp = brand;
+            while (*bp == ' ') ++bp;
+            puts("model name      : "); puts(bp); putc('\n');
+        }
+        uint32_t f1a = 0, f1b = 0, f1c = 0, f1d = 0;
+        if (max_basic >= 1u) {
+            cpuid(1, 0, f1a, f1b, f1c, f1d);
+            const uint32_t stepping = f1a & 0xFu;
+            const uint32_t base_mod = (f1a >> 4) & 0xFu;
+            const uint32_t base_fam = (f1a >> 8) & 0xFu;
+            const uint32_t ext_mod  = (f1a >> 16) & 0xFu;
+            const uint32_t ext_fam  = (f1a >> 20) & 0xFFu;
+            const uint32_t fam = (base_fam == 15u) ? (base_fam + ext_fam) : base_fam;
+            const uint32_t mod = (base_fam == 6u || base_fam == 15u) ? ((ext_mod << 4) | base_mod) : base_mod;
+            puts("cpu family      : "); putu(fam);
+            puts("  model: "); putu(mod);
+            puts("  stepping: "); putu(stepping);
+            if ((f1d & (1u << 19)) != 0u) {
+                puts("  clflush: "); putu(((f1b >> 8) & 0xFFu) * 8u); puts("B");
+            }
+            puts("  apic_id: "); putu((f1b >> 24) & 0xFFu);
+            putc('\n');
+        }
+        if (max_ext >= 0x80000005u) {
+            uint32_t a5 = 0, b5 = 0, c5 = 0, d5 = 0;
+            cpuid(0x80000005u, 0, a5, b5, c5, d5);
+            const uint32_t l1d_kb = (c5 >> 24) & 0xFFu;
+            const uint32_t l1i_kb = (d5 >> 24) & 0xFFu;
+            if (l1d_kb != 0 || l1i_kb != 0) {
+                puts("cache L1        : "); putu(l1d_kb); puts(" KB data, ");
+                putu(l1i_kb); puts(" KB inst\n");
+            }
+        }
+        if (max_ext >= 0x80000006u) {
+            uint32_t a6 = 0, b6 = 0, c6 = 0, d6 = 0;
+            cpuid(0x80000006u, 0, a6, b6, c6, d6);
+            const uint32_t l2_kb = (c6 >> 16) & 0xFFFFu;
+            const uint32_t l2_line = c6 & 0xFFu;
+            if (l2_kb != 0) {
+                puts("cache L2        : "); putu(l2_kb); puts(" KB");
+                if (l2_line != 0) { puts(" (line "); putu(l2_line); puts("B)"); }
+                putc('\n');
+            }
+        }
+        uint32_t e1a = 0, e1b = 0, e1c = 0, e1d = 0;
+        if (max_ext >= 0x80000001u) cpuid(0x80000001u, 0, e1a, e1b, e1c, e1d);
+        if (max_basic >= 1u) {
+            puts("flags           :");
+            auto flag = [&](bool on, const char* name) { if (on) { putc(' '); puts(name); } };
+            flag(f1d & (1u << 0),  "fpu");
+            flag(f1d & (1u << 1),  "vme");
+            flag(f1d & (1u << 2),  "de");
+            flag(f1d & (1u << 3),  "pse");
+            flag(f1d & (1u << 4),  "tsc");
+            flag(f1d & (1u << 5),  "msr");
+            flag(f1d & (1u << 6),  "pae");
+            flag(f1d & (1u << 7),  "mce");
+            flag(f1d & (1u << 8),  "cx8");
+            flag(f1d & (1u << 9),  "apic");
+            flag(f1d & (1u << 11), "sep");
+            flag(f1d & (1u << 12), "mtrr");
+            flag(f1d & (1u << 13), "pge");
+            flag(f1d & (1u << 14), "mca");
+            flag(f1d & (1u << 15), "cmov");
+            flag(f1d & (1u << 16), "pat");
+            flag(f1d & (1u << 17), "pse36");
+            flag(f1d & (1u << 19), "clflush");
+            flag(f1d & (1u << 22), "acpi");
+            flag(f1d & (1u << 23), "mmx");
+            flag(f1d & (1u << 24), "fxsr");
+            flag(f1d & (1u << 25), "sse");
+            flag(f1d & (1u << 26), "sse2");
+            flag(f1d & (1u << 28), "htt");
+            flag(f1c & (1u << 0),  "sse3");
+            flag(f1c & (1u << 1),  "pclmulqdq");
+            flag(f1c & (1u << 9),  "ssse3");
+            flag(f1c & (1u << 12), "fma");
+            flag(f1c & (1u << 13), "cx16");
+            flag(f1c & (1u << 19), "sse4_1");
+            flag(f1c & (1u << 20), "sse4_2");
+            flag(f1c & (1u << 21), "x2apic");
+            flag(f1c & (1u << 22), "movbe");
+            flag(f1c & (1u << 23), "popcnt");
+            flag(f1c & (1u << 25), "aes");
+            flag(f1c & (1u << 26), "xsave");
+            flag(f1c & (1u << 28), "avx");
+            flag(f1c & (1u << 29), "f16c");
+            flag(f1c & (1u << 30), "rdrand");
+            flag(f1c & (1u << 31), "hypervisor");
+            flag(e1d & (1u << 11), "syscall");
+            flag(e1d & (1u << 20), "nx");
+            flag(e1d & (1u << 22), "mmxext");
+            flag(e1d & (1u << 26), "pdpe1gb");
+            flag(e1d & (1u << 27), "rdtscp");
+            flag(e1d & (1u << 29), "lm");
+            flag(e1d & (1u << 30), "3dnowext");
+            flag(e1d & (1u << 31), "3dnow");
+            flag(e1c & (1u << 0),  "lahf_lm");
+            flag(e1c & (1u << 2),  "svm");
+            flag(e1c & (1u << 5),  "lzcnt");
+            flag(e1c & (1u << 6),  "sse4a");
+            putc('\n');
+        }
+#endif
+        if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ioapic_base != 0 ||
+            g_boot->acpi_ecam_base != 0 || g_boot->acpi_hpet_hz != 0) {
+            puts("hardware        :");
+            if (g_boot->acpi_lapic_base != 0) { puts(" lapic="); puthex(g_boot->acpi_lapic_base); }
+            if (g_boot->acpi_ioapic_base != 0) { puts(" ioapic="); puthex(g_boot->acpi_ioapic_base); }
+            if (g_boot->acpi_ecam_base != 0) { puts(" ecam="); puthex(g_boot->acpi_ecam_base); }
+            if (g_boot->acpi_hpet_hz != 0) { puts(" hpet_hz="); putu(static_cast<uint32_t>(g_boot->acpi_hpet_hz)); }
+            putc('\n');
+        }
         for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
             if ((g_online_cpu_mask & (1u << c)) == 0) continue;
             puts("cpu"); putu(c);
