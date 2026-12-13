@@ -1237,6 +1237,12 @@ deploy-nfs: all
 	@for f in gpu-srv term gltest tri3d; do \
 		if [ -f $(USER_DIR)/$$f.elf ]; then cp $(USER_DIR)/$$f.elf $(NFS_DIR)/$(ARCH)/bin/$$f; fi; \
 	done
+	@for f in $(EXT2_BIN_ELFS); do \
+		if [ -f "$$f" ]; then \
+			b=$$(basename "$$f" .elf); b=$${b#ext2_}; \
+			cp "$$f" "$(NFS_DIR)/$(ARCH)/bin/$$b"; \
+		fi; \
+	done
 	@if [ -f build/$(ARCH)/tyr-glquake.strip ]; then cp build/$(ARCH)/tyr-glquake.strip $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; \
 	elif [ -f build/$(ARCH)/tyr-glquake.elf ]; then cp build/$(ARCH)/tyr-glquake.elf $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; \
 	elif [ -f build/$(ARCH)/tyr-glquake ]; then cp build/$(ARCH)/tyr-glquake $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; fi
