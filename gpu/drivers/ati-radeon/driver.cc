@@ -149,11 +149,22 @@ constexpr uintptr_t kRegPpTexSize1        = 0x1D0C;
 constexpr uintptr_t kRegPpTexPitch1       = 0x1D10;
 constexpr uintptr_t kRegRb3dStencilRefMsk = 0x1D7C;
 constexpr uintptr_t kRegRb3dRopCntl       = 0x1D80;
+constexpr uintptr_t kRegSeVportXScale     = 0x1D98;
+constexpr uintptr_t kRegSeVportXOffset    = 0x1D9C;
+constexpr uintptr_t kRegSeVportYScale     = 0x1DA0;
+constexpr uintptr_t kRegSeVportYOffset    = 0x1DA4;
+constexpr uintptr_t kRegSeVportZScale     = 0x1DA8;
+constexpr uintptr_t kRegSeVportZOffset    = 0x1DAC;
+constexpr uintptr_t kRegSeZBiasFactor     = 0x1DB0;
+constexpr uintptr_t kRegSeZBiasConstant   = 0x1DB4;
 constexpr uintptr_t kRegSePortData0       = 0x2000;
 constexpr uintptr_t kRegSeVtxFmt          = 0x2080;
 constexpr uintptr_t kRegSeVfCntl          = 0x2084;
 constexpr uintptr_t kRegSeCntlStatus      = 0x2140;
 constexpr uintptr_t kRegReTopLeft         = 0x26C0;
+constexpr uintptr_t kRegReMisc            = 0x26C4;
+constexpr uintptr_t kRegReAuxScissorCntl  = 0x26F0;
+constexpr uintptr_t kRegRb3dDstCacheMode  = 0x3258;
 constexpr uintptr_t kRegRb3dDstCacheCtl   = 0x325C;
 
 // Indirect PLL Register Indices (via CLOCK_CNTL_INDEX / CLOCK_CNTL_DATA)
@@ -218,7 +229,6 @@ constexpr uint32_t kPpAlphaTestEn         = 1u << 23;
 
 // 3D RB3D_CNTL flags (0x1C3C)
 constexpr uint32_t kRb3dAlphaBlendEn      = 1u << 0;
-constexpr uint32_t kRb3dRopEn             = 1u << 6;
 constexpr uint32_t kRb3dStencilEn         = 1u << 7;
 constexpr uint32_t kRb3dZEn               = 1u << 8;
 constexpr uint32_t kRb3dColorArgb8888     = 6u << 10;
@@ -266,7 +276,7 @@ constexpr uint32_t kVfPrimWalkRing        = 3u << 4;
 constexpr uint32_t kVfRadeonMode          = 1u << 8;
 
 // 3D SE_CNTL (0x1C4C) & SE_CNTL_STATUS (0x2140)
-constexpr uint32_t kSeCntlDefault         = (3u << 1) | (3u << 3) |               // BFACE/FFACE SOLID
+constexpr uint32_t kSeCntlDefault         = (3u << 1) | (3u << 3) | (1u << 5) |   // BFACE/FFACE SOLID | BADVTX_CULL_DIS
                                             (2u << 8) | (2u << 10) |              // DIFFUSE/ALPHA GOURAUD
                                             (2u << 12) | (2u << 14) |             // SPECULAR/FOG GOURAUD
                                             (1u << 27) | (1u << 28);              // OGL PIX CENTER | ROUND
@@ -1132,7 +1142,7 @@ void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_
     const bool alpha_on = (st & abi::k3dStateAlphaTest) != 0u;
     const bool sc_on = ((st & abi::k3dStateScissor) != 0u) && r->sc_w > 0u && r->sc_h > 0u;
 
-    uint32_t rb_cntl = kRb3dColorArgb8888 | kRb3dRopEn;
+    uint32_t rb_cntl = kRb3dColorArgb8888;
     if (z_on || stencil_on) rb_cntl |= kRb3dZEn;
     if (stencil_on)         rb_cntl |= kRb3dStencilEn;
     if (blend_on)           rb_cntl |= kRb3dAlphaBlendEn;
@@ -1202,8 +1212,20 @@ void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_
     }
     radeon_set_reg(r, r->last_blendcntl, kRegRb3dBlendCntl, bcntl);
     if (!r->reg_cache_valid) {
+        radeon_emit_reg(r, kRegWaitUntil, (1u << 16) | (1u << 17)); // WAIT_2D_IDLECLEAN | WAIT_3D_IDLECLEAN
+        radeon_emit_reg(r, kRegRb3dDstCacheMode, 0u);
         radeon_emit_reg(r, kRegRb3dPlaneMask, 0xFFFFFFFFu);
         radeon_emit_reg(r, kRegRb3dRopCntl, 0x00000C00u); // ROP_COPY
+        radeon_emit_reg(r, kRegReMisc, 0u);
+        radeon_emit_reg(r, kRegReAuxScissorCntl, 0u);
+        radeon_emit_reg(r, kRegSeVportXScale, f2u(1.0f));
+        radeon_emit_reg(r, kRegSeVportXOffset, f2u(0.0f));
+        radeon_emit_reg(r, kRegSeVportYScale, f2u(1.0f));
+        radeon_emit_reg(r, kRegSeVportYOffset, f2u(0.0f));
+        radeon_emit_reg(r, kRegSeVportZScale, f2u(1.0f));
+        radeon_emit_reg(r, kRegSeVportZOffset, f2u(0.0f));
+        radeon_emit_reg(r, kRegSeZBiasFactor, 0u);
+        radeon_emit_reg(r, kRegSeZBiasConstant, 0u);
         radeon_emit_reg(r, kRegSeCoordFmt, 0u);
         radeon_emit_reg(r, kRegSeCntlStatus, kSeTclBypass);
     }
