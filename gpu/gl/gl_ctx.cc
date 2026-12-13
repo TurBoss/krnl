@@ -32,18 +32,18 @@ uintptr_t gl_shm_va() {
 constexpr size_t kMatrixStackDepth = 8;
 constexpr size_t kMaxGlTextures    = 512;
 constexpr size_t kMaxTexUnits      = 4;
-constexpr size_t kMaxGlBuffers     = 256;
+constexpr size_t kMaxGlBuffers     = 1024;
 constexpr size_t kMaxGlShaders     = 4;
 constexpr size_t kMaxGlPrograms    = 4;
 constexpr size_t kMaxGlLights      = 4;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
 constexpr size_t kGlShmBytes       = 65536u;
 constexpr size_t kMaxBatchTris     = 256;
-constexpr size_t kVboArenaBytes    = 8u * 1024u * 1024u;
+constexpr size_t kVboArenaBytes    = 16u * 1024u * 1024u;
 #elif defined(__i386__)
 constexpr size_t kGlShmBytes       = 65536u;
 constexpr size_t kMaxBatchTris     = 256;
-constexpr size_t kVboArenaBytes    = 4u * 1024u * 1024u;
+constexpr size_t kVboArenaBytes    = 12u * 1024u * 1024u;
 #else
 constexpr size_t kGlShmBytes       = 4096u;
 constexpr size_t kMaxBatchTris     = 30;
@@ -2609,9 +2609,7 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     GlContext& g = ctx();
     if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count < 2) return;
-    const uint8_t* ibase = (g.bound_ibo > 0u && g.bound_ibo <= kMaxGlBuffers && g.buffers[g.bound_ibo - 1u].ptr)
-        ? (g.buffers[g.bound_ibo - 1u].ptr + reinterpret_cast<uintptr_t>(indices))
-        : reinterpret_cast<const uint8_t*>(indices);
+    const uint8_t* ibase = resolve_vbo_ptr(indices, g.bound_ibo);
     if (!ibase) return;
     auto get_idx = [&](GLsizei i) -> GLint {
         if (type == GL_UNSIGNED_BYTE) return static_cast<GLint>(ibase[i]);
