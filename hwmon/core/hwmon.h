@@ -82,6 +82,10 @@ using Sink = void (*)(void* ctx, const char* s, size_t n);
 void format(const Registry& r, Sink sink, void* ctx);
 void format_device(Device& d, Sink sink, void* ctx);
 
+// Serves a read of the text snapshot at off into dst (cap = request length). A short slice is
+// NUL-terminated: the kernel completes a 0-byte SHM read reply as a full one, readers stop at NUL.
+size_t read_slice(const char* text, size_t len, uint64_t off, char* dst, size_t cap);
+
 // Parsed line for consumers such as the sensors command.
 struct Reading {
     char     chip[24]{};

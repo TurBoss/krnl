@@ -249,6 +249,7 @@ USER_ELFS := \
 	$(USER_DIR)/devmgr.elf \
 	$(USER_DIR)/hid-srv.elf \
 	$(USER_DIR)/snd-srv.elf \
+	$(USER_DIR)/i2c-srv.elf \
 	$(USER_DIR)/gpu-srv.elf \
 	$(USER_DIR)/term.elf \
 	$(USER_DIR)/tri3d.elf \
@@ -797,13 +798,35 @@ $(USER_DIR)/ext2_sensors.elf: user/ext2bin/sensors.cc hwmon/core/hwmon.h $(HWMON
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/ext2_sensors.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_sensors.o $(HWMON_OBJS) $(LIBC_LIB)
 
-# Generic I2C/SMBus core (also linked by gpu-srv for DDC)
+# Generic I2C/SMBus core (also linked by gpu-srv for DDC) and the i2c-srv host-controller server
 I2C_CORE_OBJS := $(USER_DIR)/i2c_core.o $(USER_DIR)/i2c_algo_bit.o $(USER_DIR)/i2c_clock.o
 I2C_CORE_HDRS := i2c/core/i2c.h i2c/core/algo_bit.h include/abi/i2c.h
+I2C_SRV_OBJS := \
+	$(USER_DIR)/i2c_smbus_host.o \
+	$(USER_DIR)/i2c_i801.o \
+	$(USER_DIR)/i2c_piix4.o \
+	$(USER_DIR)/i2c_probe.o \
+	$(USER_DIR)/i2c_chips.o \
+	$(USER_DIR)/i2c_spd.o
+I2C_BUS_HDRS := i2c/busses/busses.h i2c/busses/smbus_host.h i2c/busses/match.h i2c/busses/i801_ids.h \
+	i2c/busses/piix4_ids.h gpu/core/vec.h
 
 $(USER_DIR)/i2c_%.o: i2c/core/%.cc $(I2C_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
+
+$(USER_DIR)/i2c_%.o: i2c/busses/%.cc $(I2C_CORE_HDRS) $(I2C_BUS_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
+
+$(USER_DIR)/i2c_%.o: i2c/sensors/%.cc i2c/sensors/sensors.h i2c/sensors/jc42_ids.h hwmon/core/hwmon.h $(I2C_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
+
+$(USER_DIR)/i2c-srv.elf: i2c/i2c-srv/main.cc $(I2C_CORE_OBJS) $(I2C_SRV_OBJS) $(HWMON_OBJS) $(I2C_BUS_HDRS) i2c/sensors/sensors.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ii2c -c i2c/i2c-srv/main.cc -o $(USER_DIR)/i2c-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/i2c-srv.o $(I2C_SRV_OBJS) $(I2C_CORE_OBJS) $(HWMON_OBJS) $(USER_LIB)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -852,9 +875,9 @@ $(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/ring_client.h include/ab
 	$(CXX) $(USER_CXXFLAGS) -c fs/hfs-srv/main.cc -o $(USER_DIR)/hfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h i2c/busses/match.h i2c/busses/i801_ids.h i2c/busses/piix4_ids.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
+	$(CXX) $(USER_CXXFLAGS) -Ii2c -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
 
 USB_CORE_OBJS := \

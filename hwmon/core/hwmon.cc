@@ -143,6 +143,14 @@ void format(const Registry& r, Sink sink, void* ctx) {
     for (Device* d = r.head; d; d = d->next) format_device(*d, sink, ctx);
 }
 
+size_t read_slice(const char* text, size_t len, uint64_t off, char* dst, size_t cap) {
+    const size_t avail = off < len ? len - static_cast<size_t>(off) : 0;
+    const size_t n = avail < cap ? avail : cap;
+    for (size_t i = 0; i < n; ++i) dst[i] = text[off + i];
+    if (n < cap) dst[n] = '\0';
+    return n;
+}
+
 bool parse_line(const char* s, size_t n, Reading* out) {
     *out = Reading{};
     bool have_value = false;

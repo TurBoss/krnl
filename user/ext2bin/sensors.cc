@@ -11,23 +11,26 @@
 
 namespace {
 
-// Whole file into a growing buffer (provider nodes honour read offsets).
+// Whole text node into a growing buffer; libc reads at most 2047 bytes per chunk here so a
+// short chunk ends the loop, and a NUL marks the end of server text (see hwmon::read_slice).
 char* slurp(const char* path, size_t* len) {
+    constexpr size_t kChunk = 2047;
     const int fd = open(path, O_RDONLY);
     if (fd < 0) return nullptr;
-    size_t cap = 2048, n = 0;
+    size_t cap = 4096, n = 0;
     char* buf = static_cast<char*>(malloc(cap + 1));
     while (buf) {
-        if (n + 2048 > cap) {
+        if (n + kChunk > cap) {
             char* nb = static_cast<char*>(realloc(buf, cap * 2 + 1));
             if (!nb) break;
             buf = nb;
             cap *= 2;
         }
-        const ssize_t r = read(fd, buf + n, 2048);
+        const ssize_t r = read(fd, buf + n, kChunk);
         if (r <= 0) break;
-        n += static_cast<size_t>(r);
-        if (r < 2047) break;
+        const size_t got = strnlen(buf + n, static_cast<size_t>(r));
+        n += got;
+        if (got < kChunk) break;
     }
     close(fd);
     if (buf) buf[n] = '\0';
