@@ -823,3 +823,18 @@ viewport Y, same-handle 2D blit overlap, the 0x100c10 flush page.
   (`tgsi.cc`, for virtio-gpu/virgl pipe hooks) are built and tested on the host but not yet wired to it.
 - 32-bit PowerPC without `fsqrt` (G3/G4) uses the exactly rounded software `fmath::sqrt`; 64-bit
   integer to float conversions go through `fmath::i64f` on 32-bit targets (no runtime helpers).
+
+### 30.6 NVIDIA Fermi Display: EVO Modesetting & Hardware Cursor (`gpu/drivers/nv-fermi/{disp,bios,bios_init,i2c,mode,pll}.cc`)
+GF100 carries nouveau's GT214 display class (`gt215_disp`). After the accel bring-up, `disp_init()` shadows
+the VBIOS, parses DCB 4.x/CCB/IED/PLL tables, finds the output the VBIOS lit from the armed SOR/DAC state,
+reads EDID over bit-banged DDC, takes the display over from the VBIOS (`0x6194e8`), starts the EVO core channel
+(4 KiB VRAM push buffer, RAMHT + GF100 ctxdmas, notifier round trip) and the cursor PIO channel, then
+modesets to the EDID preferred mode (else the boot raster) with one core UPDATE. Supervisor interrupts are
+polled: OffInt/OnInt IED scripts run in the VBIOS init interpreter, VPLLs use the gt215 fractional-N
+calculation, RG/SOR clock dividers follow nouveau. Scanout is the core surface (pitch `ALIGN(w,64)*4` at
+the boot framebuffer address); `hw_set_scanout` moves it (vsync flips wait for the notifier),
+`hw_cursor_set/move` use a double-buffered 64x64 A8R8G8B8 image and the PIO hot-spot point. Mode timings
+come from EDID (DTD/CEA/est/std/range), DMT tables generated from `drm_edid.c` (`gen/dmtgen.cc`) and CVT.
+Any failure leaves the VBIOS framebuffer as adopted and reports the reason in `hw_info`; TMDS and CRT only.
+Register/method notes, nouveau citations and the hardware bring-up checklist: `docs/nv-fermi-display.md`.
+Host test `tmp/nvdisp-test` (mock MMIO: EVO push/supervisor/I2C EDID slave simulator) — 125 checks pass.

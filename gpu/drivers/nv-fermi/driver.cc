@@ -1,4 +1,4 @@
-// NVIDIA Fermi (GF100) driver probe: adopts the VBIOS framebuffer and brings up PFIFO/PGRAPH acceleration
+// NVIDIA Fermi (GF100) driver probe: adopts the VBIOS framebuffer, brings up PFIFO/PGRAPH acceleration and EVO display
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -92,14 +92,21 @@ FbDev* probe_nv_fermi_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
     // The driver pool sits at the top of the BAR1 window and must not overlap the scanout.
     if (d.scanout_vram + b.fb_bytes + kCpuPoolSize > d.bar1_size) return nullptr;
 
+    b.vram_bytes = d.bar1_size - kCpuPoolSize - d.scanout_vram;
     // Without acceleration the adopted framebuffer still works unaccelerated.
     if (bring_up(d)) {
         accel_hook(d);
         d.status = b.hw_info = "ok gf100";
+        // Display takeover is optional: on failure the VBIOS framebuffer stays as adopted.
+        if (disp_init(d)) {
+            disp_hook(d);
+            b.hw_info = "ok gf100, display";
+        } else {
+            b.hw_info = disp_status(d);
+        }
     } else {
         b.hw_info = d.status;
     }
-    b.vram_bytes = d.bar1_size - kCpuPoolSize - d.scanout_vram;
     return &b;
 }
 

@@ -1,0 +1,310 @@
+// NVIDIA Fermi display: VBIOS shadowing, BIT/DCB/CCB/connector and output device (IED) tables
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Table layouts follow nouveau nvkm/subdev/bios/{base,image,pcir,npde,bit,dcb,i2c,conn,disp,shadow*}.c.
+
+#include "disp.h"
+
+namespace fb::nvf {
+namespace {
+
+constexpr uint32_t kRomWindow = 0x100000; // PRAMIN / PROM readable span
+
+uint8_t raw8(const Bios& b, uint32_t a) { return a < b.data.size() ? b.data[a] : 0; }
+uint16_t raw16(const Bios& b, uint32_t a) { return static_cast<uint16_t>(raw8(b, a) | raw8(b, a + 1) << 8); }
+uint32_t raw32(const Bios& b, uint32_t a) { return raw16(b, a) | static_cast<uint32_t>(raw16(b, a + 2)) << 16; }
+
+struct Image {
+    uint32_t base = 0, size = 0;
+    uint8_t type = 0;
+    bool last = false;
+};
+
+// nvbios_imagen(): ROM signature, PCI data structure and the NVIDIA PCI data extension.
+bool image_at(const Bios& b, uint32_t base, Image& img) {
+    const uint16_t sig = raw16(b, base);
+    if (sig != 0xaa55 && sig != 0xbb77 && sig != 0x4e56) return false;
+    const uint16_t ptr = raw16(b, base + 0x18);
+    if (!ptr) return false;
+    const uint32_t pcir = base + ptr;
+    const uint32_t psig = raw32(b, pcir);
+    if (psig != 0x52494350 && psig != 0x53494752 && psig != 0x5344504e) return false;
+    img.base = base;
+    img.size = raw16(b, pcir + 0x10) * 512u;
+    img.type = raw8(b, pcir + 0x14);
+    img.last = raw8(b, pcir + 0x15) & 0x80;
+    if (img.type != 0x70) {
+        const uint32_t npde = (pcir + raw16(b, pcir + 0x0a) + 0x0f) & ~0x0fu;
+        if (raw32(b, npde) == 0x4544504e) {
+            img.size = raw16(b, npde + 0x08) * 512u;
+            img.last = raw8(b, npde + 0x0a) & 0x80;
+        }
+    } else {
+        img.last = true;
+    }
+    return img.size != 0;
+}
+
+uint32_t find_str(const Bios& b, const uint8_t* s, uint32_t n) {
+    for (uint32_t i = 0; i + n <= b.data.size(); ++i) {
+        uint32_t j = 0;
+        while (j < n && b.data[i + j] == s[j]) ++j;
+        if (j == n) return i;
+    }
+    return 0;
+}
+
+// Copies the image chain word by word; `rd(off)` returns the 32-bit little-endian ROM word at `off`.
+template <class Rd> bool shadow_from(Bios& b, Rd&& rd) {
+    b.data.clear();
+    auto fetch = [&](uint32_t upto) {
+        upto = (upto + 3) & ~3u;
+        if (upto > kRomWindow) return false;
+        while (b.data.size() < upto) {
+            const uint32_t v = rd(static_cast<uint32_t>(b.data.size()));
+            const uint8_t w[4] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v >> 16),
+                                  static_cast<uint8_t>(v >> 24)};
+            if (!b.data.append(w, 4)) return false;
+        }
+        return true;
+    };
+    uint32_t off = 0;
+    for (uint32_t n = 0; n < 16; ++n) {
+        if (!fetch(off + 0x1000)) return false;
+        const uint16_t pcir = raw16(b, off + 0x18);
+        if (pcir && off + pcir + 0x40 > b.data.size() && !fetch(off + pcir + 0x40)) (void)fetch(off + pcir + 0x16);
+        Image img;
+        if (!image_at(b, off, img) || !fetch(img.base + img.size)) return n != 0;
+        if (img.last) {
+            b.data.resize(img.base + img.size);
+            return true;
+        }
+        off = img.base + img.size;
+    }
+    return true;
+}
+
+} // namespace
+
+uint8_t Bios::rd8(uint32_t a) const {
+    if (a >= image0_size && imaged_addr) a = a - image0_size + imaged_addr;
+    return a < data.size() ? data[a] : 0;
+}
+
+bool bios_parse(Bios& b) {
+    b.image0_size = b.imaged_addr = b.bit = 0;
+    Image img;
+    if (!image_at(b, 0, img)) return false;
+    b.image0_size = img.size;
+    while (!img.last && image_at(b, img.base + img.size, img)) {
+        if (img.type == 0xe0) {
+            b.imaged_addr = img.base;
+            break;
+        }
+    }
+    static constexpr uint8_t kBit[5] = {0xff, 0xb8, 'B', 'I', 'T'};
+    b.bit = find_str(b, kBit, 5);
+    BitEntry i;
+    if (!b.bit || !bit_entry(b, 'i', i) || i.length < 4) return false;
+    b.major = b.rd8(i.offset + 3);
+    b.chip = b.rd8(i.offset + 2);
+    return true;
+}
+
+bool bit_entry(const Bios& b, uint8_t id, BitEntry& e) {
+    if (!b.bit) return false;
+    const uint8_t n = b.rd8(b.bit + 10), sz = b.rd8(b.bit + 9);
+    for (uint32_t i = 0, ent = b.bit + 12; i < n; ++i, ent += sz) {
+        if (b.rd8(ent) != id) continue;
+        e.id = id;
+        e.version = b.rd8(ent + 1);
+        e.length = b.rd16(ent + 2);
+        e.offset = b.rd16(ent + 4);
+        return true;
+    }
+    return false;
+}
+
+bool bios_shadow(Device& d, Bios& b) {
+    const Mmio& m = d.mmio;
+    bool ok = false;
+    // PRAMIN: the VBIOS copy the display engine points at (nouveau shadowramin.c, GF100 branch).
+    const uint32_t ptr = m.rd(0x619f04);
+    if (!(m.rd(0x022500) & 1) && (ptr & 8) && (ptr & 3) == 1) {
+        uint64_t addr = static_cast<uint64_t>(ptr & 0xffffff00u) << 8;
+        if (!addr) addr = (static_cast<uint64_t>(m.rd(0x001700)) << 16) + 0xf0000;
+        if (addr + kRomWindow <= d.vram_size)
+            ok = shadow_from(b, [&](uint32_t off) { return d.pramin.rd32(addr + off); }) && bios_parse(b);
+    }
+    // PROM through BAR0 with the PCI ROM shadow disabled (nouveau shadowrom.c, no IFR header on GF100).
+    if (!ok) {
+        const uint32_t cfg = m.mask(0x088050, 1, 0);
+        if (m.rd(0x300000) != 0x4947564e)
+            ok = shadow_from(b, [&](uint32_t off) { return m.rd(0x300000 + off); }) && bios_parse(b);
+        m.wr(0x088050, cfg);
+    }
+    if (!ok) b.data.reset();
+    return ok;
+}
+
+// ---- DCB 4.x ----
+
+namespace {
+
+uint32_t dcb_table(const Bios& b, uint8_t& ver, uint8_t& hdr, uint8_t& cnt, uint8_t& len) {
+    const uint16_t dcb = b.rd16(0x36);
+    if (!dcb) return 0;
+    ver = b.rd8(dcb);
+    if (ver < 0x30 || ver >= 0x42 || b.rd32(dcb + 6) != 0x4edcbdcb) return 0;
+    hdr = b.rd8(dcb + 1), cnt = b.rd8(dcb + 2), len = b.rd8(dcb + 3);
+    return dcb;
+}
+
+uint32_t ccb_table(const Bios& b, uint8_t& ver, uint8_t& hdr, uint8_t& cnt, uint8_t& len) {
+    const uint32_t dcb = dcb_table(b, ver, hdr, cnt, len);
+    const uint16_t i2c = dcb ? b.rd16(dcb + 4) : 0;
+    if (!i2c) return 0;
+    ver = b.rd8(i2c), hdr = b.rd8(i2c + 1), cnt = b.rd8(i2c + 2), len = b.rd8(i2c + 3);
+    return ver >= 0x30 && ver < 0x42 ? i2c : 0;
+}
+
+} // namespace
+
+bool dcb_parse(const Bios& b, gpu::Vec<DcbOutput>& out) {
+    out.clear();
+    uint8_t ver = 0, hdr = 0, cnt = 0, len = 0;
+    const uint32_t dcb = dcb_table(b, ver, hdr, cnt, len);
+    // nv50_disp_oneinit() only accepts DCB 4.x on this display class.
+    if (!dcb || (ver & 0xf0) != 0x40 || len < 8) return false;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint32_t ent = dcb + hdr + i * len;
+        const uint32_t conn = b.rd32(ent), conf = b.rd32(ent + 4);
+        DcbOutput o;
+        o.index = static_cast<uint8_t>(i);
+        o.or_mask = (conn >> 24) & 0xf;
+        o.location = (conn >> 20) & 0x3;
+        o.bus = (conn >> 16) & 0xf;
+        o.connector = (conn >> 12) & 0xf;
+        o.heads = (conn >> 8) & 0xf;
+        o.i2c_index = (conn >> 4) & 0xf;
+        o.type = conn & 0xf;
+        if (o.type == kDcbEol) break;
+        switch (o.type) {
+        case kDcbAnalog: o.crt_maxfreq = (conf & 0xff) * 10000u; break;
+        case kDcbTmds:
+        case kDcbLvds:
+        case kDcbDp:
+            o.link = (conf >> 4) & 0x3;
+            o.extdev = o.location ? (conf >> 8) & 0xff : 0;
+            break;
+        default: break;
+        }
+        o.duallink = o.link == 3;
+        o.hasht = static_cast<uint16_t>(o.extdev << 8 | o.location << 4 | o.type);
+        o.hashm = static_cast<uint16_t>(o.heads << 8 | o.link << 6 | o.or_mask);
+        if (!out.push(o)) return false;
+    }
+    return true;
+}
+
+bool ccb_entry(const Bios& b, uint8_t idx, CcbEntry& e) {
+    uint8_t ver = 0, hdr = 0, cnt = 0, len = 0;
+    const uint32_t i2c = ccb_table(b, ver, hdr, cnt, len);
+    e = CcbEntry{};
+    if (!i2c || idx >= cnt) return false;
+    const uint32_t ent = i2c + hdr + idx * len;
+    if (ver >= 0x41) {
+        const uint32_t v = b.rd32(ent);
+        const uint8_t port = v & 0x1f, aux = (v >> 5) & 0x1f;
+        if (port == 0x1f && aux == 0x1f) return true;
+        e.type = 0x80; // PMGR
+        e.drive = port == 0x1f ? kCcbUnused : port;
+        e.auxch = aux == 0x1f ? kCcbUnused : aux;
+        e.share = e.auxch;
+        return true;
+    }
+    e.type = b.rd8(ent + 3);
+    switch (e.type) {
+    case kCcbNvioBit:
+        e.drive = b.rd8(ent) & 0x0f;
+        if (b.rd8(ent + 1) & 1) e.share = b.rd8(ent + 1) >> 1;
+        break;
+    case kCcbNvioAux:
+        e.auxch = b.rd8(ent) & 0x0f;
+        if (b.rd8(ent + 1) & 1) e.share = e.auxch;
+        break;
+    default:
+        e.type = kCcbUnused; // pre-NV50 types do not occur with DCB 4.x
+        break;
+    }
+    return true;
+}
+
+uint8_t ccb_default(const Bios& b, bool secondary) {
+    uint8_t ver = 0, hdr = 0, cnt = 0, len = 0;
+    const uint32_t i2c = ccb_table(b, ver, hdr, cnt, len);
+    if (!i2c) return 2;
+    const uint8_t v = b.rd8(i2c + 4);
+    return secondary ? v >> 4 : v & 0x0f;
+}
+
+uint8_t conn_type(const Bios& b, uint8_t idx) {
+    uint8_t ver = 0, hdr = 0, cnt = 0, len = 0;
+    const uint32_t dcb = dcb_table(b, ver, hdr, cnt, len);
+    if (!dcb || hdr < 0x16) return 0xff;
+    const uint16_t t = b.rd16(dcb + 0x14);
+    if (!t) return 0xff;
+    const uint8_t cver = b.rd8(t), chdr = b.rd8(t + 1), ccnt = b.rd8(t + 2), clen = b.rd8(t + 3);
+    if ((cver != 0x30 && cver != 0x40) || idx >= ccnt) return 0xff;
+    return b.rd8(t + chdr + idx * clen);
+}
+
+// ---- Output device tables (BIT 'U' version 1, display table 0x20-0x22) ----
+
+bool ied_outp_match(const Bios& b, uint16_t type, uint16_t mask, OutpEntry& e) {
+    BitEntry u;
+    if (!bit_entry(b, 'U', u) || u.version != 1) return false;
+    const uint16_t t = b.rd16(u.offset);
+    if (!t) return false;
+    const uint8_t ver = b.rd8(t);
+    if (ver < 0x20 || ver > 0x22) return false;
+    const uint8_t hdr = b.rd8(t + 1), len = b.rd8(t + 2), cnt = b.rd8(t + 3), sub = b.rd8(t + 4);
+    if (len < 2 || sub < 0x0a) return false;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint16_t data = b.rd16(t + hdr + i * len);
+        if (!data) continue;
+        e = OutpEntry{};
+        e.data = data;
+        e.ver = ver, e.hdr = sub, e.cnt = b.rd8(data + 5), e.len = 6;
+        e.type = b.rd16(data);
+        e.mask = b.rd32(data + 2);
+        if (ver <= 0x20) e.mask |= 0x00c0; // any link
+        e.script[0] = b.rd16(data + 6);
+        e.script[1] = b.rd16(data + 8);
+        e.script[2] = sub >= 0x0c ? b.rd16(data + 0x0a) : 0;
+        if (e.type == type && (e.mask & mask) == mask) return true;
+    }
+    return false;
+}
+
+bool ied_ocfg_match(const Bios& b, const OutpEntry& o, uint8_t proto, uint8_t flags, OcfgEntry& e) {
+    for (uint32_t i = 0; i < o.cnt; ++i) {
+        const uint32_t data = o.data + o.hdr + i * o.len;
+        e.proto = b.rd8(data);
+        e.flags = b.rd8(data + 1); // nouveau reads 16 bits into a u8; byte 2 belongs to clkcmp[0]
+        e.clkcmp[0] = b.rd16(data + 2);
+        e.clkcmp[1] = b.rd16(data + 4);
+        if ((e.proto == proto || e.proto == 0xff) && e.flags == flags) return true;
+    }
+    return false;
+}
+
+uint16_t ied_oclk_match(const Bios& b, uint16_t cmp, uint32_t khz) {
+    // nvbios_oclk_match() walks until a matching threshold; bounded by the 16-bit table address space.
+    for (uint32_t n = 0; cmp && n < 0x4000; ++n, cmp = static_cast<uint16_t>(cmp + 4))
+        if (khz / 10 >= b.rd16(cmp)) return b.rd16(cmp + 2);
+    return 0;
+}
+
+} // namespace fb::nvf
