@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/hwreg.h"
 #include "abi/isa.h"
 #include "abi/pci.h"
 #include "abi/ring.h"
@@ -310,6 +311,7 @@ enum class FdKind : uint8_t {
     kProcPerf    = 32,// Virtual /proc/perf (kernel & per-task syscall/IPC/IRQ/PC profiler)
     kDevDt       = 33,// Virtual /dev/dt (Flattened Device Tree node listing)
     kDevIsa      = 34,// Virtual /dev/isa (ISA & ISAPnP 1.0a bus enumeration)
+    kProcCpuTopo = 35,// Virtual /proc/cputopo (per-CPU package/die/core/thread ids)
 };
 
 struct PciDevice {
@@ -961,6 +963,13 @@ struct alignas(64) PerCpu {
     InterCoreRing to_cpu{};
     uint32_t reply_val = 0;
     volatile uint32_t reply_seq = 0;
+    hal::CpuTopology topo{};
+    // HAL CPU register read executed on this CPU for a requester on another CPU.
+    volatile uint32_t reg_req_seq = 0;
+    volatile uint32_t reg_ack_seq = 0;
+    uint32_t reg_num = 0;
+    int32_t reg_rc = 0;
+    uint64_t reg_val = 0;
 };
 PerCpu g_per_cpu[hal::kMaxCpus]{};
 uint32_t g_online_cpu_mask = 1u;
@@ -972,6 +981,18 @@ inline hal::CpuId current_cpu() {
     if (!g_hal || !g_hal->cpu_id) return 0u;
     const hal::CpuId id = g_hal->cpu_id();
     return (id < hal::kMaxCpus) ? id : 0u;
+}
+
+// Answers a pending cross-CPU register read; lock-free, safe from IPI and lock-spin context.
+inline void service_cpu_reg_request(hal::CpuId cpu_id) {
+    if (cpu_id >= hal::kMaxCpus) return;
+    PerCpu& pc = g_per_cpu[cpu_id];
+    const uint32_t req = __atomic_load_n(&pc.reg_req_seq, __ATOMIC_ACQUIRE);
+    if (req == __atomic_load_n(&pc.reg_ack_seq, __ATOMIC_RELAXED)) return;
+    uint64_t v = 0;
+    pc.reg_rc = g_hal->cpu_reg_read(pc.reg_num, &v);
+    pc.reg_val = v;
+    __atomic_store_n(&pc.reg_ack_seq, req, __ATOMIC_RELEASE);
 }
 
 inline void service_pending_tlb_shootdown(hal::CpuId cpu_id) {
@@ -998,7 +1019,10 @@ inline void service_pending_tlb_shootdown(hal::CpuId cpu_id) {
 
 inline void kern_lock_acquire() {
     const hal::CpuId cpu = current_cpu();
-    g_kern_lock.lock_polling([cpu]() { service_pending_tlb_shootdown(cpu); }, &g_kern_lock_spins);
+    g_kern_lock.lock_polling([cpu]() {
+        service_pending_tlb_shootdown(cpu);
+        service_cpu_reg_request(cpu);
+    }, &g_kern_lock_spins);
 }
 
 inline void kern_lock_release() {
@@ -1868,6 +1892,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (str_eq(resolved, resolved_len, "/proc/cpuinfo")) {
         return alloc_fd(t, FdKind::kProcCpuinfo, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, abi::kCpuTopoPath)) {
+        return alloc_fd(t, FdKind::kProcCpuTopo, 0, sqe.op_flags);
     }
     if (str_eq(resolved, resolved_len, "/proc/rtc")) {
         return alloc_fd(t, FdKind::kProcRtc, 0, sqe.op_flags);
@@ -2947,6 +2974,20 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcCpuTopo) {
+        kern::String out;
+        for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+            if ((g_online_cpu_mask & (1u << c)) == 0) continue;
+            const hal::CpuTopology& tp = g_per_cpu[c].topo;
+            if (tp.valid) {
+                out.fmt("cpu=%u hwid=0x%x package=%u die=%u core=%u thread=%u node=%u\n",
+                        c, tp.hw_id, tp.package, tp.die, tp.core, tp.thread, tp.node);
+            } else {
+                out.fmt("cpu=%u hwid=0x%x package=0 die=0 core=%u thread=0 node=0\n", c, c, c);
+            }
+        }
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
     if (fd.kind == FdKind::kProcCmdline) {
         kern::String out;
         if (g_boot && g_boot->cmdline && g_boot->cmdline[0]) out += g_boot->cmdline;
@@ -3171,7 +3212,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args env cwd meminfo top uptime cpuinfo cmdline";
+            out += "ps mounts args env cwd meminfo top uptime cpuinfo cputopo cmdline";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -3814,7 +3855,74 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
     out.flags |= abi::kPciBarMapped | (is_wc ? abi::kPciBarWc : 0u);
 }
 
+kern::SpinLock g_cpu_reg_lock;
+
+int32_t hw_reg_status(int32_t rc) {
+    switch (rc) {
+    case hal::kHwRegOk:     return abi::kErrOk;
+    case hal::kHwRegDenied: return abi::kErrPerm;
+    case hal::kHwRegFault:  return abi::kErrIo;
+    default:                return abi::kErrNotImpl;
+    }
+}
+
+// Runs the HAL CPU register read on `cpu`: directly, or by IPI into its PerCpu mailbox.
+int32_t cpu_reg_read_on(hal::CpuId cpu, uint32_t reg, uint64_t* out) {
+    if (!g_hal->cpu_reg_read) return abi::kErrNotImpl;
+    if (cpu >= hal::kMaxCpus || (g_online_cpu_mask & (1u << cpu)) == 0 ||
+        __atomic_load_n(&g_per_cpu[cpu].online, __ATOMIC_ACQUIRE) == 0) {
+        return abi::kErrNoEnt;
+    }
+    const hal::CpuId me = current_cpu();
+    if (cpu == me) return hw_reg_status(g_hal->cpu_reg_read(reg, out));
+    if (!g_hal->ipi_send) return abi::kErrNotImpl;
+    auto poll = [me]() {
+        service_pending_tlb_shootdown(me);
+        service_cpu_reg_request(me);
+    };
+    g_cpu_reg_lock.lock_polling(poll);
+    PerCpu& pc = g_per_cpu[cpu];
+    pc.reg_num = reg;
+    const uint32_t seq = pc.reg_req_seq + 1u;
+    __atomic_store_n(&pc.reg_req_seq, seq, __ATOMIC_RELEASE);
+    g_hal->ipi_send(cpu);
+    bool done = false;
+    for (uint32_t spin = 0; spin < 50000000u && !done; ++spin) {
+        done = __atomic_load_n(&pc.reg_ack_seq, __ATOMIC_ACQUIRE) == seq;
+        if (!done) {
+            poll();
+            kern::cpu_relax();
+        }
+    }
+    const int32_t rc = done ? hw_reg_status(pc.reg_rc) : abi::kErrTimedOut;
+    if (done) *out = pc.reg_val;
+    g_cpu_reg_lock.unlock();
+    return rc;
+}
+
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == abi::kDevMapCpuReg || sqe.op_flags == abi::kDevMapSideband) {
+        // Read-only hardware monitoring registers; the arch HAL enforces the register allow-list.
+        if ((t->caps & (abi::kCapSuper | abi::kCapHwmon)) == 0) return abi::kErrPerm;
+        int32_t rc = abi::kErrNotImpl;
+        if (sqe.op_flags == abi::kDevMapCpuReg) {
+            if (sqe.len < sizeof(uint64_t)) return abi::kErrInval;
+            uint64_t v = 0;
+            rc = cpu_reg_read_on(static_cast<hal::CpuId>(sqe.aux[0]), static_cast<uint32_t>(sqe.aux[1]), &v);
+            if (rc == abi::kErrOk && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &v, sizeof(v))) {
+                rc = abi::kErrPerm;
+            }
+        } else if (g_hal->sideband_read) {
+            if (sqe.len < sizeof(uint32_t)) return abi::kErrInval;
+            uint32_t v = 0;
+            rc = hw_reg_status(g_hal->sideband_read(static_cast<uint32_t>(sqe.aux[2]), static_cast<uint32_t>(sqe.aux[0]),
+                                                    static_cast<uint32_t>(sqe.aux[1]), &v));
+            if (rc == abi::kErrOk && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &v, sizeof(v))) {
+                rc = abi::kErrPerm;
+            }
+        }
+        return rc;
+    }
     if (sqe.op_flags == 3 || sqe.op_flags == 4) {
         // op_flags == 3: scoped per-device PCI handle (BAR mapping + metadata).
         // op_flags == 4: scoped PCI config space read32 (aux[0]=bdf, aux[1]=offset).
@@ -3836,7 +3944,9 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
                      (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
-                     (t->caps & kCapBlk) != 0);
+                     (t->caps & kCapBlk) != 0) ||
+                    (sqe.op_flags == 4 && d.cls == abi::kPciClassBridge && d.sub == 0x00u &&
+                     (t->caps & abi::kCapHwmon) != 0);
                 if (!allowed) {
                     return abi::kErrPerm;
                 }
@@ -7899,6 +8009,7 @@ void on_ipi(hal::CpuId cpu_id) {
     // 1. Lock-free TLB shootdown + IPI mailbox (ping/pong, remote-read).
     //    MUST NOT acquire g_kern_lock here to avoid deadlock with a sender holding g_kern_lock.
     service_pending_tlb_shootdown(cpu_id);
+    service_cpu_reg_request(cpu_id);
     InterCoreMsg msg{};
     while (g_per_cpu[cpu_id].to_cpu.pop(msg)) {
         if (msg.kind == 1) { // kPing
@@ -7943,6 +8054,7 @@ void on_ipi(hal::CpuId cpu_id) {
 void secondary_kernel_main(hal::CpuId cpu_id) {
     if (cpu_id >= hal::kMaxCpus) g_hal->cpu_idle();
     g_per_cpu[cpu_id].current_idx = kMaxTasks;
+    if (g_hal->cpu_topology) g_hal->cpu_topology(&g_per_cpu[cpu_id].topo);
     __atomic_store_n(&g_per_cpu[cpu_id].idle, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_per_cpu[cpu_id].online, 1u, __ATOMIC_RELEASE);
     if (cpu_id == g_sec_cpu_id) {
@@ -8286,6 +8398,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     kwrite("\n");
 
     ops.register_callbacks(&g_callbacks);
+    if (ops.cpu_topology) ops.cpu_topology(&g_per_cpu[boot.boot_cpu_id].topo);
 
     // Symmetric SMP bring-up when HAL reports >1 CPU.
     g_sec_cpu_id = boot.boot_cpu_id ^ 1u;
@@ -8348,7 +8461,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
     // init delegates least-privilege capabilities to servers & clients and serves /proc/svc.
     const uint32_t init_caps = kCapConsole | kCapServer | kCapBlk | kCapNet |
-                               kCapSpawn | kCapBind | kCapSuper;
+                               kCapSpawn | kCapBind | kCapSuper | abi::kCapHwmon;
     spawn_elf_task(boot, 0, "init", init_caps, true);
 
     g_per_cpu[boot.boot_cpu_id].current_idx = 0;

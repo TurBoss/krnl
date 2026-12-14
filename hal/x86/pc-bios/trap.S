@@ -74,6 +74,9 @@
 .global hal_exc_default_entry
 .global hal_ap_trampoline_start
 .global hal_ap_trampoline_end
+.global hal_rdmsr_safe
+.global hal_rdmsr_insn
+.global hal_rdmsr_fault
 
 /* void hal_gdt_flush(uint32_t gdt_ptr_addr) */
 hal_gdt_flush:
@@ -272,6 +275,23 @@ hal_trap_common:
     popa
     add $8, %esp          /* pop vector + error_code */
     iret
+
+/*
+ * int hal_rdmsr_safe(uint32_t msr, uint64_t* out), cdecl.
+ * A #GP at hal_rdmsr_insn resumes at hal_rdmsr_fault (hal_trap_handler fixup).
+ */
+hal_rdmsr_safe:
+    mov 4(%esp), %ecx
+hal_rdmsr_insn:
+    rdmsr
+    mov 8(%esp), %ecx
+    mov %eax, (%ecx)
+    mov %edx, 4(%ecx)
+    xor %eax, %eax
+    ret
+hal_rdmsr_fault:
+    mov $1, %eax
+    ret
 
 /*
  * 16-bit -> 32-bit AP startup trampoline, copied to physical 0x8000 by cpu_start().

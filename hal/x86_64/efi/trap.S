@@ -75,6 +75,9 @@
 .global hal_exc_default_entry
 .global hal_ap_trampoline_start
 .global hal_ap_trampoline_end
+.global hal_rdmsr_safe
+.global hal_rdmsr_insn
+.global hal_rdmsr_fault
 
 /*
  * MS x64 ABI (used by UEFI): args in rcx, rdx, r8, r9.
@@ -388,6 +391,22 @@ hal_trap_common:
     swapgs                /* restore user GS before returning to Ring 3 */
 .Ltrap_iret_kern:
     iretq
+
+/*
+ * int hal_rdmsr_safe(uint32_t msr, uint64_t* out), MS x64 ABI: ecx = msr, rdx = out.
+ * A #GP at hal_rdmsr_insn resumes at hal_rdmsr_fault (hal_trap_handler fixup).
+ */
+hal_rdmsr_safe:
+    mov %rdx, %r8
+hal_rdmsr_insn:
+    rdmsr
+    mov %eax, (%r8)
+    mov %edx, 4(%r8)
+    xor %eax, %eax
+    ret
+hal_rdmsr_fault:
+    mov $1, %eax
+    ret
 
 /*
  * 16-bit real mode -> 32-bit protected mode -> 64-bit long mode AP trampoline.
