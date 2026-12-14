@@ -233,7 +233,7 @@ FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     const char* why = d.disp && d.disp->why ? d.disp->why : "display: out of memory";
     static char info[160];
-    const char* parts[] = {"ok ", d.chip->name, boot_fb ? "" : " (cold)", accel ? ", 2d" : ", no accel: ",
+    const char* parts[] = {"ok ", d.chip->name, boot_fb ? "" : " (cold)", !accel ? ", no accel: " : d.sifc_order ? ", 2d, mono" : ", 2d",
                            accel ? "" : accel_why, disp ? ", display" : ", boot fb: ", disp ? "" : why};
     size_t n = 0;
     for (const char* p : parts)

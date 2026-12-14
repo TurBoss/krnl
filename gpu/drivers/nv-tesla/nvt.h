@@ -56,6 +56,7 @@ struct Chan {
     uint32_t gp_put = 0, gp_entries = 0;
     uint32_t push_put = 0, push_words = 0, push_start = 0;
     uint32_t seq = 0, seq_kicked = 0;
+    bool lost = false; // a fence timed out: the channel is not used again
 };
 
 struct Gr {
@@ -78,6 +79,7 @@ struct Device : nv::Gpu {
     Gr gr;
     bool posted_here = false;
     bool gddr5 = false;   // 0x100714 memory type 4 (nv50_ram_ctor), selects a ctxnv50 default
+    uint8_t sifc_order = 0; // SIFC bitmap byte order in a data word, measured by accel_init (0: unusable)
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
@@ -118,6 +120,7 @@ void grctx_fill(Device& d, uint64_t ctx_vram);
 // accel.cc
 bool accel_init(Device& d);
 void accel_hook(Device& d);
+void accel_lost(Device& d);
 
 // Push buffer writer: NV50 method headers (subchannel 13:15, method 2:12, count 18:28; 0x40000000 non-incr).
 class Pb {

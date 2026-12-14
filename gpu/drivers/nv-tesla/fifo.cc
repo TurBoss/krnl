@@ -79,6 +79,7 @@ uint32_t ramht_hash(uint32_t handle, uint32_t chid) {
 bool fifo_init(Device& d) {
     const Mmio& m = d.mmio;
     Chan& c = d.chan;
+    c = Chan{};
     c.lay = d.chip->g84_fifo ? &kInstG84 : &kInstNv50;
     c.runlist = d.alloc(d.gpu_heap, 0x2000);
     if (!c.runlist) return d.fail("fifo: no vram for the runlist");
@@ -167,7 +168,7 @@ bool chan_start(Device& d) {
 // Reserve contiguous ring space; on wrap the whole ring is drained first.
 volatile uint32_t* push_reserve(Device& d, uint32_t words) {
     Chan& c = d.chan;
-    if (words + 2 * kFenceWords > c.push_words) return nullptr;
+    if (c.lost || words + 2 * kFenceWords > c.push_words) return nullptr;
     if (c.push_put + words + 2 * kFenceWords > c.push_words) {
         if (!fence_wait(d, fence_emit(d))) return nullptr;
         c.push_put = c.push_start = 0;
@@ -205,10 +206,12 @@ void push_kick(Device& d) {
 // A fence landing in the reserved tail drains the ring and restarts it at the beginning.
 uint32_t fence_emit(Device& d) {
     Chan& c = d.chan;
+    if (c.lost) return c.seq;
     if (c.push_put + 2 * kFenceWords > c.push_words) {
         if (c.push_put + kFenceWords <= c.push_words) write_fence(d);
         if (!d.mmio.wait(2000 * kMsec, [&] { return fence_done(d, c.seq); })) {
             d.fail("fifo: fence timeout at ring wrap");
+            accel_lost(d);
             return c.seq;
         }
         c.push_put = c.push_start = 0;
@@ -222,6 +225,7 @@ bool fence_done(Device& d, uint32_t seq) {
 }
 
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
+    if (d.chan.lost) return false;
     if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_emit(d);
     if (static_cast<int32_t>(seq - d.chan.seq_kicked) > 0) push_kick(d);
     if (d.mmio.wait(timeout_ns, [&] { return fence_done(d, seq); })) return true;
@@ -229,6 +233,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     fifo_poll_errors(d);
     gr_poll_errors(d);
     if (d.status == before) d.fail("fifo: fence timeout");
+    accel_lost(d);
     return false;
 }
 
