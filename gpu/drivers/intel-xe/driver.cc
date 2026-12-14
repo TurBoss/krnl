@@ -100,11 +100,17 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     set_info(d, "dg1 lmem ", d.lmem_size >> 20, " MiB");
     set_info(d, " pool ", d.scanout.size >> 20, " MiB");
 
-    // Display cold init follows in phase 1; without a scanout there is nothing to hand to gpu-srv yet.
-    d.status = "ok, no display";
-    set_info(d, " ok, no display");
-    d.log("probe: ", ~0ull, d.info);
-    return nullptr;
+    if (!display_init(d)) {
+        d.log("probe: display bring-up failed: ", ~0ull, d.status);
+        return nullptr;
+    }
+    display_hook(d);
+    set_info(d, " display ", b.width, "x");
+    set_info(d, "", b.height);
+    d.status = "ok";
+    set_info(d, " ok");
+    b.hw_info = d.info;
+    return &b;
 }
 
 } // namespace fb
