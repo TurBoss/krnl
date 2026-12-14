@@ -136,6 +136,15 @@ inline constexpr uint32_t kSpawnServer = 1u << 11;// op_flags bit: grant kCapSer
 inline constexpr uint32_t kSpawnArgv = 1u << 12;
 inline constexpr size_t kSpawnArgBytes = 128;
 inline constexpr size_t kSpawnArgCount = 15;
+// kSpawn aux[2] stdio inheritance: kSpawnStdio passes the caller's fd (bits 16-31) as the child's
+// fd 0 and fd (bits 0-15) as fd 1, kSpawnStderr passes fd (bits 48-63) as fd 2. 0xFFFF skips a slot.
+inline constexpr uint64_t kSpawnStdio  = 1ULL << 32;
+inline constexpr uint64_t kSpawnStderr = 1ULL << 33;
+inline constexpr uint64_t spawn_stdio(int32_t in_fd, int32_t out_fd, int32_t err_fd = -1) {
+    return kSpawnStdio | (static_cast<uint64_t>(static_cast<uint16_t>(in_fd)) << 16) |
+           static_cast<uint16_t>(out_fd) |
+           (err_fd >= 0 ? kSpawnStderr | (static_cast<uint64_t>(static_cast<uint16_t>(err_fd)) << 48) : 0u);
+}
 
 enum ConsoleDevKind : uint32_t {
     kConsole16550Mmio      = 1,
@@ -192,6 +201,7 @@ struct PollFd {
 };
 
 enum Signal : uint32_t {
+    kSigHup  = 1,
     kSigInt  = 2,
     kSigKill = 9,
     kSigUsr1 = 10,

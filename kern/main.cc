@@ -5254,28 +5254,26 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         child->args[args_len] = '\0';
         child->args_len = args_len;
 
-        // Optional stdin (fd 0) / stdout (fd 1) FD inheritance for multi-process pipelines.
-        if ((sqe.aux[2] & (1ULL << 32)) != 0) {
-            const uint32_t in_fd = static_cast<uint32_t>((sqe.aux[2] >> 16) & 0xFFFFu);
-            const uint32_t out_fd = static_cast<uint32_t>(sqe.aux[2] & 0xFFFFu);
-            if (in_fd < kMaxFds && caller->fds[in_fd].kind != FdKind::kNone) {
-                child->fds[0] = caller->fds[in_fd];
-                if (child->fds[0].kind == FdKind::kPipeRead && child->fds[0].service_idx < kMaxPipes) {
-                    ++g_pipes[child->fds[0].service_idx].read_open;
-                } else if (child->fds[0].kind == FdKind::kSocket) {
-                    if (child->fds[0].service_idx < kMaxPipes) ++g_pipes[child->fds[0].service_idx].read_open;
-                    if (child->fds[0].server_fid < kMaxPipes) ++g_pipes[child->fds[0].server_fid].write_open;
-                }
+        // Optional stdio inheritance: bit 32 enables fd 0 (bits 16-31) and fd 1 (bits 0-15),
+        // bit 33 enables fd 2 (bits 48-63). Pipe/socket ends take a reference per inherited fd.
+        auto inherit_fd = [&](size_t child_fd, uint32_t parent_fd) {
+            if (parent_fd >= kMaxFds || caller->fds[parent_fd].kind == FdKind::kNone) return;
+            const FdEntry& e = child->fds[child_fd] = caller->fds[parent_fd];
+            if (e.kind == FdKind::kPipeRead && e.service_idx < kMaxPipes) {
+                ++g_pipes[e.service_idx].read_open;
+            } else if (e.kind == FdKind::kPipeWrite && e.service_idx < kMaxPipes) {
+                ++g_pipes[e.service_idx].write_open;
+            } else if (e.kind == FdKind::kSocket) {
+                if (e.service_idx < kMaxPipes) ++g_pipes[e.service_idx].read_open;
+                if (e.server_fid < kMaxPipes) ++g_pipes[e.server_fid].write_open;
             }
-            if (out_fd < kMaxFds && caller->fds[out_fd].kind != FdKind::kNone) {
-                child->fds[1] = caller->fds[out_fd];
-                if (child->fds[1].kind == FdKind::kPipeWrite && child->fds[1].service_idx < kMaxPipes) {
-                    ++g_pipes[child->fds[1].service_idx].write_open;
-                } else if (child->fds[1].kind == FdKind::kSocket) {
-                    if (child->fds[1].service_idx < kMaxPipes) ++g_pipes[child->fds[1].service_idx].read_open;
-                    if (child->fds[1].server_fid < kMaxPipes) ++g_pipes[child->fds[1].server_fid].write_open;
-                }
-            }
+        };
+        if ((sqe.aux[2] & abi::kSpawnStdio) != 0) {
+            inherit_fd(0, static_cast<uint32_t>((sqe.aux[2] >> 16) & 0xFFFFu));
+            inherit_fd(1, static_cast<uint32_t>(sqe.aux[2] & 0xFFFFu));
+        }
+        if ((sqe.aux[2] & abi::kSpawnStderr) != 0) {
+            inherit_fd(2, static_cast<uint32_t>((sqe.aux[2] >> 48) & 0xFFFFu));
         }
         if ((sqe.op_flags & abi::kSpawnCore1) != 0 && g_online_cpu_count > 1u) {
             child->cpu_affinity = static_cast<uint8_t>(1u << g_sec_cpu_id);
@@ -5514,7 +5512,7 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
                 return abi::kErrPerm;
             }
             if ((caller->caps & kCapSuper) == 0 &&
-                !((caller->caps & kCapConsole) != 0 && sig == abi::kSigInt) &&
+                !((caller->caps & kCapConsole) != 0 && (sig == abi::kSigInt || sig == abi::kSigHup)) &&
                 t.parent_tid != caller->id && t.uid != caller->uid) {
                 return abi::kErrPerm;
             }
