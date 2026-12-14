@@ -398,88 +398,140 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                 : "[sh] fs_stat FAIL\n");
 }
 
+// Logs in to "rshd --once" over loopback telnet and drives the PTY-backed sh: line editing,
+// an external ELF with PTY stdin/stdout and Ctrl-D, then "exit" closing the connection.
 [[gnu::noinline]] void run_rshtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "rshd";
-    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                                           reinterpret_cast<uintptr_t>(kMod),
-                                                           sizeof(kMod) - 1, 0, 175));
-    // Give rshd time to open PTY and announce TCP port 2323 (especially on slow GXemul mips64).
-    for (int i = 0; i < 16; ++i) {
-        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 176));
-    }
+    static constexpr char kArgs[] = "rshd --once --port 2324 --password selftest";
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSuper | abi::kCapSpawn | abi::kCapBind,
+                                reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, 0, 175);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(kArgs);
+    sp.aux[1] = sizeof(kArgs) - 1;
+    const int32_t tid = usr::ring_call(ring, sp);
 
-    auto shm_read = [&](int32_t fd, uint32_t off, uint32_t max_len) {
-        shm_buf[off] = '\0';
-        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, max_len, 0, 177);
-        rd.flags = abi::kSqeFlagShm;
-        rd.aux[0] = shm_id;
-        rd.offset = off;
-        (void)ring_call_retry(ring, rd);
+    static char rx[4096];
+    size_t rx_len = 0, mark = 0;
+    int32_t cfd = -1, dfd = -1;
+    bool closed = false;
+    const char* stage = "connect";
+    auto pause = [&]() { (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 176)); };
+    auto io = [&](abi::OpCode op, int32_t fd, uint32_t len) {
+        abi::Sqe sq = usr::make_sqe(op, static_cast<uint32_t>(fd), 0, len, 0, 177);
+        sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        sq.aux[0] = shm_id;
+        sq.offset = 2560;
+        return usr::ring_call(ring, sq);
     };
-
-    char rx[64]{};
-    const int32_t cfd = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
-    if (cfd >= 0) {
-        shm_read(cfd, 2560, 16);
-        const uint32_t cid = parse_u32(shm_buf + 2560);
-        char ctlp[32], datap[32];
-        size_t p = 0;
-        p = usr::append_str(ctlp, p, "/net/tcp/");
-        p = usr::append_uint(ctlp, p, cid);
-        p = usr::append_str(ctlp, p, "/ctl");
-        ctlp[p] = '\0';
-        p = 0;
-        p = usr::append_str(datap, p, "/net/tcp/");
-        p = usr::append_uint(datap, p, cid);
-        p = usr::append_str(datap, p, "/data");
-        datap[p] = '\0';
-
-        const int32_t ctl_fd = open_retry(ring, ctlp, abi::kOpenWrite);
-        if (ctl_fd >= 0) {
-            static constexpr char kConn[] = "connect 127.0.0.1!2323";
-            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
-                                                      reinterpret_cast<uintptr_t>(kConn),
-                                                      sizeof(kConn) - 1, 0, 178));
-            usr::close(ring, ctl_fd);
-        }
-        const int32_t dfd = open_retry(ring, datap, abi::kOpenRead | abi::kOpenWrite);
-        if (dfd >= 0) {
-            // Send "echx\bo pty-rsh-ok\n" to exercise PTY backspace line-editing + remote execution!
-            static constexpr char kCmd[] = "echx\bo pty-rsh-ok\n";
-            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
-                                                      reinterpret_cast<uintptr_t>(kCmd),
-                                                      sizeof(kCmd) - 1, 0, 179));
-            for (int tries = 0; tries < 40; ++tries) {
-                shm_read(dfd, 2560, 63);
-                if (shm_buf[2560] != '\0') {
-                    size_t k = 0;
-                    while (k + 1 < sizeof(rx) && shm_buf[2560 + k] != '\0' && shm_buf[2560 + k] != '\n') {
-                        rx[k] = shm_buf[2560 + k];
-                        ++k;
-                    }
-                    rx[k] = '\0';
-                    break;
-                }
-                if (tries < 15) {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 180));
-                } else {
-                    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 181));
+    auto send = [&](const char* msg, size_t n) {
+        for (size_t i = 0; i < n; ++i) shm_buf[2560 + i] = msg[i];
+        mark = rx_len;
+        return io(abi::OpCode::kWrite, dfd, static_cast<uint32_t>(n)) == static_cast<int32_t>(n);
+    };
+    // Collects the stream with telnet commands removed until `token` shows up after `mark`.
+    auto expect = [&](const char* token, uint32_t polls) {
+        const size_t tl = usr::cstr_len(token);
+        for (uint32_t i = 0; i < polls; ++i) {
+            for (size_t k = mark; k + tl <= rx_len; ++k) {
+                size_t m = 0;
+                while (m < tl && rx[k + m] == token[m]) ++m;
+                if (m == tl) {
+                    mark = k + tl;
+                    return true;
                 }
             }
-            static constexpr char kQuit[] = "quit\n";
-            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dfd),
-                                                      reinterpret_cast<uintptr_t>(kQuit),
-                                                      sizeof(kQuit) - 1, 0, 182));
-            usr::close(ring, dfd);
+            if (closed) return false;
+            const int32_t r = io(abi::OpCode::kRead, dfd, 1024);
+            if (r > 0) {
+                for (int32_t k = 0; k < r; ++k) {
+                    const uint8_t c = static_cast<uint8_t>(shm_buf[2560 + k]);
+                    if (c == 0xFF && k + 2 < r && static_cast<uint8_t>(shm_buf[2561 + k]) >= 251) k += 2;
+                    else if (rx_len + 1 < sizeof(rx)) rx[rx_len++] = static_cast<char>(c);
+                }
+                continue;
+            }
+            if (r != abi::kErrAgain && r != 0) closed = true;
+            pause();
         }
-        usr::close(ring, cfd);
+        return false;
+    };
+    auto drop = [&]() {
+        if (dfd >= 0) usr::close(ring, dfd);
+        if (cfd >= 0) usr::close(ring, cfd);
+        cfd = dfd = -1;
+    };
+    // rshd may still be starting: a loopback connect only reaches it once the port is announced.
+    for (int attempt = 0; tid >= 0 && attempt < 20 && !(dfd >= 0 && expect("Password: ", 100)); ++attempt) {
+        drop();
+        rx_len = mark = 0;
+        closed = false;
+        cfd = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+        if (cfd < 0) break;
+        if (io(abi::OpCode::kRead, cfd, 16) <= 0) continue;
+        const uint32_t cid = parse_u32(shm_buf + 2560);
+        char path[32];
+        size_t p = usr::append_str(path, 0, "/net/tcp/");
+        p = usr::append_uint(path, p, cid);
+        path[usr::append_str(path, p, "/ctl")] = '\0';
+        const int32_t ctl_fd = open_retry(ring, path, abi::kOpenWrite);
+        if (ctl_fd >= 0) {
+            static constexpr char kConn[] = "connect 127.0.0.1!2324";
+            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
+                                                      reinterpret_cast<uintptr_t>(kConn), sizeof(kConn) - 1, 0, 178));
+            usr::close(ring, ctl_fd);
+        }
+        path[usr::append_str(path, p, "/data")] = '\0';
+        dfd = open_retry(ring, path, abi::kOpenRead | abi::kOpenWrite);
     }
+
+    // An external program only sees PTY input sent after sh switched the line back to cooked mode.
+    auto wait_child = [&]() {
+        static char ps[2048];
+        for (int i = 0; i < 500; ++i) {
+            const int32_t fd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
+            const int32_t n = (fd >= 0) ? usr::p9_read(ring, fd, ps, sizeof(ps) - 1) : -1;
+            if (fd >= 0) usr::close(ring, fd);
+            ps[n > 0 ? n : 0] = '\0';
+            for (const char* q = ps; *q; ++q) {
+                if (starts_with(q, " elf-exec ") && q[10] != 'Z') return true;
+            }
+            pause();
+        }
+        return false;
+    };
+    char got[64]{};
+    bool ok = dfd >= 0 && !closed;
+    if (ok) { stage = "login"; ok = send("selftest\r\n", 10) && expect("$ ", 1000); }
+    if (ok) {
+        stage = "edit";
+        static constexpr char kEdit[] = "echx\x7fo pty-rsh-ok\r";
+        ok = send(kEdit, sizeof(kEdit) - 1) && expect("\n[sh] pty-rsh-ok\r\n", 1000) && expect("$ ", 1000);
+        if (ok) got[usr::append_str(got, 0, "pty-rsh-ok")] = '\0';
+    }
+    if (ok) {
+        stage = "elf";
+        ok = send("/fs/bin/wc\r", 11) && expect("/fs/bin/wc\r\n", 1000) && wait_child() &&
+             send("one two\r", 8) && send("\x04", 1) && expect("lines=1 words=2 bytes=8", 1000) &&
+             expect("$ ", 1000);
+    }
+    if (ok) {
+        stage = "exit";
+        ok = send("exit\r", 5);
+        (void)expect("\x01", 1000); // never sent: returns once rshd closed the connection
+        ok = ok && closed;
+    }
+    drop();
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
-    char out[128];
-    size_t pos = 0;
-    pos = usr::append_str(out, pos, (rc == 0 && cmd_eq(rx, "pty-rsh-ok"))
-                                    ? "[sh] rshd_pty OK (rx=" : "[sh] rshd_pty FAIL (rx=");
-    pos = usr::append_str(out, pos, rx);
+    char out[256];
+    size_t pos = usr::append_str(out, 0, (ok && rc == 0) ? "[sh] rshd_pty OK (rx=" : "[sh] rshd_pty FAIL (rx=");
+    pos = usr::append_str(out, pos, got);
+    if (!ok) {
+        pos = usr::append_str(out, pos, " stage=");
+        pos = usr::append_str(out, pos, stage);
+        pos = usr::append_str(out, pos, " tail=");
+        for (size_t k = (rx_len > 120) ? rx_len - 120 : 0; k < rx_len; ++k) {
+            out[pos++] = (static_cast<uint8_t>(rx[k]) >= 0x20 && static_cast<uint8_t>(rx[k]) < 0x7F) ? rx[k] : '.';
+        }
+    }
     pos = usr::append_str(out, pos, " exit=");
     pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
     pos = usr::append_str(out, pos, ")\n");
@@ -707,6 +759,12 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
                        : "[sh] sig_handler FAIL\n");
 }
 
+// PTY slave of "sh --pty": the stdio of external commands, and the session input that can hang up.
+static int32_t g_tty_fd = -1;
+static bool g_input_eof = false;
+
+inline int32_t tty_or(int32_t fd) { return fd >= 0 ? fd : g_tty_fd; }
+
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
@@ -725,7 +783,24 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         zc.flags = abi::kSqeFlagShm;
         zc.aux[0] = sid;
         zc.offset = off;
-        (void)ring_call_retry(ring, zc);
+        if (cons_fd != g_tty_fd) {
+            (void)ring_call_retry(ring, zc);
+            continue;
+        }
+        // A PTY write waits for cons-srv: bursts would otherwise reuse a chunk before it is copied,
+        // and a full output queue must hold sh back instead of dropping text.
+        zc.flags |= abi::kSqeFlagWaitReply;
+        while (zc.len > 0) {
+            const int32_t r = usr::ring_call(ring, zc);
+            if (r > 0) {
+                zc.offset += static_cast<uint32_t>(r);
+                zc.len -= static_cast<uint32_t>(r) < zc.len ? static_cast<uint32_t>(r) : zc.len;
+            } else if (r == abi::kErrAgain) {
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 50));
+            } else {
+                return; // hung up
+            }
+        }
     }
 }
 
@@ -1013,6 +1088,8 @@ void record_history(const char* cmd) {
     };
 
     bool done = false;
+    const bool tty = cons_fd == g_tty_fd;
+    uint32_t idle = 0;
     while (!done) {
         for (int32_t z = 0; z < 32; ++z) shm_buf[2560 + z] = '\0';
         abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 32, 0, 90);
@@ -1020,17 +1097,37 @@ void record_history(const char* cmd) {
         crd.aux[0] = shm_id;
         crd.aux[1] = 1;
         crd.offset = 2560;
-        int32_t r = ring_call_retry(ring, crd);
-        if (r <= 0 || shm_buf[2560] == '\0') {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
-            continue;
-        }
         char rchunk[32];
         int32_t rc = 0;
-        const int32_t lim = (r > 32) ? 32 : r;
-        while (rc < lim && shm_buf[2560 + rc] != '\0') {
-            rchunk[rc] = shm_buf[2560 + rc];
-            ++rc;
+        if (tty) {
+            // The PTY answers kErrAgain while idle and an error once the session hung up.
+            crd.flags |= abi::kSqeFlagWaitReply;
+            const int32_t r = usr::ring_call(ring, crd);
+            if (r < 0 && r != abi::kErrAgain) {
+                g_input_eof = true;
+                len = 0;
+                out[0] = '\0';
+                break;
+            }
+            if (r <= 0) {
+                if (++idle < 8) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
+                else (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 91));
+                continue;
+            }
+            idle = 0;
+            rc = (r > 32) ? 32 : r;
+            for (int32_t i = 0; i < rc; ++i) rchunk[i] = shm_buf[2560 + i];
+        } else {
+            int32_t r = ring_call_retry(ring, crd);
+            if (r <= 0 || shm_buf[2560] == '\0') {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 91));
+                continue;
+            }
+            const int32_t lim = (r > 32) ? 32 : r;
+            while (rc < lim && shm_buf[2560 + rc] != '\0') {
+                rchunk[rc] = shm_buf[2560 + rc];
+                ++rc;
+            }
         }
         for (int32_t i = 0; i < rc && !done; ++i) {
             const char ch = rchunk[i];
@@ -1091,6 +1188,12 @@ void record_history(const char* cmd) {
                 sh_print(ring, cons_fd, shm_id, shm_buf, prompt);
                 continue;
             }
+            if (ch == 0x04 && tty && len == 0) { // Ctrl-D on an empty line ends the session
+                sh_print(ring, cons_fd, shm_id, shm_buf, "exit\n");
+                g_input_eof = true;
+                done = true;
+                break;
+            }
             if (ch == 0x0C) { // Ctrl-L clear screen
                 sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[2J\x1b[H");
                 redraw();
@@ -1135,7 +1238,7 @@ static const char* g_ctl_path = "/dev/consctl";
 
 [[gnu::noinline]] void sh_set_fg_pid(abi::IoRing& ring, int32_t pid) {
     if (!g_ctl_path || g_ctl_path[0] == '\0') return;
-    const int32_t cfd = usr::p9_open(ring, g_ctl_path, abi::kOpenWrite);
+    const int32_t cfd = open_retry(ring, g_ctl_path, abi::kOpenWrite);
     if (cfd < 0) return;
     char msg[24]{};
     size_t mp = usr::append_str(msg, 0, "fg ");
@@ -2227,7 +2330,8 @@ static const char* g_ctl_path = "/dev/consctl";
 
 [[gnu::noinline]] int32_t spawn_file_elf_bg(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                             const char* path, const char* args,
-                                            int32_t infile = -1, int32_t outfile = -1, size_t argv_bytes = 0) {
+                                            int32_t infile = -1, int32_t outfile = -1, size_t argv_bytes = 0,
+                                            int32_t errfile = -1) {
     abi::StatInfo st{};
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
                                 static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
@@ -2275,10 +2379,7 @@ static const char* g_ctl_path = "/dev/consctl";
         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
         sp.aux[1] = argv_bytes ? argv_bytes : usr::cstr_len(args);
     }
-    if (infile >= 0 || outfile >= 0) {
-        sp.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(infile)) << 16) |
-                    static_cast<uint16_t>(outfile);
-    }
+    if (infile >= 0 || outfile >= 0 || errfile >= 0) sp.aux[2] = abi::spawn_stdio(infile, outfile, errfile);
     const int32_t tid = usr::ring_call(ring, sp);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
     return tid;
@@ -2306,7 +2407,8 @@ static const char* g_ctl_path = "/dev/consctl";
         }
         usr::close(ring, in[1]);
     }
-    const int32_t tid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, args, in[0], p[1]);
+    const int32_t tid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, args, input ? in[0] : tty_or(-1),
+                                          capture ? p[1] : tty_or(-1), 0, g_tty_fd);
     if (input) usr::close(ring, in[0]);
     if (capture) usr::close(ring, p[1]);
     if (tid < 0) {
@@ -4149,22 +4251,21 @@ bool sh_copy_output(abi::IoRing& ring, int32_t from, int32_t to, uint32_t offset
 }
 
 int32_t sh_spawn_module(abi::IoRing& ring, const char* name, const char* args, uint32_t mode,
-                        int32_t infile, int32_t outfile) {
+                        int32_t infile, int32_t outfile, int32_t errfile = -1) {
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(name),
                                 static_cast<uint32_t>(usr::cstr_len(name)), mode, 81);
     if (args && *args != '\0') {
         sq.aux[0] = reinterpret_cast<uintptr_t>(args);
         sq.aux[1] = usr::cstr_len(args);
     }
-    sq.aux[2] = (1ULL << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(infile)) << 16) |
-                static_cast<uint16_t>(outfile);
+    sq.aux[2] = abi::spawn_stdio(infile, outfile, errfile);
     return usr::ring_call(ring, sq);
 }
 
 int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWords& words,
-                  int32_t infile, int32_t outfile, bool pipeline) {
+                  int32_t infile, int32_t outfile, bool pipeline, int32_t errfile = -1) {
     const char* name = words.words[0];
-    if (pipeline && cmd_eq(name, "upper")) return sh_spawn_module(ring, "hello", nullptr, 4, infile, outfile);
+    if (pipeline && cmd_eq(name, "upper")) return sh_spawn_module(ring, "hello", nullptr, 4, infile, outfile, errfile);
     if (words.bytes > abi::kSpawnArgBytes) return abi::kErrInval;
     char path[65];
     if (!sh_exec_path(ring, name, path)) return abi::kErrNoEnt;
@@ -4175,9 +4276,9 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
             if (i > 1) tail[len++] = ' ';
             len = usr::append_str(tail, len, words.words[i]);
         }
-        return sh_spawn_module(ring, path + 6, tail, 0, infile, outfile);
+        return sh_spawn_module(ring, path + 6, tail, 0, infile, outfile, errfile);
     }
-    const int32_t pid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, words.buf, infile, outfile, words.bytes);
+    const int32_t pid = spawn_file_elf_bg(ring, shm_id, shm_buf, path, words.buf, infile, outfile, words.bytes, errfile);
     return pid < 0 ? abi::kErrNoEnt : pid;
 }
 
@@ -4265,9 +4366,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         if (capture && usr::pipe(ring, pair) != 0) { status = 1; break; }
         if (i == 0 && shell_source) pipe_source = pair[1];
         else {
-            pids[i] = sh_launch(ring, shm_id, shm_buf, words, infile, pair[1], pipeline);
+            const bool fg = count == 1 && !pipeline;
+            pids[i] = sh_launch(ring, shm_id, shm_buf, words, fg ? tty_or(infile) : infile,
+                                fg ? tty_or(pair[1]) : pair[1], pipeline, g_tty_fd);
             if (pair[1] >= 0) usr::close(ring, pair[1]);
             if (pids[i] < 0) status = pids[i] == abi::kErrNoEnt ? 127 : pids[i] == abi::kErrInval ? 2 : 126;
+            else if (fg) sh_set_fg_pid(ring, pids[i]);
         }
         if (infile >= 0) usr::close(ring, infile);
         infile = pair[0];
@@ -4291,9 +4395,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     if (feeder >= 0) wait_retry(ring, feeder);
     for (size_t i = 0; i < count; ++i) {
         if (pids[i] < 0) continue;
-        if (count == 1 && !pipeline && outfile < 0) sh_set_fg_pid(ring, pids[i]);
         const int32_t result = wait_retry(ring, pids[i]);
-        if (count == 1 && !pipeline && outfile < 0) sh_set_fg_pid(ring, 0);
+        if (count == 1 && !pipeline) sh_set_fg_pid(ring, 0);
         if (i + 1 == count && status == 0) status = result;
     }
     return status;
@@ -4316,9 +4419,10 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         base[blen] = '\0';
         static constexpr char kMod[] = "hello";
         const char* mod_name = cmd_eq(base, "hello") ? kMod : base;
-        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                                               reinterpret_cast<uintptr_t>(mod_name),
-                                                               static_cast<uint32_t>(usr::cstr_len(mod_name)), 2, 82));
+        abi::Sqe bsq = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(mod_name),
+                                     static_cast<uint32_t>(usr::cstr_len(mod_name)), 2, 82);
+        if (g_tty_fd >= 0) bsq.aux[2] = abi::spawn_stdio(-1, g_tty_fd, g_tty_fd);
+        const int32_t pid = usr::ring_call(ring, bsq);
         g_last_bg_pid = pid;
         job_add(pid, base);
         pos = 0;
@@ -4587,6 +4691,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
                         sp.aux[1] = args_len;
                     }
+                    if (g_tty_fd >= 0) sp.aux[2] = abi::spawn_stdio(g_tty_fd, g_tty_fd, g_tty_fd);
                     const int32_t child = usr::ring_call(ring, sp);
                     if (child >= 0) {
                         sh_set_fg_pid(ring, child);
@@ -6427,7 +6532,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t pfd = open_retry(ring, argp + 6, abi::kOpenRead | abi::kOpenWrite);
         if (pfd >= 0) {
             usr::close(ring, cons_fd);
-            cons_fd = pfd;
+            cons_fd = g_tty_fd = pfd;
         }
         char pty_ctl[48]{};
         size_t pcl = usr::cstr_len(argp + 6);
@@ -6444,7 +6549,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const size_t rn = read_interactive_line(ring, cons_fd, pty_ctl,
                                                     static_cast<uint32_t>(shm_id), shm_buf, "$ ",
                                                     rx_cmd, sizeof(rx_cmd));
-            if (cmd_eq(rx_cmd, "exit") || cmd_eq(rx_cmd, "quit")) break;
+            if (g_input_eof || cmd_eq(rx_cmd, "exit") || cmd_eq(rx_cmd, "quit")) break;
             if (rn > 0) {
                 record_history(rx_cmd);
                 run_cmd_chain(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, rx_cmd);

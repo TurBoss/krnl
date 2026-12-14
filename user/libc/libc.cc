@@ -134,6 +134,32 @@ int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = k
     return abi::kErrAgain;
 }
 
+// Blocking read from an inherited server stream such as a PTY slave stdin: the server answers
+// kErrAgain while no data is ready, 0 at end-of-file and kErrReset after a hangup.
+ssize_t read_stream(int fd, void* buf, size_t count) {
+    const size_t n = (count > 2048u) ? 2048u : count;
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(n), 0, 2);
+    sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+    sq.aux[0] = g_shm_id;
+    for (uint32_t idle = 0;; ++idle) {
+        const int32_t r = usr::ring_call(libc_ring(), sq);
+        if (r > 0) {
+            memcpy(buf, g_shm_buf, static_cast<size_t>(r) < n ? static_cast<size_t>(r) : n);
+            return static_cast<ssize_t>(r);
+        }
+        if (r == 0 || r == abi::kErrReset) return 0;
+        if (r != abi::kErrAgain) {
+            errno = EIO;
+            return -1;
+        }
+        if (idle < 16) {
+            usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 2));
+        } else {
+            (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 2));
+        }
+    }
+}
+
 ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
     if (count == 0) return 0;
     if (fd >= 0 && fd < kMaxTrackedFds && g_fd_paths[fd][0] != '\0' && ensure_libc_shm()) {
@@ -158,6 +184,7 @@ ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
     const int32_t r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
                                                                  reinterpret_cast<uintptr_t>(buf),
                                                                  static_cast<uint32_t>(count), 0, 2));
+    if (r == abi::kErrInval && ensure_libc_shm()) return read_stream(fd, buf, count);
     if (r == abi::kErrAgain) {
         errno = EAGAIN;
         return -1;
@@ -1059,7 +1086,18 @@ pid_t getpid(void) {
     return g_pid;
 }
 
-pid_t waitpid(pid_t pid, int* status, int /*options*/) {
+pid_t waitpid(pid_t pid, int* status, int options) {
+    if ((options & WNOHANG) != 0) {
+        const int32_t rc = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid),
+                                                                     0, 0, 1u, 6));
+        if (rc == abi::kErrAgain) return 0;
+        if (rc < 0) {
+            errno = ECHILD;
+            return -1;
+        }
+        if (status) *status = static_cast<int>(rc);
+        return pid;
+    }
     const int32_t rc = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 6));
     if (rc < 0) {
         errno = (rc == abi::kErrAgain) ? EAGAIN : ECHILD;

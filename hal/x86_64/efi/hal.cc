@@ -1308,6 +1308,53 @@ void wait_for_interrupt() {
 }
 
 alignas(16) uint8_t g_efi_mmap_buf[16384];
+// Kernel command line, bounded like the Linux boot protocol cmdline_size of the bzImage header.
+char g_cmdline[256]{};
+
+// Copies a printable ASCII command line; returns false on binary data (e.g. boot manager OptionalData).
+template <class Ch> bool set_cmdline(const Ch* src, size_t max_chars) {
+    size_t n = 0;
+    for (size_t i = 0; i < max_chars && src[i] != 0; ++i) {
+        const uint32_t c = static_cast<uint32_t>(src[i]);
+        if (c == '\t') {
+            if (n + 1 < sizeof(g_cmdline)) g_cmdline[n++] = ' ';
+            continue;
+        }
+        if (c < 0x20u || c > 0x7Eu) {
+            g_cmdline[0] = '\0';
+            return false;
+        }
+        if (n + 1 < sizeof(g_cmdline)) g_cmdline[n++] = static_cast<char>(c);
+    }
+    g_cmdline[n] = '\0';
+    return true;
+}
+
+// UEFI: LoadedImage->LoadOptions holds the UCS-2 options from the shell, boot entry or chainloader.
+void probe_uefi_load_options(EfiHandle image_handle, EfiSystemTable* st) {
+    struct EfiLoadedImage {
+        uint32_t revision;
+        EfiHandle parent_handle;
+        EfiSystemTable* system_table;
+        EfiHandle device_handle;
+        void* file_path;
+        void* reserved;
+        uint32_t load_options_size;
+        void* load_options;
+    };
+    static constexpr EfiGuid kLoadedImageGuid{0x5B1B31A1u, 0x9562u, 0x11D2u,
+                                              {0x8Eu, 0x3Fu, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu}};
+    if (!st || !st->boot_services || !st->boot_services->handle_protocol) return;
+    using HandleProtocolFn = EfiStatus (*)(EfiHandle, const EfiGuid*, void**);
+    const auto handle_protocol = reinterpret_cast<HandleProtocolFn>(st->boot_services->handle_protocol);
+    void* iface = nullptr;
+    if (handle_protocol(image_handle, &kLoadedImageGuid, &iface) != 0 || !iface) return;
+    const auto* li = static_cast<const EfiLoadedImage*>(iface);
+    if (li->load_options && li->load_options_size >= 2u) {
+        (void)set_cmdline(static_cast<const uint16_t*>(li->load_options), li->load_options_size / 2u);
+    }
+}
+
 uint64_t g_gop_fb_phys = 0;
 uint32_t g_gop_fb_w = 0, g_gop_fb_h = 0, g_gop_fb_pitch = 0, g_gop_fb_bpp = 0;
 
@@ -1842,6 +1889,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .acpi_s5_valid = g_acpi.s5_valid,
         .acpi_aml_nodes = g_acpi.aml_nodes,
         .acpi_prt_count = g_acpi.prt_count,
+        .cmdline = g_cmdline,
         .acpi_bsp_apic_id = (g_lapic_base != 0) ? (lapic_r32(0x020) >> 24) : 0u,
     };
 
@@ -1849,6 +1897,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 }
 
 extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_table) {
+    probe_uefi_load_options(image_handle, system_table);
     probe_uefi_gop(system_table);
     probe_acpi_madt(system_table);
     exit_uefi_boot_services(image_handle, system_table);
@@ -1891,6 +1940,9 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
                    (static_cast<uint32_t>(p[off + 2]) << 16) | (static_cast<uint32_t>(p[off + 3]) << 24);
         };
         const uint32_t flags = rd32(mb, 0x00);
+        if ((flags & (1u << 2)) != 0u && rd32(mb, 0x10) != 0u) {
+            (void)set_cmdline(reinterpret_cast<const char*>(static_cast<uintptr_t>(rd32(mb, 0x10))), sizeof(g_cmdline));
+        }
         if ((flags & (1u << 6)) != 0u) {
             const uint32_t mmap_len  = rd32(mb, 0x2C);
             const uint32_t mmap_addr = rd32(mb, 0x30);
@@ -1936,6 +1988,12 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
         auto rd64 = [&](size_t off) -> uint64_t {
             return static_cast<uint64_t>(rd32(off)) | (static_cast<uint64_t>(rd32(off + 4)) << 32);
         };
+
+        // setup_header cmd_line_ptr (0x228) with the 64-bit ext_cmd_line_ptr high half (0x0C8).
+        const uint64_t cmd_pa = rd32(0x228) | (static_cast<uint64_t>(rd32(0x0C8)) << 32);
+        if (cmd_pa != 0u) {
+            (void)set_cmdline(reinterpret_cast<const char*>(static_cast<uintptr_t>(cmd_pa)), sizeof(g_cmdline));
+        }
 
         const uint8_t is_vga = bp[0x0F];
         if (is_vga == 0x23u || is_vga == 0x70u) {
