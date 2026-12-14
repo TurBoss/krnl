@@ -1,12 +1,13 @@
-// NVIDIA Fermi display: VBIOS shadowing, BIT/DCB/CCB/connector and output device (IED) tables
+// NVIDIA Tesla/Fermi VBIOS: shadowing, BIT/DCB/CCB/connector/GPIO, init, RAM config and output device tables
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Table layouts follow nouveau nvkm/subdev/bios/{base,image,pcir,npde,bit,dcb,i2c,conn,disp,shadow*}.c.
+// Table layouts follow nouveau nvkm/subdev/bios/{base,image,pcir,npde,bit,dcb,i2c,conn,disp,gpio,init,
+// ramcfg,M0203,shadow*}.c.
 
-#include "disp.h"
+#include "drivers/nv-common/bios.h"
 
-namespace fb::nvf {
+namespace fb::nv {
 namespace {
 
 constexpr uint32_t kRomWindow = 0x100000; // PRAMIN / PROM readable span
@@ -126,18 +127,18 @@ bool bit_entry(const Bios& b, uint8_t id, BitEntry& e) {
     return false;
 }
 
-bool bios_shadow(Device& d, Bios& b) {
-    const Mmio& m = d.mmio;
+bool bios_shadow(Gpu& g, Bios& b) {
+    const Mmio& m = g.mmio;
     bool ok = false;
-    // PRAMIN: the VBIOS copy the display engine points at (nouveau shadowramin.c, GF100 branch).
+    // PRAMIN: the VBIOS copy the display engine points at (nouveau shadowramin.c); GF100 checks 0x022500.
     const uint32_t ptr = m.rd(0x619f04);
-    if (!(m.rd(0x022500) & 1) && (ptr & 8) && (ptr & 3) == 1) {
+    if (!(g.ops->rom_disp_check && (m.rd(0x022500) & 1)) && (ptr & 8) && (ptr & 3) == 1) {
         uint64_t addr = static_cast<uint64_t>(ptr & 0xffffff00u) << 8;
         if (!addr) addr = (static_cast<uint64_t>(m.rd(0x001700)) << 16) + 0xf0000;
-        if (addr + kRomWindow <= d.vram_size)
-            ok = shadow_from(b, [&](uint32_t off) { return d.pramin.rd32(addr + off); }) && bios_parse(b);
+        if (addr + kRomWindow <= g.vram_size)
+            ok = shadow_from(b, [&](uint32_t off) { return g.pramin.rd32(addr + off); }) && bios_parse(b);
     }
-    // PROM through BAR0 with the PCI ROM shadow disabled (nouveau shadowrom.c, no IFR header on GF100).
+    // PROM through BAR0 with the PCI ROM shadow disabled (nouveau shadowrom.c); IFR images are not handled.
     if (!ok) {
         const uint32_t cfg = m.mask(0x088050, 1, 0);
         if (m.rd(0x300000) != 0x4947564e)
@@ -218,7 +219,7 @@ bool ccb_entry(const Bios& b, uint8_t idx, CcbEntry& e) {
         const uint32_t v = b.rd32(ent);
         const uint8_t port = v & 0x1f, aux = (v >> 5) & 0x1f;
         if (port == 0x1f && aux == 0x1f) return true;
-        e.type = 0x80; // PMGR
+        e.type = kCcbPmgr;
         e.drive = port == 0x1f ? kCcbUnused : port;
         e.auxch = aux == 0x1f ? kCcbUnused : aux;
         e.share = e.auxch;
@@ -307,4 +308,83 @@ uint16_t ied_oclk_match(const Bios& b, uint16_t cmp, uint32_t khz) {
     return 0;
 }
 
-} // namespace fb::nvf
+// ---- GPIO (DCB 4.x GPIO table, versions 0x30-0x41) ----
+
+uint32_t gpio_entry(const Bios& b, uint32_t n, uint8_t& ver) {
+    uint8_t dver = 0, hdr = 0, cnt = 0, len = 0;
+    const uint32_t dcb = dcb_table(b, dver, hdr, cnt, len);
+    if (!dcb || hdr < 0x0c) return 0;
+    const uint16_t t = b.rd16(dcb + 0x0a);
+    if (!t) return 0;
+    ver = b.rd8(t);
+    if (ver < 0x30 || ver > 0x41) return 0;
+    hdr = b.rd8(t + 1), cnt = b.rd8(t + 2), len = b.rd8(t + 3);
+    return n < cnt ? t + hdr + n * len : 0;
+}
+
+bool gpio_parse(const Bios& b, uint32_t n, GpioFunc& f) {
+    uint8_t ver = 0;
+    const uint32_t e = gpio_entry(b, n, ver);
+    if (!e) return false;
+    if (ver < 0x40) {
+        const uint16_t v = b.rd16(e);
+        f = GpioFunc{static_cast<uint8_t>(v & 0x1f), static_cast<uint8_t>((v & 0x07e0) >> 5),
+                     {static_cast<uint8_t>((v & 0x1800) >> 11), static_cast<uint8_t>((v & 0x6000) >> 13)}};
+    } else if (ver < 0x41) {
+        const uint32_t v = b.rd32(e);
+        f = GpioFunc{static_cast<uint8_t>(v & 0x1f), static_cast<uint8_t>((v & 0xff00) >> 8),
+                     {static_cast<uint8_t>((v >> 27) & 3), static_cast<uint8_t>((v >> 29) & 3)}};
+    } else {
+        const uint32_t v = b.rd32(e);
+        const uint8_t v1 = b.rd8(e + 4);
+        f = GpioFunc{static_cast<uint8_t>(v & 0x3f), static_cast<uint8_t>((v & 0xff00) >> 8),
+                     {static_cast<uint8_t>((v1 >> 4) & 3), static_cast<uint8_t>((v1 >> 6) & 3)}};
+    }
+    return true;
+}
+
+// ---- BIT 'I' init tables ----
+
+uint16_t init_table(const Bios& b, uint32_t off) {
+    BitEntry e;
+    if (!bit_entry(b, 'I', e) || e.length < off + 2) return 0;
+    return b.rd16(e.offset + off);
+}
+
+uint16_t init_script(const Bios& b, uint32_t n) {
+    const uint16_t t = init_table(b, 0x00);
+    return t ? b.rd16(t + n * 2) : 0;
+}
+
+// ---- RAM configuration ----
+
+uint8_t ramcfg_count(const Bios& b) {
+    BitEntry m;
+    if (!bit_entry(b, 'M', m)) return 0;
+    if (m.version == 1 && m.length >= 5) return b.rd8(m.offset + 2);
+    if (m.version == 2 && m.length >= 3) return b.rd8(m.offset + 0);
+    return 0;
+}
+
+uint8_t ramcfg_index(const Bios& b, const Mmio& mm) {
+    uint8_t strap = static_cast<uint8_t>((mm.rd(0x101000) & 0x3c) >> 2);
+    BitEntry m;
+    if (!bit_entry(b, 'M', m)) return strap;
+    uint16_t xlat = 0;
+    if (m.version == 1 && m.length >= 5) xlat = b.rd16(m.offset + 3);
+    if (m.version == 2 && m.length >= 3) {
+        // M0203 RAMCFG-type table maps the strap to a group (nvbios_M0203Em).
+        const uint16_t t = m.length >= 7 ? b.rd16(m.offset + 3) : 0;
+        if (t && b.rd8(t) == 0x10 && b.rd8(t + 4) == 0x00) {
+            const uint8_t hdr = b.rd8(t + 1), len = b.rd8(t + 2), cnt = b.rd8(t + 3);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const uint32_t e = t + hdr + i * len;
+                if (((b.rd8(e) & 0xf0) >> 4) == strap) return b.rd8(e + 1) & 0x0f;
+            }
+        }
+        xlat = b.rd16(m.offset + 1);
+    }
+    return xlat ? b.rd8(xlat + strap) : strap;
+}
+
+} // namespace fb::nv

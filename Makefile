@@ -1088,16 +1088,26 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_sw_tnl.o \
 	$(USER_DIR)/gpu_sw_rast.o
 
-NVF_SRCS := driver vm fifo gr accel pipe prog sm20 bios bios_init i2c mode pll disp
+# Code shared by the NVIDIA Tesla and Fermi drivers: VBIOS, init scripts, PLLs, DDC and the EVO display.
+NVC_SRCS := bios init pll ddc disp
+NVC_OBJS := $(patsubst %,$(USER_DIR)/fb_nvc_%.o,$(NVC_SRCS))
+NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h \
+	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h \
+	gpu/drivers/nv-common/disp.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
+	gpu/core/util/range_heap.h gpu/core/vec.h $(FB_DRV_H) include/abi/endian.h include/abi/pci.h
+
+NVF_SRCS := driver vm fifo gr accel pipe prog sm20
 NVF_CG_SRCS := isel ra emit
 NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvf_cg_%.o,$(NVF_CG_SRCS))
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h \
-	gpu/drivers/nv-fermi/disp.h gpu/drivers/nv-fermi/dmt_data.h \
-	gpu/drivers/nv-common/nv_mmio.h gpu/core/util/range_heap.h $(FB_DRV_H) \
-	include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+	$(NVC_HDRS) user/common/ring_client.h
+
+NVT_SRCS := driver vm fifo gr grctx accel
+NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS))
+NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/core/mem.h $(NVC_HDRS) user/common/ring_client.h
 
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display blt
-XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(USER_DIR)/fb_common_mode.o
+XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS))
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
 	gpu/drivers/intel-xe/display.h gpu/drivers/intel-xe/xe_tables.h gpu/drivers/common/mode.h \
 	gpu/core/util/range_heap.h gpu/core/vec.h gpu/core/mem.h gpu/core/pipe.h $(FB_DRV_H) \
@@ -1111,7 +1121,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_r300.o \
 	$(USER_DIR)/fb_r600.o \
 	$(USER_DIR)/fb_gcn.o \
+	$(USER_DIR)/fb_common_mode.o \
+	$(NVC_OBJS) \
 	$(NVF_OBJS) \
+	$(NVT_OBJS) \
 	$(XE_OBJS) \
 	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_i965.o \
@@ -1170,9 +1183,17 @@ $(USER_DIR)/fb_gcn.o: gpu/drivers/amd-gcn/driver.cc $(FB_DRV_H) gpu/drivers/comm
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+$(USER_DIR)/fb_nvc_%.o: gpu/drivers/nv-common/%.cc $(NVC_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 $(USER_DIR)/fb_nvf_%.o: gpu/drivers/nv-fermi/%.cc $(NVF_HDRS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_nvt_%.o: gpu/drivers/nv-tesla/%.cc $(NVT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_nvf_cg_%.o: gpu/drivers/nv-fermi/cg/%.cc $(NVF_HDRS)
 	@mkdir -p $(dir $@)

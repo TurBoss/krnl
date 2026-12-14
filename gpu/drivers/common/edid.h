@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/algo_bit.h"
+#include "core/vec.h"
 
 namespace fb {
 
@@ -77,6 +78,37 @@ inline bool edid_read(i2c::Adapter& ad, EdidModeInfo* out) {
         return false;
     }
     return edid_parse_block(edid, out);
+}
+
+// E-DDC: all 128-byte blocks (base plus extension count) at 0x50; the segment pointer at 0x30 selects
+// block pairs beyond the first. Extension blocks that fail to read are dropped, the base block is required.
+inline bool edid_read_all(i2c::Adapter& ad, gpu::Vec<uint8_t>& out, uint32_t tries = 3) {
+    constexpr uint8_t kSegmentAddr = 0x30u;
+    out.clear();
+    for (uint32_t blk = 0, count = 1; blk < count; ++blk) {
+        if (!out.resize((blk + 1) * 128u)) return blk != 0;
+        uint8_t seg = static_cast<uint8_t>(blk / 2), off = static_cast<uint8_t>((blk & 1) * 128u);
+        i2c::Msg msgs[3] = {{kSegmentAddr, 0, 1, &seg},
+                            {kEdidI2cAddr, 0, 1, &off},
+                            {kEdidI2cAddr, abi::kI2cMsgRead, 128, out.data() + blk * 128u}};
+        bool ok = false;
+        for (uint32_t t = 0; t < tries && !ok; ++t) {
+            const size_t n = seg ? 3 : 2;
+            ok = i2c::transfer(ad, seg ? msgs : msgs + 1, n) == static_cast<int32_t>(n);
+        }
+        if (!ok) {
+            (void)out.resize(blk * 128u);
+            return blk != 0;
+        }
+        if (!blk) {
+            // Without the fixed EDID header the extension count is not trustworthy.
+            static constexpr uint8_t kHdr[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
+            for (uint32_t i = 0; i < 8; ++i)
+                if (out[i] != kHdr[i]) return false;
+            count = 1u + out[126];
+        }
+    }
+    return true;
 }
 
 // Pick the highest standard VESA mode (640x480..1280x1024) that fits within an EDID preferred size.

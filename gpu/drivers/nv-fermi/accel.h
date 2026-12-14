@@ -30,7 +30,6 @@ constexpr uint32_t nv_stencil_op(uint32_t op) {
     return op < 8 ? kOps[op] : kOps[0];
 }
 
-inline Device& dev(FbDev* self) { return *reinterpret_cast<Device*>(self); }
 inline uint32_t next_seq(const Device& d) { return d.chan.seq + 1; }
 inline void wait_seq(Device& d, uint32_t seq) {
     if (seq && !fence_done(d, seq)) (void)fence_wait(d, seq);

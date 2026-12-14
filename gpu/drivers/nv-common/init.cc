@@ -1,13 +1,15 @@
-// NVIDIA Fermi display: VBIOS init script interpreter for the output device (IED) scripts
+// NVIDIA Tesla/Fermi VBIOS init script interpreter, devinit POST and GPIO reset
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Opcode semantics follow nouveau nvkm/subdev/bios/init.c. Memory (RAM restrict), GPIO and DP AUX
-// opcodes are not implemented: GPIO and RAM restrict stop the script, AUX behaves as an absent channel.
+// Opcode semantics follow nouveau nvkm/subdev/bios/init.c; devinit per devinit/{nv50,gt215}.c and GPIO per
+// gpio/nv50.c. DP AUX opcodes behave as an absent channel; COMPUTE_MEM is a no-op as on all NV50+ devinits.
 
-#include "disp.h"
+#include "drivers/nv-common/init.h"
+#include "drivers/nv-common/ddc.h"
+#include "drivers/nv-common/pll.h"
 
-namespace fb::nvf {
+namespace fb::nv {
 namespace {
 
 constexpr uint32_t kMaxOps = 100000, kMaxNest = 16;
@@ -15,8 +17,7 @@ constexpr uint8_t kConnEdp = 0x47;
 
 class Init {
 public:
-    Init(Device& d, const Bios& b, uint32_t crystal, const InitArgs& a)
-        : d_(d), b_(b), m_(d.mmio), crystal_(crystal), a_(a) {}
+    Init(Gpu& g, const Bios& b, const InitArgs& a) : g_(g), b_(b), m_(g.mmio), a_(a) {}
 
     bool run(uint16_t offset) {
         off_ = offset;
@@ -33,7 +34,7 @@ private:
     int link() { return on() && a_.link ? (a_.link == 2) : 0; }
     int head() { return on() && a_.head >= 0 ? a_.head : 0; }
 
-    // ---- register access with the NV50 head/OR/link address mangling (init_nvreg) ----
+    // ---- register access with the NV50 head/OR/link address mangling and devinit filter (init_nvreg) ----
     uint32_t nvreg(uint32_t reg) {
         reg &= ~3u;
         if (reg & 0x80000000u) {
@@ -48,9 +49,9 @@ private:
                 reg &= ~0x20000000u;
             }
         }
-        return reg;
+        return g_.ops && g_.ops->init_mmio ? g_.ops->init_mmio(g_, reg) : reg;
     }
-    // Addresses outside the 16 MiB BAR0 register space are ignored instead of accessed.
+    // Filtered addresses and those outside the 16 MiB BAR0 register space are ignored instead of accessed.
     uint32_t rd32(uint32_t reg) {
         reg = nvreg(reg);
         return on() && !(reg & ~0x00fffffcu) ? m_.rd(reg) : 0;
@@ -90,23 +91,24 @@ private:
     }
     int rdi2cr(uint8_t index, uint8_t addr, uint8_t reg) {
         CcbEntry e;
-        return bus(index, e) && on() ? i2c_rd_reg(m_, e, addr, reg) : -1;
+        return bus(index, e) && on() ? i2c_rd_reg(g_, e, addr, reg) : -1;
     }
     void wri2cr(uint8_t index, uint8_t addr, uint8_t reg, uint8_t v) {
         CcbEntry e;
-        if (bus(index, e) && on()) (void)i2c_wr_reg(m_, e, addr, reg, v);
+        if (bus(index, e) && on()) (void)i2c_wr_reg(g_, e, addr, reg, v);
     }
 
     void prog_pll(uint32_t id, uint32_t khz) {
-        if (on() && !pll_set(d_, b_, crystal_, id, khz)) ++warnings_;
+        if (on() && !pll_set(g_, b_, id, khz)) ++warnings_;
     }
     void delay_ms(uint32_t ms) { delay_us(m_, ms * 1000u); }
 
-    // ---- BIT 'I' init tables ----
-    uint16_t table(uint32_t off) {
-        BitEntry e;
-        if (!bit_entry(b_, 'I', e) || e.length < off + 2) return 0;
-        return b_.rd16(e.offset + off);
+    uint16_t table(uint32_t off) { return init_table(b_, off); }
+
+    // init_ram_restrict(): the strap is cached from BIT major 0x70 on, re-read before.
+    uint8_t ram_restrict() {
+        if (!ramcfg_ || b_.major < 0x70) ramcfg_ = 0x80000000u | ramcfg_index(b_, m_);
+        return static_cast<uint8_t>(ramcfg_ & 0x7fffffff);
     }
     bool cond_met(uint8_t c) {
         const uint16_t t = table(0x06);
@@ -157,11 +159,11 @@ private:
     bool exec();
     bool op(uint8_t opcode);
 
-    Device& d_;
+    Gpu& g_;
     const Bios& b_;
     const Mmio& m_;
-    uint32_t crystal_;
     InitArgs a_;
+    uint32_t ramcfg_ = 0;
     uint8_t exec_ = 1;
     uint16_t off_ = 0, repeat_ = 0, repend_ = 0;
     uint32_t nested_ = 0, ops_ = 0, warnings_ = 0;
@@ -327,8 +329,8 @@ bool Init::op(uint8_t opcode) {
         off_ += count;
         CcbEntry e;
         if (on() && bus(idx, e)) {
-            I2cMsg msg{addr, false, buf.data(), count};
-            if (!i2c_xfer(m_, e, &msg, 1)) ++warnings_;
+            i2c::Msg msg{addr, 0, count, buf.data()};
+            if (!i2c_xfer(g_, e, &msg, 1)) ++warnings_;
         }
         return true;
     }
@@ -467,7 +469,7 @@ bool Init::op(uint8_t opcode) {
         wrvgai(p, idx, data);
         return true;
     }
-    case 0x63: off_ += 1; return true; // COMPUTE_MEM: no memory init on GF100
+    case 0x63: off_ += 1; return true; // COMPUTE_MEM: NV50+ devinits have no meminit
     case 0x65: { // RESET
         const uint32_t reg = r32(1), d1 = r32(5), d2 = r32(9);
         off_ += 13;
@@ -585,8 +587,28 @@ bool Init::op(uint8_t opcode) {
         wr32(reg, data);
         return true;
     }
+    case 0x87: { // RAM_RESTRICT_PLL
+        const uint8_t type = r8(1), count = ramcfg_count(b_), strap = ram_restrict();
+        off_ += 2;
+        for (uint8_t i = 0; i < count; ++i, off_ += 4)
+            if (i == strap) prog_pll(type, r32(0));
+        return true;
+    }
     case 0x8c:
     case 0x8d: off_ += 1; return true; // RESET_BEGUN / RESET_END
+    case 0x8e: // GPIO
+        off_ += 1;
+        if (on()) gpio_reset(g_, b_, kGpioUnused);
+        return true;
+    case 0x8f: { // RAM_RESTRICT_ZM_REG_GROUP
+        uint32_t addr = r32(1);
+        const uint8_t incr = r8(5), num = r8(6), count = ramcfg_count(b_), idx = ram_restrict();
+        off_ += 7;
+        for (uint8_t i = 0; i < num; ++i, addr += incr)
+            for (uint8_t j = 0; j < count; ++j, off_ += 4)
+                if (j == idx) wr32(addr, r32(0));
+        return true;
+    }
     case 0x90: { // COPY_ZM_REG
         const uint32_t sreg = r32(1), dreg = r32(5);
         off_ += 9;
@@ -635,22 +657,100 @@ bool Init::op(uint8_t opcode) {
         CcbEntry e;
         if (bus(idx, e)) {
             uint8_t in[2] = {hi, lo}, out = 0;
-            I2cMsg msgs[2] = {{addr, false, in, 2}, {addr, true, &out, 1}};
-            if (i2c_xfer(m_, e, msgs, 2) && (out & msk) == data) return true;
+            i2c::Msg msgs[2] = {{addr, 0, 2, in}, {addr, abi::kI2cMsgRead, 1, &out}};
+            if (i2c_xfer(g_, e, msgs, 2) && (out & msk) == data) return true;
         }
         set(false);
         return true;
     }
-    default: return false; // unknown or unsupported (RAM restrict 0x87/0x8f, GPIO 0x8e/0xa9)
+    case 0xa9: { // GPIO_NE: reset every GPIO function not listed
+        const uint8_t count = r8(1);
+        off_ += 2;
+        GpioFunc f;
+        for (uint32_t n = 0; gpio_parse(b_, n, f); ++n) {
+            if (f.func == kGpioUnused) continue;
+            bool listed = false;
+            for (uint8_t i = 0; i < count && !listed; ++i) listed = r8(i) == f.func;
+            if (!listed && on()) gpio_reset(g_, b_, f.func);
+        }
+        off_ += count;
+        return true;
+    }
+    default: return false; // unknown opcode
     }
 }
 
 } // namespace
 
-bool bios_init_run(Device& d, const Bios& b, uint32_t crystal, uint16_t offset, const InitArgs& a) {
+bool bios_init_run(Gpu& g, const Bios& b, uint16_t offset, const InitArgs& a) {
     if (!offset) return true;
-    Init init(d, b, crystal, a);
+    Init init(g, b, a);
     return init.run(offset);
 }
 
-} // namespace fb::nvf
+bool devinit_needed(const Gpu& g) {
+    volatile uint8_t* vga = reinterpret_cast<volatile uint8_t*>(g.mmio.base()) + 0x601000;
+    auto crtc = [&](uint8_t idx) {
+        vga[0x3d4] = idx;
+        return vga[0x3d5];
+    };
+    return !crtc(0x00) && !crtc(0x1a);
+}
+
+bool devinit_post(Gpu& g, const Bios& b, const gpu::Vec<DcbOutput>& outs) {
+    for (uint32_t i = 0;; ++i) {
+        const uint16_t s = init_script(b, i);
+        if (!s) break;
+        if (!bios_init_run(g, b, s, InitArgs{})) return false;
+    }
+    if (const uint16_t s = init_table(b, 14); s && !bios_init_run(g, b, s, InitArgs{})) return false;
+    bool ok = true;
+    for (size_t i = 0; i < outs.size(); ++i) {
+        const DcbOutput& o = outs[i];
+        OutpEntry e;
+        if (!o.or_mask || !ied_outp_match(b, o.hasht, o.hashm, e)) continue;
+        const InitArgs a{&o, __builtin_ctz(o.or_mask), o.link == 2 ? 1 : 0, -1};
+        ok &= bios_init_run(g, b, e.script[0], a);
+    }
+    return ok;
+}
+
+void gpio_reset(Gpu& g, const Bios& b, uint8_t match) {
+    static constexpr uint32_t kResetReg[2] = {0xe100, 0xe28c};
+    static constexpr uint32_t kDriveReg[4] = {0xe104, 0xe108, 0xe280, 0xe284};
+    uint8_t ver = 0;
+    for (uint32_t n = 0;; ++n) {
+        const uint32_t e = gpio_entry(b, n, ver);
+        if (!e) break;
+        const uint32_t data = b.rd32(e);
+        const uint8_t line = data & 0x1f, func = static_cast<uint8_t>((data & 0xff00) >> 8);
+        const uint32_t defs = (data >> 24) & 1, unk0 = (data >> 25) & 1, unk1 = (data >> 26) & 1;
+        if (func == kGpioUnused || (match != kGpioUnused && match != func)) continue;
+        // nvkm_gpio_set(): the first table entry with this function and line selects the drive state.
+        GpioFunc f;
+        for (uint32_t k = 0; gpio_parse(b, k, f); ++k) {
+            if (f.func != func || f.line != line) continue;
+            const uint32_t dir = (f.log[defs] >> 1) & 1, out = f.log[defs] & 1, sh = (f.line & 7u) << 2;
+            if (f.line < 32) g.mmio.mask(kDriveReg[f.line >> 3], 3u << sh, ((dir ^ 1) << 1 | out) << sh);
+            break;
+        }
+        const uint32_t lsh = line & 0x0f;
+        g.mmio.mask(kResetReg[line >> 4], 0x00010001u << lsh, (unk1 << 16 | unk0) << lsh);
+    }
+}
+
+uint32_t init_mmio_gt215(Gpu& g, uint32_t reg) {
+    static constexpr uint32_t kPart[][3] = {{0x100720, 0x1008bc, 4}, {0x100a20, 0x100adc, 4},
+                                            {0x100d80, 0x100ddc, 4}, {0x110000, 0x110f9c, 4},
+                                            {0x111000, 0x11103c, 8}, {0x111080, 0x1110fc, 4},
+                                            {0x111120, 0x1111fc, 4}, {0x111300, 0x1114bc, 4}};
+    for (const auto& p : kPart) {
+        if (reg < p[0] || reg > p[1]) continue;
+        if (!g.units) g.units = g.mmio.rd(0x001540);
+        const uint32_t part = (reg / p[2]) & 7;
+        return part >= static_cast<uint32_t>(__builtin_popcount((g.units >> 16) & 0xff)) ? ~0u : reg;
+    }
+    return reg;
+}
+
+} // namespace fb::nv

@@ -294,9 +294,6 @@ constexpr uint16_t kPciDevAmdPolaris12     = 0x699Fu; // AMD Radeon RX 550 (VI P
 constexpr uint16_t kPciDevAmdCarrizo       = 0x9874u; // AMD Radeon R7 (VI Carrizo)
 constexpr uint16_t kPciDevAmdStoney        = 0x98E4u; // AMD Radeon R4/R5 (VI Stoney)
 
-// NVIDIA GF100 (chipset 0xC0: GTX 465/470/480, Quadro/Tesla 4000-6000); the driver verifies PMC_BOOT_0.
-inline constexpr bool pci_is_nv_gf100(uint16_t did) { return did >= 0x06C0u && did <= 0x06DFu; }
-
 inline constexpr bool pci_is_amd_gcn_si(uint16_t did) {
     return (did >= 0x6780u && did <= 0x679Fu) || // Tahiti
            (did >= 0x6800u && did <= 0x683Fu) || // Pitcairn / Verde

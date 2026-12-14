@@ -474,6 +474,12 @@ GPU memory corruption equals physical memory access.
 - Standalone `virtio-gpu/main.cc` is a stub that resets the device and reports `hw=1`.
 - TGSI register index unbounded in `common/gpu_util.h:163-166`.
 - `kTexUpload` command limited to 65529 texels by the u16 `words` field.
+- NVIDIA Tesla (`nv-tesla`, 2026-12-14, not yet run on hardware): a failed acceleration bring-up leaves
+  PFIFO, the channel and PGRAPH as far as they got (no teardown, `fifo.cc`/`gr.cc`); errors are only
+  read on a fence timeout, without interrupt handling or channel recovery, so one bad submission
+  disables acceleration until gpu-srv restarts. The 2D notifier DMA is the VM ctxdma (*unverified*).
+  Cold display start needs a monitor EDID (no DAC load detection). IGP (MCP7x/MCP89) stolen-memory
+  PTEs are only covered by the host simulator.
 
 ## Design
 
