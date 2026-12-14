@@ -12,6 +12,7 @@ namespace abi {
 // PCI Capability IDs
 constexpr uint8_t kPciCapIdMsi           = 0x05u;
 constexpr uint8_t kPciCapIdVendor        = 0x09u;
+constexpr uint8_t kPciCapIdExp           = 0x10u; // PCI Express
 constexpr uint8_t kPciCapIdMsix          = 0x11u;
 constexpr uint8_t kVirtioPciCapCommonCfg = 1u;
 constexpr uint8_t kVirtioPciCapNotifyCfg = 2u;
@@ -27,6 +28,25 @@ struct VirtioPciCaps {
     uint32_t notify_mult;
     uint32_t isr_off;
     uint32_t dev_off;
+};
+
+constexpr uint32_t kPciNumBars = 6;
+
+// PciBar::flags
+constexpr uint32_t kPciBarIo       = 1u << 0; // I/O port BAR (addr = port base)
+constexpr uint32_t kPciBarMem64    = 1u << 1; // 64-bit memory BAR (also occupies the next BAR slot)
+constexpr uint32_t kPciBarPrefetch = 1u << 2; // Prefetchable memory
+constexpr uint32_t kPciBarMapped   = 1u << 3; // va/map_size describe a mapping in the caller's aspace
+constexpr uint32_t kPciBarWc       = 1u << 4; // Mapped write-combining (otherwise uncached)
+constexpr uint32_t kPciBarResized  = 1u << 5; // Grown by the kernel via PCIe Resizable BAR
+
+struct PciBar {
+    uint64_t addr;     // Bus address of a memory BAR, port base of an I/O BAR (0 = unassigned)
+    uint64_t size;     // Decoded size in bytes (0 = unimplemented or upper half of a 64-bit BAR)
+    uint64_t va;       // User VA of addr (incl. sub-page offset) when kPciBarMapped
+    uint64_t map_size; // Bytes mapped at va (less than size if the device VA window is exhausted)
+    uint32_t flags;
+    uint32_t reserved;
 };
 
 // Returned by OpCode::kDevMap with op_flags == 3 (scoped per-device PCI handle).
@@ -76,6 +96,17 @@ constexpr uint8_t kPciRegSubsys     = 0x2C; // Subsys Vendor(15:0), Subsys Devic
 constexpr uint8_t kPciRegCapPtr     = 0x34; // Capabilities Pointer (bits 7:0)
 constexpr uint8_t kPciRegIrq        = 0x3C; // Interrupt Line(7:0), Interrupt Pin(15:8)
 
+// Type 1 (PCI-to-PCI bridge) header
+constexpr uint8_t kPciRegBridgeBus      = 0x18; // Primary(7:0), Secondary(15:8), Subordinate(23:16)
+constexpr uint8_t kPciRegBridgeMem      = 0x20; // Memory Base(15:0), Limit(31:16), bits 15:4 = addr 31:20
+constexpr uint8_t kPciRegBridgePref     = 0x24; // Prefetchable Base/Limit, bits 3:0 = 1 for 64-bit
+constexpr uint8_t kPciRegBridgePrefBaseHi  = 0x28;
+constexpr uint8_t kPciRegBridgePrefLimitHi = 0x2C;
+
+// PCIe extended configuration space (ECAM only)
+constexpr uint16_t kPciExtCapBase    = 0x100u;
+constexpr uint16_t kPciExtCfgSize    = 0x1000u;
+constexpr uint16_t kPciExtCapIdRebar = 0x0015u; // Resizable BAR
 // PCI Command Register bits
 constexpr uint16_t kPciCmdIoSpace   = 1u << 0;
 constexpr uint16_t kPciCmdMemSpace  = 1u << 1;

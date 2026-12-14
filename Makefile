@@ -215,6 +215,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/mem.o \
 	$(KERN_DIR)/pmm.o \
 	$(KERN_DIR)/elf.o \
+	$(KERN_DIR)/pci.o \
 	$(KERN_DIR)/main.o
 
 USER_ELFS := \
@@ -1175,7 +1176,11 @@ $(KERN_DIR)/elf.o: kern/elf.cc kern/elf.h kern/pmm.h include/hal/hal.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h include/hal/hal.h include/abi/ring.h include/abi/syscall.h
+$(KERN_DIR)/pci.o: kern/pci.cc kern/pci.h include/hal/hal.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h kern/pci.h kern/vec.h include/hal/hal.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
