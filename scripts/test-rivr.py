@@ -41,7 +41,7 @@ def check_ntp(check):
         worker = threading.Thread(target=respond)
         worker.start()
         try:
-            check(f"ntpdate -d -p {port} gateway", b"version 4", b"2026-01-02 03:04:05 UTC")
+            check(f"ntpdate -d -p {port} gateway", b"version 4", rb"2026-01-02 03:04:0[56] UTC")  # T1/T4 have one-second resolution
             check(f"ntpdate -q -t 1 -p {port} 10.0.2.2", b"timed out", codes=(1,))
             check(f"ntpdate -p {port} 10.0.2.2", b"reply does not match request", codes=(1,))
             # More than eight queries require net-srv to recycle closed sockets.
