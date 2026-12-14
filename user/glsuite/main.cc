@@ -920,6 +920,154 @@ extern "C" int main(int argc, char** argv) {
     probe_patch("quake_sky_cloud", 400, 384, 200, 50, 90);
     probe_patch("quake_sky_gap565", 624, 384, 41, 16, 66);
 
+    // 4. libGL State Tracker regression tests
+    glActiveTexture(GL_TEXTURE1); glDisable(GL_TEXTURE_2D);
+    glActiveTexture(GL_TEXTURE0); glDisable(GL_TEXTURE_2D);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, g_W, 0, g_H, -1, 1);
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+
+    // 4a. glPushAttrib / glPopAttrib
+    glEnable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_BLEND);
+    glEnable(GL_CULL_FACE);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glPopAttrib();
+    if (glIsEnabled(GL_BLEND) && !glIsEnabled(GL_CULL_FACE)) {
+        printf("[glsuite] PASS push_pop_attrib_state\n");
+        ++g_pass;
+    } else {
+        printf("[glsuite] FAIL push_pop_attrib_state\n");
+        ++g_fail;
+    }
+    glDisable(GL_BLEND);
+
+    // 4b. glPixelStorei (GL_UNPACK_ROW_LENGTH + SKIP_PIXELS + SKIP_ROWS)
+    {
+        static uint8_t atlas[32 * 32 * 4];
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                bool inner = (x >= 8 && x < 24 && y >= 8 && y < 24);
+                int idx = (y * 32 + x) * 4;
+                atlas[idx + 0] = inner ? 0 : 255;
+                atlas[idx + 1] = inner ? 220 : 0;
+                atlas[idx + 2] = inner ? 240 : 0;
+                atlas[idx + 3] = 255;
+            }
+        }
+        GLuint t_ps = 0;
+        glGenTextures(1, &t_ps);
+        glBindTexture(GL_TEXTURE_2D, t_ps);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 32);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 8);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 8);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_TEXTURE_2D);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+        glColor4f(1, 1, 1, 1);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 0); glVertex2f(100, 100);
+        glTexCoord2f(1, 0); glVertex2f(228, 100);
+        glTexCoord2f(1, 1); glVertex2f(228, 228);
+        glTexCoord2f(0, 1); glVertex2f(100, 228);
+        glEnd();
+        probe_patch("pixel_store_subrect", 164, 164, 0, 220, 240);
+        glDeleteTextures(1, &t_ps);
+    }
+
+    // 4c. glCopyTexSubImage2D
+    {
+        glDisable(GL_TEXTURE_2D);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glColor4f(240.0f / 255.0f, 20.0f / 255.0f, 200.0f / 255.0f, 1.0f);
+        glBegin(GL_QUADS);
+        glVertex2f(64, 64); glVertex2f(128, 64); glVertex2f(128, 128); glVertex2f(64, 128);
+        glEnd();
+
+        GLuint t_copy = make_solid_tex(32, 32, 0, 0, 0, 255);
+        glBindTexture(GL_TEXTURE_2D, t_copy);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 80, 80, 32, 32);
+
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_TEXTURE_2D);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+        glColor4f(1, 1, 1, 1);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 0); glVertex2f(300, 100);
+        glTexCoord2f(1, 0); glVertex2f(428, 100);
+        glTexCoord2f(1, 1); glVertex2f(428, 228);
+        glTexCoord2f(0, 1); glVertex2f(300, 228);
+        glEnd();
+        probe_patch("copy_tex_subimage2d", 364, 164, 240, 20, 200);
+        glDeleteTextures(1, &t_copy);
+    }
+
+    // 4d. glGenerateMipmap
+    {
+        GLuint t_mip = make_solid_tex(32, 32, 20, 220, 40, 255);
+        glBindTexture(GL_TEXTURE_2D, t_mip);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glGenerateMipmap(GL_TEXTURE_2D);
+
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_TEXTURE_2D);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+        glColor4f(1, 1, 1, 1);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 0); glVertex2f(500, 100);
+        glTexCoord2f(1, 0); glVertex2f(508, 100);
+        glTexCoord2f(1, 1); glVertex2f(508, 108);
+        glTexCoord2f(0, 1); glVertex2f(500, 108);
+        glEnd();
+        probe_patch("generate_mipmap", 504, 104, 20, 220, 40);
+        glDeleteTextures(1, &t_mip);
+    }
+
+    // 4e. Dynamic heap-backed VBO map/unmap + readback
+    {
+        GLuint vbo = 0;
+        glGenBuffers(1, &vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        uint32_t init_data[4] = {1u, 2u, 3u, 4u};
+        glBufferData(GL_ARRAY_BUFFER, sizeof(init_data), init_data, GL_DYNAMIC_DRAW);
+        auto* mapped = static_cast<uint32_t*>(glMapBuffer(GL_ARRAY_BUFFER, GL_WRITE_ONLY));
+        bool ok = (mapped != nullptr);
+        if (mapped) {
+            mapped[2] = 0x12345678u;
+            ok = ok && (glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE);
+        }
+        uint32_t readback[4] = {};
+        glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(readback), readback);
+        ok = ok && (readback[0] == 1u && readback[2] == 0x12345678u && readback[3] == 4u);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glDeleteBuffers(1, &vbo);
+        if (ok) {
+            printf("[glsuite] PASS vbo_map_unmap\n");
+            ++g_pass;
+        } else {
+            printf("[glsuite] FAIL vbo_map_unmap\n");
+            ++g_fail;
+        }
+    }
+
     glSwapBuffers(false);
     printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -322,9 +322,30 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_PERSPECTIVE_CORRECTION_HINT 0x0C50u
 #define GL_FOG_HINT                    0x0C54u
 #define GL_UNPACK_ROW_LENGTH           0x0CF2u
+#define GL_UNPACK_SKIP_ROWS            0x0CF3u
+#define GL_UNPACK_SKIP_PIXELS          0x0CF4u
 #define GL_UNPACK_ALIGNMENT            0x0CF5u
 #define GL_PACK_ROW_LENGTH             0x0D02u
+#define GL_PACK_SKIP_ROWS              0x0D03u
+#define GL_PACK_SKIP_PIXELS            0x0D04u
 #define GL_PACK_ALIGNMENT              0x0D05u
+#define GL_CLIP_PLANE0                 0x3000u
+#define GL_CLIP_PLANE1                 0x3001u
+#define GL_CLIP_PLANE2                 0x3002u
+#define GL_CLIP_PLANE3                 0x3003u
+#define GL_CLIP_PLANE4                 0x3004u
+#define GL_CLIP_PLANE5                 0x3005u
+#define GL_CURRENT_BIT                 0x00000001u
+#define GL_POINT_BIT                   0x00000002u
+#define GL_LINE_BIT                    0x00000004u
+#define GL_POLYGON_BIT                 0x00000008u
+#define GL_LIGHTING_BIT                0x00000040u
+#define GL_FOG_BIT                     0x00000080u
+#define GL_VIEWPORT_BIT                0x00000800u
+#define GL_ENABLE_BIT                  0x00002000u
+#define GL_TEXTURE_BIT                 0x00040000u
+#define GL_SCISSOR_BIT                 0x00080000u
+#define GL_ALL_ATTRIB_BITS             0xFFFFFFFFu
 #define GL_MAX_TEXTURE_SIZE            0x0D33u
 #define GL_SUBPIXEL_BITS               0x0D50u
 #define GL_RED_BITS                    0x0D52u
@@ -413,6 +434,10 @@ void           glScissor(GLint x, GLint y, GLsizei width, GLsizei height);
 void           glBlendFunc(GLenum sfactor, GLenum dfactor);
 void           glBlendColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a);
 void           glBlendEquation(GLenum mode);
+void           glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha);
+void           glPushAttrib(GLbitfield mask);
+void           glPopAttrib(void);
+void           glClipPlane(GLenum plane, const GLdouble* equation);
 void           glSampleCoverage(GLclampf value, GLboolean invert);
 void           glAlphaFunc(GLenum func, GLclampf ref);
 void           glDepthFunc(GLenum func);

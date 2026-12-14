@@ -710,10 +710,11 @@ bool make_src(const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm,
     GlContext& g = ctx();
     s = {nullptr, 0, 0, size, type, norm, stride ? static_cast<uint32_t>(stride) : size * type_bytes(type)};
     if (vbo) {
-        if (vbo > kMaxGlBuffers || !g.buffers[vbo - 1u].ptr) return false;
+        const GlBuffer* buf = find_buf(g, vbo);
+        if (!buf || !buf->ptr) return false;
         const uintptr_t off = reinterpret_cast<uintptr_t>(ptr);
-        if (off >= g.buffers[vbo - 1u].size) return false;
-        s.vbo = vbo, s.off = static_cast<uint32_t>(off), s.cpu = g.buffers[vbo - 1u].ptr + off;
+        if (off >= buf->size) return false;
+        s.vbo = vbo, s.off = static_cast<uint32_t>(off), s.cpu = buf->ptr + off;
         return true;
     }
     s.cpu = static_cast<const uint8_t*>(ptr);
@@ -797,16 +798,17 @@ abi::PipeFmt float_fmt(uint32_t n) {
 uint32_t mirror(uint32_t id) {
     GlContext& g = ctx();
     GlslState* st = S();
-    if (!id || id > kMaxGlBuffers || !g.buffers[id - 1u].ptr) return 0;
+    const GlBuffer* gb = find_buf(g, id);
+    if (!gb || !gb->ptr) return 0;
     if (st->mirrors.size() < id && !st->mirrors.resize(id)) return 0;
     Mirror& m = st->mirrors[id - 1u];
-    const uint32_t bytes = static_cast<uint32_t>(g.buffers[id - 1u].size);
+    const uint32_t bytes = static_cast<uint32_t>(gb->size);
     if (!m.handle || m.bytes < bytes) {
         gem_close(m.handle);
         m.handle = gem_buffer(bytes), m.bytes = bytes, m.dirty = true;
         if (!m.handle) return 0;
     }
-    if (m.dirty) buf_write(m.handle, 0, g.buffers[id - 1u].ptr, bytes);
+    if (m.dirty) buf_write(m.handle, 0, gb->ptr, bytes);
     m.dirty = false;
     return m.handle;
 }
@@ -921,7 +923,7 @@ void emit_fragment_ops() {
     hdr(w, GpuCmdOp::kPipeSetBlend, 10);
     w[1] = 0, w[2] = g.blend_en, w[3] = blend_factor(g.blend_src_rgb), w[4] = blend_factor(g.blend_dst_rgb);
     w[5] = blend_eq(g.blend_eq), w[6] = blend_factor(g.blend_src_a), w[7] = blend_factor(g.blend_dst_a);
-    w[8] = blend_eq(g.blend_eq), w[9] = g.color_mask;
+    w[8] = blend_eq(g.blend_eq_alpha), w[9] = (g.draw_buffer == GL_NONE) ? 0u : g.color_mask;
     emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
 
     hdr(w, GpuCmdOp::kPipeSetBlendColor, 5);
@@ -951,14 +953,19 @@ void emit_raster() {
 
     hdr(w, GpuCmdOp::kPipeSetRaster, 11);
     w[1] = (g.front_ccw ? abi::kPipeRsFrontCcw : 0u) | (g.prog_point_size ? abi::kPipeRsProgPointSize : 0u) |
+           (g.poly_offset_fill ? abi::kPipeRsOffsetFill : 0u) |
+           (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
+           (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
            abi::kPipeRsPointSprite | abi::kPipeRsFragCoordLowerLeft;
     abi::PipeCull cull = abi::PipeCull::kNone;
     if (g.cull_en)
         cull = g.cull_face == GL_FRONT ? abi::PipeCull::kFront
              : g.cull_face == GL_BACK  ? abi::PipeCull::kBack : abi::PipeCull::kFrontAndBack;
-    w[2] = static_cast<uint32_t>(cull), w[3] = w[4] = poly_mode(g.poly_mode);
-    w[5] = w[6] = w[7] = fbits(0.0f);
-    w[8] = fbits(g.point_size), w[9] = fbits(g.line_width), w[10] = 0;
+    w[2] = static_cast<uint32_t>(cull);
+    w[3] = poly_mode(g.poly_mode_front);
+    w[4] = poly_mode(g.poly_mode_back);
+    w[5] = fbits(g.poly_offset_factor), w[6] = fbits(g.poly_offset_units), w[7] = fbits(0.0f);
+    w[8] = fbits(g.point_size), w[9] = fbits(g.line_width), w[10] = g.clip_plane_mask;
     emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
 }
 
@@ -968,7 +975,7 @@ void emit_textures(const ProgObj& p) {
     for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i) {
         const sl::SamplerUnit& su = p.prg.samplers[i];
         const uint32_t unit = p.units[i], name = g.tex_units[unit].bound_tex;
-        const GlTexture* t = name && name <= kMaxGlTextures ? &g.textures[name - 1u] : nullptr;
+        const GlTexture* t = find_tex(g, name);
         if (t && (!t->pipe_handle || !(t->pipe_defined & 1u))) t = nullptr;
         const bool tex2d = su.target == gpu::shader::TexTarget::k2D;
         const bool mip = t && t->min_filter != GL_NEAREST && t->min_filter != GL_LINEAR;
@@ -1046,7 +1053,8 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             if (!b.array) continue;
             const uint64_t end = uint64_t{b.s.stride} * hi + uint64_t{b.s.size < 1 ? 1u : static_cast<uint32_t>(b.s.size)} *
                                  type_bytes(b.s.type);
-            if (b.s.size < 1 || b.s.size > 4 || (b.s.vbo && b.s.off + end > g.buffers[b.s.vbo - 1u].size)) return false;
+            const GlBuffer* vb = b.s.vbo ? find_buf(g, b.s.vbo) : nullptr;
+            if (b.s.size < 1 || b.s.size > 4 || (b.s.vbo && (!vb || b.s.off + end > vb->size))) return false;
             b.fmt = direct_fmt(b.s);
             b.direct = b.s.vbo && b.fmt != abi::PipeFmt::kNone && !(b.s.off & 3u) && !(b.s.stride & 3u);
             if (!b.direct) stream_bytes += ((nverts * static_cast<uint32_t>(b.s.size) * 4u) + 15u) & ~15u;
@@ -1237,7 +1245,7 @@ void glsl_shutdown() {
     }
     for (Mirror& m : st->mirrors) gem_close(m.handle);
     gem_close(st->stream_h);
-    for (GlTexture& t : g.textures) glsl_tex_delete(t);
+    for (size_t i = 0; i < g.textures.count; ++i) glsl_tex_delete(g.textures[i]);
     gpu::destroy(st);
     g.glsl = nullptr;
 }
@@ -1269,10 +1277,10 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     const uint8_t* src = static_cast<const uint8_t*>(indices);
     uint32_t ibo_off = 0;
     if (g.bound_ibo) {
-        const GlBuffer& b = g.buffers[g.bound_ibo - 1u];
+        const GlBuffer* b = find_buf(g, g.bound_ibo);
         ibo_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(indices));
-        if (!b.ptr || ibo_off > b.size || uint64_t{n} * ib > b.size - ibo_off) return set_err(GL_INVALID_OPERATION);
-        src = b.ptr + ibo_off;
+        if (!b || !b->ptr || ibo_off > b->size || uint64_t{n} * ib > b->size - ibo_off) return set_err(GL_INVALID_OPERATION);
+        src = b->ptr + ibo_off;
     }
     if (!src) return;
     auto at = [&](uint32_t i) -> uint32_t {
@@ -1371,7 +1379,7 @@ void glsl_vertex_attrib(GLuint index) {
 }
 
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
-                    GLenum format, GLenum type, const void* pixels, bool define) {
+                    GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store) {
     GlContext& g = ctx();
     if (!g.glsl || level >= 32u || !w || !h) return;
     if (define && level == 0) {
@@ -1399,6 +1407,13 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     }
     if (!pixels || !t.pipe_handle || level >= t.pipe_levels) return;
     flush_tris();
+    const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
+    const size_t src_bpp = texel_src_bpp(format, type);
+    const size_t row_px = (use_pixel_store && g.unpack_row_len > 0u) ? g.unpack_row_len : img_w;
+    const size_t align = (use_pixel_store && g.unpack_align > 0u) ? g.unpack_align : 1u;
+    const size_t row_stride = ((row_px * src_bpp) + align - 1u) & ~(align - 1u);
+    const size_t skip_x = use_pixel_store ? g.unpack_skip_px : 0u;
+    const size_t skip_y = use_pixel_store ? g.unpack_skip_rows : 0u;
     // Rows (or row pieces) per kTexWrite chunk
     const uint32_t row_bytes = w * 4u;
     const uint32_t rows = row_bytes <= kMaxPayload ? kMaxPayload / row_bytes : 0u;
@@ -1410,8 +1425,10 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         for (uint32_t c0 = 0; c0 < w; c0 += span) {
             const uint32_t nc = w - c0 < span ? w - c0 : span;
             for (uint32_t r = 0; r < nr; ++r)
-                for (uint32_t c = 0; c < nc; ++c)
-                    buf[r * nc + c] = argb_texel(format, type, pixels, size_t{r0 + r} * img_w + c0 + c);
+                for (uint32_t c = 0; c < nc; ++c) {
+                    const uint8_t* p = src8 + (skip_y + r0 + r) * row_stride + (skip_x + c0 + c) * src_bpp;
+                    buf[r * nc + c] = argb_texel(format, type, p, 0u);
+                }
             const uint32_t a[7] = {t.pipe_handle, level, 0, x + c0, y + r0, nc, nr};
             push_data(GpuCmdOp::kTexWrite, a, 7, buf, nr * nc * 4u);
         }
@@ -1439,8 +1456,9 @@ void glsl_buffer_deleted(uint32_t id) {
 // Copies what was rendered into a texture's color buffer to its typed copy.
 void glsl_fbo_sync(uint32_t color_tex) {
     GlContext& g = ctx();
-    if (!g.glsl || !color_tex || color_tex > kMaxGlTextures) return;
-    GlTexture& t = g.textures[color_tex - 1u];
+    GlTexture* tp = find_tex(g, color_tex);
+    if (!g.glsl || !tp) return;
+    GlTexture& t = *tp;
     if (!t.gem_handle || !t.pipe_handle) return;
     flush_tris();
     uint32_t w[17];
