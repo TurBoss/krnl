@@ -564,9 +564,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_tty = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kTtyPath),
                                                               sizeof(kTtyPath) - 1, abi::kServeTerminal, 114));
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                          reinterpret_cast<uintptr_t>(kPath),
-                                                          sizeof(kPath) - 1, abi::kServeTerminal, 101));
 
     parport::ParPort lp0{};
     (void)parport::probe(lp0);
@@ -643,6 +640,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         hw_write(uarts[0].dev, kReady, sizeof(kReady) - 1);
     }
 
+    // init uses /dev/cons as the signal that the UART banner is complete.
+    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                          reinterpret_cast<uintptr_t>(kPath),
+                                                          sizeof(kPath) - 1, abi::kServeTerminal, 101));
     usr::init_heap(&ring);
     PtyTable ptys;
     ptys.init(ring);
