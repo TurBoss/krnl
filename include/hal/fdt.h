@@ -100,6 +100,7 @@ struct Node {
 
     const char*    device_type       = nullptr;
     const char*    status            = nullptr;
+    const char*    method            = nullptr;
 
     // Start of the properties in the blob, for prop().
     const uint8_t* props             = nullptr;
@@ -447,6 +448,8 @@ public:
                     if (pdata[plen - 1u] == '\0') {
                         n.device_type = reinterpret_cast<const char*>(pdata);
                     }
+                } else if (detail::str_eq(pname, "method") && plen > 0u && pdata[plen - 1u] == '\0') {
+                    n.method = reinterpret_cast<const char*>(pdata);
                 } else if (detail::str_eq(pname, "status") && plen > 0u) {
                     if (pdata[plen - 1u] == '\0') {
                         n.status = reinterpret_cast<const char*>(pdata);
