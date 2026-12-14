@@ -22,23 +22,28 @@ struct BoView {
 // Implemented by the server core (BO table owner).
 bool bo_view(fb::FbDev* dev, uint32_t handle, uint32_t pid, BoView& out);
 
-// Software execution of the pipeline for drivers without pipe hooks.
+// Software execution of the pipeline: for drivers without pipe hooks (Mem = CPU addresses, base nullptr),
+// and per draw for shaders a linear-layout driver rejects (Mem relative to base = mapped VRAM).
 struct SwBackend {
+    void (*caps)(abi::PipeCaps& caps) = nullptr;
     void* (*shader_create)(const gpu::shader::Module& ir) = nullptr;
     void (*shader_destroy)(void* sh) = nullptr;
-    bool (*draw)(const gpu::pipe::State& st, const gpu::pipe::Draw& d) = nullptr;
-    bool (*clear)(const gpu::pipe::State& st, const gpu::pipe::Clear& c) = nullptr;
-    bool (*blit)(const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& src,
-                 const gpu::pipe::Rect& sr, abi::PipeFilter filter) = nullptr;
+    bool (*draw)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Draw& d) = nullptr;
+    bool (*clear)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Clear& c) = nullptr;
+    bool (*blit)(uint8_t* base, uint64_t size, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr,
+                 const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter) = nullptr;
 };
 extern const SwBackend g_sw_backend;
+
+// Capabilities of the backend executing the pipe commands on this device.
+void pipe_caps(fb::FbDev* dev, abi::PipeCaps& caps);
 
 struct PipeClient;
 PipeClient* pipe_client_create();
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc);
 
 constexpr bool is_pipe_op(abi::GpuCmdOp op) {
-    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeBlit;
+    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeShaderCreateBo;
 }
 
 // Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*.

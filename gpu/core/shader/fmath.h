@@ -86,8 +86,58 @@ inline int32_t ifloor(float x) {
     return static_cast<float>(i) > x ? i - 1 : i;
 }
 
+// 64-bit integer to float through two exact 32-bit halves: 32-bit targets have no int64 FP conversion
+// helpers in the freestanding runtime. Exact for |v| < 2^53, then rounded once.
+#if UINTPTR_MAX == 0xffffffffu
+inline double i64d(int64_t v) {
+    return static_cast<double>(static_cast<int32_t>(v >> 32)) * 4294967296.0 + static_cast<double>(static_cast<uint32_t>(v));
+}
+#else
+inline double i64d(int64_t v) { return static_cast<double>(v); }
+#endif
+inline float i64f(int64_t v) { return static_cast<float>(i64d(v)); }
+
+// Double truncation toward zero by bit manipulation (no int64 conversion).
+inline double trunc_d(double x) {
+    const uint64_t u = dbits(x);
+    const int32_t e = static_cast<int32_t>((u >> 52) & 0x7ff) - 1023;
+    if (e >= 52) return x;
+    if (e < 0) return from_dbits(u & (uint64_t{1} << 63));
+    return from_dbits(u & ~(((uint64_t{1} << 52) - 1) >> e));
+}
+
+#if defined(__powerpc__) && !defined(__powerpc64__) && !defined(_ARCH_PPCSQ)
+// No fsqrt (e.g. G3/G4): correctly rounded digit-by-digit square root.
+inline float sqrt(float x) {
+    uint32_t u = bits(x);
+    if ((u & 0x7fffffffu) == 0 || u == 0x7f800000u || isnan(x)) return x; // +-0, +Inf, NaN
+    if (u & 0x80000000u) return nan();
+    int32_t e = static_cast<int32_t>(u >> 23);
+    uint32_t m = u & 0x007fffffu;
+    if (!e) { // subnormal: normalize
+        e = 1;
+        while (!(m & 0x00800000u)) m <<= 1, --e;
+    }
+    m |= 0x00800000u;
+    e -= 127;
+    if (e & 1) m <<= 1, --e; // even exponent; m in [2^23, 2^25)
+    // r = floor(sqrt(m * 2^25)) has 25 bits: 24 significant + round bit
+    uint64_t rad = uint64_t{m} << 25, r = 0, bit = uint64_t{1} << 48;
+    while (bit > rad) bit >>= 2;
+    while (bit) {
+        if (rad >= r + bit) rad -= r + bit, r = (r >> 1) + bit;
+        else r >>= 1;
+        bit >>= 2;
+    }
+    uint32_t q = static_cast<uint32_t>(r);
+    const bool round = q & 1u, sticky = rad != 0;
+    q >>= 1;
+    if (round && (sticky || (q & 1u))) ++q;
+    return from_bits(static_cast<uint32_t>(e / 2 + 127) * 0x00800000u + (q - 0x00800000u));
+}
+inline double sqrt(double x) { return __builtin_sqrt(x); }
+#elif __has_builtin(__builtin_elementwise_sqrt)
 // llvm.sqrt without errno (no libcall); other compilers use the builtin (sqrtss / fsqrt).
-#if __has_builtin(__builtin_elementwise_sqrt)
 inline float sqrt(float x) { return __builtin_elementwise_sqrt(x); }
 inline double sqrt(double x) { return __builtin_elementwise_sqrt(x); }
 #else
@@ -174,10 +224,9 @@ inline uint32_t reduce(float x, double& r) {
         r = 0.0;
         return 0;
     }
-    const int64_t k = static_cast<int64_t>(kd);
-    const double kk = static_cast<double>(k);
+    const double kk = trunc_d(kd);
     r = (xd - kk * 1.57079632673412561417e+00) - kk * 6.07710050650619224932e-11;
-    return static_cast<uint32_t>(k) & 3u;
+    return static_cast<uint32_t>(static_cast<int32_t>(kk - 4.0 * trunc_d(kk * 0.25))) & 3u;
 }
 } // namespace detail
 

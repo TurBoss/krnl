@@ -1172,7 +1172,7 @@ void Ctx::raster(Tri& t) {
     Setup s;
     s.z0 = t.z[0] + t.offset, s.dz1 = t.z[1] - t.z[0], s.dz2 = t.z[2] - t.z[0];
     s.q0 = t.q[0], s.q1 = t.q[1], s.q2 = t.q[2];
-    const float inv = 1.0f / static_cast<float>(area);
+    const float inv = 1.0f / fm::i64f(area);
 
     for (int32_t by = oy; by <= py1; by += 8) {
         for (int32_t bx = ox; bx <= px1; bx += 8) {
@@ -1201,7 +1201,7 @@ void Ctx::raster(Tri& t) {
                     if (!cov) continue;
                     float b1[4], b2[4];
                     for (uint32_t l = 0; l < 4; ++l)
-                        b1[l] = static_cast<float>(e[2][l]) * inv, b2[l] = static_cast<float>(e[0][l]) * inv;
+                        b1[l] = fm::i64f(e[2][l]) * inv, b2[l] = fm::i64f(e[0][l]) * inv;
                     quad(t, s, qx, qy, cov, b1, b2);
                 }
             }
@@ -1343,6 +1343,19 @@ UnpackFn unpack_fn(PipeFmt fmt) {
 }
 
 } // namespace
+
+void sw_pipe_caps(abi::PipeCaps& c) {
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
+    c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
+                 abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
+                 abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+    c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
+    c.max_fs_units = c.max_vs_units = pipe::kMaxUnits, c.max_targets = pipe::kMaxTargets;
+    c.max_attribs = pipe::kMaxAttribs, c.max_varyings = 32, c.max_cbuf_vec4s = 4096;
+    c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;
+    c.max_point_size = c.max_line_width = fm::bits(kMaxWide);
+}
 
 pipe::Shader* sw_shader_create(const shader::Module& ir) {
     Shader* s = static_cast<Shader*>(usr::malloc(sizeof(Shader)));

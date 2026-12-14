@@ -1476,6 +1476,22 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             ++g_drm_fence_seq;
             resp.fence_seq = g_drm_fence_seq;
         }
+    } else if (op == abi::DrmOp::kPipeCaps) {
+        abi::PipeCaps caps;
+        gpusrv::pipe_caps(dev, caps);
+        char* cshm = nullptr;
+        if (req.cs_shm_id == 0u || req.cs_shm_off > kFbShmMaxBytes || kFbShmMaxBytes - req.cs_shm_off < sizeof(caps)) {
+            resp.status = abi::kErrInval;
+        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
+            resp.status = abi::kErrPerm;
+        } else if (!(cshm = map_client_shm(ring, req.cs_shm_id))) {
+            resp.status = abi::kErrInval;
+        } else {
+            const auto* src = reinterpret_cast<const uint32_t*>(&caps);
+            for (size_t i = 0; i < sizeof(caps) / 4; ++i) abi::wr_le32(reinterpret_cast<uint8_t*>(cshm + req.cs_shm_off) + i * 4, src[i]);
+            resp.status = 0;
+            resp.size = sizeof(caps);
+        }
     } else if (op == abi::DrmOp::kReadPixels) {
         if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
         const uint32_t target_h = (req.handle != 0u) ? req.handle : g_active_crtc_handle;

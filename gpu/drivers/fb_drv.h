@@ -104,6 +104,9 @@ struct FbDev {
     bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
     // Programmable pipeline (gpu::pipe; nullptr = gpu-srv software fallback). Memory offsets are
     // relative to `pixels` like all other hooks; gpu-srv has validated every range in the state.
+    // Hardware capabilities; size/level are filled by gpu-srv. pipe_shader_create returns nullptr for a
+    // module beyond them, which gpu-srv then runs in software when the driver uses linear layouts.
+    void (*pipe_caps)(FbDev* self, abi::PipeCaps& caps) = nullptr;
     gpu::pipe::Shader* (*pipe_shader_create)(FbDev* self, const gpu::shader::Module& ir) = nullptr;
     void (*pipe_shader_destroy)(FbDev* self, gpu::pipe::Shader* sh) = nullptr;
     bool (*pipe_draw)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
