@@ -1099,6 +1099,10 @@ NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h \
 	$(NVC_HDRS) user/common/ring_client.h
 
+NVT_SRCS := driver vm
+NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS))
+NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/core/mem.h $(NVC_HDRS) user/common/ring_client.h
+
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display blt
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS))
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
@@ -1117,6 +1121,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_common_mode.o \
 	$(NVC_OBJS) \
 	$(NVF_OBJS) \
+	$(NVT_OBJS) \
 	$(XE_OBJS) \
 	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_i965.o \
@@ -1180,6 +1185,10 @@ $(USER_DIR)/fb_nvc_%.o: gpu/drivers/nv-common/%.cc $(NVC_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_nvf_%.o: gpu/drivers/nv-fermi/%.cc $(NVF_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_nvt_%.o: gpu/drivers/nv-tesla/%.cc $(NVT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

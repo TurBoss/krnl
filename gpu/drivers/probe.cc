@@ -146,6 +146,12 @@ uintptr_t mem_fb_va_base() {
 }
 
 // Map the display BARs of the device on this /dev/pci line and hand them to a driver probe.
+// NVIDIA display controllers: each driver checks the PMC_BOOT_0 chipset itself.
+FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (FbDev* d = probe_nv_tesla_pci(ring, pinfo)) return d;
+    return probe_nv_fermi_pci(ring, pinfo);
+}
+
 FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoRing&, const abi::PciDevInfo&)) {
     const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
     const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
@@ -187,8 +193,9 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         if (table == kNativeGpuDrivers && vend == abi::kPciVendAti && abi::pci_is_amd_gcn(did)) {
             if (FbDev* d = map_and_probe(ring, ln, probe_amd_gcn_pci)) return d;
         }
-        if (table == kNativeGpuDrivers && vend == abi::kPciVendNvidia && abi::pci_is_nv_gf100(did)) {
-            if (FbDev* d = map_and_probe(ring, ln, probe_nv_fermi_pci)) return d;
+        if (table == kNativeGpuDrivers && vend == abi::kPciVendNvidia && ll >= 24 && ln[18] == 'c' && ln[21] == '=' &&
+            parse_hex_n(ln + 22, 2) == abi::kPciClassDisplay) {
+            if (FbDev* d = map_and_probe(ring, ln, probe_nv_pci)) return d;
         }
     }
     return nullptr;

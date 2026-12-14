@@ -1,0 +1,210 @@
+// NVIDIA Tesla (G80-GT21x, MCP7x/MCP89) driver probe: chipset detection, devinit, VRAM/BAR setup, display
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Subdevice selection per chipset follows nouveau nvkm/engine/device/base.c (nv50_chipset ... nvaf_chipset).
+
+#include "nvt.h"
+#include "drivers/nv-common/bios.h"
+#include "drivers/nv-common/init.h"
+#include "drivers/nv-common/pll.h"
+#include "core/mem.h"
+
+namespace fb {
+namespace nvt {
+namespace {
+
+using nv::PllMap;
+
+// nv50_bar_flush / g84_bar_flush, bios/pll.c register maps, nv50_i2c vs g94_i2c pads, devinit pll_set and mmio.
+constexpr nv::ChipOps kOpsNv50 = {
+    .name = "g80",
+    .bar_flush = 0x00330c,
+    .pll_map = PllMap::kNv50,
+    .rom_disp_check = false,
+    .i2c_pad = false,
+    .pll_prog = nv::pll_prog_nv50,
+    .init_mmio = nullptr,
+};
+constexpr nv::ChipOps kOpsG84 = {
+    .name = "g84",
+    .bar_flush = 0x070000,
+    .pll_map = PllMap::kG84,
+    .rom_disp_check = false,
+    .i2c_pad = false,
+    .pll_prog = nv::pll_prog_nv50,
+    .init_mmio = nullptr,
+};
+constexpr nv::ChipOps kOpsG94 = {
+    .name = "g94",
+    .bar_flush = 0x070000,
+    .pll_map = PllMap::kG84,
+    .rom_disp_check = false,
+    .i2c_pad = true,
+    .pll_prog = nv::pll_prog_nv50,
+    .init_mmio = nullptr,
+};
+constexpr nv::ChipOps kOpsGt215 = {
+    .name = "gt215",
+    .bar_flush = 0x070000,
+    .pll_map = PllMap::kNone,
+    .rom_disp_check = false,
+    .i2c_pad = true,
+    .pll_prog = nv::pll_prog_gt215,
+    .init_mmio = nv::init_mmio_gt215,
+};
+constexpr nv::ChipOps kOpsMcp89 = {
+    .name = "mcp89",
+    .bar_flush = 0x070000,
+    .pll_map = PllMap::kNone,
+    .rom_disp_check = false,
+    .i2c_pad = true,
+    .pll_prog = nv::pll_prog_gt215,
+    .init_mmio = nullptr,
+};
+
+//  chipset name          ops         disp             g84fifo igp    pd      3d class   fb trap
+constexpr Chip kChips[] = {
+    {0x50, "G80", &kOpsNv50, &nv::kDispNv50, false, false, 0x1400, 0x5097, 0x000707ff},
+    {0x84, "G84", &kOpsG84, &nv::kDispG84, true, false, 0x0200, 0x8297, 0x001d07ff},
+    {0x86, "G86", &kOpsG84, &nv::kDispG84, true, false, 0x0200, 0x8297, 0x001d07ff},
+    {0x92, "G92", &kOpsG84, &nv::kDispG84, true, false, 0x0200, 0x8297, 0x001d07ff},
+    {0x94, "G94", &kOpsG94, &nv::kDispG94, true, false, 0x0200, 0x8297, 0x001d07ff},
+    {0x96, "G96", &kOpsG94, &nv::kDispG94, true, false, 0x0200, 0x8297, 0x001d07ff},
+    {0x98, "G98", &kOpsG94, &nv::kDispG94, true, false, 0x0200, 0x8297, 0x001d07ff},
+    {0xa0, "GT200", &kOpsG84, &nv::kDispGt200, true, false, 0x0200, 0x8397, 0x001d07ff},
+    {0xa3, "GT215", &kOpsGt215, &nv::kDispGt215, true, false, 0x0200, 0x8597, 0x000d0fff},
+    {0xa5, "GT216", &kOpsGt215, &nv::kDispGt215, true, false, 0x0200, 0x8597, 0x000d0fff},
+    {0xa8, "GT218", &kOpsGt215, &nv::kDispGt215, true, false, 0x0200, 0x8597, 0x000d0fff},
+    {0xaa, "MCP77", &kOpsG94, &nv::kDispMcp77, true, true, 0x0200, 0x8397, 0x001d07ff},
+    {0xac, "MCP79", &kOpsG94, &nv::kDispMcp77, true, true, 0x0200, 0x8397, 0x001d07ff},
+    {0xaf, "MCP89", &kOpsMcp89, &nv::kDispMcp89, true, true, 0x0200, 0x8697, 0x089d1fff},
+};
+
+constinit Device g_dev;
+
+// PTIMER must advance or every timeout loop below would spin forever.
+bool timer_runs(const Mmio& m) {
+    const uint64_t t0 = m.ns();
+    for (uint32_t i = 0; i < 100000; ++i)
+        if (m.ns() != t0) return true;
+    return false;
+}
+
+// nv50_fb_init trap reporting and mcp77_ram_init NISO poller (VRAM tail minus 1 MiB + 4 KiB).
+void fb_init(Device& d) {
+    const Mmio& m = d.mmio;
+    m.wr(0x100c90, d.chip->fb_trap);
+    if (!d.chip->igp) return;
+    const uint64_t poller = d.vram_size - ((1u << 20) + 0x1000);
+    auto addr = [&](uint32_t off) { return static_cast<uint32_t>(((d.vram_size - (poller + off)) >> 5) - 1); };
+    m.wr(0x100c18, addr(0x00));
+    m.mask(0x100c14, 0, 0x00000001);
+    m.wr(0x100c1c, addr(0x20));
+    m.mask(0x100c14, 0, 0x00000002);
+    m.wr(0x100c24, addr(0x40));
+    m.mask(0x100c14, 0, 0x00010000);
+}
+
+// nv50_devinit_preinit + nvbios_post + nv50_devinit_init, from the PCI ROM since no PRAMIN copy exists yet.
+bool devinit(Device& d) {
+    if (!nv::devinit_needed(d)) return true;
+    if (!d.disp) d.disp = gpu::make<nv::Disp>();
+    if (!d.disp) return d.fail("devinit: out of memory");
+    nv::Disp& s = *d.disp;
+    if (!nv::bios_shadow(d, s.bios)) return d.fail("devinit: no VBIOS");
+    if (!nv::dcb_parse(s.bios, s.outs)) s.outs.clear();
+    if (!nv::devinit_post(d, s.bios, s.outs)) return d.fail("devinit: init script failed");
+    d.posted_here = true;
+    return true;
+}
+
+} // namespace
+
+const Chip* chip_find(uint32_t chipset) {
+    for (const Chip& c : kChips)
+        if (c.chipset == chipset) return &c;
+    return nullptr;
+}
+
+} // namespace nvt
+
+FbDev* probe_nv_tesla_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
+    using namespace nvt;
+    // BAR0: 16 MiB registers incl. PRAMIN at 0x700000; BAR1: VRAM aperture. BAR3 (RAMIN) is not used.
+    constexpr uint64_t kRegBytes = 16u * 1024u * 1024u;
+    if (pinfo.vendor != abi::kPciVendNvidia || !abi::pci_bar_va(pinfo, 1) || !abi::pci_bar_va(pinfo, 0) ||
+        pinfo.bar[0].map_size < kRegBytes)
+        return nullptr;
+
+    Device& d = g_dev;
+    d.cpu_heap.reset();
+    d.gpu_heap.reset();
+    d.mmio = Mmio(reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0)));
+    d.pramin = Pramin(d.mmio);
+    const Mmio& m = d.mmio;
+
+    // PMC_BOOT_1 selects big-endian register access; this driver converts in software (nvkm_device_endianness).
+    if (m.rd(0x000004) != 0) m.wr(0x000004, 0);
+    if (m.rd(0x000004) != 0) return nullptr;
+    const uint32_t boot0 = m.rd(0x000000);
+    d.chipset = (boot0 >> 20) & 0x1ff;
+    d.chip = (boot0 & 0x1f000000) ? chip_find(d.chipset) : nullptr;
+    if (!d.chip) return nullptr;
+    d.ops = d.chip->ops;
+    d.crystal = nv::crystal_khz(m);
+    d.bar1 = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(pinfo, 1));
+    d.bar1_size = pinfo.bar[1].map_size;
+    d.bar3_size = pinfo.bar[3].size;
+
+    FbDev& b = d.base;
+    b = FbDev{};
+    b.name = "nv-tesla";
+    b.hw_present = true;
+    b.hw_info = d.status = "probe";
+
+    nv::timer_init(m);
+    if (!timer_runs(m)) return nullptr;
+    if (!devinit(d)) return nullptr;
+    m.wr(0x000200, 0xffffffff); // nv50_mc_init: all engines on
+    (void)m.rd(0x000200);
+
+    // Adopt a firmware framebuffer in BAR1; otherwise the display is brought up from scratch at 1 MiB.
+    const bool boot_fb = pinfo.fb_boot_off != ~0ull && pinfo.fb_boot_bar == 1 &&
+                         pinfo.fb_boot_off < pinfo.bar[1].map_size && pinfo.fb_boot_bpp == 32 &&
+                         pinfo.fb_boot_width && pinfo.fb_boot_height && !d.posted_here &&
+                         bar1_linear(d, pinfo.fb_boot_off);
+    if (boot_fb) {
+        d.scanout_vram = pinfo.fb_boot_off;
+        b.width = pinfo.fb_boot_width;
+        b.height = pinfo.fb_boot_height;
+        b.pitch = pinfo.fb_boot_pitch;
+        b.bpp = 32;
+        b.fb_bytes = static_cast<size_t>(b.pitch) * b.height;
+    } else {
+        d.scanout_vram = 1u << 20;
+    }
+    b.pixels = reinterpret_cast<volatile uint32_t*>(d.bar1 + d.scanout_vram);
+
+    if (!vm_init(d)) return nullptr;
+    fb_init(d);
+    if (boot_fb && b.fb_bytes > b.vram_bytes) return nullptr;
+
+    static char info[48];
+    const char* parts[] = {"ok ", d.chip->name, boot_fb ? "" : " (cold)"};
+    size_t n = 0;
+    for (const char* p : parts)
+        for (; *p && n + 1 < sizeof(info); ++p) info[n++] = *p;
+    info[n] = 0;
+    d.status = b.hw_info = info;
+    // The firmware framebuffer stays usable unaccelerated if the display takeover fails.
+    if (nv::disp_init(d, *d.chip->disp)) {
+        nv::disp_hook(d);
+    } else {
+        b.hw_info = nv::disp_status(d);
+        if (!boot_fb) return nullptr;
+    }
+    return &b;
+}
+
+} // namespace fb
