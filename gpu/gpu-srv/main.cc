@@ -20,6 +20,9 @@ uintptr_t shm_va_base() {
     return 0x0000001018000000ULL;
 #elif defined(__i386__)
     return 0x18000000U;
+#elif defined(__powerpc__) && __SIZEOF_POINTER__ == 4
+    // Keep all 64 client pages above the mac99 server image and below DMA at 0x101a0000.
+    return 0x10160000U;
 #else
     return 0x10120000U;
 #endif
