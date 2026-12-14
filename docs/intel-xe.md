@@ -151,8 +151,9 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - Disabled levels copy the level below (Wa_14012656716).
   - Level 0 uses the SAGV watermark (latency + block time) when it fits, as i915 does when SAGV may stay enabled.
   - Transition watermarks stay off because IPC is not enabled.
-- **DP:** source rates 162-810 MHz for DG1 (`D/intel_dp.c:626-633`). The driver picks the lowest
-  rate × lanes with enough bandwidth (`drm_dp_bw_overhead`), then trains:
+- **DP:** the DG1 source rates go up to 810 MHz (`D/intel_dp.c:626-633`). An external DP sink only takes the
+  DPCD max-rate ladder 162/270/540/810 MHz (`intel_dp_set_dpcd_sink_rates()`); the intermediate rates are eDP
+  only. The driver picks the lowest rate × lanes with enough bandwidth (`drm_dp_bw_overhead`), then trains:
   1. TPS1 clock recovery.
   2. TPS2/3/4 channel equalization (`DisplayPort 1.4 §3.5.1.2`).
   3. On failure, it moves to the next higher rate.
@@ -290,6 +291,66 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   (`gpu/gpu-srv/pipe_srv.cc:83`). Without a 3D backend those hooks are implemented but not used yet. The 2D hooks
   (`hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle`) are used.
 
+## Host test
+
+`tmp/xe-test` (not committed, like the nv-display test) builds the driver sources against a mock `mmio.h` and
+a DG1 simulator, with `-fsanitize=undefined,bounds`:
+
+```
+tmp/xe-test/build.sh && tmp/xe-test/xe_test
+```
+
+The simulator models:
+
+- forcewake acks, including a stuck ack that needs the fallback kick;
+- the pcode mailbox (init status, CDCLK prepare and voltage, WM latency, SAGV block time);
+- `LMEM_INIT`, GSMBASE/DSMBASE, GGTT PTEs, and BAR2 as host memory;
+- power wells, fuses, the DE PLL, DPLLs, DBUF, `TRANSCONF` state, combo PHY group writes and `PIPE_FRMCOUNT`;
+- GMBUS and DP AUX sinks:
+  - EDID over DDC and I2C-over-AUX;
+  - DPCD;
+  - link training that requires a swing adjustment and checks `DP_TP_CTL`, `DDI_BUF_CTL`, the DDI clock and the
+    DPLL frequency against the link rate;
+- BCS0:
+  - ELSQ/`EXECLIST_CONTROL`;
+  - context restore by parsing the LRC's LRI list;
+  - lite restore of a running context;
+  - CSB entries in the HWSP (or stale, served from `EXECLISTS_STATUS_BUF`);
+  - `MI_FLUSH_DW` post-sync;
+  - `XY_COLOR_BLT` and `XY_FAST_COPY_BLT` executed through the context's PPGTT, flagging misencoded fields,
+    unaligned bases and overlapping fast copies.
+
+Coverage:
+
+- **Algorithms:**
+  - the WRPLL sweep 25-340 MHz against a direct port of `icl_calc_wrpll`;
+  - the DP combo PLL table;
+  - M/N against `intel_link_compute_m_n`;
+  - CDCLK_CTL `0x00380158` at 172.8 MHz.
+- **Uncore and memory:** forcewake (including the fallback kick), pcode, the LMEM layout and GGTT
+  map/unmap.
+- **Probe scenarios:**
+  - HDMI 1080p on port B, with the enable order, timings, levels, DDB, flip, cursor and a mode change;
+  - DP 1440p on port D;
+  - DP with EQ failing at HBR, retrained at HBR2 x2 with TPS3;
+  - DVI on port A;
+  - failure exits: no sink, `LMEM_INIT` clear, pcode never ready, no DEPRESENT, and the blitter not working
+    while the display still comes up.
+- **Blitter:**
+  - engine init and PAT/LNCFCMOCS values;
+  - the LRC image against `gen12_xcs_offsets`;
+  - the descriptor;
+  - the exact `XY_COLOR_BLT`/`XY_FAST_COPY_BLT` dwords;
+  - 6000 random fills/copies (including overlapping scrolls) across ring wraps and lite restores, compared
+    with a CPU reference;
+  - the pipe hooks;
+  - the PPGTT mirror with TLB invalidation;
+  - stale CSB entries;
+  - an engine hang timeout.
+
+Result: 1863 checks passed, 0 failed. Mutation check: a wrong `XY_COLOR_BLT` depth and the previous DP rate
+list (with eDP intermediate rates) each make it fail.
+
 ## Generated tables
 
 `gen/xegen.cc` is a host tool with a small C preprocessor and initializer parser. It reads the Linux sources
@@ -352,7 +413,7 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 10. **Flips and cursor:** page flips with vsync do not tear. The hardware cursor moves, including negative
     positions at the top-left edge.
 11. **Blitter:**
-    - `blt: BCS0 up, self-test ok, seqno 3` and `blt` in the `/dev/fb0/ctl` info.
+    - `blt: BCS0 up, self-test ok, seqno 0x3` and `blt` in the `/dev/fb0/ctl` info.
     - On failure: the `blt: ...` reason, plus the HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS dump.
     - `hw_fill_rect` / `hw_blit_2d` output matches the software path.
 12. **Stability:** check for FIFO underruns (`DE_PIPE_IIR` bit 31) after a few minutes at the native mode.

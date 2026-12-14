@@ -182,8 +182,9 @@ uint32_t func_ctl(const Output& o, const ModeTiming& m) {
 }
 
 // Link rate and lane count: the lowest configuration with enough bandwidth (intel_dp_compute_link_config_wide()).
+// DP sinks take only the DPCD max-rate ladder; intermediate rates are eDP only (intel_dp_set_dpcd_sink_rates()).
 bool dp_pick_link(Output& o, const ModeTiming& m, uint32_t start_rate) {
-    static constexpr uint32_t kRates[] = {162000, 216000, 270000, 324000, 432000, 540000, 648000, 810000};
+    static constexpr uint32_t kRates[] = {162000, 270000, 540000, 810000};
     const uint32_t sink_max = o.dp.dpcd[1] * 27000u, sink_lanes = o.dp.dpcd[2] & 0x1f;
     for (uint32_t rate : kRates) {
         if (rate < start_rate || rate > sink_max || rate > 810000) continue;
