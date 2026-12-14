@@ -1412,7 +1412,7 @@ test-gl-lists:
 	@mkdir -p build
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Igpu -Iinclude -Iuser -ffunction-sections -Wl,--gc-sections \
 		scripts/test_gl_lists.cc gpu/gl/gl_ctx.cc gpu/gl/gl_glsl.cc gpu/core/util/sw_tnl.cc \
-		user/libusr/alloc.cc -o build/test_gl_lists
+		-o build/test_gl_lists
 	@build/test_gl_lists
 
 test-glgears:

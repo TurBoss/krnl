@@ -54,8 +54,6 @@ constexpr size_t kMaxBatchTris     = 30;
 constexpr size_t kVboArenaBytes    = 512u * 1024u;
 #endif
 constexpr size_t kGlCsBytes        = kGlShmBytes - 128u;
-constexpr size_t kMaxDisplayLists  = 64;
-constexpr size_t kDlBlockCount     = 64;
 constexpr size_t kDlBlockOps       = 128;
 
 struct GlBuffer {
@@ -133,8 +131,7 @@ struct DlOp {
     float    f[4];
 };
 
-// Lists share a pool so a complex mesh can span blocks without reserving
-// the worst-case mesh size for every list name.
+// Lists are chains of heap blocks; released blocks are reused by later recordings.
 struct DlBlock {
     DlBlock* next;
     size_t count;
@@ -289,8 +286,6 @@ struct GlContext {
     uint32_t  rec_list_id;
     bool      rec_exec, rec_failed;
     DisplayList recording;
-    DlBlock*  free_blocks;
-    size_t    blocks_used;
 };
 
 // Keep large pools in .bss so user ELF binaries stay compact.

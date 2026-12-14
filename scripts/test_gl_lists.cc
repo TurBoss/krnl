@@ -1,8 +1,32 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 // Exercise the recorder and matrix replay on the host, without a DRM device.
 #include "gl/gl.h"
+#include "usr/usr.h"
 #include <assert.h>
+#include <stdlib.h>
+
+// Host heap with a byte budget, so exhaustion is reproducible.
+static size_t g_budget = static_cast<size_t>(-1);
+
+void* usr::malloc(size_t size) {
+    if (size > g_budget) return nullptr;
+    auto* p = static_cast<size_t*>(::malloc(size + 16));
+    if (!p) return nullptr;
+    g_budget -= size;
+    *p = size;
+    return reinterpret_cast<char*>(p) + 16;
+}
+
+void usr::free(void* ptr) {
+    if (!ptr) return;
+    auto* p = reinterpret_cast<size_t*>(static_cast<char*>(ptr) - 16);
+    g_budget += *p;
+    ::free(p);
+}
+
+void usr::init_heap(abi::IoRing*) {}
 
 static void record_steps(GLuint list, unsigned steps, GLenum mode = GL_COMPILE) {
     glNewList(list, mode);
@@ -19,15 +43,16 @@ static float translation() {
 int main() {
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
-    // Each name can hold a nonempty list, including names beyond the old eight.
-    const GLuint first = glGenLists(64);
-    assert(first != 0);
-    assert(glGenLists(1) == 0);
-    for (unsigned i = 0; i < 64; ++i) record_steps(first + i, i + 1);
+    // The name table grows on demand: well past the old fixed limit of 64.
+    const GLuint first = glGenLists(200);
+    assert(first == 1);
+    assert(glGenLists(1) == 201);
+    glDeleteLists(201, 1);
+    for (unsigned i = 0; i < 200; ++i) record_steps(first + i, i + 1);
     glCallList(first);
-    glCallList(first + 63);
-    assert(translation() == 65);
-    glDeleteLists(first, 64);
+    glCallList(first + 199);
+    assert(translation() == 201);
+    glDeleteLists(first, 200);
     glLoadIdentity();
 
     const GLuint list = glGenLists(3);
@@ -38,8 +63,10 @@ int main() {
     assert(translation() == 1025);
 
     // A failed replacement must neither publish a prefix nor lose the old recording.
-    record_steps(list, 10000);
+    g_budget = 64 * 1024;
+    record_steps(list, 100000);
     assert(glGetError() == GL_OUT_OF_MEMORY);
+    g_budget = static_cast<size_t>(-1) / 2;
     glLoadIdentity();
     glCallList(list);
     assert(translation() == 1025);

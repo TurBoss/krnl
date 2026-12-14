@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_int.h"
+#include "core/mem.h"
+#include "core/vec.h"
 
 namespace glint {
 
@@ -10,8 +12,9 @@ alignas(GlContext) uint8_t g_gl_storage[sizeof(GlContext)];
 
 uint8_t     g_vbo_arena[kVboArenaBytes];
 size_t      g_vbo_arena_used = 0u;
-DisplayList g_dlists[kMaxDisplayLists];
-DlBlock g_dl_blocks[kDlBlockCount];
+// Heap-owned so no exit-time destructor is needed; both outlive context re-creation.
+gpu::Vec<DisplayList>* g_dlists = nullptr;
+DlBlock* g_dl_free = nullptr;
 
 void set_err(GLenum e) {
     if (ctx().last_error == GL_NO_ERROR) ctx().last_error = e;
@@ -31,10 +34,20 @@ float clamp01(float f) {
 
 void release_list(DisplayList& dl) {
     if (dl.first) {
-        dl.last->next = ctx().free_blocks;
-        ctx().free_blocks = dl.first;
+        dl.last->next = g_dl_free;
+        g_dl_free = dl.first;
     }
     dl = {};
+}
+
+DisplayList* dlist(GLuint list) {
+    return (g_dlists && list > 0u && list <= g_dlists->size()) ? &(*g_dlists)[list - 1u] : nullptr;
+}
+
+// Grows the name table to hold `count` names.
+bool dlists_reserve(size_t count) {
+    if (!g_dlists && !(g_dlists = gpu::make<gpu::Vec<DisplayList>>())) return false;
+    return count <= g_dlists->size() || g_dlists->resize(count);
 }
 
 bool dl_record(const DlOp& op) {
@@ -43,12 +56,10 @@ bool dl_record(const DlOp& op) {
     if (g.rec_failed) return !g.rec_exec;
     DisplayList& dl = g.recording;
     if (!dl.last || dl.last->count == kDlBlockOps) {
-        DlBlock* block = g.free_blocks;
+        DlBlock* block = g_dl_free;
         if (block) {
-            g.free_blocks = block->next;
-        } else if (g.blocks_used < kDlBlockCount) {
-            block = &g_dl_blocks[g.blocks_used++];
-        } else {
+            g_dl_free = block->next;
+        } else if (!(block = static_cast<DlBlock*>(usr::malloc(sizeof(DlBlock))))) {
             g.rec_failed = true;
             set_err(GL_OUT_OF_MEMORY);
             return !g.rec_exec;
@@ -1074,7 +1085,15 @@ bool glCreateContext() {
 GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     for (size_t i = 0u; i < sizeof(GlContext); ++i) g_gl_storage[i] = 0u;
     g_vbo_arena_used = 0u;
-    for (auto& dl : g_dlists) dl = {};
+    if (g_dlists) {
+        for (size_t i = 0; i < g_dlists->size(); ++i) release_list((*g_dlists)[i]);
+        g_dlists->clear();
+    }
+    while (g_dl_free) {
+        DlBlock* next = g_dl_free->next;
+        usr::free(g_dl_free);
+        g_dl_free = next;
+    }
 
     GlContext& g = ctx();
     g.drm_fd = -1; g.shm_id = -1;
@@ -1124,6 +1143,8 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.clear_z24 = 0x00FFFFFFu;
 
     usr::ring_init(g.ring);
+    // Display lists and GLSL objects live on the user heap; keep an application's own setup.
+    usr::init_heap(&g.ring);
     const int32_t shm_id = usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(kGlShmBytes), 0, 1));
     if (shm_id <= 0 ||
         usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
@@ -2244,33 +2265,32 @@ void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
 }
 
 GLuint glGenLists(GLsizei range) {
-    if (range <= 0 || static_cast<size_t>(range) > kMaxDisplayLists) return 0u;
-    for (size_t i = 0u; i + static_cast<size_t>(range) <= kMaxDisplayLists; ++i) {
-        bool ok = true;
-        for (size_t j = 0u; j < static_cast<size_t>(range); ++j) {
-            if (g_dlists[i + j].allocated) { ok = false; break; }
-        }
-        if (ok) {
-            for (size_t j = 0u; j < static_cast<size_t>(range); ++j) {
-                g_dlists[i + j].allocated = true;
-            }
-            return static_cast<GLuint>(i + 1u);
-        }
+    if (range <= 0) return 0u;
+    const size_t n = static_cast<size_t>(range);
+    // First fit among existing names, else extend the table.
+    size_t start = 0u, run = 0u;
+    const size_t have = g_dlists ? g_dlists->size() : 0u;
+    for (size_t i = 0u; i < have && run < n; ++i) {
+        if ((*g_dlists)[i].allocated) run = 0u, start = i + 1u;
+        else ++run;
     }
-    return 0u;
+    if (start + n > 0xFFFFFFFFu || !dlists_reserve(start + n)) { set_err(GL_OUT_OF_MEMORY); return 0u; }
+    for (size_t j = 0u; j < n; ++j) (*g_dlists)[start + j].allocated = true;
+    return static_cast<GLuint>(start + 1u);
 }
 
 void glDeleteLists(GLuint list, GLsizei range) {
     if (list == 0u || range <= 0) return;
-    for (GLsizei i = 0; i < range && list <= kMaxDisplayLists; ++i, ++list) {
-        release_list(g_dlists[list - 1u]);
+    for (GLsizei i = 0; i < range; ++i, ++list) {
+        if (DisplayList* dl = dlist(list)) release_list(*dl);
     }
 }
 
 void glNewList(GLuint list, GLenum mode) {
     GlContext& g = ctx();
     if (g.rec_list_id || g.in_begin) { set_err(GL_INVALID_OPERATION); return; }
-    if (list == 0u || list > kMaxDisplayLists) { set_err(GL_INVALID_VALUE); return; }
+    if (list == 0u) { set_err(GL_INVALID_VALUE); return; }
+    if (!dlists_reserve(list)) { set_err(GL_OUT_OF_MEMORY); return; }
     if (mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE) { set_err(GL_INVALID_ENUM); return; }
     g.rec_list_id = list;
     g.rec_exec = (mode == GL_COMPILE_AND_EXECUTE);
@@ -2285,7 +2305,7 @@ void glEndList() {
     if (g.rec_failed) {
         release_list(g.recording);
     } else {
-        DisplayList& dl = g_dlists[g.rec_list_id - 1u];
+        DisplayList& dl = *dlist(g.rec_list_id);
         release_list(dl);
         dl = g.recording;
         g.recording = {};
@@ -2295,8 +2315,9 @@ void glEndList() {
 }
 
 void glCallList(GLuint list) {
-    if (list == 0u || list > kMaxDisplayLists || !g_dlists[list - 1u].allocated) return;
-    const DisplayList& dl = g_dlists[list - 1u];
+    const DisplayList* found = dlist(list);
+    if (!found || !found->allocated) return;
+    const DisplayList& dl = *found;
     const uint32_t saved = ctx().rec_list_id;
     ctx().rec_list_id = 0u;
     for (const DlBlock* block = dl.first; block; block = block->next) {
@@ -2325,7 +2346,8 @@ void glCallList(GLuint list) {
 }
 
 GLboolean glIsList(GLuint list) {
-    return (list > 0u && list <= kMaxDisplayLists && g_dlists[list - 1u].allocated) ? GL_TRUE : GL_FALSE;
+    const DisplayList* dl = dlist(list);
+    return (dl && dl->allocated) ? GL_TRUE : GL_FALSE;
 }
 
 void glGenBuffers(GLsizei n, GLuint* buffers) {
