@@ -4,6 +4,8 @@
 
 #include "common/lru_cache.h"
 #include "common/ring_client.h"
+#include "../../gpu/core/mem.h"
+#include "../../gpu/core/vec.h"
 
 namespace {
 
@@ -778,8 +780,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         char* dst = client_page;
                         if (dst && (ino == 0xFFFFFFFFu || inodes[ino].kind == 2)) {
                             // Directory listing for /fs/. (root) or /fs/<dir>
-                            char dbuf[192];
-                            size_t dpos = 0;
+                            gpu::Vec<char> dbuf;
                             const char* dir_pfx = (ino == 0xFFFFFFFFu) ? "" : inodes[ino].name;
                             size_t pfx_len = 0;
                             while (dir_pfx[pfx_len] != '\0') ++pfx_len;
@@ -803,18 +804,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     }
                                 }
                                 if (entry) {
-                                    if (dpos > 0 && dpos + 1 < sizeof(dbuf)) dbuf[dpos++] = ' ';
-                                    for (size_t k = 0; entry[k] != '\0' && dpos + 2 < sizeof(dbuf); ++k) {
-                                        dbuf[dpos++] = entry[k];
-                                    }
-                                    if (inodes[i].kind == 2 && dpos + 1 < sizeof(dbuf)) dbuf[dpos++] = '/';
+                                    if (dbuf.size()) dbuf.push(' ');
+                                    for (size_t k = 0; entry[k] != '\0'; ++k) dbuf.push(entry[k]);
+                                    if (inodes[i].kind == 2) dbuf.push('/');
                                 }
                             }
-                            dbuf[dpos] = '\0';
-                            const size_t n = dpos < msg.len ? dpos : msg.len;
-                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = dbuf[i];
-                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                            reply_code = static_cast<int32_t>(n);
+                            reply_code = static_cast<int32_t>(usr::read_slice(dbuf.data(), dbuf.size(), msg.file_offset,
+                                                                              dst + msg.shm_offset, msg.len));
                         } else if (dst) {
                             const size_t fsize = inodes[ino].size;
                             const size_t base_off = msg.file_offset;

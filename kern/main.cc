@@ -3178,7 +3178,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         uint32_t rk[16];
         chacha_block(rk);
         for (int i = 0; i < 8; ++i) key[i] = rk[i];
-        return emit_read_result(sqe, rbuf, n, false);
+        return emit_read_span(sqe, rbuf, n, false); // a stream: the offset does not apply
     }
     if (fd.kind == FdKind::kDevRtc) {
         const uint64_t epoch = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL;

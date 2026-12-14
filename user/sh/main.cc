@@ -950,6 +950,49 @@ char g_typeahead[32];
 int32_t g_typeahead_len = 0;
 int32_t g_typeahead_fd = -1;
 
+// One line from the console for the read builtin: typeahead left by the line editor first, then
+// interactive reads (parked by cons-srv until a line arrives); the rest of a chunk stays typeahead.
+size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, char* val,
+                         size_t cap) {
+    size_t n = 0;
+    for (;;) {
+        char chunk[32];
+        int32_t rc = 0;
+        if (g_typeahead_len > 0 && g_typeahead_fd == cons_fd) {
+            for (; rc < g_typeahead_len; ++rc) chunk[rc] = g_typeahead[rc];
+            g_typeahead_len = 0;
+        } else {
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, sizeof(chunk), 0, 266);
+            rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+            rd.aux[0] = shm_id;
+            rd.aux[1] = 1;
+            rd.offset = 2560;
+            const int32_t r = usr::ring_call(ring, rd);
+            if (r == abi::kErrAgain) { // an idle PTY
+                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 266));
+                continue;
+            }
+            if (r <= 0) break;
+            rc = r > static_cast<int32_t>(sizeof(chunk)) ? static_cast<int32_t>(sizeof(chunk)) : r;
+            for (int32_t i = 0; i < rc; ++i) chunk[i] = shm_buf[2560 + i];
+        }
+        for (int32_t i = 0; i < rc; ++i) {
+            if (chunk[i] != '\n' && chunk[i] != '\r') {
+                if (n + 1 < cap) val[n++] = chunk[i];
+                continue;
+            }
+            int32_t from = i + 1;
+            if (chunk[i] == '\r' && from < rc && chunk[from] == '\n') ++from;
+            for (; from < rc; ++from) g_typeahead[g_typeahead_len++] = chunk[from];
+            g_typeahead_fd = cons_fd;
+            val[n] = '\0';
+            return n;
+        }
+    }
+    val[n] = '\0';
+    return n;
+}
+
 [[gnu::noinline]] size_t read_interactive_line(abi::IoRing& ring, int32_t cons_fd, const char* ctl_path,
                                                uint32_t shm_id, char* shm_buf, const char* prompt,
                                                char* out, size_t out_cap) {
@@ -6128,15 +6171,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                     }
                 }
             } else {
-                while (val_len + 1 < sizeof(val)) {
-                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 1, 0, 266);
-                    rd.flags = abi::kSqeFlagShm; rd.aux[0] = shm_id; rd.offset = 2560;
-                    int32_t rr = ring_call_retry(ring, rd);
-                    if (rr <= 0) break;
-                    char c = shm_buf[2560];
-                    if (c == '\n' || c == '\r') break;
-                    val[val_len++] = c;
-                }
+                val_len = read_console_line(ring, cons_fd, shm_id, shm_buf, val, sizeof(val));
             }
             val[val_len] = '\0';
             if (vl > 0) {
