@@ -315,10 +315,12 @@ constexpr uint32_t  kShVsTex1                   = 0x0400u;
 constexpr uint32_t  kShVsTex2                   = 0x0800u;
 constexpr uint32_t  kShPsSolid                  = 0x0C00u;
 constexpr uint32_t  kShPsBlit2d                 = 0x1000u;
-constexpr uint32_t  kShPsDyn3d                  = 0x1400u; // 2 KiB dynamic 3D PS
 constexpr uint32_t  kShPsTgsiBase               = 0x2000u; // 16 x 2 KiB compiled TGSI PS
 constexpr uint32_t  kShPsTgsiStride             = 0x0800u;
 constexpr size_t    kMaxGcnShaders              = 16u;
+constexpr uint32_t  kShPsDynBase                = 0xA000u; // 64 x 1 KiB cached dynamic 3D PS (0xA000..0x1A000)
+constexpr uint32_t  kShPsDynStride              = 0x0400u;
+constexpr size_t    kMaxDynPsCache              = 64u;
 
 // CP writeback & EOP fence indices (in VRAM tail scratch)
 constexpr uint32_t  kWbRptrIdx                  = 0u;
@@ -400,6 +402,10 @@ struct GcnDev {
     // Dirty-state cache
     bool         state_dirty = true;
     uint32_t     last_ps_key = 0xFFFFFFFFu;
+    uint32_t     last_ps_off = kShPsDynBase;
+    uint32_t     dyn_ps_keys[kMaxDynPsCache]{};
+    bool         dyn_ps_valid[kMaxDynPsCache]{};
+    uint32_t     dyn_ps_next = 0u;
     uint32_t     last_dst_off = 0xFFFFFFFFu;
     uint32_t     last_z_off = 0xFFFFFFFFu;
     uint32_t     last_pitch = 0xFFFFFFFFu;
@@ -673,7 +679,10 @@ void gcn_init_base_shaders(GcnDev* d) {
 // User SGPRs: S0..S1 = 64-bit VRAM descriptor table ptr (T#0@0, S#0@8, T#1@12, S#1@20),
 //             S2 = alpha_ref float, S3..S5 = FogRGB floats.
 // Interpolated attributes: V4..V7 = COLOR, V8..V11 = SPEC/FOG, V12..V13 = UV0, V14..V15 = UV1.
-void gcn_compile_dyn_ps(GcnDev* d, uint32_t tex_count, uint32_t tex1_flags) {
+void gcn_wait_idle(FbDev* self);
+
+uint32_t gcn_compile_dyn_ps(GcnDev* d, uint32_t tex_count, uint32_t tex1_flags, bool* out_uploaded) {
+    if (out_uploaded) *out_uploaded = false;
     const uint32_t st = d->state_flags;
     const bool t0_add     = (st & abi::k3dStateTexAdd) != 0u;
     const bool t0_mod2x   = !t0_add && ((st & abi::k3dStateTexMod2x) != 0u);
@@ -694,7 +703,14 @@ void gcn_compile_dyn_ps(GcnDev* d, uint32_t tex_count, uint32_t tex1_flags) {
                          (color_sum ? (1u << 7) : 0u) |
                          (fog ? (1u << 8) : 0u) |
                          (afunc << 9);
-    if (d->last_ps_key == key) return;
+    if (d->last_ps_key == key) return d->last_ps_off;
+    for (size_t i = 0; i < kMaxDynPsCache; ++i) {
+        if (d->dyn_ps_valid[i] && d->dyn_ps_keys[i] == key) {
+            d->last_ps_key = key;
+            d->last_ps_off = kShPsDynBase + static_cast<uint32_t>(i) * kShPsDynStride;
+            return d->last_ps_off;
+        }
+    }
 
     GcnShaderProg p{};
     p.gen = d->gen;
@@ -786,8 +802,20 @@ void gcn_compile_dyn_ps(GcnDev* d, uint32_t tex_count, uint32_t tex1_flags) {
 
     p.exp_out(0u, 4u, 5u, 6u, 7u, true, true);
     p.s_endpgm();
-    p.upload(d, kShPsDyn3d);
+    const uint32_t slot = d->dyn_ps_next;
+    d->dyn_ps_next = (slot + 1u) & static_cast<uint32_t>(kMaxDynPsCache - 1u);
+    if (d->dyn_ps_valid[slot]) {
+        // Never overwrite a VRAM shader slot that an earlier in-flight draw may still execute.
+        gcn_wait_idle(&d->base);
+    }
+    const uint32_t slot_off = kShPsDynBase + slot * kShPsDynStride;
+    p.upload(d, slot_off);
+    d->dyn_ps_valid[slot] = true;
+    d->dyn_ps_keys[slot] = key;
     d->last_ps_key = key;
+    d->last_ps_off = slot_off;
+    if (out_uploaded) *out_uploaded = true;
+    return slot_off;
 }
 
 // --- CP PM4 Ring Buffer Management (Safe Probe & Bounded Waits) ---
@@ -1543,9 +1571,20 @@ bool gcn_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
 }
 
 // --- Dynamic Vertex Buffer Pool Allocator ---
+void gcn_reserve_vb(GcnDev* d, uint32_t bytes) {
+    const uint32_t aligned = (bytes + 255u) & ~255u;
+    if (d->vb_write_off + aligned > kVbPoolBytes) {
+        gcn_wait_idle(&d->base);
+        d->vb_write_off = 0u;
+    }
+}
+
 uint64_t gcn_alloc_vb(GcnDev* d, uint32_t bytes, volatile uint32_t** out_cpu) {
     const uint32_t aligned = (bytes + 63u) & ~63u;
-    if (d->vb_write_off + aligned > kVbPoolBytes) d->vb_write_off = 0u;
+    if (d->vb_write_off + aligned > kVbPoolBytes) {
+        gcn_wait_idle(&d->base);
+        d->vb_write_off = 0u;
+    }
     const uint32_t off = d->vb_write_off;
     d->vb_write_off += aligned;
     *out_cpu = reinterpret_cast<volatile uint32_t*>(d->vb_va + off);
@@ -1856,19 +1895,21 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t st = d->state_flags;
     const uint32_t fb_h = (d->base.height > 0u) ? d->base.height : 768u;
 
-    uint32_t ps_pool_off = kShPsDyn3d;
+    bool is_dyn_ps = true;
+    uint32_t ps_pool_off = kShPsDynBase;
     if (d->bound_fs_id != 0u) {
         for (size_t i = 0; i < kMaxGcnShaders; ++i) {
             if (d->shader_valid[i] && d->shader_ids[i] == d->bound_fs_id) {
                 ps_pool_off = kShPsTgsiBase + static_cast<uint32_t>(i) * kShPsTgsiStride;
+                is_dyn_ps = false;
                 break;
             }
         }
     }
-    if (ps_pool_off == kShPsDyn3d) {
-        const uint32_t prev_key = d->last_ps_key;
-        gcn_compile_dyn_ps(d, tex_count, tex1_flags);
-        if (d->last_ps_key != prev_key) {
+    if (is_dyn_ps) {
+        bool uploaded = false;
+        ps_pool_off = gcn_compile_dyn_ps(d, tex_count, tex1_flags, &uploaded);
+        if (uploaded) {
             gcn_emit_cache_sync(d, kCoherShIcActionEna | kCoherShKcActionEna |
                                    kCoherTcActionEna | kCoherTcl1ActionEna);
         }
@@ -2039,7 +2080,7 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
 
     // Bind VS & PS programs + VB user data
     const uint32_t vs_off = (tex_count >= 2u) ? kShVsTex2 : (tex_count == 1u ? kShVsTex1 : kShVsGouraud);
-    const uint32_t ps_vgprs = (ps_pool_off == kShPsDyn3d) ? 7u : 15u; // 32 VGPRs for dyn PS, 64 for TGSI PS
+    const uint32_t ps_vgprs = is_dyn_ps ? 7u : 15u; // 32 VGPRs for dyn PS, 64 for TGSI PS
     gcn_emit_shader_pgm(d, kShSpiPgmLoVs, d->vram_mc_base + d->shader_vram_off + vs_off,
                         (7u << 0) | (1u << 6) | (0xC0u << 12), (8u << 1)); // 32 VGPRs, 16 SGPRs, 8 user SGPRs
     gcn_emit_shader_pgm(d, kShSpiPgmLoPs, d->vram_mc_base + d->shader_vram_off + ps_pool_off,
@@ -2306,6 +2347,7 @@ bool gcn_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     if (!d->ring_ready || pitch_px == 0u || dst_vram_off >= d->base.vram_bytes) return false;
     if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= d->base.vram_bytes) return false;
 
+    gcn_reserve_vb(d, 3u * 24u + 1024u);
     volatile uint32_t* vb = nullptr;
     const uint64_t vb_mc = gcn_alloc_vb(d, 3u * 24u, &vb);
     const int32_t xs[3] = {x0, x1, x2};
@@ -2341,6 +2383,7 @@ bool gcn_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= d->base.vram_bytes) return false;
 
     const float inv_uv = 1.0f / 65536.0f;
+    gcn_reserve_vb(d, 3u * 32u + 34048u);
     volatile uint32_t* vb = nullptr;
     const uint64_t vb_mc = gcn_alloc_vb(d, 3u * 32u, &vb);
     const int32_t xs[3] = {x0, x1, x2}, ys[3] = {y0, y1, y2}, zs[3] = {z0, z1, z2};
@@ -2380,6 +2423,7 @@ bool gcn_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     while (done < tri_count) {
         const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
         const uint32_t vcount = batch * 3u;
+        gcn_reserve_vb(d, vcount * 32u + 34048u);
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, vcount * 32u, &vb);
         for (uint32_t i = 0; i < vcount; ++i) {
@@ -2422,6 +2466,7 @@ bool gcn_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitc
     while (done < tri_count) {
         const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
         const uint32_t vcount = batch * 3u;
+        gcn_reserve_vb(d, vcount * 40u + 66816u);
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, vcount * 40u, &vb);
         for (uint32_t i = 0; i < vcount; ++i) {
@@ -2463,6 +2508,7 @@ bool gcn_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_p
         const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
         const uint32_t vcount = batch * 3u;
         const uint32_t total_dw = vcount * 8u;
+        gcn_reserve_vb(d, total_dw * 4u + 34048u);
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, total_dw * 4u, &vb);
         const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);
@@ -2497,6 +2543,7 @@ bool gcn_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pi
         const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
         const uint32_t vcount = batch * 3u;
         const uint32_t total_dw = vcount * 10u;
+        gcn_reserve_vb(d, total_dw * 4u + 66816u);
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, total_dw * 4u, &vb);
         const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);
@@ -2713,6 +2760,7 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
     if (slot >= kMaxGcnShaders) slot = 0u;
     d->shader_valid[slot] = true;
     d->shader_ids[slot] = shader_id;
+    if (d->shader_valid[slot]) gcn_wait_idle(&d->base);
     p.upload(d, kShPsTgsiBase + static_cast<uint32_t>(slot) * kShPsTgsiStride);
     d->state_dirty = true;
     return true;
