@@ -1,0 +1,66 @@
+// Intel Xe (DG1) GT internals: shared PPGTT, execlists engines, requests and breadcrumbs
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "xe.h"
+
+namespace fb::xe {
+
+// HWSP layout (L/gt/intel_engine.h:188-205) and the PPHWSP scratch slot (L/gt/intel_lrc.h:30-31).
+inline constexpr uint32_t kHwsCsb = 0x10, kHwsCsbWrite = 0x2f, kHwsSeqno = 0x40, kCsbEntries = 12;
+inline constexpr uint32_t kPphwspScratch = 0x34 * 4;
+
+// MI commands, MI_INSTR(op, len) = op << 23 | len (L/gt/intel_gpu_commands.h).
+inline constexpr uint32_t kMiNoop = 0, kMiUserInterrupt = 0x01000000, kMiArbCheck = 0x02800000;
+inline constexpr uint32_t kMiArbOnOff = 0x04000000, kMiLri1 = 0x11000001;
+inline constexpr uint32_t kMiFlushDw = 0x13000002, kFlushStoreIndex = 1u << 21, kFlushInvalidateTlb = 1u << 18;
+inline constexpr uint32_t kFlushOpStoreDw = 1u << 14, kFlushUseGtt = 1u << 2;
+
+struct PpgttPdp;
+
+// 4-level PPGTT shared by every context; GPU VA = GGTT address of each mapping.
+struct Ppgtt {
+    Mem pml4;
+    PpgttPdp* pdp[512]{};
+};
+
+enum class EngineKind : uint8_t { kRender, kCopy };
+
+// One execlists engine running a single context with a ring of `ring_bytes`.
+struct Engine {
+    Device* d = nullptr;
+    const char* name = "";
+    EngineKind kind = EngineKind::kCopy;
+    uint32_t base = 0, tlb_inv = 0, ctx_id = 1, lrc_pages = 0, ring_bytes = 0;
+    const uint8_t* offsets = nullptr; // LRC image layout (set_offsets() byte code)
+    Mem hwsp, ring, lrc;
+    uint32_t tail = 0, seqno = 0, csb_head = kCsbEntries - 1;
+    uint32_t half_seqno[2]{}, touched = 0; // last request in each ring half, halves of the open request
+    bool pending = false, active = false, first = true, ok = false;
+};
+
+// engine.cc
+bool gt_init(Device& d);
+bool engine_start(Device& d, Engine& e);
+bool ring_begin(Engine& e, uint32_t dwords);
+void ring_emit(Engine& e, uint32_t v);
+void emit_request_start(Engine& e);
+bool request_end(Engine& e);
+bool seqno_passed(Engine& e, uint32_t s);
+bool engine_wait(Engine& e, uint32_t s);
+bool engine_idle(Engine& e);
+void engine_dump(Engine& e);
+void engine_tlb_invalidate(Engine& e);
+volatile uint32_t* lrc_regs(Engine& e);
+volatile uint32_t* hws(Engine& e);
+// Per-request overhead in dwords of emit_request_start() + request_end().
+uint32_t request_overhead(const Engine& e);
+
+// LRC state page dword indices (L/gt/intel_lrc_reg.h:14-28, 0x42 + 1 for RCS RPCS).
+inline constexpr uint32_t kCtxContextControl = 0x02, kCtxRingHead = 0x04, kCtxRingTail = 0x06, kCtxRingStart = 0x08;
+inline constexpr uint32_t kCtxRingCtl = 0x0a, kCtxTimestamp = 0x22, kCtxPdp0Udw = 0x30, kCtxPdp0Ldw = 0x32;
+inline constexpr uint32_t kCtxRPwrClkState = 0x42, kCtxMiMode = 0x60;
+
+} // namespace fb::xe

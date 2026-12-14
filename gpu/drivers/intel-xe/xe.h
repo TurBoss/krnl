@@ -13,7 +13,9 @@
 namespace fb::xe {
 
 struct Display;
-struct Blt;
+struct Ppgtt;
+struct Engine;
+struct Render;
 
 // Forcewake domains, bit layout of tables::kFw*.
 inline constexpr uint32_t kFwRender = 1u << 0, kFwGt = 1u << 1, kFwVdbox0 = 1u << 2, kFwVdbox2 = 1u << 3,
@@ -49,7 +51,10 @@ struct Device {
     uint32_t fw_count[kFwDomains]{};
     uint32_t fw_present = 0;
     Display* disp = nullptr;
-    Blt* blt = nullptr;
+    Ppgtt* ppgtt = nullptr; // shared by every context
+    Engine* bcs = nullptr;
+    Engine* rcs = nullptr;
+    Render* r3d = nullptr;  // RCS 3D pipeline state (pipe hooks)
     Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels
     Mem scratch;          // zeroed page behind every unused GGTT entry
     gpu::Vec<Mem> maps;   // live GGTT mappings, mirrored into the blitter PPGTT
@@ -128,6 +133,10 @@ void display_hook(Device& d);
 // blt.cc
 bool blt_init(Device& d);
 void blt_hook(Device& d);
+bool blt_wait_idle(Device& d);
+
+// rcs.cc: RCS bring-up (workarounds, MCR steering, L3, initial state) and the PIPE_CONTROL self-test.
+bool rcs_init(Device& d);
 
 inline Device& dev(FbDev* self) { return *reinterpret_cast<Device*>(self); }
 

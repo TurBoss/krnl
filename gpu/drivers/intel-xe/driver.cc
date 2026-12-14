@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "xe.h"
+#include "gt.h"
 #include "regs.h"
 #include "core/mem.h"
 
@@ -107,12 +107,23 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     display_hook(d);
     set_info(d, " display ", b.width, "x");
     set_info(d, "", b.height);
-    if (blt_init(d)) {
-        blt_hook(d);
-        set_info(d, " blt");
-    } else {
-        set_info(d, " blt failed: ");
+    if (!gt_init(d)) {
+        set_info(d, " gt failed: ");
         set_info(d, d.status);
+    } else {
+        if (blt_init(d)) {
+            blt_hook(d);
+            set_info(d, " blt");
+        } else {
+            set_info(d, " blt failed: ");
+            set_info(d, d.status);
+        }
+        if (rcs_init(d)) {
+            set_info(d, " rcs");
+        } else {
+            set_info(d, " rcs failed: ");
+            set_info(d, d.status);
+        }
     }
     d.status = "ok";
     set_info(d, " ok");
