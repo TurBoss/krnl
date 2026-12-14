@@ -500,6 +500,33 @@ int find_lit_output(Gpu& d) {
     return best;
 }
 
+bool read_edid(Gpu& d, const DcbOutput& o) {
+    Disp& s = D(d);
+    CcbEntry ccb;
+    gpu::Vec<uint8_t> raw;
+    s.edid = modes::EdidInfo{};
+    return ccb_entry(s.bios, o.i2c_index, ccb) && ddc_read_edid(d, ccb, raw) &&
+           modes::edid_parse(raw.data(), raw.size(), s.edid) && s.edid.valid;
+}
+
+// Cold start: the first DCB TMDS/CRT output whose DDC returns an EDID, on its lowest allowed head.
+bool pick_cold_output(Gpu& d) {
+    Disp& s = D(d);
+    for (size_t i = 0; i < s.outs.size(); ++i) {
+        const DcbOutput& o = s.outs[i];
+        bool sor = false;
+        uint32_t id = 0;
+        uint8_t proto = 0;
+        if ((o.type != kDcbTmds && o.type != kDcbAnalog) || !outp_ior(s, o, sor, id, proto)) continue;
+        if (!(o.heads & ((1u << kDispHeads) - 1)) || !read_edid(d, o) || s.edid.modes.empty()) continue;
+        s.outp = static_cast<int>(i);
+        s.head = static_cast<uint32_t>(__builtin_ctz(o.heads));
+        return true;
+    }
+    s.edid = modes::EdidInfo{};
+    return false;
+}
+
 uint32_t max_clock(Disp& s) {
     const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
     if (o.type == kDcbAnalog) return o.crt_maxfreq ? o.crt_maxfreq : 350000;
@@ -759,28 +786,33 @@ bool disp_init(Gpu& d, const DispClass& cls) {
     s.sor_mask = (m.rd(0x614004) & (cls.sors == 2 ? 0x03000000u : 0x0f000000u)) >> 24;
 
     s.outp = find_lit_output(d);
-    if (s.outp < 0) return fail("no active VBIOS output");
-    const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
-    if (o.type != kDcbTmds && o.type != kDcbAnalog) return fail("active output is not TMDS/CRT");
-    bool sor = false;
-    uint32_t id = 0;
-    uint8_t proto = 0;
-    (void)outp_ior(s, o, sor, id, proto);
-    const uint8_t heads = sor ? s.sor_arm[id].head : s.dac_arm[id].head;
-    s.head = static_cast<uint32_t>(__builtin_ctz(heads));
-    if (s.head >= kDispHeads) return fail("bad head");
-
-    CcbEntry ccb;
-    gpu::Vec<uint8_t> raw;
-    if (ccb_entry(s.bios, o.i2c_index, ccb) && ddc_read_edid(d, ccb, raw))
-        (void)modes::edid_parse(raw.data(), raw.size(), s.edid);
-
+    // Without a boot framebuffer (card POSTed by the driver) the first TMDS/CRT output with an EDID is lit.
+    const bool cold = s.outp < 0 && !d.base.width;
     ModeTiming boot;
-    if (!boot_timing(d, boot) || boot.hdisplay != d.base.width || boot.vdisplay != d.base.height)
-        return fail("boot raster does not match the boot framebuffer");
-    s.mode = boot;
-    s.surf = d.scanout_vram;
-    s.pitch = d.base.pitch;
+    if (cold) {
+        if (!pick_cold_output(d)) return fail("no TMDS/CRT output with a monitor EDID");
+        s.mode = ModeTiming{};
+        s.surf = d.scanout_vram;
+        s.pitch = 0;
+    } else {
+        if (s.outp < 0) return fail("no active VBIOS output");
+        const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
+        if (o.type != kDcbTmds && o.type != kDcbAnalog) return fail("active output is not TMDS/CRT");
+        bool sor = false;
+        uint32_t id = 0;
+        uint8_t proto = 0;
+        (void)outp_ior(s, o, sor, id, proto);
+        const uint8_t heads = sor ? s.sor_arm[id].head : s.dac_arm[id].head;
+        s.head = static_cast<uint32_t>(__builtin_ctz(heads));
+        if (s.head >= kDispHeads) return fail("bad head");
+        (void)read_edid(d, o);
+
+        if (!boot_timing(d, boot) || boot.hdisplay != d.base.width || boot.vdisplay != d.base.height)
+            return fail("boot raster does not match the boot framebuffer");
+        s.mode = boot;
+        s.surf = d.scanout_vram;
+        s.pitch = d.base.pitch;
+    }
 
     if (!alloc_objects(d)) return fail("VRAM allocation failed");
     if (!disp_hw_init(d)) return fail("VBIOS hand-over timed out");
@@ -794,6 +826,12 @@ bool disp_init(Gpu& d, const DispClass& cls) {
     for (size_t i = 0; i < s.edid.modes.size(); ++i) {
         const ModeTiming& p = s.edid.modes[i];
         if (p.preferred && disp_set_mode(d, p.hdisplay, p.vdisplay)) return true;
+    }
+    if (cold) {
+        for (size_t i = 0; i < s.edid.modes.size(); ++i)
+            if (disp_set_mode(d, s.edid.modes[i].hdisplay, s.edid.modes[i].vdisplay)) return true;
+        core_fini(d);
+        return fail("no EDID mode could be set");
     }
     if (disp_set_mode(d, boot.hdisplay, boot.vdisplay)) return true;
     if (program(d, boot, s.surf, s.pitch)) return true;

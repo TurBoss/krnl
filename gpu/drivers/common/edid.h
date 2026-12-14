@@ -100,7 +100,13 @@ inline bool edid_read_all(i2c::Adapter& ad, gpu::Vec<uint8_t>& out, uint32_t tri
             (void)out.resize(blk * 128u);
             return blk != 0;
         }
-        if (!blk) count = 1u + out[126];
+        if (!blk) {
+            // Without the fixed EDID header the extension count is not trustworthy.
+            static constexpr uint8_t kHdr[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
+            for (uint32_t i = 0; i < 8; ++i)
+                if (out[i] != kHdr[i]) return false;
+            count = 1u + out[126];
+        }
     }
     return true;
 }
