@@ -20,6 +20,7 @@ constexpr uint32_t kAllocMagic = 0x4B524E4Cu; // "KRNL"
 
 abi::IoRing* g_heap_ring = nullptr;
 BlockHeader* g_heap_head = nullptr;
+size_t       g_heap_mapped = 0;
 
 size_t align16(size_t n) {
     return (n + 15u) & ~static_cast<size_t>(15u);
@@ -27,11 +28,21 @@ size_t align16(size_t n) {
 
 BlockHeader* grow_heap(size_t min_bytes) {
     if (!g_heap_ring) return nullptr;
-    const size_t total = min_bytes + sizeof(BlockHeader);
-    const size_t pages = (total + 4095u) / 4096u;
-    const size_t map_len = pages * 4096u;
+    // Every mapping costs the task a VMA: grow by half the heap, at least 16 KiB. Heap pages are
+    // mapped eagerly because kernel copies into user buffers do not fault in lazy pages.
+    size_t total = min_bytes + sizeof(BlockHeader);
+    const size_t step = g_heap_mapped / 2u > 16384u ? g_heap_mapped / 2u : 16384u;
+    if (total < step) total = step;
+    size_t map_len = (total + 4095u) & ~static_cast<size_t>(4095u);
     void* mem = map_pages(*g_heap_ring, map_len);
+    const size_t exact = (min_bytes + sizeof(BlockHeader) + 4095u) & ~static_cast<size_t>(4095u);
+    if (!mem && map_len > exact) {
+        // Fall back to the exact size when memory is short.
+        map_len = exact;
+        mem = map_pages(*g_heap_ring, map_len);
+    }
     if (!mem) return nullptr;
+    g_heap_mapped += map_len;
 
     auto* blk = static_cast<BlockHeader*>(mem);
     blk->size = map_len - sizeof(BlockHeader);
