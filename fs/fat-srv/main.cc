@@ -934,9 +934,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const uint32_t dclus = f.is_root ? fs.root_clus
                                                          : ((f.loc.first_clus >= 2u) ? f.loc.first_clus : fs.root_clus);
                         const size_t lpos = fs.list_dir(dclus, lbuf, sizeof(lbuf));
-                        const size_t n = (lpos < msg.len) ? lpos : msg.len;
+                        size_t start = 0;
+                        const size_t n = usr::read_window(lpos, msg.file_offset, msg.len, &start);
                         if (dst) {
-                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[i];
+                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
                             if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                         }
                         reply_status = static_cast<int32_t>(n);

@@ -28,9 +28,6 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **Kernel copies and lazy pages**: `copy_to_user` and `copy_from_user` fail on not-yet-faulted
   `kMapLazy` pages, so buffers passed to syscalls must be mapped eagerly (the user heap is).
 - **VMA limit**: `kMaxVmasPerTask` is a fixed 32 entries per task.
-- **Directory listing reads**: ext2, FAT, ISO 9660, NFS and 9P return the whole listing on every
-  read and ignore the file offset. `ls` reads once, but a reader looping to EOF never ends. The
-  blk-srv, cons-srv and gpu-srv control files honour the offset.
 
 ---
 

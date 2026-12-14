@@ -346,6 +346,8 @@ def test_guest(command):
             check("echo persist > /ext2/synccheck", codes=())
             check("sync", b"sync OK", codes=())
             check("cat /dev/blk0.ctl", rb"\bdirty=0\b", codes=())
+            # Directory listings end at EOF instead of repeating.
+            check("head -c 4096 /ext2/etc | wc -c", rb"\n *\d{1,3}\n", codes=(0, 0))
 
             check("hostname", rb"\nkrnl\n")
             check("echo '{\"n\":42}' | jq .n", rb"\n42\n")
