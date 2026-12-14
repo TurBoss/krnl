@@ -32,6 +32,38 @@
 .global hal_irq21_entry
 .global hal_irq22_entry
 .global hal_irq23_entry
+.global hal_irq32_entry
+.global hal_irq33_entry
+.global hal_irq34_entry
+.global hal_irq35_entry
+.global hal_irq36_entry
+.global hal_irq37_entry
+.global hal_irq38_entry
+.global hal_irq39_entry
+.global hal_irq40_entry
+.global hal_irq41_entry
+.global hal_irq42_entry
+.global hal_irq43_entry
+.global hal_irq44_entry
+.global hal_irq45_entry
+.global hal_irq46_entry
+.global hal_irq47_entry
+.global hal_irq48_entry
+.global hal_irq49_entry
+.global hal_irq50_entry
+.global hal_irq51_entry
+.global hal_irq52_entry
+.global hal_irq53_entry
+.global hal_irq54_entry
+.global hal_irq55_entry
+.global hal_irq56_entry
+.global hal_irq57_entry
+.global hal_irq58_entry
+.global hal_irq59_entry
+.global hal_irq60_entry
+.global hal_irq61_entry
+.global hal_irq62_entry
+.global hal_irq63_entry
 .global hal_ipi_entry
 .global hal_lapic_timer_entry
 .global hal_spurious_entry
@@ -153,6 +185,40 @@ IRQ_STUB 20, 0x34
 IRQ_STUB 21, 0x35
 IRQ_STUB 22, 0x36
 IRQ_STUB 23, 0x37
+
+/* Dedicated PCIe MSI/MSI-X vectors 0x40..0x5F -> IrqId 32..63 */
+IRQ_STUB 32, 0x40
+IRQ_STUB 33, 0x41
+IRQ_STUB 34, 0x42
+IRQ_STUB 35, 0x43
+IRQ_STUB 36, 0x44
+IRQ_STUB 37, 0x45
+IRQ_STUB 38, 0x46
+IRQ_STUB 39, 0x47
+IRQ_STUB 40, 0x48
+IRQ_STUB 41, 0x49
+IRQ_STUB 42, 0x4A
+IRQ_STUB 43, 0x4B
+IRQ_STUB 44, 0x4C
+IRQ_STUB 45, 0x4D
+IRQ_STUB 46, 0x4E
+IRQ_STUB 47, 0x4F
+IRQ_STUB 48, 0x50
+IRQ_STUB 49, 0x51
+IRQ_STUB 50, 0x52
+IRQ_STUB 51, 0x53
+IRQ_STUB 52, 0x54
+IRQ_STUB 53, 0x55
+IRQ_STUB 54, 0x56
+IRQ_STUB 55, 0x57
+IRQ_STUB 56, 0x58
+IRQ_STUB 57, 0x59
+IRQ_STUB 58, 0x5A
+IRQ_STUB 59, 0x5B
+IRQ_STUB 60, 0x5C
+IRQ_STUB 61, 0x5D
+IRQ_STUB 62, 0x5E
+IRQ_STUB 63, 0x5F
 
 hal_ipi_entry:
     pushq $0

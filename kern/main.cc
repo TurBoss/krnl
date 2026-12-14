@@ -322,6 +322,7 @@ struct PciDevice {
     uint8_t  caps_ptr;
     uint8_t  msi_cap;
     uint8_t  msix_cap;
+    uint8_t  msi_enabled;
     uint8_t  bar0_is_io;
     uint8_t  hdr_type;
     uint32_t bar0;
@@ -330,6 +331,7 @@ struct PciDevice {
     uint32_t bar_sizes[6];
     uint64_t bar1_addr;
     uint64_t bar2_addr;
+    uint64_t bar3_addr;
     uint64_t bar4_addr;
     uint64_t bar5_addr;
     uint32_t owner_pid;
@@ -340,6 +342,105 @@ struct PciDevice {
 constexpr size_t kMaxPciDevices = 48;
 PciDevice g_pci_devs[kMaxPciDevices];
 size_t g_pci_dev_count = 0;
+
+#if defined(__x86_64__) || defined(__i386__)
+constexpr uint32_t kMsiIrqBase  = 32u;
+constexpr uint32_t kMsiIrqCount = 32u; // Dedicated IrqId 32..63 -> IDT vectors 0x40..0x5F
+constexpr uint8_t  kMsiVecBase  = 0x40u;
+uint32_t g_msi_alloc_bitmap = 0;
+
+uint32_t alloc_msi_irq() {
+    for (uint32_t i = 0; i < kMsiIrqCount; ++i) {
+        if ((g_msi_alloc_bitmap & (1u << i)) == 0u) {
+            g_msi_alloc_bitmap |= (1u << i);
+            return kMsiIrqBase + i;
+        }
+    }
+    return 0u;
+}
+
+bool pci_configure_msi(PciDevice& d) {
+    if (!g_hal || !g_hal->pci_read32 || !g_hal->pci_write32 || !g_boot || g_boot->acpi_lapic_base == 0) {
+        return false;
+    }
+    if (d.hdr_type != 0 || d.cls == abi::kPciClassBridge || d.vendor == abi::kPciVendVirtio) {
+        return false;
+    }
+    const uint32_t msi_addr = 0xFEE00000u | ((g_boot->acpi_bsp_apic_id & 0xFFu) << 12);
+    if (d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {
+        const uint32_t msi_irq = alloc_msi_irq();
+        if (msi_irq == 0u) return false;
+        // PCIe forbids enabling MSI and MSI-X simultaneously: explicitly disable MSI-X first.
+        if (d.msix_cap >= 0x40u && d.msix_cap <= 0xF0u) {
+            const uint32_t mx = g_hal->pci_read32(d.bus, d.slot, d.func, d.msix_cap);
+            if ((mx & (1u << 31)) != 0u) {
+                g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, mx & ~(1u << 31));
+            }
+        }
+        const uint32_t w0 = g_hal->pci_read32(d.bus, d.slot, d.func, d.msi_cap);
+        const uint32_t mc = (w0 >> 16) & 0xFFFFu;
+        const bool is64 = (mc & (1u << 7)) != 0u;
+        const bool has_pvm = (mc & (1u << 8)) != 0u;
+        const uint32_t vec = static_cast<uint32_t>(kMsiVecBase) + (msi_irq - kMsiIrqBase);
+        g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 4u), msi_addr);
+        if (is64) {
+            g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 8u), 0u);
+            g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 12u), vec);
+            if (has_pvm && d.msi_cap <= 0xECu) {
+                g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 16u), 0u);
+            }
+        } else {
+            g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 8u), vec);
+            if (has_pvm && d.msi_cap <= 0xF0u) {
+                g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msi_cap + 12u), 0u);
+            }
+        }
+        const uint32_t new_mc = (mc & ~(0x7u << 4)) | 1u; // 1 vector (MME=0) + MSI Enable
+        g_hal->pci_write32(d.bus, d.slot, d.func, d.msi_cap, (w0 & 0xFFFFu) | (new_mc << 16));
+        const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
+        const uint32_t new_cmd = (cmd & 0xFFFFu) | (1u << 10); // Disable legacy INTx
+        g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, new_cmd);
+        d.cmd = static_cast<uint16_t>(new_cmd);
+        d.irq = static_cast<uint8_t>(msi_irq);
+        d.msi_enabled = 1u;
+        return true;
+    }
+#if defined(__x86_64__)
+    if (d.msix_cap >= 0x40u && d.msix_cap <= 0xF0u) {
+        const uint32_t tbl = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msix_cap + 4u));
+        const uint8_t bir = static_cast<uint8_t>(tbl & 0x7u);
+        const uint32_t toff = tbl & ~0x7u;
+        const uint64_t bar_pa = (bir == 0) ? d.bar0_addr
+                              : (bir == 1) ? d.bar1_addr
+                              : (bir == 2) ? d.bar2_addr
+                              : (bir == 3) ? d.bar3_addr
+                              : (bir == 4) ? d.bar4_addr
+                              : (bir == 5) ? d.bar5_addr : 0ULL;
+        if (bar_pa != 0 && bar_pa < 0x100000000ULL && toff < 0x100000u) {
+            const uint32_t msi_irq = alloc_msi_irq();
+            if (msi_irq == 0u) return false;
+            const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
+            const uint32_t new_cmd = (cmd & 0xFFFFu) | abi::kPciCmdMemSpace | (1u << 10);
+            g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, new_cmd);
+            d.cmd = static_cast<uint16_t>(new_cmd);
+            const uint32_t vec = static_cast<uint32_t>(kMsiVecBase) + (msi_irq - kMsiIrqBase);
+            auto* ent = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(bar_pa + toff));
+            ent[0] = msi_addr; // LAPIC MSI-X addr lo
+            ent[1] = 0u;       // LAPIC MSI-X addr hi
+            ent[2] = vec;      // Vector 0x40..0x5F
+            ent[3] = 0u;       // Unmask vector 0
+            const uint32_t w0 = g_hal->pci_read32(d.bus, d.slot, d.func, d.msix_cap);
+            const uint32_t mc = ((w0 >> 16) & 0xFFFFu) & ~(1u << 14); // Clear Function Mask
+            g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, (w0 & 0xFFFFu) | ((mc | (1u << 15)) << 16));
+            d.irq = static_cast<uint8_t>(msi_irq);
+            d.msi_enabled = 1u;
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+#endif
 
 void enumerate_pci_bus_num(uint8_t bus) {
     if (!g_hal || !g_hal->pci_read32) return;
@@ -471,11 +572,13 @@ void enumerate_pci_bus_num(uint8_t bus) {
             };
             d.bar1_addr     = read_mem_bar(0x14);
             d.bar2_addr     = read_mem_bar(0x18);
+            d.bar3_addr     = read_mem_bar(0x1C);
             d.bar4_addr     = read_mem_bar(0x20);
             d.bar5_addr     = read_mem_bar(0x24);
             d.owner_pid     = 0;
             d.msi_cap       = 0;
             d.msix_cap      = 0;
+            d.msi_enabled   = 0;
             d.virtio        = abi::VirtioPciCaps{};
             d.driver[0]     = '\0';
 
@@ -489,43 +592,8 @@ void enumerate_pci_bus_num(uint8_t bus) {
                     const uint8_t cfg_ty = static_cast<uint8_t>((w0 >> 24) & 0xFFu);
                     if (cap_id == abi::kPciCapIdMsi) {
                         d.msi_cap = cp;
-#if defined(__x86_64__)
-                        if (g_hal->pci_write32 && vend != abi::kPciVendVirtio && d.irq > 0 && d.irq < 16u && cp <= 0xF0u) {
-                            const uint32_t mc = (w0 >> 16) & 0xFFFFu;
-                            const bool is64 = (mc & (1u << 7)) != 0;
-                            g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cp + 4u), 0xFEE00000u);
-                            if (is64) {
-                                g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cp + 8u), 0u);
-                                g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cp + 12u), 0x20u + d.irq);
-                            } else {
-                                g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cp + 8u), 0x20u + d.irq);
-                            }
-                            g_hal->pci_write32(bus, slot, func, cp, (w0 & 0xFFFFu) | ((mc | 1u) << 16));
-                        }
-#endif
                     } else if (cap_id == abi::kPciCapIdMsix) {
                         d.msix_cap = cp;
-#if defined(__x86_64__)
-                        if (g_hal->pci_write32 && vend != abi::kPciVendVirtio && d.irq > 0 && d.irq < 16u && cp <= 0xF0u) {
-                            const uint32_t tbl = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 4u));
-                            const uint8_t bir = static_cast<uint8_t>(tbl & 0x7u);
-                            const uint32_t toff = tbl & ~0x7u;
-                            const uint64_t bar_pa = (bir == 0) ? d.bar0_addr
-                                                  : (bir == 1) ? d.bar1_addr
-                                                  : (bir == 2) ? d.bar2_addr
-                                                  : (bir == 4) ? d.bar4_addr
-                                                  : (bir == 5) ? d.bar5_addr : 0ULL;
-                            if (bar_pa != 0 && bar_pa < 0x100000000ULL && toff < 0x100000u) {
-                                auto* ent = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(bar_pa + toff));
-                                ent[0] = 0xFEE00000u;           // LAPIC MSI-X addr lo
-                                ent[1] = 0u;                    // LAPIC MSI-X addr hi
-                                ent[2] = 0x20u + d.irq;         // Vector (matches x86_64 IDT 0x20+irq)
-                                ent[3] = 0u;                    // Unmask vector 0
-                                const uint32_t mc = ((w0 >> 16) & 0xFFFFu) & ~(1u << 14);
-                                g_hal->pci_write32(bus, slot, func, cp, (w0 & 0xFFFFu) | ((mc | (1u << 15)) << 16));
-                            }
-                        }
-#endif
                     } else if (vend == abi::kPciVendVirtio && cap_id == abi::kPciCapIdVendor) {
                         const uint32_t w1 = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 4));
                         const uint8_t bar = static_cast<uint8_t>(w1 & 0xFFu);
@@ -547,6 +615,9 @@ void enumerate_pci_bus_num(uint8_t bus) {
                     cp = next;
                 }
             }
+#if defined(__x86_64__) || defined(__i386__)
+            (void)pci_configure_msi(d);
+#endif
 
             // Recurse into PCI-to-PCI / PCIe Root Port bridges (Header Type 1, class 06:04).
             if (hdr_type == 1 && d.cls == 0x06u && d.sub == 0x04u) {
@@ -561,6 +632,9 @@ void enumerate_pci_bus_num(uint8_t bus) {
 
 void enumerate_pci_bus() {
     g_pci_dev_count = 0;
+#if defined(__x86_64__) || defined(__i386__)
+    g_msi_alloc_bitmap = 0;
+#endif
     enumerate_pci_bus_num(0);
 }
 
@@ -3506,7 +3580,9 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
                     const uint32_t need = (is_rtl_mmio || is_rtl8139_mmio || is_3com_mmio || is_via_mmio || is_pcnet_mmio || is_scsi_mmio || is_uhci || is_pata) ? 0x07u
                         : (0x04u | ((d.bar0_is_io && !is_ahci) ? 0x01u : 0x02u));
-                    const uint32_t next_cs = (cs | need) & ~(1u << 10);
+                    const uint32_t next_cs = d.msi_enabled
+                        ? ((cs | need) | (1u << 10))
+                        : ((cs | need) & ~(1u << 10));
                     if (next_cs != cs) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
                     }
@@ -3731,7 +3807,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint8_t slot = static_cast<uint8_t>((bdf >> 3) & 0x1Fu);
         const uint8_t func = static_cast<uint8_t>(bdf & 0x7u);
         for (size_t i = 0; i < g_pci_dev_count; ++i) {
-            const PciDevice& d = g_pci_devs[i];
+            PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
                 const bool allowed = ((t->caps & abi::kCapSuper) != 0) ||
                                      (d.owner_pid != 0 && d.owner_pid == t->id) ||
@@ -3745,21 +3821,40 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const uint32_t hdr = g_hal->pci_read32(bus, slot, func, cap);
                     if ((hdr & 0xFFu) == 0x05u) { // MSI Capability
 #if defined(__i386__) || defined(__x86_64__)
-                        const bool is64 = ((hdr >> 16) & (1u << 7)) != 0;
+                        const uint32_t mc = (hdr >> 16) & 0xFFFFu;
+                        const bool is64 = (mc & (1u << 7)) != 0;
+                        const bool has_pvm = (mc & (1u << 8)) != 0;
                         const uint32_t vec = static_cast<uint32_t>(sqe.aux[1]) & 0xFFu;
                         if (vec < 0x30u || vec > 0xEFu || vec == 0x80u) return abi::kErrInval;
-                        g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 4), 0xFEE00000u);
+                        if (d.msix_cap >= 0x40u && d.msix_cap <= 0xF0u) {
+                            const uint32_t mx = g_hal->pci_read32(bus, slot, func, d.msix_cap);
+                            if ((mx & (1u << 31)) != 0u) {
+                                g_hal->pci_write32(bus, slot, func, d.msix_cap, mx & ~(1u << 31));
+                            }
+                        }
+                        const uint32_t msi_addr = 0xFEE00000u | ((g_boot->acpi_bsp_apic_id & 0xFFu) << 12);
+                        g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 4), msi_addr);
                         if (is64) {
                             g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 8), 0u);
                             g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 12), vec);
+                            if (has_pvm && cap <= 0xECu) {
+                                g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 16), 0u);
+                            }
                         } else {
                             g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 8), vec);
+                            if (has_pvm && cap <= 0xF0u) {
+                                g_hal->pci_write32(bus, slot, func, static_cast<uint8_t>(cap + 12), 0u);
+                            }
                         }
+                        const uint32_t new_mc = (mc & ~(0x7u << 4)) | 1u;
+                        g_hal->pci_write32(bus, slot, func, cap, (hdr & 0xFFFFu) | (new_mc << 16));
+                        const uint32_t cmd = g_hal->pci_read32(bus, slot, func, abi::kPciRegCommand);
+                        g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand, (cmd & 0xFFFFu) | (1u << 10));
+                        d.msi_enabled = 1u;
+                        return abi::kErrOk;
 #else
                         return abi::kErrNotImpl;
 #endif
-                        g_hal->pci_write32(bus, slot, func, cap, hdr | (1u << 16)); // MSI Enable
-                        return abi::kErrOk;
                     }
                     cap = static_cast<uint8_t>((hdr >> 8) & 0xFCu);
                 }

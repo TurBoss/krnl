@@ -299,7 +299,7 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop         = rhine_rx_pop;
     d.base.rx_repost      = rhine_rx_repost;
     d.base.ack_irq        = rhine_ack_irq;
-    if (pinfo.irq > 0 && pinfo.irq < 32u) {
+    if (pinfo.irq > 0 && pinfo.irq < 128u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102)) == 0) {
             d.base.irq_id = pinfo.irq;
         }

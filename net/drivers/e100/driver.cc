@@ -463,7 +463,7 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint8_t stale = d.r8(kRegScbStatusHi);
     if (stale != 0u) d.w8(kRegScbStatusHi, stale);
 
-    if (pinfo.irq > 0u && pinfo.irq < 32u) {
+    if (pinfo.irq > 0u && pinfo.irq < 128u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102)) == 0) {
             d.base.irq_id = pinfo.irq;
         }
