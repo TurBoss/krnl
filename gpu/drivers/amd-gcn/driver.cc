@@ -361,11 +361,19 @@ struct AmdgpuGfxFwHdr {
 };
 static_assert(sizeof(AmdgpuGfxFwHdr) == 44, "AmdgpuGfxFwHdr must be 44 bytes");
 
-constexpr size_t kMaxFwBytes = 32u * 1024u;
-uint8_t g_fw_pfp_buf[kMaxFwBytes];
-uint8_t g_fw_ce_buf[kMaxFwBytes];
-uint8_t g_fw_me_buf[kMaxFwBytes];
-uint8_t g_fw_rlc_buf[kMaxFwBytes];
+struct GcnFwBlob {
+    uint8_t*        raw = nullptr;
+    const uint32_t* dwords = nullptr;
+    uint32_t        count = 0;
+    bool            big_endian = false;
+
+    void release() {
+        if (raw) { usr::free(raw); raw = nullptr; }
+        dwords = nullptr;
+        count = 0;
+        big_endian = false;
+    }
+};
 
 const char* gcn_chip_fw_prefix(uint16_t dev_id) {
     if (dev_id >= 0x6780u && dev_id <= 0x679Fu) return "tahiti";
@@ -409,7 +417,9 @@ void gcn_log_cons(abi::IoRing& ring, const char* msg, size_t len) {
 }
 
 bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
-                      const uint8_t* shm_buf, uint8_t* out, size_t max_bytes, size_t* out_len) {
+                      const uint8_t* shm_buf, uint8_t** out_buf, size_t* out_len) {
+    *out_buf = nullptr;
+    *out_len = 0;
     abi::StatInfo st{};
     int32_t sr = abi::kErrAgain;
     for (uint32_t retry = 0; retry < 500u && sr == abi::kErrAgain; ++retry) {
@@ -418,17 +428,19 @@ bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
         ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
         sr = usr::ring_call(ring, ssq);
     }
-    if (sr != 0 || st.kind != 1u || st.size < sizeof(AmdgpuGfxFwHdr) || st.size > max_bytes) return false;
+    if (sr != 0 || st.kind != 1u || st.size < 64u || st.size > 1024u * 1024u) return false;
     const size_t target_bytes = static_cast<size_t>(st.size);
+    auto* out = static_cast<uint8_t*>(usr::malloc(target_bytes));
+    if (!out) return false;
 
     const int32_t fd = gcn_open_retry(ring, path, abi::kOpenRead);
-    if (fd < 0) return false;
+    if (fd < 0) { usr::free(out); return false; }
     size_t pos = 0;
     bool ok = true;
-    for (uint32_t iter = 0; iter < 64u && pos < target_bytes; ++iter) {
+    while (pos < target_bytes) {
         const size_t rem = target_bytes - pos;
         const size_t chunk = (shm_id != 0u && shm_buf != nullptr)
-                                 ? ((rem > 2048u) ? 2048u : rem)
+                                 ? ((rem > 4096u) ? 4096u : rem)
                                  : ((rem > 64u) ? 64u : rem);
         abi::Sqe sq{};
         if (shm_id != 0u && shm_buf != nullptr) {
@@ -456,23 +468,27 @@ bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
         pos += got;
     }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 155));
-    if (!ok || pos != target_bytes) return false;
+    if (!ok || pos != target_bytes) { usr::free(out); return false; }
+    *out_buf = out;
     *out_len = pos;
     return true;
 }
 
 bool gcn_load_fw_blob(abi::IoRing& ring, const char* chip, const char* part,
                       uint32_t shm_id, const uint8_t* shm_buf,
-                      uint8_t* buf, size_t max_bytes,
-                      const uint32_t** out_dwords, uint32_t* out_count) {
-    static constexpr const char* kDirs[2] = {
+                      GcnFwBlob* out, bool optional = false) {
+    out->release();
+    static constexpr const char* kDirs[4] = {
         "/nfs/firmware/amdgpu/",
         "/lib/firmware/amdgpu/",
+        "/nfs/firmware/radeon/",
+        "/lib/firmware/radeon/",
     };
+    uint8_t* buf = nullptr;
     size_t len = 0;
-    bool loaded = false;
-    for (size_t di = 0; di < 2u; ++di) {
-        char path[96]{};
+    bool from_radeon = false;
+    for (size_t di = 0; di < 4u; ++di) {
+        char path[112]{};
         size_t p = 0;
         p = usr::append_str(path, p, kDirs[di]);
         p = usr::append_str(path, p, chip);
@@ -480,51 +496,64 @@ bool gcn_load_fw_blob(abi::IoRing& ring, const char* chip, const char* part,
         p = usr::append_str(path, p, part);
         p = usr::append_str(path, p, ".bin");
         path[p] = '\0';
-        if (gcn_read_fw_file(ring, path, shm_id, shm_buf, buf, max_bytes, &len)) {
-            loaded = true;
+        if (gcn_read_fw_file(ring, path, shm_id, shm_buf, &buf, &len)) {
+            from_radeon = (di >= 2u);
             break;
         }
     }
-    if (!loaded || len < sizeof(AmdgpuGfxFwHdr)) {
-        char m[128]{}; size_t mp = 0;
-        mp = usr::append_str(m, mp, "[amd-gcn] fw ");
-        mp = usr::append_str(m, mp, part);
-        mp = usr::append_str(m, mp, " read fail shm=");
-        mp = usr::append_uint(m, mp, shm_id);
-        mp = usr::append_str(m, mp, " len=");
-        mp = usr::append_uint(m, mp, len);
-        mp = usr::append_str(m, mp, "\n");
-        gcn_log_cons(ring, m, mp);
+    if (!buf || len < 64u) {
+        if (buf) usr::free(buf);
+        if (!optional) {
+            char m[128]{}; size_t mp = 0;
+            mp = usr::append_str(m, mp, "[amd-gcn] fw ");
+            mp = usr::append_str(m, mp, part);
+            mp = usr::append_str(m, mp, " read fail shm=");
+            mp = usr::append_uint(m, mp, shm_id);
+            mp = usr::append_str(m, mp, " len=");
+            mp = usr::append_uint(m, mp, len);
+            mp = usr::append_str(m, mp, "\n");
+            gcn_log_cons(ring, m, mp);
+        }
         return false;
     }
     AmdgpuGfxFwHdr hdr{};
-    const auto* src = buf;
-    auto* dst = reinterpret_cast<uint8_t*>(&hdr);
-    for (size_t i = 0; i < sizeof(hdr); ++i) dst[i] = src[i];
-    const uint32_t total_sz  = abi::le32_to_cpu(hdr.size_bytes);
-    const uint32_t hdr_sz    = abi::le32_to_cpu(hdr.header_size_bytes);
-    const uint16_t hdr_maj   = abi::le16_to_cpu(hdr.header_version_major);
-    const uint32_t ucode_sz  = abi::le32_to_cpu(hdr.ucode_size_bytes);
-    const uint32_t ucode_off = abi::le32_to_cpu(hdr.ucode_array_offset_bytes);
-    if (total_sz != len || hdr_sz < sizeof(AmdgpuGfxFwHdr) || hdr_maj < 1u ||
-        ucode_sz == 0u || (ucode_sz & 3u) != 0u || (ucode_off & 3u) != 0u ||
-        ucode_off > len || ucode_sz > len - ucode_off) {
+    if (len >= sizeof(AmdgpuGfxFwHdr)) {
+        auto* dst = reinterpret_cast<uint8_t*>(&hdr);
+        for (size_t i = 0; i < sizeof(hdr); ++i) dst[i] = buf[i];
+        const uint32_t total_sz  = abi::le32_to_cpu(hdr.size_bytes);
+        const uint32_t hdr_sz    = abi::le32_to_cpu(hdr.header_size_bytes);
+        const uint16_t hdr_maj   = abi::le16_to_cpu(hdr.header_version_major);
+        const uint32_t ucode_sz  = abi::le32_to_cpu(hdr.ucode_size_bytes);
+        const uint32_t ucode_off = abi::le32_to_cpu(hdr.ucode_array_offset_bytes);
+        if (total_sz == len && hdr_sz >= sizeof(AmdgpuGfxFwHdr) && hdr_maj >= 1u &&
+            ucode_sz > 0u && (ucode_sz & 3u) == 0u && (ucode_off & 3u) == 0u &&
+            ucode_off <= len && ucode_sz <= len - ucode_off) {
+            out->raw = buf;
+            out->dwords = reinterpret_cast<const uint32_t*>(buf + ucode_off);
+            out->count = ucode_sz / 4u;
+            out->big_endian = false;
+            return true;
+        }
+    }
+    // Legacy headerless radeon/*.bin blobs (SI/CIK raw BE dwords)
+    if (from_radeon && (len & 3u) == 0u) {
+        out->raw = buf;
+        out->dwords = reinterpret_cast<const uint32_t*>(buf);
+        out->count = static_cast<uint32_t>(len / 4u);
+        out->big_endian = true;
+        return true;
+    }
+    usr::free(buf);
+    if (!optional) {
         char m[128]{}; size_t mp = 0;
         mp = usr::append_str(m, mp, "[amd-gcn] fw ");
         mp = usr::append_str(m, mp, part);
         mp = usr::append_str(m, mp, " hdr fail len=");
         mp = usr::append_uint(m, mp, len);
-        mp = usr::append_str(m, mp, " tot=");
-        mp = usr::append_uint(m, mp, total_sz);
-        mp = usr::append_str(m, mp, " hsz=");
-        mp = usr::append_uint(m, mp, hdr_sz);
         mp = usr::append_str(m, mp, "\n");
         gcn_log_cons(ring, m, mp);
-        return false;
     }
-    *out_dwords = reinterpret_cast<const uint32_t*>(buf + ucode_off);
-    *out_count  = ucode_sz / 4u;
-    return true;
+    return false;
 }
 
 void gcn_init_gfx_regs(GcnDev* d) {
@@ -583,20 +612,26 @@ bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
         }
     }
 
-    const uint32_t* pfp_dw = nullptr; uint32_t pfp_cnt = 0;
-    const uint32_t* ce_dw  = nullptr; uint32_t ce_cnt  = 0;
-    const uint32_t* me_dw  = nullptr; uint32_t me_cnt  = 0;
-    const uint32_t* rlc_dw = nullptr; uint32_t rlc_cnt = 0;
-    const bool ok = gcn_load_fw_blob(ring, chip, "pfp", shm_id, shm_buf, g_fw_pfp_buf, kMaxFwBytes, &pfp_dw, &pfp_cnt) &&
-                    gcn_load_fw_blob(ring, chip, "ce",  shm_id, shm_buf, g_fw_ce_buf,  kMaxFwBytes, &ce_dw,  &ce_cnt) &&
-                    gcn_load_fw_blob(ring, chip, "me",  shm_id, shm_buf, g_fw_me_buf,  kMaxFwBytes, &me_dw,  &me_cnt);
-    const bool rlc_ok = (d->gen != GcnGen::kSi) &&
-                        gcn_load_fw_blob(ring, chip, "rlc", shm_id, shm_buf, g_fw_rlc_buf, kMaxFwBytes, &rlc_dw, &rlc_cnt);
+    GcnFwBlob pfp{}, ce{}, me{}, rlc{}, mec{}, mec2{};
+    const bool ok = gcn_load_fw_blob(ring, chip, "pfp", shm_id, shm_buf, &pfp) &&
+                    gcn_load_fw_blob(ring, chip, "ce",  shm_id, shm_buf, &ce) &&
+                    gcn_load_fw_blob(ring, chip, "me",  shm_id, shm_buf, &me);
+    const bool rlc_ok = gcn_load_fw_blob(ring, chip, "rlc", shm_id, shm_buf, &rlc, true);
+    const bool mec_ok = (d->gen != GcnGen::kSi) &&
+                        gcn_load_fw_blob(ring, chip, "mec", shm_id, shm_buf, &mec, true);
+    const bool mec2_ok = mec_ok && gcn_load_fw_blob(ring, chip, "mec2", shm_id, shm_buf, &mec2, true);
 
     if (shm_id != 0u) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, shm_id, shm_va, 0, 0, 154));
     }
-    if (!ok) return false;
+    if (!ok) {
+        pfp.release(); ce.release(); me.release(); rlc.release(); mec.release(); mec2.release();
+        return false;
+    }
+
+    auto fw_dw = [](const GcnFwBlob& b, uint32_t i) -> uint32_t {
+        return b.big_endian ? abi::be32_to_cpu(b.dwords[i]) : abi::le32_to_cpu(b.dwords[i]);
+    };
 
     // Halt PFP, CE, and ME and soft-reset CP before loading microcode RAM
     const uintptr_t me_cntl_reg = (d->gen == GcnGen::kSi) ? kRegSiCpMeCntl : kRegCikCpMeCntl;
@@ -614,12 +649,18 @@ bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     if (rlc_ok) {
         w32(d, 0xC300u, 0u); // RLC_CNTL = stop
         (void)r32(d, 0xC300u);
-        w32(d, 0xC388u, 0u); // RLC_GPM_UCODE_ADDR
-        for (uint32_t i = 0; i < rlc_cnt; ++i) w32(d, 0xC38Cu, abi::le32_to_cpu(rlc_dw[i]));
-        w32(d, 0xC388u, 0u);
-        w32(d, 0xC400u, 0x00000003u); // RLC_CGTT_MGCG_OVERRIDE
-        w32(d, 0xC404u, 0x00000000u); // RLC_CGCG_CGLS_CTRL
-        w32(d, 0xC420u, 0x00000000u); // RLC_PG_CNTL
+        if (d->gen == GcnGen::kSi) {
+            w32(d, kRegSiRlcUcodeAddr, 0u);
+            for (uint32_t i = 0; i < rlc.count; ++i) w32(d, kRegSiRlcUcodeData, fw_dw(rlc, i));
+            w32(d, kRegSiRlcUcodeAddr, 0u);
+        } else {
+            w32(d, 0xC388u, 0u); // RLC_GPM_UCODE_ADDR
+            for (uint32_t i = 0; i < rlc.count; ++i) w32(d, 0xC38Cu, fw_dw(rlc, i));
+            w32(d, 0xC388u, 0u);
+            w32(d, 0xC400u, 0x00000003u); // RLC_CGTT_MGCG_OVERRIDE
+            w32(d, 0xC404u, 0x00000000u); // RLC_CGCG_CGLS_CTRL
+            w32(d, 0xC420u, 0x00000000u); // RLC_PG_CNTL
+        }
         w32(d, 0xC300u, 1u); // RLC_CNTL = RLC_ENABLE_F32
         (void)r32(d, 0xC300u);
         for (uint32_t i = 0; i < 8000u; ++i) asm volatile("" ::: "memory");
@@ -628,20 +669,38 @@ bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
 
     // 1. PFP microcode
     w32(d, kRegCpPfpUcodeAddr, 0u);
-    for (uint32_t i = 0; i < pfp_cnt; ++i) w32(d, kRegCpPfpUcodeData, abi::le32_to_cpu(pfp_dw[i]));
+    for (uint32_t i = 0; i < pfp.count; ++i) w32(d, kRegCpPfpUcodeData, fw_dw(pfp, i));
     w32(d, kRegCpPfpUcodeAddr, 0u);
 
     // 2. CE microcode
     w32(d, kRegCpCeUcodeAddr, 0u);
-    for (uint32_t i = 0; i < ce_cnt; ++i) w32(d, kRegCpCeUcodeData, abi::le32_to_cpu(ce_dw[i]));
+    for (uint32_t i = 0; i < ce.count; ++i) w32(d, kRegCpCeUcodeData, fw_dw(ce, i));
     w32(d, kRegCpCeUcodeAddr, 0u);
 
     // 3. ME microcode
     w32(d, kRegCpMeRamRaddr, 0u);
     w32(d, kRegCpMeRamWaddr, 0u);
-    for (uint32_t i = 0; i < me_cnt; ++i) w32(d, kRegCpMeRamData, abi::le32_to_cpu(me_dw[i]));
+    for (uint32_t i = 0; i < me.count; ++i) w32(d, kRegCpMeRamData, fw_dw(me, i));
     w32(d, kRegCpMeRamRaddr, 0u);
     w32(d, kRegCpMeRamWaddr, 0u);
+
+    // 4. Optional MEC1 / MEC2 compute microcode (CIK / VI)
+    if (mec_ok) {
+        w32(d, kRegCpMecCntl, (1u << 28) | (1u << 30)); // MEC_ME1_HALT | MEC_ME2_HALT
+        w32(d, kRegCpMecMe1UcodeAddr, 0u);
+        for (uint32_t i = 0; i < mec.count; ++i) w32(d, kRegCpMecMe1UcodeData, fw_dw(mec, i));
+        w32(d, kRegCpMecMe1UcodeAddr, 0u);
+        if (mec2_ok) {
+            w32(d, kRegCpMecMe2UcodeAddr, 0u);
+            for (uint32_t i = 0; i < mec2.count; ++i) w32(d, kRegCpMecMe2UcodeData, fw_dw(mec2, i));
+            w32(d, kRegCpMecMe2UcodeAddr, 0u);
+            w32(d, kRegCpMecCntl, 0u);
+        } else {
+            w32(d, kRegCpMecCntl, (1u << 30)); // unhalt MEC1 only
+        }
+    }
+
+    pfp.release(); ce.release(); me.release(); rlc.release(); mec.release(); mec2.release();
 
     // Keep PFP, CE, and ME halted until CP_RB0_* is programmed.
     return true;
@@ -863,6 +922,57 @@ bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
     return false;
 }
 
+void gcn_ih_drain(GcnDev* d) {
+    if (!d->ih_enabled) return;
+    gcn_hdp_flush(d);
+    auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
+    const uint32_t wptr = abi::le32_to_cpu(wb[kWbIhWptrIdx]) & kIhRingMask;
+    if (wptr != d->ih_rptr) {
+        d->ih_rptr = wptr;
+        w32(d, kRegIhRbRptr, d->ih_rptr);
+    }
+}
+
+void gcn_ih_init(GcnDev* d) {
+    if (!d->irq_claimed || !d->ring_ready || d->ih_va == 0 || d->wb_va == 0) return;
+    const uint32_t rb_cntl_cur = r32(d, kRegIhRbCntl);
+    if (rb_cntl_cur == 0xFFFFFFFFu) return;
+
+    // Disable IH ring before programming base/size
+    w32(d, kRegIhRbCntl, rb_cntl_cur & ~1u);
+    w32(d, kRegIhCntl, 0u);
+    (void)r32(d, kRegIhCntl);
+
+    auto* ih_mem = reinterpret_cast<volatile uint32_t*>(d->ih_va);
+    for (uint32_t i = 0; i < (kIhRingBytes >> 2); ++i) ih_mem[i] = 0u;
+    auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
+    wb[kWbIhWptrIdx] = 0u;
+    gcn_hdp_flush(d);
+
+    const uint64_t ih_mc = d->vram_mc_base + d->ih_vram_off;
+    const uint64_t ih_wptr_mc = d->wb_mc + (kWbIhWptrIdx * 4u);
+
+    w32(d, kRegInterruptCntl2, static_cast<uint32_t>(ih_mc >> 8));
+    w32(d, kRegInterruptCntl, 0u); // dummy read disabled; write-confirm via MC
+    w32(d, kRegIhRbBase, static_cast<uint32_t>(ih_mc >> 8));
+    w32(d, kRegIhRbRptr, 0u);
+    w32(d, kRegIhRbWptr, 0u);
+    w32(d, kRegIhRbWptrAddrLo, static_cast<uint32_t>(ih_wptr_mc & 0xFFFFFFFCu));
+    w32(d, kRegIhRbWptrAddrHi, static_cast<uint32_t>(ih_wptr_mc >> 32));
+
+    // RB_ENABLE (bit 0) | RB_SIZE=11 (2^11 dwords = 8192B, bits 5:1) | WPTR_WRITEBACK_ENABLE (bit 8) | WPTR_OVERFLOW_CLEAR (bit 31)
+    w32(d, kRegIhRbCntl, (1u << 0) | (11u << 1) | (1u << 8) | (1u << 31));
+    // ENABLE_INTR (bit 0) | RPTR_REARM (bit 4) | MC_VMID=0
+    w32(d, kRegIhCntl, (1u << 0) | (1u << 4));
+    // Enable CP Ring0 EOP timestamp interrupt (TIME_STAMP_INT_ENABLE = bit 26)
+    const uint32_t cp_int = r32(d, kRegCpIntCntlRing0);
+    if (cp_int != 0xFFFFFFFFu) {
+        w32(d, kRegCpIntCntlRing0, cp_int | (1u << 26));
+    }
+    d->ih_rptr = 0u;
+    d->ih_enabled = true;
+}
+
 void gcn_wait_idle(FbDev* self) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready) {
@@ -874,17 +984,56 @@ void gcn_wait_idle(FbDev* self) {
     const uint64_t fence_mc = d->wb_mc + (kWbFenceIdx * 4u);
     if (!gcn_ring_wait_space(d, 20u)) return;
 
+    const bool use_irq = d->ih_enabled && !d->irq_wait_broken && (d->ring != nullptr);
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     // Flush CB+DB+TC and write EOP fence after cache flush completes (CACHE_FLUSH_AND_INV_TS_EVENT = 0x14)
     gcn_emit_cache_sync(d, kCoherAll);
     pm4_event_write_eop(emit, 0x14u, kEventIdxEop,
-                        fence_mc, 1u, 0u, seq, 0u, 0u);
+                        fence_mc, 1u, use_irq ? 2u : 0u, seq, 0u, 0u);
     gcn_ring_commit(d);
 
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
+    // Brief fast-path poll so microsecond draws complete without syscall overhead
+    for (uint32_t spin = 0; spin < 256u; ++spin) {
+        if ((spin & 31u) == 0u) gcn_hdp_flush(d);
+        if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
+            if (use_irq) gcn_ih_drain(d);
+            d->vb_write_off = 0u;
+            d->last_desc_valid = false;
+            d->tc_dirty = true;
+            return;
+        }
+        asm volatile("" ::: "memory");
+    }
+
+    // Self-healing bounded IRQ wait (falls back to low-latency poll if IRQ line doesn't fire)
+    if (use_irq) {
+        for (uint32_t tries = 0; tries < 25u; ++tries) {
+            const int32_t r = usr::ring_call(*d->ring,
+                usr::make_sqe(abi::OpCode::kIrqWait, d->irq, 0, 0, 20u, 157));
+            gcn_ih_drain(d);
+            if (r > 0) {
+                ++d->irq_wakeups;
+            } else if (r == 0) {
+                ++d->irq_timeouts;
+                if (d->irq_wakeups == 0u && d->irq_timeouts >= 2u) {
+                    d->irq_wait_broken = true;
+                    break;
+                }
+            }
+            if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
+                d->vb_write_off = 0u;
+                d->last_desc_valid = false;
+                d->tc_dirty = true;
+                return;
+            }
+        }
+    }
+
     for (uint32_t spin = 0; spin < 500000u; ++spin) {
         if ((spin & 255u) == 0u) gcn_hdp_flush(d);
         if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
+            if (d->ih_enabled) gcn_ih_drain(d);
             d->vb_write_off = 0u;
             d->last_desc_valid = false;
             d->tc_dirty = true;
@@ -2559,9 +2708,12 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // can write directly without requiring GART/IOMMU system-RAM page tables.
     d.wb_va = vram_va + tail_base + kWbFallbackRel;
     d.wb_mc = d.vram_mc_base + tail_base + kWbFallbackRel;
+    d.ih_vram_off = tail_base + kIhRingRel;
+    d.ih_va = vram_va + d.ih_vram_off;
 
-    // Safe CP bring-up: load amdgpu/*.bin CP microcode if halted, enable HW 2D/3D if fence responds
+    // Safe CP bring-up: load amdgpu/radeon CP/RLC/MEC microcode if halted, enable HW 2D/3D if fence responds
     if (gcn_ring_probe_init(ring, &d, pinfo.device)) {
+        gcn_ih_init(&d);
         d.base.hw_2d_accel = true;
         d.base.hw_3d_accel = true;
         d.base.hw_warp1    = true;

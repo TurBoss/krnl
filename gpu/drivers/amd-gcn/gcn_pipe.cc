@@ -247,7 +247,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_tex3d_size = 2048u;
     c.max_layers = 1u;
     c.max_fs_units = kPipeMaxUnits;
-    c.max_vs_units = 0u;
+    c.max_vs_units = kPipeMaxUnits;
     c.max_targets = kPipeMaxTargets;
     c.max_attribs = P::kMaxAttribs;
     c.max_varyings = 16u;
@@ -298,19 +298,51 @@ void pipe_shader_destroy_hook(FbDev* self, P::Shader* s) {
     gpu::destroy(sh);
 }
 
+uint32_t map_stencil_op(abi::PipeStencilOp op) {
+    switch (op) {
+        case abi::PipeStencilOp::kZero:     return kGcnStencilZero;
+        case abi::PipeStencilOp::kReplace:  return kGcnStencilReplace;
+        case abi::PipeStencilOp::kIncrSat:  return kGcnStencilIncrClamp;
+        case abi::PipeStencilOp::kDecrSat:  return kGcnStencilDecrClamp;
+        case abi::PipeStencilOp::kInvert:   return kGcnStencilInvert;
+        case abi::PipeStencilOp::kIncrWrap: return kGcnStencilIncrWrap;
+        case abi::PipeStencilOp::kDecrWrap: return kGcnStencilDecrWrap;
+        default:                            return kGcnStencilKeep;
+    }
+}
+
+uint32_t map_poly_mode(abi::PipePolyMode m) {
+    switch (m) {
+        case abi::PipePolyMode::kPoint: return 0u;
+        case abi::PipePolyMode::kLine:  return 1u;
+        default:                        return 2u;
+    }
+}
+
+uint64_t z24s8_z16_plane_bytes(uint32_t pitch_px, uint32_t height) {
+    const uint32_t pt = (pitch_px + 7u) >> 3;
+    const uint32_t ht = (height + 7u) >> 3;
+    return ((static_cast<uint64_t>(pt) * 8u * ht * 8u * 2u) + 255u) & ~uint64_t(255u);
+}
+
+uint64_t z24s8_s8_plane_bytes(uint32_t pitch_px, uint32_t height) {
+    const uint32_t pt = (pitch_px + 7u) >> 3;
+    const uint32_t ht = (height + 7u) >> 3;
+    return static_cast<uint64_t>(pt) * 8u * ht * 8u;
+}
+
 bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready || !st.vs || !st.fs) return false;
-    if (dr.instances == 0u || dr.base_instance != 0u) return false;
+    if (dr.instances == 0u) return false;
     bool prim_ok = false;
     (void)map_prim(dr.prim, &prim_ok);
     if (!prim_ok) return false;
     if (dr.indexed && (st.ib.index_bytes != 2u && st.ib.index_bytes != 4u)) return false;
-    if (dr.indexed && st.ib.restart) return false;
     if (st.rs.clip_mask != 0u) return false;
-    if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill) return false;
     if (st.ncolor > kPipeMaxTargets) return false;
 
+    const GcnPipeShader* vs = gcn_sh(st.vs);
     const GcnPipeShader* fs = gcn_sh(st.fs);
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         if (!st.color[i].valid()) continue;
@@ -321,9 +353,15 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     }
 
     if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil)) {
-        if (st.ds.stencil) return false; // Z24S8 interleaved stencil -> sw_pipe
-        if (st.zs.fmt != P::PipeFmt::kZ16Unorm && st.zs.fmt != P::PipeFmt::kZ32Float) return false;
+        const bool is_z24s8 = (st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint);
+        if (st.zs.fmt != P::PipeFmt::kZ16Unorm && st.zs.fmt != P::PipeFmt::kZ32Float && !is_z24s8) return false;
+        if (st.ds.stencil && !is_z24s8) return false;
         if ((st.zs.mem.vram & 255u) != 0u) return false;
+        if (is_z24s8) {
+            const uint32_t zp = (st.zs.pitch >= 4u) ? (st.zs.pitch / 4u) : st.zs.width;
+            const uint64_t need = z24s8_z16_plane_bytes(zp, st.zs.height) + z24s8_s8_plane_bytes(zp, st.zs.height);
+            if (need > st.zs.mem.size) return false;
+        }
     }
 
     for (uint32_t i = 0u; i < st.nattrib; ++i) {
@@ -334,15 +372,21 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     }
 
     if (fs->color0_all && st.ncolor > 1u) return false;
-    for (uint32_t u = 0u; u < P::kMaxUnits; ++u) {
-        if (!((fs->tex_mask >> u) & 1u)) continue;
-        if (u >= kPipeMaxUnits) return false;
-        const P::TexBinding& tb = st.tex[1][u];
-        if (!tb.bound()) continue;
-        if (tb.tex.target != abi::PipeTexTarget::k2D) return false;
-        if (tb.samp.compare != abi::kPipeNone) return false;
-        if (!map_tex_fmt(tb.tex.fmt).valid) return false;
-    }
+    auto check_tex_stage = [&](uint32_t stg, uint32_t mask) -> bool {
+        for (uint32_t u = 0u; u < P::kMaxUnits; ++u) {
+            if (!((mask >> u) & 1u)) continue;
+            if (u >= kPipeMaxUnits) return false;
+            const P::TexBinding& tb = st.tex[stg][u];
+            if (!tb.bound()) continue;
+            if (tb.tex.target != abi::PipeTexTarget::k1D &&
+                tb.tex.target != abi::PipeTexTarget::k2D &&
+                tb.tex.target != abi::PipeTexTarget::k3D) return false;
+            if (!map_tex_fmt(tb.tex.fmt).valid) return false;
+        }
+        return true;
+    };
+    if (!check_tex_stage(0u, vs->tex_mask)) return false;
+    if (!check_tex_stage(1u, fs->tex_mask)) return false;
     return true;
 }
 
@@ -413,26 +457,28 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const uint64_t vs_cb_mc = build_cbuf_table(0u, vs->cbuf_mask);
     const uint64_t fs_cb_mc = build_cbuf_table(1u, fs->cbuf_mask);
 
-    // 3. Build FS Texture T# + Sampler S# descriptor table (8 x 12 dwords)
-    uint64_t fs_tex_mc = 0u;
-    if (fs->tex_mask != 0u) {
+    // 3. Build VS & FS Texture T# + Sampler S# descriptor tables (8 x 12 dwords each)
+    auto build_tex_table = [&](uint32_t stg, uint32_t mask) -> uint64_t {
+        if (mask == 0u) return 0u;
         volatile uint32_t* ttab = nullptr;
-        fs_tex_mc = gcn_alloc_vb(d, kPipeMaxUnits * 12u * 4u, &ttab);
+        const uint64_t ttab_mc = gcn_alloc_vb(d, kPipeMaxUnits * 12u * 4u, &ttab);
         for (uint32_t i = 0u; i < kPipeMaxUnits * 12u; ++i) ttab[i] = 0u;
         for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
-            if (!((fs->tex_mask >> u) & 1u)) continue;
-            const P::TexBinding& tb = st.tex[1][u];
+            if (!((mask >> u) & 1u)) continue;
+            const P::TexBinding& tb = st.tex[stg][u];
             if (!tb.bound() || tb.tex.width == 0u || tb.tex.height == 0u) continue;
             const ImgFmtDesc tf = map_tex_fmt(tb.tex.fmt);
             if (!tf.valid) continue;
 
+            const uint32_t depth = (tb.tex.target == abi::PipeTexTarget::k3D && tb.tex.depth > 0u) ? tb.tex.depth : 1u;
             uint32_t pitch_px = tb.tex.width;
             uint64_t tex_mc = d->vram_mc_base + tb.tex.mem.vram;
             // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
             const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
             if ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u) {
                 const uint32_t apitch = (tb.tex.width + align_px - 1u) & ~(align_px - 1u);
-                const uint32_t need = apitch * tb.tex.height * tf.bpp;
+                const uint32_t total_rows = tb.tex.height * depth;
+                const uint32_t need = apitch * total_rows * tf.bpp;
                 if (need <= (d->vb_pool_bytes >> 2)) {
                     d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
                     volatile uint32_t* scratch = nullptr;
@@ -442,7 +488,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                         reinterpret_cast<uintptr_t>(d->base.pixels) + static_cast<size_t>(tb.tex.mem.vram));
                     const uint32_t row_bytes = tb.tex.width * tf.bpp;
                     const uint32_t dst_stride = apitch * tf.bpp;
-                    for (uint32_t y = 0u; y < tb.tex.height; ++y) {
+                    for (uint32_t y = 0u; y < total_rows; ++y) {
                         for (uint32_t x = 0u; x < row_bytes; ++x) {
                             dst8[y * dst_stride + x] = src8[y * row_bytes + x];
                         }
@@ -455,6 +501,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint8_t s1 = compose_swz(tf.swz, tb.tex.swizzle[1]);
             const uint8_t s2 = compose_swz(tf.swz, tb.tex.swizzle[2]);
             const uint8_t s3 = compose_swz(tf.swz, tb.tex.swizzle[3]);
+            const uint32_t hw_type = (tb.tex.target == abi::PipeTexTarget::k1D) ? 8u
+                                   : (tb.tex.target == abi::PipeTexTarget::k3D) ? 10u : 9u;
 
             volatile uint32_t* t = ttab + u * 12u;
             const uint64_t base256 = tex_mc >> 8;
@@ -468,9 +516,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                     (static_cast<uint32_t>(s1) << 3) |
                                     (static_cast<uint32_t>(s2) << 6) |
                                     (static_cast<uint32_t>(s3) << 9) |
-                                    (9u << 20) |  // TILE_MODE = 9 (LINEAR_GENERAL)
-                                    (9u << 28));  // TYPE = 9 (2D)
-            t[4] = abi::cpu_to_le32(((pitch_px - 1u) & 0x3FFFu) << 13); // PITCH[26:13], DEPTH[12:0]=0
+                                    (9u << 20) |       // TILE_MODE = 9 (LINEAR_GENERAL)
+                                    (hw_type << 28));  // TYPE: 8=1D, 9=2D, 10=3D
+            t[4] = abi::cpu_to_le32(((depth - 1u) & 0x1FFFu) | (((pitch_px - 1u) & 0x3FFFu) << 13));
             t[5] = 0u;
             t[6] = 0u;
             t[7] = 0u;
@@ -482,12 +530,17 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint32_t cl_z = map_wrap(tb.samp.wrap[2]);
             const uint32_t mag_f = (tb.samp.mag == abi::PipeFilter::kLinear) ? 1u : 0u;
             const uint32_t min_f = (tb.samp.min == abi::PipeFilter::kLinear) ? 1u : 0u;
-            sm[0] = abi::cpu_to_le32(cl_x | (cl_y << 3) | (cl_z << 6));
+            const uint32_t cmp_f = (tb.samp.compare != abi::kPipeNone)
+                                       ? map_cmp(static_cast<abi::PipeCompare>(tb.samp.compare)) : 0u;
+            sm[0] = abi::cpu_to_le32(cl_x | (cl_y << 3) | (cl_z << 6) | (cmp_f << 9));
             sm[1] = 0u; // base level 0 (LINEAR_GENERAL)
             sm[2] = abi::cpu_to_le32((mag_f << 20) | (min_f << 22));
             sm[3] = 0u;
         }
-    }
+        return ttab_mc;
+    };
+    const uint64_t vs_tex_mc = build_tex_table(0u, vs->tex_mask);
+    const uint64_t fs_tex_mc = build_tex_table(1u, fs->tex_mask);
 
     if (!gcn_ring_wait_space(d, 384u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
@@ -555,32 +608,65 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxSpiShaderColFormat, col_format);
     pm4_set_context_reg(emit, kCtxCbColorControl, (1u << 4) | (0xCCu << 16)); // NORMAL + COPY ROP
 
-    // 5. Depth Buffer (DB_Z_INFO + DB_DEPTH_CONTROL)
-    const bool has_z = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write);
-    if (has_z) {
+    // 5. Depth & Stencil Buffer (DB_Z_INFO + DB_STENCIL_INFO + DB_DEPTH_CONTROL)
+    const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil);
+    if (has_zs) {
         const bool is_z32f = (st.zs.fmt == P::PipeFmt::kZ32Float);
-        const uint32_t z_bpp = is_z32f ? 4u : 2u;
+        const bool is_z24s8 = (st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint);
+        const uint32_t z_bpp = (is_z32f || is_z24s8) ? 4u : 2u;
         const uint32_t z_pitch = (st.zs.pitch >= z_bpp) ? (st.zs.pitch / z_bpp) : st.zs.width;
-        const uint32_t zp8 = (z_pitch >= 8u) ? ((z_pitch >> 3) - 1u) : 0u;
-        const uint32_t zh8 = (st.zs.height >= 8u) ? (((st.zs.height + 7u) >> 3) - 1u) : 0u;
-        const uint32_t zslice = ((z_pitch >> 3) * ((st.zs.height + 7u) >> 3) > 0u)
-                                    ? ((z_pitch >> 3) * ((st.zs.height + 7u) >> 3) - 1u) : 0u;
-        const uint32_t zbase = static_cast<uint32_t>((d->vram_mc_base + st.zs.mem.vram) >> 8);
+        const uint32_t pitch_tile = (z_pitch + 7u) >> 3;
+        const uint32_t height_tile = (st.zs.height + 7u) >> 3;
+        const uint32_t zp8 = (pitch_tile > 0u) ? (pitch_tile - 1u) : 0u;
+        const uint32_t zh8 = (height_tile > 0u) ? (height_tile - 1u) : 0u;
+        const uint32_t zslice = (pitch_tile * height_tile > 0u) ? (pitch_tile * height_tile - 1u) : 0u;
+        const uint64_t db_mc = d->vram_mc_base + st.zs.mem.vram;
+        const uint32_t zbase = static_cast<uint32_t>(db_mc >> 8);
         const uint32_t z_fmt = is_z32f ? kGcnDepthFmt32F : kGcnDepthFmt16;
         pm4_set_context_reg(emit, 0x2803Cu, 0u); // DB_DEPTH_INFO
         pm4_set_context_reg(emit, kCtxDbZInfo, z_fmt);
-        pm4_set_context_reg(emit, kCtxDbStencilInfo, 0u);
+        if (is_z24s8) {
+            const uint64_t st_mc = db_mc + z24s8_z16_plane_bytes(z_pitch, st.zs.height);
+            const uint32_t sbase = static_cast<uint32_t>(st_mc >> 8);
+            pm4_set_context_reg(emit, kCtxDbStencilInfo, 1u); // STENCIL_8
+            pm4_set_context_reg(emit, kCtxDbStencilReadBase, sbase);
+            pm4_set_context_reg(emit, kCtxDbStencilWriteBase, sbase);
+        } else {
+            pm4_set_context_reg(emit, kCtxDbStencilInfo, 0u);
+        }
         pm4_set_context_reg(emit, kCtxDbZReadBase, zbase);
         pm4_set_context_reg(emit, kCtxDbZWriteBase, zbase);
-        pm4_set_context_reg(emit, kCtxDbDepthSize, zp8 | (zh8 << 11));
-        pm4_set_context_reg(emit, kCtxDbDepthSlice, zslice);
+        pm4_set_context_reg(emit, kCtxDbDepthSize, (zp8 & 0x7FFu) | ((zh8 & 0x7FFu) << 11));
+        pm4_set_context_reg(emit, kCtxDbDepthSlice, zslice & 0x3FFFFFu);
         pm4_set_context_reg(emit, kCtxDbDepthView, 0u);
         if (fb_w == 0u) { fb_w = st.zs.width; fb_h = st.zs.height; }
 
         uint32_t db_ctl = 0u;
-        if (st.ds.depth_test)  db_ctl |= (1u << 1) | (map_cmp(st.ds.depth_func) << 4);
+        if (st.ds.stencil && is_z24s8) {
+            db_ctl |= (1u << 0) |                                   // STENCIL_ENABLE
+                      (1u << 7) |                                   // BACKFACE_ENABLE
+                      ((map_cmp(st.ds.front.func) & 7u) << 8) |     // STENCILFUNC
+                      ((map_cmp(st.ds.back.func) & 7u) << 20);      // STENCILFUNC_BF
+        }
+        if (st.ds.depth_test)  db_ctl |= (1u << 1) | ((map_cmp(st.ds.depth_func) & 7u) << 4);
         if (st.ds.depth_write) db_ctl |= (1u << 2);
         pm4_set_context_reg(emit, kCtxDbDepthControl, db_ctl);
+
+        const uint32_t st_ops = (map_stencil_op(st.ds.front.fail) << 0) |
+                                (map_stencil_op(st.ds.front.zpass) << 4) |
+                                (map_stencil_op(st.ds.front.zfail) << 8) |
+                                (map_stencil_op(st.ds.back.fail) << 12) |
+                                (map_stencil_op(st.ds.back.zpass) << 16) |
+                                (map_stencil_op(st.ds.back.zfail) << 20);
+        pm4_set_context_reg(emit, kCtxDbStencilControl, st_ops);
+        const uint32_t st_ref_f = static_cast<uint32_t>(st.ds.front.ref) |
+                                  (static_cast<uint32_t>(st.ds.front.mask) << 8) |
+                                  (static_cast<uint32_t>(st.ds.front.writemask) << 16);
+        const uint32_t st_ref_b = static_cast<uint32_t>(st.ds.back.ref) |
+                                  (static_cast<uint32_t>(st.ds.back.mask) << 8) |
+                                  (static_cast<uint32_t>(st.ds.back.writemask) << 16);
+        pm4_set_context_reg(emit, kCtxDbStencilRefMask, st_ref_f);
+        pm4_set_context_reg(emit, kCtxDbStencilRefMaskBf, st_ref_b);
     } else {
         pm4_set_context_reg(emit, kCtxDbZInfo, 0u);
         pm4_set_context_reg(emit, kCtxDbStencilInfo, 0u);
@@ -617,6 +703,24 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (st.rs.cull == abi::PipeCull::kFront || st.rs.cull == abi::PipeCull::kFrontAndBack) su_sc |= (1u << 0);
     if (st.rs.cull == abi::PipeCull::kBack  || st.rs.cull == abi::PipeCull::kFrontAndBack) su_sc |= (1u << 1);
     if ((st.rs.flags & abi::kPipeRsFrontCcw) == 0u) su_sc |= (1u << 2); // FACE=1 => CW is front
+    if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill) {
+        su_sc |= (1u << 3) | // POLY_MODE = DUAL_MODE
+                 (map_poly_mode(st.rs.poly_front) << 5) |
+                 (map_poly_mode(st.rs.poly_back) << 8);
+    }
+    const bool poly_off = (st.rs.flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)) != 0u;
+    if (poly_off) {
+        su_sc |= (1u << 11) | (1u << 12); // POLY_OFFSET_FRONT_ENABLE | POLY_OFFSET_BACK_ENABLE
+        const bool is_z32f = st.zs.valid() && (st.zs.fmt == P::PipeFmt::kZ32Float);
+        const uint32_t db_fmt_cntl = is_z32f ? ((23u << 0) | (1u << 8)) : (16u << 0); // NEG_ONE_BIT + FLOAT_OFFSET
+        pm4_set_context_reg(emit, kCtxPaSuPolyOffsetDbFmtCntl, db_fmt_cntl);
+        pm4_set_context_reg(emit, kCtxPaSuPolyOffsetClamp, f32_bits(st.rs.offset_clamp));
+        const uint32_t off_vals[4] = {
+            f32_bits(st.rs.offset_factor * 16.0f), f32_bits(st.rs.offset_units),
+            f32_bits(st.rs.offset_factor * 16.0f), f32_bits(st.rs.offset_units),
+        };
+        pm4_set_context_reg_seq(emit, kCtxPaSuPolyOffsetFrontScale, off_vals, 4u);
+    }
     if ((st.rs.flags & abi::kPipeRsFlatFirst) == 0u) su_sc |= (1u << 16);
     pm4_set_context_reg(emit, kCtxPaSuScModeCntl, su_sc);
 
@@ -672,16 +776,19 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(vs_mc >> 32),
         (vs_vgpr_blk & 0x3Fu) | ((vs_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) |
             (vs->uses_instance_id ? (3u << 26) : 0u),
-        (4u << 1), // USER_SGPR = 4 (s[0:1]=vtab, s[2:3]=vs_cb)
+        (7u << 1), // USER_SGPR = 7 (s[0:1]=vtab, s[2:3]=vs_cb, s[4:5]=vs_tex, s[6]=base_instance)
     };
     pm4_set_sh_reg_seq(emit, kShSpiPgmLoVs, vs_pgm, 4u);
-    const uint32_t vs_ud[4] = {
+    const uint32_t vs_ud[7] = {
         static_cast<uint32_t>(vtab_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(vtab_mc >> 32),
         static_cast<uint32_t>(vs_cb_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(vs_cb_mc >> 32),
+        static_cast<uint32_t>(vs_tex_mc & 0xFFFFFFFFu),
+        static_cast<uint32_t>(vs_tex_mc >> 32),
+        dr.base_instance,
     };
-    pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, vs_ud, 4u);
+    pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, vs_ud, 7u);
 
     const uint64_t ps_mc = (d->vram_mc_base + d->shader_vram_off + fs->pool_off) >> 8;
     const uint32_t ps_vgpr_blk = (fs->num_vgprs > 0u) ? ((fs->num_vgprs - 1u) >> 2) : 0u;
@@ -716,6 +823,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         const uint64_t ib_mc = d->vram_mc_base + st.ib.mem.vram + (static_cast<uint64_t>(dr.first) << idx_shift);
         const uint32_t max_idx = static_cast<uint32_t>(st.ib.mem.size >> idx_shift);
         pm4_set_context_reg(emit, kCtxVgtIndxOffset, static_cast<uint32_t>(dr.base_vertex));
+        pm4_set_context_reg(emit, kCtxVgtMultiPrimIbResetEn, st.ib.restart ? 1u : 0u);
+        if (st.ib.restart) {
+            pm4_set_context_reg(emit, kCtxVgtMultiPrimIbResetIndx, st.ib.restart_index);
+        }
         emit(pm4_type3(kPm4IndexType, 1u));
         emit((idx_size == 4u) ? 1u : 0u); // 0=16-bit, 1=32-bit
         emit(pm4_type3(kPm4DrawIndex2, 5u));
@@ -725,6 +836,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         emit(dr.count);
         emit(0x0u); // DI_SRC_SEL_DMA
     } else {
+        pm4_set_context_reg(emit, kCtxVgtMultiPrimIbResetEn, 0u);
         pm4_set_context_reg(emit, kCtxVgtIndxOffset, dr.first);
         emit(pm4_type3(kPm4DrawIndexAuto, 2u));
         emit(dr.count);
@@ -768,8 +880,17 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     if (!need_sw && st.zs.valid() && (c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil))) {
         const bool cd = (c.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
         const bool cs = (c.mask & abi::kPipeClearStencil) && st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint;
-        if (cs || (cd && st.zs.fmt != P::PipeFmt::kZ16Unorm && st.zs.fmt != P::PipeFmt::kZ32Float)) {
+        const bool is_z24s8 = (st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint);
+        if (cd && st.zs.fmt != P::PipeFmt::kZ16Unorm && st.zs.fmt != P::PipeFmt::kZ32Float && !is_z24s8) {
             need_sw = true;
+        }
+        if (cs && !nomask && st.ds.front.writemask != 0xFFu) {
+            need_sw = true;
+        }
+        if (!need_sw && is_z24s8) {
+            const uint32_t zp = (st.zs.pitch >= 4u) ? (st.zs.pitch / 4u) : st.zs.width;
+            const uint64_t need = z24s8_z16_plane_bytes(zp, st.zs.height) + z24s8_s8_plane_bytes(zp, st.zs.height);
+            if (need > st.zs.mem.size || st.scissor_en) need_sw = true;
         }
     }
     if (need_sw) {
@@ -827,9 +948,26 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
 
     if (st.zs.valid() && (c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil))) {
         const bool cd = (c.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
-        const bool cs = (c.mask & abi::kPipeClearStencil) && st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint;
-        if (cs) return false;
-        if (cd) {
+        const bool cs = (c.mask & abi::kPipeClearStencil) && st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint &&
+                        (nomask || st.ds.front.writemask == 0xFFu);
+        if (st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint) {
+            const uint32_t zp = (st.zs.pitch >= 4u) ? (st.zs.pitch / 4u) : st.zs.width;
+            const uint64_t z16_bytes = z24s8_z16_plane_bytes(zp, st.zs.height);
+            const uint64_t s8_bytes  = z24s8_s8_plane_bytes(zp, st.zs.height);
+            const uint64_t db_mc = d->vram_mc_base + st.zs.mem.vram;
+            if (cd && z16_bytes > 0u) {
+                const float cl = !(c.depth > 0.0f) ? 0.0f : (c.depth >= 1.0f ? 1.0f : c.depth);
+                const uint16_t z16 = static_cast<uint16_t>(cl * 65535.0f + 0.5f);
+                const uint32_t zval = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
+                if (!gcn_emit_dma_fill(d, db_mc, zval, static_cast<uint32_t>(z16_bytes))) return false;
+            }
+            if (cs && s8_bytes > 0u) {
+                const uint32_t sb = static_cast<uint32_t>(c.stencil);
+                const uint32_t sval = sb | (sb << 8) | (sb << 16) | (sb << 24);
+                if (!gcn_emit_dma_fill(d, db_mc + z16_bytes, sval, static_cast<uint32_t>(s8_bytes))) return false;
+            }
+            if (cd || cs) gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
+        } else if (cd) {
             if (st.zs.fmt != P::PipeFmt::kZ16Unorm && st.zs.fmt != P::PipeFmt::kZ32Float) return false;
             const uint32_t bpp = (st.zs.fmt == P::PipeFmt::kZ32Float) ? 4u : 2u;
             uint32_t zval = 0u;

@@ -116,6 +116,25 @@ constexpr uintptr_t kRegCpRbWptrDelay           = 0x8704;
 constexpr uintptr_t kRegCikCpMeCntl             = 0x86D8;
 constexpr uintptr_t kRegCpMeqThresholds         = 0xC1E8;
 constexpr uintptr_t kRegCpDebug                 = 0xC1FC;
+constexpr uintptr_t kRegCpIntCntlRing0          = 0xC1A8;
+constexpr uintptr_t kRegCpMecCntl               = 0x8234;
+constexpr uintptr_t kRegCpMecMe1UcodeAddr       = 0xC194;
+constexpr uintptr_t kRegCpMecMe1UcodeData       = 0xC198;
+constexpr uintptr_t kRegCpMecMe2UcodeAddr       = 0xC19C;
+constexpr uintptr_t kRegCpMecMe2UcodeData       = 0xC1A0;
+constexpr uintptr_t kRegSiRlcUcodeAddr          = 0xC32C;
+constexpr uintptr_t kRegSiRlcUcodeData          = 0xC330;
+
+// Interrupt Handler (IH) Ring Registers (SI / CIK / VI)
+constexpr uintptr_t kRegIhRbCntl                = 0x3E00;
+constexpr uintptr_t kRegIhRbBase                = 0x3E04;
+constexpr uintptr_t kRegIhRbRptr                = 0x3E08;
+constexpr uintptr_t kRegIhRbWptr                = 0x3E0C;
+constexpr uintptr_t kRegIhRbWptrAddrHi          = 0x3E10;
+constexpr uintptr_t kRegIhRbWptrAddrLo          = 0x3E14;
+constexpr uintptr_t kRegIhCntl                  = 0x3E18;
+constexpr uintptr_t kRegInterruptCntl           = 0x5468;
+constexpr uintptr_t kRegInterruptCntl2          = 0x546C;
 
 constexpr uint32_t  kCpHaltMask                 = (1u << 24) | (1u << 26) | (1u << 28);
 
@@ -166,6 +185,7 @@ constexpr uint32_t  kCtxPaScVportZmax0          = 0x282D4u;
 constexpr uint32_t  kCtxVgtMaxVtxIndx           = 0x28400u;
 constexpr uint32_t  kCtxVgtMinVtxIndx           = 0x28404u;
 constexpr uint32_t  kCtxVgtIndxOffset           = 0x28408u;
+constexpr uint32_t  kCtxVgtMultiPrimIbResetIndx = 0x2840Cu;
 constexpr uint32_t  kCtxCbBlendRed              = 0x28414u;
 constexpr uint32_t  kCtxDbStencilControl        = 0x2842Cu;
 constexpr uint32_t  kCtxDbStencilRefMask        = 0x28430u;
@@ -176,6 +196,13 @@ constexpr uint32_t  kCtxPaClVportYscale0        = 0x28444u;
 constexpr uint32_t  kCtxPaClVportYoffset0       = 0x28448u;
 constexpr uint32_t  kCtxPaClVportZscale0        = 0x2844Cu;
 constexpr uint32_t  kCtxPaClVportZoffset0       = 0x28450u;
+constexpr uint32_t  kCtxVgtMultiPrimIbResetEn   = 0x28A94u;
+constexpr uint32_t  kCtxPaSuPolyOffsetDbFmtCntl = 0x28B78u;
+constexpr uint32_t  kCtxPaSuPolyOffsetClamp     = 0x28B7Cu;
+constexpr uint32_t  kCtxPaSuPolyOffsetFrontScale  = 0x28B80u;
+constexpr uint32_t  kCtxPaSuPolyOffsetFrontOffset = 0x28B84u;
+constexpr uint32_t  kCtxPaSuPolyOffsetBackScale   = 0x28B88u;
+constexpr uint32_t  kCtxPaSuPolyOffsetBackOffset  = 0x28B8Cu;
 
 constexpr uint32_t  kCtxSpiPsInputCntl0         = 0x28644u;
 constexpr uint32_t  kCtxSpiVsOutConfig          = 0x286C4u;
@@ -352,6 +379,9 @@ constexpr uint32_t  kRingDwords                 = kRingBytes >> 2;
 constexpr uint32_t  kRingMaskDw                 = kRingDwords - 1u;
 constexpr uint32_t  kCursorOffRel               = 0x58000u;
 constexpr uint32_t  kWbFallbackRel              = 0x5C000u;
+constexpr uint32_t  kIhRingRel                  = 0x5E000u;
+constexpr uint32_t  kIhRingBytes                = 8192u; // 512 x 16-byte IV entries (log2(8192/4) = 11)
+constexpr uint32_t  kIhRingMask                 = kIhRingBytes - 1u;
 
 // Shader Pool Offsets (256-byte aligned for SPI_SHADER_PGM_LO_*)
 constexpr uint32_t  kShVsGouraud                = 0x0000u;
@@ -368,6 +398,7 @@ constexpr size_t    kMaxDynPsCache              = 64u;
 
 constexpr uint32_t  kWbRptrIdx                  = 0u;
 constexpr uint32_t  kWbFenceIdx                 = 16u;
+constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
 struct GcnDev {
     FbDev        base{};
@@ -377,6 +408,13 @@ struct GcnDev {
     uint16_t     device_id = 0;
     uint8_t      irq = 0;
     bool         irq_claimed = false;
+    bool         ih_enabled = false;
+    bool         irq_wait_broken = false;
+    uint32_t     irq_wakeups = 0;
+    uint32_t     irq_timeouts = 0;
+    uint32_t     ih_rptr = 0;
+    uint32_t     ih_vram_off = 0;
+    uintptr_t    ih_va = 0;
 
     uintptr_t    crtc_off = 0;
     uint64_t     vram_mc_base = 0;

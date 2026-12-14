@@ -459,8 +459,11 @@ struct CgCtx {
             case S::Op::kTxp:
             case S::Op::kTxl:
             case S::Op::kTxb: {
-                if (is_vs()) return false;
-                if (ins.target != S::TexTarget::k2D || ins.unit >= kMaxPipeUnits) return false;
+                const bool is_1d = (ins.target == S::TexTarget::k1D);
+                const bool is_2d = (ins.target == S::TexTarget::k2D);
+                const bool is_3d = (ins.target == S::TexTarget::k3D);
+                const bool is_sh2d = (ins.target == S::TexTarget::kShadow2D);
+                if ((!is_1d && !is_2d && !is_3d && !is_sh2d) || ins.unit >= kMaxPipeUnits) return false;
                 uint8_t dst_v = 0;
                 if (!resolve_dst(ins.dst, &dst_v)) return false;
                 if (!load_src(ins.src[0], kVScr0, false)) return false;
@@ -468,29 +471,56 @@ struct CgCtx {
                 if (ins.op == S::Op::kTxp) {
                     p.v_rcp_f32(kVScr2, static_cast<uint16_t>(256u + kVScr0 + 3u));
                     p.v_mul_f32(kVScr0, static_cast<uint16_t>(256u + kVScr0), kVScr2);
-                    p.v_mul_f32(static_cast<uint8_t>(kVScr0 + 1u),
-                                static_cast<uint16_t>(256u + kVScr0 + 1u), kVScr2);
+                    if (!is_1d) {
+                        p.v_mul_f32(static_cast<uint8_t>(kVScr0 + 1u),
+                                    static_cast<uint16_t>(256u + kVScr0 + 1u), kVScr2);
+                    }
+                    if (is_3d || is_sh2d) {
+                        p.v_mul_f32(static_cast<uint8_t>(kVScr0 + 2u),
+                                    static_cast<uint16_t>(256u + kVScr0 + 2u), kVScr2);
+                    }
                 }
 
                 meta.tex_mask |= (1u << ins.unit);
+                const uint8_t sbase = is_vs() ? 4u : 0u; // VS: s[4:5]=vs_tex, FS: s[0:1]=fs_tex
                 const uint8_t dw_off = static_cast<uint8_t>(ins.unit * 12u);
-                p.s_load_dwords(3u, s_tdesc, 0u, dw_off);                       // T# (8 dwords)
-                p.s_load_dwords(2u, s_sdesc, 0u, static_cast<uint8_t>(dw_off + 8u)); // S# (4 dwords)
+                p.s_load_dwords(3u, s_tdesc, sbase, dw_off);                           // T# (8 dwords)
+                p.s_load_dwords(2u, s_sdesc, sbase, static_cast<uint8_t>(dw_off + 8u)); // S# (4 dwords)
                 p.s_waitcnt(15u, 7u, 0u);
 
-                if (ins.op == S::Op::kTxl || ins.op == S::Op::kTxb) {
-                    if (!load_src(ins.src[1], kVScr1, false)) return false;
-                    // For IMAGE_SAMPLE_L / _B: vaddr = (u, v, lod/bias) -> kVScr0..kVScr0+2
-                    // Note: for _B, bias comes FIRST (bias, u, v); for _L, lod comes LAST (u, v, lod).
+                if (is_sh2d) {
+                    // Shadow 2D: input (u, v, ref_z) -> MIMG vaddr (ref_z, u, v[, lod])
+                    p.v_mov_b32(kVScr2, static_cast<uint16_t>(256u + kVScr0 + 2u)); // ref_z
+                    p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 2u), static_cast<uint16_t>(256u + kVScr0 + 1u)); // v
+                    p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 1u), static_cast<uint16_t>(256u + kVScr0));      // u
+                    p.v_mov_b32(kVScr0, static_cast<uint16_t>(256u + kVScr2));                                 // ref_z
                     if (ins.op == S::Op::kTxl) {
-                        p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 2u), static_cast<uint16_t>(256u + kVScr1));
+                        if (!load_src(ins.src[1], kVScr1, false)) return false;
+                        p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 3u), static_cast<uint16_t>(256u + kVScr1));
+                        p.mimg_sample_op(44u /*IMAGE_SAMPLE_C_L*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                    } else if (is_vs()) {
+                        p.mimg_sample_op(47u /*IMAGE_SAMPLE_C_LZ*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                    } else {
+                        p.mimg_sample_op(40u /*IMAGE_SAMPLE_C*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
+                    }
+                } else if (ins.op == S::Op::kTxl || ins.op == S::Op::kTxb) {
+                    if (!load_src(ins.src[1], kVScr1, false)) return false;
+                    const uint8_t ncoord = is_1d ? 1u : (is_3d ? 3u : 2u);
+                    if (ins.op == S::Op::kTxl) {
+                        p.v_mov_b32(static_cast<uint8_t>(kVScr0 + ncoord), static_cast<uint16_t>(256u + kVScr1));
                         p.mimg_sample_op(36u /*IMAGE_SAMPLE_L*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
                     } else {
-                        p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 2u), static_cast<uint16_t>(256u + kVScr0 + 1u));
-                        p.v_mov_b32(static_cast<uint8_t>(kVScr0 + 1u), static_cast<uint16_t>(256u + kVScr0));
+                        // IMAGE_SAMPLE_B: bias comes FIRST (bias, coords...)
+                        for (uint8_t c = ncoord; c > 0u; --c) {
+                            p.v_mov_b32(static_cast<uint8_t>(kVScr0 + c),
+                                        static_cast<uint16_t>(256u + kVScr0 + c - 1u));
+                        }
                         p.v_mov_b32(kVScr0, static_cast<uint16_t>(256u + kVScr1));
                         p.mimg_sample_op(37u /*IMAGE_SAMPLE_B*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
                     }
+                } else if (is_vs()) {
+                    // Vertex stage has no pixel-quad derivatives -> use IMAGE_SAMPLE_LZ (op 39)
+                    p.mimg_sample_op(39u /*IMAGE_SAMPLE_LZ*/, kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
                 } else {
                     p.mimg_sample(kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
                 }
@@ -619,10 +649,13 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     ctx.tmp_base = static_cast<uint8_t>(kVFiles + (n_in + n_out) * 4u);
 
     if (ir.stage == S::Stage::kVertex) {
-        ctx.s_vdesc = 4u;
-        ctx.s_cf_base = 8u;
-        ctx.s_lp_base = 24u;
-        out_meta.num_sgprs = 48u;
+        // VS User SGPRs: s[0:1]=vtab, s[2:3]=vs_cb, s[4:5]=vs_tex, s[6]=base_instance
+        ctx.s_vdesc = 8u;
+        ctx.s_tdesc = 8u;
+        ctx.s_sdesc = 16u;
+        ctx.s_cf_base = 20u;
+        ctx.s_lp_base = 36u;
+        out_meta.num_sgprs = 60u;
 
         // Prologue: fetch all declared vertex attributes into in_base[i]
         for (uint32_t i = 0u; i < n_in; ++i) {
@@ -637,8 +670,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             }
             if (in.sem == S::Sem::kInstanceId) {
                 out_meta.uses_instance_id = true;
-                // With SPI_SHADER_PGM_RSRC1_VS.VGPR_COMP_CNT = 3, INSTANCE_ID is in v3
-                out_prog.v_mov_b32(vdst, 256u + 3u);
+                // With SPI_SHADER_PGM_RSRC1_VS.VGPR_COMP_CNT = 3, INSTANCE_ID is in v3; add base_instance (s6)
+                out_prog.v_add_i32(vdst, 6u, 3u);
                 out_prog.v_mov_b32(static_cast<uint8_t>(vdst + 1u), 128u);
                 out_prog.v_mov_b32(static_cast<uint8_t>(vdst + 2u), 128u);
                 out_prog.v_mov_b32(static_cast<uint8_t>(vdst + 3u), 128u);
