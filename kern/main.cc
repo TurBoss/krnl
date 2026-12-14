@@ -931,6 +931,7 @@ struct Task {
     hal::VirtAddr shm_vas[kMaxShmObjects];
     uint8_t shm_map_pages[kMaxShmObjects];
     uint32_t cpu_ticks;
+    uint32_t child_cpu_ticks; // waited-for descendants, as POSIX counts them for the parent
     uint32_t syscalls;
     uint32_t switches;
     int8_t nice;
@@ -2271,6 +2272,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;
+            g_tasks[i].child_cpu_ticks = 0;
             g_tasks[i].syscalls = 0;
             g_tasks[i].switches = 0;
         }
@@ -2910,6 +2912,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;
+            g_tasks[i].child_cpu_ticks = 0;
             g_tasks[i].syscalls = 0;
             g_tasks[i].switches = 0;
         }
@@ -5206,6 +5209,7 @@ struct DynamicElfStage {
     for (size_t i = 0; i < kMaxShmObjects; ++i) { t.shm_vas[i] = 0; t.shm_map_pages[i] = 0; }
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
@@ -5823,6 +5827,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (g_tasks[i].state == TaskState::kExited && g_tasks[i].running_on_cpu == -1 &&
                 g_tasks[i].id != t->id && can_wait(g_tasks[i])) {
                 const uint32_t tid = g_tasks[i].id, code = g_tasks[i].exit_code;
+                t->child_cpu_ticks += g_tasks[i].cpu_ticks + g_tasks[i].child_cpu_ticks;
                 reap_task(g_tasks[i]);
                 return static_cast<int32_t>((tid << 16) | (code & 0xFFFFu));
             }
@@ -5852,10 +5857,12 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrAgain;
         }
         const int32_t code = static_cast<int32_t>(child->exit_code);
+        const uint32_t ticks = child->cpu_ticks + child->child_cpu_ticks;
         if ((sqe.op_flags & abi::kWaitCpuTicks) &&
-            !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &child->cpu_ticks, sizeof(child->cpu_ticks))) {
+            !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ticks, sizeof(ticks))) {
             return abi::kErrPerm;
         }
+        t->child_cpu_ticks += ticks;
         reap_task(*child);
         return code;
     }
@@ -6563,6 +6570,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     for (size_t i = 0; i < kMaxShmObjects; ++i) { t.shm_vas[i] = 0; t.shm_map_pages[i] = 0; }
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
@@ -6704,6 +6712,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
         }
     }
     child.cpu_ticks = 0;
+    child.child_cpu_ticks = 0;
     child.switches = 0;
     child.nice = parent->nice;
     child.time_slice = slice_for_nice(child.nice);
@@ -8087,7 +8096,8 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
                         break;
                     }
                 }
-                if (caller->state != TaskState::kRunnable) {
+                // SIGTSTP only sets the stopped flag, so test runnable() rather than the state.
+                if (!caller->runnable()) {
                     schedule_next();
                 } else if (caller->in_signal && g_hal->ctx_get_retval) {
                     return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
@@ -8524,6 +8534,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     for (size_t i = 0; i < kMaxShmObjects; ++i) { t.shm_vas[i] = 0; t.shm_map_pages[i] = 0; }
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;

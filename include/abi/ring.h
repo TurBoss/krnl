@@ -193,7 +193,7 @@ struct FbBootInfo {
     uint32_t present;
 };
 
-// kWait on a specific child can copy its CPU tick count to addr before reaping it.
+// kWait on a specific child can copy its CPU ticks, including its waited-for descendants, to addr.
 inline constexpr uint32_t kWaitNoHang = 1u;
 inline constexpr uint32_t kWaitCpuTicks = 2u;
 
