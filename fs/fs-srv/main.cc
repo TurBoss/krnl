@@ -114,6 +114,7 @@ bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring); // directory listings are built in growing buffers
 
     int32_t blk_fd = abi::kErrNoEnt;
     for (int attempt = 0; attempt < 50; ++attempt) {
