@@ -599,3 +599,65 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 
 
 
+
+## 30. Programmable Pipe ABI, GPU Feature Levels, libGL GLSL & NVIDIA Fermi (`nv-fermi`)
+
+### 30.1 Feature levels (`include/abi/drm.h`: `PipeLevel`, `kPipeFeat*`, `PipeCaps`)
+The generic GL/VK layers stay vendor neutral: they ask gpu-srv what the executing backend provides
+(`DrmOp::kPipeCaps`, 128-byte `PipeCaps` written to client SHM) instead of naming drivers.
+- `kNone` (0) no 3D acceleration; `kFixed` (1) fixed function only: the legacy 3D commands (0x0100+) are
+  accelerated and the pipe runs in software; `kSm2` (2) programmable fragments with static limits;
+  `kSm3` (3) vertex + fragment programs with flow control and vertex texturing; `kSm4` (4) integer ops,
+  unbounded programs, texture arrays, 8 render targets, instancing.
+- `level` is what the pipe commands provide (software fills the gap), `hw_level` what the GPU accelerates;
+  `features` (`kPipeFeatHw`, `VertexHw`, `Fallback`, `FlowControl`, `VsTexture`, `Npot`, `Tex3d`, ...) and the
+  limits (texture sizes, units, targets, attributes, varyings, constant vec4s, instruction/temp counts, point
+  size, line width; 0 = no fixed limit) refine it.
+- Drivers report through `FbDev::pipe_caps`. Without the hook gpu-srv reports the software pipeline
+  (`sw_pipe_caps`, level `kSm4`) with `hw_level` `kFixed`/`kNone` from `hw_3d_accel`.
+- Per-draw fallback: a linear-layout driver (no `pipe_tex_size`) may reject a shader; gpu-srv then keeps the
+  software program and runs that draw on the CPU over mapped VRAM (`kPipeFeatFallback`). Tiled-layout drivers
+  must accept every validated module.
+
+### 30.2 Pipe ABI (0x0200–0x0219, `kDrmCapPipe`)
+Shader modules are the serialized `gpu/core/shader` IR (`kPipeShaderCreate` inline, `kPipeShaderCreateBo` from a
+buffer for modules larger than one command stream). State is per client and persists; buffers (`kGemFlagBuffer`)
+and typed textures (`kGemFlagTexture` + `PipeFmt`, full mip chains) are GEM objects, written in order with
+draws (`kBufWrite`, `kTexWrite`). gpu-srv resolves only the bindings the bound shaders and vertex layout use, so
+stale handles on unused slots never fail a draw.
+
+### 30.3 libGL on the pipe (`gpu/gl/gl_glsl.cc`, internals shared via `gpu/gl/gl_int.h`)
+- With `kDrmCapPipe` and `PipeCaps.level >= kSm2` libGL reports GL 2.1 / GLSL 1.20; otherwise GL 1.5 on the
+  legacy commands. Without a current program every GL 1.x call keeps the legacy path, so fixed-function-only
+  hardware keeps its acceleration.
+- GLSL: `gpu/core/shader/glsl` compiles and links (one shader object per stage; a missing stage gets a
+  fixed-function stand-in). One uniform buffer (binding 0) shared by both stages, inline up to one command
+  stream, else a per-program GEM buffer bound with `kPipeBindConstBuffer`. Built-in state uniforms
+  (`gl_ModelViewProjectionMatrix`, normal matrix, lights, material, fog, point, depth range, texture matrices)
+  are recomputed per draw from the GL state; locations encode uniform index and array element.
+- Vertex data: GL buffer objects get GPU copies refreshed on change and are fetched directly when the format
+  maps to a `PipeFmt`; client arrays and other formats are converted to float and streamed (one stream buffer
+  that holds at least two draws). Draws are rebased to the lowest referenced vertex (`base_vertex`); quads,
+  quad strips and polygons become triangle lists keeping GL's provoking vertex.
+- Textures keep the legacy BO for the fixed-function path and a typed B8G8R8A8 copy with a full mip chain for
+  programs; render-to-texture is copied to the typed copy with `kPipeBlit` when the FBO is unbound.
+- GL conventions: viewport `{x, fb_h - y_gl, w, -h}`, scissor flipped to top-left, `kPipeRsFragCoordLowerLeft`,
+  GL CCW = `kPipeRsFrontCcw`, clip z in [-w, w], last-vertex provoking.
+- Host test `tmp/gl-glsl-test` runs gl_glsl.cc through gpu-srv's decoder (`pipe_srv.cc`) and the software
+  pipeline: objects/logs, uniforms, client arrays, VBO/IBO, primitive conversion, textures, built-ins,
+  immediate mode, depth, scissored clears, colour mask, points.
+
+### 30.4 NVIDIA Fermi (`gpu/drivers/nv-fermi`, `nv-common`)
+GF100-class driver from the PS3 RSX / nouveau reference notes: VM, FIFO channel, GR context, 2D/M2MF
+acceleration and the pipe hooks with the SM20 backend (`cg/`: instruction selection, register allocation,
+emission; cross-checked with `envydis`). Reports `kSm4` with Mesa nvc0 limits. Hardware notes:
+`docs/nv-fermi-vm-fifo.md` (VM, channels, FIFO), `docs/nv-fermi-gr.md` (PGRAPH context, firmware),
+`docs/nv-fermi-3d.md` (2D/M2MF/3D methods, SM20 encodings). Not yet verified on hardware:
+QUADOP lane order for manual TXD, conversion saturation, TXQ layouts, linear colour + block-linear zeta,
+viewport Y, same-handle 2D blit overlap, the 0x100c10 flush page.
+
+### 30.5 Pending
+- libvk still uses the legacy commands; the SPIR-V frontend (`gpu/core/shader/spirv*`) and TGSI backend
+  (`tgsi.cc`, for virtio-gpu/virgl pipe hooks) are built and tested on the host but not yet wired to it.
+- 32-bit PowerPC without `fsqrt` (G3/G4) uses the exactly rounded software `fmath::sqrt`; 64-bit
+  integer to float conversions go through `fmath::i64f` on 32-bit targets (no runtime helpers).
