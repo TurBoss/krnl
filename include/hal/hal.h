@@ -104,6 +104,7 @@ struct BootInfo {
     uint32_t acpi_aml_nodes = 0;   // Number of AML namespace objects parsed in DSDT
     uint32_t acpi_prt_count = 0;   // Number of PCI _PRT routing entries parsed in DSDT
     const char* cmdline = nullptr; // Bootloader kernel command line (or nullptr)
+    uint32_t acpi_bsp_apic_id = 0; // BSP hardware Local APIC ID for MSI/IOAPIC routing
 };
 
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.

@@ -403,7 +403,7 @@ NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!idon) return nullptr;
 
     // 6. Claim PCI IRQ (if available) and start the controller (clear IDON, set STRT and IENA).
-    if (pinfo.irq > 0 && pinfo.irq < 32u) {
+    if (pinfo.irq > 0 && pinfo.irq < 128u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102)) == 0) {
             d.base.irq_id = pinfo.irq;
             d.irq_claimed = true;

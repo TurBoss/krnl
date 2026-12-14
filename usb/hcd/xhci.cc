@@ -658,7 +658,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(g_xhci.rt_base + 0x20u, 3u); // IMAN.IP clear + IMAN.IE = 1
 
     // Claim PCI IRQ for interrupt-driven completions if available
-    if (pinfo.irq > 0 && pinfo.irq < 32u) {
+    if (pinfo.irq > 0 && pinfo.irq < 128u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 214)) == 0) {
             g_xhci.irq_id = pinfo.irq;
         }

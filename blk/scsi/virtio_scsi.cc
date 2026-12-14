@@ -313,7 +313,7 @@ BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w16(d.cfg + 0x1C, 1u); // queue_enable = 1
     w8(d.cfg + 0x14, 1u | 2u | 8u | 4u); // DRIVER_OK
 
-    if (pinfo.irq > 0u && pinfo.irq < 32u) {
+    if (pinfo.irq > 0u && pinfo.irq < 128u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 127)) == 0) {
             d.irq_id = pinfo.irq;
         }
