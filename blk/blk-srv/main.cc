@@ -538,8 +538,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             pos = usr::append_str(ctxt, pos, dev1->name ? dev1->name : "disk");
                         }
                         ctxt[pos++] = '\n';
-                        const size_t n = (pos < msg.len) ? pos : msg.len;
-                        for (size_t k = 0; k < n; ++k) dst[msg.shm_offset + k] = ctxt[k];
+                        // Honour the read offset, so readers reach EOF.
+                        const size_t off = msg.file_offset < pos ? static_cast<size_t>(msg.file_offset) : pos;
+                        const size_t n = (pos - off < msg.len) ? pos - off : msg.len;
+                        for (size_t k = 0; k < n; ++k) dst[msg.shm_offset + k] = ctxt[off + k];
                         if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                         reply_code = static_cast<int32_t>(n);
                     } else {

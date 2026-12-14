@@ -897,8 +897,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 st[pos++] = kHex[(p >> 4) & 0xFu];
                                 st[pos++] = kHex[p & 0xFu];
                             }
-                            const size_t n = pos < msg.len ? pos : msg.len;
-                            for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[i];
+                            const size_t off = msg.file_offset < pos ? static_cast<size_t>(msg.file_offset) : pos;
+                            const size_t n = pos - off < msg.len ? pos - off : msg.len;
+                            for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[off + i];
                             if (n < msg.len) base[msg.shm_offset + n] = '\0';
                             reply_status = static_cast<uint32_t>(n);
                         }
