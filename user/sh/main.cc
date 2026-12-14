@@ -4452,10 +4452,16 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
 bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWords& words,
                         char (&source)[241], size_t& source_len) {
     if (cmd_eq(words.words[0], "echo")) {
-        for (size_t i = 1; i < words.count; ++i) {
-            if (i > 1) source[source_len++] = ' ';
-            source_len = usr::append_str(source, source_len, words.words[i]);
+        // Like echo: words separated by spaces and a final newline unless -n is given.
+        const bool newline = !(words.count > 1 && cmd_eq(words.words[1], "-n"));
+        const size_t cap = sizeof(source) - (newline ? 2u : 1u);
+        const size_t first = newline ? 1u : 2u;
+        for (size_t i = first; i < words.count; ++i) {
+            if (i > first && source_len < cap) source[source_len++] = ' ';
+            for (const char* c = words.words[i]; *c && source_len < cap; ++c) source[source_len++] = *c;
         }
+        if (newline) source[source_len++] = '\n';
+        source[source_len] = '\0';
         return true;
     }
     if (!cmd_eq(words.words[0], "cat") || words.count != 2) return false;
