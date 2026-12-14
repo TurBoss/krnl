@@ -1047,6 +1047,7 @@ GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_interp.o $
 	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o
 GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o
 
+$(USER_DIR)/gpu_shader_spirv.o: $(wildcard gpu/core/shader/spirv/*)
 $(USER_DIR)/gpu_shader_%.o: gpu/core/shader/%.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
@@ -1214,11 +1215,11 @@ $(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h 
 USER_GL_LIB  := build/$(ARCH)/libGL.a
 USER_SDL_LIB := build/$(ARCH)/libSDL.a
 
-$(USER_DIR)/gl_ctx.o: gpu/gl/gl_ctx.cc gpu/gl/gl.h gpu/core/ir/ir.h gpu/core/util/sw_tnl.h gpu/core/state.h include/abi/drm.h include/abi/endian.h user/common/math.h user/common/ring_client.h
+$(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_glsl.o: $(USER_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_int.h $(GPU_CORE_HDRS) user/common/math.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gpu_ir_ff.o $(USER_DIR)/gpu_ir_opt.o $(USER_DIR)/gpu_ir_tgsi.o $(USER_DIR)/gpu_sw_tnl.o $(GLSL_OBJS) $(USER_DIR)/gpu_shader_ir.o
+$(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gpu_sw_tnl.o $(GLSL_OBJS) $(USER_DIR)/gpu_shader_ir.o
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 

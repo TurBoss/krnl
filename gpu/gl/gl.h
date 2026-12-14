@@ -577,20 +577,134 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count);
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices);
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices);
 
-// Shaders & Programs (GL 2.0 / GLSL -> GfxIr -> TGSI)
+// Shaders & Programs (GL 2.0 / 2.1, GLSL 1.10 / 1.20 on the programmable pipeline)
+#ifndef GL_COMPILE_STATUS
+#define GL_SHADING_LANGUAGE_VERSION           0x8B8C
 #define GL_COMPILE_STATUS                     0x8B81
 #define GL_LINK_STATUS                        0x8B82
+#define GL_VALIDATE_STATUS                    0x8B83
+#define GL_INFO_LOG_LENGTH                    0x8B84
+#define GL_ATTACHED_SHADERS                   0x8B85
+#define GL_ACTIVE_UNIFORMS                    0x8B86
+#define GL_ACTIVE_UNIFORM_MAX_LENGTH          0x8B87
+#define GL_SHADER_SOURCE_LENGTH               0x8B88
+#define GL_ACTIVE_ATTRIBUTES                  0x8B89
+#define GL_ACTIVE_ATTRIBUTE_MAX_LENGTH        0x8B8A
+#define GL_SHADER_TYPE                        0x8B4F
+#define GL_DELETE_STATUS                      0x8B80
+#define GL_CURRENT_PROGRAM                    0x8B8D
+#define GL_MAX_VERTEX_ATTRIBS                 0x8869
+#define GL_MAX_TEXTURE_IMAGE_UNITS            0x8872
+#define GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS     0x8B4C
+#define GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS   0x8B4D
+#define GL_MAX_VERTEX_UNIFORM_COMPONENTS      0x8B4A
+#define GL_MAX_FRAGMENT_UNIFORM_COMPONENTS    0x8B49
+#define GL_MAX_VARYING_FLOATS                 0x8B4B
+#define GL_MAX_DRAW_BUFFERS                   0x8824
+#define GL_MAX_TEXTURE_COORDS                 0x8871
+#define GL_VERTEX_PROGRAM_POINT_SIZE          0x8642
+#define GL_VERTEX_PROGRAM_TWO_SIDE            0x8643
+#define GL_VERTEX_ATTRIB_ARRAY_ENABLED        0x8622
+#define GL_VERTEX_ATTRIB_ARRAY_SIZE           0x8623
+#define GL_VERTEX_ATTRIB_ARRAY_STRIDE         0x8624
+#define GL_VERTEX_ATTRIB_ARRAY_TYPE           0x8625
+#define GL_CURRENT_VERTEX_ATTRIB              0x8626
+#define GL_VERTEX_ATTRIB_ARRAY_NORMALIZED     0x886A
+#define GL_VERTEX_ATTRIB_ARRAY_POINTER        0x8645
+#define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
+#define GL_FLOAT_VEC2                         0x8B50
+#define GL_FLOAT_VEC3                         0x8B51
+#define GL_FLOAT_VEC4                         0x8B52
+#define GL_INT_VEC2                           0x8B53
+#define GL_INT_VEC3                           0x8B54
+#define GL_INT_VEC4                           0x8B55
+#define GL_BOOL                               0x8B56
+#define GL_BOOL_VEC2                          0x8B57
+#define GL_BOOL_VEC3                          0x8B58
+#define GL_BOOL_VEC4                          0x8B59
+#define GL_FLOAT_MAT2                         0x8B5A
+#define GL_FLOAT_MAT3                         0x8B5B
+#define GL_FLOAT_MAT4                         0x8B5C
+#define GL_SAMPLER_1D                         0x8B5D
+#define GL_SAMPLER_2D                         0x8B5E
+#define GL_SAMPLER_3D                         0x8B5F
+#define GL_SAMPLER_CUBE                       0x8B60
+#define GL_SAMPLER_1D_SHADOW                  0x8B61
+#define GL_SAMPLER_2D_SHADOW                  0x8B62
+#define GL_FLOAT_MAT2x3                       0x8B65
+#define GL_FLOAT_MAT2x4                       0x8B66
+#define GL_FLOAT_MAT3x2                       0x8B67
+#define GL_FLOAT_MAT3x4                       0x8B68
+#define GL_FLOAT_MAT4x2                       0x8B69
+#define GL_FLOAT_MAT4x3                       0x8B6A
+#endif
 GLuint glCreateShader(GLenum type);
 void   glShaderSource(GLuint shader, GLsizei count, const GLchar* const* strings, const GLint* lengths);
 void   glCompileShader(GLuint shader);
 void   glDeleteShader(GLuint shader);
+GLboolean glIsShader(GLuint shader);
 void   glGetShaderiv(GLuint shader, GLenum pname, GLint* params);
+void   glGetShaderInfoLog(GLuint shader, GLsizei bufsize, GLsizei* length, GLchar* log);
+void   glGetShaderSource(GLuint shader, GLsizei bufsize, GLsizei* length, GLchar* source);
 GLuint glCreateProgram(void);
 void   glAttachShader(GLuint program, GLuint shader);
+void   glDetachShader(GLuint program, GLuint shader);
 void   glLinkProgram(GLuint program);
 void   glUseProgram(GLuint program);
+void   glValidateProgram(GLuint program);
 void   glDeleteProgram(GLuint program);
+GLboolean glIsProgram(GLuint program);
 void   glGetProgramiv(GLuint program, GLenum pname, GLint* params);
+void   glGetProgramInfoLog(GLuint program, GLsizei bufsize, GLsizei* length, GLchar* log);
+void   glGetAttachedShaders(GLuint program, GLsizei maxcount, GLsizei* count, GLuint* shaders);
+void   glBindAttribLocation(GLuint program, GLuint index, const GLchar* name);
+GLint  glGetAttribLocation(GLuint program, const GLchar* name);
+void   glGetActiveAttrib(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLint* size, GLenum* type,
+                         GLchar* name);
+GLint  glGetUniformLocation(GLuint program, const GLchar* name);
+void   glGetActiveUniform(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLint* size, GLenum* type,
+                          GLchar* name);
+void   glGetUniformfv(GLuint program, GLint location, GLfloat* params);
+void   glGetUniformiv(GLuint program, GLint location, GLint* params);
+void   glUniform1f(GLint location, GLfloat v0);
+void   glUniform2f(GLint location, GLfloat v0, GLfloat v1);
+void   glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2);
+void   glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3);
+void   glUniform1i(GLint location, GLint v0);
+void   glUniform2i(GLint location, GLint v0, GLint v1);
+void   glUniform3i(GLint location, GLint v0, GLint v1, GLint v2);
+void   glUniform4i(GLint location, GLint v0, GLint v1, GLint v2, GLint v3);
+void   glUniform1fv(GLint location, GLsizei count, const GLfloat* value);
+void   glUniform2fv(GLint location, GLsizei count, const GLfloat* value);
+void   glUniform3fv(GLint location, GLsizei count, const GLfloat* value);
+void   glUniform4fv(GLint location, GLsizei count, const GLfloat* value);
+void   glUniform1iv(GLint location, GLsizei count, const GLint* value);
+void   glUniform2iv(GLint location, GLsizei count, const GLint* value);
+void   glUniform3iv(GLint location, GLsizei count, const GLint* value);
+void   glUniform4iv(GLint location, GLsizei count, const GLint* value);
+void   glUniformMatrix2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+void   glUniformMatrix3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+void   glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+void   glUniformMatrix2x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+void   glUniformMatrix3x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+void   glUniformMatrix2x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+void   glUniformMatrix4x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+void   glUniformMatrix3x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+void   glUniformMatrix4x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+void   glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
+                             const GLvoid* pointer);
+void   glEnableVertexAttribArray(GLuint index);
+void   glDisableVertexAttribArray(GLuint index);
+void   glVertexAttrib1f(GLuint index, GLfloat x);
+void   glVertexAttrib2f(GLuint index, GLfloat x, GLfloat y);
+void   glVertexAttrib3f(GLuint index, GLfloat x, GLfloat y, GLfloat z);
+void   glVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+void   glVertexAttrib1fv(GLuint index, const GLfloat* v);
+void   glVertexAttrib2fv(GLuint index, const GLfloat* v);
+void   glVertexAttrib3fv(GLuint index, const GLfloat* v);
+void   glVertexAttrib4fv(GLuint index, const GLfloat* v);
+void   glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params);
+void   glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params);
 
 // Framebuffer Objects (GL_EXT_framebuffer_object / GL 3.0)
 #define GL_FRAMEBUFFER                        0x8D40

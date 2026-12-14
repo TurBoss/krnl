@@ -21,6 +21,7 @@ enum class DrmOp : uint32_t {
     kPageFlip     = 5, // Flip / damage-present GEM handle to hardware scanout
     kCsSubmit     = 6, // Submit packed 2D/3D GPU command stream buffer
     kReadPixels   = 7, // Read rectangle of XRGB8888 pixels from GEM BO / scanout into client SHM
+    kPipeCaps     = 8, // Write PipeCaps to client SHM (cs_shm_id, cs_shm_off) when kDrmCapPipe is set
 };
 
 // Capability bits reported in DrmResp::caps
@@ -197,9 +198,52 @@ enum class GpuCmdOp : uint16_t {
     kPipeCopyBuffer     = 0x0217, // [hdr, dst_handle, dst_off, src_handle, src_off, nbytes]
     kPipeBlit           = 0x0218, // [hdr, dst_handle, dst_level, dst_layer, dx, dy, dw, dh, src_handle, src_level,
                                   //  src_layer, sx, sy, sw, sh, filter (PipeFilter)] color surfaces, scaled + converted
+    kPipeShaderCreateBo = 0x0219, // [hdr, id, handle, offset, nbytes] wire module read from a buffer (large modules)
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
+
+// GPU generations by what the hardware accelerates (cumulative). The pipe commands always run at the
+// level PipeCaps reports for the executing backend; hw_level tells clients what is fast.
+enum class PipeLevel : uint32_t {
+    kNone  = 0, // no 3D acceleration
+    kFixed = 1, // fixed function only: legacy 3D commands (0x0100+) are accelerated, pipe runs in software
+    kSm2   = 2, // programmable fragments with static limits, vertex stage may be software (i915, R300)
+    kSm3   = 3, // vertex + fragment programs with flow control and vertex texturing (R500, NV40)
+    kSm4   = 4, // integer ops, unbounded programs, texture arrays, 8 render targets, instancing (Fermi, GCN)
+};
+
+constexpr uint32_t kPipeFeatHw           = 1u << 0;  // draws execute on the GPU
+constexpr uint32_t kPipeFeatVertexHw     = 1u << 1;  // vertex programs execute on the GPU (else gpu-srv runs them)
+constexpr uint32_t kPipeFeatFallback     = 1u << 2;  // shaders beyond the hardware limits run in software, not fail
+constexpr uint32_t kPipeFeatFlowControl  = 1u << 3;  // dynamic branches and loops
+constexpr uint32_t kPipeFeatVsTexture    = 1u << 4;
+constexpr uint32_t kPipeFeatInteger      = 1u << 5;
+constexpr uint32_t kPipeFeatNpot         = 1u << 6;  // non-power-of-two textures with mipmaps and repeat
+constexpr uint32_t kPipeFeatTex3d        = 1u << 7;
+constexpr uint32_t kPipeFeatTexCube      = 1u << 8;
+constexpr uint32_t kPipeFeatTexArray     = 1u << 9;
+constexpr uint32_t kPipeFeatTexFloat     = 1u << 10; // filterable half/float textures
+constexpr uint32_t kPipeFeatRtFloat      = 1u << 11; // half/float render targets with blending
+constexpr uint32_t kPipeFeatTexCompressed= 1u << 12; // BC1-3
+constexpr uint32_t kPipeFeatInstancing   = 1u << 13;
+constexpr uint32_t kPipeFeatIndepBlend   = 1u << 14; // per render target blend state
+constexpr uint32_t kPipeFeatDepthClamp   = 1u << 15;
+constexpr uint32_t kPipeFeatShadow       = 1u << 16; // depth compare sampling
+
+// Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
+struct PipeCaps {
+    uint32_t size;      // sizeof(PipeCaps) as written by the server
+    uint32_t level;     // PipeLevel the pipe commands provide
+    uint32_t hw_level;  // PipeLevel the GPU accelerates
+    uint32_t features;  // kPipeFeat*
+    uint32_t max_tex_size, max_tex3d_size, max_cube_size, max_layers;
+    uint32_t max_fs_units, max_vs_units, max_targets, max_attribs, max_varyings, max_cbuf_vec4s;
+    uint32_t max_vs_insts, max_fs_insts, max_temps;
+    uint32_t max_point_size, max_line_width;
+    uint32_t reserved[13];
+};
+static_assert(sizeof(PipeCaps) == 128);
 
 // Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).
 enum class PipeFmt : uint32_t {

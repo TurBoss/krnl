@@ -9,7 +9,7 @@
 #include "core/vec.h"
 
 // Method encodings follow Mesa src/gallium/drivers/nouveau/nvc0 (nvc0_state_validate.c, nvc0_state.c,
-// nvc0_vbo.c, nvc0_tex.c, nvc0_miptree.c, nvc0_transfer.c) as summarized in tmp/nv-fermi-spec-3d.md.
+// nvc0_vbo.c, nvc0_tex.c, nvc0_miptree.c, nvc0_transfer.c) as summarized in docs/nv-fermi-3d.md.
 namespace fb::nvf {
 
 namespace P = gpu::pipe;
@@ -1021,8 +1021,23 @@ void pipe_forget(Device& d, const Program* p) {
     if (c.last.vs == handle(const_cast<Program*>(p)) || c.last.fs == handle(const_cast<Program*>(p))) c.valid = false;
 }
 
+// GF100 limits as Mesa's nvc0_screen reports them; units are bounded by TEX_LIMITS (16 per stage).
+void pipe_caps(FbDev*, abi::PipeCaps& c) {
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
+    c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
+                 abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
+                 abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+    c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
+    c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
+    c.max_varyings = 0x1f0 / 16, c.max_cbuf_vec4s = kCbMax / 16;
+    c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to local memory
+    c.max_point_size = fu(63.0f), c.max_line_width = fu(10.0f);
+}
+
 void pipe_hook(Device& d) {
     FbDev& b = d.base;
+    b.pipe_caps = pipe_caps;
     b.pipe_shader_create = [](FbDev* self, const gpu::shader::Module& ir) {
         return handle(program_create(dev(self), ir));
     };

@@ -1,0 +1,94 @@
+// SPIR-V (Vulkan 1.0 graphics shaders) to shader IR frontend
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/shader/ir.h"
+
+// Resource mapping convention (see SpirvResolver for overrides):
+// - Push constants live in IR constant buffer 0, byte offset 0 = c[0][0].x.
+// - Uniform buffers: default IR cbuf binding = 1 + rank of the (set, binding, array element) among the
+//   uniform blocks the entry point uses, sorted by set, then binding, then element (at most 15).
+// - Combined image samplers: default IR unit = rank of the (set, binding, element) among the combined image
+//   samplers the entry point uses (same sort order). A dynamically indexed array uses one unit per element.
+// - Separate images and samplers: every distinct (image element, sampler element) pair the shader samples
+//   with, and every image element fetched or queried without a sampler, gets the next free unit after the
+//   combined ones, in order of first use. Each unit is listed in SpirvReflection::textures; libvk binds the
+//   image view of image_* together with the sampler state of sampler_* (nearest filtering when none).
+// - Numbering is per module and stage: libvk maps descriptors through the reflection of each stage.
+// - Location based varyings and vertex attributes map to Sem::kGeneric with index = Location (+ slot for
+//   matrices / arrays); fragment outputs map to Sem::kColor with index = Location.
+namespace gpu::shader {
+
+constexpr uint32_t kNoBinding = 0xffffffffu;
+
+// VkSpecializationMapEntry equivalent; size must be 4 (or 1 for booleans).
+struct SpecEntry {
+    uint32_t id, offset, size;
+};
+
+struct TexBinding {
+    uint8_t unit = 0;
+    TexTarget target = TexTarget::k2D;
+    TexRet ret = TexRet::kFloat;
+    bool combined = false; // image and sampler from one combined image sampler descriptor
+    uint32_t image_set = 0, image_binding = 0, image_index = 0;
+    uint32_t sampler_set = kNoBinding, sampler_binding = kNoBinding, sampler_index = 0; // separate samplers only
+};
+
+struct UboBinding {
+    uint32_t set = 0, binding = 0, index = 0; // index = element of an array of blocks
+    uint16_t cbuf = 0;                         // IR constant buffer binding
+    uint32_t size = 0;                         // bytes covered by the block layout
+};
+
+enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool };
+
+struct IoBinding {
+    uint32_t location = kNoBinding; // kNoBinding for built-ins
+    uint32_t builtin = kNoBinding;  // SPIR-V BuiltIn
+    uint8_t component = 0, comps = 4;
+    BaseType type = BaseType::kFloat;
+    uint32_t reg = 0; // index into Module::inputs / Module::outputs
+};
+
+struct SpirvReflection {
+    Stage stage = Stage::kVertex;
+    Vec<IoBinding> inputs, outputs;
+    Vec<UboBinding> ubos;
+    Vec<TexBinding> textures;
+    uint32_t push_constant_size = 0; // bytes used in cbuf 0
+    uint32_t clip_distances = 0;     // clip distance components written
+    bool origin_upper_left = true, pixel_center_integer = false;
+    bool early_fragment_tests = false, depth_replacing = false, uses_discard = false;
+};
+
+// Optional caller mapping; a callback returning < 0 fails the compile.
+struct SpirvResolver {
+    void* ctx = nullptr;
+    int (*ubo)(void* ctx, uint32_t set, uint32_t binding, uint32_t index) = nullptr; // -> cbuf 1..15
+    int (*texture)(void* ctx, const TexBinding& key) = nullptr;                      // -> unit 0..31
+};
+
+struct SpirvOptions {
+    Stage stage = Stage::kVertex;
+    const char* entry = "main"; // nullptr: first entry point of the stage
+    const SpecEntry* spec = nullptr;
+    uint32_t spec_count = 0;
+    const void* spec_data = nullptr;
+    size_t spec_size = 0;
+    const SpirvResolver* resolver = nullptr;
+};
+
+struct SpirvError {
+    const char* msg = nullptr;
+    uint32_t word = 0;   // word offset of the offending instruction
+    uint32_t opcode = 0; // its opcode, or a detail value
+};
+
+// Translates one entry point. Input is untrusted: malformed modules fail with an error, never crash.
+bool spirv_to_ir(const uint32_t* words, size_t count, const SpirvOptions& opt, Module& out,
+                 SpirvReflection* refl = nullptr, SpirvError* err = nullptr);
+
+} // namespace gpu::shader

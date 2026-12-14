@@ -52,6 +52,7 @@ float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : (v > hi ? h
 
 struct PipeClient {
     pipe::State st;
+    bool sw_draw = false; // resolved draw runs in software on mapped VRAM (shader beyond the hardware)
     Vec<ShaderObj> shaders;
     uint32_t vs_id = 0, fs_id = 0;
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
@@ -81,6 +82,17 @@ ShaderObj* find_shader(PipeClient& pc, uint32_t id) {
 }
 
 bool hw_mode(const fb::FbDev* dev) { return dev->pipe_draw != nullptr; }
+
+// Software can stand in for the GPU per draw only when the driver keeps textures in linear layouts.
+bool sw_fallback(const fb::FbDev* dev) {
+    return hw_mode(dev) && !dev->pipe_tex_size && dev->pixels && g_sw_backend.shader_create && g_sw_backend.draw;
+}
+
+// Memory base and extent of Mem ranges as the software backend addresses them.
+uint8_t* sw_base(const fb::FbDev* dev) {
+    return hw_mode(dev) ? reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels)) : nullptr;
+}
+uint64_t sw_extent(const fb::FbDev* dev) { return hw_mode(dev) ? dev->vram_bytes : ~uint64_t{0}; }
 
 // Memory range of a BO in the addressing the executing backend uses.
 bool bo_mem(const fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t size, pipe::Mem& m) {
@@ -134,7 +146,7 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
 }
 
 // Re-resolves every bound handle; objects may have been closed since binding.
-int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw) {
+int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool indexed = false) {
     pipe::State& st = pc.st;
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!surface(dev, pid, pc.color_h[i], false, pc.color_level[i], pc.color_layer[i], st.color[i]))
@@ -147,15 +159,18 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw) {
     ShaderObj* vs = pc.vs_id ? find_shader(pc, pc.vs_id) : nullptr;
     ShaderObj* fs = pc.fs_id ? find_shader(pc, pc.fs_id) : nullptr;
     if (!vs || (pc.fs_id && !fs)) return abi::kErrInval;
-    // The backend's compiled handle: driver program in hardware mode, software program otherwise.
-    auto handle = [&](ShaderObj* s) { return s ? (hw_mode(dev) ? s->hw : static_cast<pipe::Shader*>(s->sw)) : nullptr; };
+    // Driver programs when every bound shader has one, otherwise the software programs.
+    pc.sw_draw = !hw_mode(dev) || !vs->hw || (fs && !fs->hw);
+    auto handle = [&](ShaderObj* s) { return s ? (pc.sw_draw ? static_cast<pipe::Shader*>(s->sw) : s->hw) : nullptr; };
     st.vs = handle(vs), st.vs_ir = vs->ir;
     st.fs = handle(fs), st.fs_ir = fs ? fs->ir : nullptr;
 
+    uint32_t vb_used = 0;
+    for (uint32_t i = 0; i < st.nattrib; ++i) vb_used |= 1u << st.attrib[i].slot;
     for (uint32_t i = 0; i < pipe::kMaxVertexBuffers; ++i) {
         const VbBind& b = pc.vb[i];
         st.vb[i] = {};
-        if (b.handle == kPipeNone) continue;
+        if (b.handle == kPipeNone || !(vb_used >> i & 1u)) continue;
         BoView v;
         if (!bo_view(dev, b.handle, pid, v) || b.offset > v.size ||
             !bo_mem(dev, v, b.offset, v.size - b.offset, st.vb[i].mem))
@@ -163,18 +178,30 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw) {
         st.vb[i].stride = b.stride, st.vb[i].divisor = b.divisor;
     }
     st.ib = {};
-    if (pc.ib.handle != kPipeNone) {
+    if (indexed) {
         BoView v;
         if (!bo_view(dev, pc.ib.handle, pid, v) || pc.ib.offset > v.size ||
             !bo_mem(dev, v, pc.ib.offset, v.size - pc.ib.offset, st.ib.mem))
             return abi::kErrInval;
         st.ib.index_bytes = pc.ib.bytes, st.ib.restart = pc.ib.restart != 0, st.ib.restart_index = pc.ib.restart_index;
     }
+    // Only bindings the shaders declare are resolved; stale handles on unused slots are not errors.
+    uint32_t cb_used[pipe::kStages]{};
+    uint64_t tex_used[pipe::kStages]{};
+    for (uint32_t s = 0; s < pipe::kStages; ++s) {
+        const shader::Module* m = s ? st.fs_ir : st.vs_ir;
+        if (!m) continue;
+        for (const shader::ConstBuf& c : m->cbufs)
+            if (c.binding < pipe::kMaxCbufs) cb_used[s] |= 1u << c.binding;
+        for (const shader::Sampler& sm : m->samplers)
+            if (sm.unit < pipe::kMaxUnits) tex_used[s] |= uint64_t{1} << sm.unit;
+    }
     for (uint32_t s = 0; s < pipe::kStages; ++s)
         for (uint32_t b = 0; b < pipe::kMaxCbufs; ++b) {
             pipe::CBuf& c = st.cb[s][b];
             c = {};
             const CbBind& cb = pc.cb[s][b];
+            if (!(cb_used[s] >> b & 1u)) continue;
             if (cb.handle != kPipeNone) {
                 BoView v;
                 if (!bo_view(dev, cb.handle, pid, v) || !bo_mem(dev, v, cb.offset, cb.size, c.mem)) return abi::kErrInval;
@@ -189,7 +216,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw) {
             pipe::TexBinding& tb = st.tex[s][u];
             const TexBind& b = pc.tex[s][u];
             tb.tex = {};
-            if (b.handle == kPipeNone) continue;
+            if (b.handle == kPipeNone || !(tex_used[s] >> u & 1u)) continue;
             BoView v;
             if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone ||
                 b.target != static_cast<uint32_t>(v.tex.target) || !bo_mem(dev, v, 0, v.size, tb.tex.mem))
@@ -204,20 +231,20 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw) {
     return 0;
 }
 
-int32_t shader_create(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint32_t words) {
-    const uint32_t id = abi::rd_le32(cmd + 4), nbytes = abi::rd_le32(cmd + 8);
-    if (!id || nbytes > (words - 3u) * 4u) return abi::kErrInval;
+int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t* wire, uint32_t nbytes) {
+    if (!id) return abi::kErrInval;
     ShaderObj obj;
     obj.id = id;
     obj.ir = make<shader::Module>();
     if (!obj.ir) return abi::kErrNoMem;
-    if (!shader::deserialize(cmd + 12, nbytes, *obj.ir)) {
+    if (!shader::deserialize(wire, nbytes, *obj.ir)) {
         shader_free(dev, obj);
         return abi::kErrInval;
     }
     if (hw_mode(dev)) {
         obj.hw = dev->pipe_shader_create ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
-        if (!obj.hw) return shader_free(dev, obj), abi::kErrNotImpl;
+        if (!obj.hw && sw_fallback(dev)) obj.sw = g_sw_backend.shader_create(*obj.ir);
+        if (!obj.hw && !obj.sw) return shader_free(dev, obj), abi::kErrNotImpl;
     } else if (g_sw_backend.shader_create) {
         obj.sw = g_sw_backend.shader_create(*obj.ir);
         if (!obj.sw) return shader_free(dev, obj), abi::kErrNoMem;
@@ -325,18 +352,20 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
                                                                                         : abi::kErrInval;
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    return g_sw_backend.blit(ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter)) ? 0 : abi::kErrInval;
+    return g_sw_backend.blit(sw_base(dev), sw_extent(dev), ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter))
+               ? 0
+               : abi::kErrInval;
 }
 
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw& d) {
     if (d.prim > abi::PipePrim::kTriangleFan || !d.count || !d.instances || d.instances > kMaxInstances)
         return abi::kErrInval;
     if (d.indexed && (pc.ib.handle == kPipeNone)) return abi::kErrInval;
-    if (const int32_t r = resolve(dev, pc, pid, true)) return r;
-    if (hw_mode(dev)) return dev->pipe_draw(dev, pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
+    if (const int32_t r = resolve(dev, pc, pid, true, d.indexed)) return r;
+    if (!pc.sw_draw) return dev->pipe_draw(dev, pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
     if (!g_sw_backend.draw) return abi::kErrNotImpl;
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // surfaces may be written by 2D hooks
-    return g_sw_backend.draw(pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
+    if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // surfaces may be written by the GPU
+    return g_sw_backend.draw(sw_base(dev), sw_extent(dev), pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
 }
 
 pipe::Stencil stencil(const uint8_t* p) {
@@ -359,6 +388,20 @@ void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc) {
     destroy(pc);
 }
 
+void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c) {
+    c = {};
+    if (hw_mode(dev) && dev->pipe_caps) {
+        dev->pipe_caps(dev, c);
+        c.features |= abi::kPipeFeatHw | (sw_fallback(dev) ? abi::kPipeFeatFallback : 0u);
+        c.hw_level = c.level;
+    } else {
+        if (g_sw_backend.caps) g_sw_backend.caps(c);
+        c.features &= ~(abi::kPipeFeatHw | abi::kPipeFeatFallback);
+        c.hw_level = static_cast<uint32_t>(dev->hw_3d_accel ? abi::PipeLevel::kFixed : abi::PipeLevel::kNone);
+    }
+    c.size = sizeof(c);
+}
+
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words) {
     auto arg = [&](uint32_t i) { return i < words ? abi::rd_le32(cmd + i * 4) : 0u; };
     auto argf = [&](uint32_t i) { return f32(arg(i)); };
@@ -366,7 +409,15 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     pipe::State& st = pc.st;
     const auto op = abi::gpu_cmd_op(abi::rd_le32(cmd));
     switch (op) {
-    case GpuCmdOp::kPipeShaderCreate: return need(3) ? shader_create(dev, pc, cmd, words) : abi::kErrInval;
+    case GpuCmdOp::kPipeShaderCreate:
+        return need(3) && arg(2) <= (words - 3u) * 4u ? shader_create(dev, pc, arg(1), cmd + 12, arg(2)) : abi::kErrInval;
+    case GpuCmdOp::kPipeShaderCreateBo: {
+        BoView v;
+        const uint32_t off = arg(3), n = arg(4);
+        if (!need(5) || !bo_view(dev, arg(2), pid, v) || !v.cpu || off > v.size || n > v.size - off) return abi::kErrInval;
+        if (hw_mode(dev) && v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev); // written through the GPU
+        return shader_create(dev, pc, arg(1), v.cpu + off, n);
+    }
     case GpuCmdOp::kPipeShaderDestroy: return need(2) ? shader_destroy(dev, pc, arg(1)) : abi::kErrInval;
     case GpuCmdOp::kPipeBindShaders: {
         if (!need(3)) return abi::kErrInval;
@@ -513,7 +564,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     }
     case GpuCmdOp::kPipeSetSampler: {
         const uint32_t stage = arg(1), unit = arg(2);
-        if (!need(20) || stage >= pipe::kStages || unit >= pipe::kMaxUnits) return abi::kErrInval;
+        if (!need(18) || stage >= pipe::kStages || unit >= pipe::kMaxUnits) return abi::kErrInval;
         constexpr uint32_t kWrap = static_cast<uint32_t>(abi::PipeWrap::kMirrorClampToEdge);
         if (arg(3) > kWrap || arg(4) > kWrap || arg(5) > kWrap || arg(6) > 1 || arg(7) > 1 || arg(8) > 2 ||
             (arg(13) != kPipeNone && arg(13) > 7))
@@ -554,7 +605,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if (hw_mode(dev) && dev->pipe_clear) return dev->pipe_clear(dev, st, c) ? 0 : abi::kErrInval;
         if (hw_mode(dev) || !g_sw_backend.clear) return abi::kErrNotImpl;
         if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
-        return g_sw_backend.clear(st, c) ? 0 : abi::kErrInval;
+        return g_sw_backend.clear(sw_base(dev), sw_extent(dev), st, c) ? 0 : abi::kErrInval;
     }
     case GpuCmdOp::kBufWrite: {
         BoView v;
