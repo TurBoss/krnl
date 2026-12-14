@@ -271,7 +271,7 @@ EXT2_DRV_ELFS := \
 # x86 CPU temperature providers (spawned by devmgr into /ext2/drv)
 HWMON_CPU_DRVS :=
 ifneq ($(filter x86 x86_64,$(ARCH)),)
-HWMON_CPU_DRVS := coretemp-drv k10temp-drv
+HWMON_CPU_DRVS := intel-temp-drv amd-temp-drv
 EXT2_DRV_ELFS += $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf)
 endif
 
@@ -855,18 +855,21 @@ $(USER_DIR)/ext2_i2c%.elf: user/ext2bin/i2c%.cc user/ext2bin/i2c_client.h includ
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_i2c$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_i2c$*.o $(LIBC_LIB)
 
-# CPU temperature decode logic and provider runtime, coretemp and k10temp servers (x86 only)
+# CPU temperature decode logic and provider runtime, intel-temp and amd-temp servers (x86 only)
 HWMON_CPU_HDRS := hwmon/core/hwmon.h hwmon/cpu/cpu_model.h hwmon/cpu/provider.h hwmon/cpu/topology.h include/abi/hwreg.h
 HWMON_CPU_OBJS := $(USER_DIR)/hwmon_cpu_provider.o $(HWMON_OBJS)
 
-$(USER_DIR)/hwmon_cpu_%.o: hwmon/cpu/%.cc hwmon/cpu/%.h $(HWMON_CPU_HDRS) hwmon/cpu/coretemp_tables.h hwmon/cpu/k10temp_tables.h user/common/ring_client.h
+$(USER_DIR)/hwmon_cpu_%.o: hwmon/cpu/%.cc hwmon/cpu/%.h $(HWMON_CPU_HDRS) hwmon/cpu/intel_temp_tables.h hwmon/cpu/amd_temp_tables.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $@
 
-$(USER_DIR)/%-drv.elf: hwmon/drivers/%/main.cc $(USER_DIR)/hwmon_cpu_%.o $(HWMON_CPU_OBJS) $(HWMON_CPU_HDRS) $(USER_LIB) $(USER_LD)
+# Driver directories use dashes, their decode sources underscores (hwmon/cpu/intel_temp.cc).
+$(USER_DIR)/intel-temp-drv.elf: $(USER_DIR)/hwmon_cpu_intel_temp.o
+$(USER_DIR)/amd-temp-drv.elf: $(USER_DIR)/hwmon_cpu_amd_temp.o
+$(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf): $(USER_DIR)/%-drv.elf: hwmon/drivers/%/main.cc $(HWMON_CPU_OBJS) $(HWMON_CPU_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/$*-drv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*-drv.o $(USER_DIR)/hwmon_cpu_$*.o $(HWMON_CPU_OBJS) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*-drv.o $(USER_DIR)/hwmon_cpu_$(subst -,_,$*).o $(HWMON_CPU_OBJS) $(USER_LIB)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -915,7 +918,7 @@ $(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/ring_client.h include/ab
 	$(CXX) $(USER_CXXFLAGS) -c fs/hfs-srv/main.cc -o $(USER_DIR)/hfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc hwmon/cpu/k10temp_tables.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h i2c/busses/match.h i2c/busses/i801_ids.h i2c/busses/piix4_ids.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc hwmon/cpu/amd_temp_tables.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h i2c/busses/match.h i2c/busses/i801_ids.h i2c/busses/piix4_ids.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)

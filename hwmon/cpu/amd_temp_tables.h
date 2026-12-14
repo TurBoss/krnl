@@ -1,4 +1,4 @@
-// AMD k10temp PCI IDs and Tctl offsets (generated from Linux k10temp)
+// amd-temp PCI IDs and Tctl offsets (generated from Linux k10temp)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -12,9 +12,9 @@
 
 #include <stdint.h>
 
-namespace hwmon::k10temp {
+namespace hwmon::amd_temp {
 
-// Northbridge / data fabric function 3 devices k10temp binds to
+// Northbridge / data fabric function 3 devices amd-temp binds to
 struct PciId {
     uint16_t vendor;
     uint16_t device;
@@ -71,4 +71,4 @@ inline constexpr TctlOffset kTctlOffsets[] = {
     {0x17, "AMD Ryzen Threadripper 29", 27000},
 };
 
-} // namespace hwmon::k10temp
+} // namespace hwmon::amd_temp

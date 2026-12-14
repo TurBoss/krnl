@@ -1,4 +1,4 @@
-// Intel coretemp TjMax tables (generated from Linux coretemp)
+// intel-temp TjMax tables (generated from Linux coretemp)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -11,7 +11,7 @@
 
 #include <stdint.h>
 
-namespace hwmon::coretemp {
+namespace hwmon::intel_temp {
 
 // x86_vfm = family << 8 | model for Intel (intel-family.h).
 inline constexpr uint32_t kVfmCoreYonah = 0x60e;
@@ -70,4 +70,4 @@ inline constexpr TjmaxModel kTjmaxModel[] = {
     {0x69c, kAnyStepping, 105000}, // INTEL_ATOM_TREMONT_L
 };
 
-} // namespace hwmon::coretemp
+} // namespace hwmon::intel_temp

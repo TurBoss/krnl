@@ -1,4 +1,4 @@
-// AMD k10temp decode logic: Tctl/Tdie/Tccd and HTC limits (Linux k10temp.c)
+// amd-temp decode logic: Tctl/Tdie/Tccd and HTC limits (Linux k10temp.c)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,7 +6,7 @@
 
 #include "cpu/cpu_model.h"
 
-namespace hwmon::k10temp {
+namespace hwmon::amd_temp {
 
 // Northbridge function 3 / function 2 registers.
 inline constexpr uint16_t kRegHtc         = 0x64;  // F3x64 hardware thermal control
@@ -80,4 +80,4 @@ inline constexpr int32_t kMaxTemp = 70000; // temp1_max on pre-Zen
 // PCI ID match for devmgr and the driver.
 bool match_pci(uint16_t vendor, uint16_t device);
 
-} // namespace hwmon::k10temp
+} // namespace hwmon::amd_temp

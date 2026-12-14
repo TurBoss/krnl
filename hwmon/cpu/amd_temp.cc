@@ -1,11 +1,11 @@
-// AMD k10temp model configuration and erratum 319 check (port of Linux drivers/hwmon/k10temp.c)
+// amd-temp model configuration and erratum 319 check (port of Linux drivers/hwmon/k10temp.c)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "cpu/k10temp.h"
-#include "cpu/k10temp_tables.h"
+#include "cpu/amd_temp.h"
+#include "cpu/amd_temp_tables.h"
 
-namespace hwmon::k10temp {
+namespace hwmon::amd_temp {
 
 namespace {
 
@@ -74,4 +74,4 @@ bool match_pci(uint16_t vendor, uint16_t device) {
     return false;
 }
 
-} // namespace hwmon::k10temp
+} // namespace hwmon::amd_temp

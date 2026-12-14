@@ -1,11 +1,11 @@
-// Intel coretemp TjMax heuristics and target temperature (port of Linux drivers/hwmon/coretemp.c)
+// intel-temp TjMax heuristics and target temperature (port of Linux drivers/hwmon/coretemp.c)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "cpu/coretemp.h"
-#include "cpu/coretemp_tables.h"
+#include "cpu/intel_temp.h"
+#include "cpu/intel_temp_tables.h"
 
-namespace hwmon::coretemp {
+namespace hwmon::intel_temp {
 
 Tjmax adjust_tjmax(const cpu::CpuModel& m, const Access& a, uint32_t cpu) {
     Tjmax t;
@@ -85,4 +85,4 @@ int32_t get_ttarget(const Access& a, uint32_t cpu, int32_t* out_mc) {
     return 0;
 }
 
-} // namespace hwmon::coretemp
+} // namespace hwmon::intel_temp

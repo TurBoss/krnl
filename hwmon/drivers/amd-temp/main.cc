@@ -1,16 +1,16 @@
-// k10temp: AMD family 10h-1Ah processor temperature provider (/dev/hwmon/k10temp)
+// amd-temp: AMD family 10h-1Ah processor temperature provider (/dev/hwmon/amd-temp)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/hwreg.h"
-#include "cpu/k10temp.h"
+#include "cpu/amd_temp.h"
 #include "cpu/provider.h"
 #include "usr/usr.h"
 
 namespace {
 
 using namespace hwmon;
-using namespace hwmon::k10temp;
+using namespace hwmon::amd_temp;
 
 enum Kind : uint8_t { kTctl, kTdie, kTccd };
 
@@ -143,20 +143,20 @@ Node* find_nodes(uint32_t* count) {
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     cpu::init(g_rt);
     const cpu::CpuModel m = cpu::identify();
-    const bool force = cpu::param(g_rt, "k10temp.force", 0) != 0;
+    const bool force = cpu::param(g_rt, "amd-temp.force", 0) != 0;
     cpu::Line l;
     if (m.vendor != cpu::Vendor::kAmd && m.vendor != cpu::Vendor::kHygon) {
-        cpu::log(g_rt, l.s("[k10temp] not an AMD or Hygon CPU, no sensors"));
+        cpu::log(g_rt, l.s("[amd-temp] not an AMD or Hygon CPU, no sensors"));
         cpu::exit(g_rt, 0);
     }
     uint32_t count = 0;
     Node* nodes = find_nodes(&count);
     if (!nodes) {
-        cpu::log(g_rt, l.s("[k10temp] no AMD northbridge / data fabric function 3 device, no sensors"));
+        cpu::log(g_rt, l.s("[amd-temp] no AMD northbridge / data fabric function 3 device, no sensors"));
         cpu::exit(g_rt, 0);
     }
     g_cfg = configure(m);
-    l.s("[k10temp] ").s(m.brand).s(" family ").hex(m.family).s(" model ").hex(m.model).s(": ").u(count).s(" node(s), ");
+    l.s("[amd-temp] ").s(m.brand).s(" family ").hex(m.family).s(" model ").hex(m.model).s(": ").u(count).s(" node(s), ");
     cpu::log(g_rt, l.s(g_cfg.path == Path::kSmn ? "SMN" : (g_cfg.path == Path::kNbF0 ? "D0F0xBC" : "F3xA4")));
 
     Registry reg;
@@ -168,23 +168,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cpu::pci_cfg(g_rt, n.bus, n.slot, 2, kRegDct0CfgHigh, &dram);
             if (has_erratum_319(m, dram)) {
                 if (!force) {
-                    cpu::log(g_rt, l.s("[k10temp] node ").u(n.node).s(": unreliable CPU thermal sensor; monitoring disabled"));
+                    cpu::log(g_rt, l.s("[amd-temp] node ").u(n.node).s(": unreliable CPU thermal sensor; monitoring disabled"));
                     continue;
                 }
-                cpu::log(g_rt, l.s("[k10temp] node ").u(n.node).s(": unreliable CPU thermal sensor; check erratum 319"));
+                cpu::log(g_rt, l.s("[amd-temp] node ").u(n.node).s(": unreliable CPU thermal sensor; check erratum 319"));
             }
         }
         uint32_t v = 0;
         const int32_t rc = read_tempreg(n, &v);
         if (rc != 0) {
-            cpu::log(g_rt, l.s("[k10temp] node ").u(n.node).s(": temperature register not readable (").i(rc).s("), skipped"));
+            cpu::log(g_rt, l.s("[amd-temp] node ").u(n.node).s(": temperature register not readable (").i(rc).s("), skipped"));
             continue;
         }
         n.ch = static_cast<Chan*>(usr::malloc((2u + g_cfg.ccd_limit) * sizeof(Chan)));
         if (!n.ch) break;
         n.ch[n.nch++] = Chan{kTctl, 0};
         if (g_cfg.show_tdie) n.ch[n.nch++] = Chan{kTdie, 0};
-        l.s("[k10temp] node ").u(n.node).s(": Tctl ").temp(tctl(g_cfg, v));
+        l.s("[amd-temp] node ").u(n.node).s(": Tctl ").temp(tctl(g_cfg, v));
         if (g_cfg.show_tdie) l.s(", Tdie ").temp(tdie(g_cfg, v));
         // Ignore inaccessible CCDs: 0, all-ones or the valid bit clear.
         for (uint32_t k = 0; k < g_cfg.ccd_limit; ++k) {
@@ -202,14 +202,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         cpu::log(g_rt, l);
         n.dev.ops = &kOps;
         n.dev.priv = &n;
-        set_name(n.dev.chip, sizeof(n.dev.chip), "k10temp");
+        set_name(n.dev.chip, sizeof(n.dev.chip), "amd-temp");
         set_name(n.dev.bus, sizeof(n.dev.bus), "pci");
         n.dev.addr = (static_cast<uint32_t>(n.bus) << 8) | (static_cast<uint32_t>(n.slot) << 3) | 3u;
         reg.add(n.dev);
         sensors += n.nch;
     }
-    cpu::log(g_rt, l.s("[k10temp] ").u(reg.size()).s(" node(s) registered, ").u(sensors).s(" sensor(s)"));
+    cpu::log(g_rt, l.s("[amd-temp] ").u(reg.size()).s(" node(s) registered, ").u(sensors).s(" sensor(s)"));
     if (reg.size() == 0) cpu::exit(g_rt, 0);
-    static constexpr char kPath[] = "/dev/hwmon/k10temp";
+    static constexpr char kPath[] = "/dev/hwmon/amd-temp";
     cpu::serve(g_rt, kPath, reg);
 }

@@ -720,7 +720,7 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
   - No cross-server proxy yet for GPU DDC adapters.
   - Of the migrated GPU drivers only ati-radeon DDC is exercised in QEMU (`-device ati-vga`); matrox-mga, i915, i965, r300 and gcn are build-verified until tested on hardware.
 
-## 29. CPU Temperature: Intel `coretemp`, AMD `k10temp`, CPU Topology & Read-Only MSR/SMN Access
+## 29. CPU Temperature: Intel `intel-temp`, AMD `amd-temp`, CPU Topology & Read-Only MSR/SMN Access
 
 - **HAL ops** (`include/hal/hal.h`, all optional, read-only):
   - `cpu_topology(CpuTopology*)` decodes the calling CPU: hardware id, package, die, core, thread and node.
@@ -738,23 +738,23 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
   - Both require the new capability `kCapHwmon` (bit 7) or `kCapSuper`. `kCapHwmon` also allows op 4 config reads of host bridges (class 06:00); there is no write path.
   - A remote CPU is served by IPI through a per-CPU request/ack mailbox. The target answers in `on_ipi()` or while it spins on `g_kern_lock`. The caller waits with a bounded timeout (`kErrTimedOut`). Offline CPUs return `kErrNoEnt`, faults `kErrIo` (new), denied registers `kErrPerm`.
   - `/proc/cputopo`: one line per online CPU, `cpu=N hwid=0x.. package= die= core= thread= node=`, recorded at bring-up.
-- **Providers** (`hwmon/drivers/{coretemp,k10temp}`, decode logic in `hwmon/cpu/`):
-  - Both register `hwmon::Device`s with the bus-neutral provider interface and serve `/dev/hwmon/coretemp` and `/dev/hwmon/k10temp`. The `sensors` command reads them.
-  - Built for x86 and x86_64 only, installed to `/ext2/drv`. devmgr spawns them once with `kCapServer | kCapHwmon`: coretemp on GenuineIntel, k10temp when a node function 3 PCI ID from Linux's k10temp table is present. init gives devmgr `kCapHwmon`.
-  - Linux-style parameters from `/proc/cmdline`: `coretemp.tjmax=N`, `coretemp.force` (skip the CPUID DTS check, for testing the MSR path), `k10temp.force` (ignore erratum 319).
-- **coretemp** (port of Linux `coretemp.c`):
-  - Requires CPUID.06H:EAX bit 0 (DTS); the package sensor requires bit 6 (PTM). Otherwise it logs `[coretemp] no digital thermal sensor (...)` and exits.
-  - One device per die, ranked like `topology_logical_die_id()`: `coretemp-isa-NN`, `temp1` = "Package id N", `temp<core id + 2>` = "Core N". Each core is read on its lowest-numbered online CPU. A core whose status MSR is unreadable is skipped, as in Linux.
-  - TjMax: MSR 0x1A2 bits 23:16 (re-read on every access), else `coretemp.tjmax`, else `adjust_tjmax()`: host bridge table, model-name table, model/stepping table (Atom), then the Core 2 mobile/EE heuristics with MSRs 0x17 and 0xEE.
+- **Providers** (`hwmon/drivers/{intel-temp,amd-temp}`, decode logic in `hwmon/cpu/`):
+  - Both register `hwmon::Device`s with the bus-neutral provider interface and serve `/dev/hwmon/intel-temp` and `/dev/hwmon/amd-temp`. The `sensors` command reads them.
+  - Built for x86 and x86_64 only, installed to `/ext2/drv`. devmgr spawns them once with `kCapServer | kCapHwmon`: intel-temp on GenuineIntel, amd-temp when a node function 3 PCI ID from Linux's amd-temp table is present. init gives devmgr `kCapHwmon`.
+  - Parameters from `/proc/cmdline`: `intel-temp.tjmax=N`, `intel-temp.force` (skip the CPUID DTS check, for testing the MSR path), `amd-temp.force` (ignore erratum 319).
+- **intel-temp** (port of Linux `coretemp.c`):
+  - Requires CPUID.06H:EAX bit 0 (DTS); the package sensor requires bit 6 (PTM). Otherwise it logs `[intel-temp] no digital thermal sensor (...)` and exits.
+  - One device per die, ranked like `topology_logical_die_id()`: `intel-temp-isa-NN`, `temp1` = "Package id N", `temp<core id + 2>` = "Core N". Each core is read on its lowest-numbered online CPU. A core whose status MSR is unreadable is skipped, as in Linux.
+  - TjMax: MSR 0x1A2 bits 23:16 (re-read on every access), else `intel-temp.tjmax`, else `adjust_tjmax()`: host bridge table, model-name table, model/stepping table (Atom), then the Core 2 mobile/EE heuristics with MSRs 0x17 and 0xEE.
   - Temperature = TjMax − IA32_THERM_STATUS[22:16]. Like Linux, the valid bit is ignored; it is only reported in the start-up log, together with the target temperature.
-- **k10temp** (port of Linux `k10temp.c`, `amd_nb.c`):
-  - One device per node: `k10temp-pci-XX`. Fam10h–16h read F3xA4 through config space; Fam15h M60h/M70h use D0F0xBC; Zen (family ≥ 17h, Hygon 18h) uses SMN 0x59800.
+- **amd-temp** (port of Linux `k10temp.c`, `amd_nb.c`):
+  - One device per node: `amd-temp-pci-XX`. Fam10h–16h read F3xA4 through config space; Fam15h M60h/M70h use D0F0xBC; Zen (family ≥ 17h, Hygon 18h) uses SMN 0x59800.
   - `temp1` Tctl, `temp2` Tdie when the Tctl offset table matches, `temp3+` Tccd1..12 for CCDs whose valid bit is set. The CCD bank and count come from the family/model table.
-  - Range select (Zen) or Tj select 11b subtracts 49 °C. Erratum 319 (Fam10h socket F / AM2+ with DDR2) disables monitoring unless `k10temp.force` is given. HTC crit/hysteresis and the 70 °C pre-Zen max are logged.
-- **Generated tables**: `hwmon/cpu/tools/gen_tables.cc` is a C++20 host tool. It extracts the TjMax tables, the k10temp PCI IDs and the Tctl offsets from a Linux tree into `coretemp_tables.h`/`k10temp_tables.h` with source attribution.
+  - Range select (Zen) or Tj select 11b subtracts 49 °C. Erratum 319 (Fam10h socket F / AM2+ with DDR2) disables monitoring unless `amd-temp.force` is given. HTC crit/hysteresis and the 70 °C pre-Zen max are logged.
+- **Generated tables**: `hwmon/cpu/tools/gen_tables.cc` is a C++20 host tool. It extracts the TjMax tables, the amd-temp PCI IDs and the Tctl offsets from a Linux tree into `intel_temp_tables.h`/`amd_temp_tables.h` with source attribution.
 - **Tests**:
-  - Host unit test (`tmp/cputemp-test`) covers topology decode against this host's sysfs and synthetic Intel/AMD CPUID dumps, the allow-lists, TjMax selection, DTS math, the valid/crit bits, k10temp model configuration, Tctl/Tdie/CCD decode, HTC and erratum 319.
-  - QEMU runs cover absence logging and SMP topology labelling. KVM `-cpu host` with `coretemp.force` exercises the #GP fixup on local and remote CPUs (KVM injects #GP for MSR 0x19C).
+  - Host unit test (`tmp/cputemp-test`) covers topology decode against this host's sysfs and synthetic Intel/AMD CPUID dumps, the allow-lists, TjMax selection, DTS math, the valid/crit bits, amd-temp model configuration, Tctl/Tdie/CCD decode, HTC and erratum 319.
+  - QEMU runs cover absence logging and SMP topology labelling. KVM `-cpu host` with `intel-temp.force` exercises the #GP fixup on local and remote CPUs (KVM injects #GP for MSR 0x19C).
 - **Limits**:
   - The hwmon interface has no crit/max/alarm attributes, so these are only logged.
   - Channel indices are 8-bit (core ids > 253 are clamped).

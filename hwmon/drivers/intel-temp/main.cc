@@ -1,8 +1,8 @@
-// coretemp: Intel per-core and package digital thermal sensor provider (/dev/hwmon/coretemp)
+// intel-temp: Intel per-core and package digital thermal sensor provider (/dev/hwmon/intel-temp)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "cpu/coretemp.h"
+#include "cpu/intel_temp.h"
 #include "cpu/provider.h"
 #include "cpu/topology.h"
 #include "usr/usr.h"
@@ -10,7 +10,7 @@
 namespace {
 
 using namespace hwmon;
-using namespace hwmon::coretemp;
+using namespace hwmon::intel_temp;
 
 struct Chan {
     uint32_t cpu;
@@ -80,7 +80,7 @@ constexpr DeviceOps kOps{zone_channels, zone_info, zone_read};
 
 void log_chan(const Zone& z, const Chan& c, const Access& a) {
     cpu::Line l;
-    l.s("[coretemp] ");
+    l.s("[intel-temp] ");
     if (c.pkg) l.s("Package id ").u(z.pkg_id);
     else l.s("Core ").u(c.core_id);
     l.s(" cpu").u(c.cpu).s(": TjMax ").temp(c.tj.mc).s(c.tj.from_msr ? " (MSR)" : (g_force_tjmax ? " (tjmax=)" : " (model)"));
@@ -100,11 +100,11 @@ void log_chan(const Zone& z, const Chan& c, const Access& a) {
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     cpu::init(g_rt);
     g_model = cpu::identify();
-    const bool force = cpu::param(g_rt, "coretemp.force", 0) != 0;
-    g_force_tjmax = cpu::param(g_rt, "coretemp.tjmax", 0);
+    const bool force = cpu::param(g_rt, "intel-temp.force", 0) != 0;
+    g_force_tjmax = cpu::param(g_rt, "intel-temp.tjmax", 0);
     cpu::Line l;
     if (!has_dts(g_model) && !force) {
-        l.s("[coretemp] no digital thermal sensor (").s(g_model.vendor == cpu::Vendor::kIntel ? "CPUID.06H:EAX DTS clear" : "not an Intel CPU");
+        l.s("[intel-temp] no digital thermal sensor (").s(g_model.vendor == cpu::Vendor::kIntel ? "CPUID.06H:EAX DTS clear" : "not an Intel CPU");
         cpu::log(g_rt, l.s("), no sensors"));
         cpu::exit(g_rt, 0);
     }
@@ -114,7 +114,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::CpuTopo* cpus = text ? cpu::parse_cputopo(text, len, usr::malloc, &ncpu) : nullptr;
     cpu::Zones zones;
     if (!cpus || !cpu::build_zones(cpus, ncpu, usr::malloc, &zones)) {
-        cpu::log(g_rt, l.s("[coretemp] cannot read ").s(abi::kCpuTopoPath));
+        cpu::log(g_rt, l.s("[intel-temp] cannot read ").s(abi::kCpuTopoPath));
         cpu::exit(g_rt, 1);
     }
     usr::free(text);
@@ -138,12 +138,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const int32_t rc = cpu::rdmsr(g_rt, c.cpu, c.pkg ? kMsrPkgThermStatus : kMsrThermStatus, &v);
             if (rc != 0) {
                 // Like Linux: a core whose status MSR is unreadable gets no sensor.
-                cpu::log(g_rt, l.s("[coretemp] cpu").u(c.cpu).s(": thermal status MSR not readable (").i(rc).s("), skipped"));
+                cpu::log(g_rt, l.s("[intel-temp] cpu").u(c.cpu).s(": thermal status MSR not readable (").i(rc).s("), skipped"));
                 continue;
             }
             c.tj = get_tjmax(g_model, a, c.cpu, g_force_tjmax);
-            if (c.tj.msr_warn) cpu::log(g_rt, l.s("[coretemp] cpu").u(c.cpu).s(": unable to read TjMax MSRs, assuming ").temp(c.tj.mc));
-            if (c.tj.relative && z->nch == 0) cpu::log(g_rt, l.s("[coretemp] using relative temperature scale"));
+            if (c.tj.msr_warn) cpu::log(g_rt, l.s("[intel-temp] cpu").u(c.cpu).s(": unable to read TjMax MSRs, assuming ").temp(c.tj.mc));
+            if (c.tj.relative && z->nch == 0) cpu::log(g_rt, l.s("[intel-temp] using relative temperature scale"));
             z->ch[z->nch++] = c;
             log_chan(*z, c, a);
         }
@@ -153,7 +153,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         z->dev.ops = &kOps;
         z->dev.priv = z;
-        set_name(z->dev.chip, sizeof(z->dev.chip), "coretemp");
+        set_name(z->dev.chip, sizeof(z->dev.chip), "intel-temp");
         set_name(z->dev.bus, sizeof(z->dev.bus), "isa");
         z->dev.addr = tz.logical_id;
         reg.add(z->dev);
@@ -161,9 +161,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
     usr::free(zones.zone);
     usr::free(cpus);
-    l.s("[coretemp] ").s(g_model.brand).s(": ").u(reg.size()).s(" package(s), ").u(sensors).s(" sensor(s)");
+    l.s("[intel-temp] ").s(g_model.brand).s(": ").u(reg.size()).s(" package(s), ").u(sensors).s(" sensor(s)");
     cpu::log(g_rt, l);
     if (reg.size() == 0) cpu::exit(g_rt, 0);
-    static constexpr char kPath[] = "/dev/hwmon/coretemp";
+    static constexpr char kPath[] = "/dev/hwmon/intel-temp";
     cpu::serve(g_rt, kPath, reg);
 }

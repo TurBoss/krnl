@@ -1,4 +1,4 @@
-// x86 CPU model description shared by the coretemp and k10temp decode logic
+// x86 CPU model description shared by the intel-temp and amd-temp decode logic
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 

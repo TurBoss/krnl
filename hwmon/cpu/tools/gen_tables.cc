@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // usage: gen_tables <linux-tree> <krnl-hwmon-cpu-dir>
-// writes <dir>/coretemp_tables.h and <dir>/k10temp_tables.h
+// writes <dir>/intel_temp_tables.h and <dir>/amd_temp_tables.h
 // build: g++ -std=c++20 -O2 -o tmp/gen_tables hwmon/cpu/tools/gen_tables.cc
 
 #include <cstdint>
@@ -101,11 +101,11 @@ void write_file(const std::string& path, const std::string& text) {
     if (!out || !(out << text)) throw std::runtime_error("cannot write " + path);
 }
 
-std::string coretemp_header(const std::string& tree, const std::string& ver) {
+std::string intel_temp_header(const std::string& tree, const std::string& ver) {
     const std::string src = strip_comments(read_file(tree + "/drivers/hwmon/coretemp.c"));
     Defines d;
     collect_defines(read_file(tree + "/arch/x86/include/asm/intel-family.h"), d);
-    std::string o = std::format(R"(// Intel coretemp TjMax tables (generated from Linux coretemp)
+    std::string o = std::format(R"(// intel-temp TjMax tables (generated from Linux coretemp)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -118,7 +118,7 @@ std::string coretemp_header(const std::string& tree, const std::string& ver) {
 
 #include <stdint.h>
 
-namespace hwmon::coretemp {{
+namespace hwmon::intel_temp {{
 
 // x86_vfm = family << 8 | model for Intel (intel-family.h).
 )", ver);
@@ -154,17 +154,17 @@ namespace hwmon::coretemp {{
         const std::string step = (*it)[2] == "ANY" ? "kAnyStepping" : std::to_string(std::stoul((*it)[2], nullptr, 0));
         o += std::format("    {{0x{:03x}, {}, {}}}, // {}\n", intel_vfm(d, (*it)[1]), step, (*it)[3].str(), (*it)[1].str());
     }
-    o += "};\n\n} // namespace hwmon::coretemp\n";
+    o += "};\n\n} // namespace hwmon::intel_temp\n";
     return o;
 }
 
-std::string k10temp_header(const std::string& tree, const std::string& ver) {
+std::string amd_temp_header(const std::string& tree, const std::string& ver) {
     const std::string raw = read_file(tree + "/drivers/hwmon/k10temp.c");
     const std::string src = strip_comments(raw);
     Defines d;
     collect_defines(raw, d);
     collect_defines(read_file(tree + "/include/linux/pci_ids.h"), d);
-    std::string o = std::format(R"(// AMD k10temp PCI IDs and Tctl offsets (generated from Linux k10temp)
+    std::string o = std::format(R"(// amd-temp PCI IDs and Tctl offsets (generated from Linux k10temp)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -178,9 +178,9 @@ std::string k10temp_header(const std::string& tree, const std::string& ver) {
 
 #include <stdint.h>
 
-namespace hwmon::k10temp {{
+namespace hwmon::amd_temp {{
 
-// Northbridge / data fabric function 3 devices k10temp binds to
+// Northbridge / data fabric function 3 devices amd-temp binds to
 struct PciId {{
     uint16_t vendor;
     uint16_t device;
@@ -200,7 +200,7 @@ inline constexpr PciId kPciIds[] = {{
     for (std::sregex_iterator it(offs.begin(), offs.end(), off_re), end; it != end; ++it) {
         o += std::format("    {{0x{:02x}, \"{}\", {}}},\n", std::stoul((*it)[1], nullptr, 16), (*it)[2].str(), (*it)[3].str());
     }
-    o += "};\n\n} // namespace hwmon::k10temp\n";
+    o += "};\n\n} // namespace hwmon::amd_temp\n";
     return o;
 }
 
@@ -213,8 +213,8 @@ int main(int argc, char** argv) {
     }
     try {
         const std::string ver = linux_version(argv[1]);
-        write_file(std::string(argv[2]) + "/coretemp_tables.h", coretemp_header(argv[1], ver));
-        write_file(std::string(argv[2]) + "/k10temp_tables.h", k10temp_header(argv[1], ver));
+        write_file(std::string(argv[2]) + "/intel_temp_tables.h", intel_temp_header(argv[1], ver));
+        write_file(std::string(argv[2]) + "/amd_temp_tables.h", amd_temp_header(argv[1], ver));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "gen_tables: %s\n", e.what());
         return 1;

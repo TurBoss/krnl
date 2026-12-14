@@ -9,7 +9,7 @@
 
 namespace hwmon {
 
-// Every provider process serves one text node /dev/hwmon/<source> (e.g. i2c, coretemp);
+// Every provider process serves one text node /dev/hwmon/<source> (e.g. i2c, intel-temp);
 // the sensors command enumerates /dev and reads all of them.
 inline constexpr char kNodeDir[] = "/dev/hwmon";
 
@@ -54,7 +54,7 @@ struct DeviceOps {
 struct Device {
     const DeviceOps* ops = nullptr;
     void*    priv = nullptr;
-    char     chip[24]{};        // driver/chip name: "tmp421", "jc42", "coretemp", "k10temp"
+    char     chip[24]{};        // driver/chip name: "tmp421", "jc42", "intel-temp", "amd-temp"
     char     bus[24]{};         // "i2c-0", "cpu", "pci-00:18.3"
     uint32_t addr = kNoAddr;    // bus address (7-bit I2C address, core or node id)
     Device*  next = nullptr;    // registry link, owned by Registry

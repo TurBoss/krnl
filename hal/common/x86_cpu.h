@@ -240,7 +240,7 @@ inline CpuTopology decode_topology(const CpuidSource& src) {
     return out;
 }
 
-// Read-only MSRs hardware monitoring drivers may read (coretemp).
+// Read-only MSRs hardware monitoring drivers may read (intel-temp).
 inline bool msr_allowed(uint32_t msr) {
     switch (msr) {
     case 0x017u: // IA32_PLATFORM_ID: mobile/platform bits for the TjMax heuristic
@@ -254,7 +254,7 @@ inline bool msr_allowed(uint32_t msr) {
     }
 }
 
-// AMD Zen SMN thermal registers (k10temp): Tctl and up to 12 CCD temperatures per bank.
+// AMD Zen SMN thermal registers (amd-temp): Tctl and up to 12 CCD temperatures per bank.
 inline constexpr uint32_t kSmnThmBase = 0x00059800u;
 inline bool smn_allowed(uint32_t addr) {
     static constexpr uint32_t kCcdBanks[3] = {0x154u, 0x300u, 0x308u};

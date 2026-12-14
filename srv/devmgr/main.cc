@@ -8,7 +8,7 @@
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
-#include "../../hwmon/cpu/k10temp_tables.h"
+#include "../../hwmon/cpu/amd_temp_tables.h"
 #define KRNL_X86_HWMON 1
 #endif
 
@@ -224,8 +224,8 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
 void spawn_hwmon(abi::IoRing& ring, const char* k10_bdf, char* report, size_t report_cap, size_t& pos);
 
 #ifdef KRNL_X86_HWMON
-bool k10temp_node(uint16_t vendor, uint16_t device) {
-    for (const hwmon::k10temp::PciId& id : hwmon::k10temp::kPciIds) {
+bool amd_temp_node(uint16_t vendor, uint16_t device) {
+    for (const hwmon::amd_temp::PciId& id : hwmon::amd_temp::kPciIds) {
         if (id.vendor == vendor && id.device == device) return true;
     }
     return false;
@@ -270,7 +270,7 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                     const uint8_t sub = static_cast<uint8_t>(sub16);
                     const DriverRule* rule = match_driver(vend, dev, cls, sub);
 #ifdef KRNL_X86_HWMON
-                    if (!k10_bdf[0] && k10temp_node(vend, dev)) {
+                    if (!k10_bdf[0] && amd_temp_node(vend, dev)) {
                         for (size_t k = 0; k < 7; ++k) k10_bdf[k] = line[k];
                     }
 #endif
@@ -482,8 +482,8 @@ void spawn_hwmon(abi::IoRing& ring, const char* k10_bdf, char* report, size_t re
     intel = b == 0x756E6547u && d == 0x49656E69u && c == 0x6C65746Eu; // GenuineIntel
 #endif
     const Provider provs[2] = {
-        {"coretemp-drv", "00:00.0", intel},
-        {"k10temp-drv", k10_bdf, k10_bdf && k10_bdf[0]},
+        {"intel-temp-drv", "00:00.0", intel},
+        {"amd-temp-drv", k10_bdf, k10_bdf && k10_bdf[0]},
     };
     for (size_t i = 0; i < 2; ++i) {
         if (!provs[i].want) continue;

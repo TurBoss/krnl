@@ -1,4 +1,4 @@
-// coretemp zones from /proc/cputopo: logical dies with one representative CPU per core
+// intel-temp zones from /proc/cputopo: logical dies with one representative CPU per core
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 

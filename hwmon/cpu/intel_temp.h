@@ -1,4 +1,4 @@
-// Intel coretemp decode logic: TjMax selection and digital thermal sensor readout (Linux coretemp.c)
+// intel-temp decode logic: TjMax selection and digital thermal sensor readout (Linux coretemp.c)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,7 +6,7 @@
 
 #include "cpu/cpu_model.h"
 
-namespace hwmon::coretemp {
+namespace hwmon::intel_temp {
 
 inline constexpr uint32_t kMsrPlatformId     = 0x017;
 inline constexpr uint32_t kMsrExtConfig      = 0x0EE;
@@ -54,4 +54,4 @@ inline Status decode_status(int32_t tjmax_mc, uint64_t v) {
     return Status{tjmax_mc - static_cast<int32_t>((lo >> 16) & 0xFFu) * 1000, (lo >> 31) != 0, ((lo >> 5) & 1u) != 0};
 }
 
-} // namespace hwmon::coretemp
+} // namespace hwmon::intel_temp
