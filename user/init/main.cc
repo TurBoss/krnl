@@ -44,14 +44,18 @@ void sleep_ms(abi::IoRing& ring, uint32_t ms) {
     (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 32), kMaxRingRetries);
 }
 
-// Service registration can race the next spawn on SMP. Keep the wait
-// bounded so a missing device cannot prevent a diskless boot.
-void wait_for_service(abi::IoRing& ring, const char* path) {
+// Service registration can race the next spawn on SMP. Keep the wait bounded, and
+// stop early once the serving task has exited, so a missing device cannot stall boot.
+void wait_for_service(abi::IoRing& ring, const char* path, int32_t pid = -1) {
     for (unsigned attempt = 0; attempt < 50; ++attempt) {
         const int32_t fd = open_retry(ring, path, abi::kOpenRead, 8);
         if (fd >= 0) {
             (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
                                                    static_cast<uint32_t>(fd), 0, 0, 0, 11));
+            return;
+        }
+        if (pid > 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid),
+                                                          0, 0, abi::kWaitNoHang, 36)) != abi::kErrAgain) {
             return;
         }
         sleep_ms(ring, 20);
@@ -227,7 +231,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
-    if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2/bin");
+    // ext2-srv serves /ext2 once mounted; a diskless boot gets an empty in-memory volume.
+    if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2", daemons[3].pid);
 #else
     // The headless shell reads /fs/ls immediately.
     if (svcs[2].pid >= 0) wait_for_service(ring, "/fs/ls");
