@@ -335,10 +335,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 p = usr::append_str(out, p, " redraws=");
                 p = usr::append_uint(out, p, wm.redraws);
                 out[p++] = '\n';
-                const size_t n = (p < msg.len) ? p : msg.len;
-                for (size_t i = 0; i < n; ++i) buf[i] = out[i];
-                if (n < msg.len) buf[n] = '\0';
-                code = static_cast<int32_t>(n);
+                code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) && buf && msg.len > 0) {
             size_t len = msg.len;

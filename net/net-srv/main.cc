@@ -3107,10 +3107,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                     if (kind != 99) {
-                        size_t n = (rlen < msg.len) ? rlen : msg.len;
-                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = rbuf[i];
-                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        rlen = n;
+                        // listen (each read accepts) and data are streams; the others are texts.
+                        const bool stream = kind == 3 || kind == 4;
+                        rlen = usr::read_slice(rbuf, rlen, stream ? 0u : msg.file_offset,
+                                               dst + msg.shm_offset, msg.len);
                         if (kind == 3) {
                             if (rlen > 0) {
                                 reply_status = static_cast<int32_t>(rlen);
@@ -3421,8 +3421,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                    static_cast<uint32_t>(msg.len), 105));
                 continue;
             }
+            // Actions run on a fresh read; reads further into the same text return the rest of it.
+            const bool fresh = msg.file_offset == 0;
             const bool is_dns_q = (ep == ep_dns && dns_queried);
-            if (is_dns_q) dns_queried = false;
             const char* src = mac_str;
             if (ep == ep_arp) {
                 src = arp_str;
@@ -3437,13 +3438,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (ep == ep_dhcp) {
                 src = dhcp_str;
             } else if (ep == ep_ip6) {
-                if (ok && !dev.ip6_slaac_ok) (void)dev.ndp_solicit_router(ring);
+                if (fresh && ok && !dev.ip6_slaac_ok) (void)dev.ndp_solicit_router(ring);
                 refresh_ip6_str();
                 src = ip6_str;
             } else if (ep == ep_ntp) {
                 src = ntp_str;
             } else if (ep == ep_ping6) {
-                if (ok && dev.ip6_gw_ready) {
+                if (fresh && ok && dev.ip6_gw_ready) {
                     uint8_t ttl6 = 0;
                     if (dev.ping6(ring, dev.ip6_gw, dev.ip6_gw_mac, &ttl6)) {
                         size_t p = usr::append_str(ping6_str, 0, "pong6 ");
@@ -3461,8 +3462,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 (void)ep_mac;
             }
-            size_t n = usr::cstr_len(src);
-            if (n > msg.len) n = msg.len;
+            size_t start = 0;
+            const size_t n = usr::read_window(usr::cstr_len(src), msg.file_offset, msg.len, &start);
+            if (is_dns_q && msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && start + n >= usr::cstr_len(src))
+                dns_queried = false; // the query result was read to its end
+            src += start;
             uint32_t rstat = static_cast<uint32_t>(abi::kErrOk);
             uintptr_t raddr = 0;
             uint32_t rlen = 0;

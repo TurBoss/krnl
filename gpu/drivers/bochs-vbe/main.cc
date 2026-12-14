@@ -122,18 +122,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             status = 1;
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            const size_t n = (msg.len < p) ? msg.len : p;
+            size_t start = 0;
+            const size_t n = usr::read_window(p, msg.file_offset, msg.len, &start);
             if (msg.shm_id != 0) {
                 char* dst = shm_cache.map(ring, msg.shm_id);
                 if (dst) {
-                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = info[i];
+                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = info[start + i];
                     if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                     status = static_cast<int32_t>(n);
                 } else {
                     status = abi::kErrNoMem;
                 }
             } else {
-                reply_addr = reinterpret_cast<uintptr_t>(info);
+                reply_addr = reinterpret_cast<uintptr_t>(info + start);
                 reply_len = static_cast<uint32_t>(n);
                 status = static_cast<int32_t>(n);
             }

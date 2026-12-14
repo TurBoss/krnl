@@ -302,19 +302,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (!base) {
                         reply_status = static_cast<uint32_t>(abi::kErrInval);
                     } else {
-                        char* dst = base + msg.shm_offset;
-                        const size_t n = pos < msg.len ? pos : msg.len;
-                        for (size_t i = 0; i < n; ++i) dst[i] = reply_buf[i];
-                        if (n < msg.len) dst[n] = '\0';
-                        reply_status = static_cast<uint32_t>(n);
+                        reply_status = static_cast<uint32_t>(
+                            usr::read_slice(reply_buf, pos, msg.file_offset, base + msg.shm_offset, msg.len));
                     }
                 }
             } else {
                 has_reply = true;
                 reply_req_id = msg.req_id;
-                reply_addr = reinterpret_cast<uintptr_t>(reply_buf);
-                reply_len = static_cast<uint32_t>(pos);
-                reply_status = static_cast<uint32_t>(pos);
+                size_t start = 0;
+                const size_t n = usr::read_window(pos, msg.file_offset, pos, &start);
+                reply_addr = reinterpret_cast<uintptr_t>(reply_buf + start);
+                reply_len = static_cast<uint32_t>(n);
+                reply_status = static_cast<uint32_t>(n);
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             if (msg.client_uid != 0) {

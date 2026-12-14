@@ -237,13 +237,14 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   connection, idle logins time out after 60 s. Residual risks: telnet is clear text, every
   local task can read the password from `/proc/cmdline` (see `M7`), and there is no per-user
   account or capability reduction for remote shells.
-- **M19** Console tools truncate and drop data on real hardware (found 2026-12-14 on the K8 test
-  machine, `docs/hardware-testing.md`): the shell's built-in `cat` makes one 511-byte read
-  (`user/sh/main.cc` `cat_path`), and `/dev/klog` returns at most 512 bytes per read, so `cat
-  /dev/klog`, `dmesg` and `cat /dev/drivers` show only the start. A looping `cat` needs every server
-  to honour the read offset first: `devmgr` returns its report from byte 0 on every read. cons-srv
-  loses typed characters sent as one burst on the 16550 (the old build did not); `scripts/hw-serial.sh`
-  paces input to 5 ms per character until that is fixed.
+- **M19** ~~Console tools truncate and drop data on real hardware~~ **Fixed** (2026-12-14, verified on
+  the K8 test machine): the shell's `cat`, `dmesg`, `lspci` and term read to EOF; the kernel applied
+  the `/dev/klog` and boot-module read offset twice; devmgr, init, tmpfs-srv, net-srv, wm-srv,
+  snd-srv, hid-srv, bochs-vbe, virtio-gpu and the NIC drivers ignored it (`usr::read_slice`).
+  Input loss had three causes: cons-srv polled the UART every 10 ms (16-byte FIFO overruns after
+  1.4 ms; now woken by its IRQ through `kIpcRecvWakeIrq`), the shell dropped bytes after a newline
+  in a 32-byte read, and `sh_print` reused an output chunk still queued at cons-srv (17 writes in
+  flight for 16 chunks; it now waits for each reply).
 
 ---
 

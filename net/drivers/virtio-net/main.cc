@@ -162,7 +162,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         if (msg.reserved == static_cast<uint32_t>(ep_addr)) {
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-                reply_status = net::copy_reply_bytes(ring, shm_cache, msg, mac_str, mac_len,
+                size_t start = 0;
+                const size_t n = usr::read_window(mac_len, msg.file_offset, mac_len, &start);
+                reply_status = net::copy_reply_bytes(ring, shm_cache, msg, mac_str + start, n,
                                                      &reply_addr, &reply_len);
             } else {
                 reply_status = abi::kErrOk;

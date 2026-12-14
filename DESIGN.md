@@ -967,3 +967,19 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - Background jobs keep running after a hangup. Any task may open a PTY slave or ctl; only the master is
   owner-restricted. No TCP keepalive, so a silently vanished peer is noticed only when output fails.
 - Only x86 and x86_64 pass a kernel command line, so rshd cannot be configured at boot elsewhere.
+
+## 32. Serial Console Input & Read Offsets
+
+- **IRQ-driven console RX** (`srv/cons-srv`, `kern/main.cc` `handle_ipc_recv`): `kIpcRecvAny` takes
+  `kIpcRecvWakeIrq` (a claimed IRQ in `aux[0]` also ends the wait, returning 0) and `kIpcRecvTimeout`
+  (`aux[1]` ms). cons-srv waits on its UART IRQ, sets the 16550 FIFO trigger to 8 bytes and moves
+  bytes received while it transmits to a staging queue, so input at full baud is not overrun.
+  Interactive reads (`file_offset` 1) are parked until a line (cooked) or any byte (raw) arrives;
+  Ctrl-C answers them empty. Where the IRQ is missing, parked reads poll every 10 ms (100 ms with it).
+- **Shell**: input read past a newline is kept for the next line; `sh_print` waits for each write's
+  reply, since 16 queued writes plus the one being transmitted would reuse an output chunk.
+- **Read offsets**: every text file honours the read's `file_offset`, so readers loop to EOF.
+  Servers slice generated text with `usr::read_slice`/`read_window`; status files that run an action
+  (`/net/ping6`, `/net/ip6`) run it only at offset 0. Streams (`/net/tcp/N/data`, `listen`, console,
+  HID) ignore it. Kernel files use `emit_read_result`, or `emit_read_span` for data already at the
+  offset.

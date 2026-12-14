@@ -54,10 +54,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (msg.shm_id != 0) {
                     char* dst = usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                     if (dst) {
-                        size_t n = stored_len < msg.len ? stored_len : msg.len;
-                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = storage[i];
-                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        status = static_cast<int32_t>(n);
+                        status = static_cast<int32_t>(usr::read_slice(storage, stored_len, msg.file_offset,
+                                                                      dst + msg.shm_offset, msg.len));
                     }
                 }
             }

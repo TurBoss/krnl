@@ -12,6 +12,9 @@ namespace abi {
 inline constexpr uint32_t kRingCapacity = 16; // Power of two
 inline constexpr uint32_t kRingMask = kRingCapacity - 1;
 inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint
+inline constexpr uint32_t kIpcRecvNoWait = 1u;  // kIpcRecvAny op_flags: poll, kErrAgain when idle
+inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait -> 0
+inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at most aux[1] ms -> kErrAgain
 
 enum class Syscall : uint32_t {
     kRingEnter = 1, // arg0 = user ring addr, arg1 = flags

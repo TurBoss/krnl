@@ -215,10 +215,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 p = usr::append_str(out, p, " frames=");
                 p = usr::append_uint(out, p, static_cast<uint32_t>(c.frames_played));
                 p = usr::append_str(out, p, "\n");
-                const size_t n = (p < msg.len) ? p : msg.len;
-                for (size_t i = 0; i < n; ++i) buf[i] = out[i];
-                if (n < msg.len) buf[n] = '\0';
-                reply_code = static_cast<int32_t>(n);
+                reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_seq && buf) {
                 char out[128]{};
                 size_t p = 0;
@@ -229,10 +226,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 p = usr::append_str(out, p, " events=");
                 p = usr::append_uint(out, p, seq_events);
                 p = usr::append_str(out, p, "\n");
-                const size_t n = (p < msg.len) ? p : msg.len;
-                for (size_t i = 0; i < n; ++i) buf[i] = out[i];
-                if (n < msg.len) buf[n] = '\0';
-                reply_code = static_cast<int32_t>(n);
+                reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else {
                 reply_code = abi::kErrInval;
             }
