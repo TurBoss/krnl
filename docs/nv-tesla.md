@@ -122,8 +122,8 @@ handle, SRCCOPY, no clip, no colour key, safe overlap, COND ALWAYS. Surfaces are
   non-overlapping bands with `SERIALIZE` in between.
 - `hw_blit_mono1bpp`: SIFC with `BITMAP_ENABLE` (I1, MSB first, rows padded to a byte, `WRITE_BIT0` for the
   background), the bitmap streamed as non-incrementing `SIFC_DATA` words, 1792 per header. No available
-  reference states the byte order of a bitmap data word: `accel_init` expands a 13x3 pattern, 3-byte rows that
-  straddle data words, a 24x16 run at an odd x and one 8x16 glyph, submitted back to back, into scratch VRAM
+  reference states the byte order of a bitmap data word: `accel_init` expands a 13x3 pattern, a 24x16 run at an odd x
+  (3-byte rows straddling data words) and 8x16 glyphs around a fill, submitted back to back, into scratch VRAM
   for both orders and keeps the one that matches the CPU expansion
   (`Device::sifc_order`). If neither matches, the hook stays unset and gpu-srv expands glyphs in software.
 - `hw_wait_idle`: fence round trip, then `0x400700 == 0`.
@@ -166,7 +166,7 @@ GEM blit and page flip).
 | 7 display takeover | verified: VESA framebuffer in BAR3 adopted, EDID preferred 1920x1200 set, hardware cursor enabled |
 | 8 VPLL | verified for 1920x1200 through the nv04 path |
 | 9-10 PFIFO, PGRAPH | verified (2D channel up) |
-| 11 2D | fill verified by readback; scroll and GEM blit pass `fbtest`; notifier not used; SIFC mono expansion not yet run on hardware |
+| 11 2D | fill verified by readback; scroll and GEM blit pass `fbtest`; notifier not used; SIFC mono expansion verified (probe check passes, `fbtest` term rendering OK) |
 | 12 error paths | not exercised |
 
 The original order of the bring-up:

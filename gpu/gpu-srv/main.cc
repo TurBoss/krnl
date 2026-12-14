@@ -1704,7 +1704,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = abi::kErrPerm;
                 } else {
                     const size_t off = static_cast<size_t>(msg.file_offset);
-                    if (off == 0u && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                    if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // reads at any offset see queued 2D work
                     const volatile uint8_t* base = reinterpret_cast<const volatile uint8_t*>(dev->pixels);
                     size_t surf_bytes = dev->fb_bytes;
                     if (g_active_crtc_handle != abi::kDrmHandleScanout) {

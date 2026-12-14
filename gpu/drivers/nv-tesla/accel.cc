@@ -46,17 +46,21 @@ void surface(Pb& pb, uint32_t mthd, uint64_t vram, uint32_t pitch_px, uint32_t r
     pb.mthd(k2d, mthd + 0x14, pitch_px * 4, pitch_px, rows, hi(va), lo(va));
 }
 
-bool hw_fill_rect(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                  uint32_t rgb) {
-    Device& d = dev(self);
-    uint64_t vram;
-    if (!rect_ok(pitch_px, x, y, w, h) || !to_vram(d, dst, uint64_t{y + h} * pitch_px * 4, vram)) return false;
+bool fill(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     Pb pb(d, 24);
     if (!pb.ok()) return false;
     surface(pb, kDstFormat, vram, pitch_px, y + h);
     pb.mthd(k2d, kDrawShape, kShapeRects, kFmtBgra8, rgb);
     pb.mthd(k2d, kDrawPoint32, x, y, x + w, y + h);
     return true;
+}
+
+bool hw_fill_rect(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                  uint32_t rgb) {
+    Device& d = dev(self);
+    uint64_t vram;
+    if (!rect_ok(pitch_px, x, y, w, h) || !to_vram(d, dst, uint64_t{y + h} * pitch_px * 4, vram)) return false;
+    return fill(d, vram, pitch_px, x, y, w, h, rgb);
 }
 
 void blit_once(Pb& pb, uint64_t dst, uint64_t src, uint32_t rows, uint32_t pitch_px, uint32_t dx, uint32_t dy,
@@ -146,35 +150,41 @@ bool hw_blit_mono1bpp(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, 
     return sifc_mono(d, d.sifc_order, vram, pitch_px, x, y, w, h, fg, bg, bits);
 }
 
-// No available documentation states the byte order of a bitmap data word: three expansions submitted back to
-// back (2-byte rows, 3-byte rows straddling words at an odd x, one 8x16 glyph) are compared with the CPU.
+// No available documentation states the byte order of a bitmap data word. Expansions are compared with the CPU
+// as term submits them back to back: 2-byte rows, 3-byte rows straddling words at an odd x, glyphs around a fill.
 void sifc_measure(Device& d) {
     struct Shape {
         uint32_t x, y, w, h;
+        bool fill; // solid fill of kFill instead of an expansion
     };
-    static constexpr Shape kShapes[] = {{1, 0, 13, 3}, {37, 0, 24, 16}, {16, 0, 8, 16}};
-    constexpr uint32_t kPitch = 64, kBytes = 48; // largest bitmap: 3 x 16 bytes
+    static constexpr Shape kShapes[] = {{1, 0, 13, 3, false},   {37, 0, 24, 16, false}, {16, 0, 8, 16, false},
+                                        {0, 16, 8, 16, false},  {8, 16, 24, 16, true},  {32, 16, 8, 16, false}};
+    constexpr uint32_t kPitch = 64, kRows = 32, kBytes = 48, kFill = 0x00808080; // largest bitmap: 3 x 16 bytes
     static constexpr uint8_t kOrders[] = {kOrderLe, kOrderBe};
     d.sifc_order = 0;
-    const Mem m = d.alloc(d.cpu_heap, kPitch * 16 * 4);
+    const Mem m = d.alloc(d.cpu_heap, kPitch * kRows * 4);
     if (!m.size) return;
     uint8_t bits[kBytes];
     for (uint32_t i = 0; i < kBytes; ++i) bits[i] = static_cast<uint8_t>(i * 0x9d + 0x35);
-    uint32_t bad_shape = 0, bad_r = 0, bad_c = 0, bad_px = 0;
+    uint32_t bad_shape = 0, bad_rc = 0, bad_px = 0;
     for (const uint8_t order : kOrders) {
         d.vfill(m, 0x5a5a5a5a);
-        for (const Shape& s : kShapes)
-            if (!sifc_mono(d, order, m.vram, kPitch, s.x, s.y, s.w, s.h, 0x00ffffff, 0x00000000, bits)) return;
+        for (const Shape& s : kShapes) {
+            const bool ok = s.fill ? fill(d, m.vram, kPitch, s.x, s.y, s.w, s.h, kFill)
+                                   : sifc_mono(d, order, m.vram, kPitch, s.x, s.y, s.w, s.h, 0x00ffffff, 0, bits);
+            if (!ok) return;
+        }
         hw_wait_idle(&d.base);
-        bool same = (d.vrd32(m.vram) & 0x00ffffff) == 0x5a5a5a;
-        for (uint32_t k = 0; k < 3 && same; ++k) {
+        bool same = (d.vrd32(m.vram + (kPitch - 1) * 4) & 0x00ffffff) == 0x5a5a5a;
+        for (uint32_t k = 0; k < sizeof(kShapes) / sizeof(kShapes[0]) && same; ++k) {
             const Shape& s = kShapes[k];
             const uint32_t stride = (s.w + 7) / 8;
             for (uint32_t r = 0; r < s.h && same; ++r)
                 for (uint32_t c = 0; c < s.w && same; ++c) {
                     const uint32_t px = d.vrd32(m.vram + ((s.y + r) * kPitch + s.x + c) * 4) & 0x00ffffff;
-                    same = px == ((bits[r * stride + (c >> 3)] & (0x80 >> (c & 7))) ? 0x00ffffffu : 0u);
-                    if (!same) bad_shape = k, bad_r = r, bad_c = c, bad_px = px;
+                    const bool on = bits[r * stride + (c >> 3)] & (0x80 >> (c & 7));
+                    same = px == (s.fill ? kFill : on ? 0x00ffffffu : 0u);
+                    if (!same) bad_shape = k, bad_rc = r << 16 | c, bad_px = px;
                 }
         }
         if (same) {
@@ -182,7 +192,7 @@ void sifc_measure(Device& d) {
             return;
         }
     }
-    d.log("accel: SIFC expansion differs from the CPU in shape ", bad_shape, " row/col ", bad_r << 16 | bad_c);
+    d.log("accel: SIFC expansion differs from the CPU in step ", bad_shape, " row/col ", bad_rc);
     d.log("accel: mono expansion stays in software; last pixel read ", bad_px);
 }
 
