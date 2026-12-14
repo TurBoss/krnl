@@ -237,6 +237,13 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   connection, idle logins time out after 60 s. Residual risks: telnet is clear text, every
   local task can read the password from `/proc/cmdline` (see `M7`), and there is no per-user
   account or capability reduction for remote shells.
+- **M19** Console tools truncate and drop data on real hardware (found 2026-12-14 on the K8 test
+  machine, `docs/hardware-testing.md`): the shell's built-in `cat` makes one 511-byte read
+  (`user/sh/main.cc` `cat_path`), and `/dev/klog` returns at most 512 bytes per read, so `cat
+  /dev/klog`, `dmesg` and `cat /dev/drivers` show only the start. A looping `cat` needs every server
+  to honour the read offset first: `devmgr` returns its report from byte 0 on every read. cons-srv
+  loses typed characters sent as one burst on the 16550 (the old build did not); `scripts/hw-serial.sh`
+  paces input to 5 ms per character until that is fixed.
 
 ---
 
@@ -482,7 +489,7 @@ GPU memory corruption equals physical memory access.
 - Standalone `virtio-gpu/main.cc` is a stub that resets the device and reports `hw=1`.
 - TGSI register index unbounded in `common/gpu_util.h:163-166`.
 - `kTexUpload` command limited to 65529 texels by the u16 `words` field.
-- NVIDIA Tesla (`nv-tesla`, 2026-12-14, not yet run on hardware): a failed acceleration bring-up leaves
+- NVIDIA Tesla (`nv-tesla`, 2026-12-14, display and 2D verified on a G86, `docs/nv-tesla.md` §8): a failed acceleration bring-up leaves
   PFIFO, the channel and PGRAPH as far as they got (no teardown, `fifo.cc`/`gr.cc`); errors are only
   read on a fence timeout, without interrupt handling or channel recovery, so one bad submission
   disables acceleration until gpu-srv restarts. The 2D notifier DMA is the VM ctxdma (*unverified*).
