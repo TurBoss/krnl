@@ -16,11 +16,29 @@ namespace {
 const hal::HalOps* g_hal = nullptr;
 const hal::BootInfo* g_boot = nullptr;
 kern::Pmm g_pmm;
+// Strict acyclic lock ordering (NEVER acquire in reverse order):
+//   g_kern_lock -> g_shm_lock -> g_klog_lock -> Pmm::lock_ (or Pmm::mags_[c].lock)
+// Note: Pmm::lock_ and Pmm::mags_[c].lock are never nested with each other.
+// Heavy non-shared work (DynamicElfStage copy, kern::load_elf, UART kwrite) runs
+// with g_kern_lock released.
 kern::SpinLock g_kern_lock;
+kern::SpinLock g_shm_lock;
+kern::SpinLock g_klog_lock;
+uintptr_t g_kern_lock_spins = 0;
 volatile uint32_t g_smp_sched_ready = 0;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
+volatile uint32_t g_earliest_wake_tick = 0;
 uint64_t g_rtc_base_secs = 0;
+
+inline void note_timer_deadline(uint64_t tick) {
+    if (tick == 0) return;
+    const uint32_t t32 = (tick > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(tick);
+    const uint32_t cur = __atomic_load_n(&g_earliest_wake_tick, __ATOMIC_RELAXED);
+    if (cur == 0u || t32 < cur) {
+        __atomic_store_n(&g_earliest_wake_tick, t32, __ATOMIC_RELEASE);
+    }
+}
 
 constexpr size_t kMaxShmObjects = 64;
 constexpr size_t kMaxShmPagesPerObj = 16;
@@ -121,7 +139,7 @@ char g_klog[kKlogCap];
 size_t g_klog_head = 0;
 size_t g_klog_len = 0;
 
-void klog_putc(char c) {
+void klog_putc_locked(char c) {
     if (g_klog_len < kKlogCap) {
         g_klog[(g_klog_head + g_klog_len) % kKlogCap] = c;
         ++g_klog_len;
@@ -131,47 +149,91 @@ void klog_putc(char c) {
     }
 }
 
+void kwrite_buf(const char* s, size_t len) {
+    kern::SpinLockGuard guard(g_klog_lock);
+    for (size_t i = 0; i < len; ++i) {
+        klog_putc_locked(s[i]);
+    }
+    if (g_hal && g_hal->console_write) {
+        g_hal->console_write(s, len);
+    }
+}
+
 void kwrite(const char* s) {
     size_t len = 0;
-    while (s[len] != '\0') {
-        klog_putc(s[len]);
-        ++len;
-    }
-    g_hal->console_write(s, len);
+    while (s[len] != '\0') ++len;
+    kwrite_buf(s, len);
 }
 
 void kwrite_uint(uint64_t value) {
     char buf[21];
     size_t i = 0;
     if (value == 0) {
-        klog_putc('0');
-        g_hal->console_putc('0');
-        return;
+        buf[i++] = '0';
+    } else {
+        char rev[21];
+        size_t r = 0;
+        while (value > 0) {
+            uint32_t rem = 0;
+            value = abi::divmod_u64_u32(value, 10, &rem);
+            rev[r++] = static_cast<char>('0' + rem);
+        }
+        while (r > 0) buf[i++] = rev[--r];
     }
-    while (value > 0) {
-        uint32_t rem = 0;
-        value = abi::divmod_u64_u32(value, 10, &rem);
-        buf[i++] = static_cast<char>('0' + rem);
-    }
-    while (i > 0) {
-        const char ch = buf[--i];
-        klog_putc(ch);
-        g_hal->console_putc(ch);
-    }
+    kwrite_buf(buf, i);
 }
 
 void kwrite_hex(uint64_t value) {
     static constexpr char kHex[] = "0123456789abcdef";
-    kwrite("0x");
+    char buf[20];
+    size_t len = 0;
+    buf[len++] = '0';
+    buf[len++] = 'x';
     bool started = false;
     for (int shift = 60; shift >= 0; shift -= 4) {
         uint8_t nibble = static_cast<uint8_t>((value >> shift) & 0xf);
         if (nibble != 0 || started || shift == 0) {
-            g_hal->console_putc(kHex[nibble]);
+            buf[len++] = kHex[nibble];
             started = true;
         }
     }
+    kwrite_buf(buf, len);
 }
+
+struct KlogBuf {
+    char data[224];
+    size_t len = 0;
+
+    void putc(char c) {
+        if (len < sizeof(data)) data[len++] = c;
+    }
+    void puts(const char* s) {
+        while (*s != '\0' && len < sizeof(data)) data[len++] = *s++;
+    }
+    void put_uint(uint64_t value) {
+        if (value == 0) { putc('0'); return; }
+        char rev[21];
+        size_t r = 0;
+        while (value > 0) {
+            uint32_t rem = 0;
+            value = abi::divmod_u64_u32(value, 10, &rem);
+            rev[r++] = static_cast<char>('0' + rem);
+        }
+        while (r > 0) putc(rev[--r]);
+    }
+    void put_hex(uint64_t value) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        puts("0x");
+        bool started = false;
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            uint8_t nibble = static_cast<uint8_t>((value >> shift) & 0xf);
+            if (nibble != 0 || started || shift == 0) {
+                putc(kHex[nibble]);
+                started = true;
+            }
+        }
+    }
+};
 
 const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name);
 
@@ -689,6 +751,7 @@ struct alignas(64) PerCpu {
     volatile uint32_t online = 0;
     volatile uint32_t idle = 0;
     volatile uint32_t need_resched = 0;
+    volatile uint32_t tlb_flush_needed = 0;
     InterCoreRing to_cpu{};
     uint32_t reply_val = 0;
     volatile uint32_t reply_seq = 0;
@@ -705,37 +768,83 @@ inline hal::CpuId current_cpu() {
     return (id < hal::kMaxCpus) ? id : 0u;
 }
 
+inline void service_pending_tlb_shootdown(hal::CpuId cpu_id) {
+    if (cpu_id >= hal::kMaxCpus) return;
+    if (__atomic_exchange_n(&g_per_cpu[cpu_id].tlb_flush_needed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        __atomic_fetch_add(&g_per_cpu[cpu_id].tlb_flushes, 1u, __ATOMIC_RELAXED);
+        const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu_id].current_idx, __ATOMIC_ACQUIRE);
+        if (cur_idx < kMaxTasks) {
+            const hal::AspaceId as = __atomic_load_n(&g_tasks[cur_idx].aspace, __ATOMIC_ACQUIRE);
+            if (as != hal::kInvalidAspace) {
+                g_hal->aspace_switch(0);
+                g_hal->aspace_switch(as);
+            } else {
+                g_hal->aspace_switch(0);
+            }
+        } else {
+            g_hal->aspace_switch(0);
+        }
+        if (cpu_id < 32u) {
+            __atomic_fetch_and(&g_tlb_ack_mask, ~(1u << cpu_id), __ATOMIC_ACQ_REL);
+        }
+    }
+}
+
+inline void kern_lock_acquire() {
+    const hal::CpuId cpu = current_cpu();
+    g_kern_lock.lock_polling([cpu]() { service_pending_tlb_shootdown(cpu); }, &g_kern_lock_spins);
+}
+
+inline void kern_lock_release() {
+    g_kern_lock.unlock();
+}
+
+class KernLockGuard {
+public:
+    KernLockGuard() { kern_lock_acquire(); }
+    ~KernLockGuard() { kern_lock_release(); }
+    KernLockGuard(const KernLockGuard&) = delete;
+    KernLockGuard& operator=(const KernLockGuard&) = delete;
+};
+
+inline void klog_emit_unlocked_kern(const KlogBuf& buf) {
+    if (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u) {
+        kern_lock_release();
+        kwrite_buf(buf.data, buf.len);
+        kern_lock_acquire();
+    } else {
+        kwrite_buf(buf.data, buf.len);
+    }
+}
+
 void tlb_shootdown_broadcast(uint32_t aspace) {
+#if defined(__aarch64__)
+    (void)aspace;
+    return; // ARM64 tlbi *is already broadcasts across all inner-shareable cores in hardware.
+#else
     if (g_online_cpu_count <= 1u || !g_hal || !g_hal->ipi_send) return;
-    ++g_tlb_shootdowns;
+    (void)aspace;
+    __atomic_fetch_add(&g_tlb_shootdowns, 1u, __ATOMIC_RELAXED);
     const hal::CpuId me = current_cpu();
-    const InterCoreMsg msg{
-        .kind = 9, // kTlbShootdown
-        .from_cpu = static_cast<uint16_t>(me),
-        .payload = static_cast<uint32_t>(aspace),
-        .reserved = 0,
-    };
     uint32_t wait_mask = 0u;
     for (uint32_t c = 0; c < hal::kMaxCpus && c < 32u; ++c) {
         if (c == me) continue;
         if (__atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0) {
             const uint32_t bit = 1u << c;
             __atomic_fetch_or(&g_tlb_ack_mask, bit, __ATOMIC_ACQ_REL);
-            if (g_per_cpu[c].to_cpu.push(msg)) {
-                wait_mask |= bit;
-                g_hal->ipi_send(c);
-            } else {
-                __atomic_fetch_and(&g_tlb_ack_mask, ~bit, __ATOMIC_ACQ_REL);
-            }
+            __atomic_store_n(&g_per_cpu[c].tlb_flush_needed, 1u, __ATOMIC_RELEASE);
+            wait_mask |= bit;
+            g_hal->ipi_send(c);
         }
     }
     if (wait_mask != 0u) {
-        for (uint32_t spin = 0; spin < 50000u; ++spin) {
+        for (uint32_t spin = 0; spin < 500000u; ++spin) {
             if ((__atomic_load_n(&g_tlb_ack_mask, __ATOMIC_ACQUIRE) & wait_mask) == 0u) break;
             kern::cpu_relax();
         }
         __atomic_fetch_and(&g_tlb_ack_mask, ~wait_mask, __ATOMIC_ACQ_REL);
     }
+#endif
 }
 ServiceEndpoint g_services[kMaxServices];
 // RecvAny visits only nonempty local queues, in ascending endpoint order.
@@ -952,19 +1061,22 @@ void copy_task_ns(Task& dst, const Task* src) {
 
 void shutdown_if_finished() {
     if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
-        kwrite("[kern] all client tasks exited (switches=");
-        kwrite_uint(g_context_switches);
-        kwrite(", ipc_replies=");
-        kwrite_uint(g_ipc_replies);
-        kwrite(", zero_copy=");
-        kwrite_uint(g_zero_copy_writes);
-        kwrite(", timer_ticks=");
-        kwrite_uint(g_timer_ticks);
+        KlogBuf log;
+        log.puts("[kern] all client tasks exited (switches=");
+        log.put_uint(g_context_switches);
+        log.puts(", ipc_replies=");
+        log.put_uint(g_ipc_replies);
+        log.puts(", zero_copy=");
+        log.put_uint(g_zero_copy_writes);
+        log.puts(", timer_ticks=");
+        log.put_uint(g_timer_ticks);
         if (g_xcore_ipc_replies > 0) {
-            kwrite(", xcore_ipc=");
-            kwrite_uint(g_xcore_ipc_replies);
+            log.puts(", xcore_ipc=");
+            log.put_uint(g_xcore_ipc_replies);
         }
-        kwrite("). Shutting down.\n");
+        log.puts("). Shutting down.\n");
+        kern_lock_release();
+        kwrite_buf(log.data, log.len);
         g_hal->shutdown();
         for (;;) {
         }
@@ -980,6 +1092,9 @@ void schedule_next() {
         if (next_idx != old_idx) {
             if (old_idx < g_task_count && g_tasks[old_idx].running_on_cpu == static_cast<int32_t>(cpu)) {
                 g_tasks[old_idx].running_on_cpu = -1;
+                if (g_tasks[old_idx].state == TaskState::kExited) {
+                    wake_task_waiters(g_tasks[old_idx].id);
+                }
             }
             g_per_cpu[cpu].current_idx = next_idx;
             g_tasks[next_idx].running_on_cpu = static_cast<int32_t>(cpu);
@@ -1064,6 +1179,9 @@ void schedule_next() {
         // No runnable task eligible for this CPU: release current task, drop g_kern_lock, and sleep.
         if (old_idx < g_task_count && g_tasks[old_idx].running_on_cpu == static_cast<int32_t>(cpu)) {
             g_tasks[old_idx].running_on_cpu = -1;
+            if (g_tasks[old_idx].state == TaskState::kExited) {
+                wake_task_waiters(g_tasks[old_idx].id);
+            }
         }
         g_per_cpu[cpu].current_idx = kMaxTasks;
         g_hal->task_set_current(nullptr, hal::kInvalidAspace);
@@ -1071,14 +1189,15 @@ void schedule_next() {
         if (g_hal->wait_for_interrupt) {
             __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&g_per_cpu[cpu].idle, 1u, __ATOMIC_RELEASE);
-            g_kern_lock.unlock();
+            kern_lock_release();
             g_hal->wait_for_interrupt();
-            g_kern_lock.lock();
+            kern_lock_acquire();
             __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
         } else {
-            g_kern_lock.unlock();
+            kern_lock_release();
+            service_pending_tlb_shootdown(cpu);
             kern::cpu_relax();
-            g_kern_lock.lock();
+            kern_lock_acquire();
         }
     }
 }
@@ -1461,6 +1580,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
         t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
+        note_timer_deadline(t->blocked_deadline_ticks);
         t->pending_ipc_done = false;
         t->pending_ipc_svc = static_cast<uint8_t>(best_svc);
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kOpen);
@@ -1690,6 +1810,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
     t->blocked_needs_reply = true;
     t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
+    note_timer_deadline(t->blocked_deadline_ticks);
     t->pending_ipc_done = false;
     t->pending_ipc_op = static_cast<uint8_t>(op);
     *should_resched = true;
@@ -1766,26 +1887,40 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
     t->blocked_needs_reply = true;
     t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
+    note_timer_deadline(t->blocked_deadline_ticks);
     t->pending_ipc_done = false;
     t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRename);
     *should_resched = true;
     return abi::kErrAgain;
 }
 
-bool shm_can_access(uint32_t task_slot, uint32_t shm_id) {
+bool shm_can_access_locked(uint32_t task_slot, uint32_t shm_id) {
     if (shm_id == 0 || shm_id > g_shm_count || task_slot >= kMaxTasks) return false;
     const uint32_t idx = shm_id - 1u;
     if (g_shm_pages[idx] == 0) return false;
     return (g_shm_allowed_mask[idx] & (1ULL << task_slot)) != 0;
 }
 
+bool shm_can_access(uint32_t task_slot, uint32_t shm_id) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    return shm_can_access_locked(task_slot, shm_id);
+}
+
 void shm_grant(uint32_t task_slot, uint32_t shm_id) {
+    kern::SpinLockGuard sg(g_shm_lock);
     if (shm_id == 0 || shm_id > g_shm_count || task_slot >= kMaxTasks) return;
     g_shm_allowed_mask[shm_id - 1u] |= (1ULL << task_slot);
 }
 
+void shm_grant_core1(uint32_t shm_id) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    if (shm_id == 0 || shm_id > g_shm_count) return;
+    g_shm_allowed_mask[shm_id - 1u] |= kShmAllowCore1;
+}
+
 bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap = nullptr) {
-    if (!shm_can_access(current_idx_ref(), shm_id)) return false;
+    kern::SpinLockGuard sg(g_shm_lock);
+    if (!shm_can_access_locked(current_idx_ref(), shm_id)) return false;
     const uint32_t idx = shm_id - 1u;
     const uint64_t pages = (g_shm_page_counts[idx] > 0) ? g_shm_page_counts[idx] : 1u;
     const uint64_t cap = pages * g_boot->page_size;
@@ -1797,14 +1932,24 @@ bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t
 void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len) {
     const uint32_t idx = shm_id - 1u;
     const size_t psz = g_boot->page_size;
+    hal::PhysAddr page_pas[kMaxShmPagesPerObj]{};
+    size_t npages = 0;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        if (shm_id == 0 || shm_id > g_shm_count || g_shm_pages[idx] == 0) return;
+        npages = (g_shm_page_counts[idx] > 0) ? g_shm_page_counts[idx] : 1u;
+        if (npages > kMaxShmPagesPerObj) npages = kMaxShmPagesPerObj;
+        page_pas[0] = g_shm_pages[idx];
+        for (size_t p = 1; p < npages; ++p) page_pas[p] = g_shm_extra_pages[idx][p];
+    }
     const auto* bytes = static_cast<const uint8_t*>(src);
     size_t done = 0;
     while (done < len) {
         const size_t cur = static_cast<size_t>(offset) + done, pg = cur / psz, pg_off = cur % psz;
+        if (pg >= npages || page_pas[pg] == 0) break;
         size_t chunk = psz - pg_off;
         if (chunk > len - done) chunk = len - done;
-        const hal::PhysAddr pa = (pg == 0) ? g_shm_pages[idx] : g_shm_extra_pages[idx][pg];
-        g_hal->phys_write(pa + pg_off, bytes + done, chunk);
+        g_hal->phys_write(page_pas[pg] + pg_off, bytes + done, chunk);
         done += chunk;
     }
 }
@@ -1862,6 +2007,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_perf_irq_hits = 0;
         g_cow_faults = 0;
         g_demand_faults = 0;
+        __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;
             g_tasks[i].syscalls = 0;
@@ -2074,7 +2220,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         svc.last_client_slot = current_idx_ref();
         if (svc.remote_cpu != 0) {
-            g_shm_allowed_mask[shm_id - 1u] |= kShmAllowCore1;
+            shm_grant_core1(shm_id);
         } else {
             shm_grant(svc.owner_task_idx, shm_id);
         }
@@ -2101,6 +2247,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
             t->blocked_needs_reply = true;
             t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
+            note_timer_deadline(t->blocked_deadline_ticks);
             t->blocked_xcore = (svc.remote_cpu != 0);
             t->pending_ipc_done = false;
             t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
@@ -2138,6 +2285,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
         t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
+        note_timer_deadline(t->blocked_deadline_ticks);
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
@@ -2227,11 +2375,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcPerf) {
         kern::String out;
-        out.fmt("ticks=%llu sw=%u sys=%u ipc=%u zc=%u irqw=%u irqh=%u irqto=%u cow=%u dem=%u cpus=%u\n",
+        out.fmt("ticks=%llu sw=%u sys=%u ipc=%u zc=%u irqw=%u irqh=%u irqto=%u cow=%u dem=%u cpus=%u lspin=%llu\n",
                 static_cast<unsigned long long>(g_timer_ticks),
                 g_context_switches, g_perf_syscalls, g_ipc_replies, g_zero_copy_writes,
                 g_perf_irq_waits, g_perf_irq_hits, g_perf_irq_timeouts,
-                g_cow_faults, g_demand_faults, g_online_cpu_count);
+                g_cow_faults, g_demand_faults, g_online_cpu_count,
+                static_cast<unsigned long long>(__atomic_load_n(&g_kern_lock_spins, __ATOMIC_RELAXED)));
         for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
             if ((g_online_cpu_mask & (1u << c)) == 0) continue;
             out.fmt("cpu%u t=%u sw=%u sys=%u ipi=%u idle=%u\n",
@@ -2278,8 +2427,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcMeminfo) {
         uint32_t shm_active = 0;
-        for (size_t i = 0; i < g_shm_count && i < kMaxShmObjects; ++i) {
-            if (g_shm_pages[i] != 0) ++shm_active;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            for (size_t i = 0; i < g_shm_count && i < kMaxShmObjects; ++i) {
+                if (g_shm_pages[i] != 0) ++shm_active;
+            }
         }
         uint32_t active_tasks = 0;
         for (size_t i = 0; i < g_task_count; ++i) {
@@ -2349,12 +2501,16 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kDevKlog) {
         const size_t off = static_cast<size_t>(sqe.aux[1]);
-        const size_t avail = (off < g_klog_len) ? (g_klog_len - off) : 0;
-        size_t copy_len = (avail < sqe.len) ? avail : sqe.len;
         char tmp[512];
-        if (copy_len > sizeof(tmp)) copy_len = sizeof(tmp);
-        for (size_t i = 0; i < copy_len; ++i) {
-            tmp[i] = g_klog[(g_klog_head + off + i) % kKlogCap];
+        size_t copy_len = 0;
+        {
+            kern::SpinLockGuard klg(g_klog_lock);
+            const size_t avail = (off < g_klog_len) ? (g_klog_len - off) : 0;
+            copy_len = (avail < sqe.len) ? avail : sqe.len;
+            if (copy_len > sizeof(tmp)) copy_len = sizeof(tmp);
+            for (size_t i = 0; i < copy_len; ++i) {
+                tmp[i] = g_klog[(g_klog_head + off + i) % kKlogCap];
+            }
         }
         return emit_read_result(sqe, tmp, copy_len);
     }
@@ -2407,6 +2563,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_perf_irq_hits = 0;
         g_cow_faults = 0;
         g_demand_faults = 0;
+        __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;
             g_tasks[i].syscalls = 0;
@@ -2884,7 +3041,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         svc.last_client_slot = current_idx_ref();
         if (svc.remote_cpu != 0) {
-            g_shm_allowed_mask[shm_id - 1u] |= kShmAllowCore1;
+            shm_grant_core1(shm_id);
         } else {
             shm_grant(svc.owner_task_idx, shm_id);
         }
@@ -2919,6 +3076,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
         t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
+        note_timer_deadline(t->blocked_deadline_ticks);
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRead);
@@ -3746,24 +3904,29 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     // op_flags == 1: resolve physical address of a pinned SHM slice for zero-copy direct DMA.
     if (sqe.op_flags == 1) {
         const uint32_t shm_id = sqe.handle;
-        if (shm_id == 0 || shm_id > g_shm_count || g_shm_pages[shm_id - 1] == 0) {
-            return abi::kErrInval;
+        hal::PhysAddr base_pa = 0;
+        uint32_t page_off = 0;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            if (shm_id == 0 || shm_id > g_shm_count || g_shm_pages[shm_id - 1] == 0) {
+                return abi::kErrInval;
+            }
+            if (!shm_can_access_locked(current_idx_ref(), shm_id)) {
+                return abi::kErrPerm;
+            }
+            const uint32_t npages = g_shm_page_counts[shm_id - 1] > 0 ? g_shm_page_counts[shm_id - 1] : 1u;
+            if (sqe.offset >= static_cast<uint64_t>(npages) * page_sz) {
+                return abi::kErrInval;
+            }
+            const uint32_t off32 = static_cast<uint32_t>(sqe.offset), page_idx = off32 / page_sz;
+            page_off = off32 % page_sz;
+            if (page_idx >= npages || sqe.len == 0 || sqe.len > page_sz - page_off) {
+                return abi::kErrInval;
+            }
+            base_pa = (page_idx == 0)
+                ? g_shm_pages[shm_id - 1]
+                : g_shm_extra_pages[shm_id - 1][page_idx];
         }
-        if (!shm_can_access(current_idx_ref(), shm_id)) {
-            return abi::kErrPerm;
-        }
-        const uint32_t npages = g_shm_page_counts[shm_id - 1] > 0 ? g_shm_page_counts[shm_id - 1] : 1u;
-        if (sqe.offset >= static_cast<uint64_t>(npages) * page_sz) {
-            return abi::kErrInval;
-        }
-        const uint32_t off32 = static_cast<uint32_t>(sqe.offset), page_idx = off32 / page_sz;
-        const uint32_t page_off = off32 % page_sz;
-        if (page_idx >= npages || sqe.len == 0 || sqe.len > page_sz - page_off) {
-            return abi::kErrInval;
-        }
-        const hal::PhysAddr base_pa = (page_idx == 0)
-            ? g_shm_pages[shm_id - 1]
-            : g_shm_extra_pages[shm_id - 1][page_idx];
         const uint64_t pa = static_cast<uint64_t>(base_pa) + page_off;
         if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
             return abi::kErrPerm;
@@ -3771,6 +3934,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         const size_t slot = static_cast<size_t>(shm_id - 1u);
         if (slot < kMaxShmObjects && (t->shm_owned_mask & (1ULL << slot)) == 0) {
             t->shm_owned_mask |= (1ULL << slot);
+            kern::SpinLockGuard sg(g_shm_lock);
             __atomic_fetch_add(&g_shm_refs[slot], 1u, __ATOMIC_ACQ_REL);
         }
         return abi::kErrOk;
@@ -3825,29 +3989,29 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
 }
 
 void shm_free_if_unreferenced(size_t idx) {
-    if (g_shm_refs[idx] == 0 && g_shm_pages[idx] != 0) {
-        const size_t npages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
-        for (size_t p = 0; p < npages; ++p) {
-            const hal::PhysAddr pa = (p == 0) ? g_shm_pages[idx] : g_shm_extra_pages[idx][p];
-            if (pa != 0) g_pmm.free_page(pa);
-            g_shm_extra_pages[idx][p] = 0;
+    hal::PhysAddr to_free[kMaxShmPagesPerObj]{};
+    size_t nfree = 0;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        if (g_shm_refs[idx] == 0 && g_shm_pages[idx] != 0) {
+            const size_t npages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
+            for (size_t p = 0; p < npages && p < kMaxShmPagesPerObj; ++p) {
+                const hal::PhysAddr pa = (p == 0) ? g_shm_pages[idx] : g_shm_extra_pages[idx][p];
+                if (pa != 0) to_free[nfree++] = pa;
+                g_shm_extra_pages[idx][p] = 0;
+            }
+            g_shm_pages[idx] = 0;
+            g_shm_page_counts[idx] = 0;
+            g_shm_owner[idx] = 0;
+            g_shm_allowed_mask[idx] = 0;
         }
-        g_shm_pages[idx] = 0;
-        g_shm_page_counts[idx] = 0;
-        g_shm_owner[idx] = 0;
-        g_shm_allowed_mask[idx] = 0;
+    }
+    for (size_t i = 0; i < nfree; ++i) {
+        g_pmm.free_page(to_free[i]);
     }
 }
 
 int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
-    size_t slot = kMaxShmObjects;
-    for (size_t i = 0; i < g_shm_count && i < kMaxShmObjects; ++i) {
-        if (g_shm_pages[i] == 0) { slot = i; break; }
-    }
-    if (slot == kMaxShmObjects) {
-        if (g_shm_count >= kMaxShmObjects) return abi::kErrNoMem;
-        slot = g_shm_count;
-    }
     const uint32_t page_sz = g_boot->page_size;
     const uint32_t page_shift = static_cast<uint32_t>(__builtin_ctz(page_sz));
     const uint64_t npages64 = (sqe.len > page_sz)
@@ -3855,33 +4019,61 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
         : 1ULL;
     if (npages64 == 0 || npages64 > kMaxShmPagesPerObj) return abi::kErrInval;
     const size_t npages = static_cast<size_t>(npages64);
+
+    hal::PhysAddr alloc_pages[kMaxShmPagesPerObj]{};
     for (size_t p = 0; p < npages; ++p) {
         const hal::PhysAddr pa = g_pmm.alloc_page();
         if (pa == 0) {
-            for (size_t j = 0; j < p; ++j) g_pmm.free_page(g_shm_extra_pages[slot][j]);
+            for (size_t j = 0; j < p; ++j) g_pmm.free_page(alloc_pages[j]);
             return abi::kErrNoMem;
         }
         g_hal->phys_zero(pa, page_sz);
-        g_shm_extra_pages[slot][p] = pa;
+        alloc_pages[p] = pa;
     }
-    g_shm_pages[slot] = g_shm_extra_pages[slot][0];
-    g_shm_page_counts[slot] = static_cast<uint8_t>(npages);
-    g_shm_refs[slot] = 1;
-    g_shm_owner[slot] = t->id;
-    g_shm_allowed_mask[slot] = (1ULL << current_idx_ref());
+
+    uint64_t allow = (1ULL << current_idx_ref());
     if (t->is_server) {
         for (size_t i = 0; i < kMaxServices; ++i) {
             if (g_services[i].active && g_services[i].remote_cpu == 0 &&
                 g_services[i].owner_task_idx == current_idx_ref() &&
                 g_services[i].last_client_slot < kMaxTasks) {
-                g_shm_allowed_mask[slot] |= (1ULL << g_services[i].last_client_slot);
+                allow |= (1ULL << g_services[i].last_client_slot);
             }
         }
     }
-    t->shm_owned_mask |= (1ULL << slot);
-    if (slot >= g_shm_count) {
-        abi::atomic_store_rel(&g_shm_count, static_cast<uint32_t>(slot + 1));
+
+    size_t slot = kMaxShmObjects;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        for (size_t i = 0; i < g_shm_count && i < kMaxShmObjects; ++i) {
+            if (g_shm_pages[i] == 0) { slot = i; break; }
+        }
+        if (slot == kMaxShmObjects) {
+            if (g_shm_count >= kMaxShmObjects) {
+                slot = kMaxShmObjects;
+            } else {
+                slot = g_shm_count;
+            }
+        }
+        if (slot < kMaxShmObjects) {
+            for (size_t p = 0; p < npages; ++p) {
+                g_shm_extra_pages[slot][p] = alloc_pages[p];
+            }
+            g_shm_pages[slot] = alloc_pages[0];
+            g_shm_page_counts[slot] = static_cast<uint8_t>(npages);
+            g_shm_refs[slot] = 1;
+            g_shm_owner[slot] = t->id;
+            g_shm_allowed_mask[slot] = allow;
+            if (slot >= g_shm_count) {
+                abi::atomic_store_rel(&g_shm_count, static_cast<uint32_t>(slot + 1));
+            }
+        }
     }
+    if (slot == kMaxShmObjects) {
+        for (size_t j = 0; j < npages; ++j) g_pmm.free_page(alloc_pages[j]);
+        return abi::kErrNoMem;
+    }
+    t->shm_owned_mask |= (1ULL << slot);
     return static_cast<int32_t>(slot + 1); // 1-based shm_id
 }
 
@@ -3898,19 +4090,27 @@ void invalidate_aspace_pinned_rings(hal::AspaceId aspace, hal::VirtAddr start, h
 }
 
 int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
-    if (sqe.handle == 0 || sqe.handle > g_shm_count) {
-        return abi::kErrInval;
-    }
-    const size_t idx = sqe.handle - 1;
-    const hal::PhysAddr pa0 = g_shm_pages[idx];
-    if (pa0 == 0) {
-        return abi::kErrInval;
-    }
-    if (!shm_can_access(current_idx_ref(), sqe.handle)) {
-        return abi::kErrPerm;
+    hal::PhysAddr map_pas[kMaxShmPagesPerObj]{};
+    size_t total_pages = 0;
+    const size_t idx = (sqe.handle > 0) ? (sqe.handle - 1u) : kMaxShmObjects;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        if (sqe.handle == 0 || sqe.handle > g_shm_count) {
+            return abi::kErrInval;
+        }
+        const hal::PhysAddr pa0 = g_shm_pages[idx];
+        if (pa0 == 0) {
+            return abi::kErrInval;
+        }
+        if (!shm_can_access_locked(current_idx_ref(), sqe.handle)) {
+            return abi::kErrPerm;
+        }
+        total_pages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
+        if (total_pages > kMaxShmPagesPerObj) total_pages = kMaxShmPagesPerObj;
+        map_pas[0] = pa0;
+        for (size_t p = 1; p < total_pages; ++p) map_pas[p] = g_shm_extra_pages[idx][p];
     }
     const uint32_t page_sz = g_boot->page_size;
-    const size_t total_pages = g_shm_page_counts[idx] > 0 ? g_shm_page_counts[idx] : 1u;
     size_t map_pages = total_pages;
     if (sqe.len > 0) {
         if (sqe.len > total_pages * page_sz) {
@@ -3937,8 +4137,7 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     }
     invalidate_aspace_pinned_rings(t->aspace, va, va + static_cast<hal::VirtAddr>(map_bytes));
     for (size_t p = 0; p < map_pages; ++p) {
-        const hal::PhysAddr pa = (p == 0) ? pa0 : g_shm_extra_pages[idx][p];
-        if (!g_hal->aspace_map_page(t->aspace, va + p * page_sz, pa, hal::kMapRead | hal::kMapWrite)) {
+        if (!g_hal->aspace_map_page(t->aspace, va + p * page_sz, map_pas[p], hal::kMapRead | hal::kMapWrite)) {
             for (size_t j = 0; j < p; ++j) g_hal->aspace_map_page(t->aspace, va + j * page_sz, 0, 0);
             return abi::kErrInval;
         }
@@ -3948,6 +4147,7 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
         t->shm_map_pages[idx] = static_cast<uint8_t>(map_pages);
         if ((t->shm_mask & (1ULL << idx)) == 0) {
             t->shm_mask |= (1ULL << idx);
+            kern::SpinLockGuard sg(g_shm_lock);
             __atomic_fetch_add(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
         }
     }
@@ -3960,6 +4160,7 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
     }
     const size_t idx = sqe.handle - 1;
     const uint32_t page_sz = g_boot->page_size;
+    uint32_t ref_dec = 0;
     if (idx < kMaxShmObjects && (t->shm_mask & (1ULL << idx)) != 0) {
         const hal::VirtAddr va = t->shm_vas[idx];
         const size_t np = t->shm_map_pages[idx];
@@ -3973,11 +4174,19 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
         t->shm_vas[idx] = 0;
         t->shm_map_pages[idx] = 0;
         t->shm_mask &= ~(1ULL << idx);
-        if (g_shm_refs[idx] > 0) __atomic_fetch_sub(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
+        ++ref_dec;
     }
     if (idx < kMaxShmObjects && (t->shm_owned_mask & (1ULL << idx)) != 0) {
         t->shm_owned_mask &= ~(1ULL << idx);
-        if (g_shm_refs[idx] > 0) __atomic_fetch_sub(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
+        ++ref_dec;
+    }
+    if (ref_dec > 0 && idx < kMaxShmObjects) {
+        kern::SpinLockGuard sg(g_shm_lock);
+        if (g_shm_refs[idx] >= ref_dec) {
+            __atomic_fetch_sub(&g_shm_refs[idx], ref_dec, __ATOMIC_ACQ_REL);
+        } else {
+            g_shm_refs[idx] = 0;
+        }
     }
     shm_free_if_unreferenced(idx);
     return abi::kErrOk;
@@ -3987,6 +4196,7 @@ void release_task_shm(Task& t) {
     const uint32_t page_sz = g_boot->page_size;
     const hal::AspaceId aspace = t.aspace;
     uint64_t touched_mask = 0;
+    uint8_t dec_counts[kMaxShmObjects]{};
     bool unmapped_any = false;
     for (size_t idx = 0; idx < kMaxShmObjects; ++idx) {
         if ((t.shm_mask & (1ULL << idx)) != 0) {
@@ -4002,21 +4212,35 @@ void release_task_shm(Task& t) {
             t.shm_vas[idx] = 0;
             t.shm_map_pages[idx] = 0;
             t.shm_mask &= ~(1ULL << idx);
-            if (g_shm_refs[idx] > 0) __atomic_fetch_sub(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
+            ++dec_counts[idx];
             touched_mask |= (1ULL << idx);
         }
         if ((t.shm_owned_mask & (1ULL << idx)) != 0) {
             t.shm_owned_mask &= ~(1ULL << idx);
-            if (g_shm_refs[idx] > 0) __atomic_fetch_sub(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
+            ++dec_counts[idx];
             touched_mask |= (1ULL << idx);
         }
     }
     if (unmapped_any && aspace != hal::kInvalidAspace) {
         tlb_shootdown_broadcast(aspace);
     }
-    for (size_t idx = 0; idx < kMaxShmObjects; ++idx) {
-        if ((touched_mask & (1ULL << idx)) != 0) {
-            shm_free_if_unreferenced(idx);
+    if (touched_mask != 0) {
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            for (size_t idx = 0; idx < kMaxShmObjects; ++idx) {
+                if (dec_counts[idx] > 0) {
+                    if (g_shm_refs[idx] >= dec_counts[idx]) {
+                        __atomic_fetch_sub(&g_shm_refs[idx], dec_counts[idx], __ATOMIC_ACQ_REL);
+                    } else {
+                        g_shm_refs[idx] = 0;
+                    }
+                }
+            }
+        }
+        for (size_t idx = 0; idx < kMaxShmObjects; ++idx) {
+            if ((touched_mask & (1ULL << idx)) != 0) {
+                shm_free_if_unreferenced(idx);
+            }
         }
     }
 }
@@ -4113,9 +4337,10 @@ void kill_aspace_threads(hal::AspaceId aspace, const Task* exclude) {
                 }
                 for (uint32_t spin = 0; spin < 100000u; ++spin) {
                     if (__atomic_load_n(&th.running_on_cpu, __ATOMIC_ACQUIRE) == -1) break;
-                    g_kern_lock.unlock();
+                    kern_lock_release();
+                    service_pending_tlb_shootdown(static_cast<hal::CpuId>(me));
                     kern::cpu_relax();
-                    g_kern_lock.lock();
+                    kern_lock_acquire();
                     if ((spin & 0x3FFu) == 0x3FFu) {
                         const int32_t cur_rcpu = __atomic_load_n(&th.running_on_cpu, __ATOMIC_ACQUIRE);
                         if (cur_rcpu >= 0 && cur_rcpu != me && static_cast<uint32_t>(cur_rcpu) < hal::kMaxCpus) {
@@ -4188,6 +4413,7 @@ void reap_task(Task& child) {
     }
     if (slot < 64) {
         const uint64_t sbit = 1ULL << slot;
+        kern::SpinLockGuard sg(g_shm_lock);
         for (size_t i = 0; i < kMaxShmObjects; ++i) {
             g_shm_allowed_mask[i] &= ~sbit;
         }
@@ -4270,7 +4496,7 @@ struct DynamicElfStage {
     ~DynamicElfStage() { release(); }
 };
 
-bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
+[[gnu::noinline]] bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
                      bool is_server, hal::Word entry_arg, const Task* parent,
                      const char* init_args, size_t init_args_len, bool packed_args) {
@@ -4278,19 +4504,70 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         elf_data[2] != 'L' || elf_data[3] != 'F') {
         return false;
     }
+    const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);
+    const hal::VirtAddr pie_bias = boot.user_vbase + 0x40000 + ((task_id & 7u) * 0x10000);
+    constexpr size_t kUserStackPages = 4; // 16 KiB user stack
+    const hal::VirtAddr stack_top = boot.user_vbase + boot.user_vsize;
+    const hal::VirtAddr stack_base = stack_top - static_cast<hal::VirtAddr>(kUserStackPages * boot.page_size);
+    hal::PhysAddr stack_pas[kUserStackPages]{};
+    hal::VirtAddr stack_vas[kUserStackPages]{};
+
+    if (release_lock) kern_lock_release();
+    const hal::AspaceId aspace = g_hal->aspace_create();
+    if (aspace == hal::kInvalidAspace) {
+        if (release_lock) kern_lock_acquire();
+        return false;
+    }
+    const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size, pie_bias,
+                                                   boot.user_vbase, boot.user_vsize);
+    if (!elf.ok) {
+        g_hal->aspace_destroy(aspace);
+        if (release_lock) kern_lock_acquire();
+        return false;
+    }
+    bool stack_ok = true;
+    for (size_t spg = 0; spg < kUserStackPages; ++spg) {
+        const hal::PhysAddr spa = g_pmm.alloc_page();
+        if (spa == 0) {
+            for (size_t k = 0; k < spg; ++k) g_pmm.free_page(stack_pas[k]);
+            stack_ok = false;
+            break;
+        }
+        g_hal->phys_zero(spa, boot.page_size);
+        const hal::VirtAddr sva = stack_base + static_cast<hal::VirtAddr>(spg * boot.page_size);
+        if (!g_hal->aspace_map_page(aspace, sva, spa, hal::kMapRead | hal::kMapWrite)) {
+            g_pmm.free_page(spa);
+            for (size_t k = 0; k < spg; ++k) g_pmm.free_page(stack_pas[k]);
+            stack_ok = false;
+            break;
+        }
+        stack_pas[spg] = spa;
+        stack_vas[spg] = sva;
+    }
+    if (!stack_ok) {
+        g_hal->aspace_destroy(aspace);
+        for (size_t i = 0; i < elf.page_count; ++i) g_pmm.free_page(elf.pages[i]);
+        if (release_lock) kern_lock_acquire();
+        return false;
+    }
+    if (release_lock) kern_lock_acquire();
+
     size_t slot = kMaxTasks;
     for (size_t i = 0; i < g_task_count; ++i) {
         if (g_tasks[i].state == TaskState::kUnused) { slot = i; break; }
     }
     if (slot == kMaxTasks) {
-        if (g_task_count >= kMaxTasks) return false;
+        if (g_task_count >= kMaxTasks) {
+            g_hal->aspace_destroy(aspace);
+            for (size_t i = 0; i < elf.page_count; ++i) g_pmm.free_page(elf.pages[i]);
+            for (size_t k = 0; k < kUserStackPages; ++k) g_pmm.free_page(stack_pas[k]);
+            return false;
+        }
         slot = g_task_count++;
     }
 
-    const hal::AspaceId aspace = g_hal->aspace_create();
-    if (aspace == hal::kInvalidAspace) return false;
-
     Task& t = g_tasks[slot];
+    t.state = TaskState::kStopped; // Reserved until fully initialized
     t.aspace = aspace;
     t.id = task_id;
     t.reserve_stdio = true;
@@ -4355,16 +4632,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     for (size_t i = 0; i < kMaxVmasPerTask; ++i) t.vmas[i].kind = VmaKind::kFree;
     t.is_server = is_server;
     if (!is_server) g_seen_client_task = true;
-    t.state = TaskState::kRunnable;
 
-    const hal::VirtAddr pie_bias = boot.user_vbase + 0x40000 + ((t.id & 7u) * 0x10000);
-    const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size, pie_bias,
-                                                   boot.user_vbase, boot.user_vsize);
-    if (!elf.ok) {
-        g_hal->aspace_destroy(aspace);
-        t.state = TaskState::kUnused;
-        return false;
-    }
     for (size_t i = 0; i < elf.page_count && t.owned_page_count < kMaxTaskPages; ++i) {
         t.owned_pages[t.owned_page_count] = elf.pages[i];
         t.owned_vas[t.owned_page_count] = elf.vas[i];
@@ -4397,31 +4665,11 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         t.vmas[1].start     = st_low;
         t.vmas[1].end       = st_init;
     }
-
-    constexpr size_t kUserStackPages = 4; // 16 KiB user stack
-    const hal::VirtAddr stack_top = boot.user_vbase + boot.user_vsize;
-    const hal::VirtAddr stack_base = stack_top - static_cast<hal::VirtAddr>(kUserStackPages * boot.page_size);
-    for (size_t spg = 0; spg < kUserStackPages; ++spg) {
-        const hal::PhysAddr spa = g_pmm.alloc_page();
-        if (spa == 0) {
-            g_hal->aspace_destroy(aspace);
-            t.state = TaskState::kUnused;
-            return false;
-        }
-        g_hal->phys_zero(spa, boot.page_size);
-        const hal::VirtAddr sva = stack_base + static_cast<hal::VirtAddr>(spg * boot.page_size);
-        if (!g_hal->aspace_map_page(aspace, sva, spa, hal::kMapRead | hal::kMapWrite)) {
-            g_pmm.free_page(spa);
-            g_hal->aspace_destroy(aspace);
-            t.state = TaskState::kUnused;
-            return false;
-        }
-        if (t.owned_page_count < kMaxTaskPages) {
-            t.owned_pages[t.owned_page_count] = spa;
-            t.owned_vas[t.owned_page_count] = sva;
-            t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
-            ++t.owned_page_count;
-        }
+    for (size_t spg = 0; spg < kUserStackPages && t.owned_page_count < kMaxTaskPages; ++spg) {
+        t.owned_pages[t.owned_page_count] = stack_pas[spg];
+        t.owned_vas[t.owned_page_count] = stack_vas[spg];
+        t.owned_flags[t.owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
+        ++t.owned_page_count;
     }
 
     size_t nlen = 0;
@@ -4474,15 +4722,20 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     g_hal->task_init_context(&t.ctx, elf.entry, init_sp, arg);
     if (task_id >= g_next_task_id) g_next_task_id = task_id + 1;
 
-    kwrite("[kern] spawned task #");
-    kwrite_uint(task_id);
-    kwrite(" (");
-    kwrite(name);
-    kwrite(") aspace=");
-    kwrite_uint(aspace);
-    kwrite(" entry=");
-    kwrite_hex(elf.entry);
-    kwrite("\n");
+    {
+        KlogBuf log;
+        log.puts("[kern] spawned task #");
+        log.put_uint(task_id);
+        log.puts(" (");
+        log.puts(name);
+        log.puts(") aspace=");
+        log.put_uint(aspace);
+        log.puts(" entry=");
+        log.put_hex(elf.entry);
+        log.putc('\n');
+        klog_emit_unlocked_kern(log);
+    }
+    t.state = TaskState::kRunnable;
     return true;
 }
 
@@ -4494,7 +4747,10 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     DynamicElfStage elf_stage;
     char name[32];
     if (from_elf_buf) {
-        if (!elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+        kern_lock_release();
+        const bool staged = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
+        kern_lock_acquire();
+        if (!staged) {
             return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
         }
         static constexpr char kDynName[] = "elf-exec";
@@ -4534,6 +4790,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         }
         ++new_id;
     }
+    if (new_id >= g_next_task_id) g_next_task_id = new_id + 1;
     const bool spawn_srv = (sqe.op_flags & abi::kSpawnServer) != 0;
     if (spawn_srv && (caller->caps & (kCapSuper | kCapServer)) == 0) {
         return abi::kErrPerm;
@@ -4680,11 +4937,15 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
                 g_hal->ipi_send(static_cast<hal::CpuId>(t.running_on_cpu));
             }
             wake_task_waiters(t.id);
-            kwrite("[kern] killed task #");
-            kwrite_uint(t.id);
-            kwrite(" (");
-            kwrite(t.name);
-            kwrite(")\n");
+            {
+                KlogBuf log;
+                log.puts("[kern] killed task #");
+                log.put_uint(t.id);
+                log.puts(" (");
+                log.puts(t.name);
+                log.puts(")\n");
+                klog_emit_unlocked_kern(log);
+            }
             return abi::kErrOk;
         }
     }
@@ -4789,13 +5050,17 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         g_hal->ipi_send(static_cast<hal::CpuId>(t.running_on_cpu));
     }
     wake_task_waiters(t.id);
-    kwrite("[kern] signal ");
-    kwrite_uint(sig);
-    kwrite(" -> task #");
-    kwrite_uint(t.id);
-    kwrite(" (");
-    kwrite(t.name);
-    kwrite(")\n");
+    {
+        KlogBuf log;
+        log.puts("[kern] signal ");
+        log.put_uint(sig);
+        log.puts(" -> task #");
+        log.put_uint(t.id);
+        log.puts(" (");
+        log.puts(t.name);
+        log.puts(")\n");
+        klog_emit_unlocked_kern(log);
+    }
 }
 
 int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
@@ -4936,6 +5201,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
         t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
+        note_timer_deadline(t->blocked_deadline_ticks);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kChdir);
         *should_resched = true;
@@ -4949,6 +5215,7 @@ int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         uint32_t delta_ticks = (sqe.op_flags + 9u) / 10u;
         if (delta_ticks == 0) delta_ticks = 1;
         t->sleep_until_tick = g_timer_ticks + static_cast<uint64_t>(delta_ticks);
+        note_timer_deadline(t->sleep_until_tick);
     }
     if (g_timer_ticks >= t->sleep_until_tick) {
         t->sleep_until_tick = 0;
@@ -6044,7 +6311,10 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     size_t elf_size = 0;
     char name[32]{};
     if (from_elf_buf) {
-        if (!elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+        kern_lock_release();
+        const bool staged = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
+        kern_lock_acquire();
+        if (!staged) {
             return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
         }
         elf_data = elf_stage.data;
@@ -6069,36 +6339,44 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         args_buf[args_len] = '\0';
     }
 
-    const hal::AspaceId new_aspace = g_hal->aspace_create();
-    if (new_aspace == hal::kInvalidAspace) return abi::kErrNoMem;
-
+    const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr pie_bias = g_boot->user_vbase + 0x40000 + (((t->id + 1u) & 7u) * 0x10000);
+    const hal::VirtAddr stack_va = g_boot->user_vbase + g_boot->user_vsize - page_sz;
+    kern_lock_release();
+    const hal::AspaceId new_aspace = g_hal->aspace_create();
+    if (new_aspace == hal::kInvalidAspace) {
+        kern_lock_acquire();
+        return abi::kErrNoMem;
+    }
     const kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, new_aspace, elf_data, elf_size, pie_bias,
                                                    g_boot->user_vbase, g_boot->user_vsize);
     if (!elf.ok) {
         g_hal->aspace_destroy(new_aspace);
+        kern_lock_acquire();
         return abi::kErrInval;
     }
     if (elf.page_count + 1u > kMaxTaskPages) {
         g_hal->aspace_destroy(new_aspace);
         for (size_t i = 0; i < elf.page_count; ++i) g_pmm.free_page(elf.pages[i]);
+        kern_lock_acquire();
         return abi::kErrNoMem;
     }
-    const uint32_t page_sz = g_boot->page_size;
     const hal::PhysAddr stack_pa = g_pmm.alloc_page();
     if (stack_pa == 0) {
         g_hal->aspace_destroy(new_aspace);
         for (size_t i = 0; i < elf.page_count; ++i) g_pmm.free_page(elf.pages[i]);
+        kern_lock_acquire();
         return abi::kErrNoMem;
     }
     g_hal->phys_zero(stack_pa, page_sz);
-    const hal::VirtAddr stack_va = g_boot->user_vbase + g_boot->user_vsize - page_sz;
     if (!g_hal->aspace_map_page(new_aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite)) {
         g_pmm.free_page(stack_pa);
         g_hal->aspace_destroy(new_aspace);
         for (size_t i = 0; i < elf.page_count; ++i) g_pmm.free_page(elf.pages[i]);
+        kern_lock_acquire();
         return abi::kErrNoMem;
     }
+    kern_lock_acquire();
 
     // Tear down the old address space while preserving PID, FDs, CWD, env, binds, and credentials!
     const hal::AspaceId old_aspace = t->aspace;
@@ -6241,6 +6519,7 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             uint32_t delta_ticks = (sqe.op_flags + 9u) / 10u;
             if (delta_ticks == 0) delta_ticks = 1;
             t->sleep_until_tick = g_timer_ticks + static_cast<uint64_t>(delta_ticks);
+            note_timer_deadline(t->sleep_until_tick);
         }
     }
     t->state = TaskState::kBlocked;
@@ -6405,6 +6684,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 uint32_t dt = (sqe.op_flags + 9u) / 10u;
                 if (dt == 0) dt = 1;
                 t->alarm_tick = g_timer_ticks + static_cast<uint64_t>(dt);
+                note_timer_deadline(t->alarm_tick);
             }
             return abi::kErrOk;
         }
@@ -6431,15 +6711,20 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrNotImpl;
         case abi::OpCode::kExit:
             t->exit_code = sqe.op_flags;
-            t->state = TaskState::kExited;
+            t->state = TaskState::kStopped;
             cleanup_task_services(static_cast<uint32_t>(current_idx_ref()), false);
             close_task_fds(*t);
+            {
+                KlogBuf log;
+                log.puts("[kern] task #");
+                log.put_uint(t->id);
+                log.puts(" exited (code=");
+                log.put_uint(t->exit_code);
+                log.puts(")\n");
+                klog_emit_unlocked_kern(log);
+            }
+            t->state = TaskState::kExited;
             wake_task_waiters(t->id);
-            kwrite("[kern] task #");
-            kwrite_uint(t->id);
-            kwrite(" exited (code=");
-            kwrite_uint(t->exit_code);
-            kwrite(")\n");
             *should_resched = true;
             return abi::kErrOk;
     }
@@ -6701,6 +6986,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = false;
     t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
+    note_timer_deadline(t->blocked_deadline_ticks);
     t->blocked_xcore = false;
     t->batch_count = static_cast<uint8_t>(n);
     t->batch_done = 0;
@@ -7014,19 +7300,56 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 }
 
 void on_timer_tick() {
-    kern::SpinLockGuard guard(g_kern_lock);
     const hal::CpuId cpu = current_cpu();
-    ++g_per_cpu[cpu].ticks;
-    const bool idle = (__atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u);
-    const size_t cur_idx = g_per_cpu[cpu].current_idx;
-    if (!idle && cur_idx < g_task_count) {
-        ++g_tasks[cur_idx].cpu_ticks;
-        if (g_tasks[cur_idx].time_slice > 0) {
-            --g_tasks[cur_idx].time_slice;
-        }
+    __atomic_fetch_add(&g_per_cpu[cpu].ticks, 1u, __ATOMIC_RELAXED);
+    g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
+    service_pending_tlb_shootdown(cpu);
+
+    const bool is_boot_cpu = (cpu == g_boot->boot_cpu_id);
+    uint64_t now_tick = 0;
+    bool timer_due = false;
+    if (is_boot_cpu) {
+        now_tick = g_timer_ticks + 1;
+        g_timer_ticks = now_tick;
+        const uint32_t earliest = __atomic_load_n(&g_earliest_wake_tick, __ATOMIC_ACQUIRE);
+        timer_due = (earliest != 0u) && (static_cast<uint32_t>(now_tick) >= earliest);
     }
-    if (cpu == g_boot->boot_cpu_id) {
-        g_timer_ticks = g_timer_ticks + 1;
+
+    const bool idle = (__atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u);
+    const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu].current_idx, __ATOMIC_ACQUIRE);
+    bool fast_ok = !timer_due;
+    if (!idle && cur_idx < kMaxTasks) {
+        __atomic_fetch_add(&g_tasks[cur_idx].cpu_ticks, 1u, __ATOMIC_RELAXED);
+        uint8_t slice = __atomic_load_n(&g_tasks[cur_idx].time_slice, __ATOMIC_RELAXED);
+        if (slice > 0) {
+            --slice;
+            __atomic_store_n(&g_tasks[cur_idx].time_slice, slice, __ATOMIC_RELAXED);
+        }
+        if (fast_ok) {
+            if (slice == 0 ||
+                __atomic_load_n(&g_per_cpu[cpu].need_resched, __ATOMIC_ACQUIRE) != 0u ||
+                __atomic_load_n(&g_tasks[cur_idx].pending_sig_mask, __ATOMIC_ACQUIRE) != 0u ||
+                static_cast<TaskState>(__atomic_load_n(
+                    reinterpret_cast<const uint8_t*>(&g_tasks[cur_idx].state), __ATOMIC_ACQUIRE)) != TaskState::kRunnable ||
+                __atomic_load_n(&g_ready_services, __ATOMIC_ACQUIRE) != 0u) {
+                fast_ok = false;
+            }
+        }
+    } else if (!idle) {
+        fast_ok = false;
+    }
+    if (fast_ok) {
+        return; // Lock-free timer tick fast path: no g_kern_lock contention!
+    }
+
+    KernLockGuard guard;
+    if (is_boot_cpu && timer_due) {
+        uint32_t next_earliest = 0u;
+        auto track_wake = [&](uint64_t tk) {
+            if (tk == 0) return;
+            const uint32_t t32 = (tk > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(tk);
+            if (next_earliest == 0u || t32 < next_earliest) next_earliest = t32;
+        };
         for (size_t i = 0; i < g_task_count; ++i) {
             bool woke = false;
             if (g_tasks[i].state == TaskState::kBlocked &&
@@ -7072,27 +7395,35 @@ void on_timer_tick() {
                 woke = true;
             }
             if (woke) kick_idle_cpu_for(i);
+            if (g_tasks[i].state == TaskState::kBlocked) {
+                track_wake(g_tasks[i].sleep_until_tick);
+                track_wake(g_tasks[i].blocked_deadline_ticks);
+            }
+            if (g_tasks[i].state == TaskState::kRunnable || g_tasks[i].state == TaskState::kBlocked) {
+                track_wake(g_tasks[i].alarm_tick);
+            }
         }
+        __atomic_store_n(&g_earliest_wake_tick, next_earliest, __ATOMIC_RELEASE);
     }
-    g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
     // The interrupted scheduler idle loop will rescan the run queue after this IRQ.
     if (idle) return;
-    if (cur_idx < g_task_count && !g_tasks[cur_idx].in_signal && g_tasks[cur_idx].pending_sig_mask != 0) {
+    const size_t locked_cur = g_per_cpu[cpu].current_idx;
+    if (locked_cur < g_task_count && !g_tasks[locked_cur].in_signal && g_tasks[locked_cur].pending_sig_mask != 0) {
         for (uint32_t s = 1; s < 32; ++s) {
-            if ((g_tasks[cur_idx].pending_sig_mask & (1u << s)) != 0) {
-                g_tasks[cur_idx].pending_sig_mask &= ~(1u << s);
-                deliver_signal(cur_idx, s);
+            if ((g_tasks[locked_cur].pending_sig_mask & (1u << s)) != 0) {
+                g_tasks[locked_cur].pending_sig_mask &= ~(1u << s);
+                deliver_signal(locked_cur, s);
                 break;
             }
         }
     }
-    bool need_preempt = (cur_idx >= g_task_count ||
-                         g_tasks[cur_idx].state != TaskState::kRunnable ||
-                         g_tasks[cur_idx].time_slice == 0);
+    bool need_preempt = (locked_cur >= g_task_count ||
+                         g_tasks[locked_cur].state != TaskState::kRunnable ||
+                         g_tasks[locked_cur].time_slice == 0);
     if (!need_preempt) {
         for (size_t i = 0; i < g_task_count; ++i) {
-            if (i != cur_idx && task_eligible_for_cpu(i, cpu) &&
-                g_tasks[i].nice < g_tasks[cur_idx].nice) {
+            if (i != locked_cur && task_eligible_for_cpu(i, cpu) &&
+                g_tasks[i].nice < g_tasks[locked_cur].nice) {
                 need_preempt = true;
                 break;
             }
@@ -7102,7 +7433,7 @@ void on_timer_tick() {
         for (size_t i = 0; i < kMaxServices; ++i) {
             if (g_services[i].active && g_services[i].head != g_services[i].tail) {
                 const size_t owner = g_services[i].owner_task_idx;
-                if (owner != cur_idx && task_eligible_for_cpu(owner, cpu)) {
+                if (owner != locked_cur && task_eligible_for_cpu(owner, cpu)) {
                     need_preempt = true;
                     break;
                 }
@@ -7116,7 +7447,7 @@ void on_timer_tick() {
 
 intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word /*arg2*/) {
     if (num == static_cast<hal::Word>(abi::Syscall::kRingEnter)) {
-        kern::SpinLockGuard guard(g_kern_lock);
+        KernLockGuard guard;
         const hal::CpuId cpu = current_cpu();
         ++g_per_cpu[cpu].syscalls;
         Task* caller = current_task();
@@ -7154,7 +7485,7 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 }
 
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
-    kern::SpinLockGuard guard(g_kern_lock);
+    KernLockGuard guard;
     Task* t = current_task();
     if (!t) {
         schedule_next();
@@ -7288,30 +7619,36 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         }
     }
 kill_fault:
-    kwrite("[kern] user fault isolated! killing task #");
-    kwrite_uint(t->id);
-    kwrite(" (");
-    kwrite(t->name);
-    kwrite(") cause=");
-    kwrite_hex(cause);
-    kwrite(" pc=");
-    kwrite_hex(pc);
-    kwrite(" addr=");
-    kwrite_hex(fault_addr);
-    kwrite("\n");
-    t->exit_code = 128u + static_cast<uint32_t>(cause & 0x7Fu);
-    t->state = TaskState::kExited;
-    cleanup_task_services(static_cast<uint32_t>(current_idx_ref()), false);
-    close_task_fds(*t);
-    wake_task_waiters(t->id);
+    {
+        KlogBuf log;
+        log.puts("[kern] user fault isolated! killing task #");
+        log.put_uint(t->id);
+        log.puts(" (");
+        log.puts(t->name);
+        log.puts(") cause=");
+        log.put_hex(cause);
+        log.puts(" pc=");
+        log.put_hex(pc);
+        log.puts(" addr=");
+        log.put_hex(fault_addr);
+        log.putc('\n');
+        t->exit_code = 128u + static_cast<uint32_t>(cause & 0x7Fu);
+        t->state = TaskState::kStopped;
+        cleanup_task_services(static_cast<uint32_t>(current_idx_ref()), false);
+        close_task_fds(*t);
+        klog_emit_unlocked_kern(log);
+        t->state = TaskState::kExited;
+        wake_task_waiters(t->id);
+    }
     schedule_next();
 }
 
 void on_ipi(hal::CpuId cpu_id) {
     if (cpu_id >= hal::kMaxCpus) return;
     __atomic_fetch_add(&g_per_cpu[cpu_id].ipi_count, 1u, __ATOMIC_RELAXED);
-    // 1. Lock-free IPI mailbox: ping/pong, remote-read, and TLB shootdown acks.
+    // 1. Lock-free TLB shootdown + IPI mailbox (ping/pong, remote-read).
     //    MUST NOT acquire g_kern_lock here to avoid deadlock with a sender holding g_kern_lock.
+    service_pending_tlb_shootdown(cpu_id);
     InterCoreMsg msg{};
     while (g_per_cpu[cpu_id].to_cpu.pop(msg)) {
         if (msg.kind == 1) { // kPing
@@ -7320,25 +7657,13 @@ void on_ipi(hal::CpuId cpu_id) {
         } else if (msg.kind == 3) { // kRemoteRead
             g_per_cpu[cpu_id].reply_val = __atomic_add_fetch(&g_core1_remote_reads, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&g_per_cpu[cpu_id].reply_seq, g_per_cpu[cpu_id].reply_seq + 1u, __ATOMIC_RELEASE);
-        } else if (msg.kind == 9) { // kTlbShootdown
-            __atomic_fetch_add(&g_per_cpu[cpu_id].tlb_flushes, 1u, __ATOMIC_RELAXED);
-            const size_t cur_idx = g_per_cpu[cpu_id].current_idx;
-            if (cur_idx < kMaxTasks && g_tasks[cur_idx].aspace != hal::kInvalidAspace) {
-                g_hal->aspace_switch(0);
-                g_hal->aspace_switch(g_tasks[cur_idx].aspace);
-            } else {
-                g_hal->aspace_switch(0);
-            }
-            if (cpu_id < 32u) {
-                __atomic_fetch_and(&g_tlb_ack_mask, ~(1u << cpu_id), __ATOMIC_ACQ_REL);
-            }
         }
     }
     // 2. If this CPU is idle in wait_for_interrupt(), returning wakes the idle loop cleanly.
     if (__atomic_load_n(&g_per_cpu[cpu_id].idle, __ATOMIC_ACQUIRE) != 0u) return;
     // 3. If running a user task and a reschedule/signal/kill was requested, handle under g_kern_lock.
     if (__atomic_exchange_n(&g_per_cpu[cpu_id].need_resched, 0u, __ATOMIC_ACQ_REL) != 0u) {
-        kern::SpinLockGuard guard(g_kern_lock);
+        KernLockGuard guard;
         const size_t cur_idx = g_per_cpu[cpu_id].current_idx;
         if (cur_idx < g_task_count) {
             Task& cur = g_tasks[cur_idx];
@@ -7382,14 +7707,14 @@ void secondary_kernel_main(hal::CpuId cpu_id) {
     }
     __atomic_store_n(&g_per_cpu[cpu_id].idle, 0u, __ATOMIC_RELEASE);
     g_hal->timer_set_next(g_hal->timer_now() + g_tick_interval);
-    g_kern_lock.lock();
+    kern_lock_acquire();
     schedule_next();
-    g_kern_lock.unlock();
+    kern_lock_release();
     g_hal->task_run_current();
 }
 
 void on_irq(hal::IrqId irq) {
-    kern::SpinLockGuard guard(g_kern_lock);
+    KernLockGuard guard;
     if (irq < kMaxDelegatedIrqs && g_irq_owner[irq] != 0) {
         __atomic_fetch_or(&g_irq_pending_mask[irq], g_irq_owner[irq], __ATOMIC_ACQ_REL);
         for (size_t i = 0; i < g_task_count; ++i) {
@@ -7406,7 +7731,7 @@ void on_irq(hal::IrqId irq) {
 
 hal::PhysAddr pmm_alloc_pt_page() {
     const hal::PhysAddr pa = g_pmm.alloc_page();
-    if (pa != 0) ++g_pt_pages_alloc;
+    if (pa != 0) __atomic_fetch_add(&g_pt_pages_alloc, 1u, __ATOMIC_RELAXED);
     return pa;
 }
 
@@ -7438,38 +7763,15 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     return nullptr;
 }
 
-bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
+[[gnu::noinline]] bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
                     uint32_t caps, bool is_server, hal::Word entry_arg,
                     const Task* parent) {
-    size_t slot = kMaxTasks;
-    for (size_t i = 0; i < g_task_count; ++i) {
-        if (g_tasks[i].state == TaskState::kUnused) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == kMaxTasks) {
-        if (g_task_count >= kMaxTasks) return false;
-        slot = g_task_count++;
-    }
     const hal::BootModule* mod = find_module(boot, mod_name);
     if (!mod) {
         return false;
     }
-    const hal::AspaceId aspace = g_hal->aspace_create();
-    if (aspace == hal::kInvalidAspace) {
-        return false;
-    }
+    const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);
     const hal::VirtAddr pie_bias = boot.user_vbase + 0x40000 + ((id & 7u) * 0x10000);
-    const kern::ElfLoadResult loaded = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size, pie_bias,
-                                                      boot.user_vbase, boot.user_vsize);
-    if (!loaded.ok) {
-        g_hal->aspace_destroy(aspace);
-        return false;
-    }
-
-    // Allocate and map private user stack at the top of this task's address space.
-    // SPARCv9 uses 192-byte register-window stack frames, so pre-map 4 pages (32 KiB) on __sparc__.
 #ifdef __sparc__
     constexpr size_t kInitStackPages = 4;
 #else
@@ -7478,24 +7780,67 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     hal::PhysAddr stack_pas[kInitStackPages]{};
     hal::VirtAddr stack_vas[kInitStackPages]{};
     const hal::VirtAddr stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
+
+    if (release_lock) kern_lock_release();
+    const hal::AspaceId aspace = g_hal->aspace_create();
+    if (aspace == hal::kInvalidAspace) {
+        if (release_lock) kern_lock_acquire();
+        return false;
+    }
+    const kern::ElfLoadResult loaded = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size, pie_bias,
+                                                      boot.user_vbase, boot.user_vsize);
+    if (!loaded.ok) {
+        g_hal->aspace_destroy(aspace);
+        if (release_lock) kern_lock_acquire();
+        return false;
+    }
+
+    // Allocate and map private user stack at the top of this task's address space.
+    // SPARCv9 uses 192-byte register-window stack frames, so pre-map 4 pages (32 KiB) on __sparc__.
+    bool stack_ok = true;
     for (size_t sp = 0; sp < kInitStackPages; ++sp) {
         stack_pas[sp] = g_pmm.alloc_page();
         stack_vas[sp] = stack_va - static_cast<hal::VirtAddr>(sp * boot.page_size);
         if (stack_pas[sp] == 0) {
             for (size_t k = 0; k < sp; ++k) g_pmm.free_page(stack_pas[k]);
-            g_hal->aspace_destroy(aspace);
-            return false;
+            stack_ok = false;
+            break;
         }
         g_hal->phys_zero(stack_pas[sp], boot.page_size);
         if (!g_hal->aspace_map_page(aspace, stack_vas[sp], stack_pas[sp], hal::kMapRead | hal::kMapWrite)) {
             for (size_t k = 0; k <= sp; ++k) g_pmm.free_page(stack_pas[k]);
+            stack_ok = false;
+            break;
+        }
+    }
+    if (!stack_ok) {
+        g_hal->aspace_destroy(aspace);
+        for (size_t i = 0; i < loaded.page_count; ++i) g_pmm.free_page(loaded.pages[i]);
+        if (release_lock) kern_lock_acquire();
+        return false;
+    }
+    if (release_lock) kern_lock_acquire();
+
+    size_t slot = kMaxTasks;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        if (g_tasks[i].state == TaskState::kUnused) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == kMaxTasks) {
+        if (g_task_count >= kMaxTasks) {
             g_hal->aspace_destroy(aspace);
+            for (size_t i = 0; i < loaded.page_count; ++i) g_pmm.free_page(loaded.pages[i]);
+            for (size_t k = 0; k < kInitStackPages; ++k) g_pmm.free_page(stack_pas[k]);
             return false;
         }
+        slot = g_task_count++;
     }
 
     if (id >= g_next_task_id) g_next_task_id = id + 1;
     Task& t = g_tasks[slot];
+    t.state = TaskState::kStopped; // Reserved until fully initialized
     t.aspace = aspace;
     t.id = id;
     t.parent_tid = parent ? parent->id : 0;
@@ -7529,7 +7874,6 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     }
     t.is_server = is_server;
     if (!is_server) g_seen_client_task = true;
-    t.state = TaskState::kRunnable;
     t.owned_page_count = 0;
     t.pinned_ring_va = 0;
     t.pinned_ring_ptr = nullptr;
@@ -7611,15 +7955,20 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     g_hal->aspace_switch(aspace);
     const hal::Word arg0 = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(id);
     g_hal->task_init_context(&t.ctx, loaded.entry, stack_va + boot.page_size - 16, arg0);
-    kwrite("[kern] spawned task #");
-    kwrite_uint(id);
-    kwrite(" (");
-    kwrite(mod_name);
-    kwrite(") aspace=");
-    kwrite_uint(aspace);
-    kwrite(" entry=");
-    kwrite_hex(loaded.entry);
-    kwrite("\n");
+    {
+        KlogBuf log;
+        log.puts("[kern] spawned task #");
+        log.put_uint(id);
+        log.puts(" (");
+        log.puts(mod_name);
+        log.puts(") aspace=");
+        log.put_uint(aspace);
+        log.puts(" entry=");
+        log.put_hex(loaded.entry);
+        log.putc('\n');
+        klog_emit_unlocked_kern(log);
+    }
+    t.state = TaskState::kRunnable;
     return true;
 }
 
@@ -7647,6 +7996,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_pmm.init(boot.mem_regions, boot.mem_region_count, 0);
     kern::String::set_allocator(&g_pmm, 0);
 #endif
+    g_pmm.set_cpu_id_fn(ops.cpu_id);
     enumerate_pci_bus();
     kwrite("[kern] pmm: regions=");
     kwrite_uint(boot.mem_region_count);

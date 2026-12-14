@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace kern {
@@ -30,6 +31,25 @@ public:
                 return;
             }
             while (__atomic_load_n(&locked_, __ATOMIC_RELAXED) != 0u) {
+                cpu_relax();
+            }
+        }
+    }
+
+    template <typename PollFn>
+    void lock_polling(PollFn&& poll, uintptr_t* spin_counter = nullptr) {
+        uintptr_t spins = 0;
+        for (;;) {
+            if (!__atomic_exchange_n(&locked_, 1u, __ATOMIC_ACQUIRE)) {
+                if (spins > 0 && spin_counter != nullptr) {
+                    __atomic_fetch_add(spin_counter, spins, __ATOMIC_RELAXED);
+                }
+                return;
+            }
+            poll();
+            while (__atomic_load_n(&locked_, __ATOMIC_RELAXED) != 0u) {
+                poll();
+                ++spins;
                 cpu_relax();
             }
         }
