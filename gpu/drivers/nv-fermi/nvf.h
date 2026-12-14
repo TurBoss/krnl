@@ -61,6 +61,7 @@ struct Chan {
 };
 
 struct Accel;
+struct Disp;
 
 struct Device {
     FbDev base{};
@@ -77,6 +78,7 @@ struct Device {
     Gr gr;
     Chan chan;
     Accel* accel = nullptr;
+    Disp* disp = nullptr;
     const char* status = "probe";
 
     [[nodiscard]] bool cpu_visible(uint64_t vram, uint64_t len = 4) const { return vram + len <= bar1_size; }
@@ -129,6 +131,11 @@ void gr_poll_errors(Device& d);
 // accel.cc
 bool accel_init(Device& d);
 void accel_hook(Device& d);
+
+// disp.cc
+bool disp_init(Device& d);
+void disp_hook(Device& d);
+const char* disp_status(const Device& d);
 
 // Push buffer writer: method headers per cl906f, data written straight into the BAR1 ring.
 class Pb {

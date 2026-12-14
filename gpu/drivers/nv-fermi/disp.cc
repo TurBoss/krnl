@@ -1,0 +1,713 @@
+// NVIDIA Fermi (GF100) display: EVO core/cursor channels, supervisor handling, modesetting, flips, cursor
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// GF100 carries the GT214 display class (nouveau nvkm/engine/disp/{nv50,g94,gt215}.c); methods follow
+// dispnv50/{core507d,head507d,head827d,sor507d,dac507d,curs507a}.c. Supervisor interrupts are polled.
+
+#include "disp.h"
+#include "core/mem.h"
+
+namespace fb::nvf {
+namespace {
+
+// EVO channel control and user areas (nv50_disp_core_init / nv50_disp_pioc_init).
+constexpr uint32_t kChanCtrl = 0x610200, kChanPush = 0x610204, kUser = 0x640000;
+constexpr uint32_t kChidCore = 0, kChidCurs = 7; // cursor PIO channel is 7 + head
+constexpr uint32_t kHandleSync = 0xf0000000, kHandleVram = 0xf0000001;
+constexpr uint32_t kPushBytes = 0x1000, kSyncBytes = 0x1000, kInstBytes = 0x10000, kRamhtBytes = 0x1000;
+constexpr uint32_t kRamhtBits = 9;
+constexpr uint64_t kTimeout = 2000 * kMsec;
+
+// Core channel methods (cl507d.h / cl827d.h).
+constexpr uint32_t kUpdate = 0x080, kNotifierCtl = 0x084, kCtxDmaNotifier = 0x088, kGetCaps = 0x08c;
+constexpr uint32_t dac_ctrl(uint32_t i) { return 0x400 + i * 0x80; }
+constexpr uint32_t dac_pol(uint32_t i) { return 0x404 + i * 0x80; }
+constexpr uint32_t sor_ctrl(uint32_t i) { return 0x600 + i * 0x40; }
+constexpr uint32_t hm(uint32_t head, uint32_t m) { return m + head * 0x400; }
+constexpr uint32_t kPixelClock = 0x804, kHeadControl = 0x808, kOverscan = 0x810, kRasterSize = 0x814;
+constexpr uint32_t kSyncEnd = 0x818, kBlankEnd = 0x81c, kBlankStart = 0x820, kVertBlank2 = 0x824;
+constexpr uint32_t kVertBlankDmi = 0x828, kDefaultBase = 0x82c, kLutLo = 0x840, kCtxDmaLut = 0x85c;
+constexpr uint32_t kOffset = 0x860, kSize = 0x868, kStorage = 0x86c, kParams = 0x870, kCtxDmaIso = 0x874;
+constexpr uint32_t kCursorCtl = 0x880, kCursorOffset = 0x884, kCtxDmaCursor = 0x89c, kDither = 0x8a0;
+constexpr uint32_t kScaler = 0x8a4, kProcamp = 0x8a8, kPointIn = 0x8c0, kSizeIn = 0x8c8, kSizeOut = 0x8d8;
+constexpr uint32_t kSizeOutMin = 0x8dc, kBaseUsage = 0x900, kOvlyUsage = 0x904;
+
+constexpr uint32_t kNotifyEnable = 0x80000000; // MODE_WRITE, OFFSET 0, NOTIFY_ENABLE
+constexpr uint32_t kCursorOn = 0x85000000;     // ENABLE | A8R8G8B8 | W64_H64 | ALPHA_BLEND
+constexpr uint32_t kCursorOff = 0x05000000;
+constexpr uint32_t kFormatA8R8G8B8 = 0xcf << 8;
+constexpr uint32_t kProtoTmdsA = 1, kProtoTmdsB = 2, kProtoDualTmds = 5;
+
+// Assembly (+0) / armed (+4) state mirrors.
+constexpr uint32_t head_mirror(uint32_t head, uint32_t reg, bool arm) { return reg + head * 0x540 + (arm ? 4 : 0); }
+
+Disp& D(Device& d) { return *d.disp; }
+
+// ---- instance memory: RAMHT and GF100 context DMA objects ----
+
+void ramht_insert(Device& d, uint32_t handle, uint32_t obj_off, uint32_t chid) {
+    Disp& s = D(d);
+    uint32_t hash = 0;
+    for (uint32_t h = handle; h; h >>= kRamhtBits) hash ^= h & ((1u << kRamhtBits) - 1);
+    hash ^= chid << (kRamhtBits - 4);
+    const uint32_t entries = kRamhtBytes / 8;
+    for (uint32_t i = 0; i < entries; ++i) {
+        const uint32_t co = (hash + i) % entries;
+        const uint64_t at = s.inst.vram + co * 8u;
+        if (d.vrd32(at + 4)) continue;
+        d.vwr32(at + 0, handle);
+        d.vwr32(at + 4, (chid << 28 | chid) | obj_off << 10);
+        return;
+    }
+}
+
+void ctxdma(Device& d, uint32_t obj_off, uint64_t start, uint64_t limit) {
+    const uint64_t at = D(d).inst.vram + obj_off;
+    // usergf100.c without class arguments: KIND_PITCH, PRIV_US, unknown field 2; VRAM target, RDWR.
+    d.vwr32(at + 0x00, (0u << 22) | (1u << 20) | 0x3d | 0x00010000 | 0x00080000);
+    d.vwr32(at + 0x04, static_cast<uint32_t>(limit));
+    d.vwr32(at + 0x08, static_cast<uint32_t>(start));
+    d.vwr32(at + 0x0c, static_cast<uint32_t>(limit >> 32) << 24 | static_cast<uint32_t>(start >> 32));
+    d.vwr32(at + 0x10, 0);
+    d.vwr32(at + 0x14, 2u << 16);
+}
+
+// ---- interrupt / supervisor servicing ----
+
+void ior_state(Device& d, bool sor, uint32_t id, bool arm, IorState& st) {
+    const uint32_t ctrl = d.mmio.rd((sor ? 0x610794 : 0x610b58) + id * 8 + (arm ? 4 : 0));
+    st.proto_evo = (ctrl >> 8) & 0xf;
+    st.head = ctrl & 3;
+    st.link = 0;
+    if (sor) {
+        switch (st.proto_evo) {
+        case 0: st.link = 1; break; // LVDS
+        case 1: st.link = 1; break;
+        case 2: st.link = 2; break;
+        case 5: st.link = 3; break;
+        case 8: st.link = 1; break; // DP
+        case 9: st.link = 2; break;
+        default: break;
+        }
+    }
+}
+
+const DcbOutput* outp_at(Disp& s, int8_t idx) {
+    return idx >= 0 && static_cast<size_t>(idx) < s.outs.size() ? &s.outs[static_cast<size_t>(idx)] : nullptr;
+}
+
+bool ied(Device& d, uint32_t head, const DcbOutput& o, OutpEntry& e) {
+    const uint32_t l = o.link & 1 ? 1 : o.link & 2 ? 2 : 0; // ffs(link)
+    const uint16_t mask = static_cast<uint16_t>((0x100u << head) | l << 6 | o.or_mask);
+    return ied_outp_match(D(d).bios, o.hasht, mask, e);
+}
+
+void run_script(Device& d, uint16_t script, const DcbOutput& o, uint32_t ior, uint32_t link, uint32_t head) {
+    Disp& s = D(d);
+    InitArgs a{&o, static_cast<int>(ior), static_cast<int>(link), static_cast<int>(head)};
+    if (script && !bios_init_run(d, s.bios, s.crystal, script, a)) ++s.errors;
+}
+
+// OffInt1/OffInt2 of the output currently attached (nv50_disp_super_ied_off).
+void ied_off(Device& d, uint32_t head, uint32_t id) {
+    Disp& s = D(d);
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        const bool sor = pass == 1;
+        const uint32_t n = sor ? kDispSors : kDispDacs;
+        for (uint32_t i = 0; i < n; ++i) {
+            IorState& arm = sor ? s.sor_arm[i] : s.dac_arm[i];
+            if (!(arm.head & (1u << head))) continue;
+            OutpEntry e;
+            const DcbOutput* o = outp_at(s, arm.outp);
+            if (o && ied(d, head, *o, e)) run_script(d, e.script[id], *o, i, arm.link, head);
+            return;
+        }
+    }
+}
+
+// OnInt2/OnInt3 for the output being attached (nv50_disp_super_ied_on); returns the OR or -1.
+int ied_on(Device& d, uint32_t head, uint32_t id, bool& is_sor) {
+    Disp& s = D(d);
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        const bool sor = pass == 1;
+        const uint32_t n = sor ? kDispSors : kDispDacs;
+        for (uint32_t i = 0; i < n; ++i) {
+            IorState& asy = sor ? s.sor_asy[i] : s.dac_asy[i];
+            if (!(asy.head & (1u << head))) continue;
+            is_sor = sor;
+            const DcbOutput* o = outp_at(s, asy.outp);
+            OutpEntry e;
+            OcfgEntry c;
+            const uint8_t flags = sor && asy.link == 3 ? 0x01 : 0x00;
+            if (o && ied(d, head, *o, e) && ied_ocfg_match(s.bios, e, asy.proto_evo, flags, c)) {
+                const uint16_t script = ied_oclk_match(s.bios, c.clkcmp[id], s.head_khz[head]);
+                run_script(d, script, *o, i, asy.link, head);
+            }
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void supervisor(Device& d, uint32_t pending) {
+    Disp& s = D(d);
+    const Mmio& m = d.mmio;
+    const uint32_t super = m.rd(0x610030);
+    if (pending & 0x10) {
+        for (uint32_t h = 0; h < kDispHeads; ++h) s.head_khz[h] = m.rd(head_mirror(h, 0x610ad0, false)) & 0x3fffff;
+        for (uint32_t i = 0; i < kDispDacs; ++i) {
+            ior_state(d, false, i, true, s.dac_arm[i]);
+            ior_state(d, false, i, false, s.dac_asy[i]);
+        }
+        for (uint32_t i = 0; i < kDispSors; ++i) {
+            ior_state(d, true, i, true, s.sor_arm[i]);
+            ior_state(d, true, i, false, s.sor_asy[i]);
+        }
+        for (uint32_t h = 0; h < kDispHeads; ++h)
+            if ((super & (0x20u << h)) && (super & (0x80u << h))) ied_off(d, h, 1);
+    } else if (pending & 0x20) {
+        for (uint32_t h = 0; h < kDispHeads; ++h)
+            if (super & (0x80u << h)) ied_off(d, h, 2);
+        for (uint32_t h = 0; h < kDispHeads; ++h)
+            if ((super & (0x200u << h)) && s.head_khz[h] &&
+                !pll_set(d, s.bios, s.crystal, kPllVpll0 + h, s.head_khz[h]))
+                ++s.errors;
+        for (uint32_t h = 0; h < kDispHeads; ++h) {
+            if (!(super & (0x80u << h))) continue;
+            bool sor = false;
+            const int ior = ied_on(d, h, 0, sor);
+            if (ior < 0) continue;
+            m.mask(0x614200 + h * 0x800, 0x0000000f, 0); // RG clock divider: SOR/DAC use 0
+            const uint32_t off = static_cast<uint32_t>(ior) * 0x800;
+            if (sor) {
+                const uint32_t div = s.sor_asy[ior].link == 3;
+                m.mask(0x614300 + off, 0x00000707, div << 8 | div);
+            } else {
+                m.mask(0x614280 + off, 0x07070707, 0);
+            }
+        }
+    } else if (pending & 0x40) {
+        for (uint32_t h = 0; h < kDispHeads; ++h) {
+            bool sor = false;
+            if (super & (0x80u << h)) (void)ied_on(d, h, 1, sor);
+        }
+    }
+    m.wr(0x610030, 0x80000000);
+}
+
+void service(Device& d) {
+    Disp& s = D(d);
+    const Mmio& m = d.mmio;
+    uint32_t intr0 = m.rd(0x610020);
+    while (intr0 & 0x001f0000) {
+        const uint32_t chid = static_cast<uint32_t>(__builtin_ctz(intr0 & 0x001f0000)) - 16;
+        s.last_error = m.rd(0x610080 + chid * 8);
+        ++s.errors;
+        m.wr(0x610020, 0x00010000u << chid);
+        m.wr(0x610080 + chid * 8, 0x90000000);
+        intr0 &= ~(0x00010000u << chid);
+    }
+    const uint32_t intr1 = m.rd(0x610024);
+    if (intr1 & 0x70) {
+        m.wr(0x610024, intr1 & 0x70);
+        supervisor(d, intr1 & 0x70);
+    }
+}
+
+// ---- core channel push buffer (nv50_dmac_kick / _wind / _wait) ----
+
+uint32_t get_ptr(Device& d) { return (d.mmio.rd(kUser + kChidCore * 0x1000 + 4) >> 2) & 0x3ff; }
+
+void put_ptr(Device& d, uint32_t dw) {
+    Disp& s = D(d);
+    // EVO fetches from VRAM behind BAR1 writes: flush before moving PUT.
+    d.mmio.wr(0x070000, 1);
+    (void)d.mmio.wait_eq(0x070000, 2, 0);
+    d.mmio.wr(kUser + kChidCore * 0x1000, dw << 2);
+    s.put = dw;
+}
+
+template <class C> bool poll(Device& d, C&& done, uint64_t timeout = kTimeout) {
+    const uint64_t end = d.mmio.ns() + timeout;
+    for (;;) {
+        service(d);
+        if (done()) return true;
+        if (d.mmio.ns() > end) return false;
+    }
+}
+
+bool kick(Device& d) {
+    Disp& s = D(d);
+    const uint32_t n = static_cast<uint32_t>(s.batch.size());
+    if (s.batch.failed()) {
+        s.batch.reset();
+        return false;
+    }
+    if (!n) return true;
+    if (n > s.max) return false;
+    if (s.cur + n >= s.max) {
+        if (get_ptr(d) == 0 && !poll(d, [&] { return get_ptr(d) != 0; })) return false;
+        d.vwr32(s.push.vram + s.cur * 4u, evo_jump(0));
+        s.cur = 0;
+        put_ptr(d, 0);
+    }
+    auto free = [&] {
+        const uint32_t get = get_ptr(d);
+        return get > s.cur ? get - s.cur - 5 : s.max - s.cur;
+    };
+    if (!poll(d, [&] { const uint32_t f = free(); return f >= n && f <= s.max; })) return false;
+    for (uint32_t i = 0; i < n; ++i) d.vwr32(s.push.vram + (s.cur + i) * 4u, s.batch[i]);
+    s.cur += n;
+    s.batch.clear();
+    put_ptr(d, s.cur);
+    return true;
+}
+
+void mthd(Device& d, uint32_t m, uint32_t v) {
+    Disp& s = D(d);
+    s.batch.push(evo_mthd_hdr(m, 1));
+    s.batch.push(v);
+}
+
+bool sync_wait(Device& d, uint32_t word) {
+    return poll(d, [&] { return d.vrd32(D(d).sync.vram + word * 4u) & 1u; });
+}
+
+// UPDATE, optionally bracketed by the completion notifier (core507d_update / ntfy_wait_done).
+bool update(Device& d, bool wait) {
+    if (wait) {
+        d.vwr32(D(d).sync.vram, 0);
+        mthd(d, kNotifierCtl, kNotifyEnable);
+    }
+    mthd(d, kUpdate, 0);
+    if (wait) mthd(d, kNotifierCtl, 0);
+    return kick(d) && (!wait || sync_wait(d, 0));
+}
+
+// ---- channel bring-up ----
+
+bool core_init(Device& d) {
+    Disp& s = D(d);
+    const Mmio& m = d.mmio;
+    if ((m.rd(kChanCtrl) & 0x009f0000) == 0x00020000) m.mask(kChanCtrl, 0x00800000, 0x00800000);
+    if ((m.rd(kChanCtrl) & 0x003f0000) == 0x00030000) m.mask(kChanCtrl, 0x00600000, 0x00600000);
+    m.wr(kChanPush, static_cast<uint32_t>(s.push.vram >> 8) | 1u); // VRAM target
+    m.wr(0x610208, 0x00010000);
+    m.wr(0x61020c, 0x00000000);
+    m.mask(kChanCtrl, 0x00000010, 0x00000010);
+    m.wr(kUser, 0);
+    m.wr(kChanCtrl, 0x01000013);
+    if (!m.wait_eq(kChanCtrl, 0x80000000, 0)) return false;
+    s.cur = s.put = 0;
+    s.evo = true;
+    mthd(d, kCtxDmaNotifier, kHandleSync);
+    if (!kick(d)) return false;
+    // GET_CAPABILITIES doubles as the first notifier round trip (core507d_caps_init).
+    d.vwr32(s.sync.vram + 4, 0);
+    mthd(d, kNotifierCtl, kNotifyEnable);
+    mthd(d, kGetCaps, 0);
+    mthd(d, kNotifierCtl, 0);
+    return kick(d) && sync_wait(d, 1);
+}
+
+void core_fini(Device& d) {
+    const Mmio& m = d.mmio;
+    m.mask(kChanCtrl, 0x00000010, 0);
+    m.mask(kChanCtrl, 0x00000003, 0);
+    (void)m.wait_eq(kChanCtrl, 0x001e0000, 0);
+    D(d).evo = false;
+}
+
+bool curs_init(Device& d) {
+    const Mmio& m = d.mmio;
+    const uint32_t ctrl = kChanCtrl + (kChidCurs + D(d).head) * 0x10;
+    m.wr(ctrl, 0x00002000);
+    if (!m.wait_eq(ctrl, 0x00030000, 0)) return false;
+    m.wr(ctrl, 0x00000001);
+    return D(d).curs_chan = m.wait_eq(ctrl, 0x00030000, 0x00010000);
+}
+
+// nv50_disp_init: capability mirrors, VBIOS hand-over, instance pointer, interrupt enables.
+bool disp_hw_init(Device& d) {
+    Disp& s = D(d);
+    const Mmio& m = d.mmio;
+    m.wr(0x610184, m.rd(0x614004));
+    for (uint32_t h = 0; h < kDispHeads; ++h)
+        for (uint32_t r = 0; r < 4; ++r) m.wr(0x610190 + h * 0x10 + r * 4, m.rd(0x616100 + h * 0x800 + r * 4));
+    for (uint32_t i = 0; i < kDispDacs; ++i) m.wr(0x6101d0 + i * 4, m.rd(0x61a000 + i * 0x800));
+    for (uint32_t i = 0; i < kDispSors; ++i) m.wr(0x6101e0 + i * 4, m.rd(0x61c000 + i * 0x800));
+    for (uint32_t i = 0; i < 3; ++i) m.wr(0x6101f0 + i * 4, m.rd(0x61e000 + i * 0x800));
+    if (m.rd(0x610024) & 0x00000100) {
+        m.wr(0x610024, 0x00000100);
+        m.mask(0x6194e8, 0x00000001, 0);
+        if (!m.wait_eq(0x6194e8, 0x00000002, 0)) return false;
+    }
+    m.wr(0x610010, static_cast<uint32_t>(s.inst.vram >> 8) | 9);
+    m.wr(0x61002c, 0x00000370);
+    m.wr(0x610028, 0x00000000);
+
+    // nvkm_disp_init(): every OR's normal (attached) power state fully on.
+    for (uint32_t i = 0; i < kDispDacs; ++i) {
+        if (!(s.dac_mask & (1u << i))) continue;
+        const uint32_t r = 0x61a004 + i * 0x800;
+        (void)m.wait_eq(r, 0x80000000, 0);
+        m.mask(r, 0xc0000055, 0x80000000);
+        (void)m.wait_eq(r, 0x80000000, 0);
+    }
+    for (uint32_t i = 0; i < kDispSors; ++i) {
+        if (!(s.sor_mask & (1u << i))) continue;
+        const uint32_t r = 0x61c004 + i * 0x800;
+        (void)m.wait_eq(r, 0x80000000, 0);
+        m.mask(r, 0x80000001, 0x80000001);
+        (void)m.wait_eq(r, 0x80000000, 0);
+        (void)m.wait_eq(0x61c030 + i * 0x800, 0x10000000, 0);
+    }
+    return true;
+}
+
+// ---- output selection ----
+
+bool outp_ior(const DcbOutput& o, bool& sor, uint32_t& id, uint8_t& proto) {
+    if (o.location != 0 || !o.or_mask) return false;
+    id = static_cast<uint32_t>(__builtin_ctz(o.or_mask));
+    switch (o.type) {
+    case kDcbAnalog: sor = false, proto = 0; return id < kDispDacs;
+    case kDcbTmds: sor = true, proto = 1; return id < kDispSors;
+    case kDcbLvds: sor = true, proto = 0; return id < kDispSors;
+    case kDcbDp: sor = true, proto = 8; return id < kDispSors;
+    default: return false;
+    }
+}
+
+// nvkm_outp_init(): which DCB outputs the VBIOS left attached to a head.
+int find_lit_output(Device& d) {
+    Disp& s = D(d);
+    int best = -1;
+    for (size_t i = 0; i < s.outs.size(); ++i) {
+        const DcbOutput& o = s.outs[i];
+        bool sor = false;
+        uint32_t id = 0;
+        uint8_t proto = 0;
+        if (!outp_ior(o, sor, id, proto)) continue;
+        IorState& arm = sor ? s.sor_arm[id] : s.dac_arm[id];
+        ior_state(d, sor, id, true, arm);
+        uint8_t p = 0xff;
+        if (!sor) p = arm.proto_evo == 0 ? 0 : 0xff;
+        else if (arm.proto_evo == 0) p = 0;
+        else if (arm.proto_evo == 1 || arm.proto_evo == 2 || arm.proto_evo == 5) p = 1;
+        else if (arm.proto_evo == 8 || arm.proto_evo == 9) p = 8;
+        if (!arm.head || p != proto) continue;
+        arm.outp = static_cast<int8_t>(i);
+        if (best < 0) best = static_cast<int>(i);
+    }
+    return best;
+}
+
+uint32_t max_clock(Disp& s) {
+    const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
+    if (o.type == kDcbAnalog) return o.crt_maxfreq ? o.crt_maxfreq : 350000;
+    if (s.edid.valid && s.edid.hdmi) return 225000; // nouveau get_tmds_link_bandwidth(), Fermi HDMI
+    return o.duallink ? 330000 : 165000;
+}
+
+// Boot raster rebuilt from the armed head state mirrors (inverse of evo_raster()).
+bool boot_timing(Device& d, ModeTiming& t) {
+    Disp& s = D(d);
+    const Mmio& m = d.mmio;
+    const uint32_t h = s.head;
+    const uint32_t be = m.rd(head_mirror(h, 0x610ae8, true)), bs = m.rd(head_mirror(h, 0x610af0, true));
+    const uint32_t tot = m.rd(head_mirror(h, 0x610af8, true)), se = m.rd(head_mirror(h, 0x610b00, true));
+    const uint32_t hbe = be & 0xffff, vbe = be >> 16, hbs = bs & 0xffff, vbs = bs >> 16;
+    const uint32_t ht = tot & 0xffff, vt = tot >> 16;
+    if (hbs <= hbe || vbs <= vbe || ht <= hbe + 1 || vt <= vbe + 1) return false;
+    t = ModeTiming{};
+    t.clock = m.rd(head_mirror(h, 0x610ad0, true)) & 0x3fffff;
+    t.hdisplay = static_cast<uint16_t>(hbs - hbe), t.vdisplay = static_cast<uint16_t>(vbs - vbe);
+    t.htotal = static_cast<uint16_t>(ht), t.vtotal = static_cast<uint16_t>(vt);
+    t.hsync_start = static_cast<uint16_t>(ht - hbe - 1), t.vsync_start = static_cast<uint16_t>(vt - vbe - 1);
+    t.hsync_end = static_cast<uint16_t>(t.hsync_start + (se & 0xffff) + 1);
+    t.vsync_end = static_cast<uint16_t>(t.vsync_start + (se >> 16) + 1);
+    const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
+    const uint32_t id = static_cast<uint32_t>(__builtin_ctz(o.or_mask));
+    const uint32_t pol = o.type == kDcbAnalog ? m.rd(0x610bdc + id * 8 + 4) : m.rd(0x610794 + id * 8 + 4) >> 12;
+    t.flags = (pol & 1 ? kModeNHSync : kModePHSync) | (pol & 2 ? kModeNVSync : kModePVSync);
+    return t.clock != 0;
+}
+
+// ---- head programming ----
+
+void push_cursor(Device& d, bool on) {
+    Disp& s = D(d);
+    const uint32_t h = s.head;
+    if (on) {
+        mthd(d, hm(h, kCursorCtl), kCursorOn);
+        mthd(d, hm(h, kCursorOffset), static_cast<uint32_t>((s.curs.vram + s.curs_idx * kCursorSize) >> 8));
+        mthd(d, hm(h, kCtxDmaCursor), kHandleVram);
+    } else {
+        mthd(d, hm(h, kCursorCtl), kCursorOff);
+        mthd(d, hm(h, kCtxDmaCursor), 0);
+    }
+}
+
+// One core update per modeset, as nouveau does for non-DP outputs: OR control, then the head state.
+bool program(Device& d, const ModeTiming& t, uint64_t surf, uint32_t pitch) {
+    Disp& s = D(d);
+    const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
+    EvoRaster r;
+    if (!evo_raster(t, r) || (pitch & 0xff) || (pitch >> 8) > 0x3ff || (surf & 0xff)) return false;
+    bool sor = false;
+    uint32_t id = 0;
+    uint8_t proto = 0;
+    if (!outp_ior(o, sor, id, proto)) return false;
+    const uint32_t h = s.head, nh = (t.flags & kModeNHSync) ? 1 : 0, nv = (t.flags & kModeNVSync) ? 1 : 0;
+
+    // Software OR routing for the supervisor scripts (nvkm_outp_acquire / route).
+    IorState& asy = sor ? s.sor_asy[id] : s.dac_asy[id];
+    IorState& arm = sor ? s.sor_arm[id] : s.dac_arm[id];
+    asy.outp = arm.outp = static_cast<int8_t>(s.outp);
+
+    if (sor) {
+        uint32_t p = kProtoTmdsB;
+        if (o.link & 1) p = t.clock >= 165000 && o.duallink && !s.edid.hdmi ? kProtoDualTmds : kProtoTmdsA;
+        mthd(d, sor_ctrl(id), (1u << h) | p << 8 | nh << 12 | nv << 13);
+    } else {
+        mthd(d, dac_ctrl(id), 1u << h);
+        mthd(d, dac_pol(id), nh | nv << 1);
+    }
+
+    const uint32_t wh = t.hdisplay | static_cast<uint32_t>(t.vdisplay) << 16;
+    mthd(d, hm(h, kScaler), 0);
+    mthd(d, hm(h, kSizeIn), wh);
+    mthd(d, hm(h, kSizeOut), wh);
+    mthd(d, hm(h, kSizeOutMin), wh);
+    mthd(d, hm(h, kPixelClock), r.clock | 2u << 22);
+    mthd(d, hm(h, kHeadControl), 0);
+    mthd(d, hm(h, kOverscan), 0);
+    mthd(d, hm(h, kRasterSize), r.h_active | r.v_active << 16);
+    mthd(d, hm(h, kSyncEnd), r.h_synce | r.v_synce << 16);
+    mthd(d, hm(h, kBlankEnd), r.h_blanke | r.v_blanke << 16);
+    mthd(d, hm(h, kBlankStart), r.h_blanks | r.v_blanks << 16);
+    mthd(d, hm(h, kVertBlank2), r.v_blank2s | r.v_blank2e << 16);
+    mthd(d, hm(h, kVertBlankDmi), r.blankus & 0xfff);
+    mthd(d, hm(h, kDefaultBase), 0);
+    mthd(d, hm(h, kOffset), static_cast<uint32_t>(surf >> 8));
+    mthd(d, hm(h, kSize), wh);
+    mthd(d, hm(h, kStorage), (pitch >> 8) << 8 | 1u << 20); // pitch layout, one GOB
+    mthd(d, hm(h, kParams), kFormatA8R8G8B8);
+    mthd(d, hm(h, kCtxDmaIso), kHandleVram);
+    mthd(d, hm(h, kPointIn), 0);
+    mthd(d, hm(h, kBaseUsage), 0);       // base channel unused: the core surface is scanned out
+    mthd(d, hm(h, kOvlyUsage), 1u << 8); // BPP_16, not usable
+    mthd(d, hm(h, kDither), 0); // dithering disabled
+    mthd(d, hm(h, kProcamp), 1024u << 8);
+    mthd(d, hm(h, kLutLo), 0);
+    mthd(d, hm(h, kCtxDmaLut), 0);
+    push_cursor(d, s.curs_on); // full head state on every modeset, as nv50_head_atomic_check() does
+    if (!update(d, true)) return false;
+    s.mode = t;
+    s.surf = surf;
+    s.pitch = pitch;
+    s.fb_w = t.hdisplay;
+    s.fb_h = t.vdisplay;
+    return true;
+}
+
+void clear_fb(Device& d, uint32_t pitch, uint32_t h) {
+    volatile uint32_t* p = d.base.pixels;
+    const size_t n = static_cast<size_t>(pitch) / 4 * h;
+    for (size_t i = 0; i < n; ++i) p[i] = 0;
+}
+
+bool cursor_pos(Device& d) {
+    Disp& s = D(d);
+    if (!s.curs_chan) return false;
+    const Mmio& m = d.mmio;
+    const uint32_t user = kUser + (kChidCurs + s.head) * 0x1000;
+    if (!m.wait(100 * kMsec, [&] { return (m.rd(user + 0x08) & 0x3f) >= 4; })) return false;
+    const uint32_t x = static_cast<uint32_t>(s.curs_x - static_cast<int32_t>(s.hot_x)) & 0xffff;
+    const uint32_t y = static_cast<uint32_t>(s.curs_y - static_cast<int32_t>(s.hot_y)) & 0xffff;
+    m.wr(user + 0x84, x | y << 16);
+    m.wr(user + 0x80, 0); // UPDATE, not interlocked with core
+    return true;
+}
+
+// ---- FbDev hooks ----
+
+Device& dev(FbDev* self) { return *reinterpret_cast<Device*>(self); }
+
+bool nvf_set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) {
+    return bpp == 32 && disp_set_mode(dev(self), w, h);
+}
+
+bool nvf_set_scanout(FbDev* self, uint32_t off, bool vsync) {
+    Device& d = dev(self);
+    Disp& s = D(d);
+    service(d);
+    if (!s.evo || (off & 0xff) || off + d.base.fb_bytes > d.base.vram_bytes) return false;
+    const uint64_t surf = d.scanout_vram + off;
+    if (surf == s.surf && !vsync) return true;
+    mthd(d, hm(s.head, kOffset), static_cast<uint32_t>(surf >> 8));
+    if (!update(d, vsync)) return false;
+    s.surf = surf;
+    return true;
+}
+
+bool nvf_cursor_set(FbDev* self, const uint32_t* argb, uint32_t hot_x, uint32_t hot_y) {
+    Device& d = dev(self);
+    Disp& s = D(d);
+    service(d);
+    if (!s.evo) return false;
+    const uint32_t next = s.curs_idx ^ 1;
+    const uint64_t at = s.curs.vram + next * kCursorSize;
+    for (uint32_t i = 0; i < 64 * 64; ++i) d.vwr32(at + i * 4u, argb ? argb[i] : 0);
+    s.curs_idx = next;
+    s.hot_x = hot_x & 63, s.hot_y = hot_y & 63;
+    if (s.curs_on) {
+        push_cursor(d, true);
+        if (!update(d, false)) return false;
+    }
+    return cursor_pos(d);
+}
+
+bool nvf_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
+    Device& d = dev(self);
+    Disp& s = D(d);
+    service(d);
+    if (!s.evo) return false;
+    s.curs_x = x, s.curs_y = y;
+    const bool ok = cursor_pos(d);
+    if (visible != s.curs_on) {
+        s.curs_on = visible;
+        push_cursor(d, visible);
+        if (!update(d, false)) return false;
+    }
+    return ok;
+}
+
+bool alloc_objects(Device& d) {
+    Disp& s = D(d);
+    s.inst = d.alloc(d.gpu_heap, kInstBytes, kInstBytes);
+    s.push = d.alloc(d.cpu_heap, kPushBytes, 0x1000);
+    s.sync = d.alloc(d.cpu_heap, kSyncBytes, 0x1000);
+    s.curs = d.alloc(d.cpu_heap, 2 * kCursorSize, 0x1000);
+    if (!s.inst || !s.push || !s.sync || !s.curs) return false;
+    d.vfill(s.inst);
+    d.vfill(s.push);
+    d.vfill(s.sync);
+    d.vfill(s.curs);
+    s.max = kPushBytes / 4 - 1 - 12; // the last 12 dwords are unusable before GV100
+    ctxdma(d, kRamhtBytes + 0x00, s.sync.vram, s.sync.vram + kSyncBytes - 1);
+    ctxdma(d, kRamhtBytes + 0x20, 0, d.vram_size - 1);
+    ramht_insert(d, kHandleSync, kRamhtBytes + 0x00, kChidCore);
+    ramht_insert(d, kHandleVram, kRamhtBytes + 0x20, kChidCore);
+    return true;
+}
+
+} // namespace
+
+bool disp_set_mode(Device& d, uint32_t w, uint32_t h) {
+    Disp& s = D(d);
+    service(d);
+    if (!s.evo || s.outp < 0) return false;
+    ModeTiming t;
+    if (!mode_pick(s.edid.valid ? &s.edid : nullptr, w, h, max_clock(s), t)) {
+        // Without a listed timing only the current raster may be reprogrammed.
+        if (w != s.mode.hdisplay || h != s.mode.vdisplay) return false;
+        t = s.mode;
+    }
+    const uint32_t pitch = ((w + 63u) & ~63u) * 4u;
+    const size_t bytes = static_cast<size_t>(pitch) * h;
+    if (bytes > d.base.vram_bytes) return false;
+
+    const ModeTiming old = s.mode;
+    const uint64_t old_surf = s.surf;
+    const uint32_t old_pitch = s.pitch;
+    const bool same_layout = pitch == d.base.pitch && old_surf == d.scanout_vram;
+    if (!same_layout) clear_fb(d, pitch, h);
+    if (!program(d, t, d.scanout_vram, pitch)) {
+        // Fail safe: put the previous configuration back.
+        if (old.clock) (void)program(d, old, old_surf, old_pitch);
+        return false;
+    }
+    FbDev& b = d.base;
+    b.width = w;
+    b.height = h;
+    b.pitch = pitch;
+    b.fb_bytes = bytes;
+    if (s.curs_on) (void)cursor_pos(d);
+    return true;
+}
+
+bool disp_init(Device& d) {
+    d.disp = gpu::make<Disp>();
+    if (!d.disp) return false;
+    Disp& s = *d.disp;
+    const Mmio& m = d.mmio;
+    s.crystal = crystal_khz(m);
+    auto fail = [&](const char* why) {
+        s.status = why;
+        return false;
+    };
+
+    if (!bios_shadow(d, s.bios)) return fail("ok gf100, boot fb: VBIOS shadow failed");
+    if (!dcb_parse(s.bios, s.outs) || s.outs.empty()) return fail("ok gf100, boot fb: no DCB 4.x table");
+    s.dac_mask = (m.rd(0x614004) & 0x00700000) >> 20;
+    s.sor_mask = (m.rd(0x614004) & 0x0f000000) >> 24;
+
+    s.outp = find_lit_output(d);
+    if (s.outp < 0) return fail("ok gf100, boot fb: no active VBIOS output");
+    const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
+    if (o.type != kDcbTmds && o.type != kDcbAnalog) return fail("ok gf100, boot fb: active output is not TMDS/CRT");
+    bool sor = false;
+    uint32_t id = 0;
+    uint8_t proto = 0;
+    (void)outp_ior(o, sor, id, proto);
+    const uint8_t heads = sor ? s.sor_arm[id].head : s.dac_arm[id].head;
+    s.head = static_cast<uint32_t>(__builtin_ctz(heads));
+    if (s.head >= kDispHeads) return fail("ok gf100, boot fb: bad head");
+
+    CcbEntry ccb;
+    gpu::Vec<uint8_t> raw;
+    if (ccb_entry(s.bios, o.i2c_index, ccb) && ddc_read_edid(m, ccb, raw)) (void)edid_parse(raw.data(), raw.size(), s.edid);
+
+    ModeTiming boot;
+    if (!boot_timing(d, boot) || boot.hdisplay != d.base.width || boot.vdisplay != d.base.height)
+        return fail("ok gf100, boot fb: boot raster does not match the boot framebuffer");
+    s.mode = boot;
+    s.surf = d.scanout_vram;
+    s.pitch = d.base.pitch;
+
+    if (!alloc_objects(d)) return fail("ok gf100, boot fb: VRAM allocation failed");
+    if (!disp_hw_init(d)) return fail("ok gf100, boot fb: VBIOS hand-over timed out");
+    if (!core_init(d)) {
+        core_fini(d);
+        return fail("ok gf100, boot fb: core channel init failed");
+    }
+    (void)curs_init(d);
+
+    // Take over with the EDID preferred mode when it fits, otherwise re-program the boot raster.
+    for (size_t i = 0; i < s.edid.modes.size(); ++i) {
+        const ModeTiming& p = s.edid.modes[i];
+        if (p.preferred && disp_set_mode(d, p.hdisplay, p.vdisplay)) return true;
+    }
+    if (disp_set_mode(d, boot.hdisplay, boot.vdisplay)) return true;
+    if (program(d, boot, s.surf, s.pitch)) return true;
+    return fail("ok gf100, boot fb: takeover modeset failed");
+}
+
+const char* disp_status(const Device& d) { return d.disp ? d.disp->status : "ok gf100, boot fb: out of memory"; }
+
+void disp_hook(Device& d) {
+    if (!d.disp || !d.disp->evo) return;
+    FbDev& b = d.base;
+    b.hw_set_mode = nvf_set_mode;
+    b.hw_set_scanout = nvf_set_scanout;
+    if (d.disp->curs_chan) {
+        b.hw_cursor = true;
+        b.hw_cursor_set = nvf_cursor_set;
+        b.hw_cursor_move = nvf_cursor_move;
+    }
+}
+
+} // namespace fb::nvf

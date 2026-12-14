@@ -985,10 +985,11 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_sw_tnl.o \
 	$(USER_DIR)/gpu_sw_rast.o
 
-NVF_SRCS := driver vm fifo gr accel pipe prog sm20
+NVF_SRCS := driver vm fifo gr accel pipe prog sm20 bios bios_init i2c mode pll disp
 NVF_CG_SRCS := isel ra emit
 NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvf_cg_%.o,$(NVF_CG_SRCS))
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h \
+	gpu/drivers/nv-fermi/disp.h gpu/drivers/nv-fermi/dmt_data.h \
 	gpu/drivers/nv-common/nv_mmio.h gpu/core/util/range_heap.h $(FB_DRV_H) \
 	include/abi/endian.h include/abi/pci.h user/common/ring_client.h
 
