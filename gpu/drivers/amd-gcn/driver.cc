@@ -885,6 +885,7 @@ constexpr size_t kMaxFwBytes = 32u * 1024u;
 uint8_t g_fw_pfp_buf[kMaxFwBytes];
 uint8_t g_fw_ce_buf[kMaxFwBytes];
 uint8_t g_fw_me_buf[kMaxFwBytes];
+uint8_t g_fw_rlc_buf[kMaxFwBytes];
 
 const char* gcn_chip_fw_prefix(uint16_t dev_id) {
     if (dev_id >= 0x6780u && dev_id <= 0x679Fu) return "tahiti";
@@ -1048,8 +1049,23 @@ bool gcn_load_fw_blob(abi::IoRing& ring, const char* chip, const char* part,
 
 void gcn_init_gfx_regs(GcnDev* d) {
     if (d->gen == GcnGen::kSi) return;
+    w32(d, 0x8000u, 0x000000FFu);  // GRBM_CNTL (READ_TIMEOUT=0xFF)
     w32(d, 0xC400u, 0x00000003u);  // RLC_CGTT_MGCG_OVERRIDE: override MGCG + CGLS
+    w32(d, 0xC404u, 0x00000000u);  // RLC_CGCG_CGLS_CTRL: disable CGCG + CGLS
+    w32(d, 0xC420u, 0x00000000u);  // RLC_PG_CNTL: disable GFX power gating
     w32(d, 0x30800u, 0xE0000000u); // GRBM_GFX_INDEX = SE/SH/INSTANCE broadcast
+    w32(d, 0x8C00u, 0x00000000u);  // SQ_CONFIG
+    w32(d, 0x8C28u, 0x00000000u);  // SH_MEM_BASES
+    w32(d, 0x8C30u, 0x00000001u);  // SH_MEM_APE1_BASE
+    w32(d, 0x8C34u, 0x00000001u);  // SH_MEM_CONFIG (UNALIGNED)
+    w32(d, 0x8C38u, 0x00000000u);  // SH_MEM_APE1_LIMIT
+    w32(d, 0x9060u, 0x00000020u);  // SX_DEBUG_1
+    w32(d, 0x9100u, 0x00000000u);  // SPI_CONFIG_CNTL
+    w32(d, 0x9508u, 0x00010000u);  // TA_CNTL_AUX
+    w32(d, 0x9830u, 0x00000000u);  // DB_DEBUG
+    w32(d, 0x9834u, 0x00000000u);  // DB_DEBUG2
+    w32(d, 0x9838u, 0x00000000u);  // DB_DEBUG3
+    w32(d, 0x8A14u, 0x00000007u);  // PA_CL_ENHANCE (CLIP_VTX_REORDER_ENA | NUM_CLIP_SEQ=3)
     w32(d, 0x98F8u, 0x02010000u);  // GB_ADDR_CONFIG (Kabini: 2 pipes, 256B interleave, 1 SE, 32B SE tile, 1KB row)
     w32(d, 0x2F4Cu, 0x02010000u);  // HDP_ADDR_CONFIG
     w32(d, 0x9910u, 0x00000008u);  // GB_TILE_MODE0 = ARRAY_1D_TILED_THIN1 (DEPTH micro-tiling for DB Z16)
@@ -1066,6 +1082,7 @@ void gcn_init_gfx_regs(GcnDev* d) {
     w32(d, 0x90E0u, 0xFFFFFFFFu);  // SPI_STATIC_THREAD_MGMT_1
     w32(d, 0x90E4u, 0xFFFFFFFFu);  // SPI_STATIC_THREAD_MGMT_2
     w32(d, 0x90E8u, 0xFFFFFFFFu);  // SPI_STATIC_THREAD_MGMT_3
+    w32(d, 0x90ECu, 0x000001FFu);  // SPI_PS_MAX_WAVE_ID (max 512 waves/SE)
     w32(d, 0xB118u, 0x003FFFFFu);  // SPI_SHADER_PGM_RSRC3_VS
     w32(d, 0xB01Cu, 0x003FFFFFu);  // SPI_SHADER_PGM_RSRC3_PS
 }
@@ -1089,9 +1106,12 @@ bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     const uint32_t* pfp_dw = nullptr; uint32_t pfp_cnt = 0;
     const uint32_t* ce_dw  = nullptr; uint32_t ce_cnt  = 0;
     const uint32_t* me_dw  = nullptr; uint32_t me_cnt  = 0;
+    const uint32_t* rlc_dw = nullptr; uint32_t rlc_cnt = 0;
     const bool ok = gcn_load_fw_blob(ring, chip, "pfp", shm_id, shm_buf, g_fw_pfp_buf, kMaxFwBytes, &pfp_dw, &pfp_cnt) &&
                     gcn_load_fw_blob(ring, chip, "ce",  shm_id, shm_buf, g_fw_ce_buf,  kMaxFwBytes, &ce_dw,  &ce_cnt) &&
                     gcn_load_fw_blob(ring, chip, "me",  shm_id, shm_buf, g_fw_me_buf,  kMaxFwBytes, &me_dw,  &me_cnt);
+    const bool rlc_ok = (d->gen != GcnGen::kSi) &&
+                        gcn_load_fw_blob(ring, chip, "rlc", shm_id, shm_buf, g_fw_rlc_buf, kMaxFwBytes, &rlc_dw, &rlc_cnt);
 
     if (shm_id != 0u) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, shm_id, shm_va, 0, 0, 154));
@@ -1111,6 +1131,19 @@ bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     for (uint32_t i = 0; i < 8000u; ++i) asm volatile("" ::: "memory");
     w32(d, me_cntl_reg, kCpHaltMask);
     (void)r32(d, me_cntl_reg);
+    if (rlc_ok) {
+        w32(d, 0xC300u, 0u); // RLC_CNTL = stop
+        (void)r32(d, 0xC300u);
+        w32(d, 0xC388u, 0u); // RLC_GPM_UCODE_ADDR
+        for (uint32_t i = 0; i < rlc_cnt; ++i) w32(d, 0xC38Cu, abi::le32_to_cpu(rlc_dw[i]));
+        w32(d, 0xC388u, 0u);
+        w32(d, 0xC400u, 0x00000003u); // RLC_CGTT_MGCG_OVERRIDE
+        w32(d, 0xC404u, 0x00000000u); // RLC_CGCG_CGLS_CTRL
+        w32(d, 0xC420u, 0x00000000u); // RLC_PG_CNTL
+        w32(d, 0xC300u, 1u); // RLC_CNTL = RLC_ENABLE_F32
+        (void)r32(d, 0xC300u);
+        for (uint32_t i = 0; i < 8000u; ++i) asm volatile("" ::: "memory");
+    }
     gcn_init_gfx_regs(d);
 
     // 1. PFP microcode
@@ -1205,6 +1238,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     w32(d, kRegCpRb0RptrAddrHi, static_cast<uint32_t>(rptr_mc >> 32));
     w32(d, kRegCpRb0Base, static_cast<uint32_t>(ring_mc >> 8));
     if (d->gen != GcnGen::kSi) {
+        w32(d, 0xC1E4u, (0x16u << 8) | 0x30u); // CP_QUEUE_THRESHOLDS
         w32(d, kRegCpMeqThresholds, (0x30u << 16) | 0x60u);
         w32(d, kRegCpRbVmid, 0u);
         w32(d, kRegCpSemWaitTimer, 0u);
@@ -1223,8 +1257,13 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     d->ring_wptr = 0u;
     d->fence_seq = 1u;
 
-    // Submit a bounded probe fence (NOP + WRITE_DATA + EVENT_WRITE_EOP)
+    // Submit CLEAR_STATE (resets internal CP/SPI/VGT/PA/SC/DB/CB state machines on cold boot)
+    // followed by a bounded probe fence (NOP + WRITE_DATA + EVENT_WRITE_EOP).
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    if (d->gen != GcnGen::kSi) {
+        emit(pm4_type3(0x12u, 1u)); // PACKET3_CLEAR_STATE
+        emit(0u);
+    }
     emit(pm4_type3(kPm4Nop, 1u));
     emit(0u);
     const uint64_t wd_mc = d->wb_mc + ((kWbFenceIdx + 1u) * 4u);
@@ -1691,7 +1730,11 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, 0x28A94u, 0u);     // VGT_MULTI_PRIM_IB_RESET_EN
     pm4_set_context_reg(emit, 0x28AA0u, 0u);     // VGT_INSTANCE_STEP_RATE_0
     pm4_set_context_reg(emit, 0x28AA4u, 0u);     // VGT_INSTANCE_STEP_RATE_1
-    pm4_set_context_reg(emit, 0x28AA8u, 0x7Fu);  // SI/CIK/VI IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
+    if (d->gen == GcnGen::kSi) {
+        pm4_set_context_reg(emit, 0x28AA8u, 0x7Fu); // SI IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
+    } else {
+        pm4_set_uconfig_reg(emit, 0x30960u, 0x7Fu); // CIK/VI IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
+    }
     pm4_set_context_reg(emit, 0x28A6Cu, 0u);         // VGT_GS_OUT_PRIM_TYPE
     pm4_set_context_reg(emit, 0x28C40u, 0u);         // PA_SC_SHADER_CONTROL
     for (uint32_t i = 1u; i < 8u; ++i) {
