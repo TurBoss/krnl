@@ -519,9 +519,11 @@ void surf_blit_mono1bpp(fb::FbDev* dev, const SurfaceView& s,
     }
 }
 
+bool g_hw3d_enabled = true;
+
 void surf_clear_z16(fb::FbDev* dev, const SurfaceView& zbuf, uint16_t z16) {
     if (!zbuf.pixels || zbuf.bpp != 16u || zbuf.width == 0 || zbuf.height == 0) return;
-    if (zbuf.is_vram && dev && dev->hw_clear_z16 &&
+    if (g_hw3d_enabled && zbuf.is_vram && dev && dev->hw_clear_z16 &&
         dev->hw_clear_z16(dev, zbuf.vram_off, zbuf.stride, zbuf.width, zbuf.height, z16)) {
         return;
     }
@@ -536,7 +538,7 @@ void surf_draw_gouraud_tri(fb::FbDev* dev, const SurfaceView& s, const SurfaceVi
                            const gpu::core::util::SwRasterState& rs) {
     if (!valid_surface_bounds(dev, s) || s.bpp != 32u) return;
     const bool has_z = (zbuf != nullptr && valid_zbuf_for_dst(dev, s, *zbuf));
-    if (s.is_vram && (!has_z || zbuf->is_vram) && dev->hw_draw_gouraud_tri &&
+    if (g_hw3d_enabled && s.is_vram && (!has_z || zbuf->is_vram) && dev->hw_draw_gouraud_tri &&
         dev->hw_draw_gouraud_tri(dev, s.vram_off, s.stride,
                                  has_z ? zbuf->vram_off : 0xFFFFFFFFu, z_write,
                                  x0, y0, z0, rgb0, x1, y1, z1, rgb1, x2, y2, z2, rgb2)) {
@@ -559,7 +561,7 @@ void surf_draw_tex_tri(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView
                        const gpu::core::util::SwRasterState& rs) {
     if (!valid_surface_bounds(dev, dst) || dst.bpp != 32u || !valid_surface_bounds(dev, tex)) return;
     const bool has_z = (zbuf != nullptr && valid_zbuf_for_dst(dev, dst, *zbuf));
-    if (dst.is_vram && tex.is_vram && (!has_z || zbuf->is_vram) && dev && dev->hw_draw_tex_tri) {
+    if (g_hw3d_enabled && dst.is_vram && tex.is_vram && (!has_z || zbuf->is_vram) && dev && dev->hw_draw_tex_tri) {
         if (dev->hw_draw_tex_tri(dev, dst.vram_off, dst.stride,
                                  has_z ? zbuf->vram_off : 0xFFFFFFFFu, z_write,
                                  tex.vram_off, tex.width, tex.height,
@@ -592,7 +594,9 @@ gpu::core::util::SwRasterState make_sw_rs(const DrmClientCtx& cctx) {
         (cctx.state_flags & abi::k3dStateAlphaTest) != 0u,
         (cctx.state_flags & abi::k3dStateBlendMul) != 0u,
         (cctx.state_flags & abi::k3dStateTexMod2x) != 0u,
-        (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u};
+        (cctx.state_flags & abi::k3dStateTexFilterLin) != 0u,
+        (cctx.state_flags & abi::k3dStateNoColorWrite) != 0u,
+        (cctx.state_flags & abi::k3dStateDepthGeq) != 0u};
 }
 
 gpu::core::util::SwRasterState make_sw_rs_tex1(const gpu::core::util::SwRasterState& base, uint32_t tex1_fl) {
@@ -918,7 +922,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 gpu::core::util::SwRasterState rs{};
                 if (apply_3d_scissor_for_dst(dev, cctx, dst, rs)) {
                     const bool use_z = req_z && zbuf.is_vram;
-                    if (dst.is_vram && tex.is_vram && (!req_z || zbuf.is_vram) && dev->hw_draw_tex_tris) {
+                    if (g_hw3d_enabled && dst.is_vram && tex.is_vram && (!req_z || zbuf.is_vram) && dev->hw_draw_tex_tris) {
                         if (dev->hw_set_tex_meta) dev->hw_set_tex_meta(dev, 0u, tex.tex_fmt, tex.mip_levels, tex.mip_off);
                         if (dev->hw_draw_tex_tris(dev, dst.vram_off, dst.stride,
                                                   use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
@@ -964,7 +968,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (apply_3d_scissor_for_dst(dev, cctx, dst, rs0)) {
                     const bool use_z = req_z && zbuf.is_vram;
                     const auto* verts = reinterpret_cast<const abi::GpuDualTexVertex3dZ*>(cs + off + 24u);
-                    if (dst.is_vram && tex0.is_vram && tex1.is_vram && (!req_z || zbuf.is_vram) &&
+                    if (g_hw3d_enabled && dst.is_vram && tex0.is_vram && tex1.is_vram && (!req_z || zbuf.is_vram) &&
                         dev->hw_draw_dual_tex_tris) {
                         if (dev->hw_set_tex_meta) {
                             dev->hw_set_tex_meta(dev, 0u, tex0.tex_fmt, tex0.mip_levels, tex0.mip_off);
@@ -1016,7 +1020,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (apply_3d_scissor_for_dst(dev, cctx, dst, rs)) {
                     const bool use_z = req_z && zbuf.is_vram;
                     const auto* verts = reinterpret_cast<const abi::GpuWarpVtx1F*>(cs + off + 16u);
-                    if (dst.is_vram && tex.is_vram && (!req_z || zbuf.is_vram) && dev->hw_draw_tex_tris_f) {
+                    if (g_hw3d_enabled && dst.is_vram && tex.is_vram && (!req_z || zbuf.is_vram) && dev->hw_draw_tex_tris_f) {
                         if (dev->hw_set_tex_meta) dev->hw_set_tex_meta(dev, 0u, tex.tex_fmt, tex.mip_levels, tex.mip_off);
                         if (dev->hw_draw_tex_tris_f(dev, dst.vram_off, dst.stride,
                                                     use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
@@ -1067,7 +1071,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (apply_3d_scissor_for_dst(dev, cctx, dst, rs0)) {
                     const bool use_z = req_z && zbuf.is_vram;
                     const auto* verts = reinterpret_cast<const abi::GpuWarpVtx2F*>(cs + off + 24u);
-                    if (dst.is_vram && tex0.is_vram && tex1.is_vram && (!req_z || zbuf.is_vram) &&
+                    if (g_hw3d_enabled && dst.is_vram && tex0.is_vram && tex1.is_vram && (!req_z || zbuf.is_vram) &&
                         dev->hw_draw_dual_tex_tris_f) {
                         if (dev->hw_set_tex_meta) {
                             dev->hw_set_tex_meta(dev, 0u, tex0.tex_fmt, tex0.mip_levels, tex0.mip_off);
@@ -1205,7 +1209,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t z24_s8 = arg(2);
             const uint32_t cmask  = arg(3);
             if (resolve_surface(dev, arg(1), &zbuf, cctx.client_pid, cctx.client_uid) && zbuf.bpp == 32u) {
-                if (!(zbuf.is_vram && dev->hw_clear_z24s8 &&
+                if (!(g_hw3d_enabled && zbuf.is_vram && dev->hw_clear_z24s8 &&
                       dev->hw_clear_z24s8(dev, zbuf.vram_off, zbuf.stride, zbuf.width, zbuf.height, z24_s8, cmask))) {
                     const uint32_t wmask = ((cmask & 1u) ? 0x00FFFFFFu : 0u) | ((cmask & 2u) ? 0xFF000000u : 0u);
                     if (wmask != 0u && zbuf.pixels) {
@@ -1730,6 +1734,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (ep == ep_ctl && buf && msg.len > 0 && dev) {
                 if (!can_access_scanout(msg.client_id, msg.client_uid)) {
                     reply_code = abi::kErrPerm;
+                } else if (starts_with(buf, msg.len, "hw3d ")) {
+                    size_t pos = 5;
+                    const uint32_t v = parse_dec(buf, msg.len, &pos);
+                    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                    g_hw3d_enabled = (v != 0u);
+                    reply_code = static_cast<int32_t>(msg.len);
                 } else if (starts_with(buf, msg.len, "clear ")) {
                     size_t pos = 6;
                     const uint32_t rgb = parse_hex32(buf, msg.len, &pos);

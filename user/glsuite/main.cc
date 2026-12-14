@@ -645,6 +645,175 @@ extern "C" int main(int argc, char** argv) {
     probe_patch("stencil_eq_in",   512, 384, 0, 255, 0);
     probe_patch("stencil_neq_out",  16,  16, 0, 0, 255);
 
+    // =========================================================================
+    // PASS 3: 3D Quake-style Frustum Clipping (Left/Right/Near + w<0),
+    //         Clipped Multitexture (DECAL sky + MOD2X lightmap), Right-Edge FB
+    // =========================================================================
+    reset_state();
+    glViewport(0, 0, g_W, g_H);
+    glClearColor(0.5f, 0.5f, 0.5f, 1.0f); // Quake's gray clear color!
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    // 3a. 2D right-edge framebuffer coverage (x=960..1020)
+    set_ortho_2d();
+    glColor3f(0.2f, 0.9f, 0.3f);
+    draw_quad(950, 20, 1024, 120);
+    probe_patch("right_edge_2d", 1004, 68, 51, 230, 76);
+
+    // 3b. 3D Frustum: Left wall & Right wall straddling Near (z=+3 behind eye to z=-8) + Left/Right planes
+    glViewport(0, 0, g_W, g_H);
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glFrustum(-1.0, 1.0, -0.75, 0.75, 1.0, 100.0);
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE); glDepthFunc(GL_LESS);
+    glEnable(GL_CULL_FACE); glFrontFace(GL_CCW); glCullFace(GL_BACK);
+
+    // Left wall (x = -2, inward-facing normal = +X -> CCW when viewed from x=0)
+    glColor3f(0.0f, 0.6f, 1.0f);
+    glBegin(GL_POLYGON);
+    glVertex3f(-2.0f, -1.5f,  3.0f);
+    glVertex3f(-2.0f, -1.5f, -8.0f);
+    glVertex3f(-2.0f,  1.5f, -8.0f);
+    glVertex3f(-2.0f,  1.5f,  3.0f);
+    glEnd();
+
+    // Right wall (x = +2, inward-facing normal = -X -> CCW when viewed from x=0)
+    glColor3f(1.0f, 0.5f, 0.0f);
+    glBegin(GL_POLYGON);
+    glVertex3f( 2.0f, -1.5f, -8.0f);
+    glVertex3f( 2.0f, -1.5f,  3.0f);
+    glVertex3f( 2.0f,  1.5f,  3.0f);
+    glVertex3f( 2.0f,  1.5f, -8.0f);
+    glEnd();
+
+    probe_patch("clip_left_wall_near",   40, 384,   0, 153, 255);
+    probe_patch("clip_left_wall_mid",   200, 384,   0, 153, 255);
+    probe_patch("clip_right_wall_mid",  820, 384, 255, 128,   0);
+    probe_patch("clip_right_wall_near", 980, 384, 255, 128,   0);
+
+    // 3c. Clipped Multitexture DECAL (Quake sky: opaque blue TEX0 + cutout red/transparent TEX1)
+    GLuint tex_sky_base = make_solid_tex(64, 64, 30, 30, 180, 255);
+    GLuint tex_sky_cloud = 0;
+    {
+        static uint8_t cld[64 * 64 * 4];
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                bool cloud = (x < 32);
+                int idx = (y * 64 + x) * 4;
+                cld[idx + 0] = cloud ? 220 : 0;
+                cld[idx + 1] = cloud ? 40  : 0;
+                cld[idx + 2] = cloud ? 60  : 0;
+                cld[idx + 3] = cloud ? 255 : 0;
+            }
+        }
+        glGenTextures(1, &tex_sky_cloud);
+        glBindTexture(GL_TEXTURE_2D, tex_sky_cloud);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, cld);
+    }
+    glDisable(GL_CULL_FACE);
+    glActiveTexture(GL_TEXTURE0); glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tex_sky_base);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glActiveTexture(GL_TEXTURE1); glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tex_sky_cloud);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+    glColor4f(1, 1, 1, 1);
+    // Straddles top + near planes (y=+1.2, z=+2 to z=-8) so it MUST go through the clipped multitex path!
+    glBegin(GL_QUADS);
+    glMultiTexCoord2f(GL_TEXTURE0, 0, 0); glMultiTexCoord2f(GL_TEXTURE1, 0, 0); glVertex3f(-4.0f, 1.2f,  2.0f);
+    glMultiTexCoord2f(GL_TEXTURE0, 1, 0); glMultiTexCoord2f(GL_TEXTURE1, 1, 0); glVertex3f( 4.0f, 1.2f,  2.0f);
+    glMultiTexCoord2f(GL_TEXTURE0, 1, 1); glMultiTexCoord2f(GL_TEXTURE1, 1, 1); glVertex3f( 4.0f, 1.2f, -8.0f);
+    glMultiTexCoord2f(GL_TEXTURE0, 0, 1); glMultiTexCoord2f(GL_TEXTURE1, 0, 1); glVertex3f(-4.0f, 1.2f, -8.0f);
+    glEnd();
+    // Left half (u<0.5): cloud (220,40,60); Right half (u>=0.5): transparent gap -> MUST be blue base (30,30,180), NOT gray (128,128,128)!
+    probe_patch("clip_mtex_decal_cld", 360, 680, 220,  40,  60);
+    probe_patch("clip_mtex_decal_gap", 660, 680,  30,  30, 180);
+
+    // 3d. Clipped Multitexture MOD2X (Quake clipped lightmapped floor: red TEX0 * gray TEX1 * 2 = red)
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, tex_red);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, tex_gray);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 2.0f);
+    glBegin(GL_QUADS);
+    glMultiTexCoord2f(GL_TEXTURE0, 0, 0); glMultiTexCoord2f(GL_TEXTURE1, 0, 0); glVertex3f(-4.0f, -1.2f,  2.0f);
+    glMultiTexCoord2f(GL_TEXTURE0, 1, 0); glMultiTexCoord2f(GL_TEXTURE1, 1, 0); glVertex3f( 4.0f, -1.2f,  2.0f);
+    glMultiTexCoord2f(GL_TEXTURE0, 1, 1); glMultiTexCoord2f(GL_TEXTURE1, 1, 1); glVertex3f( 4.0f, -1.2f, -8.0f);
+    glMultiTexCoord2f(GL_TEXTURE0, 0, 1); glMultiTexCoord2f(GL_TEXTURE1, 0, 1); glVertex3f(-4.0f, -1.2f, -8.0f);
+    glEnd();
+    probe_patch("clip_mtex_lm2x_l",   360, 80, 255, 0, 0);
+    probe_patch("clip_mtex_lm2x_r",   660, 80, 255, 0, 0);
+
+    // 3e. TyrQuake exact sky pipeline: 128x128 RGB565 mipmapped TMU0 + 128x128 ARGB8888 GL_DECAL TMU1
+    //     behind a glColorMask(0,0,0,0) depth-only brush mark + glDepthFunc(GL_GEQUAL) skybox pass.
+    static uint16_t sky_bg565[128 * 128];
+    static uint16_t sky_bg565_m1[64 * 64];
+    static uint32_t sky_fg8888[128 * 128];
+    // Dark purple RGB565: R=40/255->5, G=16/255->4, B=64/255->8 -> (5<<11)|(4<<5)|8
+    const uint16_t bg_px = static_cast<uint16_t>((5u << 11) | (4u << 5) | 8u);
+    for (int i = 0; i < 128 * 128; ++i) sky_bg565[i] = bg_px;
+    for (int i = 0; i < 64 * 64; ++i)   sky_bg565_m1[i] = bg_px;
+    for (int y = 0; y < 128; ++y) {
+        for (int x = 0; x < 128; ++x) {
+            sky_fg8888[y * 128 + x] = (x < 64) ? (200u | (50u << 8) | (90u << 16) | (255u << 24)) : 0u;
+        }
+    }
+    GLuint tex_sky_bg = 0, tex_sky_fg = 0;
+    glGenTextures(1, &tex_sky_bg);
+    glBindTexture(GL_TEXTURE_2D, tex_sky_bg);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 128, 128, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, sky_bg565);
+    glTexImage2D(GL_TEXTURE_2D, 1, GL_RGB, 64, 64, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, sky_bg565_m1);
+
+    glGenTextures(1, &tex_sky_fg);
+    glBindTexture(GL_TEXTURE_2D, tex_sky_fg);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 128, 128, 0, GL_RGBA, GL_UNSIGNED_BYTE, sky_fg8888);
+
+    glActiveTexture(GL_TEXTURE1); glDisable(GL_TEXTURE_2D);
+    glActiveTexture(GL_TEXTURE0); glDisable(GL_TEXTURE_2D);
+    glClearColor(0.5f, 0.5f, 0.5f, 1.0f);
+    glClearDepth(1.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_CULL_FACE);
+
+    // Depth-only sky brush mark at z = -3.0 (should NOT touch color buffer!)
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glColor4f(1, 1, 1, 1);
+    glBegin(GL_QUADS);
+    glVertex3f(-2.0f, -1.0f, -3.0f);
+    glVertex3f( 2.0f, -1.0f, -3.0f);
+    glVertex3f( 2.0f,  1.0f, -3.0f);
+    glVertex3f(-2.0f,  1.0f, -3.0f);
+    glEnd();
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    // Skybox pass at z = -6.0 (farther than -3.0 -> passes GL_GEQUAL ONLY inside the brush mark!)
+    glDepthMask(GL_FALSE);
+    glDepthFunc(GL_GEQUAL);
+    glActiveTexture(GL_TEXTURE0); glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tex_sky_bg);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glActiveTexture(GL_TEXTURE1); glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tex_sky_fg);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+    glBegin(GL_QUADS);
+    glMultiTexCoord2f(GL_TEXTURE0, 0, 0); glMultiTexCoord2f(GL_TEXTURE1, 0, 0); glVertex3f(-4.0f, -2.0f, -6.0f);
+    glMultiTexCoord2f(GL_TEXTURE0, 1, 0); glMultiTexCoord2f(GL_TEXTURE1, 1, 0); glVertex3f( 4.0f, -2.0f, -6.0f);
+    glMultiTexCoord2f(GL_TEXTURE0, 1, 1); glMultiTexCoord2f(GL_TEXTURE1, 1, 1); glVertex3f( 4.0f,  2.0f, -6.0f);
+    glMultiTexCoord2f(GL_TEXTURE0, 0, 1); glMultiTexCoord2f(GL_TEXTURE1, 0, 1); glVertex3f(-4.0f,  2.0f, -6.0f);
+    glEnd();
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_TRUE);
+    probe_patch("quake_sky_cloud", 400, 384, 200, 50, 90);
+    probe_patch("quake_sky_gap565", 624, 384, 41, 16, 66);
+
     glSwapBuffers(false);
     printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
