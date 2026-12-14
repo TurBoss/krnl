@@ -2737,6 +2737,7 @@ static const char* g_ctl_path = "/dev/consctl";
     // 6. Verify MBR partition device /dev/blk0p2 (when real VirtIO disk is present).
     bool mbr_ok = true;
     bool bin_ok = true;
+    char bin_fail[128] = "";
     {
         const int32_t p2 = usr::p9_open(ring, "/dev/blk0p2", abi::kOpenRead);
         if (p2 >= 0) {
@@ -2784,14 +2785,14 @@ static const char* g_ctl_path = "/dev/consctl";
             if (hpid > 0) {
                 (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 252));
                 char httpcap[256]{};
-                const int32_t nc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/nc",
-                                                    "/ext2/bin/nc 127.0.0.1 8082", httpcap, sizeof(httpcap),
-                                                    "GET /etc/hello.txt HTTP/1.0\r\n\r\n");
+                const int32_t get_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/httpget",
+                                                     "/ext2/bin/httpget 127.0.0.1 8082 /etc/hello.txt",
+                                                     httpcap, sizeof(httpcap));
                 const int32_t hrc = wait_retry(ring, hpid);
                 char rccap[128]{};
                 const int32_t rc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                     "/ext2/bin/cat /ext2/etc/rc", rccap, sizeof(rccap));
-                srv_ok = (nc_rc == 0 && hrc == 0 && rc_rc == 0 &&
+                srv_ok = (get_rc == 0 && hrc == 0 && rc_rc == 0 &&
                           has_sub(httpcap, "HTTP/1.0 200 OK") && has_sub(httpcap, "Content-Length: 27\r\n") &&
                           has_sub(httpcap, "hello from real Linux ext2!") &&
                           has_sub(rccap, "httpd_port=8082"));
@@ -3240,6 +3241,14 @@ static const char* g_ctl_path = "/dev/consctl";
             }
 
             bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);
+            const struct { bool ok; const char* name; } parts[] = {
+                {cat_ok, " cat"}, {ls_ok, " ls"}, {pci_ok, " lspci"}, {srv_ok, " httpd"}, {ed_ok, " ed"},
+                {fetch_ok, " fetch"}, {dind_ok, " dind"}, {redir_ok, " redir"}, {cu_ok, " coreutils"},
+                {ext2_meta_ok, " meta"}};
+            size_t bp = 0;
+            for (const auto& part : parts)
+                if (!part.ok && bp + usr::cstr_len(part.name) < sizeof(bin_fail)) bp = usr::append_str(bin_fail, bp, part.name);
+            bin_fail[bp] = '\0';
         }
     }
 
@@ -3262,7 +3271,7 @@ static const char* g_ctl_path = "/dev/consctl";
         sh_print(ring, cons_fd, shm_id, shm_buf,
                  "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK)\n");
     } else {
-        char fb[128];
+        char fb[256];
         size_t fp = 0;
         fp = usr::append_str(fb, fp, "[sh] ext2_rw FAIL (h=");
         fp = usr::append_uint(fb, fp, host_ok ? 1 : 0);
@@ -3280,6 +3289,7 @@ static const char* g_ctl_path = "/dev/consctl";
         fp = usr::append_uint(fb, fp, mbr_ok ? 1 : 0);
         fp = usr::append_str(fb, fp, " b=");
         fp = usr::append_uint(fb, fp, bin_ok ? 1 : 0);
+        fp = usr::append_str(fb, fp, bin_fail);
         fp = usr::append_str(fb, fp, ")\n");
         fb[fp] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, fb);
