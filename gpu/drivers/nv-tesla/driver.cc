@@ -189,21 +189,24 @@ FbDev* probe_nv_tesla_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
     if (!vm_init(d)) return nullptr;
     fb_init(d);
     if (boot_fb && b.fb_bytes > b.vram_bytes) return nullptr;
+    d.gddr5 = !d.chip->igp && (m.rd(0x100714) & 7) == 4;
+    const bool accel = fifo_init(d) && gr_init(d) && chan_init(d) && chan_start(d) && accel_init(d);
+    const char* accel_why = d.status;
+    if (accel) accel_hook(d);
 
-    static char info[48];
-    const char* parts[] = {"ok ", d.chip->name, boot_fb ? "" : " (cold)"};
+    // The firmware framebuffer stays usable without display takeover.
+    const bool disp = nv::disp_init(d, *d.chip->disp);
+    if (disp) nv::disp_hook(d);
+    else if (!boot_fb) return nullptr;
+    const char* why = d.disp && d.disp->why ? d.disp->why : "display: out of memory";
+    static char info[160];
+    const char* parts[] = {"ok ", d.chip->name, boot_fb ? "" : " (cold)", accel ? ", 2d" : ", no accel: ",
+                           accel ? "" : accel_why, disp ? ", display" : ", boot fb: ", disp ? "" : why};
     size_t n = 0;
     for (const char* p : parts)
         for (; *p && n + 1 < sizeof(info); ++p) info[n++] = *p;
     info[n] = 0;
     d.status = b.hw_info = info;
-    // The firmware framebuffer stays usable unaccelerated if the display takeover fails.
-    if (nv::disp_init(d, *d.chip->disp)) {
-        nv::disp_hook(d);
-    } else {
-        b.hw_info = nv::disp_status(d);
-        if (!boot_fb) return nullptr;
-    }
     return &b;
 }
 

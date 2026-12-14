@@ -74,6 +74,7 @@ struct Disp {
     uint32_t errors = 0, last_error = 0;
     const char* status = "probe";
     char status_buf[96]{};
+    const char* why = nullptr; // reason of the last disp_init failure
 };
 
 // Core channel method stream, also used by the host test.

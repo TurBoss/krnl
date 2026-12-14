@@ -31,20 +31,28 @@ struct Chip {
 
 const Chip* chip_find(uint32_t chipset);
 
-// Channel instance block layout (our allocation, offsets per nouveau nv50/g84 ramfc_write).
+// Channel instance block: nouveau nv50/g84_chan_ramfc_write() sub-allocation order, then our objects.
+struct InstLayout {
+    uint32_t ramfc, eng, ectx, pgd, cache; // ectx: GR context pointer inside `eng` (nv50 0x00, g84 0x20)
+};
+inline constexpr InstLayout kInstNv50 = {0x0000, 0x0200, 0x0000, 0x1400, 0};
+inline constexpr InstLayout kInstG84 = {0x5400, 0x0000, 0x0020, 0x0200, 0x4400};
 inline constexpr uint32_t kInstSize = 0x10000;
 inline constexpr uint32_t kRamhtOff = 0x6000, kRamhtSize = 0x1000, kRamhtBits = 9;
-inline constexpr uint32_t kObjOff = 0x7000; // context DMAs and graphics objects
+inline constexpr uint32_t kObjPush = 0x7000, kObjVm = 0x7020, kObj2d = 0x7040; // 16-byte aligned objects
 
 // Object handles in the channel RAMHT.
-inline constexpr uint32_t kHandleVm = 0xbeef0000;   // push buffer / notifier context DMA over the VM
+inline constexpr uint32_t kHandleVm = 0xbeef0000; // NV_DMA_IN_MEMORY over the whole channel VM
 inline constexpr uint32_t kHandle2d = 0xbeef502d;
-inline constexpr uint32_t kHandleM2mf = 0xbeef5039;
+
+// NV50 PFIFO engine ids for RAMHT contexts (nv04_fifo_runl_ctor): DMA objects 0, PGRAPH 1.
+inline constexpr uint32_t kEngnDma = 0, kEngnGr = 1;
 
 struct Chan {
-    Mem inst, push, gpfifo, fence, grctx;
-    uint32_t id = 1; // nouveau: channel 0 is unusable on NV50 PFIFO
-    uint32_t ramfc = 0, eng = 0, cache = 0;
+    Mem inst, runlist, push, gpfifo, grctx;
+    const InstLayout* lay = nullptr;
+    uint32_t id = 1; // nouveau: channel 0 is unusable, 127 means invalid
+    uint32_t runl_seg = 0;
     uint32_t gp_put = 0, gp_entries = 0;
     uint32_t push_put = 0, push_words = 0, push_start = 0;
     uint32_t seq = 0, seq_kicked = 0;
@@ -52,10 +60,7 @@ struct Chan {
 
 struct Gr {
     uint32_t ctx_size = 0; // bytes, from the context program generator
-    uint32_t units = 0;    // 0x001540
 };
-
-struct Accel;
 
 // Page tables of the BAR1 VM and the channel VM, one per 512 MiB PDE.
 struct Vm {
@@ -71,8 +76,8 @@ struct Device : nv::Gpu {
     uint64_t vm_end = 0;  // end of the linear GPU mapping of VRAM at kVmBase
     Chan chan;
     Gr gr;
-    Accel* accel = nullptr;
     bool posted_here = false;
+    bool gddr5 = false;   // 0x100714 memory type 4 (nv50_ram_ctor), selects a ctxnv50 default
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
@@ -86,6 +91,9 @@ bool bar1_linear(Device& d, uint64_t at);
 // fifo.cc
 bool fifo_init(Device& d);
 bool chan_init(Device& d);
+bool chan_start(Device& d);
+void fifo_poll_errors(Device& d);
+uint32_t ramht_hash(uint32_t handle, uint32_t chid);
 volatile uint32_t* push_reserve(Device& d, uint32_t words);
 void push_commit(Device& d, volatile uint32_t* end);
 void push_kick(Device& d);
@@ -95,10 +103,12 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 
 // gr.cc / grctx.cc
 bool gr_init(Device& d);
-bool gr_chan_init(Device& d);
-// nv50_grctx_init/fill: the context program (`prog`, may be null to size it) and default context values.
-bool grctx_generate(Device& d, uint32_t* prog, uint32_t prog_max, uint32_t& prog_len, uint32_t& ctx_words);
-bool grctx_fill(Device& d, uint64_t ctx_vram);
+void gr_tlb_flush(Device& d);
+void gr_poll_errors(Device& d);
+[[nodiscard]] bool gr_idle(Device& d);
+// nv50_grctx_init/fill (grctx.cc, port of nouveau ctxnv50.c): context program and default context values.
+bool grctx_generate(Device& d, uint32_t* prog, uint32_t prog_max, uint32_t& prog_len, uint32_t& ctx_bytes);
+void grctx_fill(Device& d, uint64_t ctx_vram);
 
 // accel.cc
 bool accel_init(Device& d);
@@ -109,7 +119,7 @@ class Pb {
 public:
     Pb(Device& d, uint32_t words) : d_(d), p_(push_reserve(d, words)), end_(p_ ? p_ + words : nullptr) {}
     ~Pb() {
-        if (p_) push_commit(d_, p_);
+        if (p_ && !over_) push_commit(d_, p_);
     }
     Pb(const Pb&) = delete;
     Pb& operator=(const Pb&) = delete;
@@ -117,7 +127,7 @@ public:
     [[nodiscard]] bool ok() const { return p_ != nullptr; }
     void word(uint32_t v) {
         if (p_ && p_ < end_) *p_++ = abi::cpu_to_le32(v);
-        else if (p_) d_.fail("push: reservation overflow");
+        else if (p_) over_ = true, d_.fail("push: reservation overflow"); // submission is dropped
     }
     void hdr(uint32_t subc, uint32_t mthd, uint32_t n, bool ni = false) {
         word((ni ? 0x40000000u : 0u) | n << 18 | subc << 13 | (mthd & 0x1ffc));
@@ -131,6 +141,7 @@ private:
     Device& d_;
     volatile uint32_t* p_;
     volatile uint32_t* end_;
+    bool over_ = false;
 };
 
 } // namespace fb::nvt

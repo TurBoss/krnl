@@ -777,6 +777,7 @@ bool disp_init(Gpu& d, const DispClass& cls) {
             for (; *p && n + 1 < sizeof(s.status_buf); ++p) s.status_buf[n++] = *p;
         s.status_buf[n] = 0;
         s.status = s.status_buf;
+        s.why = why;
         return false;
     };
 

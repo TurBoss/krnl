@@ -1,0 +1,121 @@
+// NVIDIA Tesla PGRAPH: engine reset, trap/interrupt setup, context program upload, TLB flush, error reporting
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// nouveau nvkm/engine/gr/{nv50,g84}.c (nv50_gr_init, g84_gr_tlb_flush, nv50_gr_intr) and mc/{nv17,g84}.c resets.
+
+#include "nvt.h"
+
+namespace fb::nvt {
+namespace {
+
+constexpr uint32_t kCtxprogMax = 512; // ctxprog store size (nv50_grctx_init)
+
+// nvkm_mc_reset() with nv17_mc_reset (G80) / g84_mc_reset (G84+) PGRAPH bits.
+void reset(Device& d) {
+    const uint32_t bits = d.chipset == 0x50 ? 0x00001000 : 0x00201000;
+    d.mmio.mask(0x000200, bits, 0);
+    d.mmio.mask(0x000200, bits, bits);
+    (void)d.mmio.rd(0x000200);
+}
+
+bool busy(uint32_t v) {
+    for (; v; v >>= 3)
+        if ((v & 7) == 1) return true;
+    return false;
+}
+
+} // namespace
+
+bool gr_init(Device& d) {
+    const Mmio& m = d.mmio;
+    reset(d);
+    m.wr(0x40008c, 0x00000004);
+    m.wr(0x400804, 0xc0000000);
+    m.wr(0x406800, 0xc0000000);
+    m.wr(0x400c04, 0xc0000000);
+    m.wr(0x401800, 0xc0000000);
+    m.wr(0x405018, 0xc0000000);
+    m.wr(0x402000, 0xc0000000);
+    const uint32_t units = m.rd(0x001540);
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (!(units & (1u << i))) continue;
+        if (d.chipset < 0xa0) {
+            m.wr(0x408900 + (i << 12), 0xc0000000);
+            m.wr(0x408e08 + (i << 12), 0xc0000000);
+            m.wr(0x408314 + (i << 12), 0xc0000000);
+        } else {
+            m.wr(0x408600 + (i << 11), 0xc0000000);
+            m.wr(0x408708 + (i << 11), 0xc0000000);
+            m.wr(0x40831c + (i << 11), 0xc0000000);
+        }
+    }
+    m.wr(0x400108, 0xffffffff);
+    m.wr(0x400138, 0xffffffff);
+    m.wr(0x400100, 0xffffffff);
+    m.wr(0x40013c, 0xffffffff);
+    m.wr(0x400500, 0x00010001);
+
+    // nv50_grctx_init(): generate and upload the context program, record the context size.
+    uint32_t prog[kCtxprogMax], len = 0;
+    if (!grctx_generate(d, prog, kCtxprogMax, len, d.gr.ctx_size) || !d.gr.ctx_size)
+        return d.fail("gr: context program does not fit");
+    m.wr(0x400324, 0);
+    for (uint32_t i = 0; i < len; ++i) m.wr(0x400328, prog[i]);
+
+    m.wr(0x400824, 0);
+    m.wr(0x400828, 0);
+    m.wr(0x40082c, 0);
+    m.wr(0x400830, 0);
+    m.wr(0x40032c, 0);
+    m.wr(0x400330, 0);
+    switch (d.chipset & 0xf0) {
+    case 0x50:
+    case 0x80:
+    case 0x90: m.wr(0x402ca8, 0x00000800); break;
+    default:
+        if (d.chipset == 0xa0 || d.chipset == 0xaa || d.chipset == 0xac) {
+            m.wr(0x402ca8, 0x00000802);
+        } else {
+            m.wr(0x402cc0, 0x00000000);
+            m.wr(0x402ca8, 0x00000002);
+        }
+        break;
+    }
+    for (uint32_t i = 0; i < 8; ++i)
+        for (uint32_t r = 0; r < 4; ++r) m.wr(0x402c20 + i * 0x10 + r * 4, 0);
+    return true;
+}
+
+// G80 and MCP79 (nv50/mcp79_gr) flush through the MMU directly; the others hold PGRAPH idle (g84_gr_tlb_flush).
+void gr_tlb_flush(Device& d) {
+    const Mmio& m = d.mmio;
+    if (d.chipset == 0x50 || d.chipset == 0xac) {
+        vm_flush(d, 0x00);
+        return;
+    }
+    d.bar_flush();
+    m.mask(0x400500, 0x00000001, 0);
+    if (!m.wait(2000 * kMsec, [&] { return !busy(m.rd(0x400380)) && !busy(m.rd(0x400384)) && !busy(m.rd(0x400388)); }))
+        d.fail("gr: tlb flush idle timeout");
+    m.wr(0x100c80, 0x00000001);
+    (void)m.wait_eq(0x100c80, 1, 0);
+    m.mask(0x400500, 0x00000001, 0x00000001);
+}
+
+bool gr_idle(Device& d) { return d.mmio.rd(0x400700) == 0; }
+
+// nv50_gr_intr(): records the first error, acknowledges it and re-enables PGRAPH FIFO access.
+void gr_poll_errors(Device& d) {
+    const Mmio& m = d.mmio;
+    const uint32_t stat = m.rd(0x400100);
+    if (!stat) return;
+    if (stat & 0x00100000) d.fail("gr: data error");
+    else if (stat & 0x00200000) d.fail("gr: trap");
+    else if (stat & 0x00000010) d.fail("gr: illegal method");
+    else d.fail("gr: error interrupt");
+    m.wr(0x400100, stat);
+    m.wr(0x400500, 0x00010001);
+}
+
+} // namespace fb::nvt

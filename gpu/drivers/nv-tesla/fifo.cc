@@ -1,0 +1,247 @@
+// NVIDIA Tesla PFIFO: runlist, GPFIFO channel with RAMFC/RAMHT, push buffer submission and reference fences
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// nouveau nvkm/engine/fifo/{nv50,g84}.c, dma/usernv50.c (context DMAs), core/ramht.c, nvif/chan506f.c and
+// nv10_fence.c (SET_REFERENCE fences, used by nouveau on all NV50 family channels).
+
+#include "nvt.h"
+
+namespace fb::nvt {
+namespace {
+
+constexpr uint32_t kGpEntries = 1024; // NV50_DMA_IB_MAX + 1
+constexpr uint64_t kPushBytes = 1ull << 20;
+constexpr uint32_t kUserd = 0xc00000, kUserdStride = 0x2000; // nv50_chan_userd, BAR0
+constexpr uint32_t kUserdRef = 0x48, kUserdGpGet = 0x88, kUserdGpPut = 0x8c;
+constexpr uint32_t kMthdSetReference = 0x50; // NV06E_SET_REFERENCE
+constexpr uint32_t kFenceWords = 2;
+constexpr uint64_t kVmLimit = (1ull << 40) - 1; // nv50 VMM: 40-bit address space
+
+uint32_t userd(const Device& d, uint32_t off) { return kUserd + d.chan.id * kUserdStride + off; }
+
+// nv50_dmaobj_bind(): flags0, limit, start, upper bits, 0, flags5.
+void dmaobj(Device& d, uint64_t at, uint32_t flags0, uint64_t start, uint64_t limit) {
+    d.vwr32(at + 0x00, flags0);
+    d.vwr32(at + 0x04, static_cast<uint32_t>(limit));
+    d.vwr32(at + 0x08, static_cast<uint32_t>(start));
+    d.vwr32(at + 0x0c, static_cast<uint32_t>(limit >> 32) << 24 | static_cast<uint32_t>(start >> 32));
+    d.vwr32(at + 0x10, 0);
+    d.vwr32(at + 0x14, 0);
+}
+
+// nvkm_ramht_insert() with nv50_eobj_ramht_add(): engine id << 20 | object offset in the instance >> 4.
+bool ramht_insert(Device& d, uint32_t handle, uint32_t engn, uint32_t obj_off) {
+    const Chan& c = d.chan;
+    const uint32_t entries = kRamhtSize / 8;
+    for (uint32_t i = 0, co = ramht_hash(handle, c.id); i < entries; ++i, co = (co + 1) % entries) {
+        const uint64_t at = c.inst.vram + kRamhtOff + co * 8u;
+        if (d.vrd32(at + 4)) continue;
+        d.vwr32(at + 0, handle);
+        d.vwr32(at + 4, engn << 20 | obj_off >> 4);
+        return true;
+    }
+    return false;
+}
+
+// nv50_runl_update/commit: double-buffered 4 KiB segments of 4-byte channel ids.
+bool runl_commit(Device& d, bool with_chan) {
+    const Mmio& m = d.mmio;
+    Chan& c = d.chan;
+    const uint64_t seg = c.runlist.vram + c.runl_seg * 0x1000u;
+    c.runl_seg ^= 1;
+    if (with_chan) d.vwr32(seg, c.id);
+    d.bar_flush();
+    m.wr(0x0032f4, static_cast<uint32_t>(seg >> 12));
+    m.wr(0x0032ec, with_chan ? 1 : 0);
+    return m.wait_eq(0x0032ec, 0x00000100, 0);
+}
+
+void write_fence(Device& d) {
+    Chan& c = d.chan;
+    volatile uint32_t* p = d.cpu32(c.push.vram + c.push_put * 4ull);
+    p[0] = abi::cpu_to_le32(1u << 18 | kMthdSetReference);
+    p[1] = abi::cpu_to_le32(c.seq + 1);
+    c.push_put += kFenceWords;
+    ++c.seq;
+    push_kick(d);
+}
+
+} // namespace
+
+uint32_t ramht_hash(uint32_t handle, uint32_t chid) {
+    uint32_t hash = 0;
+    for (; handle; handle >>= kRamhtBits) hash ^= handle & ((1u << kRamhtBits) - 1);
+    return hash ^ chid << (kRamhtBits - 4);
+}
+
+// nv50_fifo_init(); the runlist starts empty.
+bool fifo_init(Device& d) {
+    const Mmio& m = d.mmio;
+    Chan& c = d.chan;
+    c.lay = d.chip->g84_fifo ? &kInstG84 : &kInstNv50;
+    c.runlist = d.alloc(d.gpu_heap, 0x2000);
+    if (!c.runlist) return d.fail("fifo: no vram for the runlist");
+    d.vfill(c.runlist);
+
+    m.mask(0x000200, 0x00000100, 0);
+    m.mask(0x000200, 0x00000100, 0x00000100);
+    m.wr(0x00250c, 0x6f3cfc34);
+    m.wr(0x002044, 0x01003fff);
+    m.wr(0x002100, 0xffffffff);
+    m.wr(0x002140, 0xbfffffff);
+    for (uint32_t i = 0; i < 128; ++i) m.wr(0x002600 + i * 4, 0);
+    if (!runl_commit(d, false)) return d.fail("fifo: runlist update timeout");
+    m.wr(0x003200, 1);
+    m.wr(0x003250, 1);
+    m.wr(0x002500, 1);
+    return true;
+}
+
+// Channel instance, VM, context DMAs, RAMHT, RAMFC and the PGRAPH context (nv50/g84_chan_ramfc_write).
+bool chan_init(Device& d) {
+    Chan& c = d.chan;
+    const InstLayout& l = *c.lay;
+    c.inst = d.alloc(d.gpu_heap, kInstSize, 0x1000);
+    c.gpfifo = d.alloc(d.cpu_heap, kGpEntries * 8, 0x1000);
+    c.push = d.alloc(d.cpu_heap, kPushBytes, 0x1000);
+    c.grctx = d.alloc(d.gpu_heap, d.gr.ctx_size, 0x1000);
+    if (!c.inst || !c.gpfifo || !c.push || !c.grctx) return d.fail("fifo: no vram for the channel");
+    d.vfill(c.inst);
+    d.vfill(c.grctx);
+    c.gp_entries = kGpEntries;
+    c.push_words = static_cast<uint32_t>(kPushBytes / 4);
+    const uint64_t inst = c.inst.vram;
+    vm_join(d, inst);
+
+    // Push buffer DMA (NV_DMA_FROM_MEMORY) and NV_DMA_IN_MEMORY: VM target and access, VM kind/comp/priv
+    // (nouveau_channel_prep / nv50_dmaobj_new defaults).
+    dmaobj(d, inst + kObjPush, 0x7fc00000 | 0x02, 0, kVmLimit);
+    dmaobj(d, inst + kObjVm, 0x7fc00000 | 0x3d, 0, kVmLimit);
+    d.vwr32(inst + kObj2d, 0x502d); // nv50_gr_object_bind
+    if (!ramht_insert(d, kHandleVm, kEngnDma, kObjVm) || !ramht_insert(d, kHandle2d, kEngnGr, kObj2d))
+        return d.fail("fifo: ramht full");
+
+    const uint64_t ramfc = inst + l.ramfc, ib = c.gpfifo.va();
+    const uint32_t limit2 = static_cast<uint32_t>(__builtin_ctz(kGpEntries));
+    d.vwr32(ramfc + 0x3c, 0x403f6078);
+    d.vwr32(ramfc + 0x44, 0x01003fff);
+    d.vwr32(ramfc + 0x48, kObjPush >> 4);
+    d.vwr32(ramfc + 0x50, static_cast<uint32_t>(ib));
+    d.vwr32(ramfc + 0x54, static_cast<uint32_t>(ib >> 32) | limit2 << 16);
+    d.vwr32(ramfc + 0x60, 0x7fffffff);
+    d.vwr32(ramfc + 0x78, 0x00000000);
+    d.vwr32(ramfc + 0x7c, 0x30000000 | 0xfff);
+    d.vwr32(ramfc + 0x80, (kRamhtBits - 9) << 27 | 4u << 24 | kRamhtOff >> 4);
+    if (d.chip->g84_fifo) {
+        d.vwr32(ramfc + 0x88, static_cast<uint32_t>((inst + l.cache) >> 10));
+        d.vwr32(ramfc + 0x98, static_cast<uint32_t>(inst >> 12));
+    }
+
+    // nv50_gr_chan_bind + nv50/g84_ectx_bind: VRAM context object for PGRAPH.
+    grctx_fill(d, c.grctx.vram);
+    const uint64_t e = inst + l.eng + l.ectx, start = c.grctx.vram, limit = start + c.grctx.size - 1;
+    d.vwr32(e + 0x00, 0x00190000);
+    d.vwr32(e + 0x04, static_cast<uint32_t>(limit));
+    d.vwr32(e + 0x08, static_cast<uint32_t>(start));
+    // Low start bits in word 3 exactly as nouveau writes them (not the dmaobj upper-bits layout).
+    d.vwr32(e + 0x0c, static_cast<uint32_t>(limit >> 32) << 24 | static_cast<uint32_t>(start));
+    d.vwr32(e + 0x10, 0);
+    d.vwr32(e + 0x14, 0);
+    return true;
+}
+
+// nv50/g84_chan_bind, nv50_chan_start, then the runlist with this channel (nvkm_uchan_init order).
+bool chan_start(Device& d) {
+    const Mmio& m = d.mmio;
+    Chan& c = d.chan;
+    const uint64_t ramfc = c.inst.vram + c.lay->ramfc;
+    d.bar_flush();
+    vm_flush(d, 0x06);
+    gr_tlb_flush(d);
+    m.wr(0x002600 + c.id * 4, static_cast<uint32_t>(d.chip->g84_fifo ? ramfc >> 8 : ramfc >> 12));
+    m.mask(0x002600 + c.id * 4, 0x80000000, 0x80000000);
+    return runl_commit(d, true) || d.fail("fifo: runlist update timeout");
+}
+
+// Reserve contiguous ring space; on wrap the whole ring is drained first.
+volatile uint32_t* push_reserve(Device& d, uint32_t words) {
+    Chan& c = d.chan;
+    if (words + 2 * kFenceWords > c.push_words) return nullptr;
+    if (c.push_put + words + 2 * kFenceWords > c.push_words) {
+        if (!fence_wait(d, fence_emit(d))) return nullptr;
+        c.push_put = c.push_start = 0;
+    }
+    return d.cpu32(c.push.vram + c.push_put * 4ull);
+}
+
+void push_commit(Device& d, volatile uint32_t* end) {
+    Chan& c = d.chan;
+    c.push_put = static_cast<uint32_t>((reinterpret_cast<volatile uint8_t*>(end) - d.bar1 - c.push.vram) / 4);
+}
+
+// nvif_chan506f_gpfifo_push/kick: IB entry {address, upper | words << 10}, then GP_PUT in USERD.
+void push_kick(Device& d) {
+    Chan& c = d.chan;
+    const Mmio& m = d.mmio;
+    if (c.push_put == c.push_start) return;
+    const uint32_t next = (c.gp_put + 1) & (c.gp_entries - 1);
+    if (!m.wait(2000 * kMsec, [&] { return m.rd(userd(d, kUserdGpGet)) != next; })) {
+        d.fail("fifo: gpfifo full timeout");
+        return;
+    }
+    const uint64_t va = c.push.va() + c.push_start * 4ull;
+    const uint32_t len = c.push_put - c.push_start;
+    d.vwr32(c.gpfifo.vram + c.gp_put * 8ull, static_cast<uint32_t>(va));
+    d.vwr32(c.gpfifo.vram + c.gp_put * 8ull + 4, static_cast<uint32_t>(va >> 32 & 0xff) | len << 10);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    d.bar_flush();
+    c.gp_put = next;
+    c.push_start = c.push_put;
+    c.seq_kicked = c.seq;
+    m.wr(userd(d, kUserdGpPut), c.gp_put);
+}
+
+// A fence landing in the reserved tail drains the ring and restarts it at the beginning.
+uint32_t fence_emit(Device& d) {
+    Chan& c = d.chan;
+    if (c.push_put + 2 * kFenceWords > c.push_words) {
+        if (c.push_put + kFenceWords <= c.push_words) write_fence(d);
+        if (!d.mmio.wait(2000 * kMsec, [&] { return fence_done(d, c.seq); })) {
+            d.fail("fifo: fence timeout at ring wrap");
+            return c.seq;
+        }
+        c.push_put = c.push_start = 0;
+    }
+    write_fence(d);
+    return c.seq;
+}
+
+bool fence_done(Device& d, uint32_t seq) {
+    return static_cast<int32_t>(d.mmio.rd(userd(d, kUserdRef)) - seq) >= 0;
+}
+
+bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
+    if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_emit(d);
+    if (static_cast<int32_t>(seq - d.chan.seq_kicked) > 0) push_kick(d);
+    if (d.mmio.wait(timeout_ns, [&] { return fence_done(d, seq); })) return true;
+    const char* before = d.status;
+    fifo_poll_errors(d);
+    gr_poll_errors(d);
+    if (d.status == before) d.fail("fifo: fence timeout");
+    return false;
+}
+
+// Reports PFIFO errors (nv04_fifo_intr bits); recovery is not attempted, the channel is considered lost.
+void fifo_poll_errors(Device& d) {
+    const Mmio& m = d.mmio;
+    const uint32_t stat = m.rd(0x002100) & m.rd(0x002140);
+    if (!stat) return;
+    if (stat & 0x00000001) d.fail("fifo: cache error (method rejected)");
+    else if (stat & 0x00001000) d.fail("fifo: dma pusher error");
+    else if (stat & 0x00100000) d.fail("fifo: semaphore error");
+    else if (stat & ~0x40000010u) d.fail("fifo: error interrupt");
+    m.wr(0x002100, stat);
+}
+
+} // namespace fb::nvt
