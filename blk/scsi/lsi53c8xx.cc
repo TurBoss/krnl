@@ -237,12 +237,14 @@ bool lsi_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
 } // namespace
 
 BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.vendor != 0x1000u || pinfo.mmio_va == 0) return nullptr;
+    // BAR0 = I/O, BAR1 = memory-mapped registers.
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 1) ? abi::pci_bar_va(pinfo, 1) : abi::pci_bar_va(pinfo, 0);
+    if (pinfo.vendor != 0x1000u || mmio == 0) return nullptr;
     if (pinfo.cls != abi::kPciClassStorage || pinfo.sub != 0x00u) return nullptr;
 
     LsiHba& d = g_lsi;
     d = LsiHba{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = mmio;
 
     // Allocate 8 KiB contiguous <4 GiB DMA memory (SCRIPTS + CDB + 4 KiB data buffer)
     uint64_t pa = 0;

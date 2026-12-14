@@ -153,10 +153,10 @@ void e1000_ack_irq(NicDev* self) {
 } // namespace
 
 NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0) return nullptr;
+    if (abi::pci_bar_va(pinfo, 0) == 0) return nullptr; // BAR0 = register space
     E1000Dev& d = g_e1000;
     d = E1000Dev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = abi::pci_bar_va(pinfo, 0);
 
     // Disable interrupts, reset MAC cleanly, and set link-up (SLU | ASDE).
     e_w32(d.mmio, 0x00D8, 0xFFFFFFFFu); // IMC

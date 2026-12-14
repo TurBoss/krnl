@@ -412,7 +412,7 @@ struct VirtioP9Dev {
                                     reinterpret_cast<uintptr_t>(&pinfo),
                                     sizeof(pinfo), 3u, 202);
         dm.aux[0] = found_bdf;
-        if (usr::ring_call(r, dm) != 0 || pinfo.present == 0 || !pinfo.virtio.valid || pinfo.mmio_va == 0) return false;
+        if (usr::ring_call(r, dm) != 0 || pinfo.present == 0 || !pinfo.virtio.valid || abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) == 0) return false;
 
         uint64_t pa = 0;
         abi::Sqe da = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, p9_dma_va(), sizeof(VirtioP9Dma), 0, 203);
@@ -424,7 +424,7 @@ struct VirtioP9Dev {
         auto* raw = reinterpret_cast<uint8_t*>(p9_dma_va());
         for (size_t k = 0; k < sizeof(VirtioP9Dma); ++k) raw[k] = 0;
 
-        const uintptr_t bar_va = static_cast<uintptr_t>(pinfo.mmio_va);
+        const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
         cfg = bar_va + pinfo.virtio.common_off;
 
         w8(cfg + 0x14, 0u);

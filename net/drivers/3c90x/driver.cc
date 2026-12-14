@@ -212,8 +212,9 @@ void nic3c90x_rx_repost(NicDev* self, uint32_t token) {
 } // namespace
 
 NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0) return nullptr;
-    const uintptr_t mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    // BAR0 = I/O, BAR1 = memory-mapped registers (3c905B/C); fall back to a memory BAR0.
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 1) ? abi::pci_bar_va(pinfo, 1) : abi::pci_bar_va(pinfo, 0);
+    if (mmio == 0) return nullptr;
 
     // 1. Global reset (preserve network/PCI config bits as needed; 0x0000 = full reset).
     issue_cmd(mmio, kCmdGlobalReset);

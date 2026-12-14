@@ -2646,11 +2646,12 @@ size_t mga_probe_vram_bytes(volatile uint32_t* fb, size_t max_bytes) {
 } // namespace
 
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.mmio2_va == 0) return nullptr;
+    // BAR0 = framebuffer aperture, BAR1 = 16 KiB control registers (1064SG/2164W/G-series).
+    if (abi::pci_bar_va(pinfo, 0) == 0 || abi::pci_bar_va(pinfo, 1) == 0) return nullptr;
 
     MgaDev& m = g_mga;
     m = MgaDev{};
-    m.mmio      = static_cast<uintptr_t>(pinfo.mmio2_va);
+    m.mmio      = abi::pci_bar_va(pinfo, 1);
     m.ring      = &ring;
     m.device_id = pinfo.device;
     m.pci_rev   = pinfo.rev;
@@ -2688,9 +2689,9 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const size_t chip_max_vram = mga_is_storm(&m) ? (8u * 1024u * 1024u)
                                : (m.chipset == MgaChipset::kG200) ? (16u * 1024u * 1024u)
                                : (32u * 1024u * 1024u);
-    const size_t bar_vram = (pinfo.bar0_size != 0 && pinfo.bar0_size < chip_max_vram)
-        ? static_cast<size_t>(pinfo.bar0_size) : chip_max_vram;
-    auto* fb_ptr = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
+    const size_t bar_vram = (pinfo.bar[0].map_size < chip_max_vram)
+        ? static_cast<size_t>(pinfo.bar[0].map_size) : chip_max_vram;
+    auto* fb_ptr = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
     const size_t mapped_vram = mga_probe_vram_bytes(fb_ptr, bar_vram);
 
     m.base.hw_present         = true;

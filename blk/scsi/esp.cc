@@ -171,11 +171,11 @@ bool esp_exec_cdb(ScsiHba* hba, abi::IoRing& /*ring*/, uint8_t target, uint8_t l
 
 BlkDev* probe_esp_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (pinfo.vendor != 0x1022u || pinfo.device != 0x2020u) return nullptr;
-    if (!pinfo.bar0_is_io || pinfo.bar0_addr == 0u || pinfo.bar0_addr > 0xFFFFu) return nullptr;
+    if (abi::pci_bar_port(pinfo, 0) == 0u) return nullptr;
 
     EspHba& d = g_esp;
     d = EspHba{};
-    d.io = static_cast<uint16_t>(pinfo.bar0_addr & 0xFFFCu);
+    d.io = static_cast<uint16_t>(abi::pci_bar_port(pinfo, 0) & 0xFFFCu);
 
     // Allocate 4 KiB contiguous <4 GiB DMA bounce buffer
     uint64_t pa = 0;

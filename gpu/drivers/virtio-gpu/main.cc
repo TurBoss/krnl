@@ -75,9 +75,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (mrc == 0 && pinfo.present) break;
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 11));
     }
-    if (mrc != 0 || !pinfo.present || !pinfo.virtio.valid || pinfo.mmio_va == 0) drv_exit(ring, 2);
+    if (mrc != 0 || !pinfo.present || !pinfo.virtio.valid || abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) == 0) drv_exit(ring, 2);
 
-    const uintptr_t cfg = static_cast<uintptr_t>(pinfo.mmio_va) + pinfo.virtio.common_off;
+    const uintptr_t cfg = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) + pinfo.virtio.common_off;
     w8(cfg + 0x14, 0);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     w8(cfg + 0x14, 1u | 2u);

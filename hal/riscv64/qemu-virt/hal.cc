@@ -54,12 +54,17 @@ constexpr uint32_t kUartIrq = 10;
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L2[64] (64 GiB)
 constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process VA space (dynamic Sv39 L0 PTs)
+constexpr size_t    kDevL2First   = 65;                    // Device-mapping window (PCI BARs) after the user window
+constexpr size_t    kDevL2Count   = 16;                    // 16 GiB, L1/L0 tables allocated on demand
+constexpr uintptr_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
+constexpr size_t    kDevVirtSize  = kDevL2Count * (1ULL << 30);
 constexpr size_t    kMaxAspaces = 16;
 
 uint32_t g_cpu_count = 1;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
 uintptr_t g_plic_base = kPlicBase;
+uint32_t g_ecam_buses = 256;
 uintptr_t g_ecam_base = 0x30000000ULL;
 uintptr_t g_virtio_mmio_base = 0x10001000ULL;
 hal::CpuId g_boot_hart = 0;
@@ -147,7 +152,10 @@ void discover_dtb(uintptr_t dtb_addr) {
                 if (n.get_reg(0, addr, sz) && addr != 0) g_plic_base = static_cast<uintptr_t>(addr);
             } else if (n.has_compatible("pci-host-ecam-generic")) {
                 uint64_t addr = 0, sz = 0;
-                if (n.get_reg(0, addr, sz) && addr != 0) g_ecam_base = static_cast<uintptr_t>(addr);
+                if (n.get_reg(0, addr, sz) && addr != 0) {
+                    g_ecam_base = static_cast<uintptr_t>(addr);
+                    if ((sz >> 20) != 0 && (sz >> 20) < 256) g_ecam_buses = static_cast<uint32_t>(sz >> 20);
+                }
             } else if (n.has_compatible("virtio,mmio")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) {
@@ -258,22 +266,33 @@ hal::AspaceId aspace_create() {
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 
-uint64_t* walk_or_alloc_sv39_pte(size_t slot, hal::VirtAddr va, bool allocate) {
-    const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
-    const size_t l1_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
-    const size_t l0_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
-    if (l1_idx == 0) return &g_aspace_l0[slot][l0_idx];
-    uint64_t& l1e = g_aspace_l1[slot][l1_idx];
-    if ((l1e & kPteV) == 0) {
+// Returns the table behind non-leaf PTE `e`, allocating a zeroed one if requested.
+uint64_t* next_table(uint64_t& e, bool allocate) {
+    if ((e & kPteV) == 0) {
         if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
         const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
         if (pt_pa == 0) return nullptr;
         auto* p = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(pt_pa));
         for (size_t i = 0; i < 512; ++i) p[i] = 0;
-        l1e = make_pte(static_cast<uintptr_t>(pt_pa), kPteV);
+        e = make_pte(static_cast<uintptr_t>(pt_pa), kPteV);
     }
-    auto* l0 = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>((l1e >> 10) << 12));
-    return &l0[l0_idx];
+    return reinterpret_cast<uint64_t*>(static_cast<uintptr_t>((e >> 10) << 12));
+}
+
+uint64_t* walk_or_alloc_sv39_pte(size_t slot, hal::VirtAddr va, bool allocate) {
+    const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
+    const size_t l2_off = static_cast<size_t>(off >> 30); // 0 = user window, 1.. = device window
+    const size_t l1_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
+    const size_t l0_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
+    if (l2_off == 0 && l1_idx == 0) return &g_aspace_l0[slot][l0_idx];
+    uint64_t* l1 = (l2_off == 0) ? g_aspace_l1[slot] : next_table(g_aspace_l2[slot][64 + l2_off], allocate);
+    if (!l1) return nullptr;
+    uint64_t* l0 = next_table(l1[l1_idx], allocate);
+    return l0 ? &l0[l0_idx] : nullptr;
+}
+
+void free_table(hal::PhysAddr pa) {
+    if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pa);
 }
 
 void aspace_destroy(hal::AspaceId aspace) {
@@ -282,10 +301,18 @@ void aspace_destroy(hal::AspaceId aspace) {
     for (size_t i = 0; i < 512; ++i) g_aspace_l0[slot][i] = 0;
     for (size_t d = 1; d < 512; ++d) {
         if ((g_aspace_l1[slot][d] & kPteV) != 0) {
-            const hal::PhysAddr pt_pa = static_cast<hal::PhysAddr>((g_aspace_l1[slot][d] >> 10) << 12);
+            free_table(static_cast<hal::PhysAddr>((g_aspace_l1[slot][d] >> 10) << 12));
             g_aspace_l1[slot][d] = 0;
-            if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pt_pa);
         }
+    }
+    for (size_t e = kDevL2First; e < kDevL2First + kDevL2Count; ++e) {
+        uint64_t* l1 = next_table(g_aspace_l2[slot][e], false);
+        if (!l1) continue;
+        for (size_t d = 0; d < 512; ++d) {
+            if ((l1[d] & kPteV) != 0) free_table(static_cast<hal::PhysAddr>((l1[d] >> 10) << 12));
+        }
+        free_table(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(l1)));
+        g_aspace_l2[slot][e] = g_kern_l2[e];
     }
     g_aspace_used[slot] = false;
     for (size_t c = 0; c < hal::kMaxCpus; ++c) {
@@ -297,7 +324,7 @@ void aspace_destroy(hal::AspaceId aspace) {
 
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
-    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
     const uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace - 1, va, false);
     if (!pte_ptr || (*pte_ptr & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
     const uint64_t pte = *pte_ptr;
@@ -315,7 +342,7 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
 
     const size_t slot = aspace - 1;
     const uint64_t asid = aspace;
@@ -546,21 +573,21 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
                             trap_sp, g_current_task[cpu]->a0);
 }
 
-uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
-    if (bus >= 16 || slot >= 32 || func >= 8) return 0xFFFFFFFFu;
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+    if (bus >= g_ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return 0xFFFFFFFFu;
     const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
-                           (static_cast<uintptr_t>(offset) & 0xFCu);
+                           (static_cast<uintptr_t>(offset) & 0xFFCu);
     return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(addr));
 }
 
-void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
-    if (bus >= 16 || slot >= 32 || func >= 8) return;
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
+    if (bus >= g_ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return;
     const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
-                           (static_cast<uintptr_t>(offset) & 0xFCu);
+                           (static_cast<uintptr_t>(offset) & 0xFFCu);
     *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val);
 }
 
@@ -778,6 +805,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .net_irq = net_irq,
         .arch_name = "riscv64",
         .platform_name = "qemu-virt",
+        .dev_vbase = kDevVirtBase,
+        .dev_vsize = kDevVirtSize,
     };
 
     kern_main(ops, boot);

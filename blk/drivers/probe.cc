@@ -62,8 +62,8 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs) {
         if (info.io_port != 0) {
             abi::PciDevInfo pinfo{};
             pinfo.present = 1;
-            pinfo.bar0_is_io = 1;
-            pinfo.bar0_addr = info.io_port;
+            pinfo.bar[0].addr = info.io_port;
+            pinfo.bar[0].flags = abi::kPciBarIo;
             pinfo.irq = info.irq;
             if (push(probe_virtio_blk_pci(ring, pinfo))) return count;
         } else if (info.mmio_va != 0) {

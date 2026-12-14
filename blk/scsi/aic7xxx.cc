@@ -158,12 +158,14 @@ bool aic_exec_cdb(ScsiHba* hba, abi::IoRing& /*ring*/, uint8_t target, uint8_t l
 } // namespace
 
 BlkDev* probe_aic7xxx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if ((pinfo.vendor != 0x9004u && pinfo.vendor != 0x9005u) || pinfo.mmio_va == 0) return nullptr;
+    // BAR0 = I/O, BAR1 = memory-mapped registers.
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 1) ? abi::pci_bar_va(pinfo, 1) : abi::pci_bar_va(pinfo, 0);
+    if ((pinfo.vendor != 0x9004u && pinfo.vendor != 0x9005u) || mmio == 0) return nullptr;
     if (pinfo.cls != abi::kPciClassStorage || pinfo.sub != 0x00u) return nullptr;
 
     AicHba& d = g_aic;
     d = AicHba{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = mmio;
 
     // Chip reset & pause internal RISC sequencer
     w8(d.mmio, kAicHcntrl, 0x05u); // PAUSE | CHIPRST

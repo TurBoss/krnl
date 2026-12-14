@@ -149,6 +149,8 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     abi::PciDevInfo pinfo{};
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&pinfo), sizeof(pinfo), 3, 109);
     q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
+    // Prefetchable BARs are VRAM apertures: map them write-combining (VirtIO keeps its config BAR uncached).
+    q.aux[1] = (parse_hex_n(ln + 8, 4) == abi::kPciVendVirtio) ? 0u : (1u << abi::kPciNumBars) - 1u;
     if (usr::ring_call(ring, q) != 0 || !pinfo.present) return nullptr;
     return probe(ring, pinfo);
 }

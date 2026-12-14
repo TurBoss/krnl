@@ -194,7 +194,9 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         return true;
     }
 
-    const uint64_t wimg = ((flags & hal::kMapDevice) != 0) ? 0x28ULL : 0x10ULL; // I|G or M
+    // MMIO: I|G; write-combining: I only (unguarded, stores may be gathered); memory: M.
+    const uint64_t wimg = ((flags & hal::kMapDevice) != 0)
+        ? (((flags & hal::kMapWriteCombine) != 0) ? 0x20ULL : 0x28ULL) : 0x10ULL;
     const uint64_t pp   = ((flags & hal::kMapWrite) != 0) ? 0x2ULL : 0x3ULL;   // RW or RO
     const uint64_t pte0 = avpn | 1ULL; // V=1, H=0, L=0 (4 KiB)
     const uint64_t pte1 = (pa & ~0xFFFULL) | (1ULL << 8) | (1ULL << 7) | wimg | pp; // R=1, C=1

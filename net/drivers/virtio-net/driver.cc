@@ -516,10 +516,11 @@ NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq
 NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     g_vnet = VirtioNetDev{};
     bool ok = false;
-    if (pinfo.bar0_is_io && pinfo.bar0_addr != 0) {
-        ok = init_pci_io_dev(g_vnet, ring, static_cast<uint16_t>(pinfo.bar0_addr));
-    } else if (!pinfo.bar0_is_io && pinfo.mmio_va != 0) {
-        ok = init_pci_mmio_dev(g_vnet, ring, static_cast<uintptr_t>(pinfo.mmio_va));
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, pinfo.virtio.valid ? pinfo.virtio.bar_idx : 0u);
+    if (abi::pci_bar_port(pinfo, 0) != 0) {
+        ok = init_pci_io_dev(g_vnet, ring, abi::pci_bar_port(pinfo, 0));
+    } else if (mmio != 0) {
+        ok = init_pci_mmio_dev(g_vnet, ring, mmio);
     }
     if (!ok) return nullptr;
     bind_ops(g_vnet, ring, pinfo.irq);

@@ -764,7 +764,7 @@ void build_local_config_rom(OhciController* c, uint32_t bus_opt, uint32_t guid_h
 } // namespace
 
 FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0u ||
+    if (abi::pci_bar_va(pinfo, 0) == 0u || // BAR0 = OHCI 1394 registers
         pinfo.cls != abi::kPciClassSerial ||
         pinfo.sub != abi::kPciSubFirewire ||
         pinfo.prog_if != abi::kPciProgIfFwOhci) {
@@ -776,7 +776,7 @@ FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     OhciController& c = g_ohci[idx];
     c = OhciController{};
     c.ring = &ring;
-    c.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    c.mmio = abi::pci_bar_va(pinfo, 0);
 
     // Verify OHCI Version register (major == 1)
     const uint32_t ver = r32(c.mmio, kRegVersion);

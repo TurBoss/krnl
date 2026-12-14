@@ -163,8 +163,8 @@ void rtl8139_rx_repost(NicDev* self, uint32_t token) {
 } // namespace
 
 NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0) return nullptr;
-    const uintptr_t mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 1); // BAR0 = I/O, BAR1 = memory-mapped registers
+    if (mmio == 0) return nullptr;
 
     // 1. Power on (LWAKE + LWPTN -> CONFIG1 = 0x00) and software reset.
     w8(mmio, kRegConfig1, 0x00u);

@@ -284,13 +284,14 @@ NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     NicPcnet32& d = g_pcnet32;
     d = NicPcnet32{};
 
-    if (pinfo.mmio_va != 0) {
-        d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    // BAR0 = I/O ports, BAR1 = memory-mapped registers.
+    if (abi::pci_bar_va(pinfo, 1) != 0) {
+        d.mmio = abi::pci_bar_va(pinfo, 1);
         d.use_mmio = true;
     } else {
 #if defined(__i386__) || defined(__x86_64__)
-        if (pinfo.bar0_is_io && pinfo.bar0_addr != 0) {
-            d.io_port = static_cast<uint16_t>(pinfo.bar0_addr);
+        if (abi::pci_bar_port(pinfo, 0) != 0) {
+            d.io_port = abi::pci_bar_port(pinfo, 0);
             d.use_mmio = false;
         } else {
             return nullptr;

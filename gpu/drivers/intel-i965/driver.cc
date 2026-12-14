@@ -17,8 +17,8 @@
 //   assembled Gen4 128-bit EU SF + SIMD8 WM shader kernels, 16-bit Z & 24-bit Z + 8-bit Stencil)
 // - 64x64 ARGB8888 Hardware Cursor
 //
-// BAR0 (pinfo.mmio2_va) = 512 KiB MMIO register aperture (0x00000..0x7FFFF).
-// BAR2 (pinfo.mmio_va)  = linear GMADR graphics aperture (up to 32 MiB mapped).
+// BAR0 = 512 KiB MMIO register aperture (0x00000..0x7FFFF).
+// BAR2 = linear GMADR graphics aperture (mapped write-combining, driver uses up to 32 MiB).
 
 namespace fb {
 namespace {
@@ -84,7 +84,6 @@ constexpr uint32_t kPgetblEnabled      = 1u << 0;
 constexpr uint32_t kGttPteValid        = 1u << 0;
 constexpr uintptr_t kGttMmioOffGen4    = 0x80000u;  // Gen4 GTTMMADR GTT offset (512 KiB)
 constexpr uintptr_t kGttMmioOffGen45   = 0x200000u; // Gen4.5 GTTMMADR GTT offset (2 MiB)
-constexpr uintptr_t kMmioMappedCap     = 0x80000u;  // Kernel BAR0 mapping cap (512 KiB)
 
 constexpr uint32_t kGpioClkDirMask     = 1u << 0;
 constexpr uint32_t kGpioClkDirOut      = 1u << 1;
@@ -1895,11 +1894,12 @@ const char* i965_chip_name(uint16_t dev_id, I965Gen* out_gen) {
 } // namespace
 
 FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.mmio2_va == 0) return nullptr;
+    // BAR0 = GTTMMADR (MMIO + GTT), BAR2 = GMADR graphics aperture.
+    if (abi::pci_bar_va(pinfo, 0) == 0 || abi::pci_bar_va(pinfo, 2) == 0) return nullptr;
 
     I965Dev& d = g_i965;
     d = I965Dev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio2_va);
+    d.mmio = abi::pci_bar_va(pinfo, 0);
     d.ring = &ring;
     d.device_id = pinfo.device;
     d.irq = pinfo.irq;
@@ -1911,18 +1911,16 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Verify GTT enable status via PGETBL_CTL and clamp usable VRAM if readable GTT has <32 MiB valid.
     d.gtt_enabled = (r32(&d, kRegPgetblCtl) & kPgetblEnabled) != 0u;
     const uintptr_t gtt_off = (d.gen == I965Gen::kGen45) ? kGttMmioOffGen45 : kGttMmioOffGen4;
-    if (pinfo.bar0_size > gtt_off) {
-        uintptr_t mapped_bar0 = (pinfo.bar0_size < kMmioMappedCap) ? pinfo.bar0_size : kMmioMappedCap;
-        if (pinfo.mmio_va > pinfo.mmio2_va) {
-            const uintptr_t gap = static_cast<uintptr_t>(pinfo.mmio_va - pinfo.mmio2_va);
-            if (mapped_bar0 > gap) mapped_bar0 = gap;
-        }
+    {
+        const uintptr_t mapped_bar0 = static_cast<uintptr_t>(pinfo.bar[0].map_size);
         if (mapped_bar0 > gtt_off) {
             d.gtt_va = d.mmio + gtt_off;
             d.gtt_max_entries = static_cast<uint32_t>((mapped_bar0 - gtt_off) / 4u);
         }
     }
     size_t total_vram_bytes = kDefaultVramBytes;
+    if (pinfo.bar[2].map_size < total_vram_bytes) total_vram_bytes = static_cast<size_t>(pinfo.bar[2].map_size);
+    if (total_vram_bytes <= kTailReserveBytes) return nullptr;
     if (d.gtt_enabled && d.gtt_va != 0) {
         const uint32_t max_pages = static_cast<uint32_t>(kDefaultVramBytes / 4096u);
         d.gtt_valid_pages = i965_gtt_count_valid_pages(&d, max_pages);
@@ -1940,7 +1938,7 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.sdvoc_active = (r32(&d, kRegSdvoc) & (kSdvoEnable | kSdvoDetected)) != 0u;
 
     const uint32_t tail_base = static_cast<uint32_t>(total_vram_bytes - kTailReserveBytes);
-    const uintptr_t gmadr_va = static_cast<uintptr_t>(pinfo.mmio_va);
+    const uintptr_t gmadr_va = abi::pci_bar_va(pinfo, 2);
 
     d.base.name        = name;
     d.base.hw_present  = true;

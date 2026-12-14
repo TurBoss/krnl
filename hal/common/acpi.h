@@ -27,6 +27,7 @@ struct AcpiInfo {
     uint32_t ioapic_gsi_base = 0;
     uint64_t ecam_base = 0;
     uint32_t ecam_end_bus = 0;
+    uint32_t ecam_start_bus = 0;
     uint64_t hpet_base = 0;
     uint16_t hpet_min_tick = 0;
     uint32_t cpu_count = 0;
@@ -410,7 +411,8 @@ inline void parse_fadt(const uint8_t* tbl, uint32_t len, uint64_t max_phys, Acpi
 
 inline void parse_mcfg(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
     if (len >= 60u) {
-        out.ecam_base = rd64(tbl + 44u);
+        out.ecam_base = rd64(tbl + 44u); // Base of bus 0, regardless of the start bus
+        out.ecam_start_bus = tbl[54u];
         out.ecam_end_bus = tbl[55u];
     }
 }

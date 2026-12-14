@@ -354,13 +354,13 @@ int32_t uhci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num
 } // namespace
 
 UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.prog_if != kProgIfUhci || pinfo.bar4_addr == 0 || pinfo.bar4_addr > 0xFFFFu) {
+    if (pinfo.prog_if != kProgIfUhci || abi::pci_bar_port(pinfo, 4) == 0) {
         return nullptr;
     }
 
     UhciDev& d = g_uhci;
     d = UhciDev{};
-    d.io_base = static_cast<uint16_t>(pinfo.bar4_addr & 0xFFFEu);
+    d.io_base = static_cast<uint16_t>(abi::pci_bar_port(pinfo, 4) & 0xFFFEu);
 
     // Allocate 8 KiB contiguous <4 GiB DMA memory (Page 0 = Frame List, Page 1 = QH/TDs/buffers)
     uint64_t pa = 0;

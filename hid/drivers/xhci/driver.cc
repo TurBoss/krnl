@@ -324,10 +324,10 @@ void xhci_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
 } // namespace
 
 HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (!pinfo.present || pinfo.mmio_va == 0) return nullptr;
+    if (!pinfo.present || abi::pci_bar_va(pinfo, 0) == 0) return nullptr;
     auto& d = g_xhci;
     d = XhciDev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = abi::pci_bar_va(pinfo, 0);
 
     const uint32_t cap0 = x_r32(d.mmio + 0x00);
     const uint8_t caplen = static_cast<uint8_t>(cap0 & 0xFFu);

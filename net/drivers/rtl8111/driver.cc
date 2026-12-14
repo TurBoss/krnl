@@ -226,7 +226,8 @@ void rtl8111_ack_irq(NicDev* self) {
 } // namespace
 
 NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    const uintptr_t mmio = static_cast<uintptr_t>(pinfo.mmio_va ? pinfo.mmio_va : pinfo.mmio2_va);
+    // BAR0 = I/O; registers are memory-mapped at BAR2 (RTL8111/8168) or BAR1 (RTL8169).
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 2) ? abi::pci_bar_va(pinfo, 2) : abi::pci_bar_va(pinfo, 1);
     if (mmio == 0) return nullptr;
 
     Rtl8111Dev& d = g_rtl8111;

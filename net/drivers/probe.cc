@@ -77,8 +77,8 @@ NicDev* probe_nic(abi::IoRing& ring) {
         if (net.io_port != 0) {
             abi::PciDevInfo pinfo{};
             pinfo.present = 1;
-            pinfo.bar0_is_io = 1;
-            pinfo.bar0_addr = net.io_port;
+            pinfo.bar[0].addr = net.io_port;
+            pinfo.bar[0].flags = abi::kPciBarIo;
             pinfo.irq = net.irq;
             if (NicDev* d = probe_virtio_net_pci(ring, pinfo)) return d;
         } else if (net.mmio_va != 0) {

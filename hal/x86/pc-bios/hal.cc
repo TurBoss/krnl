@@ -96,7 +96,9 @@ constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uintptr_t kUserVirtBase   = 0x10000000u; // PD[64] (256 MiB)
 constexpr size_t    kUserVirtSize   = 0xAC000000u; // 2.75 GiB per-process user window (0x10000000..0xBC000000)
-constexpr uint32_t  kFbApertureSize = 0x04000000u; // 64 MiB per-aspace VBE/GPU FB aperture (0xBC000000..0xC0000000)
+constexpr uintptr_t kDevVirtBase    = kUserVirtBase + kUserVirtSize; // Device-mapping window (BARs, VBE FB)
+constexpr uintptr_t kEcamWinVa      = 0xFE800000u;  // PDE 1018: per-access 4 MiB ECAM window (Ring 0 only)
+constexpr size_t    kDevVirtSize    = kEcamWinVa - kDevVirtBase;    // 0xBC000000..0xFE800000 (1064 MiB)
 constexpr size_t    kMaxAspaces     = 64;
 
 inline void outb(uint16_t port, uint8_t val) {
@@ -472,6 +474,18 @@ hal::AspaceId g_loaded_aspace[hal::kMaxCpus] = {
 };
 const hal::KernelCallbacks* g_callbacks = nullptr;
 constexpr size_t kApicPdeIdx = 0xFEC00000u >> 22; // PDE 1019: [0xFEC00000..0xFEFFFFFF] (IOAPIC + LAPIC)
+constexpr size_t kEcamPdeIdx = kEcamWinVa >> 22;
+bool g_pat_wc = false;
+
+// IA32_PAT: power-on layout (WB, WT, UC-, UC) x2 with entry 1 changed to WC; same value on every CPU.
+void init_pat() {
+    uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    if ((edx & (1u << 16)) == 0) return;
+    asm volatile("wrmsr" : : "c"(0x277u), "a"(0x00070106u), "d"(0x00070406u));
+    asm volatile("wbinvd" ::: "memory");
+    g_pat_wc = true;
+}
 
 void init_paging_pse() {
     constexpr uint32_t kPdePresent = 1u << 0;
@@ -516,6 +530,7 @@ void init_paging_pse() {
         "fninit\n"
         : : "r"(pd_phys), "r"(cr4_bits) : "eax", "memory");
     g_loaded_aspace[0] = 0;
+    init_pat();
 }
 
 hal::AspaceId aspace_create() {
@@ -552,7 +567,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (pd) {
         if (g_callbacks && g_callbacks->free_pt_page) {
             for (size_t i = 64; i < 1024; ++i) {
-                if (i == kApicPdeIdx) continue;
+                if (i == kApicPdeIdx || i == kEcamPdeIdx) continue;
                 if ((pd[i] & 1u) != 0u) {
                     g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pd[i] & ~0xFFFu));
                     pd[i] = 0;
@@ -569,7 +584,7 @@ void aspace_destroy(hal::AspaceId aspace) {
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0 || pa >= 0x100000000ULL) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize + kFbApertureSize) return false;
+    if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
 
     const size_t slot = aspace - 1;
     uint32_t* pd = g_aspace_pd[slot];
@@ -600,7 +615,10 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     uint32_t pte = static_cast<uint32_t>(pa) | (1u << 0) | (1u << 2); // Present | User
     if (flags & hal::kMapWrite) pte |= (1u << 1);
-    if (flags & hal::kMapDevice) pte |= (1u << 4); // PCD (cache disable)
+    if (flags & hal::kMapDevice) {
+        // PAT index 1 (PWT) is WC after init_pat(); without PAT fall back to PCD (UC-).
+        pte |= ((flags & hal::kMapWriteCombine) && g_pat_wc) ? (1u << 3) : (1u << 4);
+    }
 
     pt[pt_idx] = pte;
     if (g_loaded_aspace[current_cpu_id()] == aspace) {
@@ -611,7 +629,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
     if (aspace == 0 || aspace > kMaxAspaces || (va & 0xFFF) != 0) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize + kFbApertureSize) return false;
+    if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
     const uint32_t* pd = g_aspace_pd[aspace - 1];
     if (!pd) return false;
     const uint32_t pde = pd[va >> 22];
@@ -624,6 +642,7 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
         uint32_t f = hal::kMapRead | hal::kMapExec;
         if (pte & (1u << 1)) f |= hal::kMapWrite;
         if (pte & (1u << 4)) f |= hal::kMapDevice;
+        if (pte & (1u << 3)) f |= hal::kMapDevice | hal::kMapWriteCombine;
         *out_flags = f;
     }
     return true;
@@ -819,7 +838,7 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const auto* pt = reinterpret_cast<const uint32_t*>(pde & ~0xFFFu);
     const uint32_t pte = pt[(va >> 12) & 0x3FFu];
     if ((pte & ((1u << 0) | (1u << 2))) != ((1u << 0) | (1u << 2))) return false;
-    if ((pte & (1u << 4)) != 0) return false; // Reject PCD (device MMIO) pages
+    if ((pte & ((1u << 4) | (1u << 3))) != 0) return false; // Reject PCD/PWT (device MMIO) pages
     if (write && (pte & (1u << 1)) == 0) return false;
     const hal::PhysAddr pa = (pte & ~0xFFFu) | (va & 0xFFFu);
     if (pa >= kKernelIdentityLimit) return false;
@@ -1036,7 +1055,36 @@ inline uint32_t inl(uint16_t port) {
     return value;
 }
 
-uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+// ECAM is reached through a 4 MiB PSE window (PDE 1018) of the live page directory, re-pointed per access.
+uint32_t g_ecam_lock = 0;
+
+volatile uint32_t* ecam_map(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+    const uint64_t base = g_acpi.ecam_base;
+    if (base == 0 || bus < g_acpi.ecam_start_bus || bus > g_acpi.ecam_end_bus) return nullptr;
+    const uint64_t pa = base + ((static_cast<uint64_t>(bus) << 20) | (static_cast<uint64_t>(slot & 0x1Fu) << 15) |
+                                (static_cast<uint64_t>(func & 0x7u) << 12) | (offset & 0xFFCu));
+    if (pa >= 0x100000000ULL) return nullptr;
+    while (__atomic_exchange_n(&g_ecam_lock, 1u, __ATOMIC_ACQUIRE)) asm volatile("pause");
+    uint32_t cr3 = 0;
+    asm volatile("mov %%cr3, %0" : "=r"(cr3));
+    auto* pd = reinterpret_cast<volatile uint32_t*>(cr3 & ~0xFFFu);
+    pd[kEcamPdeIdx] = (static_cast<uint32_t>(pa) & ~0x3FFFFFu) | (1u << 0) | (1u << 1) | (1u << 4) | (1u << 7);
+    const uintptr_t va = kEcamWinVa + (static_cast<uint32_t>(pa) & 0x3FFFFFu);
+    asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    return reinterpret_cast<volatile uint32_t*>(va);
+}
+
+void ecam_unmap() { __atomic_store_n(&g_ecam_lock, 0u, __ATOMIC_RELEASE); }
+
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+    if (offset >= 0x1000u) return 0xFFFFFFFFu;
+    if (offset >= 0x100u) {
+        volatile uint32_t* r = ecam_map(bus, slot, func, offset);
+        if (!r) return 0xFFFFFFFFu;
+        const uint32_t v = *r;
+        ecam_unmap();
+        return v;
+    }
     const uint32_t addr = (1u << 31) |
                           (static_cast<uint32_t>(bus) << 16) |
                           (static_cast<uint32_t>(slot) << 11) |
@@ -1046,7 +1094,15 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
     return inl(0xCFC);
 }
 
-void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
+    if (offset >= 0x1000u) return;
+    if (offset >= 0x100u) {
+        if (volatile uint32_t* r = ecam_map(bus, slot, func, offset)) {
+            *r = val;
+            ecam_unmap();
+        }
+        return;
+    }
     const uint32_t addr = (1u << 31) |
                           (static_cast<uint32_t>(bus) << 16) |
                           (static_cast<uint32_t>(slot) << 11) |
@@ -1129,6 +1185,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId)) {
     g_loaded_aspace[cpu] = 0;
     const uint16_t tss_sel = static_cast<uint16_t>(0x28u + cpu * 8u);
     asm volatile("ltr %%ax" : : "a"(tss_sel));
+    init_pat();
     entry(cpu);
     cpu_idle();
 }
@@ -1336,12 +1393,14 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .fb_height = g_vbe_fb_h,
         .fb_pitch = g_vbe_fb_pitch,
         .fb_bpp = g_vbe_fb_bpp,
-        .fb_vsize = kFbApertureSize,
+        .dev_vbase = kDevVirtBase,
+        .dev_vsize = kDevVirtSize,
         .phys_map_base = 0,
         .acpi_lapic_base = static_cast<hal::PhysAddr>(g_acpi.lapic_base),
         .acpi_ioapic_base = static_cast<hal::PhysAddr>(g_acpi.ioapic_base),
         .acpi_ecam_base = static_cast<hal::PhysAddr>(g_acpi.ecam_base),
         .acpi_ecam_end_bus = g_acpi.ecam_end_bus,
+        .acpi_ecam_start_bus = g_acpi.ecam_start_bus,
         .acpi_cpu_count = g_acpi.cpu_count,
         .acpi_hpet_base = static_cast<hal::PhysAddr>(g_acpi.hpet_base),
         .acpi_hpet_hz = g_hpet.active ? g_hpet.freq_hz : 0ULL,

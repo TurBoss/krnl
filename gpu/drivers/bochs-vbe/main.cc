@@ -67,6 +67,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                    reinterpret_cast<uintptr_t>(&pinfo),
                                    sizeof(pinfo), 3, 10);
         q.aux[0] = bdf;
+        q.aux[1] = 1u << 0; // Framebuffer BAR0 write-combining
         mrc = usr::ring_call(ring, q);
         if (mrc == 0 && pinfo.present) break;
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 11));

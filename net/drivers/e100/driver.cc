@@ -349,11 +349,11 @@ void e100_ack_irq(NicDev* self) {
 } // namespace
 
 NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0) return nullptr;
+    if (abi::pci_bar_va(pinfo, 0) == 0) return nullptr; // BAR0 = CSR memory space
 
     NicE100& d = g_e100;
     d = NicE100{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = abi::pci_bar_va(pinfo, 0);
 
     // 1. Issue Software Reset via PORT, wait ~20 us, and mask all interrupts.
     d.w32(kRegPort, kPortSwReset);
