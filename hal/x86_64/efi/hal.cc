@@ -363,7 +363,7 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 // Dynamic page tables for PD[1..511] and PDPT[65] (FB aperture) are allocated on demand from PMM.
 uint8_t g_aspace_used[kMaxAspaces];
 uint8_t g_aspace_io_allowed[kMaxAspaces];
-uint8_t g_pcid_dirty[kMaxAspaces];
+uint32_t g_pcid_dirty[kMaxAspaces];
 hal::AspaceId g_loaded_aspace[hal::kMaxCpus] = {
     0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
     0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
@@ -475,7 +475,7 @@ hal::AspaceId aspace_create() {
     g_aspace_pml4[slot][0] = reinterpret_cast<uint64_t>(&g_aspace_pdpt[slot][0]) | kPresent | kRw | kUser;
     g_aspace_pdpt[slot][64] = reinterpret_cast<uint64_t>(&g_aspace_pd[slot][0]) | kPresent | kRw | kUser;
     g_aspace_pd[slot][0] = reinterpret_cast<uint64_t>(&g_aspace_pt[slot][0]) | kPresent | kRw | kUser;
-    g_pcid_dirty[slot] = 1;
+    __atomic_store_n(&g_pcid_dirty[slot], 0xFFFFFFFFu, __ATOMIC_RELEASE);
     g_aspace_io_allowed[slot] = 0;
     return static_cast<hal::AspaceId>(slot + 1);
 }
@@ -521,7 +521,7 @@ void aspace_destroy(hal::AspaceId aspace) {
             g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pd_pa));
         }
     }
-    g_pcid_dirty[slot] = 1;
+    __atomic_store_n(&g_pcid_dirty[slot], 0xFFFFFFFFu, __ATOMIC_RELEASE);
     g_aspace_io_allowed[slot] = 0;
     if (g_loaded_aspace[0] == aspace) g_loaded_aspace[0] = 0xFFFFFFFFu;
     for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
@@ -601,7 +601,10 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     }
     if (flags == 0) {
         *pt_entry = 0;
-        if (g_pcid_enabled) g_pcid_dirty[slot] = 1;
+        if (g_pcid_enabled) {
+            const uint32_t mask = (g_loaded_aspace[cpu] == aspace && cpu < 32u) ? ~(1u << cpu) : 0xFFFFFFFFu;
+            __atomic_fetch_or(&g_pcid_dirty[slot], mask, __ATOMIC_RELEASE);
+        }
         if (g_loaded_aspace[cpu] == aspace) {
             asm volatile("invlpg (%0)" : : "r"(va) : "memory");
         }
@@ -616,7 +619,10 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     }
 
     *pt_entry = pte;
-    if (g_pcid_enabled) g_pcid_dirty[slot] = 1;
+    if (g_pcid_enabled) {
+        const uint32_t mask = (g_loaded_aspace[cpu] == aspace && cpu < 32u) ? ~(1u << cpu) : 0xFFFFFFFFu;
+        __atomic_fetch_or(&g_pcid_dirty[slot], mask, __ATOMIC_RELEASE);
+    }
     if (g_loaded_aspace[cpu] == aspace) {
         asm volatile("invlpg (%0)" : : "r"(va) : "memory");
     }
@@ -631,12 +637,13 @@ void aspace_switch(hal::AspaceId aspace) {
     if (aspace > 0 && aspace <= kMaxAspaces) {
         const size_t slot = aspace - 1;
         cr3 = reinterpret_cast<uint64_t>(&g_aspace_pml4[slot][0]);
-        if (g_pcid_enabled && cpu == 0) {
+        if (g_pcid_enabled && cpu < 32u) {
             cr3 |= static_cast<uint64_t>(aspace);
-            if (!g_pcid_dirty[slot]) {
+            const uint32_t bit = 1u << cpu;
+            if ((__atomic_load_n(&g_pcid_dirty[slot], __ATOMIC_ACQUIRE) & bit) == 0u) {
                 cr3 |= (1ULL << 63); // NOFLUSH: keep cached TLB entries for this PCID
             } else {
-                g_pcid_dirty[slot] = 0;
+                __atomic_fetch_and(&g_pcid_dirty[slot], ~bit, __ATOMIC_ACQ_REL);
             }
         }
     }
@@ -798,7 +805,8 @@ void init_cpu_gs(uint32_t cpu) {
     g_cpu_local[cpu].cpu_id = cpu;
     g_cpu_local[cpu].kstack_top = reinterpret_cast<uint64_t>(&g_trap_stack[cpu][sizeof(g_trap_stack[cpu])]);
     g_cpu_local[cpu].user_rsp_scratch = 0;
-    wrmsr(0xC0000101u, reinterpret_cast<uint64_t>(&g_cpu_local[cpu])); // IA32_GS_BASE
+    wrmsr(0xC0000101u, reinterpret_cast<uint64_t>(&g_cpu_local[cpu])); // IA32_GS_BASE (kernel active in Ring 0)
+    wrmsr(0xC0000102u, 0ULL);                                          // IA32_KERNEL_GS_BASE (user GS = 0)
 }
 
 void init_syscall_msrs() {

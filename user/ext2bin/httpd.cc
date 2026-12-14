@@ -9,6 +9,15 @@
 #include "libc/sys/socket.h"
 #include "abi/endian.h"
 
+namespace {
+bool has_dotdot(const char* s) {
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        if (s[i] == '.' && s[i + 1] == '.') return true;
+    }
+    return false;
+}
+} // namespace
+
 extern "C" int main(int argc, char** argv) {
     uint16_t port = 8082;
     bool once = false;
@@ -68,7 +77,7 @@ extern "C" int main(int argc, char** argv) {
 
             char body[256]{};
             size_t blen = 0;
-            FILE* f = fopen(fpath, "r");
+            FILE* f = has_dotdot(fpath) ? nullptr : fopen(fpath, "r");
             if (f) {
                 blen = fread(body, 1, sizeof(body) - 1, f);
                 body[blen] = '\0';
@@ -77,7 +86,11 @@ extern "C" int main(int argc, char** argv) {
                 const int n = snprintf(resp, sizeof(resp),
                                        "HTTP/1.0 200 OK\r\nContent-Length: %u\r\n\r\n%s",
                                        static_cast<unsigned>(blen), body);
-                if (n > 0) send(cs, resp, static_cast<size_t>(n), 0);
+                if (n > 0) {
+                    size_t wlen = static_cast<size_t>(n);
+                    if (wlen >= sizeof(resp)) wlen = sizeof(resp) - 1;
+                    send(cs, resp, wlen, 0);
+                }
             } else {
                 static constexpr char k404[] = "HTTP/1.0 404 Not Found\r\n\r\nnot found\n";
                 send(cs, k404, strlen(k404), 0);

@@ -122,6 +122,7 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             rc = abi::kErrOk;
         } else if ((is_read || is_write) && msg.shm_id != 0 && msg.len > 0 && msg.len <= 4096 &&
+                   msg.shm_offset <= 4096u && msg.len <= 4096u - msg.shm_offset &&
                    (msg.file_offset & 511u) == 0) {
             const uint64_t lba = msg.file_offset >> 9;
             bool done = false;

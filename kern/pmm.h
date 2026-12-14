@@ -32,7 +32,7 @@ public:
     void free_page(hal::PhysAddr pa);
 
     uint64_t total_usable_bytes() const { return total_usable_bytes_; }
-    size_t free_pages() const { return free_pages_; }
+    size_t free_pages() const { return __atomic_load_n(&free_pages_, __ATOMIC_RELAXED); }
     size_t managed_pages() const { return managed_pages_; }
 
 private:

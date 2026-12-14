@@ -250,11 +250,12 @@ bool clear_zs(Device& d, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h
         if (d.accel->z.vram == d.scanout_vram + off) d.accel->z = {};
         return false;
     }
-    ZSurf& z = d.accel->z;
-    z = {vram, pitch_px, h, z24};
+    const ZSurf nz = {vram, pitch_px, h, z24};
     const float depth = z24 ? static_cast<float>(zbits & 0xffffff) / 16777215.0f : static_cast<float>(zbits) / 65535.0f;
     Pb pb(d, 32 + kPipeLeaveWords);
     if (!pb.ok()) return false;
+    ZSurf& z = d.accel->z;
+    z = nz;
     take_3d(d, pb);
     pb.sq(k3d, 0x0d90, fu(depth));
     pb.sq(k3d, 0x0da0, stencil & 0xff);
@@ -421,7 +422,9 @@ bool draw(Device& d, const Draw& dr) {
     const uint32_t W = dr.pitch_px, H = rows_avail(d, dst, pitch);
     if (!W || !H) return false;
     const bool has_z = dr.z_off != 0xffffffffu;
-    if (has_z && a.z.vram != d.scanout_vram + dr.z_off) return false;
+    if (has_z && (a.z.vram != d.scanout_vram + dr.z_off || a.z.z24 != a.z24s8 || a.z.pitch_px != W || !a.z.height ||
+                  a.z.height > H))
+        return false;
 
     // Fixed-function program selection
     const bool dual = dr.ntex == 2;
@@ -477,8 +480,13 @@ bool draw(Device& d, const Draw& dr) {
         pb.sq(k3d, 0x0a00, fu(W * 0.5f), fu(H * 0.5f), fu(1.0f), fu(W * 0.5f), fu(H * 0.5f), fu(0.0f));
         pb.sq(k3d, 0x0c00, W << 16, H << 16);
         if (st & abi::k3dStateScissor) {
-            const uint32_t x1 = a.sc_x + a.sc_w > W ? W : a.sc_x + a.sc_w, y1 = a.sc_y + a.sc_h > H ? H : a.sc_y + a.sc_h;
-            pb.sq(k3d, 0x0e04, x1 << 16 | a.sc_x, y1 << 16 | a.sc_y);
+            const uint32_t x0 = a.sc_x < W ? a.sc_x : W;
+            const uint32_t y0 = a.sc_y < H ? a.sc_y : H;
+            const uint64_t x1_64 = uint64_t{a.sc_x} + a.sc_w;
+            const uint64_t y1_64 = uint64_t{a.sc_y} + a.sc_h;
+            const uint32_t x1 = x1_64 > W ? W : static_cast<uint32_t>(x1_64);
+            const uint32_t y1 = y1_64 > H ? H : static_cast<uint32_t>(y1_64);
+            pb.sq(k3d, 0x0e04, x1 << 16 | x0, y1 << 16 | y0);
         } else {
             pb.sq(k3d, 0x0e04, 0xffff0000, 0xffff0000);
         }

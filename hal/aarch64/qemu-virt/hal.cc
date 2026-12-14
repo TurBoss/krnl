@@ -358,8 +358,8 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
     uint64_t attr = (flags & hal::kMapDevice) ? kAttrDev : (kAttrNorm | kShInner);
     uint64_t ap = (flags & hal::kMapWrite) ? kApEl0Rw : kApEl0Ro;
-    uint64_t pte = pa | kDescValid | kDescPage | attr | ap | kAf | kNg;
-    if ((flags & hal::kMapExec) == 0) pte |= kUxn | kPxn;
+    uint64_t pte = pa | kDescValid | kDescPage | attr | ap | kAf | kNg | kPxn;
+    if ((flags & hal::kMapExec) == 0) pte |= kUxn;
 
     *pte_ptr = pte;
     asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
@@ -648,12 +648,10 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
 
     if (kind == 1 || kind == 3) {
         const uint32_t iar = mmio_read32(kGiccIar), irq = iar & 0x3FFu;
-        if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
-            g_callbacks->on_ipi(current_cpu_id());
-        } else if (irq == kTimerIrq) {
+        if (irq == kTimerIrq) {
             // Finish the level-triggered IRQ before the scheduler can go idle.
             asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
-        } else if (irq < 1020 && g_callbacks && g_callbacks->on_irq) {
+        } else if (irq != kIpiSgi && irq < 1020 && g_callbacks && g_callbacks->on_irq) {
             // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
             if (irq < 128) {
                 mmio_write32(kGicdBase + 0x180 + (irq / 32) * 4, 1u << (irq % 32));
@@ -661,7 +659,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
             g_callbacks->on_irq(irq);
         }
         mmio_write32(kGiccEoir, iar);
-        if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
+        if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
+            g_callbacks->on_ipi(current_cpu_id());
+        } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
         }
         if (caller && g_current_task[cpu]) *frame = *g_current_task[cpu];

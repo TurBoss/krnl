@@ -484,17 +484,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             if (best < 0) break;
             // Coalesce up to 8 contiguous dirty sectors (4 KiB) into one DMA write
+            int32_t run_slots[8];
             uint32_t run = 0;
             while (run < 8u && best_lba <= 0xFFFFFFFFFFFFFFFFULL - run) {
                 const int32_t idx = cache_find(best_lba + run);
                 if (idx < 0 || !g_cache[idx].dirty) break;
                 fast_copy(wbatch + run * 512u, g_cache[idx].data, 512u);
-                g_cache[idx].dirty = false;
-                if (cache_dirty > 0) --cache_dirty;
+                run_slots[run] = idx;
                 ++run;
             }
             if (run == 0) break;
-            (void)hw_write_raw(best_lba, wbatch, run * 512u);
+            if (!hw_write_raw(best_lba, wbatch, run * 512u)) break;
+            for (uint32_t j = 0; j < run; ++j) {
+                g_cache[run_slots[j]].dirty = false;
+                if (cache_dirty > 0) --cache_dirty;
+            }
             ++cache_flushes;
         }
     };
@@ -523,10 +527,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             for (size_t i = 0; i < kCacheSlots; ++i) {
                 if (g_cache[i].tick < oldest) { oldest = g_cache[i].tick; victim = i; }
             }
-            hw_write_raw(g_cache[victim].lba, g_cache[victim].data, 512u);
+            if (hw_write_raw(g_cache[victim].lba, g_cache[victim].data, 512u)) {
+                ++cache_flushes;
+            }
             g_cache[victim].dirty = false;
             if (cache_dirty > 0) --cache_dirty;
-            ++cache_flushes;
         }
         ++cache_evictions;
         g_cache[victim].valid = true;
@@ -677,6 +682,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
                 if (valid_ep && msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     reply_code = abi::kErrOk;
+                } else if (valid_ep && is_read && msg.len == 0) {
+                    if (cache_dirty > 0) cache_flush_all();
+                    reply_code = 0;
                 } else if (valid_ep && (is_read || is_write) && msg.shm_id != 0 && msg.len > 0) {
                     const uint64_t part_bytes = (lba_limit == 0xFFFFFFFFFFFFFFFFULL)
                         ? 0xFFFFFFFFFFFFFFFFULL

@@ -10,8 +10,9 @@ namespace {
 [[maybe_unused]] constexpr uint32_t kMaxRxDescCount = 128u;
 constexpr uint32_t kTxDescCount = 16u;
 constexpr uint32_t kTxDescMask  = kTxDescCount - 1u;
-constexpr uint32_t kBufStride   = 1536u;
-constexpr uint32_t kTxPktBytes  = kTxDescCount * kBufStride; // 24 KiB (0x6000)
+constexpr uint32_t kBufStride   = 2048u; // Matches RCTL.BSIZE = 00 (2048 B RX buffers)
+constexpr uint32_t kTxBufStride = 1536u; // >= 1514 B Ethernet TX frame; 16 x 1536 = 24 KiB (0xA000..0xFFFF)
+constexpr uint32_t kTxPktBytes  = kTxDescCount * kTxBufStride; // 24 KiB (0x6000)
 
 struct E1000RxDesc {
     uint64_t addr;
@@ -61,7 +62,7 @@ inline void e_w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
 
 void e1000_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t frame_len) {
     auto* d = reinterpret_cast<E1000Dev*>(self);
-    if (!frame || frame_len == 0u || frame_len > kBufStride) return;
+    if (!frame || frame_len == 0u || frame_len > kTxBufStride) return;
     auto* txd = reinterpret_cast<volatile E1000TxDesc*>(d->txq_va);
     const uint32_t idx = d->tx_tail;
     // Wait only if the ring is full and this slot has not completed yet.
@@ -70,7 +71,7 @@ void e1000_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, s
             nic_mb();
         }
     }
-    const uintptr_t buf_off = static_cast<uintptr_t>(idx) * kBufStride;
+    const uintptr_t buf_off = static_cast<uintptr_t>(idx) * kTxBufStride;
     nic_fast_copy(reinterpret_cast<void*>(d->tx_pkt_va + buf_off), frame, frame_len);
     txd[idx].addr = abi::cpu_to_le64(d->tx_pkt_pa + static_cast<uint64_t>(buf_off));
     txd[idx].length = abi::cpu_to_le16(static_cast<uint16_t>(frame_len));
@@ -191,7 +192,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uintptr_t base = nic_dma_va_base();
     d.rxq_va    = base + 0x0000u; //  4 KiB (0x0000..0x0FFF)
     d.txq_va    = base + 0x1000u; //  4 KiB (0x1000..0x1FFF)
-    d.tx_pkt_va = base + 0x8000u; // 24 KiB (0x8000..0xDFFF)
+    d.tx_pkt_va = base + 0xA000u; // 32 KiB (0xA000..0x11FFF), disjoint from 32 KiB RX fallback at 0x2000..0x9FFF
     if (!nic_alloc_dma(ring, d.rxq_va, 4096u, &d.rxq_pa) ||
         !nic_alloc_dma(ring, d.txq_va, 4096u, &d.txq_pa) ||
         !nic_alloc_dma(ring, d.tx_pkt_va, kTxPktBytes, &d.tx_pkt_pa)) {
@@ -214,7 +215,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
     if (d.rx_ring_size == 0u) {
-        d.rx_pkt_va = base + 0x2000u; // 16 x 1536 = 24 KiB fallback
+        d.rx_pkt_va = base + 0x2000u; // 16 x 2048 = 32 KiB fallback (0x2000..0x9FFF)
         if (!nic_alloc_dma(ring, d.rx_pkt_va, 16u * kBufStride, &d.rx_pkt_pa)) {
             return nullptr;
         }

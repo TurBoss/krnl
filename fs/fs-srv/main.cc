@@ -292,6 +292,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     struct OpenFid {
         bool     used;
         bool     append;
+        bool     writable;
         uint32_t inode_idx;
     };
 
@@ -529,6 +530,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         for (size_t fi = 1; fi < kMaxOpenFids; ++fi) {
                             if (!fids[fi].used) {
                                 fids[fi].used = true;
+                                fids[fi].append = false;
+                                fids[fi].writable = false;
                                 fids[fi].inode_idx = 0xFFFFFFFFu; // /fs root directory listing
                                 reply_code = static_cast<int32_t>(fi);
                                 break;
@@ -591,6 +594,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 if (!fids[fi].used) {
                                     fids[fi].used = true;
                                     fids[fi].append = (msg.file_offset & abi::kOpenAppend) != 0;
+                                    fids[fi].writable = (msg.file_offset & (abi::kOpenWrite | abi::kOpenCreate | abi::kOpenAppend)) != 0;
                                     fids[fi].inode_idx = static_cast<uint32_t>(ino);
                                     reply_code = static_cast<int32_t>(fi);
                                     break;
@@ -667,6 +671,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_code = abi::kErrOk;
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+                    if (msg.len == 0 || msg.len >= sizeof(msg.data) - 1u) {
+                        reply_code = abi::kErrInval;
+                    } else {
+                    msg.data[sizeof(msg.data) - 1u] = '\0';
                     const char* src = msg.data;
                     const char* dst = msg.data + msg.len + 1;
                     const int32_t ino = find_inode(src);
@@ -706,6 +714,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         flush_super();
                         reply_code = abi::kErrOk;
                     }
+                    }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids) {
                         fids[msg.fid].used = false;
@@ -713,7 +722,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
                         const uint32_t ino = fids[msg.fid].inode_idx;
-                        if (ino >= kMaxInodes || inodes[ino].kind != 1) {
+                        if (!fids[msg.fid].writable) {
+                            reply_code = abi::kErrPerm;
+                        } else if (ino >= kMaxInodes || inodes[ino].kind != 1) {
                             reply_code = abi::kErrInval;
                         } else {
                         const char* wsrc = client_page ? client_page + msg.shm_offset : msg.data;
@@ -897,6 +908,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 src_len = p;
             } else if (static_cast<int32_t>(msg.reserved) == ep_ctl) {
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                    if (msg.client_uid != 0) {
+                        has_reply = true;
+                        reply_req_id = msg.req_id;
+                        reply_status = abi::kErrPerm;
+                        continue;
+                    }
                     const char* wsrc = client_page ? client_page + msg.shm_offset : msg.data;
                     size_t wlen = msg.len;
                     char cmd[64]{};

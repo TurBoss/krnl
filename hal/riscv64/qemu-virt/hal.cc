@@ -643,11 +643,17 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         : g_boot_hart;
     asm volatile("mv tp, %0" : : "r"(hart));
 
+    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
+    const bool from_user = (frame->sstatus & (1ULL << 8)) == 0;
+    if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
+    TrapFrame* caller = from_user ? g_current_task[cpu] : nullptr;
+
     if (frame->scause == kScauseSSoft) {
         asm volatile("csrc sip, %0" : : "r"(kSieSsie));
         if (g_callbacks && g_callbacks->on_ipi) {
             g_callbacks->on_ipi(current_cpu_id());
         }
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
@@ -664,13 +670,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
             }
         }
         *claim = irq;
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
-
-    const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
-    const bool from_user = (frame->sstatus & (1ULL << 8)) == 0;
-    if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
-    TrapFrame* caller = from_user ? g_current_task[cpu] : nullptr;
 
     if (frame->scause == kScauseSTimer) {
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();

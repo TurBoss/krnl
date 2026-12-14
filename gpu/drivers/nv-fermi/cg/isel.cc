@@ -244,10 +244,18 @@ private:
     static Mod mods_b(const Val& x) { return (x.neg ? Mod::kNegB : Mod::kNone) | (x.abs ? Mod::kAbsB : Mod::kNone); }
 
     bool in_local(uint32_t t) const { return tarr_[t] >= 0; }
+    Val read_temp(uint32_t t, uint8_t c) {
+        if (in_local(t)) {
+            const uint32_t d = L_.vreg();
+            emit(ldl(kPh, RZ, local_off(t, c, false)), vr(d));
+            return vr(d);
+        }
+        return vr(temp_vreg(t, c));
+    }
     // Byte address register and bound predicate for a relatively indexed local array access
     Val rel_addr(uint32_t index, uint32_t rel, uint8_t rel_comp, Pred& p) {
         const TempArray& a = m_.arrays[static_cast<uint32_t>(tarr_[index])];
-        const Val rv = vr(temp_vreg(rel, rel_comp));
+        const Val rv = read_temp(rel, rel_comp);
         Val idx = rv;
         if (index != a.first) {
             idx = vr(L_.vreg());
@@ -298,8 +306,9 @@ private:
             if (x.rel == kNoRel) {
                 v = cbv(bank, off);
             } else {
+                const Val rv = read_temp(x.rel, x.rel_comp);
                 const Val ad = vr(L_.vreg()), d = vr(L_.vreg());
-                emit(shl(kPh, kPh, IImm{4}), ad, vr(temp_vreg(x.rel, x.rel_comp)));
+                emit(shl(kPh, kPh, IImm{4}), ad, rv);
                 emit(ldc(kPh, kPh, bank, static_cast<uint16_t>(off)), d, ad);
                 v = d;
             }
@@ -316,12 +325,13 @@ private:
         const auto& d = in.dst;
         if (d.file != File::kTemp && d.file != File::kOutput) return false;
         for (const auto& s : in.src) {
+            if (d.file == File::kTemp && s.rel != kNoRel &&
+                (s.rel == d.index || (in_local(s.rel) && in_local(d.index) && tarr_[s.rel] == tarr_[d.index])))
+                return true;
             if (s.file != d.file) continue;
             if (d.file == File::kOutput) {
                 if (s.index == d.index) return true;
             } else if (s.index == d.index || (in_local(s.index) && in_local(d.index) && tarr_[s.index] == tarr_[d.index])) {
-                return true;
-            } else if (s.rel != kNoRel && s.rel == d.index) {
                 return true;
             }
         }

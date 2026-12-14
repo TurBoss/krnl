@@ -16,6 +16,13 @@ int parse_id(const char* s) {
     return atoi(s);
 }
 
+bool has_dotdot(const char* s) {
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        if (s[i] == '.' && s[i + 1] == '.') return true;
+    }
+    return false;
+}
+
 } // namespace
 
 extern "C" int main(void) {
@@ -38,8 +45,7 @@ extern "C" int main(void) {
     snprintf(path, sizeof(path), "/net/tcp/%d/listen", lid);
     const int l_lis = open(path, O_RDONLY);
 
-    bool running = true;
-    while (running) {
+    for (;;) {
         struct pollfd pfd{l_lis, POLLIN, 0};
         poll(&pfd, 1, 0);
 
@@ -73,15 +79,17 @@ extern "C" int main(void) {
             }
             url[ulen] = '\0';
 
+            if (strcmp(url, "/quit") == 0) {
+                static constexpr char kBye[] = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbye";
+                write(a_data, kBye, sizeof(kBye) - 1);
+                close(a_data);
+                break;
+            }
+
             char body[256]{};
             size_t blen = 0;
             bool ok_200 = false;
-            if (strcmp(url, "/quit") == 0) {
-                strcpy(body, "bye");
-                blen = 3;
-                ok_200 = true;
-                running = false;
-            } else if (ulen > 1) {
+            if (ulen > 1 && !has_dotdot(url)) {
                 const ssize_t rn = readfile(AT_FDCWD, url, body, sizeof(body) - 1, 0);
                 if (rn >= 0) {
                     body[sizeof(body) - 1] = '\0';
@@ -100,17 +108,16 @@ extern "C" int main(void) {
                 rlen = snprintf(resp, sizeof(resp),
                                 "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found");
             }
-            if (rlen > 0) write(a_data, resp, static_cast<size_t>(rlen));
+            if (rlen > 0) {
+                size_t wlen = static_cast<size_t>(rlen);
+                if (wlen >= sizeof(resp)) wlen = sizeof(resp) - 1;
+                write(a_data, resp, wlen);
+            }
             close(a_data);
         }
 
         snprintf(path, sizeof(path), "/net/tcp/%d/ctl", aid);
         writefile(AT_FDCWD, path, "close", 5, O_WRONLY);
     }
-
-    close(l_lis);
-    snprintf(path, sizeof(path), "/net/tcp/%d/ctl", lid);
-    writefile(AT_FDCWD, path, "close", 5, O_WRONLY);
-    close(l_clone);
     return 0;
 }

@@ -29,6 +29,22 @@ struct Parser {
     bool builtin = false, dead = false, failed = false;
     uint32_t cur_fn = kNone;
     int loops = 0;
+    uint32_t depth = 0;
+    static constexpr uint32_t kMaxDepth = 128;
+    struct DepthGuard {
+        Parser& pr;
+        bool ok;
+        explicit DepthGuard(Parser& parser) : pr(parser), ok(parser.depth < kMaxDepth) {
+            if (ok) ++pr.depth;
+            else if (!pr.dead) {
+                pr.error(pr.cur(), "maximum nesting depth exceeded");
+                pr.dead = true;
+            }
+        }
+        ~DepthGuard() {
+            if (ok) --pr.depth;
+        }
+    };
     Vec<Ent> ents;
     Vec<uint32_t> marks;
     Vec<uint8_t> precf; // default float precision set, per scope level
@@ -710,15 +726,19 @@ uint32_t Parser::assignment() {
     case T::kMulAssign: op = kMul; break;
     case T::kDivAssign: op = kDiv; break;
     case T::kModAssign: case T::kShlAssign: case T::kShrAssign: case T::kAndAssign: case T::kOrAssign:
-    case T::kXorAssign:
+    case T::kXorAssign: {
         error(cur(), "reserved assignment operator");
         advance();
-        assignment();
+        DepthGuard dg(*this);
+        if (dg.ok) assignment();
         return err_node(cur());
+    }
     default: return l;
     }
     const Token at = cur();
     advance();
+    DepthGuard dg(*this);
+    if (!dg.ok) return err_node(at);
     const uint32_t r = assignment();
     return assign(op, l, r, at);
 }
@@ -728,6 +748,8 @@ uint32_t Parser::conditional() {
     if (!is(T::kQuestion) || dead) return c;
     const Token at = cur();
     advance();
+    DepthGuard dg(*this);
+    if (!dg.ok) return err_node(at);
     const uint32_t a = expr();
     if (!expect(T::kColon, "expected ':' in conditional expression")) return err_node(at);
     const uint32_t b = assignment();
@@ -783,24 +805,31 @@ uint32_t Parser::binop(int min) {
 uint32_t Parser::unary_expr() {
     const Token at = cur();
     switch (at.kind) {
-    case T::kInc: advance(); return unary(kPreInc, unary_expr(), at);
-    case T::kDec: advance(); return unary(kPreDec, unary_expr(), at);
-    case T::kMinus: advance(); return unary(kNeg, unary_expr(), at);
-    case T::kBang: advance(); return unary(kNot, unary_expr(), at);
-    case T::kPlus: {
+    case T::kInc:
+    case T::kDec:
+    case T::kMinus:
+    case T::kBang:
+    case T::kPlus:
+    case T::kTilde: {
+        DepthGuard dg(*this);
+        if (!dg.ok) return err_node(at);
         advance();
-        const uint32_t a = unary_expr();
-        if (!erroneous(a) && (!ty(a).numeric() || ty(a).arr())) {
-            type_error(a, "unary '+' on", ty(a));
-            return err_node(at);
+        if (at.kind == T::kInc) return unary(kPreInc, unary_expr(), at);
+        if (at.kind == T::kDec) return unary(kPreDec, unary_expr(), at);
+        if (at.kind == T::kMinus) return unary(kNeg, unary_expr(), at);
+        if (at.kind == T::kBang) return unary(kNot, unary_expr(), at);
+        if (at.kind == T::kPlus) {
+            const uint32_t a = unary_expr();
+            if (!erroneous(a) && (!ty(a).numeric() || ty(a).arr())) {
+                type_error(a, "unary '+' on", ty(a));
+                return err_node(at);
+            }
+            return a;
         }
-        return a;
-    }
-    case T::kTilde:
-        advance();
         unary_expr();
         error(at, "reserved operator '~'");
         return err_node(at);
+    }
     default: return postfix();
     }
 }
@@ -825,6 +854,8 @@ uint32_t Parser::postfix() {
         if (dead) return n;
         const Token at = cur();
         if (accept(T::kLBracket)) {
+            DepthGuard dg(*this);
+            if (!dg.ok) return err_node(at);
             const uint32_t i = expr();
             if (!expect(T::kRBracket, "expected ']'")) return err_node(at);
             n = index(n, i, at);
@@ -867,6 +898,8 @@ uint32_t Parser::primary() {
         return cnode(mk(Base::kBool), &v, 1, t);
     }
     case T::kLParen: {
+        DepthGuard dg(*this);
+        if (!dg.ok) return err_node(t);
         advance();
         const uint32_t e = expr();
         expect(T::kRParen, "expected ')'");
@@ -877,6 +910,8 @@ uint32_t Parser::primary() {
     case T::kLowp:
     case T::kMediump:
     case T::kHighp: {
+        DepthGuard dg(*this);
+        if (!dg.ok) return err_node(t);
         bool prec = false;
         const Type ct = parse_type(prec);
         if (!expect(T::kLParen, "expected '(' after type name in constructor")) return err_node(t);
@@ -887,6 +922,8 @@ uint32_t Parser::primary() {
     case T::kIdent: {
         const Ent* e = lookup(t.val);
         if (e && e->kind == kEntStruct) {
+            DepthGuard dg(*this);
+            if (!dg.ok) return err_node(t);
             bool prec = false;
             const Type ct = parse_type(prec);
             if (!expect(T::kLParen, "expected '(' after structure name in constructor")) return err_node(t);
@@ -896,6 +933,8 @@ uint32_t Parser::primary() {
         }
         advance();
         if (is(T::kLParen) && (!e || e->kind == kEntFn)) {
+            DepthGuard dg(*this);
+            if (!dg.ok) return err_node(t);
             advance();
             Vec<uint32_t> args;
             call_args(args);
@@ -995,6 +1034,8 @@ Type Parser::array_suffix(Type t) {
 }
 
 Type Parser::struct_spec() {
+    DepthGuard dg(*this);
+    if (!dg.ok) return err_type();
     const Token at = cur();
     advance();
     uint32_t name = kNone;
@@ -1452,6 +1493,8 @@ uint32_t Parser::compound(bool new_scope) {
 }
 
 uint32_t Parser::statement(bool new_scope) {
+    DepthGuard dg(*this);
+    if (!dg.ok) return kNone;
     const Token at = cur();
     switch (at.kind) {
     case T::kLBrace: return compound(new_scope);

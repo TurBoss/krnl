@@ -192,6 +192,8 @@ bool load_segment(const hal::HalOps& ops,
                   uint64_t p_memsz,
                   uint32_t p_flags,
                   uint64_t load_bias,
+                  uint64_t user_vbase,
+                  uint64_t user_vsize,
                   ElfLoadResult& res) {
     if (p_memsz == 0 || p_filesz > p_memsz || !checked_range(p_offset, p_filesz, elf_size)) {
         return false;
@@ -216,6 +218,12 @@ bool load_segment(const hal::HalOps& ops,
     const uint64_t seg_start = vaddr & ~kPgMask, seg_end = (vaddr_end + kPgMask) & ~kPgMask;
     if (sizeof(hal::VirtAddr) == 4 && (vaddr > 0xFFFFFFFFULL || seg_end > 0xFFFFF000ULL)) {
         return false;
+    }
+    if (user_vsize != 0) {
+        const uint64_t user_vend = user_vbase + user_vsize;
+        if (user_vend < user_vbase || seg_start < user_vbase || seg_end > user_vend) {
+            return false;
+        }
     }
     uint64_t load_end = seg_end;
 
@@ -468,7 +476,9 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                        hal::AspaceId aspace,
                        const uint8_t* elf_data,
                        size_t elf_size,
-                       hal::VirtAddr pie_bias) {
+                       hal::VirtAddr pie_bias,
+                       hal::VirtAddr user_vbase,
+                       hal::VirtAddr user_vsize) {
     ElfLoadResult res{};
     if (!elf_data || elf_size < 16) {
         return res;
@@ -498,7 +508,8 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             if (ph->p_type != kPtLoad) continue;
             if (!load_segment(ops, pmm, aspace, elf_data, elf_size,
                               ph->p_offset, ph->p_vaddr, ph->p_filesz, ph->p_memsz,
-                              ph->p_flags, bias, res)) {
+                              ph->p_flags, bias, static_cast<uint64_t>(user_vbase),
+                              static_cast<uint64_t>(user_vsize), res)) {
                 cleanup_loaded_pages(ops, pmm, aspace, res);
                 return res;
             }
@@ -512,6 +523,14 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
         if (entry64 < bias || entry64 > 0xFFFFFFFFULL) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
+        }
+        if (user_vsize != 0) {
+            const uint64_t user_vend = static_cast<uint64_t>(user_vbase) + static_cast<uint64_t>(user_vsize);
+            if (user_vend < static_cast<uint64_t>(user_vbase) ||
+                entry64 < static_cast<uint64_t>(user_vbase) || entry64 >= user_vend) {
+                cleanup_loaded_pages(ops, pmm, aspace, res);
+                return res;
+            }
         }
         res.is_pie = is_pie;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
@@ -540,7 +559,8 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             if (ph->p_type != kPtLoad) continue;
             if (!load_segment(ops, pmm, aspace, elf_data, elf_size,
                               ph->p_offset, ph->p_vaddr, ph->p_filesz, ph->p_memsz,
-                              ph->p_flags, bias, res)) {
+                              ph->p_flags, bias, static_cast<uint64_t>(user_vbase),
+                              static_cast<uint64_t>(user_vsize), res)) {
                 cleanup_loaded_pages(ops, pmm, aspace, res);
                 return res;
             }
@@ -551,9 +571,17 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             return res;
         }
         const uint64_t entry64 = bias + eh->e_entry;
-        if (entry64 < bias) {
+        if (entry64 < bias || (entry64 >> 47) != 0) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
+        }
+        if (user_vsize != 0) {
+            const uint64_t user_vend = static_cast<uint64_t>(user_vbase) + static_cast<uint64_t>(user_vsize);
+            if (user_vend < static_cast<uint64_t>(user_vbase) ||
+                entry64 < static_cast<uint64_t>(user_vbase) || entry64 >= user_vend) {
+                cleanup_loaded_pages(ops, pmm, aspace, res);
+                return res;
+            }
         }
         res.is_pie = is_pie;
         res.load_bias = static_cast<hal::VirtAddr>(bias);

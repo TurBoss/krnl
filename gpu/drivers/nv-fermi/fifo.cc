@@ -180,12 +180,16 @@ void write_fence(Device& d) {
 uint32_t fence_emit(Device& d) {
     Chan& c = d.chan;
     if (c.push_put + 2 * kFenceWords > c.push_words) {
-        write_fence(d);
+        if (c.push_put + kFenceWords <= c.push_words) write_fence(d);
         if (!d.mmio.wait(2000 * kMsec, [&] { return fence_done(d, c.seq); })) {
             d.fail("fifo: fence timeout at ring wrap");
             return c.seq;
         }
         c.push_put = c.push_start = 0;
+    }
+    if (c.push_put + kFenceWords > c.push_words) {
+        d.fail("fifo: push buffer overflow");
+        return c.seq;
     }
     write_fence(d);
     return c.seq;

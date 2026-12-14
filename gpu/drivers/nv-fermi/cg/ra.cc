@@ -281,7 +281,8 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
     for (const VReg& r : L_.vregs) // the FP output map needs its registers whatever the limit
         if (r.fixed >= 0 && uint32_t(r.fixed) + 1 > max_) max_ = uint32_t(r.fixed) + 1;
     spills = 0;
-    for (;;) {
+    constexpr uint32_t kMaxSpillIters = 128;
+    for (uint32_t iter = 0;; ++iter) {
         if (const char* e = intervals()) return e;
         if (!phys_.resize(L_.vregs.size())) return "out of memory";
         for (uint8_t& p : phys_) p = 0;
@@ -292,6 +293,7 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
             gprs = top < 4 ? 4 : top;
             return nullptr;
         }
+        if (iter >= kMaxSpillIters) return "register allocation failed: spill iteration limit exceeded";
         spills += static_cast<uint32_t>(spill.size());
         if (const char* e = rewrite(spill)) return e;
     }

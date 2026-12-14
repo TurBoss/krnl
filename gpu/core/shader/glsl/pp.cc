@@ -8,6 +8,7 @@ namespace gpu::shader::glsl {
 namespace {
 
 constexpr uint8_t kTokParam = 8;
+constexpr uint32_t kMaxExpandTokens = 65536;
 
 bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
@@ -284,6 +285,7 @@ struct Pp {
     Vec<Cond> conds;
     Vec<uint16_t> kw_of; // per name id: T | type index << 8, 0 = identifier
     bool ok = true, any_token = false, version_set = false;
+    uint32_t expanded = 0;
     int32_t line_off = 0;
     uint16_t file = 0;
 
@@ -382,7 +384,7 @@ bool Exp::peek_lparen() {
 
 bool Exp::next(Token& t) {
     for (;;) {
-        if (!fetch(t)) return false;
+        if (!pp.ok || !fetch(t)) return false;
         if (t.kind == T::kEndMacro) {
             --pp.macros[t.val].disabled;
             continue;
@@ -435,6 +437,7 @@ bool Exp::next(Token& t) {
                 }
                 if (u.kind == T::kComma && depth == 0) {
                     finish_arg();
+                    if (!pp.ok) return false;
                     continue;
                 }
                 cur.push(u);
@@ -444,6 +447,7 @@ bool Exp::next(Token& t) {
                 return false;
             }
             finish_arg();
+            if (!pp.ok) return false;
             const Macro& m = pp.macros[mid];
             const uint32_t nargs = static_cast<uint32_t>(bounds.size());
             const bool empty_ok = m.nparams == 0 && nargs == 1 && args.empty();
@@ -462,11 +466,19 @@ bool Exp::next(Token& t) {
                 const uint32_t a = b.val;
                 const uint32_t st = bounds[a], en = a + 1 < bounds.size() ? bounds[a + 1] : static_cast<uint32_t>(args.size());
                 for (uint32_t j = en; j-- > st;) {
+                    if (++pp.expanded > kMaxExpandTokens) {
+                        pp.error(t, "macro expansion token limit exceeded");
+                        return false;
+                    }
                     Token x = args[j];
                     x.line = t.line, x.col = t.col;
                     stack.push(x);
                 }
                 continue;
+            }
+            if (++pp.expanded > kMaxExpandTokens) {
+                pp.error(t, "macro expansion token limit exceeded");
+                return false;
             }
             b.line = t.line, b.col = t.col;
             stack.push(b);

@@ -558,6 +558,10 @@ struct NfsClient {
         return true;
     }
 
+    // Current caller credentials propagated into ONC-RPC AUTH_SYS.
+    uint32_t cur_uid = 0;
+    uint32_t cur_gid = 0;
+
     // Begin an ONC-RPC v2 CALL for NFSv4.1 COMPOUND into tx_buf[4..] (leaving 4B RM header).
     XdrEnc begin_compound(uint32_t num_ops) {
         seq_pending = false;
@@ -575,8 +579,8 @@ struct NfsClient {
         enc.put_u32(24u);
         enc.put_u32(0u);
         enc.put_cstr("krnl");
-        enc.put_u32(0u);
-        enc.put_u32(0u);
+        enc.put_u32(cur_uid);
+        enc.put_u32(cur_gid);
         enc.put_u32(0u);
         // AUTH_NONE verifier
         enc.put_u32(0u);
@@ -687,7 +691,7 @@ struct NfsClient {
         const uint32_t astat = dec.get_u32();
         if (!dec.ok || rxid != xid || mtype != 1u || rstat != 0u || astat != 0u) {
             last_err = "rpc_hdr"; last_status = (rstat << 16) | (astat & 0xFFFFu);
-            if (mounted && (!dec.ok || rxid != xid)) close_tcp(ring);
+            if (mounted && (!dec.ok || rxid != xid)) close_tcp(ring, /*keep_mounted=*/true);
             return false;
         }
 
@@ -1286,6 +1290,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         const uint32_t op = msg.op;
         int32_t reply_status = abi::kErrOk;
+        g_nfs.cur_uid = msg.client_uid;
+        g_nfs.cur_gid = msg.client_gid;
 
         if (ep == ep_ctl) {
             if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
@@ -1320,6 +1326,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = static_cast<int32_t>(n);
                 }
             } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                if (msg.client_uid != 0) {
+                    reply_status = abi::kErrPerm;
+                    goto send_reply;
+                }
                 const char* src = msg.data;
                 size_t wlen = msg.len;
                 if (msg.shm_id != 0) {

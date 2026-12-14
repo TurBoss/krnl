@@ -71,11 +71,12 @@ hal_gdt_flush:
  *   r8  = arg0 (passed in rdi to SysV ELF user_main)
  */
 hal_enter_user_mode_asm:
+    cli
     mov $0x1B, %ax        /* Ring 3 data selector (0x18 | 3) */
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %fs
-    /* Keep %gs untouched so kernel IA32_GS_BASE per-CPU pointer stays intact. */
+    /* Keep %gs selector untouched; swapgs parks kernel GS in IA32_KERNEL_GS_BASE. */
 
     pushq $0x1B           /* SS */
     pushq %rdx            /* RSP */
@@ -97,6 +98,7 @@ hal_enter_user_mode_asm:
     xor %r13, %r13
     xor %r14, %r14
     xor %r15, %r15
+    swapgs
     iretq
 
 /*
@@ -178,6 +180,7 @@ hal_int80_entry:
  *   %gs:8 = per-CPU kernel trap stack top, %gs:16 = user_rsp_scratch.
  */
 hal_syscall_entry:
+    swapgs                /* switch to kernel IA32_GS_BASE (&g_cpu_local[cpu]) */
     movq %rsp, %gs:16     /* save user RSP in CpuLocal::user_rsp_scratch */
     movq %gs:8, %rsp      /* switch to per-CPU kernel trap stack (16-byte aligned) */
     cld
@@ -242,6 +245,7 @@ hal_syscall_entry:
     addq $8, %rsp         /* skip cs */
     popq %r11             /* user RFLAGS */
     popq %rsp             /* user RSP */
+    swapgs                /* restore user GS before returning to Ring 3 */
     sysretq
 
 hal_exc_gp_entry:
@@ -265,6 +269,10 @@ hal_exc_default_entry:
     jmp hal_trap_common
 
 hal_trap_common:
+    testb $3, 24(%rsp)    /* came from Ring 3? (CS.RPL != 0) */
+    jz .Ltrap_from_kern
+    swapgs                /* switch to kernel IA32_GS_BASE */
+.Ltrap_from_kern:
     cld
     pushq %r15
     pushq %r14
@@ -309,6 +317,10 @@ hal_trap_common:
     popq %r14
     popq %r15
     add $16, %rsp         /* pop vector + error_code */
+    testb $3, 8(%rsp)     /* returning to Ring 3? (CS.RPL != 0) */
+    jz .Ltrap_iret_kern
+    swapgs                /* restore user GS before returning to Ring 3 */
+.Ltrap_iret_kern:
     iretq
 
 /*

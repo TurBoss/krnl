@@ -108,7 +108,7 @@ struct Opt {
                 }
                 for (uint8_t k = 0; k < 4; ++k) {
                     uint32_t x = m.imm[sr.index * 4 + swz_comp(sr.swizzle, k)];
-                    if (c == OpClass::kF) {
+                    if (c == OpClass::kF || (in.op == Op::kSel && i > 0)) {
                         if (sr.abs) x &= 0x7fffffffu;
                         if (sr.neg) x ^= 0x80000000u;
                     }

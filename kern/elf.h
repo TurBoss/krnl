@@ -37,6 +37,8 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                        hal::AspaceId aspace,
                        const uint8_t* elf_data,
                        size_t elf_size,
-                       hal::VirtAddr pie_bias = 0);
+                       hal::VirtAddr pie_bias = 0,
+                       hal::VirtAddr user_vbase = 0,
+                       hal::VirtAddr user_vsize = 0);
 
 } // namespace kern

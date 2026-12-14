@@ -263,17 +263,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             reply_buf[pos] = '\0';
             if (msg.shm_id != 0) {
-                char* base = shm_cache.map(ring, msg.shm_id);
                 has_reply = true;
                 reply_req_id = msg.req_id;
-                if (!base) {
+                if (msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
                     reply_status = static_cast<uint32_t>(abi::kErrInval);
                 } else {
-                    char* dst = base + msg.shm_offset;
-                    const size_t n = pos < msg.len ? pos : msg.len;
-                    for (size_t i = 0; i < n; ++i) dst[i] = reply_buf[i];
-                    if (n < msg.len) dst[n] = '\0';
-                    reply_status = static_cast<uint32_t>(n);
+                    char* base = shm_cache.map(ring, msg.shm_id);
+                    if (!base) {
+                        reply_status = static_cast<uint32_t>(abi::kErrInval);
+                    } else {
+                        char* dst = base + msg.shm_offset;
+                        const size_t n = pos < msg.len ? pos : msg.len;
+                        for (size_t i = 0; i < n; ++i) dst[i] = reply_buf[i];
+                        if (n < msg.len) dst[n] = '\0';
+                        reply_status = static_cast<uint32_t>(n);
+                    }
                 }
             } else {
                 has_reply = true;
@@ -283,18 +287,41 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = static_cast<uint32_t>(pos);
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+            if (msg.client_uid != 0) {
+                if (msg.req_id != 0) {
+                    has_reply = true;
+                    reply_req_id = msg.req_id;
+                    reply_status = static_cast<uint32_t>(abi::kErrPerm);
+                }
+                continue;
+            }
             supervise_core_svcs(ring, svcs, restarts);
             char cmd[64];
             size_t clen = 0;
             if (msg.shm_id != 0) {
-                char* base = shm_cache.map(ring, msg.shm_id);
-                if (base) {
-                    const char* src = base + msg.shm_offset;
-                    clen = msg.len < sizeof(cmd) - 1 ? msg.len : sizeof(cmd) - 1;
-                    for (size_t i = 0; i < clen; ++i) cmd[i] = src[i];
+                if (msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
+                    if (msg.req_id != 0) {
+                        has_reply = true;
+                        reply_req_id = msg.req_id;
+                        reply_status = static_cast<uint32_t>(abi::kErrInval);
+                    }
+                    continue;
                 }
-            } else {
+                char* base = shm_cache.map(ring, msg.shm_id);
+                if (!base) {
+                    if (msg.req_id != 0) {
+                        has_reply = true;
+                        reply_req_id = msg.req_id;
+                        reply_status = static_cast<uint32_t>(abi::kErrInval);
+                    }
+                    continue;
+                }
+                const char* src = base + msg.shm_offset;
                 clen = msg.len < sizeof(cmd) - 1 ? msg.len : sizeof(cmd) - 1;
+                for (size_t i = 0; i < clen; ++i) cmd[i] = src[i];
+            } else {
+                const size_t max_inline = sizeof(cmd) - 1 < sizeof(msg.data) ? sizeof(cmd) - 1 : sizeof(msg.data);
+                clen = msg.len < max_inline ? msg.len : max_inline;
                 for (size_t i = 0; i < clen; ++i) cmd[i] = msg.data[i];
             }
             while (clen > 0 && (cmd[clen - 1] == '\n' || cmd[clen - 1] == '\r' || cmd[clen - 1] == ' ')) {

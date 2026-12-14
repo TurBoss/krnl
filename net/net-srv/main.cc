@@ -2334,8 +2334,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                             table[id].peer_wscale = 0u;
                                             table[id].wscale_ok = false;
                                         }
-                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd) <<
-                                            (table[id].wscale_ok ? table[id].peer_wscale : 0u);
+                                        // RFC 7323 §2.2: SYN-ACK window field is never scaled by peer_wscale.
+                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd);
                                         // SYN-ACK received: send ACK to complete 3-way handshake!
                                         table[id].seq += 1;
                                         const size_t rem_syn = (table[id].rx_cap > 1u) ? (table[id].rx_cap - 1u) : 0u;
@@ -2533,7 +2533,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     }
                                 }
                                 size_t batch_cap = kMaxTxBurstSegs * kTcpMss;
-                                if (table[id].peer_wnd >= kTcpMss && table[id].peer_wnd < batch_cap) {
+                                if (table[id].peer_wnd == 0u) {
+                                    batch_cap = 1u; // RFC 9293 zero-window probe
+                                } else if (table[id].peer_wnd < batch_cap) {
                                     batch_cap = table[id].peer_wnd;
                                 }
                                 const size_t batch_len = (wlen - sent > batch_cap) ? batch_cap : (wlen - sent);
@@ -2575,8 +2577,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                 &rplen, &rack, &rwnd)) {
                                             break;
                                         }
-                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd) <<
-                                            (table[id].wscale_ok ? table[id].peer_wscale : 0u);
+                                        // RFC 7323 §2.2: SYN-ACK window field is never scaled by peer_wscale.
+                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd);
                                         if ((rflags & 0x04u) != 0u) {
                                             got_rst = true;
                                             break;
@@ -2667,10 +2669,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = static_cast<int32_t>(wlen);
                         } else {
                             // Loopback echo for TCP/UDP data streams.
-                            table[id].rx_len = wlen;
-                            for (size_t i = 0; i < wlen; ++i) table[id].rx_buf[i] = wbuf[i];
-                            table[id].rx_buf[wlen] = '\0';
-                            reply_status = static_cast<int32_t>(wlen);
+                            const size_t max_echo = (table[id].rx_cap > 1u) ? (table[id].rx_cap - 1u) : 0u;
+                            const size_t elen = (wlen < max_echo) ? wlen : max_echo;
+                            table[id].rx_len = elen;
+                            for (size_t i = 0; i < elen; ++i) table[id].rx_buf[i] = wbuf[i];
+                            if (table[id].rx_cap > 0) table[id].rx_buf[elen] = '\0';
+                            reply_status = static_cast<int32_t>(elen);
                         }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
@@ -2782,8 +2786,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                              nullptr, &rwnd);
                                     if (!got) { ++table[id].wait_to; break; }
                                     if (!table[id].is_v6) {
-                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd) <<
-                                            (table[id].wscale_ok ? table[id].peer_wscale : 0u);
+                                        // RFC 7323 §2.2: SYN-ACK window field is never scaled by peer_wscale.
+                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd);
                                     }
                                     if (rplen > 0) {
                                         tcp_ingest_segment(table[id], rseq, rd_seg_tmp, rplen);
@@ -2842,10 +2846,42 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 net::nic_fast_copy(dst + msg.shm_offset, table[id].rx_buf, rlen);
                                 const size_t rem = table[id].rx_len - rlen;
                                 if (rem > 0) {
-                                    for (size_t i = 0; i < rem; ++i) table[id].rx_buf[i] = table[id].rx_buf[rlen + i];
+                                    auto* md = reinterpret_cast<uint8_t*>(table[id].rx_buf);
+                                    const auto* ms = reinterpret_cast<const uint8_t*>(table[id].rx_buf + rlen);
+                                    size_t n = rem;
+                                    if (rlen >= 8u &&
+                                        ((reinterpret_cast<uintptr_t>(md) | reinterpret_cast<uintptr_t>(ms)) & 7u) == 0u) {
+                                        auto* d64 = reinterpret_cast<uint64_t*>(md);
+                                        const auto* s64 = reinterpret_cast<const uint64_t*>(ms);
+                                        size_t w = n >> 3;
+                                        if (rlen >= 32u) {
+                                            while (w >= 4u) {
+                                                d64[0] = s64[0]; d64[1] = s64[1];
+                                                d64[2] = s64[2]; d64[3] = s64[3];
+                                                d64 += 4; s64 += 4; w -= 4u;
+                                            }
+                                        }
+                                        while (w > 0u) { *d64++ = *s64++; --w; }
+                                        md = reinterpret_cast<uint8_t*>(d64);
+                                        ms = reinterpret_cast<const uint8_t*>(s64);
+                                        n &= 7u;
+                                    } else if (rlen >= 4u &&
+                                               ((reinterpret_cast<uintptr_t>(md) | reinterpret_cast<uintptr_t>(ms)) & 3u) == 0u) {
+                                        auto* d32 = reinterpret_cast<uint32_t*>(md);
+                                        const auto* s32 = reinterpret_cast<const uint32_t*>(ms);
+                                        size_t w = n >> 2;
+                                        while (w > 0u) { *d32++ = *s32++; --w; }
+                                        md = reinterpret_cast<uint8_t*>(d32);
+                                        ms = reinterpret_cast<const uint8_t*>(s32);
+                                        n &= 3u;
+                                    }
+                                    while (n > 0u) { *md++ = *ms++; --n; }
                                 }
                                 table[id].rx_len = rem;
                                 table[id].rx_buf[rem] = '\0';
+                                if (!is_udp && table[id].wire_tcp) {
+                                    tcp_drain_ooo(table[id]);
+                                }
                                 // Send Window Update ACK only on meaningful window openings (RFC 813 SWS avoidance).
                                 const size_t new_avail = (table[id].rx_cap > table[id].rx_len + 1u)
                                     ? (table[id].rx_cap - 1u - table[id].rx_len) : 0u;

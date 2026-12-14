@@ -15,8 +15,8 @@ constexpr OpInfo kOps[] = {
 static_assert(sizeof(kOps) / sizeof(kOps[0]) == static_cast<size_t>(Op::kCount));
 
 // Resource limits for untrusted modules
-constexpr uint32_t kMaxIo = 32, kMaxTemps = 1u << 16, kMaxCode = 1u << 20, kMaxImm = 1u << 20;
-constexpr uint32_t kMaxCbufVec4 = 1u << 16, kMaxCbufs = 16, kMaxUnits = 32;
+constexpr uint32_t kMaxIo = 32, kMaxTemps = 4096, kMaxCode = 1u << 20, kMaxImm = 65536;
+constexpr uint32_t kMaxCbufVec4 = 4096, kMaxCbufs = 16, kMaxUnits = 32, kMaxArrays = 64;
 constexpr uint32_t kMagic = 0x31524947; // "GIR1"
 constexpr uint32_t kVersion = 1;
 
@@ -234,6 +234,7 @@ bool validate(const Module& m, const char** err) {
         for (size_t j = 0; j < i; ++j)
             if (m.samplers[j].unit == s.unit) return fail("duplicate sampler unit");
     }
+    if (m.arrays.size() > kMaxArrays) return fail("too many temp arrays");
     for (const TempArray& a : m.arrays)
         if (!a.len || a.first >= m.temps || a.len > m.temps - a.first) return fail("bad temp array");
 
@@ -325,7 +326,8 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
     // Reject counts the payload cannot hold before allocating anything
     const uint64_t need = (uint64_t{ni} + no) * 8 + uint64_t{nc} * 8 + uint64_t{ns} * 4 + uint64_t{na} * 8 +
                           uint64_t{nm} * 4 + uint64_t{nk} * 64;
-    if (!r.ok || need != n - r.pos || ni > kMaxIo || no > kMaxIo || nm > kMaxImm || nk > kMaxCode) {
+    if (!r.ok || need != n - r.pos || m.temps > kMaxTemps || ni > kMaxIo || no > kMaxIo || nc > kMaxCbufs ||
+        ns > kMaxUnits || na > kMaxArrays || nm > kMaxImm || nk > kMaxCode) {
         if (err) *err = "bad size";
         return false;
     }

@@ -34,19 +34,32 @@ uint8_t* g_tftp_disk = nullptr;
 bool g_use_mem_disk = false;
 char g_ctl_resp[128] = "ok\n";
 
+constexpr uint32_t kExt2CacheBytes  = 16384u;
+constexpr uint32_t kSectorBounceOff = kExt2CacheBytes; // Dedicated 4 KiB bounce page after block cache
+constexpr uint32_t kExt2ShmBytes    = kExt2CacheBytes + 4096u;
+
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
+    static uint32_t s_cached_epoch = 0;
+    if (s_cached_epoch != 0) return s_cached_epoch;
     const int32_t fd = usr::p9_open(ring, "/proc/rtc", abi::kOpenRead);
-    if (fd < 0) return 1767225600u;
+    if (fd < 0) {
+        s_cached_epoch = 1767225600u;
+        return s_cached_epoch;
+    }
     char buf[32]{};
     const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 206));
-    if (n <= 0) return 1767225600u;
+    if (n <= 0) {
+        s_cached_epoch = 1767225600u;
+        return s_cached_epoch;
+    }
     buf[n] = '\0';
     uint32_t v = 0;
     for (size_t i = 0; buf[i] >= '0' && buf[i] <= '9'; ++i) {
         v = v * 10u + static_cast<uint32_t>(buf[i] - '0');
     }
-    return (v > 0) ? v : 1767225600u;
+    s_cached_epoch = (v > 0) ? v : 1767225600u;
+    return s_cached_epoch;
 }
 
 bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* shm_buf,
@@ -63,12 +76,12 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 512, 0, 300);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
-    rd.offset = 0;
+    rd.offset = kSectorBounceOff;
     rd.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + part_sector) << 9;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
     if (r < 0) return false;
-    for (size_t i = 0; i < 512; ++i) out[i] = static_cast<uint8_t>(shm_buf[i]);
+    for (size_t i = 0; i < 512; ++i) out[i] = static_cast<uint8_t>(shm_buf[kSectorBounceOff + i]);
     return true;
 }
 
@@ -83,11 +96,12 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
         for (size_t i = 0; i < 512; ++i) dst[i] = in[i];
         return true;
     }
-    for (size_t i = 0; i < 512; ++i) shm_buf[512 + i] = static_cast<char>(in[i]);
+    constexpr uint32_t kWriteOff = kSectorBounceOff + 512u;
+    for (size_t i = 0; i < 512; ++i) shm_buf[kWriteOff + i] = static_cast<char>(in[i]);
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd), 0, 512, 0, 301);
     wr.flags = abi::kSqeFlagShm;
     wr.aux[0] = shm_id;
-    wr.offset = 512;
+    wr.offset = kWriteOff;
     wr.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + part_sector) << 9;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
@@ -1269,11 +1283,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 16384, 0, 100));
+    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kExt2ShmBytes, 0, 100));
     char* shm_buf = reinterpret_cast<char*>(ext2_shm_va());
     if (shm_id > 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
-                                           ext2_shm_va(), 16384, 0, 101));
+                                           ext2_shm_va(), kExt2ShmBytes, 0, 101));
     }
 
     // Prefer MBR-discovered partition /dev/blk0p2 (zero hardcoded LBA!); fall back to /dev/blk0.
@@ -1531,6 +1545,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 cmd[clen] = '\0';
                 bool ok_ctl = false;
                 bool custom_resp = false;
+                bool perm_denied = false;
                 if (clen >= 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
                     ok_ctl = fs.fsync_all();
                 } else if (clen > 9 && __builtin_memcmp(cmd, "readlink ", 9) == 0) {
@@ -1545,6 +1560,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 } else if (clen > 8 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'm' &&
                            cmd[3] == 'l' && cmd[4] == 'i' && cmd[5] == 'n' && cmd[6] == 'k' && cmd[7] == ' ') {
+                    if (msg.client_uid != 0) {
+                        perm_denied = true;
+                    } else {
                     const char* p = cmd + 8;
                     const char* sp = p;
                     while (*sp && *sp != ' ') ++sp;
@@ -1592,8 +1610,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         }
                     }
+                    }
                 } else if (clen > 6 && cmd[0] == 'c' && cmd[1] == 'h' && cmd[2] == 'm' &&
                            cmd[3] == 'o' && cmd[4] == 'd' && cmd[5] == ' ') {
+                    if (msg.client_uid != 0) {
+                        perm_denied = true;
+                    } else {
                     const char* p = cmd + 6;
                     uint16_t perm = 0;
                     while (*p >= '0' && *p <= '7') {
@@ -1611,8 +1633,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             ok_ctl = fs.write_inode(ino, raw);
                         }
                     }
+                    }
                 } else if (clen > 6 && cmd[0] == 't' && cmd[1] == 'o' && cmd[2] == 'u' &&
                            cmd[3] == 'c' && cmd[4] == 'h' && cmd[5] == ' ') {
+                    if (msg.client_uid != 0) {
+                        perm_denied = true;
+                    } else {
                     const char* p = cmd + 6;
                     while (*p == ' ') ++p;
                     if (*p != '\0') {
@@ -1650,8 +1676,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         }
                     }
+                    }
                 } else if (clen > 5 && cmd[0] == 'l' && cmd[1] == 'i' && cmd[2] == 'n' &&
                            cmd[3] == 'k' && cmd[4] == ' ') {
+                    if (msg.client_uid != 0) {
+                        perm_denied = true;
+                    } else {
                     const char* p = cmd + 5;
                     while (*p == ' ') ++p;
                     const char* sp = p;
@@ -1677,6 +1707,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 ok_ctl = fs.write_inode(sino, sraw);
                             }
                         }
+                    }
                     }
                 } else if (clen > 5 && cmd[0] == 's' && cmd[1] == 't' && cmd[2] == 'a' &&
                            cmd[3] == 't' && cmd[4] == ' ') {
@@ -1717,7 +1748,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     g_ctl_resp[3] = ok_ctl ? '\0' : '\n';
                     g_ctl_resp[4] = '\0';
                 }
-                reply_status = ok_ctl ? static_cast<int32_t>(msg.len) : abi::kErrInval;
+                reply_status = perm_denied ? abi::kErrPerm
+                             : ok_ctl      ? static_cast<int32_t>(msg.len)
+                                           : abi::kErrInval;
             } else if (fid == 0 || fid > kMaxFids || !g_fids[fid - 1].used) {
                 reply_status = abi::kErrBadFd;
             } else if (!g_fids[fid - 1].writable) {
@@ -1790,7 +1823,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             uint32_t parent_ino = 0;
             const char* leaf = nullptr;
             size_t leaf_len = 0;
-            if (!fs.resolve_parent(msg.data, msg.len, &parent_ino, &leaf, &leaf_len)) {
+            const size_t mlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            if (!fs.resolve_parent(msg.data, mlen, &parent_ino, &leaf, &leaf_len)) {
                 reply_status = abi::kErrNoEnt;
             } else if (fs.dir_lookup(parent_ino, leaf, leaf_len) != 0) {
                 reply_status = abi::kErrExists;
@@ -1996,13 +2030,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 st.size = size;
                 st.kind = kind;
                 if (msg.shm_id != 0) {
-                    char* dst = client_page;
-                    if (dst) {
+                    if (msg.shm_offset > 4096u || sizeof(abi::StatInfo) > 4096u - msg.shm_offset || !client_page) {
+                        reply_status = abi::kErrInval;
+                    } else {
                         const auto* s = reinterpret_cast<const uint8_t*>(&st);
-                        for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
+                        for (size_t i = 0; i < sizeof(st); ++i) client_page[msg.shm_offset + i] = static_cast<char>(s[i]);
+                        reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
                     }
+                } else {
+                    reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
                 }
-                reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
             }
         } else {
             reply_status = abi::kErrNotImpl;

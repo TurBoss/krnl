@@ -371,7 +371,7 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
     // Field-wise reset avoids a memset of a large temporary in freestanding builds
     Module* mods[2] = {&out.vs, &out.fs};
     for (Module* m : mods) {
-        m->stage = Stage::kVertex, m->early_depth = false, m->temps = 0;
+        m->stage = Stage::kVertex, m->early_depth = false, m->color0_all = false, m->temps = 0;
         m->inputs.reset(), m->outputs.reset(), m->cbufs.reset(), m->samplers.reset(), m->arrays.reset();
         m->imm.reset(), m->code.reset();
     }
