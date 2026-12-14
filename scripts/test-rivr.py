@@ -91,10 +91,15 @@ def test_guest(command):
             tasks = set(re.findall(rb"spawned task #(\d+) \(elf-exec\)", body))
             exits = re.findall(rb"task #(\d+) exited \(code=(\d+)\)", body)
             status = [int(n) for task, n in exits if task in tasks]
+            # A task ended by a signal reports 128 + signal, as a POSIX shell does.
+            killed = re.findall(rb"signal (\d+) -> task #(\d+) ", body)
+            status += [128 + int(sig) for sig, task in killed if task in tasks]
             if sorted(status) != sorted(codes):
                 raise RuntimeError(f"{line}: expected exits {codes}, got {body[-1200:]!r}")
             # Kernel exit logs can interrupt a command between console writes.
             body = re.sub(rb"\[kern\] task #\d+ exited \(code=\d+\)\n", b"", body)
+            # Spawn logs too; patterns anchor on a preceding newline, so keep one at the start.
+            body = b"\n" + re.sub(rb"\[kern\] spawned task #\d+ \([^)]*\) aspace=\d+ entry=0x[0-9a-f]+\n", b"", body)
             for pattern in expected:
                 if not re.search(pattern, body):
                     raise RuntimeError(f"{line}: missing {pattern!r}\n{body[-1200:]!r}")
@@ -157,7 +162,7 @@ def test_guest(command):
             check("cat /ext2/tmp/afile", rb"\[sh\] blah blah > more\n", codes=())
             check("echo ok < /ext2/etc/hostname", rb"\[sh\] ok\n", codes=())
             check("awk 'BEGIN {print 42}'", rb"\n42\n")
-            check("echo hello | base64", b"aGVsbG8=")
+            check("echo hello | base64", b"aGVsbG8K")  # echo ends with a newline
             check("basename /ext2/etc/hello.txt .txt", rb"\nhello\n")
             check("echo 6*7 | bc", rb"\b42\n")
             check("cal 2 2024", b"February 2024", b"28 29")
@@ -292,7 +297,7 @@ def test_guest(command):
             check("echo 3 | xargs seq 1", rb"1\n2\n3\n", codes=(0, 0))
             check("seq 1 16 | xargs echo", rb"13 14\n15 16\n", codes=(0, 0, 0, 0))
             check("xxd -p /ext2/etc/hostname", b"6b726e6c0a")
-            check("yes ok | head -n 2", rb"ok\nok\n", codes=(0, 0))
+            check("yes ok | head -n 2", rb"ok\nok\n", codes=(0, 141))  # yes ends on SIGPIPE
 
             # A failed launch must leave the last successful job waitable.
             job = check("hello &", rb"bg pid=[1-9]\d*", codes=())
@@ -343,7 +348,7 @@ def test_guest(command):
             check("cat /dev/blk0.ctl", rb"\bdirty=0\b", codes=())
 
             check("hostname", rb"\nkrnl\n")
-            check("echo '{\"n\":42}' | jq .n", rb"pipeline_out=42\n")
+            check("echo '{\"n\":42}' | jq .n", rb"\n42\n")
             check("pgrep -lx sh", rb"\n\d+ sh\n")
             check("pkill -c -CONT -x sh", rb"\n1\n")
             check("reset", rb"\x1bc")
@@ -384,8 +389,8 @@ def test_guest(command):
             check("uptime -s", rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
             check("time -p sh -c 'exit 13'", rb"real \d+\.\d\d", rb"cpu \d+\.\d\d", codes=(13, 13))
             check("timeout 2 false", codes=(1, 1))
-            check("timeout 0.05 sleep 3", rb"signal 15 -> task", codes=(124,))
-            check("timeout --preserve-status -s KILL 0.05 sleep 3", rb"signal 9 -> task", codes=(137,))
+            check("timeout 0.05 sleep 3", rb"signal 15 -> task", codes=(124, 143))
+            check("timeout --preserve-status -s KILL 0.05 sleep 3", rb"signal 9 -> task", codes=(137, 137))
             check("watch -t -c 1 seq 1 100", rb"98\n99\n100\n", codes=(0, 0))
             check("watch -t -e -c 1 false", codes=(1,))
             watched = check("watch -t -c 2 -n 0.05 echo tick", rb"\[sh\] tick")
