@@ -1146,7 +1146,26 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     if (me_cntl == 0xFFFFFFFFu || grbm_st == 0xFFFFFFFFu) return false;
 
     bool loaded_ucode = false;
-    if ((me_cntl & kCpHaltMask) != 0u || (grbm_st & (1u << 31)) != 0u) {
+    if ((me_cntl & kCpHaltMask) == 0u && (grbm_st & (1u << 31)) != 0u) {
+        // Issuing GRBM_SOFT_RESET while CP is unhalted and GUI_ACTIVE=1 can wedge
+        // Kabini's MMIO fabric on an already-stalled GPU. Bail out safely instead.
+        char msg[112]{};
+        size_t p = 0;
+        p = usr::append_str(msg, p, "[amd-gcn] skip reset: cp active+stalled me_cntl=0x");
+        for (int sh = 28; sh >= 0; sh -= 4) {
+            const uint32_t nib = (me_cntl >> sh) & 0xFu;
+            msg[p++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
+        }
+        p = usr::append_str(msg, p, " grbm=0x");
+        for (int sh = 28; sh >= 0; sh -= 4) {
+            const uint32_t nib = (grbm_st >> sh) & 0xFu;
+            msg[p++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
+        }
+        msg[p++] = '\n';
+        gcn_log_cons(ring, msg, p);
+        return false;
+    }
+    if ((me_cntl & kCpHaltMask) != 0u) {
         if (!gcn_load_cp_microcode(ring, d, dev_id)) {
             char msg[96]{};
             size_t p = 0;

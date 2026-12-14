@@ -49,8 +49,11 @@ struct PciBar {
     uint32_t reserved;
 };
 
-// OpCode::kDevMap with op_flags == 5: masked config write for the device owner (or kCapSuper);
-// aux[0] = bdf, aux[1] = dword offset >= kPciCfgDevSpecific, addr/len = PciCfgWrite.
+// OpCode::kDevMap op_flags (op 5 is the legacy console I/O port grant).
+inline constexpr uint32_t kDevMapPciCfgWrite = 10; // aux[0]=bdf, aux[1]=offset >= kPciCfgDevSpecific, addr/len=PciCfgWrite
+inline constexpr uint32_t kDevMapEhciHandoff = 11; // aux[0]=bdf, aux[1]=EECP
+
+// Masked config write for the device owner (or kCapSuper).
 inline constexpr uint16_t kPciCfgDevSpecific = 0x40u;
 
 struct PciCfgWrite {

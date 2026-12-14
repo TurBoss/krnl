@@ -50,7 +50,7 @@ bool pci_cfg_read32(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint32_t* out
 bool pci_cfg_write8(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint8_t v) {
     const uint32_t shift = 8u * (off & 3u);
     abi::PciCfgWrite w{static_cast<uint32_t>(v) << shift, 0xFFu << shift};
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), 5, 0);
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 0);
     q.aux[0] = bdf;
     q.aux[1] = off & 0xFFCu;
     return usr::ring_call(ring, q) == 0;
