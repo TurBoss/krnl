@@ -1938,8 +1938,10 @@ bool gcn_fill_tex_desc(GcnDev* d, uint32_t unit, uint32_t tex_vram_off,
         }
     }
 
-    const uint32_t max_mip = (mipmap && d->tex_mips[unit & 1u] > 1u && pitch_px == tex_w)
-                                 ? static_cast<uint32_t>(d->tex_mips[unit & 1u] - 1u) : 0u;
+    // LINEAR_GENERAL (tile mode 9) on GCN/CIK does not support hardware mipmap chains
+    // laid out at arbitrary 32-byte-aligned mip_off offsets; sample base level 0 cleanly.
+    const uint32_t max_mip = 0u;
+    (void)mipmap;
 
     // 8-dword GCN Image Resource Descriptor (T#) using TILE_MODE_INDEX=9 (LINEAR_GENERAL)
     uint32_t tdesc[8]{};
@@ -1962,7 +1964,7 @@ bool gcn_fill_tex_desc(GcnDev* d, uint32_t unit, uint32_t tex_vram_off,
         return 0u;             // SQ_TEX_WRAP
     };
     const uint32_t filt = linear ? 1u : 0u;
-    const uint32_t mip_f = mipmap ? (linear ? 2u : 1u) : 0u;
+    const uint32_t mip_f = (max_mip > 0u) ? (linear ? 2u : 1u) : 0u;
     uint32_t sdesc[4]{};
     sdesc[0] = (clamp_mode(clamp_u, mirror_u) << 0) |
                (clamp_mode(clamp_v, mirror_v) << 3);
@@ -2173,7 +2175,8 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
                                           (st & abi::k3dStateTexMipmap) != 0u,
                                           dtab);
         if (tex_count >= 2u) {
-            if (gcn_fill_tex_desc(d, 1u, tex1_off, tex1_w, tex1_h, lin,
+            const bool lin1 = (tex1_flags & abi::kDualTex1FilterLin) != 0u;
+            if (gcn_fill_tex_desc(d, 1u, tex1_off, tex1_w, tex1_h, lin1,
                                   (tex1_flags & abi::kDualTex1ClampU) != 0u,
                                   (tex1_flags & abi::kDualTex1ClampV) != 0u,
                                   false, false, false,
@@ -2544,7 +2547,7 @@ bool gcn_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= d->base.vram_bytes) return false;
 
     const float inv_uv = 1.0f / 65536.0f;
-    gcn_reserve_vb(d, 3u * 32u + 34048u);
+    gcn_reserve_vb(d, 3u * 32u + 132096u);
     volatile uint32_t* vb = nullptr;
     const uint64_t vb_mc = gcn_alloc_vb(d, 3u * 32u, &vb);
     const int32_t xs[3] = {x0, x1, x2}, ys[3] = {y0, y1, y2}, zs[3] = {z0, z1, z2};
@@ -2584,7 +2587,7 @@ bool gcn_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     while (done < tri_count) {
         const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
         const uint32_t vcount = batch * 3u;
-        gcn_reserve_vb(d, vcount * 32u + 34048u);
+        gcn_reserve_vb(d, vcount * 32u + 132096u);
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, vcount * 32u, &vb);
         for (uint32_t i = 0; i < vcount; ++i) {
@@ -2627,7 +2630,7 @@ bool gcn_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitc
     while (done < tri_count) {
         const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
         const uint32_t vcount = batch * 3u;
-        gcn_reserve_vb(d, vcount * 40u + 66816u);
+        gcn_reserve_vb(d, vcount * 40u + 264192u);
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, vcount * 40u, &vb);
         for (uint32_t i = 0; i < vcount; ++i) {
@@ -2669,7 +2672,7 @@ bool gcn_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_p
         const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
         const uint32_t vcount = batch * 3u;
         const uint32_t total_dw = vcount * 8u;
-        gcn_reserve_vb(d, total_dw * 4u + 34048u);
+        gcn_reserve_vb(d, total_dw * 4u + 132096u);
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, total_dw * 4u, &vb);
         const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);
@@ -2704,7 +2707,7 @@ bool gcn_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pi
         const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
         const uint32_t vcount = batch * 3u;
         const uint32_t total_dw = vcount * 10u;
-        gcn_reserve_vb(d, total_dw * 4u + 66816u);
+        gcn_reserve_vb(d, total_dw * 4u + 264192u);
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, total_dw * 4u, &vb);
         const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);

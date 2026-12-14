@@ -227,18 +227,21 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
                 const int64_t zi = zc >> 16;
                 const uint16_t zu = (zi <= 0) ? 0u : ((zi >= 65535) ? 65535u : static_cast<uint16_t>(zi));
                 const uint16_t zb = abi::le16_to_cpu(zline[x]);
-                if (rs.depth_leq ? (zu > zb) : (zu >= zb)) {
+                const bool z_fail = rs.depth_geq ? (zu < zb) : (rs.depth_leq ? (zu > zb) : (zu >= zb));
+                if (z_fail) {
                     zc += dz; rc += dr; gc += dg; bc += db;
                     continue;
                 }
                 if (z_write) zline[x] = abi::cpu_to_le16(zu);
             }
-            const uint32_t r = static_cast<uint32_t>((rc >> 16) & 0xFF);
-            const uint32_t g = static_cast<uint32_t>((gc >> 16) & 0xFF);
-            const uint32_t b = static_cast<uint32_t>((bc >> 16) & 0xFF);
-            uint32_t out_rgb = (r << 16) | (g << 8) | b;
-            if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul);
-            line[x] = abi::cpu_to_le32(out_rgb);
+            if (!rs.no_color_write) {
+                const uint32_t r = static_cast<uint32_t>((rc >> 16) & 0xFF);
+                const uint32_t g = static_cast<uint32_t>((gc >> 16) & 0xFF);
+                const uint32_t b = static_cast<uint32_t>((bc >> 16) & 0xFF);
+                uint32_t out_rgb = (r << 16) | (g << 8) | b;
+                if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul);
+                line[x] = abi::cpu_to_le32(out_rgb);
+            }
             zc += dz; rc += dr; gc += dg; bc += db;
         }
     }
@@ -366,7 +369,8 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                 if (zline) {
                     const uint16_t zu = clamp_z16_f(zL);
                     const uint16_t zb = abi::le16_to_cpu(zline[x]);
-                    if (rs.depth_leq ? (zu > zb) : (zu >= zb)) {
+                    const bool z_fail = rs.depth_geq ? (zu < zb) : (rs.depth_leq ? (zu > zb) : (zu >= zb));
+                    if (z_fail) {
                         u_cur += du; v_cur += dv;
                         zL += dz_dx; rL += dr_dx; gL += dg_dx; bL += db_dx;
                         continue;
@@ -412,11 +416,13 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                     const uint16_t zu = clamp_z16_f(zL);
                     zline[x] = abi::cpu_to_le16(zu);
                 }
-                uint32_t out_rgb = white_mod
-                    ? (texel & 0x00FFFFFFu)
-                    : modulate_rb_g(texel, clamp_c255(rL), clamp_c255(gL), clamp_c255(bL));
-                if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul, rs.tex_mod2x);
-                line[x] = abi::cpu_to_le32(out_rgb);
+                if (!rs.no_color_write) {
+                    uint32_t out_rgb = white_mod
+                        ? (texel & 0x00FFFFFFu)
+                        : modulate_rb_g(texel, clamp_c255(rL), clamp_c255(gL), clamp_c255(bL));
+                    if (rs.blend_en) out_rgb = blend_pixel(abi::le32_to_cpu(line[x]), out_rgb, alpha, rs.blend_add, rs.blend_mul, rs.tex_mod2x);
+                    line[x] = abi::cpu_to_le32(out_rgb);
+                }
                 u_cur += du; v_cur += dv;
                 zL += dz_dx; rL += dr_dx; gL += dg_dx; bL += db_dx;
             }

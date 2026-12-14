@@ -120,16 +120,39 @@ size_t clip_and_project_tri(const ClipVertex& c0, const ClipVertex& c1, const Cl
 
     // Fast path: all 3 vertices strictly inside frustum -> skip clipping entirely.
     if (oc_any != 0u) {
+        // First clip against w >= 1e-4f if any vertex is behind the eye so all subsequent
+        // homogeneous plane intersections interpolate strictly inside [0, 1].
+        if (c0.w <= 1e-4f || c1.w <= 1e-4f || c2.w <= 1e-4f) {
+            size_t nxt_n = 0u;
+            for (size_t i = 0u; i < poly_n; ++i) {
+                const ClipVertex& a = cur[i];
+                const ClipVertex& b = cur[(i + 1u) % poly_n];
+                const float da = a.w - 1e-4f;
+                const float db = b.w - 1e-4f;
+                const bool in_a = (da >= 0.0f);
+                const bool in_b = (db >= 0.0f);
+                if (in_a) {
+                    if (nxt_n < 10u) nxt[nxt_n++] = a;
+                    if (!in_b && da != db) {
+                        if (nxt_n < 10u) nxt[nxt_n++] = lerp_clip(a, b, da / (da - db));
+                    }
+                } else if (in_b && da != db) {
+                    if (nxt_n < 10u) nxt[nxt_n++] = lerp_clip(a, b, da / (da - db));
+                }
+            }
+            if (nxt_n < 3u) return 0u;
+            ClipVertex* tmp = cur; cur = nxt; nxt = tmp;
+            poly_n = nxt_n;
+        }
         for (int plane = 0; plane < 6; ++plane) {
-            if ((oc_any & (1u << plane)) == 0u) continue;
             size_t nxt_n = 0u;
             for (size_t i = 0u; i < poly_n; ++i) {
                 const ClipVertex& a = cur[i];
                 const ClipVertex& b = cur[(i + 1u) % poly_n];
                 const float da = plane_dist(a, plane);
                 const float db = plane_dist(b, plane);
-                const bool in_a = (plane == 0) ? (da >= 0.0f && a.w > 1e-4f) : (da >= 0.0f);
-                const bool in_b = (plane == 0) ? (db >= 0.0f && b.w > 1e-4f) : (db >= 0.0f);
+                const bool in_a = (da >= 0.0f);
+                const bool in_b = (db >= 0.0f);
                 if (in_a) {
                     if (nxt_n < 10u) nxt[nxt_n++] = a;
                     if (!in_b && da != db) {
@@ -151,8 +174,11 @@ size_t clip_and_project_tri(const ClipVertex& c0, const ClipVertex& c1, const Cl
     size_t out_n = 0u;
     for (size_t i = 1u; i + 1u < poly_n && out_n < kMaxClippedTris; ++i) {
         // Screen space has +Y down, so CCW in OpenGL (+Y up) has cross < 0.
-        int32_t cross = (sv[i].x - sv[0].x) * (sv[i + 1u].y - sv[0].y) -
-                        (sv[i].y - sv[0].y) * (sv[i + 1u].x - sv[0].x);
+        const int64_t dx1 = static_cast<int64_t>(sv[i].x) - sv[0].x;
+        const int64_t dy1 = static_cast<int64_t>(sv[i].y) - sv[0].y;
+        const int64_t dx2 = static_cast<int64_t>(sv[i + 1u].x) - sv[0].x;
+        const int64_t dy2 = static_cast<int64_t>(sv[i + 1u].y) - sv[0].y;
+        int64_t cross = dx1 * dy2 - dy1 * dx2;
         if (!front_ccw) cross = -cross;
         if (cull == CullMode::kBack && cross >= 0) continue;
         if (cull == CullMode::kFront && cross <= 0) continue;

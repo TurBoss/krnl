@@ -30,6 +30,8 @@ struct SwRasterState {
     bool     blend_mul      = false;
     bool     tex_mod2x      = false;
     bool     tex_filter_lin = false;
+    bool     no_color_write = false;
+    bool     depth_geq      = false;
 };
 
 // Saturating float to int32 conversion; NaN maps to 0 (client vertex data is untrusted).
