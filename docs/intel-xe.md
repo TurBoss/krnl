@@ -256,11 +256,13 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
     away from the overlap, with an `MI_FLUSH_DW` between them.
   - Same-row overlap goes to the CPU.
 - **Hooks:**
-  - `hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle`.
-  - `pipe_write`: a CPU write after idle.
-  - `pipe_copy`: rows of 16 KiB, with a CPU fallback for unaligned or overlapping ranges.
-  - `pipe_blit`: 1:1 copies between linear surfaces of the same 4-byte format; anything else returns false.
+  - `hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle` (replaced by the 3D one when the RCS is up).
+  - `blt_copy_linear` (used by `pipe_copy`): rows of 16 KiB, with a CPU fallback for unaligned or overlapping
+    ranges.
+  - `blt_blit` (tried first by `pipe_blit`): 1:1 copies between linear surfaces of the same 4-byte format.
   - Mono expansion stays in software.
+  - Every BCS submission first waits for outstanding RCS work (`engine_order`), and the other way round, so
+    the two engines never access a surface concurrently.
 - **Bring-up:** the first request loads `BLIT_CCTL` by LRI. A fill+copy self-test in the pool tail is then
   checked by the CPU before the hooks are installed. If it fails, the display keeps working without the
   blitter.
@@ -268,18 +270,135 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   They are not applied in phase 2. `DFR_RATIO_EN_AND_CHICKEN` and `SUBSLICE_UNIT_LEVEL_CLKGATE2` are MCR
   registers and need `icl_wa_init_mcr` steering first, which is phase 3 work.
 
-### Phase 3: RCS 3D and the EU backend (design notes only)
+### RCS0 (`engine.cc`, `rcs.cc`)
 
-- **RCS context:** `gen12_rcs_offsets` LRC (14 pages), render workarounds (`L/gt/intel_workarounds.c`
-  `gen12_ctx_workarounds_init`, `dg1_ctx_workarounds_init`), and L3 configuration.
-- **State:** 3DSTATE pipeline as in Mesa `M/blorp/blorp_genX_exec_brw.h`.
-- **EU backend for the gpu::pipe IR:**
-  - Gen12 128-bit instruction encoder (`M/compiler/brw_eu_encode.c`, `brw_eu_defines.h`).
-  - SIMD8 instruction selection with URB, sampler and render-target-write sends.
-  - Register allocation.
-  - A mandatory SWSB pass (`M/compiler/brw_lower_scoreboard.cpp`). Gen12 has no hardware interlock between
-    in-order ALU instructions: missing RegDist/SBID annotations produce wrong results, not just slower code.
-- Estimated 6,000+ lines. No firmware needed.
+- BCS0 and RCS0 share one execlists implementation (`engine.cc`): PPGTT, LRC image, ring, requests, CSB and
+  breadcrumbs.
+- **Context:** `gen12_rcs_offsets` LRC image (generated), 14 pages plus 2 WA BB pages, 256 KiB ring.
+- **Bring-up order:**
+  1. MCR steering to the lowest enabled DSS of slice 0 (`icl_wa_init_mcr`).
+  2. DG1 GT and RCS engine workarounds by MMIO (`dg1_gt_workarounds_init`, `rcs_engine_wa_init`).
+  3. Context workarounds as one LRI in the first request (`intel_engine_emit_ctx_wa`).
+  4. L3 full-way allocation (`L3ALLOC` bit 9; DG1 has no validated L3 partitioning in Mesa).
+  5. `PIPELINE_SELECT` 3D.
+  6. A `PIPE_CONTROL` post-sync write self-test.
+- **Requests:** the gen12 RCS invalidate and fini breadcrumbs (`gen12_emit_flush_rcs`,
+  `gen12_emit_fini_breadcrumb_rcs`).
+- **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
+  runs in software.
+
+### Gen12 EU encoder and SWSB (`eu/encode.cc`, `eu/swsb.cc`)
+
+- 128-bit Gen12 instructions in the Mesa `brw_inst.h` gfx12 layout: 1-, 2- and 3-source forms, SEND with
+  split descriptors, and structured flow (`IF/ELSE/ENDIF/DO/WHILE/BREAK/CONT`) with JIP/UIP patching as in
+  `brw_eu_emit.c`.
+- **SWSB:** a port of Mesa's `brw_fs_scoreboard.cpp` for the single in-order pipe of Gfx12.0:
+  - RegDist for in-order dependencies;
+  - round-robin SBIDs for SEND and MATH;
+  - propagation across the CFG and `SYNC.NOP` insertion.
+- Gen12 has no hardware interlock between in-order ALU instructions. Missing annotations give wrong results,
+  not just slower code, so the hazard model below is part of the test set.
+- **Cross-check method** (host, `tmp/eu-test`):
+  - Mesa 21.3.9 `brw_eu_emit`, `brw_eu_validate` and the disassembler are built into
+    `objs/mesa-brw/libbrwcheck.a` (`tmp/eu-test/mesa/build.sh`).
+  - 40000 random instructions and 2000 random structured flow programs are emitted by both encoders and
+    compared bit for bit, then validated and disassembled by Mesa.
+  - Mesa's 23 scoreboard test cases.
+  - An independent hazard model checks 3000 random programs.
+
+### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
+
+- Compiles `gpu::shader::Module` (VS and FS) to SIMD8 Gen12 code. Hardware ABI details follow Mesa 21.3.9
+  (`brw_fs*`, `brw_vec4*`, genxml).
+- **Instruction selection:** all IR ALU, integer, conversion, derivative, texture and flow control ops.
+  Integer division, float-to-int conversion and the min/max NaN cases follow the IR's definitions explicitly.
+- **VS:** SoA attribute payload, SGVS VertexID/InstanceID, SIMD8 URB writes with EOT.
+- **FS:** barycentrics, setup-data planes, FragCoord, FrontFace, kill through the f1.0 live mask, `SENDC`
+  render-target writes.
+- **Samplers:** messages for every IR target.
+- **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
+- **RET** inside flow control masks lanes off through BREAK and guard IFs.
+- **Register allocation:** liveness on Mesa's CFG (including physical edges) and Chaitin-Briggs colouring
+  over a dynamically sized interference graph. Pressure beyond the GRF file fails the compile, and gpu-srv
+  falls back to software for that shader.
+- **Test:** `tmp/xe-cg-test` runs compiled programs on a host EU simulator (`eusim.h`) and compares them
+  with the IR interpreter (9712 checks), with Mesa's validator and the hazard model on every program.
+
+### 3D pipe (`render*.cc`, phase 4)
+
+- **State packers:** `gen/genxml.cc` reads Mesa's `gen120.xml` and emits freestanding, host-endian
+  `pack()` functions (`xe_genxml.h`). Cross-checked against Mesa 21.3.9 `gen12_pack.h` with random field
+  values (118 items).
+- **Batches** (`render.cc`):
+  - Each pipe draw is one batch with the full state, started from the ring by `MI_BATCH_BUFFER_START`
+    through the PPGTT.
+  - Batches are placed in a 16 MiB ring-allocated arena, at most 4 MiB each. A chunk is reused only after
+    the request that last used it has completed.
+  - Kernels live in a 4 MiB heap that is the instruction base.
+- **State order** (`render_state.cc`, the iris order):
+  1. `STATE_BASE_ADDRESS` with MOCS 10 (index 5, WB, L3) and 0xfffff buffer sizes.
+  2. Cache invalidation, `DRAWING_RECTANGLE` and the 1x sample pattern.
+  3. `PUSH_CONSTANT_ALLOC`, viewports with a guardband, and the URB.
+  4. Blend and depth/stencil state, push constants, surfaces, binding tables and samplers.
+  5. VS, CLIP, SF, RASTER, SBE, WM, PS, `PS_EXTRA` and `PS_BLEND`.
+  6. Depth buffer, VF and `3DPRIMITIVE`.
+  7. A final `PIPE_CONTROL` with `IndirectStatePointersDisable`.
+- **URB:** 768 KiB, 8 L3 banks, 4 KiB push constants. One VS URB entry is 8 rows (at most 32 VUE slots).
+  The entry count follows `intel_get_urb_config` with only the VS active. A VS with more slots falls back
+  to software.
+- **Push constants:**
+  - Gen12 push constants are re-emitted in every batch.
+  - Buffer 3 holds the absolute address (the anv/iris shift, which avoids `CS_DEBUG_MODE2`).
+  - The driver vec4 is the base vertex for the VS and the Y flip for the FS.
+  - UBO data is copied into the batch by `MI_COPY_MEM_MEM`, followed by a CS-stall and
+    constant-invalidate `PIPE_CONTROL`.
+- **Constant attributes:** a batch-local vertex buffer in slot 31 with pitch 0.
+- **Workarounds:**
+  - Wa_14010455700 / Wa_1806527549: D16 chicken bits, reloaded by LRI only when the depth format class
+    changes.
+  - Wa_1408224581: a `PIPE_CONTROL` after the depth buffer.
+  - Wa_1409600907: a depth-stall flush before depth state changes.
+  - The header-only SBE workaround.
+- **Shadows** (`render_shadow.cc`). gpu-srv surfaces are linear, with levels outer and layers inner
+  (`pipe::linear_offset`). The GPU needs other layouts in two cases:
+  - Depth buffers are always Y-tiled on Gen12. A Y-tiled shadow is copied with a UINT colour alias of the
+    same size (`R16_UINT`, `R32_UINT`, `R8G8B8A8_UINT` for Z24S8). Resolving Z24S8 back to linear writes
+    RGB only, so the stencil byte in byte 3 is kept.
+  - Mipmapped, array, cube and 3D textures need the `GFX4_2D` layout (HALIGN/VALIGN 4 elements; level 1
+    below level 0, levels 2+ to the right of level 1, QPitch = slice height aligned to VALIGN). Every
+    level and slice is written through a single-level linear render target at its computed offset.
+  - Plain 2D textures with one level are sampled directly from the linear surface.
+- **Shadow coherency:**
+  - Shadows are matched by pool offset and parameters, with an LRU budget of 256 MiB.
+  - A draw that renders to a surface marks its shadows stale.
+  - A dirty depth shadow is resolved before CPU access, clears and other readers.
+  - `hw_wait_idle` resolves all dirty depth shadows and then marks every shadow stale, because gpu-srv may
+    write any surface by CPU afterwards.
+- **All shadow conversions are RCS draws** (`render_rect.cc`, texel fetch or sample to an RT), not blitter
+  copies. Gen12 `XY_FAST_COPY_BLT` Y-major support at 16 bpp, and fast copy on the RCS, are not established
+  from i915, xe or Mesa.
+- **Clears** render into linear memory. Depth is cleared as a UINT colour with channel masks. A partial
+  stencil write mask on Z24S8 is applied by the CPU after idle.
+- **Blits:** same-format 1:1 copies use the blitter. Everything else is an RCS rect draw: texel fetch for
+  integer formats, otherwise normalised sampling with clamp-to-edge.
+- **Per-draw software fallback** (`pipe_draw_supported`, a new optional gpu-srv hook):
+  - stencil testing (Z24S8 with stencil enabled);
+  - smooth lines;
+  - vertex formats without a Gen12 equivalent;
+  - render target formats that cannot be rendered;
+  - 1D arrays and mipmapped 1D textures;
+  - texture units 16 and above.
+
+  Shaders the backend rejects (register pressure, more than 32 VUE slots) fall back per shader.
+- **PipeCaps:**
+  - Level `kSm4`.
+  - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array
+    textures, float textures and render targets, compressed textures, instancing, independent blend,
+    depth clamp, shadow samplers.
+  - Limits: 16384 for 2D and cube textures, 2048 for 3D and layers, 16 texture units per stage, 8 render
+    targets, 16 varyings, 4096 constant vec4s.
+  - No instruction or temp limits: a shader beyond the register file runs in software.
+  - Point size up to 255.875, line width up to 7.9921875.
 
 ## Generic layers
 
@@ -287,9 +406,12 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   `pci-bars` work (`kDevMap` op 3, BAR mapping, WC).
 - `gpu/drivers/common/mode.{h,cc}` and `dmt_data.h` (with `gen/dmtgen.cc`) are a vendor-neutral copy of the
   nv-fermi display mode code. Consolidate it with nv-display later.
-- **Limitation:** gpu-srv calls `pipe_write`, `pipe_copy` and `pipe_blit` only when `pipe_draw` is set
-  (`gpu/gpu-srv/pipe_srv.cc:83`). Without a 3D backend those hooks are implemented but not used yet. The 2D hooks
-  (`hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle`) are used.
+- **Phase 4 generic change** (`gpu/drivers/fb_drv.h`, `gpu/gpu-srv/pipe_srv.cc`):
+  - A new optional `pipe_draw_supported` hook. When it returns false, gpu-srv runs that one draw with the
+    software programs, under the same conditions as the existing per-shader fallback.
+  - gpu-srv now creates the software program of a driver-compiled shader the first time a draw needs it.
+  - This also fixes a mixed state (hardware VS with a software FS) that left `st.fs` null.
+- `gen/genxml.cc` added `MI_COPY_MEM_MEM` to its whitelist.
 
 ## Host test
 
@@ -348,7 +470,19 @@ Coverage:
   - stale CSB entries;
   - an engine hang timeout.
 
-Result: 1863 checks passed, 0 failed. Mutation check: a wrong `XY_COLOR_BLT` depth and the previous DP rate
+- **3D:** `MI_BATCH_BUFFER_START` on the RCS is recorded and not executed. The batches are decoded with
+  Mesa 21.3.9 `intel_batch_decoder` (`tmp/xe-dec/build-lib.sh` builds `objs/mesa-dec/libmesadec.a`; set
+  `XE_DEC_DUMP=1` to print them). The checks cover:
+  - no unknown instruction;
+  - one full state set per `3DPRIMITIVE`;
+  - topology, index format, base vertex and instance count;
+  - the depth buffer format, pitch and write enable;
+  - the decoded `RENDER_SURFACE_STATE` of every binding table entry: formats, array, mip count and QPitch;
+  - the `GFX4_2D` offset of every level and slice upload;
+  - the stencil-preserving channel masks of the Z24S8 resolve and clear;
+  - when shadows are refreshed or resolved, and the stencil fallback.
+
+Result: 1994 checks passed, 0 failed. Mutation check: a wrong `XY_COLOR_BLT` depth and the previous DP rate
 list (with eDP intermediate rates) each make it fail.
 
 ## Generated tables
@@ -387,7 +521,22 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 6. **Fast copy layout:** the gen12 `XY_FAST_COPY_BLT` color-depth and pitch field widths are not in genxml.
    The driver uses the i915 `intel_migrate.c` encoding (32 bpp, byte pitch). `XY_COLOR_BLT` uses the gen5
    genxml layout, with the 64-bit address as in i915's gen8+ `XY_COLOR_BLT` users.
-7. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation
+7. **3D facts not established from i915, xe, Mesa or genxml** (marked unverified in the code). These need
+   hardware tests:
+   - whether colour and depth views of the same memory share the legacy Y-tile layout (the depth shadow
+     copies rely on it, as Mesa blorp does);
+   - whether `MI_COPY_MEM_MEM` writes are visible to the following constant fetch after the CS-stall /
+     constant-invalidate `PIPE_CONTROL`;
+   - the base alignment rules for linear render targets at arbitrary mip and slice offsets;
+   - DG1 pixel-pipe hashing setup;
+   - binding table pool state in a fresh context;
+   - Wa_16011448509;
+   - the gen12 A0 buffer workaround on DG1;
+   - seamless cube filtering (`CUBE` + `OVERRIDE` as i965) compared with the software path;
+   - the `SAMPLER_STATE` shadow function inversion and the result channels of shadow compares;
+   - the shader-side items listed in BUGS.md (MATH POW edge cases, PointCoord orientation, the FragCoord
+     +0.5 offset, SEL with NaN).
+8. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation
    (`FLUSH_DW_CCS`, `GEN12_BCS0_AUX_INV`) are needed when CCS is never used.
 
 ## Hardware bring-up checklist
@@ -417,3 +566,13 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
     - On failure: the `blt: ...` reason, plus the HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS dump.
     - `hw_fill_rect` / `hw_blit_2d` output matches the software path.
 12. **Stability:** check for FIFO underruns (`DE_PIPE_IIR` bit 31) after a few minutes at the native mode.
+13. **RCS:**
+    - `rcs: RCS0 up, self-test ok, seqno ...` and `rcs 3d` in the `/dev/fb0/ctl` info.
+    - Otherwise record the `rcs failed:` / `3d failed:` reason and any `render:` log lines (a
+      `render: shader runs in software` line names the backend's reason).
+14. **3D:** compare the GL demos and `gl_glsl` scenes with the software renderer:
+    - first clears, blits and untextured triangles;
+    - then textures (2D, mipmapped, array, cube, 3D);
+    - then the depth formats Z16, Z24S8 and Z32F.
+
+    On a GPU hang, record the HEAD/ACTHD/EIR/ESR dump of the RCS. There is no on-target batch dump yet.

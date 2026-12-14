@@ -510,3 +510,38 @@ GPU memory corruption equals physical memory access.
 8. Load CP microcode or disable CP paths on r300/r600; GCN ring commit per
    packet batch (G-H7, G-H8).
 9. Stop advertising GL 2.0 / shader extensions until a GLSL frontend exists (G-H9).
+
+## intel-xe (DG1) 3D: known gaps
+
+Host-tested only (`tmp/xe-test`, `tmp/xe-cg-test`, `tmp/eu-test`); nothing has run on DG1 hardware yet.
+
+- **Software per draw** (`pipe_draw_supported`):
+  - Stencil testing. Z24S8 depth works, but `3DSTATE_STENCIL_BUFFER` is null; it needs a separate Y-tiled
+    S8 shadow.
+  - Smooth lines.
+  - 1D arrays and mipmapped 1D textures.
+  - Vertex or render target formats without a Gen12 equivalent.
+- **Performance:**
+  - Every draw is one batch with full state, and its shadows are checked per draw.
+  - `hw_wait_idle` resolves every dirty depth shadow and marks all shadows stale. gpu-srv calls it before any
+    CPU or software access, so the next draw re-uploads textures and depth.
+  - Clears and blits are rect draws, not fast clears. A partial stencil write-mask clear on Z24S8 runs on the
+    CPU after idle.
+- **Fixed URB layout:** 8-row VS entries (at most 32 VUE slots). Larger VS outputs fall back to software.
+- **Unverified hardware facts** (marked `UNVERIFIED` in the code; details in `docs/intel-xe.md`):
+  - colour/depth Y-tile aliasing for the depth shadow copies;
+  - `MI_COPY_MEM_MEM` ordering before the push constant fetch;
+  - linear render target base alignment at mip and slice offsets;
+  - seamless cube edges compared with the software pipe;
+  - DG1 pixel hashing, binding table pool, Wa_16011448509 and the gen12 A0 buffer workaround (not applied).
+- **Shader backend items that follow Mesa but are untested on hardware:**
+  - FS setup data dword 2 (unused, as in Mesa);
+  - native `MATH POW` (avoided: lowered to exp2/log2 as Mesa does on Gfx12);
+  - PointCoord orientation;
+  - FragCoord +0.5 pixel centre;
+  - SEL / min / max with NaN inputs (handled explicitly per the IR);
+  - shadow compare result channels.
+- **Test coverage gaps:**
+  - The hazard model checks the SWSB pass only within the scope of `tmp/eu-test/hazard.h`.
+  - `RET` inside flow control is lowered to BREAK / guard IFs; deep nesting is covered only by the random
+    programs of `tmp/xe-cg-test`.
