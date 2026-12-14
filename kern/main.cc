@@ -266,6 +266,7 @@ enum class FdKind : uint8_t {
     kDevPower    = 29,// Virtual /dev/power (write "poweroff" or "reboot")
     kProcRtc     = 30,// Virtual /proc/rtc (read/write Unix epoch wall-clock seconds)
     kProcCmdline = 31,// Virtual /proc/cmdline (bootloader kernel command line)
+    kProcPerf    = 32,// Virtual /proc/perf (kernel & per-task syscall/IPC/IRQ/PC profiler)
 };
 
 struct PciDevice {
@@ -555,6 +556,10 @@ constexpr uint8_t kPageFlagCow    = 1u << 7;
 static uint32_t g_cow_faults = 0;
 static uint32_t g_demand_faults = 0;
 static uint32_t g_pt_pages_alloc = 0;
+static uint32_t g_perf_syscalls = 0;
+static uint32_t g_perf_irq_waits = 0;
+static uint32_t g_perf_irq_timeouts = 0;
+static uint32_t g_perf_irq_hits = 0;
 
 constexpr size_t kMaxVmasPerTask = 32;
 enum class VmaKind : uint8_t { kFree = 0, kAnon = 1, kFile = 2 };
@@ -685,6 +690,7 @@ struct Task {
     hal::VirtAddr shm_vas[kMaxShmObjects];
     uint8_t shm_map_pages[kMaxShmObjects];
     uint32_t cpu_ticks;
+    uint32_t syscalls;
     uint32_t switches;
     int8_t nice;
     uint8_t time_slice;
@@ -1625,6 +1631,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
         return alloc_fd(t, FdKind::kProcCmdline, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/perf")) {
+        return alloc_fd(t, FdKind::kProcPerf, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/dev/power")) {
         return alloc_fd(t, FdKind::kDevPower, 0, sqe.op_flags);
     }
@@ -1932,6 +1941,20 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrPerm;
     }
     if (fd.kind == FdKind::kDevNull || fd.kind == FdKind::kDevZero) {
+        return static_cast<int32_t>(sqe.len);
+    }
+    if (fd.kind == FdKind::kProcPerf) {
+        g_perf_syscalls = 0;
+        g_perf_irq_waits = 0;
+        g_perf_irq_timeouts = 0;
+        g_perf_irq_hits = 0;
+        g_cow_faults = 0;
+        g_demand_faults = 0;
+        for (size_t i = 0; i < g_task_count; ++i) {
+            g_tasks[i].cpu_ticks = 0;
+            g_tasks[i].syscalls = 0;
+            g_tasks[i].switches = 0;
+        }
         return static_cast<int32_t>(sqe.len);
     }
     if (fd.kind == FdKind::kProcRtc) {
@@ -2288,6 +2311,23 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcPerf) {
+        kern::String out;
+        out.fmt("ticks=%llu sw=%u sys=%u ipc=%u zc=%u irqw=%u irqh=%u irqto=%u cow=%u dem=%u\n",
+                static_cast<unsigned long long>(g_timer_ticks),
+                g_context_switches, g_perf_syscalls, g_ipc_replies, g_zero_copy_writes,
+                g_perf_irq_waits, g_perf_irq_hits, g_perf_irq_timeouts,
+                g_cow_faults, g_demand_faults);
+        for (size_t i = 0; i < g_task_count; ++i) {
+            if (g_tasks[i].state == TaskState::kUnused || g_tasks[i].state == TaskState::kExited) continue;
+            out.fmt("#%u %s st=%c t=%u sw=%u sys=%u pg=%u\n",
+                    g_tasks[i].id, g_tasks[i].name,
+                    g_tasks[i].state == TaskState::kRunnable ? 'R' : 'B',
+                    g_tasks[i].cpu_ticks, g_tasks[i].switches, g_tasks[i].syscalls,
+                    static_cast<uint32_t>(g_tasks[i].owned_page_count));
+        }
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
     if (fd.kind == FdKind::kProcTop) {
         kern::String out;
         for (size_t i = 0; i < g_task_count; ++i) {
@@ -2431,6 +2471,20 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(ms),
                 static_cast<unsigned long long>(g_timer_ticks));
         return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kProcPerf) {
+        g_perf_syscalls = 0;
+        g_perf_irq_waits = 0;
+        g_perf_irq_timeouts = 0;
+        g_perf_irq_hits = 0;
+        g_cow_faults = 0;
+        g_demand_faults = 0;
+        for (size_t i = 0; i < g_task_count; ++i) {
+            g_tasks[i].cpu_ticks = 0;
+            g_tasks[i].syscalls = 0;
+            g_tasks[i].switches = 0;
+        }
+        return static_cast<int32_t>(sqe.len);
     }
     if (fd.kind == FdKind::kProcRtc) {
         const uint64_t now = g_rtc_base_secs + abi::divmod_u64_u32(g_timer_ticks, 100u, nullptr);
@@ -4258,6 +4312,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     for (size_t i = 0; i < kMaxShmObjects; ++i) { t.shm_vas[i] = 0; t.shm_map_pages[i] = 0; }
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.syscalls = 0;
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
     t.time_slice = slice_for_nice(t.nice);
@@ -5767,6 +5822,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     for (size_t i = 0; i < kMaxShmObjects; ++i) { t.shm_vas[i] = 0; t.shm_map_pages[i] = 0; }
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.syscalls = 0;
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
     t.time_slice = slice_for_nice(t.nice);
@@ -6277,13 +6333,16 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrPerm;
     }
     const uint32_t bit = 1u << slot;
+    ++g_perf_irq_waits;
     if ((__atomic_fetch_and(&g_irq_pending_mask[irq], ~bit, __ATOMIC_ACQ_REL) & bit) != 0) {
+        ++g_perf_irq_hits;
         t->sleep_until_tick = 0;
         g_hal->irq_enable(irq);
         return 1;
     }
     if (sqe.op_flags > 0) {
         if (t->sleep_until_tick != 0 && g_timer_ticks >= t->sleep_until_tick) {
+            ++g_perf_irq_timeouts;
             t->sleep_until_tick = 0;
             t->blocked_irq = -1;
             return 0;
@@ -6309,6 +6368,8 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 }
 
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    ++g_perf_syscalls;
+    if (t) ++t->syscalls;
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
             return abi::kErrOk;
@@ -7943,6 +8004,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     for (size_t i = 0; i < kMaxShmObjects; ++i) { t.shm_vas[i] = 0; t.shm_map_pages[i] = 0; }
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.syscalls = 0;
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
     t.time_slice = slice_for_nice(t.nice);

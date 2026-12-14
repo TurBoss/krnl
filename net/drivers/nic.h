@@ -15,7 +15,10 @@ struct NicDev {
     uint8_t mac[6]{};
     uint32_t irq_id = 0;
     uint32_t irq_wakeups = 0;
+    uint32_t irq_timeouts = 0;
     uint32_t rx_reposted = 0;
+    uint32_t rx_overflows = 0;
+    uint32_t rx_ring_size = 16;
     bool needs_rx_poll_sleep = false;
     bool irq_wait_broken = false;
 
@@ -92,9 +95,12 @@ inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
     const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 20u, 108));
     if (r > 0) {
         ++nic->irq_wakeups;
-    } else if (r == 0 && nic->rx_has_pending && nic->rx_has_pending(nic)) {
-        // Packet arrived during timeout without an IRQ wakeup: switch to low-latency poll.
-        nic->irq_wait_broken = true;
+    } else if (r == 0) {
+        ++nic->irq_timeouts;
+        if (nic->irq_wakeups == 0u && nic->irq_timeouts >= 2u) {
+            // IRQ line is not delivering wakeups on this board: switch to low-latency poll.
+            nic->irq_wait_broken = true;
+        }
     }
     if (nic->ack_irq) nic->ack_irq(nic);
     nic_mb();

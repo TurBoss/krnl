@@ -648,6 +648,17 @@ endif
 run-sh:
 	$(MAKE) --no-print-directory ARCH=$(ARCH) INTERACTIVE=1 run
 
+QEMU_GDB ?= 0
+ifeq ($(QEMU_GDB),1)
+QEMUFLAGS += -s -S
+endif
+
+.PHONY: gdb
+gdb:
+	@echo "Starting QEMU paused with GDB stub on tcp::1234 (ARCH=$(ARCH))"
+	@echo "Attach with: gdb -ex 'target remote :1234' -ex 'symbol-file $(TARGET)'"
+	$(MAKE) --no-print-directory ARCH=$(ARCH) INTERACTIVE=$(INTERACTIVE) QEMU_GDB=1 run
+
 run-gui:
 ifeq ($(ARCH),x86_64)
 	$(MAKE) --no-print-directory ARCH=x86_64 GUI=1 $(TARGET) $(DISK_IMG)

@@ -80,21 +80,41 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return reinterpret_cast<char*>(g_shm_va[shm_id]);
 }
 
-constexpr uint32_t kTcpShmBytes = 65536u;
+uintptr_t rpc_tx_va() {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    return 0x0000001001400000ULL;
+#else
+    return 0x10A00000U;
+#endif
+}
+
+uintptr_t rpc_rx_va() {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    return 0x0000001001440000ULL;
+#else
+    return 0x10A40000U;
+#endif
+}
+
+uint32_t g_tcp_shm_bytes = 0;
 uint32_t g_tcp_shm_id = 0;
 uint8_t* g_tcp_shm_buf = nullptr;
 
 bool ensure_tcp_shm(abi::IoRing& ring) {
     if (g_tcp_shm_buf != nullptr) return true;
-    const int32_t id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kTcpShmBytes, 0, 201));
-    if (id <= 0) return false;
-    const uintptr_t va = tcp_shm_va();
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(id), va, 0, 0, 202)) != 0) {
-        return false;
+    constexpr uint32_t kShmCandidates[] = {65536u, 32768u, 16384u, 8192u, 4096u};
+    for (uint32_t bytes : kShmCandidates) {
+        const int32_t id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, bytes, 0, 201));
+        if (id <= 0) continue;
+        const uintptr_t va = tcp_shm_va();
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(id), va, 0, 0, 202)) == 0) {
+            g_tcp_shm_id = static_cast<uint32_t>(id);
+            g_tcp_shm_buf = reinterpret_cast<uint8_t*>(va);
+            g_tcp_shm_bytes = bytes;
+            return true;
+        }
     }
-    g_tcp_shm_id = static_cast<uint32_t>(id);
-    g_tcp_shm_buf = reinterpret_cast<uint8_t*>(va);
-    return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -240,15 +260,7 @@ constexpr uint32_t kOpenAccessWrite   = 2u;
 constexpr uint32_t kOpenAccessBoth    = 3u;
 
 constexpr size_t kMaxFhLen    = 128;
-#if __SIZEOF_POINTER__ == 8
-constexpr size_t kMaxNfsRead  = 65536u;
-constexpr size_t kMaxNfsWrite = 32768u;
-constexpr size_t kRpcBufSize  = 69632u;
-#else
-constexpr size_t kMaxNfsRead  = 16384u;
-constexpr size_t kMaxNfsWrite = 16384u;
-constexpr size_t kRpcBufSize  = 20480u;
-#endif
+constexpr size_t kRpcHdrSlack = 4096u;
 
 struct NfsFh {
     uint8_t data[kMaxFhLen]{};
@@ -319,10 +331,38 @@ struct NfsClient {
 
     NfsFh    root_fh{};
 
-    uint8_t  tx_buf[kRpcBufSize]{};
-    uint8_t  rx_buf[kRpcBufSize]{};
+    uint8_t* tx_buf = nullptr;
+    uint8_t* rx_buf = nullptr;
+    size_t   rpc_buf_cap = 0;
+    size_t   max_nfs_read = 16384u;
+    size_t   max_nfs_write = 16384u;
 
-    void close_tcp(abi::IoRing& ring) {
+    bool ensure_rpc_bufs(abi::IoRing& ring) {
+        if (tx_buf != nullptr && rx_buf != nullptr && rpc_buf_cap > kRpcHdrSlack) return true;
+        if (!ensure_tcp_shm(ring)) return false;
+        // Dynamically size RPC TX/RX buffers to match available SHM and virtual memory.
+        constexpr size_t kRpcCandidates[] = {69632u, 36864u, 20480u, 8192u};
+        for (size_t cap : kRpcCandidates) {
+            if (cap - kRpcHdrSlack > g_tcp_shm_bytes && cap > 8192u) continue;
+            const uintptr_t tva = rpc_tx_va();
+            const uintptr_t rva = rpc_rx_va();
+            abi::Sqe tsq = usr::make_sqe(abi::OpCode::kMap, 0, tva, static_cast<uint32_t>(cap),
+                                         abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 203);
+            abi::Sqe rsq = usr::make_sqe(abi::OpCode::kMap, 0, rva, static_cast<uint32_t>(cap),
+                                         abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 204);
+            if (usr::ring_call(ring, tsq) == 0 && usr::ring_call(ring, rsq) == 0) {
+                tx_buf = reinterpret_cast<uint8_t*>(tva);
+                rx_buf = reinterpret_cast<uint8_t*>(rva);
+                rpc_buf_cap = cap;
+                max_nfs_read = cap - kRpcHdrSlack;
+                max_nfs_write = (max_nfs_read > 32768u) ? 32768u : max_nfs_read;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void close_tcp(abi::IoRing& ring, bool keep_mounted = false) {
         if (data_fd >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(data_fd), 0, 0, 0, 210));
             data_fd = -1;
@@ -335,7 +375,7 @@ struct NfsClient {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(clone_fd), 0, 0, 0, 212));
             clone_fd = -1;
         }
-        mounted = false;
+        if (!keep_mounted) mounted = false;
     }
 
     bool tcp_write_all(abi::IoRing& ring, const uint8_t* data, size_t len) {
@@ -374,7 +414,7 @@ struct NfsClient {
         int empty_tries = 0;
         while (off < len) {
             size_t chunk = len - off;
-            if (chunk > 32768u) chunk = 32768u;
+            if (chunk > g_tcp_shm_bytes) chunk = g_tcp_shm_bytes;
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 215);
             sqe.flags = abi::kSqeFlagShm;
@@ -420,7 +460,7 @@ struct NfsClient {
 
     bool connect_tcp(abi::IoRing& ring, const char* ip, const char* port) {
         close_tcp(ring);
-        if (!ensure_tcp_shm(ring)) { last_err = "shm"; return false; }
+        if (!ensure_rpc_bufs(ring)) { last_err = "shm"; return false; }
 
         clone_fd = open_retry(ring, "/net/tcp/clone", abi::kOpenRead | abi::kOpenWrite);
         if (clone_fd < 0) { last_err = "clone"; last_status = static_cast<uint32_t>(-clone_fd); return false; }
@@ -520,7 +560,8 @@ struct NfsClient {
     // Begin an ONC-RPC v2 CALL for NFSv4.1 COMPOUND into tx_buf[4..] (leaving 4B RM header).
     XdrEnc begin_compound(uint32_t num_ops) {
         seq_pending = false;
-        XdrEnc enc(tx_buf + 4, sizeof(tx_buf) - 4);
+        if (!tx_buf || rpc_buf_cap <= 4u) return XdrEnc(nullptr, 0);
+        XdrEnc enc(tx_buf + 4, rpc_buf_cap - 4);
         const uint32_t cur_xid = ++xid;
         enc.put_u32(cur_xid);
         enc.put_u32(0u);            // CALL
@@ -583,14 +624,16 @@ struct NfsClient {
         seq_pending = false;
 
         size_t total = 0;
-        const int max_attempts = mounted ? 2 : 1;
+        const bool was_mounted = mounted;
+        const int max_attempts = was_mounted ? 2 : 1;
         for (int attempt = 0; attempt < max_attempts; ++attempt) {
-            if (mounted && data_fd < 0) {
+            if (was_mounted && data_fd < 0) {
                 if (!connect_tcp(ring, server_ip, server_port)) return false;
+                mounted = true;
             }
             if (!tcp_write_all(ring, tx_buf, enc.pos + 4u)) {
                 last_err = "tx";
-                if (mounted) close_tcp(ring);
+                if (was_mounted) close_tcp(ring, /*keep_mounted=*/true);
                 if (attempt + 1 < max_attempts) continue;
                 return false;
             }
@@ -611,7 +654,7 @@ struct NfsClient {
                                    static_cast<uint32_t>(hdr[3]);
                 last = (f & 0x80000000u) != 0;
                 const size_t flen = static_cast<size_t>(f & 0x7FFFFFFFu);
-                if (flen > sizeof(rx_buf) - total) {
+                if (flen > rpc_buf_cap - total) {
                     last_err = "rx_big"; last_status = static_cast<uint32_t>(flen);
                     rx_ok = false;
                     break;
@@ -625,7 +668,7 @@ struct NfsClient {
             }
             if (!rx_ok || !last) {
                 if (rx_ok && !last) last_err = "rx_frag";
-                if (mounted) close_tcp(ring);
+                if (was_mounted) close_tcp(ring, /*keep_mounted=*/true);
                 if (attempt + 1 < max_attempts) continue;
                 return false;
             }
@@ -713,9 +756,9 @@ struct NfsClient {
             enc.put_u32(0u); // csa_flags
             auto put_chan = [&](uint32_t max_reqs) {
                 enc.put_u32(0u);                                // headerpadsize
-                enc.put_u32(static_cast<uint32_t>(kRpcBufSize)); // maxrequestsize
-                enc.put_u32(static_cast<uint32_t>(kRpcBufSize)); // maxresponsesize
-                enc.put_u32(static_cast<uint32_t>(kRpcBufSize)); // maxresponsesize_cached
+                enc.put_u32(static_cast<uint32_t>(rpc_buf_cap)); // maxrequestsize
+                enc.put_u32(static_cast<uint32_t>(rpc_buf_cap)); // maxresponsesize
+                enc.put_u32(static_cast<uint32_t>(rpc_buf_cap)); // maxresponsesize_cached
                 enc.put_u32(16u);                               // maxoperations
                 enc.put_u32(max_reqs);
                 enc.put_u32(0u);                                // rdma_ird len
@@ -1007,7 +1050,7 @@ struct NfsClient {
     int32_t read_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
                       uint64_t offset, uint32_t count, char* dst) {
         if (!mounted) return abi::kErrInval;
-        if (count > kMaxNfsRead) count = static_cast<uint32_t>(kMaxNfsRead);
+        if (count > max_nfs_read) count = static_cast<uint32_t>(max_nfs_read);
         XdrEnc enc = begin_compound(3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
@@ -1033,7 +1076,7 @@ struct NfsClient {
     int32_t write_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
                        uint64_t offset, const char* src, uint32_t count) {
         if (!mounted) return abi::kErrInval;
-        if (count > kMaxNfsWrite) count = static_cast<uint32_t>(kMaxNfsWrite);
+        if (count > max_nfs_write) count = static_cast<uint32_t>(max_nfs_write);
         XdrEnc enc = begin_compound(3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
