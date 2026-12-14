@@ -462,11 +462,15 @@ $(USER_DIR)/libc_math.o: user/libc/math.cc include/libc/math.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h
+$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/setjmp.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_posix.o
+$(USER_DIR)/libc_calendar.o: user/libc/calendar.cc include/libc/time.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_calendar.o
 	$(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
@@ -792,7 +796,7 @@ else
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 endif
 
-$(USER_DIR)/libctest.elf: user/libctest/main.cc include/libc/math.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/libctest.elf: user/libctest/main.cc include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(LIBC_LIB)
@@ -1420,7 +1424,19 @@ test-glgears:
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Iuser scripts/test_glgears.cc -o build/test_glgears
 	@build/test_glgears
 
-test: test-gl-lists test-glgears
+.PHONY: test-calendar test-input
+test-calendar:
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-builtin -Iinclude \
+		scripts/test-calendar.cc user/libc/calendar.cc -o build/test-calendar
+	@build/test-calendar
+
+test-input:
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iuser -Ihid scripts/test-input.cc -o build/test-input
+	@build/test-input
+
+test: test-calendar test-input test-gl-lists test-glgears
 	@bash scripts/test.sh
 
 clean:

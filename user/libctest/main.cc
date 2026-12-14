@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "libc/math.h"
+#include "libc/setjmp.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/time.h"
 #include "libc/unistd.h"
 #include "libc/fcntl.h"
 #include "libc/dirent.h"
@@ -15,7 +17,49 @@
 #include "libc/poll.h"
 #include "abi/endian.h"
 
+#if defined(__aarch64__) || defined(__riscv) || defined(__x86_64__)
+[[gnu::noinline, noreturn]] static void jump_back(jmp_buf env, int value) {
+    // Force a separate stack frame so returning to the caller needs its saved SP.
+    volatile int saved = value;
+    longjmp(env, saved);
+}
+
+[[gnu::noinline]] static bool jump_test() {
+    jmp_buf env;
+    volatile int step = 0;
+    switch (setjmp(env)) {
+        case 0:
+            if (step != 0) return false;
+            step = 1;
+            jump_back(env, 0);
+        case 1:
+            if (step != 1) return false;
+            step = 2;
+            jump_back(env, -42);
+        case -42:
+            return step == 2;
+        default:
+            return false;
+    }
+}
+#endif
+
+static bool calendar_test() {
+    const time_t leap_day = 1709164800;
+    struct tm date{};
+    char buf[15];
+    return gmtime_r(&leap_day, &date) == &date && date.tm_yday == 59 &&
+           strftime(buf, sizeof(buf), "%F %j", &date) == 14 &&
+           strcmp(buf, "2024-02-29 060") == 0 &&
+           strftime(buf, sizeof(buf) - 1, "%F %j", &date) == 0;
+}
+
 extern "C" int main(void) {
+#if defined(__aarch64__) || defined(__riscv) || defined(__x86_64__)
+    if (!jump_test()) return 4;
+#endif
+    if (!calendar_test()) return 5;
+
     // 1. Standard POSIX pipe + fork + write + read + waitpid.
     int p[2] = {-1, -1};
     bool fp_ok = false;

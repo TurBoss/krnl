@@ -390,52 +390,6 @@ int nanosleep(const struct timespec* req, struct timespec* rem) {
     return 0;
 }
 
-static struct tm g_tm_buf{};
-struct tm* gmtime(const time_t* timep) {
-    const int64_t t = timep ? *timep : 0;
-    int64_t days = t / 86400;
-    int64_t rem = t % 86400;
-    if (rem < 0) { rem += 86400; --days; }
-    g_tm_buf.tm_hour = static_cast<int>(rem / 3600);
-    g_tm_buf.tm_min  = static_cast<int>((rem % 3600) / 60);
-    g_tm_buf.tm_sec  = static_cast<int>(rem % 60);
-    g_tm_buf.tm_wday = static_cast<int>((days + 4) % 7);
-    if (g_tm_buf.tm_wday < 0) g_tm_buf.tm_wday += 7;
-    int64_t z = days + 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = static_cast<unsigned>(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    int64_t y = static_cast<int64_t>(yoe) + era * 400;
-    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    unsigned mp = (5 * doy + 2) / 153;
-    unsigned d = doy - (153 * mp + 2) / 5 + 1;
-    unsigned m = mp < 10 ? mp + 3 : mp - 9;
-    y += (m <= 2);
-    g_tm_buf.tm_year = static_cast<int>(y - 1900);
-    g_tm_buf.tm_mon  = static_cast<int>(m - 1);
-    g_tm_buf.tm_mday = static_cast<int>(d);
-    g_tm_buf.tm_yday = static_cast<int>(doy);
-    g_tm_buf.tm_isdst = 0;
-    return &g_tm_buf;
-}
-
-struct tm* gmtime_r(const time_t* timep, struct tm* result) {
-    struct tm* r = gmtime(timep);
-    if (result && r) *result = *r;
-    return result;
-}
-
-struct tm* localtime(const time_t* timep) { return gmtime(timep); }
-struct tm* localtime_r(const time_t* timep, struct tm* result) { return gmtime_r(timep, result); }
-
-size_t strftime(char* s, size_t max, const char* format, const struct tm* tm) {
-    if (!s || max == 0 || !format || !tm) return 0;
-    const int n = snprintf(s, max, "%04d-%02d-%02d %02d:%02d:%02d",
-                           tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
-                           tm->tm_hour, tm->tm_min, tm->tm_sec);
-    return (n > 0) ? (static_cast<size_t>(n) < max ? static_cast<size_t>(n) : max - 1) : 0;
-}
-
 // POSIX misc
 int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* /*exceptfds*/, struct timeval* timeout) {
     struct pollfd pfds[FD_SETSIZE]{};
@@ -620,6 +574,114 @@ __attribute__((naked)) void longjmp(jmp_buf /*env*/, int /*val*/) {
         "movq 40(%%rdi), %%r15\n"
         "movq 48(%%rdi), %%rsp\n"
         "jmp *56(%%rdi)\n" ::: "memory");
+}
+#elif defined(__aarch64__)
+// Save the AAPCS64 nonvolatile registers, including the low 64 bits of v8-v15.
+__attribute__((naked)) int setjmp(jmp_buf /*env*/) {
+    __asm__ volatile(R"(
+        stp x19, x20, [x0, #0]
+        stp x21, x22, [x0, #16]
+        stp x23, x24, [x0, #32]
+        stp x25, x26, [x0, #48]
+        stp x27, x28, [x0, #64]
+        stp x29, x30, [x0, #80]
+        stp d8,  d9,  [x0, #96]
+        stp d10, d11, [x0, #112]
+        stp d12, d13, [x0, #128]
+        stp d14, d15, [x0, #144]
+        mov x2, sp
+        str x2, [x0, #160]
+        mov w0, wzr
+        ret
+    )");
+}
+
+__attribute__((naked)) void longjmp(jmp_buf /*env*/, int /*val*/) {
+    __asm__ volatile(R"(
+        ldp x19, x20, [x0, #0]
+        ldp x21, x22, [x0, #16]
+        ldp x23, x24, [x0, #32]
+        ldp x25, x26, [x0, #48]
+        ldp x27, x28, [x0, #64]
+        ldp x29, x30, [x0, #80]
+        ldp d8,  d9,  [x0, #96]
+        ldp d10, d11, [x0, #112]
+        ldp d12, d13, [x0, #128]
+        ldp d14, d15, [x0, #144]
+        ldr x2, [x0, #160]
+        mov sp, x2
+        cmp w1, #0
+        csinc w0, w1, wzr, ne
+        ret
+    )");
+}
+#elif defined(__riscv) && __riscv_xlen == 64
+// krnl user space uses the RV64 LP64D ABI.
+__attribute__((naked)) int setjmp(jmp_buf /*env*/) {
+    __asm__ volatile(R"(
+        sd ra,     0(a0)
+        sd sp,     8(a0)
+        sd s0,    16(a0)
+        sd s1,    24(a0)
+        sd s2,    32(a0)
+        sd s3,    40(a0)
+        sd s4,    48(a0)
+        sd s5,    56(a0)
+        sd s6,    64(a0)
+        sd s7,    72(a0)
+        sd s8,    80(a0)
+        sd s9,    88(a0)
+        sd s10,   96(a0)
+        sd s11,  104(a0)
+        fsd fs0, 112(a0)
+        fsd fs1, 120(a0)
+        fsd fs2, 128(a0)
+        fsd fs3, 136(a0)
+        fsd fs4, 144(a0)
+        fsd fs5, 152(a0)
+        fsd fs6, 160(a0)
+        fsd fs7, 168(a0)
+        fsd fs8, 176(a0)
+        fsd fs9, 184(a0)
+        fsd fs10,192(a0)
+        fsd fs11,200(a0)
+        li a0, 0
+        ret
+    )");
+}
+
+__attribute__((naked)) void longjmp(jmp_buf /*env*/, int /*val*/) {
+    __asm__ volatile(R"(
+        ld ra,     0(a0)
+        ld sp,     8(a0)
+        ld s0,    16(a0)
+        ld s1,    24(a0)
+        ld s2,    32(a0)
+        ld s3,    40(a0)
+        ld s4,    48(a0)
+        ld s5,    56(a0)
+        ld s6,    64(a0)
+        ld s7,    72(a0)
+        ld s8,    80(a0)
+        ld s9,    88(a0)
+        ld s10,   96(a0)
+        ld s11,  104(a0)
+        fld fs0, 112(a0)
+        fld fs1, 120(a0)
+        fld fs2, 128(a0)
+        fld fs3, 136(a0)
+        fld fs4, 144(a0)
+        fld fs5, 152(a0)
+        fld fs6, 160(a0)
+        fld fs7, 168(a0)
+        fld fs8, 176(a0)
+        fld fs9, 184(a0)
+        fld fs10,192(a0)
+        fld fs11,200(a0)
+        seqz a0, a1
+        addw a0, a0, a1
+        ret
+    )");
 }
 #else
 int setjmp(jmp_buf /*env*/) { return 0; }
