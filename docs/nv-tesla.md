@@ -122,8 +122,9 @@ handle, SRCCOPY, no clip, no colour key, safe overlap, COND ALWAYS. Surfaces are
   non-overlapping bands with `SERIALIZE` in between.
 - `hw_blit_mono1bpp`: SIFC with `BITMAP_ENABLE` (I1, MSB first, rows padded to a byte, `WRITE_BIT0` for the
   background), the bitmap streamed as non-incrementing `SIFC_DATA` words, 1792 per header. No available
-  reference states the byte order of a bitmap data word: `accel_init` expands a 13x3 pattern whose rows
-  straddle data words into scratch VRAM for both orders and keeps the one that matches the CPU expansion
+  reference states the byte order of a bitmap data word: `accel_init` expands a 13x3 pattern, 3-byte rows that
+  straddle data words, a 24x16 run at an odd x and one 8x16 glyph, submitted back to back, into scratch VRAM
+  for both orders and keeps the one that matches the CPU expansion
   (`Device::sifc_order`). If neither matches, the hook stays unset and gpu-srv expands glyphs in software.
 - `hw_wait_idle`: fence round trip, then `0x400700 == 0`.
 - Lost channel: a fence that does not signal within 2 s (also at a ring wrap) marks the channel lost,

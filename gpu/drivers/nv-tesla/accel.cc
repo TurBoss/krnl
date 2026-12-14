@@ -146,31 +146,44 @@ bool hw_blit_mono1bpp(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, 
     return sifc_mono(d, d.sifc_order, vram, pitch_px, x, y, w, h, fg, bg, bits);
 }
 
-// Expands a 13x3 pattern (2 bytes per row, so rows straddle data words) into scratch VRAM and compares it with
-// the CPU expansion for each byte order: no available documentation states the byte order of a data word.
+// No available documentation states the byte order of a bitmap data word: three expansions submitted back to
+// back (2-byte rows, 3-byte rows straddling words at an odd x, one 8x16 glyph) are compared with the CPU.
 void sifc_measure(Device& d) {
-    constexpr uint32_t kW = 13, kH = 3, kPitch = 16;
-    static constexpr uint8_t kBits[kH * 2] = {0xa5, 0x38, 0x0f, 0xf0, 0xc3, 0x50};
-    d.sifc_order = 0;
-    const Mem m = d.alloc(d.cpu_heap, 4096);
-    if (!m.size) return;
+    struct Shape {
+        uint32_t x, y, w, h;
+    };
+    static constexpr Shape kShapes[] = {{1, 0, 13, 3}, {37, 0, 24, 16}, {16, 0, 8, 16}};
+    constexpr uint32_t kPitch = 64, kBytes = 48; // largest bitmap: 3 x 16 bytes
     static constexpr uint8_t kOrders[] = {kOrderLe, kOrderBe};
+    d.sifc_order = 0;
+    const Mem m = d.alloc(d.cpu_heap, kPitch * 16 * 4);
+    if (!m.size) return;
+    uint8_t bits[kBytes];
+    for (uint32_t i = 0; i < kBytes; ++i) bits[i] = static_cast<uint8_t>(i * 0x9d + 0x35);
+    uint32_t bad_shape = 0, bad_r = 0, bad_c = 0, bad_px = 0;
     for (const uint8_t order : kOrders) {
         d.vfill(m, 0x5a5a5a5a);
-        if (!sifc_mono(d, order, m.vram, kPitch, 1, 0, kW, kH, 0x00ffffff, 0x00000000, kBits)) return;
+        for (const Shape& s : kShapes)
+            if (!sifc_mono(d, order, m.vram, kPitch, s.x, s.y, s.w, s.h, 0x00ffffff, 0x00000000, bits)) return;
         hw_wait_idle(&d.base);
-        bool same = true;
-        for (uint32_t r = 0; r < kH && same; ++r)
-            for (uint32_t c = 0; c < kW && same; ++c) {
-                const bool on = kBits[r * 2 + (c >> 3)] & (0x80 >> (c & 7));
-                same = (d.vrd32(m.vram + (r * kPitch + 1 + c) * 4) & 0x00ffffff) == (on ? 0x00ffffffu : 0u);
-            }
-        if (same && (d.vrd32(m.vram) & 0x00ffffff) == 0x5a5a5a) {
+        bool same = (d.vrd32(m.vram) & 0x00ffffff) == 0x5a5a5a;
+        for (uint32_t k = 0; k < 3 && same; ++k) {
+            const Shape& s = kShapes[k];
+            const uint32_t stride = (s.w + 7) / 8;
+            for (uint32_t r = 0; r < s.h && same; ++r)
+                for (uint32_t c = 0; c < s.w && same; ++c) {
+                    const uint32_t px = d.vrd32(m.vram + ((s.y + r) * kPitch + s.x + c) * 4) & 0x00ffffff;
+                    same = px == ((bits[r * stride + (c >> 3)] & (0x80 >> (c & 7))) ? 0x00ffffffu : 0u);
+                    if (!same) bad_shape = k, bad_r = r, bad_c = c, bad_px = px;
+                }
+        }
+        if (same) {
             d.sifc_order = order;
             return;
         }
     }
-    d.log("accel: SIFC bitmap expansion does not match either byte order, mono expansion stays in software");
+    d.log("accel: SIFC expansion differs from the CPU in shape ", bad_shape, " row/col ", bad_r << 16 | bad_c);
+    d.log("accel: mono expansion stays in software; last pixel read ", bad_px);
 }
 
 } // namespace
