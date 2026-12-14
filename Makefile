@@ -274,7 +274,7 @@ RIVR_TOOLS := \
 	seq sh shasum sleep sort split ssh sshd stat strings sync tac tail tar tee telnet \
 	test top touch tr tree true tsort umount uname unexpand uniq unzip vi wc xargs xxd yes
 KRNL_RIVR_TOOLS := cryptotest httpget nslookup ping tftp vmmtest httpsget aplay
-EXT2_CXX_TOOLS := dmesg env fetch httpd ifconfig lspci
+EXT2_CXX_TOOLS := dmesg env fetch httpd ifconfig lspci sensors
 
 EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
@@ -784,6 +784,18 @@ $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%
 $(RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
+
+# Bus-neutral hardware-monitoring core (provider registry, /dev/hwmon text format)
+HWMON_OBJS := $(USER_DIR)/hwmon_core.o
+
+$(USER_DIR)/hwmon_core.o: hwmon/core/hwmon.cc hwmon/core/hwmon.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $@
+
+$(USER_DIR)/ext2_sensors.elf: user/ext2bin/sensors.cc hwmon/core/hwmon.h $(HWMON_OBJS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/ext2_sensors.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_sensors.o $(HWMON_OBJS) $(LIBC_LIB)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
