@@ -309,12 +309,12 @@ enum class FdKind : uint8_t {
     kProcCpuinfo = 28,// Virtual /proc/cpuinfo (arch, platform, CPUs, page_size, acpi)
     kDevPower    = 29,// Virtual /dev/power (write "poweroff" or "reboot")
     kProcRtc     = 30,// Virtual /proc/rtc (read/write Unix epoch wall-clock seconds)
-    kProcLoadAvg = 32, // /proc/loadavg, one-, five- and fifteen-minute averages
     kProcCmdline = 31,// Virtual /proc/cmdline (bootloader kernel command line)
     kProcPerf    = 32,// Virtual /proc/perf (kernel & per-task syscall/IPC/IRQ/PC profiler)
     kDevDt       = 33,// Virtual /dev/dt (Flattened Device Tree node listing)
     kDevIsa      = 34,// Virtual /dev/isa (ISA & ISAPnP 1.0a bus enumeration)
     kProcCpuTopo = 35,// Virtual /proc/cputopo (per-CPU package/die/core/thread ids)
+    kProcLoadAvg = 36,// Virtual /proc/loadavg (one-, five- and fifteen-minute averages)
 };
 
 struct PciDevice {
@@ -2574,9 +2574,10 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     // On SMP an exiting disk program can race cons-srv on the same UART.
     // Keep its inline write completion, but let the terminal drain before
     // resuming the caller. Pipes and redirected output do not use this path.
-    const bool wait_reply = (sqe.flags & abi::kSqeFlagWaitReply) != 0;
+    // A resize has no payload to complete early; its status is the server's reply.
+    const bool wait_reply = resize || (sqe.flags & abi::kSqeFlagWaitReply) != 0;
     const bool drain_console = t->reserve_stdio && svc.owner_task_idx != current_idx_ref() && svc.terminal;
-    if (resize || wait_reply || drain_console) {
+    if (wait_reply || drain_console) {
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
