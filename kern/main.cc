@@ -2,11 +2,14 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/isa.h"
 #include "abi/pci.h"
 #include "abi/ring.h"
 #include "abi/syscall.h"
 #include "elf.h"
+#include "hal/fdt.h"
 #include "hal/hal.h"
+#include "isapnp.h"
 #include "pmm.h"
 #include "spinlock.h"
 #include "string.h"
@@ -241,6 +244,8 @@ enum class FdKind : uint8_t {
     kProcRtc     = 30,// Virtual /proc/rtc (read/write Unix epoch wall-clock seconds)
     kProcCmdline = 31,// Virtual /proc/cmdline (bootloader kernel command line)
     kProcPerf    = 32,// Virtual /proc/perf (kernel & per-task syscall/IPC/IRQ/PC profiler)
+    kDevDt       = 33,// Virtual /dev/dt (Flattened Device Tree node listing)
+    kDevIsa      = 34,// Virtual /dev/isa (ISA & ISAPnP 1.0a bus enumeration)
 };
 
 struct PciDevice {
@@ -500,6 +505,92 @@ void enumerate_pci_bus_num(uint8_t bus) {
 void enumerate_pci_bus() {
     g_pci_dev_count = 0;
     enumerate_pci_bus_num(0);
+}
+
+// Flattened Device Tree (FDT) discovered platform devices and dynamic /dev/dt text.
+struct DtBusDev {
+    char     compat[32];
+    uint64_t reg_addr;
+    uint64_t reg_size;
+    uint32_t irq;
+};
+
+constexpr size_t kMaxDtBusDevs = 32;
+DtBusDev g_dt_bus_devs[kMaxDtBusDevs];
+size_t   g_dt_bus_dev_count = 0;
+uint32_t g_dt_node_count    = 0;
+char*    g_dt_text          = nullptr;
+size_t   g_dt_text_len      = 0;
+
+// ISA & ISAPnP 1.0a discovered devices.
+abi::IsaDevice g_isa_devs[kern::isa::kMaxIsaDevices];
+size_t         g_isa_dev_count  = 0;
+uint16_t       g_isapnp_rd_port = 0;
+
+void enumerate_device_tree() {
+    g_dt_bus_dev_count = 0;
+    g_dt_node_count = 0;
+    g_dt_text = nullptr;
+    g_dt_text_len = 0;
+
+    if (!g_boot || g_boot->platform_blob == 0) return;
+
+    hal::fdt::FdtView fdt;
+    if (!hal::fdt::FdtView::parse(static_cast<uintptr_t>(g_boot->platform_blob), fdt)) {
+        return;
+    }
+
+    kern::String out;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        ++g_dt_node_count;
+        const char* compat = n.first_compatible();
+        uint64_t reg_addr = 0, reg_size = 0;
+        const bool has_reg = n.get_reg(0, reg_addr, reg_size);
+        uint32_t irq = 0;
+        const bool has_irq = n.first_irq(irq);
+
+        if (compat || has_reg || n.depth <= 1) {
+            out.fmt("%s compat=%s", n.path, compat ? compat : "-");
+            if (has_reg) {
+                out.fmt(" reg=0x%llx(+0x%llx)",
+                        static_cast<unsigned long long>(reg_addr),
+                        static_cast<unsigned long long>(reg_size));
+            }
+            if (has_irq) {
+                out.fmt(" irq=%u", irq);
+            }
+            out.fmt(" status=%s\n", n.status_str());
+        }
+
+        // Register enabled platform devices with compatible + reg in /dev/bus.
+        if (n.is_okay() && compat && has_reg && reg_addr != 0 &&
+            g_dt_bus_dev_count < kMaxDtBusDevs &&
+            !(n.device_type && (hal::fdt::detail::str_eq(n.device_type, "memory") ||
+                                hal::fdt::detail::str_eq(n.device_type, "cpu")))) {
+            DtBusDev& d = g_dt_bus_devs[g_dt_bus_dev_count++];
+            size_t k = 0;
+            while (k + 1 < sizeof(d.compat) && compat[k] != '\0') {
+                d.compat[k] = compat[k];
+                ++k;
+            }
+            d.compat[k] = '\0';
+            d.reg_addr = reg_addr;
+            d.reg_size = reg_size;
+            d.irq      = has_irq ? irq : 0u;
+        }
+    });
+
+    if (!out.empty()) {
+        const size_t pages = (out.size() + 1u + 4095u) / 4096u;
+        const hal::PhysAddr pa = g_pmm.alloc_contiguous(pages);
+        if (pa != 0) {
+            const uintptr_t direct_base = g_boot->phys_map_base;
+            g_dt_text = reinterpret_cast<char*>(static_cast<uintptr_t>(pa) + direct_base);
+            for (size_t i = 0; i < out.size(); ++i) g_dt_text[i] = out[i];
+            g_dt_text[out.size()] = '\0';
+            g_dt_text_len = out.size();
+        }
+    }
 }
 
 struct FdEntry {
@@ -1525,6 +1616,12 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/dev/acpi")) {
         return alloc_fd(t, FdKind::kDevAcpi, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/dt")) {
+        return alloc_fd(t, FdKind::kDevDt, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/isa")) {
+        return alloc_fd(t, FdKind::kDevIsa, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/dev/null")) {
         return alloc_fd(t, FdKind::kDevNull, 0, sqe.op_flags);
     }
@@ -2345,6 +2442,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
             }
         }
+        for (size_t i = 0; i < g_dt_bus_dev_count; ++i) {
+            const DtBusDev& d = g_dt_bus_devs[i];
+            out.fmt(" dt:%s(mmio=0x%llx,size=0x%llx",
+                    d.compat,
+                    static_cast<unsigned long long>(d.reg_addr),
+                    static_cast<unsigned long long>(d.reg_size));
+            if (d.irq != 0) out.fmt(",irq=%u", d.irq);
+            out += ')';
+        }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevKlog) {
@@ -2599,6 +2705,40 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kDevDt) {
+        if (g_dt_text && g_dt_text_len > 0) {
+            return emit_read_result(sqe, g_dt_text, g_dt_text_len);
+        }
+        static constexpr char kNone[] = "none\n";
+        return emit_read_result(sqe, kNone, sizeof(kNone) - 1);
+    }
+    if (fd.kind == FdKind::kDevIsa) {
+        kern::String out;
+        if (g_isa_dev_count == 0) {
+            out += "none\n";
+        } else {
+            for (size_t i = 0; i < g_isa_dev_count; ++i) {
+                const abi::IsaDevice& d = g_isa_devs[i];
+                out.fmt("isa%u csn=%u id=%s",
+                        static_cast<unsigned>(i),
+                        static_cast<unsigned>(d.csn),
+                        d.pnp_id[0] ? d.pnp_id : "PNP0000");
+                if (d.io_base != 0) {
+                    out.fmt(" io=0x%x/%u", static_cast<unsigned>(d.io_base), static_cast<unsigned>(d.io_len));
+                }
+                if (d.mem_len != 0) {
+                    out.fmt(" mem=0x%x/0x%x", static_cast<unsigned>(d.mem_base), static_cast<unsigned>(d.mem_len));
+                }
+                out.fmt(" irq=%u", static_cast<unsigned>(d.irq));
+                if (d.dma != abi::kIsaNoDma) {
+                    out.fmt(" dma=%u", static_cast<unsigned>(d.dma));
+                }
+                if (d.is_pnp) out += " pnp=1";
+                out.fmt(" name=%s\n", d.name[0] ? d.name : abi::isa_pnp_device_name(d.pnp_id));
+            }
+        }
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
     if (fd.kind == FdKind::kDevPci) {
         kern::String out;
         if (g_pci_dev_count == 0) {
@@ -2771,7 +2911,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             if (!out.empty()) out += ' ';
-            out += "ticks time bus klog rtc pci acpi null zero";
+            out += "ticks time bus klog rtc pci acpi dt isa null zero";
             if (abi::atomic_load_acq(&g_core1_online) != 0) out += " remote";
         } else if (fd.server_fid == 3) { // /net
             list_svc_prefix("/net", 4);
@@ -7648,6 +7788,24 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     kern::String::set_allocator(&g_pmm, 0);
 #endif
     enumerate_pci_bus();
+    enumerate_device_tree();
+    g_isa_dev_count = kern::isa::enumerate_isa_bus(g_isa_devs, kern::isa::kMaxIsaDevices, &g_isapnp_rd_port);
+    if (g_dt_node_count > 0) {
+        kwrite("[kern] fdt: nodes=");
+        kwrite_uint(g_dt_node_count);
+        kwrite(" devs=");
+        kwrite_uint(g_dt_bus_dev_count);
+        kwrite("\n");
+    }
+    if (g_isa_dev_count > 0) {
+        kwrite("[kern] isa: devices=");
+        kwrite_uint(g_isa_dev_count);
+        if (g_isapnp_rd_port != 0) {
+            kwrite(" isapnp_rd=");
+            kwrite_hex(g_isapnp_rd_port);
+        }
+        kwrite("\n");
+    }
     kwrite("[kern] pmm: regions=");
     kwrite_uint(boot.mem_region_count);
     kwrite(" usable_kib=");

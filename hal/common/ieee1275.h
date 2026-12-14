@@ -12,6 +12,129 @@
 
 namespace hal::ieee1275 {
 
+// ---------------------------------------------------------------------------
+// IEEE 1275 Open Firmware Client Interface (ppc, ppc64, sparc64)
+// ---------------------------------------------------------------------------
+#if defined(__sparc__)
+using OfCell = uint64_t;
+#else
+using OfCell = uint32_t;
+#endif
+
+using OfPhandle = int32_t;
+using OfEntry   = int (*)(void*);
+
+inline constexpr OfPhandle kOfInvalidPhandle = -1;
+
+namespace detail {
+
+template <size_t N>
+struct OfCallArgs {
+    OfCell service;
+    OfCell nargs;
+    OfCell nret;
+    OfCell args[N];
+};
+
+inline OfCell ptr_to_cell(const void* p) {
+    return static_cast<OfCell>(reinterpret_cast<uintptr_t>(p));
+}
+
+} // namespace detail
+
+inline OfPhandle of_finddevice(OfEntry entry, const char* path) {
+    if (!entry || !path) return kOfInvalidPhandle;
+    detail::OfCallArgs<2> a{};
+    a.service = detail::ptr_to_cell("finddevice");
+    a.nargs   = 1;
+    a.nret    = 1;
+    a.args[0] = detail::ptr_to_cell(path);
+    a.args[1] = static_cast<OfCell>(kOfInvalidPhandle);
+    if (entry(&a) != 0) return kOfInvalidPhandle;
+    return static_cast<OfPhandle>(a.args[1]);
+}
+
+inline OfPhandle of_peer(OfEntry entry, OfPhandle node) {
+    if (!entry) return kOfInvalidPhandle;
+    detail::OfCallArgs<2> a{};
+    a.service = detail::ptr_to_cell("peer");
+    a.nargs   = 1;
+    a.nret    = 1;
+    a.args[0] = static_cast<OfCell>(node);
+    a.args[1] = 0;
+    if (entry(&a) != 0) return kOfInvalidPhandle;
+    return static_cast<OfPhandle>(a.args[1]);
+}
+
+inline OfPhandle of_child(OfEntry entry, OfPhandle node) {
+    if (!entry) return kOfInvalidPhandle;
+    detail::OfCallArgs<2> a{};
+    a.service = detail::ptr_to_cell("child");
+    a.nargs   = 1;
+    a.nret    = 1;
+    a.args[0] = static_cast<OfCell>(node);
+    a.args[1] = 0;
+    if (entry(&a) != 0) return kOfInvalidPhandle;
+    return static_cast<OfPhandle>(a.args[1]);
+}
+
+inline OfPhandle of_parent(OfEntry entry, OfPhandle node) {
+    if (!entry) return kOfInvalidPhandle;
+    detail::OfCallArgs<2> a{};
+    a.service = detail::ptr_to_cell("parent");
+    a.nargs   = 1;
+    a.nret    = 1;
+    a.args[0] = static_cast<OfCell>(node);
+    a.args[1] = 0;
+    if (entry(&a) != 0) return kOfInvalidPhandle;
+    return static_cast<OfPhandle>(a.args[1]);
+}
+
+inline int32_t of_getproplen(OfEntry entry, OfPhandle node, const char* prop) {
+    if (!entry || !prop) return -1;
+    detail::OfCallArgs<3> a{};
+    a.service = detail::ptr_to_cell("getproplen");
+    a.nargs   = 2;
+    a.nret    = 1;
+    a.args[0] = static_cast<OfCell>(node);
+    a.args[1] = detail::ptr_to_cell(prop);
+    a.args[2] = static_cast<OfCell>(-1);
+    if (entry(&a) != 0) return -1;
+    return static_cast<int32_t>(a.args[2]);
+}
+
+inline int32_t of_getprop(OfEntry entry, OfPhandle node, const char* prop,
+                          void* buf, uint32_t buflen) {
+    if (!entry || !prop || (!buf && buflen != 0)) return -1;
+    detail::OfCallArgs<5> a{};
+    a.service = detail::ptr_to_cell("getprop");
+    a.nargs   = 4;
+    a.nret    = 1;
+    a.args[0] = static_cast<OfCell>(node);
+    a.args[1] = detail::ptr_to_cell(prop);
+    a.args[2] = detail::ptr_to_cell(buf);
+    a.args[3] = static_cast<OfCell>(buflen);
+    a.args[4] = static_cast<OfCell>(-1);
+    if (entry(&a) != 0) return -1;
+    return static_cast<int32_t>(a.args[4]);
+}
+
+inline int32_t of_package_to_path(OfEntry entry, OfPhandle node,
+                                  char* buf, uint32_t buflen) {
+    if (!entry || !buf || buflen == 0) return -1;
+    detail::OfCallArgs<4> a{};
+    a.service = detail::ptr_to_cell("package-to-path");
+    a.nargs   = 3;
+    a.nret    = 1;
+    a.args[0] = static_cast<OfCell>(node);
+    a.args[1] = detail::ptr_to_cell(buf);
+    a.args[2] = static_cast<OfCell>(buflen);
+    a.args[3] = static_cast<OfCell>(-1);
+    if (entry(&a) != 0) return -1;
+    return static_cast<int32_t>(a.args[3]);
+}
+
+#if defined(__powerpc__) || defined(__powerpc64__)
 // PowerMac mac99 KeyLargo ESCC Z8530 serial (Channel A) & CUDA VIA1 bases.
 inline constexpr uintptr_t kEsccPage = 0x80013000u;
 inline constexpr uintptr_t kEsccCtrl = kEsccPage + 0x20u;
@@ -127,5 +250,6 @@ inline void probe_uninorth_virtio(hal::PhysAddr* blk_mmio_phys, hal::PhysAddr* n
 
 [[noreturn]] inline void shutdown() { cuda_command(0x0Au); }
 [[noreturn]] inline void reboot()   { cuda_command(0x11u); }
+#endif // defined(__powerpc__) || defined(__powerpc64__)
 
 } // namespace hal::ieee1275

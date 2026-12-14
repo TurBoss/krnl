@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "hal/fdt.h"
 #include "abi/endian.h"
 #include "../../common/boot_mods.h"
 
@@ -56,6 +57,11 @@ constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process 
 constexpr size_t    kMaxAspaces = 16;
 
 uint32_t g_cpu_count = 1;
+uintptr_t g_uart_base = kUartBase;
+uint32_t g_uart_irq = kUartIrq;
+uintptr_t g_plic_base = kPlicBase;
+uintptr_t g_ecam_base = 0x30000000ULL;
+uintptr_t g_virtio_mmio_base = 0x10001000ULL;
 hal::CpuId g_boot_hart = 0;
 uint64_t g_kernel_satp = 0;
 
@@ -76,17 +82,17 @@ hal::BootModule g_boot_modules[hal::kMaxBootModules];
 bool irq_enable(hal::IrqId irq) {
     if (irq == 0 || irq >= 64) return false;
     const uintptr_t ctx = 2u * g_boot_hart + 1u;
-    *reinterpret_cast<volatile uint32_t*>(kPlicBase + irq * 4) = 1;
-    volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
+    *reinterpret_cast<volatile uint32_t*>(g_plic_base + irq * 4) = 1;
+    volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
     *en |= (1u << (irq % 32));
-    *reinterpret_cast<volatile uint32_t*>(kPlicBase + 0x200000 + ctx * 0x1000) = 0;
+    *reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x200000 + ctx * 0x1000) = 0;
     asm volatile("csrs sie, %0" : : "r"(kSieSeie));
     return true;
 }
 
 hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
     for (uint32_t i = 0; i < 8; ++i) {
-        const uintptr_t base = 0x10001000ULL + static_cast<uintptr_t>(i) * 0x1000ULL;
+        const uintptr_t base = g_virtio_mmio_base + static_cast<uintptr_t>(i) * 0x1000ULL;
         const uint32_t magic = *reinterpret_cast<volatile uint32_t*>(base + 0x00);
         const uint32_t dev_id = *reinterpret_cast<volatile uint32_t*>(base + 0x08);
         if (magic == 0x74726976u && dev_id == want_dev_id) {
@@ -102,84 +108,57 @@ inline hal::CpuId current_cpu_id() {
     return static_cast<hal::CpuId>(tp_val);
 }
 
-using abi::bswap32;
-inline uint64_t read_be64(const uint8_t* p) { return abi::rd_be64(p); }
-
-bool cstr_starts_with(const char* s, const char* prefix) {
-    while (*prefix) {
-        if (*s++ != *prefix++) return false;
-    }
-    return true;
-}
-
-bool cstr_eq(const char* a, const char* b) {
-    while (*a && *b) {
-        if (*a++ != *b++) return false;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 void discover_dtb(uintptr_t dtb_addr) {
     g_mem_region_count = 0;
     const uintptr_t reserved_end = 0x80A00000;
 
-    if (dtb_addr != 0) {
-        const auto* hdr = reinterpret_cast<const uint32_t*>(dtb_addr);
-        if (bswap32(hdr[0]) == 0xd00dfeedU) {
-            const uint32_t off_struct = bswap32(hdr[2]), off_strings = bswap32(hdr[3]);
-            const auto* p = reinterpret_cast<const uint32_t*>(dtb_addr + off_struct);
-            const char* strings = reinterpret_cast<const char*>(dtb_addr + off_strings);
-
-            bool in_memory_node = false, in_cpus_node = false;
-            uint32_t dtb_cpus = 0;
-            int depth = 0;
-            for (;;) {
-                const uint32_t token = bswap32(*p++);
-                if (token == 1) {
-                    const char* name = reinterpret_cast<const char*>(p);
-                    if (depth == 1 && cstr_starts_with(name, "memory")) {
-                        in_memory_node = true;
-                    } else if (depth == 1 && cstr_eq(name, "cpus")) {
-                        in_cpus_node = true;
-                    } else if (depth == 2 && in_cpus_node && cstr_starts_with(name, "cpu@")) {
-                        ++dtb_cpus;
+    hal::fdt::FdtView fdt;
+    if (hal::fdt::FdtView::parse(dtb_addr, fdt)) {
+        uint32_t dtb_cpus = 0;
+        bool found_virtio = false;
+        fdt.walk([&](const hal::fdt::Node& n) {
+            if (!n.is_okay()) return;
+            if ((n.device_type && hal::fdt::detail::str_eq(n.device_type, "memory")) ||
+                (n.depth == 1 && hal::fdt::detail::str_starts_with(n.name, "memory"))) {
+                for (size_t i = 0; i < n.reg_count(); ++i) {
+                    uint64_t base = 0, size = 0;
+                    if (!n.get_reg(i, base, size) || size == 0) continue;
+                    const uint64_t end = base + size;
+                    if (end > reserved_end && g_mem_region_count < hal::kMaxMemRegions) {
+                        const uint64_t usable_base = base < reserved_end ? reserved_end : base;
+                        g_mem_regions[g_mem_region_count++] = hal::MemRegion{
+                            .base = usable_base,
+                            .size = end - usable_base,
+                            .kind = hal::kMemUsable,
+                            .reserved = 0,
+                        };
                     }
-                    ++depth;
-                    size_t len = 0;
-                    while (name[len] != '\0') ++len;
-                    p += (len + 4) / 4;
-                } else if (token == 2) {
-                    --depth;
-                    if (depth <= 1) {
-                        in_memory_node = false;
-                        in_cpus_node = false;
+                }
+            } else if ((n.device_type && hal::fdt::detail::str_eq(n.device_type, "cpu")) ||
+                       (n.depth == 2 && hal::fdt::detail::str_starts_with(n.path, "/cpus/cpu@"))) {
+                ++dtb_cpus;
+            } else if (n.has_compatible("ns16550a") || n.has_compatible("ns16550")) {
+                uint64_t addr = 0, sz = 0;
+                if (n.get_reg(0, addr, sz) && addr != 0) g_uart_base = static_cast<uintptr_t>(addr);
+                uint32_t irq = 0;
+                if (n.first_irq(irq) && irq != 0) g_uart_irq = irq;
+            } else if (n.has_compatible("riscv,plic0") || n.has_compatible("sifive,plic-1.0.0")) {
+                uint64_t addr = 0, sz = 0;
+                if (n.get_reg(0, addr, sz) && addr != 0) g_plic_base = static_cast<uintptr_t>(addr);
+            } else if (n.has_compatible("pci-host-ecam-generic")) {
+                uint64_t addr = 0, sz = 0;
+                if (n.get_reg(0, addr, sz) && addr != 0) g_ecam_base = static_cast<uintptr_t>(addr);
+            } else if (n.has_compatible("virtio,mmio")) {
+                uint64_t addr = 0, sz = 0;
+                if (n.get_reg(0, addr, sz) && addr != 0) {
+                    if (!found_virtio || static_cast<uintptr_t>(addr) < g_virtio_mmio_base) {
+                        g_virtio_mmio_base = static_cast<uintptr_t>(addr);
+                        found_virtio = true;
                     }
-                } else if (token == 3) {
-                    const uint32_t len = bswap32(*p++), nameoff = bswap32(*p++);
-                    const char* prop_name = strings + nameoff;
-                    if (in_memory_node && cstr_eq(prop_name, "reg") && len >= 16) {
-                        uint64_t base = read_be64(reinterpret_cast<const uint8_t*>(p));
-                        uint64_t size = read_be64(reinterpret_cast<const uint8_t*>(p) + 8);
-                        uint64_t end = base + size;
-                        if (end > reserved_end && g_mem_region_count < hal::kMaxMemRegions) {
-                            uint64_t usable_base = base < reserved_end ? reserved_end : base;
-                            g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-                                .base = usable_base,
-                                .size = end - usable_base,
-                                .kind = hal::kMemUsable,
-                                .reserved = 0,
-                            };
-                        }
-                    }
-                    p += (len + 3) / 4;
-                } else if (token == 4) {
-                    continue;
-                } else {
-                    break;
                 }
             }
-            if (dtb_cpus > 0) g_cpu_count = dtb_cpus;
-        }
+        });
+        if (dtb_cpus > 0) g_cpu_count = dtb_cpus;
     }
 
     if (g_mem_region_count == 0) {
@@ -567,12 +546,9 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
                             trap_sp, g_current_task[cpu]->a0);
 }
 
-// QEMU riscv64 virt PCIe ECAM base (identity-mapped in g_kern_l2[0] [0, 1 GiB)).
-constexpr uintptr_t kPciEcamBase = 0x30000000ULL;
-
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
     if (bus >= 16 || slot >= 32 || func >= 8) return 0xFFFFFFFFu;
-    const uintptr_t addr = kPciEcamBase | (static_cast<uintptr_t>(bus) << 20) |
+    const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
                            (static_cast<uintptr_t>(offset) & 0xFCu);
@@ -581,7 +557,7 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
     if (bus >= 16 || slot >= 32 || func >= 8) return;
-    const uintptr_t addr = kPciEcamBase | (static_cast<uintptr_t>(bus) << 20) |
+    const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
                            (static_cast<uintptr_t>(offset) & 0xFCu);
@@ -791,9 +767,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .cpu_count = g_cpu_count,
         .console_kind = 1, // kConsole16550Mmio
         .console_io_port = 0,
-        .console_irq = kUartIrq,
+        .console_irq = g_uart_irq,
         .reserved_pad = 0,
-        .console_phys = kUartBase,
+        .console_phys = g_uart_base,
         .blk_mmio_phys = blk_phys,
         .net_mmio_phys = net_phys,
         .blk_io_port = 0,
