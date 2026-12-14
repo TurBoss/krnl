@@ -1,0 +1,325 @@
+# Intel Xe-LP discrete (DG1) driver: design notes
+
+Design notes for the krnl `intel-xe` driver (`gpu/drivers/intel-xe`). The DG1 has no option ROM with a GOP
+driver, so the driver performs a full display cold init.
+
+Citations point at the read-only reference trees:
+
+| Prefix | Tree |
+|---|---|
+| `D/` | Linux 7.2.10 `drivers/gpu/drm/i915/display` |
+| `L/` | Linux 7.2.10 `drivers/gpu/drm/i915` |
+| `XE/` | Linux 7.2.10 `drivers/gpu/drm/xe` |
+| `M/` | Mesa `src/intel` |
+
+This file started as `docs/intel-dg1.md` from the krnl-gpu-pipe worktree (requirements review). The sections
+below replace its phase plan.
+
+## Platform
+
+- **PCI IDs:** 8086:4905–4909 (`include/drm/intel/pciids.h:650-655`). 4905 is Iris Xe MAX, 4907 is SG1, 4908 is the desktop DG1.
+- **Configuration:** GEN12 + DGFX, graphics 12.10, display version 12. No LLC, local memory (LMEM), 47-bit PPGTT.
+- **Engines:** RCS0, BCS0, VCS0, VCS2, VECS0 (`L/i915_pci.c:631-671`).
+- **xe driver:** lists DG1 only behind force_probe (`XE/xe_pci.c:288-300`).
+- **Firmware** (present in `/lib/firmware/i915`, none loaded by this driver):
+
+  | Blob | Version | Needed for |
+  |---|---|---|
+  | `dg1_dmc_ver2_02.bin` | DMC 2.02 | Display DC states / runtime PM only (`D/intel_dmc.c:1373-1384`) |
+  | `dg1_guc_70.bin` | 70.49.4 | GuC submission only |
+  | `dg1_huc.bin` | 7.9.3 | Media only |
+
+- **Submission:** i915 defaults DG1 to GuC (`L/gt/uc/intel_uc.c:33-52`); `enable_guc=0` gives execlists
+  (`L/gt/intel_engine_cs.c:1496-1501`). krnl uses execlists, with no firmware.
+
+## Step 1: cold-init feasibility
+
+### (a) LMEM training and `GU_CNTL.LMEM_INIT`
+
+- **Who trains LMEM:** the card's boot firmware, not the host. i915 (`L/intel_uncore.c:2541-2551`) states:
+  "The boot firmware initializes local memory and assesses its health. If memory training fails, the punit
+  will have been instructed to keep the GT powered down". i915 then probes `GU_CNTL` 0x101010 bit 7
+  `LMEM_INIT` and fails with `-ENODEV` when it is clear.
+- xe does the same: `xe_device.c:718-730` (`assert_lmem_ready`).
+- **Ordering:** xe waits for pcode uncore init *before* that check, because "Until done, any MMIO or lmem
+  access from the driver will be blocked" (`XE/xe_device.c:790-818`).
+- **Host trigger:** none exists in i915, xe, or Mesa. No register, mailbox command or firmware interface
+  starts LMEM training from the host. The on-card SPI flash holds DESCRIPTOR, GSC, PADDING, OptionROM and
+  DAM regions (`XE/xe_nvm.c:28-34`). The GSC firmware runs from that flash at power-on, independent of the host.
+- **Result:** cold init of LMEM is **not** a driver task. When `LMEM_INIT` is clear, the card is unusable
+  for any driver.
+- **What the driver does:** logs the raw GSC HECI2 `FWSTS1`/`FWSTS2` (`0x259000 + 0xc40/0xc48`,
+  `L/i915_reg.h:271-299`) for diagnosis, and returns no FbDev, so gpu-srv falls back to another display.
+  The FWSTS bit meanings are firmware-defined and not documented in the references.
+- The survivability `BOOT_STATUS` (`PCODE_SCRATCH0` 0x138320) applies to BMG and later only
+  (`XE/xe_survivability_mode.c:377`); it is not used.
+- **Open question (outside the references, unverified):** desktop DG1 boards are reported to need specific
+  host BIOS support. Whether a given board/BIOS combination brings LMEM up must be checked on hardware
+  (see the bring-up checklist).
+
+### (b) pcode handshakes
+
+| Handshake | Mandatory | Source | Driver |
+|---|---|---|---|
+| Mailbox idle (`GEN6_PCODE_MAILBOX` 0x138124 bit 31 clear), then `DG1_PCODE_STATUS` (0x7e) request `DG1_UNCORE_GET_INIT_STATUS` (0) until reply bit 0 is set | **yes**, DGFX only. i915 probe fails without it (10 s budget, then 180 s) | `L/intel_pcode.c:210-243`, called at `L/i915_driver.c:446-457, 569` | `pcode_wait_init()`, 10 s |
+| `FORCEWAKE_MT` (0xa188) must not read all ones within 2 s | yes (MMIO sanity) | `L/intel_uncore.c:2501-2526` | `mmio_alive()` |
+| CDCLK change: `SKL_PCODE_CDCLK_CONTROL` (0x7) request `PREPARE` (0x3) until reply 1 (3 ms), then the voltage level | yes, for any CDCLK change | `D/intel_cdclk.c:1873-2310` | `cdclk_set()` |
+| WM latency: `GEN9_PCODE_READ_MEM_LATENCY` (0x6), data 0 / 1 for levels 0-3 / 4-7 | needed for correct watermarks | `D/skl_watermark.c:3274-3305` | `wm_read_latency()` |
+| SAGV block time: 0x23 | optional; failure means "SAGV not controlled" | `D/skl_watermark.c:106-133` | `wm_read_latency()` |
+| DRAM info (0xd) and QGV point masking (0xe) | optional for one pipe, see (c) | `D/intel_dram.c:681-757`, `D/intel_bw.c:182-208` | not implemented |
+
+The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0x138128 and `DATA1`
+0x13812c, write `MAILBOX = READY | cmd`, wait for `READY` to clear, and read the status from the low byte.
+
+### (c) Display without VBT and GOP
+
+- **VBT source:** i915 looks for a VBT in a firmware file, then the OpRegion, then **on DGFX the SPI flash through
+  MMIO**, then the PCI ROM (`D/intel_bios.c:3226-3249`). The SPI read needs no option ROM to run
+  (`D/intel_rom.c:32-66`, `D/intel_oprom_regs.h:7-13`):
+  1. Write `SPI_STATIC_REGIONS` (0x102090) & 0xff to `PRIMARY_SPI_REGIONID` (0x102084).
+  2. Take the base from `OROM_OFFSET` (0x1020c0) bits 20:16.
+  3. For each dword, write `PRIMARY_SPI_ADDRESS` (0x102080), then read `PRIMARY_SPI_TRIGGER` (0x102040).
+  4. Search the 2 MiB window for `$VBT`.
+
+  **Not implemented yet.** The driver does not depend on a VBT: outputs are found by probing.
+- **i915 behaviour with no VBT** (`D/intel_bios.c:3016-3070`, `2383-2425`):
+  - Port A becomes eDP only.
+  - TC1's fake child decodes as PORT_TC2.
+  - TC2 is dropped.
+
+  This is i915's choice for a missing VBT and is not usable for a desktop card. The krnl driver instead
+  probes every port.
+- **Port map** (`D/intel_display_device.c:1047-1057`, `D/intel_display.c:1817-1882`): all four PHYs are
+  combo PHYs.
+
+  | Port | PHY | Combo PHY base | DPLL pair | GMBUS pin | HPD pin | AUX channel |
+  |---|---|---|---|---|---|---|
+  | A (0) | A | 0x162000 | 0/1 | 1 | 0 | A |
+  | B (1) | B | 0x6c000 | 0/1 | 2 | 1 | B |
+  | TC1 (3) | C | 0x160000 | 2/3 | 3 | 2 | USBC1 |
+  | TC2 (4) | D | 0x161000 | 2/3 | 4 | 3 | USBC2 |
+
+  Sources for the defaults:
+  - GMBUS pin: `dg1_encoder_to_ddc_pin` = phy + 1 (`D/intel_hdmi.c:2942-2945`).
+  - GMBUS pins: `gmbus_pins_dg1` (`D/intel_gmbus.c:127-132`).
+  - AUX channel: `default_aux_ch` (`D/intel_dp_aux.c:855-864`).
+  - Power well indices equal the port number (`D/intel_display_regs.h:2426-2449`).
+- **Output detection** (`display.cc`):
+  1. Enable the port's AUX power well and read DPCD 0x000-0x00f. A non-zero revision and link rate mean
+     a DP sink; its EDID is read over I2C-over-AUX.
+  2. Otherwise read the EDID through GMBUS on the port's pin. An EDID with an HDMI vendor block means HDMI,
+     otherwise DVI.
+  3. HPD live state (`SDEISR`) is only logged, because the HPD inversion for DG1 (`SOUTH_CHICKEN1`) is
+     normally set from the VBT and the driver forces it on (`D/intel_hotplug_irq.c:882-903`).
+  4. The first port with a sink is driven, preferring one with a valid EDID.
+- **Cold init sequence** (`disp_core.cc`), following `icl_display_core_init`
+  (`D/intel_display_power.c:1654-1733`):
+  1. Check the fuses: `GU_CNTL_PROTECTED` bit 9 (display present) and `SKL_DFSM` bit 30 (pipe A fused off).
+  2. Write `PCH_RAWCLK_FREQ`.
+  3. Turn DC states off; no DMC is loaded.
+  4. Set `NDE_RSTWRN_OPT` bit 4 (PCH reset handshake).
+  5. Combo PHY init for PHY A-D (procmon tables).
+  6. Enable PW1 with the PG0/PG1 fuse waits.
+  7. Read the CDCLK reference from `DSSM`. Program the CDCLK PLL and `CDCLK_CTL` with the pcode handshake.
+  8. DBUF tracker and both slices.
+  9. `MBUS_ABOX0-2`.
+  10. `BW_BUDDY` disabled.
+  11. Wa_14011508470.
+  12. Enable PW2-PW5.
+  13. Take over BIOS power well requests.
+  14. Wa_14013723622 and Wa_14010480278.
+  15. Disable VGA.
+- **Modeset** (`modeset.cc`), following `hsw_crtc_enable` and `intel_ddi_enable` (`D/intel_display.c:1649-1735`,
+  `D/intel_ddi.c:2738-2900, 2980-3120, 3404-3557`):
+  1. CDCLK ≥ pixel rate / 2 (voltage level ≥ 2 above a 594 MHz port clock).
+  2. DPLL: WRPLL dividers for HDMI, table dividers for DP.
+  3. `DPCLKA` clock routing.
+  4. DDI IO power well.
+  5. `TRANS_CLK_SEL`.
+  6. DP only: `TRANS_DDI_FUNC_CTL` without enable, then link training.
+  7. `PIPESRC`, `PIPE_MISC`, DP M/N.
+  8. Transcoder timings and `TRANSCONF`.
+  9. Pipe scalers off.
+  10. `WM_LINETIME` and `PIPE_CHICKEN`.
+  11. `TRANS_DDI_FUNC_CTL` with enable, then `TRANSCONF` enable.
+  12. HDMI only: signal levels, lanes, `DDI_BUF_CTL`.
+  13. `PIPE_MBUS_DBOX_CTL`.
+- **Planes:**
+  - Universal plane 1 scans out XRGB8888 linear from the GGTT address of the framebuffer pool. The DDB is
+    split between the plane and a cursor reservation (32 blocks or the 256-wide cursor need).
+  - Watermarks use the i915 method1/method2 selection with the pcode latencies and WaWmMemoryReadLatency.
+  - Disabled levels copy the level below (Wa_14012656716).
+  - Level 0 uses the SAGV watermark (latency + block time) when it fits, as i915 does when SAGV may stay enabled.
+  - Transition watermarks stay off because IPC is not enabled.
+- **DP:** source rates 162-810 MHz for DG1 (`D/intel_dp.c:626-633`). The driver picks the lowest
+  rate × lanes with enough bandwidth (`drm_dp_bw_overhead`), then trains:
+  1. TPS1 clock recovery.
+  2. TPS2/3/4 channel equalization (`DisplayPort 1.4 §3.5.1.2`).
+  3. On failure, it moves to the next higher rate.
+- **HDMI:**
+  - TMDS is limited to 340 MHz, because SCDC scrambling is not implemented.
+  - DVI sinks are limited to 165 MHz (`D/intel_hdmi.c:1861-1884`).
+  - No AVI infoframes are sent.
+  - The HDMI buffer level is the i915 default entry 6.
+- **Not implemented:**
+  - VBT parsing.
+  - GMBUS bit-banging fallback.
+  - HDMI 2.0 scrambling.
+  - Audio.
+  - Infoframes.
+  - Multiple pipes.
+  - Port sync.
+  - DSC/FEC.
+  - DMC/DC states.
+  - QGV/SAGV masking via pcode 0xe.
+
+## Design
+
+### Memory (`mem.cc`)
+
+- **LMEM layout:** LMEM is `[0, GSMBASE)` (`L/gt/intel_region_lmem.c:228-254`). `[0, 1 MiB)` is reserved
+  (`:153-185`). Stolen DSM starts at `DSMBASE & ~(1 MiB - 1)` and is kept out of the heaps
+  (`L/gem/i915_gem_stolen.c:930-992`).
+- **Two heaps:**
+  - CPU-visible `[1 MiB, min(BAR2 window, usable end))`;
+  - GPU-only `[BAR2 window, usable end)`.
+
+  Both are sized at runtime.
+- **GGTT:**
+  - PTEs live in the upper half of BAR0 (mapped UC). Each PTE is `addr | LM (bit 1) | present`
+    (`L/gt/intel_ggtt.c:281-291, 1181-1215`).
+  - All PTEs start at a zeroed scratch page. Offset 0 and the last page are never handed out
+    (`:861-958`).
+  - On DG1 without GuC, i915 performs no GGTT invalidation (`:217-230`); a read of the GSM posts the writes.
+- **Framebuffer pool:** a single CPU-visible pool, linearly mapped in the GGTT, is exposed as
+  `FbDev::pixels` / `vram_bytes`. Its size is min(CPU-visible LMEM, GGTT) minus a driver reserve.
+  Hook offsets are offsets into this pool. Scanout flips write `PLANE_SURF` = pool GGTT address + offset
+  (4 KiB aligned).
+- Every GGTT mapping is recorded, so the blitter PPGTT can mirror it (GPU VA = GGTT address).
+
+### Forcewake and pcode (`uncore.cc`)
+
+- **Tables:** the Gen12 forcewake range table and the shadowed register list are generated from `L/intel_uncore.c`
+  (`xegen`).
+- **Reset:** `fw_clear(0xefff)` with no ack wait (WaRsClearFWBitsAtReset, `:139-151`).
+- **Get:** follows `fw_domains_get_with_fallback`, including the 10-pass fallback-bit loop (`:214-339`).
+- The pcode helpers follow `L/intel_pcode.c`.
+
+### Blitter (`blt.cc`, phase 2)
+
+- **Submission:** execlists on BCS0 (`0x22000`), no GuC.
+- **PPGTT:** 4-level, page tables in LMEM.
+  - PTE = `addr | LM (bit 11) | PAT3 (UC, bits 3|4) | RW | P`; PDE = `addr | RW | P`, as i915 does
+    (`L/gt/gen8_ppgtt.c:19-86`).
+  - The GPU VA equals the GGTT address, so the pool offsets of every hook translate directly.
+- **PAT:** `GEN12_PAT_INDEX` 0..7 = WB, WC, WT, UC, WB, WB, WB, WB (`L/gt/intel_gtt.c:540-551`).
+- **MOCS:** DG1 programs only `LNCFCMOCS` 0xb020.. (`L/gt/intel_mocs.c:318-339, 615-684`; `has_mocs()` is false
+  on DGFX). The `BLIT_CCTL` context register selects MOCS index 1 (UC) for blitter commands without a MOCS field
+  (`L/gt/intel_workarounds.c:895-911`).
+- **Engine init** (`L/gt/intel_execlists_submission.c:2804-2963`):
+  1. `RING_CMD_CCTL` default MOCS.
+  2. CSB pointer reset.
+  3. `HWSTAM`.
+  4. `RING_MODE` legacy-mode disable.
+  5. `MI_MODE` `STOP_RING` clear.
+  6. `RING_HWS_PGA`.
+- **LRC:** 4 pages: PPHWSP, state, indirect-ctx, per-ctx BB.
+  - State page layout from `gen12_xcs_offsets` (generated).
+  - `CONTEXT_CONTROL` = inhibit-syn-ctx-switch + restore-inhibit on first use.
+  - Ring registers, PML4 in PDP0.
+  - Descriptor = LRCA | 0x119 (valid, privileged, legacy 64-bit), with the SW context id in bits 37+.
+- **Submit:** ELSQ writes in the order port 1 lo/hi, port 0 lo/hi, then `EXECLIST_CONTROL` load.
+- **Completion:** the CSB is polled in the HWSP. Requests end with `MI_FLUSH_DW` + post-sync seqno to the HWSP;
+  `hw_wait_idle` polls the seqno.
+- **Commands** (gen12 `XY_*` commands are not in Mesa genxml (`M/genxml/gen60.xml:15-17`), so the layout
+  follows i915 `intel_migrate.c`):
+  - `XY_FAST_COPY_BLT` (0x42, 10 dwords).
+  - `XY_COLOR_BLT` (0x50, 7 dwords).
+
+### Phase 3: RCS 3D and the EU backend (design notes only)
+
+- **RCS context:** `gen12_rcs_offsets` LRC (14 pages), render workarounds (`L/gt/intel_workarounds.c`
+  `gen12_ctx_workarounds_init`, `dg1_ctx_workarounds_init`), and L3 configuration.
+- **State:** 3DSTATE pipeline as in Mesa `M/blorp/blorp_genX_exec_brw.h`.
+- **EU backend for the gpu::pipe IR:**
+  - Gen12 128-bit instruction encoder (`M/compiler/brw_eu_encode.c`, `brw_eu_defines.h`).
+  - SIMD8 instruction selection with URB, sampler and render-target-write sends.
+  - Register allocation.
+  - A mandatory SWSB pass (`M/compiler/brw_lower_scoreboard.cpp`). Gen12 has no hardware interlock between
+    in-order ALU instructions: missing RegDist/SBID annotations produce wrong results, not just slower code.
+- Estimated 6,000+ lines. No firmware needed.
+
+## Generic layers
+
+- No generic changes in gpu-srv, GL, VK or the kernel were needed. The driver plugs into `FbDev`, using the
+  `pci-bars` work (`kDevMap` op 3, BAR mapping, WC).
+- `gpu/drivers/common/mode.{h,cc}` and `dmt_data.h` (with `gen/dmtgen.cc`) are a vendor-neutral copy of the
+  nv-fermi display mode code. Consolidate it with nv-display later.
+- **Limitation:** gpu-srv calls `pipe_write`, `pipe_copy` and `pipe_blit` only when `pipe_draw` is set
+  (`gpu/gpu-srv/pipe_srv.cc:83`). Without a 3D backend those hooks are not used yet. The 2D hooks
+  (`hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle`) are used.
+
+## Generated tables
+
+`gen/xegen.cc` is a host tool with a small C preprocessor and initializer parser. It reads the Linux sources
+and writes `xe_tables.h`, which records its source file:line and the Intel MIT notice:
+
+- forcewake ranges;
+- shadowed registers;
+- DG1 MOCS;
+- combo PHY buffer translations;
+- CDCLK table;
+- DP combo PLL tables;
+- procmon;
+- `gen12_xcs_offsets`.
+
+Rebuild it with:
+
+```
+clang++ -std=c++20 -O1 -o tmp/xegen gpu/drivers/intel-xe/gen/xegen.cc
+tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
+```
+
+## Open questions
+
+1. **Board / BIOS:** exact device ID, BAR2 size (ReBAR / Above-4G), and whether the host BIOS lets the card
+   firmware complete LMEM training (`LMEM_INIT`).
+2. **Output:** which monitor and connector to test with (HDMI or DP, and which port). The driver probes all four.
+3. **DMC:** whether loading `dg1_dmc_ver2_02.bin` is allowed. It is only needed for DC states (power saving).
+   The driver keeps DC states off.
+4. **GGTT size:** `GMCH_CTRL.GGMS` is in PCI config space, which gpu-srv cannot read. The driver uses the
+   8 MiB GSM half of BAR0 (4 GiB GGTT), as i915's `gen6_gttadr_offset` does.
+5. **QGV/SAGV:** with more than one QGV point, i915 masks SAGV off through pcode 0xe after computing per-point
+   bandwidth from MCHBAR timings (`D/intel_bw.c:76-109, 1008-1022`). The driver programs the SAGV level-0
+   watermark instead. Underruns at high modes would point here.
+6. **Fast copy layout:** the gen12 `XY_FAST_COPY_BLT` color-depth and pitch field widths are not in genxml.
+   The driver uses the i915 `intel_migrate.c` encoding (32 bpp, byte pitch).
+7. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation
+   (`FLUSH_DW_CCS`, `GEN12_BCS0_AUX_INV`) are needed when CCS is never used.
+
+## Hardware bring-up checklist
+
+1. **Preconditions:**
+   - `lspci -vv`: BAR0 16 MiB, BAR2 size (ReBAR state).
+   - Boot log line `probe: DG1 device ... BAR2 bytes ...`.
+2. **pcode and LMEM:**
+   - No `MMIO or pcode uncore init not ready` message.
+   - No `LMEM_INIT clear` message. If it appears, record the FWSTS values and the BIOS settings.
+3. **LMEM layout:** the `lmem: size`, `DSM` and `CPU-visible bytes` lines must be plausible (DG1 = 4 GiB).
+4. **GGTT:** `ggtt: size 0x100000000`.
+5. **Display core:**
+   - `display: core up, ref kHz 0x9600 (38400) cdclk kHz ...`.
+   - No `PG0 fuse`, `PW1` or `cdclk: pcode` failures.
+6. **Latency:** `display: WM latency us L0 ..` is non-zero and plausible (a few µs).
+7. **Detection:** a `DP sink` or `TMDS sink` line for the connected port.
+8. **Mode and output:**
+   - `display: mode W x H`.
+   - The monitor shows the gpu-srv framebuffer.
+   - `/dev/fb0/ctl` reports `intel-xe ... ok`.
+9. **DP only:** `dp: link trained, rate kHz ..., lanes ...`. Otherwise record which phase (CR or EQ) failed.
+10. **Flips and cursor:** page flips with vsync do not tear. The hardware cursor moves, including negative
+    positions at the top-left edge.
+11. **Blitter:**
+    - `blt: BCS0 up` and a self-test fill/copy result line.
+    - `hw_fill_rect` / `hw_blit_2d` output matches the software path.
+12. **Stability:** check for FIFO underruns (`DE_PIPE_IIR` bit 31) after a few minutes at the native mode.

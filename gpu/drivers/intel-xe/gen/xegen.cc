@@ -1,0 +1,764 @@
+// Intel Xe (DG1) table generator: converts Linux i915 sources to xe_tables.h
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// usage: xegen <linux-tree> <output.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <format>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+[[noreturn]] void fail(const std::string& msg) { throw std::runtime_error(msg); }
+
+std::string readFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) fail("cannot open " + path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// Blank comments with spaces (keeping newlines) so offsets and line numbers stay valid.
+std::string stripComments(std::string_view s) {
+    std::string out(s);
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s.substr(i, 2) == "//") {
+            for (; i < s.size() && s[i] != '\n'; ++i) out[i] = ' ';
+        } else if (s.substr(i, 2) == "/*") {
+            const size_t end = s.find("*/", i + 2);
+            const size_t stop = end == std::string_view::npos ? s.size() : end + 2;
+            for (; i < stop; ++i)
+                if (s[i] != '\n') out[i] = ' ';
+            --i;
+        } else if (s[i] == '"' || s[i] == '\'') {
+            const char q = s[i];
+            for (++i; i < s.size() && s[i] != q; ++i)
+                if (s[i] == '\\') ++i;
+        }
+    }
+    return out;
+}
+
+std::string trim(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return std::string(s);
+}
+
+bool isIdent(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
+
+// ---- tokens and macros ----
+
+std::vector<std::string> tokenize(std::string_view s) {
+    std::vector<std::string> t;
+    for (size_t i = 0; i < s.size();) {
+        const char c = s[i];
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            ++i;
+        } else if (isIdent(c)) {
+            size_t j = i;
+            while (j < s.size() && isIdent(s[j])) ++j;
+            t.emplace_back(s.substr(i, j - i));
+            i = j;
+        } else if (c == '"') {
+            size_t j = i + 1;
+            while (j < s.size() && s[j] != '"') j += s[j] == '\\' ? 2 : 1;
+            t.emplace_back(s.substr(i, j + 1 - i));
+            i = j + 1;
+        } else {
+            static const char* two[] = {"<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "##"};
+            bool done = false;
+            for (const char* op : two)
+                if (s.substr(i, 2) == op) {
+                    t.emplace_back(op);
+                    i += 2;
+                    done = true;
+                    break;
+                }
+            if (!done) t.emplace_back(1, c), ++i;
+        }
+    }
+    return t;
+}
+
+struct Macro {
+    bool func = false;
+    std::vector<std::string> params;
+    std::vector<std::string> body;
+};
+
+class Macros {
+public:
+    void addFile(std::string_view src) {
+        std::istringstream in{std::string(src)};
+        std::string line, acc;
+        while (std::getline(in, line)) {
+            if (!acc.empty() || trim(line).starts_with("#define")) {
+                if (!line.empty() && line.back() == '\\') {
+                    acc += line.substr(0, line.size() - 1) + " ";
+                    continue;
+                }
+                acc += line;
+                define(trim(acc));
+                acc.clear();
+            }
+        }
+    }
+    [[nodiscard]] const Macro* find(const std::string& n) const {
+        auto it = m_.find(n);
+        return it == m_.end() ? nullptr : &it->second;
+    }
+
+private:
+    void define(const std::string& d) {
+        std::string_view s = d;
+        s.remove_prefix(7); // "#define"
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+        size_t n = 0;
+        while (n < s.size() && isIdent(s[n])) ++n;
+        const std::string name(s.substr(0, n));
+        if (name.empty() || m_.count(name)) return;
+        Macro m;
+        s.remove_prefix(n);
+        if (!s.empty() && s.front() == '(') {
+            m.func = true;
+            const size_t close = s.find(')');
+            for (auto& p : tokenize(s.substr(1, close - 1)))
+                if (p != ",") m.params.push_back(p);
+            s.remove_prefix(close + 1);
+        }
+        m.body = tokenize(s);
+        m_[name] = std::move(m);
+    }
+    std::map<std::string, Macro> m_;
+};
+
+// Function-like macro arguments starting at toks[i] == "(", returns index past ")".
+size_t collectArgs(const std::vector<std::string>& toks, size_t i, std::vector<std::vector<std::string>>& args) {
+    int depth = 0;
+    args.assign(1, {});
+    for (++i; i < toks.size(); ++i) {
+        const std::string& t = toks[i];
+        if (t == "(" || t == "{" || t == "[") ++depth;
+        if (t == ")" || t == "}" || t == "]") {
+            if (depth == 0) return i + 1;
+            --depth;
+        }
+        if (t == "," && depth == 0) {
+            args.emplace_back();
+            continue;
+        }
+        args.back().push_back(t);
+    }
+    fail("unterminated macro call");
+}
+
+std::vector<std::string> expand(const Macros& mac, const std::vector<std::string>& toks,
+                                std::set<std::string> active = {}) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < toks.size();) {
+        const std::string& t = toks[i];
+        if (t == "BUILD_BUG_ON_ZERO" && i + 1 < toks.size() && toks[i + 1] == "(") {
+            std::vector<std::vector<std::string>> a;
+            i = collectArgs(toks, i + 1, a);
+            out.push_back("0");
+            continue;
+        }
+        const Macro* m = active.count(t) ? nullptr : mac.find(t);
+        if (!m || (m->func && (i + 1 >= toks.size() || toks[i + 1] != "("))) {
+            out.push_back(t);
+            ++i;
+            continue;
+        }
+        std::vector<std::string> body;
+        if (m->func) {
+            std::vector<std::vector<std::string>> a;
+            i = collectArgs(toks, i + 1, a);
+            if (a.size() == 1 && a[0].empty() && m->params.empty()) a.clear();
+            if (a.size() != m->params.size()) fail("macro " + t + " argument count");
+            for (const auto& bt : m->body) {
+                auto p = std::find(m->params.begin(), m->params.end(), bt);
+                if (p == m->params.end()) {
+                    body.push_back(bt);
+                } else {
+                    const auto ex = expand(mac, a[static_cast<size_t>(p - m->params.begin())], active);
+                    body.push_back("(");
+                    body.insert(body.end(), ex.begin(), ex.end());
+                    body.push_back(")");
+                }
+            }
+        } else {
+            body = m->body;
+            ++i;
+        }
+        auto act = active;
+        act.insert(t);
+        const auto ex = expand(mac, body, act);
+        out.insert(out.end(), ex.begin(), ex.end());
+    }
+    return out;
+}
+
+// ---- integer constant expressions ----
+
+class Eval {
+public:
+    Eval(const std::vector<std::string>& t, const std::map<std::string, uint64_t>& enums) : t_(t), enums_(enums) {}
+    uint64_t run() {
+        const uint64_t v = ternary();
+        if (p_ != t_.size()) fail("trailing tokens in expression: " + join());
+        return v;
+    }
+
+private:
+    std::string join() const {
+        std::string s;
+        for (const auto& x : t_) s += x + " ";
+        return s;
+    }
+    const std::string& peek() const {
+        static const std::string none;
+        return p_ < t_.size() ? t_[p_] : none;
+    }
+    bool eat(const char* s) {
+        if (peek() == s) return ++p_, true;
+        return false;
+    }
+    uint64_t ternary() {
+        const uint64_t c = binary(0);
+        if (!eat("?")) return c;
+        const uint64_t a = ternary();
+        if (!eat(":")) fail("expected ':'");
+        const uint64_t b = ternary();
+        return c ? a : b;
+    }
+    uint64_t binary(int level) {
+        static const std::vector<std::vector<std::string>> ops = {
+            {"||"}, {"&&"}, {"|"}, {"^"}, {"&"}, {"==", "!="}, {"<", ">", "<=", ">="}, {"<<", ">>"}, {"+", "-"},
+            {"*", "/", "%"}};
+        if (level == static_cast<int>(ops.size())) return unary();
+        uint64_t v = binary(level + 1);
+        for (;;) {
+            const auto& L = ops[static_cast<size_t>(level)];
+            auto it = std::find(L.begin(), L.end(), peek());
+            if (it == L.end()) return v;
+            const std::string op = *it;
+            ++p_;
+            const uint64_t r = binary(level + 1);
+            if (op == "||") v = v || r;
+            else if (op == "&&") v = v && r;
+            else if (op == "|") v |= r;
+            else if (op == "^") v ^= r;
+            else if (op == "&") v &= r;
+            else if (op == "==") v = v == r;
+            else if (op == "!=") v = v != r;
+            else if (op == "<") v = v < r;
+            else if (op == ">") v = v > r;
+            else if (op == "<=") v = v <= r;
+            else if (op == ">=") v = v >= r;
+            else if (op == "<<") v <<= r;
+            else if (op == ">>") v >>= r;
+            else if (op == "+") v += r;
+            else if (op == "-") v -= r;
+            else if (op == "*") v *= r;
+            else if (op == "/") v = r ? v / r : fail0("division by zero");
+            else v = r ? v % r : fail0("division by zero");
+        }
+    }
+    static uint64_t fail0(const char* m) { fail(m); }
+    static bool isType(const std::string& s) {
+        static const std::set<std::string> ty = {"u8", "u16", "u32", "u64", "int", "unsigned", "long", "s32", "s64"};
+        return ty.count(s) != 0;
+    }
+    uint64_t unary() {
+        if (eat("-")) return 0 - unary();
+        if (eat("+")) return unary();
+        if (eat("~")) return ~unary();
+        if (eat("!")) return !unary();
+        if (peek() == "(" && p_ + 2 < t_.size() && isType(t_[p_ + 1])) {
+            size_t q = p_ + 1;
+            while (q < t_.size() && isType(t_[q])) ++q;
+            if (q < t_.size() && t_[q] == ")") {
+                p_ = q + 1;
+                return unary();
+            }
+        }
+        return primary();
+    }
+    uint64_t call(const std::string& f) {
+        std::vector<uint64_t> a;
+        if (!eat("(")) fail("expected ( after " + f);
+        if (!eat(")")) {
+            do a.push_back(ternary());
+            while (eat(","));
+            if (!eat(")")) fail("expected )");
+        }
+        auto need = [&](size_t n) {
+            if (a.size() != n) fail("builtin " + f + " argument count");
+        };
+        if (f == "BIT" || f == "REG_BIT" || f == "BIT_ULL") return need(1), uint64_t{1} << a[0];
+        if (f == "GENMASK" || f == "REG_GENMASK" || f == "GENMASK_ULL") {
+            need(2);
+            return (~uint64_t{0} >> (63 - a[0])) & ~((uint64_t{1} << a[1]) - 1);
+        }
+        if (f == "REG_FIELD_PREP") {
+            need(2);
+            return a[0] ? (a[1] << __builtin_ctzll(a[0])) & a[0] : 0;
+        }
+        fail("unknown function " + f);
+    }
+    uint64_t primary() {
+        if (eat("(")) {
+            const uint64_t v = ternary();
+            if (!eat(")")) fail("expected ) in " + join());
+            return v;
+        }
+        if (p_ >= t_.size()) fail("unexpected end of expression");
+        const std::string tok = t_[p_++];
+        if (std::isdigit(static_cast<unsigned char>(tok[0]))) {
+            std::string n = tok;
+            while (!n.empty() && (n.back() == 'u' || n.back() == 'U' || n.back() == 'l' || n.back() == 'L')) n.pop_back();
+            return std::stoull(n, nullptr, 0);
+        }
+        if (peek() == "(") return call(tok);
+        auto it = enums_.find(tok);
+        if (it != enums_.end()) return it->second;
+        fail("unresolved identifier " + tok);
+    }
+
+    const std::vector<std::string>& t_;
+    const std::map<std::string, uint64_t>& enums_;
+    size_t p_ = 0;
+};
+
+// ---- C initializer trees ----
+
+struct Init {
+    std::string designator;           // ".field" or "[INDEX]" or empty
+    std::vector<std::string> expr;    // leaf tokens
+    std::vector<Init> list;           // brace list
+    bool isList = false;
+};
+
+size_t parseInit(const std::vector<std::string>& t, size_t i, Init& out);
+
+size_t parseList(const std::vector<std::string>& t, size_t i, Init& out) {
+    out.isList = true;
+    ++i; // {
+    while (i < t.size() && t[i] != "}") {
+        Init e;
+        if (t[i] == ".") {
+            e.designator = "." + t[i + 1];
+            i += 3; // . name =
+        } else if (t[i] == "[") {
+            size_t j = i + 1;
+            std::string d;
+            while (t[j] != "]") d += t[j++];
+            e.designator = "[" + d + "]";
+            i = j + 2; // ] =
+        }
+        i = parseInit(t, i, e);
+        out.list.push_back(std::move(e));
+        if (i < t.size() && t[i] == ",") ++i;
+    }
+    return i + 1;
+}
+
+size_t parseInit(const std::vector<std::string>& t, size_t i, Init& out) {
+    if (t[i] == "{") return parseList(t, i, out);
+    int depth = 0;
+    for (; i < t.size(); ++i) {
+        if (t[i] == "(") ++depth;
+        if (t[i] == ")") --depth;
+        if (depth == 0 && (t[i] == "," || t[i] == "}")) break;
+        out.expr.push_back(t[i]);
+    }
+    return i;
+}
+
+struct Source {
+    std::string rel;
+    std::string raw, text; // text: comments blanked
+};
+
+struct Table {
+    Init root;
+    int line = 0;
+    std::string file;
+};
+
+class Linux {
+public:
+    explicit Linux(std::string tree) : tree_(std::move(tree)) {}
+
+    const Source& src(const std::string& rel) {
+        for (auto& s : srcs_)
+            if (s->rel == rel) return *s;
+        auto s = std::make_unique<Source>();
+        s->rel = rel;
+        s->raw = readFile(tree_ + "/" + rel);
+        s->text = stripComments(s->raw);
+        srcs_.push_back(std::move(s));
+        return *srcs_.back();
+    }
+    const std::vector<std::unique_ptr<Source>>& sources() const { return srcs_; }
+
+    // `name[] = { ... }` initializer of a file, macro-expanded with the given macro files (own file first).
+    Table table(const std::string& rel, const std::string& name, const std::vector<std::string>& macroFiles) {
+        const Source& s = src(rel);
+        Macros mac;
+        mac.addFile(s.text);
+        for (const auto& f : macroFiles) mac.addFile(src(f).text);
+        const size_t at = findDecl(s.text, name);
+        const size_t open = s.text.find('{', at);
+        size_t close = open, depth = 0;
+        for (; close < s.text.size(); ++close) {
+            if (s.text[close] == '{') ++depth;
+            if (s.text[close] == '}' && --depth == 0) break;
+        }
+        Table tb;
+        try {
+            const auto toks = expand(mac, tokenize(std::string_view(s.text).substr(open, close - open + 1)));
+            parseList(toks, 0, tb.root);
+        } catch (const std::exception& e) {
+            fail(name + ": " + e.what());
+        }
+        tb.line = lineOf(s.text, at);
+        tb.file = rel;
+        used_.push_back(std::format("{}:{} {}", rel, tb.line, name));
+        return tb;
+    }
+
+    // Enumerators of `enum { ... }` blocks in a file (implicit values counted).
+    std::map<std::string, uint64_t> enums(const std::string& rel) {
+        const Source& s = src(rel);
+        std::map<std::string, uint64_t> out;
+        for (size_t at = 0; (at = s.text.find("enum", at)) != std::string::npos; at += 4) {
+            if ((at && isIdent(s.text[at - 1])) || isIdent(s.text[at + 4])) continue;
+            size_t open = at + 4;
+            while (open < s.text.size() && std::isspace(static_cast<unsigned char>(s.text[open]))) ++open;
+            while (open < s.text.size() && isIdent(s.text[open])) ++open;
+            while (open < s.text.size() && std::isspace(static_cast<unsigned char>(s.text[open]))) ++open;
+            if (open >= s.text.size() || s.text[open] != '{') continue;
+            const size_t close = s.text.find('}', open);
+            const auto toks = tokenize(std::string_view(s.text).substr(open + 1, close - open - 1));
+            uint64_t next = 0;
+            for (size_t i = 0; i < toks.size();) {
+                const std::string name = toks[i++];
+                if (i < toks.size() && toks[i] == "=") {
+                    std::vector<std::string> e;
+                    for (++i; i < toks.size() && toks[i] != ","; ++i) e.push_back(toks[i]);
+                    next = Eval(e, out).run();
+                }
+                out[name] = next++;
+                if (i < toks.size() && toks[i] == ",") ++i;
+            }
+        }
+        return out;
+    }
+
+    const std::vector<std::string>& used() const { return used_; }
+    void note(std::string s) { used_.push_back(std::move(s)); }
+    std::string version() const {
+        std::map<std::string, std::string> v;
+        std::istringstream in(readFile(tree_ + "/Makefile"));
+        for (std::string l; std::getline(in, l) && v.size() < 3;)
+            for (const char* k : {"VERSION", "PATCHLEVEL", "SUBLEVEL"})
+                if (l.starts_with(std::string(k) + " = ")) v[k] = l.substr(std::string(k).size() + 3);
+        return std::format("Linux {}.{}.{}", v["VERSION"], v["PATCHLEVEL"], v["SUBLEVEL"]);
+    }
+
+private:
+    static size_t findDecl(const std::string& text, const std::string& name) {
+        for (size_t at = 0; (at = text.find(name, at)) != std::string::npos; at += name.size()) {
+            if (at && isIdent(text[at - 1])) continue;
+            size_t j = at + name.size();
+            while (j < text.size() && text[j] == ' ') ++j;
+            if (text.compare(j, 2, "[]") == 0 || text.compare(j, 1, "=") == 0) return at;
+        }
+        fail("table not found: " + name);
+    }
+    static int lineOf(const std::string& s, size_t at) {
+        return 1 + static_cast<int>(std::count(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(at), '\n'));
+    }
+
+    std::string tree_;
+    std::vector<std::unique_ptr<Source>> srcs_;
+    std::vector<std::string> used_;
+};
+
+uint64_t ev(const Init& n, const std::map<std::string, uint64_t>& enums = {}) {
+    if (n.isList) fail("expected scalar initializer");
+    return Eval(n.expr, enums).run();
+}
+
+const Init& field(const Init& list, const std::string& name) {
+    for (const auto& e : list.list)
+        if (e.designator == "." + name) return e;
+    fail("missing field ." + name);
+}
+
+uint64_t fieldOr0(const Init& list, const std::string& name, const std::map<std::string, uint64_t>& enums = {}) {
+    for (const auto& e : list.list)
+        if (e.designator == "." + name) return ev(e, enums);
+    return 0;
+}
+
+std::string hex(uint64_t v, int w = 0) { return w ? std::format("0x{:0{}x}", v, w) : std::format("0x{:x}", v); }
+
+// ---- tables ----
+
+const std::string kI915 = "drivers/gpu/drm/i915/";
+
+std::string fwDomains(const Init& e) {
+    std::string out;
+    std::function<void(const std::vector<std::string>&)> walk = [&](const std::vector<std::string>& t) {
+        for (const auto& x : t) {
+            static const std::map<std::string, std::string> dom = {
+                {"FORCEWAKE_RENDER", "kFwRender"},           {"FORCEWAKE_GT", "kFwGt"},
+                {"FORCEWAKE_MEDIA_VDBOX0", "kFwVdbox0"},     {"FORCEWAKE_MEDIA_VDBOX2", "kFwVdbox2"},
+                {"FORCEWAKE_MEDIA_VEBOX0", "kFwVebox0"},
+            };
+            if (x.starts_with("FORCEWAKE_")) {
+                auto it = dom.find(x);
+                if (it == dom.end()) fail("unknown forcewake domain " + x);
+                out += (out.empty() ? "" : " | ") + it->second;
+            }
+        }
+    };
+    walk(e.expr);
+    return out.empty() ? "0" : out;
+}
+
+std::string genForcewake(Linux& lx) {
+    // GEN_FW_RANGE is left unexpanded: the domain names are kept symbolic.
+    const Source& s = lx.src(kI915 + "intel_uncore.c");
+    const std::string name = "__gen12_fw_ranges";
+    const size_t at = s.text.find(name + "[] = {");
+    if (at == std::string::npos) fail("missing " + name);
+    const size_t close = s.text.find("\n};", at);
+    const auto toks = tokenize(std::string_view(s.text).substr(s.text.find('{', at), close - s.text.find('{', at) + 2));
+    std::string o = "// Gen12 forcewake domains per MMIO range (" + name + ").\n"
+                    "inline constexpr FwRange kFwRanges[] = {\n";
+    int n = 0;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (toks[i] != "GEN_FW_RANGE") continue;
+        std::vector<std::vector<std::string>> a;
+        collectArgs(toks, i + 1, a);
+        if (a.size() != 3) fail("GEN_FW_RANGE arguments");
+        Init d;
+        d.expr = a[2];
+        o += std::format("    {{{}, {}, {}}},\n", hex(Eval(a[0], {}).run()), hex(Eval(a[1], {}).run()), fwDomains(d));
+        ++n;
+    }
+    if (n < 30) fail("unexpected gen12 forcewake table size");
+    const int line = 1 + static_cast<int>(std::count(s.text.begin(), s.text.begin() + static_cast<std::ptrdiff_t>(at), '\n'));
+    lx.note(std::format("{}intel_uncore.c:{} {}", kI915, line, name));
+    o += "};\n\n";
+
+    const Table sh = lx.table(kI915 + "intel_uncore.c", "gen12_shadowed_regs", {});
+    o += "// Gen12 shadowed registers: written without forcewake (gen12_shadowed_regs).\n"
+         "inline constexpr MmioRange kShadowedRegs[] = {\n";
+    for (const auto& e : sh.root.list) o += std::format("    {{{}, {}}},\n", hex(ev(field(e, "start"))), hex(ev(field(e, "end"))));
+    return o + "};\n\n";
+}
+
+std::string genMocs(Linux& lx) {
+    const Table t = lx.table(kI915 + "gt/intel_mocs.c", "dg1_mocs_table", {});
+    std::string o = "// DG1 MOCS entries {index, control (LE), l3cc} (dg1_mocs_table).\n"
+                    "inline constexpr MocsEntry kDg1Mocs[] = {\n";
+    for (const auto& e : t.root.list) {
+        // MOCS_ENTRY(__idx, __control_value, __l3cc_value) expands to [__idx] = { .control_value, .l3cc_value, .used }.
+        if (e.designator.empty()) fail("MOCS entry without index");
+        Init idx;
+        idx.expr = tokenize(e.designator.substr(1, e.designator.size() - 2));
+        o += std::format("    {{{}, {}, {}}},\n", ev(idx), hex(ev(field(e, "control_value")), 8), hex(ev(field(e, "l3cc_value")), 4));
+    }
+    return o + "};\n\n";
+}
+
+std::string genBufTrans(Linux& lx) {
+    const std::string f = kI915 + "display/intel_ddi_buf_trans.c";
+    std::string o;
+    auto emit = [&](const char* arr, const char* out, const char* what) {
+        const Table t = lx.table(f, arr, {});
+        o += std::format("// {} ({}).\ninline constexpr ComboBufTrans {}[] = {{\n", what, arr, out);
+        for (const auto& e : t.root.list) {
+            const Init& icl = field(e, "icl");
+            if (icl.list.size() != 5) fail("icl buf trans entry size");
+            o += "    {";
+            for (size_t i = 0; i < 5; ++i) o += std::format("{}{}", i ? ", " : "", hex(ev(icl.list[i]), 2));
+            o += "},\n";
+        }
+        o += "};\n\n";
+        return t.root.list.size();
+    };
+    const size_t hdmi = emit("_icl_combo_phy_trans_hdmi", "kHdmiTrans", "Combo PHY HDMI levels, used by DG1");
+    // icl_combo_phy_trans_hdmi.hdmi_default_entry = ARRAY_SIZE(...) - 1
+    const Source& s = lx.src(f);
+    const size_t at = s.text.find("icl_combo_phy_trans_hdmi = {");
+    const size_t de = s.text.find(".hdmi_default_entry", at);
+    const size_t eol = s.text.find(',', de);
+    if (at == std::string::npos || de == std::string::npos ||
+        trim(std::string_view(s.text).substr(de, eol - de)) != ".hdmi_default_entry = ARRAY_SIZE(_icl_combo_phy_trans_hdmi) - 1")
+        fail("icl_combo_phy_trans_hdmi default entry changed");
+    o += std::format("inline constexpr uint32_t kHdmiTransDefault = {}; // hdmi_default_entry\n\n", hdmi - 1);
+    emit("_dg1_combo_phy_trans_dp_rbr_hbr", "kDpTransRbrHbr", "DG1 DP levels up to HBR");
+    emit("_dg1_combo_phy_trans_dp_hbr2_hbr3", "kDpTransHbr2Hbr3", "DG1 DP levels for HBR2/HBR3");
+    return o;
+}
+
+std::string genCdclk(Linux& lx) {
+    const Table t = lx.table(kI915 + "display/intel_cdclk.c", "icl_cdclk_table", {});
+    std::string o = "// CDCLK PLL ratios per reference clock (icl_cdclk_table, used for display version 12).\n"
+                    "inline constexpr CdclkVals kCdclkTable[] = {\n";
+    for (const auto& e : t.root.list) {
+        if (e.list.empty()) continue; // terminator
+        o += std::format("    {{{}, {}, {}, {}}},\n", fieldOr0(e, "refclk"), fieldOr0(e, "cdclk"), fieldOr0(e, "divider"),
+                         fieldOr0(e, "ratio"));
+    }
+    return o + "};\n\n";
+}
+
+std::string genComboPll(Linux& lx) {
+    std::string o;
+    auto emit = [&](const char* arr, const char* out) {
+        const Table t = lx.table(kI915 + "display/intel_dpll_mgr.c", arr, {});
+        o += std::format("// DP link rates for the combo PLL ({}), register field values.\ninline constexpr ComboPll {}[] = {{\n", arr, out);
+        for (const auto& e : t.root.list) {
+            if (e.list.size() != 2) fail("combo pll entry");
+            const Init& w = e.list[1];
+            o += std::format("    {{{}, {}, {}, {}, {}, {}, {}}},\n", ev(e.list[0]), hex(fieldOr0(w, "dco_integer")),
+                             hex(fieldOr0(w, "dco_fraction")), fieldOr0(w, "pdiv"), fieldOr0(w, "kdiv"),
+                             fieldOr0(w, "qdiv_mode"), fieldOr0(w, "qdiv_ratio"));
+        }
+        o += "};\n\n";
+    };
+    emit("icl_dp_combo_pll_24MHz_values", "kDpComboPll24");
+    emit("icl_dp_combo_pll_19_2MHz_values", "kDpComboPll192");
+    return o;
+}
+
+std::string genProcmon(Linux& lx) {
+    const std::string f = kI915 + "display/intel_combo_phy.c";
+    const auto en = lx.enums(f);
+    const Table t = lx.table(f, "icl_procmon_values", {});
+    std::vector<std::string> rows(t.root.list.size());
+    for (const auto& e : t.root.list) {
+        Init idx;
+        idx.expr = tokenize(e.designator.substr(1, e.designator.size() - 2));
+        const uint64_t i = ev(idx, en);
+        if (i >= rows.size()) fail("procmon index");
+        rows[i] = std::format("    {{{}, {}, {}}}, // {}\n", hex(fieldOr0(e, "dw1"), 8), hex(fieldOr0(e, "dw9"), 8),
+                              hex(fieldOr0(e, "dw10"), 8), e.designator.substr(1, e.designator.size() - 2));
+    }
+    std::string o = "// Combo PHY procmon reference values {dw1, dw9, dw10} by PROCMON_* index (icl_procmon_values).\n"
+                    "inline constexpr Procmon kProcmon[] = {\n";
+    for (const auto& r : rows) o += r;
+    return o + "};\n\n";
+}
+
+std::string genLrcOffsets(Linux& lx) {
+    const Table t = lx.table(kI915 + "gt/intel_lrc.c", "gen12_xcs_offsets", {});
+    std::string o = "// Gen12 xCS context image layout bytes for set_offsets() (gen12_xcs_offsets).\n"
+                    "inline constexpr uint8_t kGen12XcsOffsets[] = {";
+    size_t n = 0;
+    for (const auto& e : t.root.list) o += std::format("{}{}", n++ % 12 ? " " : "\n    ", hex(ev(e), 2) + ",");
+    if (t.root.list.empty() || ev(t.root.list.back()) != 0) fail("gen12_xcs_offsets must end with END");
+    return o + "\n};\n\n";
+}
+
+// Leading copyright lines of every source file used, plus the MIT notice they are licensed under.
+std::string notices(const Linux& lx) {
+    std::set<std::string> lines;
+    for (const auto& s : lx.sources()) {
+        std::istringstream in(s->raw.substr(0, s->raw.find("*/")));
+        for (std::string l; std::getline(in, l);) {
+            std::string t = trim(l);
+            if (t.starts_with("*")) t = trim(t.substr(1));
+            if (t.starts_with("Copyright")) lines.insert(t);
+        }
+    }
+    std::string o;
+    for (const auto& l : lines) o += "// " + l + "\n";
+    o += "//\n"
+         "// Permission is hereby granted, free of charge, to any person obtaining a\n"
+         "// copy of this software and associated documentation files (the \"Software\"),\n"
+         "// to deal in the Software without restriction, including without limitation\n"
+         "// the rights to use, copy, modify, merge, publish, distribute, sublicense,\n"
+         "// and/or sell copies of the Software, and to permit persons to whom the\n"
+         "// Software is furnished to do so, subject to the following conditions:\n"
+         "//\n"
+         "// The above copyright notice and this permission notice (including the next\n"
+         "// paragraph) shall be included in all copies or substantial portions of the\n"
+         "// Software.\n"
+         "//\n"
+         "// THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
+         "// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
+         "// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL\n"
+         "// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
+         "// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING\n"
+         "// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS\n"
+         "// IN THE SOFTWARE.\n";
+    return o;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        std::fprintf(stderr, "usage: %s <linux-tree> <output.h>\n", argv[0]);
+        return 2;
+    }
+    try {
+        Linux lx(argv[1]);
+        std::string body;
+        body += genForcewake(lx);
+        body += genMocs(lx);
+        body += genBufTrans(lx);
+        body += genCdclk(lx);
+        body += genComboPll(lx);
+        body += genProcmon(lx);
+        body += genLrcOffsets(lx);
+
+        std::string o = "// Intel DG1 forcewake, MOCS, DDI, CDCLK, DPLL, PHY and LRC tables (generated from Linux i915)\n"
+                        "// Copyright (C) 2026 René Rebe <rene@exactco.de>\n// SPDX-License-Identifier: GPL-2.0-only\n//\n";
+        o += "// Source: " + lx.version() + ":\n";
+        for (const auto& u : lx.used()) o += "//   " + u + "\n";
+        o += "// Regenerate with gpu/drivers/intel-xe/gen/xegen.cc; do not edit.\n//\n";
+        o += notices(lx);
+        o += "\n#pragma once\n\n#include <stdint.h>\n\nnamespace fb::xe::tables {\n\n"
+             "inline constexpr uint32_t kFwRender = 1u << 0, kFwGt = 1u << 1, kFwVdbox0 = 1u << 2, kFwVdbox2 = 1u << 3,\n"
+             "                          kFwVebox0 = 1u << 4;\n\n"
+             "struct FwRange { uint32_t start, end, domains; };\n"
+             "struct MmioRange { uint32_t start, end; };\n"
+             "struct MocsEntry { uint32_t index, control, l3cc; };\n"
+             "struct ComboBufTrans { uint8_t dw2_swing_sel, dw7_n_scalar, dw4_cursor_coeff, dw4_post_cursor_2, dw4_post_cursor_1; };\n"
+             "struct CdclkVals { uint32_t refclk, cdclk; uint32_t divider, ratio; };\n"
+             "struct ComboPll { uint32_t clock, dco_integer, dco_fraction, pdiv, kdiv, qdiv_mode, qdiv_ratio; };\n"
+             "struct Procmon { uint32_t dw1, dw9, dw10; };\n\n";
+        o += body;
+        o += "} // namespace fb::xe::tables\n";
+        std::ofstream out(argv[2], std::ios::binary);
+        out << o;
+        std::printf("xegen: %zu tables\n", lx.used().size());
+        return out ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xegen: %s\n", e.what());
+        return 1;
+    }
+}
