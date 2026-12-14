@@ -5,15 +5,10 @@
 #pragma once
 
 #include "hal/hal.h"
+#include "page_array.h"
 #include "pmm.h"
 
 namespace kern {
-
-#if __SIZEOF_POINTER__ == 8 || defined(__i386__)
-constexpr size_t kMaxElfPages = 320;
-#else
-constexpr size_t kMaxElfPages = 112;
-#endif
 
 struct ElfLoadResult {
     bool ok;
@@ -23,10 +18,7 @@ struct ElfLoadResult {
     hal::VirtAddr max_vaddr;
     hal::VirtAddr bss_start;
     hal::VirtAddr bss_end;
-    hal::PhysAddr pages[kMaxElfPages];
-    hal::VirtAddr vas[kMaxElfPages];
-    uint8_t flags[kMaxElfPages];
-    size_t page_count;
+    PageArray pages;
 };
 
 // Minimal word-size-agnostic ELF32/ELF64 static & PIE (ET_DYN) loader.

@@ -1171,11 +1171,11 @@ $(KERN_DIR)/pmm.o: kern/pmm.cc kern/pmm.h include/hal/hal.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/elf.o: kern/elf.cc kern/elf.h kern/pmm.h include/hal/hal.h
+$(KERN_DIR)/elf.o: kern/elf.cc kern/elf.h kern/page_array.h kern/pmm.h include/hal/hal.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h include/hal/hal.h include/abi/ring.h include/abi/syscall.h
+$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h kern/page_array.h include/hal/hal.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

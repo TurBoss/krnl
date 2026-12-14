@@ -131,18 +131,18 @@ bool is_relative_reloc(uint16_t machine, uint64_t r_info, bool is64) {
 }
 
 hal::PhysAddr find_loaded_pa(const ElfLoadResult& res, hal::VirtAddr va, size_t* out_idx = nullptr) {
-    if (res.page_count == 0) return 0;
+    if (res.pages.empty()) return 0;
     const hal::VirtAddr page_va = va & ~static_cast<hal::VirtAddr>(Pmm::kPageSize - 1);
-    const size_t last = res.page_count - 1;
-    if (res.vas[last] == page_va) {
+    const size_t last = res.pages.size() - 1;
+    if (res.pages[last].va == page_va) {
         if (out_idx) *out_idx = last;
-        return res.pages[last] + (va - page_va);
+        return res.pages[last].pa + (va - page_va);
     }
     for (size_t i = last; i > 0; --i) {
         const size_t idx = i - 1;
-        if (res.vas[idx] == page_va) {
+        if (res.pages[idx].va == page_va) {
             if (out_idx) *out_idx = idx;
-            return res.pages[idx] + (va - page_va);
+            return res.pages[idx].pa + (va - page_va);
         }
     }
     return 0;
@@ -171,14 +171,14 @@ bool write_loaded_bytes(const hal::HalOps& ops, const ElfLoadResult& res, hal::V
 }
 
 void cleanup_loaded_pages(const hal::HalOps& ops, Pmm& pmm, hal::AspaceId aspace, ElfLoadResult& res) {
-    for (size_t i = 0; i < res.page_count; ++i) {
-        if (res.pages[i] != 0) {
-            ops.aspace_map_page(aspace, res.vas[i], 0, 0);
-            pmm.free_page(res.pages[i]);
-            res.pages[i] = 0;
+    for (size_t i = 0; i < res.pages.size(); ++i) {
+        if (res.pages[i].pa != 0) {
+            ops.aspace_map_page(aspace, res.pages[i].va, 0, 0);
+            pmm.free_page(res.pages[i].pa);
+            res.pages[i].pa = 0;
         }
     }
-    res.page_count = 0;
+    res.pages.clear(pmm);
 }
 
 bool load_segment(const hal::HalOps& ops,
@@ -239,7 +239,7 @@ bool load_segment(const hal::HalOps& ops,
         }
     }
 
-    if (load_end - seg_start > static_cast<uint64_t>(kMaxElfPages) * static_cast<uint64_t>(Pmm::kPageSize)) {
+    if (user_vsize != 0 && load_end - seg_start > user_vsize) {
         return false;
     }
 
@@ -247,20 +247,17 @@ bool load_segment(const hal::HalOps& ops,
         size_t existing_idx = 0;
         hal::PhysAddr pa = find_loaded_pa(res, static_cast<hal::VirtAddr>(page_va), &existing_idx);
         if (pa != 0) {
-            const uint32_t combined = static_cast<uint32_t>(res.flags[existing_idx]) | map_flags;
+            const uint32_t combined = static_cast<uint32_t>(res.pages[existing_idx].flags) | map_flags;
             if ((combined & hal::kMapWrite) && (combined & hal::kMapExec)) {
                 return false;
             }
-            if (combined != res.flags[existing_idx]) {
+            if (combined != res.pages[existing_idx].flags) {
                 if (!ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), pa, combined)) {
                     return false;
                 }
-                res.flags[existing_idx] = static_cast<uint8_t>(combined);
+                res.pages[existing_idx].flags = static_cast<uint8_t>(combined);
             }
         } else {
-            if (res.page_count >= kMaxElfPages) {
-                return false;
-            }
             pa = pmm.alloc_page();
             if (pa == 0) {
                 return false;
@@ -270,10 +267,11 @@ bool load_segment(const hal::HalOps& ops,
                 pmm.free_page(pa);
                 return false;
             }
-            res.pages[res.page_count] = pa;
-            res.vas[res.page_count] = static_cast<hal::VirtAddr>(page_va);
-            res.flags[res.page_count] = static_cast<uint8_t>(map_flags);
-            ++res.page_count;
+            if (!res.pages.push(pmm, pa, static_cast<hal::VirtAddr>(page_va), static_cast<uint8_t>(map_flags))) {
+                ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), 0, 0);
+                pmm.free_page(pa);
+                return false;
+            }
         }
 
         // Copy overlapping file bytes into this physical page.
@@ -328,6 +326,7 @@ bool apply_pie_relocs(const hal::HalOps& ops,
                       uint16_t phentsize,
                       uint16_t phnum,
                       uint64_t load_bias,
+                      uint64_t user_vsize,
                       const ElfLoadResult& res) {
     const Phdr* dyn_ph = nullptr;
     for (uint16_t i = 0; i < phnum; ++i) {
@@ -422,8 +421,10 @@ bool apply_pie_relocs(const hal::HalOps& ops,
 
     // MIPS64 SVR4 PIE local GOT entries [2 .. DT_MIPS_LOCAL_GOTNO - 1] need +load_bias.
     if (machine == kEmMips && pltgot_va != 0 && mips_local_gotno > 2) {
-        constexpr uint64_t kMaxGotEntries = static_cast<uint64_t>(kMaxElfPages) * (Pmm::kPageSize / sizeof(WordT));
-        if (mips_local_gotno > kMaxGotEntries) return false;
+        const uint64_t max_got_entries = (user_vsize != 0)
+            ? (user_vsize / sizeof(WordT))
+            : (static_cast<uint64_t>(res.pages.size()) * (Pmm::kPageSize / sizeof(WordT)));
+        if (mips_local_gotno > max_got_entries) return false;
         for (uint64_t i = 2; i < mips_local_gotno; ++i) {
             const uint64_t byte_off = i * sizeof(WordT);
             const uint64_t entry_vaddr = pltgot_va + byte_off;
@@ -515,7 +516,8 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             }
         }
         if (is_pie && !apply_pie_relocs<uint32_t, Elf32Phdr, Elf32Dyn, Elf32Rel, Elf32Rela>(
-                ops, elf_data, elf_size, eh->e_machine, eh->e_phoff, eh->e_phentsize, eh->e_phnum, bias, res)) {
+                ops, elf_data, elf_size, eh->e_machine, eh->e_phoff, eh->e_phentsize, eh->e_phnum,
+                bias, static_cast<uint64_t>(user_vsize), res)) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
         }
@@ -566,7 +568,8 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             }
         }
         if (is_pie && !apply_pie_relocs<uint64_t, Elf64Phdr, Elf64Dyn, Elf64Rel, Elf64Rela>(
-                ops, elf_data, elf_size, eh->e_machine, eh->e_phoff, eh->e_phentsize, eh->e_phnum, bias, res)) {
+                ops, elf_data, elf_size, eh->e_machine, eh->e_phoff, eh->e_phentsize, eh->e_phnum,
+                bias, static_cast<uint64_t>(user_vsize), res)) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
         }
