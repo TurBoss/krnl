@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// build: g++ -std=c++20 -O1 -Ii2c -Iinclude i2c/tools/bitbang_test.cc i2c/core/core.cc
+// build: g++ -std=c++20 -O1 -Ii2c -Iinclude i2c/tools/bitbang_test.cc i2c/core/core.cc i2c/core/algo_bit.cc
 //        i2c/core/algo_bit.cc -o tmp/bitbang_test
 
 #include <cstdio>
