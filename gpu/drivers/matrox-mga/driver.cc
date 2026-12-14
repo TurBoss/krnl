@@ -128,11 +128,11 @@ inline uint8_t mga_dmareg(uintptr_t reg) {
 
 uintptr_t mga_dma_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x00000010001C0000ULL;
+    return driver_fixed_va(0x00000010001C0000ULL);
 #elif defined(__i386__)
-    return 0x20000000U;
+    return driver_fixed_va(0x20000000U);
 #else
-    return 0x101C0000U;
+    return driver_fixed_va(0x101C0000U);
 #endif
 }
 

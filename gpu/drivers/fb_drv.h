@@ -10,7 +10,23 @@
 #include "common/ring_client.h"
 #include "core/pipe.h"
 
+extern "C" char __user_image_end[]; // provided by the user linker scripts
+
 namespace fb {
+
+// Driver DMA windows sit at fixed offsets just above the user image (+0x1A0000 ...). Slide them
+// up together once the image grows into that range; fixed maps over the image are refused.
+inline uintptr_t driver_fixed_va(uintptr_t va) {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    constexpr uintptr_t kUserBase = 0x0000001000000000ULL;
+#else
+    constexpr uintptr_t kUserBase = 0x10000000U;
+#endif
+    constexpr uintptr_t kWindowLo = kUserBase + 0x1A0000u;
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(__user_image_end) + 0xFFFFu) & ~static_cast<uintptr_t>(0xFFFFu);
+    if (va < kWindowLo || va >= kUserBase + 0x400000u || end <= kWindowLo) return va;
+    return va + (end - kWindowLo);
+}
 
 struct FbDev {
     const char* name = nullptr;

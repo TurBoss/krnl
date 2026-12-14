@@ -269,17 +269,17 @@ inline void mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 uintptr_t vgpu_dma_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x00000010001B0000ULL;
+    return driver_fixed_va(0x00000010001B0000ULL);
 #else
-    return 0x101B0000U;
+    return driver_fixed_va(0x101B0000U);
 #endif
 }
 
 uintptr_t vgpu_cursor_dma_va() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x00000010001A0000ULL;
+    return driver_fixed_va(0x00000010001A0000ULL);
 #else
-    return 0x101A0000U;
+    return driver_fixed_va(0x101A0000U);
 #endif
 }
 

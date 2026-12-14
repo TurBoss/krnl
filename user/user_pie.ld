@@ -40,6 +40,7 @@ SECTIONS
     .bss : {
         *(.bss .bss.* .sbss .sbss.* COMMON)
     }
+    PROVIDE(__user_image_end = .);
 
     /DISCARD/ : {
         *(.eh_frame)

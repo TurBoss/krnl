@@ -168,11 +168,11 @@ constexpr size_t   kMaxI965Shaders   = 16u;
 
 uintptr_t i965_dma_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000240000ULL;
+    return driver_fixed_va(0x0000001000240000ULL);
 #elif defined(__i386__)
-    return 0x20080000U;
+    return driver_fixed_va(0x20080000U);
 #else
-    return 0x10240000U;
+    return driver_fixed_va(0x10240000U);
 #endif
 }
 

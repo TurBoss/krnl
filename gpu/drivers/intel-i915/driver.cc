@@ -129,11 +129,11 @@ constexpr uint32_t kCursorDmaOff   = 40960u; // [0xA000..0xDFFF] 16 KiB 64x64 AR
 
 uintptr_t i915_dma_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000200000ULL;
+    return driver_fixed_va(0x0000001000200000ULL);
 #elif defined(__i386__)
-    return 0x20040000U;
+    return driver_fixed_va(0x20040000U);
 #else
-    return 0x10200000U;
+    return driver_fixed_va(0x10200000U);
 #endif
 }
 

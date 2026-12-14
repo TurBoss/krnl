@@ -26,6 +26,7 @@ SECTIONS
     .bss : ALIGN(4096) {
         *(.bss .bss.* .sbss .sbss.* .lbss .lbss.* COMMON)
     }
+    PROVIDE(__user_image_end = .);
 
     /DISCARD/ : {
         *(.eh_frame)
