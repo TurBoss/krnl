@@ -110,6 +110,9 @@ struct FbDev {
     gpu::pipe::Shader* (*pipe_shader_create)(FbDev* self, const gpu::shader::Module& ir) = nullptr;
     void (*pipe_shader_destroy)(FbDev* self, gpu::pipe::Shader* sh) = nullptr;
     bool (*pipe_draw)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
+    // Optional: false when the driver cannot execute this resolved draw; gpu-srv then runs it in software
+    // (same conditions as the per-shader fallback).
+    bool (*pipe_draw_supported)(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
     bool (*pipe_clear)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear) = nullptr;
     // Writes and copies ordered with previously submitted GPU work.
     bool (*pipe_write)(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) = nullptr;

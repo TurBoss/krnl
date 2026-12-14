@@ -1,0 +1,74 @@
+// Intel Gen12 shader compiler driver: selection, register allocation, scoreboard, encoding
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/intel-xe/eu/isel.h"
+
+namespace fb::xe::eu {
+
+namespace {
+
+// Wa_14013745556: the EOT instruction always carries @1; its SBID waits move to a SYNC.NOP
+// (fs_generator::generate_code).
+const char* eot_swsb(gpu::Vec<Inst>& prog) {
+    for (size_t k = 0; k < prog.size(); ++k) {
+        if (!prog[k].eot) continue;
+        Swsb& s = prog[k].swsb;
+        const uint8_t wait = s.mode & (kSbidSrc | kSbidDst);
+        if (wait) {
+            Inst n;
+            n.op = Op::kSync, n.cmod = kSyncNop, n.exec = 1, n.nomask = true;
+            n.dst = null_reg(Type::kUB), n.src[0] = null_reg(Type::kUB);
+            n.swsb.regdist = s.regdist, n.swsb.sbid = s.sbid, n.swsb.mode = wait;
+            s.mode &= kSbidSet;
+            if (!s.mode) s.sbid = 0;
+            gpu::Vec<Inst> out;
+            if (!out.reserve(prog.size() + 1)) return "out of memory";
+            for (size_t j = 0; j < prog.size(); ++j) {
+                if (j == k) out.push(n);
+                out.push(prog[j]);
+            }
+            prog = static_cast<gpu::Vec<Inst>&&>(out);
+            ++k;
+        }
+        prog[k].swsb.regdist = 1;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+namespace cg {
+
+const char* compile_program(const gpu::shader::Module& m, const CgOptions& o, Program& p, gpu::Vec<Inst>* list) {
+    const char* e = nullptr;
+    p = Program{};
+    p.stage = m.stage;
+    cg::Isel is(m, o, p);
+    e = is.run();
+    uint32_t grfs = 0;
+    if (!e) e = cg::allocate(is.code, is.nv, is.ra_lo, cg::kMsgBase, grfs);
+    gpu::Vec<Inst> prog;
+    if (!e && !prog.reserve(is.code.size())) e = "out of memory";
+    if (!e) {
+        for (const cg::VInst& v : is.code) prog.push(v.i);
+        e = lower_scoreboard(prog);
+    }
+    if (!e) e = eot_swsb(prog);
+    if (!e) e = assemble(prog, p.code);
+    if (e) return e;
+    if (list) *list = static_cast<gpu::Vec<Inst>&&>(prog);
+    p.grfs = kGrfs; // message payloads live in g112-g127
+    p.insts = static_cast<uint32_t>(p.code.size() / 4);
+    return nullptr;
+}
+
+} // namespace cg
+
+bool compile(const gpu::shader::Module& m, const CgOptions& o, Program& p, const char** err) {
+    const char* e = cg::compile_program(m, o, p, nullptr);
+    if (e && err) *err = e;
+    return !e;
+}
+
+} // namespace fb::xe::eu

@@ -1,4 +1,4 @@
-// Intel DG1 forcewake, MOCS, DDI, CDCLK, DPLL, PHY and LRC tables (generated from Linux i915)
+// Intel DG1 forcewake, MOCS, DDI, CDCLK, DPLL, PHY, LRC tables and GT register constants (generated from Linux i915)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -14,6 +14,8 @@
 //   drivers/gpu/drm/i915/display/intel_dpll_mgr.c:2675 icl_dp_combo_pll_19_2MHz_values
 //   drivers/gpu/drm/i915/display/intel_combo_phy.c:34 icl_procmon_values
 //   drivers/gpu/drm/i915/gt/intel_lrc.c:227 gen12_xcs_offsets
+//   drivers/gpu/drm/i915/gt/intel_lrc.c:455 gen12_rcs_offsets
+//   drivers/gpu/drm/i915/gt/intel_gt_regs.h, intel_engine_regs.h, intel_gpu_commands.h: register and command macros
 // Regenerate with gpu/drivers/intel-xe/gen/xegen.cc; do not edit.
 //
 // Copyright © 2006-2016 Intel Corporation
@@ -264,5 +266,99 @@ inline constexpr uint8_t kGen12XcsOffsets[] = {
     0x22, 0x81, 0x21, 0x81, 0x20, 0x81, 0x1f, 0x81, 0x1e, 0x81, 0x1d, 0x81,
     0x1c, 0x00,
 };
+
+// Gen12 RCS context image layout bytes for set_offsets() (gen12_rcs_offsets).
+inline constexpr uint8_t kGen12RcsOffsets[] = {
+    0x81, 0x4d, 0x81, 0x11, 0x0d, 0x0c, 0x0e, 0x0f, 0x5a, 0x50, 0x44, 0x70,
+    0x71, 0x72, 0x60, 0x81, 0x2d, 0x85, 0x49, 0x81, 0x6a, 0x81, 0x23, 0x81,
+    0x22, 0x81, 0x21, 0x81, 0x20, 0x81, 0x1f, 0x81, 0x1e, 0x81, 0x1d, 0x81,
+    0x1c, 0x43, 0x6c, 0x82, 0x6a, 0x82, 0x6b, 0x86, 0x01, 0x32, 0x8d, 0x73,
+    0x82, 0x62, 0x82, 0x62, 0x82, 0x62, 0x82, 0x62, 0x82, 0x62, 0x82, 0x62,
+    0x0a, 0x27, 0x30, 0x5e, 0x5f, 0x81, 0x56, 0x5c, 0x54, 0x55, 0x56, 0x82,
+    0x07, 0x83, 0x00, 0x83, 0x01, 0x83, 0x02, 0x83, 0x03, 0x83, 0x04, 0x83,
+    0x05, 0x83, 0x06, 0x83, 0x07, 0x83, 0x08, 0x83, 0x09, 0x83, 0x0a, 0x83,
+    0x0b, 0x83, 0x0c, 0x83, 0x0d, 0x83, 0x0e, 0x83, 0x0f, 0x83, 0x10, 0x83,
+    0x11, 0x83, 0x12, 0x83, 0x13, 0x83, 0x14, 0x83, 0x15, 0x83, 0x16, 0x83,
+    0x17, 0x83, 0x18, 0x83, 0x19, 0x83, 0x1a, 0x83, 0x1b, 0x83, 0x1c, 0x83,
+    0x1d, 0x83, 0x1e, 0x83, 0x1f, 0x1a, 0x21, 0x81, 0x00,
+};
+
+// i915 register offsets, fields and command bits (intel_gt_regs.h, intel_engine_regs.h,
+// intel_gpu_commands.h, i915_reg.h), named after their macros; engine registers at base 0.
+namespace i915 {
+inline constexpr uint32_t GEN8_MCR_SELECTOR = 0x00000fdc;
+inline constexpr uint32_t GEN11_MCR_SLICE_MASK = 0x78000000;
+inline constexpr uint32_t GEN11_MCR_SUBSLICE_MASK = 0x07000000;
+inline constexpr uint32_t GEN11_GT_SLICE_ENABLE = 0x00009138;
+inline constexpr uint32_t GEN11_GT_S_ENA_MASK = 0x000000ff;
+inline constexpr uint32_t GEN12_GT_GEOMETRY_DSS_ENABLE = 0x0000913c;
+inline constexpr uint32_t GEN11_EU_DISABLE = 0x00009134;
+inline constexpr uint32_t GEN11_EU_DIS_MASK = 0x000000ff;
+inline constexpr uint32_t GEN11_COMMON_SLICE_CHICKEN3 = 0x00007304;
+inline constexpr uint32_t GEN12_DISABLE_CPS_AWARE_COLOR_PIPE = 0x00000200;
+inline constexpr uint32_t DG1_FLOAT_POINT_BLEND_OPT_STRICT_MODE_EN = 0x00001000;
+inline constexpr uint32_t GEN8_CS_CHICKEN1 = 0x00002580;
+inline constexpr uint32_t GEN9_PREEMPT_GPGPU_LEVEL_MASK = 0x00000006;
+inline constexpr uint32_t GEN9_PREEMPT_GPGPU_THREAD_GROUP_LEVEL = 0x00000002;
+inline constexpr uint32_t GEN12_FF_MODE2 = 0x00006604;
+inline constexpr uint32_t FF_MODE2_TDS_TIMER_128 = 0x00040000;
+inline constexpr uint32_t FF_MODE2_GS_TIMER_224 = 0xe0000000;
+inline constexpr uint32_t GEN8_WM_CHICKEN2 = 0x00005584;
+inline constexpr uint32_t WAIT_ON_DEPTH_STALL_DONE_DISABLE = 0x00000020;
+inline constexpr uint32_t HIZ_CHICKEN = 0x00007018;
+inline constexpr uint32_t DG1_HZ_READ_SUPPRESSION_OPTIMIZATION_DISABLE = 0x00004000;
+inline constexpr uint32_t GEN10_DFR_RATIO_EN_AND_CHICKEN = 0x00009550;
+inline constexpr uint32_t DFR_DISABLE = 0x00000200;
+inline constexpr uint32_t GEN7_MISCCPCTL = 0x00009424;
+inline constexpr uint32_t GEN12_DOP_CLOCK_GATE_RENDER_ENABLE = 0x00000002;
+inline constexpr uint32_t SUBSLICE_UNIT_LEVEL_CLKGATE2 = 0x00009528;
+inline constexpr uint32_t CPSSUNIT_CLKGATE_DIS = 0x00000200;
+inline constexpr uint32_t UNSLICE_UNIT_LEVEL_CLKGATE2 = 0x000094e4;
+inline constexpr uint32_t VSUNIT_CLKGATE_DIS_TGL = 0x00080000;
+inline constexpr uint32_t VDBOX_CGCTL3F10 = 0x00003f10;
+inline constexpr uint32_t IECPUNIT_CLKGATE_DIS = 0x00400000;
+inline constexpr uint32_t GEN9_CS_DEBUG_MODE1 = 0x000020ec;
+inline constexpr uint32_t FF_DOP_CLOCK_GATE_DISABLE = 0x00000002;
+inline constexpr uint32_t GEN8_ROW_CHICKEN2 = 0x0000e4f4;
+inline constexpr uint32_t GEN12_DISABLE_EARLY_READ = 0x00004000;
+inline constexpr uint32_t GEN7_FF_THREAD_MODE = 0x000020a0;
+inline constexpr uint32_t GEN12_FF_TESSELATION_DOP_GATE_DISABLE = 0x00080000;
+inline constexpr uint32_t GEN10_SAMPLER_MODE = 0x0000e18c;
+inline constexpr uint32_t ENABLE_SMALLPL = 0x00008000;
+inline constexpr uint32_t GEN11_INDIRECT_STATE_BASE_ADDR_OVERRIDE = 0x00000001;
+inline constexpr uint32_t GEN12_CS_DEBUG_MODE2 = 0x000020d8;
+inline constexpr uint32_t INSTRUCTION_STATE_CACHE_INVALIDATE = 0x00000040;
+inline constexpr uint32_t GEN12_GFX_TLB_INV_CR = 0x0000ced8;
+inline constexpr uint32_t GEN8_R_PWR_CLK_STATE = 0x000000c8;
+inline constexpr uint32_t GEN8_RPCS_ENABLE = 0x80000000;
+inline constexpr uint32_t GEN8_RPCS_S_CNT_ENABLE = 0x00040000;
+inline constexpr uint32_t GEN11_RPCS_S_CNT_SHIFT = 0x0000000c;
+inline constexpr uint32_t RENDER_RING_BASE = 0x00002000;
+inline constexpr uint32_t GFX_OP_PIPE_CONTROL = 0x7a000004;
+inline constexpr uint32_t PIPE_CONTROL_COMMAND_CACHE_INVALIDATE = 0x20000000;
+inline constexpr uint32_t PIPE_CONTROL_TILE_CACHE_FLUSH = 0x10000000;
+inline constexpr uint32_t PIPE_CONTROL_FLUSH_L3 = 0x08000000;
+inline constexpr uint32_t PIPE_CONTROL_GLOBAL_GTT_IVB = 0x01000000;
+inline constexpr uint32_t PIPE_CONTROL_STORE_DATA_INDEX = 0x00200000;
+inline constexpr uint32_t PIPE_CONTROL_CS_STALL = 0x00100000;
+inline constexpr uint32_t PIPE_CONTROL_TLB_INVALIDATE = 0x00040000;
+inline constexpr uint32_t PIPE_CONTROL_QW_WRITE = 0x00004000;
+inline constexpr uint32_t PIPE_CONTROL_DEPTH_STALL = 0x00002000;
+inline constexpr uint32_t PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH = 0x00001000;
+inline constexpr uint32_t PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE = 0x00000800;
+inline constexpr uint32_t PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE = 0x00000400;
+inline constexpr uint32_t PIPE_CONTROL0_HDC_PIPELINE_FLUSH = 0x00000200;
+inline constexpr uint32_t PIPE_CONTROL_FLUSH_ENABLE = 0x00000080;
+inline constexpr uint32_t PIPE_CONTROL_DC_FLUSH_ENABLE = 0x00000020;
+inline constexpr uint32_t PIPE_CONTROL_VF_CACHE_INVALIDATE = 0x00000010;
+inline constexpr uint32_t PIPE_CONTROL_CONST_CACHE_INVALIDATE = 0x00000008;
+inline constexpr uint32_t PIPE_CONTROL_STATE_CACHE_INVALIDATE = 0x00000004;
+inline constexpr uint32_t PIPE_CONTROL_STALL_AT_SCOREBOARD = 0x00000002;
+inline constexpr uint32_t PIPE_CONTROL_DEPTH_CACHE_FLUSH = 0x00000001;
+inline constexpr uint32_t MI_LOAD_REGISTER_IMM = 0x11000001;
+inline constexpr uint32_t MI_LRI_LRM_CS_MMIO = 0x00080000;
+inline constexpr uint32_t MI_BATCH_BUFFER_END = 0x05000000;
+inline constexpr uint32_t MI_BATCH_BUFFER_START_GEN8 = 0x18800001;
+} // namespace i915
 
 } // namespace fb::xe::tables

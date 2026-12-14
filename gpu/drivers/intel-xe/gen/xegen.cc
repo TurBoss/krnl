@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -471,6 +472,18 @@ public:
         return out;
     }
 
+    // Integer value of a macro expression evaluated with the macros of the given files.
+    uint64_t value(const std::vector<std::string>& files, const std::string& expr) {
+        Macros mac;
+        mac.addFile("#define _MMIO(r) (r)\n#define MCR_REG(r) (r)\n");
+        for (const auto& f : files) mac.addFile(src(f).text);
+        try {
+            return Eval(expand(mac, tokenize(expr)), {}).run();
+        } catch (const std::exception& e) {
+            fail(expr + ": " + e.what());
+        }
+    }
+
     const std::vector<std::string>& used() const { return used_; }
     void note(std::string s) { used_.push_back(std::move(s)); }
     std::string version() const {
@@ -673,13 +686,66 @@ std::string genProcmon(Linux& lx) {
 }
 
 std::string genLrcOffsets(Linux& lx) {
-    const Table t = lx.table(kI915 + "gt/intel_lrc.c", "gen12_xcs_offsets", {});
-    std::string o = "// Gen12 xCS context image layout bytes for set_offsets() (gen12_xcs_offsets).\n"
-                    "inline constexpr uint8_t kGen12XcsOffsets[] = {";
-    size_t n = 0;
-    for (const auto& e : t.root.list) o += std::format("{}{}", n++ % 12 ? " " : "\n    ", hex(ev(e), 2) + ",");
-    if (t.root.list.empty() || ev(t.root.list.back()) != 0) fail("gen12_xcs_offsets must end with END");
-    return o + "\n};\n\n";
+    std::string o;
+    for (const auto& [arr, out, what] : {std::tuple{"gen12_xcs_offsets", "kGen12XcsOffsets", "xCS"},
+                                         std::tuple{"gen12_rcs_offsets", "kGen12RcsOffsets", "RCS"}}) {
+        const Table t = lx.table(kI915 + "gt/intel_lrc.c", arr, {});
+        o += std::format("// Gen12 {} context image layout bytes for set_offsets() ({}).\n"
+                         "inline constexpr uint8_t {}[] = {{",
+                         what, arr, out);
+        size_t n = 0;
+        for (const auto& e : t.root.list) o += std::format("{}{}", n++ % 12 ? " " : "\n    ", hex(ev(e), 2) + ",");
+        if (t.root.list.empty() || ev(t.root.list.back()) != 0) fail(std::string(arr) + " must end with END");
+        o += "\n};\n\n";
+    }
+    return o;
+}
+
+// i915 register offsets, bits and command flags used by the RCS bring-up and workarounds, by macro name.
+std::string genI915Consts(Linux& lx) {
+    const std::vector<std::string> files = {kI915 + "gt/intel_gt_regs.h", kI915 + "gt/intel_engine_regs.h",
+                                            kI915 + "gt/intel_gpu_commands.h", kI915 + "i915_reg_defs.h",
+                                            kI915 + "i915_reg.h"};
+    static const char* const kNames[] = {
+        // MCR steering and fuses (intel_gt_regs.h, intel_sseu.c gen12_sseu_info_init)
+        "GEN8_MCR_SELECTOR", "GEN11_MCR_SLICE_MASK", "GEN11_MCR_SUBSLICE_MASK", "GEN11_GT_SLICE_ENABLE",
+        "GEN11_GT_S_ENA_MASK", "GEN12_GT_GEOMETRY_DSS_ENABLE", "GEN11_EU_DISABLE", "GEN11_EU_DIS_MASK",
+        // context workarounds (gen12_ctx_workarounds_init, dg1_ctx_workarounds_init)
+        "GEN11_COMMON_SLICE_CHICKEN3", "GEN12_DISABLE_CPS_AWARE_COLOR_PIPE", "DG1_FLOAT_POINT_BLEND_OPT_STRICT_MODE_EN",
+        "GEN8_CS_CHICKEN1", "GEN9_PREEMPT_GPGPU_LEVEL_MASK", "GEN9_PREEMPT_GPGPU_THREAD_GROUP_LEVEL", "GEN12_FF_MODE2",
+        "FF_MODE2_TDS_TIMER_128", "FF_MODE2_GS_TIMER_224", "GEN8_WM_CHICKEN2", "WAIT_ON_DEPTH_STALL_DONE_DISABLE",
+        "HIZ_CHICKEN", "DG1_HZ_READ_SUPPRESSION_OPTIMIZATION_DISABLE",
+        // GT workarounds (gen12_gt_workarounds_init, dg1_gt_workarounds_init)
+        "GEN10_DFR_RATIO_EN_AND_CHICKEN", "DFR_DISABLE", "GEN7_MISCCPCTL", "GEN12_DOP_CLOCK_GATE_RENDER_ENABLE",
+        "SUBSLICE_UNIT_LEVEL_CLKGATE2", "CPSSUNIT_CLKGATE_DIS", "UNSLICE_UNIT_LEVEL_CLKGATE2", "VSUNIT_CLKGATE_DIS_TGL",
+        "VDBOX_CGCTL3F10(0)", "IECPUNIT_CLKGATE_DIS",
+        // RCS engine workarounds (rcs_engine_wa_init, general_render_compute_wa_init)
+        "GEN9_CS_DEBUG_MODE1", "FF_DOP_CLOCK_GATE_DISABLE", "GEN8_ROW_CHICKEN2", "GEN12_DISABLE_EARLY_READ",
+        "GEN7_FF_THREAD_MODE", "GEN12_FF_TESSELATION_DOP_GATE_DISABLE", "GEN10_SAMPLER_MODE", "ENABLE_SMALLPL",
+        "GEN11_INDIRECT_STATE_BASE_ADDR_OVERRIDE",
+        // Wa_18022495364 (gen12_invalidate_state_cache), TLB invalidation, RPCS
+        "GEN12_CS_DEBUG_MODE2", "INSTRUCTION_STATE_CACHE_INVALIDATE", "GEN12_GFX_TLB_INV_CR", "GEN8_R_PWR_CLK_STATE(0)",
+        "GEN8_RPCS_ENABLE", "GEN8_RPCS_S_CNT_ENABLE", "GEN11_RPCS_S_CNT_SHIFT", "RENDER_RING_BASE",
+        // PIPE_CONTROL (intel_gpu_commands.h)
+        "GFX_OP_PIPE_CONTROL(6)", "PIPE_CONTROL_COMMAND_CACHE_INVALIDATE", "PIPE_CONTROL_TILE_CACHE_FLUSH",
+        "PIPE_CONTROL_FLUSH_L3", "PIPE_CONTROL_GLOBAL_GTT_IVB", "PIPE_CONTROL_STORE_DATA_INDEX", "PIPE_CONTROL_CS_STALL",
+        "PIPE_CONTROL_TLB_INVALIDATE", "PIPE_CONTROL_QW_WRITE", "PIPE_CONTROL_DEPTH_STALL",
+        "PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH", "PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE",
+        "PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE", "PIPE_CONTROL0_HDC_PIPELINE_FLUSH", "PIPE_CONTROL_FLUSH_ENABLE",
+        "PIPE_CONTROL_DC_FLUSH_ENABLE", "PIPE_CONTROL_VF_CACHE_INVALIDATE", "PIPE_CONTROL_CONST_CACHE_INVALIDATE",
+        "PIPE_CONTROL_STATE_CACHE_INVALIDATE", "PIPE_CONTROL_STALL_AT_SCOREBOARD", "PIPE_CONTROL_DEPTH_CACHE_FLUSH",
+        "MI_LOAD_REGISTER_IMM(1)", "MI_LRI_LRM_CS_MMIO", "MI_BATCH_BUFFER_END", "MI_BATCH_BUFFER_START_GEN8",
+    };
+    std::string o = "// i915 register offsets, fields and command bits (intel_gt_regs.h, intel_engine_regs.h,\n"
+                    "// intel_gpu_commands.h, i915_reg.h), named after their macros; engine registers at base 0.\n"
+                    "namespace i915 {\n";
+    for (const char* n : kNames) {
+        std::string id = n;
+        if (const size_t p = id.find('('); p != std::string::npos) id.resize(p);
+        o += std::format("inline constexpr uint32_t {} = {};\n", id, hex(lx.value(files, n), 8));
+    }
+    lx.note(kI915 + "gt/intel_gt_regs.h, intel_engine_regs.h, intel_gpu_commands.h: register and command macros");
+    return o + "} // namespace i915\n\n";
 }
 
 // Leading copyright lines of every source file used, plus the MIT notice they are licensed under.
@@ -734,8 +800,9 @@ int main(int argc, char** argv) {
         body += genComboPll(lx);
         body += genProcmon(lx);
         body += genLrcOffsets(lx);
+        body += genI915Consts(lx);
 
-        std::string o = "// Intel DG1 forcewake, MOCS, DDI, CDCLK, DPLL, PHY and LRC tables (generated from Linux i915)\n"
+        std::string o = "// Intel DG1 forcewake, MOCS, DDI, CDCLK, DPLL, PHY, LRC tables and GT register constants (generated from Linux i915)\n"
                         "// Copyright (C) 2026 René Rebe <rene@exactco.de>\n// SPDX-License-Identifier: GPL-2.0-only\n//\n";
         o += "// Source: " + lx.version() + ":\n";
         for (const auto& u : lx.used()) o += "//   " + u + "\n";

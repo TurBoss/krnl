@@ -1,0 +1,85 @@
+// Intel Gen12 shader compiler: vendor-neutral shader IR to SIMD8 EU programs (VS and FS)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/shader/ir.h"
+#include "core/vec.h"
+#include <stdint.h>
+
+namespace fb::xe::eu {
+
+// Driver contract:
+//  - Binding table: FS render target n at n; texture unit u at kBtTex + u (sampler state u);
+//    pulled constant buffer Program::pull[k] at kBtCbuf + k (RAW buffer surface, 16 byte granular).
+//  - Push constants: Program::push lists the vec4s of the push buffer in order (two per GRF); the
+//    driver gathers them from the bound constant buffers into one 3DSTATE_CONSTANT_XS buffer. Entries
+//    with binding kDriverCb hold driver values: VS (vertex id base u32 = indexed ? base_vertex : first,
+//    0, 0, 0); FS (fragcoord y scale, fragcoord y offset, 0, 0) as f32.
+//  - VS: inputs are vertex elements in Program::vs_attrs order, 4 dwords each, then one element whose
+//    components 2 / 3 receive VertexID / InstanceID (3DSTATE_VF_SGVS) when either is used. Outputs go to
+//    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
+//  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
+//    with no attributes and no push constants SBE must still declare one attribute (Mesa
+//    gfx9_ps_header_only_workaround).
+inline constexpr uint16_t kDriverCb = 0xffff;
+inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 16, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
+
+struct CgOptions {
+    uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
+    uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
+    bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
+};
+
+struct PushRef {
+    uint16_t binding = 0; // IR constant buffer binding
+    uint32_t vec4 = 0;    // vec4 index within it
+};
+
+struct VsAttr {
+    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric; // kGeneric (location = index), kVertexId, kInstanceId
+    uint8_t index = 0;
+};
+
+struct VueSlot {
+    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
+    uint8_t index = 0;
+};
+
+struct FsInput {
+    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
+    uint8_t index = 0;
+    bool flat = false;
+};
+
+struct Program {
+    gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
+    gpu::Vec<uint32_t> code;      // native instructions, little-endian dwords
+    uint32_t grf_start = 0;       // dispatch GRF start register (data after g0 / g1 / barycentrics)
+    uint32_t push_regs = 0;       // constant URB read length in GRFs
+    gpu::Vec<PushRef> push;       // 2 * push_regs entries (padding repeats the last)
+    gpu::Vec<uint16_t> pull;      // constant buffer bindings read through the data port
+    uint32_t tex_mask = 0;        // texture units sampled
+    uint32_t grfs = 0;            // registers used
+    uint32_t insts = 0;
+    // VS
+    gpu::Vec<VsAttr> vs_attrs;    // vertex elements read, in payload order
+    gpu::Vec<VueSlot> vue;        // VUE slots from 2 on
+    uint32_t urb_read_regs = 0;   // VS: vertex URB entry read length in 256-bit units
+    uint32_t vue_slots = 0;       // VS: total VUE slots including the header and position
+    bool point_size = false, vertex_id = false, instance_id = false;
+    uint8_t clip_slots = 0;       // VS: VUE slots 2 / 3 hold clip distances 0-3 / 4-7 (bit per slot)
+    // FS
+    gpu::Vec<FsInput> fs_inputs;  // setup attributes in SBE order
+    uint32_t bary_mask = 0;       // FS: barycentric modes delivered in the payload (kBary* bits)
+    bool src_depth = false, src_w = false; // FS: payload pieces requested
+    bool kills = false, writes_depth = false;
+    uint8_t color_mask = 0;       // FS: render targets written
+};
+
+// Compiles a module that passed gpu::shader::validate(); false with *err when the module is beyond what
+// the backend supports (the caller then runs it in software).
+bool compile(const gpu::shader::Module& m, const CgOptions& o, Program& p, const char** err);
+
+} // namespace fb::xe::eu

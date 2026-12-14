@@ -1,0 +1,400 @@
+// Intel Xe (DG1) execlists engines without GuC: shared PPGTT, LRC images, rings, requests, CSB and breadcrumbs
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "gt.h"
+#include "regs.h"
+#include "xe_tables.h"
+#include "core/mem.h"
+
+namespace fb::xe {
+
+// PPGTT directories below the PML4: 512 entries per 4 KiB table (gen8 format).
+struct PpgttPd {
+    Mem mem;
+    Mem pt[512];
+};
+struct PpgttPdp {
+    Mem mem;
+    PpgttPd* pd[512];
+};
+
+namespace {
+
+namespace T = tables::i915;
+
+// Engine registers relative to the engine base (L/gt/intel_engine_regs.h).
+constexpr uint32_t kRingHead = 0x34, kHwsPga = 0x80, kHwstam = 0x98, kMiMode = 0x9c, kEir = 0xb0, kEmr = 0xb4;
+constexpr uint32_t kEsr = 0xb8, kCmdCctl = 0xc4, kExeclistStatusLo = 0x234, kRingMode = 0x29c, kCsbPtr = 0x3a0;
+constexpr uint32_t kActhd = 0x74, kElsq = 0x510, kElCtrl = 0x550, kCsbMmio0 = 0x370, kCsbMmio6 = 0x3c0;
+constexpr uint32_t kStopRing = 1u << 8, kDisableLegacyMode = 1u << 3, kElCtrlLoad = 1;
+// GT-level registers (L/gt/intel_gt_regs.h:365, 961, 1052; L/i915_perf_oa_regs.h:93).
+constexpr uint32_t kPatIndex = 0x4800, kLncfMocs = 0xb020, kOaTlbInv = 0xceec;
+constexpr uint32_t kCsbIdle = 0x7ff;
+// Engine class in the context descriptor (L/gt/intel_engine_types.h).
+constexpr uint32_t kRenderClass = 0, kCopyClass = 3;
+
+// gen12_pte_encode() with PAT index 3 (uncached), gen8_pde_encode() (L/gt/gen8_ppgtt.c:19-86).
+constexpr uint64_t kPteP = 1, kPteRw = 2, kPtePat3 = 1u << 3 | 1u << 4, kPteLm = 1u << 11;
+constexpr uint64_t kAddrMask = 0x0000fffffffff000ull;
+
+void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+uint32_t ld(const volatile uint32_t* p) { return abi::le32_to_cpu(*p); }
+void put(volatile uint32_t* p, uint32_t v) { *p = abi::cpu_to_le32(v); }
+
+void fill_page(Device& d, const Mem& m, uint32_t v) {
+    auto* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, m.lmem));
+    for (uint64_t i = 0; i < m.size / 4; ++i) put(p + i, v);
+}
+
+Mem table_page(Device& d) {
+    Mem m = lmem_alloc(d, kPage, kPage, true);
+    if (m) fill_page(d, m, 0);
+    return m;
+}
+
+void wr_entry(Device& d, const Mem& table, uint32_t idx, uint64_t v) {
+    auto* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, table.lmem + idx * 8));
+    put(p, static_cast<uint32_t>(v));
+    put(p + 1, static_cast<uint32_t>(v >> 32));
+}
+
+// Walk and populate PML4 -> PDP -> PD -> PT for one 4 KiB page; pte 0 clears.
+bool set_pte(Device& d, uint64_t va, uint64_t pte) {
+    Ppgtt& g = *d.ppgtt;
+    const uint32_t i4 = va >> 39 & 511, i3 = va >> 30 & 511, i2 = va >> 21 & 511, i1 = va >> 12 & 511;
+    PpgttPdp*& pdp = g.pdp[i4];
+    if (!pdp) {
+        if (!pte) return true;
+        if (!(pdp = gpu::make<PpgttPdp>()) || !(pdp->mem = table_page(d))) return false;
+        wr_entry(d, g.pml4, i4, pdp->mem.lmem | kPteRw | kPteP);
+    }
+    PpgttPd*& pd = pdp->pd[i3];
+    if (!pd) {
+        if (!pte) return true;
+        if (!(pd = gpu::make<PpgttPd>()) || !(pd->mem = table_page(d))) return false;
+        wr_entry(d, pdp->mem, i3, pd->mem.lmem | kPteRw | kPteP);
+    }
+    Mem& pt = pd->pt[i2];
+    if (!pt) {
+        if (!pte) return true;
+        if (!(pt = table_page(d))) return false;
+        wr_entry(d, pd->mem, i2, pt.lmem | kPteRw | kPteP);
+    }
+    wr_entry(d, pt, i1, pte);
+    return true;
+}
+
+void tlb_invalidate_all(Device& d) {
+    if (d.bcs && d.bcs->ok) engine_tlb_invalidate(*d.bcs);
+    if (d.rcs && d.rcs->ok) engine_tlb_invalidate(*d.rcs);
+}
+
+bool ppgtt_map(Device& d, const Mem& m) {
+    for (uint64_t off = 0; off < m.size; off += kPage)
+        if (!set_pte(d, m.gtt + off, ((m.lmem + off) & kAddrMask) | kPteLm | kPtePat3 | kPteRw | kPteP)) return false;
+    tlb_invalidate_all(d);
+    return true;
+}
+
+void ppgtt_unmap(Device& d, const Mem& m) {
+    for (uint64_t off = 0; off < m.size; off += kPage) (void)set_pte(d, m.gtt + off, 0);
+    tlb_invalidate_all(d);
+}
+
+uint32_t rd(Engine& e, uint32_t r) { return e.d->rd(e.base + r); }
+void wr(Engine& e, uint32_t r, uint32_t v) { e.d->wr(e.base + r, v); }
+
+// reset_csb_pointers() (L/gt/intel_execlists_submission.c:2804-2843).
+void csb_reset(Engine& e) {
+    const uint32_t reset = kCsbEntries - 1;
+    wr(e, kCsbPtr, 0xffffu << 16 | reset << 8 | reset);
+    (void)rd(e, kCsbPtr);
+    put(hws(e) + kHwsCsbWrite, reset);
+    for (uint32_t i = 0; i < kCsbEntries * 2; ++i) hws(e)[kHwsCsb + i] = ~0u;
+    wr(e, kCsbPtr, 0xffffu << 16 | reset << 8 | reset);
+    (void)rd(e, kCsbPtr);
+    e.csb_head = reset;
+}
+
+// process_csb() with the gen12 parse; stale entries come from EXECLISTS_STATUS_BUF{,2} (wa_csb_read).
+void csb_process(Engine& e) {
+    const uint32_t tail = ld(hws(e) + kHwsCsbWrite) & 0xff;
+    if (tail >= kCsbEntries) return;
+    while (e.csb_head != tail) {
+        e.csb_head = (e.csb_head + 1) % kCsbEntries;
+        volatile uint32_t* p = hws(e) + kHwsCsb + 2 * e.csb_head;
+        uint32_t lo = ld(p), hi = ld(p + 1);
+        if (lo == ~0u && hi == ~0u) {
+            (void)e.d->wait_for([&] { return ld(p) != ~0u || ld(p + 1) != ~0u; }, 10);
+            lo = ld(p), hi = ld(p + 1);
+            if (lo == ~0u && hi == ~0u) {
+                const uint32_t r = e.csb_head < 6 ? kCsbMmio0 + 8 * e.csb_head : kCsbMmio6 + 8 * (e.csb_head - 6);
+                lo = rd(e, r), hi = rd(e, r + 4);
+            }
+        }
+        p[0] = ~0u;
+        p[1] = ~0u;
+        const bool to_valid = (lo >> 15 & 0x7ff) != kCsbIdle, away_valid = (hi >> 15 & 0x7ff) != kCsbIdle;
+        if (!away_valid || (lo & 1)) e.pending = false; // promote of the ELSQ contents
+        e.active = to_valid;
+    }
+    (void)rd(e, kCsbPtr); // "magic delay for tgl" posting read
+}
+
+// Requests stay below half the ring; entering a half waits for the last request of its previous lap.
+bool ring_enter(Engine& e, uint32_t half) {
+    if (!(e.touched & 1u << half) && e.half_seqno[half] && !engine_wait(e, e.half_seqno[half])) return false;
+    e.touched |= 1u << half;
+    return true;
+}
+
+// execlists_submit_ports(): port 1 empty, port 0 our context, then load (L/gt/intel_execlists_submission.c:905-939).
+bool submit(Engine& e) {
+    Device& d = *e.d;
+    if (!d.wait_for([&] {
+            csb_process(e);
+            return !e.pending;
+        }, 100000)) {
+        d.log(e.name, ~0ull, ": ELSQ load not promoted");
+        engine_dump(e);
+        e.ok = false;
+        return false;
+    }
+    put(lrc_regs(e) + kCtxRingTail + 1, e.tail);
+    wmb();
+    const uint32_t cls = e.kind == EngineKind::kRender ? kRenderClass : kCopyClass;
+    const uint64_t desc = (e.lrc.gtt & 0xfffff000u) | 0x18 | 0x100 | 1 | (e.first ? 4u : 0u) |
+                          static_cast<uint64_t>(e.ctx_id << 5 | 0u << 16 | cls << 29) << 32;
+    e.first = false;
+    wr(e, kElsq + 8, 0);
+    wr(e, kElsq + 12, 0);
+    wr(e, kElsq, static_cast<uint32_t>(desc));
+    wr(e, kElsq + 4, static_cast<uint32_t>(desc >> 32));
+    wr(e, kElCtrl, kElCtrlLoad);
+    e.pending = true;
+    return true;
+}
+
+void emit_pipe_control(Engine& e, uint32_t flags0, uint32_t flags1, uint32_t addr, uint32_t data = 0) {
+    ring_emit(e, T::GFX_OP_PIPE_CONTROL | flags0);
+    ring_emit(e, flags1);
+    ring_emit(e, addr);
+    ring_emit(e, 0);
+    ring_emit(e, data);
+    ring_emit(e, 0);
+}
+
+void emit_flush_dw(Engine& e, uint32_t flags, uint32_t addr, uint32_t value) {
+    ring_emit(e, kMiFlushDw | flags);
+    ring_emit(e, addr);
+    ring_emit(e, 0);
+    ring_emit(e, value);
+}
+
+// LRC: PPHWSP page, state page with the LRI layout of e.offsets (L/gt/intel_lrc.c:49-104, 841-922, 1521-1574).
+void lrc_init(Engine& e) {
+    Device& d = *e.d;
+    fill_page(d, e.lrc, 0);
+    volatile uint32_t* regs = lrc_regs(e);
+    uint32_t i = 0;
+    for (const uint8_t* p = e.offsets; *p;) {
+        if (*p & 0x80) {
+            i += *p++ & 0x7f;
+            continue;
+        }
+        uint32_t count = *p & 0x3f;
+        const bool posted = *p++ & 0x40;
+        put(regs + i++, 0x11000000 | (2 * count - 1) | (posted ? 1u << 12 : 0) | 1u << 19);
+        while (count--) {
+            uint32_t off = 0, v;
+            do {
+                v = *p++;
+                off = off << 7 | (v & 0x7f);
+            } while (v & 0x80);
+            put(regs + i, e.base + (off << 2));
+            i += 2;
+        }
+    }
+    put(regs + i, 0x05000001); // MI_BATCH_BUFFER_END | BIT(0) closes the inhibited first image
+    put(regs + kCtxContextControl + 1, reg::masked_en(1u << 3 | 1u << 0)); // INHIBIT_SYN_CTX_SWITCH, RESTORE_INHIBIT
+    put(regs + kCtxTimestamp + 1, 0);
+    put(regs + kCtxRingHead + 1, 0);
+    put(regs + kCtxRingTail + 1, 0);
+    put(regs + kCtxRingStart + 1, static_cast<uint32_t>(e.ring.gtt));
+    put(regs + kCtxRingCtl + 1, static_cast<uint32_t>(e.ring_bytes - kPage) | 1);
+    put(regs + kCtxPdp0Udw + 1, static_cast<uint32_t>(d.ppgtt->pml4.lmem >> 32));
+    put(regs + kCtxPdp0Ldw + 1, static_cast<uint32_t>(d.ppgtt->pml4.lmem));
+    put(regs + kCtxMiMode + 1, reg::masked_dis(kStopRing));
+    // RPCS: one slice, slice power gating only on gen12 (intel_sseu_make_rpcs(), gen12_sseu_info_init()).
+    if (e.kind == EngineKind::kRender)
+        put(regs + kCtxRPwrClkState + 1, T::GEN8_RPCS_ENABLE | T::GEN8_RPCS_S_CNT_ENABLE | 1u << T::GEN11_RPCS_S_CNT_SHIFT);
+}
+
+// execlists engine resume (L/gt/intel_execlists_submission.c:2854-2963) and engine_fake_wa_init CMD_CCTL.
+void engine_hw_init(Engine& e) {
+    Device& d = *e.d;
+    wr(e, kCmdCctl, reg::masked_field(0x3fff, 1u << 1 << 7 | 1u << 1)); // default MOCS index 1 (UC)
+    csb_reset(e);
+    wr(e, kHwstam, ~0u);
+    wr(e, kRingMode, reg::masked_en(kDisableLegacyMode));
+    wr(e, kMiMode, reg::masked_dis(kStopRing));
+    wr(e, kHwsPga, static_cast<uint32_t>(e.hwsp.gtt));
+    (void)rd(e, kHwsPga);
+    wr(e, kEmr, ~0u);
+    wr(e, kEir, ~0u);
+    if (const uint32_t esr = rd(e, kEsr)) d.log(e.name, ~0ull, ": engine error status at init ", esr);
+    wr(e, kEmr, ~1u);
+}
+
+bool on_map(Device& d, const Mem& m) { return ppgtt_map(d, m); }
+void on_unmap(Device& d, const Mem& m) { ppgtt_unmap(d, m); }
+
+} // namespace
+
+volatile uint32_t* hws(Engine& e) { return reinterpret_cast<volatile uint32_t*>(cpu_ptr(*e.d, e.hwsp.lmem)); }
+volatile uint32_t* lrc_regs(Engine& e) {
+    return reinterpret_cast<volatile uint32_t*>(cpu_ptr(*e.d, e.lrc.lmem + kPage));
+}
+
+// GEN12_*_TLB_INV_CR plus Wa_2207587034 OA TLB invalidation (L/gt/intel_tlb.c:49-111).
+void engine_tlb_invalidate(Engine& e) {
+    Device& d = *e.d;
+    wmb();
+    d.wr(e.tlb_inv, 1);
+    d.wr(kOaTlbInv, 1);
+    if (!d.wait(e.tlb_inv, 1, 0, 4000)) d.log(e.name, ~0ull, ": TLB invalidation timeout");
+}
+
+bool seqno_passed(Engine& e, uint32_t s) { return static_cast<int32_t>(ld(hws(e) + kHwsSeqno) - s) >= 0; }
+
+void engine_dump(Engine& e) {
+    Device& d = *e.d;
+    d.log(e.name, ~0ull, ": HEAD ", rd(e, kRingHead));
+    d.log(e.name, ~0ull, ": ACTHD ", rd(e, kActhd));
+    d.log(e.name, ~0ull, ": EIR ", rd(e, kEir));
+    d.log(e.name, ~0ull, ": ESR ", rd(e, kEsr));
+    d.log(e.name, ~0ull, ": EXECLIST_STATUS ", rd(e, kExeclistStatusLo));
+    d.log(e.name, ~0ull, ": seqno ", ld(hws(e) + kHwsSeqno));
+}
+
+bool engine_wait(Engine& e, uint32_t s) {
+    if (e.d->wait_for([&] { return seqno_passed(e, s); }, 2000000)) return true;
+    e.d->log(e.name, ~0ull, ": timeout waiting for seqno ", s);
+    engine_dump(e);
+    e.ok = false;
+    return false;
+}
+
+bool engine_idle(Engine& e) { return !e.seqno || engine_wait(e, e.seqno); }
+
+void ring_emit(Engine& e, uint32_t v) {
+    *reinterpret_cast<volatile uint32_t*>(cpu_ptr(*e.d, e.ring.lmem + e.tail)) = abi::cpu_to_le32(v);
+    e.tail = (e.tail + 4) % e.ring_bytes;
+}
+
+// Room for n dwords; at the ring end the rest is padded with NOOPs.
+bool ring_begin(Engine& e, uint32_t n) {
+    const uint32_t half = e.ring_bytes / 2;
+    const uint32_t bytes = n * 4 + 64;
+    if (!e.ok || bytes > half) return false;
+    e.touched = 0;
+    if (!ring_enter(e, e.tail / half)) return false;
+    if (e.tail + bytes > e.ring_bytes) {
+        while (e.tail) ring_emit(e, kMiNoop);
+        if (!ring_enter(e, 0)) return false;
+    }
+    return ring_enter(e, (e.tail + bytes - 1) / half);
+}
+
+// RCS: gen12_emit_flush_rcs(EMIT_INVALIDATE) plus Wa_18022495364 (gen12_invalidate_state_cache);
+// xCS: gen12_emit_flush_xcs(EMIT_INVALIDATE) without the AUX table invalidation (L/gt/gen8_engine_cs.c, intel_lrc.c).
+void emit_request_start(Engine& e) {
+    ring_emit(e, kMiArbCheck | 1u << 8 | 1); // pre-parser disable
+    if (e.kind == EngineKind::kRender) {
+        emit_pipe_control(e, 0,
+                          T::PIPE_CONTROL_COMMAND_CACHE_INVALIDATE | T::PIPE_CONTROL_TLB_INVALIDATE |
+                              T::PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE | T::PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE |
+                              T::PIPE_CONTROL_VF_CACHE_INVALIDATE | T::PIPE_CONTROL_CONST_CACHE_INVALIDATE |
+                              T::PIPE_CONTROL_STATE_CACHE_INVALIDATE | T::PIPE_CONTROL_STORE_DATA_INDEX |
+                              T::PIPE_CONTROL_QW_WRITE | T::PIPE_CONTROL_CS_STALL,
+                          kPphwspScratch);
+    } else {
+        emit_flush_dw(e, kFlushStoreIndex | kFlushOpStoreDw | kFlushInvalidateTlb, kPphwspScratch, 0);
+    }
+    ring_emit(e, kMiArbCheck | 1u << 8 | 0);
+    if (e.kind == EngineKind::kRender) {
+        ring_emit(e, kMiLri1);
+        ring_emit(e, T::GEN12_CS_DEBUG_MODE2);
+        ring_emit(e, reg::masked_en(T::INSTRUCTION_STATE_CACHE_INVALIDATE));
+        ring_emit(e, kMiNoop);
+    }
+}
+
+// Stalling flush, seqno store to the HWSP through the GGTT, user interrupt (gen12_emit_fini_breadcrumb_{rcs,xcs}).
+bool request_end(Engine& e) {
+    const uint32_t hwsp = static_cast<uint32_t>(e.hwsp.gtt) + kHwsSeqno * 4;
+    ++e.seqno;
+    if (e.kind == EngineKind::kRender) {
+        // Wa_1409600907: depth stall on gen12 before 12.55; FLUSH_L3 before 12.70.
+        emit_pipe_control(e, T::PIPE_CONTROL0_HDC_PIPELINE_FLUSH,
+                          T::PIPE_CONTROL_CS_STALL | T::PIPE_CONTROL_TLB_INVALIDATE | T::PIPE_CONTROL_TILE_CACHE_FLUSH |
+                              T::PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH | T::PIPE_CONTROL_DEPTH_CACHE_FLUSH |
+                              T::PIPE_CONTROL_DC_FLUSH_ENABLE | T::PIPE_CONTROL_FLUSH_ENABLE |
+                              T::PIPE_CONTROL_FLUSH_L3 | T::PIPE_CONTROL_DEPTH_STALL,
+                          0);
+        emit_pipe_control(e, 0,
+                          T::PIPE_CONTROL_FLUSH_ENABLE | T::PIPE_CONTROL_CS_STALL | T::PIPE_CONTROL_GLOBAL_GTT_IVB |
+                              T::PIPE_CONTROL_QW_WRITE,
+                          hwsp, e.seqno);
+    } else {
+        emit_flush_dw(e, 0, 0, 0);
+        emit_flush_dw(e, kFlushOpStoreDw, hwsp | kFlushUseGtt, e.seqno);
+    }
+    for (uint32_t h = 0; h < 2; ++h)
+        if (e.touched & 1u << h) e.half_seqno[h] = e.seqno;
+    ring_emit(e, kMiUserInterrupt);
+    ring_emit(e, kMiArbOnOff | 1);
+    ring_emit(e, kMiArbCheck);
+    if (e.tail & 7) ring_emit(e, kMiNoop);
+    return submit(e);
+}
+
+uint32_t request_overhead(const Engine& e) { return e.kind == EngineKind::kRender ? 6 + 6 + 4 + 12 + 4 : 6 + 4 + 8 + 4; }
+
+// GT parts every engine depends on: PAT (tgl_setup_private_ppat), LNCFCMOCS (intel_mocs.c:615-684) and the PPGTT.
+bool gt_init(Device& d) {
+    if (!fw_get(d, kFwGt | kFwRender)) return d.fail("gt: forcewake failed"); // held while the engines are in use
+    static constexpr uint32_t kPat[] = {3, 1, 2, 0, 3, 3, 3, 3}; // WB, WC, WT, UC (L/gt/intel_gtt.c:540-551)
+    for (uint32_t i = 0; i < 8; ++i) d.wr(kPatIndex + 4 * i, kPat[i]);
+    auto l3cc = [](uint32_t idx, uint32_t unused) {
+        for (const auto& e : tables::kDg1Mocs)
+            if (e.index == idx) return e.l3cc;
+        return unused;
+    };
+    const uint32_t unused = l3cc(5, 0); // unused entries take entry 5 (L/gt/intel_mocs.c:474-480)
+    for (uint32_t i = 0; i < 32; ++i) d.wr(kLncfMocs + 4 * i, l3cc(2 * i + 1, unused) << 16 | l3cc(2 * i, unused));
+    if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->pml4 = table_page(d))) return d.fail("gt: PPGTT allocation failed");
+    for (const Mem& m : d.maps)
+        if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
+    d.on_map = on_map;
+    d.on_unmap = on_unmap;
+    return true;
+}
+
+bool engine_start(Device& d, Engine& e) {
+    e.d = &d;
+    e.hwsp = lmem_alloc(d, kPage, kPage, true);
+    e.ring = lmem_alloc(d, e.ring_bytes, kPage, true);
+    e.lrc = lmem_alloc(d, uint64_t{e.lrc_pages} * kPage, kPage, true);
+    if (!e.hwsp || !e.ring || !e.lrc) return d.fail("engine: LMEM allocation failed");
+    fill_page(d, e.hwsp, 0);
+    if (!ggtt_map(d, e.hwsp) || !ggtt_map(d, e.ring) || !ggtt_map(d, e.lrc)) return d.fail("engine: GGTT mapping failed");
+    lrc_init(e);
+    engine_hw_init(e);
+    engine_tlb_invalidate(e);
+    e.ok = true;
+    return true;
+}
+
+} // namespace fb::xe

@@ -779,7 +779,9 @@ The generic GL/VK layers stay vendor neutral: they ask gpu-srv what the executin
 - Drivers report through `FbDev::pipe_caps`. Without the hook gpu-srv reports the software pipeline
   (`sw_pipe_caps`, level `kSm4`) with `hw_level` `kFixed`/`kNone` from `hw_3d_accel`.
 - Per-draw fallback: a linear-layout driver (no `pipe_tex_size`) may reject a shader; gpu-srv then keeps the
-  software program and runs that draw on the CPU over mapped VRAM (`kPipeFeatFallback`). Tiled-layout drivers
+  software program and runs that draw on the CPU over mapped VRAM (`kPipeFeatFallback`). Such a driver may also
+  reject a single resolved draw through the optional `pipe_draw_supported` hook (unsupported state such as
+  stencil); software programs of driver-compiled shaders are created on first need. Tiled-layout drivers
   must accept every validated module.
 
 ### 30.2 Pipe ABI (0x0200–0x0219, `kDrmCapPipe`)
@@ -859,6 +861,19 @@ Hardware notes and bring-up checklist: `docs/nv-tesla.md`. Host test `tmp/nvt-te
 the original `ctxnv50.c` for 15 chipset variants; probe, PFIFO, MMU and 2D on a simulator) — 271 checks.
 
 Host test `tmp/nvdisp-test` (mock MMIO: EVO push/supervisor/I2C EDID slave simulator) — 125 checks pass.
+
+### 30.8 Intel DG1 3D (`gpu/drivers/intel-xe`: `rcs.cc`, `eu/`, `render*.cc`)
+RCS0 shares the execlists engine with the blitter (`engine.cc`): `gen12_rcs_offsets` context image, MCR steering,
+the DG1 GT/engine/context workarounds and a `PIPE_CONTROL` self-test. `eu/` holds a Gen12 encoder and a port of
+Mesa's software scoreboard (bit-exact against Mesa 21.3.9 `brw_eu_emit`, Mesa's validator and scoreboard tests,
+plus an independent hazard model), and a SIMD8 VS/FS backend for the shader IR, tested on a host EU simulator
+against the IR interpreter. 3D state is packed with functions generated from Mesa genxml (`gen/genxml.cc`); each
+draw is one batch with full state, in iris order. gpu-srv surfaces stay linear: Y-tiled depth buffers and the
+Intel 2D layout for mipmapped, array, cube and 3D textures are driver-side shadows converted by RCS copy draws
+(UINT aliases for depth; stencil byte of Z24S8 preserved). Reports `kSm4`; stencil testing, smooth lines and 1D
+arrays run in software per draw (`pipe_draw_supported`). Host test `tmp/xe-test` decodes every batch with Mesa's
+`intel_batch_decoder`. Design, citations, unverified hardware facts and the bring-up checklist:
+`docs/intel-xe.md`; not yet run on hardware.
 
 ## 31. Remote Login (`rshd`): Dynamic PTYs, stdio Inheritance & TCP Passive Open
 

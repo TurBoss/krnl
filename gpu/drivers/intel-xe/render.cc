@@ -1,0 +1,187 @@
+// Intel Xe (DG1) RCS 3D pipeline infrastructure: batch arena, submission, engine ordering and the kernel heap
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "render.h"
+#include "xe_genxml.h"
+#include "core/mem.h"
+
+namespace fb::xe {
+
+namespace {
+
+// A chunk holds one batch: indirect state (inline constant buffers up to 16 x 64 KiB per stage) and commands.
+constexpr uint64_t kArenaBytes = 16ull << 20, kChunkMax = 4ull << 20, kKernelBytes = 4ull << 20;
+// BSpec 56653 (quoted in Mesa anv_shader_heap.c): EUs may prefetch up to 3584 bytes past a kernel
+constexpr uint64_t kPrefetchGuard = 4096;
+
+void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
+
+// Waits for the submissions that still use [start, end) of the arena.
+bool arena_reserve(Device& d, uint64_t start, uint64_t end) {
+    Render& r = *d.r3d;
+    for (size_t k = 0; k < r.pending.size();) {
+        const Render::Pending& p = r.pending[k];
+        if (seqno_passed(*d.rcs, p.seqno)) {
+            r.pending[k] = r.pending.back();
+            r.pending.pop();
+            continue;
+        }
+        if (p.start < end && start < p.end && !engine_wait(*d.rcs, p.seqno)) return false;
+        ++k;
+    }
+    return true;
+}
+
+} // namespace
+
+uint32_t* Batch::dw(uint32_t n) {
+    const size_t at = cmd.size();
+    if (oom || !cmd.resize(at + n)) {
+        oom = true;
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < n; ++i) cmd[at + i] = 0;
+    return cmd.data() + at;
+}
+
+uint32_t Batch::alloc(uint32_t bytes, uint32_t align, uint32_t** p) {
+    const uint32_t at = align_up(static_cast<uint32_t>(state.size() * 4), align < 4 ? 4 : align);
+    const uint32_t end = align_up(at + bytes, 4);
+    *p = nullptr;
+    if (oom || end > kChunkMax / 2 || !state.resize(end / 4)) {
+        oom = true;
+        return 0;
+    }
+    for (uint32_t i = at / 4; i < end / 4; ++i) state[i] = 0;
+    *p = state.data() + at / 4;
+    return at;
+}
+
+void Batch::reloc_cmd(const uint32_t* at) {
+    if (!relocs.push(static_cast<uint32_t>(at - cmd.data()))) oom = true;
+}
+
+void Batch::reloc_state(uint32_t byte_off) {
+    if (!relocs.push(byte_off / 4 | kRelocState)) oom = true;
+}
+
+uint32_t Batch::put(const void* data, uint32_t bytes, uint32_t align) {
+    uint32_t* p = nullptr;
+    const uint32_t off = alloc(bytes, align, &p);
+    if (p) __builtin_memcpy(p, data, bytes);
+    return off;
+}
+
+bool engine_order(Device& d, Engine& next) {
+    Engine* other = &next == d.rcs ? d.bcs : d.rcs;
+    return !other || !other->ok || engine_idle(*other);
+}
+
+bool gpu_idle(Device& d) {
+    bool ok = true;
+    if (d.bcs && d.bcs->ok) ok &= engine_idle(*d.bcs);
+    if (d.rcs && d.rcs->ok) ok &= engine_idle(*d.rcs);
+    return ok;
+}
+
+// Copies the staged batch into the next arena chunk and runs it from the ring.
+bool submit(Device& d, Batch& b);
+
+bool render_submit(Device& d, Batch& b) {
+    if (submit(d, b)) return true;
+    d.r3d->d16 = -1; // the batch may not have programmed what emit_draw recorded
+    return false;
+}
+
+bool submit(Device& d, Batch& b) {
+    Render& r = *d.r3d;
+    Engine& e = *d.rcs;
+    if (b.oom || !r.ok || !e.ok) return false;
+    b.emit(gx::MI_BATCH_BUFFER_END{});
+    b.emit(gx::MI_NOOP{});
+    const uint64_t state_bytes = align_up(static_cast<uint32_t>(b.state.size() * 4), 64);
+    const uint64_t bytes = (state_bytes + b.cmd.size() * 4 + kPage - 1) & ~(kPage - 1);
+    if (b.oom || bytes > kChunkMax) return false;
+    if (r.arena_head + bytes > r.arena.size) r.arena_head = 0;
+    const uint64_t start = r.arena_head;
+    if (!arena_reserve(d, start, start + bytes) || !engine_order(d, e)) return false;
+    // chunk-relative addresses become GPU addresses
+    const uint64_t base = r.arena.gtt + start;
+    for (uint32_t at : b.relocs) {
+        uint32_t* q = at & kRelocState ? &b.state[at & ~kRelocState] : &b.cmd[at];
+        const uint64_t v = (uint64_t{q[1]} << 32 | q[0]) + base;
+        q[0] = static_cast<uint32_t>(v), q[1] = static_cast<uint32_t>(v >> 32);
+    }
+    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, r.arena.lmem + start));
+    for (size_t i = 0; i < b.state.size(); ++i) p[i] = abi::cpu_to_le32(b.state[i]);
+    volatile uint32_t* c = p + state_bytes / 4;
+    for (size_t i = 0; i < b.cmd.size(); ++i) c[i] = abi::cpu_to_le32(b.cmd[i]);
+    wmb();
+    const uint64_t va = r.arena.gtt + start + state_bytes;
+    if (!ring_begin(e, 4 + request_overhead(e))) return false;
+    emit_request_start(e);
+    gx::MI_BATCH_BUFFER_START bbs;
+    bbs.AddressSpaceIndicator = gx::MI_BATCH_BUFFER_START::ASI_PPGTT;
+    bbs.BatchBufferStartAddress = va;
+    uint32_t w[gx::MI_BATCH_BUFFER_START::kLength];
+    bbs.pack(w);
+    for (uint32_t x : w) ring_emit(e, x);
+    ring_emit(e, kMiNoop);
+    if (!request_end(e)) return false;
+    r.arena_head = start + bytes;
+    return r.pending.push({start, start + bytes, e.seqno});
+}
+
+
+// ---------------------------------------------------------------------------------------------- shaders
+
+XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o) {
+    Render& r = *d.r3d;
+    auto* s = gpu::make<XeShader>();
+    if (!s) return nullptr;
+    const char* err = nullptr;
+    bool ok = eu::compile(ir, o, s->prog, &err);
+    if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > kMaxVueSlots)
+        ok = false, err = "VUE larger than the URB entry";
+    if (!ok) {
+        d.log("render: shader runs in software:", ~0ull, err ? err : "?");
+        gpu::destroy(s);
+        return nullptr;
+    }
+    s->size = s->prog.code.size() * 4;
+    s->ksp = r.kheap.alloc(s->size, 64);
+    if (!s->ksp) {
+        gpu::destroy(s);
+        return nullptr;
+    }
+    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, r.kernels.lmem + s->ksp));
+    for (size_t i = 0; i < s->prog.code.size(); ++i) p[i] = abi::cpu_to_le32(s->prog.code[i]);
+    wmb();
+    return s;
+}
+
+void shader_destroy(Device& d, XeShader* s) {
+    if (!s) return;
+    (void)engine_idle(*d.rcs); // the kernel may still execute
+    d.r3d->kheap.release(s->ksp, s->size);
+    gpu::destroy(s);
+}
+
+bool render_init(Device& d) {
+    if (!d.rcs || !d.rcs->ok) return false;
+    auto* r = gpu::make<Render>();
+    if (!r) return d.fail("render: out of memory");
+    d.r3d = r;
+    r->arena = lmem_alloc(d, kArenaBytes, kPage, true);
+    r->kernels = lmem_alloc(d, kKernelBytes, kPage, true);
+    if (!r->arena || !r->kernels || !ggtt_map(d, r->arena) || !ggtt_map(d, r->kernels) ||
+        !r->kheap.init(kPage, kKernelBytes - kPage - kPrefetchGuard))
+        return d.fail("render: arena allocation failed");
+    r->ok = true;
+    return true;
+}
+
+} // namespace fb::xe
