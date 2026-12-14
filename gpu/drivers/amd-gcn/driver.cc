@@ -1609,6 +1609,7 @@ bool gcn_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (vram_off >= d->base.vram_bytes) return false;
 
+    if (d->ring_ready) gcn_wait_idle(self);
     gcn_hdp_flush(d);
     const uintptr_t off = d->crtc_off;
     const uint64_t surf_mc = d->vram_mc_base + vram_off;
@@ -1892,7 +1893,7 @@ void gcn_emit_vb_user_data(GcnDev* d, uint64_t vb_mc, uint32_t vb_bytes, uint32_
     pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, vdesc, 8u);
 }
 
-void gcn_fill_tex_desc(GcnDev* d, uint32_t unit, uint32_t tex_vram_off,
+bool gcn_fill_tex_desc(GcnDev* d, uint32_t unit, uint32_t tex_vram_off,
                        uint32_t tex_w, uint32_t tex_h, bool linear,
                        bool clamp_u, bool clamp_v, bool mirror_u, bool mirror_v, bool mipmap,
                        volatile uint32_t* dst12) {
@@ -1900,16 +1901,17 @@ void gcn_fill_tex_desc(GcnDev* d, uint32_t unit, uint32_t tex_vram_off,
     const uint32_t img_fmt = gcn_map_tex_fmt(fmt);
     uint64_t tex_mc = d->vram_mc_base + tex_vram_off;
     uint32_t pitch_px = tex_w;
+    bool repacked = false;
 
-    // CIK linear texture fetch requires >= 64-byte row pitch (32 pixels at 16bpp, 16 at 32bpp)
+    // CIK linear 2D texture fetch requires 256-byte row pitch alignment (64 px at 32bpp, 128 px at 16bpp)
     // and 256-byte base address alignment (tdesc[0] = tex_mc >> 8).
-    // Repack narrow linear textures into the dynamic VRAM scratch pool with 64-byte row pitch.
+    // Repack narrow linear textures into the dynamic VRAM scratch pool with 256-byte row pitch.
     const uint32_t bpp_bytes = (fmt != 0u) ? 2u : 4u;
-    const uint32_t align_px = 64u / bpp_bytes;
+    const uint32_t align_px = 256u / bpp_bytes;
     if ((tex_w & (align_px - 1u)) != 0u && d->base.pixels) {
         const uint32_t pw = (tex_w + align_px - 1u) & ~(align_px - 1u);
         const uint64_t need = static_cast<uint64_t>(pw) * tex_h * bpp_bytes;
-        if (need <= 32768u) {
+        if (need <= 131072u && need + 4096u <= d->vb_pool_bytes) {
             d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
             volatile uint32_t* scratch32 = nullptr;
             const uint64_t scratch_mc = gcn_alloc_vb(d, static_cast<uint32_t>(need), &scratch32);
@@ -1932,6 +1934,7 @@ void gcn_fill_tex_desc(GcnDev* d, uint32_t unit, uint32_t tex_vram_off,
             }
             tex_mc = scratch_mc;
             pitch_px = pw;
+            repacked = true;
         }
     }
 
@@ -1969,6 +1972,7 @@ void gcn_fill_tex_desc(GcnDev* d, uint32_t unit, uint32_t tex_vram_off,
 
     for (uint32_t i = 0; i < 8u; ++i) dst12[i] = abi::cpu_to_le32(tdesc[i]);
     for (uint32_t i = 0; i < 4u; ++i) dst12[8u + i] = abi::cpu_to_le32(sdesc[i]);
+    return repacked;
 }
 
 void gcn_emit_shader_pgm(GcnDev* d, uint32_t lo_reg, uint64_t pgm_mc,
@@ -2031,6 +2035,9 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
     }
 
     if (d->state_dirty || d->last_dst_off != dst_vram_off || d->last_pitch != pitch_px) {
+        if (d->last_dst_off != 0xFFFFFFFFu && d->last_dst_off != dst_vram_off) {
+            gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
+        }
         gcn_emit_cb_surface(d, dst_vram_off, pitch_px, fb_h);
         d->last_dst_off = dst_vram_off;
         d->last_pitch = pitch_px;
@@ -2158,22 +2165,24 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
         volatile uint32_t* dtab = nullptr;
         desc_mc = gcn_alloc_vb(d, 24u * 4u, &dtab);
         const bool lin = (st & abi::k3dStateTexFilterLin) != 0u;
-        gcn_fill_tex_desc(d, 0u, tex0_off, tex0_w, tex0_h, lin,
-                          (st & abi::k3dStateTexClampU) != 0u,
-                          (st & abi::k3dStateTexClampV) != 0u,
-                          (st & abi::k3dStateTexMirrorU) != 0u,
-                          (st & abi::k3dStateTexMirrorV) != 0u,
-                          (st & abi::k3dStateTexMipmap) != 0u,
-                          dtab);
+        bool repacked = gcn_fill_tex_desc(d, 0u, tex0_off, tex0_w, tex0_h, lin,
+                                          (st & abi::k3dStateTexClampU) != 0u,
+                                          (st & abi::k3dStateTexClampV) != 0u,
+                                          (st & abi::k3dStateTexMirrorU) != 0u,
+                                          (st & abi::k3dStateTexMirrorV) != 0u,
+                                          (st & abi::k3dStateTexMipmap) != 0u,
+                                          dtab);
         if (tex_count >= 2u) {
-            gcn_fill_tex_desc(d, 1u, tex1_off, tex1_w, tex1_h, lin,
-                              (tex1_flags & abi::kDualTex1ClampU) != 0u,
-                              (tex1_flags & abi::kDualTex1ClampV) != 0u,
-                              false, false, false,
-                              dtab + 12u);
+            if (gcn_fill_tex_desc(d, 1u, tex1_off, tex1_w, tex1_h, lin,
+                                  (tex1_flags & abi::kDualTex1ClampU) != 0u,
+                                  (tex1_flags & abi::kDualTex1ClampV) != 0u,
+                                  false, false, false,
+                                  dtab + 12u)) {
+                repacked = true;
+            }
         }
         gcn_hdp_flush(d);
-        if (d->last_tex0_off != tex0_off || (tex_count >= 2u && d->last_tex1_off != tex1_off)) {
+        if (repacked || d->last_tex0_off != tex0_off || (tex_count >= 2u && d->last_tex1_off != tex1_off)) {
             gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna);
             d->last_tex0_off = tex0_off;
             if (tex_count >= 2u) d->last_tex1_off = tex1_off;

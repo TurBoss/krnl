@@ -39,9 +39,9 @@ constexpr size_t kMaxMemories   = 8;
 constexpr size_t kMaxBuffers    = 8;
 constexpr size_t kMaxImages     = 4;
 constexpr size_t kMaxShaders    = 4;
-constexpr size_t kMaxPipelines  = 4;
-constexpr size_t kMaxCmdBufs    = 2;
-constexpr size_t kMaxCmdEntries = 32;
+constexpr size_t kMaxPipelines  = 32;
+constexpr size_t kMaxCmdBufs    = 4;
+constexpr size_t kMaxCmdEntries = 256;
 constexpr size_t kMaxBatchTris  = 42;
 constexpr size_t kMemArenaBytes = 64u * 1024u;
 
