@@ -4,6 +4,9 @@
 
 #include "common/ring_client.h"
 #include "parport.h"
+#include "usr/usr.h"
+#include "../../gpu/core/mem.h"
+#include "../../gpu/core/vec.h"
 
 namespace {
 
@@ -186,6 +189,321 @@ bool hw_probe_com_io(uint16_t port) {
 #endif
 }
 
+// Growable byte FIFO bounded by a per-direction limit; large storage is released once drained.
+class ByteQueue {
+public:
+    explicit ByteQueue(uint32_t limit) : limit_(limit) {}
+    ~ByteQueue() { usr::free(buf_); }
+    ByteQueue(const ByteQueue&) = delete;
+    ByteQueue& operator=(const ByteQueue&) = delete;
+
+    uint32_t size() const { return len_; }
+    bool empty() const { return len_ == 0; }
+    char at(uint32_t i) const { return buf_[(head_ + i) & (cap_ - 1u)]; }
+    char back() const { return at(len_ - 1u); }
+
+    size_t push(const char* s, size_t n) {
+        if (n > limit_ - len_) n = limit_ - len_;
+        if (n == 0 || !reserve(len_ + static_cast<uint32_t>(n))) return 0;
+        for (size_t i = 0; i < n; ++i) buf_[(head_ + len_ + i) & (cap_ - 1u)] = s[i];
+        len_ += static_cast<uint32_t>(n);
+        return n;
+    }
+    bool push(char c) { return push(&c, 1) == 1; }
+    void pop_back() { if (len_) --len_; }
+
+    size_t pop(char* dst, size_t n) {
+        if (n > len_) n = len_;
+        for (size_t i = 0; i < n; ++i) dst[i] = at(static_cast<uint32_t>(i));
+        head_ = (head_ + static_cast<uint32_t>(n)) & (cap_ ? cap_ - 1u : 0u);
+        len_ -= static_cast<uint32_t>(n);
+        if (len_ == 0 && cap_ > kKeepBytes) clear();
+        return n;
+    }
+    void clear() {
+        usr::free(buf_);
+        buf_ = nullptr;
+        cap_ = head_ = len_ = 0;
+    }
+
+private:
+    static constexpr uint32_t kKeepBytes = 4096;
+
+    bool reserve(uint32_t need) {
+        if (need <= cap_) return true;
+        uint32_t c = cap_ ? cap_ : 256u;
+        while (c < need) c *= 2u;
+        auto* nb = static_cast<char*>(usr::malloc(c));
+        if (!nb) return false;
+        for (uint32_t i = 0; i < len_; ++i) nb[i] = at(i);
+        usr::free(buf_);
+        buf_ = nb;
+        cap_ = c;
+        head_ = 0;
+        return true;
+    }
+
+    char* buf_ = nullptr;
+    uint32_t cap_ = 0, head_ = 0, len_ = 0, limit_;
+};
+
+// Pseudo-terminals at /dev/pts/N/{master,slave,ctl}; "ptmx" allocates one and returns its ctl.
+class PtyTable {
+public:
+    void init(abi::IoRing& ring) {
+        ring_ = &ring;
+        for (uint32_t i = 0; i < kReserved; ++i) (void)add(true);
+    }
+
+    uint32_t handle(const abi::IpcMsg& msg, char* client_page) {
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) return open(msg);
+        if (msg.fid == 0) return static_cast<uint32_t>(abi::kErrBadFd);
+        const uint32_t idx = (msg.fid - 1u) / 3u, role = (msg.fid - 1u) % 3u;
+        if (idx >= ptys_.size() || !ptys_[idx]->used) return static_cast<uint32_t>(abi::kErrBadFd);
+        Pty& p = *ptys_[idx];
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+            closed(idx, role);
+            return abi::kErrOk;
+        }
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+            const char* src = client_page ? client_page + msg.shm_offset : msg.data;
+            size_t n = msg.len;
+            if (!client_page && n > sizeof(msg.data)) n = sizeof(msg.data);
+            if (role == kCtl) return ctl_write(idx, src, n);
+            if (n == 0) return 0;
+            if (p.hup) return static_cast<uint32_t>(abi::kErrReset);
+            const size_t done = (role == kMaster) ? master_write(p, src, n) : p.s2m.push(src, n);
+            return done ? static_cast<uint32_t>(done) : static_cast<uint32_t>(abi::kErrAgain);
+        }
+        if (msg.op != static_cast<uint32_t>(abi::OpCode::kRead)) return static_cast<uint32_t>(abi::kErrNotImpl);
+        if (msg.shm_id == 0 || !client_page) return static_cast<uint32_t>(abi::kErrInval);
+        char* dst = client_page + msg.shm_offset;
+        int32_t got = (role == kMaster) ? master_read(p, dst, msg.len)
+                    : (role == kSlave)  ? slave_read(p, dst, msg.len)
+                                        : ctl_read(idx, dst, msg.len);
+        if (got >= 0 && static_cast<uint32_t>(got) < msg.len) dst[got] = '\0';
+        return static_cast<uint32_t>(got);
+    }
+
+private:
+    static constexpr uint32_t kReserved = 2; // pts 0 and 1 are fixed for term and the self-tests
+    static constexpr uint32_t kMaster = 0, kSlave = 1, kCtl = 2;
+    static constexpr uint32_t kInputLimit = 64u * 1024u, kOutputLimit = 1024u * 1024u;
+
+    struct Pty {
+        ByteQueue m2s{kInputLimit}, s2m{kOutputLimit};
+        uint32_t fg_pid = 0, owner = 0, eof_bytes = 0;
+        uint8_t open_roles = 0;
+        bool raw = false, echo = false, hup = false, eof = false, used = false, fixed = false;
+
+        void reset() {
+            m2s.clear();
+            s2m.clear();
+            fg_pid = eof_bytes = 0;
+            raw = echo = hup = eof = false;
+        }
+        bool line_start() const { return m2s.empty() || m2s.back() == '\n'; }
+        bool line_ready() const {
+            if (m2s.size() >= kInputLimit) return true;
+            for (uint32_t i = 0; i < m2s.size(); ++i) if (m2s.at(i) == '\n') return true;
+            return false;
+        }
+        void echo_str(const char* s) { if (echo) (void)s2m.push(s, usr::cstr_len(s)); }
+    };
+
+    static uint32_t fid(uint32_t idx, uint32_t role) { return idx * 3u + role + 1u; }
+
+    Pty* add(bool fixed) {
+        Pty* p = gpu::make<Pty>();
+        if (!p || !ptys_.push(p)) {
+            gpu::destroy(p);
+            return nullptr;
+        }
+        p->used = p->fixed = fixed;
+        return p;
+    }
+
+    void signal(uint32_t pid, uint32_t sig) {
+        if (pid != 0) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kSignal, pid, 0, 0, sig, 111));
+    }
+
+    void hangup(Pty& p) {
+        if (p.hup) return;
+        p.hup = true;
+        p.m2s.clear();
+        signal(p.fg_pid, abi::kSigHup);
+    }
+
+    uint32_t open(const abi::IpcMsg& msg) {
+        const char* path = msg.data;
+        const size_t len = (msg.len < sizeof(msg.data)) ? msg.len : sizeof(msg.data);
+        auto is = [&](size_t off, const char* w) {
+            size_t i = 0;
+            while (w[i] && off + i < len && path[off + i] == w[i]) ++i;
+            return !w[i] && off + i == len;
+        };
+        if (is(0, "ptmx")) {
+            uint32_t idx = kReserved;
+            while (idx < ptys_.size() && (ptys_[idx]->used || ptys_[idx]->open_roles)) ++idx;
+            Pty* p = (idx < ptys_.size()) ? ptys_[idx] : add(false);
+            if (!p) return static_cast<uint32_t>(abi::kErrNoMem);
+            p->reset();
+            p->used = true;
+            p->owner = msg.client_id;
+            p->open_roles = 1u << kCtl;
+            return fid(idx, kCtl);
+        }
+        uint32_t idx = 0;
+        size_t pos = 0;
+        while (pos < len && path[pos] >= '0' && path[pos] <= '9' && idx < 0x10000000u)
+            idx = idx * 10u + static_cast<uint32_t>(path[pos++] - '0');
+        if (pos == 0 || pos >= len || path[pos] != '/' || idx >= ptys_.size() || !ptys_[idx]->used)
+            return static_cast<uint32_t>(abi::kErrNoEnt);
+        ++pos;
+        const uint32_t role = is(pos, "master") ? kMaster : is(pos, "slave") ? kSlave : is(pos, "ctl") ? kCtl : 3u;
+        if (role > kCtl) return static_cast<uint32_t>(abi::kErrNoEnt);
+        Pty& p = *ptys_[idx];
+        // Only the allocating task may drive an allocated PTY's master side.
+        if (role == kMaster && !p.fixed && p.owner != msg.client_id) return static_cast<uint32_t>(abi::kErrPerm);
+        p.open_roles = static_cast<uint8_t>(p.open_roles | (1u << role));
+        return fid(idx, role);
+    }
+
+    // The kernel reports a close once the last fd sharing a fid goes away.
+    void closed(uint32_t idx, uint32_t role) {
+        Pty& p = *ptys_[idx];
+        p.open_roles = static_cast<uint8_t>(p.open_roles & ~(1u << role));
+        if (p.fixed) return;
+        if (role == kMaster) hangup(p);
+        if (p.open_roles == 0) {
+            p.reset();
+            p.used = false;
+            p.owner = 0;
+        }
+    }
+
+    size_t master_write(Pty& p, const char* src, size_t n) {
+        size_t i = 0;
+        for (; i < n; ++i) {
+            char c = src[i];
+            if (p.raw) {
+                if (!p.m2s.push(c)) break;
+                continue;
+            }
+            if (c == 0x03) { // Ctrl-C: flush the line and interrupt the foreground task
+                p.m2s.clear();
+                p.eof = false;
+                p.echo_str("^C\r\n");
+                signal(p.fg_pid, abi::kSigInt);
+                continue;
+            }
+            if (c == 0x04) { // Ctrl-D on an empty line is end-of-file
+                if (p.line_start()) {
+                    p.eof = true;
+                    p.eof_bytes = p.m2s.size();
+                }
+                continue;
+            }
+            if (c == '\b' || c == 0x7F || c == 0x15) { // erase a character or (Ctrl-U) the line
+                do {
+                    if (p.line_start()) break;
+                    p.m2s.pop_back();
+                    p.echo_str("\b \b");
+                } while (c == 0x15);
+                continue;
+            }
+            if (c == '\r') c = '\n';
+            if (!p.m2s.push(c)) break;
+            if (!p.echo) continue;
+            if (c == '\n') {
+                p.echo_str("\r\n");
+            } else if (static_cast<uint8_t>(c) < 0x20 && c != '\t') {
+                const char ctl[3] = {'^', static_cast<char>(c + 0x40), '\0'};
+                p.echo_str(ctl);
+            } else {
+                (void)p.s2m.push(c);
+            }
+        }
+        return i;
+    }
+
+    static int32_t master_read(Pty& p, char* dst, uint32_t len) {
+        if (p.s2m.empty()) return p.hup ? abi::kErrReset : 0;
+        return static_cast<int32_t>(p.s2m.pop(dst, len));
+    }
+
+    static int32_t slave_read(Pty& p, char* dst, uint32_t len) {
+        if (p.hup) return abi::kErrReset;
+        if (p.raw) return p.m2s.empty() ? abi::kErrAgain : static_cast<int32_t>(p.m2s.pop(dst, len));
+        if (p.eof && p.eof_bytes == 0) {
+            p.eof = false;
+            return 0;
+        }
+        if (!p.line_ready()) return abi::kErrAgain;
+        uint32_t n = 0;
+        while (n < len && n < p.m2s.size() && p.m2s.at(n) != '\n') ++n;
+        if (n < len && n < p.m2s.size()) ++n; // include the newline
+        n = static_cast<uint32_t>(p.m2s.pop(dst, n));
+        p.eof_bytes = (p.eof_bytes > n) ? p.eof_bytes - n : 0;
+        return static_cast<int32_t>(n);
+    }
+
+    int32_t ctl_read(uint32_t idx, char* dst, uint32_t len) const {
+        const Pty& p = *ptys_[idx];
+        char st[96];
+        size_t n = usr::append_str(st, 0, "pty=");
+        n = usr::append_uint(st, n, idx);
+        n = usr::append_str(st, n, " fg=");
+        n = usr::append_uint(st, n, p.fg_pid);
+        n = usr::append_str(st, n, p.raw ? " raw=1" : " raw=0");
+        n = usr::append_str(st, n, p.echo ? " echo=1" : " echo=0");
+        n = usr::append_str(st, n, p.hup ? " hup=1\n" : " hup=0\n");
+        if (n > len) n = len;
+        for (size_t i = 0; i < n; ++i) dst[i] = st[i];
+        return static_cast<int32_t>(n);
+    }
+
+    // Commands: reset, rawon, rawoff, echoon, echooff, fg <pid>, hangup, free.
+    uint32_t ctl_write(uint32_t idx, const char* src, size_t n) {
+        Pty& p = *ptys_[idx];
+        size_t len = n;
+        while (len > 0 && (src[len - 1] == '\n' || src[len - 1] == ' ' || src[len - 1] == '\0')) --len;
+        auto is = [&](const char* w) {
+            size_t i = 0;
+            while (w[i] && i < len && src[i] == w[i]) ++i;
+            return !w[i] && i == len;
+        };
+        if (is("reset")) {
+            p.reset();
+        } else if (is("rawon")) {
+            p.raw = true;
+        } else if (is("rawoff")) {
+            p.raw = false;
+        } else if (is("echoon")) {
+            p.echo = true;
+        } else if (is("echooff")) {
+            p.echo = false;
+        } else if (is("hangup")) {
+            hangup(p);
+        } else if (is("free")) {
+            if (p.fixed) return static_cast<uint32_t>(abi::kErrInval);
+            hangup(p);
+            p.s2m.clear();
+        } else if (len > 3 && src[0] == 'f' && src[1] == 'g' && src[2] == ' ') {
+            uint32_t pid = 0;
+            for (size_t i = 3; i < len && src[i] >= '0' && src[i] <= '9'; ++i)
+                pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
+            p.fg_pid = pid;
+        } else {
+            return static_cast<uint32_t>(abi::kErrInval);
+        }
+        return static_cast<uint32_t>(n);
+    }
+
+    abi::IoRing* ring_ = nullptr;
+    gpu::Vec<Pty*> ptys_;
+};
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -296,23 +614,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         hw_write(uarts[0].dev, kReady, sizeof(kReady) - 1);
     }
 
-    // Pseudo-terminal (PTY) pairs served at /dev/pts/{0,1}/{master,slave,ctl}.
-    constexpr size_t kMaxPtys = 2;
-    struct Pty {
-        char     m2s[kRxCap];
-        uint32_t m2s_h;
-        uint32_t m2s_t;
-        char     s2m[kRxCap];
-        uint32_t s2m_h;
-        uint32_t s2m_t;
-        uint32_t fg_pid;
-        bool     raw;
-    };
-    static Pty ptys[kMaxPtys]{};
-    auto pty_eq = [](const char* a, const char* b) -> bool {
-        while (*a && *b) { if (*a++ != *b++) return false; }
-        return *a == '\0' && *b == '\0';
-    };
+    usr::init_heap(&ring);
+    PtyTable ptys;
+    ptys.init(ring);
 
     auto send_sigint = [&](UartPort& u) {
         u.rx_h = u.rx_t;
@@ -394,122 +698,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             uint32_t reply_status = abi::kErrOk;
             if (static_cast<int32_t>(msg.reserved) == ep_pts) {
-                if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-                    int32_t fid = abi::kErrNoEnt;
-                    if (pty_eq(msg.data, "0/master")) fid = 1;
-                    else if (pty_eq(msg.data, "0/slave")) fid = 2;
-                    else if (pty_eq(msg.data, "0/ctl")) fid = 3;
-                    else if (pty_eq(msg.data, "1/master")) fid = 4;
-                    else if (pty_eq(msg.data, "1/slave")) fid = 5;
-                    else if (pty_eq(msg.data, "1/ctl")) fid = 6;
-                    reply_status = static_cast<uint32_t>(fid);
-                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-                    reply_status = abi::kErrOk;
-                } else if (msg.fid >= 1 && msg.fid <= 6) {
-                    const uint32_t idx = (msg.fid - 1u) / 3u;
-                    const uint32_t role = (msg.fid - 1u) % 3u; // 0=master, 1=slave, 2=ctl
-                    Pty& pty = ptys[idx];
-                    if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                        const char* src = client_page ? client_page + msg.shm_offset : msg.data;
-                        size_t n = msg.len;
-                        if (role == 0) { // master write -> slave RX through line discipline
-                            for (size_t i = 0; i < n; ++i) {
-                                char c = src[i];
-                                if (!pty.raw) {
-                                    if (c == 0x03) {
-                                        pty.m2s_h = pty.m2s_t;
-                                        if (pty.fg_pid != 0) {
-                                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, pty.fg_pid,
-                                                                               0, 0, abi::kSigInt, 111));
-                                        }
-                                        continue;
-                                    }
-                                    if (c == '\r') c = '\n';
-                                    if (c == '\b' || c == 0x7F) {
-                                        if (pty.m2s_t > pty.m2s_h) --pty.m2s_t;
-                                        continue;
-                                    }
-                                }
-                                if (pty.m2s_t - pty.m2s_h < kRxCap) {
-                                    pty.m2s[pty.m2s_t % kRxCap] = c;
-                                    ++pty.m2s_t;
-                                }
-                            }
-                        } else if (role == 1) { // slave write -> master RX
-                            for (size_t i = 0; i < n; ++i) {
-                                if (pty.s2m_t - pty.s2m_h < kRxCap) {
-                                    pty.s2m[pty.s2m_t % kRxCap] = src[i];
-                                    ++pty.s2m_t;
-                                }
-                            }
-                        } else { // ctl write: "reset", "rawon", "rawoff", or "fg <pid>"
-                            if (n >= 5 && src[0] == 'r' && src[1] == 'e' && src[2] == 's' && src[3] == 'e' && src[4] == 't') {
-                                pty.m2s_h = pty.m2s_t = 0;
-                                pty.s2m_h = pty.s2m_t = 0;
-                                pty.fg_pid = 0;
-                                pty.raw = false;
-                            } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' && src[3] == 'o' && src[4] == 'n') {
-                                pty.raw = true;
-                            } else if (n >= 6 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' && src[3] == 'o' && src[4] == 'f' && src[5] == 'f') {
-                                pty.raw = false;
-                            } else if (n > 3 && src[0] == 'f' && src[1] == 'g' && src[2] == ' ') {
-                                uint32_t pid = 0;
-                                for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
-                                    pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
-                                }
-                                pty.fg_pid = pid;
-                            }
-                        }
-                        reply_status = static_cast<uint32_t>(n);
-                    } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-                        char* dst = client_page;
-                        if (msg.shm_id == 0 || !dst) {
-                            reply_status = static_cast<uint32_t>(abi::kErrInval);
-                        } else {
-                            size_t got = 0;
-                            if (role == 0) { // master read <- slave TX (s2m)
-                                while (got < msg.len && pty.s2m_h != pty.s2m_t) {
-                                    dst[msg.shm_offset + got] = pty.s2m[pty.s2m_h % kRxCap];
-                                    ++pty.s2m_h;
-                                    ++got;
-                                }
-                            } else if (role == 1) { // slave read <- master TX (m2s)
-                                if (pty.raw) {
-                                    while (got < msg.len && pty.m2s_h != pty.m2s_t) {
-                                        dst[msg.shm_offset + got] = pty.m2s[pty.m2s_h % kRxCap];
-                                        ++pty.m2s_h;
-                                        ++got;
-                                    }
-                                } else {
-                                    bool has_nl = (pty.m2s_t - pty.m2s_h >= kRxCap);
-                                    for (uint32_t i = pty.m2s_h; i != pty.m2s_t && !has_nl; ++i) {
-                                        if (pty.m2s[i % kRxCap] == '\n') has_nl = true;
-                                    }
-                                    if (has_nl) {
-                                        while (got < msg.len && pty.m2s_h != pty.m2s_t) {
-                                            const char c = pty.m2s[pty.m2s_h % kRxCap];
-                                            ++pty.m2s_h;
-                                            dst[msg.shm_offset + got] = c;
-                                            ++got;
-                                            if (c == '\n') break;
-                                        }
-                                    }
-                                }
-                            } else { // ctl read
-                                char st[32];
-                                size_t p = 0;
-                                p = usr::append_str(st, p, "pty=");
-                                p = usr::append_uint(st, p, idx);
-                                p = usr::append_str(st, p, " fg=");
-                                p = usr::append_uint(st, p, pty.fg_pid);
-                                got = (p < msg.len) ? p : msg.len;
-                                for (size_t i = 0; i < got; ++i) dst[msg.shm_offset + i] = st[i];
-                            }
-                            if (got < msg.len) dst[msg.shm_offset + got] = '\0';
-                            reply_status = static_cast<uint32_t>(got);
-                        }
-                    }
-                }
+                reply_status = ptys.handle(msg, client_page);
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                    0, 0, reply_status, 103));
                 continue;
