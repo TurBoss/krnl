@@ -838,3 +838,96 @@ come from EDID (DTD/CEA/est/std/range), DMT tables generated from `drm_edid.c` (
 Any failure leaves the VBIOS framebuffer as adopted and reports the reason in `hw_info`; TMDS and CRT only.
 Register/method notes, nouveau citations and the hardware bring-up checklist: `docs/nv-fermi-display.md`.
 Host test `tmp/nvdisp-test` (mock MMIO: EVO push/supervisor/I2C EDID slave simulator) — 125 checks pass.
+
+## 31. Remote Login (`rshd`): Dynamic PTYs, stdio Inheritance & TCP Passive Open
+
+`telnet <host> 2323` (or `nc`) authenticates with a password and runs the interactive `sh` on a
+pseudo-terminal: line editing, history, tab completion, external programs with their stdin/stdout/stderr
+on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: `docs/remote-login.md`.
+
+### 31.1 PTYs (`srv/cons-srv`, `/dev/pts`)
+- `PtyTable` is a growable `gpu::Vec<Pty*>`. `pts/0` and `pts/1` are fixed (term, self-tests). Opening
+  `/dev/pts/ptmx` allocates (or recycles) a dynamic PTY and returns its ctl fid. A ctl read reports
+  `pty=N fg=PID raw=R echo=E hup=H`. Only the allocating task may open a dynamic PTY's `master`.
+- Queues are `ByteQueue`s (power-of-two ring growing on demand): input up to 64 KiB, output up to 1 MiB.
+  Storage above 4 KiB is released once drained.
+- Line discipline (cooked mode, master writes): CR→LF; BS/DEL erase and `Ctrl-U` kills the line; `Ctrl-C`
+  flushes input, echoes `^C` and sends `SIGINT` to the foreground task. `Ctrl-D` at the start of a line is
+  end-of-file (a slave read returns 0 once). Echo (`echoon`, default off) writes LF as CR LF and controls
+  as `^X`. In raw mode (`rawon`, used by sh's line editor) bytes pass unchanged.
+- Read semantics: master → data, 0 when empty, `kErrReset` after a hangup once drained. Slave → a complete
+  line (cooked) or any data (raw), `kErrAgain` while none, `kErrReset` after a hangup.
+- Ctl commands: `reset`, `rawon`, `rawoff`, `echoon`, `echooff`, `fg <pid>`, `hangup` (drop input, fail
+  slave reads, `SIGHUP` the foreground task), `free` (hangup and discard output; fixed PTYs refuse).
+  Closing a dynamic PTY's master hangs it up; the slot is recycled once no role is open.
+
+### 31.2 Kernel
+- `kSpawn` `aux[2]`: `kSpawnStdio` (bit 32) passes the caller's fds in bits 16–31 / 0–15 as child fd 0 / 1,
+  `kSpawnStderr` (bit 33) passes bits 48–63 as fd 2; `0xFFFF` skips a slot (`abi::spawn_stdio()`).
+  Inheritance bumps pipe and socket reader/writer counts for every slot, matching `handle_close`.
+- `kSigHup` (1). Tasks holding `kCapConsole` may send it like `SIGINT`, so cons-srv can hang up a session.
+- x86_64 now passes a kernel command line to `/proc/cmdline`: UEFI `LoadedImage` load options
+  (UCS-2, read before `ExitBootServices`), Multiboot (`flags` bit 2), and the Linux boot protocol
+  (`cmd_line_ptr` / `ext_cmd_line_ptr`). Only printable ASCII is kept, 255 bytes at most.
+
+### 31.3 net-srv: passive open from the wire
+- A SYN to a port announced by a listener creates a `kSynRcvd` conn (ISN, MSS/window scale) and is
+  answered with SYN|ACK. The handshake-completing ACK makes it `kEstablished` and queues it on the
+  listener's accept ring (RST when full). At most 4 half-open conns per listener; the oldest is
+  replaced. A SYN to a port without a listener gets RST|ACK.
+- Every wire conn remembers its next-hop MAC (`nh_mac`): the gateway for active opens, the SYN's source
+  MAC for accepted ones. On-link peers are therefore reachable without a gateway entry.
+- Received frames are drained without blocking on listen reads and when the server goes idle, and ARP
+  requests for our address are answered there too.
+- New ctl verb `nonblock`: data reads return `kErrAgain` instead of waiting for the next segment. New
+  file `/net/tcp/N/remote` returns `addr!port` of the peer.
+- `announce` refuses a port that already has a listener (`kErrExists`). Closing one end of a loopback
+  pair marks the other end closed, so its reader sees end-of-stream.
+
+### 31.4 rshd (`user/rshd`)
+- Configuration: `rshd.password=` and `rshd.port=` (default 2323) from `/proc/cmdline`; `--password`,
+  `--port`, `--once` from its arguments take precedence. Without a password it logs
+  `rshd: remote login disabled (no rshd.password= on kernel command line)` and exits 0.
+- One task, non-blocking event loop over a growable `gpu::Vec<Session*>`; it sleeps 5 ms (20 ms without
+  sessions) when nothing moved. All I/O uses one SHM page with `kSqeFlagWaitReply`, so every status is
+  exact. Per-direction backlogs (64 KiB) stop reading a source whose sink is slow.
+- Telnet (RFC 854): offers `WILL ECHO` and `WILL SGA`, refuses other options, skips subnegotiation,
+  handles `IAC IAC`, maps `IP`/`EC`/`EL` to `Ctrl-C`/DEL/`Ctrl-U`. Input CR LF, CR NUL and bare LF become CR;
+  output LF becomes CR LF and 0xFF is doubled. A raw `nc` client works the same way.
+- Login: banner with `/etc/hostname` (else `/ext2/etc/hostname`) and `/etc/version`; `Password:` without
+  echo; constant-time comparison; 2 s delay after a failure, 3 attempts, 60 s timeout. Successes and
+  failures are logged with the peer address.
+- Session: `ptmx` → PTY N, `echoon`, open the master, spawn `sh --pty /dev/pts/N/slave` with rshd's own
+  capabilities. sh's exit is polled with `WNOHANG`; then the remaining output is forwarded, the TCP
+  connection is closed and the PTY freed. A vanished client hangs up the PTY and sends `SIGHUP` to sh,
+  which is killed after 2 s if it is still running.
+- init starts rshd with `kCapSuper | kCapSpawn | kCapBind` (the capabilities of the console sh) only if
+  `/proc/cmdline` contains `rshd.password=`, after sh (#7). A crash (non-zero exit) is noticed when init
+  next serves `/proc/svc`, and rshd is restarted up to 5 times.
+
+### 31.5 sh and libc
+- `sh --pty`: the slave is fd 0/1/2 of foreground external commands without redirections and the stderr
+  of every pipeline stage and background job. A hangup (hard read error) or `Ctrl-D` on an empty line
+  exits sh. The line editor sleeps 10 ms when the PTY is idle. sh's own output to the PTY waits for
+  cons-srv, so a full output queue holds sh back instead of dropping text.
+- libc `read()` on an inherited server stream (no tracked path) falls back to blocking SHM reads:
+  `kErrAgain` waits, 0 and `kErrReset` are end-of-file. `waitpid()` supports `WNOHANG`.
+
+### 31.6 Tests
+- `rshtest`: `rshd --once --port 2324 --password selftest` over loopback telnet. Checks the banner and
+  login, line editing (`echx<DEL>o pty-rsh-ok`), `/fs/bin/wc` reading `one two` from the PTY until
+  `Ctrl-D`, and `exit` closing the connection with rshd exiting 0 → `[sh] rshd_pty OK (rx=pty-rsh-ok exit=0)`.
+  Port 2324 keeps the test clear of a daemon configured on 2323.
+- `scripts/rshd-e2e.cc` (host C++, `rshd-e2e <port> <password>`) drives a QEMU guest through
+  `hostfwd`: login, `ls`, `/proc/cmdline`, an external ELF on PTY stdio, `Ctrl-C`, history, tab
+  completion, two concurrent sessions, rejected passwords and a dropped connection.
+
+### 31.7 Limits
+- The password travels in clear text (telnet) and is readable by every local task via `/proc/cmdline`.
+- Writers that do not wait for replies (external tools) can lose output when the 1 MiB PTY output queue
+  is full. net-srv writes block until the peer acknowledges them, which stalls all sessions
+  behind one slow client.
+- 16 fds per task: rshd uses 4 plus 2 per session. 32 tasks system-wide bound the number of sessions.
+- Background jobs keep running after a hangup. Any task may open a PTY slave or ctl; only the master is
+  owner-restricted. No TCP keepalive, so a silently vanished peer is noticed only when output fails.
+- Only x86 and x86_64 pass a kernel command line, so rshd cannot be configured at boot elsewhere.
