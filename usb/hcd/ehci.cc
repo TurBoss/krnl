@@ -401,6 +401,16 @@ UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     auto* raw = reinterpret_cast<uint8_t*>(va);
     for (size_t i = 0; i < 4096u; ++i) raw[i] = 0u;
 
+    // Perform EHCI USBLEGSUP BIOS-to-OS handoff via PCI config space before HCRESET.
+    const uint32_t hccparams = r32(d.mmio, 0x08u);
+    const uint8_t eecp = static_cast<uint8_t>((hccparams >> 8) & 0xFFu);
+    if (eecp >= 0x40u) {
+        abi::Sqe hsq = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, 5, 213);
+        hsq.aux[0] = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
+        hsq.aux[1] = eecp;
+        (void)usr::ring_call(ring, hsq);
+    }
+
     // Halt controller, then issue HCRESET
     w32(d.op, kEhciOpCmd, r32(d.op, kEhciOpCmd) & ~kEhciCmdRs);
     for (uint32_t spin = 0; spin < 200000u; ++spin) {

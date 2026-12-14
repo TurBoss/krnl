@@ -630,6 +630,42 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (g_xhci.max_slots > 16u) g_xhci.max_slots = 16u;
     const uint8_t nports = static_cast<uint8_t>((hcsparams1 >> 24) & 0xFFu);
 
+    // Perform xHCI USBLEGSUP BIOS-to-OS handoff before touching USBCMD/HCRST,
+    // otherwise resetting an SMM-owned controller can fire a system-wide SMI freeze.
+    {
+        constexpr uint32_t kMaxStride = (sizeof(void*) == 8) ? 0x10000u : 0x8000u;
+        const uint32_t mapped_limit = (pinfo.bar0_size == 0u) ? 0x4000u
+            : ((pinfo.bar0_size < kMaxStride) ? pinfo.bar0_size : kMaxStride);
+        uint32_t ext_off = ((hccparams1 >> 16) & 0xFFFFu) << 2;
+        for (uint32_t step = 0; step < 64u && ext_off >= caplen && ext_off + 8u <= mapped_limit; ++step) {
+            const uint32_t cap = mm32(mmio_va + ext_off);
+            if (cap == 0xFFFFFFFFu) break;
+            const uint8_t cap_id = static_cast<uint8_t>(cap & 0xFFu);
+            if (cap_id == 1u) { // USB Legacy Support Capability (USBLEGSUP)
+                if ((cap & (1u << 16)) != 0u) {
+                    w32(mmio_va + ext_off, cap | (1u << 24)); // Request OS ownership
+                    for (int i = 0; i < 500; ++i) {
+                        if ((mm32(mmio_va + ext_off) & (1u << 16)) == 0u) break;
+                        usb_delay(ring, 1);
+                    }
+                    const uint32_t post = mm32(mmio_va + ext_off);
+                    if ((post & (1u << 16)) != 0u) {
+                        w32(mmio_va + ext_off, (post & ~(1u << 16)) | (1u << 24));
+                    }
+                }
+                // Disable all xHCI legacy SMI enables and clear pending W1C SMI status bits.
+                uint32_t ctl = mm32(mmio_va + ext_off + 4u);
+                ctl &= ~((1u << 0) | (1u << 4) | (1u << 13) | (1u << 14) | (1u << 15));
+                ctl |= (1u << 29) | (1u << 30) | (1u << 31);
+                w32(mmio_va + ext_off + 4u, ctl);
+                break;
+            }
+            const uint32_t next = (cap >> 8) & 0xFFu;
+            if (next == 0u) break;
+            ext_off += next << 2;
+        }
+    }
+
     // Halt controller & issue HCRST
     w32(g_xhci.op_base + 0x00u, mm32(g_xhci.op_base + 0x00u) & ~1u);
     for (int i = 0; i < 100 && (mm32(g_xhci.op_base + 0x04u) & 1u) == 0; ++i) usb_delay(ring, 1);

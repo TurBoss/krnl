@@ -2341,26 +2341,41 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         Pipe& p = g_pipes[pidx];
         if (fd.kind == FdKind::kPipeWrite && p.read_open == 0) return abi::kErrReset;
-        uint8_t tmp[128];
+        const bool use_shm = (sqe.flags & abi::kSqeFlagShm) != 0;
+        hal::VirtAddr src_va = static_cast<hal::VirtAddr>(sqe.addr);
         uint32_t n = sqe.len;
-        if (n > sizeof(tmp)) n = sizeof(tmp);
+        if (use_shm) {
+            const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
+            if (!validate_shm_range(sid, sqe.offset, n) || sid == 0 || sid - 1u >= kMaxShmObjects ||
+                (t->shm_mask & (1ULL << (sid - 1u))) == 0) {
+                return abi::kErrInval;
+            }
+            src_va = t->shm_vas[sid - 1u] + static_cast<hal::VirtAddr>(sqe.offset);
+        }
         const uint32_t avail = kPipeBufCap - (p.tail - p.head);
         if (n > avail) n = avail;
         if (n == 0) return abi::kErrAgain;
-        if (!g_hal->copy_from_user(tmp, static_cast<hal::VirtAddr>(sqe.addr), n)) {
-            return abi::kErrPerm;
+        uint8_t tmp[128];
+        uint32_t done = 0;
+        while (done < n) {
+            uint32_t chunk = n - done;
+            if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+            if (!g_hal->copy_from_user(tmp, src_va + done, chunk)) {
+                return (done > 0) ? static_cast<int32_t>(done) : abi::kErrPerm;
+            }
+            for (uint32_t i = 0; i < chunk; ++i) {
+                p.buf[p.tail % kPipeBufCap] = tmp[i];
+                ++p.tail;
+            }
+            done += chunk;
         }
-        for (uint32_t i = 0; i < n; ++i) {
-            p.buf[p.tail % kPipeBufCap] = tmp[i];
-            ++p.tail;
-        }
-        if (fd.kind == FdKind::kSocket && sqe.aux[0] != 0) {
+        if (fd.kind == FdKind::kSocket && !use_shm && sqe.aux[0] != 0) {
             const uint32_t pshm = static_cast<uint32_t>(sqe.aux[0]);
             if (!shm_can_access(current_idx_ref(), pshm)) return abi::kErrPerm;
             p.passed_shm = pshm;
         }
         wake_pipe_waiters(static_cast<uint8_t>(pidx), 1);
-        return static_cast<int32_t>(n);
+        return static_cast<int32_t>(done);
     }
     if (fd.kind != FdKind::kService || fd.service_idx >= kMaxServices || !g_services[fd.service_idx].active) {
         return abi::kErrInval;
@@ -2487,25 +2502,41 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             *should_resched = true;
             return abi::kErrAgain;
         }
-        uint8_t tmp[128];
+        const bool use_shm = (sqe.flags & abi::kSqeFlagShm) != 0;
+        hal::VirtAddr dst_va = static_cast<hal::VirtAddr>(sqe.addr);
         uint32_t n = sqe.len;
-        if (n > sizeof(tmp)) n = sizeof(tmp);
-        if (n > avail) n = avail;
-        for (uint32_t i = 0; i < n; ++i) {
-            tmp[i] = p.buf[p.head % kPipeBufCap];
-            ++p.head;
+        if (use_shm) {
+            const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
+            if (!validate_shm_range(sid, sqe.offset, n) || sid == 0 || sid - 1u >= kMaxShmObjects ||
+                (t->shm_mask & (1ULL << (sid - 1u))) == 0) {
+                return abi::kErrInval;
+            }
+            dst_va = t->shm_vas[sid - 1u] + static_cast<hal::VirtAddr>(sqe.offset);
         }
-        if (fd.kind == FdKind::kSocket && sqe.aux[0] != 0) {
+        if (n > avail) n = avail;
+        uint8_t tmp[128];
+        uint32_t done = 0;
+        while (done < n) {
+            uint32_t chunk = n - done;
+            if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+            for (uint32_t i = 0; i < chunk; ++i) {
+                tmp[i] = p.buf[(p.head + i) % kPipeBufCap];
+            }
+            if (!g_hal->copy_to_user(dst_va + done, tmp, chunk)) {
+                if (done > 0) wake_pipe_waiters(fd.service_idx, 2);
+                return (done > 0) ? static_cast<int32_t>(done) : abi::kErrPerm;
+            }
+            p.head += chunk;
+            done += chunk;
+        }
+        if (fd.kind == FdKind::kSocket && !use_shm && sqe.aux[0] != 0) {
             const uint32_t pshm = p.passed_shm;
             p.passed_shm = 0;
             if (pshm != 0) shm_grant(current_idx_ref(), pshm);
             g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pshm, sizeof(pshm));
         }
         wake_pipe_waiters(fd.service_idx, 2);
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), tmp, n)) {
-            return abi::kErrPerm;
-        }
-        return static_cast<int32_t>(n);
+        return static_cast<int32_t>(done);
     }
     if (fd.kind == FdKind::kTicks) {
         if (sqe.len < sizeof(uint64_t)) {
@@ -3627,9 +3658,10 @@ int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
-    if (sqe.op_flags == 3 || sqe.op_flags == 4) {
+    if (sqe.op_flags == 3 || sqe.op_flags == 4 || sqe.op_flags == 5) {
         // op_flags == 3: scoped per-device PCI handle (BAR mapping + metadata).
         // op_flags == 4: scoped PCI config space read32 (aux[0]=bdf, aux[1]=offset).
+        // op_flags == 5: scoped EHCI USBLEGSUP BIOS-to-OS handoff (aux[0]=bdf, aux[1]=eecp).
         const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
         const uint8_t bus  = static_cast<uint8_t>((bdf >> 8) & 0xFFu);
         const uint8_t slot = static_cast<uint8_t>((bdf >> 3) & 0x1Fu);
@@ -3659,6 +3691,48 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const uint32_t val = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
                     if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &val, sizeof(val))) {
                         return abi::kErrPerm;
+                    }
+                    return abi::kErrOk;
+                }
+                if (sqe.op_flags == 5) {
+                    if (d.cls != abi::kPciClassSerial || d.sub != 0x03u || d.prog_if != 0x20u) {
+                        return abi::kErrInval;
+                    }
+                    if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrOk;
+                    uint8_t eecp = static_cast<uint8_t>(sqe.aux[1] & 0xFCu);
+                    for (uint32_t step = 0; step < 16u && eecp >= 0x40u && eecp <= 0xF8u; ++step) {
+                        const uint32_t legsup = g_hal->pci_read32(d.bus, d.slot, d.func, eecp);
+                        if (legsup == 0xFFFFFFFFu) break;
+                        const uint8_t cap_id = static_cast<uint8_t>(legsup & 0xFFu);
+                        if (cap_id == 0x01u) {
+                            if ((legsup & (1u << 16)) != 0u) {
+                                g_hal->pci_write32(d.bus, d.slot, d.func, eecp, legsup | (1u << 24));
+                                const uint64_t wait_ticks = (g_boot && g_boot->timer_freq_hz != 0)
+                                    ? (g_boot->timer_freq_hz >> 1) : 0u;
+                                const uint64_t t0 = (g_hal->timer_now && wait_ticks != 0)
+                                    ? g_hal->timer_now() : 0u;
+                                for (uint32_t spin = 0; spin < 500000u; ++spin) {
+                                    if ((g_hal->pci_read32(d.bus, d.slot, d.func, eecp) & (1u << 16)) == 0u) {
+                                        break;
+                                    }
+                                    if (wait_ticks != 0 && (g_hal->timer_now() - t0) >= wait_ticks) {
+                                        break;
+                                    }
+                                }
+                                const uint32_t post = g_hal->pci_read32(d.bus, d.slot, d.func, eecp);
+                                if ((post & (1u << 16)) != 0u) {
+                                    g_hal->pci_write32(d.bus, d.slot, d.func, eecp,
+                                                       (post & ~(1u << 16)) | (1u << 24));
+                                }
+                            }
+                            // Disable all EHCI legacy SMI enables and clear pending W1C SMI status bits.
+                            g_hal->pci_write32(d.bus, d.slot, d.func,
+                                               static_cast<uint8_t>(eecp + 4u), 0xE0000000u);
+                            break;
+                        }
+                        const uint8_t next = static_cast<uint8_t>((legsup >> 8) & 0xFCu);
+                        if (next == 0u || next == eecp) break;
+                        eecp = next;
                     }
                     return abi::kErrOk;
                 }
@@ -3874,10 +3948,12 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const bool is_hda  = (d.cls == abi::kPciClassMultimedia && d.sub == 0x03u);
                     size_t np = ((d.vendor == abi::kPciVendIntel && (d.device == abi::kPciDevIntelE1000 || d.device == abi::kPciDevIntelE1000e)) ||
                                  (d.vendor == abi::kPciVendApple && (d.device == abi::kPciDevAppleSungem || d.device == abi::kPciDevAppleSungem2 || d.device == abi::kPciDevAppleK2Gmac)))
-                        ? 8u : ((is_nvme || is_xhci || is_hda) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u)));
+                        ? 8u : (is_xhci ? static_cast<size_t>(pci_mmio_stride / 4096u) : ((is_nvme || is_hda) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u))));
                     if (map_bar_idx < 6u && d.bar_sizes[map_bar_idx] != 0) {
                         const size_t bar_pages = (static_cast<size_t>(d.bar_sizes[map_bar_idx]) + 4095u) / 4096u;
                         if (bar_pages < np) np = bar_pages;
+                    } else if (is_xhci && np > 4u) {
+                        np = 4u;
                     }
                     const hal::VirtAddr mmio_end = mmio_va + static_cast<hal::VirtAddr>(np) * 4096u;
                     if (mmio_end < mmio_va || mmio_end > g_boot->user_vbase + g_boot->user_vsize) {

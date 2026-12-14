@@ -4,6 +4,7 @@
 
 ARCH ?= riscv64
 DISK_IMG ?= build/$(ARCH)/disk.img
+.DEFAULT_GOAL := all
 
 CXX     := clang++
 AS      := clang
