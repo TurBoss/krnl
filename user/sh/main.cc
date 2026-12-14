@@ -877,9 +877,10 @@ bool cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     }
     // Read to the end at an advancing offset; sh_print reuses the page, so each chunk is copied out.
     constexpr uint32_t kChunk = 1024;
-    static char text[kChunk + 1];
+    // Send the prefix with the first chunk so another console writer cannot split them.
+    static constexpr char prefix[] = "[sh] ";
+    static char text[sizeof(prefix) + kChunk];
     char* buf = shm_buf + 2560;
-    sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
     char last = '\n';
     bool any = false, ok = true;
     for (uint64_t off = 0;;) {
@@ -895,22 +896,24 @@ bool cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
             break;
         }
         const size_t lim = static_cast<size_t>(rn) < kChunk ? static_cast<size_t>(rn) : kChunk;
+        const size_t start = any ? 0 : usr::append_str(text, 0, prefix);
         size_t n = 0;
         while (n < lim && buf[n] != '\0') {
-            text[n] = buf[n];
+            text[start + n] = buf[n];
             ++n;
         }
-        text[n] = '\0';
+        text[start + n] = '\0';
         if (n > 0) {
             sh_print(ring, cons_fd, shm_id, shm_buf, text);
-            last = text[n - 1];
+            last = text[start + n - 1];
             any = true;
         }
         if (n < lim) break; // a NUL ends server text
         off += n;
     }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
-    if (!any || last != '\n') sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+    if (!any) sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] \n");
+    else if (last != '\n') sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
     return ok;
 }
 
