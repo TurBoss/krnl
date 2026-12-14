@@ -300,7 +300,6 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
     report_len = pos;
 }
 
-alignas(16) uint8_t g_drv_elf_buf[65536];
 int32_t g_io_shm_id = -1;
 uintptr_t g_io_shm_va = 0;
 
@@ -312,18 +311,41 @@ uintptr_t devmgr_io_shm_va() {
 #endif
 }
 
-// Try loading a standalone driver ELF dynamically from /ext2/drv/<mod> into g_drv_elf_buf.
-size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod) {
+// Try loading a standalone driver ELF dynamically from /ext2/drv/<mod> into a kMap'd buffer.
+// Caller must kUnmap(*out_va, *out_map_len) when done.
+size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod, uint64_t* out_va, size_t* out_map_len) {
+    *out_va = 0;
+    *out_map_len = 0;
     char path[64];
     size_t p = 0;
     p = usr::append_str(path, p, "/ext2/drv/");
     p = usr::append_str(path, p, mod);
     path[p] = '\0';
+
+    abi::StatInfo st{};
+    abi::Sqe ssq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                 static_cast<uint32_t>(p), 0, 110);
+    ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+    int32_t sr = abi::kErrAgain;
+    while (sr == abi::kErrAgain) sr = usr::ring_call(ring, ssq);
+    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 0xFFFFF000ULL) return 0;
+
+    const size_t file_size = static_cast<size_t>(st.size);
+    const size_t map_len = (file_size + 4095u) & ~size_t(4095u);
+    uint64_t mapped_va = 0;
+    abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(map_len),
+                                 abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 110);
+    msq.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
+    if (usr::ring_call(ring, msq) != 0 || mapped_va == 0) return 0;
+
     int32_t fd = abi::kErrAgain;
     while (fd == abi::kErrAgain) {
         fd = usr::p9_open(ring, path, abi::kOpenRead);
     }
-    if (fd < 0) return 0;
+    if (fd < 0) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 116));
+        return 0;
+    }
 
     if (g_io_shm_id <= 0) {
         g_io_shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 111));
@@ -337,13 +359,15 @@ size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod) {
     }
     if (g_io_shm_id <= 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 113));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 116));
         return 0;
     }
 
+    auto* elf_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va));
     size_t total = 0;
     const auto* sbuf = reinterpret_cast<const uint8_t*>(g_io_shm_va);
-    while (total < sizeof(g_drv_elf_buf)) {
-        const size_t want = (sizeof(g_drv_elf_buf) - total > 2048) ? 2048 : (sizeof(g_drv_elf_buf) - total);
+    while (total < file_size) {
+        const size_t want = (file_size - total > 2048) ? 2048 : (file_size - total);
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
                                     0, static_cast<uint32_t>(want), 0, 114);
         rd.flags = abi::kSqeFlagShm;
@@ -354,12 +378,18 @@ size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod) {
         while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
         if (n <= 0) break;
         const size_t got = (static_cast<size_t>(n) <= want) ? static_cast<size_t>(n) : want;
-        for (size_t i = 0; i < got; ++i) g_drv_elf_buf[total + i] = sbuf[i];
+        for (size_t i = 0; i < got; ++i) elf_buf[total + i] = sbuf[i];
         total += got;
     }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 115));
-    return (total >= 52 && g_drv_elf_buf[0] == 0x7Fu && g_drv_elf_buf[1] == 'E' &&
-            g_drv_elf_buf[2] == 'L' && g_drv_elf_buf[3] == 'F') ? total : 0;
+    if (total != file_size || elf_buf[0] != 0x7Fu || elf_buf[1] != 'E' ||
+        elf_buf[2] != 'L' || elf_buf[3] != 'F') {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 116));
+        return 0;
+    }
+    *out_va = mapped_va;
+    *out_map_len = map_len;
+    return total;
 }
 
 int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mod, bool as_srv, uint32_t smode) {
@@ -368,12 +398,14 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
     for (size_t k = 0; k < 7; ++k) args[4 + k] = bdf_str[k];
     args[11] = '\0';
 
+    uint64_t elf_va = 0;
+    size_t elf_map_len = 0;
     abi::Sqe sp{};
     if (as_srv) {
-        const size_t elf_len = load_drv_elf_from_ext2(ring, mod);
+        const size_t elf_len = load_drv_elf_from_ext2(ring, mod, &elf_va, &elf_map_len);
         if (elf_len > 0) {
             sp = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapServer,
-                               reinterpret_cast<uintptr_t>(g_drv_elf_buf),
+                               static_cast<uintptr_t>(elf_va),
                                static_cast<uint32_t>(elf_len),
                                abi::kSpawnServer | abi::kSpawnElfBuf, 108);
         } else {
@@ -390,7 +422,11 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
     }
     sp.aux[0] = reinterpret_cast<uintptr_t>(args);
     sp.aux[1] = 11;
-    return usr::ring_call(ring, sp);
+    const int32_t rc = usr::ring_call(ring, sp);
+    if (elf_va != 0 && elf_map_len != 0) {
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, elf_va, static_cast<uint32_t>(elf_map_len), 0, 116));
+    }
+    return rc;
 }
 
 int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {

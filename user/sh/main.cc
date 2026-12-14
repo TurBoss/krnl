@@ -2233,12 +2233,12 @@ static const char* g_ctl_path = "/dev/consctl";
                                 static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
     const int32_t sr = ring_call_retry(ring, sq);
-    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > (64u * 1024u * 1024u)) return -1;
+    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 0xFFFFF000ULL) return -1;
     const size_t total = static_cast<size_t>(st.size);
     const size_t map_len = (total + 4095u) & ~size_t(4095u);
     uint64_t mapped_va = 0;
     abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(map_len),
-                                 abi::kProtRead | abi::kProtWrite, 247);
+                                 abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 247);
     msq.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
     if (usr::ring_call(ring, msq) != 0 || mapped_va == 0) return -1;
     uint8_t* elf_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va));

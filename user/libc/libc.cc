@@ -707,7 +707,8 @@ char* getcwd(char* buf, size_t size) {
 int execve(const char* path, char* const argv[], char* const envp[]) {
     if (!path || path[0] == '\0') return -1;
     struct stat st{};
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 52 || st.st_size > 98304) {
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 52 ||
+        static_cast<uint64_t>(st.st_size) > 0xFFFFF000ULL) {
         return -1;
     }
     const size_t total = static_cast<size_t>(st.st_size);
