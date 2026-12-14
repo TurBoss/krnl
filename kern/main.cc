@@ -3436,14 +3436,16 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const bool is_matrox = (d.vendor == abi::kPciVendMatrox);
                     const bool is_radeon = (d.vendor == abi::kPciVendAti);
                     const bool is_intel  = (d.vendor == abi::kPciVendIntel && d.bar2_addr != 0);
-                    const hal::PhysAddr fb_pa = static_cast<hal::PhysAddr>(is_intel ? d.bar2_addr : map_bar) & ~0xFFFULL;
-                    const bool use_hires = ((is_matrox || is_radeon || is_intel) && g_boot->fb_vsize >= 4096u);
+                    const bool is_nvidia = (d.vendor == abi::kPciVendNvidia && d.bar1_addr != 0);
+                    const uint64_t fb_bar = is_intel ? d.bar2_addr : (is_nvidia ? d.bar1_addr : map_bar);
+                    const hal::PhysAddr fb_pa = static_cast<hal::PhysAddr>(fb_bar) & ~0xFFFULL;
+                    const bool use_hires = ((is_matrox || is_radeon || is_intel || is_nvidia) && g_boot->fb_vsize >= 4096u);
                     const hal::VirtAddr fb_va = use_hires
                         ? (g_boot->user_vbase + g_boot->user_vsize)
                         : (g_boot->user_vbase + 0x40000u);
                     size_t fb_pages = d.virtio.valid ? 4u : 80u;
                     if (use_hires) {
-                        const uint32_t fb_bar_size = is_intel ? d.bar_sizes[2] : d.bar_sizes[0];
+                        const uint32_t fb_bar_size = is_intel ? d.bar_sizes[2] : d.bar_sizes[is_nvidia ? 1 : 0];
                         const uint32_t vram_bytes = (fb_bar_size != 0 && fb_bar_size < g_boot->fb_vsize)
                             ? fb_bar_size : g_boot->fb_vsize;
                         fb_pages = vram_bytes / 4096u;
@@ -3462,6 +3464,14 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         }
                     };
                     info.mmio_va = static_cast<uint64_t>(fb_va);
+                    info.fb_boot_off = ~0ull;
+                    if (g_boot->fb_phys >= fb_bar && g_boot->fb_phys - fb_bar < fb_pages * 4096ull) {
+                        info.fb_boot_off    = g_boot->fb_phys - fb_bar;
+                        info.fb_boot_width  = g_boot->fb_width;
+                        info.fb_boot_height = g_boot->fb_height;
+                        info.fb_boot_pitch  = g_boot->fb_pitch;
+                        info.fb_boot_bpp    = g_boot->fb_bpp ? g_boot->fb_bpp : 32u;
+                    }
                     if (is_intel) {
                         // Intel Gen3 i915/i945/G33/Pineview BAR0 = 512 KiB MMIO registers.
                         if (d.bar0_addr == 0) {
@@ -3480,6 +3490,21 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                             if (bp < r_pages) r_pages = bp;
                         }
                         const int32_t r_rc = dev_map_mmio_range(t, r_va, r_pa, r_pages);
+                        if (r_rc != abi::kErrOk) {
+                            rollback_fb();
+                            return r_rc;
+                        }
+                        info.mmio2_va = static_cast<uint64_t>(r_va);
+                    } else if (is_nvidia) {
+                        // NVIDIA BAR0 = MMIO registers incl. the PRAMIN window at 0x700000 (16 MiB mapped).
+                        constexpr size_t kNvRegBytes = 16u * 1024u * 1024u;
+                        if (d.bar_sizes[0] < kNvRegBytes || g_boot->user_vsize < 4u * kNvRegBytes) {
+                            rollback_fb();
+                            return abi::kErrInval;
+                        }
+                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar0_addr) & ~0xFFFULL;
+                        const hal::VirtAddr r_va = g_boot->user_vbase + g_boot->user_vsize - 2u * kNvRegBytes;
+                        const int32_t r_rc = dev_map_mmio_range(t, r_va, r_pa, kNvRegBytes / 4096u);
                         if (r_rc != abi::kErrOk) {
                             rollback_fb();
                             return r_rc;

@@ -8,6 +8,16 @@
 namespace gpu::core::util {
 namespace {
 
+// Screen coordinates and depth are clamped so int32 span arithmetic cannot overflow or trap.
+constexpr int32_t kCoordLimit = 16384;
+inline int32_t clamp_coord(int32_t v) { return v < -kCoordLimit ? -kCoordLimit : (v >= kCoordLimit ? kCoordLimit - 1 : v); }
+inline int32_t clamp_z16(int32_t z) { return z < 0 ? 0 : (z > 65535 ? 65535 : z); }
+
+// trunc(d * 65536 / den) for |d| <= 65535, 0 < den < 32768, using only 32-bit division.
+inline int64_t fx16_div(int32_t d, int32_t den) {
+    return static_cast<int64_t>(d / den) * 65536 + ((d % den) * 65536) / den;
+}
+
 inline uint32_t clamp_c255(float f) {
     if (f <= 0.0f) return 0u;
     if (f >= 255.0f) return 255u;
@@ -105,7 +115,7 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
     if (!dst.pixels) return;
     struct Vtx { int32_t x, y, z, r, g, b; };
     auto make_v = [](int32_t x, int32_t y, int32_t z, uint32_t rgb) -> Vtx {
-        return Vtx{x, y, z,
+        return Vtx{clamp_coord(x), clamp_coord(y), clamp_z16(z),
                    static_cast<int32_t>((rgb >> 16) & 0xFFu),
                    static_cast<int32_t>((rgb >> 8) & 0xFFu),
                    static_cast<int32_t>(rgb & 0xFFu)};
@@ -170,19 +180,19 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
         volatile uint16_t* zline = use_z ? (zbuf->depth + static_cast<uint32_t>(y) * zbuf->stride) : nullptr;
         const int32_t denom = (dx > 0) ? dx : 1;
         // Step in 16.16 fixed point (zero division in inner pixel loop!).
-        const int32_t dz = ((zB - zA) << 16) / denom;
-        const int32_t dr = ((rB - rA) << 16) / denom;
-        const int32_t dg = ((gB - gA) << 16) / denom;
-        const int32_t db = ((bB - bA) << 16) / denom;
-        const int32_t skip = xL - xA;
-        int32_t zc = (zA << 16) + dz * skip;
-        int32_t rc = (rA << 16) + dr * skip;
-        int32_t gc = (gA << 16) + dg * skip;
-        int32_t bc = (bA << 16) + db * skip;
+        const int64_t dz = fx16_div(zB - zA, denom);
+        const int64_t dr = fx16_div(rB - rA, denom);
+        const int64_t dg = fx16_div(gB - gA, denom);
+        const int64_t db = fx16_div(bB - bA, denom);
+        const int64_t skip = xL - xA;
+        int64_t zc = (static_cast<int64_t>(zA) << 16) + dz * skip;
+        int64_t rc = (static_cast<int64_t>(rA) << 16) + dr * skip;
+        int64_t gc = (static_cast<int64_t>(gA) << 16) + dg * skip;
+        int64_t bc = (static_cast<int64_t>(bA) << 16) + db * skip;
 
         for (int32_t x = xL; x < xR; ++x) {
             if (zline) {
-                const int32_t zi = zc >> 16;
+                const int64_t zi = zc >> 16;
                 const uint16_t zu = (zi <= 0) ? 0u : ((zi >= 65535) ? 65535u : static_cast<uint16_t>(zi));
                 const uint16_t zb = abi::le16_to_cpu(zline[x]);
                 if (rs.depth_leq ? (zu > zb) : (zu >= zb)) {
@@ -219,7 +229,7 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
     auto make_v = [](int32_t x, int32_t y, int32_t z16, uint32_t rgb, int32_t u16, int32_t v16, int32_t q16) -> Vtx {
         const float q = (q16 > 0) ? (static_cast<float>(q16) / 65536.0f) : 1.0f;
         return Vtx{
-            x, y, static_cast<float>(z16),
+            clamp_coord(x), clamp_coord(y), static_cast<float>(clamp_z16(z16)),
             static_cast<float>((rgb >> 16) & 0xFFu),
             static_cast<float>((rgb >> 8) & 0xFFu),
             static_cast<float>(rgb & 0xFFu),
@@ -312,8 +322,8 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
         // 16-pixel perspective runs (mesa-remeber swrast 64ed3d9):
         // Divide 1/q once per 16-pixel run and step UV in 16.16 fixed point inside the run!
         float inv_q0 = (qL > 1e-6f) ? (1.0f / qL) : 1.0f;
-        int32_t u_cur = static_cast<int32_t>(sL * inv_q0 * twf);
-        int32_t v_cur = static_cast<int32_t>(tL * inv_q0 * thf);
+        int32_t u_cur = sw_f2i(sL * inv_q0 * twf);
+        int32_t v_cur = sw_f2i(tL * inv_q0 * thf);
 
         int32_t x = xL;
         while (x < xR) {
@@ -321,8 +331,8 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
             const float frun = static_cast<float>(run);
             const float s_next = sL + ds_dx * frun, t_next = tL + dt_dx * frun, q_next = qL + dq_dx * frun;
             const float inv_q1 = (q_next > 1e-6f) ? (1.0f / q_next) : 1.0f;
-            const int32_t u_next = static_cast<int32_t>(s_next * inv_q1 * twf);
-            const int32_t v_next = static_cast<int32_t>(t_next * inv_q1 * thf);
+            const int32_t u_next = sw_f2i(s_next * inv_q1 * twf);
+            const int32_t v_next = sw_f2i(t_next * inv_q1 * thf);
             const int32_t du = (run == 16) ? ((u_next - u_cur) >> 4) : ((u_next - u_cur) / run);
             const int32_t dv = (run == 16) ? ((v_next - v_cur) >> 4) : ((v_next - v_cur) / run);
 
