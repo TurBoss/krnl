@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "gt.h"
+#include "render.h"
 #include "regs.h"
 #include "xe_tables.h"
 #include "core/mem.h"
@@ -31,7 +31,9 @@ void emit_flush(Device& d) {
     ring_emit(d, 0);
 }
 bool emit_fini(Device& d) { return request_end(bcs(d)); }
-bool ring_begin(Device& d, uint32_t n) { return ring_begin(bcs(d), n + request_overhead(bcs(d))); }
+bool ring_begin(Device& d, uint32_t n) {
+    return engine_order(d, bcs(d)) && ring_begin(bcs(d), n + request_overhead(bcs(d)));
+}
 bool wait_idle(Device& d) { return engine_idle(bcs(d)); }
 
 void emit_color_blt(Device& d, uint64_t base, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
@@ -117,55 +119,11 @@ bool blit_2d_hook(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t pitc
                   uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     Device& d = dev(self);
     if (copy(d, dst_off, pitch_px * 4, dx, dy, src_off, pitch_px * 4, sx, sy, w, h)) return true;
-    (void)wait_idle(d); // the CPU fallback must see earlier blits
+    (void)gpu_idle(d); // the CPU fallback must see earlier GPU work
     return false;
 }
 
 void wait_idle_hook(FbDev* self) { (void)wait_idle(dev(self)); }
-
-bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
-    Device& d = dev(self);
-    if (!in_pool(d, dst, bytes) || !wait_idle(d)) return false;
-    volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + dst);
-    const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t i = 0; i < bytes; ++i) p[i] = s[i];
-    return true;
-}
-
-// Linear copies as 32 bpp rows of 4096 pixels; unaligned or overlapping ranges use the CPU after a wait.
-bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
-    Device& d = dev(self);
-    if (!in_pool(d, dst, bytes) || !in_pool(d, src, bytes)) return false;
-    constexpr uint32_t kRow = 16384, kRowsPerCopy = 0x4000;
-    const bool overlap = dst < src + bytes && src < dst + bytes;
-    if (!overlap && !((dst | src) & 63) && !(bytes & 3)) {
-        const uint64_t rows = bytes / kRow, rest = bytes - rows * kRow;
-        bool ok = true;
-        for (uint64_t r = 0; ok && r < rows; r += kRowsPerCopy) {
-            const uint32_t n = rows - r > kRowsPerCopy ? kRowsPerCopy : static_cast<uint32_t>(rows - r);
-            ok = copy(d, dst + r * kRow, kRow, 0, 0, src + r * kRow, kRow, 0, 0, kRow / 4, n);
-        }
-        if (ok && rest)
-            ok = copy(d, dst + rows * kRow, kRow, 0, 0, src + rows * kRow, kRow, 0, 0, static_cast<uint32_t>(rest / 4), 1);
-        if (ok) return true;
-    }
-    if (!wait_idle(d)) return false;
-    volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem);
-    if (dst < src)
-        for (uint64_t i = 0; i < bytes; ++i) p[dst + i] = p[src + i];
-    else
-        for (uint64_t i = bytes; i--;) p[dst + i] = p[src + i];
-    return true;
-}
-
-// Unscaled copies between linear surfaces of the same 32-bit format; anything else is not accelerated.
-bool pipe_blit_hook(FbDev* self, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& ss,
-                    const gpu::pipe::Rect& sr, abi::PipeFilter) {
-    if (ds.fmt != ss.fmt || gpu::pipe::fmt_info(ds.fmt).bytes != 4 || gpu::pipe::fmt_info(ds.fmt).compressed ||
-        !ds.pitch || !ss.pitch || dr.w != sr.w || dr.h != sr.h)
-        return false;
-    return copy(dev(self), ds.mem.vram, ds.pitch, dr.x, dr.y, ss.mem.vram, ss.pitch, sr.x, sr.y, dr.w, dr.h);
-}
 
 // First request: BLIT_CCTL MOCS for blitter commands without a MOCS field (gen12_ctx_gt_mocs_init).
 bool first_request(Device& d) {
@@ -217,6 +175,40 @@ bool blt_init(Device& d) {
     return true;
 }
 
+// Linear copies as 32 bpp rows of 4096 pixels; unaligned or overlapping ranges use the CPU after a wait.
+bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
+    if (!in_pool(d, dst, bytes) || !in_pool(d, src, bytes)) return false;
+    constexpr uint32_t kRow = 16384, kRowsPerCopy = 0x4000;
+    const bool overlap = dst < src + bytes && src < dst + bytes;
+    if (!overlap && !((dst | src) & 63) && !(bytes & 3)) {
+        const uint64_t rows = bytes / kRow, rest = bytes - rows * kRow;
+        bool ok = true;
+        for (uint64_t r = 0; ok && r < rows; r += kRowsPerCopy) {
+            const uint32_t n = rows - r > kRowsPerCopy ? kRowsPerCopy : static_cast<uint32_t>(rows - r);
+            ok = copy(d, dst + r * kRow, kRow, 0, 0, src + r * kRow, kRow, 0, 0, kRow / 4, n);
+        }
+        if (ok && rest)
+            ok = copy(d, dst + rows * kRow, kRow, 0, 0, src + rows * kRow, kRow, 0, 0, static_cast<uint32_t>(rest / 4), 1);
+        if (ok) return true;
+    }
+    if (!gpu_idle(d)) return false;
+    volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem);
+    if (dst < src)
+        for (uint64_t i = 0; i < bytes; ++i) p[dst + i] = p[src + i];
+    else
+        for (uint64_t i = bytes; i--;) p[dst + i] = p[src + i];
+    return true;
+}
+
+// Unscaled copies between linear surfaces of the same 32-bit format.
+bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& ss,
+              const gpu::pipe::Rect& sr) {
+    if (!d.bcs || !d.bcs->ok || ds.fmt != ss.fmt || gpu::pipe::fmt_info(ds.fmt).bytes != 4 ||
+        gpu::pipe::fmt_info(ds.fmt).compressed || !ds.pitch || !ss.pitch || dr.w != sr.w || dr.h != sr.h)
+        return false;
+    return copy(d, ds.mem.vram, ds.pitch, dr.x, dr.y, ss.mem.vram, ss.pitch, sr.x, sr.y, dr.w, dr.h);
+}
+
 bool blt_wait_idle(Device& d) { return d.bcs && d.bcs->ok && wait_idle(d); }
 
 void blt_hook(Device& d) {
@@ -225,9 +217,6 @@ void blt_hook(Device& d) {
     b.hw_fill_rect = fill_rect_hook;
     b.hw_blit_2d = blit_2d_hook;
     b.hw_wait_idle = wait_idle_hook;
-    b.pipe_write = pipe_write_hook;
-    b.pipe_copy = pipe_copy_hook;
-    b.pipe_blit = pipe_blit_hook;
 }
 
 } // namespace fb::xe
