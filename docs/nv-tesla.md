@@ -1,0 +1,150 @@
+# NVIDIA Tesla (NV50 family, G80–GT21x, MCP7x/MCP89): probe, display, PFIFO/PGRAPH and 2D
+
+Copyright (C) 2026 René Rebe <rene@exactco.de>
+
+Scope: `gpu/drivers/nv-tesla/` (probe, VM, PFIFO, PGRAPH, 2D) and the Tesla use of the shared NV50-family
+code in `gpu/drivers/nv-common/` (VBIOS/BIT/DCB, init-script interpreter, PLLs, EVO display, cursor, DDC).
+Primary target: GeForce 8400 GS/8400M (G86 0x86, G98 0x98, GT218 0xa8). Every chipset nouveau runs as
+`NV_50` is accepted; the variant is taken from `PMC_BOOT_0`, never assumed.
+
+Citation root: `N/` = `linux/drivers/gpu/drm/nouveau/`. **UNVERIFIED** = nouveau does not establish it, or
+this driver departs from nouveau; check it on the hardware.
+
+## 0. Layout: shared vs. Tesla-specific
+
+| Shared (`nv-common/`, also used by `nv-fermi`) | Tesla only (`nv-tesla/`) |
+|---|---|
+| `gpu.h`: `nv::Gpu` base (MMIO, PRAMIN, BAR1, heaps, `vwr32`/`vrd32`, `ChipOps` hook table) | `nvt.h`: chip table entry, channel/GR/VM state |
+| `bios.cc`: VBIOS shadow (PRAMIN, PROM), BIT, DCB 4.x, CCB, IED, PLL limits | `driver.cc`: chip table, ops tables, devinit trigger, FB init, probe |
+| `init.cc`: VBIOS init-script interpreter, `devinit_post` | `vm.cc`: VRAM size, BAR VM, channel VM |
+| `pll.cc`: nv04 single/two-stage MNP, gt215 fractional-N, `ChipOps::pll_prog` | `fifo.cc`: PFIFO, runlist, channel, RAMHT, IB, fences |
+| `ddc.cc`: NV50 GPIO/I2C pads on the generic bit-bang I2C core | `gr.cc`, `grctx.cc`: PGRAPH init, ctxnv50 port |
+| `disp.cc`: EVO core/cursor channels, supervisor, modeset, flips, cursor; `DispClass` table | `accel.cc`: 2D class 0x502d fill/blit |
+
+Architecture differences go through the `ChipOps` table (BAR flush register, PLL map, I2C pad
+switching, PLL programming, init-script MMIO quirks) and the `DispClass` table; there are no `#ifdef`s.
+
+## 1. Chip table (`driver.cc`, from `N/nvkm/engine/device/base.c`)
+
+| chipset | name | ops (bar flush, PLL) | display class | PFIFO | GR TLB flush | 3D class |
+|---|---|---|---|---|---|---|
+| 0x50 | G80 | nv50: 0x330c, nv50 map | 507d (`nv50`) | nv50 | MMU (id 0) | 5097 |
+| 0x84/86/92 | G84/G86/G92 | g84: 0x070000, g84 map | 827d (`g84`) | g84 | g84 idle wait | 8297 |
+| 0x94/96/98 | G94/G96/G98 | g94: + I2C pad switch | 887d (`g94`, SOR WAR) | g84 | g84 | 8297 |
+| 0xa0 | GT200 | g84 | 837d (`gt200`) | g84 | g84 | 8397 |
+| 0xa3/a5/a8 | GT215/216/218 | gt215: fractional-N PLL | 857d (`gt215`) | g84 | g84 | 8597 |
+| 0xaa | MCP77/78 (IGP) | g94 | 887d (`mcp77`) | g84 | g84 | 8397 |
+| 0xac | MCP79/7A (IGP) | g94 | 887d (`mcp77`) | g84 | MMU (id 0) | 8397 |
+| 0xaf | MCP89 (IGP) | mcp89 | 857d (`mcp89`) | g84 | g84 | 8697 |
+
+The 3D class is recorded for a later pipe backend; no 3D object is created yet (§6).
+
+## 2. Probe and memory (`driver.cc`, `vm.cc`)
+
+1. BAR0 ≥ 16 MiB, BAR1 mapped; `PMC_BOOT_1` forced to little-endian MMIO; chipset `(BOOT_0 >> 20) & 0x1ff`.
+2. PTIMER must run (`nv::timer_init`); otherwise the probe fails (no busy-wait fallback).
+3. Devinit (`N/nvkm/subdev/devinit/nv50.c`): `devinit_needed()` (VGA CR00 / CR1A zero, the
+   `nv50_devinit_preinit` heuristic) → VBIOS from PROM,
+   DCB, `devinit_post()` runs the init tables. A card POSTed here has no boot framebuffer to adopt.
+4. `0x000200 = ~0` (nv50_mc_init). VRAM size `0x10020c` (IGP: stolen base/size `0x100e10/0x100e14 << 12`).
+5. BAR VM (`N/nvkm/subdev/bar/nv50.c`): 0x20000-byte instance, page directory at `pd_offset`
+   (0x1400 G80, 0x200 others), BAR1 mapped linearly over the visible VRAM with 64 KiB pages, BAR1/BAR3
+   context DMAs at +0x8020/+0x8000, `0x1704/0x1708/0x170c`, flush engine 6.
+   Before the switch the driver checks that BAR1 already reads VRAM linearly (`bar1_linear`, PRAMIN
+   write vs. BAR1 read); otherwise all CPU access goes through PRAMIN.
+6. Channel VM: all usable VRAM mapped linearly at `kVmBase` (0x0100000000) with kind 0 (pitch);
+   IGP PTEs point to stolen system memory (`aperture 3`, nouveau `nv50_vmm_pgt_pte`).
+7. FB init (`N/nvkm/subdev/fb/nv50.c`): trap enable `0x100c90` (per-chip value); MCP7x/MCP89 poller.
+8. A valid firmware framebuffer in BAR1 is adopted; without one the display is brought up cold at 1 MiB.
+
+## 3. Display (`nv-common/disp.cc`, see also `docs/nv-fermi-display.md`)
+
+Same EVO path as GF100 with the class table entry: core class 507d/827d/837d/887d/857d, 2 or 4 SORs
+(SOR state at `0x610b70` vs. `0x610794`), g94 SOR workaround around TMDS clock changes, DAC and TMDS
+outputs. VPLL programming: G80–GT200/MCP7x use the nv04-style single/two-stage MNP calculation
+(`N/nvkm/subdev/clk/pllnv04.c`, two-stage ratio check for BIT chip version < 0x60) with the nv50/g84
+register map; GT21x/MCP89 use the gt215 fractional-N path. I2C pad switching (`0x00e500 + n*0x50`,
+`N/nvkm/subdev/i2c/padg94.c`) only on g94+.
+
+Cold start (no boot framebuffer): the first TMDS/CRT DCB output with a valid OR, a head and a monitor EDID
+is lit; the EDID preferred mode is tried first, then every other EDID mode. No EDID → no cold display
+(the probe fails rather than guessing a mode).
+
+## 4. PFIFO and channel (`fifo.cc`, `N/nvkm/engine/fifo/{nv50,g84}.c`)
+
+- Init: `0x200` bit 8 reset, `0x250c = 0x6f3cfc34`, `0x2044 = 0x01003fff`, interrupts acked/enabled,
+  `0x2600[]` cleared, empty runlist, `0x3200/0x3250/0x2500 = 1`.
+- Runlist: two 4 KiB segments alternated per commit (`0x32f4 = addr >> 12`, `0x32ec = count`, wait bit 8).
+- Channel 1, 64 KiB instance. Sub-allocation in nouveau's order:
+  G80: RAMFC +0, engine contexts +0x200, page directory +0x1400. G84+: engine contexts +0,
+  page directory +0x200, cache +0x4400, RAMFC +0x5400 (`ramfc+0x88`, `+0x98` set).
+  RAMHT (4 KiB, 9 bits) +0x6000; objects from +0x7000.
+- Objects: push DMA (`NV_DMA_FROM_MEMORY`, VM target, VM access, flags0 `0x7fc00002`),
+  `NV_DMA_IN_MEMORY` over the whole VM (`0x7fc0003d`, handle `0xbeef0000`), 2D object `0x502d` (handle
+  `0xbeef502d`). RAMHT context `engine << 20 | offset >> 4` (DMA 0, GR 1).
+- GR context: generated size, filled with the default values, bound at `eng + 0` (G80) / `eng + 0x20`
+  (G84+) with flags `0x00190000` (word 3 low bits copy nouveau verbatim).
+- Bind `0x2600 + id*4` (G80 `ramfc >> 12`, G84+ `ramfc >> 8`), start bit 31, runlist with the channel.
+- Submission: 1024-entry IB in VRAM, 1 MiB push ring, USERD in BAR0 `0xc00000 + id*0x2000`
+  (`IB_GET 0x88`, `IB_PUT 0x8c`). Fences: method 0x50 (`SET_REFERENCE`), read back at USERD `0x48`
+  (`REF`, G80:GF100 per envytools `g80_pfifo.xml`; nouveau `nv10_fence`).
+- Errors (`0x2100 & 0x2140`: cache error, DMA pusher, semaphore) and PGRAPH errors (`0x400100`:
+  data error, trap, illegal method) are reported in `hw_info` on a fence timeout; no recovery.
+
+## 5. PGRAPH (`gr.cc`, `grctx.cc`, `N/nvkm/engine/gr/{nv50,g84,ctxnv50}.c`)
+
+- Reset through `PMC_ENABLE` (G80 bit 12; G84+ bits 12 and 21, `nv17`/`g84_mc_reset`), then the
+  `nv50_gr_init` sequence: trap enables per TP (`0x1540` unit mask, G80–G9x vs. GT200+ strides),
+  interrupt enables, ctxprog upload via `0x400324/0x400328`, zcull setup per chipset.
+- `grctx.cc` is a runtime port of `ctxnv50.c` (MIT, notice kept) with the `ctxnv40.h` helpers; it produces
+  both the context program and the default context values for the detected chipset and unit mask,
+  including the GDDR5 variant (`0x100714 & 7 == 4`).
+- TLB flush: G80 and MCP79 use the MMU flush (engine 0); all others wait for PGRAPH idle around it
+  (`g84_gr_tlb_flush`).
+
+## 6. 2D acceleration (`accel.cc`) and what is not implemented
+
+Subchannel 4 (Mesa `SUBC_2D`). Setup as Mesa `nv50_screen_init_hwctx`: DMA NOTIFY/DST/SRC/COND = VM
+handle, SRCCOPY, no clip, no colour key, safe overlap, COND ALWAYS. Surfaces are linear BGRA8
+(`0xcf`) addressed through the VM (`kVmBase + vram`).
+- `hw_fill_rect`: `DRAW_SHAPE RECTANGLES` + `DRAW_POINT32` (as xf86-video-nouveau `NV50EXASolid`).
+- `hw_blit_2d`: unit-scale `BLIT_*`; overlapping copies within one surface are split into
+  non-overlapping bands with `SERIALIZE` in between.
+- `hw_wait_idle`: fence round trip, then `0x400700 == 0`.
+
+Not implemented: mono expansion (`hw_blit_mono` stays unset), M2MF, 3D classes and the G80 shader ISA
+(phase 4), interrupts (everything is polled), channel recovery after an error.
+
+## 7. Host test
+
+`tmp/nvt-test/` (`build.sh`, run from `tmp/run_tests.sh nvt_test`):
+- Builds nouveau's original `ctxnv50.c` against a small shim and compares the context program, context
+  size and all default values with the port for 15 chipset/unit-mask/GDDR5 combinations.
+- Full probe per chipset on a simulator (registers, VRAM, NV50 MMU walk, RAMFC/RAMHT decode,
+  GPFIFO/method interpreter, 2D fill/blit executor): BAR instance and context DMAs, BAR1 identity,
+  channel VM, RAMFC constants and placement, engine context, runlist, ctxprog upload, then fill, blit and
+  overlapping blits compared pixel by pixel against a CPU reference; out-of-range requests refused;
+  an injected PGRAPH error leaves the boot framebuffer unaccelerated.
+- `tmp/nvdisp-test` covers the Tesla display path (G80 EVO, cold G94 start with EDID, nv50/gt215 PLLs,
+  init scripts).
+
+## 8. Bring-up checklist (unverified on hardware, in order)
+
+1. `lspci -nn` / `PMC_BOOT_0`: which 8400 variant (G86, G98, GT218) is present; boot log line
+   `nv-tesla: ok <chip>, ...` shows what was detected and what failed.
+2. PTIMER running at probe time on an un-POSTed card (devinit is only attempted after the timer check).
+3. Devinit on a secondary/un-POSTed card: VBIOS from PROM, init tables (opcodes missing from the
+   interpreter abort the script), and the CR00/CR1A POST detection taken from nouveau.
+4. BAR1 linearity before the BAR VM switch (`bar1_linear`); PRAMIN fallback if it fails.
+5. BAR VM switch: page directory offset per chipset, `0x1704` instance write sequence, flush engine 6;
+   the adopted framebuffer must stay visible across the switch.
+6. IGP (MCP7x/MCP89): stolen memory base from `0x100e10`, aperture-3 PTEs, `+0x1000` reserve
+   (**UNVERIFIED**, no IGP host coverage beyond the simulator).
+7. Display takeover on the lit output; DAC load detection is not implemented (CRT is chosen by EDID only).
+8. VPLL: nv04 two-stage calculation on G8x/G9x, gt215 path on GT218.
+9. PFIFO: runlist commit, channel start, first `REF` update after the init fence.
+10. PGRAPH: ctxprog load, first context switch into the generated context, `0x400700` idle.
+11. 2D: the notifier DMA is the VM ctxdma (**UNVERIFIED**: Mesa uses a dedicated notifier buffer; the
+    driver never requests notifies), fill colour format, blit with SAFE_OVERLAP.
+12. Error paths: a failed accel bring-up leaves the channel and PGRAPH as they are (no teardown);
+    only the display continues.

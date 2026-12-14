@@ -839,4 +839,21 @@ come from EDID (DTD/CEA/est/std/range), DMT tables generated from `drm_edid.c` (
 The display, VBIOS, init-script, PLL and DDC code is shared with the Tesla driver in `gpu/drivers/nv-common/` (§30.7).
 Any failure leaves the VBIOS framebuffer as adopted and reports the reason in `hw_info`; TMDS and CRT only.
 Register/method notes, nouveau citations and the hardware bring-up checklist: `docs/nv-fermi-display.md`.
-Host test `tmp/nvdisp-test` (mock MMIO: EVO push/supervisor/I2C EDID slave simulator) — 125 checks pass.
+Host test `tmp/nvdisp-test` (mock MMIO: EVO push/supervisor/I2C EDID slave simulator, GF100 and Tesla
+classes, PLL and init-script cases) — 162 checks pass.
+
+### 30.7 NVIDIA Tesla (`gpu/drivers/nv-tesla`, `nv-common`)
+NV50 family, G80 through GT21x plus the MCP7x/MCP89 IGPs (8400 GS/8400M: G86, G98, GT218), chip from
+`PMC_BOOT_0` via a table of ops (BAR flush, PLL map/programming, I2C pads, init quirks), display class,
+PFIFO flavour, page-directory offset, FB trap value and 3D class. `probe_nv_pci` tries Tesla, then Fermi.
+Probe: PTIMER, devinit via the shared init interpreter when the card is not POSTed, VRAM sizing, BAR VM
+(BAR1 linear over VRAM after a PRAMIN-vs-BAR1 linearity check), channel VM with all VRAM at 0x0100000000.
+Display is the shared EVO code (§30.6) with the per-class differences (507d/827d/837d/887d/857d, SOR
+count/state register, g94 SOR workaround, nv04/gt215 VPLLs); without a firmware framebuffer the first
+TMDS/CRT output with an EDID is lit cold. Acceleration: nv50/g84 PFIFO with a GPFIFO channel (nouveau's
+per-chip instance layout, VM ctxdmas, RAMHT, `SET_REFERENCE` fences at USERD 0x48), PGRAPH init with
+the context program and default values generated at runtime by a port of nouveau `ctxnv50.c` (MIT),
+and 2D class 0x502d for `hw_fill_rect`/`hw_blit_2d`. Any failure keeps the display (or the adopted
+framebuffer) unaccelerated and is reported in `hw_info`. No 3D, M2MF, mono expansion or interrupts yet.
+Hardware notes and bring-up checklist: `docs/nv-tesla.md`. Host test `tmp/nvt-test` (ctxprog/values vs.
+the original `ctxnv50.c` for 15 chipset variants; probe, PFIFO, MMU and 2D on a simulator) — 271 checks.
