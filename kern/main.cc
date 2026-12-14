@@ -3815,6 +3815,25 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == 5) {
+        // Owner-only masked write32 to the device-specific config region (no header/BAR access).
+        abi::PciCfgWrite w{};
+        const uint16_t reg = static_cast<uint16_t>(sqe.aux[1] & 0xFFCu);
+        if (sqe.len < sizeof(w) || reg < abi::kPciCfgDevSpecific || !g_hal->pci_read32 || !g_hal->pci_write32 ||
+            !g_hal->copy_from_user(&w, static_cast<hal::VirtAddr>(sqe.addr), sizeof(w))) {
+            return abi::kErrInval;
+        }
+        const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
+        for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+            const PciDevice& d = g_pci_devs[i];
+            if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
+            if ((t->caps & abi::kCapSuper) == 0 && (d.owner_pid == 0 || d.owner_pid != t->id)) return abi::kErrPerm;
+            const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
+            g_hal->pci_write32(d.bus, d.slot, d.func, reg, (cur & ~w.mask) | (w.value & w.mask));
+            return abi::kErrOk;
+        }
+        return abi::kErrNoEnt;
+    }
     if (sqe.op_flags == 3 || sqe.op_flags == 4) {
         // op_flags == 3: scoped per-device PCI handle (BAR mapping + metadata).
         // op_flags == 4: scoped PCI config space read32 (aux[0]=bdf, aux[1]=offset).
@@ -3882,7 +3901,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, 0xC0u, 0x8F00u);
                     }
                 }
-                if ((decode & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay) {
+                // SMBus hosts (PIIX4 PM function, AMD FCH) decode their ports from config space, not a BAR.
+                const bool owned_smbus = d.owner_pid != 0 && d.owner_pid == t->id &&
+                    ((d.cls == abi::kPciClassSerial && d.sub == 0x05u) || (d.cls == abi::kPciClassBridge && d.sub == 0x80u));
+                if ((decode & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay || owned_smbus) {
                     g_hal->task_grant_io(&t->ctx);
                 }
                 // Register BARs first so large prefetchable apertures cannot starve them of device VA.

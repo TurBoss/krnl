@@ -49,6 +49,15 @@ struct PciBar {
     uint32_t reserved;
 };
 
+// OpCode::kDevMap with op_flags == 5: masked config write for the device owner (or kCapSuper);
+// aux[0] = bdf, aux[1] = dword offset >= kPciCfgDevSpecific, addr/len = PciCfgWrite.
+inline constexpr uint16_t kPciCfgDevSpecific = 0x40u;
+
+struct PciCfgWrite {
+    uint32_t value;
+    uint32_t mask;     // bits of the dword to replace
+};
+
 // Returned by OpCode::kDevMap with op_flags == 3 (scoped per-device PCI handle).
 // The kernel maps every memory BAR uncached; aux[1] bit n requests write-combining for
 // prefetchable BAR n (honoured where the HAL supports it, see PciBar::flags).
