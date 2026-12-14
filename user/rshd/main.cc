@@ -215,7 +215,11 @@ private:
     }
 
     bool announce() {
-        clone_fd_ = open("/net/tcp/clone", abi::kOpenRead);
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            clone_fd_ = open("/net/tcp/clone", abi::kOpenRead);
+            if (clone_fd_ >= 0) break;
+            sleep_ms(50u);
+        }
         char id[16], cmd[24];
         if (clone_fd_ < 0 || shm_read(clone_fd_, id, sizeof(id) - 1) <= 0) {
             log("[rshd] /net/tcp unavailable\n");

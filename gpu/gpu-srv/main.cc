@@ -33,15 +33,44 @@ constexpr uintptr_t kFbShmStride = usr::kShmStride;
 
 constexpr size_t kMaxMappedShm = 64;
 uintptr_t g_shm_va[kMaxMappedShm];
+uint32_t  g_shm_owner_pid[kMaxMappedShm];
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+bool shm_used_by_gem_bo(uint32_t shm_id);
+
+void unmap_client_shm_id(abi::IoRing& ring, uint32_t shm_id) {
+    if (shm_id == 0 || shm_id >= kMaxMappedShm || g_shm_va[shm_id] == 0) return;
+    if (shm_used_by_gem_bo(shm_id)) return;
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, shm_id, g_shm_va[shm_id], 0, 0, 201));
+    g_shm_va[shm_id] = 0;
+    g_shm_owner_pid[shm_id] = 0;
+}
+
+void release_client_shms(abi::IoRing& ring, uint32_t pid) {
+    if (pid == 0u) return;
+    for (uint32_t id = 1u; id < kMaxMappedShm; ++id) {
+        if (g_shm_va[id] != 0 && g_shm_owner_pid[id] == pid) {
+            unmap_client_shm_id(ring, id);
+        }
+    }
+}
+
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t client_pid = 0u) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
+    if (g_shm_va[shm_id] != 0 && client_pid != 0u &&
+        g_shm_owner_pid[shm_id] != 0u && g_shm_owner_pid[shm_id] != client_pid &&
+        !shm_used_by_gem_bo(shm_id)) {
+        // Stale mapping from an exited client whose shm_id was recycled by the kernel.
+        unmap_client_shm_id(ring, shm_id);
+    }
     if (g_shm_va[shm_id] == 0) {
         const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * kFbShmStride;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 0, 0, 200)) != 0) {
             return nullptr;
         }
         g_shm_va[shm_id] = va;
+        g_shm_owner_pid[shm_id] = client_pid;
+    } else if (g_shm_owner_pid[shm_id] == 0u && client_pid != 0u) {
+        g_shm_owner_pid[shm_id] = client_pid;
     }
     return reinterpret_cast<char*>(g_shm_va[shm_id]);
 }
@@ -192,6 +221,14 @@ struct DrmClientCtx {
 
 GemBo        g_gem_bos[kMaxGemBos];
 DrmClientCtx g_drm_clients[kMaxDrmClients];
+
+bool shm_used_by_gem_bo(uint32_t shm_id) {
+    if (shm_id == 0u) return false;
+    for (size_t i = 0; i < kMaxGemBos; ++i) {
+        if (g_gem_bos[i].used && g_gem_bos[i].shm_id == shm_id) return true;
+    }
+    return false;
+}
 uint32_t     g_next_gem_handle = 1u, g_active_crtc_handle = abi::kDrmHandleScanout,
              g_drm_fence_seq = 0u, g_last_3d_pid = 0u, g_drm_master_pid = 0u;
 
@@ -1375,6 +1412,7 @@ void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
     }
     if (g_drm_master_pid == pid) g_drm_master_pid = 0u;
     if (g_last_3d_pid == pid) g_last_3d_pid = 0u;
+    release_client_shms(ring, pid);
 }
 
 void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const char* buf, size_t len) {
@@ -1585,7 +1623,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                    0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
                 continue;
             }
-            shm = map_client_shm(ring, msg.shm_id);
+            shm = map_client_shm(ring, msg.shm_id, msg.client_id);
             if (!shm) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                    0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
@@ -1599,9 +1637,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             if (ep == ep_drm) {
                 cleanup_drm_client(ring, dev, msg.client_id);
-            } else if ((ep == ep_ctl || ep == ep_data) && g_drm_master_pid == msg.client_id &&
-                       find_drm_client(msg.client_id) == nullptr) {
-                g_drm_master_pid = 0u;
+            } else {
+                if ((ep == ep_ctl || ep == ep_data) && g_drm_master_pid == msg.client_id &&
+                    find_drm_client(msg.client_id) == nullptr) {
+                    g_drm_master_pid = 0u;
+                }
+                if (find_drm_client(msg.client_id) == nullptr) {
+                    release_client_shms(ring, msg.client_id);
+                }
             }
             reply_code = 0;
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
@@ -1655,15 +1698,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = static_cast<int32_t>(n);
                 }
             } else if (ep == ep_data && buf && dev && dev->pixels) {
-                if (!can_access_scanout(msg.client_id, msg.client_uid)) {
+                if (msg.client_uid != 0u && !can_access_scanout(msg.client_id, msg.client_uid)) {
                     reply_code = abi::kErrPerm;
                 } else {
                     const size_t off = static_cast<size_t>(msg.file_offset);
-                    if (off < dev->fb_bytes) {
+                    if (off == 0u && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                    const volatile uint8_t* base = reinterpret_cast<const volatile uint8_t*>(dev->pixels);
+                    size_t surf_bytes = dev->fb_bytes;
+                    if (g_active_crtc_handle != abi::kDrmHandleScanout) {
+                        for (size_t i = 0; i < kMaxGemBos; ++i) {
+                            if (g_gem_bos[i].used && g_gem_bos[i].handle == g_active_crtc_handle &&
+                                g_gem_bos[i].pixels) {
+                                base = reinterpret_cast<const volatile uint8_t*>(g_gem_bos[i].pixels);
+                                if (g_gem_bos[i].size < surf_bytes) surf_bytes = g_gem_bos[i].size;
+                                break;
+                            }
+                        }
+                    }
+                    if (off < surf_bytes) {
                         size_t n = msg.len;
-                        if (n > dev->fb_bytes - off) n = dev->fb_bytes - off;
-                        if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // queued 2D work lands before the CPU read
-                        const auto* src = reinterpret_cast<const volatile uint8_t*>(dev->pixels) + off;
+                        if (n > surf_bytes - off) n = surf_bytes - off;
+                        const auto* src = base + off;
                         for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(src[i]);
                         reply_code = static_cast<int32_t>(n);
                     }
