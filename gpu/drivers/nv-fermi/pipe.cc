@@ -41,6 +41,7 @@ struct PipeCtx {
     bool tex_dirty = true;       // texture contents changed since the last draw
     bool gr_busy = false;        // 3D work since the last SERIALIZE
     uint32_t index_bias = 0, restart = ~0u, restart_index = 0;
+    Program* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
 };
 
 namespace {
@@ -405,7 +406,6 @@ void emit_raster(Pb& pb, const P::Raster& rs) {
     pb.sq(k3d, 0x193c, (f & abi::kPipeRsDepthClamp) ? 0x2u | 0x8u | 0x10u | 0x2000u : 0x2u);
     pb.imm(k3d, 0x0d7c, (f & abi::kPipeRsClipHalfZ) ? 1 : 0);
     pb.imm(k3d, 0x1924, 0);
-    pb.sq(k3d, 0x1510, rs.clip_mask & 0xff);
     pb.sq(k3d, 0x1940, 0);
 }
 
@@ -664,7 +664,13 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     Accel& a = *d.accel;
     PipeCtx& c = ctx(d);
-    const Program* progs[P::kStages] = {st.vs ? prog(st.vs) : nullptr, st.fs ? prog(st.fs) : nullptr};
+    if (!st.fs && !c.null_fs) {
+        gpu::shader::Module m;
+        m.stage = gpu::shader::Stage::kFragment;
+        m.emit(gpu::shader::Op::kRet);
+        if (m.failed() || !(c.null_fs = program_create(d, m))) return false;
+    }
+    const Program* progs[P::kStages] = {st.vs ? prog(st.vs) : nullptr, st.fs ? prog(st.fs) : c.null_fs};
     if (!progs[0] || !progs[1] || progs[0]->stage != 0 || progs[1]->stage != 1 || !dr.count) return false;
     if (dr.indexed && (!st.ib.index_bytes || st.ib.index_bytes > 4 || st.ib.index_bytes == 3)) return false;
     if (!a.pipe_state) c.valid = false;
@@ -706,6 +712,8 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             !same(&l.scissor, &st.scissor, sizeof(st.scissor)) || (l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ)
             emit_viewport(pb, st);
         if (!c.valid || !same(&l.rs, &st.rs, sizeof(st.rs))) emit_raster(pb, st.rs);
+        if (!c.valid || l.rs.clip_mask != st.rs.clip_mask || l.vs != st.vs)
+            pb.sq(k3d, 0x1510, st.rs.clip_mask & progs[0]->clip_mask);
         if (!c.valid || l.ncolor != st.ncolor || !same(l.blend, st.blend, sizeof(st.blend)) ||
             !same(l.blend_color, st.blend_color, sizeof(st.blend_color)))
             emit_blend(pb, st);
@@ -885,7 +893,7 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     const uint32_t slices = ly.l3d ? lv.depth : ly.layers;
     if (layer >= slices || uint64_t{bx} + nbx > lv.nbx || uint64_t{by} + nby > lv.nby) return false;
     const uint32_t row = nbx * ly.cpp;
-    const uint32_t rows_per = static_cast<uint32_t>(c.staging.seg_bytes() / row);
+    const uint32_t rows_per = static_cast<uint32_t>(c.staging.seg_bytes()) / row; // segments are 256 KiB
     if (!rows_per) return false;
     serialize_if_busy(d);
     const uint64_t base = gpu_va(d, bl_base(t.fmt), t.mem) + lv.off + (ly.l3d ? 0 : uint64_t{layer} * ly.layer_stride);
@@ -979,6 +987,7 @@ bool pipe_init(Device& d) {
     d.accel->pipe = c;
     c->aux = d.alloc(d.gpu_heap, kAuxBytes * P::kStages, 0x100);
     c->ucb = d.alloc(d.gpu_heap, uint64_t{kCbMax} * P::kStages * P::kMaxCbufs, 0x100);
+    if (!d.accel->code_heap.init(kCodeAccel, kCodeSize - kCodeAccel)) return d.fail("pipe: no memory");
     if (!c->aux || !c->ucb || !c->staging.init(d, d.cpu_heap, kStagingShift, kStagingSegs))
         return d.fail("pipe: no vram");
     return true;
@@ -1006,10 +1015,25 @@ void pipe_leave(Device& d, Pb& pb) {
     c.valid = false;
 }
 
+void pipe_forget(Device& d, const Program* p) {
+    PipeCtx& c = ctx(d);
+    // A new program may reuse the address, so a pointer match must not skip SP_START_ID.
+    if (c.last.vs == handle(const_cast<Program*>(p)) || c.last.fs == handle(const_cast<Program*>(p))) c.valid = false;
+}
+
 void pipe_hook(Device& d) {
-    // gpu-srv switches to hardware mode on pipe_draw, so all hooks go live together with the SM20 compiler.
-    (void)d;
-    (void)pipe_draw, (void)pipe_blit, (void)pipe_clear, (void)pipe_write, (void)pipe_copy, (void)pipe_tex_size, (void)pipe_tex_write;
+    FbDev& b = d.base;
+    b.pipe_shader_create = [](FbDev* self, const gpu::shader::Module& ir) {
+        return handle(program_create(dev(self), ir));
+    };
+    b.pipe_shader_destroy = [](FbDev* self, P::Shader* sh) { program_destroy(dev(self), prog(sh)); };
+    b.pipe_draw = pipe_draw;
+    b.pipe_clear = pipe_clear;
+    b.pipe_write = pipe_write;
+    b.pipe_copy = pipe_copy;
+    b.pipe_blit = pipe_blit;
+    b.pipe_tex_size = pipe_tex_size;
+    b.pipe_tex_write = pipe_tex_write;
 }
 
 } // namespace fb::nvf

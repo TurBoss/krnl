@@ -152,6 +152,7 @@ struct TempArray {
 struct Module {
     Stage stage = Stage::kVertex;
     bool early_depth = false; // FS without discard / depth write may run depth test first
+    bool color0_all = false;  // FS kColor 0 is written to every bound render target (gl_FragColor)
     uint32_t temps = 0;
     Vec<Io> inputs, outputs;
     Vec<ConstBuf> cbufs;

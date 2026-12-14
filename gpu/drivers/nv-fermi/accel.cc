@@ -4,6 +4,7 @@
 
 #include "accel.h"
 #include "sm20.h"
+#include "core/mem.h"
 
 #include "usr/usr.h"
 
@@ -704,16 +705,15 @@ void emit_fixed_defaults(Pb& pb) {
 }
 
 bool accel_init(Device& d) {
-    auto* a = static_cast<Accel*>(usr::malloc(sizeof(Accel)));
+    auto* a = gpu::make<Accel>();
     if (!a) return d.fail("accel: no memory");
-    *a = Accel{};
     d.accel = a;
     a->tex_seq = static_cast<uint32_t*>(usr::malloc(kTexAccel * sizeof(uint32_t)));
     if (!a->tex_seq) return d.fail("accel: no memory");
     for (uint32_t i = 0; i < kTexAccel; ++i) a->tex_seq[i] = 0;
 
     // TLS as Mesa sizes it: 2 KiB per thread, 48 warps per MP, one block per TPC
-    const uint64_t per_mp = (0x10200ull * 48 + 0x7fff) & ~0x7fffull;
+    const uint64_t per_mp = ((kTlsThreadBytes * 32ull + 0x200) * 48 + 0x7fff) & ~0x7fffull;
     const uint64_t tls = (per_mp * d.gr.topo.tpc_total + 0x1ffff) & ~0x1ffffull;
     a->code = d.alloc(d.cpu_heap, kCodeSize + kCodePad, 0x1000);
     a->txc = d.alloc(d.cpu_heap, 0x20000, 0x1000);

@@ -147,8 +147,10 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw) {
     ShaderObj* vs = pc.vs_id ? find_shader(pc, pc.vs_id) : nullptr;
     ShaderObj* fs = pc.fs_id ? find_shader(pc, pc.fs_id) : nullptr;
     if (!vs || (pc.fs_id && !fs)) return abi::kErrInval;
-    st.vs = vs->hw, st.vs_ir = vs->ir;
-    st.fs = fs ? fs->hw : nullptr, st.fs_ir = fs ? fs->ir : nullptr;
+    // The backend's compiled handle: driver program in hardware mode, software program otherwise.
+    auto handle = [&](ShaderObj* s) { return s ? (hw_mode(dev) ? s->hw : static_cast<pipe::Shader*>(s->sw)) : nullptr; };
+    st.vs = handle(vs), st.vs_ir = vs->ir;
+    st.fs = handle(fs), st.fs_ir = fs ? fs->ir : nullptr;
 
     for (uint32_t i = 0; i < pipe::kMaxVertexBuffers; ++i) {
         const VbBind& b = pc.vb[i];

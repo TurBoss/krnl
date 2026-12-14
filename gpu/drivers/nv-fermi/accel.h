@@ -16,6 +16,7 @@ inline constexpr uint32_t kTexAccel = 1024; // TIC/TSC [0, kTexAccel) for accel.
 inline constexpr uint64_t kCodeAccel = 256 * 1024;  // append-only fixed-function programs
 inline constexpr uint64_t kCodeSize = 2048 * 1024; // whole code segment, [kCodeAccel, kCodeSize) for pipe programs
 inline constexpr uint64_t kCodePad = 0x800;
+inline constexpr uint32_t kTlsThreadBytes = 2048; // l[] per thread, as Mesa sizes TLS
 inline constexpr uint32_t kM2mfChunk = 2047;
 
 constexpr uint32_t fu(float f) { return __builtin_bit_cast(uint32_t, f); }
@@ -89,6 +90,7 @@ struct Accel {
     Mem code, txc, cb, runout, tls, vab;
     Ring vtx;
     uint64_t code_put = 0;
+    gpu::RangeHeap code_heap; // [kCodeAccel, kCodeSize) for pipe programs
     bool code_dirty = false;
     Prog* progs = nullptr;
     uint32_t prog_n = 0, prog_cap = 0;

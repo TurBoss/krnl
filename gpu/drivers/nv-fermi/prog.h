@@ -17,10 +17,15 @@ struct Program {
     uint32_t cbuf_mask = 0;   // IR constant buffer bindings read
     uint32_t tex_mask = 0;    // IR texture units read
     uint32_t input_mask = 0;  // VS: generic attribute locations read
+    uint8_t clip_mask = 0;    // VS: clip distances written
     bool writes_depth = false, kills = false, early_z = false;
 };
 
 inline Program* prog(gpu::pipe::Shader* s) { return reinterpret_cast<Program*>(s); }
 inline gpu::pipe::Shader* handle(Program* p) { return reinterpret_cast<gpu::pipe::Shader*>(p); }
+
+Program* program_create(Device& d, const gpu::shader::Module& ir);
+void program_destroy(Device& d, Program* p);
+void pipe_forget(Device& d, const Program* p); // drop cached bindings before the object is freed
 
 } // namespace fb::nvf

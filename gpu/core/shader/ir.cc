@@ -290,7 +290,7 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     out.clear();
     Wr w{out};
     w.u32(kMagic), w.u32(kVersion);
-    w.u8(static_cast<uint8_t>(m.stage)), w.u8(m.early_depth), w.u16(0), w.u32(m.temps);
+    w.u8(static_cast<uint8_t>(m.stage)), w.u8(m.early_depth), w.u8(m.color0_all), w.u8(0), w.u32(m.temps);
     w.u32(static_cast<uint32_t>(m.inputs.size())), w.u32(static_cast<uint32_t>(m.outputs.size()));
     w.u32(static_cast<uint32_t>(m.cbufs.size())), w.u32(static_cast<uint32_t>(m.samplers.size()));
     w.u32(static_cast<uint32_t>(m.arrays.size())), w.u32(static_cast<uint32_t>(m.imm.size()));
@@ -320,7 +320,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
         return false;
     }
     m = Module{};
-    m.stage = static_cast<Stage>(r.u8()), m.early_depth = r.u8() != 0, (void)r.u16(), m.temps = r.u32();
+    m.stage = static_cast<Stage>(r.u8()), m.early_depth = r.u8() != 0, m.color0_all = r.u8() != 0, (void)r.u8(), m.temps = r.u32();
     const uint32_t ni = r.u32(), no = r.u32(), nc = r.u32(), ns = r.u32(), na = r.u32(), nm = r.u32(), nk = r.u32();
     // Reject counts the payload cannot hold before allocating anything
     const uint64_t need = (uint64_t{ni} + no) * 8 + uint64_t{nc} * 8 + uint64_t{ns} * 4 + uint64_t{na} * 8 +
