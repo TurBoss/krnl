@@ -350,6 +350,29 @@ struct MI_STORE_DATA_IMM {
     }
 };
 
+// instruction MI_COPY_MEM_MEM (gen80.xml)
+struct MI_COPY_MEM_MEM {
+    static constexpr uint32_t kLength = 5;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 3;
+    bool UseGlobalGTTDestination = false;
+    bool UseGlobalGTTSource = false;
+    uint32_t MICommandOpcode = 46;
+    uint32_t CommandType = 0;
+    uint64_t DestinationMemoryAddress = 0;
+    uint64_t SourceMemoryAddress = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
+        dw[0] |= uint32_t(detail::u(UseGlobalGTTDestination, 21, 21));
+        dw[0] |= uint32_t(detail::u(UseGlobalGTTSource, 22, 22));
+        dw[0] |= uint32_t(detail::u(MICommandOpcode, 23, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        detail::put2(dw + 1, detail::a(DestinationMemoryAddress, 2, 63));
+        detail::put2(dw + 3, detail::a(SourceMemoryAddress, 2, 63));
+    }
+};
+
 // instruction MI_FLUSH_DW (gen110.xml)
 struct MI_FLUSH_DW {
     static constexpr uint32_t kLength = 5;
