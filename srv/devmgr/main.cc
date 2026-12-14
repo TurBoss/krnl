@@ -5,6 +5,12 @@
 #include "abi/pci.h"
 #include "common/ring_client.h"
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#include "../../hwmon/cpu/k10temp_tables.h"
+#define KRNL_X86_HWMON 1
+#endif
+
 namespace {
 
 uintptr_t devmgr_shm_va() {
@@ -208,12 +214,24 @@ void append_dt_report(abi::IoRing& ring, char* dev_buf, size_t dev_buf_cap,
     }
 }
 
+void spawn_hwmon(abi::IoRing& ring, const char* k10_bdf, char* report, size_t report_cap, size_t& pos);
+
+#ifdef KRNL_X86_HWMON
+bool k10temp_node(uint16_t vendor, uint16_t device) {
+    for (const hwmon::k10temp::PciId& id : hwmon::k10temp::kPciIds) {
+        if (id.vendor == vendor && id.device == device) return true;
+    }
+    return false;
+}
+#endif
+
 void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& report_len) {
     report_len = 0;
     report[0] = '\0';
 
     static char pci_buf[4096];
     size_t pos = 0;
+    char k10_bdf[8]{};
 
     const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (fd >= 0) {
@@ -244,6 +262,11 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                     const uint8_t cls = static_cast<uint8_t>(cls16);
                     const uint8_t sub = static_cast<uint8_t>(sub16);
                     const DriverRule* rule = match_driver(vend, dev, cls, sub);
+#ifdef KRNL_X86_HWMON
+                    if (!k10_bdf[0] && k10temp_node(vend, dev)) {
+                        for (size_t k = 0; k < 7; ++k) k10_bdf[k] = line[k];
+                    }
+#endif
 
                     bool bound = false;
                     int32_t drv_pid = -1;
@@ -292,6 +315,7 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
         }
     }
 
+    spawn_hwmon(ring, k10_bdf, report, report_cap, pos);
     append_isa_report(ring, pci_buf, sizeof(pci_buf), report, report_cap, pos);
     append_dt_report(ring, pci_buf, sizeof(pci_buf), report, report_cap, pos);
 
@@ -362,7 +386,8 @@ size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod) {
             g_drv_elf_buf[2] == 'L' && g_drv_elf_buf[3] == 'F') ? total : 0;
 }
 
-int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mod, bool as_srv, uint32_t smode) {
+int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mod, bool as_srv, uint32_t smode,
+                          uint32_t caps = abi::kCapServer) {
     char args[16];
     args[0] = 'p'; args[1] = 'c'; args[2] = 'i'; args[3] = '=';
     for (size_t k = 0; k < 7; ++k) args[4 + k] = bdf_str[k];
@@ -372,12 +397,12 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
     if (as_srv) {
         const size_t elf_len = load_drv_elf_from_ext2(ring, mod);
         if (elf_len > 0) {
-            sp = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapServer,
+            sp = usr::make_sqe(abi::OpCode::kSpawn, caps,
                                reinterpret_cast<uintptr_t>(g_drv_elf_buf),
                                static_cast<uint32_t>(elf_len),
                                abi::kSpawnServer | abi::kSpawnElfBuf, 108);
         } else {
-            sp = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapServer,
+            sp = usr::make_sqe(abi::OpCode::kSpawn, caps,
                                reinterpret_cast<uintptr_t>(mod),
                                static_cast<uint32_t>(usr::cstr_len(mod)),
                                abi::kSpawnServer, 108);
@@ -391,6 +416,39 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
     sp.aux[0] = reinterpret_cast<uintptr_t>(args);
     sp.aux[1] = 11;
     return usr::ring_call(ring, sp);
+}
+
+// CPU temperature providers, spawned once with read-only register access (kCapHwmon).
+void spawn_hwmon(abi::IoRing& ring, const char* k10_bdf, char* report, size_t report_cap, size_t& pos) {
+    struct Provider {
+        const char* mod;
+        const char* bdf;
+        bool        want;
+    };
+    static int32_t pids[2] = {-1, -1};
+    bool intel = false;
+#ifdef KRNL_X86_HWMON
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    __cpuid(0, a, b, c, d);
+    intel = b == 0x756E6547u && d == 0x49656E69u && c == 0x6C65746Eu; // GenuineIntel
+#endif
+    const Provider provs[2] = {
+        {"coretemp-drv", "00:00.0", intel},
+        {"k10temp-drv", k10_bdf, k10_bdf && k10_bdf[0]},
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        if (!provs[i].want) continue;
+        if (pids[i] <= 0) pids[i] = spawn_driver_proc(ring, provs[i].bdf, provs[i].mod, true, 0, abi::kCapServer | abi::kCapHwmon);
+        if (pos + 80 >= report_cap) continue;
+        pos = usr::append_str(report, pos, i == 0 ? "cpu" : provs[i].bdf);
+        pos = usr::append_str(report, pos, " cpu-temperature drv=");
+        pos = usr::append_str(report, pos, provs[i].mod);
+        if (pids[i] > 0) {
+            pos = usr::append_str(report, pos, " pid=");
+            pos = usr::append_uint(report, pos, static_cast<uint32_t>(pids[i]));
+        }
+        pos = usr::append_str(report, pos, pids[i] > 0 ? " role=hwmon state=bound\n" : " role=hwmon state=avail\n");
+    }
 }
 
 int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {

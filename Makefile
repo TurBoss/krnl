@@ -266,6 +266,13 @@ EXT2_DRV_ELFS := \
 	$(USER_DIR)/bochs-vbe-drv.elf \
 	$(USER_DIR)/virtio-gpu-drv.elf
 
+# x86 CPU temperature providers (spawned by devmgr into /ext2/drv)
+HWMON_CPU_DRVS :=
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+HWMON_CPU_DRVS := coretemp-drv k10temp-drv
+EXT2_DRV_ELFS += $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf)
+endif
+
 RIVR_TOOLS := \
 	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut \
 	date dd df diff diffstat dirname du echo ed expand expr false file find fmt fold \
@@ -392,6 +399,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 	@cp $(USER_DIR)/virtio-input-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-input-drv
 	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
+	@set -e; for d in $(HWMON_CPU_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/font8x16.psf $(IMAGE_DIR)/ext2root/etc/font8x16.psf
 	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img 8192
@@ -797,6 +805,19 @@ $(USER_DIR)/ext2_sensors.elf: user/ext2bin/sensors.cc hwmon/core/hwmon.h $(HWMON
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/ext2_sensors.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_sensors.o $(HWMON_OBJS) $(LIBC_LIB)
 
+# CPU temperature decode logic and provider runtime, coretemp and k10temp servers (x86 only)
+HWMON_CPU_HDRS := hwmon/core/hwmon.h hwmon/cpu/cpu_model.h hwmon/cpu/provider.h hwmon/cpu/topology.h include/abi/hwreg.h
+HWMON_CPU_OBJS := $(USER_DIR)/hwmon_cpu_provider.o $(HWMON_OBJS)
+
+$(USER_DIR)/hwmon_cpu_%.o: hwmon/cpu/%.cc hwmon/cpu/%.h $(HWMON_CPU_HDRS) hwmon/cpu/coretemp_tables.h hwmon/cpu/k10temp_tables.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $@
+
+$(USER_DIR)/%-drv.elf: hwmon/drivers/%/main.cc $(USER_DIR)/hwmon_cpu_%.o $(HWMON_CPU_OBJS) $(HWMON_CPU_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/$*-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*-drv.o $(USER_DIR)/hwmon_cpu_$*.o $(HWMON_CPU_OBJS) $(USER_LIB)
+
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_$*.o
@@ -844,7 +865,7 @@ $(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/ring_client.h include/ab
 	$(CXX) $(USER_CXXFLAGS) -c fs/hfs-srv/main.cc -o $(USER_DIR)/hfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc hwmon/cpu/k10temp_tables.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
