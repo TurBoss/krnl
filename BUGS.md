@@ -9,6 +9,13 @@ executed). Line numbers refer to commit `8dc23ae`.
 Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 **M** = medium, **D** = API design.
 
+### Remediation status (2026-12-14, branch `bugs-fix`)
+- **Kernel & HAL Critical (`C1`–`C6`)**: **Fixed** — unified bounds-checked `emit_read_result`/`validate_shm_range` (`C1`, `M5`, `D4`), per-SHM ACL + unmap/refcount + Core 1 CAS retain (`C2`, `C3`), `CR0.WP` + `handle_protect` `kPageFlagCow` propagation + D/W-bit checks in `copy_to_user` across x86/x86_64/ppc64/mips64/sparc64 (`C4`), `cld` + user-mode-only trap frame save + supervisor stack-switch guards across x86/x86_64/riscv64/aarch64/ppc/ppc64/mips64 (`C5`), and authenticated IPC replies (`C6`).
+- **Kernel & HAL High (`H1`–`H10`)**: **Fixed** — uid/gid inheritance on all spawn paths incl. Core 1 (`H1`), zeroed IPC msg credentials (`H2`), normalized path resolution (`H3`), saved `pending_open_flags` (`H4`), `kill_aspace_threads` on reap/exec (`H5`), isolated Core 1 fault handling + free-slot handoff (`H6`), exclusive PCI bind + MSI vector/arch validation + IRQ owner cleanup (`H7`), service squatting & global bind guards (`H8`), overflow-safe/cross-page ELF loader (`H9`), and full 64-entry MIPS64 TLB flush (`H10`).
+- **Kernel & Server Medium**: **Fixed** `M1`–`M5`, `M8` (CQ overflow guards), `M10`–`M11`, `M16` (RISC-V SUM), `M17` (x86 error-code stubs), `M18` (`rshd` caps = 0). Remaining lower-priority items: `M6` (CSPRNG), `M7` (`/proc` info filtering), `M9`, `M12` (FPU/SIMD context save), `M13`–`M15`, and long-term `D1`–`D7`.
+- **GPU Critical & High (`G-C1`–`G-C5`, `G-H1`–`G-H9`)**: **Fixed** — BO/Z size validation & scissor clamping (`G-C1`), i965 mono length cap (`G-C2`), virtio-gpu lazy backing buffer (`G-C3`), int64/NaN-safe `sw_rast` (`G-C4`), exclusive PCI device ownership (`G-C5`), DRM master scanout/readback/modeset gating (`G-H1`), per-client SHM allowlist (`G-H2`), `RangeHeap` reclamation + GPU idle wait + `kClose` cleanup + no slot-0 eviction (`G-H3`), per-client shader ID namespacing & restore (`G-H4`), 64B-rounded pitch bounds checks (`G-H5`), 2 KiB i965 shader slots + overflow guard (`G-H6`), r300/r600 CP microcode guards (`G-H7`), GCN per-batch ring commits (`G-H8`), and honest GL 1.5 version/extension reporting (`G-H9`).
+- **GPU Medium**: **Fixed** `G-M1`, `G-M2`, `G-M5`, `G-M7`, `G-M9`, `G-M14`. Remaining: `G-M3` (GART), `G-M4` (big-endian wire format), `G-M6`, `G-M8`, `G-M10`–`G-M13`.
+
 ---
 
 ## Critical
