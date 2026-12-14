@@ -210,9 +210,9 @@ void save_fb_ppm(const char* path, int scale) {
     printf("[vksuite] saved %dx%d PPM to %s\n", ow, oh, path);
 }
 
-// Convert screen pixel coords (top-left origin) to NDC [-1, 1]
+// Convert screen pixel coords (top-left origin) to standard Vulkan 1.0 NDC [-1, 1] (Y-down: -1=top, +1=bottom)
 float sx_ndc(float x) { return (x / static_cast<float>(g_W)) * 2.0f - 1.0f; }
-float sy_ndc(float y) { return 1.0f - (y / static_cast<float>(g_H)) * 2.0f; }
+float sy_ndc(float y) { return (y / static_cast<float>(g_H)) * 2.0f - 1.0f; }
 
 void push_quad(VkVtx* dst, uint32_t& count,
                float x0, float y0, float x1, float y1, float z,
@@ -577,17 +577,92 @@ extern "C" int main(int argc, char** argv) {
     // 3D Perspective textured quad (push-constant frustum MVP!)
     VkViewport vp_3d{20.0f, 420.0f, 460.0f, 280.0f, 0.0f, 1.0f};
     vkCmdSetViewport(cmd, 0u, 1u, &vp_3d);
-    // Standard OpenGL/Vulkan frustum(-1, 1, -1, 1, near=1, far=20)
+    // Standard Vulkan 1.0 frustum(-1, 1, -1, 1, near=1, far=20) with Y-down & Z in [0, 1]
     Mat4 proj{};
     proj.m[0]  = 1.0f;
-    proj.m[5]  = 1.0f;
-    proj.m[10] = -(20.0f + 1.0f) / (20.0f - 1.0f);
+    proj.m[5]  = -1.0f;
+    proj.m[10] = -20.0f / (20.0f - 1.0f);
     proj.m[11] = -1.0f;
-    proj.m[14] = -(2.0f * 20.0f * 1.0f) / (20.0f - 1.0f);
+    proj.m[14] = -(20.0f * 1.0f) / (20.0f - 1.0f);
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, proj.m);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_tex_depth);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0u, 1u, &dsets[2]);
     vkCmdDraw(cmd, 6u, 1u, v_persp, 0u);
+
+    // 20. Vulkan Stencil write + test (ref=1 in 520..620, 420..520; green pass over 500..640, 400..540)
+    vkCmdSetViewport(cmd, 0u, 1u, &vp_full);
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, 64u, ident.m);
+    VkPipeline pipe_st_wr = VK_NULL_HANDLE, pipe_st_eq = VK_NULL_HANDLE;
+    {
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, VK_SHADER_STAGE_VERTEX_BIT, vs, "main"},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, VK_SHADER_STAGE_FRAGMENT_BIT, fs_col, "main"},
+        };
+        VkVertexInputBindingDescription bind{0u, sizeof(VkVtx)};
+        VkVertexInputAttributeDescription attrs[3] = {
+            {0u, 0u, VK_FORMAT_R32G32B32_SFLOAT,    0u},
+            {1u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, 12u},
+            {2u, 0u, VK_FORMAT_R32G32_SFLOAT,       28u},
+        };
+        VkPipelineVertexInputStateCreateInfo vi{
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 1u, &bind, 3u, attrs};
+        VkPipelineInputAssemblyStateCreateInfo ia{
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+        VkPipelineRasterizationStateCreateInfo rs{
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE};
+        VkPipelineDepthStencilStateCreateInfo ds_wr{
+            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS};
+        ds_wr.stencilTestEnable = VK_TRUE;
+        ds_wr.front = {VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xFFu, 0xFFu, 1u};
+        ds_wr.back  = ds_wr.front;
+        VkPipelineColorBlendAttachmentState ba_none{VK_FALSE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0u};
+        VkPipelineColorBlendStateCreateInfo cb_none{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 1u, &ba_none};
+        VkGraphicsPipelineCreateInfo gp_wr{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 2u, stages,
+                                           &vi, &ia, &rs, &ds_wr, layout, rp, &cb_none};
+        vkCreateGraphicsPipelines(dev, 1u, &gp_wr, &pipe_st_wr);
+
+        VkPipelineDepthStencilStateCreateInfo ds_eq = ds_wr;
+        ds_eq.front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xFFu, 0x00u, 1u};
+        ds_eq.back  = ds_eq.front;
+        VkPipelineColorBlendAttachmentState ba_all{VK_FALSE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xFu};
+        VkPipelineColorBlendStateCreateInfo cb_all{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 1u, &ba_all};
+        VkGraphicsPipelineCreateInfo gp_eq{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 2u, stages,
+                                           &vi, &ia, &rs, &ds_eq, layout, rp, &cb_all};
+        vkCreateGraphicsPipelines(dev, 1u, &gp_eq, &pipe_st_eq);
+    }
+    VkVtx st_verts[18]{};
+    uint32_t st_vc = 0u;
+    push_quad(st_verts, st_vc, 520, 420, 620, 520, 0.5f, 1, 1, 1, 1); // 0..5: mask
+    push_quad(st_verts, st_vc, 500, 400, 640, 540, 0.5f, 0, 1, 0, 1); // 6..11: green test
+    push_quad(st_verts, st_vc, 660, 420, 740, 500, 0.5f, 1.0f, 160.0f / 255.0f, 0.0f, 1.0f); // 12..17: copy-buf quad
+
+    VkBuffer st_src = VK_NULL_HANDLE, st_dst = VK_NULL_HANDLE;
+    VkDeviceMemory st_src_m = VK_NULL_HANDLE, st_dst_m = VK_NULL_HANDLE;
+    VkBufferCreateInfo sb_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, sizeof(st_verts),
+                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
+    VkBufferCreateInfo db_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, sizeof(st_verts),
+                             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
+    vkCreateBuffer(dev, &sb_ci, &st_src);
+    vkCreateBuffer(dev, &db_ci, &st_dst);
+    VkMemoryAllocateInfo sm_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, sizeof(st_verts), 0u};
+    vkAllocateMemory(dev, &sm_ai, &st_src_m);
+    vkAllocateMemory(dev, &sm_ai, &st_dst_m);
+    vkBindBufferMemory(dev, st_src, st_src_m, 0u);
+    vkBindBufferMemory(dev, st_dst, st_dst_m, 0u);
+    void* st_map = nullptr;
+    vkMapMemory(dev, st_src_m, 0u, sizeof(st_verts), &st_map);
+    memcpy(st_map, st_verts, sizeof(st_verts));
+    vkUnmapMemory(dev, st_src_m);
+
+    VkBufferCopy bcopy{0u, 0u, sizeof(st_verts)};
+    vkCmdCopyBuffer(cmd, st_src, st_dst, 1u, &bcopy);
+    vkCmdBindVertexBuffers(cmd, 0u, 1u, &st_dst, &vb_off);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_st_wr);
+    vkCmdDraw(cmd, 6u, 1u, 0u, 0u);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_st_eq);
+    vkCmdDraw(cmd, 6u, 1u, 6u, 0u);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_col);
+    vkCmdDraw(cmd, 6u, 1u, 12u, 0u);
 
     vkCmdEndRenderPass(cmd);
     vkEndCommandBuffer(cmd);
@@ -619,6 +694,9 @@ extern "C" int main(int argc, char** argv) {
     probe_fb_patch("vk_tex_linear_mid",  308, 328, 128, 128, 128, 24);
     probe_fb_patch("vk_tex_modulate",    428, 328, 128, 128, 128);
     probe_fb_patch("vk_persp_uv_corr",   296, 558, 255,   0,   0);
+    probe_fb_patch("vk_stencil_in",      560, 470,   0, 255,   0);
+    probe_fb_patch("vk_stencil_out",     506, 406,  38,  51,  76);
+    probe_fb_patch("vk_copy_buf",        700, 460, 255, 160,   0);
 
     if (ppm_path) save_fb_ppm(ppm_path, 2);
 

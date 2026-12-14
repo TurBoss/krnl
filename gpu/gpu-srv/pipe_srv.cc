@@ -375,6 +375,13 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
     if (!pc.sw_draw) return dev->pipe_draw(dev, pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
     if (!g_sw_backend.draw) return abi::kErrNotImpl;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // surfaces may be written by the GPU
+    if (dev->hw_sync_front && pc.st.ncolor > 0) {
+        BoView cv;
+        if (bo_view(dev, pc.color_h[0], pid, cv) && cv.in_vram &&
+            cv.width == dev->width && cv.height == dev->height) {
+            dev->hw_sync_front(dev, static_cast<uint32_t>(cv.vram), 0u, 0u, dev->width, dev->height);
+        }
+    }
     return g_sw_backend.draw(sw_base(dev), sw_extent(dev), pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
 }
 
@@ -615,6 +622,10 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if (hw_mode(dev) && dev->pipe_clear) return dev->pipe_clear(dev, st, c) ? 0 : abi::kErrInval;
         if (hw_mode(dev) || !g_sw_backend.clear) return abi::kErrNotImpl;
         if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() &&
+            st.color[0].width == dev->width && st.color[0].height == dev->height) {
+            dev->hw_sync_front(dev, static_cast<uint32_t>(st.color[0].mem.vram), 0u, 0u, dev->width, dev->height);
+        }
         return g_sw_backend.clear(sw_base(dev), sw_extent(dev), st, c) ? 0 : abi::kErrInval;
     }
     case GpuCmdOp::kBufWrite: {

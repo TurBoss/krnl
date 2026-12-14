@@ -370,13 +370,19 @@ VkDevice_T& dev_singleton() { return *reinterpret_cast<VkDevice_T*>(g_dev_storag
 bool drm_call(VkPhysicalDevice_T& p, const abi::DrmReq& req, abi::DrmResp* out) {
     if (p.drm_fd < 0 || !p.shm_buf) return false;
     __builtin_memcpy(p.shm_buf, &req, sizeof(abi::DrmReq));
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(p.drm_fd), 0, sizeof(abi::DrmReq), 0, 201);
-    sq.flags  = abi::kSqeFlagShm;
-    sq.aux[0] = static_cast<uint32_t>(p.shm_id);
-    sq.offset = 0;
-    int32_t r = usr::ring_call(p.ring, sq);
-    while (r == abi::kErrAgain) r = usr::ring_call(p.ring, sq);
-    if (r < static_cast<int32_t>(sizeof(abi::DrmResp))) return false;
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(p.drm_fd), 0, sizeof(abi::DrmReq), 0, 201);
+    wr.flags  = abi::kSqeFlagShm;
+    wr.aux[0] = static_cast<uint32_t>(p.shm_id);
+    int32_t wres = usr::ring_call(p.ring, wr);
+    while (wres == abi::kErrAgain) wres = usr::ring_call(p.ring, wr);
+    if (wres < 0) return false;
+
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(p.drm_fd), 0, sizeof(abi::DrmResp), 0, 202);
+    rd.flags  = abi::kSqeFlagShm;
+    rd.aux[0] = static_cast<uint32_t>(p.shm_id);
+    int32_t rres = usr::ring_call(p.ring, rd);
+    while (rres == abi::kErrAgain) rres = usr::ring_call(p.ring, rd);
+    if (rres < static_cast<int32_t>(sizeof(abi::DrmResp))) return false;
     if (out) __builtin_memcpy(out, p.shm_buf, sizeof(abi::DrmResp));
     return true;
 }
@@ -604,6 +610,7 @@ VkResult vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pCount, VkPhy
     if (!instance || !instance->active || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
     if (!g_phys.probed) {
         usr::ring_init(g_phys.ring);
+        usr::init_heap(&g_phys.ring);
         const int32_t shm_id = usr::ring_call(g_phys.ring,
             usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(kVkShmBytes), 0, 200));
         if (shm_id <= 0 ||

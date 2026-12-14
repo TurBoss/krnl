@@ -917,8 +917,8 @@ extern "C" int main(int argc, char** argv) {
     glEnd();
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
-    probe_patch("quake_sky_cloud", 400, 384, 200, 50, 90);
-    probe_patch("quake_sky_gap565", 624, 384, 41, 16, 66);
+    probe_patch("quake_sky_cloud", g_W / 2 - 112, g_H / 2, 200, 50, 90);
+    probe_patch("quake_sky_gap565", g_W / 2 + 112, g_H / 2, 41, 16, 66);
 
     // 4. libGL State Tracker regression tests
     glActiveTexture(GL_TEXTURE1); glDisable(GL_TEXTURE_2D);

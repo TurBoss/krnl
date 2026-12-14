@@ -1634,6 +1634,7 @@ void glUseProgram(GLuint prog) {
     }
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     flush_tris();
+    flush_cs();
     ProgObj* old = st->cur;
     const GLuint old_name = st->cur_name;
     st->cur = p, st->cur_name = prog;

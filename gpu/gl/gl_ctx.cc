@@ -1063,7 +1063,7 @@ void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt,
                 }
                 if (type == GL_UNSIGNED_BYTE && format == GL_RGBA) {
                     for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
-                        const uint8_t* srow = src8 + (static_cast<size_t>(y + rrow) * w + x) * 4u;
+                        const uint8_t* srow = src8 + (skip_y + y + rrow) * row_stride + (skip_x + x) * 4u;
                         uint8_t* drow = dst32 + static_cast<size_t>(rrow) * rw * 4u;
                         for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
                             const uint32_t r  = srow[rcol * 4u + 0u];
@@ -1075,7 +1075,7 @@ void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt,
                     }
                 } else if (type == GL_UNSIGNED_BYTE && format == GL_RGB) {
                     for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
-                        const uint8_t* srow = src8 + (static_cast<size_t>(y + rrow) * w + x) * 3u;
+                        const uint8_t* srow = src8 + (skip_y + y + rrow) * row_stride + (skip_x + x) * 3u;
                         uint8_t* drow = dst32 + static_cast<size_t>(rrow) * rw * 4u;
                         for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
                             const uint32_t r  = srow[rcol * 3u + 0u];
