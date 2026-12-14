@@ -779,6 +779,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 continue;
             }
             uint32_t reply_status = abi::kErrOk;
+            // Close needs no work here; anything else (e.g. ftruncate) is not supported on a device.
+            auto other_op = [](uint32_t op) {
+                return op == static_cast<uint32_t>(abi::OpCode::kClose) ? static_cast<uint32_t>(abi::kErrOk)
+                                                                         : static_cast<uint32_t>(abi::kErrNotImpl);
+            };
             if (static_cast<int32_t>(msg.reserved) == ep_pts) {
                 reply_status = ptys.handle(msg, client_page);
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
@@ -897,6 +902,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (n < msg.len) base[msg.shm_offset + n] = '\0';
                             reply_status = static_cast<uint32_t>(n);
                         }
+                    } else {
+                        reply_status = other_op(msg.op);
                     }
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                        0, 0, reply_status, 103));
@@ -968,6 +975,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const size_t sent = parport::write_spp(lp0, reinterpret_cast<const uint8_t*>(src), n);
                         reply_status = static_cast<uint32_t>(sent);
                     }
+                } else {
+                    reply_status = other_op(msg.op);
                 }
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                    0, 0, reply_status, 113));
@@ -985,6 +994,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             UartPort& u = uarts[data_u];
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kIsatty)) {
                 reply_status = 1u;
+            } else if (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) &&
+                       msg.op != static_cast<uint32_t>(abi::OpCode::kWrite)) {
+                reply_status = other_op(msg.op);
             } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                 if (msg.shm_id == 0 || !client_page || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
                     reply_status = static_cast<uint32_t>(abi::kErrInval);

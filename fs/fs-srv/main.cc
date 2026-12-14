@@ -806,8 +806,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
-                    reply_code = msg.fid && msg.fid < kMaxOpenFids && fids[msg.fid].used
-                        ? resize_file(fids[msg.fid].inode_idx, msg.file_offset) : abi::kErrBadFd;
+                    reply_code = !(msg.fid && msg.fid < kMaxOpenFids && fids[msg.fid].used) ? abi::kErrBadFd
+                               : !fids[msg.fid].writable ? abi::kErrPerm
+                               : resize_file(fids[msg.fid].inode_idx, msg.file_offset);
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     if (msg.fid > 0 && msg.fid < kMaxOpenFids) {
                         fids[msg.fid].used = false;

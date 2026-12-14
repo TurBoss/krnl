@@ -5,6 +5,8 @@
 #include "common/lru_cache.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
+#include "../../gpu/core/mem.h"
+#include "../../gpu/core/vec.h"
 
 namespace {
 
@@ -118,6 +120,9 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
 
 struct Ext2Fs {
     abi::IoRing* ring;
+    // Blocks a shrink unlinked; freed only once the inode no longer references them.
+    gpu::Vec<uint32_t>* released_blocks = nullptr; // heap-owned: no exit-time destructor
+    bool release_failed = false;
     int32_t blk_fd;
     uint32_t shm_id;
     char* shm_buf;
@@ -735,13 +740,26 @@ struct Ext2Fs {
             }
             if (any) return write_block(blk, table);
         }
-        free_block(blk);
+        // Freed after the referencing tables and inode are written, so an I/O error cannot cross-link it.
+        if (!released_blocks) released_blocks = gpu::make<gpu::Vec<uint32_t>>();
+        if (!released_blocks || !released_blocks->push(blk)) release_failed = true;
         wr_le32(entry, 0);
         ++released;
         return true;
     }
 
+    // Frees the blocks of the last shrink once its inode is on disk; otherwise they stay allocated (leaked).
+    void settle_released(bool inode_written) {
+        if (released_blocks) {
+            if (inode_written && !release_failed)
+                for (size_t i = 0; i < released_blocks->size(); ++i) free_block((*released_blocks)[i]);
+            released_blocks->clear();
+        }
+        release_failed = false;
+    }
+
     bool resize_inode(uint8_t raw[128], uint32_t size) {
+        settle_released(false);
         const uint32_t old_size = rd_le32(raw + 4);
         if ((rd_le32(raw + 32) & kExt4ExtentsFl) != 0 &&
             rd_le16(raw + 40) == kExt4ExtentMagic) {
@@ -1327,6 +1345,7 @@ bool is_dot_or_dotdot(const char* s, size_t n) {
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring);
 
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kExt2ShmBytes, 0, 100));
     char* shm_buf = reinterpret_cast<char*>(ext2_shm_va());
@@ -1354,10 +1373,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fs.mount();
 
     static constexpr char kExt2Root[] = "/ext2";
-    // op_flags=3: bit 0 = prefix mount, bit 1 = supports batched linked IPC chains
     const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kExt2Root),
-                                                               sizeof(kExt2Root) - 1, 3, 102));
+                                                               sizeof(kExt2Root) - 1,
+                                                               abi::kServePrefix | abi::kServeBatch, 102));
 
     abi::IpcMsg msg;
     for (;;) {
@@ -1445,7 +1464,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             uint8_t traw[128];
                             if (fs.read_inode(ino, traw) && (rd_le16(traw + 0) & 0xF000u) == 0x8000u) {
                                 fs.free_inode_blocks(traw);
-                                fs.write_inode(ino, traw);
+                                fs.settle_released(fs.write_inode(ino, traw));
                             }
                         }
                         int32_t slot = -1;
@@ -1584,12 +1603,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!fs.read_inode(ino, raw) || (rd_le16(raw) & 0xF000u) != 0x8000u) {
                     reply_status = abi::kErrInval;
                 } else if (!fs.resize_inode(raw, msg.file_offset)) {
+                    fs.settle_released(false);
                     reply_status = abi::kErrNotImpl;
                 } else {
                     const uint32_t now = read_rtc_epoch(ring);
                     wr_le32(raw + 12, now);
                     wr_le32(raw + 16, now);
-                    if (!fs.write_inode(ino, raw)) reply_status = abi::kErrReset;
+                    const bool written = fs.write_inode(ino, raw);
+                    fs.settle_released(written);
+                    if (!written) reply_status = abi::kErrReset;
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
@@ -1959,7 +1981,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             fs.free_inode_blocks(raw);
                         }
                         for (size_t z = 0; z < 128; ++z) raw[z] = 0;
-                        fs.write_inode(rem_ino, raw);
+                        fs.settle_released(fs.write_inode(rem_ino, raw));
                         fs.free_inode(rem_ino, is_dir);
                         if (is_dir) {
                             fs.adjust_parent_links(parent_ino, -1);
@@ -1997,6 +2019,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const uint16_t type = rd_le16(raw) & 0xF000u;
                     const uint8_t ftype = type == 0x4000u ? 2u : type == 0xA000u ? 7u : 1u;
+                    if (ftype == 2u && sp != dp) {
+                        // A directory must not move below itself: walk the destination's ancestors to the root.
+                        uint32_t up = dp;
+                        for (uint32_t depth = 0; up != 2u && depth < 4096u; ++depth) {
+                            if (up == ino) break;
+                            up = fs.dir_lookup(up, "..", 2);
+                            if (up == 0) break;
+                        }
+                        if (up == ino || dp == ino) {
+                            reply_status = abi::kErrInval;
+                            goto send_reply;
+                        }
+                    }
                     const uint32_t old_dst = fs.dir_lookup(dp, dleaf, dleaf_len);
                     if (old_dst == ino) goto send_reply;
                     if (old_dst != 0) {
@@ -2025,7 +2060,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 fs.free_inode_blocks(oraw);
                             }
                             for (size_t z = 0; z < 128; ++z) oraw[z] = 0;
-                            fs.write_inode(rem_ino, oraw);
+                            fs.settle_released(fs.write_inode(rem_ino, oraw));
                             fs.free_inode(rem_ino, odir);
                             // Removing a directory drops its ".." link even for a same-parent rename.
                             if (odir) fs.adjust_parent_links(dp, -1);
