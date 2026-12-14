@@ -229,12 +229,43 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - Ring registers, PML4 in PDP0.
   - Descriptor = LRCA | 0x119 (valid, privileged, legacy 64-bit), with the SW context id in bits 37+.
 - **Submit:** ELSQ writes in the order port 1 lo/hi, port 0 lo/hi, then `EXECLIST_CONTROL` load.
-- **Completion:** the CSB is polled in the HWSP. Requests end with `MI_FLUSH_DW` + post-sync seqno to the HWSP;
-  `hw_wait_idle` polls the seqno.
+- **Completion:**
+  - The CSB in the HWSP is polled on each submit. A new ELSQ load waits until the previous one is promoted
+    (`__gen12_csb_parse`). Stale `-1` entries are re-read from `EXECLISTS_STATUS_BUF{,2}` (`wa_csb_read`).
+  - Each request starts with `MI_FLUSH_DW` + TLB invalidate (`gen12_emit_flush_xcs`). It ends with a stalling
+    `MI_FLUSH_DW`, a post-sync seqno store to HWSP dword 0x40 through the GGTT, `MI_USER_INTERRUPT`,
+    `MI_ARB_ON_OFF` and `MI_ARB_CHECK` (`gen12_emit_fini_breadcrumb_xcs`), with the tail 8-byte aligned.
+  - `hw_wait_idle` polls the seqno. A 2 s timeout logs HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS and disables the
+    blitter; the hooks then return false and gpu-srv uses the CPU.
+- **Ring:** 64 KiB. As in i915, a request stays below half the ring. Entering a ring half waits for the last
+  request that used it on the previous lap. The wrap is padded with `MI_NOOP`.
+- **PPGTT mirror:** `d.on_map`/`d.on_unmap` mirror every GGTT mapping. A change while the engine runs is
+  followed by `GEN12_BLT_TLB_INV_CR` + the Wa_2207587034 OA TLB invalidation (`L/gt/intel_tlb.c`).
 - **Commands** (gen12 `XY_*` commands are not in Mesa genxml (`M/genxml/gen60.xml:15-17`), so the layout
-  follows i915 `intel_migrate.c`):
-  - `XY_FAST_COPY_BLT` (0x42, 10 dwords).
-  - `XY_COLOR_BLT` (0x50, 7 dwords).
+  follows i915 `intel_migrate.c` and the gen5 `XY_COLOR_BLT` layout in `M/genxml/gen50.xml:575-596`):
+  - `XY_FAST_COPY_BLT` (0x42, 10 dwords, 32 bpp linear).
+  - `XY_COLOR_BLT` (0x50, 7 dwords, 32 bpp, ROP 0xf0, RGBA write mask).
+- **Constraints:**
+  - Surface bases must be 64-byte aligned: xe's migrate code rejects other `XY_FAST_COPY_BLT` addresses on
+    parts without `MEM_COPY` (`XE/xe_migrate.c:2238-2241`).
+  - Pitch must be a multiple of 4 and below 64 KiB; y + h must be at most 0x7fff.
+  - Anything else returns false and uses the CPU path.
+- **Overlapping copies:**
+  - Copies within one surface whose rows overlap are split into bands of |dy - sy| rows. The bands are copied
+    away from the overlap, with an `MI_FLUSH_DW` between them.
+  - Same-row overlap goes to the CPU.
+- **Hooks:**
+  - `hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle`.
+  - `pipe_write`: a CPU write after idle.
+  - `pipe_copy`: rows of 16 KiB, with a CPU fallback for unaligned or overlapping ranges.
+  - `pipe_blit`: 1:1 copies between linear surfaces of the same 4-byte format; anything else returns false.
+  - Mono expansion stays in software.
+- **Bring-up:** the first request loads `BLIT_CCTL` by LRI. A fill+copy self-test in the pool tail is then
+  checked by the CPU before the hooks are installed. If it fails, the display keeps working without the
+  blitter.
+- **GT workarounds:** the `dg1_gt_workarounds_init` entries are render, EU and media clock-gating settings.
+  They are not applied in phase 2. `DFR_RATIO_EN_AND_CHICKEN` and `SUBSLICE_UNIT_LEVEL_CLKGATE2` are MCR
+  registers and need `icl_wa_init_mcr` steering first, which is phase 3 work.
 
 ### Phase 3: RCS 3D and the EU backend (design notes only)
 
@@ -256,7 +287,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - `gpu/drivers/common/mode.{h,cc}` and `dmt_data.h` (with `gen/dmtgen.cc`) are a vendor-neutral copy of the
   nv-fermi display mode code. Consolidate it with nv-display later.
 - **Limitation:** gpu-srv calls `pipe_write`, `pipe_copy` and `pipe_blit` only when `pipe_draw` is set
-  (`gpu/gpu-srv/pipe_srv.cc:83`). Without a 3D backend those hooks are not used yet. The 2D hooks
+  (`gpu/gpu-srv/pipe_srv.cc:83`). Without a 3D backend those hooks are implemented but not used yet. The 2D hooks
   (`hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle`) are used.
 
 ## Generated tables
@@ -293,7 +324,8 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
    bandwidth from MCHBAR timings (`D/intel_bw.c:76-109, 1008-1022`). The driver programs the SAGV level-0
    watermark instead. Underruns at high modes would point here.
 6. **Fast copy layout:** the gen12 `XY_FAST_COPY_BLT` color-depth and pitch field widths are not in genxml.
-   The driver uses the i915 `intel_migrate.c` encoding (32 bpp, byte pitch).
+   The driver uses the i915 `intel_migrate.c` encoding (32 bpp, byte pitch). `XY_COLOR_BLT` uses the gen5
+   genxml layout, with the 64-bit address as in i915's gen8+ `XY_COLOR_BLT` users.
 7. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation
    (`FLUSH_DW_CCS`, `GEN12_BCS0_AUX_INV`) are needed when CCS is never used.
 
@@ -320,6 +352,7 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 10. **Flips and cursor:** page flips with vsync do not tear. The hardware cursor moves, including negative
     positions at the top-left edge.
 11. **Blitter:**
-    - `blt: BCS0 up` and a self-test fill/copy result line.
+    - `blt: BCS0 up, self-test ok, seqno 3` and `blt` in the `/dev/fb0/ctl` info.
+    - On failure: the `blt: ...` reason, plus the HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS dump.
     - `hw_fill_rect` / `hw_blit_2d` output matches the software path.
 12. **Stability:** check for FIFO underruns (`DE_PIPE_IIR` bit 31) after a few minutes at the native mode.

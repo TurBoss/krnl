@@ -107,6 +107,13 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     display_hook(d);
     set_info(d, " display ", b.width, "x");
     set_info(d, "", b.height);
+    if (blt_init(d)) {
+        blt_hook(d);
+        set_info(d, " blt");
+    } else {
+        set_info(d, " blt failed: ");
+        set_info(d, d.status);
+    }
     d.status = "ok";
     set_info(d, " ok");
     b.hw_info = d.info;
