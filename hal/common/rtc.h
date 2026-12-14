@@ -38,4 +38,26 @@ inline uint64_t ymd_to_epoch(uint32_t year, uint32_t month, uint32_t day,
            static_cast<uint64_t>(sec);
 }
 
+// Reads an MC146818-compatible clock through rd(reg); 0 when the chip reports no valid time.
+// The two-digit year is taken as 20yy, as on the PC CMOS and the SGI O2.
+template <typename Rd>
+uint64_t mc146818_unix_secs(Rd rd) {
+    for (int t = 0; t < 100000 && (rd(0x0A) & 0x80u) != 0u; ++t) {}
+    uint8_t s = 0, mi = 0, h = 0, d = 0, mo = 0, y = 0;
+    for (int tries = 0; tries < 3; ++tries) {
+        s = rd(0x00); mi = rd(0x02); h = rd(0x04);
+        d = rd(0x07); mo = rd(0x08); y = rd(0x09);
+        if (rd(0x00) == s) break; // no rollover while reading
+    }
+    const uint8_t regb = rd(0x0B);
+    if ((regb & 0x04u) == 0u) {
+        s = bcd_to_bin(s); mi = bcd_to_bin(mi); h = static_cast<uint8_t>((h & 0x80u) | bcd_to_bin(h & 0x7Fu));
+        d = bcd_to_bin(d); mo = bcd_to_bin(mo); y = bcd_to_bin(y);
+    }
+    if ((regb & 0x02u) == 0u && (h & 0x80u) != 0u) h = static_cast<uint8_t>(((h & 0x7Fu) + 12u) % 24u);
+    h &= 0x7Fu;
+    if (y > 99u || mo < 1u || mo > 12u || d < 1u || d > 31u || h > 23u || mi > 59u || s > 59u) return 0;
+    return ymd_to_epoch(2000u + y, mo, d, h, mi, s);
+}
+
 } // namespace hal

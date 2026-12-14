@@ -4,6 +4,7 @@
 
 #include "hal/hal.h"
 #include "abi/endian.h"
+#include "abi/syscall.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
 
@@ -327,9 +328,20 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame* g_current_task = nullptr;
 hal::AspaceId g_current_aspace = hal::kInvalidAspace;
 
+// The CUDA clock is read once; later reads advance it by the timebase.
+uint64_t g_rtc_boot_secs = 0;
+uint64_t g_rtc_boot_tb = 0;
+bool g_rtc_read = false;
+
 uint64_t rtc_read_epoch() {
-    // Monotonic PowerPC timebase offset from 2026-01-01 00:00:00 UTC (32-bit safe, no 64-bit div).
-    return 1767225600ULL + (timer_now() >> 24);
+    if (!g_rtc_read) {
+        g_rtc_boot_secs = hal::ieee1275::cuda_get_time();
+        g_rtc_boot_tb = timer_now();
+        g_rtc_read = true;
+    }
+    if (g_rtc_boot_secs == 0) return 0;
+    return g_rtc_boot_secs + abi::divmod_u64_u32(timer_now() - g_rtc_boot_tb,
+                                                 static_cast<uint32_t>(kPpcTimebaseHz), nullptr);
 }
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) { g_callbacks = callbacks; }

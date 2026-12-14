@@ -248,6 +248,59 @@ inline void probe_uninorth_virtio(hal::PhysAddr* blk_mmio_phys, hal::PhysAddr* n
     for (;;) {}
 }
 
+// CUDA GET_TIME (0x03): seconds since 1904-01-01 in a 7-byte reply; 0 if CUDA does not answer.
+inline uint64_t cuda_get_time() {
+    constexpr uintptr_t kB   = kCudaBase + 0x0000u;
+    constexpr uintptr_t kSr  = kCudaBase + 0x1400u;
+    constexpr uintptr_t kAcr = kCudaBase + 0x1600u;
+    constexpr uintptr_t kIfr = kCudaBase + 0x1A00u;
+    constexpr uint8_t kTreq  = 0x08u;
+    constexpr uint8_t kTip   = 0x20u;
+    constexpr uint8_t kTack  = 0x10u;
+    constexpr uint8_t kSrOut = 0x10u;
+    auto wait_sr = [] {
+        for (uint32_t i = 0; i < 2000000u; ++i) {
+            if (mmio_r8(kIfr) & 0x04u) return true;
+        }
+        return false;
+    };
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        (void)mmio_r8(kSr);
+        mmio_w8(kAcr, static_cast<uint8_t>(mmio_r8(kAcr) | kSrOut));
+        mmio_w8(kSr, 0x01u); // CUDA_PACKET
+        mmio_w8(kB, static_cast<uint8_t>(mmio_r8(kB) & ~kTip));
+        bool ok = wait_sr();
+        if (ok) {
+            mmio_w8(kSr, 0x03u);
+            mmio_w8(kB, static_cast<uint8_t>(mmio_r8(kB) ^ kTack));
+            ok = wait_sr();
+        }
+        mmio_w8(kAcr, static_cast<uint8_t>(mmio_r8(kAcr) & ~kSrOut));
+        (void)mmio_r8(kSr);
+        mmio_w8(kB, static_cast<uint8_t>(mmio_r8(kB) | kTip | kTack));
+        if (!ok || !wait_sr()) return 0;
+
+        // The end-of-send interrupt carries no data; asserting TIP clocks in the reply.
+        (void)mmio_r8(kSr);
+        mmio_w8(kB, static_cast<uint8_t>(mmio_r8(kB) & ~kTip));
+        uint8_t r[8]{};
+        uint32_t n = 0;
+        while (wait_sr()) {
+            const uint8_t v = mmio_r8(kSr);
+            if (n < sizeof(r)) r[n++] = v;
+            if (mmio_r8(kB) & kTreq) break; // TREQ negated: last byte
+            mmio_w8(kB, static_cast<uint8_t>(mmio_r8(kB) ^ kTack));
+        }
+        mmio_w8(kB, static_cast<uint8_t>(mmio_r8(kB) | kTip | kTack));
+        if (n >= 7 && r[0] == 0x01u && r[2] == 0x03u) {
+            const uint32_t t = (static_cast<uint32_t>(r[3]) << 24) | (static_cast<uint32_t>(r[4]) << 16) |
+                               (static_cast<uint32_t>(r[5]) << 8) | r[6];
+            return t > 2082844800u ? t - 2082844800u : 0;
+        }
+    }
+    return 0;
+}
+
 [[noreturn]] inline void shutdown() { cuda_command(0x0Au); }
 [[noreturn]] inline void reboot()   { cuda_command(0x11u); }
 #endif // defined(__powerpc__) || defined(__powerpc64__)

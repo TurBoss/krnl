@@ -5,6 +5,7 @@
 #include "abi/ring.h"
 #include "hal/hal.h"
 #include "../../common/boot_mods.h"
+#include "../../common/rtc.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -326,9 +327,11 @@ bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     return true;
 }
 
+// MACE ISA Dallas DS17287 (MC146818-compatible); register n sits at offset n * 0x100.
+constexpr uintptr_t kMaceRtcBase = static_cast<uintptr_t>(kKseg1Base + 0x1F3A0000ULL);
+
 uint64_t rtc_read_epoch() {
-    // SGI O2 IP32 epoch fallback + monotonic CP0 Count uptime seconds (50 MHz).
-    return 1767225600ULL + (timer_now() / 50000000ULL);
+    return hal::mc146818_unix_secs([](uint8_t reg) { return mmio_r8(kMaceRtcBase + static_cast<uintptr_t>(reg) * 0x100u); });
 }
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) { g_callbacks = callbacks; }
