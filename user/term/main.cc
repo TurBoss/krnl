@@ -711,7 +711,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (kfd >= 0) {
             for (size_t z = 0; z < 120; ++z) shm_buf[z] = 0;
             abi::Sqe krd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, 120, 0, 20);
-            krd.flags = abi::kSqeFlagShm;
+            krd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // 0 means no events, not a full buffer
             krd.aux[0] = static_cast<uint32_t>(shm_id);
             int32_t kn = abi::kErrAgain;
             while (kn == abi::kErrAgain) kn = usr::ring_call(ring, krd);
@@ -758,7 +758,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (!once_mode && sh_pid > 0 && pty_m >= 0) {
             shm_buf[512] = '\0';
             abi::Sqe mrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_m), 0, 240, 0, 28);
-            mrd.flags = abi::kSqeFlagShm;
+            mrd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // idle: 0, so the cursor keeps blinking
             mrd.aux[0] = static_cast<uint32_t>(shm_id);
             mrd.offset = 512;
             int32_t pn = abi::kErrAgain;
