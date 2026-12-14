@@ -696,6 +696,22 @@ struct GcnShaderProg {
         emit(w1);
     }
 
+    // DS_SWIZZLE_B32 (64-bit): quad-lane swizzle for dFdx / dFdy without LDS allocation
+    void ds_swizzle_b32(uint8_t vdst, uint8_t vsrc, uint16_t offset16) {
+        const uint32_t op_shift = (gen == GcnGen::kVi) ? 17u : 18u;
+        emit(0xD8000000u | (61u << op_shift) | static_cast<uint32_t>(offset16));
+        emit((static_cast<uint32_t>(vdst) << 24) | static_cast<uint32_t>(vsrc));
+    }
+
+    // MIMG load (64-bit): op=0 IMAGE_LOAD, 1 IMAGE_LOAD_MIP (unnormalized integer coords, no sampler)
+    void mimg_load_op(uint32_t op, uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr, uint8_t dmask = 0xFu) {
+        const uint32_t w0 = 0xF0000000u | ((op & 0x7Fu) << 18) | (1u << 12) /*UNRM*/ | ((dmask & 0xFu) << 8);
+        const uint32_t w1 = vaddr | (static_cast<uint32_t>(vdata) << 8) |
+                            (((srsrc_sgpr >> 2) & 0x1Fu) << 16);
+        emit(w0);
+        emit(w1);
+    }
+
     // MIMG (64-bit): op=32 IMAGE_SAMPLE, 36 IMAGE_SAMPLE_L, 37 IMAGE_SAMPLE_B
     void mimg_sample_op(uint32_t op, uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr,
                         uint8_t ssamp_sgpr, uint8_t dmask = 0xFu) {
@@ -772,7 +788,10 @@ struct GcnPipeShader {
     uint32_t cbuf_mask = 0u;  // bitmask of constant buffers [0..3] read
     uint32_t attrib_mask = 0u;// VS: bitmask of input attribute locations [0..15] read
     bool     uses_frag_coord = false;
+    bool     uses_front_face = false;
     bool     uses_instance_id = false;
+    bool     writes_point_size = false;
+    uint8_t  clip_dist_mask = 0u;
     bool     uses_kill = false;
     bool     writes_depth = false;
     bool     color0_all = false;

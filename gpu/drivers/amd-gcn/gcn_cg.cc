@@ -455,6 +455,100 @@ struct CgCtx {
                 return true;
             }
 
+            case S::Op::kDdx:
+            case S::Op::kDdy: {
+                if (is_vs()) return false;
+                uint8_t dst_v = 0;
+                if (!resolve_dst(ins.dst, &dst_v)) return false;
+                if (!load_src(ins.src[0], kVScr0, true)) return false;
+                const uint16_t lo_swz = (ins.op == S::Op::kDdx) ? 0x80A0u : 0x8044u;
+                const uint16_t hi_swz = (ins.op == S::Op::kDdx) ? 0x80F5u : 0x80EEu;
+                for (uint8_t c = 0u; c < 4u; ++c) {
+                    if (!((ins.dst.mask >> c) & 1u)) continue;
+                    const uint8_t sv = static_cast<uint8_t>(kVScr0 + c);
+                    const uint8_t v_lo = static_cast<uint8_t>(kVScr1 + c);
+                    const uint8_t v_hi = static_cast<uint8_t>(kVScr2 + c);
+                    p.ds_swizzle_b32(v_lo, sv, lo_swz);
+                    p.ds_swizzle_b32(v_hi, sv, hi_swz);
+                }
+                p.s_waitcnt(15u, 7u, 0u);
+                for (uint8_t c = 0u; c < 4u; ++c) {
+                    if (!((ins.dst.mask >> c) & 1u)) continue;
+                    p.v_sub_f32(static_cast<uint8_t>(kVTmp + c),
+                                static_cast<uint16_t>(256u + kVScr2 + c),
+                                static_cast<uint8_t>(kVScr1 + c));
+                }
+                store_dst(ins.dst, dst_v, kVTmp, true);
+                return true;
+            }
+
+            case S::Op::kIDiv:
+            case S::Op::kUDiv:
+            case S::Op::kIMod:
+            case S::Op::kUMod: {
+                uint8_t dst_v = 0;
+                if (!resolve_dst(ins.dst, &dst_v)) return false;
+                if (!load_src(ins.src[0], kVScr0, false)) return false;
+                if (!load_src(ins.src[1], kVScr1, false)) return false;
+                const bool is_signed = (ins.op == S::Op::kIDiv || ins.op == S::Op::kIMod);
+                const bool is_mod    = (ins.op == S::Op::kIMod || ins.op == S::Op::kUMod);
+                for (uint8_t c = 0u; c < 4u; ++c) {
+                    if (!((ins.dst.mask >> c) & 1u)) continue;
+                    const uint8_t va = static_cast<uint8_t>(kVScr0 + c);
+                    const uint8_t vb = static_cast<uint8_t>(kVScr1 + c);
+                    const uint8_t vq = static_cast<uint8_t>(kVTmp + c);
+                    const uint8_t v_ua = kVScr2;
+                    const uint8_t v_ub = static_cast<uint8_t>(kVScr2 + 1u);
+                    const uint8_t v_p  = static_cast<uint8_t>(kVScr2 + 2u);
+                    const uint8_t v_r  = static_cast<uint8_t>(kVScr2 + 3u);
+                    if (is_signed) {
+                        p.v_sub_i32(v_p, 128u, va);
+                        p.v_max_i32(v_ua, static_cast<uint16_t>(256u + va), v_p);
+                        p.v_sub_i32(v_p, 128u, vb);
+                        p.v_max_i32(v_ub, static_cast<uint16_t>(256u + vb), v_p);
+                    } else {
+                        p.v_mov_b32(v_ua, static_cast<uint16_t>(256u + va));
+                        p.v_mov_b32(v_ub, static_cast<uint16_t>(256u + vb));
+                    }
+                    // q = u32(f32(ua) * rcp(f32(ub)))
+                    p.v_cvt_f32_u32(v_p, static_cast<uint16_t>(256u + v_ub));
+                    p.v_rcp_f32(v_p, static_cast<uint16_t>(256u + v_p));
+                    p.v_cvt_f32_u32(v_r, static_cast<uint16_t>(256u + v_ua));
+                    p.v_mul_f32(v_r, static_cast<uint16_t>(256u + v_r), v_p);
+                    p.v_cvt_u32_f32(vq, static_cast<uint16_t>(256u + v_r));
+                    // Refine: p = q * ub; if (p > ua) { q -= 1; p -= ub; }
+                    p.v_mul_lo_u32(v_p, static_cast<uint16_t>(256u + vq), static_cast<uint16_t>(256u + v_ub));
+                    p.v_cmp_u32(4u /*GT*/, static_cast<uint16_t>(256u + v_p), v_ua);
+                    p.v_sub_i32(v_r, static_cast<uint16_t>(256u + vq), 129u /*1*/);
+                    p.v_cndmask_b32(vq, static_cast<uint16_t>(256u + vq), v_r);
+                    p.v_sub_i32(v_r, static_cast<uint16_t>(256u + v_p), v_ub);
+                    p.v_cndmask_b32(v_p, static_cast<uint16_t>(256u + v_p), v_r);
+                    // r = ua - p; if (r >= ub) { q += 1; r -= ub; }
+                    p.v_sub_i32(v_r, static_cast<uint16_t>(256u + v_ua), v_p);
+                    p.v_cmp_u32(6u /*GE*/, static_cast<uint16_t>(256u + v_r), v_ub);
+                    p.v_add_i32(v_p, 129u /*1*/, vq);
+                    p.v_cndmask_b32(vq, static_cast<uint16_t>(256u + vq), v_p);
+                    p.v_sub_i32(v_p, static_cast<uint16_t>(256u + v_r), v_ub);
+                    p.v_cndmask_b32(v_r, static_cast<uint16_t>(256u + v_r), v_p);
+                    if (is_mod) p.v_mov_b32(vq, static_cast<uint16_t>(256u + v_r));
+                    if (is_signed) {
+                        if (is_mod) {
+                            p.v_cmp_i32(1u /*LT*/, static_cast<uint16_t>(256u + va), 128u);
+                        } else {
+                            p.v_xor_b32(v_p, static_cast<uint16_t>(256u + va), vb);
+                            p.v_cmp_i32(1u /*LT*/, static_cast<uint16_t>(256u + v_p), 128u);
+                        }
+                        p.v_sub_i32(v_p, 128u, vq);
+                        p.v_cndmask_b32(vq, static_cast<uint16_t>(256u + vq), v_p);
+                    }
+                    // Div-by-zero -> 0 per IR spec
+                    p.v_cmp_u32(2u /*EQ*/, 128u, vb);
+                    p.v_cndmask_b32(vq, static_cast<uint16_t>(256u + vq), 128u);
+                }
+                store_dst(ins.dst, dst_v, kVTmp, false);
+                return true;
+            }
+
             case S::Op::kTex:
             case S::Op::kTxp:
             case S::Op::kTxl:
@@ -524,6 +618,60 @@ struct CgCtx {
                 } else {
                     p.mimg_sample(kVTmp, kVScr0, s_tdesc, s_sdesc, 0xFu);
                 }
+                p.s_waitcnt(0u, 7u, 15u);
+                store_dst(ins.dst, dst_v, kVTmp, true);
+                return true;
+            }
+
+            case S::Op::kTxf: {
+                const bool is_1d = (ins.target == S::TexTarget::k1D);
+                const bool is_2d = (ins.target == S::TexTarget::k2D);
+                const bool is_3d = (ins.target == S::TexTarget::k3D);
+                if ((!is_1d && !is_2d && !is_3d) || ins.unit >= kMaxPipeUnits) return false;
+                uint8_t dst_v = 0;
+                if (!resolve_dst(ins.dst, &dst_v)) return false;
+                if (!load_src(ins.src[0], kVScr0, false)) return false;
+                meta.tex_mask |= (1u << ins.unit);
+                const uint8_t sbase = is_vs() ? 4u : 0u;
+                const uint8_t dw_off = static_cast<uint8_t>(ins.unit * 12u);
+                p.s_load_dwords(3u, s_tdesc, sbase, dw_off);
+                p.s_waitcnt(15u, 7u, 0u);
+                if (ins.src[1].file != S::File::kNone) {
+                    if (!load_src(ins.src[1], kVScr1, false)) return false;
+                    const uint8_t ncoord = is_1d ? 1u : (is_3d ? 3u : 2u);
+                    p.v_mov_b32(static_cast<uint8_t>(kVScr0 + ncoord), static_cast<uint16_t>(256u + kVScr1));
+                    p.mimg_load_op(1u /*IMAGE_LOAD_MIP*/, kVTmp, kVScr0, s_tdesc, 0xFu);
+                } else {
+                    p.mimg_load_op(0u /*IMAGE_LOAD*/, kVTmp, kVScr0, s_tdesc, 0xFu);
+                }
+                p.s_waitcnt(0u, 7u, 15u);
+                store_dst(ins.dst, dst_v, kVTmp, false);
+                return true;
+            }
+
+            case S::Op::kTxd: {
+                if (ins.target != S::TexTarget::k2D || ins.unit >= kMaxPipeUnits) return false;
+                uint8_t dst_v = 0;
+                if (!resolve_dst(ins.dst, &dst_v)) return false;
+                if (!load_src(ins.src[0], kVScr0, false)) return false;
+                if (!load_src(ins.src[1], kVScr1, false)) return false;
+                if (!load_src(ins.src[2], kVScr2, false)) return false;
+                meta.tex_mask |= (1u << ins.unit);
+                const uint8_t sbase = is_vs() ? 4u : 0u;
+                const uint8_t dw_off = static_cast<uint8_t>(ins.unit * 12u);
+                p.s_load_dwords(3u, s_tdesc, sbase, dw_off);
+                p.s_load_dwords(2u, s_sdesc, sbase, static_cast<uint8_t>(dw_off + 8u));
+                p.s_waitcnt(15u, 7u, 0u);
+                // Pack (ddx.x, ddx.y, ddy.x, ddy.y, u, v) into kVScr1..kVScr1+5 (v12..v17)
+                // Save u, v in kVTmp+0..1 first
+                p.v_mov_b32(kVTmp, static_cast<uint16_t>(256u + kVScr0));
+                p.v_mov_b32(static_cast<uint8_t>(kVTmp + 1u), static_cast<uint16_t>(256u + kVScr0 + 1u));
+                // v12=ddx.x, v13=ddx.y (already in kVScr1+0..1), v14=ddy.x, v15=ddy.y, v16=u, v17=v
+                p.v_mov_b32(static_cast<uint8_t>(kVScr1 + 2u), static_cast<uint16_t>(256u + kVScr2));
+                p.v_mov_b32(static_cast<uint8_t>(kVScr1 + 3u), static_cast<uint16_t>(256u + kVScr2 + 1u));
+                p.v_mov_b32(kVScr2, static_cast<uint16_t>(256u + kVTmp));
+                p.v_mov_b32(static_cast<uint8_t>(kVScr2 + 1u), static_cast<uint16_t>(256u + kVTmp + 1u));
+                p.mimg_sample_op(34u /*IMAGE_SAMPLE_D*/, kVTmp, kVScr1, s_tdesc, s_sdesc, 0xFu);
                 p.s_waitcnt(0u, 7u, 15u);
                 store_dst(ins.dst, dst_v, kVTmp, true);
                 return true;
@@ -694,9 +842,10 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         ctx.s_lp_base = 36u;
         out_meta.num_sgprs = 60u;
 
-        // Check if FragCoord is used (affects SPI_PS_INPUT_ENA)
+        // Check if FragCoord / FrontFace are used (affects SPI_PS_INPUT_ENA)
         for (uint32_t i = 0u; i < n_in; ++i) {
             if (ir.inputs[i].sem == S::Sem::kFragCoord) out_meta.uses_frag_coord = true;
+            if (ir.inputs[i].sem == S::Sem::kFrontFace) out_meta.uses_front_face = true;
         }
 
         // Prologue: M0 = s6 (SPI prim_mask), WQM for texture derivatives
@@ -712,6 +861,16 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 for (uint8_t c = 0u; c < 4u; ++c) {
                     out_prog.v_mov_b32(static_cast<uint8_t>(vdst + c), static_cast<uint16_t>(256u + 2u + c));
                 }
+                continue;
+            }
+            if (in.sem == S::Sem::kFrontFace) {
+                // Hardware delivers FRONT_FACE right after POS_X/Y/Z/W (v6 if FragCoord, else v2)
+                const uint8_t ff_v = out_meta.uses_frag_coord ? 6u : 2u;
+                out_prog.v_cmp_u32(5u /*NE*/, 128u, ff_v);
+                out_prog.v_cndmask_b32(vdst, 128u, 193u /*-1 = true*/);
+                out_prog.v_mov_b32(static_cast<uint8_t>(vdst + 1u), 128u);
+                out_prog.v_mov_b32(static_cast<uint8_t>(vdst + 2u), 128u);
+                out_prog.v_mov_b32(static_cast<uint8_t>(vdst + 3u), 128u);
                 continue;
             }
             if (in.sem == S::Sem::kGeneric || in.sem == S::Sem::kColor ||
@@ -744,11 +903,19 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     // Epilogue: exports
     if (ir.stage == S::Stage::kVertex) {
         int32_t pos_idx = -1;
+        int32_t psize_idx = -1;
+        int32_t clip_idx[2] = {-1, -1};
         uint32_t param_count = 0u;
         for (uint32_t i = 0u; i < n_out; ++i) {
             const S::Io& o = ir.outputs[i];
             if (o.sem == S::Sem::kPosition) {
                 pos_idx = static_cast<int32_t>(i);
+            } else if (o.sem == S::Sem::kPointSize) {
+                psize_idx = static_cast<int32_t>(i);
+                out_meta.writes_point_size = true;
+            } else if (o.sem == S::Sem::kClipDist && o.index < 2u) {
+                clip_idx[o.index] = static_cast<int32_t>(i);
+                out_meta.clip_dist_mask |= static_cast<uint8_t>(0xFu << (o.index * 4u));
             } else if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor ||
                        o.sem == S::Sem::kTexCoord || o.sem == S::Sem::kFog) {
                 if (param_count >= 16u) return false;
@@ -763,6 +930,18 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         }
         if (pos_idx < 0) return false;
         out_meta.num_params = param_count;
+        if (psize_idx >= 0) {
+            const uint8_t vps = ctx.file_vgpr(S::File::kOutput, static_cast<uint32_t>(psize_idx));
+            out_prog.exp_out(13u /*POS1*/, vps, 0u, 0u, 0u, false, false, 0x1u, false);
+        }
+        for (uint32_t c = 0u; c < 2u; ++c) {
+            if (clip_idx[c] >= 0) {
+                const uint8_t vc = ctx.file_vgpr(S::File::kOutput, static_cast<uint32_t>(clip_idx[c]));
+                out_prog.exp_out(static_cast<uint8_t>(14u + c) /*POS2/3*/, vc,
+                                 static_cast<uint8_t>(vc + 1u), static_cast<uint8_t>(vc + 2u),
+                                 static_cast<uint8_t>(vc + 3u), false, false, 0xFu, false);
+            }
+        }
         const uint8_t vp = ctx.file_vgpr(S::File::kOutput, static_cast<uint32_t>(pos_idx));
         out_prog.exp_out(12u /*POS0*/, vp, static_cast<uint8_t>(vp + 1u),
                          static_cast<uint8_t>(vp + 2u), static_cast<uint8_t>(vp + 3u),

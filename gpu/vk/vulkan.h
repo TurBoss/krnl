@@ -39,6 +39,7 @@ struct VkDescriptorSetLayout_T;
 struct VkDescriptorPool_T;
 struct VkDescriptorSet_T;
 struct VkFence_T;
+struct VkSemaphore_T;
 struct VkSampler_T;
 struct VkImageView_T;
 struct VkFramebuffer_T;
@@ -61,6 +62,7 @@ using VkDescriptorSetLayout = VkDescriptorSetLayout_T*;
 using VkDescriptorPool      = VkDescriptorPool_T*;
 using VkDescriptorSet       = VkDescriptorSet_T*;
 using VkFence               = VkFence_T*;
+using VkSemaphore           = VkSemaphore_T*;
 using VkSampler             = VkSampler_T*;
 using VkImageView           = VkImageView_T*;
 using VkFramebuffer         = VkFramebuffer_T*;
@@ -105,6 +107,7 @@ enum VkStructureType : uint32_t {
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO                = 42,
     VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO                   = 43,
     VK_STRUCTURE_TYPE_FENCE_CREATE_INFO                        = 8,
+    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO                    = 9,
     VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO                   = 15,
     VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO                      = 31,
     VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO                  = 37,
@@ -123,6 +126,11 @@ enum VkBlendFactor : uint32_t {
     VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA = 7,
     VK_BLEND_FACTOR_DST_ALPHA           = 8,
     VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA = 9,
+    VK_BLEND_FACTOR_CONSTANT_COLOR      = 10,
+    VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR = 11,
+    VK_BLEND_FACTOR_CONSTANT_ALPHA      = 12,
+    VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA = 13,
+    VK_BLEND_FACTOR_SRC_ALPHA_SATURATE  = 14,
 };
 
 enum VkFilter : uint32_t {
@@ -131,13 +139,41 @@ enum VkFilter : uint32_t {
 };
 
 enum VkSamplerAddressMode : uint32_t {
-    VK_SAMPLER_ADDRESS_MODE_REPEAT          = 0,
-    VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT = 1,
-    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE   = 2,
+    VK_SAMPLER_ADDRESS_MODE_REPEAT               = 0,
+    VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT      = 1,
+    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE        = 2,
+    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER      = 3,
+    VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE = 4,
 };
 
 enum VkBlendOp : uint32_t {
-    VK_BLEND_OP_ADD = 0,
+    VK_BLEND_OP_ADD              = 0,
+    VK_BLEND_OP_SUBTRACT         = 1,
+    VK_BLEND_OP_REVERSE_SUBTRACT = 2,
+    VK_BLEND_OP_MIN              = 3,
+    VK_BLEND_OP_MAX              = 4,
+};
+
+enum VkPolygonMode : uint32_t {
+    VK_POLYGON_MODE_FILL  = 0,
+    VK_POLYGON_MODE_LINE  = 1,
+    VK_POLYGON_MODE_POINT = 2,
+};
+
+enum VkStencilOp : uint32_t {
+    VK_STENCIL_OP_KEEP                = 0,
+    VK_STENCIL_OP_ZERO                = 1,
+    VK_STENCIL_OP_REPLACE             = 2,
+    VK_STENCIL_OP_INCREMENT_AND_CLAMP = 3,
+    VK_STENCIL_OP_DECREMENT_AND_CLAMP = 4,
+    VK_STENCIL_OP_INVERT              = 5,
+    VK_STENCIL_OP_INCREMENT_AND_WRAP  = 6,
+    VK_STENCIL_OP_DECREMENT_AND_WRAP  = 7,
+};
+
+enum VkVertexInputRate : uint32_t {
+    VK_VERTEX_INPUT_RATE_VERTEX   = 0,
+    VK_VERTEX_INPUT_RATE_INSTANCE = 1,
 };
 
 enum VkIndexType : uint32_t {
@@ -146,30 +182,51 @@ enum VkIndexType : uint32_t {
 };
 
 enum VkDescriptorType : uint32_t {
+    VK_DESCRIPTOR_TYPE_SAMPLER                = 0,
     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER = 1,
+    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE          = 2,
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER         = 6,
 };
 
 enum VkFormat : uint32_t {
-    VK_FORMAT_UNDEFINED          = 0,
-    VK_FORMAT_B8G8R8A8_UNORM     = 44,
-    VK_FORMAT_R32G32_SFLOAT      = 103,
-    VK_FORMAT_R32G32B32_SFLOAT   = 106,
-    VK_FORMAT_R32G32B32A32_SFLOAT= 109,
-    VK_FORMAT_D16_UNORM          = 124,
+    VK_FORMAT_UNDEFINED           = 0,
+    VK_FORMAT_R5G6B5_UNORM_PACK16 = 4,
+    VK_FORMAT_R8_UNORM            = 9,
+    VK_FORMAT_R8G8_UNORM          = 16,
+    VK_FORMAT_R8G8B8A8_UNORM      = 37,
+    VK_FORMAT_R8G8B8A8_SNORM      = 38,
+    VK_FORMAT_R8G8B8A8_UINT       = 41,
+    VK_FORMAT_R8G8B8A8_SINT       = 42,
+    VK_FORMAT_B8G8R8A8_UNORM      = 44,
+    VK_FORMAT_A2B10G10R10_UNORM_PACK32 = 64,
+    VK_FORMAT_R16_SFLOAT          = 76,
+    VK_FORMAT_R16G16_SFLOAT       = 83,
+    VK_FORMAT_R16G16B16A16_SFLOAT = 97,
+    VK_FORMAT_R32_UINT            = 98,
+    VK_FORMAT_R32_SINT            = 99,
+    VK_FORMAT_R32_SFLOAT          = 100,
+    VK_FORMAT_R32G32_SFLOAT       = 103,
+    VK_FORMAT_R32G32B32_SFLOAT    = 106,
+    VK_FORMAT_R32G32B32A32_SFLOAT = 109,
+    VK_FORMAT_D16_UNORM           = 124,
+    VK_FORMAT_D32_SFLOAT          = 126,
+    VK_FORMAT_D24_UNORM_S8_UINT   = 129,
 };
 
 enum VkPrimitiveTopology : uint32_t {
     VK_PRIMITIVE_TOPOLOGY_POINT_LIST     = 0,
     VK_PRIMITIVE_TOPOLOGY_LINE_LIST      = 1,
+    VK_PRIMITIVE_TOPOLOGY_LINE_STRIP     = 2,
     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST  = 3,
     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP = 4,
     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN   = 5,
 };
 
 enum VkCullModeFlagBits : uint32_t {
-    VK_CULL_MODE_NONE      = 0,
-    VK_CULL_MODE_FRONT_BIT = 1,
-    VK_CULL_MODE_BACK_BIT  = 2,
+    VK_CULL_MODE_NONE           = 0,
+    VK_CULL_MODE_FRONT_BIT      = 1,
+    VK_CULL_MODE_BACK_BIT       = 2,
+    VK_CULL_MODE_FRONT_AND_BACK = 3,
 };
 
 enum VkFrontFace : uint32_t {
@@ -198,14 +255,19 @@ enum VkPipelineBindPoint : uint32_t {
 };
 
 enum VkBufferUsageFlagBits : uint32_t {
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT  = 0x00000001u,
-    VK_BUFFER_USAGE_INDEX_BUFFER_BIT  = 0x00000040u,
-    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT = 0x00000080u,
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT   = 0x00000001u,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT   = 0x00000002u,
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT = 0x00000010u,
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT   = 0x00000040u,
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT  = 0x00000080u,
 };
 
 enum VkImageUsageFlagBits : uint32_t {
-    VK_IMAGE_USAGE_TRANSFER_DST_BIT = 0x00000002u,
-    VK_IMAGE_USAGE_SAMPLED_BIT      = 0x00000004u,
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT             = 0x00000001u,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT             = 0x00000002u,
+    VK_IMAGE_USAGE_SAMPLED_BIT                  = 0x00000004u,
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT         = 0x00000010u,
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT = 0x00000020u,
 };
 
 enum VkSubpassContents : uint32_t {
@@ -328,9 +390,21 @@ struct VkPipelineShaderStageCreateInfo {
     const char*           pName;
 };
 
+struct VkBufferCopy {
+    VkDeviceSize srcOffset = 0;
+    VkDeviceSize dstOffset = 0;
+    VkDeviceSize size = 0;
+};
+
+struct VkImageBlit {
+    int32_t srcOffsets[2][2]{}; // [0]=(x0,y0), [1]=(x1,y1)
+    int32_t dstOffsets[2][2]{};
+};
+
 struct VkVertexInputBindingDescription {
-    uint32_t binding;
-    uint32_t stride;
+    uint32_t          binding;
+    uint32_t          stride;
+    VkVertexInputRate inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 };
 
 struct VkVertexInputAttributeDescription {
@@ -353,6 +427,7 @@ struct VkPipelineInputAssemblyStateCreateInfo {
     VkStructureType     sType;
     const void*         pNext;
     VkPrimitiveTopology topology;
+    VkBool32            primitiveRestartEnable = VK_FALSE;
 };
 
 struct VkPipelineRasterizationStateCreateInfo {
@@ -360,14 +435,34 @@ struct VkPipelineRasterizationStateCreateInfo {
     const void*     pNext;
     VkFlags         cullMode;
     VkFrontFace     frontFace;
+    VkPolygonMode   polygonMode = VK_POLYGON_MODE_FILL;
+    VkBool32        depthClampEnable = VK_FALSE;
+    VkBool32        depthBiasEnable = VK_FALSE;
+    float           depthBiasConstantFactor = 0.0f;
+    float           depthBiasClamp = 0.0f;
+    float           depthBiasSlopeFactor = 0.0f;
+    float           lineWidth = 1.0f;
+};
+
+struct VkStencilOpState {
+    VkStencilOp failOp = VK_STENCIL_OP_KEEP;
+    VkStencilOp passOp = VK_STENCIL_OP_KEEP;
+    VkStencilOp depthFailOp = VK_STENCIL_OP_KEEP;
+    VkCompareOp compareOp = VK_COMPARE_OP_ALWAYS;
+    uint32_t    compareMask = 0xFFu;
+    uint32_t    writeMask = 0xFFu;
+    uint32_t    reference = 0u;
 };
 
 struct VkPipelineDepthStencilStateCreateInfo {
-    VkStructureType sType;
-    const void*     pNext;
-    VkBool32        depthTestEnable;
-    VkBool32        depthWriteEnable;
-    VkCompareOp     depthCompareOp;
+    VkStructureType  sType;
+    const void*      pNext;
+    VkBool32         depthTestEnable;
+    VkBool32         depthWriteEnable;
+    VkCompareOp      depthCompareOp;
+    VkBool32         stencilTestEnable = VK_FALSE;
+    VkStencilOpState front{};
+    VkStencilOpState back{};
 };
 
 struct VkPipelineColorBlendAttachmentState {
@@ -376,6 +471,9 @@ struct VkPipelineColorBlendAttachmentState {
     VkBlendFactor dstColorBlendFactor;
     VkBlendOp     colorBlendOp;
     VkFlags       colorWriteMask = 0xFu;
+    VkBlendFactor srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    VkBlendFactor dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    VkBlendOp     alphaBlendOp = VK_BLEND_OP_ADD;
 };
 
 struct VkPipelineColorBlendStateCreateInfo {
@@ -383,6 +481,7 @@ struct VkPipelineColorBlendStateCreateInfo {
     const void*                                pNext;
     uint32_t                                   attachmentCount;
     const VkPipelineColorBlendAttachmentState* pAttachments;
+    float                                      blendConstants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct VkDescriptorSetLayoutCreateInfo {
@@ -405,6 +504,12 @@ struct VkDescriptorSetAllocateInfo {
     const VkDescriptorSetLayout* pSetLayouts;
 };
 
+struct VkDescriptorBufferInfo {
+    VkBuffer     buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize range = 0;
+};
+
 struct VkDescriptorImageInfo {
     VkImage   image;
     VkSampler sampler = VK_NULL_HANDLE;
@@ -417,6 +522,9 @@ struct VkSamplerCreateInfo {
     VkFilter             minFilter;
     VkSamplerAddressMode addressModeU;
     VkSamplerAddressMode addressModeV;
+    VkSamplerAddressMode addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    VkBool32             compareEnable = VK_FALSE;
+    VkCompareOp          compareOp = VK_COMPARE_OP_NEVER;
 };
 
 struct VkImageViewCreateInfo {
@@ -437,12 +545,19 @@ struct VkFramebufferCreateInfo {
 };
 
 struct VkWriteDescriptorSet {
-    VkStructureType              sType;
-    const void*                  pNext;
-    VkDescriptorSet              dstSet;
-    uint32_t                     dstBinding;
-    VkDescriptorType             descriptorType;
-    const VkDescriptorImageInfo* pImageInfo;
+    VkStructureType               sType;
+    const void*                   pNext;
+    VkDescriptorSet               dstSet;
+    uint32_t                      dstBinding;
+    VkDescriptorType              descriptorType;
+    const VkDescriptorImageInfo*  pImageInfo = nullptr;
+    const VkDescriptorBufferInfo* pBufferInfo = nullptr;
+};
+
+struct VkSemaphoreCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
 };
 
 struct VkFenceCreateInfo {
@@ -570,6 +685,9 @@ VkResult vkCreateFence(VkDevice device, const VkFenceCreateInfo* pCreateInfo, Vk
 void     vkDestroyFence(VkDevice device, VkFence fence);
 VkResult vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout);
 VkResult vkResetFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences);
+VkResult vkCreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo* pCreateInfo, VkSemaphore* pSemaphore);
+void     vkDestroySemaphore(VkDevice device, VkSemaphore semaphore);
+VkResult vkQueueWaitIdle(VkQueue queue);
 
 // Command Buffers & Queue Submission
 VkResult vkCreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo, VkCommandPool* pPool);
@@ -589,8 +707,16 @@ void     vkCmdPushConstants(VkCommandBuffer cmdBuf, VkPipelineLayout layout, VkF
 void     vkCmdBindVertexBuffers(VkCommandBuffer cmdBuf, uint32_t firstBinding, uint32_t bindingCount,
                                 const VkBuffer* pBuffers, const VkDeviceSize* pOffsets);
 void     vkCmdBindIndexBuffer(VkCommandBuffer cmdBuf, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType);
+void     vkCmdCopyBuffer(VkCommandBuffer cmdBuf, VkBuffer srcBuffer, VkBuffer dstBuffer,
+                         uint32_t regionCount, const VkBufferCopy* pRegions);
 void     vkCmdCopyBufferToImage(VkCommandBuffer cmdBuf, VkBuffer srcBuffer, VkImage dstImage,
                                 uint32_t regionCount, const VkBufferImageCopy* pRegions);
+void     vkCmdBlitImage(VkCommandBuffer cmdBuf, VkImage srcImage, VkImage dstImage,
+                        uint32_t regionCount, const VkImageBlit* pRegions, VkFilter filter);
+void     vkCmdPipelineBarrier(VkCommandBuffer cmdBuf, VkFlags srcStageMask, VkFlags dstStageMask);
+void     vkFreeCommandBuffers(VkDevice device, VkCommandPool commandPool, uint32_t commandBufferCount,
+                              const VkCommandBuffer* pCommandBuffers);
+VkResult vkResetCommandBuffer(VkCommandBuffer cmdBuf, VkFlags flags);
 void     vkCmdDraw(VkCommandBuffer cmdBuf, uint32_t vertexCount, uint32_t instanceCount,
                    uint32_t firstVertex, uint32_t firstInstance);
 void     vkCmdDrawIndexed(VkCommandBuffer cmdBuf, uint32_t indexCount, uint32_t instanceCount,

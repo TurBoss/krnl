@@ -339,11 +339,11 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     (void)map_prim(dr.prim, &prim_ok);
     if (!prim_ok) return false;
     if (dr.indexed && (st.ib.index_bytes != 2u && st.ib.index_bytes != 4u)) return false;
-    if (st.rs.clip_mask != 0u) return false;
     if (st.ncolor > kPipeMaxTargets) return false;
 
     const GcnPipeShader* vs = gcn_sh(st.vs);
     const GcnPipeShader* fs = gcn_sh(st.fs);
+    if ((st.rs.clip_mask & ~uint32_t(vs->clip_dist_mask)) != 0u) return false;
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         if (!st.color[i].valid()) continue;
         const CbFmtDesc cf = map_cb_fmt(st.color[i].fmt);
@@ -749,10 +749,18 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // 7. SPI Varying Routing (VS exports -> FS inputs)
     const uint32_t vs_ec = (vs->num_params > 0u) ? (vs->num_params - 1u) : 0u;
     pm4_set_context_reg(emit, kCtxSpiVsOutConfig, vs_ec << 1);
-    pm4_set_context_reg(emit, kCtxSpiShaderPosFormat, 4u); // POS0 = 4 components
+    const uint32_t pos_fmt = 4u |
+                             (vs->writes_point_size ? (4u << 4) : 0u) |
+                             ((vs->clip_dist_mask & 0x0Fu) ? (4u << 8) : 0u) |
+                             ((vs->clip_dist_mask & 0xF0u) ? (4u << 12) : 0u);
+    pm4_set_context_reg(emit, kCtxSpiShaderPosFormat, pos_fmt);
+    const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) |
+                                 (vs->writes_point_size ? (1u << 16) : 0u);
+    pm4_set_context_reg(emit, kCtxPaClVsOutCntl, vs_out_cntl);
     pm4_set_context_reg(emit, kCtxSpiPsInControl, fs->num_params & 0x3Fu);
     const uint32_t ps_in_ena = (1u << 1) | // PERSP_CENTER_ENA (v0, v1)
-                               (fs->uses_frag_coord ? (0xFu << 8) : 0u); // POS_X/Y/Z/W_FLOAT_ENA (v2..v5)
+                               (fs->uses_frag_coord ? (0xFu << 8) : 0u) |  // POS_X/Y/Z/W_FLOAT_ENA (v2..v5)
+                               (fs->uses_front_face ? (1u << 12) : 0u);    // FRONT_FACE_ENA (v6 or v2)
     pm4_set_context_reg(emit, kCtxSpiPsInputEna, ps_in_ena);
     pm4_set_context_reg(emit, kCtxSpiPsInputAddr, ps_in_ena);
     for (uint32_t k = 0u; k < fs->num_params; ++k) {
