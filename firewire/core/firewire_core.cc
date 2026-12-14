@@ -68,9 +68,11 @@ bool async_xact(FwHost* host, uint8_t generation, uint16_t dest_id, uint8_t spee
             return false;
         }
 
-        // Split transaction: wait for matching ARResp
-        for (uint32_t poll = 0u; poll < 500u; ++poll) {
-            if (host->get_generation && host->get_generation(host) != generation) return false;
+        // Split transaction: short active poll spin before sleeping on wait_event.
+        for (uint32_t poll = 0u; poll < 564u; ++poll) {
+            if ((poll & 0x3Fu) == 0u && host->get_generation && host->get_generation(host) != generation) {
+                return false;
+            }
             if (host->poll_ar_req) (void)host->poll_ar_req(host);
 
             FwAsyncResp resp{};
@@ -87,7 +89,7 @@ bool async_xact(FwHost* host, uint8_t generation, uint16_t dest_id, uint8_t spee
                 }
                 continue;
             }
-            if (host->wait_event) host->wait_event(host, 1u);
+            if (poll >= 64u && host->wait_event) host->wait_event(host, 1u);
         }
     }
     return false;

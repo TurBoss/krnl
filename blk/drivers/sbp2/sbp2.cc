@@ -15,15 +15,36 @@ inline uint64_t dma_pa_of(const Sbp2Hba* hba, const void* ptr) {
         reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(hba->dma));
 }
 
-// Compute SBP-2 Command Block ORB max_payload field: 2^(max_payload + 2) bytes.
-uint8_t compute_max_payload(uint8_t speed, uint8_t max_rec) {
-    uint8_t spd_cap = static_cast<uint8_t>(speed + 7u); // S100=7 (512B), S200=8 (1KB), S400=9 (2KB)
-    if (spd_cap > 9u) spd_cap = 9u;
-    if (max_rec >= 2u) {
-        const uint8_t rec_cap = static_cast<uint8_t>(max_rec - 1u);
-        if (rec_cap < spd_cap) spd_cap = rec_cap;
+void clear_status_queue(Sbp2Hba* hba) {
+    hba->status_head  = 0u;
+    hba->status_tail  = 0u;
+    hba->status_count = 0u;
+}
+
+bool pop_matching_status(Sbp2Hba* hba, uint64_t orb_pa, StatusBlock* out_sb) {
+    const uint64_t want = orb_pa & 0x0000FFFFFFFFFFFFULL;
+    for (uint32_t i = 0u; i < hba->status_count; ++i) {
+        const uint32_t idx = (hba->status_head + i) % kOrbRingSize;
+        const StatusBlock& sb = hba->status_queue[idx];
+        const bool match = (sb.src != 0u) || (want == 0u) ||
+                           ((sb.orb_offset & 0x0000FFFFFFFFFFFFULL) == want);
+        if (!match) continue;
+
+        if (out_sb) *out_sb = sb;
+        if (i == 0u) {
+            hba->status_head = (hba->status_head + 1u) % kOrbRingSize;
+        } else {
+            for (uint32_t j = i; j + 1u < hba->status_count; ++j) {
+                const uint32_t dst = (hba->status_head + j) % kOrbRingSize;
+                const uint32_t src = (hba->status_head + j + 1u) % kOrbRingSize;
+                hba->status_queue[dst] = hba->status_queue[src];
+            }
+            hba->status_tail = (hba->status_head + hba->status_count - 1u) % kOrbRingSize;
+        }
+        --hba->status_count;
+        return true;
     }
-    return spd_cap;
+    return false;
 }
 
 void sbp2_status_fifo_cb(void* ctx, uint16_t /*src_node_id*/, uint64_t /*dest_offset*/,
@@ -32,24 +53,28 @@ void sbp2_status_fifo_cb(void* ctx, uint16_t /*src_node_id*/, uint64_t /*dest_of
     StatusBlock sb{};
     if (!parse_status_block(data, len, &sb)) return;
 
-    // Accept status matching the expected ORB offset (or unsolicited if no specific ORB)
-    if (sb.src == 0u && hba->expect_orb_offset != 0u &&
-        (sb.orb_offset & 0x0000FFFFFFFFFFFFULL) != (hba->expect_orb_offset & 0x0000FFFFFFFFFFFFULL)) {
-        return;
+    if (hba->status_count == kOrbRingSize) {
+        hba->status_head = (hba->status_head + 1u) % kOrbRingSize;
+        --hba->status_count;
     }
-    hba->last_status = sb;
-    hba->status_received = true;
+    hba->status_queue[hba->status_tail] = sb;
+    hba->status_tail = (hba->status_tail + 1u) % kOrbRingSize;
+    ++hba->status_count;
 }
 
 bool wait_for_status(Sbp2Hba* hba, uint64_t orb_pa, StatusBlock* out_sb) {
-    hba->expect_orb_offset = orb_pa;
-    for (uint32_t tries = 0u; tries < 500u; ++tries) {
+    if (pop_matching_status(hba, orb_pa, out_sb)) return true;
+
+    // Short active poll spin before sleeping so fast SSDs/bridges complete in microseconds.
+    for (uint32_t spin = 0u; spin < 256u; ++spin) {
         if (hba->host->poll_ar_req) (void)hba->host->poll_ar_req(hba->host);
-        if (hba->status_received) {
-            if (out_sb) *out_sb = hba->last_status;
-            return true;
-        }
+        if (pop_matching_status(hba, orb_pa, out_sb)) return true;
+    }
+
+    for (uint32_t tries = 0u; tries < 500u; ++tries) {
         if (hba->host->wait_event) hba->host->wait_event(hba->host, 2u);
+        if (hba->host->poll_ar_req) (void)hba->host->poll_ar_req(hba->host);
+        if (pop_matching_status(hba, orb_pa, out_sb)) return true;
     }
     return false;
 }
@@ -60,12 +85,18 @@ bool write_orb_pointer(Sbp2Hba* hba, const Sbp2Target* tgt, uint64_t csr_addr, u
     uint8_t raw[8]{};
     abi::wr_be64(raw, ptr);
     return firewire::write_block(hba->host, tgt->generation, tgt->node_id, tgt->speed,
-                           csr_addr, raw, sizeof(raw));
+                                 csr_addr, raw, sizeof(raw));
 }
 
-bool sbp2_agent_reset(Sbp2Hba* hba, const Sbp2Target* tgt) {
+bool ring_doorbell(Sbp2Hba* hba, const Sbp2Target* tgt) {
     return firewire::write_quadlet(hba->host, tgt->generation, tgt->node_id, tgt->speed,
-                             tgt->cmd_agent_addr + abi::kSbp2RegAgentReset, 0u);
+                                   tgt->cmd_agent_addr + abi::kSbp2RegDoorbell, 0u);
+}
+
+bool sbp2_agent_reset(Sbp2Hba* hba, Sbp2Target* tgt) {
+    tgt->agent_active = false;
+    return firewire::write_quadlet(hba->host, tgt->generation, tgt->node_id, tgt->speed,
+                                   tgt->cmd_agent_addr + abi::kSbp2RegAgentReset, 0u);
 }
 
 bool sbp2_ensure_online(Sbp2Hba* hba, Sbp2Target* tgt) {
@@ -73,8 +104,9 @@ bool sbp2_ensure_online(Sbp2Hba* hba, Sbp2Target* tgt) {
     const uint8_t cur_gen = hba->host->get_generation(hba->host);
     if (tgt->logged_in && tgt->generation == cur_gen) return true;
 
-    // Bus generation changed: attempt RECONNECT first, then fall back to fresh LOGIN
-    tgt->generation = cur_gen;
+    // Bus generation changed: reset fetch-agent chaining state, attempt RECONNECT, else LOGIN.
+    tgt->generation   = cur_gen;
+    tgt->agent_active = false;
     if (tgt->logged_in) {
         if (sbp2_mgmt_orb(hba, tgt, abi::kSbp2FuncReconnect)) {
             (void)sbp2_agent_reset(hba, tgt);
@@ -85,20 +117,21 @@ bool sbp2_ensure_online(Sbp2Hba* hba, Sbp2Target* tgt) {
     return sbp2_mgmt_orb(hba, tgt, abi::kSbp2FuncLogin);
 }
 
-bool sbp2_exec_cdb_sg(scsi::ScsiHba* scsi_hba, abi::IoRing& /*ring*/,
-                      uint8_t target, uint8_t /*lun*/,
-                      const uint8_t* cdb, uint8_t cdb_len, scsi::ScsiDir dir,
-                      const SgSeg* segs, size_t seg_count, uint8_t* out_status) {
-    auto* hba = reinterpret_cast<Sbp2Hba*>(scsi_hba);
-    if (out_status) *out_status = 0xFFu;
-    if (!hba || !hba->host || !hba->dma || !cdb || cdb_len == 0u || cdb_len > 12u) return false;
-    if (target >= hba->target_count) return false;
+uint32_t alloc_orb_slot(Sbp2Hba* hba, const Sbp2Target* tgt, uint8_t target_idx) {
+    uint32_t slot = hba->next_orb_idx++ % kOrbRingSize;
+    if (tgt->agent_active && slot == tgt->last_orb_idx) {
+        slot = hba->next_orb_idx++ % kOrbRingSize;
+    }
+    hba->orb_owner[slot] = target_idx;
+    return slot;
+}
 
-    Sbp2Target* tgt = &hba->targets[target];
-    if (!sbp2_ensure_online(hba, tgt)) return false;
+bool fill_cmd_orb(Sbp2Hba* hba, const Sbp2Target* tgt, uint16_t local_id, uint32_t slot,
+                  const uint8_t* cdb, uint8_t cdb_len, scsi::ScsiDir dir,
+                  const SgSeg* segs, size_t seg_count) {
+    if (!cdb || cdb_len == 0u || cdb_len > 12u) return false;
 
-    const uint16_t local_id = hba->host->get_node_id(hba->host);
-    CmdOrb& orb = hba->dma->cmd_orb;
+    CmdOrb& orb = hba->dma->cmd_orbs[slot];
     orb = CmdOrb{};
     orb.next_orb = abi::cpu_to_be64(abi::kSbp2NullOrbPtr);
 
@@ -107,30 +140,65 @@ bool sbp2_exec_cdb_sg(scsi::ScsiHba* scsi_hba, abi::IoRing& /*ring*/,
     uint64_t desc_addr = 0u;
 
     if (dir != scsi::ScsiDir::kNone && segs && seg_count > 0u) {
-        if (seg_count == 1u && segs[0].byte_len > 0u && segs[0].byte_len <= 65535u) {
-            // Direct single-buffer DMA transfer
-            desc_addr = abi::fw_make_addr(local_id, segs[0].phys_addr);
-            data_size_field = segs[0].byte_len;
+        // Check if all non-empty segments coalesce into a single contiguous range <= 65535 B.
+        uint64_t contig_pa = 0u, contig_len = 0u;
+        bool single_contig = true;
+        for (size_t i = 0u; i < seg_count; ++i) {
+            if (segs[i].byte_len == 0u) continue;
+            if (contig_len == 0u) {
+                contig_pa  = segs[i].phys_addr;
+                contig_len = segs[i].byte_len;
+            } else if (segs[i].phys_addr == contig_pa + contig_len) {
+                contig_len += segs[i].byte_len;
+            } else {
+                single_contig = false;
+                break;
+            }
+        }
+
+        if (single_contig && contig_len > 0u && contig_len <= 65535u) {
+            // Direct single-buffer DMA transfer (avoids target page-table fetch overhead).
+            desc_addr = abi::fw_make_addr(local_id, contig_pa);
+            data_size_field = static_cast<uint32_t>(contig_len);
             use_pt = false;
         } else {
-            // Unrestricted SBP-2 page table (page_size = 0)
+            // Unrestricted SBP-2 page table (page_size = 0) with contiguous segment coalescing.
+            PageTableEntry* pt = hba->dma->page_tables[slot];
             size_t pt_count = 0u;
-            for (size_t i = 0u; i < seg_count; ++i) {
-                uint64_t pa  = segs[i].phys_addr;
-                uint32_t rem = segs[i].byte_len;
-                while (rem > 0u) {
-                    if (pt_count >= kMaxPageEntries) return false;
-                    const uint32_t chunk = (rem > 65024u) ? 65024u : rem;
-                    PageTableEntry& e = hba->dma->page_table[pt_count++];
+            uint64_t run_pa = 0u, run_len = 0u;
+
+            auto flush_run = [&]() -> bool {
+                while (run_len > 0u) {
+                    if (pt_count >= kMaxPageEntriesPerOrb) return false;
+                    const uint32_t chunk = (run_len > kMaxSbp2SegBytes)
+                                               ? kMaxSbp2SegBytes
+                                               : static_cast<uint32_t>(run_len);
+                    PageTableEntry& e = pt[pt_count++];
                     e.segment_length  = abi::cpu_to_be16(static_cast<uint16_t>(chunk));
-                    e.segment_base_hi = abi::cpu_to_be16(static_cast<uint16_t>((pa >> 32) & 0xFFFFu));
-                    e.segment_base_lo = abi::cpu_to_be32(static_cast<uint32_t>(pa & 0xFFFFFFFFu));
-                    pa  += chunk;
-                    rem -= chunk;
+                    e.segment_base_hi = abi::cpu_to_be16(static_cast<uint16_t>((run_pa >> 32) & 0xFFFFu));
+                    e.segment_base_lo = abi::cpu_to_be32(static_cast<uint32_t>(run_pa & 0xFFFFFFFFu));
+                    run_pa  += chunk;
+                    run_len -= chunk;
+                }
+                return true;
+            };
+
+            for (size_t i = 0u; i < seg_count; ++i) {
+                if (segs[i].byte_len == 0u) continue;
+                if (run_len == 0u) {
+                    run_pa  = segs[i].phys_addr;
+                    run_len = segs[i].byte_len;
+                } else if (segs[i].phys_addr == run_pa + run_len) {
+                    run_len += segs[i].byte_len;
+                } else {
+                    if (!flush_run()) return false;
+                    run_pa  = segs[i].phys_addr;
+                    run_len = segs[i].byte_len;
                 }
             }
-            if (pt_count == 0u) return false;
-            desc_addr = abi::fw_make_addr(local_id, dma_pa_of(hba, hba->dma->page_table));
+            if (!flush_run() || pt_count == 0u) return false;
+
+            desc_addr = abi::fw_make_addr(local_id, dma_pa_of(hba, pt));
             data_size_field = static_cast<uint32_t>(pt_count);
             use_pt = true;
         }
@@ -150,34 +218,28 @@ bool sbp2_exec_cdb_sg(scsi::ScsiHba* scsi_hba, abi::IoRing& /*ring*/,
 
     orb.data_descriptor = abi::cpu_to_be64(desc_addr);
     orb.control         = abi::cpu_to_be32(ctrl);
-    for (uint8_t i = 0u; i < cdb_len; ++i) orb.cdb[i] = cdb[i];
-    firewire::fw_mb();
+    __builtin_memcpy(orb.cdb, cdb, cdb_len);
+    return true;
+}
 
-    const uint64_t orb_pa = dma_pa_of(hba, &hba->dma->cmd_orb);
-    hba->status_received = false;
-    hba->expect_orb_offset = orb_pa;
+bool sbp2_exec_cdb_sg(scsi::ScsiHba* scsi_hba, abi::IoRing& /*ring*/,
+                      uint8_t target, uint8_t /*lun*/,
+                      const uint8_t* cdb, uint8_t cdb_len, scsi::ScsiDir dir,
+                      const SgSeg* segs, size_t seg_count, uint8_t* out_status) {
+    auto* hba = reinterpret_cast<Sbp2Hba*>(scsi_hba);
+    if (out_status) *out_status = 0xFFu;
+    if (!hba) return false;
 
-    if (!write_orb_pointer(hba, tgt, tgt->cmd_agent_addr + abi::kSbp2RegOrbPointer, orb_pa)) {
-        return false;
-    }
+    Sbp2CmdReq req{};
+    req.cdb       = cdb;
+    req.cdb_len   = cdb_len;
+    req.dir       = dir;
+    req.segs      = segs;
+    req.seg_count = seg_count;
 
-    StatusBlock sb{};
-    if (!wait_for_status(hba, orb_pa, &sb)) {
-        (void)sbp2_agent_reset(hba, tgt);
-        return false;
-    }
-
-    if (sb.dead) {
-        (void)sbp2_agent_reset(hba, tgt);
-    }
-
-    if (sb.resp != abi::kSbp2RespRequestComplete) {
-        if (out_status) *out_status = 0xFFu;
-        return false;
-    }
-
-    if (out_status) *out_status = sb.scsi_status;
-    return sb.sbp_status == abi::kSbp2StatusOk && sb.scsi_status == scsi::kScsiStatusGood;
+    const bool ok = sbp2_submit_batch(hba, target, &req, 1u);
+    if (out_status) *out_status = req.scsi_status;
+    return ok && req.ok;
 }
 
 bool sbp2_exec_cdb(scsi::ScsiHba* scsi_hba, abi::IoRing& ring,
@@ -188,8 +250,7 @@ bool sbp2_exec_cdb(scsi::ScsiHba* scsi_hba, abi::IoRing& ring,
     if (!hba || !hba->dma || buf_len > sizeof(hba->dma->bounce_buf)) return false;
 
     if (dir == scsi::ScsiDir::kOut && buf && buf_len > 0u) {
-        const auto* src = static_cast<const uint8_t*>(buf);
-        for (uint32_t i = 0u; i < buf_len; ++i) hba->dma->bounce_buf[i] = src[i];
+        __builtin_memcpy(hba->dma->bounce_buf, buf, buf_len);
         firewire::fw_mb();
     }
 
@@ -205,14 +266,24 @@ bool sbp2_exec_cdb(scsi::ScsiHba* scsi_hba, abi::IoRing& ring,
 
     if (dir == scsi::ScsiDir::kIn && buf && buf_len > 0u) {
         firewire::fw_mb();
-        auto* dst = static_cast<uint8_t*>(buf);
-        const auto* src = reinterpret_cast<const volatile uint8_t*>(hba->dma->bounce_buf);
-        for (uint32_t i = 0u; i < buf_len; ++i) dst[i] = src[i];
+        __builtin_memcpy(buf, hba->dma->bounce_buf, buf_len);
     }
     return true;
 }
 
 } // namespace
+
+// Compute SBP-2 Command Block ORB max_payload field: 2^(max_payload + 2) bytes.
+// Caps: S100=7 (512 B), S200=8 (1024 B), S400=9 (2048 B), S800=10 (4096 B).
+uint8_t compute_max_payload(uint8_t speed, uint8_t max_rec) {
+    uint8_t spd_cap = static_cast<uint8_t>(speed + 7u);
+    if (spd_cap > 10u) spd_cap = 10u;
+    if (max_rec >= 2u) {
+        const uint8_t rec_cap = static_cast<uint8_t>(max_rec - 1u);
+        if (rec_cap < spd_cap) spd_cap = rec_cap;
+    }
+    return spd_cap;
+}
 
 bool parse_status_block(const uint8_t* raw, uint32_t len, StatusBlock* out) {
     if (!raw || !out || len < 8u) return false;
@@ -243,6 +314,105 @@ bool parse_status_block(const uint8_t* raw, uint32_t len, StatusBlock* out) {
     return true;
 }
 
+bool sbp2_submit_batch(Sbp2Hba* hba, uint8_t target, Sbp2CmdReq* reqs, size_t count) {
+    if (!hba || !hba->host || !hba->dma || !reqs || count == 0u) return false;
+    if (target >= hba->target_count) return false;
+
+    for (size_t i = 0u; i < count; ++i) {
+        reqs[i].scsi_status = 0xFFu;
+        reqs[i].ok          = false;
+    }
+
+    Sbp2Target* tgt = &hba->targets[target];
+    bool all_ok = true;
+    constexpr size_t kMaxChunk = kOrbRingSize - 1u;
+
+    for (size_t off = 0u; off < count; ) {
+        if (!sbp2_ensure_online(hba, tgt)) return false;
+
+        // If another target reused our previous ORB slot, re-prime via ORB_POINTER.
+        if (tgt->agent_active && hba->orb_owner[tgt->last_orb_idx] != target) {
+            tgt->agent_active = false;
+        }
+
+        const size_t rem = count - off;
+        const size_t chunk = (rem > kMaxChunk) ? kMaxChunk : rem;
+        const uint16_t local_id = hba->host->get_node_id(hba->host);
+
+        uint32_t slots[kMaxChunk]{};
+        uint64_t orb_pas[kMaxChunk]{};
+
+        for (size_t i = 0u; i < chunk; ++i) {
+            const Sbp2CmdReq& r = reqs[off + i];
+            slots[i]   = alloc_orb_slot(hba, tgt, target);
+            orb_pas[i] = dma_pa_of(hba, &hba->dma->cmd_orbs[slots[i]]);
+            if (!fill_cmd_orb(hba, tgt, local_id, slots[i],
+                              r.cdb, r.cdb_len, r.dir, r.segs, r.seg_count)) {
+                return false;
+            }
+        }
+
+        // Link ORBs within the batch via next_orb (SBP-2 §5.1.1: bit 63 = null=0, bits 47:0 = offset).
+        for (size_t i = 0u; i + 1u < chunk; ++i) {
+            hba->dma->cmd_orbs[slots[i]].next_orb =
+                abi::cpu_to_be64(orb_pas[i + 1u] & 0x0000FFFFFFFFFFFFULL);
+        }
+        firewire::fw_mb();
+        clear_status_queue(hba);
+
+        bool kicked = false;
+        if (tgt->agent_active) {
+            // Fast path: chain new ORB head onto previous ORB's next_orb and ring DOORBELL.
+            hba->dma->cmd_orbs[tgt->last_orb_idx].next_orb =
+                abi::cpu_to_be64(orb_pas[0] & 0x0000FFFFFFFFFFFFULL);
+            firewire::fw_mb();
+            kicked = ring_doorbell(hba, tgt);
+        } else {
+            // Initial / post-reset path: prime Fetch Agent via 8-byte ORB_POINTER write.
+            kicked = write_orb_pointer(hba, tgt, tgt->cmd_agent_addr + abi::kSbp2RegOrbPointer, orb_pas[0]);
+        }
+
+        if (!kicked) {
+            tgt->agent_active = false;
+            return false;
+        }
+
+        for (size_t i = 0u; i < chunk; ++i) {
+            StatusBlock sb{};
+            if (!wait_for_status(hba, orb_pas[i], &sb)) {
+                (void)sbp2_agent_reset(hba, tgt);
+                return false;
+            }
+
+            if (sb.dead) {
+                (void)sbp2_agent_reset(hba, tgt);
+                if (sb.resp == abi::kSbp2RespRequestComplete) {
+                    reqs[off + i].scsi_status = sb.scsi_status;
+                }
+                return false;
+            }
+
+            tgt->agent_active = true;
+            tgt->last_orb_idx = slots[i];
+            tgt->last_orb_pa  = orb_pas[i];
+
+            if (sb.resp != abi::kSbp2RespRequestComplete) {
+                reqs[off + i].scsi_status = 0xFFu;
+                reqs[off + i].ok          = false;
+                all_ok = false;
+            } else {
+                reqs[off + i].scsi_status = sb.scsi_status;
+                reqs[off + i].ok = (sb.sbp_status == abi::kSbp2StatusOk &&
+                                    sb.scsi_status == scsi::kScsiStatusGood);
+                if (!reqs[off + i].ok) all_ok = false;
+            }
+        }
+        off += chunk;
+    }
+
+    return all_ok;
+}
+
 bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
     if (!hba || !hba->host || !hba->dma || !tgt) return false;
 
@@ -268,8 +438,7 @@ bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
     orb.status_fifo = abi::cpu_to_be64(abi::fw_make_addr(local_id, tgt->status_fifo_addr));
     firewire::fw_mb();
 
-    hba->status_received = false;
-    hba->expect_orb_offset = mgmt_orb_pa;
+    clear_status_queue(hba);
 
     if (!write_orb_pointer(hba, tgt, tgt->mgmt_agent_addr, mgmt_orb_pa)) {
         return false;
@@ -289,11 +458,16 @@ bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
         tgt->cmd_agent_addr = abi::be64_to_cpu(hba->dma->login_resp.cmd_block_agent) & 0x0000FFFFFFFFFFFFULL;
         tgt->reconnect_hold = abi::be16_to_cpu(hba->dma->login_resp.reconnect_hold);
         tgt->logged_in      = true;
+        tgt->agent_active   = false;
         // Enable unsolicited status & reset fetch agent to clean state
         (void)firewire::write_quadlet(hba->host, tgt->generation, tgt->node_id, tgt->speed,
-                                tgt->cmd_agent_addr + abi::kSbp2RegUnsolStatusEn, 0u);
+                                      tgt->cmd_agent_addr + abi::kSbp2RegUnsolStatusEn, 0u);
     } else if (func == abi::kSbp2FuncLogout) {
-        tgt->logged_in = false;
+        tgt->logged_in    = false;
+        tgt->agent_active = false;
+    } else if (func == abi::kSbp2FuncReconnect || func == abi::kSbp2FuncAbortTaskSet ||
+               func == abi::kSbp2FuncLogicalUnitRst || func == abi::kSbp2FuncTargetReset) {
+        tgt->agent_active = false;
     }
     return true;
 }
@@ -304,6 +478,7 @@ bool init_sbp2_hba(Sbp2Hba* hba, firewire::FwHost* host, Sbp2DmaMem* dma, uint64
     hba->host   = host;
     hba->dma    = dma;
     hba->dma_pa = dma_pa;
+    for (size_t i = 0u; i < kOrbRingSize; ++i) hba->orb_owner[i] = 0xFFu;
 
     if (host->set_status_fifo) {
         host->set_status_fifo(host, kStatusFifoBase, kStatusFifoSize, sbp2_status_fifo_cb, hba);
@@ -347,7 +522,7 @@ bool init_sbp2_hba(Sbp2Hba* hba, firewire::FwHost* host, Sbp2DmaMem* dma, uint64
     hba->base.name          = "fw-sbp2";
     hba->base.max_targets   = hba->target_count;
     hba->base.host_id       = 0xFFu; // No target index reserved for initiator
-    hba->base.max_dma_bytes = 65536u;
+    hba->base.max_dma_bytes = kMaxSbp2DmaBytes;
     hba->base.exec_cdb      = sbp2_exec_cdb;
     hba->base.exec_cdb_sg   = sbp2_exec_cdb_sg;
     return hba->target_count > 0u;
@@ -365,8 +540,7 @@ BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
-    auto* raw = reinterpret_cast<uint8_t*>(va);
-    for (size_t i = 0u; i < sizeof(Sbp2DmaMem); ++i) raw[i] = 0u;
+    __builtin_memset(reinterpret_cast<void*>(va), 0, sizeof(Sbp2DmaMem));
 
     if (!init_sbp2_hba(&g_sbp2_hba, host, reinterpret_cast<Sbp2DmaMem*>(va), pa)) {
         return nullptr;

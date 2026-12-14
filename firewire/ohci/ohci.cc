@@ -297,15 +297,42 @@ void refresh_bus_state(OhciController* c) {
     }
 }
 
+void rearm_post_reset_filters(OhciController* c) {
+    // OHCI 1.1 §7.2.3.2 / §13.2.5: bus reset clears PhyReqFilter; re-enable filters & upper bound.
+    w32(c->mmio, kRegAsyncReqFilterHiSet, 0xFFFFFFFFu);
+    w32(c->mmio, kRegAsyncReqFilterLoSet, 0xFFFFFFFFu);
+    w32(c->mmio, kRegPhyReqFilterHiSet,   0xFFFFFFFFu);
+    w32(c->mmio, kRegPhyReqFilterLoSet,   0xFFFFFFFFu);
+    w32(c->mmio, kRegPhyUpperBound,       0x00010000u); // 0x0001_0000_0000 (4 GiB)
+}
+
+bool handle_bus_reset_if_pending(OhciController* c) {
+    const uint32_t ev = r32(c->mmio, kRegIntEventSet);
+    if ((ev & kIntBusReset) == 0u) return false;
+    if ((ev & kIntSelfIdComplete) != 0u) {
+        w32(c->mmio, kRegIntEventClear, kIntBusReset | kIntSelfIdComplete | kIntSelfIdComplete2);
+        rearm_post_reset_filters(c);
+        refresh_bus_state(c);
+    }
+    return true;
+}
+
 uint16_t ohci_get_node_id(FwHost* host) {
     auto* c = reinterpret_cast<OhciController*>(host);
-    refresh_bus_state(c);
+    const uint32_t nid = r32(c->mmio, kRegNodeId);
+    if ((nid & (1u << 31)) != 0u) {
+        c->node_id = static_cast<uint16_t>(nid & 0xFFFFu);
+    }
     return c->node_id;
 }
 
 uint8_t ohci_get_generation(FwHost* host) {
     auto* c = reinterpret_cast<OhciController*>(host);
-    refresh_bus_state(c);
+    (void)handle_bus_reset_if_pending(c);
+    const uint32_t sid_cnt = r32(c->mmio, kRegSelfIdCount);
+    if ((sid_cnt & (1u << 31)) == 0u) {
+        c->generation = static_cast<uint8_t>((sid_cnt >> 16) & 0xFFu);
+    }
     return c->generation;
 }
 
@@ -346,11 +373,7 @@ bool ohci_bus_reset(FwHost* host, bool short_reset) {
 
     // OHCI 1.1 §7.2.3.2: clear busReset event after selfIDComplete to re-enable AT contexts.
     w32(c->mmio, kRegIntEventClear, kIntBusReset | kIntSelfIdComplete | kIntSelfIdComplete2);
-    // Re-enable async & physical request filters (hardware clears filters on bus reset!)
-    w32(c->mmio, kRegAsyncReqFilterHiSet, 0xFFFFFFFFu);
-    w32(c->mmio, kRegAsyncReqFilterLoSet, 0xFFFFFFFFu);
-    w32(c->mmio, kRegPhyReqFilterHiSet,   0xFFFFFFFFu);
-    w32(c->mmio, kRegPhyReqFilterLoSet,   0xFFFFFFFFu);
+    rearm_post_reset_filters(c);
 
     refresh_bus_state(c);
     return done;
@@ -393,8 +416,8 @@ uint8_t ohci_send_at_req(FwHost* host, const FwAsyncReq& req) {
     auto* c = reinterpret_cast<OhciController*>(host);
     if (req.data_len > kAtMaxData) return abi::kFwEvtTcodeErr;
 
-    // If a bus reset occurred, report it cleanly.
-    if ((r32(c->mmio, kRegIntEventSet) & kIntBusReset) != 0u) {
+    // If a bus reset occurred, re-arm filters once Self-ID completes and report cleanly.
+    if (handle_bus_reset_if_pending(c)) {
         return abi::kFwEvtBusReset;
     }
 
@@ -435,10 +458,7 @@ uint8_t ohci_send_at_req(FwHost* host, const FwAsyncReq& req) {
     volatile uint16_t* status_ptr = nullptr;
 
     if (has_payload && req.data && req.data_len > 0u) {
-        const auto* src = static_cast<const uint8_t*>(req.data);
-        for (uint32_t i = 0u; i < req.data_len; ++i) {
-            c->dma->at_req_payload[i] = src[i];
-        }
+        __builtin_memcpy(c->dma->at_req_payload, req.data, req.data_len);
         imm.desc.req_count      = abi::cpu_to_le16(hdr_bytes);
         imm.desc.control        = abi::cpu_to_le16(kDescCmdOutputMore | kDescKeyImmediate);
         imm.desc.data_address   = 0u;
@@ -469,17 +489,20 @@ uint8_t ohci_send_at_req(FwHost* host, const FwAsyncReq& req) {
     w32(c->mmio, kCtxAtReq + kCtxOffCmdPtr, (dma_pa_of(c, &imm) & ~0xFu) | z_blocks);
     w32(c->mmio, kCtxAtReq + kCtxOffCtrlSet, kCtxRun);
 
+    // Short active poll spin on cacheable xfer_status before MMIO dead check / IRQ wait.
     for (uint32_t spin = 0u; spin < 200000u; ++spin) {
         const uint16_t xst = abi::le16_to_cpu(*status_ptr);
         if (xst != 0u) {
             return static_cast<uint8_t>(xst & 0x1Fu);
         }
-        const uint32_t ctrl = r32(c->mmio, kCtxAtReq + kCtxOffCtrlSet);
-        if ((ctrl & kCtxDead) != 0u) {
-            return static_cast<uint8_t>(ctrl & 0x1Fu);
-        }
-        if ((spin & 0x3FFu) == 0x3FFu) {
-            ohci_wait_event(host, 1u);
+        if ((spin & 0x3Fu) == 0x3Fu) {
+            const uint32_t ctrl = r32(c->mmio, kCtxAtReq + kCtxOffCtrlSet);
+            if ((ctrl & kCtxDead) != 0u) {
+                return static_cast<uint8_t>(ctrl & 0x1Fu);
+            }
+            if (spin >= 255u && (spin & 0xFFu) == 0xFFu) {
+                ohci_wait_event(host, 1u);
+            }
         }
     }
     stop_context(c->mmio, kCtxAtReq);
@@ -613,8 +636,8 @@ bool ohci_poll_ar_resp(FwHost* host, FwAsyncResp* out_resp) {
         } else if (tcode == abi::kFwTcodeReadBlockResp || tcode == abi::kFwTcodeLockResp) {
             const uint32_t copy_n = (out_resp->data && dlen <= out_resp->data_cap)
                                         ? dlen : (out_resp->data ? out_resp->data_cap : 0u);
-            for (uint32_t i = 0u; i < copy_n; ++i) {
-                out_resp->data[i] = pkt[16u + i];
+            if (copy_n > 0u) {
+                __builtin_memcpy(out_resp->data, pkt + 16u, copy_n);
             }
             out_resp->data_len = dlen;
         }
@@ -692,6 +715,8 @@ bool ohci_poll_ar_req(FwHost* host) {
 
         c->ar_req.cur_off += plen;
         recycle_ar_desc_if_done(c, kCtxArReq, c->dma->ar_req_desc, &c->ar_req, filled);
+    }
+    if (handled_any) {
         w32(c->mmio, kRegIntEventClear, kIntRqPkt);
     }
     return handled_any;
@@ -825,11 +850,7 @@ FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     arm_ar_ring(&c, kCtxArResp, c.dma->ar_resp_desc, c.dma->ar_resp_buf, &c.ar_resp);
 
     // 6. Configure Async & Physical DMA request filters and Physical Upper Bound (4 GiB)
-    w32(c.mmio, kRegAsyncReqFilterHiSet, 0xFFFFFFFFu);
-    w32(c.mmio, kRegAsyncReqFilterLoSet, 0xFFFFFFFFu);
-    w32(c.mmio, kRegPhyReqFilterHiSet,   0xFFFFFFFFu);
-    w32(c.mmio, kRegPhyReqFilterLoSet,   0xFFFFFFFFu);
-    w32(c.mmio, kRegPhyUpperBound,       0x00010000u); // 0x0001_0000_0000 (4 GiB)
+    rearm_post_reset_filters(&c);
     c.phys_bound = 0x100000000ULL;
 
     // 7. Hook IRQ if available (accepting INTx and MSI/MSI-X: irq < 128)

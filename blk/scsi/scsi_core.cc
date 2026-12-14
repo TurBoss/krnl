@@ -112,13 +112,14 @@ bool scsi_exec_sg_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t
 bool scsi_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
                        const SgSeg* segs, size_t seg_count) {
     auto* d = reinterpret_cast<ScsiDiskDev*>(self);
-    if (!d->hba || !d->hba->exec_cdb_sg || !segs || seg_count == 0u || seg_count > 16u ||
+    if (!d->hba || !d->hba->exec_cdb_sg || !segs || seg_count == 0u || seg_count > 128u ||
         sector > 0xFFFFFFFFULL) {
         return false;
     }
 
     const uint32_t max_bytes =
-        (d->hba->max_dma_bytes > 0u && d->hba->max_dma_bytes <= 65536u) ? d->hba->max_dma_bytes : 65536u;
+        (d->hba->max_dma_bytes >= 512u && d->hba->max_dma_bytes <= 0x01FFFE00u)
+            ? d->hba->max_dma_bytes : 65536u;
     uint32_t total_bytes = 0u;
     for (size_t i = 0; i < seg_count; ++i) {
         if (segs[i].phys_addr == 0u || segs[i].byte_len == 0u || segs[i].byte_len > max_bytes - total_bytes) {
@@ -127,8 +128,9 @@ bool scsi_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t 
         total_bytes += segs[i].byte_len;
     }
     if (total_bytes < 512u || (total_bytes & 511u) != 0u) return false;
-    const uint16_t cnt = static_cast<uint16_t>(total_bytes >> 9);
-    if (cnt == 0u || cnt > 128u) return false;
+    const uint32_t cnt32 = total_bytes >> 9;
+    if (cnt32 == 0u || cnt32 > 0xFFFFu) return false;
+    const uint16_t cnt = static_cast<uint16_t>(cnt32);
     if (d->sectors > 0 && (sector >= d->sectors || cnt > d->sectors - sector)) return false;
 
     const uint32_t lba = static_cast<uint32_t>(sector);
