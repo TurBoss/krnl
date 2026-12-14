@@ -329,21 +329,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kBlkCtlPath),
         sizeof(kBlkCtlPath) - 1, 0, 107));
 
-    usr::BlockLruCache blk_cache;
-#if !defined(__powerpc__) || defined(__powerpc64__)
-    // Dynamically scaled kMap-backed O(1) hash+LRU 4 KiB page/block cache (~2% of usable RAM).
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    constexpr size_t kBlkCacheMinBytes = 256u * 1024u;
-    constexpr size_t kBlkCacheMaxBytes = 16u * 1024u * 1024u;
-#else
-    constexpr size_t kBlkCacheMinBytes = 128u * 1024u;
-    constexpr size_t kBlkCacheMaxBytes = 4u * 1024u * 1024u;
-#endif
-    blk_cache.init_scaled(ring, 4096u, 5u, kBlkCacheMinBytes, kBlkCacheMaxBytes, 8u);
-#else
-    // The mac99 smoke test can read stale sectors through the 4 KiB page cache.
-    // Keep this port on the direct I/O path until cache coherency is resolved.
-#endif
     uint32_t cache_dma_multi = 0;
 
     // Allocate up to 64 KiB contiguous DMA bounce buffer for single-doorbell multi-sector DMA
@@ -374,6 +359,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             cache_dma_pa = 0;
         }
     }
+
+    // Fixed-VA DMA comes first so the kernel places the cache's kMap region around it.
+    usr::BlockLruCache blk_cache;
+    // Dynamically scaled kMap-backed O(1) hash+LRU 4 KiB page/block cache (~2% of usable RAM).
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
+    constexpr size_t kBlkCacheMinBytes = 256u * 1024u;
+    constexpr size_t kBlkCacheMaxBytes = 16u * 1024u * 1024u;
+#elif defined(__mips__) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
+    // 4 MiB user window: end below the fixed client SHM slots.
+    constexpr size_t kBlkCacheMinBytes = 128u * 1024u;
+    const size_t kBlkCacheMaxBytes = shm_va_base() - (cache_dma_va + 65536u);
+#else
+    constexpr size_t kBlkCacheMinBytes = 128u * 1024u;
+    constexpr size_t kBlkCacheMaxBytes = 4u * 1024u * 1024u;
+#endif
+    blk_cache.init_scaled(ring, 4096u, 5u, kBlkCacheMinBytes, kBlkCacheMaxBytes, 8u);
 
     auto hw_write_raw = [&](uint64_t sec, const void* src, uint32_t bytes) -> bool {
         mb();
