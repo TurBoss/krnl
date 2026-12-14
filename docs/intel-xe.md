@@ -285,8 +285,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 
 - No generic changes in gpu-srv, GL, VK or the kernel were needed. The driver plugs into `FbDev`, using the
   `pci-bars` work (`kDevMap` op 3, BAR mapping, WC).
-- `gpu/drivers/common/mode.{h,cc}` and `dmt_data.h` (with `gen/dmtgen.cc`) are a vendor-neutral copy of the
-  nv-fermi display mode code. Consolidate it with nv-display later.
+- `gpu/drivers/common/mode.{h,cc}` and `dmt_data.h` (with `gen/dmtgen.cc`) are the vendor-neutral mode code
+  shared with the NVIDIA display core (`gpu/drivers/nv-common/disp.cc`).
 - **Limitation:** gpu-srv calls `pipe_write`, `pipe_copy` and `pipe_blit` only when `pipe_draw` is set
   (`gpu/gpu-srv/pipe_srv.cc:83`). Without a 3D backend those hooks are implemented but not used yet. The 2D hooks
   (`hw_fill_rect`, `hw_blit_2d`, `hw_wait_idle`) are used.

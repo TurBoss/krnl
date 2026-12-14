@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Copied from the nv-fermi display work (nv-fermi/mode.cc); consolidate both users here later.
+// Shared by the NVIDIA (nv-common/disp.cc) and Intel Xe display code; DMT table from gen/dmtgen.cc.
 
 #pragma once
 
