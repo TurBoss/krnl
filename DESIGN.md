@@ -992,5 +992,35 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - **SIGPIPE** (`abi::kSigPipe` = 13): a write to a pipe without a reader returns `kErrReset` and queues
   SIGPIPE, delivered when the syscall completes; the default action ends the writer (`yes | head`,
   a capture whose reader stopped). sh ignores it; spawned tasks start with default handlers.
-- **Boot test tools**: ext2test feeds the HTTP request to `/ext2/bin/nc` on stdin and runs `top -b -n 1`;
-  nc treats `POLLNVAL` like a hangup, so a missing stdin no longer makes it spin.
+- **Boot test tools**: ext2test fetches through `/ext2/bin/httpget` (see BUGS.md, Rivr nc) and runs
+  `top -b -n 1`; nc treats `POLLNVAL` like a hangup, so a missing stdin no longer makes it spin.
+
+## 34. Terminals, Pipelines & Storage Robustness (PRs #14–#24)
+
+- **Terminal query** (`abi::OpCode::kIsatty` = 53, `abi::kServeTerminal`): servers registered with
+  `kServeTerminal` answer `kIsatty` per descriptor (PTY slave 1, master 0; console and UART 1). The kernel
+  answers 0 for files, pipes and services without the flag, and 1 for the unbound stdio of a console
+  task. Serve flags are named: `kServePrefix` = 1, `kServeBatch` = 2, `kServeTerminal` = 4.
+- **sh output and pagers**: with a piped stdout, sh writes builtin output to fd 1. Otherwise, the last
+  stage of a pipeline gets the terminal only in interactive mode, so `ls | less` pages while scripts
+  capture. Before such a foreground stage starts, sh returns unread typeahead through the PTY control
+  file (`inject <bytes>`), so keys typed ahead reach the pager.
+- **ext2 safety**: rename refuses to move a directory below itself (ancestor walk via `..`). Truncation
+  collects released blocks and frees them only after the inode write succeeds, so a failed write cannot
+  leave a block both referenced and free. `ftruncate` on devices returns `kErrNotImpl`; KPFS requires a
+  writable fid.
+- **CPU time**: `kWait` with `kWaitCpuTicks` reports the child plus its waited-for descendants, as
+  POSIX counts them for the parent.
+- **Block devices**: a virtio-blk timeout resets the device and programs queue 0 again, and the ISR is
+  acknowledged before the used index is checked. AHCI state is per controller, and `BlkDev::release`
+  stops a probed engine when the PCI bind is lost. devmgr kills and reaps a driver that lost its bind.
+- **4 MiB user windows** (ppc32 mac99, mips64 IP32, sparc64): the kernel places `kMap` regions from
+  `user_vbase + 0x140000`, where servers also keep fixed DMA and SHM VAs. Fixed mappings are refused
+  inside a VMA, so blk-srv allocates its bounce buffer before the block cache and caps the cache below its
+  SHM slots.
+- **Wall clock**: mac99 reads CUDA GET_TIME once and advances it by the timebase. SGI O2 reads its
+  DS17287 (MC146818 layout, register n at +n·0x100), and x86 reads the CMOS through the same
+  `hal::mc146818_unix_secs`. Boards without an RTC report 0 instead of a fabricated date.
+- **UDP datagrams**: the receive queue is bounded by the connection buffer capacity. A short read
+  returns the truncated datagram, with its length field set to the bytes delivered, and drops the rest.
+
