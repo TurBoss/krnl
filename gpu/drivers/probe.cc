@@ -111,6 +111,10 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendIntel,  abi::kPciDevIntelG41,    probe_intel_i965_pci},
     {abi::kPciVendIntel,  abi::kPciDevIntelB43,    probe_intel_i965_pci},
     {abi::kPciVendIntel,  abi::kPciDevIntelB43Rev, probe_intel_i965_pci},
+    // Intel DG1 (Xe-LP discrete, include/drm/intel/pciids.h INTEL_DG1_IDS)
+    {abi::kPciVendIntel, 0x4905u, probe_intel_xe_pci}, {abi::kPciVendIntel, 0x4906u, probe_intel_xe_pci},
+    {abi::kPciVendIntel, 0x4907u, probe_intel_xe_pci}, {abi::kPciVendIntel, 0x4908u, probe_intel_xe_pci},
+    {abi::kPciVendIntel, 0x4909u, probe_intel_xe_pci},
     {abi::kPciVendVirtio, abi::kPciDevVirtioGpuModern, probe_virtio_gpu_pci},
 };
 

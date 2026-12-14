@@ -1,0 +1,134 @@
+// Intel Xe-LP discrete (DG1) driver internal device state and subsystem interfaces
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "drivers/fb_drv.h"
+#include "drivers/intel-xe/mmio.h"
+#include "core/util/range_heap.h"
+#include "core/vec.h"
+#include "abi/syscall.h"
+
+namespace fb::xe {
+
+struct Display;
+struct Blt;
+
+// Forcewake domains, bit layout of tables::kFw*.
+inline constexpr uint32_t kFwRender = 1u << 0, kFwGt = 1u << 1, kFwVdbox0 = 1u << 2, kFwVdbox2 = 1u << 3,
+                          kFwVebox0 = 1u << 4, kFwDomains = 5;
+
+inline constexpr uint64_t kLmemReserved = 1ull << 20; // legacy low memory (intel_region_lmem.c:156-166)
+inline constexpr uint32_t kGsmOffset = 8u << 20;      // GGTT PTEs at BAR0 + 8 MiB (intel_ggtt.c:1190)
+inline constexpr uint64_t kPage = 4096;
+
+// 64-bit by 32-bit division without libgcc helpers on 32-bit targets.
+[[nodiscard]] inline uint64_t div64(uint64_t n, uint32_t d) { return abi::divmod_u64_u32(n, d); }
+
+struct Mem {
+    uint64_t lmem = 0; // LMEM offset (device address of the local memory region)
+    uint64_t size = 0;
+    uint64_t gtt = 0;  // GGTT address, 0 if not mapped
+    [[nodiscard]] explicit operator bool() const { return size != 0; }
+};
+
+struct Device {
+    FbDev base{};
+    Mmio mmio;
+    Sys sys;
+    uint16_t devid = 0;
+    volatile uint8_t* lmem_cpu = nullptr; // BAR2, CPU view of LMEM [0, lmem_bar)
+    uint64_t lmem_bar = 0;                // CPU-mapped bytes of BAR2
+    uint64_t lmem_size = 0;               // usable LMEM: [0, GSMBASE)
+    uint64_t dsm_base = 0, gsm_base = 0;  // stolen data / GTT memory inside LMEM
+    gpu::RangeHeap cpu_heap;              // CPU-visible LMEM [1 MiB, lmem_bar)
+    gpu::RangeHeap gpu_heap;              // GPU-only LMEM [lmem_bar, GSMBASE)
+    gpu::RangeHeap ggtt_heap;             // GGTT address space
+    uint64_t ggtt_size = 0;
+    uint32_t fw_count[kFwDomains]{};
+    uint32_t fw_present = 0;
+    Display* disp = nullptr;
+    Blt* blt = nullptr;
+    Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels
+    Mem scratch;          // zeroed page behind every unused GGTT entry
+    gpu::Vec<Mem> maps;   // live GGTT mappings, mirrored into the blitter PPGTT
+    bool (*on_map)(Device& d, const Mem& m) = nullptr;
+    void (*on_unmap)(Device& d, const Mem& m) = nullptr;
+    char info[256]{};     // hw_info text
+    size_t info_len = 0;
+    const char* status = "probe";
+
+    // ---- uncore.cc ----
+    [[nodiscard]] uint32_t rd(uint32_t reg) const { return mmio.rd(reg); }
+    void wr(uint32_t reg, uint32_t v) const { mmio.wr(reg, v); }
+    uint32_t rmw(uint32_t reg, uint32_t clr, uint32_t set) const {
+        const uint32_t old = rd(reg);
+        wr(reg, (old & ~clr) | set);
+        return old;
+    }
+    // Polls (rd(reg) & mask) == val; spins first, then sleeps 1 ms per retry. Timeouts round up to 1 ms.
+    bool wait(uint32_t reg, uint32_t mask, uint32_t val, uint32_t timeout_us) const;
+    template <class Cond> bool wait_for(Cond&& cond, uint32_t timeout_us) const {
+        for (uint32_t i = 0; i < kSpinPolls; ++i)
+            if (cond()) return true;
+        for (uint32_t ms = (timeout_us + 999) / 1000; ms; --ms) {
+            sys.sleep_ms(1);
+            if (cond()) return true;
+        }
+        return cond();
+    }
+    void delay_us(uint32_t us) const { sys.sleep_ms((us + 999) / 1000); }
+    void log(const char* a, uint64_t v = ~0ull, const char* b = nullptr, uint64_t w = ~0ull) const;
+    bool fail(const char* why);
+
+    static constexpr uint32_t kSpinPolls = 64;
+};
+
+// uncore.cc
+uint32_t fw_domains_for(uint32_t reg);
+void fw_init(Device& d);
+bool fw_get(Device& d, uint32_t domains);
+void fw_put(Device& d, uint32_t domains);
+bool pcode_rw(Device& d, uint32_t mbox, uint32_t& data0, uint32_t* data1, uint32_t timeout_ms);
+bool pcode_request(Device& d, uint32_t mbox, uint32_t request, uint32_t reply_mask, uint32_t reply,
+                   uint32_t timeout_ms);
+bool pcode_wait_init(Device& d, uint32_t timeout_ms);
+
+// Holds forcewake domains for a scope.
+class FwGuard {
+public:
+    FwGuard(Device& d, uint32_t domains) : d_(d), dom_(domains), ok_(fw_get(d, domains)) {}
+    ~FwGuard() {
+        if (ok_) fw_put(d_, dom_);
+    }
+    FwGuard(const FwGuard&) = delete;
+    FwGuard& operator=(const FwGuard&) = delete;
+    [[nodiscard]] bool ok() const { return ok_; }
+
+private:
+    Device& d_;
+    uint32_t dom_;
+    bool ok_;
+};
+
+// mem.cc
+bool lmem_init(Device& d);
+bool ggtt_init(Device& d, uint64_t gsm_bytes);
+Mem lmem_alloc(Device& d, uint64_t size, uint64_t align, bool cpu_visible);
+void lmem_free(Device& d, Mem& m);
+bool ggtt_map(Device& d, Mem& m, uint64_t align = kPage);
+void ggtt_flush(Device& d);
+[[nodiscard]] inline volatile uint8_t* cpu_ptr(const Device& d, uint64_t lmem) { return d.lmem_cpu + lmem; }
+
+// display/*.cc
+bool display_init(Device& d);
+void display_hook(Device& d);
+
+// blt.cc
+bool blt_init(Device& d);
+void blt_hook(Device& d);
+
+inline Device& dev(FbDev* self) { return *reinterpret_cast<Device*>(self); }
+
+} // namespace fb::xe
