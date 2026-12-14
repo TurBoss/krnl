@@ -33,6 +33,8 @@ struct BlkDev {
     bool (*write_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) = nullptr;
     bool (*io_direct_batch)(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) = nullptr;
     bool (*io_direct_sg)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) = nullptr;
+    // Quiesces the controller and frees the instance when the device is handed back unused.
+    void (*release)(BlkDev* self, abi::IoRing& ring) = nullptr;
 };
 
 inline uint32_t g_blk_dma_slot = 0;

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/blk_drv.h"
+#include "usr/usr.h"
 
 namespace blk {
 namespace {
@@ -41,7 +42,6 @@ struct AhciDev {
     bool      irq_wait_broken = false;
 };
 
-AhciDev g_ahci{};
 
 inline uint32_t a_r32(uintptr_t addr) {
     return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(addr));
@@ -316,12 +316,18 @@ bool ahci_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
     return ahci_exec_dma(d, ring, true, sector, d->dma_pa + kBounceOff, 512);
 }
 
-} // namespace
+void ahci_release(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<AhciDev*>(self);
+    if (d->port) {
+        a_w32(d->port + 0x14, 0u); // PxIE
+        (void)ahci_stop_port(d->port, ring);
+        a_w32(d->port + 0x10, 0xFFFFFFFFu);
+    }
+    usr::free(d);
+}
 
-BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (abi::pci_bar_va(pinfo, 5) == 0) return nullptr; // BAR5 = ABAR
-    AhciDev& d = g_ahci;
-    d = AhciDev{};
+// Each controller gets its own instance; a failed probe stops the engine before returning.
+AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d) {
     d.abar = abi::pci_bar_va(pinfo, 5);
 
     const uint32_t ghc = a_r32(d.abar + 0x04);
@@ -387,7 +393,23 @@ BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.write_sector = ahci_write_sector;
     d.base.io_direct_batch = ahci_io_direct_batch;
     d.base.io_direct_sg = ahci_io_direct_sg;
-    return &d.base;
+    d.base.release = ahci_release;
+    return &d;
+}
+
+} // namespace
+
+BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (abi::pci_bar_va(pinfo, 5) == 0) return nullptr; // BAR5 = ABAR
+    usr::init_heap(&ring);
+    auto* d = static_cast<AhciDev*>(usr::malloc(sizeof(AhciDev)));
+    if (!d) return nullptr;
+    *d = AhciDev{};
+    if (!ahci_attach(ring, pinfo, *d)) {
+        ahci_release(&d->base, ring);
+        return nullptr;
+    }
+    return &d->base;
 }
 
 } // namespace blk

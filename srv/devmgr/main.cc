@@ -233,6 +233,21 @@ bool amd_temp_node(uint16_t vendor, uint16_t device) {
 }
 #endif
 
+void kill_and_reap(abi::IoRing& ring, int32_t pid) {
+    if (pid <= 0) return;
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 112));
+    const auto wait = usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 113);
+    while (usr::ring_call(ring, wait) == abi::kErrAgain) {}
+}
+
+// A driver that lost the bind must not keep running against the device.
+int32_t bind_or_reap(abi::IoRing& ring, const char* bdf, const char* drv, int32_t pid) {
+    const int32_t rc = usr::pci_bind(ring, bdf, drv, static_cast<uint32_t>(pid));
+    if (rc >= 0) return pid;
+    kill_and_reap(ring, pid);
+    return rc;
+}
+
 void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& report_len) {
     report_len = 0;
     report[0] = '\0';
@@ -280,7 +295,9 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                     int32_t drv_pid = -1;
                     if (rule && (bound || rule->bind_now)) {
                         drv_pid = find_driver_pid(ring, rule->driver);
+                        bool spawned = false;
                         if (drv_pid <= 0 && rule == &kSmbusRule) {
+                            spawned = true;
                             char bdf_str[8];
                             for (size_t k = 0; k < 7; ++k) bdf_str[k] = line[k];
                             bdf_str[7] = '\0';
@@ -288,6 +305,10 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                         }
                         if (!bound && usr::pci_driver_is(line, llen, "none")) {
                             bound = usr::pci_bind(ring, line, rule->driver, drv_pid > 0 ? drv_pid : 0) > 0;
+                            if (!bound && spawned) {
+                                kill_and_reap(ring, drv_pid);
+                                drv_pid = -1;
+                            }
                         }
                     }
 
@@ -516,10 +537,7 @@ int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {
 
         if (!usr::pci_driver_is(line, llen, "none")) continue;
         const int32_t pid = spawn_driver_proc(ring, line, rule->drv_elf, true, 0);
-        if (pid > 0) {
-            const int32_t rc = usr::pci_bind(ring, line, rule->drv_elf, static_cast<uint32_t>(pid));
-            return rc < 0 ? rc : pid;
-        }
+        if (pid > 0) return bind_or_reap(ring, line, rule->drv_elf, pid);
     }
     return -1;
 }
@@ -625,10 +643,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
                 reply_rc = spawn_driver_proc(ring, bdf_str, mod, as_srv, smode);
-                if (reply_rc > 0) {
-                    const int32_t rc = usr::pci_bind(ring, bdf_str, mod, static_cast<uint32_t>(reply_rc));
-                    if (rc < 0) reply_rc = rc;
-                }
+                if (reply_rc > 0) reply_rc = bind_or_reap(ring, bdf_str, mod, reply_rc);
             } else if (clen >= 11 && cmd[0] == 'a' && cmd[1] == 'u' && cmd[2] == 't' &&
                        cmd[3] == 'o' && cmd[4] == 's' && cmd[5] == 'p' && cmd[6] == 'a' &&
                        cmd[7] == 'w' && cmd[8] == 'n' && cmd[9] == ' ') {

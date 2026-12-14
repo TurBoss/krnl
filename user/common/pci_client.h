@@ -1,5 +1,6 @@
-// PCI bus bindings shared by boot services and the device manager.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+// PCI bus bindings shared by boot services and the device manager.
 #pragma once
 
 #include "ring_client.h"

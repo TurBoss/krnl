@@ -103,9 +103,6 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
         return usr::ring_call(ring, q) == 0 && out->present != 0;
     };
 
-    // The AHCI backend has one command engine and DMA area per process.
-    // Never reset it by probing another controller after a successful attach.
-    bool have_ahci = false;
     // Pass 1: VirtIO-blk, NVMe (cls=01:08), AHCI SATA (cls=01:06), SCSI HBA (cls=01:00).
     const char* p = pbuf;
     while (*p != '\0' && count < max_devs) {
@@ -118,12 +115,14 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
         const uint16_t did  = parse_hex_n(ln + 13, 4);
         if ((vend == abi::kPciVendIntel && did == abi::kPciDevIntelIch9Ahci) ||
             match_cls(ln, ll, "cls=01:06")) {
-            if (have_ahci) continue;
             abi::PciDevInfo pinfo{};
             if (!map_bdf(ln, &pinfo) || (pinfo.owner_pid && pinfo.owner_pid != pid)) continue;
             if (BlkDev* d = probe_ahci_pci(ring, pinfo)) {
-                have_ahci = true;
-                if (pid && usr::pci_bind(ring, ln, "blk-srv", pid) < 0) continue;
+                // Another owner won the bind: stop our engine before it takes over.
+                if (pid && usr::pci_bind(ring, ln, "blk-srv", pid) < 0) {
+                    if (d->release) d->release(d, ring);
+                    continue;
+                }
                 if (push(d)) return count;
             }
             continue;
