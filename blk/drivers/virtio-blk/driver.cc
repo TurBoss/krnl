@@ -68,6 +68,8 @@ struct VirtioBlkDev {
     uintptr_t mmio = 0;
     uintptr_t modern_notify = 0;
     uintptr_t modern_isr = 0;
+    uintptr_t modern_notify_base = 0;
+    uint32_t modern_notify_mult = 0;
     uint16_t io_port = 0;
     uintptr_t dma_va = 0;
     uint64_t dma_pa = 0;
@@ -125,16 +127,16 @@ struct VirtioBlkDev {
                 if (r > 0) {
                     ++base.irq_wakeups;
                 }
+                // Acknowledge before looking: a completion after this raises a new interrupt.
+                ack_isr();
                 blk_mb();
                 if (*used_idx_ptr == avail_idx) {
                     if (r == 0) {
                         irq_wait_broken = true;
                     }
-                    ack_isr();
                     return true;
                 }
                 if (r < 0) break;
-                ack_isr();
             }
         }
 
@@ -159,14 +161,26 @@ struct VirtioBlkDev {
         }
         if (base.irq_id != 0) ack_isr();
         if (*used_idx_ptr == avail_idx) return true;
-        // A late completion must never be mistaken for the next request.
-        // Stop accepting I/O until the device is reinitialized.
+        // A late completion must never be mistaken for the next request: reset the
+        // device, which drops the request, and set the queue up again from scratch.
         ready = false;
+        for (uint32_t i = used_off; i < buf_off; ++i) reinterpret_cast<volatile uint8_t*>(dma_va)[i] = 0;
+        for (uint32_t i = avail_off; i < used_off; ++i) reinterpret_cast<volatile uint8_t*>(dma_va)[i] = 0;
+        avail_idx = 0;
+        ready = program();
         return false;
     }
+
+    // Resets the device and programs queue 0 over the already allocated DMA area.
+    bool program();
 };
 
 VirtioBlkDev g_vblk{};
+
+bool program_mmio(VirtioBlkDev& d);
+bool program_pci_io(VirtioBlkDev& d);
+bool program_pci_mmio(VirtioBlkDev& d);
+bool program_modern(VirtioBlkDev& d);
 
 bool vblk_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
                        const SgSeg* segs, size_t seg_count) {
@@ -406,6 +420,18 @@ bool init_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va, uintptr_t 
         mmio_r32(d.mmio + kVirtioDeviceId) != 2u) {
         return false;
     }
+    d.ready = d.program();
+    return d.ready;
+}
+
+bool VirtioBlkDev::program() {
+    if (is_pci_modern) return program_modern(*this);
+    if (is_pci_mmio) return program_pci_mmio(*this);
+    if (is_pci) return program_pci_io(*this);
+    return program_mmio(*this);
+}
+
+bool program_mmio(VirtioBlkDev& d) {
     mmio_w32(d.mmio + kVirtioStatus, 0);
     blk_mb();
     mmio_w32(d.mmio + kVirtioStatus, 1u | 2u);
@@ -435,7 +461,6 @@ bool init_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va, uintptr_t 
     mmio_w32(d.mmio + kVirtioQueueDevHigh,  static_cast<uint32_t>(used_pa >> 32));
     mmio_w32(d.mmio + kVirtioQueueReady, 1);
     mmio_w32(d.mmio + kVirtioStatus, 1u | 2u | 8u | 4u);
-    d.ready = true;
     return true;
 }
 
@@ -464,12 +489,26 @@ bool init_pci_io(VirtioBlkDev& d, abi::IoRing& ring, uint16_t port, uintptr_t va
     if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return false;
     d.dma_pa = pa;
 
-    io_w32(static_cast<uint16_t>(d.io_port + 0x08), static_cast<uint32_t>(d.dma_pa >> 12));
-    io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u | 4u);
-    d.ready = true;
-    return true;
+    d.ready = d.program();
+    return d.ready;
 #else
     (void)d; (void)ring; (void)port; (void)va;
+    return false;
+#endif
+}
+
+bool program_pci_io(VirtioBlkDev& d) {
+#if defined(__i386__) || defined(__x86_64__)
+    io_w8(static_cast<uint16_t>(d.io_port + 0x12), 0);
+    blk_mb();
+    io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u);
+    io_w32(static_cast<uint16_t>(d.io_port + 0x04), 0);
+    io_w16(static_cast<uint16_t>(d.io_port + 0x0E), 0);
+    io_w32(static_cast<uint16_t>(d.io_port + 0x08), static_cast<uint32_t>(d.dma_pa >> 12));
+    io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u | 4u);
+    return true;
+#else
+    (void)d;
     return false;
 #endif
 }
@@ -499,9 +538,18 @@ bool init_pci_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va, uintpt
     if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return false;
     d.dma_pa = pa;
 
+    d.ready = d.program();
+    return d.ready;
+}
+
+bool program_pci_mmio(VirtioBlkDev& d) {
+    pci_mmio_w8(d.mmio + 0x12, 0);
+    blk_mb();
+    pci_mmio_w8(d.mmio + 0x12, 1u | 2u);
+    pci_mmio_w32(d.mmio + 0x04, 0);
+    pci_mmio_w16(d.mmio + 0x0E, 0);
     pci_mmio_w32(d.mmio + 0x08, static_cast<uint32_t>(d.dma_pa >> 12));
     pci_mmio_w8(d.mmio + 0x12, 1u | 2u | 4u);
-    d.ready = true;
     return true;
 }
 
@@ -524,7 +572,14 @@ bool init_pci_modern(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t bar_va,
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
     if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return false;
     d.dma_pa = pa;
+    d.modern_notify_base = bar_va + caps.notify_off;
+    d.modern_notify_mult = caps.notify_mult;
+    d.ready = d.program();
+    return d.ready;
+}
 
+bool program_modern(VirtioBlkDev& d) {
+    const uintptr_t cfg = d.mmio;
     pci_mmio_w8(cfg + 0x14, 0);
     blk_mb();
     pci_mmio_w8(cfg + 0x14, 1u | 2u);
@@ -543,7 +598,7 @@ bool init_pci_modern(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t bar_va,
     else return false;
     pci_mmio_w16(cfg + 0x18, d.qsz);
     const uint16_t notify_off = pci_mmio_r16(cfg + 0x1E);
-    d.modern_notify = bar_va + caps.notify_off + static_cast<uintptr_t>(notify_off) * caps.notify_mult;
+    d.modern_notify = d.modern_notify_base + static_cast<uintptr_t>(notify_off) * d.modern_notify_mult;
 
     const uint64_t desc_pa  = d.dma_pa + 0x000;
     const uint64_t avail_pa = d.dma_pa + d.avail_off;
@@ -556,7 +611,6 @@ bool init_pci_modern(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t bar_va,
     pci_mmio_w32(cfg + 0x34, static_cast<uint32_t>(used_pa >> 32));
     pci_mmio_w16(cfg + 0x1C, 1);
     pci_mmio_w8(cfg + 0x14, 1u | 2u | 8u | 4u);
-    d.ready = true;
     return true;
 }
 

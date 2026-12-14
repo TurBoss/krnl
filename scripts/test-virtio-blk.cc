@@ -1,3 +1,4 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 // Host regression test. From the repository root, run
 // c++ -std=c++20 -O2 -Iinclude -Iuser -Iblk scripts/test-virtio-blk.cc -o build/test-virtio-blk
@@ -20,7 +21,7 @@ alignas(4096) uint8_t dma[4096];
 uint32_t regs[128];
 blk::VirtioBlkDev dev;
 unsigned irqs, yields, sleeps;
-bool stall;
+bool stall, complete_on_irq;
 
 volatile uint16_t& used_idx() {
     return *reinterpret_cast<volatile uint16_t*>(dma + dev.used_off + 2);
@@ -31,6 +32,10 @@ int32_t usr::fake_ring_call(abi::IoRing&, const abi::Sqe& sqe) {
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
     case abi::OpCode::kIrqWait:
         ++irqs;
+        if (complete_on_irq) {
+            dma[dev.buf_off + 0x300] = 0;
+            used_idx() = dev.avail_idx;
+        }
         return 1; // Another device keeps asserting the shared line.
     case abi::OpCode::kYield:
         if (++yields == 1 && !stall) {
@@ -64,11 +69,15 @@ int main() {
     assert(blk::vblk_io_direct_batch(&dev.base, ring, batch, 2));
     assert(irqs && yields && sleeps == 2 && dev.avail_idx == 0);
 
-    // Once timed out, never reuse the live chain, even after a late reply.
+    // A timeout resets the device, which drops the live chain, and sets the queue up again.
+    regs[blk::kVirtioQueueNumMax / 4] = 8;
     stall = true;
     assert(!blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));
-    assert(!dev.ready);
-    used_idx() = 1;
-    assert(!blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));
+    assert(dev.ready && dev.avail_idx == 0 && used_idx() == 0);
+    assert(regs[blk::kVirtioStatus / 4] == (1u | 2u | 8u | 4u));
+
+    // The reprogrammed queue serves the next request.
+    complete_on_irq = true;
+    assert(blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));
     assert(dev.avail_idx == 1);
 }
