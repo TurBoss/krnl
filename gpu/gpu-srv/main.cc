@@ -1254,13 +1254,18 @@ bool vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off) {
 bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va) {
     if (g_tex_slab_va == 0) {
         uint64_t sva = 0;
-        // A 512 MiB auto-mapping can start just past the first client's SHM
-        // and cover the remaining slots. Leave the whole client window free.
+        // A kernel-placed slab can start just past the first client's SHM and cover
+        // the remaining slots: prefer the range above the whole client window.
         const uintptr_t base = shm_va_base() + kMaxMappedShm * kFbShmStride;
-        abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, base, static_cast<uint32_t>(kTexSlabBytes),
-                                    abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 202);
-        mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
-        if (usr::ring_call(ring, mp) != 0 || sva == 0 || !g_slab_heap.init(sva, kTexSlabBytes)) return false;
+        int32_t rc = abi::kErrNoMem;
+        const uintptr_t tries[2] = {base, 0u};
+        for (uintptr_t want : tries) {
+            abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, want, static_cast<uint32_t>(kTexSlabBytes),
+                                        abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 202);
+            mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
+            if ((rc = usr::ring_call(ring, mp)) == 0 && sva != 0) break;
+        }
+        if (rc != 0 || sva == 0 || !g_slab_heap.init(sva, kTexSlabBytes)) return false;
         g_tex_slab_va = static_cast<uintptr_t>(sva);
     }
     va = g_slab_heap.alloc(bytes);
@@ -1705,8 +1710,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     p = usr::append_str(out, p, "NO-FB");
                 }
-                const size_t n = (p < msg.len) ? p : msg.len;
-                for (size_t i = 0; i < n; ++i) buf[i] = out[i];
+                // Honour the read offset so readers that continue to EOF (cat) terminate.
+                const size_t off = msg.file_offset < p ? static_cast<size_t>(msg.file_offset) : p;
+                const size_t n = (p - off < msg.len) ? p - off : msg.len;
+                for (size_t i = 0; i < n; ++i) buf[i] = out[off + i];
                 if (n < msg.len) buf[n] = '\0';
                 reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_drm && buf) {
