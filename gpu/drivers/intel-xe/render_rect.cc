@@ -1,0 +1,194 @@
+// Intel Xe (DG1) internal rectangle draws on the RCS: scaled blits, texel copies into shadows and masked clears
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "render.h"
+#include "core/mem.h"
+
+namespace fb::xe {
+
+namespace {
+
+namespace P = gpu::pipe;
+namespace S = gpu::shader;
+
+// Rect draws share a batch until its state reaches this size (binding tables stay below 64 KB).
+constexpr uint32_t kRectBatchState = 32 * 1024;
+
+// Position and texture coordinate pass through.
+S::Module rect_vs() {
+    S::Module m;
+    m.stage = S::Stage::kVertex;
+    const uint32_t pos = m.input(S::Sem::kGeneric, 0), tc = m.input(S::Sem::kGeneric, 1);
+    const uint32_t opos = m.output(S::Sem::kPosition), otc = m.output(S::Sem::kGeneric, 0);
+    m.emit(S::Op::kMov, S::odst(opos), S::isrc(pos));
+    m.emit(S::Op::kMov, S::odst(otc), S::isrc(tc));
+    return m;
+}
+
+// Filtered sample of unit 0 (2D) at the interpolated normalized coordinate.
+S::Module sample_fs() {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
+    const uint32_t o = m.output(S::Sem::kColor);
+    m.sampler(0, S::TexTarget::k2D);
+    S::Inst& in = m.emit(S::Op::kTex, S::odst(o), S::isrc(tc));
+    in.unit = 0, in.target = S::TexTarget::k2D;
+    return m;
+}
+
+// Texel fetch of unit 0 at the floored texel coordinate: integer formats and bit-exact copies.
+S::Module fetch_fs() {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
+    const uint32_t o = m.output(S::Sem::kColor);
+    m.sampler(0, S::TexTarget::k2D, S::TexRet::kUint);
+    const uint32_t t = m.temp();
+    m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
+    m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
+    m.emit(S::Op::kMov, S::rdst(t, 4), S::msrc(m.imm_u(0, 0, 0, 0)));
+    S::Inst& f = m.emit(S::Op::kTxf, S::odst(o), S::rsrc(t), S::rsrc(t, S::swz_rep(2)));
+    f.unit = 0, f.target = S::TexTarget::k2D;
+    return m;
+}
+
+// Constant output from c0: clears (raw bits, so integer targets receive exact values).
+S::Module const_fs() {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t o = m.output(S::Sem::kColor);
+    m.cbuf(0, 1);
+    m.emit(S::Op::kMov, S::odst(o), S::csrc(0, 0));
+    return m;
+}
+
+// No outputs: depth-only pipe draws without a fragment shader.
+S::Module empty_fs() {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    return m;
+}
+
+XeShader* build(Device& d, const S::Module& m, const char* name) {
+    const char* err = nullptr;
+    if (!S::validate(m, &err)) {
+        d.log("render: internal shader invalid:", ~0ull, name);
+        return nullptr;
+    }
+    XeShader* s = shader_create(d, m, eu::CgOptions{});
+    if (!s) d.log("render: internal shader did not compile:", ~0ull, name);
+    return s;
+}
+
+float ndc(uint32_t v, uint32_t size) { return 2.0f * static_cast<float>(v) / static_cast<float>(size) - 1.0f; }
+
+// Accumulates rect draws into batches.
+struct RectBatch {
+    Device& d;
+    Batch b;
+    DrawSetup* s = nullptr;
+    bool ok = true;
+    explicit RectBatch(Device& dev) : d(dev), s(gpu::make<DrawSetup>()) { ok = s != nullptr; }
+    ~RectBatch() { gpu::destroy(s); }
+
+    // Fresh draw state for a rectangle r of dst; texture coordinates per corner (x0, y0, x1, y1).
+    DrawSetup& begin(const HwSurf& dst, const P::Rect& r, const float tc[4], const XeShader* fs) {
+        *s = DrawSetup{};
+        const float x0 = ndc(r.x, dst.width), x1 = ndc(r.x + r.w, dst.width);
+        const float y0 = ndc(r.y, dst.height), y1 = ndc(r.y + r.h, dst.height);
+        const float v[4][8] = {
+            {x0, y0, 0, 1, tc[0], tc[1], 0, 1},
+            {x1, y0, 0, 1, tc[2], tc[1], 0, 1},
+            {x0, y1, 0, 1, tc[0], tc[3], 0, 1},
+            {x1, y1, 0, 1, tc[2], tc[3], 0, 1},
+        };
+        s->vb[0].addr = b.put(v, sizeof(v), 64), s->vb[0].size = sizeof(v), s->vb[0].stride = 32;
+        s->vb[0].local = true;
+        for (uint32_t l = 0; l < 2; ++l) {
+            s->elem[l].vb = 0, s->elem[l].offset = 16 * l, s->elem[l].format = 0; // R32G32B32A32_FLOAT
+            s->elem[l].comps = 4, s->elem_valid[l] = true;
+        }
+        s->vs = d.r3d->rect_vs, s->fs = fs;
+        s->rt[0] = dst, s->nrt = 1;
+        s->rt_alpha_one[0] = false;
+        s->vp.x = 0, s->vp.y = 0, s->vp.w = static_cast<float>(dst.width), s->vp.h = static_cast<float>(dst.height);
+        s->vp.znear = 0, s->vp.zfar = 1;
+        s->rs.flags = abi::kPipeRsFrontCcw, s->rs.cull = abi::PipeCull::kNone;
+        s->fb_width = dst.width, s->fb_height = dst.height;
+        s->draw.prim = abi::PipePrim::kTriangleStrip, s->draw.count = 4, s->draw.instances = 1;
+        return *s;
+    }
+
+    bool draw() {
+        ok = ok && emit_draw(d, b, *s);
+        if (ok && b.state.size() * 4 >= kRectBatchState) ok = flush();
+        return ok;
+    }
+
+    bool flush() {
+        if (ok && b.cmd.size()) ok = render_submit(d, b);
+        b.reset();
+        return ok;
+    }
+};
+
+} // namespace
+
+bool rect_init(Device& d) {
+    Render& r = *d.r3d;
+    r.rect_vs = build(d, rect_vs(), "rect_vs");
+    r.rect_sample = build(d, sample_fs(), "sample_fs");
+    r.rect_fetch = build(d, fetch_fs(), "fetch_fs");
+    r.rect_const = build(d, const_fs(), "const_fs");
+    r.empty_fs = build(d, empty_fs(), "empty_fs");
+    return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_const && r.empty_fs;
+}
+
+bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint32_t c[4], uint8_t mask) {
+    RectBatch rb(d);
+    if (!rb.ok) return false;
+    const float tc[4] = {};
+    DrawSetup& s = rb.begin(dst, r, tc, d.r3d->rect_const);
+    s.blend[0].color_mask = mask;
+    s.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c), s.cb[1][0].bytes = 16;
+    return rb.draw() && rb.flush();
+}
+
+bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, const P::Rect& sr,
+               abi::PipeFilter f, bool integer) {
+    RectBatch rb(d);
+    if (!rb.ok) return false;
+    float tc[4] = {static_cast<float>(sr.x), static_cast<float>(sr.y), static_cast<float>(sr.x + sr.w),
+                   static_cast<float>(sr.y + sr.h)};
+    if (!integer) {
+        tc[0] /= static_cast<float>(src.width), tc[2] /= static_cast<float>(src.width);
+        tc[1] /= static_cast<float>(src.height), tc[3] /= static_cast<float>(src.height);
+    }
+    DrawSetup& s = rb.begin(dst, dr, tc, integer ? d.r3d->rect_fetch : d.r3d->rect_sample);
+    s.tex[1][0] = src;
+    P::Sampler& sm = s.samp[1][0];
+    sm.wrap[0] = sm.wrap[1] = sm.wrap[2] = abi::PipeWrap::kClampToEdge;
+    sm.min = sm.mag = f, sm.mip = abi::PipeMipFilter::kNone;
+    sm.min_lod = sm.max_lod = 0;
+    return rb.draw() && rb.flush();
+}
+
+bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
+    RectBatch rb(d);
+    if (!rb.ok) return false;
+    for (uint32_t i = 0; i < n && rb.ok; ++i) {
+        const P::Rect r{0, 0, c[i].w, c[i].h};
+        const float tc[4] = {0, 0, static_cast<float>(c[i].w), static_cast<float>(c[i].h)};
+        DrawSetup& s = rb.begin(c[i].dst, r, tc, d.r3d->rect_fetch);
+        s.blend[0].color_mask = c[i].mask;
+        s.tex[1][0] = c[i].src;
+        P::Sampler& sm = s.samp[1][0];
+        sm.min = sm.mag = abi::PipeFilter::kNearest, sm.mip = abi::PipeMipFilter::kNone;
+        rb.draw();
+    }
+    return rb.flush();
+}
+
+} // namespace fb::xe
