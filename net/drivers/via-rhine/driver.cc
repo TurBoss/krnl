@@ -292,6 +292,7 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.name = (pinfo.device == abi::kPciDevViaRhine1) ? "via-rhine1"
                 : (pinfo.device == abi::kPciDevViaRhine2) ? "via-rhine2"
                 : "via-rhine3";
+    d.base.rx_ring_size   = kRxRingSize;
     d.base.tx_frame       = rhine_tx_frame;
     d.base.tx_frame_direct = rhine_tx_direct;
     d.base.rx_has_pending = rhine_rx_has_pending;

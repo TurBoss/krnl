@@ -7,12 +7,10 @@
 namespace net {
 namespace {
 
-constexpr uint32_t kRxDescCount = 16u;
-constexpr uint32_t kRxDescMask  = kRxDescCount - 1u;
+[[maybe_unused]] constexpr uint32_t kMaxRxDescCount = 128u;
 constexpr uint32_t kTxDescCount = 16u;
 constexpr uint32_t kTxDescMask  = kTxDescCount - 1u;
 constexpr uint32_t kBufStride   = 1536u;
-constexpr uint32_t kRxPktBytes  = kRxDescCount * kBufStride; // 24 KiB (0x6000)
 constexpr uint32_t kTxPktBytes  = kTxDescCount * kBufStride; // 24 KiB (0x6000)
 
 struct E1000RxDesc {
@@ -45,6 +43,7 @@ struct E1000Dev {
     uint64_t  rx_pkt_pa = 0;
     uintptr_t tx_pkt_va = 0;
     uint64_t  tx_pkt_pa = 0;
+    uint32_t  rx_ring_size = 16u;
     uint32_t  tx_tail = 0;
     uint32_t  rx_cur = 0;
 };
@@ -128,7 +127,7 @@ bool e1000_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* le
     auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(d->rxq_va);
     if ((rxd[d->rx_cur].status & 1u) == 0) return false;
     const uint32_t idx = d->rx_cur;
-    d->rx_cur = (idx + 1u) & kRxDescMask;
+    d->rx_cur = (idx + 1u) & (d->rx_ring_size - 1u);
     *frame_out = reinterpret_cast<const volatile uint8_t*>(d->rx_pkt_va + static_cast<uintptr_t>(idx) * kBufStride);
     *len_out = abi::le16_to_cpu(rxd[idx].length);
     *token_out = idx;
@@ -137,7 +136,7 @@ bool e1000_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* le
 
 void e1000_rx_repost(NicDev* self, uint32_t token) {
     auto* d = reinterpret_cast<E1000Dev*>(self);
-    if (token >= kRxDescCount) return;
+    if (token >= d->rx_ring_size) return;
     auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(d->rxq_va);
     rxd[token].status = 0;
     nic_mb();
@@ -192,17 +191,38 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uintptr_t base = nic_dma_va_base();
     d.rxq_va    = base + 0x0000u; //  4 KiB (0x0000..0x0FFF)
     d.txq_va    = base + 0x1000u; //  4 KiB (0x1000..0x1FFF)
-    d.rx_pkt_va = base + 0x2000u; // 24 KiB (0x2000..0x7FFF)
     d.tx_pkt_va = base + 0x8000u; // 24 KiB (0x8000..0xDFFF)
     if (!nic_alloc_dma(ring, d.rxq_va, 4096u, &d.rxq_pa) ||
         !nic_alloc_dma(ring, d.txq_va, 4096u, &d.txq_pa) ||
-        !nic_alloc_dma(ring, d.rx_pkt_va, kRxPktBytes, &d.rx_pkt_pa) ||
         !nic_alloc_dma(ring, d.tx_pkt_va, kTxPktBytes, &d.tx_pkt_pa)) {
         return nullptr;
     }
+    d.rx_ring_size = 0u;
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    const uintptr_t hi_rx_va = 0x0000001001400000ULL;
+    constexpr uint32_t kRingCandidates[] = {128u, 64u, 32u};
+#else
+    const uintptr_t hi_rx_va = 0x10A00000U;
+    constexpr uint32_t kRingCandidates[] = {32u};
+#endif
+    for (uint32_t cand : kRingCandidates) {
+        if (cand <= kMaxRxDescCount &&
+            nic_alloc_dma(ring, hi_rx_va, cand * kBufStride, &d.rx_pkt_pa)) {
+            d.rx_pkt_va = hi_rx_va;
+            d.rx_ring_size = cand;
+            break;
+        }
+    }
+    if (d.rx_ring_size == 0u) {
+        d.rx_pkt_va = base + 0x2000u; // 16 x 1536 = 24 KiB fallback
+        if (!nic_alloc_dma(ring, d.rx_pkt_va, 16u * kBufStride, &d.rx_pkt_pa)) {
+            return nullptr;
+        }
+        d.rx_ring_size = 16u;
+    }
 
     auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(d.rxq_va);
-    for (uint32_t i = 0; i < kRxDescCount; ++i) {
+    for (uint32_t i = 0; i < d.rx_ring_size; ++i) {
         rxd[i].addr = abi::cpu_to_le64(d.rx_pkt_pa + static_cast<uint64_t>(i) * kBufStride);
         rxd[i].length = 0;
         rxd[i].checksum = 0;
@@ -212,10 +232,10 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     e_w32(d.mmio, 0x2800, static_cast<uint32_t>(d.rxq_pa & 0xFFFFFFFFu));
     e_w32(d.mmio, 0x2804, static_cast<uint32_t>(d.rxq_pa >> 32));
-    e_w32(d.mmio, 0x2808, kRxDescCount * sizeof(E1000RxDesc));
+    e_w32(d.mmio, 0x2808, d.rx_ring_size * sizeof(E1000RxDesc));
     e_w32(d.mmio, 0x2810, 0);
     e_w32(d.mmio, 0x0100, (1u << 1) | (1u << 3) | (1u << 4) | (1u << 15) | (1u << 26));
-    e_w32(d.mmio, 0x2818, kRxDescCount - 1u);
+    e_w32(d.mmio, 0x2818, d.rx_ring_size - 1u);
 
     auto* txd = reinterpret_cast<volatile E1000TxDesc*>(d.txq_va);
     for (uint32_t i = 0; i < kTxDescCount; ++i) {
@@ -242,6 +262,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e_w32(d.mmio, 0x00D0, (1u << 7) | (1u << 6) | (1u << 2));
 
     d.base.name = "e1000";
+    d.base.rx_ring_size = d.rx_ring_size;
     d.base.needs_rx_poll_sleep = true;
     d.base.tx_frame = e1000_tx_frame;
     d.base.tx_frame_direct = e1000_tx_frame_direct;

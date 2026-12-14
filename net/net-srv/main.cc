@@ -16,10 +16,10 @@ uintptr_t shm_va_base() {
 #endif
 }
 
-constexpr size_t kTftpCap = 256u * 1024u;
+// Dynamically sized TFTP buffer, TCP receive buffer, and advertised window (scaled from NIC RX ring at boot).
+size_t   g_tftp_cap = 0;
 
 constexpr size_t kMaxMappedShm = 64;
-// Dynamically sized TCP receive buffer and advertised window (scaled from NIC RX ring at boot).
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
 constexpr uintptr_t kShmSlotStride = 0x40000u; // 256 KiB per SHM slot (supports 64 KiB client SHMs)
 constexpr size_t kMaxTcpRxBufCap   = 262144u;  // Up to 256 KiB per-connection dynamic TCP RX buffer
@@ -29,6 +29,7 @@ constexpr size_t kMaxTcpRxBufCap   = 65536u;   // Up to 64 KiB per-connection dy
 #endif
 size_t   g_tcp_rx_buf_cap  = 32768u;
 uint32_t g_tcp_max_adv_wnd = 16384u;
+uint8_t  g_tcp_rx_wscale   = 0u;
 inline uint16_t tcp_adv_wnd(size_t avail) {
     if (avail > g_tcp_max_adv_wnd) avail = g_tcp_max_adv_wnd;
     if (avail > 65535u) avail = 65535u;
@@ -137,9 +138,17 @@ bool parse_ipv4_str(const char* s, size_t len, uint8_t out[4]) {
     return true;
 }
 
-constexpr size_t kMaxConns = 8;
+constexpr size_t kFallbackConns = 8;
+constexpr size_t kMaxOooSegs    = 8;
+constexpr size_t kOooSegStride  = 1536u;
 
 enum class ConnState : uint8_t { kFree = 0, kAllocated = 1, kEstablished = 2, kClosed = 3, kListening = 4 };
+
+struct OooSeg {
+    uint32_t seq;
+    uint16_t len;
+    bool     used;
+};
 
 struct NetConn {
     ConnState state;
@@ -152,10 +161,15 @@ struct NetConn {
     uint16_t src_port;
     uint32_t seq;
     uint32_t ack;
+    uint32_t peer_wnd;
+    uint8_t  rx_wscale;
+    uint8_t  peer_wscale;
+    bool     wscale_ok;
     uint32_t tx_bytes;
     uint32_t retransmits;
     uint32_t rx_segs;
     uint32_t rx_ooo;
+    uint32_t rx_ooo_reass;
     uint32_t rx_dup;
     uint32_t rx_trunc;
     uint32_t acks_tx;
@@ -169,17 +183,117 @@ struct NetConn {
     char*  rx_buf;
     size_t rx_cap;
     size_t rx_len;
+    uint8_t* ooo_buf;
+    OooSeg ooo_meta[kMaxOooSegs];
     char   rx_fallback[256];
 };
+
+inline uint16_t tcp_adv_wnd_conn(const NetConn& c, size_t avail) {
+    uint32_t cap = g_tcp_max_adv_wnd;
+    if (c.wscale_ok && c.rx_wscale > 0u) {
+        const size_t scaled_cap = (c.rx_cap > 4096u) ? (c.rx_cap - 4096u) : c.rx_cap;
+        if (scaled_cap > cap) cap = static_cast<uint32_t>(scaled_cap);
+    }
+    if (avail > cap) avail = cap;
+    if (c.wscale_ok && c.rx_wscale > 0u) {
+        avail >>= c.rx_wscale;
+    }
+    if (avail > 65535u) avail = 65535u;
+    return static_cast<uint16_t>(avail);
+}
+
+inline void tcp_clear_ooo(NetConn& c) {
+    for (size_t i = 0; i < kMaxOooSegs; ++i) c.ooo_meta[i].used = false;
+}
+
+inline void tcp_drain_ooo(NetConn& c) {
+    if (!c.ooo_buf || !c.rx_buf) return;
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (size_t i = 0; i < kMaxOooSegs; ++i) {
+            if (!c.ooo_meta[i].used) continue;
+            const uint32_t sseq = c.ooo_meta[i].seq;
+            const size_t slen = c.ooo_meta[i].len;
+            const int32_t diff = static_cast<int32_t>(sseq - c.ack);
+            if (diff > 0) continue;
+            const size_t skip = static_cast<size_t>(-diff);
+            if (skip >= slen) {
+                c.ooo_meta[i].used = false;
+                progress = true;
+                continue;
+            }
+            const size_t take = slen - skip;
+            const size_t avail = (c.rx_cap > c.rx_len + 1u) ? (c.rx_cap - 1u - c.rx_len) : 0u;
+            if (avail < take) return; // Keep in OOO until space opens
+            net::nic_fast_copy(c.rx_buf + c.rx_len, c.ooo_buf + i * kOooSegStride + skip, take);
+            c.rx_len += take;
+            c.rx_buf[c.rx_len] = '\0';
+            c.ack += static_cast<uint32_t>(take);
+            c.ooo_meta[i].used = false;
+            ++c.rx_ooo_reass;
+            progress = true;
+        }
+    }
+}
+
+inline void tcp_ingest_segment(NetConn& c, uint32_t seg_seq, const uint8_t* data, size_t plen) {
+    if (plen == 0 || !c.rx_buf) return;
+    ++c.rx_segs;
+    const int32_t diff = static_cast<int32_t>(seg_seq - c.ack);
+    if (diff <= 0) {
+        const size_t skip = static_cast<size_t>(-diff);
+        if (skip >= plen) {
+            ++c.rx_dup;
+            return;
+        }
+        const size_t take = plen - skip;
+        const size_t avail = (c.rx_cap > c.rx_len + 1u) ? (c.rx_cap - 1u - c.rx_len) : 0u;
+        const size_t cp = (take < avail) ? take : avail;
+        if (cp < take) ++c.rx_trunc;
+        net::nic_fast_copy(c.rx_buf + c.rx_len, data + skip, cp);
+        c.rx_len += cp;
+        c.rx_buf[c.rx_len] = '\0';
+        c.ack += static_cast<uint32_t>(cp);
+        tcp_drain_ooo(c);
+    } else {
+        ++c.rx_ooo;
+        // Buffer out-of-order segment in per-connection OOO slab for fast reassembly.
+        if (c.ooo_buf && plen <= kOooSegStride && static_cast<size_t>(diff) < c.rx_cap) {
+            for (size_t i = 0; i < kMaxOooSegs; ++i) {
+                if (c.ooo_meta[i].used && c.ooo_meta[i].seq == seg_seq) return; // Already buffered
+            }
+            for (size_t i = 0; i < kMaxOooSegs; ++i) {
+                if (!c.ooo_meta[i].used) {
+                    net::nic_fast_copy(c.ooo_buf + i * kOooSegStride, data, plen);
+                    c.ooo_meta[i].seq = seg_seq;
+                    c.ooo_meta[i].len = static_cast<uint16_t>(plen);
+                    c.ooo_meta[i].used = true;
+                    break;
+                }
+            }
+        }
+    }
+}
 
 inline void ensure_conn_rx_buf(abi::IoRing& ring, NetConn& c, bool is_udp, size_t idx) {
     if (c.rx_buf != nullptr && c.rx_cap > 0) return;
     if (!is_udp) {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-        const uintptr_t va = 0x0000001001500000ULL + idx * 0x40000ULL;
+        const uintptr_t va = 0x0000001002000000ULL + idx * 0x40000ULL;
+        const uintptr_t ova = 0x0000001003000000ULL + idx * 0x4000ULL;
 #else
         const uintptr_t va = 0x10B00000U + idx * 0x10000U;
+        const uintptr_t ova = 0x10D00000U + idx * 0x4000U;
 #endif
+        if (!c.ooo_buf) {
+            abi::Sqe omsq = usr::make_sqe(abi::OpCode::kMap, 0, ova,
+                                          static_cast<uint32_t>(kMaxOooSegs * kOooSegStride),
+                                          abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 206);
+            if (usr::ring_call(ring, omsq) == 0) {
+                c.ooo_buf = reinterpret_cast<uint8_t*>(ova);
+            }
+        }
         for (size_t want = g_tcp_rx_buf_cap; want >= 4096u; want >>= 1) {
             abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, va, static_cast<uint32_t>(want),
                                          abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 205);
@@ -191,9 +305,9 @@ inline void ensure_conn_rx_buf(abi::IoRing& ring, NetConn& c, bool is_udp, size_
         }
     } else {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-        const uintptr_t va = 0x0000001001800000ULL + idx * 0x10000ULL;
+        const uintptr_t va = 0x0000001003200000ULL + idx * 0x4000ULL;
 #else
-        const uintptr_t va = 0x10C00000U + idx * 0x4000U;
+        const uintptr_t va = 0x10D80000U + idx * 0x4000U;
 #endif
         for (size_t want = 16384u; want >= 4096u; want >>= 1) {
             abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, va, static_cast<uint32_t>(want),
@@ -209,8 +323,32 @@ inline void ensure_conn_rx_buf(abi::IoRing& ring, NetConn& c, bool is_udp, size_
     c.rx_cap = sizeof(c.rx_fallback);
 }
 
-NetConn g_tcp_conns[kMaxConns];
-NetConn g_udp_conns[kMaxConns];
+NetConn  g_tcp_conns_fallback[kFallbackConns];
+NetConn  g_udp_conns_fallback[kFallbackConns];
+NetConn* g_tcp_conns = g_tcp_conns_fallback;
+NetConn* g_udp_conns = g_udp_conns_fallback;
+size_t   g_max_conns = kFallbackConns;
+
+inline void init_conn_tables(abi::IoRing& ring) {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    const uintptr_t base = 0x0000001001480000ULL;
+    constexpr size_t kConnCandidates[] = {64u, 32u, 16u};
+#else
+    const uintptr_t base = 0x10A80000U;
+    constexpr size_t kConnCandidates[] = {32u, 16u};
+#endif
+    for (size_t n : kConnCandidates) {
+        const size_t bytes = ((n * sizeof(NetConn) * 2u) + 4095u) & ~static_cast<size_t>(4095u);
+        abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, base, static_cast<uint32_t>(bytes),
+                                     abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 207);
+        if (usr::ring_call(ring, msq) == 0) {
+            g_tcp_conns = reinterpret_cast<NetConn*>(base);
+            g_udp_conns = g_tcp_conns + n;
+            g_max_conns = n;
+            return;
+        }
+    }
+}
 uint16_t g_ephemeral_port = 40000u;
 uint32_t g_tcp_isn = 0x10000u;
 
@@ -1286,9 +1424,13 @@ struct NetStack {
                           uint8_t flags, const uint8_t* payload, size_t plen,
                           uint16_t rcv_wnd = static_cast<uint16_t>(g_tcp_max_adv_wnd)) {
         if (plen > 1460u) plen = 1460u;
-        const size_t tcp_len = 20 + plen;
-        const size_t ip_len = 20 + tcp_len;
-        const size_t frame_len = (14 + ip_len) < 60 ? 60 : (14 + ip_len);
+        // Include MSS=1460 + RFC 7323 WScale option on SYN segments.
+        const bool is_syn = ((flags & 0x02u) != 0u && plen == 0u);
+        const size_t opt_len = is_syn ? 8u : 0u;
+        const size_t tcp_hlen = 20u + opt_len;
+        const size_t tcp_len = tcp_hlen + plen;
+        const size_t ip_len = 20u + tcp_len;
+        const size_t frame_len = (14u + ip_len) < 60u ? 60u : (14u + ip_len);
         static uint8_t pkt[1520];
         for (size_t i = 0; i < frame_len; ++i) pkt[i] = 0;
         for (size_t i = 0; i < 6; ++i) pkt[i] = gw_mac[i];
@@ -1322,11 +1464,16 @@ struct NetStack {
         tcp[9] = static_cast<uint8_t>((ack >> 16) & 0xFF);
         tcp[10] = static_cast<uint8_t>((ack >> 8) & 0xFF);
         tcp[11] = static_cast<uint8_t>(ack & 0xFF);
-        tcp[12] = 0x50;
+        tcp[12] = static_cast<uint8_t>((tcp_hlen / 4u) << 4);
         tcp[13] = flags;
         tcp[14] = static_cast<uint8_t>((rcv_wnd >> 8) & 0xFF);
         tcp[15] = static_cast<uint8_t>(rcv_wnd & 0xFF);
-        for (size_t i = 0; i < plen; ++i) tcp[20 + i] = payload[i];
+        if (is_syn) {
+            tcp[20] = 2u; tcp[21] = 4u; tcp[22] = 0x05u; tcp[23] = 0xB4u; // MSS = 1460
+            tcp[24] = 1u;                                                  // NOP
+            tcp[25] = 3u; tcp[26] = 3u; tcp[27] = g_tcp_rx_wscale;         // WScale
+        }
+        if (plen > 0) net::nic_fast_copy(tcp + tcp_hlen, payload, plen);
         const uint16_t tcsum = tcp_checksum(my_ip, dst_ip, tcp, tcp_len);
         tcp[16] = static_cast<uint8_t>((tcsum >> 8) & 0xFF);
         tcp[17] = static_cast<uint8_t>(tcsum & 0xFF);
@@ -1350,40 +1497,28 @@ struct NetStack {
                                      (static_cast<uint32_t>(f[40]) << 8) | f[41];
             const uint32_t tcp_hlen = static_cast<uint32_t>((f[46] >> 4) & 0x0Fu) * 4u;
             const uint8_t flags = f[47];
+            const uint16_t rwnd = static_cast<uint16_t>((f[48] << 8) | f[49]);
             if (tcp_hlen < 20u || ip_tot < 20u + tcp_hlen) return;
             const size_t plen = ip_tot - 20u - tcp_hlen;
             const size_t data_off = 34u + tcp_hlen;
 
-            for (size_t i = 0; i < kMaxConns; ++i) {
+            for (size_t i = 0; i < g_max_conns; ++i) {
                 NetConn& c = g_tcp_conns[i];
                 if (c.state != ConnState::kEstablished || !c.wire_tcp || c.is_v6) continue;
                 if (c.src_port != dst_port || c.dst_port != src_port) continue;
                 if (c.dst_ip[0] != f[26] || c.dst_ip[1] != f[27] ||
                     c.dst_ip[2] != f[28] || c.dst_ip[3] != f[29]) continue;
 
+                c.peer_wnd = static_cast<uint32_t>(rwnd) << (c.wscale_ok ? c.peer_wscale : 0u);
                 if (plen > 0) {
-                    ++c.rx_segs;
-                    if (seg_seq == c.ack) {
-                        const size_t avail = (c.rx_cap > c.rx_len + 1u)
-                            ? (c.rx_cap - 1u - c.rx_len) : 0u;
-                        const size_t cp = (plen < avail) ? plen : avail;
-                        if (cp < plen) ++c.rx_trunc;
-                        net::nic_fast_copy(c.rx_buf + c.rx_len, const_cast<const uint8_t*>(f + data_off), cp);
-                        c.rx_len += cp;
-                        c.rx_buf[c.rx_len] = '\0';
-                        c.ack = seg_seq + static_cast<uint32_t>(cp);
-                    } else if (static_cast<int32_t>(seg_seq - c.ack) > 0) {
-                        ++c.rx_ooo;
-                    } else {
-                        ++c.rx_dup;
-                    }
+                    tcp_ingest_segment(c, seg_seq, const_cast<const uint8_t*>(f + data_off), plen);
                     if (gw_ready && !defer_ack) {
                         const size_t rem = (c.rx_cap > c.rx_len + 1u)
                             ? (c.rx_cap - 1u - c.rx_len) : 0u;
                         ++c.acks_tx;
                         send_tcp_segment(ring, gw_mac, c.dst_ip, c.src_port, c.dst_port,
                                          c.seq, c.ack, 0x10, nullptr, 0,
-                                         tcp_adv_wnd(rem));
+                                         tcp_adv_wnd_conn(c, rem));
                     }
                 }
                 if ((flags & 0x01u) != 0u) {
@@ -1407,7 +1542,7 @@ struct NetStack {
             const size_t plen = static_cast<size_t>(ulen - 8u);
             if (plen == 0) return;
 
-            for (size_t i = 0; i < kMaxConns; ++i) {
+            for (size_t i = 0; i < g_max_conns; ++i) {
                 NetConn& c = g_udp_conns[i];
                 if (c.state != ConnState::kEstablished && c.state != ConnState::kAllocated) continue;
                 if (c.is_v6 || c.src_port != dst_port) continue;
@@ -1446,8 +1581,9 @@ struct NetStack {
     bool wait_tcp_reply(abi::IoRing& ring, const uint8_t dst_ip[4], uint16_t dport, uint16_t sport,
                         uint8_t* out_flags, uint32_t* out_seq,
                         char* out_payload = nullptr, size_t max_payload = 0, size_t* out_plen = nullptr,
-                        uint32_t* out_ack = nullptr) {
+                        uint32_t* out_ack = nullptr, uint16_t* out_wnd = nullptr, uint8_t* out_wscale = nullptr) {
         if (out_plen) *out_plen = 0;
+        if (out_wscale) *out_wscale = 0xFFu;
         for (uint32_t spins = 0; spins < 200u; ++spins) {
             wait_rx_step(ring, spins, 4, 20);
             const volatile uint8_t* f = nullptr;
@@ -1494,9 +1630,30 @@ struct NetStack {
                                            (static_cast<uint32_t>(f[44]) << 8) | f[45];
                             }
                             *out_flags = f[47];
+                            if (out_wnd) {
+                                *out_wnd = static_cast<uint16_t>((f[48] << 8) | f[49]);
+                            }
+                            const uint32_t tcp_hlen = static_cast<uint32_t>((f[46] >> 4) & 0xFu) * 4u;
+                            if (out_wscale && tcp_hlen > 20u && 34u + tcp_hlen <= rlen) {
+                                size_t opos = 54u;
+                                const size_t oend = 34u + tcp_hlen;
+                                while (opos < oend) {
+                                    const uint8_t kind = f[opos];
+                                    if (kind == 0u) break;
+                                    if (kind == 1u) { ++opos; continue; }
+                                    if (opos + 1u >= oend) break;
+                                    const uint8_t olen = f[opos + 1u];
+                                    if (olen < 2u || opos + olen > oend) break;
+                                    if (kind == 3u && olen == 3u) {
+                                        uint8_t ws = f[opos + 2u];
+                                        if (ws > 14u) ws = 14u;
+                                        *out_wscale = ws;
+                                    }
+                                    opos += olen;
+                                }
+                            }
                             if (out_payload && out_plen && max_payload > 0) {
                                 const uint32_t ip_tot = (static_cast<uint32_t>(f[16]) << 8) | f[17];
-                                const uint32_t tcp_hlen = static_cast<uint32_t>((f[46] >> 4) & 0xFu) * 4u;
                                 if (tcp_hlen >= 20u && ip_tot > 20u + tcp_hlen && 14u + ip_tot <= rlen) {
                                     size_t plen = ip_tot - 20u - tcp_hlen;
                                     if (plen > max_payload) plen = max_payload;
@@ -1605,9 +1762,9 @@ size_t append_mac(char* out, size_t pos, const uint8_t mac[6]) {
     return pos;
 }
 
-// Encode server fid: bit 16 = proto (0=tcp, 1=udp), bits 8..11 = conn_id, bits 0..3 = kind (1=clone, 2=ctl, 3=data)
+// Encode server fid: bit 16 = proto (0=tcp, 1=udp), bits 8..15 = conn_id (up to 256), bits 0..3 = kind (1=clone, 2=ctl, 3=data)
 constexpr uint32_t make_net_fid(bool is_udp, uint32_t conn_id, uint32_t kind) {
-    return (is_udp ? (1u << 16) : 0u) | ((conn_id & 0xFu) << 8) | (kind & 0xFu) | 0x100u * 0u | 0x100000u;
+    return (is_udp ? (1u << 16) : 0u) | ((conn_id & 0xFFu) << 8) | (kind & 0xFu) | 0x100000u;
 }
 
 bool sub_eq(const char* a, size_t a_len, const char* b) {
@@ -1776,10 +1933,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     NetStack dev;
+    init_conn_tables(ring);
     dev.nic = net::probe_nic(ring);
     const bool ok = (dev.nic != nullptr);
     if (ok) {
-        const uint32_t rslots = (dev.nic->rx_ring_size >= 16u) ? dev.nic->rx_ring_size : 16u;
+        const uint32_t rslots = (dev.nic->rx_ring_size >= 8u) ? dev.nic->rx_ring_size : 8u;
         uint32_t wnd = ((rslots * 3u) / 4u) * 1448u;
         if (wnd < 8192u) wnd = 8192u;
         if (wnd > 65535u) wnd = 65535u;
@@ -1788,6 +1946,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (cap < 16384u) cap = 16384u;
         if (cap > kMaxTcpRxBufCap) cap = kMaxTcpRxBufCap;
         g_tcp_rx_buf_cap = cap;
+        // RFC 7323 window scale shift: 2 for 256 KiB, 1 for 128 KiB, 0 for <= 64 KiB.
+        g_tcp_rx_wscale = (cap >= 262144u) ? 2u : (cap >= 131072u) ? 1u : 0u;
     }
     bool gw_ready = false;
     uint8_t saved_gw_mac[6]{};
@@ -2022,7 +2182,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const size_t slen = (msg.len <= sizeof(msg.data)) ? msg.len : sizeof(msg.data);
                     if (sub_eq(sub, slen, "clone")) {
                         int32_t slot = -1;
-                        for (size_t i = 0; i < kMaxConns; ++i) {
+                        for (size_t i = 0; i < g_max_conns; ++i) {
                             if (table[i].state == ConnState::kFree) {
                                 slot = static_cast<int32_t>(i);
                                 break;
@@ -2044,24 +2204,34 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             g_tcp_isn += 0x10001u;
                             table[slot].seq = g_tcp_isn;
                             table[slot].ack = 0;
+                            table[slot].peer_wnd = 65535u;
+                            table[slot].rx_wscale = g_tcp_rx_wscale;
+                            table[slot].peer_wscale = 0u;
+                            table[slot].wscale_ok = false;
                             table[slot].tx_bytes = 0;
                             table[slot].peer_id = -1;
                             table[slot].accept_head = 0;
                             table[slot].accept_tail = 0;
                             table[slot].rx_len = 0;
+                            tcp_clear_ooo(table[slot]);
                             reply_status = static_cast<int32_t>(
                                 make_net_fid(is_udp, static_cast<uint32_t>(slot), 1));
                         }
-                    } else if (slen >= 5 && sub[0] >= '0' && sub[0] < static_cast<char>('0' + kMaxConns) &&
-                               sub[1] == '/') {
-                        const uint32_t id = static_cast<uint32_t>(sub[0] - '0');
-                        if (table[id].state == ConnState::kFree) {
+                    } else if (slen >= 5 && sub[0] >= '0' && sub[0] <= '9') {
+                        uint32_t id = 0;
+                        size_t dpos = 0;
+                        while (dpos < slen && sub[dpos] >= '0' && sub[dpos] <= '9') {
+                            id = id * 10u + static_cast<uint32_t>(sub[dpos++] - '0');
+                        }
+                        if (dpos == 0 || dpos >= slen || sub[dpos] != '/' || id >= g_max_conns) {
                             reply_status = abi::kErrNoEnt;
-                        } else if (sub_eq(sub + 2, slen - 2, "ctl")) {
+                        } else if (table[id].state == ConnState::kFree) {
+                            reply_status = abi::kErrNoEnt;
+                        } else if (sub_eq(sub + dpos + 1, slen - dpos - 1, "ctl")) {
                             reply_status = static_cast<int32_t>(make_net_fid(is_udp, id, 2));
-                        } else if (sub_eq(sub + 2, slen - 2, "data")) {
+                        } else if (sub_eq(sub + dpos + 1, slen - dpos - 1, "data")) {
                             reply_status = static_cast<int32_t>(make_net_fid(is_udp, id, 3));
-                        } else if (!is_udp && sub_eq(sub + 2, slen - 2, "listen")) {
+                        } else if (!is_udp && sub_eq(sub + dpos + 1, slen - dpos - 1, "listen")) {
                             reply_status = static_cast<int32_t>(make_net_fid(false, id, 4));
                         } else {
                             reply_status = abi::kErrNoEnt;
@@ -2070,25 +2240,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_status = abi::kErrNoEnt;
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                    const uint32_t id = (msg.fid >> 8) & 0xFu;
+                    const uint32_t id = (msg.fid >> 8) & 0xFFu;
                     uint32_t kind = msg.fid & 0xFu;
-                    static char wbuf[2048];
-                    size_t wlen = msg.len;
-                    if (wlen > sizeof(wbuf) - 1) wlen = sizeof(wbuf) - 1;
-                    if (msg.shm_id != 0) {
-                        const char* src = map_client_shm(ring, msg.shm_id, msg.shm_offset, static_cast<uint32_t>(wlen));
-                        if (src) {
-                            for (size_t i = 0; i < wlen; ++i) wbuf[i] = src[msg.shm_offset + i];
-                        } else {
-                            wlen = 0;
-                        }
-                    } else {
-                        if (wlen > sizeof(msg.data)) wlen = sizeof(msg.data);
-                        for (size_t i = 0; i < wlen; ++i) wbuf[i] = msg.data[i];
+                    size_t wlen = 0;
+                    const char* wbuf = resolve_msg_src(ring, msg, &wlen);
+                    static char ctl_wbuf[256];
+                    if (kind == 2) {
+                        size_t cl = (wbuf && wlen < sizeof(ctl_wbuf) - 1) ? wlen : (wbuf ? sizeof(ctl_wbuf) - 1 : 0u);
+                        for (size_t i = 0; i < cl; ++i) ctl_wbuf[i] = wbuf[i];
+                        ctl_wbuf[cl] = '\0';
+                        wbuf = ctl_wbuf;
+                        wlen = cl;
                     }
-                    wbuf[wlen] = '\0';
 
-                    if (id < kMaxConns && kind == 2) { // ctl
+                    if (id < g_max_conns && kind == 2) { // ctl
                         uint8_t ip[4]{};
                         uint8_t ip6[16]{};
                         uint16_t port = 0;
@@ -2143,14 +2308,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     }
                                 }
                                 if (!is_loopback && ok && gw_ready) {
-                                    // Real wire IPv4/TCP SYN (retry once if switch/ARP drops the first SYN)
+                                    // Real wire IPv4/TCP SYN with RFC 7323 WScale (retry once if ARP/switch drops first SYN)
                                     bool syn_ok = false;
                                     uint8_t rflags = 0;
                                     uint32_t rseq = 0;
+                                    uint16_t rwnd = 65535u;
+                                    uint8_t peer_ws = 0xFFu;
                                     for (int syn_try = 0; syn_try < 2 && !syn_ok; ++syn_try) {
                                         dev.send_tcp_segment(ring, saved_gw_mac, ip, table[id].src_port,
                                                              port, table[id].seq, 0, 0x02, nullptr, 0);
-                                        if (dev.wait_tcp_reply(ring, ip, port, table[id].src_port, &rflags, &rseq) &&
+                                        if (dev.wait_tcp_reply(ring, ip, port, table[id].src_port, &rflags, &rseq,
+                                                               nullptr, 0, nullptr, nullptr, &rwnd, &peer_ws) &&
                                             (rflags & 0x04u) == 0u && (rflags & 0x12u) == 0x12u) {
                                             syn_ok = true;
                                         }
@@ -2158,10 +2326,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     if (syn_ok) {
                                         table[id].wire_rx_flags = rflags;
                                         table[id].ack = rseq + 1;
+                                        table[id].rx_wscale = g_tcp_rx_wscale;
+                                        if (peer_ws != 0xFFu) {
+                                            table[id].peer_wscale = peer_ws;
+                                            table[id].wscale_ok = true;
+                                        } else {
+                                            table[id].peer_wscale = 0u;
+                                            table[id].wscale_ok = false;
+                                        }
+                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd) <<
+                                            (table[id].wscale_ok ? table[id].peer_wscale : 0u);
                                         // SYN-ACK received: send ACK to complete 3-way handshake!
                                         table[id].seq += 1;
+                                        const size_t rem_syn = (table[id].rx_cap > 1u) ? (table[id].rx_cap - 1u) : 0u;
                                         dev.send_tcp_segment(ring, saved_gw_mac, ip, table[id].src_port,
-                                                             port, table[id].seq, table[id].ack, 0x10, nullptr, 0);
+                                                             port, table[id].seq, table[id].ack, 0x10, nullptr, 0,
+                                                             tcp_adv_wnd_conn(table[id], rem_syn));
                                         table[id].wire_tcp = true;
                                         table[id].state = ConnState::kEstablished;
                                     } else {
@@ -2173,7 +2353,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 } else if (is_loopback) {
                                     // Check if a local Plan 9 TCP listener is announced on this port.
                                     int32_t listener = -1;
-                                    for (size_t li = 0; li < kMaxConns; ++li) {
+                                    for (size_t li = 0; li < g_max_conns; ++li) {
                                         if (table[li].state == ConnState::kListening && table[li].src_port == port) {
                                             listener = static_cast<int32_t>(li);
                                             break;
@@ -2181,7 +2361,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     }
                                     if (listener >= 0) {
                                         int32_t acc = -1;
-                                        for (size_t ai = 0; ai < kMaxConns; ++ai) {
+                                        for (size_t ai = 0; ai < g_max_conns; ++ai) {
                                             if (table[ai].state == ConnState::kFree) {
                                                 acc = static_cast<int32_t>(ai);
                                                 break;
@@ -2263,8 +2443,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (reply_status == abi::kErrOk) {
                             reply_status = static_cast<int32_t>(wlen);
                         }
-                    } else if (id < kMaxConns && kind == 3 && table[id].state == ConnState::kEstablished) { // data
-                        if (!is_udp && table[id].peer_id >= 0 && table[id].peer_id < static_cast<int32_t>(kMaxConns)) {
+                    } else if (id < g_max_conns && kind == 3 && table[id].state == ConnState::kEstablished && wbuf != nullptr) { // data
+                        if (!is_udp && table[id].peer_id >= 0 && table[id].peer_id < static_cast<int32_t>(g_max_conns)) {
                             NetConn& peer = table[table[id].peer_id];
                             size_t space = (peer.rx_cap > peer.rx_len + 1u)
                                                ? (peer.rx_cap - 1u - peer.rx_len)
@@ -2316,7 +2496,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     dev.send_tcp6_segment(ring, dev.ip6_gw_mac, table[id].dst_ip6,
                                                           table[id].src_port, table[id].dst_port,
                                                           table[id].seq, table[id].ack, 0x10, nullptr, 0,
-                                                          static_cast<uint16_t>(rem));
+                                                          tcp_adv_wnd(rem));
                                 }
                                 if (got_reply && (rflags & 0x04u) != 0) {
                                     table[id].state = ConnState::kClosed;
@@ -2336,16 +2516,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 reply_status = static_cast<int32_t>(sent);
                             }
                         } else if (!is_udp && table[id].wire_tcp && !table[id].is_v6 && ok && gw_ready) {
-                            // Sliding-window MSS (1460B) segmented wire IPv4/TCP TX with exponential retransmit.
+                            // Pipelined multi-segment MSS (1460B) wire IPv4/TCP TX with cumulative ACK & retransmit.
                             constexpr size_t kTcpMss = 1460u;
+                            constexpr size_t kMaxTxBurstSegs = 16u;
+                            static uint8_t tx_rx_tmp[kOooSegStride];
                             size_t sent = 0;
                             while (sent < wlen) {
-                                const size_t seg_len = (wlen - sent > kTcpMss) ? kTcpMss : (wlen - sent);
-                                uint8_t rflags = 0;
-                                uint32_t rseq = 0;
-                                size_t rplen = 0;
-                                bool got_reply = false;
-                                // Drain any stale RX frames before sending so we don't mistake an old packet for our ACK.
+                                // Drain any stale RX frames before sending so peer_wnd & ack are fresh.
                                 {
                                     const volatile uint8_t* f = nullptr;
                                     uint32_t flen = 0, tok = 0;
@@ -2355,69 +2532,94 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         dev.rx_repost(tok);
                                     }
                                 }
-                                const uint32_t expect_ack = table[id].seq + static_cast<uint32_t>(seg_len);
+                                size_t batch_cap = kMaxTxBurstSegs * kTcpMss;
+                                if (table[id].peer_wnd >= kTcpMss && table[id].peer_wnd < batch_cap) {
+                                    batch_cap = table[id].peer_wnd;
+                                }
+                                const size_t batch_len = (wlen - sent > batch_cap) ? batch_cap : (wlen - sent);
+                                const uint32_t batch_start_seq = table[id].seq;
+                                const uint32_t expect_ack = batch_start_seq + static_cast<uint32_t>(batch_len);
+                                uint8_t rflags = 0;
+                                uint32_t rseq = 0;
+                                uint32_t acked_bytes = 0;
+                                bool rx_data_seen = false;
+                                bool got_full_ack = false;
+                                bool got_rst = false;
+                                bool got_fin = false;
                                 const size_t rx_avail = (table[id].rx_cap > table[id].rx_len + 1u)
                                     ? (table[id].rx_cap - 1u - table[id].rx_len) : 0u;
-                                const uint16_t adv_wnd = tcp_adv_wnd(rx_avail);
-                                for (int attempt = 0; attempt < 3 && !got_reply; ++attempt) {
+                                const uint16_t adv_wnd = tcp_adv_wnd_conn(table[id], rx_avail);
+                                for (int attempt = 0; attempt < 3 && !got_full_ack && !got_rst; ++attempt) {
                                     if (attempt > 0) ++table[id].retransmits;
-                                    dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
-                                                         table[id].src_port, table[id].dst_port,
-                                                         table[id].seq, table[id].ack, 0x18,
-                                                         reinterpret_cast<const uint8_t*>(wbuf + sent), seg_len, adv_wnd);
-                                    for (int rtry = 0; rtry < 8 && !got_reply; ++rtry) {
+                                    // Transmit all unacked MSS segments in this batch back-to-back.
+                                    size_t boff = acked_bytes;
+                                    while (boff < batch_len) {
+                                        const size_t sl = (batch_len - boff > kTcpMss) ? kTcpMss : (batch_len - boff);
+                                        const uint8_t seg_flags = (boff + sl >= batch_len) ? 0x18u : 0x10u;
+                                        dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
+                                                             table[id].src_port, table[id].dst_port,
+                                                             batch_start_seq + static_cast<uint32_t>(boff),
+                                                             table[id].ack, seg_flags,
+                                                             reinterpret_cast<const uint8_t*>(wbuf + sent + boff),
+                                                             sl, adv_wnd);
+                                        boff += sl;
+                                    }
+                                    // Wait for cumulative ACK covering batch_len (draining partial ACKs & piggybacked RX).
+                                    for (int rtry = 0; rtry < 32 && !got_full_ack && !got_rst; ++rtry) {
                                         uint32_t rack = 0;
-                                        rplen = 0;
-                                        const size_t cur_avail = (table[id].rx_cap > table[id].rx_len + 1u)
-                                            ? (table[id].rx_cap - 1u - table[id].rx_len) : 0u;
+                                        uint16_t rwnd = 0;
+                                        size_t rplen = 0;
                                         if (!dev.wait_tcp_reply(ring, table[id].dst_ip, table[id].dst_port,
                                                                 table[id].src_port, &rflags, &rseq,
-                                                                table[id].rx_buf + table[id].rx_len, cur_avail, &rplen, &rack)) {
+                                                                reinterpret_cast<char*>(tx_rx_tmp), sizeof(tx_rx_tmp),
+                                                                &rplen, &rack, &rwnd)) {
                                             break;
                                         }
+                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd) <<
+                                            (table[id].wscale_ok ? table[id].peer_wscale : 0u);
                                         if ((rflags & 0x04u) != 0u) {
-                                            got_reply = true;
+                                            got_rst = true;
                                             break;
                                         }
                                         if (rplen > 0) {
-                                            ++table[id].rx_segs;
-                                            if (rseq == table[id].ack) {
-                                                table[id].rx_len += rplen;
-                                                table[id].rx_buf[table[id].rx_len] = '\0';
-                                                table[id].ack = rseq + static_cast<uint32_t>(rplen);
-                                            } else if (static_cast<int32_t>(rseq - table[id].ack) > 0) {
-                                                ++table[id].rx_ooo;
-                                            } else {
-                                                ++table[id].rx_dup;
-                                            }
+                                            tcp_ingest_segment(table[id], rseq, tx_rx_tmp, rplen);
+                                            rx_data_seen = true;
                                         }
-                                        if ((rflags & 0x10u) != 0u &&
-                                            static_cast<int32_t>(rack - expect_ack) >= 0) {
-                                            got_reply = true;
+                                        if ((rflags & 0x01u) != 0u) got_fin = true;
+                                        if ((rflags & 0x10u) != 0u) {
+                                            const int32_t adv = static_cast<int32_t>(rack - batch_start_seq);
+                                            if (adv > 0) {
+                                                const uint32_t adv_u = (static_cast<uint32_t>(adv) > batch_len)
+                                                    ? static_cast<uint32_t>(batch_len) : static_cast<uint32_t>(adv);
+                                                if (adv_u > acked_bytes) acked_bytes = adv_u;
+                                            }
+                                            if (static_cast<int32_t>(rack - expect_ack) >= 0) {
+                                                got_full_ack = true;
+                                            }
                                         }
                                     }
                                 }
-                                if (!got_reply) {
+                                if (acked_bytes == 0 && !got_rst) {
                                     if (sent == 0) reply_status = abi::kErrAgain;
                                     break;
                                 }
-                                table[id].seq += static_cast<uint32_t>(seg_len);
-                                table[id].tx_bytes += static_cast<uint32_t>(seg_len);
-                                sent += seg_len;
-                                if (got_reply && rplen > 0) {
+                                table[id].seq += acked_bytes;
+                                table[id].tx_bytes += acked_bytes;
+                                sent += acked_bytes;
+                                if (rx_data_seen && !got_rst && !got_fin) {
                                     const size_t rem = (table[id].rx_cap > table[id].rx_len + 1u)
                                         ? (table[id].rx_cap - 1u - table[id].rx_len) : 0u;
                                     dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
                                                          table[id].src_port, table[id].dst_port,
                                                          table[id].seq, table[id].ack, 0x10, nullptr, 0,
-                                                         tcp_adv_wnd(rem));
+                                                         tcp_adv_wnd_conn(table[id], rem));
                                 }
-                                if (got_reply && (rflags & 0x04u) != 0) {
+                                if (got_rst) {
                                     table[id].state = ConnState::kClosed;
                                     if (sent == 0) reply_status = abi::kErrReset;
                                     break;
                                 }
-                                if (got_reply && (rflags & 0x01u) != 0) {
+                                if (got_fin) {
                                     // Peer sent FIN: acknowledge FIN and close cleanly.
                                     ++table[id].ack;
                                     dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
@@ -2426,6 +2628,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     table[id].state = ConnState::kClosed;
                                     break;
                                 }
+                                if (!got_full_ack) break;
                             }
                             if (reply_status == abi::kErrOk) {
                                 reply_status = static_cast<int32_t>(sent);
@@ -2477,11 +2680,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (!dst) {
                         reply_status = abi::kErrInval;
                     } else {
-                    const uint32_t id = (msg.fid >> 8) & 0xFu;
+                    const uint32_t id = (msg.fid >> 8) & 0xFFu;
                     uint32_t kind = msg.fid & 0xFu;
                     static char rbuf[4097];
                     size_t rlen = 0;
-                    if (id < kMaxConns) {
+                    if (id < g_max_conns) {
                         if (kind == 1) { // clone -> ASCII conn id
                             rlen = usr::append_uint(rbuf, 0, id);
                             rbuf[rlen] = '\0';
@@ -2498,6 +2701,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 rlen = usr::append_uint(rbuf, rlen, table[id].rx_segs);
                                 rlen = usr::append_str(rbuf, rlen, " ooo=");
                                 rlen = usr::append_uint(rbuf, rlen, table[id].rx_ooo);
+                                rlen = usr::append_str(rbuf, rlen, " reass=");
+                                rlen = usr::append_uint(rbuf, rlen, table[id].rx_ooo_reass);
+                                rlen = usr::append_str(rbuf, rlen, " ws=");
+                                rlen = usr::append_uint(rbuf, rlen, table[id].wscale_ok ? table[id].rx_wscale : 0u);
                                 rlen = usr::append_str(rbuf, rlen, " dup=");
                                 rlen = usr::append_uint(rbuf, rlen, table[id].rx_dup);
                                 rlen = usr::append_str(rbuf, rlen, " trunc=");
@@ -2551,43 +2758,41 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
                                                              table[id].src_port, table[id].dst_port,
                                                              table[id].seq, table[id].ack, 0x10, nullptr, 0,
-                                                             tcp_adv_wnd(rem_w));
+                                                             tcp_adv_wnd_conn(table[id], rem_w));
                                     }
                                 }
                                 // 2. If buffer is still empty, wait for the next TCP segment, then drain burst.
+                                static uint8_t rd_seg_tmp[kOooSegStride];
                                 for (int poll = 0; poll < 4 && table[id].rx_len == 0; ++poll) {
                                     const size_t rx_avail = (table[id].rx_cap > table[id].rx_len + 1u)
                                         ? (table[id].rx_cap - 1u - table[id].rx_len) : 0u;
                                     if (rx_avail == 0) break;
                                     uint8_t rflags = 0;
                                     uint32_t rseq = 0;
+                                    uint16_t rwnd = 0;
                                     size_t rplen = 0;
                                     ++table[id].wait_calls;
                                     const bool got = table[id].is_v6
                                         ? dev.wait_tcp6_reply(ring, table[id].dst_ip6, table[id].dst_port,
                                                               table[id].src_port, &rflags, &rseq,
-                                                              table[id].rx_buf + table[id].rx_len, rx_avail, &rplen)
+                                                              reinterpret_cast<char*>(rd_seg_tmp), sizeof(rd_seg_tmp), &rplen)
                                         : dev.wait_tcp_reply(ring, table[id].dst_ip, table[id].dst_port,
                                                              table[id].src_port, &rflags, &rseq,
-                                                             table[id].rx_buf + table[id].rx_len, rx_avail, &rplen);
+                                                             reinterpret_cast<char*>(rd_seg_tmp), sizeof(rd_seg_tmp), &rplen,
+                                                             nullptr, &rwnd);
                                     if (!got) { ++table[id].wait_to; break; }
+                                    if (!table[id].is_v6) {
+                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd) <<
+                                            (table[id].wscale_ok ? table[id].peer_wscale : 0u);
+                                    }
                                     if (rplen > 0) {
-                                        ++table[id].rx_segs;
-                                        if (rseq == table[id].ack) {
-                                            table[id].rx_len += rplen;
-                                            table[id].rx_buf[table[id].rx_len] = '\0';
-                                            table[id].ack = rseq + static_cast<uint32_t>(rplen);
-                                        } else if (static_cast<int32_t>(rseq - table[id].ack) > 0) {
-                                            ++table[id].rx_ooo;
-                                        } else {
-                                            ++table[id].rx_dup;
-                                        }
+                                        tcp_ingest_segment(table[id], rseq, rd_seg_tmp, rplen);
                                         // Drain any back-to-back segments already in NIC RX ring before ACKing.
                                         if (!table[id].is_v6) {
                                             const volatile uint8_t* f = nullptr;
                                             uint32_t flen = 0, tok = 0;
                                             const uint32_t burst = (dev.nic && dev.nic->rx_ring_size > 16u) ? dev.nic->rx_ring_size : 64u;
-                                    for (uint32_t rx_n = 0; rx_n < burst && dev.rx_pop(&f, &flen, &tok); ++rx_n) {
+                                            for (uint32_t rx_n = 0; rx_n < burst && dev.rx_pop(&f, &flen, &tok); ++rx_n) {
                                                 dev.demux_rx_frame(ring, f, flen, /*defer_ack=*/true);
                                                 dev.rx_repost(tok);
                                             }
@@ -2603,7 +2808,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                             dev.send_tcp_segment(ring, saved_gw_mac, table[id].dst_ip,
                                                                  table[id].src_port, table[id].dst_port,
                                                                  table[id].seq, table[id].ack, 0x10, nullptr, 0,
-                                                                 tcp_adv_wnd(rem_w));
+                                                                 tcp_adv_wnd_conn(table[id], rem_w));
                                         }
                                     }
                                     if ((rflags & 0x04u) != 0) {
@@ -2644,8 +2849,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 // Send Window Update ACK only on meaningful window openings (RFC 813 SWS avoidance).
                                 const size_t new_avail = (table[id].rx_cap > table[id].rx_len + 1u)
                                     ? (table[id].rx_cap - 1u - table[id].rx_len) : 0u;
-                                const uint16_t old_wnd = tcp_adv_wnd(prev_avail);
-                                const uint16_t new_wnd = tcp_adv_wnd(new_avail);
+                                const uint16_t old_wnd = table[id].is_v6 ? tcp_adv_wnd(prev_avail) : tcp_adv_wnd_conn(table[id], prev_avail);
+                                const uint16_t new_wnd = table[id].is_v6 ? tcp_adv_wnd(new_avail) : tcp_adv_wnd_conn(table[id], new_avail);
                                 if (!is_udp && table[id].wire_tcp && ok &&
                                     table[id].state == ConnState::kEstablished &&
                                     new_wnd > old_wnd &&
@@ -2692,7 +2897,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (kind == 3) {
                             if (rlen > 0) {
                                 reply_status = static_cast<int32_t>(rlen);
-                            } else if (id < kMaxConns &&
+                            } else if (id < g_max_conns &&
                                        (table[id].state == ConnState::kClosed || table[id].state == ConnState::kFree)) {
                                 reply_status = abi::kErrReset;
                             } else {
@@ -2704,9 +2909,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-                    const uint32_t id = (msg.fid >> 8) & 0xFu;
+                    const uint32_t id = (msg.fid >> 8) & 0xFFu;
                     uint32_t kind = msg.fid & 0xFu;
-                    if (id < kMaxConns && (kind == 1 || (kind == 3 && table[id].state == ConnState::kClosed))) {
+                    if (id < g_max_conns && (kind == 1 || (kind == 3 && table[id].state == ConnState::kClosed))) {
                         if (!is_udp && table[id].wire_tcp && ok && table[id].state == ConnState::kEstablished) {
                             if (table[id].is_v6) {
                                 if (dev.ip6_gw_ready) {
@@ -2738,15 +2943,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     if (!tftp_buf) {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-                        const uintptr_t tva = 0x0000001000200000ULL;
+                        const uintptr_t tva = 0x0000001004000000ULL;
+                        constexpr size_t kTftpCandidates[] = {4u * 1024u * 1024u, 1024u * 1024u, 256u * 1024u, 64u * 1024u};
 #else
-                        const uintptr_t tva = 0x10200000U;
+                        const uintptr_t tva = 0x10E00000U;
+                        constexpr size_t kTftpCandidates[] = {1024u * 1024u, 256u * 1024u, 64u * 1024u};
 #endif
-                        abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, tva,
-                                                     static_cast<uint32_t>(kTftpCap),
-                                                     abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 114);
-                        if (usr::ring_call(ring, msq) == 0) {
-                            tftp_buf = reinterpret_cast<uint8_t*>(tva);
+                        for (size_t cap : kTftpCandidates) {
+                            abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, tva,
+                                                         static_cast<uint32_t>(cap),
+                                                         abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 114);
+                            if (usr::ring_call(ring, msq) == 0) {
+                                tftp_buf = reinterpret_cast<uint8_t*>(tva);
+                                g_tftp_cap = cap;
+                                break;
+                            }
                         }
                     }
                     size_t avail = 0;
@@ -2761,7 +2972,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     while (fl > 0 && (fname[fl - 1] == '\n' || fname[fl - 1] == '\r' || fname[fl - 1] == ' ')) --fl;
                     fname[fl] = '\0';
                     tftp_len = 0;
-                    if (tftp_buf && ok && gw_ready && dev.tftp_get(ring, saved_gw_mac, fname, tftp_buf, kTftpCap, &tftp_len)) {
+                    if (tftp_buf && g_tftp_cap > 0 && ok && gw_ready && dev.tftp_get(ring, saved_gw_mac, fname, tftp_buf, g_tftp_cap, &tftp_len)) {
                         rstat = static_cast<int32_t>(tftp_len);
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {

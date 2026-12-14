@@ -355,7 +355,7 @@ struct NfsClient {
                 rx_buf = reinterpret_cast<uint8_t*>(rva);
                 rpc_buf_cap = cap;
                 max_nfs_read = cap - kRpcHdrSlack;
-                max_nfs_write = (max_nfs_read > 32768u) ? 32768u : max_nfs_read;
+                max_nfs_write = max_nfs_read;
                 return true;
             }
         }
@@ -381,10 +381,11 @@ struct NfsClient {
     bool tcp_write_all(abi::IoRing& ring, const uint8_t* data, size_t len) {
         if (data_fd < 0 || !ensure_tcp_shm(ring)) return false;
         size_t off = 0;
+        const size_t max_chunk = (g_tcp_shm_bytes > 2048u) ? (g_tcp_shm_bytes - 2048u) : 1460u;
         while (off < len) {
             size_t chunk = len - off;
-            if (chunk > 1460u) chunk = 1460u;
-            for (size_t i = 0; i < chunk; ++i) g_tcp_shm_buf[2048u + i] = data[off + i];
+            if (chunk > max_chunk) chunk = max_chunk;
+            nfs_fast_copy(g_tcp_shm_buf + 2048u, data + off, chunk);
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 213);
             sqe.flags = abi::kSqeFlagShm;

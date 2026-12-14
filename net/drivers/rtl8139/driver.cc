@@ -214,6 +214,7 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     nic_mb();
 
     g_rtl8139.base.name = "rtl8139";
+    g_rtl8139.base.rx_ring_size = kRxRingBytes / 1536u;
     g_rtl8139.base.irq_id = pinfo.irq;
     g_rtl8139.base.needs_rx_poll_sleep = true;
     g_rtl8139.base.tx_frame = rtl8139_tx_frame;

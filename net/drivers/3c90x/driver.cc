@@ -295,6 +295,7 @@ NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     nic_mb();
 
     g_3c90x.base.name = "3c905c";
+    g_3c90x.base.rx_ring_size = kRxRingSize;
     g_3c90x.base.irq_id = pinfo.irq;
     g_3c90x.base.needs_rx_poll_sleep = true;
     g_3c90x.base.tx_frame = nic3c90x_tx_frame;
