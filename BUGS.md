@@ -25,6 +25,9 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **Fixed VA layout on 4 MiB windows**: servers place DMA and SHM at fixed VAs inside the kernel's
   `kMap` range (DESIGN.md §34). A kernel-chosen VA for `kShmMap` and `kDmaAlloc` would remove the
   per-server layout constraints.
+- **Kernel copies and lazy pages**: `copy_to_user` and `copy_from_user` fail on not-yet-faulted
+  `kMapLazy` pages, so buffers passed to syscalls must be mapped eagerly (the user heap is).
+- **VMA limit**: `kMaxVmasPerTask` is a fixed 32 entries per task.
 
 ---
 

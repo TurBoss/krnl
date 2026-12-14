@@ -1023,4 +1023,12 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   `hal::mc146818_unix_secs`. Boards without an RTC report 0 instead of a fabricated date.
 - **UDP datagrams**: the receive queue is bounded by the connection buffer capacity. A short read
   returns the truncated datagram, with its length field set to the bytes delivered, and drops the rest.
+- **GPU driver DMA windows** (PR #25 merge): drivers keep fixed DMA VAs from `+0x1A0000`. The user
+  linker scripts export `__user_image_end`, and `fb::driver_fixed_va` slides all low windows up together
+  once the gpu-srv image reaches them, because the kernel refuses fixed maps over the image.
+- **User heap**: `usr::malloc` grows by half the mapped heap (at least 16 KiB), because each growth is
+  one VMA and a task has 32. Heap pages stay eagerly mapped, since kernel copies into user buffers do
+  not fault in lazy pages.
+- **Display lists**: chains of 128-op heap blocks in a growing name table, with a free list reused
+  across recordings. A failed recompile keeps the previous list.
 
