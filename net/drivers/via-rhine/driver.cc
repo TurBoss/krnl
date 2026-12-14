@@ -114,7 +114,7 @@ void rhine_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, s
     if ((abi::le32_to_cpu(td.status) & kDescOwn) != 0) return;
 
     uint8_t* tx_slot = d->tx_bufs + static_cast<size_t>(idx) * kTxBufStride;
-    for (size_t i = 0; i < len; ++i) tx_slot[i] = frame[i];
+    nic_fast_copy(tx_slot, frame, len);
     for (size_t i = len; i < send_len; ++i) tx_slot[i] = 0;
 
     td.addr   = abi::cpu_to_le32(static_cast<uint32_t>(d->tx_dma_pa + static_cast<uint64_t>(idx) * kTxBufStride));
@@ -125,14 +125,6 @@ void rhine_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, s
 
     d->tx_idx = (idx + 1u) % kTxRingSize;
     rhine_kick_tx(d);
-
-    for (uint32_t spin = 0; spin < 400000u && (abi::le32_to_cpu(td.status) & kDescOwn) != 0; ++spin) {
-        nic_mb();
-    }
-    const uint16_t isr = d->r16(kRegIsr);
-    if ((isr & (kIntrPtx | kIntrTxe)) != 0) {
-        d->w16(kRegIsr, isr & static_cast<uint16_t>(kIntrPtx | kIntrTxe));
-    }
 }
 
 bool rhine_tx_direct(NicDev* /*self*/, abi::IoRing& /*ring*/, uint32_t /*shm_id*/,

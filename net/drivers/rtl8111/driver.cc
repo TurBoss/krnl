@@ -111,14 +111,18 @@ inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
 }
 
 bool rtl_wait_tx_slot(volatile RtlDesc* txd, uint32_t idx) {
+    if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) return true;
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
-        if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) return true;
-        nic_mb();
+        if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) {
+            nic_mb();
+            return true;
+        }
     }
+    nic_mb();
     return (abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u;
 }
 
-bool rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len) {
+bool rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len, bool wait_done) {
     auto* txd = reinterpret_cast<volatile RtlDesc*>(d->txq_va);
     const uint32_t idx = d->tx_cur;
     const uint32_t eor = (idx + 1u == kRingSize) ? kDescEor : 0u;
@@ -131,8 +135,10 @@ bool rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len) {
     d->tx_cur = (idx + 1u) & (kRingSize - 1u);
     nic_mb();
     w8(d->mmio, kRegTpPoll, kTpPollNpq);
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) break;
+    if (wait_done) {
+        for (uint32_t spin = 0; spin < 200000u; ++spin) {
+            if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) break;
+        }
         nic_mb();
     }
     return true;
@@ -145,12 +151,12 @@ void rtl8111_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame,
     const uint32_t idx = d->tx_cur;
     if (!rtl_wait_tx_slot(txd, idx)) return;
     const uintptr_t off = static_cast<uintptr_t>(idx) * kTxBufStride;
-    auto* buf = reinterpret_cast<volatile uint8_t*>(d->tx_pkt_va + off);
-    for (size_t i = 0; i < frame_len; ++i) buf[i] = frame[i];
+    auto* buf = reinterpret_cast<uint8_t*>(d->tx_pkt_va + off);
+    nic_fast_copy(buf, frame, frame_len);
     // Pad runt frames to minimum 60-byte Ethernet payload (NIC appends 4-byte FCS).
     size_t tx_len = frame_len;
     while (tx_len < 60u) buf[tx_len++] = 0u;
-    (void)rtl_submit_tx(d, d->tx_pkt_pa + static_cast<uint64_t>(off), tx_len);
+    (void)rtl_submit_tx(d, d->tx_pkt_pa + static_cast<uint64_t>(off), tx_len, false);
 }
 
 bool rtl8111_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
@@ -161,7 +167,7 @@ bool rtl8111_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, u
     pin.offset = shm_off;
     pin.aux[0] = reinterpret_cast<uintptr_t>(&payload_pa);
     if (usr::ring_call(ring, pin) != 0 || payload_pa == 0) return false;
-    return rtl_submit_tx(d, payload_pa, frame_len);
+    return rtl_submit_tx(d, payload_pa, frame_len, true);
 }
 
 bool rtl8111_rx_has_pending(const NicDev* self) {

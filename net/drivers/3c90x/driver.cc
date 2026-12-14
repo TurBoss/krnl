@@ -148,8 +148,8 @@ void nic3c90x_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame
     if (!frame || len == 0 || len > 1518u) return;
 
     const size_t tx_len = (len < 60u) ? 60u : len;
-    volatile uint8_t* dst = d->pkt_buf + kTxBufOff;
-    for (size_t i = 0; i < len; ++i) dst[i] = frame[i];
+    uint8_t* dst = const_cast<uint8_t*>(d->pkt_buf) + kTxBufOff;
+    nic_fast_copy(dst, frame, len);
     for (size_t i = len; i < tx_len; ++i) dst[i] = 0;
 
     d->tx_desc[0].next_ptr   = 0u;

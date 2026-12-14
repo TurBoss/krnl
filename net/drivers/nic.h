@@ -45,13 +45,43 @@ inline bool nic_alloc_dma(abi::IoRing& ring, uintptr_t va, uint32_t len, uint64_
 
 inline void nic_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+inline void nic_fast_copy(void* dst, const void* src, size_t n) {
+    auto* d = reinterpret_cast<uint8_t*>(dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 7u) == 0u) {
+        auto* d64 = reinterpret_cast<uint64_t*>(d);
+        const auto* s64 = reinterpret_cast<const uint64_t*>(s);
+        size_t w = n >> 3;
+        while (w >= 4u) {
+            d64[0] = s64[0];
+            d64[1] = s64[1];
+            d64[2] = s64[2];
+            d64[3] = s64[3];
+            d64 += 4;
+            s64 += 4;
+            w -= 4u;
+        }
+        while (w > 0u) {
+            *d64++ = *s64++;
+            --w;
+        }
+        d = reinterpret_cast<uint8_t*>(d64);
+        s = reinterpret_cast<const uint8_t*>(s64);
+        n &= 7u;
+    }
+    while (n > 0u) {
+        *d++ = *s++;
+        --n;
+    }
+}
+
 inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
     if (!nic || nic->irq_id == 0) return;
+    if (nic->rx_has_pending && nic->rx_has_pending(nic)) return;
     // Bounded 20 ms IRQ wait so missed/shared/masked IRQs can never deadlock net-srv.
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 20u, 108));
-    ++nic->irq_wakeups;
+    const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 20u, 108));
+    if (r > 0) ++nic->irq_wakeups;
     if (nic->ack_irq) nic->ack_irq(nic);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, nic->irq_id, 0, 0, 0, 109));
     nic_mb();
 }
 
