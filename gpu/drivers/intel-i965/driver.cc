@@ -5,7 +5,6 @@
 #include "abi/drm.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
-#include "drivers/common/i2c.h"
 #include "drivers/fb_drv.h"
 
 // Native Intel Gen4 (946GZ/G35/Q965/G965/GM965/GME965 - GMA X3000/X3100/X3500)
@@ -91,6 +90,7 @@ constexpr uint32_t kGpioClkValMask     = 1u << 2;
 constexpr uint32_t kGpioDataDirMask    = 1u << 8;
 constexpr uint32_t kGpioDataDirOut     = 1u << 9;
 constexpr uint32_t kGpioDataValMask    = 1u << 10;
+constexpr uint32_t kGpioClkValIn       = 1u << 4;
 constexpr uint32_t kGpioDataValIn      = 1u << 12;
 
 constexpr uint32_t kPrb0CtlValid       = 1u << 0;
@@ -366,13 +366,18 @@ bool i965_gpio_get_sda(void* ctx) {
     return (r32(c->dev, c->reg) & kGpioDataValIn) != 0u;
 }
 
+bool i965_gpio_get_scl(void* ctx) {
+    const auto* c = reinterpret_cast<const I965GpioI2cCtx*>(ctx);
+    return (r32(c->dev, c->reg) & kGpioClkValIn) != 0u;
+}
+
+const i2c::BitBangOps kI965GpioI2cOps = {i965_gpio_set_lines, i965_gpio_get_sda, i965_gpio_get_scl};
+
 bool i965_probe_edid_gpio(const I965Dev* d, uintptr_t gpio_reg, EdidModeInfo* out) {
     I965GpioI2cCtx ctx{d, gpio_reg};
-    I2cBitBangBus bus{};
-    bus.ctx = &ctx;
-    bus.set_lines = i965_gpio_set_lines;
-    bus.get_sda = i965_gpio_get_sda;
-    return edid_read_i2c(bus, out);
+    i2c::BitBang ddc;
+    edid_ddc_init(ddc, &kI965GpioI2cOps, &ctx, "i965 GPIO DDC");
+    return edid_read(ddc.ad, out);
 }
 
 // --- Dynamic GTT PTE Inspection & Mapping Helpers ---

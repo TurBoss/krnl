@@ -6,7 +6,6 @@
 #include "abi/drm.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
-#include "drivers/common/i2c.h"
 #include "drivers/fb_drv.h"
 
 // Native Matrox MGA (G200 / G400 / G450 / G550) KMS Modesetting & Hardware 2D Acceleration Driver.
@@ -675,12 +674,6 @@ void mga_init_2d(MgaDev* m) {
 }
 
 // --- I2C Bit-Banged DDC2B / VESA EDID Probing (MGA1064 XGENIOCTRL/XGENIODATA) ---
-void mga_ddc_delay(void* ctx) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    for (uint32_t i = 0; i < 32u; ++i) (void)r_dac(mmio, kDacXGenIoData);
-    spin_delay(200u);
-}
-
 void mga_ddc_set(void* ctx, bool sda_hi, bool scl_hi) {
     const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
     // Open-drain I2C: keep XGENIODATA DDC bits 0; XGENIOCTRL=1 drives low, 0 releases high.
@@ -696,6 +689,13 @@ bool mga_ddc_get_sda(void* ctx) {
     const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
     return (r_dac(mmio, kDacXGenIoData) & kMgaDdcSdaBit) != 0u;
 }
+
+bool mga_ddc_get_scl(void* ctx) {
+    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
+    return (r_dac(mmio, kDacXGenIoData) & kMgaDdcSclBit) != 0u;
+}
+
+const i2c::BitBangOps kMgaDdcOps = {mga_ddc_set, mga_ddc_get_sda, mga_ddc_get_scl};
 
 // --- Hardware KMS Modesetting (CRTC + CRTCEXT + MGA1064 Pixel PLL C) ---
 
@@ -2785,14 +2785,10 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // No VBE/GOP mode active: probe monitor EDID over DDC2B (G200/G400/G450/G550) and natively modeset.
     uint32_t pref_w = 1024u, pref_h = 768u;
     if (!mga_is_storm(&m)) {
-        const I2cBitBangBus ddc_bus{
-            reinterpret_cast<void*>(m.mmio),
-            mga_ddc_set,
-            mga_ddc_get_sda,
-            mga_ddc_delay,
-        };
+        i2c::BitBang ddc;
+        edid_ddc_init(ddc, &kMgaDdcOps, reinterpret_cast<void*>(m.mmio), "mga DDC");
         EdidModeInfo edid{};
-        if (edid_read_i2c(ddc_bus, &edid)) {
+        if (edid_read(ddc.ad, &edid)) {
             edid_pick_supported_mode(edid, &pref_w, &pref_h);
         }
     }

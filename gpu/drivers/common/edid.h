@@ -1,10 +1,10 @@
-// Shared VESA EDID 1.3/1.4 reader and preferred-mode parser over I2C DDC2B
+// Shared VESA EDID 1.3/1.4 reader and preferred-mode parser over I2C DDC2B (i2c core adapters)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
-#include "drivers/common/i2c.h"
+#include "core/algo_bit.h"
 
 namespace fb {
 
@@ -64,9 +64,18 @@ inline bool edid_parse_block(const uint8_t edid[128], EdidModeInfo* out) {
     return false;
 }
 
-inline bool edid_read_i2c(const I2cBitBangBus& bus, EdidModeInfo* out) {
+// DDC bit-bang timing as Linux drivers use it: 10 us half period (50 kHz), 2.2 ms stretch limit.
+inline void edid_ddc_init(i2c::BitBang& bb, const i2c::BitBangOps* ops, void* ctx, const char* name) {
+    i2c::bit_init(bb, ops, ctx, name);
+    bb.half_us = 10;
+    bb.stretch_us = 2200;
+}
+
+inline bool edid_read(i2c::Adapter& ad, EdidModeInfo* out) {
     uint8_t edid[128]{};
-    if (!i2c_read_reg_block(bus, kEdidI2cAddr, 0x00u, edid, sizeof(edid))) return false;
+    if (i2c::read_reg_block(ad, kEdidI2cAddr, 0x00u, edid, sizeof(edid)) != static_cast<int32_t>(sizeof(edid))) {
+        return false;
+    }
     return edid_parse_block(edid, out);
 }
 
