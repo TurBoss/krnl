@@ -124,6 +124,7 @@ enum CapBits : uint32_t {
     kCapSpawn   = 1u << 4,
     kCapBind    = 1u << 5,
     kCapSuper   = 1u << 6, // Supervisor capability: gates kKill and kSpawnServer
+    kCapHwmon   = 1u << 7, // Read-only hardware monitoring: allow-listed CPU/sideband registers, host bridge config
 };
 
 inline constexpr uint32_t kSpawnNoCaps = 1u << 8; // op_flags bit: attenuate child caps to 0
@@ -214,6 +215,7 @@ enum ErrCode : int32_t {
     kErrAgain    = -7,
     kErrReset    = -8,
     kErrExists   = -9,
+    kErrIo       = -10, // hardware access faulted
     kErrTimedOut = -110,
 };
 

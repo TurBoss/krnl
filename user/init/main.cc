@@ -152,7 +152,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"httpd",    abi::kCapBind, -1},
         {"rshd",     0u, -1},
         {"ext2-srv", abi::kCapServer, -1},
-        {"devmgr",   abi::kCapServer | abi::kCapSpawn, -1},
+        {"devmgr",   abi::kCapServer | abi::kCapSpawn | abi::kCapHwmon, -1},
         {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"gpu-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"snd-srv",  abi::kCapConsole | abi::kCapServer, -1},

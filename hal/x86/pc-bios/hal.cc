@@ -6,6 +6,7 @@
 #include "../../common/acpi.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"
+#include "../../common/x86_hwreg.h"
 
 extern "C" {
 extern char _trap_stack_top[];
@@ -1262,7 +1263,14 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
-    if (!from_user) halt();
+    if (!from_user) {
+        uintptr_t ip = static_cast<uintptr_t>(frame->eip);
+        if (hal::x86::rdmsr_fixup(&ip)) {
+            frame->eip = ip;
+            return;
+        }
+        halt();
+    }
 
     uint32_t cr2 = 0;
     asm volatile("mov %%cr2, %0" : "=r"(cr2));
@@ -1306,6 +1314,14 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     }
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
+
+    hal::x86::sideband_init(pci_read32, pci_write32);
+    {
+        static constexpr char kOk[] = "[hal] rdmsr #GP fixup self-test OK\n";
+        static constexpr char kFail[] = "[hal] rdmsr #GP fixup self-test FAILED\n";
+        const bool ok = hal::x86::rdmsr_fault_selftest();
+        console_write(ok ? kOk : kFail, ok ? sizeof(kOk) - 1 : sizeof(kFail) - 1);
+    }
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -1355,6 +1371,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         },
         .pci_route_irq = pci_route_irq,
         .wait_for_interrupt = wait_for_interrupt,
+        .cpu_topology = hal::x86::cpu_topology_op,
+        .cpu_reg_read = hal::x86::cpu_reg_read_op,
+        .sideband_read = hal::x86::sideband_read_op,
     };
 
     (void)&probe_virtio_pci_io;

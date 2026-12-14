@@ -6,6 +6,7 @@
 #include "../../common/acpi.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"
+#include "../../common/x86_hwreg.h"
 
 extern "C" {
 
@@ -1642,7 +1643,14 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         return same_task ? 1ULL : 0ULL;
     }
 
-    if (!from_user) halt();
+    if (!from_user) {
+        uintptr_t ip = static_cast<uintptr_t>(frame->rip);
+        if (hal::x86::rdmsr_fixup(&ip)) {
+            frame->rip = ip;
+            return 0;
+        }
+        halt();
+    }
 
     uint64_t cr2 = 0;
     asm volatile("mov %%cr2, %0" : "=r"(cr2));
@@ -1717,6 +1725,14 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
+    hal::x86::sideband_init(pci_read32, pci_write32);
+    {
+        static constexpr char kOk[] = "[hal] rdmsr #GP fixup self-test OK\n";
+        static constexpr char kFail[] = "[hal] rdmsr #GP fixup self-test FAILED\n";
+        const bool ok = hal::x86::rdmsr_fault_selftest();
+        console_write(ok ? kOk : kFail, ok ? sizeof(kOk) - 1 : sizeof(kFail) - 1);
+    }
+
     const hal::HalOps ops{
         .console_putc = console_putc,
         .console_write = console_write,
@@ -1765,6 +1781,9 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         },
         .pci_route_irq = pci_route_irq,
         .wait_for_interrupt = wait_for_interrupt,
+        .cpu_topology = hal::x86::cpu_topology_op,
+        .cpu_reg_read = hal::x86::cpu_reg_read_op,
+        .sideband_read = hal::x86::sideband_read_op,
     };
 
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.

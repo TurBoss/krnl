@@ -110,6 +110,25 @@ struct BootInfo {
     uint32_t acpi_bsp_apic_id = 0; // BSP hardware Local APIC ID for MSI/IOAPIC routing
 };
 
+// Topology of one CPU as decoded by the arch HAL (x86: CPUID/APIC ID, Linux-compatible ids).
+struct CpuTopology {
+    uint32_t hw_id;    // APIC ID / MPIDR / hart id
+    uint32_t package;  // physical package id
+    uint32_t die;      // physical die id
+    uint32_t core;     // package-relative core id
+    uint32_t thread;   // SMT thread within the core
+    uint32_t node;     // vendor node within the package (AMD), else 0
+    uint32_t valid;
+};
+
+// Result of the optional read-only hardware register ops below.
+enum HwRegStatus : int32_t {
+    kHwRegOk     = 0,
+    kHwRegDenied = -1, // not on the HAL allow-list
+    kHwRegFault  = -2, // the access faulted (x86 #GP) or returned a bus error
+    kHwRegAbsent = -3, // the register space does not exist on this machine
+};
+
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.
 struct KernelCallbacks {
     void (*on_timer_tick)();
@@ -169,6 +188,14 @@ struct HalOps {
     uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
     // Wait once, servicing pending interrupts. Enter and return with IRQs masked.
     void (*wait_for_interrupt)() = nullptr;
+
+    // Read-only hardware monitoring access; the arch HAL owns the allow-lists.
+    // Decodes the topology of the calling CPU.
+    bool (*cpu_topology)(CpuTopology* out) = nullptr;
+    // Reads a CPU register (x86: MSR) on the calling CPU; faults return kHwRegFault.
+    int32_t (*cpu_reg_read)(uint32_t reg, uint64_t* out) = nullptr;
+    // Reads a platform sideband register; space is interpreted by the arch HAL (x86: AMD SMN).
+    int32_t (*sideband_read)(uint32_t space, uint32_t node, uint32_t addr, uint32_t* out) = nullptr;
 };
 
 // Howard Hinnant's civil-from-days inverse: UTC (Y, M, D, hh, mm, ss) -> Unix epoch seconds.
