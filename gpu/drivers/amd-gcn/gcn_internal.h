@@ -244,8 +244,14 @@ constexpr uint32_t  kVgtPrimTriStrip            = 6u;
 
 // GCN CB / Texture / Buffer Data Formats
 constexpr uint32_t  kGcnCbFmt8                  = 1u;
-constexpr uint32_t  kGcnCbFmt8_8                = 7u;
+constexpr uint32_t  kGcnCbFmt16                 = 2u;
+constexpr uint32_t  kGcnCbFmt8_8                = 3u;
+constexpr uint32_t  kGcnCbFmt32                 = 4u;
+constexpr uint32_t  kGcnCbFmt16_16              = 5u;
+constexpr uint32_t  kGcnCbFmt10_11_11           = 6u;
+constexpr uint32_t  kGcnCbFmt2_10_10_10         = 8u;
 constexpr uint32_t  kGcnCbFmt8_8_8_8            = 10u;
+constexpr uint32_t  kGcnCbFmt32_32              = 11u;
 constexpr uint32_t  kGcnCbFmt16_16_16_16        = 12u;
 constexpr uint32_t  kGcnCbFmt32_32_32_32        = 14u;
 
@@ -486,8 +492,16 @@ struct GcnShaderProg {
     }
 
     // SOPP (32-bit): 1011 1111 1 | OP[6:0] | SIMM16[15:0]
-    void s_nop(uint16_t cnt = 0u) { emit(0xBF800000u | (0u << 16) | cnt); }
-    void s_endpgm()               { emit(0xBF810000u); }
+    void s_nop(uint16_t cnt = 0u)        { emit(0xBF800000u | (0u << 16) | cnt); }
+    void s_endpgm()                      { emit(0xBF810000u); }
+    uint32_t s_branch(int16_t rel = 0)   { const uint32_t pos = count; emit(0xBF820000u | static_cast<uint16_t>(rel)); return pos; }
+    uint32_t s_cbranch_execz(int16_t rel = 0) { const uint32_t pos = count; emit(0xBF880000u | static_cast<uint16_t>(rel)); return pos; }
+    void patch_branch(uint32_t br_pos, uint32_t target_pos) {
+        if (br_pos < count) {
+            const int32_t rel = static_cast<int32_t>(target_pos) - static_cast<int32_t>(br_pos) - 1;
+            code[br_pos] = (code[br_pos] & 0xFFFF0000u) | static_cast<uint16_t>(rel);
+        }
+    }
     void s_waitcnt(uint8_t vmcnt, uint8_t expcnt, uint8_t lgkmcnt) {
         const uint16_t imm = static_cast<uint16_t>((vmcnt & 0xFu) |
                                                    ((expcnt & 0x7u) << 4) |
@@ -703,6 +717,11 @@ struct GcnShaderProg {
 };
 
 // --- Compiled gpu::pipe GCN Shader ---
+struct GcnCgOpts {
+    uint8_t rt_count = 1u;   // for color0_all (gl_FragColor broadcast to MRT0..rt_count-1)
+    bool    exp_f32 = false; // export 32-bit float ABGR instead of packed FP16_ABGR
+};
+
 struct GcnPipeShader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
     uint32_t pool_block = 0u; // block index in [0..kShPipeBlocks)
@@ -715,8 +734,11 @@ struct GcnPipeShader {
     uint32_t cbuf_mask = 0u;  // bitmask of constant buffers [0..3] read
     uint32_t attrib_mask = 0u;// VS: bitmask of input attribute locations [0..15] read
     bool     uses_frag_coord = false;
+    bool     uses_instance_id = false;
     bool     uses_kill = false;
+    bool     writes_depth = false;
     bool     color0_all = false;
+    bool     exp_f32 = false;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
 
     // Varying semantic table for VS->FS SPI_PS_INPUT_CNTL matching
@@ -730,7 +752,8 @@ struct GcnPipeShader {
 
 // Implemented in gcn_cg.cc
 bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
-                             GcnShaderProg& out_prog, GcnPipeShader& out_meta);
+                             GcnShaderProg& out_prog, GcnPipeShader& out_meta,
+                             GcnCgOpts opts = {});
 
 // Implemented in gcn_pipe.cc
 void gcn_pipe_attach(GcnDev* d);

@@ -552,6 +552,112 @@ extern "C" int main(int argc, char** argv) {
             glDeleteProgram(prog);
             glDeleteShader(fs);
             probe_patch("glsl_fs_invert", 436, 366, 0, 255, 255);
+
+            auto make_prog = [](const char* vs_s, const char* fs_s) -> GLuint {
+                GLuint p = glCreateProgram();
+                if (vs_s) {
+                    GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+                    glShaderSource(vs, 1, &vs_s, nullptr);
+                    glCompileShader(vs);
+                    glAttachShader(p, vs);
+                    glDeleteShader(vs);
+                }
+                if (fs_s) {
+                    GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+                    glShaderSource(fs, 1, &fs_s, nullptr);
+                    glCompileShader(fs);
+                    glAttachShader(p, fs);
+                    glDeleteShader(fs);
+                }
+                glLinkProgram(p);
+                return p;
+            };
+
+            // 26b. GLSL uniform + VS/FS varying
+            {
+                const char* vs_s =
+                    "varying vec4 v_c;\n"
+                    "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; v_c = gl_Color; }\n";
+                const char* fs_s =
+                    "uniform vec4 u_tint; varying vec4 v_c;\n"
+                    "void main() { gl_FragColor = v_c * u_tint; }\n";
+                GLuint p = make_prog(vs_s, fs_s);
+                glUseProgram(p);
+                GLint loc = glGetUniformLocation(p, "u_tint");
+                if (loc >= 0) glUniform4f(loc, 0.5f, 1.0f, 0.25f, 1.0f);
+                glColor4f(1.0f, 0.5f, 1.0f, 1.0f);
+                draw_quad(500, 320, 580, 420);
+                glUseProgram(0);
+                glDeleteProgram(p);
+                probe_patch("glsl_uniform_tint", 536, 366, 128, 128, 64);
+            }
+
+            // 26c. GLSL texture2D sampling
+            {
+                GLuint t = 0;
+                glGenTextures(1, &t);
+                glBindTexture(GL_TEXTURE_2D, t);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                static uint8_t px[16 * 16 * 4];
+                for (int i = 0; i < 16 * 16; ++i) {
+                    px[i * 4 + 0] = 200; px[i * 4 + 1] = 200; px[i * 4 + 2] = 100; px[i * 4 + 3] = 255;
+                }
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                const char* vs_s =
+                    "varying vec2 v_uv;\n"
+                    "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; v_uv = gl_MultiTexCoord0.xy; }\n";
+                const char* fs_s =
+                    "uniform sampler2D u_tex; varying vec2 v_uv;\n"
+                    "void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(1.0, 0.5, 1.0, 1.0); }\n";
+                GLuint p = make_prog(vs_s, fs_s);
+                glUseProgram(p);
+                GLint loc = glGetUniformLocation(p, "u_tex");
+                if (loc >= 0) glUniform1i(loc, 0);
+                draw_quad(600, 320, 680, 420);
+                glUseProgram(0);
+                glDeleteProgram(p);
+                glDeleteTextures(1, &t);
+                probe_patch("glsl_tex_sample", 636, 366, 200, 100, 100);
+            }
+
+            // 26d. GLSL discard + varying UV
+            {
+                glColor4f(0.0f, 0.0f, 0.784f, 1.0f);
+                draw_quad(700, 320, 780, 420);
+                const char* vs_s =
+                    "varying vec2 v_uv;\n"
+                    "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; v_uv = gl_MultiTexCoord0.xy; }\n";
+                const char* fs_s =
+                    "varying vec2 v_uv;\n"
+                    "void main() { if (v_uv.x < 0.5) discard; gl_FragColor = vec4(1.0, 0.5, 0.0, 1.0); }\n";
+                GLuint p = make_prog(vs_s, fs_s);
+                glUseProgram(p);
+                draw_quad(700, 320, 780, 420);
+                glUseProgram(0);
+                glDeleteProgram(p);
+                probe_patch("glsl_discard_bg", 718, 366, 0, 0, 200);
+                probe_patch("glsl_discard_fg", 758, 366, 255, 128, 0);
+            }
+
+            // 26e. GLSL structured loop + break + if/else
+            {
+                const char* vs_s =
+                    "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n";
+                const char* fs_s =
+                    "void main() {\n"
+                    "  float acc = 0.0;\n"
+                    "  for (int i = 0; i < 4; ++i) { acc += 0.2; if (acc > 0.55) break; }\n"
+                    "  float g = (acc > 0.5) ? 0.8 : 0.1;\n"
+                    "  gl_FragColor = vec4(acc, g, 0.2, 1.0);\n"
+                    "}\n";
+                GLuint p = make_prog(vs_s, fs_s);
+                glUseProgram(p);
+                draw_quad(800, 320, 880, 420);
+                glUseProgram(0);
+                glDeleteProgram(p);
+                probe_patch("glsl_loop_branch", 836, 366, 153, 204, 51);
+            }
         } else {
             glColor4f(0, 1, 1, 1);
             draw_quad(400, 320, 480, 420);

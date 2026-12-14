@@ -19,12 +19,21 @@ constexpr uint8_t kVFiles = 24u; // start of input/output/temp vec4 files
 constexpr uint32_t kMaxPipeCbufs = 4u;
 constexpr uint32_t kMaxPipeUnits = 8u;
 constexpr uint32_t kMaxCfDepth   = 8u;
+constexpr uint32_t kMaxLoopDepth = 4u;
 
 uint32_t f32_bits(float f) {
     uint32_t u = 0;
     __builtin_memcpy(&u, &f, 4);
     return u;
 }
+
+struct LoopFrame {
+    uint32_t header_pos = 0u;
+    uint32_t exit_br = 0u;
+    uint8_t  s_saved = 0u;
+    uint8_t  s_active = 0u;
+    uint8_t  s_cont = 0u;
+};
 
 struct CgCtx {
     GcnShaderProg& p;
@@ -37,7 +46,10 @@ struct CgCtx {
     uint8_t s_tdesc = 8u;  // 8-SGPR scratch for T# (FS only: s8..s15)
     uint8_t s_sdesc = 16u; // 4-SGPR scratch for S# (FS only: s16..s19)
     uint8_t s_cf_base = 0u;// 2-SGPR per CF nesting level
+    uint8_t s_lp_base = 0u;// 6-SGPR per Loop nesting level
     uint32_t cf_sp = 0u;
+    uint32_t lp_sp = 0u;
+    LoopFrame loops[kMaxLoopDepth]{};
     bool ok = true;
 
     bool is_vs() const { return ir.stage == S::Stage::kVertex; }
@@ -54,7 +66,7 @@ struct CgCtx {
 
     // Materialize any IR Src into 4 consecutive VGPRs at `dst_base` (applying swizzle, abs, neg).
     bool load_src(const S::Src& s, uint8_t dst_base, bool float_mods) {
-        if (s.rel != S::kNoRel) return false;
+        if (s.rel != S::kNoRel && s.file != S::File::kConst) return false;
         uint8_t raw_base = dst_base;
         bool in_place = false;
 
@@ -90,13 +102,22 @@ struct CgCtx {
                 // Load 4-dword V# for cbuf `s.buf` from USER_DATA_2..3 (s[2:3])
                 p.s_load_dwords(2u, s_vdesc, 2u, static_cast<uint8_t>(s.buf * 4u));
                 p.s_waitcnt(15u, 7u, 0u);
-                const uint32_t byte_off = s.index * 16u;
-                if (byte_off < 4096u) {
-                    p.mubuf_load(mubuf_load_dw4_op(), kVTmp, 0u, s_vdesc,
-                                 static_cast<uint16_t>(byte_off), false, false);
-                } else {
-                    p.v_mov_imm32(kVTmp, byte_off);
+                if (s.rel != S::kNoRel) {
+                    if (s.rel >= ir.temps) return false;
+                    const uint8_t vrel = static_cast<uint8_t>(file_vgpr(S::File::kTemp, s.rel) + (s.rel_comp & 3u));
+                    p.v_mov_imm32(kVTmp, s.index);
+                    p.v_add_i32(kVTmp, static_cast<uint16_t>(256u + vrel), kVTmp);
+                    p.v_lshlrev_b32(kVTmp, static_cast<uint16_t>(128u + 4u), kVTmp); // * 16 bytes
                     p.mubuf_load(mubuf_load_dw4_op(), kVTmp, kVTmp, s_vdesc, 0u, false, true);
+                } else {
+                    const uint32_t byte_off = s.index * 16u;
+                    if (byte_off < 4096u) {
+                        p.mubuf_load(mubuf_load_dw4_op(), kVTmp, 0u, s_vdesc,
+                                     static_cast<uint16_t>(byte_off), false, false);
+                    } else {
+                        p.v_mov_imm32(kVTmp, byte_off);
+                        p.mubuf_load(mubuf_load_dw4_op(), kVTmp, kVTmp, s_vdesc, 0u, false, true);
+                    }
                 }
                 p.s_waitcnt(0u, 7u, 15u);
                 raw_base = kVTmp;
@@ -517,6 +538,51 @@ struct CgCtx {
                 return true;
             }
 
+            case S::Op::kLoop: {
+                if (lp_sp >= kMaxLoopDepth) return false;
+                LoopFrame& lf = loops[lp_sp];
+                lf.s_saved  = static_cast<uint8_t>(s_lp_base + lp_sp * 6u);
+                lf.s_active = static_cast<uint8_t>(lf.s_saved + 2u);
+                lf.s_cont   = static_cast<uint8_t>(lf.s_saved + 4u);
+                ++lp_sp;
+                p.s_mov_b64(lf.s_saved, 126u);  // saved_exec = EXEC
+                p.s_mov_b64(lf.s_active, 126u); // active_exec = EXEC
+                p.s_mov_b64(lf.s_cont, 128u);   // cont_exec = 0
+                lf.header_pos = p.count;
+                lf.exit_br = p.s_cbranch_execz();
+                return true;
+            }
+
+            case S::Op::kBreak: {
+                if (lp_sp == 0u) return false;
+                const LoopFrame& lf = loops[lp_sp - 1u];
+                p.s_andn2_b64(lf.s_active, lf.s_active, 126u); // active &= ~EXEC
+                p.s_mov_b64(126u, 128u);                       // EXEC = 0
+                return true;
+            }
+
+            case S::Op::kCont: {
+                if (lp_sp == 0u) return false;
+                const LoopFrame& lf = loops[lp_sp - 1u];
+                p.s_or_b64(lf.s_cont, lf.s_cont, 126u); // cont |= EXEC
+                p.s_mov_b64(126u, 128u);                // EXEC = 0
+                return true;
+            }
+
+            case S::Op::kEndLoop: {
+                if (lp_sp == 0u) return false;
+                --lp_sp;
+                const LoopFrame& lf = loops[lp_sp];
+                p.s_or_b64(126u, 126u, lf.s_cont);        // EXEC |= cont
+                p.s_and_b64(126u, 126u, lf.s_active);     // EXEC &= active
+                p.s_mov_b64(lf.s_cont, 128u);             // cont = 0
+                const uint32_t br_back = p.s_branch();
+                p.patch_branch(br_back, lf.header_pos);
+                p.patch_branch(lf.exit_br, p.count);
+                p.s_mov_b64(126u, lf.s_saved);            // restore EXEC
+                return true;
+            }
+
             case S::Op::kRet:
                 // Handled only if last instruction (otherwise early return needs EXEC masking)
                 return false;
@@ -530,12 +596,14 @@ struct CgCtx {
 } // namespace
 
 bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
-                             GcnShaderProg& out_prog, GcnPipeShader& out_meta) {
+                             GcnShaderProg& out_prog, GcnPipeShader& out_meta,
+                             GcnCgOpts opts) {
     out_prog = GcnShaderProg{};
     out_prog.gen = gen;
     out_meta = GcnPipeShader{};
     out_meta.stage = ir.stage;
     out_meta.color0_all = (ir.stage == S::Stage::kFragment && ir.color0_all);
+    out_meta.exp_f32 = opts.exp_f32;
 
     const uint32_t n_in = static_cast<uint32_t>(ir.inputs.size());
     const uint32_t n_out = static_cast<uint32_t>(ir.outputs.size());
@@ -553,7 +621,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     if (ir.stage == S::Stage::kVertex) {
         ctx.s_vdesc = 4u;
         ctx.s_cf_base = 8u;
-        out_meta.num_sgprs = 24u;
+        ctx.s_lp_base = 24u;
+        out_meta.num_sgprs = 48u;
 
         // Prologue: fetch all declared vertex attributes into in_base[i]
         for (uint32_t i = 0u; i < n_in; ++i) {
@@ -567,7 +636,9 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 continue;
             }
             if (in.sem == S::Sem::kInstanceId) {
-                out_prog.v_mov_b32(vdst, 256u + 1u);
+                out_meta.uses_instance_id = true;
+                // With SPI_SHADER_PGM_RSRC1_VS.VGPR_COMP_CNT = 3, INSTANCE_ID is in v3
+                out_prog.v_mov_b32(vdst, 256u + 3u);
                 out_prog.v_mov_b32(static_cast<uint8_t>(vdst + 1u), 128u);
                 out_prog.v_mov_b32(static_cast<uint8_t>(vdst + 2u), 128u);
                 out_prog.v_mov_b32(static_cast<uint8_t>(vdst + 3u), 128u);
@@ -587,7 +658,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         ctx.s_tdesc = 8u;
         ctx.s_sdesc = 16u;
         ctx.s_cf_base = 20u;
-        out_meta.num_sgprs = 36u;
+        ctx.s_lp_base = 36u;
+        out_meta.num_sgprs = 60u;
 
         // Check if FragCoord is used (affects SPI_PS_INPUT_ENA)
         for (uint32_t i = 0u; i < n_in; ++i) {
@@ -634,7 +706,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         if (!ctx.emit_inst(ins)) return false;
         if (out_prog.overflow) return false;
     }
-    if (ctx.cf_sp != 0u) return false;
+    if (ctx.cf_sp != 0u || ctx.lp_sp != 0u) return false;
 
     // Epilogue: exports
     if (ir.stage == S::Stage::kVertex) {
@@ -665,26 +737,53 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     } else {
         uint32_t mrt_idx[8]{};
         uint32_t mrt_cnt = 0u;
+        int32_t depth_idx = -1;
         for (uint32_t i = 0u; i < n_out; ++i) {
             const S::Io& o = ir.outputs[i];
             if (o.sem == S::Sem::kColor && o.index < 8u) {
                 out_meta.mrt_mask |= static_cast<uint8_t>(1u << o.index);
                 mrt_idx[mrt_cnt++] = i;
             } else if (o.sem == S::Sem::kDepth) {
-                return false; // FragDepth export not yet implemented -> sw_pipe fallback
+                depth_idx = static_cast<int32_t>(i);
+                out_meta.writes_depth = true;
             }
         }
+        auto emit_mrt = [&](uint8_t mrt, uint8_t vo, bool done) {
+            if (opts.exp_f32) {
+                out_prog.exp_out(mrt, vo, static_cast<uint8_t>(vo + 1u),
+                                 static_cast<uint8_t>(vo + 2u), static_cast<uint8_t>(vo + 3u),
+                                 done, true, 0xFu, false);
+            } else {
+                // Copy to kVTmp before packing in case color0_all broadcasts the same vo to multiple MRTs
+                for (uint8_t c = 0u; c < 4u; ++c) {
+                    out_prog.v_mov_b32(static_cast<uint8_t>(kVTmp + c), static_cast<uint16_t>(256u + vo + c));
+                }
+                out_prog.exp_mrt_fp16(mrt, kVTmp, static_cast<uint8_t>(kVTmp + 1u),
+                                      static_cast<uint8_t>(kVTmp + 2u), static_cast<uint8_t>(kVTmp + 3u),
+                                      done);
+            }
+        };
+        if (depth_idx >= 0) {
+            const uint8_t vz = ctx.file_vgpr(S::File::kOutput, static_cast<uint32_t>(depth_idx));
+            const bool only_z = (mrt_cnt == 0u);
+            out_prog.exp_out(8u /*MRZ*/, vz, 0u, 0u, 0u, only_z, true, 0x1u, false);
+        }
         if (mrt_cnt == 0u) {
-            // Depth-only / empty export (NULL target 9, done=true, vm=true)
-            out_prog.exp_out(9u, 0u, 0u, 0u, 0u, true, true, 0u, false);
+            if (depth_idx < 0) {
+                // Depth-only / empty export (NULL target 9, done=true, vm=true)
+                out_prog.exp_out(9u, 0u, 0u, 0u, 0u, true, true, 0u, false);
+            }
+        } else if (out_meta.color0_all && opts.rt_count > 1u) {
+            const uint8_t vo = ctx.file_vgpr(S::File::kOutput, mrt_idx[0]);
+            for (uint8_t rt = 0u; rt < opts.rt_count; ++rt) {
+                emit_mrt(rt, vo, rt + 1u == opts.rt_count);
+            }
         } else {
             for (uint32_t k = 0u; k < mrt_cnt; ++k) {
                 const uint32_t oi = mrt_idx[k];
                 const uint8_t mrt = ir.outputs[oi].index;
                 const uint8_t vo = ctx.file_vgpr(S::File::kOutput, oi);
-                out_prog.exp_mrt_fp16(mrt, vo, static_cast<uint8_t>(vo + 1u),
-                                      static_cast<uint8_t>(vo + 2u), static_cast<uint8_t>(vo + 3u),
-                                      k + 1u == mrt_cnt);
+                emit_mrt(mrt, vo, k + 1u == mrt_cnt);
             }
         }
     }
