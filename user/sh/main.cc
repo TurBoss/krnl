@@ -2233,7 +2233,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                 static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
     const int32_t sr = ring_call_retry(ring, sq);
-    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 524288) return -1;
+    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > (64u * 1024u * 1024u)) return -1;
     const size_t total = static_cast<size_t>(st.size);
     const size_t map_len = (total + 4095u) & ~size_t(4095u);
     uint64_t mapped_va = 0;
