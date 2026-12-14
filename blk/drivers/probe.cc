@@ -158,6 +158,11 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs) {
             if (map_bdf(ln, &pinfo)) {
                 if (push(probe_usb_msc_pci(ring, pinfo))) return count;
             }
+        } else if (match_cls(ln, ll, "cls=0c:00")) {
+            abi::PciDevInfo pinfo{};
+            if (map_bdf(ln, &pinfo)) {
+                if (push(sbp2::probe_sbp2_pci(ring, pinfo))) return count;
+            }
         }
     }
 

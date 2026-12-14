@@ -98,7 +98,29 @@ constexpr uint16_t kPciVendAti      = 0x1002u;
 constexpr uint16_t kPciVendNvidia   = 0x10DEu;
 constexpr uint16_t kPciVendAmd      = 0x1022u;
 constexpr uint16_t kPciVendAli      = 0x10B9u;
+constexpr uint16_t kPciVendTi       = 0x104Cu; // Texas Instruments
+constexpr uint16_t kPciVendNec      = 0x1033u; // NEC
+constexpr uint16_t kPciVendAgere    = 0x11C1u; // Agere / LSI
+constexpr uint16_t kPciVendRicoh    = 0x1180u; // Ricoh
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
+
+// IEEE 1394 OHCI FireWire Controller PCI Device IDs
+constexpr uint16_t kPciDevTiTsb43Ab22     = 0x8023u; // TI TSB43AB22A IEEE 1394a OHCI
+constexpr uint16_t kPciDevTiTsb43Ab23     = 0x8024u; // TI TSB43AB23 IEEE 1394a OHCI
+constexpr uint16_t kPciDevTiTsb82Aa2      = 0x8025u; // TI TSB82AA2 IEEE 1394b OHCI
+constexpr uint16_t kPciDevViaVt6306       = 0x3044u; // VIA VT6306/VT6307 IEEE 1394 OHCI
+constexpr uint16_t kPciDevViaVt6315       = 0x3403u; // VIA VT6315 IEEE 1394 OHCI
+constexpr uint16_t kPciDevAgereFw322      = 0x5811u; // Agere/LSI FW322/323 IEEE 1394 OHCI
+constexpr uint16_t kPciDevAgereFw643      = 0x5901u; // Agere/LSI FW643 IEEE 1394b OHCI
+constexpr uint16_t kPciDevNecUpd72870     = 0x00CDu; // NEC uPD72870 IEEE 1394 OHCI
+constexpr uint16_t kPciDevNecUpd72874     = 0x00F2u; // NEC uPD72874 IEEE 1394 OHCI
+constexpr uint16_t kPciDevRicohR5c552     = 0x0552u; // Ricoh R5C552 IEEE 1394 OHCI
+constexpr uint16_t kPciDevRicohR5c832     = 0x0832u; // Ricoh R5C832 IEEE 1394 OHCI
+constexpr uint16_t kPciDevRicohR5u232     = 0xE832u; // Ricoh R5U232 IEEE 1394 OHCI
+constexpr uint16_t kPciDevAppleFwUniNorth = 0x0018u; // Apple UniNorth FireWire
+constexpr uint16_t kPciDevAppleFwUniNorth15 = 0x0030u; // Apple UniNorth 1.5 FireWire
+constexpr uint16_t kPciDevAppleFwUniNorth2  = 0x0031u; // Apple UniNorth 2 FireWire
+constexpr uint16_t kPciDevAppleFwK2       = 0x0052u; // Apple K2 FireWire
 
 // Common VirtIO PCI Device IDs (Transitional 0x1000..0x103F, Modern 0x1040+)
 constexpr uint16_t kPciDevVirtioNetLegacy  = 0x1000u;
@@ -380,6 +402,38 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevViaRhine2:       return "via-rhine2";
             case kPciDevViaRhine3:       return "via-rhine3";
             case kPciDevViaRhine3M:      return "via-rhine3m";
+            case kPciDevViaVt6306:       return "via-vt6306-fw";
+            case kPciDevViaVt6315:       return "via-vt6315-fw";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendTi) {
+        switch (device) {
+            case kPciDevTiTsb43Ab22:     return "ti-tsb43ab22-fw";
+            case kPciDevTiTsb43Ab23:     return "ti-tsb43ab23-fw";
+            case kPciDevTiTsb82Aa2:      return "ti-tsb82aa2-fw";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendAgere) {
+        switch (device) {
+            case kPciDevAgereFw322:      return "agere-fw322-fw";
+            case kPciDevAgereFw643:      return "agere-fw643-fw";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendNec) {
+        switch (device) {
+            case kPciDevNecUpd72870:
+            case kPciDevNecUpd72874:     return "nec-fw-ohci";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendRicoh) {
+        switch (device) {
+            case kPciDevRicohR5c552:
+            case kPciDevRicohR5c832:
+            case kPciDevRicohR5u232:     return "ricoh-fw-ohci";
             default: break;
         }
     }
@@ -433,6 +487,10 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAppleKeyLargo:  return "keylargo-macio";
             case kPciDevAppleOhciUsb:
             case kPciDevAppleOhciUsb2:  return "keylargo-usb";
+            case kPciDevAppleFwUniNorth:
+            case kPciDevAppleFwUniNorth15:
+            case kPciDevAppleFwUniNorth2:
+            case kPciDevAppleFwK2:      return "apple-fw-ohci";
             default: break;
         }
     }
@@ -442,7 +500,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         case kPciClassDisplay:    return "pci-display";
         case kPciClassMultimedia: return "pci-audio";
         case kPciClassBridge:     return (sub == 0x00u) ? "host-bridge" : "pci-bridge";
-        case kPciClassSerial:     return (sub == 0x03u) ? "usb-ctrl" : "serial-ctrl";
+        case kPciClassSerial:     return (sub == 0x00u) ? "fw-ohci" : ((sub == 0x03u) ? "usb-ctrl" : "serial-ctrl");
         default:                  return "pci-dev";
     }
 }

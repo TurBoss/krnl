@@ -60,6 +60,10 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_usb_msc_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
+namespace sbp2 {
+BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+} // namespace sbp2
+
 // Bus-agnostic block device discovery (BootInfo MMIO + /dev/pci driver table).
 BlkDev* probe_blk(abi::IoRing& ring);
 size_t  probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs);

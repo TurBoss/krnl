@@ -19,6 +19,7 @@ struct DriverRule {
     uint16_t    vendor;   // 0 = wildcard (class match)
     uint16_t    device;   // 0 = wildcard
     uint8_t     cls;      // used when vendor == 0
+    uint8_t     sub;      // 0xFF = wildcard subclass
     uint8_t     bind_now; // 1 = bind & enable bus master, 0 = available/unloaded
     const char* driver;
     const char* role;
@@ -27,31 +28,32 @@ struct DriverRule {
 
 constexpr DriverRule kDriverTable[] = {
     // Exact QEMU / VirtIO / PC / PowerMac PCI IDs
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkLegacy, 0, 1, "blk-srv",  "blk",    "virtio-blk-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkModern, 0, 1, "blk-srv",  "blk",    "virtio-blk-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetLegacy, 0, 1, "net-srv",  "net",    "virtio-net-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetModern, 0, 1, "net-srv",  "net",    "virtio-net-drv"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      0, 1, "net-srv",  "net",    "e1000-drv"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     0, 1, "net-srv",  "net",    "e1000-drv"},
-    {abi::kPciVendRealtek, abi::kPciDevRealtek8139,     0, 1, "net-srv",  "net",    nullptr},
-    {abi::kPciVendRealtek, abi::kPciDevRealtek8168,     0, 1, "net-srv",  "net",    nullptr},
-    {abi::kPciVendApple,   abi::kPciDevAppleSungem,     0, 1, "net-srv",  "net",    nullptr},
-    {abi::kPciVendIntel,   abi::kPciDevIntelPiix3Ide,   0, 1, "blk-srv",  "blk",    nullptr},
-    {abi::kPciVendIntel,   abi::kPciDevIntelIch9Ahci,   0, 1, "blk-srv",  "blk",    "ahci-drv"},
-    {abi::kPciVendQemu,    abi::kPciDevQemuNvme,        0, 1, "blk-srv",  "blk",    "nvme-drv"},
-    {abi::kPciVendApple,   abi::kPciDevAppleKeyLargo,   0, 1, "macio",    "bus",    nullptr},
-    {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0, "fb-srv",   "gpu",    "bochs-vbe-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0, "fb-srv",   "gpu",    "virtio-gpu-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioInpModern, 0, 0, "hid-srv",  "hid",    "virtio-input-drv"},
-    {abi::kPciVendQemu,    abi::kPciDevQemuXhci,        0, 0, "hid-srv",  "usb",    "xhci-drv"},
-    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb,    0, 0, "usb-srv",  "usb",    nullptr},
-    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb2,   0, 0, "usb-srv",  "usb",    nullptr},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkLegacy, 0, 0xFFu, 1, "blk-srv",  "blk",    "virtio-blk-drv"},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkModern, 0, 0xFFu, 1, "blk-srv",  "blk",    "virtio-blk-drv"},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetLegacy, 0, 0xFFu, 1, "net-srv",  "net",    "virtio-net-drv"},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetModern, 0, 0xFFu, 1, "net-srv",  "net",    "virtio-net-drv"},
+    {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      0, 0xFFu, 1, "net-srv",  "net",    "e1000-drv"},
+    {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     0, 0xFFu, 1, "net-srv",  "net",    "e1000-drv"},
+    {abi::kPciVendRealtek, abi::kPciDevRealtek8139,     0, 0xFFu, 1, "net-srv",  "net",    nullptr},
+    {abi::kPciVendRealtek, abi::kPciDevRealtek8168,     0, 0xFFu, 1, "net-srv",  "net",    nullptr},
+    {abi::kPciVendApple,   abi::kPciDevAppleSungem,     0, 0xFFu, 1, "net-srv",  "net",    nullptr},
+    {abi::kPciVendIntel,   abi::kPciDevIntelPiix3Ide,   0, 0xFFu, 1, "blk-srv",  "blk",    nullptr},
+    {abi::kPciVendIntel,   abi::kPciDevIntelIch9Ahci,   0, 0xFFu, 1, "blk-srv",  "blk",    "ahci-drv"},
+    {abi::kPciVendQemu,    abi::kPciDevQemuNvme,        0, 0xFFu, 1, "blk-srv",  "blk",    "nvme-drv"},
+    {abi::kPciVendApple,   abi::kPciDevAppleKeyLargo,   0, 0xFFu, 1, "macio",    "bus",    nullptr},
+    {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0xFFu, 0, "fb-srv",   "gpu",    "bochs-vbe-drv"},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0xFFu, 0, "fb-srv",   "gpu",    "virtio-gpu-drv"},
+    {abi::kPciVendVirtio,  abi::kPciDevVirtioInpModern, 0, 0xFFu, 0, "hid-srv",  "hid",    "virtio-input-drv"},
+    {abi::kPciVendQemu,    abi::kPciDevQemuXhci,        0, 0xFFu, 0, "hid-srv",  "usb",    "xhci-drv"},
+    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb,    0, 0xFFu, 0, "usb-srv",  "usb",    nullptr},
+    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb2,   0, 0xFFu, 0, "usb-srv",  "usb",    nullptr},
     // Class-based fallbacks
-    {0, 0, abi::kPciClassStorage, 1, "blk-srv",  "blk",    nullptr},
-    {0, 0, abi::kPciClassNetwork, 1, "net-srv",  "net",    nullptr},
-    {0, 0, abi::kPciClassDisplay, 0, "fb-srv",   "gpu",    nullptr},
-    {0, 0, 0x0Cu,                 0, "hid-srv",  "usb",    "xhci-drv"},
-    {0, 0, abi::kPciClassBridge,  1, "pci-host", "bridge", nullptr},
+    {0, 0, abi::kPciClassStorage, 0xFFu, 1, "blk-srv",  "blk",    nullptr},
+    {0, 0, abi::kPciClassNetwork, 0xFFu, 1, "net-srv",  "net",    nullptr},
+    {0, 0, abi::kPciClassDisplay, 0xFFu, 0, "fb-srv",   "gpu",    nullptr},
+    {0, 0, abi::kPciClassSerial,  0x00u, 1, "blk-srv",  "fw",     nullptr},
+    {0, 0, abi::kPciClassSerial,  0x03u, 0, "hid-srv",  "usb",    "xhci-drv"},
+    {0, 0, abi::kPciClassBridge,  0xFFu, 1, "pci-host", "bridge", nullptr},
 };
 
 bool parse_hex_u16(const char* s, int digits, uint16_t& out) {
@@ -69,14 +71,14 @@ bool parse_hex_u16(const char* s, int digits, uint16_t& out) {
     return true;
 }
 
-const DriverRule* match_driver(uint16_t vendor, uint16_t device, uint8_t cls) {
+const DriverRule* match_driver(uint16_t vendor, uint16_t device, uint8_t cls, uint8_t sub) {
     for (size_t i = 0; i < sizeof(kDriverTable) / sizeof(kDriverTable[0]); ++i) {
         const DriverRule& r = kDriverTable[i];
         if (r.vendor != 0 && r.vendor == vendor && r.device == device) return &r;
     }
     for (size_t i = 0; i < sizeof(kDriverTable) / sizeof(kDriverTable[0]); ++i) {
         const DriverRule& r = kDriverTable[i];
-        if (r.vendor == 0 && r.cls == cls) return &r;
+        if (r.vendor == 0 && r.cls == cls && (r.sub == 0xFFu || r.sub == sub)) return &r;
     }
     return nullptr;
 }
@@ -241,7 +243,7 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                     }
                     const uint8_t cls = static_cast<uint8_t>(cls16);
                     const uint8_t sub = static_cast<uint8_t>(sub16);
-                    const DriverRule* rule = match_driver(vend, dev, cls);
+                    const DriverRule* rule = match_driver(vend, dev, cls, sub);
 
                     bool bound = false;
                     int32_t drv_pid = -1;
@@ -412,12 +414,13 @@ int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {
         const size_t llen = static_cast<size_t>(p - line);
         if (*p == '\n') ++p;
         if (llen < 27) continue;
-        uint16_t vend = 0, dev = 0, cls16 = 0;
+        uint16_t vend = 0, dev = 0, cls16 = 0, sub16 = 0;
         if (!parse_hex_u16(line + 8, 4, vend) || line[12] != ':' || !parse_hex_u16(line + 13, 4, dev)) continue;
         if (line[18] == 'c' && line[19] == 'l' && line[20] == 's' && line[21] == '=') {
             parse_hex_u16(line + 22, 2, cls16);
+            parse_hex_u16(line + 25, 2, sub16);
         }
-        const DriverRule* rule = match_driver(vend, dev, static_cast<uint8_t>(cls16));
+        const DriverRule* rule = match_driver(vend, dev, static_cast<uint8_t>(cls16), static_cast<uint8_t>(sub16));
         if (!rule || !rule->drv_elf || !role_eq(rule->role, want_role)) continue;
 
         char bdf_str[8];
