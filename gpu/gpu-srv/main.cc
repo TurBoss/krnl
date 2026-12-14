@@ -5,6 +5,7 @@
 #include "abi/cursor.h"
 #include "abi/drm.h"
 #include "common/ring_client.h"
+#include "core/i2c.h"
 #include "core/util/range_heap.h"
 #include "core/util/sw_rast.h"
 #include "drivers/fb_drv.h"
@@ -1525,6 +1526,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
     usr::init_heap(&ring); // drivers allocate dynamic state during probe
+    i2c::clock_init(ring);  // calibrated delays for DDC bit-banging
 
     fb::FbDev* dev = fb::probe_fb(ring);
     g_dev = dev;

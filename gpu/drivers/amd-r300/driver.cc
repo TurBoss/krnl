@@ -5,7 +5,6 @@
 #include "abi/drm.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
-#include "drivers/common/i2c.h"
 #include "drivers/common/pm4.h"
 #include "drivers/fb_drv.h"
 
@@ -557,11 +556,6 @@ const char* r300_classify(uint16_t dev_id, R300Gen* out_gen) {
 }
 
 // --- DDC2B I2C Bit-Bang Callbacks for EDID Probing ---
-void r300_ddc_delay(void* ctx) {
-    auto* d = static_cast<R300Dev*>(ctx);
-    for (int i = 0; i < 64; ++i) (void)r32(d, kRegRbbmStatus);
-}
-
 void r300_ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
     auto* d = static_cast<R300Dev*>(ctx);
     if (d->is_r500) {
@@ -589,13 +583,20 @@ bool r300_ddc_get_sda(void* ctx) {
     return (r32(d, kRegGpioVgaDdc) & (1u << 8)) != 0u;
 }
 
+bool r300_ddc_get_scl(void* ctx) {
+    auto* d = static_cast<R300Dev*>(ctx);
+    if (d->is_r500) {
+        return (r32(d, kRegDcGpioDdc1Y) & (1u << 0)) != 0u;
+    }
+    return (r32(d, kRegGpioVgaDdc) & (1u << 9)) != 0u;
+}
+
+const i2c::BitBangOps kR300DdcOps = {r300_ddc_set_lines, r300_ddc_get_sda, r300_ddc_get_scl};
+
 bool r300_probe_edid(R300Dev* d) {
-    I2cBitBangBus bus{};
-    bus.ctx       = d;
-    bus.set_lines = r300_ddc_set_lines;
-    bus.get_sda   = r300_ddc_get_sda;
-    bus.delay     = r300_ddc_delay;
-    return edid_read_i2c(bus, &d->edid);
+    i2c::BitBang ddc;
+    edid_ddc_init(ddc, &kR300DdcOps, d, d->is_r500 ? "avivo DDC1" : "r300 DDC");
+    return edid_read(ddc.ad, &d->edid);
 }
 
 // --- Forward Declarations ---

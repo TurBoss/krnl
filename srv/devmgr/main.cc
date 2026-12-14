@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/pci.h"
+#include "busses/match.h"
 #include "common/ring_client.h"
 
 namespace {
@@ -71,7 +72,11 @@ bool parse_hex_u16(const char* s, int digits, uint16_t& out) {
     return true;
 }
 
+// All supported SMBus host controllers (Linux i2c-i801/i2c-piix4 ID lists) share one i2c-srv.
+constexpr DriverRule kSmbusRule = {0, 0, 0, 0xFFu, 1, "i2c-srv", "i2c", nullptr};
+
 const DriverRule* match_driver(uint16_t vendor, uint16_t device, uint8_t cls, uint8_t sub) {
+    if (i2c::smbus_supported(vendor, device)) return &kSmbusRule;
     for (size_t i = 0; i < sizeof(kDriverTable) / sizeof(kDriverTable[0]); ++i) {
         const DriverRule& r = kDriverTable[i];
         if (r.vendor != 0 && r.vendor == vendor && r.device == device) return &r;
@@ -208,6 +213,8 @@ void append_dt_report(abi::IoRing& ring, char* dev_buf, size_t dev_buf_cap,
     }
 }
 
+int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mod, bool as_srv, uint32_t smode);
+
 void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& report_len) {
     report_len = 0;
     report[0] = '\0';
@@ -249,6 +256,12 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
                     int32_t drv_pid = -1;
                     if (rule && rule->bind_now && wfd >= 0) {
                         drv_pid = find_driver_pid(ring, rule->driver);
+                        if (drv_pid <= 0 && rule == &kSmbusRule) {
+                            char bdf_str[8];
+                            for (size_t k = 0; k < 7; ++k) bdf_str[k] = line[k];
+                            bdf_str[7] = '\0';
+                            drv_pid = spawn_driver_proc(ring, bdf_str, rule->driver, true, 0);
+                        }
                         char bcmd[64];
                         size_t bpos = 0;
                         bpos = usr::append_str(bcmd, bpos, "bind ");

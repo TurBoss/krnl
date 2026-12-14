@@ -5,7 +5,6 @@
 #include "abi/drm.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
-#include "drivers/common/i2c.h"
 #include "drivers/common/pm4.h"
 #include "drivers/fb_drv.h"
 
@@ -1357,6 +1356,13 @@ bool gcn_ddc_get_sda(void* ctx) {
     return (r32(c->dev, kRegDcGpioDdc1Y + c->port_off) & kDdcDataBit) != 0u;
 }
 
+bool gcn_ddc_get_scl(void* ctx) {
+    const auto* c = static_cast<const GcnDdcCtx*>(ctx);
+    return (r32(c->dev, kRegDcGpioDdc1Y + c->port_off) & kDdcClkBit) != 0u;
+}
+
+const i2c::BitBangOps kGcnDdcOps = {gcn_ddc_set_lines, gcn_ddc_get_sda, gcn_ddc_get_scl};
+
 bool gcn_probe_edid(const GcnDev* d, EdidModeInfo* out) {
     if (!out) return false;
     *out = EdidModeInfo{};
@@ -1371,11 +1377,9 @@ bool gcn_probe_edid(const GcnDev* d, EdidModeInfo* out) {
         w32(d, kRegDcGpioDdc1Mask + off, kDdcClkBit | kDdcDataBit);
 
         GcnDdcCtx ctx{d, off};
-        I2cBitBangBus bus{};
-        bus.ctx = &ctx;
-        bus.set_lines = gcn_ddc_set_lines;
-        bus.get_sda = gcn_ddc_get_sda;
-        const bool ok = edid_read_i2c(bus, out);
+        i2c::BitBang ddc;
+        edid_ddc_init(ddc, &kGcnDdcOps, &ctx, "dce DDC");
+        const bool ok = edid_read(ddc.ad, out);
 
         // Restore DDC GPIO state so hardware DDC/AUX is untouched
         w32(d, kRegDcGpioDdc1En + off, saved_en);

@@ -203,11 +203,14 @@ unsigned long strtoul(const char* nptr, char** endptr, int base) {
     bool neg = false;
     if (*s == '-') { neg = true; ++s; }
     else if (*s == '+') { ++s; }
+    // A "0x" prefix without hex digits parses as the number 0 ending at the 'x'.
+    const char* zero = nullptr;
     if (base == 0) {
-        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
-        else if (s[0] == '0') { base = 8; ++s; }
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; zero = s + 1; s += 2; }
+        else if (s[0] == '0') { base = 8; }
         else { base = 10; }
     } else if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        zero = s + 1;
         s += 2;
     }
     unsigned long val = 0;
@@ -221,7 +224,7 @@ unsigned long strtoul(const char* nptr, char** endptr, int base) {
         val = val * static_cast<unsigned long>(base) + static_cast<unsigned long>(d);
         ++s;
     }
-    if (endptr) *endptr = const_cast<char*>((s == start) ? nptr : s);
+    if (endptr) *endptr = const_cast<char*>((s == start) ? (zero ? zero : nptr) : s);
     return neg ? static_cast<unsigned long>(-static_cast<long>(val)) : val;
 }
 

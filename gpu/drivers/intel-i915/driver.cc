@@ -5,7 +5,6 @@
 #include "abi/drm.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
-#include "drivers/common/i2c.h"
 #include "drivers/fb_drv.h"
 
 // Native Intel Gen3 (i915G/GV/GM, i945G/GM/GME, Q35/G33/Q33, Pineview D/M)
@@ -86,6 +85,7 @@ constexpr uint32_t kGpioClkValMask      = 1u << 2;
 constexpr uint32_t kGpioDataDirMask     = 1u << 8;
 constexpr uint32_t kGpioDataDirOut      = 1u << 9;
 constexpr uint32_t kGpioDataValMask     = 1u << 10;
+constexpr uint32_t kGpioClkValIn        = 1u << 4;
 constexpr uint32_t kGpioDataValIn       = 1u << 12;
 
 constexpr uint32_t kPrb0CtlValid        = 1u << 0;
@@ -434,13 +434,18 @@ bool i915_gpio_get_sda(void* ctx) {
     return (r32(c->mmio, c->reg) & kGpioDataValIn) != 0u;
 }
 
+bool i915_gpio_get_scl(void* ctx) {
+    const auto* c = reinterpret_cast<const I915GpioI2cCtx*>(ctx);
+    return (r32(c->mmio, c->reg) & kGpioClkValIn) != 0u;
+}
+
+const i2c::BitBangOps kI915GpioI2cOps = {i915_gpio_set_lines, i915_gpio_get_sda, i915_gpio_get_scl};
+
 bool i915_probe_edid_gpio(uintptr_t mmio, uintptr_t gpio_reg, EdidModeInfo* out) {
     I915GpioI2cCtx ctx{mmio, gpio_reg};
-    I2cBitBangBus bus{};
-    bus.ctx = &ctx;
-    bus.set_lines = i915_gpio_set_lines;
-    bus.get_sda = i915_gpio_get_sda;
-    return edid_read_i2c(bus, out);
+    i2c::BitBang ddc;
+    edid_ddc_init(ddc, &kI915GpioI2cOps, &ctx, "i915 GPIO DDC");
+    return edid_read(ddc.ad, out);
 }
 
 // --- Dynamic GTT PTE Inspection & Mapping Helpers ---

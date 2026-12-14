@@ -6,7 +6,6 @@
 #include "abi/drm.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
-#include "drivers/common/i2c.h"
 #include "drivers/common/pm4.h"
 #include "drivers/fb_drv.h"
 
@@ -29,6 +28,7 @@ constexpr uintptr_t kRegCrtcExtCntl       = 0x0054;
 constexpr uintptr_t kRegDacCntl           = 0x0058;
 constexpr uintptr_t kRegCrtcStatus        = 0x005C;
 constexpr uintptr_t kRegGpioVgaDdc        = 0x0060;
+constexpr uintptr_t kRegGpioDviDdc        = 0x0064;
 constexpr uintptr_t kRegPaletteIndex      = 0x00B0;
 constexpr uintptr_t kRegPaletteData       = 0x00B4;
 constexpr uintptr_t kRegRbbmSoftReset     = 0x00F0;
@@ -434,24 +434,45 @@ const char* radeon_chip_name(RadeonChipset c) {
     }
 }
 
-// --- I2C Bit-Banged DDC2 / VESA EDID 1.3 Probing (GPIO_VGA_DDC = 0x0060) ---
-void radeon_ddc_delay(void* ctx) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    for (int i = 0; i < 64; ++i) (void)r32(mmio, kRegGpioVgaDdc);
-}
+// --- I2C Bit-Banged DDC2 / VESA EDID 1.3 Probing (GPIO_VGA_DDC 0x0060, GPIO_DVI_DDC 0x0064) ---
+struct RadeonDdcCtx {
+    uintptr_t mmio;
+    uintptr_t reg;
+};
 
 void radeon_ddc_set(void* ctx, bool sda_hi, bool scl_hi) {
     // Active-low open-drain: EN=1 drives 0, EN=0 releases line high (pull-up).
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
+    const auto* c = static_cast<const RadeonDdcCtx*>(ctx);
     uint32_t v = (1u << 24) | (1u << 25); // GPIO_MASK_0 | GPIO_MASK_1
     if (!sda_hi) v |= (1u << 16);
     if (!scl_hi) v |= (1u << 17);
-    w32(mmio, kRegGpioVgaDdc, v);
+    w32(c->mmio, c->reg, v);
 }
 
 bool radeon_ddc_get_sda(void* ctx) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    return (r32(mmio, kRegGpioVgaDdc) & (1u << 8)) != 0u;
+    const auto* c = static_cast<const RadeonDdcCtx*>(ctx);
+    return (r32(c->mmio, c->reg) & (1u << 8)) != 0u;
+}
+
+bool radeon_ddc_get_scl(void* ctx) {
+    const auto* c = static_cast<const RadeonDdcCtx*>(ctx);
+    return (r32(c->mmio, c->reg) & (1u << 9)) != 0u; // GPIO_Y_1
+}
+
+const i2c::BitBangOps kRadeonDdcOps = {radeon_ddc_set, radeon_ddc_get_sda, radeon_ddc_get_scl};
+
+// VGA connector DDC first, then the DVI DDC lines (as the Linux combios defaults for R100/RV100).
+bool radeon_probe_edid(uintptr_t mmio, EdidModeInfo* out) {
+    static constexpr uintptr_t kPorts[] = {kRegGpioVgaDdc, kRegGpioDviDdc};
+    for (const uintptr_t reg : kPorts) {
+        RadeonDdcCtx ctx{mmio, reg};
+        i2c::BitBang ddc;
+        edid_ddc_init(ddc, &kRadeonDdcOps, &ctx, reg == kRegGpioVgaDdc ? "radeon VGA DDC" : "radeon DVI DDC");
+        const bool ok = edid_read(ddc.ad, out);
+        w32(mmio, reg, 0u); // release both lines
+        if (ok) return true;
+    }
+    return false;
 }
 
 // --- Forward Declarations ---
@@ -1719,15 +1740,9 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Probe monitor native resolution via I2C DDC2 / VESA EDID 1.3 (GPIO_VGA_DDC).
-    const I2cBitBangBus ddc_bus{
-        reinterpret_cast<void*>(r.mmio),
-        radeon_ddc_set,
-        radeon_ddc_get_sda,
-        radeon_ddc_delay,
-    };
     EdidModeInfo edid{};
     uint32_t pref_w = 1024u, pref_h = 768u;
-    if (edid_read_i2c(ddc_bus, &edid)) {
+    if (radeon_probe_edid(r.mmio, &edid)) {
         r.edid_w = edid.width;
         r.edid_h = edid.height;
         edid_pick_supported_mode(edid, &pref_w, &pref_h);

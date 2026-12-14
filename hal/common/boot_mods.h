@@ -65,6 +65,8 @@ extern const uint8_t g_mod_hid_srv_start[];
 extern const uint8_t g_mod_hid_srv_end[];
 extern const uint8_t g_mod_snd_srv_start[];
 extern const uint8_t g_mod_snd_srv_end[];
+extern const uint8_t g_mod_i2c_srv_start[];
+extern const uint8_t g_mod_i2c_srv_end[];
 extern const uint8_t g_mod_gpu_srv_start[];
 extern const uint8_t g_mod_gpu_srv_end[];
 extern const uint8_t g_mod_wm_srv_start[];
@@ -123,6 +125,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("devmgr",    g_mod_devmgr_start,    g_mod_devmgr_end);
     add("hid-srv",   g_mod_hid_srv_start,   g_mod_hid_srv_end);
     add("snd-srv",   g_mod_snd_srv_start,   g_mod_snd_srv_end);
+    add("i2c-srv",   g_mod_i2c_srv_start,   g_mod_i2c_srv_end);
     add("gpu-srv",   g_mod_gpu_srv_start,   g_mod_gpu_srv_end);
     add("wm-srv",    g_mod_wm_srv_start,    g_mod_wm_srv_end);
     add("term",         g_mod_term_start,     g_mod_term_end);
