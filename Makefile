@@ -1094,7 +1094,7 @@ NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/
 	include/abi/endian.h include/abi/pci.h user/common/ring_client.h
 
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt rcs
-XE_EU_SRCS := encode swsb
+XE_EU_SRCS := encode swsb isel stage ra cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS)) \
 	$(USER_DIR)/fb_common_mode.o
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/gt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
@@ -1181,7 +1181,10 @@ $(USER_DIR)/fb_xe_%.o: gpu/drivers/intel-xe/%.cc $(XE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_xe_eu_%.o: gpu/drivers/intel-xe/eu/%.cc gpu/drivers/intel-xe/eu/eu.h gpu/core/vec.h gpu/core/mem.h
+XE_EU_HDRS := gpu/drivers/intel-xe/eu/eu.h gpu/drivers/intel-xe/eu/cg.h gpu/drivers/intel-xe/eu/cg_int.h \
+	gpu/drivers/intel-xe/eu/isel.h gpu/core/shader/ir.h gpu/core/vec.h gpu/core/mem.h
+
+$(USER_DIR)/fb_xe_eu_%.o: gpu/drivers/intel-xe/eu/%.cc $(XE_EU_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

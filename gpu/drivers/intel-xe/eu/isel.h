@@ -1,0 +1,109 @@
+// Intel Gen12 shader compiler: instruction selection state shared by isel.cc and stage.cc
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "drivers/intel-xe/eu/cg_int.h"
+
+namespace fb::xe::eu::cg {
+
+// Operand: a physical register / immediate, or virtual register v (Reg::nr is assigned by allocate()).
+struct Opnd {
+    Reg r;
+    uint32_t v = kNoV;
+};
+
+// Fixed message registers: payloads from g112 (EOT sends must source g112-g127), responses in g123-g126.
+inline constexpr uint32_t kMsgBase = 112, kMsgRegs = 11, kRespBase = 123;
+
+class Isel {
+public:
+    Isel(const gpu::shader::Module& mod, const CgOptions& opt, Program& prog) : m(mod), o(opt), p(prog) {}
+    const char* run();
+
+    Vec<VInst> code;
+    uint32_t nv = 0;
+    uint32_t ra_lo = 0; // first register available to the allocator
+
+private:
+    const gpu::shader::Module& m;
+    const CgOptions& o;
+    Program& p;
+    const char* err = nullptr;
+    VInst sink;
+    Vec<uint32_t> tv, ov;   // IR temp / output components -> virtual registers
+    Vec<Opnd> in;           // IR input components
+    uint32_t push_base = 0, setup_base = 0;
+    bool returned = false;
+    // structured flow; RET inside it sets ret_v and masks the lane off through BREAK or guard IFs
+    struct Flow {
+        bool loop, ret;
+        uint32_t guards;
+    };
+    Vec<Flow> flow;
+    uint32_t top_guards = 0, ret_v = kNoV;
+    // FS payload
+    uint32_t bary_reg[6] = {}, src_depth_reg = 0, src_w_reg = 0;
+    // constant buffer vec4s pulled by the current IR instruction
+    struct Pulled {
+        uint16_t buf;
+        uint32_t index, rel;
+        uint8_t rel_comp;
+        Opnd c[4];
+    };
+    Vec<Pulled> pulled;
+
+    Opnd vtmp(Type t);
+    Opnd phys(uint32_t nr, Type t);
+    Opnd imm(uint32_t bits, Type t);
+    Opnd typed(Opnd o, Type t);
+    Opnd vreg(uint32_t v, Type t);
+    Opnd materialize(Opnd a);
+    static bool commutative(const Inst& i);
+    VInst& emit(Op op, Opnd d, Opnd a = {}, Opnd b = {}, Opnd c = {});
+    VInst& push(VInst v);
+    void fail(const char* e);
+    void cmp(uint8_t cm, Opnd a, Opnd b);
+    void pmov(Opnd d, Opnd s);
+    bool in_loop() const;
+    void open_guard();
+    void close_guards();
+    void flow_end(bool loop);
+
+    uint32_t& temp_v(uint32_t t, uint32_t c);
+    uint32_t& out_v(uint32_t o, uint32_t c);
+    const gpu::shader::TempArray* array_of(uint32_t idx) const;
+    Opnd array_read(const gpu::shader::Src& s, uint32_t comp);
+    void array_write(const gpu::shader::Dst& d, uint32_t comp, Opnd val);
+    Opnd fetch_raw(const gpu::shader::Src& s, uint32_t comp);
+    Opnd fetch(const gpu::shader::Src& s, uint32_t comp, Type t, bool mods);
+    int32_t push_slot(uint16_t buf, uint32_t vec4) const;
+    Opnd push_const(uint32_t slot, uint32_t comp, Type t);
+    bool overlaps(const gpu::shader::Inst& in) const;
+    Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);
+
+    static Op math_op(gpu::shader::Op op, uint8_t& fn);
+    VInst& math(uint8_t fn, Opnd d, Opnd a, Opnd b = {});
+    void imul(Opnd d, Opnd a, Opnd b);
+    void idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem);
+    void f2int(Opnd d, Opnd x, bool sign);
+    void alu(const gpu::shader::Inst& in, uint32_t c, Opnd d);
+    void inst(const gpu::shader::Inst& in);
+
+    // stage.cc: payloads, messages and the program ends
+    const char* plan_constants();
+    const char* prologue();
+    const char* epilogue();
+    Opnd input(uint32_t idx, uint32_t comp);
+    Opnd pulled_comp(const gpu::shader::Src& s, uint32_t comp);
+    void tex(const gpu::shader::Inst& in);
+    void kill(const gpu::shader::Inst& in);
+    void send(uint8_t sfid, uint32_t desc, uint32_t ex_desc, bool eot, bool sendc = false);
+    void msg_mov(uint32_t k, Opnd v);
+    Opnd resp(uint32_t k, Type t);
+    void urb_writes();
+    void rt_writes();
+};
+
+} // namespace fb::xe::eu::cg

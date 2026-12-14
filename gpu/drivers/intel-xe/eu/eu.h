@@ -135,6 +135,17 @@ bool src_grfs(const Inst& i, uint32_t s, uint32_t& first, uint32_t& n);
 // Output is little-endian 32-bit words ready to upload; nullptr on success, otherwise the reason.
 const char* assemble(gpu::Vec<Inst>& prog, gpu::Vec<uint32_t>& out);
 
+// Basic blocks and edges of a structured program as Mesa's cfg_t builds them (logical and physical edges);
+// blocks are numbered in program order and block_of maps instructions to blocks.
+struct CfgBlock {
+    uint32_t start = 0, end = 0; // inclusive instruction range
+};
+struct CfgEdge {
+    uint32_t from, to;
+};
+const char* build_cfg(const gpu::Vec<Inst>& prog, gpu::Vec<CfgBlock>& blocks, gpu::Vec<CfgEdge>& edges,
+                      gpu::Vec<uint32_t>& block_of);
+
 // Gen12 software scoreboard: assigns RegDist/SBID annotations and inserts SYNC.NOP where needed
 // (port of Mesa brw_fs_scoreboard.cpp for the single in-order ALU pipe of verx10 120).
 const char* lower_scoreboard(gpu::Vec<Inst>& prog);

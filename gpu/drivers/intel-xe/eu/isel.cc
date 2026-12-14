@@ -1,0 +1,663 @@
+// Intel Gen12 shader compiler: IR to SIMD8 EU instructions (one GRF per IR register component)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/intel-xe/eu/isel.h"
+
+namespace fb::xe::eu::cg {
+
+namespace S = gpu::shader;
+
+Opnd Isel::vtmp(Type t) {
+    Opnd o;
+    o.r = grf(0, t), o.v = nv++;
+    return o;
+}
+
+Opnd Isel::phys(uint32_t nr, Type t) {
+    Opnd o;
+    o.r = grf(nr, t);
+    return o;
+}
+
+Opnd Isel::imm(uint32_t bits, Type t) {
+    Opnd o;
+    o.r = imm_ud(bits), o.r.type = t;
+    return o;
+}
+
+Opnd Isel::typed(Opnd o, Type t) {
+    o.r = retype(o.r, t);
+    return o;
+}
+
+Opnd Isel::materialize(Opnd a) {
+    Opnd t = vtmp(a.r.type == Type::kF ? Type::kF : Type::kUD);
+    Opnd s = a;
+    if (s.r.type != Type::kF) s.r.type = Type::kUD;
+    emit(Op::kMov, t, s);
+    return typed(t, a.r.type);
+}
+
+bool Isel::commutative(const Inst& i) {
+    switch (i.op) {
+    case Op::kAdd: case Op::kMul: case Op::kAnd: case Op::kOr: case Op::kXor: return true;
+    case Op::kSel: return !i.pred;
+    default: return false;
+    }
+}
+
+VInst& Isel::emit(Op op, Opnd d, Opnd a, Opnd b, Opnd c) {
+    VInst v;
+    v.i.op = op, v.i.dst = d.r, v.vd = d.v;
+    const Opnd s[3] = {a, b, c};
+    for (uint32_t k = 0; k < 3; ++k) v.i.src[k] = s[k].r, v.vs[k] = s[k].v;
+    return push(v);
+}
+
+// Only src1 of a two-source instruction may be immediate; MAD, MATH and the bit ops take none here.
+VInst& Isel::push(VInst v) {
+    Inst& i = v.i;
+    const bool three = is_3src(i.op);
+    const bool two = !three && i.op != Op::kMov && i.op != Op::kNot && i.op != Op::kFrc && i.op != Op::kRndd &&
+                     i.op != Op::kRnde && i.op != Op::kRndz && i.op != Op::kRndu && !is_send(i.op) &&
+                     !is_flow(i.op) && i.op != Op::kSync && i.op != Op::kNop && i.op != Op::kLzd &&
+                     i.op != Op::kFbh && i.op != Op::kFbl && i.op != Op::kCbit && i.op != Op::kBfrev;
+    auto take = [&](uint32_t k) {
+        Opnd o;
+        o.r = i.src[k], o.v = v.vs[k];
+        return o;
+    };
+    auto put = [&](uint32_t k, Opnd o) { i.src[k] = o.r, v.vs[k] = o.v; };
+    if (three || i.op == Op::kMath) {
+        for (uint32_t k = 0; k < 3; ++k)
+            if (i.src[k].is_imm()) put(k, materialize(take(k)));
+    } else if (two && i.src[0].is_imm()) {
+        if (!i.src[1].is_imm() && commutative(i)) {
+            const Opnd x = take(0), y = take(1);
+            put(0, y), put(1, x);
+        } else {
+            put(0, materialize(take(0)));
+        }
+    }
+    if (!code.push(v)) {
+        err = "out of memory";
+        return sink;
+    }
+    return code.back();
+}
+
+void Isel::fail(const char* e) {
+    if (!err) err = e;
+}
+
+// ------------------------------------------------------------------------------------------- operands
+
+uint32_t& Isel::temp_v(uint32_t t, uint32_t c) {
+    uint32_t& v = tv[t * 4 + c];
+    if (v == kNoV) v = nv++;
+    return v;
+}
+
+uint32_t& Isel::out_v(uint32_t o, uint32_t c) {
+    uint32_t& v = ov[o * 4 + c];
+    if (v == kNoV) v = nv++;
+    return v;
+}
+
+Opnd Isel::vreg(uint32_t v, Type t) {
+    Opnd o;
+    o.r = grf(0, t), o.v = v;
+    return o;
+}
+
+const S::TempArray* Isel::array_of(uint32_t idx) const {
+    for (const S::TempArray& a : m.arrays)
+        if (idx >= a.first && idx - a.first < a.len) return &a;
+    return nullptr;
+}
+
+// Lane-varying array element read as a compare / select chain over the declared array.
+Opnd Isel::array_read(const S::Src& s, uint32_t comp) {
+    const S::TempArray* a = array_of(s.index);
+    Opnd r = vtmp(Type::kUD);
+    emit(Op::kMov, r, imm(0, Type::kUD));
+    if (!a) return fail("relative access outside an array"), r;
+    const Opnd idx = vreg(temp_v(s.rel, s.rel_comp & 3), Type::kD);
+    for (uint32_t k = 0; k < a->len; ++k) {
+        cmp(kCmZ, idx, imm(static_cast<uint32_t>(static_cast<int32_t>(a->first + k - s.index)), Type::kD));
+        VInst& mv = emit(Op::kMov, r, vreg(temp_v(a->first + k, comp), Type::kUD));
+        mv.i.pred = kPredNormal;
+    }
+    return r;
+}
+
+void Isel::cmp(uint8_t cm, Opnd a, Opnd b) {
+    Opnd n;
+    n.r = null_reg(a.r.type);
+    VInst& c = emit(Op::kCmp, n, a, b);
+    c.i.cmod = cm;
+}
+
+Opnd Isel::push_const(uint32_t slot, uint32_t comp, Type t) {
+    Opnd o;
+    o.r = scalar(grf(push_base + slot / 2, t, (slot % 2) * 16 + comp * 4));
+    return o;
+}
+
+Opnd Isel::fetch_raw(const S::Src& s, uint32_t comp) {
+    const uint32_t c = S::swz_comp(s.swizzle, comp);
+    switch (s.file) {
+    case S::File::kTemp:
+        if (s.rel != S::kNoRel) return array_read(s, c);
+        return vreg(temp_v(s.index, c), Type::kUD);
+    case S::File::kOutput: return vreg(out_v(s.index, c), Type::kUD);
+    case S::File::kInput: return input(s.index, c);
+    case S::File::kImm: return imm(m.imm[s.index * 4 + c], Type::kUD);
+    case S::File::kConst: {
+        const int32_t slot = s.rel == S::kNoRel ? push_slot(s.buf, s.index) : -1;
+        if (slot >= 0) return push_const(static_cast<uint32_t>(slot), c, Type::kUD);
+        return pulled_comp(s, c);
+    }
+    default: fail("bad source operand"); return imm(0, Type::kUD);
+    }
+}
+
+// Operand as type t. Float modifiers become source modifiers on F operands and exact sign-bit
+// operations otherwise (the IR defines them on the bit pattern).
+Opnd Isel::fetch(const S::Src& s, uint32_t comp, Type t, bool mods) {
+    Opnd o = typed(fetch_raw(s, comp), t);
+    if (!mods || (!s.neg && !s.abs)) return o;
+    if (o.r.is_imm()) {
+        uint32_t x = o.r.imm;
+        if (s.abs) x &= 0x7fffffffu;
+        if (s.neg) x ^= 0x80000000u;
+        return imm(x, t);
+    }
+    if (t == Type::kF) {
+        o.r.abs = s.abs, o.r.neg = s.neg;
+        return o;
+    }
+    Opnd r = typed(o, Type::kUD);
+    if (s.abs) {
+        const Opnd x = vtmp(Type::kUD);
+        emit(Op::kAnd, x, r, imm(0x7fffffffu, Type::kUD));
+        r = x;
+    }
+    if (s.neg) {
+        const Opnd x = vtmp(Type::kUD);
+        emit(Op::kXor, x, r, imm(0x80000000u, Type::kUD));
+        r = x;
+    }
+    return typed(r, t);
+}
+
+int32_t Isel::push_slot(uint16_t buf, uint32_t vec4) const {
+    for (size_t k = 0; k < p.push.size(); ++k)
+        if (p.push[k].binding == buf && p.push[k].vec4 == vec4) return static_cast<int32_t>(k);
+    return -1;
+}
+
+// ------------------------------------------------------------------------------------------- results
+
+bool Isel::overlaps(const S::Inst& in) const {
+    const S::Dst& d = in.dst;
+    const uint32_t ns = S::op_info(in.op).srcs;
+    if (d.rel != S::kNoRel) return true;
+    for (uint32_t k = 0; k < ns; ++k) {
+        const S::Src& s = in.src[k];
+        if (s.rel != S::kNoRel) return true; // the index register may be a destination component
+        if (s.file == d.file && s.index == d.index && (s.file == S::File::kTemp || s.file == S::File::kOutput))
+            return true;
+    }
+    return false;
+}
+
+Opnd Isel::dst_comp(const S::Dst& d, uint32_t c) {
+    if (d.file == S::File::kOutput) return vreg(out_v(d.index, c), Type::kUD);
+    return vreg(temp_v(d.index, c), Type::kUD);
+}
+
+void Isel::array_write(const S::Dst& d, uint32_t comp, Opnd val) {
+    const S::TempArray* a = array_of(d.index);
+    if (!a) return fail("relative access outside an array");
+    const Opnd idx = vreg(temp_v(d.rel, d.rel_comp & 3), Type::kD);
+    for (uint32_t k = 0; k < a->len; ++k) {
+        cmp(kCmZ, idx, imm(static_cast<uint32_t>(static_cast<int32_t>(a->first + k - d.index)), Type::kD));
+        VInst& mv = emit(Op::kMov, vreg(temp_v(a->first + k, comp), Type::kUD), typed(val, Type::kUD));
+        mv.i.pred = kPredNormal;
+    }
+}
+
+// ------------------------------------------------------------------------------------------- ALU
+
+Op Isel::math_op(S::Op op, uint8_t& fn) {
+    switch (op) {
+    case S::Op::kRcp: fn = kMathInv; break;
+    case S::Op::kRsq: fn = kMathRsq; break;
+    case S::Op::kSqrt: fn = kMathSqrt; break;
+    case S::Op::kExp2: fn = kMathExp; break;
+    case S::Op::kLog2: fn = kMathLog; break;
+    case S::Op::kSin: fn = kMathSin; break;
+    case S::Op::kCos: fn = kMathCos; break;
+    default: return Op::kIllegal;
+    }
+    return Op::kMath;
+}
+
+VInst& Isel::math(uint8_t fn, Opnd d, Opnd a, Opnd b) {
+    if (b.v == kNoV && b.r.is_null()) b.r = null_reg(a.r.type);
+    VInst& v = emit(Op::kMath, d, a, b);
+    v.i.cmod = fn;
+    return v;
+}
+
+void Isel::pmov(Opnd d, Opnd s) {
+    VInst& v = emit(Op::kMov, d, s);
+    v.i.pred = kPredNormal, v.partial = true;
+}
+
+// D x D -> low 32 bits on Gen12 without a dword multiplier (fs_visitor::lower_mul_dword_inst).
+void Isel::imul(Opnd d, Opnd a, Opnd b) {
+    const Opnd lo = vtmp(Type::kUD), hi = vtmp(Type::kUD);
+    a = typed(a, Type::kUD);
+    if (b.r.is_imm()) {
+        emit(Op::kMul, lo, a, imm(b.r.imm & 0xffff, Type::kUW));
+        emit(Op::kMul, hi, a, imm(b.r.imm >> 16, Type::kUW));
+    } else {
+        if (b.r.neg || b.r.abs) b = materialize(b);
+        Opnd b0 = b, b1 = b;
+        b0.r = region(retype(b.r, Type::kUW), 16, 8, 2);
+        b1.r = region(offset(retype(b.r, Type::kUW), 2), 16, 8, 2);
+        emit(Op::kMul, lo, a, b0);
+        emit(Op::kMul, hi, a, b1);
+    }
+    Opnd lw = lo, hw = hi;
+    lw.r = region(offset(retype(lo.r, Type::kUW), 2), 16, 8, 2);
+    hw.r = region(retype(hi.r, Type::kUW), 16, 8, 2);
+    Opnd ld = lo;
+    ld.r = offset(retype(lo.r, Type::kUW), 2), ld.r.hstride = 2;
+    VInst& add = emit(Op::kAdd, ld, lw, hw);
+    add.partial = true;
+    emit(Op::kMov, typed(d, Type::kUD), lo);
+}
+
+// Integer division through the math unit (Gen12.0 keeps INT DIV; Mesa lowers it in NIR only from 12.5).
+// The IR defines x / 0 = 0, x % 0 = 0, INT_MIN / -1 = INT_MIN, x % -1 = 0 independent of the hardware.
+void Isel::idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem) {
+    const Type t = sign ? Type::kD : Type::kUD;
+    a = typed(a, t), b = typed(b, t);
+    if (a.r.is_imm() || a.r.neg || a.r.abs) a = materialize(a);
+    if (b.r.is_imm() || b.r.neg || b.r.abs) b = materialize(b);
+    // safe divisor: 1 where b == 0 (and b == -1 when signed)
+    const Opnd sb = vtmp(t), q = vtmp(t);
+    emit(Op::kMov, sb, b);
+    cmp(kCmZ, b, imm(0, t));
+    pmov(sb, imm(1, t));
+    if (sign) {
+        cmp(kCmZ, b, imm(0xffffffffu, t));
+        pmov(sb, imm(1, t));
+    }
+    math(rem ? kMathIdivR : kMathIdivQ, q, a, sb);
+    cmp(kCmZ, b, imm(0, t));
+    pmov(q, imm(0, t));
+    if (sign) {
+        cmp(kCmZ, b, imm(0xffffffffu, t));
+        Opnd na = a;
+        na.r.neg = true;
+        pmov(q, rem ? imm(0, t) : na);
+    }
+    emit(Op::kMov, typed(d, t), q);
+}
+
+void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
+    const bool sat = in.dst.sat;
+    // source modifiers apply to float class ops only (IR Src)
+    const S::OpClass cls = S::op_info(in.op).cls;
+    const bool fm = cls == S::OpClass::kF || cls == S::OpClass::kAny;
+    auto F = [&](uint32_t k) { return fetch(in.src[k], c, Type::kF, fm); };
+    auto D = [&](uint32_t k) { return fetch(in.src[k], c, Type::kD, false); };
+    auto U = [&](uint32_t k) { return fetch(in.src[k], c, Type::kUD, false); };
+    const Opnd df = typed(d, Type::kF), dd = typed(d, Type::kD), du = typed(d, Type::kUD);
+    auto fin = [&](VInst& v) { v.i.sat = sat && v.i.dst.type == Type::kF; };
+    auto bin = [&](Op op, Opnd dst, Opnd a, Opnd b) { fin(emit(op, dst, a, b)); };
+    auto cmpd = [&](uint8_t cm, Opnd a, Opnd b) {
+        VInst& v = emit(Op::kCmp, dd, a, b);
+        v.i.cmod = cm;
+    };
+    auto selc = [&](uint8_t cm, Opnd dst, Opnd a, Opnd b) {
+        VInst& v = emit(Op::kSel, dst, a, b);
+        v.i.cmod = cm, fin(v);
+    };
+    switch (in.op) {
+    case S::Op::kMov: {
+        const Opnd s = fetch(in.src[0], c, sat ? Type::kF : Type::kUD, true);
+        fin(emit(Op::kMov, sat ? df : du, s));
+        break;
+    }
+    case S::Op::kSel: {
+        const Opnd cnd = fetch(in.src[0], c, Type::kUD, true);
+        const Opnd x = fetch(in.src[1], c, Type::kUD, true), y = fetch(in.src[2], c, Type::kUD, true);
+        cmp(kCmNz, cnd.r.is_imm() ? materialize(cnd) : cnd, imm(0, Type::kUD));
+        Opnd a = x, b = y;
+        if (a.r.is_imm()) a = materialize(a);
+        VInst& v = emit(Op::kSel, sat ? df : du, sat ? typed(a, Type::kF) : a, sat ? typed(b, Type::kF) : b);
+        v.i.pred = kPredNormal, fin(v);
+        break;
+    }
+    case S::Op::kAdd: bin(Op::kAdd, df, F(0), F(1)); break;
+    case S::Op::kMul: bin(Op::kMul, df, F(0), F(1)); break;
+    case S::Op::kMad: fin(emit(Op::kMad, df, F(2), F(0), F(1))); break; // Gen MAD: src0 + src1 * src2
+    case S::Op::kDiv: {
+        const Opnd r = vtmp(Type::kF);
+        math(kMathInv, r, F(1));
+        bin(Op::kMul, df, F(0), r);
+        break;
+    }
+    case S::Op::kMin: selc(kCmL, df, F(0), F(1)); break;
+    case S::Op::kMax: selc(kCmGe, df, F(0), F(1)); break;
+    case S::Op::kRcp: case S::Op::kRsq: case S::Op::kSqrt: case S::Op::kExp2: case S::Op::kLog2:
+    case S::Op::kSin: case S::Op::kCos: {
+        uint8_t fn = 0;
+        math_op(in.op, fn);
+        fin(math(fn, df, F(0)));
+        break;
+    }
+    case S::Op::kPow: {
+        // exp2(log2(a) * b): Mesa lowers fpow on Gfx12 (brw_compiler.c lower_fpow)
+        const Opnd l = vtmp(Type::kF), t = vtmp(Type::kF);
+        math(kMathLog, l, F(0));
+        emit(Op::kMul, t, l, F(1));
+        fin(math(kMathExp, df, t));
+        break;
+    }
+    case S::Op::kFloor: fin(emit(Op::kRndd, df, F(0))); break;
+    case S::Op::kCeil: {
+        const Opnd t = vtmp(Type::kF);
+        Opnd a = F(0);
+        a.r.neg = !a.r.neg;
+        emit(Op::kRndd, t, a);
+        Opnd nt = t;
+        nt.r.neg = true;
+        fin(emit(Op::kMov, df, nt));
+        break;
+    }
+    case S::Op::kFract: fin(emit(Op::kFrc, df, F(0))); break;
+    case S::Op::kTrunc: fin(emit(Op::kRndz, df, F(0))); break;
+    case S::Op::kRound: fin(emit(Op::kRnde, df, F(0))); break;
+    case S::Op::kSign: {
+        // +-1.0 with the sign of x; 0.0 for +-0 and NaN, decided on the bit pattern
+        Opnd x = F(0);
+        if (x.r.neg || x.r.abs || x.r.is_imm()) x = materialize(x);
+        const Opnd xu = typed(x, Type::kUD), mag = vtmp(Type::kUD), r = vtmp(Type::kUD);
+        emit(Op::kAnd, mag, xu, imm(0x7fffffffu, Type::kUD));
+        emit(Op::kAnd, r, xu, imm(0x80000000u, Type::kUD));
+        emit(Op::kOr, r, r, imm(0x3f800000u, Type::kUD));
+        cmp(kCmZ, mag, imm(0, Type::kUD));
+        pmov(r, imm(0, Type::kUD));
+        cmp(kCmG, mag, imm(0x7f800000u, Type::kUD));
+        pmov(r, imm(0, Type::kUD));
+        fin(emit(Op::kMov, df, typed(r, Type::kF)));
+        break;
+    }
+    case S::Op::kDdx: case S::Op::kDdy: {
+        const Opnd a = F(0);
+        if (m.stage != S::Stage::kFragment) {
+            emit(Op::kMov, df, imm(0, Type::kF));
+            break;
+        }
+        const Opnd s = a.r.is_imm() || a.r.file != File::kGrf || a.r.vstride == 0 ? materialize(a) : a;
+        if (in.op == S::Op::kDdx) {
+            // fine: pixels 0/1 get p1 - p0, pixels 2/3 get p3 - p2 (generate_ddx, <2;2,0>)
+            Opnd s0 = s, s1 = s;
+            s0.r = region(offset(s.r, 4), 2, 2, 0), s1.r = region(s.r, 2, 2, 0);
+            s1.r.neg = !s1.r.neg;
+            fin(emit(Op::kAdd, df, s0, s1));
+        } else {
+            // fine on Gfx11+: two SIMD4 adds over <0;2,1> (generate_ddy)
+            const Opnd t = vtmp(Type::kF);
+            for (uint32_t g = 0; g < 8; g += 4) {
+                Opnd dg = t, a0 = s, a2 = s;
+                dg.r = offset(t.r, g * 4);
+                a0.r = region(offset(s.r, g * 4), 0, 2, 1), a2.r = region(offset(s.r, (g + 2) * 4), 0, 2, 1);
+                a0.r.neg = !a0.r.neg;
+                VInst& v = emit(Op::kAdd, dg, a0, a2);
+                v.i.exec = 4, v.i.group = static_cast<uint8_t>(g), v.partial = g != 0;
+            }
+            fin(emit(Op::kMov, df, t));
+        }
+        break;
+    }
+    case S::Op::kSlt: cmpd(kCmL, F(0), F(1)); break;
+    case S::Op::kSle: cmpd(kCmLe, F(0), F(1)); break;
+    case S::Op::kSeq: cmpd(kCmZ, F(0), F(1)); break;
+    case S::Op::kSne: cmpd(kCmNz, F(0), F(1)); break;
+    case S::Op::kSge: cmpd(kCmGe, F(0), F(1)); break;
+    case S::Op::kSgt: cmpd(kCmG, F(0), F(1)); break;
+    case S::Op::kIAdd: emit(Op::kAdd, dd, D(0), D(1)); break;
+    case S::Op::kISub: {
+        Opnd b = D(1);
+        if (b.r.is_imm()) {
+            b = imm(0u - b.r.imm, Type::kD);
+        } else {
+            b.r.neg = true;
+        }
+        emit(Op::kAdd, dd, D(0), b);
+        break;
+    }
+    case S::Op::kIMul: imul(dd, D(0), D(1)); break;
+    case S::Op::kINeg: {
+        Opnd a = D(0);
+        if (a.r.is_imm()) a = materialize(a);
+        a.r.neg = true;
+        emit(Op::kMov, dd, a);
+        break;
+    }
+    case S::Op::kIAbs: {
+        Opnd a = D(0);
+        if (a.r.is_imm()) a = materialize(a);
+        a.r.abs = true;
+        emit(Op::kMov, dd, a);
+        break;
+    }
+    case S::Op::kIMin: selc(kCmL, dd, D(0), D(1)); break;
+    case S::Op::kIMax: selc(kCmGe, dd, D(0), D(1)); break;
+    case S::Op::kUMin: selc(kCmL, du, U(0), U(1)); break;
+    case S::Op::kUMax: selc(kCmGe, du, U(0), U(1)); break;
+    case S::Op::kIDiv: idiv(d, D(0), D(1), true, false); break;
+    case S::Op::kUDiv: idiv(d, U(0), U(1), false, false); break;
+    case S::Op::kIMod: idiv(d, D(0), D(1), true, true); break;
+    case S::Op::kUMod: idiv(d, U(0), U(1), false, true); break;
+    case S::Op::kShl: emit(Op::kShl, du, U(0), U(1)); break;
+    case S::Op::kIShr: emit(Op::kAsr, dd, D(0), U(1)); break;
+    case S::Op::kUShr: emit(Op::kShr, du, U(0), U(1)); break;
+    case S::Op::kAnd: emit(Op::kAnd, du, U(0), U(1)); break;
+    case S::Op::kOr: emit(Op::kOr, du, U(0), U(1)); break;
+    case S::Op::kXor: emit(Op::kXor, du, U(0), U(1)); break;
+    case S::Op::kNot: emit(Op::kNot, du, U(0)); break;
+    case S::Op::kILt: cmpd(kCmL, D(0), D(1)); break;
+    case S::Op::kIGe: cmpd(kCmGe, D(0), D(1)); break;
+    case S::Op::kIEq: cmpd(kCmZ, U(0), U(1)); break;
+    case S::Op::kINe: cmpd(kCmNz, U(0), U(1)); break;
+    case S::Op::kULt: cmpd(kCmL, U(0), U(1)); break;
+    case S::Op::kUGe: cmpd(kCmGe, U(0), U(1)); break;
+    case S::Op::kI2F: emit(Op::kMov, df, D(0)); break;
+    case S::Op::kU2F: emit(Op::kMov, df, U(0)); break;
+    case S::Op::kF2I: f2int(dd, F(0), true); break;
+    case S::Op::kF2U: f2int(du, F(0), false); break;
+    default: fail("unsupported ALU op"); break;
+    }
+}
+
+// Saturating float to integer conversion with NaN -> 0, as the IR defines it; the bounds are applied
+// explicitly so the result does not depend on the hardware's out-of-range conversion behaviour.
+void Isel::f2int(Opnd d, Opnd x, bool sign) {
+    if (x.r.is_imm() || x.r.neg || x.r.abs) x = materialize(x);
+    const Type t = sign ? Type::kD : Type::kUD;
+    const Opnd r = vtmp(t), c = vtmp(Type::kF), xf = typed(x, Type::kF);
+    // clamp to [-2^31 or 0, largest float below 2^31 or 2^32], convert, then saturate the top and zero NaN
+    VInst& lo = emit(Op::kSel, c, xf, imm(sign ? 0xcf000000u : 0u, Type::kF));
+    lo.i.cmod = kCmGe;
+    VInst& hi = emit(Op::kSel, c, c, imm(sign ? 0x4effffffu : 0x4f7fffffu, Type::kF));
+    hi.i.cmod = kCmL;
+    emit(Op::kMov, r, c);
+    cmp(kCmGe, xf, imm(sign ? 0x4f000000u : 0x4f800000u, Type::kF));
+    pmov(r, imm(sign ? 0x7fffffffu : 0xffffffffu, t));
+    const Opnd mag = vtmp(Type::kUD);
+    emit(Op::kAnd, mag, typed(x, Type::kUD), imm(0x7fffffffu, Type::kUD));
+    cmp(kCmG, mag, imm(0x7f800000u, Type::kUD));
+    pmov(r, imm(0, t));
+    emit(Op::kMov, d, r);
+}
+
+// ------------------------------------------------------------------------------------------- flow
+
+bool Isel::in_loop() const {
+    for (const Flow& f : flow)
+        if (f.loop) return true;
+    return false;
+}
+
+// Code after a RET runs only for lanes that did not return
+void Isel::open_guard() {
+    cmp(kCmZ, vreg(ret_v, Type::kUD), imm(0, Type::kUD));
+    emit(Op::kIf, Opnd{null_reg(Type::kD), kNoV}).i.pred = kPredNormal;
+    ++(flow.empty() ? top_guards : flow.back().guards);
+}
+
+void Isel::close_guards() {
+    uint32_t& g = flow.empty() ? top_guards : flow.back().guards;
+    for (; g; --g) emit(Op::kEndif, Opnd{null_reg(Type::kD), kNoV});
+}
+
+void Isel::flow_end(bool loop) {
+    if (flow.empty() || flow.back().loop != loop) return fail("unbalanced control flow");
+    close_guards();
+    emit(loop ? Op::kWhile : Op::kEndif, Opnd{null_reg(Type::kD), kNoV});
+    const bool ret = flow.back().ret;
+    flow.pop();
+    if (!ret) return;
+    // lanes that returned inside were re-enabled by ENDIF / WHILE
+    if (in_loop()) {
+        cmp(kCmNz, vreg(ret_v, Type::kUD), imm(0, Type::kUD));
+        emit(Op::kBreak, Opnd{null_reg(Type::kD), kNoV}).i.pred = kPredNormal;
+    } else {
+        open_guard();
+    }
+}
+
+// ------------------------------------------------------------------------------------------- driver
+
+void Isel::inst(const S::Inst& in) {
+    const S::OpInfo& oi = S::op_info(in.op);
+    pulled.clear();
+    switch (in.op) {
+    case S::Op::kNop: return;
+    case S::Op::kIf: {
+        Opnd c = fetch(in.src[0], 0, Type::kUD, false);
+        if (c.r.is_imm()) c = materialize(c);
+        cmp(kCmNz, c, imm(0, Type::kUD));
+        VInst& v = emit(Op::kIf, Opnd{null_reg(Type::kD), kNoV});
+        v.i.pred = kPredNormal;
+        flow.push({false, false, 0});
+        return;
+    }
+    case S::Op::kElse:
+        if (flow.empty() || flow.back().loop) return fail("ELSE outside IF");
+        close_guards();
+        emit(Op::kElse, Opnd{null_reg(Type::kD), kNoV});
+        return;
+    case S::Op::kEndIf: return flow_end(false);
+    case S::Op::kLoop:
+        emit(Op::kDo, Opnd{null_reg(Type::kD), kNoV});
+        flow.push({true, false, 0});
+        return;
+    case S::Op::kEndLoop: return flow_end(true);
+    case S::Op::kBreak: emit(Op::kBreak, Opnd{null_reg(Type::kD), kNoV}); return;
+    case S::Op::kCont: emit(Op::kCont, Opnd{null_reg(Type::kD), kNoV}); return;
+    case S::Op::kKill: kill(in); return;
+    case S::Op::kRet:
+        if (flow.empty()) {
+            returned = true;
+            return;
+        }
+        emit(Op::kMov, vreg(ret_v, Type::kUD), imm(~0u, Type::kUD));
+        for (Flow& f : flow) f.ret = true;
+        if (in_loop()) emit(Op::kBreak, Opnd{null_reg(Type::kD), kNoV});
+        else open_guard();
+        return;
+    default: break;
+    }
+    if (oi.cls == S::OpClass::kTex) return tex(in);
+
+    uint8_t mask = in.dst.mask & S::kMaskAll;
+    const bool dp = in.op == S::Op::kDp2 || in.op == S::Op::kDp3 || in.op == S::Op::kDp4;
+    const bool via_tmp = in.dst.rel != S::kNoRel || overlaps(in);
+    Opnd res[4];
+    if (dp) {
+        const uint32_t nc = in.op == S::Op::kDp2 ? 2 : in.op == S::Op::kDp3 ? 3 : 4;
+        Opnd acc = vtmp(Type::kF);
+        emit(Op::kMul, acc, fetch(in.src[0], 0, Type::kF, true), fetch(in.src[1], 0, Type::kF, true));
+        for (uint32_t k = 1; k < nc; ++k) {
+            const Opnd nx = vtmp(Type::kF);
+            emit(Op::kMad, nx, acc, fetch(in.src[0], k, Type::kF, true), fetch(in.src[1], k, Type::kF, true));
+            acc = nx;
+        }
+        for (uint32_t c = 0; c < 4; ++c)
+            if (mask >> c & 1) res[c] = acc;
+    } else {
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(mask >> c & 1)) continue;
+            res[c] = via_tmp ? vtmp(Type::kUD) : dst_comp(in.dst, c);
+            alu(in, c, res[c]);
+        }
+        if (!via_tmp) return;
+    }
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (!(mask >> c & 1)) continue;
+        Opnd v = res[c];
+        if (dp && in.dst.sat) {
+            const Opnd s = vtmp(Type::kF);
+            emit(Op::kMov, s, typed(v, Type::kF)).i.sat = true;
+            v = s;
+        }
+        if (in.dst.rel != S::kNoRel) {
+            array_write(in.dst, c, v);
+        } else {
+            emit(Op::kMov, dst_comp(in.dst, c), typed(v, Type::kUD));
+        }
+    }
+}
+
+const char* Isel::run() {
+    const uint32_t nt = m.temps, no = static_cast<uint32_t>(m.outputs.size());
+    if (!tv.resize(size_t{nt} * 4) || !ov.resize(size_t{no} * 4)) return "out of memory";
+    for (uint32_t& v : tv) v = kNoV;
+    for (uint32_t& v : ov) v = kNoV;
+    if (const char* e = plan_constants()) return e;
+    if (const char* e = prologue()) return e;
+    // outputs start at 0 like the IR defines
+    for (uint32_t o = 0; o < no; ++o)
+        for (uint32_t c = 0; c < 4; ++c) emit(Op::kMov, vreg(out_v(o, c), Type::kUD), imm(0, Type::kUD));
+    {
+        uint32_t d = 0;
+        for (const S::Inst& in : m.code) {
+            d += in.op == S::Op::kIf || in.op == S::Op::kLoop;
+            d -= d && (in.op == S::Op::kEndIf || in.op == S::Op::kEndLoop);
+            if (in.op == S::Op::kRet && d && ret_v == kNoV) {
+                ret_v = nv++;
+                emit(Op::kMov, vreg(ret_v, Type::kUD), imm(0, Type::kUD));
+            }
+        }
+    }
+    for (const S::Inst& in : m.code) {
+        if (returned || err) break;
+        inst(in);
+    }
+    if (err) return err;
+    if (!flow.empty()) return "unbalanced control flow";
+    close_guards();
+    return epilogue();
+}
+
+} // namespace fb::xe::eu::cg

@@ -176,20 +176,15 @@ void update(const Inst& i, uint32_t ip, int jp_ip, Board& sb) {
     for_dst_grfs(i, [&](uint32_t r) { sb.grf[r] = wr; });
 }
 
-struct Block {
-    uint32_t start = 0, end = 0; // inclusive instruction range
-};
-struct Edge {
-    uint32_t from, to;
-};
-
-uint32_t new_block(Vec<Block>& bl) {
-    bl.push(Block{});
+uint32_t new_block(Vec<CfgBlock>& bl) {
+    bl.push(CfgBlock{});
     return static_cast<uint32_t>(bl.size() - 1);
 }
 
+} // namespace
+
 // brw_cfg.cpp cfg_t::cfg_t() including the physical edges; blocks are created in program order.
-const char* build_cfg(const Vec<Inst>& p, Vec<Block>& bl, Vec<Edge>& edges, Vec<uint32_t>& block_of) {
+const char* build_cfg(const Vec<Inst>& p, Vec<CfgBlock>& bl, Vec<CfgEdge>& edges, Vec<uint32_t>& block_of) {
     constexpr uint32_t kNone = ~0u;
     struct Frame {
         uint32_t a, b, c;
@@ -203,7 +198,7 @@ const char* build_cfg(const Vec<Inst>& p, Vec<Block>& bl, Vec<Edge>& edges, Vec<
         cur = b;
         bl[cur].start = ip;
     };
-    auto add = [&](uint32_t from, uint32_t to) { ok &= edges.push(Edge{from, to}); };
+    auto add = [&](uint32_t from, uint32_t to) { ok &= edges.push(CfgEdge{from, to}); };
     // The block after a loop is created when the loop closes so that numbering follows program order.
     Vec<uint32_t> while_preds;
     for (uint32_t ip = 0; ip < p.size() && ok; ++ip) {
@@ -305,6 +300,11 @@ const char* build_cfg(const Vec<Inst>& p, Vec<Block>& bl, Vec<Edge>& edges, Vec<
     }
     return nullptr;
 }
+
+namespace {
+
+using Block = CfgBlock;
+using Edge = CfgEdge;
 
 // Per instruction dependency lists, filled in instruction order into one array.
 struct DepList {
