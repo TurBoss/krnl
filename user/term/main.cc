@@ -6,6 +6,7 @@
 #include "abi/endian.h"
 #include "abi/input.h"
 #include "common/ring_client.h"
+#include "usr/usr.h"
 
 namespace {
 
@@ -54,8 +55,8 @@ struct TermState {
 // DRM/GEM/KMS state + RAM character-cell grid + PSF1 font loaded from filesystem.
 int32_t  g_drm_fd = -1;
 uint32_t g_scanout_handle = abi::kDrmHandleScanout;
-uint32_t g_grid_cols = 40;
-uint32_t g_grid_rows = 12;
+uint32_t g_grid_cols = 0;
+uint32_t g_grid_rows = 0;
 
 constexpr uint32_t kFontW = 8u;
 constexpr uint32_t kMaxFontH = 16u;
@@ -104,18 +105,18 @@ const uint8_t* lookup_glyph(char c) {
     return g_font_glyphs + idx * g_font_h;
 }
 
-constexpr uint32_t kMaxGridCols = 160;
-constexpr uint32_t kMaxGridRows = 100;
-
 struct TermCell {
     char     ch;
     uint8_t  fg_idx; // 0..7 = kAnsiColors, 8 = kDefaultFg
     uint8_t  bg_idx; // 0..7 = kAnsiColors, 8 = kDefaultBg
 };
 
-TermCell g_cells[kMaxGridRows][kMaxGridCols];
-uint16_t g_row_drawn[kMaxGridRows];
-uint8_t  g_row_dirty[kMaxGridRows];
+// Cell grid sized from the framebuffer mode (grid_alloc), row-major g_grid_cols x g_grid_rows.
+TermCell* g_cells = nullptr;
+uint16_t* g_row_drawn = nullptr;
+uint8_t*  g_row_dirty = nullptr;
+
+TermCell& cell(uint32_t r, uint32_t c) { return g_cells[static_cast<size_t>(r) * g_grid_cols + c]; }
 bool     g_cur_enabled = false;
 bool     g_cur_visible = false;
 uint32_t g_cur_col = 0;
@@ -140,13 +141,30 @@ uint32_t idx_to_rgb(uint8_t idx, bool is_fg) {
 }
 
 void grid_clear_all() {
-    for (uint32_t r = 0; r < kMaxGridRows; ++r) {
-        for (uint32_t c = 0; c < kMaxGridCols; ++c) {
-            g_cells[r][c] = TermCell{' ', 8u, 8u};
+    for (uint32_t r = 0; r < g_grid_rows; ++r) {
+        for (uint32_t c = 0; c < g_grid_cols; ++c) {
+            cell(r, c) = TermCell{' ', 8u, 8u};
         }
         g_row_drawn[r] = 0;
         g_row_dirty[r] = 0;
     }
+}
+
+bool grid_alloc(uint32_t cols, uint32_t rows) {
+    usr::free(g_cells);
+    usr::free(g_row_drawn);
+    usr::free(g_row_dirty);
+    g_cells = static_cast<TermCell*>(usr::malloc(sizeof(TermCell) * cols * rows));
+    g_row_drawn = static_cast<uint16_t*>(usr::malloc(sizeof(uint16_t) * rows));
+    g_row_dirty = static_cast<uint8_t*>(usr::malloc(rows));
+    if (!g_cells || !g_row_drawn || !g_row_dirty) {
+        g_grid_cols = g_grid_rows = 0;
+        return false;
+    }
+    g_grid_cols = cols;
+    g_grid_rows = rows;
+    grid_clear_all();
+    return true;
 }
 
 bool drm_call(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
@@ -236,7 +254,7 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
         // Find last non-default cell on this row (including active text cursor cell).
         uint32_t last = 0;
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
-            if (g_cells[r][c].ch != ' ' || g_cells[r][c].bg_idx != 8u) {
+            if (cell(r, c).ch != ' ' || cell(r, c).bg_idx != 8u) {
                 last = c + 1u;
             }
         }
@@ -247,14 +265,14 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
         uint32_t c = 0;
         while (c < last) {
             const bool is_cur = row_has_cur && (c == g_cur_col);
-            const uint8_t fgi = g_cells[r][c].fg_idx;
-            const uint8_t bgi = g_cells[r][c].bg_idx;
+            const uint8_t fgi = cell(r, c).fg_idx;
+            const uint8_t bgi = cell(r, c).bg_idx;
             uint32_t run_end = c + 1u;
             if (!is_cur) {
                 while (run_end < last &&
                        !(row_has_cur && run_end == g_cur_col) &&
-                       g_cells[r][run_end].fg_idx == fgi &&
-                       g_cells[r][run_end].bg_idx == bgi &&
+                       cell(r, run_end).fg_idx == fgi &&
+                       cell(r, run_end).bg_idx == bgi &&
                        (run_end - c) < 64u) {
                     ++run_end;
                 }
@@ -277,7 +295,7 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
             uint8_t* dst_bits = cs + pos;
             for (uint32_t gy = 0; gy < g_font_h; ++gy) {
                 for (uint32_t k = 0; k < chunk; ++k) {
-                    dst_bits[gy * chunk + k] = lookup_glyph(g_cells[r][c + k].ch)[gy];
+                    dst_bits[gy * chunk + k] = lookup_glyph(cell(r, c + k).ch)[gy];
                 }
             }
             for (uint32_t k = bits_bytes; k < bits_words * 4u; ++k) dst_bits[k] = 0;
@@ -306,7 +324,7 @@ void draw_char(abi::IoRing& ring, int32_t /*dfd*/, uint32_t shm_id, char* shm_bu
     const uint32_t col = x / kFontW;
     const uint32_t row = y / g_font_h;
     if (row < g_grid_rows && col < g_grid_cols) {
-        g_cells[row][col] = TermCell{c, rgb_to_idx(fg, true), rgb_to_idx(bg, false)};
+        cell(row, col) = TermCell{c, rgb_to_idx(fg, true), rgb_to_idx(bg, false)};
         g_row_dirty[row] = 1;
         term_flush(ring, shm_id, shm_buf);
     }
@@ -330,10 +348,10 @@ void fb_scroll_line(abi::IoRing& ring, int32_t /*cfd*/, uint32_t shm_id, char* s
     for (uint32_t r = 0; r + 1u < g_grid_rows; ++r) {
         bool changed = (g_row_drawn[r] != g_row_drawn[r + 1u]);
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
-            const TermCell& nc = g_cells[r + 1u][c];
-            if (g_cells[r][c].ch != nc.ch || g_cells[r][c].fg_idx != nc.fg_idx ||
-                g_cells[r][c].bg_idx != nc.bg_idx) {
-                g_cells[r][c] = nc;
+            const TermCell& nc = cell(r + 1u, c);
+            if (cell(r, c).ch != nc.ch || cell(r, c).fg_idx != nc.fg_idx ||
+                cell(r, c).bg_idx != nc.bg_idx) {
+                cell(r, c) = nc;
                 changed = true;
             }
         }
@@ -341,7 +359,7 @@ void fb_scroll_line(abi::IoRing& ring, int32_t /*cfd*/, uint32_t shm_id, char* s
     }
     const uint32_t bot = g_grid_rows - 1u;
     for (uint32_t c = 0; c < g_grid_cols; ++c) {
-        g_cells[bot][c] = TermCell{' ', 8u, 8u};
+        cell(bot, c) = TermCell{' ', 8u, 8u};
     }
     if (g_row_drawn[bot] > 0) g_row_dirty[bot] = 1;
     term_flush(ring, shm_id, shm_buf);
@@ -430,7 +448,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
                 const uint32_t row = ts.cy / g_font_h;
                 if (row < g_grid_rows) {
                     for (uint32_t col = ts.cx / kFontW; col < g_grid_cols; ++col) {
-                        g_cells[row][col] = TermCell{' ', 8u, 8u};
+                        cell(row, col) = TermCell{' ', 8u, 8u};
                     }
                     g_row_dirty[row] = 1;
                 }
@@ -464,7 +482,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
             const uint32_t col = ts.cx / kFontW;
             const uint32_t row = ts.cy / g_font_h;
             if (row < g_grid_rows && col < g_grid_cols) {
-                g_cells[row][col] = TermCell{ch, rgb_to_idx(ts.fg, true), rgb_to_idx(ts.bg, false)};
+                cell(row, col) = TermCell{ch, rgb_to_idx(ts.fg, true), rgb_to_idx(ts.bg, false)};
                 g_row_dirty[row] = 1;
             }
         }
@@ -575,10 +593,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     }
     const bool font_loaded = load_psf1_font(ring);
-    g_grid_cols = width / kFontW;
-    g_grid_rows = height / g_font_h;
-    if (g_grid_cols > kMaxGridCols) g_grid_cols = kMaxGridCols;
-    if (g_grid_rows > kMaxGridRows) g_grid_rows = kMaxGridRows;
+    usr::init_heap(&ring);
+    if (!grid_alloc(width / kFontW, height / g_font_h)) {
+        usr::queue_exit(ring, 4);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
 
     // Clear framebuffer via DRM 2D FillRect command stream.
     fb_clear_screen(ring, cfd, static_cast<uint32_t>(shm_id), shm_buf);
@@ -912,7 +932,30 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         close_fd(ring, g_drm_fd);
         close_fd(ring, dfd);
         close_fd(ring, cfd);
-        usr::queue_exit(ring, (font_loaded && g_font_h == 16u && fg_found && pty_ok && ansi_ok && scroll_ok && drm_ok && gem_blit_ok) ? 0 : 3);
+        struct Check {
+            bool ok;
+            const char* name;
+        };
+        const Check checks[] = {{font_loaded && g_font_h == 16u, " font"}, {fg_found, " fg"},   {pty_ok, " pty"},
+                                {ansi_ok, " ansi"}, {scroll_ok, " scroll"}, {drm_ok, " drm"}, {gem_blit_ok, " gem_blit"}};
+        char msg[128];
+        size_t mp = usr::append_str(msg, 0, "[term] --once failed:");
+        bool all_ok = true;
+        for (const Check& c : checks) {
+            if (c.ok) continue;
+            all_ok = false;
+            mp = usr::append_str(msg, mp, c.name);
+        }
+        if (!all_ok) {
+            msg[mp++] = '\n';
+            const int32_t con = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
+            if (con >= 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(con),
+                                                   reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(mp), 0, 37));
+                close_fd(ring, con);
+            }
+        }
+        usr::queue_exit(ring, all_ok ? 0 : 3);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }

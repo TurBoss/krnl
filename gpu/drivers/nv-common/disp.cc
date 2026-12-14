@@ -808,8 +808,13 @@ bool disp_init(Gpu& d, const DispClass& cls) {
         if (s.head >= kDispHeads) return fail("bad head");
         (void)read_edid(d, o);
 
-        if (!boot_timing(d, boot) || boot.hdisplay != d.base.width || boot.vdisplay != d.base.height)
-            return fail("boot raster does not match the boot framebuffer");
+        // A VBIOS VESA mode leaves no matching EVO core state: use a standard timing for the framebuffer size.
+        if (!boot_timing(d, boot) || boot.hdisplay != d.base.width || boot.vdisplay != d.base.height) {
+            d.log("display: no EVO raster for the boot framebuffer, mirrors show width ", boot.hdisplay, " height ",
+                  boot.vdisplay);
+            if (!modes::mode_pick(s.edid.valid ? &s.edid : nullptr, d.base.width, d.base.height, max_clock(s), boot))
+                return fail("no timing for the boot framebuffer size");
+        }
         s.mode = boot;
         s.surf = d.scanout_vram;
         s.pitch = d.base.pitch;

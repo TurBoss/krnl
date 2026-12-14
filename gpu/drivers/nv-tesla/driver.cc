@@ -129,15 +129,18 @@ const Chip* chip_find(uint32_t chipset) {
 
 } // namespace nvt
 
-FbDev* probe_nv_tesla_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
+FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     using namespace nvt;
     // BAR0: 16 MiB registers incl. PRAMIN at 0x700000; BAR1: VRAM aperture. BAR3 (RAMIN) is not used.
     constexpr uint64_t kRegBytes = 16u * 1024u * 1024u;
-    if (pinfo.vendor != abi::kPciVendNvidia || !abi::pci_bar_va(pinfo, 1) || !abi::pci_bar_va(pinfo, 0) ||
-        pinfo.bar[0].map_size < kRegBytes)
-        return nullptr;
-
+    if (pinfo.vendor != abi::kPciVendNvidia) return nullptr;
     Device& d = g_dev;
+    d.sys.init(&ring);
+    d.base.name = "nv-tesla";
+    if (!abi::pci_bar_va(pinfo, 1) || !abi::pci_bar_va(pinfo, 0) || pinfo.bar[0].map_size < kRegBytes) {
+        d.log("probe: BAR0 mapped bytes ", pinfo.bar[0].map_size, " BAR1 mapped bytes ", pinfo.bar[1].map_size);
+        return nullptr;
+    }
     d.cpu_heap.reset();
     d.gpu_heap.reset();
     d.mmio = Mmio(reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0)));
@@ -146,11 +149,17 @@ FbDev* probe_nv_tesla_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
 
     // PMC_BOOT_1 selects big-endian register access; this driver converts in software (nvkm_device_endianness).
     if (m.rd(0x000004) != 0) m.wr(0x000004, 0);
-    if (m.rd(0x000004) != 0) return nullptr;
+    if (const uint32_t boot1 = m.rd(0x000004); boot1 != 0) {
+        d.log("probe: PMC_BOOT_1 stays big-endian ", boot1);
+        return nullptr;
+    }
     const uint32_t boot0 = m.rd(0x000000);
     d.chipset = (boot0 >> 20) & 0x1ff;
     d.chip = (boot0 & 0x1f000000) ? chip_find(d.chipset) : nullptr;
-    if (!d.chip) return nullptr;
+    if (!d.chip) {
+        d.log("probe: not a Tesla chipset, PMC_BOOT_0 ", boot0);
+        return nullptr;
+    }
     d.ops = d.chip->ops;
     d.crystal = nv::crystal_khz(m);
     d.bar1 = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(pinfo, 1));
@@ -163,19 +172,34 @@ FbDev* probe_nv_tesla_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
     b.hw_present = true;
     b.hw_info = d.status = "probe";
 
+    d.log("probe: PMC_BOOT_0 ", boot0, " BAR1 mapped bytes ", d.bar1_size);
     nv::timer_init(m);
-    if (!timer_runs(m)) return nullptr;
+    if (!timer_runs(m)) {
+        d.fail("probe: PTIMER not running");
+        return nullptr;
+    }
     if (!devinit(d)) return nullptr;
+    if (d.posted_here) d.log("devinit: VBIOS init scripts ran (card was not POSTed)");
     m.wr(0x000200, 0xffffffff); // nv50_mc_init: all engines on
     (void)m.rd(0x000200);
 
-    // Adopt a firmware framebuffer in BAR1; otherwise the display is brought up from scratch at 1 MiB.
-    const bool boot_fb = pinfo.fb_boot_off != ~0ull && pinfo.fb_boot_bar == 1 &&
-                         pinfo.fb_boot_off < pinfo.bar[1].map_size && pinfo.fb_boot_bpp == 32 &&
-                         pinfo.fb_boot_width && pinfo.fb_boot_height && !d.posted_here &&
-                         bar1_linear(d, pinfo.fb_boot_off);
+    // Adopt a firmware framebuffer the VBIOS placed in BAR1 or BAR3 at the VRAM address measured behind it;
+    // drawing then goes through BAR1. Otherwise the display is brought up from scratch at 1 MiB.
+    const uint8_t fw_bar = pinfo.fb_boot_bar;
+    const uint64_t fw_bytes = uint64_t{pinfo.fb_boot_pitch} * pinfo.fb_boot_height;
+    const bool fw_fb = pinfo.fb_boot_off != ~0ull;
+    const bool fb_fits = fw_fb && (fw_bar == 1 || fw_bar == 3) && pinfo.fb_boot_bpp == 32 && pinfo.fb_boot_width &&
+                         fw_bytes >= 4 && pinfo.fb_boot_off + fw_bytes <= pinfo.bar[fw_bar].map_size && !d.posted_here;
+    uint64_t fw_vram = pinfo.fb_boot_off;
+    const bool boot_fb =
+        fb_fits && fb_vram_find(d, reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(pinfo, fw_bar) + pinfo.fb_boot_off),
+                                fw_bytes, fw_vram);
+    if (!fw_fb) d.log("probe: no firmware framebuffer on this device");
+    else if (!fb_fits) d.log("probe: firmware framebuffer not adoptable, BAR ", fw_bar, " bpp ", pinfo.fb_boot_bpp);
+    else if (!boot_fb) d.log("probe: no VRAM found behind the firmware framebuffer, BAR offset ", pinfo.fb_boot_off);
+    else d.log("probe: firmware framebuffer at BAR offset ", pinfo.fb_boot_off, " is VRAM ", fw_vram);
     if (boot_fb) {
-        d.scanout_vram = pinfo.fb_boot_off;
+        d.scanout_vram = fw_vram;
         b.width = pinfo.fb_boot_width;
         b.height = pinfo.fb_boot_height;
         b.pitch = pinfo.fb_boot_pitch;
@@ -188,7 +212,12 @@ FbDev* probe_nv_tesla_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
 
     if (!vm_init(d)) return nullptr;
     fb_init(d);
-    if (boot_fb && b.fb_bytes > b.vram_bytes) return nullptr;
+    if (boot_fb && b.fb_bytes > b.vram_bytes) {
+        d.log("probe: boot framebuffer bytes ", b.fb_bytes, " exceed VRAM ", b.vram_bytes);
+        return nullptr;
+    }
+    d.log(boot_fb ? "vm: up, boot framebuffer adopted at VRAM " : "vm: up, cold scanout at VRAM ", d.scanout_vram,
+          " VRAM bytes ", d.vram_size);
     d.gddr5 = !d.chip->igp && (m.rd(0x100714) & 7) == 4;
     const bool accel = fifo_init(d) && gr_init(d) && chan_init(d) && chan_start(d) && accel_init(d);
     const char* accel_why = d.status;
@@ -197,7 +226,11 @@ FbDev* probe_nv_tesla_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
     // The firmware framebuffer stays usable without display takeover.
     const bool disp = nv::disp_init(d, *d.chip->disp);
     if (disp) nv::disp_hook(d);
-    else if (!boot_fb) return nullptr;
+    else if (!boot_fb) {
+        d.log("display: bring-up failed, no boot framebuffer to fall back to: ", ~0ull,
+              d.disp && d.disp->why ? d.disp->why : "out of memory");
+        return nullptr;
+    }
     const char* why = d.disp && d.disp->why ? d.disp->why : "display: out of memory";
     static char info[160];
     const char* parts[] = {"ok ", d.chip->name, boot_fb ? "" : " (cold)", accel ? ", 2d" : ", no accel: ",
@@ -207,6 +240,7 @@ FbDev* probe_nv_tesla_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
         for (; *p && n + 1 < sizeof(info); ++p) info[n++] = *p;
     info[n] = 0;
     d.status = b.hw_info = info;
+    d.log(info);
     return &b;
 }
 

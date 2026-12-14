@@ -86,7 +86,12 @@ inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<
 bool vm_init(Device& d);
 void vm_join(Device& d, uint64_t inst);
 void vm_flush(Device& d, uint32_t engine);
+// True when a PRAMIN write to VRAM `vram` reads back at the CPU address `cpu`.
+bool cpu_shows_vram(Device& d, volatile uint8_t* cpu, uint64_t vram);
 bool bar1_linear(Device& d, uint64_t at);
+// VRAM behind a firmware framebuffer in a pre-VM BAR window: `vram` (the BAR offset) first, then each MiB.
+// The G86 VESA BIOS places its framebuffer in BAR3, whose legacy window shows VRAM 0 at offset 16 MiB.
+bool fb_vram_find(Device& d, volatile uint8_t* cpu, uint64_t bytes, uint64_t& vram);
 
 // fifo.cc
 bool fifo_init(Device& d);

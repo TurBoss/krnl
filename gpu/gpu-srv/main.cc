@@ -82,6 +82,11 @@ uint32_t parse_hex32(const char* s, size_t len, size_t* pos) {
     return v;
 }
 
+// Software rendering into VRAM must not race engine work still queued on the same memory.
+void cpu_sync(fb::FbDev* dev, bool vram) {
+    if (vram && dev && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+}
+
 void fb_fill_rect(fb::FbDev* dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     if (!dev || !dev->pixels) return;
     if (x >= dev->width || y >= dev->height) return;
@@ -89,6 +94,7 @@ void fb_fill_rect(fb::FbDev* dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h
     if (h > dev->height - y) h = dev->height - y;
     const uint32_t stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
     if (dev->hw_fill_rect && dev->hw_fill_rect(dev, 0u, stride, x, y, w, h, rgb)) return;
+    cpu_sync(dev, true);
     if (x == 0u && y == 0u && w == dev->width && h == dev->height) {
         gpu::core::util::sw_clear_color32({dev->pixels, dev->width, dev->height, stride}, rgb);
         return;
@@ -114,6 +120,7 @@ void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb) {
         fb_fill_rect(dev, 0, dev->height - dy, dev->width, dy, rgb);
         return;
     }
+    cpu_sync(dev, true);
     for (uint32_t row = 0; row + dy < dev->height; ++row) {
         volatile uint32_t* dst = dev->pixels + row * stride;
         const volatile uint32_t* src = dev->pixels + (row + dy) * stride;
@@ -398,6 +405,7 @@ void surf_fill_rect(fb::FbDev* dev, const SurfaceView& s, uint32_t x, uint32_t y
         dev->hw_fill_rect(dev, s.vram_off, s.stride, x, y, w, h, rgb)) {
         return;
     }
+    cpu_sync(dev, s.is_vram);
     if (x == 0u && y == 0u && w == s.width && h == s.height) {
         gpu::core::util::sw_clear_color32({s.pixels, s.width, s.height, s.stride}, rgb);
         return;
@@ -423,6 +431,7 @@ void surf_blit_2d(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView& src
         dev->hw_blit_2d(dev, dst.vram_off, src.vram_off, dst.stride, dx, dy, sx, sy, w, h)) {
         return;
     }
+    cpu_sync(dev, dst.is_vram || src.is_vram);
     for (uint32_t row = 0; row < h; ++row) {
         volatile uint32_t* dline = dst.pixels + (dy + row) * dst.stride + dx;
         const volatile uint32_t* sline = src.pixels + (sy + row) * src.stride + sx;
@@ -452,6 +461,7 @@ void surf_blit_mono1bpp(fb::FbDev* dev, const SurfaceView& s,
         dev->hw_blit_mono1bpp(dev, s.vram_off, s.stride, x, y, w, h, fg_rgb, bg_rgb, bits, bits_len)) {
         return;
     }
+    cpu_sync(dev, s.is_vram);
     const uint32_t fg = abi::cpu_to_le32(fg_rgb & 0x00FFFFFFu);
     const uint32_t bg = abi::cpu_to_le32(bg_rgb & 0x00FFFFFFu);
     for (uint32_t r = 0; r < h; ++r) {
@@ -1652,6 +1662,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (off < dev->fb_bytes) {
                         size_t n = msg.len;
                         if (n > dev->fb_bytes - off) n = dev->fb_bytes - off;
+                        if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // queued 2D work lands before the CPU read
                         const auto* src = reinterpret_cast<const volatile uint8_t*>(dev->pixels) + off;
                         for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(src[i]);
                         reply_code = static_cast<int32_t>(n);
@@ -1761,6 +1772,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (off < dev->fb_bytes) {
                         size_t n = msg.len;
                         if (n > dev->fb_bytes - off) n = dev->fb_bytes - off;
+                        if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // CPU writes must not race queued 2D work
                         if ((off & 3u) == 0u && (n & 3u) == 0u) {
                             auto* dst32 = dev->pixels + (off / 4u);
                             const auto* src8 = reinterpret_cast<const uint8_t*>(buf);

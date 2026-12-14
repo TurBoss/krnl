@@ -44,7 +44,7 @@ bool bring_up(Device& d) {
 } // namespace
 } // namespace nvf
 
-FbDev* probe_nv_fermi_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
+FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     using namespace nvf;
     // BAR0 = MMIO registers incl. the PRAMIN window at 0x700000, BAR1 = VRAM aperture.
     constexpr uint64_t kRegBytes = 16u * 1024u * 1024u;
@@ -56,6 +56,7 @@ FbDev* probe_nv_fermi_pci(abi::IoRing&, const abi::PciDevInfo& pinfo) {
         return nullptr;
 
     Device& d = g_dev;
+    d.sys.init(&ring);
     d.cpu_heap.reset();
     d.gpu_heap.reset();
     d.mmio = Mmio(reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0)));

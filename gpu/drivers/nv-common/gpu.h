@@ -62,6 +62,7 @@ struct Gpu {
     uint64_t scanout_vram = 0;
     Disp* disp = nullptr;
     const char* status = "probe";
+    Sys sys;
 
     [[nodiscard]] bool cpu_visible(uint64_t vram, uint64_t len = 4) const { return vram + len <= bar1_size; }
     [[nodiscard]] volatile uint32_t* cpu32(uint64_t vram) const {
@@ -82,9 +83,34 @@ struct Gpu {
         const uint64_t at = heap.alloc(size, align);
         return at ? Mem{at, size} : Mem{};
     }
+    // "[<driver>] a<v>b<w>" on the console; ~0ull omits a value.
+    void log(const char* a, uint64_t v = ~0ull, const char* b = nullptr, uint64_t w = ~0ull) const {
+        char m[192];
+        size_t p = 0;
+        auto put = [&](const char* t) {
+            for (; t && *t && p + 20 < sizeof(m); ++t) m[p++] = *t; // keeps room for one hex value
+        };
+        auto hex = [&](uint64_t x) {
+            if (p + 20 >= sizeof(m)) return;
+            put("0x");
+            int sh = 60;
+            while (sh > 0 && !((x >> sh) & 0xf)) sh -= 4;
+            for (; sh >= 0; sh -= 4) m[p++] = "0123456789abcdef"[(x >> sh) & 0xf];
+        };
+        put("[");
+        put(base.name ? base.name : "nv");
+        put("] ");
+        put(a);
+        if (v != ~0ull) hex(v);
+        put(b);
+        if (w != ~0ull) hex(w);
+        m[p++] = '\n';
+        sys.log(m, p);
+    }
     bool fail(const char* why) {
         status = why;
         base.hw_info = why;
+        log(why);
         return false;
     }
     // Makes BAR1/BAR3 CPU writes visible to GPU engines.

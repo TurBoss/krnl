@@ -1,10 +1,12 @@
-// NVIDIA GPU register access, PTIMER timeouts and PRAMIN window helpers
+// NVIDIA GPU register access, PTIMER timeouts, PRAMIN window helpers and console log (replaced by the host test mock)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "abi/endian.h"
+#include "abi/ring.h"
+#include "common/ring_client.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -83,6 +85,22 @@ private:
 
     Mmio m_;
     uint64_t base_ = ~0ull;
+};
+
+class Sys {
+public:
+    void init(abi::IoRing* ring) { ring_ = ring; }
+    void log(const char* msg, size_t len) const {
+        if (!ring_) return;
+        const int32_t fd = usr::p9_open(*ring_, "/dev/cons", abi::kOpenWrite);
+        if (fd < 0) return;
+        usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                             reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(len), 0, 0));
+        usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+    }
+
+private:
+    abi::IoRing* ring_ = nullptr;
 };
 
 } // namespace fb::nv

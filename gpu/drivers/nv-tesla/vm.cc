@@ -74,15 +74,31 @@ void vm_flush(Device& d, uint32_t engine) {
 }
 
 // A word written through PRAMIN must appear at the same offset in BAR1.
+bool cpu_shows_vram(Device& d, volatile uint8_t* cpu, uint64_t vram) {
+    const uint32_t keep = d.pramin.rd32(vram);
+    d.pramin.wr32(vram, 0x5a3c96e1);
+    d.bar_flush();
+    const uint32_t seen = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(cpu));
+    d.pramin.wr32(vram, keep);
+    return seen == 0x5a3c96e1;
+}
+
 bool bar1_linear(Device& d, uint64_t at) {
     at &= ~3ull;
-    if (!d.cpu_visible(at)) return false;
-    const uint32_t keep = d.pramin.rd32(at);
-    d.pramin.wr32(at, 0x5a3c96e1);
-    d.bar_flush();
-    const uint32_t seen = abi::le32_to_cpu(*d.cpu32(at));
-    d.pramin.wr32(at, keep);
-    return seen == 0x5a3c96e1;
+    return d.cpu_visible(at) && cpu_shows_vram(d, d.bar1 + at, at);
+}
+
+bool fb_vram_find(Device& d, volatile uint8_t* cpu, uint64_t bytes, uint64_t& vram) {
+    const uint64_t last = (bytes - 4) & ~3ull;
+    auto shows = [&](uint64_t at) { return cpu_shows_vram(d, cpu, at) && cpu_shows_vram(d, cpu + last, at + last); };
+    if (vram + bytes <= d.bar1_size && shows(vram)) return true;
+    for (uint64_t at = 0; at + bytes <= d.bar1_size; at += 1u << 20) {
+        if (at != vram && shows(at)) {
+            vram = at;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool vm_init(Device& d) {

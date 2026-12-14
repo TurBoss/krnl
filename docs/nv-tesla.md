@@ -55,7 +55,12 @@ The 3D class is recorded for a later pipe backend; no 3D object is created yet (
 6. Channel VM: all usable VRAM mapped linearly at `kVmBase` (0x0100000000) with kind 0 (pitch);
    IGP PTEs point to stolen system memory (`aperture 3`, nouveau `nv50_vmm_pgt_pte`).
 7. FB init (`N/nvkm/subdev/fb/nv50.c`): trap enable `0x100c90` (per-chip value); MCP7x/MCP89 poller.
-8. A valid firmware framebuffer in BAR1 is adopted; without one the display is brought up cold at 1 MiB.
+8. A firmware framebuffer in BAR1 or BAR3 is adopted at the VRAM address measured behind it
+   (`fb_vram_find`: PRAMIN marker writes read back at the first and last word of the framebuffer, the
+   BAR offset first, then each MiB). The G86 VESA BIOS puts its framebuffer at BAR3 + 16 MiB, which
+   shows VRAM 0: the lower half of the legacy BAR3 window is instance memory. Without an adoptable
+   framebuffer the display is brought up cold at 1 MiB.
+9. Every probe exit logs its reason on the console (`[nv-tesla] probe: ...`, `nv::Gpu::log`/`fail`).
 
 ## 3. Display (`nv-common/disp.cc`, see also `docs/nv-fermi-display.md`)
 
@@ -65,6 +70,11 @@ outputs. VPLL programming: G80–GT200/MCP7x use the nv04-style single/two-stage
 (`N/nvkm/subdev/clk/pllnv04.c`, two-stage ratio check for BIT chip version < 0x60) with the nv50/g84
 register map; GT21x/MCP89 use the gt215 fractional-N path. I2C pad switching (`0x00e500 + n*0x50`,
 `N/nvkm/subdev/i2c/padg94.c`) only on g94+.
+
+Takeover of a VBIOS mode: the VESA BIOS scales its framebuffer to the monitor's native raster (G86:
+1024x768 on a 1920x1200 head). When the EVO core mirrors do not hold a raster of the framebuffer size,
+the fallback timing is the EDID or DMT mode for that size (`modes::mode_pick`); the EDID preferred mode
+is set first in either case.
 
 Cold start (no boot framebuffer): the first TMDS/CRT DCB output with a valid OR, a head and a monitor EDID
 is lit; the EDID preferred mode is tried first, then every other EDID mode. No EDID → no cold display
@@ -128,7 +138,27 @@ Not implemented: mono expansion (`hw_blit_mono` stays unset), M2MF, 3D classes a
 - `tmp/nvdisp-test` covers the Tesla display path (G80 EVO, cold G94 start with EDID, nv50/gt215 PLLs,
   init scripts).
 
-## 8. Bring-up checklist (unverified on hardware, in order)
+## 8. Bring-up checklist
+
+**Hardware results, 2026-12-14:** GeForce 8400 GS, G86 (`PMC_BOOT_0` 0x086200a2), primary card POSTed
+by the BIOS, 256 MiB, krnl 32-bit on an AMD K8 board (`docs/hardware-testing.md`). Final probe line
+`ok G86, 2d, display`; `fbtest` passes (`fb_gfx OK`, hardware fill read back, glyphs, scroll blit,
+GEM blit and page flip).
+
+| Step | Result |
+|---|---|
+| 1 detection | verified |
+| 2 PTIMER | verified on the POSTed card |
+| 3 devinit | not exercised (card POSTed by the BIOS) |
+| 4-5 BAR1 linearity, BAR VM switch | verified; the adopted framebuffer stays visible |
+| 6 IGP | not applicable |
+| 7 display takeover | verified: VESA framebuffer in BAR3 adopted, EDID preferred 1920x1200 set, hardware cursor enabled |
+| 8 VPLL | verified for 1920x1200 through the nv04 path |
+| 9-10 PFIFO, PGRAPH | verified (2D channel up) |
+| 11 2D | fill verified by readback; scroll and GEM blit pass `fbtest`; notifier not used |
+| 12 error paths | not exercised |
+
+The original order of the bring-up:
 
 1. `lspci -nn` / `PMC_BOOT_0`: which 8400 variant (G86, G98, GT218) is present; boot log line
    `nv-tesla: ok <chip>, ...` shows what was detected and what failed.
