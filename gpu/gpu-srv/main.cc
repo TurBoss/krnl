@@ -122,7 +122,10 @@ void fb_fill_rect(fb::FbDev* dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h
     if (w > dev->width - x) w = dev->width - x;
     if (h > dev->height - y) h = dev->height - y;
     const uint32_t stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
-    if (dev->hw_fill_rect && dev->hw_fill_rect(dev, 0u, stride, x, y, w, h, rgb)) return;
+    if (dev->hw_fill_rect && dev->hw_fill_rect(dev, 0u, stride, x, y, w, h, rgb)) {
+        if (dev->hw_flush) dev->hw_flush(dev);
+        return;
+    }
     cpu_sync(dev, true);
     if (x == 0u && y == 0u && w == dev->width && h == dev->height) {
         gpu::core::util::sw_clear_color32({dev->pixels, dev->width, dev->height, stride}, rgb);
@@ -672,6 +675,10 @@ bool apply_3d_scissor_for_dst(fb::FbDev* dev, const DrmClientCtx& cctx, const Su
 
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes) {
     if (!dev || !cs || cs_bytes < 4u) return abi::kErrInval;
+    struct HwFlushGuard {
+        fb::FbDev* d;
+        ~HwFlushGuard() { if (d && d->hw_flush) d->hw_flush(d); }
+    } flush_guard{dev};
     if (cctx.client_pid != g_last_3d_pid) {
         push_hw_3d_state_screen(dev, cctx);
         if (dev->hw_set_alpha_func) {

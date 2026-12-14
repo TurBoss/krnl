@@ -369,6 +369,7 @@ struct GcnDev {
 
     // CP Ring state
     uint32_t     ring_wptr = 0; // dword index
+    uint32_t     ring_committed_wptr = 0; // last wptr written to CP_RB0_WPTR
     uint32_t     fence_seq = 0;
     uint32_t     reset_count = 0;
     bool         ring_ready = false;
@@ -399,6 +400,7 @@ struct GcnDev {
 
     // Dirty-state cache
     bool         state_dirty = true;
+    bool         tc_dirty = true;
     uint32_t     last_ps_key = 0xFFFFFFFFu;
     uint32_t     last_ps_off = kShPsDynBase;
     uint32_t     dyn_ps_keys[kMaxDynPsCache]{};
@@ -410,6 +412,13 @@ struct GcnDev {
     uint32_t     last_tex_count = 0xFFFFFFFFu;
     uint32_t     last_tex0_off = 0xFFFFFFFFu;
     uint32_t     last_tex1_off = 0xFFFFFFFFu;
+    uint32_t     last_desc_tex_count = 0u;
+    uint32_t     last_desc_t0_off = 0xFFFFFFFFu, last_desc_t0_w = 0u, last_desc_t0_h = 0u;
+    uint32_t     last_desc_t1_off = 0xFFFFFFFFu, last_desc_t1_w = 0u, last_desc_t1_h = 0u;
+    uint32_t     last_desc_t1_flags = 0u, last_desc_st = 0u;
+    uint8_t      last_desc_fmt0 = 0u, last_desc_fmt1 = 0u;
+    uint64_t     last_desc_mc = 0u;
+    bool         last_desc_valid = false;
     uint32_t     last_fog_rgb = 0xFFFFFFFFu;
     uint32_t     last_vs_off = 0xFFFFFFFFu;
     uint32_t     last_ps_bound_off = 0xFFFFFFFFu;
@@ -849,13 +858,20 @@ inline void gcn_ring_emit(GcnDev* d, uint32_t dw) {
 }
 
 inline void gcn_ring_commit(GcnDev* d) {
+    if (d->ring_wptr == d->ring_committed_wptr) return;
     gcn_hdp_flush(d);
     w32(d, kRegCpRb0Wptr, d->ring_wptr);
-    (void)r32(d, kRegCpRb0Wptr);
+    d->ring_committed_wptr = d->ring_wptr;
+}
+
+void gcn_hw_flush(FbDev* self) {
+    auto* d = reinterpret_cast<GcnDev*>(self);
+    if (d->ring_ready) gcn_ring_commit(d);
 }
 
 void gcn_invalidate_cache(GcnDev* d) {
     d->state_dirty         = true;
+    d->tc_dirty            = true;
     d->last_ps_key         = 0xFFFFFFFFu;
     d->last_dst_off        = 0xFFFFFFFFu;
     d->last_z_off          = 0xFFFFFFFFu;
@@ -863,6 +879,7 @@ void gcn_invalidate_cache(GcnDev* d) {
     d->last_tex_count      = 0xFFFFFFFFu;
     d->last_tex0_off       = 0xFFFFFFFFu;
     d->last_tex1_off       = 0xFFFFFFFFu;
+    d->last_desc_valid     = false;
     d->last_fog_rgb        = 0xFFFFFFFFu;
     d->last_vs_off         = 0xFFFFFFFFu;
     d->last_ps_bound_off   = 0xFFFFFFFFu;
@@ -1284,6 +1301,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     (void)r32(d, me_cntl_reg);
 
     d->ring_wptr = 0u;
+    d->ring_committed_wptr = 0u;
     d->fence_seq = 1u;
 
     // Submit CLEAR_STATE (resets internal CP/SPI/VGT/PA/SC/DB/CB state machines on cold boot)
@@ -1393,6 +1411,10 @@ bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
     if (!d->ring_ready) return false;
     const uint32_t need = dwords + 16u;
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
+    const uint32_t rptr0 = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
+    if (((rptr0 - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
+    // Commit any deferred packets so the CP can drain the ring and free space.
+    if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
     for (uint32_t spin = 0; spin < 500000u; ++spin) {
         const uint32_t rptr = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
         const uint32_t free_dw = (rptr - d->ring_wptr - 1u) & kRingMaskDw;
@@ -1430,6 +1452,8 @@ void gcn_wait_idle(FbDev* self) {
         if ((spin & 255u) == 0u) gcn_hdp_flush(d);
         if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
             d->vb_write_off = 0u;
+            d->last_desc_valid = false;
+            d->tc_dirty = true;
             return;
         }
         asm volatile("" ::: "memory");
@@ -2091,6 +2115,7 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
             pm4_set_context_reg(emit, kCtxDbStencilInfo, 0u);
         }
         d->last_z_off = has_z ? z_vram_off : 0xFFFFFFFFu;
+        d->state_dirty = true;
     }
 
     if (d->state_dirty) {
@@ -2161,33 +2186,65 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
         d->state_dirty = false;
     }
 
-    // Build VRAM texture descriptor table (T#0, S#0, T#1, S#1) when texturing is active
+    // Build or reuse VRAM texture descriptor table (T#0, S#0, T#1, S#1) when texturing is active
     uint64_t desc_mc = 0u;
     if (tex_count >= 1u) {
-        volatile uint32_t* dtab = nullptr;
-        desc_mc = gcn_alloc_vb(d, 24u * 4u, &dtab);
-        const bool lin = (st & abi::k3dStateTexFilterLin) != 0u;
-        bool repacked = gcn_fill_tex_desc(d, 0u, tex0_off, tex0_w, tex0_h, lin,
-                                          (st & abi::k3dStateTexClampU) != 0u,
-                                          (st & abi::k3dStateTexClampV) != 0u,
-                                          (st & abi::k3dStateTexMirrorU) != 0u,
-                                          (st & abi::k3dStateTexMirrorV) != 0u,
-                                          (st & abi::k3dStateTexMipmap) != 0u,
-                                          dtab);
-        if (tex_count >= 2u) {
-            const bool lin1 = (tex1_flags & abi::kDualTex1FilterLin) != 0u;
-            if (gcn_fill_tex_desc(d, 1u, tex1_off, tex1_w, tex1_h, lin1,
-                                  (tex1_flags & abi::kDualTex1ClampU) != 0u,
-                                  (tex1_flags & abi::kDualTex1ClampV) != 0u,
-                                  false, false, false,
-                                  dtab + 12u)) {
-                repacked = true;
+        constexpr uint32_t kTexDescStateMask =
+            abi::k3dStateTexFilterLin | abi::k3dStateTexClampU | abi::k3dStateTexClampV |
+            abi::k3dStateTexMirrorU | abi::k3dStateTexMirrorV | abi::k3dStateTexMipmap;
+        const uint32_t st_tex = st & kTexDescStateMask;
+        const bool desc_hit = d->last_desc_valid && !d->tc_dirty &&
+                              d->last_desc_tex_count == tex_count &&
+                              d->last_desc_t0_off == tex0_off &&
+                              d->last_desc_t0_w == tex0_w && d->last_desc_t0_h == tex0_h &&
+                              d->last_desc_fmt0 == d->tex_fmt[0] &&
+                              d->last_desc_st == st_tex &&
+                              (tex_count < 2u ||
+                               (d->last_desc_t1_off == tex1_off &&
+                                d->last_desc_t1_w == tex1_w && d->last_desc_t1_h == tex1_h &&
+                                d->last_desc_fmt1 == d->tex_fmt[1] &&
+                                d->last_desc_t1_flags == tex1_flags));
+        if (desc_hit) {
+            desc_mc = d->last_desc_mc;
+        } else {
+            volatile uint32_t* dtab = nullptr;
+            desc_mc = gcn_alloc_vb(d, 24u * 4u, &dtab);
+            const bool lin = (st & abi::k3dStateTexFilterLin) != 0u;
+            bool repacked = gcn_fill_tex_desc(d, 0u, tex0_off, tex0_w, tex0_h, lin,
+                                              (st & abi::k3dStateTexClampU) != 0u,
+                                              (st & abi::k3dStateTexClampV) != 0u,
+                                              (st & abi::k3dStateTexMirrorU) != 0u,
+                                              (st & abi::k3dStateTexMirrorV) != 0u,
+                                              (st & abi::k3dStateTexMipmap) != 0u,
+                                              dtab);
+            if (tex_count >= 2u) {
+                const bool lin1 = (tex1_flags & abi::kDualTex1FilterLin) != 0u;
+                if (gcn_fill_tex_desc(d, 1u, tex1_off, tex1_w, tex1_h, lin1,
+                                      (tex1_flags & abi::kDualTex1ClampU) != 0u,
+                                      (tex1_flags & abi::kDualTex1ClampV) != 0u,
+                                      false, false, false,
+                                      dtab + 12u)) {
+                    repacked = true;
+                }
             }
-        }
-        gcn_hdp_flush(d);
-        if (repacked || d->last_tex0_off != tex0_off || (tex_count >= 2u && d->last_tex1_off != tex1_off)) {
-            gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna);
-            d->last_tex0_off = tex0_off;
+            if (repacked || d->tc_dirty) {
+                gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna);
+                d->tc_dirty = false;
+            }
+            d->last_desc_tex_count = tex_count;
+            d->last_desc_t0_off    = tex0_off;
+            d->last_desc_t0_w      = tex0_w;
+            d->last_desc_t0_h      = tex0_h;
+            d->last_desc_fmt0      = d->tex_fmt[0];
+            d->last_desc_t1_off    = tex1_off;
+            d->last_desc_t1_w      = tex1_w;
+            d->last_desc_t1_h      = tex1_h;
+            d->last_desc_fmt1      = d->tex_fmt[1];
+            d->last_desc_t1_flags  = tex1_flags;
+            d->last_desc_st        = st_tex;
+            d->last_desc_mc        = desc_mc;
+            d->last_desc_valid     = true;
+            d->last_tex0_off       = tex0_off;
             if (tex_count >= 2u) d->last_tex1_off = tex1_off;
         }
     }
@@ -2309,7 +2366,6 @@ bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         if (total64 <= d->base.vram_bytes - dst_vram_off && total64 <= 0xFFFFFFFFu) {
             if (!gcn_emit_dma_fill(d, dst_mc, px, static_cast<uint32_t>(total64))) return false;
             gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
-            gcn_ring_commit(d);
             return true;
         }
     }
@@ -2320,7 +2376,6 @@ bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         if ((row & 63u) == 63u) gcn_ring_commit(d);
     }
     gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
-    gcn_ring_commit(d);
     return true;
 }
 
@@ -2340,7 +2395,6 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
             src_off + total64 <= d->base.vram_bytes) {
             if (!gcn_emit_dma_copy(d, d->vram_mc_base + dst_off, d->vram_mc_base + src_off,
                                    static_cast<uint32_t>(total64))) return false;
-            gcn_ring_commit(d);
             return true;
         }
     }
@@ -2353,7 +2407,6 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
         if (!gcn_emit_dma_copy(d, dst_mc, src_mc, w * 4u)) return false;
         if ((i & 63u) == 63u) gcn_ring_commit(d);
     }
-    gcn_ring_commit(d);
     return true;
 }
 
@@ -2396,6 +2449,9 @@ bool gcn_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                       uint32_t w, uint32_t h, uint16_t z16) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u || z_vram_off >= d->base.vram_bytes) return false;
+    if (d->last_z_clear_off != z_vram_off || d->last_z_clear_h != h) {
+        d->last_z_off = 0xFFFFFFFFu;
+    }
     d->last_z_clear_off = z_vram_off;
     d->last_z_clear_h   = h;
     const uint32_t zpair = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
@@ -2404,7 +2460,6 @@ bool gcn_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
         if (total64 <= 0xFFFFFFFFu && static_cast<uint64_t>(z_vram_off) + total64 <= d->base.vram_bytes) {
             if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off, zpair, static_cast<uint32_t>(total64))) return false;
             gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
-            gcn_ring_commit(d);
             return true;
         }
     }
@@ -2414,7 +2469,6 @@ bool gcn_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
         if ((row & 63u) == 63u) gcn_ring_commit(d);
     }
     gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
-    gcn_ring_commit(d);
     return true;
 }
 
@@ -2432,6 +2486,9 @@ bool gcn_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
         z16_bytes > 0xFFFFFFFFu || s8_bytes > 0xFFFFFFFFu) {
         return false;
     }
+    if (d->last_z_clear_off != z_vram_off || d->last_z_clear_h != h) {
+        d->last_z_off = 0xFFFFFFFFu;
+    }
     d->last_z_clear_off = z_vram_off;
     d->last_z_clear_h   = h;
     if (clear_mask & 1u) {
@@ -2445,7 +2502,6 @@ bool gcn_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
         if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off + z16_bytes, s32, static_cast<uint32_t>(s8_bytes))) return false;
     }
     gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
-    gcn_ring_commit(d);
     return true;
 }
 
@@ -2453,6 +2509,9 @@ bool gcn_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
 void gcn_hw_set_3d_state(FbDev* self, uint32_t state_flags,
                          uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
     auto* d = reinterpret_cast<GcnDev*>(self);
+    if (d->state_flags == state_flags && d->sc_x == sx && d->sc_y == sy && d->sc_w == sw && d->sc_h == sh) {
+        return;
+    }
     d->state_flags = state_flags;
     d->sc_x = sx; d->sc_y = sy; d->sc_w = sw; d->sc_h = sh;
     d->state_dirty = true;
@@ -2460,6 +2519,7 @@ void gcn_hw_set_3d_state(FbDev* self, uint32_t state_flags,
 
 void gcn_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8) {
     auto* d = reinterpret_cast<GcnDev*>(self);
+    if (d->alpha_func == func && d->alpha_ref == ref8) return;
     d->alpha_func = func;
     d->alpha_ref = ref8;
     d->state_dirty = true;
@@ -2467,6 +2527,7 @@ void gcn_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8) {
 
 void gcn_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) {
     auto* d = reinterpret_cast<GcnDev*>(self);
+    if (d->fog_enabled == enabled && d->fog_rgb == rgb) return;
     d->fog_enabled = enabled;
     d->fog_rgb = rgb;
     d->state_dirty = true;
@@ -2475,6 +2536,9 @@ void gcn_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) {
 void gcn_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
                         uint32_t sfail, uint32_t zfail, uint32_t zpass) {
     auto* d = reinterpret_cast<GcnDev*>(self);
+    if (d->stencil_func == func && d->stencil_ref == ref && d->stencil_mask == mask &&
+        d->stencil_writemask == writemask && d->stencil_sfail == sfail &&
+        d->stencil_zfail == zfail && d->stencil_zpass == zpass) return;
     d->stencil_func = func;
     d->stencil_ref = ref;
     d->stencil_mask = mask;
@@ -2487,6 +2551,7 @@ void gcn_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, u
 
 void gcn_hw_set_z_format(FbDev* self, bool z24s8) {
     auto* d = reinterpret_cast<GcnDev*>(self);
+    if (d->z24s8 == z24s8) return;
     d->z24s8 = z24s8;
     d->state_dirty = true;
 }
@@ -2495,11 +2560,22 @@ void gcn_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
                          uint8_t mip_levels, const uint32_t mip_off[4]) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     const uint32_t u = unit & 1u;
+    if (d->tex_fmt[u] != fmt) d->last_desc_valid = false;
     d->tex_fmt[u] = fmt;
     d->tex_mips[u] = (mip_levels > 0u) ? mip_levels : 1u;
     for (int i = 0; i < 4; ++i) d->tex_mip_off[u][i] = mip_off ? mip_off[i] : 0u;
-    if (u == 0u) d->last_tex0_off = 0xFFFFFFFFu;
-    else         d->last_tex1_off = 0xFFFFFFFFu;
+}
+
+inline void gcn_copy_vb_dwords(volatile uint32_t* dst, const uint32_t* src, uint32_t total_dw) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && __SIZEOF_POINTER__ == 8
+    auto* d64 = reinterpret_cast<volatile uint64_t*>(dst);
+    const auto* s64 = reinterpret_cast<const uint64_t*>(src);
+    const uint32_t pairs = total_dw >> 1;
+    for (uint32_t i = 0; i < pairs; ++i) d64[i] = s64[i];
+    if (total_dw & 1u) dst[total_dw - 1u] = src[total_dw - 1u];
+#else
+    for (uint32_t i = 0; i < total_dw; ++i) dst[i] = abi::cpu_to_le32(src[i]);
+#endif
 }
 
 bool gcn_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
@@ -2531,7 +2607,6 @@ bool gcn_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                       0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, vb_mc, 3u * 24u, 24u);
     gcn_emit_draw(d, kVgtPrimTriList, 3u);
-    gcn_ring_commit(d);
     return true;
 }
 
@@ -2568,7 +2643,6 @@ bool gcn_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                       1u, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u, vb_mc, 3u * 32u, 32u);
     gcn_emit_draw(d, kVgtPrimTriList, 3u);
-    gcn_ring_commit(d);
     return true;
 }
 
@@ -2605,7 +2679,6 @@ bool gcn_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                           1u, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u, vb_mc, vcount * 32u, 32u);
         gcn_emit_draw(d, kVgtPrimTriList, vcount);
-        gcn_ring_commit(d);
         done += batch;
     }
     return true;
@@ -2651,7 +2724,6 @@ bool gcn_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitc
                           2u, tex0_vram_off, tex0_w, tex0_h,
                           tex1_vram_off, tex1_w, tex1_h, tex1_flags, vb_mc, vcount * 40u, 40u);
         gcn_emit_draw(d, kVgtPrimTriList, vcount);
-        gcn_ring_commit(d);
         done += batch;
     }
     return true;
@@ -2676,13 +2748,12 @@ bool gcn_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_p
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, total_dw * 4u, &vb);
         const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);
-        for (uint32_t i = 0; i < total_dw; ++i) vb[i] = abi::cpu_to_le32(src[i]);
+        gcn_copy_vb_dwords(vb, src, total_dw);
 
         if (!gcn_ring_wait_space(d, 256u)) return false;
         gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                           1u, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u, vb_mc, total_dw * 4u, 32u);
         gcn_emit_draw(d, kVgtPrimTriList, vcount);
-        gcn_ring_commit(d);
         done += batch;
     }
     return true;
@@ -2711,14 +2782,13 @@ bool gcn_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pi
         volatile uint32_t* vb = nullptr;
         const uint64_t vb_mc = gcn_alloc_vb(d, total_dw * 4u, &vb);
         const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);
-        for (uint32_t i = 0; i < total_dw; ++i) vb[i] = abi::cpu_to_le32(src[i]);
+        gcn_copy_vb_dwords(vb, src, total_dw);
 
         if (!gcn_ring_wait_space(d, 256u)) return false;
         gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                           2u, tex0_vram_off, tex0_w, tex0_h,
                           tex1_vram_off, tex1_w, tex1_h, tex1_flags, vb_mc, total_dw * 4u, 40u);
         gcn_emit_draw(d, kVgtPrimTriList, vcount);
-        gcn_ring_commit(d);
         done += batch;
     }
     return true;
@@ -2732,13 +2802,7 @@ bool gcn_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
                            x, y, w, h, pixels)) {
         return false;
     }
-    gcn_hdp_flush(d);
-    if (d->ring_ready && gcn_ring_wait_space(d, 12u)) {
-        const uint32_t sz_256b = static_cast<uint32_t>((static_cast<uint64_t>(tex_w) * tex_h * 4u + 255u) >> 8);
-        gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna, sz_256b,
-                            d->vram_mc_base + tex_vram_off);
-        gcn_ring_commit(d);
-    }
+    d->tc_dirty = true;
     return true;
 }
 
@@ -3028,6 +3092,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_blit_mono1bpp        = gcn_hw_blit_mono1bpp;
     d.base.hw_set_mode             = gcn_hw_set_mode;
     d.base.hw_set_scanout          = gcn_hw_set_scanout;
+    d.base.hw_flush                = gcn_hw_flush;
     d.base.hw_wait_idle            = gcn_wait_idle;
     d.base.hw_clear_z16            = gcn_hw_clear_z16;
     d.base.hw_clear_z24s8          = gcn_hw_clear_z24s8;
