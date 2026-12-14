@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/lru_cache.h"
 #include "common/ring_client.h"
 
 namespace {
@@ -264,7 +265,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr size_t kIndirectEntries = 256; // 128 KiB single-indirect (256 x uint16_t)
     constexpr size_t kMaxFileBlocks = kDirectBlocks + kIndirectEntries;
     constexpr size_t kMaxOpenFids = 16;
-    constexpr size_t kCacheSlots = 16;
 
     struct KpfsInode {
         char     name[32];
@@ -302,23 +302,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         uint32_t owner;
     };
 
-    struct CacheSlot {
-        bool     valid;
-        uint32_t sector;
-        uint32_t last_use;
-        uint8_t  data[512];
-    };
-
     static KpfsSuper sb{};
     static KpfsInode inodes[kMaxInodes]{};
     static InodeLock locks[kMaxInodes]{};
-    static CacheSlot cache[kCacheSlots]{};
     static OpenFid fids[kMaxOpenFids]{};
-    uint32_t cache_tick = 1;
-    uint32_t cache_hits = 0;
-    uint32_t cache_misses = 0;
-    for (size_t i = 0; i < kCacheSlots; ++i) cache[i].valid = false;
     for (size_t i = 0; i < kMaxOpenFids; ++i) fids[i].used = false;
+
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    constexpr size_t kFsCacheMinBytes = 128u * 1024u;
+    constexpr size_t kFsCacheMaxBytes = 4u * 1024u * 1024u;
+#else
+    constexpr size_t kFsCacheMinBytes = 128u * 1024u;
+    constexpr size_t kFsCacheMaxBytes = 1u * 1024u * 1024u;
+#endif
+    usr::BlockLruCache sec_cache;
+    sec_cache.init_scaled(ring, 512u, 3u, kFsCacheMinBytes, kFsCacheMaxBytes, 16u);
 
     // Try loading existing KPFS v6 superblock + 16 inode sectors from disk, else format fresh.
     if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kSuperSector) &&
@@ -359,52 +357,49 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), kInodeStartSector + sec_idx, 2560);
     };
 
-    auto find_cache_slot = [&](uint32_t sec) -> int32_t {
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (cache[i].valid && cache[i].sector == sec) return static_cast<int32_t>(i);
-        }
-        return -1;
-    };
-
-    auto alloc_cache_slot = [&](uint32_t sec) -> size_t {
-        size_t victim = 0;
-        uint32_t oldest = 0xFFFFFFFFu;
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (!cache[i].valid) { victim = i; break; }
-            if (cache[i].last_use < oldest) { oldest = cache[i].last_use; victim = i; }
-        }
-        cache[victim].valid = true;
-        cache[victim].sector = sec;
-        cache[victim].last_use = cache_tick++;
-        return victim;
+    auto writeback_sector = [&](uint64_t sec, uint8_t* data) {
+        const uint32_t shm_off = (static_cast<uint32_t>(sec) & 3u) * 512u;
+        for (size_t i = 0; i < 512; ++i) shm_buf[shm_off + i] = static_cast<char>(data[i]);
+        write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), static_cast<uint32_t>(sec), shm_off);
     };
 
     auto cached_read_sector = [&](uint32_t sec, uint8_t out[512]) {
-        const int32_t hit = find_cache_slot(sec);
-        if (hit >= 0) {
-            ++cache_hits;
-            cache[hit].last_use = cache_tick++;
-            for (size_t i = 0; i < 512; ++i) out[i] = cache[hit].data[i];
+        if (sec_cache.ready()) {
+            const uint32_t hit = sec_cache.lookup(sec);
+            if (hit != usr::kCacheNil) {
+                const uint8_t* src = sec_cache.slot_data(hit);
+                for (size_t i = 0; i < 512; ++i) out[i] = src[i];
+                return;
+            }
+            const uint32_t slot = sec_cache.insert_or_acquire(sec, writeback_sector);
+            uint8_t* dst = sec_cache.slot_data(slot);
+            for (size_t i = 0; i < 512; ++i) dst[i] = 0;
+            if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sec, 3072)) {
+                for (size_t i = 0; i < 512; ++i) dst[i] = static_cast<uint8_t>(shm_buf[3072 + i]);
+            }
+            for (size_t i = 0; i < 512; ++i) out[i] = dst[i];
             return;
         }
-        ++cache_misses;
-        const size_t slot = alloc_cache_slot(sec);
-        for (size_t i = 0; i < 512; ++i) cache[slot].data[i] = 0;
+        for (size_t i = 0; i < 512; ++i) out[i] = 0;
         if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sec, 3072)) {
-            for (size_t i = 0; i < 512; ++i) cache[slot].data[i] = static_cast<uint8_t>(shm_buf[3072 + i]);
+            for (size_t i = 0; i < 512; ++i) out[i] = static_cast<uint8_t>(shm_buf[3072 + i]);
         }
-        for (size_t i = 0; i < 512; ++i) out[i] = cache[slot].data[i];
     };
 
     auto cached_write_sector = [&](uint32_t sec, const uint8_t in[512]) {
-        int32_t slot = find_cache_slot(sec);
-        if (slot < 0) slot = static_cast<int32_t>(alloc_cache_slot(sec));
-        cache[slot].last_use = cache_tick++;
-        const uint32_t shm_off = (sec & 3u) * 512u;
-        for (size_t i = 0; i < 512; ++i) {
-            cache[slot].data[i] = in[i];
-            shm_buf[shm_off + i] = static_cast<char>(in[i]);
+        if (sec_cache.ready()) {
+            const uint32_t slot = sec_cache.insert_or_acquire(sec, writeback_sector);
+            uint8_t* dst = sec_cache.slot_data(slot);
+            for (size_t i = 0; i < 512; ++i) dst[i] = in[i];
+            sec_cache.mark_dirty(slot);
+            const uint32_t dirty_limit = (sec_cache.slot_count() * 3u) / 4u;
+            if (dirty_limit > 0 && sec_cache.stats().dirty_slots >= dirty_limit) {
+                sec_cache.flush_all(writeback_sector);
+            }
+            return;
         }
+        const uint32_t shm_off = (sec & 3u) * 512u;
+        for (size_t i = 0; i < 512; ++i) shm_buf[shm_off + i] = static_cast<char>(in[i]);
         write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sec, shm_off);
     };
 
@@ -462,8 +457,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (sec >= kDataStartSector && sec < kDataStartSector + kMaxDataSectors) {
             const uint32_t b = static_cast<uint32_t>(sec - kDataStartSector);
             sb.block_bitmap[b >> 6] &= ~(1ULL << (b & 63u));
-            const int32_t slot = find_cache_slot(sec);
-            if (slot >= 0) cache[slot].valid = false;
+            sec_cache.invalidate(sec);
         }
     };
 
@@ -877,11 +871,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 src = ls_buf;
                 src_len = ls_len;
             } else if (static_cast<int32_t>(msg.reserved) == ep_cache) {
+                const usr::CacheStats& cst = sec_cache.stats();
                 size_t p = 0;
                 p = usr::append_str(cache_buf, p, "hits=");
-                p = usr::append_uint(cache_buf, p, cache_hits);
+                p = usr::append_uint(cache_buf, p, cst.hits);
                 p = usr::append_str(cache_buf, p, " misses=");
-                p = usr::append_uint(cache_buf, p, cache_misses);
+                p = usr::append_uint(cache_buf, p, cst.misses);
+                p = usr::append_str(cache_buf, p, " bytes=");
+                p = usr::append_uint(cache_buf, p, cst.capacity_bytes);
                 cache_buf[p] = '\0';
                 src = cache_buf;
                 src_len = p;
@@ -923,6 +920,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     cmd[wlen] = '\0';
                     ctl_resp_len = 0;
                     if (wlen == 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
+                        sec_cache.flush_all(writeback_sector);
                         flush_super();
                         for (uint32_t s = 0; s < kInodeSectors; ++s) {
                             flush_inode(static_cast<size_t>(s) * kInodesPerSector);
