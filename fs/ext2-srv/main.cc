@@ -40,6 +40,10 @@ char g_ctl_resp[128] = "ok\n";
 constexpr uint32_t kBlockBounceOff  = 0u;    // Dedicated 4 KiB block I/O bounce page
 constexpr uint32_t kSectorBounceOff = 4096u; // Dedicated 4 KiB sector I/O bounce page
 constexpr uint32_t kExt2ShmBytes    = 8192u;
+// Multi-block device reads land in a second SHM object right after the first one.
+constexpr uint32_t kExt2RunBytes    = 65536u;
+// Client windows span kClientShmVa .. +64 KiB, below the +0x140000 mmap base of 4 MiB VA windows.
+constexpr uint32_t kExt2ClientWindow = 65536u;
 
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
     static uint32_t s_cached_epoch = 0;
@@ -126,6 +130,8 @@ struct Ext2Fs {
     int32_t blk_fd;
     uint32_t shm_id;
     char* shm_buf;
+    uint32_t run_shm_id;
+    uint8_t* run_buf;
 
     uint32_t block_size;
     uint32_t sec_per_blk;
@@ -229,6 +235,49 @@ struct Ext2Fs {
         }
         if (slot_out) *slot_out = s;
         return data;
+    }
+
+    // Reads n disk-contiguous blocks with one device request into run_buf.
+    bool blk_read_run(uint32_t blk, uint32_t n) {
+        const uint32_t bytes = n * block_size;
+        if (!run_buf || bytes > kExt2RunBytes) return false;
+        if (g_use_mem_disk) {
+            const uint32_t max_blk = (g_tftp_disk ? kTftpDiskBlocks : kMemDiskBlocks) * 1024u / block_size;
+            const uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+            if (!base || blk >= max_blk || n > max_blk - blk) return false;
+            __builtin_memcpy(run_buf, base + static_cast<size_t>(blk) * block_size, bytes);
+            return true;
+        }
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, bytes, 0, 303);
+        sq.flags = abi::kSqeFlagShm;
+        sq.aux[0] = run_shm_id;
+        sq.offset = 0;
+        sq.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + blk * sec_per_blk) << 9;
+        int32_t r = abi::kErrAgain;
+        while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
+        return r == static_cast<int32_t>(bytes);
+    }
+
+    // Cached block lbn of a file; on a miss, also loads the following uncached blocks
+    // up to end_lbn that are contiguous on disk with the same device request.
+    const uint8_t* cache_get_file(const uint8_t ino_raw[128], uint32_t lbn, uint32_t phys, uint32_t end_lbn) {
+        if (!blk_cache.ready() || blk_cache.peek(phys) != usr::kCacheNil) return cache_get(phys);
+        const uint32_t max_run = kExt2RunBytes / block_size;
+        uint32_t n = 1;
+        while (n < max_run && lbn + n <= end_lbn && get_inode_block(ino_raw, lbn + n) == phys + n &&
+               blk_cache.peek(phys + n) == usr::kCacheNil) {
+            ++n;
+        }
+        if (n > 1 && blk_read_run(phys, n)) {
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t s = blk_cache.insert_or_acquire(phys + i, [&](uint64_t old_blk, uint8_t* old_data) {
+                    blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
+                });
+                if (s == usr::kCacheNil) break;
+                __builtin_memcpy(blk_cache.slot_data(s), run_buf + static_cast<size_t>(i) * block_size, block_size);
+            }
+        }
+        return cache_get(phys);
     }
 
     uint8_t* cache_acquire_for_write(uint32_t blk, bool load_existing, uint32_t* slot_out = nullptr) {
@@ -1303,6 +1352,7 @@ struct OpenFid {
     bool used;
     bool writable;
     uint32_t ino;
+    uint32_t next_off; // end of the last read, to detect sequential reads
 };
 
 struct ClientChain {
@@ -1353,6 +1403,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
                                            ext2_shm_va(), kExt2ShmBytes, 0, 101));
     }
+    const int32_t run_shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kExt2RunBytes, 0, 104));
+    const uintptr_t run_va = ext2_shm_va() + kExt2ShmBytes;
+    const bool run_ok = run_shm_id > 0 &&
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(run_shm_id),
+                                           run_va, kExt2RunBytes, 0, 105)) == 0;
 
     // Prefer MBR-discovered partition /dev/blk0p2 (zero hardcoded LBA!); fall back to /dev/blk0.
     int32_t blk_fd = usr::p9_open(ring, "/dev/blk0p2", abi::kOpenRead | abi::kOpenWrite);
@@ -1370,6 +1425,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fs.blk_fd = blk_fd;
     fs.shm_id = static_cast<uint32_t>(shm_id);
     fs.shm_buf = shm_buf;
+    fs.run_shm_id = run_ok ? static_cast<uint32_t>(run_shm_id) : 0u;
+    fs.run_buf = run_ok ? reinterpret_cast<uint8_t*>(run_va) : nullptr;
     fs.mount();
 
     static constexpr char kExt2Root[] = "/ext2";
@@ -1395,7 +1452,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             msg.fid = ch ? ch->fid : 0u;
         }
 
-        char* client_page = usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+        char* client_page = usr::map_client_shm<usr::kClientShmVa, kExt2ClientWindow>(ring, msg.shm_id,
+                                                                                    msg.shm_offset, msg.len);
         if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
                 ch->fid > 0 && ch->fid <= kMaxFids) {
@@ -1477,6 +1535,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             g_fids[slot].used = true;
                             g_fids[slot].writable = (msg.file_offset & abi::kOpenWrite) != 0;
                             g_fids[slot].ino = ino;
+                            g_fids[slot].next_off = 0;
                             reply_status = slot + 1; // 1-based fid
                         }
                     }
@@ -1571,6 +1630,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const uint32_t foff = msg.file_offset;
                         size_t to_read = (foff < fsize) ? (fsize - foff) : 0u;
                         if (to_read > msg.len) to_read = msg.len;
+                        // Sequential reads also prefetch up to one run past the request.
+                        OpenFid& of = g_fids[fid - 1];
+                        uint32_t end_lbn = to_read ? static_cast<uint32_t>((foff + to_read - 1u) / fs.block_size) : 0u;
+                        if (foff == of.next_off && fsize > 0) {
+                            const uint32_t last_lbn = (fsize - 1u) / fs.block_size;
+                            const uint32_t ahead = end_lbn + kExt2RunBytes / fs.block_size;
+                            end_lbn = ahead < last_lbn ? ahead : last_lbn;
+                        }
                         size_t copied = 0;
                         while (copied < to_read) {
                             const uint32_t cur = foff + static_cast<uint32_t>(copied);
@@ -1579,17 +1646,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             size_t chunk = fs.block_size - boff;
                             if (chunk > to_read - copied) chunk = to_read - copied;
                             const uint32_t phys = fs.get_inode_block(ino_raw, lbn);
-                            const uint8_t* cblk = (phys != 0) ? fs.cache_get(phys) : nullptr;
+                            const uint8_t* cblk = (phys != 0) ? fs.cache_get_file(ino_raw, lbn, phys, end_lbn) : nullptr;
                             if (cblk && dst) {
-                                for (size_t i = 0; i < chunk; ++i) {
-                                    dst[msg.shm_offset + copied + i] = static_cast<char>(cblk[boff + i]);
-                                }
+                                __builtin_memcpy(dst + msg.shm_offset + copied, cblk + boff, chunk);
                             } else if (dst) {
-                                for (size_t i = 0; i < chunk; ++i) dst[msg.shm_offset + copied + i] = 0;
+                                __builtin_memset(dst + msg.shm_offset + copied, 0, chunk);
                             }
                             copied += chunk;
                         }
                         if (dst && copied < msg.len) dst[msg.shm_offset + copied] = '\0';
+                        of.next_off = foff + static_cast<uint32_t>(copied);
                         reply_status = static_cast<int32_t>(copied);
                     }
                 }

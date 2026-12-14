@@ -182,6 +182,19 @@ def test_guest(command):
             check("cmp /ext2/bin/true /ext2/block")
             check("dd if=/ext2/bin/awk of=/ext2/block bs=8192 count=1", b"8192 bytes copied")
             check("/ext2/bin/stat /ext2/block", rb"Size: 8192\b")
+            # 64 KiB ext2 reads with a short tail, from the start and from 512 KiB on.
+            check("dd if=/ext2/etc/seq.txt of=/ext2/tmp/seq bs=65536", rb"\n8\+1 records in\n",
+                  b"588895 bytes copied")
+            check("cksum /ext2/tmp/seq", b"2052179976 588895 ")
+            check("cmp /ext2/etc/seq.txt /ext2/tmp/seq")
+            check("dd if=/ext2/etc/seq.txt of=/ext2/tmp/seq bs=65536 skip=8", rb"\n0\+1 records in\n",
+                  b"64607 bytes copied")
+            check("cksum /ext2/tmp/seq", b"3750822068 64607 ")
+            # fs-srv takes 4 KiB windows only, so 64 KiB reads fall back.
+            check("dd if=/ext2/etc/seq.txt of=/fs/seq bs=10000 count=1", b"10000 bytes copied")
+            check("dd if=/fs/seq of=/ext2/tmp/seq bs=65536", rb"\n0\+1 records in\n", b"10000 bytes copied")
+            check("cksum /ext2/tmp/seq", b"2610819228 10000 ")
+            check("rm /fs/seq /ext2/tmp/seq", codes=())
             check_df("", b"/", b"1K-blocks")
             check_df(" -i /fs", b"/fs", b"Inodes")
             check_df(" /ext2", b"/ext2", b"1K-blocks")
