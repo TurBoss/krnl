@@ -59,12 +59,12 @@ bool write_orb_pointer(Sbp2Hba* hba, const Sbp2Target* tgt, uint64_t csr_addr, u
     const uint64_t ptr = abi::fw_make_addr(local_id, orb_pa);
     uint8_t raw[8]{};
     abi::wr_be64(raw, ptr);
-    return fw::write_block(hba->host, tgt->generation, tgt->node_id, tgt->speed,
+    return firewire::write_block(hba->host, tgt->generation, tgt->node_id, tgt->speed,
                            csr_addr, raw, sizeof(raw));
 }
 
 bool sbp2_agent_reset(Sbp2Hba* hba, const Sbp2Target* tgt) {
-    return fw::write_quadlet(hba->host, tgt->generation, tgt->node_id, tgt->speed,
+    return firewire::write_quadlet(hba->host, tgt->generation, tgt->node_id, tgt->speed,
                              tgt->cmd_agent_addr + abi::kSbp2RegAgentReset, 0u);
 }
 
@@ -151,7 +151,7 @@ bool sbp2_exec_cdb_sg(scsi::ScsiHba* scsi_hba, abi::IoRing& /*ring*/,
     orb.data_descriptor = abi::cpu_to_be64(desc_addr);
     orb.control         = abi::cpu_to_be32(ctrl);
     for (uint8_t i = 0u; i < cdb_len; ++i) orb.cdb[i] = cdb[i];
-    fw::fw_mb();
+    firewire::fw_mb();
 
     const uint64_t orb_pa = dma_pa_of(hba, &hba->dma->cmd_orb);
     hba->status_received = false;
@@ -190,7 +190,7 @@ bool sbp2_exec_cdb(scsi::ScsiHba* scsi_hba, abi::IoRing& ring,
     if (dir == scsi::ScsiDir::kOut && buf && buf_len > 0u) {
         const auto* src = static_cast<const uint8_t*>(buf);
         for (uint32_t i = 0u; i < buf_len; ++i) hba->dma->bounce_buf[i] = src[i];
-        fw::fw_mb();
+        firewire::fw_mb();
     }
 
     bool ok = false;
@@ -204,7 +204,7 @@ bool sbp2_exec_cdb(scsi::ScsiHba* scsi_hba, abi::IoRing& ring,
     if (!ok) return false;
 
     if (dir == scsi::ScsiDir::kIn && buf && buf_len > 0u) {
-        fw::fw_mb();
+        firewire::fw_mb();
         auto* dst = static_cast<uint8_t*>(buf);
         const auto* src = reinterpret_cast<const volatile uint8_t*>(hba->dma->bounce_buf);
         for (uint32_t i = 0u; i < buf_len; ++i) dst[i] = src[i];
@@ -266,7 +266,7 @@ bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
     }
     orb.control     = abi::cpu_to_be32(ctrl);
     orb.status_fifo = abi::cpu_to_be64(abi::fw_make_addr(local_id, tgt->status_fifo_addr));
-    fw::fw_mb();
+    firewire::fw_mb();
 
     hba->status_received = false;
     hba->expect_orb_offset = mgmt_orb_pa;
@@ -282,7 +282,7 @@ bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
     }
 
     if (func == abi::kSbp2FuncLogin) {
-        fw::fw_mb();
+        firewire::fw_mb();
         const uint16_t rlen = abi::be16_to_cpu(hba->dma->login_resp.length);
         if (rlen < 12u) return false;
         tgt->login_id       = abi::be16_to_cpu(hba->dma->login_resp.login_id);
@@ -290,7 +290,7 @@ bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
         tgt->reconnect_hold = abi::be16_to_cpu(hba->dma->login_resp.reconnect_hold);
         tgt->logged_in      = true;
         // Enable unsolicited status & reset fetch agent to clean state
-        (void)fw::write_quadlet(hba->host, tgt->generation, tgt->node_id, tgt->speed,
+        (void)firewire::write_quadlet(hba->host, tgt->generation, tgt->node_id, tgt->speed,
                                 tgt->cmd_agent_addr + abi::kSbp2RegUnsolStatusEn, 0u);
     } else if (func == abi::kSbp2FuncLogout) {
         tgt->logged_in = false;
@@ -298,7 +298,7 @@ bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
     return true;
 }
 
-bool init_sbp2_hba(Sbp2Hba* hba, fw::FwHost* host, Sbp2DmaMem* dma, uint64_t dma_pa) {
+bool init_sbp2_hba(Sbp2Hba* hba, firewire::FwHost* host, Sbp2DmaMem* dma, uint64_t dma_pa) {
     if (!hba || !host || !dma) return false;
     *hba = Sbp2Hba{};
     hba->host   = host;
@@ -309,14 +309,14 @@ bool init_sbp2_hba(Sbp2Hba* hba, fw::FwHost* host, Sbp2DmaMem* dma, uint64_t dma
         host->set_status_fifo(host, kStatusFifoBase, kStatusFifoSize, sbp2_status_fifo_cb, hba);
     }
 
-    if (!fw::scan_bus(host, &hba->bus)) return false;
+    if (!firewire::scan_bus(host, &hba->bus)) return false;
 
     for (uint8_t di = 0u; di < hba->bus.dev_count && hba->target_count < kMaxSbp2Targets; ++di) {
-        const fw::FwDevice& dev = hba->bus.devs[di];
+        const firewire::FwDevice& dev = hba->bus.devs[di];
         if (!dev.active || !dev.rom.valid) continue;
 
         for (uint8_t ui = 0u; ui < dev.rom.unit_count && hba->target_count < kMaxSbp2Targets; ++ui) {
-            const fw::FwUnitInfo& unit = dev.rom.units[ui];
+            const firewire::FwUnitInfo& unit = dev.rom.units[ui];
             if (!unit.present) continue;
             if (unit.specifier_id != abi::kSbp2SpecifierId || unit.version != abi::kSbp2Version) {
                 continue;
@@ -354,7 +354,7 @@ bool init_sbp2_hba(Sbp2Hba* hba, fw::FwHost* host, Sbp2DmaMem* dma, uint64_t dma
 }
 
 BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    fw::FwHost* host = fw::probe_ohci_pci(ring, pinfo);
+    firewire::FwHost* host = firewire::probe_ohci_pci(ring, pinfo);
     if (!host) return nullptr;
 
     uint64_t pa = 0u;

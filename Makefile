@@ -451,8 +451,8 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/usb_uhci.o \
 	$(USER_DIR)/usb_ehci.o \
 	$(USER_DIR)/usb_xhci.o \
-	$(USER_DIR)/fw_core.o \
-	$(USER_DIR)/fw_ohci.o \
+	$(USER_DIR)/firewire_core.o \
+	$(USER_DIR)/firewire_ohci.o \
 	$(USER_DIR)/blk_sbp2.o
 
 $(USER_DIR)/blk_probe.o: blk/drivers/probe.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
@@ -483,17 +483,17 @@ $(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc blk/drivers/blk_drv.h u
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -Iusb -c $< -o $@
 
-$(USER_DIR)/fw_core.o: fw/core/fw_core.cc fw/core/fw.h include/abi/fw.h include/abi/endian.h
+$(USER_DIR)/firewire_core.o: firewire/core/firewire_core.cc firewire/core/firewire.h include/abi/firewire.h include/abi/endian.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ifw -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Ifirewire -c $< -o $@
 
-$(USER_DIR)/fw_ohci.o: fw/ohci/ohci.cc fw/ohci/ohci.h fw/core/fw.h include/abi/fw.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h
+$(USER_DIR)/firewire_ohci.o: firewire/ohci/ohci.cc firewire/ohci/ohci.h firewire/core/firewire.h include/abi/firewire.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ifw -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Ifirewire -c $< -o $@
 
-$(USER_DIR)/blk_sbp2.o: blk/drivers/sbp2/sbp2.cc blk/drivers/sbp2/sbp2.h blk/scsi/scsi.h blk/drivers/blk_drv.h fw/core/fw.h fw/ohci/ohci.h include/abi/fw.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/blk_sbp2.o: blk/drivers/sbp2/sbp2.cc blk/drivers/sbp2/sbp2.h blk/scsi/scsi.h blk/drivers/blk_drv.h firewire/core/firewire.h firewire/ohci/ohci.h include/abi/firewire.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iblk -Ifw -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Iblk -Ifirewire -c $< -o $@
 
 $(USER_DIR)/scsi_core.o: blk/scsi/scsi_core.cc blk/scsi/scsi.h blk/drivers/blk_drv.h
 	@mkdir -p $(dir $@)

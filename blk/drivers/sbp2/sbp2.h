@@ -7,8 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "abi/fw.h"
-#include "core/fw.h"
+#include "abi/firewire.h"
+#include "core/firewire.h"
 #include "scsi/scsi.h"
 
 namespace blk::sbp2 {
@@ -104,8 +104,8 @@ struct Sbp2Target {
 
 struct Sbp2Hba {
     scsi::ScsiHba base{};
-    fw::FwHost*   host = nullptr;
-    fw::FwBus     bus{};
+    firewire::FwHost* host = nullptr;
+    firewire::FwBus   bus{};
     Sbp2DmaMem*   dma = nullptr;
     uint64_t      dma_pa = 0;
     uint8_t       target_count = 0;
@@ -120,7 +120,7 @@ bool parse_status_block(const uint8_t* raw, uint32_t len, StatusBlock* out);
 
 // Initialize an Sbp2Hba over an existing FwHost and DMA workspace (used by driver and unit tests).
 // Scans the FireWire bus, logs into all discovered SBP-2 units, and populates `hba`.
-bool init_sbp2_hba(Sbp2Hba* hba, fw::FwHost* host, Sbp2DmaMem* dma, uint64_t dma_pa);
+bool init_sbp2_hba(Sbp2Hba* hba, firewire::FwHost* host, Sbp2DmaMem* dma, uint64_t dma_pa);
 
 // Execute a single management ORB (LOGIN / RECONNECT / LOGOUT / ABORT_TASK_SET / TARGET_RESET).
 bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func);

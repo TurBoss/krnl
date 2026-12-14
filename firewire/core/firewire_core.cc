@@ -2,9 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "core/fw.h"
+#include "core/firewire.h"
 
-namespace fw {
+namespace firewire {
 namespace {
 
 constexpr size_t kRomMaxQuads = 256u; // Standard 1 KiB Config ROM (0x400..0x7FC)
@@ -527,4 +527,4 @@ bool scan_bus(FwHost* host, FwBus* out_bus) {
     return true;
 }
 
-} // namespace fw
+} // namespace firewire

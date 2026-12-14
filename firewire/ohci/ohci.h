@@ -6,9 +6,9 @@
 
 #include "abi/pci.h"
 #include "common/ring_client.h"
-#include "core/fw.h"
+#include "core/firewire.h"
 
-namespace fw {
+namespace firewire {
 
 // IEEE 1394 OHCI 1.1 MMIO Register Offsets (BAR0)
 namespace ohci_reg {
@@ -54,4 +54,4 @@ inline constexpr uintptr_t kPhyUpperBound       = 0x120u;
 // Returns an initialized FwHost* on success, or nullptr if not supported / init failed.
 FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
-} // namespace fw
+} // namespace firewire

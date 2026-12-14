@@ -4,10 +4,10 @@
 
 #include "ohci/ohci.h"
 
-namespace fw {
+namespace firewire {
 namespace {
 
-// OHCI 1.1 Register Offsets (imported from fw/ohci/ohci.h)
+// OHCI 1.1 Register Offsets (imported from firewire/ohci/ohci.h)
 using ohci_reg::kVersion;
 using ohci_reg::kAtRetries;
 using ohci_reg::kConfigRomHdr;
@@ -846,7 +846,7 @@ FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(c.mmio, kRegLinkControlSet, kLinkRcvSelfId | kLinkRcvPhyPkt | kLinkCycleTimerEnable);
     w32(c.mmio, kRegHcControlSet,   kHcLinkEnable);
 
-    c.base.name            = "fw-ohci";
+    c.base.name            = "firewire-ohci";
     c.base.get_node_id     = ohci_get_node_id;
     c.base.get_generation  = ohci_get_generation;
     c.base.phys_dma_bound  = ohci_phys_dma_bound;
@@ -866,4 +866,4 @@ FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     return &c.base;
 }
 
-} // namespace fw
+} // namespace firewire

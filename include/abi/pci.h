@@ -425,7 +425,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     if (vendor == kPciVendNec) {
         switch (device) {
             case kPciDevNecUpd72870:
-            case kPciDevNecUpd72874:     return "nec-fw-ohci";
+            case kPciDevNecUpd72874:     return "nec-firewire-ohci";
             default: break;
         }
     }
@@ -433,7 +433,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         switch (device) {
             case kPciDevRicohR5c552:
             case kPciDevRicohR5c832:
-            case kPciDevRicohR5u232:     return "ricoh-fw-ohci";
+            case kPciDevRicohR5u232:     return "ricoh-firewire-ohci";
             default: break;
         }
     }
@@ -490,7 +490,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAppleFwUniNorth:
             case kPciDevAppleFwUniNorth15:
             case kPciDevAppleFwUniNorth2:
-            case kPciDevAppleFwK2:      return "apple-fw-ohci";
+            case kPciDevAppleFwK2:      return "apple-firewire-ohci";
             default: break;
         }
     }
@@ -500,7 +500,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         case kPciClassDisplay:    return "pci-display";
         case kPciClassMultimedia: return "pci-audio";
         case kPciClassBridge:     return (sub == 0x00u) ? "host-bridge" : "pci-bridge";
-        case kPciClassSerial:     return (sub == 0x00u) ? "fw-ohci" : ((sub == 0x03u) ? "usb-ctrl" : "serial-ctrl");
+        case kPciClassSerial:     return (sub == 0x00u) ? "firewire-ohci" : ((sub == 0x03u) ? "usb-ctrl" : "serial-ctrl");
         default:                  return "pci-dev";
     }
 }

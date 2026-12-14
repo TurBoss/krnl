@@ -8,9 +8,9 @@
 #include <stdint.h>
 
 #include "abi/endian.h"
-#include "abi/fw.h"
+#include "abi/firewire.h"
 
-namespace fw {
+namespace firewire {
 
 inline void fw_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -207,4 +207,4 @@ inline uint8_t effective_speed(const FwTopology& topo, uint8_t target_phy_id) {
     return s;
 }
 
-} // namespace fw
+} // namespace firewire
