@@ -738,10 +738,10 @@ $(USER_DIR)/httpd.elf: user/httpd/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/httpd/main.cc -o $(USER_DIR)/httpd.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/httpd.o $(LIBC_LIB)
 
-$(USER_DIR)/rshd.elf: user/rshd/main.cc $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/rshd.elf: user/rshd/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h gpu/core/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/rshd/main.cc -o $(USER_DIR)/rshd.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/rshd.o $(LIBC_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/rshd.o $(USER_LIB)
 
 $(USER_DIR)/tail.elf: user/tail/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

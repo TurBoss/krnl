@@ -1,117 +1,724 @@
-// Remote shell daemon serving interactive sessions over /net/tcp
+// Remote login daemon: password-authenticated telnet or raw TCP sessions running sh on dynamic PTYs
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "libc/fcntl.h"
-#include "libc/stdio.h"
-#include "libc/stdlib.h"
-#include "libc/string.h"
-#include "libc/unistd.h"
+#include "../common/ring_client.h"
+#include "usr/usr.h"
+#include "../../gpu/core/mem.h"
+#include "../../gpu/core/vec.h"
 
 namespace {
 
-int parse_id(const char* s) {
-    if (s[0] < '0' || s[0] > '9') return -1;
-    return atoi(s);
+constexpr uint16_t kDefaultPort = 2323;
+constexpr uint64_t kTickMs = 10; // kernel timer runs at 100 Hz
+constexpr uint64_t kLoginTimeout = 60000 / kTickMs;
+constexpr uint64_t kFailDelay = 2000 / kTickMs;
+constexpr uint64_t kHupGrace = 2000 / kTickMs;
+constexpr uint64_t kFlushTimeout = 5000 / kTickMs;
+constexpr uint32_t kMaxTries = 3;
+constexpr uint32_t kChunk = 1024;        // relay read size per call
+constexpr size_t kBacklog = 64u * 1024u; // stop reading a source while its sink lags this far behind
+constexpr uint32_t kShmRead = 0, kShmWrite = 2048;
+
+constexpr uint8_t kIac = 255, kDont = 254, kDo = 253, kWont = 252, kWill = 251, kSb = 250, kSe = 240;
+constexpr uint8_t kIp = 244, kEc = 247, kEl = 248, kAyt = 246;
+constexpr uint8_t kOptEcho = 1, kOptSga = 3;
+
+uintptr_t shm_va() {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    return 0x0000001000120000ULL;
+#else
+    return 0x10120000U;
+#endif
 }
 
-} // namespace
+size_t cstr_ncopy(char* dst, size_t cap, const char* src, size_t n) {
+    size_t i = 0;
+    for (; i + 1 < cap && i < n && src[i]; ++i) dst[i] = src[i];
+    dst[i] = '\0';
+    return i;
+}
 
-extern "C" int main(void) {
-    // Open & reset PTY pair 0 (/dev/pts/0/{ctl,master,slave}).
-    const int pty_ctl = open("/dev/pts/0/ctl", O_RDWR),
-              pty_m   = open("/dev/pts/0/master", O_RDWR),
-              pty_s   = open("/dev/pts/0/slave", O_RDWR);
-    if (pty_ctl < 0 || pty_m < 0 || pty_s < 0) return 2;
-    write(pty_ctl, "reset", 5);
+bool prefix(const char* s, const char* p) {
+    while (*p) if (*s++ != *p++) return false;
+    return true;
+}
 
-    // Announce Plan 9 TCP listener on port 2323.
-    const int l_clone = open("/net/tcp/clone", O_RDONLY);
-    if (l_clone < 0) return 3;
+uint32_t parse_u32(const char* s) {
+    uint32_t v = 0;
+    while (*s >= '0' && *s <= '9') v = v * 10u + static_cast<uint32_t>(*s++ - '0');
+    return v;
+}
 
-    char idbuf[16]{};
-    read(l_clone, idbuf, sizeof(idbuf) - 1);
-    const int listen_cid = parse_id(idbuf);
-    if (listen_cid < 0) return 4;
+uint16_t parse_port(const char* s, uint16_t fallback) {
+    uint32_t v = 0;
+    size_t n = 0;
+    for (; s[n] >= '0' && s[n] <= '9' && v <= 65535u; ++n) v = v * 10u + static_cast<uint32_t>(s[n] - '0');
+    return (n > 0 && v > 0 && v <= 65535u) ? static_cast<uint16_t>(v) : fallback;
+}
 
-    char ctl_path[32], listen_path[32];
-    snprintf(ctl_path, sizeof(ctl_path), "/net/tcp/%d/ctl", listen_cid);
-    snprintf(listen_path, sizeof(listen_path), "/net/tcp/%d/listen", listen_cid);
-    writefile(AT_FDCWD, ctl_path, "announce 2323", 13, O_WRONLY);
+void make_path(char* out, const char* dir, uint32_t id, const char* leaf) {
+    size_t n = usr::append_str(out, 0, dir);
+    n = usr::append_uint(out, n, id);
+    out[n++] = '/';
+    n = usr::append_str(out, n, leaf);
+    out[n] = '\0';
+}
 
-    const int l_fd = open(listen_path, O_RDONLY);
-    if (l_fd < 0) return 5;
-
-    // Wait for 1 remote shell TCP client session.
-    int client_cid = -1;
-    for (uint32_t tries = 0; tries < 200; ++tries) {
-        memset(idbuf, 0, sizeof(idbuf));
-        read(l_fd, idbuf, sizeof(idbuf) - 1);
-        client_cid = parse_id(idbuf);
-        if (client_cid >= 0) break;
-        usleep(10000);
+// FIFO byte buffer that grows on demand and compacts its consumed head.
+class Bytes {
+public:
+    size_t size() const { return data_.size() - head_; }
+    bool empty() const { return size() == 0; }
+    const char* data() const { return data_.data() + head_; }
+    bool append(const char* s, size_t n) { return data_.append(s, n); }
+    bool append(const char* s) { return append(s, usr::cstr_len(s)); }
+    bool push(char c) { return data_.push(c); }
+    void consume(size_t n) {
+        head_ += n;
+        if (head_ >= data_.size()) {
+            if (data_.size() > 16384u) data_.reset();
+            else data_.clear();
+            head_ = 0;
+        } else if (head_ >= 4096u && head_ * 2u >= data_.size()) {
+            const size_t rest = data_.size() - head_;
+            for (size_t i = 0; i < rest; ++i) data_[i] = data_[head_ + i];
+            (void)data_.resize(rest);
+            head_ = 0;
+        }
+    }
+    void reset() {
+        data_.reset();
+        head_ = 0;
     }
 
-    if (client_cid >= 0) {
-        char data_path[32];
-        snprintf(data_path, sizeof(data_path), "/net/tcp/%d/data", client_cid);
-        const int c_fd = open(data_path, O_RDWR);
-        if (c_fd >= 0) {
-            bool running = true;
-            for (uint32_t iter = 0; running && iter < 150; ++iter) {
-                char rx[201]{};
-                read(c_fd, rx, 200);
-                if (rx[0] == '\0') {
-                    usleep(10000);
+private:
+    gpu::Vec<char> data_;
+    size_t head_ = 0;
+};
+
+struct Session {
+    // Login -> Shell -> Drain (sh exited) -> Flush -> Done; a lost peer goes through Reap.
+    enum class State : uint8_t { kLogin, kHold, kShell, kDrain, kFlush, kReap, kDone };
+    enum class Tn : uint8_t { kData, kIac, kOpt, kSb, kSbIac };
+
+    State state = State::kLogin;
+    Tn tn = Tn::kData;
+    uint8_t tn_cmd = 0;
+    bool in_cr = false, out_cr = false, pty_idle = false, echo_refused = false, sga_refused = false;
+    uint32_t conn = 0, tries = 0, pty = 0;
+    int32_t data_fd = -1, master_fd = -1, sh_pid = -1, exit_code = -1;
+    uint64_t deadline = 0;
+    char peer[48]{};
+    char line[128]{};
+    size_t line_len = 0;
+    Bytes to_net, to_pty;
+};
+
+class Rshd {
+public:
+    explicit Rshd(abi::IoRing& ring) : ring_(ring) {}
+
+    int run() {
+        usr::init_heap(&ring_);
+        log_fd_ = open("/dev/cons", abi::kOpenWrite);
+        ticks_fd_ = open("/dev/ticks", abi::kOpenRead);
+        if (!configure()) {
+            log("rshd: remote login disabled (no rshd.password= on kernel command line)\n");
+            return 0;
+        }
+        shm_id_ = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 1));
+        if (shm_id_ <= 0 || usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id_),
+                                                                shm_va(), 4096, 0, 2)) != 0) {
+            log("[rshd] no shared memory\n");
+            return 2;
+        }
+        shm_ = reinterpret_cast<char*>(shm_va());
+        if (!announce()) return 3;
+
+        bool accepting = true;
+        while (accepting || !sessions_.empty()) {
+            bool busy = accepting && accept_one(accepting);
+            for (size_t i = 0; i < sessions_.size();) {
+                Session* s = sessions_[i];
+                busy |= step(*s);
+                if (s->state != Session::State::kDone) {
+                    ++i;
                     continue;
                 }
-                const size_t rx_len = strlen(rx);
-
-                // Feed TCP input through PTY master -> line discipline -> PTY slave!
-                write(pty_m, rx, rx_len);
-
-                // Read edited line(s) from PTY slave.
-                char sbuf[201]{};
-                read(pty_s, sbuf, 200);
-                if (sbuf[0] == '\0') continue;
-
-                char cmd[128]{};
-                size_t clen = 0;
-                while (clen + 1 < sizeof(cmd) && sbuf[clen] != '\0' &&
-                       sbuf[clen] != '\n' && sbuf[clen] != '\r') {
-                    cmd[clen] = sbuf[clen];
-                    ++clen;
-                }
-                cmd[clen] = '\0';
-
-                char reply[128]{};
-                int rlen = 0;
-                if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "exit") == 0) {
-                    rlen = snprintf(reply, sizeof(reply), "bye\n");
-                    running = false;
-                } else if (strcmp(cmd, "uname") == 0) {
-                    rlen = snprintf(reply, sizeof(reply), "krnl\n");
-                } else if (strncmp(cmd, "echo ", 5) == 0) {
-                    rlen = snprintf(reply, sizeof(reply), "%s\n", cmd + 5);
-                } else {
-                    rlen = snprintf(reply, sizeof(reply), "ok\n");
-                }
-
-                // Slave writes output -> PTY master reads it -> send over TCP!
-                if (rlen > 0) write(pty_s, reply, static_cast<size_t>(rlen));
-                char tx[201]{};
-                read(pty_m, tx, 200);
-                const size_t tx_len = strlen(tx);
-                if (tx_len > 0) write(c_fd, tx, tx_len);
+                gpu::destroy(s);
+                sessions_[i] = sessions_[sessions_.size() - 1];
+                sessions_.pop();
             }
-            close(c_fd);
+            if (!busy) sleep_ms(sessions_.empty() ? 20u : 5u);
+        }
+        return 0;
+    }
+
+private:
+    // Command-line flags override "rshd.password=" and "rshd.port=" from /proc/cmdline.
+    bool configure() {
+        char buf[256];
+        if (read_kernel_file("/proc/cmdline", buf, sizeof(buf)) > 0) {
+            for (const char* p = buf; *p;) {
+                while (*p == ' ') ++p;
+                const char* e = p;
+                while (*e && *e != ' ') ++e;
+                if (prefix(p, "rshd.password=")) set_password(p + 14, static_cast<size_t>(e - p - 14));
+                else if (prefix(p, "rshd.port=")) port_ = parse_port(p + 10, port_);
+                p = e;
+            }
+        }
+        char args[128], word[96];
+        if (read_kernel_file("/proc/args", args, sizeof(args)) > 0) {
+            const char* p = args;
+            auto next = [&]() -> bool {
+                while (*p == ' ') ++p;
+                if (!*p) return false;
+                size_t n = 0;
+                for (; *p && *p != ' '; ++p) if (n + 1 < sizeof(word)) word[n++] = *p;
+                word[n] = '\0';
+                return true;
+            };
+            while (next()) {
+                if (usr::str_eq(word, "--once")) once_ = true;
+                else if (usr::str_eq(word, "--port") && next()) port_ = parse_port(word, port_);
+                else if (usr::str_eq(word, "--password") && next()) set_password(word, usr::cstr_len(word));
+            }
+            for (size_t i = 0; i < sizeof(args); ++i) args[i] = '\0';
+        }
+        for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = '\0';
+        return password_.size() > 0 && password_.size() < sizeof(Session::line);
+    }
+
+    void set_password(const char* s, size_t n) {
+        password_.clear();
+        (void)password_.append(s, n);
+    }
+
+    // Built per connection until /etc/version was read: early in boot the root file system may not be mounted.
+    void load_banner() {
+        if (banner_ok_) return;
+        banner_.reset();
+        char version[96], host[64];
+        banner_ok_ = read_file("/etc/version", version, sizeof(version)) > 0;
+        if (!banner_ok_) cstr_ncopy(version, sizeof(version), "krnl", 4);
+        if (read_file("/etc/hostname", host, sizeof(host)) <= 0 &&
+            read_file("/ext2/etc/hostname", host, sizeof(host)) <= 0) {
+            cstr_ncopy(host, sizeof(host), "krnl", 4);
+        }
+        (void)banner_.append("\r\n");
+        (void)banner_.append(host);
+        (void)banner_.append(" - ");
+        (void)banner_.append(version);
+        (void)banner_.append("\r\n\r\n");
+    }
+
+    bool announce() {
+        clone_fd_ = open("/net/tcp/clone", abi::kOpenRead);
+        char id[16], cmd[24];
+        if (clone_fd_ < 0 || shm_read(clone_fd_, id, sizeof(id) - 1) <= 0) {
+            log("[rshd] /net/tcp unavailable\n");
+            return false;
+        }
+        const uint32_t cid = parse_u32(id);
+        size_t n = usr::append_str(cmd, 0, "announce ");
+        n = usr::append_uint(cmd, n, port_);
+        if (const int32_t r = ctl(cid, cmd, n); r < 0) {
+            log_num("[rshd] cannot announce tcp port ", port_, "");
+            log_num(" (error ", static_cast<uint32_t>(-r), ")\n");
+            return false;
+        }
+        char path[48];
+        make_path(path, "/net/tcp/", cid, "listen");
+        listen_fd_ = open(path, abi::kOpenRead);
+        if (listen_fd_ < 0) return false;
+        log_num("[rshd] remote login on tcp port ", port_, once_ ? " (single session)\n" : "\n");
+        return true;
+    }
+
+    bool accept_one(bool& accepting) {
+        char id[16], path[48];
+        if (shm_read(listen_fd_, id, sizeof(id) - 1) <= 0 || id[0] < '0' || id[0] > '9') return false;
+        const uint32_t cid = parse_u32(id);
+        make_path(path, "/net/tcp/", cid, "data");
+        const int32_t fd = open(path, abi::kOpenRead | abi::kOpenWrite);
+        Session* s = (fd >= 0) ? gpu::make<Session>() : nullptr;
+        if (!s || !sessions_.push(s)) {
+            log("[rshd] out of resources, connection refused\n");
+            gpu::destroy(s);
+            if (fd >= 0) usr::close(ring_, fd);
+            (void)ctl(cid, "close", 5);
+            return true;
+        }
+        s->conn = cid;
+        s->data_fd = fd;
+        s->deadline = now() + kLoginTimeout;
+        (void)ctl(cid, "nonblock", 8);
+        make_path(path, "/net/tcp/", cid, "remote");
+        const int32_t rfd = open(path, abi::kOpenRead);
+        if (rfd < 0 || shm_read(rfd, s->peer, sizeof(s->peer) - 1) <= 0) cstr_ncopy(s->peer, sizeof(s->peer), "?", 1);
+        if (rfd >= 0) usr::close(ring_, rfd);
+        for (size_t i = 0; s->peer[i]; ++i) if (s->peer[i] == '\n') s->peer[i] = '\0';
+        static constexpr uint8_t kNegotiate[] = {kIac, kWill, kOptEcho, kIac, kWill, kOptSga};
+        (void)s->to_net.append(reinterpret_cast<const char*>(kNegotiate), sizeof(kNegotiate));
+        load_banner();
+        (void)s->to_net.append(banner_.data(), banner_.size());
+        (void)s->to_net.append("Password: ");
+        log_peer("[rshd] connection from ", *s, "\n");
+        if (once_) {
+            accepting = false;
+            usr::close(ring_, listen_fd_);
+            usr::close(ring_, clone_fd_);
+            listen_fd_ = clone_fd_ = -1;
+        }
+        return true;
+    }
+
+    // One non-blocking relay pass; returns whether anything moved.
+    bool step(Session& s) {
+        using St = Session::State;
+        bool busy = false;
+        if (s.data_fd >= 0 && !flush_net(s, busy)) client_gone(s);
+        if (s.data_fd >= 0 && (s.state == St::kLogin || s.state == St::kHold || s.state == St::kShell) &&
+            s.to_pty.size() < kBacklog) {
+            const int32_t r = io(abi::OpCode::kRead, s.data_fd, kShmRead, kChunk);
+            if (r > 0) {
+                busy = true;
+                // Login handling reuses the SHM page, so parse from a private copy.
+                char in[kChunk];
+                const size_t n = (static_cast<uint32_t>(r) < kChunk) ? static_cast<size_t>(r) : kChunk;
+                for (size_t i = 0; i < n; ++i) in[i] = shm_[kShmRead + i];
+                telnet_input(s, in, n);
+            } else if (r < 0 && r != abi::kErrAgain) {
+                client_gone(s);
+            }
+        }
+        const uint64_t t = now();
+        switch (s.state) {
+        case St::kLogin:
+            if (t < s.deadline) break;
+            (void)s.to_net.append("\r\nLogin timed out\r\n");
+            log_peer("[rshd] login timeout from ", s, "\n");
+            finish(s);
+            break;
+        case St::kHold:
+            if (t < s.deadline) break;
+            s.state = St::kLogin;
+            s.deadline = t + kLoginTimeout;
+            s.line_len = 0;
+            (void)s.to_net.append("Password: ");
+            break;
+        case St::kShell:
+        case St::kDrain:
+            busy |= relay_pty(s);
+            reap(s);
+            if (s.state == St::kDrain && ((s.pty_idle && s.to_net.empty()) || t >= s.deadline)) {
+                log_peer("[rshd] session from ", s, "");
+                log_num(" ended, sh exit=", static_cast<uint32_t>(s.exit_code), "\n");
+                finish(s);
+            }
+            break;
+        case St::kFlush:
+            if (!s.to_net.empty() && t < s.deadline && s.data_fd >= 0) break;
+            close_conn(s);
+            if (s.sh_pid >= 0) hangup(s);
+            else release_pty(s);
+            break;
+        case St::kReap:
+            reap(s);
+            if (s.sh_pid >= 0 && t >= s.deadline) {
+                usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(s.sh_pid), 0, 0, 0, 3));
+                s.deadline = t + kHupGrace;
+            }
+            if (s.sh_pid < 0) release_pty(s);
+            break;
+        case St::kDone:
+            break;
+        }
+        return busy;
+    }
+
+    // Telnet (RFC 854) receive side: strips negotiation, refuses unknown options, maps Enter to CR.
+    void telnet_input(Session& s, const char* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t c = static_cast<uint8_t>(p[i]);
+            switch (s.tn) {
+            case Session::Tn::kData:
+                if (c == kIac) {
+                    s.tn = Session::Tn::kIac;
+                } else if (s.in_cr && (c == '\n' || c == '\0')) {
+                    s.in_cr = false;
+                } else {
+                    s.in_cr = c == '\r';
+                    user_byte(s, c == '\n' ? '\r' : static_cast<char>(c));
+                }
+                break;
+            case Session::Tn::kIac:
+                s.tn = Session::Tn::kData;
+                s.in_cr = false;
+                if (c == kIac) user_byte(s, static_cast<char>(kIac));
+                else if (c >= kWill) { s.tn_cmd = c; s.tn = Session::Tn::kOpt; }
+                else if (c == kSb) s.tn = Session::Tn::kSb;
+                else if (c == kIp) user_byte(s, 0x03);
+                else if (c == kEc) user_byte(s, 0x7F);
+                else if (c == kEl) user_byte(s, 0x15);
+                else if (c == kAyt) (void)s.to_net.append("\r\n[yes]\r\n");
+                break;
+            case Session::Tn::kOpt:
+                s.tn = Session::Tn::kData;
+                negotiate(s, s.tn_cmd, c);
+                break;
+            case Session::Tn::kSb:
+                if (c == kIac) s.tn = Session::Tn::kSbIac;
+                break;
+            case Session::Tn::kSbIac:
+                s.tn = (c == kSe) ? Session::Tn::kData : Session::Tn::kSb;
+                break;
+            }
         }
     }
 
-    close(l_fd);
-    close(l_clone);
-    close(pty_s);
-    close(pty_m);
-    close(pty_ctl);
-    return 0;
+    // We offer WILL ECHO and WILL SGA; other options are refused, and replies are only sent on change.
+    static void negotiate(Session& s, uint8_t cmd, uint8_t opt) {
+        const bool ours = opt == kOptEcho || opt == kOptSga;
+        bool& refused = (opt == kOptEcho) ? s.echo_refused : s.sga_refused;
+        uint8_t reply = 0;
+        if (cmd == kDo && !ours) reply = kWont;
+        else if (cmd == kDo && refused) { refused = false; reply = kWill; }
+        else if (cmd == kDont && ours && !refused) { refused = true; reply = kWont; }
+        else if (cmd == kWill) reply = kDont;
+        if (!reply) return;
+        const char r[3] = {static_cast<char>(kIac), static_cast<char>(reply), static_cast<char>(opt)};
+        (void)s.to_net.append(r, 3);
+    }
+
+    void user_byte(Session& s, char c) {
+        if (s.state == Session::State::kShell) {
+            (void)s.to_pty.push(c);
+            return;
+        }
+        if (s.state != Session::State::kLogin) return;
+        if (c == '\r') {
+            check_password(s);
+        } else if (c == 0x7F || c == '\b') {
+            if (s.line_len) --s.line_len;
+        } else if (c == 0x15) {
+            s.line_len = 0;
+        } else if (c == 0x03 || c == 0x04) {
+            (void)s.to_net.append("\r\n");
+            finish(s);
+        } else if (static_cast<uint8_t>(c) >= 0x20 && s.line_len + 1 < sizeof(s.line)) {
+            s.line[s.line_len++] = c;
+        }
+    }
+
+    // Compare without an early exit so the reply time does not reveal a matching prefix.
+    bool password_ok(const char* in, size_t n) const {
+        const size_t m = password_.size();
+        uint32_t diff = static_cast<uint32_t>(n ^ m);
+        for (size_t i = 0; i < sizeof(Session::line); ++i) {
+            const uint8_t a = (i < n) ? static_cast<uint8_t>(in[i]) : 0u;
+            const uint8_t b = (i < m) ? static_cast<uint8_t>(password_[i]) : 0u;
+            diff |= static_cast<uint32_t>(a ^ b);
+        }
+        return diff == 0;
+    }
+
+    void check_password(Session& s) {
+        const bool ok = password_ok(s.line, s.line_len);
+        for (size_t i = 0; i < sizeof(s.line); ++i) s.line[i] = '\0';
+        s.line_len = 0;
+        (void)s.to_net.append("\r\n");
+        if (ok) {
+            start_shell(s);
+            return;
+        }
+        ++s.tries;
+        log_peer("[rshd] login failed from ", s, "\n");
+        (void)s.to_net.append("Login incorrect\r\n");
+        if (s.tries >= kMaxTries) {
+            finish(s);
+            return;
+        }
+        s.state = Session::State::kHold;
+        s.deadline = now() + kFailDelay;
+    }
+
+    void start_shell(Session& s) {
+        const int32_t cfd = open("/dev/pts/ptmx", abi::kOpenRead | abi::kOpenWrite);
+        char st[64], path[48], args[64];
+        if (cfd < 0 || shm_read(cfd, st, sizeof(st) - 1) <= 0 || !prefix(st, "pty=")) {
+            if (cfd >= 0) usr::close(ring_, cfd);
+            fail_session(s, "no pseudo-terminal available");
+            return;
+        }
+        s.pty = parse_u32(st + 4);
+        (void)io_write(cfd, "echoon", 6);
+        make_path(path, "/dev/pts/", s.pty, "master");
+        s.master_fd = open(path, abi::kOpenRead | abi::kOpenWrite);
+        usr::close(ring_, cfd);
+        if (s.master_fd < 0) {
+            fail_session(s, "cannot open pseudo-terminal");
+            return;
+        }
+        const size_t n = usr::append_str(args, 0, "sh --pty ");
+        make_path(args + n, "/dev/pts/", s.pty, "slave");
+        static constexpr char kSh[] = "sh";
+        // A requested mask of ~0 hands the login shell exactly rshd's own capabilities.
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 2u, 4);
+        sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+        sp.aux[1] = usr::cstr_len(args);
+        const int32_t pid = usr::ring_call(ring_, sp);
+        if (pid < 0) {
+            fail_session(s, "cannot start sh");
+            return;
+        }
+        s.sh_pid = pid;
+        s.state = Session::State::kShell;
+        log_peer("[rshd] login from ", s, "");
+        log_num(" pty=", s.pty, "");
+        log_num(" sh=#", static_cast<uint32_t>(pid), "\n");
+    }
+
+    void fail_session(Session& s, const char* why) {
+        (void)s.to_net.append("rshd: ");
+        (void)s.to_net.append(why);
+        (void)s.to_net.append("\r\n");
+        log("[rshd] ");
+        log(why);
+        log("\n");
+        release_pty(s);
+        finish(s);
+    }
+
+    bool relay_pty(Session& s) {
+        bool busy = false;
+        while (!s.to_pty.empty() && s.state == Session::State::kShell) {
+            const uint32_t n = static_cast<uint32_t>(s.to_pty.size() < kChunk ? s.to_pty.size() : kChunk);
+            for (uint32_t i = 0; i < n; ++i) shm_[kShmWrite + i] = s.to_pty.data()[i];
+            const int32_t r = io(abi::OpCode::kWrite, s.master_fd, kShmWrite, n);
+            if (r <= 0) break; // input queue full, or hung up and about to be reaped
+            s.to_pty.consume(static_cast<size_t>(r));
+            busy = true;
+        }
+        if (s.to_net.size() >= kBacklog) return busy;
+        const int32_t r = io(abi::OpCode::kRead, s.master_fd, kShmRead, kChunk);
+        s.pty_idle = r <= 0;
+        if (r <= 0) return busy;
+        // Network virtual terminal output: bare LF becomes CR LF and IAC is doubled.
+        const char* p = shm_ + kShmRead;
+        for (int32_t i = 0; i < r; ++i) {
+            const char c = p[i];
+            if (c == '\n' && !s.out_cr) (void)s.to_net.push('\r');
+            if (static_cast<uint8_t>(c) == kIac) (void)s.to_net.push(static_cast<char>(kIac));
+            (void)s.to_net.push(c);
+            s.out_cr = c == '\r';
+        }
+        return true;
+    }
+
+    // Returns false once the peer is gone; a full send window just leaves data queued.
+    bool flush_net(Session& s, bool& busy) {
+        while (!s.to_net.empty()) {
+            const uint32_t n = static_cast<uint32_t>(s.to_net.size() < 2048u ? s.to_net.size() : 2048u);
+            for (uint32_t i = 0; i < n; ++i) shm_[kShmWrite + i] = s.to_net.data()[i];
+            const int32_t r = io(abi::OpCode::kWrite, s.data_fd, kShmWrite, n);
+            if (r == 0 || r == abi::kErrAgain) return true;
+            if (r < 0) return false;
+            s.to_net.consume(static_cast<size_t>(r));
+            busy = true;
+        }
+        return true;
+    }
+
+    void reap(Session& s) {
+        if (s.sh_pid < 0) return;
+        const int32_t w = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(s.sh_pid),
+                                                              0, 0, 1u, 5));
+        if (w == abi::kErrAgain) return;
+        s.exit_code = w;
+        s.sh_pid = -1;
+        if (s.state == Session::State::kShell) {
+            s.state = Session::State::kDrain;
+            s.deadline = now() + kFlushTimeout;
+        }
+    }
+
+    // TCP peer vanished: hang up the PTY so sh and its foreground job see SIGHUP and EOF.
+    void client_gone(Session& s) {
+        if (s.data_fd < 0) return;
+        log_peer("[rshd] connection closed by ", s, "\n");
+        s.to_net.reset();
+        close_conn(s);
+        if (s.sh_pid >= 0) hangup(s);
+        else release_pty(s);
+    }
+
+    void hangup(Session& s) {
+        pty_ctl(s, "hangup");
+        usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(s.sh_pid), 0, 0, abi::kSigHup, 6));
+        s.state = Session::State::kReap;
+        s.deadline = now() + kHupGrace;
+    }
+
+    // Orderly end: the pending output is flushed by step() before the connection closes.
+    void finish(Session& s) {
+        s.state = Session::State::kFlush;
+        s.deadline = now() + kFlushTimeout;
+    }
+
+    void release_pty(Session& s) {
+        if (s.master_fd >= 0) {
+            pty_ctl(s, "free");
+            usr::close(ring_, s.master_fd);
+            s.master_fd = -1;
+        }
+        if (s.sh_pid < 0 && s.data_fd < 0) s.state = Session::State::kDone;
+    }
+
+    void close_conn(Session& s) {
+        if (s.data_fd < 0) return;
+        // Drop the data fd before "close" so a reused conn slot never sees a stale kClose.
+        usr::close(ring_, s.data_fd);
+        s.data_fd = -1;
+        (void)ctl(s.conn, "close", 5);
+    }
+
+    void pty_ctl(const Session& s, const char* cmd) {
+        if (s.master_fd < 0) return;
+        char path[48];
+        make_path(path, "/dev/pts/", s.pty, "ctl");
+        const int32_t fd = open(path, abi::kOpenWrite);
+        if (fd < 0) return;
+        (void)io_write(fd, cmd, usr::cstr_len(cmd));
+        usr::close(ring_, fd);
+    }
+
+    int32_t ctl(uint32_t cid, const char* cmd, size_t n) {
+        char path[48];
+        make_path(path, "/net/tcp/", cid, "ctl");
+        const int32_t fd = open(path, abi::kOpenWrite);
+        if (fd < 0) return fd;
+        const int32_t r = io_write(fd, cmd, n);
+        usr::close(ring_, fd);
+        return r;
+    }
+
+    int32_t io_write(int32_t fd, const char* src, size_t n) {
+        if (n > 4096u - kShmWrite) n = 4096u - kShmWrite;
+        for (size_t i = 0; i < n; ++i) shm_[kShmWrite + i] = src[i];
+        return io(abi::OpCode::kWrite, fd, kShmWrite, static_cast<uint32_t>(n));
+    }
+
+    // A service open answers kErrAgain while its server is busy with the request.
+    int32_t open(const char* path, uint32_t flags) {
+        int32_t r = abi::kErrAgain;
+        for (int i = 0; i < 2000 && r == abi::kErrAgain; ++i) {
+            r = usr::p9_open(ring_, path, flags);
+            if (r == abi::kErrAgain) usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 9));
+        }
+        return r;
+    }
+
+    // Synchronous SHM read or write that reports the server's exact status.
+    int32_t io(abi::OpCode op, int32_t fd, uint32_t off, uint32_t len) {
+        abi::Sqe sq = usr::make_sqe(op, static_cast<uint32_t>(fd), 0, len, 0, 7);
+        sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        sq.aux[0] = static_cast<uint32_t>(shm_id_);
+        sq.offset = off;
+        return usr::ring_call(ring_, sq);
+    }
+
+    int32_t shm_read(int32_t fd, char* out, size_t cap) {
+        const int32_t r = io(abi::OpCode::kRead, fd, kShmRead, static_cast<uint32_t>(cap));
+        cstr_ncopy(out, cap + 1, shm_ + kShmRead, (r > 0) ? static_cast<size_t>(r) : 0u);
+        return r;
+    }
+
+    int32_t read_file(const char* path, char* out, size_t cap) {
+        out[0] = '\0';
+        const int32_t fd = open(path, abi::kOpenRead);
+        if (fd < 0) return fd;
+        int32_t r = shm_read(fd, out, cap - 1);
+        for (int i = 0; i < 200 && r == abi::kErrAgain; ++i) {
+            sleep_ms(10);
+            r = shm_read(fd, out, cap - 1);
+        }
+        usr::close(ring_, fd);
+        return (r > 0) ? sanitize(out) : r;
+    }
+
+    // Kernel-served /proc files accept a plain buffer read.
+    int32_t read_kernel_file(const char* path, char* out, size_t cap) {
+        out[0] = '\0';
+        const int32_t fd = open(path, abi::kOpenRead);
+        if (fd < 0) return fd;
+        const int32_t r = usr::p9_read(ring_, fd, out, cap - 1);
+        usr::close(ring_, fd);
+        out[(r > 0) ? static_cast<size_t>(r) : 0u] = '\0';
+        return sanitize(out);
+    }
+
+    // Single line: trailing whitespace dropped, control characters become spaces.
+    static int32_t sanitize(char* s) {
+        size_t n = usr::cstr_len(s);
+        while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ')) s[--n] = '\0';
+        for (size_t i = 0; i < n; ++i) if (static_cast<uint8_t>(s[i]) < 0x20) s[i] = ' ';
+        return static_cast<int32_t>(n);
+    }
+
+    uint64_t now() {
+        uint64_t t = 0;
+        if (ticks_fd_ >= 0) (void)usr::p9_read(ring_, ticks_fd_, &t, sizeof(t));
+        return t;
+    }
+
+    void sleep_ms(uint32_t ms) {
+        for (int i = 0; i < 64; ++i) {
+            if (usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 8)) != abi::kErrAgain) return;
+        }
+    }
+
+    void log(const char* msg) {
+        if (log_fd_ >= 0) (void)usr::write(ring_, log_fd_, msg, usr::cstr_len(msg));
+    }
+
+    void log_num(const char* a, uint32_t v, const char* b) {
+        char line[96];
+        size_t n = cstr_ncopy(line, 48, a, usr::cstr_len(a));
+        n = usr::append_uint(line, n, v);
+        cstr_ncopy(line + n, sizeof(line) - n, b, usr::cstr_len(b));
+        log(line);
+    }
+
+    void log_peer(const char* a, const Session& s, const char* b) {
+        char line[96];
+        size_t n = cstr_ncopy(line, 40, a, usr::cstr_len(a));
+        n += cstr_ncopy(line + n, sizeof(line) - n, s.peer, sizeof(s.peer));
+        cstr_ncopy(line + n, sizeof(line) - n, b, usr::cstr_len(b));
+        log(line);
+    }
+
+    abi::IoRing& ring_;
+    int32_t log_fd_ = -1, ticks_fd_ = -1, clone_fd_ = -1, listen_fd_ = -1, shm_id_ = -1;
+    char* shm_ = nullptr;
+    uint16_t port_ = kDefaultPort;
+    bool once_ = false;
+    gpu::Vec<char> password_;
+    Bytes banner_;
+    bool banner_ok_ = false;
+    gpu::Vec<Session*> sessions_;
+};
+
+} // namespace
+
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    Rshd rshd(ring);
+    const int rc = rshd.run();
+    usr::queue_exit(ring, static_cast<uint32_t>(rc));
+    abi::sys_ring_enter(&ring, 0);
+    for (;;) {}
 }
