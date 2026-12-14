@@ -635,8 +635,9 @@ void wait_for_interrupt() {
 
 extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
     const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
-    if (g_current_task[cpu] && (kind == 0 || kind == 1)) *g_current_task[cpu] = *frame;
-    TrapFrame* caller = (kind == 0 || kind == 1) ? g_current_task[cpu] : nullptr;
+    const bool from_user = (kind == 0 || kind == 1) && ((frame->spsr_el1 & 0xFu) == 0);
+    if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
+    TrapFrame* caller = from_user ? g_current_task[cpu] : nullptr;
 
     if (kind == 1 || kind == 3) {
         const uint32_t iar = mmio_read32(kGiccIar), irq = iar & 0x3FFu;
@@ -675,7 +676,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
         return;
     }
 
-    if (kind != 0) halt();
+    if (!from_user || kind != 0) halt();
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(esr, frame->elr_el1, far);

@@ -2054,7 +2054,6 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
-                (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk)) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
@@ -2062,6 +2061,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
                      (t->caps & kCapBlk) != 0);
                 if (!dev_allowed) return abi::kErrPerm;
+                if (is_bind && d.owner_pid != 0 && d.owner_pid != t->id && (t->caps & abi::kCapSuper) == 0) {
+                    return abi::kErrPerm;
+                }
                 if (is_unbind) {
                     d.driver[0] = '\0';
                     d.owner_pid = 0;
@@ -4664,6 +4666,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         const hal::PhysAddr stack_pa = g_pmm.alloc_page();
         if (stack_pa == 0) {
             g_hal->aspace_destroy(aspace);
+            for (size_t i = 0; i < elf.page_count; ++i) g_pmm.free_page(elf.pages[i]);
             return abi::kErrNoMem;
         }
         g_hal->phys_zero(stack_pa, g_boot->page_size);
@@ -4685,6 +4688,9 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         g_xcore_spawn_task = Task{};
         g_xcore_spawn_task.aspace = aspace;
         g_xcore_spawn_task.id = new_id;
+        g_xcore_spawn_task.parent_tid = caller->id;
+        g_xcore_spawn_task.uid = caller->uid;
+        g_xcore_spawn_task.gid = caller->gid;
         g_xcore_spawn_task.caps = child_caps;
         g_xcore_spawn_task.is_server = false;
         g_xcore_spawn_task.state = TaskState::kRunnable;
@@ -5570,10 +5576,12 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
             const bool is_shared = (v.flags & kPageFlagShared) != 0;
             const bool is_cow = !is_shared && ((v.flags & kPageFlagCow) != 0);
             const uint32_t hw_flags = is_cow ? (map_flags & ~hal::kMapWrite) : map_flags;
+            bool any_pg_cow = is_cow;
             for (hal::VirtAddr va = lo; va < hi; va += page_sz) {
                 hal::PhysAddr pa = 0;
                 if (g_hal->aspace_query_page(t->aspace, va, &pa, nullptr) && pa != 0) {
                     const bool pg_cow = is_cow || (!is_shared && g_pmm.ref_count(pa) > 1);
+                    if (pg_cow) any_pg_cow = true;
                     const uint32_t pflags = pg_cow ? (map_flags & ~hal::kMapWrite) : hw_flags;
                     if (!g_hal->aspace_map_page(t->aspace, va, pa, pflags)) return abi::kErrInval;
                 }
@@ -5583,7 +5591,7 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
                 uint8_t nf = static_cast<uint8_t>(map_flags);
                 if (is_shared) nf |= kPageFlagShared;
                 if (v.flags & kPageFlagLazy) nf |= kPageFlagLazy;
-                if (is_cow && (map_flags & hal::kMapWrite) != 0) nf |= kPageFlagCow;
+                if (any_pg_cow && (map_flags & hal::kMapWrite) != 0) nf |= kPageFlagCow;
                 v.flags = nf;
             }
         }
@@ -6902,7 +6910,8 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         Task* forked_child = nullptr;
         uint32_t fork_cq_idx = 0;
         const uint32_t sq_tail_snap = k_ring->sq_tail;
-        while (k_ring->sq_head != sq_tail_snap && processed < abi::kRingCapacity && !should_resched) {
+        while (k_ring->sq_head != sq_tail_snap && processed < abi::kRingCapacity && !should_resched &&
+               static_cast<uint32_t>(k_ring->cq_tail - k_ring->cq_head) < abi::kRingCapacity) {
             const uint32_t avail = static_cast<uint32_t>(sq_tail_snap - k_ring->sq_head);
             // Skip speculative copies for Reply+Recv and other unlinked SQEs.
             // The batch parser still validates the private snapshot below.
@@ -7011,7 +7020,8 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     Task* forked_child = nullptr;
     uint32_t fork_local_idx = 0;
 
-    for (uint32_t i = 0; i < pending && !should_resched; ++i) {
+    for (uint32_t i = 0; i < pending && !should_resched &&
+         static_cast<uint32_t>(ring.cq_tail - ring.cq_head) + processed < abi::kRingCapacity; ++i) {
         if (pending - i >= 2u || t->batch_ready) {
             uint32_t bn = 0;
             int32_t bres[Task::kMaxIpcBatch];
@@ -7104,7 +7114,15 @@ void c1_drain_ic_ring() {
             continue;
         }
         if (msg.kind == 6) { // kSpawnTask dynamically on Core 1
-            const size_t slot = (g_c1.current_idx == 2) ? 3 : 2;
+            size_t slot = (g_c1.current_idx == 2) ? 3 : 2;
+            for (size_t s = 2; s < 4; ++s) {
+                if (s != g_c1.current_idx &&
+                    (s >= g_c1.task_count || g_c1.tasks[s].state == TaskState::kUnused ||
+                     g_c1.tasks[s].state == TaskState::kExited)) {
+                    slot = s;
+                    break;
+                }
+            }
             if (g_c1.task_count <= slot) g_c1.task_count = slot + 1;
             g_c1.tasks[slot] = g_xcore_spawn_task;
             g_c1.tasks[slot].state = TaskState::kRunnable;
