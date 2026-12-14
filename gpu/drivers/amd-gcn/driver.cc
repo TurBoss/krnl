@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/drm.h"
+#include "drivers/amd-gcn/gcn_internal.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/pm4.h"
@@ -23,305 +24,7 @@
 // BAR5 (CIK/VI) or BAR2 (SI) = 256 KiB MMIO register aperture.
 
 namespace fb {
-namespace {
-
-// --- GCN Architecture Generation ---
-enum class GcnGen : uint8_t {
-    kSi  = 0, // GFX6: Southern Islands (DCE6)
-    kCik = 1, // GFX7: Sea Islands / CIK (DCE8) - Bonaire, Hawaii, Kabini, Kaveri, Mullins
-    kVi  = 2, // GFX8: Volcanic Islands / VI (DCE10-11) - Tonga, Fiji, Polaris, Carrizo, Stoney
-};
-
-// --- MMIO Register Byte Offsets (BAR5 on CIK/VI, BAR2 on SI) ---
-// VGA / MC / HDP / SRBM
-constexpr uintptr_t kRegVgaRenderControl        = 0x0300;
-constexpr uintptr_t kRegVgaHdpControl           = 0x0328;
-constexpr uintptr_t kRegD1VgaControl            = 0x0330;
-constexpr uintptr_t kRegMcVmFbLocation          = 0x2024;
-constexpr uintptr_t kRegMcVmSysAperLow          = 0x2034; // mmMC_VM_SYSTEM_APERTURE_LOW_ADDR = 0x080D * 4
-constexpr uintptr_t kRegMcVmSysAperHigh         = 0x2038; // mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR = 0x080E * 4
-constexpr uintptr_t kRegMcVmSysAperDefault      = 0x203C; // mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR = 0x080F * 4
-constexpr uintptr_t kRegHdpNonsurfaceBase       = 0x2C04;
-constexpr uintptr_t kRegHdpMemCoherencyFlush    = 0x5480;
-constexpr uintptr_t kRegHdpRegCoherencyFlush    = 0x54A0;
-
-// DCE6 / DCE8 / DCE10-11 DDC GPIO Bit-Bang Registers (DDC1..DDC4, stride 0x10)
-constexpr uintptr_t kRegDcGpioDdc1Mask          = 0x64B0;
-constexpr uintptr_t kRegDcGpioDdc1A             = 0x64B4;
-constexpr uintptr_t kRegDcGpioDdc1En            = 0x64B8;
-constexpr uintptr_t kRegDcGpioDdc1Y             = 0x64BC;
-constexpr uintptr_t kDdcPortStride              = 0x0010;
-constexpr uint32_t  kDdcClkBit                  = 1u << 0;
-constexpr uint32_t  kDdcDataBit                 = 1u << 8;
-
-// DCE6 / DCE8 / DCE10-11 Display Engine (CRTC0 base; CRTC0..5 stride = 0x0C00)
-constexpr uintptr_t kDcePipeStride              = 0x0C00;
-constexpr uint32_t  kMaxDcePipes                = 6u;
-
-constexpr uintptr_t kRegGrphEnable              = 0x6800;
-constexpr uintptr_t kRegGrphControl             = 0x6804;
-constexpr uintptr_t kRegGrphSwapCntl            = 0x680C;
-constexpr uintptr_t kRegGrphPrimaryAddr         = 0x6810;
-constexpr uintptr_t kRegGrphSecondaryAddr       = 0x6814;
-constexpr uintptr_t kRegGrphPitch               = 0x6818;
-constexpr uintptr_t kRegGrphPrimaryAddrHi       = 0x681C;
-constexpr uintptr_t kRegGrphSecondaryAddrHi     = 0x6820;
-constexpr uintptr_t kRegGrphSurfOffX            = 0x6824;
-constexpr uintptr_t kRegGrphSurfOffY            = 0x6828;
-constexpr uintptr_t kRegGrphXStart              = 0x682C;
-constexpr uintptr_t kRegGrphYStart              = 0x6830;
-constexpr uintptr_t kRegGrphXEnd                = 0x6834;
-constexpr uintptr_t kRegGrphYEnd                = 0x6838;
-constexpr uintptr_t kRegGrphUpdate              = 0x6844;
-constexpr uintptr_t kRegGrphFlipControl         = 0x6848;
-
-constexpr uintptr_t kRegCurControl              = 0x6998;
-constexpr uintptr_t kRegCurSurfaceAddr          = 0x699C;
-constexpr uintptr_t kRegCurSize                 = 0x69A0;
-constexpr uintptr_t kRegCurSurfaceAddrHi        = 0x69A4;
-constexpr uintptr_t kRegCurPosition             = 0x69A8;
-constexpr uintptr_t kRegCurHotSpot              = 0x69AC;
-constexpr uintptr_t kRegCurUpdate               = 0x69B4;
-
-constexpr uintptr_t kRegDesktopHeight           = 0x6B04;
-constexpr uintptr_t kRegViewportStart           = 0x6D70;
-constexpr uintptr_t kRegViewportSize            = 0x6D74;
-
-constexpr uintptr_t kRegCrtcHTotal              = 0x6E00;
-constexpr uintptr_t kRegCrtcHBlankStartEnd      = 0x6E04;
-constexpr uintptr_t kRegCrtcHSyncA              = 0x6E08;
-constexpr uintptr_t kRegCrtcHSyncACntl          = 0x6E0C;
-constexpr uintptr_t kRegCrtcVTotal              = 0x6E20;
-constexpr uintptr_t kRegCrtcVBlankStartEnd      = 0x6E24;
-constexpr uintptr_t kRegCrtcVSyncA              = 0x6E28;
-constexpr uintptr_t kRegCrtcVSyncACntl          = 0x6E2C;
-constexpr uintptr_t kRegCrtcControl             = 0x6E80;
-constexpr uintptr_t kRegCrtcBlankControl        = 0x6E84;
-constexpr uintptr_t kRegCrtcInterlaceCntl       = 0x6E88;
-constexpr uintptr_t kRegCrtcStatus              = 0x6E9C;
-constexpr uintptr_t kRegCrtcStatusPosition      = 0x6EA0;
-constexpr uintptr_t kRegCrtcUpdateLock          = 0x6ED4;
-constexpr uintptr_t kRegCrtcMasterUpdateLock    = 0x6EF4;
-
-// GRBM & Command Processor (CP)
-constexpr uintptr_t kRegGrbmStatus              = 0x8010;
-constexpr uintptr_t kRegGrbmSoftReset           = 0x8020; // mmGRBM_SOFT_RESET = 0x2008 * 4
-constexpr uintptr_t kRegCpStat                  = 0x8680; // mmCP_STAT = 0x21A0 * 4
-constexpr uintptr_t kRegSiCpMeCntl              = 0x86D8;
-constexpr uintptr_t kRegCpRb0Rptr               = 0x8700;
-constexpr uintptr_t kRegCpRb0Base               = 0xC100;
-constexpr uintptr_t kRegCpRb0Cntl               = 0xC104;
-constexpr uintptr_t kRegCpRb0RptrAddr           = 0xC10C;
-constexpr uintptr_t kRegCpRb0RptrAddrHi         = 0xC110;
-constexpr uintptr_t kRegCpRb0Wptr               = 0xC114;
-constexpr uintptr_t kRegCpRbVmid                = 0xC144;
-constexpr uintptr_t kRegCpPfpUcodeAddr          = 0xC150; // mmCP_PFP_UCODE_ADDR = 0x3054 * 4
-constexpr uintptr_t kRegCpPfpUcodeData          = 0xC154; // mmCP_PFP_UCODE_DATA = 0x3055 * 4
-constexpr uintptr_t kRegCpMeRamRaddr            = 0xC158; // mmCP_ME_RAM_RADDR   = 0x3056 * 4
-constexpr uintptr_t kRegCpMeRamWaddr            = 0xC15C; // mmCP_ME_RAM_WADDR   = 0x3057 * 4
-constexpr uintptr_t kRegCpMeRamData             = 0xC160; // mmCP_ME_RAM_DATA    = 0x3058 * 4
-constexpr uintptr_t kRegCpCeUcodeAddr           = 0xC168; // mmCP_CE_UCODE_ADDR  = 0x305A * 4
-constexpr uintptr_t kRegCpCeUcodeData           = 0xC16C; // mmCP_CE_UCODE_DATA  = 0x305B * 4
-constexpr uintptr_t kRegScratchUmsk             = 0x8500;
-constexpr uintptr_t kRegCpSemWaitTimer          = 0x85BC;
-constexpr uintptr_t kRegCpSemIncompleteTimer    = 0x85C8;
-constexpr uintptr_t kRegCpRbWptrDelay           = 0x8704;
-constexpr uintptr_t kRegCikCpMeCntl             = 0x86D8; // mmCP_ME_CNTL = 0x21B6 * 4 on SI/CIK/VI
-constexpr uintptr_t kRegCpMeqThresholds         = 0xC1E8; // mmCP_MEQ_THRESHOLDS = 0x307A * 4
-constexpr uintptr_t kRegCpDebug                 = 0xC1FC; // mmCP_DEBUG = 0x307F * 4
-
-constexpr uint32_t  kCpHaltMask                 = (1u << 24) | (1u << 26) | (1u << 28); // CE | PFP | ME (0x15000000)
-
-// Config / UConfig Registers
-constexpr uint32_t  kCfgSiVgtPrimitiveType      = 0x08958u;
-constexpr uint32_t  kUcfgCikVgtPrimitiveType    = 0x30908u;
-
-// SH Registers (SET_SH_REG base 0x0B000; LO/HI/RSRC1/RSRC2 are consecutive)
-constexpr uint32_t  kShSpiPgmRsrc3Ps            = 0x0B01Cu; // CIK/VI CU_EN for PS
-constexpr uint32_t  kShSpiPgmLoPs               = 0x0B020u;
-constexpr uint32_t  kShSpiUserDataPs0           = 0x0B030u; // 16 SGPR user data regs (0xB030..0xB06C)
-
-constexpr uint32_t  kShSpiPgmRsrc3Vs            = 0x0B118u; // CIK/VI CU_EN for VS
-constexpr uint32_t  kShSpiPgmLoVs               = 0x0B120u;
-constexpr uint32_t  kShSpiUserDataVs0           = 0x0B130u; // 16 SGPR user data regs (0xB130..0xB16C)
-
-// Context Registers (SET_CONTEXT_REG base 0x28000)
-constexpr uint32_t  kCtxDbRenderControl         = 0x28000u;
-constexpr uint32_t  kCtxDbCountControl          = 0x28004u;
-constexpr uint32_t  kCtxDbDepthView             = 0x28008u;
-constexpr uint32_t  kCtxDbRenderOverride        = 0x2800Cu;
-constexpr uint32_t  kCtxPaScScreenScissorTl     = 0x28030u;
-constexpr uint32_t  kCtxPaScScreenScissorBr     = 0x28034u;
-constexpr uint32_t  kCtxDbZInfo                 = 0x28040u;
-constexpr uint32_t  kCtxDbStencilInfo           = 0x28044u;
-constexpr uint32_t  kCtxDbZReadBase             = 0x28048u;
-constexpr uint32_t  kCtxDbStencilReadBase       = 0x2804Cu;
-constexpr uint32_t  kCtxDbZWriteBase            = 0x28050u;
-constexpr uint32_t  kCtxDbStencilWriteBase      = 0x28054u;
-constexpr uint32_t  kCtxDbDepthSize             = 0x28058u;
-constexpr uint32_t  kCtxDbDepthSlice            = 0x2805Cu;
-
-constexpr uint32_t  kCtxPaScWindowOffset        = 0x28200u;
-constexpr uint32_t  kCtxPaScWindowScissorTl     = 0x28204u;
-constexpr uint32_t  kCtxPaScWindowScissorBr     = 0x28208u;
-constexpr uint32_t  kCtxPaScCliprectRule        = 0x2820Cu;
-constexpr uint32_t  kCtxPaScEdgerule            = 0x28230u;
-constexpr uint32_t  kCtxPaSuHwScreenOffset      = 0x28234u;
-constexpr uint32_t  kCtxCbTargetMask            = 0x28238u;
-constexpr uint32_t  kCtxCbShaderMask            = 0x2823Cu;
-constexpr uint32_t  kCtxPaScGenericScissorTl    = 0x28240u;
-constexpr uint32_t  kCtxPaScGenericScissorBr    = 0x28244u;
-constexpr uint32_t  kCtxPaScVportScissor0Tl     = 0x28250u;
-constexpr uint32_t  kCtxPaScVportScissor0Br     = 0x28254u;
-constexpr uint32_t  kCtxPaScVportZmin0          = 0x282D0u;
-constexpr uint32_t  kCtxPaScVportZmax0          = 0x282D4u;
-
-constexpr uint32_t  kCtxVgtMaxVtxIndx           = 0x28400u;
-constexpr uint32_t  kCtxVgtMinVtxIndx           = 0x28404u;
-constexpr uint32_t  kCtxVgtIndxOffset           = 0x28408u;
-constexpr uint32_t  kCtxDbStencilControl        = 0x2842Cu;
-constexpr uint32_t  kCtxDbStencilRefMask        = 0x28430u;
-constexpr uint32_t  kCtxDbStencilRefMaskBf      = 0x28434u;
-constexpr uint32_t  kCtxPaClVportXscale0        = 0x2843Cu;
-constexpr uint32_t  kCtxPaClVportXoffset0       = 0x28440u;
-constexpr uint32_t  kCtxPaClVportYscale0        = 0x28444u;
-constexpr uint32_t  kCtxPaClVportYoffset0       = 0x28448u;
-constexpr uint32_t  kCtxPaClVportZscale0        = 0x2844Cu;
-constexpr uint32_t  kCtxPaClVportZoffset0       = 0x28450u;
-
-constexpr uint32_t  kCtxSpiPsInputCntl0         = 0x28644u;
-constexpr uint32_t  kCtxSpiVsOutConfig          = 0x286C4u;
-constexpr uint32_t  kCtxSpiPsInputEna           = 0x286CCu;
-constexpr uint32_t  kCtxSpiPsInputAddr          = 0x286D0u;
-constexpr uint32_t  kCtxSpiPsInControl          = 0x286D8u;
-constexpr uint32_t  kCtxSpiBarycCntl            = 0x286E0u;
-constexpr uint32_t  kCtxSpiShaderPosFormat      = 0x2870Cu;
-constexpr uint32_t  kCtxSpiShaderZFormat        = 0x28710u;
-constexpr uint32_t  kCtxSpiShaderColFormat      = 0x28714u;
-constexpr uint32_t  kCtxCbBlend0Control         = 0x28780u;
-constexpr uint32_t  kCtxDbDepthControl          = 0x28800u;
-constexpr uint32_t  kCtxCbColorControl          = 0x28808u;
-constexpr uint32_t  kCtxPaClClipCntl            = 0x28810u;
-constexpr uint32_t  kCtxPaSuScModeCntl          = 0x28814u;
-constexpr uint32_t  kCtxPaClVteCntl             = 0x28818u;
-constexpr uint32_t  kCtxPaSuVtxCntl             = 0x28BE4u;
-
-constexpr uint32_t  kCtxDbEqaa                  = 0x28804u;
-constexpr uint32_t  kCtxDbShaderControl         = 0x2880Cu;
-constexpr uint32_t  kCtxPaClVsOutCntl           = 0x2881Cu;
-constexpr uint32_t  kCtxPaScModeCntl0           = 0x28A48u;
-constexpr uint32_t  kCtxPaScModeCntl1           = 0x28A4Cu;
-constexpr uint32_t  kCtxVgtPrimitiveIdEn        = 0x28A84u;
-constexpr uint32_t  kCtxVgtShaderStagesEn       = 0x28B54u;
-constexpr uint32_t  kCtxPaScAaConfig            = 0x28BE0u;
-constexpr uint32_t  kCtxPaScAaMaskX0Y0X1Y0      = 0x28C38u;
-constexpr uint32_t  kCtxPaScAaMaskX0Y1X1Y1      = 0x28C3Cu;
-constexpr uint32_t  kCtxVgtVertexReuseBlockCntl = 0x28C58u;
-constexpr uint32_t  kCtxVgtOutDeallocCntl       = 0x28C5Cu;
-constexpr uint32_t  kCtxCbColor0Base            = 0x28C60u;
-constexpr uint32_t  kCtxCbColor0Pitch           = 0x28C64u;
-constexpr uint32_t  kCtxCbColor0Slice           = 0x28C68u;
-constexpr uint32_t  kCtxCbColor0View            = 0x28C6Cu;
-constexpr uint32_t  kCtxCbColor0Info            = 0x28C70u;
-constexpr uint32_t  kCtxCbColor0Attrib          = 0x28C74u;
-
-// Coherency bits for SURFACE_SYNC / ACQUIRE_MEM
-constexpr uint32_t  kCoherTcActionEna           = 1u << 23;
-constexpr uint32_t  kCoherTcl1ActionEna         = 1u << 22;
-constexpr uint32_t  kCoherCbActionEna           = 1u << 25;
-constexpr uint32_t  kCoherDbActionEna           = 1u << 26;
-constexpr uint32_t  kCoherShKcActionEna         = 1u << 27;
-constexpr uint32_t  kCoherShIcActionEna         = 1u << 29;
-constexpr uint32_t  kCoherCb0DestBaseEna        = 1u << 6;
-constexpr uint32_t  kCoherDbDestBaseEna         = 1u << 14;
-constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1ActionEna |
-                                                  kCoherCbActionEna | kCoherDbActionEna |
-                                                  kCoherShKcActionEna | kCoherShIcActionEna |
-                                                  kCoherCb0DestBaseEna | kCoherDbDestBaseEna;
-
-// EOP Event Types
-constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
-constexpr uint32_t  kEventIdxEop                = 5u;
-constexpr uint32_t  kPm4WriteData               = 0x37u;
-
-// VGT Primitive Types
-constexpr uint32_t  kVgtPrimTriList             = 4u;
-
-// GCN CB / Texture / Buffer Data Formats
-constexpr uint32_t  kGcnCbFmt8_8_8_8            = 10u; // COLOR_8_8_8_8
-constexpr uint32_t  kGcnImgFmt8_8_8_8           = 10u; // IMG_DATA_FORMAT_8_8_8_8
-constexpr uint32_t  kGcnImgFmt5_6_5             = 16u; // IMG_DATA_FORMAT_5_6_5
-constexpr uint32_t  kGcnImgFmt1_5_5_5           = 17u; // IMG_DATA_FORMAT_1_5_5_5
-constexpr uint32_t  kGcnImgFmt4_4_4_4           = 19u; // IMG_DATA_FORMAT_4_4_4_4
-constexpr uint32_t  kGcnImgNumUnorm             = 0u;  // IMG_NUM_FORMAT_UNORM
-constexpr uint32_t  kGcnBufFmt32_32_32_32       = 14u; // BUF_DATA_FORMAT_32_32_32_32
-constexpr uint32_t  kGcnBufNumFloat             = 7u;  // BUF_NUM_FORMAT_FLOAT
-constexpr uint32_t  kGcnDepthFmt16              = 1u;  // Z_16
-
-// Compare / Blend / Stencil enums (matching GCN hardware encodings)
-constexpr uint32_t  kGcnCmpNever                = 0u;
-constexpr uint32_t  kGcnCmpLess                 = 1u;
-constexpr uint32_t  kGcnCmpEqual                = 2u;
-constexpr uint32_t  kGcnCmpLEqual               = 3u;
-constexpr uint32_t  kGcnCmpGreater              = 4u;
-constexpr uint32_t  kGcnCmpNotEqual             = 5u;
-constexpr uint32_t  kGcnCmpGEqual               = 6u;
-constexpr uint32_t  kGcnCmpAlways               = 7u;
-
-constexpr uint32_t  kGcnBlendZero               = 0u;
-constexpr uint32_t  kGcnBlendOne                = 1u;
-constexpr uint32_t  kGcnBlendSrcColor           = 2u;
-constexpr uint32_t  kGcnBlendOneMinusSrcCol     = 3u;
-constexpr uint32_t  kGcnBlendSrcAlpha           = 4u;
-constexpr uint32_t  kGcnBlendOneMinusSrcA       = 5u;
-constexpr uint32_t  kGcnBlendDstAlpha           = 6u;
-constexpr uint32_t  kGcnBlendOneMinusDstA       = 7u;
-constexpr uint32_t  kGcnBlendDstColor           = 8u;
-constexpr uint32_t  kGcnBlendOneMinusDstCol     = 9u;
-
-constexpr uint32_t  kGcnStencilKeep             = 0u;
-constexpr uint32_t  kGcnStencilZero             = 1u;
-constexpr uint32_t  kGcnStencilReplace          = 3u; // STENCIL_REPLACE_TEST (2 = STENCIL_ONES)
-constexpr uint32_t  kGcnStencilIncrClamp        = 5u; // STENCIL_ADD_CLAMP
-constexpr uint32_t  kGcnStencilDecrClamp        = 6u; // STENCIL_SUB_CLAMP
-constexpr uint32_t  kGcnStencilInvert           = 7u; // STENCIL_INVERT
-constexpr uint32_t  kGcnStencilIncrWrap         = 8u; // STENCIL_ADD_WRAP
-constexpr uint32_t  kGcnStencilDecrWrap         = 9u; // STENCIL_SUB_WRAP
-
-// --- VRAM Reserved Tail Layout (top 384 KiB fixed + dynamically sized VB pool below it) ---
-// [vb_vram_off .. tail_base): Dynamic Vertex Buffer Pool (128 KiB .. 4 MiB, scaled with BAR0)
-// [tail_base + 0x00000 .. +0x20000): 128 KiB GCN ISA Shader Pool (256-byte aligned)
-// [tail_base + 0x20000 .. +0x40000): 128 KiB Mono 1bpp Scratch Texture Buffer
-// [tail_base + 0x40000 .. +0x48000):  32 KiB CP PM4 Ring Buffer (8192 dwords)
-// [tail_base + 0x48000 .. +0x4C000):  16 KiB 64x64 ARGB8888 HW Cursor Surface
-// [tail_base + 0x4C000 .. +0x50000):  16 KiB Fallback WB/Fence Scratch Page
-constexpr uint32_t  kTailFixedBytes             = 384u * 1024u;
-constexpr uint32_t  kShaderPoolOffRel           = 0x00000u;
-constexpr uint32_t  kMonoScratchRel             = 0x20000u;
-constexpr uint32_t  kMonoScratchBytes           = 128u * 1024u;
-constexpr uint32_t  kRingOffRel                 = 0x40000u;
-constexpr uint32_t  kRingBytes                  = 32u * 1024u;
-constexpr uint32_t  kRingDwords                 = kRingBytes >> 2;
-constexpr uint32_t  kRingMaskDw                 = kRingDwords - 1u;
-constexpr uint32_t  kCursorOffRel               = 0x48000u;
-constexpr uint32_t  kWbFallbackRel              = 0x4C000u;
-
-// Shader Pool Offsets (256-byte aligned for SPI_SHADER_PGM_LO_*)
-constexpr uint32_t  kShVsGouraud                = 0x0000u;
-constexpr uint32_t  kShVsTex1                   = 0x0400u;
-constexpr uint32_t  kShVsTex2                   = 0x0800u;
-constexpr uint32_t  kShPsSolid                  = 0x0C00u;
-constexpr uint32_t  kShPsBlit2d                 = 0x1000u;
-constexpr uint32_t  kShPsTgsiBase               = 0x2000u; // 16 x 2 KiB compiled TGSI PS
-constexpr uint32_t  kShPsTgsiStride             = 0x0800u;
-constexpr size_t    kMaxGcnShaders              = 16u;
-constexpr uint32_t  kShPsDynBase                = 0xA000u; // 64 x 1 KiB cached dynamic 3D PS (0xA000..0x1A000)
-constexpr uint32_t  kShPsDynStride              = 0x0400u;
-constexpr size_t    kMaxDynPsCache              = 64u;
-
-// CP writeback & EOP fence indices (in VRAM tail scratch)
-constexpr uint32_t  kWbRptrIdx                  = 0u;
-constexpr uint32_t  kWbFenceIdx                 = 16u;
+namespace gcn {
 
 uintptr_t gcn_dma_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
@@ -332,106 +35,6 @@ uintptr_t gcn_dma_va_base() {
     return 0x102C0000U;
 #endif
 }
-
-struct GcnDev {
-    FbDev        base{};
-    uintptr_t    mmio = 0;
-    abi::IoRing* ring = nullptr;
-    GcnGen       gen = GcnGen::kCik;
-    uint16_t     device_id = 0;
-    uint8_t      irq = 0;
-    bool         irq_claimed = false;
-
-    // Active DCE CRTC pipe byte offset (0, 0x0C00, 0x1800, ...)
-    uintptr_t    crtc_off = 0;
-    // GPU MC VRAM base address (from MC_VM_FB_LOCATION)
-    uint64_t     vram_mc_base = 0;
-
-    // Reserved VRAM tail offsets & CPU VAs
-    uint32_t     vb_vram_off = 0;
-    uint32_t     vb_pool_bytes = 128u * 1024u;
-    uint32_t     last_z_clear_off = 0xFFFFFFFFu;
-    uint32_t     last_z_clear_h = 0u;
-    uintptr_t    vb_va = 0;
-    uint32_t     vb_write_off = 0;
-    uint32_t     shader_vram_off = 0;
-    uintptr_t    shader_va = 0;
-    uint32_t     mono_vram_off = 0;
-    uintptr_t    mono_va = 0;
-    uint32_t     ring_vram_off = 0;
-    uintptr_t    ring_va = 0;
-    uint32_t     cursor_vram_off = 0;
-    uintptr_t    cursor_va = 0;
-
-    // CP Writeback & Fence buffer (DMA or fallback VRAM)
-    uintptr_t    wb_va = 0;
-    uint64_t     wb_mc = 0;
-
-    // CP Ring state
-    uint32_t     ring_wptr = 0; // dword index
-    uint32_t     ring_committed_wptr = 0; // last wptr written to CP_RB0_WPTR
-    uint32_t     fence_seq = 0;
-    uint32_t     reset_count = 0;
-    bool         ring_ready = false;
-    bool         shaders_inited = false;
-    bool         pipeline_inited = false;
-
-    // Cursor state
-    int32_t      cur_x = 0;
-    int32_t      cur_y = 0;
-    uint32_t     cur_hot_x = 0;
-    uint32_t     cur_hot_y = 0;
-    bool         cur_visible = false;
-
-    // 3D pipeline state
-    uint32_t     state_flags = 0;
-    uint32_t     sc_x = 0, sc_y = 0, sc_w = 0, sc_h = 0;
-    uint32_t     alpha_func = 4u;
-    uint8_t      alpha_ref = 128u;
-    bool         fog_enabled = false;
-    uint32_t     fog_rgb = 0;
-    uint32_t     stencil_func = 7u;
-    uint8_t      stencil_ref = 0, stencil_mask = 0xFFu, stencil_writemask = 0xFFu;
-    uint32_t     stencil_sfail = 0, stencil_zfail = 0, stencil_zpass = 0;
-    bool         z24s8 = false;
-    uint8_t      tex_fmt[2] = {0, 0};
-    uint8_t      tex_mips[2] = {1, 1};
-    uint32_t     tex_mip_off[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
-
-    // Dirty-state cache
-    bool         state_dirty = true;
-    bool         tc_dirty = true;
-    uint32_t     last_ps_key = 0xFFFFFFFFu;
-    uint32_t     last_ps_off = kShPsDynBase;
-    uint32_t     dyn_ps_keys[kMaxDynPsCache]{};
-    bool         dyn_ps_valid[kMaxDynPsCache]{};
-    uint32_t     dyn_ps_next = 0u;
-    uint32_t     last_dst_off = 0xFFFFFFFFu;
-    uint32_t     last_z_off = 0xFFFFFFFFu;
-    uint32_t     last_pitch = 0xFFFFFFFFu;
-    uint32_t     last_tex_count = 0xFFFFFFFFu;
-    uint32_t     last_tex0_off = 0xFFFFFFFFu;
-    uint32_t     last_tex1_off = 0xFFFFFFFFu;
-    uint32_t     last_desc_tex_count = 0u;
-    uint32_t     last_desc_t0_off = 0xFFFFFFFFu, last_desc_t0_w = 0u, last_desc_t0_h = 0u;
-    uint32_t     last_desc_t1_off = 0xFFFFFFFFu, last_desc_t1_w = 0u, last_desc_t1_h = 0u;
-    uint32_t     last_desc_t1_flags = 0u, last_desc_st = 0u;
-    uint8_t      last_desc_fmt0 = 0u, last_desc_fmt1 = 0u;
-    uint64_t     last_desc_mc = 0u;
-    bool         last_desc_valid = false;
-    uint32_t     last_fog_rgb = 0xFFFFFFFFu;
-    uint32_t     last_vs_off = 0xFFFFFFFFu;
-    uint32_t     last_ps_bound_off = 0xFFFFFFFFu;
-    uint32_t     last_ps_vgprs = 0xFFFFFFFFu;
-    uint32_t     last_prim_type = 0xFFFFFFFFu;
-    uint32_t     last_ps_sgprs[6]{};
-    bool         last_ps_sgprs_valid = false;
-
-    // Custom TGSI fragment shaders
-    uint32_t     shader_ids[kMaxGcnShaders]{};
-    bool         shader_valid[kMaxGcnShaders]{};
-    uint32_t     bound_fs_id = 0u;
-};
 
 GcnDev g_gcn{};
 
@@ -464,175 +67,6 @@ void gcn_clear_vram(GcnDev* d, uint32_t vram_off, uint32_t pitch_px, uint32_t wi
     }
     gcn_hdp_flush(d);
 }
-
-// --- GCN ISA Shader Encoder (GFX6 SI / GFX7 CIK / GFX8 VI) ---
-struct GcnShaderProg {
-    static constexpr uint32_t kMaxDwords = 512u;
-    uint32_t code[kMaxDwords]{};
-    uint32_t count = 0u;
-    GcnGen   gen = GcnGen::kCik;
-
-    void emit(uint32_t dw) {
-        if (count < kMaxDwords) code[count++] = dw;
-    }
-
-    // SOPP (32-bit): 1011 1111 1 | OP[6:0] | SIMM16[15:0]
-    void s_nop(uint16_t cnt = 0u) { emit(0xBF800000u | (0u << 16) | cnt); }
-    void s_endpgm()               { emit(0xBF810000u); }
-    void s_waitcnt(uint8_t vmcnt, uint8_t expcnt, uint8_t lgkmcnt) {
-        const uint16_t imm = static_cast<uint16_t>((vmcnt & 0xFu) |
-                                                   ((expcnt & 0x7u) << 4) |
-                                                   ((lgkmcnt & 0xFu) << 8));
-        emit(0xBF8C0000u | imm);
-    }
-
-    // SOP1 (32-bit): 1011 1110 1 | SDST[6:0] | OP[7:0] | SSRC0[7:0]
-    void s_mov_b32(uint8_t sdst, uint8_t ssrc0) {
-        const uint32_t op = (gen == GcnGen::kVi) ? 0u : 3u;
-        emit(0xBE800000u | ((sdst & 0x7Fu) << 16) | (op << 8) | ssrc0);
-    }
-    void s_mov_b64(uint8_t sdst, uint8_t ssrc0) {
-        const uint32_t op = (gen == GcnGen::kVi) ? 1u : 4u;
-        emit(0xBE800000u | ((sdst & 0x7Fu) << 16) | (op << 8) | ssrc0);
-    }
-    void s_wqm_b64(uint8_t sdst, uint8_t ssrc0) {
-        const uint32_t op = (gen == GcnGen::kVi) ? 7u : 10u;
-        emit(0xBE800000u | ((sdst & 0x7Fu) << 16) | (op << 8) | ssrc0);
-    }
-    // SOP2: s_and_b64 sdst, ssrc0, ssrc1 (op = 15 on SI/CIK, 13 on VI)
-    void s_and_b64(uint8_t sdst, uint8_t ssrc0, uint8_t ssrc1) {
-        const uint32_t op = (gen == GcnGen::kVi) ? 13u : 15u;
-        emit(0x80000000u | ((op & 0x7Fu) << 23) | ((sdst & 0x7Fu) << 16) |
-             ((ssrc1 & 0xFFu) << 8) | (ssrc0 & 0xFFu));
-    }
-    // SMRD (SI/CIK 32-bit) / SMEM (VI 64-bit): s_load_dwordx4 (op=2) / s_load_dwordx8 (op=3)
-    void s_load_dwords(uint8_t op_si_cik, uint8_t sdst, uint8_t sbase_sgpr, uint8_t imm_dw) {
-        if (gen == GcnGen::kVi) {
-            const uint32_t op_vi = (op_si_cik == 3u) ? 3u : 2u;
-            emit(0xC0000000u | (op_vi << 18) | (1u << 17) |
-                 ((sdst & 0x7Fu) << 6) | ((sbase_sgpr >> 1) & 0x3Fu));
-            emit(static_cast<uint32_t>(imm_dw) * 4u);
-        } else {
-            emit(0xC0000000u | (static_cast<uint32_t>(op_si_cik & 0x1Fu) << 22) |
-                 ((sdst & 0x7Fu) << 15) | (((sbase_sgpr >> 1) & 0x3Fu) << 9) |
-                 (1u << 8) | imm_dw);
-        }
-    }
-    // VOPC (32-bit): v_cmp_OP_f32 vcc, src0, vsrc1
-    void v_cmp_f32(uint8_t op, uint16_t src0, uint8_t vsrc1) {
-        const uint32_t op_enc = (gen == GcnGen::kVi) ? (0x40u + op) : op;
-        emit(0x7C000000u | ((op_enc & 0xFFu) << 17) |
-             (static_cast<uint32_t>(vsrc1) << 9) | (src0 & 0x1FFu));
-    }
-
-    // VOP1 (32-bit): 0111 111 | VDST[7:0] | OP[7:0] | SRC0[8:0]
-    // SRC0: 0..103=SGPR, 128=0.0, 242=1.0, 256..511=VGPR0..255
-    void v_mov_b32(uint8_t vdst, uint16_t src0) {
-        emit(0x7E000000u | (static_cast<uint32_t>(vdst) << 17) | (1u << 9) | (src0 & 0x1FFu));
-    }
-    void v_cvt_f32_u32(uint8_t vdst, uint16_t src0) {
-        const uint32_t op = (gen == GcnGen::kVi) ? 6u : 6u;
-        emit(0x7E000000u | (static_cast<uint32_t>(vdst) << 17) | (op << 9) | (src0 & 0x1FFu));
-    }
-    void v_rcp_f32(uint8_t vdst, uint16_t src0) {
-        const uint32_t op = (gen == GcnGen::kVi) ? 34u : 42u;
-        emit(0x7E000000u | (static_cast<uint32_t>(vdst) << 17) | (op << 9) | (src0 & 0x1FFu));
-    }
-    void v_rsq_f32(uint8_t vdst, uint16_t src0) {
-        const uint32_t op = (gen == GcnGen::kVi) ? 36u : 46u;
-        emit(0x7E000000u | (static_cast<uint32_t>(vdst) << 17) | (op << 9) | (src0 & 0x1FFu));
-    }
-
-    // VOP2 (32-bit): 0 | OP[5:0] | VDST[7:0] | VSRC1[7:0] | SRC0[8:0]
-    void vop2(uint32_t op_si_cik, uint32_t op_vi, uint8_t vdst, uint16_t src0, uint8_t vsrc1) {
-        const uint32_t op = (gen == GcnGen::kVi) ? op_vi : op_si_cik;
-        emit(((op & 0x3Fu) << 25) | (static_cast<uint32_t>(vdst) << 17) |
-             (static_cast<uint32_t>(vsrc1) << 9) | (src0 & 0x1FFu));
-    }
-    void v_add_f32(uint8_t d, uint16_t s0, uint8_t v1) { vop2(3u,  1u,  d, s0, v1); }
-    void v_sub_f32(uint8_t d, uint16_t s0, uint8_t v1) { vop2(4u,  2u,  d, s0, v1); }
-    void v_mul_f32(uint8_t d, uint16_t s0, uint8_t v1) { vop2(8u,  5u,  d, s0, v1); }
-    void v_min_f32(uint8_t d, uint16_t s0, uint8_t v1) { vop2(15u, 10u, d, s0, v1); }
-    void v_max_f32(uint8_t d, uint16_t s0, uint8_t v1) { vop2(16u, 11u, d, s0, v1); }
-    void v_mac_f32(uint8_t d, uint16_t s0, uint8_t v1) { vop2(31u, 22u, d, s0, v1); }
-    void v_and_b32(uint8_t d, uint16_t s0, uint8_t v1) { vop2(27u, 19u, d, s0, v1); }
-
-    // VINTRP (32-bit): PS attribute interpolation using barycentric (I, J) in VGPRs
-    void v_interp(uint32_t op, uint8_t vdst, uint8_t vsrc, uint8_t attr, uint8_t chan) {
-        const uint32_t prefix = (gen == GcnGen::kVi) ? 0xD4000000u : 0xC8000000u;
-        emit(prefix | (static_cast<uint32_t>(vdst) << 18) | ((op & 3u) << 16) |
-             ((attr & 0x3Fu) << 10) | ((chan & 3u) << 8) | vsrc);
-    }
-    void v_interp_attr4(uint8_t dst_base, uint8_t attr, uint8_t v_i, uint8_t v_j) {
-        for (uint8_t c = 0; c < 4u; ++c) {
-            v_interp(0u, static_cast<uint8_t>(dst_base + c), v_i, attr, c); // P1
-            v_interp(1u, static_cast<uint8_t>(dst_base + c), v_j, attr, c); // P2
-        }
-    }
-
-    // MUBUF (64-bit): Buffer load/store (vertex fetch / debug store)
-    void mubuf_load(uint32_t op, uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr,
-                    uint16_t offset, bool idxen, bool offen, bool glc = false) {
-        const uint32_t w0 = 0xE0000000u | ((op & 0x7Fu) << 18) |
-                            (glc ? (1u << 14) : 0u) |
-                            (idxen ? (1u << 13) : 0u) | (offen ? (1u << 12) : 0u) |
-                            (offset & 0xFFFu);
-        const uint32_t w1 = vaddr | (static_cast<uint32_t>(vdata) << 8) |
-                            (((srsrc_sgpr >> 2) & 0x1Fu) << 16) | (128u << 24); // soffset = 0
-        emit(w0);
-        emit(w1);
-    }
-
-    // MIMG (64-bit): Image/texture sample (IMAGE_SAMPLE = 32)
-    void mimg_sample(uint8_t vdata, uint8_t vaddr, uint8_t srsrc_sgpr, uint8_t ssamp_sgpr,
-                     uint8_t dmask = 0xFu) {
-        const uint32_t w0 = 0xF0000000u | (32u << 18) | ((dmask & 0xFu) << 8);
-        const uint32_t w1 = vaddr | (static_cast<uint32_t>(vdata) << 8) |
-                            (((srsrc_sgpr >> 2) & 0x1Fu) << 16) |
-                            (((ssamp_sgpr >> 2) & 0x1Fu) << 21);
-        emit(w0);
-        emit(w1);
-    }
-
-    // EXP (64-bit): Export POS / PARAM / MRT color
-    void exp_out(uint8_t target, uint8_t v0, uint8_t v1, uint8_t v2, uint8_t v3,
-                 bool done, bool vm, uint8_t en = 0xFu, bool compr = false) {
-        const uint32_t prefix = (gen == GcnGen::kVi) ? 0xC4000000u : 0xF8000000u;
-        const uint32_t w0 = prefix | (en & 0xFu) | ((target & 0x3Fu) << 4) |
-                            (compr ? (1u << 10) : 0u) |
-                            (done ? (1u << 11) : 0u) | (vm ? (1u << 12) : 0u);
-        const uint32_t w1 = v0 | (static_cast<uint32_t>(v1) << 8) |
-                            (static_cast<uint32_t>(v2) << 16) |
-                            (static_cast<uint32_t>(v3) << 24);
-        emit(w0);
-        emit(w1);
-    }
-
-    // Pack two f32 VGPRs into one fp16x2 VGPR (RTZ): SI/CIK VOP2 op=47, VI VOP3a op=0x296
-    void v_cvt_pkrtz_f16_f32(uint8_t vdst, uint8_t vsrc0, uint8_t vsrc1) {
-        if (gen == GcnGen::kVi) {
-            emit(0xD0000000u | (0x296u << 16) | vdst);
-            emit((256u + static_cast<uint32_t>(vsrc0)) |
-                 ((256u + static_cast<uint32_t>(vsrc1)) << 9));
-        } else {
-            vop2(47u, 47u, vdst, static_cast<uint16_t>(256u + vsrc0), vsrc1);
-        }
-    }
-
-    // Export MRT0 as compressed FP16_ABGR (required by CB 8_8_8_8 hardware blending on SI/CIK/VI)
-    void exp_mrt0_fp16(uint8_t vr, uint8_t vg, uint8_t vb, uint8_t va) {
-        v_cvt_pkrtz_f16_f32(vr, vr, vg);
-        v_cvt_pkrtz_f16_f32(vb, vb, va);
-        exp_out(0u, vr, vb, 0u, 0u, true, true, 0xFu, true);
-    }
-
-    void upload(GcnDev* d, uint32_t pool_off) const {
-        if (d->shader_va == 0) return;
-        auto* dst = reinterpret_cast<volatile uint32_t*>(d->shader_va + pool_off);
-        for (uint32_t i = 0; i < count; ++i) dst[i] = abi::cpu_to_le32(code[i]);
-        gcn_hdp_flush(d);
-    }
-};
 
 // Build GCN Vertex Shader (fetches POS, COLOR, SPEC, optional UV0/UV1 via MUBUF, exports POS0 + PARAM0..3).
 // SGPR0..3 = VB float V# (POS/UVs), SGPR4..7 = VB 8_8_8_8_UNORM BGRA V# (COLOR/SPEC), VGPR0 = VertexID.
@@ -851,13 +285,13 @@ uint32_t gcn_compile_dyn_ps(GcnDev* d, uint32_t tex_count, uint32_t tex1_flags, 
 }
 
 // --- CP PM4 Ring Buffer Management (Safe Probe & Bounded Waits) ---
-inline void gcn_ring_emit(GcnDev* d, uint32_t dw) {
+void gcn_ring_emit(GcnDev* d, uint32_t dw) {
     auto* ring_mem = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     ring_mem[d->ring_wptr & kRingMaskDw] = abi::cpu_to_le32(dw);
     d->ring_wptr = (d->ring_wptr + 1u) & kRingMaskDw;
 }
 
-inline void gcn_ring_commit(GcnDev* d) {
+void gcn_ring_commit(GcnDev* d) {
     if (d->ring_wptr == d->ring_committed_wptr) return;
     gcn_hdp_flush(d);
     w32(d, kRegCpRb0Wptr, d->ring_wptr);
@@ -888,8 +322,8 @@ void gcn_invalidate_cache(GcnDev* d) {
     d->last_ps_sgprs_valid = false;
 }
 
-void gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl, uint32_t size_256b = 0xFFFFFFFFu,
-                         uint64_t base_mc = 0u) {
+void gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl, uint32_t size_256b,
+                         uint64_t base_mc) {
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     if (d->gen == GcnGen::kSi) {
         pm4_surface_sync(emit, coher_cntl, size_256b, static_cast<uint32_t>(base_mc >> 8));
@@ -3025,9 +2459,10 @@ const char* gcn_chip_name(uint16_t did, GcnGen* out_gen) {
     return "amd-gcn";
 }
 
-} // namespace
+} // namespace gcn
 
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    using namespace gcn;
     // BAR0 = VRAM aperture, BAR5 (CIK/VI) or BAR2 (SI) = MMIO registers.
     const uintptr_t regs_va = abi::pci_bar_va(pinfo, 5) ? abi::pci_bar_va(pinfo, 5) : abi::pci_bar_va(pinfo, 2);
     if (abi::pci_bar_va(pinfo, 0) == 0 || regs_va == 0) return nullptr;
@@ -3133,6 +2568,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.hw_dual_tex = true;
         d.base.hw_tex16    = true;
         d.base.hw_stencil  = true;
+        gcn_pipe_attach(&d);
     }
 
     // 1. Adopt active BIOS VBE / UEFI GOP 32bpp mode if already configured
