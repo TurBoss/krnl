@@ -586,16 +586,58 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Live-booted on `x86_64` QEMU (`nvme` + `ext2-srv` + `fb-srv`): `UDP_Init: Success`, `32.0 megabyte heap`, `Added packfile /ext2/id1/pak0.pak (339 files)`, `GL_VENDOR: krnl`, `GL_VERSION: 1.5 krnl-gl`, `ARB multitexture` + `GL Buffer Objects Enabled!`, `Sound Initialized: 16 bits @ 44100Hz`, `======= Quake Initialized =======`, `Playing demo from demo1.dem.`, rendered & swapped frames (`1280x800` screendump with 53 sampled colors) — **PASS**.
 - **Full 8-Arch Build Verification**: All **8/8 architectures** (`x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `ppc64`, `mips64`, `sparc64`) build cleanly including `libc.a`, `libGL.a`, and `libSDL.a` with `-Wall -Wextra -Werror` — **8/8 PASS**.
 
+## 27. Generic PCI BAR Mapping, 64-Bit BAR Sizing, Write-Combining, PCIe Extended Config & Resizable BAR
 
+Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VRAM BARs, 4 KiB PCIe config space).
 
+- **BAR decoding (`kern/pci.{h,cc}`)**: `probe_bars()` sizes all six BARs (two on type 1 bridges) with I/O and memory decode disabled. 64-bit BARs are sized over both dwords, so BARs ≥ 4 GiB are reported correctly. 16-bit I/O decoders are handled. Each BAR is recorded as `kern::pci::Bar{addr, size, flags}`.
+- **Dynamic device table (`kern/vec.h`)**: `kern::Vec<T>` is a growable, PMM-backed array for trivially copyable records, constant-initialised. It replaces the fixed `kMaxPciDevices = 48` table and backs the per-aspace device mapping records.
+- **ABI v11 (`include/abi/pci.h`)**:
+  - `PciDevInfo` carries `PciBar bar[6] = {addr, size, va, map_size, flags}`. Flags: `kPciBarIo`, `kPciBarMem64`, `kPciBarPrefetch`, `kPciBarMapped`, `kPciBarWc`, `kPciBarResized`.
+  - `fb_boot_bar` / `fb_boot_off` locate the firmware framebuffer inside a BAR.
+  - Helpers: `pci_bar_va()`, `pci_bar_port()`.
+  - The vendor-specific `bar0_*` / `bar2_addr` / `bar4_addr` / `mmio_va` / `mmio2_va` fields are gone. Drivers choose their BARs themselves; the kernel has no per-vendor branches.
+- **Generic BAR mapping (`kDevMap` op 3)**:
+  - Every memory BAR is mapped whole (sub-page offsets preserved). Register BARs are mapped uncached.
+  - `aux[1]` bit n requests write-combining for prefetchable BAR n. gpu/drivers set it for VRAM apertures. VirtIO keeps its capability BAR uncached.
+  - If device VA runs short, prefetchable apertures shrink by halving. A register BAR is mapped whole or not at all, with a log line.
+  - Mappings are recorded per address space and reused, so the call is idempotent. They are dropped when the aspace id is recycled or when the task unmaps them. The firmware framebuffer path (op 6) uses the same allocator, write-combining and sized from the mode instead of a 32 MiB constant.
+- **Device VA window (`hal::BootInfo::dev_vbase/dev_vsize`)**:
 
+  | Arch | Device VA window |
+  |---|---|
+  | x86_64 | 64 GiB (PDPT 65..128) |
+  | x86 | `0xBC000000..0xFE800000` |
+  | aarch64 | 16 GiB (L1 65..80) |
+  | riscv64 | 16 GiB (L2 65..80) |
+  | ppc / ppc64 / mips64 / sparc64 | none: the kernel allocates in the user window above the mmap base; these ranges count as busy for `mmap` |
 
+- **Write-combining (`hal::kMapWriteCombine`)**: on architectures without a WC equivalent it falls back to uncached; `PciBar::flags & kPciBarWc` reports what was actually granted.
 
+  | Arch | Write-combining implementation |
+  |---|---|
+  | x86_64 / x86 | IA32_PAT = `0x0007040600070106` (PAT1 = WC) on the BSP and every AP; PWT selects WC; x86 only when CPUID.1:EDX.PAT |
+  | aarch64 | MAIR Attr2 = Normal Non-cacheable (`0x44`) |
+  | ppc / ppc64 | WIMG `I` without `G` |
+  | riscv64 / mips64 / sparc64 | none (uncached) |
 
-
-
-
-
-
-
-
+- **Extended config space**:
+  - `HalOps::pci_read32/pci_write32` take 12-bit offsets.
+  - x86_64 uses the MCFG ECAM over its real `start..end` bus range. ECAM is dropped if it lies beyond the identity map.
+  - x86 maps one 4 MiB ECAM window per access (PDE 1018, spinlock-guarded). The 0xCF8 mechanism remains for offsets < 0x100.
+  - aarch64/riscv64 take the bus count from the DT `pci-host-ecam-generic` reg size; the former bus < 16 limit is removed.
+  - Big-endian / CF8-only HALs return `~0` above 0xFF.
+  - `find_ext_cap()` walks the extended capability list with loop protection.
+- **Resizable BAR (ext cap 0x15, `rebar_grow()`)**:
+  - Each resizable BAR grows to the largest supported size that fits into the upstream bridge window (prefetchable or non-prefetchable) that already contains it. Root-bus functions keep their size, because the host bridge aperture is not parsed yet.
+  - In-place growth is preferred. Otherwise the BAR moves to the first naturally aligned free slot, avoiding the other BARs and the sibling bridge windows. 32-bit BARs stay below 4 GiB.
+  - Memory decode is off during the change. The result is verified by re-sizing and rolled back on mismatch.
+  - Bridge windows are never reprogrammed. When nothing fits, the current size is kept and logged (`[kern] pci bb:ss.f rebar barN ... kept: no fit`).
+- **Logging**: one `[kern] pci bb:ss.f vvvv:dddd barN=ADDR/SIZE,mem64,pref ... pcie rebar@0x...` line per function with BARs. The klog ring grew to 8 KiB to keep the boot banner.
+- **Remaining work**:
+  - bridge window reallocation (no resource tree yet);
+  - IOMMU / DMA remapping;
+  - 2 MiB device pages on x86_64;
+  - Svpbmt write-combining on riscv64;
+  - dedicated device windows on ppc/ppc64/mips64/sparc64;
+  - QEMU 11 exposes no ReBAR capability, so ReBAR is covered only by the host unit test with a mocked config space.
