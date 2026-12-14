@@ -1,0 +1,100 @@
+// Intel Xe (DG1) gpu::pipe format mapping: SURFACE_FORMAT codes for textures, render targets and vertex fetch
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "render.h"
+
+namespace fb::xe {
+
+namespace {
+
+using gpu::pipe::PipeFmt;
+
+// ISL_FORMAT_* (Mesa src/intel/isl/isl.h) values are the hardware SURFACE_FORMAT encodings.
+enum : uint16_t {
+    kR32G32B32A32Float = 0, kR32G32B32A32Sint = 1, kR32G32B32A32Uint = 2, kR32G32B32Float = 64, kR32G32B32Sint = 65,
+    kR32G32B32Uint = 66, kR16G16B16A16Unorm = 128, kR16G16B16A16Snorm = 129, kR16G16B16A16Sint = 130,
+    kR16G16B16A16Float = 132, kR32G32Float = 133, kR32G32Sint = 134, kR32G32Uint = 135, kR16G16B16A16Sscaled = 147,
+    kB8G8R8A8Unorm = 192, kR10G10B10A2Unorm = 194, kR8G8B8A8Unorm = 199, kR8G8B8A8Snorm = 201, kR8G8B8A8Sint = 202,
+    kR8G8B8A8Uint = 203, kR16G16Unorm = 204, kR16G16Snorm = 205, kR16G16Sint = 206, kR16G16Uint = 207,
+    kR16G16Float = 208, kR32Sint = 214, kR32Uint = 215, kR32Float = 216, kR24UnormX8Typeless = 217,
+    kR8G8B8A8Uscaled = 245, kR16G16Sscaled = 246, kB5G6R5Unorm = 256, kB5G5R5A1Unorm = 258, kB4G4R4A4Unorm = 260,
+    kR8G8Unorm = 262, kR16Unorm = 266, kR16Uint = 269, kR16Float = 270, kR8Unorm = 320, kR8Uint = 323,
+    kBc1Unorm = 390, kBc2Unorm = 391, kBc3Unorm = 392, kNoFmt = 0xffff,
+};
+
+// Per PipeFmt: sampled / render format, vertex fetch format; render and filter support from Mesa isl_format.c
+// (gfx12 columns of the surface format table).
+struct FmtMap {
+    uint16_t tex, vtx;
+    bool render, filter;
+};
+
+constexpr FmtMap kMap[] = {
+    {kNoFmt, kNoFmt, false, false},                         // kNone
+    {kB8G8R8A8Unorm, kB8G8R8A8Unorm, true, true},           // kB8G8R8A8Unorm
+    {kR8G8B8A8Unorm, kR8G8B8A8Unorm, true, true},           // kR8G8B8A8Unorm
+    {kB5G6R5Unorm, kNoFmt, true, true},                     // kB5G6R5Unorm
+    {kB4G4R4A4Unorm, kNoFmt, true, true},                   // kB4G4R4A4Unorm
+    {kB5G5R5A1Unorm, kNoFmt, true, true},                   // kB5G5R5A1Unorm
+    {kR8Unorm, kR8Unorm, true, true},                       // kR8Unorm
+    {kR8G8Unorm, kR8G8Unorm, true, true},                   // kR8G8Unorm
+    {kR16G16B16A16Float, kR16G16B16A16Float, true, true},   // kR16G16B16A16Float
+    {kR32G32B32A32Float, kR32G32B32A32Float, true, true},   // kR32G32B32A32Float
+    {kR32Float, kR32Float, true, true},                     // kR32Float
+    {kR16Float, kR16Float, true, true},                     // kR16Float
+    {kR10G10B10A2Unorm, kR10G10B10A2Unorm, true, true},     // kR10G10B10A2Unorm
+    {kR16Unorm, kNoFmt, false, true},                       // kZ16Unorm (sampled as R16_UNORM)
+    {kR24UnormX8Typeless, kNoFmt, false, true},             // kZ24UnormS8Uint (sampled depth bits)
+    {kR32Float, kNoFmt, false, true},                       // kZ32Float
+    {kBc1Unorm, kNoFmt, false, true},                       // kBc1Unorm
+    {kBc2Unorm, kNoFmt, false, true},                       // kBc2Unorm
+    {kBc3Unorm, kNoFmt, false, true},                       // kBc3Unorm
+    {kR32G32Float, kR32G32Float, true, true},               // kR32G32Float
+    {kNoFmt, kR32G32B32Float, false, false},                // kR32G32B32Float
+    {kR16G16Float, kR16G16Float, true, true},               // kR16G16Float
+    {kR8G8B8A8Snorm, kR8G8B8A8Snorm, true, true},           // kR8G8B8A8Snorm
+    {kR8G8B8A8Uint, kR8G8B8A8Uint, true, false},            // kR8G8B8A8Uint
+    {kR8G8B8A8Sint, kR8G8B8A8Sint, true, false},            // kR8G8B8A8Sint
+    {kR16G16Unorm, kR16G16Unorm, true, true},               // kR16G16Unorm
+    {kR16G16Snorm, kR16G16Snorm, true, true},               // kR16G16Snorm
+    {kR16G16B16A16Unorm, kR16G16B16A16Unorm, true, true},   // kR16G16B16A16Unorm
+    {kR16G16B16A16Snorm, kR16G16B16A16Snorm, true, true},   // kR16G16B16A16Snorm
+    {kR16G16Sint, kR16G16Sint, true, false},                // kR16G16Sint
+    {kR16G16B16A16Sint, kR16G16B16A16Sint, true, false},    // kR16G16B16A16Sint
+    {kR32Uint, kR32Uint, true, false},                      // kR32Uint
+    {kR32G32Uint, kR32G32Uint, true, false},                // kR32G32Uint
+    {kNoFmt, kR32G32B32Uint, false, false},                 // kR32G32B32Uint
+    {kR32G32B32A32Uint, kR32G32B32A32Uint, true, false},    // kR32G32B32A32Uint
+    {kR32Sint, kR32Sint, true, false},                      // kR32Sint
+    {kR32G32Sint, kR32G32Sint, true, false},                // kR32G32Sint
+    {kNoFmt, kR32G32B32Sint, false, false},                 // kR32G32B32Sint
+    {kR32G32B32A32Sint, kR32G32B32A32Sint, true, false},    // kR32G32B32A32Sint
+    {kNoFmt, kR8G8B8A8Uscaled, false, false},               // kR8G8B8A8Uscaled
+    {kNoFmt, kR16G16Sscaled, false, false},                 // kR16G16Sscaled
+    {kNoFmt, kR16G16B16A16Sscaled, false, false},           // kR16G16B16A16Sscaled
+};
+static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
+
+const FmtMap& map(PipeFmt f) { return kMap[f < PipeFmt::kCount ? static_cast<uint32_t>(f) : 0]; }
+
+} // namespace
+
+uint32_t fmt_tex(PipeFmt f) { return map(f).tex; }
+uint32_t fmt_vtx(PipeFmt f) { return map(f).vtx; }
+bool fmt_render(PipeFmt f) { return map(f).render; }
+bool fmt_filter(PipeFmt f) { return map(f).filter; }
+
+// Same-size unsigned integer format for bit-exact copies (block formats copy whole blocks).
+uint32_t fmt_uint_alias(uint32_t bytes) {
+    switch (bytes) {
+    case 1: return kR8Uint;
+    case 2: return kR16Uint;
+    case 4: return kR32Uint;
+    case 8: return kR32G32Uint;
+    case 16: return kR32G32B32A32Uint;
+    default: return kNoFmt;
+    }
+}
+
+} // namespace fb::xe
