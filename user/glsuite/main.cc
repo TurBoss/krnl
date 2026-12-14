@@ -1,0 +1,651 @@
+// Systematic OpenGL API permutation & multi-pixel conformance test suite
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "GL/gl.h"
+#include "libc/fcntl.h"
+#include "libc/math.h"
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
+#include "libc/string.h"
+#include "libc/unistd.h"
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+int g_W = 1024;
+int g_H = 768;
+
+int iabs_val(int v) { return v < 0 ? -v : v; }
+
+bool near_rgb(const uint8_t* p, int er, int eg, int eb, int tol) {
+    return iabs_val(static_cast<int>(p[0]) - er) <= tol &&
+           iabs_val(static_cast<int>(p[1]) - eg) <= tol &&
+           iabs_val(static_cast<int>(p[2]) - eb) <= tol;
+}
+
+// Probe a 4x2 multi-pixel patch (catches 2px/4px striping, tiling, and CB export bugs)
+void probe_patch(const char* name, int x, int y, int er, int eg, int eb, int tol = 14) {
+    uint8_t px[4 * 2 * 4]{};
+    glReadPixels(x, y, 4, 2, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    bool ok = true;
+    int bad_i = -1;
+    for (int i = 0; i < 8; ++i) {
+        if (!near_rgb(px + i * 4, er, eg, eb, tol)) {
+            ok = false;
+            bad_i = i;
+            break;
+        }
+    }
+    if (ok) {
+        ++g_pass;
+        printf("[PASS] %-24s @(%d,%d) got=(%u,%u,%u) exp=(%d,%d,%d)\n",
+               name, x, y, px[0], px[1], px[2], er, eg, eb);
+    } else {
+        ++g_fail;
+        printf("[FAIL] %-24s @(%d,%d) exp=(%d,%d,%d) bad[%d]=(%u,%u,%u) row0=(%u,%u,%u) (%u,%u,%u) (%u,%u,%u) (%u,%u,%u)\n",
+               name, x, y, er, eg, eb, bad_i,
+               px[bad_i * 4 + 0], px[bad_i * 4 + 1], px[bad_i * 4 + 2],
+               px[0], px[1], px[2], px[4], px[5], px[6],
+               px[8], px[9], px[10], px[12], px[13], px[14]);
+    }
+}
+
+void draw_quad(float x0, float y0, float x1, float y1, float z = 0.0f,
+               float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f) {
+    glBegin(GL_QUADS);
+    glTexCoord2f(u0, v0); glVertex3f(x0, y0, z);
+    glTexCoord2f(u1, v0); glVertex3f(x1, y0, z);
+    glTexCoord2f(u1, v1); glVertex3f(x1, y1, z);
+    glTexCoord2f(u0, v1); glVertex3f(x0, y1, z);
+    glEnd();
+}
+
+void set_ortho_2d() {
+    glViewport(0, 0, g_W, g_H);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0.0, static_cast<double>(g_W), 0.0, static_cast<double>(g_H), -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+}
+
+void reset_state() {
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glDepthRange(0.0, 1.0);
+    glDisable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_FOG);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_COLOR_SUM);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glActiveTexture(GL_TEXTURE1);
+    glDisable(GL_TEXTURE_2D);
+    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_TEXTURE_2D);
+    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+}
+
+void write_all(int fd, const void* data, size_t len) {
+    const auto* b = static_cast<const uint8_t*>(data);
+    size_t pos = 0;
+    while (pos < len) {
+        ssize_t r = write(fd, b + pos, len - pos);
+        if (r <= 0) break;
+        pos += static_cast<size_t>(r);
+    }
+}
+
+void save_ppm(const char* path, int scale) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        printf("[glsuite] open %s failed\n", path);
+        return;
+    }
+    int ow = g_W / scale;
+    int oh = g_H / scale;
+    char hdr[64]{};
+    int hl = snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", ow, oh);
+    if (hl > 0) write_all(fd, hdr, static_cast<size_t>(hl));
+    static uint8_t row_rgba[4096 * 4];
+    static uint8_t out_buf[32768];
+    size_t out_pos = 0;
+    for (int oy = 0; oy < oh; ++oy) {
+        int gl_y = g_H - 1 - oy * scale;
+        glReadPixels(0, gl_y, g_W, 1, GL_RGBA, GL_UNSIGNED_BYTE, row_rgba);
+        size_t row_bytes = static_cast<size_t>(ow) * 3u;
+        if (out_pos + row_bytes > sizeof(out_buf)) {
+            write_all(fd, out_buf, out_pos);
+            out_pos = 0;
+        }
+        uint8_t* dst = out_buf + out_pos;
+        for (int ox = 0; ox < ow; ++ox) {
+            int sx = ox * scale;
+            dst[ox * 3 + 0] = row_rgba[sx * 4 + 0];
+            dst[ox * 3 + 1] = row_rgba[sx * 4 + 1];
+            dst[ox * 3 + 2] = row_rgba[sx * 4 + 2];
+        }
+        out_pos += row_bytes;
+    }
+    if (out_pos > 0) write_all(fd, out_buf, out_pos);
+    close(fd);
+    printf("[glsuite] saved %dx%d PPM to %s\n", ow, oh, path);
+}
+
+GLuint make_solid_tex(int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    static uint8_t buf[64 * 64 * 4];
+    for (int i = 0; i < w * h; ++i) {
+        buf[i * 4 + 0] = r;
+        buf[i * 4 + 1] = g;
+        buf[i * 4 + 2] = b;
+        buf[i * 4 + 3] = a;
+    }
+    GLuint id = 0;
+    glGenTextures(1, &id);
+    glBindTexture(GL_TEXTURE_2D, id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+    return id;
+}
+
+} // namespace
+
+extern "C" int main(int argc, char** argv) {
+    const char* ppm_path = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
+            ppm_path = argv[++i];
+        }
+    }
+
+    if (!glCreateContext()) {
+        printf("[glsuite] glCreateContext failed\n");
+        return 1;
+    }
+    g_W = static_cast<int>(glGetWidth());
+    g_H = static_cast<int>(glGetHeight());
+    const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    printf("[glsuite] renderer=%s %dx%d\n", renderer ? renderer : "unknown", g_W, g_H);
+
+    // =========================================================================
+    // PASS 1: 2D / Core / Texture / Multitexture / Blend / Alpha / Fog / GLSL
+    // =========================================================================
+    set_ortho_2d();
+    reset_state();
+    glClearColor(0.15f, 0.20f, 0.30f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    probe_patch("clear_color", 4, 4, 38, 51, 76);
+
+    // --- Row 0 (y=20..100): Primitives, Topologies, Scissor, Cull ---
+    // 1. GL_TRIANGLES Gouraud
+    glBegin(GL_TRIANGLES);
+    glColor3f(1, 0, 0); glVertex2f(20, 20);
+    glColor3f(0, 1, 0); glVertex2f(100, 20);
+    glColor3f(0, 0, 1); glVertex2f(60, 100);
+    glEnd();
+    probe_patch("prim_gouraud_tri", 58, 46, 85, 85, 85, 20);
+
+    // 2. GL_TRIANGLE_STRIP
+    glBegin(GL_TRIANGLE_STRIP);
+    glColor3f(0, 1, 0);
+    glVertex2f(120, 20); glVertex2f(120, 100);
+    glVertex2f(200, 20); glVertex2f(200, 100);
+    glEnd();
+    probe_patch("prim_tri_strip", 156, 56, 0, 255, 0);
+
+    // 3. GL_TRIANGLE_FAN
+    glBegin(GL_TRIANGLE_FAN);
+    glColor3f(1, 1, 0);
+    glVertex2f(260, 60);
+    glVertex2f(220, 20); glVertex2f(300, 20);
+    glVertex2f(300, 100); glVertex2f(220, 100);
+    glVertex2f(220, 20);
+    glEnd();
+    probe_patch("prim_tri_fan", 256, 56, 255, 255, 0);
+
+    // 4. glDrawArrays + glDrawElements (uint16)
+    {
+        static const float v_pos[4 * 2] = {320, 20, 400, 20, 400, 100, 320, 100};
+        static const uint8_t v_col[4 * 4] = {
+            255, 128, 0, 255,  255, 128, 0, 255,
+            255, 128, 0, 255,  255, 128, 0, 255
+        };
+        static const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(2, GL_FLOAT, 0, v_pos);
+        glColorPointer(4, GL_UNSIGNED_BYTE, 0, v_col);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glDisableClientState(GL_COLOR_ARRAY);
+    }
+    probe_patch("draw_elements_u16", 356, 56, 255, 128, 0);
+
+    // 5. Scissor inside & outside
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(440, 40, 40, 40);
+    glColor3f(0, 1, 1);
+    draw_quad(420, 20, 500, 100);
+    glDisable(GL_SCISSOR_TEST);
+    probe_patch("scissor_in",  456, 56, 0, 255, 255);
+    probe_patch("scissor_out", 424, 24, 38, 51, 76);
+
+    // 6. Culling: CCW front visible, CW back culled; then reverse with GL_FRONT
+    glEnable(GL_CULL_FACE);
+    glFrontFace(GL_CCW);
+    glCullFace(GL_BACK);
+    glColor3f(0, 1, 0);
+    glBegin(GL_TRIANGLES);
+    glVertex2f(520, 20); glVertex2f(600, 20); glVertex2f(560, 100); // CCW -> kept
+    glEnd();
+    glColor3f(1, 0, 0);
+    glBegin(GL_TRIANGLES);
+    glVertex2f(520, 20); glVertex2f(560, 100); glVertex2f(600, 20); // CW -> culled
+    glEnd();
+    probe_patch("cull_back_ccw", 556, 48, 0, 255, 0);
+
+    glCullFace(GL_FRONT);
+    glColor3f(1, 0, 1);
+    glBegin(GL_TRIANGLES);
+    glVertex2f(620, 20); glVertex2f(660, 100); glVertex2f(700, 20); // CW -> kept
+    glEnd();
+    glColor3f(1, 0, 0);
+    glBegin(GL_TRIANGLES);
+    glVertex2f(620, 20); glVertex2f(700, 20); glVertex2f(660, 100); // CCW -> culled
+    glEnd();
+    glDisable(GL_CULL_FACE);
+    probe_patch("cull_front_cw", 656, 48, 255, 0, 255);
+
+    // 7. ColorSum (specular addition)
+    glEnable(GL_COLOR_SUM);
+    glColor3f(0.5f, 0.0f, 0.0f);
+    glSecondaryColor3f(0.0f, 0.5f, 0.5f);
+    draw_quad(720, 20, 800, 100);
+    glSecondaryColor3f(0.0f, 0.0f, 0.0f);
+    glDisable(GL_COLOR_SUM);
+    probe_patch("color_sum_spec", 756, 56, 128, 128, 128);
+
+    // --- Row 1 (y=120..200): Texture Formats, Narrow Widths, Wrap, Filter, TexEnv ---
+    GLuint tex_gray = make_solid_tex(16, 16, 128, 128, 128, 255);
+    GLuint tex_red  = make_solid_tex(16, 16, 255, 0, 0, 255);
+    GLuint tex_narrow8 = make_solid_tex(8, 8, 40, 200, 120, 255);
+
+    // 2x2 quad-color texture for wrap/filter tests: (0,0)=R, (1,0)=G, (0,1)=B, (1,1)=W
+    GLuint tex_2x2 = 0;
+    glGenTextures(1, &tex_2x2);
+    glBindTexture(GL_TEXTURE_2D, tex_2x2);
+    static const uint8_t px2x2[4 * 4] = {
+        255, 0, 0, 255,    0, 255, 0, 255,
+        0, 0, 255, 255,    255, 255, 255, 255
+    };
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px2x2);
+
+    // 16-bit textures: RGB565, RGBA4, RGB5_A1
+    GLuint tex_565 = 0, tex_4444 = 0, tex_5551 = 0;
+    static uint16_t b565[16 * 16], b4444[16 * 16], b5551[16 * 16];
+    for (int i = 0; i < 256; ++i) {
+        b565[i]  = 0x07FFu; // R=0, G=63, B=31 -> cyan
+        b4444[i] = 0xF0F8u; // R=15, G=0, B=15, A=8 -> half-alpha magenta
+        b5551[i] = 0xF83Fu; // R=31, G=1, B=31, A=1 -> magenta opaque
+    }
+    glGenTextures(1, &tex_565);
+    glBindTexture(GL_TEXTURE_2D, tex_565);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 16, 16, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, b565);
+
+    glGenTextures(1, &tex_4444);
+    glBindTexture(GL_TEXTURE_2D, tex_4444);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA4, 16, 16, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, b4444);
+
+    glGenTextures(1, &tex_5551);
+    glBindTexture(GL_TEXTURE_2D, tex_5551);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, 16, 16, 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, b5551);
+
+    // 8. Narrow 8x8 RGBA8 texture (exercises <64B row pitch repacking!)
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, tex_narrow8);
+    glColor4f(1, 1, 1, 1);
+    draw_quad(20, 120, 100, 200);
+    probe_patch("tex_narrow_8x8", 56, 156, 40, 200, 120);
+
+    // 9. RGB565
+    glBindTexture(GL_TEXTURE_2D, tex_565);
+    draw_quad(120, 120, 200, 200);
+    probe_patch("tex_rgb565", 156, 156, 0, 255, 255);
+
+    // 10. RGBA4 blended over green
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(0, 1, 0, 1);
+    draw_quad(220, 120, 300, 200);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBindTexture(GL_TEXTURE_2D, tex_4444);
+    glColor4f(1, 1, 1, 1);
+    draw_quad(220, 120, 300, 200);
+    glDisable(GL_BLEND);
+    probe_patch("tex_rgba4_blend", 256, 156, 136, 119, 136, 20);
+
+    // 11. TexEnv MODULATE, ADD, RGB_SCALE=2.0
+    glBindTexture(GL_TEXTURE_2D, tex_gray);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glColor4f(1.0f, 0.5f, 0.0f, 1.0f);
+    draw_quad(320, 120, 400, 200);
+    probe_patch("texenv_modulate", 356, 156, 128, 64, 0);
+
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_ADD);
+    glColor4f(0.25f, 0.5f, 0.0f, 1.0f);
+    draw_quad(420, 120, 500, 200);
+    probe_patch("texenv_add", 456, 156, 192, 255, 128);
+
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 2.0f);
+    glColor4f(1, 1, 1, 1);
+    draw_quad(520, 120, 600, 200);
+    probe_patch("texenv_mod2x", 556, 156, 255, 255, 255);
+    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+
+    // 12. Wrap REPEAT (large UV 150..151) & CLAMP_TO_EDGE (UV 0..2 -> right half clamped to green/white)
+    glBindTexture(GL_TEXTURE_2D, tex_2x2);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    draw_quad(620, 120, 700, 200, 0.0f, 150.0f, 150.0f, 151.0f, 151.0f);
+    probe_patch("tex_wrap_repeat_lo", 636, 136, 255, 0, 0);
+    probe_patch("tex_wrap_repeat_hi", 676, 176, 255, 255, 255);
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    draw_quad(720, 120, 800, 200, 0.0f, 0.0f, 0.0f, 2.0f, 2.0f);
+    probe_patch("tex_wrap_clamp", 776, 176, 255, 255, 255);
+
+    // 13. GL_LINEAR filtering at center (u=0.5, v=0.5) of 2x2 R/G/B/W -> avg (128,128,128)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    draw_quad(820, 120, 900, 200, 0.0f, 0.5f, 0.5f, 0.5f, 0.5f);
+    probe_patch("tex_filter_linear", 856, 156, 128, 128, 128, 24);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    // --- Row 2 (y=220..300): Multitexture (Quake lightmap modes!) ---
+    GLuint tex_blue_half = make_solid_tex(16, 16, 0, 0, 128, 255);
+    GLuint tex_decal_half = make_solid_tex(16, 16, 0, 255, 0, 128);
+
+    auto draw_multitex_quad = [](float x0, float y0, float x1, float y1) {
+        glBegin(GL_QUADS);
+        glMultiTexCoord2f(GL_TEXTURE0, 0, 0); glMultiTexCoord2f(GL_TEXTURE1, 0, 0); glVertex2f(x0, y0);
+        glMultiTexCoord2f(GL_TEXTURE0, 1, 0); glMultiTexCoord2f(GL_TEXTURE1, 1, 0); glVertex2f(x1, y0);
+        glMultiTexCoord2f(GL_TEXTURE0, 1, 1); glMultiTexCoord2f(GL_TEXTURE1, 1, 1); glVertex2f(x1, y1);
+        glMultiTexCoord2f(GL_TEXTURE0, 0, 1); glMultiTexCoord2f(GL_TEXTURE1, 0, 1); glVertex2f(x0, y1);
+        glEnd();
+    };
+
+    // 14. Multitex MODULATE + MODULATE: red (255,0,0) * gray (128,128,128) = (128,0,0)
+    glActiveTexture(GL_TEXTURE0); glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tex_red);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glActiveTexture(GL_TEXTURE1); glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tex_gray);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+    glColor4f(1, 1, 1, 1);
+    draw_multitex_quad(20, 220, 100, 300);
+    probe_patch("mtex_mod_mod", 56, 256, 128, 0, 0);
+
+    // 15. Multitex MODULATE + MODULATE 2X (Quake lightmap!): red * gray * 2 = (255,0,0)
+    glActiveTexture(GL_TEXTURE1);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 2.0f);
+    draw_multitex_quad(120, 220, 200, 300);
+    probe_patch("mtex_quake_lm2x", 156, 256, 255, 0, 0);
+
+    // 16. Multitex MODULATE + ADD: red (255,0,0) + blue_half (0,0,128) = (255,0,128)
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex_blue_half);
+    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_ADD);
+    draw_multitex_quad(220, 220, 300, 300);
+    probe_patch("mtex_add", 256, 256, 255, 0, 128);
+
+    // 17. Multitex MODULATE + DECAL: red (255,0,0) decal green@50% = (128,128,0)
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex_decal_half);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+    draw_multitex_quad(320, 220, 400, 300);
+    probe_patch("mtex_decal", 356, 256, 128, 128, 0, 18);
+
+    glActiveTexture(GL_TEXTURE1); glDisable(GL_TEXTURE_2D);
+    glActiveTexture(GL_TEXTURE0); glDisable(GL_TEXTURE_2D);
+
+    // --- Row 2 right & Row 3 (y=220..300, y=320..400): ALL 6 Blend Modes (4x2 multi-pixel!) ---
+    // 18. Alpha blend (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) solid
+    glColor4f(1, 0, 0, 1); draw_quad(420, 220, 500, 300);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(0, 1, 1, 0.5f); draw_quad(420, 220, 500, 300);
+    glDisable(GL_BLEND);
+    probe_patch("blend_alpha_solid", 456, 256, 128, 128, 128);
+
+    // 19. Additive blend (ONE, ONE)
+    glColor4f(0.4f, 0.2f, 0.0f, 1.0f); draw_quad(520, 220, 600, 300);
+    glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE);
+    glColor4f(0.2f, 0.4f, 0.6f, 1.0f); draw_quad(520, 220, 600, 300);
+    glDisable(GL_BLEND);
+    probe_patch("blend_additive", 556, 256, 153, 153, 153);
+
+    // 20. Multiply blend (DST_COLOR, ZERO)
+    glColor4f(0.5f, 1.0f, 0.5f, 1.0f); draw_quad(620, 220, 700, 300);
+    glEnable(GL_BLEND); glBlendFunc(GL_DST_COLOR, GL_ZERO);
+    glColor4f(0.5f, 0.5f, 1.0f, 1.0f); draw_quad(620, 220, 700, 300);
+    glDisable(GL_BLEND);
+    probe_patch("blend_mul", 656, 256, 64, 128, 128);
+
+    // 21. 2x Multiply blend (DST_COLOR, SRC_COLOR) - Quake 2-pass lightmap!
+    glColor4f(0.5f, 0.5f, 0.5f, 1.0f); draw_quad(720, 220, 800, 300);
+    glEnable(GL_BLEND); glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
+    glColor4f(0.5f, 0.5f, 0.5f, 1.0f); draw_quad(720, 220, 800, 300);
+    glDisable(GL_BLEND);
+    probe_patch("blend_mul2x", 756, 256, 128, 128, 128);
+
+    // 22. Alpha test (GL_GREATER vs GL_LESS)
+    glColor4f(0, 0, 1, 1); draw_quad(820, 220, 900, 300);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    glColor4f(1, 0, 0, 0.2f); draw_quad(820, 220, 860, 300); // rejected
+    glColor4f(1, 1, 0, 0.8f); draw_quad(860, 220, 900, 300); // passed
+    glDisable(GL_ALPHA_TEST);
+    probe_patch("alpha_test_rej",  836, 256, 0, 0, 255);
+    probe_patch("alpha_test_pass", 876, 256, 255, 255, 0);
+
+    // --- Row 3 (y=320..420): Depth Compare Ops, DepthMask, Intersecting Quads, FBO, GLSL ---
+    glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE);
+
+    // 23. Depth LESS + LEQUAL + GREATER + DepthMask(FALSE)
+    glDepthFunc(GL_LESS);
+    glColor3f(1, 0, 0); draw_quad(20, 320, 100, 420, 0.0f);  // z=0.5
+    glColor3f(0, 1, 0); draw_quad(20, 320, 100, 420, 0.4f);  // z=0.3 (closer -> wins)
+    probe_patch("depth_less_win", 56, 366, 0, 255, 0);
+
+    glDepthMask(GL_FALSE);
+    glColor3f(0, 0, 1); draw_quad(20, 320, 100, 420, 0.6f);  // z=0.2 (closer, no Z write -> blue)
+    glDepthMask(GL_TRUE);
+    glColor3f(1, 1, 0); draw_quad(20, 320, 100, 420, 0.5f);  // z=0.25 (<0.3 since blue didn't write Z! -> yellow)
+    probe_patch("depth_mask_false", 56, 366, 255, 255, 0);
+
+    // 24. Intersecting 3D quads (check top, mid, bottom on both left & right!)
+    glDepthFunc(GL_LESS);
+    glColor3f(1, 0.2f, 0.2f);
+    glBegin(GL_QUADS);
+    glVertex3f(120, 320,  0.3f); glVertex3f(280, 320, -0.3f);
+    glVertex3f(280, 420, -0.3f); glVertex3f(120, 420,  0.3f);
+    glEnd();
+    glColor3f(0.2f, 1, 0.2f);
+    glBegin(GL_QUADS);
+    glVertex3f(120, 320, -0.3f); glVertex3f(280, 320,  0.3f);
+    glVertex3f(280, 420,  0.3f); glVertex3f(120, 420, -0.3f);
+    glEnd();
+    probe_patch("depth_xsect_l_bot", 150, 336, 255, 51, 51);
+    probe_patch("depth_xsect_l_top", 150, 400, 255, 51, 51);
+    probe_patch("depth_xsect_r_bot", 240, 336, 51, 255, 51);
+    probe_patch("depth_xsect_r_top", 240, 400, 51, 255, 51);
+    glDisable(GL_DEPTH_TEST);
+
+    // 25. FBO Render-to-Texture
+    {
+        GLuint fbo_tex = 0, fbo = 0;
+        glGenTextures(1, &fbo_tex);
+        glBindTexture(GL_TEXTURE_2D, fbo_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fbo_tex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+            glViewport(0, 0, 64, 64);
+            glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, 64, 0, 64, -1, 1);
+            glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+            glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+            glColor3f(1, 1, 0); draw_quad(0, 0, 64, 64);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        set_ortho_2d();
+        glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, fbo_tex);
+        glColor3f(1, 1, 1); draw_quad(300, 320, 380, 420);
+        glDisable(GL_TEXTURE_2D);
+        glDeleteFramebuffers(1, &fbo);
+        probe_patch("fbo_rtt", 336, 366, 255, 255, 0);
+    }
+
+    // 26. GLSL 1.20 Fragment Shader (RGB invert when GL 2.0+ pipe is advertised)
+    {
+        const char* ver = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        const bool has_gl2 = (ver && ver[0] >= '2');
+        if (has_gl2) {
+            const char* fs_src = "void main() { gl_FragColor = 1.0 - gl_Color; }\n";
+            GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+            glShaderSource(fs, 1, &fs_src, nullptr);
+            glCompileShader(fs);
+            GLuint prog = glCreateProgram();
+            glAttachShader(prog, fs);
+            glLinkProgram(prog);
+            glUseProgram(prog);
+            glColor4f(1, 0, 0, 1);
+            draw_quad(400, 320, 480, 420);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+            glDeleteShader(fs);
+            probe_patch("glsl_fs_invert", 436, 366, 0, 255, 255);
+        } else {
+            glColor4f(0, 1, 1, 1);
+            draw_quad(400, 320, 480, 420);
+            probe_patch("glsl_fs_skip_gl15", 436, 366, 0, 255, 255);
+        }
+    }
+
+    // 27. 3D Perspective UV accuracy + Near-Plane Clipping (CRITICAL for Quake!)
+    // Render into bottom half (y=460..740) using glFrustum
+    {
+        // 27a. Perspective-correct UV test on a strongly foreshortened horizontal floor quad
+        // Left half of bottom region: viewport (20, 460, 460, 280)
+        glViewport(20, 460, 460, 280);
+        glMatrixMode(GL_PROJECTION); glLoadIdentity();
+        glFrustum(-1.0, 1.0, -1.0, 1.0, 1.0, 20.0);
+        glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+        glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE); glDepthFunc(GL_LESS);
+
+        // 2x1 texture: left half (u < 0.5) = RED, right half (u >= 0.5) = GREEN
+        GLuint tex_split = 0;
+        static const uint8_t split_px[2 * 4] = {255, 0, 0, 255,  0, 255, 0, 255};
+        glGenTextures(1, &tex_split);
+        glBindTexture(GL_TEXTURE_2D, tex_split);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, split_px);
+
+        // Quad receding in Z from z=-2 (u=0, red) to z=-10 (u=1, green).
+        // At screen center (ndc_x=0):
+        //   - Perspective-correct u = (0/2 + 1/10) / (1/2 + 1/10) = 0.1 / 0.6 = 0.167 < 0.5 -> MUST BE RED!
+        //   - Affine (broken!) u = 0.50 -> would be GREEN on the right of center!
+        // Specifically at ndc_x = +0.2 (x = 20 + 460*0.6 = 296):
+        //   alpha = 0.6, persp u = (0.6/10) / (0.4/2 + 0.6/10) = 0.06 / 0.26 = 0.231 < 0.5 -> RED!
+        //   affine u = 0.6 > 0.5 -> GREEN!
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, tex_split);
+        glColor4f(1, 1, 1, 1);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 0); glVertex3f(-2.0f, -1.5f, -2.0f);
+        glTexCoord2f(1, 0); glVertex3f(10.0f, -7.5f, -10.0f);
+        glTexCoord2f(1, 1); glVertex3f(10.0f,  7.5f, -10.0f);
+        glTexCoord2f(0, 1); glVertex3f(-2.0f,  1.5f, -2.0f);
+        glEnd();
+        glDisable(GL_TEXTURE_2D);
+        probe_patch("persp_uv_correct", 296, 598, 255, 0, 0);
+
+        // 27b. Near-plane clipping test (quad straddling z=-near=-1.0 from z=+0.5 behind eye to z=-4.0!)
+        // Right half of bottom region: viewport (520, 460, 460, 280)
+        glViewport(520, 460, 460, 280);
+        glColor4f(0.2f, 0.8f, 1.0f, 1.0f);
+        glBegin(GL_QUADS);
+        glVertex3f(-2.0f, -1.0f,  0.5f); // behind near plane (z > -1)!
+        glVertex3f( 2.0f, -1.0f,  0.5f); // behind near plane!
+        glVertex3f( 2.0f,  1.0f, -4.0f); // in front of near plane
+        glVertex3f(-2.0f,  1.0f, -4.0f); // in front of near plane
+        glEnd();
+        // Center of viewport (520 + 230 = 750, 460 + 140 = 600) MUST be covered by clipped quad!
+        probe_patch("near_plane_clip_mid", 748, 598, 51, 204, 255);
+        // Bottom-center inside clipped edge (z=-1 -> y=-0.333 -> screen_y=553; probe at y=566)
+        probe_patch("near_plane_clip_near", 748, 566, 51, 204, 255);
+
+        glDisable(GL_DEPTH_TEST);
+    }
+
+    if (ppm_path) save_ppm(ppm_path, 2);
+
+    // =========================================================================
+    // PASS 2: Full-screen Stencil Mask Test (separate pass so it doesn't clobber PPM)
+    // =========================================================================
+    set_ortho_2d();
+    reset_state();
+    glClearColor(0, 0, 0, 1);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, 1, 0xFFu);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    draw_quad(256, 192, 768, 576);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glStencilFunc(GL_EQUAL, 1, 0xFFu);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glColor3f(0, 1, 0);
+    draw_quad(0, 0, static_cast<float>(g_W), static_cast<float>(g_H));
+    glStencilFunc(GL_NOTEQUAL, 1, 0xFFu);
+    glColor3f(0, 0, 1);
+    draw_quad(0, 0, static_cast<float>(g_W), static_cast<float>(g_H));
+    glDisable(GL_STENCIL_TEST);
+    probe_patch("stencil_eq_in",   512, 384, 0, 255, 0);
+    probe_patch("stencil_neq_out",  16,  16, 0, 0, 255);
+
+    glSwapBuffers(false);
+    printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

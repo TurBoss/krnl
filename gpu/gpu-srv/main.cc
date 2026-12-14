@@ -733,7 +733,9 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
                 if (src.is_vram && dev->hw_set_scanout) {
-                    dev->hw_set_scanout(dev, src.vram_off, vsync);
+                    if (dev->hw_set_scanout(dev, src.vram_off, vsync)) {
+                        g_active_crtc_handle = arg(1);
+                    }
                 } else if (src.pixels != dst.pixels) {
                     const uint32_t w = arg(4) ? arg(4) : src.width;
                     const uint32_t h = arg(5) ? arg(5) : src.height;
