@@ -5212,14 +5212,14 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             }
             return false;
         };
-        const bool ok = check_caps("/proc/0/status", "caps=0x7f") &&
+        const bool ok = check_caps("/proc/0/status", "caps=0xff") &&
                         check_caps("/proc/1/status", "caps=0x3") &&
                         check_caps("/proc/2/status", "caps=0x6") &&
                         check_caps("/proc/3/status", "caps=0x2") &&
                         check_caps("/proc/4/status", "caps=0xa") &&
                         check_caps("/proc/7/status", "caps=0x70");
         sh_print(ring, cons_fd, shm_id, shm_buf,
-                 ok ? "[sh] cap_audit OK (init=0x7f cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70)\n"
+                 ok ? "[sh] cap_audit OK (init=0xff cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70)\n"
                     : "[sh] cap_audit FAIL\n");
     } else if (cmd_eq(cmd, "env")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/env");
