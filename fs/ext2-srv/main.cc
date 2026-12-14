@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/lru_cache.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
 
@@ -34,9 +35,9 @@ uint8_t* g_tftp_disk = nullptr;
 bool g_use_mem_disk = false;
 char g_ctl_resp[128] = "ok\n";
 
-constexpr uint32_t kExt2CacheBytes  = 16384u;
-constexpr uint32_t kSectorBounceOff = kExt2CacheBytes; // Dedicated 4 KiB bounce page after block cache
-constexpr uint32_t kExt2ShmBytes    = kExt2CacheBytes + 4096u;
+constexpr uint32_t kBlockBounceOff  = 0u;    // Dedicated 4 KiB block I/O bounce page
+constexpr uint32_t kSectorBounceOff = 4096u; // Dedicated 4 KiB sector I/O bounce page
+constexpr uint32_t kExt2ShmBytes    = 8192u;
 
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
     static uint32_t s_cached_epoch = 0;
@@ -144,40 +145,36 @@ struct Ext2Fs {
     uint16_t bg_free_inodes;
     uint16_t bg_used_dirs;
 
-    uint8_t sb_raw[1024];
-    uint8_t gd_raw[4096];
-    bool sb_gd_dirty;
+    uint8_t  sb_raw[1024];
+    uint8_t* gd_raw;
+    uint32_t gd_blocks;
+    size_t   gd_map_bytes;
+    bool     sb_gd_dirty;
 
-    static constexpr size_t kMaxCacheSlots = 16;
-    size_t   cache_slot_count;
-    uint32_t cache_blk[kMaxCacheSlots];
-    uint32_t cache_age[kMaxCacheSlots];
-    bool     cache_valid[kMaxCacheSlots];
-    bool     cache_dirty[kMaxCacheSlots];
-    uint32_t cache_clock;
-    uint32_t cache_hits;
-    uint32_t cache_misses;
+    struct InodeRaw {
+        uint8_t raw[128];
+    };
+    usr::BlockLruCache blk_cache;
+    usr::LruCache<uint32_t, InodeRaw> inode_cache;
 
-    uint32_t gd_block_bitmap(uint32_t g) const { return rd_le32(gd_raw + g * desc_size + 0); }
-    uint32_t gd_inode_bitmap(uint32_t g) const { return rd_le32(gd_raw + g * desc_size + 4); }
-    uint32_t gd_inode_table(uint32_t g)  const { return rd_le32(gd_raw + g * desc_size + 8); }
-    uint16_t gd_free_blocks(uint32_t g)  const { return rd_le16(gd_raw + g * desc_size + 12); }
-    uint16_t gd_free_inodes(uint32_t g)  const { return rd_le16(gd_raw + g * desc_size + 14); }
-    uint16_t gd_used_dirs(uint32_t g)    const { return rd_le16(gd_raw + g * desc_size + 16); }
-    void set_gd_free_blocks(uint32_t g, uint16_t v) { wr_le16(gd_raw + g * desc_size + 12, v); if (g == 0) bg_free_blocks = v; }
-    void set_gd_free_inodes(uint32_t g, uint16_t v) { wr_le16(gd_raw + g * desc_size + 14, v); if (g == 0) bg_free_inodes = v; }
-    void set_gd_used_dirs(uint32_t g, uint16_t v)   { wr_le16(gd_raw + g * desc_size + 16, v); if (g == 0) bg_used_dirs = v; }
+    uint32_t gd_block_bitmap(uint32_t g) const { return rd_le32(gd_raw + static_cast<size_t>(g) * desc_size + 0); }
+    uint32_t gd_inode_bitmap(uint32_t g) const { return rd_le32(gd_raw + static_cast<size_t>(g) * desc_size + 4); }
+    uint32_t gd_inode_table(uint32_t g)  const { return rd_le32(gd_raw + static_cast<size_t>(g) * desc_size + 8); }
+    uint16_t gd_free_blocks(uint32_t g)  const { return rd_le16(gd_raw + static_cast<size_t>(g) * desc_size + 12); }
+    uint16_t gd_free_inodes(uint32_t g)  const { return rd_le16(gd_raw + static_cast<size_t>(g) * desc_size + 14); }
+    uint16_t gd_used_dirs(uint32_t g)    const { return rd_le16(gd_raw + static_cast<size_t>(g) * desc_size + 16); }
+    void set_gd_free_blocks(uint32_t g, uint16_t v) { wr_le16(gd_raw + static_cast<size_t>(g) * desc_size + 12, v); if (g == 0) bg_free_blocks = v; }
+    void set_gd_free_inodes(uint32_t g, uint16_t v) { wr_le16(gd_raw + static_cast<size_t>(g) * desc_size + 14, v); if (g == 0) bg_free_inodes = v; }
+    void set_gd_used_dirs(uint32_t g, uint16_t v)   { wr_le16(gd_raw + static_cast<size_t>(g) * desc_size + 16, v); if (g == 0) bg_used_dirs = v; }
 
-    bool blk_io_direct_slot(bool is_write, uint32_t blk, size_t slot) {
+    bool blk_io_direct(bool is_write, uint32_t blk, uint8_t* buf) {
         const uint32_t start_sec = blk * sec_per_blk;
-        const uint32_t off_bytes = static_cast<uint32_t>(slot) * block_size;
         if (g_use_mem_disk) {
             const uint32_t max_blk = (g_tftp_disk ? kTftpDiskBlocks : kMemDiskBlocks) * 1024u / block_size;
             if (blk >= max_blk) return false;
             uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
             if (!base) return false;
             uint8_t* mem = base + static_cast<size_t>(blk) * block_size;
-            uint8_t* buf = reinterpret_cast<uint8_t*>(shm_buf) + off_bytes;
             if (is_write) {
                 for (size_t i = 0; i < block_size; ++i) mem[i] = buf[i];
             } else {
@@ -185,11 +182,15 @@ struct Ext2Fs {
             }
             return true;
         }
+        uint8_t* bounce = reinterpret_cast<uint8_t*>(shm_buf) + kBlockBounceOff;
+        if (is_write) {
+            for (size_t i = 0; i < block_size; ++i) bounce[i] = buf[i];
+        }
         abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                     static_cast<uint32_t>(blk_fd), 0, block_size, 0, is_write ? 301 : 300);
         sq.flags = abi::kSqeFlagShm;
         sq.aux[0] = shm_id;
-        sq.offset = off_bytes;
+        sq.offset = kBlockBounceOff;
         sq.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + start_sec) << 9;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
@@ -200,50 +201,49 @@ struct Ext2Fs {
             sync.aux[0] = shm_id;
             sync.offset = 0;
             while (usr::ring_call(*ring, sync) == abi::kErrAgain) {}
+        } else {
+            for (size_t i = 0; i < block_size; ++i) buf[i] = bounce[i];
         }
         return true;
     }
 
-    size_t cache_pick_slot(uint32_t blk, bool* was_hit) {
-        const size_t nslots = cache_slot_count ? cache_slot_count : 1u;
-        for (size_t i = 0; i < nslots; ++i) {
-            if (cache_valid[i] && cache_blk[i] == blk) {
-                cache_age[i] = ++cache_clock;
-                *was_hit = true;
-                return i;
-            }
+    uint8_t* cache_get(uint32_t blk, uint32_t* slot_out = nullptr) {
+        if (!blk_cache.ready()) return nullptr;
+        uint32_t s = blk_cache.lookup(blk);
+        if (s != usr::kCacheNil) {
+            if (slot_out) *slot_out = s;
+            return blk_cache.slot_data(s);
         }
-        size_t victim = 0;
-        uint32_t oldest = 0xFFFFFFFFu;
-        for (size_t i = 0; i < nslots; ++i) {
-            if (!cache_valid[i]) { victim = i; break; }
-            if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
+        s = blk_cache.insert_or_acquire(blk, [&](uint64_t old_blk, uint8_t* old_data) {
+            blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
+        });
+        if (s == usr::kCacheNil) return nullptr;
+        uint8_t* data = blk_cache.slot_data(s);
+        if (!blk_io_direct(false, blk, data)) {
+            blk_cache.invalidate(blk);
+            return nullptr;
         }
-        if (cache_valid[victim] && cache_dirty[victim]) {
-            blk_io_direct_slot(true, cache_blk[victim], victim);
-            cache_dirty[victim] = false;
-        }
-        *was_hit = false;
-        return victim;
+        if (slot_out) *slot_out = s;
+        return data;
     }
 
-    uint8_t* cache_get(uint32_t blk, size_t* slot_out = nullptr) {
-        if (cache_slot_count == 0) return nullptr;
-        bool hit = false;
-        const size_t s = cache_pick_slot(blk, &hit);
-        if (hit) {
-            ++cache_hits;
-            if (slot_out) *slot_out = s;
-            return reinterpret_cast<uint8_t*>(shm_buf) + s * block_size;
+    uint8_t* cache_acquire_for_write(uint32_t blk, bool load_existing, uint32_t* slot_out = nullptr) {
+        if (!blk_cache.ready()) return nullptr;
+        bool existed = false;
+        const uint32_t s = blk_cache.insert_or_acquire(blk, [&](uint64_t old_blk, uint8_t* old_data) {
+            blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
+        }, &existed);
+        if (s == usr::kCacheNil) return nullptr;
+        uint8_t* data = blk_cache.slot_data(s);
+        if (!existed && load_existing) {
+            if (!blk_io_direct(false, blk, data)) {
+                blk_cache.invalidate(blk);
+                return nullptr;
+            }
         }
-        ++cache_misses;
-        if (!blk_io_direct_slot(false, blk, s)) return nullptr;
-        cache_valid[s] = true;
-        cache_dirty[s] = false;
-        cache_blk[s] = blk;
-        cache_age[s] = ++cache_clock;
+        blk_cache.mark_dirty(s);
         if (slot_out) *slot_out = s;
-        return reinterpret_cast<uint8_t*>(shm_buf) + s * block_size;
+        return data;
     }
 
     bool read_block(uint32_t blk, uint8_t* out) {
@@ -254,16 +254,11 @@ struct Ext2Fs {
     }
 
     bool write_block(uint32_t blk, const uint8_t* in) {
-        bool hit = false;
-        const size_t s = cache_pick_slot(blk, &hit);
-        uint8_t* dst = reinterpret_cast<uint8_t*>(shm_buf) + s * block_size;
+        uint8_t* dst = cache_acquire_for_write(blk, false);
+        if (!dst) return false;
         if (in != dst) {
             for (size_t i = 0; i < block_size; ++i) dst[i] = in[i];
         }
-        cache_valid[s] = true;
-        cache_dirty[s] = true;
-        cache_blk[s] = blk;
-        cache_age[s] = ++cache_clock;
         return true;
     }
 
@@ -280,11 +275,20 @@ struct Ext2Fs {
         }
         const uint32_t gd_blk = (block_size == 1024u) ? 2u : 1u;
         sb_gd_dirty = false;
-        return write_block(gd_blk, gd_raw);
+        for (uint32_t b = 0; b < gd_blocks; ++b) {
+            if (!write_block(gd_blk + b, gd_raw + static_cast<size_t>(b) * block_size)) return false;
+        }
+        return true;
     }
 
     bool read_inode(uint32_t ino, uint8_t out[128]) {
         if (ino == 0 || ino > inodes_count || inodes_per_group == 0) return false;
+        if (inode_cache.ready()) {
+            if (const InodeRaw* cached = inode_cache.lookup(ino)) {
+                for (size_t i = 0; i < 128; ++i) out[i] = cached->raw[i];
+                return true;
+            }
+        }
         const uint32_t g = (ino - 1u) / inodes_per_group;
         if (g >= num_groups) return false;
         const uint32_t idx = (ino - 1u) % inodes_per_group;
@@ -294,6 +298,11 @@ struct Ext2Fs {
         const uint8_t* p = cache_get(blk);
         if (!p) return false;
         for (size_t i = 0; i < 128; ++i) out[i] = p[off + i];
+        if (inode_cache.ready()) {
+            if (InodeRaw* ic = inode_cache.insert_or_acquire(ino)) {
+                for (size_t i = 0; i < 128; ++i) ic->raw[i] = out[i];
+            }
+        }
         return true;
     }
 
@@ -305,11 +314,16 @@ struct Ext2Fs {
         const uint32_t byte_off = idx * inode_size;
         const uint32_t blk = gd_inode_table(g) + (byte_off / block_size);
         const uint32_t off = byte_off % block_size;
-        size_t slot = 0;
+        uint32_t slot = 0;
         uint8_t* p = cache_get(blk, &slot);
         if (!p) return false;
         for (size_t i = 0; i < 128; ++i) p[off + i] = in[i];
-        cache_dirty[slot] = true;
+        blk_cache.mark_dirty(slot);
+        if (inode_cache.ready()) {
+            if (InodeRaw* ic = inode_cache.insert_or_acquire(ino)) {
+                for (size_t i = 0; i < 128; ++i) ic->raw[i] = in[i];
+            }
+        }
         return true;
     }
 
@@ -331,14 +345,10 @@ struct Ext2Fs {
                     if (gf > 0) set_gd_free_blocks(g, static_cast<uint16_t>(gf - 1u));
                     sb_gd_dirty = true;
                     const uint32_t blk = grp_start + i;
-                    bool hit = false;
-                    const size_t s = cache_pick_slot(blk, &hit);
-                    uint8_t* dst = reinterpret_cast<uint8_t*>(shm_buf) + s * block_size;
-                    for (uint32_t k = 0; k < block_size; ++k) dst[k] = 0;
-                    cache_valid[s] = true;
-                    cache_dirty[s] = true;
-                    cache_blk[s] = blk;
-                    cache_age[s] = ++cache_clock;
+                    uint8_t* dst = cache_acquire_for_write(blk, false);
+                    if (dst) {
+                        for (uint32_t k = 0; k < block_size; ++k) dst[k] = 0;
+                    }
                     return blk;
                 }
             }
@@ -361,6 +371,7 @@ struct Ext2Fs {
             ++free_blocks_count;
             set_gd_free_blocks(g, static_cast<uint16_t>(gd_free_blocks(g) + 1u));
             sb_gd_dirty = true;
+            blk_cache.invalidate(blk);
         }
     }
 
@@ -400,6 +411,7 @@ struct Ext2Fs {
             ++free_inodes_count;
             set_gd_free_inodes(g, static_cast<uint16_t>(gd_free_inodes(g) + 1u));
             sb_gd_dirty = true;
+            inode_cache.invalidate(ino);
         }
     }
 
@@ -1009,13 +1021,9 @@ struct Ext2Fs {
         if (sb_gd_dirty) {
             flush_super_and_gd();
         }
-        const size_t nslots = cache_slot_count ? cache_slot_count : 1u;
-        for (size_t i = 0; i < nslots; ++i) {
-            if (cache_valid[i] && cache_dirty[i]) {
-                blk_io_direct_slot(true, cache_blk[i], i);
-                cache_dirty[i] = false;
-            }
-        }
+        blk_cache.flush_all([&](uint64_t blk, uint8_t* data) {
+            blk_io_direct(true, static_cast<uint32_t>(blk), data);
+        });
         if (!g_use_mem_disk) {
             abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
             sync.aux[1] = 0;
@@ -1204,8 +1212,21 @@ struct Ext2Fs {
         if (log_bs > 2u) return false; // support 1 KiB, 2 KiB, 4 KiB blocks
         block_size        = 1024u << log_bs;
         sec_per_blk       = block_size / 512u;
-        cache_slot_count  = 16384u / block_size;
-        if (cache_slot_count > kMaxCacheSlots) cache_slot_count = kMaxCacheSlots;
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+        constexpr size_t kExt2CacheMinBytes = 256u * 1024u;
+        constexpr size_t kExt2CacheMaxBytes = 16u * 1024u * 1024u;
+        constexpr uint32_t kInodeMinEntries = 512u;
+        constexpr uint32_t kInodeMaxEntries = 4096u;
+#else
+        constexpr size_t kExt2CacheMinBytes = 128u * 1024u;
+        constexpr size_t kExt2CacheMaxBytes = 2u * 1024u * 1024u;
+        constexpr uint32_t kInodeMinEntries = 256u;
+        constexpr uint32_t kInodeMaxEntries = 1024u;
+#endif
+        if (!blk_cache.init_scaled(*ring, block_size, 4u, kExt2CacheMinBytes, kExt2CacheMaxBytes, 8u)) {
+            return false;
+        }
+        inode_cache.init_scaled(*ring, 1u, kInodeMinEntries, kInodeMaxEntries, 32u);
         blocks_per_group  = rd_le32(sb_raw + 32);
         inodes_per_group  = rd_le32(sb_raw + 40);
         if (blocks_per_group == 0 || inodes_per_group == 0) return false;
@@ -1219,13 +1240,19 @@ struct Ext2Fs {
         if (desc_size > 64u) desc_size = 64u;
         const uint32_t data_blks = (blocks_count > first_data_block) ? (blocks_count - first_data_block) : 1u;
         num_groups = (data_blks + blocks_per_group - 1u) / blocks_per_group;
-        const uint32_t max_groups = block_size / desc_size;
         if (num_groups == 0) num_groups = 1u;
-        if (num_groups > max_groups) num_groups = max_groups;
+        if (num_groups > 65536u) num_groups = 65536u;
+        const uint32_t gd_bytes = num_groups * desc_size;
+        gd_blocks = (gd_bytes + block_size - 1u) / block_size;
+        gd_raw = reinterpret_cast<uint8_t*>(
+            usr::cache_kmap_alloc(*ring, static_cast<size_t>(gd_blocks) * block_size, &gd_map_bytes));
+        if (!gd_raw) return false;
         sb_gd_dirty = false;
 
         const uint32_t gd_blk = (block_size == 1024u) ? 2u : 1u;
-        if (!read_block(gd_blk, gd_raw)) return false;
+        for (uint32_t b = 0; b < gd_blocks; ++b) {
+            if (!read_block(gd_blk + b, gd_raw + static_cast<size_t>(b) * block_size)) return false;
+        }
         bg_block_bitmap = gd_block_bitmap(0);
         bg_inode_bitmap = gd_inode_bitmap(0);
         bg_inode_table  = gd_inode_table(0);
@@ -1787,18 +1814,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             wr_le32(ino_raw + 28, rd_le32(ino_raw + 28) + fs.sec_per_blk);
                             is_new = true;
                         }
-                        bool hit = false;
-                        const size_t slot = fs.cache_pick_slot(phys, &hit);
-                        uint8_t* cblk = reinterpret_cast<uint8_t*>(fs.shm_buf) + slot * fs.block_size;
+                        uint8_t* cblk = fs.cache_acquire_for_write(phys, !is_new);
+                        if (!cblk) {
+                            reply_status = abi::kErrInval;
+                            break;
+                        }
                         if (is_new) {
                             for (uint32_t k = 0; k < fs.block_size; ++k) cblk[k] = 0;
-                        } else if (!hit) {
-                            fs.blk_io_direct_slot(false, phys, slot);
                         }
-                        fs.cache_valid[slot] = true;
-                        fs.cache_dirty[slot] = true;
-                        fs.cache_blk[slot] = phys;
-                        fs.cache_age[slot] = ++fs.cache_clock;
                         for (size_t i = 0; i < chunk; ++i) {
                             cblk[boff + i] = static_cast<uint8_t>(src[written + i]);
                         }

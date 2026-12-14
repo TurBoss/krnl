@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/endian.h"
+#include "common/lru_cache.h"
 #include "common/ring_client.h"
 #include "drivers/blk_drv.h"
 
@@ -15,13 +16,13 @@ uintptr_t shm_va_base() {
 #if defined(__mips__)
     return 0x00000010002C0000ULL;
 #else
-    return 0x0000001000400000ULL;
+    return 0x0000001004000000ULL;
 #endif
 #else
 #if defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
     return 0x102C0000U;
 #else
-    return 0x10400000U;
+    return 0x14000000U;
 #endif
 #endif
 }
@@ -326,22 +327,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kBlkCtlPath),
         sizeof(kBlkCtlPath) - 1, 0, 107));
 
-    // 64-entry (32 KiB) LRU block cache with dirty-sector coalescing & multi-sector writeback
-    struct CacheSlot {
-        bool     valid = false;
-        bool     dirty = false;
-        uint64_t lba = 0;
-        uint32_t tick = 0;
-        uint8_t  data[512]{};
-    };
-    static constexpr size_t kCacheSlots = 64;
-    static CacheSlot g_cache[kCacheSlots]{};
-    uint32_t cache_tick = 1;
-    uint32_t cache_hits = 0;
-    uint32_t cache_misses = 0;
-    uint32_t cache_dirty = 0;
-    uint32_t cache_flushes = 0;
-    uint32_t cache_evictions = 0;
+    // Dynamically scaled kMap-backed O(1) hash+LRU 4 KiB page/block cache (~2% of usable RAM).
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    constexpr size_t kBlkCacheMinBytes = 256u * 1024u;
+    constexpr size_t kBlkCacheMaxBytes = 16u * 1024u * 1024u;
+#else
+    constexpr size_t kBlkCacheMinBytes = 128u * 1024u;
+    constexpr size_t kBlkCacheMaxBytes = 4u * 1024u * 1024u;
+#endif
+    usr::BlockLruCache blk_cache;
+    blk_cache.init_scaled(ring, 4096u, 5u, kBlkCacheMinBytes, kBlkCacheMaxBytes, 8u);
     uint32_t cache_dma_multi = 0;
 
     // Allocate up to 64 KiB contiguous DMA bounce buffer for single-doorbell multi-sector DMA
@@ -464,81 +459,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         mb();
         return ok;
     };
-    auto cache_find = [&](uint64_t lba) -> int32_t {
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (g_cache[i].valid && g_cache[i].lba == lba) return static_cast<int32_t>(i);
-        }
-        return -1;
+    auto cache_writeback_page = [&](uint64_t page_idx, uint8_t* data) {
+        hw_write_raw(page_idx << 3, data, 4096u);
     };
     auto cache_flush_all = [&]() {
-        static uint8_t wbatch[4096];
-        for (size_t iter = 0; iter < kCacheSlots; ++iter) {
-            // Find lowest dirty LBA
-            int32_t best = -1;
-            uint64_t best_lba = 0xFFFFFFFFFFFFFFFFULL;
-            for (size_t i = 0; i < kCacheSlots; ++i) {
-                if (g_cache[i].valid && g_cache[i].dirty && (best < 0 || g_cache[i].lba < best_lba)) {
-                    best_lba = g_cache[i].lba;
-                    best = static_cast<int32_t>(i);
-                }
-            }
-            if (best < 0) break;
-            // Coalesce up to 8 contiguous dirty sectors (4 KiB) into one DMA write
-            int32_t run_slots[8];
-            uint32_t run = 0;
-            while (run < 8u && best_lba <= 0xFFFFFFFFFFFFFFFFULL - run) {
-                const int32_t idx = cache_find(best_lba + run);
-                if (idx < 0 || !g_cache[idx].dirty) break;
-                fast_copy(wbatch + run * 512u, g_cache[idx].data, 512u);
-                run_slots[run] = idx;
-                ++run;
-            }
-            if (run == 0) break;
-            if (!hw_write_raw(best_lba, wbatch, run * 512u)) break;
-            for (uint32_t j = 0; j < run; ++j) {
-                g_cache[run_slots[j]].dirty = false;
-                if (cache_dirty > 0) --cache_dirty;
-            }
-            ++cache_flushes;
+        blk_cache.flush_all(cache_writeback_page);
+    };
+    auto cache_flush_range = [&](uint64_t first_sec, uint32_t nsecs) {
+        if (!blk_cache.ready() || nsecs == 0 || blk_cache.stats().dirty_slots == 0) return;
+        const uint64_t p0 = first_sec >> 3;
+        const uint64_t p1 = (first_sec + nsecs - 1u) >> 3;
+        for (uint64_t p = p0; p <= p1; ++p) {
+            blk_cache.flush_key(p, cache_writeback_page);
         }
     };
-    auto cache_alloc_slot = [&](uint64_t lba) -> size_t {
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (!g_cache[i].valid) {
-                g_cache[i].valid = true;
-                g_cache[i].dirty = false;
-                g_cache[i].lba = lba;
-                g_cache[i].tick = ++cache_tick;
-                return i;
-            }
+    auto cache_invalidate_range = [&](uint64_t first_sec, uint32_t nsecs) {
+        if (!blk_cache.ready() || nsecs == 0) return;
+        cache_flush_range(first_sec, nsecs);
+        const uint64_t p0 = first_sec >> 3;
+        const uint64_t p1 = (first_sec + nsecs - 1u) >> 3;
+        for (uint64_t p = p0; p <= p1; ++p) {
+            blk_cache.invalidate(p);
         }
-        // Evict least-recently-used slot (prefer clean slots first)
-        size_t victim = 0;
-        uint32_t oldest = 0xFFFFFFFFu;
-        bool found_clean = false;
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (!g_cache[i].dirty && (!found_clean || g_cache[i].tick < oldest)) {
-                found_clean = true;
-                oldest = g_cache[i].tick;
-                victim = i;
-            }
-        }
-        if (!found_clean) {
-            for (size_t i = 0; i < kCacheSlots; ++i) {
-                if (g_cache[i].tick < oldest) { oldest = g_cache[i].tick; victim = i; }
-            }
-            if (hw_write_raw(g_cache[victim].lba, g_cache[victim].data, 512u)) {
-                ++cache_flushes;
-            }
-            g_cache[victim].dirty = false;
-            if (cache_dirty > 0) --cache_dirty;
-        }
-        ++cache_evictions;
-        g_cache[victim].valid = true;
-        g_cache[victim].dirty = false;
-        g_cache[victim].lba = lba;
-        g_cache[victim].tick = ++cache_tick;
-        return victim;
     };
 
     abi::IpcMsg msg;
@@ -562,24 +504,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0 && msg.len > 0) {
                     char* dst = map_client_shm(ring, msg.shm_id);
                     if (dst && msg.shm_offset <= 262144u && msg.len <= 262144u - msg.shm_offset) {
-                        char ctxt[192]{};
+                        char ctxt[256]{};
+                        const usr::CacheStats& cst = blk_cache.stats();
                         size_t pos = 0;
                         pos = usr::append_str(ctxt, pos, "drv=");
                         pos = usr::append_str(ctxt, pos, (dev && dev->name) ? dev->name : "ramdisk");
                         pos = usr::append_str(ctxt, pos, " hits=");
-                        pos = usr::append_uint(ctxt, pos, cache_hits);
+                        pos = usr::append_uint(ctxt, pos, cst.hits);
                         pos = usr::append_str(ctxt, pos, " misses=");
-                        pos = usr::append_uint(ctxt, pos, cache_misses);
+                        pos = usr::append_uint(ctxt, pos, cst.misses);
                         pos = usr::append_str(ctxt, pos, " dirty=");
-                        pos = usr::append_uint(ctxt, pos, cache_dirty);
-                        pos = usr::append_str(ctxt, pos, " flushes=");
-                        pos = usr::append_uint(ctxt, pos, cache_flushes);
+                        pos = usr::append_uint(ctxt, pos, cst.dirty_slots);
+                        pos = usr::append_str(ctxt, pos, " dirty_flushes=");
+                        pos = usr::append_uint(ctxt, pos, cst.dirty_writes);
                         pos = usr::append_str(ctxt, pos, " evictions=");
-                        pos = usr::append_uint(ctxt, pos, cache_evictions);
+                        pos = usr::append_uint(ctxt, pos, cst.evictions);
                         pos = usr::append_str(ctxt, pos, " dma_multi=");
                         pos = usr::append_uint(ctxt, pos, cache_dma_multi);
                         pos = usr::append_str(ctxt, pos, " slots=");
-                        pos = usr::append_uint(ctxt, pos, kCacheSlots);
+                        pos = usr::append_uint(ctxt, pos, cst.slots);
+                        pos = usr::append_str(ctxt, pos, " bytes=");
+                        pos = usr::append_uint(ctxt, pos, cst.capacity_bytes);
                         if (dev1) {
                             pos = usr::append_str(ctxt, pos, " blk1=");
                             pos = usr::append_str(ctxt, pos, dev1->name ? dev1->name : "disk");
@@ -683,7 +628,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (valid_ep && msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     reply_code = abi::kErrOk;
                 } else if (valid_ep && is_read && msg.len == 0) {
-                    if (cache_dirty > 0) cache_flush_all();
+                    if (blk_cache.stats().dirty_slots > 0) cache_flush_all();
                     reply_code = 0;
                 } else if (valid_ep && (is_read || is_write) && msg.shm_id != 0 && msg.len > 0) {
                     const uint64_t part_bytes = (lba_limit == 0xFFFFFFFFFFFFFFFFULL)
@@ -702,7 +647,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (part_bytes != 0xFFFFFFFFFFFFFFFFULL && req_len > part_bytes - msg.file_offset) {
                                 req_len = static_cast<uint32_t>(part_bytes - msg.file_offset);
                             }
-                            if (cache_dirty > 0) cache_flush_all();
+                            const uint64_t first_sec = lba_base + (msg.file_offset >> 9);
+                            const uint64_t end_byte = msg.file_offset + req_len;
+                            const uint32_t span_secs = static_cast<uint32_t>(((end_byte + 511u) >> 9) - (msg.file_offset >> 9));
+                            cache_flush_range(first_sec, span_secs);
                             char* dst = map_client_shm(ring, msg.shm_id);
                             if (dst) {
                                 uint8_t sec_buf[512];
@@ -739,72 +687,72 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else {
                             const uint64_t phys_sec = lba_base + lba_off;
                             bool done_cached = false;
-                            // LRU sector cache for <= 4 KiB sector-aligned I/O (zero-I/O read hits + dirty write coalescing)
-                            if ((req_len & 511u) == 0 && req_len <= 4096u) {
+                            // O(1) hash+LRU 4 KiB page cache for <= 4 KiB sector-aligned I/O.
+                            if ((req_len & 511u) == 0 && req_len <= 4096u && blk_cache.ready()) {
                                 char* dst = map_client_shm(ring, msg.shm_id);
                                 if (dst) {
                                     uint8_t* target = reinterpret_cast<uint8_t*>(dst + msg.shm_offset);
-                                    if (is_write) {
-                                        for (uint32_t s = 0; s < nsecs; ++s) {
-                                            int32_t idx = cache_find(phys_sec + s);
-                                            if (idx < 0) {
-                                                idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
-                                                ++cache_misses;
-                                            } else {
-                                                g_cache[idx].tick = ++cache_tick;
-                                                ++cache_hits;
-                                            }
-                                            fast_copy(g_cache[idx].data, target + s * 512u, 512u);
-                                            if (!g_cache[idx].dirty) { g_cache[idx].dirty = true; ++cache_dirty; }
-                                        }
-                                        if (cache_dirty >= 48u) cache_flush_all();
-                                        done_cached = true;
-                                    } else {
-                                        bool all_hit = true;
-                                        for (uint32_t s = 0; s < nsecs; ++s) {
-                                            if (cache_find(phys_sec + s) < 0) { all_hit = false; break; }
-                                        }
-                                        if (all_hit) {
-                                            for (uint32_t s = 0; s < nsecs; ++s) {
-                                                const int32_t idx = cache_find(phys_sec + s);
-                                                g_cache[idx].tick = ++cache_tick;
-                                                fast_copy(target + s * 512u, g_cache[idx].data, 512u);
-                                                ++cache_hits;
-                                            }
-                                            mb();
-                                            done_cached = true;
-                                        } else {
-                                            // Flush dirty slots overlapping this range, read whole run in one DMA, populate cache
-                                            for (uint32_t s = 0; s < nsecs; ++s) {
-                                                const int32_t idx = cache_find(phys_sec + s);
-                                                if (idx >= 0 && g_cache[idx].dirty) { cache_flush_all(); break; }
-                                            }
-                                            if (hw_read_raw(phys_sec, target, req_len)) {
-                                                for (uint32_t s = 0; s < nsecs; ++s) {
-                                                    int32_t idx = cache_find(phys_sec + s);
-                                                    if (idx < 0) idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
-                                                    else g_cache[idx].tick = ++cache_tick;
-                                                    fast_copy(g_cache[idx].data, target + s * 512u, 512u);
-                                                    ++cache_misses;
+                                    uint32_t done_secs = 0;
+                                    while (done_secs < nsecs) {
+                                        const uint64_t cur_sec = phys_sec + done_secs;
+                                        const uint64_t page_idx = cur_sec >> 3;
+                                        const uint32_t sec_in_page = static_cast<uint32_t>(cur_sec & 7u);
+                                        uint32_t take_secs = 8u - sec_in_page;
+                                        if (take_secs > nsecs - done_secs) take_secs = nsecs - done_secs;
+                                        const uint32_t take_bytes = take_secs * 512u;
+                                        uint32_t slot = blk_cache.lookup(page_idx);
+                                        if (is_write) {
+                                            if (slot == usr::kCacheNil) {
+                                                slot = blk_cache.insert_or_acquire(page_idx, cache_writeback_page);
+                                                if (take_secs < 8u &&
+                                                    !hw_read_raw(page_idx << 3, blk_cache.slot_data(slot), 4096u)) {
+                                                    blk_cache.invalidate(page_idx);
+                                                    if (!hw_write_raw(cur_sec, target + done_secs * 512u, take_bytes)) {
+                                                        reply_code = abi::kErrInval;
+                                                        break;
+                                                    }
+                                                    done_secs += take_secs;
+                                                    continue;
                                                 }
-                                            } else {
-                                                reply_code = abi::kErrInval;
                                             }
-                                            done_cached = true;
+                                            fast_copy(blk_cache.slot_data(slot) + sec_in_page * 512u,
+                                                      target + done_secs * 512u, take_bytes);
+                                            blk_cache.mark_dirty(slot);
+                                        } else {
+                                            if (slot == usr::kCacheNil) {
+                                                slot = blk_cache.insert_or_acquire(page_idx, cache_writeback_page);
+                                                if (!hw_read_raw(page_idx << 3, blk_cache.slot_data(slot), 4096u)) {
+                                                    blk_cache.invalidate(page_idx);
+                                                    if (!hw_read_raw(cur_sec, target + done_secs * 512u, take_bytes)) {
+                                                        reply_code = abi::kErrInval;
+                                                        break;
+                                                    }
+                                                    done_secs += take_secs;
+                                                    continue;
+                                                }
+                                            }
+                                            fast_copy(target + done_secs * 512u,
+                                                      blk_cache.slot_data(slot) + sec_in_page * 512u, take_bytes);
                                         }
+                                        done_secs += take_secs;
                                     }
+                                    if (is_write) {
+                                        const uint32_t dirty_limit = (blk_cache.slot_count() * 3u) / 4u;
+                                        if (dirty_limit > 0 && blk_cache.stats().dirty_slots >= dirty_limit) {
+                                            cache_flush_all();
+                                        }
+                                    } else {
+                                        mb();
+                                    }
+                                    done_cached = true;
                                 }
                             }
                             if (!done_cached) {
-                                if (cache_dirty > 0) cache_flush_all();
                                 if (is_write) {
-                                    // Invalidate any cached sectors overlapping a direct uncached write.
-                                    for (size_t i = 0; i < kCacheSlots; ++i) {
-                                        if (g_cache[i].valid && g_cache[i].lba >= phys_sec &&
-                                            g_cache[i].lba - phys_sec < nsecs) {
-                                            g_cache[i].valid = false;
-                                        }
-                                    }
+                                    // Flush boundary dirty pages and invalidate any cached pages overlapping a direct write.
+                                    cache_invalidate_range(phys_sec, nsecs);
+                                } else {
+                                    cache_flush_range(phys_sec, nsecs);
                                 }
                                 bool sg_attempted = false;
                                 if (dev && dev->io_direct_sg && (req_len & 511u) == 0 &&
