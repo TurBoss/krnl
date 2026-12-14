@@ -1535,6 +1535,55 @@ struct NetStack {
         const uint32_t ip_tot = (static_cast<uint32_t>(f[16]) << 8) | f[17];
         if (ip_tot < 20u || 14u + ip_tot > flen) return;
 
+        if (proto == 1u) { // ICMP Echo Request -> Echo Reply
+            if (!nic || ip_tot < 28u || ip_tot > 1500u) return;
+            if (f[30] != my_ip[0] || f[31] != my_ip[1] ||
+                f[32] != my_ip[2] || f[33] != my_ip[3]) return;
+            if (f[34] != 8u || f[35] != 0u) return;
+
+            uint8_t pkt[1514]{};
+            for (size_t i = 0; i < 6; ++i) {
+                pkt[i] = f[6 + i];
+                pkt[6 + i] = nic->mac[i];
+            }
+            pkt[12] = 0x08;
+            pkt[13] = 0x00;
+
+            uint8_t* ip = pkt + 14;
+            ip[0] = 0x45;
+            ip[1] = f[15];
+            ip[2] = static_cast<uint8_t>((ip_tot >> 8) & 0xFFu);
+            ip[3] = static_cast<uint8_t>(ip_tot & 0xFFu);
+            ip[4] = f[18];
+            ip[5] = f[19];
+            ip[6] = 0x40;
+            ip[7] = 0x00;
+            ip[8] = 64;
+            ip[9] = 1;
+            for (size_t i = 0; i < 4; ++i) {
+                ip[12 + i] = my_ip[i];
+                ip[16 + i] = f[26 + i];
+            }
+            const uint16_t ip_csum = ipv4_checksum(ip, 20);
+            ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFFu);
+            ip[11] = static_cast<uint8_t>(ip_csum & 0xFFu);
+
+            const size_t icmp_len = static_cast<size_t>(ip_tot - 20u);
+            uint8_t* icmp = ip + 20;
+            icmp[0] = 0;
+            icmp[1] = 0;
+            for (size_t i = 4; i < icmp_len; ++i) {
+                icmp[i] = f[34u + i];
+            }
+            const uint16_t icmp_csum = ipv4_checksum(icmp, icmp_len);
+            icmp[2] = static_cast<uint8_t>((icmp_csum >> 8) & 0xFFu);
+            icmp[3] = static_cast<uint8_t>(icmp_csum & 0xFFu);
+
+            const size_t reply_len = (14u + ip_tot < 60u) ? 60u : static_cast<size_t>(14u + ip_tot);
+            tx_frame(ring, pkt, reply_len);
+            return;
+        }
+
         if (proto == 6u) { // TCP
             if (flen < 54u || ip_tot < 40u) return;
             const uint16_t src_port = static_cast<uint16_t>((f[34] << 8) | f[35]);
