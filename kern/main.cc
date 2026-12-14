@@ -4478,6 +4478,12 @@ bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages)
                 return true;
             }
         }
+    } else {
+        // Without a page query, DMA buffers and fixed kMap pages are only known from the owned list.
+        for (size_t i = 0; i < t->owned.size(); ++i) {
+            const hal::VirtAddr va = t->owned[i].va;
+            if (va != 0 && va >= start_va && va < end_va) return true;
+        }
     }
     for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
         if (t->vmas[i].kind == VmaKind::kFree) continue;
