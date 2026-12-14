@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 """Boot the interactive x86_64 EFI image and check repeated GL clients over serial."""
 
