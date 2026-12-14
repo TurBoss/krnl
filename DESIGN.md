@@ -983,3 +983,14 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   (`/net/ping6`, `/net/ip6`) run it only at offset 0. Streams (`/net/tcp/N/data`, `listen`, console,
   HID) ignore it. Kernel files use `emit_read_result`, or `emit_read_span` for data already at the
   offset.
+
+## 33. Wait Deadlines & SIGPIPE
+
+- **Stale deadlines** (`kern/main.cc` `dispatch_sqe`): `sleep_until_tick` records the opcode that armed
+  it (`Task::sleep_op`: `kSleep`, `kIpcRecv` timeout, IRQ-wait timeout). A different opcode clears a
+  deadline left by a wait the caller did not retry, so it cannot wake a later IPC or child wait early.
+- **SIGPIPE** (`abi::kSigPipe` = 13): a write to a pipe without a reader returns `kErrReset` and queues
+  SIGPIPE, delivered when the syscall completes; the default action ends the writer (`yes | head`,
+  a capture whose reader stopped). sh ignores it; spawned tasks start with default handlers.
+- **Boot test tools**: ext2test feeds the HTTP request to `/ext2/bin/nc` on stdin and runs `top -b -n 1`;
+  nc treats `POLLNVAL` like a hangup, so a missing stdin no longer makes it spin.

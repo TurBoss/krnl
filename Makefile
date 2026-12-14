@@ -686,6 +686,7 @@ QEMU_GDB ?= 0
 ifeq ($(QEMU_GDB),1)
 QEMUFLAGS += -s -S
 endif
+QEMUFLAGS += $(QEMU_EXTRA)
 
 .PHONY: gdb
 gdb:

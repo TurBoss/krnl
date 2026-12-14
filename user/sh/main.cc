@@ -2744,8 +2744,8 @@ static const char* g_ctl_path = "/dev/consctl";
                 (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 252));
                 char httpcap[256]{};
                 const int32_t nc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/nc",
-                                                    "/ext2/bin/nc 127.0.0.1 8082 /etc/hello.txt",
-                                                    httpcap, sizeof(httpcap));
+                                                    "/ext2/bin/nc 127.0.0.1 8082", httpcap, sizeof(httpcap),
+                                                    "GET /etc/hello.txt HTTP/1.0\r\n\r\n");
                 const int32_t hrc = wait_retry(ring, hpid);
                 char rccap[128]{};
                 const int32_t rc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
@@ -3017,7 +3017,7 @@ static const char* g_ctl_path = "/dev/consctl";
                     const int32_t dmr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/dmesg",
                                                       "/ext2/bin/dmesg", dm, sizeof(dm));
                     const int32_t tpr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/top",
-                                                      "/ext2/bin/top", tp, sizeof(tp));
+                                                      "/ext2/bin/top -b -n 1", tp, sizeof(tp));
                     const int32_t frr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/free",
                                                       "/ext2/bin/free", fr, sizeof(fr));
                     bool acpi_ok = false;
@@ -6520,6 +6520,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static abi::IoRing ring;
     usr::ring_init(ring);
     usr::init_heap(&ring);
+    // A pipeline reader that exits early must not end the shell.
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigPipe, abi::kSigIgn, 0, 0, 0));
 
     int32_t cons_fd = abi::kErrNoEnt;
     while (cons_fd < 0) cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);

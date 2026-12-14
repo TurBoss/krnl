@@ -915,6 +915,7 @@ struct Task {
     hal::VirtAddr mmap_next;
     Vma vmas[kMaxVmasPerTask];
     uint64_t sleep_until_tick;
+    uint8_t sleep_op; // opcode that armed sleep_until_tick
     uint64_t alarm_tick;
     hal::VirtAddr sig_handlers[32];
     hal::VirtAddr sig_stack_top;
@@ -2415,7 +2416,11 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrBadFd;
         }
         Pipe& p = g_pipes[pidx];
-        if (fd.kind == FdKind::kPipeWrite && p.read_open == 0) return abi::kErrReset;
+        if (fd.kind == FdKind::kPipeWrite && p.read_open == 0) {
+            // POSIX: SIGPIPE is raised once the syscall completes; its default action ends the writer.
+            t->pending_sig_mask |= 1u << abi::kSigPipe;
+            return abi::kErrReset;
+        }
         const bool use_shm = (sqe.flags & abi::kSqeFlagShm) != 0;
         hal::VirtAddr src_va = static_cast<hal::VirtAddr>(sqe.addr);
         uint32_t n = sqe.len;
@@ -3716,6 +3721,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         if ((sqe.op_flags & abi::kIpcRecvTimeout) != 0 && sqe.aux[1] != 0) {
             const uint64_t ticks = (sqe.aux[1] + 9u) / 10u; // 100 Hz tick
             t->sleep_until_tick = g_timer_ticks + ticks;
+            t->sleep_op = sqe.opcode;
             note_timer_deadline(t->sleep_until_tick);
         }
         if (wake_irq >= 0) {
@@ -5704,6 +5710,7 @@ int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         uint32_t delta_ticks = (sqe.op_flags + 9u) / 10u;
         if (delta_ticks == 0) delta_ticks = 1;
         t->sleep_until_tick = g_timer_ticks + static_cast<uint64_t>(delta_ticks);
+        t->sleep_op = sqe.opcode;
         note_timer_deadline(t->sleep_until_tick);
     }
     if (g_timer_ticks >= t->sleep_until_tick) {
@@ -6975,6 +6982,7 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             uint32_t delta_ticks = (sqe.op_flags + 9u) / 10u;
             if (delta_ticks == 0) delta_ticks = 1;
             t->sleep_until_tick = g_timer_ticks + static_cast<uint64_t>(delta_ticks);
+            t->sleep_op = sqe.opcode;
             note_timer_deadline(t->sleep_until_tick);
         }
     }
@@ -6995,6 +7003,8 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     ++g_perf_syscalls;
     if (t) ++t->syscalls;
+    // A deadline left by a sleep or timed wait the caller did not retry must not wake a later, unrelated block.
+    if (t && t->sleep_until_tick != 0 && t->sleep_op != sqe.opcode) t->sleep_until_tick = 0;
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
             return abi::kErrOk;

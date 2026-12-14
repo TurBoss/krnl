@@ -208,6 +208,7 @@ enum Signal : uint32_t {
     kSigInt  = 2,
     kSigKill = 9,
     kSigUsr1 = 10,
+    kSigPipe = 13,
     kSigAlrm = 14,
     kSigTerm = 15,
     kSigCont = 18,
