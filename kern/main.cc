@@ -4462,8 +4462,12 @@ bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq = 0) {
 bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages) {
     if (!t || num_pages == 0) return false;
     const uint32_t page_sz = g_boot->page_size;
-    const hal::VirtAddr bytes = static_cast<hal::VirtAddr>(num_pages) * page_sz;
-    if (bytes / page_sz != num_pages || start_va + bytes < start_va) return true;
+    // Shift rather than multiply: a checked multiply needs __multi3 on sparc64.
+    const uint32_t shift = static_cast<uint32_t>(__builtin_ctz(page_sz));
+    const hal::VirtAddr pages = static_cast<hal::VirtAddr>(num_pages);
+    if ((pages >> (sizeof(hal::VirtAddr) * 8u - shift)) != 0) return true;
+    const hal::VirtAddr bytes = pages << shift;
+    if (start_va + bytes < start_va) return true;
     const hal::VirtAddr end_va = start_va + bytes;
     if (g_hal && g_hal->aspace_query_page && t->aspace != hal::kInvalidAspace) {
         for (size_t i = 0; i < num_pages; ++i) {
