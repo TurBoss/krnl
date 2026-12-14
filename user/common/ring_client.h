@@ -189,6 +189,22 @@ inline void queue_exit(abi::IoRing& ring, uint32_t code) {
     ring_push(ring, make_sqe(abi::OpCode::kExit, 0, 0, 0, code, 0));
 }
 
+// The part of a server-generated text at a read's file offset; NUL-terminated when it fits, so a
+// reader that loops over the offset ends at the text's end.
+inline size_t read_slice(const char* text, size_t len, uint64_t off, char* dst, size_t cap) {
+    const size_t avail = off < len ? len - static_cast<size_t>(off) : 0;
+    const size_t n = avail < cap ? avail : cap;
+    for (size_t i = 0; i < n; ++i) dst[i] = text[off + i];
+    if (n < cap) dst[n] = '\0';
+    return n;
+}
+
+// Offset and length of that part, for replies that carry the bytes inline.
+inline size_t read_window(size_t len, uint64_t off, size_t cap, size_t* start) {
+    *start = off < len ? static_cast<size_t>(off) : len;
+    return len - *start < cap ? len - *start : cap;
+}
+
 inline size_t append_str(char* out, size_t pos, const char* s) {
     while (*s != '\0') {
         out[pos++] = *s++;

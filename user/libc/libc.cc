@@ -1760,7 +1760,7 @@ int dns_resolve(const char* host, uint32_t* ipv4_be_out) {
     const int qn = snprintf(q, sizeof(q), "resolve %s", host);
     if (qn > 0) write(fd, q, static_cast<size_t>(qn));
     char resp[32]{};
-    const ssize_t rn = read(fd, resp, sizeof(resp) - 1);
+    const ssize_t rn = pread(fd, resp, sizeof(resp) - 1, 0); // the answer starts at 0, not after the query
     close(fd);
     if (rn <= 0) return -1;
     resp[rn] = '\0';

@@ -12,12 +12,17 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
         fprintf(stderr, "dmesg: cannot open /dev/klog\n");
         return 1;
     }
-    static char buf[2048];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    // The log is read to its end; each read continues at the descriptor's offset.
+    char buf[1024];
+    char last = '\n';
+    bool any = false;
+    for (ssize_t n; (n = read(fd, buf, sizeof(buf))) > 0;) {
+        fwrite(buf, 1, static_cast<size_t>(n), stdout);
+        last = buf[n - 1];
+        any = true;
+    }
     close(fd);
-    if (n <= 0) return 1;
-    buf[n] = '\0';
-    printf("%s", buf);
-    if (buf[n - 1] != '\n') printf("\n");
+    if (!any) return 1;
+    if (last != '\n') printf("\n");
     return 0;
 }

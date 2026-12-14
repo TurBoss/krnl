@@ -180,9 +180,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 p = usr::append_uint(out, p, static_cast<uint32_t>(state.kbd.count()));
                 p = usr::append_str(out, p, " mouse_q=");
                 p = usr::append_uint(out, p, static_cast<uint32_t>(state.mouse.count()));
-                const size_t n = (p < msg.len) ? p : msg.len;
-                for (size_t i = 0; i < n; ++i) buf[i] = out[i];
-                reply_code = static_cast<int32_t>(n);
+                reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             if (ep == ep_ctl && buf && msg.len > 0) {

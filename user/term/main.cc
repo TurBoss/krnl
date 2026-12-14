@@ -687,15 +687,35 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (read_path) {
             const int32_t rfd = usr::p9_open(ring, read_path, abi::kOpenRead);
             if (rfd >= 0) {
-                char fbuf[192]{};
-                const int32_t fn = usr::p9_read(ring, rfd, fbuf, sizeof(fbuf) - 1);
-                close_fd(ring, rfd);
-                if (fn > 0) {
-                    fbuf[fn] = '\0';
-                    term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, fbuf);
-                    if (fbuf[fn - 1] != '\n') {
-                        term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, "\n");
+                // Read to the end at an advancing offset, copying each chunk out of the page term_write uses.
+                constexpr uint32_t kChunk = 1024, kAt = 2048;
+                static char fbuf[kChunk + 1];
+                char last = '\n';
+                for (uint64_t off = 0;;) {
+                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0, kChunk, 0, 3);
+                    rd.flags = abi::kSqeFlagShm;
+                    rd.aux[0] = static_cast<uint32_t>(shm_id);
+                    rd.aux[1] = off;
+                    rd.offset = kAt;
+                    const int32_t fn = usr::ring_call(ring, rd);
+                    if (fn <= 0) break;
+                    const uint32_t lim = static_cast<uint32_t>(fn) < kChunk ? static_cast<uint32_t>(fn) : kChunk;
+                    uint32_t n = 0;
+                    while (n < lim && shm_buf[kAt + n] != '\0') {
+                        fbuf[n] = shm_buf[kAt + n];
+                        ++n;
                     }
+                    fbuf[n] = '\0';
+                    if (n > 0) {
+                        term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, fbuf);
+                        last = fbuf[n - 1];
+                    }
+                    if (n < lim) break;
+                    off += n;
+                }
+                close_fd(ring, rfd);
+                if (last != '\n') {
+                    term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, "\n");
                 }
             } else {
                 term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, "ENOENT\n");

@@ -1158,6 +1158,8 @@ void wake_service_waiters(uint32_t svc_idx) {
             (ot.blocked_svc_idx == static_cast<int32_t>(svc_idx) || ot.blocked_svc_idx == -2)) {
             ot.state = TaskState::kRunnable;
             ot.blocked_svc_idx = -1;
+            ot.blocked_irq = -1;
+            ot.sleep_until_tick = 0;
             g_handoff_target = owner;
             kick_idle_cpu_for(owner);
             return;
@@ -1169,6 +1171,8 @@ void wake_service_waiters(uint32_t svc_idx) {
              (g_tasks[i].blocked_svc_idx == -2 && i == owner))) {
             g_tasks[i].state = TaskState::kRunnable;
             g_tasks[i].blocked_svc_idx = -1;
+            g_tasks[i].blocked_irq = -1;
+            g_tasks[i].sleep_until_tick = 0;
             g_handoff_target = i;
             kick_idle_cpu_for(i);
         }
@@ -2185,13 +2189,9 @@ void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t l
     }
 }
 
-int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len, bool nul_terminate_shm = true) {
-    const size_t file_off = ((sqe.flags & abi::kSqeFlagShm) != 0) ? static_cast<size_t>(sqe.aux[1]) : 0u;
-    if (file_off >= data_len) {
-        return 0;
-    }
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(data) + file_off;
-    const size_t rem = data_len - file_off;
+// Copies bytes that already start at the read's file offset to the reader.
+int32_t emit_read_span(const abi::Sqe& sqe, const void* data, size_t rem, bool nul_terminate_shm = true) {
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(data);
     const size_t copy_len = (rem < sqe.len) ? rem : sqe.len;
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
@@ -2211,6 +2211,14 @@ int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len,
         return abi::kErrPerm;
     }
     return static_cast<int32_t>(copy_len);
+}
+
+int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len, bool nul_terminate_shm = true) {
+    const size_t file_off = ((sqe.flags & abi::kSqeFlagShm) != 0) ? static_cast<size_t>(sqe.aux[1]) : 0u;
+    if (file_off >= data_len) {
+        return 0;
+    }
+    return emit_read_span(sqe, reinterpret_cast<const uint8_t*>(data) + file_off, data_len - file_off, nul_terminate_shm);
 }
 
 int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -2720,7 +2728,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const hal::BootModule* mod = &g_boot->modules[fd.server_fid];
         const size_t off = static_cast<size_t>(sqe.aux[1]);
         if (off >= mod->size) return 0;
-        return emit_read_result(sqe, mod->data + off, mod->size - off, false);
+        return emit_read_span(sqe, mod->data + off, mod->size - off, false);
     }
     if (fd.kind == FdKind::kDevBus) {
         kern::String out;
@@ -2770,19 +2778,32 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevKlog) {
+        // Copied out in pieces: the SHM and user copies must not run under g_klog_lock.
+        const bool shm = (sqe.flags & abi::kSqeFlagShm) != 0;
+        const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+        if (shm && !validate_shm_range(shm_id, sqe.offset, sqe.len)) return abi::kErrInval;
         const size_t off = static_cast<size_t>(sqe.aux[1]);
-        char tmp[512];
-        size_t copy_len = 0;
-        {
-            kern::SpinLockGuard klg(g_klog_lock);
-            const size_t avail = (off < g_klog_len) ? (g_klog_len - off) : 0;
-            copy_len = (avail < sqe.len) ? avail : sqe.len;
-            if (copy_len > sizeof(tmp)) copy_len = sizeof(tmp);
-            for (size_t i = 0; i < copy_len; ++i) {
-                tmp[i] = g_klog[(g_klog_head + off + i) % kKlogCap];
+        size_t done = 0;
+        while (done < sqe.len) {
+            char tmp[512];
+            size_t n = 0;
+            {
+                kern::SpinLockGuard klg(g_klog_lock);
+                const size_t avail = (off + done < g_klog_len) ? (g_klog_len - off - done) : 0;
+                n = avail < sqe.len - done ? avail : sqe.len - done;
+                if (n > sizeof(tmp)) n = sizeof(tmp);
+                for (size_t i = 0; i < n; ++i) tmp[i] = g_klog[(g_klog_head + off + done + i) % kKlogCap];
             }
+            if (n == 0) break;
+            if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
+            else if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) return abi::kErrPerm;
+            done += n;
         }
-        return emit_read_result(sqe, tmp, copy_len);
+        if (shm && done < sqe.len) {
+            const char nul = '\0';
+            shm_write_bytes(shm_id, sqe.offset + done, &nul, 1);
+        }
+        return static_cast<int32_t>(done);
     }
     if (fd.kind == FdKind::kDevNull) {
         if ((sqe.flags & abi::kSqeFlagShm) != 0 && sqe.len > 0) {
@@ -3667,13 +3688,47 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
                 return dequeue_ipc_msg(i, static_cast<hal::VirtAddr>(sqe.addr));
             }
         }
-        if ((sqe.op_flags & 1u) != 0) {
+        if ((sqe.op_flags & abi::kIpcRecvNoWait) != 0) {
             return abi::kErrAgain; // Non-blocking poll for batched server drain
+        }
+        int32_t wake_irq = -1;
+        uint32_t irq_bit = 0;
+        if ((sqe.op_flags & abi::kIpcRecvWakeIrq) != 0) {
+            const uint64_t irq = sqe.aux[0];
+            const uint32_t slot = static_cast<uint32_t>(t - g_tasks);
+            if (irq == 0 || irq >= kMaxDelegatedIrqs || slot >= 32 || (g_irq_owner[irq] & (1u << slot)) == 0) {
+                return abi::kErrPerm;
+            }
+            wake_irq = static_cast<int32_t>(irq);
+            irq_bit = 1u << slot;
+            // A pending IRQ ends the wait at once; the line stays masked until the device was serviced.
+            if ((__atomic_fetch_and(&g_irq_pending_mask[irq], ~irq_bit, __ATOMIC_ACQ_REL) & irq_bit) != 0) {
+                g_hal->irq_enable(static_cast<hal::IrqId>(irq));
+                return 0;
+            }
         }
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -2;
         t->blocked_req_id = 0;
         t->blocked_deadline_ticks = 0;
+        t->blocked_irq = wake_irq;
+        t->sleep_until_tick = 0;
+        if ((sqe.op_flags & abi::kIpcRecvTimeout) != 0 && sqe.aux[1] != 0) {
+            const uint64_t ticks = (sqe.aux[1] + 9u) / 10u; // 100 Hz tick
+            t->sleep_until_tick = g_timer_ticks + ticks;
+            note_timer_deadline(t->sleep_until_tick);
+        }
+        if (wake_irq >= 0) {
+            g_hal->irq_enable(static_cast<hal::IrqId>(wake_irq));
+            if ((__atomic_fetch_and(&g_irq_pending_mask[wake_irq], ~irq_bit, __ATOMIC_ACQ_REL) & irq_bit) != 0) {
+                t->state = TaskState::kRunnable;
+                t->blocked_svc_idx = -1;
+                t->blocked_irq = -1;
+                t->sleep_until_tick = 0;
+                g_hal->irq_enable(static_cast<hal::IrqId>(wake_irq));
+                return 0;
+            }
+        }
         return abi::kErrAgain;
     }
     if (sqe.handle >= kMaxServices || !g_services[sqe.handle].active) {
@@ -8124,6 +8179,7 @@ void on_irq(hal::IrqId irq) {
                 g_tasks[i].blocked_irq == static_cast<int32_t>(irq)) {
                 g_tasks[i].state = TaskState::kRunnable;
                 g_tasks[i].blocked_irq = -1;
+                g_tasks[i].blocked_svc_idx = -1;
                 g_tasks[i].sleep_until_tick = 0;
                 kick_idle_cpu_for(i);
             }

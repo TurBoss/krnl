@@ -600,19 +600,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 char* base = shm_cache.map(ring, msg.shm_id);
                 size_t n = 0;
                 if (base) {
-                    char* dst = base + msg.shm_offset;
-                    n = report_len < msg.len ? report_len : msg.len;
-                    for (size_t i = 0; i < n; ++i) dst[i] = report[i];
-                    if (n < msg.len) dst[n] = '\0';
+                    n = usr::read_slice(report, report_len, msg.file_offset, base + msg.shm_offset, msg.len);
                 }
                 has_reply = true;
                 reply_req_id = msg.req_id;
                 reply_status = static_cast<uint32_t>(n);
             } else {
-                const size_t n = report_len < msg.len ? report_len : msg.len;
+                size_t start = 0;
+                const size_t n = usr::read_window(report_len, msg.file_offset, msg.len, &start);
                 has_reply = true;
                 reply_req_id = msg.req_id;
-                reply_addr = reinterpret_cast<uintptr_t>(report);
+                reply_addr = reinterpret_cast<uintptr_t>(report + start);
                 reply_len = static_cast<uint32_t>(n);
                 reply_status = static_cast<uint32_t>(n);
             }

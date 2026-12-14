@@ -87,8 +87,8 @@ boot them.
 
 ### Console and reset
 
-- `scripts/hw-serial.sh <seconds> <command>` types one shell command and prints the reply. It sends
-  one character every 5 ms, because cons-srv loses input sent as one burst on this UART.
+- `scripts/hw-serial.sh <seconds> <command>` types one shell command (or several, separated by
+  newlines) in one burst and prints the reply. `HW_PACE=<ms>` spaces the characters instead.
 - `~/nanokvm.sh status|reset|power|power-off [s]` drives the ATX reset and power buttons.
 - `scripts/hw-cycle.sh <tag> [command...]` resets the machine, waits for the `krnl$` prompt and runs
   the commands. The boot and command logs go to `tmp/hw/boot-<tag>.log` and `run-<tag>.log`.
@@ -111,7 +111,8 @@ the access path until that entry is changed.
 
 ## 4. Console limitations
 
-- The shell's built-in `cat` reads one 511-byte block, and `/dev/klog` returns at most 512 bytes per
-  read, so `cat /dev/klog`, `dmesg` and `cat /dev/drivers` are cut off. `devmgr` also ignores the
-  read offset of `/dev/drivers`. `/dev/pci` is read in one 4 KiB block and is complete.
-- Typed input is lost when sent as one burst (see `hw-serial.sh`).
+- The serial console takes pasted input at the full 115200 baud (tested with 15 lines of 100
+  characters in one burst). `cons-srv` drains the UART on its interrupt (FIFO trigger 8 bytes) and
+  while it transmits.
+- Text files and reports are read to their end: the shell's `cat`, `dmesg` and `lspci` loop over the
+  read offset, which the kernel and the servers honour.

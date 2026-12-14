@@ -10,185 +10,6 @@
 
 namespace {
 
-// Direct user-space hardware UART driver (no kernel console syscalls!).
-void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c) {
-    constexpr uint32_t kTxSpinLimit = 100000u;
-    if (dev.kind == abi::kConsole16550Mmio) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        if (base == 0) return;
-        uint8_t lsr = 0;
-        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-            lsr = *reinterpret_cast<volatile uint8_t*>(base + 5);
-            if ((lsr & (1u << 5)) != 0 || lsr == 0xFFu) break;
-        }
-        if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0) = static_cast<uint8_t>(c);
-    } else if (dev.kind == abi::kConsolePl011Mmio) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        if (base == 0) return;
-        uint32_t fr = 0;
-        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-            fr = *reinterpret_cast<volatile uint32_t*>(base + 0x18);
-            if ((fr & (1u << 5)) == 0 || fr == 0xFFFFFFFFu) break;
-        }
-        if (fr != 0xFFFFFFFFu) *reinterpret_cast<volatile uint32_t*>(base + 0x00) = static_cast<uint32_t>(static_cast<uint8_t>(c));
-    } else if (dev.kind == abi::kConsoleEsccMmio) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        if (base == 0) return;
-        uint8_t rr0 = 0;
-        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-            rr0 = *reinterpret_cast<volatile uint8_t*>(base + 0x20);
-            if ((rr0 & 0x04u) != 0 || rr0 == 0xFFu) break;
-        }
-        if (rr0 != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0x30) = static_cast<uint8_t>(c);
-    } else if (dev.kind == abi::kConsole16550Stride256) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        if (base == 0) return;
-        uint8_t lsr = 0;
-        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-            lsr = *reinterpret_cast<volatile uint8_t*>(base + 0x500);
-            if ((lsr & (1u << 5)) != 0 || lsr == 0xFFu) break;
-        }
-        if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0x000) = static_cast<uint8_t>(c);
-    }
-#if defined(__i386__) || defined(__x86_64__)
-    else if (dev.kind == abi::kConsoleCom1Io) {
-        const uint16_t port = static_cast<uint16_t>(dev.io_port);
-        if (port == 0) return;
-        uint8_t lsr = 0;
-        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-            asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
-            if ((lsr & 0x20u) != 0 || lsr == 0xFFu) break;
-        }
-        if (lsr != 0xFFu) asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(c)), "Nd"(port));
-    }
-#endif
-}
-
-void hw_write(const abi::ConsoleDevInfo& dev, const char* s, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        if (s[i] == '\n') hw_putc_raw(dev, '\r');
-        hw_putc_raw(dev, s[i]);
-    }
-}
-
-bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
-    if (dev.kind == abi::kConsole16550Mmio) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        if (base == 0) return false;
-        const uint8_t lsr = *reinterpret_cast<volatile uint8_t*>(base + 5);
-        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
-            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0));
-            return true;
-        }
-    } else if (dev.kind == abi::kConsolePl011Mmio) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        if (base == 0) return false;
-        const uint32_t fr = *reinterpret_cast<volatile uint32_t*>(base + 0x18);
-        if (fr != 0xFFFFFFFFu && (fr & (1u << 4)) == 0) {
-            *out = static_cast<char>(*reinterpret_cast<volatile uint32_t*>(base + 0x00) & 0xFFu);
-            return true;
-        }
-    } else if (dev.kind == abi::kConsoleEsccMmio) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        if (base == 0) return false;
-        const uint8_t rr0 = *reinterpret_cast<volatile uint8_t*>(base + 0x20);
-        if (rr0 != 0xFFu && (rr0 & 0x01u) != 0) {
-            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x30));
-            return true;
-        }
-    } else if (dev.kind == abi::kConsole16550Stride256) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        if (base == 0) return false;
-        const uint8_t lsr = *reinterpret_cast<volatile uint8_t*>(base + 0x500);
-        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
-            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x000));
-            return true;
-        }
-    }
-#if defined(__i386__) || defined(__x86_64__)
-    else if (dev.kind == abi::kConsoleCom1Io) {
-        const uint16_t port = static_cast<uint16_t>(dev.io_port);
-        if (port == 0) return false;
-        uint8_t lsr = 0;
-        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
-        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
-            uint8_t ch = 0;
-            asm volatile("inb %1, %0" : "=a"(ch) : "Nd"(port));
-            *out = static_cast<char>(ch);
-            return true;
-        }
-    }
-#endif
-    return false;
-}
-
-void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
-    if (dev.kind == abi::kConsole16550Mmio) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        *reinterpret_cast<volatile uint8_t*>(base + 1) = 0x01u; // IER: ERBFI
-    } else if (dev.kind == abi::kConsolePl011Mmio) {
-        const auto base = static_cast<uintptr_t>(dev.mmio_va);
-        *reinterpret_cast<volatile uint32_t*>(base + 0x38) = (1u << 4); // IMSC: RXIM
-    }
-#if defined(__i386__) || defined(__x86_64__)
-    else if (dev.kind == abi::kConsoleCom1Io) {
-        const uint16_t port = static_cast<uint16_t>(dev.io_port);
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x01)), "Nd"(static_cast<uint16_t>(port + 1)));
-    }
-#endif
-}
-
-void hw_configure_uart(const abi::ConsoleDevInfo& dev, uint32_t baud,
-                       uint8_t data_bits = 8, uint8_t stop_bits = 1, char parity = 'n',
-                       bool dtr = true, bool rts = true) {
-    if (baud == 0) baud = 115200u;
-    uint32_t div = 115200u / baud;
-    if (div == 0) div = 1;
-    if (div > 65535u) div = 65535u;
-    uint8_t lcr = static_cast<uint8_t>((data_bits >= 5 && data_bits <= 8) ? (data_bits - 5u) : 3u);
-    if (stop_bits == 2u) lcr |= 0x04u;
-    if (parity == 'o' || parity == 'O') lcr |= 0x08u;
-    else if (parity == 'e' || parity == 'E') lcr |= 0x18u;
-    const uint8_t mcr = static_cast<uint8_t>(0x08u | (dtr ? 0x01u : 0x00u) | (rts ? 0x02u : 0x00u));
-#if defined(__i386__) || defined(__x86_64__)
-    if (dev.kind == abi::kConsoleCom1Io) {
-        const uint16_t port = static_cast<uint16_t>(dev.io_port);
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x00)), "Nd"(static_cast<uint16_t>(port + 1)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x80u | lcr)), "Nd"(static_cast<uint16_t>(port + 3)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(div & 0xFFu)), "Nd"(static_cast<uint16_t>(port + 0)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>((div >> 8) & 0xFFu)), "Nd"(static_cast<uint16_t>(port + 1)));
-        asm volatile("outb %0, %1" : : "a"(lcr), "Nd"(static_cast<uint16_t>(port + 3)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0xC7)), "Nd"(static_cast<uint16_t>(port + 2)));
-        asm volatile("outb %0, %1" : : "a"(mcr), "Nd"(static_cast<uint16_t>(port + 4)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x01)), "Nd"(static_cast<uint16_t>(port + 1)));
-    }
-#else
-    (void)dev;
-    (void)div;
-    (void)lcr;
-    (void)mcr;
-#endif
-}
-
-bool hw_probe_com_io(uint16_t port) {
-#if defined(__i386__) || defined(__x86_64__)
-    uint8_t lsr = 0;
-    asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
-    if (lsr == 0xFFu) return false;
-    uint8_t saved = 0, r1 = 0, r2 = 0;
-    asm volatile("inb %1, %0" : "=a"(saved) : "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x5Au)), "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("inb %1, %0" : "=a"(r1) : "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0xA5u)), "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("inb %1, %0" : "=a"(r2) : "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("outb %0, %1" : : "a"(saved), "Nd"(static_cast<uint16_t>(port + 7)));
-    return (r1 == 0x5Au && r2 == 0xA5u);
-#else
-    (void)port;
-    return false;
-#endif
-}
-
 // Growable byte FIFO bounded by a per-direction limit; large storage is released once drained.
 class ByteQueue {
 public:
@@ -246,6 +67,200 @@ private:
     char* buf_ = nullptr;
     uint32_t cap_ = 0, head_ = 0, len_ = 0, limit_;
 };
+
+bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out);
+
+// Direct user-space hardware UART driver (no kernel console syscalls!).
+// While the transmitter is busy, received bytes move to rx_stage so the receive FIFO cannot overrun.
+void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = nullptr) {
+    constexpr uint32_t kTxSpinLimit = 100000u;
+    auto pull = [&]() {
+        char ch = 0;
+        if (rx_stage && hw_getc_nonblock(dev, &ch)) (void)rx_stage->push(ch);
+    };
+    if (dev.kind == abi::kConsole16550Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint8_t lsr = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            lsr = *reinterpret_cast<volatile uint8_t*>(base + 5);
+            if ((lsr & (1u << 5)) != 0 || lsr == 0xFFu) break;
+            pull();
+        }
+        if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0) = static_cast<uint8_t>(c);
+    } else if (dev.kind == abi::kConsolePl011Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint32_t fr = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            fr = *reinterpret_cast<volatile uint32_t*>(base + 0x18);
+            if ((fr & (1u << 5)) == 0 || fr == 0xFFFFFFFFu) break;
+            pull();
+        }
+        if (fr != 0xFFFFFFFFu) *reinterpret_cast<volatile uint32_t*>(base + 0x00) = static_cast<uint32_t>(static_cast<uint8_t>(c));
+    } else if (dev.kind == abi::kConsoleEsccMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint8_t rr0 = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            rr0 = *reinterpret_cast<volatile uint8_t*>(base + 0x20);
+            if ((rr0 & 0x04u) != 0 || rr0 == 0xFFu) break;
+            pull();
+        }
+        if (rr0 != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0x30) = static_cast<uint8_t>(c);
+    } else if (dev.kind == abi::kConsole16550Stride256) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint8_t lsr = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            lsr = *reinterpret_cast<volatile uint8_t*>(base + 0x500);
+            if ((lsr & (1u << 5)) != 0 || lsr == 0xFFu) break;
+            pull();
+        }
+        if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0x000) = static_cast<uint8_t>(c);
+    }
+#if defined(__i386__) || defined(__x86_64__)
+    else if (dev.kind == abi::kConsoleCom1Io) {
+        const uint16_t port = static_cast<uint16_t>(dev.io_port);
+        if (port == 0) return;
+        uint8_t lsr = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
+            if ((lsr & 0x20u) != 0 || lsr == 0xFFu) break;
+            pull();
+        }
+        if (lsr != 0xFFu) asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(c)), "Nd"(port));
+    }
+#endif
+}
+
+void hw_write(const abi::ConsoleDevInfo& dev, const char* s, size_t len, ByteQueue* rx_stage = nullptr) {
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '\n') hw_putc_raw(dev, '\r', rx_stage);
+        hw_putc_raw(dev, s[i], rx_stage);
+    }
+}
+
+bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
+    if (dev.kind == abi::kConsole16550Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint8_t lsr = *reinterpret_cast<volatile uint8_t*>(base + 5);
+        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0));
+            return true;
+        }
+    } else if (dev.kind == abi::kConsolePl011Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint32_t fr = *reinterpret_cast<volatile uint32_t*>(base + 0x18);
+        if (fr != 0xFFFFFFFFu && (fr & (1u << 4)) == 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint32_t*>(base + 0x00) & 0xFFu);
+            return true;
+        }
+    } else if (dev.kind == abi::kConsoleEsccMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint8_t rr0 = *reinterpret_cast<volatile uint8_t*>(base + 0x20);
+        if (rr0 != 0xFFu && (rr0 & 0x01u) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x30));
+            return true;
+        }
+    } else if (dev.kind == abi::kConsole16550Stride256) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint8_t lsr = *reinterpret_cast<volatile uint8_t*>(base + 0x500);
+        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x000));
+            return true;
+        }
+    }
+#if defined(__i386__) || defined(__x86_64__)
+    else if (dev.kind == abi::kConsoleCom1Io) {
+        const uint16_t port = static_cast<uint16_t>(dev.io_port);
+        if (port == 0) return false;
+        uint8_t lsr = 0;
+        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
+        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
+            uint8_t ch = 0;
+            asm volatile("inb %1, %0" : "=a"(ch) : "Nd"(port));
+            *out = static_cast<char>(ch);
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+// FIFO trigger at 8 of 16 bytes leaves 8 byte times (0.7 ms at 115200) to service the IRQ.
+void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
+    if (dev.kind == abi::kConsole16550Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        *reinterpret_cast<volatile uint8_t*>(base + 2) = 0x81u; // FCR: FIFO on, trigger 8
+        *reinterpret_cast<volatile uint8_t*>(base + 1) = 0x01u; // IER: ERBFI
+    } else if (dev.kind == abi::kConsolePl011Mmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        *reinterpret_cast<volatile uint32_t*>(base + 0x38) = (1u << 4); // IMSC: RXIM
+    }
+#if defined(__i386__) || defined(__x86_64__)
+    else if (dev.kind == abi::kConsoleCom1Io) {
+        const uint16_t port = static_cast<uint16_t>(dev.io_port);
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x81)), "Nd"(static_cast<uint16_t>(port + 2)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x01)), "Nd"(static_cast<uint16_t>(port + 1)));
+    }
+#endif
+}
+
+void hw_configure_uart(const abi::ConsoleDevInfo& dev, uint32_t baud,
+                       uint8_t data_bits = 8, uint8_t stop_bits = 1, char parity = 'n',
+                       bool dtr = true, bool rts = true) {
+    if (baud == 0) baud = 115200u;
+    uint32_t div = 115200u / baud;
+    if (div == 0) div = 1;
+    if (div > 65535u) div = 65535u;
+    uint8_t lcr = static_cast<uint8_t>((data_bits >= 5 && data_bits <= 8) ? (data_bits - 5u) : 3u);
+    if (stop_bits == 2u) lcr |= 0x04u;
+    if (parity == 'o' || parity == 'O') lcr |= 0x08u;
+    else if (parity == 'e' || parity == 'E') lcr |= 0x18u;
+    const uint8_t mcr = static_cast<uint8_t>(0x08u | (dtr ? 0x01u : 0x00u) | (rts ? 0x02u : 0x00u));
+#if defined(__i386__) || defined(__x86_64__)
+    if (dev.kind == abi::kConsoleCom1Io) {
+        const uint16_t port = static_cast<uint16_t>(dev.io_port);
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x00)), "Nd"(static_cast<uint16_t>(port + 1)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x80u | lcr)), "Nd"(static_cast<uint16_t>(port + 3)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(div & 0xFFu)), "Nd"(static_cast<uint16_t>(port + 0)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>((div >> 8) & 0xFFu)), "Nd"(static_cast<uint16_t>(port + 1)));
+        asm volatile("outb %0, %1" : : "a"(lcr), "Nd"(static_cast<uint16_t>(port + 3)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x87)), "Nd"(static_cast<uint16_t>(port + 2)));
+        asm volatile("outb %0, %1" : : "a"(mcr), "Nd"(static_cast<uint16_t>(port + 4)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x01)), "Nd"(static_cast<uint16_t>(port + 1)));
+    }
+#else
+    (void)dev;
+    (void)div;
+    (void)lcr;
+    (void)mcr;
+#endif
+}
+
+bool hw_probe_com_io(uint16_t port) {
+#if defined(__i386__) || defined(__x86_64__)
+    uint8_t lsr = 0;
+    asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
+    if (lsr == 0xFFu) return false;
+    uint8_t saved = 0, r1 = 0, r2 = 0;
+    asm volatile("inb %1, %0" : "=a"(saved) : "Nd"(static_cast<uint16_t>(port + 7)));
+    asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x5Au)), "Nd"(static_cast<uint16_t>(port + 7)));
+    asm volatile("inb %1, %0" : "=a"(r1) : "Nd"(static_cast<uint16_t>(port + 7)));
+    asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0xA5u)), "Nd"(static_cast<uint16_t>(port + 7)));
+    asm volatile("inb %1, %0" : "=a"(r2) : "Nd"(static_cast<uint16_t>(port + 7)));
+    asm volatile("outb %0, %1" : : "a"(saved), "Nd"(static_cast<uint16_t>(port + 7)));
+    return (r1 == 0x5Au && r2 == 0xA5u);
+#else
+    (void)port;
+    return false;
+#endif
+}
 
 // Pseudo-terminals at /dev/pts/N/{master,slave,ctl}; "ptmx" allocates one and returns its ctl.
 class PtyTable {
@@ -549,8 +564,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // Per-port UART driver instances (/dev/ttyS0..3 and /dev/ttyS0ctl..3ctl).
     // uarts[0] is backed by the primary console UART (also aliased at /dev/cons and /dev/tty).
-    constexpr size_t kRxCap = 256;
+    constexpr uint32_t kRxLimit = 4096;    // one client SHM page: the longest line a read can return
+    constexpr uint32_t kStageLimit = 4096; // received during transmit, before the line discipline ran
     constexpr size_t kMaxUarts = 4;
+    struct ParkedRead {
+        uint32_t req_id, shm_id, shm_offset, len;
+    };
     struct UartPort {
         abi::ConsoleDevInfo dev{};
         bool     present = false;
@@ -564,11 +583,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         uint32_t fg_pid = 0;
         int32_t  ep_data = -1;
         int32_t  ep_ctl = -1;
-        char     rx[kRxCap]{};
-        uint32_t rx_h = 0;
-        uint32_t rx_t = 0;
+        ByteQueue rx{kRxLimit};
+        ByteQueue stage{kStageLimit};
+        gpu::Vec<ParkedRead> parked; // interactive reads waiting for input
+        bool     flush_parked = false;   // Ctrl-C: answer parked reads empty
     };
-    static UartPort uarts[kMaxUarts]{};
+    UartPort uarts[kMaxUarts]{};
     uarts[0].dev = dev;
     uarts[0].present = true;
 
@@ -619,11 +639,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     ptys.init(ring);
 
     auto send_sigint = [&](UartPort& u) {
-        u.rx_h = u.rx_t;
+        u.rx.clear();
+        u.flush_parked = true;
         if (u.fg_pid != 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, u.fg_pid, 0, 0, abi::kSigInt, 110));
         }
     };
+
+    // Cooked mode erases within the current line only.
+    auto can_erase = [](const UartPort& u) { return !u.rx.empty() && u.rx.back() != '\n'; };
 
     auto push_rx_char = [&](UartPort& u, char c) {
         if (!u.raw) {
@@ -632,64 +656,112 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 return;
             }
             if (c == '\r') c = '\n';
-            if ((c == '\b' || c == 0x7F) && u.rx_t > u.rx_h) {
-                --u.rx_t;
+            if (c == '\b' || c == 0x7F) {
+                if (can_erase(u)) u.rx.pop_back();
                 return;
             }
         }
-        if (u.rx_t - u.rx_h < kRxCap) {
-            u.rx[u.rx_t % kRxCap] = c;
-            ++u.rx_t;
+        (void)u.rx.push(c);
+    };
+
+    auto rx_input = [&](UartPort& u, char ch) {
+        if (ch == 0x03 && u.fg_pid != 0) {
+            hw_write(u.dev, "^C\n", 3, &u.stage);
+            send_sigint(u);
+        } else if (u.raw) {
+            push_rx_char(u, ch);
+        } else if (ch == 0x03) {
+            hw_write(u.dev, "^C\n", 3, &u.stage);
+            send_sigint(u);
+        } else if (ch == '\r' || ch == '\n') {
+            hw_write(u.dev, "\n", 1, &u.stage);
+            push_rx_char(u, '\n');
+        } else if (ch == '\b' || ch == 0x7F) {
+            if (can_erase(u)) {
+                hw_write(u.dev, "\b \b", 3, &u.stage);
+                push_rx_char(u, '\b');
+            }
+        } else if (ch >= 0x20 && ch < 0x7F) {
+            hw_putc_raw(u.dev, ch, &u.stage);
+            push_rx_char(u, ch);
         }
     };
 
+    // Bytes staged during transmit were received before those still in the FIFO.
     auto drain_uart_rx = [&](UartPort& u) {
         if (!u.present) return;
         char ch = 0;
-        for (uint32_t n = 0; n < 64u && hw_getc_nonblock(u.dev, &ch); ++n) {
-            if (ch == 0x03 && u.fg_pid != 0) {
-                hw_write(u.dev, "^C\n", 3);
-                send_sigint(u);
-            } else if (u.raw) {
-                push_rx_char(u, ch);
-            } else if (ch == 0x03) {
-                hw_write(u.dev, "^C\n", 3);
-                send_sigint(u);
-            } else if (ch == '\r' || ch == '\n') {
-                hw_write(u.dev, "\n", 1);
-                push_rx_char(u, '\n');
-            } else if (ch == '\b' || ch == 0x7F) {
-                if (u.rx_t > u.rx_h) {
-                    hw_write(u.dev, "\b \b", 3);
-                    push_rx_char(u, '\b');
-                }
-            } else if (ch >= 0x20 && ch < 0x7F) {
-                hw_putc_raw(u.dev, ch);
-                push_rx_char(u, ch);
-            }
+        for (uint32_t n = 0; n < kRxLimit; ++n) {
+            if (!u.stage.empty()) (void)u.stage.pop(&ch, 1);
+            else if (!hw_getc_nonblock(u.dev, &ch)) break;
+            rx_input(u, ch);
         }
     };
 
     auto rx_has_line = [&](const UartPort& u) -> bool {
-        if (u.raw) return u.rx_t != u.rx_h;
-        if (u.rx_t - u.rx_h >= kRxCap) return true;
-        for (uint32_t i = u.rx_h; i != u.rx_t; ++i) {
-            if (u.rx[i % kRxCap] == '\n') return true;
+        if (u.raw) return !u.rx.empty();
+        if (u.rx.size() >= kRxLimit) return true;
+        for (uint32_t i = 0; i < u.rx.size(); ++i) {
+            if (u.rx.at(i) == '\n') return true;
         }
         return false;
+    };
+
+    // One line in cooked mode, everything buffered in raw mode; NUL-terminated when it fits.
+    auto rx_take = [&](UartPort& u, char* dst, uint32_t len) -> uint32_t {
+        uint32_t got = 0;
+        if (rx_has_line(u)) {
+            char c = 0;
+            while (got < len && u.rx.pop(&c, 1) == 1) {
+                dst[got++] = c;
+                if (!u.raw && c == '\n') break;
+            }
+        }
+        if (got < len) dst[got] = '\0';
+        return got;
+    };
+
+    // Runs between requests only: it maps each parked client's page in turn.
+    auto reply_parked = [&](UartPort& u) {
+        const bool flush = u.flush_parked;
+        u.flush_parked = false;
+        while (!u.parked.empty() && (flush || rx_has_line(u))) {
+            const ParkedRead pr = u.parked[0];
+            for (size_t i = 1; i < u.parked.size(); ++i) u.parked[i - 1] = u.parked[i];
+            u.parked.pop();
+            char* page = usr::map_client_shm(ring, pr.shm_id, pr.shm_offset, pr.len);
+            int32_t status = abi::kErrInval;
+            if (page) status = static_cast<int32_t>(rx_take(u, page + pr.shm_offset, flush ? 0u : pr.len));
+            if (page && flush && pr.len) page[pr.shm_offset] = '\0';
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, pr.req_id, 0, 0,
+                                               static_cast<uint32_t>(status), 116));
+        }
     };
 
     abi::IpcMsg msg;
     for (;;) {
         // Poll UART RX on all present ports even while no task is reading so Ctrl-C
         // terminates the running foreground process immediately and secondary ports don't overrun.
+        bool parked = false;
         for (size_t i = 0; i < kMaxUarts; ++i) {
-            if (uarts[i].present) drain_uart_rx(uarts[i]);
+            if (!uarts[i].present) continue;
+            drain_uart_rx(uarts[i]);
+            reply_parked(uarts[i]);
+            parked = parked || !uarts[i].parked.empty();
         }
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             abi::kIpcRecvAny,
-                                                             reinterpret_cast<uintptr_t>(&msg),
-                                                             sizeof(msg), 0, 102));
+        // The console IRQ ends the wait so the 16-byte receive FIFO is drained in time. With
+        // reads parked, a timeout keeps input working where that IRQ is missing or silent.
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                                      reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 102);
+        if (irq_ok == 0) {
+            recv.op_flags = abi::kIpcRecvWakeIrq;
+            recv.aux[0] = uarts[0].dev.irq;
+        }
+        if (parked) {
+            recv.op_flags |= abi::kIpcRecvTimeout;
+            recv.aux[1] = irq_ok == 0 ? 100u : 10u;
+        }
+        const int32_t r = usr::ring_call(ring, recv);
         if (r > 0) {
             char* client_page = usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
             if (msg.shm_id && !client_page) {
@@ -906,32 +978,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = static_cast<uint32_t>(abi::kErrInval);
                 } else {
                     drain_uart_rx(u);
-                    if (data_u == 0 && msg.file_offset == 1 && !rx_has_line(u)) {
-                        // Bounded interactive wait: avoid blocking indefinitely in kIrqWait so
-                        // concurrent console/PTY/consctl IPCs never deadlock if UART IRQ is silent.
-                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5u, 108));
-                        drain_uart_rx(u);
-                        if (irq_ok == 0) {
-                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, u.dev.irq, 0, 0, 0, 109));
-                        }
+                    // Interactive reads wait for input in order, without holding up other clients.
+                    if (data_u == 0 && msg.file_offset == 1 && (!rx_has_line(u) || !u.parked.empty()) &&
+                        u.parked.push({msg.req_id, msg.shm_id, msg.shm_offset, msg.len})) {
+                        continue;
                     }
-                    size_t got = 0;
-                    char* base = client_page;
-                    if (rx_has_line(u)) {
-                        while (got < msg.len && u.rx_h != u.rx_t) {
-                            const char c = u.rx[u.rx_h % kRxCap];
-                            ++u.rx_h;
-                            base[msg.shm_offset + got] = c;
-                            ++got;
-                            if (!u.raw && c == '\n') break;
-                        }
-                        if (got < msg.len) {
-                            base[msg.shm_offset + got] = '\0';
-                        }
-                    } else if (msg.len > 0) {
-                        base[msg.shm_offset] = '\0';
-                    }
-                    reply_status = static_cast<uint32_t>(got);
+                    reply_status = rx_take(u, client_page + msg.shm_offset, msg.len);
                 }
             } else {
                 const char* src = client_page ? client_page + msg.shm_offset : msg.data;
@@ -940,9 +992,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     n = sizeof(msg.data);
                 }
                 if (u.raw && data_u != 0) {
-                    for (size_t i = 0; i < n; ++i) hw_putc_raw(u.dev, src[i]);
+                    for (size_t i = 0; i < n; ++i) hw_putc_raw(u.dev, src[i], &u.stage);
                 } else {
-                    hw_write(u.dev, src, n);
+                    hw_write(u.dev, src, n, &u.stage);
                 }
                 reply_status = static_cast<uint32_t>(n);
             }

@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # usage: hw-serial.sh <seconds> <command...>   (HW_TTY, default /dev/ttyUSB0, 115200 8N1)
-# Characters are paced 5 ms apart: cons-srv drops input sent as one burst on real UARTs.
+# The line is written in one burst; HW_PACE=<ms> spaces the characters instead.
 set -u
 tty=${HW_TTY:-/dev/ttyUSB0}
 w=$1; shift
@@ -14,7 +14,11 @@ log=$(mktemp "${HW_LOG:-tmp/hw}/serial.XXXXXX")
 timeout $((w + 1)) cat "$tty" > "$log" & p=$!
 sleep 0.3
 line="$*"$'\n'
-for ((i = 0; i < ${#line}; i++)); do printf '%s' "${line:i:1}" > "$tty"; sleep 0.005; done
+if [ "${HW_PACE:-0}" -gt 0 ]; then
+	for ((i = 0; i < ${#line}; i++)); do printf '%s' "${line:i:1}" > "$tty"; sleep "0.$(printf '%03d' "$HW_PACE")"; done
+else
+	printf '%s' "$line" > "$tty"
+fi
 wait $p 2>/dev/null
 tr -d '\r' < "$log"
 rm -f "$log"

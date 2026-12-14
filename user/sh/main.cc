@@ -783,12 +783,8 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         zc.flags = abi::kSqeFlagShm;
         zc.aux[0] = sid;
         zc.offset = off;
-        if (cons_fd != g_tty_fd) {
-            (void)ring_call_retry(ring, zc);
-            continue;
-        }
-        // A PTY write waits for cons-srv: bursts would otherwise reuse a chunk before it is copied,
-        // and a full output queue must hold sh back instead of dropping text.
+        // Each write waits for its server: 16 queued writes plus the one being transmitted would
+        // otherwise reuse a chunk before it is sent, and a full queue must hold sh back.
         zc.flags |= abi::kSqeFlagWaitReply;
         while (zc.len > 0) {
             const int32_t r = usr::ring_call(ring, zc);
@@ -870,39 +866,39 @@ void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
         return;
     }
-    if (cmd_eq(path, "/dev/pci")) {
-        static char pbuf[4096];
-        const int32_t pn = usr::p9_read(ring, fd, pbuf, sizeof(pbuf) - 1);
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
-        if (pn > 0) {
-            pbuf[pn] = '\0';
-            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
-            sh_print(ring, cons_fd, shm_id, shm_buf, pbuf);
-            if (pbuf[pn - 1] != '\n') sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
-        }
-        return;
-    }
+    // Read to the end at an advancing offset; sh_print reuses the page, so each chunk is copied out.
+    constexpr uint32_t kChunk = 1024;
+    static char text[kChunk + 1];
     char* buf = shm_buf + 2560;
-    buf[0] = '\0';
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 511, 0, 51);
-    rd.flags = abi::kSqeFlagShm;
-    rd.aux[0] = shm_id;
-    rd.offset = 2560;
-    const int32_t rn = ring_call_retry(ring, rd);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
-    const size_t n = (rn > 0) ? ((static_cast<size_t>(rn) < 511u) ? static_cast<size_t>(rn) : 511u) : 0u;
-    buf[n] = '\0';
-
-    char line[540];
-    size_t pos = 0;
-    pos = usr::append_str(line, pos, "[sh] ");
-    for (size_t i = 0; i < n && pos + 2u < sizeof(line); ++i) {
-        if (buf[i] == '\0') break;
-        line[pos++] = buf[i];
+    sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+    char last = '\n';
+    bool any = false;
+    for (uint64_t off = 0;;) {
+        buf[0] = '\0';
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, kChunk, 0, 51);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = shm_id;
+        rd.aux[1] = off;
+        rd.offset = 2560;
+        const int32_t rn = ring_call_retry(ring, rd);
+        if (rn <= 0) break;
+        const size_t lim = static_cast<size_t>(rn) < kChunk ? static_cast<size_t>(rn) : kChunk;
+        size_t n = 0;
+        while (n < lim && buf[n] != '\0') {
+            text[n] = buf[n];
+            ++n;
+        }
+        text[n] = '\0';
+        if (n > 0) {
+            sh_print(ring, cons_fd, shm_id, shm_buf, text);
+            last = text[n - 1];
+            any = true;
+        }
+        if (n < lim) break; // a NUL ends server text
+        off += n;
     }
-    if (pos == 5u || line[pos - 1u] != '\n') line[pos++] = '\n';
-    line[pos] = '\0';
-    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
+    if (!any || last != '\n') sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
 }
 
 int32_t write_text(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, int32_t fd,
@@ -948,6 +944,11 @@ void record_history(const char* cmd) {
     dst[i] = '\0';
     ++g_hist_count;
 }
+
+// Input read past the end of a line, kept for the next line from the same descriptor.
+char g_typeahead[32];
+int32_t g_typeahead_len = 0;
+int32_t g_typeahead_fd = -1;
 
 [[gnu::noinline]] size_t read_interactive_line(abi::IoRing& ring, int32_t cons_fd, const char* ctl_path,
                                                uint32_t shm_id, char* shm_buf, const char* prompt,
@@ -1099,7 +1100,10 @@ void record_history(const char* cmd) {
         crd.offset = 2560;
         char rchunk[32];
         int32_t rc = 0;
-        if (tty) {
+        if (g_typeahead_len > 0 && g_typeahead_fd == cons_fd) {
+            for (; rc < g_typeahead_len; ++rc) rchunk[rc] = g_typeahead[rc];
+            g_typeahead_len = 0;
+        } else if (tty) {
             // The PTY answers kErrAgain while idle and an error once the session hung up.
             crd.flags |= abi::kSqeFlagWaitReply;
             const int32_t r = usr::ring_call(ring, crd);
@@ -1129,7 +1133,9 @@ void record_history(const char* cmd) {
                 ++rc;
             }
         }
-        for (int32_t i = 0; i < rc && !done; ++i) {
+        g_typeahead_len = 0;
+        int32_t i = 0;
+        for (; i < rc && !done; ++i) {
             const char ch = rchunk[i];
             if (ch != '\t') match_end = 0;
             if (esc == 1) {
@@ -1226,6 +1232,12 @@ void record_history(const char* cmd) {
                     redraw();
                 }
             }
+        }
+        if (done) {
+            int32_t from = i + 1;
+            if (i < rc && rchunk[i] == '\r' && from < rc && rchunk[from] == '\n') ++from;
+            for (; from < rc; ++from) g_typeahead[g_typeahead_len++] = rchunk[from];
+            g_typeahead_fd = cons_fd;
         }
     }
     send_ctl("rawoff");
