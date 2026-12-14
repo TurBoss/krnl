@@ -146,7 +146,7 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
 }
 
 // Re-resolves every bound handle; objects may have been closed since binding.
-int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool indexed = false) {
+int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool indexed = false, bool force_sw = false) {
     pipe::State& st = pc.st;
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!surface(dev, pid, pc.color_h[i], false, pc.color_level[i], pc.color_layer[i], st.color[i]))
@@ -160,7 +160,12 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     ShaderObj* fs = pc.fs_id ? find_shader(pc, pc.fs_id) : nullptr;
     if (!vs || (pc.fs_id && !fs)) return abi::kErrInval;
     // Driver programs when every bound shader has one, otherwise the software programs.
-    pc.sw_draw = !hw_mode(dev) || !vs->hw || (fs && !fs->hw);
+    pc.sw_draw = force_sw || !hw_mode(dev) || !vs->hw || (fs && !fs->hw);
+    // software programs of shaders the driver compiled are created when a draw first needs them
+    ShaderObj* const objs[2] = {vs, fs};
+    for (ShaderObj* s : objs)
+        if (pc.sw_draw && s && !s->sw && (!g_sw_backend.shader_create || !(s->sw = g_sw_backend.shader_create(*s->ir))))
+            return abi::kErrNotImpl;
     auto handle = [&](ShaderObj* s) { return s ? (pc.sw_draw ? static_cast<pipe::Shader*>(s->sw) : s->hw) : nullptr; };
     st.vs = handle(vs), st.vs_ir = vs->ir;
     st.fs = handle(fs), st.fs_ir = fs ? fs->ir : nullptr;
@@ -362,6 +367,11 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
         return abi::kErrInval;
     if (d.indexed && (pc.ib.handle == kPipeNone)) return abi::kErrInval;
     if (const int32_t r = resolve(dev, pc, pid, true, d.indexed)) return r;
+    // state the driver cannot execute runs in software for this draw only
+    if (!pc.sw_draw && dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)) {
+        if (!sw_fallback(dev)) return abi::kErrNotImpl;
+        if (const int32_t r = resolve(dev, pc, pid, true, d.indexed, true)) return r;
+    }
     if (!pc.sw_draw) return dev->pipe_draw(dev, pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
     if (!g_sw_backend.draw) return abi::kErrNotImpl;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // surfaces may be written by the GPU
