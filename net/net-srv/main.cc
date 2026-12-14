@@ -374,7 +374,7 @@ constexpr uint32_t kDatagram = 5;
 
 void enqueue_datagram(NetConn& c, const volatile uint8_t* ip, uint16_t port,
                       const volatile uint8_t* data, size_t len) {
-    if (len > kUdpPayload || c.rx_len + 8 + len > sizeof(c.rx_buf)) return;
+    if (len > kUdpPayload || !c.rx_buf || c.rx_len + 8 + len > c.rx_cap) return;
     auto* dst = reinterpret_cast<uint8_t*>(c.rx_buf + c.rx_len);
     for (size_t i = 0; i < 4; ++i) dst[i] = ip[i];
     dst[4] = port >> 8;
@@ -1773,11 +1773,15 @@ struct NetStack {
         }
         const auto* src = reinterpret_cast<const uint8_t*>(c.rx_buf);
         const size_t n = 8u + (src[6] << 8) + src[7];
-        if (cap < n) return abi::kErrInval;
-        for (size_t i = 0; i < n; ++i) out[i] = src[i];
+        if (cap < 8) return abi::kErrInval;
+        // Like recvfrom, a short buffer truncates the datagram and drops the remainder.
+        const size_t copy = cap < n ? cap : n;
+        for (size_t i = 0; i < copy; ++i) out[i] = src[i];
+        out[6] = static_cast<uint8_t>((copy - 8u) >> 8);
+        out[7] = static_cast<uint8_t>(copy - 8u);
         c.rx_len -= n;
         for (size_t i = 0; i < c.rx_len; ++i) c.rx_buf[i] = c.rx_buf[n + i];
-        return static_cast<int32_t>(n);
+        return static_cast<int32_t>(copy);
     }
 
     void poll_udp(abi::IoRing& ring, NetConn& conn) {
