@@ -288,25 +288,23 @@ constexpr uint32_t  kGcnStencilInvert           = 7u; // STENCIL_INVERT
 constexpr uint32_t  kGcnStencilIncrWrap         = 8u; // STENCIL_ADD_WRAP
 constexpr uint32_t  kGcnStencilDecrWrap         = 9u; // STENCIL_SUB_WRAP
 
-// --- VRAM Reserved Tail Layout (top 512 KiB of mapped VRAM) ---
-// [tail + 0x00000 .. +0x20000): 128 KiB Dynamic Vertex Buffer Pool
-// [tail + 0x20000 .. +0x40000): 128 KiB GCN ISA Shader Pool (256-byte aligned)
-// [tail + 0x40000 .. +0x60000): 128 KiB Mono 1bpp Scratch Texture Buffer
-// [tail + 0x60000 .. +0x68000):  32 KiB CP PM4 Ring Buffer (8192 dwords)
-// [tail + 0x68000 .. +0x6C000):  16 KiB 64x64 ARGB8888 HW Cursor Surface
-// [tail + 0x6C000 .. +0x70000):  16 KiB Fallback WB/Fence Scratch Page
-constexpr uint32_t  kTailReserveBytes           = 512u * 1024u;
-constexpr uint32_t  kVbPoolOffRel               = 0x00000u;
-constexpr uint32_t  kVbPoolBytes                = 128u * 1024u;
-constexpr uint32_t  kShaderPoolOffRel           = 0x20000u;
-constexpr uint32_t  kMonoScratchRel             = 0x40000u;
+// --- VRAM Reserved Tail Layout (top 384 KiB fixed + dynamically sized VB pool below it) ---
+// [vb_vram_off .. tail_base): Dynamic Vertex Buffer Pool (128 KiB .. 4 MiB, scaled with BAR0)
+// [tail_base + 0x00000 .. +0x20000): 128 KiB GCN ISA Shader Pool (256-byte aligned)
+// [tail_base + 0x20000 .. +0x40000): 128 KiB Mono 1bpp Scratch Texture Buffer
+// [tail_base + 0x40000 .. +0x48000):  32 KiB CP PM4 Ring Buffer (8192 dwords)
+// [tail_base + 0x48000 .. +0x4C000):  16 KiB 64x64 ARGB8888 HW Cursor Surface
+// [tail_base + 0x4C000 .. +0x50000):  16 KiB Fallback WB/Fence Scratch Page
+constexpr uint32_t  kTailFixedBytes             = 384u * 1024u;
+constexpr uint32_t  kShaderPoolOffRel           = 0x00000u;
+constexpr uint32_t  kMonoScratchRel             = 0x20000u;
 constexpr uint32_t  kMonoScratchBytes           = 128u * 1024u;
-constexpr uint32_t  kRingOffRel                 = 0x60000u;
+constexpr uint32_t  kRingOffRel                 = 0x40000u;
 constexpr uint32_t  kRingBytes                  = 32u * 1024u;
 constexpr uint32_t  kRingDwords                 = kRingBytes >> 2;
 constexpr uint32_t  kRingMaskDw                 = kRingDwords - 1u;
-constexpr uint32_t  kCursorOffRel               = 0x68000u;
-constexpr uint32_t  kWbFallbackRel              = 0x6C000u;
+constexpr uint32_t  kCursorOffRel               = 0x48000u;
+constexpr uint32_t  kWbFallbackRel              = 0x4C000u;
 
 // Shader Pool Offsets (256-byte aligned for SPI_SHADER_PGM_LO_*)
 constexpr uint32_t  kShVsGouraud                = 0x0000u;
@@ -351,6 +349,7 @@ struct GcnDev {
 
     // Reserved VRAM tail offsets & CPU VAs
     uint32_t     vb_vram_off = 0;
+    uint32_t     vb_pool_bytes = 128u * 1024u;
     uint32_t     last_z_clear_off = 0xFFFFFFFFu;
     uint32_t     last_z_clear_h = 0u;
     uintptr_t    vb_va = 0;
@@ -412,6 +411,12 @@ struct GcnDev {
     uint32_t     last_tex0_off = 0xFFFFFFFFu;
     uint32_t     last_tex1_off = 0xFFFFFFFFu;
     uint32_t     last_fog_rgb = 0xFFFFFFFFu;
+    uint32_t     last_vs_off = 0xFFFFFFFFu;
+    uint32_t     last_ps_bound_off = 0xFFFFFFFFu;
+    uint32_t     last_ps_vgprs = 0xFFFFFFFFu;
+    uint32_t     last_prim_type = 0xFFFFFFFFu;
+    uint32_t     last_ps_sgprs[6]{};
+    bool         last_ps_sgprs_valid = false;
 
     // Custom TGSI fragment shaders
     uint32_t     shader_ids[kMaxGcnShaders]{};
@@ -582,15 +587,34 @@ struct GcnShaderProg {
 
     // EXP (64-bit): Export POS / PARAM / MRT color
     void exp_out(uint8_t target, uint8_t v0, uint8_t v1, uint8_t v2, uint8_t v3,
-                 bool done, bool vm, uint8_t en = 0xFu) {
+                 bool done, bool vm, uint8_t en = 0xFu, bool compr = false) {
         const uint32_t prefix = (gen == GcnGen::kVi) ? 0xC4000000u : 0xF8000000u;
         const uint32_t w0 = prefix | (en & 0xFu) | ((target & 0x3Fu) << 4) |
+                            (compr ? (1u << 10) : 0u) |
                             (done ? (1u << 11) : 0u) | (vm ? (1u << 12) : 0u);
         const uint32_t w1 = v0 | (static_cast<uint32_t>(v1) << 8) |
                             (static_cast<uint32_t>(v2) << 16) |
                             (static_cast<uint32_t>(v3) << 24);
         emit(w0);
         emit(w1);
+    }
+
+    // Pack two f32 VGPRs into one fp16x2 VGPR (RTZ): SI/CIK VOP2 op=47, VI VOP3a op=0x296
+    void v_cvt_pkrtz_f16_f32(uint8_t vdst, uint8_t vsrc0, uint8_t vsrc1) {
+        if (gen == GcnGen::kVi) {
+            emit(0xD0000000u | (0x296u << 16) | vdst);
+            emit((256u + static_cast<uint32_t>(vsrc0)) |
+                 ((256u + static_cast<uint32_t>(vsrc1)) << 9));
+        } else {
+            vop2(47u, 47u, vdst, static_cast<uint16_t>(256u + vsrc0), vsrc1);
+        }
+    }
+
+    // Export MRT0 as compressed FP16_ABGR (required by CB 8_8_8_8 hardware blending on SI/CIK/VI)
+    void exp_mrt0_fp16(uint8_t vr, uint8_t vg, uint8_t vb, uint8_t va) {
+        v_cvt_pkrtz_f16_f32(vr, vr, vg);
+        v_cvt_pkrtz_f16_f32(vb, vb, va);
+        exp_out(0u, vr, vb, 0u, 0u, true, true, 0xFu, true);
     }
 
     void upload(GcnDev* d, uint32_t pool_off) const {
@@ -641,7 +665,7 @@ void gcn_build_solid_ps(GcnDev* d, uint32_t pool_off) {
     p.v_mov_b32(5u, 1u);
     p.v_mov_b32(6u, 2u);
     p.v_mov_b32(7u, 3u);
-    p.exp_out(0u, 4u, 5u, 6u, 7u, true, true);
+    p.exp_mrt0_fp16(4u, 5u, 6u, 7u);
     p.s_endpgm();
     p.upload(d, pool_off);
 }
@@ -658,7 +682,7 @@ void gcn_build_blit2d_ps(GcnDev* d, uint32_t pool_off) {
     p.v_interp(1u, 5u, 1u, 2u, 1u);
     p.mimg_sample(8u, 4u, 4u, 12u, 0xFu);
     p.s_waitcnt(0u, 7u, 15u);
-    p.exp_out(0u, 8u, 9u, 10u, 11u, true, true);
+    p.exp_mrt0_fp16(8u, 9u, 10u, 11u);
     p.s_endpgm();
     p.upload(d, pool_off);
 }
@@ -799,7 +823,7 @@ uint32_t gcn_compile_dyn_ps(GcnDev* d, uint32_t tex_count, uint32_t tex1_flags, 
         p.s_and_b64(126u, 126u, 106u); // EXEC &= VCC
     }
 
-    p.exp_out(0u, 4u, 5u, 6u, 7u, true, true);
+    p.exp_mrt0_fp16(4u, 5u, 6u, 7u);
     p.s_endpgm();
     const uint32_t slot = d->dyn_ps_next;
     d->dyn_ps_next = (slot + 1u) & static_cast<uint32_t>(kMaxDynPsCache - 1u);
@@ -831,15 +855,20 @@ inline void gcn_ring_commit(GcnDev* d) {
 }
 
 void gcn_invalidate_cache(GcnDev* d) {
-    d->state_dirty    = true;
-    d->last_ps_key    = 0xFFFFFFFFu;
-    d->last_dst_off   = 0xFFFFFFFFu;
-    d->last_z_off     = 0xFFFFFFFFu;
-    d->last_pitch     = 0xFFFFFFFFu;
-    d->last_tex_count = 0xFFFFFFFFu;
-    d->last_tex0_off  = 0xFFFFFFFFu;
-    d->last_tex1_off  = 0xFFFFFFFFu;
-    d->last_fog_rgb   = 0xFFFFFFFFu;
+    d->state_dirty         = true;
+    d->last_ps_key         = 0xFFFFFFFFu;
+    d->last_dst_off        = 0xFFFFFFFFu;
+    d->last_z_off          = 0xFFFFFFFFu;
+    d->last_pitch          = 0xFFFFFFFFu;
+    d->last_tex_count      = 0xFFFFFFFFu;
+    d->last_tex0_off       = 0xFFFFFFFFu;
+    d->last_tex1_off       = 0xFFFFFFFFu;
+    d->last_fog_rgb        = 0xFFFFFFFFu;
+    d->last_vs_off         = 0xFFFFFFFFu;
+    d->last_ps_bound_off   = 0xFFFFFFFFu;
+    d->last_ps_vgprs       = 0xFFFFFFFFu;
+    d->last_prim_type      = 0xFFFFFFFFu;
+    d->last_ps_sgprs_valid = false;
 }
 
 void gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl, uint32_t size_256b = 0xFFFFFFFFu,
@@ -1258,11 +1287,22 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     d->fence_seq = 1u;
 
     // Submit CLEAR_STATE (resets internal CP/SPI/VGT/PA/SC/DB/CB state machines on cold boot)
-    // followed by a bounded probe fence (NOP + WRITE_DATA + EVENT_WRITE_EOP).
+    // followed by register setup via CP WRITE_DATA and a bounded probe fence.
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     if (d->gen != GcnGen::kSi) {
         emit(pm4_type3(0x12u, 1u)); // PACKET3_CLEAR_STATE
         emit(0u);
+        auto pm4_wreg = [&](uint32_t reg_byte_off, uint32_t val) {
+            emit(pm4_type3(kPm4WriteData, 4u));
+            emit(0u); // DST_SEL=0 (register), ENGINE_SEL=0 (ME)
+            emit(reg_byte_off >> 2);
+            emit(0u);
+            emit(val);
+        };
+        pm4_wreg(0x98F8u, 0x02010000u); // GB_ADDR_CONFIG (Kabini: 2 pipes, 256B, 1 SE, 32B SE tile)
+        pm4_wreg(0x9910u, 0x00000008u); // GB_TILE_MODE0 = ARRAY_1D_TILED_THIN1 + DEPTH micro-tiling
+        pm4_wreg(0x9930u, 0x00400004u); // GB_TILE_MODE8 = ARRAY_LINEAR_ALIGNED + DISPLAY micro-tiling
+        pm4_wreg(0x9934u, 0x00000000u); // GB_TILE_MODE9 = ARRAY_LINEAR_GENERAL
     }
     emit(pm4_type3(kPm4Nop, 1u));
     emit(0u);
@@ -1388,7 +1428,10 @@ void gcn_wait_idle(FbDev* self) {
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     for (uint32_t spin = 0; spin < 500000u; ++spin) {
         if ((spin & 255u) == 0u) gcn_hdp_flush(d);
-        if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) return;
+        if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
+            d->vb_write_off = 0u;
+            return;
+        }
         asm volatile("" ::: "memory");
     }
     gcn_ring_disable(d);
@@ -1635,7 +1678,7 @@ bool gcn_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
 // --- Dynamic Vertex Buffer Pool Allocator ---
 void gcn_reserve_vb(GcnDev* d, uint32_t bytes) {
     const uint32_t aligned = (bytes + 255u) & ~255u;
-    if (d->vb_write_off + aligned > kVbPoolBytes) {
+    if (d->vb_write_off + aligned > d->vb_pool_bytes) {
         gcn_wait_idle(&d->base);
         d->vb_write_off = 0u;
     }
@@ -1643,7 +1686,7 @@ void gcn_reserve_vb(GcnDev* d, uint32_t bytes) {
 
 uint64_t gcn_alloc_vb(GcnDev* d, uint32_t bytes, volatile uint32_t** out_cpu) {
     const uint32_t aligned = (bytes + 63u) & ~63u;
-    if (d->vb_write_off + aligned > kVbPoolBytes) {
+    if (d->vb_write_off + aligned > d->vb_pool_bytes) {
         gcn_wait_idle(&d->base);
         d->vb_write_off = 0u;
     }
@@ -1700,10 +1743,10 @@ void gcn_emit_static_init(GcnDev* d) {
     emit(pm4_type3(0x28u, 2u)); // PACKET3_CONTEXT_CONTROL
     emit(0x80000000u);
     emit(0x80000000u);
-    // Screen-space direct (CLIP_DISABLE | DX_CLIP_SPACE_DEF=bit 19, VTX_XY/Z/W0_FMT)
+    // Screen-space direct (CLIP_DISABLE | DX_CLIP_SPACE_DEF=bit 19, VTX_XY/Z_FMT; W0 is already 1/W)
     pm4_set_context_reg(emit, kCtxPaClClipCntl, (1u << 16) | (1u << 19));
     pm4_set_context_reg(emit, kCtxPaSuScModeCntl, 0u);
-    pm4_set_context_reg(emit, kCtxPaClVteCntl, (1u << 8) | (1u << 9) | (1u << 10));
+    pm4_set_context_reg(emit, kCtxPaClVteCntl, (1u << 8) | (1u << 9));
     pm4_set_context_reg(emit, kCtxPaSuVtxCntl, (1u << 0));
     pm4_set_context_reg(emit, kCtxPaScWindowOffset, 0u);
     pm4_set_context_reg(emit, kCtxPaScVportZmin0, f2u(0.0f));
@@ -1806,7 +1849,7 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, kCtxSpiBarycCntl, 0u);
     pm4_set_context_reg(emit, kCtxSpiShaderPosFormat, 4u);     // POS0 = SPI_SHADER_4COMP (4)
     pm4_set_context_reg(emit, kCtxSpiShaderZFormat, 0u);
-    pm4_set_context_reg(emit, kCtxSpiShaderColFormat, 9u);     // COL0 = SPI_SHADER_32_ABGR (9)
+    pm4_set_context_reg(emit, kCtxSpiShaderColFormat, 4u);     // COL0 = SPI_SHADER_FP16_ABGR (4)
 
     d->pipeline_inited = true;
 }
@@ -1942,9 +1985,12 @@ void gcn_emit_shader_pgm(GcnDev* d, uint32_t lo_reg, uint64_t pgm_mc,
 
 void gcn_emit_draw(GcnDev* d, uint32_t prim_type, uint32_t vtx_count) {
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
-    gcn_emit_prim_type(d, prim_type);
-    emit(pm4_type3(kPm4NumInstances, 1u));
-    emit(1u);
+    if (d->last_prim_type != prim_type) {
+        gcn_emit_prim_type(d, prim_type);
+        emit(pm4_type3(kPm4NumInstances, 1u));
+        emit(1u);
+        d->last_prim_type = prim_type;
+    }
     emit(pm4_type3(kPm4DrawIndexAuto, 2u));
     emit(vtx_count);
     emit(2u); // VGT_DRAW_INITIATOR: DI_SRC_SEL_AUTO_INDEX
@@ -2018,13 +2064,16 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
         if (z_fits) {
             const uint64_t db_mc = d->vram_mc_base + z_vram_off;
             const uint64_t st_mc = db_mc + z16_bytes;
+            pm4_set_context_reg(emit, 0x2803Cu, 0u); // DB_DEPTH_INFO
             pm4_set_context_reg(emit, kCtxDbZInfo, kGcnDepthFmt16);
             pm4_set_context_reg(emit, kCtxDbStencilInfo, s_fits ? 1u : 0u);
             pm4_set_context_reg(emit, kCtxDbZReadBase, static_cast<uint32_t>(db_mc >> 8));
             pm4_set_context_reg(emit, kCtxDbZWriteBase, static_cast<uint32_t>(db_mc >> 8));
             pm4_set_context_reg(emit, kCtxDbStencilReadBase, static_cast<uint32_t>(st_mc >> 8));
             pm4_set_context_reg(emit, kCtxDbStencilWriteBase, static_cast<uint32_t>(st_mc >> 8));
-            pm4_set_context_reg(emit, kCtxDbDepthSize, (pitch_tile > 0u ? pitch_tile - 1u : 0u) & 0x7FFu);
+            pm4_set_context_reg(emit, kCtxDbDepthSize,
+                                ((pitch_tile > 0u ? pitch_tile - 1u : 0u) & 0x7FFu) |
+                                (((height_tile > 0u ? height_tile - 1u : 0u) & 0x7FFu) << 11));
             pm4_set_context_reg(emit, kCtxDbDepthSlice, (slice_tile > 0u ? slice_tile - 1u : 0u) & 0x3FFFFFu);
             pm4_set_context_reg(emit, kCtxDbDepthView, 0u);
         } else {
@@ -2050,7 +2099,7 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
 
         const uint32_t blend_reg = (src_b << 0) | (0u << 5) | (dst_b << 8) |
                                    (src_b << 16) | (0u << 21) | (dst_b << 24) |
-                                   (blend_en ? (1u << 30) : 0u);
+                                   (blend_en ? ((1u << 30) | (1u << 31)) : 0u);
         pm4_set_context_reg(emit, kCtxCbBlend0Control, blend_reg);
         pm4_set_context_reg(emit, kCtxCbColorControl, (0xCCu << 16) | (1u << 4)); // CB_NORMAL
 
@@ -2142,15 +2191,30 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
         f2u(static_cast<float>((d->fog_rgb >> 8)  & 0xFFu) * inv255),
         f2u(static_cast<float>( d->fog_rgb        & 0xFFu) * inv255),
     };
-    pm4_set_sh_reg_seq(emit, kShSpiUserDataPs0, ps_sgprs, 6u);
+    bool ps_sgprs_diff = !d->last_ps_sgprs_valid;
+    for (uint32_t i = 0; !ps_sgprs_diff && i < 6u; ++i) {
+        if (d->last_ps_sgprs[i] != ps_sgprs[i]) ps_sgprs_diff = true;
+    }
+    if (ps_sgprs_diff) {
+        pm4_set_sh_reg_seq(emit, kShSpiUserDataPs0, ps_sgprs, 6u);
+        for (uint32_t i = 0; i < 6u; ++i) d->last_ps_sgprs[i] = ps_sgprs[i];
+        d->last_ps_sgprs_valid = true;
+    }
 
-    // Bind VS & PS programs + VB user data
+    // Bind VS & PS programs (only when changed) + VB user data
     const uint32_t vs_off = (tex_count >= 2u) ? kShVsTex2 : (tex_count == 1u ? kShVsTex1 : kShVsGouraud);
     const uint32_t ps_vgprs = is_dyn_ps ? 7u : 15u; // 32 VGPRs for dyn PS, 64 for TGSI PS
-    gcn_emit_shader_pgm(d, kShSpiPgmLoVs, d->vram_mc_base + d->shader_vram_off + vs_off,
-                        (7u << 0) | (1u << 6) | (0xC0u << 12), (8u << 1)); // 32 VGPRs, 16 SGPRs, 8 user SGPRs
-    gcn_emit_shader_pgm(d, kShSpiPgmLoPs, d->vram_mc_base + d->shader_vram_off + ps_pool_off,
-                        (ps_vgprs << 0) | (2u << 6) | (0xC0u << 12), (6u << 1)); // 24 SGPRs, 6 user SGPRs
+    if (d->last_vs_off != vs_off) {
+        gcn_emit_shader_pgm(d, kShSpiPgmLoVs, d->vram_mc_base + d->shader_vram_off + vs_off,
+                            (7u << 0) | (1u << 6) | (0xC0u << 12), (8u << 1)); // 32 VGPRs, 16 SGPRs, 8 user SGPRs
+        d->last_vs_off = vs_off;
+    }
+    if (d->last_ps_bound_off != ps_pool_off || d->last_ps_vgprs != ps_vgprs) {
+        gcn_emit_shader_pgm(d, kShSpiPgmLoPs, d->vram_mc_base + d->shader_vram_off + ps_pool_off,
+                            (ps_vgprs << 0) | (2u << 6) | (0xC0u << 12), (6u << 1)); // 24 SGPRs, 6 user SGPRs
+        d->last_ps_bound_off = ps_pool_off;
+        d->last_ps_vgprs = ps_vgprs;
+    }
     gcn_emit_vb_user_data(d, vb_mc, vb_bytes, stride);
 }
 
@@ -2255,6 +2319,19 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
     if (dst_vram_off >= d->base.vram_bytes || src_vram_off >= d->base.vram_bytes) return false;
 
     const bool reverse = (dst_vram_off == src_vram_off && dy > sy);
+    if (!reverse && dx == 0u && sx == 0u && w == pitch_px) {
+        const uint64_t total64 = static_cast<uint64_t>(w) * h * 4u;
+        const uint64_t dst_off = static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(dy) * pitch_px * 4u;
+        const uint64_t src_off = static_cast<uint64_t>(src_vram_off) + static_cast<uint64_t>(sy) * pitch_px * 4u;
+        if (total64 <= 0xFFFFFFFFu &&
+            dst_off + total64 <= d->base.vram_bytes &&
+            src_off + total64 <= d->base.vram_bytes) {
+            if (!gcn_emit_dma_copy(d, d->vram_mc_base + dst_off, d->vram_mc_base + src_off,
+                                   static_cast<uint32_t>(total64))) return false;
+            gcn_ring_commit(d);
+            return true;
+        }
+    }
     for (uint32_t i = 0; i < h; ++i) {
         const uint32_t row = reverse ? (h - 1u - i) : i;
         const uint64_t dst_mc = d->vram_mc_base + dst_vram_off +
@@ -2310,6 +2387,15 @@ bool gcn_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     d->last_z_clear_off = z_vram_off;
     d->last_z_clear_h   = h;
     const uint32_t zpair = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
+    if (w == pitch_px) {
+        const uint64_t total64 = ((static_cast<uint64_t>(w) * h * 2u) + 3u) & ~uint64_t(3u);
+        if (total64 <= 0xFFFFFFFFu && static_cast<uint64_t>(z_vram_off) + total64 <= d->base.vram_bytes) {
+            if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off, zpair, static_cast<uint32_t>(total64))) return false;
+            gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
+            gcn_ring_commit(d);
+            return true;
+        }
+    }
     for (uint32_t row = 0; row < h; ++row) {
         const uint64_t dst_mc = d->vram_mc_base + z_vram_off + static_cast<uint64_t>(row) * pitch_px * 2u;
         if (!gcn_emit_dma_fill(d, dst_mc, zpair, ((w + 1u) & ~1u) * 2u)) return false;
@@ -2815,7 +2901,7 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
     }
 
     if (emitted == 0u) return false;
-    p.exp_out(0u, 52u, 53u, 54u, 55u, true, true);
+    p.exp_mrt0_fp16(52u, 53u, 54u, 55u);
     p.s_endpgm();
 
     size_t slot = kMaxGcnShaders;
@@ -2894,14 +2980,16 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.vram_mc_base = pinfo.bar[0].addr;
     }
 
-    constexpr size_t kMappedVramBytes = 32u * 1024u * 1024u;
-    const size_t avail_vram = (pinfo.bar[0].map_size < kMappedVramBytes)
-                                  ? static_cast<size_t>(pinfo.bar[0].map_size)
-                                  : kMappedVramBytes;
-    if (avail_vram <= kTailReserveBytes) return nullptr;
+    const size_t avail_vram = static_cast<size_t>(pinfo.bar[0].map_size);
+    const uint32_t vb_pool_sz = (avail_vram >= 64u * 1024u * 1024u) ? (4u * 1024u * 1024u)
+                              : (avail_vram >= 16u * 1024u * 1024u) ? (1u * 1024u * 1024u)
+                                                                    : (128u * 1024u);
+    const size_t total_reserve = static_cast<size_t>(kTailFixedBytes) + vb_pool_sz;
+    if (avail_vram <= total_reserve) return nullptr;
 
-    const uint32_t tail_base = static_cast<uint32_t>(avail_vram - kTailReserveBytes);
-    const uintptr_t vram_va = abi::pci_bar_va(pinfo, 0);
+    const uint32_t tail_base = static_cast<uint32_t>(avail_vram - kTailFixedBytes);
+    const uint32_t vb_base   = tail_base - vb_pool_sz;
+    const uintptr_t vram_va  = abi::pci_bar_va(pinfo, 0);
 
     d.crtc_off = gcn_detect_active_pipe(&d);
 
@@ -2909,9 +2997,10 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_present = true;
     d.base.hw_cursor  = true;
     d.base.pixels     = reinterpret_cast<volatile uint32_t*>(vram_va);
-    d.base.vram_bytes = tail_base;
+    d.base.vram_bytes = vb_base;
 
-    d.vb_vram_off     = tail_base + kVbPoolOffRel;
+    d.vb_vram_off     = vb_base;
+    d.vb_pool_bytes   = vb_pool_sz;
     d.vb_va           = vram_va + d.vb_vram_off;
     d.shader_vram_off = tail_base + kShaderPoolOffRel;
     d.shader_va       = vram_va + d.shader_vram_off;
