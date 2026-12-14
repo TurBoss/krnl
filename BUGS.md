@@ -15,6 +15,7 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **Kernel & Server Medium**: **Fixed** `M1`–`M5`, `M8` (CQ overflow guards), `M10`–`M11`, `M16` (RISC-V SUM), `M17` (x86 error-code stubs), `M18` (`rshd` caps = 0). Remaining lower-priority items: `M6` (CSPRNG), `M7` (`/proc` info filtering), `M9`, `M12` (FPU/SIMD context save), `M13`–`M15`, and long-term `D1`–`D7`.
 - **GPU Critical & High (`G-C1`–`G-C5`, `G-H1`–`G-H9`)**: **Fixed** — BO/Z size validation & scissor clamping (`G-C1`), i965 mono length cap (`G-C2`), virtio-gpu lazy backing buffer (`G-C3`), int64/NaN-safe `sw_rast` (`G-C4`), exclusive PCI device ownership (`G-C5`), DRM master scanout/readback/modeset gating (`G-H1`), per-client SHM allowlist (`G-H2`), `RangeHeap` reclamation + GPU idle wait + `kClose` cleanup + no slot-0 eviction (`G-H3`), per-client shader ID namespacing & restore (`G-H4`), 64B-rounded pitch bounds checks (`G-H5`), 2 KiB i965 shader slots + overflow guard (`G-H6`), r300/r600 CP microcode guards (`G-H7`), GCN per-batch ring commits (`G-H8`), and honest GL 1.5 version/extension reporting (`G-H9`).
 - **GPU Medium**: **Fixed** `G-M1`, `G-M2`, `G-M5`, `G-M7`, `G-M9`, `G-M14`. Remaining: `G-M3` (GART), `G-M4` (big-endian wire format), `G-M6`, `G-M8`, `G-M10`–`G-M13`.
+- **PCI BAR infrastructure (branch `pci-bars`, DESIGN.md §27)**: `M10` now fully resolved — every BAR mapping is sized from the probed BAR in a per-arch device VA window (no fixed page counts, no `fb_vsize`). `G-M3` Intel part resolved — i915/i965 map the whole BAR0, so the GTT inspection path is live. GART remains open.
 
 ---
 
@@ -207,6 +208,7 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **M10** MMIO/framebuffer mappings use fixed page counts (8/4/2/1, 80 FB pages,
   `fb_vsize`) independent of BAR size (`kern/main.cc:3024-3069`, `3174`) → may
   map neighbouring devices' registers.
+  *Resolved (`pci-bars`): BAR-sized mappings via `pci_map_bar()` / `dev_map_alloc()`.*
 - **M11** `kDmaAlloc` pages not tracked in `owned_pages` → leaked on exit; mapped
   at an unchecked caller VA (`kern/main.cc:3289-3296`).
 - **M12** FPU/SIMD state not saved: x86_64 XMM and i386 x87 leak across tasks;
@@ -421,6 +423,7 @@ GPU memory corruption equals physical memory access.
   (`ati-radeon:1695`, `r300:2607`, `r600:2264`); MC base falls back to BAR0
   (`r300:2539`, `r600:2191`, `gcn:2732`). Intel GTT inspection is dead code
   (BAR0 map capped at 0x80000, `i915:82,2054-2063`, `i965:87,1909-1918`).
+  *GTT part resolved (`pci-bars`): BAR0 is mapped whole and reported in `bar[0].map_size`.*
 - **G-M4** Big-endian: aperture byte swapping plus `cpu_to_le32` swaps twice
   (`ati-radeon:919-923`, `r300:983-987`); vertex structs read natively by drivers
   and by `main.cc:689,717,759,799` while args use `rd_le32`; the wire format's

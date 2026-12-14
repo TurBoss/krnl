@@ -20,8 +20,8 @@
 // - Full GCN ISA Shader Encoder (SOPP, SOP1, VOP1, VOP2, VINTRP, MUBUF, MIMG, EXP) + TGSI PS compiler
 // - 2D Acceleration via CP_DMA / DMA_DATA + 3D-quad blits, and full GCN 3D pipeline (CB/DB/PA/SC/SPI/SX/VGT)
 //
-// BAR0 (pinfo.mmio_va)  = linear VRAM aperture (up to 32 MiB mapped).
-// BAR5 (CIK/VI) or BAR2 (SI) (pinfo.mmio2_va) = 256 KiB MMIO register aperture.
+// BAR0 = linear VRAM aperture (mapped write-combining, driver uses up to 32 MiB).
+// BAR5 (CIK/VI) or BAR2 (SI) = 256 KiB MMIO register aperture.
 
 namespace fb {
 namespace {
@@ -2800,11 +2800,13 @@ const char* gcn_chip_name(uint16_t did, GcnGen* out_gen) {
 } // namespace
 
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.mmio2_va == 0) return nullptr;
+    // BAR0 = VRAM aperture, BAR5 (CIK/VI) or BAR2 (SI) = MMIO registers.
+    const uintptr_t regs_va = abi::pci_bar_va(pinfo, 5) ? abi::pci_bar_va(pinfo, 5) : abi::pci_bar_va(pinfo, 2);
+    if (abi::pci_bar_va(pinfo, 0) == 0 || regs_va == 0) return nullptr;
 
     GcnDev& d = g_gcn;
     d = GcnDev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio2_va);
+    d.mmio = regs_va;
     d.ring = &ring;
     d.device_id = pinfo.device;
     d.irq = pinfo.irq;
@@ -2823,17 +2825,17 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             w32(&d, kRegMcVmSysAperDefault, static_cast<uint32_t>(d.vram_mc_base >> 12));
         }
     } else {
-        d.vram_mc_base = static_cast<uint64_t>(pinfo.bar0_addr & 0xFFFFFFF0u);
+        d.vram_mc_base = pinfo.bar[0].addr;
     }
 
     constexpr size_t kMappedVramBytes = 32u * 1024u * 1024u;
-    const size_t avail_vram = (pinfo.bar0_size != 0u && pinfo.bar0_size < kMappedVramBytes)
-                                  ? static_cast<size_t>(pinfo.bar0_size)
+    const size_t avail_vram = (pinfo.bar[0].map_size < kMappedVramBytes)
+                                  ? static_cast<size_t>(pinfo.bar[0].map_size)
                                   : kMappedVramBytes;
     if (avail_vram <= kTailReserveBytes) return nullptr;
 
     const uint32_t tail_base = static_cast<uint32_t>(avail_vram - kTailReserveBytes);
-    const uintptr_t vram_va = static_cast<uintptr_t>(pinfo.mmio_va);
+    const uintptr_t vram_va = abi::pci_bar_va(pinfo, 0);
 
     d.crtc_off = gcn_detect_active_pipe(&d);
 

@@ -395,13 +395,13 @@ int32_t hda_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t b
 } // namespace
 
 SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.cls != abi::kPciClassMultimedia || pinfo.sub != abi::kPciSubHda) {
+    if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.cls != abi::kPciClassMultimedia || pinfo.sub != abi::kPciSubHda) {
         return nullptr;
     }
 
     HdaDev& d = g_hda;
     d = HdaDev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = abi::pci_bar_va(pinfo, 0);
 
     const uint16_t gcap = r16(d.mmio, kHdaGcap);
     const uint8_t iss = static_cast<uint8_t>((gcap >> 8) & 0x0Fu);

@@ -66,9 +66,10 @@ BochsVbeDev g_bochs{};
 } // namespace
 
 FbDev* probe_bochs_vbe_pci(abi::IoRing& /*ring*/, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0) return nullptr;
+    // BAR0 = framebuffer, BAR2 = MMIO (VBE DISPI at +0x500), absent on the ISA-style std VGA.
+    if (abi::pci_bar_va(pinfo, 0) == 0) return nullptr;
     g_bochs = BochsVbeDev{};
-    g_bochs.mmio_regs = static_cast<uintptr_t>(pinfo.mmio2_va);
+    g_bochs.mmio_regs = abi::pci_bar_va(pinfo, 2);
 
     const uint16_t id = g_bochs.vbe_read(kVbeIdxId);
     if ((id & 0xFFF0u) != 0xB0C0u) return nullptr;
@@ -91,7 +92,7 @@ FbDev* probe_bochs_vbe_pci(abi::IoRing& /*ring*/, const abi::PciDevInfo& pinfo) 
     g_bochs.base.height = kH;
     g_bochs.base.bpp = 32;
     g_bochs.base.pitch = kW * 4u;
-    g_bochs.base.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
+    g_bochs.base.pixels = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
     g_bochs.base.fb_bytes = static_cast<size_t>(kW) * kH * 4u;
     return &g_bochs.base;
 }

@@ -15,8 +15,8 @@
 // - 2D Acceleration via 3D-blitter quads (fill, blit, 1bpp mono blit, Z16/Z24S8 clears)
 // - Full 3D Pipeline (CB, DB, PA/SC, SPI, SQ, Texture/Sampler constants, dirty-state cache)
 //
-// BAR0 (pinfo.mmio_va)  = linear VRAM aperture (up to 32 MiB mapped).
-// BAR2 (pinfo.mmio2_va) = 64 KiB MMIO register aperture (0x0000..0xFFFF).
+// BAR0 = linear VRAM aperture (mapped write-combining, driver uses up to 32 MiB).
+// BAR2 = 64 KiB MMIO register aperture (0x0000..0xFFFF).
 
 namespace fb {
 namespace {
@@ -2178,11 +2178,12 @@ const char* r600_chip_name(uint16_t dev_id, R600Gen* out_gen) {
 } // namespace
 
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.mmio2_va == 0) return nullptr;
+    // BAR0 = VRAM aperture, BAR2 = MMIO registers.
+    if (abi::pci_bar_va(pinfo, 0) == 0 || abi::pci_bar_va(pinfo, 2) == 0) return nullptr;
 
     R600Dev& d = g_r600;
     d = R600Dev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio2_va);
+    d.mmio = abi::pci_bar_va(pinfo, 2);
     d.ring = &ring;
     d.device_id = pinfo.device;
     d.irq = pinfo.irq;
@@ -2196,17 +2197,17 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (fb_loc != 0u && fb_loc != 0xFFFFFFFFu) {
         d.vram_mc_base = static_cast<uint64_t>(fb_loc & 0xFFFFu) << 24;
     } else {
-        d.vram_mc_base = static_cast<uint64_t>(pinfo.bar0_addr & 0xFFFFFFF0u);
+        d.vram_mc_base = pinfo.bar[0].addr;
     }
 
     constexpr size_t kMappedVramBytes = 32u * 1024u * 1024u;
-    const size_t avail_vram = (pinfo.bar0_size != 0u && pinfo.bar0_size < kMappedVramBytes)
-                                  ? static_cast<size_t>(pinfo.bar0_size)
+    const size_t avail_vram = (pinfo.bar[0].map_size < kMappedVramBytes)
+                                  ? static_cast<size_t>(pinfo.bar[0].map_size)
                                   : kMappedVramBytes;
     if (avail_vram <= kTailReserveBytes) return nullptr;
 
     const uint32_t tail_base = static_cast<uint32_t>(avail_vram - kTailReserveBytes);
-    const uintptr_t vram_va = static_cast<uintptr_t>(pinfo.mmio_va);
+    const uintptr_t vram_va = abi::pci_bar_va(pinfo, 0);
 
     d.base.name        = name;
     d.base.hw_present  = true;

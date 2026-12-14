@@ -182,11 +182,11 @@ void rhine_ack_irq(NicDev* self) {
 } // namespace
 
 NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0) return nullptr;
+    if (abi::pci_bar_va(pinfo, 1) == 0) return nullptr; // BAR0 = I/O, BAR1 = memory-mapped registers
 
     NicRhine& d = g_rhine;
     d = NicRhine{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = abi::pci_bar_va(pinfo, 1);
     d.device_id = pinfo.device;
 
     // 1. Wake from D3 power state on VT6102 / VT6105 (clear STICKHW DS0/DS1).

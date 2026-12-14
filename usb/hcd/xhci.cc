@@ -587,9 +587,9 @@ bool xhci_hub_child_attach(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port,
 } // namespace
 
 UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.prog_if != kProgIfXhci) return nullptr;
+    if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.prog_if != kProgIfXhci) return nullptr;
 
-    const uintptr_t mmio_va = static_cast<uintptr_t>(pinfo.mmio_va);
+    const uintptr_t mmio_va = abi::pci_bar_va(pinfo, 0);
     uintptr_t dma_va =
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
         0x00000010002A0000ULL;

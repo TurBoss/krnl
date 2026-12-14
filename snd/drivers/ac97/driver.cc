@@ -269,8 +269,7 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 #if defined(__i386__) || defined(__x86_64__)
     // Generic class-driven probe for PCI Multimedia Audio Controllers (cls=04:01).
     if (pinfo.cls != 0x04u || pinfo.sub != 0x01u) return nullptr;
-    if (pinfo.bar0_is_io == 0u || pinfo.bar0_addr == 0u) return nullptr;
-    const uint16_t bar0 = static_cast<uint16_t>(pinfo.bar0_addr & ~3u);
+    const uint16_t bar0 = abi::pci_bar_port(pinfo, 0);
     if (bar0 == 0u) return nullptr;
 
     const bool is_ali = (pinfo.vendor == abi::kPciVendAli && pinfo.device == abi::kPciDevAliM5455);

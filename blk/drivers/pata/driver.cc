@@ -356,14 +356,14 @@ bool is_fat_esp(PataDev* d) {
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (pinfo.cls != abi::kPciClassStorage || pinfo.sub != 0x01u) return nullptr;
 
-    const bool pri_native = (pinfo.prog_if & 0x01u) != 0u && pinfo.bar0_addr != 0u && pinfo.bar0_addr <= 0xFFFFu;
-    const bool sec_native = (pinfo.prog_if & 0x04u) != 0u && pinfo.bar2_addr != 0u && pinfo.bar2_addr <= 0xFFFFu;
-    const uint16_t pri_io   = pri_native ? static_cast<uint16_t>(pinfo.bar0_addr & 0xFFFCu) : 0x01F0u;
-    const uint16_t pri_ctrl = pri_native ? static_cast<uint16_t>((pinfo.bar0_addr & 0xFFFCu) + 0x206u) : 0x03F6u;
-    const uint16_t sec_io   = sec_native ? static_cast<uint16_t>(pinfo.bar2_addr & 0xFFFCu) : 0x0170u;
-    const uint16_t sec_ctrl = sec_native ? static_cast<uint16_t>((pinfo.bar2_addr & 0xFFFCu) + 0x206u) : 0x0376u;
-    const uint16_t bm_root  = (pinfo.bar4_addr != 0u && pinfo.bar4_addr <= 0xFFFFu)
-                                  ? static_cast<uint16_t>(pinfo.bar4_addr & 0xFFFCu) : 0u;
+    const uint16_t pri_port = abi::pci_bar_port(pinfo, 0), sec_port = abi::pci_bar_port(pinfo, 2);
+    const bool pri_native = (pinfo.prog_if & 0x01u) != 0u && pri_port != 0u;
+    const bool sec_native = (pinfo.prog_if & 0x04u) != 0u && sec_port != 0u;
+    const uint16_t pri_io   = pri_native ? static_cast<uint16_t>(pri_port & 0xFFFCu) : 0x01F0u;
+    const uint16_t pri_ctrl = pri_native ? static_cast<uint16_t>((pri_port & 0xFFFCu) + 0x206u) : 0x03F6u;
+    const uint16_t sec_io   = sec_native ? static_cast<uint16_t>(sec_port & 0xFFFCu) : 0x0170u;
+    const uint16_t sec_ctrl = sec_native ? static_cast<uint16_t>((sec_port & 0xFFFCu) + 0x206u) : 0x0376u;
+    const uint16_t bm_root  = static_cast<uint16_t>(abi::pci_bar_port(pinfo, 4) & 0xFFFCu);
 
     struct Cand { uint16_t io, ctrl, bm; uint8_t drv; uint64_t secs; bool lba48; };
     Cand first{};

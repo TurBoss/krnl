@@ -40,6 +40,7 @@ uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
 uintptr_t g_gicd_base = kGicdBase;
 uintptr_t g_gicc_base = kGiccBase;
+uint32_t g_ecam_buses = 256;
 uintptr_t g_ecam_base = 0x4010000000ULL;
 uintptr_t g_virtio_mmio_base = 0x0a000000ULL;
 
@@ -51,6 +52,10 @@ inline hal::CpuId current_cpu_id() {
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L1[64] (64 GiB)
 constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process VA space (dynamic L3 PTs)
+constexpr size_t    kDevL1First   = 65;                    // Device-mapping window (PCI BARs) after the user window
+constexpr size_t    kDevL1Count   = 16;                    // 16 GiB, L2/L3 tables allocated on demand
+constexpr uintptr_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
+constexpr size_t    kDevVirtSize  = kDevL1Count * (1ULL << 30);
 constexpr size_t    kMaxAspaces = 16;
 
 inline uint32_t mmio_read32(uintptr_t addr) {
@@ -171,7 +176,10 @@ void discover_dtb_memory(uintptr_t& dtb_addr) {
                 if (n.get_reg(1, a1, s1) && a1 != 0) g_gicc_base = static_cast<uintptr_t>(a1);
             } else if (n.has_compatible("pci-host-ecam-generic")) {
                 uint64_t addr = 0, sz = 0;
-                if (n.get_reg(0, addr, sz) && addr != 0) g_ecam_base = static_cast<uintptr_t>(addr);
+                if (n.get_reg(0, addr, sz) && addr != 0) {
+                    g_ecam_base = static_cast<uintptr_t>(addr);
+                    if ((sz >> 20) != 0 && (sz >> 20) < 256) g_ecam_buses = static_cast<uint32_t>(sz >> 20);
+                }
             } else if (n.has_compatible("virtio,mmio")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) {
@@ -207,6 +215,8 @@ constexpr uint64_t kDescTable = 1ULL << 1;
 constexpr uint64_t kDescPage  = 1ULL << 1;
 constexpr uint64_t kAttrDev   = 0ULL << 2;
 constexpr uint64_t kAttrNorm  = 1ULL << 2;
+constexpr uint64_t kAttrNc    = 2ULL << 2; // Normal Non-cacheable (write-combining)
+constexpr uint64_t kMair      = 0x000000000044FF00ULL; // Attr0 Device-nGnRnE, Attr1 Normal WB, Attr2 Normal NC
 constexpr uint64_t kApEl1Rw   = 0ULL << 6;
 constexpr uint64_t kApEl0Rw   = 1ULL << 6;
 constexpr uint64_t kApEl0Ro   = 3ULL << 6;
@@ -234,7 +244,7 @@ void init_aarch64_mmu() {
                        kDescValid | kAttrNorm | kApEl1Rw | kShInner | kAf | kUxn;
     }
 
-    const uint64_t mair = 0x000000000000FF00ULL;
+    const uint64_t mair = kMair;
     const uint64_t tcr = (25ULL << 0) | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) |
                          (0ULL << 14) | (1ULL << 23) | (2ULL << 32);
 
@@ -270,22 +280,33 @@ hal::AspaceId aspace_create() {
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 
-uint64_t* walk_or_alloc_l3_pte(size_t slot, hal::VirtAddr va, bool allocate) {
-    const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
-    const size_t l2_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
-    const size_t l3_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
-    if (l2_idx == 0) return &g_aspace_l3[slot][l3_idx];
-    uint64_t& l2e = g_aspace_l2[slot][l2_idx];
-    if ((l2e & kDescValid) == 0) {
+// Returns the table behind descriptor `e`, allocating a zeroed one if requested.
+uint64_t* next_table(uint64_t& e, bool allocate) {
+    if ((e & kDescValid) == 0) {
         if (!allocate || !g_callbacks || !g_callbacks->alloc_pt_page) return nullptr;
         const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
         if (pt_pa == 0) return nullptr;
         auto* p = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(pt_pa));
         for (size_t i = 0; i < 512; ++i) p[i] = 0;
-        l2e = static_cast<uint64_t>(pt_pa) | kDescValid | kDescTable;
+        e = static_cast<uint64_t>(pt_pa) | kDescValid | kDescTable;
     }
-    auto* l3 = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(l2e & 0x0000FFFFFFFFF000ULL));
-    return &l3[l3_idx];
+    return reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(e & 0x0000FFFFFFFFF000ULL));
+}
+
+uint64_t* walk_or_alloc_l3_pte(size_t slot, hal::VirtAddr va, bool allocate) {
+    const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
+    const size_t l1_off = static_cast<size_t>(off >> 30); // 0 = user window, 1.. = device window
+    const size_t l2_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
+    const size_t l3_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
+    if (l1_off == 0 && l2_idx == 0) return &g_aspace_l3[slot][l3_idx];
+    uint64_t* l2 = (l1_off == 0) ? g_aspace_l2[slot] : next_table(g_aspace_l1[slot][64 + l1_off], allocate);
+    if (!l2) return nullptr;
+    uint64_t* l3 = next_table(l2[l2_idx], allocate);
+    return l3 ? &l3[l3_idx] : nullptr;
+}
+
+void free_table(hal::PhysAddr pa) {
+    if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pa);
 }
 
 void aspace_destroy(hal::AspaceId aspace) {
@@ -294,10 +315,18 @@ void aspace_destroy(hal::AspaceId aspace) {
     for (size_t i = 0; i < 512; ++i) g_aspace_l3[slot][i] = 0;
     for (size_t d = 1; d < 512; ++d) {
         if ((g_aspace_l2[slot][d] & kDescValid) != 0) {
-            const hal::PhysAddr pt_pa = static_cast<hal::PhysAddr>(g_aspace_l2[slot][d] & 0x0000FFFFFFFFF000ULL);
+            free_table(static_cast<hal::PhysAddr>(g_aspace_l2[slot][d] & 0x0000FFFFFFFFF000ULL));
             g_aspace_l2[slot][d] = 0;
-            if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pt_pa);
         }
+    }
+    for (size_t e = kDevL1First; e < kDevL1First + kDevL1Count; ++e) {
+        uint64_t* l2 = next_table(g_aspace_l1[slot][e], false);
+        if (!l2) continue;
+        for (size_t d = 0; d < 512; ++d) {
+            if ((l2[d] & kDescValid) != 0) free_table(static_cast<hal::PhysAddr>(l2[d] & 0x0000FFFFFFFFF000ULL));
+        }
+        free_table(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(l2)));
+        g_aspace_l1[slot][e] = g_kern_l1[e];
     }
     g_aspace_used[slot] = false;
     for (size_t c = 0; c < hal::kMaxCpus; ++c) {
@@ -309,7 +338,7 @@ void aspace_destroy(hal::AspaceId aspace) {
 
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
-    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
     const uint64_t* pte_ptr = walk_or_alloc_l3_pte(aspace - 1, va, false);
     if (!pte_ptr || (*pte_ptr & (kDescValid | kDescPage)) != (kDescValid | kDescPage)) return false;
     const uint64_t pte = *pte_ptr;
@@ -319,6 +348,8 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
         uint32_t f = hal::kMapRead;
         if ((pte & (1ULL << 7)) == 0) f |= hal::kMapWrite;
         if ((pte & kUxn) == 0) f |= hal::kMapExec;
+        if ((pte & (7ULL << 2)) == kAttrDev) f |= hal::kMapDevice;
+        if ((pte & (7ULL << 2)) == kAttrNc) f |= hal::kMapDevice | hal::kMapWriteCombine;
         *out_flags = f;
     }
     return true;
@@ -327,7 +358,7 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
 
     const size_t slot = aspace - 1;
     const uint64_t tlbi_arg = (static_cast<uint64_t>(aspace) << 48) |
@@ -340,7 +371,9 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         return true;
     }
 
-    uint64_t attr = (flags & hal::kMapDevice) ? kAttrDev : (kAttrNorm | kShInner);
+    uint64_t attr = (flags & hal::kMapDevice)
+        ? ((flags & hal::kMapWriteCombine) ? (kAttrNc | kShInner) : kAttrDev)
+        : (kAttrNorm | kShInner);
     uint64_t ap = (flags & hal::kMapWrite) ? kApEl0Rw : kApEl0Ro;
     uint64_t pte = pa | kDescValid | kDescPage | attr | ap | kAf | kNg | kPxn;
     if ((flags & hal::kMapExec) == 0) pte |= kUxn;
@@ -568,21 +601,21 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     hal_enter_user_mode_asm(g_current_task[cpu]->elr_el1, g_current_task[cpu]->sp_el0, g_current_task[cpu]->x[0]);
 }
 
-uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
-    if (bus >= 16 || slot >= 32 || func >= 8) return 0xFFFFFFFFu;
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+    if (bus >= g_ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return 0xFFFFFFFFu;
     const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
-                           (static_cast<uintptr_t>(offset) & 0xFCu);
+                           (static_cast<uintptr_t>(offset) & 0xFFCu);
     return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(addr));
 }
 
-void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
-    if (bus >= 16 || slot >= 32 || func >= 8) return;
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
+    if (bus >= g_ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return;
     const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
-                           (static_cast<uintptr_t>(offset) & 0xFCu);
+                           (static_cast<uintptr_t>(offset) & 0xFFCu);
     *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val);
 }
 
@@ -678,7 +711,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
 
 extern "C" [[noreturn]] void hal_secondary_main(uintptr_t entry_ptr) {
     // Enable the same 39-bit EL1 MMU configuration on secondary core.
-    const uint64_t mair = 0x000000000000FF00ULL;
+    const uint64_t mair = kMair;
     const uint64_t tcr = (25ULL << 0) | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) |
                          (0ULL << 14) | (1ULL << 23) | (2ULL << 32);
     asm volatile("msr mair_el1, %0" : : "r"(mair));
@@ -779,6 +812,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .net_irq = net_irq,
         .arch_name = "aarch64",
         .platform_name = "qemu-virt",
+        .dev_vbase = kDevVirtBase,
+        .dev_vsize = kDevVirtSize,
     };
 
     kern_main(ops, boot);

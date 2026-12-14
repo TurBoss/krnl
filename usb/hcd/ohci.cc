@@ -439,11 +439,11 @@ int32_t ohci_isoc_out(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
 } // namespace
 
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.prog_if != kProgIfOhci) return nullptr;
+    if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.prog_if != kProgIfOhci) return nullptr;
 
     OhciDev& d = g_ohci;
     d = OhciDev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = abi::pci_bar_va(pinfo, 0);
 
     // Check OHCI revision (low byte should be 0x10)
     const uint32_t rev = r32(d.mmio, kOhciRevision);

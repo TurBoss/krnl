@@ -377,11 +377,11 @@ int32_t ehci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num
 } // namespace
 
 UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.prog_if != kProgIfEhci) return nullptr;
+    if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.prog_if != kProgIfEhci) return nullptr;
 
     EhciDev& d = g_ehci;
     d = EhciDev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = abi::pci_bar_va(pinfo, 0);
     const uint8_t caplen = r8(d.mmio, 0x00u);
     if (caplen < 0x10u || caplen > 0x80u) return nullptr;
     d.op = d.mmio + caplen;

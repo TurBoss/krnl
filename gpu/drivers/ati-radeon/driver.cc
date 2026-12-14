@@ -1628,12 +1628,13 @@ bool radeon_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t
 } // namespace
 
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.mmio2_va == 0) return nullptr;
+    // BAR0 = VRAM aperture, BAR2 = MMIO registers.
+    if (abi::pci_bar_va(pinfo, 0) == 0 || abi::pci_bar_va(pinfo, 2) == 0) return nullptr;
 
     RadeonDev& r = g_radeon;
     r = RadeonDev{};
     r.ring = &ring;
-    r.mmio = static_cast<uintptr_t>(pinfo.mmio2_va);
+    r.mmio = abi::pci_bar_va(pinfo, 2);
     r.device_id = pinfo.device;
     r.irq = pinfo.irq;
     r.chipset = radeon_classify(pinfo.device);
@@ -1644,7 +1645,7 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t hw_mem = r32(r.mmio, kRegConfigMemSize);
     size_t vram = 32u * 1024u * 1024u;
     if (hw_mem >= 4u * 1024u * 1024u && hw_mem < vram) vram = hw_mem;
-    if (pinfo.bar0_size != 0 && pinfo.bar0_size < vram) vram = pinfo.bar0_size;
+    if (pinfo.bar[0].map_size < vram) vram = static_cast<size_t>(pinfo.bar[0].map_size);
 
     r.base.name        = radeon_chip_name(r.chipset);
     r.base.hw_present  = true;
@@ -1655,7 +1656,7 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_tex16    = true;
     r.base.hw_stencil  = true;
     r.base.hw_cursor   = true;
-    r.base.pixels      = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
+    r.base.pixels      = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
     r.base.vram_bytes  = vram;
 
     r.base.hw_fill_rect          = radeon_hw_fill_rect;

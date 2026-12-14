@@ -268,15 +268,15 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     hal_enter_user_mode_asm(g_current_task->tpc, g_current_task->o[6], g_current_task->o[0]);
 }
 
-uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
-    if (bus != 0 || slot >= 32 || func >= 8) return 0xFFFFFFFFu;
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return 0xFFFFFFFFu;
     const uint64_t addr = kSabrePciCfg + (static_cast<uint64_t>(slot) << 11) +
                           (static_cast<uint64_t>(func) << 8) + (offset & 0xFCu);
     return phys_io_r32_le(addr);
 }
 
-void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
-    if (bus != 0 || slot >= 32 || func >= 8) return;
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
+    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return;
     const uint64_t addr = kSabrePciCfg + (static_cast<uint64_t>(slot) << 11) +
                           (static_cast<uint64_t>(func) << 8) + (offset & 0xFCu);
     phys_io_w32_le(addr, val);

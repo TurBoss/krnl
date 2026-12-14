@@ -10,9 +10,11 @@
 #include "hal/fdt.h"
 #include "hal/hal.h"
 #include "isapnp.h"
+#include "pci.h"
 #include "pmm.h"
 #include "spinlock.h"
 #include "string.h"
+#include "vec.h"
 
 namespace {
 
@@ -137,7 +139,7 @@ struct CorePmmCache {
 
 CorePmmCache g_c1_pmm{};
 
-constexpr size_t kKlogCap = 2048;
+constexpr size_t kKlogCap = 8192; // Keeps the boot banner across a full PCI BAR listing
 char g_klog[kKlogCap];
 size_t g_klog_head = 0;
 size_t g_klog_len = 0;
@@ -328,25 +330,18 @@ struct PciDevice {
     uint8_t  msi_cap;
     uint8_t  msix_cap;
     uint8_t  msi_enabled;
-    uint8_t  bar0_is_io;
     uint8_t  hdr_type;
-    uint32_t bar0;
-    uint64_t bar0_addr;
-    uint32_t bar0_size;
-    uint32_t bar_sizes[6];
-    uint64_t bar1_addr;
-    uint64_t bar2_addr;
-    uint64_t bar3_addr;
-    uint64_t bar4_addr;
-    uint64_t bar5_addr;
+    uint8_t  pcie_cap;
+    uint16_t rebar_cap;
+    int32_t  parent;   // g_pci_devs index of the upstream bridge (-1 = root bus)
+    kern::pci::Bar bars[abi::kPciNumBars];
     uint32_t owner_pid;
     abi::VirtioPciCaps virtio;
     char     driver[24];
 };
 
-constexpr size_t kMaxPciDevices = 48;
-PciDevice g_pci_devs[kMaxPciDevices];
-size_t g_pci_dev_count = 0;
+// Sized from the discovered functions (PMM-backed, grows on demand).
+kern::Vec<PciDevice> g_pci_devs;
 
 #if defined(__x86_64__) || defined(__i386__)
 constexpr uint32_t kMsiIrqBase  = 32u;
@@ -415,12 +410,8 @@ bool pci_configure_msi(PciDevice& d) {
         const uint32_t tbl = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(d.msix_cap + 4u));
         const uint8_t bir = static_cast<uint8_t>(tbl & 0x7u);
         const uint32_t toff = tbl & ~0x7u;
-        const uint64_t bar_pa = (bir == 0) ? d.bar0_addr
-                              : (bir == 1) ? d.bar1_addr
-                              : (bir == 2) ? d.bar2_addr
-                              : (bir == 3) ? d.bar3_addr
-                              : (bir == 4) ? d.bar4_addr
-                              : (bir == 5) ? d.bar5_addr : 0ULL;
+        const uint64_t bar_pa = (bir < abi::kPciNumBars && (d.bars[bir].flags & abi::kPciBarIo) == 0u)
+                              ? d.bars[bir].addr : 0ULL;
         if (bar_pa != 0 && bar_pa < 0x100000000ULL && toff < 0x100000u) {
             const uint32_t msi_irq = alloc_msi_irq();
             if (msi_irq == 0u) return false;
@@ -447,15 +438,32 @@ bool pci_configure_msi(PciDevice& d) {
 }
 #endif
 
-void enumerate_pci_bus_num(uint8_t bus) {
+// Firmware left a small MMIO BAR0 unassigned (addr == 0): place it in the legacy 0xE0000000 window.
+uint64_t g_pci_mmio_next = 0xE0000000ULL;
+
+void pci_assign_unset_bar0(PciDevice& d) {
+    kern::pci::Bar& b = d.bars[0];
+    if ((b.flags & abi::kPciBarIo) != 0u || b.addr != 0 || b.size == 0 || b.size > 0x01000000u || !g_hal->pci_write32) return;
+    const uint64_t assigned = (g_pci_mmio_next + b.size - 1u) & ~(b.size - 1u);
+    if (assigned + b.size > 0xF0000000ULL) return;
+    g_pci_mmio_next = assigned + b.size;
+    const uint32_t lo = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegBar0);
+    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegBar0, static_cast<uint32_t>(assigned) | (lo & 0xFu));
+    if (b.flags & abi::kPciBarMem64) g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegBar1, static_cast<uint32_t>(assigned >> 32));
+    d.cmd = static_cast<uint16_t>(d.cmd | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster);
+    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
+    b.addr = assigned;
+}
+
+void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
     if (!g_hal || !g_hal->pci_read32) return;
-    for (uint8_t slot = 0; slot < 32 && g_pci_dev_count < kMaxPciDevices; ++slot) {
+    for (uint8_t slot = 0; slot < 32; ++slot) {
         const uint32_t id0 = g_hal->pci_read32(bus, slot, 0, abi::kPciRegVendorId);
         const uint16_t v0 = static_cast<uint16_t>(id0 & 0xFFFFu);
         if (v0 == 0xFFFFu || v0 == 0x0000u) continue;
         const uint8_t hdr0 = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, 0, abi::kPciRegHeaderType) >> 16) & 0xFFu);
         const uint8_t max_func = ((hdr0 & 0x80u) != 0) ? 8u : 1u;
-        for (uint8_t func = 0; func < max_func && g_pci_dev_count < kMaxPciDevices; ++func) {
+        for (uint8_t func = 0; func < max_func; ++func) {
             const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(bus, slot, func, abi::kPciRegVendorId);
             const uint16_t vend = static_cast<uint16_t>(id & 0xFFFFu);
             if (vend == 0xFFFFu || vend == 0x0000u) continue;
@@ -463,60 +471,23 @@ void enumerate_pci_bus_num(uint8_t bus) {
             const uint32_t cls_reg = g_hal->pci_read32(bus, slot, func, abi::kPciRegClassRev);
             const uint8_t hdr_type = static_cast<uint8_t>(
                 (g_hal->pci_read32(bus, slot, func, abi::kPciRegHeaderType) >> 16) & 0x7Fu);
-            const uint32_t bar0 = g_hal->pci_read32(bus, slot, func, abi::kPciRegBar0);
             const uint32_t irq_reg = g_hal->pci_read32(bus, slot, func, abi::kPciRegIrq);
             const uint32_t subsys = (hdr_type == 0)
                 ? g_hal->pci_read32(bus, slot, func, abi::kPciRegSubsys) : 0u;
             const uint8_t caps_ptr = (((cmd_sts >> 16) & abi::kPciStsCapList) != 0)
                 ? static_cast<uint8_t>(g_hal->pci_read32(bus, slot, func, abi::kPciRegCapPtr) & 0xFCu) : 0u;
 
-            const uint8_t bar0_is_io = static_cast<uint8_t>(bar0 & 1u);
-            const bool bar0_is_64 = (!bar0_is_io && (bar0 & 0x6u) == 0x4u);
-            uint64_t bar0_addr = bar0_is_io ? static_cast<uint64_t>(bar0 & ~0x3u) : static_cast<uint64_t>(bar0 & ~0xFu);
-            if (bar0_is_64 && hdr_type == 0) {
-                const uint32_t bar1_hi = g_hal->pci_read32(bus, slot, func, abi::kPciRegBar1);
-                bar0_addr |= (static_cast<uint64_t>(bar1_hi) << 32);
+            PciDevice* dp = g_pci_devs.push_back(PciDevice{});
+            if (!dp) {
+                kwrite("[kern] pci: out of memory for the device table\n");
+                return;
             }
-            uint32_t bar0_size = 0;
-            uint32_t eff_bar0 = bar0;
-            uint16_t eff_cmd = static_cast<uint16_t>(cmd_sts & 0xFFFFu);
-            if (hdr_type == 0 && bar0 != 0xFFFFFFFFu && g_hal->pci_write32) {
-                const uint32_t saved_cmd = cmd_sts & 0xFFFFu;
-                g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand,
-                                   saved_cmd & ~static_cast<uint32_t>(abi::kPciCmdIoSpace | abi::kPciCmdMemSpace));
-                g_hal->pci_write32(bus, slot, func, abi::kPciRegBar0, 0xFFFFFFFFu);
-                const uint32_t mask = g_hal->pci_read32(bus, slot, func, abi::kPciRegBar0);
-                g_hal->pci_write32(bus, slot, func, abi::kPciRegBar0, bar0);
-                g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand, saved_cmd);
-                if (bar0_is_io) {
-                    const uint32_t m = mask & ~0x3u;
-                    if (m != 0u && m != 0xFFFFFFFCu) bar0_size = (~m + 1u) & 0xFFFFu;
-                } else {
-                    const uint32_t m = mask & ~0xFu;
-                    if (m != 0u && m != 0xFFFFFFF0u) bar0_size = ~m + 1u;
-                }
-            }
-            // If firmware left an MMIO BAR0 unassigned (addr == 0, size > 0), assign from PCIe MMIO window
-            static uint64_t g_pci_mmio_next = 0xE0000000ULL;
-            if (!bar0_is_io && bar0_addr == 0 && bar0_size > 0 && bar0_size <= 0x01000000u && g_hal->pci_write32) {
-                const uint64_t align = static_cast<uint64_t>(bar0_size);
-                const uint64_t assigned = (g_pci_mmio_next + align - 1u) & ~(align - 1u);
-                if (assigned + align <= 0xF0000000ULL) {
-                    g_pci_mmio_next = assigned + align;
-                    eff_bar0 = static_cast<uint32_t>(assigned) | (bar0 & 0xFu);
-                    g_hal->pci_write32(bus, slot, func, abi::kPciRegBar0, eff_bar0);
-                    if (bar0_is_64) g_hal->pci_write32(bus, slot, func, abi::kPciRegBar1, static_cast<uint32_t>(assigned >> 32));
-                    eff_cmd = static_cast<uint16_t>(eff_cmd | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster);
-                    g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand, eff_cmd);
-                    bar0_addr = assigned;
-                }
-            }
-
-            PciDevice& d = g_pci_devs[g_pci_dev_count++];
-            d = PciDevice{};
+            const int32_t self = static_cast<int32_t>(g_pci_devs.size() - 1u);
+            PciDevice& d = *dp;
             d.bus           = bus;
             d.slot          = slot;
             d.func          = func;
+            d.parent        = parent;
             const uint8_t legacy_irq = static_cast<uint8_t>(irq_reg & 0xFFu);
             const uint8_t int_pin    = static_cast<uint8_t>((irq_reg >> 8) & 0xFFu);
             uint32_t routed_irq = legacy_irq;
@@ -528,58 +499,15 @@ void enumerate_pci_bus_num(uint8_t bus) {
             d.device        = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
             d.subsys_vendor = static_cast<uint16_t>(subsys & 0xFFFFu);
             d.subsys_device = static_cast<uint16_t>((subsys >> 16) & 0xFFFFu);
-            d.cmd           = eff_cmd;
+            d.cmd           = static_cast<uint16_t>(cmd_sts & 0xFFFFu);
             d.cls           = static_cast<uint8_t>((cls_reg >> 24) & 0xFFu);
             d.sub           = static_cast<uint8_t>((cls_reg >> 16) & 0xFFu);
             d.prog_if       = static_cast<uint8_t>((cls_reg >> 8) & 0xFFu);
             d.rev           = static_cast<uint8_t>(cls_reg & 0xFFu);
             d.caps_ptr      = caps_ptr;
-            d.bar0_is_io    = bar0_is_io;
             d.hdr_type      = hdr_type;
-            d.bar0          = eff_bar0;
-            d.bar0_addr     = bar0_addr;
-            d.bar0_size     = bar0_size;
-            d.bar_sizes[0]  = bar0_size;
-            if (hdr_type == 0 && g_hal->pci_write32) {
-                const uint32_t saved_cmd = eff_cmd;
-                g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand,
-                                   saved_cmd & ~static_cast<uint32_t>(abi::kPciCmdIoSpace | abi::kPciCmdMemSpace));
-                for (uint8_t bi = bar0_is_64 ? 2u : 1u; bi < 6u; ++bi) {
-                    const uint8_t reg = static_cast<uint8_t>(abi::kPciRegBar0 + bi * 4u);
-                    const uint32_t orig = g_hal->pci_read32(bus, slot, func, reg);
-                    if (orig == 0xFFFFFFFFu) continue;
-                    const bool is_io = (orig & 1u) != 0u;
-                    const bool is_64 = (!is_io && (orig & 0x6u) == 0x4u);
-                    g_hal->pci_write32(bus, slot, func, reg, 0xFFFFFFFFu);
-                    const uint32_t mask = g_hal->pci_read32(bus, slot, func, reg);
-                    g_hal->pci_write32(bus, slot, func, reg, orig);
-                    if (is_io) {
-                        const uint32_t m = mask & ~0x3u;
-                        if (m != 0u && m != 0xFFFFFFFCu) d.bar_sizes[bi] = (~m + 1u) & 0xFFFFu;
-                    } else {
-                        const uint32_t m = mask & ~0xFu;
-                        if (m != 0u && m != 0xFFFFFFF0u) d.bar_sizes[bi] = ~m + 1u;
-                    }
-                    if (is_64) ++bi;
-                }
-                g_hal->pci_write32(bus, slot, func, abi::kPciRegCommand, saved_cmd);
-            }
-            auto read_mem_bar = [&](uint8_t reg) -> uint64_t {
-                if (hdr_type != 0) return 0ull;
-                const uint32_t lo = g_hal->pci_read32(bus, slot, func, reg);
-                if ((lo & 1u) != 0u) return static_cast<uint64_t>(lo & ~0x3u);
-                uint64_t addr = static_cast<uint64_t>(lo & ~0xFu);
-                if ((lo & 0x6u) == 0x4u && reg <= 0x20u) {
-                    const uint32_t hi = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(reg + 4u));
-                    addr |= (static_cast<uint64_t>(hi) << 32);
-                }
-                return addr;
-            };
-            d.bar1_addr     = read_mem_bar(0x14);
-            d.bar2_addr     = read_mem_bar(0x18);
-            d.bar3_addr     = read_mem_bar(0x1C);
-            d.bar4_addr     = read_mem_bar(0x20);
-            d.bar5_addr     = read_mem_bar(0x24);
+            kern::pci::probe_bars(*g_hal, kern::pci::Bdf{bus, slot, func}, hdr_type, d.bars);
+            pci_assign_unset_bar0(d);
             d.owner_pid     = 0;
             d.msi_cap       = 0;
             d.msix_cap      = 0;
@@ -595,7 +523,9 @@ void enumerate_pci_bus_num(uint8_t bus) {
                     const uint8_t cap_id = static_cast<uint8_t>(w0 & 0xFFu);
                     const uint8_t next   = static_cast<uint8_t>((w0 >> 8) & 0xFCu);
                     const uint8_t cfg_ty = static_cast<uint8_t>((w0 >> 24) & 0xFFu);
-                    if (cap_id == abi::kPciCapIdMsi) {
+                    if (cap_id == abi::kPciCapIdExp) {
+                        d.pcie_cap = cp;
+                    } else if (cap_id == abi::kPciCapIdMsi) {
                         d.msi_cap = cp;
                     } else if (cap_id == abi::kPciCapIdMsix) {
                         d.msix_cap = cp;
@@ -624,23 +554,134 @@ void enumerate_pci_bus_num(uint8_t bus) {
             (void)pci_configure_msi(d);
 #endif
 
+            if (d.pcie_cap != 0) {
+                d.rebar_cap = kern::pci::find_ext_cap(*g_hal, kern::pci::Bdf{bus, slot, func}, abi::kPciExtCapIdRebar);
+            }
+
             // Recurse into PCI-to-PCI / PCIe Root Port bridges (Header Type 1, class 06:04).
             if (hdr_type == 1 && d.cls == 0x06u && d.sub == 0x04u) {
-                const uint8_t sec_bus = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, func, 0x18) >> 8) & 0xFFu);
+                const uint8_t sec_bus = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, func, abi::kPciRegBridgeBus) >> 8) & 0xFFu);
                 if (sec_bus > bus) {
-                    enumerate_pci_bus_num(sec_bus);
+                    enumerate_pci_bus_num(sec_bus, self);
                 }
             }
         }
     }
 }
 
+struct RebarCtx {
+    size_t dev;
+};
+
+// Busy if the range overlaps another BAR or the window of a bridge that is not an ancestor.
+bool pci_range_busy(void* ctx, uint32_t bar, uint64_t base, uint64_t size) {
+    const size_t self = static_cast<RebarCtx*>(ctx)->dev;
+    const uint64_t last = base + size - 1u;
+    const kern::pci::Bar& own = g_pci_devs[self].bars[bar];
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        const PciDevice& o = g_pci_devs[i];
+        for (uint32_t b = 0; b < abi::kPciNumBars; ++b) {
+            const kern::pci::Bar& ob = o.bars[b];
+            if ((i == self && b == bar) || (ob.flags & abi::kPciBarIo) || ob.size == 0 || ob.addr == 0) continue;
+            if (ob.addr <= last && base <= ob.addr + ob.size - 1u) return true;
+        }
+        if (o.hdr_type != 1 || !g_hal->pci_read32) continue;
+        const kern::pci::Bdf bf{o.bus, o.slot, o.func};
+        const kern::pci::Range wins[2] = {kern::pci::bridge_mem_window(*g_hal, bf), kern::pci::bridge_pref_window(*g_hal, bf)};
+        for (const kern::pci::Range& w : wins) {
+            if (w.base > w.limit || w.contains(own.addr, own.size)) continue;
+            if (w.base <= last && base <= w.limit) return true;
+        }
+    }
+    return false;
+}
+
+void fmt_size(kern::String& out, uint64_t bytes) {
+    static constexpr char kUnit[] = "\0KMGTP";
+    uint32_t u = 0;
+    while (u + 2u < sizeof(kUnit) && bytes >= 1024u && (bytes & 1023u) == 0) {
+        bytes >>= 10;
+        ++u;
+    }
+    out.fmt("%llu", static_cast<unsigned long long>(bytes));
+    if (u) out.push_back(kUnit[u]);
+}
+
+// Grow PCIe Resizable BARs within the already-assigned upstream bridge window (no window reallocation).
+void pci_resize_bars() {
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        PciDevice& d = g_pci_devs[i];
+        if (d.rebar_cap == 0) continue;
+        kern::pci::Range wins[2]{};
+        uint32_t nwin = 0;
+        if (d.parent >= 0) {
+            const PciDevice& up = g_pci_devs[static_cast<size_t>(d.parent)];
+            const kern::pci::Bdf ub{up.bus, up.slot, up.func};
+            wins[nwin++] = kern::pci::bridge_pref_window(*g_hal, ub);
+            wins[nwin++] = kern::pci::bridge_mem_window(*g_hal, ub);
+        }
+        RebarCtx ctx{i};
+        kern::pci::RebarResult res[abi::kPciNumBars];
+        const uint32_t n = kern::pci::rebar_grow(*g_hal, kern::pci::Bdf{d.bus, d.slot, d.func}, d.rebar_cap, d.bars,
+                                                 wins, nwin, pci_range_busy, &ctx, res, abi::kPciNumBars);
+        static const char* const kWhat[] = {"resized", "at maximum", "kept: no free space in bridge window",
+                                            "kept: no upstream bridge window", "kept: resize failed"};
+        for (uint32_t k = 0; k < n; ++k) {
+            const kern::pci::RebarResult& r = res[k];
+            kern::String out;
+            out.fmt("[kern] pci %02x:%02x.%u rebar bar%u ", d.bus, d.slot, d.func, r.bar);
+            fmt_size(out, r.old_size);
+            if (r.status == kern::pci::RebarResult::kResized) {
+                out += " -> ";
+                fmt_size(out, r.new_size);
+                out.fmt(" @0x%llx", static_cast<unsigned long long>(r.new_addr));
+            }
+            out += " max=";
+            fmt_size(out, r.max_size);
+            out.fmt(" %s\n", kWhat[r.status]);
+            kwrite(out.c_str());
+        }
+    }
+}
+
+// Command register decode enables for the BAR types a function implements.
+uint32_t pci_decode_bits(const PciDevice& d) {
+    uint32_t bits = 0;
+    for (const kern::pci::Bar& b : d.bars) {
+        if (b.size == 0) continue;
+        bits |= (b.flags & abi::kPciBarIo) ? abi::kPciCmdIoSpace : abi::kPciCmdMemSpace;
+    }
+    return bits;
+}
+
+void pci_log_devices() {
+    for (const PciDevice& d : g_pci_devs) {
+        if (pci_decode_bits(d) == 0) continue;
+        kern::String out;
+        out.fmt("[kern] pci %02x:%02x.%u %04x:%04x", d.bus, d.slot, d.func, d.vendor, d.device);
+        for (uint32_t b = 0; b < abi::kPciNumBars; ++b) {
+            const kern::pci::Bar& bar = d.bars[b];
+            if (bar.size == 0) continue;
+            out.fmt(" bar%u=0x%llx/", b, static_cast<unsigned long long>(bar.addr));
+            fmt_size(out, bar.size);
+            out += (bar.flags & abi::kPciBarIo) ? ",io" : ((bar.flags & abi::kPciBarMem64) ? ",mem64" : ",mem32");
+            if (bar.flags & abi::kPciBarPrefetch) out += ",pref";
+        }
+        if (d.pcie_cap) out += " pcie";
+        if (d.rebar_cap) out.fmt(" rebar@0x%x", d.rebar_cap);
+        out += "\n";
+        kwrite(out.c_str());
+    }
+}
+
 void enumerate_pci_bus() {
-    g_pci_dev_count = 0;
+    g_pci_devs.clear();
 #if defined(__x86_64__) || defined(__i386__)
     g_msi_alloc_bitmap = 0;
 #endif
-    enumerate_pci_bus_num(0);
+    enumerate_pci_bus_num(0, -1);
+    pci_resize_bars();
+    pci_log_devices();
 }
 
 // Flattened Device Tree (FDT) discovered platform devices and dynamic /dev/dt text.
@@ -2265,7 +2306,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
         const uint8_t func = static_cast<uint8_t>(p[6] - '0');
-        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+        for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
                 const bool dev_allowed =
@@ -2313,8 +2354,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 d.owner_pid = opid;
                 if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
-                    const uint32_t en = cur | abi::kPciCmdBusMaster |
-                        (d.bar0_is_io ? abi::kPciCmdIoSpace : abi::kPciCmdMemSpace);
+                    const uint32_t en = cur | abi::kPciCmdBusMaster | pci_decode_bits(d);
                     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, en);
                     d.cmd = static_cast<uint16_t>(
                         g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu);
@@ -2634,11 +2674,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (g_boot->blk_mmio_phys != 0) out.fmt(" virtio-blk(mmio=0x%llx,irq=%u)", static_cast<unsigned long long>(g_boot->blk_mmio_phys), g_boot->blk_irq);
             else out.fmt(" virtio-blk(pci_io=0x%x,irq=%u)", g_boot->blk_io_port, g_boot->blk_irq);
         } else {
-            for (size_t i = 0; i < g_pci_dev_count; ++i) {
+            for (size_t i = 0; i < g_pci_devs.size(); ++i) {
                 const PciDevice& d = g_pci_devs[i];
                 if (d.vendor == abi::kPciVendVirtio &&
                     (d.device == abi::kPciDevVirtioBlkLegacy || d.device == abi::kPciDevVirtioBlkModern)) {
-                    out.fmt(" virtio-blk(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bar0_addr), d.irq);
+                    out.fmt(" virtio-blk(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bars[0].addr), d.irq);
                     break;
                 }
             }
@@ -2647,15 +2687,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (g_boot->net_mmio_phys != 0) out.fmt(" virtio-net(mmio=0x%llx,irq=%u)", static_cast<unsigned long long>(g_boot->net_mmio_phys), g_boot->net_irq);
             else out.fmt(" virtio-net(pci_io=0x%x,irq=%u)", g_boot->net_io_port, g_boot->net_irq);
         } else {
-            for (size_t i = 0; i < g_pci_dev_count; ++i) {
+            for (size_t i = 0; i < g_pci_devs.size(); ++i) {
                 const PciDevice& d = g_pci_devs[i];
                 if (d.vendor == abi::kPciVendVirtio &&
                     (d.device == abi::kPciDevVirtioNetLegacy || d.device == abi::kPciDevVirtioNetModern)) {
-                    out.fmt(" virtio-net(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bar0_addr), d.irq);
+                    out.fmt(" virtio-net(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bars[0].addr), d.irq);
                     break;
                 }
                 if (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000) {
-                    out.fmt(" e1000-net(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bar0_addr), d.irq);
+                    out.fmt(" e1000-net(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bars[0].addr), d.irq);
                     break;
                 }
             }
@@ -2964,19 +3004,20 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kDevPci) {
         kern::String out;
-        if (g_pci_dev_count == 0) {
+        if (g_pci_devs.empty()) {
             out += "none\n";
         } else {
-            for (size_t i = 0; i < g_pci_dev_count; ++i) {
+            for (size_t i = 0; i < g_pci_devs.size(); ++i) {
                 const PciDevice& d = g_pci_devs[i];
+                const kern::pci::Bar& b0 = d.bars[0];
                 out.fmt("%02x:%02x.%u %04x:%04x cls=%02x:%02x bar0=0x",
                         d.bus, d.slot, d.func, d.vendor, d.device, d.cls, d.sub);
-                if (d.bar0_addr > 0xFFFFFFFFULL) {
-                    out.fmt("%08x", static_cast<uint32_t>(d.bar0_addr >> 32));
+                if (b0.addr > 0xFFFFFFFFULL) {
+                    out.fmt("%08x", static_cast<uint32_t>(b0.addr >> 32));
                 }
-                out.fmt("%08x(%s", static_cast<uint32_t>(d.bar0_addr & 0xFFFFFFFFu),
-                        d.bar0_is_io ? "io" : "mmio");
-                if (d.bar0_size != 0) out.fmt(",%u", d.bar0_size);
+                out.fmt("%08x(%s", static_cast<uint32_t>(b0.addr & 0xFFFFFFFFu),
+                        (b0.flags & abi::kPciBarIo) ? "io" : "mmio");
+                if (b0.size != 0) out.fmt(",%llu", static_cast<unsigned long long>(b0.size));
                 if (d.msi_cap != 0) out += ",msi";
                 if (d.msix_cap != 0) out += ",msix";
                 out.fmt(") irq=%u bm=%u drv=%s name=%s\n",
@@ -3593,6 +3634,9 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
 }
 
 bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages);
+hal::VirtAddr default_mmap_base();
+bool find_free_va_range(const Task* t, hal::VirtAddr start_va, size_t reserve_bytes,
+                        hal::VirtAddr guard_limit, hal::VirtAddr* out_va);
 
 int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
                            size_t num_pages, bool* out_newly_mapped = nullptr) {
@@ -3626,6 +3670,142 @@ int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
     return abi::kErrOk;
 }
 
+// Device mappings (PCI BARs, firmware framebuffer) per address space, allocated from the HAL device
+// VA window, or from the user window above the mmap base when the HAL provides none.
+struct DevMapping {
+    hal::AspaceId aspace;
+    uint32_t      attr;
+    hal::PhysAddr pa;
+    uint64_t      bytes;
+    hal::VirtAddr va;
+};
+kern::Vec<DevMapping> g_dev_maps;
+kern::SpinLock g_dev_map_lock; // Taken without g_kern_lock from the lock-free aspace_create paths
+
+void dev_maps_forget(hal::AspaceId aspace) {
+    kern::SpinLockGuard guard(g_dev_map_lock);
+    for (size_t i = g_dev_maps.size(); i > 0; --i) {
+        if (g_dev_maps[i - 1].aspace == aspace) g_dev_maps.erase(i - 1);
+    }
+}
+
+bool dev_va_overlaps(hal::AspaceId aspace, hal::VirtAddr va, uint64_t bytes, hal::VirtAddr* next) {
+    kern::SpinLockGuard guard(g_dev_map_lock);
+    for (const DevMapping& m : g_dev_maps) {
+        if (m.aspace == aspace && va < m.va + m.bytes && m.va < va + bytes) {
+            *next = m.va + static_cast<hal::VirtAddr>(m.bytes);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Map [pa, pa + bytes) into t's device VA; reuses an identical existing mapping of the same aspace.
+int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, hal::VirtAddr* out_va) {
+    const uint32_t page_sz = g_boot->page_size;
+    if (bytes == 0 || (pa & (page_sz - 1u)) != 0 || (bytes & (page_sz - 1u)) != 0) return abi::kErrInval;
+    // Syscalls serialize on g_kern_lock; g_dev_map_lock only guards against dev_maps_forget() of other aspaces.
+    {
+        kern::SpinLockGuard guard(g_dev_map_lock);
+        for (size_t i = g_dev_maps.size(); i > 0; --i) {
+            const DevMapping& m = g_dev_maps[i - 1];
+            if (m.aspace != t->aspace) continue;
+            hal::PhysAddr cur = 0;
+            if (g_hal->aspace_query_page && (!g_hal->aspace_query_page(t->aspace, m.va, &cur, nullptr) || cur != m.pa)) {
+                g_dev_maps.erase(i - 1); // Unmapped by the task since
+                continue;
+            }
+            if (m.pa == pa && m.attr == attr && m.bytes >= bytes) {
+                *out_va = m.va;
+                return abi::kErrOk;
+            }
+        }
+    }
+    const bool hal_window = g_boot->dev_vsize != 0;
+    const hal::VirtAddr base = hal_window ? g_boot->dev_vbase : default_mmap_base();
+    const hal::VirtAddr end = hal_window ? g_boot->dev_vbase + g_boot->dev_vsize
+                                         : g_boot->user_vbase + g_boot->user_vsize - 17u * page_sz;
+    if (bytes > static_cast<uint64_t>(end - base)) return abi::kErrNoMem;
+    // 2 MiB alignment for large apertures keeps page-table usage dense.
+    const hal::VirtAddr align = (bytes >= 0x200000u) ? 0x200000u : page_sz;
+    const size_t pages = static_cast<size_t>(bytes / page_sz);
+    hal::VirtAddr va = base;
+    for (;;) {
+        va = (va + align - 1u) & ~(align - 1u);
+        if (va < base || va > end || static_cast<uint64_t>(end - va) < bytes) return abi::kErrNoMem;
+        hal::VirtAddr next = 0;
+        if (dev_va_overlaps(t->aspace, va, bytes, &next)) {
+            va = next;
+            continue;
+        }
+        if (!hal_window) {
+            hal::VirtAddr free_va = 0;
+            if (!find_free_va_range(t, va, static_cast<size_t>(bytes), end, &free_va)) return abi::kErrNoMem;
+            if (free_va != va) {
+                va = free_va;
+                continue;
+            }
+        }
+        break;
+    }
+    {
+        kern::SpinLockGuard guard(g_dev_map_lock);
+        if (!g_dev_maps.push_back(DevMapping{t->aspace, attr, pa, bytes, va})) return abi::kErrNoMem;
+    }
+    for (size_t p = 0; p < pages; ++p) {
+        const hal::VirtAddr pva = va + static_cast<hal::VirtAddr>(p) * page_sz;
+        if (!g_hal->aspace_map_page(t->aspace, pva, pa + static_cast<hal::PhysAddr>(p) * page_sz,
+                                    hal::kMapRead | hal::kMapWrite | attr)) {
+            for (size_t u = 0; u < p; ++u) g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * page_sz, 0, 0);
+            kern::SpinLockGuard guard(g_dev_map_lock);
+            for (size_t i = g_dev_maps.size(); i > 0; --i) {
+                if (g_dev_maps[i - 1].aspace == t->aspace && g_dev_maps[i - 1].va == va) {
+                    g_dev_maps.erase(i - 1);
+                    break;
+                }
+            }
+            return abi::kErrNoMem;
+        }
+    }
+    *out_va = va;
+    return abi::kErrOk;
+}
+
+// Map memory BAR n uncached (or write-combining if requested and prefetchable) and describe it in `out`.
+// Prefetchable apertures shrink to the available device VA; register BARs are mapped whole or not at all.
+void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& out) {
+    const kern::pci::Bar& b = d.bars[n];
+    out = abi::PciBar{b.addr, b.size, 0, 0, b.flags, 0};
+    if ((b.flags & abi::kPciBarIo) != 0u || b.size == 0 || b.addr == 0) return;
+    const uint64_t page_sz = g_boot->page_size;
+    const hal::PhysAddr pa = b.addr & ~(page_sz - 1u);
+    const uint64_t sub = b.addr - pa;
+    const bool pref = (b.flags & abi::kPciBarPrefetch) != 0u;
+    const uint32_t attr = hal::kMapDevice | ((wc && pref) ? hal::kMapWriteCombine : 0u);
+    uint64_t bytes = (sub + b.size + page_sz - 1u) & ~(page_sz - 1u);
+    if (bytes > static_cast<uint64_t>(~static_cast<size_t>(0))) bytes = static_cast<uint64_t>(~static_cast<size_t>(0)) & ~(page_sz - 1u);
+    hal::VirtAddr va = 0;
+    int32_t rc = dev_map_alloc(t, pa, bytes, attr, &va);
+    while (rc != abi::kErrOk && pref && bytes > page_sz) {
+        bytes = (bytes >> 1) & ~(page_sz - 1u);
+        rc = dev_map_alloc(t, pa, bytes, attr, &va);
+    }
+    if (rc != abi::kErrOk) {
+        kern::String msg;
+        msg.fmt("[kern] pci %02x:%02x.%u bar%u: no device VA for %llu bytes\n", d.bus, d.slot, d.func, n,
+                static_cast<unsigned long long>(b.size));
+        kwrite(msg.c_str());
+        return;
+    }
+    uint32_t qflags = 0;
+    hal::PhysAddr qpa = 0;
+    const bool is_wc = g_hal->aspace_query_page && g_hal->aspace_query_page(t->aspace, va, &qpa, &qflags) &&
+                       (qflags & hal::kMapWriteCombine) != 0u;
+    out.va = static_cast<uint64_t>(va) + sub;
+    out.map_size = (bytes - sub < b.size) ? bytes - sub : b.size;
+    out.flags |= abi::kPciBarMapped | (is_wc ? abi::kPciBarWc : 0u);
+}
+
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == 3 || sqe.op_flags == 4) {
         // op_flags == 3: scoped per-device PCI handle (BAR mapping + metadata).
@@ -3634,7 +3814,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint8_t bus  = static_cast<uint8_t>((bdf >> 8) & 0xFFu);
         const uint8_t slot = static_cast<uint8_t>((bdf >> 3) & 0x1Fu);
         const uint8_t func = static_cast<uint8_t>(bdf & 0x7u);
-        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+        for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
                 const bool allowed =
@@ -3643,7 +3823,6 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
-                (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
                     (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk)) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
@@ -3655,7 +3834,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 }
                 if (sqe.op_flags == 4) {
                     if (sqe.len < sizeof(uint32_t) || !g_hal->pci_read32) return abi::kErrInval;
-                    const uint8_t reg = static_cast<uint8_t>(sqe.aux[1] & 0xFCu);
+                    const uint16_t reg = static_cast<uint16_t>(sqe.aux[1] & 0xFFCu);
                     const uint32_t val = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
                     if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &val, sizeof(val))) {
                         return abi::kErrPerm;
@@ -3675,47 +3854,19 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.cls        = d.cls;
                 info.sub        = d.sub;
                 info.prog_if    = d.prog_if;
-                info.bar0_is_io = d.bar0_is_io;
                 info.present    = 1;
                 info.rev        = d.rev;
-                info.bar0_addr  = d.bar0_addr;
-                info.bar0_size  = d.bar0_size;
-                info.bar2_addr  = static_cast<uint32_t>(d.bar2_addr);
-                info.bar4_addr  = static_cast<uint32_t>(d.bar4_addr);
                 info.owner_pid  = d.owner_pid;
                 info.virtio     = d.virtio;
-                const bool is_ahci = (d.cls == abi::kPciClassStorage && d.sub == 0x06u && d.bar5_addr != 0);
                 const bool is_pata = (d.cls == abi::kPciClassStorage && d.sub == 0x01u);
-                const bool is_scsi_mmio = (!d.virtio.valid && d.cls == abi::kPciClassStorage && d.sub == 0x00u && d.bar0_is_io && d.bar1_addr != 0);
-                const bool is_rtl_mmio = (d.vendor == abi::kPciVendRealtek && d.bar0_is_io && d.bar2_addr != 0);
-                const bool is_rtl8139_mmio = (d.vendor == abi::kPciVendRealtek && d.device == abi::kPciDevRealtek8139 && d.bar0_is_io && d.bar1_addr != 0);
-                const bool is_3com_mmio = (d.vendor == abi::kPciVend3Com && d.bar0_is_io && d.bar1_addr != 0);
-                const bool is_via_mmio = (d.vendor == abi::kPciVendVia && d.cls == abi::kPciClassNetwork && d.bar0_is_io && d.bar1_addr != 0);
-                const bool is_pcnet_mmio = (d.vendor == abi::kPciVendAmd && d.cls == abi::kPciClassNetwork && d.bar0_is_io && d.bar1_addr != 0);
-                const bool is_uhci = (d.cls == abi::kPciClassSerial && d.sub == 0x03u && d.prog_if == 0x00u && d.bar4_addr != 0);
-                const uint64_t virtio_bar = d.virtio.valid
-                    ? (d.virtio.bar_idx == 4 ? d.bar4_addr
-                        : (d.virtio.bar_idx == 2 ? d.bar2_addr
-                            : (d.virtio.bar_idx == 1 ? d.bar1_addr
-                                : (d.virtio.bar_idx == 5 ? d.bar5_addr : static_cast<uint64_t>(d.bar0_addr)))))
-                    : 0ull;
-                const uint64_t map_bar = is_ahci ? d.bar5_addr
-                    : (is_rtl_mmio ? d.bar2_addr
-                        : ((is_rtl8139_mmio || is_3com_mmio || is_via_mmio || is_pcnet_mmio) ? d.bar1_addr
-                            : (is_scsi_mmio ? d.bar1_addr
-                                : (virtio_bar != 0 ? virtio_bar : (!d.bar0_is_io ? static_cast<uint64_t>(d.bar0_addr) : 0ull)))));
-                const uint8_t map_bar_idx = is_ahci ? 5u
-                    : (is_rtl_mmio ? 2u
-                        : ((is_rtl8139_mmio || is_3com_mmio || is_via_mmio || is_scsi_mmio) ? 1u
-                            : (virtio_bar != 0 ? d.virtio.bar_idx : 0u)));
+                const bool is_uhci = (d.cls == abi::kPciClassSerial && d.sub == 0x03u && d.prog_if == 0x00u);
+                const uint32_t decode = pci_decode_bits(d);
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
-                    const uint32_t need = (is_rtl_mmio || is_rtl8139_mmio || is_3com_mmio || is_via_mmio || is_pcnet_mmio || is_scsi_mmio || is_uhci || is_pata) ? 0x07u
-                        : (0x04u | ((d.bar0_is_io && !is_ahci) ? 0x01u : 0x02u));
-                    const uint32_t next_cs = d.msi_enabled
-                        ? ((cs | need) | (1u << 10))
-                        : ((cs | need) & ~(1u << 10));
-                    if (next_cs != cs) {
+                    const uint32_t need = abi::kPciCmdBusMaster | decode | (is_pata ? abi::kPciCmdIoSpace : 0u);
+                    const uint32_t next_cs = d.msi_enabled ? (((cs & 0xFFFFu) | need) | (1u << 10))
+                                                           : (((cs & 0xFFFFu) | need) & ~(1u << 10));
+                    if (next_cs != (cs & 0xFFFFu)) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
                     }
                     if (is_uhci) {
@@ -3723,171 +3874,29 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, 0xC0u, 0x8F00u);
                     }
                 }
-                if ((d.bar0_addr != 0 && d.bar0_is_io) || is_uhci || is_pata || d.cls == abi::kPciClassDisplay) {
+                if ((decode & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay) {
                     g_hal->task_grant_io(&t->ctx);
                 }
-                if (d.cls == abi::kPciClassDisplay && map_bar != 0) {
-                    const bool is_matrox = (d.vendor == abi::kPciVendMatrox);
-                    const bool is_radeon = (d.vendor == abi::kPciVendAti);
-                    const bool is_intel  = (d.vendor == abi::kPciVendIntel && d.bar2_addr != 0);
-                    const bool is_nvidia = (d.vendor == abi::kPciVendNvidia && d.bar1_addr != 0);
-                    const uint64_t fb_bar = is_intel ? d.bar2_addr : (is_nvidia ? d.bar1_addr : map_bar);
-                    const hal::PhysAddr fb_pa = static_cast<hal::PhysAddr>(fb_bar) & ~0xFFFULL;
-                    const bool use_hires = ((is_matrox || is_radeon || is_intel || is_nvidia) && g_boot->fb_vsize >= 4096u);
-                    const hal::VirtAddr fb_va = use_hires
-                        ? (g_boot->user_vbase + g_boot->user_vsize)
-                        : (g_boot->user_vbase + 0x40000u);
-                    size_t fb_pages = d.virtio.valid ? 4u : 80u;
-                    if (use_hires) {
-                        const uint32_t fb_bar_size = is_intel ? d.bar_sizes[2] : d.bar_sizes[is_nvidia ? 1 : 0];
-                        const uint32_t vram_bytes = (fb_bar_size != 0 && fb_bar_size < g_boot->fb_vsize)
-                            ? fb_bar_size : g_boot->fb_vsize;
-                        fb_pages = vram_bytes / 4096u;
-                        if (!is_intel) info.bar0_size = vram_bytes;
+                // Register BARs first so large prefetchable apertures cannot starve them of device VA.
+                const uint32_t wc_req = static_cast<uint32_t>(sqe.aux[1]);
+                for (uint32_t pass = 0; pass < 2; ++pass) {
+                    for (uint32_t n = 0; n < abi::kPciNumBars; ++n) {
+                        const bool pref = (d.bars[n].flags & abi::kPciBarPrefetch) != 0u;
+                        if (pref != (pass == 1)) continue;
+                        pci_map_bar(t, d, n, (wc_req & (1u << n)) != 0u, info.bar[n]);
                     }
-                    bool fb_newly_mapped = false;
-                    const int32_t fb_rc = dev_map_mmio_range(t, fb_va, fb_pa, fb_pages, &fb_newly_mapped);
-                    if (fb_rc != abi::kErrOk) {
-                        return fb_rc;
-                    }
-                    auto rollback_fb = [&]() {
-                        if (fb_newly_mapped) {
-                            for (size_t u = 0; u < fb_pages; ++u) {
-                                g_hal->aspace_map_page(t->aspace, fb_va + static_cast<hal::VirtAddr>(u) * 4096u, 0, 0);
-                            }
-                        }
-                    };
-                    info.mmio_va = static_cast<uint64_t>(fb_va);
-                    info.fb_boot_off = ~0ull;
-                    if (g_boot->fb_phys >= fb_bar && g_boot->fb_phys - fb_bar < fb_pages * 4096ull) {
-                        info.fb_boot_off    = g_boot->fb_phys - fb_bar;
-                        info.fb_boot_width  = g_boot->fb_width;
-                        info.fb_boot_height = g_boot->fb_height;
-                        info.fb_boot_pitch  = g_boot->fb_pitch;
-                        info.fb_boot_bpp    = g_boot->fb_bpp ? g_boot->fb_bpp : 32u;
-                    }
-                    if (is_intel) {
-                        // Intel Gen3 i915/i945/G33/Pineview BAR0 = 512 KiB MMIO registers.
-                        if (d.bar0_addr == 0) {
-                            rollback_fb();
-                            return abi::kErrInval;
-                        }
-                        if (g_boot->user_vsize < 0x200000u) {
-                            rollback_fb();
-                            return abi::kErrNoMem;
-                        }
-                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar0_addr) & ~0xFFFULL;
-                        const hal::VirtAddr r_va = g_boot->user_vbase + g_boot->user_vsize - 0x100000u;
-                        size_t r_pages = 128u;
-                        if (d.bar_sizes[0] != 0) {
-                            const size_t bp = (static_cast<size_t>(d.bar_sizes[0]) + 4095u) / 4096u;
-                            if (bp < r_pages) r_pages = bp;
-                        }
-                        const int32_t r_rc = dev_map_mmio_range(t, r_va, r_pa, r_pages);
-                        if (r_rc != abi::kErrOk) {
-                            rollback_fb();
-                            return r_rc;
-                        }
-                        info.mmio2_va = static_cast<uint64_t>(r_va);
-                    } else if (is_nvidia) {
-                        // NVIDIA BAR0 = MMIO registers incl. the PRAMIN window at 0x700000 (16 MiB mapped).
-                        constexpr size_t kNvRegBytes = 16u * 1024u * 1024u;
-                        if (d.bar_sizes[0] < kNvRegBytes || g_boot->user_vsize < 4u * kNvRegBytes) {
-                            rollback_fb();
-                            return abi::kErrInval;
-                        }
-                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar0_addr) & ~0xFFFULL;
-                        const hal::VirtAddr r_va = g_boot->user_vbase + g_boot->user_vsize - 2u * kNvRegBytes;
-                        const int32_t r_rc = dev_map_mmio_range(t, r_va, r_pa, kNvRegBytes / 4096u);
-                        if (r_rc != abi::kErrOk) {
-                            rollback_fb();
-                            return r_rc;
-                        }
-                        info.mmio2_va = static_cast<uint64_t>(r_va);
-                    } else if (is_matrox && d.bar1_addr != 0) {
-                        // Matrox MGA BAR1 = 16 KiB MMIO control registers (ILOAD + 2D/3D + CRTC + DAC).
-                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar1_addr) & ~0xFFFULL;
-                        const hal::VirtAddr r_va = g_boot->user_vbase + 0x104000u;
-                        size_t r_pages = 4u;
-                        if (d.bar_sizes[1] != 0) {
-                            const size_t bp = (static_cast<size_t>(d.bar_sizes[1]) + 4095u) / 4096u;
-                            if (bp < r_pages) r_pages = bp;
-                        }
-                        const int32_t r_rc = dev_map_mmio_range(t, r_va, r_pa, r_pages);
-                        if (r_rc != abi::kErrOk) {
-                            rollback_fb();
-                            return r_rc;
-                        }
-                        info.mmio2_va = static_cast<uint64_t>(r_va);
-                    } else if (is_radeon && d.bar5_addr != 0) {
-                        // AMD CIK/VI BAR5 = 256 KiB MMIO register aperture (BAR0=VRAM, BAR2=Doorbell).
-                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar5_addr) & ~0xFFFULL;
-                        size_t r_pages = 64u;
-                        if (d.bar_sizes[5] != 0) {
-                            const size_t bp = (static_cast<size_t>(d.bar_sizes[5]) + 4095u) / 4096u;
-                            if (bp < r_pages) r_pages = bp;
-                        }
-                        if (g_boot->user_vsize < 0x200000u) {
-                            rollback_fb();
-                            return abi::kErrNoMem;
-                        }
-                        const hal::VirtAddr r_va = g_boot->user_vbase + g_boot->user_vsize - 0x100000u;
-                        const int32_t r_rc = dev_map_mmio_range(t, r_va, r_pa, r_pages);
-                        if (r_rc != abi::kErrOk) {
-                            rollback_fb();
-                            return r_rc;
-                        }
-                        info.mmio2_va = static_cast<uint64_t>(r_va);
-                    } else if (d.bar2_addr != 0) {
-                        const hal::PhysAddr r_pa = static_cast<hal::PhysAddr>(d.bar2_addr) & ~0xFFFULL;
-                        size_t r_pages = is_radeon ? 64u : 1u; // ATI/AMD BAR2 = 64 KiB (R100..R700) or 256 KiB (SI)
-                        if (d.bar_sizes[2] != 0) {
-                            const size_t bp = (static_cast<size_t>(d.bar_sizes[2]) + 4095u) / 4096u;
-                            if (bp < r_pages) r_pages = bp;
-                        }
-                        if (r_pages > 4u && g_boot->user_vsize < 0x200000u) {
-                            rollback_fb();
-                            return abi::kErrNoMem;
-                        }
-                        const hal::VirtAddr r_va = (r_pages > 4u)
-                            ? (g_boot->user_vbase + g_boot->user_vsize - 0x100000u)
-                            : (g_boot->user_vbase + 0x104000u);
-                        const int32_t r_rc = dev_map_mmio_range(t, r_va, r_pa, r_pages);
-                        if (r_rc != abi::kErrOk) {
-                            rollback_fb();
-                            return r_rc;
-                        }
-                        info.mmio2_va = static_cast<uint64_t>(r_va);
-                    }
-                } else if (map_bar != 0) {
-                    const hal::PhysAddr page_pa = static_cast<hal::PhysAddr>(map_bar) & ~0xFFFULL;
-                    const uint64_t sub_off = static_cast<uint64_t>(map_bar) & 0xFFFULL;
-                    // Dedicated non-overlapping PCI MMIO window outside server DMA/SHM (0x10110000..0x102FFFFF).
-                    const hal::VirtAddr pci_mmio_base = (g_boot->user_vsize >= 64u * 1024u * 1024u)
-                        ? (g_boot->user_vbase + 0x02000000u)
-                        : (g_boot->user_vbase + 0x00280000u);
-                    const hal::VirtAddr pci_mmio_stride = (g_boot->user_vsize >= 64u * 1024u * 1024u)
-                        ? 0x10000u : 0x8000u;
-                    const hal::VirtAddr mmio_va = pci_mmio_base + static_cast<hal::VirtAddr>(i) * pci_mmio_stride;
-                    const bool is_nvme = (d.cls == abi::kPciClassStorage && d.sub == 0x08u);
-                    const bool is_xhci = (d.cls == 0x0Cu && d.sub == 0x03u);
-                    const bool is_hda  = (d.cls == abi::kPciClassMultimedia && d.sub == 0x03u);
-                    size_t np = ((d.vendor == abi::kPciVendIntel && (d.device == abi::kPciDevIntelE1000 || d.device == abi::kPciDevIntelE1000e)) ||
-                                 (d.vendor == abi::kPciVendApple && (d.device == abi::kPciDevAppleSungem || d.device == abi::kPciDevAppleSungem2 || d.device == abi::kPciDevAppleK2Gmac)))
-                        ? 8u : ((is_nvme || is_xhci || is_hda) ? 4u : (is_ahci ? 2u : ((d.virtio.valid && d.virtio.bar_idx == 4) ? 4u : 1u)));
-                    if (map_bar_idx < 6u && d.bar_sizes[map_bar_idx] != 0) {
-                        const size_t bar_pages = (static_cast<size_t>(d.bar_sizes[map_bar_idx]) + 4095u) / 4096u;
-                        if (bar_pages < np) np = bar_pages;
-                    }
-                    const hal::VirtAddr mmio_end = mmio_va + static_cast<hal::VirtAddr>(np) * 4096u;
-                    if (mmio_end < mmio_va || mmio_end > g_boot->user_vbase + g_boot->user_vsize) {
-                        return abi::kErrNoMem;
-                    }
-                    const int32_t mmio_rc = dev_map_mmio_range(t, mmio_va, page_pa, np);
-                    if (mmio_rc != abi::kErrOk) {
-                        return mmio_rc;
-                    }
-                    info.mmio_va = static_cast<uint64_t>(mmio_va) + sub_off;
+                }
+                info.fb_boot_off = ~0ull;
+                for (uint32_t n = 0; n < abi::kPciNumBars && g_boot->fb_phys != 0; ++n) {
+                    const kern::pci::Bar& b = d.bars[n];
+                    if ((b.flags & abi::kPciBarIo) || b.size == 0 || g_boot->fb_phys < b.addr || g_boot->fb_phys - b.addr >= b.size) continue;
+                    info.fb_boot_bar    = static_cast<uint8_t>(n);
+                    info.fb_boot_off    = g_boot->fb_phys - b.addr;
+                    info.fb_boot_width  = g_boot->fb_width;
+                    info.fb_boot_height = g_boot->fb_height;
+                    info.fb_boot_pitch  = g_boot->fb_pitch;
+                    info.fb_boot_bpp    = g_boot->fb_bpp ? g_boot->fb_bpp : 32u;
+                    break;
                 }
                 if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
                     return abi::kErrPerm;
@@ -3938,7 +3947,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint8_t bus  = static_cast<uint8_t>((bdf >> 8) & 0xFFu);
         const uint8_t slot = static_cast<uint8_t>((bdf >> 3) & 0x1Fu);
         const uint8_t func = static_cast<uint8_t>(bdf & 0x7u);
-        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+        for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
                 const bool allowed = ((t->caps & abi::kCapSuper) != 0) ||
@@ -4014,25 +4023,26 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         abi::FbBootInfo info{};
         if (g_boot->fb_phys != 0 && g_boot->fb_width > 0 && g_boot->fb_height > 0 &&
             g_boot->fb_pitch >= g_boot->fb_width * 4u) {
-            const bool hi_res_aperture = (g_boot->fb_vsize >= 4096u);
-            const size_t max_fb_pages = hi_res_aperture ? (g_boot->fb_vsize / 4096u) : 192u;
-            const size_t total_bytes = static_cast<size_t>(g_boot->fb_pitch) * g_boot->fb_height;
-            size_t pages = (total_bytes + 4095u) / 4096u;
-            if (pages > max_fb_pages) pages = max_fb_pages;
-            const hal::PhysAddr fb_pa = g_boot->fb_phys & ~0xFFFULL;
-            const hal::VirtAddr fb_va = hi_res_aperture
-                ? (g_boot->user_vbase + g_boot->user_vsize)
-                : (g_boot->user_vbase + 0x40000u);
-            const int32_t fb_rc = dev_map_mmio_range(t, fb_va, fb_pa, pages);
-            if (fb_rc != abi::kErrOk) {
-                return fb_rc;
+            const uint64_t page_sz = g_boot->page_size;
+            const hal::PhysAddr fb_pa = g_boot->fb_phys & ~(page_sz - 1u);
+            const uint64_t sub = g_boot->fb_phys - fb_pa;
+            uint64_t bytes = (sub + static_cast<uint64_t>(g_boot->fb_pitch) * g_boot->fb_height + page_sz - 1u) & ~(page_sz - 1u);
+            hal::VirtAddr fb_va = 0;
+            int32_t fb_rc = dev_map_alloc(t, fb_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
+            while (fb_rc != abi::kErrOk && bytes > page_sz) {
+                bytes = (bytes >> 1) & ~(page_sz - 1u);
+                fb_rc = dev_map_alloc(t, fb_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
             }
-            const uint32_t mapped = static_cast<uint32_t>(pages * 4096u);
+            if (fb_rc != abi::kErrOk || bytes <= sub) {
+                return abi::kErrNoMem;
+            }
+            const uint64_t avail = bytes - sub;
+            const uint32_t mapped = avail > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(avail);
             uint32_t eff_h = g_boot->fb_height;
             if (static_cast<uint64_t>(g_boot->fb_pitch) * eff_h > mapped) {
                 eff_h = mapped / g_boot->fb_pitch;
             }
-            info.fb_va = static_cast<uint64_t>(fb_va);
+            info.fb_va = static_cast<uint64_t>(fb_va) + sub;
             info.width = g_boot->fb_width;
             info.height = eff_h;
             info.pitch = g_boot->fb_pitch;
@@ -4083,7 +4093,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
 
 bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq = 0) {
     if (tid == 0) return false;
-    for (size_t i = 0; i < g_pci_dev_count; ++i) {
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
         if (g_pci_devs[i].owner_pid == tid &&
             (match_irq == 0 || g_pci_devs[i].irq == match_irq)) {
             return true;
@@ -4120,7 +4130,9 @@ bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages)
         const hal::VirtAddr send = sstart + static_cast<hal::VirtAddr>(t->shm_map_pages[i]) * page_sz;
         if (start_va < send && end_va > sstart) return true;
     }
-    return false;
+    // Device mappings in the user window (HALs without a device window or page query).
+    hal::VirtAddr dev_next = 0;
+    return dev_va_overlaps(t->aspace, start_va, bytes, &dev_next);
 }
 
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
@@ -4645,7 +4657,7 @@ void reap_task(Task& child) {
             g_shm_allowed_mask[i] &= ~sbit;
         }
     }
-    for (size_t i = 0; i < g_pci_dev_count; ++i) {
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
         if (g_pci_devs[i].owner_pid == child.id) g_pci_devs[i].owner_pid = 0;
     }
     close_task_fds(child);
@@ -4736,6 +4748,7 @@ struct DynamicElfStage {
 
     if (release_lock) kern_lock_release();
     const hal::AspaceId aspace = g_hal->aspace_create();
+    if (aspace != hal::kInvalidAspace) dev_maps_forget(aspace);
     if (aspace == hal::kInvalidAspace) {
         if (release_lock) kern_lock_acquire();
         return false;
@@ -5118,7 +5131,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
     }
     if (!remote_only && owner_idx < g_task_count) {
         const uint32_t dead_pid = g_tasks[owner_idx].id;
-        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+        for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             if (g_pci_devs[i].owner_pid == dead_pid) {
                 g_pci_devs[i].owner_pid = 0;
             }
@@ -6277,6 +6290,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     }
 
     const hal::AspaceId aspace = g_hal->aspace_create();
+    if (aspace != hal::kInvalidAspace) dev_maps_forget(aspace);
     if (aspace == hal::kInvalidAspace) return abi::kErrNoMem;
 
     const uint32_t page_sz = g_boot->page_size;
@@ -6545,6 +6559,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     const hal::VirtAddr stack_va = g_boot->user_vbase + g_boot->user_vsize - page_sz;
     kern_lock_release();
     const hal::AspaceId new_aspace = g_hal->aspace_create();
+    if (new_aspace != hal::kInvalidAspace) dev_maps_forget(new_aspace);
     if (new_aspace == hal::kInvalidAspace) {
         kern_lock_acquire();
         return abi::kErrNoMem;
@@ -6634,7 +6649,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         irq_allowed = true;
     }
     if (!irq_allowed) {
-        for (size_t i = 0; i < g_pci_dev_count; ++i) {
+        for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
             if (d.irq != irq) continue;
             if ((d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
@@ -7964,6 +7979,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
 
     if (release_lock) kern_lock_release();
     const hal::AspaceId aspace = g_hal->aspace_create();
+    if (aspace != hal::kInvalidAspace) dev_maps_forget(aspace);
     if (aspace == hal::kInvalidAspace) {
         if (release_lock) kern_lock_acquire();
         return false;
@@ -8168,11 +8184,13 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
 #ifdef __mips__
     g_pmm.init(boot.mem_regions, boot.mem_region_count, 0xFFFFFFFF80000000ULL);
     kern::String::set_allocator(&g_pmm, 0xFFFFFFFF80000000ULL);
+    kern::PageHeap::direct_base = 0xFFFFFFFF80000000ULL;
 #else
     g_pmm.init(boot.mem_regions, boot.mem_region_count, 0);
     kern::String::set_allocator(&g_pmm, 0);
 #endif
     g_pmm.set_cpu_id_fn(ops.cpu_id);
+    kern::PageHeap::pmm = &g_pmm;
     enumerate_pci_bus();
     enumerate_device_tree();
     g_isa_dev_count = kern::isa::enumerate_isa_bus(g_isa_devs, kern::isa::kMaxIsaDevices, &g_isapnp_rd_port);

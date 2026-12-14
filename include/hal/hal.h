@@ -17,7 +17,7 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 10;
+inline constexpr uint32_t kAbiVersion = 11;
 inline constexpr size_t kMaxMemRegions = 16;
 inline constexpr size_t kMaxBootModules = 48;
 inline constexpr size_t kMaxCpus = 8;
@@ -34,6 +34,7 @@ enum MapFlags : uint32_t {
     kMapWrite  = 1u << 1,
     kMapExec   = 1u << 2,
     kMapDevice = 1u << 3,
+    kMapWriteCombine = 1u << 4, // With kMapDevice: write-combining if supported, else uncached
 };
 
 struct MemRegion {
@@ -89,12 +90,14 @@ struct BootInfo {
     uint32_t fb_height = 0;
     uint32_t fb_pitch = 0;     // Bytes per scanline
     uint32_t fb_bpp = 0;       // Bits per pixel
-    size_t   fb_vsize = 0;     // Dedicated high-res FB aperture size above user_vbase+user_vsize (0 = use user window)
+    VirtAddr dev_vbase = 0;    // Per-process device-mapping VA window for PCI BARs / framebuffers
+    size_t   dev_vsize = 0;    // (0 = none, the kernel then carves device mappings from the user window)
     uintptr_t phys_map_base = 0; // Kernel direct-map base for physical RAM (0 = identity, KSEG0 on mips64)
     PhysAddr acpi_lapic_base = 0;  // ACPI MADT Local APIC physical base (or 0)
     PhysAddr acpi_ioapic_base = 0; // ACPI MADT IOAPIC physical base (or 0)
     PhysAddr acpi_ecam_base = 0;   // ACPI MCFG PCIe ECAM physical base (or 0)
     uint32_t acpi_ecam_end_bus = 0;// ACPI MCFG PCIe ECAM end bus
+    uint32_t acpi_ecam_start_bus = 0;// ACPI MCFG PCIe ECAM start bus
     uint32_t acpi_cpu_count = 0;   // ACPI MADT enabled CPU count
     PhysAddr acpi_hpet_base = 0;   // ACPI HPET physical base (or 0)
     uint64_t acpi_hpet_hz = 0;     // ACPI HPET main counter frequency in Hz (or 0)
@@ -149,8 +152,9 @@ struct HalOps {
     void (*task_run_current)();
 
     // PCI configuration space access (optional; returns 0xFFFFFFFF if absent).
-    uint32_t (*pci_read32)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset);
-    void (*pci_write32)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val);
+    // Offsets 0x100..0xFFF (PCIe extended space) are only reachable through ECAM.
+    uint32_t (*pci_read32)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
+    void (*pci_write32)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val);
 
     // Multi-kernel SMP & power.
     CpuId (*cpu_id)();

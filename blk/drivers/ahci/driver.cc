@@ -319,10 +319,10 @@ bool ahci_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
 } // namespace
 
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0) return nullptr;
+    if (abi::pci_bar_va(pinfo, 5) == 0) return nullptr; // BAR5 = ABAR
     AhciDev& d = g_ahci;
     d = AhciDev{};
-    d.abar = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.abar = abi::pci_bar_va(pinfo, 5);
 
     const uint32_t ghc = a_r32(d.abar + 0x04);
     if (ghc == 0xFFFFFFFFu) return nullptr;

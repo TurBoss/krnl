@@ -156,8 +156,8 @@ void sungem_rx_repost(NicDev* self, uint32_t token) {
 } // namespace
 
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0) return nullptr;
-    const uintptr_t mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
+    if (mmio == 0) return nullptr;
 
     // 1. Save Open Firmware / QEMU pre-programmed MAC address before resetting MAC.
     const uint32_t a0 = r32(mmio, kMacAddr0);

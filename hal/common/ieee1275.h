@@ -171,8 +171,8 @@ inline void console_write(const char* str, size_t len) {
     for (size_t i = 0; i < len; ++i) console_putc(str[i]);
 }
 
-inline uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
-    if (bus != 0 || slot >= 32 || func >= 8) return 0xFFFFFFFFu;
+inline uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return 0xFFFFFFFFu;
     const uint32_t cfg = (slot < 11)
         ? ((1u << 31) | (static_cast<uint32_t>(slot) << 11) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu))
         : ((1u << slot) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu));
@@ -183,8 +183,8 @@ inline uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offs
     return abi::le32_to_cpu(raw);
 }
 
-inline void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
-    if (bus != 0 || slot >= 32 || func >= 8) return;
+inline void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
+    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return;
     const uint32_t cfg = (slot < 11)
         ? ((1u << 31) | (static_cast<uint32_t>(slot) << 11) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu))
         : ((1u << slot) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu));

@@ -12,6 +12,7 @@ namespace abi {
 // PCI Capability IDs
 constexpr uint8_t kPciCapIdMsi           = 0x05u;
 constexpr uint8_t kPciCapIdVendor        = 0x09u;
+constexpr uint8_t kPciCapIdExp           = 0x10u; // PCI Express
 constexpr uint8_t kPciCapIdMsix          = 0x11u;
 constexpr uint8_t kVirtioPciCapCommonCfg = 1u;
 constexpr uint8_t kVirtioPciCapNotifyCfg = 2u;
@@ -29,7 +30,28 @@ struct VirtioPciCaps {
     uint32_t dev_off;
 };
 
+constexpr uint32_t kPciNumBars = 6;
+
+// PciBar::flags
+constexpr uint32_t kPciBarIo       = 1u << 0; // I/O port BAR (addr = port base)
+constexpr uint32_t kPciBarMem64    = 1u << 1; // 64-bit memory BAR (also occupies the next BAR slot)
+constexpr uint32_t kPciBarPrefetch = 1u << 2; // Prefetchable memory
+constexpr uint32_t kPciBarMapped   = 1u << 3; // va/map_size describe a mapping in the caller's aspace
+constexpr uint32_t kPciBarWc       = 1u << 4; // Mapped write-combining (otherwise uncached)
+constexpr uint32_t kPciBarResized  = 1u << 5; // Grown by the kernel via PCIe Resizable BAR
+
+struct PciBar {
+    uint64_t addr;     // Bus address of a memory BAR, port base of an I/O BAR (0 = unassigned)
+    uint64_t size;     // Decoded size in bytes (0 = unimplemented or upper half of a 64-bit BAR)
+    uint64_t va;       // User VA of addr (incl. sub-page offset) when kPciBarMapped
+    uint64_t map_size; // Bytes mapped at va (less than size if the device VA window is exhausted)
+    uint32_t flags;
+    uint32_t reserved;
+};
+
 // Returned by OpCode::kDevMap with op_flags == 3 (scoped per-device PCI handle).
+// The kernel maps every memory BAR uncached; aux[1] bit n requests write-combining for
+// prefetchable BAR n (honoured where the HAL supports it, see PciBar::flags).
 struct PciDevInfo {
     uint16_t vendor;
     uint16_t device;
@@ -40,24 +62,34 @@ struct PciDevInfo {
     uint8_t  cls;
     uint8_t  sub;
     uint8_t  prog_if;
-    uint8_t  bar0_is_io;
-    uint8_t  present;
     uint8_t  rev;
+    uint8_t  present;
+    uint8_t  fb_boot_bar;    // BAR holding the firmware framebuffer (valid if fb_boot_off != ~0)
     uint8_t  pad[2];
-    uint32_t bar0_addr;
-    uint32_t bar0_size;
-    uint32_t bar2_addr;
-    uint32_t bar4_addr;
     uint32_t owner_pid;
-    uint64_t mmio_va;
-    uint64_t mmio2_va;
+    PciBar   bar[kPciNumBars];
     VirtioPciCaps virtio;
-    uint64_t fb_boot_off;    // Firmware framebuffer offset in the mapped display aperture (~0 = none)
+    uint64_t fb_boot_off;    // Firmware framebuffer offset inside bar[fb_boot_bar] (~0 = none)
     uint32_t fb_boot_width;
     uint32_t fb_boot_height;
     uint32_t fb_boot_pitch;
     uint32_t fb_boot_bpp;
 };
+
+inline bool pci_bar_is_io(const PciDevInfo& p, uint32_t n) {
+    return n < kPciNumBars && (p.bar[n].flags & kPciBarIo) != 0 && p.bar[n].addr != 0;
+}
+inline bool pci_bar_is_mem(const PciDevInfo& p, uint32_t n) {
+    return n < kPciNumBars && (p.bar[n].flags & kPciBarIo) == 0 && p.bar[n].size != 0;
+}
+// User VA of memory BAR n (0 if not mapped).
+inline uintptr_t pci_bar_va(const PciDevInfo& p, uint32_t n) {
+    return (n < kPciNumBars && (p.bar[n].flags & kPciBarMapped) != 0) ? static_cast<uintptr_t>(p.bar[n].va) : 0u;
+}
+// Port base of I/O BAR n (0 if not an assigned I/O BAR).
+inline uint16_t pci_bar_port(const PciDevInfo& p, uint32_t n) {
+    return pci_bar_is_io(p, n) && p.bar[n].addr <= 0xFFFFu ? static_cast<uint16_t>(p.bar[n].addr) : 0u;
+}
 
 constexpr uint32_t pci_encode_bdf(uint8_t bus, uint8_t slot, uint8_t func) {
     return (static_cast<uint32_t>(bus) << 8) |
@@ -75,6 +107,18 @@ constexpr uint8_t kPciRegBar1       = 0x14; // Base Address Register 1 (upper 32
 constexpr uint8_t kPciRegSubsys     = 0x2C; // Subsys Vendor(15:0), Subsys Device(31:16)
 constexpr uint8_t kPciRegCapPtr     = 0x34; // Capabilities Pointer (bits 7:0)
 constexpr uint8_t kPciRegIrq        = 0x3C; // Interrupt Line(7:0), Interrupt Pin(15:8)
+
+// Type 1 (PCI-to-PCI bridge) header
+constexpr uint8_t kPciRegBridgeBus      = 0x18; // Primary(7:0), Secondary(15:8), Subordinate(23:16)
+constexpr uint8_t kPciRegBridgeMem      = 0x20; // Memory Base(15:0), Limit(31:16), bits 15:4 = addr 31:20
+constexpr uint8_t kPciRegBridgePref     = 0x24; // Prefetchable Base/Limit, bits 3:0 = 1 for 64-bit
+constexpr uint8_t kPciRegBridgePrefBaseHi  = 0x28;
+constexpr uint8_t kPciRegBridgePrefLimitHi = 0x2C;
+
+// PCIe extended configuration space (ECAM only)
+constexpr uint16_t kPciExtCapBase    = 0x100u;
+constexpr uint16_t kPciExtCfgSize    = 0x1000u;
+constexpr uint16_t kPciExtCapIdRebar = 0x0015u; // Resizable BAR
 
 // PCI Command Register bits
 constexpr uint16_t kPciCmdIoSpace   = 1u << 0;

@@ -11,8 +11,8 @@
 // Native Intel Gen3 (i915G/GV/GM, i945G/GM/GME, Q35/G33/Q33, Pineview D/M)
 // KMS Modesetting, Primary Ring Buffer (PRB0), Hardware 2D Blitter, 3D Engine with
 // Programmable Pixel Shaders, and 64x64 ARGB8888 Hardware Cursor Driver.
-// BAR0 (pinfo.mmio2_va) = 512 KiB MMIO register aperture (0x00000..0x7FFFF).
-// BAR2 (pinfo.mmio_va)  = linear GMADR graphics aperture (up to 32 MiB mapped).
+// BAR0 = 512 KiB MMIO register aperture (0x00000..0x7FFFF).
+// BAR2 = linear GMADR graphics aperture (mapped write-combining, driver uses up to 32 MiB).
 
 namespace fb {
 namespace {
@@ -79,7 +79,6 @@ constexpr uintptr_t kRegVgaCntrl   = 0x71400;
 constexpr uint32_t kPgetblEnabled       = 1u << 0;
 constexpr uint32_t kGttPteValid         = 1u << 0;
 constexpr uintptr_t kGttMmioOffG33      = 0x80000u; // G33/Pineview GTTMMADR GTT offset
-constexpr uintptr_t kMmioMappedCap      = 0x80000u; // Kernel BAR0 mapping cap (512 KiB)
 
 constexpr uint32_t kGpioClkDirMask      = 1u << 0;
 constexpr uint32_t kGpioClkDirOut       = 1u << 1;
@@ -2032,11 +2031,12 @@ const char* i915_chip_name(uint16_t dev_id, I915Gen* out_gen) {
 } // namespace
 
 FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (pinfo.mmio_va == 0 || pinfo.mmio2_va == 0) return nullptr;
+    // BAR0 = MMADR (MMIO, plus the GTT on G33/Pineview), BAR2 = GMADR graphics aperture.
+    if (abi::pci_bar_va(pinfo, 0) == 0 || abi::pci_bar_va(pinfo, 2) == 0) return nullptr;
 
     I915Dev& d = g_i915;
     d = I915Dev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio2_va);
+    d.mmio = abi::pci_bar_va(pinfo, 0);
     d.ring = &ring;
     d.device_id = pinfo.device;
     d.irq = pinfo.irq;
@@ -2051,18 +2051,16 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // Verify GTT enable status via PGETBL_CTL and clamp usable VRAM if readable GTT has <32 MiB valid.
     d.gtt_enabled = (r32(d.mmio, kRegPgetblCtl) & kPgetblEnabled) != 0u;
-    if (is_g33_or_pnv(d.gen) && pinfo.bar0_size > kGttMmioOffG33) {
-        uintptr_t mapped_bar0 = (pinfo.bar0_size < kMmioMappedCap) ? pinfo.bar0_size : kMmioMappedCap;
-        if (pinfo.mmio_va > pinfo.mmio2_va) {
-            const uintptr_t gap = static_cast<uintptr_t>(pinfo.mmio_va - pinfo.mmio2_va);
-            if (mapped_bar0 > gap) mapped_bar0 = gap;
-        }
+    if (is_g33_or_pnv(d.gen)) {
+        const uintptr_t mapped_bar0 = static_cast<uintptr_t>(pinfo.bar[0].map_size);
         if (mapped_bar0 > kGttMmioOffG33) {
             d.gtt_va = d.mmio + kGttMmioOffG33;
             d.gtt_max_entries = static_cast<uint32_t>((mapped_bar0 - kGttMmioOffG33) / 4u);
         }
     }
     size_t total_vram_bytes = kDefaultVramBytes;
+    if (pinfo.bar[2].map_size < total_vram_bytes) total_vram_bytes = static_cast<size_t>(pinfo.bar[2].map_size);
+    if (total_vram_bytes <= kTailReserveBytes) return nullptr;
     if (d.gtt_enabled && d.gtt_va != 0) {
         const uint32_t max_pages = static_cast<uint32_t>(kDefaultVramBytes / 4096u);
         d.gtt_valid_pages = i915_gtt_count_valid_pages(&d, max_pages);
@@ -2088,10 +2086,10 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_tex16    = true;
     d.base.hw_stencil  = true;
     d.base.hw_cursor   = true;
-    d.base.pixels      = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
+    d.base.pixels      = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 2));
     d.cursor_vram_off  = static_cast<uint32_t>(total_vram_bytes - kCursorReserveBytes);
     d.ring_gtt_off     = static_cast<uint32_t>(total_vram_bytes - kTailReserveBytes);
-    d.ring_va          = static_cast<uintptr_t>(pinfo.mmio_va) + d.ring_gtt_off;
+    d.ring_va          = abi::pci_bar_va(pinfo, 2) + d.ring_gtt_off;
     d.base.vram_bytes  = total_vram_bytes - kTailReserveBytes;
 
     d.base.hw_fill_rect            = i915_hw_fill_rect;

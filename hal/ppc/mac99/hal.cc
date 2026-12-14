@@ -185,7 +185,8 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         return true;
     }
 
-    const uint32_t wimg = (flags & hal::kMapDevice) ? 0x28u : 0x00u; // CI+G for MMIO
+    // MMIO: I|G; write-combining: I only (unguarded, stores may be gathered).
+    const uint32_t wimg = (flags & hal::kMapDevice) ? ((flags & hal::kMapWriteCombine) ? 0x20u : 0x28u) : 0x00u;
     const uint32_t pp = (flags & hal::kMapWrite) ? 2u : 3u; // With Kp=1: PP=2 is RW, PP=3 is RO
     const uint32_t pte1 = (static_cast<uint32_t>(pa) & ~0xFFFu) | (1u << 8) | (1u << 7) | wimg | pp;
 

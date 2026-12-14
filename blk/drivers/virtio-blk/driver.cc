@@ -588,13 +588,13 @@ BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     g_vblk = VirtioBlkDev{};
     bool ok = false;
-    if (pinfo.virtio.valid && pinfo.mmio_va != 0) {
-        ok = init_pci_modern(g_vblk, ring, static_cast<uintptr_t>(pinfo.mmio_va),
-                             pinfo.virtio, blk_dma_va_base());
-    } else if (!pinfo.bar0_is_io && pinfo.mmio_va != 0) {
-        ok = init_pci_mmio(g_vblk, ring, static_cast<uintptr_t>(pinfo.mmio_va), blk_dma_va_base());
-    } else if (pinfo.bar0_is_io && pinfo.bar0_addr != 0) {
-        ok = init_pci_io(g_vblk, ring, static_cast<uint16_t>(pinfo.bar0_addr), blk_dma_va_base());
+    const uintptr_t cap_va = pinfo.virtio.valid ? abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) : 0u;
+    if (cap_va != 0) {
+        ok = init_pci_modern(g_vblk, ring, cap_va, pinfo.virtio, blk_dma_va_base());
+    } else if (abi::pci_bar_va(pinfo, 0) != 0) {
+        ok = init_pci_mmio(g_vblk, ring, abi::pci_bar_va(pinfo, 0), blk_dma_va_base());
+    } else if (abi::pci_bar_port(pinfo, 0) != 0) {
+        ok = init_pci_io(g_vblk, ring, abi::pci_bar_port(pinfo, 0), blk_dma_va_base());
     }
     if (!ok) return nullptr;
     bind_ops(g_vblk, ring, pinfo.irq);

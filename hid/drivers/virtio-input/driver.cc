@@ -184,11 +184,11 @@ void vinp_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
 } // namespace
 
 HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (!pinfo.virtio.valid || pinfo.mmio_va == 0) return nullptr;
+    if (!pinfo.virtio.valid || abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) == 0) return nullptr;
     VirtioInputDev& d = g_vinp;
     d = VirtioInputDev{};
 
-    const uintptr_t bar_va = static_cast<uintptr_t>(pinfo.mmio_va);
+    const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
     d.cfg = bar_va + pinfo.virtio.common_off;
     d.isr = bar_va + pinfo.virtio.isr_off;
     d.dma_va = hid_dma_va_base();

@@ -261,14 +261,14 @@ bool vscsi_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun
 } // namespace
 
 BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (!pinfo.virtio.valid || pinfo.mmio_va == 0) return nullptr;
+    if (!pinfo.virtio.valid || abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) == 0) return nullptr;
     if (pinfo.vendor != abi::kPciVendVirtio || (pinfo.device != 0x1048u && pinfo.device != 0x1004u)) {
         return nullptr;
     }
 
     VirtioScsiHba& d = g_vscsi;
     d = VirtioScsiHba{};
-    const uintptr_t bar_va = static_cast<uintptr_t>(pinfo.mmio_va);
+    const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
     d.cfg = bar_va + pinfo.virtio.common_off;
     d.isr = bar_va + pinfo.virtio.isr_off;
 

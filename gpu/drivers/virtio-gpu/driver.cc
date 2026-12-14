@@ -1240,11 +1240,11 @@ bool vgpu_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
 } // namespace
 
 FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (!pinfo.virtio.valid || pinfo.mmio_va == 0) return nullptr;
+    if (!pinfo.virtio.valid || abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) == 0) return nullptr;
     VirtioGpuDev& d = g_vgpu;
     d = VirtioGpuDev{};
 
-    const uintptr_t bar_va = static_cast<uintptr_t>(pinfo.mmio_va);
+    const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
     d.cfg    = bar_va + pinfo.virtio.common_off;
     d.isr    = bar_va + pinfo.virtio.isr_off;
     d.dma_va = vgpu_dma_va_base();

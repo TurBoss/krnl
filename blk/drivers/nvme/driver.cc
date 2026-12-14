@@ -400,10 +400,10 @@ bool nvme_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
 } // namespace
 
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (!pinfo.present || pinfo.mmio_va == 0) return nullptr;
+    if (!pinfo.present || abi::pci_bar_va(pinfo, 0) == 0) return nullptr; // BAR0 = controller registers
     auto& d = g_nvme;
     d = NvmeDev{};
-    d.mmio = static_cast<uintptr_t>(pinfo.mmio_va);
+    d.mmio = abi::pci_bar_va(pinfo, 0);
 
     const uint64_t cap = nv_r64(d.mmio, 0x00);
     const uint32_t dstrd = static_cast<uint32_t>((cap >> 32) & 0xFu);
