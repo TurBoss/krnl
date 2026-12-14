@@ -28,14 +28,51 @@ uintptr_t tcp_shm_va() {
 }
 
 constexpr size_t kMaxMappedShm = 64;
+#if defined(__mips__) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
+constexpr uintptr_t kShmSlotStride = 0x20000u;
+#elif __SIZEOF_POINTER__ == 8
+constexpr uintptr_t kShmSlotStride = 0x40000u;
+#else
+constexpr uintptr_t kShmSlotStride = 0x20000u;
+#endif
 uintptr_t g_shm_va[kMaxMappedShm];
+
+inline void nfs_fast_copy(void* dst, const void* src, size_t n) {
+    auto* d = reinterpret_cast<uint8_t*>(dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 7u) == 0u) {
+        auto* d64 = reinterpret_cast<uint64_t*>(d);
+        const auto* s64 = reinterpret_cast<const uint64_t*>(s);
+        size_t w = n >> 3;
+        while (w >= 4u) {
+            d64[0] = s64[0];
+            d64[1] = s64[1];
+            d64[2] = s64[2];
+            d64[3] = s64[3];
+            d64 += 4;
+            s64 += 4;
+            w -= 4u;
+        }
+        while (w > 0u) {
+            *d64++ = *s64++;
+            --w;
+        }
+        d = reinterpret_cast<uint8_t*>(d64);
+        s = reinterpret_cast<const uint8_t*>(s64);
+        n &= 7u;
+    }
+    while (n > 0u) {
+        *d++ = *s++;
+        --n;
+    }
+}
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-    if (off > 4096u || len > 4096u - off) return nullptr;
+    if (off > 65536u || len > 65536u - off) return nullptr;
     if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = client_shm_base_va() + static_cast<uintptr_t>(shm_id) * usr::kShmStride;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096u, 0, 200)) != 0) {
+        const uintptr_t va = client_shm_base_va() + static_cast<uintptr_t>(shm_id) * kShmSlotStride;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 0, 0, 200)) != 0) {
             return nullptr;
         }
         g_shm_va[shm_id] = va;
@@ -43,15 +80,16 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return reinterpret_cast<char*>(g_shm_va[shm_id]);
 }
 
+constexpr uint32_t kTcpShmBytes = 65536u;
 uint32_t g_tcp_shm_id = 0;
 uint8_t* g_tcp_shm_buf = nullptr;
 
 bool ensure_tcp_shm(abi::IoRing& ring) {
     if (g_tcp_shm_buf != nullptr) return true;
-    const int32_t id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 201));
+    const int32_t id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kTcpShmBytes, 0, 201));
     if (id <= 0) return false;
     const uintptr_t va = tcp_shm_va();
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(id), va, 4096u, 0, 202)) != 0) {
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(id), va, 0, 0, 202)) != 0) {
         return false;
     }
     g_tcp_shm_id = static_cast<uint32_t>(id);
@@ -87,8 +125,8 @@ struct XdrEnc {
     void put_fixed(const void* data, size_t len) {
         const size_t pad = (4u - (len & 3u)) & 3u;
         if (!ok || pos + len + pad > cap) { ok = false; return; }
-        const auto* p = reinterpret_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < len; ++i) buf[pos++] = p[i];
+        nfs_fast_copy(buf + pos, data, len);
+        pos += len;
         for (size_t i = 0; i < pad; ++i) buf[pos++] = 0;
     }
 
@@ -153,8 +191,7 @@ struct XdrDec {
         if (n > len || pos > len - n || pad > len - pos - n) { ok = false; return 0; }
         if (out != nullptr) {
             const size_t cp = (n < cap) ? n : cap;
-            auto* d = reinterpret_cast<uint8_t*>(out);
-            for (size_t i = 0; i < cp; ++i) d[i] = buf[pos + i];
+            nfs_fast_copy(out, buf + pos, cp);
         }
         pos += n + pad;
         return n;
@@ -203,9 +240,15 @@ constexpr uint32_t kOpenAccessWrite   = 2u;
 constexpr uint32_t kOpenAccessBoth    = 3u;
 
 constexpr size_t kMaxFhLen    = 128;
-constexpr size_t kMaxNfsRead  = 4096u;
-constexpr size_t kMaxNfsWrite = 4096u;
-constexpr size_t kRpcBufSize  = 6144u;
+#if __SIZEOF_POINTER__ == 8
+constexpr size_t kMaxNfsRead  = 65536u;
+constexpr size_t kMaxNfsWrite = 32768u;
+constexpr size_t kRpcBufSize  = 69632u;
+#else
+constexpr size_t kMaxNfsRead  = 16384u;
+constexpr size_t kMaxNfsWrite = 16384u;
+constexpr size_t kRpcBufSize  = 20480u;
+#endif
 
 struct NfsFh {
     uint8_t data[kMaxFhLen]{};
@@ -331,7 +374,7 @@ struct NfsClient {
         int empty_tries = 0;
         while (off < len) {
             size_t chunk = len - off;
-            if (chunk > 2048u) chunk = 2048u;
+            if (chunk > 32768u) chunk = 32768u;
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 215);
             sqe.flags = abi::kSqeFlagShm;
@@ -350,7 +393,7 @@ struct NfsClient {
             if (r <= 0) { last_status = static_cast<uint32_t>(r < 0 ? -r : 0); return false; }
             empty_tries = 0;
             const size_t got = (static_cast<size_t>(r) < chunk) ? static_cast<size_t>(r) : chunk;
-            for (size_t i = 0; i < got; ++i) dst[off + i] = g_tcp_shm_buf[i];
+            nfs_fast_copy(dst + off, g_tcp_shm_buf, got);
             off += got;
         }
         return true;

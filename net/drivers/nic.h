@@ -17,6 +17,7 @@ struct NicDev {
     uint32_t irq_wakeups = 0;
     uint32_t rx_reposted = 0;
     bool needs_rx_poll_sleep = false;
+    bool irq_wait_broken = false;
 
     void (*tx_frame)(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) = nullptr;
     bool (*tx_frame_direct)(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t len) = nullptr;
@@ -78,9 +79,23 @@ inline void nic_fast_copy(void* dst, const void* src, size_t n) {
 inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
     if (!nic || nic->irq_id == 0) return;
     if (nic->rx_has_pending && nic->rx_has_pending(nic)) return;
+    if (nic->irq_wait_broken) {
+        // IRQ delivery unavailable on this board: bounded yield poll instead of 20 ms timeout stall.
+        for (uint32_t i = 0; i < 4096u; ++i) {
+            if (nic->rx_has_pending && nic->rx_has_pending(nic)) return;
+        }
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 109));
+        nic_mb();
+        return;
+    }
     // Bounded 20 ms IRQ wait so missed/shared/masked IRQs can never deadlock net-srv.
     const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 20u, 108));
-    if (r > 0) ++nic->irq_wakeups;
+    if (r > 0) {
+        ++nic->irq_wakeups;
+    } else if (r == 0 && nic->rx_has_pending && nic->rx_has_pending(nic)) {
+        // Packet arrived during timeout without an IRQ wakeup: switch to low-latency poll.
+        nic->irq_wait_broken = true;
+    }
     if (nic->ack_irq) nic->ack_irq(nic);
     nic_mb();
 }
