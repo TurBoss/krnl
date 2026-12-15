@@ -2538,6 +2538,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     case GL_TEXTURE_LUMINANCE_SIZE: *params = base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA ? 8 : 0; break;
     case GL_TEXTURE_INTENSITY_SIZE: *params = base == GL_INTENSITY ? 8 : 0; break;
     case GL_TEXTURE_DEPTH_SIZE: *params = base == GL_DEPTH_COMPONENT ? 24 : 0; break;
+    case GL_TEXTURE_STENCIL_SIZE: *params = 0; break; // EXT_packed_depth_stencil; no stencil textures
     default: set_err(GL_INVALID_ENUM); break;
     }
 }
