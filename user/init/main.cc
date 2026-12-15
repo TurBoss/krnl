@@ -491,7 +491,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 bool ok = true;
                                 while (off < total) {
                                     size_t chunk = total - off;
-                                    if (chunk > 1024) chunk = 1024;
+                                    if (chunk > 4096) chunk = 4096;
                                     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(efd),
                                                                 0, static_cast<uint32_t>(chunk), 0, 28);
                                     rd.flags = abi::kSqeFlagShm;
