@@ -3663,6 +3663,35 @@ int32_t handle_isatty(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return abi::kErrAgain;
 }
 
+// Tells a server one of its opens went away. Prefix servers hold per-open fids shared
+// across tasks; exact-path servers share fid 0 and track each client by task id.
+void notify_service_close(Task& t, size_t fd_idx) {
+    const FdEntry& fd = t.fds[fd_idx];
+    if (fd.service_idx >= kMaxServices || !g_services[fd.service_idx].active) return;
+    ServiceEndpoint& svc = g_services[fd.service_idx];
+    if (svc.is_prefix && fd.server_fid == 0) return;
+    for (size_t ti = 0; ti < g_task_count; ++ti) {
+        const Task& o = g_tasks[ti];
+        if (o.state == TaskState::kUnused || (!svc.is_prefix && &o != &t)) continue;
+        for (size_t fi = 0; fi < kMaxFds; ++fi) {
+            if (&o == &t && fi == fd_idx) continue;
+            const FdEntry& e = o.fds[fi];
+            if (e.kind == FdKind::kService && e.service_idx == fd.service_idx && e.server_fid == fd.server_fid) return;
+        }
+    }
+    if (svc.tail - svc.head >= kServiceQueueCap) return;
+    abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+    msg = abi::IpcMsg{};
+    msg.req_id = g_next_req_id++;
+    msg.client_id = t.id;
+    msg.client_uid = t.uid;
+    msg.client_gid = t.gid;
+    msg.op = static_cast<uint32_t>(abi::OpCode::kClose);
+    msg.fid = fd.server_fid;
+    ++svc.tail;
+    wake_service_waiters(fd.service_idx);
+}
+
 int32_t handle_close(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle >= kMaxFds || t->fds[sqe.handle].kind == FdKind::kNone) {
         return abi::kErrBadFd;
@@ -3695,34 +3724,8 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
                 g_pipes[fd.server_fid].active = false;
             }
         }
-    } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices &&
-               g_services[fd.service_idx].active && g_services[fd.service_idx].is_prefix) {
-        // M1: only notify the server when the last open fd referencing (service_idx, server_fid) closes.
-        bool still_referenced = false;
-        for (size_t ti = 0; ti < g_task_count && !still_referenced; ++ti) {
-            if (g_tasks[ti].state == TaskState::kUnused) continue;
-            for (size_t fi = 0; fi < kMaxFds; ++fi) {
-                if (&g_tasks[ti] == t && fi == sqe.handle) continue;
-                const FdEntry& o = g_tasks[ti].fds[fi];
-                if (o.kind == FdKind::kService && o.service_idx == fd.service_idx && o.server_fid == fd.server_fid) {
-                    still_referenced = true;
-                    break;
-                }
-            }
-        }
-        ServiceEndpoint& svc = g_services[fd.service_idx];
-        if (!still_referenced && svc.tail - svc.head < kServiceQueueCap) {
-            abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
-            msg = abi::IpcMsg{};
-            msg.req_id = g_next_req_id++;
-            msg.client_id = t->id;
-            msg.client_uid = t->uid;
-            msg.client_gid = t->gid;
-            msg.op = static_cast<uint32_t>(abi::OpCode::kClose);
-            msg.fid = fd.server_fid;
-            ++svc.tail;
-            wake_service_waiters(fd.service_idx);
-        }
+    } else if (fd.kind == FdKind::kService) {
+        notify_service_close(*t, sqe.handle);
     }
     t->fds[sqe.handle].kind = FdKind::kNone;
     t->fds[sqe.handle].flags = 0;
@@ -5150,33 +5153,8 @@ void close_task_fds(Task& t) {
                     g_pipes[fd.server_fid].active = false;
                 }
             }
-        } else if (fd.kind == FdKind::kService && fd.server_fid != 0 &&
-                   fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
-            bool still_referenced = false;
-            for (size_t ti = 0; ti < g_task_count && !still_referenced; ++ti) {
-                if (g_tasks[ti].state == TaskState::kUnused) continue;
-                for (size_t fi = 0; fi < kMaxFds; ++fi) {
-                    if (&g_tasks[ti] == &t && fi == i) continue;
-                    const FdEntry& o = g_tasks[ti].fds[fi];
-                    if (o.kind == FdKind::kService && o.service_idx == fd.service_idx && o.server_fid == fd.server_fid) {
-                        still_referenced = true;
-                        break;
-                    }
-                }
-            }
-            ServiceEndpoint& svc = g_services[fd.service_idx];
-            if (!still_referenced && svc.tail - svc.head < kServiceQueueCap) {
-                abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
-                msg = abi::IpcMsg{};
-                msg.req_id = g_next_req_id++;
-                msg.client_id = t.id;
-                msg.client_uid = t.uid;
-                msg.client_gid = t.gid;
-                msg.op = static_cast<uint32_t>(abi::OpCode::kClose);
-                msg.fid = fd.server_fid;
-                ++svc.tail;
-                wake_service_waiters(fd.service_idx);
-            }
+        } else if (fd.kind == FdKind::kService) {
+            notify_service_close(t, i);
         }
         t.fds[i].kind = FdKind::kNone;
         t.fds[i].flags = 0;
