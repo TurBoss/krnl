@@ -261,6 +261,7 @@ constexpr uint32_t kOpenAccessBoth    = 3u;
 
 constexpr size_t kMaxFhLen    = 128;
 constexpr size_t kRpcHdrSlack = 4096u;
+constexpr size_t kRpcIoSlack = 512u; // RPC + SEQUENCE + PUTFH + READ/WRITE arguments around the payload
 
 struct NfsFh {
     uint8_t data[kMaxFhLen]{};
@@ -326,6 +327,10 @@ struct NfsClient {
     uint32_t slot_seq = 1;
     bool     seq_pending = false;
     uint32_t rpc_count = 0;
+    uint32_t tx_sleeps = 0, rx_sleeps = 0;
+    uint32_t wr_calls = 0, wr_max = 0, wr_inval = 0;
+    int32_t wr_last = 0;
+    uint32_t wr_sent = 0;
     const char* last_err = "none";
     uint32_t last_status = 0;
 
@@ -336,6 +341,7 @@ struct NfsClient {
     size_t   rpc_buf_cap = 0;
     size_t   max_nfs_read = 16384u;
     size_t   max_nfs_write = 16384u;
+    uint32_t srv_max_req = 0, srv_max_resp = 0;
 
     bool ensure_rpc_bufs(abi::IoRing& ring) {
         if (tx_buf != nullptr && rx_buf != nullptr && rpc_buf_cap > kRpcHdrSlack) return true;
@@ -398,6 +404,7 @@ struct NfsClient {
                     if (tries < 64) {
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 214));
                     } else {
+                        ++tx_sleeps;
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 214));
                     }
                 }
@@ -425,6 +432,7 @@ struct NfsClient {
             if (r == abi::kErrAgain) {
                 if (++empty_tries > 600) { last_status = static_cast<uint32_t>(-r); return false; }
                 if (empty_tries > 64) {
+                    ++rx_sleeps;
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 2u, 216));
                 } else {
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 216));
@@ -788,6 +796,16 @@ struct NfsClient {
             if (!dec.ok || op != kOpCreateSession || st != kNfs4Ok) { last_err = "csess_op"; last_status = st; close_tcp(ring); return false; }
             dec.get_fixed(session_id, 16);
             (void)dec.get_u32(); // csr_sequenceid
+            (void)dec.get_u32(); // csr_flags
+            (void)dec.get_u32(); // fore channel headerpadsize
+            const uint32_t max_req = dec.get_u32(), max_resp = dec.get_u32();
+            // READ/WRITE payloads must fit the request and response sizes the server granted.
+            if (dec.ok) {
+                srv_max_req = max_req;
+                srv_max_resp = max_resp;
+                if (max_req > kRpcIoSlack && max_nfs_write > max_req - kRpcIoSlack) max_nfs_write = max_req - kRpcIoSlack;
+                if (max_resp > kRpcIoSlack && max_nfs_read > max_resp - kRpcIoSlack) max_nfs_read = max_resp - kRpcIoSlack;
+            }
             slot_seq = 1u;
         }
 
@@ -1082,6 +1100,7 @@ struct NfsClient {
                        uint64_t offset, const char* src, uint32_t count) {
         if (!mounted) return abi::kErrInval;
         if (count > max_nfs_write) count = static_cast<uint32_t>(max_nfs_write);
+        wr_sent = count;
         XdrEnc enc = begin_compound(3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
@@ -1313,6 +1332,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     p = usr::append_str(out, p, " rpcs=");
                     p = usr::append_uint(out, p, g_nfs.rpc_count);
+                    p = usr::append_str(out, p, " txsleep=");
+                    p = usr::append_uint(out, p, g_nfs.tx_sleeps);
+                    p = usr::append_str(out, p, " rxsleep=");
+                    p = usr::append_uint(out, p, g_nfs.rx_sleeps);
+                    p = usr::append_str(out, p, " wr=");
+                    p = usr::append_uint(out, p, g_nfs.wr_calls);
+                    p = usr::append_str(out, p, " wrmax=");
+                    p = usr::append_uint(out, p, g_nfs.wr_max);
+                    p = usr::append_str(out, p, " wrinval=");
+                    p = usr::append_uint(out, p, g_nfs.wr_inval);
+                    p = usr::append_str(out, p, " maxwr=");
+                    p = usr::append_uint(out, p, static_cast<uint32_t>(g_nfs.max_nfs_write));
+                    p = usr::append_str(out, p, " tcpshm=");
+                    p = usr::append_uint(out, p, g_tcp_shm_bytes);
+                    p = usr::append_str(out, p, " srvreq=");
+                    p = usr::append_uint(out, p, g_nfs.srv_max_req);
+                    p = usr::append_str(out, p, " srvresp=");
+                    p = usr::append_uint(out, p, g_nfs.srv_max_resp);
+                    p = usr::append_str(out, p, " wrlast=");
+                    p = usr::append_uint(out, p, static_cast<uint32_t>(g_nfs.wr_last));
+                    p = usr::append_str(out, p, " wrsent=");
+                    p = usr::append_uint(out, p, g_nfs.wr_sent);
                     if (!g_nfs.mounted) {
                         p = usr::append_str(out, p, " err=");
                         p = usr::append_str(out, p, g_nfs.last_err);
@@ -1442,15 +1483,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 const char* src = msg.data;
                 size_t wlen = msg.len;
+                ++g_nfs.wr_calls;
+                if (msg.len > g_nfs.wr_max) g_nfs.wr_max = msg.len;
                 if (msg.shm_id != 0) {
                     const char* cbuf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-                    if (!cbuf) { reply_status = abi::kErrInval; goto send_reply; }
+                    if (!cbuf) { ++g_nfs.wr_inval; reply_status = abi::kErrInval; goto send_reply; }
                     src = cbuf + msg.shm_offset;
                 } else if (wlen > sizeof(msg.data)) {
                     wlen = sizeof(msg.data);
                 }
                 reply_status = g_nfs.write_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid,
                                                 msg.file_offset, src, static_cast<uint32_t>(wlen));
+                g_nfs.wr_last = reply_status;
                 if (reply_status > 0) g_fids[fid - 1].dirty = true;
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
