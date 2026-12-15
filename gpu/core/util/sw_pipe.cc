@@ -420,6 +420,8 @@ struct Ctx {
     uint32_t nrt = 0;
     Ds ds{};
     bool ds_on = false, early = false;
+    uint64_t* samples = nullptr; // occlusion counter: samples passing the tests and not discarded
+    bool count_early = false;    // samples counted at the early depth/stencil test
     int32_t fbw = 0, fbh = 0;
     float zres = 0.0f;
     Rect32 r_tri{}, r_line{}, r_point{};
@@ -555,7 +557,7 @@ bool Ctx::setup_targets() {
         }
     }
     if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float) zres = zres ? zres : 2.0f / 16777216.0f;
-    return any && (nrt || ds_on);
+    return any && (nrt || ds_on || samples);
 }
 
 bool Ctx::setup_link() {
@@ -730,13 +732,14 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         for (uint32_t o = 0; o < fi.outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kDepth) depth_out = o;
         early = ds_on && depth_out == kNone && (!fi.kills || fi.early_depth);
+        count_early = early && fi.early_depth;
         for (const FsIn& in : fins) {
             ip::Reg* r = fsm.in(in.reg);
             if (in.kind != kFsConst) continue;
             for (uint32_t l = 0; l < ip::kLanes; ++l) r->v[0][l] = r->v[1][l] = r->v[2][l] = 0, r->v[3][l] = u(1.0f);
         }
     } else {
-        early = ds_on;
+        early = count_early = ds_on;
     }
 
     const uint32_t nplanes = kPlaneUser + ncd, maxpoly = 3 + nplanes;
@@ -1335,6 +1338,7 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
             if (cov >> l & 1) zp[l] = ds.base + uint64_t(qy + int32_t(l >> 1)) * ds.pitch + uint64_t(qx + int32_t(l & 1)) * ds.bpp;
         if (early && !(mask = ds.quad(ds, zp, z, mask, t.front))) return;
     }
+    if (samples && (count_early || !fsp)) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
     if (!fsp) return;
 
     float p1[4], p2[4], wi[4];
@@ -1383,6 +1387,7 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
         for (uint32_t l = 0; l < 4; ++l) z[l] = fm::clamp(f(d.v[0][l]), 0.0f, 1.0f);
     }
     if (ds_on && !early && !(mask = ds.quad(ds, zp, z, mask, t.front))) return;
+    if (samples && !count_early) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
     for (uint32_t i = 0; i < nrt; ++i) {
         const Rt& r = rt[i];
         uint8_t* px[4] = {};
@@ -1491,10 +1496,11 @@ void sw_shader_destroy(pipe::Shader* sh) {
     usr::free(s);
 }
 
-bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw) {
+bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples) {
     if (!draw.count || !draw.instances) return true;
     Ctx* c = gpu::make<Ctx>();
     if (!c) return false;
+    c->samples = samples;
     const bool ok = c->setup(vram, vram_size, st, draw);
     gpu::destroy(c);
     return ok;
