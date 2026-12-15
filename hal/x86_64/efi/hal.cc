@@ -1740,9 +1740,11 @@ void early_fb_putc(char c) {
     if (g_early_fb_x == 0 && g_early_fb_y == 0) early_fb_clear_row(fb, 0);
     const uint32_t fg = 0x00E0F0FFu, bg = 0x00101820u;
     const size_t font_len = static_cast<size_t>(g_mod_font8x8_end - g_mod_font8x8_start);
-    const bool has_psf1 = font_len >= 4u + 256u * 8u &&
+    const size_t n_glyphs = (font_len > 4u) ? ((font_len - 4u) / 8u) : 0u;
+    const bool has_psf1 = n_glyphs >= 128u &&
                           g_mod_font8x8_start[0] == 0x36u && g_mod_font8x8_start[1] == 0x04u;
-    const uint8_t* glyph = has_psf1 ? (g_mod_font8x8_start + 4u + static_cast<uint8_t>(c) * 8u) : nullptr;
+    const uint8_t ch = static_cast<uint8_t>(c);
+    const uint8_t* glyph = (has_psf1 && ch < n_glyphs) ? (g_mod_font8x8_start + 4u + ch * 8u) : nullptr;
     for (uint32_t r = 0; r < 8; ++r) {
         auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(g_early_fb_y + r) * g_gop_fb_pitch +
                                                          static_cast<size_t>(g_early_fb_x) * 4u);
