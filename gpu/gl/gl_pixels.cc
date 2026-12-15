@@ -617,6 +617,12 @@ void glGetPixelMapfv(GLenum map, GLfloat* values) { pixel_map_pack(map, values, 
 void glGetPixelMapuiv(GLenum map, GLuint* values) { pixel_map_pack(map, values, 4294967295.0f); }
 void glGetPixelMapusv(GLenum map, GLushort* values) { pixel_map_pack(map, values, 65535.0f); }
 
+// Element size of a pixel type: the whole pixel for packed types, one bit's byte for GL_BITMAP, 0 if unknown
+uint32_t glint::px_elem_bytes(GLenum type) {
+    if (const Packed* pk = packed(type)) return pk->bytes;
+    return type == GL_UNSIGNED_INT_24_8 ? 4u : type == GL_BITMAP ? 1u : type_bytes(type);
+}
+
 // Bytes from an image's pointer past the last byte a pack or unpack transfer accesses (GL 2.1 sections 3.6.4,
 // 4.3.2); d = 0 for 1D and 2D images, which ignore the 3D unpack state. 64-bit, so no image wraps on 32-bit hosts.
 uint64_t glint::image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type) {
@@ -635,8 +641,10 @@ uint64_t glint::image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum f
         stride = ((row_px + 7u) / 8u + align - 1u) & ~(align - 1u);
         last = (skip_px + static_cast<uint64_t>(w) + 7u) / 8u;
     } else {
-        const uint64_t bpp = format == GL_COLOR_INDEX ? type_bytes(type) : px_bytes(format, type);
-        const uint64_t elem = packed(type) ? bpp : type_bytes(type);
+        // GL_DEPTH_STENCIL pixels are one packed 24/8 word
+        const uint64_t bpp = type == GL_UNSIGNED_INT_24_8 ? 4u
+                           : format == GL_COLOR_INDEX ? type_bytes(type) : px_bytes(format, type);
+        const uint64_t elem = px_elem_bytes(type);
         if (!bpp) return 0u;
         stride = elem >= align ? row_px * bpp : (row_px * bpp + align - 1u) & ~(align - 1u);
         last = (skip_px + static_cast<uint64_t>(w)) * bpp;

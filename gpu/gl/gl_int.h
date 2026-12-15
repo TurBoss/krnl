@@ -818,6 +818,7 @@ template <class F> void index_tex_image(GLsizei w, GLsizei h, GLsizei d, GLenum 
 }
 
 uint64_t image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
+uint32_t px_elem_bytes(GLenum type);
 template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type,
                                          const F& fn) {
     if (!ctx().rec_list_id) return begin_reject();

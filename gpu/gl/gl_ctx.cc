@@ -5533,7 +5533,9 @@ GLboolean glUnmapBuffer(GLenum target) {
 // Pixel operations with a pixel buffer bound take their pointer as an offset into it (GL 2.1 sections 3.6.1, 4.3.5);
 // the image must lie inside a buffer that is not mapped.
 bool glint::px_buffer_ptr(bool pack, GLenum format, GLenum type, GLsizei w, GLsizei h, GLsizei d, const void*& p) {
-    return px_buffer_range(pack, image_bytes(pack, w, h, d, format, type), 1u, p);
+    // The offset is a multiple of the type's element size; unknown types raise their own error
+    const uint32_t elem = px_elem_bytes(type);
+    return px_buffer_range(pack, image_bytes(pack, w, h, d, format, type), elem ? elem : 1u, p);
 }
 
 // The offset of data in a pixel buffer is a multiple of its element size (ARB_pixel_buffer_object)
