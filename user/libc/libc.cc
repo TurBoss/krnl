@@ -28,6 +28,9 @@ struct krnl_file {
     bool     is_std;
     int      unget_ch;
     uint32_t offset;
+    // Read buffer of file bytes [rbuf_off, rbuf_off + rbuf_len); grows on sequential refills.
+    uint8_t* rbuf;
+    uint32_t rbuf_cap, rbuf_len, rbuf_off;
 };
 
 namespace {
@@ -206,9 +209,9 @@ constexpr int kSockFdBase = 100;
 constexpr int kMaxSocks = 8;
 SockSlot g_socks[kMaxSocks];
 
-krnl_file g_stdin_obj  = {0, false, false, true, -1, 0};
-krnl_file g_stdout_obj = {1, false, false, true, -1, 0};
-krnl_file g_stderr_obj = {2, false, false, true, -1, 0};
+krnl_file g_stdin_obj  = {0, false, false, true, -1, 0, nullptr, 0, 0, 0};
+krnl_file g_stdout_obj = {1, false, false, true, -1, 0, nullptr, 0, 0, 0};
+krnl_file g_stderr_obj = {2, false, false, true, -1, 0, nullptr, 0, 0, 0};
 
 char g_arg_raw[128];
 char* g_argv[16];
@@ -1471,12 +1474,28 @@ FILE* fdopen(int fd, const char* /*mode*/) {
 
 int fclose(FILE* stream) {
     if (!stream) return -1;
+    free(stream->rbuf);
+    stream->rbuf = nullptr;
+    stream->rbuf_cap = stream->rbuf_len = 0;
     const int rc = close(stream->fd);
     if (!stream->is_std) free(stream);
     return rc;
 }
 
-int fflush(FILE* /*stream*/) { return 0; }
+namespace {
+constexpr uint32_t kFileBufMin = 4096, kFileBufMax = 65536;
+
+// Explicit seeks, writes and flushes drop buffered input, so re-reads always reach the file.
+void file_drop_rbuf(FILE* f) {
+    f->rbuf_len = 0;
+    if (f->rbuf_cap > kFileBufMin) f->rbuf_cap = kFileBufMin;
+}
+} // namespace
+
+int fflush(FILE* stream) {
+    if (stream) file_drop_rbuf(stream);
+    return 0;
+}
 int fileno(FILE* stream) { return stream ? stream->fd : -1; }
 int setvbuf(FILE* /*stream*/, char* /*buf*/, int /*mode*/, size_t /*size*/) { return 0; }
 int feof(FILE* stream) { return (stream && stream->eof) ? 1 : 0; }
@@ -1495,6 +1514,7 @@ int fseek(FILE* stream, long offset, int whence) {
     } else return -1;
     const int64_t np = base + static_cast<int64_t>(offset);
     if (np < 0) return -1;
+    file_drop_rbuf(stream);
     stream->offset = static_cast<uint32_t>(np);
     stream->eof = false;
     stream->unget_ch = -1;
@@ -1520,13 +1540,49 @@ size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
         stream->unget_ch = -1;
     }
     while (done < want) {
-        const ssize_t r = read_at(stream->fd, dst + done, want - done, stream->offset);
+        if (stream->rbuf_len && stream->offset >= stream->rbuf_off &&
+            stream->offset - stream->rbuf_off < stream->rbuf_len) {
+            const uint32_t at = stream->offset - stream->rbuf_off;
+            size_t n = stream->rbuf_len - at;
+            if (n > want - done) n = want - done;
+            memcpy(dst + done, stream->rbuf + at, n);
+            done += n;
+            stream->offset += static_cast<uint32_t>(n);
+            continue;
+        }
+        const bool sequential = stream->rbuf_len && stream->offset == stream->rbuf_off + stream->rbuf_len;
+        uint32_t cap = stream->rbuf_cap ? stream->rbuf_cap : kFileBufMin;
+        if (sequential && cap < kFileBufMax) cap *= 2;
+        if (stream->is_std || want - done >= cap) {
+            const ssize_t r = read_at(stream->fd, dst + done, want - done, stream->offset);
+            if (r <= 0) {
+                stream->eof = true;
+                break;
+            }
+            done += static_cast<size_t>(r);
+            stream->offset += static_cast<uint32_t>(r);
+            continue;
+        }
+        if (cap != stream->rbuf_cap || !stream->rbuf) {
+            auto* nb = static_cast<uint8_t*>(realloc(stream->rbuf, cap));
+            if (!nb) {
+                const ssize_t r = read_at(stream->fd, dst + done, want - done, stream->offset);
+                if (r <= 0) { stream->eof = true; break; }
+                done += static_cast<size_t>(r);
+                stream->offset += static_cast<uint32_t>(r);
+                continue;
+            }
+            stream->rbuf = nb;
+            stream->rbuf_cap = cap;
+        }
+        const ssize_t r = read_at(stream->fd, stream->rbuf, stream->rbuf_cap, stream->offset);
         if (r <= 0) {
+            stream->rbuf_len = 0;
             stream->eof = true;
             break;
         }
-        done += static_cast<size_t>(r);
-        stream->offset += static_cast<uint32_t>(r);
+        stream->rbuf_off = stream->offset;
+        stream->rbuf_len = static_cast<uint32_t>(r);
     }
     return done / size;
 }
@@ -1593,6 +1649,7 @@ ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
 size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
     if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
     const size_t total = size * nmemb;
+    file_drop_rbuf(stream);
     const ssize_t w = stream->is_std
         ? write(stream->fd, ptr, total)
         : write_at(stream->fd, ptr, total, stream->offset);
