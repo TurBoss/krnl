@@ -134,14 +134,19 @@ bool targets_ok(const Device& d, const P::State& st) {
     return st.ncolor <= 1 && (!st.ncolor || colour_ok(d, st.color[0])) && (!st.zs.valid() || zs_ok(d, st.zs));
 }
 
+uint32_t tex_slices(const P::Texture& t, uint32_t l) { return t.target == abi::PipeTexTarget::k3D ? mip(t.depth, l) : 1; }
+
 // Level sampled: the base level, unless the sampler would reach smaller levels.
-// copy: the draw samples a block-linear copy of levels [level, level + levels) (mip_chain), for mip chains
-// and for levels a linear TIC cannot address (pitch not a multiple of 64 bytes, base not 256-byte aligned).
+// copy: the draw samples a block-linear copy of levels [level, level + levels) (mip_chain), for mip chains,
+// 1D and 3D textures (pitch TICs are TWO_D_NO_MIPMAP only, Mesa nv50_create_texture_view), depth textures and
+// for levels a linear TIC cannot address (pitch not a multiple of 64 bytes, base not 256-byte aligned).
 bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t& levels, bool& copy) {
     const P::Texture& t = tb.tex;
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
-    if (!tex_fmt(t.fmt).size || fi.compressed || fi.kind == P::kDepth || tb.samp.compare != abi::kPipeNone) return false;
-    if (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect) return false;
+    const bool depth = fi.kind == P::kDepth;
+    if (!tex_fmt(t.fmt).size || fi.compressed || (tb.samp.compare != abi::kPipeNone && !depth)) return false;
+    const bool d1 = t.target == abi::PipeTexTarget::k1D, d3 = t.target == abi::PipeTexTarget::k3D;
+    if (!d1 && !d3 && t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect) return false;
     level = t.base_level, levels = 1;
     const uint32_t last = t.levels - 1 < t.max_level ? t.levels - 1 : t.max_level;
     if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return false;
@@ -149,10 +154,12 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const uint64_t off = P::linear_offset(t, level, 0);
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level), pitch = lw * fi.bytes;
     const uint32_t ll = level + levels - 1;
-    const uint64_t end = P::linear_offset(t, ll, 0) + uint64_t{mip(t.width, ll)} * mip(t.height, ll) * fi.bytes;
-    if (end > t.mem.size || lw > 8192 || lh > 8192) return false;
+    const uint64_t end = P::linear_offset(t, ll, 0) + uint64_t{mip(t.width, ll)} * mip(t.height, ll) * fi.bytes *
+                                                         tex_slices(t, ll);
+    // TIC 5 holds 16-bit height and depth
+    if (end > t.mem.size || lw > 8192 || lh > 8192 || tex_slices(t, level) > 2048) return false;
     // Mesa nv50_miptree_init_layout_linear aligns sampled pitch to 64 bytes
-    copy = levels > 1 || (pitch & 63) || ((d.scanout_vram + t.mem.vram + off) & 0xff);
+    copy = levels > 1 || d1 || d3 || depth || (pitch & 63) || ((d.scanout_vram + t.mem.vram + off) & 0xff);
     return !copy || !(fi.bytes & (fi.bytes - 1) || fi.bytes > 16);
 }
 
@@ -464,17 +471,19 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w)
     w[6] = w[7] = 0;
 }
 
-// TIC of a block-linear mip chain copy: TWO_D, GOB height 1, header v2 with the level range (Mesa nv50_tex.c).
-// RECT samples it with unnormalized coordinates.
+// TIC of a block-linear mip chain copy: ONE_D, TWO_D or THREE_D, GOB height and depth 1, header v2 with the
+// level range (Mesa nv50_tex.c). RECT samples it with unnormalized coordinates.
 void make_tic_chain(const Device& d, const P::Texture& t, const TexMip& m, uint32_t* w) {
     const uint64_t va = kVmColorBase + m.mem.vram;
     const uint32_t last = m.levels - 1;
+    // G80_TIC_2_TEXTURE_TYPE_ONE_D 0, TWO_D 0x4000, THREE_D 0x8000
+    const uint32_t type = t.target == abi::PipeTexTarget::k1D ? 0u : t.target == abi::PipeTexTarget::k3D ? 0x8000u : 0x4000u;
     w[0] = nv::g80::tic_format(t);
     w[1] = lo(va);
-    w[2] = 0x40005000u | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va);
+    w[2] = 0x40001000u | type | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va);
     w[3] = 0x00300000u;
     w[4] = 0x80000000u | m.w;
-    w[5] = last << 28 | 0x00010000u | m.h;
+    w[5] = last << 28 | m.d << 16 | m.h;
     w[6] = 0x03000000u;
     w[7] = d.chip->cls_3d > 0x5097 ? last << 4 : 0u;
 }
@@ -493,8 +502,10 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         if (levels > abi::kMaxTexLevels) return false;
         for (uint32_t l = 0; l < levels; ++l) lvl[l] = d.scanout_vram + t.mem.vram + P::linear_offset(t, level + l, 0);
         const uint32_t last = level + levels - 1;
-        const uint64_t span = lvl[levels - 1] - lvl[0] + uint64_t{mip(t.width, last)} * mip(t.height, last) * bytes;
-        const TexMip* m = mip_chain(d, lvl, levels, mip(t.width, level), mip(t.height, level), bytes, span);
+        const uint64_t span =
+            lvl[levels - 1] - lvl[0] + uint64_t{mip(t.width, last)} * mip(t.height, last) * bytes * tex_slices(t, last);
+        const TexMip* m =
+            mip_chain(d, lvl, levels, mip(t.width, level), mip(t.height, level), tex_slices(t, level), bytes, span);
         if (!m) return false;
         make_tic_chain(d, t, *m, w);
     } else {
