@@ -29,6 +29,7 @@ constexpr uintptr_t kRegCr9346    = 0x50; // 93C46 / Config register unlock (8-b
 constexpr uintptr_t kRegPhyStatus = 0x6C; // PHY Status (bit 1 = LinkStatus)
 constexpr uintptr_t kRegRms       = 0xDA; // Rx Packet Maximum Size (16-bit)
 constexpr uintptr_t kRegCPlusCmd  = 0xE0; // C+ Command Register (16-bit)
+constexpr uintptr_t kRegIntrMit   = 0xE2; // Interrupt Mitigation (16-bit)
 constexpr uintptr_t kRegRdsarLo   = 0xE4; // RX Descriptor Start Address Lo
 constexpr uintptr_t kRegRdsarHi   = 0xE8; // RX Descriptor Start Address Hi
 constexpr uintptr_t kRegMtps      = 0xEC; // Max Transmit Packet Size (8-bit, *128B)
@@ -349,6 +350,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // 5. Unlock config registers and program rings, MTU, TCR, RCR, and multicast filter.
     w8(d.mmio, kRegCr9346, kCr9346Unlock);
     w16(d.mmio, kRegCPlusCmd, 0x0000u);
+    w16(d.mmio, kRegIntrMit, 0x0000u);
     w16(d.mmio, kRegRms, static_cast<uint16_t>(kRxBufStride));
     w8(d.mmio, kRegMtps, 0x3Bu); // Max TX packet size (~1888B)
 
@@ -365,10 +367,10 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Enable Transmitter & Receiver BEFORE TCR/RCR (required on RTL8168/8111 silicon).
     w8(d.mmio, kRegCmd, static_cast<uint8_t>(kCmdRe | kCmdTe));
 
-    // RTL8168g / RTL8168h (rev 15) / RTL8168ep / RTL8168fp power up with MISC.RXDV_GATED_EN set,
-    // which drops all received frames before the RX FIFO until cleared.
-    const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0xFCFu;
-    if ((xid & 0xFC0u) >= 0x4C0u && (xid & 0xFC0u) <= 0x640u) {
+    // RTL8168g / RTL8168h (rev 15) / RTL8168ep / RTL8168fp / RTL8168M power up with
+    // MISC.RXDV_GATED_EN set, which drops all received frames before the RX FIFO until cleared.
+    const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0x7CFu;
+    if ((xid & 0x7C0u) >= 0x4C0u) {
         w32(d.mmio, kRegMisc, r32(d.mmio, kRegMisc) & ~kMiscRxdvGate);
     }
 
@@ -380,8 +382,8 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Re-lock config registers.
     w8(d.mmio, kRegCr9346, kCr9346Normal);
 
-    // Wait briefly (up to 500ms) for PHY link-up if not already linked.
-    for (uint32_t i = 0; i < 50u; ++i) {
+    // Wait up to 3s for gigabit PHY link-up (UEFI PXE shutdown can re-trigger autoneg).
+    for (uint32_t i = 0; i < 300u; ++i) {
         if ((r8(d.mmio, kRegPhyStatus) & 0x02u) != 0u) break;
         int32_t sr = abi::kErrAgain;
         while (sr == abi::kErrAgain) {
