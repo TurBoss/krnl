@@ -786,7 +786,7 @@ extern "C" int main(int argc, char** argv) {
     probe_patch("right_edge_2d", 1004, 68, 51, 230, 76);
 
     // 3b. 3D Frustum: Left wall & Right wall straddling Near (z=+3 behind eye to z=-8) + Left/Right planes
-    glViewport(0, 0, g_W, g_H);
+    glViewport(0, 0, 1024, 768); // the probes below assume this layout at any screen size
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
     glFrustum(-1.0, 1.0, -0.75, 0.75, 1.0, 100.0);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
@@ -869,6 +869,7 @@ extern "C" int main(int argc, char** argv) {
     glEnd();
     probe_patch("clip_mtex_lm2x_l",   360, 80, 255, 0, 0);
     probe_patch("clip_mtex_lm2x_r",   660, 80, 255, 0, 0);
+    glViewport(0, 0, g_W, g_H);
 
     // 3e. TyrQuake exact sky pipeline: 128x128 RGB565 mipmapped TMU0 + 128x128 ARGB8888 GL_DECAL TMU1
     //     behind a glColorMask(0,0,0,0) depth-only brush mark + glDepthFunc(GL_GEQUAL) skybox pass.
