@@ -56,6 +56,7 @@ struct PipeCtx {
     uint32_t index_bias = 0, instance_base = 0, restart = 0, restart_index = 0;
     uint32_t fb_w = 0, fb_h = 0; // render area the viewport state was emitted for
     Prog* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
+    Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
 };
 
 namespace {
@@ -115,6 +116,21 @@ Prog* null_fs(Device& d) {
         if (!m.failed()) c.null_fs = prog_create(d, m);
     }
     return c.null_fs;
+}
+
+Prog* clear_vp(Device& d) {
+    PipeCtx& c = ctx(d);
+    if (!c.clear_vp) {
+        S::Module m;
+        m.stage = S::Stage::kVertex;
+        const uint32_t pos = m.input(S::Sem::kGeneric, 0, S::Interp::kSmooth, 0x3);
+        const uint32_t out = m.output(S::Sem::kPosition);
+        const uint32_t k = m.imm_f(0.0f, 1.0f, 0.0f, 0.0f);
+        m.emit(S::Op::kMov, S::odst(out, 0x3), S::isrc(pos));
+        m.emit(S::Op::kMov, S::odst(out, 0xc), S::msrc(k, S::swz(0, 0, 0, 1)));
+        if (!m.failed()) c.clear_vp = prog_create(d, m);
+    }
+    return c.clear_vp;
 }
 
 // ---- support checks: everything else runs in software ----
@@ -814,6 +830,8 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
 }
 
 // CLEAR_BUFFERS over the viewport rectangle (CLEAR_FLAGS 0x10 at init), which serves as the clear rectangle.
+// It ignores STENCIL_FRONT_MASK (G86), so a partial stencil write mask draws a scissored triangle covering the
+// target with stencil ALWAYS / REPLACE instead (Mesa st_cb_clear clear_with_quad).
 bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     Device& d = dev(self);
     Accel& a = *d.accel;
@@ -842,7 +860,18 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     if (!acquire(d, st, t, st.ncolor && fill_c, fill_z)) return false;
     x1 = x1 < t.w ? x1 : t.w, y1 = y1 < t.h ? y1 : t.h;
     if (x1 <= x0 || y1 <= y0) return true;
-    Pb pb(d, 40 + kOrderWords + kTargetWords);
+    const bool quad = (zs_mode & 2) && wm != 0xff;
+    const Prog* qvp = quad ? clear_vp(d) : nullptr;
+    const Prog* qfp = quad ? null_fs(d) : nullptr;
+    uint64_t vb = 0;
+    if (quad) {
+        if (!qvp || !qfp || !a.vtx.alloc(d, 6 * 4, 256, vb)) return false;
+        const float v[6] = {-1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f};
+        volatile uint32_t* out = d.cpu32(vb);
+        for (uint32_t i = 0; i < 6; ++i) out[i] = abi::cpu_to_le32(fu(v[i]));
+        zs_mode &= ~2u;
+    }
+    Pb pb(d, 40 + kOrderWords + kTargetWords + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
     if (!pb.ok()) return false;
     order_after_2d(pb, c);
     emit_targets(pb, t);
@@ -855,7 +884,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         pb.mthd(k3d, mClearDepth, fu(cl.depth < 0.0f ? 0.0f : cl.depth > 1.0f ? 1.0f : cl.depth));
     }
     if (zs_mode & 2) {
-        pb.mthd(k3d, mStencilFrontRef + 4, wm); // STENCIL_FRONT_MASK: the write mask
+        pb.mthd(k3d, mStencilFrontRef + 4, 0xff);
         pb.mthd(k3d, mClearStencil, cl.stencil);
     }
     if (cmask) {
@@ -863,7 +892,50 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         pb.mthd(k3d, mColorMask, 0x1111);
         pb.mthd(k3d, mClearColor, fu(cl.color[0]), fu(cl.color[1]), fu(cl.color[2]), fu(cl.color[3]));
     }
-    pb.mthd(k3d, mClearBuffers, cmask << 2 | zs_mode);
+    if (zs_mode || cmask) pb.mthd(k3d, mClearBuffers, cmask << 2 | zs_mode);
+    if (quad) {
+        if (a.code_dirty) {
+            pb.mthd(k3d, mCodeCbFlush, 0);
+            a.code_dirty = false;
+        }
+        pb.mthd(k3d, mVpHoriz, t.w << 16, t.h << 16);
+        pb.mthd(k3d, mScissorEnable, 1, x1 << 16 | x0, y1 << 16 | y0);
+        pb.mthd(k3d, mVpScale, fu(t.w * 0.5f), fu(t.h * 0.5f), fu(0.5f), fu(t.w * 0.5f), fu(t.h * 0.5f), fu(0.5f));
+        pb.mthd(k3d, mCullEnable, 0);
+        pb.mthd(k3d, mPolyModeFront, 0x1b02, 0x1b02, 0);
+        pb.mthd(k3d, mPolyStipple, 0);
+        pb.mthd(k3d, mPolyOffsetPoint, 0, 0, 0);
+        pb.mthd(k3d, mMsEnable, 0);
+        pb.mthd(k3d, mBlendEnable, 0);
+        pb.mthd(k3d, mColorMaskCommon, 1);
+        pb.mthd(k3d, mColorMask, 0);
+        pb.mthd(k3d, mAlphaTest, 0);
+        pb.mthd(k3d, mDepthTest, 0);
+        pb.mthd(k3d, mDepthWrite, 0);
+        pb.mthd(k3d, mDepthBounds, 0);
+        const uint32_t rep = nv_stencil_op(static_cast<uint32_t>(abi::PipeStencilOp::kReplace));
+        pb.mthd(k3d, mStencilEnable, 1, rep, rep, rep, nv_cmp(static_cast<uint32_t>(abi::PipeCompare::kAlways)));
+        pb.mthd(k3d, mStencilFrontRef, cl.stencil & 0xffu, wm, 0xff);
+        pb.mthd(k3d, mStencilTwoSide, 0);
+        emit_program(pb, *qvp);
+        emit_program(pb, *qfp);
+        emit_linkage(pb, *qvp, *qfp);
+        for (uint32_t loc = 1; loc < P::kMaxAttribs; ++loc)
+            if (c.fetch_mask >> loc & 1) pb.mthd(k3d, mVtxFetch + loc * 16, 0);
+        if (c.inst_mask & 1) pb.mthd(k3d, mVtxPerInstance, 0);
+        c.fetch_mask = a.fetch_mask = 1, c.inst_mask &= ~1u;
+        const uint64_t va = kVmBase + vb, end = va + 6 * 4 - 1;
+        pb.mthd(k3d, mVtxAttrib, kAttrFloat2);
+        pb.mthd(k3d, mVtxFetch, 0x20000000u | 8, hi(va), lo(va), 0);
+        pb.mthd(k3d, mVtxLimit, hi(end), lo(end));
+        pb.mthd(k3d, mVtxArrayFlush, 0);
+        pb.mthd(k3d, mVertexBegin, 4); // TRIANGLES
+        pb.mthd(k3d, mVbFirst, 0, 3);
+        pb.mthd(k3d, mVertexEnd, 0);
+        const uint32_t seq = next_seq(d);
+        const_cast<Prog*>(qvp)->last_use = const_cast<Prog*>(qfp)->last_use = seq;
+        a.vtx.used(d, vb, 6 * 4);
+    }
     mark_used(d, t);
     c.busy3d = true;
     return true;
