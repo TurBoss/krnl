@@ -558,10 +558,14 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         if (ok) got[usr::append_str(got, 0, "pty-rsh-ok")] = '\0';
     }
     if (ok) {
-        stage = "elf";
-        ok = send("/fs/bin/wc\r", 11) && expect("/fs/bin/wc\r\n", 1000) && wait_child() &&
-             send("one two\r", 8) && send("\x04", 1) && expect("lines=1 words=2 bytes=8", 1000) &&
-             expect("$ ", 1000);
+        stage = "elf-echo";
+        ok = send("/fs/bin/wc\r", 11) && expect("/fs/bin/wc\r\n", 1000);
+        if (ok) stage = "elf-spawn", ok = wait_child();
+        if (ok) {
+            stage = "elf-output";
+            ok = send("one two\r", 8) && send("\x04", 1) && expect("lines=1 words=2 bytes=8", 1000) &&
+                 expect("$ ", 1000);
+        }
     }
     if (ok) {
         stage = "exit";
@@ -6156,14 +6160,28 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         auto cl_fd = [&](int32_t fd) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
         };
+        // Conversation directories are numbered by the clone file; other services may already hold low numbers.
+        auto open_conv = [&](const char* proto, const char* id, const char* leaf, uint32_t flags) {
+            char path[48];
+            size_t p = usr::append_str(path, 0, "/net/");
+            p = usr::append_str(path, p, proto);
+            p = usr::append_str(path, p, "/");
+            for (size_t i = 0; id[i] >= '0' && id[i] <= '9' && p + 1 < sizeof(path); ++i) path[p++] = id[i];
+            path[p] = '\0';
+            p = usr::append_str(path, p, "/");
+            p = usr::append_str(path, p, leaf);
+            path[p] = '\0';
+            return open_retry(ring, path, flags);
+        };
+        auto is_id = [](const char* id) { return id[0] >= '0' && id[0] <= '9'; };
 
         int32_t tcp_clone = abi::kErrNoEnt;
         while (tcp_clone < 0) tcp_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
         char cid[16]{};
         shm_rd(tcp_clone, cid, sizeof(cid));
-        int32_t tcp_ctl = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t tcp_ctl = open_conv("tcp", cid, "ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(tcp_ctl, "connect 127.0.0.1!80");
-        int32_t tcp_data = open_retry(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t tcp_data = open_conv("tcp", cid, "data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(tcp_data, "GET / HTTP/1.0\r\n\r\n");
         char http_rx[64]{};
         shm_rd(tcp_data, http_rx, sizeof(http_rx));
@@ -6175,9 +6193,9 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         int32_t udp_clone = open_retry(ring, "/net/udp/clone", abi::kOpenRead);
         char ucid[16]{};
         shm_rd(udp_clone, ucid, sizeof(ucid));
-        int32_t udp_ctl = open_retry(ring, "/net/udp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t udp_ctl = open_conv("udp", ucid, "ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(udp_ctl, "connect 127.0.0.1!9000");
-        int32_t udp_data = open_retry(ring, "/net/udp/0/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t udp_data = open_conv("udp", ucid, "data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(udp_data, "hello-udp-clone");
         char udp_rx[48]{};
         shm_rd(udp_data, udp_rx, sizeof(udp_rx));
@@ -6188,14 +6206,14 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         int32_t w_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
         char wcid[16]{};
         shm_rd(w_clone, wcid, sizeof(wcid));
-        int32_t w_ctl = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t w_ctl = open_conv("tcp", wcid, "ctl", abi::kOpenRead | abi::kOpenWrite);
 #if defined(KRNL_INTERACTIVE) || defined(KRNL_GUI)
         wr_str(w_ctl, "connect 10.0.2.2!80");
 #else
         // QEMU's guestfwd sink accepts the test payload without a host listener.
         wr_str(w_ctl, "connect 10.0.2.100!80");
 #endif
-        int32_t w_data = open_retry(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t w_data = open_conv("tcp", wcid, "data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(w_data, "GET / HTTP/1.0");
         char wctl_st[64]{};
         shm_rd(w_ctl, wctl_st, sizeof(wctl_st));
@@ -6204,7 +6222,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         cl_fd(w_ctl);
         cl_fd(w_clone);
 
-        const bool tcp_ok = (cid[0] == '0' && http_rx[9] == '2' && http_rx[10] == '0' && http_rx[11] == '0');
+        const bool tcp_ok = (is_id(cid) && http_rx[9] == '2' && http_rx[10] == '0' && http_rx[11] == '0');
         pos = 0;
         pos = usr::append_str(line, pos, tcp_ok ? "[sh] net_clone OK (tcp=200 udp=" : "[sh] net_clone FAIL (udp=");
         pos = usr::append_str(line, pos, udp_rx);
@@ -6218,24 +6236,24 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         int32_t l_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
         char lcid[16]{};
         shm_rd(l_clone, lcid, sizeof(lcid));
-        int32_t l_ctl = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t l_ctl = open_conv("tcp", lcid, "ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(l_ctl, "announce 8080");
         cl_fd(l_ctl);
 
         int32_t c_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
         char ccid[16]{};
         shm_rd(c_clone, ccid, sizeof(ccid));
-        int32_t c_ctl = open_retry(ring, "/net/tcp/1/ctl", abi::kOpenRead | abi::kOpenWrite);
+        int32_t c_ctl = open_conv("tcp", ccid, "ctl", abi::kOpenRead | abi::kOpenWrite);
         wr_str(c_ctl, "connect 127.0.0.1!8080");
         cl_fd(c_ctl);
 
-        int32_t l_lis = open_retry(ring, "/net/tcp/0/listen", abi::kOpenRead);
+        int32_t l_lis = open_conv("tcp", lcid, "listen", abi::kOpenRead);
         char acc_id[16]{};
         shm_rd(l_lis, acc_id, sizeof(acc_id));
         cl_fd(l_lis);
 
-        int32_t c_data = open_retry(ring, "/net/tcp/1/data", abi::kOpenRead | abi::kOpenWrite);
-        int32_t a_data = open_retry(ring, "/net/tcp/2/data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t c_data = open_conv("tcp", ccid, "data", abi::kOpenRead | abi::kOpenWrite);
+        int32_t a_data = open_conv("tcp", acc_id, "data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(c_data, "ping-server");
         char srv_rx[32]{};
         shm_rd(a_data, srv_rx, sizeof(srv_rx));
@@ -6244,20 +6262,20 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         shm_rd(c_data, cli_rx, sizeof(cli_rx));
         cl_fd(a_data);
         cl_fd(c_data);
-        int32_t a_ctl = open_retry(ring, "/net/tcp/2/ctl", abi::kOpenWrite);
+        int32_t a_ctl = open_conv("tcp", acc_id, "ctl", abi::kOpenWrite);
         wr_str(a_ctl, "close");
         cl_fd(a_ctl);
-        int32_t c_ctl2 = open_retry(ring, "/net/tcp/1/ctl", abi::kOpenWrite);
+        int32_t c_ctl2 = open_conv("tcp", ccid, "ctl", abi::kOpenWrite);
         wr_str(c_ctl2, "close");
         cl_fd(c_ctl2);
-        int32_t l_ctl2 = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenWrite);
+        int32_t l_ctl2 = open_conv("tcp", lcid, "ctl", abi::kOpenWrite);
         wr_str(l_ctl2, "close");
         cl_fd(l_ctl2);
         cl_fd(c_clone);
         cl_fd(l_clone);
 
         pos = 0;
-        pos = usr::append_str(line, pos, (acc_id[0] == '2' && cmd_eq(srv_rx, "ping-server") && cmd_eq(cli_rx, "pong-client"))
+        pos = usr::append_str(line, pos, (is_id(acc_id) && cmd_eq(srv_rx, "ping-server") && cmd_eq(cli_rx, "pong-client"))
                                          ? "[sh] tcp_listen OK (accepted=" : "[sh] tcp_listen FAIL (accepted=");
         pos = usr::append_str(line, pos, acc_id);
         pos = usr::append_str(line, pos, " rx=");
