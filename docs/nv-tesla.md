@@ -179,7 +179,9 @@ GEM blit and page flip).
 `[nv-tesla] accel3d: self-test block clear 0xff0000ff stencil/stale bytes 0x4000000`,
 `[nv-tesla] ok G86, 2d, mono, 3d, display`. `fbtest` passes; `gldemo --once` renders with `hw3d=1`;
 `glgears --verify` passes with `hw3d=1` (mismatches 15/11/15 within tolerance); `glgears 1000` at
-1920x1200, double-buffered: 23.07 ms/frame (43.3 fps), against 680 ms/frame in software
+1920x1200, double-buffered: 23.07 ms/frame (43.3 fps) with depth copies loaded and stored per command
+buffer; 9.03 ms/frame (110.7 fps) once only the colour copy resolves at the command buffer end, against
+680 ms/frame in software
 (`glgears --once`, `hw3d=0`). `glgears --once` reports 0 ms for its single frame (submission only, below
 the clock resolution).
 

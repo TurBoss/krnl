@@ -1064,7 +1064,7 @@ void hw_flush(FbDev* self) {
     Device& d = dev(self);
     Accel& a = *d.accel;
     batch_flush(d);
-    resolve(d);
+    resolve_colour(d);
     const uint32_t seq = fence_emit(d);
     push_kick(d);
     wait_seq(d, a.flush_seq[a.flush_next]);
@@ -1264,6 +1264,15 @@ bool self_test(Device& d) {
 
 } // namespace
 
+// Colour copies only: scanout and gpu-srv's colour reads need the pitch surface, the depth BO is read only
+// through resolve() before CPU access, software fallbacks and overlapping 2D work.
+void resolve_colour(Device& d) {
+    Accel* a = d.accel;
+    if (!a) return;
+    for (size_t i = 0; i < a->cs.size(); ++i)
+        if (a->cs[i].active) (void)resolve_one(d, a->cs[i]);
+}
+
 void resolve(Device& d, uint64_t vram, uint64_t bytes) {
     Accel* a = d.accel;
     if (!a) return;
@@ -1365,9 +1374,33 @@ void resolve_surf(Device& d, uint32_t off, uint32_t pitch_px, uint32_t y, uint32
     else resolve(d);
 }
 
+// Solid fill of the block-linear colour copy, ordered against 3D work.
+bool fill_block(Device& d, CSurf& c, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    Pb pb(d, 30);
+    if (!pb.ok()) return false;
+    pb.mthd(k3d, mSerialize, 0);
+    surf2d(pb, k2dDstFormat, block_of(c));
+    pb.mthd(k2d, 0x0580, 4, kFmtBgra8, rgb); // DRAW_SHAPE rects, DRAW_COLOR_FORMAT, DRAW_COLOR
+    pb.mthd(k2d, 0x0600, x, y, x + w, y + h); // DRAW_POINT32_X/Y(0), (1)
+    pb.mthd(k2d, mSerialize, 0);
+    pb.mthd(k3d, mSerialize, 0);
+    c.last_use = next_seq(d);
+    return true;
+}
+
 bool fill_2d(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
              uint32_t rgb) {
     Device& d = dev(self);
+    batch_flush(d);
+    // A current colour copy, or one the fill overwrites completely, takes the fill and skips a copy each way.
+    uint64_t vram;
+    if (CSurf* c = to_vram(d, dst, 4, vram) ? csurf_find(*d.accel, vram, pitch_px) : nullptr) {
+        const bool full = !x && !y && w == c->w && h == c->h;
+        if (uint64_t{x} + w <= c->w && uint64_t{y} + h <= c->h && (c->active || full)) {
+            if ((c = csurf_acquire(d, vram, pitch_px, c->w, c->h, full)) && fill_block(d, *c, x, y, w, h, rgb))
+                return true;
+        }
+    }
     resolve_surf(d, dst, pitch_px, y, h);
     return d.accel->fill_2d(self, dst, pitch_px, x, y, w, h, rgb);
 }
@@ -1390,7 +1423,7 @@ bool mono_2d(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t 
 bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
     batch_flush(d);
-    resolve(d);
+    resolve_colour(d);
     return d.accel->set_scanout(self, off, vsync);
 }
 

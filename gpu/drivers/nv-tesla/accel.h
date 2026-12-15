@@ -161,8 +161,10 @@ void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
-// Brings every active colour copy overlapping [vram, vram + bytes) back to its pitch surface (all for bytes 0).
+// Brings every active colour and depth copy overlapping [vram, vram + bytes) back to its BO (all for bytes 0).
 void resolve(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
+// Colour copies only, for command buffer ends and flips; depth copies stay current until resolve().
+void resolve_colour(Device& d);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).
 uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp);
 inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2;

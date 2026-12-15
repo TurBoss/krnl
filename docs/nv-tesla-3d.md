@@ -241,7 +241,10 @@ Part S below.
 
 ## 11. UNVERIFIED and open items
 
-- Colour and zeta copies cost up to four full-surface 2D copies per command buffer that draws with depth.
+- A command buffer that draws with depth ends with one full-surface colour copy (block-linear to pitch).
+  Command buffer ends and flips resolve only colour copies (`resolve_colour`). Zeta stays resident until
+  `resolve()` covers its BO: a software fallback, 2D work or a CPU read. 2D fills on a target with a current
+  (or fully overwritten) colour copy draw into the copy (`fill_block`), so a frame's clear costs no load.
 - Compression (ZETA_COMP_ENABLE, storage type 0x128) and ZCULL are not used.
 - GT200/GT215/MCP7x/MCP89: only the class numbers differ in this driver; not tested.
 - M2MF 0x5039 is bound but unused. MEASURED: a sequence of 4-byte `copy_linear` operations (TR:338-380 method
