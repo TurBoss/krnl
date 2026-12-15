@@ -387,6 +387,7 @@ struct NetStack {
     uint8_t subnet[4]    = {255, 255, 255, 0};
     uint8_t prefix_len   = 24;
     bool    dhcp_leased  = false;
+    uint32_t dhcp_u67_rx = 0;
     uint8_t gw_mac[6]    = {0, 0, 0, 0, 0, 0};
     bool    gw_ready     = false;
 
@@ -843,6 +844,7 @@ struct NetStack {
                             if (ihl >= 20u && uoff + 8u + 244u <= rlen) {
                                 const uint16_t sport = static_cast<uint16_t>((f[uoff] << 8) | f[uoff + 1]);
                                 const uint16_t dport = static_cast<uint16_t>((f[uoff + 2] << 8) | f[uoff + 3]);
+                                if (sport == 67u && dport == 68u) ++dhcp_u67_rx;
                                 const size_t boff = uoff + 8u;
                                 const uint32_t rx_xid = (static_cast<uint32_t>(f[boff + 4]) << 24) |
                                                         (static_cast<uint32_t>(f[boff + 5]) << 16) |
@@ -2213,7 +2215,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    char mac_str[160];
+    char mac_str[256];
     char arp_str[96];
     char ping_str[64];
     char tcp_str[48];
@@ -2280,6 +2282,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             pos = usr::append_str(mac_str, pos, " txok="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_tx_ok);
             pos = usr::append_str(mac_str, pos, " txfail="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_tx_fail);
             pos = usr::append_str(mac_str, pos, " rxok="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_rx_ok);
+            pos = usr::append_str(mac_str, pos, " tx0="); put_hex(dev.nic->diag_tx0);
+            pos = usr::append_str(mac_str, pos, " cmd="); put_hex(dev.nic->diag_cmd);
+            pos = usr::append_str(mac_str, pos, " u67="); pos = usr::append_uint(mac_str, pos, dev.dhcp_u67_rx);
         }
         mac_str[pos] = '\0';
         size_t ipos = 0;

@@ -171,6 +171,9 @@ bool rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len, bool wait_d
     }
     d->base.diag_isr = r16(d->mmio, kRegIsr);
     d->base.diag_phy = r8(d->mmio, kRegPhyStatus);
+    d->base.diag_tx0 = abi::le32_to_cpu(txd[0].opts1);
+    d->base.diag_cmd = static_cast<uint32_t>(r8(d->mmio, kRegCmd)) |
+                       (static_cast<uint32_t>(r16(d->mmio, kRegCPlusCmd)) << 8);
     return true;
 }
 
@@ -186,7 +189,8 @@ void rtl8111_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame,
     // Pad runt frames to minimum 60-byte Ethernet payload (NIC appends 4-byte FCS).
     size_t tx_len = frame_len;
     while (tx_len < 60u) buf[tx_len++] = 0u;
-    (void)rtl_submit_tx(d, d->tx_pkt_pa + static_cast<uint64_t>(off), tx_len, false);
+    const bool wait_done = (d->base.diag_tx_ok + d->base.diag_tx_fail) < 16u;
+    (void)rtl_submit_tx(d, d->tx_pkt_pa + static_cast<uint64_t>(off), tx_len, wait_done);
 }
 
 bool rtl8111_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
@@ -358,7 +362,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0x7CFu;
     const bool is_8168g_up = (xid & 0x7C0u) >= 0x4C0u;
     w8(d.mmio, kRegCr9346, kCr9346Unlock);
-    w16(d.mmio, kRegCPlusCmd, static_cast<uint16_t>(r16(d.mmio, kRegCPlusCmd) & (1u << 13)));
+    w16(d.mmio, kRegCPlusCmd, static_cast<uint16_t>((r16(d.mmio, kRegCPlusCmd) & (1u << 13)) | (1u << 3)));
     w16(d.mmio, kRegIntrMit, 0x0000u);
     w16(d.mmio, kRegRms, static_cast<uint16_t>(kRxBufStride));
     w8(d.mmio, kRegMtps, is_8168g_up ? 0x27u : 0x3Bu); // EarlySize (0x27) on 8168evl/g/h+, 0x3B older

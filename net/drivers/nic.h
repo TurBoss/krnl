@@ -23,6 +23,8 @@ struct NicDev {
     uint32_t diag_phy = 0;
     uint32_t diag_misc = 0;
     uint32_t diag_isr = 0;
+    uint32_t diag_tx0 = 0;
+    uint32_t diag_cmd = 0;
     uint32_t diag_tx_ok = 0;
     uint32_t diag_tx_fail = 0;
     uint32_t diag_rx_ok = 0;
