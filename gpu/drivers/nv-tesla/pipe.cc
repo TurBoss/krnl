@@ -476,7 +476,7 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w)
 // TIC of a block-linear mip chain copy: ONE_D, TWO_D or THREE_D, GOB height and depth 1, header v2 with the
 // level range (Mesa nv50_tex.c). RECT samples it with unnormalized coordinates.
 void make_tic_chain(const Device& d, const P::Texture& t, const TexMip& m, uint32_t* w) {
-    const uint64_t va = kVmColorBase + m.mem.vram;
+    const uint64_t va = tex_mip_va(m);
     const uint32_t last = m.levels - 1;
     // G80_TIC_2_TEXTURE_TYPE_ONE_D 0, TWO_D 0x4000, THREE_D 0x8000
     const uint32_t type = t.target == abi::PipeTexTarget::k1D ? 0u : t.target == abi::PipeTexTarget::k3D ? 0x8000u : 0x4000u;
@@ -507,7 +507,8 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         const uint64_t span =
             lvl[levels - 1] - lvl[0] + uint64_t{mip(t.width, last)} * mip(t.height, last) * bytes * tex_slices(t, last);
         const TexMip* m =
-            mip_chain(d, lvl, levels, mip(t.width, level), mip(t.height, level), tex_slices(t, level), bytes, span);
+            mip_chain(d, lvl, levels, mip(t.width, level), mip(t.height, level), tex_slices(t, level), bytes, span,
+                      t.fmt == PipeFmt::kZ24UnormS8Uint);
         if (!m) return false;
         make_tic_chain(d, t, *m, w);
     } else {

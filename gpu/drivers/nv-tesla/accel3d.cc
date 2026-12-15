@@ -1483,7 +1483,7 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
 // a 2D pitch source are copied row by row. 3D levels hold mip(depth, l) slices one GOB deep each, a slice
 // every level size (Mesa nv50_mt_zslice_offset with tile depth 1); the source slices are tightly packed.
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span) {
+                  uint64_t span, bool zeta) {
     Accel& a = *d.accel;
     const uint32_t fmt = bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
     if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth) return nullptr;
@@ -1491,10 +1491,11 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
         if (lvl[l] % bpp) return nullptr;
     TexMip* m = nullptr;
     for (TexMip& o : a.mips)
-        if (o.key == lvl[0] && o.w == w && o.h == h && o.d == depth && o.bpp == bpp && o.levels == levels) m = &o;
+        if (o.key == lvl[0] && o.w == w && o.h == h && o.d == depth && o.bpp == bpp && o.levels == levels && o.zeta == zeta)
+            m = &o;
     if (!m) {
         TexMip n;
-        n.key = lvl[0], n.w = w, n.h = h, n.d = depth, n.bpp = bpp, n.levels = levels, n.span = span;
+        n.key = lvl[0], n.w = w, n.h = h, n.d = depth, n.bpp = bpp, n.levels = levels, n.span = span, n.zeta = zeta;
         uint64_t bytes = 0;
         for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l) * mip(depth, l);
         while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000)))
@@ -1511,7 +1512,7 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
             const uint32_t lw = mip(w, l), lh = mip(h, l), pitch = lw * bpp;
             for (uint32_t z = 0; z < mip(depth, l); ++z, off += mip_level_bytes(w, h, bpp, l)) {
                 const uint64_t base = lvl[l] + uint64_t{z} * pitch * lh;
-                const Surf2d dst{kVmColorBase + m->mem.vram + off, 0, lw, lh, true, fmt};
+                const Surf2d dst{tex_mip_va(*m) + off, 0, lw, lh, true, fmt};
                 if (!(pitch & 63) && !(base & 0xff)) {
                     Pb pb(d, kCopyWords);
                     if (!pb.ok()) return nullptr;
