@@ -67,6 +67,7 @@ struct Disp {
     ModeTiming mode;      // timing on the managed head
     uint64_t surf = 0;    // VRAM address of the scanned-out surface
     uint32_t pitch = 0, fb_w = 0, fb_h = 0;
+    uint32_t blocks = 0;  // block-linear scanout: row pitch in 64 byte GOBs (0: pitch layout)
     bool curs_on = false; // cursor enabled in the core channel
     uint32_t curs_idx = 0;
     uint32_t hot_x = 0, hot_y = 0;
@@ -85,6 +86,8 @@ inline constexpr uint32_t evo_jump(uint32_t byte_off) { return 0x20000000 | (byt
 bool disp_init(Gpu& g, const DispClass& cls);
 void disp_hook(Gpu& g);
 bool disp_set_mode(Gpu& g, uint32_t w, uint32_t h);
+// Scans out `surf` at the current mode: pitch layout (blocks 0) or one-GOB-high block-linear kind 0x70 surfaces.
+bool disp_flip(Gpu& g, uint64_t surf, uint32_t blocks, bool vsync);
 const char* disp_status(const Gpu& g);
 
 } // namespace fb::nv

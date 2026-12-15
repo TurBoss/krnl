@@ -57,7 +57,8 @@ using modes::kModePVSync;
 // EVO channel control and user areas (nv50_disp_core_init / nv50_disp_pioc_init).
 constexpr uint32_t kChanCtrl = 0x610200, kChanPush = 0x610204, kUser = 0x640000;
 constexpr uint32_t kChidCore = 0, kChidCurs = 7; // cursor PIO channel is 7 + head
-constexpr uint32_t kHandleSync = 0xf0000000, kHandleVram = 0xf0000001;
+constexpr uint32_t kHandleSync = 0xf0000000, kHandleVram = 0xf0000001, kHandleVramBl = 0xf0000002;
+constexpr uint32_t kKindGeneric8bx2 = 0x70; // block-linear colour, not bank swizzled
 constexpr uint32_t kPushBytes = 0x1000, kSyncBytes = 0x1000, kInstBytes = 0x10000, kRamhtBytes = 0x1000;
 constexpr uint32_t kRamhtBits = 9;
 constexpr uint64_t kTimeout = 2000 * kMsec;
@@ -105,10 +106,10 @@ void ramht_insert(Gpu& d, uint32_t handle, uint32_t obj_off, uint32_t chid) {
     }
 }
 
-void ctxdma(Gpu& d, uint32_t obj_off, uint64_t start, uint64_t limit) {
+void ctxdma(Gpu& d, uint32_t obj_off, uint64_t start, uint64_t limit, uint32_t kind = 0) {
     const uint64_t at = D(d).inst.vram + obj_off;
-    // user{nv50,gf100}.c without class arguments: KIND_PITCH, PRIV_US, VRAM target, RDWR; word 5 per class.
-    d.vwr32(at + 0x00, (0u << 22) | (1u << 20) | 0x3d | 0x00010000 | 0x00080000);
+    // usernv50.c: KIND (pitch without class arguments), PRIV_US, VRAM target, RDWR; word 5 per class.
+    d.vwr32(at + 0x00, (kind << 22) | (1u << 20) | 0x3d | 0x00010000 | 0x00080000);
     d.vwr32(at + 0x04, static_cast<uint32_t>(limit));
     d.vwr32(at + 0x08, static_cast<uint32_t>(start));
     d.vwr32(at + 0x0c, static_cast<uint32_t>(limit >> 32) << 24 | static_cast<uint32_t>(start >> 32));
@@ -633,6 +634,7 @@ bool program(Gpu& d, const ModeTiming& t, uint64_t surf, uint32_t pitch) {
     s.mode = t;
     s.surf = surf;
     s.pitch = pitch;
+    s.blocks = 0;
     s.fb_w = t.hdisplay;
     s.fb_h = t.vdisplay;
     return true;
@@ -667,15 +669,8 @@ bool evo_set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) {
 
 bool evo_set_scanout(FbDev* self, uint32_t off, bool vsync) {
     Gpu& d = dev(self);
-    Disp& s = D(d);
-    service(d);
-    if (!s.evo || (off & 0xff) || off + d.base.fb_bytes > d.base.vram_bytes) return false;
-    const uint64_t surf = d.scanout_vram + off;
-    if (surf == s.surf && !vsync) return true;
-    mthd(d, hm(s.head, kOffset), static_cast<uint32_t>(surf >> 8));
-    if (!update(d, vsync)) return false;
-    s.surf = surf;
-    return true;
+    if (uint64_t{off} + d.base.fb_bytes > d.base.vram_bytes) return false;
+    return disp_flip(d, d.scanout_vram + off, 0, vsync);
 }
 
 bool evo_cursor_set(FbDev* self, const uint32_t* argb, uint32_t hot_x, uint32_t hot_y) {
@@ -726,10 +721,35 @@ bool alloc_objects(Gpu& d) {
     ctxdma(d, kRamhtBytes + 0x20, 0, d.vram_size - 1);
     ramht_insert(d, kHandleSync, kRamhtBytes + 0x00, kChidCore);
     ramht_insert(d, kHandleVram, kRamhtBytes + 0x20, kChidCore);
+    // G84+ display reads block-linear images through a context DMA of their kind (nouveau wndw.c ctxdma).
+    if (s.cls->m827d) {
+        ctxdma(d, kRamhtBytes + 0x40, 0, d.vram_size - 1, kKindGeneric8bx2);
+        ramht_insert(d, kHandleVramBl, kRamhtBytes + 0x40, kChidCore);
+    }
     return true;
 }
 
 } // namespace
+
+bool disp_flip(Gpu& d, uint64_t surf, uint32_t blocks, bool vsync) {
+    Disp& s = D(d);
+    service(d);
+    if (!s.evo || (surf & 0xff) || (blocks && (!s.cls->m827d || blocks > 0x3ff))) return false;
+    if (surf == s.surf && blocks == s.blocks && !vsync) return true;
+    const uint32_t h = s.head;
+    mthd(d, hm(h, kOffset), static_cast<uint32_t>(surf >> 8));
+    if (blocks != s.blocks) {
+        // HEAD_SET_STORAGE: PITCH in GOBs and BLOCKLINEAR, one GOB high; HEAD_SET_PARAMS KIND
+        mthd(d, hm(h, kStorage), blocks ? blocks << 8 : (s.pitch >> 8) << 8 | 1u << 20);
+        mthd(d, hm(h, kParams), kFormatA8R8G8B8 | (blocks ? kKindGeneric8bx2 << 16 : 0));
+        mthd(d, hm(h, kCtxDmaIso), blocks ? kHandleVramBl : kHandleVram);
+        push_cursor(d, s.curs_on); // a new ISO context DMA needs the cursor state again (head507d.c)
+    }
+    if (!update(d, vsync)) return false;
+    s.surf = surf;
+    s.blocks = blocks;
+    return true;
+}
 
 bool disp_set_mode(Gpu& d, uint32_t w, uint32_t h) {
     Disp& s = D(d);
@@ -746,7 +766,7 @@ bool disp_set_mode(Gpu& d, uint32_t w, uint32_t h) {
     if (bytes > d.base.vram_bytes) return false;
 
     const ModeTiming old = s.mode;
-    const uint64_t old_surf = s.surf;
+    const uint64_t old_surf = s.blocks ? d.scanout_vram : s.surf; // the fail-safe restores a pitch surface
     const uint32_t old_pitch = s.pitch;
     const bool same_layout = pitch == d.base.pitch && old_surf == d.scanout_vram;
     if (!same_layout) clear_fb(d, pitch, h);

@@ -18,6 +18,7 @@ namespace {
 constexpr uint32_t kVtxSegShift = 18, kVtxSegs = 8; // 8 x 256 KiB
 constexpr uint32_t kMaxDim = 8192;
 constexpr uint32_t kFmtBgra8 = 0xcf; // G80_SURFACE_FORMAT_A8R8G8B8
+constexpr uint32_t kFmtR16 = 0xee;   // G80_SURFACE_FORMAT_R16_UNORM: raw 16-bit copies (Mesa nv50_2d_format)
 constexpr uint32_t kZetaZ24S8 = 0x16;              // G80_ZETA_FORMAT_Z24_S8_UNORM: Z in bits 23:0
 constexpr uint32_t kRtControl1 = 0x0fac6881;        // RT_CONTROL: map i -> i (076543210 << 4), 1 target
 constexpr uint32_t kAttrFloat4 = 0x7e080000, kAttrFloat3 = 0x7e100000, kAttrFloat2 = 0x7e200000;
@@ -262,6 +263,36 @@ bool sifc_rect(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uint3
     return true;
 }
 
+// 16-bit texels copied bit for bit as R16, two per data word with the first in bits 15:0.
+// Odd widths go one row per transfer so no row has to start inside a data word.
+bool sifc_rect16(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uint32_t x, uint32_t y, uint32_t w,
+                 uint32_t h, const uint16_t* px) {
+    const uint32_t step = (w & 1) ? 1 : h;
+    for (uint32_t r = 0; r < h; r += step) {
+        {
+            Pb pb(d, 9 + 3 + 11);
+            if (!pb.ok()) return false;
+            sifc_dst(pb, vram, kFmtR16, pitch_px * 2, pitch_px, rows);
+            pb.mthd(k2d, k2dSifcBitmap, 0, kFmtR16);
+            pb.mthd(k2d, k2dSifcWidth, w, step, 0, 1, 0, 1, 0, x, 0, y + r);
+        }
+        const uint16_t* src = px + size_t{r} * w;
+        const size_t n16 = size_t{w} * step, words = (n16 + 1) / 2;
+        for (size_t done = 0; done < words;) {
+            const uint32_t n = static_cast<uint32_t>(words - done < kSifcChunk ? words - done : kSifcChunk);
+            Pb pb(d, n + 1);
+            if (!pb.ok()) return false;
+            pb.hdr(k2d, k2dSifcData, n, true);
+            for (uint32_t i = 0; i < n; ++i) {
+                const size_t k = (done + i) * 2;
+                pb.word(uint32_t{src[k]} | (k + 1 < n16 ? uint32_t{src[k + 1]} << 16 : 0u));
+            }
+            done += n;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 
@@ -431,14 +462,15 @@ struct Surf2d {
     uint64_t va; // channel VA: the view selects the storage type
     uint32_t pitch, w, h;
     bool block;
+    uint32_t fmt = kFmtBgra8;
 };
 
 void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s) {
     if (s.block) {
-        pb.mthd(k2d, mthd, kFmtBgra8, 0, 0, 1, 0);
+        pb.mthd(k2d, mthd, s.fmt, 0, 0, 1, 0);
         pb.mthd(k2d, mthd + 0x18, s.w, s.h, hi(s.va), lo(s.va));
     } else {
-        pb.mthd(k2d, mthd, kFmtBgra8, 1);
+        pb.mthd(k2d, mthd, s.fmt, 1);
         pb.mthd(k2d, mthd + 0x14, s.pitch, s.w, s.h, hi(s.va), lo(s.va));
     }
 }
@@ -465,15 +497,40 @@ bool resolve_one(Device& d, CSurf& c) {
     if (!pb.ok()) return false;
     copy2d(pb, pitch_of(c), block_of(c), c.w, c.h);
     c.active = false;
+    c.clean = true;
     c.last_use = next_seq(d);
     return true;
 }
 
+// The display reads this colour copy directly (block-linear flip).
+bool scanned(const Device& d, const CSurf& c) { return d.disp && d.disp->blocks && d.disp->surf == c.mem.vram; }
+
+// Moves the display back to the pitch surface, brought up to date first.
+void unscan(Device& d, CSurf& c) {
+    if (!scanned(d, c)) return;
+    (void)resolve_one(d, c);
+    wait_seq(d, c.last_use);
+    if (!nv::disp_flip(d, c.key, 0, false)) d.log("accel3d: display stays on the colour copy at ", c.mem.vram);
+}
+
 void csurf_release(Device& d, CSurf& c) {
+    unscan(d, c);
     (void)resolve_one(d, c);
     wait_seq(d, c.last_use);
     d.gpu_heap.release(c.mem.vram, c.mem.size);
     c.mem = {};
+}
+
+// The pitch range is about to change behind the colour copies (CPU access, 2D engine).
+void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0) {
+    Accel* a = d.accel;
+    if (!a) return;
+    for (size_t i = 0; i < a->cs.size(); ++i) {
+        CSurf& c = a->cs[i];
+        if (bytes && (c.key >= vram + bytes || vram >= c.key + uint64_t{c.pitch_px} * 4 * c.h)) continue;
+        unscan(d, c); // pitch writes must be what the display shows
+        c.clean = false;
+    }
 }
 
 CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px) {
@@ -519,12 +576,13 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
         }
         c = &a.cs[a.cs.size() - 1];
     }
-    if (!c->active && !fill) {
+    if (!c->active && !c->clean && !fill) {
         Pb pb(d, kCopyWords);
         if (!pb.ok()) return nullptr;
         copy2d(pb, block_of(*c), pitch_of(*c), w, h);
     }
     c->active = true;
+    c->clean = false;
     c->last_use = next_seq(d);
     return c;
 }
@@ -821,9 +879,9 @@ bool draw_hw(Device& d, const Draw& dr) {
     if (!W || !H) return false;
     for (uint32_t t = 0; t < dr.ntex; ++t)
         resolve(d, dr.tex[t].vram, uint64_t{dr.tex[t].w} * dr.tex[t].h * tex_bpp(dr.tex[t].fmt));
-    // Zeta needs a block-linear colour target; without depth an active copy stays the target to keep order.
+    // Zeta needs a block-linear colour target; without depth a current copy stays the target (order, no load).
     CSurf* cs = csurf_find(a, dst, dr.pitch_px);
-    if (cs && !cs->active) cs = nullptr;
+    if (cs && !cs->active && !cs->clean) cs = nullptr;
     if (has_z || cs) {
         if (cs && (cs->w != W || cs->h != H) && !has_z) W = cs->w, H = cs->h;
         if (!(cs = csurf_acquire(d, dst, dr.pitch_px, W, H, false))) return false;
@@ -1055,7 +1113,20 @@ bool hw_upload_tex(FbDev* self, uint32_t tex, uint32_t tex_w, uint32_t tex_h, ui
         !to_vram(d, tex, uint64_t{tex_w} * tex_h * 4, vram))
         return false;
     batch_flush(d);
+    csurf_dirty(d, vram, uint64_t{tex_w} * tex_h * 4);
     return sifc_rect(d, vram, tex_w, tex_h, x, y, w, h, px);
+}
+
+bool hw_upload_tex16(FbDev* self, uint32_t tex, uint32_t tex_w, uint32_t tex_h, uint32_t x, uint32_t y, uint32_t w,
+                     uint32_t h, const uint16_t* px) {
+    Device& d = dev(self);
+    uint64_t vram;
+    if (!w || !h || tex_w > kMaxDim || tex_h > kMaxDim || uint64_t{x} + w > tex_w || uint64_t{y} + h > tex_h ||
+        !to_vram(d, tex, uint64_t{tex_w} * tex_h * 2, vram))
+        return false;
+    batch_flush(d);
+    csurf_dirty(d, vram, uint64_t{tex_w} * tex_h * 2);
+    return sifc_rect16(d, vram, tex_w, tex_h, x, y, w, h, px);
 }
 
 // End of a gpu-srv command buffer: at most kFlushesInFlight of them queue on the GPU, so the queue stays short
@@ -1064,7 +1135,8 @@ void hw_flush(FbDev* self) {
     Device& d = dev(self);
     Accel& a = *d.accel;
     batch_flush(d);
-    resolve_colour(d);
+    // Back buffers resolve when they are flipped to; only the displayed surface must be current now.
+    resolve_colour(d, d.disp && d.disp->surf ? d.disp->surf : d.scanout_vram, d.base.fb_bytes);
     const uint32_t seq = fence_emit(d);
     push_kick(d);
     wait_seq(d, a.flush_seq[a.flush_next]);
@@ -1076,6 +1148,7 @@ void hw_wait_idle(FbDev* self) {
     Device& d = dev(self);
     batch_flush(d);
     resolve(d);
+    csurf_dirty(d); // the CPU may write any surface next
     if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
 }
 
@@ -1266,11 +1339,14 @@ bool self_test(Device& d) {
 
 // Colour copies only: scanout and gpu-srv's colour reads need the pitch surface, the depth BO is read only
 // through resolve() before CPU access, software fallbacks and overlapping 2D work.
-void resolve_colour(Device& d) {
+void resolve_colour(Device& d, uint64_t vram, uint64_t bytes) {
     Accel* a = d.accel;
     if (!a) return;
-    for (size_t i = 0; i < a->cs.size(); ++i)
-        if (a->cs[i].active) (void)resolve_one(d, a->cs[i]);
+    for (size_t i = 0; i < a->cs.size(); ++i) {
+        CSurf& c = a->cs[i];
+        if (c.active && (!bytes || (c.key < vram + bytes && vram < c.key + uint64_t{c.pitch_px} * 4 * c.h)))
+            (void)resolve_one(d, c);
+    }
 }
 
 void resolve(Device& d, uint64_t vram, uint64_t bytes) {
@@ -1374,6 +1450,14 @@ void resolve_surf(Device& d, uint32_t off, uint32_t pitch_px, uint32_t y, uint32
     else resolve(d);
 }
 
+// As resolve_surf, for a pitch range the 2D engine writes next.
+void write_surf(Device& d, uint32_t off, uint32_t pitch_px, uint32_t y, uint32_t h) {
+    uint64_t vram, bytes;
+    resolve_surf(d, off, pitch_px, y, h);
+    if (surf_range(d, off, pitch_px, y, h, vram, bytes)) csurf_dirty(d, vram, bytes);
+    else csurf_dirty(d);
+}
+
 // Solid fill of the block-linear colour copy, ordered against 3D work.
 bool fill_block(Device& d, CSurf& c, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     Pb pb(d, 30);
@@ -1401,14 +1485,14 @@ bool fill_2d(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t 
                 return true;
         }
     }
-    resolve_surf(d, dst, pitch_px, y, h);
+    write_surf(d, dst, pitch_px, y, h);
     return d.accel->fill_2d(self, dst, pitch_px, x, y, w, h, rgb);
 }
 
 bool blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint32_t dx, uint32_t dy, uint32_t sx,
              uint32_t sy, uint32_t w, uint32_t h) {
     Device& d = dev(self);
-    resolve_surf(d, dst, pitch_px, dy, h);
+    write_surf(d, dst, pitch_px, dy, h);
     resolve_surf(d, src, pitch_px, sy, h);
     return d.accel->blit_2d(self, dst, src, pitch_px, dx, dy, sx, sy, w, h);
 }
@@ -1416,14 +1500,95 @@ bool blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint32_
 bool mono_2d(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
              uint32_t fg, uint32_t bg, const uint8_t* bits, size_t len) {
     Device& d = dev(self);
-    resolve_surf(d, dst, pitch_px, y, h);
+    write_surf(d, dst, pitch_px, y, h);
     return d.accel->mono_2d(self, dst, pitch_px, x, y, w, h, fg, bg, bits, len);
+}
+
+// 2D formats of the texture formats (ARGB8888, RGB565, ARGB4444, ARGB1555); the 2D engine has no 4444.
+bool tex_fmt2d(uint8_t tex_fmt, uint32_t& fmt, uint32_t& bpp) {
+    static constexpr uint32_t kFmt[4] = {kFmtBgra8, 0xe8, 0, 0xe9}; // B5G6R5, BGR5_A1
+    if (tex_fmt > 3 || !kFmt[tex_fmt]) return false;
+    fmt = kFmt[tex_fmt], bpp = tex_fmt ? 2 : 4;
+    return true;
+}
+
+// Colour rect into a texture with format conversion, one blit per row so flip_y needs no negative step.
+bool hw_tex_copy(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t dst_h, uint8_t tex_fmt, uint32_t dx,
+                 uint32_t dy, uint32_t src_off, uint32_t src_pitch_px, uint32_t src_h, uint32_t sx, uint32_t sy,
+                 uint32_t w, uint32_t h, bool flip_y) {
+    Device& d = dev(self);
+    uint32_t fmt, bpp;
+    uint64_t dv, sv;
+    if (!w || !h || !tex_fmt2d(tex_fmt, fmt, bpp) || dst_pitch_px > kMaxDim || dst_h > kMaxDim ||
+        src_pitch_px > kMaxDim || src_h > kMaxDim || !rect_ok(dst_pitch_px, dx, dy, w, h) ||
+        uint64_t{dy} + h > dst_h || !rect_ok(src_pitch_px, sx, sy, w, h) || uint64_t{sy} + h > src_h ||
+        !to_vram(d, dst_off, uint64_t{dst_pitch_px} * dst_h * bpp, dv) ||
+        !to_vram(d, src_off, uint64_t{src_pitch_px} * src_h * 4, sv))
+        return false;
+    batch_flush(d);
+    csurf_dirty(d, dv, uint64_t{dst_pitch_px} * dst_h * bpp);
+    // A current block-linear colour copy is the up to date source; the pitch surface otherwise.
+    CSurf* c = csurf_find(*d.accel, sv, src_pitch_px);
+    const Surf2d src = c && c->active ? block_of(*c) : Surf2d{kVmBase + sv, src_pitch_px * 4, src_pitch_px, src_h, false};
+    const Surf2d dst{kVmBase + dv, dst_pitch_px * bpp, dst_pitch_px, dst_h, false, fmt};
+    constexpr uint32_t kRowsPerPb = 64;
+    for (uint32_t r0 = 0; r0 < h; r0 += kRowsPerPb) {
+        const uint32_t n = h - r0 < kRowsPerPb ? h - r0 : kRowsPerPb;
+        Pb pb(d, 40 + n * 9);
+        if (!pb.ok()) return false;
+        pb.mthd(k3d, mSerialize, 0);
+        surf2d(pb, k2dDstFormat, dst);
+        surf2d(pb, k2dDstFormat + 0x30, src);
+        pb.mthd(k2d, mSerialize, 0);
+        pb.mthd(k2d, 0x088c, 0); // BLIT_CONTROL: point sampling
+        pb.mthd(k2d, 0x08b0 + 0x10, 0, 1, 0, 1, 0); // BLIT_DU_DX, BLIT_DV_DY: 1.0, SRC_X_FRACT
+        for (uint32_t r = r0; r < r0 + n; ++r) {
+            pb.mthd(k2d, 0x08b0, dx, dy + r, w, 1);
+            pb.mthd(k2d, 0x08b0 + 0x24, sx, 0, sy + (flip_y ? h - 1 - r : r)); // SRC_X_INT, SRC_Y_FRACT, SRC_Y_INT
+        }
+        pb.mthd(k2d, mSerialize, 0);
+        pb.mthd(k3d, mSerialize, 0);
+    }
+    if (c) c->last_use = next_seq(d);
+    return true;
+}
+
+// Half-size mip level: an exact 2:1 bilinear blit with centre origin averages each 2x2 block.
+bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t w, uint32_t h, uint8_t tex_fmt) {
+    Device& d = dev(self);
+    uint32_t fmt, bpp;
+    uint64_t dv, sv;
+    const uint32_t dw = w > 1 ? w / 2 : 1, dh = h > 1 ? h / 2 : 1;
+    if (w < 2 || h < 2 || w > kMaxDim || h > kMaxDim || !tex_fmt2d(tex_fmt, fmt, bpp) ||
+        !to_vram(d, dst_off, uint64_t{dw} * dh * bpp, dv) || !to_vram(d, src_off, uint64_t{w} * h * bpp, sv))
+        return false;
+    batch_flush(d);
+    csurf_dirty(d, dv, uint64_t{dw} * dh * bpp);
+    Pb pb(d, 41);
+    if (!pb.ok()) return false;
+    pb.mthd(k3d, mSerialize, 0);
+    surf2d(pb, k2dDstFormat, {kVmBase + dv, dw * bpp, dw, dh, false, fmt});
+    surf2d(pb, k2dDstFormat + 0x30, {kVmBase + sv, w * bpp, w, h, false, fmt});
+    pb.mthd(k2d, mSerialize, 0);
+    pb.mthd(k2d, 0x088c, 0x10); // BLIT_CONTROL: bilinear, centre origin
+    pb.mthd(k2d, 0x08b0, 0, 0, dw, dh, 0, w / dw, 0, h / dh, 0, 0, 0, 0);
+    pb.mthd(k2d, mSerialize, 0);
+    pb.mthd(k3d, mSerialize, 0);
+    return true;
 }
 
 bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
     batch_flush(d);
-    resolve_colour(d);
+    uint64_t sv;
+    if (!to_vram(d, off, d.base.fb_bytes, sv)) return false;
+    // A current colour copy is scanned out as it is once its rendering is done, sparing the resolve.
+    CSurf* c = csurf_find(*d.accel, sv, d.base.pitch / 4);
+    if (c && (c->active || c->clean) && c->w >= d.base.width && c->h >= d.base.height) {
+        wait_seq(d, c->last_use);
+        if (nv::disp_flip(d, c->mem.vram, (c->w + 15) / 16, vsync)) return true;
+    }
+    resolve_colour(d, sv, d.base.fb_bytes);
     return d.accel->set_scanout(self, off, vsync);
 }
 
@@ -1441,6 +1606,7 @@ void accel3d_lost(Device& d) {
     if (d.accel) {
         Accel& a = *d.accel;
         a.batch.clear();
+        if (d.disp && d.disp->blocks) (void)nv::disp_flip(d, d.scanout_vram, 0, false); // colour copies go away
         for (size_t i = 0; i < a.cs.size(); ++i) d.gpu_heap.release(a.cs[i].mem.vram, a.cs[i].mem.size);
         a.cs.clear(); // unresolved 3D rendering is lost with the channel
         if (b.hw_fill_rect == fill_2d) b.hw_fill_rect = a.fill_2d;
@@ -1452,6 +1618,9 @@ void accel3d_lost(Device& d) {
     b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = false;
     b.hw_flush = nullptr;
     b.hw_upload_tex = nullptr;
+    b.hw_upload_tex16 = nullptr;
+    b.hw_tex_copy = nullptr;
+    b.hw_tex_downsample = nullptr;
     b.hw_clear_z16 = nullptr;
     b.hw_clear_z24s8 = nullptr;
     b.hw_draw_gouraud_tri = nullptr;
@@ -1488,6 +1657,9 @@ void accel3d_hook(Device& d) {
     b.hw_flush = hw_flush;
     b.hw_wait_idle = hw_wait_idle;
     b.hw_upload_tex = hw_upload_tex;
+    b.hw_upload_tex16 = hw_upload_tex16;
+    b.hw_tex_copy = hw_tex_copy;
+    b.hw_tex_downsample = hw_tex_downsample;
     b.hw_clear_z24s8 = hw_clear_z24s8;
     b.hw_draw_gouraud_tri = hw_draw_gouraud_tri;
     b.hw_draw_tex_tris_f = hw_draw_tex_tris_f;

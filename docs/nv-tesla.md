@@ -180,10 +180,16 @@ GEM blit and page flip).
 `[nv-tesla] ok G86, 2d, mono, 3d, display`. `fbtest` passes; `gldemo --once` renders with `hw3d=1`;
 `glgears --verify` passes with `hw3d=1` (mismatches 15/11/15 within tolerance); `glgears 1000` at
 1920x1200, double-buffered: 23.07 ms/frame (43.3 fps) with depth copies loaded and stored per command
-buffer; 9.03 ms/frame (110.7 fps) once only the colour copy resolves at the command buffer end, against
+buffer; 9.03 ms/frame (110.7 fps) once only the colour copy resolves at the command buffer end; 6.63 ms/frame
+(150.7 fps) with block-linear scanout of the colour copy (`glgears 600`, `verify=PASS`), against
 680 ms/frame in software
 (`glgears --once`, `hw3d=0`). `glgears --once` reports 0 ms for its single frame (submission only, below
 the clock resolution).
+
+**Quake, 2026-12-15:** TyrQuake GL (`tyr-glquake -nosound -mem 48 +timedemo demo1`) at 1920x1200 on the same
+machine: about 7 fps at the start, 30.9 fps after the warp copies, 52.3 fps after clean colour copies and
+resolving only the displayed surface, 109.0 fps with block-linear scanout (`+vid_vsync 0 +vid_restart`) and
+59.7 fps with the default vsync. The steps and what each one removed are in BUGS.md.
 
 | Step | Result |
 |---|---|

@@ -241,10 +241,26 @@ Part S below.
 
 ## 11. UNVERIFIED and open items
 
-- A command buffer that draws with depth ends with one full-surface colour copy (block-linear to pitch).
-  Command buffer ends and flips resolve only colour copies (`resolve_colour`). Zeta stays resident until
-  `resolve()` covers its BO: a software fallback, 2D work or a CPU read. 2D fills on a target with a current
-  (or fully overwritten) colour copy draw into the copy (`fill_block`), so a frame's clear costs no load.
+- Colour copies have three states: `active` (newer than the pitch target), `clean` (equal to it after a
+  resolve, reused without a load) and stale. `hw_wait_idle` (CPU access) and 2D or SIFC writes into a pitch
+  range (`csurf_dirty`) make overlapping copies stale. A command buffer end resolves only the copy of the
+  displayed surface (`Disp::surf`); back buffers stay in their copies. Zeta stays resident until `resolve()`
+  covers its BO. 2D fills on a target with a current (or fully overwritten) colour copy draw into the copy
+  (`fill_block`). Colour-only draws keep drawing into a clean copy.
+- Flips scan out a current colour copy directly: `nv::disp_flip` with HEAD_SET_STORAGE BLOCKLINEAR, one GOB
+  high, the pitch in 64-byte GOBs, and HEAD_SET_PARAMS KIND 0x70 plus a kind-0x70 ISO context DMA, as nouveau
+  does on G84-GT21x (wndw.c ctxdma, head507d.c). 507d is excluded because its cursor shares the ISO DMA. The
+  flip waits for the copy's last fence; a CPU or 2D write into the target (`unscan`), a released copy or a
+  lost channel moves the display back to the resolved pitch surface. MEASURED on the G86: no EVO errors and
+  Quake timedemo 67.7 to 109 fps. UNVERIFIED: the picture was not inspected on the monitor in this
+  session; the flip waits on the CPU instead of being ordered on the GPU (a semaphore-gated base channel flip
+  would remove the stall).
+- Texture copies (`hw_tex_copy`, one 2D blit per row so GL row order needs no negative step) convert BGRA8
+  to B5G6R5 or BGR5_A1 in the 2D engine (Mesa NV50_ENG2D_SUPPORTED_FORMATS); ARGB4444 is not a 2D format and
+  stays in software. Mip levels (`hw_tex_downsample`) are 2:1 bilinear blits with centre origin, which
+  average each 2x2 block. The TIC is TWO_D_NO_MIPMAP, so the hardware samples level 0 only.
+- 16-bit texel uploads use SIFC with R16_UNORM (0xee) on both sides, two texels per word with the first in
+  bits 15:0; odd widths go one row per transfer.
 - Compression (ZETA_COMP_ENABLE, storage type 0x128) and ZCULL are not used.
 - GT200/GT215/MCP7x/MCP89: only the class numbers differ in this driver; not tested.
 - M2MF 0x5039 is bound but unused. MEASURED: a sequence of 4-byte `copy_linear` operations (TR:338-380 method

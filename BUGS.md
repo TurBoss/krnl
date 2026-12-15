@@ -502,14 +502,26 @@ GPU memory corruption equals physical memory access.
 - Standalone `virtio-gpu/main.cc` is a stub that resets the device and reports `hw=1`.
 - TGSI register index unbounded in `common/gpu_util.h:163-166`.
 - `kTexUpload` command limited to 65529 texels by the u16 `words` field.
+- Quake on nv-tesla (2026-12-15): fixed the per-frame CPU readback of warp textures. libGL now sends
+  `glCopyTexSubImage2D` (level 0) as `kTexCopy` and `glGenerateMipmap`/GL_GENERATE_MIPMAP as `kTexGenMips`;
+  the GLSL pipe copy of such textures refreshes lazily when a program samples it. Clipped triangles go
+  through the float warp path (clip-space Sutherland-Hodgman) instead of per-triangle software draws with a
+  sync each. libc `fread` buffers 4K to 64K per stream; unbuffered small reads over NFS took 25-50 ms each.
+  Pipe BOs stay in system memory for drivers without `pipe_draw`, so pipe texture writes need no GPU sync.
+- NFS round trips on TWO take 25-50 ms each: nfs-srv yields and then sleeps 2 ms with timer-tick
+  granularity, and net-srv falls back to 10-20 ms waits because the onboard NIC raises few IRQ wakeups. Open.
+- `scripts/test.sh` fails on main as well (checked 2026-12-15): x86 `ls` multi-file output, ppc `fb_gfx`
+  (no framebuffer geometry), bochs-vbe `fb_gfx` `term=FAIL`; `vkdemo_test` reports 3 unexpected results.
 - NVIDIA Tesla (`nv-tesla`, 2026-12-14, display and 2D verified on a G86, `docs/nv-tesla.md` §8): a failed acceleration bring-up leaves
   PFIFO, the channel and PGRAPH as far as they got (no teardown, `fifo.cc`/`gr.cc`); errors are only
   read on a fence timeout, without interrupt handling or channel recovery, so one bad submission
   disables acceleration until gpu-srv restarts. The 2D notifier DMA is the VM ctxdma (*unverified*).
   Cold display start needs a monitor EDID (no DAC load detection). IGP (MCP7x/MCP89) stolen-memory
   PTEs are only covered by the host simulator.
-  3D (2026-12-15): a command buffer that draws with depth ends with one full-surface colour copy back to
-  the pitch target (zeta stays resident until a software path or 2D work needs the BO); Z16 depth BOs that clients create stay in software; M2MF copies took a VM fault and are
+  3D (2026-12-15): flips scan out the block-linear colour copy, and only the displayed surface resolves at a
+  command buffer end (zeta stays resident until a software path or 2D work needs the BO). The flip waits
+  for the frame's fence on the CPU (no GPU-ordered flip). The block-linear picture is not yet confirmed on
+  the monitor. Z16 depth BOs that clients create stay in software; M2MF copies took a VM fault and are
   unused; the programmable tier is software only. Code generator items marked UNVERIFIED in
   `docs/nv-tesla-3d.md` Part S (exit/join flags, quadop operand order, min/max NaN) have only the
   fixed-function programs as hardware coverage.
