@@ -502,8 +502,8 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             return err_node(at);
         }
     } else {
-        const Node& b = sh.nodes[base];
-        if (bt.array < 0 && !(b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kTexCoord)) {
+        // Also gl_TexCoord: a variable index needs a sized redeclaration (GLSL 1.10 section 7.6)
+        if (bt.array < 0) {
             error_n(idx, "implicitly sized array indexed with a non-constant expression");
             return err_node(at);
         }
