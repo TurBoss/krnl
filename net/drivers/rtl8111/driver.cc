@@ -119,6 +119,18 @@ inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
     nic_mb();
 }
 
+inline void rtl_clflush_range(uintptr_t va, size_t len) {
+#if defined(__x86_64__)
+    for (size_t off = 0; off < len; off += 64u) {
+        asm volatile("clflush (%0)" :: "r"(va + off) : "memory");
+    }
+    asm volatile("mfence" ::: "memory");
+#else
+    (void)va;
+    (void)len;
+#endif
+}
+
 uint32_t rtl_eri_read(uintptr_t mmio, uint32_t addr) {
     w32(mmio, kRegEriAr, 0x0000F000u | (addr & 0xFFFu));
     for (uint32_t i = 0; i < 10000u; ++i) {
@@ -254,12 +266,15 @@ bool rtl8111_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* 
         }
         plen -= 4u; // Strip 4-byte Ethernet FCS
         if (plen > kRxBufStride - 4u) plen = kRxBufStride - 4u;
-        *frame_out = reinterpret_cast<const volatile uint8_t*>(d->pkt_va + static_cast<uintptr_t>(idx) * kRxBufStride);
+        const uintptr_t buf_va = d->pkt_va + static_cast<uintptr_t>(idx) * kRxBufStride;
+        rtl_clflush_range(buf_va, plen);
+        *frame_out = reinterpret_cast<const volatile uint8_t*>(buf_va);
         *len_out   = plen;
         *token_out = idx;
         if (idx == 1u && d->base.diag_rxd1_o1 == 0u) {
             d->base.diag_rxd1_o1 = o1;
             d->base.diag_rxd1_o2 = abi::le32_to_cpu(rxd[idx].opts2);
+            d->base.diag_pkt_pa_lo = static_cast<uint32_t>(abi::le64_to_cpu(rxd[idx].addr) & 0xFFFFFFFFULL);
         }
         ++d->base.diag_rx_ok;
         return true;
@@ -272,6 +287,7 @@ void rtl8111_rx_repost(NicDev* self, uint32_t token) {
     if (token >= d->rx_ring_size) return;
     auto* rxd = reinterpret_cast<volatile RtlDesc*>(d->rxq_va);
     const uint32_t eor = (token + 1u == d->rx_ring_size) ? kDescEor : 0u;
+    rtl_clflush_range(d->pkt_va + static_cast<uintptr_t>(token) * kRxBufStride, kRxBufStride);
     rxd[token].addr  = abi::cpu_to_le64(d->pkt_pa + static_cast<uint64_t>(token) * kRxBufStride);
     rxd[token].opts2 = 0u;
     nic_mb();
@@ -381,6 +397,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         txd[i].opts2 = 0u;
         txd[i].addr  = 0u;
     }
+    rtl_clflush_range(d.pkt_va, static_cast<size_t>(d.rx_ring_size) * kRxBufStride);
     for (uint32_t i = 0; i < d.rx_ring_size; ++i) {
         const uint32_t eor = (i + 1u == d.rx_ring_size) ? kDescEor : 0u;
         rxd[i].addr  = abi::cpu_to_le64(d.pkt_pa + static_cast<uint64_t>(i) * kRxBufStride);
