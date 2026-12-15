@@ -24,6 +24,9 @@ struct Val {
     uint32_t samp = kNone;
     uint32_t dyn = kNone; // register holding a dynamic vector component index (.x)
     uint8_t dyn_n = 0;
+    uint32_t samp_dyn = kNone; // register (.samp_dyn_comp) indexing a sampler array of samp_n units from samp
+    uint8_t samp_dyn_comp = 0;
+    uint32_t samp_n = 0;
 };
 
 struct FnCtx {
@@ -414,6 +417,12 @@ struct Lower {
             return;
         }
         const Type e = t.arr() ? t.elem() : t.col();
+        if (t.arr() && e.base == Base::kSampler && v.samp != kNone && t.array > 0) {
+            // The texture call selects among the array's units
+            v.samp_dyn = i.index, v.samp_dyn_comp = swz_comp(i.swz, 0), v.samp_n = static_cast<uint32_t>(t.array);
+            v.t = e;
+            return;
+        }
         if (v.file == File::kImm || v.file == File::kInput || v.file == File::kOutput || v.neg || v.abs)
             v = materialize(v);
         if (v.file == File::kTemp) declare_array(v.index);
@@ -436,6 +445,18 @@ struct Lower {
             if (v.cv != kNone) v.cv += comps(sh, mt);
         }
         v.t = sh.members[st.first + mi].type;
+    }
+    // Out and inout arguments are lvalues evaluated once, before the call (GLSL 1.20 section 6.1.1):
+    // dynamic indices are copied so the callee changing the index variable does not move the copy-out.
+    Val pinned(Val v) {
+        auto copy_index = [&](uint32_t reg, uint8_t c) {
+            const Val r = tmp(mk(Base::kInt));
+            emit(Op::kMov, dst(r, 0, 1), src(Val{.t = mk(Base::kInt), .file = File::kTemp, .swz = swz_rep(c), .index = reg}));
+            return r.index;
+        };
+        if (v.rel != kNoRel) v.rel = copy_index(v.rel, v.rel_comp), v.rel_comp = 0;
+        if (v.dyn != kNone) v.dyn = copy_index(v.dyn, 0);
+        return v;
     }
     Val ref(uint32_t id) {
         const Node n = sh.nodes[id];
@@ -503,22 +524,8 @@ struct Lower {
 
 uint32_t list_at(const Shader& sh, const Node& n, uint32_t i) { return sh.lists[n.b + i]; }
 
-bool Lower::pure(uint32_t id) const {
-    if (id == kNone) return true;
-    const Node& n = sh.nodes[id];
-    switch (n.kind) {
-    case NK::kConst: case NK::kVar: return true;
-    case NK::kAssign: case NK::kCall: return false;
-    case NK::kUnary: return n.op != kPreInc && n.op != kPreDec && n.op != kPostInc && n.op != kPostDec && pure(n.a);
-    case NK::kIndex: return pure(n.a) && pure(n.b);
-    case NK::kField: case NK::kSwizzle: return pure(n.a);
-    case NK::kIntrin: case NK::kCtor:
-        for (uint32_t i = 0; i < n.c; ++i)
-            if (!pure(list_at(sh, n, i))) return false;
-        return true;
-    default: return pure(n.a) && pure(n.b) && pure(n.c);
-    }
-}
+bool Lower::pure(uint32_t id) const { return pure_expr(sh, id); }
+
 
 bool Lower::reads_writable_global(uint32_t id) const {
     if (id == kNone) return false;
@@ -782,6 +789,18 @@ Val Lower::texture(In in, const Val& sv, const Val& c0, const Val* extra) {
         fail("sampler not bound");
         return c0;
     }
+    if (sv.samp_dyn != kNone) {
+        // Dynamically indexed sampler array: fetch from every unit, keep the one the index names
+        const Val idx{.t = mk(Base::kInt), .file = File::kTemp, .swz = swz_rep(sv.samp_dyn_comp), .index = sv.samp_dyn};
+        Val one = sv;
+        one.samp_dyn = kNone;
+        Val r = texture(in, one, c0, extra);
+        for (uint32_t k = 1; k < sv.samp_n; ++k) {
+            one.samp = sv.samp + k;
+            r = sel(alu(Op::kIEq, mk(Base::kBool), idx, iimm(static_cast<int32_t>(k))), texture(in, one, c0, extra), r);
+        }
+        return r;
+    }
     const Samp sk = sv.t.samp;
     const TexTarget tt = samp_target(sk);
     const uint8_t unit = static_cast<uint8_t>(sv.samp);
@@ -844,7 +863,12 @@ Val Lower::intrin(const Node& n) {
     case In::kCos: return f1(Op::kCos, a[0]);
     case In::kTan: return f2(Op::kDiv, f1(Op::kSin, a[0]), f1(Op::kCos, a[0]));
     case In::kAcos: return acos_(a[0]);
-    case In::kAsin: return f2(Op::kAdd, neg(acos_(a[0])), fimm(kPi / 2));
+    case In::kAsin: {
+        // Odd symmetry keeps asin(0) exactly 0
+        Val ax = a[0];
+        ax.abs = true, ax.neg = false;
+        return f2(Op::kMul, f2(Op::kAdd, neg(acos_(ax)), fimm(kPi / 2)), f1(Op::kSign, a[0]));
+    }
     case In::kAtan: {
         Val ax = a[0];
         ax.abs = true, ax.neg = false;
@@ -1013,7 +1037,7 @@ Val Lower::call(const Node& n) {
         const uint32_t ps = sh.lists[fn.params + i];
         const Qual q = sh.syms[ps].qual;
         const uint32_t an = list_at(sh, n, i);
-        av.push(q == Qual::kOut || q == Qual::kInout ? ref(an) : expr(an));
+        av.push(q == Qual::kOut || q == Qual::kInout ? pinned(ref(an)) : expr(an));
     }
     for (uint32_t i = 0; i < n.c; ++i) {
         const uint32_t ps = sh.lists[fn.params + i];
@@ -1555,6 +1579,24 @@ void collect_uses(const Shader& sh, Vec<Use>& uses, Vec<uint8_t>& fn_used) {
 bool lower_shader(const LowerIn& in, Module& m) {
     Lower l(*in.sh, m);
     return l.run(in);
+}
+
+bool pure_expr(const Shader& sh, uint32_t id) {
+    if (id == kNone) return true;
+    const Node& n = sh.nodes[id];
+    auto pure = [&](uint32_t c) { return pure_expr(sh, c); };
+    switch (n.kind) {
+    case NK::kConst: case NK::kVar: return true;
+    case NK::kAssign: case NK::kCall: return false;
+    case NK::kUnary: return n.op != kPreInc && n.op != kPreDec && n.op != kPostInc && n.op != kPostDec && pure(n.a);
+    case NK::kIndex: return pure(n.a) && pure(n.b);
+    case NK::kField: case NK::kSwizzle: return pure(n.a);
+    case NK::kIntrin: case NK::kCtor:
+        for (uint32_t i = 0; i < n.c; ++i)
+            if (!pure(list_at(sh, n, i))) return false;
+        return true;
+    default: return pure(n.a) && pure(n.b) && pure(n.c);
+    }
 }
 
 bool fold_node(Shader& sh, uint32_t id) {

@@ -95,6 +95,9 @@ struct Tri {
     float offset;
     float px, py, psize;
     const Rect32* rect;
+    float lx, ly;       // line start (window) and stipple counter there
+    uint32_t lcount;
+    bool ymajor;
 };
 
 struct Rt;
@@ -107,6 +110,7 @@ struct Rt {
     float bc[4];
     bool full;
     uint8_t wmask[16];
+    RtFn store; // logic op: packs the fragment colour before combining it with the framebuffer bits
 };
 
 struct Ds;
@@ -265,6 +269,44 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* const px[4]
     }
 }
 
+inline uint8_t logic_op(abi::PipeLogicOp op, uint8_t s, uint8_t d) {
+    using L = abi::PipeLogicOp;
+    switch (op) {
+    case L::kClear: return 0;
+    case L::kAnd: return s & d;
+    case L::kAndReverse: return s & ~d;
+    case L::kAndInverted: return ~s & d;
+    case L::kNoop: return d;
+    case L::kXor: return s ^ d;
+    case L::kOr: return s | d;
+    case L::kNor: return ~(s | d);
+    case L::kEquiv: return ~(s ^ d);
+    case L::kInvert: return ~d;
+    case L::kOrReverse: return s | ~d;
+    case L::kCopyInverted: return ~s;
+    case L::kOrInverted: return ~s | d;
+    case L::kNand: return ~(s & d);
+    case L::kSet: return 0xff;
+    default: return s;
+    }
+}
+
+// Logic op on normalized targets: bitwise on the packed values, then the write mask (GL 2.1 section 4.1.10)
+void rt_logic(const Rt& rt, uint8_t* const px[4], const ip::Reg& col, uint32_t mask) {
+    uint8_t src[4][16];
+    uint8_t* const sp[4] = {src[0], src[1], src[2], src[3]};
+    Rt full = rt;
+    full.full = true;
+    rt.store(full, sp, col, mask);
+    for (uint32_t l = 0; l < 4; ++l) {
+        if (!(mask >> l & 1)) continue;
+        for (uint32_t i = 0; i < rt.bpp; ++i) {
+            const uint8_t d = px[l][i], o = logic_op(rt.blend.logic_op, src[l][i], d);
+            px[l][i] = static_cast<uint8_t>((d & ~rt.wmask[i]) | (o & rt.wmask[i]));
+        }
+    }
+}
+
 bool select_rt(PipeFmt fmt, bool blend, RtFn& fn, bool& unorm) {
     switch (fmt) {
 #define SW_RT_FMT(x)                                                                                                   \
@@ -386,7 +428,7 @@ struct Ctx {
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
 
-    uint32_t an = 0, instance = 0;
+    uint32_t an = 0, instance = 0, stip = 0; // stip: line stipple counter of the current primitive
     int32_t aa = -1, ab = -1, af = -1;
 
     ~Ctx() {
@@ -484,6 +526,10 @@ bool Ctx::setup_targets() {
         for (int k = 0; k < 16; ++k) used |= r.wmask[k] != 0, full &= r.wmask[k] == all[k];
         bool unorm = false;
         if (out == kNone || !used || !select_rt(sf.fmt, b.enable, r.quad, unorm)) continue;
+        if (b.logic && unorm) {
+            select_rt(sf.fmt, false, r.store, unorm);
+            r.quad = rt_logic;
+        }
         r.base = mem_at(vram, sf.mem.vram), r.pitch = sf.pitch, r.bpp = bpp, r.out = out, r.blend = b, r.full = full;
         for (int k = 0; k < 4; ++k) r.bc[k] = unorm ? fm::clamp(s.blend_color[k], 0.0f, 1.0f) : s.blend_color[k];
         ++nrt;
@@ -501,10 +547,11 @@ bool Ctx::setup_targets() {
             ds.face[0] = s.ds.front, ds.face[1] = s.ds.back;
             ds.quad = select_ds(s.zs.fmt);
             ds_on = ds.test || ds.stencil;
-            zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 1.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 1.0f / 16777216.0f : 0.0f;
+            // Two unorm steps: one step at z >= 0.5 can round to the same stored value (rounded conversion)
+            zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;
         }
     }
-    if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float) zres = zres ? zres : 1.0f / 16777216.0f;
+    if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float) zres = zres ? zres : 2.0f / 16777216.0f;
     return any && (nrt || ds_on);
 }
 
@@ -529,8 +576,10 @@ bool Ctx::setup_link() {
             else if (io.sem == Sem::kFrontFace) in.kind = kFsFrontFace;
             else if (io.sem == Sem::kPointCoord) in.kind = kFsPointCoord;
             else if (vs_find(io.sem, io.index) != kNone) {
-                const uint32_t g = io.interp == Interp::kFlat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
-                const bool two = io.sem == Sem::kColor && vs_find(Sem::kBackColor, io.index) != kNone;
+                const bool flat = io.interp == Interp::kFlat || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
+                const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
+                const bool two = io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsTwoSide) &&
+                                 vs_find(Sem::kBackColor, io.index) != kNone;
                 in.kind = g == 2 ? kFsFlat : kFsVary;
                 if (pass == 0) {
                     cnt[g] += two ? 8 : 4;
@@ -565,6 +614,7 @@ bool Ctx::setup_link() {
             }
         } else {
             const bool back = io.sem == Sem::kBackColor;
+            if (back && !(s.rs.flags & abi::kPipeRsTwoSide)) continue;
             for (const FsIn& in : fins) {
                 if (in.kind != kFsVary && in.kind != kFsFlat) continue;
                 const shader::Io& fio = ip::input(fsp, in.reg);
@@ -779,14 +829,14 @@ void Ctx::shade(const int32_t* slots, const uint32_t* vids, uint32_t n) {
 
 void Ctx::restart() {
     if (draw.prim == PipePrim::kLineLoop && an >= 2) line_prim(ab, af);
-    an = 0, aa = ab = af = -1;
+    an = 0, aa = ab = af = -1, stip = 0;
 }
 
 void Ctx::put(int32_t s) {
     switch (draw.prim) {
     case PipePrim::kPoints: point_prim(s); break;
     case PipePrim::kLines:
-        if (an & 1) line_prim(ab, s);
+        if (an & 1) stip = 0, line_prim(ab, s);
         break;
     case PipePrim::kLineStrip:
         if (an) line_prim(ab, s);
@@ -1057,6 +1107,7 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
             raster(t);
         }
     } else if (mode == PipePolyMode::kLine) {
+        stip = 0;
         for (uint32_t i = 0; i < n; ++i)
             if (fl[i] & 1) line(pv[i], pv[(i + 1) % n], front, offset, flat);
     } else {
@@ -1075,13 +1126,18 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     const Vtx* ends[4] = {a, b, b, a};
     const float sgn[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
     int32_t X[4], Y[4];
+    // Ends one sub-pixel back along the major axis: the start column is in and the end column out in every
+    // direction (diamond exit at pixel centres), independent of the edge fill rule
+    const int32_t bx = ox == 0.0f ? (dx > 0.0f ? 1 : -1) : 0, by = ox == 0.0f ? 0 : (dy > 0.0f ? 1 : -1);
     for (int k = 0; k < 4; ++k) {
-        X[k] = fm::iround(fm::clamp(ends[k]->win[0] + sgn[k] * ox, -kCoordClamp, kCoordClamp) * kSub);
-        Y[k] = fm::iround(fm::clamp(ends[k]->win[1] + sgn[k] * oy, -kCoordClamp, kCoordClamp) * kSub);
+        X[k] = fm::iround(fm::clamp(ends[k]->win[0] + sgn[k] * ox, -kCoordClamp, kCoordClamp) * kSub) - bx;
+        Y[k] = fm::iround(fm::clamp(ends[k]->win[1] + sgn[k] * oy, -kCoordClamp, kCoordClamp) * kSub) - by;
     }
     Tri t;
     t.flat = flat, t.front = front, t.kind = kPrimLine, t.offset = offset, t.rect = &r_line;
     t.px = t.py = t.psize = 0.0f;
+    t.lx = a->win[0], t.ly = a->win[1], t.lcount = stip, t.ymajor = ox != 0.0f;
+    stip += static_cast<uint32_t>(fm::iround(fm::fabs(t.ymajor ? dy : dx)));
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
         for (int k = 0; k < 3; ++k) {
@@ -1210,6 +1266,22 @@ void Ctx::raster(Tri& t) {
 }
 
 void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, const float* b1, const float* b2) {
+    // Stipples (GL 2.1 sections 3.4.2, 3.5.6): the line counter counts fragments along the major axis
+    const pipe::Raster& rs = st->rs;
+    if (t.kind == kPrimLine && (rs.flags & abi::kPipeRsLineStipple)) {
+        for (uint32_t l = 0; l < 4; ++l) {
+            const float c = t.ymajor ? static_cast<float>(qy + int32_t(l >> 1)) + 0.5f - t.ly
+                                     : static_cast<float>(qx + int32_t(l & 1)) + 0.5f - t.lx;
+            const uint32_t i = t.lcount + static_cast<uint32_t>(fm::floor(fm::fabs(c)));
+            if (!(rs.line_pattern >> ((i / rs.line_factor) & 15) & 1)) cov &= ~(1u << l);
+        }
+    } else if (t.kind == kPrimTri && (rs.flags & abi::kPipeRsPolyStipple)) {
+        for (uint32_t l = 0; l < 4; ++l) {
+            const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1), gy = fc_lower ? fbh - 1 - y : y;
+            if (!(rs.poly_stipple[gy & 31] >> (31 - (x & 31)) & 1)) cov &= ~(1u << l);
+        }
+    }
+    if (!cov) return;
     float z[4];
     for (uint32_t l = 0; l < 4; ++l) z[l] = fm::clamp(s.z0 + b1[l] * s.dz1 + b2[l] * s.dz2, zlo, zhi);
     uint8_t* zp[4] = {};
@@ -1435,6 +1507,111 @@ bool sw_pipe_blit(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, c
                 texel(sx < xmax ? sx : xmax, sy < ymax ? sy : ymax, c);
             }
             pack_any(dst.fmt, c, row + uint64_t{dr.x + x} * dbpp);
+        }
+    }
+    return true;
+}
+
+namespace {
+
+// Source coordinate of destination pixel centre p along one axis of a blit (doubles keep INT_MAX edges exact).
+struct BlitAxis {
+    double d0, scale, s0;
+    BlitAxis(int32_t dst0, int32_t dst1, int32_t src0, int32_t src1)
+        : d0(dst0), scale(double(int64_t{src1} - src0) / double(int64_t{dst1} - dst0)), s0(src0) {}
+    double at(int32_t p) const { return s0 + (p + 0.5 - d0) * scale; }
+};
+
+int64_t floor_i64(double v) {
+    const int64_t i = static_cast<int64_t>(v);
+    return static_cast<double>(i) > v ? i - 1 : i;
+}
+
+// Destination pixel range covered by an edge pair, clipped to [lo, hi).
+bool blit_span(int32_t a, int32_t b, uint32_t lo, uint32_t n, int32_t dim, int32_t& p0, int32_t& p1) {
+    int64_t x0 = a < b ? a : b, x1 = a < b ? b : a;
+    if (x0 < lo) x0 = lo;
+    if (x1 > int64_t{lo} + n) x1 = int64_t{lo} + n;
+    if (x0 < 0) x0 = 0;
+    if (x1 > dim) x1 = dim;
+    p0 = static_cast<int32_t>(x0), p1 = static_cast<int32_t>(x1);
+    return x0 < x1;
+}
+
+} // namespace
+
+bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, const pipe::Surface& src,
+                         const pipe::Blit& b) {
+    const uint32_t dbpp = pipe::fmt_info(dst.fmt).bytes, sbpp = pipe::fmt_info(src.fmt).bytes;
+    const bool color = b.mask & abi::kPipeBlitColor;
+    const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
+    int32_t dw, dh, sw, sh;
+    if (color == zs || !surface_extent(dst, vram_size, dbpp, dw, dh) || !surface_extent(src, vram_size, sbpp, sw, sh))
+        return false;
+    if (zs && (dst.fmt != src.fmt || b.filter != abi::PipeFilter::kNearest)) return false;
+    if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return true;
+    int32_t x0, x1, y0, y1;
+    if (!blit_span(b.dst[0], b.dst[2], b.clip.x, b.clip.w, dw, x0, x1) ||
+        !blit_span(b.dst[1], b.dst[3], b.clip.y, b.clip.h, dh, y0, y1))
+        return true;
+    const BlitAxis ax(b.dst[0], b.dst[2], b.src[0], b.src[2]), ay(b.dst[1], b.dst[3], b.src[1], b.src[3]);
+    uint8_t* const db = mem_at(vram, dst.mem.vram);
+    const uint8_t* const sb = mem_at(static_cast<const uint8_t*>(vram), src.mem.vram);
+    const bool scaled = int64_t{b.dst[2]} - b.dst[0] != int64_t{b.src[2]} - b.src[0] &&
+                        int64_t{b.dst[2]} - b.dst[0] != int64_t{b.src[0]} - b.src[2];
+    const bool scaled_y = int64_t{b.dst[3]} - b.dst[1] != int64_t{b.src[3]} - b.src[1] &&
+                          int64_t{b.dst[3]} - b.dst[1] != int64_t{b.src[1]} - b.src[3];
+    const bool linear = color && b.filter == abi::PipeFilter::kLinear && (scaled || scaled_y);
+    const UnpackFn unpack = color ? unpack_fn(src.fmt) : nullptr;
+    float probe[4] = {};
+    uint8_t tmp[16];
+    const bool raw = dst.fmt == src.fmt && !linear;
+    if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
+    // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
+    uint32_t keep = 0;
+    if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint) {
+        if (!(b.mask & abi::kPipeBlitDepth)) keep |= 0xffffffu;
+        if (!(b.mask & abi::kPipeBlitStencil)) keep |= 0xff000000u;
+    } else if (zs && !(b.mask & abi::kPipeBlitDepth)) {
+        return true;
+    }
+    auto texel = [&](int64_t x, int64_t y, float o[4]) {
+        x = x < 0 ? 0 : (x >= sw ? sw - 1 : x), y = y < 0 ? 0 : (y >= sh ? sh - 1 : y);
+        unpack(sb + uint64_t(y) * src.pitch + uint64_t(x) * sbpp, o);
+    };
+    for (int32_t y = y0; y < y1; ++y) {
+        const double fy = ay.at(y);
+        const int64_t sy = floor_i64(fy);
+        if (sy < 0 || sy >= sh) continue;
+        uint8_t* row = db + uint64_t(y) * dst.pitch;
+        for (int32_t x = x0; x < x1; ++x) {
+            const double fx = ax.at(x);
+            const int64_t sx = floor_i64(fx);
+            if (sx < 0 || sx >= sw) continue;
+            uint8_t* d = row + uint64_t(x) * dbpp;
+            const uint8_t* s = sb + uint64_t(sy) * src.pitch + uint64_t(sx) * sbpp;
+            if (keep) {
+                st32(d, (ld32(d) & keep) | (ld32(s) & ~keep));
+            } else if (raw) {
+                __builtin_memcpy(d, s, dbpp);
+            } else {
+                float c[4];
+                if (linear) {
+                    const double ux = fx - 0.5, uy = fy - 0.5;
+                    const int64_t lx = floor_i64(ux), ly = floor_i64(uy);
+                    const float fax = static_cast<float>(ux - static_cast<double>(lx));
+                    const float fay = static_cast<float>(uy - static_cast<double>(ly));
+                    float t00[4], t10[4], t01[4], t11[4];
+                    texel(lx, ly, t00), texel(lx + 1, ly, t10), texel(lx, ly + 1, t01), texel(lx + 1, ly + 1, t11);
+                    for (int k = 0; k < 4; ++k) {
+                        const float top = t00[k] + (t10[k] - t00[k]) * fax, bot = t01[k] + (t11[k] - t01[k]) * fax;
+                        c[k] = top + (bot - top) * fay;
+                    }
+                } else {
+                    unpack(s, c);
+                }
+                pack_any(dst.fmt, c, d);
+            }
         }
     }
     return true;

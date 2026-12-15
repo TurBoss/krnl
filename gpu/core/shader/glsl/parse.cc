@@ -25,7 +25,8 @@ struct Parser {
     Shader& sh;
     const Vec<Token>& tk;
     const Vec<uint32_t>& ext;
-    size_t p = 0;
+    size_t p = 0, start = 0; // start: first token of the compilation unit
+    uint32_t unit_syms = 0, unit_structs = 0; // symbols and structures of earlier compilation units lie below
     bool builtin = false, dead = false, failed = false;
     uint32_t cur_fn = kNone;
     int loops = 0;
@@ -172,6 +173,12 @@ struct Parser {
                from.cols == 1 && to.cols == 1 && from.rows == to.rows;
     }
 
+    bool const_all(uint32_t n, float v) const {
+        if (!is_const(n) || ty(n).base != Base::kFloat) return false;
+        for (uint32_t i = 0; i < ty(n).rows; ++i)
+            if (sh.consts[sh.nodes[n].a + i] != f2u(v)) return false;
+        return true;
+    }
     uint32_t fold(uint32_t n) {
         if (!failed) fold_node(sh, n);
         return n;
@@ -490,7 +497,9 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             error_n(idx, "implicitly sized array indexed with a non-constant expression");
             return err_node(at);
         }
-        if (has_sampler(sh, rt)) {
+        // Desktop GLSL before 1.30 allows non-constant indices into plain sampler arrays (as Mesa)
+        const bool samp_dyn = !sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler;
+        if (has_sampler(sh, rt) && !samp_dyn) {
             error_n(idx, "sampler arrays must be indexed with constant expressions");
             return err_node(at);
         }
@@ -691,7 +700,16 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
         const uint32_t n = node(NK::kIntrin, bm.ret, at, kNone, list(args), bm.n, kNone, static_cast<uint8_t>(bm.in));
         bool all_const = intrin_const_foldable(bm.in);
         for (uint32_t a : args) all_const = all_const && is_const(a);
-        return all_const ? fold(n) : n;
+        if (all_const) return fold(n);
+        // pow(x, 0) and pow(1, y) are 1 (pow is undefined where this differs); folding lets constant
+        // conditions remove dead calls as other compilers do
+        if (bm.in == In::kPow && ((const_all(args[1], 0.0f) && pure_expr(sh, args[0])) ||
+                                  (const_all(args[0], 1.0f) && pure_expr(sh, args[1])))) {
+            const uint32_t off = static_cast<uint32_t>(sh.consts.size());
+            for (uint32_t i = 0; i < bm.ret.rows; ++i) sh.consts.push(f2u(1.0f));
+            return node(NK::kConst, bm.ret, at, off);
+        }
+        return n;
     }
     Str m;
     if (r == 0) m << "undeclared function '" << nm << "'";
@@ -1067,9 +1085,20 @@ Type Parser::struct_spec() {
     Struct s;
     s.name = name != kNone ? name : sh.names.intern("<anonymous>", 11);
     s.first = static_cast<uint32_t>(sh.members.size()), s.count = static_cast<uint32_t>(mem.size());
-    sh.members.append(mem.data(), mem.size());
-    sh.structs.push(s);
-    const uint32_t id = static_cast<uint32_t>(sh.structs.size() - 1);
+    // A structure an earlier compilation unit defined identically is the same type (GLSL 1.20 section 4.3.6)
+    uint32_t id = kNone;
+    for (uint32_t i = 0; i < unit_structs && name != kNone && id == kNone; ++i) {
+        const Struct& o = sh.structs[i];
+        bool same = o.name == name && o.count == mem.size();
+        for (uint32_t k = 0; same && k < o.count; ++k)
+            same = sh.members[o.first + k].name == mem[k].name && sh.members[o.first + k].type == mem[k].type;
+        if (same) id = i;
+    }
+    if (id == kNone) {
+        sh.members.append(mem.data(), mem.size());
+        sh.structs.push(s);
+        id = static_cast<uint32_t>(sh.structs.size() - 1);
+    }
     if (name != kNone) {
         if (const Ent* e = lookup_local(name); e && !builtin) {
             Str m;
@@ -1251,8 +1280,33 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
             else warn(eq, "non-constant global initializer evaluated at the start of main()");
         }
     }
+    // Globals of the same stage share one definition across compilation units
+    if (!local && !builtin)
+        for (uint32_t g : sh.globals) {
+            if (g >= unit_syms || sh.syms[g].name != nm.val) continue;
+            Symbol& ps = sh.syms[g];
+            const bool sized = t.array >= 0 && ps.type.array >= 0;
+            if (ps.qual != qq || t.elem() != ps.type.elem() || t.arr() != ps.type.arr() || (sized && t != ps.type) ||
+                (t.array > 0 && ps.max_index >= t.array)) {
+                error(nm, "global variable declared with a different type in another shader of the stage");
+                return kNone;
+            }
+            if (init != kNone && (ps.value != kNone || ps.flags & kSymInitialized)) {
+                error(eq, "global variable initialized in more than one shader of the stage");
+                return kNone;
+            }
+            if (ps.type.array < 0 && t.array > 0) ps.type = t;
+            if (q.invariant) ps.flags |= kSymInvariant;
+            declare(nm.val, kEntVar, g);
+            if (init == kNone) return kNone;
+            if (qq == Qual::kConst || qq == Qual::kUniform) ps.value = sh.nodes[init].a;
+            else sh.inits.push(node(NK::kDecl, ps.type, nm, g, init));
+            ps.flags |= kSymInitialized;
+            return kNone;
+        }
     Symbol s;
     s.name = nm.val, s.type = t, s.qual = qq, s.line = nm.line;
+    if (init != kNone && !local) s.flags |= kSymInitialized;
     if (q.invariant) s.flags |= kSymInvariant;
     if (q.centroid) s.flags |= kSymCentroid;
     if (!local) s.flags |= kSymGlobal;
@@ -1623,7 +1677,7 @@ uint32_t Parser::statement(bool new_scope) {
 
 void Parser::run(bool prelude) {
     builtin = prelude;
-    p = 0;
+    p = start;
     dead = false;
     while (!is(T::kEof) && !dead) {
         if (is(T::kReserved)) {
@@ -1679,19 +1733,36 @@ void Parser::finish() {
 } // namespace
 
 bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shader& out) {
+    return compile_units(stage, &src, &len, 1, opt, out);
+}
+
+bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out) {
     // Field-wise reset avoids a memset of a large temporary in freestanding builds
     out.ok = false, out.flags = 0, out.main = kNoSlot, out.prelude_syms = 0;
     out.log.reset(), out.names.pool.reset(), out.names.off.reset(), out.names.hash.reset();
     out.structs.reset(), out.members.reset(), out.syms.reset(), out.nodes.reset(), out.fns.reset();
     out.edges.reset(), out.lists.reset(), out.consts.reset(), out.globals.reset(), out.inits.reset();
-    out.stage = stage, out.opt = opt, out.es = opt.es, out.version = opt.es ? 100 : 110;
+    out.stage = stage, out.opt = opt, out.es = opt.es;
+    // Each unit is preprocessed on its own; the token streams follow each other, every one ending in EOF
     Vec<Token> toks;
-    Vec<uint32_t> ext;
-    bool ok = preprocess(out, src, len, toks, ext);
-    if (!ok) {
+    Vec<size_t> starts;
+    Vec<uint32_t> ext, uext;
+    uint16_t version = 0;
+    bool ok = true;
+    for (uint32_t u = 0; u < n && ok; ++u) {
+        out.version = opt.es ? 100 : 110;
+        Vec<Token> ut;
+        ok = preprocess(out, src[u], len[u], ut, uext) && starts.push(toks.size()) && toks.append(ut.data(), ut.size());
+        if (!ok) break;
+        if (ext.empty()) ext.copy_from(uext);
+        for (size_t i = 0; i < ext.size() && i < uext.size(); ++i) ext[i] = uext[i] > ext[i] ? uext[i] : ext[i];
+        version = out.version > version ? out.version : version;
+    }
+    if (!ok || !n) {
         log_str(out.log, "");
         return false;
     }
+    out.version = version;
     Str pre;
     prelude_text(out, pre);
     Vec<Token> ptoks;
@@ -1717,17 +1788,23 @@ bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shade
         s.flags |= kSymBuiltin;
         if (ro) s.flags |= kSymReadOnly;
     }
-    Parser up(out, toks, ext);
-    up.ents.copy_from(bp.ents);
-    up.marks.copy_from(bp.marks);
-    up.precf.push(0);
-    up.push_scope();
-    up.precf.back() = !(out.es && stage == Stage::kFragment);
-    up.run(false);
-    up.finish();
-    ok = !up.failed && !out.nodes.failed() && !out.syms.failed() && !out.consts.failed() && !out.lists.failed() &&
+    bool failed = false;
+    for (uint32_t u = 0; u < n; ++u) {
+        Parser up(out, toks, ext);
+        up.start = starts[u];
+        up.unit_syms = static_cast<uint32_t>(out.syms.size()), up.unit_structs = static_cast<uint32_t>(out.structs.size());
+        up.ents.copy_from(bp.ents);
+        up.marks.copy_from(bp.marks);
+        up.precf.push(0);
+        up.push_scope();
+        up.precf.back() = !(out.es && stage == Stage::kFragment);
+        up.run(false);
+        if (u + 1 == n) up.finish();
+        failed |= up.failed;
+    }
+    ok = !failed && !out.nodes.failed() && !out.syms.failed() && !out.consts.failed() && !out.lists.failed() &&
          !out.fns.failed() && !out.names.pool.failed();
-    if (!ok && !up.failed) log_str(out.log, "error: out of memory\n");
+    if (!ok && !failed) log_str(out.log, "error: out of memory\n");
     for (uint32_t g : out.globals) {
         const Symbol& s = out.syms[g];
         if (s.bi == Bi::kFragColor && (s.flags & kSymWritten)) out.flags |= kShFragColor;

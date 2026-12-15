@@ -125,7 +125,8 @@ struct TexPad {
 struct TexMip {
     uint64_t key = ~0ull; // VRAM address of level 0
     uint64_t span = 0;    // bytes from key to the end of the last source level
-    uint32_t w = 0, h = 0, bpp = 0, levels = 0;
+    uint32_t w = 0, h = 0, d = 1, bpp = 0, levels = 0; // d: 3D slices of level 0
+    bool zeta = false;    // depth format: written and sampled through the zeta-kind window
     Mem mem;
     uint32_t last_use = 0;
     bool valid = false;
@@ -162,7 +163,7 @@ enum : uint32_t {
     mTicAddress = 0x1574, mZcullRegion = 0x1590, mStencilTwoSide = 0x1594, mMsMode = 0x15d0,
     mVertexBegin = 0x15dc, mVertexEnd = 0x15e0, mEdgeFlag = 0x15e4, mPrimRestart = 0x1644,
     mBuiltinAttrEn = 0x164c, mVpAttrEn = 0x1650, mPointSmooth = 0x1658, mPointRasterRules = 0x165c,
-    mLineStipple = 0x166c, mProvokingLast = 0x1684, mTwoSide = 0x1688, mPolyStipple = 0x168c,
+    mLineStipple = 0x166c, mLineStippleData = 0x1680, mPolyStipplePattern = 0x1700, mProvokingLast = 0x1684, mTwoSide = 0x1688, mPolyStipple = 0x168c,
     mSetProgramCb = 0x1694, mVpResultMapSize = 0x16ac, mVpRegAllocTemp = 0x16b0, mVpRegAllocResult = 0x16b8,
     mVpResultMap = 0x16bc, mGpEnable = 0x1798, mRasterizeEnable = 0x17b4, mStrmoutEnable = 0x17b8,
     mGpViewportIdEnable = 0x1900, mSemanticPrimId = 0x1914, mCullEnable = 0x1918, mPixelCenterInteger = 0x1924,
@@ -237,7 +238,17 @@ struct Accel {
     bool pipe_state = false; // 3D state currently programmed by pipe.cc
 };
 
+// 2D surface: pitch, or block-linear tile mode 0 through the BLOCKLINEAR view (Mesa nv50_2d_transfer_rect).
+struct Surf2d {
+    uint64_t va; // channel VA: the view selects the storage type
+    uint32_t pitch, w, h;
+    bool block;
+    uint32_t fmt = kFmtBgra8;
+};
+
 // accel3d.cc
+void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s);
+inline constexpr uint32_t kSurf2dWords = 11;
 void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
 void code_free(Device& d, Prog& pr);
@@ -247,7 +258,7 @@ void resolve(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // Colour copies only, for command buffer ends and flips; depth copies stay current until resolve().
 void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp);
+uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side = false);
 inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2;
 void emit_program(Pb& pb, const Prog& pr);
 inline constexpr uint32_t kProgramWords = 16;
@@ -262,7 +273,10 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
 void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range written: padded copies stale
 // Block-linear copy of the mip chain whose levels start at lvl[0 .. levels): made current, used by the next draw.
-TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t bpp, uint64_t span);
+// Depth formats (zeta) live in zeta-kind pages: the texture unit traps STORAGE_TYPE_MISMATCH on colour-kind ones.
+TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
+                  uint64_t span, bool zeta = false);
+inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVmColorBase) + m.mem.vram; }
 
 // pipe.cc
 bool pipe_init(Device& d);

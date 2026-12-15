@@ -998,7 +998,8 @@ bool resolve_blit_res(FbDev* dev, const Surface& s, bool is_dst, uint32_t& out_r
 }
 
 bool vgpu_pipe_blit(FbDev* self, const Surface& dst, const Rect& dr,
-                    const Surface& src, const Rect& sr, abi::PipeFilter filter) {
+                    const Surface& src, const Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    if (mirror_x || mirror_y) return false;
     if (dr.w == 0u || dr.h == 0u || sr.w == 0u || sr.h == 0u) return true;
     flush_legacy_for_pipe(self);
     uint32_t dst_res = 0u, dst_fmt = 0u, src_res = 0u, src_fmt = 0u;

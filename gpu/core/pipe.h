@@ -90,6 +90,8 @@ struct Blend {
     abi::PipeBlendFactor src_a = abi::PipeBlendFactor::kOne, dst_a = abi::PipeBlendFactor::kZero;
     abi::PipeBlendEq eq_a = abi::PipeBlendEq::kAdd;
     uint8_t color_mask = 0xf;
+    bool logic = false; // kPipeSetLogicOp, the same for every target
+    abi::PipeLogicOp logic_op = abi::PipeLogicOp::kCopy;
 };
 
 struct Stencil {
@@ -112,6 +114,8 @@ struct Raster {
     float offset_factor = 0.0f, offset_units = 0.0f, offset_clamp = 0.0f;
     float point_size = 1.0f, line_width = 1.0f;
     uint32_t clip_mask = 0; // enabled clip distances
+    uint16_t line_factor = 1, line_pattern = 0xffff; // kPipeSetStipple
+    uint32_t poly_stipple[32] = {};
 };
 
 // Framebuffer coordinates: origin top-left, y down. xw = x + (xn + 1) w / 2, yw = y + (yn + 1) h / 2
@@ -122,6 +126,16 @@ struct Viewport {
 
 struct Rect {
     uint32_t x = 0, y = 0, w = 0, h = 0;
+};
+
+// glBlitFramebuffer in surface coordinates: [x0, x1) x [y0, y1) edges, a reversed pair mirrors that axis.
+// Destination pixels inside clip (within the destination surface) whose nearest source texel lies outside
+// the source surface are not written. Depth and stencil copy the selected aspects with nearest filtering.
+struct Blit {
+    int32_t dst[4] = {}, src[4] = {}; // x0, y0, x1, y1
+    Rect clip;
+    uint32_t mask = abi::kPipeBlitColor;
+    abi::PipeFilter filter = abi::PipeFilter::kNearest;
 };
 
 struct VertexBuffer {
@@ -179,6 +193,7 @@ struct Draw {
     bool indexed = false;
     uint32_t first = 0, count = 0, instances = 1, base_instance = 0;
     int32_t base_vertex = 0;
+    uint32_t min_index = 0, max_index = 0xffffffffu; // indexed: index values used, as glDrawRangeElements
 };
 
 struct Clear {

@@ -354,7 +354,7 @@ uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bo
 
 } // namespace
 
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp) {
+uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side) {
     uint8_t map[64];
     uint32_t lin[4] = {};
     for (uint8_t& b : map) b = 0x40;
@@ -367,6 +367,17 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp) {
     for (uint32_t c = 0; c < clip_nr && m < 64; ++c) {
         const int o = vp_output(vp, S::Sem::kClipDist, static_cast<uint8_t>(c / 4));
         map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + c % 4 : 0x40);
+    }
+    // Two-sided: the back colours precede the front block at BFC0 (nv50_fp_linkage_validate)
+    const uint32_t bfc = m;
+    for (size_t i = 0; two_side && i < fp.p.inputs.size(); ++i) {
+        const G80Io& in = fp.p.inputs[i];
+        if (in.ir_index >= fp.io.size() || fp.io[in.ir_index].sem != S::Sem::kColor) break;
+        const uint8_t idx = fp.io[in.ir_index].index;
+        int o = vp_output(vp, S::Sem::kBackColor, idx);
+        if (o < 0) o = vp_output(vp, S::Sem::kColor, idx);
+        m = vec4_map(map, m, lin, in.mask, in.linear, o >= 0 ? vp.p.outputs[o].mask : 0,
+                     o >= 0 ? vp.p.outputs[o].slot : 0);
     }
     const uint32_t start = m;
     uint32_t colr_nr = 0;
@@ -395,8 +406,8 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp) {
     for (uint32_t i = 0; i < n; ++i)
         pb.word(uint32_t{map[i * 4]} | uint32_t{map[i * 4 + 1]} << 8 | uint32_t{map[i * 4 + 2]} << 16 |
                 uint32_t{map[i * 4 + 3]} << 24);
-    // FFC0 == BFC0 keeps two-sided colour selection off (nv50_fp_linkage_validate)
-    pb.mthd(k3d, mGpViewportIdEnable, 0, start | start << 8 | colr_nr << 16, clip_nr << 8 | 4, 0, psiz);
+    // FFC0 == BFC0 keeps two-sided colour selection off
+    pb.mthd(k3d, mGpViewportIdEnable, 0, start | bfc << 8 | colr_nr << 16, clip_nr << 8 | 4, 0, psiz);
     pb.mthd(k3d, mSemanticViewport, 0);
     pb.mthd(k3d, mLayer, 0);
     pb.mthd(k3d, mFpInterpolant, fp.p.interp_ctrl | start << 8);
@@ -440,13 +451,7 @@ void rt_block(Pb& pb, const CSurf& c) {
     pb.mthd(k3d, mVpHoriz, c.w << 16, c.h << 16);
 }
 
-// 2D surface: pitch, or block-linear tile mode 0 through the BLOCKLINEAR view (Mesa nv50_2d_transfer_rect).
-struct Surf2d {
-    uint64_t va; // channel VA: the view selects the storage type
-    uint32_t pitch, w, h;
-    bool block;
-    uint32_t fmt = kFmtBgra8;
-};
+} // namespace
 
 void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s) {
     if (s.block) {
@@ -457,6 +462,8 @@ void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s) {
         pb.mthd(k2d, mthd + 0x14, s.pitch, s.w, s.h, hi(s.va), lo(s.va));
     }
 }
+
+namespace {
 
 // Unscaled 2D copy ordered after previous 3D work and before later 3D work (GRAPH_SERIALIZE on both).
 void copy2d(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t w, uint32_t h) {
@@ -831,7 +838,7 @@ uint64_t tex_span(const TexBind& t) {
 }
 
 bool tex_mip(Device& d, TexBind& t) {
-    TexMip* m = mip_chain(d, t.lvl, t.levels, t.w, t.h, tex_bpp(t.fmt), tex_span(t));
+    TexMip* m = mip_chain(d, t.lvl, t.levels, t.w, t.h, 1, tex_bpp(t.fmt), tex_span(t));
     if (!m) return false;
     t.vram = m->mem.vram, t.block = true;
     return true;
@@ -1292,6 +1299,35 @@ void hw_wait_idle(FbDev* self) {
     if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
 }
 
+// A CPU read needs only the read rectangle of a colour copy written back; the copy keeps rendering.
+bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    Device& d = dev(self);
+    Accel& a = *d.accel;
+    batch_flush(d);
+    uint64_t key;
+    if (!to_vram(d, vram_off, 1, key)) return false;
+    for (size_t i = 0; i < a.cs.size(); ++i) {
+        CSurf& c = a.cs[i];
+        if (!c.active || c.key != key) continue;
+        if (x >= c.w || y >= c.h) break;
+        const uint32_t rw = w < c.w - x ? w : c.w - x, rh = h < c.h - y ? h : c.h - y;
+        if (rw == c.w && rh == c.h) {
+            if (!resolve_one(d, c)) return false;
+            break;
+        }
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        copy_rect(pb, pitch_of(c), block_of(c), x, y, x, y, rw, rh);
+        pad_dirty(d, key + uint64_t{y} * c.pitch_px * 4, uint64_t{rh} * c.pitch_px * 4);
+        c.last_use = next_seq(d); // still active: the rest of the copy stays newer than the pitch surface
+        break;
+    }
+    for (size_t i = 0; i < a.zs.size(); ++i)
+        if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
+    // Also covers engines still writing the pitch surface directly
+    return fence_wait(d, fence_emit(d));
+}
+
 // One-time object binding and 3D defaults (Mesa nv50_screen_init_hwctx order).
 bool init_classes(Device& d) {
     Accel& a = *d.accel;
@@ -1301,7 +1337,7 @@ bool init_classes(Device& d) {
         Pb pb(d, 64);
         if (!pb.ok()) return false;
         pb.mthd(kM2mf, mObject, kHandleM2mf);
-        pb.mthd(kM2mf, kM2mfDmaNotify, kHandleVm, kHandleVm, kHandleVm);
+        pb.mthd(kM2mf, kM2mfDmaNotify, kHandleNotify, kHandleVm, kHandleVm); // NOTIFY, BUFFER_IN, BUFFER_OUT
         pb.mthd(k3d, mObject, kHandle3d);
         pb.mthd(k3d, mCondMode, 1);
         pb.mthd(k3d, mDmaNotify, kHandleVm);
@@ -1484,21 +1520,24 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
 
 // The block-linear copy of a mip chain, made by the 2D engine with the raw format of the texel size
 // (Mesa nv50_2d_format) and kept until a source level changes. Levels whose pitch or base does not suit
-// a 2D pitch source are copied row by row.
-TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t bpp, uint64_t span) {
+// a 2D pitch source are copied row by row. 3D levels hold mip(depth, l) slices one GOB deep each, a slice
+// every level size (Mesa nv50_mt_zslice_offset with tile depth 1); the source slices are tightly packed.
+TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
+                  uint64_t span, bool zeta) {
     Accel& a = *d.accel;
     const uint32_t fmt = bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
-    if (!fmt || !levels || levels > abi::kMaxTexLevels) return nullptr;
+    if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth) return nullptr;
     for (uint32_t l = 0; l < levels; ++l)
         if (lvl[l] % bpp) return nullptr;
     TexMip* m = nullptr;
     for (TexMip& o : a.mips)
-        if (o.key == lvl[0] && o.w == w && o.h == h && o.bpp == bpp && o.levels == levels) m = &o;
+        if (o.key == lvl[0] && o.w == w && o.h == h && o.d == depth && o.bpp == bpp && o.levels == levels && o.zeta == zeta)
+            m = &o;
     if (!m) {
         TexMip n;
-        n.key = lvl[0], n.w = w, n.h = h, n.bpp = bpp, n.levels = levels, n.span = span;
+        n.key = lvl[0], n.w = w, n.h = h, n.d = depth, n.bpp = bpp, n.levels = levels, n.span = span, n.zeta = zeta;
         uint64_t bytes = 0;
-        for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l);
+        for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l) * mip(depth, l);
         while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000)))
             if (!evict_oldest(d)) return nullptr;
         if (!a.mips.push(n)) {
@@ -1511,21 +1550,23 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
         uint64_t off = 0;
         for (uint32_t l = 0; l < levels; ++l) {
             const uint32_t lw = mip(w, l), lh = mip(h, l), pitch = lw * bpp;
-            const Surf2d dst{kVmColorBase + m->mem.vram + off, 0, lw, lh, true, fmt};
-            if (!(pitch & 63) && !(lvl[l] & 0xff)) {
-                Pb pb(d, kCopyWords);
-                if (!pb.ok()) return nullptr;
-                copy_rect(pb, dst, {kVmBase + lvl[l], pitch, lw, lh, false, fmt}, 0, 0, 0, 0, lw, lh);
-            } else {
+            for (uint32_t z = 0; z < mip(depth, l); ++z, off += mip_level_bytes(w, h, bpp, l)) {
+                const uint64_t base = lvl[l] + uint64_t{z} * pitch * lh;
+                const Surf2d dst{tex_mip_va(*m) + off, 0, lw, lh, true, fmt};
+                if (!(pitch & 63) && !(base & 0xff)) {
+                    Pb pb(d, kCopyWords);
+                    if (!pb.ok()) return nullptr;
+                    copy_rect(pb, dst, {kVmBase + base, pitch, lw, lh, false, fmt}, 0, 0, 0, 0, lw, lh);
+                    continue;
+                }
                 for (uint32_t y = 0; y < lh; ++y) {
-                    const uint64_t src = lvl[l] + uint64_t{y} * pitch, sb = src & ~uint64_t{0xff};
+                    const uint64_t src = base + uint64_t{y} * pitch, sb = src & ~uint64_t{0xff};
                     Pb pb(d, kCopyWords);
                     if (!pb.ok()) return nullptr;
                     copy_rect(pb, dst, {kVmBase + sb, 262144, bpp > 4 ? 262144 / bpp : 65536u, 1, false, fmt}, 0, y,
                               static_cast<uint32_t>(src - sb) / bpp, 0, lw, 1);
                 }
             }
-            off += mip_level_bytes(w, h, bpp, l);
         }
         m->valid = true;
     }
@@ -1820,6 +1861,7 @@ void accel3d_lost(Device& d) {
     if (!b.hw_3d_accel) return;
     b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = b.hw_tex_any = false;
     b.hw_flush = nullptr;
+    b.hw_sync_read = nullptr;
     b.hw_upload_tex = nullptr;
     b.hw_upload_tex16 = nullptr;
     b.hw_tex_copy = nullptr;
@@ -1860,6 +1902,7 @@ void accel3d_hook(Device& d) {
     b.hw_depth24 = true;
     b.hw_flush = hw_flush;
     b.hw_wait_idle = hw_wait_idle;
+    b.hw_sync_read = hw_sync_read;
     b.hw_upload_tex = hw_upload_tex;
     b.hw_upload_tex16 = hw_upload_tex16;
     b.hw_tex_copy = hw_tex_copy;

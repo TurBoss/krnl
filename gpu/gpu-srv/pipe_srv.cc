@@ -367,7 +367,7 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         !rect_in(dr, ds) || !rect_in(sr, ss) || filter > static_cast<uint32_t>(abi::PipeFilter::kLinear))
         return abi::kErrInval;
     const SwMem sm(dev);
-    if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter)))
+    if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter), false, false))
         return 0;
     if (hw_mode(dev) && !sw_fallback(dev)) return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
@@ -375,6 +375,86 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     return g_sw_backend.blit(sm.base, sm.extent, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter))
                ? 0
                : abi::kErrInval;
+}
+
+// Clipped span of an edge pair and the source origin of an unscaled axis; false when scaled or out of the source.
+bool unscaled_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, uint32_t clip0, uint32_t clipn, uint32_t dlim,
+                   uint32_t slim, int64_t& p0, int64_t& p1, bool& mirror) {
+    const int64_t dd = int64_t{d1} - d0, sd = int64_t{s1} - s0;
+    if (dd != sd && dd != -sd) return false;
+    mirror = dd != sd;
+    p0 = d0 < d1 ? d0 : d1, p1 = d0 < d1 ? d1 : d0;
+    if (p0 < clip0) p0 = clip0;
+    if (p1 > int64_t{clip0} + clipn) p1 = int64_t{clip0} + clipn;
+    if (p1 > dlim) p1 = dlim;
+    if (p0 >= p1) return true;
+    // source texel of destination p: s0 + (p - d0) unmirrored, s0 - (p - d0) - 1 mirrored
+    const int64_t a = mirror ? int64_t{s0} - (p0 - d0) - 1 : int64_t{s0} + (p0 - d0);
+    const int64_t z = mirror ? int64_t{s0} - (p1 - 1 - d0) - 1 : int64_t{s0} + (p1 - 1 - d0);
+    return a >= 0 && z >= 0 && a < slim && z < slim;
+}
+
+// Colour region blits through the driver's blit: unscaled spans clipped exactly with mirrored axes as flags (one
+// call per row when the driver declines a vertical mirror), scaled ones when the clip keeps the whole destination.
+bool driver_region_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& ss, const pipe::Blit& b) {
+    int64_t x0, x1, y0, y1;
+    bool mx, my;
+    if (unscaled_span(b.dst[0], b.dst[2], b.src[0], b.src[2], b.clip.x, b.clip.w, ds.width, ss.width, x0, x1, mx) &&
+        unscaled_span(b.dst[1], b.dst[3], b.src[1], b.src[3], b.clip.y, b.clip.h, ds.height, ss.height, y0, y1, my)) {
+        if (x0 >= x1 || y0 >= y1) return true;
+        // lowest source column and row of the span; a mirrored span ends there
+        const int64_t sx = mx ? b.src[0] - (x1 - b.dst[0]) : b.src[0] + (x0 - b.dst[0]);
+        const int64_t sy = my ? b.src[1] - (y1 - b.dst[1]) : b.src[1] + (y0 - b.dst[1]);
+        const auto w = static_cast<uint32_t>(x1 - x0), h = static_cast<uint32_t>(y1 - y0);
+        const pipe::Rect dr{static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), w, h};
+        const pipe::Rect sr{static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), w, h};
+        if (dev->pipe_blit(dev, ds, dr, ss, sr, b.filter, mx, my)) return true;
+        if (mx || !my) return false;
+        for (uint32_t r = 0; r < h; ++r) {
+            const pipe::Rect drr{dr.x, dr.y + r, w, 1}, srr{sr.x, sr.y + h - 1 - r, w, 1};
+            if (!dev->pipe_blit(dev, ds, drr, ss, srr, b.filter, false, false)) return false;
+        }
+        return true;
+    }
+    auto lo_hi = [](int32_t a, int32_t z, int64_t& l, int64_t& h) { l = a < z ? a : z, h = a < z ? z : a; };
+    int64_t dx0, dx1, dy0, dy1, sx0, sx1, sy0, sy1;
+    lo_hi(b.dst[0], b.dst[2], dx0, dx1), lo_hi(b.dst[1], b.dst[3], dy0, dy1);
+    lo_hi(b.src[0], b.src[2], sx0, sx1), lo_hi(b.src[1], b.src[3], sy0, sy1);
+    if (dx0 >= dx1 || dy0 >= dy1 || sx0 >= sx1 || sy0 >= sy1 || dx0 < b.clip.x || dy0 < b.clip.y ||
+        dx1 > int64_t{b.clip.x} + b.clip.w || dy1 > int64_t{b.clip.y} + b.clip.h || dx1 > ds.width || dy1 > ds.height ||
+        sx0 < 0 || sy0 < 0 || sx1 > ss.width || sy1 > ss.height)
+        return false;
+    const pipe::Rect dr{static_cast<uint32_t>(dx0), static_cast<uint32_t>(dy0), static_cast<uint32_t>(dx1 - dx0),
+                        static_cast<uint32_t>(dy1 - dy0)};
+    const pipe::Rect sr{static_cast<uint32_t>(sx0), static_cast<uint32_t>(sy0), static_cast<uint32_t>(sx1 - sx0),
+                        static_cast<uint32_t>(sy1 - sy0)};
+    return dev->pipe_blit(dev, ds, dr, ss, sr, b.filter, (b.dst[2] < b.dst[0]) != (b.src[2] < b.src[0]),
+                          (b.dst[3] < b.dst[1]) != (b.src[3] < b.src[1]));
+}
+
+int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
+    auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + 4 * i); };
+    pipe::Blit b;
+    for (uint32_t i = 0; i < 4; ++i)
+        b.dst[i] = static_cast<int32_t>(arg(7 + i)), b.src[i] = static_cast<int32_t>(arg(11 + i));
+    b.clip = {arg(15), arg(16), arg(17), arg(18)};
+    b.mask = arg(19);
+    const uint32_t filter = arg(20);
+    const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
+    if (!b.mask || (b.mask & ~7u) || (zs && (b.mask & abi::kPipeBlitColor)) ||
+        filter > static_cast<uint32_t>(abi::PipeFilter::kLinear))
+        return abi::kErrInval;
+    b.filter = static_cast<abi::PipeFilter>(filter);
+    pipe::Surface ds, ss;
+    if (!surface(dev, pid, arg(1), zs, arg(2), arg(3), ds) || !surface(dev, pid, arg(4), zs, arg(5), arg(6), ss) ||
+        !rect_in(b.clip, ds))
+        return abi::kErrInval;
+    const SwMem sm(dev);
+    if (!zs && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return 0;
+    if (hw_mode(dev) && !sw_fallback(dev)) return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
+    if (!g_sw_backend.blit_region) return abi::kErrNotImpl;
+    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    return g_sw_backend.blit_region(sm.base, sm.extent, ds, ss, b) ? 0 : abi::kErrInval;
 }
 
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw& d) {
@@ -510,6 +590,17 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         st.dirty |= pipe::kDirtyBlend;
         return 0;
     }
+    case GpuCmdOp::kPipeSetLogicOp:
+        if (!need(3) || arg(2) > static_cast<uint32_t>(abi::PipeLogicOp::kSet)) return abi::kErrInval;
+        for (pipe::Blend& b : st.blend) b.logic = arg(1) != 0, b.logic_op = static_cast<abi::PipeLogicOp>(arg(2));
+        st.dirty |= pipe::kDirtyBlend;
+        return 0;
+    case GpuCmdOp::kPipeSetStipple:
+        if (!need(35) || arg(1) < 1 || arg(1) > 256) return abi::kErrInval;
+        st.rs.line_factor = static_cast<uint16_t>(arg(1)), st.rs.line_pattern = static_cast<uint16_t>(arg(2));
+        for (uint32_t i = 0; i < 32; ++i) st.rs.poly_stipple[i] = arg(3 + i);
+        st.dirty |= pipe::kDirtyRaster;
+        return 0;
     case GpuCmdOp::kPipeSetBlendColor:
         if (!need(5)) return abi::kErrInval;
         for (uint32_t i = 0; i < 4; ++i) st.blend_color[i] = finite(argf(1 + i)) ? argf(1 + i) : 0.0f;
@@ -629,6 +720,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         pipe::Draw d;
         d.indexed = true, d.prim = static_cast<abi::PipePrim>(arg(1)), d.first = arg(2), d.count = arg(3);
         d.base_vertex = static_cast<int32_t>(arg(4)), d.instances = arg(5), d.base_instance = arg(6);
+        if (need(9) && arg(7) <= arg(8)) d.min_index = arg(7), d.max_index = arg(8);
         return run_draw(dev, pc, pid, d);
     }
     case GpuCmdOp::kPipeClear: {
@@ -660,6 +752,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeCopyBuffer:
         return need(6) ? buf_copy(dev, pid, arg(1), arg(2), arg(3), arg(4), arg(5)) : abi::kErrInval;
     case GpuCmdOp::kPipeBlit: return need(16) ? blit(dev, pid, cmd) : abi::kErrInval;
+    case GpuCmdOp::kPipeBlitRegion: return need(21) ? blit_region(dev, pid, cmd) : abi::kErrInval;
     default: return abi::kErrInval;
     }
 }

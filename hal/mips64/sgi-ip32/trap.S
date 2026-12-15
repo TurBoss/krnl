@@ -21,19 +21,20 @@ hal_xtlb_refill:
     bne     $k1, $zero, hal_vec_general
     nop
 
-    /* Pair byte offset = (offset >> 13) * 16 */
+    /* Chunk = g_cur_pt[offset >> 21]: each 4 KiB chunk maps 2 MiB; none loaded -> general vector */
+    dsrl    $k1, $k0, 21
+    dsll    $k1, $k1, 3
+    lui     $k0, %hi(g_cur_pt)
+    daddu   $k1, $k1, $k0
+    ld      $k1, %lo(g_cur_pt)($k1)
+    beq     $k1, $zero, hal_vec_general
+    nop
+
+    /* Pair byte offset within the chunk = ((BadVAddr >> 13) & 0xff) * 16 */
+    dmfc0   $k0, $8                 /* CP0_BadVAddr */
     dsrl    $k0, $k0, 13
+    andi    $k0, $k0, 0xff
     dsll    $k0, $k0, 4
-
-    /* ASID table offset = (CP0_EntryHi & 0xff) * 8192 (1024 uint64_t entries) */
-    dmfc0   $k1, $10                /* CP0_EntryHi */
-    andi    $k1, $k1, 0xff
-    dsll    $k1, $k1, 13
-    daddu   $k0, $k0, $k1
-
-    /* Add KSEG0 base of g_aspace_pt */
-    lui     $k1, %hi(g_aspace_pt)
-    addiu   $k1, $k1, %lo(g_aspace_pt)
     daddu   $k0, $k0, $k1
 
     ld      $k1, 0($k0)             /* EntryLo0 (even 4 KiB page) */

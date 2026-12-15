@@ -40,12 +40,13 @@ inline constexpr InstLayout kInstG84 = {0x5400, 0x0000, 0x0020, 0x0200, 0x4400};
 inline constexpr uint32_t kInstSize = 0x10000;
 inline constexpr uint32_t kRamhtOff = 0x6000, kRamhtSize = 0x1000, kRamhtBits = 9;
 inline constexpr uint32_t kObjPush = 0x7000, kObjVm = 0x7020, kObj2d = 0x7040; // 16-byte aligned objects
-inline constexpr uint32_t kObjM2mf = 0x7060, kObj3d = 0x7080;
+inline constexpr uint32_t kObjM2mf = 0x7060, kObj3d = 0x7080, kObjNotify = 0x70a0;
 
 // Object handles in the channel RAMHT.
 inline constexpr uint32_t kHandleVm = 0xbeef0000; // NV_DMA_IN_MEMORY over the whole channel VM
 inline constexpr uint32_t kHandle2d = 0xbeef502d;
 inline constexpr uint32_t kHandleM2mf = 0xbeef5039, kHandle3d = 0xbeef5097;
+inline constexpr uint32_t kHandleNotify = 0xbeef0301; // NV_DMA_IN_MEMORY over the channel's notifier page
 
 // Further channel VM views of all VRAM with block-linear storage types (g80_vm.xml), not bank swizzled so they
 // share VRAM with pitch data (nouveau nv50_mem_new type 1): Z24_S8_MS1 for zeta, BLOCKLINEAR for colour.
@@ -56,13 +57,14 @@ inline constexpr uint32_t kKindZ24S8 = 0x20, kKindBlockLinear = 0x70;
 inline constexpr uint32_t kEngnDma = 0, kEngnGr = 1;
 
 struct Chan {
-    Mem inst, runlist, push, gpfifo, grctx;
+    Mem inst, runlist, push, gpfifo, grctx, notify;
     const InstLayout* lay = nullptr;
     uint32_t id = 1; // nouveau: channel 0 is unusable, 127 means invalid
     uint32_t runl_seg = 0;
     uint32_t gp_put = 0, gp_entries = 0;
     uint32_t push_put = 0, push_words = 0, push_start = 0;
     uint32_t seq = 0, seq_kicked = 0;
+    uint32_t seq_done = 0; // last completed sequence read from USERD, refreshed only when it is behind
     bool lost = false; // a fence timed out: the channel is not used again
 };
 

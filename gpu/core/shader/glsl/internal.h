@@ -87,7 +87,7 @@ struct Struct {
 
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
-                   kSymParam = 32, kSymReadOnly = 64, kSymDynIndex = 128, kSymUsed = 256;
+                   kSymParam = 32, kSymReadOnly = 64, kSymDynIndex = 128, kSymUsed = 256, kSymInitialized = 512;
 
 struct Symbol {
     uint32_t name;
@@ -287,6 +287,8 @@ Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly
 
 // Constant folding through lowering into a scratch module and evaluation; replaces node id with kConst.
 bool fold_node(Shader& sh, uint32_t id);
+// Expression without side effects (no assignment, increment or user function call)
+bool pure_expr(const Shader& sh, uint32_t id);
 
 // IR evaluation of straight-line ALU code (constant folding); false on unsupported ops.
 bool eval_alu(const Inst& in, const uint32_t src[3][4], uint32_t out[4]);

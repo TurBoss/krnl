@@ -107,7 +107,9 @@ bool chan_init(Device& d) {
     c.gpfifo = d.alloc(d.cpu_heap, kGpEntries * 8, 0x1000);
     c.push = d.alloc(d.cpu_heap, kPushBytes, 0x1000);
     c.grctx = d.alloc(d.gpu_heap, d.gr.ctx_size, 0x1000);
-    if (!c.inst || !c.gpfifo || !c.push || !c.grctx) return d.fail("fifo: no vram for the channel");
+    c.notify = d.alloc(d.gpu_heap, 0x1000, 0x1000);
+    if (!c.inst || !c.gpfifo || !c.push || !c.grctx || !c.notify) return d.fail("fifo: no vram for the channel");
+    d.vfill(c.notify);
     d.vfill(c.inst);
     d.vfill(c.grctx);
     c.gp_entries = kGpEntries;
@@ -119,11 +121,14 @@ bool chan_init(Device& d) {
     // (nouveau_channel_prep / nv50_dmaobj_new defaults).
     dmaobj(d, inst + kObjPush, 0x7fc00000 | 0x02, 0, kVmLimit);
     dmaobj(d, inst + kObjVm, 0x7fc00000 | 0x3d, 0, kVmLimit);
+    // M2MF notifies land at offset 0 of their DMA object, which the whole-VM object leaves unmapped (Mesa: screen->sync)
+    dmaobj(d, inst + kObjNotify, 0x7fc00000 | 0x3d, kVmBase + c.notify.vram, kVmBase + c.notify.vram + 0xfff);
     // nv50_gr_object_bind: class in word 0 (g84_gr sclass: 0x502d, 0x5039, per-chipset 3D class)
     d.vwr32(inst + kObj2d, 0x502d);
     d.vwr32(inst + kObjM2mf, 0x5039);
     d.vwr32(inst + kObj3d, d.chip->cls_3d);
-    if (!ramht_insert(d, kHandleVm, kEngnDma, kObjVm) || !ramht_insert(d, kHandle2d, kEngnGr, kObj2d) ||
+    if (!ramht_insert(d, kHandleVm, kEngnDma, kObjVm) || !ramht_insert(d, kHandleNotify, kEngnDma, kObjNotify) ||
+        !ramht_insert(d, kHandle2d, kEngnGr, kObj2d) ||
         !ramht_insert(d, kHandleM2mf, kEngnGr, kObjM2mf) || !ramht_insert(d, kHandle3d, kEngnGr, kObj3d))
         return d.fail("fifo: ramht full");
 
@@ -252,8 +257,11 @@ uint32_t fence_emit(Device& d) {
     return c.seq;
 }
 
+// Uncached MMIO reads are slow: only a sequence beyond the cached completion re-reads the reference counter.
 bool fence_done(Device& d, uint32_t seq) {
-    return static_cast<int32_t>(d.mmio.rd(userd(d, kUserdRef)) - seq) >= 0;
+    if (static_cast<int32_t>(d.chan.seq_done - seq) >= 0) return true;
+    d.chan.seq_done = d.mmio.rd(userd(d, kUserdRef));
+    return static_cast<int32_t>(d.chan.seq_done - seq) >= 0;
 }
 
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {

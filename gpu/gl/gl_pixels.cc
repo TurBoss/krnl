@@ -3,6 +3,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "gl/gl_int.h"
+#include "core/shader/fmath.h"
+#include "core/mem.h"
+#include "core/vec.h"
 
 namespace glint {
 namespace {
@@ -104,6 +107,21 @@ void store_index(GLenum type, uint8_t* p, uint32_t s) {
     default: break;
     }
 }
+// Reverses the bytes of each elem-sized element in place (GL_*_SWAP_BYTES, GL 2.1 sections 3.6.4 and 4.3.2)
+void swap_elems(uint8_t* p, size_t bytes, uint32_t elem) {
+    for (size_t e = 0; elem > 1u && e + elem <= bytes; e += elem)
+        for (uint32_t i = 0; i < elem / 2u; ++i) {
+            const uint8_t t = p[e + i];
+            p[e + i] = p[e + elem - 1u - i], p[e + elem - 1u - i] = t;
+        }
+}
+
+// Element size the swap applies to: the whole pixel for packed types, else one component
+uint32_t swap_elem(GLenum type) {
+    const Packed* pk = packed(type);
+    return pk ? pk->bytes : type_bytes(type);
+}
+
 uint32_t to8(float v) { return static_cast<uint32_t>(clamp01(v) * 255.0f + 0.5f); }
 
 } // namespace
@@ -115,6 +133,13 @@ bool px_valid(GLenum format, GLenum type) {
     return type_bytes(type) != 0;
 }
 
+// Unknown formats or types are GL_INVALID_ENUM, packed types whose component count the format does not
+// match GL_INVALID_OPERATION (GL 2.1 section 3.6.4).
+GLenum px_error(GLenum format, GLenum type) {
+    if (!format_comps(format) || (!packed(type) && !type_bytes(type))) return GL_INVALID_ENUM;
+    return px_valid(format, type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
+}
+
 size_t px_bytes(GLenum format, GLenum type) {
     if (const Packed* pk = packed(type)) return pk->bytes;
     return static_cast<size_t>(format_comps(format)) * type_bytes(type);
@@ -124,6 +149,11 @@ size_t px_bytes(GLenum format, GLenum type) {
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     const auto* p = static_cast<const uint8_t*>(src);
     const uint32_t n = format_comps(format);
+    uint8_t sw[16];
+    if (ctx().unpack_swap && swap_elem(type) > 1u) {
+        const size_t nb = px_bytes(format, type);
+        __builtin_memcpy(sw, p, nb), swap_elems(sw, nb, swap_elem(type)), p = sw;
+    }
     float c[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     if (const Packed* pk = packed(type)) {
         uint32_t v = pk->bytes == 1 ? p[0] : pk->bytes == 2 ? load<uint16_t>(p) : load<uint32_t>(p);
@@ -139,11 +169,13 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     }
     rgba[0] = rgba[1] = rgba[2] = 0.0f, rgba[3] = 1.0f;
     switch (format) {
-    case GL_RED: case GL_LUMINANCE: case GL_DEPTH_COMPONENT: case GL_INTENSITY: rgba[0] = c[0]; break;
+    case GL_RED: case GL_DEPTH_COMPONENT: case GL_INTENSITY: rgba[0] = c[0]; break;
     case GL_GREEN: rgba[1] = c[0]; break;
     case GL_BLUE:  rgba[2] = c[0]; break;
     case GL_ALPHA: rgba[3] = c[0]; break;
-    case GL_LUMINANCE_ALPHA: rgba[0] = c[0], rgba[3] = c[1]; break;
+    // Luminance converts to R = G = B = L (section 3.6.4, "Conversion to RGB")
+    case GL_LUMINANCE: rgba[0] = rgba[1] = rgba[2] = c[0]; break;
+    case GL_LUMINANCE_ALPHA: rgba[0] = rgba[1] = rgba[2] = c[0], rgba[3] = c[1]; break;
     case GL_RGB:  rgba[0] = c[0], rgba[1] = c[1], rgba[2] = c[2]; break;
     case GL_BGR:  rgba[0] = c[2], rgba[1] = c[1], rgba[2] = c[0]; break;
     case GL_RGBA: for (int i = 0; i < 4; ++i) rgba[i] = c[i]; break;
@@ -159,13 +191,15 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
 }
 
 // Packs one framebuffer pixel (section 4.3.2): RGBA colour, depth in v[0], or the stencil index in v[0].
-void px_pack(GLenum format, GLenum type, const float v[4], void* dst) {
+// Texture images (glGetTexImage) take luminance from R alone (table 6.1).
+void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image) {
     auto* p = static_cast<uint8_t*>(dst);
     const GlContext& g = ctx();
     if (format == GL_STENCIL_INDEX) {
         int64_t s = static_cast<int64_t>(v[0]);
         s = g.index_shift >= 0 ? s << g.index_shift : s >> -g.index_shift;
         store_index(type, p, static_cast<uint32_t>(s + g.index_offset));
+        if (g.pack_swap) swap_elems(p, type_bytes(type), type_bytes(type));
         return;
     }
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -175,7 +209,7 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst) {
     } else {
         float x[4];
         for (int i = 0; i < 4; ++i) x[i] = clamp01(v[i] * g.px_scale[i] + g.px_bias[i]);
-        const float l = clamp01(x[0] + x[1] + x[2]); // luminance from RGB (Mesa _mesa_pack_rgba_span_float)
+        const float l = tex_image ? x[0] : clamp01(x[0] + x[1] + x[2]); // ReadPixels sums RGB
         switch (format) {
         case GL_RED:   c[0] = x[0]; break;
         case GL_GREEN: c[0] = x[1]; break;
@@ -202,9 +236,10 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst) {
         if (pk->bytes == 1) p[0] = static_cast<uint8_t>(w);
         else if (pk->bytes == 2) store(p, static_cast<uint16_t>(w));
         else store(p, w);
-        return;
+    } else {
+        for (uint32_t i = 0; i < n; ++i) store_component(type, p, i, c[i]);
     }
-    for (uint32_t i = 0; i < n; ++i) store_component(type, p, i, c[i]);
+    if (g.pack_swap) swap_elems(p, px_bytes(format, type), swap_elem(type));
 }
 
 // Base internal format of a texture internalformat (GL 2.1 tables 3.15 - 3.17), GL_NONE if unknown.
@@ -240,10 +275,8 @@ GLenum base_internal_format(GLint f) {
 
 // Texel as stored A8R8G8B8: the base format's components (table 3.15) as sampled (table 3.23). The fixed-function
 // copy keeps white colour in alpha textures, so the texture environment leaves the fragment colour unchanged.
-uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff) {
-    float c[4];
-    px_unpack(format, type, src, c);
-    uint32_t r = to8(c[0]), g = to8(c[1]), b = to8(c[2]), a = to8(c[3]);
+namespace {
+uint32_t texel_base(uint32_t r, uint32_t g, uint32_t b, uint32_t a, GLenum base, bool ff) {
     switch (base) {
     case GL_LUMINANCE: case GL_DEPTH_COMPONENT: g = b = r, a = 255u; break;
     case GL_LUMINANCE_ALPHA: g = b = r; break;
@@ -254,5 +287,175 @@ uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool
     }
     return a << 24 | r << 16 | g << 8 | b;
 }
+} // namespace
+
+uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff) {
+    float c[4];
+    px_unpack(format, type, src, c);
+    return texel_base(to8(c[0]), to8(c[1]), to8(c[2]), to8(c[3]), base, ff);
+}
+
+// A row of n texels as px_texel. 8-bit RGB(A) and BGR(A) without pixel transfer scale or bias copy the
+// bytes, which gives the same values as the float conversion.
+void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, bool ff, uint32_t* out) {
+    const GlContext& g = ctx();
+    bool ident = true;
+    for (int i = 0; i < 4; ++i) ident = ident && g.px_scale[i] == 1.0f && g.px_bias[i] == 0.0f;
+    const bool rgba = format == GL_RGBA || format == GL_BGRA, rgb = format == GL_RGB || format == GL_BGR;
+    // BGRA 8_8_8_8_REV is BGRA bytes in little-endian memory unless swapped
+    const bool bytes = type == GL_UNSIGNED_BYTE || (type == GL_UNSIGNED_INT_8_8_8_8_REV && format == GL_BGRA &&
+                                                     !g.unpack_swap && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+    if (ident && bytes && (rgba || rgb)) {
+        const uint32_t bpp = rgba ? 4u : 3u, ri = format == GL_BGRA || format == GL_BGR ? 2u : 0u;
+        for (uint32_t i = 0; i < n; ++i, src += bpp)
+            out[i] = texel_base(src[ri], src[1], src[2u - ri], rgba ? src[3] : 255u, base, ff);
+        return;
+    }
+    const size_t bpp = px_bytes(format, type);
+    for (uint32_t i = 0; i < n; ++i) out[i] = px_texel(format, type, src + i * bpp, base, ff);
+}
+
+// Stencil index of one pixel as an integer (section 3.6.4); floats are truncated.
+uint32_t px_index(GLenum type, const void* src) {
+    const auto* p = static_cast<const uint8_t*>(src);
+    uint8_t sw[4];
+    if (ctx().unpack_swap && type_bytes(type) > 1u)
+        __builtin_memcpy(sw, p, type_bytes(type)), swap_elems(sw, type_bytes(type), type_bytes(type)), p = sw;
+    switch (type) {
+    case GL_UNSIGNED_BYTE:  return p[0];
+    case GL_BYTE:           return static_cast<uint32_t>(static_cast<int8_t>(p[0]));
+    case GL_UNSIGNED_SHORT: return load<uint16_t>(p);
+    case GL_SHORT:          return static_cast<uint32_t>(load<int16_t>(p));
+    case GL_UNSIGNED_INT:   return load<uint32_t>(p);
+    case GL_INT:            return static_cast<uint32_t>(load<int32_t>(p));
+    case GL_FLOAT:          return static_cast<uint32_t>(static_cast<int32_t>(load<float>(p)));
+    default:                return 0;
+    }
+}
+
+namespace {
+
+// Row addressing of a client image under the unpack pixel store state (section 3.6.1).
+struct UnpackRows {
+    const uint8_t* base;
+    size_t stride;
+    UnpackRows(const void* px, uint32_t w, size_t bpp, size_t elem, bool store) {
+        const GlContext& g = ctx();
+        const size_t row_px = store && g.unpack_row_len ? g.unpack_row_len : w;
+        const size_t align = store && g.unpack_align ? g.unpack_align : 1u;
+        stride = elem >= align ? row_px * bpp : (row_px * bpp + align - 1u) / align * align;
+        base = static_cast<const uint8_t*>(px);
+        if (store) base += g.unpack_skip_rows * stride + g.unpack_skip_px * bpp;
+    }
+    const uint8_t* row(uint32_t r) const { return base + r * stride; }
+};
+
+uint32_t stencil_texel(uint32_t s) {
+    const GlContext& g = ctx();
+    int64_t v = static_cast<int32_t>(s);
+    v = g.index_shift >= 0 ? v << g.index_shift : v >> -g.index_shift;
+    return (static_cast<uint32_t>(v + g.index_offset) & 0xffu) << 16; // red channel
+}
+
+} // namespace
+
+void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store) {
+    GlContext& g = ctx();
+    if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
+    if (!px_valid(format, type) || format == GL_INTENSITY) return set_err(GL_INVALID_ENUM);
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    const bool depth = format == GL_DEPTH_COMPONENT, stencil = format == GL_STENCIL_INDEX;
+    if ((depth && !active_has_depth(g)) || (stencil && !active_has_stencil(g))) return set_err(GL_INVALID_OPERATION);
+    if (!fb_draw_ok()) return;
+    if (!g.raster_valid || !w || !h || !pixels || !g.glsl) return;
+    const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
+    gpu::Vec<uint32_t> img;
+    if (!img.resize(size_t{uw} * uh)) return set_err(GL_OUT_OF_MEMORY);
+    const size_t bpp = px_bytes(format, type);
+    const UnpackRows src(pixels, uw, bpp, packed(type) ? bpp : type_bytes(type), store);
+    for (uint32_t y = 0; y < uh; ++y) {
+        const uint8_t* p = src.row(y);
+        uint32_t* out = img.data() + size_t{y} * uw;
+        for (uint32_t x = 0; x < uw; ++x, p += bpp) {
+            if (stencil) {
+                out[x] = stencil_texel(px_index(type, p));
+                continue;
+            }
+            float v[4];
+            px_unpack(format, type, p, v);
+            if (depth) {
+                out[x] = static_cast<uint32_t>(clamp01(v[0]) * 16777215.0f + 0.5f);
+                continue;
+            }
+            out[x] = to8(v[3]) << 24 | to8(v[0]) << 16 | to8(v[1]) << 8 | to8(v[2]);
+        }
+    }
+    const float x0 = g.raster_pos[0], y0 = g.raster_pos[1];
+    const PixDraw kind = depth ? PixDraw::kDepth : stencil ? PixDraw::kStencil : PixDraw::kColor;
+    if (!glsl_draw_image(kind, img.data(), uw, uh, x0, y0, x0 + g.zoom_x * w, y0 + g.zoom_y * h))
+        set_err(GL_OUT_OF_MEMORY);
+}
 
 } // namespace glint
+
+void glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const GLvoid* pixels) {
+    glint::pixels_draw(w, h, format, type, pixels, true);
+}
+
+// Bitmap rasterization (section 3.7): set bits become fragments of the raster colour, then the
+// raster position advances by (xmove, ymove).
+void glint::unpack_bitmap(uint32_t w, uint32_t h, const uint8_t* src, uint8_t* out) {
+    const GlContext& g = ctx();
+    const size_t row_bits = g.unpack_row_len ? g.unpack_row_len : w;
+    const size_t align = g.unpack_align ? g.unpack_align : 1u;
+    const size_t stride = (row_bits + 7u) / 8u, row_bytes = (stride + align - 1u) / align * align;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = src + (g.unpack_skip_rows + y) * row_bytes;
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t bit = g.unpack_skip_px + x;
+            const uint8_t b = row[bit >> 3];
+            out[size_t{y} * w + x] = g.unpack_lsb ? (b >> (bit & 7u)) & 1u : (b >> (7u - (bit & 7u))) & 1u;
+        }
+    }
+}
+
+// Draws an unpacked bitmap (one byte per pixel) at the raster position and advances it
+void glint::bitmap_exec(uint32_t w, uint32_t h, const float* om, const uint8_t* bits) {
+    GlContext& g = ctx();
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (!fb_draw_ok() || !g.raster_valid) return;
+    if (w && h && bits && g.glsl) {
+        gpu::Vec<uint32_t> img;
+        if (!img.resize(size_t{w} * h)) return set_err(GL_OUT_OF_MEMORY);
+        for (size_t i = 0; i < size_t{w} * h; ++i) img[i] = bits[i] ? 0xff000000u : 0u;
+        const float x0 = gpu::fmath::floor(g.raster_pos[0] - om[0]), y0 = gpu::fmath::floor(g.raster_pos[1] - om[1]);
+        if (!glsl_draw_image(PixDraw::kBitmap, img.data(), w, h, x0, y0, x0 + w, y0 + h))
+            return set_err(GL_OUT_OF_MEMORY);
+    }
+    g.raster_pos[0] += om[2];
+    g.raster_pos[1] += om[3];
+}
+
+void glBitmap(GLsizei w, GLsizei h, GLfloat xorig, GLfloat yorig, GLfloat xmove, GLfloat ymove,
+              const GLubyte* bitmap) {
+    using namespace glint;
+    GlContext& g = ctx();
+    if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
+    const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
+    // Unpacked with the current pixel store state, so a display list keeps the bits of compile time
+    auto* bits = static_cast<uint8_t*>(bitmap && uw && uh ? usr::malloc(size_t{uw} * uh) : nullptr);
+    if (bitmap && uw && uh && !bits) return set_err(GL_OUT_OF_MEMORY);
+    if (bits) unpack_bitmap(uw, uh, bitmap, bits);
+    const float om[4] = {xorig, yorig, xmove, ymove};
+    if (g.rec_list_id) {
+        DlOp op{DlOpKind::kBitmap, uw, {xorig, yorig, xmove, ymove}, uh, bits};
+        const bool only = dl_record(op);
+        if (!g.rec_failed) {
+            if (!only) bitmap_exec(uw, uh, om, bits); // the list owns bits
+            return;
+        }
+        if (only) return usr::free(bits);
+    }
+    bitmap_exec(uw, uh, om, bits);
+    usr::free(bits);
+}

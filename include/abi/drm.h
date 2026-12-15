@@ -59,6 +59,9 @@ constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-
 
 // kTexCopy flags
 constexpr uint32_t kTexCopyFlipY = 1u << 0; // destination row i takes source row sy + h - 1 - i (GL bottom-up reads)
+// Texel conversion to a GL texture base format (bits 8..10): RGB forces alpha 1, luminance and intensity replicate red
+constexpr uint32_t kTexCopyBaseShift = 8, kTexCopyBaseMask = 7u << kTexCopyBaseShift;
+enum : uint32_t { kTexCopyBaseRgba, kTexCopyBaseRgb, kTexCopyBaseLum, kTexCopyBaseLumAlpha, kTexCopyBaseAlpha, kTexCopyBaseInt };
 
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
@@ -224,7 +227,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetSampler     = 0x0211, // [hdr, stage, unit, wrap_s, wrap_t, wrap_r, min, mag, mip, lod_bias, min_lod, max_lod (f32),
                                   //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32)]
     kPipeDraw           = 0x0212, // [hdr, prim, first, count, instances, base_instance]
-    kPipeDrawIndexed    = 0x0213, // [hdr, prim, first_index, count, base_vertex (i32), instances, base_instance]
+    kPipeDrawIndexed    = 0x0213, // [hdr, prim, first_index, count, base_vertex (i32), instances, base_instance,
+                                  //  optional min_index, max_index: the index values used, before base_vertex]
     kPipeClear          = 0x0214, // [hdr, mask (kPipeClear*), r, g, b, a, depth (f32), stencil]
     kBufWrite           = 0x0215, // [hdr, handle, offset, nbytes, data...]
     kTexWrite           = 0x0216, // [hdr, handle, level, layer, x, y, w, h, data... (texture format, packed rows)]
@@ -232,6 +236,13 @@ enum class GpuCmdOp : uint16_t {
     kPipeBlit           = 0x0218, // [hdr, dst_handle, dst_level, dst_layer, dx, dy, dw, dh, src_handle, src_level,
                                   //  src_layer, sx, sy, sw, sh, filter (PipeFilter)] color surfaces, scaled + converted
     kPipeShaderCreateBo = 0x0219, // [hdr, id, handle, offset, nbytes] wire module read from a buffer (large modules)
+    kPipeBlitRegion     = 0x021A, // [hdr, dst_handle, dst_level, dst_layer, src_handle, src_level, src_layer, dx0, dy0,
+                                  //  dx1, dy1, sx0, sy0, sx1, sy1 (i32, reversed edges mirror), clip x, y, w, h,
+                                  //  mask (kPipeBlit*), filter] glBlitFramebuffer semantics, see pipe::Blit
+    kPipeSetLogicOp     = 0x021B, // [hdr, enable, op (PipeLogicOp)] replaces blending on normalized/integer targets
+    kPipeSetStipple     = 0x021C, // [hdr, line_factor (1..256), line_pattern (16 bits, bit 0 first), poly rows (32):
+                                  //  row 0 at window y % 32 == 0 in the kPipeRsFragCoordLowerLeft orientation,
+                                  //  pixel x % 32 == i at bit 31 - i]; used with kPipeRsLineStipple / PolyStipple
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -304,6 +315,11 @@ enum class PipeBlendFactor : uint32_t {
 enum class PipeBlendEq : uint32_t { kAdd, kSubtract, kReverseSubtract, kMin, kMax };
 enum class PipeCull : uint32_t { kNone, kFront, kBack, kFrontAndBack };
 enum class PipePolyMode : uint32_t { kFill, kLine, kPoint };
+// GL order (GL_CLEAR + n): s = fragment, d = framebuffer bits
+enum class PipeLogicOp : uint32_t {
+    kClear, kAnd, kAndReverse, kCopy, kAndInverted, kNoop, kXor, kOr, kNor, kEquiv, kInvert, kOrReverse, kCopyInverted,
+    kOrInverted, kNand, kSet,
+};
 enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge };
 enum class PipeFilter : uint32_t { kNearest, kLinear };
 enum class PipeMipFilter : uint32_t { kNone, kNearest, kLinear };
@@ -330,6 +346,14 @@ constexpr uint32_t kPipeRsDepthClamp    = 1u << 8;
 constexpr uint32_t kPipeRsFragCoordLowerLeft = 1u << 9; // FragCoord.y counted from the bottom (GL window origin)
 constexpr uint32_t kPipeRsLineSmooth    = 1u << 10;
 constexpr uint32_t kPipeRsPointSpriteLowerLeft = 1u << 11; // PointCoord.t origin at the bottom
+constexpr uint32_t kPipeRsFlatShade     = 1u << 12; // colour inputs (primary, secondary) take the provoking vertex value
+constexpr uint32_t kPipeRsTwoSide       = 1u << 13; // colour inputs take the back colour outputs on back faces
+constexpr uint32_t kPipeRsLineStipple   = 1u << 14; // kPipeSetStipple line pattern; counter restarts per primitive
+constexpr uint32_t kPipeRsPolyStipple   = 1u << 15; // kPipeSetStipple pattern masks filled polygons
+
+constexpr uint32_t kPipeBlitColor   = 1u << 0;
+constexpr uint32_t kPipeBlitDepth   = 1u << 1;
+constexpr uint32_t kPipeBlitStencil = 1u << 2;
 
 constexpr uint32_t kPipeClearColor   = 1u << 0;
 constexpr uint32_t kPipeClearDepth   = 1u << 1;

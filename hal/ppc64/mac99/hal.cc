@@ -4,6 +4,7 @@
 
 #include "hal/hal.h"
 #include "abi/endian.h"
+#include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
 
@@ -36,12 +37,19 @@ constexpr uint64_t kPpc64TimebaseHz = 25'000'000ULL;
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // ESID = 0x100
 constexpr size_t   kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB (4 x 256 MiB SLB segments)
 constexpr size_t   kUserSlbSegs  = 4u;
-constexpr size_t   kMaxAspaces   = 16;
 
-// 256 KiB Book-S 64-bit Hashed Page Table (2048 PTEGs x 8 PTEs x 16 bytes = 262144 bytes).
+// Each address space owns kUserSlbSegs consecutive VSIDs from kUserVsidBase; the kernel runs
+// in real mode without VSIDs. The 970 implements a 65-bit virtual address (37-bit VSID).
+constexpr uint64_t kUserVsidBase = 0x1000ULL, kVsidLimit = 1ULL << 37;
+constexpr uint64_t kVsidIds = (kVsidLimit - kUserVsidBase) / kUserSlbSegs - 1u;
+constexpr uint32_t kMaxAspaces = kVsidIds < 0xFFFFFFFFULL ? static_cast<uint32_t>(kVsidIds) : 0xFFFFFFFFu;
+
+// 256 KiB Book-S 64-bit Hashed Page Table (2048 PTEGs x 8 PTEs x 16 bytes) is the sole page map.
 alignas(262144) uint64_t g_htab[32768];
-bool     g_aspace_used[kMaxAspaces];
-// Book-S 64-bit Hashed Page Table (256 KiB = 2048 PTEGs x 8 PTEs x 16 bytes) is the sole page map.
+
+// The VSIDs are derived from the ID; nothing else is kept per address space.
+struct AspaceRec {};
+hal::AspaceRegistry<AspaceRec> g_aspaces;
 
 hal::MemRegion  g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
@@ -102,44 +110,46 @@ static_assert(sizeof(TrapFrame64) <= sizeof(hal::TaskContext), "TaskContext too 
 TrapFrame64*  g_current_task   = nullptr;
 hal::AspaceId g_current_aspace = 0;
 
-void register_callbacks(const hal::KernelCallbacks* cb) { g_callbacks = cb; }
+// The kernel runs in real mode, so physical addresses are kernel pointers.
+uintptr_t phys_ptr(hal::PhysAddr pa) { return static_cast<uintptr_t>(pa); }
+
+void register_callbacks(const hal::KernelCallbacks* cb) {
+    g_callbacks = cb;
+    g_aspaces.init(cb, phys_ptr, kMaxAspaces);
+}
 bool irq_enable(hal::IrqId) { return true; }
 uint64_t rtc_read_epoch() { return 0; }
 
-hal::AspaceId aspace_create() {
-    for (hal::AspaceId id = 1; id < kMaxAspaces; ++id) {
-        if (!g_aspace_used[id]) {
-            g_aspace_used[id] = true;
-            return id;
-        }
-    }
-    return hal::kInvalidAspace;
-}
+hal::AspaceId aspace_create() { return g_aspaces.alloc(); }
 
 inline uint64_t make_vsid(hal::AspaceId id, uint64_t va) {
     const uint64_t seg = (va - kUserVirtBase) >> 28; // 0..3 (256 MiB segments)
-    return 0x1000ULL + (static_cast<uint64_t>(id) << 2) + (seg & 3ULL);
+    return kUserVsidBase + static_cast<uint64_t>(id) * kUserSlbSegs + (seg & 3ULL);
 }
 
 void aspace_destroy(hal::AspaceId id) {
-    if (id == 0 || id >= kMaxAspaces) return;
-    const uint64_t vsid_base = 0x1000ULL + (static_cast<uint64_t>(id) << 2);
+    if (!g_aspaces.get(id)) return;
+    const uint64_t vsid_base = make_vsid(id, kUserVirtBase);
+    asm volatile("ptesync" ::: "memory");
     for (size_t i = 0; i < 32768; i += 2) {
-        if ((g_htab[i] & 1ULL) != 0) {
-            const uint64_t vsid = g_htab[i] >> 12;
-            if (vsid >= vsid_base && vsid < vsid_base + kUserSlbSegs) {
-                g_htab[i] = 0;
-                g_htab[i + 1] = 0;
-            }
-        }
+        if ((g_htab[i] & 1ULL) == 0) continue;
+        const uint64_t vsid = g_htab[i] >> 12;
+        if (vsid < vsid_base || vsid >= vsid_base + kUserSlbSegs) continue;
+        // Page index: low 11 bits from the PTEG hash, high 5 bits from the AVPN.
+        const uint64_t pteg = (i / 16u) ^ (((g_htab[i] & 2ULL) != 0) ? 0x7FFULL : 0ULL);
+        const uint64_t pidx = ((pteg ^ vsid) & 0x7FFULL) | (((g_htab[i] >> 7) & 0x1FULL) << 11);
+        const uint64_t va = kUserVirtBase + ((vsid - vsid_base) << 28) + (pidx << 12);
+        g_htab[i] = 0; // word 1 stays: once V drops, a concurrent insert may take the slot
+        asm volatile("ptesync; tlbie %0" : : "r"(va) : "memory");
     }
-    g_aspace_used[id] = false;
-    asm volatile("ptesync; slbia; isync" ::: "memory");
+    // The ID, and with it the VSIDs, becomes reusable only after the TLB is clean.
+    asm volatile("eieio; tlbsync; ptesync; slbia; isync" ::: "memory");
+    g_aspaces.release(id);
 }
 
 void load_user_slb(hal::AspaceId id) {
     asm volatile("isync; slbia; isync" ::: "memory");
-    if (id == 0 || id >= kMaxAspaces) return;
+    if (!g_aspaces.get(id)) return;
     for (uint64_t seg = 0; seg < kUserSlbSegs; ++seg) {
         const uint64_t seg_va = kUserVirtBase + (seg << 28);
         const uint64_t vsid = make_vsid(id, seg_va);
@@ -151,7 +161,7 @@ void load_user_slb(hal::AspaceId id) {
 }
 
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if (aspace == 0 || aspace >= kMaxAspaces) return false;
+    if (!g_aspaces.get(aspace)) return false;
     if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint64_t vsid = make_vsid(aspace, va);
     const uint64_t vpn  = (vsid << 16) | ((va >> 12) & 0xFFFFULL);
@@ -174,7 +184,7 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if (aspace == 0 || aspace >= kMaxAspaces) return false;
+    if (!g_aspaces.get(aspace)) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint64_t vsid = make_vsid(aspace, va);
     const uint64_t vpn  = (vsid << 16) | ((va >> 12) & 0xFFFFULL);
@@ -244,7 +254,6 @@ void phys_zero(hal::PhysAddr dst, size_t len) {
 
 bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
     if (len == 0) return true;
-    if (g_current_aspace == 0 || g_current_aspace >= kMaxAspaces) return false;
     if (src_va < kUserVirtBase || src_va >= kUserVirtBase + kUserVirtSize ||
         len > (kUserVirtBase + kUserVirtSize) - src_va) {
         return false;
@@ -267,7 +276,6 @@ bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
 
 bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     if (len == 0) return true;
-    if (g_current_aspace == 0 || g_current_aspace >= kMaxAspaces) return false;
     if (dst_va < kUserVirtBase || dst_va >= kUserVirtBase + kUserVirtSize ||
         len > (kUserVirtBase + kUserVirtSize) - dst_va) {
         return false;

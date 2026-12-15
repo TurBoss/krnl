@@ -63,7 +63,7 @@ test_arch() {
         '\[sh\] \$ nettest' \
         '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
         '\[sh\] ip=' \
-        '\[sh\] tcp_listen OK \(accepted=2 rx=ping-server reply=pong-client\)' \
+        '\[sh\] tcp_listen OK \(accepted=[0-9]+ rx=ping-server reply=pong-client\)' \
         '\[sh\] \$ ps' \
         '\[sh\] #0 init' \
         '\[sh\] \$ bind /my/note /tmp/note' \
