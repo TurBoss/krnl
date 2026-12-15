@@ -105,6 +105,11 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
             p.optimalTilingFeatures |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
         }
     }
+    // read-only storage images and texel buffers are texel fetches from (1D) textures
+    if (tex && !compressed && (fi.aspects & kAspColor)) {
+        p.optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+        p.bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+    }
     // linear images live in buffer memory: transfers only
     if (tex && !compressed) p.linearTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if (fi.vertex) p.bufferFeatures |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;

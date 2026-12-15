@@ -154,8 +154,40 @@ void shader_destroy(VkDevice_T& d, uint32_t id) {
     cs_words(d, w, 2);
 }
 
+void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index) {
+    if (q.ids.size() <= index || !q.ids[index]) return;
+    cs_flush(d);
+    uint32_t id;
+    size_t bytes;
+    uint8_t* shm = drm_shm(id, bytes);
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery);
+    r.handle = q.ids[index], r.flags = abi::kPipeQueryWait;
+    r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
+    abi::PipeQueryResult res{};
+    if (drm_call(r, nullptr)) __builtin_memcpy(&res, shm + sizeof(abi::DrmReq), sizeof(res));
+    else ++d.cs.errors;
+    q.value[index] = res.value, q.avail[index] = 1;
+    for (size_t i = 0; i < d.queries.size(); ++i)
+        if (d.queries[i].pool == &q && d.queries[i].index == index) {
+            d.queries[i] = d.queries.back();
+            d.queries.pop();
+            break;
+        }
+}
+
+void query_pool_release(VkDevice_T& d, QueryPool& q) {
+    for (uint32_t id : q.ids)
+        if (id) {
+            const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryDestroy, 2), id};
+            cs_words(d, w, 2);
+        }
+    cs_flush(d);
+}
+
 void submit_done(VkDevice_T& d) {
     cs_flush(d);
+    while (!d.queries.empty()) query_fetch(d, *d.queries.back().pool, d.queries.back().index);
     for (Memory* m : d.gpu_written) {
         buf_read(d, m->gem, m->gpu_lo, m->shadow + m->gpu_lo, m->gpu_hi - m->gpu_lo);
         m->gpu_lo = ~uint64_t{0}, m->gpu_hi = 0;
@@ -504,6 +536,28 @@ struct Exec {
         return &s->desc[b->first + index];
     }
 
+    // A 1D texture holding the texels of a buffer view, valid for this submission.
+    uint32_t texel_texture(const BufferView& bv) {
+        const FormatInfo& fi = format_info(bv.format);
+        Buffer* b = bv.buffer;
+        if (!b || !b->mem || fi.pipe == abi::PipeFmt::kNone || !fi.texture || fi.block != 1 || !mem_gem(d, *b->mem)) return 0;
+        if (bv.range > 0xffffffffu) return 0;
+        const uint32_t n = static_cast<uint32_t>(bv.range) / fi.bytes;
+        if (!n) return 0;
+        abi::DrmReq r{};
+        r.flags = abi::kGemFlagTexture;
+        r.width = n, r.height = 1, r.levels = 1, r.depth = 1;
+        r.fmt = static_cast<uint32_t>(fi.pipe), r.target = static_cast<uint32_t>(abi::PipeTexTarget::k1D);
+        cs_flush(d);
+        const uint32_t tex = gem_create(r);
+        if (!tex || !d.tex_temp.push(tex)) return tex ? (gem_close(d, tex), 0u) : 0u;
+        const uint32_t row = n * fi.bytes;
+        const uint32_t w[14] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeCopyTexBuffer, 14), 0, tex, 0, 0, 0, 0, n, 1, 1,
+                                b->mem->gem, static_cast<uint32_t>(b->offset + bv.offset), row, row};
+        emit(w);
+        return tex;
+    }
+
     void bind_stage(uint32_t stage, const StageProgram& prog) {
         const gpu::shader::SpirvReflection& r = prog.refl;
         if (!prog.id) return;
@@ -512,6 +566,7 @@ struct Exec {
             cs_data(d, GpuCmdOp::kPipeSetConstants, a, 3, push, sizeof(push));
         }
         if (!desc_dirty) return;
+        Vec<uint32_t> sizes; // OpArrayLength ranges in the hidden sizes cbuf
         for (const gpu::shader::UboBinding& u : r.ubos) {
             const DescriptorSetLayoutBinding* lb = nullptr;
             const SetBind* sb = nullptr;
@@ -521,10 +576,19 @@ struct Exec {
                 uint64_t o = ds->buffer->offset + ds->offset;
                 if (lb->dynamic != 0xffffffffu && lb->dynamic + u.index < sb->ndyn) o += dyn[sb->dyn + lb->dynamic + u.index];
                 h = ds->buffer->mem->gem, off = static_cast<uint32_t>(o);
-                size = static_cast<uint32_t>(ds->range > 65536u ? 65536u : ds->range);
+                size = static_cast<uint32_t>(ds->range > gpu::shader::kMaxStorageBufferBytes ? gpu::shader::kMaxStorageBufferBytes : ds->range);
+            }
+            if (u.size_offset != gpu::shader::kNoBinding) {
+                const size_t i = u.size_offset / 4u;
+                if (sizes.size() <= i) sizes.resize(i + 1);
+                if (i < sizes.size()) sizes[i] = size;
             }
             const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBindConstBuffer, 6), stage, u.cbuf, h, off, size};
             emit(w);
+        }
+        if (r.sizes_cbuf && !sizes.empty()) {
+            const uint32_t a[3] = {stage, r.sizes_cbuf, static_cast<uint32_t>(sizes.size() * 4u)};
+            cs_data(d, GpuCmdOp::kPipeSetConstants, a, 3, sizes.data(), sizes.size() * 4u);
         }
         for (const gpu::shader::TexBinding& t : r.textures) {
             const Descriptor* ds = find_desc(t.image_set, t.image_binding, t.image_index, nullptr, nullptr);
@@ -534,11 +598,25 @@ struct Exec {
             else if (t.sampler_set != gpu::shader::kNoBinding)
                 if (const Descriptor* sd = find_desc(t.sampler_set, t.sampler_binding, t.sampler_index, nullptr, nullptr)) s = sd->sampler;
             uint32_t h = abi::kPipeNone, target = static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz = 0, base = 0, maxl = 0;
-            // views must match the image's dimensionality and cover its layers: kPipeSetTexture has no layer range
-            if (v && v->image->gem && !v->image->swapchain && view_target(v->type) == v->image->target) {
+            swz = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | uint32_t{abi::kPipeSwzA} << 24;
+            if (t.kind == gpu::shader::TexKind::kTexelBuffer) {
+                // texel buffers are read as a 1D texture copy of the view's range
+                target = static_cast<uint32_t>(abi::PipeTexTarget::k1D);
+                if (ds && ds->texel) h = texel_texture(*ds->texel);
+                if (!h) h = abi::kPipeNone;
+            } else if (v && v->image->gem && !v->image->swapchain && view_target(v->type) == v->image->target) {
+                // views must match the image's dimensionality and cover its layers: kPipeSetTexture has no layer range
                 h = v->image->gem, target = static_cast<uint32_t>(v->image->target);
                 swz = v->swz[0] | v->swz[1] << 8 | v->swz[2] << 16 | uint32_t{v->swz[3]} << 24;
                 base = v->range.baseMipLevel, maxl = base + v->range.levelCount - 1u;
+                // storage images read whole texels without the component mapping
+                if (t.kind == gpu::shader::TexKind::kStorageImage) {
+                    const uint8_t* fs = format_info(v->format).swz;
+                    swz = fs[0] | fs[1] << 8 | fs[2] << 16 | uint32_t{fs[3]} << 24;
+                    maxl = base;
+                    if (v->image->target == abi::PipeTexTarget::kCube || v->image->target == abi::PipeTexTarget::kCubeArray)
+                        h = abi::kPipeNone; // the shader expects the faces as a 2D array
+                }
             }
             const uint32_t tw[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 8), stage, t.unit, h, target, swz, base, maxl};
             emit(tw);
@@ -807,6 +885,11 @@ struct Exec {
         const uint32_t w = ((c.flags & VK_QUERY_RESULT_64_BIT) ? 8u : 4u) * ((c.flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2u : 1u);
         for (uint32_t i = 0; i < c.count; ++i) {
             const uint32_t k = c.first + i;
+            for (const PendingQuery& p : d.queries)
+                if (p.pool == c.pool && p.index == k) {
+                    query_fetch(d, *c.pool, k);
+                    break;
+                }
             if (!c.pool->avail[k] && !(c.flags & (VK_QUERY_RESULT_PARTIAL_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT))) continue;
             uint8_t b[16];
             query_bytes(*c.pool, k, c.flags, b);
@@ -930,8 +1013,26 @@ void Exec::run(const VkCommandBuffer_T& cb) {
             for (uint32_t i = 0; i < c.count; ++i) c.pool->avail[c.first + i] = 0, c.pool->value[c.first + i] = 0;
             break;
         }
-        case Op::kBeginQuery: break;
-        case Op::kEndQuery: break; // occlusion counting needs the pipe query ABI
+        case Op::kBeginQuery: {
+            const CQuery& c = *static_cast<const CQuery*>(a);
+            QueryPool& q = *c.pool;
+            if (q.type != VK_QUERY_TYPE_OCCLUSION) break;
+            if (!q.ids[c.first]) q.ids[c.first] = d.next_query++;
+            q.avail[c.first] = 0;
+            const uint32_t w[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), q.ids[c.first],
+                                   static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed), 0};
+            emit(w);
+            break;
+        }
+        case Op::kEndQuery: {
+            const CQuery& c = *static_cast<const CQuery*>(a);
+            QueryPool& q = *c.pool;
+            if (q.type != VK_QUERY_TYPE_OCCLUSION || !q.ids[c.first]) break;
+            const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), q.ids[c.first]};
+            emit(w);
+            d.queries.push({&q, c.first});
+            break;
+        }
         case Op::kTimestamp: {
             // timestampValidBits is 0: the value carries no timing information
             const CQuery& c = *static_cast<const CQuery*>(a);

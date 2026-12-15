@@ -68,6 +68,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.largePoints = cap_f32(caps(p).max_point_size, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
+    s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     return s;
 }
 
@@ -233,9 +234,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxImageDimension3D = (c.features & abi::kPipeFeatTex3d) ? (c.max_tex3d_size ? c.max_tex3d_size : 256u) : 0u;
     l.maxImageDimensionCube = (c.features & abi::kPipeFeatTexCube) ? (c.max_cube_size ? c.max_cube_size : tex) : 0u;
     l.maxImageArrayLayers = (c.features & abi::kPipeFeatTexArray) ? (c.max_layers ? c.max_layers : 256u) : 1u;
-    l.maxTexelBufferElements = 0;
+    l.maxTexelBufferElements = tex; // texel buffers are bound as 1D textures
     l.maxUniformBufferRange = 65536;
-    l.maxStorageBufferRange = 0;
+    l.maxStorageBufferRange = gpu::shader::kMaxStorageBufferBytes; // read through constant buffers
     l.maxPushConstantsSize = 128;
     l.maxMemoryAllocationCount = 4096;
     l.maxSamplerAllocationCount = 4000;
@@ -245,16 +246,16 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     const uint32_t units = c.max_fs_units ? c.max_fs_units : 16u;
     l.maxPerStageDescriptorSamplers = units;
     l.maxPerStageDescriptorUniformBuffers = 15; // IR constant buffers 1..15
-    l.maxPerStageDescriptorStorageBuffers = 0;
+    l.maxPerStageDescriptorStorageBuffers = 14; // cbufs 1..15 shared with uniform buffers and range sizes
     l.maxPerStageDescriptorSampledImages = units;
-    l.maxPerStageDescriptorStorageImages = 0;
-    l.maxPerStageDescriptorInputAttachments = 0;
+    l.maxPerStageDescriptorStorageImages = units;
+    l.maxPerStageDescriptorInputAttachments = units;
     l.maxPerStageResources = units + 15 + (c.max_targets ? c.max_targets : 1u);
     l.maxDescriptorSetSamplers = l.maxDescriptorSetSampledImages = 4096;
     l.maxDescriptorSetUniformBuffers = 4096;
     l.maxDescriptorSetUniformBuffersDynamic = 4096;
-    l.maxDescriptorSetStorageBuffers = l.maxDescriptorSetStorageBuffersDynamic = 0;
-    l.maxDescriptorSetStorageImages = l.maxDescriptorSetInputAttachments = 0;
+    l.maxDescriptorSetStorageBuffers = l.maxDescriptorSetStorageBuffersDynamic = 4096;
+    l.maxDescriptorSetStorageImages = l.maxDescriptorSetInputAttachments = 4096;
     l.maxVertexInputAttributes = c.max_attribs ? c.max_attribs : 16u;
     l.maxVertexInputBindings = 16;
     l.maxVertexInputAttributeOffset = 2047;
@@ -521,15 +522,20 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice device, const VkQueryP
     auto* q = make<QueryPool>(pick(device, pAllocator));
     if (!q) return VK_ERROR_OUT_OF_HOST_MEMORY;
     q->type = ci->queryType, q->count = ci->queryCount;
-    if (!q->value.resize(q->count) || !q->avail.resize(q->count))
+    if (!q->value.resize(q->count) || !q->avail.resize(q->count) ||
+        (q->type == VK_QUERY_TYPE_OCCLUSION && !q->ids.resize(q->count)))
         return destroy(pick(device, pAllocator), q), VK_ERROR_OUT_OF_HOST_MEMORY;
     for (uint32_t i = 0; i < q->count; ++i) q->value[i] = 0, q->avail[i] = 0;
+    for (uint32_t& id : q->ids) id = 0;
     *pPool = handle<VkQueryPool>(q);
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(VkDevice device, VkQueryPool pool, const VkAllocationCallbacks* pAllocator) {
-    destroy(pick(device, pAllocator), VKO(QueryPool, pool));
+    QueryPool* q = VKO(QueryPool, pool);
+    if (!q) return;
+    query_pool_release(*device, *q);
+    destroy(pick(device, pAllocator), q);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice, VkQueryPool pool, uint32_t first, uint32_t count,

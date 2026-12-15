@@ -223,6 +223,13 @@ struct QueryPool {
     uint32_t count = 0;
     Vec<uint64_t> value;
     Vec<uint8_t> avail;
+    Vec<uint32_t> ids; // occlusion: pipe query id per query (0: not created yet)
+};
+
+// Occlusion query ended in the current submission, result fetched after the stream
+struct PendingQuery {
+    QueryPool* pool;
+    uint32_t index;
 };
 
 struct CommandPool {
@@ -312,6 +319,8 @@ struct VkDevice_T {
     uint32_t scratch = 0;                     // GEM buffer for image to image copies
     uint32_t scratch_bytes = 0;
     vki::Vec<uint32_t> tex_temp;              // per-submission textures (texel buffer copies), closed after flush
+    vki::Vec<vki::PendingQuery> queries;      // occlusion results to fetch
+    uint32_t next_query = 1;                  // pipe query ids (per gpu-srv client)
     const VkAllocationCallbacks* a() const { return has_alloc ? &alloc : nullptr; }
 };
 
@@ -347,6 +356,8 @@ uint64_t linear_level_offset(const Image& img, uint32_t level, uint32_t layer, V
 // Command buffer execution (vk_exec.cc)
 VkResult execute(VkDevice_T& d, const VkSubmitInfo& sub);
 void submit_done(VkDevice_T& d);
+void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index);
+void query_pool_release(VkDevice_T& d, QueryPool& q);
 
 
 } // namespace vki
