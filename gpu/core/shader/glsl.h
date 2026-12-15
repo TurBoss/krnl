@@ -108,6 +108,9 @@ struct Shader {
 
 // Compiles one shader; returns out.ok. The source need not be NUL-terminated.
 bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shader& out);
+// Compiles the n shaders attached to one stage of a program as separate compilation units: each is
+// preprocessed on its own and globals declared in several units are one variable.
+bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out);
 
 struct AttribBinding {
     const char* name;

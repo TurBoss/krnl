@@ -87,7 +87,7 @@ struct Struct {
 
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
-                   kSymParam = 32, kSymReadOnly = 64, kSymDynIndex = 128, kSymUsed = 256;
+                   kSymParam = 32, kSymReadOnly = 64, kSymDynIndex = 128, kSymUsed = 256, kSymInitialized = 512;
 
 struct Symbol {
     uint32_t name;
