@@ -2213,7 +2213,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    char mac_str[48];
+    char mac_str[160];
     char arp_str[96];
     char ping_str[64];
     char tcp_str[48];
@@ -2261,6 +2261,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
         size_t pos = append_mac(mac_str, 0, dev.nic->mac);
         pos = usr::append_str(mac_str, pos, " (tx=1)");
+        if (dev.nic->diag_xid != 0 || dev.nic->diag_tx_ok != 0 || dev.nic->diag_tx_fail != 0) {
+            auto put_hex = [&](uint32_t v) {
+                pos = usr::append_str(mac_str, pos, "0x");
+                char hb[8];
+                int n = 0;
+                do {
+                    const uint32_t d = v & 0xFu;
+                    hb[n++] = static_cast<char>(d < 10 ? ('0' + d) : ('a' + d - 10));
+                    v >>= 4;
+                } while (v != 0 && n < 8);
+                while (n > 0) mac_str[pos++] = hb[--n];
+            };
+            pos = usr::append_str(mac_str, pos, " xid="); put_hex(dev.nic->diag_xid);
+            pos = usr::append_str(mac_str, pos, " phy="); put_hex(dev.nic->diag_phy);
+            pos = usr::append_str(mac_str, pos, " isr="); put_hex(dev.nic->diag_isr);
+            pos = usr::append_str(mac_str, pos, " misc="); put_hex(dev.nic->diag_misc);
+            pos = usr::append_str(mac_str, pos, " txok="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_tx_ok);
+            pos = usr::append_str(mac_str, pos, " txfail="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_tx_fail);
+            pos = usr::append_str(mac_str, pos, " rxok="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_rx_ok);
+        }
         mac_str[pos] = '\0';
         size_t ipos = 0;
         ipos = usr::append_str(ip_str, ipos, "ip=");

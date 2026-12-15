@@ -164,7 +164,13 @@ bool rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len, bool wait_d
             if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) break;
         }
         nic_mb();
+        if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) ++d->base.diag_tx_ok;
+        else ++d->base.diag_tx_fail;
+    } else {
+        ++d->base.diag_tx_ok;
     }
+    d->base.diag_isr = r16(d->mmio, kRegIsr);
+    d->base.diag_phy = r8(d->mmio, kRegPhyStatus);
     return true;
 }
 
@@ -220,6 +226,7 @@ bool rtl8111_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* 
         *frame_out = reinterpret_cast<const volatile uint8_t*>(d->pkt_va + static_cast<uintptr_t>(idx) * kRxBufStride);
         *len_out   = plen;
         *token_out = idx;
+        ++d->base.diag_rx_ok;
         return true;
     }
     return false;
@@ -413,6 +420,10 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     d.base.name                = "rtl8111";
     d.base.rx_ring_size        = d.rx_ring_size;
+    d.base.diag_xid            = xid;
+    d.base.diag_phy            = r8(d.mmio, kRegPhyStatus);
+    d.base.diag_misc           = r32(d.mmio, kRegMisc);
+    d.base.diag_isr            = r16(d.mmio, kRegIsr);
     d.base.needs_rx_poll_sleep = true;
     d.base.tx_frame            = rtl8111_tx_frame;
     d.base.tx_frame_direct     = rtl8111_tx_frame_direct;
