@@ -1338,6 +1338,7 @@ void glDepthFunc(GLenum func) {
 }
 
 void glClearColor(GLclampf r, GLclampf g_c, GLclampf b, GLclampf a) {
+    if (dl_record(DlOp{DlOpKind::kClearColor, 0, {r, g_c, b, a}})) return;
     float* cc = ctx().clear_color;
     cc[0] = clamp01(r), cc[1] = clamp01(g_c), cc[2] = clamp01(b), cc[3] = clamp01(a);
     ctx().clear_rgb = (static_cast<uint32_t>(clamp_u8(r)) << 16) |
@@ -1419,6 +1420,7 @@ void glClear(GLbitfield mask) {
     GlContext& g = ctx();
     if (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_ACCUM_BUFFER_BIT))
         return set_err(GL_INVALID_VALUE);
+    if (dl_record(DlOp{DlOpKind::kClear, mask, {}})) return;
     if (!g.ready || !fb_draw_ok()) return;
     flush_tris();
     if (!g.color_mask_all) mask &= ~static_cast<GLbitfield>(GL_COLOR_BUFFER_BIT);
@@ -2105,6 +2107,14 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.front_ccw ? GL_CCW : GL_CW);
     } else if (pname == GL_MATRIX_MODE) {
         params[0] = static_cast<GLint>(g.mat_mode);
+    } else if (pname == GL_LIST_BASE) {
+        params[0] = static_cast<GLint>(g.list_base);
+    } else if (pname == GL_LIST_INDEX) {
+        params[0] = static_cast<GLint>(g.rec_list_id);
+    } else if (pname == GL_LIST_MODE) {
+        params[0] = g.rec_list_id ? static_cast<GLint>(g.rec_exec ? GL_COMPILE_AND_EXECUTE : GL_COMPILE) : 0;
+    } else if (pname == GL_MAX_LIST_NESTING) {
+        params[0] = static_cast<GLint>(kMaxListNesting);
     } else if (pname == GL_RGBA_MODE) {
         params[0] = 1;
     } else if (pname == GL_INDEX_MODE || pname == GL_STEREO) {
@@ -3292,11 +3302,13 @@ void glEndList() {
 }
 
 void glCallList(GLuint list) {
+    if (dl_record(DlOp{DlOpKind::kCallList, list, {}})) return;
     const DisplayList* found = dlist(list);
-    if (!found || !found->allocated) return;
+    if (!found || !found->allocated || ctx().list_depth >= kMaxListNesting) return;
     const DisplayList& dl = *found;
     const uint32_t saved = ctx().rec_list_id;
     ctx().rec_list_id = 0u;
+    ++ctx().list_depth;
     for (const DlBlock* block = dl.first; block; block = block->next) {
         for (size_t i = 0; i < block->count; ++i) {
             const DlOp& op = block->ops[i];
@@ -3319,10 +3331,47 @@ void glCallList(GLuint list) {
             case DlOpKind::kPopMat:     glPopMatrix(); break;
             case DlOpKind::kBindTex:    glBindTexture(static_cast<GLenum>(op.f[0]), op.e0); break;
             case DlOpKind::kShadeModel: glShadeModel(op.e0); break;
+            case DlOpKind::kCallList:   glCallList(op.e0 + (op.f[0] != 0.0f ? ctx().list_base : 0u)); break;
+            case DlOpKind::kListBase:   glListBase(op.e0); break;
+            case DlOpKind::kClear:      glClear(op.e0); break;
+            case DlOpKind::kClearColor: glClearColor(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             }
         }
     }
+    --ctx().list_depth;
     ctx().rec_list_id = saved;
+}
+
+void glListBase(GLuint base) {
+    if (dl_record(DlOp{DlOpKind::kListBase, base, {}})) return;
+    ctx().list_base = base;
+}
+
+// Lists named by an array of the given type, offset by the list base at execution (GL 2.1 section 5.4)
+void glCallLists(GLsizei n, GLenum type, const GLvoid* lists) {
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    const uint32_t size = type == GL_BYTE || type == GL_UNSIGNED_BYTE ? 1u
+                        : type == GL_SHORT || type == GL_UNSIGNED_SHORT || type == GL_2_BYTES ? 2u
+                        : type == GL_3_BYTES ? 3u
+                        : type == GL_INT || type == GL_UNSIGNED_INT || type == GL_FLOAT || type == GL_4_BYTES ? 4u : 0u;
+    if (!size) return set_err(GL_INVALID_ENUM);
+    if (!lists) return;
+    const auto* p = static_cast<const uint8_t*>(lists);
+    for (GLsizei i = 0; i < n; ++i, p += size) {
+        uint32_t id = 0;
+        switch (type) {
+        case GL_BYTE: id = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(p[0]))); break;
+        case GL_SHORT: { int16_t v; __builtin_memcpy(&v, p, 2); id = static_cast<uint32_t>(static_cast<int32_t>(v)); break; }
+        case GL_UNSIGNED_SHORT: { uint16_t v; __builtin_memcpy(&v, p, 2); id = v; break; }
+        case GL_INT: case GL_UNSIGNED_INT: __builtin_memcpy(&id, p, 4); break;
+        case GL_FLOAT: { float v; __builtin_memcpy(&v, p, 4); id = static_cast<uint32_t>(static_cast<int64_t>(v)); break; }
+        default:
+            for (uint32_t k = 0; k < size; ++k) id = id << 8 | p[k]; // GL_UNSIGNED_BYTE, GL_n_BYTES: big endian
+            break;
+        }
+        if (dl_record(DlOp{DlOpKind::kCallList, id, {1.0f, 0, 0, 0}})) continue;
+        glCallList(ctx().list_base + id);
+    }
 }
 
 GLboolean glIsList(GLuint list) {
@@ -4247,6 +4296,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glDrawRangeElementsEXT, glDrawRangeElements),
         GL_PROC(glEnable),
         GL_PROC(glEnableClientState),
+        GL_PROC(glListBase),
+        GL_PROC(glCallLists),
         GL_PROC(glEnd),
         GL_PROC(glEndList),
         GL_PROC(glEndQuery),

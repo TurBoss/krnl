@@ -178,10 +178,13 @@ struct GlTexUnit {
     GLsizei     va_uv_stride;
 };
 
+constexpr uint32_t kMaxListNesting = 64; // GL_MAX_LIST_NESTING
+
 enum class DlOpKind : uint8_t {
     kBegin = 1, kEnd, kVertex3f, kColor4f, kNormal3f, kTexCoord2f,
     kEnable, kDisable, kTranslate, kRotate, kScale, kPushMat, kPopMat,
     kBindTex, kShadeModel, kRasterPos4f, kWindowPos3f, kIndexf,
+    kCallList, kListBase, kClear, kClearColor,
 };
 
 struct DlOp {
@@ -455,6 +458,7 @@ struct GlContext {
     // Display list recording state
     uint32_t  rec_list_id;
     bool      rec_exec, rec_failed;
+    uint32_t  list_base, list_depth;
     DisplayList recording;
 };
 
