@@ -734,6 +734,8 @@ uint32_t Parser::expr() {
         advance();
         const uint32_t r = assignment();
         if (erroneous(l) || erroneous(r)) l = err_node(at);
+        // Desktop GLSL folds a sequence of constants to its last operand (as other compilers); ES 1.00 does not
+        else if (!sh.es && is_const(l) && is_const(r)) l = r;
         else l = node(NK::kComma, ty(r), at, l, r);
     }
     return l;
