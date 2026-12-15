@@ -186,6 +186,7 @@ enum class DlOpKind : uint8_t {
     kEnable, kDisable, kTranslate, kRotate, kScale, kPushMat, kPopMat,
     kBindTex, kShadeModel, kRasterPos4f, kWindowPos3f, kIndexf,
     kCallList, kListBase, kClear, kClearColor, kMaterial, kLight, kLightModel, kColorMaterial, kVertexAttrib,
+    kRect, kBitmap, kDrawList,
 };
 
 struct DlOp {
@@ -193,6 +194,7 @@ struct DlOp {
     GLenum   e0;
     float    f[4];
     GLenum   e1 = 0u;
+    void*    blob = nullptr; // owned payload: bitmap bits (kBitmap), nested DisplayList (kDrawList)
 };
 
 // Lists are chains of heap blocks; released blocks are reused by later recordings.
@@ -542,6 +544,9 @@ inline GlQuery* find_query(GlContext& g, uint32_t id) {
 
 void set_err(GLenum e);
 void color_material_apply();
+// Compiles a vertex-array draw of count elements into the open list; true when it must not execute now
+bool dl_compile_draw(GLenum mode, GLsizei count, const GLint* first, GLenum type, const uint8_t* indices);
+void bitmap_exec(uint32_t w, uint32_t h, const float* orig_move, const uint8_t* bits);
 bool dl_record(const DlOp& op); // true when the call is only compiled into the open list
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out);
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes);
