@@ -372,6 +372,7 @@ struct GlContext {
     float     vp_gl_y;           // viewport and scissor in GL window coordinates (origin bottom-left)
     int32_t   sc_gl[4];
     GlTexUnit tex_units[kMaxTexUnits];
+    GlTexture def_tex[kTgtCount]; // texture objects named 0 (GL 2.1 section 3.8.12), bound as kDefTex + target
     GlProxy   proxy[kTgtCount];
     DynArray<SavedAttrib> attrib_stack;
 
@@ -466,11 +467,19 @@ struct GlContext {
 extern uint8_t g_gl_storage[];
 inline GlContext& ctx() { return *reinterpret_cast<GlContext*>(g_gl_storage); }
 
+// Internal names of the default texture objects; queries report them as 0
+constexpr uint32_t kDefTex = 0xfffffff0u;
+inline uint32_t tex_user_name(uint32_t id) { return id >= kDefTex ? 0u : id; }
 inline GlTexture* find_tex(GlContext& g, uint32_t id) {
+    if (id >= kDefTex) return id - kDefTex < kTgtCount && g.def_tex[id - kDefTex].allocated ? &g.def_tex[id - kDefTex] : nullptr;
     return (id > 0u && id <= g.textures.count) ? &g.textures[id - 1u] : nullptr;
 }
 inline const GlTexture* find_tex(const GlContext& g, uint32_t id) {
-    return (id > 0u && id <= g.textures.count) ? &g.textures[id - 1u] : nullptr;
+    return find_tex(const_cast<GlContext&>(g), id);
+}
+inline uint32_t tex_name(const GlContext& g, const GlTexture& t) {
+    const auto d = &t - g.def_tex;
+    return d >= 0 && d < kTgtCount ? kDefTex + static_cast<uint32_t>(d) : static_cast<uint32_t>(&t - &g.textures[0]) + 1u;
 }
 inline void init_tex(GlTexture& t) {
     t = GlTexture{};
@@ -484,6 +493,15 @@ inline void init_tex(GlTexture& t) {
 }
 inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
     if (id == 0u) return nullptr;
+    if (id >= kDefTex) {
+        if (id - kDefTex >= kTgtCount) return nullptr;
+        GlTexture& t = g.def_tex[id - kDefTex];
+        if (!t.allocated) {
+            init_tex(t);
+            t.target = id == kDefTex + kTgt1D ? GL_TEXTURE_1D : id == kDefTex + kTgt3D ? GL_TEXTURE_3D : GL_TEXTURE_2D;
+        }
+        return &t;
+    }
     if (id > g.textures.count && !g.textures.resize(id)) return nullptr;
     GlTexture& t = g.textures[id - 1u];
     if (!t.allocated) init_tex(t);

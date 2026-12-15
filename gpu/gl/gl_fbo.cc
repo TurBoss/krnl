@@ -496,7 +496,7 @@ bool fb_read_ok() {
 // Rendering since the last copy reaches the texture before it is read or changed.
 void tex_resolve(GlTexture& t) {
     GlContext& g = ctx();
-    const uint32_t name = static_cast<uint32_t>(&t - &g.textures[0]) + 1u;
+    const uint32_t name = tex_name(g, t);
     for (size_t i = 0; i < g.tex_rts.count; ++i) {
         GlTexRt& rt = g.tex_rts[i];
         if (rt.handle && rt.dirty && rt.tex == name) rt_store(g, t, rt);
@@ -507,7 +507,7 @@ void tex_resolve(GlTexture& t) {
 void tex_changed(GlTexture& t) {
     GlContext& g = ctx();
     ++t.gen;
-    const uint32_t name = static_cast<uint32_t>(&t - &g.textures[0]) + 1u;
+    const uint32_t name = tex_name(g, t);
     const GlFbo* d = find_fbo(g, g.bound_fbo);
     const GlFbo* r = find_fbo(g, g.read_fbo);
     if ((d && fbo_uses(*d, GL_TEXTURE, name)) || (r && fbo_uses(*r, GL_TEXTURE, name))) fb_update();
