@@ -1104,6 +1104,9 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.light_model_amb[0] = g.light_model_amb[1] = g.light_model_amb[2] = 0.2f; g.light_model_amb[3] = 1.0f;
     g.mat.amb[0] = g.mat.amb[1] = g.mat.amb[2] = 0.2f; g.mat.amb[3] = 1.0f;
     g.mat.diff[0] = g.mat.diff[1] = g.mat.diff[2] = 0.8f; g.mat.diff[3] = 1.0f;
+    g.mat.spec[3] = g.mat.emis[3] = 1.0f;
+    g.mat_back = g.mat;
+    g.color_mat_face = GL_FRONT_AND_BACK;
     for (auto& l : g.lights) {
         l.pos[2] = l.eye_pos[2] = 1.0f;
         l.amb[3] = l.diff[3] = l.spec[3] = 1.0f;
@@ -1552,7 +1555,11 @@ static void set_gl_cap(GLenum cap, bool en) {
     else if (cap == GL_COLOR_SUM)             apply(g.color_sum_en, true);
     else if (cap == GL_ALPHA_TEST)            apply(g.alpha_test, true);
     else if (cap == GL_LIGHTING)              apply(g.lighting_en, false);
-    else if (cap == GL_COLOR_MATERIAL)        apply(g.color_mat_en, false);
+    else if (cap == GL_COLOR_MATERIAL)        apply(g.color_mat_en, false), color_material_apply();
+    // Client array enables through glEnable, as compatibility profiles accept (Mesa _mesa_set_enable)
+    else if (cap == GL_VERTEX_ARRAY || cap == GL_COLOR_ARRAY || cap == GL_NORMAL_ARRAY || cap == GL_TEXTURE_COORD_ARRAY ||
+             cap == GL_SECONDARY_COLOR_ARRAY || cap == GL_FOG_COORD_ARRAY)
+        en ? glEnableClientState(cap) : glDisableClientState(cap);
     else if (cap == GL_NORMALIZE)             apply(g.normalize_en, false);
     else if (cap == GL_RESCALE_NORMAL)        apply(g.rescale_norm_en, false);
     else if (cap == GL_FOG)                   apply(g.fog_en, false, true);
@@ -1796,6 +1803,8 @@ void glPushAttrib(GLbitfield mask) {
     s.poly_mode = g.poly_mode; s.poly_mode_front = g.poly_mode_front; s.poly_mode_back = g.poly_mode_back;
     s.poly_offset_factor = g.poly_offset_factor; s.poly_offset_units = g.poly_offset_units;
     s.shade_model = g.shade_model; s.color_mat_mode = g.color_mat_mode; s.mat = g.mat;
+    s.mat_back = g.mat_back, s.color_mat_face = g.color_mat_face, s.color_ctrl = g.color_ctrl;
+    s.light_two_side = g.light_two_side, s.light_local_viewer = g.light_local_viewer;
     for (int i = 0; i < 4; ++i) s.light_model_amb[i] = g.light_model_amb[i];
     s.fog_mode = g.fog_mode; s.fog_start = g.fog_start; s.fog_end = g.fog_end; s.fog_density = g.fog_density;
     for (int i = 0; i < 4; ++i) s.fog_color[i] = g.fog_color[i];
@@ -1867,6 +1876,8 @@ void glPopAttrib() {
     if (m & GL_LIGHTING_BIT) {
         g.lighting_en = s.lighting_en; g.color_mat_en = s.color_mat_en;
         g.shade_model = s.shade_model; g.color_mat_mode = s.color_mat_mode; g.mat = s.mat;
+        g.mat_back = s.mat_back, g.color_mat_face = s.color_mat_face, g.color_ctrl = s.color_ctrl;
+        g.light_two_side = s.light_two_side, g.light_local_viewer = s.light_local_viewer;
         for (int i = 0; i < 4; ++i) g.light_model_amb[i] = s.light_model_amb[i];
         for (size_t i = 0; i < kMaxGlLights; ++i) g.lights[i].enabled = s.light_en[i];
     }
@@ -1967,6 +1978,12 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_FOG_DENSITY:     return put(&g.fog_density, 1);
     case GL_FOG_COLOR:       return put(g.fog_color, 4);
     case GL_FOG_MODE:        p[0] = static_cast<float>(g.fog_mode); return 1;
+    case GL_LIGHT_MODEL_AMBIENT:       return put(g.light_model_amb, 4);
+    case GL_LIGHT_MODEL_LOCAL_VIEWER:  p[0] = g.light_local_viewer ? 1.0f : 0.0f; return 1;
+    case GL_LIGHT_MODEL_TWO_SIDE:      p[0] = g.light_two_side ? 1.0f : 0.0f; return 1;
+    case GL_LIGHT_MODEL_COLOR_CONTROL: p[0] = static_cast<float>(g.color_ctrl); return 1;
+    case GL_COLOR_MATERIAL_FACE:       p[0] = static_cast<float>(g.color_mat_face); return 1;
+    case GL_COLOR_MATERIAL_PARAMETER:  p[0] = static_cast<float>(g.color_mat_mode); return 1;
     case GL_UNPACK_ROW_LENGTH:  p[0] = static_cast<float>(g.unpack_row_len); return 1;
     case GL_UNPACK_SKIP_PIXELS: p[0] = static_cast<float>(g.unpack_skip_px); return 1;
     case GL_UNPACK_SKIP_ROWS:   p[0] = static_cast<float>(g.unpack_skip_rows); return 1;
@@ -1982,7 +1999,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     GLfloat fs[4];
     if (const int n = get_float_state(pname, fs)) {
         // Colours map to the full integer range, other values round (GL 2.1 section 6.1.2).
-        const bool color = pname == GL_CURRENT_RASTER_COLOR || pname == GL_FOG_COLOR;
+        const bool color = pname == GL_CURRENT_RASTER_COLOR || pname == GL_FOG_COLOR || pname == GL_LIGHT_MODEL_AMBIENT;
         for (int i = 0; i < n; ++i) {
             double v = color ? (4294967295.0 * fs[i] - 1.0) / 2.0 : fs[i];
             v = v < 0.0 ? v - 0.5 : v + 0.5;
@@ -1990,6 +2007,9 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         }
         if (pname == GL_INDEX_WRITEMASK) params[0] = static_cast<GLint>(ctx().index_mask);
         if (pname == GL_FOG_MODE) params[0] = static_cast<GLint>(ctx().fog_mode);
+        if (pname == GL_LIGHT_MODEL_COLOR_CONTROL) params[0] = static_cast<GLint>(ctx().color_ctrl);
+        if (pname == GL_COLOR_MATERIAL_FACE) params[0] = static_cast<GLint>(ctx().color_mat_face);
+        if (pname == GL_COLOR_MATERIAL_PARAMETER) params[0] = static_cast<GLint>(ctx().color_mat_mode);
         return;
     }
     const GlContext& g = ctx();
@@ -2680,8 +2700,56 @@ void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz) {
 void glNormal3fv(const GLfloat* v) { if (v) glNormal3f(v[0], v[1], v[2]); }
 
 
+namespace {
+
+// Floats a light parameter takes, 0 for an invalid pname
+int light_count(GLenum pname) {
+    switch (pname) {
+    case GL_AMBIENT: case GL_DIFFUSE: case GL_SPECULAR: case GL_POSITION: return 4;
+    case GL_SPOT_DIRECTION: return 3;
+    case GL_SPOT_EXPONENT: case GL_SPOT_CUTOFF: case GL_CONSTANT_ATTENUATION: case GL_LINEAR_ATTENUATION:
+    case GL_QUADRATIC_ATTENUATION: return 1;
+    default: return 0;
+    }
+}
+
+bool face_ok(GLenum face) { return face == GL_FRONT || face == GL_BACK || face == GL_FRONT_AND_BACK; }
+
+// Material members (bit 0 ambient, 1 diffuse, 2 specular, 3 emission) the current colour drives
+uint32_t color_mat_bits(GLenum mode) {
+    return mode == GL_AMBIENT ? 1u : mode == GL_DIFFUSE ? 2u : mode == GL_AMBIENT_AND_DIFFUSE ? 3u
+         : mode == GL_SPECULAR ? 4u : mode == GL_EMISSION ? 8u : 0u;
+}
+
+void set_material(GlMaterial& m, uint32_t bits, const float* v) {
+    float* dst[4] = {m.amb, m.diff, m.spec, m.emis};
+    for (uint32_t i = 0; i < 4; ++i)
+        if (bits >> i & 1u) for (int c = 0; c < 4; ++c) dst[i][c] = v[c];
+}
+
+} // namespace
+
+namespace glint {
+
+// GL_COLOR_MATERIAL: the tracked members of the tracked faces follow the current colour (GL 2.1 section 2.14.3)
+void color_material_apply() {
+    GlContext& g = ctx();
+    if (!g.color_mat_en) return;
+    const float c[4] = {g.cur_r, g.cur_g, g.cur_b, g.cur_a};
+    const uint32_t bits = color_mat_bits(g.color_mat_mode);
+    if (g.color_mat_face != GL_BACK) set_material(g.mat, bits, c);
+    if (g.color_mat_face != GL_FRONT) set_material(g.mat_back, bits, c);
+}
+
+} // namespace glint
+
 void glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
-    if (light < GL_LIGHT0 || light >= GL_LIGHT0 + kMaxGlLights || !params) { set_err(GL_INVALID_ENUM); return; }
+    if (light < GL_LIGHT0 || light >= GL_LIGHT0 + kMaxGlLights || !light_count(pname)) return set_err(GL_INVALID_ENUM);
+    if (!params) return;
+    DlOp op{DlOpKind::kLight, light, {}, pname};
+    for (int i = 0; i < light_count(pname); ++i) op.f[i] = params[i];
+    if (dl_record(op)) return;
+    flush_tris();
     GlLight& L = ctx().lights[light - GL_LIGHT0];
     if (pname == GL_POSITION) {
         const Mat4& mv = ctx().mv_stack[ctx().mv_top];
@@ -2702,47 +2770,123 @@ void glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
     } else if (pname == GL_SPOT_CUTOFF) {
         if ((params[0] < 0.0f || params[0] > 90.0f) && params[0] != 180.0f) return set_err(GL_INVALID_VALUE);
         L.spot_cutoff = params[0];
-    } else if (pname == GL_CONSTANT_ATTENUATION || pname == GL_LINEAR_ATTENUATION || pname == GL_QUADRATIC_ATTENUATION) {
+    } else {
         if (params[0] < 0.0f) return set_err(GL_INVALID_VALUE);
         L.att[pname - GL_CONSTANT_ATTENUATION] = params[0];
-    } else set_err(GL_INVALID_ENUM);
+    }
+}
+
+void glGetLightfv(GLenum light, GLenum pname, GLfloat* params) {
+    if (light < GL_LIGHT0 || light >= GL_LIGHT0 + kMaxGlLights || !light_count(pname)) return set_err(GL_INVALID_ENUM);
+    if (!params) return;
+    const GlLight& L = ctx().lights[light - GL_LIGHT0];
+    auto put = [params](const float* v, int n) { for (int i = 0; i < n; ++i) params[i] = v[i]; };
+    switch (pname) {
+    case GL_AMBIENT: put(L.amb, 4); break;
+    case GL_DIFFUSE: put(L.diff, 4); break;
+    case GL_SPECULAR: put(L.spec, 4); break;
+    case GL_POSITION: put(L.eye_pos, 4); break;
+    case GL_SPOT_DIRECTION: put(L.spot_dir, 3); break;
+    case GL_SPOT_EXPONENT: params[0] = L.spot_exp; break;
+    case GL_SPOT_CUTOFF: params[0] = L.spot_cutoff; break;
+    default: params[0] = L.att[pname - GL_CONSTANT_ATTENUATION]; break;
+    }
+}
+
+void glGetLightiv(GLenum light, GLenum pname, GLint* params) {
+    GLfloat f[4] = {};
+    glGetLightfv(light, pname, f);
+    if (!params || !light_count(pname)) return;
+    // Colours map to the full integer range (GL 2.1 section 6.1.2)
+    const bool color = pname == GL_AMBIENT || pname == GL_DIFFUSE || pname == GL_SPECULAR;
+    for (int i = 0; i < light_count(pname); ++i)
+        params[i] = color ? static_cast<GLint>((4294967295.0 * f[i] - 1.0) / 2.0) : static_cast<GLint>(f[i] < 0 ? f[i] - 0.5f : f[i] + 0.5f);
 }
 
 void glLightModelfv(GLenum pname, const GLfloat* params) {
-    if (pname == GL_LIGHT_MODEL_AMBIENT && params) {
-        for (int i = 0; i < 4; ++i) ctx().light_model_amb[i] = params[i];
-    }
+    if (pname != GL_LIGHT_MODEL_AMBIENT && pname != GL_LIGHT_MODEL_LOCAL_VIEWER && pname != GL_LIGHT_MODEL_TWO_SIDE &&
+        pname != GL_LIGHT_MODEL_COLOR_CONTROL)
+        return set_err(GL_INVALID_ENUM);
+    if (!params) return;
+    if (pname == GL_LIGHT_MODEL_COLOR_CONTROL && params[0] != static_cast<float>(GL_SINGLE_COLOR) &&
+        params[0] != static_cast<float>(GL_SEPARATE_SPECULAR_COLOR))
+        return set_err(GL_INVALID_ENUM);
+    DlOp op{DlOpKind::kLightModel, pname, {params[0]}, 0u};
+    if (pname == GL_LIGHT_MODEL_AMBIENT) for (int i = 1; i < 4; ++i) op.f[i] = params[i];
+    if (dl_record(op)) return;
+    flush_tris();
+    GlContext& g = ctx();
+    if (pname == GL_LIGHT_MODEL_AMBIENT) for (int i = 0; i < 4; ++i) g.light_model_amb[i] = params[i];
+    else if (pname == GL_LIGHT_MODEL_LOCAL_VIEWER) g.light_local_viewer = params[0] != 0.0f;
+    else if (pname == GL_LIGHT_MODEL_TWO_SIDE) g.light_two_side = params[0] != 0.0f;
+    else g.color_ctrl = static_cast<GLenum>(params[0]);
 }
 
 void glLightModeli(GLenum pname, GLint param) {
-    if (pname == GL_LIGHT_MODEL_COLOR_CONTROL) ctx().color_ctrl = static_cast<GLenum>(param);
+    const GLfloat f[4] = {static_cast<GLfloat>(param), 0.0f, 0.0f, 0.0f};
+    if (pname == GL_LIGHT_MODEL_AMBIENT) return set_err(GL_INVALID_ENUM);
+    glLightModelfv(pname, f);
 }
 
-void glMaterialfv(GLenum /*face*/, GLenum pname, const GLfloat* params) {
+void glMaterialfv(GLenum face, GLenum pname, const GLfloat* params) {
+    const uint32_t bits = color_mat_bits(pname);
+    if (!face_ok(face) || (!bits && pname != GL_SHININESS && pname != GL_COLOR_INDEXES)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
-    GlMaterial& m = ctx().mat;
-    if (pname == GL_AMBIENT || pname == GL_AMBIENT_AND_DIFFUSE) {
-        for (int i = 0; i < 4; ++i) m.amb[i] = params[i];
-    }
-    if (pname == GL_DIFFUSE || pname == GL_AMBIENT_AND_DIFFUSE) {
-        for (int i = 0; i < 4; ++i) m.diff[i] = params[i];
-    }
-    if (pname == GL_EMISSION) {
-        for (int i = 0; i < 4; ++i) m.emis[i] = params[i];
+    DlOp op{DlOpKind::kMaterial, face, {}, pname};
+    for (int i = 0; i < (pname == GL_SHININESS ? 1 : pname == GL_COLOR_INDEXES ? 3 : 4); ++i) op.f[i] = params[i];
+    if (dl_record(op)) return;
+    GlContext& g = ctx();
+    if (pname == GL_SHININESS && (params[0] < 0.0f || params[0] > 128.0f)) return set_err(GL_INVALID_VALUE);
+    if (pname == GL_COLOR_INDEXES) return;
+    flush_tris();
+    // Members tracking the current colour ignore glMaterial while GL_COLOR_MATERIAL is enabled
+    const uint32_t tracked = g.color_mat_en ? color_mat_bits(g.color_mat_mode) : 0u;
+    for (int f = 0; f < 2; ++f) {
+        const GLenum which = f ? GL_BACK : GL_FRONT;
+        if (face != GL_FRONT_AND_BACK && face != which) continue;
+        GlMaterial& m = f ? g.mat_back : g.mat;
+        const bool track = g.color_mat_face == GL_FRONT_AND_BACK || g.color_mat_face == which;
+        if (pname == GL_SHININESS) m.shininess = params[0];
+        else set_material(m, track ? bits & ~tracked : bits, params);
     }
 }
 
-void glMaterialf(GLenum /*face*/, GLenum pname, GLfloat param) {
-    if (pname == GL_SHININESS) ctx().mat.shininess = param;
+void glMaterialf(GLenum face, GLenum pname, GLfloat param) {
+    if (pname != GL_SHININESS) return set_err(GL_INVALID_ENUM);
+    glMaterialfv(face, pname, &param);
 }
 
-void glColorMaterial(GLenum /*face*/, GLenum mode) {
-    if (mode == GL_AMBIENT || mode == GL_DIFFUSE || mode == GL_AMBIENT_AND_DIFFUSE ||
-        mode == GL_EMISSION || mode == GL_SPECULAR) {
-        ctx().color_mat_mode = mode;
-    } else {
-        set_err(GL_INVALID_ENUM);
-    }
+void glGetMaterialfv(GLenum face, GLenum pname, GLfloat* params) {
+    if ((face != GL_FRONT && face != GL_BACK) ||
+        (pname != GL_AMBIENT && pname != GL_DIFFUSE && pname != GL_SPECULAR && pname != GL_EMISSION &&
+         pname != GL_SHININESS && pname != GL_COLOR_INDEXES))
+        return set_err(GL_INVALID_ENUM);
+    if (!params) return;
+    const GlContext& g = ctx();
+    const GlMaterial& m = face == GL_BACK ? g.mat_back : g.mat;
+    const float* v = pname == GL_AMBIENT ? m.amb : pname == GL_DIFFUSE ? m.diff : pname == GL_SPECULAR ? m.spec : m.emis;
+    if (pname == GL_SHININESS) params[0] = m.shininess;
+    else if (pname == GL_COLOR_INDEXES) params[0] = 0.0f, params[1] = 1.0f, params[2] = 1.0f;
+    else for (int i = 0; i < 4; ++i) params[i] = v[i];
+}
+
+void glGetMaterialiv(GLenum face, GLenum pname, GLint* params) {
+    GLfloat f[4] = {};
+    glGetMaterialfv(face, pname, f);
+    if (!params) return;
+    const int n = pname == GL_SHININESS ? 1 : pname == GL_COLOR_INDEXES ? 3 : 4;
+    const bool color = n == 4;
+    for (int i = 0; i < n; ++i)
+        params[i] = color ? static_cast<GLint>((4294967295.0 * f[i] - 1.0) / 2.0) : static_cast<GLint>(f[i] + 0.5f);
+}
+
+void glColorMaterial(GLenum face, GLenum mode) {
+    if (!face_ok(face) || !color_mat_bits(mode)) return set_err(GL_INVALID_ENUM);
+    if (dl_record(DlOp{DlOpKind::kColorMaterial, face, {}, mode})) return;
+    flush_tris();
+    GlContext& g = ctx();
+    g.color_mat_face = face, g.color_mat_mode = mode;
+    color_material_apply();
 }
 
 void glFogi(GLenum pname, GLint param) {
@@ -3109,6 +3253,7 @@ void glBegin(GLenum mode) {
     fb_draw_ok();
     g.in_begin = true;
     g.begin_mode = mode;
+    g.mat_begin[0] = g.mat, g.mat_begin[1] = g.mat_back;
     g.imm_cnt = 0u;
     g.strip_idx = 0u;
     if (glsl_active() || ff_pipe_active()) glsl_imm_begin(mode);
@@ -3132,6 +3277,7 @@ void glColor4f(GLfloat r, GLfloat g_c, GLfloat b, GLfloat a) {
     if (dl_record(DlOp{DlOpKind::kColor4f, 0u, {r, g_c, b, a}})) return;
     GlContext& g = ctx();
     g.cur_r = r; g.cur_g = g_c; g.cur_b = b; g.cur_a = a;
+    color_material_apply();
 }
 
 void glColor3ub(GLubyte r, GLubyte g_c, GLubyte b) {
@@ -3340,6 +3486,11 @@ void glCallList(GLuint list) {
             case DlOpKind::kListBase:   glListBase(op.e0); break;
             case DlOpKind::kClear:      glClear(op.e0); break;
             case DlOpKind::kClearColor: glClearColor(op.f[0], op.f[1], op.f[2], op.f[3]); break;
+            case DlOpKind::kMaterial:   glMaterialfv(op.e0, op.e1, op.f); break;
+            case DlOpKind::kLight:      glLightfv(op.e0, op.e1, op.f); break;
+            case DlOpKind::kLightModel: glLightModelfv(op.e0, op.f); break;
+            case DlOpKind::kColorMaterial: glColorMaterial(op.e0, op.e1); break;
+            case DlOpKind::kVertexAttrib: glVertexAttrib4f(op.e0, op.f[0], op.f[1], op.f[2], op.f[3]); break;
             }
         }
     }
@@ -4352,6 +4503,10 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glIsQueryARB, glIsQuery),
         GL_PROC(glLightModelfv),
         GL_PROC(glLightModeli),
+        GL_PROC(glGetLightfv),
+        GL_PROC(glGetLightiv),
+        GL_PROC(glGetMaterialfv),
+        GL_PROC(glGetMaterialiv),
         GL_PROC(glLightf),
         GL_PROC(glLightfv),
         GL_PROC(glLineWidth),

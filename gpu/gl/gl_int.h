@@ -151,6 +151,7 @@ struct GlLight {
 struct GlMaterial {
     float amb[4];
     float diff[4];
+    float spec[4];
     float emis[4];
     float shininess;
 };
@@ -184,13 +185,14 @@ enum class DlOpKind : uint8_t {
     kBegin = 1, kEnd, kVertex3f, kColor4f, kNormal3f, kTexCoord2f,
     kEnable, kDisable, kTranslate, kRotate, kScale, kPushMat, kPopMat,
     kBindTex, kShadeModel, kRasterPos4f, kWindowPos3f, kIndexf,
-    kCallList, kListBase, kClear, kClearColor,
+    kCallList, kListBase, kClear, kClearColor, kMaterial, kLight, kLightModel, kColorMaterial, kVertexAttrib,
 };
 
 struct DlOp {
     DlOpKind kind;
     GLenum   e0;
     float    f[4];
+    GLenum   e1 = 0u;
 };
 
 // Lists are chains of heap blocks; released blocks are reused by later recordings.
@@ -291,9 +293,10 @@ struct SavedAttrib {
     GLenum cull_face, poly_mode, poly_mode_front, poly_mode_back;
     float poly_offset_factor, poly_offset_units;
     // GL_LIGHTING_BIT
-    GLenum shade_model, color_mat_mode;
-    GlMaterial mat;
+    GLenum shade_model, color_mat_mode, color_mat_face, color_ctrl;
+    GlMaterial mat, mat_back;
     float light_model_amb[4];
+    bool light_two_side, light_local_viewer;
     // GL_FOG_BIT
     GLenum fog_mode;
     float fog_start, fog_end, fog_density, fog_color[4];
@@ -378,8 +381,11 @@ struct GlContext {
 
     // Lighting, material & fog
     GlLight    lights[kMaxGlLights];
-    GlMaterial mat;
+    GlMaterial mat, mat_back;   // front and back material
+    GlMaterial mat_begin[2];    // materials at glBegin: glMaterial between Begin and End applies after the primitive
+    GLenum     color_mat_face;  // faces whose color_mat_mode members track the current colour
     float      light_model_amb[4];
+    bool       light_two_side, light_local_viewer;
     GLenum     fog_mode;
     float      fog_start, fog_end, fog_density;
     float      fog_color[4];
@@ -531,6 +537,8 @@ inline GlQuery* find_query(GlContext& g, uint32_t id) {
 }
 
 void set_err(GLenum e);
+void color_material_apply();
+bool dl_record(const DlOp& op); // true when the call is only compiled into the open list
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out);
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes);
 void flush_cs();
