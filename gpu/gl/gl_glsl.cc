@@ -712,7 +712,8 @@ const sl::Uniform* uniform_at(GLint loc, ProgObj*& p, uint32_t& elem) {
 
 // glUniform{n}{f,i}[v]: values as f32 or i32 bits per component
 void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, bool is_float) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    const size_t bytes = (count > 0 ? static_cast<size_t>(count) : 0u) * n * 4u;
+    if (gl_compile_data(vals, bytes, [=](const void* d) { set_uniform(loc, n, count, d, is_float); })) return;
     ProgObj* p;
     uint32_t elem;
     if (count < 0) return set_err(GL_INVALID_VALUE);
@@ -743,7 +744,10 @@ void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, bool is
 }
 
 void set_uniform_matrix(GLint loc, uint32_t cols, uint32_t rows, GLsizei count, GLboolean transpose, const GLfloat* v) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    const size_t bytes = (count > 0 ? static_cast<size_t>(count) : 0u) * cols * rows * sizeof(GLfloat);
+    if (gl_compile_data(v, bytes, [=](const void* d) {
+            set_uniform_matrix(loc, cols, rows, count, transpose, static_cast<const GLfloat*>(d));
+        })) return;
     ProgObj* p;
     uint32_t elem;
     if (count < 0) return set_err(GL_INVALID_VALUE);
@@ -2653,6 +2657,7 @@ void glDeleteShader(GLuint shader_name) {
 }
 
 GLboolean glIsShader(GLuint name) {
+    if (begin_reject()) return GL_FALSE;
     const Obj* o = obj(name);
     return o && o->kind == kObjShader ? GL_TRUE : GL_FALSE;
 }
@@ -2730,7 +2735,7 @@ void glLinkProgram(GLuint prog) {
 }
 
 void glUseProgram(GLuint prog) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (gl_compile([=] { glUseProgram(prog); })) return;
     GlslState* st = S();
     if (!st) { if (prog) set_err(GL_INVALID_OPERATION); return; }
     ProgObj* p = nullptr;
@@ -2766,6 +2771,7 @@ void glDeleteProgram(GLuint prog) {
 }
 
 GLboolean glIsProgram(GLuint name) {
+    if (begin_reject()) return GL_FALSE;
     const Obj* o = obj(name);
     return o && o->kind == kObjProgram ? GL_TRUE : GL_FALSE;
 }
@@ -2955,6 +2961,7 @@ void glUniformMatrix4x3fv(GLint l, GLsizei n, GLboolean t, const GLfloat* v) { s
 
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
                            const GLvoid* pointer) {
+    if (begin_reject()) return;
     if (index >= kMaxAttribs || size < 1 || size > 4 || stride < 0) return set_err(GL_INVALID_VALUE);
     if (type != GL_BYTE && type != GL_UNSIGNED_BYTE && type != GL_SHORT && type != GL_UNSIGNED_SHORT &&
         type != GL_INT && type != GL_UNSIGNED_INT && type != GL_FLOAT && type != GL_DOUBLE)
@@ -2965,11 +2972,13 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
 }
 
 void glEnableVertexAttribArray(GLuint index) {
+    if (begin_reject()) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     ctx().attribs[index].enabled = true;
 }
 
 void glDisableVertexAttribArray(GLuint index) {
+    if (begin_reject()) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     ctx().attribs[index].enabled = false;
 }
@@ -3033,6 +3042,7 @@ void glArrayElement(GLint i) {
 }
 
 void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params) {
+    if (begin_reject()) return;
     if (index >= kMaxAttribs || !params) return set_err(GL_INVALID_VALUE);
     if (pname == GL_CURRENT_VERTEX_ATTRIB) {
         for (int c = 0; c < 4; ++c) params[c] = ctx().attr_cur[index][c];
@@ -3044,6 +3054,7 @@ void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params) {
 }
 
 void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
+    if (begin_reject()) return;
     if (index >= kMaxAttribs || !params) return set_err(GL_INVALID_VALUE);
     const GlContext::GlAttrib& a = ctx().attribs[index];
     switch (pname) {
@@ -3062,12 +3073,14 @@ void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
 
 // GL_ARB_shader_objects: handles are the GL 2.0 shader and program names (one namespace)
 void glDeleteObjectARB(GLuint obj) {
+    if (begin_reject()) return;
     if (glIsProgram(obj)) glDeleteProgram(obj);
     else if (glIsShader(obj)) glDeleteShader(obj);
     else if (obj) set_err(GL_INVALID_VALUE);
 }
 
 GLuint glGetHandleARB(GLenum pname) {
+    if (begin_reject()) return 0u;
     if (pname != GL_PROGRAM_OBJECT_ARB) return set_err(GL_INVALID_ENUM), 0u;
     GLint cur = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &cur);
@@ -3075,6 +3088,7 @@ GLuint glGetHandleARB(GLenum pname) {
 }
 
 void glGetObjectParameterivARB(GLuint obj, GLenum pname, GLint* params) {
+    if (begin_reject()) return;
     if (!params) return;
     const bool prog = glIsProgram(obj), sh = !prog && glIsShader(obj);
     if (!prog && !sh) return set_err(GL_INVALID_VALUE);
@@ -3084,6 +3098,7 @@ void glGetObjectParameterivARB(GLuint obj, GLenum pname, GLint* params) {
 }
 
 void glGetObjectParameterfvARB(GLuint obj, GLenum pname, GLfloat* params) {
+    if (begin_reject()) return;
     GLint v = 0;
     const GLenum prev = ctx().last_error;
     glGetObjectParameterivARB(obj, pname, &v);
@@ -3091,6 +3106,7 @@ void glGetObjectParameterfvARB(GLuint obj, GLenum pname, GLfloat* params) {
 }
 
 void glGetInfoLogARB(GLuint obj, GLsizei maxlen, GLsizei* length, GLchar* log) {
+    if (begin_reject()) return;
     if (glIsProgram(obj)) glGetProgramInfoLog(obj, maxlen, length, log);
     else if (glIsShader(obj)) glGetShaderInfoLog(obj, maxlen, length, log);
     else set_err(GL_INVALID_VALUE);

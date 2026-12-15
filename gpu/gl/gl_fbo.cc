@@ -557,9 +557,12 @@ using namespace glint;
 
 // --- Framebuffer objects ------------------------------------------------------------------------
 
-void glGenFramebuffers(GLsizei n, GLuint* framebuffers) { gen_names(ctx().fbos, n, framebuffers); }
+void glGenFramebuffers(GLsizei n, GLuint* framebuffers) {
+    if (!begin_reject()) gen_names(ctx().fbos, n, framebuffers);
+}
 
 void glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers) {
+    if (begin_reject()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     if (!framebuffers) return;
     GlContext& g = ctx();
@@ -575,11 +578,13 @@ void glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers) {
 }
 
 GLboolean glIsFramebuffer(GLuint framebuffer) {
+    if (begin_reject()) return GL_FALSE;
     const GlFbo* f = find_fbo(ctx(), framebuffer);
     return f && f->created ? GL_TRUE : GL_FALSE;
 }
 
 void glBindFramebuffer(GLenum target, GLuint framebuffer) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
     if (framebuffer) {
@@ -598,23 +603,28 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
 }
 
 void glFramebufferTexture1D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    if (begin_reject()) return;
     tex_attach(target, attachment, textarget, texture, level, 1u);
 }
 
 void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    if (begin_reject()) return;
     tex_attach(target, attachment, textarget, texture, level, 2u);
 }
 
 void glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level,
                             GLint zoffset) {
+    if (begin_reject()) return;
     tex_attach(target, attachment, textarget, texture, level, 3u, zoffset);
 }
 
 void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) {
+    if (begin_reject()) return;
     tex_attach(target, attachment, GL_TEXTURE_3D, texture, level, 3u, layer);
 }
 
 void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget, GLuint renderbuffer) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
     if (renderbuffer && rbtarget != GL_RENDERBUFFER) return set_err(GL_INVALID_ENUM);
@@ -626,11 +636,13 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget
 }
 
 GLenum glCheckFramebufferStatus(GLenum target) {
+    if (begin_reject()) return 0u;
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM), 0u;
     return status_of(ctx(), target);
 }
 
 void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint* params) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
@@ -700,9 +712,12 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
 
 // --- Renderbuffers ------------------------------------------------------------------------------
 
-void glGenRenderbuffers(GLsizei n, GLuint* renderbuffers) { gen_names(ctx().rbos, n, renderbuffers); }
+void glGenRenderbuffers(GLsizei n, GLuint* renderbuffers) {
+    if (!begin_reject()) gen_names(ctx().rbos, n, renderbuffers);
+}
 
 void glDeleteRenderbuffers(GLsizei n, const GLuint* renderbuffers) {
+    if (begin_reject()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     if (!renderbuffers) return;
     GlContext& g = ctx();
@@ -718,6 +733,7 @@ void glDeleteRenderbuffers(GLsizei n, const GLuint* renderbuffers) {
 }
 
 void glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     if (target != GL_RENDERBUFFER) return set_err(GL_INVALID_ENUM);
     bool first;
@@ -726,12 +742,14 @@ void glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
 }
 
 GLboolean glIsRenderbuffer(GLuint renderbuffer) {
+    if (begin_reject()) return GL_FALSE;
     const GlContext& g = ctx();
     return renderbuffer && renderbuffer <= g.rbos.count && g.rbos[renderbuffer - 1u].created ? GL_TRUE : GL_FALSE;
 }
 
 void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width,
                                       GLsizei height) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     GlRbo* r = bound_rbo(target);
     if (!r) return;
@@ -778,6 +796,7 @@ void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, 
 }
 
 void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint* params) {
+    if (begin_reject()) return;
     GlRbo* r = bound_rbo(target);
     if (!r || !params) return;
     const GlContext& g = ctx();
@@ -804,6 +823,7 @@ void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint* params) {
 
 void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1,
                        GLbitfield mask, GLenum filter) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     constexpr GLbitfield kAll = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
     if (mask & ~kAll) return set_err(GL_INVALID_VALUE);
@@ -852,6 +872,7 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
 // --- Texture image queries ----------------------------------------------------------------------
 
 void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoid* pixels) {
+    if (begin_reject()) return;
     GlContext& g = ctx();
     const uint32_t face = cube_face(target), k = face < kCubeFaces ? kTgtCube : tex_tgt(target);
     if (k == kTgtCount || target == GL_TEXTURE_CUBE_MAP) return set_err(GL_INVALID_ENUM);
