@@ -305,7 +305,10 @@ enum class PipeFmt : uint32_t {
     kCount
 };
 
-enum class PipePrim : uint32_t { kPoints, kLines, kLineLoop, kLineStrip, kTriangles, kTriangleStrip, kTriangleFan };
+// GL order; quads, quad strips and polygons keep their outline for polygon modes (provoking vertex last, polygon first)
+enum class PipePrim : uint32_t {
+    kPoints, kLines, kLineLoop, kLineStrip, kTriangles, kTriangleStrip, kTriangleFan, kQuads, kQuadStrip, kPolygon,
+};
 enum class PipeCompare : uint32_t { kNever, kLess, kEqual, kLessEqual, kGreater, kNotEqual, kGreaterEqual, kAlways };
 enum class PipeStencilOp : uint32_t { kKeep, kZero, kReplace, kIncrSat, kDecrSat, kInvert, kIncrWrap, kDecrWrap };
 enum class PipeBlendFactor : uint32_t {

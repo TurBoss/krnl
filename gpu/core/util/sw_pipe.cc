@@ -451,11 +451,11 @@ struct Ctx {
     void to_window(Vtx* v) const;
     void shade(const int32_t* slots, const uint32_t* vids, uint32_t n);
 
-    void put(int32_t s);
+    void put(int32_t s, bool last);
     void restart();
     void carry();
 
-    void tri(int32_t i0, int32_t i1, int32_t i2);
+    void tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges = 7, const Vtx* prov = nullptr);
     void line_prim(int32_t i0, int32_t i1);
     void point_prim(int32_t i0);
     Vtx* new_vtx();
@@ -832,7 +832,8 @@ void Ctx::restart() {
     an = 0, aa = ab = af = -1, stip = 0;
 }
 
-void Ctx::put(int32_t s) {
+// last: s ends the primitive (draw end or restart next), closing a polygon
+void Ctx::put(int32_t s, bool last) {
     switch (draw.prim) {
     case PipePrim::kPoints: point_prim(s); break;
     case PipePrim::kLines:
@@ -860,6 +861,20 @@ void Ctx::put(int32_t s) {
     case PipePrim::kTriangleFan:
         if (!an) af = s;
         else if (an >= 2) flat_first ? tri(ab, s, af) : tri(af, ab, s);
+        break;
+    // Split along the diagonal to the last vertex; the diagonal is no boundary edge
+    case PipePrim::kQuads:
+        if (an % 4 == 0) af = s;
+        else if (an % 4 == 1) aa = s;
+        else if (an % 4 == 3) tri(af, aa, s, 5), tri(aa, ab, s, 3);
+        break;
+    case PipePrim::kQuadStrip:
+        if (an >= 3 && (an & 1)) tri(af, aa, s, 3), tri(ab, af, s, 5);
+        af = aa, aa = ab;
+        break;
+    case PipePrim::kPolygon:
+        if (!an) af = s;
+        else if (an >= 2) tri(af, ab, s, static_cast<uint8_t>((an == 2 ? 1 : 0) | 2 | (last ? 4 : 0)), vtx(af));
         break;
     }
     ab = s;
@@ -927,7 +942,21 @@ void Ctx::run() {
                 if (++np == 4) shade(pslot, pvid, 4), np = 0;
             }
             if (np) shade(pslot, pvid, np);
-            for (uint32_t e = 0; e < nb; ++e) eslot[e] < 0 ? restart() : put(eslot[e]);
+            for (uint32_t e = 0; e < nb; ++e) {
+                if (eslot[e] < 0) {
+                    restart();
+                    continue;
+                }
+                bool last = pos + e + 1 == draw.count;
+                if (!last && e + 1 < nb) {
+                    last = eslot[e + 1] < 0;
+                } else if (!last && indexed && ib.restart) {
+                    const uint64_t off = (uint64_t{draw.first} + pos + e + 1) * ibytes;
+                    if (ip && off + ibytes <= isize)
+                        last = (ibytes == 1 ? ip[off] : ibytes == 2 ? ld16(ip + off) : ld32(ip + off)) == restart_idx;
+                }
+                put(eslot[e], last);
+            }
             pos += nb;
         }
         restart();
@@ -963,12 +992,14 @@ Vtx* Ctx::lerp_vtx(const Vtx* a, const Vtx* b, float t) {
     return n;
 }
 
-void Ctx::tri(int32_t i0, int32_t i1, int32_t i2) {
+// edges: bit k set if the edge from vertex k to the next is a polygon boundary edge
+void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov) {
     Vtx* v[3] = {vtx(i0), vtx(i1), vtx(i2)};
     const uint64_t co = v[0]->code | v[1]->code | v[2]->code, ca = v[0]->code & v[1]->code & v[2]->code;
     if ((co & kCodeKilled) || ca) return;
-    const Vtx* prov = flat_first ? v[0] : v[2];
-    uint8_t fl[3] = {3, 3, 3}; // bit 0: edge to the next vertex is original, bit 1: original vertex
+    if (!prov) prov = flat_first ? v[0] : v[2];
+    // bit 0: edge to the next vertex is a boundary edge, bit 1: original vertex
+    uint8_t fl[3] = {uint8_t(2 | (edges & 1)), uint8_t(2 | (edges >> 1 & 1)), uint8_t(2 | (edges >> 2 & 1))};
     if (!co) return polygon(v, fl, 3, prov);
 
     // Sutherland-Hodgman; w-related planes first, each edge interpolated from its inside end.
@@ -976,7 +1007,7 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2) {
     Vtx** in = poly[0].data();
     uint8_t* fin = pflag[0].data();
     uint32_t n = 3;
-    for (uint32_t i = 0; i < 3; ++i) in[i] = v[i], fin[i] = 3;
+    for (uint32_t i = 0; i < 3; ++i) in[i] = v[i], fin[i] = fl[i];
     constexpr uint8_t kOrder[] = {6, 4, 5, 0, 1, 2, 3};
     for (uint32_t pi = 0; pi < 7 + ncd && n >= 3; ++pi) {
         const uint32_t p = pi < 7 ? kOrder[pi] : pi + 1;
@@ -1111,8 +1142,9 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
         for (uint32_t i = 0; i < n; ++i)
             if (fl[i] & 1) line(pv[i], pv[(i + 1) % n], front, offset, flat);
     } else {
+        // Vertices starting a boundary edge (GL 2.1 section 3.5.4)
         for (uint32_t i = 0; i < n; ++i)
-            if (fl[i] & 2) point(pv[i], front, offset);
+            if ((fl[i] & 3) == 3) point(pv[i], front, offset);
     }
 }
 

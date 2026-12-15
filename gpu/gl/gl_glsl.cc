@@ -1300,8 +1300,17 @@ bool native_prim(GLenum mode, abi::PipePrim& prim) {
     case GL_TRIANGLES: prim = abi::PipePrim::kTriangles; return true;
     case GL_TRIANGLE_STRIP: prim = abi::PipePrim::kTriangleStrip; return true;
     case GL_TRIANGLE_FAN: prim = abi::PipePrim::kTriangleFan; return true;
-    default: prim = abi::PipePrim::kTriangles; return false;
+    default: break;
     }
+    // Outlines in line and point polygon modes need the whole polygon (GL 2.1 section 3.5.4)
+    const GlContext& g = ctx();
+    if (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL) {
+        prim = mode == GL_QUADS ? abi::PipePrim::kQuads : mode == GL_QUAD_STRIP ? abi::PipePrim::kQuadStrip
+                                                                                : abi::PipePrim::kPolygon;
+        return true;
+    }
+    prim = abi::PipePrim::kTriangles;
+    return false;
 }
 
 bool valid_mode(GLenum mode) { return mode <= GL_POLYGON; }

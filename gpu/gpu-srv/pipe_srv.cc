@@ -458,7 +458,7 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
 }
 
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw& d) {
-    if (d.prim > abi::PipePrim::kTriangleFan || !d.count || !d.instances || d.instances > kMaxInstances)
+    if (d.prim > abi::PipePrim::kPolygon || !d.count || !d.instances || d.instances > kMaxInstances)
         return abi::kErrInval;
     if (d.indexed && (pc.ib.handle == kPipeNone)) return abi::kErrInval;
     if (const int32_t r = resolve(dev, pc, pid, true, d.indexed)) return r;
