@@ -603,7 +603,11 @@ void link_program(ProgObj& p) {
         else fs = &o->s->sh, ++nfs;
         if (!o->s->compiled) return set_log(p.log, "error: attached shader is not compiled");
     }
-    if (!nvs && !nfs) return set_log(p.log, "error: no shaders attached");
+    if (!nvs && !nfs) {
+        // OpenGL 2.0 compatibility profile allows linking an empty program (fixed-function fallback).
+        p.linked = true;
+        return;
+    }
     sl::Shader ffv, fff;
     if (nvs > 1) {
         if (!compile_combined_stage(p, GL_VERTEX_SHADER, gpu::shader::Stage::kVertex, ffv, p.log)) return;
@@ -1302,7 +1306,7 @@ void glsl_shutdown() {
 
 bool glsl_active() {
     const GlslState* st = S();
-    return st && st->cur && st->cur->linked;
+    return st && st->cur && st->cur->linked && st->cur->vs_id && st->cur->fs_id;
 }
 
 void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count) {

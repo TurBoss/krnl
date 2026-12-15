@@ -389,6 +389,11 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_INCR_WRAP                  0x8507u
 #define GL_DECR_WRAP                  0x8508u
 #define GL_SAMPLES_PASSED             0x8914u
+#define GL_SAMPLE_BUFFERS             0x80A8u
+#define GL_SAMPLES                    0x80A9u
+#define GL_TEXTURE_1D                 0x0DE0u
+#define GL_COLOR_LOGIC_OP             0x0BF2u
+#define GL_LOGIC_OP_MODE              0x0BF0u
 #define GL_QUERY_RESULT               0x8866u
 #define GL_QUERY_RESULT_AVAILABLE     0x8867u
 #define GL_SRC0_RGB                   0x8580u
@@ -474,13 +479,16 @@ void           glGetBooleanv(GLenum pname, GLboolean* params);
 void glMatrixMode(GLenum mode);
 void glLoadIdentity(void);
 void glLoadMatrixf(const GLfloat* m16);
+void glLoadMatrixd(const GLdouble* m16);
 void glLoadTransposeMatrixf(const GLfloat* m16);
 void glPushMatrix(void);
 void glPopMatrix(void);
 void glMultMatrixf(const GLfloat* m16);
+void glMultMatrixd(const GLdouble* m16);
 void glMultTransposeMatrixf(const GLfloat* m16);
 void glTranslatef(GLfloat x, GLfloat y, GLfloat z);
 void glScalef(GLfloat x, GLfloat y, GLfloat z);
+void glScaled(GLdouble x, GLdouble y, GLdouble z);
 void glRotatef(GLfloat angle_deg, GLfloat x, GLfloat y, GLfloat z);
 void glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble znear, GLdouble zfar);
 void glFrustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble znear, GLdouble zfar);
@@ -846,6 +854,36 @@ void   glLineStipple(GLint factor, GLushort pattern);
 void   glRasterPos2f(GLfloat x, GLfloat y);
 void   glRasterPos2i(GLint x, GLint y);
 void   glRasterPos2fv(const GLfloat* v);
+void   glRasterPos3f(GLfloat x, GLfloat y, GLfloat z);
+void   glRasterPos3fv(const GLfloat* v);
+void   glWindowPos2i(GLint x, GLint y);
+void   glWindowPos2f(GLfloat x, GLfloat y);
+void   glWindowPos3f(GLfloat x, GLfloat y, GLfloat z);
+void   glLogicOp(GLenum opcode);
+void   glClearAccum(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
+void   glPixelTransferi(GLenum pname, GLint param);
+void   glPixelTransferf(GLenum pname, GLfloat param);
+void   glPixelMapfv(GLenum map, GLsizei mapsize, const GLfloat* values);
+void   glFeedbackBuffer(GLsizei size, GLenum type, GLfloat* buffer);
+void   glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer);
+void   glPolygonStipple(const GLubyte* mask);
+void   glTexGeni(GLenum coord, GLenum pname, GLint param);
+void   glTexGenf(GLenum coord, GLenum pname, GLfloat param);
+void   glTexGenfv(GLenum coord, GLenum pname, const GLfloat* params);
+void   glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei width,
+                    GLint border, GLenum format, GLenum type, const GLvoid* pixels);
+void   glBitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig,
+                GLfloat xmove, GLfloat ymove, const GLubyte* bitmap);
+void   glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels);
+void   glCopyPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum type);
+void   glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
+                        GLint x, GLint y, GLsizei width, GLsizei height, GLint border);
+void   glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* params);
+void   glPixelStoref(GLenum pname, GLfloat param);
+void   glGetQueryiv(GLenum target, GLenum pname, GLint* params);
+void   glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLuint mask);
+void   glStencilOpSeparate(GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass);
+void   glStencilMaskSeparate(GLenum face, GLuint mask);
 
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);

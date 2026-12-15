@@ -1580,30 +1580,49 @@ void glClear(GLbitfield mask) {
     if (!g.ready) return;
     flush_tris();
     if ((mask & GL_STENCIL_BUFFER_BIT) != 0u) ensure_z24s8();
-    if (g.scissor_en && (mask & GL_COLOR_BUFFER_BIT) != 0u && g.color_mask_all) {
-        if (g.sc_w > 0u && g.sc_h > 0u) {
+    if (g.scissor_en) {
+        const bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && g.color_mask_all;
+        const bool clr_d = (mask & GL_DEPTH_BUFFER_BIT) != 0u && g.depth_write && g.z_bo != 0u;
+        const bool clr_s = (mask & GL_STENCIL_BUFFER_BIT) != 0u && g.z_is_24s8 && g.z_bo != 0u && g.stencil_writemask != 0u;
+        if (g.sc_w > 0u && g.sc_h > 0u && (clr_c || clr_d || clr_s)) {
             const uint32_t x0 = g.sc_x, y0 = g.sc_y;
             const uint32_t x1 = g.sc_x + g.sc_w, y1 = g.sc_y + g.sc_h;
             const uint32_t target = active_color_bo(g);
-            // Emit flat-colored screen-space quad covering the scissor box with no depth/blend/cull.
-            cs_reserve(8u);
-            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetState, 2u));
-            cs_push(0u);
+            if (clr_s) {
+                cs_reserve(32u);
+                cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetStencil, 8u));
+                cs_push(7u); // GL_ALWAYS
+                cs_push(static_cast<uint32_t>(g.clear_stencil));
+                cs_push(0xFFu);
+                cs_push(static_cast<uint32_t>(g.stencil_writemask));
+                cs_push(2u); // GL_REPLACE
+                cs_push(2u);
+                cs_push(2u);
+            }
+            uint32_t fl = 0u;
+            if (!clr_c) fl |= abi::k3dStateNoColorWrite;
+            if (clr_d)  fl |= abi::k3dStateDepthTest | abi::k3dStateDepthAlways | abi::k3dStateDepthWrite;
+            if (clr_s)  fl |= abi::k3dStateStencilTest;
+            cs_reserve(12u);
+            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetState, 3u));
+            cs_push(g.z_bo);
+            cs_push(fl);
             const size_t words = 3u + 2u * 12u;
             cs_reserve(words * 4u);
             cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawTrisZ, static_cast<uint16_t>(words)));
             cs_push(target);
             cs_push(2u);
             const uint32_t col = g.clear_rgb;
+            const uint32_t cz = clr_d ? static_cast<uint32_t>(g.clear_z16) : 0u;
             auto emit_v = [&](uint32_t vx, uint32_t vy) {
-                cs_push(vx); cs_push(vy); cs_push(0u); cs_push(col);
+                cs_push(vx); cs_push(vy); cs_push(cz); cs_push(col);
             };
             emit_v(x0, y0); emit_v(x1, y0); emit_v(x1, y1);
             emit_v(x0, y0); emit_v(x1, y1); emit_v(x0, y1);
             g.state_dirty = true;
+            if (clr_s) g.stencil_dirty = true;
         }
-        mask &= ~GL_COLOR_BUFFER_BIT;
-        if (mask == 0u) return;
+        return;
     }
     if (glsl_clear(mask)) return;
     if ((mask & GL_COLOR_BUFFER_BIT) != 0u) {
@@ -1992,9 +2011,11 @@ void glGetIntegerv(GLenum pname, GLint* params) {
                pname == GL_BLUE_BITS || pname == GL_ALPHA_BITS) {
         params[0] = 8;
     } else if (pname == GL_DEPTH_BITS) {
-        params[0] = g.z_is_24s8 ? 24 : 16;
+        params[0] = (g.z_is_24s8 || g.glsl) ? 24 : 16;
     } else if (pname == GL_STENCIL_BITS) {
-        params[0] = g.z_is_24s8 ? 8 : 0;
+        params[0] = (g.z_is_24s8 || g.glsl || (g.caps & abi::kDrmCapStencil)) ? 8 : 0;
+    } else if (pname == GL_SAMPLES || pname == GL_SAMPLE_BUFFERS) {
+        params[0] = 0;
     } else if (pname == GL_SUBPIXEL_BITS) {
         params[0] = 4;
     } else if (pname == GL_DOUBLEBUFFER) {
@@ -2123,6 +2144,82 @@ void glLineStipple(GLint /*factor*/, GLushort /*pattern*/) {}
 void glRasterPos2f(GLfloat /*x*/, GLfloat /*y*/) {}
 void glRasterPos2i(GLint x, GLint y) { glRasterPos2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y)); }
 void glRasterPos2fv(const GLfloat* v) { if (v) glRasterPos2f(v[0], v[1]); }
+void glRasterPos3f(GLfloat x, GLfloat y, GLfloat /*z*/) { glRasterPos2f(x, y); }
+void glRasterPos3fv(const GLfloat* v) { if (v) glRasterPos3f(v[0], v[1], v[2]); }
+void glWindowPos2i(GLint /*x*/, GLint /*y*/) {}
+void glWindowPos2f(GLfloat /*x*/, GLfloat /*y*/) {}
+void glWindowPos3f(GLfloat /*x*/, GLfloat /*y*/, GLfloat /*z*/) {}
+void glLogicOp(GLenum /*opcode*/) {}
+void glClearAccum(GLfloat /*r*/, GLfloat /*g*/, GLfloat /*b*/, GLfloat /*a*/) {}
+void glPixelTransferi(GLenum /*pname*/, GLint /*param*/) {}
+void glPixelTransferf(GLenum /*pname*/, GLfloat /*param*/) {}
+void glPixelMapfv(GLenum /*map*/, GLsizei /*mapsize*/, const GLfloat* /*values*/) {}
+void glFeedbackBuffer(GLsizei /*size*/, GLenum /*type*/, GLfloat* /*buffer*/) {}
+void glEdgeFlagPointer(GLsizei /*stride*/, const GLvoid* /*pointer*/) {}
+void glPolygonStipple(const GLubyte* /*mask*/) {}
+void glTexGeni(GLenum /*coord*/, GLenum /*pname*/, GLint /*param*/) {}
+void glTexGenf(GLenum /*coord*/, GLenum /*pname*/, GLfloat /*param*/) {}
+void glTexGenfv(GLenum /*coord*/, GLenum /*pname*/, const GLfloat* /*params*/) {}
+void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei width,
+                  GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
+    if (target == GL_TEXTURE_1D) {
+        glTexImage2D(GL_TEXTURE_2D, level, internalformat, width, 1, border, format, type, pixels);
+    }
+}
+void glBitmap(GLsizei /*w*/, GLsizei /*h*/, GLfloat /*xo*/, GLfloat /*yo*/,
+              GLfloat /*xm*/, GLfloat /*ym*/, const GLubyte* /*bmp*/) {}
+void glDrawPixels(GLsizei /*w*/, GLsizei /*h*/, GLenum /*fmt*/, GLenum /*type*/, const GLvoid* /*px*/) {}
+void glCopyPixels(GLint /*x*/, GLint /*y*/, GLsizei /*w*/, GLsizei /*h*/, GLenum /*type*/) {}
+void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
+                      GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
+    glTexImage2D(target, level, static_cast<GLint>(internalformat), width, height, border, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glCopyTexSubImage2D(target, level, 0, 0, x, y, width, height);
+}
+void glGetTexLevelParameteriv(GLenum /*target*/, GLint level, GLenum pname, GLint* params) {
+    if (!params) return;
+    const GlContext& g = ctx();
+    const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound_tex);
+    if (!t || level < 0) { *params = 0; return; }
+    const uint32_t lw = (t->width >> level) ? (t->width >> level) : 1u;
+    const uint32_t lh = (t->height >> level) ? (t->height >> level) : 1u;
+    if (pname == 0x1000u /*GL_TEXTURE_WIDTH*/) *params = static_cast<GLint>(lw);
+    else if (pname == 0x1001u /*GL_TEXTURE_HEIGHT*/) *params = static_cast<GLint>(lh);
+    else if (pname == 0x1003u /*GL_TEXTURE_INTERNAL_FORMAT*/) *params = GL_RGBA;
+    else if (pname == 0x805Cu || pname == 0x805Du || pname == 0x805Eu || pname == 0x805Fu) *params = 8;
+    else *params = 0;
+}
+void glPixelStoref(GLenum pname, GLfloat param) {
+    glPixelStorei(pname, static_cast<GLint>(param));
+}
+void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
+    if (!params) return;
+    if (target == GL_SAMPLES_PASSED && pname == 0x8864u /*GL_QUERY_COUNTER_BITS*/) *params = 32;
+    else *params = 0;
+}
+void glStencilFuncSeparate(GLenum /*face*/, GLenum func, GLint ref, GLuint mask) {
+    glStencilFunc(func, ref, mask);
+}
+void glStencilOpSeparate(GLenum /*face*/, GLenum sfail, GLenum dpfail, GLenum dppass) {
+    glStencilOp(sfail, dpfail, dppass);
+}
+void glStencilMaskSeparate(GLenum /*face*/, GLuint mask) {
+    glStencilMask(mask);
+}
+void glScaled(GLdouble x, GLdouble y, GLdouble z) {
+    glScalef(static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z));
+}
+void glLoadMatrixd(const GLdouble* m) {
+    if (!m) return;
+    GLfloat f[16];
+    for (int i = 0; i < 16; ++i) f[i] = static_cast<GLfloat>(m[i]);
+    glLoadMatrixf(f);
+}
+void glMultMatrixd(const GLdouble* m) {
+    if (!m) return;
+    GLfloat f[16];
+    for (int i = 0; i < 16; ++i) f[i] = static_cast<GLfloat>(m[i]);
+    glMultMatrixf(f);
+}
 
 void glGetBooleanv(GLenum pname, GLboolean* params) {
     if (!params) return;
@@ -3222,7 +3319,12 @@ void glFogCoordPointer(GLenum type, GLsizei stride, const void* ptr) {
 }
 
 void glMultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount) {
-    if (!first || !count || drawcount <= 0) return;
+    if (mode > GL_POLYGON) { set_err(GL_INVALID_ENUM); return; }
+    if (drawcount < 0) { set_err(GL_INVALID_VALUE); return; }
+    if (!first || !count || drawcount == 0) return;
+    for (GLsizei i = 0; i < drawcount; ++i) {
+        if (count[i] < 0) { set_err(GL_INVALID_VALUE); return; }
+    }
     for (GLsizei i = 0; i < drawcount; ++i) {
         if (count[i] > 0) glDrawArrays(mode, first[i], count[i]);
     }
@@ -3568,21 +3670,30 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
     const uint32_t col_bo = active_color_bo(g);
     const uint32_t target = (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
     const bool has_alpha = (col_bo != 0u) || ((g.caps & abi::kDrmCapPipe) != 0u);
-    for (GLsizei row0 = 0; row0 < height; row0 += static_cast<GLsizei>(strip_h)) {
-        const uint32_t rh = (row0 + static_cast<GLsizei>(strip_h) <= height)
-            ? strip_h : static_cast<uint32_t>(height - row0);
-        // Bottom-up strip [row0 .. row0+rh) maps to top-down VRAM rows [vram_y .. vram_y+rh).
-        const int32_t vram_y = static_cast<int32_t>(fb_h) - (y + row0 + static_cast<int32_t>(rh));
-        if (vram_y < 0 || static_cast<uint32_t>(vram_y) >= fb_h) {
-            continue;
-        }
-        for (GLsizei col0 = 0; col0 < width; col0 += static_cast<GLsizei>(tile_w)) {
-            const uint32_t rw = (col0 + static_cast<GLsizei>(tile_w) <= width)
-                ? tile_w : static_cast<uint32_t>(width - col0);
-            const int32_t vram_x = x + col0;
-            if (vram_x < 0 || static_cast<uint32_t>(vram_x) >= fb_w) {
-                continue;
-            }
+    // Zero the requested destination rectangle so out-of-bounds pixels are deterministic (0).
+    for (GLsizei row = 0; row < height; ++row) {
+        uint8_t* drow = dst + (static_cast<size_t>(row) + g.pack_skip_rows) * pack_stride +
+                        g.pack_skip_px * bpp;
+        __builtin_memset(drow, 0, static_cast<size_t>(width) * bpp);
+    }
+    // Clip [x, x+width) x [y, y+height) against [0, fb_w) x [0, fb_h).
+    const int32_t cx0 = (x < 0) ? 0 : x;
+    const int32_t cy0 = (y < 0) ? 0 : y;
+    const int32_t cx1 = (x + width > static_cast<int32_t>(fb_w)) ? static_cast<int32_t>(fb_w) : (x + width);
+    const int32_t cy1 = (y + height > static_cast<int32_t>(fb_h)) ? static_cast<int32_t>(fb_h) : (y + height);
+    if (cx0 >= cx1 || cy0 >= cy1) return;
+    const GLsizei r_off_x = cx0 - x;
+    const GLsizei r_off_y = cy0 - y;
+    const GLsizei clip_w = cx1 - cx0;
+    const GLsizei clip_h = cy1 - cy0;
+    for (GLsizei row0 = 0; row0 < clip_h; row0 += static_cast<GLsizei>(strip_h)) {
+        const uint32_t rh = (row0 + static_cast<GLsizei>(strip_h) <= clip_h)
+            ? strip_h : static_cast<uint32_t>(clip_h - row0);
+        const int32_t vram_y = static_cast<int32_t>(fb_h) - (cy0 + row0 + static_cast<int32_t>(rh));
+        for (GLsizei col0 = 0; col0 < clip_w; col0 += static_cast<GLsizei>(tile_w)) {
+            const uint32_t rw = (col0 + static_cast<GLsizei>(tile_w) <= clip_w)
+                ? tile_w : static_cast<uint32_t>(clip_w - col0);
+            const int32_t vram_x = cx0 + col0;
             abi::DrmReq rp{};
             rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
             rp.handle = target;
@@ -3599,10 +3710,9 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
             const auto* src = reinterpret_cast<const uint32_t*>(g.shm_buf + 128u);
             const uint32_t copy_w = (resp.width <= rw) ? resp.width : rw;
             for (uint32_t r = 0; r < rh; ++r) {
-                // VRAM row r corresponds to OpenGL row (row0 + (rh - 1 - r))
-                const size_t gl_row = static_cast<size_t>(row0) + static_cast<size_t>(rh - 1u - r);
+                const size_t gl_row = static_cast<size_t>(r_off_y + row0) + static_cast<size_t>(rh - 1u - r);
                 uint8_t* drow = dst + (gl_row + g.pack_skip_rows) * pack_stride +
-                                (static_cast<size_t>(col0) + g.pack_skip_px) * bpp;
+                                (static_cast<size_t>(r_off_x + col0) + g.pack_skip_px) * bpp;
                 const uint32_t* srow = src + static_cast<size_t>(r) * static_cast<size_t>(resp.width);
                 for (uint32_t c = 0; c < copy_w; ++c) {
                     const uint32_t px = srow[c];
@@ -3862,6 +3972,36 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glRasterPos2f),
         GL_PROC(glRasterPos2i),
         GL_PROC(glRasterPos2fv),
+        GL_PROC(glRasterPos3f),
+        GL_PROC(glRasterPos3fv),
+        GL_PROC(glWindowPos2i),
+        GL_PROC(glWindowPos2f),
+        GL_PROC(glWindowPos3f),
+        GL_PROC(glLogicOp),
+        GL_PROC(glClearAccum),
+        GL_PROC(glPixelTransferi),
+        GL_PROC(glPixelTransferf),
+        GL_PROC(glPixelMapfv),
+        GL_PROC(glFeedbackBuffer),
+        GL_PROC(glEdgeFlagPointer),
+        GL_PROC(glPolygonStipple),
+        GL_PROC(glTexGeni),
+        GL_PROC(glTexGenf),
+        GL_PROC(glTexGenfv),
+        GL_PROC(glTexImage1D),
+        GL_PROC(glBitmap),
+        GL_PROC(glDrawPixels),
+        GL_PROC(glCopyPixels),
+        GL_PROC(glCopyTexImage2D),
+        GL_PROC(glGetTexLevelParameteriv),
+        GL_PROC(glPixelStoref),
+        GL_PROC(glGetQueryiv),
+        GL_PROC(glStencilFuncSeparate),
+        GL_PROC(glStencilOpSeparate),
+        GL_PROC(glStencilMaskSeparate),
+        GL_PROC(glScaled),
+        GL_PROC(glLoadMatrixd),
+        GL_PROC(glMultMatrixd),
         GL_PROC(glTexCoordPointer),
         GL_PROC(glTexEnvf),
         GL_PROC(glTexEnvfv),
