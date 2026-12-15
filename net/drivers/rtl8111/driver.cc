@@ -358,7 +358,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0x7CFu;
     const bool is_8168g_up = (xid & 0x7C0u) >= 0x4C0u;
     w8(d.mmio, kRegCr9346, kCr9346Unlock);
-    w16(d.mmio, kRegCPlusCmd, 0x0000u);
+    w16(d.mmio, kRegCPlusCmd, static_cast<uint16_t>(r16(d.mmio, kRegCPlusCmd) & (1u << 13)));
     w16(d.mmio, kRegIntrMit, 0x0000u);
     w16(d.mmio, kRegRms, static_cast<uint16_t>(kRxBufStride));
     w8(d.mmio, kRegMtps, is_8168g_up ? 0x27u : 0x3Bu); // EarlySize (0x27) on 8168evl/g/h+, 0x3B older
@@ -369,12 +369,12 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         w32(d.mmio, kRegMisc, r32(d.mmio, kRegMisc) & ~kMiscRxdvGate);
     }
 
-    w32(d.mmio, kRegTnpdsLo, static_cast<uint32_t>(d.txq_pa & 0xFFFFFFFFULL));
     w32(d.mmio, kRegTnpdsHi, static_cast<uint32_t>(d.txq_pa >> 32));
-    w32(d.mmio, kRegThpdsLo, 0u);
+    w32(d.mmio, kRegTnpdsLo, static_cast<uint32_t>(d.txq_pa & 0xFFFFFFFFULL));
     w32(d.mmio, kRegThpdsHi, 0u);
-    w32(d.mmio, kRegRdsarLo, static_cast<uint32_t>(d.rxq_pa & 0xFFFFFFFFULL));
+    w32(d.mmio, kRegThpdsLo, 0u);
     w32(d.mmio, kRegRdsarHi, static_cast<uint32_t>(d.rxq_pa >> 32));
+    w32(d.mmio, kRegRdsarLo, static_cast<uint32_t>(d.rxq_pa & 0xFFFFFFFFULL));
 
     w32(d.mmio, kRegMar0, 0xFFFFFFFFu);
     w32(d.mmio, kRegMar4, 0xFFFFFFFFu);
@@ -385,8 +385,8 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Enable Transmitter & Receiver BEFORE TCR/RCR (required on RTL8168/8111 silicon).
     w8(d.mmio, kRegCmd, static_cast<uint8_t>(kCmdRe | kCmdTe));
 
-    // TCR: standard IEEE 802.3 IFG (3 << 24) | unlimited TX DMA burst (7 << 8).
-    w32(d.mmio, kRegTcr, (3u << 24) | (7u << 8));
+    // TCR: standard IEEE 802.3 IFG (3 << 24) | unlimited TX DMA burst (7 << 8) | TXCFG_AUTO_FIFO on 8168g/h+.
+    w32(d.mmio, kRegTcr, (3u << 24) | (7u << 8) | (is_8168g_up ? (1u << 7) : 0u));
     // RCR: APM | AM | AB (0x0E) | unlimited RX DMA burst (7 << 8) + chip-specific FIFO/early bits.
     const uint32_t rcr_hi = is_8168g_up
                           ? ((1u << 15) | (1u << 14) | (1u << 11)) // RX128_INT_EN | RX_MULTI_EN | RX_EARLY_OFF
