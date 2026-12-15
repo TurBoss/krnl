@@ -28,6 +28,8 @@ inline double u64_to_dbl(uint64_t u) {
 
 } // namespace
 
+double __krnl_exact_fmod(double x, double y);
+
 extern "C" {
 
 double fabs(double x) {
@@ -58,24 +60,35 @@ double ceil(double x) {
 }
 
 double round(double x) {
-    return (x >= 0.0) ? floor(x + 0.5) : ceil(x - 0.5);
+    // Half away from zero; x - trunc(x) is exact for |x| < 2^52.
+    if (!isfinite(x) || fabs(x) >= 4503599627370496.0) return x;
+    double t = trunc(x);
+    if (fabs(x - t) >= 0.5) t += copysign(1.0, x);
+    return (t == 0.0) ? copysign(0.0, x) : t;
 }
 
 double fmod(double x, double y) {
-    if (!isfinite(x) || y == 0.0 || isnan(y)) return NAN;
-    const double q = trunc(x / y);
-    return x - q * y;
+    return __krnl_exact_fmod(x, y);
 }
 
 double sqrt(double x) {
     if (x < 0.0) return NAN;
     if (x == 0.0 || !isfinite(x)) return x;
+#if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(__riscv) || \
+    defined(__mips__) || defined(__sparc__) || defined(__PPC64__)
+    return __builtin_elementwise_sqrt(x); // correctly rounded hardware square root
+#else
     uint64_t u = dbl_to_u64(x);
     // Add the bias before halving so inputs below one keep a positive seed.
     u = (u + (1023ULL << 52)) >> 1;
     double r = u64_to_dbl(u);
     for (int i = 0; i < 6; ++i) r = 0.5 * (r + x / r);
+    // Final correction to the nearest representable root.
+    const double up = u64_to_dbl(dbl_to_u64(r) + 1), dn = u64_to_dbl(dbl_to_u64(r) - 1);
+    if (fabs(up * up - x) < fabs(r * r - x)) r = up;
+    else if (fabs(dn * dn - x) < fabs(r * r - x)) r = dn;
     return r;
+#endif
 }
 
 double sin(double x) {
@@ -165,9 +178,13 @@ double ldexp(double x, int e) {
 double frexp(double x, int* e) {
     if (!e) return 0.0;
     if (x == 0.0 || !isfinite(x)) { *e = 0; return x; }
+    int adj = 0;
+    if (((dbl_to_u64(x) >> 52) & 0x7FFu) == 0) { // subnormal: normalize first
+        x *= 18014398509481984.0;                // 2^54
+        adj = -54;
+    }
     uint64_t u = dbl_to_u64(x);
-    int exp = static_cast<int>((u >> 52) & 0x7FFu) - 1022;
-    *e = exp;
+    *e = static_cast<int>((u >> 52) & 0x7FFu) - 1022 + adj;
     u = (u & 0x800FFFFFFFFFFFFFULL) | (1022ULL << 52);
     return u64_to_dbl(u);
 }

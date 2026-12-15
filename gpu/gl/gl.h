@@ -748,7 +748,96 @@ void   glBindFramebuffer(GLenum target, GLuint framebuffer);
 void   glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
 GLenum glCheckFramebufferStatus(GLenum target);
 
-// Extension lookup helper (used by SDL_GL_GetProcAddress)
+#ifndef GL_MAX_VIEWPORT_DIMS
+#define GL_MAX_VIEWPORT_DIMS                  0x0D3Au
+#endif
+#ifndef GL_SCISSOR_BOX
+#define GL_SCISSOR_BOX                        0x0C10u
+#endif
+#ifndef GL_DRAW_BUFFER
+#define GL_DRAW_BUFFER                        0x0C01u
+#endif
+#ifndef GL_READ_BUFFER
+#define GL_READ_BUFFER                        0x0C02u
+#endif
+#ifndef GL_COLOR_CLEAR_VALUE
+#define GL_COLOR_CLEAR_VALUE                  0x0C22u
+#endif
+#ifndef GL_DEPTH_CLEAR_VALUE
+#define GL_DEPTH_CLEAR_VALUE                  0x0B73u
+#endif
+#ifndef GL_DEPTH_RANGE
+#define GL_DEPTH_RANGE                        0x0B70u
+#endif
+#ifndef GL_LINE_WIDTH_RANGE
+#define GL_LINE_WIDTH_RANGE                   0x0B22u
+#endif
+#ifndef GL_ALIASED_LINE_WIDTH_RANGE
+#define GL_ALIASED_LINE_WIDTH_RANGE           0x846Eu
+#endif
+#ifndef GL_POINT_SIZE_RANGE
+#define GL_POINT_SIZE_RANGE                   0x0B12u
+#endif
+#ifndef GL_ALIASED_POINT_SIZE_RANGE
+#define GL_ALIASED_POINT_SIZE_RANGE           0x846Du
+#endif
+#ifndef GL_MAX_CLIP_PLANES
+#define GL_MAX_CLIP_PLANES                    0x0D32u
+#endif
+#ifndef GL_MAX_LIGHTS
+#define GL_MAX_LIGHTS                         0x0D31u
+#endif
+#ifndef GL_MAX_MODELVIEW_STACK_DEPTH
+#define GL_MAX_MODELVIEW_STACK_DEPTH          0x0D36u
+#endif
+#ifndef GL_MAX_PROJECTION_STACK_DEPTH
+#define GL_MAX_PROJECTION_STACK_DEPTH         0x0D38u
+#endif
+#ifndef GL_MAX_TEXTURE_STACK_DEPTH
+#define GL_MAX_TEXTURE_STACK_DEPTH            0x0D39u
+#endif
+#ifndef GL_MAX_ATTRIB_STACK_DEPTH
+#define GL_MAX_ATTRIB_STACK_DEPTH             0x0D35u
+#endif
+#ifndef GL_ARRAY_BUFFER_BINDING
+#define GL_ARRAY_BUFFER_BINDING               0x8894u
+#endif
+#ifndef GL_ELEMENT_ARRAY_BUFFER_BINDING
+#define GL_ELEMENT_ARRAY_BUFFER_BINDING       0x8895u
+#endif
+#ifndef GL_TEXTURE_BINDING_2D
+#define GL_TEXTURE_BINDING_2D                 0x8069u
+#endif
+#ifndef GL_MAJOR_VERSION
+#define GL_MAJOR_VERSION                      0x821Bu
+#endif
+#ifndef GL_MINOR_VERSION
+#define GL_MINOR_VERSION                      0x821Cu
+#endif
+#ifndef GL_RED
+#define GL_RED                                0x1903u
+#endif
+#ifndef GL_GREEN
+#define GL_GREEN                              0x1904u
+#endif
+#ifndef GL_BLUE
+#define GL_BLUE                               0x1905u
+#endif
+
+void   glGetDoublev(GLenum pname, GLdouble* params);
+void   glVertex2fv(const GLfloat* v);
+void   glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+void   glVertex4fv(const GLfloat* v);
+void   glVertex2d(GLdouble x, GLdouble y);
+void   glVertex3d(GLdouble x, GLdouble y, GLdouble z);
+void   glVertex4d(GLdouble x, GLdouble y, GLdouble z, GLdouble w);
+void   glColor3d(GLdouble r, GLdouble g, GLdouble b);
+void   glColor4d(GLdouble r, GLdouble g, GLdouble b, GLdouble a);
+void   glTexCoord1f(GLfloat s);
+void   glTexCoord3f(GLfloat s, GLfloat t, GLfloat r);
+void   glTexCoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q);
+
+// Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);
 
 #ifdef __cplusplus

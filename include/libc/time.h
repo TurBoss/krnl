@@ -40,6 +40,9 @@ struct tm {
 };
 
 time_t     time(time_t* tloc);
+clock_t    clock(void);
+double     difftime(time_t time1, time_t time0);
+time_t     mktime(struct tm* tm);
 struct tm* gmtime(const time_t* timep);
 struct tm* gmtime_r(const time_t* timep, struct tm* result);
 struct tm* localtime(const time_t* timep);

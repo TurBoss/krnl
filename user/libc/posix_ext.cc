@@ -44,8 +44,6 @@ void abort(void) {
     _exit(134);
 }
 
-int abs(int j) { return (j < 0) ? -j : j; }
-long labs(long j) { return (j < 0) ? -j : j; }
 
 // ctype
 int isspace(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
@@ -196,87 +194,6 @@ char* strerror(int errnum) {
     }
 }
 
-// Numeric conversions
-unsigned long strtoul(const char* nptr, char** endptr, int base) {
-    const char* s = nptr;
-    while (isspace(static_cast<unsigned char>(*s))) ++s;
-    bool neg = false;
-    if (*s == '-') { neg = true; ++s; }
-    else if (*s == '+') { ++s; }
-    // A "0x" prefix without hex digits parses as the number 0 ending at the 'x'.
-    const char* zero = nullptr;
-    if (base == 0) {
-        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; zero = s + 1; s += 2; }
-        else if (s[0] == '0') { base = 8; }
-        else { base = 10; }
-    } else if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
-        zero = s + 1;
-        s += 2;
-    }
-    unsigned long val = 0;
-    const char* start = s;
-    while (*s) {
-        int d = -1;
-        if (*s >= '0' && *s <= '9') d = *s - '0';
-        else if (*s >= 'a' && *s <= 'z') d = *s - 'a' + 10;
-        else if (*s >= 'A' && *s <= 'Z') d = *s - 'A' + 10;
-        if (d < 0 || d >= base) break;
-        val = val * static_cast<unsigned long>(base) + static_cast<unsigned long>(d);
-        ++s;
-    }
-    if (endptr) *endptr = const_cast<char*>((s == start) ? (zero ? zero : nptr) : s);
-    return neg ? static_cast<unsigned long>(-static_cast<long>(val)) : val;
-}
-
-long strtol(const char* nptr, char** endptr, int base) {
-    return static_cast<long>(strtoul(nptr, endptr, base));
-}
-
-long atol(const char* s) { return strtol(s, nullptr, 10); }
-
-double strtod(const char* nptr, char** endptr) {
-    const char* s = nptr;
-    while (isspace(static_cast<unsigned char>(*s))) ++s;
-    bool neg = false;
-    if (*s == '-') { neg = true; ++s; }
-    else if (*s == '+') { ++s; }
-    const char* start = s;
-    double val = 0.0;
-    while (isdigit(static_cast<unsigned char>(*s))) {
-        val = val * 10.0 + static_cast<double>(*s - '0');
-        ++s;
-    }
-    if (*s == '.') {
-        ++s;
-        double scale = 0.1;
-        while (isdigit(static_cast<unsigned char>(*s))) {
-            val += static_cast<double>(*s - '0') * scale;
-            scale *= 0.1;
-            ++s;
-        }
-    }
-    if (s != start && (*s == 'e' || *s == 'E')) {
-        const char* es = s + 1;
-        bool eneg = false;
-        if (*es == '-') { eneg = true; ++es; }
-        else if (*es == '+') { ++es; }
-        if (isdigit(static_cast<unsigned char>(*es))) {
-            int exp = 0;
-            while (isdigit(static_cast<unsigned char>(*es))) {
-                exp = exp * 10 + (*es - '0');
-                ++es;
-            }
-            s = es;
-            val *= pow(10.0, eneg ? -exp : exp);
-        }
-    }
-    if (endptr) *endptr = const_cast<char*>((s == start) ? nptr : s);
-    return neg ? -val : val;
-}
-
-float strtof(const char* nptr, char** endptr) { return static_cast<float>(strtod(nptr, endptr)); }
-double atof(const char* s) { return strtod(s, nullptr); }
-
 // PRNG & bsearch & atexit
 static uint32_t g_rand_state = 1u;
 void srand(unsigned int seed) { g_rand_state = seed ? seed : 1u; }
@@ -299,7 +216,6 @@ void* bsearch(const void* key, const void* base, size_t nmemb, size_t size,
     return nullptr;
 }
 
-int atexit(void (*/*func*/)(void)) { return 0; }
 
 // Time & clock
 static int g_dev_time_fd = -1;

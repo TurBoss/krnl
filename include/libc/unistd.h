@@ -66,8 +66,21 @@ int     fsync(int fd);
 void    sync(void);
 int     pipe(int fds[2]);
 pid_t   fork(void);
+#define _SC_PAGESIZE          30
+#define _SC_PAGE_SIZE         _SC_PAGESIZE
+#define _SC_NPROCESSORS_CONF  83
+#define _SC_NPROCESSORS_ONLN  84
+#define _SC_CLK_TCK           2
+
 int     execv(const char* path, char* const argv[]);
+int     execvp(const char* file, char* const argv[]);
 int     execve(const char* path, char* const argv[], char* const envp[]);
+long    sysconf(int name);
+int     getopt(int argc, char* const argv[], const char* optstring);
+extern char* optarg;
+extern int   optind;
+extern int   opterr;
+extern int   optopt;
 pid_t   getpid(void);
 uid_t   getuid(void);
 uid_t   geteuid(void);

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "../time.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,14 +46,18 @@ typedef int64_t time_t;
 #define S_IXOTH 0001u
 
 struct stat {
-    uint32_t st_ino;
-    uint32_t st_mode;
-    uint32_t st_size;
-    uint32_t st_blocks;
-    time_t   st_atime;
-    time_t   st_mtime;
-    time_t   st_ctime;
+    uint32_t        st_ino;
+    uint32_t        st_mode;
+    uint32_t        st_size;
+    uint32_t        st_blocks;
+    struct timespec st_atim;
+    struct timespec st_mtim;
+    struct timespec st_ctim;
 };
+
+#define st_atime st_atim.tv_sec
+#define st_mtime st_mtim.tv_sec
+#define st_ctime st_ctim.tv_sec
 
 int stat(const char* path, struct stat* st);
 int fstat(int fd, struct stat* st);

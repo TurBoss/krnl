@@ -18,8 +18,14 @@
 #include "libc/sys/mman.h"
 #include "abi/endian.h"
 #include "../common/ring_client.h"
+#include "fltconv.h"
 
 extern "C" int main(int argc, char** argv);
+extern "C" {
+using InitFn = void (*)();
+extern InitFn __init_array_start[] __attribute__((weak));
+extern InitFn __init_array_end[] __attribute__((weak));
+}
 
 struct krnl_file {
     int      fd;
@@ -390,12 +396,7 @@ FILE* stderr = &g_stderr_obj;
         }
     }
     const int rc = main(argc, argv);
-    if (__fini_array_start && __fini_array_end) {
-        for (InitFn* fn = __fini_array_end; fn > __fini_array_start; --fn) {
-            if (fn[-1]) fn[-1]();
-        }
-    }
-    _exit(rc);
+    exit(rc);
 }
 
 size_t strlen(const char* s) {
@@ -1243,10 +1244,6 @@ void _exit(int status) {
     for (;;) {}
 }
 
-void exit(int status) {
-    _exit(status);
-}
-
 void* malloc(size_t size) {
     if (size == 0) return nullptr;
     if (size > static_cast<size_t>(0x7FFFF000u) - 15u) return nullptr;
@@ -1316,15 +1313,6 @@ void free(void* ptr) {
     }
 }
 
-int atoi(const char* s) {
-    bool neg = false;
-    while (*s == ' ') ++s;
-    if (*s == '-') { neg = true; ++s; }
-    int v = 0;
-    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); ++s; }
-    return neg ? -v : v;
-}
-
 static uint64_t u64_divmod(uint64_t n, uint32_t d, uint32_t* rem_out) {
     uint64_t q = 0, r = 0;
     for (int i = 63; i >= 0; --i) {
@@ -1372,14 +1360,21 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
             else while (fmt[i] >= '0' && fmt[i] <= '9') { prec = prec * 10 + (fmt[i++] - '0'); }
         }
         int lmod = 0;
+        bool long_double = false;
         if (fmt[i] == 'l') { lmod = 1; ++i; if (fmt[i] == 'l') { lmod = 2; ++i; } }
         else if (fmt[i] == 'h') { ++i; if (fmt[i] == 'h') ++i; }
         else if (fmt[i] == 'z' || fmt[i] == 't') { lmod = (sizeof(size_t) == 8) ? 2 : 0; ++i; }
+        else if (fmt[i] == 'j') { lmod = 2; ++i; }
+        else if (fmt[i] == 'L') { long_double = true; ++i; }
 
         const char spec = fmt[i];
         if (spec == '\0') break;
         if (spec == '%') {
             emit('%');
+        } else if (spec == 'n') {
+            if (lmod == 2) *va_arg(ap, long long*) = static_cast<long long>(pos);
+            else if (lmod == 1) *va_arg(ap, long*) = static_cast<long>(pos);
+            else *va_arg(ap, int*) = static_cast<int>(pos);
         } else if (spec == 'c') {
             const char ch = static_cast<char>(va_arg(ap, int));
             if (!left && width > 1) emit_pad(width - 1, ' ');
@@ -1398,26 +1393,32 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
             bool is_signed = (spec == 'd' || spec == 'i');
             uint64_t uv = 0;
             bool neg = false;
-            if (spec == 'p') {
-                uv = reinterpret_cast<uintptr_t>(va_arg(ap, void*));
-            } else if (is_signed) {
-                int64_t sv = (lmod == 2) ? va_arg(ap, long long) : (lmod == 1) ? va_arg(ap, long) : va_arg(ap, int);
-                if (sv < 0) { neg = true; uv = static_cast<uint64_t>(-sv); }
-                else uv = static_cast<uint64_t>(sv);
-            } else {
-                uv = (lmod == 2) ? va_arg(ap, unsigned long long) : (lmod == 1) ? va_arg(ap, unsigned long) : va_arg(ap, unsigned int);
-            }
+            const uint64_t orig_uv = [&]() -> uint64_t {
+                if (spec == 'p') {
+                    return reinterpret_cast<uintptr_t>(va_arg(ap, void*));
+                } else if (is_signed) {
+                    int64_t sv = (lmod == 2) ? va_arg(ap, long long) : (lmod == 1) ? va_arg(ap, long) : va_arg(ap, int);
+                    if (sv < 0) { neg = true; return static_cast<uint64_t>(-sv); }
+                    return static_cast<uint64_t>(sv);
+                } else {
+                    return (lmod == 2) ? va_arg(ap, unsigned long long) : (lmod == 1) ? va_arg(ap, unsigned long) : va_arg(ap, unsigned int);
+                }
+            }();
+            uv = orig_uv;
             const uint32_t base = (spec == 'x' || spec == 'X' || spec == 'p') ? 16u : (spec == 'o' ? 8u : 10u);
             const char* digs = (spec == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
             char tmp[32];
             int n = 0;
             if (uv == 0) {
-                if (prec != 0) tmp[n++] = '0';
+                if (prec != 0 || (alt && spec == 'o')) tmp[n++] = '0';
             } else {
                 while (uv > 0) { uint32_t rem = 0; uv = u64_divmod(uv, base, &rem); tmp[n++] = digs[rem]; }
             }
             const char* pfx = "";
             if (spec == 'p') pfx = "0x";
+            else if (alt && orig_uv != 0 && spec == 'x') pfx = "0x";
+            else if (alt && orig_uv != 0 && spec == 'X') pfx = "0X";
+            else if (alt && orig_uv != 0 && spec == 'o') pfx = "0";
             else if (neg) pfx = "-";
             else if (plus && is_signed) pfx = "+";
             else if (space && is_signed) pfx = " ";
@@ -1431,62 +1432,18 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
             emit_pad(zpad, '0');
             while (n > 0) emit(tmp[--n]);
             if (left) emit_pad(pad, ' ');
-        } else if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G') {
-            double v = va_arg(ap, double);
-            char fbuf[64];
-            int fp = 0;
-            if (isnan(v)) {
-                fbuf[fp++] = 'n'; fbuf[fp++] = 'a'; fbuf[fp++] = 'n';
-            } else if (isinf(v)) {
-                if (v < 0.0) fbuf[fp++] = '-';
-                fbuf[fp++] = 'i'; fbuf[fp++] = 'n'; fbuf[fp++] = 'f';
-            } else {
-                if (v < 0.0) { fbuf[fp++] = '-'; v = -v; }
-                else if (plus) fbuf[fp++] = '+';
-                else if (space) fbuf[fp++] = ' ';
-                int p = (prec >= 0) ? prec : 6;
-                if (p > 9) p = 9;
-                uint32_t scale_i = 1u;
-                for (int k = 0; k < p; ++k) scale_i *= 10u;
-                constexpr double kB30 = 1073741824.0;
-                constexpr double kMaxVal = kB30 * kB30 - 1024.0; // < 2^60, fits in uint64_t
-                if (v > kMaxVal) v = kMaxVal;
-                const int32_t hi = static_cast<int32_t>(v / kB30);
-                const double rem_d = v - static_cast<double>(hi) * kB30;
-                int32_t lo = static_cast<int32_t>(rem_d);
-                if (lo < 0) lo = 0;
-                uint64_t ipart = (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 30) |
-                                 static_cast<uint64_t>(static_cast<uint32_t>(lo));
-                const double frac_d = (rem_d - static_cast<double>(lo)) *
-                                      static_cast<double>(static_cast<int32_t>(scale_i)) + 0.5;
-                uint32_t fpart = (frac_d > 0.0) ? static_cast<uint32_t>(static_cast<int32_t>(frac_d)) : 0u;
-                if (fpart >= scale_i) { fpart -= scale_i; ++ipart; }
-                char itmp[24];
-                int in = 0;
-                uint64_t t = ipart;
-                if (t == 0) itmp[in++] = '0';
-                else while (t > 0) {
-                    uint32_t rem = 0u;
-                    t = abi::divmod_u64_u32(t, 10u, &rem);
-                    itmp[in++] = static_cast<char>('0' + rem);
-                }
-                while (in > 0 && fp < 60) fbuf[fp++] = itmp[--in];
-                if (p > 0 && fp < 60) {
-                    fbuf[fp++] = '.';
-                    char ftmp[16];
-                    uint32_t ft = fpart;
-                    for (int k = p - 1; k >= 0; --k) { ftmp[k] = static_cast<char>('0' + (ft % 10u)); ft /= 10u; }
-                    int flen = p;
-                    if (spec == 'g' || spec == 'G') {
-                        while (flen > 0 && ftmp[flen - 1] == '0') --flen;
-                        if (flen == 0) --fp; // drop trailing '.'
-                    }
-                    for (int k = 0; k < flen && fp < 62; ++k) fbuf[fp++] = ftmp[k];
-                }
-            }
-            const int pad = (width > fp) ? (width - fp) : 0;
-            if (!left) emit_pad(pad, zero ? '0' : ' ');
-            for (int k = 0; k < fp; ++k) emit(fbuf[k]);
+        } else if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G' || spec == 'a' || spec == 'A') {
+            const double v = long_double ? static_cast<double>(va_arg(ap, long double)) : va_arg(ap, double);
+            libc_flt::FmtBuf fb;
+            size_t pfx_len = 0;
+            libc_flt::format_double(fb, v, spec, prec, alt, plus, space, &pfx_len);
+            const bool is_special = isnan(v) || isinf(v);
+            const int flen = static_cast<int>(fb.len);
+            const int pad = (width > flen) ? (width - flen) : 0;
+            if (!left && (!zero || is_special)) emit_pad(pad, ' ');
+            for (size_t k = 0; k < pfx_len && k < fb.len; ++k) emit(fb.p[k]);
+            if (!left && zero && !is_special) emit_pad(pad, '0');
+            for (size_t k = pfx_len; k < fb.len; ++k) emit(fb.p[k]);
             if (left) emit_pad(pad, ' ');
         }
     }
@@ -1809,10 +1766,28 @@ char* fgets(char* s, int size, FILE* stream) {
 
 int vfprintf(FILE* stream, const char* fmt, va_list ap) {
     char buf[1024];
+    va_list ap2;
+    va_copy(ap2, ap);
     const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-    if (n <= 0) return n;
-    const size_t len = (static_cast<size_t>(n) < sizeof(buf)) ? static_cast<size_t>(n) : (sizeof(buf) - 1);
-    fwrite(buf, 1, len, stream);
+    if (n <= 0) {
+        va_end(ap2);
+        return n;
+    }
+    if (static_cast<size_t>(n) < sizeof(buf)) {
+        va_end(ap2);
+        fwrite(buf, 1, static_cast<size_t>(n), stream);
+        return n;
+    }
+    char* dyn = static_cast<char*>(malloc(static_cast<size_t>(n) + 1u));
+    if (!dyn) {
+        va_end(ap2);
+        fwrite(buf, 1, sizeof(buf) - 1u, stream);
+        return n;
+    }
+    vsnprintf(dyn, static_cast<size_t>(n) + 1u, fmt, ap2);
+    va_end(ap2);
+    fwrite(dyn, 1, static_cast<size_t>(n), stream);
+    free(dyn);
     return n;
 }
 
@@ -1832,87 +1807,6 @@ int printf(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     const int n = vfprintf(stdout, fmt, ap);
-    va_end(ap);
-    return n;
-}
-
-int vsscanf(const char* str, const char* fmt, va_list ap) {
-    if (!str || !fmt) return 0;
-    int assigned = 0;
-    const char* s = str;
-    for (const char* f = fmt; *f; ++f) {
-        if (isspace(static_cast<unsigned char>(*f))) {
-            while (isspace(static_cast<unsigned char>(*s))) ++s;
-            continue;
-        }
-        if (*f != '%') {
-            if (*s != *f) break;
-            ++s;
-            continue;
-        }
-        ++f;
-        if (*f == '%') { if (*s != '%') break; ++s; continue; }
-        size_t width = 0;
-        while (*f >= '0' && *f <= '9') {
-            width = width * 10u + static_cast<size_t>(*f - '0');
-            ++f;
-        }
-        bool is_long = false;
-        if (*f == 'l') { is_long = true; ++f; }
-        if (*f == '\0') break;
-        if (*f == 'd' || *f == 'i' || *f == 'u' || *f == 'x') {
-            while (isspace(static_cast<unsigned char>(*s))) ++s;
-            char* end = nullptr;
-            const int base = (*f == 'x') ? 16 : (*f == 'i' ? 0 : 10);
-            const long v = strtol(s, &end, base);
-            if (end == s) break;
-            s = end;
-            if (is_long) *va_arg(ap, long*) = v;
-            else *va_arg(ap, int*) = static_cast<int>(v);
-            ++assigned;
-        } else if (*f == 'f' || *f == 'g' || *f == 'e') {
-            while (isspace(static_cast<unsigned char>(*s))) ++s;
-            char* end = nullptr;
-            const double v = strtod(s, &end);
-            if (end == s) break;
-            s = end;
-            if (is_long) *va_arg(ap, double*) = v;
-            else *va_arg(ap, float*) = static_cast<float>(v);
-            ++assigned;
-        } else if (*f == 's') {
-            while (isspace(static_cast<unsigned char>(*s))) ++s;
-            if (*s == '\0') break;
-            char* dst = va_arg(ap, char*);
-            size_t count = 0;
-            while (*s && !isspace(static_cast<unsigned char>(*s)) && (width == 0 || count < width)) {
-                *dst++ = *s++;
-                ++count;
-            }
-            *dst = '\0';
-            ++assigned;
-        } else if (*f == 'c') {
-            if (*s == '\0') break;
-            *va_arg(ap, char*) = *s++;
-            ++assigned;
-        }
-    }
-    return assigned;
-}
-
-int sscanf(const char* str, const char* fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    const int n = vsscanf(str, fmt, ap);
-    va_end(ap);
-    return n;
-}
-
-int fscanf(FILE* stream, const char* fmt, ...) {
-    char line[256]{};
-    if (!fgets(line, sizeof(line), stream)) return EOF;
-    va_list ap;
-    va_start(ap, fmt);
-    const int n = vsscanf(line, fmt, ap);
     va_end(ap);
     return n;
 }

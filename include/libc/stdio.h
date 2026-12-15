@@ -22,6 +22,9 @@ extern "C" {
 #ifndef BUFSIZ
 #define BUFSIZ 4096
 #endif
+#ifndef FILENAME_MAX
+#define FILENAME_MAX 4096
+#endif
 #define _IOFBF 0
 #define _IOLBF 1
 #define _IONBF 2
@@ -64,9 +67,21 @@ int    vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap);
 int    snprintf(char* buf, size_t cap, const char* fmt, ...);
 int    vsprintf(char* buf, const char* fmt, va_list ap);
 int    sprintf(char* buf, const char* fmt, ...);
+#ifndef _KRNL_SSIZE_T_DEFINED
+#define _KRNL_SSIZE_T_DEFINED
+typedef __PTRDIFF_TYPE__ ssize_t;
+#endif
+
+int    vasprintf(char** strp, const char* fmt, va_list ap);
+int    asprintf(char** strp, const char* fmt, ...);
+ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* stream);
+ssize_t getline(char** lineptr, size_t* n, FILE* stream);
 int    vsscanf(const char* str, const char* fmt, va_list ap);
 int    sscanf(const char* str, const char* fmt, ...);
+int    vfscanf(FILE* stream, const char* fmt, va_list ap);
 int    fscanf(FILE* stream, const char* fmt, ...);
+int    vscanf(const char* fmt, va_list ap);
+int    scanf(const char* fmt, ...);
 int    remove(const char* path);
 int    rename(const char* oldpath, const char* newpath);
 void   perror(const char* s);

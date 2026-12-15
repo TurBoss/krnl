@@ -1382,11 +1382,22 @@ void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
     if (width < 0 || height < 0) { set_err(GL_INVALID_VALUE); return; }
     flush_tris();
     GlContext& g = ctx();
-    g.sc_x = x > 0 ? static_cast<uint32_t>(x) : 0u;
-    const int32_t top_y = static_cast<int32_t>(g.height) - (y + height);
-    g.sc_y = top_y > 0 ? static_cast<uint32_t>(top_y) : 0u;
-    g.sc_w = static_cast<uint32_t>(width);
-    g.sc_h = static_cast<uint32_t>(height);
+    const int32_t fb_w = static_cast<int32_t>(active_fb_width(g));
+    const int32_t fb_h = static_cast<int32_t>(active_fb_height(g));
+    int32_t x0 = x;
+    int32_t x1 = x + width;
+    int32_t y0 = fb_h - (y + height);
+    int32_t y1 = fb_h - y;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb_w) x1 = fb_w;
+    if (y1 > fb_h) y1 = fb_h;
+    if (x1 < x0) x1 = x0;
+    if (y1 < y0) y1 = y0;
+    g.sc_x = static_cast<uint32_t>(x0);
+    g.sc_y = static_cast<uint32_t>(y0);
+    g.sc_w = static_cast<uint32_t>(x1 - x0);
+    g.sc_h = static_cast<uint32_t>(y1 - y0);
     g.scissor_dirty = true;
 }
 
@@ -1533,6 +1544,31 @@ void glClear(GLbitfield mask) {
     if (!g.ready) return;
     flush_tris();
     if ((mask & GL_STENCIL_BUFFER_BIT) != 0u) ensure_z24s8();
+    if (g.scissor_en && (mask & GL_COLOR_BUFFER_BIT) != 0u && g.color_mask_all) {
+        if (g.sc_w > 0u && g.sc_h > 0u) {
+            const uint32_t x0 = g.sc_x, y0 = g.sc_y;
+            const uint32_t x1 = g.sc_x + g.sc_w, y1 = g.sc_y + g.sc_h;
+            const uint32_t target = active_color_bo(g);
+            // Emit flat-colored screen-space quad covering the scissor box with no depth/blend/cull.
+            cs_reserve(8u);
+            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetState, 2u));
+            cs_push(0u);
+            const size_t words = 3u + 2u * 12u;
+            cs_reserve(words * 4u);
+            cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dDrawTrisZ, static_cast<uint16_t>(words)));
+            cs_push(target);
+            cs_push(2u);
+            const uint32_t col = g.clear_rgb;
+            auto emit_v = [&](uint32_t vx, uint32_t vy) {
+                cs_push(vx); cs_push(vy); cs_push(0u); cs_push(col);
+            };
+            emit_v(x0, y0); emit_v(x1, y0); emit_v(x1, y1);
+            emit_v(x0, y0); emit_v(x1, y1); emit_v(x0, y1);
+            g.state_dirty = true;
+        }
+        mask &= ~GL_COLOR_BUFFER_BIT;
+        if (mask == 0u) return;
+    }
     if (glsl_clear(mask)) return;
     if ((mask & GL_COLOR_BUFFER_BIT) != 0u) {
         cs_reserve(12u);
@@ -1924,6 +1960,44 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = 65536;
     } else if (pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS) {
         params[0] = 0;
+    } else if (pname == GL_MAX_VIEWPORT_DIMS) {
+        params[0] = 4096;
+        params[1] = 4096;
+    } else if (pname == GL_SCISSOR_BOX) {
+        params[0] = static_cast<GLint>(g.sc_x);
+        params[1] = static_cast<GLint>(g.sc_y);
+        params[2] = static_cast<GLint>(g.sc_w);
+        params[3] = static_cast<GLint>(g.sc_h);
+    } else if (pname == GL_FRAMEBUFFER_BINDING) {
+        params[0] = static_cast<GLint>(g.bound_fbo);
+    } else if (pname == GL_DRAW_BUFFER) {
+        params[0] = static_cast<GLint>(g.bound_fbo ? GL_COLOR_ATTACHMENT0 : g.draw_buffer);
+    } else if (pname == GL_READ_BUFFER) {
+        params[0] = static_cast<GLint>(g.bound_fbo ? GL_COLOR_ATTACHMENT0 : g.read_buffer);
+    } else if (pname == GL_ARRAY_BUFFER_BINDING) {
+        params[0] = static_cast<GLint>(g.bound_vbo);
+    } else if (pname == GL_ELEMENT_ARRAY_BUFFER_BINDING) {
+        params[0] = static_cast<GLint>(g.bound_ibo);
+    } else if (pname == GL_TEXTURE_BINDING_2D) {
+        params[0] = static_cast<GLint>(g.tex_units[g.active_tex_unit].bound_tex);
+    } else if (pname == GL_PACK_ALIGNMENT) {
+        params[0] = static_cast<GLint>(g.pack_align);
+    } else if (pname == GL_UNPACK_ALIGNMENT) {
+        params[0] = static_cast<GLint>(g.unpack_align);
+    } else if (pname == GL_MAX_CLIP_PLANES) {
+        params[0] = 6;
+    } else if (pname == GL_MAX_LIGHTS) {
+        params[0] = static_cast<GLint>(kMaxGlLights);
+    } else if (pname == GL_MAX_MODELVIEW_STACK_DEPTH) {
+        params[0] = static_cast<GLint>(kMatrixStackDepth);
+    } else if (pname == GL_MAX_PROJECTION_STACK_DEPTH || pname == GL_MAX_TEXTURE_STACK_DEPTH) {
+        params[0] = static_cast<GLint>(kMatrixStackDepth);
+    } else if (pname == GL_MAX_ATTRIB_STACK_DEPTH) {
+        params[0] = 16;
+    } else if (pname == GL_MAJOR_VERSION) {
+        params[0] = g.glsl ? 2 : 1;
+    } else if (pname == GL_MINOR_VERSION) {
+        params[0] = g.glsl ? 1 : 5;
     } else {
         set_err(GL_INVALID_ENUM);
     }
@@ -1942,7 +2016,63 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
         params[1] = static_cast<GLfloat>(g.height) - (g.vp.y + g.vp.height);
         params[2] = g.vp.width;
         params[3] = g.vp.height;
-    } else set_err(GL_INVALID_ENUM);
+    } else if (pname == GL_COLOR_CLEAR_VALUE) {
+        for (int i = 0; i < 4; ++i) params[i] = g.clear_color[i];
+    } else if (pname == GL_DEPTH_CLEAR_VALUE) {
+        params[0] = g.clear_depth;
+    } else if (pname == GL_DEPTH_RANGE) {
+        params[0] = g.vp.min_depth;
+        params[1] = g.vp.max_depth;
+    } else if (pname == GL_LINE_WIDTH_RANGE || pname == GL_ALIASED_LINE_WIDTH_RANGE) {
+        params[0] = 1.0f;
+        params[1] = 16.0f;
+    } else if (pname == GL_POINT_SIZE_RANGE || pname == GL_ALIASED_POINT_SIZE_RANGE) {
+        params[0] = 1.0f;
+        params[1] = 64.0f;
+    } else {
+        GLint iv[4]{};
+        const GLenum prev_err = g.last_error;
+        glGetIntegerv(pname, iv);
+        if (ctx().last_error == prev_err) {
+            params[0] = static_cast<GLfloat>(iv[0]);
+            if (pname == GL_MAX_VIEWPORT_DIMS) params[1] = static_cast<GLfloat>(iv[1]);
+            else if (pname == GL_SCISSOR_BOX) {
+                params[1] = static_cast<GLfloat>(iv[1]);
+                params[2] = static_cast<GLfloat>(iv[2]);
+                params[3] = static_cast<GLfloat>(iv[3]);
+            }
+        }
+    }
+}
+
+void glGetDoublev(GLenum pname, GLdouble* params) {
+    if (!params) return;
+    GLfloat fv[16]{};
+    glGetFloatv(pname, fv);
+    int n = 1;
+    if (pname == GL_MODELVIEW_MATRIX || pname == GL_PROJECTION_MATRIX || pname == GL_TEXTURE_MATRIX) n = 16;
+    else if (pname == GL_VIEWPORT || pname == GL_COLOR_CLEAR_VALUE || pname == GL_SCISSOR_BOX) n = 4;
+    else if (pname == GL_DEPTH_RANGE || pname == GL_LINE_WIDTH_RANGE || pname == GL_ALIASED_LINE_WIDTH_RANGE ||
+             pname == GL_POINT_SIZE_RANGE || pname == GL_ALIASED_POINT_SIZE_RANGE || pname == GL_MAX_VIEWPORT_DIMS) n = 2;
+    for (int i = 0; i < n; ++i) params[i] = static_cast<GLdouble>(fv[i]);
+}
+
+void glVertex2fv(const GLfloat* v) { if (v) glVertex2f(v[0], v[1]); }
+void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
+    if (w != 0.0f && w != 1.0f) glVertex3f(x / w, y / w, z / w);
+    else glVertex3f(x, y, z);
+}
+void glVertex4fv(const GLfloat* v) { if (v) glVertex4f(v[0], v[1], v[2], v[3]); }
+void glVertex2d(GLdouble x, GLdouble y) { glVertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y)); }
+void glVertex3d(GLdouble x, GLdouble y, GLdouble z) { glVertex3f(static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z)); }
+void glVertex4d(GLdouble x, GLdouble y, GLdouble z, GLdouble w) { glVertex4f(static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z), static_cast<GLfloat>(w)); }
+void glColor3d(GLdouble r, GLdouble g, GLdouble b) { glColor3f(static_cast<GLfloat>(r), static_cast<GLfloat>(g), static_cast<GLfloat>(b)); }
+void glColor4d(GLdouble r, GLdouble g, GLdouble b, GLdouble a) { glColor4f(static_cast<GLfloat>(r), static_cast<GLfloat>(g), static_cast<GLfloat>(b), static_cast<GLfloat>(a)); }
+void glTexCoord1f(GLfloat s) { glTexCoord2f(s, 0.0f); }
+void glTexCoord3f(GLfloat s, GLfloat t, GLfloat /*r*/) { glTexCoord2f(s, t); }
+void glTexCoord4f(GLfloat s, GLfloat t, GLfloat /*r*/, GLfloat q) {
+    if (q != 0.0f && q != 1.0f) glTexCoord2f(s / q, t / q);
+    else glTexCoord2f(s, t);
 }
 
 void glGetBooleanv(GLenum pname, GLboolean* params) {
@@ -3346,14 +3476,20 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
 }
 
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
-                  GLenum format, GLenum /*type*/, GLvoid* pixels) {
+                  GLenum format, GLenum type, GLvoid* pixels) {
     if (!pixels || width <= 0 || height <= 0) return;
     GlContext& g = ctx();
     if (!g.ready || g.shm_buf == nullptr) return;
     flush_tris();
     flush_cs();
 
-    const size_t bpp = (format == GL_RGB || format == GL_BGR) ? 3u : 4u;
+    const size_t comps = (format == GL_RED || format == GL_GREEN || format == GL_BLUE ||
+                          format == GL_ALPHA || format == GL_LUMINANCE) ? 1u :
+                         (format == GL_LUMINANCE_ALPHA) ? 2u :
+                         (format == GL_RGB || format == GL_BGR) ? 3u : 4u;
+    const bool is_float = (type == GL_FLOAT);
+    const size_t comp_bytes = is_float ? sizeof(GLfloat) : 1u;
+    const size_t bpp = comps * comp_bytes;
     const size_t pack_row_px = (g.pack_row_len > 0u) ? g.pack_row_len : static_cast<size_t>(width);
     const size_t pack_align = (g.pack_align > 0u) ? g.pack_align : 1u;
     const size_t pack_stride = ((pack_row_px * bpp) + pack_align - 1u) & ~(pack_align - 1u);
@@ -3370,6 +3506,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
     const uint32_t fb_h = active_fb_height(g);
     const uint32_t col_bo = active_color_bo(g);
     const uint32_t target = (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
+    const bool has_alpha = (col_bo != 0u) || ((g.caps & abi::kDrmCapPipe) != 0u);
     for (GLsizei row0 = 0; row0 < height; row0 += static_cast<GLsizei>(strip_h)) {
         const uint32_t rh = (row0 + static_cast<GLsizei>(strip_h) <= height)
             ? strip_h : static_cast<uint32_t>(height - row0);
@@ -3411,14 +3548,34 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
                     const uint8_t cr = static_cast<uint8_t>((px >> 16) & 0xFFu);
                     const uint8_t cg = static_cast<uint8_t>((px >> 8) & 0xFFu);
                     const uint8_t cb = static_cast<uint8_t>(px & 0xFFu);
+                    const uint8_t ca = has_alpha ? static_cast<uint8_t>((px >> 24) & 0xFFu) : 255u;
+                    uint8_t out_u8[4];
                     if (format == GL_RGB) {
-                        drow[c * 3u + 0u] = cr; drow[c * 3u + 1u] = cg; drow[c * 3u + 2u] = cb;
+                        out_u8[0] = cr; out_u8[1] = cg; out_u8[2] = cb;
                     } else if (format == GL_BGR) {
-                        drow[c * 3u + 0u] = cb; drow[c * 3u + 1u] = cg; drow[c * 3u + 2u] = cr;
+                        out_u8[0] = cb; out_u8[1] = cg; out_u8[2] = cr;
                     } else if (format == GL_BGRA) {
-                        drow[c * 4u + 0u] = cb; drow[c * 4u + 1u] = cg; drow[c * 4u + 2u] = cr; drow[c * 4u + 3u] = 255u;
+                        out_u8[0] = cb; out_u8[1] = cg; out_u8[2] = cr; out_u8[3] = ca;
+                    } else if (format == GL_RED || format == GL_LUMINANCE) {
+                        out_u8[0] = cr;
+                    } else if (format == GL_GREEN) {
+                        out_u8[0] = cg;
+                    } else if (format == GL_BLUE) {
+                        out_u8[0] = cb;
+                    } else if (format == GL_ALPHA) {
+                        out_u8[0] = ca;
+                    } else if (format == GL_LUMINANCE_ALPHA) {
+                        out_u8[0] = cr; out_u8[1] = ca;
                     } else { // GL_RGBA
-                        drow[c * 4u + 0u] = cr; drow[c * 4u + 1u] = cg; drow[c * 4u + 2u] = cb; drow[c * 4u + 3u] = 255u;
+                        out_u8[0] = cr; out_u8[1] = cg; out_u8[2] = cb; out_u8[3] = ca;
+                    }
+                    if (is_float) {
+                        auto* fdst = reinterpret_cast<GLfloat*>(drow + c * bpp);
+                        constexpr float kInv255 = 1.0f / 255.0f;
+                        for (size_t k = 0; k < comps; ++k) fdst[k] = static_cast<float>(out_u8[k]) * kInv255;
+                    } else {
+                        uint8_t* udst = drow + c * bpp;
+                        for (size_t k = 0; k < comps; ++k) udst[k] = out_u8[k];
                     }
                 }
             }
@@ -3451,152 +3608,306 @@ static bool gl_streq(const char* a, const char* b) {
 
 void* krnl_gl_get_proc_address(const char* name) {
     if (!name) return nullptr;
-    if (gl_streq(name, "glActiveTexture") || gl_streq(name, "glActiveTextureARB"))
-        return reinterpret_cast<void*>(&glActiveTexture);
-    if (gl_streq(name, "glClientActiveTexture") || gl_streq(name, "glClientActiveTextureARB"))
-        return reinterpret_cast<void*>(&glClientActiveTexture);
-    if (gl_streq(name, "glMultiTexCoord2f") || gl_streq(name, "glMultiTexCoord2fARB"))
-        return reinterpret_cast<void*>(&glMultiTexCoord2f);
-    if (gl_streq(name, "glMultiTexCoord2fv") || gl_streq(name, "glMultiTexCoord2fvARB"))
-        return reinterpret_cast<void*>(&glMultiTexCoord2fv);
-    if (gl_streq(name, "glDrawRangeElements") || gl_streq(name, "glDrawRangeElementsEXT"))
-        return reinterpret_cast<void*>(&glDrawRangeElements);
-    if (gl_streq(name, "glGenBuffers") || gl_streq(name, "glGenBuffersARB"))
-        return reinterpret_cast<void*>(&glGenBuffers);
-    if (gl_streq(name, "glDeleteBuffers") || gl_streq(name, "glDeleteBuffersARB"))
-        return reinterpret_cast<void*>(&glDeleteBuffers);
-    if (gl_streq(name, "glBindBuffer") || gl_streq(name, "glBindBufferARB"))
-        return reinterpret_cast<void*>(&glBindBuffer);
-    if (gl_streq(name, "glBufferData") || gl_streq(name, "glBufferDataARB"))
-        return reinterpret_cast<void*>(&glBufferData);
-    if (gl_streq(name, "glBufferSubData") || gl_streq(name, "glBufferSubDataARB"))
-        return reinterpret_cast<void*>(&glBufferSubData);
-    if (gl_streq(name, "glMapBuffer") || gl_streq(name, "glMapBufferARB"))
-        return reinterpret_cast<void*>(&glMapBuffer);
-    if (gl_streq(name, "glUnmapBuffer") || gl_streq(name, "glUnmapBufferARB"))
-        return reinterpret_cast<void*>(&glUnmapBuffer);
-    if (gl_streq(name, "glIsBuffer") || gl_streq(name, "glIsBufferARB"))
-        return reinterpret_cast<void*>(&glIsBuffer);
-    if (gl_streq(name, "glCompressedTexImage2D"))
-        return reinterpret_cast<void*>(&glCompressedTexImage2D);
-    if (gl_streq(name, "glGenerateMipmap") || gl_streq(name, "glGenerateMipmapEXT"))
-        return reinterpret_cast<void*>(&glGenerateMipmap);
-    if (gl_streq(name, "glBlendEquation") || gl_streq(name, "glBlendEquationEXT"))
-        return reinterpret_cast<void*>(&glBlendEquation);
-    if (gl_streq(name, "glBlendEquationSeparate") || gl_streq(name, "glBlendEquationSeparateEXT"))
-        return reinterpret_cast<void*>(&glBlendEquationSeparate);
-    if (gl_streq(name, "glBlendFuncSeparate") || gl_streq(name, "glBlendFuncSeparateEXT"))
-        return reinterpret_cast<void*>(&glBlendFuncSeparate);
-    if (gl_streq(name, "glMultiDrawArrays") || gl_streq(name, "glMultiDrawArraysEXT"))
-        return reinterpret_cast<void*>(&glMultiDrawArrays);
-    if (gl_streq(name, "glMultiDrawElements") || gl_streq(name, "glMultiDrawElementsEXT"))
-        return reinterpret_cast<void*>(&glMultiDrawElements);
-    if (gl_streq(name, "glGenQueries") || gl_streq(name, "glGenQueriesARB"))
-        return reinterpret_cast<void*>(&glGenQueries);
-    if (gl_streq(name, "glDeleteQueries") || gl_streq(name, "glDeleteQueriesARB"))
-        return reinterpret_cast<void*>(&glDeleteQueries);
-    if (gl_streq(name, "glBeginQuery") || gl_streq(name, "glBeginQueryARB"))
-        return reinterpret_cast<void*>(&glBeginQuery);
-    if (gl_streq(name, "glEndQuery") || gl_streq(name, "glEndQueryARB"))
-        return reinterpret_cast<void*>(&glEndQuery);
-    if (gl_streq(name, "glGetQueryObjectiv") || gl_streq(name, "glGetQueryObjectivARB"))
-        return reinterpret_cast<void*>(&glGetQueryObjectiv);
-    if (gl_streq(name, "glGetQueryObjectuiv") || gl_streq(name, "glGetQueryObjectuivARB"))
-        return reinterpret_cast<void*>(&glGetQueryObjectuiv);
-    if (gl_streq(name, "glGenFramebuffers") || gl_streq(name, "glGenFramebuffersEXT"))
-        return reinterpret_cast<void*>(&glGenFramebuffers);
-    if (gl_streq(name, "glDeleteFramebuffers") || gl_streq(name, "glDeleteFramebuffersEXT"))
-        return reinterpret_cast<void*>(&glDeleteFramebuffers);
-    if (gl_streq(name, "glBindFramebuffer") || gl_streq(name, "glBindFramebufferEXT"))
-        return reinterpret_cast<void*>(&glBindFramebuffer);
-    if (gl_streq(name, "glFramebufferTexture2D") || gl_streq(name, "glFramebufferTexture2DEXT"))
-        return reinterpret_cast<void*>(&glFramebufferTexture2D);
-    if (gl_streq(name, "glCheckFramebufferStatus") || gl_streq(name, "glCheckFramebufferStatusEXT"))
-        return reinterpret_cast<void*>(&glCheckFramebufferStatus);
-    // GL 2.0 / 2.1 programmable entry points (ARB_vertex_program aliases share the core signatures)
     struct Entry {
         const char* name;
         void* fn;
     };
-    const Entry kEntries[] = {
-        {"glCreateShader", reinterpret_cast<void*>(&glCreateShader)},
-        {"glShaderSource", reinterpret_cast<void*>(&glShaderSource)},
-        {"glCompileShader", reinterpret_cast<void*>(&glCompileShader)},
-        {"glDeleteShader", reinterpret_cast<void*>(&glDeleteShader)},
-        {"glIsShader", reinterpret_cast<void*>(&glIsShader)},
-        {"glGetShaderiv", reinterpret_cast<void*>(&glGetShaderiv)},
-        {"glGetShaderInfoLog", reinterpret_cast<void*>(&glGetShaderInfoLog)},
-        {"glGetShaderSource", reinterpret_cast<void*>(&glGetShaderSource)},
-        {"glCreateProgram", reinterpret_cast<void*>(&glCreateProgram)},
-        {"glAttachShader", reinterpret_cast<void*>(&glAttachShader)},
-        {"glDetachShader", reinterpret_cast<void*>(&glDetachShader)},
-        {"glLinkProgram", reinterpret_cast<void*>(&glLinkProgram)},
-        {"glUseProgram", reinterpret_cast<void*>(&glUseProgram)},
-        {"glValidateProgram", reinterpret_cast<void*>(&glValidateProgram)},
-        {"glDeleteProgram", reinterpret_cast<void*>(&glDeleteProgram)},
-        {"glIsProgram", reinterpret_cast<void*>(&glIsProgram)},
-        {"glGetProgramiv", reinterpret_cast<void*>(&glGetProgramiv)},
-        {"glGetProgramInfoLog", reinterpret_cast<void*>(&glGetProgramInfoLog)},
-        {"glGetAttachedShaders", reinterpret_cast<void*>(&glGetAttachedShaders)},
-        {"glBindAttribLocation", reinterpret_cast<void*>(&glBindAttribLocation)},
-        {"glGetAttribLocation", reinterpret_cast<void*>(&glGetAttribLocation)},
-        {"glGetActiveAttrib", reinterpret_cast<void*>(&glGetActiveAttrib)},
-        {"glGetUniformLocation", reinterpret_cast<void*>(&glGetUniformLocation)},
-        {"glGetActiveUniform", reinterpret_cast<void*>(&glGetActiveUniform)},
-        {"glGetUniformfv", reinterpret_cast<void*>(&glGetUniformfv)},
-        {"glGetUniformiv", reinterpret_cast<void*>(&glGetUniformiv)},
-        {"glUniform1f", reinterpret_cast<void*>(&glUniform1f)},
-        {"glUniform2f", reinterpret_cast<void*>(&glUniform2f)},
-        {"glUniform3f", reinterpret_cast<void*>(&glUniform3f)},
-        {"glUniform4f", reinterpret_cast<void*>(&glUniform4f)},
-        {"glUniform1i", reinterpret_cast<void*>(&glUniform1i)},
-        {"glUniform2i", reinterpret_cast<void*>(&glUniform2i)},
-        {"glUniform3i", reinterpret_cast<void*>(&glUniform3i)},
-        {"glUniform4i", reinterpret_cast<void*>(&glUniform4i)},
-        {"glUniform1fv", reinterpret_cast<void*>(&glUniform1fv)},
-        {"glUniform2fv", reinterpret_cast<void*>(&glUniform2fv)},
-        {"glUniform3fv", reinterpret_cast<void*>(&glUniform3fv)},
-        {"glUniform4fv", reinterpret_cast<void*>(&glUniform4fv)},
-        {"glUniform1iv", reinterpret_cast<void*>(&glUniform1iv)},
-        {"glUniform2iv", reinterpret_cast<void*>(&glUniform2iv)},
-        {"glUniform3iv", reinterpret_cast<void*>(&glUniform3iv)},
-        {"glUniform4iv", reinterpret_cast<void*>(&glUniform4iv)},
-        {"glUniformMatrix2fv", reinterpret_cast<void*>(&glUniformMatrix2fv)},
-        {"glUniformMatrix3fv", reinterpret_cast<void*>(&glUniformMatrix3fv)},
-        {"glUniformMatrix4fv", reinterpret_cast<void*>(&glUniformMatrix4fv)},
-        {"glUniformMatrix2x3fv", reinterpret_cast<void*>(&glUniformMatrix2x3fv)},
-        {"glUniformMatrix3x2fv", reinterpret_cast<void*>(&glUniformMatrix3x2fv)},
-        {"glUniformMatrix2x4fv", reinterpret_cast<void*>(&glUniformMatrix2x4fv)},
-        {"glUniformMatrix4x2fv", reinterpret_cast<void*>(&glUniformMatrix4x2fv)},
-        {"glUniformMatrix3x4fv", reinterpret_cast<void*>(&glUniformMatrix3x4fv)},
-        {"glUniformMatrix4x3fv", reinterpret_cast<void*>(&glUniformMatrix4x3fv)},
-        {"glVertexAttribPointer", reinterpret_cast<void*>(&glVertexAttribPointer)},
-        {"glVertexAttribPointerARB", reinterpret_cast<void*>(&glVertexAttribPointer)},
-        {"glEnableVertexAttribArray", reinterpret_cast<void*>(&glEnableVertexAttribArray)},
-        {"glEnableVertexAttribArrayARB", reinterpret_cast<void*>(&glEnableVertexAttribArray)},
-        {"glDisableVertexAttribArray", reinterpret_cast<void*>(&glDisableVertexAttribArray)},
-        {"glDisableVertexAttribArrayARB", reinterpret_cast<void*>(&glDisableVertexAttribArray)},
-        {"glVertexAttrib1f", reinterpret_cast<void*>(&glVertexAttrib1f)},
-        {"glVertexAttrib1fARB", reinterpret_cast<void*>(&glVertexAttrib1f)},
-        {"glVertexAttrib2f", reinterpret_cast<void*>(&glVertexAttrib2f)},
-        {"glVertexAttrib2fARB", reinterpret_cast<void*>(&glVertexAttrib2f)},
-        {"glVertexAttrib3f", reinterpret_cast<void*>(&glVertexAttrib3f)},
-        {"glVertexAttrib3fARB", reinterpret_cast<void*>(&glVertexAttrib3f)},
-        {"glVertexAttrib4f", reinterpret_cast<void*>(&glVertexAttrib4f)},
-        {"glVertexAttrib4fARB", reinterpret_cast<void*>(&glVertexAttrib4f)},
-        {"glVertexAttrib1fv", reinterpret_cast<void*>(&glVertexAttrib1fv)},
-        {"glVertexAttrib1fvARB", reinterpret_cast<void*>(&glVertexAttrib1fv)},
-        {"glVertexAttrib2fv", reinterpret_cast<void*>(&glVertexAttrib2fv)},
-        {"glVertexAttrib2fvARB", reinterpret_cast<void*>(&glVertexAttrib2fv)},
-        {"glVertexAttrib3fv", reinterpret_cast<void*>(&glVertexAttrib3fv)},
-        {"glVertexAttrib3fvARB", reinterpret_cast<void*>(&glVertexAttrib3fv)},
-        {"glVertexAttrib4fv", reinterpret_cast<void*>(&glVertexAttrib4fv)},
-        {"glVertexAttrib4fvARB", reinterpret_cast<void*>(&glVertexAttrib4fv)},
-        {"glGetVertexAttribfv", reinterpret_cast<void*>(&glGetVertexAttribfv)},
-        {"glGetVertexAttribfvARB", reinterpret_cast<void*>(&glGetVertexAttribfv)},
-        {"glGetVertexAttribiv", reinterpret_cast<void*>(&glGetVertexAttribiv)},
-        {"glGetVertexAttribivARB", reinterpret_cast<void*>(&glGetVertexAttribiv)},
+#define GL_PROC(fn) {#fn, reinterpret_cast<void*>(&fn)}
+#define GL_PROC_ALIAS(alias, fn) {#alias, reinterpret_cast<void*>(&fn)}
+    static const Entry kEntries[] = {
+        // GL 1.0 - 1.5 core
+        GL_PROC(glActiveTexture),
+        GL_PROC_ALIAS(glActiveTextureARB, glActiveTexture),
+        GL_PROC(glAlphaFunc),
+        GL_PROC(glBegin),
+        GL_PROC(glBeginQuery),
+        GL_PROC_ALIAS(glBeginQueryARB, glBeginQuery),
+        GL_PROC(glBindBuffer),
+        GL_PROC_ALIAS(glBindBufferARB, glBindBuffer),
+        GL_PROC(glBindTexture),
+        GL_PROC(glBlendColor),
+        GL_PROC_ALIAS(glBlendColorEXT, glBlendColor),
+        GL_PROC(glBlendEquation),
+        GL_PROC_ALIAS(glBlendEquationEXT, glBlendEquation),
+        GL_PROC(glBlendEquationSeparate),
+        GL_PROC_ALIAS(glBlendEquationSeparateEXT, glBlendEquationSeparate),
+        GL_PROC(glBlendFunc),
+        GL_PROC(glBlendFuncSeparate),
+        GL_PROC_ALIAS(glBlendFuncSeparateEXT, glBlendFuncSeparate),
+        GL_PROC(glBufferData),
+        GL_PROC_ALIAS(glBufferDataARB, glBufferData),
+        GL_PROC(glBufferSubData),
+        GL_PROC_ALIAS(glBufferSubDataARB, glBufferSubData),
+        GL_PROC(glCallList),
+        GL_PROC(glClear),
+        GL_PROC(glClearColor),
+        GL_PROC(glClearDepth),
+        GL_PROC(glClearStencil),
+        GL_PROC(glClientActiveTexture),
+        GL_PROC_ALIAS(glClientActiveTextureARB, glClientActiveTexture),
+        GL_PROC(glClipPlane),
+        GL_PROC(glColor3d),
+        GL_PROC(glColor3f),
+        GL_PROC(glColor3fv),
+        GL_PROC(glColor3ub),
+        GL_PROC(glColor4d),
+        GL_PROC(glColor4f),
+        GL_PROC(glColor4fv),
+        GL_PROC(glColor4ub),
+        GL_PROC(glColor4ubv),
+        GL_PROC(glColorMask),
+        GL_PROC(glColorMaterial),
+        GL_PROC(glColorPointer),
+        GL_PROC(glCompressedTexImage2D),
+        GL_PROC_ALIAS(glCompressedTexImage2DARB, glCompressedTexImage2D),
+        GL_PROC(glCompressedTexSubImage2D),
+        GL_PROC_ALIAS(glCompressedTexSubImage2DARB, glCompressedTexSubImage2D),
+        GL_PROC(glCopyTexSubImage2D),
+        GL_PROC(glCullFace),
+        GL_PROC(glDeleteBuffers),
+        GL_PROC_ALIAS(glDeleteBuffersARB, glDeleteBuffers),
+        GL_PROC(glDeleteLists),
+        GL_PROC(glDeleteQueries),
+        GL_PROC_ALIAS(glDeleteQueriesARB, glDeleteQueries),
+        GL_PROC(glDeleteTextures),
+        GL_PROC(glDepthFunc),
+        GL_PROC(glDepthMask),
+        GL_PROC(glDepthRange),
+        GL_PROC(glDisable),
+        GL_PROC(glDisableClientState),
+        GL_PROC(glDrawArrays),
+        GL_PROC(glDrawBuffer),
+        GL_PROC(glDrawElements),
+        GL_PROC(glDrawRangeElements),
+        GL_PROC_ALIAS(glDrawRangeElementsEXT, glDrawRangeElements),
+        GL_PROC(glEnable),
+        GL_PROC(glEnableClientState),
+        GL_PROC(glEnd),
+        GL_PROC(glEndList),
+        GL_PROC(glEndQuery),
+        GL_PROC_ALIAS(glEndQueryARB, glEndQuery),
+        GL_PROC(glFinish),
+        GL_PROC(glFlush),
+        GL_PROC(glFogCoordPointer),
+        GL_PROC_ALIAS(glFogCoordPointerEXT, glFogCoordPointer),
+        GL_PROC(glFogCoordf),
+        GL_PROC_ALIAS(glFogCoordfEXT, glFogCoordf),
+        GL_PROC(glFogCoordfv),
+        GL_PROC_ALIAS(glFogCoordfvEXT, glFogCoordfv),
+        GL_PROC(glFogf),
+        GL_PROC(glFogfv),
+        GL_PROC(glFogi),
+        GL_PROC(glFrontFace),
+        GL_PROC(glFrustum),
+        GL_PROC(glGenBuffers),
+        GL_PROC_ALIAS(glGenBuffersARB, glGenBuffers),
+        GL_PROC(glGenLists),
+        GL_PROC(glGenQueries),
+        GL_PROC_ALIAS(glGenQueriesARB, glGenQueries),
+        GL_PROC(glGenTextures),
+        GL_PROC(glGenerateMipmap),
+        GL_PROC_ALIAS(glGenerateMipmapEXT, glGenerateMipmap),
+        GL_PROC(glGetBooleanv),
+        GL_PROC(glGetBufferParameteriv),
+        GL_PROC_ALIAS(glGetBufferParameterivARB, glGetBufferParameteriv),
+        GL_PROC(glGetBufferSubData),
+        GL_PROC_ALIAS(glGetBufferSubDataARB, glGetBufferSubData),
+        GL_PROC(glGetDoublev),
+        GL_PROC(glGetError),
+        GL_PROC(glGetFloatv),
+        GL_PROC(glGetIntegerv),
+        GL_PROC(glGetQueryObjectiv),
+        GL_PROC_ALIAS(glGetQueryObjectivARB, glGetQueryObjectiv),
+        GL_PROC(glGetQueryObjectuiv),
+        GL_PROC_ALIAS(glGetQueryObjectuivARB, glGetQueryObjectuiv),
+        GL_PROC(glGetString),
+        GL_PROC(glGetTexParameterfv),
+        GL_PROC(glHint),
+        GL_PROC(glIsBuffer),
+        GL_PROC_ALIAS(glIsBufferARB, glIsBuffer),
+        GL_PROC(glIsEnabled),
+        GL_PROC(glIsList),
+        GL_PROC(glIsQuery),
+        GL_PROC_ALIAS(glIsQueryARB, glIsQuery),
+        GL_PROC(glLightModelfv),
+        GL_PROC(glLightModeli),
+        GL_PROC(glLightfv),
+        GL_PROC(glLineWidth),
+        GL_PROC(glLoadIdentity),
+        GL_PROC(glLoadMatrixf),
+        GL_PROC(glLoadTransposeMatrixf),
+        GL_PROC_ALIAS(glLoadTransposeMatrixfARB, glLoadTransposeMatrixf),
+        GL_PROC(glMapBuffer),
+        GL_PROC_ALIAS(glMapBufferARB, glMapBuffer),
+        GL_PROC(glMaterialf),
+        GL_PROC(glMaterialfv),
+        GL_PROC(glMatrixMode),
+        GL_PROC(glMultMatrixf),
+        GL_PROC(glMultTransposeMatrixf),
+        GL_PROC_ALIAS(glMultTransposeMatrixfARB, glMultTransposeMatrixf),
+        GL_PROC(glMultiDrawArrays),
+        GL_PROC_ALIAS(glMultiDrawArraysEXT, glMultiDrawArrays),
+        GL_PROC(glMultiDrawElements),
+        GL_PROC_ALIAS(glMultiDrawElementsEXT, glMultiDrawElements),
+        GL_PROC(glMultiTexCoord2f),
+        GL_PROC_ALIAS(glMultiTexCoord2fARB, glMultiTexCoord2f),
+        GL_PROC(glMultiTexCoord2fv),
+        GL_PROC_ALIAS(glMultiTexCoord2fvARB, glMultiTexCoord2fv),
+        GL_PROC(glNewList),
+        GL_PROC(glNormal3f),
+        GL_PROC(glNormal3fv),
+        GL_PROC(glNormalPointer),
+        GL_PROC(glOrtho),
+        GL_PROC(glPixelStorei),
+        GL_PROC(glPointParameterf),
+        GL_PROC_ALIAS(glPointParameterfARB, glPointParameterf),
+        GL_PROC(glPointParameterfv),
+        GL_PROC_ALIAS(glPointParameterfvARB, glPointParameterfv),
+        GL_PROC(glPointSize),
+        GL_PROC(glPolygonMode),
+        GL_PROC(glPolygonOffset),
+        GL_PROC(glPopAttrib),
+        GL_PROC(glPopMatrix),
+        GL_PROC(glPushAttrib),
+        GL_PROC(glPushMatrix),
+        GL_PROC(glReadBuffer),
+        GL_PROC(glReadPixels),
+        GL_PROC(glRectf),
+        GL_PROC(glRotatef),
+        GL_PROC(glSampleCoverage),
+        GL_PROC_ALIAS(glSampleCoverageARB, glSampleCoverage),
+        GL_PROC(glScalef),
+        GL_PROC(glScissor),
+        GL_PROC(glSecondaryColor3f),
+        GL_PROC_ALIAS(glSecondaryColor3fEXT, glSecondaryColor3f),
+        GL_PROC(glSecondaryColor3fv),
+        GL_PROC_ALIAS(glSecondaryColor3fvEXT, glSecondaryColor3fv),
+        GL_PROC(glSecondaryColorPointer),
+        GL_PROC_ALIAS(glSecondaryColorPointerEXT, glSecondaryColorPointer),
+        GL_PROC(glShadeModel),
+        GL_PROC(glStencilFunc),
+        GL_PROC(glStencilMask),
+        GL_PROC(glStencilOp),
+        GL_PROC(glTexCoord1f),
+        GL_PROC(glTexCoord2f),
+        GL_PROC(glTexCoord2fv),
+        GL_PROC(glTexCoord3f),
+        GL_PROC(glTexCoord4f),
+        GL_PROC(glTexCoordPointer),
+        GL_PROC(glTexEnvf),
+        GL_PROC(glTexEnvfv),
+        GL_PROC(glTexEnvi),
+        GL_PROC(glTexImage2D),
+        GL_PROC(glTexParameterf),
+        GL_PROC(glTexParameteri),
+        GL_PROC(glTexSubImage2D),
+        GL_PROC(glTranslatef),
+        GL_PROC(glUnmapBuffer),
+        GL_PROC_ALIAS(glUnmapBufferARB, glUnmapBuffer),
+        GL_PROC(glVertex2d),
+        GL_PROC(glVertex2f),
+        GL_PROC(glVertex2fv),
+        GL_PROC(glVertex2i),
+        GL_PROC(glVertex3d),
+        GL_PROC(glVertex3f),
+        GL_PROC(glVertex3fv),
+        GL_PROC(glVertex4d),
+        GL_PROC(glVertex4f),
+        GL_PROC(glVertex4fv),
+        GL_PROC(glVertexPointer),
+        GL_PROC(glViewport),
+        // FBO (EXT_framebuffer_object / GL 3.0)
+        GL_PROC(glGenFramebuffers),
+        GL_PROC_ALIAS(glGenFramebuffersEXT, glGenFramebuffers),
+        GL_PROC(glDeleteFramebuffers),
+        GL_PROC_ALIAS(glDeleteFramebuffersEXT, glDeleteFramebuffers),
+        GL_PROC(glBindFramebuffer),
+        GL_PROC_ALIAS(glBindFramebufferEXT, glBindFramebuffer),
+        GL_PROC(glFramebufferTexture2D),
+        GL_PROC_ALIAS(glFramebufferTexture2DEXT, glFramebufferTexture2D),
+        GL_PROC(glCheckFramebufferStatus),
+        GL_PROC_ALIAS(glCheckFramebufferStatusEXT, glCheckFramebufferStatus),
+        // GL 2.0 / 2.1 programmable entry points
+        GL_PROC(glCreateShader),
+        GL_PROC(glShaderSource),
+        GL_PROC(glCompileShader),
+        GL_PROC(glDeleteShader),
+        GL_PROC(glIsShader),
+        GL_PROC(glGetShaderiv),
+        GL_PROC(glGetShaderInfoLog),
+        GL_PROC(glGetShaderSource),
+        GL_PROC(glCreateProgram),
+        GL_PROC(glAttachShader),
+        GL_PROC(glDetachShader),
+        GL_PROC(glLinkProgram),
+        GL_PROC(glUseProgram),
+        GL_PROC(glValidateProgram),
+        GL_PROC(glDeleteProgram),
+        GL_PROC(glIsProgram),
+        GL_PROC(glGetProgramiv),
+        GL_PROC(glGetProgramInfoLog),
+        GL_PROC(glGetAttachedShaders),
+        GL_PROC(glBindAttribLocation),
+        GL_PROC(glGetAttribLocation),
+        GL_PROC(glGetActiveAttrib),
+        GL_PROC(glGetUniformLocation),
+        GL_PROC(glGetActiveUniform),
+        GL_PROC(glGetUniformfv),
+        GL_PROC(glGetUniformiv),
+        GL_PROC(glUniform1f),
+        GL_PROC(glUniform2f),
+        GL_PROC(glUniform3f),
+        GL_PROC(glUniform4f),
+        GL_PROC(glUniform1i),
+        GL_PROC(glUniform2i),
+        GL_PROC(glUniform3i),
+        GL_PROC(glUniform4i),
+        GL_PROC(glUniform1fv),
+        GL_PROC(glUniform2fv),
+        GL_PROC(glUniform3fv),
+        GL_PROC(glUniform4fv),
+        GL_PROC(glUniform1iv),
+        GL_PROC(glUniform2iv),
+        GL_PROC(glUniform3iv),
+        GL_PROC(glUniform4iv),
+        GL_PROC(glUniformMatrix2fv),
+        GL_PROC(glUniformMatrix3fv),
+        GL_PROC(glUniformMatrix4fv),
+        GL_PROC(glUniformMatrix2x3fv),
+        GL_PROC(glUniformMatrix3x2fv),
+        GL_PROC(glUniformMatrix2x4fv),
+        GL_PROC(glUniformMatrix4x2fv),
+        GL_PROC(glUniformMatrix3x4fv),
+        GL_PROC(glUniformMatrix4x3fv),
+        GL_PROC(glVertexAttribPointer),
+        GL_PROC_ALIAS(glVertexAttribPointerARB, glVertexAttribPointer),
+        GL_PROC(glEnableVertexAttribArray),
+        GL_PROC_ALIAS(glEnableVertexAttribArrayARB, glEnableVertexAttribArray),
+        GL_PROC(glDisableVertexAttribArray),
+        GL_PROC_ALIAS(glDisableVertexAttribArrayARB, glDisableVertexAttribArray),
+        GL_PROC(glVertexAttrib1f),
+        GL_PROC_ALIAS(glVertexAttrib1fARB, glVertexAttrib1f),
+        GL_PROC(glVertexAttrib2f),
+        GL_PROC_ALIAS(glVertexAttrib2fARB, glVertexAttrib2f),
+        GL_PROC(glVertexAttrib3f),
+        GL_PROC_ALIAS(glVertexAttrib3fARB, glVertexAttrib3f),
+        GL_PROC(glVertexAttrib4f),
+        GL_PROC_ALIAS(glVertexAttrib4fARB, glVertexAttrib4f),
+        GL_PROC(glVertexAttrib1fv),
+        GL_PROC_ALIAS(glVertexAttrib1fvARB, glVertexAttrib1fv),
+        GL_PROC(glVertexAttrib2fv),
+        GL_PROC_ALIAS(glVertexAttrib2fvARB, glVertexAttrib2fv),
+        GL_PROC(glVertexAttrib3fv),
+        GL_PROC_ALIAS(glVertexAttrib3fvARB, glVertexAttrib3fv),
+        GL_PROC(glVertexAttrib4fv),
+        GL_PROC_ALIAS(glVertexAttrib4fvARB, glVertexAttrib4fv),
+        GL_PROC(glGetVertexAttribfv),
+        GL_PROC_ALIAS(glGetVertexAttribfvARB, glGetVertexAttribfv),
+        GL_PROC(glGetVertexAttribiv),
+        GL_PROC_ALIAS(glGetVertexAttribivARB, glGetVertexAttribiv),
     };
+#undef GL_PROC
+#undef GL_PROC_ALIAS
     for (const Entry& e : kEntries)
         if (gl_streq(name, e.name)) return e.fn;
     return nullptr;
