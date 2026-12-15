@@ -827,7 +827,7 @@ uint64_t tex_span(const TexBind& t) {
 }
 
 bool tex_mip(Device& d, TexBind& t) {
-    TexMip* m = mip_chain(d, t.lvl, t.levels, t.w, t.h, tex_bpp(t.fmt), tex_span(t));
+    TexMip* m = mip_chain(d, t.lvl, t.levels, t.w, t.h, 1, tex_bpp(t.fmt), tex_span(t));
     if (!m) return false;
     t.vram = m->mem.vram, t.block = true;
     return true;
@@ -1480,21 +1480,23 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
 
 // The block-linear copy of a mip chain, made by the 2D engine with the raw format of the texel size
 // (Mesa nv50_2d_format) and kept until a source level changes. Levels whose pitch or base does not suit
-// a 2D pitch source are copied row by row.
-TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t bpp, uint64_t span) {
+// a 2D pitch source are copied row by row. 3D levels hold mip(depth, l) slices one GOB deep each, a slice
+// every level size (Mesa nv50_mt_zslice_offset with tile depth 1); the source slices are tightly packed.
+TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
+                  uint64_t span) {
     Accel& a = *d.accel;
     const uint32_t fmt = bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
-    if (!fmt || !levels || levels > abi::kMaxTexLevels) return nullptr;
+    if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth) return nullptr;
     for (uint32_t l = 0; l < levels; ++l)
         if (lvl[l] % bpp) return nullptr;
     TexMip* m = nullptr;
     for (TexMip& o : a.mips)
-        if (o.key == lvl[0] && o.w == w && o.h == h && o.bpp == bpp && o.levels == levels) m = &o;
+        if (o.key == lvl[0] && o.w == w && o.h == h && o.d == depth && o.bpp == bpp && o.levels == levels) m = &o;
     if (!m) {
         TexMip n;
-        n.key = lvl[0], n.w = w, n.h = h, n.bpp = bpp, n.levels = levels, n.span = span;
+        n.key = lvl[0], n.w = w, n.h = h, n.d = depth, n.bpp = bpp, n.levels = levels, n.span = span;
         uint64_t bytes = 0;
-        for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l);
+        for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l) * mip(depth, l);
         while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000)))
             if (!evict_oldest(d)) return nullptr;
         if (!a.mips.push(n)) {
@@ -1507,21 +1509,23 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
         uint64_t off = 0;
         for (uint32_t l = 0; l < levels; ++l) {
             const uint32_t lw = mip(w, l), lh = mip(h, l), pitch = lw * bpp;
-            const Surf2d dst{kVmColorBase + m->mem.vram + off, 0, lw, lh, true, fmt};
-            if (!(pitch & 63) && !(lvl[l] & 0xff)) {
-                Pb pb(d, kCopyWords);
-                if (!pb.ok()) return nullptr;
-                copy_rect(pb, dst, {kVmBase + lvl[l], pitch, lw, lh, false, fmt}, 0, 0, 0, 0, lw, lh);
-            } else {
+            for (uint32_t z = 0; z < mip(depth, l); ++z, off += mip_level_bytes(w, h, bpp, l)) {
+                const uint64_t base = lvl[l] + uint64_t{z} * pitch * lh;
+                const Surf2d dst{kVmColorBase + m->mem.vram + off, 0, lw, lh, true, fmt};
+                if (!(pitch & 63) && !(base & 0xff)) {
+                    Pb pb(d, kCopyWords);
+                    if (!pb.ok()) return nullptr;
+                    copy_rect(pb, dst, {kVmBase + base, pitch, lw, lh, false, fmt}, 0, 0, 0, 0, lw, lh);
+                    continue;
+                }
                 for (uint32_t y = 0; y < lh; ++y) {
-                    const uint64_t src = lvl[l] + uint64_t{y} * pitch, sb = src & ~uint64_t{0xff};
+                    const uint64_t src = base + uint64_t{y} * pitch, sb = src & ~uint64_t{0xff};
                     Pb pb(d, kCopyWords);
                     if (!pb.ok()) return nullptr;
                     copy_rect(pb, dst, {kVmBase + sb, 262144, bpp > 4 ? 262144 / bpp : 65536u, 1, false, fmt}, 0, y,
                               static_cast<uint32_t>(src - sb) / bpp, 0, lw, 1);
                 }
             }
-            off += mip_level_bytes(w, h, bpp, l);
         }
         m->valid = true;
     }
