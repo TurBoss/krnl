@@ -84,11 +84,20 @@ struct FfUnitKey {
 struct FfKey {
     uint64_t  state = 0;
     uint32_t  gen = 0;
+    uint32_t  pvm = 0; // per-vertex material slots (kPvmSlots) read from attributes
     FfUnitKey unit[kFfPipeUnits]{};
     bool operator==(const FfKey& o) const {
-        return state == o.state && gen == o.gen && __builtin_memcmp(unit, o.unit, sizeof(unit)) == 0;
+        return state == o.state && gen == o.gen && pvm == o.pvm && __builtin_memcmp(unit, o.unit, sizeof(unit)) == 0;
     }
 };
+
+// Per-vertex materials of a Begin/End primitive (glMaterial between the vertices, GL 2.1 section 2.14.3):
+// slots 0-7 are ambient, diffuse, specular and emission of the front then back face, slot 8 the
+// front (x) and back (y) shininess, each in a generic attribute the fixed-function built-ins leave free
+constexpr uint32_t kPvmSlots = 9, kPvmFloats = 34;
+constexpr uint8_t kPvmLocs[kPvmSlots] = {1, 6, 7, 10, 11, 12, 13, 14, 15};
+constexpr const char* kPvmNames[kPvmSlots] = {"ff_mat0", "ff_mat1", "ff_mat2", "ff_mat3", "ff_mat4",
+                                              "ff_mat5", "ff_mat6", "ff_mat7", "ff_mat8"};
 
 struct FfEntry {
     FfKey key;
@@ -118,6 +127,8 @@ struct GlslState {
     Vec<uint32_t> idx;
     Vec<float> imm;
     Vec<uint8_t> imm_edge; // glEdgeFlag per immediate vertex
+    Vec<float> imm_mat;    // kPvmFloats material floats per immediate vertex, once glMaterial ran in Begin/End
+    bool imm_mat_on = false;
     uint8_t imm_locs[kMaxAttribs];
     uint32_t imm_nlocs = 0;
     GLenum imm_mode = 0;
@@ -1319,7 +1330,7 @@ void emit_program_state(ProgObj& p) {
 }
 
 // State and vertex bindings of a draw over vertices [lo, hi]; extra = streamed index bytes to reserve.
-ProgObj* ff_resolve_program(uint32_t pix = 0);
+ProgObj* ff_resolve_program(uint32_t pix = 0, uint32_t pvm = 0);
 
 ProgObj* active_prog() {
     GlslState* st = S();
@@ -1759,9 +1770,10 @@ GLenum ff_tex_base(const GlContext& g, uint32_t unit, uint32_t k) {
 }
 
 // pix: fragments of glDrawPixels (1) or glBitmap (2) at the raster position; vertex stages do not apply
-FfKey ff_state_key(uint32_t pix = 0) {
+FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
     GlContext& g = ctx();
     FfKey k{};
+    k.pvm = pvm;
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         const uint32_t tgt = ff_tex_target(g, u);
         if (tgt == kTgtCount) continue;
@@ -1933,6 +1945,8 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = ff_pix_fog;\n");
         sb_add(vs, "}\n");
     } else {
+        for (uint32_t s = 0; s < kPvmSlots; ++s)
+            if (fk.pvm >> s & 1u) sb_add(vs, "attribute vec4 "), sb_add(vs, kPvmNames[s]), sb_add(vs, ";\n");
         sb_add(vs, "void main() {\n");
         sb_add(vs, "  gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n");
         uint32_t gen_all = 0; // bit per mode code in use
@@ -1988,8 +2002,10 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
                 const char* mat = f ? "gl_BackMaterial." : "gl_FrontMaterial.";
                 const bool track = cm && (cm_faces >> f & 1u);
                 auto member = [&](const char* var, const char* name, uint32_t bit) {
+                    const uint32_t slot = f * 4u + static_cast<uint32_t>(__builtin_ctz(bit));
                     sb_add(vs, "  vec4 "); sb_add(vs, var); sb_add(vs, " = ");
                     if (track && (cm_bits & bit)) sb_add(vs, "gl_Color");
+                    else if (fk.pvm >> slot & 1u) sb_add(vs, kPvmNames[slot]);
                     else { sb_add(vs, mat); sb_add(vs, name); }
                     sb_add(vs, ";\n");
                 };
@@ -1999,7 +2015,10 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
                 sb_add(vs, "  vec3 acc = me.rgb + gl_LightModel.ambient.rgb * ma.rgb;\n  vec3 spc = vec3(0.0);\n");
                 if (lm != 0u) {
                     sb_add(vs, f ? "  vec3 n = -N;\n" : "  vec3 n = N;\n");
-                    sb_add(vs, "  float sh = "); sb_add(vs, mat); sb_add(vs, "shininess;\n");
+                    sb_add(vs, "  float sh = ");
+                    if (fk.pvm >> 8 & 1u) sb_add(vs, f ? "ff_mat8.y" : "ff_mat8.x");
+                    else sb_add(vs, mat), sb_add(vs, "shininess");
+                    sb_add(vs, ";\n");
                 }
                 for (uint32_t i = 0; i < 8u; ++i) {
                     if (!((lm >> i) & 1u)) continue;
@@ -2088,11 +2107,11 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     sb_add(fs, "  gl_FragColor = c;\n}\n");
 }
 
-ProgObj* ff_resolve_program(uint32_t pix) {
+ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
     GlContext& g = ctx();
     GlslState* st = S();
     if (!st) return nullptr;
-    const FfKey key = ff_state_key(pix);
+    const FfKey key = ff_state_key(pix, pvm);
     FfEntry* found = nullptr;
     for (size_t i = 0; i < st->ff_cache.size(); ++i) {
         if (st->ff_cache[i].key == key) { found = &st->ff_cache[i]; break; }
@@ -2107,8 +2126,11 @@ ProgObj* ff_resolve_program(uint32_t pix) {
         }
         ProgObj* p = gpu::make<ProgObj>();
         if (!p) return nullptr;
-        const sl::AttribBinding pix_binds[2] = {{"pos", 0}, {"tc", 1}};
-        if (!sl::link(vs, fs, pix ? pix_binds : nullptr, pix ? 2 : 0, p->prg)) {
+        sl::AttribBinding binds[kPvmSlots] = {{"pos", 0}, {"tc", 1}};
+        size_t nb = pix ? 2u : 0u;
+        for (uint32_t s = 0; s < kPvmSlots; ++s)
+            if (pvm >> s & 1u) binds[nb++] = sl::AttribBinding{kPvmNames[s], kPvmLocs[s]};
+        if (!sl::link(vs, fs, nb ? binds : nullptr, nb, p->prg)) {
             gpu::destroy(p);
             return nullptr;
         }
@@ -2157,7 +2179,7 @@ ProgObj* ff_resolve_program(uint32_t pix) {
             ++p->cb_gen;
         }
     }
-    if (!pix) st->ff_cur = p;
+    if (!pix && !pvm) st->ff_cur = p;
     return p;
 }
 
@@ -2223,6 +2245,16 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     draw_indexed(prim, n, base, lo, hi);
 }
 
+// Front and back materials in kPvmSlots order, then both shininesses
+void mat_snapshot(const GlMaterial& front, const GlMaterial& back, float* out) {
+    const GlMaterial* m[2] = {&front, &back};
+    for (uint32_t f = 0; f < 2; ++f) {
+        cpy4(out + f * 16u, m[f]->amb), cpy4(out + f * 16u + 4u, m[f]->diff);
+        cpy4(out + f * 16u + 8u, m[f]->spec), cpy4(out + f * 16u + 12u, m[f]->emis);
+    }
+    out[32] = front.shininess, out[33] = back.shininess;
+}
+
 void glsl_imm_begin(GLenum mode) {
     GlslState* st = S();
     ProgObj* p = active_prog();
@@ -2230,6 +2262,8 @@ void glsl_imm_begin(GLenum mode) {
     st->imm_mode = mode;
     st->imm.clear();
     st->imm_edge.clear();
+    st->imm_mat.clear();
+    st->imm_mat_on = false;
     st->imm_nlocs = 0;
     for (const sl::Attribute& a : p->prg.attribs)
         for (uint32_t k = 0; k < a.locs && st->imm_nlocs < kMaxAttribs; ++k)
@@ -2249,16 +2283,79 @@ void glsl_imm_vertex(float x, float y, float z, float w) {
         }
         st->imm.append(v, 4);
     }
-    if (!st->imm_edge.push(ctx().edge_flag ? 1u : 0u) || st->imm.failed()) set_err(GL_OUT_OF_MEMORY);
+    if (st->imm_mat_on) {
+        float m[kPvmFloats];
+        mat_snapshot(ctx().mat, ctx().mat_back, m);
+        st->imm_mat.append(m, kPvmFloats);
+    }
+    if (!st->imm_edge.push(ctx().edge_flag ? 1u : 0u) || st->imm.failed() || st->imm_mat.failed())
+        set_err(GL_OUT_OF_MEMORY);
 }
+
+void glsl_imm_material() {
+    GlslState* st = S();
+    if (!st || st->imm_mat_on || glsl_active()) return;
+    // Vertices so far keep the materials of glBegin
+    const GlContext& g = ctx();
+    const size_t n = st->imm_nlocs ? st->imm.size() / (st->imm_nlocs * 4u) : 0u;
+    float m[kPvmFloats];
+    mat_snapshot(g.mat_begin[0], g.mat_begin[1], m);
+    for (size_t i = 0; i < n; ++i) st->imm_mat.append(m, kPvmFloats);
+    st->imm_mat_on = true;
+}
+
+namespace {
+// Switches a Begin/End primitive whose materials change between vertices to a program reading them per vertex
+ProgObj* imm_material_program(ProgObj* p, uint32_t n) {
+    GlslState* st = S();
+    const GlContext& g = ctx();
+    if (!st->imm_mat_on || glsl_active() || st->imm_mat.size() != size_t{n} * kPvmFloats) return p;
+    float m0[kPvmFloats];
+    mat_snapshot(g.mat_begin[0], g.mat_begin[1], m0);
+    uint32_t pvm = 0;
+    for (uint32_t v = 0; v < n; ++v) {
+        const float* m = st->imm_mat.data() + size_t{v} * kPvmFloats;
+        for (uint32_t s = 0; s < kPvmFloats; ++s)
+            if (m[s] != m0[s]) pvm |= 1u << (s < 32u ? s / 4u : 8u);
+    }
+    uint32_t extra = 0;
+    for (uint32_t s = 0; s < kPvmSlots; ++s) extra += pvm >> s & 1u;
+    if (!pvm || st->imm_nlocs + extra > kMaxAttribs) return p;
+    ProgObj* q = ff_resolve_program(0, pvm);
+    if (!q) return p;
+    // Interleave the material slots after each vertex's attributes
+    const uint32_t old = st->imm_nlocs * 4u, stride = old + extra * 4u;
+    Vec<float> out;
+    if (!out.resize(size_t{n} * stride)) return p;
+    for (uint32_t v = 0; v < n; ++v) {
+        float* o = out.data() + size_t{v} * stride;
+        const float* m = st->imm_mat.data() + size_t{v} * kPvmFloats;
+        __builtin_memcpy(o, st->imm.data() + size_t{v} * old, old * sizeof(float));
+        o += old;
+        for (uint32_t s = 0; s < kPvmSlots; ++s) {
+            if (!(pvm >> s & 1u)) continue;
+            if (s < 8u) cpy4(o, m + s * 4u);
+            else set4(o, m[32], m[33], 0.0f, 1.0f);
+            o += 4;
+        }
+    }
+    st->imm = static_cast<Vec<float>&&>(out);
+    for (uint32_t s = 0; s < kPvmSlots; ++s)
+        if (pvm >> s & 1u) st->imm_locs[st->imm_nlocs++] = kPvmLocs[s];
+    return q;
+}
+} // namespace
 
 void glsl_imm_end() {
     GlContext& g = ctx();
     GlslState* st = S();
     ProgObj* p = glsl_active() ? st->cur : st->ff_cur;
     if (!p) { st->imm.clear(); return; }
-    const uint32_t stride = st->imm_nlocs * 16u;
     const uint32_t n = st->imm_nlocs ? static_cast<uint32_t>(st->imm.size() / (st->imm_nlocs * 4u)) : 0u;
+    p = imm_material_program(p, n);
+    st->imm_mat.clear();
+    st->imm_mat_on = false;
+    const uint32_t stride = st->imm_nlocs * 16u;
     abi::PipePrim prim;
     const bool native = native_prim(st->imm_mode, prim);
     const bool fb_ok = !g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE;

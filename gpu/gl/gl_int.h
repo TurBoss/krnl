@@ -890,6 +890,7 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
 void glsl_imm_begin(GLenum mode);
 void glsl_imm_vertex(float x, float y, float z, float w);
 void glsl_imm_end();
+void glsl_imm_material(); // glMaterial between glBegin and glEnd
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store = true,
                     uint32_t z = 0, uint32_t d = 1);

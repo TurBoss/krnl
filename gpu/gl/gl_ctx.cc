@@ -3386,6 +3386,7 @@ void glMaterialfv(GLenum face, GLenum pname, const GLfloat* params) {
     if (pname == GL_SHININESS && (params[0] < 0.0f || params[0] > 128.0f)) return set_err(GL_INVALID_VALUE);
     if (pname == GL_COLOR_INDEXES) return;
     flush_tris();
+    if (g.in_begin && (glsl_active() || ff_pipe_active())) glsl_imm_material();
     // Members tracking the current colour ignore glMaterial while GL_COLOR_MATERIAL is enabled
     const uint32_t tracked = g.color_mat_en ? color_mat_bits(g.color_mat_mode) : 0u;
     for (int f = 0; f < 2; ++f) {
