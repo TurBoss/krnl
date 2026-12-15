@@ -753,7 +753,7 @@ struct UnpackState {
         g.unpack_img_height = img_height, g.unpack_skip_imgs = skip_imgs, g.unpack_lsb = lsb, g.unpack_swap = swap;
     }
 };
-bool px_buffer_ptr(bool pack, GLenum format, GLenum type, uint32_t w, uint32_t h, uint32_t d, const void*& p);
+bool px_buffer_ptr(bool pack, GLenum format, GLenum type, GLsizei w, GLsizei h, GLsizei d, const void*& p);
 // Byte range variant for data outside the pixel store state (pixel maps); elem is the offset alignment
 bool px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void*& p);
 void px_buffer_written();
@@ -766,9 +766,7 @@ public:
     UnpackSource(GLenum format, GLenum type, GLsizei w, GLsizei h, GLsizei d, const void*& p, bool active = true) {
         GlContext& g = ctx();
         saved_ = g.bound_unpack_buf;
-        ok = !active || w < 0 || h < 0 || d < 0 ||
-             px_buffer_ptr(false, format, type, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
-                           static_cast<uint32_t>(d ? d : 1), p);
+        ok = !active || px_buffer_ptr(false, format, type, w, h, d, p);
         g.bound_unpack_buf = 0;
     }
     UnpackSource(uint64_t bytes, uint32_t elem, const void*& p) {
@@ -819,13 +817,14 @@ template <class F> void index_tex_image(GLsizei w, GLsizei h, GLsizei d, GLenum 
     rgba.release();
 }
 
-// Client bytes an image of format/type spans from its pointer under the unpack state; d = 0 for 1D/2D
-size_t unpack_bytes(GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
+uint64_t image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
 template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type,
                                          const F& fn) {
     if (!ctx().rec_list_id) return begin_reject();
     const UnpackState st = UnpackState::save();
-    return gl_compile_data(pixels, unpack_bytes(w, h, d, format, type), [st, fn](const void* px) {
+    const uint64_t bytes = image_bytes(false, w, h, d, format, type);
+    if (bytes > static_cast<size_t>(-1)) return set_err(GL_OUT_OF_MEMORY), true; // too large for a list
+    return gl_compile_data(pixels, static_cast<size_t>(bytes), [st, fn](const void* px) {
         const UnpackState prev = UnpackState::save();
         GlContext& g = ctx();
         const uint32_t buf = g.bound_unpack_buf;
@@ -937,7 +936,6 @@ bool glsl_get_integer(GLenum pname, GLint* params);
 bool px_valid(GLenum format, GLenum type);
 GLenum px_error(GLenum format, GLenum type);
 size_t px_bytes(GLenum format, GLenum type);
-size_t px_image_span(bool pack, GLenum format, GLenum type, uint32_t w, uint32_t h, uint32_t d);
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
 void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false);
 GLenum base_internal_format(GLint internalformat);

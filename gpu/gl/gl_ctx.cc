@@ -2560,7 +2560,7 @@ void glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer) {
 }
 void glPolygonStipple(const GLubyte* mask) {
     const void* src = mask;
-    UnpackSource us(GL_COLOR_INDEX, GL_BITMAP, 32, 32, 1, src);
+    UnpackSource us(GL_COLOR_INDEX, GL_BITMAP, 32, 32, 0, src);
     if (!us.ok) return;
     mask = static_cast<const GLubyte*>(src);
     if (gl_compile_image(mask, 32, 32, 0, GL_COLOR_INDEX, GL_BITMAP, [=](const void* d_) { glPolygonStipple(static_cast<const GLubyte*>(d_)); })) return;
@@ -2580,7 +2580,7 @@ void glGetPolygonStipple(GLubyte* mask) {
     if (begin_reject()) return;
     const GlContext& g = ctx();
     const void* p = mask;
-    if (!px_buffer_ptr(true, GL_COLOR_INDEX, GL_BITMAP, 32u, 32u, 1u, p)) return;
+    if (!px_buffer_ptr(true, GL_COLOR_INDEX, GL_BITMAP, 32, 32, 0, p)) return;
     mask = static_cast<GLubyte*>(const_cast<void*>(p));
     struct Written { ~Written() { px_buffer_written(); } } written;
     if (!mask) return;
@@ -3849,7 +3849,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei widt
                   GLenum format, GLenum type, const void* pixels) {
     const bool proxy =
         target == GL_PROXY_TEXTURE_2D || target == GL_PROXY_TEXTURE_CUBE_MAP || target == GL_PROXY_TEXTURE_RECTANGLE;
-    UnpackSource us(format, type, width, height, 1, pixels, !proxy);
+    UnpackSource us(format, type, width, height, 0, pixels, !proxy);
     if (!us.ok) return;
     if (!proxy && gl_compile_image(pixels, width, height, 0, format, type, [=](const void* d_) {
             glTexImage2D(target, level, internalformat, width, height, border, format, type, static_cast<const void*>(d_));
@@ -3872,7 +3872,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 
 void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLint border, GLenum format,
                   GLenum type, const GLvoid* pixels) {
-    UnpackSource us(format, type, width, 1, 1, pixels, target != GL_PROXY_TEXTURE_1D);
+    UnpackSource us(format, type, width, 1, 0, pixels, target != GL_PROXY_TEXTURE_1D);
     if (!us.ok) return;
     if (target != GL_PROXY_TEXTURE_1D && gl_compile_image(pixels, width, 1, 0, format, type, [=](const void* d_) { glTexImage1D(target, level, internalformat, width, border, format, type, static_cast<const GLvoid*>(d_)); })) return;
     if (begin_reject()) return;
@@ -3888,7 +3888,7 @@ void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 
 void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
                      GLenum format, GLenum type, const void* pixels) {
-    UnpackSource us(format, type, width, height, 1, pixels);
+    UnpackSource us(format, type, width, height, 0, pixels);
     if (!us.ok) return;
     if (gl_compile_image(pixels, width, height, 0, format, type, [=](const void* d_) { glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, static_cast<const void*>(d_)); })) return;
     // Colour index data converts through the I_TO_* maps (GL 2.1 section 3.8.1)
@@ -3904,7 +3904,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, G
 
 void glTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type,
                      const GLvoid* pixels) {
-    UnpackSource us(format, type, width, 1, 1, pixels);
+    UnpackSource us(format, type, width, 1, 0, pixels);
     if (!us.ok) return;
     if (gl_compile_image(pixels, width, 1, 0, format, type, [=](const void* d_) { glTexSubImage1D(target, level, xoffset, width, format, type, static_cast<const GLvoid*>(d_)); })) return;
     // Colour index data converts through the I_TO_* maps (GL 2.1 section 3.8.1)
@@ -3918,7 +3918,7 @@ void glTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, G
 // 3D textures live in the programmable pipeline's typed copy only.
 void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth,
                   GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
-    UnpackSource us(format, type, width, height, depth, pixels, target != GL_PROXY_TEXTURE_3D);
+    UnpackSource us(format, type, width, height, depth > 0 ? depth : -1, pixels, target != GL_PROXY_TEXTURE_3D);
     if (!us.ok) return;
     if (target != GL_PROXY_TEXTURE_3D && gl_compile_image(pixels, width, height, depth > 0 ? depth : -1, format, type, [=](const void* d_) { glTexImage3D(target, level, internalformat, width, height, depth, border, format, type, static_cast<const GLvoid*>(d_)); })) return;
     if (begin_reject()) return;
@@ -3947,7 +3947,7 @@ void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 
 void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,
                      GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid* pixels) {
-    UnpackSource us(format, type, width, height, depth, pixels);
+    UnpackSource us(format, type, width, height, depth > 0 ? depth : -1, pixels);
     if (!us.ok) return;
     if (gl_compile_image(pixels, width, height, depth > 0 ? depth : -1, format, type, [=](const void* d_) { glTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, static_cast<const GLvoid*>(d_)); })) return;
     // Colour index data converts through the I_TO_* maps (GL 2.1 section 3.8.1)
@@ -5341,9 +5341,7 @@ void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
 
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels) {
     const void* p = pixels;
-    if (width >= 0 && height >= 0 &&
-        !px_buffer_ptr(true, format, type, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u, p))
-        return;
+    if (!px_buffer_ptr(true, format, type, width, height, 0, p)) return;
     if (begin_reject()) return;
     read_pixels(x, y, width, height, format, type, const_cast<void*>(p));
     px_buffer_written();
@@ -5534,15 +5532,8 @@ GLboolean glUnmapBuffer(GLenum target) {
 
 // Pixel operations with a pixel buffer bound take their pointer as an offset into it (GL 2.1 sections 3.6.1, 4.3.5);
 // the image must lie inside a buffer that is not mapped.
-bool glint::px_buffer_ptr(bool pack, GLenum format, GLenum type, uint32_t w, uint32_t h, uint32_t d, const void*& p) {
-    GlContext& g = ctx();
-    const uint32_t id = pack ? g.bound_pack_buf : g.bound_unpack_buf;
-    if (!id) return true;
-    const GlBuffer* bp = find_buf(g, id);
-    const size_t off = reinterpret_cast<uintptr_t>(p), span = px_image_span(pack, format, type, w, h, d);
-    if (!bp || bp->mapped || off > bp->size || span > bp->size - off) return set_err(GL_INVALID_OPERATION), false;
-    p = bp->ptr ? bp->ptr + off : nullptr;
-    return true;
+bool glint::px_buffer_ptr(bool pack, GLenum format, GLenum type, GLsizei w, GLsizei h, GLsizei d, const void*& p) {
+    return px_buffer_range(pack, image_bytes(pack, w, h, d, format, type), 1u, p);
 }
 
 // The offset of data in a pixel buffer is a multiple of its element size (ARB_pixel_buffer_object)

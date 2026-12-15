@@ -146,25 +146,6 @@ size_t px_bytes(GLenum format, GLenum type) {
     return static_cast<size_t>(format_comps(format)) * type_bytes(type);
 }
 
-// Bytes from the start of a w x h x d client image to its last byte under the pack or unpack pixel store
-// state (GL 2.1 section 3.6.1); GL_BITMAP images hold one bit per pixel.
-size_t px_image_span(bool pack, GLenum format, GLenum type, uint32_t w, uint32_t h, uint32_t d) {
-    if (!w || !h || !d) return 0;
-    const GlContext& g = ctx();
-    const size_t align = (pack ? g.pack_align : g.unpack_align) ? (pack ? g.pack_align : g.unpack_align) : 1u;
-    const size_t row_len = (pack ? g.pack_row_len : g.unpack_row_len) ? (pack ? g.pack_row_len : g.unpack_row_len) : w;
-    const size_t skip_px = pack ? g.pack_skip_px : g.unpack_skip_px, skip_rows = pack ? g.pack_skip_rows : g.unpack_skip_rows;
-    const size_t img_rows = !pack && g.unpack_img_height ? g.unpack_img_height : h;
-    const size_t skip_imgs = pack ? 0u : g.unpack_skip_imgs;
-    if (type == GL_BITMAP) {
-        const size_t stride = ((row_len + 7u) / 8u + align - 1u) / align * align;
-        return (skip_imgs + d - 1u) * img_rows * stride + (skip_rows + h - 1u) * stride + (skip_px + w + 7u) / 8u;
-    }
-    const size_t bpp = px_bytes(format, type), elem = packed(type) ? packed(type)->bytes : type_bytes(type);
-    const size_t stride = elem >= align ? row_len * bpp : (row_len * bpp + align - 1u) / align * align;
-    return (skip_imgs + d - 1u) * img_rows * stride + (skip_rows + h - 1u) * stride + (skip_px + w) * bpp;
-}
-
 // Unpacks one pixel to RGBA (section 3.6.4) and applies the pixel transfer scale and bias (section 3.6.5).
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     const auto* p = static_cast<const uint8_t*>(src);
@@ -467,7 +448,7 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
 using namespace glint;
 
 void glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const GLvoid* pixels) {
-    UnpackSource us(format, type, w, h, 1, pixels);
+    UnpackSource us(format, type, w, h, 0, pixels);
     if (!us.ok) return;
     if (gl_compile_image(pixels, w, h, 0, format, type, [=](const void* d_) { glDrawPixels(w, h, format, type, static_cast<const GLvoid*>(d_)); })) return;
     glint::pixels_draw(w, h, format, type, pixels, true);
@@ -516,7 +497,7 @@ void glBitmap(GLsizei w, GLsizei h, GLfloat xorig, GLfloat yorig, GLfloat xmove,
     if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
     const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
     const void* src = bitmap;
-    if (!px_buffer_ptr(false, GL_COLOR_INDEX, GL_BITMAP, uw, uh, 1u, src)) return;
+    if (!px_buffer_ptr(false, GL_COLOR_INDEX, GL_BITMAP, w, h, 0, src)) return;
     bitmap = static_cast<const GLubyte*>(src);
     // Unpacked with the current pixel store state, so a display list keeps the bits of compile time
     auto* bits = static_cast<uint8_t*>(bitmap && uw && uh ? usr::malloc(size_t{uw} * uh) : nullptr);
@@ -636,26 +617,31 @@ void glGetPixelMapfv(GLenum map, GLfloat* values) { pixel_map_pack(map, values, 
 void glGetPixelMapuiv(GLenum map, GLuint* values) { pixel_map_pack(map, values, 4294967295.0f); }
 void glGetPixelMapusv(GLenum map, GLushort* values) { pixel_map_pack(map, values, 65535.0f); }
 
-size_t glint::unpack_bytes(GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type) {
+// Bytes from an image's pointer past the last byte a pack or unpack transfer accesses (GL 2.1 sections 3.6.4,
+// 4.3.2); d = 0 for 1D and 2D images, which ignore the 3D unpack state. 64-bit, so no image wraps on 32-bit hosts.
+uint64_t glint::image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type) {
     if (w <= 0 || h <= 0 || d < 0) return 0u;
     const GlContext& g = ctx();
     const bool is3d = d > 0;
-    const size_t align = g.unpack_align ? g.unpack_align : 1u;
-    const size_t row_px = g.unpack_row_len ? g.unpack_row_len : static_cast<size_t>(w);
-    const size_t img_rows = is3d && g.unpack_img_height ? g.unpack_img_height : static_cast<size_t>(h);
-    const size_t imgs = is3d ? g.unpack_skip_imgs + static_cast<size_t>(d) - 1u : 0u;
-    size_t stride, last;
+    const uint64_t align = (pack ? g.pack_align : g.unpack_align) ? (pack ? g.pack_align : g.unpack_align) : 1u;
+    const uint64_t row_len = pack ? g.pack_row_len : g.unpack_row_len;
+    const uint64_t skip_px = pack ? g.pack_skip_px : g.unpack_skip_px, skip_rows = pack ? g.pack_skip_rows : g.unpack_skip_rows;
+    const uint64_t row_px = row_len ? row_len : static_cast<uint64_t>(w);
+    const uint64_t img_rows = is3d && !pack && g.unpack_img_height ? g.unpack_img_height : static_cast<uint64_t>(h);
+    const uint64_t imgs = is3d ? (pack ? 0u : g.unpack_skip_imgs) + static_cast<uint64_t>(d) - 1u : 0u;
+    uint64_t stride, last;
+    // Alignments are powers of two (glPixelStore), so masks replace 64-bit divisions
     if (type == GL_BITMAP) {
-        stride = ((row_px + 7u) / 8u + align - 1u) / align * align;
-        last = (g.unpack_skip_px + static_cast<size_t>(w) + 7u) / 8u;
+        stride = ((row_px + 7u) / 8u + align - 1u) & ~(align - 1u);
+        last = (skip_px + static_cast<uint64_t>(w) + 7u) / 8u;
     } else {
-        const size_t bpp = format == GL_COLOR_INDEX ? type_bytes(type) : px_bytes(format, type);
-        const size_t elem = packed(type) ? bpp : type_bytes(type);
+        const uint64_t bpp = format == GL_COLOR_INDEX ? type_bytes(type) : px_bytes(format, type);
+        const uint64_t elem = packed(type) ? bpp : type_bytes(type);
         if (!bpp) return 0u;
-        stride = elem >= align ? row_px * bpp : (row_px * bpp + align - 1u) / align * align;
-        last = (g.unpack_skip_px + static_cast<size_t>(w)) * bpp;
+        stride = elem >= align ? row_px * bpp : (row_px * bpp + align - 1u) & ~(align - 1u);
+        last = (skip_px + static_cast<uint64_t>(w)) * bpp;
     }
-    return (imgs * img_rows + g.unpack_skip_rows + static_cast<size_t>(h) - 1u) * stride + last;
+    return (imgs * img_rows + skip_rows + static_cast<uint64_t>(h) - 1u) * stride + last;
 }
 
 bool glint::index_image_rgba(GLsizei w, GLsizei h, GLsizei d, GLenum type, const void* pixels, DynArray<float>& out) {

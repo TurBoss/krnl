@@ -890,7 +890,8 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     if ((format == GL_DEPTH_COMPONENT) != (t.base_fmt == GL_DEPTH_COMPONENT)) return set_err(GL_INVALID_OPERATION);
     const uint32_t slices = stored ? d : k == kTgt3D ? level_dim(t.depth, static_cast<uint32_t>(level)) : 1u;
     const void* p = pixels;
-    if (!px_buffer_ptr(true, format, type, w, h, slices, p)) return;
+    const GLsizei sw = static_cast<GLsizei>(w), sh = static_cast<GLsizei>(h), sd = static_cast<GLsizei>(slices);
+    if (!px_buffer_ptr(true, format, type, sw, sh, sd, p)) return;
     if (!(pixels = const_cast<void*>(p))) return;
     struct Written { ~Written() { px_buffer_written(); } } written;
     const size_t bpp = px_bytes(format, type);
