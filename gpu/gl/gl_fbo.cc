@@ -830,32 +830,47 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
 
 void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoid* pixels) {
     GlContext& g = ctx();
-    if (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D) return set_err(GL_INVALID_ENUM);
+    const uint32_t k = tex_tgt(target);
+    if (k == kTgtCount) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
     if (!px_valid(format, type) || format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
-    GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound_tex);
+    GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
     uint32_t w, h;
     if (!tp || !tex_image(g, *tp, static_cast<uint32_t>(level), w, h) || !pixels || !g.shm_buf) return;
     GlTexture& t = *tp;
-    if (format == GL_DEPTH_COMPONENT && t.base_fmt != GL_DEPTH_COMPONENT) return set_err(GL_INVALID_OPERATION);
-    flush_tris();
-    tex_resolve(t);
-    // Level source in BGRA rows bottom-up: a scratch copy of the pipe level, else the fixed-function BO
-    uint32_t src = t.gem_handle, src_level = static_cast<uint32_t>(level), tmp = 0u;
-    if (g.glsl && t.pipe_handle) {
-        if (t.pipe_stale) tex_pipe_refresh(t);
-        if (!(tmp = gem_new(w, h, 0u))) return set_err(GL_OUT_OF_MEMORY);
-        const int32_t r[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
-        const uint32_t clip[4] = {0, 0, w, h};
-        glsl_blit(tmp, 0, t.pipe_handle, src_level, r, r, clip, abi::kPipeBlitColor, false);
-        src = tmp, src_level = 0u;
-    }
-    flush_cs();
+    if ((format == GL_DEPTH_COMPONENT) != (t.base_fmt == GL_DEPTH_COMPONENT)) return set_err(GL_INVALID_OPERATION);
+    const uint32_t slices = k == kTgt3D ? level_dim(t.depth, static_cast<uint32_t>(level)) : 1u;
     const size_t bpp = px_bytes(format, type);
     const size_t row_px = g.pack_row_len ? g.pack_row_len : w;
     const size_t align = g.pack_align ? g.pack_align : 1u;
     const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
-    auto* dst = static_cast<uint8_t*>(pixels);
+    for (uint32_t z = 0; z < slices; ++z)
+        read_tex_slice(g, t, static_cast<uint32_t>(level), z, w, h, format, type,
+                       static_cast<uint8_t*>(pixels) + size_t{z} * h * stride, stride, bpp);
+}
+
+namespace glint {
+
+// One image of a texture level into client memory with the pack pixel store state (GL 2.1 section 6.1.4).
+void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
+                    GLenum type, uint8_t* dst, size_t stride, size_t bpp) {
+    flush_tris();
+    tex_resolve(t);
+    const bool depth = t.base_fmt == GL_DEPTH_COMPONENT;
+    // Level source bottom-up: a scratch copy of the pipe level (BGRA or Z24S8), else the fixed-function BO
+    uint32_t src = t.gem_handle, src_level = level, tmp = 0u;
+    if (g.glsl && t.pipe_handle) {
+        if (t.pipe_stale) tex_pipe_refresh(t);
+        if (!(tmp = gem_new(w, h, depth ? abi::kGemFlagDepth24S8 : 0u))) return set_err(GL_OUT_OF_MEMORY);
+        const int32_t r[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
+        const uint32_t clip[4] = {0, 0, w, h};
+        glsl_blit(tmp, 0, t.pipe_handle, src_level, r, r, clip, depth ? abi::kPipeBlitDepth : abi::kPipeBlitColor,
+                  false, 0, z);
+        src = tmp, src_level = 0u;
+    } else if (depth || z) {
+        return;
+    }
+    flush_cs();
     const uint32_t cap = static_cast<uint32_t>((kGlShmBytes - 128u) / 4u);
     const uint32_t tile_w = w < cap ? w : cap, rows = cap / tile_w;
     const GLenum base = t.base_fmt;
@@ -875,6 +890,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
                     const uint32_t p = px[r * resp.width + c];
                     constexpr float k = 1.0f / 255.0f;
                     float v[4] = {((p >> 16) & 0xffu) * k, ((p >> 8) & 0xffu) * k, (p & 0xffu) * k, (p >> 24) * k};
+                    if (depth) v[0] = static_cast<float>((p & 0xffffffu) / 16777215.0);
                     // Components the base format lacks read as 0, alpha as 1 (GL 2.1 table 6.1)
                     if (base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_DEPTH_COMPONENT)
                         v[1] = v[2] = 0.0f, v[3] = 1.0f;
@@ -888,3 +904,5 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     }
     if (tmp) gem_free(tmp);
 }
+
+} // namespace glint

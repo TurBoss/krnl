@@ -95,17 +95,26 @@ struct GlQuery {
     uint32_t samples;
 };
 
+// Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
+enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCount };
+inline uint32_t tex_tgt(GLenum target) {
+    return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D : kTgtCount;
+}
+
 struct GlTexture {
     bool     allocated;
-    uint32_t gem_handle, width, height;
+    GLenum   target; // set by the first bind
+    uint32_t gem_handle, width, height, depth;
     GLenum   wrap_s, wrap_t, wrap_r, min_filter, mag_filter;
-    GLenum   compare_mode, compare_func, depth_mode, base_fmt;
+    GLenum   compare_mode, compare_func, depth_mode, base_fmt, ifmt;
     float    border[4], min_lod, max_lod, lod_bias, priority;
     int32_t  base_level, max_level;
     uint8_t  tex_fmt; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
     bool     has_mips;
     // Typed copy for the programmable pipeline (B8G8R8A8, full mip chain)
     uint32_t pipe_handle, pipe_levels, pipe_defined; // pipe_defined: bit per uploaded level
+    uint32_t pipe_w, pipe_h, pipe_d;                  // level 0 extent of the pipe copy
+    abi::PipeFmt pipe_fmt;
     bool     auto_mips;  // GL_GENERATE_MIPMAP
     uint8_t  pipe_stale; // kPipeStale*: GPU-side changes not yet in the pipe copy
     bool     gem_mips;   // gem_handle holds a mip chain
@@ -137,8 +146,8 @@ struct GlImmVert {
 };
 
 struct GlTexUnit {
-    bool        tex_2d;
-    uint32_t    bound_tex;
+    bool        tex_en[kTgtCount];
+    uint32_t    bound[kTgtCount];
     GLenum      env_mode, combine_rgb, combine_alpha;
     float       rgb_scale;
     float       env_color[4];
@@ -230,7 +239,7 @@ struct SavedAttrib {
     bool poly_offset_fill, poly_offset_line, poly_offset_point;
     uint8_t clip_plane_mask;
     bool light_en[kMaxGlLights];
-    bool tex2d_en[kMaxTexUnits];
+    bool tex_en[kMaxTexUnits][kTgtCount];
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
     // GL_VIEWPORT_BIT
@@ -269,7 +278,7 @@ struct SavedAttrib {
     float fog_start, fog_end, fog_density, fog_color[4];
     // GL_TEXTURE_BIT
     uint32_t active_tex_unit;
-    uint32_t bound_tex[kMaxTexUnits];
+    uint32_t bound_tex[kMaxTexUnits][kTgtCount];
 };
 
 struct GlContext {
@@ -323,7 +332,7 @@ struct GlContext {
     int32_t   index_shift, index_offset;
     bool      map_color, map_stencil, unpack_lsb;
     float     zoom_x, zoom_y;
-    uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows;
+    uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
     uint8_t   clip_plane_mask;
     float     clip_planes[kMaxClipPlanes][4]; // eye space
@@ -518,16 +527,21 @@ void glsl_imm_begin(GLenum mode);
 void glsl_imm_vertex(float x, float y, float z, float w);
 void glsl_imm_end();
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
-                    GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store = true);
+                    GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store = true,
+                    uint32_t z = 0, uint32_t d = 1);
 void glsl_tex_delete(GlTexture& t);
 void tex_pipe_refresh(GlTexture& t);
 void tex_gen_mips(GlTexture& t);
+void tex_image_12(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
+                  GLenum format, GLenum type, const void* pixels);
+void copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
+                     GLsizei height);
 bool tex_pipe_primary(const GlTexture& t);
 void glsl_buffer_changed(uint32_t id);
 void glsl_buffer_deleted(uint32_t id);
 bool glsl_clear(GLbitfield mask, bool force);
 void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],
-               const uint32_t clip[4], uint32_t mask, bool linear);
+               const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer = 0, uint32_t src_layer = 0);
 void glsl_tex_gen_mips(GlTexture& t);
 // Framebuffer objects (gl_fbo.cc)
 void fb_update();
@@ -543,6 +557,8 @@ uint32_t fb_read_height(const GlContext& g);
 uint32_t fb_read_zs(const GlContext& g);
 bool fb_read_alpha(const GlContext& g);
 void tex_resolve(GlTexture& t);
+void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
+                    GLenum type, uint8_t* dst, size_t stride, size_t bpp);
 void tex_changed(GlTexture& t);
 void tex_detach(uint32_t name);
 void fb_release_all();

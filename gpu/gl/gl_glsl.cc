@@ -1048,10 +1048,16 @@ void emit_raster() {
 }
 
 // Components a texture of the base format returns (GL 2.1 table 3.23); rendered images store plain RGBA.
-uint32_t swizzle(GLenum base) {
+uint32_t swizzle(const GlTexture& t) {
     using abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA, abi::kPipeSwz0, abi::kPipeSwz1;
     auto sw = [](uint32_t r, uint32_t gg, uint32_t b, uint32_t a) { return r | gg << 8 | b << 16 | a << 24; };
-    switch (base) {
+    // Depth textures return depth (or the comparison result) as GL_DEPTH_TEXTURE_MODE selects (section 3.8.14)
+    if (t.base_fmt == GL_DEPTH_COMPONENT) {
+        if (t.depth_mode == GL_ALPHA) return sw(kPipeSwz0, kPipeSwz0, kPipeSwz0, kPipeSwzR);
+        return t.depth_mode == GL_INTENSITY ? sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzR)
+                                            : sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwz1);
+    }
+    switch (t.base_fmt) {
     case GL_RGB: return sw(kPipeSwzR, kPipeSwzG, kPipeSwzB, kPipeSwz1);
     case GL_LUMINANCE: return sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwz1);
     case GL_LUMINANCE_ALPHA: return sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzA);
@@ -1061,15 +1067,30 @@ uint32_t swizzle(GLenum base) {
     }
 }
 
+// GL texture target a sampler type reads (GL 2.1 section 2.15.4), kTgtCount for targets GL does not offer
+uint32_t sampler_tgt(gpu::shader::TexTarget t) {
+    using T = gpu::shader::TexTarget;
+    switch (t) {
+    case T::k1D: case T::kShadow1D: return kTgt1D;
+    case T::k2D: case T::kShadow2D: return kTgt2D;
+    case T::k3D: return kTgt3D;
+    default: return kTgtCount;
+    }
+}
+
+GlTexture* sampler_tex(GlContext& g, uint32_t unit, gpu::shader::TexTarget target) {
+    const uint32_t k = sampler_tgt(target);
+    return k < kTgtCount && unit < kMaxTexUnits ? find_tex(g, g.tex_units[unit].bound[k]) : nullptr;
+}
+
 // Typed texture view and sampler of every sampler index the program uses.
 void emit_textures(const ProgObj& p) {
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i) {
         const sl::SamplerUnit& su = p.prg.samplers[i];
-        const uint32_t unit = p.units[i], name = g.tex_units[unit].bound_tex;
-        const GlTexture* t = find_tex(g, name);
+        const uint32_t unit = p.units[i], k = sampler_tgt(su.target);
+        const GlTexture* t = sampler_tex(g, unit, su.target);
         if (t && (!t->pipe_handle || !(t->pipe_defined & 1u))) t = nullptr;
-        const bool tex2d = su.target == gpu::shader::TexTarget::k2D;
         const bool mip = t && t->min_filter != GL_NEAREST && t->min_filter != GL_LINEAR;
         uint32_t levels = 0;
         while (t && levels < t->pipe_levels && (t->pipe_defined >> levels & 1u)) ++levels;
@@ -1082,9 +1103,10 @@ void emit_textures(const ProgObj& p) {
             if (!(su.stages & (1u << s))) continue;
             uint32_t w[20];
             hdr(w, GpuCmdOp::kPipeSetTexture, 8);
-            w[1] = s, w[2] = i, w[3] = t && tex2d ? t->pipe_handle : abi::kPipeNone;
-            w[4] = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
-            w[5] = t ? swizzle(t->base_fmt) : abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | 3u << 24;
+            w[1] = s, w[2] = i, w[3] = t ? t->pipe_handle : abi::kPipeNone;
+            w[4] = static_cast<uint32_t>(k == kTgt1D ? abi::PipeTexTarget::k1D
+                                         : k == kTgt3D ? abi::PipeTexTarget::k3D : abi::PipeTexTarget::k2D);
+            w[5] = t ? swizzle(*t) : abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | 3u << 24;
             w[6] = base, w[7] = last;
             emit(kKeyTex + s * kMaxUnits + i, w, 8);
             if (!t) continue;
@@ -1204,7 +1226,7 @@ void emit_program_state(ProgObj& p) {
     flush_tris();
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i)
-        if (GlTexture* t = find_tex(g, g.tex_units[p.units[i]].bound_tex); t && t->pipe_stale) tex_pipe_refresh(*t);
+        if (GlTexture* t = sampler_tex(g, p.units[i], p.prg.samplers[i].target); t && t->pipe_stale) tex_pipe_refresh(*t);
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
     w[1] = p.vs_id, w[2] = p.fs_id;
@@ -1578,8 +1600,8 @@ uint32_t ff_fog_code(const GlContext& g) {
 }
 
 bool ff_tex_ready(const GlContext& g, uint32_t unit) {
-    if (unit >= kMaxTexUnits || !g.tex_units[unit].tex_2d) return false;
-    const GlTexture* t = find_tex(g, g.tex_units[unit].bound_tex);
+    if (unit >= kMaxTexUnits || !g.tex_units[unit].tex_en[kTgt2D]) return false;
+    const GlTexture* t = find_tex(g, g.tex_units[unit].bound[kTgt2D]);
     return t && t->pipe_handle != 0u && (t->pipe_defined & 1u) != 0u;
 }
 
@@ -1907,34 +1929,46 @@ void glsl_vertex_attrib(GLuint index) {
 }
 
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
-                    GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store) {
+                    GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store, uint32_t z,
+                    uint32_t d) {
     GlContext& g = ctx();
-    if (!g.glsl || level >= 32u || !w || !h) return;
+    if (!g.glsl || level >= 32u || !w || !h || !d) return;
+    const bool is3d = t.target == GL_TEXTURE_3D;
     if (define && level == 0) {
+        // Depth textures keep 24-bit depth for comparisons; colour images are stored as B8G8R8A8
+        const abi::PipeFmt fmt = t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint
+                                                                    : abi::PipeFmt::kB8G8R8A8Unorm;
+        const uint32_t dd = is3d ? d : 1u;
         uint32_t levels = 1;
-        while ((w >> levels) || (h >> levels)) ++levels;
+        while ((w >> levels) || (h >> levels) || (dd >> levels)) ++levels;
         const uint32_t max_tex = g.pipe_caps.max_tex_size;
-        if (max_tex && (w > max_tex || h > max_tex)) return;
-        if (!t.pipe_handle || t.width != w || t.height != h || t.pipe_levels != levels) {
+        if (max_tex && (w > max_tex || h > max_tex || dd > max_tex)) return;
+        if (!t.pipe_handle || t.pipe_w != w || t.pipe_h != h || t.pipe_d != dd || t.pipe_fmt != fmt) {
             flush_tris();
             glsl_tex_delete(t);
+            const abi::PipeTexTarget tgt = t.target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D
+                                         : is3d                      ? abi::PipeTexTarget::k3D
+                                                                     : abi::PipeTexTarget::k2D;
             abi::DrmReq r{};
             r.flags = abi::kGemFlagTexture;
-            r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(abi::PipeFmt::kB8G8R8A8Unorm);
-            r.levels = levels, r.depth = 1, r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
+            r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt);
+            r.levels = levels, r.depth = dd, r.target = static_cast<uint32_t>(tgt);
             t.pipe_handle = gem_create(r);
             if (!t.pipe_handle) return;
-            t.pipe_levels = levels;
-            t.width = w, t.height = h;
+            t.pipe_levels = levels, t.pipe_fmt = fmt;
+            t.pipe_w = w, t.pipe_h = h, t.pipe_d = dd;
+            t.width = w, t.height = h, t.depth = dd;
         }
         t.pipe_defined = 1u;
     } else if (define) {
         const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
-        if (!t.pipe_handle || level >= t.pipe_levels || w != lw || h != lh) return;
+        const uint32_t ld = is3d && t.depth >> level ? t.depth >> level : 1u;
+        if (!t.pipe_handle || level >= t.pipe_levels || w != lw || h != lh || (is3d && d != ld)) return;
         t.pipe_defined |= 1u << level;
     }
     if (!pixels || !t.pipe_handle || level >= t.pipe_levels) return;
     flush_tris();
+    const bool zfmt = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint;
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
     const size_t src_bpp = px_bytes(format, type);
     const size_t row_px = (use_pixel_store && g.unpack_row_len > 0u) ? g.unpack_row_len : img_w;
@@ -1942,23 +1976,36 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     const size_t row_stride = ((row_px * src_bpp) + align - 1u) & ~(align - 1u);
     const size_t skip_x = use_pixel_store ? g.unpack_skip_px : 0u;
     const size_t skip_y = use_pixel_store ? g.unpack_skip_rows : 0u;
+    // Images of a 3D upload follow each other at GL_UNPACK_IMAGE_HEIGHT rows (GL 2.1 section 3.8.1)
+    const size_t img_rows = use_pixel_store && is3d && g.unpack_img_height ? g.unpack_img_height : h;
+    const size_t skip_img = use_pixel_store && is3d ? g.unpack_skip_imgs : 0u;
     // Rows (or row pieces) per kTexWrite chunk
     const uint32_t row_bytes = w * 4u;
     const uint32_t rows = row_bytes <= kMaxPayload ? kMaxPayload / row_bytes : 0u;
     const uint32_t span = rows ? w : kMaxPayload / 4u;
     if (!g.glsl->scratch.resize(kMaxPayload)) return set_err(GL_OUT_OF_MEMORY);
     auto* buf = reinterpret_cast<uint32_t*>(g.glsl->scratch.data());
-    for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
-        const uint32_t nr = rows ? (h - r0 < rows ? h - r0 : rows) : 1u;
-        for (uint32_t c0 = 0; c0 < w; c0 += span) {
-            const uint32_t nc = w - c0 < span ? w - c0 : span;
-            for (uint32_t r = 0; r < nr; ++r)
-                for (uint32_t c = 0; c < nc; ++c) {
-                    const uint8_t* p = src8 + (skip_y + r0 + r) * row_stride + (skip_x + c0 + c) * src_bpp;
-                    buf[r * nc + c] = px_texel(format, type, p, t.base_fmt, false);
-                }
-            const uint32_t a[7] = {t.pipe_handle, level, 0, x + c0, y + r0, nc, nr};
-            push_data(GpuCmdOp::kTexWrite, a, 7, buf, nr * nc * 4u);
+    for (uint32_t i = 0; i < d; ++i) {
+        const uint8_t* img = src8 + (skip_img + i) * img_rows * row_stride;
+        for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
+            const uint32_t nr = rows ? (h - r0 < rows ? h - r0 : rows) : 1u;
+            for (uint32_t c0 = 0; c0 < w; c0 += span) {
+                const uint32_t nc = w - c0 < span ? w - c0 : span;
+                for (uint32_t r = 0; r < nr; ++r)
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        const uint8_t* p = img + (skip_y + r0 + r) * row_stride + (skip_x + c0 + c) * src_bpp;
+                        if (zfmt) {
+                            float v[4];
+                            px_unpack(format, type, p, v);
+                            const float zc = v[0] < 0.0f ? 0.0f : (v[0] > 1.0f ? 1.0f : v[0]);
+                            buf[r * nc + c] = static_cast<uint32_t>(static_cast<double>(zc) * 16777215.0 + 0.5);
+                        } else {
+                            buf[r * nc + c] = px_texel(format, type, p, t.base_fmt, false);
+                        }
+                    }
+                const uint32_t a[7] = {t.pipe_handle, level, z + i, x + c0, y + r0, nc, nr};
+                push_data(GpuCmdOp::kTexWrite, a, 7, buf, nr * nc * 4u);
+            }
         }
     }
 }
@@ -2024,6 +2071,7 @@ void glsl_tex_delete(GlTexture& t) {
     if (!t.pipe_handle) return;
     gem_close(t.pipe_handle);
     t.pipe_handle = t.pipe_levels = t.pipe_defined = 0;
+    t.pipe_w = t.pipe_h = t.pipe_d = 0, t.pipe_fmt = abi::PipeFmt::kNone;
 }
 
 void glsl_buffer_changed(uint32_t id) {
@@ -2040,12 +2088,12 @@ void glsl_buffer_deleted(uint32_t id) {
 
 // kPipeBlitRegion in surface coordinates (pipe::Blit)
 void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],
-               const uint32_t clip[4], uint32_t mask, bool linear) {
+               const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer, uint32_t src_layer) {
     if (!ctx().glsl) return;
     flush_tris();
     uint32_t w[21];
     hdr(w, GpuCmdOp::kPipeBlitRegion, 21);
-    w[1] = dst, w[2] = dst_level, w[3] = 0, w[4] = src, w[5] = src_level, w[6] = 0;
+    w[1] = dst, w[2] = dst_level, w[3] = dst_layer, w[4] = src, w[5] = src_level, w[6] = src_layer;
     for (int i = 0; i < 4; ++i)
         w[7 + i] = static_cast<uint32_t>(d[i]), w[11 + i] = static_cast<uint32_t>(s[i]), w[15 + i] = clip[i];
     w[19] = mask;
@@ -2055,6 +2103,8 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
 
 // Mip chain of the typed copy, each level a linear 2:1 reduction of the one above (2x2 box filter).
 void glsl_tex_gen_mips(GlTexture& t) {
+    // The colour blit reduces 1D and 2D colour images
+    if (t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm || t.pipe_d > 1u) return;
     flush_tris();
     for (uint32_t l = 1; l < t.pipe_levels; ++l) {
         const uint32_t sw = t.width >> (l - 1) ? t.width >> (l - 1) : 1u, sh = t.height >> (l - 1) ? t.height >> (l - 1) : 1u;
