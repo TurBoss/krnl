@@ -16,6 +16,9 @@
 
 namespace glint {
 
+// User clip planes: the G80 class hardware and the shader linkage provide 8 clip distances
+inline constexpr uint32_t kMaxClipPlanes = 8;
+
 struct GlslState;
 
 template <typename T>
@@ -105,7 +108,10 @@ struct GlQuery {
 struct GlTexture {
     bool     allocated;
     uint32_t gem_handle, width, height;
-    GLenum   wrap_s, wrap_t, min_filter, mag_filter;
+    GLenum   wrap_s, wrap_t, wrap_r, min_filter, mag_filter;
+    GLenum   compare_mode, compare_func, depth_mode, base_fmt;
+    float    border[4], min_lod, max_lod, lod_bias, priority;
+    int32_t  base_level, max_level;
     uint8_t  tex_fmt; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
     bool     has_mips;
     // Typed copy for the programmable pipeline (B8G8R8A8, full mip chain)
@@ -157,7 +163,7 @@ struct GlTexUnit {
 enum class DlOpKind : uint8_t {
     kBegin = 1, kEnd, kVertex3f, kColor4f, kNormal3f, kTexCoord2f,
     kEnable, kDisable, kTranslate, kRotate, kScale, kPushMat, kPopMat,
-    kBindTex, kShadeModel,
+    kBindTex, kShadeModel, kRasterPos4f, kWindowPos3f, kIndexf,
 };
 
 struct DlOp {
@@ -280,10 +286,20 @@ struct GlContext {
     float     blend_color[4];
     float     cur_sec_r, cur_sec_g, cur_sec_b;
     float     cur_fog_coord;
+    float     cur_index;
+    // Current raster position in window coordinates with its colour, texture coordinates and eye distance
+    float     raster_pos[4], raster_color[4], raster_tex[4], raster_dist, raster_index;
+    bool      raster_valid;
+    uint32_t  index_mask;
+    float     clear_index;
+    // Pixel transfer (GL 2.1 section 3.6.5)
+    float     px_scale[4], px_bias[4], depth_scale, depth_bias;
+    int32_t   index_shift, index_offset;
+    bool      map_color, map_stencil;
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
     uint8_t   clip_plane_mask;
-    float     clip_planes[6][4];
+    float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
     uint32_t  active_query;
     uint32_t  sc_x, sc_y, sc_w, sc_h;
@@ -391,17 +407,21 @@ inline GlTexture* find_tex(GlContext& g, uint32_t id) {
 inline const GlTexture* find_tex(const GlContext& g, uint32_t id) {
     return (id > 0u && id <= g.textures.count) ? &g.textures[id - 1u] : nullptr;
 }
+inline void init_tex(GlTexture& t) {
+    t = GlTexture{};
+    t.allocated = true;
+    t.wrap_s = t.wrap_t = t.wrap_r = GL_REPEAT;
+    t.min_filter = GL_NEAREST;
+    t.mag_filter = GL_LINEAR;
+    t.compare_mode = GL_NONE, t.compare_func = GL_LEQUAL, t.depth_mode = GL_LUMINANCE, t.base_fmt = GL_RGBA;
+    t.min_lod = -1000.0f, t.max_lod = 1000.0f, t.priority = 1.0f;
+    t.max_level = 1000;
+}
 inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
     if (id == 0u) return nullptr;
     if (id > g.textures.count && !g.textures.resize(id)) return nullptr;
     GlTexture& t = g.textures[id - 1u];
-    if (!t.allocated) {
-        t.allocated = true;
-        t.wrap_s = GL_REPEAT;
-        t.wrap_t = GL_REPEAT;
-        t.min_filter = GL_NEAREST;
-        t.mag_filter = GL_LINEAR;
-    }
+    if (!t.allocated) init_tex(t);
     return &t;
 }
 inline GlBuffer* find_buf(GlContext& g, uint32_t id) {
@@ -435,6 +455,7 @@ void cs_reserve(size_t bytes);
 void cs_push(uint32_t v);
 void flush_tris();
 const Mat4& get_mvp();
+Mat4 mat_inverse(const Mat4& a);
 
 inline uint32_t active_color_bo(const GlContext& g) {
     const GlFbo* f = find_fbo(g, g.bound_fbo);
@@ -488,7 +509,11 @@ void glsl_fbo_sync(uint32_t color_tex);
 bool glsl_clear(GLbitfield mask);
 void glsl_vertex_attrib(GLuint index);
 bool glsl_get_integer(GLenum pname, GLint* params);
-uint32_t argb_texel(GLenum format, GLenum type, const void* pixels, size_t idx);
-size_t texel_src_bpp(GLenum format, GLenum type);
+// Pixel unpacking (gl_pixels.cc)
+bool px_valid(GLenum format, GLenum type);
+size_t px_bytes(GLenum format, GLenum type);
+void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
+GLenum base_internal_format(GLint internalformat);
+uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
 
 } // namespace glint

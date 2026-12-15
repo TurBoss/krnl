@@ -103,6 +103,10 @@ LIBC="$KRNL_ROOT/build/$ARCH/libc.a"
 LIBUSR="$KRNL_ROOT/build/$ARCH/libusr.a"
 LIBCXX="$KRNL_ROOT/build/$ARCH/libcxx.a"
 
+# Rebuild the krnl libraries first, piglit links them statically
+make -C "$KRNL_ROOT" -j"$(nproc)" ARCH="$ARCH" "build/$ARCH/libGL.a" "build/$ARCH/libc.a" \
+    "build/$ARCH/libusr.a" "build/$ARCH/libcxx.a" >/dev/null || { echo "krnl library build failed" >&2; exit 1; }
+
 compile_c() {
     local src="$1"
     local obj="$2"

@@ -333,6 +333,7 @@ Mat4 mat_transpose(const Mat4& a) {
     return r;
 }
 
+} // namespace
 // Cofactor inverse; singular matrices give zero.
 Mat4 mat_inverse(const Mat4& a) {
     const float* m = a.m;
@@ -376,6 +377,7 @@ Mat4 mat_inverse(const Mat4& a) {
     for (int i = 0; i < 16; ++i) r.m[i] = inv[i] * d;
     return r;
 }
+namespace {
 
 float fsqrt(float x) { return gpu::fmath::sqrt(x); }
 
@@ -423,6 +425,7 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
     else if (kind == kBiDepthFar) out[0] = g.vp.max_depth;
     else if (kind == kBiDepthDiff) out[0] = g.vp.max_depth - g.vp.min_depth;
     else if (kind == kBiClipPlane) {
+        if (index < kMaxClipPlanes) cpy4(out, g.clip_planes[index]);
     } else if (kind >= kBiPoint && kind < kBiFrontMaterial) {
         const float v[7] = {g.point_size, g.point_size_min, g.point_size_max, g.point_fade_thresh,
                             g.point_atten[0], g.point_atten[1], g.point_atten[2]};
@@ -534,6 +537,7 @@ uint32_t create_pipe_shader(const gpu::shader::Module& m) {
 constexpr char kFfVertex[] =
     "void main() {\n"
     "  gl_Position = ftransform();\n"
+    "  gl_ClipVertex = gl_ModelViewMatrix * gl_Vertex;\n"
     "  gl_FrontColor = gl_Color;\n"
     "  gl_FrontSecondaryColor = gl_SecondaryColor;\n"
     "  gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;\n"
@@ -1032,6 +1036,11 @@ void emit_textures(const ProgObj& p) {
         const bool mip = t && t->min_filter != GL_NEAREST && t->min_filter != GL_LINEAR;
         uint32_t levels = 0;
         while (t && levels < t->pipe_levels && (t->pipe_defined >> levels & 1u)) ++levels;
+        // Sampled level range: [base_level, max_level] within the defined chain (GL 2.1 section 3.8.10).
+        const uint32_t top = levels ? levels - 1u : 0u;
+        const uint32_t base = t && static_cast<uint32_t>(t->base_level) < top ? static_cast<uint32_t>(t->base_level) : top;
+        uint32_t last = t && static_cast<uint32_t>(t->max_level) < top ? static_cast<uint32_t>(t->max_level) : top;
+        if (!mip || last < base) last = base;
         for (uint32_t s = 0; s < 2; ++s) {
             if (!(su.stages & (1u << s))) continue;
             uint32_t w[20];
@@ -1039,11 +1048,11 @@ void emit_textures(const ProgObj& p) {
             w[1] = s, w[2] = i, w[3] = t && tex2d ? t->pipe_handle : abi::kPipeNone;
             w[4] = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
             w[5] = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | static_cast<uint32_t>(abi::kPipeSwzA) << 24;
-            w[6] = 0, w[7] = mip && levels ? levels - 1u : 0u;
+            w[6] = base, w[7] = last;
             emit(kKeyTex + s * kMaxUnits + i, w, 8);
             if (!t) continue;
             hdr(w, GpuCmdOp::kPipeSetSampler, 18);
-            w[1] = s, w[2] = i, w[3] = wrap(t->wrap_s), w[4] = wrap(t->wrap_t), w[5] = wrap(GL_REPEAT);
+            w[1] = s, w[2] = i, w[3] = wrap(t->wrap_s), w[4] = wrap(t->wrap_t), w[5] = wrap(t->wrap_r);
             const GLenum mf = t->min_filter;
             const bool min_lin = mf == GL_LINEAR || mf == GL_LINEAR_MIPMAP_NEAREST || mf == GL_LINEAR_MIPMAP_LINEAR;
             w[6] = static_cast<uint32_t>(min_lin ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest);
@@ -1052,8 +1061,10 @@ void emit_textures(const ProgObj& p) {
             if (mf == GL_NEAREST_MIPMAP_NEAREST || mf == GL_LINEAR_MIPMAP_NEAREST) mp = abi::PipeMipFilter::kNearest;
             else if (mf == GL_NEAREST_MIPMAP_LINEAR || mf == GL_LINEAR_MIPMAP_LINEAR) mp = abi::PipeMipFilter::kLinear;
             w[8] = static_cast<uint32_t>(mp);
-            w[9] = fbits(0.0f), w[10] = fbits(0.0f), w[11] = fbits(1000.0f), w[12] = 1, w[13] = abi::kPipeNone;
-            w[14] = w[15] = w[16] = w[17] = fbits(0.0f);
+            w[9] = fbits(t->lod_bias), w[10] = fbits(t->min_lod), w[11] = fbits(t->max_lod), w[12] = 1;
+            // GL compare functions share the PipeCompare order starting at GL_NEVER.
+            w[13] = t->compare_mode == GL_COMPARE_R_TO_TEXTURE ? t->compare_func - GL_NEVER : abi::kPipeNone;
+            for (int c = 0; c < 4; ++c) w[14 + c] = fbits(t->border[c]);
             emit(kKeySamp + s * kMaxUnits + i, w, 18);
         }
     }
@@ -1276,7 +1287,7 @@ bool glsl_init() {
     auto lim = [](uint32_t cap, uint32_t max) { return cap && cap < max ? cap : max; };
     sl::Options& o = st->opt;
     o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096);
-    o.max_lights = 8, o.max_clip_planes = 8, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = 8;
+    o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = 8;
     o.max_vertex_attribs = lim(caps.max_attribs, kMaxAttribs);
     o.max_varying_vec4s = lim(caps.max_varyings, 32);
     o.max_texture_image_units = lim(caps.max_fs_units, kMaxTexUnits);
@@ -1462,7 +1473,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     if (!pixels || !t.pipe_handle || level >= t.pipe_levels) return;
     flush_tris();
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
-    const size_t src_bpp = texel_src_bpp(format, type);
+    const size_t src_bpp = px_bytes(format, type);
     const size_t row_px = (use_pixel_store && g.unpack_row_len > 0u) ? g.unpack_row_len : img_w;
     const size_t align = (use_pixel_store && g.unpack_align > 0u) ? g.unpack_align : 1u;
     const size_t row_stride = ((row_px * src_bpp) + align - 1u) & ~(align - 1u);
@@ -1481,7 +1492,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
             for (uint32_t r = 0; r < nr; ++r)
                 for (uint32_t c = 0; c < nc; ++c) {
                     const uint8_t* p = src8 + (skip_y + r0 + r) * row_stride + (skip_x + c0 + c) * src_bpp;
-                    buf[r * nc + c] = argb_texel(format, type, p, 0u);
+                    buf[r * nc + c] = px_texel(format, type, p, t.base_fmt, false);
                 }
             const uint32_t a[7] = {t.pipe_handle, level, 0, x + c0, y + r0, nc, nr};
             push_data(GpuCmdOp::kTexWrite, a, 7, buf, nr * nc * 4u);
