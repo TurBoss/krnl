@@ -70,6 +70,8 @@ struct FbDev {
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
     void (*hw_flush)(FbDev* self) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
+    // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
+    bool (*hw_sync_read)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Refresh the CPU view of a host-only primary/back surface before a pixel read or SW draw.
     bool (*hw_sync_front)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Hardware 16-bit depth (Z) and 24-bit Z + 8-bit stencil buffer clears.

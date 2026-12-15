@@ -1299,6 +1299,35 @@ void hw_wait_idle(FbDev* self) {
     if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
 }
 
+// A CPU read needs only the read rectangle of a colour copy written back; the copy keeps rendering.
+bool hw_sync_read(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    Device& d = dev(self);
+    Accel& a = *d.accel;
+    batch_flush(d);
+    uint64_t key;
+    if (!to_vram(d, vram_off, 1, key)) return false;
+    for (size_t i = 0; i < a.cs.size(); ++i) {
+        CSurf& c = a.cs[i];
+        if (!c.active || c.key != key) continue;
+        if (x >= c.w || y >= c.h) break;
+        const uint32_t rw = w < c.w - x ? w : c.w - x, rh = h < c.h - y ? h : c.h - y;
+        if (rw == c.w && rh == c.h) {
+            if (!resolve_one(d, c)) return false;
+            break;
+        }
+        Pb pb(d, kCopyWords);
+        if (!pb.ok()) return false;
+        copy_rect(pb, pitch_of(c), block_of(c), x, y, x, y, rw, rh);
+        pad_dirty(d, key + uint64_t{y} * c.pitch_px * 4, uint64_t{rh} * c.pitch_px * 4);
+        c.last_use = next_seq(d); // still active: the rest of the copy stays newer than the pitch surface
+        break;
+    }
+    for (size_t i = 0; i < a.zs.size(); ++i)
+        if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
+    // Also covers engines still writing the pitch surface directly
+    return fence_wait(d, fence_emit(d));
+}
+
 // One-time object binding and 3D defaults (Mesa nv50_screen_init_hwctx order).
 bool init_classes(Device& d) {
     Accel& a = *d.accel;
@@ -1832,6 +1861,7 @@ void accel3d_lost(Device& d) {
     if (!b.hw_3d_accel) return;
     b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = b.hw_tex_any = false;
     b.hw_flush = nullptr;
+    b.hw_sync_read = nullptr;
     b.hw_upload_tex = nullptr;
     b.hw_upload_tex16 = nullptr;
     b.hw_tex_copy = nullptr;
@@ -1872,6 +1902,7 @@ void accel3d_hook(Device& d) {
     b.hw_depth24 = true;
     b.hw_flush = hw_flush;
     b.hw_wait_idle = hw_wait_idle;
+    b.hw_sync_read = hw_sync_read;
     b.hw_upload_tex = hw_upload_tex;
     b.hw_upload_tex16 = hw_upload_tex16;
     b.hw_tex_copy = hw_tex_copy;
