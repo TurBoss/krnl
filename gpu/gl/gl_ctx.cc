@@ -3284,15 +3284,19 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
     if ((base == GL_DEPTH_COMPONENT) != (format == GL_DEPTH_COMPONENT) || (k == kTgt3D && base == GL_DEPTH_COMPONENT))
         return set_err(GL_INVALID_OPERATION), false;
     const int64_t lim = max ? int64_t{max >> level} + 2 * border : 0;
+    // Images above the texture memory budget are too large, like Mesa's max_texture_mb (gallium default 1024)
+    const uint64_t bytes = uint64_t(width) * uint64_t(height) * uint64_t(depth) * 4u; // pipe copies are 32-bit
+    const bool sized = bytes <= uint64_t{kMaxTextureMbytes} << 20;
     const bool fits = width <= lim && height <= lim && depth <= lim;
     if (proxy) {
-        ctx().proxy[k] = fits ? GlProxy{static_cast<uint32_t>(level), static_cast<uint32_t>(width),
+        ctx().proxy[k] = fits && sized ? GlProxy{static_cast<uint32_t>(level), static_cast<uint32_t>(width),
                                         static_cast<uint32_t>(height), static_cast<uint32_t>(depth),
                                         static_cast<GLenum>(internalformat), base}
                               : GlProxy{};
         return false;
     }
     if (!fits) return set_err(GL_INVALID_VALUE), false;
+    if (!sized) return set_err(GL_OUT_OF_MEMORY), false;
     return true;
 }
 

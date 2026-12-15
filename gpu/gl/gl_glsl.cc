@@ -2192,7 +2192,7 @@ uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_
                                      : t.target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
                                                                  : abi::PipeTexTarget::k2D);
     const uint32_t h_ = gem_create(r);
-    if (!h_) return 0;
+    if (!h_) return set_err(GL_OUT_OF_MEMORY), 0;
     if (!S()->tex_images.push(TexImage{t.serial, level, h_, w, h, d, fmt})) {
         gem_close(h_);
         set_err(GL_OUT_OF_MEMORY);
@@ -2250,7 +2250,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
             r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt);
             r.levels = levels, r.depth = dd, r.target = static_cast<uint32_t>(tgt);
             t.pipe_handle = gem_create(r);
-            if (!t.pipe_handle) return;
+            if (!t.pipe_handle) return set_err(GL_OUT_OF_MEMORY);
             t.pipe_levels = levels, t.pipe_fmt = fmt;
             t.pipe_w = w, t.pipe_h = h, t.pipe_d = dd;
             t.width = w, t.height = h, t.depth = dd;

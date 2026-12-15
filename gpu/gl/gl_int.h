@@ -20,6 +20,8 @@ namespace glint {
 inline constexpr uint32_t kMaxClipPlanes = 8;
 // One colour output per fragment (GL_MAX_DRAW_BUFFERS, GL_MAX_COLOR_ATTACHMENTS)
 inline constexpr uint32_t kMaxDrawBuffers = 1;
+// Largest texture image in MB (proxy and specification limit)
+inline constexpr uint32_t kMaxTextureMbytes = 1024;
 
 struct GlslState;
 
