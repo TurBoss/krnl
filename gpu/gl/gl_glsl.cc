@@ -70,7 +70,7 @@ constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + k
 } // namespace
 
 struct FfEntry {
-    uint32_t key = 0;
+    uint64_t key = 0;
     ProgObj* prog = nullptr;
     uint32_t alpha_off = sl::kNoSlot;
 };
@@ -409,13 +409,14 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
         for (int i = 0; i < 16; ++i) out[i] = m.m[i];
         return 4;
     }
-    const GlMaterial& mt = g.mat;
-    static constexpr float kNoSpec[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    auto material = [&](uint32_t member) {
+    // Uniforms of a Begin/End primitive see the materials at glBegin
+    const GlMaterial& front = g.in_begin ? g.mat_begin[0] : g.mat;
+    const GlMaterial& back = g.in_begin ? g.mat_begin[1] : g.mat_back;
+    auto material = [&](const GlMaterial& mt, uint32_t member) {
         if (member == 0) cpy4(out, mt.emis);
         else if (member == 1) cpy4(out, mt.amb);
         else if (member == 2) cpy4(out, mt.diff);
-        else if (member == 3) cpy4(out, kNoSpec);
+        else if (member == 3) cpy4(out, mt.spec);
         else out[0] = mt.shininess;
     };
     if (kind == kBiNormalMatrix || kind == kBiNormalScale) {
@@ -440,7 +441,7 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
                             g.point_atten[0], g.point_atten[1], g.point_atten[2]};
         out[0] = v[kind - kBiPoint];
     } else if (kind >= kBiFrontMaterial && kind < kBiLight) {
-        material((kind - kBiFrontMaterial) % 5u);
+        material(kind < kBiBackMaterial ? front : back, (kind - kBiFrontMaterial) % 5u);
     } else if (kind >= kBiLight && kind < kBiLightModelAmbient) {
         const uint32_t member = kind - kBiLight;
         const bool have = index < kMaxGlLights;
@@ -472,6 +473,7 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
     } else if (kind == kBiLightModelAmbient) {
         cpy4(out, g.light_model_amb);
     } else if (kind == kBiFrontScene || kind == kBiBackScene) {
+        const GlMaterial& mt = kind == kBiFrontScene ? front : back;
         for (int c = 0; c < 3; ++c) out[c] = mt.emis[c] + g.light_model_amb[c] * mt.amb[c];
         out[3] = mt.diff[3];
     } else if (kind >= kBiFrontProduct && kind < kBiTexEnvColor) {
@@ -479,7 +481,8 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
         float lm[4] = {0, 0, 0, 1};
         if (index < kMaxGlLights) cpy4(lm, member == 0 ? g.lights[index].amb : member == 1 ? g.lights[index].diff
                                                                                            : g.lights[index].spec);
-        const float* mm = member == 0 ? mt.amb : member == 1 ? mt.diff : kNoSpec;
+        const GlMaterial& mt = kind < kBiBackProduct ? front : back;
+        const float* mm = member == 0 ? mt.amb : member == 1 ? mt.diff : mt.spec;
         for (int c = 0; c < 4; ++c) out[c] = mm[c] * lm[c];
         out[3] = mm[3];
     } else if (kind == kBiTexEnvColor) {
@@ -1585,7 +1588,7 @@ bool ff_tex_ready(const GlContext& g, uint32_t unit) {
     return t && t->pipe_handle != 0u && (t->pipe_defined & 1u) != 0u;
 }
 
-uint32_t ff_state_key() {
+uint64_t ff_state_key() {
     const GlContext& g = ctx();
     const uint32_t t0 = ff_tex_ready(g, 0u) ? 1u : 0u;
     const uint32_t t1 = ff_tex_ready(g, 1u) ? 1u : 0u;
@@ -1603,8 +1606,19 @@ uint32_t ff_state_key() {
     const uint32_t nrm = (lit && (g.normalize_en || g.rescale_norm_en)) ? 1u : 0u;
     const uint32_t csum = (!lit && g.color_sum_en) ? 1u : 0u;
     const uint32_t clip = static_cast<uint32_t>(g.clip_plane_mask) & 0x3Fu;
-    return t0 | (t1 << 1) | (e0 << 2) | (e1 << 5) | (af << 8) | (fm << 11) |
-           (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25);
+    // Lighting model: two-sided, local viewer, separate specular, colour material members and faces
+    uint64_t lmodel = 0;
+    if (lit) {
+        const GLenum m = g.color_mat_mode;
+        const uint64_t bits = m == GL_AMBIENT ? 1u : m == GL_DIFFUSE ? 2u : m == GL_AMBIENT_AND_DIFFUSE ? 3u
+                            : m == GL_SPECULAR ? 4u : 8u;
+        const uint64_t faces = g.color_mat_face == GL_FRONT ? 1u : g.color_mat_face == GL_BACK ? 2u : 3u;
+        lmodel = (g.light_two_side ? 1u : 0u) | (g.light_local_viewer ? 2u : 0u) |
+                 (g.color_ctrl == GL_SEPARATE_SPECULAR_COLOR ? 4u : 0u) | (cm ? bits << 3 | faces << 7 : 0u);
+    }
+    const uint32_t sum = g.color_sum_en ? 1u : 0u;
+    return t0 | (t1 << 1) | (e0 << 2) | (e1 << 5) | (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) |
+           (nrm << 23) | (csum << 24) | (clip << 25) | uint64_t{sum} << 31 | lmodel << 32;
 }
 
 void sb_add(Vec<char>& b, const char* s) { b.append(s, cstr_len(s)); }
@@ -1615,7 +1629,7 @@ void sb_add_u(Vec<char>& b, uint32_t v) {
     while (n--) b.push(tmp[n]);
 }
 
-void build_ff_sources(uint32_t key, Vec<char>& vs, Vec<char>& fs) {
+void build_ff_sources(uint64_t key, Vec<char>& vs, Vec<char>& fs) {
     const bool t0 = (key & 1u) != 0u;
     const bool t1 = ((key >> 1) & 1u) != 0u;
     const uint32_t e0 = (key >> 2) & 7u;
@@ -1628,6 +1642,9 @@ void build_ff_sources(uint32_t key, Vec<char>& vs, Vec<char>& fs) {
     const bool nrm = ((key >> 23) & 1u) != 0u;
     const bool csum = ((key >> 24) & 1u) != 0u;
     const uint32_t clip = (key >> 25) & 0x3Fu;
+    const bool sum = ((key >> 31) & 1u) != 0u;
+    const bool two_side = ((key >> 32) & 1u) != 0u, local = ((key >> 33) & 1u) != 0u, sep = ((key >> 34) & 1u) != 0u;
+    const uint32_t cm_bits = static_cast<uint32_t>(key >> 35) & 0xfu, cm_faces = static_cast<uint32_t>(key >> 39) & 3u;
 
     // --- Vertex shader ---
     sb_add(vs, "void main() {\n");
@@ -1642,41 +1659,60 @@ void build_ff_sources(uint32_t key, Vec<char>& vs, Vec<char>& fs) {
         sb_add(vs, "  gl_FrontColor = gl_Color;\n");
         if (csum) sb_add(vs, "  gl_FrontSecondaryColor = gl_SecondaryColor;\n");
     } else {
-        if (cm) {
-            sb_add(vs, "  vec4 ma = gl_Color;\n  vec4 md = gl_Color;\n");
-        } else {
-            sb_add(vs, "  vec4 ma = gl_FrontMaterial.ambient;\n  vec4 md = gl_FrontMaterial.diffuse;\n");
-        }
-        sb_add(vs, "  vec3 acc = gl_FrontMaterial.emission.rgb + gl_LightModel.ambient.rgb * ma.rgb;\n");
+        // GL 2.1 section 2.14.1 per face; colour material members read the vertex colour
         if (lm != 0u) {
             if (nrm) sb_add(vs, "  vec3 N = normalize(gl_NormalMatrix * gl_Normal);\n");
             else     sb_add(vs, "  vec3 N = gl_NormalMatrix * gl_Normal;\n");
-            sb_add(vs, "  vec3 ms = gl_FrontMaterial.specular.rgb;\n  float sh = gl_FrontMaterial.shininess;\n");
+            sb_add(vs, local ? "  vec3 VE = -normalize(ep.xyz);\n" : "  vec3 VE = vec3(0.0, 0.0, 1.0);\n");
+        }
+        for (uint32_t f = 0; f < (two_side ? 2u : 1u); ++f) {
+            const char* mat = f ? "gl_BackMaterial." : "gl_FrontMaterial.";
+            const bool track = cm && (cm_faces >> f & 1u);
+            auto member = [&](const char* var, const char* name, uint32_t bit) {
+                sb_add(vs, "  vec4 "); sb_add(vs, var); sb_add(vs, " = ");
+                if (track && (cm_bits & bit)) sb_add(vs, "gl_Color");
+                else { sb_add(vs, mat); sb_add(vs, name); }
+                sb_add(vs, ";\n");
+            };
+            sb_add(vs, "  {\n");
+            member("ma", "ambient", 1u), member("md", "diffuse", 2u), member("ms", "specular", 4u);
+            member("me", "emission", 8u);
+            sb_add(vs, "  vec3 acc = me.rgb + gl_LightModel.ambient.rgb * ma.rgb;\n  vec3 spc = vec3(0.0);\n");
+            if (lm != 0u) {
+                sb_add(vs, f ? "  vec3 n = -N;\n" : "  vec3 n = N;\n");
+                sb_add(vs, "  float sh = "); sb_add(vs, mat); sb_add(vs, "shininess;\n");
+            }
             for (uint32_t i = 0; i < 8u; ++i) {
                 if (!((lm >> i) & 1u)) continue;
-                sb_add(vs, "  {\n    vec4 lp = gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].position;\n");
+                auto ls = [&](const char* m) {
+                    sb_add(vs, "gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "]."); sb_add(vs, m);
+                };
+                sb_add(vs, "  {\n    vec4 lp = "); ls("position"); sb_add(vs, ";\n");
                 // Attenuation and spotlight factor scale the whole light (GL 2.1 section 2.14.1)
                 sb_add(vs, "    vec3 L = (lp.w == 0.0) ? normalize(lp.xyz) : normalize(lp.xyz - ep.xyz);\n");
                 sb_add(vs, "    float d = length(lp.xyz - ep.xyz);\n");
-                sb_add(vs, "    float k = (lp.w == 0.0) ? 1.0 : 1.0 / (gl_LightSource["); sb_add_u(vs, i);
-                sb_add(vs, "].constantAttenuation + gl_LightSource["); sb_add_u(vs, i);
-                sb_add(vs, "].linearAttenuation * d + gl_LightSource["); sb_add_u(vs, i);
-                sb_add(vs, "].quadraticAttenuation * d * d);\n");
-                sb_add(vs, "    if (gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].spotCutoff != 180.0) {\n");
-                sb_add(vs, "      float sd = dot(-L, normalize(gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].spotDirection.xyz));\n");
-                sb_add(vs, "      float se = gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].spotExponent;\n");
-                sb_add(vs, "      k *= (sd < gl_LightSource["); sb_add_u(vs, i);
-                sb_add(vs, "].spotCosCutoff) ? 0.0 : (se == 0.0 ? 1.0 : pow(max(sd, 0.0), se));\n    }\n");
-                sb_add(vs, "    float ndl = max(dot(N, L), 0.0);\n");
-                sb_add(vs, "    acc += k * (gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].ambient.rgb * ma.rgb");
-                sb_add(vs, " + gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].diffuse.rgb * md.rgb * ndl);\n");
-                sb_add(vs, "    if (ndl > 0.0) {\n");
-                sb_add(vs, "      float ndh = max(dot(N, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0);\n");
+                sb_add(vs, "    float k = (lp.w == 0.0) ? 1.0 : 1.0 / ("); ls("constantAttenuation");
+                sb_add(vs, " + "); ls("linearAttenuation"); sb_add(vs, " * d + "); ls("quadraticAttenuation");
+                sb_add(vs, " * d * d);\n    if ("); ls("spotCutoff"); sb_add(vs, " != 180.0) {\n");
+                sb_add(vs, "      float sd = dot(-L, normalize("); ls("spotDirection"); sb_add(vs, ".xyz));\n");
+                sb_add(vs, "      float se = "); ls("spotExponent"); sb_add(vs, ";\n");
+                sb_add(vs, "      k *= (sd < "); ls("spotCosCutoff");
+                sb_add(vs, ") ? 0.0 : (se == 0.0 ? 1.0 : pow(max(sd, 0.0), se));\n    }\n");
+                sb_add(vs, "    float ndl = max(dot(n, L), 0.0);\n");
+                sb_add(vs, "    acc += k * ("); ls("ambient.rgb"); sb_add(vs, " * ma.rgb + "); ls("diffuse.rgb");
+                sb_add(vs, " * md.rgb * ndl);\n    if (ndl > 0.0) {\n");
+                sb_add(vs, "      float ndh = max(dot(n, normalize(L + VE)), 0.0);\n");
                 sb_add(vs, "      float pf = (ndh > 0.0) ? ((sh > 0.0) ? pow(ndh, sh) : 1.0) : 0.0;\n");
-                sb_add(vs, "      acc += k * gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].specular.rgb * ms * pf;\n    }\n  }\n");
+                sb_add(vs, "      spc += k * "); ls("specular.rgb"); sb_add(vs, " * ms.rgb * pf;\n    }\n  }\n");
             }
+            const char* out = f ? "gl_BackColor" : "gl_FrontColor";
+            const char* out2 = f ? "gl_BackSecondaryColor" : "gl_FrontSecondaryColor";
+            sb_add(vs, "  "); sb_add(vs, out);
+            sb_add(vs, sep ? " = vec4(clamp(acc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n"
+                           : " = vec4(clamp(acc + spc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n");
+            sb_add(vs, "  "); sb_add(vs, out2);
+            sb_add(vs, sep ? " = vec4(clamp(spc, 0.0, 1.0), 0.0);\n  }\n" : " = vec4(0.0);\n  }\n");
         }
-        sb_add(vs, "  gl_FrontColor = vec4(clamp(acc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n");
     }
     sb_add(vs, "}\n");
 
@@ -1697,7 +1733,7 @@ void build_ff_sources(uint32_t key, Vec<char>& vs, Vec<char>& fs) {
     };
     if (t0) emit_env("ff_tex0", "gl_TexCoord[0]", e0);
     if (t1) emit_env("ff_tex1", "gl_TexCoord[1]", e1);
-    if (csum) sb_add(fs, "  c.rgb = clamp(c.rgb + gl_SecondaryColor.rgb, 0.0, 1.0);\n");
+    if (csum || (lit && (sep || sum))) sb_add(fs, "  c.rgb = clamp(c.rgb + gl_SecondaryColor.rgb, 0.0, 1.0);\n");
     if (af != 0u) {
         const char* cond = "true";
         if (af == 2u) cond = "c.a >= ff_alpha_ref";      // LESS -> discard if >=
@@ -1726,7 +1762,7 @@ ProgObj* ff_resolve_program() {
     GlContext& g = ctx();
     GlslState* st = S();
     if (!st) return nullptr;
-    const uint32_t key = ff_state_key();
+    const uint64_t key = ff_state_key();
     FfEntry* found = nullptr;
     for (size_t i = 0; i < st->ff_cache.size(); ++i) {
         if (st->ff_cache[i].key == key) { found = &st->ff_cache[i]; break; }
@@ -2507,6 +2543,7 @@ void glDisableVertexAttribArray(GLuint index) {
 
 void glVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
+    if (dl_record(DlOp{DlOpKind::kVertexAttrib, index, {x, y, z, w}, 0u})) return;
     float* c = ctx().attr_cur[index];
     c[0] = x, c[1] = y, c[2] = z, c[3] = w;
     glsl_vertex_attrib(index);
