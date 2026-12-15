@@ -2486,6 +2486,7 @@ void glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params) {
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                       GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
     if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
+    if (border == 1) x += 1, y += 1, width -= 2, height -= 2, border = 0; // stripped as in tex_image_12
     tex_image_12(target, level, static_cast<GLint>(internalformat), width, height, border, GL_RGBA, GL_UNSIGNED_BYTE,
                  nullptr);
     copy_tex_sub_12(target, level, 0, 0, x, y, width, height);
@@ -2493,6 +2494,7 @@ void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
 void glCopyTexImage1D(GLenum target, GLenum internalformat, GLint level, GLint x, GLint y, GLsizei width,
                       GLint border) {
     if (target != GL_TEXTURE_1D) return set_err(GL_INVALID_ENUM);
+    if (border == 1) x += 1, width -= 2, border = 0; // stripped as in tex_image_12
     tex_image_12(target, level, static_cast<GLint>(internalformat), width, 1, border, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     copy_tex_sub_12(target, level, 0, 0, x, y, width, 1);
 }
@@ -3296,7 +3298,8 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
     int32_t maxl = 0;
     while ((max >> maxl) > 1u) ++maxl;
     if (base == GL_NONE || level < 0 || level > maxl || width < 0 || height < 0 || depth < 0 ||
-        (border != 0 && border != 1))
+        (border != 0 && border != 1) ||
+        (border && (width < 2 || (k != kTgt1D && height < 2) || (k == kTgt3D && depth < 2))))
         return set_err(GL_INVALID_VALUE), false;
     if ((base == GL_DEPTH_COMPONENT) != (format == GL_DEPTH_COMPONENT) || (k == kTgt3D && base == GL_DEPTH_COMPONENT))
         return set_err(GL_INVALID_OPERATION), false;
@@ -3313,10 +3316,37 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
     return true;
 }
 
+namespace {
+// Texture borders are stripped like Mesa does for gallium drivers: the image keeps its interior, the unpack
+// state skips the border texels for the duration of the call
+struct StripBorder {
+    GlContext& g;
+    uint32_t rl, ih, sp, sr, si;
+    StripBorder(uint32_t k, GLsizei& w, GLsizei& h, GLsizei& d)
+        : g(ctx()), rl(g.unpack_row_len), ih(g.unpack_img_height), sp(g.unpack_skip_px), sr(g.unpack_skip_rows),
+          si(g.unpack_skip_imgs) {
+        if (!rl) g.unpack_row_len = static_cast<uint32_t>(w);
+        if (!ih) g.unpack_img_height = static_cast<uint32_t>(h);
+        ++g.unpack_skip_px, w -= 2;
+        if (k != kTgt1D) ++g.unpack_skip_rows, h -= 2;
+        if (k == kTgt3D) ++g.unpack_skip_imgs, d -= 2;
+    }
+    ~StripBorder() {
+        g.unpack_row_len = rl, g.unpack_img_height = ih, g.unpack_skip_px = sp, g.unpack_skip_rows = sr;
+        g.unpack_skip_imgs = si;
+    }
+};
+} // namespace
+
 void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const void* pixels) {
     const GLenum base = base_internal_format(internalformat);
     if (!tex_image_args(tex_tgt(target), false, level, internalformat, width, height, 1, border, format, type)) return;
+    if (border) {
+        GLsizei d = 1;
+        StripBorder sb(tex_tgt(target), width, height, d);
+        return tex_image_12(target, level, internalformat, width, height, 0, format, type, pixels);
+    }
     GlContext& g = ctx();
     const uint32_t btex = g.tex_units[g.active_tex_unit].bound[tex_tgt(target)];
     if (!g.ready || width == 0 || height == 0) return;
@@ -3458,6 +3488,10 @@ void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei widt
     const bool proxy = target == GL_PROXY_TEXTURE_3D;
     if (target != GL_TEXTURE_3D && !proxy) return set_err(GL_INVALID_ENUM);
     if (!tex_image_args(kTgt3D, proxy, level, internalformat, width, height, depth, border, format, type)) return;
+    if (border) {
+        StripBorder sb(kTgt3D, width, height, depth);
+        return glTexImage3D(target, level, internalformat, width, height, depth, 0, format, type, pixels);
+    }
     const GLenum base = base_internal_format(internalformat);
     GlTexture* tp = tex3d_bound(target);
     if (!tp || !ctx().ready || !width || !height || !depth) return;
