@@ -196,7 +196,7 @@ bool rect_clear_color(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, co
 bool rect_clear_stencil(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, uint8_t mask, uint8_t v);
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
-               abi::PipeFilter f, bool integer);
+               abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
 
 // blt.cc
 bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes);

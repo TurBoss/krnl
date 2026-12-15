@@ -172,11 +172,12 @@ bool rect_clear_stencil(Device& d, const HwSurf& dst, const P::Rect& r, uint8_t 
 }
 
 bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, const P::Rect& sr,
-               abi::PipeFilter f, bool integer) {
+               abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y) {
     RectBatch rb(d);
     if (!rb.ok) return false;
-    float tc[4] = {static_cast<float>(sr.x), static_cast<float>(sr.y), static_cast<float>(sr.x + sr.w),
-                   static_cast<float>(sr.y + sr.h)};
+    const uint32_t x0 = sr.x + (mirror_x ? sr.w : 0), x1 = sr.x + (mirror_x ? 0 : sr.w);
+    const uint32_t y0 = sr.y + (mirror_y ? sr.h : 0), y1 = sr.y + (mirror_y ? 0 : sr.h);
+    float tc[4] = {static_cast<float>(x0), static_cast<float>(y0), static_cast<float>(x1), static_cast<float>(y1)};
     if (!integer) {
         tc[0] /= static_cast<float>(src.width), tc[2] /= static_cast<float>(src.width);
         tc[1] /= static_cast<float>(src.height), tc[3] /= static_cast<float>(src.height);

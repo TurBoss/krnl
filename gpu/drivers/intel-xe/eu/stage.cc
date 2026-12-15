@@ -455,14 +455,23 @@ void Isel::urb_writes() {
         p.clip_slots = static_cast<uint8_t>((clip[0] != kNone ? 1 : 0) | (clip[1] != kNone ? 2 : 0));
         p.vue.push({S::Sem::kClipDist, 0}), p.vue.push({S::Sem::kClipDist, 1});
     }
+    auto find = [&](S::Sem sem, uint8_t index) {
+        for (uint32_t i = 0; i < no; ++i)
+            if (m.outputs[i].sem == sem && m.outputs[i].index == index) return i;
+        return kNone;
+    };
     for (uint32_t i = 0; i < no; ++i) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist) {
             if (io.sem == S::Sem::kClipDist && io.index >= 2) return fail("clip distance index beyond 7");
             continue;
         }
+        if (io.sem == S::Sem::kBackColor && find(S::Sem::kColor, io.index) != kNone) continue;
         slot.push(i);
         p.vue.push({io.sem, io.index});
+        // INPUTATTR_FACING reads the back colour from the slot after the front colour
+        const uint32_t back = io.sem == S::Sem::kColor ? find(S::Sem::kBackColor, io.index) : kNone;
+        if (back != kNone) slot.push(back), p.vue.push({S::Sem::kBackColor, io.index});
     }
     p.point_size = psize != kNone;
     p.vue_slots = static_cast<uint32_t>(slot.size());

@@ -12,10 +12,10 @@ namespace {
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
 
-// pipe::Shader handle: the compiled program, plus colour-broadcast variants per render target count.
+// pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour.
 struct PipeShader {
-    XeShader* var[P::kMaxTargets] = {};
-    bool color0_all = false;
+    XeShader* var[2][P::kMaxTargets] = {};
+    bool color0_all = false, color_in = false;
 };
 
 PipeShader* ps(P::Shader* s) { return reinterpret_cast<PipeShader*>(s); }
@@ -47,8 +47,9 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
     auto* p = gpu::make<PipeShader>();
     if (!p) return nullptr;
     p->color0_all = ir.stage == S::Stage::kFragment && ir.color0_all;
-    p->var[0] = shader_create(d, ir, eu::CgOptions{});
-    if (!p->var[0]) {
+    for (const S::Io& io : ir.inputs) p->color_in |= ir.stage == S::Stage::kFragment && io.sem == S::Sem::kColor;
+    p->var[0][0] = shader_create(d, ir, eu::CgOptions{});
+    if (!p->var[0][0]) {
         gpu::destroy(p);
         return nullptr;
     }
@@ -57,18 +58,19 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
 
 void shader_destroy_hook(FbDev* self, P::Shader* s) {
     if (!s) return;
-    for (XeShader* v : ps(s)->var) shader_destroy(dev(self), v);
+    for (auto& group : ps(s)->var)
+        for (XeShader* v : group) shader_destroy(dev(self), v);
     gpu::destroy(ps(s));
 }
 
-// Program for the bound render target count (gl_FragColor broadcast is compiled per count).
-const XeShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_t ncolor) {
+// Program for the bound render target count and shade model, compiled on first use.
+const XeShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_t ncolor, bool flat) {
     PipeShader* p = ps(s);
-    if (!p->color0_all || ncolor <= 1 || !ir) return p->var[0];
-    XeShader*& v = p->var[ncolor - 1];
-    if (!v) {
+    const uint32_t n = p->color0_all && ncolor > 1 ? ncolor : 1;
+    XeShader*& v = p->var[flat && p->color_in][n - 1];
+    if (!v && ir) {
         eu::CgOptions o;
-        o.rt_count = static_cast<uint8_t>(ncolor);
+        o.rt_count = static_cast<uint8_t>(n), o.flatshade = flat;
         v = shader_create(d, *ir, o);
     }
     return v;
@@ -83,7 +85,6 @@ bool attrib_ok(const P::State& st) {
 bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     (void)dr;
-    if (st.rs.flags & abi::kPipeRsLineSmooth) return false;
     if (!attrib_ok(st)) return false;
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (st.color[i].valid() && !fmt_render(st.color[i].fmt)) return false;
@@ -105,8 +106,8 @@ HwSurf rt_surf(const Device& d, const P::Surface& s) {
 }
 
 bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
-    s.vs = ps(st.vs)->var[0];
-    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor) : d.r3d->empty_fs;
+    s.vs = ps(st.vs)->var[0][0];
+    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade) : d.r3d->empty_fs;
     if (!s.vs || !s.fs) return false;
     s.nrt = st.ncolor;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
@@ -114,6 +115,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         s.rt[i] = rt_surf(d, st.color[i]);
         s.rt_alpha_one[i] = P::fmt_info(st.color[i].fmt).comps < 4;
         s.blend[i] = st.blend[i];
+        s.blend[i].logic &= P::fmt_info(st.color[i].fmt).kind != P::kFloat;
         s.fb_width = i ? (st.color[i].width < s.fb_width ? st.color[i].width : s.fb_width) : st.color[i].width;
         s.fb_height = i ? (st.color[i].height < s.fb_height ? st.color[i].height : s.fb_height) : st.color[i].height;
     }
@@ -234,13 +236,13 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
 bool blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr,
                abi::PipeFilter f, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
-    if (mirror_x || mirror_y || !d.r3d || !d.r3d->ok || !fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat) return false;
+    if (!d.r3d || !d.r3d->ok || !fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat) return false;
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;
     if (dint != sint) return false; // float <-> integer conversions are not defined for blits
     if (!before_gpu_read(d, ss.mem) || !before_gpu_write(d, ds.mem)) return false;
-    if (!blt_blit(d, ds, dr, ss, sr) &&
-        !rect_blit(d, rt_surf(d, ds), dr, rt_surf(d, ss), sr, sint ? abi::PipeFilter::kNearest : f, sint))
+    if ((mirror_x || mirror_y || !blt_blit(d, ds, dr, ss, sr)) &&
+        !rect_blit(d, rt_surf(d, ds), dr, rt_surf(d, ss), sr, sint ? abi::PipeFilter::kNearest : f, sint, mirror_x, mirror_y))
         return false;
     shadows_gpu_wrote(d, ds.mem);
     return true;
@@ -265,6 +267,11 @@ bool copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     return true;
 }
 
+bool sync_read_hook(FbDev* self, uint32_t vram_off, uint32_t, uint32_t, uint32_t, uint32_t) {
+    Device& d = dev(self);
+    return before_cpu_access(d, P::Mem{vram_off, 1}, false) && gpu_idle(d);
+}
+
 void wait_idle_hook(FbDev* self) {
     Device& d = dev(self);
     (void)shadows_to_linear(d); // the CPU may read or write any surface next
@@ -287,6 +294,7 @@ void render_hook(Device& d) {
     b.pipe_write = write_hook;
     b.pipe_copy = copy_hook;
     b.hw_wait_idle = wait_idle_hook;
+    b.hw_sync_read = sync_read_hook;
 }
 
 } // namespace fb::xe

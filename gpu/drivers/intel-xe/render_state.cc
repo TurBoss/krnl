@@ -228,9 +228,20 @@ uint32_t blend_factor(abi::PipeBlendFactor f, bool dst_alpha_one) {
     return 0x01;
 }
 
+// GL logic op order to LOGICOP_*, whose bit n is the result for source / destination bits s d = n.
+uint32_t logic_op(abi::PipeLogicOp op) {
+    static constexpr uint8_t kMap[] = {LOGICOP_CLEAR, LOGICOP_AND, LOGICOP_AND_REVERSE, LOGICOP_COPY,
+                                       LOGICOP_AND_INVERTED, LOGICOP_NOOP, LOGICOP_XOR, LOGICOP_OR,
+                                       LOGICOP_NOR, LOGICOP_EQUIV, LOGICOP_INVERT, LOGICOP_OR_REVERSE,
+                                       LOGICOP_COPY_INVERTED, LOGICOP_OR_INVERTED, LOGICOP_NAND, LOGICOP_SET};
+    const auto k = static_cast<uint32_t>(op);
+    return k < sizeof(kMap) ? kMap[k] : LOGICOP_COPY;
+}
+
 // MIN / MAX ignore the factors in GL; program ONE like i965 (brw_cc.c).
 void blend_entry(BLEND_STATE_ENTRY& e, const P::Blend& bl, bool integer, bool alpha_one) {
-    e.ColorBufferBlendEnable = bl.enable && !integer;
+    e.ColorBufferBlendEnable = bl.enable && !integer && !bl.logic;
+    e.LogicOpEnable = bl.logic, e.LogicOpFunction = logic_op(bl.logic_op);
     const bool mm_c = bl.eq_rgb == abi::PipeBlendEq::kMin || bl.eq_rgb == abi::PipeBlendEq::kMax;
     const bool mm_a = bl.eq_a == abi::PipeBlendEq::kMin || bl.eq_a == abi::PipeBlendEq::kMax;
     e.SourceBlendFactor = mm_c ? 1 : blend_factor(bl.src_rgb, alpha_one);
@@ -439,7 +450,10 @@ void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Pro
             continue;
         }
         a.SourceAttribute = static_cast<uint32_t>(slot - 2);
-        last = slot > last ? slot : last;
+        const bool facing = (s.rs.flags & abi::kPipeRsTwoSide) && in.sem == S::Sem::kColor &&
+                            vue_slot(vs, {S::Sem::kBackColor, in.index}) == slot + 1;
+        if (facing) a.SwizzleSelect = SF_OUTPUT_ATTRIBUTE_DETAIL::INPUTATTR_FACING;
+        last = slot + facing > last ? slot + facing : last;
     }
     sbe.AttributeSwizzleEnable = true;
     sbe.NumberofSFOutputAttributes = nattr;
@@ -806,11 +820,15 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         rr.GlobalDepthOffsetClamp = s.rs.offset_clamp;
         rr.ScissorRectangleEnable = s.scissor_en;
         rr.ViewportZNearClipTestEnable = rr.ViewportZFarClipTestEnable = !clamp;
+        rr.AntialiasingEnable = s.rs.flags & abi::kPipeRsLineSmooth;
         put_cmd(b, rr);
         T3DSTATE_SF sf;
         sf.ViewportTransformEnable = sf.StatisticsEnable = true;
         sf.AALineDistanceMode = T3DSTATE_SF::AALINEDISTANCE_TRUE;
-        sf.LineWidth = clampf(roundf_(s.rs.line_width), 0.0f, kMaxLineWidth);
+        const bool smooth = s.rs.flags & abi::kPipeRsLineSmooth;
+        sf.LineEndCapAntialiasingRegionWidth = smooth ? T3DSTATE_SF::_10pixels : T3DSTATE_SF::_05pixels;
+        const float width = smooth ? s.rs.line_width : roundf_(s.rs.line_width);
+        sf.LineWidth = width < 1.5f ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide (iris get_line_width)
         const bool prog_ps = (s.rs.flags & abi::kPipeRsProgPointSize) && vs.point_size;
         sf.PointWidthSource = prog_ps ? T3DSTATE_SF::Vertex : T3DSTATE_SF::State;
         sf.PointWidth = clampf(s.rs.point_size, 0.125f, kMaxPointSize);
@@ -827,7 +845,24 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         wm.ForceThreadDispatchEnable = fs.kills ? T3DSTATE_WM::ForceON : 0;
         wm.PointRasterizationRule = T3DSTATE_WM::RASTRULE_UPPER_RIGHT;
         wm.LineAntialiasingRegionWidth = T3DSTATE_WM::_10pixels;
+        wm.LineStippleEnable = s.rs.flags & abi::kPipeRsLineStipple;
+        wm.PolygonStippleEnable = s.rs.flags & abi::kPipeRsPolyStipple;
         put_cmd(b, wm);
+        if (wm.PolygonStippleEnable) {
+            T3DSTATE_POLY_STIPPLE_PATTERN pp;
+            const bool ll = s.rs.flags & abi::kPipeRsFragCoordLowerLeft;
+            for (uint32_t k = 0; k < 32; ++k) pp.PatternRow[k] = s.rs.poly_stipple[(ll ? s.fb_height - 1 - k : k) & 31];
+            put_cmd(b, pp);
+        }
+        if (wm.LineStippleEnable) {
+            T3DSTATE_LINE_STIPPLE ls;
+            ls.LineStipplePattern = s.rs.line_pattern, ls.LineStippleRepeatCount = s.rs.line_factor;
+            ls.LineStippleInverseRepeatCount = 1.0f / static_cast<float>(s.rs.line_factor);
+            put_cmd(b, ls);
+            PIPE_CONTROL pc; // required after 3DSTATE_LINE_STIPPLE (gen11+)
+            pc.CommandStreamerStallEnable = true, pc.StallAtPixelScoreboard = true;
+            put_cmd(b, pc);
+        }
     }
     emit_sbe(b, s, vs, fs);
     {
