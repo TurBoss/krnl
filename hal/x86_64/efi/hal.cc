@@ -522,10 +522,24 @@ void init_paging() {
             }
         }
     }
-    // Map GOP framebuffer for early_fb_putc even if firmware placed it above the 64 GiB identity map.
+    // Map GOP framebuffer for early_fb_putc and mark its pages uncacheable (PCD) so
+    // early console writes hit VRAM immediately instead of sitting in CPU write-back cache.
     if (g_gop_fb_phys != 0) {
+        const uint64_t fb_sz = (g_gop_fb_pitch > 0 && g_gop_fb_h > 0)
+                             ? static_cast<uint64_t>(g_gop_fb_pitch) * g_gop_fb_h
+                             : 0x200000ULL;
         if (g_gop_fb_phys < g_kernel_identity_limit) {
             g_early_fb_va = g_gop_fb_phys;
+            const uint64_t lo = g_gop_fb_phys & ~0x1FFFFFULL;
+            const uint64_t hi = (g_gop_fb_phys + fb_sz + 0x1FFFFFULL) & ~0x1FFFFFULL;
+            for (uint64_t a = lo; a < hi && a < g_kernel_identity_limit; a += 0x200000ULL) {
+                if (a < 0x100000000ULL) {
+                    g_kern_pd[a >> 30][(a >> 21) & 511u] |= kPcd;
+                } else {
+                    g_kern_pdpt[a >> 30] |= kPcd;
+                    a = (a | 0x3FFFFFFFULL) - 0x1FFFFFULL;
+                }
+            }
         } else if (has_1g) {
             constexpr uint64_t kEarlyFbPdptIdx = 130; // after user (64) + dev (65..128)
             const uint64_t aligned = g_gop_fb_phys & ~((1ULL << 30) - 1ULL);
@@ -1710,6 +1724,7 @@ uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
 
 uint32_t g_early_fb_x = 0;
 uint32_t g_early_fb_y = 0;
+bool g_early_fb_cleared = false;
 
 extern "C" const uint8_t g_mod_font8x8_start[];
 extern "C" const uint8_t g_mod_font8x8_end[];
@@ -1729,6 +1744,14 @@ void early_fb_putc(char c) {
         return;
     }
     auto* fb = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(va));
+    if (!g_early_fb_cleared) {
+        g_early_fb_cleared = true;
+        const uint32_t bg = 0x00101820u;
+        for (uint32_t y = 0; y < g_gop_fb_h; ++y) {
+            auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(y) * g_gop_fb_pitch);
+            for (uint32_t x = 0; x < g_gop_fb_w; ++x) row[x] = bg;
+        }
+    }
     if (c == '\r') { g_early_fb_x = 0; return; }
     if (c == '\n') {
         g_early_fb_x = 0;

@@ -566,7 +566,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                               sizeof(kTtyPath) - 1, abi::kServeTerminal, 114));
 
     parport::ParPort lp0{};
-    (void)parport::probe(lp0);
+    if (dev.io_port != 0) (void)parport::probe(lp0);
 
     // Per-port UART driver instances (/dev/ttyS0..3 and /dev/ttyS0ctl..3ctl).
     // uarts[0] is backed by the primary console UART (also aliased at /dev/cons and /dev/tty).
