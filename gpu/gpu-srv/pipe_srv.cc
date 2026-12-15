@@ -43,6 +43,18 @@ struct TexBind {
     uint8_t swizzle[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
 };
 
+// Result = driver intervals (hw) + draws run in software (sw).
+struct QueryObj {
+    uint32_t id = 0;
+    abi::PipeQueryType type = abi::PipeQueryType::kSamplesPassed;
+    pipe::Query* hw = nullptr;
+    uint64_t sw = 0;
+    bool active = false;
+};
+
+// Query whose driver interval is open: draws of other clients must not reach it.
+QueryObj* g_open = nullptr;
+
 float f32(uint32_t u) {
     float f;
     __builtin_memcpy(&f, &u, 4);
@@ -68,6 +80,8 @@ struct PipeClient {
     CbBind cb[pipe::kStages][pipe::kMaxCbufs];
     Vec<uint8_t> cb_data[pipe::kStages][pipe::kMaxCbufs];
     TexBind tex[pipe::kStages][pipe::kMaxUnits];
+    Vec<QueryObj*> queries;
+    QueryObj* samples_q = nullptr; // active kSamplesPassed query
 };
 
 PipeClient* pipe_client_create() { return make<PipeClient>(); }
@@ -99,6 +113,40 @@ uint8_t* sw_base(const fb::FbDev* dev) {
     return hw_mode(dev) ? reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels)) : nullptr;
 }
 uint64_t sw_extent(const fb::FbDev* dev) { return hw_mode(dev) ? dev->vram_bytes : ~uint64_t{0}; }
+
+bool hw_queries(const fb::FbDev* dev) {
+    return hw_mode(dev) && dev->pipe_query_create && dev->pipe_query_destroy && dev->pipe_query_begin &&
+           dev->pipe_query_end && dev->pipe_query_result;
+}
+
+void query_close(fb::FbDev* dev) {
+    if (!g_open) return;
+    if (hw_queries(dev)) dev->pipe_query_end(dev, g_open->hw); // a lost device drops its hooks
+    g_open = nullptr;
+}
+
+// Drops the driver result; software counts restart too.
+void query_reset(fb::FbDev* dev, QueryObj& q) {
+    if (g_open == &q) query_close(dev);
+    if (q.hw && dev->pipe_query_destroy) dev->pipe_query_destroy(dev, q.hw);
+    q.hw = nullptr, q.sw = 0;
+}
+
+QueryObj* find_query(PipeClient& pc, uint32_t id) {
+    for (QueryObj* q : pc.queries)
+        if (q->id == id) return q;
+    return nullptr;
+}
+
+// Opens the driver interval of the client's samples query for a hardware draw; other intervals close first.
+void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
+    QueryObj* q = pc.samples_q;
+    if (g_open && g_open != q) query_close(dev);
+    if (q && !pc.sw_draw && g_open != q && hw_queries(dev) && (q->hw || (q->hw = dev->pipe_query_create(dev, q->type))) &&
+        dev->pipe_query_begin(dev, q->hw))
+        g_open = q;
+    pc.st.count_samples = q && g_open == q;
+}
 
 // Software addressing of surfaces resolved now: a lost channel clears pipe_draw and must not switch it later.
 struct SwMem {
@@ -172,6 +220,8 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     ShaderObj* vs = pc.vs_id ? find_shader(pc, pc.vs_id) : nullptr;
     ShaderObj* fs = pc.fs_id ? find_shader(pc, pc.fs_id) : nullptr;
     if (!vs || (pc.fs_id && !fs)) return abi::kErrInval;
+    // Without driver queries, draws of an active samples query are counted in software.
+    force_sw |= pc.samples_q && hw_mode(dev) && !hw_queries(dev) && sw_fallback(dev);
     // Driver programs when every bound shader has one, otherwise the software programs.
     pc.sw_draw = force_sw || !hw_mode(dev) || !vs->hw || (fs && !fs->hw);
     // software programs of shaders the driver compiled are created when a draw first needs them
@@ -480,6 +530,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
         if (!sw_fallback(dev)) return abi::kErrNotImpl;
         if (const int32_t r = resolve(dev, pc, pid, true, d.indexed, true)) return r;
     }
+    query_for_draw(dev, pc);
     if (!pc.sw_draw) {
         return dev->pipe_draw && dev->pipe_draw(dev, pc.st, d) ? (++g_pipe_hw_draws, pc.st.dirty = 0, 0) : abi::kErrInval;
     }
@@ -493,7 +544,50 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
             dev->hw_sync_front(dev, static_cast<uint32_t>(cv.vram), 0u, 0u, dev->width, dev->height);
         }
     }
-    return g_sw_backend.draw(sm.base, sm.extent, pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
+    uint64_t* samples = pc.samples_q ? &pc.samples_q->sw : nullptr;
+    return g_sw_backend.draw(sm.base, sm.extent, pc.st, d, samples) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
+}
+
+int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, uint32_t flags) {
+    if (!id || type > static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed) || pc.samples_q) return abi::kErrInval;
+    QueryObj* q = find_query(pc, id);
+    if (q && q->active) return abi::kErrInval;
+    if (!q) {
+        if (!(q = make<QueryObj>())) return abi::kErrNoMem;
+        if (!pc.queries.push(q)) return destroy(q), abi::kErrNoMem;
+        q->id = id;
+    }
+    const auto t = static_cast<abi::PipeQueryType>(type);
+    if (!(flags & abi::kPipeQueryResume) || q->type != t) query_reset(dev, *q);
+    q->type = t, q->active = true;
+    pc.samples_q = q;
+    return 0;
+}
+
+int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
+    QueryObj* q = find_query(pc, id);
+    if (!q || !q->active) return abi::kErrInval;
+    if (g_open == q) query_close(dev);
+    q->active = false;
+    if (pc.samples_q == q) pc.samples_q = nullptr;
+    return 0;
+}
+
+void query_free(fb::FbDev* dev, PipeClient& pc, QueryObj* q) {
+    if (pc.samples_q == q) pc.samples_q = nullptr;
+    query_reset(dev, *q);
+    destroy(q);
+}
+
+int32_t query_destroy(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
+    for (size_t i = 0; i < pc.queries.size(); ++i) {
+        if (pc.queries[i]->id != id) continue;
+        query_free(dev, pc, pc.queries[i]);
+        pc.queries[i] = pc.queries.back();
+        pc.queries.pop();
+        return 0;
+    }
+    return abi::kErrNoEnt;
 }
 
 pipe::Stencil stencil(const uint8_t* p) {
@@ -513,6 +607,7 @@ void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc) {
     if (!pc) return;
     if (!pc->shaders.empty() && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     for (ShaderObj& s : pc->shaders) shader_free(dev, s);
+    for (QueryObj* q : pc->queries) query_free(dev, *pc, q);
     destroy(pc);
 }
 
@@ -522,10 +617,12 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c) {
         dev->pipe_caps(dev, c);
         c.features |= abi::kPipeFeatHw | (sw_fallback(dev) ? abi::kPipeFeatFallback : 0u);
         c.hw_level = c.level;
+        if (!hw_queries(dev)) c.samples_bits = sw_fallback(dev) ? 64 : 0;
     } else {
         if (g_sw_backend.caps) g_sw_backend.caps(c);
         c.features &= ~(abi::kPipeFeatHw | abi::kPipeFeatFallback);
         c.hw_level = static_cast<uint32_t>(dev->hw_3d_accel ? abi::PipeLevel::kFixed : abi::PipeLevel::kNone);
+        c.samples_bits = g_sw_backend.draw ? 64 : 0;
     }
     c.size = sizeof(c);
 }
@@ -770,8 +867,22 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         return need(6) ? buf_copy(dev, pid, arg(1), arg(2), arg(3), arg(4), arg(5)) : abi::kErrInval;
     case GpuCmdOp::kPipeBlit: return need(16) ? blit(dev, pid, cmd) : abi::kErrInval;
     case GpuCmdOp::kPipeBlitRegion: return need(21) ? blit_region(dev, pid, cmd) : abi::kErrInval;
+    case GpuCmdOp::kPipeQueryBegin: return need(4) ? query_begin(dev, pc, arg(1), arg(2), arg(3)) : abi::kErrInval;
+    case GpuCmdOp::kPipeQueryEnd: return need(2) ? query_end(dev, pc, arg(1)) : abi::kErrInval;
+    case GpuCmdOp::kPipeQueryDestroy: return need(2) ? query_destroy(dev, pc, arg(1)) : abi::kErrInval;
     default: return abi::kErrInval;
     }
+}
+
+int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait, abi::PipeQueryResult& out) {
+    out = {};
+    out.size = sizeof(out);
+    const QueryObj* q = find_query(pc, id);
+    if (!q || q->active) return abi::kErrInval;
+    uint64_t hw = 0;
+    if (q->hw && hw_queries(dev) && !dev->pipe_query_result(dev, q->hw, wait, hw)) return wait ? abi::kErrIo : 0;
+    out.available = 1, out.value = hw + q->sw;
+    return 0;
 }
 
 } // namespace gpusrv

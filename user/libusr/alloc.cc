@@ -1,121 +1,67 @@
-// User-space freestanding bump/free-list heap allocator
+// User-space freestanding heap: TLSF pools over OpCode::kMap
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "usr/usr.h"
 #include "../common/ring_client.h"
+#include "../common/tlsf.h"
 
 namespace usr {
 
 namespace {
 
-struct alignas(16) BlockHeader {
-    size_t size;
-    BlockHeader* next;
-    uint32_t is_free;
-    uint32_t magic;
-};
-
-constexpr uint32_t kAllocMagic = 0x4B524E4Cu; // "KRNL"
-
 abi::IoRing* g_heap_ring = nullptr;
-BlockHeader* g_heap_head = nullptr;
+heap::Tlsf   g_heap;
 size_t       g_heap_mapped = 0;
 
-size_t align16(size_t n) {
-    return (n + 15u) & ~static_cast<size_t>(15u);
-}
-
-BlockHeader* grow_heap(size_t min_bytes) {
-    if (!g_heap_ring) return nullptr;
-    // Every mapping costs the task a VMA: grow by half the heap, at least 16 KiB. Heap pages are
-    // mapped eagerly because kernel copies into user buffers do not fault in lazy pages.
-    size_t total = min_bytes + sizeof(BlockHeader);
+// Each pool costs the task a VMA: grow by half the heap, at least 16 KiB. Heap pages are mapped
+// eagerly because kernel copies into user buffers do not fault in lazy pages.
+bool grow_heap(size_t n) {
+    if (!g_heap_ring) return false;
+    const size_t need = heap::Tlsf::pool_bytes_for(n);
+    if (!need) return false;
     const size_t step = g_heap_mapped / 2u > 16384u ? g_heap_mapped / 2u : 16384u;
-    if (total < step) total = step;
-    size_t map_len = (total + 4095u) & ~static_cast<size_t>(4095u);
+    const size_t exact = (need + 4095u) & ~static_cast<size_t>(4095u);
+    size_t map_len = exact > step ? exact : (step + 4095u) & ~static_cast<size_t>(4095u);
     void* mem = map_pages(*g_heap_ring, map_len);
-    const size_t exact = (min_bytes + sizeof(BlockHeader) + 4095u) & ~static_cast<size_t>(4095u);
-    if (!mem && map_len > exact) {
-        // Fall back to the exact size when memory is short.
-        map_len = exact;
-        mem = map_pages(*g_heap_ring, map_len);
-    }
-    if (!mem) return nullptr;
+    if (!mem && map_len > exact) mem = map_pages(*g_heap_ring, map_len = exact);
+    if (!mem || !g_heap.add_pool(mem, map_len)) return false;
     g_heap_mapped += map_len;
-
-    auto* blk = static_cast<BlockHeader*>(mem);
-    blk->size = map_len - sizeof(BlockHeader);
-    blk->next = nullptr;
-    blk->is_free = 1;
-    blk->magic = kAllocMagic;
-
-    if (!g_heap_head) {
-        g_heap_head = blk;
-    } else {
-        BlockHeader* cur = g_heap_head;
-        while (cur->next) cur = cur->next;
-        cur->next = blk;
-    }
-    return blk;
+    return true;
 }
 
 } // namespace
 
 // Idempotent so libraries can make sure the heap exists without dropping the caller's blocks.
 void init_heap(abi::IoRing* ring) {
-    if (g_heap_ring) return;
-    g_heap_ring = ring;
-    g_heap_head = nullptr;
+    if (!g_heap_ring) g_heap_ring = ring;
 }
 
 void* malloc(size_t size) {
     if (size == 0) return nullptr;
-    const size_t req = align16(size);
-
-    for (int pass = 0; pass < 2; ++pass) {
-        BlockHeader* cur = g_heap_head;
-        while (cur) {
-            if (cur->is_free && cur->size >= req) {
-                if (cur->size >= req + sizeof(BlockHeader) + 16u) {
-                    auto* split = reinterpret_cast<BlockHeader*>(
-                        reinterpret_cast<uint8_t*>(cur + 1) + req);
-                    split->size = cur->size - req - sizeof(BlockHeader);
-                    split->next = cur->next;
-                    split->is_free = 1;
-                    split->magic = kAllocMagic;
-                    cur->size = req;
-                    cur->next = split;
-                }
-                cur->is_free = 0;
-                return static_cast<void*>(cur + 1);
-            }
-            cur = cur->next;
-        }
-        if (pass == 0 && !grow_heap(req)) return nullptr;
-    }
-    return nullptr;
+    if (void* p = g_heap.alloc(size)) return p;
+    return grow_heap(size) ? g_heap.alloc(size) : nullptr;
 }
 
-void free(void* ptr) {
-    if (!ptr) return;
-    auto* blk = static_cast<BlockHeader*>(ptr) - 1;
-    if (blk->magic != kAllocMagic) return;
-    blk->is_free = 1;
+void free(void* ptr) { g_heap.release(ptr); }
 
-    // Coalesce adjacent contiguous free blocks.
-    BlockHeader* cur = g_heap_head;
-    while (cur && cur->next) {
-        const auto cur_end = reinterpret_cast<uintptr_t>(cur + 1) + cur->size;
-        if (cur->is_free && cur->next->is_free &&
-            cur_end == reinterpret_cast<uintptr_t>(cur->next)) {
-            cur->size += sizeof(BlockHeader) + cur->next->size;
-            cur->next = cur->next->next;
-        } else {
-            cur = cur->next;
-        }
+void* realloc(void* ptr, size_t size) {
+    if (!ptr) return malloc(size);
+    if (size == 0) {
+        free(ptr);
+        return nullptr;
     }
+    if (void* p = g_heap.resize(ptr, size)) return p;
+    const size_t old = g_heap.usable(ptr);
+    if (!old) return nullptr;
+    void* np = malloc(size);
+    if (!np) return nullptr;
+    __builtin_memcpy(np, ptr, old < size ? old : size);
+    free(ptr);
+    return np;
 }
+
+size_t usable_size(const void* ptr) { return g_heap.usable(ptr); }
 
 size_t str_len(const char* s) {
     size_t n = 0;

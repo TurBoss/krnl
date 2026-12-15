@@ -25,6 +25,7 @@ enum class DrmOp : uint32_t {
     kPipeCaps     = 8, // Write PipeCaps to client SHM (cs_shm_id, cs_shm_off) when kDrmCapPipe is set
     kModeGetModes = 9, // Write DrmModeInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
+    kPipeQuery    = 11, // Write PipeQueryResult of pipe query handle to client SHM (cs_shm_id, cs_shm_off); flags kPipeQueryWait
 };
 
 // Capability bits reported in DrmResp::caps
@@ -246,6 +247,10 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetEdgeFlags   = 0x021D, // [hdr, handle (kPipeNone: all edges are boundary edges), offset, stride]: byte
                                   //  per vertex id, nonzero if the edge from the vertex is a boundary edge; applies
                                   //  to triangle lists, quads and polygons; stride 0 is one flag for all vertices
+    kPipeQueryBegin     = 0x021E, // [hdr, id (nonzero, per client), type (PipeQueryType), flags (kPipeQueryResume)]
+                                  //  one active query per type; the query object is created on first use
+    kPipeQueryEnd       = 0x021F, // [hdr, id]; the result follows with DrmOp::kPipeQuery
+    kPipeQueryDestroy   = 0x0220, // [hdr, id] ends the query if active and releases it
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -288,7 +293,8 @@ struct PipeCaps {
     uint32_t max_fs_units, max_vs_units, max_targets, max_attribs, max_varyings, max_cbuf_vec4s;
     uint32_t max_vs_insts, max_fs_insts, max_temps;
     uint32_t max_point_size, max_line_width; // f32 bits
-    uint32_t reserved[13];
+    uint32_t samples_bits; // counter bits of PipeQueryType::kSamplesPassed, 0 when samples are not counted
+    uint32_t reserved[12];
 };
 static_assert(sizeof(PipeCaps) == 128);
 
@@ -365,6 +371,19 @@ constexpr uint32_t kPipeClearColor   = 1u << 0;
 constexpr uint32_t kPipeClearDepth   = 1u << 1;
 constexpr uint32_t kPipeClearStencil = 1u << 2;
 constexpr uint32_t kPipeClearNoMasks = 1u << 8; // ignore write masks (Vulkan); scissor still applies
+
+// Query types: kSamplesPassed counts the samples of draws that pass the depth/stencil tests and are not
+// discarded (GL 2.1 section 4.1.7); clears, blits and copies do not count.
+enum class PipeQueryType : uint32_t { kSamplesPassed };
+constexpr uint32_t kPipeQueryResume = 1u << 0; // kPipeQueryBegin: add to the previous result instead of restarting
+constexpr uint32_t kPipeQueryWait   = 1u << 0; // DrmOp::kPipeQuery: block until the result is available
+
+struct PipeQueryResult {
+    uint32_t size;      // sizeof(PipeQueryResult) as written by the server
+    uint32_t available; // value is final
+    uint64_t value;
+};
+static_assert(sizeof(PipeQueryResult) == 16);
 
 struct PipeStencil {
     uint32_t func, fail, zfail, zpass, ref, mask, writemask;

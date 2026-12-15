@@ -24,6 +24,7 @@ inline constexpr uint32_t kMaxDrawBuffers = 1;
 inline constexpr uint32_t kMaxTextureMbytes = 1024;
 
 struct GlslState;
+struct SavedClientAttrib;
 
 template <typename T>
 struct DynArray {
@@ -72,6 +73,9 @@ constexpr size_t kMaxTexUnits      = 32; // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS;
 constexpr size_t kMaxStageTexUnits = 16; // GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
+constexpr size_t kHints            = 8;   // hint targets of glHint
+constexpr size_t kPixelMaps        = 10;  // GL_PIXEL_MAP_I_TO_I .. GL_PIXEL_MAP_A_TO_A
+constexpr size_t kMaxPixelMapTable = 256; // GL_MAX_PIXEL_MAP_TABLE
 constexpr size_t kMaxGlLights      = 8;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
 constexpr size_t kGlShmBytes       = 65536u;
@@ -96,22 +100,45 @@ struct GlBuffer {
 };
 
 struct GlQuery {
-    bool     allocated;
+    bool     allocated; // name in use (GenQueries or BeginQuery)
+    bool     created;   // object exists: BeginQuery was called (IsQuery)
     bool     active;
-    bool     ready;
-    uint32_t samples;
+    bool     on_server; // gpu-srv holds the query object (counted queries)
+    bool     pending;   // ended, result not yet received
+    uint64_t result;
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
-enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCount };
+enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgtCount };
 inline uint32_t tex_tgt(GLenum target) {
-    return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D : kTgtCount;
+    return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D
+         : target == GL_TEXTURE_CUBE_MAP ? kTgtCube : target == GL_TEXTURE_RECTANGLE ? kTgtRect : kTgtCount;
+}
+inline GLenum tgt_enum(uint32_t k) {
+    constexpr GLenum e[kTgtCount] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
+                                     GL_TEXTURE_RECTANGLE};
+    return e[k];
 }
 
 inline uint32_t proxy_tgt(GLenum target) {
     return target == GL_PROXY_TEXTURE_1D ? kTgt1D : target == GL_PROXY_TEXTURE_2D ? kTgt2D
-         : target == GL_PROXY_TEXTURE_3D ? kTgt3D : kTgtCount;
+         : target == GL_PROXY_TEXTURE_3D ? kTgt3D : target == GL_PROXY_TEXTURE_CUBE_MAP ? kTgtCube
+         : target == GL_PROXY_TEXTURE_RECTANGLE ? kTgtRect : kTgtCount;
 }
+
+// Cube map face 0..5 of a GL_TEXTURE_CUBE_MAP_POSITIVE_X.. image target, 6 for other enums
+constexpr uint32_t kCubeFaces = 6;
+inline uint32_t cube_face(GLenum target) {
+    const uint32_t f = target - GL_TEXTURE_CUBE_MAP_POSITIVE_X;
+    return f < kCubeFaces ? f : kCubeFaces;
+}
+// Pipe-only 2D image targets: the target index and cube face of a cube face or rectangle target
+inline bool pipe2d_target(GLenum target, uint32_t& k, uint32_t& face) {
+    face = cube_face(target);
+    k = face < kCubeFaces ? kTgtCube : target == GL_TEXTURE_RECTANGLE ? kTgtRect : kTgtCount;
+    return k != kTgtCount;
+}
+
 
 // Last image specified on a proxy target, all zero when it did not fit (GL 2.1 section 3.8.1)
 struct GlProxy {
@@ -139,6 +166,8 @@ struct GlTexture {
     bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
     uint32_t gen;        // content generation, render targets reload when it changes
     uint32_t serial;     // unique per texture object, keys its separately stored mip images
+    uint32_t face_defined[6]; // cube maps: bit per level defined on the face
+    GLenum   face_ifmt[6];    // cube maps: internal format of each face's level 0
 };
 constexpr uint8_t kPipeStaleBase = 1u << 0;
 constexpr uint8_t kPipeStaleMips = 1u << 1;
@@ -168,7 +197,17 @@ struct GlImmVert {
     uint8_t fog_f;
 };
 
-struct GlTexUnit {
+// Texture coordinate array of a client texture unit
+struct GlTexCoordArray {
+    bool        va_uv_en;
+    const void* va_uv_ptr;
+    uint32_t    va_uv_vbo;
+    GLint       va_uv_sz;
+    GLenum      va_uv_type;
+    GLsizei     va_uv_stride;
+};
+
+struct GlTexUnit : GlTexCoordArray {
     bool        tex_en[kTgtCount];
     uint8_t     gen_en; // bits: GL_TEXTURE_GEN_S, T, R, Q, GL_TEXTURE_CUBE_MAP
     GLenum      gen_mode[4];               // GL_TEXTURE_GEN_MODE of S, T, R, Q
@@ -182,12 +221,6 @@ struct GlTexUnit {
     size_t      tex_top;
     bool        tex_non_ident;
     float       cur_u, cur_v, cur_r, cur_q; // current texture coordinates s, t, r, q
-    bool        va_uv_en;
-    const void* va_uv_ptr;
-    uint32_t    va_uv_vbo;
-    GLint       va_uv_sz;
-    GLenum      va_uv_type;
-    GLsizei     va_uv_stride;
 };
 
 // Projected s and t of the current texture coordinates for the screen-space paths
@@ -213,7 +246,7 @@ enum class DlOpKind : uint8_t {
     kEnable, kDisable, kTranslate, kRotate, kScale, kPushMat, kPopMat,
     kBindTex, kShadeModel, kRasterPos4f, kWindowPos3f, kIndexf,
     kCallList, kListBase, kClear, kClearColor, kMaterial, kLight, kLightModel, kColorMaterial, kVertexAttrib,
-    kRect, kBitmap, kDrawList, kEdgeFlag,
+    kRect, kBitmap, kDrawList, kEdgeFlag, kCall,
 };
 
 struct DlOp {
@@ -221,7 +254,7 @@ struct DlOp {
     GLenum   e0;
     float    f[4];
     GLenum   e1 = 0u;
-    void*    blob = nullptr; // owned payload: bitmap bits (kBitmap), nested DisplayList (kDrawList)
+    void*    blob = nullptr; // owned payload: bitmap bits (kBitmap), nested DisplayList (kDrawList), DlCall (kCall)
 };
 
 // Lists are chains of heap blocks; released blocks are reused by later recordings.
@@ -257,7 +290,7 @@ struct GlAttach {
     GLenum   type;      // GL_NONE, GL_TEXTURE or GL_RENDERBUFFER
     uint32_t name, level;
     GLenum   textarget;
-    uint32_t layer;     // 3D texture slice (zoffset)
+    uint32_t layer;     // 3D texture slice (zoffset) or cube map face
 };
 
 struct GlFbo {
@@ -343,16 +376,41 @@ struct SavedAttrib {
     float gen_obj[kMaxTexUnits][4][4], gen_eye[kMaxTexUnits][4][4];
 };
 
-struct GlContext {
+// Client vertex array state of GlContext (GL_CLIENT_VERTEX_ARRAY_BIT, GL 2.1 table 6.8)
+struct GlClientArrays {
+    bool        va_pos_en, va_col_en, va_norm_en, va_sec_en, va_fog_en;
+    const void* va_pos_ptr;
+    const void* va_col_ptr;
+    const void* va_norm_ptr;
+    const void* va_sec_ptr;
+    const void* va_fog_ptr;
+    bool        va_edge_en;  // GL_EDGE_FLAG_ARRAY of GLboolean
+    const void* va_edge_ptr;
+    uint32_t    va_edge_vbo;
+    GLsizei     va_edge_stride;
+    bool        va_idx_en; // GL_INDEX_ARRAY: stored and queried (no colour index rendering)
+    const void* va_idx_ptr;
+    uint32_t    va_idx_vbo;
+    GLenum      va_idx_type;
+    GLsizei     va_idx_stride;
+    uint32_t    va_pos_vbo, va_col_vbo, va_norm_vbo, va_sec_vbo, va_fog_vbo;
+    GLint       va_pos_sz, va_col_sz, va_sec_sz;
+    GLenum      va_pos_type, va_col_type, va_norm_type, va_sec_type, va_fog_type;
+    GLsizei     va_pos_stride, va_col_stride, va_norm_stride, va_sec_stride, va_fog_stride;
+};
+
+struct GlContext : GlClientArrays {
     bool      ready;
     abi::IoRing ring;
     int32_t   drm_fd, shm_id;
     char*     shm_buf;
     char      driver[16];
-    uint32_t  width, height, caps;
+    uint32_t  width, height, caps;  // colour and depth BOs: screen pitch, at least the window's height
+    uint32_t  win_w, win_h;         // window (default framebuffer), at the bottom left of the BOs
     uint32_t  bo[2];
     uint32_t  z_bo, cur_buf;
     bool      double_buf;
+    bool      front_present;        // the front buffer is a private BO: glFlush presents it
 
     // Error & queries
     GLenum    last_error;
@@ -395,12 +453,14 @@ struct GlContext {
     float     raster_pos[4], raster_color[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
     bool      raster_valid;
     uint32_t  index_mask;
-    float     clear_index;
+    float     clear_index, clear_accum[4];
+    GLenum    hints[kHints]; // GL_DONT_CARE (0x1100) when zero
     // Pixel transfer (GL 2.1 section 3.6.5)
     float     px_scale[4], px_bias[4], depth_scale, depth_bias;
     int32_t   index_shift, index_offset;
     bool      map_color, map_stencil, unpack_lsb, unpack_swap, pack_swap;
     float     zoom_x, zoom_y;
+    DynArray<float> pixel_maps[kPixelMaps]; // GL_PIXEL_MAP_I_TO_I.. A_TO_A; empty is the initial one-entry 0 map
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
     uint8_t   clip_plane_mask;
@@ -423,6 +483,7 @@ struct GlContext {
     GlTexture def_tex[kTgtCount]; // texture objects named 0 (GL 2.1 section 3.8.12), bound as kDefTex + target
     GlProxy   proxy[kTgtCount];
     DynArray<SavedAttrib> attrib_stack;
+    DynArray<SavedClientAttrib> client_attrib_stack;
 
     // Lighting, material & fog
     GlLight    lights[kMaxGlLights];
@@ -496,26 +557,6 @@ struct GlContext {
     XformVert first_xv;
     size_t    imm_cnt, strip_idx;
 
-    // Vertex array pointers
-    bool        va_pos_en, va_col_en, va_norm_en, va_sec_en, va_fog_en;
-    const void* va_pos_ptr;
-    const void* va_col_ptr;
-    const void* va_norm_ptr;
-    const void* va_sec_ptr;
-    const void* va_fog_ptr;
-    bool        va_edge_en;  // GL_EDGE_FLAG_ARRAY of GLboolean
-    const void* va_edge_ptr;
-    uint32_t    va_edge_vbo;
-    GLsizei     va_edge_stride;
-    bool        va_idx_en; // GL_INDEX_ARRAY: stored and queried (no colour index rendering)
-    const void* va_idx_ptr;
-    uint32_t    va_idx_vbo;
-    GLenum      va_idx_type;
-    GLsizei     va_idx_stride;
-    uint32_t    va_pos_vbo, va_col_vbo, va_norm_vbo, va_sec_vbo, va_fog_vbo;
-    GLint       va_pos_sz, va_col_sz, va_sec_sz;
-    GLenum      va_pos_type, va_col_type, va_norm_type, va_sec_type, va_fog_type;
-    GLsizei     va_pos_stride, va_col_stride, va_norm_stride, va_sec_stride, va_fog_stride;
 
     // Display list recording state
     uint32_t  rec_list_id;
@@ -553,6 +594,27 @@ inline void init_tex(GlTexture& t) {
     t.min_lod = -1000.0f, t.max_lod = 1000.0f, t.priority = 1.0f;
     t.max_level = 1000;
 }
+// Levels defined on one image: a face of a cube map, else the texture
+inline uint32_t tex_levels(const GlTexture& t, uint32_t face) {
+    return t.target != GL_TEXTURE_CUBE_MAP ? t.pipe_defined : face < kCubeFaces ? t.face_defined[face] : 0u;
+}
+// A cube map level counts as defined once all six faces have it, all with one internal format
+// (cube completeness, GL 2.1 section 3.8.10)
+inline void cube_update(GlTexture& t) {
+    uint32_t m = ~0u;
+    for (uint32_t f = 0; f < kCubeFaces; ++f) m &= t.face_ifmt[f] == t.face_ifmt[0] ? t.face_defined[f] : 0u;
+    t.pipe_defined = m;
+}
+inline void tex_mark_defined(GlTexture& t, uint32_t face, uint32_t level) {
+    if (t.target != GL_TEXTURE_CUBE_MAP) return void(t.pipe_defined |= 1u << level);
+    if (face < kCubeFaces) t.face_defined[face] |= 1u << level;
+    cube_update(t);
+}
+// First binding fixes the target; rectangle textures start clamped and unfiltered by mipmaps (ARB_texture_rectangle)
+inline void tex_set_target(GlTexture& t, GLenum target) {
+    t.target = target;
+    if (target == GL_TEXTURE_RECTANGLE) t.wrap_s = t.wrap_t = t.wrap_r = GL_CLAMP_TO_EDGE, t.min_filter = GL_LINEAR;
+}
 inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
     if (id == 0u) return nullptr;
     if (id >= kDefTex) {
@@ -560,7 +622,7 @@ inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
         GlTexture& t = g.def_tex[id - kDefTex];
         if (!t.allocated) {
             init_tex(t);
-            t.target = id == kDefTex + kTgt1D ? GL_TEXTURE_1D : id == kDefTex + kTgt3D ? GL_TEXTURE_3D : GL_TEXTURE_2D;
+            tex_set_target(t, tgt_enum(id - kDefTex));
         }
         return &t;
     }
@@ -591,8 +653,22 @@ inline const GlFbo* find_fbo(const GlContext& g, uint32_t id) {
 inline GlQuery* find_query(GlContext& g, uint32_t id) {
     return (id > 0u && id <= g.queries.count) ? &g.queries[id - 1u] : nullptr;
 }
+// GL_QUERY_COUNTER_BITS of GL_SAMPLES_PASSED: 0 when the pipe does not count samples
+inline uint32_t query_counter_bits() {
+    const GlContext& g = ctx();
+    const uint32_t b = g.glsl ? g.pipe_caps.samples_bits : 0u;
+    return b < 32u ? b : 32u; // results are read as 32-bit values
+}
+// Queues a pipe query command for query name id (kPipeQueryBegin: GL_SAMPLES_PASSED, flags)
+bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t flags = 0u);
+// Internal passes (stencil image bit planes) are excluded from the active query
+void query_pause(bool pause);
 
 void set_err(GLenum e);
+// Pixel map lookups (GL 2.1 section 3.6.5): index maps wrap with mask size - 1, colour maps scale [0, 1]
+float pixel_map_index(GLenum map, int64_t index);
+float pixel_map_color(GLenum map, float c);
+size_t pixel_map_size(GLenum map);
 void color_material_apply();
 // Compiles a vertex-array draw of count elements into the open list; true when it must not execute now
 bool dl_compile_draw(GLenum mode, GLsizei count, const GLint* first, GLenum type, const uint8_t* indices);
@@ -600,6 +676,119 @@ void bitmap_exec(uint32_t w, uint32_t h, const float* orig_move, const uint8_t* 
 // GL_BITMAP data with the unpack pixel store state to one byte (0 / 1) per pixel, rows bottom-up
 void unpack_bitmap(uint32_t w, uint32_t h, const uint8_t* src, uint8_t* out);
 bool dl_record(const DlOp& op); // true when the call is only compiled into the open list
+
+// Compiled command: replay thunk, captured arguments and an optional copy of client data
+struct DlCall {
+    void (*run)(const DlCall*);
+    size_t data_off, data_bytes;
+    const void* data() const { return data_bytes ? reinterpret_cast<const uint8_t*>(this) + data_off : nullptr; }
+};
+template <class F> struct DlCallOf : DlCall { F fn; };
+bool dl_record_call(DlCall* call); // takes ownership; true when the command is only compiled
+
+// Commands not allowed between Begin and End (GL 2.1 section 2.6.3); true when the caller returns
+inline bool begin_reject() {
+    if (!ctx().in_begin) return false;
+    set_err(GL_INVALID_OPERATION);
+    return true;
+}
+
+// Shared prologue of display-list commands (GL 2.1 section 5.4): records fn while a list is compiled,
+// runs it once unrecorded in GL_COMPILE_AND_EXECUTE, else rejects it between Begin and End.
+// fn takes the copy of data_bytes of client data (nullptr without data); true when the caller returns.
+template <class F> bool dl_compile_call(const void* data, size_t data_bytes, const F& fn) {
+    static_assert(__is_trivially_copyable(F), "captures must be plain values");
+    const size_t off = (sizeof(DlCallOf<F>) + 15u) & ~size_t{15u};
+    auto* c = static_cast<DlCallOf<F>*>(usr::malloc(off + (data ? data_bytes : 0u)));
+    if (c) {
+        c->run = [](const DlCall* p) { static_cast<const DlCallOf<F>*>(p)->fn(p->data()); };
+        c->data_off = off, c->data_bytes = data ? data_bytes : 0u;
+        __builtin_memcpy(static_cast<void*>(&c->fn), &fn, sizeof(F));
+        if (c->data_bytes) __builtin_memcpy(reinterpret_cast<uint8_t*>(c) + off, data, data_bytes);
+    }
+    if (dl_record_call(c)) return true;
+    const uint32_t rec = ctx().rec_list_id;
+    ctx().rec_list_id = 0u;
+    fn(c ? c->data() : data);
+    ctx().rec_list_id = rec;
+    return true;
+}
+template <class F> bool gl_compile_data(const void* data, size_t data_bytes, const F& fn) {
+    return ctx().rec_list_id ? dl_compile_call(data, data_bytes, fn) : begin_reject();
+}
+// Commands allowed between Begin and End (vertex attributes) only compile
+template <class F> bool dl_compile_attr(const F& fn) {
+    return ctx().rec_list_id && dl_compile_call(nullptr, 0u, [fn](const void*) { fn(); });
+}
+template <class F> bool gl_compile(const F& fn) {
+    return gl_compile_data(nullptr, 0u, [fn](const void*) { fn(); });
+}
+
+// Unpack pixel store state; images compile with the state of compile time (GL 2.1 section 5.4)
+struct UnpackState {
+    uint32_t align, row_len, skip_px, skip_rows, img_height, skip_imgs;
+    bool lsb, swap;
+    static UnpackState save() {
+        const GlContext& g = ctx();
+        return {g.unpack_align, g.unpack_row_len, g.unpack_skip_px, g.unpack_skip_rows, g.unpack_img_height,
+                g.unpack_skip_imgs, g.unpack_lsb, g.unpack_swap};
+    }
+    void apply() const {
+        GlContext& g = ctx();
+        g.unpack_align = align, g.unpack_row_len = row_len, g.unpack_skip_px = skip_px, g.unpack_skip_rows = skip_rows;
+        g.unpack_img_height = img_height, g.unpack_skip_imgs = skip_imgs, g.unpack_lsb = lsb, g.unpack_swap = swap;
+    }
+};
+// glPushClientAttrib entry (GL 2.1 section 6.1.14, table 6.8 and the pixel store state of table 6.15)
+struct SavedClientAttrib {
+    GLbitfield      mask;
+    UnpackState     unpack;
+    uint32_t        pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
+    bool            pack_swap;
+    GlClientArrays  arrays;
+    GlTexCoordArray tex[kMaxTexUnits];
+    GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
+    uint32_t        client_tex_unit, bound_vbo, bound_ibo;
+};
+constexpr size_t kMaxClientAttribStack = 16; // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
+
+// Colour index image (integer types or GL_BITMAP) to tightly packed RGBA floats; false after an error
+bool index_image_rgba(GLsizei w, GLsizei h, GLsizei d, GLenum type, const void* pixels, DynArray<float>& out);
+// Runs fn with packed unpack state and pass-through pixel transfer, for images converted beforehand
+template <class F> void with_packed_transfer(const F& fn) {
+    GlContext& g = ctx();
+    const UnpackState st = UnpackState::save();
+    float scale[4], bias[4];
+    for (int i = 0; i < 4; ++i) scale[i] = g.px_scale[i], bias[i] = g.px_bias[i], g.px_scale[i] = 1.0f, g.px_bias[i] = 0.0f;
+    const bool map_c = g.map_color;
+    UnpackState{1u, 0u, 0u, 0u, 0u, 0u, false, false}.apply();
+    g.map_color = false;
+    fn();
+    st.apply();
+    for (int i = 0; i < 4; ++i) g.px_scale[i] = scale[i], g.px_bias[i] = bias[i];
+    g.map_color = map_c;
+}
+// Texture image of colour index data: converted to RGBA floats, then fn(rgba) uploads it
+template <class F> void index_tex_image(GLsizei w, GLsizei h, GLsizei d, GLenum type, const void* pixels, const F& fn) {
+    DynArray<float> rgba{};
+    if (!index_image_rgba(w, h, d, type, pixels, rgba)) return;
+    with_packed_transfer([&] { fn(pixels ? static_cast<const void*>(rgba.data) : nullptr); });
+    rgba.release();
+}
+
+// Client bytes an image of format/type spans from its pointer under the unpack state; d = 0 for 1D/2D
+size_t unpack_bytes(GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
+template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type,
+                                         const F& fn) {
+    if (!ctx().rec_list_id) return begin_reject();
+    const UnpackState st = UnpackState::save();
+    return gl_compile_data(pixels, unpack_bytes(w, h, d, format, type), [st, fn](const void* px) {
+        const UnpackState prev = UnpackState::save();
+        st.apply();
+        fn(px);
+        prev.apply();
+    });
+}
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out);
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes);
 void flush_cs();
@@ -609,12 +798,26 @@ void flush_tris();
 const Mat4& get_mvp();
 Mat4 mat_inverse(const Mat4& a);
 
-// Window colour buffer selected by a GL_FRONT / GL_BACK draw or read buffer
+// Window colour buffer read by a read buffer: GL_FRONT and GL_LEFT name the front left buffer (GL 2.1 4.3.2)
 inline uint32_t window_bo(const GlContext& g, GLenum buf) {
-    const bool front = buf == GL_FRONT || buf == GL_FRONT_LEFT;
+    const bool front = buf == GL_FRONT || buf == GL_FRONT_LEFT || buf == GL_LEFT;
     return g.double_buf && front ? g.bo[g.cur_buf ^ 1u] : g.bo[g.cur_buf];
 }
-inline uint32_t active_color_bo(const GlContext& g) { return g.bound_fbo ? g.dfb.target : window_bo(g, g.draw_buffer); }
+// Window colour buffers written by a draw buffer (GL 2.1 table 4.4); returns their count
+inline uint32_t window_draw_bos(const GlContext& g, GLenum buf, uint32_t out[2]) {
+    if (buf == GL_NONE) return 0;
+    const uint32_t front = g.double_buf ? g.bo[g.cur_buf ^ 1u] : g.bo[g.cur_buf], back = g.bo[g.cur_buf];
+    const bool both = buf == GL_FRONT_AND_BACK || buf == GL_LEFT;
+    out[0] = buf == GL_FRONT || buf == GL_FRONT_LEFT ? front : back;
+    if (!both || front == back) return 1;
+    out[1] = front;
+    return 2;
+}
+// First drawn window buffer, or the draw framebuffer's colour target
+inline uint32_t active_color_bo(const GlContext& g) {
+    uint32_t b[2] = {};
+    return g.bound_fbo ? g.dfb.target : window_draw_bos(g, g.draw_buffer, b) ? b[0] : g.bo[g.cur_buf];
+}
 inline uint32_t active_fb_width(const GlContext& g) { return g.bound_fbo ? g.dfb.width : g.width; }
 inline uint32_t active_fb_height(const GlContext& g) { return g.bound_fbo ? g.dfb.height : g.height; }
 inline uint32_t active_zs_bo(const GlContext& g) { return g.bound_fbo ? g.dfb.zs : g.z_bo; }
@@ -642,6 +845,8 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store = true,
                     uint32_t z = 0, uint32_t d = 1);
 void glsl_tex_delete(GlTexture& t);
+// Mip image (of a cube face) stored apart from the mip chain: its one-level pipe texture and size, 0 for none
+uint32_t glsl_tex_stored(const GlTexture& t, uint32_t level, uint32_t face, uint32_t& w, uint32_t& h, uint32_t& d);
 void tex_pipe_refresh(GlTexture& t);
 void tex_gen_mips(GlTexture& t);
 bool tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalformat, GLsizei width, GLsizei height,
@@ -672,7 +877,7 @@ uint32_t fb_read_zs(const GlContext& g);
 bool fb_read_alpha(const GlContext& g);
 void tex_resolve(GlTexture& t);
 void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
-                    GLenum type, uint8_t* dst, size_t stride, size_t bpp);
+                    GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored = 0);
 void tex_changed(GlTexture& t);
 void tex_detach(uint32_t name);
 void fb_release_all();

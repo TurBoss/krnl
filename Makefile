@@ -458,14 +458,14 @@ $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
-$(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc include/usr/usr.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h
+$(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
 $(USER_LIB): $(LIBUSR_OBJS)
 	$(AR) rcs $@ $(LIBUSR_OBJS)
 
-$(USER_DIR)/libc.o: user/libc/libc.cc user/libc/fltconv.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h
+$(USER_DIR)/libc.o: user/libc/libc.cc user/common/tlsf.h user/libc/fltconv.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 

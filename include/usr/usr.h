@@ -15,9 +15,11 @@ namespace usr {
 // Initialize the dynamic user-space heap allocator (backed by OpCode::kMap); later calls are no-ops.
 void init_heap(abi::IoRing* ring);
 
-// Freestanding 16-byte-aligned dynamic allocator with free-list coalescing.
-void* malloc(size_t size);
-void  free(void* ptr);
+// Freestanding 16-byte-aligned allocator, O(1) per call (two-level segregated fit).
+void*  malloc(size_t size);
+void   free(void* ptr);
+void*  realloc(void* ptr, size_t size);
+size_t usable_size(const void* ptr);
 
 // String utilities.
 size_t str_len(const char* s);

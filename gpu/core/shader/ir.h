@@ -96,6 +96,7 @@ const OpInfo& op_info(Op op);
 // TXS s0.x = i32 lod, result = i32 (width, height, depth/layers, levels).
 enum class TexTarget : uint8_t {
     k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kShadow1D, kShadow2D, kShadowCube, kShadow2DArray,
+    kShadowRect,
 };
 enum class TexRet : uint8_t { kFloat, kInt, kUint };
 

@@ -43,7 +43,7 @@ TexShape shape(S::TexTarget t) {
     case S::TexTarget::k2DArray: return {3, 2, false, true};
     case S::TexTarget::kCubeArray: return {4, 3, false, true};
     case S::TexTarget::kShadow1D: return {1, 1, true, false};
-    case S::TexTarget::kShadow2D: return {2, 2, true, false};
+    case S::TexTarget::kShadow2D: case S::TexTarget::kShadowRect: return {2, 2, true, false};
     case S::TexTarget::kShadowCube: return {3, 3, true, false};
     case S::TexTarget::kShadow2DArray: return {3, 2, true, true};
     }
@@ -365,7 +365,7 @@ void Isel::tex(const S::Inst& x) {
             ref = t;
         }
     }
-    if (x.target == S::TexTarget::kRect && !txf && !txs) {
+    if ((x.target == S::TexTarget::kRect || x.target == S::TexTarget::kShadowRect) && !txf && !txs) {
         // unnormalized coordinates: divide by the level 0 size
         msg_mov(0, imm(0, Type::kUD));
         send(kSfidSampler, msg_desc(1, 4, false) | sampler_desc(bti, x.unit, kResinfo), 0, false);

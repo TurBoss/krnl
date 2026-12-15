@@ -409,6 +409,8 @@ typedef ptrdiff_t GLsizeiptr;
 
 // Context lifecycle (krnl /dev/dri/card0 bridge)
 GLboolean   glCreateContextWithBuffering(GLboolean double_buffer);
+// Window of width x height pixels at the top left of the screen; 0 takes the screen size
+GLboolean   glCreateWindowContext(GLboolean double_buffer, GLsizei width, GLsizei height);
 uint32_t    glGetSubmissionCount(void); // Successful DRM command streams since context creation
 #ifdef __cplusplus
 bool        glCreateContext(void);
@@ -681,6 +683,8 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_SAMPLER_CUBE                       0x8B60
 #define GL_SAMPLER_1D_SHADOW                  0x8B61
 #define GL_SAMPLER_2D_SHADOW                  0x8B62
+#define GL_SAMPLER_2D_RECT                    0x8B63
+#define GL_SAMPLER_2D_RECT_SHADOW             0x8B64
 #define GL_FLOAT_MAT2x3                       0x8B65
 #define GL_FLOAT_MAT2x4                       0x8B66
 #define GL_FLOAT_MAT3x2                       0x8B67
@@ -957,6 +961,15 @@ void   glClearAccum(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
 void   glPixelTransferi(GLenum pname, GLint param);
 void   glPixelTransferf(GLenum pname, GLfloat param);
 void   glPixelMapfv(GLenum map, GLsizei mapsize, const GLfloat* values);
+void   glPushClientAttrib(GLbitfield mask);
+void   glPopClientAttrib(void);
+void   glGetPointerv(GLenum pname, GLvoid** params);
+void   glInterleavedArrays(GLenum format, GLsizei stride, const GLvoid* pointer);
+void   glPixelMapuiv(GLenum map, GLsizei mapsize, const GLuint* values);
+void   glPixelMapusv(GLenum map, GLsizei mapsize, const GLushort* values);
+void   glGetPixelMapfv(GLenum map, GLfloat* values);
+void   glGetPixelMapuiv(GLenum map, GLuint* values);
+void   glGetPixelMapusv(GLenum map, GLushort* values);
 void   glFeedbackBuffer(GLsizei size, GLenum type, GLfloat* buffer);
 void   glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer);
 void   glIndexPointer(GLenum type, GLsizei stride, const GLvoid* pointer);
@@ -1365,6 +1378,15 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_TEXTURE_CUBE_MAP_NEGATIVE_Z          0x851Au
 #define GL_PROXY_TEXTURE_CUBE_MAP               0x851Bu
 #define GL_MAX_CUBE_MAP_TEXTURE_SIZE            0x851Cu
+// ARB_texture_rectangle
+#define GL_TEXTURE_RECTANGLE                    0x84F5u
+#define GL_TEXTURE_BINDING_RECTANGLE            0x84F6u
+#define GL_PROXY_TEXTURE_RECTANGLE              0x84F7u
+#define GL_MAX_RECTANGLE_TEXTURE_SIZE           0x84F8u
+#define GL_TEXTURE_RECTANGLE_ARB                GL_TEXTURE_RECTANGLE
+#define GL_TEXTURE_BINDING_RECTANGLE_ARB        GL_TEXTURE_BINDING_RECTANGLE
+#define GL_PROXY_TEXTURE_RECTANGLE_ARB          GL_PROXY_TEXTURE_RECTANGLE
+#define GL_MAX_RECTANGLE_TEXTURE_SIZE_ARB       GL_MAX_RECTANGLE_TEXTURE_SIZE
 #define GL_COMPRESSED_RGB                       0x84EDu
 #define GL_COMPRESSED_RGBA                      0x84EEu
 #define GL_TEXTURE_COMPRESSION_HINT             0x84EFu
