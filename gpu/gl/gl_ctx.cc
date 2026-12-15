@@ -1797,6 +1797,8 @@ void glPixelStorei(GLenum pname, GLint param) {
         g.pack_skip_rows = static_cast<uint32_t>(param);
     } else if (pname == GL_UNPACK_LSB_FIRST) {
         g.unpack_lsb = param != 0;
+    } else if (pname == GL_UNPACK_SWAP_BYTES || pname == GL_PACK_SWAP_BYTES) {
+        (pname == GL_UNPACK_SWAP_BYTES ? g.unpack_swap : g.pack_swap) = param != 0;
     } else if (pname == GL_UNPACK_IMAGE_HEIGHT || pname == GL_UNPACK_SKIP_IMAGES) {
         if (param < 0) { set_err(GL_INVALID_VALUE); return; }
         (pname == GL_UNPACK_IMAGE_HEIGHT ? g.unpack_img_height : g.unpack_skip_imgs) = static_cast<uint32_t>(param);
@@ -2081,6 +2083,8 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_ZOOM_X:          p[0] = g.zoom_x; return 1;
     case GL_ZOOM_Y:          p[0] = g.zoom_y; return 1;
     case GL_UNPACK_LSB_FIRST: p[0] = g.unpack_lsb ? 1.0f : 0.0f; return 1;
+    case GL_UNPACK_SWAP_BYTES: p[0] = g.unpack_swap ? 1.0f : 0.0f; return 1;
+    case GL_PACK_SWAP_BYTES: p[0] = g.pack_swap ? 1.0f : 0.0f; return 1;
     case GL_FOG_START:       return put(&g.fog_start, 1);
     case GL_FOG_END:         return put(&g.fog_end, 1);
     case GL_FOG_DENSITY:     return put(&g.fog_density, 1);

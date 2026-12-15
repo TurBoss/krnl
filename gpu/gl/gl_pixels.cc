@@ -107,6 +107,21 @@ void store_index(GLenum type, uint8_t* p, uint32_t s) {
     default: break;
     }
 }
+// Reverses the bytes of each elem-sized element in place (GL_*_SWAP_BYTES, GL 2.1 sections 3.6.4 and 4.3.2)
+void swap_elems(uint8_t* p, size_t bytes, uint32_t elem) {
+    for (size_t e = 0; elem > 1u && e + elem <= bytes; e += elem)
+        for (uint32_t i = 0; i < elem / 2u; ++i) {
+            const uint8_t t = p[e + i];
+            p[e + i] = p[e + elem - 1u - i], p[e + elem - 1u - i] = t;
+        }
+}
+
+// Element size the swap applies to: the whole pixel for packed types, else one component
+uint32_t swap_elem(GLenum type) {
+    const Packed* pk = packed(type);
+    return pk ? pk->bytes : type_bytes(type);
+}
+
 uint32_t to8(float v) { return static_cast<uint32_t>(clamp01(v) * 255.0f + 0.5f); }
 
 } // namespace
@@ -134,6 +149,11 @@ size_t px_bytes(GLenum format, GLenum type) {
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     const auto* p = static_cast<const uint8_t*>(src);
     const uint32_t n = format_comps(format);
+    uint8_t sw[16];
+    if (ctx().unpack_swap && swap_elem(type) > 1u) {
+        const size_t nb = px_bytes(format, type);
+        __builtin_memcpy(sw, p, nb), swap_elems(sw, nb, swap_elem(type)), p = sw;
+    }
     float c[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     if (const Packed* pk = packed(type)) {
         uint32_t v = pk->bytes == 1 ? p[0] : pk->bytes == 2 ? load<uint16_t>(p) : load<uint32_t>(p);
@@ -176,6 +196,7 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst) {
         int64_t s = static_cast<int64_t>(v[0]);
         s = g.index_shift >= 0 ? s << g.index_shift : s >> -g.index_shift;
         store_index(type, p, static_cast<uint32_t>(s + g.index_offset));
+        if (g.pack_swap) swap_elems(p, type_bytes(type), type_bytes(type));
         return;
     }
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -212,9 +233,10 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst) {
         if (pk->bytes == 1) p[0] = static_cast<uint8_t>(w);
         else if (pk->bytes == 2) store(p, static_cast<uint16_t>(w));
         else store(p, w);
-        return;
+    } else {
+        for (uint32_t i = 0; i < n; ++i) store_component(type, p, i, c[i]);
     }
-    for (uint32_t i = 0; i < n; ++i) store_component(type, p, i, c[i]);
+    if (g.pack_swap) swap_elems(p, px_bytes(format, type), swap_elem(type));
 }
 
 // Base internal format of a texture internalformat (GL 2.1 tables 3.15 - 3.17), GL_NONE if unknown.
@@ -268,6 +290,9 @@ uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool
 // Stencil index of one pixel as an integer (section 3.6.4); floats are truncated.
 uint32_t px_index(GLenum type, const void* src) {
     const auto* p = static_cast<const uint8_t*>(src);
+    uint8_t sw[4];
+    if (ctx().unpack_swap && type_bytes(type) > 1u)
+        __builtin_memcpy(sw, p, type_bytes(type)), swap_elems(sw, type_bytes(type), type_bytes(type)), p = sw;
     switch (type) {
     case GL_UNSIGNED_BYTE:  return p[0];
     case GL_BYTE:           return static_cast<uint32_t>(static_cast<int8_t>(p[0]));
