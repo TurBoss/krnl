@@ -268,11 +268,24 @@ struct ShmCache {
     }
 };
 
+// A server-answered open returns kErrAgain until reissued after the reply (or a full queue drains).
 inline int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
-    return ring_call(ring, make_sqe(abi::OpCode::kOpen, 0,
-                                    reinterpret_cast<uintptr_t>(path),
-                                    static_cast<uint32_t>(cstr_len(path)),
-                                    flags, 1));
+    const abi::Sqe sqe = make_sqe(abi::OpCode::kOpen, 0, reinterpret_cast<uintptr_t>(path),
+                                  static_cast<uint32_t>(cstr_len(path)), flags, 1);
+    int32_t r = ring_call(ring, sqe);
+    for (uint32_t i = 0; r == abi::kErrAgain; ++i) {
+        if (i) (void)ring_call(ring, make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0)); // the reply is usually ready
+        r = ring_call(ring, sqe);
+    }
+    return r;
+}
+
+// Swaps a probed device fd for an exclusive claim, as a mounted filesystem: blk-srv then refuses mkfs and other
+// exclusive opens of overlapping disks and partitions. Returns the new fd, or an error with probe_fd still open.
+inline int32_t claim_device(abi::IoRing& ring, const char* path, uint32_t flags, int32_t probe_fd) {
+    const int32_t fd = p9_open(ring, path, flags | abi::kOpenExclusive);
+    if (fd >= 0) ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(probe_fd), 0, 0, 0, 1));
+    return fd;
 }
 
 inline int32_t p9_read(abi::IoRing& ring, int32_t fd, void* buf, size_t len) {

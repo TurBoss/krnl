@@ -332,6 +332,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (fd < 0) continue;
         if (!fs.probe_and_mount(fd)) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 102));
+        } else if (const int32_t ex = usr::claim_device(ring, kCandidates[i], abi::kOpenRead, fd); ex >= 0) {
+            fs.blk_fd = ex;
+        } else { // held exclusively elsewhere (mkfs)
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 102));
+            fs.mounted = false;
         }
     }
 

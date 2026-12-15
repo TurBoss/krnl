@@ -353,7 +353,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         "/dev/blk0",
     };
     for (const char* dev : kDevs) {
-        if (probe_hfs_dev(ring, dev)) break;
+        if (!probe_hfs_dev(ring, dev)) continue;
+        if (const int32_t ex = usr::claim_device(ring, dev, abi::kOpenRead, g_hfs.blk_fd); ex >= 0) {
+            g_hfs.blk_fd = ex;
+            break;
+        }
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(g_hfs.blk_fd), 0, 0, 0, 121)); // held exclusively (mkfs)
+        g_hfs.blk_fd = -1;
     }
 
     static constexpr char kMount[] = "/hfs";

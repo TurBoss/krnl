@@ -894,6 +894,7 @@ struct ServiceEndpoint {
     bool is_prefix;
     bool supports_batch;
     bool terminal;
+    bool open_notify; // exact-path server that tracks opens (kServeOpenNotify)
     uint32_t remote_cpu;
     char path[32];
     size_t path_len;
@@ -1618,6 +1619,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
             g_services[i].is_prefix = (sqe.op_flags & abi::kServePrefix) != 0;
             g_services[i].supports_batch = (sqe.op_flags & abi::kServeBatch) != 0;
             g_services[i].terminal = (sqe.op_flags & abi::kServeTerminal) != 0;
+            g_services[i].open_notify = !g_services[i].is_prefix && (sqe.op_flags & abi::kServeOpenNotify) != 0;
             g_services[i].active = true;
             return static_cast<int32_t>(i);
         }
@@ -1943,6 +1945,43 @@ bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& o
 
 Task* find_task_by_id(uint32_t id);
 
+// Queues kOpen for sub on a service and blocks the task until its reply (fid or error).
+int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len, const abi::Sqe& sqe,
+                     bool* should_resched) {
+    ServiceEndpoint& svc = g_services[svc_idx];
+    if (svc.tail - svc.head >= kServiceQueueCap) {
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+    abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
+    msg = abi::IpcMsg{};
+    msg.req_id = g_next_req_id++;
+    msg.client_id = t->id;
+    msg.client_uid = t->uid;
+    msg.client_gid = t->gid;
+    msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
+    msg.file_offset = sqe.op_flags;
+    msg.fid = 0;
+    if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
+        return abi::kErrNoMem;
+    }
+    ++svc.tail;
+    wake_service_waiters(svc_idx);
+    t->state = TaskState::kBlocked;
+    t->blocked_svc_idx = -1;
+    t->blocked_req_id = msg.req_id;
+    t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
+    t->blocked_needs_reply = true;
+    t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
+    note_timer_deadline(t->blocked_deadline_ticks);
+    t->pending_ipc_done = false;
+    t->pending_ipc_svc = static_cast<uint8_t>(svc_idx);
+    t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kOpen);
+    t->pending_open_flags = sqe.op_flags;
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
         release_pending_path_shm(t);
@@ -1972,6 +2011,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             str_eq(resolved, resolved_len, g_services[i].path)) {
             if ((sqe.op_flags & (abi::kOpenCreate | abi::kOpenExclusive)) ==
                 (abi::kOpenCreate | abi::kOpenExclusive)) return abi::kErrExists;
+            if (g_services[i].open_notify) return forward_open(t, static_cast<uint32_t>(i), ".", 1, sqe, should_resched);
             return alloc_fd(t, FdKind::kService, static_cast<uint8_t>(i), sqe.op_flags);
         }
     }
@@ -1989,41 +2029,10 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
     }
     if (best_svc >= 0) {
-        ServiceEndpoint& svc = g_services[best_svc];
-        if (svc.tail - svc.head >= kServiceQueueCap) {
-            *should_resched = true;
-            return abi::kErrAgain;
-        }
         const bool is_root = (resolved_len == best_len);
         const char* sub = is_root ? "." : (resolved + best_len + 1);
         const size_t sub_len = is_root ? 1u : (resolved_len - best_len - 1);
-        abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
-        msg = abi::IpcMsg{};
-        msg.req_id = g_next_req_id++;
-        msg.client_id = t->id;
-        msg.client_uid = t->uid;
-        msg.client_gid = t->gid;
-        msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
-        msg.file_offset = sqe.op_flags;
-        msg.fid = 0;
-        if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
-            return abi::kErrNoMem;
-        }
-        ++svc.tail;
-        wake_service_waiters(static_cast<uint32_t>(best_svc));
-        t->state = TaskState::kBlocked;
-        t->blocked_svc_idx = -1;
-        t->blocked_req_id = msg.req_id;
-        t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
-        t->blocked_needs_reply = true;
-        t->blocked_deadline_ticks = g_timer_ticks + kIpcReplyTimeoutTicks;
-        note_timer_deadline(t->blocked_deadline_ticks);
-        t->pending_ipc_done = false;
-        t->pending_ipc_svc = static_cast<uint8_t>(best_svc);
-        t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kOpen);
-        t->pending_open_flags = sqe.op_flags;
-        *should_resched = true;
-        return abi::kErrAgain;
+        return forward_open(t, static_cast<uint32_t>(best_svc), sub, sub_len, sqe, should_resched);
     }
 
     if (str_eq(resolved, resolved_len, "/dev/ticks")) {
@@ -3775,10 +3784,11 @@ void notify_service_close(Task& t, size_t fd_idx) {
     const FdEntry& fd = t.fds[fd_idx];
     if (fd.service_idx >= kMaxServices || !g_services[fd.service_idx].active) return;
     ServiceEndpoint& svc = g_services[fd.service_idx];
-    if (svc.is_prefix && fd.server_fid == 0) return;
+    const bool per_open = svc.is_prefix || svc.open_notify; // fids shared across tasks (fork, dup)
+    if (per_open && fd.server_fid == 0) return;
     for (size_t ti = 0; ti < g_task_count; ++ti) {
         const Task& o = g_tasks[ti];
-        if (o.state == TaskState::kUnused || (!svc.is_prefix && &o != &t)) continue;
+        if (o.state == TaskState::kUnused || (!per_open && &o != &t)) continue;
         for (size_t fi = 0; fi < kMaxFds; ++fi) {
             if (&o == &t && fi == fd_idx) continue;
             const FdEntry& e = o.fds[fi];

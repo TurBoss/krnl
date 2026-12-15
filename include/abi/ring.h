@@ -86,6 +86,7 @@ enum ServeFlags : uint32_t {
     kServePrefix   = 1u, // serves every path below the registered one
     kServeBatch    = 2u, // accepts linked request batches
     kServeTerminal = 4u, // answers kIsatty for its descriptors
+    kServeOpenNotify = 8u, // exact path: receives kOpen (file_offset = op_flags), replies fid or error
 };
 
 enum ProtFlags : uint32_t {
@@ -255,6 +256,7 @@ enum ErrCode : int32_t {
     kErrExists   = -9,
     kErrIo       = -10, // hardware access faulted
     kErrTooBig   = -11, // argument list/environment exceeds the kernel's ARG_MAX budget (E2BIG)
+    kErrBusy     = -16, // resource held by another client (EBUSY), e.g. exclusive device open
     kErrTimedOut = -110,
 };
 

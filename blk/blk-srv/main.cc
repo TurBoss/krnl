@@ -6,6 +6,7 @@
 #include "common/lru_cache.h"
 #include "common/ring_client.h"
 #include "drivers/blk_drv.h"
+#include "usr/usr.h"
 
 namespace {
 
@@ -99,11 +100,61 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     return reinterpret_cast<char*>(g_shm_va[shm_id]);
 }
 
+// Open sector ranges per disk: exclusive holders (mounted filesystems, mkfs) exclude each other on overlapping
+// disks and partitions, like Linux O_EXCL claims; plain opens (readers, dd) never conflict.
+class OpenTable {
+public:
+    struct Open {
+        uint32_t fid;
+        uint32_t disk;
+        uint64_t lo, hi; // sectors [lo, hi)
+        bool excl;
+    };
+
+    // fid (> 0) on success, kErrBusy on conflict
+    int32_t claim(uint32_t disk, uint64_t lo, uint64_t hi, bool excl) {
+        for (size_t i = 0; i < n_; ++i) {
+            const Open& o = v_[i];
+            if (excl && o.excl && o.disk == disk && o.lo < hi && lo < o.hi) return abi::kErrBusy;
+        }
+        if (n_ == cap_ && !grow()) return abi::kErrNoMem;
+        do next_ = (next_ + 1) & 0x7fffffffu; while (!next_ || find(next_) < n_);
+        v_[n_++] = Open{next_, disk, lo, hi, excl};
+        return static_cast<int32_t>(next_);
+    }
+
+    void release(uint32_t fid) {
+        const size_t i = find(fid);
+        if (i < n_) v_[i] = v_[--n_];
+    }
+
+private:
+    size_t find(uint32_t fid) const {
+        size_t i = 0;
+        while (i < n_ && v_[i].fid != fid) ++i;
+        return i;
+    }
+    bool grow() {
+        const size_t cap = cap_ ? cap_ * 2 : 16;
+        auto* nv = static_cast<Open*>(usr::malloc(cap * sizeof(Open)));
+        if (!nv) return false;
+        for (size_t i = 0; i < n_; ++i) nv[i] = v_[i];
+        usr::free(v_);
+        v_ = nv, cap_ = cap;
+        return true;
+    }
+
+    Open* v_ = nullptr;
+    size_t n_ = 0, cap_ = 0;
+    uint32_t next_ = 0;
+};
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring);
 
     blk::BlkDev* devs[2]{};
     const size_t dev_cnt = blk::probe_blk_all(ring, devs, 2, static_cast<uint32_t>(task_id));
@@ -126,14 +177,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     static constexpr char kDevPath[] = "/dev/blk0";
     const int32_t ep_disk = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kDevPath),
-                                                               sizeof(kDevPath) - 1, 0, 102));
+                                                               sizeof(kDevPath) - 1, abi::kServeOpenNotify, 102));
 
     int32_t ep_disk1 = -1;
     if (dev1) {
         static constexpr char kDev1Path[] = "/dev/blk1";
         ep_disk1 = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                       reinterpret_cast<uintptr_t>(kDev1Path),
-                                                      sizeof(kDev1Path) - 1, 0, 102));
+                                                      sizeof(kDev1Path) - 1, abi::kServeOpenNotify, 102));
     }
 
     static constexpr char kAlias[] = "/disk0";
@@ -180,7 +231,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         parts[idx].ep = usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kServe, 0,
             reinterpret_cast<uintptr_t>(kPartPaths[idx]),
-            usr::cstr_len(kPartPaths[idx]), 0, 103));
+            usr::cstr_len(kPartPaths[idx]), abi::kServeOpenNotify, 103));
     };
     if (dev) {
         char sec0[512]{};
@@ -491,6 +542,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         }
     };
 
+    OpenTable opens;
+    // Disk index and sector range of a disk or partition endpoint
+    auto ep_range = [&](int32_t ep, uint32_t& disk, uint64_t& lo, uint64_t& hi) {
+        disk = 0, lo = 0, hi = ~uint64_t{0};
+        if (ep == ep_disk) return true;
+        if (ep_disk1 >= 0 && ep == ep_disk1) return disk = 1, true;
+        for (size_t i = 0; i < kMaxParts; ++i)
+            if (parts[i].valid && ep == parts[i].ep) return lo = parts[i].start_lba, hi = lo + parts[i].sectors, true;
+        return false;
+    };
+
     abi::IpcMsg msg;
     bool has_reply = false;
     bool has_pending_msg = false;
@@ -508,7 +570,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         if (r > 0) {
             const int32_t cur_ep = static_cast<int32_t>(msg.reserved);
             int32_t reply_code = abi::kErrOk;
-            if (cur_ep == ep_ctl) {
+            uint32_t odisk;
+            uint64_t olo, ohi;
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose) && msg.fid) opens.release(msg.fid);
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
+                reply_code = ep_range(cur_ep, odisk, olo, ohi)
+                                 ? opens.claim(odisk, olo, ohi, (msg.file_offset & abi::kOpenExclusive) != 0)
+                                 : abi::kErrInval;
+            } else if (cur_ep == ep_ctl) {
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0 && msg.len > 0) {
                     char* dst = map_client_shm(ring, msg.shm_id);
                     if (dst && msg.shm_offset <= 262144u && msg.len <= 262144u - msg.shm_offset) {
