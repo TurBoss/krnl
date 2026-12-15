@@ -4,15 +4,16 @@
 
 #include "hal/hal.h"
 #include "abi/endian.h"
+#include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 
 extern "C" {
 extern char _trap_stack_top[];
 [[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
 
-// Per-aspace 8 KiB UltraSPARC TTE table (16 aspaces x 512 pages x 8 bytes = 64 KiB).
-// Accessed directly by hal_immu_miss / hal_dmmu_miss in trap.S via ASI 0x14!
-alignas(4096) uint64_t g_pt_tte[16][512];
+// Physical address of the loaded address space's TTE table (512 x 8 KiB pages), read
+// by hal_immu_miss / hal_dmmu_miss in trap.S via ASI 0x14; 0 when none is loaded.
+uint64_t g_cur_tte;
 }
 
 namespace {
@@ -29,9 +30,14 @@ constexpr uint64_t kUserVirtBase = 0x0000000010000000ULL;
 constexpr size_t   kUserVirtSize = 4u * 1024u * 1024u; // 4 MiB (512 x 8 KiB pages)
 constexpr size_t   kPageSize     = 8192u;
 constexpr size_t   kUserMaxPages = kUserVirtSize / kPageSize;
-constexpr size_t   kMaxAspaces   = 16;
+// AspaceIds double as 13-bit MMU contexts; context 0 is the kernel's.
+constexpr uint32_t kMaxContexts  = (1u << 13) - 1;
 
-bool            g_aspace_used[kMaxAspaces];
+// Kernel memory is identity-mapped, so a TTE table's address is also its physical address.
+struct AspaceRec {
+    uint64_t* tte;
+};
+hal::AspaceRegistry<AspaceRec> g_aspaces;
 hal::MemRegion  g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
@@ -144,7 +150,15 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame64*  g_current_task   = nullptr;
 hal::AspaceId g_current_aspace = 0;
 
-void register_callbacks(const hal::KernelCallbacks* cb) { g_callbacks = cb; }
+// The identity map cannot reach physical pages that alias the user window.
+uintptr_t phys_ptr(hal::PhysAddr pa) {
+    return (pa + kPageSize <= kUserVirtBase || pa >= kUserVirtBase + kUserVirtSize) ? static_cast<uintptr_t>(pa) : 0;
+}
+
+void register_callbacks(const hal::KernelCallbacks* cb) {
+    g_callbacks = cb;
+    g_aspaces.init(cb, phys_ptr, kMaxContexts);
+}
 bool irq_enable(hal::IrqId) { return true; }
 uint64_t rtc_read_epoch() { return 0; }
 
@@ -165,31 +179,50 @@ void demap_ctx(uint64_t ctx) {
 }
 
 hal::AspaceId aspace_create() {
-    for (hal::AspaceId id = 1; id < kMaxAspaces; ++id) {
-        if (!g_aspace_used[id]) {
-            g_aspace_used[id] = true;
-            for (size_t i = 0; i < kUserMaxPages; ++i) g_pt_tte[id][i] = 0;
-            demap_ctx(id);
-            return id;
-        }
+    const hal::AspaceId id = g_aspaces.alloc();
+    if (id == hal::kInvalidAspace) return id;
+    const hal::PhysAddr pa = g_callbacks && g_callbacks->alloc_pt_page ? g_callbacks->alloc_pt_page() : 0;
+    auto* tte = reinterpret_cast<uint64_t*>(pa ? phys_ptr(pa) : 0);
+    if (!tte) {
+        if (pa && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pa);
+        g_aspaces.release(id);
+        return hal::kInvalidAspace;
     }
-    return hal::kInvalidAspace;
+    for (size_t i = 0; i < kUserMaxPages; ++i) tte[i] = 0;
+    g_aspaces.get(id)->tte = tte;
+    demap_ctx(id);
+    return id;
+}
+
+void aspace_switch(hal::AspaceId aspace) {
+    const AspaceRec* r = g_aspaces.get(aspace);
+    g_current_aspace = r ? aspace : 0;
+    g_cur_tte = r ? reinterpret_cast<uintptr_t>(r->tte) : 0;
+    set_primary_ctx(g_current_aspace);
 }
 
 void aspace_destroy(hal::AspaceId id) {
-    if (id == 0 || id >= kMaxAspaces) return;
-    for (size_t i = 0; i < kUserMaxPages; ++i) g_pt_tte[id][i] = 0;
+    AspaceRec* r = g_aspaces.get(id);
+    if (!r) return;
+    if (g_current_aspace == id) aspace_switch(hal::kInvalidAspace);
     demap_ctx(id);
-    g_aspace_used[id] = false;
+    if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(reinterpret_cast<uintptr_t>(r->tte));
+    g_aspaces.release(id);
+}
+
+const uint64_t* current_tte() {
+    const AspaceRec* r = g_aspaces.get(g_current_aspace);
+    return r ? r->tte : nullptr;
 }
 
 // Reports a resident user page from the software TTE table the TLB miss handler loads.
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if (aspace == 0 || aspace >= kMaxAspaces) return false;
+    const AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return false;
     if ((va & 0x1FFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
     if (pg >= kUserMaxPages) return false;
-    const uint64_t tte = g_pt_tte[aspace][pg];
+    const uint64_t tte = r->tte[pg];
     if ((tte & (1ULL << 63)) == 0) return false;
     if (out_pa) *out_pa = static_cast<hal::PhysAddr>(tte & 0x1FFFFFFFE000ULL);
     if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((tte & (1ULL << 1)) ? hal::kMapWrite : 0u);
@@ -197,20 +230,21 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if (aspace == 0 || aspace >= kMaxAspaces) return false;
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
     if (pg >= kUserMaxPages) return false;
 
     if (flags == 0) {
-        g_pt_tte[aspace][pg] = 0;
+        r->tte[pg] = 0;
     } else {
         // UltraSPARC 8 KiB TTE: V(63) | PA[40:13] | CV(5) | CP(4) | E(3 for device) | W(1)
         uint64_t tte = (1ULL << 63) | (pa & ~0x1FFFULL);
         if ((flags & hal::kMapDevice) != 0) tte |= (1ULL << 3); // Side-effect, non-cacheable
         else                                tte |= (1ULL << 5) | (1ULL << 4); // CV | CP
         if ((flags & hal::kMapWrite) != 0)  tte |= (1ULL << 1); // W
-        g_pt_tte[aspace][pg] = tte;
+        r->tte[pg] = tte;
     }
 
     // Demap this page in Primary Context (if active or switch briefly)
@@ -224,11 +258,6 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         : : "r"(demap_va) : "memory");
     set_primary_ctx(saved);
     return true;
-}
-
-void aspace_switch(hal::AspaceId aspace) {
-    g_current_aspace = aspace;
-    set_primary_ctx(aspace);
 }
 
 void phys_write(hal::PhysAddr dst, const void* src, size_t len) {
@@ -247,7 +276,8 @@ void phys_zero(hal::PhysAddr dst, size_t len) {
 
 bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
     if (len == 0) return true;
-    if (g_current_aspace == 0 || g_current_aspace >= kMaxAspaces) return false;
+    const uint64_t* table = current_tte();
+    if (!table) return false;
     if (src_va < kUserVirtBase || src_va >= kUserVirtBase + kUserVirtSize ||
         len > (kUserVirtBase + kUserVirtSize) - src_va) {
         return false;
@@ -258,7 +288,7 @@ bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
         const uint64_t va = src_va + done;
         const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
         const size_t off = static_cast<size_t>(va & 0x1FFFULL);
-        const uint64_t tte = g_pt_tte[g_current_aspace][pg];
+        const uint64_t tte = table[pg];
         if ((tte & (1ULL << 63)) == 0) return false;
         const uint64_t pa = tte & 0x000001FFFFFFE000ULL;
         size_t chunk = kPageSize - off;
@@ -272,7 +302,8 @@ bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
 
 bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     if (len == 0) return true;
-    if (g_current_aspace == 0 || g_current_aspace >= kMaxAspaces) return false;
+    const uint64_t* table = current_tte();
+    if (!table) return false;
     if (dst_va < kUserVirtBase || dst_va >= kUserVirtBase + kUserVirtSize ||
         len > (kUserVirtBase + kUserVirtSize) - dst_va) {
         return false;
@@ -283,7 +314,7 @@ bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
         const uint64_t va = dst_va + done;
         const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
         const size_t off = static_cast<size_t>(va & 0x1FFFULL);
-        const uint64_t tte = g_pt_tte[g_current_aspace][pg];
+        const uint64_t tte = table[pg];
         if ((tte & ((1ULL << 63) | (1ULL << 1))) != ((1ULL << 63) | (1ULL << 1))) return false; // V | W
         const uint64_t pa = tte & 0x000001FFFFFFE000ULL;
         size_t chunk = kPageSize - off;
