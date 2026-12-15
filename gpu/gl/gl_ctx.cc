@@ -2716,24 +2716,34 @@ void glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params) {
     if (params && get_tex_gen(coord, pname, v, n))
         for (uint32_t i = 0; i < n; ++i) params[i] = v[i];
 }
+// Pixel format a copied image is specified with: depth images copy the depth (and stencil) buffer, which the
+// read framebuffer must have (GL 2.1 section 3.8.2)
+static bool copy_image_format(GLenum internalformat, GLenum& format, GLenum& type) {
+    const GLenum b = base_internal_format(static_cast<GLint>(internalformat));
+    format = depth_base(b) ? b : GL_RGBA;
+    type = b == GL_DEPTH_STENCIL ? GL_UNSIGNED_INT_24_8 : b == GL_DEPTH_COMPONENT ? GL_FLOAT : GL_UNSIGNED_BYTE;
+    if (depth_base(b) && !read_has_depth(ctx())) return set_err(GL_INVALID_OPERATION), false;
+    return true;
+}
+
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                       GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
     if (gl_compile([=] { glCopyTexImage2D(target, level, internalformat, x, y, width, height, border); })) return;
     uint32_t pk, pface;
     if (target != GL_TEXTURE_2D && !pipe2d_target(target, pk, pface)) return set_err(GL_INVALID_ENUM);
     if (internalformat >= 1u && internalformat <= 4u) return set_err(GL_INVALID_ENUM); // GL 1.1 section 3.8
+    GLenum format, type;
+    if (!copy_image_format(internalformat, format, type)) return;
     if (border == 1) x += 1, y += 1, width -= 2, height -= 2, border = 0; // stripped as in tex_image_12
     if (target != GL_TEXTURE_2D) {
         const void* none = nullptr;
         const UnpackSource no_pbo(GL_RGBA, GL_UNSIGNED_BYTE, 0, 0, 0, none, false);
         const GLenum prev = ctx().last_error;
-        glTexImage2D(target, level, static_cast<GLint>(internalformat), width, height, border, GL_RGBA,
-                     GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(target, level, static_cast<GLint>(internalformat), width, height, border, format, type, nullptr);
         if (ctx().last_error == prev) glCopyTexSubImage2D(target, level, 0, 0, x, y, width, height);
         return;
     }
-    tex_image_12(target, level, static_cast<GLint>(internalformat), width, height, border, GL_RGBA, GL_UNSIGNED_BYTE,
-                 nullptr);
+    tex_image_12(target, level, static_cast<GLint>(internalformat), width, height, border, format, type, nullptr);
     copy_tex_sub_12(target, level, 0, 0, x, y, width, height);
 }
 void glCopyTexImage1D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width,
@@ -2741,8 +2751,10 @@ void glCopyTexImage1D(GLenum target, GLint level, GLenum internalformat, GLint x
     if (gl_compile([=] { glCopyTexImage1D(target, level, internalformat, x, y, width, border); })) return;
     if (target != GL_TEXTURE_1D) return set_err(GL_INVALID_ENUM);
     if (internalformat >= 1u && internalformat <= 4u) return set_err(GL_INVALID_ENUM); // GL 1.1 section 3.8
+    GLenum format, type;
+    if (!copy_image_format(internalformat, format, type)) return;
     if (border == 1) x += 1, width -= 2, border = 0; // stripped as in tex_image_12
-    tex_image_12(target, level, static_cast<GLint>(internalformat), width, 1, border, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    tex_image_12(target, level, static_cast<GLint>(internalformat), width, 1, border, format, type, nullptr);
     copy_tex_sub_12(target, level, 0, 0, x, y, width, 1);
 }
 void glCopyTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLint x, GLint y, GLsizei width) {
@@ -4019,16 +4031,47 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
                          GLsizei width, GLsizei height) {
     if (!fb_read_ok() || !width || !height) return;
     GlContext& g = ctx();
-    const uint32_t col_bo = fb_read_color(g);
-    if (!col_bo) return set_err(GL_INVALID_OPERATION);
+    // Depth images copy the depth buffer, packed depth/stencil images the stencil too
+    const bool depth = depth_base(t.base_fmt);
+    const uint32_t src = depth ? (read_has_depth(g) ? fb_read_zs(g) : 0u) : fb_read_color(g);
+    if (!src) return set_err(GL_INVALID_OPERATION);
+    const uint32_t mask = !depth ? abi::kPipeBlitColor
+                        : abi::kPipeBlitDepth | (t.base_fmt == GL_DEPTH_STENCIL && read_has_stencil(g)
+                                                     ? abi::kPipeBlitStencil : 0u);
     flush_tris();
     const uint32_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u;
     const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
     const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
     const int32_t s[4] = {x, fb_h - y, x + width, fb_h - (y + height)};
     const uint32_t clip[4] = {0u, 0u, lw, lh};
-    glsl_blit(t.pipe_handle, l, col_bo, 0u, d, s, clip, abi::kPipeBlitColor, false, layer);
+    glsl_blit(t.pipe_handle, l, src, 0u, d, s, clip, mask, false, layer);
     g.state_dirty = true;
+    tex_changed(t);
+}
+
+// Depth images of 1D and 2D textures: levels of the pipe chain on the GPU, images kept apart through a depth read
+static void copy_depth_12(GlTexture& t, uint32_t l, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
+                          GLsizei height) {
+    GlContext& g = ctx();
+    if (!g.glsl) return;
+    if (!read_has_depth(g)) return set_err(GL_INVALID_OPERATION);
+    const int64_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u;
+    if (int64_t{xoffset} + width > lw || int64_t{yoffset} + height > lh) return set_err(GL_INVALID_VALUE);
+    if (t.pipe_handle && l < t.pipe_levels && (t.pipe_defined >> l & 1u)) {
+        copy_to_pipe(t, l, 0u, xoffset, yoffset, x, y, width, height);
+        if (l == 0 && t.auto_mips) tex_gen_mips(t);
+        return;
+    }
+    const bool ds = t.base_fmt == GL_DEPTH_STENCIL && read_has_stencil(g);
+    const GLenum format = ds ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT, type = ds ? GL_UNSIGNED_INT_24_8 : GL_FLOAT;
+    gpu::Vec<uint8_t> buf;
+    if (!buf.resize(size_t(width) * size_t(height) * 4u)) return set_err(GL_OUT_OF_MEMORY);
+    const uint32_t pa = g.pack_align, pr = g.pack_row_len, px = g.pack_skip_px, py = g.pack_skip_rows;
+    g.pack_align = 1u, g.pack_row_len = 0u, g.pack_skip_px = 0u, g.pack_skip_rows = 0u;
+    read_pixels(x, y, width, height, format, type, buf.data());
+    g.pack_align = pa, g.pack_row_len = pr, g.pack_skip_px = px, g.pack_skip_rows = py;
+    glsl_tex_image(t, l, static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset), static_cast<uint32_t>(width),
+                   static_cast<uint32_t>(height), static_cast<uint32_t>(width), format, type, buf.data(), false, false);
     tex_changed(t);
 }
 
@@ -5271,6 +5314,8 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
     if (!tp || tp->gem_handle == 0u || !fb_read_ok()) return;
     flush_tris();
     tex_resolve(*tp);
+    if (depth_base(tp->base_fmt)) return copy_depth_12(*tp, static_cast<uint32_t>(level), xoffset, yoffset, x, y,
+                                                       width, height);
 
     // Level 0 copies stay on the GPU: the read framebuffer rect goes straight into the texture BO.
     const uint32_t fb_w = fb_read_width(g), fb_h = fb_read_height(g);

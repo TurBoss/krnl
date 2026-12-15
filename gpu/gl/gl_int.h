@@ -875,6 +875,10 @@ inline uint32_t active_zs_bo(const GlContext& g) { return g.bound_fbo ? g.dfb.zs
 inline bool active_has_depth(const GlContext& g) { return g.bound_fbo ? g.dfb.depth : g.z_bo != 0u; }
 inline bool active_has_stencil(const GlContext& g) { return g.bound_fbo ? g.dfb.stencil : g.z_bo != 0u && g.z_is_24s8; }
 inline bool active_zs_24s8(const GlContext& g) { return g.bound_fbo ? g.dfb.zs_24s8 : g.z_is_24s8; }
+inline bool read_has_depth(const GlContext& g) { return g.read_fbo ? g.rfb.depth : g.z_bo != 0u; }
+inline bool read_has_stencil(const GlContext& g) {
+    return g.read_fbo ? g.rfb.stencil && g.rfb.zs_24s8 : g.z_bo != 0u && g.z_is_24s8;
+}
 
 inline uint8_t* cs_buf() {
     GlContext& g = ctx();
