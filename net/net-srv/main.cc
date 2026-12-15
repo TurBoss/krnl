@@ -391,6 +391,9 @@ struct NetStack {
     uint32_t dhcp_got_offer = 0;
     uint32_t dhcp_ack_rx = 0;
     uint32_t dhcp_u67_len = 0;
+    uint16_t dhcp_arx_len[8]{};
+    uint16_t dhcp_arx_et[8]{};
+    uint16_t dhcp_arx_sp[8]{};
     uint8_t gw_mac[6]    = {0, 0, 0, 0, 0, 0};
     bool    gw_ready     = false;
 
@@ -840,7 +843,18 @@ struct NetStack {
                     uint32_t rlen = 0, tok = 0;
                     for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                         bool matched = false;
-                        if (want_type == 5u) ++dhcp_ack_rx;
+                        if (want_type == 5u) {
+                            if (dhcp_ack_rx < 8u && f) {
+                                dhcp_arx_len[dhcp_ack_rx] = static_cast<uint16_t>(rlen);
+                                dhcp_arx_et[dhcp_ack_rx] = (rlen >= 14u)
+                                    ? static_cast<uint16_t>((f[12] << 8) | f[13]) : 0u;
+                                dhcp_arx_sp[dhcp_ack_rx] = (rlen >= 42u && f[12] == 0x08 && f[13] == 0x00 && f[23] == 17)
+                                    ? static_cast<uint16_t>((f[14u + ((f[14] & 0x0Fu) * 4u)] << 8) |
+                                                            f[14u + ((f[14] & 0x0Fu) * 4u) + 1u])
+                                    : ((rlen >= 24u && f[12] == 0x08 && f[13] == 0x00) ? f[23] : 0u);
+                            }
+                            ++dhcp_ack_rx;
+                        }
                         if (f && rlen >= 42u && f[12] == 0x08 && f[13] == 0x00 && f[23] == 17) {
                             const size_t ihl = static_cast<size_t>(f[14] & 0x0Fu) * 4u;
                             const size_t uoff = 14u + ihl;
@@ -2224,7 +2238,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    char mac_str[256];
+    char mac_str[384];
     char arp_str[96];
     char ping_str[64];
     char tcp_str[48];
@@ -2298,6 +2312,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             pos = usr::append_str(mac_str, pos, " off="); pos = usr::append_uint(mac_str, pos, dev.dhcp_got_offer);
             pos = usr::append_str(mac_str, pos, " arx="); pos = usr::append_uint(mac_str, pos, dev.dhcp_ack_rx);
             pos = usr::append_str(mac_str, pos, " ulen="); pos = usr::append_uint(mac_str, pos, dev.dhcp_u67_len);
+            if (dev.dhcp_ack_rx > 0) {
+                pos = usr::append_str(mac_str, pos, " [");
+                const uint32_t n = dev.dhcp_ack_rx < 8u ? dev.dhcp_ack_rx : 8u;
+                for (uint32_t i = 0; i < n && pos + 20u < sizeof(mac_str); ++i) {
+                    if (i > 0) mac_str[pos++] = ',';
+                    pos = usr::append_uint(mac_str, pos, dev.dhcp_arx_len[i]);
+                    mac_str[pos++] = ':';
+                    put_hex(dev.dhcp_arx_et[i]);
+                    if (dev.dhcp_arx_sp[i] != 0) {
+                        mac_str[pos++] = '/';
+                        pos = usr::append_uint(mac_str, pos, dev.dhcp_arx_sp[i]);
+                    }
+                }
+                mac_str[pos++] = ']';
+            }
         }
         mac_str[pos] = '\0';
         size_t ipos = 0;
