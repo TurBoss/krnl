@@ -704,7 +704,8 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
         for (uint32_t i = 0; i < bm.n; ++i)
             if (bm.conv_mask & (1u << i)) args[i] = conv(args[i], bm.params[i]);
         const uint32_t n = node(NK::kIntrin, bm.ret, at, kNone, list(args), bm.n, kNone, static_cast<uint8_t>(bm.in));
-        bool all_const = intrin_const_foldable(bm.in);
+        // Built-in calls are constant expressions from GLSL 1.20 and ES 1.00 on (section 5.10)
+        bool all_const = intrin_const_foldable(bm.in) && (sh.es || sh.version >= 120 || builtin);
         for (uint32_t a : args) all_const = all_const && is_const(a);
         if (all_const) return fold(n);
         // pow(x, 0) and pow(1, y) are 1 (pow is undefined where this differs); folding lets constant
