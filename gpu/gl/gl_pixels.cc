@@ -169,11 +169,13 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     }
     rgba[0] = rgba[1] = rgba[2] = 0.0f, rgba[3] = 1.0f;
     switch (format) {
-    case GL_RED: case GL_LUMINANCE: case GL_DEPTH_COMPONENT: case GL_INTENSITY: rgba[0] = c[0]; break;
+    case GL_RED: case GL_DEPTH_COMPONENT: case GL_INTENSITY: rgba[0] = c[0]; break;
     case GL_GREEN: rgba[1] = c[0]; break;
     case GL_BLUE:  rgba[2] = c[0]; break;
     case GL_ALPHA: rgba[3] = c[0]; break;
-    case GL_LUMINANCE_ALPHA: rgba[0] = c[0], rgba[3] = c[1]; break;
+    // Luminance converts to R = G = B = L (section 3.6.4, "Conversion to RGB")
+    case GL_LUMINANCE: rgba[0] = rgba[1] = rgba[2] = c[0]; break;
+    case GL_LUMINANCE_ALPHA: rgba[0] = rgba[1] = rgba[2] = c[0], rgba[3] = c[1]; break;
     case GL_RGB:  rgba[0] = c[0], rgba[1] = c[1], rgba[2] = c[2]; break;
     case GL_BGR:  rgba[0] = c[2], rgba[1] = c[1], rgba[2] = c[0]; break;
     case GL_RGBA: for (int i = 0; i < 4; ++i) rgba[i] = c[i]; break;
