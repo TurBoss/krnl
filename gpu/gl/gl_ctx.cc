@@ -2055,6 +2055,16 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_CURRENT_RASTER_INDEX:          return put(&g.raster_index, 1);
     case GL_CURRENT_INDEX:                 return put(&g.cur_index, 1);
     case GL_INDEX_CLEAR_VALUE:             return put(&g.clear_index, 1);
+    case GL_LINE_WIDTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE: {
+        const float r[2] = {1.0f, g.glsl && g.pipe_caps.max_line_width ? __builtin_bit_cast(float, g.pipe_caps.max_line_width)
+                                                                        : 16.0f};
+        return put(r, 2);
+    }
+    case GL_POINT_SIZE_RANGE: case GL_ALIASED_POINT_SIZE_RANGE: {
+        const float r[2] = {1.0f, g.glsl && g.pipe_caps.max_point_size ? __builtin_bit_cast(float, g.pipe_caps.max_point_size)
+                                                                       : 64.0f};
+        return put(r, 2);
+    }
     case GL_RED_SCALE:   return put(&g.px_scale[0], 1);
     case GL_GREEN_SCALE: return put(&g.px_scale[1], 1);
     case GL_BLUE_SCALE:  return put(&g.px_scale[2], 1);
@@ -2277,8 +2287,7 @@ static int state_count(GLenum pname) {
     switch (pname) {
     case GL_MODELVIEW_MATRIX: case GL_PROJECTION_MATRIX: case GL_TEXTURE_MATRIX: return 16;
     case GL_VIEWPORT: case GL_COLOR_CLEAR_VALUE: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
-    case GL_DEPTH_RANGE: case GL_LINE_WIDTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE: case GL_POINT_SIZE_RANGE:
-    case GL_ALIASED_POINT_SIZE_RANGE: case GL_MAX_VIEWPORT_DIMS: return 2;
+    case GL_DEPTH_RANGE: case GL_MAX_VIEWPORT_DIMS: return 2;
     default: return 1;
     }
 }
@@ -2303,12 +2312,6 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
     } else if (pname == GL_DEPTH_RANGE) {
         params[0] = g.vp.min_depth;
         params[1] = g.vp.max_depth;
-    } else if (pname == GL_LINE_WIDTH_RANGE || pname == GL_ALIASED_LINE_WIDTH_RANGE) {
-        params[0] = 1.0f;
-        params[1] = g.glsl && g.pipe_caps.max_line_width ? __builtin_bit_cast(float, g.pipe_caps.max_line_width) : 16.0f;
-    } else if (pname == GL_POINT_SIZE_RANGE || pname == GL_ALIASED_POINT_SIZE_RANGE) {
-        params[0] = 1.0f;
-        params[1] = g.glsl && g.pipe_caps.max_point_size ? __builtin_bit_cast(float, g.pipe_caps.max_point_size) : 64.0f;
     } else {
         GLint iv[4]{};
         const GLenum prev_err = g.last_error;
