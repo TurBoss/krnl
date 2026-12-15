@@ -239,6 +239,7 @@ struct Parser {
     void invariant_stmt();
 
     void run(bool prelude);
+    void resolve_prototypes();
     void finish();
 };
 
@@ -1717,7 +1718,53 @@ void Parser::run(bool prelude) {
 }
 
 // Recursion detection and transitive global-write flags
+// Calls to a prototype no unit defines bind to the one definition reachable by implicit conversions
+// of its parameters (GLSL 1.20 section 6.1, link-time resolution across compilation units)
+void Parser::resolve_prototypes() {
+    const uint32_t nf = static_cast<uint32_t>(sh.fns.size());
+    Vec<uint32_t> to;
+    to.resize(nf);
+    bool any = false;
+    for (uint32_t f = 0; f < nf; ++f) {
+        to[f] = kNone;
+        const Function& a = sh.fns[f];
+        if (a.body != kNone || !allow_conv()) continue;
+        uint32_t found = kNone, n = 0;
+        for (uint32_t g = 0; g < nf; ++g) {
+            const Function& b = sh.fns[g];
+            if (b.body == kNone || b.name != a.name || b.nparams != a.nparams || b.ret != a.ret) continue;
+            bool ok = true;
+            for (uint32_t i = 0; i < a.nparams && ok; ++i) {
+                const Symbol& pa = sh.syms[sh.lists[a.params + i]];
+                const Symbol& pb = sh.syms[sh.lists[b.params + i]];
+                ok = pa.qual == pb.qual && (pa.type == pb.type || (pa.qual == Qual::kIn && can_conv(pa.type, pb.type)) ||
+                                            (pa.qual == Qual::kOut && can_conv(pb.type, pa.type)));
+            }
+            if (ok) found = g, ++n;
+        }
+        if (n == 1) to[f] = found, any = true;
+    }
+    if (!any) return;
+    for (uint32_t i = 0, nn = static_cast<uint32_t>(sh.nodes.size()); i < nn; ++i) {
+        if (sh.nodes[i].kind != NK::kCall || to[sh.nodes[i].a] == kNone) continue;
+        const uint32_t g = to[sh.nodes[i].a];
+        sh.nodes[i].a = g;
+        for (uint32_t k = 0; k < sh.nodes[i].c; ++k) {
+            const Symbol& pb = sh.syms[sh.lists[sh.fns[g].params + k]];
+            const uint32_t li = sh.nodes[i].b + k;
+            // out parameters convert on write-back in lowering
+            if (pb.qual == Qual::kIn) {
+                const uint32_t c = conv(sh.lists[li], pb.type);
+                sh.lists[li] = c;
+            }
+        }
+    }
+    for (Edge& e : sh.edges)
+        if (to[e.to] != kNone) e.to = to[e.to];
+}
+
 void Parser::finish() {
+    resolve_prototypes();
     const uint32_t nf = static_cast<uint32_t>(sh.fns.size());
     Vec<uint8_t> state;
     state.resize(nf);
