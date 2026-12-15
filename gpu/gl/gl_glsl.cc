@@ -766,18 +766,18 @@ bool make_src(const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm,
     return s.cpu != nullptr;
 }
 
-// Array source of an attribute location, else its current value in cur.
-bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur) {
+// Array source of an attribute location, else its current value in cur (always with arrays false).
+bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = true) {
     GlContext& g = ctx();
     set4(cur, 0.0f, 0.0f, 0.0f, 1.0f);
     if (builtin) {
-        if (loc == 0 && g.va_pos_en)
+        if (loc == 0 && arrays && g.va_pos_en)
             return make_src(g.va_pos_ptr, g.va_pos_vbo, g.va_pos_sz, g.va_pos_type, false, g.va_pos_stride, s);
         if (loc == 2) {
-            if (g.va_norm_en) return make_src(g.va_norm_ptr, g.va_norm_vbo, 3, g.va_norm_type, true, g.va_norm_stride, s);
+            if (arrays && g.va_norm_en) return make_src(g.va_norm_ptr, g.va_norm_vbo, 3, g.va_norm_type, true, g.va_norm_stride, s);
             set4(cur, g.cur_nx, g.cur_ny, g.cur_nz, 1.0f);
         } else if (loc == 3) {
-            if (g.va_col_en) return make_src(g.va_col_ptr, g.va_col_vbo, g.va_col_sz, g.va_col_type, true, g.va_col_stride, s);
+            if (arrays && g.va_col_en) return make_src(g.va_col_ptr, g.va_col_vbo, g.va_col_sz, g.va_col_type, true, g.va_col_stride, s);
             set4(cur, g.cur_r, g.cur_g, g.cur_b, g.cur_a);
         } else if (loc == 4) {
             set4(cur, g.cur_sec_r, g.cur_sec_g, g.cur_sec_b, 1.0f);
@@ -785,13 +785,13 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur) {
             cur[0] = g.cur_fog_coord;
         } else if (loc >= 8 && loc - 8u < kMaxTexUnits) {
             const GlTexUnit& tu = g.tex_units[loc - 8u];
-            if (tu.va_uv_en) return make_src(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, GL_FLOAT, false, tu.va_uv_stride, s);
+            if (arrays && tu.va_uv_en) return make_src(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, GL_FLOAT, false, tu.va_uv_stride, s);
             cur[0] = tu.cur_u, cur[1] = tu.cur_v;
         }
-        if (loc == 0 || !g.attribs[loc].enabled) return false; // generic arrays alias the built-ins
+        if (loc == 0 || !arrays || !g.attribs[loc].enabled) return false; // generic arrays alias the built-ins
     }
     const GlContext::GlAttrib& a = g.attribs[loc];
-    if (a.enabled) return make_src(a.ptr, a.vbo, a.size, a.type, a.normalized, a.stride, s);
+    if (arrays && a.enabled) return make_src(a.ptr, a.vbo, a.size, a.type, a.normalized, a.stride, s);
     if (!builtin) cpy4(cur, g.attr_cur[loc]);
     return false;
 }
@@ -1912,7 +1912,7 @@ void glsl_imm_vertex(float x, float y, float z, float w) {
             set4(v, x, y, z, w);
         } else {
             Src s;
-            attr_source(loc, imm_builtin(loc), s, v); // arrays do not apply inside Begin/End
+            attr_source(loc, imm_builtin(loc), s, v, false); // arrays do not apply inside Begin/End
         }
         st->imm.append(v, 4);
     }
@@ -2558,6 +2558,47 @@ void glVertexAttrib1fv(GLuint i, const GLfloat* v) { if (v) glVertexAttrib4f(i, 
 void glVertexAttrib2fv(GLuint i, const GLfloat* v) { if (v) glVertexAttrib4f(i, v[0], v[1], 0.0f, 1.0f); }
 void glVertexAttrib3fv(GLuint i, const GLfloat* v) { if (v) glVertexAttrib4f(i, v[0], v[1], v[2], 1.0f); }
 void glVertexAttrib4fv(GLuint i, const GLfloat* v) { if (v) glVertexAttrib4f(i, v[0], v[1], v[2], v[3]); }
+
+// GL 2.1 section 2.8: element i of every enabled array as the matching immediate command, the vertex last
+void glArrayElement(GLint i) {
+    GlContext& g = ctx();
+    if (i < 0) return set_err(GL_INVALID_VALUE);
+    auto fetch = [&](const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm, GLsizei stride, float* v) {
+        Src s;
+        set4(v, 0.0f, 0.0f, 0.0f, 1.0f);
+        if (size < 1 || size > 4 || !make_src(ptr, vbo, size, type, norm, stride, s)) return false;
+        const size_t at = size_t{s.stride} * static_cast<size_t>(i), n = size_t{type_bytes(type)} * size;
+        if (vbo) {
+            const GlBuffer* buf = find_buf(g, vbo);
+            if (s.off + at + n > buf->size) return false;
+        }
+        for (GLint c = 0; c < size; ++c) v[c] = read_comp(s.cpu + at + c * type_bytes(type), type, norm);
+        return true;
+    };
+    float v[4];
+    for (uint32_t a = 1; a < kMaxAttribs; ++a) {
+        const GlContext::GlAttrib& at = g.attribs[a];
+        if (at.enabled && fetch(at.ptr, at.vbo, at.size, at.type, at.normalized, at.stride, v))
+            glVertexAttrib4f(a, v[0], v[1], v[2], v[3]);
+    }
+    if (g.va_norm_en && fetch(g.va_norm_ptr, g.va_norm_vbo, 3, g.va_norm_type, true, g.va_norm_stride, v))
+        glNormal3f(v[0], v[1], v[2]);
+    if (g.va_col_en && fetch(g.va_col_ptr, g.va_col_vbo, g.va_col_sz, g.va_col_type, true, g.va_col_stride, v))
+        glColor4f(v[0], v[1], v[2], v[3]);
+    if (g.va_sec_en && fetch(g.va_sec_ptr, g.va_sec_vbo, g.va_sec_sz, g.va_sec_type, true, g.va_sec_stride, v))
+        glSecondaryColor3f(v[0], v[1], v[2]);
+    if (g.va_fog_en && fetch(g.va_fog_ptr, g.va_fog_vbo, 1, g.va_fog_type, false, g.va_fog_stride, v)) glFogCoordf(v[0]);
+    for (uint32_t u = 0; u < kMaxTexUnits; ++u) {
+        const GlTexUnit& tu = g.tex_units[u];
+        if (tu.va_uv_en && fetch(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, GL_FLOAT, false, tu.va_uv_stride, v))
+            glMultiTexCoord4f(GL_TEXTURE0 + u, v[0], v[1], v[2], v[3]);
+    }
+    const GlContext::GlAttrib& a0 = g.attribs[0];
+    if (a0.enabled && fetch(a0.ptr, a0.vbo, a0.size, a0.type, a0.normalized, a0.stride, v))
+        glVertexAttrib4f(0, v[0], v[1], v[2], v[3]);
+    else if (g.va_pos_en && fetch(g.va_pos_ptr, g.va_pos_vbo, g.va_pos_sz, g.va_pos_type, false, g.va_pos_stride, v))
+        glVertex4f(v[0], v[1], v[2], v[3]);
+}
 
 void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params) {
     if (index >= kMaxAttribs || !params) return set_err(GL_INVALID_VALUE);
