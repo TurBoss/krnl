@@ -69,11 +69,22 @@ constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + k
 
 } // namespace
 
+// Texture units of the fixed-function pipe: the immediate and array paths feed two coordinate sets
+constexpr uint32_t kFfPipeUnits = 2;
+
+// Texture environment of a unit; all zero when the unit is off (GL 2.1 section 3.8.13)
+struct FfUnitKey {
+    GLenum mode, base, comb_rgb, comb_a, src_rgb[3], src_a[3], op_rgb[3], op_a[3];
+    float  rgb_scale, a_scale;
+};
 // Fixed-function program key: state bits, texgen mode codes of units 0 and 1 (3 bits per coordinate)
 struct FfKey {
-    uint64_t state = 0;
-    uint32_t gen = 0;
-    bool operator==(const FfKey& o) const { return state == o.state && gen == o.gen; }
+    uint64_t  state = 0;
+    uint32_t  gen = 0;
+    FfUnitKey unit[kFfPipeUnits]{};
+    bool operator==(const FfKey& o) const {
+        return state == o.state && gen == o.gen && __builtin_memcmp(unit, o.unit, sizeof(unit)) == 0;
+    }
 };
 
 struct FfEntry {
@@ -1588,14 +1599,6 @@ bool ff_pipe_active() {
 
 namespace {
 
-uint32_t ff_env_code(const GlTexUnit& tu) {
-    if (tu.env_mode == GL_REPLACE) return 1u;
-    if (tu.env_mode == GL_DECAL)   return 2u;
-    if (tu.env_mode == GL_ADD)     return 3u;
-    if (tu.rgb_scale >= 1.9f)      return 4u; // GL_COMBINE RGB_SCALE=2.0 (Quake lightmap)
-    return 0u; // GL_MODULATE
-}
-
 uint32_t ff_alpha_code(const GlContext& g) {
     if (!g.alpha_test) return 0u;
     switch (g.alpha_func) {
@@ -1630,12 +1633,25 @@ uint32_t ff_gen_code(const GlTexUnit& tu, uint32_t c) {
     return m == GL_OBJECT_LINEAR ? 1u : m == GL_EYE_LINEAR ? 2u : m == GL_SPHERE_MAP ? 3u : m == GL_NORMAL_MAP ? 4u : 5u;
 }
 
+// Base format a unit's texture samples as; depth textures by GL_DEPTH_TEXTURE_MODE
+GLenum ff_tex_base(const GlContext& g, uint32_t unit) {
+    const GlTexture* t = find_tex(g, g.tex_units[unit].bound[kTgt2D]);
+    return t->base_fmt == GL_DEPTH_COMPONENT ? t->depth_mode : t->base_fmt;
+}
+
 FfKey ff_state_key() {
     const GlContext& g = ctx();
-    const uint32_t t0 = ff_tex_ready(g, 0u) ? 1u : 0u;
-    const uint32_t t1 = ff_tex_ready(g, 1u) ? 1u : 0u;
-    const uint32_t e0 = t0 ? ff_env_code(g.tex_units[0]) : 0u;
-    const uint32_t e1 = t1 ? ff_env_code(g.tex_units[1]) : 0u;
+    FfKey k{};
+    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+        if (!ff_tex_ready(g, u)) continue;
+        const GlTexUnit& tu = g.tex_units[u];
+        FfUnitKey& f = k.unit[u];
+        f.mode = tu.env_mode, f.base = ff_tex_base(g, u);
+        if (tu.env_mode != GL_COMBINE) continue;
+        f.comb_rgb = tu.combine_rgb, f.comb_a = tu.combine_alpha, f.rgb_scale = tu.rgb_scale, f.a_scale = tu.alpha_scale;
+        for (int i = 0; i < 3; ++i)
+            f.src_rgb[i] = tu.src_rgb[i], f.src_a[i] = tu.src_alpha[i], f.op_rgb[i] = tu.op_rgb[i], f.op_a[i] = tu.op_alpha[i];
+    }
     const uint32_t af = ff_alpha_code(g);
     const uint32_t fm = ff_fog_code(g);
     const uint32_t lit = g.lighting_en ? 1u : 0u;
@@ -1659,13 +1675,12 @@ FfKey ff_state_key() {
                  (g.color_ctrl == GL_SEPARATE_SPECULAR_COLOR ? 4u : 0u) | (cm ? bits << 3 | faces << 7 : 0u);
     }
     const uint32_t sum = g.color_sum_en ? 1u : 0u;
-    uint32_t gen = 0;
-    for (uint32_t u = 0; u < 2u; ++u)
-        if (u ? t1 : t0)
-            for (uint32_t c = 0; c < 4u; ++c) gen |= ff_gen_code(g.tex_units[u], c) << (u * 12u + c * 3u);
-    const uint64_t state = t0 | (t1 << 1) | (e0 << 2) | (e1 << 5) | (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) |
-           (nrm << 23) | (csum << 24) | (clip << 25) | uint64_t{sum} << 31 | lmodel << 32;
-    return FfKey{state, gen};
+    for (uint32_t u = 0; u < kFfPipeUnits; ++u)
+        if (k.unit[u].mode)
+            for (uint32_t c = 0; c < 4u; ++c) k.gen |= ff_gen_code(g.tex_units[u], c) << (u * 12u + c * 3u);
+    k.state = (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25) |
+              uint64_t{sum} << 31 | lmodel << 32;
+    return k;
 }
 
 void sb_add(Vec<char>& b, const char* s) { b.append(s, cstr_len(s)); }
@@ -1676,12 +1691,95 @@ void sb_add_u(Vec<char>& b, uint32_t v) {
     while (n--) b.push(tmp[n]);
 }
 
+// Texture environment of unit u applied to the previous colour c (GL 2.1 tables 3.22, 3.24, 3.25)
+void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u) {
+    const FfUnitKey& f = key.unit[u];
+    const char n = static_cast<char>('0' + u);
+    auto add = [&](const char* a) { sb_add(fs, a); };
+    auto addn = [&](const char* a, const char* b) { sb_add(fs, a), fs.push(n), sb_add(fs, b); };
+    const GLenum b = f.base;
+    const bool has_c = b != GL_ALPHA, has_a = b != GL_LUMINANCE && b != GL_RGB;
+    addn("  { vec4 t = t", ";\n");
+    switch (f.mode) {
+    case GL_REPLACE:
+        if (has_c) add("    c.rgb = t.rgb;\n");
+        if (has_a) add("    c.a = t.a;\n");
+        break;
+    case GL_DECAL:
+        if (b == GL_RGB) add("    c.rgb = t.rgb;\n");
+        else if (b == GL_RGBA) add("    c.rgb = mix(c.rgb, t.rgb, t.a);\n");
+        break;
+    case GL_BLEND:
+        if (has_c) addn("    c.rgb = mix(c.rgb, gl_TextureEnvColor[", "].rgb, t.rgb);\n");
+        if (b == GL_INTENSITY) addn("    c.a = mix(c.a, gl_TextureEnvColor[", "].a, t.a);\n");
+        else if (has_a) add("    c.a *= t.a;\n");
+        break;
+    case GL_ADD:
+        if (has_c) add("    c.rgb += t.rgb;\n");
+        if (b == GL_INTENSITY) add("    c.a += t.a;\n");
+        else if (has_a) add("    c.a *= t.a;\n");
+        break;
+    case GL_COMBINE: {
+        auto src = [&](GLenum e) {
+            if (e >= GL_TEXTURE0 && e < GL_TEXTURE0 + kFfPipeUnits && key.unit[e - GL_TEXTURE0].mode) {
+                fs.push('t'), fs.push(static_cast<char>('0' + (e - GL_TEXTURE0)));
+            } else if (e == GL_CONSTANT) {
+                addn("gl_TextureEnvColor[", "]");
+            } else if (e == GL_PRIMARY_COLOR) {
+                add("gl_Color");
+            } else if (e == GL_PREVIOUS) {
+                add("p");
+            } else {
+                add("t");
+            }
+        };
+        auto arg = [&](uint32_t i, bool alpha) {
+            const GLenum op = alpha ? f.op_a[i] : f.op_rgb[i];
+            const bool inv = op == GL_ONE_MINUS_SRC_COLOR || op == GL_ONE_MINUS_SRC_ALPHA;
+            add(inv ? "(1.0 - " : "(");
+            src(alpha ? f.src_a[i] : f.src_rgb[i]);
+            add(alpha || op == GL_SRC_ALPHA || op == GL_ONE_MINUS_SRC_ALPHA ? ".a" : ".rgb");
+            add(")");
+        };
+        auto func = [&](GLenum fn, bool alpha) {
+            switch (fn) {
+            case GL_REPLACE: arg(0, alpha); break;
+            case GL_ADD: arg(0, alpha), add(" + "), arg(1, alpha); break;
+            case GL_ADD_SIGNED: arg(0, alpha), add(" + "), arg(1, alpha), add(" - 0.5"); break;
+            case GL_INTERPOLATE:
+                arg(0, alpha), add(" * "), arg(2, alpha), add(" + "), arg(1, alpha), add(" * (1.0 - "), arg(2, alpha);
+                add(")");
+                break;
+            case GL_SUBTRACT: arg(0, alpha), add(" - "), arg(1, alpha); break;
+            case GL_DOT3_RGB: case GL_DOT3_RGBA:
+                add("4.0 * dot("), arg(0, false), add(" - 0.5, "), arg(1, false), add(" - 0.5)");
+                break;
+            default: arg(0, alpha), add(" * "), arg(1, alpha); break;
+            }
+        };
+        const bool dot4 = f.comb_rgb == GL_DOT3_RGBA;
+        add("    vec4 p = c;\n    c.rgb = vec3(");
+        func(f.comb_rgb, false);
+        add(");\n    c.a = ");
+        if (dot4) add("c.r");
+        else func(f.comb_a, true);
+        add(";\n");
+        if (f.rgb_scale != 1.0f) add(f.rgb_scale == 2.0f ? "    c.rgb *= 2.0;\n" : "    c.rgb *= 4.0;\n");
+        if (f.a_scale != 1.0f && !dot4) add(f.a_scale == 2.0f ? "    c.a *= 2.0;\n" : "    c.a *= 4.0;\n");
+        break;
+    }
+    default: // GL_MODULATE
+        if (has_c) add("    c.rgb *= t.rgb;\n");
+        if (has_a) add("    c.a *= t.a;\n");
+        break;
+    }
+    add("    c = clamp(c, 0.0, 1.0);\n  }\n");
+}
+
 void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const uint64_t key = fk.state;
-    const bool t0 = (key & 1u) != 0u;
-    const bool t1 = ((key >> 1) & 1u) != 0u;
-    const uint32_t e0 = (key >> 2) & 7u;
-    const uint32_t e1 = (key >> 5) & 7u;
+    const bool t0 = fk.unit[0].mode != 0u;
+    const bool t1 = fk.unit[1].mode != 0u;
     const uint32_t af = (key >> 8) & 7u;
     const uint32_t fm = (key >> 11) & 3u;
     const bool lit = ((key >> 13) & 1u) != 0u;
@@ -1798,22 +1896,20 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     sb_add(vs, "}\n");
 
     // --- Fragment shader ---
-    if (t0) sb_add(fs, "uniform sampler2D ff_tex0;\n");
-    if (t1) sb_add(fs, "uniform sampler2D ff_tex1;\n");
+    for (uint32_t u = 0; u < kFfPipeUnits; ++u)
+        if (fk.unit[u].mode) sb_add(fs, "uniform sampler2D ff_tex"), fs.push(static_cast<char>('0' + u)), sb_add(fs, ";\n");
     if (af != 0u) sb_add(fs, "uniform float ff_alpha_ref;\n");
     sb_add(fs, "void main() {\n");
     sb_add(fs, "  vec4 c = gl_Color;\n");
-    auto emit_env = [&](const char* samp, const char* tc, uint32_t env) {
-        sb_add(fs, "  { vec4 t = texture2D("); sb_add(fs, samp); sb_add(fs, ", "); sb_add(fs, tc); sb_add(fs, ".xy);\n");
-        if (env == 1u)      sb_add(fs, "    c = t;\n");
-        else if (env == 2u) sb_add(fs, "    c = vec4(mix(c.rgb, t.rgb, t.a), c.a);\n");
-        else if (env == 3u) sb_add(fs, "    c = vec4(clamp(c.rgb + t.rgb, 0.0, 1.0), c.a * t.a);\n");
-        else if (env == 4u) sb_add(fs, "    c = vec4(clamp(c.rgb * t.rgb * 2.0, 0.0, 1.0), c.a * t.a);\n");
-        else                sb_add(fs, "    c = c * t;\n");
-        sb_add(fs, "  }\n");
-    };
-    if (t0) emit_env("ff_tex0", "gl_TexCoord[0]", e0);
-    if (t1) emit_env("ff_tex1", "gl_TexCoord[1]", e1);
+    // Every unit samples first: GL_TEXTUREn combiner sources read any enabled unit
+    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+        if (!fk.unit[u].mode) continue;
+        const char n = static_cast<char>('0' + u);
+        sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, " = texture2D(ff_tex"), fs.push(n);
+        sb_add(fs, ", gl_TexCoord["), fs.push(n), sb_add(fs, "].xy);\n");
+    }
+    for (uint32_t u = 0; u < kFfPipeUnits; ++u)
+        if (fk.unit[u].mode) ff_tex_env(fs, fk, u);
     if (csum || (lit && (sep || sum))) sb_add(fs, "  c.rgb = clamp(c.rgb + gl_SecondaryColor.rgb, 0.0, 1.0);\n");
     if (af != 0u) {
         const char* cond = "true";
@@ -1874,7 +1970,7 @@ ProgObj* ff_resolve_program() {
                 BuiltinRef b{i, 0, 0};
                 if (parse_builtin(un, b.kind, b.index)) p->builtins.push(b);
             } else if (u.type == sl::GlType::kSampler2D && u.sampler < p->units.size()) {
-                p->units[u.sampler] = (un[0] == 'f' && un[6] == '1') ? 1u : 0u;
+                p->units[u.sampler] = un[0] == 'f' && un[6] >= '0' && un[6] <= '9' ? static_cast<uint32_t>(un[6] - '0') : 0u;
             } else if (u.offset != sl::kNoSlot && str_eq(un, cstr_len(un), "ff_alpha_ref")) {
                 alpha_off = u.offset * 4u;
             }
