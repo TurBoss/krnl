@@ -754,6 +754,8 @@ struct UnpackState {
     }
 };
 bool px_buffer_ptr(bool pack, GLenum format, GLenum type, uint32_t w, uint32_t h, uint32_t d, const void*& p);
+// Byte range variant for data outside the pixel store state (pixel maps); elem is the offset alignment
+bool px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void*& p);
 void px_buffer_written();
 // Source of an unpack command: p becomes the client pointer into the bound pixel unpack buffer, which stays
 // unbound while the command runs so nested commands (index conversion, display list replay) read client memory
@@ -767,6 +769,12 @@ public:
         ok = !active || w < 0 || h < 0 || d < 0 ||
              px_buffer_ptr(false, format, type, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
                            static_cast<uint32_t>(d ? d : 1), p);
+        g.bound_unpack_buf = 0;
+    }
+    UnpackSource(uint64_t bytes, uint32_t elem, const void*& p) {
+        GlContext& g = ctx();
+        saved_ = g.bound_unpack_buf;
+        ok = px_buffer_range(false, bytes, elem, p);
         g.bound_unpack_buf = 0;
     }
     ~UnpackSource() { ctx().bound_unpack_buf = saved_; }

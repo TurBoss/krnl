@@ -5545,6 +5545,19 @@ bool glint::px_buffer_ptr(bool pack, GLenum format, GLenum type, uint32_t w, uin
     return true;
 }
 
+// The offset of data in a pixel buffer is a multiple of its element size (ARB_pixel_buffer_object)
+bool glint::px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void*& p) {
+    GlContext& g = ctx();
+    const uint32_t id = pack ? g.bound_pack_buf : g.bound_unpack_buf;
+    if (!id) return true;
+    const GlBuffer* bp = find_buf(g, id);
+    const uint64_t off = reinterpret_cast<uintptr_t>(p);
+    if (!bp || bp->mapped || (off & (elem - 1u)) || off > bp->size || bytes > bp->size - off)
+        return set_err(GL_INVALID_OPERATION), false;
+    p = bp->ptr ? bp->ptr + off : nullptr;
+    return true;
+}
+
 // Pack operations wrote into the bound pixel pack buffer
 void glint::px_buffer_written() {
     const uint32_t id = ctx().bound_pack_buf;

@@ -595,39 +595,46 @@ size_t glint::pixel_map_size(GLenum map) {
     return m.count ? m.count : 1u;
 }
 
+// Pixel map values come from client memory or the pixel unpack buffer, queries go to client memory or the pixel
+// pack buffer (ARB_pixel_buffer_object)
+template <typename T, typename F>
+static void pixel_map_unpack(GLenum map, GLsizei mapsize, const T* values, float scale, const F& self) {
+    const size_t n = mapsize > 0 ? static_cast<size_t>(mapsize) : 0u;
+    const void* src = values;
+    const UnpackSource us(uint64_t{n} * sizeof(T), sizeof(T), src);
+    if (!us.ok) return;
+    values = static_cast<const T*>(src);
+    if (gl_compile_data(values, n * sizeof(T), [=](const void* v) {
+            const void* none = nullptr;
+            const UnpackSource no_pbo(GL_RGBA, GL_UNSIGNED_BYTE, 0, 0, 0, none, false); // the list holds the values
+            self(map, mapsize, static_cast<const T*>(v));
+        })) return;
+    pixel_map_set(map, mapsize, values, scale);
+}
+
+template <typename T> static void pixel_map_pack(GLenum map, T* values, float scale) {
+    if (begin_reject()) return;
+    if (map >= GL_PIXEL_MAP_I_TO_I && map <= GL_PIXEL_MAP_A_TO_A) {
+        const void* dst = values;
+        if (!px_buffer_range(true, uint64_t{pixel_map_size(map)} * sizeof(T), sizeof(T), dst)) return;
+        values = static_cast<T*>(const_cast<void*>(dst));
+        px_buffer_written();
+    }
+    pixel_map_get(map, values, scale);
+}
+
 void glPixelMapfv(GLenum map, GLsizei mapsize, const GLfloat* values) {
-    const size_t n = mapsize > 0 ? static_cast<size_t>(mapsize) : 0u;
-    if (gl_compile_data(values, n * sizeof(GLfloat), [=](const void* v) {
-            glPixelMapfv(map, mapsize, static_cast<const GLfloat*>(v));
-        })) return;
-    pixel_map_set(map, mapsize, values, 0.0f);
+    pixel_map_unpack(map, mapsize, values, 0.0f, glPixelMapfv);
 }
-
 void glPixelMapuiv(GLenum map, GLsizei mapsize, const GLuint* values) {
-    const size_t n = mapsize > 0 ? static_cast<size_t>(mapsize) : 0u;
-    if (gl_compile_data(values, n * sizeof(GLuint), [=](const void* v) {
-            glPixelMapuiv(map, mapsize, static_cast<const GLuint*>(v));
-        })) return;
-    pixel_map_set(map, mapsize, values, 4294967295.0f);
+    pixel_map_unpack(map, mapsize, values, 4294967295.0f, glPixelMapuiv);
 }
-
 void glPixelMapusv(GLenum map, GLsizei mapsize, const GLushort* values) {
-    const size_t n = mapsize > 0 ? static_cast<size_t>(mapsize) : 0u;
-    if (gl_compile_data(values, n * sizeof(GLushort), [=](const void* v) {
-            glPixelMapusv(map, mapsize, static_cast<const GLushort*>(v));
-        })) return;
-    pixel_map_set(map, mapsize, values, 65535.0f);
+    pixel_map_unpack(map, mapsize, values, 65535.0f, glPixelMapusv);
 }
-
-void glGetPixelMapfv(GLenum map, GLfloat* values) {
-    if (!begin_reject()) pixel_map_get(map, values, 0.0f);
-}
-void glGetPixelMapuiv(GLenum map, GLuint* values) {
-    if (!begin_reject()) pixel_map_get(map, values, 4294967295.0f);
-}
-void glGetPixelMapusv(GLenum map, GLushort* values) {
-    if (!begin_reject()) pixel_map_get(map, values, 65535.0f);
-}
+void glGetPixelMapfv(GLenum map, GLfloat* values) { pixel_map_pack(map, values, 0.0f); }
+void glGetPixelMapuiv(GLenum map, GLuint* values) { pixel_map_pack(map, values, 4294967295.0f); }
+void glGetPixelMapusv(GLenum map, GLushort* values) { pixel_map_pack(map, values, 65535.0f); }
 
 size_t glint::unpack_bytes(GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type) {
     if (w <= 0 || h <= 0 || d < 0) return 0u;
