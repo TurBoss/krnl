@@ -308,7 +308,13 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
     never emits them;
   - the Gfx12.5 long pipe annotation uses 0x50 as in Mesa 21.3.9. Mesa 27 writes 0x20, which its own decoder
     does not read back.
-- The Gfx4 to Gfx8 rows have not been compared with a reference encoder yet.
+- **Gfx4 to Gfx8** (`tmp/eu-isa/elk_test`): 4000 random instructions per opcode against elk's field setters, all
+  8510 instructions of `elk/tests/gen*/*.expected`, and 7000 random structured programs against elk's branch
+  patching (1499510 checks). elk has no encodings to compare for `JOIN`, nor for CALL, RET, BRD, BRC and GOTO
+  beyond the target fields. The Gfx4 and Gfx5 mask stack opcodes (MSAVE, MREST, PUSH, POP) and Gfx6 FORK and
+  CASE are not described: the references only give their numbers.
+- **HALT** (`tmp/eu-isa/flow_test`): 6000 structured programs on Gfx9, Gfx11 and Gfx12 equal Mesa 21.3.9, whose
+  rule that every channel must reach one final HALT applies to callers of `assemble()` too.
 - **SWSB:** a port of Mesa's `brw_fs_scoreboard.cpp` for the single in-order pipe of Gfx12.0:
   - RegDist for in-order dependencies;
   - round-robin SBIDs for SEND and MATH;

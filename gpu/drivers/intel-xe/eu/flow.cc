@@ -17,7 +17,7 @@ struct Flow {
     gpu::Vec<Inst>& p;
     const Gen& g;
     gpu::Vec<int32_t> at;             // byte offset of each instruction; pseudo instructions take no space
-    gpu::Vec<uint32_t> other;         // IF -> ELSE, WHILE -> first instruction of the loop
+    gpu::Vec<uint32_t> other;         // IF -> ELSE, ENDIF -> IF, DO <-> WHILE
     gpu::Vec<uint32_t> loop, depth;   // BREAK / CONT -> WHILE and IFs open inside the loop
     gpu::Vec<int32_t> scope_end;      // byte offset where channels of the enclosing block may resume, or -1
     gpu::Vec<int32_t> labels;         // label id -> byte offset, or -1
@@ -57,7 +57,7 @@ const char* Flow::match() {
             open.pop();
         } else if (op == Op::kWhile) {
             if (top == kNone || p[top].op != Op::kDo) return "WHILE without DO";
-            other[k] = top;
+            other[k] = top, other[top] = k;
             open.pop();
             for (uint32_t j = 0; j < jumps.size(); ++j)
                 if (jumps[j] > top && loop[jumps[j]] == kNone) loop[jumps[j]] = k;
@@ -84,7 +84,8 @@ const char* Flow::place_labels() {
     return nullptr;
 }
 
-// End of the innermost enclosing block: the ELSE, ENDIF or WHILE where channels disabled inside it resume.
+// Where execution continues once no channel is left: the ELSE, ENDIF or WHILE ending the innermost block, or a HALT
+// on the same level before it.
 const char* Flow::scopes() {
     const uint32_t n = static_cast<uint32_t>(p.size());
     if (!scope_end.resize(n)) return kNoMemory;
@@ -92,9 +93,14 @@ const char* Flow::scopes() {
     if (!stk.push(-1)) return kNoMemory;
     for (uint32_t k = n; k-- > 0;) {
         const Op op = p[k].op;
-        if (op == Op::kIf || op == Op::kIff || op == Op::kDo) stk.pop();
+        if (op == Op::kIf || op == Op::kIff) stk.pop();
+        if (op == Op::kDo) { // not an instruction: a HALT in the loop is also next for what precedes the loop
+            const int32_t next = stk.back();
+            stk.pop();
+            if (next != at[other[k]]) stk.back() = next;
+        }
         scope_end[k] = stk.back();
-        if (op == Op::kElse) stk.back() = at[k];
+        if (op == Op::kElse || op == Op::kHalt) stk.back() = at[k];
         if ((op == Op::kEndif || op == Op::kWhile) && !stk.push(at[k])) return kNoMemory;
     }
     return nullptr;
@@ -121,7 +127,7 @@ const char* Flow::targets() {
                 open.thread_ctrl = 2;
                 break;
             }
-            i.jip = resume >= 0 ? resume - here : halt != kNone && halt > k ? at[halt] + kInstBytes - here : kInstBytes;
+            i.jip = resume >= 0 ? resume - here : kInstBytes;
             open.uip = here - at[f];
             open.jip = e == kNone ? here - at[f] : at[e] + kInstBytes - at[f];
             if (e == kNone) break;

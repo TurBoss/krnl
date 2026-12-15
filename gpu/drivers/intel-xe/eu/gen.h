@@ -29,7 +29,7 @@ enum class F : uint8_t {
     kDst, kDstEnd = kDst + kOperandFields - 1, kDstMask,
     kSrc0, kSrc0End = kSrc0 + kOperandFields - 1,
     kSrc1, kSrc1End = kSrc1 + kOperandFields - 1,
-    kTExec, kTDstFile, kTDstArf, kTDstType, kTDstNr, kTDstSub, kTDstHstride, kTDstMask, kTDstSub16, kTSrcType, kTFlagSub, kTFlagNr,
+    kTExec, kTDstFile, kTDstMrf, kTDstArf, kTDstType, kTDstNr, kTDstSub, kTDstHstride, kTDstMask, kTDstSub16, kTSrcType, kTFlagSub, kTFlagNr,
     kT0, kT0End = kT0 + kTernaryFields - 1,
     kT1, kT1End = kT1 + kTernaryFields - 1,
     kT2, kT2End = kT2 + kTernaryFields - 1,

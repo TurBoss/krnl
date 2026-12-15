@@ -384,7 +384,7 @@ struct Codec {
             src(F::kSrc1, i.src[1], i.exec, i.align16);
         } else if (!rd && g.bits(F::kSrc1 + kOfFile).n == 1 && width(F::kSrc1 + kOfFile) == 2) {
             // Before Gfx12 a 32-bit immediate sits in src1, which must repeat its type; WAIT has a null src1.
-            if (i.src[0].is_imm() && !imm64 && !wide)
+            if (i.src[0].is_imm() && !imm64)
                 put(F::kSrc1 + kOfType, static_cast<uint64_t>(g.types->imm[static_cast<uint32_t>(i.src[0].type)]));
             if (i.op == Op::kWait) {
                 Reg n = null_reg(Type::kF);
@@ -520,8 +520,11 @@ struct Codec {
     void ternary16(Inst& i) { // align16: swizzled GRF vec4s of one type; Gfx8 and 9 mark HF src1 and src2
         if (!rd && !i.align16) return fail("3-source instructions need align16 access");
         Reg& d = i.dst;
-        if (rd) d.file = File::kGrf, d.hstride = 1;
-        else if (!d.is_grf()) return fail("3-source destination must be a GRF");
+        bool mrf = d.file == File::kMrf;
+        if (rd) d.hstride = 1;
+        else if (!d.is_grf() && !mrf) return fail("3-source destination must be a GRF");
+        if (rd || mrf) io(F::kTDstMrf, mrf);
+        d.file = mrf ? File::kMrf : File::kGrf;
         io(F::kTDstNr, d.nr), io(F::kTDstSub16, d.subnr), io(F::kTDstMask, d.mask);
         const bool typed = g.bits(F::kTDstType).n;
         if (typed) {
@@ -706,7 +709,7 @@ void Codec::old_branch(Inst& i) {
         Reg r;
         io(target + kOfFile, r.file);
         if ((is_jump(op) && r.file == File::kGrf)) return src(target, i.src[0], i.exec, i.align16);
-        if (op == Op::kJmpi) {
+        if (op == Op::kJmpi || call) {
             int32_t v = static_cast<int32_t>(get(F::kImm));
             i.jip = v * unit;
             return;

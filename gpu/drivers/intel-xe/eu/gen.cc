@@ -55,7 +55,7 @@ constexpr FieldRow kGfx6Rows[] = {
     none(F::kMaskEx), none(F::kBaseMrf), none(F::kPop),
     one(F::kAccWr, 28, 28), one(F::kMathFn, 27, 24), one(F::kSfid, 27, 24),
     one(F::kJump, 63, 48), one(F::kJip, 111, 96), one(F::kUip, 127, 112),
-    one(F::kTFlagSub, 33, 33), one(F::kTDstNr, 63, 56), one(F::kTDstSub16, 55, 53, 2), one(F::kTDstMask, 52, 49),
+    one(F::kTFlagSub, 33, 33), one(F::kTDstMrf, 32, 32), one(F::kTDstNr, 63, 56), one(F::kTDstSub16, 55, 53, 2), one(F::kTDstMask, 52, 49),
     one(F::kT0 + kTfAbs, 36, 36), one(F::kT0 + kTfNeg, 37, 37), one(F::kT1 + kTfAbs, 38, 38),
     one(F::kT1 + kTfNeg, 39, 39), one(F::kT2 + kTfAbs, 40, 40), one(F::kT2 + kTfNeg, 41, 41),
     one(F::kT0 + kTfRep, 64, 64), one(F::kT0 + kTfSwizzle, 72, 65), one(F::kT0 + kTfSub16, 75, 73, 2),
@@ -66,9 +66,10 @@ constexpr FieldRow kGfx6Rows[] = {
     one(F::kT2 + kTfNr, 125, 118),
 };
 constexpr FieldRow kGfx7Rows[] = {
-    none(F::kJump), one(F::kFlagNr, 90, 90), one(F::kTFlagNr, 34, 34), one(F::kTDstType, 45, 44),
+    none(F::kJump), none(F::kTDstMrf), one(F::kFlagNr, 90, 90), one(F::kTFlagNr, 34, 34), one(F::kTDstType, 45, 44),
     one(F::kTSrcType, 43, 42), two(F::kGroup, {13, 12}, {47, 47}, 2),
 };
+constexpr FieldRow kGfx75Rows[] = {one(F::kImm64Lo, 95, 64), one(F::kImm64Hi, 127, 96)}; // DIM
 
 // --- Gfx8 to Gfx11 -------------------------------------------------------------------------------------------------
 
@@ -174,7 +175,8 @@ constexpr Layout kGfx45Layout = derive(kGfx4Layout, kGfx45Rows);
 constexpr Layout kGfx5Layout = derive(kGfx45Layout, kGfx5Rows);
 constexpr Layout kGfx6Layout = derive(kGfx5Layout, kGfx6Rows);
 constexpr Layout kGfx7Layout = derive(kGfx6Layout, kGfx7Rows);
-constexpr Layout kGfx8Layout = derive(kGfx7Layout, kGfx8Rows);
+constexpr Layout kGfx75Layout = derive(kGfx7Layout, kGfx75Rows);
+constexpr Layout kGfx8Layout = derive(kGfx75Layout, kGfx8Rows);
 constexpr Layout kGfx9Layout = derive(kGfx8Layout, kGfx9Rows);
 constexpr Layout kGfx11Layout = derive(kGfx9Layout, kGfx11Rows);
 constexpr Layout kXeLayout = derive(Layout{}, kXeRows);
@@ -342,7 +344,7 @@ constexpr Gen kGens[] = {
     gen("gfx5", 50, &kGfx5Layout, &kOps50, &kGfx4Codes, kBaseTypes),
     gen("gfx6", 60, &kGfx6Layout, &kOps60, &kGfx4Codes, kGfx6Types),
     gen("gfx7", 70, &kGfx7Layout, &kOps70, &kGfx4Codes, kGfx7Types),
-    gen("gfx7.5", 75, &kGfx7Layout, &kOps75, &kGfx4Codes, kGfx7Types),
+    gen("gfx7.5", 75, &kGfx75Layout, &kOps75, &kGfx4Codes, kGfx7Types),
     gen("gfx8", 80, &kGfx8Layout, &kOps80, &kGfx4Codes, kGfx7Types | kInt64 | bit(Type::kHF)),
     gen("gfx9", 90, &kGfx9Layout, &kOps90, &kGfx4Codes, kGfx7Types | kInt64 | bit(Type::kHF)),
     gen("gfx11", 110, &kGfx11Layout, &kOps110, &kGfx11Codes, kGfx12Types),
