@@ -29,6 +29,7 @@ struct Parser {
     uint32_t unit_syms = 0, unit_structs = 0; // symbols and structures of earlier compilation units lie below
     bool builtin = false, dead = false, failed = false;
     uint32_t cur_fn = kNone;
+    bool saw_return = false; // the function body being parsed has a return statement
     int loops = 0;
     uint32_t depth = 0;
     static constexpr uint32_t kMaxDepth = 128;
@@ -1486,9 +1487,14 @@ void Parser::function(const Type& ret, const Token& name) {
     sh.fns[fid].params = list(params);
     sh.fns[fid].flags |= kFnDefined;
     const uint32_t saved = cur_fn;
-    cur_fn = fid;
+    cur_fn = fid, saw_return = false;
     const uint32_t b = compound(false);
     cur_fn = saved;
+    if (ret.base != Base::kVoid && !saw_return && !builtin) {
+        Str m;
+        m << "function '" << nm << "' has a non-void return type but no return statement";
+        error(name, m.c_str());
+    }
     sh.fns[fid].body = b;
     pop_scope();
 }
@@ -1715,6 +1721,7 @@ uint32_t Parser::statement(bool new_scope) {
             error(at, "non-void function must return a value");
         }
         expect(T::kSemi, "expected ';' after return");
+        saw_return = true;
         return node(NK::kReturn, mk(Base::kVoid), at, v);
     }
     case T::kReserved:
