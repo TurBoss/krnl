@@ -97,6 +97,9 @@ struct GlBuffer {
     size_t   cap;
     GLenum   usage;
     bool     bound = false; // object exists once its name was bound (GL 2.1 section 2.9)
+    bool     mapped = false;
+    GLbitfield map_access = 0; // GL_MAP_*_BIT of the current mapping
+    size_t   map_off = 0, map_len = 0;
 };
 
 struct GlQuery {
@@ -472,6 +475,7 @@ struct GlContext : GlClientArrays {
     CullMode  cull_mode;
     uint32_t  active_tex_unit, client_tex_unit;
     uint32_t  bound_vbo, bound_ibo, active_prog, bound_fbo, read_fbo, bound_rbo;
+    uint32_t  bound_pack_buf, bound_unpack_buf; // GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER
     DynArray<GlFbo>       fbos;
     DynArray<GlRbo>       rbos;
     DynArray<GlTexRt>     tex_rts;
@@ -644,6 +648,16 @@ inline GlBuffer* ensure_buf(GlContext& g, uint32_t id) {
     b.allocated = true;
     return &b;
 }
+// Binding point of a buffer target, nullptr for an unknown target
+inline uint32_t* buf_binding(GlContext& g, GLenum target) {
+    switch (target) {
+    case GL_ARRAY_BUFFER:         return &g.bound_vbo;
+    case GL_ELEMENT_ARRAY_BUFFER: return &g.bound_ibo;
+    case GL_PIXEL_PACK_BUFFER:    return &g.bound_pack_buf;
+    case GL_PIXEL_UNPACK_BUFFER:  return &g.bound_unpack_buf;
+    default:                      return nullptr;
+    }
+}
 inline GlFbo* find_fbo(GlContext& g, uint32_t id) {
     return (id > 0u && id <= g.fbos.count) ? &g.fbos[id - 1u] : nullptr;
 }
@@ -739,6 +753,32 @@ struct UnpackState {
         g.unpack_img_height = img_height, g.unpack_skip_imgs = skip_imgs, g.unpack_lsb = lsb, g.unpack_swap = swap;
     }
 };
+bool px_buffer_ptr(bool pack, GLenum format, GLenum type, GLsizei w, GLsizei h, GLsizei d, const void*& p);
+// Byte range variant for data outside the pixel store state (pixel maps); elem is the offset alignment
+bool px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void*& p);
+void px_buffer_written();
+// Source of an unpack command: p becomes the client pointer into the bound pixel unpack buffer, which stays
+// unbound while the command runs so nested commands (index conversion, display list replay) read client memory
+class UnpackSource {
+    uint32_t saved_;
+public:
+    bool ok;
+    UnpackSource(GLenum format, GLenum type, GLsizei w, GLsizei h, GLsizei d, const void*& p, bool active = true) {
+        GlContext& g = ctx();
+        saved_ = g.bound_unpack_buf;
+        ok = !active || px_buffer_ptr(false, format, type, w, h, d, p);
+        g.bound_unpack_buf = 0;
+    }
+    UnpackSource(uint64_t bytes, uint32_t elem, const void*& p) {
+        GlContext& g = ctx();
+        saved_ = g.bound_unpack_buf;
+        ok = px_buffer_range(false, bytes, elem, p);
+        g.bound_unpack_buf = 0;
+    }
+    ~UnpackSource() { ctx().bound_unpack_buf = saved_; }
+    UnpackSource(const UnpackSource&) = delete;
+    UnpackSource& operator=(const UnpackSource&) = delete;
+};
 // glPushClientAttrib entry (GL 2.1 section 6.1.14, table 6.8 and the pixel store state of table 6.15)
 struct SavedClientAttrib {
     GLbitfield      mask;
@@ -749,6 +789,7 @@ struct SavedClientAttrib {
     GlTexCoordArray tex[kMaxTexUnits];
     GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
     uint32_t        client_tex_unit, bound_vbo, bound_ibo;
+    uint32_t        bound_pack_buf, bound_unpack_buf; // pixel-store attributes (ARB_pixel_buffer_object)
 };
 constexpr size_t kMaxClientAttribStack = 16; // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
 
@@ -776,17 +817,23 @@ template <class F> void index_tex_image(GLsizei w, GLsizei h, GLsizei d, GLenum 
     rgba.release();
 }
 
-// Client bytes an image of format/type spans from its pointer under the unpack state; d = 0 for 1D/2D
-size_t unpack_bytes(GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
+uint64_t image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
+uint32_t px_elem_bytes(GLenum type);
 template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type,
                                          const F& fn) {
     if (!ctx().rec_list_id) return begin_reject();
     const UnpackState st = UnpackState::save();
-    return gl_compile_data(pixels, unpack_bytes(w, h, d, format, type), [st, fn](const void* px) {
+    const uint64_t bytes = image_bytes(false, w, h, d, format, type);
+    if (bytes > static_cast<size_t>(-1)) return set_err(GL_OUT_OF_MEMORY), true; // too large for a list
+    return gl_compile_data(pixels, static_cast<size_t>(bytes), [st, fn](const void* px) {
         const UnpackState prev = UnpackState::save();
+        GlContext& g = ctx();
+        const uint32_t buf = g.bound_unpack_buf;
         st.apply();
+        g.bound_unpack_buf = 0; // the list holds the image
         fn(px);
         prev.apply();
+        g.bound_unpack_buf = buf;
     });
 }
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out);
@@ -862,6 +909,7 @@ bool glsl_clear(GLbitfield mask, bool force);
 void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],
                const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer = 0, uint32_t src_layer = 0);
 void glsl_tex_gen_mips(GlTexture& t);
+bool glsl_tex_base_ready(GlTexture& t);
 // Framebuffer objects (gl_fbo.cc)
 void fb_update();
 bool fb_draw_ok();
@@ -883,6 +931,7 @@ void tex_detach(uint32_t name);
 void fb_release_all();
 uint8_t tex_copy_base(GLenum base);
 void glsl_vertex_attrib(GLuint index);
+void read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels);
 bool glsl_get_integer(GLenum pname, GLint* params);
 // Pixel unpacking (gl_pixels.cc)
 bool px_valid(GLenum format, GLenum type);

@@ -157,17 +157,21 @@ uint32_t key_of(GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
 void hdr(uint32_t* w, GpuCmdOp op, uint32_t n) { w[0] = abi::gpu_cmd_hdr(op, static_cast<uint16_t>(n)); }
 
 // Command with a raw native-endian payload; nbytes <= kMaxPayload.
-void push_data(GpuCmdOp op, const uint32_t* args, uint32_t nargs, const void* data, uint32_t nbytes) {
+// Command with nbytes of payload; the payload is written in place at the returned pointer
+uint8_t* push_payload(GpuCmdOp op, const uint32_t* args, uint32_t nargs, uint32_t nbytes) {
     GlContext& g = ctx();
     const uint32_t pad = (nbytes + 3u) & ~3u, words = 1u + nargs + pad / 4u;
     cs_reserve(words * 4u);
     cs_push(abi::gpu_cmd_hdr(op, static_cast<uint16_t>(words)));
     for (uint32_t i = 0; i < nargs; ++i) cs_push(args[i]);
     uint8_t* d = cs_buf() + g.cs_pos;
-    const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t i = 0; i < nbytes; ++i) d[i] = s[i];
     for (uint32_t i = nbytes; i < pad; ++i) d[i] = 0;
     g.cs_pos += pad;
+    return d;
+}
+
+void push_data(GpuCmdOp op, const uint32_t* args, uint32_t nargs, const void* data, uint32_t nbytes) {
+    __builtin_memcpy(push_payload(op, args, nargs, nbytes), data, nbytes);
 }
 
 void buf_write(uint32_t handle, uint32_t off, const void* data, uint32_t n) {
@@ -1159,16 +1163,15 @@ void emit_textures(const ProgObj& p) {
         const sl::SamplerUnit& su = p.prg.samplers[i];
         const uint32_t unit = p.units[i], k = sampler_tgt(su.target);
         if (unit == kPixImageUnit) continue;
-        const GlTexture* t = sampler_tex(g, unit, su.target);
-        if (t && (!t->pipe_handle || !(t->pipe_defined & 1u))) t = nullptr;
+        GlTexture* t = sampler_tex(g, unit, su.target);
+        if (t && !glsl_tex_base_ready(*t)) t = nullptr;
         const bool mip = t && t->min_filter != GL_NEAREST && t->min_filter != GL_LINEAR;
-        uint32_t levels = 0;
-        while (t && levels < t->pipe_levels && (t->pipe_defined >> levels & 1u)) ++levels;
-        // Sampled level range: [base_level, max_level] within the defined chain (GL 2.1 section 3.8.10).
-        const uint32_t top = levels ? levels - 1u : 0u;
-        const uint32_t base = t && static_cast<uint32_t>(t->base_level) < top ? static_cast<uint32_t>(t->base_level) : top;
-        uint32_t last = t && static_cast<uint32_t>(t->max_level) < top ? static_cast<uint32_t>(t->max_level) : top;
-        if (!mip || last < base) last = base;
+        // Sampled level range: [base_level, max_level] within the defined chain (GL 2.1 section 3.8.10)
+        const uint32_t base = t && t->base_level > 0 ? static_cast<uint32_t>(t->base_level) : 0u;
+        uint32_t last = base;
+        while (mip && last + 1u < t->pipe_levels && static_cast<int32_t>(last) < t->max_level &&
+               (t->pipe_defined >> (last + 1u) & 1u))
+            ++last;
         for (uint32_t s = 0; s < 2; ++s) {
             if (!(su.stages & (1u << s))) continue;
             uint32_t w[20];
@@ -1731,12 +1734,12 @@ uint32_t ff_fog_code(const GlContext& g) {
 
 // Target a unit textures from: the highest enabled one (GL 2.1 section 3.8.16), kTgtCount for none or an
 // incomplete texture
-uint32_t ff_tex_target(const GlContext& g, uint32_t unit) {
+uint32_t ff_tex_target(GlContext& g, uint32_t unit) {
     const GlTexUnit& tu = g.tex_units[unit];
     const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt3D] ? kTgt3D
                      : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
-    const GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
-    return t && t->pipe_handle != 0u && (t->pipe_defined & 1u) != 0u ? k : kTgtCount;
+    GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
+    return t && glsl_tex_base_ready(*t) ? k : kTgtCount;
 }
 
 // 0 off, 1 object linear, 2 eye linear, 3 sphere map, 4 normal map, 5 reflection map
@@ -1754,7 +1757,7 @@ GLenum ff_tex_base(const GlContext& g, uint32_t unit, uint32_t k) {
 
 // pix: fragments of glDrawPixels (1) or glBitmap (2) at the raster position; vertex stages do not apply
 FfKey ff_state_key(uint32_t pix = 0) {
-    const GlContext& g = ctx();
+    GlContext& g = ctx();
     FfKey k{};
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         const uint32_t tgt = ff_tex_target(g, u);
@@ -2365,7 +2368,67 @@ void tex_images_adopt(GlTexture& t) {
 void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z, uint32_t x, uint32_t y, uint32_t w,
                 uint32_t h, uint32_t img_w, GLenum format, GLenum type, const void* pixels, bool use_pixel_store,
                 uint32_t d);
+
+abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
+    return t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint : abi::PipeFmt::kB8G8R8A8Unorm;
+}
+
+// Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
+bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
+    flush_tris();
+    uint32_t levels = 1;
+    while ((w >> levels) || (h >> levels) || (t.target == GL_TEXTURE_3D && (d >> levels))) ++levels;
+    const abi::PipeFmt fmt = tex_pipe_fmt(t);
+    abi::DrmReq r{};
+    r.flags = abi::kGemFlagTexture;
+    r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt), r.levels = levels, r.depth = d;
+    r.target = static_cast<uint32_t>(pipe_target(t.target));
+    t.pipe_handle = gem_create(r);
+    if (!t.pipe_handle) return set_err(GL_OUT_OF_MEMORY), false;
+    t.pipe_levels = levels, t.pipe_fmt = fmt;
+    t.pipe_w = w, t.pipe_h = h, t.pipe_d = d;
+    t.width = w, t.height = h, t.depth = d;
+    t.pipe_defined = 0u;
+    return true;
+}
+
+// Moves the defined levels of the pipe texture into separate images and frees it
+void tex_pipe_evict(GlTexture& t) {
+    for (uint32_t l = 0; l < t.pipe_levels; ++l) {
+        if (!(t.pipe_defined >> l & 1u)) continue;
+        const uint32_t lw = t.pipe_w >> l ? t.pipe_w >> l : 1u, lh = t.pipe_h >> l ? t.pipe_h >> l : 1u;
+        const uint32_t ld = t.pipe_d >> l ? t.pipe_d >> l : 1u;
+        const uint32_t h = tex_image_store(t, l, lw, lh, ld, kCubeFaces);
+        if (!h) continue;
+        const int32_t r[4] = {0, 0, static_cast<int32_t>(lw), static_cast<int32_t>(lh)};
+        const uint32_t clip[4] = {0u, 0u, lw, lh};
+        const uint32_t mask = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint ? abi::kPipeBlitDepth : abi::kPipeBlitColor;
+        for (uint32_t z = 0; z < ld; ++z) glsl_blit(h, 0u, t.pipe_handle, l, r, r, clip, mask, false, z, z);
+    }
+    tex_pipe_free(t);
+}
 } // namespace
+
+// The base level image is in the pipe texture. A base level other than 0 sizes a new pipe texture from its
+// image when needed, like Mesa's st_finalize_texture.
+bool glsl_tex_base_ready(GlTexture& t) {
+    const uint32_t b = t.base_level > 0 && t.base_level < 32 ? static_cast<uint32_t>(t.base_level) : 0u;
+    if (t.pipe_handle && (t.pipe_defined >> b & 1u)) return true;
+    // Cube maps and rectangle textures keep their level 0 sized chain
+    if (!b || !S() || t.target == GL_TEXTURE_CUBE_MAP || t.target == GL_TEXTURE_RECTANGLE) return false;
+    const TexImage* ti = tex_image_find(t.serial, b, kCubeFaces);
+    if (!ti || ti->fmt != tex_pipe_fmt(t)) return false;
+    const bool is3d = t.target == GL_TEXTURE_3D;
+    uint32_t w = ti->w > 1 ? ti->w << b : 1u, h = ti->h > 1 ? ti->h << b : 1u;
+    const uint32_t d = is3d && ti->d > 1 ? ti->d << b : 1u;
+    if (w == 1 && h == 1 && d == 1) w <<= b;
+    const uint32_t max_tex = is3d ? 0u : ctx().pipe_caps.max_tex_size;
+    if (max_tex && (w > max_tex || h > max_tex)) return false;
+    if (t.pipe_handle) tex_pipe_evict(t);
+    if (!tex_pipe_alloc(t, w, h, d)) return false;
+    tex_images_adopt(t);
+    return (t.pipe_defined >> b & 1u) != 0u;
+}
 
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store, uint32_t z,
@@ -2468,14 +2531,15 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     const uint32_t row_bytes = w * 4u;
     const uint32_t rows = row_bytes <= kMaxPayload ? kMaxPayload / row_bytes : 0u;
     const uint32_t span = rows ? w : kMaxPayload / 4u;
-    if (!g.glsl->scratch.resize(kMaxPayload)) return set_err(GL_OUT_OF_MEMORY);
-    auto* buf = reinterpret_cast<uint32_t*>(g.glsl->scratch.data());
     for (uint32_t i = 0; i < d; ++i) {
         const uint8_t* img = src8 + (skip_img + i) * img_rows * row_stride;
         for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
             const uint32_t nr = rows ? (h - r0 < rows ? h - r0 : rows) : 1u;
             for (uint32_t c0 = 0; c0 < w; c0 += span) {
                 const uint32_t nc = w - c0 < span ? w - c0 : span;
+                // Texels convert straight into the command stream
+                const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
+                auto* buf = reinterpret_cast<uint32_t*>(push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * 4u));
                 for (uint32_t r = 0; r < nr; ++r) {
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {
@@ -2489,8 +2553,6 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                         buf[r * nc + c] = static_cast<uint32_t>(static_cast<double>(zc) * 16777215.0 + 0.5);
                     }
                 }
-                const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
-                push_data(GpuCmdOp::kTexWrite, a, 7, buf, nr * nc * 4u);
             }
         }
     }
