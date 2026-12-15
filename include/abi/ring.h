@@ -17,6 +17,7 @@ inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned s
 inline constexpr uint32_t kIpcRecvNoWait = 1u;  // kIpcRecvAny op_flags: poll, kErrAgain when idle
 inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait -> 0
 inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at most aux[1] ms -> kErrAgain
+inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
 enum class Syscall : uint32_t {
     kRingEnter = 1, // arg0 = user ring addr, arg1 = flags

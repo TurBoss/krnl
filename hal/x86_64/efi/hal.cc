@@ -334,6 +334,15 @@ void console_write(const char* str, size_t len) {
     __atomic_clear(&g_console_lock, __ATOMIC_RELEASE);
 }
 
+void console_write_screen(const char* str, size_t len) {
+    if (g_has_com1) return; // the framebuffer only mirrors the console without a serial port
+    while (__atomic_test_and_set(&g_console_lock, __ATOMIC_ACQUIRE)) {
+        asm volatile("pause");
+    }
+    for (size_t i = 0; i < len; ++i) early_fb_putc(str[i]);
+    __atomic_clear(&g_console_lock, __ATOMIC_RELEASE);
+}
+
 struct [[gnu::packed]] DescriptorPtr64 { uint16_t limit; uint64_t base; };
 struct [[gnu::packed]] DescriptorPtr32 { uint16_t limit; uint32_t base; };
 struct [[gnu::packed]] Tss64 {
@@ -1786,6 +1795,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     const hal::HalOps ops{
         .console_putc = console_putc,
         .console_write = console_write,
+        .console_write_screen = console_write_screen,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .rtc_read_epoch = rtc_read_epoch,

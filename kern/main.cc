@@ -147,6 +147,14 @@ constexpr size_t kKlogCap = 8192; // Keeps the boot banner across a full PCI BAR
 char g_klog[kKlogCap];
 size_t g_klog_head = 0;
 size_t g_klog_len = 0;
+uint64_t g_klog_seq = 0; // bytes ever logged; the ring holds [g_klog_seq - g_klog_len, g_klog_seq)
+
+// Once the console server claims /dev/kcons it prints kernel lines between its own writes,
+// so both never share the UART at once; until then, and after it exits, the kernel writes directly.
+int32_t  g_kcons_owner_id = -1;
+uint64_t g_kcons_cursor = 0;   // next seq the owner prints
+uint32_t g_kcons_pending = 0;  // unprinted bytes exist (atomic)
+bool     g_kcons_waiting = false; // owner blocks in kIpcRecvAny with kIpcRecvWakeKlog (kern lock)
 
 void klog_putc_locked(char c) {
     if (g_klog_len < kKlogCap) {
@@ -163,9 +171,44 @@ void kwrite_buf(const char* s, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         klog_putc_locked(s[i]);
     }
-    if (g_hal && g_hal->console_write) {
+    g_klog_seq += len;
+    if (__atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) >= 0) {
+        __atomic_store_n(&g_kcons_pending, 1u, __ATOMIC_RELEASE);
+        if (g_hal && g_hal->console_write_screen) g_hal->console_write_screen(s, len);
+    } else if (g_hal && g_hal->console_write) {
         g_hal->console_write(s, len);
     }
+}
+
+// Copies unprinted log bytes from the owner's cursor; text that rotated out of the ring is skipped.
+size_t kcons_take_locked(char* dst, size_t cap) {
+    const uint64_t first = g_klog_seq - g_klog_len;
+    if (g_kcons_cursor < first) g_kcons_cursor = first;
+    size_t n = static_cast<size_t>(g_klog_seq - g_kcons_cursor);
+    if (n > cap) n = cap;
+    const size_t start = static_cast<size_t>(g_kcons_cursor - first);
+    for (size_t i = 0; i < n; ++i) dst[i] = g_klog[(g_klog_head + start + i) % kKlogCap];
+    g_kcons_cursor += n;
+    if (g_kcons_cursor == g_klog_seq) __atomic_store_n(&g_kcons_pending, 0u, __ATOMIC_RELEASE);
+    return n;
+}
+
+// The owner went away: the kernel prints what it left and writes directly again.
+void kcons_release(int32_t owner_id) {
+    kern::SpinLockGuard guard(g_klog_lock);
+    if (g_kcons_owner_id != owner_id) return;
+    __atomic_store_n(&g_kcons_owner_id, -1, __ATOMIC_RELEASE);
+    char buf[256];
+    for (size_t n; (n = kcons_take_locked(buf, sizeof(buf))) != 0;) {
+        if (g_hal && g_hal->console_write) g_hal->console_write(buf, n);
+    }
+    __atomic_store_n(&g_kcons_pending, 0u, __ATOMIC_RELEASE);
+}
+
+// Shutdown, reboot: the console server will not run again, so print its backlog here.
+void kcons_reclaim() {
+    const int32_t owner = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE);
+    if (owner >= 0) kcons_release(owner);
 }
 
 void kwrite(const char* s) {
@@ -317,6 +360,7 @@ enum class FdKind : uint8_t {
     kProcCpuTopo = 35,// Virtual /proc/cputopo (per-CPU package/die/core/thread ids)
     kProcLoadAvg = 36,// Virtual /proc/loadavg (one-, five- and fifteen-minute averages)
     kProcArgv    = 37,// Virtual /proc/argv (exact NUL-separated argv block)
+    kDevKcons    = 38,// Virtual /dev/kcons (console server's feed of unprinted kernel log text)
 };
 
 struct PciDevice {
@@ -1092,6 +1136,8 @@ public:
     KernLockGuard& operator=(const KernLockGuard&) = delete;
 };
 
+void kcons_kick_locked();
+
 inline void klog_emit_unlocked_kern(const KlogBuf& buf) {
     if (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u) {
         kern_lock_release();
@@ -1100,6 +1146,7 @@ inline void klog_emit_unlocked_kern(const KlogBuf& buf) {
     } else {
         kwrite_buf(buf.data, buf.len);
     }
+    kcons_kick_locked();
 }
 
 void tlb_shootdown_broadcast(uint32_t aspace) {
@@ -1208,6 +1255,25 @@ void kick_idle_cpu_for(size_t task_idx) {
             g_hal->ipi_send(c);
             return;
         }
+    }
+}
+
+// Wakes the console server for new log text (kern lock held).
+void kcons_kick_locked() {
+    if (!g_kcons_waiting || __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) == 0u) return;
+    const int32_t id = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; id >= 0 && i < g_task_count; ++i) {
+        Task& t = g_tasks[i];
+        if (t.id != static_cast<uint32_t>(id) || t.state == TaskState::kUnused) continue;
+        if (t.state == TaskState::kBlocked && t.blocked_svc_idx == -2) {
+            t.state = TaskState::kRunnable;
+            t.blocked_irq = -1;
+            t.blocked_svc_idx = -1;
+            t.sleep_until_tick = 0;
+            g_kcons_waiting = false;
+            kick_idle_cpu_for(i);
+        }
+        break;
     }
 }
 
@@ -1384,6 +1450,7 @@ void shutdown_if_finished() {
         }
         log.puts("). Shutting down.\n");
         kern_lock_release();
+        kcons_reclaim();
         kwrite_buf(log.data, log.len);
         g_hal->shutdown();
         for (;;) {
@@ -2005,6 +2072,22 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/dev/time")) {
         return alloc_fd(t, FdKind::kDevTime, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/dev/kcons")) {
+        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
+        {
+            kern::SpinLockGuard guard(g_klog_lock);
+            const int32_t cur = g_kcons_owner_id;
+            if (cur >= 0 && cur != static_cast<int32_t>(t->id)) {
+                const Task* o = find_task_by_id(static_cast<uint32_t>(cur));
+                if (o && o->state != TaskState::kExited && o->state != TaskState::kUnused) return abi::kErrExists;
+            }
+            // Everything logged so far went to the hardware directly.
+            g_kcons_cursor = g_klog_seq;
+            __atomic_store_n(&g_kcons_pending, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_kcons_owner_id, static_cast<int32_t>(t->id), __ATOMIC_RELEASE);
+        }
+        return alloc_fd(t, FdKind::kDevKcons, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/dev/klog")) {
         if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
         return alloc_fd(t, FdKind::kDevKlog, 0, sqe.op_flags);
@@ -2447,6 +2530,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
         while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' || cmd[n - 1] == ' ')) --n;
+        if (str_eq(cmd, n, "reboot") || str_eq(cmd, n, "reset") || str_eq(cmd, n, "poweroff") || str_eq(cmd, n, "halt")) {
+            kcons_reclaim();
+        }
         if (str_eq(cmd, n, "reboot") || str_eq(cmd, n, "reset")) {
             if (g_hal->reboot) g_hal->reboot();
             g_hal->shutdown();
@@ -2965,6 +3051,26 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out += ')';
         }
         return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kDevKcons) {
+        if (__atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) != static_cast<int32_t>(t->id)) return abi::kErrBadFd;
+        const bool shm = (sqe.flags & abi::kSqeFlagShm) != 0;
+        const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
+        if (shm && !validate_shm_range(shm_id, sqe.offset, sqe.len)) return abi::kErrInval;
+        size_t done = 0;
+        while (done < sqe.len) {
+            char tmp[512];
+            size_t n = 0;
+            {
+                kern::SpinLockGuard klg(g_klog_lock);
+                n = kcons_take_locked(tmp, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
+            }
+            if (n == 0) break;
+            if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
+            else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) return abi::kErrPerm;
+            done += n;
+        }
+        return static_cast<int32_t>(done);
     }
     if (fd.kind == FdKind::kDevKlog) {
         // Copied out in pieces: the SHM and user copies must not run under g_klog_lock.
@@ -3726,6 +3832,8 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
         }
     } else if (fd.kind == FdKind::kService) {
         notify_service_close(*t, sqe.handle);
+    } else if (fd.kind == FdKind::kDevKcons) {
+        kcons_release(static_cast<int32_t>(t->id));
     }
     t->fds[sqe.handle].kind = FdKind::kNone;
     t->fds[sqe.handle].flags = 0;
@@ -3928,6 +4036,10 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
                 return dequeue_ipc_msg(i, static_cast<hal::VirtAddr>(sqe.addr));
             }
         }
+        const bool kcons_owner = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) == static_cast<int32_t>(t->id);
+        if (kcons_owner) g_kcons_waiting = false;
+        const bool wake_klog = kcons_owner && (sqe.op_flags & abi::kIpcRecvWakeKlog) != 0;
+        if (wake_klog && __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u) return 0;
         if ((sqe.op_flags & abi::kIpcRecvNoWait) != 0) {
             return abi::kErrAgain; // Non-blocking poll for batched server drain
         }
@@ -3952,6 +4064,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         t->blocked_req_id = 0;
         t->blocked_deadline_ticks = 0;
         t->blocked_irq = wake_irq;
+        g_kcons_waiting = wake_klog;
         t->sleep_until_tick = 0;
         if ((sqe.op_flags & abi::kIpcRecvTimeout) != 0 && sqe.aux[1] != 0) {
             const uint64_t ticks = (sqe.aux[1] + 9u) / 10u; // 100 Hz tick
@@ -5155,6 +5268,8 @@ void close_task_fds(Task& t) {
             }
         } else if (fd.kind == FdKind::kService) {
             notify_service_close(t, i);
+        } else if (fd.kind == FdKind::kDevKcons) {
+            kcons_release(static_cast<int32_t>(t.id));
         }
         t.fds[i].kind = FdKind::kNone;
         t.fds[i].flags = 0;
@@ -8277,7 +8392,9 @@ void on_timer_tick() {
     const bool idle = (__atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u);
     const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu].current_idx, __ATOMIC_ACQUIRE);
     constexpr bool ready_mask_lock_free = __atomic_always_lock_free(sizeof(g_ready_services), nullptr);
-    bool fast_ok = ready_mask_lock_free && !timer_due && !sample_load;
+    const bool kcons_due = __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u &&
+                           __atomic_load_n(&g_kcons_waiting, __ATOMIC_ACQUIRE);
+    bool fast_ok = ready_mask_lock_free && !timer_due && !sample_load && !kcons_due;
     if (!idle && cur_idx < kMaxTasks) {
         __atomic_fetch_add(&g_tasks[cur_idx].cpu_ticks, 1u, __ATOMIC_RELAXED);
         uint8_t slice = __atomic_load_n(&g_tasks[cur_idx].time_slice, __ATOMIC_RELAXED);
@@ -8306,6 +8423,7 @@ void on_timer_tick() {
     }
 
     KernLockGuard guard;
+    kcons_kick_locked();
     if (is_boot_cpu && timer_due) {
         uint32_t next_earliest = 0u;
         auto track_wake = [&](uint64_t tk) {

@@ -737,6 +737,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
     const hal::HalOps ops{
         .console_putc = console_putc,
         .console_write = console_write,
+        .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .rtc_read_epoch = rtc_read_epoch,

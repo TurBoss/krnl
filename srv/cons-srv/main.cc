@@ -648,6 +648,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     PtyTable ptys;
     ptys.init(ring);
 
+    // From here the kernel hands its log lines to us instead of writing the UART itself.
+    const int32_t kcons_fd = usr::p9_open(ring, "/dev/kcons", abi::kOpenRead);
+    auto drain_klog = [&]() {
+        if (kcons_fd < 0) return;
+        char kbuf[512];
+        for (;;) {
+            const int32_t n = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kcons_fd),
+                                                                 reinterpret_cast<uintptr_t>(kbuf), sizeof(kbuf), 0, 117));
+            if (n <= 0) break;
+            hw_write(uarts[0].dev, kbuf, static_cast<uint32_t>(n), &uarts[0].stage);
+            if (static_cast<size_t>(n) < sizeof(kbuf)) break;
+        }
+    };
+
     auto send_sigint = [&](UartPort& u) {
         u.rx.clear();
         u.flush_parked = true;
@@ -750,6 +764,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     abi::IpcMsg msg;
     for (;;) {
+        drain_klog();
         // Poll UART RX on all present ports even while no task is reading so Ctrl-C
         // terminates the running foreground process immediately and secondary ports don't overrun.
         bool parked = false;
@@ -767,11 +782,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             recv.op_flags = abi::kIpcRecvWakeIrq;
             recv.aux[0] = uarts[0].dev.irq;
         }
+        if (kcons_fd >= 0) recv.op_flags |= abi::kIpcRecvWakeKlog;
         if (parked) {
             recv.op_flags |= abi::kIpcRecvTimeout;
             recv.aux[1] = irq_ok == 0 ? 100u : 10u;
         }
         const int32_t r = usr::ring_call(ring, recv);
+        // Kernel lines logged before this request was sent print before its text.
+        drain_klog();
         if (r > 0) {
             char* client_page = usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
             if (msg.shm_id && !client_page) {

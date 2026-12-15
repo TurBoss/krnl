@@ -144,6 +144,9 @@ struct KernelCallbacks {
 struct HalOps {
     void (*console_putc)(char c);
     void (*console_write)(const char* str, size_t len);
+    // Non-UART console outputs (VGA text, early framebuffer); kept fed while a user-space
+    // console server owns the UART. Null when the console is serial only.
+    void (*console_write_screen)(const char* str, size_t len);
     uint64_t (*timer_now)();
     void (*timer_set_next)(uint64_t deadline_ticks);
     uint64_t (*rtc_read_epoch)();

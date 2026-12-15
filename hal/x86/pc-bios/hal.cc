@@ -190,6 +190,10 @@ void console_write(const char* str, size_t len) {
     for (size_t i = 0; i < len; ++i) console_putc(str[i]);
 }
 
+void console_write_screen(const char* str, size_t len) {
+    for (size_t i = 0; i < len; ++i) vga_putc(str[i]);
+}
+
 struct [[gnu::packed]] GdtEntry {
     uint16_t limit_low;
     uint16_t base_low;
@@ -1364,6 +1368,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     const hal::HalOps ops{
         .console_putc = console_putc,
         .console_write = console_write,
+        .console_write_screen = console_write_screen,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
         .rtc_read_epoch = rtc_read_epoch,
