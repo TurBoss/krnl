@@ -41,6 +41,8 @@ Environment overrides:
 | `PIGLIT_GEN` | `<repo>/objs/piglit-gen` | Generated GL dispatch/enum C sources |
 | `PIGLIT_VENV` | `<repo>/objs/piglit-venv` | Python venv for `gen_dispatch.py` |
 | `OUT_DIR` | `build/<arch>/piglit` | Output directory (`libpiglitutil_gl.a`, `bin/*`) |
+| `PIGLIT_SUITE` | `all` | C test set: `all` (`gl-1.*`, `gl-2.*`, `general`, `texturing`, `fbo`), `gl1` (`gl-1.*`, `general`), or `quick` (16 starter tests) |
+| `JOBS` | `$(nproc)` | Parallel compile/link jobs |
 
 Built ELF binaries are written to `build/<arch>/piglit/bin/`, including `shader_runner` and the
 selected GL 1.0–2.0 C tests (`gl-1.0-scissor-clear`, `gl-1.0-scissor-offscreen`,

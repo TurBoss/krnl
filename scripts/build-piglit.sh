@@ -184,35 +184,103 @@ link_test() {
         -o "$BIN_DIR/$name" "${objs[@]}" "${libs[@]}"
 }
 
-# Build selected GL 1.0 - 2.1 C tests
-GL_C_TESTS=(
-    "clear-accum:$PIGLIT_SRC/tests/general/clear-varray-2.0.c"
-    "triangle-rasterization-overdraw:$PIGLIT_SRC/tests/general/linestipple.c"
-    "gl-1.0-beginend-coverage:$PIGLIT_SRC/tests/spec/gl-1.0/beginend-coverage.c"
-    "gl-1.0-blend-func:$PIGLIT_SRC/tests/spec/gl-1.0/blend.c"
-    "gl-1.0-dlist-beginend:$PIGLIT_SRC/tests/spec/gl-1.0/dlist-beginend.c"
-    "gl-1.0-edgeflag:$PIGLIT_SRC/tests/spec/gl-1.0/edgeflag.c"
-    "gl-1.0-fpexceptions:$PIGLIT_SRC/tests/spec/gl-1.0/fpexceptions.c"
-    "gl-1.0-front-invalidate-back:$PIGLIT_SRC/tests/spec/gl-1.0/front-invalidate-back.c"
-    "gl-1.0-logicop:$PIGLIT_SRC/tests/spec/gl-1.0/logicop.c"
-    "gl-1.0-ortho-pos:$PIGLIT_SRC/tests/spec/gl-1.0/ortho-pos.c"
-    "gl-1.0-scissor-clear:$PIGLIT_SRC/tests/spec/gl-1.0/scissor-clear.c"
-    "gl-1.0-scissor-copypixels:$PIGLIT_SRC/tests/spec/gl-1.0/scissor-copypixels.c"
-    "gl-1.0-scissor-offscreen:$PIGLIT_SRC/tests/spec/gl-1.0/scissor-offscreen.c"
-    "gl-1.0-simple-readbuffer:$PIGLIT_SRC/tests/spec/gl-1.0/simple-readbuffer.c"
-    "gl-1.0-spot-light:$PIGLIT_SRC/tests/spec/gl-1.0/spot-light.c"
-    "gl-2.0-vertex-program-two-side:$PIGLIT_SRC/tests/spec/gl-2.0/vertex-program-two-side.c"
-)
+# Build GL 1.0 - 2.1 C tests (PIGLIT_SUITE=all|gl1|quick, default: all)
+PIGLIT_SUITE="${PIGLIT_SUITE:-all}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 
+build_one_c_test() {
+    local name="$1"
+    local src="$2"
+    local obj="$OBJ_DIR/tests/${name}.o"
+    local log="$OBJ_DIR/tests/${name}.log"
+    local dir_inc="-I$(dirname "$src")"
+    if [[ ! -f "$obj" || "$src" -nt "$obj" ]]; then
+        if ! clang "${CFLAGS[@]}" "$dir_inc" -c "$src" -o "$obj" >"$log" 2>&1; then
+            rm -f "$obj"
+            echo "SKIP $name (compile)"
+            return 0
+        fi
+    fi
+    local libs=("$LIBPIGLIT" "$LIBGL")
+    if [[ -f "$LIBCXX" ]]; then
+        libs+=("$LIBCXX")
+    fi
+    libs+=("$LIBC" "$LIBUSR" "$LIBC")
+    if ! ld.lld -T "$USER_LD" -z max-page-size=4096 --gc-sections -nostdlib \
+        -o "$BIN_DIR/$name" "$obj" "${libs[@]}" >>"$log" 2>&1; then
+        rm -f "$BIN_DIR/$name"
+        echo "SKIP $name (link)"
+        return 0
+    fi
+    rm -f "$log"
+}
+
+GL_C_TESTS=()
+if [[ "$PIGLIT_SUITE" == "quick" ]]; then
+    GL_C_TESTS=(
+        "clear-accum:$PIGLIT_SRC/tests/general/clear-varray-2.0.c"
+        "triangle-rasterization-overdraw:$PIGLIT_SRC/tests/general/linestipple.c"
+        "gl-1.0-beginend-coverage:$PIGLIT_SRC/tests/spec/gl-1.0/beginend-coverage.c"
+        "gl-1.0-blend-func:$PIGLIT_SRC/tests/spec/gl-1.0/blend.c"
+        "gl-1.0-dlist-beginend:$PIGLIT_SRC/tests/spec/gl-1.0/dlist-beginend.c"
+        "gl-1.0-edgeflag:$PIGLIT_SRC/tests/spec/gl-1.0/edgeflag.c"
+        "gl-1.0-fpexceptions:$PIGLIT_SRC/tests/spec/gl-1.0/fpexceptions.c"
+        "gl-1.0-front-invalidate-back:$PIGLIT_SRC/tests/spec/gl-1.0/front-invalidate-back.c"
+        "gl-1.0-logicop:$PIGLIT_SRC/tests/spec/gl-1.0/logicop.c"
+        "gl-1.0-ortho-pos:$PIGLIT_SRC/tests/spec/gl-1.0/ortho-pos.c"
+        "gl-1.0-scissor-clear:$PIGLIT_SRC/tests/spec/gl-1.0/scissor-clear.c"
+        "gl-1.0-scissor-copypixels:$PIGLIT_SRC/tests/spec/gl-1.0/scissor-copypixels.c"
+        "gl-1.0-scissor-offscreen:$PIGLIT_SRC/tests/spec/gl-1.0/scissor-offscreen.c"
+        "gl-1.0-simple-readbuffer:$PIGLIT_SRC/tests/spec/gl-1.0/simple-readbuffer.c"
+        "gl-1.0-spot-light:$PIGLIT_SRC/tests/spec/gl-1.0/spot-light.c"
+        "gl-2.0-vertex-program-two-side:$PIGLIT_SRC/tests/spec/gl-2.0/vertex-program-two-side.c"
+    )
+else
+    SUITE_DIRS=(
+        "gl-1.0:$PIGLIT_SRC/tests/spec/gl-1.0"
+        "gl-1.1:$PIGLIT_SRC/tests/spec/gl-1.1"
+        "gl-1.2:$PIGLIT_SRC/tests/spec/gl-1.2"
+        "gl-1.3:$PIGLIT_SRC/tests/spec/gl-1.3"
+        "gl-1.4:$PIGLIT_SRC/tests/spec/gl-1.4"
+        "gl-1.5:$PIGLIT_SRC/tests/spec/gl-1.5"
+        "general:$PIGLIT_SRC/tests/general"
+    )
+    if [[ "$PIGLIT_SUITE" == "all" ]]; then
+        SUITE_DIRS+=(
+            "gl-2.0:$PIGLIT_SRC/tests/spec/gl-2.0"
+            "gl-2.1:$PIGLIT_SRC/tests/spec/gl-2.1"
+            "texturing:$PIGLIT_SRC/tests/texturing"
+            "fbo:$PIGLIT_SRC/tests/fbo"
+        )
+    fi
+    for dentry in "${SUITE_DIRS[@]}"; do
+        prefix="${dentry%%:*}"
+        dir="${dentry#*:}"
+        [[ -d "$dir" ]] || continue
+        while IFS= read -r src; do
+            if grep -q "PIGLIT_GL_TEST_CONFIG_BEGIN" "$src" 2>/dev/null; then
+                stem="$(basename "$src" .c)"
+                GL_C_TESTS+=("${prefix}-${stem}:${src}")
+            fi
+        done < <(find "$dir" -maxdepth 1 -name '*.c' | sort)
+    done
+fi
+
+echo "Building ${#GL_C_TESTS[@]} GL C tests (PIGLIT_SUITE=$PIGLIT_SUITE, JOBS=$JOBS)..."
+running=0
 for entry in "${GL_C_TESTS[@]}"; do
     name="${entry%%:*}"
     src="${entry#*:}"
     if [[ -f "$src" ]]; then
-        obj="$OBJ_DIR/tests/${name}.o"
-        compile_c "$src" "$obj"
-        link_test "$name" "$obj"
+        build_one_c_test "$name" "$src" &
+        running=$((running + 1))
+        if (( running >= JOBS )); then
+            wait -n || true
+            running=$((running - 1))
+        fi
     fi
 done
+wait
 
 # Build shader_runner (requires piglit-vbo.cpp from C++ util)
 if [[ -f "$LIBCXX" && -d "$KRNL_ROOT/include/c++" ]]; then
@@ -223,4 +291,6 @@ if [[ -f "$LIBCXX" && -d "$KRNL_ROOT/include/c++" ]]; then
     link_test "shader_runner" "$SR_OBJ" "$PR_OBJ"
 fi
 
-echo "Done! Binaries in $BIN_DIR"
+BUILT_CNT=$(find "$BIN_DIR" -maxdepth 1 -type f | wc -l)
+SKIP_CNT=$(find "$OBJ_DIR/tests" -maxdepth 1 -name '*.log' | wc -l)
+echo "Done! Built $BUILT_CNT binaries in $BIN_DIR ($SKIP_CNT skipped; logs in $OBJ_DIR/tests/*.log)"
