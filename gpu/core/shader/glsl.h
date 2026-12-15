@@ -78,7 +78,8 @@ struct Edge;
 } // namespace detail
 
 // Shader flags
-constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 1u << 2, kShFragData = 1u << 3;
+constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 1u << 2, kShFragData = 1u << 3,
+                   kShInvariantAll = 1u << 4; // #pragma STDGL invariant(all)
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {

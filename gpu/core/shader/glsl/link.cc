@@ -225,7 +225,8 @@ void Linker::varyings() {
             error("varying '", nm, "' has different types in the vertex and fragment shader");
             continue;
         }
-        if (!vs.es && vs.version >= 120 && ((vs.syms[v].flags ^ f.flags) & kSymInvariant))
+        const bool vs_inv = (vs.syms[v].flags & kSymInvariant) || (vs.flags & kShInvariantAll);
+        if (!vs.es && vs.version >= 120 && vs_inv != ((f.flags & kSymInvariant) != 0))
             error("varying '", nm, "' has mismatched invariant qualifiers");
         const uint32_t n = slots(fs, f.type);
         links[1][i].slot = links[0][v].slot = next;

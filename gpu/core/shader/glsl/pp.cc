@@ -934,6 +934,13 @@ void Pp::directive(Vec<Token>& /*out*/) {
         }
         error(d, s.c_str());
     } else if (is("pragma")) {
+        // STDGL invariant(all) makes every output invariant (GLSL 1.20 section 4.6.1); other pragmas are ignored
+        auto word = [&](const Token& x, const char* w) {
+            return (x.kind == T::kIdent || x.kind == T::kInvariant) && str_eq(sh.names.str(x.val), w);
+        };
+        if (na == 5 && word(args[0], "STDGL") && word(args[1], "invariant") && args[2].kind == T::kLParen &&
+            word(args[3], "all") && args[4].kind == T::kRParen)
+            sh.flags |= kShInvariantAll;
     } else if (is("extension")) {
         do_extension(args, na);
     } else if (is("line")) {
