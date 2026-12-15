@@ -2300,18 +2300,19 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
             const uint32_t nr = rows ? (h - r0 < rows ? h - r0 : rows) : 1u;
             for (uint32_t c0 = 0; c0 < w; c0 += span) {
                 const uint32_t nc = w - c0 < span ? w - c0 : span;
-                for (uint32_t r = 0; r < nr; ++r)
-                    for (uint32_t c = 0; c < nc; ++c) {
-                        const uint8_t* p = img + (skip_y + r0 + r) * row_stride + (skip_x + c0 + c) * src_bpp;
-                        if (zfmt) {
-                            float v[4];
-                            px_unpack(format, type, p, v);
-                            const float zc = v[0] < 0.0f ? 0.0f : (v[0] > 1.0f ? 1.0f : v[0]);
-                            buf[r * nc + c] = static_cast<uint32_t>(static_cast<double>(zc) * 16777215.0 + 0.5);
-                        } else {
-                            buf[r * nc + c] = px_texel(format, type, p, t.base_fmt, false);
-                        }
+                for (uint32_t r = 0; r < nr; ++r) {
+                    const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
+                    if (!zfmt) {
+                        px_texels(format, type, row, nc, t.base_fmt, false, buf + r * nc);
+                        continue;
                     }
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        float v[4];
+                        px_unpack(format, type, row + c * src_bpp, v);
+                        const float zc = v[0] < 0.0f ? 0.0f : (v[0] > 1.0f ? 1.0f : v[0]);
+                        buf[r * nc + c] = static_cast<uint32_t>(static_cast<double>(zc) * 16777215.0 + 0.5);
+                    }
+                }
                 const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
                 push_data(GpuCmdOp::kTexWrite, a, 7, buf, nr * nc * 4u);
             }

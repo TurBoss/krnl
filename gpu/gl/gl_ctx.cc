@@ -1036,35 +1036,10 @@ void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt, GL
                     dst32 = tcs + 24u;
                     hdr_words = 6u;
                 }
-                if (type == GL_UNSIGNED_BYTE && format == GL_RGBA) {
-                    for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
-                        const uint8_t* srow = src8 + (skip_y + y + rrow) * row_stride + (skip_x + x) * 4u;
-                        uint8_t* drow = dst32 + static_cast<size_t>(rrow) * rw * 4u;
-                        for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
-                            const uint32_t r  = srow[rcol * 4u + 0u];
-                            const uint32_t gg = srow[rcol * 4u + 1u];
-                            const uint32_t b  = srow[rcol * 4u + 2u];
-                            const uint32_t a  = srow[rcol * 4u + 3u];
-                            abi::wr_le32(drow + rcol * 4u, (a << 24) | (r << 16) | (gg << 8) | b);
-                        }
-                    }
-                } else if (type == GL_UNSIGNED_BYTE && format == GL_RGB) {
-                    for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
-                        const uint8_t* srow = src8 + (skip_y + y + rrow) * row_stride + (skip_x + x) * 3u;
-                        uint8_t* drow = dst32 + static_cast<size_t>(rrow) * rw * 4u;
-                        for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
-                            const uint32_t r  = srow[rcol * 3u + 0u];
-                            const uint32_t gg = srow[rcol * 3u + 1u];
-                            const uint32_t b  = srow[rcol * 3u + 2u];
-                            abi::wr_le32(drow + rcol * 4u, 0xFF000000u | (r << 16) | (gg << 8) | b);
-                        }
-                    }
-                } else {
-                    for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
-                        for (uint32_t rcol = 0u; rcol < rw; ++rcol) {
-                            abi::wr_le32(dst32 + (rrow * rw + rcol) * 4u, fetch_argb(rrow, rcol));
-                        }
-                    }
+                for (uint32_t rrow = 0u; rrow < rh; ++rrow) {
+                    const uint8_t* srow = src8 + (skip_y + y + rrow) * row_stride + (skip_x + x) * src_bpp;
+                    px_texels(format, type, srow, rw, base, true,
+                              reinterpret_cast<uint32_t*>(dst32 + static_cast<size_t>(rrow) * rw * 4u));
                 }
                 drm_submit_cs(tcs, (hdr_words + count) * 4u);
             }

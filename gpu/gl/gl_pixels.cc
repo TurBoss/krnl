@@ -275,10 +275,8 @@ GLenum base_internal_format(GLint f) {
 
 // Texel as stored A8R8G8B8: the base format's components (table 3.15) as sampled (table 3.23). The fixed-function
 // copy keeps white colour in alpha textures, so the texture environment leaves the fragment colour unchanged.
-uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff) {
-    float c[4];
-    px_unpack(format, type, src, c);
-    uint32_t r = to8(c[0]), g = to8(c[1]), b = to8(c[2]), a = to8(c[3]);
+namespace {
+uint32_t texel_base(uint32_t r, uint32_t g, uint32_t b, uint32_t a, GLenum base, bool ff) {
     switch (base) {
     case GL_LUMINANCE: case GL_DEPTH_COMPONENT: g = b = r, a = 255u; break;
     case GL_LUMINANCE_ALPHA: g = b = r; break;
@@ -288,6 +286,33 @@ uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool
     default: break;
     }
     return a << 24 | r << 16 | g << 8 | b;
+}
+} // namespace
+
+uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff) {
+    float c[4];
+    px_unpack(format, type, src, c);
+    return texel_base(to8(c[0]), to8(c[1]), to8(c[2]), to8(c[3]), base, ff);
+}
+
+// A row of n texels as px_texel. 8-bit RGB(A) and BGR(A) without pixel transfer scale or bias copy the
+// bytes, which gives the same values as the float conversion.
+void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, bool ff, uint32_t* out) {
+    const GlContext& g = ctx();
+    bool ident = true;
+    for (int i = 0; i < 4; ++i) ident = ident && g.px_scale[i] == 1.0f && g.px_bias[i] == 0.0f;
+    const bool rgba = format == GL_RGBA || format == GL_BGRA, rgb = format == GL_RGB || format == GL_BGR;
+    // BGRA 8_8_8_8_REV is BGRA bytes in little-endian memory unless swapped
+    const bool bytes = type == GL_UNSIGNED_BYTE || (type == GL_UNSIGNED_INT_8_8_8_8_REV && format == GL_BGRA &&
+                                                     !g.unpack_swap && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+    if (ident && bytes && (rgba || rgb)) {
+        const uint32_t bpp = rgba ? 4u : 3u, ri = format == GL_BGRA || format == GL_BGR ? 2u : 0u;
+        for (uint32_t i = 0; i < n; ++i, src += bpp)
+            out[i] = texel_base(src[ri], src[1], src[2u - ri], rgba ? src[3] : 255u, base, ff);
+        return;
+    }
+    const size_t bpp = px_bytes(format, type);
+    for (uint32_t i = 0; i < n; ++i) out[i] = px_texel(format, type, src + i * bpp, base, ff);
 }
 
 // Stencil index of one pixel as an integer (section 3.6.4); floats are truncated.
