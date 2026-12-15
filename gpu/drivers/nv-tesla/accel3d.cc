@@ -36,6 +36,11 @@ bool to_vram(const Device& d, uint32_t off, uint64_t bytes, uint64_t& vram) {
     return bytes && uint64_t{off} + bytes <= d.base.vram_bytes;
 }
 
+// Linear targets and their 2D resolves need a 64-byte pitch and 256-byte base (DATA_ERROR otherwise).
+bool linear_target_ok(const Device& d, uint32_t dst, uint32_t pitch_px) {
+    return !((pitch_px * 4) & 63) && !((d.scanout_vram + dst) & 0xff);
+}
+
 bool rect_ok(uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     return pitch_px && pitch_px <= kMaxDim && w && h && uint64_t{x} + w <= pitch_px && uint64_t{y} + h <= kMaxDim;
 }
@@ -976,7 +981,7 @@ bool ff_progs(Device& d, const Draw& dr, Prog*& vp, Prog*& fp) {
 
 bool draw_hw(Device& d, const Draw& dr) {
     Accel& a = *d.accel;
-    if (!dr.tris || !rect_ok(dr.pitch_px, 0, 0, 1, 1)) return false;
+    if (!dr.tris || !rect_ok(dr.pitch_px, 0, 0, 1, 1) || !linear_target_ok(d, dr.dst, dr.pitch_px)) return false;
     const uint32_t pitch = dr.pitch_px * 4;
     uint64_t dst;
     if (!to_vram(d, dr.dst, pitch, dst)) return false;
@@ -1210,7 +1215,7 @@ bool gouraud_tri(Device& d, uint32_t dst, uint32_t pitch_px, uint32_t z_off, boo
                  int32_t z0, uint32_t c0, int32_t x1, int32_t y1, int32_t z1, uint32_t c1, int32_t x2, int32_t y2,
                  int32_t z2, uint32_t c2) {
     Accel& a = *d.accel;
-    if (!rect_ok(pitch_px, 0, 0, 1, 1)) return false;
+    if (!rect_ok(pitch_px, 0, 0, 1, 1) || !linear_target_ok(d, dst, pitch_px)) return false;
     if (a.batch.size() && (a.b_dst != dst || a.b_pitch != pitch_px || a.b_z != z_off || a.b_zw != z_write))
         batch_flush(d);
     uint64_t key;

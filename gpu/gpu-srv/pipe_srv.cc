@@ -96,6 +96,13 @@ uint8_t* sw_base(const fb::FbDev* dev) {
 }
 uint64_t sw_extent(const fb::FbDev* dev) { return hw_mode(dev) ? dev->vram_bytes : ~uint64_t{0}; }
 
+// Software addressing of surfaces resolved now: a lost channel clears pipe_draw and must not switch it later.
+struct SwMem {
+    uint8_t* base;
+    uint64_t extent;
+    explicit SwMem(const fb::FbDev* dev) : base(sw_base(dev)), extent(sw_extent(dev)) {}
+};
+
 // Memory range of a BO in the addressing the executing backend uses.
 bool bo_mem(const fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t size, pipe::Mem& m) {
     if (off > v.size || size > v.size - off) return false;
@@ -359,12 +366,13 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     if (!surface(dev, pid, arg(1), false, arg(2), arg(3), ds) || !surface(dev, pid, arg(8), false, arg(9), arg(10), ss) ||
         !rect_in(dr, ds) || !rect_in(sr, ss) || filter > static_cast<uint32_t>(abi::PipeFilter::kLinear))
         return abi::kErrInval;
+    const SwMem sm(dev);
     if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter)))
         return 0;
     if (hw_mode(dev) && !sw_fallback(dev)) return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    return g_sw_backend.blit(sw_base(dev), sw_extent(dev), ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter))
+    return g_sw_backend.blit(sm.base, sm.extent, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter))
                ? 0
                : abi::kErrInval;
 }
@@ -374,12 +382,15 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
         return abi::kErrInval;
     if (d.indexed && (pc.ib.handle == kPipeNone)) return abi::kErrInval;
     if (const int32_t r = resolve(dev, pc, pid, true, d.indexed)) return r;
+    const SwMem sm(dev);
     // state the driver cannot execute runs in software for this draw only
     if (!pc.sw_draw && dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)) {
         if (!sw_fallback(dev)) return abi::kErrNotImpl;
         if (const int32_t r = resolve(dev, pc, pid, true, d.indexed, true)) return r;
     }
-    if (!pc.sw_draw) return dev->pipe_draw(dev, pc.st, d) ? (++g_pipe_hw_draws, pc.st.dirty = 0, 0) : abi::kErrInval;
+    if (!pc.sw_draw) {
+        return dev->pipe_draw && dev->pipe_draw(dev, pc.st, d) ? (++g_pipe_hw_draws, pc.st.dirty = 0, 0) : abi::kErrInval;
+    }
     if (!g_sw_backend.draw) return abi::kErrNotImpl;
     ++g_pipe_sw_draws;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // surfaces may be written by the GPU
@@ -390,7 +401,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
             dev->hw_sync_front(dev, static_cast<uint32_t>(cv.vram), 0u, 0u, dev->width, dev->height);
         }
     }
-    return g_sw_backend.draw(sw_base(dev), sw_extent(dev), pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
+    return g_sw_backend.draw(sm.base, sm.extent, pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
 }
 
 pipe::Stencil stencil(const uint8_t* p) {
@@ -627,6 +638,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         for (uint32_t i = 0; i < 4; ++i) c.color[i] = finite(argf(2 + i)) ? argf(2 + i) : 0.0f;
         c.depth = clampf(argf(6), 0.0f, 1.0f), c.stencil = static_cast<uint8_t>(arg(7));
         if (const int32_t r = resolve(dev, pc, pid, false)) return r;
+        const SwMem sm(dev);
         // targets the driver cannot clear are cleared in software when its layouts are linear
         if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return 0;
         if ((hw_mode(dev) && !sw_fallback(dev)) || !g_sw_backend.clear) return hw_mode(dev) ? abi::kErrInval : abi::kErrNotImpl;
@@ -635,7 +647,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
             st.color[0].width == dev->width && st.color[0].height == dev->height) {
             dev->hw_sync_front(dev, static_cast<uint32_t>(st.color[0].mem.vram), 0u, 0u, dev->width, dev->height);
         }
-        return g_sw_backend.clear(sw_base(dev), sw_extent(dev), st, c) ? 0 : abi::kErrInval;
+        return g_sw_backend.clear(sm.base, sm.extent, st, c) ? 0 : abi::kErrInval;
     }
     case GpuCmdOp::kBufWrite: {
         BoView v;
