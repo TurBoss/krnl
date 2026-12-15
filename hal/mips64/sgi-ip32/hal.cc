@@ -4,6 +4,7 @@
 
 #include "abi/ring.h"
 #include "hal/hal.h"
+#include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"
 
@@ -70,9 +71,9 @@ bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 
-// Software page table indexed by [asid][page_idx] (used directly by trap.S).
-// 12 aspaces (ASID 1..12) x 1024 4 KiB pages (4 MiB user window) = 104 KiB.
-alignas(64) uint64_t g_aspace_pt[17][1024];
+// Software page table chunks of the loaded address space, read by the refill handler
+// in trap.S: each 4 KiB chunk holds the EntryLo values of 2 MiB of the user window.
+uint64_t* g_cur_pt[2];
 
 [[noreturn]] void hal_enter_user_mode_asm(const TrapFrame* frame);
 }
@@ -81,6 +82,7 @@ namespace {
 
 constexpr uint64_t kKseg0Base = 0xFFFFFFFF80000000ULL;
 constexpr uint64_t kKseg1Base = 0xFFFFFFFFA0000000ULL;
+constexpr uint64_t kKseg0Size = 0x20000000ULL;
 
 // SGI O2 (IP32) MACE ISA 16550A UART (tty0) at phys 0x1F390000, 0x100 register stride.
 constexpr hal::IrqId kConsoleIrq = 1;
@@ -97,7 +99,12 @@ constexpr uint64_t kMipsTimerFreqHz = 50'000'000ULL;
 // 64-bit XUSEG user window (matches user/user64.ld).
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL;
 constexpr size_t    kUserVirtSize = 4 * 1024 * 1024;
-constexpr size_t    kMaxAspaces   = 16;
+constexpr size_t    kPtPerChunk   = 4096 / sizeof(uint64_t);
+constexpr size_t    kPtChunks     = (kUserVirtSize >> 12) / kPtPerChunk;
+static_assert(kPtChunks == sizeof(g_cur_pt) / sizeof(g_cur_pt[0]), "trap.S refill chunk layout");
+
+// EntryHi.ASID is 8 bits; ASID 0 is never handed out so invalidated TLB slots never match.
+constexpr uint64_t kAsidMask = 0xFF;
 
 // CP0_Status for User mode: CU1 (FPU) | FR (32x64-bit FPR) | IM7 (timer) | KX | UX | KSU=User(2) | EXL | IE
 constexpr uint64_t kUserStatus = (1ULL << 29) | (1ULL << 26) | (1ULL << 15) | (1ULL << 7) | (1ULL << 5) | (2ULL << 3) | (1ULL << 1) | (1ULL << 0);
@@ -192,13 +199,7 @@ void install_vector(uintptr_t vec_addr, void (*handler)()) {
 
 uint32_t tlb_entries() { return g_rm5200 ? 48 : 64; }
 
-void tlb_init() {
-    uint32_t prid;
-    asm volatile("mfc0 %0, $15" : "=r"(prid));
-    g_rm5200 = ((prid >> 8) & 0xffu) == 0x28;
-    // Invalidate every slot with a unique dummy VPN2 in KSEG0.
-    asm volatile("mtc0 $zero, $5" ::: "memory"); // CP0_PageMask = 0 (4 KiB pages)
-    asm volatile("mtc0 $zero, $6" ::: "memory"); // CP0_Wired = 0
+void tlb_flush_all() {
     for (uint32_t i = 0; i < tlb_entries(); ++i) {
         const uint64_t dummy_hi = kKseg0Base + (static_cast<uint64_t>(i) << 13);
         asm volatile(
@@ -215,26 +216,74 @@ void tlb_init() {
     }
 }
 
-bool g_aspace_used[kMaxAspaces];
-
-hal::AspaceId aspace_create() {
-    for (size_t i = 0; i < kMaxAspaces; ++i) {
-        if (!g_aspace_used[i]) {
-            g_aspace_used[i] = true;
-            const hal::AspaceId id = static_cast<hal::AspaceId>(i + 1);
-            for (size_t p = 0; p < 1024; ++p) g_aspace_pt[id][p] = 0;
-            return id;
-        }
-    }
-    return hal::kInvalidAspace;
+void tlb_init() {
+    uint32_t prid;
+    asm volatile("mfc0 %0, $15" : "=r"(prid));
+    g_rm5200 = ((prid >> 8) & 0xffu) == 0x28;
+    // Invalidate every slot with a unique dummy VPN2 in KSEG0.
+    asm volatile("mtc0 $zero, $5" ::: "memory"); // CP0_PageMask = 0 (4 KiB pages)
+    asm volatile("mtc0 $zero, $6" ::: "memory"); // CP0_Wired = 0
+    tlb_flush_all();
 }
 
+// Hardware ASIDs are decoupled from AspaceIds and assigned on switch; asid holds
+// generation | ASID and is stale once the generation moves on.
+struct AspaceRec {
+    uint64_t* pt[kPtChunks];
+    uint64_t asid;
+};
+hal::AspaceRegistry<AspaceRec> g_aspaces;
+uint64_t g_asid_gen = kAsidMask + 1;
+uint64_t g_asid_next = 1;
 hal::AspaceId g_loaded_aspace = hal::kInvalidAspace;
 
-void aspace_destroy(hal::AspaceId aspace) {
-    if (aspace == hal::kInvalidAspace || aspace > kMaxAspaces) return;
-    for (size_t p = 0; p < 1024; ++p) g_aspace_pt[aspace][p] = 0;
-    // Targeted per-ASID TLB invalidation (preserves TLB entries of all other active processes).
+// KSEG0 reaches the low 512 MiB of physical memory only.
+uintptr_t kseg0_ptr(hal::PhysAddr pa) { return pa < kKseg0Size ? static_cast<uintptr_t>(kKseg0Base + pa) : 0; }
+
+bool asid_live(const AspaceRec* r) { return r->asid != 0 && (r->asid & ~kAsidMask) == g_asid_gen; }
+
+// Uniprocessor: when the 8-bit space is used up, start a new generation and flush the TLB.
+uint64_t asid_get(AspaceRec* r) {
+    if (!asid_live(r)) {
+        if (g_asid_next > kAsidMask) {
+            g_asid_gen += kAsidMask + 1;
+            g_asid_next = 1;
+            tlb_flush_all();
+        }
+        r->asid = g_asid_gen | g_asid_next++;
+    }
+    return r->asid & kAsidMask;
+}
+
+uint64_t& pte(AspaceRec* r, size_t idx) { return r->pt[idx / kPtPerChunk][idx % kPtPerChunk]; }
+
+void free_pt(AspaceRec* r) {
+    for (size_t i = 0; i < kPtChunks; ++i) {
+        if (r->pt[i] && g_callbacks && g_callbacks->free_pt_page)
+            g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(r->pt[i]) - kKseg0Base));
+        r->pt[i] = nullptr;
+    }
+}
+
+hal::AspaceId aspace_create() {
+    const hal::AspaceId id = g_aspaces.alloc();
+    if (id == hal::kInvalidAspace) return id;
+    AspaceRec* r = g_aspaces.get(id);
+    for (size_t i = 0; i < kPtChunks; ++i) {
+        const hal::PhysAddr pa = g_callbacks && g_callbacks->alloc_pt_page ? g_callbacks->alloc_pt_page() : 0;
+        r->pt[i] = reinterpret_cast<uint64_t*>(pa ? kseg0_ptr(pa) : 0);
+        if (!r->pt[i]) {
+            if (pa && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pa);
+            free_pt(r);
+            g_aspaces.release(id);
+            return hal::kInvalidAspace;
+        }
+        for (size_t p = 0; p < kPtPerChunk; ++p) r->pt[i][p] = 0;
+    }
+    return id;
+}
+
+void tlb_flush_asid(uint64_t asid) {
     uint64_t saved_hi = 0;
     asm volatile("dmfc0 %0, $10" : "=r"(saved_hi));
     for (uint32_t idx = 0; idx < tlb_entries(); ++idx) {
@@ -248,32 +297,42 @@ void aspace_destroy(hal::AspaceId aspace) {
             : "=r"(ehi)
             : "r"(idx)
             : "memory");
-        if ((ehi & 0xFFULL) == static_cast<uint64_t>(aspace)) {
-            const uint64_t dummy_hi = 0xFFFFFFFF80000000ULL + (static_cast<uint64_t>(idx) << 13);
-            const uint64_t zero = 0;
+        if ((ehi & kAsidMask) == asid) {
+            const uint64_t dummy_hi = kKseg0Base + (static_cast<uint64_t>(idx) << 13);
             asm volatile(
                 "dmtc0 %0, $10\n"
-                "dmtc0 %1, $2\n"
-                "dmtc0 %1, $3\n"
+                "dmtc0 $zero, $2\n"
+                "dmtc0 $zero, $3\n"
                 "nop; nop\n"
                 "tlbwi\n"
                 "nop; nop\n"
                 :
-                : "r"(dummy_hi), "r"(zero)
+                : "r"(dummy_hi)
                 : "memory");
         }
     }
     asm volatile("dmtc0 %0, $10; nop; nop" : : "r"(saved_hi) : "memory");
+}
+
+void aspace_destroy(hal::AspaceId aspace) {
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return;
+    if (g_loaded_aspace == aspace) {
+        g_loaded_aspace = hal::kInvalidAspace;
+        for (size_t i = 0; i < kPtChunks; ++i) g_cur_pt[i] = nullptr;
+    }
     if (g_current_aspace == aspace) g_current_aspace = hal::kInvalidAspace;
-    if (g_loaded_aspace == aspace) g_loaded_aspace = hal::kInvalidAspace;
-    g_aspace_used[aspace - 1] = false;
+    if (asid_live(r)) tlb_flush_asid(r->asid & kAsidMask);
+    free_pt(r);
+    g_aspaces.release(aspace);
 }
 
 // Reports a resident user page from the software page table the TLB refill loads.
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if (aspace == hal::kInvalidAspace || aspace > kMaxAspaces) return false;
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return false;
     if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t lo = g_aspace_pt[aspace][static_cast<size_t>((va - kUserVirtBase) >> 12)];
+    const uint64_t lo = pte(r, static_cast<size_t>((va - kUserVirtBase) >> 12));
     if ((lo & (1ULL << 1)) == 0) return false;
     if (out_pa) *out_pa = static_cast<hal::PhysAddr>((lo >> 6) << 12);
     if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((lo & (1ULL << 2)) ? hal::kMapWrite : 0u);
@@ -281,26 +340,28 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if (aspace == hal::kInvalidAspace || aspace > kMaxAspaces) return false;
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const size_t idx = static_cast<size_t>((va - kUserVirtBase) >> 12);
 
     // MIPS64 EntryLo format: PFN[bits 35:6] | C[5:3] | D[2] | V[1] | G[0]
     // CCA = 2 (uncached) for device MMIO, CCA = 3 (cacheable noncoherent) for RAM.
     if (flags == 0) {
-        g_aspace_pt[aspace][idx] = 0;
+        pte(r, idx) = 0;
     } else {
         const uint64_t cca = (flags & hal::kMapDevice) ? 2ULL : 3ULL;
         const uint64_t dirty = ((flags & hal::kMapWrite) || (flags & hal::kMapDevice)) ? (1ULL << 2) : 0ULL;
-        const uint64_t entry_lo = ((pa >> 12) << 6) | (cca << 3) | dirty | (1ULL << 1);
-        g_aspace_pt[aspace][idx] = entry_lo;
+        pte(r, idx) = ((pa >> 12) << 6) | (cca << 3) | dirty | (1ULL << 1);
     }
+    // Without a live ASID the TLB holds nothing of this address space.
+    if (!asid_live(r)) return true;
 
     // If this even/odd VPN2 pair is already cached in the hardware TLB, update it in place
     // so a previously invalid sibling half never triggers a spurious TLB Invalid fault.
-    const uint64_t entry_hi = (static_cast<uint64_t>(va) & ~0x1FFFULL) | static_cast<uint64_t>(aspace);
+    const uint64_t entry_hi = (static_cast<uint64_t>(va) & ~0x1FFFULL) | (r->asid & kAsidMask);
     const size_t even_idx = idx & ~static_cast<size_t>(1);
-    const uint64_t lo0 = g_aspace_pt[aspace][even_idx], lo1 = g_aspace_pt[aspace][even_idx + 1];
+    const uint64_t lo0 = pte(r, even_idx), lo1 = pte(r, even_idx + 1);
 
     uint64_t saved_hi = 0;
     int32_t probe_idx = -1;
@@ -330,11 +391,13 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 }
 
 void aspace_switch(hal::AspaceId aspace) {
-    if (aspace == hal::kInvalidAspace || aspace > kMaxAspaces) return;
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return;
     g_current_aspace = aspace;
     if (g_loaded_aspace == aspace) return;
     g_loaded_aspace = aspace;
-    const uint64_t entry_hi = static_cast<uint64_t>(aspace);
+    const uint64_t entry_hi = asid_get(r);
+    for (size_t i = 0; i < kPtChunks; ++i) g_cur_pt[i] = r->pt[i];
     asm volatile("dmtc0 %0, $10; nop; nop" : : "r"(entry_hi) : "memory");
 }
 
@@ -351,10 +414,10 @@ void phys_zero(hal::PhysAddr pa, size_t len) {
 }
 
 bool translate_user_byte(hal::VirtAddr va, bool write, hal::PhysAddr* pa_out) {
-    if (g_current_aspace == hal::kInvalidAspace || g_current_aspace > kMaxAspaces) return false;
+    AspaceRec* r = g_aspaces.get(g_current_aspace);
+    if (!r) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const size_t idx = static_cast<size_t>((va - kUserVirtBase) >> 12);
-    const uint64_t entry_lo = g_aspace_pt[g_current_aspace][idx];
+    const uint64_t entry_lo = pte(r, static_cast<size_t>((va - kUserVirtBase) >> 12));
     if ((entry_lo & 2ULL) == 0) return false; // V bit not set
     if (write && (entry_lo & 4ULL) == 0) return false; // D bit not set (RO/CoW page)
     const uint64_t page_pa = (entry_lo >> 6) << 12;
@@ -389,7 +452,10 @@ uint64_t rtc_read_epoch() {
     return hal::mc146818_unix_secs([](uint8_t reg) { return mmio_r8(kMaceRtcBase + static_cast<uintptr_t>(reg) * 0x100u); });
 }
 
-void register_callbacks(const hal::KernelCallbacks* callbacks) { g_callbacks = callbacks; }
+void register_callbacks(const hal::KernelCallbacks* callbacks) {
+    g_callbacks = callbacks;
+    g_aspaces.init(callbacks, kseg0_ptr, 0);
+}
 bool irq_enable(hal::IrqId) { return true; }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
