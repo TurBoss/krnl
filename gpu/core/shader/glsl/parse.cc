@@ -1454,9 +1454,15 @@ void Parser::function(const Type& ret, const Token& name) {
         if (!same) continue;
         fid = f;
         if (fn.ret != ret) error(name, "function redeclared with a different return type");
-        for (uint32_t i = 0; i < fn.nparams; ++i)
-            if (sh.syms[sh.lists[fn.params + i]].qual != sh.syms[params[i]].qual)
+        // Parameter qualifiers including const must match the prototype (GLSL 1.10 section 6.1)
+        for (uint32_t i = 0; i < fn.nparams; ++i) {
+            const Symbol& a = sh.syms[sh.lists[fn.params + i]];
+            const Symbol& b = sh.syms[params[i]];
+            if (a.qual != b.qual || (a.flags & kSymReadOnly) != (b.flags & kSymReadOnly)) {
                 error(name, "function redeclared with different parameter qualifiers");
+                break;
+            }
+        }
         break;
     }
     const bool body = is(T::kLBrace);
