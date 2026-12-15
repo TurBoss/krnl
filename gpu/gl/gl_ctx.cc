@@ -2729,7 +2729,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
                   GLenum format, GLenum type, const void* pixels) {
     // Argument errors of GL 2.1 section 3.8.1
     if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
-    if (!px_valid(format, type)) return set_err(GL_INVALID_ENUM);
+    if (format == GL_STENCIL_INDEX || !px_valid(format, type)) return set_err(GL_INVALID_ENUM);
     const GLenum base = base_internal_format(internalformat);
     if (base == GL_NONE || level < 0 || level > 15 || width < 0 || height < 0 || (border != 0 && border != 1))
         return set_err(GL_INVALID_VALUE);
@@ -3758,19 +3758,21 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffse
 
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
                   GLenum format, GLenum type, GLvoid* pixels) {
-    if (!pixels || width <= 0 || height <= 0) return;
     GlContext& g = ctx();
-    if (!g.ready || g.shm_buf == nullptr) return;
+    // Argument errors of GL 2.1 section 4.3.2
+    if (width < 0 || height < 0) return set_err(GL_INVALID_VALUE);
+    if (!px_valid(format, type) || format == GL_INTENSITY) return set_err(GL_INVALID_ENUM);
+    const bool depth = format == GL_DEPTH_COMPONENT, stencil = format == GL_STENCIL_INDEX;
+    // Depth and stencil live in the window Z24S8 buffer; FBOs have no depth/stencil attachments
+    const bool zs_ok = g.z_bo && active_fb_width(g) == g.width && active_fb_height(g) == g.height &&
+                       find_fbo(g, g.bound_fbo) == nullptr;
+    if ((depth || stencil) && !zs_ok) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (!pixels || width == 0 || height == 0 || !g.ready || g.shm_buf == nullptr) return;
     flush_tris();
     flush_cs();
 
-    const size_t comps = (format == GL_RED || format == GL_GREEN || format == GL_BLUE ||
-                          format == GL_ALPHA || format == GL_LUMINANCE) ? 1u :
-                         (format == GL_LUMINANCE_ALPHA) ? 2u :
-                         (format == GL_RGB || format == GL_BGR) ? 3u : 4u;
-    const bool is_float = (type == GL_FLOAT);
-    const size_t comp_bytes = is_float ? sizeof(GLfloat) : 1u;
-    const size_t bpp = comps * comp_bytes;
+    const size_t bpp = px_bytes(format, type);
     const size_t pack_row_px = (g.pack_row_len > 0u) ? g.pack_row_len : static_cast<size_t>(width);
     const size_t pack_align = (g.pack_align > 0u) ? g.pack_align : 1u;
     const size_t pack_stride = ((pack_row_px * bpp) + pack_align - 1u) & ~(pack_align - 1u);
@@ -3786,9 +3788,9 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
     const uint32_t fb_w = active_fb_width(g);
     const uint32_t fb_h = active_fb_height(g);
     const uint32_t col_bo = active_color_bo(g);
-    const uint32_t target = (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
+    const uint32_t target = (depth || stencil) ? g.z_bo : (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
     const bool has_alpha = (col_bo != 0u) || ((g.caps & abi::kDrmCapPipe) != 0u);
-    // Zero the requested destination rectangle so out-of-bounds pixels are deterministic (0).
+    // Pixels outside the framebuffer are undefined (section 4.3.2): zero them for determinism.
     for (GLsizei row = 0; row < height; ++row) {
         uint8_t* drow = dst + (static_cast<size_t>(row) + g.pack_skip_rows) * pack_stride +
                         g.pack_skip_px * bpp;
@@ -3834,38 +3836,19 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
                 const uint32_t* srow = src + static_cast<size_t>(r) * static_cast<size_t>(resp.width);
                 for (uint32_t c = 0; c < copy_w; ++c) {
                     const uint32_t px = srow[c];
-                    const uint8_t cr = static_cast<uint8_t>((px >> 16) & 0xFFu);
-                    const uint8_t cg = static_cast<uint8_t>((px >> 8) & 0xFFu);
-                    const uint8_t cb = static_cast<uint8_t>(px & 0xFFu);
-                    const uint8_t ca = has_alpha ? static_cast<uint8_t>((px >> 24) & 0xFFu) : 255u;
-                    uint8_t out_u8[4];
-                    if (format == GL_RGB) {
-                        out_u8[0] = cr; out_u8[1] = cg; out_u8[2] = cb;
-                    } else if (format == GL_BGR) {
-                        out_u8[0] = cb; out_u8[1] = cg; out_u8[2] = cr;
-                    } else if (format == GL_BGRA) {
-                        out_u8[0] = cb; out_u8[1] = cg; out_u8[2] = cr; out_u8[3] = ca;
-                    } else if (format == GL_RED || format == GL_LUMINANCE) {
-                        out_u8[0] = cr;
-                    } else if (format == GL_GREEN) {
-                        out_u8[0] = cg;
-                    } else if (format == GL_BLUE) {
-                        out_u8[0] = cb;
-                    } else if (format == GL_ALPHA) {
-                        out_u8[0] = ca;
-                    } else if (format == GL_LUMINANCE_ALPHA) {
-                        out_u8[0] = cr; out_u8[1] = ca;
-                    } else { // GL_RGBA
-                        out_u8[0] = cr; out_u8[1] = cg; out_u8[2] = cb; out_u8[3] = ca;
-                    }
-                    if (is_float) {
-                        auto* fdst = reinterpret_cast<GLfloat*>(drow + c * bpp);
-                        constexpr float kInv255 = 1.0f / 255.0f;
-                        for (size_t k = 0; k < comps; ++k) fdst[k] = static_cast<float>(out_u8[k]) * kInv255;
+                    float v[4];
+                    if (depth) {
+                        v[0] = static_cast<float>(px & 0xFFFFFFu) / 16777215.0f; // Z24S8: depth in the low 24 bits
+                    } else if (stencil) {
+                        v[0] = static_cast<float>(px >> 24);
                     } else {
-                        uint8_t* udst = drow + c * bpp;
-                        for (size_t k = 0; k < comps; ++k) udst[k] = out_u8[k];
+                        constexpr float kInv255 = 1.0f / 255.0f;
+                        v[0] = static_cast<float>((px >> 16) & 0xFFu) * kInv255;
+                        v[1] = static_cast<float>((px >> 8) & 0xFFu) * kInv255;
+                        v[2] = static_cast<float>(px & 0xFFu) * kInv255;
+                        v[3] = has_alpha ? static_cast<float>(px >> 24) * kInv255 : 1.0f;
                     }
+                    px_pack(format, type, v, drow + c * bpp);
                 }
             }
         }

@@ -1,4 +1,5 @@
-// Pixel unpacking (GL 2.1 sections 3.6.4 - 3.6.5) and conversion to the texture base format (section 3.8.1).
+// Pixel unpacking (GL 2.1 sections 3.6.4 - 3.6.5), conversion to the texture base format (section 3.8.1) and
+// packing of framebuffer pixels (section 4.3.2).
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "gl/gl_int.h"
@@ -9,7 +10,7 @@ namespace {
 uint32_t format_comps(GLenum format) {
     switch (format) {
     case GL_RED: case GL_GREEN: case GL_BLUE: case GL_ALPHA: case GL_LUMINANCE: case GL_DEPTH_COMPONENT:
-    case GL_INTENSITY:
+    case GL_INTENSITY: case GL_STENCIL_INDEX:
         return 1;
     case GL_LUMINANCE_ALPHA: return 2;
     case GL_RGB: case GL_BGR: return 3;
@@ -74,6 +75,35 @@ float component(GLenum type, const uint8_t* p, uint32_t i) {
 }
 
 float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+template <typename T> void store(uint8_t* p, T v) { __builtin_memcpy(p, &v, sizeof(v)); }
+
+// Normalized component to an integer type (GL 2.1 table 4.7): unsigned (2^b - 1)c, signed ((2^b - 1)c - 1) / 2
+void store_component(GLenum type, uint8_t* p, uint32_t i, float c) {
+    auto un = [&](double m) { return static_cast<double>(c) * m + 0.5; };
+    auto sn = [&](double m) { const double v = (static_cast<double>(c) * m - 1.0) * 0.5; return v < 0 ? v - 0.5 : v + 0.5; };
+    switch (type) {
+    case GL_UNSIGNED_BYTE:  p[i] = static_cast<uint8_t>(un(255.0)); break;
+    case GL_BYTE:           p[i] = static_cast<uint8_t>(static_cast<int8_t>(sn(255.0))); break;
+    case GL_UNSIGNED_SHORT: store(p + 2 * i, static_cast<uint16_t>(un(65535.0))); break;
+    case GL_SHORT:          store(p + 2 * i, static_cast<int16_t>(sn(65535.0))); break;
+    case GL_UNSIGNED_INT:   store(p + 4 * i, static_cast<uint32_t>(un(4294967295.0))); break;
+    case GL_INT:            store(p + 4 * i, static_cast<int32_t>(sn(4294967295.0))); break;
+    case GL_FLOAT:          store(p + 4 * i, c); break;
+    default: break;
+    }
+}
+
+// Stencil index to a type: integer types keep the low bits, float the value.
+void store_index(GLenum type, uint8_t* p, uint32_t s) {
+    switch (type) {
+    case GL_UNSIGNED_BYTE: case GL_BYTE:   p[0] = static_cast<uint8_t>(s); break;
+    case GL_UNSIGNED_SHORT: case GL_SHORT: store(p, static_cast<uint16_t>(s)); break;
+    case GL_UNSIGNED_INT: case GL_INT:     store(p, s); break;
+    case GL_FLOAT:                         store(p, static_cast<float>(s)); break;
+    default: break;
+    }
+}
 uint32_t to8(float v) { return static_cast<uint32_t>(clamp01(v) * 255.0f + 0.5f); }
 
 } // namespace
@@ -126,6 +156,55 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
         return;
     }
     for (int i = 0; i < 4; ++i) rgba[i] = rgba[i] * g.px_scale[i] + g.px_bias[i];
+}
+
+// Packs one framebuffer pixel (section 4.3.2): RGBA colour, depth in v[0], or the stencil index in v[0].
+void px_pack(GLenum format, GLenum type, const float v[4], void* dst) {
+    auto* p = static_cast<uint8_t*>(dst);
+    const GlContext& g = ctx();
+    if (format == GL_STENCIL_INDEX) {
+        int64_t s = static_cast<int64_t>(v[0]);
+        s = g.index_shift >= 0 ? s << g.index_shift : s >> -g.index_shift;
+        store_index(type, p, static_cast<uint32_t>(s + g.index_offset));
+        return;
+    }
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t n = 1;
+    if (format == GL_DEPTH_COMPONENT) {
+        c[0] = clamp01(v[0] * g.depth_scale + g.depth_bias);
+    } else {
+        float x[4];
+        for (int i = 0; i < 4; ++i) x[i] = clamp01(v[i] * g.px_scale[i] + g.px_bias[i]);
+        const float l = clamp01(x[0] + x[1] + x[2]); // luminance from RGB (Mesa _mesa_pack_rgba_span_float)
+        switch (format) {
+        case GL_RED:   c[0] = x[0]; break;
+        case GL_GREEN: c[0] = x[1]; break;
+        case GL_BLUE:  c[0] = x[2]; break;
+        case GL_ALPHA: c[0] = x[3]; break;
+        case GL_LUMINANCE: c[0] = l; break;
+        case GL_LUMINANCE_ALPHA: c[0] = l, c[1] = x[3], n = 2; break;
+        case GL_RGB:  c[0] = x[0], c[1] = x[1], c[2] = x[2], n = 3; break;
+        case GL_BGR:  c[0] = x[2], c[1] = x[1], c[2] = x[0], n = 3; break;
+        case GL_BGRA: c[0] = x[2], c[1] = x[1], c[2] = x[0], c[3] = x[3], n = 4; break;
+        default:      for (int i = 0; i < 4; ++i) c[i] = x[i];
+                      n = 4;
+                      break;
+        }
+    }
+    if (const Packed* pk = packed(type)) {
+        uint32_t w = 0, shift = pk->rev ? 0u : pk->bytes * 8u;
+        for (uint32_t i = 0; i < pk->n; ++i) {
+            const uint32_t b = pk->bits[i], mask = (1u << b) - 1u;
+            if (!pk->rev) shift -= b;
+            w |= (static_cast<uint32_t>(c[i] * static_cast<float>(mask) + 0.5f) & mask) << shift;
+            if (pk->rev) shift += b;
+        }
+        if (pk->bytes == 1) p[0] = static_cast<uint8_t>(w);
+        else if (pk->bytes == 2) store(p, static_cast<uint16_t>(w));
+        else store(p, w);
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) store_component(type, p, i, c[i]);
 }
 
 // Base internal format of a texture internalformat (GL 2.1 tables 3.15 - 3.17), GL_NONE if unknown.
