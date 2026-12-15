@@ -5,6 +5,8 @@
 // their per-HAL records live in pages taken from the kernel's page-table allocator,
 // so the number of address spaces is bounded only by memory and, where IDs double
 // as hardware TLB tags (ASID, PCID, context), by the tag width the HAL reports.
+// alloc and release may run concurrently on several CPUs; get is lock-free because
+// directory and leaf pages are only ever added and are published with release stores.
 #pragma once
 
 #include "hal/hal.h"
@@ -27,41 +29,45 @@ public:
 
     // Returns a fresh ID with a zeroed record, or kInvalidAspace when tags or memory run out.
     AspaceId alloc() {
+        Guard g(lock_);
         for (uint32_t idx = hint_;; ++idx) {
             if (max_ids_ != 0 && idx >= max_ids_) return kInvalidAspace;
             Slot* s = slot(idx, true);
             if (!s) return kInvalidAspace;
             if (s->used) continue;
-            s->used = 1;
             s->rec = Rec{};
+            __atomic_store_n(&s->used, 1u, __ATOMIC_RELEASE);
             hint_ = idx + 1;
             return static_cast<AspaceId>(idx + 1);
         }
     }
 
     void release(AspaceId id) {
+        Guard g(lock_);
         Slot* s = id ? slot(id - 1, false) : nullptr;
         if (!s || !s->used) return;
-        s->used = 0;
+        __atomic_store_n(&s->used, 0u, __ATOMIC_RELEASE);
         if (id - 1 < hint_) hint_ = id - 1;
     }
 
     Rec* get(AspaceId id) {
         Slot* s = id ? slot(id - 1, false) : nullptr;
-        return (s && s->used) ? &s->rec : nullptr;
+        return (s && __atomic_load_n(&s->used, __ATOMIC_ACQUIRE)) ? &s->rec : nullptr;
     }
 
     // Calls f(id, rec) for every live address space.
     template <typename F>
     void for_each(F f) {
         uint32_t base = 0;
-        for (uintptr_t d = dir_; d; d = as_dir(d)->next) {
+        for (PhysAddr d = load(dir_); d; d = load(as_dir(d)->next)) {
             Dir* dir = as_dir(d);
             for (size_t l = 0; l < kDirSlots; ++l, base += kPerLeaf) {
-                if (!dir->leaf[l]) continue;
-                Slot* leaf = reinterpret_cast<Slot*>(to_virt_(dir->leaf[l]));
+                const PhysAddr lp = load(dir->leaf[l]);
+                if (!lp) continue;
+                Slot* leaf = reinterpret_cast<Slot*>(to_virt_(lp));
                 for (size_t i = 0; i < kPerLeaf; ++i)
-                    if (leaf[i].used) f(static_cast<AspaceId>(base + i + 1), leaf[i].rec);
+                    if (__atomic_load_n(&leaf[i].used, __ATOMIC_ACQUIRE))
+                        f(static_cast<AspaceId>(base + i + 1), leaf[i].rec);
             }
         }
     }
@@ -80,6 +86,17 @@ private:
     };
     static_assert(sizeof(Dir) <= kPage && kPerLeaf > 0, "registry page layout");
 
+    struct Guard {
+        explicit Guard(bool& l) : l_(l) {
+            while (__atomic_test_and_set(&l_, __ATOMIC_ACQUIRE))
+                while (__atomic_load_n(&l_, __ATOMIC_RELAXED)) {}
+        }
+        ~Guard() { __atomic_clear(&l_, __ATOMIC_RELEASE); }
+        bool& l_;
+    };
+
+    static PhysAddr load(const PhysAddr& p) { return __atomic_load_n(&p, __ATOMIC_ACQUIRE); }
+
     Dir* as_dir(PhysAddr pa) const { return reinterpret_cast<Dir*>(to_virt_(pa)); }
 
     PhysAddr zeroed_page() {
@@ -91,22 +108,24 @@ private:
         return pa;
     }
 
+    // Returns the page behind link, adding a zeroed one when grow is set (callers then hold lock_).
+    PhysAddr page_at(PhysAddr& link, bool grow) {
+        PhysAddr pa = load(link);
+        if (pa || !grow) return pa;
+        if ((pa = zeroed_page())) __atomic_store_n(&link, pa, __ATOMIC_RELEASE);
+        return pa;
+    }
+
     Slot* slot(uint32_t idx, bool grow) {
         size_t leaf_no = idx / kPerLeaf;
         PhysAddr* link = &dir_;
         for (;;) {
-            if (!*link) {
-                if (!grow) return nullptr;
-                if (!(*link = zeroed_page())) return nullptr;
-            }
-            Dir* dir = as_dir(*link);
+            const PhysAddr dpa = page_at(*link, grow);
+            if (!dpa) return nullptr;
+            Dir* dir = as_dir(dpa);
             if (leaf_no < kDirSlots) {
-                PhysAddr& leaf = dir->leaf[leaf_no];
-                if (!leaf) {
-                    if (!grow) return nullptr;
-                    if (!(leaf = zeroed_page())) return nullptr;
-                }
-                return reinterpret_cast<Slot*>(to_virt_(leaf)) + idx % kPerLeaf;
+                const PhysAddr lpa = page_at(dir->leaf[leaf_no], grow);
+                return lpa ? reinterpret_cast<Slot*>(to_virt_(lpa)) + idx % kPerLeaf : nullptr;
             }
             leaf_no -= kDirSlots;
             link = &dir->next;
@@ -117,6 +136,7 @@ private:
     ToVirt to_virt_ = nullptr;
     PhysAddr dir_ = 0;
     uint32_t max_ids_ = 0, hint_ = 0;
+    bool lock_ = false;
 };
 
 } // namespace hal
