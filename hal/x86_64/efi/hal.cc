@@ -1124,6 +1124,32 @@ hal::AspaceId g_current_aspace[hal::kMaxCpus] = {
     hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace,
 };
 
+// Saved user registers in report order for kernel fault logs.
+constexpr hal::RegDesc kCtxRegs[] = {
+    {"rip", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rip)), 8, hal::RegRole::kPc},
+    {"rsp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rsp)), 8, hal::RegRole::kSp},
+    {"rbp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rbp)), 8, hal::RegRole::kFp},
+    {"rax", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rax)), 8, hal::RegRole::kGp},
+    {"rbx", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rbx)), 8, hal::RegRole::kGp},
+    {"rcx", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rcx)), 8, hal::RegRole::kGp},
+    {"rdx", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rdx)), 8, hal::RegRole::kGp},
+    {"rsi", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rsi)), 8, hal::RegRole::kGp},
+    {"rdi", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rdi)), 8, hal::RegRole::kGp},
+    {"r8", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r8)), 8, hal::RegRole::kGp},
+    {"r9", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r9)), 8, hal::RegRole::kGp},
+    {"r10", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r10)), 8, hal::RegRole::kGp},
+    {"r11", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r11)), 8, hal::RegRole::kGp},
+    {"r12", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r12)), 8, hal::RegRole::kGp},
+    {"r13", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r13)), 8, hal::RegRole::kGp},
+    {"r14", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r14)), 8, hal::RegRole::kGp},
+    {"r15", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, r15)), 8, hal::RegRole::kGp},
+    {"rflags", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, rflags)), 8, hal::RegRole::kStatus},
+    {"err", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, error_code)), 8, hal::RegRole::kStatus},
+};
+bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
+    return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
     auto* bytes = reinterpret_cast<uint8_t*>(f);
@@ -1812,6 +1838,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

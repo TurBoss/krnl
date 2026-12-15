@@ -905,6 +905,24 @@ hal::AspaceId g_current_aspace[hal::kMaxCpus] = {
     hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace, hal::kInvalidAspace,
 };
 
+// Saved user registers in report order for kernel fault logs.
+constexpr hal::RegDesc kCtxRegs[] = {
+    {"eip", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, eip)), 4, hal::RegRole::kPc},
+    {"esp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, user_esp)), 4, hal::RegRole::kSp},
+    {"ebp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, ebp)), 4, hal::RegRole::kFp},
+    {"eax", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, eax)), 4, hal::RegRole::kGp},
+    {"ebx", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, ebx)), 4, hal::RegRole::kGp},
+    {"ecx", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, ecx)), 4, hal::RegRole::kGp},
+    {"edx", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, edx)), 4, hal::RegRole::kGp},
+    {"esi", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, esi)), 4, hal::RegRole::kGp},
+    {"edi", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, edi)), 4, hal::RegRole::kGp},
+    {"eflags", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, eflags)), 4, hal::RegRole::kStatus},
+    {"err", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, error_code)), 4, hal::RegRole::kStatus},
+};
+bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
+    return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
     auto* bytes = reinterpret_cast<uint8_t*>(f);
@@ -1385,6 +1403,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

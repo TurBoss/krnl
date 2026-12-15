@@ -95,6 +95,48 @@ struct TrapFrame64 {
     uint64_t sfar;   // 296
     uint64_t pad[2]; // 304..319
 };
+
+// Saved user registers in report order for kernel fault logs.
+constexpr hal::RegDesc kCtxRegs[] = {
+    {"pc", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, tpc)), 8, hal::RegRole::kPc},
+    {"npc", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, tnpc)), 8, hal::RegRole::kGp},
+    {"sp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, o[6])), 8, hal::RegRole::kSp},
+    {"fp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[6])), 8, hal::RegRole::kFp},
+    {"o7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, o[7])), 8, hal::RegRole::kRa},
+    {"g1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, g[1])), 8, hal::RegRole::kGp},
+    {"g2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, g[2])), 8, hal::RegRole::kGp},
+    {"g3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, g[3])), 8, hal::RegRole::kGp},
+    {"g4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, g[4])), 8, hal::RegRole::kGp},
+    {"g5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, g[5])), 8, hal::RegRole::kGp},
+    {"g6", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, g[6])), 8, hal::RegRole::kGp},
+    {"g7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, g[7])), 8, hal::RegRole::kGp},
+    {"o0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, o[0])), 8, hal::RegRole::kGp},
+    {"o1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, o[1])), 8, hal::RegRole::kGp},
+    {"o2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, o[2])), 8, hal::RegRole::kGp},
+    {"o3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, o[3])), 8, hal::RegRole::kGp},
+    {"o4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, o[4])), 8, hal::RegRole::kGp},
+    {"o5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, o[5])), 8, hal::RegRole::kGp},
+    {"l0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, l[0])), 8, hal::RegRole::kGp},
+    {"l1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, l[1])), 8, hal::RegRole::kGp},
+    {"l2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, l[2])), 8, hal::RegRole::kGp},
+    {"l3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, l[3])), 8, hal::RegRole::kGp},
+    {"l4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, l[4])), 8, hal::RegRole::kGp},
+    {"l5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, l[5])), 8, hal::RegRole::kGp},
+    {"l6", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, l[6])), 8, hal::RegRole::kGp},
+    {"l7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, l[7])), 8, hal::RegRole::kGp},
+    {"i0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[0])), 8, hal::RegRole::kGp},
+    {"i1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[1])), 8, hal::RegRole::kGp},
+    {"i2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[2])), 8, hal::RegRole::kGp},
+    {"i3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[3])), 8, hal::RegRole::kGp},
+    {"i4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[4])), 8, hal::RegRole::kGp},
+    {"i5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[5])), 8, hal::RegRole::kGp},
+    {"i7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, i[7])), 8, hal::RegRole::kGp},
+    {"tstate", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, tstate)), 8, hal::RegRole::kStatus},
+    {"y", static_cast<uint16_t>(__builtin_offsetof(TrapFrame64, y)), 8, hal::RegRole::kGp},
+};
+bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
+    return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
 static_assert(sizeof(TrapFrame64) == 320, "TrapFrame64 must be 320 bytes");
 static_assert(sizeof(TrapFrame64) <= sizeof(hal::TaskContext::storage), "TaskContext::storage too small for SPARC64");
 
@@ -409,6 +451,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .ctx_set_retval = [](hal::TaskContext* ctx, hal::Word value) {
             reinterpret_cast<TrapFrame64*>(ctx)->o[0] = value;
         },
+        .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

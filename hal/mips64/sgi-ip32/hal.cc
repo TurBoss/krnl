@@ -24,6 +24,50 @@ struct TrapFrame {
     uint64_t badvaddr;
 };
 
+// Saved user registers in report order for kernel fault logs.
+constexpr hal::RegDesc kCtxRegs[] = {
+    {"pc", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, epc)), 8, hal::RegRole::kPc},
+    {"sp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[29])), 8, hal::RegRole::kSp},
+    {"s8", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[30])), 8, hal::RegRole::kFp},
+    {"ra", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[31])), 8, hal::RegRole::kRa},
+    {"at", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[1])), 8, hal::RegRole::kGp},
+    {"v0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[2])), 8, hal::RegRole::kGp},
+    {"v1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[3])), 8, hal::RegRole::kGp},
+    {"a0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[4])), 8, hal::RegRole::kGp},
+    {"a1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[5])), 8, hal::RegRole::kGp},
+    {"a2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[6])), 8, hal::RegRole::kGp},
+    {"a3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[7])), 8, hal::RegRole::kGp},
+    {"a4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[8])), 8, hal::RegRole::kGp},
+    {"a5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[9])), 8, hal::RegRole::kGp},
+    {"a6", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[10])), 8, hal::RegRole::kGp},
+    {"a7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[11])), 8, hal::RegRole::kGp},
+    {"t0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[12])), 8, hal::RegRole::kGp},
+    {"t1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[13])), 8, hal::RegRole::kGp},
+    {"t2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[14])), 8, hal::RegRole::kGp},
+    {"t3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[15])), 8, hal::RegRole::kGp},
+    {"s0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[16])), 8, hal::RegRole::kGp},
+    {"s1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[17])), 8, hal::RegRole::kGp},
+    {"s2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[18])), 8, hal::RegRole::kGp},
+    {"s3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[19])), 8, hal::RegRole::kGp},
+    {"s4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[20])), 8, hal::RegRole::kGp},
+    {"s5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[21])), 8, hal::RegRole::kGp},
+    {"s6", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[22])), 8, hal::RegRole::kGp},
+    {"s7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[23])), 8, hal::RegRole::kGp},
+    {"t8", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[24])), 8, hal::RegRole::kGp},
+    {"t9", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[25])), 8, hal::RegRole::kGp},
+    {"k0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[26])), 8, hal::RegRole::kGp},
+    {"k1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[27])), 8, hal::RegRole::kGp},
+    {"gp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gpr[28])), 8, hal::RegRole::kGp},
+    {"lo", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, lo)), 8, hal::RegRole::kGp},
+    {"hi", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, hi)), 8, hal::RegRole::kGp},
+    {"status", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, status)), 8, hal::RegRole::kStatus},
+    {"cause", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, cause)), 8, hal::RegRole::kStatus},
+    {"badva", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, badvaddr)), 8, hal::RegRole::kStatus},
+};
+bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
+    return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 
 // Software page table indexed by [asid][page_idx] (used directly by trap.S).
@@ -633,6 +677,7 @@ extern "C" [[noreturn]] void hal_main() {
         .task_init_context  = task_init_context,
         .ctx_get_retval     = ctx_get_retval,
         .ctx_set_retval     = ctx_set_retval,
+        .ctx_reg = ctx_reg,
         .task_grant_io      = task_grant_io,
         .task_set_current   = task_set_current,
         .task_run_current   = task_run_current,

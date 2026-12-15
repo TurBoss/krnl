@@ -525,6 +525,46 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->sstatus = (1ULL << 5) | (1ULL << 13); // SPIE=1, SPP=0, FS=Initial (FPU enabled)
 }
 
+// Saved user registers in report order for kernel fault logs.
+constexpr hal::RegDesc kCtxRegs[] = {
+    {"pc", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, sepc)), 8, hal::RegRole::kPc},
+    {"sp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, sp)), 8, hal::RegRole::kSp},
+    {"s0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s0)), 8, hal::RegRole::kFp},
+    {"ra", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, ra)), 8, hal::RegRole::kRa},
+    {"gp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, gp)), 8, hal::RegRole::kGp},
+    {"tp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, tp)), 8, hal::RegRole::kGp},
+    {"t0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t0)), 8, hal::RegRole::kGp},
+    {"t1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t1)), 8, hal::RegRole::kGp},
+    {"t2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t2)), 8, hal::RegRole::kGp},
+    {"s1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s1)), 8, hal::RegRole::kGp},
+    {"a0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, a0)), 8, hal::RegRole::kGp},
+    {"a1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, a1)), 8, hal::RegRole::kGp},
+    {"a2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, a2)), 8, hal::RegRole::kGp},
+    {"a3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, a3)), 8, hal::RegRole::kGp},
+    {"a4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, a4)), 8, hal::RegRole::kGp},
+    {"a5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, a5)), 8, hal::RegRole::kGp},
+    {"a6", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, a6)), 8, hal::RegRole::kGp},
+    {"a7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, a7)), 8, hal::RegRole::kGp},
+    {"s2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s2)), 8, hal::RegRole::kGp},
+    {"s3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s3)), 8, hal::RegRole::kGp},
+    {"s4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s4)), 8, hal::RegRole::kGp},
+    {"s5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s5)), 8, hal::RegRole::kGp},
+    {"s6", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s6)), 8, hal::RegRole::kGp},
+    {"s7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s7)), 8, hal::RegRole::kGp},
+    {"s8", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s8)), 8, hal::RegRole::kGp},
+    {"s9", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s9)), 8, hal::RegRole::kGp},
+    {"s10", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s10)), 8, hal::RegRole::kGp},
+    {"s11", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, s11)), 8, hal::RegRole::kGp},
+    {"t3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t3)), 8, hal::RegRole::kGp},
+    {"t4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t4)), 8, hal::RegRole::kGp},
+    {"t5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t5)), 8, hal::RegRole::kGp},
+    {"t6", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, t6)), 8, hal::RegRole::kGp},
+    {"sstatus", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, sstatus)), 8, hal::RegRole::kStatus},
+};
+bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
+    return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame*>(ctx)->a0;
 }
@@ -754,6 +794,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

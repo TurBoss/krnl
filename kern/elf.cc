@@ -226,6 +226,10 @@ bool load_segment(const hal::HalOps& ops,
         }
     }
     uint64_t load_end = seg_end;
+    if (map_flags & hal::kMapExec) {
+        if (!res.code_hi || vaddr < res.code_lo) res.code_lo = static_cast<hal::VirtAddr>(vaddr);
+        if (vaddr_end > res.code_hi) res.code_hi = static_cast<hal::VirtAddr>(vaddr_end);
+    }
 
     // Large zero-initialized .bss (pure or tail of .data+.bss, > 256 KiB): defer to a demand-paged anonymous VMA.
     if (ops.aspace_query_page != nullptr && (map_flags & hal::kMapExec) == 0 && res.bss_start == 0) {

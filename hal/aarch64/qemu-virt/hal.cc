@@ -562,6 +562,47 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->spsr_el1 = 0;
 }
 
+// Saved user registers in report order for kernel fault logs.
+constexpr hal::RegDesc kCtxRegs[] = {
+    {"pc", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, elr_el1)), 8, hal::RegRole::kPc},
+    {"sp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, sp_el0)), 8, hal::RegRole::kSp},
+    {"fp", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[29])), 8, hal::RegRole::kFp},
+    {"lr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[30])), 8, hal::RegRole::kRa},
+    {"x0", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[0])), 8, hal::RegRole::kGp},
+    {"x1", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[1])), 8, hal::RegRole::kGp},
+    {"x2", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[2])), 8, hal::RegRole::kGp},
+    {"x3", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[3])), 8, hal::RegRole::kGp},
+    {"x4", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[4])), 8, hal::RegRole::kGp},
+    {"x5", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[5])), 8, hal::RegRole::kGp},
+    {"x6", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[6])), 8, hal::RegRole::kGp},
+    {"x7", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[7])), 8, hal::RegRole::kGp},
+    {"x8", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[8])), 8, hal::RegRole::kGp},
+    {"x9", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[9])), 8, hal::RegRole::kGp},
+    {"x10", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[10])), 8, hal::RegRole::kGp},
+    {"x11", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[11])), 8, hal::RegRole::kGp},
+    {"x12", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[12])), 8, hal::RegRole::kGp},
+    {"x13", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[13])), 8, hal::RegRole::kGp},
+    {"x14", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[14])), 8, hal::RegRole::kGp},
+    {"x15", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[15])), 8, hal::RegRole::kGp},
+    {"x16", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[16])), 8, hal::RegRole::kGp},
+    {"x17", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[17])), 8, hal::RegRole::kGp},
+    {"x18", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[18])), 8, hal::RegRole::kGp},
+    {"x19", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[19])), 8, hal::RegRole::kGp},
+    {"x20", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[20])), 8, hal::RegRole::kGp},
+    {"x21", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[21])), 8, hal::RegRole::kGp},
+    {"x22", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[22])), 8, hal::RegRole::kGp},
+    {"x23", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[23])), 8, hal::RegRole::kGp},
+    {"x24", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[24])), 8, hal::RegRole::kGp},
+    {"x25", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[25])), 8, hal::RegRole::kGp},
+    {"x26", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[26])), 8, hal::RegRole::kGp},
+    {"x27", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[27])), 8, hal::RegRole::kGp},
+    {"x28", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, x[28])), 8, hal::RegRole::kGp},
+    {"spsr", static_cast<uint16_t>(__builtin_offsetof(TrapFrame, spsr_el1)), 8, hal::RegRole::kStatus},
+};
+bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
+    return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
+}
+
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame*>(ctx)->x[0];
 }
@@ -766,6 +807,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .task_init_context = task_init_context,
         .ctx_get_retval = ctx_get_retval,
         .ctx_set_retval = ctx_set_retval,
+        .ctx_reg = ctx_reg,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,

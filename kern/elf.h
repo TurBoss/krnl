@@ -18,6 +18,7 @@ struct ElfLoadResult {
     hal::VirtAddr max_vaddr;
     hal::VirtAddr bss_start;
     hal::VirtAddr bss_end;
+    hal::VirtAddr code_lo, code_hi; // span of executable segments, for fault backtraces
     PageArray pages;
 };
 

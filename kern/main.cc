@@ -49,7 +49,7 @@ inline void note_timer_deadline(uint64_t tick) {
     }
 }
 
-constexpr size_t kMaxShmObjects = 64;
+constexpr size_t kMaxShmObjects = abi::kMaxShmObjects;
 constexpr size_t kMaxShmPagesPerObj = 16;
 constexpr uint64_t kShmAllowCore1 = 1ULL << 63;
 constexpr uint32_t kReqOwnerCore1 = 0xFFFFFFFEu;
@@ -969,6 +969,7 @@ struct Task {
     uint8_t batch_done;
     bool batch_ready;
     hal::VirtAddr heap_next;
+    hal::VirtAddr code_lo, code_hi; // executable image span, for fault backtraces
     hal::VirtAddr mmap_next;
     Vma vmas[kMaxVmasPerTask];
     uint64_t sleep_until_tick;
@@ -5739,6 +5740,7 @@ struct DynamicElfStage {
     t.pending_ipc_status = 0;
     t.pending_ipc_svc = 0;
     t.owned.transfer_from(g_pmm, elf.pages);
+    t.code_lo = elf.code_lo, t.code_hi = elf.code_hi;
     t.pinned_ring_va = 0;
     t.pinned_ring_ptr = nullptr;
     release_task_strings(t);
@@ -7466,6 +7468,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
 
     t->aspace = new_aspace;
     t->owned.transfer_from(g_pmm, elf.pages);
+    t->code_lo = elf.code_lo, t->code_hi = elf.code_hi;
     if (elf.bss_end > elf.bss_start) {
         t->vmas[0].kind      = VmaKind::kAnon;
         t->vmas[0].flags     = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite | kPageFlagLazy);
@@ -8732,6 +8735,70 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
     return true;
 }
 
+// Fault report detail: saved user registers and the words at the user stack pointer, for
+// symbolizing with llvm-addr2line. Lines are filled before teardown while the aspace is current.
+struct FaultDetail {
+    static constexpr uint32_t kStackWords = 16;
+    static constexpr uint32_t kScanWords = 2048; // stack window searched for return addresses
+    static constexpr uint32_t kTraceMax = 24;
+    static constexpr uint32_t kLines = 14; // registers (<= ~45 per arch), stack words and trace, ~10 per line
+    KlogBuf line[kLines];
+    uint32_t n = 0;
+
+    KlogBuf& open(const char* tag) {
+        KlogBuf& b = line[n < kLines ? n++ : kLines - 1];
+        b.puts(tag);
+        return b;
+    }
+    KlogBuf& room(KlogBuf& b, const char* tag, size_t need) {
+        if (b.len + need < sizeof(b.data)) return b;
+        b.putc('\n');
+        return n < kLines ? open(tag) : b;
+    }
+    void collect(const Task& t) {
+        if (!g_hal->ctx_reg) return;
+        hal::VirtAddr sp = 0;
+        hal::CtxReg r{};
+        KlogBuf* b = &open("[kern]   regs:");
+        for (uint32_t i = 0; g_hal->ctx_reg(&t.ctx, i, r); ++i) {
+            if (r.role == hal::RegRole::kSp) sp = r.value;
+            b = &room(*b, "[kern]   regs:", 6 + 2 * sizeof(hal::Word) + 4);
+            b->putc(' '), b->puts(r.name), b->putc('='), b->put_hex(r.value);
+        }
+        b->putc('\n');
+        if (!sp) return;
+        b = &open("[kern]   stack sp=");
+        b->put_hex(sp), b->putc(':');
+        for (uint32_t i = 0; i < kStackWords; ++i) {
+            hal::Word w = 0;
+            if (!g_hal->copy_from_user(&w, sp + i * sizeof(w), sizeof(w))) break; // only resident pages
+            b = &room(*b, "[kern]   stack:", 2 * sizeof(hal::Word) + 4);
+            b->putc(' '), b->put_hex(w);
+        }
+        b->putc('\n');
+        // Words in the code span above sp are likely return addresses: an unwinder-free backtrace
+        if (t.code_hi <= t.code_lo) return;
+        b = &open("[kern]   trace (code ");
+        b->put_hex(t.code_lo), b->putc('-'), b->put_hex(t.code_hi), b->puts("):");
+        uint32_t found = 0;
+        for (uint32_t i = 0; i < kScanWords && found < kTraceMax; ++i) {
+            hal::Word w = 0;
+            if (!g_hal->copy_from_user(&w, sp + i * sizeof(w), sizeof(w))) break;
+            if (w < t.code_lo || w >= t.code_hi) continue;
+            b = &room(*b, "[kern]   trace:", 2 * sizeof(hal::Word) + 4);
+            b->putc(' '), b->put_hex(w);
+            ++found;
+        }
+        b->putc('\n');
+    }
+    void reset() {
+        for (uint32_t i = 0; i < n; ++i) line[i].len = 0;
+        n = 0;
+    }
+};
+// Per CPU: a fault report is too large for the trap stack and outlives the lock release while logging.
+FaultDetail g_fault_detail[hal::kMaxCpus];
+
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
     KernLockGuard guard;
     Task* t = current_task();
@@ -8755,11 +8822,15 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         log.puts(" addr=");
         log.put_hex(fault_addr);
         log.putc('\n');
+        FaultDetail& detail = g_fault_detail[current_cpu()];
+        detail.reset();
+        detail.collect(*t);
         t->exit_code = 128u + static_cast<uint32_t>(cause & 0x7Fu);
         t->state = TaskState::kTransition;
         cleanup_task_services(static_cast<uint32_t>(current_idx_ref()), false);
         close_task_fds(*t);
         klog_emit_unlocked_kern(log);
+        for (uint32_t i = 0; i < detail.n; ++i) klog_emit_unlocked_kern(detail.line[i]);
         t->state = TaskState::kExited;
         wake_task_waiters(t->id);
     }
@@ -8980,6 +9051,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.is_server = is_server;
     if (!is_server) g_seen_client_task = true;
     t.owned.transfer_from(g_pmm, loaded.pages);
+    t.code_lo = loaded.code_lo, t.code_hi = loaded.code_hi;
     t.pinned_ring_va = 0;
     t.pinned_ring_ptr = nullptr;
     size_t ni = 0;

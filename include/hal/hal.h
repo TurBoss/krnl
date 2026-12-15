@@ -57,6 +57,34 @@ struct alignas(16) TaskContext {
     uint8_t fpu_valid;
 };
 
+// One saved user register for fault reports: arch name, value and role.
+enum class RegRole : uint8_t { kGp, kPc, kSp, kFp, kRa, kStatus };
+struct CtxReg {
+    const char* name;
+    Word value;
+    RegRole role;
+};
+// Table entry of a TrapFrame member, read by ctx_reg_from_table.
+struct RegDesc {
+    const char* name;
+    uint16_t off;
+    uint8_t bytes;
+    RegRole role;
+};
+inline bool ctx_reg_from_table(const RegDesc* t, size_t n, const TaskContext* ctx, uint32_t idx, CtxReg& out) {
+    if (!ctx || idx >= n) return false;
+    const uint8_t* p = ctx->storage + t[idx].off;
+    uint64_t v = 0;
+    if (t[idx].bytes == 8) __builtin_memcpy(&v, p, 8);
+    else {
+        uint32_t w;
+        __builtin_memcpy(&w, p, 4);
+        v = w;
+    }
+    out = {t[idx].name, static_cast<Word>(v), t[idx].role};
+    return true;
+}
+
 // Platform-normalized boot information passed from the pre-loaded HAL to the microkernel.
 struct BootInfo {
     uint32_t abi_version;
@@ -169,6 +197,8 @@ struct HalOps {
     void (*task_init_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp, Word arg0);
     Word (*ctx_get_retval)(const TaskContext* ctx);
     void (*ctx_set_retval)(TaskContext* ctx, Word value);
+    // Saved user register idx (0..) for fault reports; false past the last one.
+    bool (*ctx_reg)(const TaskContext* ctx, uint32_t idx, CtxReg& out);
     void (*task_grant_io)(TaskContext* ctx);
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();
