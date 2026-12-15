@@ -515,22 +515,8 @@ struct Lower {
 
 uint32_t list_at(const Shader& sh, const Node& n, uint32_t i) { return sh.lists[n.b + i]; }
 
-bool Lower::pure(uint32_t id) const {
-    if (id == kNone) return true;
-    const Node& n = sh.nodes[id];
-    switch (n.kind) {
-    case NK::kConst: case NK::kVar: return true;
-    case NK::kAssign: case NK::kCall: return false;
-    case NK::kUnary: return n.op != kPreInc && n.op != kPreDec && n.op != kPostInc && n.op != kPostDec && pure(n.a);
-    case NK::kIndex: return pure(n.a) && pure(n.b);
-    case NK::kField: case NK::kSwizzle: return pure(n.a);
-    case NK::kIntrin: case NK::kCtor:
-        for (uint32_t i = 0; i < n.c; ++i)
-            if (!pure(list_at(sh, n, i))) return false;
-        return true;
-    default: return pure(n.a) && pure(n.b) && pure(n.c);
-    }
-}
+bool Lower::pure(uint32_t id) const { return pure_expr(sh, id); }
+
 
 bool Lower::reads_writable_global(uint32_t id) const {
     if (id == kNone) return false;
@@ -856,7 +842,12 @@ Val Lower::intrin(const Node& n) {
     case In::kCos: return f1(Op::kCos, a[0]);
     case In::kTan: return f2(Op::kDiv, f1(Op::kSin, a[0]), f1(Op::kCos, a[0]));
     case In::kAcos: return acos_(a[0]);
-    case In::kAsin: return f2(Op::kAdd, neg(acos_(a[0])), fimm(kPi / 2));
+    case In::kAsin: {
+        // Odd symmetry keeps asin(0) exactly 0
+        Val ax = a[0];
+        ax.abs = true, ax.neg = false;
+        return f2(Op::kMul, f2(Op::kAdd, neg(acos_(ax)), fimm(kPi / 2)), f1(Op::kSign, a[0]));
+    }
     case In::kAtan: {
         Val ax = a[0];
         ax.abs = true, ax.neg = false;
@@ -1567,6 +1558,24 @@ void collect_uses(const Shader& sh, Vec<Use>& uses, Vec<uint8_t>& fn_used) {
 bool lower_shader(const LowerIn& in, Module& m) {
     Lower l(*in.sh, m);
     return l.run(in);
+}
+
+bool pure_expr(const Shader& sh, uint32_t id) {
+    if (id == kNone) return true;
+    const Node& n = sh.nodes[id];
+    auto pure = [&](uint32_t c) { return pure_expr(sh, c); };
+    switch (n.kind) {
+    case NK::kConst: case NK::kVar: return true;
+    case NK::kAssign: case NK::kCall: return false;
+    case NK::kUnary: return n.op != kPreInc && n.op != kPreDec && n.op != kPostInc && n.op != kPostDec && pure(n.a);
+    case NK::kIndex: return pure(n.a) && pure(n.b);
+    case NK::kField: case NK::kSwizzle: return pure(n.a);
+    case NK::kIntrin: case NK::kCtor:
+        for (uint32_t i = 0; i < n.c; ++i)
+            if (!pure(list_at(sh, n, i))) return false;
+        return true;
+    default: return pure(n.a) && pure(n.b) && pure(n.c);
+    }
 }
 
 bool fold_node(Shader& sh, uint32_t id) {
