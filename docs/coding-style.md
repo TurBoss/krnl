@@ -10,7 +10,8 @@ Every source, header, assembly, linker script, rivr, build, and script file begi
 Use `#` comments for `Makefile` and shell scripts (placed immediately after the `#!/...` shebang), and `/* ... */` comments for `.S` assembly files and `.ld` linker scripts.
 
 ## Language & Portability
-- **Freestanding C++20**: Compiled with `-ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -Wall -Wextra -Werror`.
+- **Freestanding C++20**: Compiled with `-ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-c++-static-destructors -Wall -Wextra -Werror`.
+- **Globals**: no destructor runs for any global or static, so a global may hold a dynamic container (`constinit gpu::Vec<T>`); nothing registers with `atexit`.
 - **Fixed-width types**: Use explicit fixed-width types (`uint8_t`, `uint16_t`, `uint32_t`, `uint64_t`, `int32_t`, `uintptr_t`, `size_t`, `ssize_t`) so 32-bit and 64-bit targets share identical ABI layouts.
 - **Floating point**:
   - Kernel (`kern/`) and HAL (`hal/`) are strictly soft-float / no-FP.

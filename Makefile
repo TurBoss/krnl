@@ -170,6 +170,7 @@ CXXFLAGS := \
 	-fno-rtti \
 	-fno-threadsafe-statics \
 	-fno-use-cxa-atexit \
+	-fno-c++-static-destructors \
 	-nostdinc++ \
 	-ffunction-sections \
 	-fdata-sections
@@ -191,6 +192,7 @@ USER_CXXFLAGS := \
 	-fno-rtti \
 	-fno-threadsafe-statics \
 	-fno-use-cxa-atexit \
+	-fno-c++-static-destructors \
 	-nostdinc++ \
 	-ffunction-sections \
 	-fdata-sections
@@ -209,6 +211,7 @@ USER_PIE_CXXFLAGS := \
 	-fno-rtti \
 	-fno-threadsafe-statics \
 	-fno-use-cxa-atexit \
+	-fno-c++-static-destructors \
 	-nostdinc++ \
 	-ffunction-sections \
 	-fdata-sections
