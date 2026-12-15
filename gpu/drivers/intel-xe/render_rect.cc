@@ -156,6 +156,21 @@ bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint
     return rb.draw() && rb.flush();
 }
 
+// Stencil replace without colour target: honours any write mask.
+bool rect_clear_stencil(Device& d, const HwSurf& dst, const P::Rect& r, uint8_t mask, uint8_t v) {
+    RectBatch rb(d);
+    if (!rb.ok) return false;
+    const float tc[4] = {};
+    DrawSetup& s = rb.begin(dst, r, tc, d.r3d->empty_fs);
+    s.nrt = 0;
+    s.stencil = dst, s.has_stencil = true;
+    s.ds.stencil = true;
+    s.ds.front.zpass = abi::PipeStencilOp::kReplace;
+    s.ds.front.ref = v, s.ds.front.writemask = mask;
+    s.ds.back = s.ds.front;
+    return rb.draw() && rb.flush();
+}
+
 bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, const P::Rect& sr,
                abi::PipeFilter f, bool integer) {
     RectBatch rb(d);

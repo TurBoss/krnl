@@ -87,8 +87,8 @@ struct DrawSetup {
     uint32_t nrt = 0;
     gpu::pipe::Blend blend[gpu::pipe::kMaxTargets];
     float blend_color[4] = {};
-    bool has_depth = false;
-    HwSurf depth;
+    bool has_depth = false, has_stencil = false;
+    HwSurf depth, stencil;
     gpu::pipe::DepthStencil ds;
     gpu::pipe::Raster rs;
     gpu::pipe::Viewport vp;
@@ -109,15 +109,17 @@ struct DrawSetup {
     gpu::pipe::Draw draw;
 };
 
-// Driver copy of a gpu::pipe surface in a layout the 3D pipeline needs (Y-tiled depth, Intel mip layout).
+// Driver copy of a gpu::pipe surface in a layout the 3D pipeline needs: Intel mip layout textures, Y-tiled depth
+// and Y-tiled stencil (Gen12 keeps the two apart, gpu::pipe packs them in kZ24UnormS8Uint).
+enum class ShadowKind : uint8_t { kTexture, kDepth, kStencil };
 struct Shadow {
     gpu::pipe::Mem src;       // linear source range in the pool
     gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
     uint32_t width = 0, height = 0, depth = 1, levels = 1, target = 0, serial = 0;
-    uint32_t src_pitch = 0;   // linear row pitch (depth buffers)
+    uint32_t src_pitch = 0;   // linear row pitch (depth and stencil)
     Mem mem;                  // shadow storage (GPU only)
     uint32_t pitch = 0;
-    bool depth_buffer = false;
+    ShadowKind kind = ShadowKind::kTexture;
     bool src_valid = true;    // the linear source holds the current data
     bool shadow_valid = false;
     uint32_t last_use = 0;    // draw serial, for eviction
@@ -168,10 +170,12 @@ bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
 uint32_t fmt_uint_alias(uint32_t bytes);
 
-// render_shadow.cc: Y-tiled depth and Intel mip layout copies of linear gpu::pipe surfaces
+// render_shadow.cc: Y-tiled depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
-bool depth_target(Device& d, const gpu::pipe::Surface& zs, bool write, HwSurf& out); // write: draw updates it
+bool has_stencil(const gpu::pipe::Surface& zs);
+// Depth or stencil buffer of zs for a draw. write: the draw updates it; discard: it overwrites every texel.
+bool zs_target(Device& d, const gpu::pipe::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out);
 bool depth_clear(Device& d, const gpu::pipe::Surface& zs, const gpu::pipe::Rect& r, bool depth, float z,
                  uint8_t stencil_mask, uint8_t stencil);
 bool tex_surface(Device& d, const gpu::pipe::Texture& t, HwSurf& out);
@@ -189,6 +193,7 @@ struct CopyRect {
 };
 bool rect_init(Device& d);
 bool rect_clear_color(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
+bool rect_clear_stencil(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, uint8_t mask, uint8_t v);
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer);

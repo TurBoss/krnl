@@ -83,13 +83,12 @@ bool attrib_ok(const P::State& st) {
 bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     (void)dr;
-    // stencil testing is not implemented on the GPU yet
-    if (st.ds.stencil && st.zs.valid() && st.zs.fmt == P::PipeFmt::kZ24UnormS8Uint) return false;
     if (st.rs.flags & abi::kPipeRsLineSmooth) return false;
     if (!attrib_ok(st)) return false;
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (st.color[i].valid() && !fmt_render(st.color[i].fmt)) return false;
-    if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write) && !depth_supported(d, st.zs)) return false;
+    if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil) && !depth_supported(d, st.zs))
+        return false;
     for (uint32_t s = 0; s < P::kStages; ++s)
         for (uint32_t u = 0; u < P::kMaxUnits; ++u)
             if (st.tex[s][u].bound() && (u >= eu::kMaxTexUnits || !tex_supported(d, st.tex[s][u].tex))) return false;
@@ -119,9 +118,14 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         s.fb_height = i ? (st.color[i].height < s.fb_height ? st.color[i].height : s.fb_height) : st.color[i].height;
     }
     for (uint32_t k = 0; k < 4; ++k) s.blend_color[k] = st.blend_color[k];
-    if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write)) {
-        if (!depth_target(d, st.zs, st.ds.depth_write, s.depth)) return false;
-        s.has_depth = true;
+    if (st.zs.valid()) {
+        const P::DepthStencil& ds = st.ds;
+        s.has_depth = ds.depth_test || ds.depth_write;
+        s.has_stencil = ds.stencil && has_stencil(st.zs);
+        if (s.has_depth && !zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write, false, s.depth)) return false;
+        if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, ds.front.writemask || ds.back.writemask,
+                                        false, s.stencil))
+            return false;
         if (!st.ncolor) s.fb_width = st.zs.width, s.fb_height = st.zs.height;
     }
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
@@ -273,6 +277,7 @@ void render_hook(Device& d) {
     if (!d.r3d || !d.r3d->ok) return;
     FbDev& b = d.base;
     b.pipe_caps = caps_hook;
+    b.hw_stencil = true;
     b.pipe_shader_create = shader_create_hook;
     b.pipe_shader_destroy = shader_destroy_hook;
     b.pipe_draw = draw_hook;

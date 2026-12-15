@@ -361,28 +361,29 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - The header-only SBE workaround.
 - **Shadows** (`render_shadow.cc`). gpu-srv surfaces are linear, with levels outer and layers inner
   (`pipe::linear_offset`). The GPU needs other layouts in two cases:
-  - Depth buffers are always Y-tiled on Gen12. A Y-tiled shadow is copied with a UINT colour alias of the
-    same size (`R16_UINT`, `R32_UINT`, `R8G8B8A8_UINT` for Z24S8). Resolving Z24S8 back to linear writes
-    RGB only, so the stencil byte in byte 3 is kept.
+  - Depth and stencil buffers are always Y-tiled on Gen12 (not W-tiled as before), and stencil is a separate
+    R8 buffer. Each has its own shadow, copied with UINT colour views (`R16_UINT`, `R32_UINT`,
+    `R8G8B8A8_UINT` for Z24S8, `R8_UINT` for stencil). Resolving Z24S8 writes RGB for depth and alpha for
+    stencil, so each shadow only touches its own bytes.
   - Mipmapped, array, cube and 3D textures need the `GFX4_2D` layout (HALIGN/VALIGN 4 elements; level 1
     below level 0, levels 2+ to the right of level 1, QPitch = slice height aligned to VALIGN). Every
     level and slice is written through a single-level linear render target at its computed offset.
   - Plain 2D textures with one level are sampled directly from the linear surface.
 - **Shadow coherency:**
-  - Shadows are matched by pool offset and parameters, with an LRU budget of 256 MiB.
+  - Shadows are matched by pool offset and parameters. They live in GPU-only LMEM, or with a full-size BAR in
+    the quarter of LMEM the pool leaves to the driver. When that is full the least recently used ones go.
   - A draw that renders to a surface marks its shadows stale.
-  - A dirty depth shadow is resolved before CPU access, clears and other readers.
-  - `hw_wait_idle` resolves all dirty depth shadows and then marks every shadow stale, because gpu-srv may
+  - A dirty depth or stencil shadow is resolved before CPU access and other readers.
+  - `hw_wait_idle` resolves all dirty shadows and then marks every shadow stale, because gpu-srv may
     write any surface by CPU afterwards.
 - **All shadow conversions are RCS draws** (`render_rect.cc`, texel fetch or sample to an RT), not blitter
   copies. Gen12 `XY_FAST_COPY_BLT` Y-major support at 16 bpp, and fast copy on the RCS, are not established
   from i915, xe or Mesa.
-- **Clears** render into linear memory. Depth is cleared as a UINT colour with channel masks. A partial
-  stencil write mask on Z24S8 is applied by the CPU after idle.
+- **Clears:** colour renders into linear memory. Depth is cleared in its shadow as a UINT colour, stencil with a
+  stencil replace draw that honours any write mask. A full clear skips the shadow upload.
 - **Blits:** same-format 1:1 copies use the blitter. Everything else is an RCS rect draw: texel fetch for
   integer formats, otherwise normalised sampling with clamp-to-edge.
 - **Per-draw software fallback** (`pipe_draw_supported`, a new optional gpu-srv hook):
-  - stencil testing (Z24S8 with stencil enabled);
   - smooth lines;
   - vertex formats without a Gen12 equivalent;
   - render target formats that cannot be rendered;
@@ -523,8 +524,6 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
    genxml layout, with the 64-bit address as in i915's gen8+ `XY_COLOR_BLT` users.
 7. **3D facts not established from i915, xe, Mesa or genxml** (marked unverified in the code). These need
    hardware tests:
-   - whether colour and depth views of the same memory share the legacy Y-tile layout (the depth shadow
-     copies rely on it, as Mesa blorp does);
    - whether `MI_COPY_MEM_MEM` writes are visible to the following constant fetch after the CS-stall /
      constant-invalidate `PIPE_CONTROL`;
    - the base alignment rules for linear render targets at arbitrary mip and slice offsets;
@@ -543,14 +542,15 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 
 First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware assigned neither BAR.
 
-- **Working:** pcode, LMEM (4024 MiB), GGTT, HDMI output at 1920x1080, BCS0 and RCS0 self-tests, GL through
-  the 3D pipeline without software draws (`gltest` 29/30, `glsuite` 64/65).
-- **Failing:** the stencil test checks; stencil testing is not implemented on the GPU.
-- **Not checked yet:** DisplayPort, page flip tearing, hardware cursor, piglit, long runs.
+- **Working:** pcode, LMEM (4024 MiB), GGTT, HDMI output at 1920x1080, BCS0 and RCS0 self-tests, GL and Vulkan
+  through the 3D pipeline without software draws (`gltest` 30/30, `glsuite` 65/65, `vksuite` 22/22).
+- **Not checked yet:** DisplayPort, page flip tearing, hardware cursor, long runs.
 - **Found on hardware:**
   - CMP converts its result mask from the source type. A D destination with F sources always reads 0, so the
     destination takes the source type.
   - DBUF slices can need longer than 10 us to report their power state; the driver polls for up to 200 us.
+  - The 32x16 bit integer multiply halves need a scalar region when the operand is a uniform.
+  - Colour and depth / stencil views of one Y-tiled surface share the tile layout (depth copies and clears).
 
 ## Hardware bring-up checklist
 

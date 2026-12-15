@@ -29,6 +29,7 @@ bool lmem_init(Device& d) {
     d.lmem_size = d.gsm_base;
     if (d.lmem_size <= 2 * kLmemReserved || (d.lmem_size & (kPage - 1))) return d.fail("lmem: implausible GSMBASE");
     const uint64_t end = d.dsm_base > kLmemReserved && d.dsm_base < d.gsm_base ? d.dsm_base : d.gsm_base;
+    d.lmem_end = end;
     if (d.lmem_bar > end) d.lmem_bar = end;
     if (d.lmem_bar <= kLmemReserved) return d.fail("lmem: BAR2 window too small");
     if (!d.cpu_heap.init(kLmemReserved, d.lmem_bar - kLmemReserved)) return d.fail("lmem: heap init failed");

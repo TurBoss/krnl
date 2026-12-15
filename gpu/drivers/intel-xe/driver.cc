@@ -59,7 +59,10 @@ bool pool_init(Device& d) {
     uint64_t size = d.ggtt_size - 2 * kPage;
     if (cpu < size) size = cpu;
     if (size <= kDriverLmem + kDriverGgtt + kPoolAlign) return d.fail("pool: CPU-visible LMEM too small");
-    size = (size - kDriverLmem - kDriverGgtt) & ~(kPoolAlign - 1);
+    size -= kDriverLmem + kDriverGgtt;
+    // Tiled depth and texture copies live outside the pool: without GPU-only LMEM they get a quarter of it.
+    if (d.lmem_end <= d.lmem_bar) size -= size / 4;
+    size &= ~(kPoolAlign - 1);
     d.scanout = lmem_alloc(d, size, kPoolAlign, true);
     if (!d.scanout || !ggtt_map(d, d.scanout, kPoolAlign)) return d.fail("pool: allocation failed");
     return true;

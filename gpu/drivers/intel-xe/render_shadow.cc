@@ -1,16 +1,15 @@
-// Intel Xe (DG1) surface shadows: Y-tiled depth buffers and Intel 2D mip layout copies of linear pipe textures
+// Intel Xe (DG1) surface shadows: Y-tiled depth / stencil buffers and Intel 2D mip layout copies of linear pipe textures
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // gpu-srv keeps every surface in its tightly packed linear layout (the software pipe reads and writes it).
-// The 3D pipeline needs Y-tiled depth buffers, and mipmapped, arrayed, cube and 3D textures in the Intel 2D
+// The 3D pipeline needs Y-tiled depth and separate stencil buffers, and mipmapped, arrayed, cube and 3D textures in the Intel 2D
 // layout, so the driver keeps shadow copies, converted by RCS texel copy draws (rect_copies):
 //  - texture shadows are only read by the GPU: a write to the source marks them stale, and they are
 //    refreshed before the next draw samples them;
-//  - depth shadows are written by draws: the linear depth is then stale and is written back before anything
-//    else reads or writes the source (CPU, software pipe, sampling, copies, clears).
-// UNVERIFIED: depth copies assume colour and depth views share the legacy Y-tile layout (as Mesa blorp does), and
-// shadow level / slice render targets assume linear surfaces accept any 64-byte aligned base address.
+//  - depth and stencil shadows are written by draws and clears: the linear texels are then stale and are
+//    written back before anything else reads or writes the source (CPU, software pipe, sampling, copies).
+// UNVERIFIED: shadow level / slice render targets assume linear surfaces accept any 64-byte aligned base address.
 
 #include "render.h"
 #include "core/mem.h"
@@ -22,9 +21,6 @@ namespace {
 
 namespace P = gpu::pipe;
 
-// LMEM kept in shadows before the least recently used ones are released.
-constexpr uint64_t kShadowBudget = 256ull << 20;
-
 bool overlaps(const P::Mem& a, const P::Mem& b) { return a.vram < b.vram + b.size && b.vram < a.vram + a.size; }
 
 uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
@@ -32,15 +28,26 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 uint64_t pool_va(const Device& d, uint64_t vram) { return d.scanout.gtt + vram; }
 
-// Depth formats: 3DSTATE_DEPTH_BUFFER format and the same-size UINT view of their texels.
-struct DepthFmt {
-    uint32_t hw, bytes, uint_fmt;
+// One aspect of a depth / stencil format: its 3DSTATE_DEPTH_BUFFER format, the UINT view of the shadow texels, and
+// how the packed linear texels hold it (UINT view, channels, channel read for shadow red).
+struct Aspect {
+    uint32_t hw = 0, bytes = 0, view = 0, linear = 0;
+    uint8_t mask = 0xf, channel = 0;
 };
-bool depth_fmt(P::PipeFmt f, DepthFmt& o) {
+bool aspect(P::PipeFmt f, ShadowKind kind, Aspect& o) {
+    constexpr uint32_t kRgba8Uint = 203;
+    o = Aspect{};
+    if (kind == ShadowKind::kStencil) {
+        if (f != P::PipeFmt::kZ24UnormS8Uint) return false;
+        o.bytes = 1, o.view = fmt_uint_alias(1), o.linear = kRgba8Uint, o.mask = 0x8, o.channel = 3;
+        return true;
+    }
     switch (f) {
-    case P::PipeFmt::kZ16Unorm: o = {5, 2, fmt_uint_alias(2)}; return true;  // D16_UNORM
-    case P::PipeFmt::kZ24UnormS8Uint: o = {3, 4, 203}; return true;          // D24_UNORM_X8_UINT, R8G8B8A8_UINT
-    case P::PipeFmt::kZ32Float: o = {1, 4, fmt_uint_alias(4)}; return true;  // D32_FLOAT
+    case P::PipeFmt::kZ16Unorm: o.hw = 5, o.bytes = 2, o.view = o.linear = fmt_uint_alias(2); return true; // D16_UNORM
+    case P::PipeFmt::kZ32Float: o.hw = 1, o.bytes = 4, o.view = o.linear = fmt_uint_alias(4); return true; // D32_FLOAT
+    case P::PipeFmt::kZ24UnormS8Uint: // D24_UNORM_X8_UINT
+        o.hw = 3, o.bytes = 4, o.view = o.linear = kRgba8Uint, o.mask = 0x7;
+        return true;
     default: return false;
     }
 }
@@ -88,12 +95,6 @@ uint64_t image_offset(const P::Texture& t, const Layout& y, uint32_t l, uint32_t
     return uint64_t{row / y.bw} * y.pitch + uint64_t{x / y.bw} * y.bpb;
 }
 
-uint64_t total(const Render& r) {
-    uint64_t n = 0;
-    for (const Shadow* s : r.shadows) n += s->mem.size;
-    return n;
-}
-
 void shadow_free(Device& d, Shadow* s) {
     if (!s) return;
     (void)engine_idle(*d.rcs);
@@ -108,32 +109,43 @@ void forget(Device& d, size_t k) {
     r.shadows.pop();
 }
 
-// Y-tiled depth shadow -> linear depth bits (the stencil byte of Z24S8 is kept).
+HwSurf linear_view(const Device& d, const Shadow& s, const Aspect& a) {
+    HwSurf h;
+    h.addr = pool_va(d, s.src.vram), h.format = a.linear, h.integer = true;
+    h.width = s.width, h.height = s.height, h.pitch = s.src_pitch;
+    return h;
+}
+
+HwSurf tiled_view(const Shadow& s, const Aspect& a) {
+    HwSurf h;
+    h.addr = s.mem.gtt, h.format = a.view, h.integer = true, h.tiled_y = true;
+    h.width = s.width, h.height = s.height, h.pitch = s.pitch;
+    return h;
+}
+
+// Y-tiled depth or stencil shadow -> its channels of the linear texels.
 bool resolve(Device& d, Shadow& s) {
     if (s.src_valid) return true;
-    DepthFmt f;
-    if (!depth_fmt(s.fmt, f)) return false;
+    Aspect a;
+    if (!aspect(s.fmt, s.kind, a)) return false;
     CopyRect c;
-    c.dst.addr = pool_va(d, s.src.vram), c.dst.format = f.uint_fmt, c.dst.integer = true;
-    c.dst.width = s.width, c.dst.height = s.height, c.dst.pitch = s.src_pitch;
-    c.src = c.dst;
-    c.src.addr = s.mem.gtt, c.src.pitch = s.pitch, c.src.tiled_y = true;
-    c.w = s.width, c.h = s.height;
-    c.mask = s.fmt == P::PipeFmt::kZ24UnormS8Uint ? 0x7 : 0xf;
+    c.dst = linear_view(d, s, a), c.src = tiled_view(s, a);
+    if (a.channel) c.src.swizzle[a.channel] = 4; // SCS_RED
+    c.w = s.width, c.h = s.height, c.mask = a.mask;
     if (!rect_copies(d, &c, 1)) return false;
     s.src_valid = true;
+    for (Shadow* t : d.r3d->shadows)
+        if (t->kind == ShadowKind::kTexture && overlaps(t->src, s.src)) t->shadow_valid = false;
     return true;
 }
 
-// Linear depth -> Y-tiled shadow.
-bool upload_depth(Device& d, Shadow& s) {
-    DepthFmt f;
-    if (!depth_fmt(s.fmt, f)) return false;
+// Linear texels -> Y-tiled depth or stencil shadow.
+bool upload_zs(Device& d, Shadow& s) {
+    Aspect a;
+    if (!aspect(s.fmt, s.kind, a)) return false;
     CopyRect c;
-    c.src.addr = pool_va(d, s.src.vram), c.src.format = f.uint_fmt, c.src.integer = true;
-    c.src.width = s.width, c.src.height = s.height, c.src.pitch = s.src_pitch;
-    c.dst = c.src;
-    c.dst.addr = s.mem.gtt, c.dst.pitch = s.pitch, c.dst.tiled_y = true;
+    c.dst = tiled_view(s, a), c.src = linear_view(d, s, a);
+    c.src.swizzle[0] = static_cast<uint8_t>(4 + a.channel);
     c.w = s.width, c.h = s.height;
     if (!rect_copies(d, &c, 1)) return false;
     s.shadow_valid = true;
@@ -164,40 +176,45 @@ bool upload_tex(Device& d, Shadow& s, const P::Texture& t) {
     return true;
 }
 
-// Releases least recently used shadows (never the ones used by the current draw) above the budget.
-bool make_room(Device& d, uint64_t need) {
+// Releases the least recently used shadow the current draw does not use; false when there is none.
+bool evict(Device& d) {
     Render& r = *d.r3d;
-    while (total(r) + need > kShadowBudget) {
-        size_t victim = r.shadows.size();
-        for (size_t k = 0; k < r.shadows.size(); ++k)
-            if (r.shadows[k]->last_use != r.serial &&
-                (victim == r.shadows.size() || r.shadows[k]->last_use < r.shadows[victim]->last_use))
-                victim = k;
-        if (victim == r.shadows.size()) return true; // everything in use: exceed the budget
-        if (!resolve(d, *r.shadows[victim])) return false;
-        forget(d, victim);
-    }
+    size_t victim = r.shadows.size();
+    for (size_t k = 0; k < r.shadows.size(); ++k)
+        if (r.shadows[k]->last_use != r.serial &&
+            (victim == r.shadows.size() || r.shadows[k]->last_use < r.shadows[victim]->last_use))
+            victim = k;
+    if (victim == r.shadows.size() || !resolve(d, *r.shadows[victim])) return false;
+    forget(d, victim);
     return true;
 }
 
+// Shadows use the driver's LMEM share until it is full, then replace the least recently used ones.
 Shadow* create(Device& d, const P::Mem& src, uint64_t bytes) {
     Render& r = *d.r3d;
-    if (!make_room(d, bytes)) return nullptr;
+    Mem m;
+    for (;;) {
+        m = lmem_alloc(d, bytes, kPage, false);
+        if (m && ggtt_map(d, m)) break;
+        if (m) lmem_free(d, m);
+        if (!evict(d)) {
+            d.log("render: no LMEM for a surface copy, bytes ", bytes);
+            return nullptr;
+        }
+    }
     auto* s = gpu::make<Shadow>();
-    if (!s) return nullptr;
-    s->src = src;
-    s->mem = lmem_alloc(d, bytes, kPage, false);
-    if (!s->mem || !ggtt_map(d, s->mem) || !r.shadows.push(s)) {
-        if (s->mem) lmem_free(d, s->mem);
+    if (!s || !r.shadows.push(s)) {
+        lmem_free(d, m);
         gpu::destroy(s);
         return nullptr;
     }
+    s->src = src, s->mem = m;
     return s;
 }
 
-Shadow* find(Device& d, uint64_t vram, bool depth) {
+Shadow* find(Device& d, uint64_t vram, ShadowKind kind) {
     for (Shadow* s : d.r3d->shadows)
-        if (s->src.vram == vram && s->depth_buffer == depth) return s;
+        if (s->src.vram == vram && s->kind == kind) return s;
     return nullptr;
 }
 
@@ -207,10 +224,10 @@ void drop(Device& d, Shadow* s) {
         if (r.shadows[k] == s) return forget(d, k);
 }
 
-// Writes the depth shadows overlapping m back into linear memory.
+// Writes the depth and stencil shadows overlapping m back into linear memory.
 bool resolve_range(Device& d, const P::Mem& m) {
     for (Shadow* s : d.r3d->shadows)
-        if (s->depth_buffer && !s->src_valid && overlaps(s->src, m) && !resolve(d, *s)) return false;
+        if (!s->src_valid && overlaps(s->src, m) && !resolve(d, *s)) return false;
     return true;
 }
 
@@ -225,9 +242,11 @@ uint8_t scs(uint8_t sel) { return sel < 4 ? static_cast<uint8_t>(4 + sel) : sel 
 
 } // namespace
 
+bool has_stencil(const P::Surface& zs) { return zs.fmt == P::PipeFmt::kZ24UnormS8Uint; }
+
 bool depth_supported(Device& d, const P::Surface& zs) {
-    DepthFmt f;
-    return d.r3d && depth_fmt(zs.fmt, f) && zs.pitch && zs.width && zs.height && zs.width <= 16384 &&
+    Aspect a;
+    return d.r3d && aspect(zs.fmt, ShadowKind::kDepth, a) && zs.pitch && zs.width && zs.height && zs.width <= 16384 &&
            zs.height <= 16384;
 }
 
@@ -239,11 +258,11 @@ bool tex_supported(Device&, const P::Texture& t) {
     return t.levels <= 15;
 }
 
-bool depth_target(Device& d, const P::Surface& zs, bool write, HwSurf& out) {
+bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out) {
     Render& r = *d.r3d;
-    DepthFmt f;
-    if (!depth_fmt(zs.fmt, f)) return false;
-    Shadow* s = find(d, zs.mem.vram, true);
+    Aspect a;
+    if (!aspect(zs.fmt, kind, a)) return false;
+    Shadow* s = find(d, zs.mem.vram, kind);
     if (s && (s->fmt != zs.fmt || s->width != zs.width || s->height != zs.height || s->src_pitch != zs.pitch)) {
         if (!resolve(d, *s)) return false;
         drop(d, s);
@@ -251,55 +270,47 @@ bool depth_target(Device& d, const P::Surface& zs, bool write, HwSurf& out) {
     }
     if (!s) {
         // Y tiles are 128 bytes x 32 rows (isl_tiled_memcpy.c); the pitch is a multiple of 128
-        const uint32_t pitch = align(zs.width * f.bytes, 128), rows = align(zs.height, 32);
+        const uint32_t pitch = align(zs.width * a.bytes, 128), rows = align(zs.height, 32);
         s = create(d, zs.mem, uint64_t{pitch} * rows);
         if (!s) return false;
         s->fmt = zs.fmt, s->width = zs.width, s->height = zs.height, s->src_pitch = zs.pitch;
-        s->pitch = pitch, s->depth_buffer = true;
+        s->pitch = pitch, s->kind = kind;
     }
     s->last_use = r.serial;
-    if (!s->shadow_valid && !upload_depth(d, *s)) return false;
+    if (discard) s->shadow_valid = true;
+    if (!s->shadow_valid && !upload_zs(d, *s)) return false;
     if (write) s->src_valid = false;
-    out = HwSurf{};
-    out.addr = s->mem.gtt, out.format = f.hw, out.width = zs.width, out.height = zs.height;
-    out.pitch = s->pitch, out.tiled_y = true;
+    out = tiled_view(*s, a);
+    out.format = a.hw, out.integer = false;
     return true;
 }
 
+// Clears the Y-tiled buffers; the linear texels follow when something else needs them.
 bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, float z, uint8_t smask, uint8_t sval) {
-    DepthFmt f;
-    if (!depth_fmt(zs.fmt, f)) return false;
-    const float zc = z < 0.0f ? 0.0f : z > 1.0f ? 1.0f : z;
-    if (!before_gpu_write(d, zs.mem)) return false;
-    if (zs.fmt == P::PipeFmt::kZ24UnormS8Uint && smask && smask != 0xff) {
-        // partial stencil write masks need bit masking: CPU, the depth bits still use the GPU below
-        if (!gpu_idle(d)) return false;
-        volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + zs.mem.vram);
-        for (uint32_t y = r.y; y < r.y + r.h; ++y)
-            for (uint32_t x = r.x; x < r.x + r.w; ++x) {
-                volatile uint8_t& b = p[uint64_t{y} * zs.pitch + 4 * x + 3];
-                b = static_cast<uint8_t>((b & ~smask) | (sval & smask));
-            }
-        smask = 0;
+    if (!depth_supported(d, zs)) return false;
+    ++d.r3d->serial;
+    const bool full = !r.x && !r.y && r.w >= zs.width && r.h >= zs.height;
+    HwSurf t;
+    if (depth) {
+        Aspect a;
+        if (!aspect(zs.fmt, ShadowKind::kDepth, a) || !zs_target(d, zs, ShadowKind::kDepth, true, full, t)) return false;
+        const float zc = z < 0.0f ? 0.0f : z > 1.0f ? 1.0f : z;
+        uint32_t c[4] = {};
+        if (zs.fmt == P::PipeFmt::kZ16Unorm) {
+            c[0] = gpu::sw::unorm(zc, 65535);
+        } else if (zs.fmt == P::PipeFmt::kZ32Float) {
+            __builtin_memcpy(&c[0], &zc, 4);
+        } else {
+            const uint32_t v = gpu::sw::unorm24(zc);
+            c[0] = v & 0xff, c[1] = v >> 8 & 0xff, c[2] = v >> 16 & 0xff;
+        }
+        t.format = a.view, t.integer = true;
+        if (!rect_clear_color(d, t, r, c, 0xf)) return false;
     }
-    uint32_t c[4] = {};
-    uint8_t mask = 0;
-    if (zs.fmt == P::PipeFmt::kZ16Unorm) {
-        c[0] = gpu::sw::unorm(zc, 65535), mask = depth ? 1 : 0;
-    } else if (zs.fmt == P::PipeFmt::kZ32Float) {
-        __builtin_memcpy(&c[0], &zc, 4), mask = depth ? 1 : 0;
-    } else {
-        const uint32_t v = gpu::sw::unorm24(zc);
-        c[0] = v & 0xff, c[1] = v >> 8 & 0xff, c[2] = v >> 16 & 0xff, c[3] = sval;
-        mask = static_cast<uint8_t>((depth ? 0x7 : 0) | (smask ? 0x8 : 0));
+    if (smask && has_stencil(zs)) {
+        if (!zs_target(d, zs, ShadowKind::kStencil, true, full && smask == 0xff, t)) return false;
+        if (!rect_clear_stencil(d, t, r, smask, sval)) return false;
     }
-    if (mask) {
-        HwSurf dst;
-        dst.addr = pool_va(d, zs.mem.vram), dst.format = f.uint_fmt, dst.integer = true;
-        dst.width = zs.width, dst.height = zs.height, dst.pitch = zs.pitch;
-        if (!rect_clear_color(d, dst, r, c, mask)) return false;
-    }
-    shadows_gpu_wrote(d, zs.mem);
     return true;
 }
 
@@ -329,7 +340,7 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
         out.levels = 1, out.min_lod = 0;
         return true;
     }
-    Shadow* s = find(d, t.mem.vram, false);
+    Shadow* s = find(d, t.mem.vram, ShadowKind::kTexture);
     if (s && (s->fmt != t.fmt || s->width != t.width || s->height != t.height || s->depth != t.depth ||
               s->levels != t.levels || s->target != static_cast<uint32_t>(t.target) || s->serial != t.serial)) {
         drop(d, s);
@@ -368,7 +379,7 @@ bool shadows_to_linear(Device& d) {
     if (!d.r3d) return true;
     bool ok = true;
     for (Shadow* s : d.r3d->shadows) {
-        if (s->depth_buffer && !s->src_valid) ok &= resolve(d, *s);
+        if (!s->src_valid) ok &= resolve(d, *s);
         s->shadow_valid = false;
     }
     return ok;

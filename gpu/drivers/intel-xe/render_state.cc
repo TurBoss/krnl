@@ -158,6 +158,12 @@ constexpr uint32_t kCmp[] = {1, 2, 3, 4, 5, 6, 7, 0};
 // SAMPLER_STATE ShadowFunction passes when the comparison is false (iris translate_shadow_func).
 constexpr uint32_t kShadowCmp[] = {0, 4, 6, 2, 7, 3, 5, 1};
 
+// Hardware stencil operations (3D_Stencil_Operation) per abi::PipeStencilOp.
+uint32_t stencil_op(abi::PipeStencilOp o) {
+    constexpr uint32_t kOp[] = {0, 1, 2, 3, 4, 7, 5, 6};
+    return kOp[static_cast<uint32_t>(o) & 7];
+}
+
 uint32_t cmp_func(abi::PipeCompare c, const uint32_t* table) {
     const uint32_t i = static_cast<uint32_t>(c);
     return table[i < 8 ? i : 7];
@@ -863,6 +869,18 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         ds.DepthTestEnable = s.has_depth && s.ds.depth_test;
         ds.DepthBufferWriteEnable = ds.DepthTestEnable && s.ds.depth_write;
         ds.DepthTestFunction = cmp_func(s.ds.depth_func, kCmp);
+        if (s.has_stencil && s.ds.stencil) {
+            const P::Stencil &f = s.ds.front, &k = s.ds.back;
+            ds.StencilTestEnable = ds.DoubleSidedStencilEnable = true;
+            ds.StencilBufferWriteEnable = f.writemask || k.writemask;
+            ds.StencilTestFunction = cmp_func(f.func, kCmp), ds.BackfaceStencilTestFunction = cmp_func(k.func, kCmp);
+            ds.StencilFailOp = stencil_op(f.fail), ds.BackfaceStencilFailOp = stencil_op(k.fail);
+            ds.StencilPassDepthFailOp = stencil_op(f.zfail), ds.BackfaceStencilPassDepthFailOp = stencil_op(k.zfail);
+            ds.StencilPassDepthPassOp = stencil_op(f.zpass), ds.BackfaceStencilPassDepthPassOp = stencil_op(k.zpass);
+            ds.StencilTestMask = f.mask, ds.BackfaceStencilTestMask = k.mask;
+            ds.StencilWriteMask = f.writemask, ds.BackfaceStencilWriteMask = k.writemask;
+            ds.StencilReferenceValue = f.ref, ds.BackfaceStencilReferenceValue = k.ref;
+        }
         put_cmd(b, ds);
         put_cmd(b, T3DSTATE_DEPTH_BOUNDS{});
     }
@@ -909,7 +927,13 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         db.MOCS = kMocs;
         put_cmd(b, db);
         T3DSTATE_STENCIL_BUFFER sb;
-        sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_NULL;
+        if (s.has_stencil) {
+            sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_2D, sb.StencilWriteEnable = true;
+            sb.Width = s.stencil.width - 1, sb.Height = s.stencil.height - 1, sb.SurfacePitch = s.stencil.pitch - 1;
+            sb.SurfaceBaseAddress = s.stencil.addr, sb.MOCS = kMocs;
+        } else {
+            sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_NULL;
+        }
         put_cmd(b, sb);
         put_cmd(b, T3DSTATE_HIER_DEPTH_BUFFER{});
         put_cmd(b, T3DSTATE_CLEAR_PARAMS{});

@@ -261,14 +261,21 @@ void Isel::pmov(Opnd d, Opnd s) {
 void Isel::imul(Opnd d, Opnd a, Opnd b) {
     const Opnd lo = vtmp(Type::kUD), hi = vtmp(Type::kUD);
     a = typed(a, Type::kUD);
+    if (a.r.is_imm() && !b.r.is_imm()) { // the halves are taken from b, which alone may be immediate
+        const Opnd t = a;
+        a = typed(b, Type::kUD), b = t;
+    }
+    if (a.r.is_imm() || a.r.neg || a.r.abs) a = materialize(a); // Wa_1604601757: no modifiers with a word source
     if (b.r.is_imm()) {
         emit(Op::kMul, lo, a, imm(b.r.imm & 0xffff, Type::kUW));
         emit(Op::kMul, hi, a, imm(b.r.imm >> 16, Type::kUW));
     } else {
         if (b.r.neg || b.r.abs) b = materialize(b);
         Opnd b0 = b, b1 = b;
-        b0.r = region(retype(b.r, Type::kUW), 16, 8, 2);
-        b1.r = region(offset(retype(b.r, Type::kUW), 2), 16, 8, 2);
+        const bool one = b.r.width == 1 && !b.r.vstride && !b.r.hstride; // uniform: one value for all channels
+        auto words = [&](Reg r) { return one ? scalar(r) : region(r, 16, 8, 2); };
+        b0.r = words(retype(b.r, Type::kUW));
+        b1.r = words(offset(retype(b.r, Type::kUW), 2));
         emit(Op::kMul, lo, a, b0);
         emit(Op::kMul, hi, a, b1);
     }

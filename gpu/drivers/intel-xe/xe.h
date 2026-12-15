@@ -41,6 +41,7 @@ struct Device {
     Sys sys;
     uint16_t devid = 0;
     volatile uint8_t* lmem_cpu = nullptr; // BAR2, CPU view of LMEM [0, lmem_bar)
+    uint64_t lmem_end = 0;  // end of usable LMEM; above lmem_bar only the GPU reaches it
     uint64_t lmem_bar = 0;                // CPU-mapped bytes of BAR2
     uint64_t lmem_size = 0;               // usable LMEM: [0, GSMBASE)
     uint64_t dsm_base = 0, gsm_base = 0;  // stolen data / GTT memory inside LMEM
