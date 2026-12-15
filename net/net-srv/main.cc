@@ -388,6 +388,7 @@ struct NetStack {
     uint8_t prefix_len   = 24;
     bool    dhcp_leased  = false;
     uint32_t dhcp_u67_rx = 0;
+    uint32_t dhcp_got_offer = 0;
     uint8_t gw_mac[6]    = {0, 0, 0, 0, 0, 0};
     bool    gw_ready     = false;
 
@@ -912,6 +913,7 @@ struct NetStack {
             got_offer = wait_dhcp_reply(2u, offered_ip, srv_id, mask, gw, dns, &has_gw, &has_dns, &has_mask);
         }
         if (!got_offer) return false;
+        dhcp_got_offer = 1u;
 
         uint8_t ack_ip[4]{}, ack_srv[4]{};
         bool got_ack = false;
@@ -2282,9 +2284,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             pos = usr::append_str(mac_str, pos, " txok="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_tx_ok);
             pos = usr::append_str(mac_str, pos, " txfail="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_tx_fail);
             pos = usr::append_str(mac_str, pos, " rxok="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_rx_ok);
+            pos = usr::append_str(mac_str, pos, " drop="); pos = usr::append_uint(mac_str, pos, dev.nic->diag_rx_drop);
             pos = usr::append_str(mac_str, pos, " tx0="); put_hex(dev.nic->diag_tx0);
             pos = usr::append_str(mac_str, pos, " cmd="); put_hex(dev.nic->diag_cmd);
             pos = usr::append_str(mac_str, pos, " u67="); pos = usr::append_uint(mac_str, pos, dev.dhcp_u67_rx);
+            pos = usr::append_str(mac_str, pos, " off="); pos = usr::append_uint(mac_str, pos, dev.dhcp_got_offer);
         }
         mac_str[pos] = '\0';
         size_t ipos = 0;

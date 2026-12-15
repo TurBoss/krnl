@@ -27,6 +27,8 @@ constexpr uintptr_t kRegTcr       = 0x40; // Transmit Configuration Register (32
 constexpr uintptr_t kRegRcr       = 0x44; // Receive Configuration Register (32-bit)
 constexpr uintptr_t kRegCr9346    = 0x50; // 93C46 / Config register unlock (8-bit)
 constexpr uintptr_t kRegPhyStatus = 0x6C; // PHY Status (bit 1 = LinkStatus)
+constexpr uintptr_t kRegEriDr     = 0x70; // Extended Register Interface Data
+constexpr uintptr_t kRegEriAr     = 0x74; // Extended Register Interface Address
 constexpr uintptr_t kRegRms       = 0xDA; // Rx Packet Maximum Size (16-bit)
 constexpr uintptr_t kRegCPlusCmd  = 0xE0; // C+ Command Register (16-bit)
 constexpr uintptr_t kRegIntrMit   = 0xE2; // Interrupt Mitigation (16-bit)
@@ -115,6 +117,29 @@ inline void w16(uintptr_t mmio, uintptr_t off, uint16_t v) {
 inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
     nic_mb();
+}
+
+uint32_t rtl_eri_read(uintptr_t mmio, uint32_t addr) {
+    w32(mmio, kRegEriAr, 0x0000F000u | (addr & 0xFFFu));
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((r32(mmio, kRegEriAr) & 0x80000000u) != 0u) break;
+    }
+    return r32(mmio, kRegEriDr);
+}
+
+void rtl_eri_write(uintptr_t mmio, uint32_t addr, uint32_t val) {
+    w32(mmio, kRegEriDr, val);
+    w32(mmio, kRegEriAr, 0x8000F000u | (addr & 0xFFFu));
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((r32(mmio, kRegEriAr) & 0x80000000u) == 0u) break;
+    }
+}
+
+// Linux r8169_main.c:rtl_reset_packet_filter — toggles ERI 0xDC bit 0 on RTL8168g/h+.
+void rtl_reset_packet_filter(uintptr_t mmio) {
+    const uint32_t v = rtl_eri_read(mmio, 0xDCu);
+    rtl_eri_write(mmio, 0xDCu, v & ~1u);
+    rtl_eri_write(mmio, 0xDCu, v | 1u);
 }
 
 bool rtl_wait_tx_slot(uintptr_t mmio, volatile RtlDesc* txd, uint32_t idx) {
@@ -222,6 +247,8 @@ bool rtl8111_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* 
         d->rx_cur = (idx + 1u) & (d->rx_ring_size - 1u);
         uint32_t plen = o1 & kDescLenMask;
         if ((o1 & (kDescRxRes | kDescRxCrc)) != 0u || plen < 18u || plen > kRxBufStride) {
+            ++d->base.diag_rx_drop;
+            d->base.diag_rx_last_o1 = o1;
             rtl8111_rx_repost(self, idx);
             continue;
         }
@@ -371,6 +398,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         // RTL8168g / RTL8168h (rev 15) / RTL8168ep / RTL8168fp / RTL8168M power up with
         // MISC.RXDV_GATED_EN set, which drops all received frames before the RX FIFO until cleared.
         w32(d.mmio, kRegMisc, r32(d.mmio, kRegMisc) & ~kMiscRxdvGate);
+        rtl_reset_packet_filter(d.mmio);
     }
 
     w32(d.mmio, kRegTnpdsHi, static_cast<uint32_t>(d.txq_pa >> 32));
