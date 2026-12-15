@@ -52,6 +52,7 @@ struct PciBar {
 // OpCode::kDevMap op_flags (op 5 is the legacy console I/O port grant).
 inline constexpr uint32_t kDevMapPciCfgWrite = 10; // aux[0]=bdf, aux[1]=offset >= kPciCfgDevSpecific, addr/len=PciCfgWrite
 inline constexpr uint32_t kDevMapEhciHandoff = 11; // aux[0]=bdf, aux[1]=EECP
+inline constexpr uint32_t kDevMapPciIntx     = 12; // aux[0]=bdf: MSI/MSI-X off, INTx on; returns the INTx IrqId
 
 // Masked config write for the device owner (or kCapSuper).
 inline constexpr uint16_t kPciCfgDevSpecific = 0x40u;

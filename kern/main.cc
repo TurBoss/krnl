@@ -335,6 +335,7 @@ struct PciDevice {
     uint8_t  msi_cap;
     uint8_t  msix_cap;
     uint8_t  msi_enabled;
+    uint8_t  intx_irq; // routed INTx line, kept when MSI replaces irq
     uint8_t  hdr_type;
     uint8_t  pcie_cap;
     uint16_t rebar_cap;
@@ -362,6 +363,10 @@ uint32_t alloc_msi_irq() {
         }
     }
     return 0u;
+}
+
+void free_msi_irq(uint32_t irq) {
+    if (irq >= kMsiIrqBase && irq < kMsiIrqBase + kMsiIrqCount) g_msi_alloc_bitmap &= ~(1u << (irq - kMsiIrqBase));
 }
 
 bool pci_configure_msi(PciDevice& d) {
@@ -500,6 +505,7 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
                 routed_irq = g_hal->pci_route_irq(bus, slot, func, int_pin, legacy_irq);
             }
             d.irq           = static_cast<uint8_t>(routed_irq & 0xFFu);
+            d.intx_irq      = d.irq;
             d.vendor        = vend;
             d.device        = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
             d.subsys_vendor = static_cast<uint16_t>(subsys & 0xFFFFu);
@@ -4294,6 +4300,43 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
         return abi::kErrOk;
+    }
+
+    if (sqe.op_flags == abi::kDevMapPciIntx) {
+        // Drivers of devices whose MSI is unreliable fall back to the routed INTx line.
+        if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
+        const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
+        for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+            PciDevice& d = g_pci_devs[i];
+            if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
+            const bool allowed = ((t->caps & abi::kCapSuper) != 0) ||
+                                 (d.owner_pid != 0 && d.owner_pid == t->id) ||
+                                 (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
+                                 (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0);
+            if (!allowed) return abi::kErrPerm;
+            if (d.intx_irq == 0) return abi::kErrNoEnt;
+            if (d.msi_enabled) {
+                if (d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {
+                    const uint32_t w0 = g_hal->pci_read32(d.bus, d.slot, d.func, d.msi_cap);
+                    g_hal->pci_write32(d.bus, d.slot, d.func, d.msi_cap, w0 & ~(1u << 16));
+                }
+                if (d.msix_cap >= 0x40u && d.msix_cap <= 0xF0u) {
+                    const uint32_t w0 = g_hal->pci_read32(d.bus, d.slot, d.func, d.msix_cap);
+                    g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, w0 & ~(1u << 31));
+                }
+#if defined(__x86_64__) || defined(__i386__)
+                free_msi_irq(d.irq);
+#endif
+                d.msi_enabled = 0;
+            }
+            const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
+            const uint32_t new_cmd = (cmd & 0xFFFFu) & ~(1u << 10); // INTx Disable off
+            g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, new_cmd);
+            d.cmd = static_cast<uint16_t>(new_cmd);
+            d.irq = d.intx_irq;
+            return static_cast<int32_t>(d.irq);
+        }
+        return abi::kErrNoEnt;
     }
 
     if (sqe.op_flags == 7) {
