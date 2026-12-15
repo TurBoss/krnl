@@ -1263,16 +1263,24 @@ bool to_triangles(GLenum mode, const uint32_t* in, uint32_t n, Vec<uint32_t>& ou
     return ok;
 }
 
-void draw_indexed_stream(abi::PipePrim prim, const void* idx, uint32_t count, uint32_t bytes, int32_t base_vertex) {
+// Indexed draw of count indices with values in [lo, hi], so the driver knows which vertices are read.
+void draw_indexed(abi::PipePrim prim, uint32_t count, int32_t base_vertex, uint32_t lo, uint32_t hi) {
+    uint32_t w[9];
+    hdr(w, GpuCmdOp::kPipeDrawIndexed, 9);
+    w[1] = static_cast<uint32_t>(prim), w[2] = 0, w[3] = count, w[4] = static_cast<uint32_t>(base_vertex), w[5] = 1, w[6] = 0;
+    w[7] = lo, w[8] = hi;
+    push_words(w, 9);
+}
+
+void draw_indexed_stream(abi::PipePrim prim, const void* idx, uint32_t count, uint32_t bytes, int32_t base_vertex,
+                         uint32_t lo, uint32_t hi) {
     GlslState* st = S();
     const uint32_t off = stream_put(idx, count * bytes); // reserved by the caller
-    uint32_t w[7];
+    uint32_t w[6];
     hdr(w, GpuCmdOp::kPipeSetIndexBuffer, 6);
     w[1] = st->stream_h, w[2] = off, w[3] = bytes, w[4] = 0, w[5] = 0;
     emit(key_of(GpuCmdOp::kPipeSetIndexBuffer), w, 6);
-    hdr(w, GpuCmdOp::kPipeDrawIndexed, 7);
-    w[1] = static_cast<uint32_t>(prim), w[2] = 0, w[3] = count, w[4] = static_cast<uint32_t>(base_vertex), w[5] = 1, w[6] = 0;
-    push_words(w, 7);
+    draw_indexed(prim, count, base_vertex, lo, hi);
 }
 
 // Triangle indices of a non-native primitive over in[0..n) (sequence 0..n-1 when in is null) in st->idx.
@@ -1299,7 +1307,8 @@ void draw_range(GLenum mode, uint32_t n) {
         w[1] = static_cast<uint32_t>(prim), w[2] = 0, w[3] = n, w[4] = 1, w[5] = 0;
         push_words(w, 6);
     } else if (!st->idx.empty()) {
-        draw_indexed_stream(abi::PipePrim::kTriangles, st->idx.data(), static_cast<uint32_t>(st->idx.size()), 4, 0);
+        draw_indexed_stream(abi::PipePrim::kTriangles, st->idx.data(), static_cast<uint32_t>(st->idx.size()), 4, 0, 0,
+                            n - 1u);
     }
 }
 
@@ -1820,16 +1829,14 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     const bool stream_ib = !g.bound_ibo || ib == 1;
     if (!prepare(lo, hi, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
-    if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base);
+    if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi);
     const uint32_t h = mirror(g.bound_ibo);
     if (!h) return set_err(GL_OUT_OF_MEMORY);
     uint32_t w[7];
     hdr(w, GpuCmdOp::kPipeSetIndexBuffer, 6);
     w[1] = h, w[2] = ibo_off, w[3] = ib, w[4] = 0, w[5] = 0;
     emit(key_of(GpuCmdOp::kPipeSetIndexBuffer), w, 6);
-    hdr(w, GpuCmdOp::kPipeDrawIndexed, 7);
-    w[1] = static_cast<uint32_t>(prim), w[2] = 0, w[3] = n, w[4] = static_cast<uint32_t>(base), w[5] = 1, w[6] = 0;
-    push_words(w, 7);
+    draw_indexed(prim, n, base, lo, hi);
 }
 
 void glsl_imm_begin(GLenum mode) {

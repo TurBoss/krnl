@@ -241,7 +241,8 @@ void rt_load(GlContext& g, GlTexture& t, GlTexRt& rt) {
 void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
     flush_tris();
     const uint32_t w = rt.width, h = rt.height;
-    if (t.gem_handle && (rt.level == 0u || t.gem_mips)) {
+    const bool pipe_only = tex_pipe_primary(t) && rt.level < t.pipe_levels;
+    if (t.gem_handle && (rt.level == 0u || t.gem_mips) && !pipe_only) {
         cs_reserve(44u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexCopy, 11u));
         cs_push(t.gem_handle);
@@ -262,6 +263,7 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
         glsl_blit(t.pipe_handle, rt.level, rt.handle, 0, d, s, clip, abi::kPipeBlitColor, false);
         t.pipe_defined |= 1u << rt.level;
         if (rt.level == 0u) t.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase);
+        if (pipe_only) t.gem_stale = true;
     }
     // The bound draw target keeps collecting rendering after this copy
     rt.dirty = g.bound_fbo && g.dfb.color == rt.handle;
