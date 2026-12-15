@@ -539,6 +539,19 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 8. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation
    (`FLUSH_DW_CCS`, `GEN12_BCS0_AUX_INV`) are needed when CCS is never used.
 
+## Hardware status
+
+First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware assigned neither BAR.
+
+- **Working:** pcode, LMEM (4024 MiB), GGTT, HDMI output at 1920x1080, BCS0 and RCS0 self-tests, GL through
+  the 3D pipeline without software draws (`gltest` 29/30, `glsuite` 64/65).
+- **Failing:** the stencil test checks; stencil testing is not implemented on the GPU.
+- **Not checked yet:** DisplayPort, page flip tearing, hardware cursor, piglit, long runs.
+- **Found on hardware:**
+  - CMP converts its result mask from the source type. A D destination with F sources always reads 0, so the
+    destination takes the source type.
+  - DBUF slices can need longer than 10 us to report their power state; the driver polls for up to 200 us.
+
 ## Hardware bring-up checklist
 
 1. **Preconditions:**

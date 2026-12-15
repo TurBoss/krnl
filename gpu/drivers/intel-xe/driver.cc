@@ -70,14 +70,19 @@ bool pool_init(Device& d) {
 
 FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     using namespace xe;
-    if (pinfo.vendor != abi::kPciVendIntel || !abi::pci_bar_va(pinfo, 0) || !abi::pci_bar_va(pinfo, 2) ||
-        pinfo.bar[0].map_size < kRegBytes)
-        return nullptr;
+    if (pinfo.vendor != abi::kPciVendIntel) return nullptr;
     Device* dp = gpu::make<Device>();
     if (!dp) return nullptr;
     Device& d = *dp;
     d.sys.init(&ring);
     d.devid = pinfo.device;
+    if (!abi::pci_bar_va(pinfo, 0) || pinfo.bar[0].map_size < kRegBytes || !abi::pci_bar_va(pinfo, 2)) {
+        d.log("probe: BAR0 address ", pinfo.bar[0].addr, " mapped ", pinfo.bar[0].map_size);
+        d.log("probe: BAR2 address ", pinfo.bar[2].addr, " mapped ", pinfo.bar[2].map_size);
+        d.log("probe: register or LMEM BAR without an address (firmware Above 4G Decoding off?)");
+        gpu::destroy(dp);
+        return nullptr;
+    }
     d.mmio = Mmio(reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(pinfo, 0)));
     d.lmem_cpu = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(pinfo, 2));
     d.lmem_bar = pinfo.bar[2].map_size;

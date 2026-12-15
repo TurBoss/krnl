@@ -61,6 +61,9 @@ bool pick_mode(const Output& o, uint32_t w, uint32_t h, ModeTiming& m) {
 bool apply_mode(Device& d, Output& o, const ModeTiming& m) {
     const uint32_t pitch = (static_cast<uint32_t>(m.hdisplay) * 4 + 63) & ~63u;
     if (static_cast<uint64_t>(pitch) * m.vdisplay > d.scanout.size) return d.fail("display: mode exceeds the pool");
+    // LMEM holds arbitrary data after power-up
+    auto* px = reinterpret_cast<volatile uint64_t*>(cpu_ptr(d, d.scanout.lmem));
+    for (size_t i = 0, n = static_cast<size_t>(pitch) * m.vdisplay / 8; i < n; ++i) px[i] = 0;
     if (!modeset(d, o, m) || !plane_enable(d, d.scanout.gtt, pitch)) return false;
     FbDev& b = d.base;
     b.width = m.hdisplay;

@@ -104,8 +104,12 @@ bool dbuf_enable(Device& d) {
     for (uint32_t r : kSlices) {
         d.rmw(r, 0, kDbufPowerRequest);
         (void)d.rd(r);
-        d.delay_us(10);
-        ok &= (d.rd(r) & kDbufPowerState) != 0;
+        uint32_t v = 0;
+        for (uint32_t us = 0; us < 200 && !(v & kDbufPowerState); us += 10) {
+            d.delay_us(10);
+            v = d.rd(r);
+        }
+        if (!(v & kDbufPowerState)) d.log("display: DBUF_CTL ", r, " power state off, reads ", v), ok = false;
     }
     return ok;
 }
@@ -212,7 +216,7 @@ bool display_core_init(Device& d) {
 
     d.rmw(kDbufCtlS0, kDbufTrackerMask, 8u << 19);
     d.rmw(kDbufCtlS1, kDbufTrackerMask, 8u << 19);
-    if (!dbuf_enable(d)) d.log("display: DBUF slice power state not set");
+    (void)dbuf_enable(d);
     mbus_init(d);
     bw_buddy_init(d);
     d.rmw(kChickenDcpr2, 0, 0xfu << 24); // Wa_14011508470

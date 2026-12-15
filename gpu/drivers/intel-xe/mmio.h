@@ -44,7 +44,7 @@ public:
     }
     void log(const char* msg, size_t len) const {
         if (!ring_) return;
-        const int32_t fd = usr::p9_open(*ring_, "/dev/cons", abi::kOpenWrite);
+        const int32_t fd = usr::p9_open(*ring_, "/dev/klog", abi::kOpenWrite);
         if (fd < 0) return;
         usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
                                              reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(len), 0, 0));

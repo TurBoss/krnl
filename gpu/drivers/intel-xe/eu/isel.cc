@@ -322,7 +322,8 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
     auto fin = [&](VInst& v) { v.i.sat = sat && v.i.dst.type == Type::kF; };
     auto bin = [&](Op op, Opnd dst, Opnd a, Opnd b) { fin(emit(op, dst, a, b)); };
     auto cmpd = [&](uint8_t cm, Opnd a, Opnd b) {
-        VInst& v = emit(Op::kCmp, dd, a, b);
+        // the mask is converted from the source type: a D result of F sources reads NaN -> 0
+        VInst& v = emit(Op::kCmp, typed(d, a.r.type), a, b);
         v.i.cmod = cm;
     };
     auto selc = [&](uint8_t cm, Opnd dst, Opnd a, Opnd b) {
