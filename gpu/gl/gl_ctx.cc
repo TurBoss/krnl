@@ -1103,7 +1103,11 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.light_model_amb[0] = g.light_model_amb[1] = g.light_model_amb[2] = 0.2f; g.light_model_amb[3] = 1.0f;
     g.mat.amb[0] = g.mat.amb[1] = g.mat.amb[2] = 0.2f; g.mat.amb[3] = 1.0f;
     g.mat.diff[0] = g.mat.diff[1] = g.mat.diff[2] = 0.8f; g.mat.diff[3] = 1.0f;
-    for (auto& l : g.lights) l.pos[2] = l.eye_pos[2] = 1.0f;
+    for (auto& l : g.lights) {
+        l.pos[2] = l.eye_pos[2] = 1.0f;
+        l.amb[3] = l.diff[3] = l.spec[3] = 1.0f;
+        l.spot_dir[2] = -1.0f, l.spot_cutoff = 180.0f, l.att[0] = 1.0f;
+    }
     g.lights[0].diff[0] = g.lights[0].diff[1] = g.lights[0].diff[2] = g.lights[0].diff[3] = 1.0f;
     g.lights[0].spec[0] = g.lights[0].spec[1] = g.lights[0].spec[2] = g.lights[0].spec[3] = 1.0f;
     g.fog_mode = GL_EXP; g.fog_density = 1.0f; g.fog_start = 0.0f; g.fog_end = 1.0f;
@@ -2676,7 +2680,19 @@ void glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
     else if (pname == GL_AMBIENT)  for (int i = 0; i < 4; ++i) L.amb[i]  = params[i];
     else if (pname == GL_DIFFUSE)  for (int i = 0; i < 4; ++i) L.diff[i] = params[i];
     else if (pname == GL_SPECULAR) for (int i = 0; i < 4; ++i) L.spec[i] = params[i];
-    else set_err(GL_INVALID_ENUM);
+    else if (pname == GL_SPOT_DIRECTION) {
+        const Mat4& mv = ctx().mv_stack[ctx().mv_top];
+        for (int i = 0; i < 3; ++i) L.spot_dir[i] = mv.m[i] * params[0] + mv.m[4 + i] * params[1] + mv.m[8 + i] * params[2];
+    } else if (pname == GL_SPOT_EXPONENT) {
+        if (params[0] < 0.0f || params[0] > 128.0f) return set_err(GL_INVALID_VALUE);
+        L.spot_exp = params[0];
+    } else if (pname == GL_SPOT_CUTOFF) {
+        if ((params[0] < 0.0f || params[0] > 90.0f) && params[0] != 180.0f) return set_err(GL_INVALID_VALUE);
+        L.spot_cutoff = params[0];
+    } else if (pname == GL_CONSTANT_ATTENUATION || pname == GL_LINEAR_ATTENUATION || pname == GL_QUADRATIC_ATTENUATION) {
+        if (params[0] < 0.0f) return set_err(GL_INVALID_VALUE);
+        L.att[pname - GL_CONSTANT_ATTENUATION] = params[0];
+    } else set_err(GL_INVALID_ENUM);
 }
 
 void glLightModelfv(GLenum pname, const GLfloat* params) {

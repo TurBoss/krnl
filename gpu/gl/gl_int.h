@@ -143,6 +143,9 @@ struct GlLight {
     float amb[4];
     float diff[4];
     float spec[4];
+    float spot_dir[3]; // eye space, transformed by the modelview matrix at specification
+    float spot_exp, spot_cutoff;
+    float att[3];      // constant, linear, quadratic
 };
 
 struct GlMaterial {
