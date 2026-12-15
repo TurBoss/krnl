@@ -1,0 +1,215 @@
+// ext2/ext4 on-disk format: superblock, group descriptor, inode, dirent and extent layout
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stdint.h>
+
+// Byte offsets into little-endian on-disk structures, accessed with abi::rd_le*/wr_le* so the
+// layout is independent of host endianness and alignment.
+namespace ext2 {
+
+constexpr uint16_t kMagic          = 0xEF53u;
+constexpr uint32_t kSuperOffset    = 1024u; // byte offset of the primary superblock
+constexpr uint32_t kSuperSize      = 1024u;
+constexpr uint32_t kMinBlockLog    = 10u;   // block size = 1024 << s_log_block_size
+constexpr uint32_t kMinBlockSize   = 1024u;
+constexpr uint32_t kMaxBlockSize   = 65536u;
+
+constexpr uint32_t kGoodOldRev     = 0u;
+constexpr uint32_t kDynamicRev     = 1u;
+constexpr uint32_t kGoodOldFirstIno = 11u;
+constexpr uint16_t kGoodOldInodeSize = 128u;
+
+// Reserved inode numbers
+constexpr uint32_t kBadBlocksIno   = 1u;
+constexpr uint32_t kRootIno        = 2u;
+constexpr uint32_t kResizeIno      = 7u;
+constexpr uint32_t kJournalIno     = 8u;
+
+constexpr uint16_t kStateValid     = 1u;
+constexpr uint16_t kStateError     = 2u;
+constexpr uint16_t kErrorsContinue = 1u;
+constexpr uint32_t kOsLinux        = 0u;
+
+// Superblock
+constexpr uint32_t kSbInodesCount      = 0;
+constexpr uint32_t kSbBlocksCount      = 4;
+constexpr uint32_t kSbRBlocksCount     = 8;
+constexpr uint32_t kSbFreeBlocksCount  = 12;
+constexpr uint32_t kSbFreeInodesCount  = 16;
+constexpr uint32_t kSbFirstDataBlock   = 20;
+constexpr uint32_t kSbLogBlockSize     = 24;
+constexpr uint32_t kSbLogFragSize      = 28;
+constexpr uint32_t kSbBlocksPerGroup   = 32;
+constexpr uint32_t kSbFragsPerGroup    = 36;
+constexpr uint32_t kSbInodesPerGroup   = 40;
+constexpr uint32_t kSbMtime            = 44;
+constexpr uint32_t kSbWtime            = 48;
+constexpr uint32_t kSbMntCount         = 52;  // 16 bit
+constexpr uint32_t kSbMaxMntCount      = 54;  // 16 bit
+constexpr uint32_t kSbMagic            = 56;  // 16 bit
+constexpr uint32_t kSbState            = 58;  // 16 bit
+constexpr uint32_t kSbErrors           = 60;  // 16 bit
+constexpr uint32_t kSbMinorRevLevel    = 62;  // 16 bit
+constexpr uint32_t kSbLastCheck        = 64;
+constexpr uint32_t kSbCheckInterval    = 68;
+constexpr uint32_t kSbCreatorOs        = 72;
+constexpr uint32_t kSbRevLevel         = 76;
+constexpr uint32_t kSbDefResUid        = 80;  // 16 bit
+constexpr uint32_t kSbDefResGid        = 82;  // 16 bit
+constexpr uint32_t kSbFirstIno         = 84;
+constexpr uint32_t kSbInodeSize        = 88;  // 16 bit
+constexpr uint32_t kSbBlockGroupNr     = 90;  // 16 bit
+constexpr uint32_t kSbFeatureCompat    = 92;
+constexpr uint32_t kSbFeatureIncompat  = 96;
+constexpr uint32_t kSbFeatureRoCompat  = 100;
+constexpr uint32_t kSbUuid             = 104; // 16 bytes
+constexpr uint32_t kSbVolumeName       = 120; // 16 bytes
+constexpr uint32_t kSbLastMounted      = 136; // 64 bytes
+constexpr uint32_t kSbAlgoBitmap       = 200;
+constexpr uint32_t kSbPreallocBlocks   = 204; // 8 bit
+constexpr uint32_t kSbPreallocDirBlocks = 205; // 8 bit
+constexpr uint32_t kSbReservedGdtBlocks = 206; // 16 bit
+constexpr uint32_t kSbJournalUuid      = 208; // 16 bytes
+constexpr uint32_t kSbJournalInum      = 224;
+constexpr uint32_t kSbJournalDev       = 228;
+constexpr uint32_t kSbLastOrphan       = 232;
+constexpr uint32_t kSbHashSeed         = 236; // 16 bytes
+constexpr uint32_t kSbDefHashVersion   = 252; // 8 bit
+constexpr uint32_t kSbDescSize         = 254; // 16 bit, with kIncompat64Bit
+constexpr uint32_t kSbDefaultMountOpts = 256;
+constexpr uint32_t kSbFirstMetaBg      = 260;
+constexpr uint32_t kSbMkfsTime         = 264;
+constexpr uint32_t kSbMinExtraIsize    = 348; // 16 bit
+constexpr uint32_t kSbWantExtraIsize   = 350; // 16 bit
+constexpr uint32_t kSbFlags            = 352;
+
+constexpr uint32_t kUuidLen        = 16;
+constexpr uint32_t kVolumeNameLen  = 16;
+
+// Feature flags
+constexpr uint32_t kCompatDirPrealloc  = 0x0001u;
+constexpr uint32_t kCompatImagicInodes = 0x0002u;
+constexpr uint32_t kCompatHasJournal   = 0x0004u;
+constexpr uint32_t kCompatExtAttr      = 0x0008u;
+constexpr uint32_t kCompatResizeInode  = 0x0010u;
+constexpr uint32_t kCompatDirIndex     = 0x0020u;
+
+constexpr uint32_t kIncompatCompression = 0x0001u;
+constexpr uint32_t kIncompatFiletype    = 0x0002u;
+constexpr uint32_t kIncompatRecover     = 0x0004u;
+constexpr uint32_t kIncompatJournalDev  = 0x0008u;
+constexpr uint32_t kIncompatMetaBg      = 0x0010u;
+constexpr uint32_t kIncompatExtents     = 0x0040u;
+constexpr uint32_t kIncompat64Bit       = 0x0080u;
+constexpr uint32_t kIncompatFlexBg      = 0x0200u;
+
+constexpr uint32_t kRoCompatSparseSuper = 0x0001u;
+constexpr uint32_t kRoCompatLargeFile   = 0x0002u;
+constexpr uint32_t kRoCompatBtreeDir    = 0x0004u;
+constexpr uint32_t kRoCompatHugeFile    = 0x0008u;
+constexpr uint32_t kRoCompatGdtCsum     = 0x0010u;
+constexpr uint32_t kRoCompatDirNlink    = 0x0020u;
+constexpr uint32_t kRoCompatExtraIsize  = 0x0040u;
+
+// Group descriptor
+constexpr uint32_t kDescSize          = 32u;
+constexpr uint32_t kDescSize64        = 64u;
+constexpr uint32_t kGdBlockBitmap       = 0;
+constexpr uint32_t kGdInodeBitmap       = 4;
+constexpr uint32_t kGdInodeTable        = 8;
+constexpr uint32_t kGdFreeBlocksCount   = 12; // 16 bit
+constexpr uint32_t kGdFreeInodesCount   = 14; // 16 bit
+constexpr uint32_t kGdUsedDirsCount     = 16; // 16 bit
+constexpr uint32_t kGdFlags             = 18; // 16 bit
+
+// Inode
+constexpr uint32_t kInoMode        = 0;   // 16 bit
+constexpr uint32_t kInoUid         = 2;   // 16 bit
+constexpr uint32_t kInoSize        = 4;
+constexpr uint32_t kInoAtime       = 8;
+constexpr uint32_t kInoCtime       = 12;
+constexpr uint32_t kInoMtime       = 16;
+constexpr uint32_t kInoDtime       = 20;
+constexpr uint32_t kInoGid         = 24;  // 16 bit
+constexpr uint32_t kInoLinksCount  = 26;  // 16 bit
+constexpr uint32_t kInoBlocks      = 28;  // 512-byte sectors
+constexpr uint32_t kInoFlags       = 32;
+constexpr uint32_t kInoBlock       = 40;  // kNBlocks x 32 bit block pointers, or extent root
+constexpr uint32_t kInoGeneration  = 100;
+constexpr uint32_t kInoFileAcl     = 104;
+constexpr uint32_t kInoSizeHigh    = 108;
+constexpr uint32_t kInoExtraIsize  = 128; // 16 bit, inodes larger than 128 bytes
+constexpr uint32_t kInoCrtime      = 144;
+
+constexpr uint32_t kNDirBlocks   = 12u;
+constexpr uint32_t kIndBlock     = 12u;
+constexpr uint32_t kDIndBlock    = 13u;
+constexpr uint32_t kTIndBlock    = 14u;
+constexpr uint32_t kNBlocks      = 15u;
+constexpr uint32_t kFastSymlinkMax = kNBlocks * 4u; // inline target bytes in i_block
+
+constexpr uint32_t kExtentsFl    = 0x00080000u;
+
+// i_mode file types
+constexpr uint16_t kSIfmt  = 0xF000u;
+constexpr uint16_t kSIfsock = 0xC000u;
+constexpr uint16_t kSIflnk = 0xA000u;
+constexpr uint16_t kSIfreg = 0x8000u;
+constexpr uint16_t kSIfblk = 0x6000u;
+constexpr uint16_t kSIfdir = 0x4000u;
+constexpr uint16_t kSIfchr = 0x2000u;
+constexpr uint16_t kSIfifo = 0x1000u;
+
+// Directory entry
+constexpr uint32_t kDeInode     = 0;
+constexpr uint32_t kDeRecLen    = 4; // 16 bit
+constexpr uint32_t kDeNameLen   = 6; // 8 bit with kIncompatFiletype
+constexpr uint32_t kDeFileType  = 7; // 8 bit
+constexpr uint32_t kDeName      = 8;
+constexpr uint32_t kNameLen   = 255u;
+
+constexpr uint8_t kFtUnknown  = 0;
+constexpr uint8_t kFtRegFile  = 1;
+constexpr uint8_t kFtDir      = 2;
+constexpr uint8_t kFtChrDev   = 3;
+constexpr uint8_t kFtBlkDev   = 4;
+constexpr uint8_t kFtFifo     = 5;
+constexpr uint8_t kFtSock     = 6;
+constexpr uint8_t kFtSymlink  = 7;
+
+constexpr uint32_t dirent_rec_len(uint32_t name_len) { return (kDeName + name_len + 3u) & ~3u; }
+
+// Extent tree (ext4): a 12-byte header followed by 12-byte extent or index entries
+constexpr uint16_t kExtMagic       = 0xF30Au;
+constexpr uint32_t kExtHdrMagic      = 0;  // 16 bit
+constexpr uint32_t kExtHdrEntries    = 2;  // 16 bit
+constexpr uint32_t kExtHdrMax        = 4;  // 16 bit
+constexpr uint32_t kExtHdrDepth      = 6;  // 16 bit
+constexpr uint32_t kExtHdrGeneration = 8;
+constexpr uint32_t kExtHdrSize       = 12;
+constexpr uint32_t kExtEntrySize     = 12;
+constexpr uint32_t kExtBlock         = 0;  // ee_block / ei_block
+constexpr uint32_t kExtLen           = 4;  // 16 bit ee_len
+constexpr uint32_t kExtStartHi       = 6;  // 16 bit ee_start_hi
+constexpr uint32_t kExtStartLo       = 8;  // ee_start_lo
+constexpr uint32_t kExtIdxLeafLo     = 4;  // ei_leaf_lo
+constexpr uint32_t kExtIdxLeafHi     = 8;  // 16 bit ei_leaf_hi
+constexpr uint32_t kExtIdxUnused     = 10; // 16 bit
+constexpr uint16_t kExtInitMaxLen  = 32768u; // larger ee_len marks an uninitialized extent
+
+// With sparse_super only groups 0, 1 and powers of 3, 5 and 7 hold superblock and descriptor backups.
+constexpr bool group_has_super(uint32_t group, bool sparse_super) {
+    if (!sparse_super || group <= 1u) return true;
+    if ((group & 1u) == 0) return false;
+    for (uint32_t base = 3u; base <= 7u; base += 2u) {
+        uint32_t g = group;
+        while (g % base == 0) g /= base;
+        if (g == 1u) return true;
+    }
+    return false;
+}
+
+} // namespace ext2
