@@ -30,6 +30,7 @@ struct CgOptions {
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
+    uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
 };
 
 struct PushRef {
@@ -76,6 +77,7 @@ struct Program {
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;
     uint8_t color_mask = 0;       // FS: render targets written
+    uint32_t scratch = 0;         // scratch bytes per thread (3DSTATE_VS / PS PerThreadScratchSpace)
 };
 
 // Compiles a module that passed gpu::shader::validate(); false with *err when the module is beyond what

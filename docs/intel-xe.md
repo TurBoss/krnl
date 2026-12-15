@@ -384,13 +384,19 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Blits:** same-format 1:1 copies use the blitter. Everything else is an RCS rect draw: texel fetch for
   integer formats, otherwise normalised sampling with clamp-to-edge.
 - **Per-draw software fallback** (`pipe_draw_supported`, a new optional gpu-srv hook):
-  - smooth lines;
   - vertex formats without a Gen12 equivalent;
   - render target formats that cannot be rendered;
   - 1D arrays and mipmapped 1D textures;
   - texture units 16 and above.
 
   Shaders the backend rejects (register pressure, more than 32 VUE slots) fall back per shader.
+- **Temp arrays:** up to 48 GRFs in total stay in registers, larger arrays live in scratch memory
+  (`plan_scratch` in `eu/isel.cc`). Elements are dwords per lane, accessed with byte scattered messages on
+  the stateless surface; g0.5 and g0.3 give the thread's base and size. `scratch_ready` grows one buffer per
+  stage (thread bytes x hardware thread IDs) before the draw batch is built. Out-of-range reads return 0 and
+  writes are dropped; elements never written are undefined.
+- **Raster state:** logic op, line and polygon stipple, flat and two-sided colours (front and back colours
+  take adjacent VUE slots, `INPUTATTR_FACING`) and smooth lines are 3D state, not shader variants.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array

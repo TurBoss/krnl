@@ -430,7 +430,7 @@ void Isel::tex(const S::Inst& x) {
     }
     for (uint32_t c = 0; c < 4; ++c) {
         if (!(x.dst.mask >> c & 1)) continue;
-        if (x.dst.rel != S::kNoRel) array_write(x.dst, c, res[c]);
+        if (in_memory(x.dst)) array_write(x.dst, c, res[c]);
         else emit(Op::kMov, dst_comp(x.dst, c), res[c]);
     }
 }

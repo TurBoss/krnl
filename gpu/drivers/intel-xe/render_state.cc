@@ -260,6 +260,8 @@ bool indep_alpha(const P::Blend& b) {
     return b.enable && (b.src_rgb != b.src_a || b.dst_rgb != b.dst_a || b.eq_rgb != b.eq_a);
 }
 
+uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
+
 uint32_t topology(abi::PipePrim p) {
     switch (p) {
     case abi::PipePrim::kPoints: return 1;
@@ -557,6 +559,28 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
 
 // UNVERIFIED (not applied, unclear for DG1 from i915 / Mesa): pixel pipe hashing, the binding table pool in a fresh
 // context, Wa_16011448509 and the gen12 A0 buffer workaround.
+// Grows the stages' scratch memory to what the bound programs need; runs before the draw batch is built.
+// The hardware indexes it by thread ID: max_vs_threads, and 128 per PSD for 8 subslices (intel_device_info.c).
+bool scratch_ready(Device& d, const DrawSetup& s) {
+    constexpr uint32_t kIds[2] = {kVsThreads, 128 * 8};
+    Render& r = *d.r3d;
+    const uint32_t need[2] = {s.vs->prog.scratch, s.fs->prog.scratch};
+    for (uint32_t k = 0; k < 2; ++k) {
+        if (need[k] <= r.scratch_thread[k]) continue;
+        uint32_t bytes = 1024;
+        while (bytes < need[k]) bytes *= 2;
+        if (r.scratch[k]) {
+            if (!gpu_idle(d)) return false;
+            lmem_free(d, r.scratch[k]);
+            r.scratch_thread[k] = 0;
+        }
+        r.scratch[k] = driver_alloc(d, uint64_t{bytes} * kIds[k]);
+        if (!r.scratch[k]) return false;
+        r.scratch_thread[k] = bytes;
+    }
+    return true;
+}
+
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
     Render& r = *d.r3d;
     if (!s.vs || !s.fs) return false;
@@ -785,6 +809,10 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         x.VertexURBEntryReadLength = vs.urb_read_regs, x.VertexURBEntryReadOffset = 0;
         x.Enable = x.SIMD8DispatchEnable = x.StatisticsEnable = true;
         x.MaximumNumberofThreads = kVsThreads - 1;
+        if (vs.scratch) {
+            x.PerThreadScratchSpace = scratch_code(r.scratch_thread[0]);
+            x.ScratchSpaceBasePointer = r.scratch[0].gtt;
+        }
         x.UserClipDistanceClipTestEnableBitmask = clip_mask;
         put_cmd(b, x);
         put_cmd(b, T3DSTATE_HS{});
@@ -871,6 +899,10 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         x.VectorMaskEnable = true;
         x.BindingTableEntryCount = st[1].nbt, x.SamplerCount = sampler_count(st[1].nsamp);
         x.MaximumNumberofThreadsPerPSD = kPsThreadsPerPsd;
+        if (fs.scratch) {
+            x.PerThreadScratchSpace = scratch_code(r.scratch_thread[1]);
+            x.ScratchSpaceBasePointer = r.scratch[1].gtt;
+        }
         x.PushConstantEnable = fs.push_regs > 0;
         x._8PixelDispatchEnable = true;
         x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;

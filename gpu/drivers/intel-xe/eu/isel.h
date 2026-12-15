@@ -45,6 +45,13 @@ private:
     uint32_t top_guards = 0, ret_v = kNoV;
     // FS payload
     uint32_t bary_reg[6] = {}, src_depth_reg = 0, src_w_reg = 0;
+    // temp arrays in scratch memory: components in mask, interleaved by lane
+    struct ScratchArray {
+        uint32_t first, len, base; // base: byte offset within the thread's scratch space
+        uint8_t mask, comps;
+    };
+    Vec<ScratchArray> mem;
+    Opnd scratch_hdr, lane_off;
     // constant buffer vec4s pulled by the current IR instruction
     struct Pulled {
         uint16_t buf;
@@ -76,6 +83,12 @@ private:
     const gpu::shader::TempArray* array_of(uint32_t idx) const;
     Opnd array_read(const gpu::shader::Src& s, uint32_t comp);
     void array_write(const gpu::shader::Dst& d, uint32_t comp, Opnd val);
+    void plan_scratch();
+    const ScratchArray* scratch_array(uint32_t idx) const;
+    bool in_memory(const gpu::shader::Dst& d) const;
+    bool scratch_addr(const ScratchArray& a, uint32_t idx, uint32_t rel, uint32_t rel_comp, uint32_t comp, Opnd& off);
+    Opnd scratch_read(const ScratchArray& a, const gpu::shader::Src& s, uint32_t comp);
+    void scratch_write(const ScratchArray& a, const gpu::shader::Dst& d, uint32_t comp, Opnd val);
     Opnd fetch_raw(const gpu::shader::Src& s, uint32_t comp);
     Opnd fetch(const gpu::shader::Src& s, uint32_t comp, Type t, bool mods);
     int32_t push_slot(uint16_t buf, uint32_t vec4) const;

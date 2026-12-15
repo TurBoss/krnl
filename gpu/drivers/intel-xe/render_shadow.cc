@@ -189,19 +189,10 @@ bool evict(Device& d) {
     return true;
 }
 
-// Shadows use the driver's LMEM share until it is full, then replace the least recently used ones.
 Shadow* create(Device& d, const P::Mem& src, uint64_t bytes) {
     Render& r = *d.r3d;
-    Mem m;
-    for (;;) {
-        m = lmem_alloc(d, bytes, kPage, false);
-        if (m && ggtt_map(d, m)) break;
-        if (m) lmem_free(d, m);
-        if (!evict(d)) {
-            d.log("render: no LMEM for a surface copy, bytes ", bytes);
-            return nullptr;
-        }
-    }
+    Mem m = driver_alloc(d, bytes);
+    if (!m) return nullptr;
     auto* s = gpu::make<Shadow>();
     if (!s || !r.shadows.push(s)) {
         lmem_free(d, m);
@@ -241,6 +232,19 @@ bool needs_shadow(const P::Texture& t) {
 uint8_t scs(uint8_t sel) { return sel < 4 ? static_cast<uint8_t>(4 + sel) : sel == abi::kPipeSwz0 ? 0 : 1; }
 
 } // namespace
+
+// Mapped GPU-only memory from the driver's LMEM share; surface copies make room when it is full.
+Mem driver_alloc(Device& d, uint64_t bytes) {
+    for (;;) {
+        Mem m = lmem_alloc(d, bytes, kPage, false);
+        if (m && ggtt_map(d, m)) return m;
+        if (m) lmem_free(d, m);
+        if (!evict(d)) {
+            d.log("render: no LMEM left, bytes ", bytes);
+            return Mem{};
+        }
+    }
+}
 
 bool has_stencil(const P::Surface& zs) { return zs.fmt == P::PipeFmt::kZ24UnormS8Uint; }
 

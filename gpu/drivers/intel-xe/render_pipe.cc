@@ -184,7 +184,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     DrawSetup* s = gpu::make<DrawSetup>();
     if (!s) return false;
     ++d.r3d->serial;
-    bool ok = setup_draw(d, st, dr, *s);
+    bool ok = setup_draw(d, st, dr, *s) && scratch_ready(d, *s);
     Batch b;
     ok = ok && emit_draw(d, b, *s) && render_submit(d, b);
     if (ok)

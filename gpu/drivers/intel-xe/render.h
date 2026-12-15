@@ -139,6 +139,8 @@ struct Render {
     uint32_t serial = 0;
     XeShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     XeShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr;
+    Mem scratch[2];               // shader scratch memory per stage (VS, PS), grown on demand
+    uint32_t scratch_thread[2] = {}; // bytes per thread, a power of two
     int8_t d16 = -1;              // D16 workaround registers as last programmed (-1 unknown)
     bool ok = false;
 };
@@ -158,6 +160,7 @@ void shader_destroy(Device& d, XeShader* s);
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s);
+bool scratch_ready(Device& d, const DrawSetup& s);
 inline constexpr uint32_t kSurftype1D = 0, kSurftype2D = 1, kSurftype3D = 2, kSurftypeCube = 3, kSurftypeBuffer = 4,
                           kSurftypeNull = 7;
 inline constexpr float kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;
@@ -172,6 +175,7 @@ uint32_t fmt_uint_alias(uint32_t bytes);
 
 // render_shadow.cc: Y-tiled depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
+Mem driver_alloc(Device& d, uint64_t bytes);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
 bool has_stencil(const gpu::pipe::Surface& zs);
 // Depth or stencil buffer of zs for a draw. write: the draw updates it; discard: it overwrites every texel.

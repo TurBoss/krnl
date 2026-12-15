@@ -8,6 +8,14 @@ namespace fb::xe::eu::cg {
 
 namespace S = gpu::shader;
 
+namespace {
+
+// Byte scattered read / write (HDC0 message types 4 and 12) of dwords, SIMD8, stateless non-coherent surface 253
+constexpr uint32_t kDwordScatteredRead = 4u << 14 | 2u << 10 | 253, kDwordScatteredWrite = 12u << 14 | 2u << 10 | 253;
+constexpr uint32_t kMaxScratch = 2u << 20; // per thread
+
+} // namespace
+
 Opnd Isel::vtmp(Type t) {
     Opnd o;
     o.r = grf(0, t), o.v = nv++;
@@ -117,6 +125,102 @@ const S::TempArray* Isel::array_of(uint32_t idx) const {
     return nullptr;
 }
 
+// Moves the largest temp arrays to scratch memory until the others fit the register budget.
+void Isel::plan_scratch() {
+    Vec<ScratchArray> all;
+    uint32_t regs = 0;
+    for (const S::TempArray& a : m.arrays) {
+        ScratchArray x{a.first, a.len, 0, 0, 0};
+        for (const S::Inst& in : m.code)
+            if (in.dst.file == S::File::kTemp && array_of(in.dst.index) == &a) x.mask |= in.dst.mask & S::kMaskAll;
+        const uint32_t n = static_cast<uint32_t>(__builtin_popcount(x.mask));
+        x.comps = static_cast<uint8_t>(n == 3 ? 4 : n); // power of two strides
+        regs += x.len * x.comps;
+        if (n) all.push(x);
+    }
+    while (regs > o.max_array_regs && !all.empty()) {
+        size_t big = 0;
+        for (size_t k = 1; k < all.size(); ++k)
+            if (all[k].len * all[k].comps > all[big].len * all[big].comps) big = k;
+        ScratchArray x = all[big];
+        all[big] = all.back(), all.pop();
+        regs -= x.len * x.comps;
+        x.base = p.scratch;
+        if (x.len > (kMaxScratch - x.base) / (x.comps * kGrfBytes)) return fail("temp arrays exceed the scratch space");
+        p.scratch += x.len * x.comps * kGrfBytes;
+        mem.push(x);
+    }
+    if (all.failed() || mem.failed()) return fail("out of memory");
+    if (mem.empty()) return;
+    // message header: scratch space size and base of this thread from g0, as brw generate_scratch_header
+    auto g0 = [](uint32_t dw) { return Opnd{scalar(grf(0, Type::kUD, dw * 4)), kNoV}; };
+    scratch_hdr = vtmp(Type::kUD), lane_off = vtmp(Type::kUD);
+    emit(Op::kMov, scratch_hdr, imm(0, Type::kUD)).i.nomask = true;
+    for (uint32_t dw = 3; dw <= 5; dw += 2) {
+        Opnd h = scratch_hdr;
+        h.r = grf(0, Type::kUD, dw * 4);
+        VInst& v = emit(Op::kAnd, h, g0(dw), imm(dw == 3 ? 0xfu : 0xfffffc00u, Type::kUD));
+        v.i.exec = 1, v.i.nomask = true, v.partial = true;
+    }
+    const Opnd lane = vtmp(Type::kUW);
+    emit(Op::kMov, lane, imm(0x76543210u, Type::kUV)).i.nomask = true;
+    emit(Op::kShl, lane_off, lane, imm(2, Type::kUD)).i.nomask = true;
+}
+
+const Isel::ScratchArray* Isel::scratch_array(uint32_t idx) const {
+    for (const ScratchArray& a : mem)
+        if (idx >= a.first && idx - a.first < a.len) return &a;
+    return nullptr;
+}
+
+bool Isel::in_memory(const S::Dst& d) const {
+    return d.file == S::File::kTemp && (d.rel != S::kNoRel || scratch_array(d.index));
+}
+
+// Per-lane byte offsets of an element component; true when f0.0 selects the lanes whose index is in range.
+bool Isel::scratch_addr(const ScratchArray& a, uint32_t idx, uint32_t rel, uint32_t rel_comp, uint32_t comp, Opnd& off) {
+    const uint32_t rank = static_cast<uint32_t>(__builtin_popcount(a.mask & ((1u << comp) - 1)));
+    const uint32_t stride = a.comps * kGrfBytes, base = a.base + rank * kGrfBytes;
+    off = vtmp(Type::kUD);
+    if (rel == S::kNoRel) {
+        emit(Op::kAdd, off, lane_off, imm(base + (idx - a.first) * stride, Type::kUD));
+        return false;
+    }
+    const Opnd e = vtmp(Type::kD), t = vtmp(Type::kUD), u = vtmp(Type::kUD);
+    emit(Op::kAdd, e, vreg(temp_v(rel, rel_comp & 3), Type::kD), imm(idx - a.first, Type::kD));
+    cmp(kCmL, typed(e, Type::kUD), imm(a.len, Type::kUD));
+    emit(Op::kShl, t, typed(e, Type::kUD), imm(static_cast<uint32_t>(__builtin_ctz(stride)), Type::kUD));
+    emit(Op::kAdd, u, t, lane_off);
+    emit(Op::kAdd, off, u, imm(base, Type::kUD));
+    return true;
+}
+
+// Scratch accesses are dword scattered messages on the stateless surface; elements out of range read 0.
+Opnd Isel::scratch_read(const ScratchArray& a, const S::Src& s, uint32_t comp) {
+    if (!(a.mask >> comp & 1)) return imm(0, Type::kUD); // never written
+    Opnd off;
+    const bool ranged = scratch_addr(a, s.index, s.rel, s.rel_comp, comp, off);
+    const Opnd r = vtmp(Type::kUD);
+    if (ranged) emit(Op::kMov, r, imm(0, Type::kUD));
+    msg_mov(0, scratch_hdr);
+    code.back().i.nomask = true;
+    msg_mov(1, off);
+    send(kSfidDataCache, msg_desc(2, 1, true) | kDwordScatteredRead, 0, false);
+    if (ranged) code.back().i.pred = kPredNormal, pmov(r, resp(0, Type::kUD));
+    else emit(Op::kMov, r, resp(0, Type::kUD));
+    return r;
+}
+
+void Isel::scratch_write(const ScratchArray& a, const S::Dst& d, uint32_t comp, Opnd val) {
+    Opnd off;
+    const bool ranged = scratch_addr(a, d.index, d.rel, d.rel_comp, comp, off);
+    msg_mov(0, scratch_hdr);
+    code.back().i.nomask = true;
+    msg_mov(1, off), msg_mov(2, typed(val, Type::kUD));
+    send(kSfidDataCache, msg_desc(3, 0, true) | kDwordScatteredWrite, 0, false);
+    if (ranged) code.back().i.pred = kPredNormal;
+}
+
 // Lane-varying array element read as a compare / select chain over the declared array.
 Opnd Isel::array_read(const S::Src& s, uint32_t comp) {
     const S::TempArray* a = array_of(s.index);
@@ -149,6 +253,7 @@ Opnd Isel::fetch_raw(const S::Src& s, uint32_t comp) {
     const uint32_t c = S::swz_comp(s.swizzle, comp);
     switch (s.file) {
     case S::File::kTemp:
+        if (const ScratchArray* a = scratch_array(s.index)) return scratch_read(*a, s, c);
         if (s.rel != S::kNoRel) return array_read(s, c);
         return vreg(temp_v(s.index, c), Type::kUD);
     case S::File::kOutput: return vreg(out_v(s.index, c), Type::kUD);
@@ -219,6 +324,7 @@ Opnd Isel::dst_comp(const S::Dst& d, uint32_t c) {
 }
 
 void Isel::array_write(const S::Dst& d, uint32_t comp, Opnd val) {
+    if (const ScratchArray* a = scratch_array(d.index)) return scratch_write(*a, d, comp, val);
     const S::TempArray* a = array_of(d.index);
     if (!a) return fail("relative access outside an array");
     const Opnd idx = vreg(temp_v(d.rel, d.rel_comp & 3), Type::kD);
@@ -600,7 +706,7 @@ void Isel::inst(const S::Inst& in) {
 
     uint8_t mask = in.dst.mask & S::kMaskAll;
     const bool dp = in.op == S::Op::kDp2 || in.op == S::Op::kDp3 || in.op == S::Op::kDp4;
-    const bool via_tmp = in.dst.rel != S::kNoRel || overlaps(in);
+    const bool via_tmp = in_memory(in.dst) || overlaps(in);
     Opnd res[4];
     if (dp) {
         const uint32_t nc = in.op == S::Op::kDp2 ? 2 : in.op == S::Op::kDp3 ? 3 : 4;
@@ -629,7 +735,7 @@ void Isel::inst(const S::Inst& in) {
             emit(Op::kMov, s, typed(v, Type::kF)).i.sat = true;
             v = s;
         }
-        if (in.dst.rel != S::kNoRel) {
+        if (in_memory(in.dst)) {
             array_write(in.dst, c, v);
         } else {
             emit(Op::kMov, dst_comp(in.dst, c), typed(v, Type::kUD));
@@ -644,6 +750,8 @@ const char* Isel::run() {
     for (uint32_t& v : ov) v = kNoV;
     if (const char* e = plan_constants()) return e;
     if (const char* e = prologue()) return e;
+    plan_scratch();
+    if (err) return err;
     // outputs start at 0 like the IR defines
     for (uint32_t o = 0; o < no; ++o)
         for (uint32_t c = 0; c < 4; ++c) emit(Op::kMov, vreg(out_v(o, c), Type::kUD), imm(0, Type::kUD));
