@@ -38,6 +38,7 @@ struct BuiltinRef {
 
 struct ProgObj {
     bool del = false, linked = false, validated = false;
+    bool exec = false; // executables of the last successful link (kept in use across a failed relink)
     Vec<GLuint> attached;
     Vec<char> bind_names;
     Vec<uint32_t> bind_off, bind_loc;
@@ -633,9 +634,15 @@ bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stag
 
 void link_program(ProgObj& p) {
     GlslState* st = S();
-    release_link(p);
+    // A program in use keeps its executables until a relink succeeds (GL 2.1 section 2.15.3)
+    const bool keep = st->cur == &p && p.exec;
+    if (!keep) {
+        release_link(p);
+        p.exec = false;
+        p.prg = sl::Program{};
+    }
     p.linked = p.validated = false;
-    p.prg = sl::Program{};
+    sl::Program np;
     const sl::Shader* vs = nullptr;
     const sl::Shader* fs = nullptr;
     uint32_t nvs = 0, nfs = 0;
@@ -648,6 +655,7 @@ void link_program(ProgObj& p) {
     }
     if (!nvs && !nfs) {
         // OpenGL 2.0 compatibility profile allows linking an empty program (fixed-function fallback).
+        if (keep) release_link(p), p.exec = false, p.prg = sl::Program{};
         p.linked = true;
         return;
     }
@@ -666,11 +674,14 @@ void link_program(ProgObj& p) {
     }
     Vec<sl::AttribBinding> binds;
     for (size_t i = 0; i < p.bind_off.size(); ++i) binds.push({p.bind_names.data() + p.bind_off[i], p.bind_loc[i]});
-    if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), p.prg)) {
+    if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), np)) {
         p.log.clear();
-        p.log.append(p.prg.log.data(), p.prg.log.size());
+        p.log.append(np.log.data(), np.log.size());
         return;
     }
+    if (keep) release_link(p);
+    p.exec = false;
+    p.prg = static_cast<sl::Program&&>(np);
     p.log.clear();
     p.log.append(p.prg.log.data(), p.prg.log.size());
     p.cb.clear();
@@ -692,7 +703,7 @@ void link_program(ProgObj& p) {
         release_link(p);
         return set_log(p.log, "error: out of memory creating pipeline shaders");
     }
-    p.linked = true;
+    p.linked = p.exec = true;
     ++p.cb_gen;
     if (st->cur == &p) st->cb_owner = nullptr;
 }
@@ -719,7 +730,7 @@ bool is_mat_type(sl::GlType t) {
 const sl::Uniform* uniform_at(GLint loc, ProgObj*& p, uint32_t& elem) {
     GlslState* st = S();
     p = st ? st->cur : nullptr;
-    if (!p || !p->linked) { set_err(GL_INVALID_OPERATION); return nullptr; }
+    if (!p || !p->exec) { set_err(GL_INVALID_OPERATION); return nullptr; }
     if (loc == -1) return nullptr;
     const uint32_t u = static_cast<uint32_t>(loc) >> kLocShift;
     elem = static_cast<uint32_t>(loc) & ((1u << kLocShift) - 1u);
@@ -1543,7 +1554,7 @@ ProgObj* pix_program(PixDraw kind) {
         release_link(*p);
         return nullptr;
     }
-    p->linked = true;
+    p->linked = p->exec = true;
     return p;
 }
 
@@ -1719,7 +1730,7 @@ void glsl_shutdown() {
 
 bool glsl_active() {
     const GlslState* st = S();
-    return st && st->cur && st->cur->linked && st->cur->vs_id && st->cur->fs_id;
+    return st && st->cur && st->cur->exec && st->cur->vs_id && st->cur->fs_id;
 }
 
 // Without a GPU pipe, fixed function runs on the software pipe while a query counts samples.
@@ -2169,7 +2180,7 @@ ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
             gpu::destroy(p);
             return nullptr;
         }
-        p->linked = true;
+        p->linked = p->exec = true;
         ++p->cb_gen;
         if (!st->ff_cache.push(FfEntry{key, p, alpha_off})) {
             release_link(*p);
