@@ -94,6 +94,7 @@ struct GlslState {
     const ProgObj* cb_owner = nullptr;
     uint32_t cb_owner_gen = 0;
     sl::Options opt;
+    ProgObj* pix[4] = {}; // window-space image programs, by PixDraw
 };
 
 namespace {
@@ -1311,6 +1312,150 @@ bool imm_builtin(uint32_t loc) {
     return false;
 }
 
+
+// --- Window-space images (glDrawPixels, glCopyPixels, glBitmap) -----------------------------------
+
+constexpr char kPixVs[] = "attribute vec4 pos;\nattribute vec2 tc;\n"
+                          "void main() { gl_Position = pos; gl_TexCoord[0] = vec4(tc, 0.0, 1.0); }\n";
+// Texel channels: colour as is; depth as 24 bits in r:g:b; stencil index in r; bitmap bit in a.
+constexpr const char* kPixFs[4] = {
+    "uniform sampler2D img;\nvoid main() { gl_FragColor = texture2D(img, gl_TexCoord[0].xy); }\n",
+    "uniform sampler2D img;\nuniform vec4 col;\n"
+    "void main() {\n"
+    "  vec3 t = floor(texture2D(img, gl_TexCoord[0].xy).rgb * 255.0 + 0.5);\n"
+    "  gl_FragDepth = (t.r * 65536.0 + t.g * 256.0 + t.b) / 16777215.0;\n"
+    "  gl_FragColor = col;\n"
+    "}\n",
+    "uniform sampler2D img;\nuniform float bit;\n"
+    "void main() {\n"
+    "  float s = floor(texture2D(img, gl_TexCoord[0].xy).r * 255.0 + 0.5);\n"
+    "  if (bit > 0.0 && mod(floor(s / bit), 2.0) < 0.5) discard;\n"
+    "  gl_FragColor = vec4(0.0);\n"
+    "}\n",
+    "uniform sampler2D img;\nuniform vec4 col;\n"
+    "void main() {\n"
+    "  if (texture2D(img, gl_TexCoord[0].xy).a < 0.5) discard;\n"
+    "  gl_FragColor = col;\n"
+    "}\n",
+};
+
+ProgObj* pix_program(PixDraw kind) {
+    GlslState* st = S();
+    const uint32_t k = static_cast<uint32_t>(kind);
+    if (st->pix[k]) return st->pix[k]->linked ? st->pix[k] : nullptr;
+    ProgObj* p = gpu::make<ProgObj>();
+    if (!p) return nullptr;
+    st->pix[k] = p;
+    sl::Shader vs, fs;
+    const sl::AttribBinding binds[2] = {{"pos", 0}, {"tc", 1}};
+    if (!sl::compile(gpu::shader::Stage::kVertex, kPixVs, cstr_len(kPixVs), st->opt, vs) ||
+        !sl::compile(gpu::shader::Stage::kFragment, kPixFs[k], cstr_len(kPixFs[k]), st->opt, fs) ||
+        !sl::link(vs, fs, binds, 2, p->prg))
+        return nullptr;
+    p->cb.append(p->prg.defaults.data(), p->prg.defaults.size());
+    p->units.resize(p->prg.samplers.size());
+    for (const sl::Uniform& u : p->prg.uniforms)
+        if (u.offset != sl::kNoSlot) p->cb_stages |= u.stages;
+    flush_tris();
+    p->vs_id = create_pipe_shader(p->prg.vs);
+    p->fs_id = create_pipe_shader(p->prg.fs);
+    if (!p->vs_id || !p->fs_id || p->cb.failed() || p->units.failed()) {
+        release_link(*p);
+        return nullptr;
+    }
+    p->linked = true;
+    return p;
+}
+
+void pix_uniform(ProgObj& p, const char* name, const float* v, uint32_t n) {
+    for (const sl::Uniform& u : p.prg.uniforms) {
+        const char* un = p.prg.str(u.name);
+        size_t i = 0;
+        while (un[i] && un[i] == name[i]) ++i;
+        if (un[i] || name[i] || u.offset == sl::kNoSlot) continue;
+        for (uint32_t c = 0; c < n; ++c) p.cb[u.offset * 4u + c] = fbits(v[c]);
+        ++p.cb_gen;
+        return;
+    }
+}
+
+// Draws [x0, x1) x [y0, y1) in GL window coordinates at depth z with the bound image texture.
+void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, float z) {
+    GlContext& g = ctx();
+    GlslState* st = S();
+    const float fw = static_cast<float>(active_fb_width(g)), fh = static_cast<float>(active_fb_height(g));
+    uint32_t w[24];
+    hdr(w, GpuCmdOp::kPipeBindShaders, 3);
+    w[1] = p.vs_id, w[2] = p.fs_id;
+    emit(key_of(GpuCmdOp::kPipeBindShaders), w, 3);
+    hdr(w, GpuCmdOp::kPipeSetViewport, 7);
+    w[1] = fbits(0.0f), w[2] = fbits(fh), w[3] = fbits(fw), w[4] = fbits(-fh), w[5] = fbits(0.0f), w[6] = fbits(1.0f);
+    emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
+    hdr(w, GpuCmdOp::kPipeSetRaster, 11);
+    w[1] = abi::kPipeRsFragCoordLowerLeft, w[2] = static_cast<uint32_t>(abi::PipeCull::kNone);
+    w[3] = w[4] = static_cast<uint32_t>(abi::PipePolyMode::kFill);
+    w[5] = w[6] = w[7] = fbits(0.0f), w[8] = w[9] = fbits(1.0f), w[10] = 0;
+    emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
+    emit_constants(p);
+    hdr(w, GpuCmdOp::kPipeSetTexture, 8);
+    w[1] = 1, w[2] = 0, w[3] = tex, w[4] = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
+    w[5] = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | static_cast<uint32_t>(abi::kPipeSwzA) << 24;
+    w[6] = w[7] = 0;
+    emit(kKeyTex + kMaxUnits, w, 8);
+    hdr(w, GpuCmdOp::kPipeSetSampler, 18);
+    w[1] = 1, w[2] = 0;
+    w[3] = w[4] = w[5] = static_cast<uint32_t>(abi::PipeWrap::kClampToEdge);
+    w[6] = w[7] = static_cast<uint32_t>(abi::PipeFilter::kNearest);
+    w[8] = static_cast<uint32_t>(abi::PipeMipFilter::kNone);
+    w[9] = w[10] = fbits(0.0f), w[11] = fbits(1000.0f), w[12] = 1, w[13] = abi::kPipeNone;
+    for (int c = 0; c < 4; ++c) w[14 + c] = 0;
+    emit(kKeySamp + kMaxUnits, w, 18);
+    const float cx0 = 2.0f * x0 / fw - 1.0f, cx1 = 2.0f * x1 / fw - 1.0f;
+    const float cy0 = 2.0f * y0 / fh - 1.0f, cy1 = 2.0f * y1 / fh - 1.0f, cz = 2.0f * z - 1.0f;
+    const float v[24] = {cx0, cy0, cz, 1.0f, 0.0f, 0.0f, cx1, cy0, cz, 1.0f, 1.0f, 0.0f,
+                         cx0, cy1, cz, 1.0f, 0.0f, 1.0f, cx1, cy1, cz, 1.0f, 1.0f, 1.0f};
+    if (!stream_reserve(sizeof(v))) return;
+    const uint32_t off = stream_put(v, sizeof(v));
+    uint32_t na = 0, a[2 + 8];
+    for (const sl::Attribute& at : p.prg.attribs) {
+        const char* an = p.prg.str(at.name);
+        const bool pos = an[0] == 'p';
+        uint32_t vb[6];
+        hdr(vb, GpuCmdOp::kPipeSetVertexBuffer, 6);
+        vb[1] = at.location, vb[2] = st->stream_h, vb[3] = off + (pos ? 0u : 16u), vb[4] = 24, vb[5] = 0;
+        emit(kKeyVb + at.location, vb, 6);
+        const uint32_t fmt = static_cast<uint32_t>(pos ? abi::PipeFmt::kR32G32B32A32Float : abi::PipeFmt::kR32G32Float);
+        a[2 + na * 4] = at.location, a[3 + na * 4] = at.location, a[4 + na * 4] = fmt, a[5 + na * 4] = 0;
+        if (++na == 2) break;
+    }
+    hdr(a, GpuCmdOp::kPipeSetVertexAttribs, 2 + na * 4);
+    a[1] = na;
+    emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), a, 2 + na * 4);
+    hdr(w, GpuCmdOp::kPipeDraw, 6);
+    w[1] = static_cast<uint32_t>(abi::PipePrim::kTriangleStrip), w[2] = 0, w[3] = 4, w[4] = 1, w[5] = 0;
+    push_words(w, 6);
+}
+
+// Stencil index writes (section 4.3.1): tests are bypassed, the writemask applies; one pass clears the
+// rectangle, then one pass per bit sets it where the index has that bit.
+void pix_stencil_state(uint32_t ref, uint32_t writemask) {
+    GlContext& g = ctx();
+    uint32_t w[17];
+    hdr(w, GpuCmdOp::kPipeSetBlend, 10);
+    w[1] = 0, w[2] = 0, w[3] = w[4] = w[6] = w[7] = static_cast<uint32_t>(abi::PipeBlendFactor::kOne);
+    w[5] = w[8] = static_cast<uint32_t>(abi::PipeBlendEq::kAdd), w[9] = 0;
+    emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
+    hdr(w, GpuCmdOp::kPipeSetDepthStencil, 17);
+    w[1] = abi::kPipeDsStencil, w[2] = static_cast<uint32_t>(abi::PipeCompare::kAlways);
+    for (int f = 0; f < 2; ++f) {
+        uint32_t* s = w + 3 + f * 7;
+        s[0] = static_cast<uint32_t>(abi::PipeCompare::kAlways);
+        s[1] = s[2] = s[3] = static_cast<uint32_t>(abi::PipeStencilOp::kReplace);
+        s[4] = ref, s[5] = 0xff, s[6] = writemask & g.stencil_writemask;
+    }
+    emit(key_of(GpuCmdOp::kPipeSetDepthStencil), w, 17);
+}
+
 } // namespace
 
 // --- Internal interface (gl_int.h) ---------------------------------------------------------------
@@ -1809,6 +1954,63 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
             push_data(GpuCmdOp::kTexWrite, a, 7, buf, nr * nc * 4u);
         }
     }
+}
+
+bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
+                     float y1) {
+    GlContext& g = ctx();
+    if (!g.glsl || !w || !h) return true;
+    ProgObj* p = pix_program(kind);
+    if (!p) return false;
+    flush_tris();
+    abi::DrmReq r{};
+    r.flags = abi::kGemFlagTexture;
+    r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(abi::PipeFmt::kB8G8R8A8Unorm);
+    r.levels = 1, r.depth = 1, r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
+    const uint32_t tex = gem_create(r);
+    if (!tex) return false;
+    // Rows per kTexWrite chunk, or pieces of one row
+    const uint32_t row_bytes = w * 4u, rows = row_bytes <= kMaxPayload ? kMaxPayload / row_bytes : 0u;
+    const uint32_t span = rows ? w : kMaxPayload / 4u;
+    for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
+        const uint32_t nr = rows ? (h - r0 < rows ? h - r0 : rows) : 1u;
+        for (uint32_t c0 = 0; c0 < w; c0 += span) {
+            const uint32_t nc = w - c0 < span ? w - c0 : span;
+            const uint32_t a[7] = {tex, 0, 0, c0, r0, nc, nr};
+            if (nc == w) {
+                push_data(GpuCmdOp::kTexWrite, a, 7, texels + size_t{r0} * w, nr * nc * 4u);
+            } else {
+                push_data(GpuCmdOp::kTexWrite, a, 7, texels + size_t{r0} * w + c0, nc * 4u);
+            }
+        }
+    }
+    const float z = g.raster_pos[2];
+    switch (kind) {
+    case PixDraw::kColor:
+        emit_fragment_ops();
+        pix_rect(*p, tex, x0, y0, x1, y1, z);
+        break;
+    case PixDraw::kDepth:
+    case PixDraw::kBitmap:
+        pix_uniform(*p, "col", g.raster_color, 4);
+        emit_fragment_ops();
+        pix_rect(*p, tex, x0, y0, x1, y1, z);
+        break;
+    case PixDraw::kStencil:
+        emit_fragment_ops();
+        for (uint32_t bit = 0; bit <= 8u; ++bit) {
+            const float b = bit ? static_cast<float>(1u << (bit - 1u)) : 0.0f;
+            pix_uniform(*p, "bit", &b, 1);
+            pix_stencil_state(bit ? 0xffu : 0u, bit ? 1u << (bit - 1u) : 0xffu);
+            pix_rect(*p, tex, x0, y0, x1, y1, z);
+        }
+        break;
+    }
+    gem_close(tex);
+    // The handle may come back for the next object: its binding must be sent again
+    S()->cache[kKeyTex + kMaxUnits].clear();
+    g.state_dirty = g.stencil_dirty = true; // fixed-function state is re-sent after the pipe draw
+    return true;
 }
 
 void glsl_tex_delete(GlTexture& t) {
