@@ -1,0 +1,89 @@
+// Soft-float binary128 long double helpers the compiler calls on 64-bit targets without quad hardware
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <stdint.h>
+
+#if (__SIZEOF_LONG_DOUBLE__ == 16 && __LDBL_MANT_DIG__ == 113) || defined(SOFTQUAD_HOST_TEST)
+
+namespace {
+
+// Right shift of the 128-bit hi:lo by s (1..127) to 64 bits, rounding to nearest, ties to even.
+uint64_t shr_rne(uint64_t hi, uint64_t lo, unsigned s) {
+    uint64_t q, rem_hi, rem_lo, half_hi, half_lo;
+    if (s < 64) {
+        q = (hi << (64 - s)) | (lo >> s);
+        rem_hi = 0, rem_lo = lo & ((uint64_t{1} << s) - 1u);
+        half_hi = 0, half_lo = uint64_t{1} << (s - 1u);
+    } else if (s == 64) {
+        q = hi;
+        rem_hi = 0, rem_lo = lo;
+        half_hi = 0, half_lo = uint64_t{1} << 63;
+    } else {
+        const unsigned t = s - 64;
+        q = hi >> t;
+        rem_hi = hi & ((uint64_t{1} << t) - 1u), rem_lo = lo;
+        half_hi = uint64_t{1} << (t - 1u), half_lo = 0;
+    }
+    const bool above = rem_hi > half_hi || (rem_hi == half_hi && rem_lo > half_lo);
+    const bool tie = rem_hi == half_hi && rem_lo == half_lo;
+    return (above || (tie && (q & 1u))) ? q + 1u : q;
+}
+
+// hi/lo are the upper and lower 64 bits of an IEEE binary128 value.
+uint64_t quad_bits_to_double_bits(uint64_t hi, uint64_t lo) {
+    const uint64_t sign = hi & (uint64_t{1} << 63);
+    const int32_t exp = static_cast<int32_t>((hi >> 48) & 0x7fffu);
+    const uint64_t mant_hi = hi & ((uint64_t{1} << 48) - 1u);
+    if (exp == 0x7fff) {
+        const bool nan = mant_hi || lo;
+        return sign | (uint64_t{0x7ff} << 52) | (nan ? ((mant_hi << 4) | (lo >> 60) | (uint64_t{1} << 51)) : 0u);
+    }
+    if (exp == 0) return sign; // quad subnormals are far below the double range
+    const uint64_t sig_hi = mant_hi | (uint64_t{1} << 48);
+    const int32_t e = exp - 16383 + 1023;
+    if (e >= 0x7ff) return sign | (uint64_t{0x7ff} << 52);
+    if (e >= 1) {
+        // A carry out of the 53-bit significand moves into the exponent, up to infinity.
+        const uint64_t r = shr_rne(sig_hi, lo, 60);
+        return sign | ((static_cast<uint64_t>(e) << 52) + (r - (uint64_t{1} << 52)));
+    }
+    const unsigned s = static_cast<unsigned>(61 - e);
+    return sign | (s > 113u ? 0u : shr_rne(sig_hi, lo, s));
+}
+
+} // namespace
+
+#endif
+
+#if __SIZEOF_LONG_DOUBLE__ == 16 && __LDBL_MANT_DIG__ == 113
+
+namespace {
+
+double quad_to_double(long double x) {
+    uint64_t w[2];
+    __builtin_memcpy(w, &x, sizeof(w));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    const uint64_t bits = quad_bits_to_double_bits(w[0], w[1]);
+#else
+    const uint64_t bits = quad_bits_to_double_bits(w[1], w[0]);
+#endif
+    double d;
+    __builtin_memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
+} // namespace
+
+extern "C" {
+
+double __trunctfdf2(long double x) { return quad_to_double(x); }
+
+#if defined(__sparc__)
+// The SPARC V9 ABI passes quad operands of its _Qp_* helpers by reference.
+double _Qp_qtod(const long double* x) { return quad_to_double(*x); }
+#endif
+
+}
+
+#endif
