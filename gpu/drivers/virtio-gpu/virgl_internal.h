@@ -74,8 +74,10 @@ constexpr uint32_t kPipeClearStencil = 1u << 1;
 constexpr uint32_t kPipeClearColor0  = 1u << 2;
 
 // Reserved resource & object ID ranges:
-//   Resources: 1..519 legacy (front=1, back=2, depth=3, vbo=4, cursor=5, tex=8..519), 1024+ dynamic pipe
-//   Objects:   1..600 legacy, 1024+ dynamic pipe
+//   Resources: 1..15 fixed legacy (front=1, back=2, depth=3, vbo=4, cursor=5, blit_tmp=6),
+//              1024+ unified dynamic allocator (legacy textures, pipe buffers/textures/RTs)
+//   Objects:   1..63 fixed legacy, 1024..1087 fixed pipe state,
+//              1088+ unified dynamic allocator (legacy sviews, pipe shaders/sviews/surfaces)
 constexpr uint32_t kCtxId        = 1u;
 constexpr uint32_t kResFront     = 1u;
 constexpr uint32_t kResBack      = 2u;
@@ -85,6 +87,8 @@ constexpr uint32_t kSurfBack     = 2u;
 constexpr uint32_t kSurfDepth    = 3u;
 constexpr uint32_t kPipeResBase  = 1024u;
 constexpr uint32_t kPipeObjBase  = 1024u;
+constexpr uint32_t kDynResStart  = kPipeResBase + 16u;
+constexpr uint32_t kDynObjStart  = kPipeObjBase + 64u;
 
 inline constexpr uint32_t cmd0(uint32_t cmd, uint32_t obj, uint32_t len) {
     return (cmd & 0xFFu) | ((obj & 0xFFu) << 8) | ((len & 0xFFFFu) << 16);
@@ -107,6 +111,13 @@ void destroy_res_3d(FbDev* dev, uint32_t res_id);
 void emit_create_shader_text(FbDev* dev, uint32_t handle, uint32_t type, const char* tgsi);
 void flush_legacy_for_pipe(FbDev* dev);
 void mark_front_back_dirty(FbDev* dev, uint32_t vram_off);
+uint32_t alloc_res_id(FbDev* dev);
+uint32_t alloc_obj_id(FbDev* dev);
+void emit_blit(FbDev* dev, uint32_t dst_res, uint32_t dst_level, uint32_t dst_fmt,
+               uint32_t dx, uint32_t dy, uint32_t dz, uint32_t dw, uint32_t dh,
+               uint32_t src_res, uint32_t src_level, uint32_t src_fmt,
+               uint32_t sx, uint32_t sy, uint32_t sz, uint32_t sw, uint32_t sh,
+               uint32_t mask, uint32_t filter);
 
 // Compile gpu::shader::Module to NUL-terminated TGSI text in `out`.
 bool compile_ir_to_tgsi(const gpu::shader::Module& m, gpu::Vec<char>& out);

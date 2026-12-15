@@ -17,8 +17,6 @@ constexpr uint32_t kPipeObjRs         = kPipeObjBase + 1u;
 constexpr uint32_t kPipeObjDsa        = kPipeObjBase + 2u;
 constexpr uint32_t kPipeObjVe         = kPipeObjBase + 3u;
 constexpr uint32_t kPipeObjSampBase   = kPipeObjBase + 16u;  // 32 slots (16..47)
-constexpr uint32_t kPipeObjDynStart   = kPipeObjBase + 64u;  // shaders, sviews, offscreen surfaces
-constexpr uint32_t kPipeResDynStart   = kPipeResBase + 16u;  // buffers, textures, offscreen RTs
 
 struct VirglShader {
     uint32_t handle = 0u;
@@ -43,9 +41,6 @@ struct PipeRtEntry {
 };
 
 struct VirglPipeState {
-    uint32_t next_res = kPipeResDynStart;
-    uint32_t next_obj = kPipeObjDynStart;
-
     uint32_t vb_res = 0u, vb_cap = 0u;
     uint32_t ib_res = 0u, ib_cap = 0u;
 
@@ -217,7 +212,7 @@ bool ensure_dyn_buf(FbDev* dev, uint32_t& res_id, uint32_t bind, uint32_t& cap, 
     while (ncap < need) ncap *= 2u;
     submit_cb(dev);
     const uint32_t old_res = res_id;
-    const uint32_t new_res = vp().next_res++;
+    const uint32_t new_res = alloc_res_id(dev);
     if (!create_res_3d(dev, new_res, kPipeBuffer, 64u /*R8_UNORM*/, bind, ncap, 1u, 1u, 1u, 0u, 0u)) {
         return false;
     }
@@ -241,8 +236,8 @@ uint32_t resolve_surface(FbDev* dev, const Surface& s, bool is_depth) {
     const uint32_t vfmt = map_virgl_fmt(s.fmt);
     if (vfmt == 0u) return 0u;
     submit_cb(dev);
-    const uint32_t res_id = vp().next_res++;
-    const uint32_t surf_id = vp().next_obj++;
+    const uint32_t res_id = alloc_res_id(dev);
+    const uint32_t surf_id = alloc_obj_id(dev);
     const uint32_t bind = is_depth ? kBindDepthStencil : (kBindRenderTarget | kBindSamplerView);
     if (!create_res_3d(dev, res_id, kPipeTexture2d, vfmt, bind, s.width, s.height, 1u, 1u, 0u, kVgpuResFlagY0Top)) {
         return 0u;
@@ -277,8 +272,8 @@ uint32_t resolve_texture_sview(FbDev* dev, const Texture& tex) {
     }
     if (!entry) {
         submit_cb(dev);
-        const uint32_t res_id = vp().next_res++;
-        const uint32_t sview_id = vp().next_obj++;
+        const uint32_t res_id = alloc_res_id(dev);
+        const uint32_t sview_id = alloc_obj_id(dev);
         const uint32_t vtgt = map_tex_target(tex.target);
         const uint32_t is_3d = (tex.target == abi::PipeTexTarget::k3D);
         const uint32_t d = is_3d ? tex.depth : 1u;
@@ -422,7 +417,7 @@ Shader* vgpu_pipe_shader_create(FbDev* self, const gpu::shader::Module& ir) {
     if (!sh) return nullptr;
     *sh = VirglShader{};
     flush_legacy_for_pipe(self);
-    sh->handle = vp().next_obj++;
+    sh->handle = alloc_obj_id(self);
     sh->stage  = (ir.stage == gpu::shader::Stage::kVertex) ? kPipeShaderVertex : kPipeShaderFrag;
     emit_create_shader_text(self, sh->handle, sh->stage, tgsi.data());
     if (!submit_cb(self)) {
@@ -954,6 +949,87 @@ bool vgpu_pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     return true;
 }
 
+bool resolve_blit_res(FbDev* dev, const Surface& s, bool is_dst, uint32_t& out_res, uint32_t& out_fmt) {
+    if (!s.valid() || s.width == 0u || s.height == 0u) return false;
+    if (s.width == dev->width && s.height == dev->height && s.level == 0u && s.layer == 0u) {
+        out_res = (s.mem.vram == 0u) ? kResFront : kResBack;
+        out_fmt = 2u; // VIRGL_FORMAT_B8G8R8X8_UNORM
+        if (is_dst) mark_front_back_dirty(dev, (out_res == kResBack) ? 1u : 0u);
+        return true;
+    }
+    for (const PipeRtEntry& e : vp().rt_cache) {
+        if (e.vram == s.mem.vram && e.width == s.width && e.height == s.height && e.fmt == s.fmt) {
+            out_res = e.res_id;
+            out_fmt = map_virgl_fmt(e.fmt);
+            return out_fmt != 0u;
+        }
+    }
+    const uint32_t vfmt = map_virgl_fmt(s.fmt);
+    if (vfmt == 0u) return false;
+    if (is_dst) {
+        if (resolve_surface(dev, s, false) == 0u) return false;
+        for (const PipeRtEntry& e : vp().rt_cache) {
+            if (e.vram == s.mem.vram && e.width == s.width && e.height == s.height && e.fmt == s.fmt) {
+                out_res = e.res_id;
+                out_fmt = vfmt;
+                return true;
+            }
+        }
+        return false;
+    }
+    // Source surface not in rt_cache -> upload via tex_cache so CPU-written images can be blitted.
+    Texture t{};
+    t.mem    = s.mem;
+    t.fmt    = s.fmt;
+    t.target = abi::PipeTexTarget::k2D;
+    t.width  = s.width;
+    t.height = s.height;
+    t.depth  = 1u;
+    t.levels = 1u;
+    if (resolve_texture_sview(dev, t) == 0u) return false;
+    for (const PipeTexEntry& e : vp().tex_cache) {
+        if (e.vram == s.mem.vram && e.width == s.width && e.height == s.height && e.fmt == s.fmt) {
+            out_res = e.res_id;
+            out_fmt = vfmt;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool vgpu_pipe_blit(FbDev* self, const Surface& dst, const Rect& dr,
+                    const Surface& src, const Rect& sr, abi::PipeFilter filter) {
+    if (dr.w == 0u || dr.h == 0u || sr.w == 0u || sr.h == 0u) return true;
+    flush_legacy_for_pipe(self);
+    uint32_t dst_res = 0u, dst_fmt = 0u, src_res = 0u, src_fmt = 0u;
+    if (!resolve_blit_res(self, dst, true, dst_res, dst_fmt) ||
+        !resolve_blit_res(self, src, false, src_res, src_fmt)) {
+        return false;
+    }
+    const uint32_t vflt = (filter == abi::PipeFilter::kLinear) ? 1u : 0u;
+    const bool overlap = (dst_res == src_res) &&
+                         (dr.x < sr.x + sr.w) && (sr.x < dr.x + dr.w) &&
+                         (dr.y < sr.y + sr.h) && (sr.y < dr.y + dr.h);
+    if (overlap) {
+        submit_cb(self);
+        const uint32_t tmp_res = alloc_res_id(self);
+        if (!create_res_3d(self, tmp_res, kPipeTexture2d, dst_fmt,
+                           kBindRenderTarget | kBindSamplerView, dr.w, dr.h, 1u, 1u, 0u, kVgpuResFlagY0Top)) {
+            return false;
+        }
+        emit_blit(self, tmp_res, 0u, dst_fmt, 0u, 0u, 0u, dr.w, dr.h,
+                  src_res, 0u, src_fmt, sr.x, sr.y, 0u, sr.w, sr.h, 0xFu, vflt);
+        emit_blit(self, dst_res, 0u, dst_fmt, dr.x, dr.y, 0u, dr.w, dr.h,
+                  tmp_res, 0u, dst_fmt, 0u, 0u, 0u, dr.w, dr.h, 0xFu, 0u);
+        const bool ok = submit_cb(self);
+        destroy_res_3d(self, tmp_res);
+        return ok;
+    }
+    emit_blit(self, dst_res, 0u, dst_fmt, dr.x, dr.y, 0u, dr.w, dr.h,
+              src_res, 0u, src_fmt, sr.x, sr.y, 0u, sr.w, sr.h, 0xFu, vflt);
+    return submit_cb(self);
+}
+
 } // namespace
 
 void attach_pipe_hooks(FbDev* dev) {
@@ -961,8 +1037,6 @@ void attach_pipe_hooks(FbDev* dev) {
         g_vp_ptr = static_cast<VirglPipeState*>(usr::malloc(sizeof(VirglPipeState)));
         if (!g_vp_ptr) return;
         __builtin_memset(static_cast<void*>(g_vp_ptr), 0, sizeof(VirglPipeState));
-        g_vp_ptr->next_res = kPipeResDynStart;
-        g_vp_ptr->next_obj = kPipeObjDynStart;
     }
     dev->pipe_caps           = vgpu_pipe_caps;
     dev->pipe_shader_create  = vgpu_pipe_shader_create;
@@ -971,6 +1045,7 @@ void attach_pipe_hooks(FbDev* dev) {
     dev->pipe_clear          = vgpu_pipe_clear;
     dev->pipe_write          = vgpu_pipe_write;
     dev->pipe_copy           = vgpu_pipe_copy;
+    dev->pipe_blit           = vgpu_pipe_blit;
 }
 
 } // namespace fb::virgl
