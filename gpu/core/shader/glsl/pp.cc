@@ -519,8 +519,13 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
     t.line = lline(in), t.file = file;
     if (t.kind == T::kIdent && t.val < kw_of.size() && kw_of[t.val]) {
         const uint16_t k = kw_of[t.val];
-        t.kind = static_cast<T>(k & 0xff);
-        if (t.kind == T::kTypeName) t.val = k >> 8;
+        const T kind = static_cast<T>(k & 0xff);
+        const Type ty = kind == T::kTypeName ? kTypeKws[k >> 8].type : Type{};
+        const bool rect = ty.base == Base::kSampler && (ty.samp == Samp::k2DRect || ty.samp == Samp::k2DRectShadow);
+        if (!rect || ext[kExtTexRect]) {
+            t.kind = kind;
+            if (t.kind == T::kTypeName) t.val = k >> 8;
+        }
     }
     if (t.kind == T::kHash) {
         error(t, "unexpected '#'");
@@ -957,6 +962,8 @@ void Pp::directive(Vec<Token>& out) {
 }
 
 bool Pp::run(Vec<Token>& out) {
+    // ARB_texture_rectangle is enabled by default in desktop GLSL; #extension may disable it
+    if (!sh.es && ext.size() > kExtTexRect) ext[kExtTexRect] = 1;
     Lexer lx{sh, src, len};
     if (!lx.run(raw)) return false;
     // #version can only be the first directive; find it before classifying keywords
