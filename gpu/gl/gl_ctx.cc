@@ -2793,8 +2793,8 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         break;
     case GL_TEXTURE_LUMINANCE_SIZE: *params = base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA ? 8 : 0; break;
     case GL_TEXTURE_INTENSITY_SIZE: *params = base == GL_INTENSITY ? 8 : 0; break;
-    case GL_TEXTURE_DEPTH_SIZE: *params = base == GL_DEPTH_COMPONENT ? 24 : 0; break;
-    case GL_TEXTURE_STENCIL_SIZE: *params = 0; break; // EXT_packed_depth_stencil; no stencil textures
+    case GL_TEXTURE_DEPTH_SIZE: *params = depth_base(base) ? 24 : 0; break;
+    case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL ? 8 : 0; break;
     default: set_err(GL_INVALID_ENUM); break;
     }
 }
@@ -3652,8 +3652,8 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
         (border != 0 && border != 1) ||
         (border && (width < 2 || (k != kTgt1D && height < 2) || (k == kTgt3D && depth < 2))))
         return set_err(GL_INVALID_VALUE), false;
-    if ((base == GL_DEPTH_COMPONENT) != (format == GL_DEPTH_COMPONENT) ||
-        ((k == kTgt3D || k == kTgtCube) && base == GL_DEPTH_COMPONENT))
+    // Depth and depth/stencil data go into either depth base format (like Mesa's texture_formats_agree)
+    if (depth_base(base) != depth_base(format) || ((k == kTgt3D || k == kTgtCube) && depth_base(base)))
         return set_err(GL_INVALID_OPERATION), false;
     const int64_t lim = max ? int64_t{max >> level} + 2 * border : 0;
     // Images above the texture memory budget are too large, like Mesa's max_texture_mb (gallium default 1024)
@@ -5493,8 +5493,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
                     const uint32_t px = srow[c];
                     float v[4];
                     if (packed_ds) {
-                        const uint32_t w = (px & 0xFFFFFFu) << 8 | px >> 24;
-                        __builtin_memcpy(drow + c * bpp, &w, 4);
+                        px_pack_ds(px & 0xFFFFFFu, px >> 24, drow + c * bpp);
                         continue;
                     }
                     if (depth) {

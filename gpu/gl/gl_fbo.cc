@@ -887,7 +887,9 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
         !(g.glsl && (stored = glsl_tex_stored(*tp, static_cast<uint32_t>(level), face, w, h, d))))
         return;
     GlTexture& t = *tp;
-    if ((format == GL_DEPTH_COMPONENT) != (t.base_fmt == GL_DEPTH_COMPONENT)) return set_err(GL_INVALID_OPERATION);
+    // GL_DEPTH_STENCIL reads need stencil in the image (EXT_packed_depth_stencil)
+    if (depth_base(format) != depth_base(t.base_fmt) || (format == GL_DEPTH_STENCIL && t.base_fmt != format))
+        return set_err(GL_INVALID_OPERATION);
     const uint32_t slices = stored ? d : k == kTgt3D ? level_dim(t.depth, static_cast<uint32_t>(level)) : 1u;
     const void* p = pixels;
     const GLsizei sw = static_cast<GLsizei>(w), sh = static_cast<GLsizei>(h), sd = static_cast<GLsizei>(slices);
@@ -910,7 +912,7 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
                     GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored) {
     flush_tris();
     tex_resolve(t);
-    const bool depth = t.base_fmt == GL_DEPTH_COMPONENT;
+    const bool depth = depth_base(t.base_fmt);
     // Level source bottom-up: a scratch copy of the pipe level (BGRA or Z24S8), else the fixed-function BO
     uint32_t src = t.gem_handle, src_level = level, tmp = 0u;
     if (g.glsl && t.pipe_handle) {
@@ -919,7 +921,9 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
         const int32_t r[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
         const uint32_t clip[4] = {0, 0, w, h};
         glsl_blit(tmp, 0, stored ? stored : t.pipe_handle, stored ? 0u : src_level, r, r, clip,
-                  depth ? abi::kPipeBlitDepth : abi::kPipeBlitColor, false, 0, z);
+                  !depth ? abi::kPipeBlitColor
+                  : abi::kPipeBlitDepth | (t.base_fmt == GL_DEPTH_STENCIL ? abi::kPipeBlitStencil : 0u),
+                  false, 0, z);
         src = tmp, src_level = 0u;
     } else if (depth || z) {
         return;
@@ -942,16 +946,20 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
             for (uint32_t r = 0; r < rh && r < resp.height; ++r)
                 for (uint32_t c = 0; c < rw && c < resp.width; ++c) {
                     const uint32_t p = px[r * resp.width + c];
+                    uint8_t* o = dst + (g.pack_skip_rows + y + r) * stride + (g.pack_skip_px + x + c) * bpp;
+                    if (format == GL_DEPTH_STENCIL) { // Z24S8 holds depth in bits 23:0, stencil above
+                        px_pack_ds(p & 0xffffffu, p >> 24, o);
+                        continue;
+                    }
                     constexpr float k = 1.0f / 255.0f;
                     float v[4] = {((p >> 16) & 0xffu) * k, ((p >> 8) & 0xffu) * k, (p & 0xffu) * k, (p >> 24) * k};
                     if (depth) v[0] = static_cast<float>((p & 0xffffffu) / 16777215.0);
                     // Components the base format lacks read as 0, alpha as 1 (GL 2.1 table 6.1)
-                    if (base == GL_LUMINANCE || base == GL_INTENSITY || base == GL_DEPTH_COMPONENT)
+                    if (base == GL_LUMINANCE || base == GL_INTENSITY || depth_base(base))
                         v[1] = v[2] = 0.0f, v[3] = 1.0f;
                     else if (base == GL_LUMINANCE_ALPHA) v[1] = v[2] = 0.0f;
                     else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
                     else if (base == GL_RGB) v[3] = 1.0f;
-                    uint8_t* o = dst + (g.pack_skip_rows + y + r) * stride + (g.pack_skip_px + x + c) * bpp;
                     px_pack(format, type, v, o, true);
                 }
         }

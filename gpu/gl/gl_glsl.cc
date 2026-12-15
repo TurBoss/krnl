@@ -1145,7 +1145,7 @@ uint32_t swizzle(const GlTexture& t) {
     using abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA, abi::kPipeSwz0, abi::kPipeSwz1;
     auto sw = [](uint32_t r, uint32_t gg, uint32_t b, uint32_t a) { return r | gg << 8 | b << 16 | a << 24; };
     // Depth textures return depth (or the comparison result) as GL_DEPTH_TEXTURE_MODE selects (section 3.8.14)
-    if (t.base_fmt == GL_DEPTH_COMPONENT) {
+    if (depth_base(t.base_fmt)) {
         if (t.depth_mode == GL_ALPHA) return sw(kPipeSwz0, kPipeSwz0, kPipeSwz0, kPipeSwzR);
         return t.depth_mode == GL_INTENSITY ? sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzR)
                                             : sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwz1);
@@ -1784,7 +1784,7 @@ uint32_t ff_gen_code(const GlTexUnit& tu, uint32_t c) {
 // Base format a texture samples as; depth textures by GL_DEPTH_TEXTURE_MODE
 GLenum ff_tex_base(const GlContext& g, uint32_t unit, uint32_t k) {
     const GlTexture* t = find_tex(g, g.tex_units[unit].bound[k]);
-    return t->base_fmt == GL_DEPTH_COMPONENT ? t->depth_mode : t->base_fmt;
+    return depth_base(t->base_fmt) ? t->depth_mode : t->base_fmt;
 }
 
 // pix: fragments of glDrawPixels (1) or glBitmap (2) at the raster position; vertex stages do not apply
@@ -2444,7 +2444,7 @@ void tex_image_drop(uint32_t serial, uint32_t level, uint32_t face) {
 // One-level pipe texture holding mip `level` of t (of one cube face) on its own
 uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_t h, uint32_t d, uint32_t face) {
     tex_image_drop(t.serial, level, face);
-    const abi::PipeFmt fmt = t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint
+    const abi::PipeFmt fmt = depth_base(t.base_fmt) ? abi::PipeFmt::kZ24UnormS8Uint
                                                                 : abi::PipeFmt::kB8G8R8A8Unorm;
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture;
@@ -2488,7 +2488,7 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 uint32_t d);
 
 abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
-    return t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint : abi::PipeFmt::kB8G8R8A8Unorm;
+    return depth_base(t.base_fmt) ? abi::PipeFmt::kZ24UnormS8Uint : abi::PipeFmt::kB8G8R8A8Unorm;
 }
 
 // Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
@@ -2558,7 +2558,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     const uint32_t face = t.target == GL_TEXTURE_CUBE_MAP ? z : kCubeFaces;
     if (define && level == 0) {
         // Depth textures keep 24-bit depth for comparisons; colour images are stored as B8G8R8A8
-        const abi::PipeFmt fmt = t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint
+        const abi::PipeFmt fmt = depth_base(t.base_fmt) ? abi::PipeFmt::kZ24UnormS8Uint
                                                                     : abi::PipeFmt::kB8G8R8A8Unorm;
         const uint32_t dd = is3d ? d : face < kCubeFaces ? kCubeFaces : 1u;
         // A cube face of another size than the faces already in the chain is kept apart (cube incomplete)
@@ -2634,7 +2634,7 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     GlContext& g = ctx();
     const bool is3d = t.target == GL_TEXTURE_3D;
     flush_tris();
-    const bool zfmt = t.base_fmt == GL_DEPTH_COMPONENT;
+    const bool zfmt = depth_base(t.base_fmt);
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
     const size_t src_bpp = px_bytes(format, type);
     const size_t row_px = (use_pixel_store && g.unpack_row_len > 0u) ? g.unpack_row_len : img_w;
@@ -2665,6 +2665,12 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                         continue;
                     }
                     for (uint32_t c = 0; c < nc; ++c) {
+                        if (format == GL_DEPTH_STENCIL) { // Z24S8: stencil above the 24-bit depth
+                            uint32_t d24, st;
+                            px_unpack_ds(row + c * src_bpp, d24, st);
+                            buf[r * nc + c] = d24 | (t.base_fmt == GL_DEPTH_STENCIL ? st << 24 : 0u);
+                            continue;
+                        }
                         float v[4];
                         px_unpack(format, type, row + c * src_bpp, v);
                         const float zc = v[0] < 0.0f ? 0.0f : (v[0] > 1.0f ? 1.0f : v[0]);

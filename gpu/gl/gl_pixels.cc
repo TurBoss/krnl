@@ -137,11 +137,15 @@ bool px_valid(GLenum format, GLenum type) {
 // Unknown formats or types are GL_INVALID_ENUM, packed types whose component count the format does not
 // match GL_INVALID_OPERATION (GL 2.1 section 3.6.4).
 GLenum px_error(GLenum format, GLenum type) {
+    // Packed depth/stencil pixels are GL_DEPTH_STENCIL with UNSIGNED_INT_24_8 only (EXT_packed_depth_stencil)
+    if (format == GL_DEPTH_STENCIL) return type == GL_UNSIGNED_INT_24_8 ? GL_NO_ERROR : GL_INVALID_ENUM;
+    if (type == GL_UNSIGNED_INT_24_8) return format_comps(format) ? GL_INVALID_OPERATION : GL_INVALID_ENUM;
     if (!format_comps(format) || (!packed(type) && !type_bytes(type))) return GL_INVALID_ENUM;
     return px_valid(format, type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
 }
 
 size_t px_bytes(GLenum format, GLenum type) {
+    if (type == GL_UNSIGNED_INT_24_8) return 4u;
     if (const Packed* pk = packed(type)) return pk->bytes;
     return static_cast<size_t>(format_comps(format)) * type_bytes(type);
 }
@@ -199,6 +203,29 @@ uint32_t stencil_transfer(int64_t s) {
     s = (g.index_shift >= 0 ? s << g.index_shift : s >> -g.index_shift) + g.index_offset;
     return g.map_stencil ? static_cast<uint32_t>(static_cast<int64_t>(pixel_map_index(GL_PIXEL_MAP_S_TO_S, s)))
                          : static_cast<uint32_t>(s);
+}
+
+namespace {
+uint32_t depth_transfer(uint32_t d24) {
+    const GlContext& g = ctx();
+    if (g.depth_scale == 1.0f && g.depth_bias == 0.0f) return d24;
+    const double v = clamp01(static_cast<float>(d24 / 16777215.0 * g.depth_scale + g.depth_bias));
+    return static_cast<uint32_t>(v * 16777215.0 + 0.5);
+}
+} // namespace
+
+void px_pack_ds(uint32_t d24, uint32_t s, void* dst) {
+    const uint32_t w = depth_transfer(d24) << 8 | (stencil_transfer(s) & 0xffu);
+    __builtin_memcpy(dst, &w, 4);
+    if (ctx().pack_swap) swap_elems(static_cast<uint8_t*>(dst), 4u, 4u);
+}
+
+void px_unpack_ds(const void* src, uint32_t& d24, uint32_t& s) {
+    uint8_t b[4];
+    __builtin_memcpy(b, src, 4);
+    if (ctx().unpack_swap) swap_elems(b, 4u, 4u);
+    const uint32_t w = load<uint32_t>(b);
+    d24 = depth_transfer(w >> 8), s = stencil_transfer(w & 0xffu) & 0xffu;
 }
 
 // Packs one framebuffer pixel (section 4.3.2): RGBA colour, depth in v[0], or the stencil index in v[0].
@@ -277,6 +304,9 @@ GLenum base_internal_format(GLint f) {
         return GL_INTENSITY;
     case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
         return GL_DEPTH_COMPONENT;
+    // Packed depth/stencil textures are pipe textures (EXT_packed_depth_stencil comes with the pipeline)
+    case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8:
+        return ctx().glsl ? GL_DEPTH_STENCIL : GL_NONE;
     case GL_BGRA:
         return GL_RGBA;
     default:
@@ -394,7 +424,9 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
     const bool depth = format == GL_DEPTH_COMPONENT, stencil = format == GL_STENCIL_INDEX;
     const bool ci = format == GL_COLOR_INDEX, bitmap = type == GL_BITMAP;
     // Index data: integer types or GL_BITMAP; GL_BITMAP only with index formats (section 3.6.4)
-    if (format == GL_INTENSITY || (bitmap && !ci && !stencil) || (ci && !bitmap && !type_bytes(type) && !packed(type)))
+    // GL_DEPTH_STENCIL draws are not implemented: rejected as before packed depth/stencil pixel types
+    if (format == GL_INTENSITY || format == GL_DEPTH_STENCIL || (bitmap && !ci && !stencil) ||
+        (ci && !bitmap && !type_bytes(type) && !packed(type)))
         return set_err(GL_INVALID_ENUM);
     if (ci && !bitmap && packed(type)) return set_err(GL_INVALID_OPERATION);
     if (!ci && !bitmap)

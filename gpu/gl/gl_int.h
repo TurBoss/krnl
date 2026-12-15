@@ -944,7 +944,12 @@ GLenum px_error(GLenum format, GLenum type);
 size_t px_bytes(GLenum format, GLenum type);
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
 void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false);
+// GL_DEPTH_STENCIL / UNSIGNED_INT_24_8 words with the depth and index transfer operations; depth as 24-bit unorm
+void px_pack_ds(uint32_t d24, uint32_t s, void* dst);
+void px_unpack_ds(const void* src, uint32_t& d24, uint32_t& s);
 GLenum base_internal_format(GLint internalformat);
+// Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images (stored Z24S8)
+inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL; }
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
 void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, bool ff, uint32_t* out);
 uint32_t px_index(GLenum type, const void* src);
