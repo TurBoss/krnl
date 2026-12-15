@@ -236,8 +236,11 @@ uint8_t usb_hid_to_ascii(uint8_t usage, bool shift) {
     }
 }
 
-void xhci_poll_hw(HidDev* self, abi::IoRing& /*ring*/, const EventSink& sink) {
+void xhci_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     auto* d = reinterpret_cast<XhciDev*>(self);
+    if (d->ps2_fallback && d->ps2_fallback->poll_hw) {
+        d->ps2_fallback->poll_hw(d->ps2_fallback, ring, sink);
+    }
     XhciTrb ev{};
     while (pop_event(d, &ev)) {
         const uint32_t etype   = (ev.control >> 10) & 0x3Fu;
@@ -344,6 +347,25 @@ HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.db_base = d.mmio + dboff;
     d.rt_base = d.mmio + rtsoff;
 
+    // 0. Perform UEFI/BIOS-to-OS xHCI handoff (USBLEGSUP extended capability, ID=1).
+    const uint32_t hccparams1 = x_r32(d.mmio + 0x10);
+    uint32_t xecp_off = ((hccparams1 >> 16) & 0xFFFFu) << 2;
+    for (uint32_t hop = 0; hop < 32u && xecp_off != 0u && xecp_off < 0x4000u; ++hop) {
+        const uint32_t cap = x_r32(d.mmio + xecp_off);
+        if ((cap & 0xFFu) == 1u) { // USB Legacy Support
+            if ((cap & (1u << 16)) != 0u) { // BIOS Owned Semaphore
+                x_w32(d.mmio + xecp_off, cap | (1u << 24)); // Request OS Ownership
+                for (uint32_t w = 0; w < 200000u && (x_r32(d.mmio + xecp_off) & (1u << 16)) != 0u; ++w) {}
+            }
+            // Disable all xHCI legacy SMIs in USBLEGCTLSTS (offset +4).
+            x_w32(d.mmio + xecp_off + 4u, x_r32(d.mmio + xecp_off + 4u) & 0xE0000000u);
+            break;
+        }
+        const uint32_t next = ((cap >> 8) & 0xFFu) << 2;
+        if (next == 0u) break;
+        xecp_off += next;
+    }
+
     // 1. Halt and reset xHCI controller.
     x_w32(d.op_base + 0x00, x_r32(d.op_base + 0x00) & ~1u);
     for (uint32_t i = 0; i < 200000u && (x_r32(d.op_base + 0x04) & 1u) == 0; ++i) {}
@@ -448,7 +470,11 @@ HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if (submit_cmd(&d, ring, st.ctx_pa + 0x400u, 0,
                        (12u << 10) | (static_cast<uint32_t>(slot_id) << 24))) {
             auto* ep0 = reinterpret_cast<volatile XhciTrb*>(st.ctx_va + 0x900u);
+            // SET_CONFIGURATION(1)
             write_trb(&ep0[st.ep0_enq++], 0x0000000000010900ULL, 8u, (2u << 10) | (1u << 6) | st.ep0_pcs);
+            write_trb(&ep0[st.ep0_enq++], 0ULL, 0u, (4u << 10) | (1u << 16) | (1u << 5) | st.ep0_pcs);
+            // SET_PROTOCOL(0 = Boot Protocol) on interface 0 (bmReqType=0x21, bReq=0x0B, wVal=0, wIdx=0)
+            write_trb(&ep0[st.ep0_enq++], 0x0000000000000B21ULL, 8u, (2u << 10) | (1u << 6) | st.ep0_pcs);
             write_trb(&ep0[st.ep0_enq++], 0ULL, 0u, (4u << 10) | (1u << 16) | (1u << 5) | st.ep0_pcs);
             xhci_mb();
             x_w32(d.db_base + static_cast<uintptr_t>(slot_id) * 4u, 1u); // DCI 1 = EP0

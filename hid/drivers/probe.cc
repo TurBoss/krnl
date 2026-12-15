@@ -30,7 +30,7 @@ HidDev* probe_hid(abi::IoRing& ring) {
     // 1. Scan /dev/pci for VirtIO-Input (1af4:1052).
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (pfd >= 0) {
-        char pbuf[2048]{};
+        static char pbuf[8192]{};
         const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
         if (pn > 0) {
