@@ -1118,6 +1118,7 @@ GPU_CORE_OBJS := \
 NVC_SRCS := bios init pll ddc disp
 NVC_OBJS := $(patsubst %,$(USER_DIR)/fb_nvc_%.o,$(NVC_SRCS))
 NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h \
+	gpu/drivers/nv-common/g80_state.h \
 	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h \
 	gpu/drivers/nv-common/disp.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
 	gpu/core/util/range_heap.h gpu/core/vec.h $(FB_DRV_H) include/abi/endian.h include/abi/pci.h

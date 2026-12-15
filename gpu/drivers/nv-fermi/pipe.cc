@@ -7,6 +7,7 @@
 
 #include "core/mem.h"
 #include "core/vec.h"
+#include "../nv-common/g80_state.h"
 
 // Method encodings follow Mesa src/gallium/drivers/nouveau/nvc0 (nvc0_state_validate.c, nvc0_state.c,
 // nvc0_vbo.c, nvc0_tex.c, nvc0_miptree.c, nvc0_transfer.c) as summarized in docs/nv-fermi-3d.md.
@@ -61,35 +62,8 @@ uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? v >> l : 1; }
 
 // ---- formats ----
 
-// TIC component sizes, R data type, native swizzle sources, RT format and zeta format per texture PipeFmt
-struct TexFmt {
-    uint8_t size, type, src[4], rt, zeta;
-};
-constexpr uint8_t kU = 2, kF = 7;
-constexpr TexFmt kTexFmt[] = {
-    {},
-    {0x08, kU, {4, 3, 2, 5}, 0xcf, 0}, // B8G8R8A8
-    {0x08, kU, {2, 3, 4, 5}, 0xd5, 0}, // R8G8B8A8
-    {0x15, kU, {4, 3, 2, 7}, 0xe8, 0}, // B5G6R5
-    {0x12, kU, {4, 3, 2, 5}, 0, 0},    // B4G4R4A4 (texture only)
-    {0x14, kU, {4, 3, 2, 5}, 0xe9, 0}, // B5G5R5A1
-    {0x1d, kU, {2, 0, 0, 7}, 0xf3, 0}, // R8
-    {0x18, kU, {2, 3, 0, 7}, 0xea, 0}, // R8G8
-    {0x03, kF, {2, 3, 4, 5}, 0xca, 0}, // R16G16B16A16F
-    {0x01, kF, {2, 3, 4, 5}, 0xc0, 0}, // R32G32B32A32F
-    {0x0f, kF, {2, 0, 0, 7}, 0xe5, 0}, // R32F
-    {0x1b, kF, {2, 0, 0, 7}, 0xf2, 0}, // R16F
-    {0x09, kU, {2, 3, 4, 5}, 0xd1, 0}, // R10G10B10A2
-    {0x3a, kU, {2, 2, 2, 7}, 0, 0x13}, // Z16
-    {0x2b, kU, {2, 2, 2, 7}, 0, 0x16}, // Z24S8 (S8Z24 sizes)
-    {0x2f, kF, {2, 2, 2, 7}, 0, 0x0a}, // Z32F
-    {0x24, kU, {2, 3, 4, 5}, 0, 0},    // BC1
-    {0x25, kU, {2, 3, 4, 5}, 0, 0},    // BC2
-    {0x26, kU, {2, 3, 4, 5}, 0, 0},    // BC3
-};
-static_assert(sizeof(kTexFmt) / sizeof(kTexFmt[0]) == static_cast<size_t>(PipeFmt::kBc3Unorm) + 1);
-
-const TexFmt& tex_fmt(PipeFmt f) { return kTexFmt[P::fmt_is_texture(f) ? static_cast<uint32_t>(f) : 0]; }
+using nv::g80::tex_fmt;
+using nv::g80::TexFmt;
 
 // VM alias whose PTE kind matches the block-linear layout of the format.
 uint64_t bl_base(PipeFmt f) {
@@ -103,16 +77,10 @@ uint64_t bl_base(PipeFmt f) {
 
 // VERTEX_ATTRIB_FORMAT size and type bits; 0 = not fetchable.
 uint32_t vtx_fmt(PipeFmt f) {
-    if (!P::fmt_is_vertex(f)) return 0;
-    const P::FmtInfo& i = P::fmt_info(f);
-    if (f == PipeFmt::kR10G10B10A2Unorm) return 0x06000000 | 0x10000000;
-    constexpr uint32_t kSize[3][4] = {{0x1d, 0x18, 0x13, 0x0a}, {0x1b, 0x0f, 0x05, 0x03}, {0x12, 0x04, 0x02, 0x01}};
-    const uint32_t cb = i.bytes / i.comps;
-    const uint32_t row = cb == 1 ? 0 : cb == 2 ? 1 : cb == 4 ? 2 : 3;
-    if (row > 2 || !i.comps || i.comps > 4) return 0;
-    constexpr uint32_t kType[] = {2, 1, 4, 3, 7, 5, 6}; // kUnorm.. kSscaled -> UNORM, SNORM, UINT, SINT, FLOAT, USCALED, SSCALED
-    if (i.kind >= sizeof(kType) / sizeof(kType[0])) return 0;
-    return kSize[row][i.comps - 1] << 21 | kType[i.kind] << 27 | (i.bgra ? 0x80000000u : 0u);
+    uint32_t size, type;
+    bool bgra;
+    if (!nv::g80::vtx_code(f, size, type, bgra)) return 0;
+    return size << 21 | type << 27 | (bgra ? 0x80000000u : 0u);
 }
 
 // ---- block-linear layout (nvc0_miptree_init_layout_tiled) ----
@@ -177,15 +145,7 @@ uint64_t gpu_va(const Device& d, uint64_t base, const P::Mem& m) { return base +
 // ---- TIC / TSC ----
 
 void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
-    const TexFmt& f = tex_fmt(t.fmt);
-    const bool depth = f.zeta != 0;
-    const uint32_t tg = depth ? 4u : f.type;
-    w[0] = f.size | uint32_t{f.type} << 6 | tg << 9 | tg << 12 | tg << 15;
-    for (uint32_t k = 0; k < 4; ++k) {
-        const uint8_t s = t.swizzle[k];
-        const uint32_t src = s <= abi::kPipeSwzA ? f.src[s] : s == abi::kPipeSwz0 ? 0u : 7u;
-        w[0] |= src << (18 + 3 * k);
-    }
+    w[0] = nv::g80::tic_format(t);
     const Layout ly = tex_layout(t);
     const uint64_t va = gpu_va(d, bl_base(t.fmt), t.mem);
     using T = abi::PipeTexTarget;
@@ -209,32 +169,7 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
     w[7] = (t.max_level & 0xf) << 4 | (t.base_level & 0xf);
 }
 
-uint32_t lod_fixed(float f, float lo_, float hi_, uint32_t mask) {
-    if (!(f >= lo_)) f = lo_;
-    if (f > hi_) f = hi_;
-    return static_cast<uint32_t>(static_cast<int32_t>(f * 256.0f)) & mask;
-}
-
-void make_tsc(const P::Sampler& s, uint32_t* w) {
-    constexpr uint32_t kWrap[] = {0, 1, 2, 3, 5}; // repeat, mirrored repeat, clamp to edge, border, mirror clamp to edge
-    auto wrap = [&](abi::PipeWrap m) { return kWrap[static_cast<uint32_t>(m) < 5 ? static_cast<uint32_t>(m) : 0]; };
-    w[0] = 0x00026000 | wrap(s.wrap[0]) | wrap(s.wrap[1]) << 3 | wrap(s.wrap[2]) << 6;
-    w[1] = (s.mag == abi::PipeFilter::kLinear ? 2u : 1u) | (s.min == abi::PipeFilter::kLinear ? 0x20u : 0x10u) |
-           (s.mip == abi::PipeMipFilter::kLinear ? 0xc0u : s.mip == abi::PipeMipFilter::kNearest ? 0x80u : 0x40u);
-    const uint32_t an = s.max_aniso;
-    if (an >= 16) w[0] |= 7u << 20;
-    else if (an >= 12) w[0] |= 6u << 20;
-    else {
-        w[0] |= (an >> 1) << 20;
-        if (an >= 4) w[1] |= 6u << 26;
-        else if (an >= 2) w[1] |= 4u << 26;
-    }
-    if (s.compare != abi::kPipeNone) w[0] |= 1u << 9 | (s.compare & 7) << 10;
-    w[1] |= lod_fixed(s.lod_bias, -16.0f, 15.0f, 0x1fff) << 12;
-    w[2] = lod_fixed(s.max_lod, 0.0f, 15.0f, 0xfff) << 12 | lod_fixed(s.min_lod, 0.0f, 15.0f, 0xfff);
-    w[3] = 0;
-    for (uint32_t k = 0; k < 4; ++k) w[4 + k] = fu(s.border[k]);
-}
+using nv::g80::make_tsc;
 
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.
 bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb, uint32_t& idx, bool& written) {
@@ -409,37 +344,9 @@ void emit_raster(Pb& pb, const P::Raster& rs) {
     pb.sq(k3d, 0x1940, 0);
 }
 
-uint32_t blend_fac(abi::PipeBlendFactor f, bool alpha) {
-    using F = abi::PipeBlendFactor;
-    switch (f) {
-    case F::kZero: return 0x4000;
-    case F::kOne: return 0x4001;
-    case F::kSrcColor: return alpha ? 0x4302 : 0x4300;
-    case F::kOneMinusSrcColor: return alpha ? 0x4303 : 0x4301;
-    case F::kSrcAlpha: return 0x4302;
-    case F::kOneMinusSrcAlpha: return 0x4303;
-    case F::kDstAlpha: return 0x4304;
-    case F::kOneMinusDstAlpha: return 0x4305;
-    case F::kDstColor: return alpha ? 0x4304 : 0x4306;
-    case F::kOneMinusDstColor: return alpha ? 0x4305 : 0x4307;
-    case F::kSrcAlphaSaturate: return alpha ? 0x4001 : 0x4308; // GL: (1, 1, 1, 1) for alpha
-    case F::kConstColor: return alpha ? 0xc003 : 0xc001;
-    case F::kOneMinusConstColor: return alpha ? 0xc004 : 0xc002;
-    case F::kConstAlpha: return 0xc003;
-    case F::kOneMinusConstAlpha: return 0xc004;
-    }
-    return 0x4001;
-}
-
-uint32_t blend_eq(abi::PipeBlendEq e) {
-    constexpr uint32_t kEq[] = {0x8006, 0x800a, 0x800b, 0x8007, 0x8008};
-    const uint32_t i = static_cast<uint32_t>(e);
-    return kEq[i < 5 ? i : 0];
-}
-
-uint32_t color_mask(uint8_t m) {
-    return ((m & 1) ? 0x0001u : 0u) | ((m & 2) ? 0x0010u : 0u) | ((m & 4) ? 0x0100u : 0u) | ((m & 8) ? 0x1000u : 0u);
-}
+using nv::g80::blend_eq;
+using nv::g80::blend_fac;
+using nv::g80::color_mask;
 
 void emit_blend(Pb& pb, const P::State& st) {
     const uint32_t n = st.ncolor ? st.ncolor : 1;
@@ -496,14 +403,7 @@ void emit_ds(Pb& pb, const P::State& st) {
 
 // ---- constants ----
 
-// Driver constants c[0] (layout shared with the SM20 backend): render target size, FragCoord/PointCoord flips.
-void aux_words(const P::State& st, const Fb& fb, uint32_t* w) {
-    const float W = static_cast<float>(fb.w), H = static_cast<float>(fb.h);
-    const bool fc_ll = st.rs.flags & abi::kPipeRsFragCoordLowerLeft, pc_ll = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
-    w[0] = fu(W), w[1] = fu(H), w[2] = fu(1.0f / W), w[3] = fu(1.0f / H);
-    w[4] = fu(fc_ll ? -1.0f : 1.0f), w[5] = fu(fc_ll ? H : 0.0f);
-    w[6] = fu(pc_ll ? -1.0f : 1.0f), w[7] = fu(pc_ll ? 1.0f : 0.0f);
-}
+void aux_words(const P::State& st, const Fb& fb, uint32_t* w) { nv::g80::aux_words(st.rs.flags, fb.w, fb.h, w); }
 
 // CB_POS/CB_DATA upload into the selected buffer: ordered with draws, no fence needed (nvc0_cb_bo_push).
 void cb_data(Device& d, uint64_t va, uint32_t size, uint32_t off, const uint32_t* w, uint32_t n) {
