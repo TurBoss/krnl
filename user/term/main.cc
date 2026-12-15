@@ -606,8 +606,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                    "KRNL TERM\n$ ");
     }
 
-    const int32_t kfd = open_wait("/dev/kbd", abi::kOpenRead, 200);
-    const int32_t mfd = open_wait("/dev/mouse", abi::kOpenRead, 50);
+    int32_t kfd = open_wait("/dev/kbd", abi::kOpenRead, 200);
+    int32_t mfd = open_wait("/dev/mouse", abi::kOpenRead, 50);
     const int32_t pty_ctl = open_wait("/dev/pts/0/ctl", abi::kOpenRead | abi::kOpenWrite, 100);
     const int32_t pty_m   = open_wait("/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite, 100);
     const int32_t pty_s   = once_mode ? open_wait("/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite, 100) : -1;
@@ -710,6 +710,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto poll_input_once = [&]() -> bool {
         bool pty_handled = false;
+        if (kfd < 0) kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
+        if (mfd < 0) mfd = usr::p9_open(ring, "/dev/mouse", abi::kOpenRead);
         if (kfd >= 0) {
             for (size_t z = 0; z < 120; ++z) shm_buf[z] = 0;
             abi::Sqe krd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, 120, 0, 20);

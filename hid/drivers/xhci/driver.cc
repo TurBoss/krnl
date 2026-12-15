@@ -410,7 +410,8 @@ HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if ((x_r32(d.op_base + 0x04) & 1u) != 0) return nullptr;
 
     // 4. Scan root hub ports for connected USB HID devices (boot keyboard + boot mouse).
-    for (uint32_t port = 0; port < max_ports && port < 16 && d.slot_count < kMaxHidSlots; ++port) {
+    const uint32_t csz = ((hccparams1 & (1u << 2)) != 0u) ? 16u : 8u; // 64B vs 32B contexts (in dwords)
+    for (uint32_t port = 0; port < max_ports && port < 32 && d.slot_count < kMaxHidSlots; ++port) {
         const uintptr_t portsc_addr = d.op_base + 0x400u + port * 0x10u;
         const uint32_t ps = x_r32(portsc_addr);
         if ((ps & 1u) == 0) continue; // Not connected (CCS=0)
@@ -436,15 +437,16 @@ HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         dcbaa[slot_id] = abi::cpu_to_le64(st.ctx_pa);
 
         auto* in_ctx = reinterpret_cast<volatile uint32_t*>(st.ctx_va + 0x400);
+        for (uint32_t z = 0; z < 5u * csz; ++z) in_ctx[z] = 0u;
         in_ctx[1] = abi::cpu_to_le32((1u << 0) | (1u << 1));
-        in_ctx[8] = abi::cpu_to_le32((1u << 27) | (speed << 20));
-        in_ctx[9] = abi::cpu_to_le32((port + 1u) << 16);
+        in_ctx[1u * csz + 0u] = abi::cpu_to_le32((1u << 27) | (speed << 20));
+        in_ctx[1u * csz + 1u] = abi::cpu_to_le32((port + 1u) << 16);
         const uint32_t mps0 = (speed == 4u) ? 512u : ((speed == 3u) ? 64u : 8u);
-        in_ctx[17] = abi::cpu_to_le32((3u << 1) | (4u << 3) | (mps0 << 16));
+        in_ctx[2u * csz + 1u] = abi::cpu_to_le32((3u << 1) | (4u << 3) | (mps0 << 16));
         const uint64_t ep0_pa = st.ctx_pa + 0x900u;
-        in_ctx[18] = abi::cpu_to_le32(static_cast<uint32_t>((ep0_pa | 1ULL) & 0xFFFFFFFFu));
-        in_ctx[19] = abi::cpu_to_le32(static_cast<uint32_t>(ep0_pa >> 32));
-        in_ctx[20] = abi::cpu_to_le32(8u);
+        in_ctx[2u * csz + 2u] = abi::cpu_to_le32(static_cast<uint32_t>((ep0_pa | 1ULL) & 0xFFFFFFFFu));
+        in_ctx[2u * csz + 3u] = abi::cpu_to_le32(static_cast<uint32_t>(ep0_pa >> 32));
+        in_ctx[2u * csz + 4u] = abi::cpu_to_le32(8u);
 
         if (!submit_cmd(&d, ring, st.ctx_pa + 0x400u, 0,
                         (11u << 10) | (static_cast<uint32_t>(slot_id) << 24))) {
@@ -459,13 +461,13 @@ HidDev* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
         // Configure Endpoint 1 IN (DCI=3, Interrupt IN, MaxPacketSize=8, Interval=4).
         in_ctx[1] = abi::cpu_to_le32((1u << 0) | (1u << 3));
-        in_ctx[8] = abi::cpu_to_le32((3u << 27) | (speed << 20));
-        in_ctx[32] = abi::cpu_to_le32(4u << 16);
-        in_ctx[33] = abi::cpu_to_le32((3u << 1) | (7u << 3) | (8u << 16));
+        in_ctx[1u * csz + 0u] = abi::cpu_to_le32((3u << 27) | (speed << 20));
+        in_ctx[4u * csz + 0u] = abi::cpu_to_le32(4u << 16);
+        in_ctx[4u * csz + 1u] = abi::cpu_to_le32((3u << 1) | (7u << 3) | (8u << 16));
         const uint64_t ep1_pa = st.ctx_pa + 0xC00u;
-        in_ctx[34] = abi::cpu_to_le32(static_cast<uint32_t>((ep1_pa | 1ULL) & 0xFFFFFFFFu));
-        in_ctx[35] = abi::cpu_to_le32(static_cast<uint32_t>(ep1_pa >> 32));
-        in_ctx[36] = abi::cpu_to_le32((8u << 16) | 8u);
+        in_ctx[4u * csz + 2u] = abi::cpu_to_le32(static_cast<uint32_t>((ep1_pa | 1ULL) & 0xFFFFFFFFu));
+        in_ctx[4u * csz + 3u] = abi::cpu_to_le32(static_cast<uint32_t>(ep1_pa >> 32));
+        in_ctx[4u * csz + 4u] = abi::cpu_to_le32((8u << 16) | 8u);
 
         if (submit_cmd(&d, ring, st.ctx_pa + 0x400u, 0,
                        (12u << 10) | (static_cast<uint32_t>(slot_id) << 24))) {
