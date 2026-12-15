@@ -69,8 +69,15 @@ constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + k
 
 } // namespace
 
+// Fixed-function program key: state bits, texgen mode codes of units 0 and 1 (3 bits per coordinate)
+struct FfKey {
+    uint64_t state = 0;
+    uint32_t gen = 0;
+    bool operator==(const FfKey& o) const { return state == o.state && gen == o.gen; }
+};
+
 struct FfEntry {
-    uint64_t key = 0;
+    FfKey key;
     ProgObj* prog = nullptr;
     uint32_t alpha_off = sl::kNoSlot;
 };
@@ -489,7 +496,8 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
         if (index < kMaxTexUnits) cpy4(out, g.tex_units[index].env_color);
     } else if (kind >= kBiEyePlane && kind < kBiFog) {
         const uint32_t c = (kind - kBiEyePlane) % 4u;
-        if (c < 2) out[c] = 1.0f;
+        if (index < kMaxTexUnits) cpy4(out, kind < kBiObjectPlane ? g.tex_units[index].gen_eye[c]
+                                                                    : g.tex_units[index].gen_obj[c]);
     } else if (kind == kBiFog) {
         cpy4(out, g.fog_color);
     } else if (kind > kBiFog) {
@@ -1610,7 +1618,14 @@ bool ff_tex_ready(const GlContext& g, uint32_t unit) {
     return t && t->pipe_handle != 0u && (t->pipe_defined & 1u) != 0u;
 }
 
-uint64_t ff_state_key() {
+// 0 off, 1 object linear, 2 eye linear, 3 sphere map, 4 normal map, 5 reflection map
+uint32_t ff_gen_code(const GlTexUnit& tu, uint32_t c) {
+    if (!(tu.gen_en >> c & 1u)) return 0u;
+    const GLenum m = tu.gen_mode[c];
+    return m == GL_OBJECT_LINEAR ? 1u : m == GL_EYE_LINEAR ? 2u : m == GL_SPHERE_MAP ? 3u : m == GL_NORMAL_MAP ? 4u : 5u;
+}
+
+FfKey ff_state_key() {
     const GlContext& g = ctx();
     const uint32_t t0 = ff_tex_ready(g, 0u) ? 1u : 0u;
     const uint32_t t1 = ff_tex_ready(g, 1u) ? 1u : 0u;
@@ -1639,8 +1654,13 @@ uint64_t ff_state_key() {
                  (g.color_ctrl == GL_SEPARATE_SPECULAR_COLOR ? 4u : 0u) | (cm ? bits << 3 | faces << 7 : 0u);
     }
     const uint32_t sum = g.color_sum_en ? 1u : 0u;
-    return t0 | (t1 << 1) | (e0 << 2) | (e1 << 5) | (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) |
+    uint32_t gen = 0;
+    for (uint32_t u = 0; u < 2u; ++u)
+        if (u ? t1 : t0)
+            for (uint32_t c = 0; c < 4u; ++c) gen |= ff_gen_code(g.tex_units[u], c) << (u * 12u + c * 3u);
+    const uint64_t state = t0 | (t1 << 1) | (e0 << 2) | (e1 << 5) | (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) |
            (nrm << 23) | (csum << 24) | (clip << 25) | uint64_t{sum} << 31 | lmodel << 32;
+    return FfKey{state, gen};
 }
 
 void sb_add(Vec<char>& b, const char* s) { b.append(s, cstr_len(s)); }
@@ -1651,7 +1671,8 @@ void sb_add_u(Vec<char>& b, uint32_t v) {
     while (n--) b.push(tmp[n]);
 }
 
-void build_ff_sources(uint64_t key, Vec<char>& vs, Vec<char>& fs) {
+void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
+    const uint64_t key = fk.state;
     const bool t0 = (key & 1u) != 0u;
     const bool t1 = ((key >> 1) & 1u) != 0u;
     const uint32_t e0 = (key >> 2) & 7u;
@@ -1671,10 +1692,42 @@ void build_ff_sources(uint64_t key, Vec<char>& vs, Vec<char>& fs) {
     // --- Vertex shader ---
     sb_add(vs, "void main() {\n");
     sb_add(vs, "  gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n");
-    if (t0) sb_add(vs, "  gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;\n");
-    if (t1) sb_add(vs, "  gl_TexCoord[1] = gl_TextureMatrix[1] * gl_MultiTexCoord1;\n");
-    const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u);
+    uint32_t gen_all = 0; // bit per mode code in use
+    for (uint32_t i = 0; i < 8u; ++i) gen_all |= 1u << (fk.gen >> (i * 3u) & 7u);
+    const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u) || (gen_all & 0x2cu);
     if (need_ep) sb_add(vs, "  vec4 ep = gl_ModelViewMatrix * gl_Vertex;\n");
+    // Texture coordinate generation (GL 2.1 section 2.11.4)
+    if (gen_all & 0x38u) {
+        sb_add(vs, nrm || (gen_all & 0x28u) ? "  vec3 tn = normalize(gl_NormalMatrix * gl_Normal);\n"
+                                            : "  vec3 tn = gl_NormalMatrix * gl_Normal;\n");
+        if (gen_all & 0x28u) sb_add(vs, "  vec3 tr = reflect(normalize(ep.xyz), tn);\n");
+        if (gen_all & 0x08u) {
+            sb_add(vs, "  float tm = 2.0 * sqrt(tr.x * tr.x + tr.y * tr.y + (tr.z + 1.0) * (tr.z + 1.0));\n");
+            sb_add(vs, "  vec2 tsph = tm != 0.0 ? tr.xy / tm + 0.5 : vec2(0.5);\n");
+        }
+    }
+    for (uint32_t u = 0; u < 2u; ++u) {
+        if (!(u ? t1 : t0)) continue;
+        const char unit[2] = {static_cast<char>('0' + u), 0};
+        sb_add(vs, "  {\n    vec4 tc = gl_MultiTexCoord"); sb_add(vs, unit); sb_add(vs, ";\n");
+        for (uint32_t c = 0; c < 4u; ++c) {
+            const uint32_t m = fk.gen >> (u * 12u + c * 3u) & 7u;
+            if (!m) continue;
+            const char comp[2] = {"stpq"[c], 0}, plane[2] = {"STRQ"[c], 0}, xyz[2] = {"xyz"[c < 3 ? c : 0], 0};
+            sb_add(vs, "    tc."); sb_add(vs, comp); sb_add(vs, " = ");
+            if (m == 1u || m == 2u) {
+                sb_add(vs, m == 1u ? "dot(gl_Vertex, gl_ObjectPlane" : "dot(ep, gl_EyePlane");
+                sb_add(vs, plane); sb_add(vs, "["); sb_add(vs, unit); sb_add(vs, "])");
+            } else if (m == 3u) {
+                sb_add(vs, "tsph."); sb_add(vs, xyz);
+            } else {
+                sb_add(vs, m == 4u ? "tn." : "tr."); sb_add(vs, xyz);
+            }
+            sb_add(vs, ";\n");
+        }
+        sb_add(vs, "    gl_TexCoord["); sb_add(vs, unit); sb_add(vs, "] = gl_TextureMatrix["); sb_add(vs, unit);
+        sb_add(vs, "] * tc;\n  }\n");
+    }
     // Signed eye z, abs() per fragment: a primitive crossing the eye plane must not interpolate |z| (GL 2.1 3.10)
     if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = ep.z;\n");
     if (clip != 0u) sb_add(vs, "  gl_ClipVertex = ep;\n");
@@ -1786,7 +1839,7 @@ ProgObj* ff_resolve_program() {
     GlContext& g = ctx();
     GlslState* st = S();
     if (!st) return nullptr;
-    const uint64_t key = ff_state_key();
+    const FfKey key = ff_state_key();
     FfEntry* found = nullptr;
     for (size_t i = 0; i < st->ff_cache.size(); ++i) {
         if (st->ff_cache[i].key == key) { found = &st->ff_cache[i]; break; }

@@ -954,6 +954,12 @@ void   glGetPolygonStipple(GLubyte* mask);
 void   glTexGeni(GLenum coord, GLenum pname, GLint param);
 void   glTexGenf(GLenum coord, GLenum pname, GLfloat param);
 void   glTexGenfv(GLenum coord, GLenum pname, const GLfloat* params);
+void   glTexGend(GLenum coord, GLenum pname, GLdouble param);
+void   glTexGeniv(GLenum coord, GLenum pname, const GLint* params);
+void   glTexGendv(GLenum coord, GLenum pname, const GLdouble* params);
+void   glGetTexGenfv(GLenum coord, GLenum pname, GLfloat* params);
+void   glGetTexGeniv(GLenum coord, GLenum pname, GLint* params);
+void   glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params);
 void   glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei width,
                     GLint border, GLenum format, GLenum type, const GLvoid* pixels);
 void   glTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type,
