@@ -100,10 +100,12 @@ struct GlBuffer {
 };
 
 struct GlQuery {
-    bool     allocated;
+    bool     allocated; // name in use (GenQueries or BeginQuery)
+    bool     created;   // object exists: BeginQuery was called (IsQuery)
     bool     active;
-    bool     ready;
-    uint32_t samples;
+    bool     on_server; // gpu-srv holds the query object (counted queries)
+    bool     pending;   // ended, result not yet received
+    uint64_t result;
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
@@ -651,6 +653,16 @@ inline const GlFbo* find_fbo(const GlContext& g, uint32_t id) {
 inline GlQuery* find_query(GlContext& g, uint32_t id) {
     return (id > 0u && id <= g.queries.count) ? &g.queries[id - 1u] : nullptr;
 }
+// GL_QUERY_COUNTER_BITS of GL_SAMPLES_PASSED: 0 when the pipe does not count samples
+inline uint32_t query_counter_bits() {
+    const GlContext& g = ctx();
+    const uint32_t b = g.glsl ? g.pipe_caps.samples_bits : 0u;
+    return b < 32u ? b : 32u; // results are read as 32-bit values
+}
+// Queues a pipe query command for query name id (kPipeQueryBegin: GL_SAMPLES_PASSED, flags)
+bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t flags = 0u);
+// Internal passes (stencil image bit planes) are excluded from the active query
+void query_pause(bool pause);
 
 void set_err(GLenum e);
 // Pixel map lookups (GL 2.1 section 3.6.5): index maps wrap with mask size - 1, colour maps scale [0, 1]

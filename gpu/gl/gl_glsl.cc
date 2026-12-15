@@ -1698,10 +1698,12 @@ bool glsl_active() {
     return st && st->cur && st->cur->linked && st->cur->vs_id && st->cur->fs_id;
 }
 
+// Without a GPU pipe, fixed function runs on the software pipe while a query counts samples.
 bool ff_pipe_active() {
     const GlContext& g = ctx();
     const GlslState* st = S();
-    return g.ready && st != nullptr && (g.caps & abi::kDrmCapPipeHw) != 0u && !glsl_active();
+    const bool counting = g.active_query && query_counter_bits();
+    return g.ready && st != nullptr && ((g.caps & abi::kDrmCapPipeHw) != 0u || counting) && !glsl_active();
 }
 
 namespace {
@@ -2554,8 +2556,10 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
             const float b = bit ? static_cast<float>(1u << (bit - 1u)) : 0.0f;
             pix_uniform(*p, "bit", &b, 1);
             pix_stencil_state(bit ? 0xffu : 0u, bit ? 1u << (bit - 1u) : 0xffu);
+            if (bit == 1u) query_pause(true); // the rectangle counts once
             pix_rect(*p, tex, x0, y0, x1, y1, z);
         }
+        query_pause(false);
         break;
     }
     gem_close(tex);
