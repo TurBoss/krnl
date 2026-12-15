@@ -100,10 +100,16 @@ Prog* prog_create(Device& d, const S::Module& m) {
     return pr;
 }
 
-// Interpolant slots the linkage needs: HPOS, clip distances, FP input components and the point size.
-bool linkage_fits(const Prog& vp, const Prog& fp) {
+// Interpolant slots the linkage needs: HPOS, clip distances, back colours, FP input components and the point size.
+bool linkage_fits(const Prog& vp, const Prog& fp, bool two_side) {
     uint32_t n = 4 + (vp.p.clip_mask ? 8 : 0) + (vp.p.point_size ? 1 : 0);
-    for (size_t i = 0; i < fp.p.inputs.size(); ++i) n += __builtin_popcount(fp.p.inputs[i].mask);
+    bool colors = two_side;
+    for (size_t i = 0; i < fp.p.inputs.size(); ++i) {
+        const G80Io& in = fp.p.inputs[i];
+        const uint32_t k = __builtin_popcount(in.mask);
+        colors = colors && in.ir_index < fp.io.size() && fp.io[in.ir_index].sem == S::Sem::kColor;
+        n += colors ? 2 * k : k;
+    }
     return n <= 64;
 }
 
@@ -204,7 +210,7 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment || !dr.count) return false;
     if (!targets_ok(d, st) || (!st.ncolor && !st.zs.valid())) return false;
     if (dr.prim == abi::PipePrim::kPoints && (st.rs.flags & abi::kPipeRsPointSprite)) return false;
-    if (!linkage_fits(*vp, *fp) || !vertex_ok(d, st, *vp, dr)) return false;
+    if (!linkage_fits(*vp, *fp, st.rs.flags & abi::kPipeRsTwoSide) || !vertex_ok(d, st, *vp, dr)) return false;
     const Prog* progs[P::kStages] = {vp, fp};
     for (uint32_t s = 0; s < P::kStages; ++s) {
         const G80Program& p = progs[s]->p;
@@ -339,7 +345,7 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip) {
     const uint32_t f = rs.flags;
     pb.mthd(k3d, mShadeModel, (f & abi::kPipeRsFlatShade) ? 0x1d00 : 0x1d01); // GL_FLAT / GL_SMOOTH
     pb.mthd(k3d, mProvokingLast, (f & abi::kPipeRsFlatFirst) ? 0 : 1);
-    pb.mthd(k3d, mTwoSide, 0);
+    pb.mthd(k3d, mTwoSide, (f & abi::kPipeRsTwoSide) ? 1 : 0);
     pb.mthd(k3d, mMsEnable, 0);
     pb.mthd(k3d, mLineWidth, fu(rs.line_width));
     pb.mthd(k3d, mLineSmooth, (f & abi::kPipeRsLineSmooth) ? 1 : 0);
@@ -738,10 +744,11 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             emit_blend(d, pb, st);
         if (!c.valid || __builtin_memcmp(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.valid() != st.zs.valid())
             emit_ds(pb, st);
-        if (!c.valid || c.last_vp != progs[0] || c.last_fp != progs[1]) {
+        if (!c.valid || c.last_vp != progs[0] || c.last_fp != progs[1] ||
+            ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsTwoSide)) {
             emit_program(pb, *progs[0]);
             emit_program(pb, *progs[1]);
-            emit_linkage(pb, *progs[0], *progs[1]);
+            emit_linkage(pb, *progs[0], *progs[1], st.rs.flags & abi::kPipeRsTwoSide);
         }
     }
     a.pipe_state = true;

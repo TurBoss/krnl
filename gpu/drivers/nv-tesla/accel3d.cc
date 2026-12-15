@@ -354,7 +354,7 @@ uint32_t vec4_map(uint8_t* map, uint32_t mid, uint32_t lin[4], uint8_t fmask, bo
 
 } // namespace
 
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp) {
+uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side) {
     uint8_t map[64];
     uint32_t lin[4] = {};
     for (uint8_t& b : map) b = 0x40;
@@ -367,6 +367,17 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp) {
     for (uint32_t c = 0; c < clip_nr && m < 64; ++c) {
         const int o = vp_output(vp, S::Sem::kClipDist, static_cast<uint8_t>(c / 4));
         map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + c % 4 : 0x40);
+    }
+    // Two-sided: the back colours precede the front block at BFC0 (nv50_fp_linkage_validate)
+    const uint32_t bfc = m;
+    for (size_t i = 0; two_side && i < fp.p.inputs.size(); ++i) {
+        const G80Io& in = fp.p.inputs[i];
+        if (in.ir_index >= fp.io.size() || fp.io[in.ir_index].sem != S::Sem::kColor) break;
+        const uint8_t idx = fp.io[in.ir_index].index;
+        int o = vp_output(vp, S::Sem::kBackColor, idx);
+        if (o < 0) o = vp_output(vp, S::Sem::kColor, idx);
+        m = vec4_map(map, m, lin, in.mask, in.linear, o >= 0 ? vp.p.outputs[o].mask : 0,
+                     o >= 0 ? vp.p.outputs[o].slot : 0);
     }
     const uint32_t start = m;
     uint32_t colr_nr = 0;
@@ -395,8 +406,8 @@ uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp) {
     for (uint32_t i = 0; i < n; ++i)
         pb.word(uint32_t{map[i * 4]} | uint32_t{map[i * 4 + 1]} << 8 | uint32_t{map[i * 4 + 2]} << 16 |
                 uint32_t{map[i * 4 + 3]} << 24);
-    // FFC0 == BFC0 keeps two-sided colour selection off (nv50_fp_linkage_validate)
-    pb.mthd(k3d, mGpViewportIdEnable, 0, start | start << 8 | colr_nr << 16, clip_nr << 8 | 4, 0, psiz);
+    // FFC0 == BFC0 keeps two-sided colour selection off
+    pb.mthd(k3d, mGpViewportIdEnable, 0, start | bfc << 8 | colr_nr << 16, clip_nr << 8 | 4, 0, psiz);
     pb.mthd(k3d, mSemanticViewport, 0);
     pb.mthd(k3d, mLayer, 0);
     pb.mthd(k3d, mFpInterpolant, fp.p.interp_ctrl | start << 8);
