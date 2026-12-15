@@ -73,14 +73,20 @@ struct Device {
         wr(reg, (old & ~clr) | set);
         return old;
     }
-    // Polls (rd(reg) & mask) == val; spins first, then sleeps 1 ms per retry. Timeouts round up to 1 ms.
+    // Polls (rd(reg) & mask) == val; spins, then yields between polls, then sleeps scheduler ticks.
     bool wait(uint32_t reg, uint32_t mask, uint32_t val, uint32_t timeout_us) const;
     template <class Cond> bool wait_for(Cond&& cond, uint32_t timeout_us) const {
         for (uint32_t i = 0; i < kSpinPolls; ++i)
             if (cond()) return true;
-        for (uint32_t ms = (timeout_us + 999) / 1000; ms; --ms) {
-            sys.sleep_ms(1);
+        for (uint32_t i = 0; i < kYieldPolls; ++i) {
+            sys.yield();
             if (cond()) return true;
+        }
+        for (uint32_t ms = (timeout_us + 999) / 1000; ms;) {
+            const uint32_t n = ms < kSleepMs ? ms : kSleepMs;
+            sys.sleep_ms(n);
+            if (cond()) return true;
+            ms -= n;
         }
         return cond();
     }
@@ -88,7 +94,7 @@ struct Device {
     void log(const char* a, uint64_t v = ~0ull, const char* b = nullptr, uint64_t w = ~0ull) const;
     bool fail(const char* why);
 
-    static constexpr uint32_t kSpinPolls = 64;
+    static constexpr uint32_t kSpinPolls = 64, kYieldPolls = 4096, kSleepMs = 10; // polls take about 1 us
 };
 
 // uncore.cc

@@ -42,6 +42,9 @@ public:
     void sleep_ms(uint32_t ms) const {
         if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms ? ms : 1, 0));
     }
+    void yield() const {
+        if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+    }
     void log(const char* msg, size_t len) const {
         if (!ring_) return;
         const int32_t fd = usr::p9_open(*ring_, "/dev/klog", abi::kOpenWrite);
