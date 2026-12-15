@@ -26,13 +26,26 @@ constexpr uintptr_t kRegIsr       = 0x3E; // Interrupt Status Register (16-bit, 
 constexpr uintptr_t kRegTcr       = 0x40; // Transmit Configuration Register (32-bit)
 constexpr uintptr_t kRegRcr       = 0x44; // Receive Configuration Register (32-bit)
 constexpr uintptr_t kRegCr9346    = 0x50; // 93C46 / Config register unlock (8-bit)
+constexpr uintptr_t kRegConfig2   = 0x53; // Config2 (bit 7 = ClkReqEn)
+constexpr uintptr_t kRegConfig3   = 0x54; // Config3 (bit 1 = Rdy_to_L23)
+constexpr uintptr_t kRegConfig5   = 0x56; // Config5 (bit 0 = ASPM_en)
+constexpr uintptr_t kRegCsiDr     = 0x64; // PCIe Config Space Interface Data (32-bit)
+constexpr uintptr_t kRegCsiAr     = 0x68; // PCIe Config Space Interface Address (32-bit)
 constexpr uintptr_t kRegPhyStatus = 0x6C; // PHY Status (bit 1 = LinkStatus)
+constexpr uintptr_t kRegEriDr     = 0x70; // Extended Register Interface Data
+constexpr uintptr_t kRegEriAr     = 0x74; // Extended Register Interface Address
+constexpr uintptr_t kRegEphyAr    = 0x80; // PCIe EPHY Access Register (32-bit)
+constexpr uintptr_t kRegOcpDr     = 0xB0; // MAC OCP Data/Address Register (RTL8168g/h+)
+constexpr uintptr_t kRegDllpr     = 0xD0; // DLLPR power-saving control (RTL8168g/h+)
+constexpr uintptr_t kRegMcu       = 0xD3; // MCU / OOB control register (RTL8168g/h+)
 constexpr uintptr_t kRegRms       = 0xDA; // Rx Packet Maximum Size (16-bit)
 constexpr uintptr_t kRegCPlusCmd  = 0xE0; // C+ Command Register (16-bit)
+constexpr uintptr_t kRegIntrMit   = 0xE2; // Interrupt Mitigation (16-bit)
 constexpr uintptr_t kRegRdsarLo   = 0xE4; // RX Descriptor Start Address Lo
 constexpr uintptr_t kRegRdsarHi   = 0xE8; // RX Descriptor Start Address Hi
 constexpr uintptr_t kRegMtps      = 0xEC; // Max Transmit Packet Size (8-bit, *128B)
 constexpr uintptr_t kRegMisc      = 0xF0; // MISC register (32-bit, RTL8168g/h+)
+constexpr uintptr_t kRegMisc1     = 0xF2; // MISC_1 register (8-bit, RTL8168g/h+)
 constexpr uint32_t  kMiscRxdvGate = 1u << 19; // RXDV_GATED_EN (must clear on 8168g/h/ep/fp)
 
 // Command register bits
@@ -62,7 +75,7 @@ constexpr uint32_t kDescRxRes     = 1u << 21; // Receive Error Summary (RX)
 constexpr uint32_t kDescRxCrc     = 1u << 19; // CRC Error (RX)
 constexpr uint32_t kDescLenMask   = 0x3FFFu;
 
-[[maybe_unused]] constexpr uint32_t kMaxRxRingSize = 128u;
+[[maybe_unused]] constexpr uint32_t kMaxRxRingSize = 256u;
 constexpr uint32_t kTxRingSize    = 16u;
 constexpr uint32_t kRxBufStride   = 2048u;
 constexpr uint32_t kTxBufStride   = 1536u;
@@ -83,6 +96,8 @@ struct Rtl8111Dev {
     uint64_t  txq_pa = 0;
     uintptr_t pkt_va = 0;
     uint64_t  pkt_pa = 0;
+    uintptr_t pkt2_va = 0;
+    uint64_t  pkt2_pa = 0;
     uintptr_t tx_pkt_va = 0;
     uint64_t  tx_pkt_pa = 0;
     uint32_t  rx_ring_size = 16u;
@@ -114,6 +129,193 @@ inline void w16(uintptr_t mmio, uintptr_t off, uint16_t v) {
 inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(mmio + off) = abi::cpu_to_le32(v);
     nic_mb();
+}
+
+uint32_t rtl_eri_read(uintptr_t mmio, uint32_t addr) {
+    w32(mmio, kRegEriAr, 0x0000F000u | (addr & 0xFFFu));
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((r32(mmio, kRegEriAr) & 0x80000000u) != 0u) break;
+    }
+    return r32(mmio, kRegEriDr);
+}
+
+void rtl_eri_write_mask(uintptr_t mmio, uint32_t addr, uint32_t byte_mask, uint32_t val) {
+    w32(mmio, kRegEriDr, val);
+    w32(mmio, kRegEriAr, 0x80000000u | ((byte_mask & 0xFu) << 12) | (addr & 0xFFFu));
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((r32(mmio, kRegEriAr) & 0x80000000u) == 0u) break;
+    }
+}
+
+void rtl_eri_write(uintptr_t mmio, uint32_t addr, uint32_t val) {
+    rtl_eri_write_mask(mmio, addr, 0xFu, val);
+}
+
+void rtl_eri_set_bits(uintptr_t mmio, uint32_t addr, uint32_t bits) {
+    rtl_eri_write(mmio, addr, rtl_eri_read(mmio, addr) | bits);
+}
+
+void rtl_eri_clear_bits(uintptr_t mmio, uint32_t addr, uint32_t bits) {
+    rtl_eri_write(mmio, addr, rtl_eri_read(mmio, addr) & ~bits);
+}
+
+// Linux r8169_main.c:rtl_reset_packet_filter — toggles ERI 0xDC bit 0 on RTL8168g/h+.
+void rtl_reset_packet_filter(uintptr_t mmio) {
+    const uint32_t v = rtl_eri_read(mmio, 0xDCu);
+    rtl_eri_write(mmio, 0xDCu, v & ~1u);
+    rtl_eri_write(mmio, 0xDCu, v | 1u);
+}
+
+// Linux r8169_main.c:rtl_set_fifo_size — required when TXCFG_AUTO_FIFO is set on RTL8168g/h+.
+void rtl_set_fifo_size(uintptr_t mmio, uint16_t rx_stat, uint16_t tx_stat, uint16_t rx_dyn, uint16_t tx_dyn) {
+    rtl_eri_write(mmio, 0xC8u, (static_cast<uint32_t>(rx_stat) << 16) | rx_dyn);
+    rtl_eri_write(mmio, 0xE8u, (static_cast<uint32_t>(tx_stat) << 16) | tx_dyn);
+}
+
+uint16_t rtl_mac_ocp_read(uintptr_t mmio, uint32_t reg) {
+    w32(mmio, kRegOcpDr, (reg & 0xFFFFu) << 15);
+    return static_cast<uint16_t>(r32(mmio, kRegOcpDr) & 0xFFFFu);
+}
+
+void rtl_mac_ocp_write(uintptr_t mmio, uint32_t reg, uint16_t val) {
+    w32(mmio, kRegOcpDr, 0x80000000u | ((reg & 0xFFFFu) << 15) | val);
+}
+
+void rtl_mac_ocp_modify(uintptr_t mmio, uint32_t reg, uint16_t clear_mask, uint16_t set_mask) {
+    const uint16_t v = rtl_mac_ocp_read(mmio, reg);
+    rtl_mac_ocp_write(mmio, reg, static_cast<uint16_t>((v & ~clear_mask) | set_mask));
+}
+
+void rtl_wait_ll_share_fifo_ready(uintptr_t mmio) {
+    for (uint32_t i = 0; i < 100000u; ++i) {
+        if ((r8(mmio, kRegMcu) & (1u << 1)) != 0u) break; // LINK_LIST_RDY
+        nic_mb();
+    }
+}
+
+uint16_t rtl_ephy_read(uintptr_t mmio, uint32_t reg) {
+    w32(mmio, kRegEphyAr, (reg & 0x1Fu) << 16);
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        const uint32_t v = r32(mmio, kRegEphyAr);
+        if ((v & 0x80000000u) != 0u) return static_cast<uint16_t>(v & 0xFFFFu);
+    }
+    return 0xFFFFu;
+}
+
+void rtl_ephy_write(uintptr_t mmio, uint32_t reg, uint16_t val) {
+    w32(mmio, kRegEphyAr, 0x80000000u | ((reg & 0x1Fu) << 16) | val);
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((r32(mmio, kRegEphyAr) & 0x80000000u) == 0u) break;
+    }
+}
+
+uint32_t rtl_csi_read(uintptr_t mmio, uint32_t addr, uint32_t func) {
+    w32(mmio, kRegCsiAr, (addr & 0xFFFu) | 0x0000F000u | ((func & 0x7u) << 16));
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((r32(mmio, kRegCsiAr) & 0x80000000u) != 0u) return r32(mmio, kRegCsiDr);
+    }
+    return ~0u;
+}
+
+void rtl_csi_write(uintptr_t mmio, uint32_t addr, uint32_t val, uint32_t func) {
+    w32(mmio, kRegCsiDr, val);
+    w32(mmio, kRegCsiAr, 0x80000000u | (addr & 0xFFFu) | 0x0000F000u | ((func & 0x7u) << 16));
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((r32(mmio, kRegCsiAr) & 0x80000000u) == 0u) break;
+    }
+}
+
+void rtl_csi_mod(uintptr_t mmio, uint32_t addr, uint32_t mask, uint32_t set, uint32_t func) {
+    const uint32_t v = rtl_csi_read(mmio, addr, func);
+    rtl_csi_write(mmio, addr, (v & ~mask) | set, func);
+}
+
+void rtl_sleep_ms(abi::IoRing& ring, uint32_t ms) {
+    int32_t sr = abi::kErrAgain;
+    while (sr == abi::kErrAgain) {
+        sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 114));
+    }
+}
+
+// Linux r8169_main.c:rtl_enable_rxdvgate + rtl_wait_txrx_fifo_empty
+void rtl_enable_rxdvgate(abi::IoRing& ring, uintptr_t mmio) {
+    w32(mmio, kRegMisc, r32(mmio, kRegMisc) | kMiscRxdvGate);
+    rtl_sleep_ms(ring, 2u);
+    for (uint32_t i = 0; i < 42u; ++i) {
+        if ((r32(mmio, kRegTcr) & (1u << 11)) != 0u) break; // TXCFG_EMPTY
+        rtl_sleep_ms(ring, 1u);
+    }
+    for (uint32_t i = 0; i < 42u; ++i) {
+        if ((r8(mmio, kRegMcu) & 0x30u) == 0x30u) break; // TX_EMPTY | RX_EMPTY
+        rtl_sleep_ms(ring, 1u);
+    }
+}
+
+// Linux r8169_main.c:rtl_hw_aspm_clkreq_enable(tp, false) for RTL8168h
+void rtl_hw_aspm_clkreq_disable(uintptr_t mmio) {
+    rtl_mac_ocp_modify(mmio, 0xE092u, 0x00FFu, 0u);
+    w8(mmio, kRegConfig2, static_cast<uint8_t>(r8(mmio, kRegConfig2) & ~(1u << 7))); // ~ClkReqEn
+    w8(mmio, kRegConfig5, static_cast<uint8_t>(r8(mmio, kRegConfig5) & ~(1u << 0))); // ~ASPM_en
+}
+
+// Linux r8169_main.c:rtl_hw_start_8168h_1 — exact RTL8168h (VER_46, xid=0x541) MAC/ERI/OCP/EPHY init.
+void rtl_hw_start_8168h_1(uintptr_t mmio, uint32_t pci_func) {
+    static constexpr struct { uint8_t reg; uint16_t mask; uint16_t bits; } kEphy[] = {
+        { 0x1Eu, 0x0800u, 0x0001u },
+        { 0x1Du, 0x0000u, 0x0800u },
+        { 0x05u, 0xFFFFu, 0x2089u },
+        { 0x06u, 0xFFFFu, 0x5881u },
+        { 0x04u, 0xFFFFu, 0x854Au },
+        { 0x01u, 0xFFFFu, 0x068Bu },
+    };
+    for (const auto& e : kEphy) {
+        const uint16_t w = static_cast<uint16_t>((rtl_ephy_read(mmio, e.reg) & ~e.mask) | e.bits);
+        rtl_ephy_write(mmio, e.reg, w);
+    }
+    rtl_set_fifo_size(mmio, 0x08u, 0x10u, 0x02u, 0x06u);
+    rtl_eri_write_mask(mmio, 0xCCu, 0x1u, 0x38u);
+    rtl_eri_write_mask(mmio, 0xD0u, 0x1u, 0x48u);
+    rtl_csi_mod(mmio, 0x070Cu, 0xFF000000u, 0x27u << 24, pci_func); // rtl_set_def_aspm_entry_latency
+    rtl_reset_packet_filter(mmio);
+    rtl_eri_set_bits(mmio, 0xDCu, 0x001Cu);
+    rtl_eri_write_mask(mmio, 0x5F0u, 0x3u, 0x4F87u);
+    w32(mmio, kRegMisc, r32(mmio, kRegMisc) & ~kMiscRxdvGate);
+    rtl_eri_write_mask(mmio, 0xC0u, 0x3u, 0x0000u);
+    rtl_eri_write_mask(mmio, 0xB8u, 0x3u, 0x0000u);
+    w8(mmio, kRegDllpr, static_cast<uint8_t>(r8(mmio, kRegDllpr) & ~((1u << 6) | (1u << 7))));
+    w8(mmio, kRegMisc1, static_cast<uint8_t>(r8(mmio, kRegMisc1) & ~(1u << 6)));
+    rtl_eri_clear_bits(mmio, 0x1B0u, 1u << 12);
+    w8(mmio, kRegConfig3, static_cast<uint8_t>(r8(mmio, kRegConfig3) & ~(1u << 1))); // Rdy_to_L23
+    rtl_mac_ocp_modify(mmio, 0xE056u, 0x00F0u, 0x0000u);
+    rtl_mac_ocp_modify(mmio, 0xE052u, 0x6000u, 0x8008u);
+    rtl_mac_ocp_modify(mmio, 0xE0D6u, 0x01FFu, 0x017Fu);
+    rtl_mac_ocp_modify(mmio, 0xD420u, 0x0FFFu, 0x047Fu);
+    rtl_mac_ocp_write(mmio, 0xE63Eu, 0x0001u);
+    rtl_mac_ocp_write(mmio, 0xE63Eu, 0x0000u);
+    rtl_mac_ocp_write(mmio, 0xC094u, 0x0000u);
+    rtl_mac_ocp_write(mmio, 0xC09Eu, 0x0000u);
+}
+
+// Linux r8169_main.c:rtl_hw_init_8168g — exits OOB mode and initializes the link-list shared FIFO.
+void rtl_hw_init_8168g(abi::IoRing& ring, uintptr_t mmio) {
+    rtl_enable_rxdvgate(ring, mmio);
+    w8(mmio, kRegCmd, static_cast<uint8_t>(r8(mmio, kRegCmd) & ~(kCmdTe | kCmdRe)));
+    rtl_sleep_ms(ring, 1u);
+    w8(mmio, kRegMcu, static_cast<uint8_t>(r8(mmio, kRegMcu) & ~(1u << 7))); // clear NOW_IS_OOB
+    rtl_mac_ocp_modify(mmio, 0xE8DEu, static_cast<uint16_t>(1u << 14), 0u);
+    rtl_wait_ll_share_fifo_ready(mmio);
+    rtl_mac_ocp_modify(mmio, 0xE8DEu, 0u, static_cast<uint16_t>(1u << 15));
+    rtl_wait_ll_share_fifo_ready(mmio);
+}
+
+inline uintptr_t rtl_rx_buf_va(const Rtl8111Dev* d, uint32_t idx) {
+    return (idx < 128u) ? (d->pkt_va + static_cast<uintptr_t>(idx) * kRxBufStride)
+                        : (d->pkt2_va + static_cast<uintptr_t>(idx - 128u) * kRxBufStride);
+}
+
+inline uint64_t rtl_rx_buf_pa(const Rtl8111Dev* d, uint32_t idx) {
+    return (idx < 128u) ? (d->pkt_pa + static_cast<uint64_t>(idx) * kRxBufStride)
+                        : (d->pkt2_pa + static_cast<uint64_t>(idx - 128u) * kRxBufStride);
 }
 
 bool rtl_wait_tx_slot(uintptr_t mmio, volatile RtlDesc* txd, uint32_t idx) {
@@ -216,7 +418,8 @@ bool rtl8111_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* 
         }
         plen -= 4u; // Strip 4-byte Ethernet FCS
         if (plen > kRxBufStride - 4u) plen = kRxBufStride - 4u;
-        *frame_out = reinterpret_cast<const volatile uint8_t*>(d->pkt_va + static_cast<uintptr_t>(idx) * kRxBufStride);
+        const uintptr_t buf_va = rtl_rx_buf_va(d, idx);
+        *frame_out = reinterpret_cast<const volatile uint8_t*>(buf_va);
         *len_out   = plen;
         *token_out = idx;
         return true;
@@ -229,11 +432,15 @@ void rtl8111_rx_repost(NicDev* self, uint32_t token) {
     if (token >= d->rx_ring_size) return;
     auto* rxd = reinterpret_cast<volatile RtlDesc*>(d->rxq_va);
     const uint32_t eor = (token + 1u == d->rx_ring_size) ? kDescEor : 0u;
-    rxd[token].addr  = abi::cpu_to_le64(d->pkt_pa + static_cast<uint64_t>(token) * kRxBufStride);
     rxd[token].opts2 = 0u;
     nic_mb();
-    rxd[token].opts1 = abi::cpu_to_le32(kDescOwn | eor | kRxBufStride);
+    rxd[token].opts1 = abi::cpu_to_le32(kDescOwn | eor | 0x3FFFu);
     nic_mb();
+    const uint16_t isr = r16(d->mmio, kRegIsr);
+    if ((isr & (kIrqRdu | kIrqFovw)) != 0u) {
+        ++d->base.rx_overflows;
+        w16(d->mmio, kRegIsr, static_cast<uint16_t>(isr & (kIrqRdu | kIrqFovw)));
+    }
     ++d->base.rx_reposted;
 }
 
@@ -273,9 +480,17 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d = Rtl8111Dev{};
     d.mmio = mmio;
 
-    // 1. Mask and clear interrupts, then issue Software Reset (CMD.RST).
+    const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0x7CFu;
+    const bool is_8168g_up = (xid & 0x7C0u) >= 0x4C0u;
+    const uint32_t rcr_base = is_8168g_up
+                            ? ((1u << 15) | (1u << 14) | (7u << 8) | (1u << 11)) // RX128_INT_EN|RX_MULTI_EN|RX_DMA_BURST|RX_EARLY_OFF
+                            : ((7u << 13) | (7u << 8));
+
+    // 1. Match Linux r8169_main.c:rtl_init_one + rtl_hw_initialize + rtl_hw_reset.
+    w32(d.mmio, kRegRcr, rcr_base);
     w16(d.mmio, kRegImr, 0x0000u);
     w16(d.mmio, kRegIsr, 0xFFFFu);
+    if (is_8168g_up) rtl_hw_init_8168g(ring, d.mmio);
     w8(d.mmio, kRegCmd, kCmdRst);
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
         if ((r8(d.mmio, kRegCmd) & kCmdRst) == 0u) break;
@@ -308,17 +523,29 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Dynamically probe descending power-of-two RX ring sizes based on available DMA memory.
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     const uintptr_t hi_rx_va = 0x0000001001400000ULL;
-    constexpr uint32_t kRingCandidates[] = {128u, 64u, 32u};
+    // Match Linux NUM_RX_DESC = 256 (two 256 KiB DMA pools = 256 x 2 KiB) when available.
+    if (nic_alloc_dma(ring, hi_rx_va, 128u * kRxBufStride, &d.pkt_pa)) {
+        d.pkt_va = hi_rx_va;
+        if (nic_alloc_dma(ring, hi_rx_va + 128u * kRxBufStride, 128u * kRxBufStride, &d.pkt2_pa)) {
+            d.pkt2_va = hi_rx_va + 128u * kRxBufStride;
+            d.rx_ring_size = 256u;
+        } else {
+            d.rx_ring_size = 128u;
+        }
+    }
+    constexpr uint32_t kRingCandidates[] = {64u, 32u};
 #else
     const uintptr_t hi_rx_va = 0x10A00000U;
     constexpr uint32_t kRingCandidates[] = {32u};
 #endif
-    for (uint32_t cand : kRingCandidates) {
-        if (cand <= kMaxRxRingSize &&
-            nic_alloc_dma(ring, hi_rx_va, cand * kRxBufStride, &d.pkt_pa)) {
-            d.pkt_va = hi_rx_va;
-            d.rx_ring_size = cand;
-            break;
+    if (d.rx_ring_size == 0u) {
+        for (uint32_t cand : kRingCandidates) {
+            if (cand <= kMaxRxRingSize &&
+                nic_alloc_dma(ring, hi_rx_va, cand * kRxBufStride, &d.pkt_pa)) {
+                d.pkt_va = hi_rx_va;
+                d.rx_ring_size = cand;
+                break;
+            }
         }
     }
     if (d.rx_ring_size == 0u) {
@@ -340,48 +567,53 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     for (uint32_t i = 0; i < d.rx_ring_size; ++i) {
         const uint32_t eor = (i + 1u == d.rx_ring_size) ? kDescEor : 0u;
-        rxd[i].addr  = abi::cpu_to_le64(d.pkt_pa + static_cast<uint64_t>(i) * kRxBufStride);
+        rxd[i].addr  = abi::cpu_to_le64(rtl_rx_buf_pa(&d, i));
         rxd[i].opts2 = 0u;
-        rxd[i].opts1 = abi::cpu_to_le32(kDescOwn | eor | kRxBufStride);
+        rxd[i].opts1 = abi::cpu_to_le32(kDescOwn | eor | 0x3FFFu);
     }
     nic_mb();
 
-    // 5. Unlock config registers and program rings, MTU, TCR, RCR, and multicast filter.
+    // 5. Match Linux r8169_main.c:rtl_hw_start() + rtl_hw_start_8168() + rtl_hw_start_8168h_1().
     w8(d.mmio, kRegCr9346, kCr9346Unlock);
-    w16(d.mmio, kRegCPlusCmd, 0x0000u);
-    w16(d.mmio, kRegRms, static_cast<uint16_t>(kRxBufStride));
-    w8(d.mmio, kRegMtps, 0x3Bu); // Max TX packet size (~1888B)
+    if (is_8168g_up) rtl_hw_aspm_clkreq_disable(d.mmio);
+    w16(d.mmio, kRegCPlusCmd, static_cast<uint16_t>((r16(d.mmio, kRegCPlusCmd) & ((1u << 13) | 0x3u)) | (1u << 5)));
+    if (is_8168g_up) {
+        rtl_mac_ocp_write(d.mmio, 0xE048u, 1500u + 14u + 0x20u); // rtl_set_eee_txidle_timer
+    }
+    w8(d.mmio, kRegMtps, is_8168g_up ? 0x27u : 0x3Bu); // EarlySize (0x27) on 8168evl/g/h+, 0x3B older
 
-    w32(d.mmio, kRegTnpdsLo, static_cast<uint32_t>(d.txq_pa & 0xFFFFFFFFULL));
+    if (is_8168g_up) {
+        rtl_hw_start_8168h_1(d.mmio, pinfo.func);
+    }
+
+    w16(d.mmio, kRegIntrMit, 0x0000u);
+    if (is_8168g_up) {
+        rtl_mac_ocp_modify(d.mmio, 0xC0ACu, 0u, 0x1F80u); // rtl_enable_exit_l1 (VER_40..LAST)
+    }
+    w16(d.mmio, kRegRms, is_8168g_up ? 0x4000u : static_cast<uint16_t>(kRxBufStride));
+
     w32(d.mmio, kRegTnpdsHi, static_cast<uint32_t>(d.txq_pa >> 32));
-    w32(d.mmio, kRegThpdsLo, 0u);
+    w32(d.mmio, kRegTnpdsLo, static_cast<uint32_t>(d.txq_pa & 0xFFFFFFFFULL));
     w32(d.mmio, kRegThpdsHi, 0u);
-    w32(d.mmio, kRegRdsarLo, static_cast<uint32_t>(d.rxq_pa & 0xFFFFFFFFULL));
+    w32(d.mmio, kRegThpdsLo, 0u);
     w32(d.mmio, kRegRdsarHi, static_cast<uint32_t>(d.rxq_pa >> 32));
+    w32(d.mmio, kRegRdsarLo, static_cast<uint32_t>(d.rxq_pa & 0xFFFFFFFFULL));
 
-    w32(d.mmio, kRegMar0, 0xFFFFFFFFu);
-    w32(d.mmio, kRegMar4, 0xFFFFFFFFu);
+    w8(d.mmio, kRegCr9346, kCr9346Normal);
+    (void)r8(d.mmio, kRegCmd); // rtl_pci_commit
 
     // Enable Transmitter & Receiver BEFORE TCR/RCR (required on RTL8168/8111 silicon).
     w8(d.mmio, kRegCmd, static_cast<uint8_t>(kCmdRe | kCmdTe));
 
-    // RTL8168g / RTL8168h (rev 15) / RTL8168ep / RTL8168fp power up with MISC.RXDV_GATED_EN set,
-    // which drops all received frames before the RX FIFO until cleared.
-    const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0xFCFu;
-    if ((xid & 0xFC0u) >= 0x4C0u && (xid & 0xFC0u) <= 0x640u) {
-        w32(d.mmio, kRegMisc, r32(d.mmio, kRegMisc) & ~kMiscRxdvGate);
-    }
+    // Match Linux rtl_init_rxcfg + rtl_set_tx_config_registers + rtl_set_rx_mode ordering.
+    w32(d.mmio, kRegRcr, rcr_base);
+    w32(d.mmio, kRegTcr, (3u << 24) | (7u << 8) | (is_8168g_up ? (1u << 7) : 0u));
+    w32(d.mmio, kRegMar4, 0xFFFFFFFFu);
+    w32(d.mmio, kRegMar0, 0xFFFFFFFFu);
+    w32(d.mmio, kRegRcr, (r32(d.mmio, kRegRcr) & ~0x3Fu) | 0x0Eu);
 
-    // TCR: standard IEEE 802.3 IFG (3 << 24) | unlimited TX DMA burst (7 << 8).
-    w32(d.mmio, kRegTcr, (3u << 24) | (7u << 8));
-    // RCR: APM | AM | AB (0x0E) | unlimited RX DMA burst (7 << 8) | no RX FIFO threshold (7 << 13).
-    w32(d.mmio, kRegRcr, 0x0Eu | (7u << 8) | (7u << 13));
-
-    // Re-lock config registers.
-    w8(d.mmio, kRegCr9346, kCr9346Normal);
-
-    // Wait briefly (up to 500ms) for PHY link-up if not already linked.
-    for (uint32_t i = 0; i < 50u; ++i) {
+    // Wait up to 3s for gigabit PHY link-up (UEFI PXE shutdown can re-trigger autoneg).
+    for (uint32_t i = 0; i < 300u; ++i) {
         if ((r8(d.mmio, kRegPhyStatus) & 0x02u) != 0u) break;
         int32_t sr = abi::kErrAgain;
         while (sr == abi::kErrAgain) {
