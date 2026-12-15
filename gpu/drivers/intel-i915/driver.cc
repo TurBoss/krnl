@@ -2155,13 +2155,16 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Probe monitor EDID over I2C DDC (GPIOA CRT / GPIOB LVDS/DVI) and pick initial mode.
-    EdidModeInfo edid{};
+    static EdidModeInfo s_i915_edid{};
+    s_i915_edid = EdidModeInfo{};
     const bool got_edid = d.lvds_active
-        ? (i915_probe_edid_gpio(d.mmio, kRegGpioB, &edid) || i915_probe_edid_gpio(d.mmio, kRegGpioA, &edid))
-        : (i915_probe_edid_gpio(d.mmio, kRegGpioA, &edid) || i915_probe_edid_gpio(d.mmio, kRegGpioB, &edid));
+        ? (i915_probe_edid_gpio(d.mmio, kRegGpioB, &s_i915_edid) || i915_probe_edid_gpio(d.mmio, kRegGpioA, &s_i915_edid))
+        : (i915_probe_edid_gpio(d.mmio, kRegGpioA, &s_i915_edid) || i915_probe_edid_gpio(d.mmio, kRegGpioB, &s_i915_edid));
     uint32_t init_w = 1024u, init_h = 768u;
     if (got_edid) {
-        edid_pick_supported_mode(edid, &init_w, &init_h);
+        d.base.edid_data = s_i915_edid.raw;
+        d.base.edid_len  = sizeof(s_i915_edid.raw);
+        edid_pick_supported_mode(s_i915_edid, &init_w, &init_h);
     }
     if (!i915_hw_set_mode(&d.base, init_w, init_h, 32u)) {
         if ((init_w != 1024u || init_h != 768u) &&

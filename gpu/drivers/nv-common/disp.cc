@@ -851,6 +851,10 @@ void disp_hook(Gpu& d) {
     FbDev& b = d.base;
     b.hw_set_mode = evo_set_mode;
     b.hw_set_scanout = evo_set_scanout;
+    if (d.disp->edid.valid && !d.disp->edid.raw.empty()) {
+        b.edid_data = d.disp->edid.raw.data();
+        b.edid_len  = d.disp->edid.raw.size();
+    }
     if (d.disp->curs_chan) {
         b.hw_cursor = true;
         b.hw_cursor_set = evo_cursor_set;

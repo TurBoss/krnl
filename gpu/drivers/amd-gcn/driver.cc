@@ -2768,9 +2768,12 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // 3. Probe EDID over DCE DDC1..4 I2C and set preferred VESA mode (fallback 1024x768)
     uint32_t mode_w = 1024u, mode_h = 768u;
-    EdidModeInfo edid{};
-    if (gcn_probe_edid(&d, &edid)) {
-        edid_pick_supported_mode(edid, &mode_w, &mode_h);
+    static EdidModeInfo s_gcn_edid{};
+    s_gcn_edid = EdidModeInfo{};
+    if (gcn_probe_edid(&d, &s_gcn_edid)) {
+        d.base.edid_data = s_gcn_edid.raw;
+        d.base.edid_len  = sizeof(s_gcn_edid.raw);
+        edid_pick_supported_mode(s_gcn_edid, &mode_w, &mode_h);
     }
     if (!gcn_hw_set_mode(&d.base, mode_w, mode_h, 32u)) {
         if (!gcn_hw_set_mode(&d.base, 1024u, 768u, 32u)) return nullptr;

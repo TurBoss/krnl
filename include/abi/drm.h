@@ -22,6 +22,8 @@ enum class DrmOp : uint32_t {
     kCsSubmit     = 6, // Submit packed 2D/3D GPU command stream buffer
     kReadPixels   = 7, // Read rectangle of XRGB8888 pixels from GEM BO / scanout into client SHM
     kPipeCaps     = 8, // Write PipeCaps to client SHM (cs_shm_id, cs_shm_off) when kDrmCapPipe is set
+    kModeGetModes = 9, // Write DrmModeInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
+    kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
 };
 
 // Capability bits reported in DrmResp::caps
@@ -134,6 +136,26 @@ struct alignas(8) DrmResp {
     char     driver[16]; // Null-terminated driver name (e.g. "boot-fb", "bochs-vbe")
 };
 static_assert(sizeof(DrmResp) == 64, "DrmResp must be 64 bytes");
+
+// Mode descriptor flags for DrmModeInfo::flags
+constexpr uint16_t kDrmModeFlagPreferred = 1u << 0;
+constexpr uint16_t kDrmModeFlagCurrent   = 1u << 1;
+constexpr uint16_t kDrmModeFlagPHSync    = 1u << 2;
+constexpr uint16_t kDrmModeFlagNHSync    = 1u << 3;
+constexpr uint16_t kDrmModeFlagPVSync    = 1u << 4;
+constexpr uint16_t kDrmModeFlagNVSync    = 1u << 5;
+
+// Display mode descriptor returned by DrmOp::kModeGetModes.
+struct alignas(4) DrmModeInfo {
+    uint32_t width;      // Active horizontal pixels
+    uint32_t height;     // Active vertical lines
+    uint32_t refresh_hz; // Refresh rate in Hz (rounded)
+    uint32_t clock_khz;  // Pixel clock in kHz (0 if virtual/unspecified)
+    uint16_t hsync_start, hsync_end, htotal, pad0;
+    uint16_t vsync_start, vsync_end, vtotal;
+    uint16_t flags;      // kDrmModeFlag*
+};
+static_assert(sizeof(DrmModeInfo) == 32, "DrmModeInfo must be 32 bytes");
 
 // GPU Command Stream opcodes (packed sequentially inside kDrmCsSubmit payload).
 // Every command starts with a 4-byte header: (op:u16, words:u16) where `words` is the

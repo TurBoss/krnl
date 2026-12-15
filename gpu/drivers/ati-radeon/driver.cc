@@ -1740,12 +1740,15 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Probe monitor native resolution via I2C DDC2 / VESA EDID 1.3 (GPIO_VGA_DDC).
-    EdidModeInfo edid{};
     uint32_t pref_w = 1024u, pref_h = 768u;
-    if (radeon_probe_edid(r.mmio, &edid)) {
-        r.edid_w = edid.width;
-        r.edid_h = edid.height;
-        edid_pick_supported_mode(edid, &pref_w, &pref_h);
+    static EdidModeInfo s_radeon_edid{};
+    s_radeon_edid = EdidModeInfo{};
+    if (radeon_probe_edid(r.mmio, &s_radeon_edid)) {
+        r.base.edid_data = s_radeon_edid.raw;
+        r.base.edid_len  = sizeof(s_radeon_edid.raw);
+        r.edid_w = s_radeon_edid.width;
+        r.edid_h = s_radeon_edid.height;
+        edid_pick_supported_mode(s_radeon_edid, &pref_w, &pref_h);
     }
 
     // Adopt firmware/bootloader 32bpp mode if already active; otherwise natively modeset EDID/1024x768.

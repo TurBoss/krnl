@@ -8,6 +8,7 @@
 #include "core/i2c.h"
 #include "core/util/range_heap.h"
 #include "core/util/sw_rast.h"
+#include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
 #include "gpu-srv/pipe_srv.h"
 
@@ -1610,6 +1611,124 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 }
             }
         }
+    } else if (op == abi::DrmOp::kModeGetModes) {
+        gpu::Vec<abi::DrmModeInfo> modes;
+        auto push_unique = [&](const abi::DrmModeInfo& m) {
+            for (const abi::DrmModeInfo& e : modes) {
+                if (e.width == m.width && e.height == m.height && e.refresh_hz == m.refresh_hz) return;
+            }
+            (void)modes.push(m);
+        };
+        auto from_timing = [](const fb::modes::ModeTiming& t) -> abi::DrmModeInfo {
+            abi::DrmModeInfo m{};
+            m.width       = t.hdisplay;
+            m.height      = t.vdisplay;
+            m.refresh_hz  = fb::modes::mode_refresh(t);
+            m.clock_khz   = t.clock;
+            m.hsync_start = t.hsync_start;
+            m.hsync_end   = t.hsync_end;
+            m.htotal      = t.htotal;
+            m.vsync_start = t.vsync_start;
+            m.vsync_end   = t.vsync_end;
+            m.vtotal      = t.vtotal;
+            uint16_t fl   = 0u;
+            if (t.preferred)                      fl |= abi::kDrmModeFlagPreferred;
+            if (t.flags & fb::modes::kModePHSync) fl |= abi::kDrmModeFlagPHSync;
+            if (t.flags & fb::modes::kModeNHSync) fl |= abi::kDrmModeFlagNHSync;
+            if (t.flags & fb::modes::kModePVSync) fl |= abi::kDrmModeFlagPVSync;
+            if (t.flags & fb::modes::kModeNVSync) fl |= abi::kDrmModeFlagNVSync;
+            m.flags = fl;
+            return m;
+        };
+        if (dev->hw_get_modes) {
+            dev->hw_get_modes(dev, modes);
+        } else {
+            if (dev->edid_data && dev->edid_len >= 128u) {
+                fb::modes::EdidInfo ei{};
+                if (fb::modes::edid_parse(dev->edid_data, dev->edid_len, ei) && ei.valid) {
+                    for (const fb::modes::ModeTiming& t : ei.modes) {
+                        const uint64_t need = static_cast<uint64_t>(t.hdisplay) * static_cast<uint64_t>(t.vdisplay) * 4u;
+                        if (dev->vram_bytes == 0u || need <= dev->vram_bytes) push_unique(from_timing(t));
+                    }
+                }
+            }
+            if (dev->hw_set_mode) {
+                static constexpr uint32_t kStdModes[][2] = {
+                    {1920u, 1080u}, {1600u, 1200u}, {1280u, 1024u}, {1280u, 800u},
+                    {1280u, 720u},  {1024u, 768u},  {800u, 600u},   {640u, 480u},
+                };
+                for (const auto& sm : kStdModes) {
+                    const uint64_t need = static_cast<uint64_t>(sm[0]) * static_cast<uint64_t>(sm[1]) * 4u;
+                    if (dev->vram_bytes != 0u && need > dev->vram_bytes) continue;
+                    fb::modes::ModeTiming t{};
+                    if (fb::modes::mode_dmt(sm[0], sm[1], 60u, false, t) ||
+                        fb::modes::mode_cvt(sm[0], sm[1], 60u, false, t)) {
+                        push_unique(from_timing(t));
+                    } else {
+                        abi::DrmModeInfo m{};
+                        m.width = sm[0]; m.height = sm[1]; m.refresh_hz = 60u;
+                        push_unique(m);
+                    }
+                }
+            }
+        }
+        bool found_cur = false;
+        for (abi::DrmModeInfo& m : modes) {
+            if (!found_cur && m.width == dev->width && m.height == dev->height) {
+                m.flags |= abi::kDrmModeFlagCurrent;
+                found_cur = true;
+            }
+        }
+        if (!found_cur && dev->width != 0u && dev->height != 0u) {
+            abi::DrmModeInfo cur{};
+            cur.width = dev->width; cur.height = dev->height; cur.refresh_hz = 60u;
+            cur.flags = abi::kDrmModeFlagCurrent | (modes.empty() ? abi::kDrmModeFlagPreferred : 0u);
+            (void)modes.push(cur);
+        }
+        const uint32_t total_count = static_cast<uint32_t>(modes.size());
+        const uint32_t total_bytes = total_count * static_cast<uint32_t>(sizeof(abi::DrmModeInfo));
+        resp.handle = total_count;
+        if (req.cs_shm_id == 0u) {
+            resp.status = 0;
+            resp.size   = total_bytes;
+        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
+            resp.status = abi::kErrPerm;
+        } else if (req.cs_shm_off > kFbShmMaxBytes) {
+            resp.status = abi::kErrInval;
+        } else if (char* cshm = map_client_shm(ring, req.cs_shm_id)) {
+            const uint32_t max_avail = static_cast<uint32_t>(kFbShmMaxBytes - req.cs_shm_off);
+            uint32_t cap = (req.cs_bytes != 0u && req.cs_bytes < max_avail) ? req.cs_bytes : max_avail;
+            const uint32_t ncopy = (total_bytes < cap) ? total_bytes : (cap - (cap % static_cast<uint32_t>(sizeof(abi::DrmModeInfo))));
+            auto* dst = reinterpret_cast<uint8_t*>(cshm + req.cs_shm_off);
+            const auto* src = reinterpret_cast<const uint8_t*>(modes.data());
+            for (uint32_t i = 0u; i < ncopy; ++i) dst[i] = src[i];
+            resp.status = 0;
+            resp.size   = ncopy;
+        } else {
+            resp.status = abi::kErrInval;
+        }
+    } else if (op == abi::DrmOp::kModeGetEdid) {
+        const uint32_t total = (dev->edid_data && dev->edid_len > 0u) ? static_cast<uint32_t>(dev->edid_len) : 0u;
+        if (req.cs_shm_id == 0u || total == 0u) {
+            resp.status = 0;
+            resp.size   = total;
+            resp.handle = 0u;
+        } else if (!client_can_use_shm(cctx, req.cs_shm_id)) {
+            resp.status = abi::kErrPerm;
+        } else if (req.cs_shm_off > kFbShmMaxBytes) {
+            resp.status = abi::kErrInval;
+        } else if (char* cshm = map_client_shm(ring, req.cs_shm_id)) {
+            const uint32_t max_avail = static_cast<uint32_t>(kFbShmMaxBytes - req.cs_shm_off);
+            const uint32_t cap = (req.cs_bytes != 0u && req.cs_bytes < max_avail) ? req.cs_bytes : max_avail;
+            const uint32_t ncopy = (total < cap) ? total : cap;
+            auto* dst = reinterpret_cast<uint8_t*>(cshm + req.cs_shm_off);
+            for (uint32_t i = 0u; i < ncopy; ++i) dst[i] = dev->edid_data[i];
+            resp.status = 0;
+            resp.size   = total;
+            resp.handle = ncopy;
+        } else {
+            resp.status = abi::kErrInval;
+        }
     }
     cctx.last_resp = resp;
 }
@@ -1625,15 +1744,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fb::FbDev* dev = fb::probe_fb(ring);
     g_dev = dev;
 
-    static constexpr char kCtlPath[]  = "/dev/fb0/ctl";
-    static constexpr char kDataPath[] = "/dev/fb0/data";
-    static constexpr char kDrmPath[]  = "/dev/dri/card0";
+    static constexpr char kCtlPath[]   = "/dev/fb0/ctl";
+    static constexpr char kDataPath[]  = "/dev/fb0/data";
+    static constexpr char kModesPath[] = "/dev/fb0/modes";
+    static constexpr char kEdidPath[]  = "/dev/fb0/edid";
+    static constexpr char kDrmPath[]   = "/dev/dri/card0";
 
     // Register ctl first so control writes drain ahead of data reads in kIpcRecvAny.
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100));
     const int32_t ep_data = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDataPath), sizeof(kDataPath) - 1, 0, 101));
+    const int32_t ep_modes = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kModesPath), sizeof(kModesPath) - 1, 0, 106));
+    const int32_t ep_edid = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kEdidPath), sizeof(kEdidPath) - 1, 0, 107));
     const int32_t ep_drm = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, 0, 102));
 
@@ -1715,6 +1840,87 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const size_t n = (p - off < msg.len) ? p - off : msg.len;
                 for (size_t i = 0; i < n; ++i) buf[i] = out[off + i];
                 if (n < msg.len) buf[n] = '\0';
+                reply_code = static_cast<int32_t>(n);
+            } else if (ep == ep_modes && buf) {
+                gpu::Vec<char> txt;
+                auto app_s = [&](const char* s) { while (*s) (void)txt.push(*s++); };
+                auto app_u = [&](uint32_t v) {
+                    char tmp[16]{}; size_t n = usr::append_uint(tmp, 0, v);
+                    for (size_t i = 0; i < n; ++i) (void)txt.push(tmp[i]);
+                };
+                if (dev) {
+                    gpu::Vec<abi::DrmModeInfo> modes;
+                    auto push_u = [&](const abi::DrmModeInfo& m) {
+                        for (const abi::DrmModeInfo& e : modes)
+                            if (e.width == m.width && e.height == m.height && e.refresh_hz == m.refresh_hz) return;
+                        (void)modes.push(m);
+                    };
+                    if (dev->hw_get_modes) {
+                        dev->hw_get_modes(dev, modes);
+                    } else {
+                        if (dev->edid_data && dev->edid_len >= 128u) {
+                            fb::modes::EdidInfo ei{};
+                            if (fb::modes::edid_parse(dev->edid_data, dev->edid_len, ei) && ei.valid) {
+                                for (const fb::modes::ModeTiming& t : ei.modes) {
+                                    abi::DrmModeInfo m{};
+                                    m.width = t.hdisplay; m.height = t.vdisplay;
+                                    m.refresh_hz = fb::modes::mode_refresh(t); m.clock_khz = t.clock;
+                                    if (t.preferred) m.flags |= abi::kDrmModeFlagPreferred;
+                                    push_u(m);
+                                }
+                            }
+                        }
+                        if (dev->hw_set_mode) {
+                            static constexpr uint32_t kStdModes[][2] = {
+                                {1920u, 1080u}, {1600u, 1200u}, {1280u, 1024u}, {1280u, 800u},
+                                {1280u, 720u},  {1024u, 768u},  {800u, 600u},   {640u, 480u},
+                            };
+                            for (const auto& sm : kStdModes) {
+                                const uint64_t need = static_cast<uint64_t>(sm[0]) * static_cast<uint64_t>(sm[1]) * 4u;
+                                if (dev->vram_bytes != 0u && need > dev->vram_bytes) continue;
+                                abi::DrmModeInfo m{};
+                                m.width = sm[0]; m.height = sm[1]; m.refresh_hz = 60u;
+                                push_u(m);
+                            }
+                        }
+                    }
+                    bool found_cur = false;
+                    for (abi::DrmModeInfo& m : modes) {
+                        if (!found_cur && m.width == dev->width && m.height == dev->height) {
+                            m.flags |= abi::kDrmModeFlagCurrent;
+                            found_cur = true;
+                        }
+                    }
+                    if (!found_cur && dev->width != 0u && dev->height != 0u) {
+                        abi::DrmModeInfo cur{};
+                        cur.width = dev->width; cur.height = dev->height; cur.refresh_hz = 60u;
+                        cur.flags = abi::kDrmModeFlagCurrent | (modes.empty() ? abi::kDrmModeFlagPreferred : 0u);
+                        (void)modes.push(cur);
+                    }
+                    for (const abi::DrmModeInfo& m : modes) {
+                        app_u(m.width); (void)txt.push('x'); app_u(m.height);
+                        (void)txt.push('@'); app_u(m.refresh_hz ? m.refresh_hz : 60u);
+                        if (m.flags & (abi::kDrmModeFlagPreferred | abi::kDrmModeFlagCurrent)) {
+                            app_s(" (");
+                            if (m.flags & abi::kDrmModeFlagPreferred) app_s("preferred");
+                            if ((m.flags & (abi::kDrmModeFlagPreferred | abi::kDrmModeFlagCurrent)) ==
+                                (abi::kDrmModeFlagPreferred | abi::kDrmModeFlagCurrent)) app_s(",");
+                            if (m.flags & abi::kDrmModeFlagCurrent) app_s("current");
+                            (void)txt.push(')');
+                        }
+                        (void)txt.push('\n');
+                    }
+                }
+                const size_t total = txt.size();
+                const size_t off = msg.file_offset < total ? static_cast<size_t>(msg.file_offset) : total;
+                const size_t n = (total - off < msg.len) ? (total - off) : msg.len;
+                for (size_t i = 0; i < n; ++i) buf[i] = txt[off + i];
+                reply_code = static_cast<int32_t>(n);
+            } else if (ep == ep_edid && buf) {
+                const size_t total = (dev && dev->edid_data) ? dev->edid_len : 0u;
+                const size_t off = msg.file_offset < total ? static_cast<size_t>(msg.file_offset) : total;
+                const size_t n = (total - off < msg.len) ? (total - off) : msg.len;
+                for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(dev->edid_data[off + i]);
                 reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_drm && buf) {
                 DrmClientCtx* cctx = get_drm_client(msg.client_id, msg.client_uid);

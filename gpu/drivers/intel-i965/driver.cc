@@ -2020,13 +2020,16 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Probe monitor EDID over I2C DDC (GPIOA CRT / GPIOB LVDS/DVI) and pick initial mode.
-    EdidModeInfo edid{};
+    static EdidModeInfo s_i965_edid{};
+    s_i965_edid = EdidModeInfo{};
     const bool got_edid = d.lvds_active
-        ? (i965_probe_edid_gpio(&d, kRegGpioB, &edid) || i965_probe_edid_gpio(&d, kRegGpioA, &edid))
-        : (i965_probe_edid_gpio(&d, kRegGpioA, &edid) || i965_probe_edid_gpio(&d, kRegGpioB, &edid));
+        ? (i965_probe_edid_gpio(&d, kRegGpioB, &s_i965_edid) || i965_probe_edid_gpio(&d, kRegGpioA, &s_i965_edid))
+        : (i965_probe_edid_gpio(&d, kRegGpioA, &s_i965_edid) || i965_probe_edid_gpio(&d, kRegGpioB, &s_i965_edid));
     uint32_t init_w = 1024u, init_h = 768u;
     if (got_edid) {
-        edid_pick_supported_mode(edid, &init_w, &init_h);
+        d.base.edid_data = s_i965_edid.raw;
+        d.base.edid_len  = sizeof(s_i965_edid.raw);
+        edid_pick_supported_mode(s_i965_edid, &init_w, &init_h);
     }
     if (!i965_hw_set_mode(&d.base, init_w, init_h, 32u)) {
         if ((init_w != 1024u || init_h != 768u) &&

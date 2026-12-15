@@ -141,6 +141,10 @@ void display_hook(Device& d) {
     FbDev& b = d.base;
     b.hw_set_mode = set_mode_hook;
     b.hw_set_scanout = set_scanout_hook;
+    if (d.disp && d.disp->active && d.disp->active->edid.valid && !d.disp->active->edid.raw.empty()) {
+        b.edid_data = d.disp->active->edid.raw.data();
+        b.edid_len  = d.disp->active->edid.raw.size();
+    }
     b.hw_cursor = true;
     b.hw_cursor_set = cursor_set_hook;
     b.hw_cursor_move = cursor_move_hook;

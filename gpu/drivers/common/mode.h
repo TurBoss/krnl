@@ -35,6 +35,7 @@ struct Est3Row {
 
 struct EdidInfo {
     gpu::Vec<ModeTiming> modes; // detailed timings first, the preferred one at index 0
+    gpu::Vec<uint8_t> raw;      // raw EDID bytes (128 * N)
     uint32_t max_clock = 0;     // kHz from the range limits descriptor, 0 if absent
     uint32_t min_vhz = 0, max_vhz = 0, min_hkhz = 0, max_hkhz = 0;
     uint8_t revision = 0;

@@ -21,6 +21,7 @@ constexpr uint16_t kVringDescFWrite = 2u;
 
 // VirtIO-GPU feature bits & commands (linux/virtio_gpu.h)
 constexpr uint32_t kVgpuFeatVirgl = 1u << 0;
+constexpr uint32_t kVgpuFeatEdid  = 1u << 1;
 
 constexpr uint32_t kVgpuCmdGetDisplayInfo       = 0x0100u;
 constexpr uint32_t kVgpuCmdResourceCreate2d     = 0x0101u;
@@ -29,6 +30,7 @@ constexpr uint32_t kVgpuCmdSetScanout           = 0x0103u;
 constexpr uint32_t kVgpuCmdResourceFlush        = 0x0104u;
 constexpr uint32_t kVgpuCmdTransferToHost2d     = 0x0105u;
 constexpr uint32_t kVgpuCmdResourceAttachBack   = 0x0106u;
+constexpr uint32_t kVgpuCmdGetEdid              = 0x010Au;
 constexpr uint32_t kVgpuCmdCtxCreate            = 0x0200u;
 constexpr uint32_t kVgpuCmdCtxAttachResource    = 0x0202u;
 constexpr uint32_t kVgpuCmdCtxDetachResource    = 0x0203u;
@@ -41,6 +43,7 @@ constexpr uint32_t kVgpuFmtB8G8R8A8Unorm2d      = 1u;
 
 constexpr uint32_t kVgpuRespOkNoData      = 0x1100u;
 constexpr uint32_t kVgpuRespOkDisplayInfo = 0x1101u;
+constexpr uint32_t kVgpuRespOkEdid        = 0x1104u;
 constexpr uint32_t kVgpuResFlagY0Top      = 1u << 0;
 
 // VirGL object types & commands (virgl_protocol.h / virgl_hw.h)
@@ -182,6 +185,17 @@ struct VgpuRespDisplayInfo {
     VgpuDisplayOne pmodes[16];
 };
 
+struct VgpuGetEdid {
+    VgpuCtrlHdr hdr;
+    uint32_t    scanout, padding;
+};
+
+struct VgpuRespEdid {
+    VgpuCtrlHdr hdr;
+    uint32_t    size, padding;
+    uint8_t     edid[1024];
+};
+
 struct VgpuSetScanout {
     VgpuCtrlHdr hdr;
     VgpuRect    r;
@@ -312,6 +326,8 @@ struct VirtioGpuDev {
     bool      blit_tmp_created = false;
     bool      res_attached[2]{};
     bool      res_dirty[2]{};
+    uint8_t   edid_buf[1024]{};
+    uint32_t  edid_len = 0u;
     uint32_t  cur_hot_x = 0, cur_hot_y = 0;
     uint32_t  next_res = virgl::kDynResStart;
     uint32_t  next_obj = virgl::kDynObjStart;
@@ -352,7 +368,8 @@ constexpr uint32_t kOffDesc  = 0x0000u;
 constexpr uint32_t kOffAvail = 0x0200u;
 constexpr uint32_t kOffUsed  = 0x0300u;
 constexpr uint32_t kOffResp  = 0x0400u;
-constexpr uint32_t kOffCmd   = 0x0800u;
+constexpr uint32_t kMaxRespBytes = 0x0800u; // 2 KiB (fits 1056-byte VgpuRespEdid)
+constexpr uint32_t kOffCmd   = 0x0C00u;
 constexpr uint32_t kMaxCmdBytes = 0x3800u; // 14 KiB
 
 constexpr uint32_t kOffReadback = kOffCmd + kMaxCmdBytes;
@@ -372,7 +389,7 @@ bool vgpu_drain_ctrlq(VirtioGpuDev* d) {
 }
 
 bool vgpu_send_cmd(VirtioGpuDev* d, const void* req, uint32_t req_len, void* resp, uint32_t resp_len) {
-    if (req_len > kMaxCmdBytes || resp_len > 0x400u) return false;
+    if (req_len > kMaxCmdBytes || resp_len > kMaxRespBytes) return false;
     if (!vgpu_drain_ctrlq(d)) return false;
     auto* cmd_dst = reinterpret_cast<uint8_t*>(d->dma_va + kOffCmd);
     const auto* req_src = reinterpret_cast<const uint8_t*>(req);
@@ -2312,7 +2329,8 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(d.cfg + 0x00, 0u); // device_feature_select = 0
     const uint32_t dev_f0 = r32(d.cfg + 0x04);
     if ((dev_f0 & kVgpuFeatVirgl) == 0u) return nullptr; // Require VirGL 3D
-    w32(d.cfg + 0x08, 0u); w32(d.cfg + 0x0C, kVgpuFeatVirgl);
+    const bool has_edid = (dev_f0 & kVgpuFeatEdid) != 0u;
+    w32(d.cfg + 0x08, 0u); w32(d.cfg + 0x0C, kVgpuFeatVirgl | (has_edid ? kVgpuFeatEdid : 0u));
     w32(d.cfg + 0x08, 1u); w32(d.cfg + 0x0C, 1u); // VIRTIO_F_VERSION_1
     w8(d.cfg + 0x14, 1u | 2u | 8u); // FEATURES_OK
     if ((r8(d.cfg + 0x14) & 8u) == 0u) return nullptr;
@@ -2382,6 +2400,23 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
+    // Query host EDID if VIRTIO_GPU_F_EDID was negotiated.
+    if (has_edid) {
+        VgpuGetEdid ereq{};
+        ereq.hdr.type = abi::cpu_to_le32(kVgpuCmdGetEdid);
+        ereq.scanout  = 0u;
+        VgpuRespEdid eresp{};
+        if (vgpu_send_cmd(&d, &ereq, sizeof(ereq), &eresp, sizeof(eresp)) &&
+            abi::le32_to_cpu(eresp.hdr.type) == kVgpuRespOkEdid) {
+            uint32_t esz = abi::le32_to_cpu(eresp.size);
+            if (esz > sizeof(d.edid_buf)) esz = sizeof(d.edid_buf);
+            if (esz >= 128u) {
+                for (uint32_t i = 0u; i < esz; ++i) d.edid_buf[i] = eresp.edid[i];
+                d.edid_len = esz;
+            }
+        }
+    }
+
     // Lazy-map a real backing buffer matching vram_bytes so software fallbacks cannot fault.
     const size_t fb_bytes = static_cast<size_t>(w) * 4u * h;
     constexpr size_t kVgpuVramTarget = (sizeof(uintptr_t) == 8) ? (64u * 1024u * 1024u) : (16u * 1024u * 1024u);
@@ -2440,6 +2475,10 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_create_shader   = vgpu_hw_create_shader;
     d.base.hw_bind_shader     = vgpu_hw_bind_shader;
     d.base.hw_set_mode        = vgpu_hw_set_mode;
+    if (d.edid_len >= 128u) {
+        d.base.edid_data      = d.edid_buf;
+        d.base.edid_len       = d.edid_len;
+    }
     d.base.hw_set_scanout     = vgpu_hw_set_scanout;
     d.base.hw_flush           = vgpu_hw_wait_idle;
     d.base.hw_wait_idle       = vgpu_hw_wait_idle;

@@ -18,6 +18,7 @@ struct EdidModeInfo {
     uint32_t dotclk_khz = 0;
     uint32_t h_blank = 0;
     uint32_t v_blank = 0;
+    uint8_t  raw[128]{};
 };
 
 inline bool edid_parse_block(const uint8_t edid[128], EdidModeInfo* out) {
@@ -34,6 +35,7 @@ inline bool edid_parse_block(const uint8_t edid[128], EdidModeInfo* out) {
     uint8_t sum = 0u;
     for (int i = 0; i < 128; ++i) sum = static_cast<uint8_t>(sum + edid[i]);
     if (sum != 0u) return false;
+    for (int i = 0; i < 128; ++i) out->raw[i] = edid[i];
 
     // Parse Detailed Timing Descriptor #1 (bytes 54..71) for preferred native resolution.
     const uint32_t pixclk_10khz = static_cast<uint32_t>(edid[54]) |

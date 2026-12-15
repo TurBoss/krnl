@@ -217,12 +217,16 @@ bool mode_cvt(uint32_t w, uint32_t h, uint32_t hz, bool reduced, ModeTiming& out
 bool edid_parse(const uint8_t* data, size_t len, EdidInfo& e) {
     static constexpr uint8_t kHdr[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
     e.modes.clear();
+    e.raw.clear();
     e.valid = e.digital = e.hdmi = e.has_range = e.cvt_std = false;
     e.max_clock = e.min_vhz = e.max_vhz = e.min_hkhz = e.max_hkhz = 0;
     if (!data || len < 128 || !block_ok(data)) return false;
     for (uint32_t i = 0; i < 8; ++i)
         if (data[i] != kHdr[i]) return false;
     if (data[18] != 1) return false;
+    if (e.raw.resize(len)) {
+        for (size_t i = 0; i < len; ++i) e.raw[i] = data[i];
+    }
     e.revision = data[19];
     e.digital = (data[20] & 0x80) != 0;
     // drm standard_timing_level(): EDID 1.4 with continuous frequency support generates CVT timings.

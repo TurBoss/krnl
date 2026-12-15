@@ -9,6 +9,7 @@
 #include "abi/pci.h"
 #include "common/ring_client.h"
 #include "core/pipe.h"
+#include "core/vec.h"
 
 extern "C" char __user_image_end[]; // provided by the user linker scripts
 
@@ -58,6 +59,11 @@ struct FbDev {
                              uint32_t fg_rgb, uint32_t bg_rgb,
                              const uint8_t* bits, size_t bits_len) = nullptr;
     bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
+    // Optional raw EDID bytes (128 * N) captured by the driver at probe time (driver-owned).
+    const uint8_t* edid_data = nullptr;
+    size_t         edid_len  = 0;
+    // Optional driver-specific mode list (appends to `out`; nullptr = gpu-srv synthesizes from EDID/VESA).
+    void (*hw_get_modes)(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) = nullptr;
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
     void (*hw_flush)(FbDev* self) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;

@@ -2787,9 +2787,12 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!mga_is_storm(&m)) {
         i2c::BitBang ddc;
         edid_ddc_init(ddc, &kMgaDdcOps, reinterpret_cast<void*>(m.mmio), "mga DDC");
-        EdidModeInfo edid{};
-        if (edid_read(ddc.ad, &edid)) {
-            edid_pick_supported_mode(edid, &pref_w, &pref_h);
+        static EdidModeInfo s_mga_edid{};
+        s_mga_edid = EdidModeInfo{};
+        if (edid_read(ddc.ad, &s_mga_edid)) {
+            m.base.edid_data = s_mga_edid.raw;
+            m.base.edid_len  = sizeof(s_mga_edid.raw);
+            edid_pick_supported_mode(s_mga_edid, &pref_w, &pref_h);
         }
     }
     if (!mga_hw_set_mode(&m.base, pref_w, pref_h, 32u)) return nullptr;

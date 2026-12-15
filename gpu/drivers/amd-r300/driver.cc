@@ -2645,6 +2645,8 @@ FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     uint32_t mode_w = 1024u, mode_h = 768u;
     if (d.edid.valid) {
+        d.base.edid_data = d.edid.raw;
+        d.base.edid_len  = sizeof(d.edid.raw);
         edid_pick_supported_mode(d.edid, &mode_w, &mode_h);
     }
     if (!r300_hw_set_mode(&d.base, mode_w, mode_h, 32u)) return nullptr;
