@@ -423,7 +423,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t rcr_hi = is_8168g_up
                           ? ((1u << 15) | (1u << 14) | (1u << 11)) // RX128_INT_EN | RX_MULTI_EN | RX_EARLY_OFF
                           : (7u << 13);                            // no RX FIFO threshold
-    w32(d.mmio, kRegRcr, 0x0Eu | (7u << 8) | rcr_hi);
+    w32(d.mmio, kRegRcr, (is_8168g_up ? 0x0Fu : 0x0Eu) | (7u << 8) | rcr_hi);
 
     // Wait up to 3s for gigabit PHY link-up (UEFI PXE shutdown can re-trigger autoneg).
     for (uint32_t i = 0; i < 300u; ++i) {

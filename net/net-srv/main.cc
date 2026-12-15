@@ -389,6 +389,8 @@ struct NetStack {
     bool    dhcp_leased  = false;
     uint32_t dhcp_u67_rx = 0;
     uint32_t dhcp_got_offer = 0;
+    uint32_t dhcp_ack_rx = 0;
+    uint32_t dhcp_u67_len = 0;
     uint8_t gw_mac[6]    = {0, 0, 0, 0, 0, 0};
     bool    gw_ready     = false;
 
@@ -838,14 +840,18 @@ struct NetStack {
                     uint32_t rlen = 0, tok = 0;
                     for (uint32_t rx_n = 0; rx_n < 256u && rx_pop(&f, &rlen, &tok); ++rx_n) {
                         bool matched = false;
-                        if (f && rlen >= 14 + 20 + 8 + 244 &&
-                            f[12] == 0x08 && f[13] == 0x00 && f[23] == 17) {
+                        if (want_type == 5u) ++dhcp_ack_rx;
+                        if (f && rlen >= 42u && f[12] == 0x08 && f[13] == 0x00 && f[23] == 17) {
                             const size_t ihl = static_cast<size_t>(f[14] & 0x0Fu) * 4u;
                             const size_t uoff = 14u + ihl;
-                            if (ihl >= 20u && uoff + 8u + 244u <= rlen) {
+                            if (ihl >= 20u && uoff + 8u <= rlen) {
                                 const uint16_t sport = static_cast<uint16_t>((f[uoff] << 8) | f[uoff + 1]);
                                 const uint16_t dport = static_cast<uint16_t>((f[uoff + 2] << 8) | f[uoff + 3]);
-                                if (sport == 67u && dport == 68u) ++dhcp_u67_rx;
+                                if (sport == 67u && dport == 68u) {
+                                    ++dhcp_u67_rx;
+                                    dhcp_u67_len = rlen;
+                                }
+                                if (uoff + 8u + 244u <= rlen) {
                                 const size_t boff = uoff + 8u;
                                 const uint32_t rx_xid = (static_cast<uint32_t>(f[boff + 4]) << 24) |
                                                         (static_cast<uint32_t>(f[boff + 5]) << 16) |
@@ -888,6 +894,7 @@ struct NetStack {
                                         }
                                         matched = true;
                                     }
+                                }
                                 }
                             }
                         }
@@ -2289,6 +2296,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             pos = usr::append_str(mac_str, pos, " cmd="); put_hex(dev.nic->diag_cmd);
             pos = usr::append_str(mac_str, pos, " u67="); pos = usr::append_uint(mac_str, pos, dev.dhcp_u67_rx);
             pos = usr::append_str(mac_str, pos, " off="); pos = usr::append_uint(mac_str, pos, dev.dhcp_got_offer);
+            pos = usr::append_str(mac_str, pos, " arx="); pos = usr::append_uint(mac_str, pos, dev.dhcp_ack_rx);
+            pos = usr::append_str(mac_str, pos, " ulen="); pos = usr::append_uint(mac_str, pos, dev.dhcp_u67_len);
         }
         mac_str[pos] = '\0';
         size_t ipos = 0;
