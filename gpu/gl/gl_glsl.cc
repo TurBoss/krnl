@@ -1695,7 +1695,8 @@ uint32_t ff_fog_code(const GlContext& g) {
 // incomplete texture
 uint32_t ff_tex_target(const GlContext& g, uint32_t unit) {
     const GlTexUnit& tu = g.tex_units[unit];
-    const uint32_t k = tu.tex_en[kTgt3D] ? kTgt3D : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
+    const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgt3D] ? kTgt3D : tu.tex_en[kTgt2D] ? kTgt2D
+                     : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
     const GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
     return t && t->pipe_handle != 0u && (t->pipe_defined & 1u) != 0u ? k : kTgtCount;
 }
@@ -1971,7 +1972,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     sb_add(vs, "}\n");
 
     // --- Fragment shader ---
-    static const char* const kDim[] = {"1D", "2D", "3D"};
+    static const char* const kDim[] = {"1D", "2D", "3D", "Cube"};
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         if (!fk.unit[u].mode) continue;
         sb_add(fs, "uniform sampler"), sb_add(fs, kDim[fk.unit[u].target]), sb_add(fs, " ff_tex");
@@ -1984,9 +1985,11 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         if (!fk.unit[u].mode) continue;
         const char n = static_cast<char>('0' + u);
-        // s, t and r divide by q (GL 2.1 section 3.8.7)
+        // s, t and r divide by q (GL 2.1 section 3.8.7); cube maps select by direction (s, t, r)
         sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, " = texture"), sb_add(fs, kDim[fk.unit[u].target]);
-        sb_add(fs, "Proj(ff_tex"), fs.push(n), sb_add(fs, ", gl_TexCoord["), fs.push(n), sb_add(fs, "]);\n");
+        const bool cube = fk.unit[u].target == kTgtCube;
+        sb_add(fs, cube ? "(ff_tex" : "Proj(ff_tex"), fs.push(n), sb_add(fs, ", gl_TexCoord["), fs.push(n);
+        sb_add(fs, cube ? "].stp);\n" : "]);\n");
     }
     for (uint32_t u = 0; u < kFfPipeUnits; ++u)
         if (fk.unit[u].mode) ff_tex_env(fs, fk, u);
@@ -2050,7 +2053,8 @@ ProgObj* ff_resolve_program() {
                 BuiltinRef b{i, 0, 0};
                 if (parse_builtin(un, b.kind, b.index)) p->builtins.push(b);
             } else if ((u.type == sl::GlType::kSampler1D || u.type == sl::GlType::kSampler2D ||
-                        u.type == sl::GlType::kSampler3D) && u.sampler < p->units.size()) {
+                        u.type == sl::GlType::kSampler3D || u.type == sl::GlType::kSamplerCube) &&
+                       u.sampler < p->units.size()) {
                 p->units[u.sampler] = un[0] == 'f' && un[6] >= '0' && un[6] <= '9' ? static_cast<uint32_t>(un[6] - '0') : 0u;
             } else if (u.offset != sl::kNoSlot && str_eq(un, cstr_len(un), "ff_alpha_ref")) {
                 alpha_off = u.offset * 4u;
