@@ -164,6 +164,8 @@ struct GlImmVert {
 struct GlTexUnit {
     bool        tex_en[kTgtCount];
     uint8_t     gen_en; // bits: GL_TEXTURE_GEN_S, T, R, Q, GL_TEXTURE_CUBE_MAP
+    GLenum      gen_mode[4];               // GL_TEXTURE_GEN_MODE of S, T, R, Q
+    float       gen_obj[4][4], gen_eye[4][4]; // GL_OBJECT_PLANE, GL_EYE_PLANE (eye space)
     uint32_t    bound[kTgtCount];
     GLenum      env_mode, combine_rgb, combine_alpha;
     float       rgb_scale;
@@ -310,6 +312,8 @@ struct SavedAttrib {
     // GL_TEXTURE_BIT
     uint32_t active_tex_unit;
     uint32_t bound_tex[kMaxTexUnits][kTgtCount];
+    GLenum gen_mode[kMaxTexUnits][4];
+    float gen_obj[kMaxTexUnits][4][4], gen_eye[kMaxTexUnits][4][4];
 };
 
 struct GlContext {

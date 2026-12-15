@@ -1144,6 +1144,9 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
         g.tex_units[u].tex_stack[0] = Mat4::identity();
         g.tex_units[u].va_uv_sz = 2;
         for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].bound[k] = kDefTex + k;
+        for (uint32_t c = 0; c < 4; ++c) g.tex_units[u].gen_mode[c] = GL_EYE_LINEAR;
+        g.tex_units[u].gen_obj[0][0] = g.tex_units[u].gen_eye[0][0] = 1.0f;
+        g.tex_units[u].gen_obj[1][1] = g.tex_units[u].gen_eye[1][1] = 1.0f;
     }
 
     // Default GL 1.1 lighting, material, and fog state
@@ -1652,6 +1655,7 @@ static void set_gl_cap(GLenum cap, bool en) {
         const int b = misc_cap_bit(cap, unit);
         if (b < 0) return set_err(GL_INVALID_ENUM);
         uint8_t& u = g.tex_units[g.active_tex_unit].gen_en;
+        flush_tris();
         if (unit) u = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
         else g.misc_caps = en ? g.misc_caps | uint64_t{1} << b : g.misc_caps & ~(uint64_t{1} << b);
     }
@@ -1846,6 +1850,11 @@ void glPushAttrib(GLbitfield mask) {
         for (uint32_t k = 0; k < kTgtCount; ++k)
             s.tex_en[u][k] = g.tex_units[u].tex_en[k], s.bound_tex[u][k] = g.tex_units[u].bound[k];
         s.gen_en[u] = g.tex_units[u].gen_en;
+        for (uint32_t c = 0; c < 4; ++c) {
+            s.gen_mode[u][c] = g.tex_units[u].gen_mode[c];
+            for (int i = 0; i < 4; ++i)
+                s.gen_obj[u][c][i] = g.tex_units[u].gen_obj[c][i], s.gen_eye[u][c][i] = g.tex_units[u].gen_eye[c][i];
+        }
     }
     s.cur_r = g.cur_r; s.cur_g = g.cur_g; s.cur_b = g.cur_b; s.cur_a = g.cur_a;
     s.cur_nx = g.cur_nx; s.cur_ny = g.cur_ny; s.cur_nz = g.cur_nz;
@@ -1978,6 +1987,12 @@ void glPopAttrib() {
         for (size_t u = 0; u < kMaxTexUnits; ++u)
             for (uint32_t k = 0; k < kTgtCount; ++k)
                 g.tex_units[u].tex_en[k] = s.tex_en[u][k], g.tex_units[u].bound[k] = s.bound_tex[u][k];
+        for (size_t u = 0; u < kMaxTexUnits; ++u)
+            for (uint32_t c = 0; c < 4; ++c) {
+                g.tex_units[u].gen_mode[c] = s.gen_mode[u][c];
+                for (int i = 0; i < 4; ++i)
+                    g.tex_units[u].gen_obj[c][i] = s.gen_obj[u][c][i], g.tex_units[u].gen_eye[c][i] = s.gen_eye[u][c][i];
+            }
     }
     g.state_dirty = true;
 }
@@ -2375,9 +2390,98 @@ void glGetPolygonStipple(GLubyte* mask) {
         }
     }
 }
-void glTexGeni(GLenum /*coord*/, GLenum /*pname*/, GLint /*param*/) {}
-void glTexGenf(GLenum /*coord*/, GLenum /*pname*/, GLfloat /*param*/) {}
-void glTexGenfv(GLenum /*coord*/, GLenum /*pname*/, const GLfloat* /*params*/) {}
+// Texture coordinate generation (GL 2.1 section 2.11.4); eye planes are stored times the inverse modelview
+static void tex_gen(GLenum coord, GLenum pname, const GLfloat* p) {
+    GlContext& g = ctx();
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (coord < GL_S || coord > GL_Q) return set_err(GL_INVALID_ENUM);
+    const uint32_t c = coord - GL_S;
+    GlTexUnit& tu = g.tex_units[g.active_tex_unit];
+    flush_tris();
+    if (pname == GL_TEXTURE_GEN_MODE) {
+        const GLenum m = static_cast<GLenum>(p[0]);
+        const bool ok = m == GL_OBJECT_LINEAR || m == GL_EYE_LINEAR || (m == GL_SPHERE_MAP && c < 2) ||
+                        ((m == GL_NORMAL_MAP || m == GL_REFLECTION_MAP) && c < 3);
+        if (!ok) return set_err(GL_INVALID_ENUM);
+        tu.gen_mode[c] = m;
+    } else if (pname == GL_OBJECT_PLANE) {
+        for (int i = 0; i < 4; ++i) tu.gen_obj[c][i] = p[i];
+    } else if (pname == GL_EYE_PLANE) {
+        const Mat4 inv = mat_inverse(g.mv_stack[g.mv_top]);
+        for (int col = 0; col < 4; ++col) {
+            float v = 0.0f;
+            for (int r = 0; r < 4; ++r) v += p[r] * inv.m[col * 4 + r];
+            tu.gen_eye[c][col] = v;
+        }
+    } else {
+        set_err(GL_INVALID_ENUM);
+    }
+}
+
+static bool tex_gen_scalar(GLenum pname) {
+    if (pname == GL_TEXTURE_GEN_MODE) return true;
+    set_err(GL_INVALID_ENUM);
+    return false;
+}
+
+void glTexGenf(GLenum coord, GLenum pname, GLfloat param) {
+    if (tex_gen_scalar(pname)) tex_gen(coord, pname, &param);
+}
+void glTexGeni(GLenum coord, GLenum pname, GLint param) { glTexGenf(coord, pname, static_cast<GLfloat>(param)); }
+void glTexGend(GLenum coord, GLenum pname, GLdouble param) { glTexGenf(coord, pname, static_cast<GLfloat>(param)); }
+void glTexGenfv(GLenum coord, GLenum pname, const GLfloat* params) {
+    if (params) tex_gen(coord, pname, params);
+}
+void glTexGeniv(GLenum coord, GLenum pname, const GLint* params) {
+    if (!params) return;
+    float v[4] = {static_cast<float>(params[0]), 0, 0, 0};
+    if (pname != GL_TEXTURE_GEN_MODE)
+        for (int i = 1; i < 4; ++i) v[i] = static_cast<float>(params[i]);
+    tex_gen(coord, pname, v);
+}
+void glTexGendv(GLenum coord, GLenum pname, const GLdouble* params) {
+    if (!params) return;
+    float v[4] = {static_cast<float>(params[0]), 0, 0, 0};
+    if (pname != GL_TEXTURE_GEN_MODE)
+        for (int i = 1; i < 4; ++i) v[i] = static_cast<float>(params[i]);
+    tex_gen(coord, pname, v);
+}
+
+// Values of glGetTexGen: the mode, or the four plane coefficients
+static bool get_tex_gen(GLenum coord, GLenum pname, float* out, uint32_t& n) {
+    const GlContext& g = ctx();
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION), false;
+    if (coord < GL_S || coord > GL_Q) return set_err(GL_INVALID_ENUM), false;
+    const GlTexUnit& tu = g.tex_units[g.active_tex_unit];
+    const uint32_t c = coord - GL_S;
+    if (pname == GL_TEXTURE_GEN_MODE) {
+        out[0] = static_cast<float>(tu.gen_mode[c]), n = 1;
+        return true;
+    }
+    if (pname != GL_OBJECT_PLANE && pname != GL_EYE_PLANE) return set_err(GL_INVALID_ENUM), false;
+    for (int i = 0; i < 4; ++i) out[i] = pname == GL_OBJECT_PLANE ? tu.gen_obj[c][i] : tu.gen_eye[c][i];
+    n = 4;
+    return true;
+}
+
+void glGetTexGenfv(GLenum coord, GLenum pname, GLfloat* params) {
+    float v[4];
+    uint32_t n = 0;
+    if (params && get_tex_gen(coord, pname, v, n))
+        for (uint32_t i = 0; i < n; ++i) params[i] = v[i];
+}
+void glGetTexGeniv(GLenum coord, GLenum pname, GLint* params) {
+    float v[4];
+    uint32_t n = 0;
+    if (params && get_tex_gen(coord, pname, v, n))
+        for (uint32_t i = 0; i < n; ++i) params[i] = static_cast<GLint>(v[i]);
+}
+void glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params) {
+    float v[4];
+    uint32_t n = 0;
+    if (params && get_tex_gen(coord, pname, v, n))
+        for (uint32_t i = 0; i < n; ++i) params[i] = v[i];
+}
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                       GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
     if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
@@ -4764,6 +4868,12 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glTexGeni),
         GL_PROC(glTexGenf),
         GL_PROC(glTexGenfv),
+        GL_PROC(glTexGend),
+        GL_PROC(glTexGeniv),
+        GL_PROC(glTexGendv),
+        GL_PROC(glGetTexGenfv),
+        GL_PROC(glGetTexGeniv),
+        GL_PROC(glGetTexGendv),
         GL_PROC(glTexImage1D),
         GL_PROC(glTexSubImage1D),
         GL_PROC(glCopyTexImage1D),
