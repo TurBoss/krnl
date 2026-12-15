@@ -1675,7 +1675,8 @@ void build_ff_sources(uint64_t key, Vec<char>& vs, Vec<char>& fs) {
     if (t1) sb_add(vs, "  gl_TexCoord[1] = gl_TextureMatrix[1] * gl_MultiTexCoord1;\n");
     const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u);
     if (need_ep) sb_add(vs, "  vec4 ep = gl_ModelViewMatrix * gl_Vertex;\n");
-    if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = abs(ep.z);\n");
+    // Signed eye z, abs() per fragment: a primitive crossing the eye plane must not interpolate |z| (GL 2.1 3.10)
+    if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = ep.z;\n");
     if (clip != 0u) sb_add(vs, "  gl_ClipVertex = ep;\n");
     if (!lit) {
         sb_add(vs, "  gl_FrontColor = gl_Color;\n");
@@ -1766,14 +1767,15 @@ void build_ff_sources(uint64_t key, Vec<char>& vs, Vec<char>& fs) {
         else if (af == 7u) cond = "c.a < ff_alpha_ref";  // GEQUAL
         sb_add(fs, "  if ("); sb_add(fs, cond); sb_add(fs, ") discard;\n");
     }
+    if (fm != 0u) sb_add(fs, "  float fc = abs(gl_FogFragCoord);\n");
     if (fm == 1u) {
-        sb_add(fs, "  float f = clamp((gl_Fog.end - gl_FogFragCoord) * gl_Fog.scale, 0.0, 1.0);\n");
+        sb_add(fs, "  float f = clamp((gl_Fog.end - fc) * gl_Fog.scale, 0.0, 1.0);\n");
         sb_add(fs, "  c.rgb = mix(gl_Fog.color.rgb, c.rgb, f);\n");
     } else if (fm == 2u) {
-        sb_add(fs, "  float f = clamp(exp(-gl_Fog.density * gl_FogFragCoord), 0.0, 1.0);\n");
+        sb_add(fs, "  float f = clamp(exp(-gl_Fog.density * fc), 0.0, 1.0);\n");
         sb_add(fs, "  c.rgb = mix(gl_Fog.color.rgb, c.rgb, f);\n");
     } else if (fm == 3u) {
-        sb_add(fs, "  float d = gl_Fog.density * gl_FogFragCoord;\n");
+        sb_add(fs, "  float d = gl_Fog.density * fc;\n");
         sb_add(fs, "  float f = clamp(exp(-d * d), 0.0, 1.0);\n");
         sb_add(fs, "  c.rgb = mix(gl_Fog.color.rgb, c.rgb, f);\n");
     }
