@@ -168,7 +168,8 @@ struct GlTexUnit {
     float       gen_obj[4][4], gen_eye[4][4]; // GL_OBJECT_PLANE, GL_EYE_PLANE (eye space)
     uint32_t    bound[kTgtCount];
     GLenum      env_mode, combine_rgb, combine_alpha;
-    float       rgb_scale;
+    GLenum      src_rgb[3], src_alpha[3], op_rgb[3], op_alpha[3]; // GL_COMBINE arguments (GL 2.1 table 3.24)
+    float       rgb_scale, alpha_scale;
     float       env_color[4];
     Mat4        tex_stack[kMatrixStackDepth];
     size_t      tex_top;
@@ -180,6 +181,17 @@ struct GlTexUnit {
     GLint       va_uv_sz;
     GLsizei     va_uv_stride;
 };
+
+// Texture environment defaults (GL 2.1 table 6.21)
+inline void init_tex_env(GlTexUnit& tu) {
+    tu.env_mode = tu.combine_rgb = tu.combine_alpha = GL_MODULATE;
+    tu.rgb_scale = tu.alpha_scale = 1.0f;
+    tu.src_rgb[0] = tu.src_alpha[0] = GL_TEXTURE;
+    tu.src_rgb[1] = tu.src_alpha[1] = GL_PREVIOUS;
+    tu.src_rgb[2] = tu.src_alpha[2] = GL_CONSTANT;
+    tu.op_rgb[0] = tu.op_rgb[1] = GL_SRC_COLOR, tu.op_rgb[2] = GL_SRC_ALPHA;
+    tu.op_alpha[0] = tu.op_alpha[1] = tu.op_alpha[2] = GL_SRC_ALPHA;
+}
 
 constexpr uint32_t kMaxListNesting = 64; // GL_MAX_LIST_NESTING
 

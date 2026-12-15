@@ -1137,10 +1137,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     for (float& c : g.raster_color) c = 1.0f;
     g.va_pos_sz = 3; g.va_col_sz = 3;
     for (size_t u = 0u; u < kMaxTexUnits; ++u) {
-        g.tex_units[u].env_mode = GL_MODULATE;
-        g.tex_units[u].combine_rgb = GL_MODULATE;
-        g.tex_units[u].combine_alpha = GL_MODULATE;
-        g.tex_units[u].rgb_scale = 1.0f;
+        init_tex_env(g.tex_units[u]);
         g.tex_units[u].tex_stack[0] = Mat4::identity();
         g.tex_units[u].va_uv_sz = 2;
         for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].bound[k] = kDefTex + k;
@@ -2745,8 +2742,15 @@ void glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
     case GL_COMBINE_RGB:       *params = static_cast<float>(tu.combine_rgb); break;
     case GL_COMBINE_ALPHA:     *params = static_cast<float>(tu.combine_alpha); break;
     case GL_RGB_SCALE:         *params = tu.rgb_scale; break;
+    case GL_ALPHA_SCALE:       *params = tu.alpha_scale; break;
     case GL_TEXTURE_ENV_COLOR: for (int i = 0; i < 4; ++i) params[i] = tu.env_color[i]; break;
-    default:                   set_err(GL_INVALID_ENUM); break;
+    default:
+        if (pname >= GL_SOURCE0_RGB && pname <= GL_SOURCE2_RGB) *params = float(tu.src_rgb[pname - GL_SOURCE0_RGB]);
+        else if (pname >= GL_SOURCE0_ALPHA && pname <= GL_SOURCE2_ALPHA) *params = float(tu.src_alpha[pname - GL_SOURCE0_ALPHA]);
+        else if (pname >= GL_OPERAND0_RGB && pname <= GL_OPERAND2_RGB) *params = float(tu.op_rgb[pname - GL_OPERAND0_RGB]);
+        else if (pname >= GL_OPERAND0_ALPHA && pname <= GL_OPERAND2_ALPHA) *params = float(tu.op_alpha[pname - GL_OPERAND0_ALPHA]);
+        else set_err(GL_INVALID_ENUM);
+        break;
     }
 }
 
@@ -3245,17 +3249,26 @@ void glTexEnvi(GLenum target, GLenum pname, GLint param) {
     if (target != GL_TEXTURE_ENV) return;
     flush_tris();
     GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
-    if (pname == GL_TEXTURE_ENV_MODE)   tu.env_mode = static_cast<GLenum>(param);
-    else if (pname == GL_COMBINE_RGB)   tu.combine_rgb = static_cast<GLenum>(param);
-    else if (pname == GL_COMBINE_ALPHA) tu.combine_alpha = static_cast<GLenum>(param);
-    else if (pname == GL_RGB_SCALE)     tu.rgb_scale = static_cast<float>(param);
+    const GLenum e = static_cast<GLenum>(param);
+    if (pname == GL_TEXTURE_ENV_MODE)   tu.env_mode = e;
+    else if (pname == GL_COMBINE_RGB)   tu.combine_rgb = e;
+    else if (pname == GL_COMBINE_ALPHA) tu.combine_alpha = e;
+    else if (pname == GL_RGB_SCALE || pname == GL_ALPHA_SCALE) return glTexEnvf(target, pname, static_cast<float>(param));
+    else if (pname >= GL_SOURCE0_RGB && pname <= GL_SOURCE2_RGB) tu.src_rgb[pname - GL_SOURCE0_RGB] = e;
+    else if (pname >= GL_SOURCE0_ALPHA && pname <= GL_SOURCE2_ALPHA) tu.src_alpha[pname - GL_SOURCE0_ALPHA] = e;
+    else if (pname >= GL_OPERAND0_RGB && pname <= GL_OPERAND2_RGB) tu.op_rgb[pname - GL_OPERAND0_RGB] = e;
+    else if (pname >= GL_OPERAND0_ALPHA && pname <= GL_OPERAND2_ALPHA) tu.op_alpha[pname - GL_OPERAND0_ALPHA] = e;
+    else return set_err(GL_INVALID_ENUM);
     ctx().state_dirty = true;
 }
 
 void glTexEnvf(GLenum target, GLenum pname, GLfloat param) {
-    if (target == GL_TEXTURE_ENV && pname == GL_RGB_SCALE) {
+    if (target == GL_TEXTURE_ENV && (pname == GL_RGB_SCALE || pname == GL_ALPHA_SCALE)) {
+        // Scales are 1, 2 or 4 (GL 2.1 section 3.8.13)
+        if (param != 1.0f && param != 2.0f && param != 4.0f) return set_err(GL_INVALID_VALUE);
         flush_tris();
-        ctx().tex_units[ctx().active_tex_unit].rgb_scale = param;
+        GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
+        (pname == GL_RGB_SCALE ? tu.rgb_scale : tu.alpha_scale) = param;
         ctx().state_dirty = true;
         return;
     }
@@ -3264,8 +3277,12 @@ void glTexEnvf(GLenum target, GLenum pname, GLfloat param) {
 
 void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
     if (target == GL_TEXTURE_ENV && pname == GL_TEXTURE_ENV_COLOR && params) {
+        flush_tris();
         GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
-        for (int i = 0; i < 4; ++i) tu.env_color[i] = params[i];
+        for (int i = 0; i < 4; ++i) tu.env_color[i] = params[i] < 0.0f ? 0.0f : params[i] > 1.0f ? 1.0f : params[i];
+        ctx().state_dirty = true;
+    } else if (params) {
+        glTexEnvf(target, pname, params[0]);
     }
 }
 
