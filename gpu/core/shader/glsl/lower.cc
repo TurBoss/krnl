@@ -437,6 +437,18 @@ struct Lower {
         }
         v.t = sh.members[st.first + mi].type;
     }
+    // Out and inout arguments are lvalues evaluated once, before the call (GLSL 1.20 section 6.1.1):
+    // dynamic indices are copied so the callee changing the index variable does not move the copy-out.
+    Val pinned(Val v) {
+        auto copy_index = [&](uint32_t reg, uint8_t c) {
+            const Val r = tmp(mk(Base::kInt));
+            emit(Op::kMov, dst(r, 0, 1), src(Val{.t = mk(Base::kInt), .file = File::kTemp, .swz = swz_rep(c), .index = reg}));
+            return r.index;
+        };
+        if (v.rel != kNoRel) v.rel = copy_index(v.rel, v.rel_comp), v.rel_comp = 0;
+        if (v.dyn != kNone) v.dyn = copy_index(v.dyn, 0);
+        return v;
+    }
     Val ref(uint32_t id) {
         const Node n = sh.nodes[id];
         switch (n.kind) {
@@ -1013,7 +1025,7 @@ Val Lower::call(const Node& n) {
         const uint32_t ps = sh.lists[fn.params + i];
         const Qual q = sh.syms[ps].qual;
         const uint32_t an = list_at(sh, n, i);
-        av.push(q == Qual::kOut || q == Qual::kInout ? ref(an) : expr(an));
+        av.push(q == Qual::kOut || q == Qual::kInout ? pinned(ref(an)) : expr(an));
     }
     for (uint32_t i = 0; i < n.c; ++i) {
         const uint32_t ps = sh.lists[fn.params + i];
