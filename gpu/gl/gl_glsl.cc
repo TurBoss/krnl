@@ -771,6 +771,11 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
     GlContext& g = ctx();
     set4(cur, 0.0f, 0.0f, 0.0f, 1.0f);
     if (builtin) {
+        // Generic attribute 0 aliases gl_Vertex and takes precedence over the vertex array (GL 2.1 section 2.7)
+        if (loc == 0 && arrays && g.attribs[0].enabled) {
+            const GlContext::GlAttrib& a = g.attribs[0];
+            return make_src(a.ptr, a.vbo, a.size, a.type, a.normalized, a.stride, s);
+        }
         if (loc == 0 && arrays && g.va_pos_en)
             return make_src(g.va_pos_ptr, g.va_pos_vbo, g.va_pos_sz, g.va_pos_type, false, g.va_pos_stride, s);
         if (loc == 2) {
