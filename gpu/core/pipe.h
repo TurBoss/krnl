@@ -90,6 +90,8 @@ struct Blend {
     abi::PipeBlendFactor src_a = abi::PipeBlendFactor::kOne, dst_a = abi::PipeBlendFactor::kZero;
     abi::PipeBlendEq eq_a = abi::PipeBlendEq::kAdd;
     uint8_t color_mask = 0xf;
+    bool logic = false; // kPipeSetLogicOp, the same for every target
+    abi::PipeLogicOp logic_op = abi::PipeLogicOp::kCopy;
 };
 
 struct Stencil {

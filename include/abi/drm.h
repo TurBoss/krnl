@@ -239,6 +239,7 @@ enum class GpuCmdOp : uint16_t {
     kPipeBlitRegion     = 0x021A, // [hdr, dst_handle, dst_level, dst_layer, src_handle, src_level, src_layer, dx0, dy0,
                                   //  dx1, dy1, sx0, sy0, sx1, sy1 (i32, reversed edges mirror), clip x, y, w, h,
                                   //  mask (kPipeBlit*), filter] glBlitFramebuffer semantics, see pipe::Blit
+    kPipeSetLogicOp     = 0x021B, // [hdr, enable, op (PipeLogicOp)] replaces blending on normalized/integer targets
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -311,6 +312,11 @@ enum class PipeBlendFactor : uint32_t {
 enum class PipeBlendEq : uint32_t { kAdd, kSubtract, kReverseSubtract, kMin, kMax };
 enum class PipeCull : uint32_t { kNone, kFront, kBack, kFrontAndBack };
 enum class PipePolyMode : uint32_t { kFill, kLine, kPoint };
+// GL order (GL_CLEAR + n): s = fragment, d = framebuffer bits
+enum class PipeLogicOp : uint32_t {
+    kClear, kAnd, kAndReverse, kCopy, kAndInverted, kNoop, kXor, kOr, kNor, kEquiv, kInvert, kOrReverse, kCopyInverted,
+    kOrInverted, kNand, kSet,
+};
 enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge };
 enum class PipeFilter : uint32_t { kNearest, kLinear };
 enum class PipeMipFilter : uint32_t { kNone, kNearest, kLinear };
