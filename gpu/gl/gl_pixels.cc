@@ -117,6 +117,13 @@ bool px_valid(GLenum format, GLenum type) {
     return type_bytes(type) != 0;
 }
 
+// Unknown formats or types are GL_INVALID_ENUM, packed types whose component count the format does not
+// match GL_INVALID_OPERATION (GL 2.1 section 3.6.4).
+GLenum px_error(GLenum format, GLenum type) {
+    if (!format_comps(format) || (!packed(type) && !type_bytes(type))) return GL_INVALID_ENUM;
+    return px_valid(format, type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
+}
+
 size_t px_bytes(GLenum format, GLenum type) {
     if (const Packed* pk = packed(type)) return pk->bytes;
     return static_cast<size_t>(format_comps(format)) * type_bytes(type);

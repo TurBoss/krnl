@@ -101,6 +101,17 @@ inline uint32_t tex_tgt(GLenum target) {
     return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D : kTgtCount;
 }
 
+inline uint32_t proxy_tgt(GLenum target) {
+    return target == GL_PROXY_TEXTURE_1D ? kTgt1D : target == GL_PROXY_TEXTURE_2D ? kTgt2D
+         : target == GL_PROXY_TEXTURE_3D ? kTgt3D : kTgtCount;
+}
+
+// Last image specified on a proxy target, all zero when it did not fit (GL 2.1 section 3.8.1)
+struct GlProxy {
+    uint32_t level, width, height, depth;
+    GLenum   ifmt, base;
+};
+
 struct GlTexture {
     bool     allocated;
     GLenum   target; // set by the first bind
@@ -350,6 +361,7 @@ struct GlContext {
     float     vp_gl_y;           // viewport and scissor in GL window coordinates (origin bottom-left)
     int32_t   sc_gl[4];
     GlTexUnit tex_units[kMaxTexUnits];
+    GlProxy   proxy[kTgtCount];
     DynArray<SavedAttrib> attrib_stack;
 
     // Lighting, material & fog
@@ -532,6 +544,8 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
 void glsl_tex_delete(GlTexture& t);
 void tex_pipe_refresh(GlTexture& t);
 void tex_gen_mips(GlTexture& t);
+bool tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                    GLsizei depth, GLint border, GLenum format, GLenum type);
 void tex_image_12(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const void* pixels);
 void copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
@@ -567,6 +581,7 @@ void glsl_vertex_attrib(GLuint index);
 bool glsl_get_integer(GLenum pname, GLint* params);
 // Pixel unpacking (gl_pixels.cc)
 bool px_valid(GLenum format, GLenum type);
+GLenum px_error(GLenum format, GLenum type);
 size_t px_bytes(GLenum format, GLenum type);
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
 void px_pack(GLenum format, GLenum type, const float v[4], void* dst);

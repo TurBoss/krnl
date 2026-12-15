@@ -965,6 +965,7 @@ void   glPixelZoom(GLfloat xfactor, GLfloat yfactor);
 void   glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                         GLint x, GLint y, GLsizei width, GLsizei height, GLint border);
 void   glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* params);
+void   glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat* params);
 void   glPixelStoref(GLenum pname, GLfloat param);
 void   glGetQueryiv(GLenum target, GLenum pname, GLint* params);
 void   glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLuint mask);
