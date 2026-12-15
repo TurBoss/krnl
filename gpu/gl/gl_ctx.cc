@@ -1214,8 +1214,9 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
             g.double_buf = false;
         }
     }
-    // Hardware without 16-bit depth gets a Z24S8 depth buffer so depth-tested draws stay on the GPU.
-    const bool z24 = (g.caps & abi::kDrmCapDepth24) != 0u;
+    // Z24S8 for hardware without 16-bit depth, and for pipe drivers, whose visual reports 24 depth and 8 stencil bits
+    constexpr uint32_t kPipeStencil = abi::kDrmCapPipe | abi::kDrmCapStencil;
+    const bool z24 = (g.caps & abi::kDrmCapDepth24) != 0u || (g.caps & kPipeStencil) == kPipeStencil;
     abi::DrmReq zgc{};
     zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     zgc.flags = abi::kGemFlagVram | (z24 ? abi::kGemFlagDepth24S8 : abi::kGemFlagDepth);
@@ -1480,10 +1481,10 @@ void glClear(GLbitfield mask) {
     if (dl_record(DlOp{DlOpKind::kClear, mask, {}})) return;
     if (!g.ready || !fb_draw_ok()) return;
     flush_tris();
-    if (!g.color_mask_all) mask &= ~static_cast<GLbitfield>(GL_COLOR_BUFFER_BIT);
-    // Framebuffer objects clear through the pipe (own depth/stencil, alpha-less formats)
-    if (g.bound_fbo && glsl_clear(mask, true)) return;
     if ((mask & GL_STENCIL_BUFFER_BIT) != 0u && !g.bound_fbo) ensure_z24s8();
+    // Framebuffer objects always clear through the pipe, windows when it has to honour a scissor or write masks
+    if (glsl_clear(mask, g.bound_fbo != 0u)) return;
+    if (!g.color_mask_all) mask &= ~static_cast<GLbitfield>(GL_COLOR_BUFFER_BIT);
     const uint32_t zbo = active_zs_bo(g);
     const bool has_d = zbo != 0u && active_has_depth(g), has_s = zbo != 0u && active_zs_24s8(g) && active_has_stencil(g);
     if (g.scissor_en) {
@@ -1530,7 +1531,6 @@ void glClear(GLbitfield mask) {
         }
         return;
     }
-    if (glsl_clear(mask, false)) return;
     if ((mask & GL_COLOR_BUFFER_BIT) != 0u) {
         cs_reserve(12u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
