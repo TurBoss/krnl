@@ -1067,6 +1067,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.poly_mode_back = GL_FILL;
     g.blend_eq = GL_FUNC_ADD;
     g.blend_eq_alpha = GL_FUNC_ADD;
+    g.blend_src_rgb = g.blend_src_a = GL_ONE, g.blend_dst_rgb = g.blend_dst_a = GL_ZERO;
     g.color_ctrl = GL_SINGLE_COLOR;
     g.color_mat_mode = GL_AMBIENT_AND_DIFFUSE;
     g.draw_buffer = double_buffer ? GL_BACK : GL_FRONT;
