@@ -671,6 +671,7 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
 void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false);
 GLenum base_internal_format(GLint internalformat);
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
+void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, bool ff, uint32_t* out);
 uint32_t px_index(GLenum type, const void* src);
 void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store);
 
