@@ -626,7 +626,7 @@ PYEOF
         '\[glgears\] verify=PASS frames=3' \
         '\[glgears\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 zbuf=1 .*stress=4' \
         '\[glgears\] done rendered=2 .*submissions/frame=[1-9][0-9]*\.' \
-        '\[vkdemo\] drv=virtio-virgl [0-9]+x[0-9]+ hw3d=1 spirv=OK tgsi_len=[1-9][0-9]*' \
+        '\[vkdemo\] dev=krnl virtio-virgl [0-9]+x[0-9]+ hw3d=1 spirv=OK pipelines=3' \
         '\[vkdemo\] done rendered=2' \
         'VIRGL_UNIQUE_COLORS=[1-9][0-9]{2,}'
     do

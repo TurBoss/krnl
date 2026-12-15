@@ -1447,19 +1447,27 @@ $(USER_DIR)/glsuite.elf: user/glsuite/main.cc include/GL/gl.h $(USER_GL_LIB) $(L
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/main.cc -o $(USER_DIR)/glsuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glsuite.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/vk_core.o: gpu/vk/vk_core.cc gpu/vk/vulkan.h gpu/core/shader/spirv.h gpu/core/shader/ir.h gpu/core/mem.h gpu/core/vec.h include/abi/drm.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
+USER_VK_LIB  := build/$(ARCH)/libvk.a
+VK_OBJS      := $(patsubst %,$(USER_DIR)/vk_%.o,cmd device drm exec format object proc wsi)
+VK_HDRS      := include/vulkan/vulkan.h include/vulkan/vulkan_core.h include/vulkan/vk_platform.h
+
+$(VK_OBJS): $(USER_DIR)/vk_%.o: gpu/vk/vk_%.cc gpu/vk/vk_int.h gpu/vk/vk_cmd.h $(VK_HDRS) $(GPU_CORE_HDRS) include/abi/drm.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/vkdemo.elf: user/vkdemo/main.cc gpu/vk/vulkan.h $(USER_DIR)/vk_core.o $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_sw_tnl.o user/common/math.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_VK_LIB): $(VK_OBJS) $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_sw_tnl.o
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/vkdemo/main.cc -o $(USER_DIR)/vkdemo.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vkdemo.o $(USER_DIR)/vk_core.o $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_sw_tnl.o $(USER_LIB)
+	$(AR) rcs $@ $^
 
-$(USER_DIR)/vksuite.elf: user/vksuite/main.cc gpu/vk/vulkan.h $(USER_DIR)/vk_core.o $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_sw_tnl.o $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/vkdemo.elf: user/vkdemo/main.cc $(VK_HDRS) $(USER_VK_LIB) user/common/math.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -Iinclude/libc -c user/vksuite/main.cc -o $(USER_DIR)/vksuite.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vksuite.o $(USER_DIR)/vk_core.o $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_sw_tnl.o $(LIBC_LIB) $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Igpu -c user/vkdemo/main.cc -o $(USER_DIR)/vkdemo.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vkdemo.o $(USER_VK_LIB) $(USER_LIB)
+
+$(USER_DIR)/vksuite.elf: user/vksuite/main.cc user/vksuite/shaders.h $(VK_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Iuser/vksuite -c user/vksuite/main.cc -o $(USER_DIR)/vksuite.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vksuite.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(USER_ELFS) assets/font8x16.psf assets/font8x8.psf
 	@mkdir -p $(dir $@)

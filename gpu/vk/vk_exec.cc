@@ -1,0 +1,1003 @@
+// libvk queue execution: recorded commands translated to the gpu::pipe command stream
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "vk/vk_cmd.h"
+#include "abi/endian.h"
+
+using abi::GpuCmdOp;
+using namespace vki;
+
+namespace vki {
+
+namespace {
+
+constexpr size_t kChunk = 32u * 1024u; // payload bytes per kBufWrite / kPipeShaderCreate
+
+size_t cs_cap() {
+    uint32_t id;
+    size_t bytes;
+    drm_shm(id, bytes);
+    return bytes - sizeof(abi::DrmReq);
+}
+
+} // namespace
+
+bool cs_flush(VkDevice_T& d) {
+    Vec<uint32_t>& w = d.cs.words;
+    if (w.empty()) return true;
+    uint32_t id;
+    size_t bytes;
+    uint8_t* shm = drm_shm(id, bytes);
+    uint8_t* dst = shm + sizeof(abi::DrmReq);
+    for (size_t i = 0; i < w.size(); ++i) abi::wr_le32(dst + i * 4u, w[i]);
+    abi::DrmReq req{};
+    req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
+    req.cs_shm_id = id, req.cs_shm_off = sizeof(abi::DrmReq), req.cs_bytes = static_cast<uint32_t>(w.size() * 4u);
+    w.clear();
+    if (!drm_call(req, nullptr)) {
+        ++d.cs.errors;
+        return false;
+    }
+    return true;
+}
+
+void cs_words(VkDevice_T& d, const uint32_t* w, size_t n) {
+    if ((d.cs.words.size() + n) * 4u > cs_cap()) cs_flush(d);
+    d.cs.words.append(w, n);
+}
+
+void cs_data(VkDevice_T& d, GpuCmdOp op, const uint32_t* args, size_t nargs, const void* data, size_t bytes) {
+    const size_t dw = (bytes + 3u) / 4u, total = 1u + nargs + dw;
+    if ((d.cs.words.size() + total) * 4u > cs_cap()) cs_flush(d);
+    Vec<uint32_t>& w = d.cs.words;
+    const size_t pos = w.size();
+    if (!w.resize(pos + total)) return;
+    w[pos] = abi::gpu_cmd_hdr(op, static_cast<uint16_t>(total));
+    for (size_t i = 0; i < nargs; ++i) w[pos + 1 + i] = args[i];
+    w[pos + total - 1] = 0;
+    if (bytes) __builtin_memcpy(&w[pos + 1 + nargs], data, bytes);
+}
+
+uint32_t gem_create(abi::DrmReq& r) {
+    r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+    abi::DrmResp resp{};
+    return drm_call(r, &resp) ? resp.handle : 0u;
+}
+
+void gem_close(VkDevice_T& d, uint32_t h) {
+    if (!h) return;
+    cs_flush(d);
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);
+    r.handle = h;
+    drm_call(r, nullptr);
+}
+
+bool buf_read(VkDevice_T& d, uint32_t gem, uint64_t off, void* dst, uint64_t bytes) {
+    cs_flush(d);
+    uint32_t id;
+    size_t shm_bytes;
+    uint8_t* shm = drm_shm(id, shm_bytes);
+    const uint64_t cap = shm_bytes - sizeof(abi::DrmReq);
+    for (uint64_t pos = 0; pos < bytes;) {
+        const uint64_t n = bytes - pos < cap ? bytes - pos : cap;
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead);
+        r.handle = gem, r.x = static_cast<uint32_t>(off + pos), r.width = static_cast<uint32_t>(n);
+        r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
+        if (!drm_call(r, nullptr)) return false;
+        __builtin_memcpy(static_cast<uint8_t*>(dst) + pos, shm + sizeof(abi::DrmReq), static_cast<size_t>(n));
+        pos += n;
+    }
+    return true;
+}
+
+bool mem_gem(VkDevice_T& d, Memory& m) {
+    if (!m.gem) {
+        abi::DrmReq r{};
+        r.flags = abi::kGemFlagBuffer;
+        r.width = static_cast<uint32_t>(m.size);
+        m.gem = gem_create(r);
+        if (!m.gem) return false;
+        if (m.shadow) m.host_dirty = true;
+    }
+    // host-visible memory: the host may have written while mapped
+    if (m.shadow && (m.host_dirty || m.mapped) && m.upload_epoch != d.epoch) {
+        for (uint64_t off = 0; off < m.size; off += kChunk) {
+            const uint64_t n = m.size - off < kChunk ? m.size - off : kChunk;
+            const uint32_t a[3] = {m.gem, static_cast<uint32_t>(off), static_cast<uint32_t>(n)};
+            cs_data(d, GpuCmdOp::kBufWrite, a, 3, m.shadow + off, static_cast<size_t>(n));
+        }
+        m.host_dirty = false;
+        m.upload_epoch = d.epoch;
+    }
+    return true;
+}
+
+void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes) {
+    if (!m.shadow || !bytes) return;
+    if (m.gpu_hi == 0) d.gpu_written.push(&m);
+    if (off < m.gpu_lo) m.gpu_lo = off;
+    if (off + bytes > m.gpu_hi) m.gpu_hi = off + bytes;
+}
+
+uint32_t upload_shader(VkDevice_T& d, const gpu::shader::Module& mod) {
+    static uint32_t next_id = 1; // shader ids are per process (one gpu-srv client)
+    Vec<uint8_t> wire;
+    if (!gpu::shader::serialize(mod, wire) || wire.empty()) return 0;
+    const uint32_t id = next_id++;
+    if (wire.size() <= kChunk) {
+        const uint32_t a[2] = {id, static_cast<uint32_t>(wire.size())};
+        cs_data(d, GpuCmdOp::kPipeShaderCreate, a, 2, wire.data(), wire.size());
+        return id;
+    }
+    abi::DrmReq r{};
+    r.flags = abi::kGemFlagBuffer;
+    r.width = static_cast<uint32_t>(wire.size());
+    const uint32_t bo = gem_create(r);
+    if (!bo) return 0;
+    for (size_t off = 0; off < wire.size(); off += kChunk) {
+        const size_t n = wire.size() - off < kChunk ? wire.size() - off : kChunk;
+        const uint32_t a[3] = {bo, static_cast<uint32_t>(off), static_cast<uint32_t>(n)};
+        cs_data(d, GpuCmdOp::kBufWrite, a, 3, wire.data() + off, n);
+    }
+    const uint32_t w[5] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeShaderCreateBo, 5), id, bo, 0, static_cast<uint32_t>(wire.size())};
+    cs_words(d, w, 5);
+    gem_close(d, bo);
+    return id;
+}
+
+void shader_destroy(VkDevice_T& d, uint32_t id) {
+    if (!id) return;
+    const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeShaderDestroy, 2), id};
+    cs_words(d, w, 2);
+}
+
+void submit_done(VkDevice_T& d) {
+    cs_flush(d);
+    for (Memory* m : d.gpu_written) {
+        buf_read(d, m->gem, m->gpu_lo, m->shadow + m->gpu_lo, m->gpu_hi - m->gpu_lo);
+        m->gpu_lo = ~uint64_t{0}, m->gpu_hi = 0;
+    }
+    d.gpu_written.clear();
+    for (uint32_t h : d.tex_temp) gem_close(d, h);
+    d.tex_temp.clear();
+    ++d.epoch;
+}
+
+} // namespace vki
+
+namespace {
+
+abi::PipeTexTarget view_target(VkImageViewType t) {
+    using abi::PipeTexTarget;
+    switch (t) {
+    case VK_IMAGE_VIEW_TYPE_1D: return PipeTexTarget::k1D;
+    case VK_IMAGE_VIEW_TYPE_3D: return PipeTexTarget::k3D;
+    case VK_IMAGE_VIEW_TYPE_CUBE: return PipeTexTarget::kCube;
+    case VK_IMAGE_VIEW_TYPE_1D_ARRAY: return PipeTexTarget::k1DArray;
+    case VK_IMAGE_VIEW_TYPE_2D_ARRAY: return PipeTexTarget::k2DArray;
+    case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: return PipeTexTarget::kCubeArray;
+    default: return PipeTexTarget::k2D;
+    }
+}
+
+uint32_t mip(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1u; }
+
+// Bytes per texel (or block) of the aspect a buffer copy transfers.
+uint32_t aspect_bytes(const FormatInfo& fi, VkImageAspectFlags a) {
+    if (a == VK_IMAGE_ASPECT_STENCIL_BIT) return 1;
+    return fi.bytes;
+}
+
+uint32_t aspect_flags(const FormatInfo& fi, VkImageAspectFlags a) {
+    if ((fi.aspects & kAspStencil) || fi.pipe == abi::PipeFmt::kZ24UnormS8Uint) {
+        if (a == VK_IMAGE_ASPECT_DEPTH_BIT) return abi::kPipeCopyDepth;
+        if (a == VK_IMAGE_ASPECT_STENCIL_BIT) return abi::kPipeCopyStencil;
+    }
+    return 0;
+}
+
+struct SetBind {
+    DescriptorSet* set = nullptr;
+    uint32_t dyn = 0, ndyn = 0; // range in Exec::dyn
+};
+
+struct Exec {
+    VkDevice_T& d;
+    explicit Exec(VkDevice_T& dev) : d(dev) {}
+
+    RenderPass* rp = nullptr;
+    Framebuffer* fb = nullptr;
+    VkRect2D area{};
+    uint32_t subpass = 0;
+    Vec<VkClearValue> clears;
+
+    Pipeline* pipe = nullptr;
+    bool pipe_dirty = true, vp_dirty = true, sc_dirty = true, rs_dirty = true, ds_dirty = true, bc_dirty = true;
+    bool vb_dirty = true, ib_dirty = true, push_dirty = true, desc_dirty = true;
+    VkViewport vp{};
+    VkRect2D sc{};
+    float line_width = 1.0f, bias[3] = {}, blend_const[4] = {};
+    uint32_t stencil[3][2] = {{0xff, 0xff}, {0xff, 0xff}, {0, 0}};
+    CVb vb[16]{};
+    CBindIndex ib{};
+    Vec<SetBind> sets;
+    Vec<uint32_t> dyn;
+    uint8_t push[128]{};
+
+    template <size_t N> void emit(const uint32_t (&a)[N]) { cs_words(d, a, N); }
+
+    // --- render targets and clears ---
+    void targets(uint32_t ncolor, const ImageView* const* color, const ImageView* zs, uint32_t layer_add = 0) {
+        Vec<uint32_t> t;
+        t.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(5 + 3 * ncolor)));
+        t.push(ncolor);
+        t.push(zs ? zs->image->gem : abi::kPipeNone);
+        t.push(zs ? zs->range.baseMipLevel : 0);
+        t.push(zs ? zs->range.baseArrayLayer + layer_add : 0);
+        for (uint32_t i = 0; i < ncolor; ++i) {
+            t.push(color[i]->image->gem);
+            t.push(color[i]->range.baseMipLevel);
+            t.push(color[i]->range.baseArrayLayer + layer_add);
+        }
+        cs_words(d, t.data(), t.size());
+    }
+
+    void raw_targets(uint32_t color_gem, uint32_t zs_gem, uint32_t level, uint32_t layer) {
+        if (color_gem) {
+            const uint32_t t[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, 8), 1, abi::kPipeNone, 0, 0, color_gem, level, layer};
+            emit(t);
+        } else {
+            const uint32_t t[5] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, 5), 0, zs_gem, level, layer};
+            emit(t);
+        }
+    }
+
+    void scissor_rect(int32_t x, int32_t y, uint32_t wd, uint32_t ht) {
+        const uint32_t s[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetScissor, 6), 1, static_cast<uint32_t>(x < 0 ? 0 : x),
+                               static_cast<uint32_t>(y < 0 ? 0 : y), wd, ht};
+        emit(s);
+        sc_dirty = true;
+    }
+
+    void clear(uint32_t mask, const VkClearValue& v) {
+        const uint32_t c[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeClear, 8), mask | abi::kPipeClearNoMasks,
+                               f32_bits(v.color.float32[0]), f32_bits(v.color.float32[1]), f32_bits(v.color.float32[2]),
+                               f32_bits(v.color.float32[3]), f32_bits(v.depthStencil.depth), v.depthStencil.stencil & 0xffu};
+        emit(c);
+    }
+
+    // color: clear value in .color; depth/stencil: mask selects the aspects
+    void clear_ds_values(uint32_t mask, const VkClearValue& v) {
+        VkClearValue x{};
+        x.depthStencil = v.depthStencil;
+        clear(mask, x);
+    }
+
+    const ImageView* att(uint32_t a) const { return a == VK_ATTACHMENT_UNUSED || a >= fb->att.size() ? nullptr : fb->att[a]; }
+
+    void subpass_targets() {
+        const Subpass& sp = rp->subpasses[subpass];
+        Vec<const ImageView*> col;
+        for (uint32_t i = 0; i < sp.ncolor; ++i) {
+            const ImageView* v = att(rp->refs[sp.color + i]);
+            if (!v) break; // targets are dense: an unused location ends the list
+            col.push(v);
+        }
+        targets(static_cast<uint32_t>(col.size()), col.data(), att(sp.ds));
+    }
+
+    void begin_subpass() {
+        const Subpass& sp = rp->subpasses[subpass];
+        bool cleared = false;
+        auto clear_att = [&](uint32_t a) {
+            if (a == VK_ATTACHMENT_UNUSED || rp->first_use[a] != subpass || a >= clears.size()) return;
+            const VkAttachmentDescription& ad = rp->att[a];
+            const ImageView* v = att(a);
+            if (!v) return;
+            const FormatInfo& fi = format_info(ad.format);
+            uint32_t mask = 0;
+            if (fi.aspects & kAspColor) {
+                if (ad.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) mask = abi::kPipeClearColor;
+            } else {
+                if ((fi.aspects & kAspDepth) && ad.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) mask |= abi::kPipeClearDepth;
+                if ((fi.aspects & kAspStencil) && ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) mask |= abi::kPipeClearStencil;
+            }
+            if (!mask) return;
+            for (uint32_t l = 0; l < fb->layers; ++l) {
+                if (mask & abi::kPipeClearColor) targets(1, &v, nullptr, l);
+                else targets(0, nullptr, v, l);
+                scissor_rect(area.offset.x, area.offset.y, area.extent.width, area.extent.height);
+                if (mask & abi::kPipeClearColor) clear(mask, clears[a]);
+                else clear_ds_values(mask, clears[a]);
+            }
+            cleared = true;
+        };
+        for (uint32_t i = 0; i < sp.ncolor; ++i) clear_att(rp->refs[sp.color + i]);
+        clear_att(sp.ds);
+        for (uint32_t i = 0; i < sp.ninput; ++i) clear_att(rp->refs[sp.input + i]);
+        (void)cleared;
+        subpass_targets();
+        vp_dirty = sc_dirty = true;
+    }
+
+    void end_subpass() {
+        const Subpass& sp = rp->subpasses[subpass];
+        if (sp.resolve == ~0u) return;
+        for (uint32_t i = 0; i < sp.ncolor; ++i) {
+            const ImageView* s = att(rp->refs[sp.color + i]);
+            const ImageView* t = att(rp->refs[sp.resolve + i]);
+            if (!s || !t) continue;
+            blit_views(s, t);
+        }
+    }
+
+    void blit_views(const ImageView* s, const ImageView* t) {
+        const uint32_t x1 = area.offset.x + area.extent.width, y1 = area.offset.y + area.extent.height;
+        const uint32_t b[21] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBlitRegion, 21), t->image->gem, t->range.baseMipLevel,
+                                t->range.baseArrayLayer, s->image->gem, s->range.baseMipLevel, s->range.baseArrayLayer,
+                                static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y), x1, y1,
+                                static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y), x1, y1,
+                                static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
+                                area.extent.width, area.extent.height, abi::kPipeBlitColor,
+                                static_cast<uint32_t>(abi::PipeFilter::kNearest)};
+        emit(b);
+    }
+
+    void clear_attachments(const CClearAtt& c) {
+        const auto* a = static_cast<const VkClearAttachment*>(trailing(&c, sizeof(c)));
+        const auto* r = reinterpret_cast<const VkClearRect*>(reinterpret_cast<const uint8_t*>(a) +
+                                                             ((sizeof(*a) * c.na + 7u) & ~size_t{7}));
+        if (!rp) return;
+        const Subpass& sp = rp->subpasses[subpass];
+        for (uint32_t i = 0; i < c.na; ++i) {
+            const ImageView* v = nullptr;
+            uint32_t mask = 0;
+            if (a[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+                if (a[i].colorAttachment >= sp.ncolor) continue;
+                v = att(rp->refs[sp.color + a[i].colorAttachment]);
+                mask = abi::kPipeClearColor;
+            } else {
+                v = att(sp.ds);
+                if (a[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) mask |= abi::kPipeClearDepth;
+                if (a[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) mask |= abi::kPipeClearStencil;
+            }
+            if (!v) continue;
+            for (uint32_t k = 0; k < c.nr; ++k)
+                for (uint32_t l = 0; l < r[k].layerCount; ++l) {
+                    if (mask & abi::kPipeClearColor) targets(1, &v, nullptr, r[k].baseArrayLayer + l);
+                    else targets(0, nullptr, v, r[k].baseArrayLayer + l);
+                    scissor_rect(r[k].rect.offset.x, r[k].rect.offset.y, r[k].rect.extent.width, r[k].rect.extent.height);
+                    if (mask & abi::kPipeClearColor) clear(mask, a[i].clearValue);
+                    else clear_ds_values(mask, a[i].clearValue);
+                }
+        }
+        subpass_targets();
+        vp_dirty = sc_dirty = true;
+    }
+
+    void clear_image(const CClearImage& c, bool color) {
+        const auto* r = static_cast<const VkImageSubresourceRange*>(trailing(&c, sizeof(c)));
+        Image& img = *c.img;
+        if (!img.gem) return; // linear images: clears unsupported (no format packing on the client)
+        for (uint32_t i = 0; i < c.n; ++i) {
+            const uint32_t nl = r[i].levelCount == VK_REMAINING_MIP_LEVELS ? img.levels - r[i].baseMipLevel : r[i].levelCount;
+            for (uint32_t lv = r[i].baseMipLevel; lv < r[i].baseMipLevel + nl; ++lv) {
+                const uint32_t depth = img.type == VK_IMAGE_TYPE_3D ? mip(img.extent.depth, lv) : 0;
+                const uint32_t first = depth ? 0 : r[i].baseArrayLayer;
+                const uint32_t n = depth ? depth
+                                         : r[i].layerCount == VK_REMAINING_ARRAY_LAYERS ? img.layers - first : r[i].layerCount;
+                uint32_t mask = abi::kPipeClearColor;
+                if (!color) {
+                    mask = 0;
+                    if (r[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) mask |= abi::kPipeClearDepth;
+                    if (r[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) mask |= abi::kPipeClearStencil;
+                }
+                for (uint32_t l = first; l < first + n; ++l) {
+                    raw_targets(color ? img.gem : 0, img.gem, lv, l);
+                    scissor_rect(0, 0, mip(img.extent.width, lv), mip(img.extent.height, lv));
+                    if (color) clear(mask, c.value);
+                    else clear_ds_values(mask, c.value);
+                }
+            }
+        }
+    }
+
+    // --- pipeline state ---
+    bool is_dyn(VkDynamicState s) const { return pipe->dynamic & (1u << s); }
+
+    void emit_pipeline() {
+        Pipeline& p = *pipe;
+        const uint32_t sh[3] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBindShaders, 3), p.vs.id, p.fs.id};
+        emit(sh);
+        Vec<uint32_t> a;
+        a.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetVertexAttribs, static_cast<uint16_t>(2 + 4 * p.attribs.size())));
+        a.push(static_cast<uint32_t>(p.attribs.size()));
+        for (const VkVertexInputAttributeDescription& at : p.attribs) {
+            a.push(at.location), a.push(at.binding), a.push(static_cast<uint32_t>(format_info(at.format).pipe)), a.push(at.offset);
+        }
+        cs_words(d, a.data(), a.size());
+        for (size_t i = 0; i < p.blend.size(); ++i) {
+            const VkPipelineColorBlendAttachmentState& b = p.blend[i];
+            const uint32_t bw[10] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetBlend, 10), static_cast<uint32_t>(i), b.blendEnable ? 1u : 0u,
+                                     static_cast<uint32_t>(b.srcColorBlendFactor), static_cast<uint32_t>(b.dstColorBlendFactor),
+                                     static_cast<uint32_t>(b.colorBlendOp), static_cast<uint32_t>(b.srcAlphaBlendFactor),
+                                     static_cast<uint32_t>(b.dstAlphaBlendFactor), static_cast<uint32_t>(b.alphaBlendOp),
+                                     b.colorWriteMask & 0xfu};
+            emit(bw);
+        }
+        const uint32_t lo[3] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetLogicOp, 3), p.cb.logicOpEnable ? 1u : 0u,
+                                p.cb.logicOpEnable ? static_cast<uint32_t>(p.cb.logicOp) : static_cast<uint32_t>(abi::PipeLogicOp::kCopy)};
+        emit(lo);
+        if (!is_dyn(VK_DYNAMIC_STATE_VIEWPORT)) vp = p.viewport;
+        if (!is_dyn(VK_DYNAMIC_STATE_SCISSOR)) sc = p.scissor;
+        if (!is_dyn(VK_DYNAMIC_STATE_LINE_WIDTH)) line_width = p.rs.lineWidth;
+        if (!is_dyn(VK_DYNAMIC_STATE_DEPTH_BIAS))
+            bias[0] = p.rs.depthBiasConstantFactor, bias[1] = p.rs.depthBiasClamp, bias[2] = p.rs.depthBiasSlopeFactor;
+        if (!is_dyn(VK_DYNAMIC_STATE_BLEND_CONSTANTS))
+            for (int i = 0; i < 4; ++i) blend_const[i] = p.cb.blendConstants[i];
+        if (!is_dyn(VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK)) stencil[0][0] = p.ds.front.compareMask, stencil[0][1] = p.ds.back.compareMask;
+        if (!is_dyn(VK_DYNAMIC_STATE_STENCIL_WRITE_MASK)) stencil[1][0] = p.ds.front.writeMask, stencil[1][1] = p.ds.back.writeMask;
+        if (!is_dyn(VK_DYNAMIC_STATE_STENCIL_REFERENCE)) stencil[2][0] = p.ds.front.reference, stencil[2][1] = p.ds.back.reference;
+        vp_dirty = sc_dirty = rs_dirty = ds_dirty = bc_dirty = vb_dirty = ib_dirty = push_dirty = desc_dirty = true;
+        pipe_dirty = false;
+    }
+
+    void emit_raster() {
+        const VkPipelineRasterizationStateCreateInfo& r = pipe->rs;
+        uint32_t f = abi::kPipeRsClipHalfZ | abi::kPipeRsFlatFirst | abi::kPipeRsPointSprite;
+        if (r.frontFace == VK_FRONT_FACE_COUNTER_CLOCKWISE) f |= abi::kPipeRsFrontCcw;
+        if (r.depthClampEnable) f |= abi::kPipeRsDepthClamp;
+        if (r.depthBiasEnable) f |= abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint;
+        if (pipe->vs.point_size) f |= abi::kPipeRsProgPointSize;
+        const uint32_t pm = r.polygonMode == VK_POLYGON_MODE_LINE ? 1u : r.polygonMode == VK_POLYGON_MODE_POINT ? 2u : 0u;
+        const uint32_t clip = pipe->vs.refl.clip_distances >= 8 ? 0xffu : (1u << pipe->vs.refl.clip_distances) - 1u;
+        const uint32_t rw[11] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetRaster, 11), f, r.cullMode & 3u, pm, pm,
+                                 f32_bits(bias[2]), f32_bits(bias[0]), f32_bits(bias[1]), f32_bits(1.0f), f32_bits(line_width), clip};
+        emit(rw);
+        rs_dirty = false;
+    }
+
+    void stencil_words(uint32_t* o, const VkStencilOpState& s, int face) {
+        o[0] = static_cast<uint32_t>(s.compareOp) & 7u, o[1] = static_cast<uint32_t>(s.failOp) & 7u;
+        o[2] = static_cast<uint32_t>(s.depthFailOp) & 7u, o[3] = static_cast<uint32_t>(s.passOp) & 7u;
+        o[4] = stencil[2][face] & 0xffu, o[5] = stencil[0][face] & 0xffu, o[6] = stencil[1][face] & 0xffu;
+    }
+
+    void emit_ds() {
+        const VkPipelineDepthStencilStateCreateInfo& s = pipe->ds;
+        uint32_t w[17]{};
+        w[0] = abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetDepthStencil, 17);
+        w[1] = (s.depthTestEnable ? abi::kPipeDsDepthTest : 0u) | (s.depthTestEnable && s.depthWriteEnable ? abi::kPipeDsDepthWrite : 0u) |
+               (s.stencilTestEnable ? abi::kPipeDsStencil : 0u);
+        w[2] = static_cast<uint32_t>(s.depthCompareOp) & 7u;
+        stencil_words(w + 3, s.front, 0);
+        stencil_words(w + 10, s.back, 1);
+        emit(w);
+        ds_dirty = false;
+    }
+
+    void emit_viewport_scissor() {
+        if (vp_dirty) {
+            const uint32_t v[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetViewport, 7), f32_bits(vp.x), f32_bits(vp.y),
+                                   f32_bits(vp.width), f32_bits(vp.height), f32_bits(vp.minDepth), f32_bits(vp.maxDepth)};
+            emit(v);
+            vp_dirty = false;
+        }
+        if (sc_dirty) {
+            scissor_rect(sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height);
+            sc_dirty = false;
+        }
+    }
+
+    // --- resources ---
+    const Descriptor* find_desc(uint32_t set, uint32_t binding, uint32_t index, const DescriptorSetLayoutBinding** lb,
+                                const SetBind** sb) {
+        if (set >= sets.size() || !sets[set].set) return nullptr;
+        const DescriptorSet* s = sets[set].set;
+        const DescriptorSetLayoutBinding* b = s->layout->find(binding);
+        if (!b || index >= b->count) return nullptr;
+        if (lb) *lb = b;
+        if (sb) *sb = &sets[set];
+        return &s->desc[b->first + index];
+    }
+
+    void bind_stage(uint32_t stage, const StageProgram& prog) {
+        const gpu::shader::SpirvReflection& r = prog.refl;
+        if (!prog.id) return;
+        if (r.push_constant_size) {
+            const uint32_t a[3] = {stage, 0, sizeof(push)};
+            cs_data(d, GpuCmdOp::kPipeSetConstants, a, 3, push, sizeof(push));
+        }
+        if (!desc_dirty) return;
+        for (const gpu::shader::UboBinding& u : r.ubos) {
+            const DescriptorSetLayoutBinding* lb = nullptr;
+            const SetBind* sb = nullptr;
+            const Descriptor* ds = find_desc(u.set, u.binding, u.index, &lb, &sb);
+            uint32_t h = abi::kPipeNone, off = 0, size = 0;
+            if (ds && ds->buffer && ds->buffer->mem && mem_gem(d, *ds->buffer->mem)) {
+                uint64_t o = ds->buffer->offset + ds->offset;
+                if (lb->dynamic != 0xffffffffu && lb->dynamic + u.index < sb->ndyn) o += dyn[sb->dyn + lb->dynamic + u.index];
+                h = ds->buffer->mem->gem, off = static_cast<uint32_t>(o);
+                size = static_cast<uint32_t>(ds->range > 65536u ? 65536u : ds->range);
+            }
+            const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBindConstBuffer, 6), stage, u.cbuf, h, off, size};
+            emit(w);
+        }
+        for (const gpu::shader::TexBinding& t : r.textures) {
+            const Descriptor* ds = find_desc(t.image_set, t.image_binding, t.image_index, nullptr, nullptr);
+            const ImageView* v = ds ? ds->view : nullptr;
+            const Sampler* s = nullptr;
+            if (t.combined) s = ds ? ds->sampler : nullptr;
+            else if (t.sampler_set != gpu::shader::kNoBinding)
+                if (const Descriptor* sd = find_desc(t.sampler_set, t.sampler_binding, t.sampler_index, nullptr, nullptr)) s = sd->sampler;
+            uint32_t h = abi::kPipeNone, target = static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz = 0, base = 0, maxl = 0;
+            // views must match the image's dimensionality and cover its layers: kPipeSetTexture has no layer range
+            if (v && v->image->gem && !v->image->swapchain && view_target(v->type) == v->image->target) {
+                h = v->image->gem, target = static_cast<uint32_t>(v->image->target);
+                swz = v->swz[0] | v->swz[1] << 8 | v->swz[2] << 16 | uint32_t{v->swz[3]} << 24;
+                base = v->range.baseMipLevel, maxl = base + v->range.levelCount - 1u;
+            }
+            const uint32_t tw[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTexture, 8), stage, t.unit, h, target, swz, base, maxl};
+            emit(tw);
+            VkSamplerCreateInfo sc{};
+            if (s) sc = s->ci;
+            else sc.maxLod = 1000.0f;
+            float border[4] = {0, 0, 0, 0};
+            if (sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK) border[3] = 1;
+            if (sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE)
+                border[0] = border[1] = border[2] = border[3] = 1;
+            const uint32_t sw[18] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSampler, 18), stage, t.unit,
+                                     static_cast<uint32_t>(sc.addressModeU), static_cast<uint32_t>(sc.addressModeV),
+                                     static_cast<uint32_t>(sc.addressModeW), sc.minFilter == VK_FILTER_LINEAR ? 1u : 0u,
+                                     sc.magFilter == VK_FILTER_LINEAR ? 1u : 0u,
+                                     sc.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? 2u : 1u, f32_bits(sc.mipLodBias),
+                                     f32_bits(sc.minLod), f32_bits(sc.maxLod), 1u,
+                                     sc.compareEnable ? static_cast<uint32_t>(sc.compareOp) & 7u : abi::kPipeNone,
+                                     f32_bits(border[0]), f32_bits(border[1]), f32_bits(border[2]), f32_bits(border[3])};
+            emit(sw);
+        }
+    }
+
+    bool prepare_draw(bool indexed) {
+        if (!pipe || pipe->discard || !pipe->prim_ok) return false;
+        if (pipe_dirty) emit_pipeline();
+        if (rs_dirty) emit_raster();
+        if (ds_dirty) emit_ds();
+        if (bc_dirty) {
+            const uint32_t b[5] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetBlendColor, 5), f32_bits(blend_const[0]),
+                                   f32_bits(blend_const[1]), f32_bits(blend_const[2]), f32_bits(blend_const[3])};
+            emit(b);
+            bc_dirty = false;
+        }
+        emit_viewport_scissor();
+        if (vb_dirty) {
+            for (const VkVertexInputBindingDescription& b : pipe->bindings) {
+                uint32_t h = abi::kPipeNone, off = 0;
+                if (b.binding < 16 && vb[b.binding].buf && vb[b.binding].buf->mem && mem_gem(d, *vb[b.binding].buf->mem))
+                    h = vb[b.binding].buf->mem->gem, off = static_cast<uint32_t>(vb[b.binding].buf->offset + vb[b.binding].off);
+                const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetVertexBuffer, 6), b.binding, h, off, b.stride,
+                                       b.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE ? 1u : 0u};
+                emit(w);
+            }
+            vb_dirty = false;
+        }
+        if (indexed && ib_dirty) {
+            if (!ib.buf || !ib.buf->mem || !mem_gem(d, *ib.buf->mem)) return false;
+            const bool b32 = ib.type == VK_INDEX_TYPE_UINT32;
+            const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetIndexBuffer, 6), ib.buf->mem->gem,
+                                   static_cast<uint32_t>(ib.buf->offset + ib.off), b32 ? 4u : 2u, pipe->restart ? 1u : 0u,
+                                   b32 ? 0xffffffffu : 0xffffu};
+            emit(w);
+            ib_dirty = false;
+        }
+        if (push_dirty || desc_dirty) {
+            bind_stage(0, pipe->vs);
+            bind_stage(1, pipe->fs);
+            push_dirty = desc_dirty = false;
+        }
+        return true;
+    }
+
+    void draw(uint32_t count, uint32_t inst, uint32_t first, uint32_t first_inst) {
+        if (!count || !inst || !prepare_draw(false)) return;
+        const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDraw, 6), static_cast<uint32_t>(pipe->prim), first, count, inst, first_inst};
+        emit(w);
+    }
+
+    void draw_indexed(uint32_t count, uint32_t inst, uint32_t first, int32_t vo, uint32_t first_inst) {
+        if (!count || !inst || !prepare_draw(true)) return;
+        const uint32_t w[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDrawIndexed, 7), static_cast<uint32_t>(pipe->prim), first, count,
+                               static_cast<uint32_t>(vo), inst, first_inst};
+        emit(w);
+    }
+
+    void draw_indirect(const CDrawIndirect& c) {
+        if (!c.count || !c.buf->mem || !mem_gem(d, *c.buf->mem)) return;
+        const uint32_t sz = c.indexed ? 20u : 16u;
+        const uint64_t span = uint64_t{c.count - 1} * c.stride + sz;
+        Vec<uint8_t> p;
+        if (!p.resize(static_cast<size_t>(span)) || !buf_read(d, c.buf->mem->gem, c.buf->offset + c.off, p.data(), span)) return;
+        for (uint32_t i = 0; i < c.count; ++i) {
+            uint32_t v[5];
+            __builtin_memcpy(v, p.data() + uint64_t{i} * c.stride, sz);
+            if (c.indexed) draw_indexed(v[0], v[1], v[2], static_cast<int32_t>(v[3]), v[4]);
+            else draw(v[0], v[1], v[2], v[3]);
+        }
+    }
+
+    // --- transfers ---
+    bool scratch(uint64_t bytes) {
+        if (d.scratch && d.scratch_bytes >= bytes) return true;
+        gem_close(d, d.scratch);
+        abi::DrmReq r{};
+        r.flags = abi::kGemFlagBuffer;
+        r.width = static_cast<uint32_t>(bytes);
+        d.scratch = gem_create(r);
+        d.scratch_bytes = d.scratch ? static_cast<uint32_t>(bytes) : 0u;
+        return d.scratch != 0;
+    }
+
+    // Copies an image region to or from a linear buffer range (row_bytes / layer_bytes apart).
+    void image_buffer(Image& img, const VkImageSubresourceLayers& sub, VkOffset3D o, VkExtent3D e, uint32_t gem, uint64_t off,
+                      uint64_t row_bytes, uint64_t layer_bytes, bool to_buffer) {
+        const FormatInfo& fi = format_info(img.format);
+        const bool is3d = img.type == VK_IMAGE_TYPE_3D;
+        const uint32_t layer = is3d ? static_cast<uint32_t>(o.z) : sub.baseArrayLayer;
+        const uint32_t layers = is3d ? e.depth : sub.layerCount;
+        if (img.tiling == VK_IMAGE_TILING_LINEAR) {
+            if (!img.mem || !mem_gem(d, *img.mem)) return;
+            VkDeviceSize rp, lp;
+            const uint64_t rows = (e.height + fi.block - 1u) / fi.block;
+            const uint64_t row = uint64_t{(e.width + fi.block - 1u) / fi.block} * fi.bytes;
+            for (uint32_t l = 0; l < layers; ++l) {
+                const uint64_t base = img.offset + linear_level_offset(img, sub.mipLevel, is3d ? 0 : layer + l, rp, lp);
+                const uint64_t slice = is3d ? rp * ((mip(img.extent.height, sub.mipLevel) + fi.block - 1u) / fi.block) * (layer + l) : 0;
+                for (uint64_t y = 0; y < rows; ++y) {
+                    const uint64_t io = base + slice + (o.y / fi.block + y) * rp + uint64_t{static_cast<uint32_t>(o.x) / fi.block} * fi.bytes;
+                    const uint64_t bo = off + l * layer_bytes + y * row_bytes;
+                    const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeCopyBuffer, 6), to_buffer ? gem : img.mem->gem,
+                                           static_cast<uint32_t>(to_buffer ? bo : io), to_buffer ? img.mem->gem : gem,
+                                           static_cast<uint32_t>(to_buffer ? io : bo), static_cast<uint32_t>(row)};
+                    emit(w);
+                }
+            }
+            if (!to_buffer) mem_written(d, *img.mem, img.offset, image_size(img));
+            return;
+        }
+        if (!img.gem) return;
+        const uint32_t w[14] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeCopyTexBuffer, 14),
+                                (to_buffer ? abi::kPipeCopyToBuffer : 0u) | aspect_flags(fi, sub.aspectMask), img.gem, sub.mipLevel,
+                                layer, static_cast<uint32_t>(o.x), static_cast<uint32_t>(o.y), e.width, e.height, layers, gem,
+                                static_cast<uint32_t>(off), static_cast<uint32_t>(row_bytes), static_cast<uint32_t>(layer_bytes)};
+        emit(w);
+    }
+
+    void buffer_image(const CCopy& c, bool to_buffer) {
+        const auto* r = static_cast<const VkBufferImageCopy*>(trailing(&c, sizeof(c)));
+        Buffer& b = *static_cast<Buffer*>(to_buffer ? c.dst : c.src);
+        Image& img = *static_cast<Image*>(to_buffer ? c.src : c.dst);
+        if (!b.mem || !mem_gem(d, *b.mem)) return;
+        const FormatInfo& fi = format_info(img.format);
+        for (uint32_t i = 0; i < c.n; ++i) {
+            const uint32_t rl = r[i].bufferRowLength ? r[i].bufferRowLength : r[i].imageExtent.width;
+            const uint32_t ih = r[i].bufferImageHeight ? r[i].bufferImageHeight : r[i].imageExtent.height;
+            const uint64_t row = uint64_t{(rl + fi.block - 1u) / fi.block} * aspect_bytes(fi, r[i].imageSubresource.aspectMask);
+            const uint64_t layer = row * ((ih + fi.block - 1u) / fi.block);
+            const uint64_t off = b.offset + r[i].bufferOffset;
+            image_buffer(img, r[i].imageSubresource, r[i].imageOffset, r[i].imageExtent, b.mem->gem, off, row, layer, to_buffer);
+            if (to_buffer) {
+                const uint32_t n = img.type == VK_IMAGE_TYPE_3D ? r[i].imageExtent.depth : r[i].imageSubresource.layerCount;
+                mem_written(d, *b.mem, off, layer * n);
+            }
+        }
+    }
+
+    void copy_image(const CCopy& c) {
+        const auto* r = static_cast<const VkImageCopy*>(trailing(&c, sizeof(c)));
+        Image& s = *static_cast<Image*>(c.src);
+        Image& t = *static_cast<Image*>(c.dst);
+        const FormatInfo& fs = format_info(s.format);
+        for (uint32_t i = 0; i < c.n; ++i) {
+            const uint32_t layers = s.type == VK_IMAGE_TYPE_3D ? r[i].extent.depth : r[i].srcSubresource.layerCount;
+            const uint64_t row = uint64_t{(r[i].extent.width + fs.block - 1u) / fs.block} * fs.bytes;
+            const uint64_t layer = row * ((r[i].extent.height + fs.block - 1u) / fs.block);
+            if (!scratch(layer * layers)) return;
+            VkExtent3D se = r[i].extent, te = r[i].extent;
+            // size-compatible formats with different block sizes copy the same number of bytes
+            const FormatInfo& ft = format_info(t.format);
+            if (fs.block != ft.block) {
+                if (fs.block > ft.block) te.width = (se.width + 3u) / 4u, te.height = (se.height + 3u) / 4u;
+                else te.width = se.width * 4u, te.height = se.height * 4u;
+            }
+            VkImageSubresourceLayers ss = r[i].srcSubresource, ts = r[i].dstSubresource;
+            if (s.type == VK_IMAGE_TYPE_3D) ss.layerCount = 1;
+            if (t.type == VK_IMAGE_TYPE_3D) ts.layerCount = 1;
+            VkOffset3D to = r[i].dstOffset;
+            if (t.type != VK_IMAGE_TYPE_3D) te.depth = 1, ts.layerCount = layers;
+            else te.depth = layers;
+            if (s.type != VK_IMAGE_TYPE_3D) se.depth = 1;
+            image_buffer(s, ss, r[i].srcOffset, se, d.scratch, 0, row, layer, true);
+            image_buffer(t, ts, to, te, d.scratch, 0, row, layer, false);
+        }
+    }
+
+    void blit_image(const CCopy& c, bool resolve) {
+        Image& s = *static_cast<Image*>(c.src);
+        Image& t = *static_cast<Image*>(c.dst);
+        if (!s.gem || !t.gem) return;
+        const uint32_t n = c.n;
+        for (uint32_t i = 0; i < n; ++i) {
+            VkImageBlit b{};
+            if (resolve) {
+                const VkImageResolve& rr = static_cast<const VkImageResolve*>(trailing(&c, sizeof(c)))[i];
+                b.srcSubresource = rr.srcSubresource, b.dstSubresource = rr.dstSubresource;
+                b.srcOffsets[0] = rr.srcOffset, b.dstOffsets[0] = rr.dstOffset;
+                b.srcOffsets[1] = {rr.srcOffset.x + static_cast<int32_t>(rr.extent.width), rr.srcOffset.y + static_cast<int32_t>(rr.extent.height),
+                                   rr.srcOffset.z + static_cast<int32_t>(rr.extent.depth)};
+                b.dstOffsets[1] = {rr.dstOffset.x + static_cast<int32_t>(rr.extent.width), rr.dstOffset.y + static_cast<int32_t>(rr.extent.height),
+                                   rr.dstOffset.z + static_cast<int32_t>(rr.extent.depth)};
+            } else {
+                b = static_cast<const VkImageBlit*>(trailing(&c, sizeof(c)))[i];
+            }
+            const VkImageAspectFlags am = b.srcSubresource.aspectMask;
+            const uint32_t mask = (am & VK_IMAGE_ASPECT_COLOR_BIT) ? abi::kPipeBlitColor
+                                  : ((am & VK_IMAGE_ASPECT_DEPTH_BIT) ? abi::kPipeBlitDepth : 0u) |
+                                        ((am & VK_IMAGE_ASPECT_STENCIL_BIT) ? abi::kPipeBlitStencil : 0u);
+            const uint32_t dl = b.dstSubresource.mipLevel, sl = b.srcSubresource.mipLevel;
+            const bool d3 = t.type == VK_IMAGE_TYPE_3D, s3 = s.type == VK_IMAGE_TYPE_3D;
+            const int32_t dz0 = d3 ? b.dstOffsets[0].z : 0, dz1 = d3 ? b.dstOffsets[1].z : static_cast<int32_t>(b.dstSubresource.layerCount);
+            const int32_t sz0 = s3 ? b.srcOffsets[0].z : 0, sz1 = s3 ? b.srcOffsets[1].z : static_cast<int32_t>(b.srcSubresource.layerCount);
+            const int32_t lo = dz0 < dz1 ? dz0 : dz1, hi = dz0 < dz1 ? dz1 : dz0;
+            for (int32_t z = lo; z < hi; ++z) {
+                // source slice: nearest along z, unscaled for array layers
+                const int32_t sz = sz0 + (2 * (z - dz0) + 1) * (sz1 - sz0) / (2 * (dz1 - dz0));
+                const uint32_t tl = d3 ? static_cast<uint32_t>(z) : b.dstSubresource.baseArrayLayer + static_cast<uint32_t>(z);
+                const uint32_t sl2 = s3 ? static_cast<uint32_t>(sz) : b.srcSubresource.baseArrayLayer + static_cast<uint32_t>(sz);
+                const uint32_t w[21] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBlitRegion, 21), t.gem, dl, tl, s.gem, sl, sl2,
+                                        static_cast<uint32_t>(b.dstOffsets[0].x), static_cast<uint32_t>(b.dstOffsets[0].y),
+                                        static_cast<uint32_t>(b.dstOffsets[1].x), static_cast<uint32_t>(b.dstOffsets[1].y),
+                                        static_cast<uint32_t>(b.srcOffsets[0].x), static_cast<uint32_t>(b.srcOffsets[0].y),
+                                        static_cast<uint32_t>(b.srcOffsets[1].x), static_cast<uint32_t>(b.srcOffsets[1].y), 0, 0,
+                                        mip(t.extent.width, dl), mip(t.extent.height, dl), mask,
+                                        mask == abi::kPipeBlitColor && c.filter == VK_FILTER_LINEAR ? 1u : 0u};
+                emit(w);
+            }
+        }
+    }
+
+    void buf_write(Buffer& b, uint64_t off, const uint8_t* data, uint64_t size) {
+        if (!b.mem || !mem_gem(d, *b.mem)) return;
+        for (uint64_t pos = 0; pos < size; pos += kChunk) {
+            const uint64_t n = size - pos < kChunk ? size - pos : kChunk;
+            const uint32_t a[3] = {b.mem->gem, static_cast<uint32_t>(b.offset + off + pos), static_cast<uint32_t>(n)};
+            cs_data(d, GpuCmdOp::kBufWrite, a, 3, data + pos, static_cast<size_t>(n));
+        }
+        mem_written(d, *b.mem, b.offset + off, size);
+    }
+
+    void fill(const CUpdate& c) {
+        uint64_t size = c.size == VK_WHOLE_SIZE ? (c.dst->size - c.off) & ~uint64_t{3} : c.size;
+        Vec<uint32_t> pat;
+        const uint64_t n = size < kChunk ? size : kChunk;
+        if (!pat.resize(static_cast<size_t>(n / 4u))) return;
+        for (uint32_t& v : pat) v = c.data;
+        for (uint64_t pos = 0; pos < size; pos += n) {
+            const uint64_t k = size - pos < n ? size - pos : n;
+            buf_write(*c.dst, c.off + pos, reinterpret_cast<const uint8_t*>(pat.data()), k);
+        }
+    }
+
+    // --- queries ---
+    void query_bytes(QueryPool& q, uint32_t k, VkQueryResultFlags flags, uint8_t* dst) {
+        const bool b64 = flags & VK_QUERY_RESULT_64_BIT;
+        const uint64_t v[2] = {q.value[k], q.avail[k] ? 1u : 0u};
+        for (int i = 0; i < ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1); ++i) {
+            if (b64) __builtin_memcpy(dst + 8 * i, &v[i], 8);
+            else {
+                const uint32_t x = static_cast<uint32_t>(v[i]);
+                __builtin_memcpy(dst + 4 * i, &x, 4);
+            }
+        }
+    }
+
+    void copy_queries(const CCopyQuery& c) {
+        const uint32_t w = ((c.flags & VK_QUERY_RESULT_64_BIT) ? 8u : 4u) * ((c.flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2u : 1u);
+        for (uint32_t i = 0; i < c.count; ++i) {
+            const uint32_t k = c.first + i;
+            if (!c.pool->avail[k] && !(c.flags & (VK_QUERY_RESULT_PARTIAL_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT))) continue;
+            uint8_t b[16];
+            query_bytes(*c.pool, k, c.flags, b);
+            // without availability or partial results, unavailable values are not written
+            const uint32_t n = c.pool->avail[k] || (c.flags & VK_QUERY_RESULT_PARTIAL_BIT) ? w : w / 2u;
+            const uint32_t skip = c.pool->avail[k] || (c.flags & VK_QUERY_RESULT_PARTIAL_BIT) ? 0u : w / 2u;
+            buf_write(*c.dst, c.off + i * c.stride + skip, b + skip, n);
+        }
+    }
+
+    // --- dispatch ---
+    void run(const VkCommandBuffer_T& cb);
+};
+
+void Exec::run(const VkCommandBuffer_T& cb) {
+    const uint8_t* p = cb.cmds.data();
+    const uint8_t* end = p + cb.cmds.size();
+    while (p < end) {
+        const Hdr& h = *reinterpret_cast<const Hdr*>(p);
+        const void* a = p + sizeof(Hdr);
+        p += h.size;
+        switch (h.op) {
+        case Op::kBindPipeline:
+            if (static_cast<const CBindPipeline*>(a)->p != pipe) pipe = static_cast<const CBindPipeline*>(a)->p, pipe_dirty = true;
+            break;
+        case Op::kViewport: vp = static_cast<const CViewport*>(a)->vp, vp_dirty = true; break;
+        case Op::kScissor: sc = static_cast<const CScissor*>(a)->sc, sc_dirty = true; break;
+        case Op::kLineWidth: line_width = static_cast<const CFloat*>(a)->v[0], rs_dirty = true; break;
+        case Op::kDepthBias:
+            for (int i = 0; i < 3; ++i) bias[i] = static_cast<const CFloat*>(a)->v[i];
+            rs_dirty = true;
+            break;
+        case Op::kBlendConstants:
+            for (int i = 0; i < 4; ++i) blend_const[i] = static_cast<const CFloat*>(a)->v[i];
+            bc_dirty = true;
+            break;
+        case Op::kDepthBounds: break; // depthBounds feature not supported
+        case Op::kStencil: {
+            const CStencil& s = *static_cast<const CStencil*>(a);
+            if (s.faces & VK_STENCIL_FACE_FRONT_BIT) stencil[s.which][0] = s.value;
+            if (s.faces & VK_STENCIL_FACE_BACK_BIT) stencil[s.which][1] = s.value;
+            ds_dirty = true;
+            break;
+        }
+        case Op::kBindSets: {
+            const CBindSets& c = *static_cast<const CBindSets*>(a);
+            const auto* s = static_cast<DescriptorSet* const*>(trailing(a, sizeof(c)));
+            const auto* dy = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(s) +
+                                                               ((sizeof(DescriptorSet*) * c.count + 7u) & ~size_t{7}));
+            if (sets.size() < c.first + c.count) sets.resize(c.first + c.count);
+            uint32_t k = 0;
+            for (uint32_t i = 0; i < c.count && c.first + i < sets.size(); ++i) {
+                SetBind& b = sets[c.first + i];
+                b.set = s[i];
+                b.ndyn = s[i] ? s[i]->layout->dynamic_count : 0u;
+                b.dyn = static_cast<uint32_t>(dyn.size());
+                for (uint32_t j = 0; j < b.ndyn; ++j) dyn.push(k < c.ndyn ? dy[k++] : 0u);
+            }
+            desc_dirty = true;
+            break;
+        }
+        case Op::kBindIndex: ib = *static_cast<const CBindIndex*>(a), ib_dirty = true; break;
+        case Op::kBindVertex: {
+            const CBindVertex& c = *static_cast<const CBindVertex*>(a);
+            const auto* v = static_cast<const CVb*>(trailing(a, sizeof(c)));
+            for (uint32_t i = 0; i < c.count; ++i)
+                if (c.first + i < 16) vb[c.first + i] = v[i];
+            vb_dirty = true;
+            break;
+        }
+        case Op::kPushConstants: {
+            const CPush& c = *static_cast<const CPush*>(a);
+            if (c.offset < sizeof(push))
+                __builtin_memcpy(push + c.offset, trailing(a, sizeof(c)), c.offset + c.size > sizeof(push) ? sizeof(push) - c.offset : c.size);
+            push_dirty = true;
+            break;
+        }
+        case Op::kDraw: {
+            const CDraw& c = *static_cast<const CDraw*>(a);
+            draw(c.count, c.instances, c.first, c.first_instance);
+            break;
+        }
+        case Op::kDrawIndexed: {
+            const CDraw& c = *static_cast<const CDraw*>(a);
+            draw_indexed(c.count, c.instances, c.first, c.vertex_offset, c.first_instance);
+            break;
+        }
+        case Op::kDrawIndirect: draw_indirect(*static_cast<const CDrawIndirect*>(a)); break;
+        case Op::kCopyBuffer: {
+            const CCopy& c = *static_cast<const CCopy*>(a);
+            const auto* r = static_cast<const VkBufferCopy*>(trailing(a, sizeof(c)));
+            Buffer& s = *static_cast<Buffer*>(c.src);
+            Buffer& t = *static_cast<Buffer*>(c.dst);
+            if (!s.mem || !t.mem || !mem_gem(d, *s.mem) || !mem_gem(d, *t.mem)) break;
+            for (uint32_t i = 0; i < c.n; ++i) {
+                const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeCopyBuffer, 6), t.mem->gem,
+                                       static_cast<uint32_t>(t.offset + r[i].dstOffset), s.mem->gem,
+                                       static_cast<uint32_t>(s.offset + r[i].srcOffset), static_cast<uint32_t>(r[i].size)};
+                emit(w);
+                mem_written(d, *t.mem, t.offset + r[i].dstOffset, r[i].size);
+            }
+            break;
+        }
+        case Op::kCopyImage: copy_image(*static_cast<const CCopy*>(a)); break;
+        case Op::kBlitImage: blit_image(*static_cast<const CCopy*>(a), false); break;
+        case Op::kResolveImage: blit_image(*static_cast<const CCopy*>(a), true); break;
+        case Op::kBufferToImage: buffer_image(*static_cast<const CCopy*>(a), false); break;
+        case Op::kImageToBuffer: buffer_image(*static_cast<const CCopy*>(a), true); break;
+        case Op::kUpdateBuffer: {
+            const CUpdate& c = *static_cast<const CUpdate*>(a);
+            buf_write(*c.dst, c.off, static_cast<const uint8_t*>(trailing(a, sizeof(c))), c.size);
+            break;
+        }
+        case Op::kFillBuffer: fill(*static_cast<const CUpdate*>(a)); break;
+        case Op::kClearColorImage: clear_image(*static_cast<const CClearImage*>(a), true); break;
+        case Op::kClearDsImage: clear_image(*static_cast<const CClearImage*>(a), false); break;
+        case Op::kClearAttachments: clear_attachments(*static_cast<const CClearAtt*>(a)); break;
+        case Op::kEvent: static_cast<const CEvent*>(a)->ev->set = static_cast<const CEvent*>(a)->set; break;
+        case Op::kResetQuery: {
+            const CQuery& c = *static_cast<const CQuery*>(a);
+            for (uint32_t i = 0; i < c.count; ++i) c.pool->avail[c.first + i] = 0, c.pool->value[c.first + i] = 0;
+            break;
+        }
+        case Op::kBeginQuery: break;
+        case Op::kEndQuery: break; // occlusion counting needs the pipe query ABI
+        case Op::kTimestamp: {
+            // timestampValidBits is 0: the value carries no timing information
+            const CQuery& c = *static_cast<const CQuery*>(a);
+            c.pool->value[c.first] = 0, c.pool->avail[c.first] = 1;
+            break;
+        }
+        case Op::kCopyQueryResults: copy_queries(*static_cast<const CCopyQuery*>(a)); break;
+        case Op::kBeginRenderPass: {
+            const CBeginRp& c = *static_cast<const CBeginRp*>(a);
+            rp = c.rp, fb = c.fb, area = c.area, subpass = 0;
+            clears.clear();
+            clears.append(static_cast<const VkClearValue*>(trailing(a, sizeof(c))), c.nclear);
+            begin_subpass();
+            break;
+        }
+        case Op::kNextSubpass:
+            if (!rp) break;
+            end_subpass();
+            ++subpass;
+            begin_subpass();
+            break;
+        case Op::kEndRenderPass:
+            if (rp) end_subpass();
+            rp = nullptr, fb = nullptr;
+            break;
+        case Op::kExecute: {
+            const CExecute& c = *static_cast<const CExecute*>(a);
+            const auto* bufs = static_cast<const VkCommandBuffer*>(trailing(a, sizeof(c)));
+            for (uint32_t i = 0; i < c.n; ++i) run(*bufs[i]);
+            break;
+        }
+        }
+    }
+}
+
+} // namespace
+
+namespace vki {
+
+VkResult execute(VkDevice_T& d, const VkSubmitInfo& sub) {
+    for (uint32_t i = 0; i < sub.waitSemaphoreCount; ++i) VKO(Semaphore, sub.pWaitSemaphores[i])->signaled = false;
+    for (uint32_t i = 0; i < sub.commandBufferCount; ++i) {
+        Exec e(d);
+        e.run(*sub.pCommandBuffers[i]);
+    }
+    for (uint32_t i = 0; i < sub.signalSemaphoreCount; ++i) VKO(Semaphore, sub.pSignalSemaphores[i])->signaled = true;
+    return VK_SUCCESS;
+}
+
+} // namespace vki
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t n, const VkSubmitInfo* subs, VkFence fence) {
+    VkDevice_T& d = *queue->dev;
+    const uint32_t errors = d.cs.errors;
+    for (uint32_t i = 0; i < n; ++i) execute(d, subs[i]);
+    submit_done(d);
+    if (fence) VKO(Fence, fence)->signaled = true;
+    return d.cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue, uint32_t n, const VkBindSparseInfo* info, VkFence fence) {
+    // no sparse binding support: only the synchronization of the batches takes effect
+    for (uint32_t i = 0; i < n; ++i) {
+        for (uint32_t k = 0; k < info[i].waitSemaphoreCount; ++k) VKO(Semaphore, info[i].pWaitSemaphores[k])->signaled = false;
+        for (uint32_t k = 0; k < info[i].signalSemaphoreCount; ++k) VKO(Semaphore, info[i].pSignalSemaphores[k])->signaled = true;
+    }
+    if (fence) VKO(Fence, fence)->signaled = true;
+    return VK_SUCCESS;
+}
