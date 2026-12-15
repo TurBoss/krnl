@@ -1691,7 +1691,7 @@ void accel3d_lost(Device& d) {
         if (b.hw_set_scanout == set_scanout) b.hw_set_scanout = a.set_scanout;
     }
     if (!b.hw_3d_accel) return;
-    b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = false;
+    b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = b.hw_tex_any = false;
     b.hw_flush = nullptr;
     b.hw_upload_tex = nullptr;
     b.hw_upload_tex16 = nullptr;
@@ -1727,6 +1727,7 @@ void accel3d_hook(Device& d) {
     b.hw_3d_accel = true;
     b.hw_dual_tex = true;
     b.hw_warp1 = true;
+    b.hw_tex_any = true; // pitch TICs take any size (narrow rows via TexPad), NPOT and mirror
     b.hw_tex16 = true;
     b.hw_stencil = true;
     b.hw_depth24 = true;

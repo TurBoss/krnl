@@ -265,6 +265,7 @@ inline bool tex_hw_ok(size_t u) {
     const GlTexture* txp = find_tex(g, g.tex_units[u].bound_tex);
     if (!txp) return false;
     const GlTexture& tx = *txp;
+    if (g.caps & abi::kDrmCapTexAny) return true;
     return tx.width >= 8u && tx.height >= 8u &&
            (tx.width & (tx.width - 1u)) == 0u && (tx.height & (tx.height - 1u)) == 0u &&
            tx.wrap_s != GL_MIRRORED_REPEAT && tx.wrap_t != GL_MIRRORED_REPEAT;
