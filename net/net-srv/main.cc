@@ -2551,10 +2551,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     abi::IpcMsg msg;
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             abi::kIpcRecvAny,
-                                                             reinterpret_cast<uintptr_t>(&msg),
-                                                             sizeof(msg), ok ? 1u : 0u, 104));
+        // An idle NIC still answers ARP and ping: its RX interrupt ends the IPC wait, and a timeout covers
+        // boards without working IRQ delivery. Acknowledging before the RX check lets a later frame raise it again.
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg),
+                                      sizeof(msg), 0, 104);
+        if (ok) {
+            net::NicDev* nic = dev.nic;
+            if (nic->tx_poll) nic->tx_poll(nic);
+            if (nic->ack_irq) nic->ack_irq(nic);
+            net::nic_mb();
+            if (nic->rx_has_pending && nic->rx_has_pending(nic)) dev.drain_rx(ring);
+            const bool irq = nic->irq_id != 0 && !nic->irq_wait_broken;
+            recv.op_flags = abi::kIpcRecvTimeout | (irq ? abi::kIpcRecvWakeIrq : 0u);
+            recv.aux[0] = irq ? nic->irq_id : 0u;
+            recv.aux[1] = irq ? 100u : 10u;
+        }
+        const int32_t r = usr::ring_call(ring, recv);
         if (r > 0) {
             const int32_t ep = static_cast<int32_t>(msg.reserved);
             if (ep == ep_tcp_dir || ep == ep_udp_dir) {
@@ -3785,8 +3797,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                                raddr, rlen, rstat, 105));
         } else {
             if (ok) {
-                dev.drain_rx(ring);
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 199));
+                if (r == abi::kErrPerm) dev.nic->irq_wait_broken = true; // IRQ not claimed here: timed waits
+                dev.drain_rx(ring); // IRQ wakeup or timeout
             } else {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 199));
             }
