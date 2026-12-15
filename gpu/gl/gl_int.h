@@ -18,6 +18,8 @@ namespace glint {
 
 // User clip planes: the G80 class hardware and the shader linkage provide 8 clip distances
 inline constexpr uint32_t kMaxClipPlanes = 8;
+// One colour output per fragment (GL_MAX_DRAW_BUFFERS, GL_MAX_COLOR_ATTACHMENTS)
+inline constexpr uint32_t kMaxDrawBuffers = 1;
 
 struct GlslState;
 

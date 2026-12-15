@@ -2182,11 +2182,13 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_MAX_RENDERBUFFER_SIZE) {
         params[0] = static_cast<GLint>(max_tex_size());
     } else if (pname == GL_MAX_COLOR_ATTACHMENTS) {
-        params[0] = 1;
+        params[0] = static_cast<GLint>(kMaxDrawBuffers);
     } else if (pname == GL_MAX_SAMPLES) {
         params[0] = 0;
-    } else if (pname == GL_DRAW_BUFFER) {
+    } else if (pname == GL_DRAW_BUFFER || pname == GL_DRAW_BUFFER0) {
         params[0] = static_cast<GLint>(fb_draw_buffer(g));
+    } else if (pname > GL_DRAW_BUFFER0 && pname < GL_DRAW_BUFFER0 + 16u) {
+        params[0] = GL_NONE;
     } else if (pname == GL_READ_BUFFER) {
         params[0] = static_cast<GLint>(fb_read_buffer(g));
     } else if (pname == GL_ARRAY_BUFFER_BINDING) {
@@ -4353,6 +4355,15 @@ void glDrawBuffer(GLenum mode) {
     }
 }
 
+// Draw buffer list (GL 2.1 section 4.2.1); one colour output, so at most one buffer
+void glDrawBuffers(GLsizei n, const GLenum* bufs) {
+    if (n < 0 || static_cast<uint32_t>(n) > kMaxDrawBuffers) return set_err(GL_INVALID_VALUE);
+    const GLenum b = n && bufs ? bufs[0] : GL_NONE;
+    if (b == GL_FRONT || b == GL_BACK || b == GL_LEFT || b == GL_RIGHT || b == GL_FRONT_AND_BACK)
+        return set_err(GL_INVALID_ENUM);
+    glDrawBuffer(b);
+}
+
 void glReadBuffer(GLenum mode) {
     GlContext& g = ctx();
     GlFbo* f = find_fbo(g, g.read_fbo);
@@ -4802,6 +4813,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDrawArrays),
         GL_PROC(glArrayElement),
         GL_PROC(glDrawBuffer),
+        GL_PROC(glDrawBuffers),
+        GL_PROC_ALIAS(glDrawBuffersARB, glDrawBuffers),
         GL_PROC(glDrawElements),
         GL_PROC(glDrawRangeElements),
         GL_PROC_ALIAS(glDrawRangeElementsEXT, glDrawRangeElements),

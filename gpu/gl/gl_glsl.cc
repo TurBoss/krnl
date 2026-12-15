@@ -1555,7 +1555,7 @@ bool glsl_init() {
     o.max_texture_image_units = lim(caps.max_fs_units, kMaxTexUnits);
     o.max_vertex_texture_units = caps.features & abi::kPipeFeatVsTexture ? lim(caps.max_vs_units, kMaxTexUnits) : 0u;
     o.max_combined_texture_units = lim(o.max_texture_image_units + o.max_vertex_texture_units, kMaxUnits);
-    o.max_draw_buffers = 1;
+    o.max_draw_buffers = kMaxDrawBuffers;
     g.glsl = st;
     return true;
 }

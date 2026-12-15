@@ -465,6 +465,7 @@ void           glLineWidth(GLfloat width);
 void           glHint(GLenum target, GLenum mode);
 void           glPixelStorei(GLenum pname, GLint param);
 void           glDrawBuffer(GLenum mode);
+void           glDrawBuffers(GLsizei n, const GLenum* bufs);
 void           glReadBuffer(GLenum mode);
 void           glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
                             GLenum format, GLenum type, GLvoid* pixels);
