@@ -92,3 +92,19 @@ cd /nfs/x86_64/piglit/glsl-1.10/algebraic
 ```
 
 Each test prints a machine-readable `PIGLIT: {"result": "pass"|"fail"|"skip"}` line and exits.
+
+### Whole lists over telnet
+
+`scripts/piglit-rshd.cc` runs a list of tests on a machine with `rshd` enabled and records each result:
+
+```bash
+g++ -std=c++20 -O2 -Wall -Wextra -o tmp/piglit-rshd scripts/piglit-rshd.cc
+tmp/piglit-rshd <host> <list> <outdir> 30 'svc start gpu-srv' 'svc start nfs-srv' \
+    'echo mount <server> 2049 <export> > /nfs/ctl'
+```
+
+- The list has one test per line: a label, a tab, and the command line on the target.
+- The arguments after the timeout in seconds are setup commands, typed once at the start.
+- `<outdir>/results.tsv` has one line per test: label, result, seconds, GPU draws and software draws (from
+  `pipe_hw` / `pipe_sw` in `/dev/fb0/ctl`). Output of tests that did not pass is in `<outdir>/<n>.log`.
+- Results beside piglit's own: `timeout`, `noexec` (the program did not start) and `noresult`.

@@ -109,6 +109,23 @@ Drivers report bring-up progress and failures on the console (`[nv-tesla] ...`).
 (`docs/remote-login.md`). This machine's PXE entry passes no command line, so the serial console is
 the access path until that entry is changed.
 
+### The DG1 machine
+
+| | |
+|---|---|
+| Board | AMD Zen 2 (family 0x17 model 0x71), 32 GB RAM |
+| Devices | Intel DG1 (`8086:4905`) at `07:00.0` with HDMI, RTL8168 at `03:00.0` |
+| Firmware | UEFI; PXE boots `x86_64/BOOTX64.EFI` from the export root, without the `TWO` prefix |
+| Access | `rshd` on TCP port 2323 (`docs/remote-login.md`); `reboot` works from the shell |
+
+```
+make -j16 ARCH=x86_64 INTERACTIVE=1 all
+make ARCH=x86_64 INTERACTIVE=1 deploy-nfs
+```
+
+The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs every register it changes
+(`DESIGN.md`). An `INTERACTIVE=1` build starts neither `gpu-srv` nor `nfs-srv`: use `svc start`.
+
 ## 4. Console limitations
 
 - The serial console takes pasted input at the full 115200 baud (tested with 15 lines of 100
