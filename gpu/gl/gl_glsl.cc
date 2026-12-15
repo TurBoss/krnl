@@ -74,7 +74,7 @@ constexpr uint32_t kFfPipeUnits = 2;
 
 // Texture environment of a unit; all zero when the unit is off (GL 2.1 section 3.8.13)
 struct FfUnitKey {
-    GLenum mode, base, comb_rgb, comb_a, src_rgb[3], src_a[3], op_rgb[3], op_a[3];
+    GLenum mode, base, target, comb_rgb, comb_a, src_rgb[3], src_a[3], op_rgb[3], op_a[3];
     float  rgb_scale, a_scale;
 };
 // Fixed-function program key: state bits, texgen mode codes of units 0 and 1 (3 bits per coordinate)
@@ -810,7 +810,7 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
         } else if (loc >= 8 && loc - 8u < kMaxTexUnits) {
             const GlTexUnit& tu = g.tex_units[loc - 8u];
             if (arrays && tu.va_uv_en) return make_src(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, GL_FLOAT, false, tu.va_uv_stride, s);
-            cur[0] = tu.cur_u, cur[1] = tu.cur_v;
+            set4(cur, tu.cur_u, tu.cur_v, tu.cur_r, tu.cur_q);
         }
         if (loc == 0 || !arrays || !g.attribs[loc].enabled) return false; // generic arrays alias the built-ins
     }
@@ -1620,10 +1620,13 @@ uint32_t ff_fog_code(const GlContext& g) {
     return 1u; // GL_LINEAR
 }
 
-bool ff_tex_ready(const GlContext& g, uint32_t unit) {
-    if (unit >= kMaxTexUnits || !g.tex_units[unit].tex_en[kTgt2D]) return false;
-    const GlTexture* t = find_tex(g, g.tex_units[unit].bound[kTgt2D]);
-    return t && t->pipe_handle != 0u && (t->pipe_defined & 1u) != 0u;
+// Target a unit textures from: the highest enabled one (GL 2.1 section 3.8.16), kTgtCount for none or an
+// incomplete texture
+uint32_t ff_tex_target(const GlContext& g, uint32_t unit) {
+    const GlTexUnit& tu = g.tex_units[unit];
+    const uint32_t k = tu.tex_en[kTgt3D] ? kTgt3D : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
+    const GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
+    return t && t->pipe_handle != 0u && (t->pipe_defined & 1u) != 0u ? k : kTgtCount;
 }
 
 // 0 off, 1 object linear, 2 eye linear, 3 sphere map, 4 normal map, 5 reflection map
@@ -1633,9 +1636,9 @@ uint32_t ff_gen_code(const GlTexUnit& tu, uint32_t c) {
     return m == GL_OBJECT_LINEAR ? 1u : m == GL_EYE_LINEAR ? 2u : m == GL_SPHERE_MAP ? 3u : m == GL_NORMAL_MAP ? 4u : 5u;
 }
 
-// Base format a unit's texture samples as; depth textures by GL_DEPTH_TEXTURE_MODE
-GLenum ff_tex_base(const GlContext& g, uint32_t unit) {
-    const GlTexture* t = find_tex(g, g.tex_units[unit].bound[kTgt2D]);
+// Base format a texture samples as; depth textures by GL_DEPTH_TEXTURE_MODE
+GLenum ff_tex_base(const GlContext& g, uint32_t unit, uint32_t k) {
+    const GlTexture* t = find_tex(g, g.tex_units[unit].bound[k]);
     return t->base_fmt == GL_DEPTH_COMPONENT ? t->depth_mode : t->base_fmt;
 }
 
@@ -1643,10 +1646,11 @@ FfKey ff_state_key() {
     const GlContext& g = ctx();
     FfKey k{};
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
-        if (!ff_tex_ready(g, u)) continue;
+        const uint32_t tgt = ff_tex_target(g, u);
+        if (tgt == kTgtCount) continue;
         const GlTexUnit& tu = g.tex_units[u];
         FfUnitKey& f = k.unit[u];
-        f.mode = tu.env_mode, f.base = ff_tex_base(g, u);
+        f.mode = tu.env_mode, f.base = ff_tex_base(g, u, tgt), f.target = tgt;
         if (tu.env_mode != GL_COMBINE) continue;
         f.comb_rgb = tu.combine_rgb, f.comb_a = tu.combine_alpha, f.rgb_scale = tu.rgb_scale, f.a_scale = tu.alpha_scale;
         for (int i = 0; i < 3; ++i)
@@ -1896,8 +1900,12 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     sb_add(vs, "}\n");
 
     // --- Fragment shader ---
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u)
-        if (fk.unit[u].mode) sb_add(fs, "uniform sampler2D ff_tex"), fs.push(static_cast<char>('0' + u)), sb_add(fs, ";\n");
+    static const char* const kDim[] = {"1D", "2D", "3D"};
+    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+        if (!fk.unit[u].mode) continue;
+        sb_add(fs, "uniform sampler"), sb_add(fs, kDim[fk.unit[u].target]), sb_add(fs, " ff_tex");
+        fs.push(static_cast<char>('0' + u)), sb_add(fs, ";\n");
+    }
     if (af != 0u) sb_add(fs, "uniform float ff_alpha_ref;\n");
     sb_add(fs, "void main() {\n");
     sb_add(fs, "  vec4 c = gl_Color;\n");
@@ -1905,8 +1913,9 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         if (!fk.unit[u].mode) continue;
         const char n = static_cast<char>('0' + u);
-        sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, " = texture2D(ff_tex"), fs.push(n);
-        sb_add(fs, ", gl_TexCoord["), fs.push(n), sb_add(fs, "].xy);\n");
+        // s, t and r divide by q (GL 2.1 section 3.8.7)
+        sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, " = texture"), sb_add(fs, kDim[fk.unit[u].target]);
+        sb_add(fs, "Proj(ff_tex"), fs.push(n), sb_add(fs, ", gl_TexCoord["), fs.push(n), sb_add(fs, "]);\n");
     }
     for (uint32_t u = 0; u < kFfPipeUnits; ++u)
         if (fk.unit[u].mode) ff_tex_env(fs, fk, u);
@@ -1969,7 +1978,8 @@ ProgObj* ff_resolve_program() {
             if (u.builtin) {
                 BuiltinRef b{i, 0, 0};
                 if (parse_builtin(un, b.kind, b.index)) p->builtins.push(b);
-            } else if (u.type == sl::GlType::kSampler2D && u.sampler < p->units.size()) {
+            } else if ((u.type == sl::GlType::kSampler1D || u.type == sl::GlType::kSampler2D ||
+                        u.type == sl::GlType::kSampler3D) && u.sampler < p->units.size()) {
                 p->units[u.sampler] = un[0] == 'f' && un[6] >= '0' && un[6] <= '9' ? static_cast<uint32_t>(un[6] - '0') : 0u;
             } else if (u.offset != sl::kNoSlot && str_eq(un, cstr_len(un), "ff_alpha_ref")) {
                 alpha_off = u.offset * 4u;

@@ -917,8 +917,8 @@ GlImmVert fetch_va_vert(GLint idx) {
             nx = nf[0]; ny = nf[1]; nz = nf[2];
         }
     }
-    float u0 = g.tex_units[0].cur_u, v0 = g.tex_units[0].cur_v;
-    float u1 = g.tex_units[1].cur_u, v1 = g.tex_units[1].cur_v;
+    float u0 = tc_s(g.tex_units[0]), v0 = tc_t(g.tex_units[0]);
+    float u1 = tc_s(g.tex_units[1]), v1 = tc_t(g.tex_units[1]);
     if (g.tex_units[0].va_uv_en && (g.tex_units[0].va_uv_ptr || g.tex_units[0].va_uv_vbo != 0u)) {
         const size_t usz = (g.tex_units[0].va_uv_sz >= 1 && g.tex_units[0].va_uv_sz <= 4)
                          ? static_cast<size_t>(g.tex_units[0].va_uv_sz) : 2u;
@@ -1137,7 +1137,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     for (float& c : g.raster_color) c = 1.0f;
     g.va_pos_sz = 3; g.va_col_sz = 3;
     for (size_t u = 0u; u < kMaxTexUnits; ++u) {
-        init_tex_env(g.tex_units[u]);
+        init_tex_unit(g.tex_units[u]);
         g.tex_units[u].tex_stack[0] = Mat4::identity();
         g.tex_units[u].va_uv_sz = 2;
         for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].bound[k] = kDefTex + k;
@@ -2337,11 +2337,8 @@ void glVertex4d(GLdouble x, GLdouble y, GLdouble z, GLdouble w) { glVertex4f(sta
 void glColor3d(GLdouble r, GLdouble g, GLdouble b) { glColor3f(static_cast<GLfloat>(r), static_cast<GLfloat>(g), static_cast<GLfloat>(b)); }
 void glColor4d(GLdouble r, GLdouble g, GLdouble b, GLdouble a) { glColor4f(static_cast<GLfloat>(r), static_cast<GLfloat>(g), static_cast<GLfloat>(b), static_cast<GLfloat>(a)); }
 void glTexCoord1f(GLfloat s) { glTexCoord2f(s, 0.0f); }
-void glTexCoord3f(GLfloat s, GLfloat t, GLfloat /*r*/) { glTexCoord2f(s, t); }
-void glTexCoord4f(GLfloat s, GLfloat t, GLfloat /*r*/, GLfloat q) {
-    if (q != 0.0f && q != 1.0f) glTexCoord2f(s / q, t / q);
-    else glTexCoord2f(s, t);
-}
+void glTexCoord3f(GLfloat s, GLfloat t, GLfloat r) { glMultiTexCoord4f(GL_TEXTURE0, s, t, r, 1.0f); }
+void glTexCoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q) { glMultiTexCoord4f(GL_TEXTURE0, s, t, r, q); }
 void glEdgeFlag(GLboolean /*flag*/) {}
 void glEdgeFlagv(const GLboolean* /*flag*/) {}
 void glLineStipple(GLint factor, GLushort pattern) {
@@ -2573,8 +2570,8 @@ void glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     g.raster_dist = usr::sqrtf(ex * ex + ey * ey + ez * ez);
     const float ow = w != 0.0f ? 1.0f / w : 1.0f;
     const GlImmVert v = shade_vertex(x * ow, y * ow, z * ow, g.cur_r, g.cur_g, g.cur_b, g.cur_a,
-                                     g.cur_nx, g.cur_ny, g.cur_nz, g.tex_units[0].cur_u, g.tex_units[0].cur_v,
-                                     g.tex_units[1].cur_u, g.tex_units[1].cur_v);
+                                     g.cur_nx, g.cur_ny, g.cur_nz, tc_s(g.tex_units[0]), tc_t(g.tex_units[0]),
+                                     tc_s(g.tex_units[1]), tc_t(g.tex_units[1]));
     g.raster_color[0] = v.r, g.raster_color[1] = v.g, g.raster_color[2] = v.b, g.raster_color[3] = v.a;
     g.raster_tex[0] = v.u, g.raster_tex[1] = v.v, g.raster_tex[2] = 0.0f, g.raster_tex[3] = 1.0f;
     g.raster_index = g.cur_index;
@@ -2592,7 +2589,7 @@ void glWindowPos3f(GLfloat x, GLfloat y, GLfloat z) {
     g.raster_valid = true;
     g.raster_dist = g.fog_coord_src == GL_FOG_COORDINATE ? g.cur_fog_coord : 0.0f;
     g.raster_color[0] = g.cur_r, g.raster_color[1] = g.cur_g, g.raster_color[2] = g.cur_b, g.raster_color[3] = g.cur_a;
-    g.raster_tex[0] = g.tex_units[0].cur_u, g.raster_tex[1] = g.tex_units[0].cur_v;
+    g.raster_tex[0] = tc_s(g.tex_units[0]), g.raster_tex[1] = tc_t(g.tex_units[0]);
     g.raster_tex[2] = 0.0f, g.raster_tex[3] = 1.0f;
     g.raster_index = g.cur_index;
 }
@@ -3163,21 +3160,18 @@ void glClientActiveTexture(GLenum texture) {
     ctx().client_tex_unit = texture - GL_TEXTURE0;
 }
 
-void glMultiTexCoord2f(GLenum target, GLfloat s, GLfloat t) {
-    if (target < GL_TEXTURE0 || target >= GL_TEXTURE0 + kMaxTexUnits) return;
-    const uint32_t u = target - GL_TEXTURE0;
-    if (u == 0u && dl_record(DlOp{DlOpKind::kTexCoord2f, 0u, {s, t, 0.0f, 0.0f}})) return;
-    ctx().tex_units[u].cur_u = s;
-    ctx().tex_units[u].cur_v = t;
-}
+void glMultiTexCoord2f(GLenum target, GLfloat s, GLfloat t) { glMultiTexCoord4f(target, s, t, 0.0f, 1.0f); }
 
 void glMultiTexCoord2fv(GLenum target, const GLfloat* v) {
     if (v) glMultiTexCoord2f(target, v[0], v[1]);
 }
 
-void glMultiTexCoord4f(GLenum target, GLfloat s, GLfloat t, GLfloat /*r*/, GLfloat q) {
-    if (q != 0.0f && q != 1.0f) glMultiTexCoord2f(target, s / q, t / q);
-    else glMultiTexCoord2f(target, s, t);
+void glMultiTexCoord4f(GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q) {
+    if (target < GL_TEXTURE0 || target >= GL_TEXTURE0 + kMaxTexUnits) return;
+    const uint32_t u = target - GL_TEXTURE0;
+    if (u == 0u && dl_record(DlOp{DlOpKind::kTexCoord2f, 0u, {s, t, r, q}})) return;
+    GlTexUnit& tu = ctx().tex_units[u];
+    tu.cur_u = s, tu.cur_v = t, tu.cur_r = r, tu.cur_q = q;
 }
 
 void glGenTextures(GLsizei n, GLuint* textures) {
@@ -3584,8 +3578,8 @@ void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
     if (glsl_active() || ff_pipe_active()) return glsl_imm_vertex(x, y, z, 1.0f);
     const GlImmVert v = shade_vertex(x, y, z, g.cur_r, g.cur_g, g.cur_b, g.cur_a,
                                      g.cur_nx, g.cur_ny, g.cur_nz,
-                                     g.tex_units[0].cur_u, g.tex_units[0].cur_v,
-                                     g.tex_units[1].cur_u, g.tex_units[1].cur_v);
+                                     tc_s(g.tex_units[0]), tc_t(g.tex_units[0]),
+                                     tc_s(g.tex_units[1]), tc_t(g.tex_units[1]));
     switch (g.begin_mode) {
     case GL_POINTS:
         submit_model_point(v);
@@ -3746,7 +3740,7 @@ static void exec_list(const DisplayList& dl) {
             case DlOpKind::kIndexf:     glIndexf(op.f[0]); break;
             case DlOpKind::kColor4f:    glColor4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kNormal3f:   glNormal3f(op.f[0], op.f[1], op.f[2]); break;
-            case DlOpKind::kTexCoord2f: glTexCoord2f(op.f[0], op.f[1]); break;
+            case DlOpKind::kTexCoord2f: glTexCoord4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kEnable:     glEnable(op.e0); break;
             case DlOpKind::kDisable:    glDisable(op.e0); break;
             case DlOpKind::kTranslate:  glTranslatef(op.f[0], op.f[1], op.f[2]); break;
