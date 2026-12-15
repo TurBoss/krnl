@@ -293,6 +293,9 @@ void gcn_ring_emit(GcnDev* d, uint32_t dw) {
 
 void gcn_ring_commit(GcnDev* d) {
     if (d->ring_wptr == d->ring_committed_wptr) return;
+    // CP_RB0_CNTL.RB_BLKSZ = 8 dwords: pad WPTR to an 8-dword boundary so CP always fetches
+    // the trailing packets (including EVENT_WRITE_EOP fences) immediately.
+    while ((d->ring_wptr & 7u) != 0u) gcn_ring_emit(d, pm4_type2());
     gcn_hdp_flush(d);
     w32(d, kRegCpRb0Wptr, d->ring_wptr);
     d->ring_committed_wptr = d->ring_wptr;
@@ -1024,56 +1027,19 @@ void gcn_wait_idle(FbDev* self) {
 
     const uint32_t seq = ++d->fence_seq;
     const uint64_t fence_mc = d->wb_mc + (kWbFenceIdx * 4u);
-    if (!gcn_ring_wait_space(d, 20u)) return;
+    if (!gcn_ring_wait_space(d, 28u)) return;
 
-    const bool use_irq = d->ih_enabled && !d->irq_wait_broken && (d->ring != nullptr);
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
-    // Flush CB+DB+TC and write EOP fence after cache flush completes (CACHE_FLUSH_AND_INV_TS_EVENT = 0x14)
+    // Flush CB+DB+TC and write EOP fence after cache flush completes
     gcn_emit_cache_sync(d, kCoherAll);
-    pm4_event_write_eop(emit, 0x14u, kEventIdxEop,
-                        fence_mc, 1u, use_irq ? 2u : 0u, seq, 0u, 0u);
+    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop,
+                        fence_mc, 1u, 0u, seq, 0u, 0u);
     gcn_ring_commit(d);
 
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
-    // Brief fast-path poll so microsecond draws complete without syscall overhead
-    for (uint32_t spin = 0; spin < 256u; ++spin) {
-        if ((spin & 31u) == 0u) gcn_hdp_flush(d);
-        if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
-            if (use_irq) gcn_ih_drain(d);
-            d->vb_write_off = 0u;
-            d->last_desc_valid = false;
-            d->tc_dirty = true;
-            return;
-        }
-        asm volatile("" ::: "memory");
-    }
-
-    // Self-healing bounded IRQ wait (falls back to low-latency poll if IRQ line doesn't fire)
-    if (use_irq) {
-        for (uint32_t tries = 0; tries < 25u; ++tries) {
-            const int32_t r = usr::ring_call(*d->ring,
-                usr::make_sqe(abi::OpCode::kIrqWait, d->irq, 0, 0, 20u, 157));
-            gcn_ih_drain(d);
-            if (r > 0) {
-                ++d->irq_wakeups;
-            } else if (r == 0) {
-                ++d->irq_timeouts;
-                if (d->irq_wakeups == 0u && d->irq_timeouts >= 2u) {
-                    d->irq_wait_broken = true;
-                    break;
-                }
-            }
-            if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
-                d->vb_write_off = 0u;
-                d->last_desc_valid = false;
-                d->tc_dirty = true;
-                return;
-            }
-        }
-    }
-
+    // Low-latency poll on VRAM writeback fence (avoids 200ms+ kIrqWait stalls on lines without EOP IRQ)
     for (uint32_t spin = 0; spin < 500000u; ++spin) {
-        if ((spin & 255u) == 0u) gcn_hdp_flush(d);
+        if ((spin & 31u) == 0u) gcn_hdp_flush(d);
         if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
             if (d->ih_enabled) gcn_ih_drain(d);
             d->vb_write_off = 0u;
