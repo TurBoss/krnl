@@ -1027,16 +1027,12 @@ void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* p
 }
 
 static int32_t g_last_status = 0;
-static char g_history[16][96]{};
+static ShBuf g_history[16]{};
 static size_t g_hist_count = 0;
 
 void record_history(const char* cmd) {
     if (!cmd || cmd[0] == '\0') return;
-    char* dst = g_history[g_hist_count % 16];
-    size_t i = 0;
-    while (cmd[i] != '\0' && i + 1 < 96) { dst[i] = cmd[i]; ++i; }
-    dst[i] = '\0';
-    ++g_hist_count;
+    if (g_history[g_hist_count % 16].assign(cmd, usr::cstr_len(cmd))) ++g_hist_count;
 }
 
 // Input read past the end of a line, kept for the next line from the same descriptor.
@@ -1089,7 +1085,7 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
 
 [[gnu::noinline]] size_t read_interactive_line(abi::IoRing& ring, int32_t cons_fd, const char* ctl_path,
                                                uint32_t shm_id, char* shm_buf, const char* prompt,
-                                               char* out, size_t out_cap) {
+                                               ShBuf& line) {
     auto send_ctl = [&](const char* s) {
         if (!ctl_path || ctl_path[0] == '\0') return;
         int32_t cfd = open_retry(ring, ctl_path, abi::kOpenWrite);
@@ -1107,17 +1103,26 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
     size_t cur = 0;
     size_t hist_pos = g_hist_count;
     int esc = 0; // 0=normal, 1=ESC, 2=CSI
+    if (!line.reserve(256)) return 0;
+    char* out = line.p;
+    auto grow = [&](size_t want) {
+        if (!line.reserve(want)) return false;
+        out = line.p;
+        return true;
+    };
     out[0] = '\0';
 
     auto redraw = [&]() {
-        char rline[220]{};
+        ShText rline;
+        const size_t plen = usr::cstr_len(prompt);
+        if (!rline.reserve(plen + len + 8)) return;
         size_t rp = 0;
-        rline[rp++] = '\r';
-        rp = usr::append_str(rline, rp, prompt);
-        for (size_t k = 0; k < len && rp + 8 < sizeof(rline); ++k) rline[rp++] = out[k];
-        rp = usr::append_str(rline, rp, "\x1b[K");
-        rline[rp] = '\0';
-        sh_print(ring, cons_fd, shm_id, shm_buf, rline);
+        rline.p[rp++] = '\r';
+        rp = usr::append_str(rline.p, rp, prompt);
+        for (size_t k = 0; k < len; ++k) rline.p[rp++] = out[k];
+        rp = usr::append_str(rline.p, rp, "\x1b[K");
+        rline.p[rp] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, rline.p);
         if (cur < len) {
             char mv[16]{};
             size_t mp = usr::append_str(mv, 0, "\x1b[");
@@ -1200,7 +1205,7 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
                 while (pos < used && !sh_space(matches[pos]) && matches[pos] != '\r') ++pos;
                 const size_t size = pos - start;
                 matches[pos++] = '\0';
-                if (!size || replace_from + size >= out_cap || !starts_with(matches + start, out + replace_from))
+                if (!size || !grow(replace_from + size + 1) || !starts_with(matches + start, out + replace_from))
                     continue;
                 bool duplicate = false;
                 for (size_t i = 0; i < match_end; i += usr::cstr_len(matches + i) + 1) {
@@ -1285,9 +1290,10 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
                     const size_t min_h = (g_hist_count > 16) ? (g_hist_count - 16) : 0;
                     if (hist_pos > min_h) {
                         --hist_pos;
-                        const char* h = g_history[hist_pos % 16];
+                        const char* h = g_history[hist_pos % 16].p;
                         len = 0;
-                        while (h[len] != '\0' && len + 1 < out_cap) { out[len] = h[len]; ++len; }
+                        if (grow(usr::cstr_len(h) + 1))
+                            while (h[len] != '\0') { out[len] = h[len]; ++len; }
                         out[len] = '\0';
                         cur = len;
                         redraw();
@@ -1297,8 +1303,9 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
                         ++hist_pos;
                         len = 0;
                         if (hist_pos < g_hist_count) {
-                            const char* h = g_history[hist_pos % 16];
-                            while (h[len] != '\0' && len + 1 < out_cap) { out[len] = h[len]; ++len; }
+                            const char* h = g_history[hist_pos % 16].p;
+                            if (grow(usr::cstr_len(h) + 1))
+                                while (h[len] != '\0') { out[len] = h[len]; ++len; }
                         }
                         out[len] = '\0';
                         cur = len;
@@ -1356,7 +1363,7 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
                 }
                 continue;
             }
-            if (ch >= 0x20 && ch < 0x7F && len + 1 < out_cap) {
+            if (ch >= 0x20 && ch < 0x7F && grow(len + 2)) {
                 for (size_t k = len; k > cur; --k) out[k] = out[k - 1];
                 out[cur] = ch;
                 ++len;
@@ -5239,14 +5246,15 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     } else if (cmd_eq(cmd, "history")) {
         const size_t total = g_hist_count;
         const size_t start = (total > 16) ? (total - 16) : 0;
+        ShText hl;
         for (size_t idx = start; idx < total; ++idx) {
-            pos = 0;
-            pos = usr::append_uint(line, pos, idx + 1);
-            pos = usr::append_str(line, pos, " ");
-            pos = usr::append_str(line, pos, g_history[idx % 16]);
-            line[pos++] = '\n';
-            line[pos] = '\0';
-            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+            if (!hl.reserve(usr::cstr_len(g_history[idx % 16].p) + 24)) break;
+            pos = usr::append_uint(hl.p, 0, idx + 1);
+            pos = usr::append_str(hl.p, pos, " ");
+            pos = usr::append_str(hl.p, pos, g_history[idx % 16].p);
+            hl.p[pos++] = '\n';
+            hl.p[pos] = '\0';
+            sh_print(ring, cons_fd, shm_id, shm_buf, hl.p);
         }
         g_last_status = 0;
     } else if (cmd_eq(cmd, "true")) {
@@ -5851,7 +5859,9 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         }
         // 4. Interactive line editing over /dev/pts/0: Up-arrow history + Left-arrow edit + Tab completion.
         bool lineedit_ok = false;
-        char e1_dbg[64]{}, e2_dbg[64]{};
+        ShText e1, e2;
+        const char* e1_dbg = "";
+        const char* e2_dbg = "";
         {
             int32_t pm = open_retry(ring, "/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite);
             int32_t ps = open_retry(ring, "/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite);
@@ -5863,13 +5873,13 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                 static constexpr char kTabSeq[] = "hist\t\n";
                 (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
                                                           reinterpret_cast<uintptr_t>(kTabSeq), sizeof(kTabSeq) - 1, 0, 98));
-                read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e1_dbg, sizeof(e1_dbg));
+                if (read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e1)) e1_dbg = e1.p;
 
                 record_history("hi");
                 static constexpr char kHistSeq[] = "\x1b[A\x1b[D!\n";
                 (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pm),
                                                           reinterpret_cast<uintptr_t>(kHistSeq), sizeof(kHistSeq) - 1, 0, 98));
-                read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e2_dbg, sizeof(e2_dbg));
+                if (read_interactive_line(ring, ps, "/dev/pts/0/ctl", shm_id, shm_buf, "$ ", e2)) e2_dbg = e2.p;
                 lineedit_ok = cmd_eq(e1_dbg, "history") && cmd_eq(e2_dbg, "h!i");
                 (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pc),
                                                           reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 98));
@@ -6767,13 +6777,14 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
 void run_cmd(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
              uint32_t shm_id, char* shm_buf, const char* cmd) {
-    static char pfx[160];
-    size_t pos = 0;
-    pos = usr::append_str(pfx, pos, "[sh] $ ");
-    pos = usr::append_str(pfx, pos, cmd);
-    pos = usr::append_str(pfx, pos, "\n");
-    pfx[pos] = '\0';
-    sh_print(ring, cons_fd, shm_id, shm_buf, pfx);
+    static ShBuf pfx;
+    if (pfx.reserve(usr::cstr_len(cmd) + 9)) {
+        size_t pos = usr::append_str(pfx.p, 0, "[sh] $ ");
+        pos = usr::append_str(pfx.p, pos, cmd);
+        pos = usr::append_str(pfx.p, pos, "\n");
+        pfx.p[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, pfx.p);
+    }
     record_history(cmd);
     run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, cmd);
 }
@@ -6874,11 +6885,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         g_ctl_path = pty_ctl[0] ? pty_ctl : "";
         sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
                  "krnl sh (type 'help' or 'exit')\n");
+        ShText rx;
         for (;;) {
-            char rx_cmd[128]{};
             const size_t rn = read_interactive_line(ring, cons_fd, pty_ctl,
-                                                    static_cast<uint32_t>(shm_id), shm_buf, "$ ",
-                                                    rx_cmd, sizeof(rx_cmd));
+                                                    static_cast<uint32_t>(shm_id), shm_buf, "$ ", rx);
+            const char* rx_cmd = rn ? rx.p : "";
             if (g_input_eof || cmd_eq(rx_cmd, "exit") || cmd_eq(rx_cmd, "quit")) break;
             if (rn > 0) {
                 record_history(rx_cmd);
@@ -6923,11 +6934,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     g_interactive = true;
     sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf,
              "\n[sh] krnl planB interactive shell (type 'help', or 'exit' to shutdown)\n");
+    ShText rx;
     for (;;) {
-        char rx_cmd[128]{};
         const size_t rn = read_interactive_line(ring, cons_fd, "/dev/consctl",
-                                                static_cast<uint32_t>(shm_id), shm_buf, "krnl$ ",
-                                                rx_cmd, sizeof(rx_cmd));
+                                                static_cast<uint32_t>(shm_id), shm_buf, "krnl$ ", rx);
+        const char* rx_cmd = rn ? rx.p : "";
         if (cmd_eq(rx_cmd, "exit") || cmd_eq(rx_cmd, "quit")) {
             sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] exit 0\n");
             break;
