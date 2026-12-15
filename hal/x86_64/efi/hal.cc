@@ -140,12 +140,17 @@ struct EfiConfigurationTable {
     void*   vendor_table;
 };
 
+struct EfiSimpleTextOutput {
+    EfiStatus (*reset)(void* self, uint8_t extended);
+    EfiStatus (*output_string)(void* self, const uint16_t* str);
+};
+
 struct EfiSystemTable {
     EfiTableHeader hdr;
     uint16_t* firmware_vendor;
     uint32_t firmware_revision;
     EfiHandle console_in_handle; void* con_in;
-    EfiHandle console_out_handle; void* con_out;
+    EfiHandle console_out_handle; EfiSimpleTextOutput* con_out;
     EfiHandle std_err_handle; void* std_err;
     void* runtime_services;
     EfiBootServices* boot_services;
@@ -297,9 +302,35 @@ bool irq_enable(hal::IrqId irq) {
     return true;
 }
 
-bool g_has_com1 = true;
+bool g_has_com1 = false;
+bool g_boot_efi = false;
+uint64_t g_gop_fb_phys = 0;
+uint32_t g_gop_fb_w = 0, g_gop_fb_h = 0, g_gop_fb_pitch = 0, g_gop_fb_bpp = 0;
+uint64_t g_early_fb_va = 0;
+
+bool cmdline_has_token(const char* tok);
+
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
 
 void serial_init() {
+    if (cmdline_has_token("noserial") || cmdline_has_token("console=fb")) {
+        g_has_com1 = false;
+        return;
+    }
+    if (g_boot_efi) {
+        // Do not auto-use COM1 on bare-metal UEFI systems (many boards have an unwired
+        // Super-I/O UART at 0x3F8). Require explicit console=com1/ttyS0/serial, or allow
+        // headless (no GOP) and QEMU (host bridge subsys vendor 0x1AF4) virtual serial.
+        const bool is_qemu = (pci_read32(0, 0, 0, 0x2C) & 0xFFFFu) == 0x1AF4u;
+        const bool want_serial = cmdline_has_token("console=com1") ||
+                                 cmdline_has_token("console=ttyS0") ||
+                                 cmdline_has_token("console=serial") ||
+                                 (g_gop_fb_phys == 0) || is_qemu;
+        if (!want_serial) {
+            g_has_com1 = false;
+            return;
+        }
+    }
     outb(kCom1 + 7, 0xA5);
     g_has_com1 = (inb(kCom1 + 7) == 0xA5);
     if (!g_has_com1) return;
@@ -321,7 +352,7 @@ void early_fb_putc(char c);
 void console_putc(char c) {
     if (c == '\n') serial_putc_raw('\r');
     serial_putc_raw(c);
-    if (!g_has_com1) early_fb_putc(c);
+    early_fb_putc(c);
 }
 
 uint8_t g_console_lock = 0;
@@ -335,7 +366,6 @@ void console_write(const char* str, size_t len) {
 }
 
 void console_write_screen(const char* str, size_t len) {
-    if (g_has_com1) return; // the framebuffer only mirrors the console without a serial port
     while (__atomic_test_and_set(&g_console_lock, __ATOMIC_ACQUIRE)) {
         asm volatile("pause");
     }
@@ -490,6 +520,17 @@ void init_paging() {
                     a = (a | 0x3FFFFFFFULL) - 0x1FFFFFULL;
                 }
             }
+        }
+    }
+    // Map GOP framebuffer for early_fb_putc even if firmware placed it above the 64 GiB identity map.
+    if (g_gop_fb_phys != 0) {
+        if (g_gop_fb_phys < g_kernel_identity_limit) {
+            g_early_fb_va = g_gop_fb_phys;
+        } else if (has_1g) {
+            constexpr uint64_t kEarlyFbPdptIdx = 130; // after user (64) + dev (65..128)
+            const uint64_t aligned = g_gop_fb_phys & ~((1ULL << 30) - 1ULL);
+            g_kern_pdpt[kEarlyFbPdptIdx] = aligned | kPresent | kRw | kPs2M | kGlobal | kPcd;
+            g_early_fb_va = (kEarlyFbPdptIdx << 30) + (g_gop_fb_phys - aligned);
         }
     }
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
@@ -1346,6 +1387,70 @@ alignas(16) uint8_t g_efi_mmap_buf[16384];
 // Kernel command line, bounded like the Linux boot protocol cmdline_size of the bzImage header.
 char g_cmdline[256]{};
 
+bool cmdline_has_token(const char* tok) {
+    const char* p = g_cmdline;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        const char* t = tok;
+        while (*p && *p != ' ' && *p != '\t' && *t && *p == *t) { ++p; ++t; }
+        if (*t == '\0' && (*p == '\0' || *p == ' ' || *p == '\t')) return true;
+        while (*p && *p != ' ' && *p != '\t') ++p;
+    }
+    return false;
+}
+
+void efi_puts(EfiSystemTable* st, const char* s) {
+    if (!st || !st->con_out || !st->con_out->output_string || !s) return;
+    uint16_t buf[128];
+    size_t n = 0;
+    auto flush = [&]() {
+        if (n == 0) return;
+        buf[n] = 0;
+        st->con_out->output_string(st->con_out, buf);
+        n = 0;
+    };
+    while (*s) {
+        const char c = *s++;
+        if (c == '\n') {
+            if (n + 2 >= 127) flush();
+            buf[n++] = '\r';
+            buf[n++] = '\n';
+        } else {
+            if (n + 1 >= 127) flush();
+            buf[n++] = static_cast<uint8_t>(c);
+        }
+    }
+    flush();
+}
+
+void efi_put_dec(EfiSystemTable* st, uint64_t v) {
+    char b[24];
+    size_t n = 0;
+    if (v == 0) { efi_puts(st, "0"); return; }
+    while (v > 0 && n < 20) { b[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
+    char out[24];
+    for (size_t i = 0; i < n; ++i) out[i] = b[n - 1 - i];
+    out[n] = '\0';
+    efi_puts(st, out);
+}
+
+void efi_put_hex(EfiSystemTable* st, uint64_t v) {
+    efi_puts(st, "0x");
+    if (v == 0) { efi_puts(st, "0"); return; }
+    char b[20];
+    size_t n = 0;
+    while (v > 0 && n < 16) {
+        const uint8_t d = static_cast<uint8_t>(v & 0xFu);
+        b[n++] = (d < 10) ? static_cast<char>('0' + d) : static_cast<char>('a' + d - 10);
+        v >>= 4;
+    }
+    char out[20];
+    for (size_t i = 0; i < n; ++i) out[i] = b[n - 1 - i];
+    out[n] = '\0';
+    efi_puts(st, out);
+}
+
 // Copies a printable ASCII command line; returns false on binary data (e.g. boot manager OptionalData).
 template <class Ch> bool set_cmdline(const Ch* src, size_t max_chars) {
     size_t n = 0;
@@ -1389,9 +1494,6 @@ void probe_uefi_load_options(EfiHandle image_handle, EfiSystemTable* st) {
         (void)set_cmdline(static_cast<const uint16_t*>(li->load_options), li->load_options_size / 2u);
     }
 }
-
-uint64_t g_gop_fb_phys = 0;
-uint32_t g_gop_fb_w = 0, g_gop_fb_h = 0, g_gop_fb_pitch = 0, g_gop_fb_bpp = 0;
 
 void probe_uefi_gop(EfiSystemTable* st) {
     if (!st || !st->boot_services || !st->boot_services->locate_protocol) return;
@@ -1459,6 +1561,7 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
             }
         }
     }
+    efi_puts(st, "krnl: ExitBootServices FAILED!\n");
 }
 
 inline void outl(uint16_t port, uint32_t value) {
@@ -1597,24 +1700,42 @@ uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
 uint32_t g_early_fb_x = 0;
 uint32_t g_early_fb_y = 0;
 
+extern "C" const uint8_t g_mod_font8x8_start[];
+extern "C" const uint8_t g_mod_font8x8_end[];
+
+void early_fb_clear_row(volatile uint8_t* fb, uint32_t y) {
+    const uint32_t bg = 0x00101820u;
+    for (uint32_t r = 0; r < 8 && y + r < g_gop_fb_h; ++r) {
+        auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(y + r) * g_gop_fb_pitch);
+        for (uint32_t x = 0; x < g_gop_fb_w; ++x) row[x] = bg;
+    }
+}
+
 void early_fb_putc(char c) {
-    if (g_gop_fb_phys == 0 || g_gop_fb_phys >= 0x1000000000ULL ||
-        g_gop_fb_w < 8 || g_gop_fb_h < 8 || g_gop_fb_pitch < g_gop_fb_w * 4u) {
+    const uint64_t va = (g_early_fb_va != 0) ? g_early_fb_va
+                      : ((g_gop_fb_phys != 0 && g_gop_fb_phys < 0x1000000000ULL) ? g_gop_fb_phys : 0ULL);
+    if (va == 0 || g_gop_fb_w < 8 || g_gop_fb_h < 8 || g_gop_fb_pitch < g_gop_fb_w * 4u) {
         return;
     }
+    auto* fb = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(va));
     if (c == '\r') { g_early_fb_x = 0; return; }
     if (c == '\n') {
         g_early_fb_x = 0;
         g_early_fb_y += 8;
         if (g_early_fb_y + 8 > g_gop_fb_h) g_early_fb_y = 0;
+        early_fb_clear_row(fb, g_early_fb_y);
         return;
     }
-    auto* fb = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(g_gop_fb_phys));
+    if (g_early_fb_x == 0 && g_early_fb_y == 0) early_fb_clear_row(fb, 0);
     const uint32_t fg = 0x00E0F0FFu, bg = 0x00101820u;
-    const uint8_t pat = (c > ' ') ? static_cast<uint8_t>(0x3Cu) : 0x00u;
+    const size_t font_len = static_cast<size_t>(g_mod_font8x8_end - g_mod_font8x8_start);
+    const bool has_psf1 = font_len >= 4u + 256u * 8u &&
+                          g_mod_font8x8_start[0] == 0x36u && g_mod_font8x8_start[1] == 0x04u;
+    const uint8_t* glyph = has_psf1 ? (g_mod_font8x8_start + 4u + static_cast<uint8_t>(c) * 8u) : nullptr;
     for (uint32_t r = 0; r < 8; ++r) {
-        auto* row = reinterpret_cast<volatile uint32_t*>(fb + (g_early_fb_y + r) * g_gop_fb_pitch + g_early_fb_x * 4u);
-        const uint8_t bits = (r == 0 || r == 7) ? 0x00u : ((r == 3) ? static_cast<uint8_t>(c) : pat);
+        auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(g_early_fb_y + r) * g_gop_fb_pitch +
+                                                         static_cast<size_t>(g_early_fb_x) * 4u);
+        const uint8_t bits = glyph ? glyph[r] : ((c > ' ' && r > 0 && r < 7) ? 0x3Cu : 0x00u);
         for (uint32_t col = 0; col < 8; ++col) {
             row[col] = (bits & (1u << (7u - col))) ? fg : bg;
         }
@@ -1624,6 +1745,7 @@ void early_fb_putc(char c) {
         g_early_fb_x = 0;
         g_early_fb_y += 8;
         if (g_early_fb_y + 8 > g_gop_fb_h) g_early_fb_y = 0;
+        early_fb_clear_row(fb, g_early_fb_y);
     }
 }
 
@@ -1755,6 +1877,14 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     serial_init();
     init_gdt_and_tss();
     init_paging();
+    {
+        const char* s = "[hal] x86_64 paging ready (";
+        while (*s) console_putc(*s++);
+        s = g_boot_efi ? "efi" : "bzimage";
+        while (*s) console_putc(*s++);
+        s = g_has_com1 ? ", com1=on)\n" : ", com1=off)\n";
+        while (*s) console_putc(*s++);
+    }
     init_hpet();
     if (!g_hpet.active) calibrate_tsc();
     init_idt_and_pic();
@@ -1884,9 +2014,9 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = detect_cpu_count(),
-        .console_kind = 3, // kConsoleCom1Io
-        .console_io_port = kCom1,
-        .console_irq = 4,
+        .console_kind = g_has_com1 ? 3u : 0u, // kConsoleCom1Io only when serial is active
+        .console_io_port = g_has_com1 ? kCom1 : 0u,
+        .console_irq = g_has_com1 ? 4u : 0u,
         .reserved_pad = 0,
         .console_phys = 0,
         .blk_mmio_phys = 0,
@@ -1926,9 +2056,36 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 }
 
 extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_table) {
+    g_boot_efi = true;
+    efi_puts(system_table, "krnl: x86_64 efi_main\n");
     probe_uefi_load_options(image_handle, system_table);
+    if (g_cmdline[0] != '\0') {
+        efi_puts(system_table, "krnl: cmdline=");
+        efi_puts(system_table, g_cmdline);
+        efi_puts(system_table, "\n");
+    }
     probe_uefi_gop(system_table);
+    if (g_gop_fb_phys != 0) {
+        efi_puts(system_table, "krnl: gop ");
+        efi_put_dec(system_table, g_gop_fb_w);
+        efi_puts(system_table, "x");
+        efi_put_dec(system_table, g_gop_fb_h);
+        efi_puts(system_table, " fb=");
+        efi_put_hex(system_table, g_gop_fb_phys);
+        efi_puts(system_table, " pitch=");
+        efi_put_dec(system_table, g_gop_fb_pitch);
+        efi_puts(system_table, "\n");
+    } else {
+        efi_puts(system_table, "krnl: gop=none\n");
+    }
     probe_acpi_madt(system_table);
+    efi_puts(system_table, "krnl: acpi cpus=");
+    efi_put_dec(system_table, g_acpi_cpu_count);
+    efi_puts(system_table, " lapic=");
+    efi_put_hex(system_table, g_acpi_lapic_addr);
+    efi_puts(system_table, " ioapic=");
+    efi_put_hex(system_table, g_ioapic_base);
+    efi_puts(system_table, "\nkrnl: exiting UEFI boot services...\n");
     exit_uefi_boot_services(image_handle, system_table);
     boot_common("efi", reinterpret_cast<hal::PhysAddr>(system_table));
 }
