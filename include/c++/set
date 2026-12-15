@@ -1,0 +1,171 @@
+// Ordered associative containers std::set and std::multiset
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <__tree>
+#include <algorithm>
+#include <functional>
+#include <initializer_list>
+#include <memory>
+#include <utility>
+
+namespace std {
+
+namespace __detail {
+template <class _Tp> struct __identity {
+    const _Tp& operator()(const _Tp& __x) const noexcept { return __x; }
+};
+} // namespace __detail
+
+template <class _Key, class _Compare = less<_Key>, class _Alloc = allocator<_Key>> class set {
+  public:
+    typedef _Key key_type;
+    typedef _Key value_type;
+    typedef _Compare key_compare;
+    typedef _Compare value_compare;
+    typedef _Alloc allocator_type;
+    typedef const _Key& reference;
+    typedef const _Key& const_reference;
+    typedef const _Key* pointer;
+    typedef const _Key* const_pointer;
+    typedef size_t size_type;
+    typedef ptrdiff_t difference_type;
+
+  private:
+    typedef __detail::__rb_tree<_Key, _Key, __detail::__identity<_Key>, _Compare> __tree_t;
+    __tree_t __tree_;
+
+  public:
+    typedef typename __tree_t::const_iterator iterator;
+    typedef typename __tree_t::const_iterator const_iterator;
+    typedef typename __tree_t::const_reverse_iterator reverse_iterator;
+    typedef typename __tree_t::const_reverse_iterator const_reverse_iterator;
+
+    set() = default;
+    explicit set(const _Compare& __c) : __tree_(__c) {}
+    set(initializer_list<_Key> __il, const _Compare& __c = _Compare()) : __tree_(__c) {
+        for (const auto& __v : __il) insert(__v);
+    }
+    template <class _InputIt> set(_InputIt __first, _InputIt __last, const _Compare& __c = _Compare()) : __tree_(__c) {
+        for (; __first != __last; ++__first) insert(*__first);
+    }
+    set(const set&) = default;
+    set(set&&) noexcept = default;
+    set& operator=(const set&) = default;
+    set& operator=(set&&) noexcept = default;
+    set& operator=(initializer_list<_Key> __il) {
+        clear();
+        for (const auto& __v : __il) insert(__v);
+        return *this;
+    }
+
+    iterator begin() const noexcept { return __tree_.cbegin(); }
+    const_iterator cbegin() const noexcept { return __tree_.cbegin(); }
+    iterator end() const noexcept { return __tree_.cend(); }
+    const_iterator cend() const noexcept { return __tree_.cend(); }
+    reverse_iterator rbegin() const noexcept { return __tree_.rbegin(); }
+    reverse_iterator rend() const noexcept { return __tree_.rend(); }
+
+    _KRNL_NODISCARD bool empty() const noexcept { return __tree_.empty(); }
+    size_type size() const noexcept { return __tree_.size(); }
+    void clear() noexcept { __tree_.clear(); }
+
+    pair<iterator, bool> insert(const value_type& __v) {
+        auto __r = __tree_.__emplace_unique(__v);
+        return {const_iterator(__r.first), __r.second};
+    }
+    pair<iterator, bool> insert(value_type&& __v) {
+        auto __r = __tree_.__emplace_unique(move(__v));
+        return {const_iterator(__r.first), __r.second};
+    }
+    iterator insert(const_iterator, const value_type& __v) { return insert(__v).first; }
+    template <class _InputIt> void insert(_InputIt __first, _InputIt __last) {
+        for (; __first != __last; ++__first) insert(*__first);
+    }
+    template <class... _Args> pair<iterator, bool> emplace(_Args&&... __args) {
+        auto __r = __tree_.__emplace_unique(forward<_Args>(__args)...);
+        return {const_iterator(__r.first), __r.second};
+    }
+
+    iterator erase(const_iterator __pos) noexcept { return __tree_.erase(__pos); }
+    iterator erase(const_iterator __first, const_iterator __last) noexcept { return __tree_.erase(__first, __last); }
+    size_type erase(const _Key& __k) { return __tree_.erase(__k); }
+
+    iterator find(const _Key& __k) const { return __tree_.find(__k); }
+    bool contains(const _Key& __k) const { return __tree_.find(__k) != __tree_.end(); }
+    size_type count(const _Key& __k) const { return __tree_.find(__k) != __tree_.end() ? 1 : 0; }
+    iterator lower_bound(const _Key& __k) const { return __tree_.lower_bound(__k); }
+    iterator upper_bound(const _Key& __k) const { return __tree_.upper_bound(__k); }
+    pair<iterator, iterator> equal_range(const _Key& __k) const { return __tree_.equal_range(__k); }
+    void swap(set& __o) noexcept { __tree_.swap(__o.__tree_); }
+};
+
+template <class _K, class _C, class _A>
+bool operator==(const set<_K, _C, _A>& __a, const set<_K, _C, _A>& __b) {
+    return __a.size() == __b.size() && equal(__a.begin(), __a.end(), __b.begin());
+}
+template <class _K, class _C, class _A>
+bool operator!=(const set<_K, _C, _A>& __a, const set<_K, _C, _A>& __b) { return !(__a == __b); }
+
+template <class _Key, class _Compare = less<_Key>, class _Alloc = allocator<_Key>> class multiset {
+  public:
+    typedef _Key key_type;
+    typedef _Key value_type;
+    typedef _Compare key_compare;
+    typedef _Compare value_compare;
+    typedef _Alloc allocator_type;
+    typedef const _Key& reference;
+    typedef const _Key& const_reference;
+    typedef const _Key* pointer;
+    typedef const _Key* const_pointer;
+    typedef size_t size_type;
+    typedef ptrdiff_t difference_type;
+
+  private:
+    typedef __detail::__rb_tree<_Key, _Key, __detail::__identity<_Key>, _Compare> __tree_t;
+    __tree_t __tree_;
+
+  public:
+    typedef typename __tree_t::const_iterator iterator;
+    typedef typename __tree_t::const_iterator const_iterator;
+    typedef typename __tree_t::const_reverse_iterator reverse_iterator;
+    typedef typename __tree_t::const_reverse_iterator const_reverse_iterator;
+
+    multiset() = default;
+    explicit multiset(const _Compare& __c) : __tree_(__c) {}
+    multiset(initializer_list<_Key> __il, const _Compare& __c = _Compare()) : __tree_(__c) {
+        for (const auto& __v : __il) insert(__v);
+    }
+
+    iterator begin() const noexcept { return __tree_.cbegin(); }
+    iterator end() const noexcept { return __tree_.cend(); }
+    reverse_iterator rbegin() const noexcept { return __tree_.rbegin(); }
+    reverse_iterator rend() const noexcept { return __tree_.rend(); }
+
+    _KRNL_NODISCARD bool empty() const noexcept { return __tree_.empty(); }
+    size_type size() const noexcept { return __tree_.size(); }
+    void clear() noexcept { __tree_.clear(); }
+
+    iterator insert(const value_type& __v) { return __tree_.__emplace_equal(__v); }
+    iterator insert(value_type&& __v) { return __tree_.__emplace_equal(move(__v)); }
+    template <class... _Args> iterator emplace(_Args&&... __args) {
+        return __tree_.__emplace_equal(forward<_Args>(__args)...);
+    }
+
+    iterator erase(const_iterator __pos) noexcept { return __tree_.erase(__pos); }
+    size_type erase(const _Key& __k) { return __tree_.erase(__k); }
+
+    iterator find(const _Key& __k) const { return __tree_.find(__k); }
+    size_type count(const _Key& __k) const { return __tree_.count(__k); }
+    iterator lower_bound(const _Key& __k) const { return __tree_.lower_bound(__k); }
+    iterator upper_bound(const _Key& __k) const { return __tree_.upper_bound(__k); }
+    pair<iterator, iterator> equal_range(const _Key& __k) const { return __tree_.equal_range(__k); }
+    void swap(multiset& __o) noexcept { __tree_.swap(__o.__tree_); }
+};
+
+} // namespace std

@@ -1,0 +1,13 @@
+// C++ wrapper for <stdarg.h> variable argument lists
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <stdarg.h>
+
+namespace std {
+using ::va_list;
+} // namespace std

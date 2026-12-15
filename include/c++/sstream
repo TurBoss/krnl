@@ -1,0 +1,189 @@
+// String-backed streams std::stringbuf, std::istringstream, std::ostringstream, std::stringstream
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <istream>
+#include <ostream>
+#include <string>
+
+namespace std {
+
+template <class _CharT, class _Traits, class _Alloc> class basic_stringbuf : public basic_streambuf<_CharT, _Traits> {
+  public:
+    typedef _CharT char_type;
+    typedef _Traits traits_type;
+    typedef _Alloc allocator_type;
+    typedef typename _Traits::int_type int_type;
+    typedef typename _Traits::pos_type pos_type;
+    typedef typename _Traits::off_type off_type;
+    typedef basic_string<_CharT, _Traits, _Alloc> __string_t;
+
+  private:
+    __string_t __buf_;
+    size_t __rpos_;
+    ios_base::openmode __mode_;
+
+  protected:
+    int_type underflow() override {
+        if (!(__mode_ & ios_base::in)) return _Traits::eof();
+        if (__rpos_ >= __buf_.size()) return _Traits::eof();
+        return _Traits::to_int_type(__buf_[__rpos_]);
+    }
+
+    int_type uflow() override {
+        if (!(__mode_ & ios_base::in)) return _Traits::eof();
+        if (__rpos_ >= __buf_.size()) return _Traits::eof();
+        return _Traits::to_int_type(__buf_[__rpos_++]);
+    }
+
+    int_type pbackfail(int_type __c = _Traits::eof()) override {
+        if (__rpos_ == 0) return _Traits::eof();
+        --__rpos_;
+        if (!_Traits::eq_int_type(__c, _Traits::eof())) __buf_[__rpos_] = _Traits::to_char_type(__c);
+        return _Traits::to_int_type(__buf_[__rpos_]);
+    }
+
+    int_type overflow(int_type __c = _Traits::eof()) override {
+        if (!(__mode_ & ios_base::out)) return _Traits::eof();
+        if (_Traits::eq_int_type(__c, _Traits::eof())) return _Traits::not_eof(__c);
+        __buf_.push_back(_Traits::to_char_type(__c));
+        return __c;
+    }
+
+    streamsize xsputn(const _CharT* __s, streamsize __n) override {
+        if (!(__mode_ & ios_base::out)) return 0;
+        __buf_.append(__s, static_cast<size_t>(__n));
+        return __n;
+    }
+
+    streamsize xsgetn(_CharT* __s, streamsize __n) override {
+        if (!(__mode_ & ios_base::in)) return 0;
+        size_t __avail = __buf_.size() - __rpos_;
+        size_t __take = (static_cast<size_t>(__n) < __avail) ? static_cast<size_t>(__n) : __avail;
+        if (__take > 0) {
+            _Traits::copy(__s, __buf_.data() + __rpos_, __take);
+            __rpos_ += __take;
+        }
+        return static_cast<streamsize>(__take);
+    }
+
+    pos_type seekoff(off_type __off, int __way, unsigned int __which) override {
+        if (__which & ios_base::in) {
+            ptrdiff_t __base = (__way == ios_base::beg)   ? 0
+                               : (__way == ios_base::cur) ? static_cast<ptrdiff_t>(__rpos_)
+                                                          : static_cast<ptrdiff_t>(__buf_.size());
+            ptrdiff_t __np = __base + __off;
+            if (__np < 0 || static_cast<size_t>(__np) > __buf_.size()) return pos_type(-1);
+            __rpos_ = static_cast<size_t>(__np);
+            return static_cast<pos_type>(__rpos_);
+        }
+        if (__which & ios_base::out) {
+            return static_cast<pos_type>(__buf_.size());
+        }
+        return pos_type(-1);
+    }
+
+    pos_type seekpos(pos_type __pos, unsigned int __which) override {
+        return seekoff(__pos, ios_base::beg, __which);
+    }
+
+  public:
+    explicit basic_stringbuf(ios_base::openmode __mode = ios_base::in | ios_base::out)
+        : __buf_(), __rpos_(0), __mode_(__mode) {}
+
+    explicit basic_stringbuf(const __string_t& __s, ios_base::openmode __mode = ios_base::in | ios_base::out)
+        : __buf_(__s), __rpos_(0), __mode_(__mode) {}
+
+    __string_t str() const { return __buf_; }
+    void str(const __string_t& __s) {
+        __buf_ = __s;
+        __rpos_ = 0;
+    }
+};
+
+template <class _CharT, class _Traits, class _Alloc>
+class basic_istringstream : public basic_istream<_CharT, _Traits> {
+    basic_stringbuf<_CharT, _Traits, _Alloc> __sb_;
+
+  public:
+    typedef basic_string<_CharT, _Traits, _Alloc> __string_t;
+
+    explicit basic_istringstream(ios_base::openmode __mode = ios_base::in)
+        : basic_istream<_CharT, _Traits>(&__sb_), __sb_(__mode | ios_base::in) {
+        this->init(&__sb_);
+    }
+
+    explicit basic_istringstream(const __string_t& __s, ios_base::openmode __mode = ios_base::in)
+        : basic_istream<_CharT, _Traits>(&__sb_), __sb_(__s, __mode | ios_base::in) {
+        this->init(&__sb_);
+    }
+
+    basic_stringbuf<_CharT, _Traits, _Alloc>* rdbuf() const noexcept {
+        return const_cast<basic_stringbuf<_CharT, _Traits, _Alloc>*>(&__sb_);
+    }
+    __string_t str() const { return __sb_.str(); }
+    void str(const __string_t& __s) {
+        __sb_.str(__s);
+        this->clear();
+    }
+};
+
+template <class _CharT, class _Traits, class _Alloc>
+class basic_ostringstream : public basic_ostream<_CharT, _Traits> {
+    basic_stringbuf<_CharT, _Traits, _Alloc> __sb_;
+
+  public:
+    typedef basic_string<_CharT, _Traits, _Alloc> __string_t;
+
+    explicit basic_ostringstream(ios_base::openmode __mode = ios_base::out)
+        : basic_ostream<_CharT, _Traits>(&__sb_), __sb_(__mode | ios_base::out) {
+        this->init(&__sb_);
+    }
+
+    explicit basic_ostringstream(const __string_t& __s, ios_base::openmode __mode = ios_base::out)
+        : basic_ostream<_CharT, _Traits>(&__sb_), __sb_(__s, __mode | ios_base::out) {
+        this->init(&__sb_);
+    }
+
+    basic_stringbuf<_CharT, _Traits, _Alloc>* rdbuf() const noexcept {
+        return const_cast<basic_stringbuf<_CharT, _Traits, _Alloc>*>(&__sb_);
+    }
+    __string_t str() const { return __sb_.str(); }
+    void str(const __string_t& __s) {
+        __sb_.str(__s);
+        this->clear();
+    }
+};
+
+template <class _CharT, class _Traits, class _Alloc>
+class basic_stringstream : public basic_iostream<_CharT, _Traits> {
+    basic_stringbuf<_CharT, _Traits, _Alloc> __sb_;
+
+  public:
+    typedef basic_string<_CharT, _Traits, _Alloc> __string_t;
+
+    explicit basic_stringstream(ios_base::openmode __mode = ios_base::in | ios_base::out)
+        : basic_iostream<_CharT, _Traits>(&__sb_), __sb_(__mode) {
+        this->init(&__sb_);
+    }
+
+    explicit basic_stringstream(const __string_t& __s, ios_base::openmode __mode = ios_base::in | ios_base::out)
+        : basic_iostream<_CharT, _Traits>(&__sb_), __sb_(__s, __mode) {
+        this->init(&__sb_);
+    }
+
+    basic_stringbuf<_CharT, _Traits, _Alloc>* rdbuf() const noexcept {
+        return const_cast<basic_stringbuf<_CharT, _Traits, _Alloc>*>(&__sb_);
+    }
+    __string_t str() const { return __sb_.str(); }
+    void str(const __string_t& __s) {
+        __sb_.str(__s);
+        this->clear();
+    }
+};
+
+} // namespace std

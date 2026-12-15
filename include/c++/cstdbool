@@ -1,0 +1,8 @@
+// C++ wrapper for <stdbool.h> (no-op in C++)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>

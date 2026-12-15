@@ -379,7 +379,22 @@ FILE* stderr = &g_stderr_obj;
             argv = vec;
         }
     }
+    using InitFn = void (*)();
+    extern InitFn __init_array_start[] __attribute__((weak));
+    extern InitFn __init_array_end[] __attribute__((weak));
+    extern InitFn __fini_array_start[] __attribute__((weak));
+    extern InitFn __fini_array_end[] __attribute__((weak));
+    if (__init_array_start && __init_array_end) {
+        for (InitFn* fn = __init_array_start; fn < __init_array_end; ++fn) {
+            if (*fn) (*fn)();
+        }
+    }
     const int rc = main(argc, argv);
+    if (__fini_array_start && __fini_array_end) {
+        for (InitFn* fn = __fini_array_end; fn > __fini_array_start; --fn) {
+            if (fn[-1]) fn[-1]();
+        }
+    }
     _exit(rc);
 }
 
@@ -1252,6 +1267,14 @@ void* malloc(size_t size) {
     }
     HeapBlk* nb = grow_heap(size);
     if (!nb) return nullptr;
+    if (nb->size >= size + sizeof(HeapBlk) + 16u) {
+        auto* split = reinterpret_cast<HeapBlk*>(reinterpret_cast<uint8_t*>(nb + 1) + size);
+        split->size = nb->size - size - sizeof(HeapBlk);
+        split->used = false;
+        split->next = nb->next;
+        nb->size = size;
+        nb->next = split;
+    }
     nb->used = true;
     return nb + 1;
 }

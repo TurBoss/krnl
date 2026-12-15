@@ -1,0 +1,315 @@
+// Output stream std::basic_ostream and standard manipulators
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <cstdio>
+#include <cstring>
+#include <ios>
+#include <string>
+#include <string_view>
+
+namespace std {
+
+template <class _CharT, class _Traits> class basic_ostream : virtual public basic_ios<_CharT, _Traits> {
+  public:
+    typedef _CharT char_type;
+    typedef _Traits traits_type;
+    typedef typename _Traits::int_type int_type;
+    typedef typename _Traits::pos_type pos_type;
+    typedef typename _Traits::off_type off_type;
+
+  private:
+    void __write_padded(const _CharT* __s, streamsize __len) {
+        if (!this->good() || !this->rdbuf()) {
+            this->setstate(ios_base::badbit);
+            return;
+        }
+        streamsize __w = this->width();
+        this->width(0);
+        streamsize __pad = (__w > __len) ? (__w - __len) : 0;
+        bool __left = (this->flags() & ios_base::adjustfield) == ios_base::left;
+        _CharT __fc = this->fill();
+        if (!__left) {
+            for (streamsize __i = 0; __i < __pad; ++__i) {
+                if (_Traits::eq_int_type(this->rdbuf()->sputc(__fc), _Traits::eof())) {
+                    this->setstate(ios_base::badbit);
+                    return;
+                }
+            }
+        }
+        if (__len > 0 && this->rdbuf()->sputn(__s, __len) != __len) {
+            this->setstate(ios_base::badbit);
+            return;
+        }
+        if (__left) {
+            for (streamsize __i = 0; __i < __pad; ++__i) {
+                if (_Traits::eq_int_type(this->rdbuf()->sputc(__fc), _Traits::eof())) {
+                    this->setstate(ios_base::badbit);
+                    return;
+                }
+            }
+        }
+        if (this->flags() & ios_base::unitbuf) flush();
+    }
+
+    template <class _UInt> void __put_uint(_UInt __v, bool __neg) {
+        char __buf[64];
+        auto __f = this->flags();
+        auto __base = __f & ios_base::basefield;
+        unsigned __radix = (__base == ios_base::hex) ? 16u : (__base == ios_base::oct) ? 8u : 10u;
+        const char* __digits = (__f & ios_base::uppercase) ? "0123456789ABCDEF" : "0123456789abcdef";
+
+        char __rev[64];
+        int __n = 0;
+        if (__v == 0) {
+            __rev[__n++] = '0';
+        } else {
+            while (__v > 0) {
+                __rev[__n++] = __digits[__v % __radix];
+                __v /= __radix;
+            }
+        }
+
+        int __pos = 0;
+        if (__radix == 10) {
+            if (__neg) __buf[__pos++] = '-';
+            else if (__f & ios_base::showpos) __buf[__pos++] = '+';
+        } else if ((__f & ios_base::showbase) && !(__n == 1 && __rev[0] == '0')) {
+            if (__radix == 16) {
+                __buf[__pos++] = '0';
+                __buf[__pos++] = (__f & ios_base::uppercase) ? 'X' : 'x';
+            } else if (__radix == 8) {
+                __buf[__pos++] = '0';
+            }
+        }
+        while (__n > 0) __buf[__pos++] = __rev[--__n];
+        __write_padded(__buf, __pos);
+    }
+
+    void __put_double(double __v) {
+        char __fmt[32];
+        int __fi = 0;
+        __fmt[__fi++] = '%';
+        auto __f = this->flags();
+        if (__f & ios_base::showpos) __fmt[__fi++] = '+';
+        if (__f & ios_base::showpoint) __fmt[__fi++] = '#';
+        __fmt[__fi++] = '.';
+        __fmt[__fi++] = '*';
+        auto __ff = __f & ios_base::floatfield;
+        if (__ff == ios_base::fixed) __fmt[__fi++] = 'f';
+        else if (__ff == ios_base::scientific) __fmt[__fi++] = (__f & ios_base::uppercase) ? 'E' : 'e';
+        else __fmt[__fi++] = (__f & ios_base::uppercase) ? 'G' : 'g';
+        __fmt[__fi] = '\0';
+
+        char __buf[128];
+        int __prec = static_cast<int>(this->precision());
+        if (__prec < 0) __prec = 6;
+        int __n = ::snprintf(__buf, sizeof(__buf), __fmt, __prec, __v);
+        if (__n > 0) __write_padded(__buf, static_cast<streamsize>(__n));
+    }
+
+  public:
+    explicit basic_ostream(basic_streambuf<_CharT, _Traits>* __sb) noexcept { this->init(__sb); }
+    ~basic_ostream() override = default;
+
+    basic_ostream& put(_CharT __c) {
+        if (!this->good() || !this->rdbuf() || _Traits::eq_int_type(this->rdbuf()->sputc(__c), _Traits::eof())) {
+            this->setstate(ios_base::badbit);
+        }
+        return *this;
+    }
+
+    basic_ostream& write(const _CharT* __s, streamsize __n) {
+        if (!this->good() || !this->rdbuf() || this->rdbuf()->sputn(__s, __n) != __n) {
+            this->setstate(ios_base::badbit);
+        }
+        return *this;
+    }
+
+    basic_ostream& flush() {
+        if (this->rdbuf() && this->rdbuf()->pubsync() == -1) this->setstate(ios_base::badbit);
+        return *this;
+    }
+
+    pos_type tellp() {
+        if (this->fail() || !this->rdbuf()) return pos_type(-1);
+        return this->rdbuf()->pubseekoff(0, ios_base::cur, ios_base::out);
+    }
+
+    basic_ostream& seekp(pos_type __pos) {
+        if (!this->fail() && this->rdbuf()) {
+            if (this->rdbuf()->pubseekpos(__pos, ios_base::out) == pos_type(-1)) this->setstate(ios_base::failbit);
+        }
+        return *this;
+    }
+
+    basic_ostream& seekp(off_type __off, ios_base::seekdir __dir) {
+        if (!this->fail() && this->rdbuf()) {
+            if (this->rdbuf()->pubseekoff(__off, __dir, ios_base::out) == pos_type(-1)) this->setstate(ios_base::failbit);
+        }
+        return *this;
+    }
+
+    basic_ostream& operator<<(basic_ostream& (*__pf)(basic_ostream&)) { return __pf(*this); }
+    basic_ostream& operator<<(basic_ios<_CharT, _Traits>& (*__pf)(basic_ios<_CharT, _Traits>&)) {
+        __pf(*this);
+        return *this;
+    }
+    basic_ostream& operator<<(ios_base& (*__pf)(ios_base&)) {
+        __pf(*this);
+        return *this;
+    }
+
+    basic_ostream& operator<<(bool __v) {
+        if (this->flags() & ios_base::boolalpha) {
+            const char* __s = __v ? "true" : "false";
+            __write_padded(__s, __v ? 4 : 5);
+        } else {
+            __put_uint<unsigned long>(__v ? 1ul : 0ul, false);
+        }
+        return *this;
+    }
+
+    basic_ostream& operator<<(short __v) {
+        bool __neg = __v < 0;
+        unsigned long __u = __neg ? (0ul - static_cast<unsigned long>(__v)) : static_cast<unsigned long>(__v);
+        if ((this->flags() & ios_base::basefield) != ios_base::dec && __neg) {
+            __u = static_cast<unsigned short>(__v);
+            __neg = false;
+        }
+        __put_uint(__u, __neg);
+        return *this;
+    }
+    basic_ostream& operator<<(unsigned short __v) { __put_uint<unsigned long>(__v, false); return *this; }
+
+    basic_ostream& operator<<(int __v) {
+        bool __neg = __v < 0;
+        unsigned long __u = __neg ? (0ul - static_cast<unsigned long>(__v)) : static_cast<unsigned long>(__v);
+        if ((this->flags() & ios_base::basefield) != ios_base::dec && __neg) {
+            __u = static_cast<unsigned int>(__v);
+            __neg = false;
+        }
+        __put_uint(__u, __neg);
+        return *this;
+    }
+    basic_ostream& operator<<(unsigned int __v) { __put_uint<unsigned long>(__v, false); return *this; }
+
+    basic_ostream& operator<<(long __v) {
+        bool __neg = __v < 0;
+        unsigned long __u = __neg ? (0ul - static_cast<unsigned long>(__v)) : static_cast<unsigned long>(__v);
+        if ((this->flags() & ios_base::basefield) != ios_base::dec && __neg) {
+            __u = static_cast<unsigned long>(__v);
+            __neg = false;
+        }
+        __put_uint(__u, __neg);
+        return *this;
+    }
+    basic_ostream& operator<<(unsigned long __v) { __put_uint(__v, false); return *this; }
+
+    basic_ostream& operator<<(long long __v) {
+        bool __neg = __v < 0;
+        unsigned long long __u = __neg ? (0ull - static_cast<unsigned long long>(__v)) : static_cast<unsigned long long>(__v);
+        if ((this->flags() & ios_base::basefield) != ios_base::dec && __neg) {
+            __u = static_cast<unsigned long long>(__v);
+            __neg = false;
+        }
+        __put_uint(__u, __neg);
+        return *this;
+    }
+    basic_ostream& operator<<(unsigned long long __v) { __put_uint(__v, false); return *this; }
+
+    basic_ostream& operator<<(float __v) { __put_double(static_cast<double>(__v)); return *this; }
+    basic_ostream& operator<<(double __v) { __put_double(__v); return *this; }
+    basic_ostream& operator<<(long double __v) { __put_double(static_cast<double>(__v)); return *this; }
+
+    basic_ostream& operator<<(const void* __p) {
+        char __buf[32];
+        int __n = ::snprintf(__buf, sizeof(__buf), "%p", __p);
+        if (__n > 0) __write_padded(__buf, static_cast<streamsize>(__n));
+        return *this;
+    }
+
+    basic_ostream& operator<<(basic_streambuf<_CharT, _Traits>* __sb) {
+        if (!__sb) {
+            this->setstate(ios_base::badbit);
+            return *this;
+        }
+        for (;;) {
+            int_type __c = __sb->sbumpc();
+            if (_Traits::eq_int_type(__c, _Traits::eof())) break;
+            if (_Traits::eq_int_type(this->rdbuf()->sputc(_Traits::to_char_type(__c)), _Traits::eof())) {
+                this->setstate(ios_base::badbit);
+                break;
+            }
+        }
+        return *this;
+    }
+
+    void __write_str(const _CharT* __s, streamsize __n) { __write_padded(__s, __n); }
+};
+
+template <class _CharT, class _Traits>
+basic_ostream<_CharT, _Traits>& operator<<(basic_ostream<_CharT, _Traits>& __os, _CharT __c) {
+    __os.__write_str(&__c, 1);
+    return __os;
+}
+
+template <class _Traits>
+basic_ostream<char, _Traits>& operator<<(basic_ostream<char, _Traits>& __os, signed char __c) {
+    char __ch = static_cast<char>(__c);
+    __os.__write_str(&__ch, 1);
+    return __os;
+}
+
+template <class _Traits>
+basic_ostream<char, _Traits>& operator<<(basic_ostream<char, _Traits>& __os, unsigned char __c) {
+    char __ch = static_cast<char>(__c);
+    __os.__write_str(&__ch, 1);
+    return __os;
+}
+
+template <class _CharT, class _Traits>
+basic_ostream<_CharT, _Traits>& operator<<(basic_ostream<_CharT, _Traits>& __os, const _CharT* __s) {
+    if (!__s) __s = "(null)";
+    __os.__write_str(__s, static_cast<streamsize>(_Traits::length(__s)));
+    return __os;
+}
+
+template <class _CharT, class _Traits, class _Alloc>
+basic_ostream<_CharT, _Traits>& operator<<(basic_ostream<_CharT, _Traits>& __os,
+                                           const basic_string<_CharT, _Traits, _Alloc>& __s) {
+    __os.__write_str(__s.data(), static_cast<streamsize>(__s.size()));
+    return __os;
+}
+
+template <class _CharT, class _Traits>
+basic_ostream<_CharT, _Traits>& operator<<(basic_ostream<_CharT, _Traits>& __os,
+                                           basic_string_view<_CharT, _Traits> __sv) {
+    __os.__write_str(__sv.data(), static_cast<streamsize>(__sv.size()));
+    return __os;
+}
+
+template <class _CharT, class _Traits>
+basic_ostream<_CharT, _Traits>& endl(basic_ostream<_CharT, _Traits>& __os) {
+    __os.put(static_cast<_CharT>('\n'));
+    __os.flush();
+    return __os;
+}
+
+template <class _CharT, class _Traits>
+basic_ostream<_CharT, _Traits>& ends(basic_ostream<_CharT, _Traits>& __os) {
+    __os.put(static_cast<_CharT>('\0'));
+    return __os;
+}
+
+template <class _CharT, class _Traits>
+basic_ostream<_CharT, _Traits>& flush(basic_ostream<_CharT, _Traits>& __os) {
+    __os.flush();
+    return __os;
+}
+
+} // namespace std

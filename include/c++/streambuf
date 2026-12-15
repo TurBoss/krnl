@@ -1,0 +1,130 @@
+// Stream buffer base class std::basic_streambuf
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <iosfwd>
+
+namespace std {
+
+template <class _CharT, class _Traits> class basic_streambuf {
+  public:
+    typedef _CharT char_type;
+    typedef _Traits traits_type;
+    typedef typename _Traits::int_type int_type;
+    typedef typename _Traits::pos_type pos_type;
+    typedef typename _Traits::off_type off_type;
+
+  protected:
+    _CharT* __eback_;
+    _CharT* __gptr_;
+    _CharT* __egptr_;
+    _CharT* __pbase_;
+    _CharT* __pptr_;
+    _CharT* __epptr_;
+
+    basic_streambuf() noexcept
+        : __eback_(nullptr), __gptr_(nullptr), __egptr_(nullptr), __pbase_(nullptr), __pptr_(nullptr),
+          __epptr_(nullptr) {}
+
+    _CharT* eback() const noexcept { return __eback_; }
+    _CharT* gptr() const noexcept { return __gptr_; }
+    _CharT* egptr() const noexcept { return __egptr_; }
+    void gbump(int __n) noexcept { __gptr_ += __n; }
+    void setg(_CharT* __gbeg, _CharT* __gnext, _CharT* __gend) noexcept {
+        __eback_ = __gbeg;
+        __gptr_ = __gnext;
+        __egptr_ = __gend;
+    }
+
+    _CharT* pbase() const noexcept { return __pbase_; }
+    _CharT* pptr() const noexcept { return __pptr_; }
+    _CharT* epptr() const noexcept { return __epptr_; }
+    void pbump(int __n) noexcept { __pptr_ += __n; }
+    void setp(_CharT* __pbeg, _CharT* __pend) noexcept {
+        __pbase_ = __pbeg;
+        __pptr_ = __pbeg;
+        __epptr_ = __pend;
+    }
+
+    virtual int sync() { return 0; }
+    virtual int_type underflow() { return _Traits::eof(); }
+    virtual int_type uflow() {
+        int_type __c = underflow();
+        if (!_Traits::eq_int_type(__c, _Traits::eof()) && __gptr_ < __egptr_) ++__gptr_;
+        return __c;
+    }
+    virtual int_type pbackfail(int_type = _Traits::eof()) { return _Traits::eof(); }
+    virtual int_type overflow(int_type = _Traits::eof()) { return _Traits::eof(); }
+
+    virtual streamsize xsgetn(_CharT* __s, streamsize __n) {
+        streamsize __count = 0;
+        while (__count < __n) {
+            int_type __c = sbumpc();
+            if (_Traits::eq_int_type(__c, _Traits::eof())) break;
+            __s[__count++] = _Traits::to_char_type(__c);
+        }
+        return __count;
+    }
+
+    virtual streamsize xsputn(const _CharT* __s, streamsize __n) {
+        streamsize __count = 0;
+        while (__count < __n) {
+            if (_Traits::eq_int_type(sputc(__s[__count]), _Traits::eof())) break;
+            ++__count;
+        }
+        return __count;
+    }
+
+    virtual pos_type seekoff(off_type, int, unsigned int) { return pos_type(-1); }
+    virtual pos_type seekpos(pos_type, unsigned int) { return pos_type(-1); }
+
+  public:
+    virtual ~basic_streambuf() = default;
+
+    int pubsync() { return sync(); }
+    pos_type pubseekoff(off_type __off, int __way, unsigned int __which) { return seekoff(__off, __way, __which); }
+    pos_type pubseekpos(pos_type __pos, unsigned int __which) { return seekpos(__pos, __which); }
+
+    int_type sgetc() {
+        if (__gptr_ < __egptr_) return _Traits::to_int_type(*__gptr_);
+        return underflow();
+    }
+
+    int_type sbumpc() {
+        if (__gptr_ < __egptr_) return _Traits::to_int_type(*__gptr_++);
+        return uflow();
+    }
+
+    int_type snextc() {
+        if (_Traits::eq_int_type(sbumpc(), _Traits::eof())) return _Traits::eof();
+        return sgetc();
+    }
+
+    int_type sputbackc(_CharT __c) {
+        if (__gptr_ > __eback_ && _Traits::eq(__c, __gptr_[-1])) return _Traits::to_int_type(*--__gptr_);
+        return pbackfail(_Traits::to_int_type(__c));
+    }
+
+    int_type sungetc() {
+        if (__gptr_ > __eback_) return _Traits::to_int_type(*--__gptr_);
+        return pbackfail(_Traits::eof());
+    }
+
+    streamsize sgetn(_CharT* __s, streamsize __n) { return xsgetn(__s, __n); }
+
+    int_type sputc(_CharT __c) {
+        if (__pptr_ < __epptr_) {
+            *__pptr_++ = __c;
+            return _Traits::to_int_type(__c);
+        }
+        return overflow(_Traits::to_int_type(__c));
+    }
+
+    streamsize sputn(const _CharT* __s, streamsize __n) { return xsputn(__s, __n); }
+};
+
+} // namespace std

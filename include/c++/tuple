@@ -1,0 +1,327 @@
+// Fixed-size heterogeneous collections: std::tuple, std::tie, std::make_tuple, std::apply
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <utility>
+
+namespace std {
+
+template <class _Tp> class reference_wrapper;
+
+namespace __detail {
+
+template <size_t _Ip, class _Tp> struct __tuple_leaf {
+    _Tp __value;
+
+    constexpr __tuple_leaf() : __value() {}
+    template <class _Up> constexpr explicit __tuple_leaf(_Up&& __u) : __value(std::forward<_Up>(__u)) {}
+    __tuple_leaf(const __tuple_leaf&) = default;
+    __tuple_leaf(__tuple_leaf&&) = default;
+
+    _KRNL_CONSTEXPR14 _Tp& __get() noexcept { return __value; }
+    constexpr const _Tp& __get() const noexcept { return __value; }
+};
+
+template <class _Seq, class... _Tp> struct __tuple_impl;
+template <size_t... _Ip, class... _Tp>
+struct __tuple_impl<index_sequence<_Ip...>, _Tp...> : __tuple_leaf<_Ip, _Tp>... {
+    constexpr __tuple_impl() : __tuple_leaf<_Ip, _Tp>()... {}
+    template <class... _Up>
+    constexpr explicit __tuple_impl(int, _Up&&... __u) : __tuple_leaf<_Ip, _Tp>(std::forward<_Up>(__u))... {}
+    __tuple_impl(const __tuple_impl&) = default;
+    __tuple_impl(__tuple_impl&&) = default;
+};
+
+template <size_t _Ip, class _Tp> constexpr _Tp& __leaf_get(__tuple_leaf<_Ip, _Tp>& __l) noexcept { return __l.__value; }
+template <size_t _Ip, class _Tp> constexpr const _Tp& __leaf_get(const __tuple_leaf<_Ip, _Tp>& __l) noexcept {
+    return __l.__value;
+}
+
+template <class... _Tp> struct __type_list {};
+template <size_t _Ip, class _List> struct __type_at;
+template <class _H, class... _T> struct __type_at<0, __type_list<_H, _T...>> { typedef _H type; };
+template <size_t _Ip, class _H, class... _T> struct __type_at<_Ip, __type_list<_H, _T...>> : __type_at<_Ip - 1, __type_list<_T...>> {};
+
+template <class _Tp, class... _List> struct __type_index;
+template <class _Tp> struct __type_index<_Tp> { static constexpr size_t value = 0; static constexpr size_t count = 0; };
+template <class _Tp, class _H, class... _Rest> struct __type_index<_Tp, _H, _Rest...> {
+    static constexpr size_t count = (is_same<_Tp, _H>::value ? 1 : 0) + __type_index<_Tp, _Rest...>::count;
+    static constexpr size_t value = is_same<_Tp, _H>::value ? 0 : 1 + __type_index<_Tp, _Rest...>::value;
+};
+
+template <bool...> struct __bool_pack {};
+template <bool... _Bs> struct __all : is_same<__bool_pack<true, _Bs...>, __bool_pack<_Bs..., true>> {};
+
+} // namespace __detail
+
+template <class... _Tp> struct tuple_size<tuple<_Tp...>> : integral_constant<size_t, sizeof...(_Tp)> {};
+template <size_t _Ip, class... _Tp> struct tuple_element<_Ip, tuple<_Tp...>> {
+    static_assert(_Ip < sizeof...(_Tp), "tuple_element index out of range");
+    typedef typename __detail::__type_at<_Ip, __detail::__type_list<_Tp...>>::type type;
+};
+
+template <class... _Tp> class tuple {
+    typedef __detail::__tuple_impl<index_sequence_for<_Tp...>, _Tp...> _Impl;
+    _Impl __impl_;
+
+    template <size_t _Ip, class... _Up> friend constexpr typename tuple_element<_Ip, tuple<_Up...>>::type& get(tuple<_Up...>&) noexcept;
+    template <size_t _Ip, class... _Up>
+    friend constexpr const typename tuple_element<_Ip, tuple<_Up...>>::type& get(const tuple<_Up...>&) noexcept;
+    template <size_t _Ip, class... _Up> friend constexpr typename tuple_element<_Ip, tuple<_Up...>>::type&& get(tuple<_Up...>&&) noexcept;
+    template <size_t _Ip, class... _Up>
+    friend constexpr const typename tuple_element<_Ip, tuple<_Up...>>::type&& get(const tuple<_Up...>&&) noexcept;
+    template <class...> friend class tuple;
+
+    template <class _Other, size_t... _Ip>
+    _KRNL_CONSTEXPR14 void __assign(_Other&& __o, index_sequence<_Ip...>) {
+        int __dummy[] = {0, ((void)(__detail::__leaf_get<_Ip>(__impl_) =
+                                        std::get<_Ip>(std::forward<_Other>(__o))), 0)...};
+        (void)__dummy;
+    }
+    template <size_t... _Ip> _KRNL_CONSTEXPR14 void __swap(tuple& __o, index_sequence<_Ip...>) {
+        int __dummy[] = {0, ((void)__swap_adl::__do_swap(__detail::__leaf_get<_Ip>(__impl_),
+                                                           __detail::__leaf_get<_Ip>(__o.__impl_)), 0)...};
+        (void)__dummy;
+    }
+    template <class _Other, size_t... _Ip>
+    constexpr tuple(int, _Other&& __o, index_sequence<_Ip...>) : __impl_(0, std::get<_Ip>(std::forward<_Other>(__o))...) {}
+
+  public:
+    template <class _Dummy = void,
+              class = typename enable_if<__detail::__all<is_default_constructible<_Tp>::value...>::value, _Dummy>::type>
+    constexpr tuple() : __impl_() {}
+
+    template <class _Dummy = void,
+              class = typename enable_if<sizeof...(_Tp) >= 1 && __detail::__all<is_copy_constructible<_Tp>::value...>::value,
+                                         _Dummy>::type>
+    constexpr tuple(const _Tp&... __args) : __impl_(0, __args...) {}
+
+    template <class... _Up,
+              class = typename enable_if<sizeof...(_Up) == sizeof...(_Tp) && sizeof...(_Tp) >= 1 &&
+                                         __detail::__all<is_constructible<_Tp, _Up&&>::value...>::value>::type>
+    constexpr tuple(_Up&&... __args) : __impl_(0, std::forward<_Up>(__args)...) {}
+
+    tuple(const tuple&) = default;
+    tuple(tuple&&) = default;
+
+    template <class... _Up,
+              class = typename enable_if<sizeof...(_Up) == sizeof...(_Tp) &&
+                                         __detail::__all<is_constructible<_Tp, const _Up&>::value...>::value>::type>
+    constexpr tuple(const tuple<_Up...>& __o) : tuple(0, __o, index_sequence_for<_Tp...>()) {}
+
+    template <class... _Up,
+              class = typename enable_if<sizeof...(_Up) == sizeof...(_Tp) &&
+                                         __detail::__all<is_constructible<_Tp, _Up&&>::value...>::value>::type>
+    constexpr tuple(tuple<_Up...>&& __o) : tuple(0, std::move(__o), index_sequence_for<_Tp...>()) {}
+
+    template <class _U1, class _U2, class = typename enable_if<sizeof...(_Tp) == 2 && is_same<_U1, _U1>::value>::type>
+    constexpr tuple(const pair<_U1, _U2>& __p) : __impl_(0, __p.first, __p.second) {}
+    template <class _U1, class _U2, class = typename enable_if<sizeof...(_Tp) == 2 && is_same<_U1, _U1>::value>::type>
+    constexpr tuple(pair<_U1, _U2>&& __p) : __impl_(0, std::forward<_U1>(__p.first), std::forward<_U2>(__p.second)) {}
+
+    _KRNL_CONSTEXPR14 tuple& operator=(const tuple& __o) {
+        __assign(__o, index_sequence_for<_Tp...>());
+        return *this;
+    }
+    _KRNL_CONSTEXPR14 tuple& operator=(tuple&& __o) {
+        __assign(std::move(__o), index_sequence_for<_Tp...>());
+        return *this;
+    }
+    template <class... _Up, class = typename enable_if<sizeof...(_Up) == sizeof...(_Tp)>::type>
+    _KRNL_CONSTEXPR14 tuple& operator=(const tuple<_Up...>& __o) {
+        __assign(__o, index_sequence_for<_Tp...>());
+        return *this;
+    }
+    template <class... _Up, class = typename enable_if<sizeof...(_Up) == sizeof...(_Tp)>::type>
+    _KRNL_CONSTEXPR14 tuple& operator=(tuple<_Up...>&& __o) {
+        __assign(std::move(__o), index_sequence_for<_Tp...>());
+        return *this;
+    }
+    template <class _U1, class _U2, class = typename enable_if<sizeof...(_Tp) == 2 && is_same<_U1, _U1>::value>::type>
+    _KRNL_CONSTEXPR14 tuple& operator=(const pair<_U1, _U2>& __p) {
+        __assign(__p, index_sequence_for<_Tp...>());
+        return *this;
+    }
+    template <class _U1, class _U2, class = typename enable_if<sizeof...(_Tp) == 2 && is_same<_U1, _U1>::value>::type>
+    _KRNL_CONSTEXPR14 tuple& operator=(pair<_U1, _U2>&& __p) {
+        __assign(std::move(__p), index_sequence_for<_Tp...>());
+        return *this;
+    }
+
+    _KRNL_CONSTEXPR14 void swap(tuple& __o) { __swap(__o, index_sequence_for<_Tp...>()); }
+};
+
+template <> class tuple<> {
+  public:
+    constexpr tuple() noexcept {}
+    _KRNL_CONSTEXPR14 void swap(tuple&) noexcept {}
+};
+
+#if __cplusplus >= 201703L
+template <class... _Tp> tuple(_Tp...) -> tuple<_Tp...>;
+template <class _T1, class _T2> tuple(pair<_T1, _T2>) -> tuple<_T1, _T2>;
+#endif
+
+template <size_t _Ip, class... _Tp>
+constexpr typename tuple_element<_Ip, tuple<_Tp...>>::type& get(tuple<_Tp...>& __t) noexcept {
+    return __detail::__leaf_get<_Ip>(__t.__impl_);
+}
+template <size_t _Ip, class... _Tp>
+constexpr const typename tuple_element<_Ip, tuple<_Tp...>>::type& get(const tuple<_Tp...>& __t) noexcept {
+    return __detail::__leaf_get<_Ip>(__t.__impl_);
+}
+template <size_t _Ip, class... _Tp>
+constexpr typename tuple_element<_Ip, tuple<_Tp...>>::type&& get(tuple<_Tp...>&& __t) noexcept {
+    return static_cast<typename tuple_element<_Ip, tuple<_Tp...>>::type&&>(__detail::__leaf_get<_Ip>(__t.__impl_));
+}
+template <size_t _Ip, class... _Tp>
+constexpr const typename tuple_element<_Ip, tuple<_Tp...>>::type&& get(const tuple<_Tp...>&& __t) noexcept {
+    return static_cast<const typename tuple_element<_Ip, tuple<_Tp...>>::type&&>(__detail::__leaf_get<_Ip>(__t.__impl_));
+}
+template <class _Tp, class... _Types> constexpr _Tp& get(tuple<_Types...>& __t) noexcept {
+    static_assert(__detail::__type_index<_Tp, _Types...>::count == 1, "type must occur exactly once in the tuple");
+    return std::get<__detail::__type_index<_Tp, _Types...>::value>(__t);
+}
+template <class _Tp, class... _Types> constexpr const _Tp& get(const tuple<_Types...>& __t) noexcept {
+    static_assert(__detail::__type_index<_Tp, _Types...>::count == 1, "type must occur exactly once in the tuple");
+    return std::get<__detail::__type_index<_Tp, _Types...>::value>(__t);
+}
+template <class _Tp, class... _Types> constexpr _Tp&& get(tuple<_Types...>&& __t) noexcept {
+    static_assert(__detail::__type_index<_Tp, _Types...>::count == 1, "type must occur exactly once in the tuple");
+    return std::get<__detail::__type_index<_Tp, _Types...>::value>(std::move(__t));
+}
+
+// Creation helpers.
+namespace __detail {
+struct __ignore_t {
+    template <class _Tp> constexpr const __ignore_t& operator=(const _Tp&) const noexcept { return *this; }
+};
+} // namespace __detail
+_KRNL_INLINE_VAR constexpr __detail::__ignore_t ignore{};
+
+template <class... _Tp> constexpr tuple<typename __detail::__unwrap_decay<_Tp>::type...> make_tuple(_Tp&&... __args) {
+    return tuple<typename __detail::__unwrap_decay<_Tp>::type...>(std::forward<_Tp>(__args)...);
+}
+template <class... _Tp> constexpr tuple<_Tp&...> tie(_Tp&... __args) noexcept { return tuple<_Tp&...>(__args...); }
+template <class... _Tp> constexpr tuple<_Tp&&...> forward_as_tuple(_Tp&&... __args) noexcept {
+    return tuple<_Tp&&...>(std::forward<_Tp>(__args)...);
+}
+
+// tuple_cat.
+namespace __detail {
+template <class... _Tuples> struct __cat_result;
+template <> struct __cat_result<> { typedef tuple<> type; };
+template <class... _Tp> struct __cat_result<tuple<_Tp...>> { typedef tuple<_Tp...> type; };
+template <class... _T1, class... _T2, class... _Rest>
+struct __cat_result<tuple<_T1...>, tuple<_T2...>, _Rest...> : __cat_result<tuple<_T1..., _T2...>, _Rest...> {};
+
+template <class _Result, size_t... _I1, size_t... _I2, class _Tup1, class _Tup2>
+constexpr _Result __cat2(index_sequence<_I1...>, index_sequence<_I2...>, _Tup1&& __a, _Tup2&& __b) {
+    return _Result(std::get<_I1>(std::forward<_Tup1>(__a))..., std::get<_I2>(std::forward<_Tup2>(__b))...);
+}
+inline constexpr tuple<> __cat() { return tuple<>(); }
+template <class _Tup> constexpr typename remove_cvref<_Tup>::type __cat(_Tup&& __t) { return std::forward<_Tup>(__t); }
+template <class _Tup1, class _Tup2, class... _Rest>
+constexpr typename __cat_result<typename remove_cvref<_Tup1>::type, typename remove_cvref<_Tup2>::type,
+                                typename remove_cvref<_Rest>::type...>::type
+__cat(_Tup1&& __a, _Tup2&& __b, _Rest&&... __rest) {
+    typedef typename __cat_result<typename remove_cvref<_Tup1>::type, typename remove_cvref<_Tup2>::type>::type _Head;
+    return __cat(__cat2<_Head>(make_index_sequence<tuple_size<typename remove_cvref<_Tup1>::type>::value>(),
+                               make_index_sequence<tuple_size<typename remove_cvref<_Tup2>::type>::value>(),
+                               std::forward<_Tup1>(__a), std::forward<_Tup2>(__b)),
+                 std::forward<_Rest>(__rest)...);
+}
+template <class _Tp> struct __as_tuple { typedef _Tp type; };
+template <class _T1, class _T2> struct __as_tuple<pair<_T1, _T2>> { typedef tuple<_T1, _T2> type; };
+} // namespace __detail
+
+template <class... _Tuples>
+constexpr typename __detail::__cat_result<typename __detail::__as_tuple<typename remove_cvref<_Tuples>::type>::type...>::type
+tuple_cat(_Tuples&&... __tpls) {
+    return __detail::__cat(typename __detail::__as_tuple<typename remove_cvref<_Tuples>::type>::type(
+        std::forward<_Tuples>(__tpls))...);
+}
+
+// Relational operators.
+namespace __detail {
+template <size_t _Ip, size_t _Np> struct __tuple_cmp {
+    template <class _Tp, class _Up> static constexpr bool __eq(const _Tp& __t, const _Up& __u) {
+        return std::get<_Ip>(__t) == std::get<_Ip>(__u) && __tuple_cmp<_Ip + 1, _Np>::__eq(__t, __u);
+    }
+    template <class _Tp, class _Up> static constexpr bool __lt(const _Tp& __t, const _Up& __u) {
+        return std::get<_Ip>(__t) < std::get<_Ip>(__u) ||
+               (!(std::get<_Ip>(__u) < std::get<_Ip>(__t)) && __tuple_cmp<_Ip + 1, _Np>::__lt(__t, __u));
+    }
+};
+template <size_t _Np> struct __tuple_cmp<_Np, _Np> {
+    template <class _Tp, class _Up> static constexpr bool __eq(const _Tp&, const _Up&) { return true; }
+    template <class _Tp, class _Up> static constexpr bool __lt(const _Tp&, const _Up&) { return false; }
+};
+} // namespace __detail
+
+template <class... _Tp, class... _Up> constexpr bool operator==(const tuple<_Tp...>& __t, const tuple<_Up...>& __u) {
+    static_assert(sizeof...(_Tp) == sizeof...(_Up), "cannot compare tuples of different sizes");
+    return __detail::__tuple_cmp<0, sizeof...(_Tp)>::__eq(__t, __u);
+}
+template <class... _Tp, class... _Up> constexpr bool operator!=(const tuple<_Tp...>& __t, const tuple<_Up...>& __u) {
+    return !(__t == __u);
+}
+template <class... _Tp, class... _Up> constexpr bool operator<(const tuple<_Tp...>& __t, const tuple<_Up...>& __u) {
+    static_assert(sizeof...(_Tp) == sizeof...(_Up), "cannot compare tuples of different sizes");
+    return __detail::__tuple_cmp<0, sizeof...(_Tp)>::__lt(__t, __u);
+}
+template <class... _Tp, class... _Up> constexpr bool operator>(const tuple<_Tp...>& __t, const tuple<_Up...>& __u) {
+    return __u < __t;
+}
+template <class... _Tp, class... _Up> constexpr bool operator<=(const tuple<_Tp...>& __t, const tuple<_Up...>& __u) {
+    return !(__u < __t);
+}
+template <class... _Tp, class... _Up> constexpr bool operator>=(const tuple<_Tp...>& __t, const tuple<_Up...>& __u) {
+    return !(__t < __u);
+}
+
+template <class... _Tp> _KRNL_CONSTEXPR14 inline void swap(tuple<_Tp...>& __a, tuple<_Tp...>& __b) { __a.swap(__b); }
+
+// pair's piecewise constructor.
+template <class _T1, class _T2>
+template <class... _Args1, class... _Args2>
+_KRNL_CONSTEXPR20 inline pair<_T1, _T2>::pair(piecewise_construct_t, tuple<_Args1...> __first_args,
+                                             tuple<_Args2...> __second_args)
+    : pair(__first_args, __second_args, index_sequence_for<_Args1...>(), index_sequence_for<_Args2...>()) {}
+
+template <class _T1, class _T2>
+template <class... _Args1, class... _Args2, size_t... _I1, size_t... _I2>
+_KRNL_CONSTEXPR20 inline pair<_T1, _T2>::pair(tuple<_Args1...>& __a, tuple<_Args2...>& __b, index_sequence<_I1...>,
+                                             index_sequence<_I2...>)
+    : first(std::forward<_Args1>(std::get<_I1>(__a))...), second(std::forward<_Args2>(std::get<_I2>(__b))...) {}
+
+// apply / make_from_tuple.
+namespace __detail {
+template <class _Fp, class _Tup, size_t... _Ip>
+constexpr auto __apply(_Fp&& __f, _Tup&& __t, index_sequence<_Ip...>)
+    -> decltype(__invoke(std::forward<_Fp>(__f), std::get<_Ip>(std::forward<_Tup>(__t))...)) {
+    return __invoke(std::forward<_Fp>(__f), std::get<_Ip>(std::forward<_Tup>(__t))...);
+}
+template <class _Tp, class _Tup, size_t... _Ip> constexpr _Tp __make_from_tuple(_Tup&& __t, index_sequence<_Ip...>) {
+    return _Tp(std::get<_Ip>(std::forward<_Tup>(__t))...);
+}
+} // namespace __detail
+
+template <class _Fp, class _Tup>
+constexpr auto apply(_Fp&& __f, _Tup&& __t)
+    -> decltype(__detail::__apply(std::forward<_Fp>(__f), std::forward<_Tup>(__t),
+                                  make_index_sequence<tuple_size<typename remove_reference<_Tup>::type>::value>())) {
+    return __detail::__apply(std::forward<_Fp>(__f), std::forward<_Tup>(__t),
+                             make_index_sequence<tuple_size<typename remove_reference<_Tup>::type>::value>());
+}
+template <class _Tp, class _Tup> constexpr _Tp make_from_tuple(_Tup&& __t) {
+    return __detail::__make_from_tuple<_Tp>(std::forward<_Tup>(__t),
+                                            make_index_sequence<tuple_size<typename remove_reference<_Tup>::type>::value>());
+}
+
+template <class _Tp, class _Alloc> struct uses_allocator;
+
+} // namespace std

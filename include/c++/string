@@ -1,0 +1,763 @@
+// Dynamic string container std::basic_string, std::string, and numeric conversions
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <string_view>
+
+namespace std {
+
+template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allocator<_CharT>> class basic_string {
+  public:
+    typedef _Traits traits_type;
+    typedef _CharT value_type;
+    typedef _Alloc allocator_type;
+    typedef size_t size_type;
+    typedef ptrdiff_t difference_type;
+    typedef _CharT& reference;
+    typedef const _CharT& const_reference;
+    typedef _CharT* pointer;
+    typedef const _CharT* const_pointer;
+    typedef _CharT* iterator;
+    typedef const _CharT* const_iterator;
+    typedef std::reverse_iterator<iterator> reverse_iterator;
+    typedef std::reverse_iterator<const_iterator> const_reverse_iterator;
+
+    static constexpr size_type npos = static_cast<size_type>(-1);
+
+  private:
+    _CharT* __data_;
+    size_type __size_;
+    size_type __cap_;
+    _Alloc __alloc_;
+
+    static _CharT* __empty_buf() noexcept {
+        static _CharT __z = _CharT();
+        return &__z;
+    }
+
+    void __ensure_cap(size_type __new_cap) {
+        if (__new_cap <= __cap_) return;
+        size_type __grow = __cap_ ? __cap_ * 2 : 16;
+        if (__grow < __new_cap) __grow = __new_cap;
+        _CharT* __nb = __alloc_.allocate(__grow + 1);
+        if (__size_ > 0) _Traits::copy(__nb, __data_, __size_);
+        __nb[__size_] = _CharT();
+        if (__cap_ > 0) __alloc_.deallocate(__data_, __cap_ + 1);
+        __data_ = __nb;
+        __cap_ = __grow;
+    }
+
+  public:
+    basic_string() noexcept : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_() {}
+    explicit basic_string(const _Alloc& __a) noexcept : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__a) {}
+
+    basic_string(size_type __count, _CharT __ch, const _Alloc& __a = _Alloc())
+        : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__a) {
+        assign(__count, __ch);
+    }
+
+    basic_string(const _CharT* __s, size_type __count, const _Alloc& __a = _Alloc())
+        : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__a) {
+        assign(__s, __count);
+    }
+
+    basic_string(const _CharT* __s, const _Alloc& __a = _Alloc())
+        : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__a) {
+        assign(__s, _Traits::length(__s));
+    }
+
+    basic_string(const basic_string& __o) : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__o.__alloc_) {
+        assign(__o.__data_, __o.__size_);
+    }
+
+    basic_string(const basic_string& __o, size_type __pos, size_type __count = npos, const _Alloc& __a = _Alloc())
+        : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__a) {
+        if (__pos > __o.__size_) __throw_out_of_range("basic_string::basic_string");
+        size_type __rlen = (__count < __o.__size_ - __pos) ? __count : (__o.__size_ - __pos);
+        assign(__o.__data_ + __pos, __rlen);
+    }
+
+    basic_string(basic_string&& __o) noexcept
+        : __data_(__o.__data_), __size_(__o.__size_), __cap_(__o.__cap_), __alloc_(move(__o.__alloc_)) {
+        __o.__data_ = __empty_buf();
+        __o.__size_ = 0;
+        __o.__cap_ = 0;
+    }
+
+    basic_string(initializer_list<_CharT> __il, const _Alloc& __a = _Alloc())
+        : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__a) {
+        assign(__il.begin(), __il.size());
+    }
+
+    explicit basic_string(basic_string_view<_CharT, _Traits> __sv, const _Alloc& __a = _Alloc())
+        : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__a) {
+        assign(__sv.data(), __sv.size());
+    }
+
+    template <class _InputIt, class = typename enable_if<__detail::__is_input_iterator<_InputIt>::value>::type>
+    basic_string(_InputIt __first, _InputIt __last, const _Alloc& __a = _Alloc())
+        : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__a) {
+        for (; __first != __last; ++__first) push_back(*__first);
+    }
+
+    ~basic_string() {
+        if (__cap_ > 0) __alloc_.deallocate(__data_, __cap_ + 1);
+    }
+
+    basic_string& operator=(const basic_string& __o) {
+        if (this != &__o) assign(__o.__data_, __o.__size_);
+        return *this;
+    }
+
+    basic_string& operator=(basic_string&& __o) noexcept {
+        if (this != &__o) {
+            if (__cap_ > 0) __alloc_.deallocate(__data_, __cap_ + 1);
+            __data_ = __o.__data_;
+            __size_ = __o.__size_;
+            __cap_ = __o.__cap_;
+            __alloc_ = move(__o.__alloc_);
+            __o.__data_ = __empty_buf();
+            __o.__size_ = 0;
+            __o.__cap_ = 0;
+        }
+        return *this;
+    }
+
+    basic_string& operator=(const _CharT* __s) { return assign(__s, _Traits::length(__s)); }
+    basic_string& operator=(_CharT __ch) { return assign(1, __ch); }
+    basic_string& operator=(initializer_list<_CharT> __il) { return assign(__il.begin(), __il.size()); }
+    basic_string& operator=(basic_string_view<_CharT, _Traits> __sv) { return assign(__sv.data(), __sv.size()); }
+
+    operator basic_string_view<_CharT, _Traits>() const noexcept {
+        return basic_string_view<_CharT, _Traits>(__data_, __size_);
+    }
+
+    basic_string& assign(const _CharT* __s, size_type __n) {
+        if (__n == 0) {
+            clear();
+            return *this;
+        }
+        if (__s >= __data_ && __s < __data_ + __size_) {
+            basic_string __tmp(__s, __n);
+            swap(__tmp);
+            return *this;
+        }
+        __ensure_cap(__n);
+        _Traits::copy(__data_, __s, __n);
+        __size_ = __n;
+        __data_[__size_] = _CharT();
+        return *this;
+    }
+
+    basic_string& assign(const _CharT* __s) { return assign(__s, _Traits::length(__s)); }
+    basic_string& assign(size_type __n, _CharT __ch) {
+        if (__n == 0) {
+            clear();
+            return *this;
+        }
+        __ensure_cap(__n);
+        _Traits::assign(__data_, __n, __ch);
+        __size_ = __n;
+        __data_[__size_] = _CharT();
+        return *this;
+    }
+    basic_string& assign(const basic_string& __o) { return assign(__o.__data_, __o.__size_); }
+
+    // Element access
+    reference at(size_type __i) {
+        if (__i >= __size_) __throw_out_of_range("basic_string::at");
+        return __data_[__i];
+    }
+    const_reference at(size_type __i) const {
+        if (__i >= __size_) __throw_out_of_range("basic_string::at");
+        return __data_[__i];
+    }
+    reference operator[](size_type __i) noexcept { return __data_[__i]; }
+    const_reference operator[](size_type __i) const noexcept { return __data_[__i]; }
+    reference front() noexcept { return __data_[0]; }
+    const_reference front() const noexcept { return __data_[0]; }
+    reference back() noexcept { return __data_[__size_ - 1]; }
+    const_reference back() const noexcept { return __data_[__size_ - 1]; }
+    const _CharT* data() const noexcept { return __data_; }
+    _CharT* data() noexcept { return __data_; }
+    const _CharT* c_str() const noexcept { return __data_; }
+
+    // Iterators
+    iterator begin() noexcept { return __data_; }
+    const_iterator begin() const noexcept { return __data_; }
+    const_iterator cbegin() const noexcept { return __data_; }
+    iterator end() noexcept { return __data_ + __size_; }
+    const_iterator end() const noexcept { return __data_ + __size_; }
+    const_iterator cend() const noexcept { return __data_ + __size_; }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    const_reverse_iterator crend() const noexcept { return const_reverse_iterator(begin()); }
+
+    // Capacity
+    _KRNL_NODISCARD bool empty() const noexcept { return __size_ == 0; }
+    size_type size() const noexcept { return __size_; }
+    size_type length() const noexcept { return __size_; }
+    size_type max_size() const noexcept { return numeric_limits<size_type>::max() / sizeof(_CharT) - 1; }
+    size_type capacity() const noexcept { return __cap_; }
+
+    void reserve(size_type __n) {
+        if (__n > __cap_) __ensure_cap(__n);
+    }
+
+    void shrink_to_fit() {
+        if (__size_ == 0) {
+            if (__cap_ > 0) {
+                __alloc_.deallocate(__data_, __cap_ + 1);
+                __data_ = __empty_buf();
+                __cap_ = 0;
+            }
+        } else if (__cap_ > __size_) {
+            _CharT* __nb = __alloc_.allocate(__size_ + 1);
+            _Traits::copy(__nb, __data_, __size_ + 1);
+            __alloc_.deallocate(__data_, __cap_ + 1);
+            __data_ = __nb;
+            __cap_ = __size_;
+        }
+    }
+
+    void clear() noexcept {
+        __size_ = 0;
+        if (__cap_ > 0) __data_[0] = _CharT();
+    }
+
+    void resize(size_type __n, _CharT __ch = _CharT()) {
+        if (__n > __size_) {
+            __ensure_cap(__n);
+            _Traits::assign(__data_ + __size_, __n - __size_, __ch);
+        }
+        __size_ = __n;
+        if (__cap_ > 0) __data_[__size_] = _CharT();
+    }
+
+    // Modifiers
+    void push_back(_CharT __ch) {
+        __ensure_cap(__size_ + 1);
+        __data_[__size_++] = __ch;
+        __data_[__size_] = _CharT();
+    }
+
+    void pop_back() noexcept {
+        if (__size_ > 0) __data_[--__size_] = _CharT();
+    }
+
+    basic_string& append(const _CharT* __s, size_type __n) {
+        if (__n == 0) return *this;
+        if (__s >= __data_ && __s < __data_ + __size_) {
+            basic_string __tmp(__s, __n);
+            return append(__tmp.__data_, __tmp.__size_);
+        }
+        __ensure_cap(__size_ + __n);
+        _Traits::copy(__data_ + __size_, __s, __n);
+        __size_ += __n;
+        __data_[__size_] = _CharT();
+        return *this;
+    }
+
+    basic_string& append(const _CharT* __s) { return append(__s, _Traits::length(__s)); }
+    basic_string& append(const basic_string& __o) { return append(__o.__data_, __o.__size_); }
+    basic_string& append(const basic_string& __o, size_type __pos, size_type __count = npos) {
+        if (__pos > __o.__size_) __throw_out_of_range("basic_string::append");
+        size_type __rlen = (__count < __o.__size_ - __pos) ? __count : (__o.__size_ - __pos);
+        return append(__o.__data_ + __pos, __rlen);
+    }
+    basic_string& append(size_type __n, _CharT __ch) {
+        if (__n == 0) return *this;
+        __ensure_cap(__size_ + __n);
+        _Traits::assign(__data_ + __size_, __n, __ch);
+        __size_ += __n;
+        __data_[__size_] = _CharT();
+        return *this;
+    }
+    basic_string& append(basic_string_view<_CharT, _Traits> __sv) { return append(__sv.data(), __sv.size()); }
+
+    basic_string& operator+=(const basic_string& __o) { return append(__o); }
+    basic_string& operator+=(const _CharT* __s) { return append(__s); }
+    basic_string& operator+=(_CharT __ch) {
+        push_back(__ch);
+        return *this;
+    }
+    basic_string& operator+=(basic_string_view<_CharT, _Traits> __sv) { return append(__sv); }
+
+    basic_string& insert(size_type __pos, const _CharT* __s, size_type __n) {
+        if (__pos > __size_) __throw_out_of_range("basic_string::insert");
+        if (__n == 0) return *this;
+        if (__s >= __data_ && __s < __data_ + __size_) {
+            basic_string __tmp(__s, __n);
+            return insert(__pos, __tmp.__data_, __tmp.__size_);
+        }
+        __ensure_cap(__size_ + __n);
+        _Traits::move(__data_ + __pos + __n, __data_ + __pos, __size_ - __pos);
+        _Traits::copy(__data_ + __pos, __s, __n);
+        __size_ += __n;
+        __data_[__size_] = _CharT();
+        return *this;
+    }
+    basic_string& insert(size_type __pos, const _CharT* __s) { return insert(__pos, __s, _Traits::length(__s)); }
+    basic_string& insert(size_type __pos, const basic_string& __o) { return insert(__pos, __o.__data_, __o.__size_); }
+    basic_string& insert(size_type __pos, size_type __n, _CharT __ch) {
+        if (__pos > __size_) __throw_out_of_range("basic_string::insert");
+        if (__n == 0) return *this;
+        __ensure_cap(__size_ + __n);
+        _Traits::move(__data_ + __pos + __n, __data_ + __pos, __size_ - __pos);
+        _Traits::assign(__data_ + __pos, __n, __ch);
+        __size_ += __n;
+        __data_[__size_] = _CharT();
+        return *this;
+    }
+    iterator insert(const_iterator __it, _CharT __ch) {
+        size_type __pos = static_cast<size_type>(__it - __data_);
+        insert(__pos, 1, __ch);
+        return __data_ + __pos;
+    }
+
+    basic_string& erase(size_type __pos = 0, size_type __count = npos) {
+        if (__pos > __size_) __throw_out_of_range("basic_string::erase");
+        size_type __rlen = (__count < __size_ - __pos) ? __count : (__size_ - __pos);
+        if (__rlen > 0) {
+            _Traits::move(__data_ + __pos, __data_ + __pos + __rlen, __size_ - __pos - __rlen);
+            __size_ -= __rlen;
+            __data_[__size_] = _CharT();
+        }
+        return *this;
+    }
+    iterator erase(const_iterator __it) {
+        size_type __pos = static_cast<size_type>(__it - __data_);
+        erase(__pos, 1);
+        return __data_ + __pos;
+    }
+    iterator erase(const_iterator __first, const_iterator __last) {
+        size_type __pos = static_cast<size_type>(__first - __data_);
+        erase(__pos, static_cast<size_type>(__last - __first));
+        return __data_ + __pos;
+    }
+
+    basic_string& replace(size_type __pos, size_type __count, const _CharT* __s, size_type __n) {
+        if (__pos > __size_) __throw_out_of_range("basic_string::replace");
+        size_type __rlen = (__count < __size_ - __pos) ? __count : (__size_ - __pos);
+        basic_string __tmp(__s, __n);
+        erase(__pos, __rlen);
+        insert(__pos, __tmp.__data_, __tmp.__size_);
+        return *this;
+    }
+    basic_string& replace(size_type __pos, size_type __count, const _CharT* __s) {
+        return replace(__pos, __count, __s, _Traits::length(__s));
+    }
+    basic_string& replace(size_type __pos, size_type __count, const basic_string& __o) {
+        return replace(__pos, __count, __o.__data_, __o.__size_);
+    }
+
+    basic_string substr(size_type __pos = 0, size_type __count = npos) const {
+        if (__pos > __size_) __throw_out_of_range("basic_string::substr");
+        size_type __rlen = (__count < __size_ - __pos) ? __count : (__size_ - __pos);
+        return basic_string(__data_ + __pos, __rlen);
+    }
+
+    size_type copy(_CharT* __dst, size_type __count, size_type __pos = 0) const {
+        if (__pos > __size_) __throw_out_of_range("basic_string::copy");
+        size_type __rlen = (__count < __size_ - __pos) ? __count : (__size_ - __pos);
+        _Traits::copy(__dst, __data_ + __pos, __rlen);
+        return __rlen;
+    }
+
+    void swap(basic_string& __o) noexcept {
+        using std::swap;
+        swap(__data_, __o.__data_);
+        swap(__size_, __o.__size_);
+        swap(__cap_, __o.__cap_);
+        swap(__alloc_, __o.__alloc_);
+    }
+
+    // Search
+    size_type find(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
+        if (__n == 0) return __pos <= __size_ ? __pos : npos;
+        if (__pos > __size_ || __n > __size_ - __pos) return npos;
+        for (size_type __i = __pos; __i <= __size_ - __n; ++__i) {
+            if (_Traits::compare(__data_ + __i, __s, __n) == 0) return __i;
+        }
+        return npos;
+    }
+    size_type find(const _CharT* __s, size_type __pos = 0) const noexcept {
+        return find(__s, __pos, _Traits::length(__s));
+    }
+    size_type find(const basic_string& __o, size_type __pos = 0) const noexcept {
+        return find(__o.__data_, __pos, __o.__size_);
+    }
+    size_type find(_CharT __ch, size_type __pos = 0) const noexcept {
+        if (__pos >= __size_) return npos;
+        const _CharT* __p = _Traits::find(__data_ + __pos, __size_ - __pos, __ch);
+        return __p ? static_cast<size_type>(__p - __data_) : npos;
+    }
+
+    size_type rfind(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
+        if (__n > __size_) return npos;
+        size_type __start = (__pos < __size_ - __n) ? __pos : (__size_ - __n);
+        for (size_type __i = __start + 1; __i > 0; --__i) {
+            if (_Traits::compare(__data_ + __i - 1, __s, __n) == 0) return __i - 1;
+        }
+        return npos;
+    }
+    size_type rfind(const _CharT* __s, size_type __pos = npos) const noexcept {
+        return rfind(__s, __pos, _Traits::length(__s));
+    }
+    size_type rfind(const basic_string& __o, size_type __pos = npos) const noexcept {
+        return rfind(__o.__data_, __pos, __o.__size_);
+    }
+    size_type rfind(_CharT __ch, size_type __pos = npos) const noexcept {
+        if (__size_ == 0) return npos;
+        size_type __i = (__pos < __size_) ? __pos : (__size_ - 1);
+        for (;; --__i) {
+            if (_Traits::eq(__data_[__i], __ch)) return __i;
+            if (__i == 0) break;
+        }
+        return npos;
+    }
+
+    size_type find_first_of(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
+        for (size_type __i = __pos; __i < __size_; ++__i) {
+            if (_Traits::find(__s, __n, __data_[__i])) return __i;
+        }
+        return npos;
+    }
+    size_type find_first_of(const _CharT* __s, size_type __pos = 0) const noexcept {
+        return find_first_of(__s, __pos, _Traits::length(__s));
+    }
+    size_type find_first_of(const basic_string& __o, size_type __pos = 0) const noexcept {
+        return find_first_of(__o.__data_, __pos, __o.__size_);
+    }
+    size_type find_first_of(_CharT __ch, size_type __pos = 0) const noexcept { return find(__ch, __pos); }
+
+    size_type find_last_of(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
+        if (__size_ == 0) return npos;
+        size_type __i = (__pos < __size_) ? __pos : (__size_ - 1);
+        for (;; --__i) {
+            if (_Traits::find(__s, __n, __data_[__i])) return __i;
+            if (__i == 0) break;
+        }
+        return npos;
+    }
+    size_type find_last_of(const _CharT* __s, size_type __pos = npos) const noexcept {
+        return find_last_of(__s, __pos, _Traits::length(__s));
+    }
+    size_type find_last_of(const basic_string& __o, size_type __pos = npos) const noexcept {
+        return find_last_of(__o.__data_, __pos, __o.__size_);
+    }
+    size_type find_last_of(_CharT __ch, size_type __pos = npos) const noexcept { return rfind(__ch, __pos); }
+
+    size_type find_first_not_of(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
+        for (size_type __i = __pos; __i < __size_; ++__i) {
+            if (!_Traits::find(__s, __n, __data_[__i])) return __i;
+        }
+        return npos;
+    }
+    size_type find_first_not_of(const _CharT* __s, size_type __pos = 0) const noexcept {
+        return find_first_not_of(__s, __pos, _Traits::length(__s));
+    }
+    size_type find_first_not_of(const basic_string& __o, size_type __pos = 0) const noexcept {
+        return find_first_not_of(__o.__data_, __pos, __o.__size_);
+    }
+    size_type find_first_not_of(_CharT __ch, size_type __pos = 0) const noexcept {
+        for (size_type __i = __pos; __i < __size_; ++__i) {
+            if (!_Traits::eq(__data_[__i], __ch)) return __i;
+        }
+        return npos;
+    }
+
+    size_type find_last_not_of(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
+        if (__size_ == 0) return npos;
+        size_type __i = (__pos < __size_) ? __pos : (__size_ - 1);
+        for (;; --__i) {
+            if (!_Traits::find(__s, __n, __data_[__i])) return __i;
+            if (__i == 0) break;
+        }
+        return npos;
+    }
+    size_type find_last_not_of(const _CharT* __s, size_type __pos = npos) const noexcept {
+        return find_last_not_of(__s, __pos, _Traits::length(__s));
+    }
+    size_type find_last_not_of(const basic_string& __o, size_type __pos = npos) const noexcept {
+        return find_last_not_of(__o.__data_, __pos, __o.__size_);
+    }
+    size_type find_last_not_of(_CharT __ch, size_type __pos = npos) const noexcept {
+        if (__size_ == 0) return npos;
+        size_type __i = (__pos < __size_) ? __pos : (__size_ - 1);
+        for (;; --__i) {
+            if (!_Traits::eq(__data_[__i], __ch)) return __i;
+            if (__i == 0) break;
+        }
+        return npos;
+    }
+
+    int compare(const _CharT* __s, size_type __n) const noexcept {
+        size_type __rlen = __size_ < __n ? __size_ : __n;
+        int __r = _Traits::compare(__data_, __s, __rlen);
+        if (__r != 0) return __r;
+        return __size_ < __n ? -1 : (__size_ > __n ? 1 : 0);
+    }
+    int compare(const basic_string& __o) const noexcept { return compare(__o.__data_, __o.__size_); }
+    int compare(const _CharT* __s) const noexcept { return compare(__s, _Traits::length(__s)); }
+    int compare(size_type __pos, size_type __count, const basic_string& __o) const {
+        if (__pos > __size_) __throw_out_of_range("basic_string::compare");
+        size_type __rlen = (__count < __size_ - __pos) ? __count : (__size_ - __pos);
+        size_type __mlen = __rlen < __o.__size_ ? __rlen : __o.__size_;
+        int __r = _Traits::compare(__data_ + __pos, __o.__data_, __mlen);
+        if (__r != 0) return __r;
+        return __rlen < __o.__size_ ? -1 : (__rlen > __o.__size_ ? 1 : 0);
+    }
+
+    bool starts_with(basic_string_view<_CharT, _Traits> __sv) const noexcept {
+        return __size_ >= __sv.size() && _Traits::compare(__data_, __sv.data(), __sv.size()) == 0;
+    }
+    bool ends_with(basic_string_view<_CharT, _Traits> __sv) const noexcept {
+        return __size_ >= __sv.size() && _Traits::compare(__data_ + (__size_ - __sv.size()), __sv.data(), __sv.size()) == 0;
+    }
+};
+
+typedef basic_string<char> string;
+
+template <class _C, class _T, class _A>
+void swap(basic_string<_C, _T, _A>& __a, basic_string<_C, _T, _A>& __b) noexcept { __a.swap(__b); }
+
+template <class _C, class _T, class _A>
+basic_string<_C, _T, _A> operator+(const basic_string<_C, _T, _A>& __a, const basic_string<_C, _T, _A>& __b) {
+    basic_string<_C, _T, _A> __r;
+    __r.reserve(__a.size() + __b.size());
+    __r.append(__a);
+    __r.append(__b);
+    return __r;
+}
+template <class _C, class _T, class _A>
+basic_string<_C, _T, _A> operator+(const basic_string<_C, _T, _A>& __a, const _C* __b) {
+    basic_string<_C, _T, _A> __r;
+    size_t __bl = _T::length(__b);
+    __r.reserve(__a.size() + __bl);
+    __r.append(__a);
+    __r.append(__b, __bl);
+    return __r;
+}
+template <class _C, class _T, class _A>
+basic_string<_C, _T, _A> operator+(const _C* __a, const basic_string<_C, _T, _A>& __b) {
+    basic_string<_C, _T, _A> __r;
+    size_t __al = _T::length(__a);
+    __r.reserve(__al + __b.size());
+    __r.append(__a, __al);
+    __r.append(__b);
+    return __r;
+}
+template <class _C, class _T, class _A>
+basic_string<_C, _T, _A> operator+(const basic_string<_C, _T, _A>& __a, _C __b) {
+    basic_string<_C, _T, _A> __r(__a);
+    __r.push_back(__b);
+    return __r;
+}
+template <class _C, class _T, class _A>
+basic_string<_C, _T, _A> operator+(_C __a, const basic_string<_C, _T, _A>& __b) {
+    basic_string<_C, _T, _A> __r;
+    __r.reserve(1 + __b.size());
+    __r.push_back(__a);
+    __r.append(__b);
+    return __r;
+}
+
+template <class _C, class _T, class _A>
+bool operator==(const basic_string<_C, _T, _A>& __a, const basic_string<_C, _T, _A>& __b) noexcept {
+    return __a.size() == __b.size() && __a.compare(__b) == 0;
+}
+template <class _C, class _T, class _A>
+bool operator==(const basic_string<_C, _T, _A>& __a, const _C* __b) noexcept { return __a.compare(__b) == 0; }
+template <class _C, class _T, class _A>
+bool operator==(const _C* __a, const basic_string<_C, _T, _A>& __b) noexcept { return __b.compare(__a) == 0; }
+
+template <class _C, class _T, class _A>
+bool operator!=(const basic_string<_C, _T, _A>& __a, const basic_string<_C, _T, _A>& __b) noexcept { return !(__a == __b); }
+template <class _C, class _T, class _A>
+bool operator!=(const basic_string<_C, _T, _A>& __a, const _C* __b) noexcept { return !(__a == __b); }
+template <class _C, class _T, class _A>
+bool operator!=(const _C* __a, const basic_string<_C, _T, _A>& __b) noexcept { return !(__a == __b); }
+
+template <class _C, class _T, class _A>
+bool operator<(const basic_string<_C, _T, _A>& __a, const basic_string<_C, _T, _A>& __b) noexcept { return __a.compare(__b) < 0; }
+template <class _C, class _T, class _A>
+bool operator<(const basic_string<_C, _T, _A>& __a, const _C* __b) noexcept { return __a.compare(__b) < 0; }
+template <class _C, class _T, class _A>
+bool operator<(const _C* __a, const basic_string<_C, _T, _A>& __b) noexcept { return __b.compare(__a) > 0; }
+
+template <class _C, class _T, class _A>
+bool operator<=(const basic_string<_C, _T, _A>& __a, const basic_string<_C, _T, _A>& __b) noexcept { return __a.compare(__b) <= 0; }
+template <class _C, class _T, class _A>
+bool operator<=(const basic_string<_C, _T, _A>& __a, const _C* __b) noexcept { return __a.compare(__b) <= 0; }
+template <class _C, class _T, class _A>
+bool operator<=(const _C* __a, const basic_string<_C, _T, _A>& __b) noexcept { return __b.compare(__a) >= 0; }
+
+template <class _C, class _T, class _A>
+bool operator>(const basic_string<_C, _T, _A>& __a, const basic_string<_C, _T, _A>& __b) noexcept { return __a.compare(__b) > 0; }
+template <class _C, class _T, class _A>
+bool operator>(const basic_string<_C, _T, _A>& __a, const _C* __b) noexcept { return __a.compare(__b) > 0; }
+template <class _C, class _T, class _A>
+bool operator>(const _C* __a, const basic_string<_C, _T, _A>& __b) noexcept { return __b.compare(__a) < 0; }
+
+template <class _C, class _T, class _A>
+bool operator>=(const basic_string<_C, _T, _A>& __a, const basic_string<_C, _T, _A>& __b) noexcept { return __a.compare(__b) >= 0; }
+template <class _C, class _T, class _A>
+bool operator>=(const basic_string<_C, _T, _A>& __a, const _C* __b) noexcept { return __a.compare(__b) >= 0; }
+template <class _C, class _T, class _A>
+bool operator>=(const _C* __a, const basic_string<_C, _T, _A>& __b) noexcept { return __b.compare(__a) <= 0; }
+
+template <> struct hash<string> {
+    size_t operator()(const string& __s) const noexcept { return __detail::__hash_bytes(__s.data(), __s.size()); }
+};
+
+// Numeric conversions
+inline string to_string(int __v) {
+    char __buf[32];
+    int __n = ::snprintf(__buf, sizeof(__buf), "%d", __v);
+    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+}
+inline string to_string(long __v) {
+    char __buf[32];
+    int __n = ::snprintf(__buf, sizeof(__buf), "%ld", __v);
+    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+}
+inline string to_string(long long __v) {
+    char __buf[32];
+    int __n = ::snprintf(__buf, sizeof(__buf), "%lld", __v);
+    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+}
+inline string to_string(unsigned __v) {
+    char __buf[32];
+    int __n = ::snprintf(__buf, sizeof(__buf), "%u", __v);
+    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+}
+inline string to_string(unsigned long __v) {
+    char __buf[32];
+    int __n = ::snprintf(__buf, sizeof(__buf), "%lu", __v);
+    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+}
+inline string to_string(unsigned long long __v) {
+    char __buf[32];
+    int __n = ::snprintf(__buf, sizeof(__buf), "%llu", __v);
+    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+}
+inline string to_string(float __v) {
+    char __buf[64];
+    int __n = ::snprintf(__buf, sizeof(__buf), "%f", static_cast<double>(__v));
+    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+}
+inline string to_string(double __v) {
+    char __buf[64];
+    int __n = ::snprintf(__buf, sizeof(__buf), "%f", __v);
+    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+}
+inline string to_string(long double __v) { return to_string(static_cast<double>(__v)); }
+
+inline long stol(const string& __str, size_t* __pos = nullptr, int __base = 10) {
+    const char* __s = __str.c_str();
+    char* __end = nullptr;
+    long __v = ::strtol(__s, &__end, __base);
+    if (__end == __s) __throw_invalid_argument("stol");
+    if (__pos) *__pos = static_cast<size_t>(__end - __s);
+    return __v;
+}
+
+inline int stoi(const string& __str, size_t* __pos = nullptr, int __base = 10) {
+    long __v = stol(__str, __pos, __base);
+    if (__v < numeric_limits<int>::min() || __v > numeric_limits<int>::max()) __throw_out_of_range("stoi");
+    return static_cast<int>(__v);
+}
+
+inline unsigned long stoul(const string& __str, size_t* __pos = nullptr, int __base = 10) {
+    const char* __s = __str.c_str();
+    char* __end = nullptr;
+    unsigned long __v = ::strtoul(__s, &__end, __base);
+    if (__end == __s) __throw_invalid_argument("stoul");
+    if (__pos) *__pos = static_cast<size_t>(__end - __s);
+    return __v;
+}
+
+inline unsigned long long stoull(const string& __str, size_t* __pos = nullptr, int __base = 10) {
+    const char* __s = __str.c_str();
+    const char* __p = __s;
+    while (::isspace(static_cast<unsigned char>(*__p))) ++__p;
+    bool __neg = false;
+    if (*__p == '+' || *__p == '-') {
+        __neg = (*__p == '-');
+        ++__p;
+    }
+    if (__base == 0) {
+        if (*__p == '0' && (__p[1] == 'x' || __p[1] == 'X')) {
+            __base = 16;
+            __p += 2;
+        } else if (*__p == '0') {
+            __base = 8;
+        } else {
+            __base = 10;
+        }
+    } else if (__base == 16 && *__p == '0' && (__p[1] == 'x' || __p[1] == 'X')) {
+        __p += 2;
+    }
+    unsigned long long __val = 0;
+    const char* __start = __p;
+    while (*__p) {
+        int __d = -1;
+        unsigned char __c = static_cast<unsigned char>(*__p);
+        if (__c >= '0' && __c <= '9') __d = __c - '0';
+        else if (__c >= 'a' && __c <= 'z') __d = __c - 'a' + 10;
+        else if (__c >= 'A' && __c <= 'Z') __d = __c - 'A' + 10;
+        if (__d < 0 || __d >= __base) break;
+        __val = __val * static_cast<unsigned long long>(__base) + static_cast<unsigned long long>(__d);
+        ++__p;
+    }
+    if (__p == __start) __throw_invalid_argument("stoull");
+    if (__pos) *__pos = static_cast<size_t>(__p - __s);
+    return __neg ? (0ULL - __val) : __val;
+}
+
+inline long long stoll(const string& __str, size_t* __pos = nullptr, int __base = 10) {
+    return static_cast<long long>(stoull(__str, __pos, __base));
+}
+
+inline float stof(const string& __str, size_t* __pos = nullptr) {
+    const char* __s = __str.c_str();
+    char* __end = nullptr;
+    float __v = ::strtof(__s, &__end);
+    if (__end == __s) __throw_invalid_argument("stof");
+    if (__pos) *__pos = static_cast<size_t>(__end - __s);
+    return __v;
+}
+
+inline double stod(const string& __str, size_t* __pos = nullptr) {
+    const char* __s = __str.c_str();
+    char* __end = nullptr;
+    double __v = ::strtod(__s, &__end);
+    if (__end == __s) __throw_invalid_argument("stod");
+    if (__pos) *__pos = static_cast<size_t>(__end - __s);
+    return __v;
+}
+
+inline long double stold(const string& __str, size_t* __pos = nullptr) {
+    return static_cast<long double>(stod(__str, __pos));
+}
+
+} // namespace std

@@ -1,0 +1,54 @@
+// Minimal freestanding C++ <cfenv> floating-point environment header
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+
+#ifndef FE_TONEAREST
+#define FE_TONEAREST  0x0000
+#define FE_DOWNWARD   0x0400
+#define FE_UPWARD     0x0800
+#define FE_TOWARDZERO 0x0c00
+#endif
+
+#ifndef FE_INVALID
+#define FE_INVALID    0x01
+#define FE_DIVBYZERO  0x04
+#define FE_OVERFLOW   0x08
+#define FE_UNDERFLOW  0x10
+#define FE_INEXACT    0x20
+#define FE_ALL_EXCEPT (FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT)
+#endif
+
+namespace std {
+
+typedef unsigned int fexcept_t;
+
+struct fenv_t {
+    unsigned int __cw;
+    unsigned int __sw;
+    unsigned int __mxcsr;
+};
+
+inline int feclearexcept(int) noexcept { return 0; }
+inline int fetestexcept(int) noexcept { return 0; }
+inline int feraiseexcept(int) noexcept { return 0; }
+inline int fegetexceptflag(fexcept_t* __flagp, int) noexcept {
+    if (__flagp) *__flagp = 0;
+    return 0;
+}
+inline int fesetexceptflag(const fexcept_t*, int) noexcept { return 0; }
+inline int fegetround() noexcept { return FE_TONEAREST; }
+inline int fesetround(int __r) noexcept { return __r == FE_TONEAREST ? 0 : -1; }
+inline int fegetenv(fenv_t* __envp) noexcept {
+    if (__envp) *__envp = {};
+    return 0;
+}
+inline int fesetenv(const fenv_t*) noexcept { return 0; }
+inline int feholdexcept(fenv_t* __envp) noexcept { return fegetenv(__envp); }
+inline int feupdateenv(const fenv_t*) noexcept { return 0; }
+
+} // namespace std

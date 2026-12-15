@@ -1,0 +1,252 @@
+// General utilities: std::pair, std::integer_sequence, std::in_place, tuple protocol for pairs
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__move>
+#include <cstddef>
+#include <initializer_list>
+
+namespace std {
+
+// integer_sequence (usable internally from C++11 on).
+template <class _Tp, _Tp... _Ip> struct integer_sequence {
+    typedef _Tp value_type;
+    static constexpr size_t size() noexcept { return sizeof...(_Ip); }
+};
+template <size_t... _Ip> using index_sequence = integer_sequence<size_t, _Ip...>;
+template <class _Tp, _Tp _Np> using make_integer_sequence = __make_integer_seq<integer_sequence, _Tp, _Np>;
+template <size_t _Np> using make_index_sequence = make_integer_sequence<size_t, _Np>;
+template <class... _Tp> using index_sequence_for = make_index_sequence<sizeof...(_Tp)>;
+
+// Tuple protocol.
+template <class _Tp> struct tuple_size;
+template <class _Tp> struct tuple_size<const _Tp> : integral_constant<size_t, tuple_size<_Tp>::value> {};
+template <class _Tp> struct tuple_size<volatile _Tp> : integral_constant<size_t, tuple_size<_Tp>::value> {};
+template <class _Tp> struct tuple_size<const volatile _Tp> : integral_constant<size_t, tuple_size<_Tp>::value> {};
+template <size_t _Ip, class _Tp> struct tuple_element;
+template <size_t _Ip, class _Tp> struct tuple_element<_Ip, const _Tp> {
+    typedef typename add_const<typename tuple_element<_Ip, _Tp>::type>::type type;
+};
+template <size_t _Ip, class _Tp> struct tuple_element<_Ip, volatile _Tp> {
+    typedef typename add_volatile<typename tuple_element<_Ip, _Tp>::type>::type type;
+};
+template <size_t _Ip, class _Tp> struct tuple_element<_Ip, const volatile _Tp> {
+    typedef typename add_cv<typename tuple_element<_Ip, _Tp>::type>::type type;
+};
+template <size_t _Ip, class _Tp> using tuple_element_t = typename tuple_element<_Ip, _Tp>::type;
+#if __cplusplus >= 201703L
+template <class _Tp> inline constexpr size_t tuple_size_v = tuple_size<_Tp>::value;
+#endif
+
+template <class... _Tp> class tuple;
+
+struct piecewise_construct_t {
+    explicit piecewise_construct_t() = default;
+};
+_KRNL_INLINE_VAR constexpr piecewise_construct_t piecewise_construct = piecewise_construct_t();
+
+struct in_place_t {
+    explicit in_place_t() = default;
+};
+_KRNL_INLINE_VAR constexpr in_place_t in_place{};
+template <class _Tp> struct in_place_type_t {
+    explicit in_place_type_t() = default;
+};
+template <size_t _Ip> struct in_place_index_t {
+    explicit in_place_index_t() = default;
+};
+#if __cplusplus >= 201703L
+template <class _Tp> inline constexpr in_place_type_t<_Tp> in_place_type{};
+template <size_t _Ip> inline constexpr in_place_index_t<_Ip> in_place_index{};
+#endif
+
+namespace __detail {
+struct __nonesuch {
+    __nonesuch() = delete;
+    __nonesuch(const __nonesuch&) = delete;
+    void operator=(const __nonesuch&) = delete;
+};
+template <class _Tp> struct __unwrap_ref { typedef _Tp type; };
+template <class _Tp> struct __unwrap_ref<reference_wrapper<_Tp>> { typedef _Tp& type; };
+template <class _Tp> struct __unwrap_decay { typedef typename __unwrap_ref<typename decay<_Tp>::type>::type type; };
+} // namespace __detail
+
+template <class _T1, class _T2> struct pair {
+    typedef _T1 first_type;
+    typedef _T2 second_type;
+
+    _T1 first;
+    _T2 second;
+
+    template <class _U1 = _T1, class _U2 = _T2,
+              class = typename enable_if<is_default_constructible<_U1>::value && is_default_constructible<_U2>::value>::type>
+    constexpr pair() : first(), second() {}
+
+    template <class _U1 = _T1, class _U2 = _T2,
+              class = typename enable_if<is_copy_constructible<_U1>::value && is_copy_constructible<_U2>::value>::type>
+    constexpr pair(const _T1& __a, const _T2& __b) : first(__a), second(__b) {}
+
+    template <class _U1, class _U2,
+              class = typename enable_if<is_constructible<_T1, _U1&&>::value && is_constructible<_T2, _U2&&>::value>::type>
+    constexpr pair(_U1&& __a, _U2&& __b) : first(std::forward<_U1>(__a)), second(std::forward<_U2>(__b)) {}
+
+    template <class _U1, class _U2,
+              class = typename enable_if<is_constructible<_T1, const _U1&>::value &&
+                                         is_constructible<_T2, const _U2&>::value>::type>
+    constexpr pair(const pair<_U1, _U2>& __p) : first(__p.first), second(__p.second) {}
+
+    template <class _U1, class _U2,
+              class = typename enable_if<is_constructible<_T1, _U1&&>::value && is_constructible<_T2, _U2&&>::value>::type>
+    constexpr pair(pair<_U1, _U2>&& __p) : first(std::forward<_U1>(__p.first)), second(std::forward<_U2>(__p.second)) {}
+
+    // Defined in <tuple>.
+    template <class... _Args1, class... _Args2>
+    _KRNL_CONSTEXPR20 pair(piecewise_construct_t, tuple<_Args1...> __first_args, tuple<_Args2...> __second_args);
+
+    pair(const pair&) = default;
+    pair(pair&&) = default;
+
+    _KRNL_CONSTEXPR20 pair& operator=(typename conditional<is_copy_assignable<_T1>::value && is_copy_assignable<_T2>::value,
+                                                          const pair&, const __detail::__nonesuch&>::type __p) {
+        first = __p.first;
+        second = __p.second;
+        return *this;
+    }
+    _KRNL_CONSTEXPR20 pair& operator=(typename conditional<is_move_assignable<_T1>::value && is_move_assignable<_T2>::value,
+                                                          pair&&, __detail::__nonesuch&&>::type __p) noexcept(
+        is_nothrow_move_assignable<_T1>::value && is_nothrow_move_assignable<_T2>::value) {
+        first = std::forward<_T1>(__p.first);
+        second = std::forward<_T2>(__p.second);
+        return *this;
+    }
+    template <class _U1, class _U2>
+    _KRNL_CONSTEXPR20 typename enable_if<is_assignable<_T1&, const _U1&>::value && is_assignable<_T2&, const _U2&>::value,
+                                         pair&>::type
+    operator=(const pair<_U1, _U2>& __p) {
+        first = __p.first;
+        second = __p.second;
+        return *this;
+    }
+    template <class _U1, class _U2>
+    _KRNL_CONSTEXPR20 typename enable_if<is_assignable<_T1&, _U1&&>::value && is_assignable<_T2&, _U2&&>::value, pair&>::type
+    operator=(pair<_U1, _U2>&& __p) {
+        first = std::forward<_U1>(__p.first);
+        second = std::forward<_U2>(__p.second);
+        return *this;
+    }
+
+    _KRNL_CONSTEXPR20 void swap(pair& __p) noexcept(is_nothrow_swappable<_T1>::value && is_nothrow_swappable<_T2>::value) {
+        using std::swap;
+        swap(first, __p.first);
+        swap(second, __p.second);
+    }
+
+  private:
+    template <class... _Args1, class... _Args2, size_t... _I1, size_t... _I2>
+    _KRNL_CONSTEXPR20 pair(tuple<_Args1...>& __a, tuple<_Args2...>& __b, index_sequence<_I1...>, index_sequence<_I2...>);
+};
+
+#if __cplusplus >= 201703L
+template <class _T1, class _T2> pair(_T1, _T2) -> pair<_T1, _T2>;
+#endif
+
+template <class _T1, class _T2> constexpr bool operator==(const pair<_T1, _T2>& __x, const pair<_T1, _T2>& __y) {
+    return __x.first == __y.first && __x.second == __y.second;
+}
+template <class _T1, class _T2> constexpr bool operator!=(const pair<_T1, _T2>& __x, const pair<_T1, _T2>& __y) {
+    return !(__x == __y);
+}
+template <class _T1, class _T2> constexpr bool operator<(const pair<_T1, _T2>& __x, const pair<_T1, _T2>& __y) {
+    return __x.first < __y.first || (!(__y.first < __x.first) && __x.second < __y.second);
+}
+template <class _T1, class _T2> constexpr bool operator>(const pair<_T1, _T2>& __x, const pair<_T1, _T2>& __y) {
+    return __y < __x;
+}
+template <class _T1, class _T2> constexpr bool operator<=(const pair<_T1, _T2>& __x, const pair<_T1, _T2>& __y) {
+    return !(__y < __x);
+}
+template <class _T1, class _T2> constexpr bool operator>=(const pair<_T1, _T2>& __x, const pair<_T1, _T2>& __y) {
+    return !(__x < __y);
+}
+
+template <class _T1, class _T2>
+_KRNL_CONSTEXPR20 inline typename enable_if<is_swappable<_T1>::value && is_swappable<_T2>::value>::type
+swap(pair<_T1, _T2>& __x, pair<_T1, _T2>& __y) noexcept(noexcept(__x.swap(__y))) {
+    __x.swap(__y);
+}
+
+template <class _T1, class _T2>
+constexpr pair<typename __detail::__unwrap_decay<_T1>::type, typename __detail::__unwrap_decay<_T2>::type>
+make_pair(_T1&& __a, _T2&& __b) {
+    return pair<typename __detail::__unwrap_decay<_T1>::type, typename __detail::__unwrap_decay<_T2>::type>(
+        std::forward<_T1>(__a), std::forward<_T2>(__b));
+}
+
+template <class _T1, class _T2> struct tuple_size<pair<_T1, _T2>> : integral_constant<size_t, 2> {};
+template <class _T1, class _T2> struct tuple_element<0, pair<_T1, _T2>> { typedef _T1 type; };
+template <class _T1, class _T2> struct tuple_element<1, pair<_T1, _T2>> { typedef _T2 type; };
+
+namespace __detail {
+template <size_t _Ip> struct __pair_get;
+template <> struct __pair_get<0> {
+    template <class _T1, class _T2> static constexpr _T1& __get(pair<_T1, _T2>& __p) noexcept { return __p.first; }
+    template <class _T1, class _T2> static constexpr const _T1& __get(const pair<_T1, _T2>& __p) noexcept { return __p.first; }
+    template <class _T1, class _T2> static constexpr _T1&& __get(pair<_T1, _T2>&& __p) noexcept {
+        return std::forward<_T1>(__p.first);
+    }
+    template <class _T1, class _T2> static constexpr const _T1&& __get(const pair<_T1, _T2>&& __p) noexcept {
+        return std::forward<const _T1>(__p.first);
+    }
+};
+template <> struct __pair_get<1> {
+    template <class _T1, class _T2> static constexpr _T2& __get(pair<_T1, _T2>& __p) noexcept { return __p.second; }
+    template <class _T1, class _T2> static constexpr const _T2& __get(const pair<_T1, _T2>& __p) noexcept { return __p.second; }
+    template <class _T1, class _T2> static constexpr _T2&& __get(pair<_T1, _T2>&& __p) noexcept {
+        return std::forward<_T2>(__p.second);
+    }
+    template <class _T1, class _T2> static constexpr const _T2&& __get(const pair<_T1, _T2>&& __p) noexcept {
+        return std::forward<const _T2>(__p.second);
+    }
+};
+} // namespace __detail
+
+template <size_t _Ip, class _T1, class _T2>
+constexpr typename tuple_element<_Ip, pair<_T1, _T2>>::type& get(pair<_T1, _T2>& __p) noexcept {
+    return __detail::__pair_get<_Ip>::__get(__p);
+}
+template <size_t _Ip, class _T1, class _T2>
+constexpr const typename tuple_element<_Ip, pair<_T1, _T2>>::type& get(const pair<_T1, _T2>& __p) noexcept {
+    return __detail::__pair_get<_Ip>::__get(__p);
+}
+template <size_t _Ip, class _T1, class _T2>
+constexpr typename tuple_element<_Ip, pair<_T1, _T2>>::type&& get(pair<_T1, _T2>&& __p) noexcept {
+    return __detail::__pair_get<_Ip>::__get(std::move(__p));
+}
+template <size_t _Ip, class _T1, class _T2>
+constexpr const typename tuple_element<_Ip, pair<_T1, _T2>>::type&& get(const pair<_T1, _T2>&& __p) noexcept {
+    return __detail::__pair_get<_Ip>::__get(std::move(__p));
+}
+template <class _Tp, class _Up> constexpr _Tp& get(pair<_Tp, _Up>& __p) noexcept { return __p.first; }
+template <class _Tp, class _Up> constexpr const _Tp& get(const pair<_Tp, _Up>& __p) noexcept { return __p.first; }
+template <class _Tp, class _Up> constexpr _Tp&& get(pair<_Tp, _Up>&& __p) noexcept { return std::move(__p.first); }
+template <class _Tp, class _Up> constexpr _Tp& get(pair<_Up, _Tp>& __p) noexcept { return __p.second; }
+template <class _Tp, class _Up> constexpr const _Tp& get(const pair<_Up, _Tp>& __p) noexcept { return __p.second; }
+template <class _Tp, class _Up> constexpr _Tp&& get(pair<_Up, _Tp>&& __p) noexcept { return std::move(__p.second); }
+
+namespace rel_ops {
+template <class _Tp> inline bool operator!=(const _Tp& __x, const _Tp& __y) { return !(__x == __y); }
+template <class _Tp> inline bool operator>(const _Tp& __x, const _Tp& __y) { return __y < __x; }
+template <class _Tp> inline bool operator<=(const _Tp& __x, const _Tp& __y) { return !(__y < __x); }
+template <class _Tp> inline bool operator>=(const _Tp& __x, const _Tp& __y) { return !(__x < __y); }
+} // namespace rel_ops
+
+template <class _Ep> constexpr typename underlying_type<_Ep>::type to_underlying(_Ep __e) noexcept {
+    return static_cast<typename underlying_type<_Ep>::type>(__e);
+}
+
+[[noreturn]] inline void unreachable() { __builtin_unreachable(); }
+
+} // namespace std

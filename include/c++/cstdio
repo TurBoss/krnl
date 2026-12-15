@@ -1,0 +1,55 @@
+// C++ wrapper for <stdio.h>
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <stdio.h>
+
+namespace std {
+
+using ::size_t;
+using ::FILE;
+using ::stdin;
+using ::stdout;
+using ::stderr;
+using ::fopen;
+using ::fclose;
+using ::fflush;
+using ::setvbuf;
+using ::fread;
+using ::fwrite;
+using ::fseek;
+using ::ftell;
+using ::rewind;
+using ::feof;
+using ::ferror;
+using ::clearerr;
+using ::fgetc;
+using ::getc;
+using ::getchar;
+using ::ungetc;
+using ::fputc;
+using ::putc;
+using ::putchar;
+using ::fgets;
+using ::fputs;
+using ::puts;
+using ::vfprintf;
+using ::fprintf;
+using ::vprintf;
+using ::printf;
+using ::vsnprintf;
+using ::snprintf;
+using ::vsprintf;
+using ::sprintf;
+using ::vsscanf;
+using ::sscanf;
+using ::fscanf;
+using ::remove;
+using ::rename;
+using ::perror;
+
+} // namespace std

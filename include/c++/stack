@@ -1,0 +1,41 @@
+// Container adaptor std::stack
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <deque>
+
+namespace std {
+
+template <class _Tp, class _Container = deque<_Tp>> class stack {
+  protected:
+    _Container c;
+
+  public:
+    typedef _Container container_type;
+    typedef typename _Container::value_type value_type;
+    typedef typename _Container::size_type size_type;
+    typedef typename _Container::reference reference;
+    typedef typename _Container::const_reference const_reference;
+
+    stack() : c() {}
+    explicit stack(const _Container& __cont) : c(__cont) {}
+    explicit stack(_Container&& __cont) : c(move(__cont)) {}
+
+    reference top() { return c.back(); }
+    const_reference top() const { return c.back(); }
+    _KRNL_NODISCARD bool empty() const { return c.empty(); }
+    size_type size() const { return c.size(); }
+
+    void push(const value_type& __v) { c.push_back(__v); }
+    void push(value_type&& __v) { c.push_back(move(__v)); }
+    template <class... _Args> void emplace(_Args&&... __args) { c.emplace_back(forward<_Args>(__args)...); }
+    void pop() { c.pop_back(); }
+    void swap(stack& __o) noexcept { c.swap(__o.c); }
+};
+
+} // namespace std

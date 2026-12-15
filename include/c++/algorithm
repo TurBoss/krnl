@@ -1,0 +1,882 @@
+// Standard C++ algorithms
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <memory>
+#include <utility>
+
+namespace std {
+
+// Non-modifying sequence operations
+template <class _InputIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 bool all_of(_InputIt __first, _InputIt __last, _UnaryPred __p) {
+    for (; __first != __last; ++__first) {
+        if (!__p(*__first)) return false;
+    }
+    return true;
+}
+
+template <class _InputIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 bool any_of(_InputIt __first, _InputIt __last, _UnaryPred __p) {
+    for (; __first != __last; ++__first) {
+        if (__p(*__first)) return true;
+    }
+    return false;
+}
+
+template <class _InputIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 bool none_of(_InputIt __first, _InputIt __last, _UnaryPred __p) {
+    for (; __first != __last; ++__first) {
+        if (__p(*__first)) return false;
+    }
+    return true;
+}
+
+template <class _InputIt, class _UnaryFn>
+_KRNL_CONSTEXPR20 _UnaryFn for_each(_InputIt __first, _InputIt __last, _UnaryFn __f) {
+    for (; __first != __last; ++__first) __f(*__first);
+    return __f;
+}
+
+template <class _InputIt, class _Tp>
+_KRNL_CONSTEXPR20 typename iterator_traits<_InputIt>::difference_type
+count(_InputIt __first, _InputIt __last, const _Tp& __value) {
+    typename iterator_traits<_InputIt>::difference_type __n = 0;
+    for (; __first != __last; ++__first) {
+        if (*__first == __value) ++__n;
+    }
+    return __n;
+}
+
+template <class _InputIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 typename iterator_traits<_InputIt>::difference_type
+count_if(_InputIt __first, _InputIt __last, _UnaryPred __p) {
+    typename iterator_traits<_InputIt>::difference_type __n = 0;
+    for (; __first != __last; ++__first) {
+        if (__p(*__first)) ++__n;
+    }
+    return __n;
+}
+
+template <class _InputIt1, class _InputIt2>
+_KRNL_CONSTEXPR20 pair<_InputIt1, _InputIt2> mismatch(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2) {
+    while (__first1 != __last1 && *__first1 == *__first2) {
+        ++__first1;
+        ++__first2;
+    }
+    return pair<_InputIt1, _InputIt2>(__first1, __first2);
+}
+
+template <class _InputIt1, class _InputIt2, class _BinaryPred>
+_KRNL_CONSTEXPR20 pair<_InputIt1, _InputIt2> mismatch(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2,
+                                                      _BinaryPred __p) {
+    while (__first1 != __last1 && __p(*__first1, *__first2)) {
+        ++__first1;
+        ++__first2;
+    }
+    return pair<_InputIt1, _InputIt2>(__first1, __first2);
+}
+
+template <class _InputIt1, class _InputIt2>
+_KRNL_CONSTEXPR20 pair<_InputIt1, _InputIt2> mismatch(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2,
+                                                      _InputIt2 __last2) {
+    while (__first1 != __last1 && __first2 != __last2 && *__first1 == *__first2) {
+        ++__first1;
+        ++__first2;
+    }
+    return pair<_InputIt1, _InputIt2>(__first1, __first2);
+}
+
+template <class _InputIt1, class _InputIt2, class _BinaryPred>
+_KRNL_CONSTEXPR20 pair<_InputIt1, _InputIt2> mismatch(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2,
+                                                      _InputIt2 __last2, _BinaryPred __p) {
+    while (__first1 != __last1 && __first2 != __last2 && __p(*__first1, *__first2)) {
+        ++__first1;
+        ++__first2;
+    }
+    return pair<_InputIt1, _InputIt2>(__first1, __first2);
+}
+
+template <class _InputIt1, class _InputIt2>
+_KRNL_CONSTEXPR20 bool equal(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2) {
+    for (; __first1 != __last1; ++__first1, (void)++__first2) {
+        if (!(*__first1 == *__first2)) return false;
+    }
+    return true;
+}
+
+template <class _InputIt1, class _InputIt2, class _BinaryPred>
+_KRNL_CONSTEXPR20 bool equal(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2, _BinaryPred __p) {
+    for (; __first1 != __last1; ++__first1, (void)++__first2) {
+        if (!__p(*__first1, *__first2)) return false;
+    }
+    return true;
+}
+
+template <class _InputIt1, class _InputIt2>
+_KRNL_CONSTEXPR20 bool equal(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2, _InputIt2 __last2) {
+    for (; __first1 != __last1 && __first2 != __last2; ++__first1, (void)++__first2) {
+        if (!(*__first1 == *__first2)) return false;
+    }
+    return __first1 == __last1 && __first2 == __last2;
+}
+
+template <class _InputIt1, class _InputIt2, class _BinaryPred>
+_KRNL_CONSTEXPR20 bool equal(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2, _InputIt2 __last2,
+                             _BinaryPred __p) {
+    for (; __first1 != __last1 && __first2 != __last2; ++__first1, (void)++__first2) {
+        if (!__p(*__first1, *__first2)) return false;
+    }
+    return __first1 == __last1 && __first2 == __last2;
+}
+
+template <class _InputIt, class _Tp>
+_KRNL_CONSTEXPR20 _InputIt find(_InputIt __first, _InputIt __last, const _Tp& __value) {
+    for (; __first != __last; ++__first) {
+        if (*__first == __value) return __first;
+    }
+    return __last;
+}
+
+template <class _InputIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 _InputIt find_if(_InputIt __first, _InputIt __last, _UnaryPred __p) {
+    for (; __first != __last; ++__first) {
+        if (__p(*__first)) return __first;
+    }
+    return __last;
+}
+
+template <class _InputIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 _InputIt find_if_not(_InputIt __first, _InputIt __last, _UnaryPred __p) {
+    for (; __first != __last; ++__first) {
+        if (!__p(*__first)) return __first;
+    }
+    return __last;
+}
+
+template <class _InputIt, class _ForwardIt>
+_KRNL_CONSTEXPR20 _InputIt find_first_of(_InputIt __first, _InputIt __last, _ForwardIt __s_first, _ForwardIt __s_last) {
+    for (; __first != __last; ++__first) {
+        for (_ForwardIt __it = __s_first; __it != __s_last; ++__it) {
+            if (*__first == *__it) return __first;
+        }
+    }
+    return __last;
+}
+
+template <class _ForwardIt>
+_KRNL_CONSTEXPR20 _ForwardIt adjacent_find(_ForwardIt __first, _ForwardIt __last) {
+    if (__first == __last) return __last;
+    _ForwardIt __next = __first;
+    ++__next;
+    for (; __next != __last; ++__next, (void)++__first) {
+        if (*__first == *__next) return __first;
+    }
+    return __last;
+}
+
+template <class _ForwardIt1, class _ForwardIt2>
+_KRNL_CONSTEXPR20 _ForwardIt1 search(_ForwardIt1 __first, _ForwardIt1 __last, _ForwardIt2 __s_first,
+                                     _ForwardIt2 __s_last) {
+    for (;; ++__first) {
+        _ForwardIt1 __it = __first;
+        for (_ForwardIt2 __s_it = __s_first;; ++__it, (void)++__s_it) {
+            if (__s_it == __s_last) return __first;
+            if (__it == __last) return __last;
+            if (!(*__it == *__s_it)) break;
+        }
+    }
+}
+
+// Modifying sequence operations
+template <class _InputIt, class _OutputIt>
+_KRNL_CONSTEXPR20 _OutputIt copy(_InputIt __first, _InputIt __last, _OutputIt __d_first) {
+    for (; __first != __last; ++__first, (void)++__d_first) *__d_first = *__first;
+    return __d_first;
+}
+
+template <class _InputIt, class _Size, class _OutputIt>
+_KRNL_CONSTEXPR20 _OutputIt copy_n(_InputIt __first, _Size __count, _OutputIt __result) {
+    if (__count > 0) {
+        *__result++ = *__first;
+        for (_Size __i = 1; __i < __count; ++__i) *__result++ = *++__first;
+    }
+    return __result;
+}
+
+template <class _InputIt, class _OutputIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 _OutputIt copy_if(_InputIt __first, _InputIt __last, _OutputIt __d_first, _UnaryPred __p) {
+    for (; __first != __last; ++__first) {
+        if (__p(*__first)) *__d_first++ = *__first;
+    }
+    return __d_first;
+}
+
+template <class _BidirIt1, class _BidirIt2>
+_KRNL_CONSTEXPR20 _BidirIt2 copy_backward(_BidirIt1 __first, _BidirIt1 __last, _BidirIt2 __d_last) {
+    while (__first != __last) *--__d_last = *--__last;
+    return __d_last;
+}
+
+template <class _InputIt, class _OutputIt>
+_KRNL_CONSTEXPR20 _OutputIt move(_InputIt __first, _InputIt __last, _OutputIt __d_first) {
+    for (; __first != __last; ++__first, (void)++__d_first) *__d_first = std::move(*__first);
+    return __d_first;
+}
+
+template <class _BidirIt1, class _BidirIt2>
+_KRNL_CONSTEXPR20 _BidirIt2 move_backward(_BidirIt1 __first, _BidirIt1 __last, _BidirIt2 __d_last) {
+    while (__first != __last) *--__d_last = std::move(*--__last);
+    return __d_last;
+}
+
+template <class _ForwardIt, class _Tp>
+_KRNL_CONSTEXPR20 void fill(_ForwardIt __first, _ForwardIt __last, const _Tp& __value) {
+    for (; __first != __last; ++__first) *__first = __value;
+}
+
+template <class _OutputIt, class _Size, class _Tp>
+_KRNL_CONSTEXPR20 _OutputIt fill_n(_OutputIt __first, _Size __count, const _Tp& __value) {
+    for (_Size __i = 0; __i < __count; ++__i) *__first++ = __value;
+    return __first;
+}
+
+template <class _ForwardIt, class _Gen>
+_KRNL_CONSTEXPR20 void generate(_ForwardIt __first, _ForwardIt __last, _Gen __g) {
+    for (; __first != __last; ++__first) *__first = __g();
+}
+
+template <class _OutputIt, class _Size, class _Gen>
+_KRNL_CONSTEXPR20 _OutputIt generate_n(_OutputIt __first, _Size __count, _Gen __g) {
+    for (_Size __i = 0; __i < __count; ++__i) *__first++ = __g();
+    return __first;
+}
+
+template <class _InputIt, class _OutputIt, class _UnaryOp>
+_KRNL_CONSTEXPR20 _OutputIt transform(_InputIt __first, _InputIt __last, _OutputIt __d_first, _UnaryOp __op) {
+    for (; __first != __last; ++__first, (void)++__d_first) *__d_first = __op(*__first);
+    return __d_first;
+}
+
+template <class _InputIt1, class _InputIt2, class _OutputIt, class _BinaryOp>
+_KRNL_CONSTEXPR20 _OutputIt transform(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2, _OutputIt __d_first,
+                                      _BinaryOp __op) {
+    for (; __first1 != __last1; ++__first1, (void)++__first2, (void)++__d_first) {
+        *__d_first = __op(*__first1, *__first2);
+    }
+    return __d_first;
+}
+
+template <class _ForwardIt, class _Tp>
+_KRNL_CONSTEXPR20 void replace(_ForwardIt __first, _ForwardIt __last, const _Tp& __old, const _Tp& __new) {
+    for (; __first != __last; ++__first) {
+        if (*__first == __old) *__first = __new;
+    }
+}
+
+template <class _ForwardIt, class _UnaryPred, class _Tp>
+_KRNL_CONSTEXPR20 void replace_if(_ForwardIt __first, _ForwardIt __last, _UnaryPred __p, const _Tp& __new) {
+    for (; __first != __last; ++__first) {
+        if (__p(*__first)) *__first = __new;
+    }
+}
+
+template <class _ForwardIt1, class _ForwardIt2>
+_KRNL_CONSTEXPR20 void iter_swap(_ForwardIt1 __a, _ForwardIt2 __b) {
+    using std::swap;
+    swap(*__a, *__b);
+}
+
+template <class _ForwardIt1, class _ForwardIt2>
+_KRNL_CONSTEXPR20 _ForwardIt2 swap_ranges(_ForwardIt1 __first1, _ForwardIt1 __last1, _ForwardIt2 __first2) {
+    for (; __first1 != __last1; ++__first1, (void)++__first2) iter_swap(__first1, __first2);
+    return __first2;
+}
+
+template <class _ForwardIt, class _Tp>
+_KRNL_CONSTEXPR20 _ForwardIt remove(_ForwardIt __first, _ForwardIt __last, const _Tp& __value) {
+    __first = find(__first, __last, __value);
+    if (__first != __last) {
+        for (_ForwardIt __i = __first; ++__i != __last;) {
+            if (!(*__i == __value)) *__first++ = std::move(*__i);
+        }
+    }
+    return __first;
+}
+
+template <class _ForwardIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 _ForwardIt remove_if(_ForwardIt __first, _ForwardIt __last, _UnaryPred __p) {
+    __first = find_if(__first, __last, __p);
+    if (__first != __last) {
+        for (_ForwardIt __i = __first; ++__i != __last;) {
+            if (!__p(*__i)) *__first++ = std::move(*__i);
+        }
+    }
+    return __first;
+}
+
+template <class _InputIt, class _OutputIt, class _Tp>
+_KRNL_CONSTEXPR20 _OutputIt remove_copy(_InputIt __first, _InputIt __last, _OutputIt __d_first, const _Tp& __value) {
+    for (; __first != __last; ++__first) {
+        if (!(*__first == __value)) *__d_first++ = *__first;
+    }
+    return __d_first;
+}
+
+template <class _InputIt, class _OutputIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 _OutputIt remove_copy_if(_InputIt __first, _InputIt __last, _OutputIt __d_first, _UnaryPred __p) {
+    for (; __first != __last; ++__first) {
+        if (!__p(*__first)) *__d_first++ = *__first;
+    }
+    return __d_first;
+}
+
+template <class _ForwardIt> _KRNL_CONSTEXPR20 _ForwardIt unique(_ForwardIt __first, _ForwardIt __last) {
+    if (__first == __last) return __last;
+    _ForwardIt __result = __first;
+    while (++__first != __last) {
+        if (!(*__result == *__first) && ++__result != __first) *__result = std::move(*__first);
+    }
+    return ++__result;
+}
+
+template <class _ForwardIt, class _BinaryPred>
+_KRNL_CONSTEXPR20 _ForwardIt unique(_ForwardIt __first, _ForwardIt __last, _BinaryPred __p) {
+    if (__first == __last) return __last;
+    _ForwardIt __result = __first;
+    while (++__first != __last) {
+        if (!__p(*__result, *__first) && ++__result != __first) *__result = std::move(*__first);
+    }
+    return ++__result;
+}
+
+template <class _BidirIt> _KRNL_CONSTEXPR20 void reverse(_BidirIt __first, _BidirIt __last) {
+    while ((__first != __last) && (__first != --__last)) {
+        iter_swap(__first++, __last);
+    }
+}
+
+template <class _BidirIt, class _OutputIt>
+_KRNL_CONSTEXPR20 _OutputIt reverse_copy(_BidirIt __first, _BidirIt __last, _OutputIt __d_first) {
+    while (__first != __last) *__d_first++ = *--__last;
+    return __d_first;
+}
+
+template <class _ForwardIt>
+_KRNL_CONSTEXPR20 _ForwardIt rotate(_ForwardIt __first, _ForwardIt __n_first, _ForwardIt __last) {
+    if (__first == __n_first) return __last;
+    if (__n_first == __last) return __first;
+    _ForwardIt __read = __n_first;
+    _ForwardIt __write = __first;
+    _ForwardIt __next_read = __first;
+    while (__read != __last) {
+        if (__write == __next_read) __next_read = __read;
+        iter_swap(__write++, __read++);
+    }
+    rotate(__write, __next_read, __last);
+    return __write;
+}
+
+template <class _ForwardIt, class _UnaryPred>
+_KRNL_CONSTEXPR20 _ForwardIt partition(_ForwardIt __first, _ForwardIt __last, _UnaryPred __p) {
+    __first = find_if_not(__first, __last, __p);
+    if (__first == __last) return __first;
+    for (_ForwardIt __i = next(__first); __i != __last; ++__i) {
+        if (__p(*__i)) {
+            iter_swap(__i, __first);
+            ++__first;
+        }
+    }
+    return __first;
+}
+
+// Min / max / clamp
+template <class _Tp> constexpr const _Tp& min(const _Tp& __a, const _Tp& __b) { return (__b < __a) ? __b : __a; }
+template <class _Tp, class _Comp> constexpr const _Tp& min(const _Tp& __a, const _Tp& __b, _Comp __comp) {
+    return __comp(__b, __a) ? __b : __a;
+}
+
+template <class _Tp> constexpr const _Tp& max(const _Tp& __a, const _Tp& __b) { return (__a < __b) ? __b : __a; }
+template <class _Tp, class _Comp> constexpr const _Tp& max(const _Tp& __a, const _Tp& __b, _Comp __comp) {
+    return __comp(__a, __b) ? __b : __a;
+}
+
+template <class _Tp> constexpr pair<const _Tp&, const _Tp&> minmax(const _Tp& __a, const _Tp& __b) {
+    return (__b < __a) ? pair<const _Tp&, const _Tp&>(__b, __a) : pair<const _Tp&, const _Tp&>(__a, __b);
+}
+template <class _Tp, class _Comp>
+constexpr pair<const _Tp&, const _Tp&> minmax(const _Tp& __a, const _Tp& __b, _Comp __comp) {
+    return __comp(__b, __a) ? pair<const _Tp&, const _Tp&>(__b, __a) : pair<const _Tp&, const _Tp&>(__a, __b);
+}
+
+template <class _Tp> constexpr const _Tp& clamp(const _Tp& __v, const _Tp& __lo, const _Tp& __hi) {
+    return (__v < __lo) ? __lo : (__hi < __v) ? __hi : __v;
+}
+template <class _Tp, class _Comp>
+constexpr const _Tp& clamp(const _Tp& __v, const _Tp& __lo, const _Tp& __hi, _Comp __comp) {
+    return __comp(__v, __lo) ? __lo : __comp(__hi, __v) ? __hi : __v;
+}
+
+template <class _ForwardIt> _KRNL_CONSTEXPR17 _ForwardIt min_element(_ForwardIt __first, _ForwardIt __last) {
+    if (__first == __last) return __last;
+    _ForwardIt __smallest = __first;
+    for (++__first; __first != __last; ++__first) {
+        if (*__first < *__smallest) __smallest = __first;
+    }
+    return __smallest;
+}
+
+template <class _ForwardIt, class _Comp>
+_KRNL_CONSTEXPR17 _ForwardIt min_element(_ForwardIt __first, _ForwardIt __last, _Comp __comp) {
+    if (__first == __last) return __last;
+    _ForwardIt __smallest = __first;
+    for (++__first; __first != __last; ++__first) {
+        if (__comp(*__first, *__smallest)) __smallest = __first;
+    }
+    return __smallest;
+}
+
+template <class _ForwardIt> _KRNL_CONSTEXPR17 _ForwardIt max_element(_ForwardIt __first, _ForwardIt __last) {
+    if (__first == __last) return __last;
+    _ForwardIt __largest = __first;
+    for (++__first; __first != __last; ++__first) {
+        if (*__largest < *__first) __largest = __first;
+    }
+    return __largest;
+}
+
+template <class _ForwardIt, class _Comp>
+_KRNL_CONSTEXPR17 _ForwardIt max_element(_ForwardIt __first, _ForwardIt __last, _Comp __comp) {
+    if (__first == __last) return __last;
+    _ForwardIt __largest = __first;
+    for (++__first; __first != __last; ++__first) {
+        if (__comp(*__largest, *__first)) __largest = __first;
+    }
+    return __largest;
+}
+
+template <class _ForwardIt>
+_KRNL_CONSTEXPR17 pair<_ForwardIt, _ForwardIt> minmax_element(_ForwardIt __first, _ForwardIt __last) {
+    if (__first == __last) return {__first, __first};
+    _ForwardIt __mn = __first, __mx = __first;
+    for (++__first; __first != __last; ++__first) {
+        if (*__first < *__mn) __mn = __first;
+        if (!(*__first < *__mx)) __mx = __first;
+    }
+    return {__mn, __mx};
+}
+
+template <class _Tp> _KRNL_CONSTEXPR17 _Tp min(initializer_list<_Tp> __il) {
+    return *min_element(__il.begin(), __il.end());
+}
+template <class _Tp, class _Comp> _KRNL_CONSTEXPR17 _Tp min(initializer_list<_Tp> __il, _Comp __comp) {
+    return *min_element(__il.begin(), __il.end(), __comp);
+}
+template <class _Tp> _KRNL_CONSTEXPR17 _Tp max(initializer_list<_Tp> __il) {
+    return *max_element(__il.begin(), __il.end());
+}
+template <class _Tp, class _Comp> _KRNL_CONSTEXPR17 _Tp max(initializer_list<_Tp> __il, _Comp __comp) {
+    return *max_element(__il.begin(), __il.end(), __comp);
+}
+
+template <class _InputIt1, class _InputIt2>
+_KRNL_CONSTEXPR20 bool lexicographical_compare(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2) {
+    for (; __f1 != __l1 && __f2 != __l2; ++__f1, (void)++__f2) {
+        if (*__f1 < *__f2) return true;
+        if (*__f2 < *__f1) return false;
+    }
+    return (__f1 == __l1) && (__f2 != __l2);
+}
+
+template <class _InputIt1, class _InputIt2, class _Comp>
+_KRNL_CONSTEXPR20 bool lexicographical_compare(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2,
+                                               _Comp __comp) {
+    for (; __f1 != __l1 && __f2 != __l2; ++__f1, (void)++__f2) {
+        if (__comp(*__f1, *__f2)) return true;
+        if (__comp(*__f2, *__f1)) return false;
+    }
+    return (__f1 == __l1) && (__f2 != __l2);
+}
+
+// Binary search on sorted ranges
+template <class _ForwardIt, class _Tp, class _Comp>
+_KRNL_CONSTEXPR20 _ForwardIt lower_bound(_ForwardIt __first, _ForwardIt __last, const _Tp& __value, _Comp __comp) {
+    typename iterator_traits<_ForwardIt>::difference_type __count = distance(__first, __last);
+    while (__count > 0) {
+        _ForwardIt __it = __first;
+        auto __step = __count / 2;
+        advance(__it, __step);
+        if (__comp(*__it, __value)) {
+            __first = ++__it;
+            __count -= __step + 1;
+        } else {
+            __count = __step;
+        }
+    }
+    return __first;
+}
+
+template <class _ForwardIt, class _Tp>
+_KRNL_CONSTEXPR20 _ForwardIt lower_bound(_ForwardIt __first, _ForwardIt __last, const _Tp& __value) {
+    return lower_bound(__first, __last, __value, less<>());
+}
+
+template <class _ForwardIt, class _Tp, class _Comp>
+_KRNL_CONSTEXPR20 _ForwardIt upper_bound(_ForwardIt __first, _ForwardIt __last, const _Tp& __value, _Comp __comp) {
+    typename iterator_traits<_ForwardIt>::difference_type __count = distance(__first, __last);
+    while (__count > 0) {
+        _ForwardIt __it = __first;
+        auto __step = __count / 2;
+        advance(__it, __step);
+        if (!__comp(__value, *__it)) {
+            __first = ++__it;
+            __count -= __step + 1;
+        } else {
+            __count = __step;
+        }
+    }
+    return __first;
+}
+
+template <class _ForwardIt, class _Tp>
+_KRNL_CONSTEXPR20 _ForwardIt upper_bound(_ForwardIt __first, _ForwardIt __last, const _Tp& __value) {
+    return upper_bound(__first, __last, __value, less<>());
+}
+
+template <class _ForwardIt, class _Tp, class _Comp>
+_KRNL_CONSTEXPR20 pair<_ForwardIt, _ForwardIt> equal_range(_ForwardIt __first, _ForwardIt __last, const _Tp& __value,
+                                                           _Comp __comp) {
+    return {lower_bound(__first, __last, __value, __comp), upper_bound(__first, __last, __value, __comp)};
+}
+
+template <class _ForwardIt, class _Tp>
+_KRNL_CONSTEXPR20 pair<_ForwardIt, _ForwardIt> equal_range(_ForwardIt __first, _ForwardIt __last, const _Tp& __value) {
+    return equal_range(__first, __last, __value, less<>());
+}
+
+template <class _ForwardIt, class _Tp, class _Comp>
+_KRNL_CONSTEXPR20 bool binary_search(_ForwardIt __first, _ForwardIt __last, const _Tp& __value, _Comp __comp) {
+    __first = lower_bound(__first, __last, __value, __comp);
+    return __first != __last && !__comp(__value, *__first);
+}
+
+template <class _ForwardIt, class _Tp>
+_KRNL_CONSTEXPR20 bool binary_search(_ForwardIt __first, _ForwardIt __last, const _Tp& __value) {
+    return binary_search(__first, __last, __value, less<>());
+}
+
+// Heap operations
+namespace __detail {
+template <class _RandomIt, class _Diff, class _Comp>
+void __sift_down(_RandomIt __first, _Diff __len, _Diff __start, _Comp __comp) {
+    _Diff __root = __start;
+    while (2 * __root + 1 < __len) {
+        _Diff __child = 2 * __root + 1;
+        if (__child + 1 < __len && __comp(*(__first + __child), *(__first + __child + 1))) ++__child;
+        if (__comp(*(__first + __root), *(__first + __child))) {
+            iter_swap(__first + __root, __first + __child);
+            __root = __child;
+        } else {
+            return;
+        }
+    }
+}
+} // namespace __detail
+
+template <class _RandomIt, class _Comp>
+void push_heap(_RandomIt __first, _RandomIt __last, _Comp __comp) {
+    auto __len = __last - __first;
+    if (__len <= 1) return;
+    auto __idx = __len - 1;
+    while (__idx > 0) {
+        auto __parent = (__idx - 1) / 2;
+        if (__comp(*(__first + __parent), *(__first + __idx))) {
+            iter_swap(__first + __parent, __first + __idx);
+            __idx = __parent;
+        } else {
+            break;
+        }
+    }
+}
+
+template <class _RandomIt> void push_heap(_RandomIt __first, _RandomIt __last) {
+    push_heap(__first, __last, less<>());
+}
+
+template <class _RandomIt, class _Comp>
+void pop_heap(_RandomIt __first, _RandomIt __last, _Comp __comp) {
+    auto __len = __last - __first;
+    if (__len <= 1) return;
+    iter_swap(__first, __last - 1);
+    __detail::__sift_down(__first, __len - 1, static_cast<decltype(__len)>(0), __comp);
+}
+
+template <class _RandomIt> void pop_heap(_RandomIt __first, _RandomIt __last) {
+    pop_heap(__first, __last, less<>());
+}
+
+template <class _RandomIt, class _Comp>
+void make_heap(_RandomIt __first, _RandomIt __last, _Comp __comp) {
+    auto __len = __last - __first;
+    if (__len <= 1) return;
+    for (auto __i = (__len - 2) / 2; __i >= 0; --__i) {
+        __detail::__sift_down(__first, __len, __i, __comp);
+        if (__i == 0) break;
+    }
+}
+
+template <class _RandomIt> void make_heap(_RandomIt __first, _RandomIt __last) {
+    make_heap(__first, __last, less<>());
+}
+
+template <class _RandomIt, class _Comp>
+void sort_heap(_RandomIt __first, _RandomIt __last, _Comp __comp) {
+    while (__last - __first > 1) {
+        pop_heap(__first, __last, __comp);
+        --__last;
+    }
+}
+
+template <class _RandomIt> void sort_heap(_RandomIt __first, _RandomIt __last) {
+    sort_heap(__first, __last, less<>());
+}
+
+// Sorting (introsort + stable merge sort)
+namespace __detail {
+
+template <class _RandomIt, class _Comp>
+void __insertion_sort(_RandomIt __first, _RandomIt __last, _Comp __comp) {
+    if (__first == __last) return;
+    for (_RandomIt __i = __first + 1; __i != __last; ++__i) {
+        auto __val = std::move(*__i);
+        _RandomIt __j = __i;
+        while (__j != __first && __comp(__val, *(__j - 1))) {
+            *__j = std::move(*(__j - 1));
+            --__j;
+        }
+        *__j = std::move(__val);
+    }
+}
+
+template <class _RandomIt, class _Comp>
+_RandomIt __median3(_RandomIt __a, _RandomIt __b, _RandomIt __c, _Comp __comp) {
+    if (__comp(*__a, *__b)) {
+        if (__comp(*__b, *__c)) return __b;
+        return __comp(*__a, *__c) ? __c : __a;
+    }
+    if (__comp(*__a, *__c)) return __a;
+    return __comp(*__b, *__c) ? __c : __b;
+}
+
+template <class _RandomIt, class _Comp>
+void __introsort(_RandomIt __first, _RandomIt __last, int __depth_limit, _Comp __comp) {
+    while (__last - __first > 16) {
+        if (__depth_limit == 0) {
+            make_heap(__first, __last, __comp);
+            sort_heap(__first, __last, __comp);
+            return;
+        }
+        --__depth_limit;
+        _RandomIt __mid = __first + (__last - __first) / 2;
+        _RandomIt __piv = __median3(__first, __mid, __last - 1, __comp);
+        iter_swap(__piv, __last - 1);
+        _RandomIt __i = __first;
+        for (_RandomIt __j = __first; __j != __last - 1; ++__j) {
+            if (__comp(*__j, *(__last - 1))) {
+                iter_swap(__i, __j);
+                ++__i;
+            }
+        }
+        iter_swap(__i, __last - 1);
+        if (__i - __first < __last - (__i + 1)) {
+            __introsort(__first, __i, __depth_limit, __comp);
+            __first = __i + 1;
+        } else {
+            __introsort(__i + 1, __last, __depth_limit, __comp);
+            __last = __i;
+        }
+    }
+    __insertion_sort(__first, __last, __comp);
+}
+
+template <class _RandomIt, class _Tp, class _Comp>
+void __merge_sort_buf(_RandomIt __first, _RandomIt __last, _Tp* __buf, _Comp __comp) {
+    auto __n = __last - __first;
+    if (__n <= 16) {
+        __insertion_sort(__first, __last, __comp);
+        return;
+    }
+    _RandomIt __mid = __first + __n / 2;
+    __merge_sort_buf(__first, __mid, __buf, __comp);
+    __merge_sort_buf(__mid, __last, __buf, __comp);
+    _RandomIt __l = __first, __r = __mid;
+    _Tp* __out = __buf;
+    while (__l != __mid && __r != __last) {
+        if (__comp(*__r, *__l)) {
+            ::new (static_cast<void*>(__out++)) _Tp(std::move(*__r++));
+        } else {
+            ::new (static_cast<void*>(__out++)) _Tp(std::move(*__l++));
+        }
+    }
+    while (__l != __mid) ::new (static_cast<void*>(__out++)) _Tp(std::move(*__l++));
+    while (__r != __last) ::new (static_cast<void*>(__out++)) _Tp(std::move(*__r++));
+    for (decltype(__n) __i = 0; __i < __n; ++__i) {
+        *(__first + __i) = std::move(__buf[__i]);
+        __buf[__i].~_Tp();
+    }
+}
+
+} // namespace __detail
+
+template <class _RandomIt, class _Comp> void sort(_RandomIt __first, _RandomIt __last, _Comp __comp) {
+    auto __n = __last - __first;
+    if (__n <= 1) return;
+    int __depth = 0;
+    for (auto __t = __n; __t > 0; __t >>= 1) ++__depth;
+    __detail::__introsort(__first, __last, __depth * 2, __comp);
+}
+
+template <class _RandomIt> void sort(_RandomIt __first, _RandomIt __last) {
+    sort(__first, __last, less<>());
+}
+
+template <class _RandomIt, class _Comp> void stable_sort(_RandomIt __first, _RandomIt __last, _Comp __comp) {
+    auto __n = __last - __first;
+    if (__n <= 1) return;
+    if (__n <= 16) {
+        __detail::__insertion_sort(__first, __last, __comp);
+        return;
+    }
+    typedef typename iterator_traits<_RandomIt>::value_type _Val;
+    allocator<_Val> __alloc;
+    _Val* __buf = __alloc.allocate(static_cast<size_t>(__n));
+    __detail::__merge_sort_buf(__first, __last, __buf, __comp);
+    __alloc.deallocate(__buf, static_cast<size_t>(__n));
+}
+
+template <class _RandomIt> void stable_sort(_RandomIt __first, _RandomIt __last) {
+    stable_sort(__first, __last, less<>());
+}
+
+template <class _ForwardIt, class _Comp>
+_KRNL_CONSTEXPR20 _ForwardIt is_sorted_until(_ForwardIt __first, _ForwardIt __last, _Comp __comp) {
+    if (__first == __last) return __last;
+    _ForwardIt __next = __first;
+    while (++__next != __last) {
+        if (__comp(*__next, *__first)) return __next;
+        __first = __next;
+    }
+    return __last;
+}
+
+template <class _ForwardIt> _KRNL_CONSTEXPR20 _ForwardIt is_sorted_until(_ForwardIt __first, _ForwardIt __last) {
+    return is_sorted_until(__first, __last, less<>());
+}
+
+template <class _ForwardIt, class _Comp>
+_KRNL_CONSTEXPR20 bool is_sorted(_ForwardIt __first, _ForwardIt __last, _Comp __comp) {
+    return is_sorted_until(__first, __last, __comp) == __last;
+}
+
+template <class _ForwardIt> _KRNL_CONSTEXPR20 bool is_sorted(_ForwardIt __first, _ForwardIt __last) {
+    return is_sorted(__first, __last, less<>());
+}
+
+template <class _RandomIt, class _Comp>
+void nth_element(_RandomIt __first, _RandomIt __nth, _RandomIt __last, _Comp __comp) {
+    if (__first == __last || __nth == __last) return;
+    sort(__first, __last, __comp);
+}
+
+template <class _RandomIt> void nth_element(_RandomIt __first, _RandomIt __nth, _RandomIt __last) {
+    nth_element(__first, __nth, __last, less<>());
+}
+
+// Merge & set operations
+template <class _InputIt1, class _InputIt2, class _OutputIt, class _Comp>
+_OutputIt merge(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, _OutputIt __out, _Comp __comp) {
+    while (__f1 != __l1 && __f2 != __l2) {
+        if (__comp(*__f2, *__f1)) {
+            *__out++ = *__f2++;
+        } else {
+            *__out++ = *__f1++;
+        }
+    }
+    return copy(__f2, __l2, copy(__f1, __l1, __out));
+}
+
+template <class _InputIt1, class _InputIt2, class _OutputIt>
+_OutputIt merge(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, _OutputIt __out) {
+    return merge(__f1, __l1, __f2, __l2, __out, less<>());
+}
+
+template <class _InputIt1, class _InputIt2, class _OutputIt, class _Comp>
+_OutputIt set_union(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, _OutputIt __out, _Comp __comp) {
+    while (__f1 != __l1 && __f2 != __l2) {
+        if (__comp(*__f1, *__f2)) {
+            *__out++ = *__f1++;
+        } else if (__comp(*__f2, *__f1)) {
+            *__out++ = *__f2++;
+        } else {
+            *__out++ = *__f1++;
+            ++__f2;
+        }
+    }
+    return copy(__f2, __l2, copy(__f1, __l1, __out));
+}
+
+template <class _InputIt1, class _InputIt2, class _OutputIt>
+_OutputIt set_union(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, _OutputIt __out) {
+    return set_union(__f1, __l1, __f2, __l2, __out, less<>());
+}
+
+template <class _InputIt1, class _InputIt2, class _OutputIt, class _Comp>
+_OutputIt set_intersection(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, _OutputIt __out,
+                           _Comp __comp) {
+    while (__f1 != __l1 && __f2 != __l2) {
+        if (__comp(*__f1, *__f2)) {
+            ++__f1;
+        } else if (__comp(*__f2, *__f1)) {
+            ++__f2;
+        } else {
+            *__out++ = *__f1++;
+            ++__f2;
+        }
+    }
+    return __out;
+}
+
+template <class _InputIt1, class _InputIt2, class _OutputIt>
+_OutputIt set_intersection(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, _OutputIt __out) {
+    return set_intersection(__f1, __l1, __f2, __l2, __out, less<>());
+}
+
+template <class _InputIt1, class _InputIt2, class _OutputIt, class _Comp>
+_OutputIt set_difference(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, _OutputIt __out,
+                         _Comp __comp) {
+    while (__f1 != __l1) {
+        if (__f2 == __l2) return copy(__f1, __l1, __out);
+        if (__comp(*__f1, *__f2)) {
+            *__out++ = *__f1++;
+        } else {
+            if (!__comp(*__f2, *__f1)) ++__f1;
+            ++__f2;
+        }
+    }
+    return __out;
+}
+
+template <class _InputIt1, class _InputIt2, class _OutputIt>
+_OutputIt set_difference(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, _OutputIt __out) {
+    return set_difference(__f1, __l1, __f2, __l2, __out, less<>());
+}
+
+} // namespace std

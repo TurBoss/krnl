@@ -1,0 +1,402 @@
+// Input stream std::basic_istream, std::basic_iostream, and std::getline
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <cctype>
+#include <cstdlib>
+#include <ios>
+#include <limits>
+#include <ostream>
+#include <string>
+
+namespace std {
+
+template <class _CharT, class _Traits> class basic_istream : virtual public basic_ios<_CharT, _Traits> {
+  public:
+    typedef _CharT char_type;
+    typedef _Traits traits_type;
+    typedef typename _Traits::int_type int_type;
+    typedef typename _Traits::pos_type pos_type;
+    typedef typename _Traits::off_type off_type;
+
+  private:
+    streamsize __gcount_;
+
+    bool __prepare(bool __noskip = false) {
+        if (!this->good() || !this->rdbuf()) {
+            this->setstate(ios_base::failbit);
+            return false;
+        }
+        if (this->tie()) this->tie()->flush();
+        if (!__noskip && (this->flags() & ios_base::skipws)) {
+            for (;;) {
+                int_type __c = this->rdbuf()->sgetc();
+                if (_Traits::eq_int_type(__c, _Traits::eof())) {
+                    this->setstate(ios_base::eofbit);
+                    return false;
+                }
+                if (!::isspace(static_cast<unsigned char>(_Traits::to_char_type(__c)))) break;
+                this->rdbuf()->sbumpc();
+            }
+        }
+        return true;
+    }
+
+    bool __read_token(string& __out) {
+        __out.clear();
+        if (!__prepare(false)) {
+            this->setstate(ios_base::failbit);
+            return false;
+        }
+        for (;;) {
+            int_type __c = this->rdbuf()->sgetc();
+            if (_Traits::eq_int_type(__c, _Traits::eof())) {
+                this->setstate(ios_base::eofbit);
+                break;
+            }
+            char __ch = static_cast<char>(_Traits::to_char_type(__c));
+            if (::isspace(static_cast<unsigned char>(__ch))) break;
+            __out.push_back(__ch);
+            this->rdbuf()->sbumpc();
+        }
+        if (__out.empty()) {
+            this->setstate(ios_base::failbit);
+            return false;
+        }
+        return true;
+    }
+
+    int __base() const noexcept {
+        auto __b = this->flags() & ios_base::basefield;
+        if (__b == ios_base::hex) return 16;
+        if (__b == ios_base::oct) return 8;
+        if (__b == ios_base::dec) return 10;
+        return 0;
+    }
+
+  public:
+    explicit basic_istream(basic_streambuf<_CharT, _Traits>* __sb) noexcept : __gcount_(0) { this->init(__sb); }
+    ~basic_istream() override = default;
+
+    streamsize gcount() const noexcept { return __gcount_; }
+
+    int_type get() {
+        __gcount_ = 0;
+        if (!__prepare(true)) return _Traits::eof();
+        int_type __c = this->rdbuf()->sbumpc();
+        if (_Traits::eq_int_type(__c, _Traits::eof())) {
+            this->setstate(ios_base::eofbit | ios_base::failbit);
+        } else {
+            __gcount_ = 1;
+        }
+        return __c;
+    }
+
+    basic_istream& get(_CharT& __ch) {
+        int_type __c = get();
+        if (!_Traits::eq_int_type(__c, _Traits::eof())) __ch = _Traits::to_char_type(__c);
+        return *this;
+    }
+
+    basic_istream& getline(_CharT* __s, streamsize __count, _CharT __delim = static_cast<_CharT>('\n')) {
+        __gcount_ = 0;
+        if (__count <= 0) return *this;
+        if (!__prepare(true)) {
+            __s[0] = _CharT();
+            return *this;
+        }
+        while (__gcount_ + 1 < __count) {
+            int_type __c = this->rdbuf()->sbumpc();
+            if (_Traits::eq_int_type(__c, _Traits::eof())) {
+                this->setstate(ios_base::eofbit);
+                if (__gcount_ == 0) this->setstate(ios_base::failbit);
+                break;
+            }
+            _CharT __ch = _Traits::to_char_type(__c);
+            if (_Traits::eq(__ch, __delim)) {
+                ++__gcount_;
+                break;
+            }
+            __s[__gcount_++] = __ch;
+        }
+        __s[__gcount_] = _CharT();
+        return *this;
+    }
+
+    basic_istream& read(_CharT* __s, streamsize __count) {
+        __gcount_ = 0;
+        if (!__prepare(true)) return *this;
+        __gcount_ = this->rdbuf()->sgetn(__s, __count);
+        if (__gcount_ < __count) this->setstate(ios_base::eofbit | ios_base::failbit);
+        return *this;
+    }
+
+    int_type peek() {
+        __gcount_ = 0;
+        if (!this->good() || !this->rdbuf()) return _Traits::eof();
+        int_type __c = this->rdbuf()->sgetc();
+        if (_Traits::eq_int_type(__c, _Traits::eof())) this->setstate(ios_base::eofbit);
+        return __c;
+    }
+
+    basic_istream& unget() {
+        __gcount_ = 0;
+        this->clear(this->rdstate() & ~ios_base::eofbit);
+        if (!this->rdbuf() || _Traits::eq_int_type(this->rdbuf()->sungetc(), _Traits::eof())) {
+            this->setstate(ios_base::badbit);
+        }
+        return *this;
+    }
+
+    basic_istream& putback(_CharT __c) {
+        __gcount_ = 0;
+        this->clear(this->rdstate() & ~ios_base::eofbit);
+        if (!this->rdbuf() || _Traits::eq_int_type(this->rdbuf()->sputbackc(__c), _Traits::eof())) {
+            this->setstate(ios_base::badbit);
+        }
+        return *this;
+    }
+
+    basic_istream& ignore(streamsize __count = 1, int_type __delim = _Traits::eof()) {
+        __gcount_ = 0;
+        if (!__prepare(true)) return *this;
+        while (__count == numeric_limits<streamsize>::max() || __gcount_ < __count) {
+            int_type __c = this->rdbuf()->sbumpc();
+            if (_Traits::eq_int_type(__c, _Traits::eof())) {
+                this->setstate(ios_base::eofbit);
+                break;
+            }
+            ++__gcount_;
+            if (_Traits::eq_int_type(__c, __delim)) break;
+        }
+        return *this;
+    }
+
+    pos_type tellg() {
+        if (this->fail() || !this->rdbuf()) return pos_type(-1);
+        return this->rdbuf()->pubseekoff(0, ios_base::cur, ios_base::in);
+    }
+
+    basic_istream& seekg(pos_type __pos) {
+        this->clear(this->rdstate() & ~ios_base::eofbit);
+        if (!this->fail() && this->rdbuf()) {
+            if (this->rdbuf()->pubseekpos(__pos, ios_base::in) == pos_type(-1)) this->setstate(ios_base::failbit);
+        }
+        return *this;
+    }
+
+    basic_istream& seekg(off_type __off, ios_base::seekdir __dir) {
+        this->clear(this->rdstate() & ~ios_base::eofbit);
+        if (!this->fail() && this->rdbuf()) {
+            if (this->rdbuf()->pubseekoff(__off, __dir, ios_base::in) == pos_type(-1)) this->setstate(ios_base::failbit);
+        }
+        return *this;
+    }
+
+    basic_istream& operator>>(basic_istream& (*__pf)(basic_istream&)) { return __pf(*this); }
+    basic_istream& operator>>(ios_base& (*__pf)(ios_base&)) {
+        __pf(*this);
+        return *this;
+    }
+
+    basic_istream& operator>>(bool& __v) {
+        string __tok;
+        if (!__read_token(__tok)) return *this;
+        if (this->flags() & ios_base::boolalpha) {
+            if (__tok == "true") __v = true;
+            else if (__tok == "false") __v = false;
+            else this->setstate(ios_base::failbit);
+        } else {
+            char* __end = nullptr;
+            long __n = ::strtol(__tok.c_str(), &__end, 10);
+            if (__end == __tok.c_str()) this->setstate(ios_base::failbit);
+            else __v = (__n != 0);
+        }
+        return *this;
+    }
+
+    basic_istream& operator>>(short& __v) {
+        long __tmp = 0;
+        *this >> __tmp;
+        if (!this->fail()) __v = static_cast<short>(__tmp);
+        return *this;
+    }
+    basic_istream& operator>>(unsigned short& __v) {
+        unsigned long __tmp = 0;
+        *this >> __tmp;
+        if (!this->fail()) __v = static_cast<unsigned short>(__tmp);
+        return *this;
+    }
+    basic_istream& operator>>(int& __v) {
+        long __tmp = 0;
+        *this >> __tmp;
+        if (!this->fail()) __v = static_cast<int>(__tmp);
+        return *this;
+    }
+    basic_istream& operator>>(unsigned int& __v) {
+        unsigned long __tmp = 0;
+        *this >> __tmp;
+        if (!this->fail()) __v = static_cast<unsigned int>(__tmp);
+        return *this;
+    }
+    basic_istream& operator>>(long& __v) {
+        string __tok;
+        if (!__read_token(__tok)) return *this;
+        char* __end = nullptr;
+        long __val = ::strtol(__tok.c_str(), &__end, __base());
+        if (__end == __tok.c_str()) this->setstate(ios_base::failbit);
+        else __v = __val;
+        return *this;
+    }
+    basic_istream& operator>>(unsigned long& __v) {
+        string __tok;
+        if (!__read_token(__tok)) return *this;
+        char* __end = nullptr;
+        unsigned long __val = ::strtoul(__tok.c_str(), &__end, __base());
+        if (__end == __tok.c_str()) this->setstate(ios_base::failbit);
+        else __v = __val;
+        return *this;
+    }
+    basic_istream& operator>>(long long& __v) {
+        string __tok;
+        if (!__read_token(__tok)) return *this;
+        size_t __pos = 0;
+        __v = stoll(__tok, &__pos, __base());
+        return *this;
+    }
+    basic_istream& operator>>(unsigned long long& __v) {
+        string __tok;
+        if (!__read_token(__tok)) return *this;
+        size_t __pos = 0;
+        __v = stoull(__tok, &__pos, __base());
+        return *this;
+    }
+    basic_istream& operator>>(float& __v) {
+        string __tok;
+        if (!__read_token(__tok)) return *this;
+        char* __end = nullptr;
+        float __val = ::strtof(__tok.c_str(), &__end);
+        if (__end == __tok.c_str()) this->setstate(ios_base::failbit);
+        else __v = __val;
+        return *this;
+    }
+    basic_istream& operator>>(double& __v) {
+        string __tok;
+        if (!__read_token(__tok)) return *this;
+        char* __end = nullptr;
+        double __val = ::strtod(__tok.c_str(), &__end);
+        if (__end == __tok.c_str()) this->setstate(ios_base::failbit);
+        else __v = __val;
+        return *this;
+    }
+    basic_istream& operator>>(long double& __v) {
+        double __d = 0.0;
+        *this >> __d;
+        if (!this->fail()) __v = static_cast<long double>(__d);
+        return *this;
+    }
+
+    bool __extract_word(string& __out) { return __read_token(__out); }
+    bool __extract_char(_CharT& __out) {
+        if (!__prepare(false)) {
+            this->setstate(ios_base::failbit);
+            return false;
+        }
+        int_type __c = this->rdbuf()->sbumpc();
+        if (_Traits::eq_int_type(__c, _Traits::eof())) {
+            this->setstate(ios_base::eofbit | ios_base::failbit);
+            return false;
+        }
+        __out = _Traits::to_char_type(__c);
+        return true;
+    }
+};
+
+template <class _CharT, class _Traits>
+basic_istream<_CharT, _Traits>& operator>>(basic_istream<_CharT, _Traits>& __is, _CharT& __ch) {
+    __is.__extract_char(__ch);
+    return __is;
+}
+
+template <class _CharT, class _Traits>
+basic_istream<_CharT, _Traits>& operator>>(basic_istream<_CharT, _Traits>& __is, _CharT* __s) {
+    string __tok;
+    if (__is.__extract_word(__tok)) {
+        streamsize __w = __is.width();
+        __is.width(0);
+        size_t __n = __tok.size();
+        if (__w > 0 && static_cast<size_t>(__w - 1) < __n) __n = static_cast<size_t>(__w - 1);
+        _Traits::copy(__s, __tok.data(), __n);
+        __s[__n] = _CharT();
+    }
+    return __is;
+}
+
+template <class _CharT, class _Traits, class _Alloc>
+basic_istream<_CharT, _Traits>& operator>>(basic_istream<_CharT, _Traits>& __is,
+                                           basic_string<_CharT, _Traits, _Alloc>& __s) {
+    string __tok;
+    if (__is.__extract_word(__tok)) __s.assign(__tok.data(), __tok.size());
+    return __is;
+}
+
+template <class _CharT, class _Traits>
+basic_istream<_CharT, _Traits>& ws(basic_istream<_CharT, _Traits>& __is) {
+    if (!__is.rdbuf()) return __is;
+    for (;;) {
+        auto __c = __is.rdbuf()->sgetc();
+        if (_Traits::eq_int_type(__c, _Traits::eof())) {
+            __is.setstate(ios_base::eofbit);
+            break;
+        }
+        if (!::isspace(static_cast<unsigned char>(_Traits::to_char_type(__c)))) break;
+        __is.rdbuf()->sbumpc();
+    }
+    return __is;
+}
+
+template <class _CharT, class _Traits, class _Alloc>
+basic_istream<_CharT, _Traits>& getline(basic_istream<_CharT, _Traits>& __is,
+                                        basic_string<_CharT, _Traits, _Alloc>& __str, _CharT __delim) {
+    __str.clear();
+    if (!__is.good() || !__is.rdbuf()) {
+        __is.setstate(ios_base::failbit);
+        return __is;
+    }
+    bool __extracted = false;
+    for (;;) {
+        auto __c = __is.rdbuf()->sbumpc();
+        if (_Traits::eq_int_type(__c, _Traits::eof())) {
+            __is.setstate(ios_base::eofbit);
+            break;
+        }
+        __extracted = true;
+        _CharT __ch = _Traits::to_char_type(__c);
+        if (_Traits::eq(__ch, __delim)) break;
+        __str.push_back(__ch);
+    }
+    if (!__extracted) __is.setstate(ios_base::failbit);
+    return __is;
+}
+
+template <class _CharT, class _Traits, class _Alloc>
+basic_istream<_CharT, _Traits>& getline(basic_istream<_CharT, _Traits>& __is,
+                                        basic_string<_CharT, _Traits, _Alloc>& __str) {
+    return getline(__is, __str, static_cast<_CharT>('\n'));
+}
+
+template <class _CharT, class _Traits>
+class basic_iostream : public basic_istream<_CharT, _Traits>, public basic_ostream<_CharT, _Traits> {
+  public:
+    explicit basic_iostream(basic_streambuf<_CharT, _Traits>* __sb) noexcept
+        : basic_istream<_CharT, _Traits>(__sb), basic_ostream<_CharT, _Traits>(__sb) {
+        this->init(__sb);
+    }
+    ~basic_iostream() override = default;
+};
+
+} // namespace std

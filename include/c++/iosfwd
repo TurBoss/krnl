@@ -1,0 +1,46 @@
+// Forward declarations for I/O stream classes
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <memory>
+#include <string_view>
+
+namespace std {
+
+template <class _CharT, class _Traits = char_traits<_CharT>> class basic_ios;
+template <class _CharT, class _Traits = char_traits<_CharT>> class basic_streambuf;
+template <class _CharT, class _Traits = char_traits<_CharT>> class basic_istream;
+template <class _CharT, class _Traits = char_traits<_CharT>> class basic_ostream;
+template <class _CharT, class _Traits = char_traits<_CharT>> class basic_iostream;
+template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allocator<_CharT>> class basic_stringbuf;
+template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allocator<_CharT>> class basic_istringstream;
+template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allocator<_CharT>> class basic_ostringstream;
+template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allocator<_CharT>> class basic_stringstream;
+template <class _CharT, class _Traits = char_traits<_CharT>> class basic_filebuf;
+template <class _CharT, class _Traits = char_traits<_CharT>> class basic_ifstream;
+template <class _CharT, class _Traits = char_traits<_CharT>> class basic_ofstream;
+template <class _CharT, class _Traits = char_traits<_CharT>> class basic_fstream;
+
+typedef basic_ios<char> ios;
+typedef basic_streambuf<char> streambuf;
+typedef basic_istream<char> istream;
+typedef basic_ostream<char> ostream;
+typedef basic_iostream<char> iostream;
+typedef basic_stringbuf<char> stringbuf;
+typedef basic_istringstream<char> istringstream;
+typedef basic_ostringstream<char> ostringstream;
+typedef basic_stringstream<char> stringstream;
+typedef basic_filebuf<char> filebuf;
+typedef basic_ifstream<char> ifstream;
+typedef basic_ofstream<char> ofstream;
+typedef basic_fstream<char> fstream;
+
+typedef ptrdiff_t streamsize;
+typedef ptrdiff_t streamoff;
+typedef ptrdiff_t streampos;
+
+} // namespace std

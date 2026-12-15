@@ -1,0 +1,192 @@
+// Base classes for I/O streams: std::ios_base and std::basic_ios
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <iosfwd>
+#include <streambuf>
+
+namespace std {
+
+class ios_base {
+  public:
+    typedef unsigned int fmtflags;
+    static constexpr fmtflags boolalpha   = 1u << 0;
+    static constexpr fmtflags dec         = 1u << 1;
+    static constexpr fmtflags fixed       = 1u << 2;
+    static constexpr fmtflags hex         = 1u << 3;
+    static constexpr fmtflags internal    = 1u << 4;
+    static constexpr fmtflags left        = 1u << 5;
+    static constexpr fmtflags oct         = 1u << 6;
+    static constexpr fmtflags right       = 1u << 7;
+    static constexpr fmtflags scientific  = 1u << 8;
+    static constexpr fmtflags showbase    = 1u << 9;
+    static constexpr fmtflags showpoint   = 1u << 10;
+    static constexpr fmtflags showpos     = 1u << 11;
+    static constexpr fmtflags skipws      = 1u << 12;
+    static constexpr fmtflags unitbuf     = 1u << 13;
+    static constexpr fmtflags uppercase   = 1u << 14;
+    static constexpr fmtflags basefield   = dec | oct | hex;
+    static constexpr fmtflags adjustfield = left | right | internal;
+    static constexpr fmtflags floatfield  = scientific | fixed;
+
+    typedef unsigned int iostate;
+    static constexpr iostate goodbit = 0u;
+    static constexpr iostate badbit  = 1u << 0;
+    static constexpr iostate eofbit  = 1u << 1;
+    static constexpr iostate failbit = 1u << 2;
+
+    typedef unsigned int openmode;
+    static constexpr openmode app    = 1u << 0;
+    static constexpr openmode binary = 1u << 1;
+    static constexpr openmode in     = 1u << 2;
+    static constexpr openmode out    = 1u << 3;
+    static constexpr openmode trunc  = 1u << 4;
+    static constexpr openmode ate    = 1u << 5;
+
+    typedef int seekdir;
+    static constexpr seekdir beg = 0;
+    static constexpr seekdir cur = 1;
+    static constexpr seekdir end = 2;
+
+  protected:
+    fmtflags __flags_;
+    streamsize __precision_;
+    streamsize __width_;
+
+    ios_base() noexcept : __flags_(skipws | dec), __precision_(6), __width_(0) {}
+
+  public:
+    virtual ~ios_base() = default;
+
+    ios_base(const ios_base&) = delete;
+    ios_base& operator=(const ios_base&) = delete;
+
+    fmtflags flags() const noexcept { return __flags_; }
+    fmtflags flags(fmtflags __f) noexcept {
+        fmtflags __old = __flags_;
+        __flags_ = __f;
+        return __old;
+    }
+    fmtflags setf(fmtflags __f) noexcept {
+        fmtflags __old = __flags_;
+        __flags_ |= __f;
+        return __old;
+    }
+    fmtflags setf(fmtflags __f, fmtflags __mask) noexcept {
+        fmtflags __old = __flags_;
+        __flags_ = (__flags_ & ~__mask) | (__f & __mask);
+        return __old;
+    }
+    void unsetf(fmtflags __mask) noexcept { __flags_ &= ~__mask; }
+
+    streamsize precision() const noexcept { return __precision_; }
+    streamsize precision(streamsize __p) noexcept {
+        streamsize __old = __precision_;
+        __precision_ = __p;
+        return __old;
+    }
+
+    streamsize width() const noexcept { return __width_; }
+    streamsize width(streamsize __w) noexcept {
+        streamsize __old = __width_;
+        __width_ = __w;
+        return __old;
+    }
+
+    static bool sync_with_stdio(bool = true) noexcept { return true; }
+};
+
+inline ios_base& boolalpha(ios_base& __s) { __s.setf(ios_base::boolalpha); return __s; }
+inline ios_base& noboolalpha(ios_base& __s) { __s.unsetf(ios_base::boolalpha); return __s; }
+inline ios_base& showbase(ios_base& __s) { __s.setf(ios_base::showbase); return __s; }
+inline ios_base& noshowbase(ios_base& __s) { __s.unsetf(ios_base::showbase); return __s; }
+inline ios_base& showpoint(ios_base& __s) { __s.setf(ios_base::showpoint); return __s; }
+inline ios_base& noshowpoint(ios_base& __s) { __s.unsetf(ios_base::showpoint); return __s; }
+inline ios_base& showpos(ios_base& __s) { __s.setf(ios_base::showpos); return __s; }
+inline ios_base& noshowpos(ios_base& __s) { __s.unsetf(ios_base::showpos); return __s; }
+inline ios_base& skipws(ios_base& __s) { __s.setf(ios_base::skipws); return __s; }
+inline ios_base& noskipws(ios_base& __s) { __s.unsetf(ios_base::skipws); return __s; }
+inline ios_base& uppercase(ios_base& __s) { __s.setf(ios_base::uppercase); return __s; }
+inline ios_base& nouppercase(ios_base& __s) { __s.unsetf(ios_base::uppercase); return __s; }
+inline ios_base& unitbuf(ios_base& __s) { __s.setf(ios_base::unitbuf); return __s; }
+inline ios_base& nounitbuf(ios_base& __s) { __s.unsetf(ios_base::unitbuf); return __s; }
+inline ios_base& dec(ios_base& __s) { __s.setf(ios_base::dec, ios_base::basefield); return __s; }
+inline ios_base& hex(ios_base& __s) { __s.setf(ios_base::hex, ios_base::basefield); return __s; }
+inline ios_base& oct(ios_base& __s) { __s.setf(ios_base::oct, ios_base::basefield); return __s; }
+inline ios_base& fixed(ios_base& __s) { __s.setf(ios_base::fixed, ios_base::floatfield); return __s; }
+inline ios_base& scientific(ios_base& __s) { __s.setf(ios_base::scientific, ios_base::floatfield); return __s; }
+inline ios_base& defaultfloat(ios_base& __s) { __s.unsetf(ios_base::floatfield); return __s; }
+inline ios_base& left(ios_base& __s) { __s.setf(ios_base::left, ios_base::adjustfield); return __s; }
+inline ios_base& right(ios_base& __s) { __s.setf(ios_base::right, ios_base::adjustfield); return __s; }
+inline ios_base& internal(ios_base& __s) { __s.setf(ios_base::internal, ios_base::adjustfield); return __s; }
+
+template <class _CharT, class _Traits> class basic_ios : public ios_base {
+  public:
+    typedef _CharT char_type;
+    typedef _Traits traits_type;
+    typedef typename _Traits::int_type int_type;
+    typedef typename _Traits::pos_type pos_type;
+    typedef typename _Traits::off_type off_type;
+
+  private:
+    basic_streambuf<_CharT, _Traits>* __sb_;
+    iostate __state_;
+    _CharT __fill_;
+    basic_ostream<_CharT, _Traits>* __tie_;
+
+  protected:
+    basic_ios() noexcept : __sb_(nullptr), __state_(badbit), __fill_(' '), __tie_(nullptr) {}
+
+    void init(basic_streambuf<_CharT, _Traits>* __sb) noexcept {
+        __sb_ = __sb;
+        __state_ = __sb ? goodbit : badbit;
+        __fill_ = static_cast<_CharT>(' ');
+        __tie_ = nullptr;
+        __flags_ = skipws | dec;
+        __precision_ = 6;
+        __width_ = 0;
+    }
+
+  public:
+    explicit basic_ios(basic_streambuf<_CharT, _Traits>* __sb) noexcept : basic_ios() { init(__sb); }
+    ~basic_ios() override = default;
+
+    bool good() const noexcept { return __state_ == goodbit; }
+    bool eof() const noexcept { return (__state_ & eofbit) != 0; }
+    bool fail() const noexcept { return (__state_ & (failbit | badbit)) != 0; }
+    bool bad() const noexcept { return (__state_ & badbit) != 0; }
+    bool operator!() const noexcept { return fail(); }
+    explicit operator bool() const noexcept { return !fail(); }
+
+    iostate rdstate() const noexcept { return __state_; }
+    void setstate(iostate __s) noexcept { __state_ |= __s; }
+    void clear(iostate __s = goodbit) noexcept { __state_ = __sb_ ? __s : (__s | badbit); }
+
+    basic_streambuf<_CharT, _Traits>* rdbuf() const noexcept { return __sb_; }
+    basic_streambuf<_CharT, _Traits>* rdbuf(basic_streambuf<_CharT, _Traits>* __sb) noexcept {
+        auto* __old = __sb_;
+        __sb_ = __sb;
+        clear();
+        return __old;
+    }
+
+    _CharT fill() const noexcept { return __fill_; }
+    _CharT fill(_CharT __ch) noexcept {
+        _CharT __old = __fill_;
+        __fill_ = __ch;
+        return __old;
+    }
+
+    basic_ostream<_CharT, _Traits>* tie() const noexcept { return __tie_; }
+    basic_ostream<_CharT, _Traits>* tie(basic_ostream<_CharT, _Traits>* __t) noexcept {
+        auto* __old = __tie_;
+        __tie_ = __t;
+        return __old;
+    }
+};
+
+} // namespace std

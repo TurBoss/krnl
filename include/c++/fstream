@@ -1,0 +1,233 @@
+// File-backed streams std::filebuf, std::ifstream, std::ofstream, std::fstream
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <cstdio>
+#include <istream>
+#include <ostream>
+#include <string>
+
+namespace std {
+
+template <class _CharT, class _Traits> class basic_filebuf : public basic_streambuf<_CharT, _Traits> {
+  public:
+    typedef _CharT char_type;
+    typedef _Traits traits_type;
+    typedef typename _Traits::int_type int_type;
+    typedef typename _Traits::pos_type pos_type;
+    typedef typename _Traits::off_type off_type;
+
+  private:
+    FILE* __fp_;
+    bool __owned_;
+    int_type __peek_;
+    bool __has_peek_;
+
+    static const char* __mode_str(ios_base::openmode __m) noexcept {
+        bool __in = (__m & ios_base::in) != 0;
+        bool __out = (__m & ios_base::out) != 0;
+        bool __app = (__m & ios_base::app) != 0;
+        bool __trunc = (__m & ios_base::trunc) != 0;
+        bool __bin = (__m & ios_base::binary) != 0;
+        if (__app) {
+            if (__in) return __bin ? "a+b" : "a+";
+            return __bin ? "ab" : "a";
+        }
+        if (__in && __out) {
+            if (__trunc) return __bin ? "w+b" : "w+";
+            return __bin ? "r+b" : "r+";
+        }
+        if (__out) return __bin ? "wb" : "w";
+        return __bin ? "rb" : "r";
+    }
+
+  protected:
+    int sync() override {
+        if (!__fp_) return -1;
+        return ::fflush(__fp_) == 0 ? 0 : -1;
+    }
+
+    int_type underflow() override {
+        if (!__fp_) return _Traits::eof();
+        if (__has_peek_) return __peek_;
+        int __c = ::fgetc(__fp_);
+        if (__c == EOF) return _Traits::eof();
+        __peek_ = __c;
+        __has_peek_ = true;
+        return __peek_;
+    }
+
+    int_type uflow() override {
+        if (!__fp_) return _Traits::eof();
+        if (__has_peek_) {
+            __has_peek_ = false;
+            return __peek_;
+        }
+        int __c = ::fgetc(__fp_);
+        return (__c == EOF) ? _Traits::eof() : __c;
+    }
+
+    int_type pbackfail(int_type __c = _Traits::eof()) override {
+        if (!__fp_ || _Traits::eq_int_type(__c, _Traits::eof())) return _Traits::eof();
+        __peek_ = __c;
+        __has_peek_ = true;
+        return __c;
+    }
+
+    int_type overflow(int_type __c = _Traits::eof()) override {
+        if (!__fp_) return _Traits::eof();
+        if (_Traits::eq_int_type(__c, _Traits::eof())) return sync() == 0 ? _Traits::not_eof(__c) : _Traits::eof();
+        int __r = ::fputc(static_cast<unsigned char>(_Traits::to_char_type(__c)), __fp_);
+        return (__r == EOF) ? _Traits::eof() : __c;
+    }
+
+    streamsize xsputn(const _CharT* __s, streamsize __n) override {
+        if (!__fp_ || __n <= 0) return 0;
+        return static_cast<streamsize>(::fwrite(__s, sizeof(_CharT), static_cast<size_t>(__n), __fp_));
+    }
+
+    streamsize xsgetn(_CharT* __s, streamsize __n) override {
+        if (!__fp_ || __n <= 0) return 0;
+        streamsize __got = 0;
+        if (__has_peek_ && __n > 0) {
+            __s[0] = _Traits::to_char_type(__peek_);
+            __has_peek_ = false;
+            __got = 1;
+        }
+        if (__got < __n) {
+            __got += static_cast<streamsize>(::fread(__s + __got, sizeof(_CharT), static_cast<size_t>(__n - __got), __fp_));
+        }
+        return __got;
+    }
+
+    pos_type seekoff(off_type __off, int __way, unsigned int) override {
+        if (!__fp_) return pos_type(-1);
+        __has_peek_ = false;
+        int __w = (__way == ios_base::beg) ? SEEK_SET : (__way == ios_base::cur) ? SEEK_CUR : SEEK_END;
+        if (::fseek(__fp_, static_cast<long>(__off), __w) != 0) return pos_type(-1);
+        return static_cast<pos_type>(::ftell(__fp_));
+    }
+
+    pos_type seekpos(pos_type __pos, unsigned int __which) override {
+        return seekoff(__pos, ios_base::beg, __which);
+    }
+
+  public:
+    basic_filebuf() noexcept : __fp_(nullptr), __owned_(false), __peek_(0), __has_peek_(false) {}
+    explicit basic_filebuf(FILE* __fp, bool __owned = false) noexcept
+        : __fp_(__fp), __owned_(__owned), __peek_(0), __has_peek_(false) {}
+    ~basic_filebuf() override { close(); }
+
+    bool is_open() const noexcept { return __fp_ != nullptr; }
+
+    basic_filebuf* open(const char* __path, ios_base::openmode __mode) {
+        if (__fp_) return nullptr;
+        __fp_ = ::fopen(__path, __mode_str(__mode));
+        if (!__fp_) return nullptr;
+        __owned_ = true;
+        __has_peek_ = false;
+        if (__mode & ios_base::ate) ::fseek(__fp_, 0, SEEK_END);
+        return this;
+    }
+
+    basic_filebuf* open(const string& __path, ios_base::openmode __mode) { return open(__path.c_str(), __mode); }
+
+    basic_filebuf* close() {
+        if (!__fp_) return nullptr;
+        FILE* __f = __fp_;
+        bool __own = __owned_;
+        __fp_ = nullptr;
+        __owned_ = false;
+        __has_peek_ = false;
+        if (__own && ::fclose(__f) != 0) return nullptr;
+        return this;
+    }
+};
+
+template <class _CharT, class _Traits> class basic_ifstream : public basic_istream<_CharT, _Traits> {
+    basic_filebuf<_CharT, _Traits> __fb_;
+
+  public:
+    basic_ifstream() : basic_istream<_CharT, _Traits>(&__fb_), __fb_() { this->init(&__fb_); }
+    explicit basic_ifstream(const char* __path, ios_base::openmode __mode = ios_base::in) : basic_ifstream() {
+        open(__path, __mode);
+    }
+    explicit basic_ifstream(const string& __path, ios_base::openmode __mode = ios_base::in) : basic_ifstream() {
+        open(__path.c_str(), __mode);
+    }
+
+    basic_filebuf<_CharT, _Traits>* rdbuf() const noexcept {
+        return const_cast<basic_filebuf<_CharT, _Traits>*>(&__fb_);
+    }
+    bool is_open() const noexcept { return __fb_.is_open(); }
+    void open(const char* __path, ios_base::openmode __mode = ios_base::in) {
+        if (!__fb_.open(__path, __mode | ios_base::in)) this->setstate(ios_base::failbit);
+        else this->clear();
+    }
+    void open(const string& __path, ios_base::openmode __mode = ios_base::in) { open(__path.c_str(), __mode); }
+    void close() {
+        if (!__fb_.close()) this->setstate(ios_base::failbit);
+    }
+};
+
+template <class _CharT, class _Traits> class basic_ofstream : public basic_ostream<_CharT, _Traits> {
+    basic_filebuf<_CharT, _Traits> __fb_;
+
+  public:
+    basic_ofstream() : basic_ostream<_CharT, _Traits>(&__fb_), __fb_() { this->init(&__fb_); }
+    explicit basic_ofstream(const char* __path, ios_base::openmode __mode = ios_base::out) : basic_ofstream() {
+        open(__path, __mode);
+    }
+    explicit basic_ofstream(const string& __path, ios_base::openmode __mode = ios_base::out) : basic_ofstream() {
+        open(__path.c_str(), __mode);
+    }
+
+    basic_filebuf<_CharT, _Traits>* rdbuf() const noexcept {
+        return const_cast<basic_filebuf<_CharT, _Traits>*>(&__fb_);
+    }
+    bool is_open() const noexcept { return __fb_.is_open(); }
+    void open(const char* __path, ios_base::openmode __mode = ios_base::out) {
+        if (!__fb_.open(__path, __mode | ios_base::out)) this->setstate(ios_base::failbit);
+        else this->clear();
+    }
+    void open(const string& __path, ios_base::openmode __mode = ios_base::out) { open(__path.c_str(), __mode); }
+    void close() {
+        if (!__fb_.close()) this->setstate(ios_base::failbit);
+    }
+};
+
+template <class _CharT, class _Traits> class basic_fstream : public basic_iostream<_CharT, _Traits> {
+    basic_filebuf<_CharT, _Traits> __fb_;
+
+  public:
+    basic_fstream() : basic_iostream<_CharT, _Traits>(&__fb_), __fb_() { this->init(&__fb_); }
+    explicit basic_fstream(const char* __path, ios_base::openmode __mode = ios_base::in | ios_base::out)
+        : basic_fstream() {
+        open(__path, __mode);
+    }
+    explicit basic_fstream(const string& __path, ios_base::openmode __mode = ios_base::in | ios_base::out)
+        : basic_fstream() {
+        open(__path.c_str(), __mode);
+    }
+
+    basic_filebuf<_CharT, _Traits>* rdbuf() const noexcept {
+        return const_cast<basic_filebuf<_CharT, _Traits>*>(&__fb_);
+    }
+    bool is_open() const noexcept { return __fb_.is_open(); }
+    void open(const char* __path, ios_base::openmode __mode = ios_base::in | ios_base::out) {
+        if (!__fb_.open(__path, __mode)) this->setstate(ios_base::failbit);
+        else this->clear();
+    }
+    void open(const string& __path, ios_base::openmode __mode = ios_base::in | ios_base::out) {
+        open(__path.c_str(), __mode);
+    }
+    void close() {
+        if (!__fb_.close()) this->setstate(ios_base::failbit);
+    }
+};
+
+} // namespace std

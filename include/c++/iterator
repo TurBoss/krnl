@@ -1,0 +1,434 @@
+// Iterator tags, traits, adaptors, operations, and range access
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <initializer_list>
+#include <type_traits>
+
+namespace std {
+
+struct input_iterator_tag {};
+struct output_iterator_tag {};
+struct forward_iterator_tag : public input_iterator_tag {};
+struct bidirectional_iterator_tag : public forward_iterator_tag {};
+struct random_access_iterator_tag : public bidirectional_iterator_tag {};
+#if __cplusplus >= 202002L
+struct contiguous_iterator_tag : public random_access_iterator_tag {};
+#endif
+
+template <class _Category, class _Tp, class _Distance = ptrdiff_t, class _Pointer = _Tp*, class _Reference = _Tp&>
+struct iterator {
+    typedef _Category iterator_category;
+    typedef _Tp value_type;
+    typedef _Distance difference_type;
+    typedef _Pointer pointer;
+    typedef _Reference reference;
+};
+
+namespace __detail {
+template <class _Iter, class = void> struct __iterator_traits_impl {};
+
+template <class _Iter>
+struct __iterator_traits_impl<
+    _Iter, void_t<typename _Iter::iterator_category, typename _Iter::value_type, typename _Iter::difference_type,
+                  typename _Iter::pointer, typename _Iter::reference>> {
+    typedef typename _Iter::iterator_category iterator_category;
+    typedef typename _Iter::value_type value_type;
+    typedef typename _Iter::difference_type difference_type;
+    typedef typename _Iter::pointer pointer;
+    typedef typename _Iter::reference reference;
+};
+} // namespace __detail
+
+template <class _Iter> struct iterator_traits : __detail::__iterator_traits_impl<_Iter> {};
+
+template <class _Tp> struct iterator_traits<_Tp*> {
+    typedef random_access_iterator_tag iterator_category;
+    typedef _Tp value_type;
+    typedef ptrdiff_t difference_type;
+    typedef _Tp* pointer;
+    typedef _Tp& reference;
+};
+
+template <class _Tp> struct iterator_traits<const _Tp*> {
+    typedef random_access_iterator_tag iterator_category;
+    typedef _Tp value_type;
+    typedef ptrdiff_t difference_type;
+    typedef const _Tp* pointer;
+    typedef const _Tp& reference;
+};
+
+namespace __detail {
+template <class _Iter>
+_KRNL_CONSTEXPR17 typename iterator_traits<_Iter>::difference_type
+__distance(_Iter __first, _Iter __last, input_iterator_tag) {
+    typename iterator_traits<_Iter>::difference_type __n = 0;
+    for (; __first != __last; ++__first) ++__n;
+    return __n;
+}
+
+template <class _Iter>
+_KRNL_CONSTEXPR17 typename iterator_traits<_Iter>::difference_type
+__distance(_Iter __first, _Iter __last, random_access_iterator_tag) {
+    return __last - __first;
+}
+
+template <class _Iter, class _Dist>
+_KRNL_CONSTEXPR17 void __advance(_Iter& __it, _Dist __n, input_iterator_tag) {
+    while (__n > 0) {
+        ++__it;
+        --__n;
+    }
+}
+
+template <class _Iter, class _Dist>
+_KRNL_CONSTEXPR17 void __advance(_Iter& __it, _Dist __n, bidirectional_iterator_tag) {
+    while (__n > 0) {
+        ++__it;
+        --__n;
+    }
+    while (__n < 0) {
+        --__it;
+        ++__n;
+    }
+}
+
+template <class _Iter, class _Dist>
+_KRNL_CONSTEXPR17 void __advance(_Iter& __it, _Dist __n, random_access_iterator_tag) {
+    __it += __n;
+}
+
+template <class _Iter, class = void> struct __is_input_iterator : false_type {};
+template <class _Iter>
+struct __is_input_iterator<
+    _Iter, typename enable_if<is_convertible<typename iterator_traits<_Iter>::iterator_category,
+                                             input_iterator_tag>::value>::type> : true_type {};
+} // namespace __detail
+
+template <class _Iter>
+_KRNL_CONSTEXPR17 typename iterator_traits<_Iter>::difference_type distance(_Iter __first, _Iter __last) {
+    return __detail::__distance(__first, __last, typename iterator_traits<_Iter>::iterator_category());
+}
+
+template <class _Iter, class _Dist> _KRNL_CONSTEXPR17 void advance(_Iter& __it, _Dist __n) {
+    __detail::__advance(__it, __n, typename iterator_traits<_Iter>::iterator_category());
+}
+
+template <class _Iter>
+_KRNL_CONSTEXPR17 _Iter next(_Iter __x, typename iterator_traits<_Iter>::difference_type __n = 1) {
+    advance(__x, __n);
+    return __x;
+}
+
+template <class _Iter>
+_KRNL_CONSTEXPR17 _Iter prev(_Iter __x, typename iterator_traits<_Iter>::difference_type __n = 1) {
+    advance(__x, -__n);
+    return __x;
+}
+
+template <class _Iter> class reverse_iterator {
+  protected:
+    _Iter current;
+
+  public:
+    typedef _Iter iterator_type;
+    typedef typename iterator_traits<_Iter>::iterator_category iterator_category;
+    typedef typename iterator_traits<_Iter>::value_type value_type;
+    typedef typename iterator_traits<_Iter>::difference_type difference_type;
+    typedef typename iterator_traits<_Iter>::pointer pointer;
+    typedef typename iterator_traits<_Iter>::reference reference;
+
+    constexpr reverse_iterator() : current() {}
+    constexpr explicit reverse_iterator(_Iter __x) : current(__x) {}
+    template <class _Up> constexpr reverse_iterator(const reverse_iterator<_Up>& __u) : current(__u.base()) {}
+
+    constexpr _Iter base() const { return current; }
+
+    _KRNL_CONSTEXPR17 reference operator*() const {
+        _Iter __tmp = current;
+        return *--__tmp;
+    }
+
+    _KRNL_CONSTEXPR17 pointer operator->() const { return &(operator*()); }
+
+    _KRNL_CONSTEXPR17 reverse_iterator& operator++() {
+        --current;
+        return *this;
+    }
+    _KRNL_CONSTEXPR17 reverse_iterator operator++(int) {
+        reverse_iterator __tmp(*this);
+        --current;
+        return __tmp;
+    }
+    _KRNL_CONSTEXPR17 reverse_iterator& operator--() {
+        ++current;
+        return *this;
+    }
+    _KRNL_CONSTEXPR17 reverse_iterator operator--(int) {
+        reverse_iterator __tmp(*this);
+        ++current;
+        return __tmp;
+    }
+    _KRNL_CONSTEXPR17 reverse_iterator operator+(difference_type __n) const { return reverse_iterator(current - __n); }
+    _KRNL_CONSTEXPR17 reverse_iterator& operator+=(difference_type __n) {
+        current -= __n;
+        return *this;
+    }
+    _KRNL_CONSTEXPR17 reverse_iterator operator-(difference_type __n) const { return reverse_iterator(current + __n); }
+    _KRNL_CONSTEXPR17 reverse_iterator& operator-=(difference_type __n) {
+        current += __n;
+        return *this;
+    }
+    _KRNL_CONSTEXPR17 reference operator[](difference_type __n) const { return *(*this + __n); }
+};
+
+template <class _It1, class _It2>
+constexpr bool operator==(const reverse_iterator<_It1>& __a, const reverse_iterator<_It2>& __b) {
+    return __a.base() == __b.base();
+}
+template <class _It1, class _It2>
+constexpr bool operator!=(const reverse_iterator<_It1>& __a, const reverse_iterator<_It2>& __b) {
+    return __a.base() != __b.base();
+}
+template <class _It1, class _It2>
+constexpr bool operator<(const reverse_iterator<_It1>& __a, const reverse_iterator<_It2>& __b) {
+    return __a.base() > __b.base();
+}
+template <class _It1, class _It2>
+constexpr bool operator<=(const reverse_iterator<_It1>& __a, const reverse_iterator<_It2>& __b) {
+    return __a.base() >= __b.base();
+}
+template <class _It1, class _It2>
+constexpr bool operator>(const reverse_iterator<_It1>& __a, const reverse_iterator<_It2>& __b) {
+    return __a.base() < __b.base();
+}
+template <class _It1, class _It2>
+constexpr bool operator>=(const reverse_iterator<_It1>& __a, const reverse_iterator<_It2>& __b) {
+    return __a.base() <= __b.base();
+}
+template <class _It1, class _It2>
+constexpr auto operator-(const reverse_iterator<_It1>& __a, const reverse_iterator<_It2>& __b)
+    -> decltype(__b.base() - __a.base()) {
+    return __b.base() - __a.base();
+}
+template <class _Iter>
+constexpr reverse_iterator<_Iter> operator+(typename reverse_iterator<_Iter>::difference_type __n,
+                                            const reverse_iterator<_Iter>& __it) {
+    return reverse_iterator<_Iter>(__it.base() - __n);
+}
+template <class _Iter> constexpr reverse_iterator<_Iter> make_reverse_iterator(_Iter __i) {
+    return reverse_iterator<_Iter>(__i);
+}
+
+template <class _Container> class back_insert_iterator {
+  protected:
+    _Container* container;
+
+  public:
+    typedef output_iterator_tag iterator_category;
+    typedef void value_type;
+    typedef void difference_type;
+    typedef void pointer;
+    typedef void reference;
+    typedef _Container container_type;
+
+    explicit back_insert_iterator(_Container& __c) : container(&__c) {}
+    back_insert_iterator& operator=(const typename _Container::value_type& __v) {
+        container->push_back(__v);
+        return *this;
+    }
+    back_insert_iterator& operator=(typename _Container::value_type&& __v) {
+        container->push_back(move(__v));
+        return *this;
+    }
+    back_insert_iterator& operator*() { return *this; }
+    back_insert_iterator& operator++() { return *this; }
+    back_insert_iterator operator++(int) { return *this; }
+};
+
+template <class _Container> back_insert_iterator<_Container> back_inserter(_Container& __c) {
+    return back_insert_iterator<_Container>(__c);
+}
+
+template <class _Container> class front_insert_iterator {
+  protected:
+    _Container* container;
+
+  public:
+    typedef output_iterator_tag iterator_category;
+    typedef void value_type;
+    typedef void difference_type;
+    typedef void pointer;
+    typedef void reference;
+    typedef _Container container_type;
+
+    explicit front_insert_iterator(_Container& __c) : container(&__c) {}
+    front_insert_iterator& operator=(const typename _Container::value_type& __v) {
+        container->push_front(__v);
+        return *this;
+    }
+    front_insert_iterator& operator=(typename _Container::value_type&& __v) {
+        container->push_front(move(__v));
+        return *this;
+    }
+    front_insert_iterator& operator*() { return *this; }
+    front_insert_iterator& operator++() { return *this; }
+    front_insert_iterator operator++(int) { return *this; }
+};
+
+template <class _Container> front_insert_iterator<_Container> front_inserter(_Container& __c) {
+    return front_insert_iterator<_Container>(__c);
+}
+
+template <class _Container> class insert_iterator {
+  protected:
+    _Container* container;
+    typename _Container::iterator iter;
+
+  public:
+    typedef output_iterator_tag iterator_category;
+    typedef void value_type;
+    typedef void difference_type;
+    typedef void pointer;
+    typedef void reference;
+    typedef _Container container_type;
+
+    insert_iterator(_Container& __c, typename _Container::iterator __i) : container(&__c), iter(__i) {}
+    insert_iterator& operator=(const typename _Container::value_type& __v) {
+        iter = container->insert(iter, __v);
+        ++iter;
+        return *this;
+    }
+    insert_iterator& operator=(typename _Container::value_type&& __v) {
+        iter = container->insert(iter, move(__v));
+        ++iter;
+        return *this;
+    }
+    insert_iterator& operator*() { return *this; }
+    insert_iterator& operator++() { return *this; }
+    insert_iterator& operator++(int) { return *this; }
+};
+
+template <class _Container>
+insert_iterator<_Container> inserter(_Container& __c, typename _Container::iterator __i) {
+    return insert_iterator<_Container>(__c, __i);
+}
+
+template <class _Iter> class move_iterator {
+    _Iter __cur_;
+
+  public:
+    typedef _Iter iterator_type;
+    typedef typename iterator_traits<_Iter>::iterator_category iterator_category;
+    typedef typename iterator_traits<_Iter>::value_type value_type;
+    typedef typename iterator_traits<_Iter>::difference_type difference_type;
+    typedef _Iter pointer;
+    typedef value_type&& reference;
+
+    constexpr move_iterator() : __cur_() {}
+    constexpr explicit move_iterator(_Iter __i) : __cur_(__i) {}
+    template <class _Up> constexpr move_iterator(const move_iterator<_Up>& __u) : __cur_(__u.base()) {}
+
+    constexpr _Iter base() const { return __cur_; }
+    constexpr reference operator*() const { return static_cast<reference>(*__cur_); }
+    constexpr pointer operator->() const { return __cur_; }
+    _KRNL_CONSTEXPR17 move_iterator& operator++() {
+        ++__cur_;
+        return *this;
+    }
+    _KRNL_CONSTEXPR17 move_iterator operator++(int) {
+        move_iterator __tmp(*this);
+        ++__cur_;
+        return __tmp;
+    }
+    _KRNL_CONSTEXPR17 move_iterator& operator--() {
+        --__cur_;
+        return *this;
+    }
+    _KRNL_CONSTEXPR17 move_iterator operator--(int) {
+        move_iterator __tmp(*this);
+        --__cur_;
+        return __tmp;
+    }
+    constexpr move_iterator operator+(difference_type __n) const { return move_iterator(__cur_ + __n); }
+    _KRNL_CONSTEXPR17 move_iterator& operator+=(difference_type __n) {
+        __cur_ += __n;
+        return *this;
+    }
+    constexpr move_iterator operator-(difference_type __n) const { return move_iterator(__cur_ - __n); }
+    _KRNL_CONSTEXPR17 move_iterator& operator-=(difference_type __n) {
+        __cur_ -= __n;
+        return *this;
+    }
+    constexpr reference operator[](difference_type __n) const { return move(__cur_[__n]); }
+};
+
+template <class _It1, class _It2>
+constexpr bool operator==(const move_iterator<_It1>& __a, const move_iterator<_It2>& __b) {
+    return __a.base() == __b.base();
+}
+template <class _It1, class _It2>
+constexpr bool operator!=(const move_iterator<_It1>& __a, const move_iterator<_It2>& __b) {
+    return __a.base() != __b.base();
+}
+template <class _It1, class _It2>
+constexpr bool operator<(const move_iterator<_It1>& __a, const move_iterator<_It2>& __b) {
+    return __a.base() < __b.base();
+}
+template <class _It1, class _It2>
+constexpr auto operator-(const move_iterator<_It1>& __a, const move_iterator<_It2>& __b)
+    -> decltype(__a.base() - __b.base()) {
+    return __a.base() - __b.base();
+}
+template <class _Iter> constexpr move_iterator<_Iter> make_move_iterator(_Iter __i) {
+    return move_iterator<_Iter>(__i);
+}
+
+// Range access
+template <class _C> _KRNL_CONSTEXPR17 auto begin(_C& __c) -> decltype(__c.begin()) { return __c.begin(); }
+template <class _C> _KRNL_CONSTEXPR17 auto begin(const _C& __c) -> decltype(__c.begin()) { return __c.begin(); }
+template <class _C> _KRNL_CONSTEXPR17 auto end(_C& __c) -> decltype(__c.end()) { return __c.end(); }
+template <class _C> _KRNL_CONSTEXPR17 auto end(const _C& __c) -> decltype(__c.end()) { return __c.end(); }
+template <class _Tp, size_t _Np> constexpr _Tp* begin(_Tp (&__arr)[_Np]) noexcept { return __arr; }
+template <class _Tp, size_t _Np> constexpr _Tp* end(_Tp (&__arr)[_Np]) noexcept { return __arr + _Np; }
+
+template <class _C> _KRNL_CONSTEXPR17 auto cbegin(const _C& __c) -> decltype(begin(__c)) { return begin(__c); }
+template <class _C> _KRNL_CONSTEXPR17 auto cend(const _C& __c) -> decltype(end(__c)) { return end(__c); }
+
+template <class _C> _KRNL_CONSTEXPR17 auto rbegin(_C& __c) -> decltype(__c.rbegin()) { return __c.rbegin(); }
+template <class _C> _KRNL_CONSTEXPR17 auto rbegin(const _C& __c) -> decltype(__c.rbegin()) { return __c.rbegin(); }
+template <class _C> _KRNL_CONSTEXPR17 auto rend(_C& __c) -> decltype(__c.rend()) { return __c.rend(); }
+template <class _C> _KRNL_CONSTEXPR17 auto rend(const _C& __c) -> decltype(__c.rend()) { return __c.rend(); }
+template <class _Tp, size_t _Np> _KRNL_CONSTEXPR17 reverse_iterator<_Tp*> rbegin(_Tp (&__arr)[_Np]) {
+    return reverse_iterator<_Tp*>(__arr + _Np);
+}
+template <class _Tp, size_t _Np> _KRNL_CONSTEXPR17 reverse_iterator<_Tp*> rend(_Tp (&__arr)[_Np]) {
+    return reverse_iterator<_Tp*>(__arr);
+}
+template <class _Tp> _KRNL_CONSTEXPR17 reverse_iterator<const _Tp*> rbegin(initializer_list<_Tp> __il) {
+    return reverse_iterator<const _Tp*>(__il.end());
+}
+template <class _Tp> _KRNL_CONSTEXPR17 reverse_iterator<const _Tp*> rend(initializer_list<_Tp> __il) {
+    return reverse_iterator<const _Tp*>(__il.begin());
+}
+template <class _C> _KRNL_CONSTEXPR17 auto crbegin(const _C& __c) -> decltype(rbegin(__c)) { return rbegin(__c); }
+template <class _C> _KRNL_CONSTEXPR17 auto crend(const _C& __c) -> decltype(rend(__c)) { return rend(__c); }
+
+template <class _C> constexpr auto size(const _C& __c) -> decltype(__c.size()) { return __c.size(); }
+template <class _Tp, size_t _Np> constexpr size_t size(const _Tp (&)[_Np]) noexcept { return _Np; }
+
+template <class _C> constexpr auto empty(const _C& __c) -> decltype(__c.empty()) { return __c.empty(); }
+template <class _Tp, size_t _Np> constexpr bool empty(const _Tp (&)[_Np]) noexcept { return false; }
+template <class _Tp> constexpr bool empty(initializer_list<_Tp> __il) noexcept { return __il.size() == 0; }
+
+template <class _C> constexpr auto data(_C& __c) -> decltype(__c.data()) { return __c.data(); }
+template <class _C> constexpr auto data(const _C& __c) -> decltype(__c.data()) { return __c.data(); }
+template <class _Tp, size_t _Np> constexpr _Tp* data(_Tp (&__arr)[_Np]) noexcept { return __arr; }
+template <class _Tp> constexpr const _Tp* data(initializer_list<_Tp> __il) noexcept { return __il.begin(); }
+
+} // namespace std

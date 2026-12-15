@@ -1,0 +1,164 @@
+// Itanium C++ ABI runtime support (guards, pure virtual, terminate, throw helpers)
+// Note: atexit / __cxa_atexit / __cxa_finalize / __dso_handle are owned by libc.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <cstdio>
+#include <cstdlib>
+#include <cxxabi.h>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <typeinfo>
+
+namespace std {
+
+static terminate_handler g_terminate_handler = nullptr;
+
+terminate_handler set_terminate(terminate_handler f) noexcept {
+    return __atomic_exchange_n(&g_terminate_handler, f, __ATOMIC_ACQ_REL);
+}
+
+terminate_handler get_terminate() noexcept {
+    return __atomic_load_n(&g_terminate_handler, __ATOMIC_ACQUIRE);
+}
+
+[[noreturn]] void terminate() noexcept {
+    terminate_handler h = get_terminate();
+    if (h) h();
+    std::abort();
+}
+
+bool uncaught_exception() noexcept { return false; }
+int uncaught_exceptions() noexcept { return 0; }
+
+[[noreturn]] void rethrow_exception(exception_ptr) { terminate(); }
+
+exception::~exception() noexcept = default;
+const char* exception::what() const noexcept { return "std::exception"; }
+
+bad_exception::~bad_exception() noexcept = default;
+const char* bad_exception::what() const noexcept { return "std::bad_exception"; }
+
+nested_exception::~nested_exception() noexcept = default;
+
+type_info::~type_info() = default;
+
+bad_cast::~bad_cast() noexcept = default;
+const char* bad_cast::what() const noexcept { return "std::bad_cast"; }
+
+bad_typeid::~bad_typeid() noexcept = default;
+const char* bad_typeid::what() const noexcept { return "std::bad_typeid"; }
+
+bad_function_call::~bad_function_call() noexcept = default;
+const char* bad_function_call::what() const noexcept { return "std::bad_function_call"; }
+
+bad_weak_ptr::~bad_weak_ptr() noexcept = default;
+const char* bad_weak_ptr::what() const noexcept { return "std::bad_weak_ptr"; }
+
+[[noreturn]] static void fatal_throw(const char* kind, const char* what) {
+    if (what) std::fprintf(stderr, "libcxx: %s: %s\n", kind, what);
+    else std::fprintf(stderr, "libcxx: %s\n", kind);
+    std::terminate();
+}
+
+[[noreturn]] void __throw_bad_alloc() { fatal_throw("bad_alloc", nullptr); }
+[[noreturn]] void __throw_bad_array_new_length() { fatal_throw("bad_array_new_length", nullptr); }
+[[noreturn]] void __throw_length_error(const char* what) { fatal_throw("length_error", what); }
+[[noreturn]] void __throw_out_of_range(const char* what) { fatal_throw("out_of_range", what); }
+[[noreturn]] void __throw_logic_error(const char* what) { fatal_throw("logic_error", what); }
+[[noreturn]] void __throw_invalid_argument(const char* what) { fatal_throw("invalid_argument", what); }
+[[noreturn]] void __throw_runtime_error(const char* what) { fatal_throw("runtime_error", what); }
+[[noreturn]] void __throw_overflow_error(const char* what) { fatal_throw("overflow_error", what); }
+[[noreturn]] void __throw_range_error(const char* what) { fatal_throw("range_error", what); }
+[[noreturn]] void __throw_bad_function_call() { fatal_throw("bad_function_call", nullptr); }
+[[noreturn]] void __throw_bad_cast() { fatal_throw("bad_cast", nullptr); }
+[[noreturn]] void __throw_bad_typeid() { fatal_throw("bad_typeid", nullptr); }
+[[noreturn]] void __throw_bad_optional_access() { fatal_throw("bad_optional_access", nullptr); }
+[[noreturn]] void __throw_bad_variant_access(const char* what) { fatal_throw("bad_variant_access", what); }
+[[noreturn]] void __throw_bad_weak_ptr() { fatal_throw("bad_weak_ptr", nullptr); }
+[[noreturn]] void __throw_ios_failure(const char* what) { fatal_throw("ios_failure", what); }
+
+} // namespace std
+
+namespace __cxxabiv1 {
+
+__fundamental_type_info::~__fundamental_type_info() = default;
+__array_type_info::~__array_type_info() = default;
+__function_type_info::~__function_type_info() = default;
+__enum_type_info::~__enum_type_info() = default;
+__class_type_info::~__class_type_info() = default;
+__si_class_type_info::~__si_class_type_info() = default;
+__vmi_class_type_info::~__vmi_class_type_info() = default;
+__pbase_type_info::~__pbase_type_info() = default;
+__pointer_type_info::~__pointer_type_info() = default;
+__pointer_to_member_type_info::~__pointer_to_member_type_info() = default;
+
+extern "C" {
+
+void* __cxa_allocate_exception(std::size_t sz) noexcept {
+    void* p = std::calloc(1, sz ? sz : 1);
+    if (!p) std::terminate();
+    return p;
+}
+
+void __cxa_free_exception(void* p) noexcept { std::free(p); }
+
+[[noreturn]] void __cxa_throw(void*, std::type_info*, void (*)(void*)) {
+    std::fprintf(stderr, "libcxx: __cxa_throw called without unwinder\n");
+    std::terminate();
+}
+
+void* __cxa_begin_catch(void* p) noexcept { return p; }
+void __cxa_end_catch() {}
+[[noreturn]] void __cxa_rethrow() { std::terminate(); }
+void* __cxa_get_exception_ptr(void* p) noexcept { return p; }
+std::type_info* __cxa_current_exception_type() noexcept { return nullptr; }
+unsigned int __cxa_uncaught_exceptions() noexcept { return 0; }
+[[noreturn]] void __cxa_bad_cast() { std::__throw_bad_cast(); }
+[[noreturn]] void __cxa_bad_typeid() { std::__throw_bad_typeid(); }
+[[noreturn]] void __cxa_throw_bad_array_new_length() { std::__throw_bad_array_new_length(); }
+
+[[noreturn]] void __cxa_pure_virtual() {
+    std::fprintf(stderr, "libcxx: pure virtual method called\n");
+    std::terminate();
+}
+
+[[noreturn]] void __cxa_deleted_virtual() {
+    std::fprintf(stderr, "libcxx: deleted virtual method called\n");
+    std::terminate();
+}
+
+int __cxa_guard_acquire(long long* guard) {
+    unsigned char* byte = reinterpret_cast<unsigned char*>(guard);
+    if (__atomic_load_n(byte, __ATOMIC_ACQUIRE) != 0) return 0;
+    unsigned char expected = 0;
+    while (!__atomic_compare_exchange_n(byte, &expected, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (expected == 1) return 0;
+        expected = 0;
+    }
+    return 1;
+}
+
+void __cxa_guard_release(long long* guard) {
+    unsigned char* byte = reinterpret_cast<unsigned char*>(guard);
+    __atomic_store_n(byte, 1, __ATOMIC_RELEASE);
+}
+
+void __cxa_guard_abort(long long* guard) {
+    unsigned char* byte = reinterpret_cast<unsigned char*>(guard);
+    __atomic_store_n(byte, 0, __ATOMIC_RELEASE);
+}
+
+void* __dynamic_cast(const void*, const __class_type_info*, const __class_type_info*, std::ptrdiff_t) {
+    return nullptr;
+}
+
+char* __cxa_demangle(const char*, char*, std::size_t*, int* status) {
+    if (status) *status = -2;
+    return nullptr;
+}
+
+} // extern "C"
+
+} // namespace __cxxabiv1

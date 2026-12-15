@@ -1,0 +1,119 @@
+// Generalized numeric operations
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <type_traits>
+
+namespace std {
+
+template <class _ForwardIt, class _Tp>
+_KRNL_CONSTEXPR20 void iota(_ForwardIt __first, _ForwardIt __last, _Tp __value) {
+    for (; __first != __last; ++__first, (void)++__value) *__first = __value;
+}
+
+template <class _InputIt, class _Tp>
+_KRNL_CONSTEXPR20 _Tp accumulate(_InputIt __first, _InputIt __last, _Tp __init) {
+    for (; __first != __last; ++__first) __init = move(__init) + *__first;
+    return __init;
+}
+
+template <class _InputIt, class _Tp, class _BinaryOp>
+_KRNL_CONSTEXPR20 _Tp accumulate(_InputIt __first, _InputIt __last, _Tp __init, _BinaryOp __op) {
+    for (; __first != __last; ++__first) __init = __op(move(__init), *__first);
+    return __init;
+}
+
+template <class _InputIt1, class _InputIt2, class _Tp>
+_KRNL_CONSTEXPR20 _Tp inner_product(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2, _Tp __init) {
+    for (; __first1 != __last1; ++__first1, (void)++__first2) {
+        __init = move(__init) + (*__first1 * *__first2);
+    }
+    return __init;
+}
+
+template <class _InputIt1, class _InputIt2, class _Tp, class _BinaryOp1, class _BinaryOp2>
+_KRNL_CONSTEXPR20 _Tp inner_product(_InputIt1 __first1, _InputIt1 __last1, _InputIt2 __first2, _Tp __init,
+                                    _BinaryOp1 __op1, _BinaryOp2 __op2) {
+    for (; __first1 != __last1; ++__first1, (void)++__first2) {
+        __init = __op1(move(__init), __op2(*__first1, *__first2));
+    }
+    return __init;
+}
+
+template <class _InputIt, class _OutputIt>
+_KRNL_CONSTEXPR20 _OutputIt partial_sum(_InputIt __first, _InputIt __last, _OutputIt __d_first) {
+    if (__first == __last) return __d_first;
+    auto __acc = *__first;
+    *__d_first = __acc;
+    while (++__first != __last) {
+        __acc = move(__acc) + *__first;
+        *++__d_first = __acc;
+    }
+    return ++__d_first;
+}
+
+template <class _InputIt, class _OutputIt, class _BinaryOp>
+_KRNL_CONSTEXPR20 _OutputIt partial_sum(_InputIt __first, _InputIt __last, _OutputIt __d_first, _BinaryOp __op) {
+    if (__first == __last) return __d_first;
+    auto __acc = *__first;
+    *__d_first = __acc;
+    while (++__first != __last) {
+        __acc = __op(move(__acc), *__first);
+        *++__d_first = __acc;
+    }
+    return ++__d_first;
+}
+
+template <class _InputIt, class _OutputIt>
+_KRNL_CONSTEXPR20 _OutputIt adjacent_difference(_InputIt __first, _InputIt __last, _OutputIt __d_first) {
+    if (__first == __last) return __d_first;
+    auto __acc = *__first;
+    *__d_first = __acc;
+    while (++__first != __last) {
+        auto __val = *__first;
+        *++__d_first = __val - move(__acc);
+        __acc = move(__val);
+    }
+    return ++__d_first;
+}
+
+template <class _InputIt, class _OutputIt, class _BinaryOp>
+_KRNL_CONSTEXPR20 _OutputIt adjacent_difference(_InputIt __first, _InputIt __last, _OutputIt __d_first,
+                                                _BinaryOp __op) {
+    if (__first == __last) return __d_first;
+    auto __acc = *__first;
+    *__d_first = __acc;
+    while (++__first != __last) {
+        auto __val = *__first;
+        *++__d_first = __op(__val, move(__acc));
+        __acc = move(__val);
+    }
+    return ++__d_first;
+}
+
+template <class _M, class _N> constexpr typename common_type<_M, _N>::type gcd(_M __m, _N __n) noexcept {
+    typedef typename make_unsigned<typename common_type<_M, _N>::type>::type _U;
+    _U __a = __m < 0 ? static_cast<_U>(0) - static_cast<_U>(__m) : static_cast<_U>(__m);
+    _U __b = __n < 0 ? static_cast<_U>(0) - static_cast<_U>(__n) : static_cast<_U>(__n);
+    while (__b != 0) {
+        _U __t = __a % __b;
+        __a = __b;
+        __b = __t;
+    }
+    return static_cast<typename common_type<_M, _N>::type>(__a);
+}
+
+template <class _M, class _N> constexpr typename common_type<_M, _N>::type lcm(_M __m, _N __n) noexcept {
+    if (__m == 0 || __n == 0) return 0;
+    typedef typename make_unsigned<typename common_type<_M, _N>::type>::type _U;
+    _U __a = __m < 0 ? static_cast<_U>(0) - static_cast<_U>(__m) : static_cast<_U>(__m);
+    _U __b = __n < 0 ? static_cast<_U>(0) - static_cast<_U>(__n) : static_cast<_U>(__n);
+    return static_cast<typename common_type<_M, _N>::type>((__a / static_cast<_U>(gcd(__a, __b))) * __b);
+}
+
+} // namespace std

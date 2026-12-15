@@ -1,0 +1,187 @@
+// Fixed-size contiguous array container std::array
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <iterator>
+#include <tuple>
+#include <type_traits>
+
+namespace std {
+
+template <class _Tp, size_t _Np> struct array {
+    typedef _Tp value_type;
+    typedef size_t size_type;
+    typedef ptrdiff_t difference_type;
+    typedef value_type& reference;
+    typedef const value_type& const_reference;
+    typedef value_type* pointer;
+    typedef const value_type* const_pointer;
+    typedef value_type* iterator;
+    typedef const value_type* const_iterator;
+    typedef std::reverse_iterator<iterator> reverse_iterator;
+    typedef std::reverse_iterator<const_iterator> const_reverse_iterator;
+
+    _Tp __elems_[_Np];
+
+    _KRNL_CONSTEXPR17 reference at(size_type __i) {
+        if (__i >= _Np) __throw_out_of_range("array::at");
+        return __elems_[__i];
+    }
+    _KRNL_CONSTEXPR17 const_reference at(size_type __i) const {
+        if (__i >= _Np) __throw_out_of_range("array::at");
+        return __elems_[__i];
+    }
+
+    _KRNL_CONSTEXPR17 reference operator[](size_type __i) noexcept { return __elems_[__i]; }
+    constexpr const_reference operator[](size_type __i) const noexcept { return __elems_[__i]; }
+
+    _KRNL_CONSTEXPR17 reference front() noexcept { return __elems_[0]; }
+    constexpr const_reference front() const noexcept { return __elems_[0]; }
+    _KRNL_CONSTEXPR17 reference back() noexcept { return __elems_[_Np - 1]; }
+    constexpr const_reference back() const noexcept { return __elems_[_Np - 1]; }
+
+    _KRNL_CONSTEXPR17 pointer data() noexcept { return __elems_; }
+    constexpr const_pointer data() const noexcept { return __elems_; }
+
+    _KRNL_CONSTEXPR17 iterator begin() noexcept { return __elems_; }
+    constexpr const_iterator begin() const noexcept { return __elems_; }
+    constexpr const_iterator cbegin() const noexcept { return __elems_; }
+
+    _KRNL_CONSTEXPR17 iterator end() noexcept { return __elems_ + _Np; }
+    constexpr const_iterator end() const noexcept { return __elems_ + _Np; }
+    constexpr const_iterator cend() const noexcept { return __elems_ + _Np; }
+
+    _KRNL_CONSTEXPR17 reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    constexpr const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    constexpr const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(end()); }
+
+    _KRNL_CONSTEXPR17 reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    constexpr const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    constexpr const_reverse_iterator crend() const noexcept { return const_reverse_iterator(begin()); }
+
+    _KRNL_NODISCARD constexpr bool empty() const noexcept { return false; }
+    constexpr size_type size() const noexcept { return _Np; }
+    constexpr size_type max_size() const noexcept { return _Np; }
+
+    _KRNL_CONSTEXPR20 void fill(const _Tp& __v) {
+        for (size_type __i = 0; __i < _Np; ++__i) __elems_[__i] = __v;
+    }
+
+    _KRNL_CONSTEXPR20 void swap(array& __o) noexcept(is_nothrow_swappable<_Tp>::value) {
+        for (size_type __i = 0; __i < _Np; ++__i) {
+            using std::swap;
+            swap(__elems_[__i], __o.__elems_[__i]);
+        }
+    }
+};
+
+template <class _Tp> struct array<_Tp, 0> {
+    typedef _Tp value_type;
+    typedef size_t size_type;
+    typedef ptrdiff_t difference_type;
+    typedef value_type& reference;
+    typedef const value_type& const_reference;
+    typedef value_type* pointer;
+    typedef const value_type* const_pointer;
+    typedef value_type* iterator;
+    typedef const value_type* const_iterator;
+    typedef std::reverse_iterator<iterator> reverse_iterator;
+    typedef std::reverse_iterator<const_iterator> const_reverse_iterator;
+
+    unsigned char __dummy_;
+
+    _KRNL_CONSTEXPR17 reference at(size_type) { __throw_out_of_range("array::at"); }
+    _KRNL_CONSTEXPR17 const_reference at(size_type) const { __throw_out_of_range("array::at"); }
+    _KRNL_CONSTEXPR17 reference operator[](size_type) noexcept { return *data(); }
+    constexpr const_reference operator[](size_type) const noexcept { return *data(); }
+    _KRNL_CONSTEXPR17 reference front() noexcept { return *data(); }
+    constexpr const_reference front() const noexcept { return *data(); }
+    _KRNL_CONSTEXPR17 reference back() noexcept { return *data(); }
+    constexpr const_reference back() const noexcept { return *data(); }
+    _KRNL_CONSTEXPR17 pointer data() noexcept { return nullptr; }
+    constexpr const_pointer data() const noexcept { return nullptr; }
+    _KRNL_CONSTEXPR17 iterator begin() noexcept { return nullptr; }
+    constexpr const_iterator begin() const noexcept { return nullptr; }
+    constexpr const_iterator cbegin() const noexcept { return nullptr; }
+    _KRNL_CONSTEXPR17 iterator end() noexcept { return nullptr; }
+    constexpr const_iterator end() const noexcept { return nullptr; }
+    constexpr const_iterator cend() const noexcept { return nullptr; }
+    _KRNL_CONSTEXPR17 reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    constexpr const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    constexpr const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(end()); }
+    _KRNL_CONSTEXPR17 reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    constexpr const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    constexpr const_reverse_iterator crend() const noexcept { return const_reverse_iterator(begin()); }
+    _KRNL_NODISCARD constexpr bool empty() const noexcept { return true; }
+    constexpr size_type size() const noexcept { return 0; }
+    constexpr size_type max_size() const noexcept { return 0; }
+    _KRNL_CONSTEXPR20 void fill(const _Tp&) {}
+    _KRNL_CONSTEXPR20 void swap(array&) noexcept {}
+};
+
+template <class _Tp, size_t _Np>
+_KRNL_CONSTEXPR20 bool operator==(const array<_Tp, _Np>& __a, const array<_Tp, _Np>& __b) {
+    for (size_t __i = 0; __i < _Np; ++__i) {
+        if (!(__a[__i] == __b[__i])) return false;
+    }
+    return true;
+}
+template <class _Tp, size_t _Np>
+_KRNL_CONSTEXPR20 bool operator!=(const array<_Tp, _Np>& __a, const array<_Tp, _Np>& __b) {
+    return !(__a == __b);
+}
+template <class _Tp, size_t _Np>
+_KRNL_CONSTEXPR20 bool operator<(const array<_Tp, _Np>& __a, const array<_Tp, _Np>& __b) {
+    for (size_t __i = 0; __i < _Np; ++__i) {
+        if (__a[__i] < __b[__i]) return true;
+        if (__b[__i] < __a[__i]) return false;
+    }
+    return false;
+}
+template <class _Tp, size_t _Np>
+_KRNL_CONSTEXPR20 bool operator<=(const array<_Tp, _Np>& __a, const array<_Tp, _Np>& __b) {
+    return !(__b < __a);
+}
+template <class _Tp, size_t _Np>
+_KRNL_CONSTEXPR20 bool operator>(const array<_Tp, _Np>& __a, const array<_Tp, _Np>& __b) {
+    return __b < __a;
+}
+template <class _Tp, size_t _Np>
+_KRNL_CONSTEXPR20 bool operator>=(const array<_Tp, _Np>& __a, const array<_Tp, _Np>& __b) {
+    return !(__a < __b);
+}
+
+template <class _Tp, size_t _Np>
+_KRNL_CONSTEXPR20 void swap(array<_Tp, _Np>& __a, array<_Tp, _Np>& __b) noexcept(noexcept(__a.swap(__b))) {
+    __a.swap(__b);
+}
+
+template <size_t _Ip, class _Tp, size_t _Np> constexpr _Tp& get(array<_Tp, _Np>& __a) noexcept {
+    static_assert(_Ip < _Np, "array index out of bounds");
+    return __a.__elems_[_Ip];
+}
+template <size_t _Ip, class _Tp, size_t _Np> constexpr const _Tp& get(const array<_Tp, _Np>& __a) noexcept {
+    static_assert(_Ip < _Np, "array index out of bounds");
+    return __a.__elems_[_Ip];
+}
+template <size_t _Ip, class _Tp, size_t _Np> constexpr _Tp&& get(array<_Tp, _Np>&& __a) noexcept {
+    static_assert(_Ip < _Np, "array index out of bounds");
+    return move(__a.__elems_[_Ip]);
+}
+template <size_t _Ip, class _Tp, size_t _Np> constexpr const _Tp&& get(const array<_Tp, _Np>&& __a) noexcept {
+    static_assert(_Ip < _Np, "array index out of bounds");
+    return move(__a.__elems_[_Ip]);
+}
+
+template <class _Tp, size_t _Np> struct tuple_size<array<_Tp, _Np>> : integral_constant<size_t, _Np> {};
+template <size_t _Ip, class _Tp, size_t _Np> struct tuple_element<_Ip, array<_Tp, _Np>> {
+    static_assert(_Ip < _Np, "array index out of bounds");
+    typedef _Tp type;
+};
+
+} // namespace std

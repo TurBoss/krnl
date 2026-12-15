@@ -147,6 +147,7 @@ KERN_LIB := build/$(ARCH)/libkern.a
 USER_DIR := build/$(ARCH)/user
 USER_LIB := build/$(ARCH)/libusr.a
 LIBC_LIB := build/$(ARCH)/libc.a
+LIBCXX_LIB := build/$(ARCH)/libcxx.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 
@@ -247,6 +248,7 @@ USER_ELFS := \
 	$(USER_DIR)/nc.elf \
 	$(USER_DIR)/pietest.elf \
 	$(USER_DIR)/libctest.elf \
+	$(USER_DIR)/cxxtest.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso9660-srv.elf \
@@ -468,6 +470,28 @@ $(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc include/libc/stdlib.h include/l
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
 $(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_posix.o
+	$(AR) rcs $@ $^
+
+LIBCXX_HEADERS := $(wildcard include/c++/*)
+LIBCXX_CXXFLAGS := $(USER_CXXFLAGS) -Iinclude/c++ -Iinclude/libc
+
+$(USER_DIR)/libcxx_new.o: user/libcxx/new.cc $(LIBCXX_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
+
+$(USER_DIR)/libcxx_cxa_abi.o: user/libcxx/cxa_abi.cc $(LIBCXX_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
+
+$(USER_DIR)/libcxx_stdexcept.o: user/libcxx/stdexcept.cc $(LIBCXX_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
+
+$(USER_DIR)/libcxx_iostream.o: user/libcxx/iostream.cc $(LIBCXX_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
+
+$(LIBCXX_LIB): $(USER_DIR)/libcxx_new.o $(USER_DIR)/libcxx_cxa_abi.o $(USER_DIR)/libcxx_stdexcept.o $(USER_DIR)/libcxx_iostream.o
 	$(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
@@ -797,6 +821,11 @@ $(USER_DIR)/libctest.elf: user/libctest/main.cc include/libc/math.h $(LIBC_LIB) 
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(LIBC_LIB)
+
+$(USER_DIR)/cxxtest.elf: user/cxxtest/main.cc $(LIBCXX_HEADERS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LIBCXX_CXXFLAGS) -fthreadsafe-statics -c user/cxxtest/main.cc -o $(USER_DIR)/cxxtest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cxxtest.o $(LIBCXX_LIB) $(LIBC_LIB)
 
 $(BENCH_ELFS): $(USER_DIR)/%.elf: user/bench/%.cc user/bench/bench_util.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

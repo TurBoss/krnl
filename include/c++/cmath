@@ -1,0 +1,163 @@
+// C++ wrapper for <math.h> with standard C++ overloads and classification functions
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <math.h>
+#include <type_traits>
+
+#ifdef isnan
+#undef isnan
+#endif
+#ifdef isinf
+#undef isinf
+#endif
+#ifdef isfinite
+#undef isfinite
+#endif
+#ifdef signbit
+#undef signbit
+#endif
+#ifdef fpclassify
+#undef fpclassify
+#endif
+#ifdef isnormal
+#undef isnormal
+#endif
+
+namespace std {
+
+typedef float float_t;
+typedef double double_t;
+
+using ::sin;
+using ::cos;
+using ::tan;
+using ::asin;
+using ::acos;
+using ::atan;
+using ::atan2;
+using ::sqrt;
+using ::fabs;
+using ::floor;
+using ::ceil;
+using ::round;
+using ::trunc;
+using ::fmod;
+using ::pow;
+using ::exp;
+using ::log;
+using ::log2;
+using ::log10;
+using ::ldexp;
+using ::frexp;
+using ::modf;
+using ::copysign;
+
+using ::sinf;
+using ::cosf;
+using ::tanf;
+using ::asinf;
+using ::acosf;
+using ::atanf;
+using ::atan2f;
+using ::sqrtf;
+using ::fabsf;
+using ::floorf;
+using ::ceilf;
+using ::roundf;
+using ::truncf;
+using ::fmodf;
+using ::powf;
+using ::expf;
+using ::logf;
+using ::log2f;
+using ::log10f;
+using ::modff;
+
+// C++ float overloads
+inline float sin(float __x) noexcept { return ::sinf(__x); }
+inline float cos(float __x) noexcept { return ::cosf(__x); }
+inline float tan(float __x) noexcept { return ::tanf(__x); }
+inline float asin(float __x) noexcept { return ::asinf(__x); }
+inline float acos(float __x) noexcept { return ::acosf(__x); }
+inline float atan(float __x) noexcept { return ::atanf(__x); }
+inline float atan2(float __y, float __x) noexcept { return ::atan2f(__y, __x); }
+inline float sqrt(float __x) noexcept { return ::sqrtf(__x); }
+inline float fabs(float __x) noexcept { return ::fabsf(__x); }
+inline float floor(float __x) noexcept { return ::floorf(__x); }
+inline float ceil(float __x) noexcept { return ::ceilf(__x); }
+inline float round(float __x) noexcept { return ::roundf(__x); }
+inline float trunc(float __x) noexcept { return ::truncf(__x); }
+inline float fmod(float __x, float __y) noexcept { return ::fmodf(__x, __y); }
+inline float pow(float __x, float __y) noexcept { return ::powf(__x, __y); }
+inline float exp(float __x) noexcept { return ::expf(__x); }
+inline float log(float __x) noexcept { return ::logf(__x); }
+inline float log2(float __x) noexcept { return ::log2f(__x); }
+inline float log10(float __x) noexcept { return ::log10f(__x); }
+inline float modf(float __x, float* __ip) noexcept { return ::modff(__x, __ip); }
+inline float ldexp(float __x, int __e) noexcept { return static_cast<float>(::ldexp(static_cast<double>(__x), __e)); }
+inline float frexp(float __x, int* __e) noexcept { return static_cast<float>(::frexp(static_cast<double>(__x), __e)); }
+inline float copysign(float __x, float __y) noexcept { return __builtin_copysignf(__x, __y); }
+
+// std::abs floating-point overloads
+inline float abs(float __x) noexcept { return __builtin_fabsf(__x); }
+inline double abs(double __x) noexcept { return __builtin_fabs(__x); }
+inline long double abs(long double __x) noexcept { return __builtin_fabsl(__x); }
+
+// Extra C99/C++11 helpers commonly used in Mesa/Piglit
+inline float fmin(float __x, float __y) noexcept { return __builtin_fminf(__x, __y); }
+inline double fmin(double __x, double __y) noexcept { return __builtin_fmin(__x, __y); }
+inline float fmax(float __x, float __y) noexcept { return __builtin_fmaxf(__x, __y); }
+inline double fmax(double __x, double __y) noexcept { return __builtin_fmax(__x, __y); }
+inline float hypot(float __x, float __y) noexcept { return ::sqrtf(__x * __x + __y * __y); }
+inline double hypot(double __x, double __y) noexcept { return ::sqrt(__x * __x + __y * __y); }
+inline float fma(float __x, float __y, float __z) noexcept { return __x * __y + __z; }
+inline double fma(double __x, double __y, double __z) noexcept { return __x * __y + __z; }
+inline double exp2(double __x) noexcept { return ::pow(2.0, __x); }
+inline float exp2(float __x) noexcept { return ::powf(2.0f, __x); }
+inline long lround(double __x) noexcept { return static_cast<long>(::round(__x)); }
+inline long lround(float __x) noexcept { return static_cast<long>(::roundf(__x)); }
+inline long long llround(double __x) noexcept { return static_cast<long long>(::round(__x)); }
+inline long long llround(float __x) noexcept { return static_cast<long long>(::roundf(__x)); }
+
+// Classification functions
+inline bool isnan(float __x) noexcept { return __builtin_isnan(__x); }
+inline bool isnan(double __x) noexcept { return __builtin_isnan(__x); }
+inline bool isnan(long double __x) noexcept { return __builtin_isnan(__x); }
+template <class _Tp, class = typename enable_if<is_integral<_Tp>::value>::type>
+inline bool isnan(_Tp) noexcept { return false; }
+
+inline bool isinf(float __x) noexcept { return __builtin_isinf(__x); }
+inline bool isinf(double __x) noexcept { return __builtin_isinf(__x); }
+inline bool isinf(long double __x) noexcept { return __builtin_isinf(__x); }
+template <class _Tp, class = typename enable_if<is_integral<_Tp>::value>::type>
+inline bool isinf(_Tp) noexcept { return false; }
+
+inline bool isfinite(float __x) noexcept { return __builtin_isfinite(__x); }
+inline bool isfinite(double __x) noexcept { return __builtin_isfinite(__x); }
+inline bool isfinite(long double __x) noexcept { return __builtin_isfinite(__x); }
+template <class _Tp, class = typename enable_if<is_integral<_Tp>::value>::type>
+inline bool isfinite(_Tp) noexcept { return true; }
+
+inline bool isnormal(float __x) noexcept { return __builtin_isnormal(__x); }
+inline bool isnormal(double __x) noexcept { return __builtin_isnormal(__x); }
+inline bool isnormal(long double __x) noexcept { return __builtin_isnormal(__x); }
+
+inline bool signbit(float __x) noexcept { return __builtin_signbitf(__x); }
+inline bool signbit(double __x) noexcept { return __builtin_signbit(__x); }
+inline bool signbit(long double __x) noexcept { return __builtin_signbitl(__x); }
+
+// Mixed arithmetic pow overloads (e.g. pow(double, int))
+template <class _T1, class _T2,
+          class = typename enable_if<is_arithmetic<_T1>::value && is_arithmetic<_T2>::value &&
+                                     !(is_same<_T1, float>::value && is_same<_T2, float>::value) &&
+                                     !(is_same<_T1, double>::value && is_same<_T2, double>::value)>::type>
+inline double pow(_T1 __x, _T2 __y) noexcept {
+    return ::pow(static_cast<double>(__x), static_cast<double>(__y));
+}
+
+} // namespace std

@@ -1,0 +1,56 @@
+// Run-time type information: std::type_info, std::bad_cast, std::bad_typeid
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <exception>
+
+namespace std {
+
+// Itanium C++ ABI layout: {vptr, mangled name}. Objects are emitted by the compiler.
+class type_info {
+  public:
+    virtual ~type_info();
+
+    const char* name() const noexcept { return __name[0] == '*' ? __name + 1 : __name; }
+    bool before(const type_info& __o) const noexcept { return __builtin_strcmp(__mangled(), __o.__mangled()) < 0; }
+    size_t hash_code() const noexcept {
+        size_t __h = 2166136261u;
+        for (const char* __s = __mangled(); *__s; ++__s) __h = (__h ^ static_cast<unsigned char>(*__s)) * 16777619u;
+        return __h;
+    }
+    bool operator==(const type_info& __o) const noexcept {
+        // A leading '*' marks a type with internal linkage: compare by address only.
+        return __name == __o.__name ||
+               (__name[0] != '*' && __o.__name[0] != '*' && __builtin_strcmp(__name, __o.__name) == 0);
+    }
+#if __cplusplus < 202002L
+    bool operator!=(const type_info& __o) const noexcept { return !(*this == __o); }
+#endif
+
+    type_info(const type_info&) = delete;
+    type_info& operator=(const type_info&) = delete;
+
+  protected:
+    explicit type_info(const char* __n) noexcept : __name(__n) {}
+    const char* __mangled() const noexcept { return __name[0] == '*' ? __name + 1 : __name; }
+    const char* __name;
+};
+
+class bad_cast : public exception {
+  public:
+    bad_cast() noexcept {}
+    ~bad_cast() noexcept override;
+    const char* what() const noexcept override;
+};
+
+class bad_typeid : public exception {
+  public:
+    bad_typeid() noexcept {}
+    ~bad_typeid() noexcept override;
+    const char* what() const noexcept override;
+};
+
+} // namespace std

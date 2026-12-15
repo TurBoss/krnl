@@ -1,0 +1,310 @@
+// Internal hash table backing std::unordered_map and std::unordered_set
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <functional>
+#include <iterator>
+#include <utility>
+
+namespace std {
+namespace __detail {
+
+template <class _Key, class _Val, class _KeyOfVal, class _Hash, class _KeyEq> class __hash_table {
+    struct __node {
+        __node* __next;
+        size_t __hash;
+        _Val __val;
+        template <class... _Args>
+        __node(size_t __h, _Args&&... __args) : __next(nullptr), __hash(__h), __val(forward<_Args>(__args)...) {}
+    };
+
+    __node** __buckets_;
+    size_t __bucket_count_;
+    size_t __size_;
+    _Hash __hash_;
+    _KeyEq __eq_;
+
+    static const _Key& __key(const __node* __n) noexcept { return _KeyOfVal()(__n->__val); }
+
+    void __rehash_impl(size_t __nb) {
+        if (__nb < 8) __nb = 8;
+        __node** __new_b = new __node*[__nb]();
+        for (size_t __i = 0; __i < __bucket_count_; ++__i) {
+            __node* __p = __buckets_[__i];
+            while (__p) {
+                __node* __nxt = __p->__next;
+                size_t __idx = __p->__hash % __nb;
+                __p->__next = __new_b[__idx];
+                __new_b[__idx] = __p;
+                __p = __nxt;
+            }
+        }
+        delete[] __buckets_;
+        __buckets_ = __new_b;
+        __bucket_count_ = __nb;
+    }
+
+    void __maybe_rehash() {
+        if (__bucket_count_ == 0) {
+            __rehash_impl(16);
+        } else if ((__size_ + 1) * 4 > __bucket_count_ * 3) {
+            __rehash_impl(__bucket_count_ * 2);
+        }
+    }
+
+  public:
+    typedef _Key key_type;
+    typedef _Val value_type;
+    typedef _Hash hasher;
+    typedef _KeyEq key_equal;
+    typedef size_t size_type;
+    typedef ptrdiff_t difference_type;
+
+    template <bool _IsConst> struct __iter {
+        typedef forward_iterator_tag iterator_category;
+        typedef _Val value_type;
+        typedef ptrdiff_t difference_type;
+        typedef typename conditional<_IsConst, const _Val*, _Val*>::type pointer;
+        typedef typename conditional<_IsConst, const _Val&, _Val&>::type reference;
+
+        __node* const* __buckets;
+        size_t __nb;
+        size_t __b;
+        __node* __ptr;
+
+        __iter(__node* const* __bks = nullptr, size_t __cnt = 0, size_t __bi = 0, __node* __p = nullptr) noexcept
+            : __buckets(__bks), __nb(__cnt), __b(__bi), __ptr(__p) {}
+
+        template <bool _C = _IsConst, class = typename enable_if<_C>::type>
+        __iter(const __iter<false>& __o) noexcept
+            : __buckets(__o.__buckets), __nb(__o.__nb), __b(__o.__b), __ptr(__o.__ptr) {}
+
+        reference operator*() const noexcept { return __ptr->__val; }
+        pointer operator->() const noexcept { return &__ptr->__val; }
+
+        __iter& operator++() noexcept {
+            if (!__ptr) return *this;
+            __ptr = __ptr->__next;
+            while (!__ptr && ++__b < __nb) __ptr = __buckets[__b];
+            return *this;
+        }
+        __iter operator++(int) noexcept {
+            __iter __t(*this);
+            ++(*this);
+            return __t;
+        }
+        bool operator==(const __iter& __o) const noexcept { return __ptr == __o.__ptr; }
+        bool operator!=(const __iter& __o) const noexcept { return __ptr != __o.__ptr; }
+    };
+
+    typedef __iter<false> iterator;
+    typedef __iter<true> const_iterator;
+
+    __hash_table(size_t __nb = 0, const _Hash& __h = _Hash(), const _KeyEq& __eq = _KeyEq())
+        : __buckets_(nullptr), __bucket_count_(0), __size_(0), __hash_(__h), __eq_(__eq) {
+        if (__nb > 0) __rehash_impl(__nb);
+    }
+
+    __hash_table(const __hash_table& __o)
+        : __buckets_(nullptr), __bucket_count_(0), __size_(0), __hash_(__o.__hash_), __eq_(__o.__eq_) {
+        if (__o.__size_ > 0) {
+            __rehash_impl(__o.__bucket_count_);
+            for (auto __it = __o.begin(); __it != __o.end(); ++__it) __emplace_equal(*__it);
+        }
+    }
+
+    __hash_table(__hash_table&& __o) noexcept
+        : __buckets_(__o.__buckets_), __bucket_count_(__o.__bucket_count_), __size_(__o.__size_),
+          __hash_(move(__o.__hash_)), __eq_(move(__o.__eq_)) {
+        __o.__buckets_ = nullptr;
+        __o.__bucket_count_ = 0;
+        __o.__size_ = 0;
+    }
+
+    ~__hash_table() {
+        clear();
+        delete[] __buckets_;
+    }
+
+    __hash_table& operator=(const __hash_table& __o) {
+        if (this != &__o) {
+            __hash_table __tmp(__o);
+            swap(__tmp);
+        }
+        return *this;
+    }
+
+    __hash_table& operator=(__hash_table&& __o) noexcept {
+        if (this != &__o) {
+            clear();
+            delete[] __buckets_;
+            __buckets_ = __o.__buckets_;
+            __bucket_count_ = __o.__bucket_count_;
+            __size_ = __o.__size_;
+            __hash_ = move(__o.__hash_);
+            __eq_ = move(__o.__eq_);
+            __o.__buckets_ = nullptr;
+            __o.__bucket_count_ = 0;
+            __o.__size_ = 0;
+        }
+        return *this;
+    }
+
+    iterator begin() noexcept {
+        for (size_t __i = 0; __i < __bucket_count_; ++__i) {
+            if (__buckets_[__i]) return iterator(__buckets_, __bucket_count_, __i, __buckets_[__i]);
+        }
+        return end();
+    }
+    const_iterator begin() const noexcept {
+        for (size_t __i = 0; __i < __bucket_count_; ++__i) {
+            if (__buckets_[__i]) return const_iterator(__buckets_, __bucket_count_, __i, __buckets_[__i]);
+        }
+        return end();
+    }
+    const_iterator cbegin() const noexcept { return begin(); }
+    iterator end() noexcept { return iterator(__buckets_, __bucket_count_, __bucket_count_, nullptr); }
+    const_iterator end() const noexcept { return const_iterator(__buckets_, __bucket_count_, __bucket_count_, nullptr); }
+    const_iterator cend() const noexcept { return end(); }
+
+    bool empty() const noexcept { return __size_ == 0; }
+    size_type size() const noexcept { return __size_; }
+    size_type bucket_count() const noexcept { return __bucket_count_; }
+
+    void rehash(size_type __n) {
+        size_t __min = (__size_ * 4 + 2) / 3;
+        if (__n < __min) __n = __min;
+        if (__n > __bucket_count_) __rehash_impl(__n);
+    }
+
+    void reserve(size_type __count) {
+        size_t __nb = (__count * 4 + 2) / 3;
+        if (__nb > __bucket_count_) __rehash_impl(__nb);
+    }
+
+    void clear() noexcept {
+        for (size_t __i = 0; __i < __bucket_count_; ++__i) {
+            __node* __p = __buckets_[__i];
+            while (__p) {
+                __node* __nxt = __p->__next;
+                delete __p;
+                __p = __nxt;
+            }
+            __buckets_[__i] = nullptr;
+        }
+        __size_ = 0;
+    }
+
+    iterator find(const _Key& __k) {
+        if (__bucket_count_ == 0) return end();
+        size_t __h = __hash_(__k);
+        size_t __b = __h % __bucket_count_;
+        for (__node* __p = __buckets_[__b]; __p; __p = __p->__next) {
+            if (__p->__hash == __h && __eq_(__key(__p), __k)) {
+                return iterator(__buckets_, __bucket_count_, __b, __p);
+            }
+        }
+        return end();
+    }
+
+    const_iterator find(const _Key& __k) const {
+        return const_iterator(const_cast<__hash_table*>(this)->find(__k));
+    }
+
+    size_type count(const _Key& __k) const {
+        if (__bucket_count_ == 0) return 0;
+        size_t __h = __hash_(__k);
+        size_t __b = __h % __bucket_count_;
+        size_type __n = 0;
+        for (__node* __p = __buckets_[__b]; __p; __p = __p->__next) {
+            if (__p->__hash == __h && __eq_(__key(__p), __k)) ++__n;
+        }
+        return __n;
+    }
+
+    template <class... _Args> pair<iterator, bool> __emplace_unique(_Args&&... __args) {
+        __node* __n = new __node(0, forward<_Args>(__args)...);
+        const _Key& __k = _KeyOfVal()(__n->__val);
+        size_t __h = __hash_(__k);
+        __n->__hash = __h;
+        if (__bucket_count_ > 0) {
+            size_t __b = __h % __bucket_count_;
+            for (__node* __p = __buckets_[__b]; __p; __p = __p->__next) {
+                if (__p->__hash == __h && __eq_(__key(__p), __k)) {
+                    delete __n;
+                    return {iterator(__buckets_, __bucket_count_, __b, __p), false};
+                }
+            }
+        }
+        __maybe_rehash();
+        size_t __b = __h % __bucket_count_;
+        __n->__next = __buckets_[__b];
+        __buckets_[__b] = __n;
+        ++__size_;
+        return {iterator(__buckets_, __bucket_count_, __b, __n), true};
+    }
+
+    template <class... _Args> iterator __emplace_equal(_Args&&... __args) {
+        __node* __n = new __node(0, forward<_Args>(__args)...);
+        size_t __h = __hash_(_KeyOfVal()(__n->__val));
+        __n->__hash = __h;
+        __maybe_rehash();
+        size_t __b = __h % __bucket_count_;
+        __n->__next = __buckets_[__b];
+        __buckets_[__b] = __n;
+        ++__size_;
+        return iterator(__buckets_, __bucket_count_, __b, __n);
+    }
+
+    iterator erase(const_iterator __pos) noexcept {
+        if (!__pos.__ptr) return end();
+        iterator __nxt(__buckets_, __bucket_count_, __pos.__b, __pos.__ptr);
+        ++__nxt;
+        __node** __pp = &__buckets_[__pos.__b];
+        while (*__pp && *__pp != __pos.__ptr) __pp = &((*__pp)->__next);
+        if (*__pp) {
+            __node* __del = *__pp;
+            *__pp = __del->__next;
+            delete __del;
+            --__size_;
+        }
+        return __nxt;
+    }
+
+    size_type erase(const _Key& __k) noexcept {
+        if (__bucket_count_ == 0) return 0;
+        size_t __h = __hash_(__k);
+        size_t __b = __h % __bucket_count_;
+        size_type __removed = 0;
+        __node** __pp = &__buckets_[__b];
+        while (*__pp) {
+            if ((*__pp)->__hash == __h && __eq_(__key(*__pp), __k)) {
+                __node* __del = *__pp;
+                *__pp = __del->__next;
+                delete __del;
+                --__size_;
+                ++__removed;
+            } else {
+                __pp = &((*__pp)->__next);
+            }
+        }
+        return __removed;
+    }
+
+    void swap(__hash_table& __o) noexcept {
+        using std::swap;
+        swap(__buckets_, __o.__buckets_);
+        swap(__bucket_count_, __o.__bucket_count_);
+        swap(__size_, __o.__size_);
+        swap(__hash_, __o.__hash_);
+        swap(__eq_, __o.__eq_);
+    }
+};
+
+} // namespace __detail
+} // namespace std

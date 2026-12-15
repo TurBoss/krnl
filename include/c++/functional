@@ -1,0 +1,420 @@
+// Function objects, std::hash, std::reference_wrapper, std::function, std::invoke
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <new>
+#include <type_traits>
+
+namespace std {
+
+// Comparisons (with C++14 transparent void specializations)
+template <class _Tp = void> struct equal_to {
+    constexpr bool operator()(const _Tp& __a, const _Tp& __b) const { return __a == __b; }
+};
+template <> struct equal_to<void> {
+    typedef int is_transparent;
+    template <class _T1, class _T2>
+    constexpr auto operator()(_T1&& __a, _T2&& __b) const -> decltype(forward<_T1>(__a) == forward<_T2>(__b)) {
+        return forward<_T1>(__a) == forward<_T2>(__b);
+    }
+};
+
+template <class _Tp = void> struct not_equal_to {
+    constexpr bool operator()(const _Tp& __a, const _Tp& __b) const { return __a != __b; }
+};
+template <> struct not_equal_to<void> {
+    typedef int is_transparent;
+    template <class _T1, class _T2>
+    constexpr auto operator()(_T1&& __a, _T2&& __b) const -> decltype(forward<_T1>(__a) != forward<_T2>(__b)) {
+        return forward<_T1>(__a) != forward<_T2>(__b);
+    }
+};
+
+template <class _Tp = void> struct less {
+    constexpr bool operator()(const _Tp& __a, const _Tp& __b) const { return __a < __b; }
+};
+template <> struct less<void> {
+    typedef int is_transparent;
+    template <class _T1, class _T2>
+    constexpr auto operator()(_T1&& __a, _T2&& __b) const -> decltype(forward<_T1>(__a) < forward<_T2>(__b)) {
+        return forward<_T1>(__a) < forward<_T2>(__b);
+    }
+};
+
+template <class _Tp = void> struct greater {
+    constexpr bool operator()(const _Tp& __a, const _Tp& __b) const { return __a > __b; }
+};
+template <> struct greater<void> {
+    typedef int is_transparent;
+    template <class _T1, class _T2>
+    constexpr auto operator()(_T1&& __a, _T2&& __b) const -> decltype(forward<_T1>(__a) > forward<_T2>(__b)) {
+        return forward<_T1>(__a) > forward<_T2>(__b);
+    }
+};
+
+template <class _Tp = void> struct less_equal {
+    constexpr bool operator()(const _Tp& __a, const _Tp& __b) const { return __a <= __b; }
+};
+template <> struct less_equal<void> {
+    typedef int is_transparent;
+    template <class _T1, class _T2>
+    constexpr auto operator()(_T1&& __a, _T2&& __b) const -> decltype(forward<_T1>(__a) <= forward<_T2>(__b)) {
+        return forward<_T1>(__a) <= forward<_T2>(__b);
+    }
+};
+
+template <class _Tp = void> struct greater_equal {
+    constexpr bool operator()(const _Tp& __a, const _Tp& __b) const { return __a >= __b; }
+};
+template <> struct greater_equal<void> {
+    typedef int is_transparent;
+    template <class _T1, class _T2>
+    constexpr auto operator()(_T1&& __a, _T2&& __b) const -> decltype(forward<_T1>(__a) >= forward<_T2>(__b)) {
+        return forward<_T1>(__a) >= forward<_T2>(__b);
+    }
+};
+
+// Arithmetic & logical functors
+template <class _Tp = void> struct plus {
+    constexpr _Tp operator()(const _Tp& __a, const _Tp& __b) const { return __a + __b; }
+};
+template <> struct plus<void> {
+    typedef int is_transparent;
+    template <class _T1, class _T2>
+    constexpr auto operator()(_T1&& __a, _T2&& __b) const -> decltype(forward<_T1>(__a) + forward<_T2>(__b)) {
+        return forward<_T1>(__a) + forward<_T2>(__b);
+    }
+};
+
+template <class _Tp = void> struct minus {
+    constexpr _Tp operator()(const _Tp& __a, const _Tp& __b) const { return __a - __b; }
+};
+template <> struct minus<void> {
+    typedef int is_transparent;
+    template <class _T1, class _T2>
+    constexpr auto operator()(_T1&& __a, _T2&& __b) const -> decltype(forward<_T1>(__a) - forward<_T2>(__b)) {
+        return forward<_T1>(__a) - forward<_T2>(__b);
+    }
+};
+
+template <class _Tp = void> struct multiplies {
+    constexpr _Tp operator()(const _Tp& __a, const _Tp& __b) const { return __a * __b; }
+};
+template <> struct multiplies<void> {
+    typedef int is_transparent;
+    template <class _T1, class _T2>
+    constexpr auto operator()(_T1&& __a, _T2&& __b) const -> decltype(forward<_T1>(__a) * forward<_T2>(__b)) {
+        return forward<_T1>(__a) * forward<_T2>(__b);
+    }
+};
+
+template <class _Tp = void> struct divides {
+    constexpr _Tp operator()(const _Tp& __a, const _Tp& __b) const { return __a / __b; }
+};
+template <class _Tp = void> struct modulus {
+    constexpr _Tp operator()(const _Tp& __a, const _Tp& __b) const { return __a % __b; }
+};
+template <class _Tp = void> struct negate {
+    constexpr _Tp operator()(const _Tp& __a) const { return -__a; }
+};
+template <class _Tp = void> struct bit_and {
+    constexpr _Tp operator()(const _Tp& __a, const _Tp& __b) const { return __a & __b; }
+};
+template <class _Tp = void> struct bit_or {
+    constexpr _Tp operator()(const _Tp& __a, const _Tp& __b) const { return __a | __b; }
+};
+template <class _Tp = void> struct bit_xor {
+    constexpr _Tp operator()(const _Tp& __a, const _Tp& __b) const { return __a ^ __b; }
+};
+template <class _Tp = void> struct bit_not {
+    constexpr _Tp operator()(const _Tp& __a) const { return ~__a; }
+};
+template <class _Tp = void> struct logical_and {
+    constexpr bool operator()(const _Tp& __a, const _Tp& __b) const { return __a && __b; }
+};
+template <class _Tp = void> struct logical_or {
+    constexpr bool operator()(const _Tp& __a, const _Tp& __b) const { return __a || __b; }
+};
+template <class _Tp = void> struct logical_not {
+    constexpr bool operator()(const _Tp& __a) const { return !__a; }
+};
+
+// reference_wrapper
+template <class _Tp> class reference_wrapper {
+    _Tp* __ptr_;
+
+  public:
+    typedef _Tp type;
+    constexpr reference_wrapper(_Tp& __r) noexcept : __ptr_(__builtin_addressof(__r)) {}
+    reference_wrapper(_Tp&&) = delete;
+    constexpr reference_wrapper(const reference_wrapper&) noexcept = default;
+    _KRNL_CONSTEXPR20 reference_wrapper& operator=(const reference_wrapper&) noexcept = default;
+    constexpr operator _Tp&() const noexcept { return *__ptr_; }
+    constexpr _Tp& get() const noexcept { return *__ptr_; }
+
+    template <class... _Args>
+    _KRNL_CONSTEXPR20 auto operator()(_Args&&... __args) const
+        -> decltype((*__ptr_)(forward<_Args>(__args)...)) {
+        return (*__ptr_)(forward<_Args>(__args)...);
+    }
+};
+
+template <class _Tp> constexpr reference_wrapper<_Tp> ref(_Tp& __t) noexcept { return reference_wrapper<_Tp>(__t); }
+template <class _Tp> constexpr reference_wrapper<_Tp> ref(reference_wrapper<_Tp> __t) noexcept { return __t; }
+template <class _Tp> void ref(const _Tp&&) = delete;
+template <class _Tp> constexpr reference_wrapper<const _Tp> cref(const _Tp& __t) noexcept {
+    return reference_wrapper<const _Tp>(__t);
+}
+template <class _Tp> constexpr reference_wrapper<const _Tp> cref(reference_wrapper<_Tp> __t) noexcept {
+    return reference_wrapper<const _Tp>(__t.get());
+}
+template <class _Tp> void cref(const _Tp&&) = delete;
+
+// std::invoke (simplified for functions, functors, member pointers)
+template <class _Fn, class... _Args>
+_KRNL_CONSTEXPR17 auto invoke(_Fn&& __f, _Args&&... __args)
+    -> decltype(forward<_Fn>(__f)(forward<_Args>(__args)...)) {
+    return forward<_Fn>(__f)(forward<_Args>(__args)...);
+}
+
+template <class _Mem, class _Cls, class _Obj, class... _Args>
+_KRNL_CONSTEXPR17 auto invoke(_Mem _Cls::*__pm, _Obj&& __obj, _Args&&... __args)
+    -> decltype((forward<_Obj>(__obj).*__pm)(forward<_Args>(__args)...)) {
+    return (forward<_Obj>(__obj).*__pm)(forward<_Args>(__args)...);
+}
+
+template <class _Mem, class _Cls, class _Ptr, class... _Args>
+_KRNL_CONSTEXPR17 auto invoke(_Mem _Cls::*__pm, _Ptr&& __ptr, _Args&&... __args)
+    -> decltype(((*forward<_Ptr>(__ptr)).*__pm)(forward<_Args>(__args)...)) {
+    return ((*forward<_Ptr>(__ptr)).*__pm)(forward<_Args>(__args)...);
+}
+
+// FNV-1a byte hashing helper
+namespace __detail {
+inline size_t __hash_bytes(const void* __ptr, size_t __len) noexcept {
+    const unsigned char* __p = static_cast<const unsigned char*>(__ptr);
+#if __SIZEOF_SIZE_T__ == 8
+    size_t __h = 14695981039346656037ULL;
+    for (size_t __i = 0; __i < __len; ++__i) {
+        __h ^= static_cast<size_t>(__p[__i]);
+        __h *= 1099511628211ULL;
+    }
+#else
+    size_t __h = 2166136261U;
+    for (size_t __i = 0; __i < __len; ++__i) {
+        __h ^= static_cast<size_t>(__p[__i]);
+        __h *= 16777619U;
+    }
+#endif
+    return __h;
+}
+
+inline size_t __hash_mix(size_t __x) noexcept {
+#if __SIZEOF_SIZE_T__ == 8
+    __x ^= __x >> 33;
+    __x *= 0xff51afd7ed558ccdULL;
+    __x ^= __x >> 33;
+    __x *= 0xc4ceb9fe1a85ec53ULL;
+    __x ^= __x >> 33;
+#else
+    __x ^= __x >> 16;
+    __x *= 0x85ebca6bU;
+    __x ^= __x >> 13;
+    __x *= 0xc2b2ae35U;
+    __x ^= __x >> 16;
+#endif
+    return __x;
+}
+
+template <class _Tp, bool = is_enum<_Tp>::value> struct __hash_enum {
+    __hash_enum() = delete;
+};
+template <class _Tp> struct __hash_enum<_Tp, true> {
+    size_t operator()(_Tp __v) const noexcept {
+        return __hash_mix(static_cast<size_t>(static_cast<typename underlying_type<_Tp>::type>(__v)));
+    }
+};
+} // namespace __detail
+
+template <class _Tp> struct hash : __detail::__hash_enum<_Tp> {};
+
+template <> struct hash<bool> {
+    size_t operator()(bool __v) const noexcept { return static_cast<size_t>(__v); }
+};
+template <> struct hash<char> {
+    size_t operator()(char __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<signed char> {
+    size_t operator()(signed char __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<unsigned char> {
+    size_t operator()(unsigned char __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<wchar_t> {
+    size_t operator()(wchar_t __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<char16_t> {
+    size_t operator()(char16_t __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<char32_t> {
+    size_t operator()(char32_t __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<short> {
+    size_t operator()(short __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<unsigned short> {
+    size_t operator()(unsigned short __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<int> {
+    size_t operator()(int __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<unsigned int> {
+    size_t operator()(unsigned int __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<long> {
+    size_t operator()(long __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<unsigned long> {
+    size_t operator()(unsigned long __v) const noexcept { return __detail::__hash_mix(static_cast<size_t>(__v)); }
+};
+template <> struct hash<long long> {
+    size_t operator()(long long __v) const noexcept {
+        return __detail::__hash_bytes(&__v, sizeof(__v));
+    }
+};
+template <> struct hash<unsigned long long> {
+    size_t operator()(unsigned long long __v) const noexcept {
+        return __detail::__hash_bytes(&__v, sizeof(__v));
+    }
+};
+template <> struct hash<float> {
+    size_t operator()(float __v) const noexcept {
+        if (__v == 0.0f) __v = 0.0f;
+        return __detail::__hash_bytes(&__v, sizeof(__v));
+    }
+};
+template <> struct hash<double> {
+    size_t operator()(double __v) const noexcept {
+        if (__v == 0.0) __v = 0.0;
+        return __detail::__hash_bytes(&__v, sizeof(__v));
+    }
+};
+template <> struct hash<long double> {
+    size_t operator()(long double __v) const noexcept {
+        if (__v == 0.0L) __v = 0.0L;
+        return __detail::__hash_bytes(&__v, sizeof(__v));
+    }
+};
+template <> struct hash<nullptr_t> {
+    size_t operator()(nullptr_t) const noexcept { return 0; }
+};
+template <class _Tp> struct hash<_Tp*> {
+    size_t operator()(_Tp* __p) const noexcept {
+        return __detail::__hash_mix(reinterpret_cast<uintptr_t>(__p));
+    }
+};
+
+// bad_function_call & std::function
+class bad_function_call : public exception {
+  public:
+    bad_function_call() noexcept {}
+    ~bad_function_call() noexcept override;
+    const char* what() const noexcept override;
+};
+
+template <class> class function;
+
+template <class _Rp, class... _Args> class function<_Rp(_Args...)> {
+    struct __base {
+        virtual ~__base() = default;
+        virtual _Rp __call(_Args&&...) = 0;
+        virtual __base* __clone() const = 0;
+    };
+
+    template <class _Fn> struct __model : __base {
+        _Fn __fn_;
+        template <class _Up> explicit __model(_Up&& __f) : __fn_(forward<_Up>(__f)) {}
+        _Rp __call(_Args&&... __args) override { return __fn_(forward<_Args>(__args)...); }
+        __base* __clone() const override { return new __model(__fn_); }
+    };
+
+    __base* __ptr_;
+
+  public:
+    typedef _Rp result_type;
+
+    function() noexcept : __ptr_(nullptr) {}
+    function(nullptr_t) noexcept : __ptr_(nullptr) {}
+    function(const function& __o) : __ptr_(__o.__ptr_ ? __o.__ptr_->__clone() : nullptr) {}
+    function(function&& __o) noexcept : __ptr_(__o.__ptr_) { __o.__ptr_ = nullptr; }
+
+    template <class _Fn,
+              class = typename enable_if<!is_same<typename decay<_Fn>::type, function>::value &&
+                                         !is_same<typename decay<_Fn>::type, nullptr_t>::value>::type>
+    function(_Fn&& __f) : __ptr_(new __model<typename decay<_Fn>::type>(forward<_Fn>(__f))) {}
+
+    ~function() { delete __ptr_; }
+
+    function& operator=(const function& __o) {
+        if (this != &__o) {
+            delete __ptr_;
+            __ptr_ = __o.__ptr_ ? __o.__ptr_->__clone() : nullptr;
+        }
+        return *this;
+    }
+
+    function& operator=(function&& __o) noexcept {
+        if (this != &__o) {
+            delete __ptr_;
+            __ptr_ = __o.__ptr_;
+            __o.__ptr_ = nullptr;
+        }
+        return *this;
+    }
+
+    function& operator=(nullptr_t) noexcept {
+        delete __ptr_;
+        __ptr_ = nullptr;
+        return *this;
+    }
+
+    template <class _Fn,
+              class = typename enable_if<!is_same<typename decay<_Fn>::type, function>::value &&
+                                         !is_same<typename decay<_Fn>::type, nullptr_t>::value>::type>
+    function& operator=(_Fn&& __f) {
+        function(forward<_Fn>(__f)).swap(*this);
+        return *this;
+    }
+
+    void swap(function& __o) noexcept {
+        __base* __tmp = __ptr_;
+        __ptr_ = __o.__ptr_;
+        __o.__ptr_ = __tmp;
+    }
+
+    explicit operator bool() const noexcept { return __ptr_ != nullptr; }
+
+    _Rp operator()(_Args... __args) const {
+        if (!__ptr_) __throw_bad_function_call();
+        return __ptr_->__call(forward<_Args>(__args)...);
+    }
+};
+
+template <class _Rp, class... _Args>
+bool operator==(const function<_Rp(_Args...)>& __f, nullptr_t) noexcept { return !__f; }
+template <class _Rp, class... _Args>
+bool operator==(nullptr_t, const function<_Rp(_Args...)>& __f) noexcept { return !__f; }
+template <class _Rp, class... _Args>
+bool operator!=(const function<_Rp(_Args...)>& __f, nullptr_t) noexcept { return static_cast<bool>(__f); }
+template <class _Rp, class... _Args>
+bool operator!=(nullptr_t, const function<_Rp(_Args...)>& __f) noexcept { return static_cast<bool>(__f); }
+
+} // namespace std

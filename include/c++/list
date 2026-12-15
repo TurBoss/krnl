@@ -1,0 +1,288 @@
+// Doubly-linked list container std::list
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <algorithm>
+#include <initializer_list>
+#include <iterator>
+#include <memory>
+
+namespace std {
+
+template <class _Tp, class _Alloc = allocator<_Tp>> class list {
+    struct __node_base {
+        __node_base* __prev;
+        __node_base* __next;
+    };
+
+    struct __node : __node_base {
+        _Tp __val;
+        template <class... _Args> explicit __node(_Args&&... __args) : __val(forward<_Args>(__args)...) {}
+    };
+
+  public:
+    typedef _Tp value_type;
+    typedef _Alloc allocator_type;
+    typedef size_t size_type;
+    typedef ptrdiff_t difference_type;
+    typedef _Tp& reference;
+    typedef const _Tp& const_reference;
+    typedef _Tp* pointer;
+    typedef const _Tp* const_pointer;
+
+    struct iterator {
+        typedef bidirectional_iterator_tag iterator_category;
+        typedef _Tp value_type;
+        typedef ptrdiff_t difference_type;
+        typedef _Tp* pointer;
+        typedef _Tp& reference;
+
+        __node_base* __ptr;
+        iterator(__node_base* __p = nullptr) noexcept : __ptr(__p) {}
+        reference operator*() const noexcept { return static_cast<__node*>(__ptr)->__val; }
+        pointer operator->() const noexcept { return &static_cast<__node*>(__ptr)->__val; }
+        iterator& operator++() noexcept {
+            __ptr = __ptr->__next;
+            return *this;
+        }
+        iterator operator++(int) noexcept {
+            iterator __t(*this);
+            __ptr = __ptr->__next;
+            return __t;
+        }
+        iterator& operator--() noexcept {
+            __ptr = __ptr->__prev;
+            return *this;
+        }
+        iterator operator--(int) noexcept {
+            iterator __t(*this);
+            __ptr = __ptr->__prev;
+            return __t;
+        }
+        bool operator==(const iterator& __o) const noexcept { return __ptr == __o.__ptr; }
+        bool operator!=(const iterator& __o) const noexcept { return __ptr != __o.__ptr; }
+    };
+
+    struct const_iterator {
+        typedef bidirectional_iterator_tag iterator_category;
+        typedef _Tp value_type;
+        typedef ptrdiff_t difference_type;
+        typedef const _Tp* pointer;
+        typedef const _Tp& reference;
+
+        const __node_base* __ptr;
+        const_iterator(const __node_base* __p = nullptr) noexcept : __ptr(__p) {}
+        const_iterator(const iterator& __i) noexcept : __ptr(__i.__ptr) {}
+        reference operator*() const noexcept { return static_cast<const __node*>(__ptr)->__val; }
+        pointer operator->() const noexcept { return &static_cast<const __node*>(__ptr)->__val; }
+        const_iterator& operator++() noexcept {
+            __ptr = __ptr->__next;
+            return *this;
+        }
+        const_iterator operator++(int) noexcept {
+            const_iterator __t(*this);
+            __ptr = __ptr->__next;
+            return __t;
+        }
+        const_iterator& operator--() noexcept {
+            __ptr = __ptr->__prev;
+            return *this;
+        }
+        const_iterator operator--(int) noexcept {
+            const_iterator __t(*this);
+            __ptr = __ptr->__prev;
+            return __t;
+        }
+        bool operator==(const const_iterator& __o) const noexcept { return __ptr == __o.__ptr; }
+        bool operator!=(const const_iterator& __o) const noexcept { return __ptr != __o.__ptr; }
+    };
+
+    typedef std::reverse_iterator<iterator> reverse_iterator;
+    typedef std::reverse_iterator<const_iterator> const_reverse_iterator;
+
+  private:
+    __node_base __head_;
+    size_type __size_;
+
+    void __init() noexcept {
+        __head_.__next = &__head_;
+        __head_.__prev = &__head_;
+        __size_ = 0;
+    }
+
+    void __link_before(__node_base* __pos, __node_base* __n) noexcept {
+        __n->__next = __pos;
+        __n->__prev = __pos->__prev;
+        __pos->__prev->__next = __n;
+        __pos->__prev = __n;
+        ++__size_;
+    }
+
+  public:
+    list() noexcept { __init(); }
+    list(initializer_list<_Tp> __il) {
+        __init();
+        for (const auto& __v : __il) push_back(__v);
+    }
+    list(const list& __o) {
+        __init();
+        for (const auto& __v : __o) push_back(__v);
+    }
+    list(list&& __o) noexcept {
+        __init();
+        swap(__o);
+    }
+    ~list() { clear(); }
+
+    list& operator=(const list& __o) {
+        if (this != &__o) {
+            clear();
+            for (const auto& __v : __o) push_back(__v);
+        }
+        return *this;
+    }
+    list& operator=(list&& __o) noexcept {
+        if (this != &__o) {
+            clear();
+            swap(__o);
+        }
+        return *this;
+    }
+
+    iterator begin() noexcept { return iterator(__head_.__next); }
+    const_iterator begin() const noexcept { return const_iterator(__head_.__next); }
+    const_iterator cbegin() const noexcept { return const_iterator(__head_.__next); }
+    iterator end() noexcept { return iterator(&__head_); }
+    const_iterator end() const noexcept { return const_iterator(&__head_); }
+    const_iterator cend() const noexcept { return const_iterator(&__head_); }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+
+    _KRNL_NODISCARD bool empty() const noexcept { return __size_ == 0; }
+    size_type size() const noexcept { return __size_; }
+
+    reference front() noexcept { return static_cast<__node*>(__head_.__next)->__val; }
+    const_reference front() const noexcept { return static_cast<const __node*>(__head_.__next)->__val; }
+    reference back() noexcept { return static_cast<__node*>(__head_.__prev)->__val; }
+    const_reference back() const noexcept { return static_cast<const __node*>(__head_.__prev)->__val; }
+
+    template <class... _Args> iterator emplace(const_iterator __pos, _Args&&... __args) {
+        __node* __n = new __node(forward<_Args>(__args)...);
+        __link_before(const_cast<__node_base*>(__pos.__ptr), __n);
+        return iterator(__n);
+    }
+
+    iterator insert(const_iterator __pos, const _Tp& __v) { return emplace(__pos, __v); }
+    iterator insert(const_iterator __pos, _Tp&& __v) { return emplace(__pos, move(__v)); }
+
+    template <class... _Args> reference emplace_back(_Args&&... __args) {
+        return *emplace(end(), forward<_Args>(__args)...);
+    }
+    template <class... _Args> reference emplace_front(_Args&&... __args) {
+        return *emplace(begin(), forward<_Args>(__args)...);
+    }
+
+    void push_back(const _Tp& __v) { emplace(end(), __v); }
+    void push_back(_Tp&& __v) { emplace(end(), move(__v)); }
+    void push_front(const _Tp& __v) { emplace(begin(), __v); }
+    void push_front(_Tp&& __v) { emplace(begin(), move(__v)); }
+
+    iterator erase(const_iterator __pos) noexcept {
+        __node_base* __p = const_cast<__node_base*>(__pos.__ptr);
+        __node_base* __nxt = __p->__next;
+        __p->__prev->__next = __nxt;
+        __nxt->__prev = __p->__prev;
+        delete static_cast<__node*>(__p);
+        --__size_;
+        return iterator(__nxt);
+    }
+
+    iterator erase(const_iterator __first, const_iterator __last) noexcept {
+        while (__first != __last) __first = erase(__first);
+        return iterator(const_cast<__node_base*>(__last.__ptr));
+    }
+
+    void pop_back() noexcept {
+        if (__size_ > 0) erase(iterator(__head_.__prev));
+    }
+    void pop_front() noexcept {
+        if (__size_ > 0) erase(iterator(__head_.__next));
+    }
+
+    void clear() noexcept {
+        __node_base* __p = __head_.__next;
+        while (__p != &__head_) {
+            __node_base* __nxt = __p->__next;
+            delete static_cast<__node*>(__p);
+            __p = __nxt;
+        }
+        __init();
+    }
+
+    void remove(const _Tp& __v) {
+        for (auto __it = begin(); __it != end();) {
+            if (*__it == __v) __it = erase(__it);
+            else ++__it;
+        }
+    }
+
+    template <class _Pred> void remove_if(_Pred __p) {
+        for (auto __it = begin(); __it != end();) {
+            if (__p(*__it)) __it = erase(__it);
+            else ++__it;
+        }
+    }
+
+    void splice(const_iterator __pos, list& __other) noexcept {
+        if (&__other == this || __other.empty()) return;
+        __node_base* __p = const_cast<__node_base*>(__pos.__ptr);
+        __node_base* __first = __other.__head_.__next;
+        __node_base* __last = __other.__head_.__prev;
+        __first->__prev = __p->__prev;
+        __p->__prev->__next = __first;
+        __last->__next = __p;
+        __p->__prev = __last;
+        __size_ += __other.__size_;
+        __other.__init();
+    }
+
+    void swap(list& __o) noexcept {
+        if (this == &__o) return;
+        if (empty() && __o.empty()) return;
+        if (empty()) {
+            __head_.__next = __o.__head_.__next;
+            __head_.__prev = __o.__head_.__prev;
+            __head_.__next->__prev = &__head_;
+            __head_.__prev->__next = &__head_;
+            __size_ = __o.__size_;
+            __o.__init();
+        } else if (__o.empty()) {
+            __o.swap(*this);
+        } else {
+            using std::swap;
+            swap(__head_.__next, __o.__head_.__next);
+            swap(__head_.__prev, __o.__head_.__prev);
+            __head_.__next->__prev = &__head_;
+            __head_.__prev->__next = &__head_;
+            __o.__head_.__next->__prev = &__o.__head_;
+            __o.__head_.__prev->__next = &__o.__head_;
+            swap(__size_, __o.__size_);
+        }
+    }
+};
+
+template <class _Tp, class _Alloc> bool operator==(const list<_Tp, _Alloc>& __a, const list<_Tp, _Alloc>& __b) {
+    return __a.size() == __b.size() && equal(__a.begin(), __a.end(), __b.begin());
+}
+template <class _Tp, class _Alloc> bool operator!=(const list<_Tp, _Alloc>& __a, const list<_Tp, _Alloc>& __b) {
+    return !(__a == __b);
+}
+
+} // namespace std

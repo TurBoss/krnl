@@ -1,0 +1,67 @@
+// Internal configuration macros and error hooks shared by the krnl C++ library headers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#define _KRNL_LIBCXX 1
+
+#if __cplusplus >= 201402L
+#define _KRNL_CONSTEXPR14 constexpr
+#else
+#define _KRNL_CONSTEXPR14
+#endif
+
+#if __cplusplus >= 201703L
+#define _KRNL_CONSTEXPR17 constexpr
+#define _KRNL_INLINE_VAR inline
+#define _KRNL_NODISCARD [[nodiscard]]
+#define _KRNL_FALLTHROUGH [[fallthrough]]
+#else
+#define _KRNL_CONSTEXPR17
+#define _KRNL_INLINE_VAR
+#define _KRNL_NODISCARD
+#define _KRNL_FALLTHROUGH
+#endif
+
+#if __cplusplus >= 202002L
+#define _KRNL_CONSTEXPR20 constexpr
+#else
+#define _KRNL_CONSTEXPR20
+#endif
+
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
+#define _KRNL_HAS_EXCEPTIONS 1
+#endif
+#if defined(__GXX_RTTI) || defined(__cpp_rtti)
+#define _KRNL_HAS_RTTI 1
+#endif
+
+#define _KRNL_NORETURN [[noreturn]]
+
+namespace std {
+
+typedef decltype(sizeof(0)) size_t;
+typedef decltype(static_cast<int*>(nullptr) - static_cast<int*>(nullptr)) ptrdiff_t;
+typedef decltype(nullptr) nullptr_t;
+
+// Failure paths of the library. Without exceptions they report the error on stderr and abort().
+_KRNL_NORETURN void __throw_bad_alloc();
+_KRNL_NORETURN void __throw_bad_array_new_length();
+_KRNL_NORETURN void __throw_length_error(const char* what);
+_KRNL_NORETURN void __throw_out_of_range(const char* what);
+_KRNL_NORETURN void __throw_logic_error(const char* what);
+_KRNL_NORETURN void __throw_invalid_argument(const char* what);
+_KRNL_NORETURN void __throw_runtime_error(const char* what);
+_KRNL_NORETURN void __throw_overflow_error(const char* what);
+_KRNL_NORETURN void __throw_range_error(const char* what);
+_KRNL_NORETURN void __throw_bad_function_call();
+_KRNL_NORETURN void __throw_bad_cast();
+_KRNL_NORETURN void __throw_bad_typeid();
+_KRNL_NORETURN void __throw_bad_optional_access();
+_KRNL_NORETURN void __throw_bad_variant_access(const char* what);
+_KRNL_NORETURN void __throw_bad_weak_ptr();
+_KRNL_NORETURN void __throw_ios_failure(const char* what);
+
+} // namespace std
