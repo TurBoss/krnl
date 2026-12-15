@@ -257,6 +257,10 @@ bool rtl8111_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* 
         *frame_out = reinterpret_cast<const volatile uint8_t*>(d->pkt_va + static_cast<uintptr_t>(idx) * kRxBufStride);
         *len_out   = plen;
         *token_out = idx;
+        if (idx == 1u && d->base.diag_rxd1_o1 == 0u) {
+            d->base.diag_rxd1_o1 = o1;
+            d->base.diag_rxd1_o2 = abi::le32_to_cpu(rxd[idx].opts2);
+        }
         ++d->base.diag_rx_ok;
         return true;
     }
@@ -456,6 +460,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.diag_phy            = r8(d.mmio, kRegPhyStatus);
     d.base.diag_misc           = r32(d.mmio, kRegMisc);
     d.base.diag_isr            = r16(d.mmio, kRegIsr);
+    d.base.diag_pkt_pa_lo      = static_cast<uint32_t>(d.pkt_pa & 0xFFFFFFFFULL);
     d.base.needs_rx_poll_sleep = true;
     d.base.tx_frame            = rtl8111_tx_frame;
     d.base.tx_frame_direct     = rtl8111_tx_frame_direct;

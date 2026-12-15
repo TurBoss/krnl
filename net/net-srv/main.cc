@@ -394,6 +394,7 @@ struct NetStack {
     uint16_t dhcp_arx_len[8]{};
     uint16_t dhcp_arx_et[8]{};
     uint16_t dhcp_arx_sp[8]{};
+    uint8_t  dhcp_arx0_bytes[16]{};
     uint8_t gw_mac[6]    = {0, 0, 0, 0, 0, 0};
     bool    gw_ready     = false;
 
@@ -845,6 +846,9 @@ struct NetStack {
                         bool matched = false;
                         if (want_type == 5u) {
                             if (dhcp_ack_rx < 8u && f) {
+                                if (dhcp_ack_rx == 0u) {
+                                    for (size_t k = 0; k < 16u && k < rlen; ++k) dhcp_arx0_bytes[k] = f[k];
+                                }
                                 dhcp_arx_len[dhcp_ack_rx] = static_cast<uint16_t>(rlen);
                                 dhcp_arx_et[dhcp_ack_rx] = (rlen >= 14u)
                                     ? static_cast<uint16_t>((f[12] << 8) | f[13]) : 0u;
@@ -2326,6 +2330,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     }
                 }
                 mac_str[pos++] = ']';
+                pos = usr::append_str(mac_str, pos, " b0=");
+                for (size_t k = 0; k < 16u && pos + 3u < sizeof(mac_str); ++k) {
+                    const uint8_t b = dev.dhcp_arx0_bytes[k];
+                    const char* hx = "0123456789abcdef";
+                    mac_str[pos++] = hx[(b >> 4) & 0xFu];
+                    mac_str[pos++] = hx[b & 0xFu];
+                }
+                pos = usr::append_str(mac_str, pos, " o1="); put_hex(dev.nic->diag_rxd1_o1);
+                pos = usr::append_str(mac_str, pos, " o2="); put_hex(dev.nic->diag_rxd1_o2);
+                pos = usr::append_str(mac_str, pos, " pa="); put_hex(dev.nic->diag_pkt_pa_lo);
             }
         }
         mac_str[pos] = '\0';

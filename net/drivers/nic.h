@@ -30,6 +30,9 @@ struct NicDev {
     uint32_t diag_rx_ok = 0;
     uint32_t diag_rx_drop = 0;
     uint32_t diag_rx_last_o1 = 0;
+    uint32_t diag_pkt_pa_lo = 0;
+    uint32_t diag_rxd1_o1 = 0;
+    uint32_t diag_rxd1_o2 = 0;
     bool needs_rx_poll_sleep = false;
     bool irq_wait_broken = false;
 
