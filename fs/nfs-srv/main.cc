@@ -717,24 +717,37 @@ struct NfsClient {
     uint8_t  boot_verf[8]{};
     bool     owner_ready = false;
 
-    size_t read_small(abi::IoRing& ring, const char* path, void* dst, uint32_t len) {
+    // via_shm: files of user space servers are read through shared memory, kernel devices directly.
+    size_t read_small(abi::IoRing& ring, const char* path, void* dst, uint32_t len, bool via_shm) {
+        if (via_shm && (!ensure_tcp_shm(ring) || len > g_tcp_shm_bytes)) return 0;
         const int32_t fd = open_retry(ring, path, abi::kOpenRead);
         if (fd < 0) return 0;
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
-                                                             reinterpret_cast<uintptr_t>(dst), len, 0, 223));
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                                    via_shm ? 0 : reinterpret_cast<uintptr_t>(dst), len, 0, 223);
+        if (via_shm) rd.flags = abi::kSqeFlagShm, rd.aux[0] = g_tcp_shm_id;
+        int32_t r = abi::kErrAgain;
+        for (int tries = 0; tries < 500 && r == abi::kErrAgain; ++tries) {
+            r = usr::ring_call(ring, rd);
+            if (r == abi::kErrAgain) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 222));
+        }
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 224));
-        return r > 0 ? static_cast<size_t>(r) : 0;
+        if (r <= 0) return 0;
+        const size_t n = static_cast<uint32_t>(r) < len ? static_cast<size_t>(r) : len;
+        if (via_shm) __builtin_memcpy(dst, g_tcp_shm_buf, n);
+        return n;
     }
 
     void init_owner(abi::IoRing& ring) {
-        if (read_small(ring, "/dev/urandom", boot_verf, sizeof(boot_verf)) != sizeof(boot_verf))
+        if (read_small(ring, "/dev/urandom", boot_verf, sizeof(boot_verf), false) != sizeof(boot_verf))
             __builtin_memcpy(boot_verf, "KRNL4101", 8);
         char mac[32]{};
-        const size_t n = read_small(ring, "/net/mac", mac, sizeof(mac) - 1);
+        const size_t n = read_small(ring, "/net/mac", mac, sizeof(mac) - 1, true);
         size_t p = usr::append_str(owner, 0, "krnl-nfs41-");
         for (size_t i = 0; i < n && mac[i] > ' ' && p + 1 < sizeof(owner); ++i)
             if (mac[i] != ':') owner[p++] = mac[i];
-        if (n == 0) p = usr::append_str(owner, p, "client");
+        if (n == 0) // no MAC address: still unique, but the server keeps the old client until its lease ends
+            for (uint8_t b : boot_verf)
+                owner[p++] = "0123456789abcdef"[b >> 4], owner[p++] = "0123456789abcdef"[b & 15];
         owner[p] = '\0';
         owner_ready = true;
     }
@@ -789,13 +802,13 @@ struct NfsClient {
 
     bool mount_once(abi::IoRing& ring, const char* ip, const char* port, const char* exp_path) {
         last_err = "none"; last_status = 0;
+        if (!owner_ready) init_owner(ring);
         if (!connect_tcp(ring, ip, port)) return false;
 
         // 1. EXCHANGE_ID (use unique verifier per boot/mount so server never returns NFS4ERR_COMPLETE_ALREADY)
         {
             XdrEnc enc = begin_compound(1u);
             enc.put_u32(kOpExchangeId);
-            if (!owner_ready) init_owner(ring);
             enc.put_fixed(boot_verf, 8);
             enc.put_cstr(owner);
             enc.put_u32(0u); // eia_flags
