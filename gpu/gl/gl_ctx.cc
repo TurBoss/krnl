@@ -2119,22 +2119,28 @@ void glCopyTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLint x, GLi
 // Level parameters (GL 2.1 table 6.17) of the texture bound to target; undefined levels report zero.
 void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* params) {
     if (!params) return;
-    const uint32_t k = tex_tgt(target);
+    const uint32_t pk = proxy_tgt(target), k = pk < kTgtCount ? pk : tex_tgt(target);
     if (k == kTgtCount) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
     const GlContext& g = ctx();
-    const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
     const uint32_t l = static_cast<uint32_t>(level);
-    const bool defined = t && t->width && (g.glsl && t->pipe_handle ? (t->pipe_defined >> l & 1u) != 0u
-                                                                     : l == 0u && t->gem_handle);
-    const GLenum base = defined ? t->base_fmt : GL_NONE;
-    auto dim = [&](uint32_t v) { return static_cast<GLint>(!defined ? 0u : v >> l ? v >> l : 1u); };
+    uint32_t w = 0, h = 0, d = 0;
+    GLenum base = GL_NONE, ifmt = 1;
+    if (pk < kTgtCount) {
+        const GlProxy& p = g.proxy[pk];
+        if (p.level == l && p.base != GL_NONE) w = p.width, h = p.height, d = p.depth, base = p.base, ifmt = p.ifmt;
+    } else if (const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
+               t && t->width && (g.glsl && t->pipe_handle ? (t->pipe_defined >> l & 1u) != 0u : l == 0u && t->gem_handle)) {
+        auto dim = [&](uint32_t v) { return v >> l ? v >> l : 1u; };
+        w = dim(t->width), h = dim(t->height), d = k == kTgt3D ? dim(t->depth) : 1u;
+        base = t->base_fmt, ifmt = t->ifmt ? t->ifmt : 1;
+    }
     const bool rgb = base == GL_RGB || base == GL_RGBA;
     switch (pname) {
-    case GL_TEXTURE_WIDTH: *params = dim(t ? t->width : 0u); break;
-    case GL_TEXTURE_HEIGHT: *params = dim(t ? t->height : 0u); break;
-    case GL_TEXTURE_DEPTH: *params = dim(t ? (k == kTgt3D ? t->depth : 1u) : 0u); break;
-    case GL_TEXTURE_INTERNAL_FORMAT: *params = static_cast<GLint>(defined && t->ifmt ? t->ifmt : 1); break;
+    case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
+    case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;
+    case GL_TEXTURE_DEPTH: *params = static_cast<GLint>(d); break;
+    case GL_TEXTURE_INTERNAL_FORMAT: *params = static_cast<GLint>(ifmt); break;
     case GL_TEXTURE_BORDER: case GL_TEXTURE_COMPRESSED: *params = 0; break;
     case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_GREEN_SIZE: case GL_TEXTURE_BLUE_SIZE: *params = rgb ? 8 : 0; break;
     case GL_TEXTURE_ALPHA_SIZE:
@@ -2145,6 +2151,12 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     case GL_TEXTURE_DEPTH_SIZE: *params = base == GL_DEPTH_COMPONENT ? 24 : 0; break;
     default: set_err(GL_INVALID_ENUM); break;
     }
+}
+void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat* params) {
+    GLint v = 0;
+    const GLenum prev = ctx().last_error;
+    glGetTexLevelParameteriv(target, level, pname, &v);
+    if (params && ctx().last_error == prev) *params = static_cast<GLfloat>(v);
 }
 void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
     if (!params) return;
@@ -2734,14 +2746,38 @@ void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
 }
 
 // 1D images are stored as width x 1 two-dimensional images.
+// Argument errors of GL 2.1 section 3.8.1 for an image of target k: levels up to log2 of the maximum size,
+// each at most 2^(k - level) + 2 border wide. Proxy images only update the proxy state. True to specify the image.
+bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                           GLsizei depth, GLint border, GLenum format, GLenum type) {
+    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM), false;
+    if (const GLenum e = px_error(format, type)) return set_err(e), false;
+    const GLenum base = base_internal_format(internalformat);
+    const uint32_t max = k == kTgt3D ? max_tex_3d_size() : max_tex_size();
+    int32_t maxl = 0;
+    while ((max >> maxl) > 1u) ++maxl;
+    if (base == GL_NONE || level < 0 || level > maxl || width < 0 || height < 0 || depth < 0 ||
+        (border != 0 && border != 1))
+        return set_err(GL_INVALID_VALUE), false;
+    if ((base == GL_DEPTH_COMPONENT) != (format == GL_DEPTH_COMPONENT) || (k == kTgt3D && base == GL_DEPTH_COMPONENT))
+        return set_err(GL_INVALID_OPERATION), false;
+    const int64_t lim = max ? int64_t{max >> level} + 2 * border : 0;
+    const bool fits = width <= lim && height <= lim && depth <= lim;
+    if (proxy) {
+        ctx().proxy[k] = fits ? GlProxy{static_cast<uint32_t>(level), static_cast<uint32_t>(width),
+                                        static_cast<uint32_t>(height), static_cast<uint32_t>(depth),
+                                        static_cast<GLenum>(internalformat), base}
+                              : GlProxy{};
+        return false;
+    }
+    if (!fits) return set_err(GL_INVALID_VALUE), false;
+    return true;
+}
+
 void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const void* pixels) {
-    // Argument errors of GL 2.1 section 3.8.1
-    if (format == GL_STENCIL_INDEX || !px_valid(format, type)) return set_err(GL_INVALID_ENUM);
     const GLenum base = base_internal_format(internalformat);
-    if (base == GL_NONE || level < 0 || level > 15 || width < 0 || height < 0 || (border != 0 && border != 1))
-        return set_err(GL_INVALID_VALUE);
-    if ((base == GL_DEPTH_COMPONENT) != (format == GL_DEPTH_COMPONENT)) return set_err(GL_INVALID_OPERATION);
+    if (!tex_image_args(tex_tgt(target), false, level, internalformat, width, height, 1, border, format, type)) return;
     GlContext& g = ctx();
     const uint32_t btex = g.tex_units[g.active_tex_unit].bound[tex_tgt(target)];
     if (!g.ready || width == 0 || height == 0) return;
@@ -2851,12 +2887,16 @@ static GlTexture* tex3d_bound(GLenum target) {
 
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const void* pixels) {
+    if (target == GL_PROXY_TEXTURE_2D)
+        return (void)tex_image_args(kTgt2D, true, level, internalformat, width, height, 1, border, format, type);
     if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
     tex_image_12(target, level, internalformat, width, height, border, format, type, pixels);
 }
 
 void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLint border, GLenum format,
                   GLenum type, const GLvoid* pixels) {
+    if (target == GL_PROXY_TEXTURE_1D)
+        return (void)tex_image_args(kTgt1D, true, level, internalformat, width, 1, 1, border, format, type);
     if (target != GL_TEXTURE_1D) return set_err(GL_INVALID_ENUM);
     tex_image_12(target, level, internalformat, width, 1, border, format, type, pixels);
 }
@@ -2876,14 +2916,10 @@ void glTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, G
 // 3D textures live in the programmable pipeline's typed copy only.
 void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth,
                   GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
-    if (target != GL_TEXTURE_3D) return set_err(GL_INVALID_ENUM);
-    if (format == GL_STENCIL_INDEX || !px_valid(format, type)) return set_err(GL_INVALID_ENUM);
+    const bool proxy = target == GL_PROXY_TEXTURE_3D;
+    if (target != GL_TEXTURE_3D && !proxy) return set_err(GL_INVALID_ENUM);
+    if (!tex_image_args(kTgt3D, proxy, level, internalformat, width, height, depth, border, format, type)) return;
     const GLenum base = base_internal_format(internalformat);
-    const GLsizei lim = static_cast<GLsizei>(max_tex_3d_size());
-    if (base == GL_NONE || level < 0 || level > 15 || width < 0 || height < 0 || depth < 0 || width > lim ||
-        height > lim || depth > lim || (border != 0 && border != 1))
-        return set_err(GL_INVALID_VALUE);
-    if (base == GL_DEPTH_COMPONENT || format == GL_DEPTH_COMPONENT) return set_err(GL_INVALID_OPERATION);
     GlTexture* tp = tex3d_bound(target);
     if (!tp || !ctx().ready || !width || !height || !depth) return;
     GlTexture& t = *tp;
@@ -4234,6 +4270,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glPixelZoom),
         GL_PROC(glCopyTexImage2D),
         GL_PROC(glGetTexLevelParameteriv),
+        GL_PROC(glGetTexLevelParameterfv),
         GL_PROC(glPixelStoref),
         GL_PROC(glGetQueryiv),
         GL_PROC(glStencilFuncSeparate),
