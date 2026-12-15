@@ -15,7 +15,7 @@ enum P : uint8_t {
     pVN, pIN, pBN,   // vecN / ivecN / bvecN, N = 2..4
     pM, pMT,         // matCxR / matRxC
     pMR, pMC,        // vecR / vecC (outerProduct)
-    pS1, pS2, pS3, pSC, pS1S, pS2S, pS2R,
+    pS1, pS2, pS3, pSC, pS1S, pS2S, pS2R, pS2RS,
 };
 
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16;
@@ -145,6 +145,8 @@ constexpr Fn kFns[] = {
     {"texture2DRect", In::kTex, pV4, 2, {pS2R, pV2}, fDesk},
     {"texture2DRectProj", In::kTexProj, pV4, 2, {pS2R, pV3}, fDesk},
     {"texture2DRectProj", In::kTexProj, pV4, 2, {pS2R, pV4}, fDesk},
+    {"shadow2DRect", In::kTex, pV4, 2, {pS2RS, pV3}, fDesk},
+    {"shadow2DRectProj", In::kTexProj, pV4, 2, {pS2RS, pV4}, fDesk},
     {"dFdx", In::kDFdx, pG, 1, {pG}, fFrag | fDeriv},
     {"dFdy", In::kDFdy, pG, 1, {pG}, fFrag | fDeriv},
     {"fwidth", In::kFwidth, pG, 1, {pG}, fFrag | fDeriv},
@@ -180,6 +182,7 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     case pS1S: return mk_samp(Samp::k1DShadow);
     case pS2S: return mk_samp(Samp::k2DShadow);
     case pS2R: return mk_samp(Samp::k2DRect);
+    case pS2RS: return mk_samp(Samp::k2DRectShadow);
     }
     return mk(Base::kVoid);
 }

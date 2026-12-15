@@ -11,7 +11,7 @@ namespace gpu::shader::glsl {
 constexpr uint32_t kNone = 0xffffffffu;
 
 enum class Base : uint8_t { kError, kVoid, kBool, kInt, kFloat, kSampler, kStruct };
-enum class Samp : uint8_t { k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect };
+enum class Samp : uint8_t { k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow };
 
 struct Type {
     Base base = Base::kVoid;

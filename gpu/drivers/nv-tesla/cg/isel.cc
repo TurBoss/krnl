@@ -73,6 +73,7 @@ TexInfo tex_info(TexTarget t) {
     case TexTarget::kShadow2D: return {2, false, false, true};
     case TexTarget::kShadowCube: return {3, false, true, true};
     case TexTarget::kShadow2DArray: return {2, true, false, true};
+    case TexTarget::kShadowRect: return {2, false, false, true};
     }
     return {2, false, false, false};
 }

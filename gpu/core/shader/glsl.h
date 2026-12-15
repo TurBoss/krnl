@@ -55,6 +55,7 @@ enum class GlType : uint32_t {
     kMat2 = 0x8B5A, kMat3 = 0x8B5B, kMat4 = 0x8B5C,
     kSampler1D = 0x8B5D, kSampler2D = 0x8B5E, kSampler3D = 0x8B5F, kSamplerCube = 0x8B60,
     kSampler1DShadow = 0x8B61, kSampler2DShadow = 0x8B62, kSampler2DRect = 0x8B63,
+    kSampler2DRectShadow = 0x8B64,
     kMat2x3 = 0x8B65, kMat2x4 = 0x8B66, kMat3x2 = 0x8B67, kMat3x4 = 0x8B68, kMat4x2 = 0x8B69, kMat4x3 = 0x8B6A,
 };
 

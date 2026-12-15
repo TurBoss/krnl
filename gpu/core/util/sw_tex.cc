@@ -45,6 +45,7 @@ Target target_info(TexTarget t) {
     case TexTarget::kShadow2D: return {2, kNo, 2, false, false};
     case TexTarget::kShadowCube: return {3, kNo, 3, true, false};
     case TexTarget::kShadow2DArray: return {2, 2, 3, false, false};
+    case TexTarget::kShadowRect: return {2, kNo, 2, false, true};
     }
     return {2, kNo, kNo, false, false};
 }

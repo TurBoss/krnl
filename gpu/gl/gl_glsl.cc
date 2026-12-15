@@ -689,7 +689,7 @@ bool is_bool_type(sl::GlType t) {
     return t == sl::GlType::kBool || t == sl::GlType::kBVec2 || t == sl::GlType::kBVec3 || t == sl::GlType::kBVec4;
 }
 bool is_sampler_type(sl::GlType t) {
-    return (t >= sl::GlType::kSampler1D && t <= sl::GlType::kSampler2DRect);
+    return (t >= sl::GlType::kSampler1D && t <= sl::GlType::kSampler2DRectShadow);
 }
 bool is_mat_type(sl::GlType t) {
     return (t >= sl::GlType::kMat2 && t <= sl::GlType::kMat4) || (t >= sl::GlType::kMat2x3 && t <= sl::GlType::kMat4x3);
@@ -1124,7 +1124,7 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     case T::k2D: case T::kShadow2D: return kTgt2D;
     case T::k3D: return kTgt3D;
     case T::kCube: case T::kShadowCube: return kTgtCube;
-    case T::kRect: return kTgtRect;
+    case T::kRect: case T::kShadowRect: return kTgtRect;
     default: return kTgtCount;
     }
 }

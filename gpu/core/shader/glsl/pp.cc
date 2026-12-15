@@ -56,7 +56,7 @@ constexpr const char* kReservedWords[] = {
     "switch", "default", "inline", "noinline", "volatile", "public", "static", "extern",  "external",
     "interface", "long", "short", "double", "half",   "fixed",  "unsigned", "input",   "output",
     "hvec2",  "hvec3",  "hvec4",  "dvec2",  "dvec3",  "dvec4",  "fvec2",  "fvec3",   "fvec4",
-    "sampler3DRect", "sampler2DRectShadow", "sizeof", "cast", "namespace", "using",
+    "sampler3DRect", "sizeof", "cast", "namespace", "using",
 };
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives"};
 
