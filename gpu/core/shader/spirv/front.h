@@ -119,7 +119,10 @@ struct UnitKey {
 
 struct CbufKey {
     uint32_t var, elem, vec4s;
+    uint32_t size_off; // byte offset of the bound range size in the sizes cbuf, kNo when not queried
 };
+
+constexpr uint16_t kSizesBuf = 0xffff; // placeholder cbuf of the storage buffer sizes until assign_bindings
 
 struct OutSlot {
     uint32_t temp;
@@ -166,6 +169,8 @@ public:
     bool assemble();
     uint32_t push_block_size(uint32_t tid);
     uint8_t res_kind(uint32_t var);
+    bool storage_var(uint32_t var);
+    uint32_t cbuf_key(uint32_t var, uint32_t elem);
 
     // id / type / value helpers (module.cc)
     Id& id(uint32_t x);
@@ -217,6 +222,7 @@ public:
     bool load_ptr(const Ptr& p, uint32_t rid, uint32_t type);
     bool store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0);
     bool buf_load(const Ptr& p, uint32_t type, uint32_t out_base, uint32_t depth);
+    bool array_length(const In& in);
     bool materialize_input(Var& v);
     bool declare_array(Var& v);
     bool dyn_index(Ptr& p, uint32_t idx_id, uint32_t scale, bool bytes);
@@ -311,7 +317,7 @@ public:
     uint32_t entry_ = kNo, entry_func_ = kNo, mem_model_ = 0;
     uint64_t work_ = 0, work_max_ = 0;
     uint32_t depth_ = 0;
-    uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo;
+    uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo, nsizes_ = 0;
     Inst sink_;
     bool upper_left_ = false, pixel_int_ = false, early_ = false, depth_repl_ = false, discard_ = false;
 };

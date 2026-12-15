@@ -20,7 +20,8 @@ enum SpvOp : uint16_t {
     OpConstantComposite = 44, OpConstantNull = 46, OpSpecConstantTrue = 48, OpSpecConstantFalse = 49,
     OpSpecConstant = 50, OpSpecConstantComposite = 51, OpSpecConstantOp = 52, OpFunction = 54,
     OpFunctionParameter = 55, OpFunctionEnd = 56, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62,
-    OpCopyMemory = 63, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpDecorate = 71, OpMemberDecorate = 72,
+    OpCopyMemory = 63, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpArrayLength = 68,
+    OpDecorate = 71, OpMemberDecorate = 72,
     OpDecorationGroup = 73, OpGroupDecorate = 74, OpGroupMemberDecorate = 75, OpVectorExtractDynamic = 77,
     OpVectorInsertDynamic = 78, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
     OpCompositeInsert = 82, OpCopyObject = 83, OpTranspose = 84, OpSampledImage = 86,
@@ -46,16 +47,19 @@ enum SpvOp : uint16_t {
     OpBitwiseAnd = 199, OpNot = 200, OpBitFieldInsert = 201, OpBitFieldSExtract = 202, OpBitFieldUExtract = 203,
     OpBitReverse = 204, OpBitCount = 205, OpDPdx = 207, OpDPdy = 208, OpFwidth = 209, OpDPdxFine = 210,
     OpDPdyFine = 211, OpFwidthFine = 212, OpDPdxCoarse = 213, OpDPdyCoarse = 214, OpFwidthCoarse = 215,
+    OpAtomicLoad = 227, OpAtomicXor = 242,
     OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249,
     OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpReturnValue = 254,
-    OpUnreachable = 255, OpNoLine = 317, OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332,
+    OpUnreachable = 255, OpNoLine = 317, OpAtomicFlagTestAndSet = 318, OpAtomicFlagClear = 319,
+    OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332,
     OpCopyLogical = 400, OpTerminateInvocation = 4416, OpDecorateString = 5632, OpMemberDecorateString = 5633,
 };
 
 enum Capability : uint32_t {
     CapMatrix = 0, CapShader = 1, CapClipDistance = 32, CapCullDistance = 33, CapImageCubeArray = 34,
     CapUniformBufferArrayDynamicIndexing = 28, CapSampledImageArrayDynamicIndexing = 29, CapSampled1D = 43,
-    CapImage1D = 44, CapSampledCubeArray = 45, CapStorageImageExtendedFormats = 49, CapImageQuery = 50,
+    CapImage1D = 44, CapSampledCubeArray = 45,
+    CapStorageImageExtendedFormats = 49, CapImageQuery = 50,
     CapDerivativeControl = 51, CapStorageImageReadWithoutFormat = 55, CapStorageImageWriteWithoutFormat = 56,
 };
 

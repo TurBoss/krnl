@@ -35,7 +35,7 @@ bool has_result(uint16_t op) {
     case OpCompositeConstruct: case OpCompositeExtract: case OpCompositeInsert: case OpCopyObject: case OpTranspose:
     case OpSampledImage: case OpImageFetch: case OpImage: case OpImageQuerySizeLod: case OpImageQuerySize:
     case OpImageQueryLevels: case OpBitcast: case OpCopyLogical: case OpSelect: case OpIAddCarry: case OpISubBorrow:
-    case OpUMulExtended: case OpSMulExtended:
+    case OpUMulExtended: case OpSMulExtended: case OpArrayLength:
         return true;
     default: break;
     }
@@ -330,8 +330,11 @@ bool Front::emit_inst(const In& in) {
     case OpSampledImage: case OpImage: case OpImageFetch: case OpImageQuerySizeLod: case OpImageQuerySize:
     case OpImageQueryLevels:
         return image_inst(in);
+    case OpArrayLength: return array_length(in);
+    case OpAtomicFlagTestAndSet: case OpAtomicFlagClear: return fail("atomics unsupported", op);
     default: break;
     }
+    if (op >= OpAtomicLoad && op <= OpAtomicXor) return fail("atomics unsupported in vertex and fragment shaders", op);
     if (op >= OpImageSampleImplicitLod && op <= OpImageSampleProjDrefExplicitLod) return image_inst(in);
     if ((op >= OpIEqual && op <= OpFUnordGreaterThanEqual) || op == OpIsNan || op == OpIsInf) return compare(in);
     if ((op >= OpSNegate && op <= OpVectorTimesScalar) || op == OpDot || op == OpAny || op == OpAll ||
@@ -845,6 +848,61 @@ uint8_t Front::res_kind(uint32_t var) {
     return kTVoid;
 }
 
+bool Front::storage_var(uint32_t var) {
+    if (vars_[var].sc == ScStorageBuffer) return true;
+    uint32_t tid = vars_[var].type;
+    for (uint32_t i = 0; i <= kMaxTypeDepth; ++i) {
+        const Type* t = ty(tid);
+        if (!t) return false;
+        if (t->kind != kTArr) return t->kind == kTStruct && t->block == 2;
+        tid = t->elem;
+    }
+    return false;
+}
+
+uint32_t Front::cbuf_key(uint32_t var, uint32_t elem) {
+    for (uint32_t i = 0; i < cbufs_.size(); ++i)
+        if (cbufs_[i].var == var && cbufs_[i].elem == elem) return i;
+    if (cbufs_.size() >= 15) {
+        fail("too many uniform and storage buffers");
+        return kNo;
+    }
+    cbufs_.push({var, elem, 0, kNo});
+    if (cbufs_.failed()) {
+        fail("out of memory");
+        return kNo;
+    }
+    return static_cast<uint32_t>(cbufs_.size() - 1);
+}
+
+// Elements = (bound range size - member offset) / stride, with the size from the hidden sizes cbuf.
+bool Front::array_length(const In& in) {
+    if (in.wc < 5) return fail("short instruction", in.op);
+    const Id& pi = id(in[3]);
+    if (!ok() || pi.kind != kIdPtr) return fail("OpArrayLength of non-pointer", in[3]);
+    const Ptr p = ptrs_[pi.a];
+    const Var& v = vars_[p.var];
+    const Type* st = ty(p.type);
+    const Type* rt = ty(in[1]);
+    const Type* vt = ty(v.type);
+    if (!st || !rt || !vt || v.backing != kBUbo || !storage_var(p.var) ||
+        (vt->kind == kTArr ? vt->elem : v.type) != p.type || st->kind != kTStruct || !st->count ||
+        in[4] != st->count - 1 || rt->kind != kTInt || rt->sign)
+        return fail("bad OpArrayLength");
+    const Member mb = members_[st->first + in[4]];
+    const Type* at = ty(mb.type);
+    if (!at || at->kind != kTRtArr || !at->stride || mb.d.offset == kNo) return fail("bad OpArrayLength");
+    const uint32_t stride = at->stride, off = mb.d.offset, key = cbuf_key(p.var, p.elem);
+    if (key == kNo) return false;
+    if (cbufs_[key].size_off == kNo) cbufs_[key].size_off = nsizes_++ * 4;
+    const uint32_t so = cbufs_[key].size_off;
+    const Src size = csrc(kSizesBuf, so / 16, swz_rep(static_cast<uint8_t>((so / 4) & 3)));
+    Src n = op2(Op::kISub, 1, op2(Op::kUMax, 1, size, imm_s(off)), imm_s(off));
+    n = is_pow2(stride) ? op2(Op::kUShr, 1, n, imm_s(log2u(stride))) : op2(Op::kUDiv, 1, n, imm_s(stride));
+    set_src(in[2], in[1], n);
+    return ok();
+}
+
 bool Front::declare_array(Var& v) {
     if (v.arr) return true;
     const Type* t = ty(v.type);
@@ -1033,7 +1091,6 @@ bool Front::load_ptr(const Ptr& p, uint32_t rid, uint32_t type) {
     case kBRes: return load_res(p, rid, type);
     case kBUbo:
     case kBPush:
-        if (v.sc == ScStorageBuffer || (ty(v.type) && ty(v.type)->block == 2)) return fail("storage buffers unsupported");
         if (!t->slots || t->slots == kNo) return fail("bad buffer load type");
         {
             const uint32_t base = srcs_alloc(t->slots);
@@ -1092,6 +1149,8 @@ void Front::mark_written(const Ptr& p, uint32_t type) {
 
 bool Front::store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0) {
     Var& v = vars_[p.var];
+    if (v.backing == kBUbo && storage_var(p.var))
+        return fail("storage buffer stores unsupported in vertex and fragment shaders");
     if (v.backing != kBReg && v.backing != kBOut) return fail("store to read-only storage", v.sc);
     const uint32_t type = id(vid).type;
     const Type* t = ty(type);
@@ -1121,15 +1180,8 @@ bool Front::buf_load(const Ptr& p0, uint32_t type, uint32_t out_base, uint32_t d
     Var& v = vars_[p0.var];
     uint16_t buf = 0;
     if (v.backing == kBUbo) {
-        uint32_t key = kNo;
-        for (uint32_t i = 0; i < cbufs_.size(); ++i)
-            if (cbufs_[i].var == p0.var && cbufs_[i].elem == p0.elem) key = i;
-        if (key == kNo) {
-            if (cbufs_.size() >= 15) return fail("too many uniform buffers");
-            cbufs_.push({p0.var, p0.elem, 0});
-            if (cbufs_.failed()) return fail("out of memory");
-            key = static_cast<uint32_t>(cbufs_.size() - 1);
-        }
+        const uint32_t key = cbuf_key(p0.var, p0.elem);
+        if (key == kNo) return false;
         buf = static_cast<uint16_t>(key + 1);
     } else if (!push_vec4s_) {
         const uint32_t size = push_block_size(v.type);
@@ -1188,11 +1240,16 @@ bool Front::buf_load(const Ptr& p0, uint32_t type, uint32_t out_base, uint32_t d
             boff[k] = it.off + k * it.cstride;
             if (boff[k] & 3) return fail("misaligned buffer member");
         }
+        // Slots past the largest constant buffer (runtime arrays) read 0.
+        constexpr uint32_t lim = kMaxStorageBufferBytes / 16;
+        bool big = false;
+        for (uint8_t k = 0; k < n; ++k) big |= (boff[k] >> 4) >= lim;
         Src out;
-        if (p0.dyn == kNo || shr != kNo) {
-            bool one = true;
+        if (p0.dyn == kNo || (shr != kNo && !big)) {
+            bool one = !big;
             for (uint8_t k = 1; k < n; ++k) one &= (boff[k] >> 4) == (boff[0] >> 4);
-            for (uint8_t k = 0; k < n; ++k) max_slot = (boff[k] >> 4) > max_slot ? (boff[k] >> 4) : max_slot;
+            for (uint8_t k = 0; k < n; ++k)
+                if ((boff[k] >> 4) < lim && (boff[k] >> 4) > max_slot) max_slot = boff[k] >> 4;
             auto csrc_at = [&](uint32_t slot, uint8_t sw) {
                 Src s = csrc(buf, slot, sw);
                 if (shr != kNo) s.rel = shr, s.rel_comp = shr_c;
@@ -1212,7 +1269,8 @@ bool Front::buf_load(const Ptr& p0, uint32_t type, uint32_t out_base, uint32_t d
                     for (uint8_t j = k; j < n; ++j)
                         if ((boff[j] >> 4) == (boff[k] >> 4)) m |= static_cast<uint8_t>(1u << j), sw[j] = lane[j];
                     done |= m;
-                    emit(Op::kMov, rdst(tt, m), csrc_at(boff[k] >> 4, swz(sw[0], sw[1], sw[2], sw[3])));
+                    if ((boff[k] >> 4) >= lim) emit(Op::kMov, rdst(tt, m), imm_s(0));
+                    else emit(Op::kMov, rdst(tt, m), csrc_at(boff[k] >> 4, swz(sw[0], sw[1], sw[2], sw[3])));
                 }
                 out = rsrc(tt);
             }

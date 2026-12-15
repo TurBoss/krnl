@@ -890,7 +890,10 @@ bool Front::define_var(const In& in, bool local) {
             if (!written_.resize(written_.size() + t->slots)) return fail("out of memory");
         }
         break;
-    case ScUniform: case ScStorageBuffer: v.backing = kBUbo; break;
+    case ScUniform: case ScStorageBuffer:
+        if (t->kind == kTRtArr) return fail("runtime descriptor arrays unsupported");
+        v.backing = kBUbo;
+        break;
     case ScPushConstant: v.backing = kBPush; break;
     case ScUniformConstant: v.backing = kBRes; break;
     default: return fail("unsupported storage class", sc);
@@ -1109,6 +1112,18 @@ bool Front::assign_bindings() {
         if (b < 1 || b > 15) return fail("uniform buffer binding out of range", static_cast<uint32_t>(b));
         final_buf[idx[i]] = static_cast<uint16_t>(b);
     }
+    // Storage buffer range sizes for OpArrayLength: lowest binding no buffer uses.
+    uint16_t sizes = 0;
+    if (nsizes_) {
+        for (uint16_t b = 1; b <= 15 && !sizes; ++b) {
+            bool used = false;
+            for (uint16_t f : final_buf) used |= f == b;
+            if (!used) sizes = b;
+        }
+        if (!sizes) return fail("no constant buffer left for storage buffer sizes");
+        m_.cbuf(sizes, (nsizes_ * 4 + 15) / 16);
+        if (refl_) refl_->sizes_cbuf = sizes;
+    }
     // Textures: combined image samplers ranked first, then the rest in order of first use.
     idx.clear();
     for (uint32_t i = 0; i < units_.size(); ++i) idx.push(i);
@@ -1156,7 +1171,9 @@ bool Front::assign_bindings() {
             in.unit = final_unit[in.unit];
         }
         for (Src& s : in.src)
-            if (s.file == File::kConst && s.buf) {
+            if (s.file == File::kConst && s.buf == kSizesBuf) {
+                s.buf = sizes;
+            } else if (s.file == File::kConst && s.buf) {
                 if (s.buf > final_buf.size()) return fail("internal: bad cbuf");
                 s.buf = final_buf[s.buf - 1];
             }
@@ -1168,12 +1185,20 @@ bool Front::assign_bindings() {
         if (!t) return false;
         const uint32_t st = t->kind == kTArr ? t->elem : v.type;
         const uint32_t size = buf_size(*this, st, 0, false, 0);
-        const uint32_t vec4s = (size + 15) / 16 > c.vec4s ? (size + 15) / 16 : c.vec4s;
+        const Type* bt = ty(st);
+        if (!bt) return false;
+        const bool rt = bt->kind == kTStruct && bt->count && ty(members_[bt->first + bt->count - 1].type) &&
+                        ty(members_[bt->first + bt->count - 1].type)->kind == kTRtArr;
+        uint32_t vec4s = (size + 15) / 16 > c.vec4s ? (size + 15) / 16 : c.vec4s;
+        if (rt) vec4s = kMaxStorageBufferBytes / 16;
+        if (vec4s > kMaxStorageBufferBytes / 16) return fail("buffer larger than a constant buffer", size);
         m_.cbuf(final_buf[i], vec4s ? vec4s : 1);
         if (refl_) {
             const Deco& d = deco(v.id);
             UboBinding u;
             u.set = d.set, u.binding = d.binding, u.index = c.elem, u.cbuf = final_buf[i], u.size = size;
+            u.storage = storage_var(c.var), u.runtime_array = rt;
+            u.size_offset = c.size_off == kNo ? kNoBinding : c.size_off;
             refl_->ubos.push(u);
         }
     }
