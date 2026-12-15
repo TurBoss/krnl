@@ -3711,7 +3711,7 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
         }
         tgc.width = w; tgc.height = h; tgc.bpp = (want_fmt != 0u) ? 16u : 32u;
         abi::DrmResp tr{};
-        if (!drm_call(tgc, &tr) || tr.handle == 0u) return;
+        if (!drm_call(tgc, &tr) || tr.handle == 0u) return set_err(GL_OUT_OF_MEMORY);
         tex.gem_handle = tr.handle;
         tex.width = w; tex.height = h;
         tex.tex_fmt = want_fmt;
