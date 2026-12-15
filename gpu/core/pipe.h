@@ -124,6 +124,16 @@ struct Rect {
     uint32_t x = 0, y = 0, w = 0, h = 0;
 };
 
+// glBlitFramebuffer in surface coordinates: [x0, x1) x [y0, y1) edges, a reversed pair mirrors that axis.
+// Destination pixels inside clip (within the destination surface) whose nearest source texel lies outside
+// the source surface are not written. Depth and stencil copy the selected aspects with nearest filtering.
+struct Blit {
+    int32_t dst[4] = {}, src[4] = {}; // x0, y0, x1, y1
+    Rect clip;
+    uint32_t mask = abi::kPipeBlitColor;
+    abi::PipeFilter filter = abi::PipeFilter::kNearest;
+};
+
 struct VertexBuffer {
     Mem mem; // starts at the bound offset
     uint32_t stride = 0, divisor = 0;

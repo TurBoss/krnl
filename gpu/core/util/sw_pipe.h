@@ -27,5 +27,8 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
 // (and the only form allowed for depth/stencil). Rects must lie inside both surfaces.
 bool sw_pipe_blit(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, const pipe::Rect& dr,
                   const pipe::Surface& src, const pipe::Rect& sr, abi::PipeFilter filter);
+// glBlitFramebuffer semantics (pipe::Blit): mirroring, clipping, linear scaling, depth/stencil aspects.
+bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, const pipe::Surface& src,
+                         const pipe::Blit& b);
 
 } // namespace gpu::sw

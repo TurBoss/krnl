@@ -59,6 +59,9 @@ constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-
 
 // kTexCopy flags
 constexpr uint32_t kTexCopyFlipY = 1u << 0; // destination row i takes source row sy + h - 1 - i (GL bottom-up reads)
+// Texel conversion to a GL texture base format (bits 8..10): RGB forces alpha 1, luminance and intensity replicate red
+constexpr uint32_t kTexCopyBaseShift = 8, kTexCopyBaseMask = 7u << kTexCopyBaseShift;
+enum : uint32_t { kTexCopyBaseRgba, kTexCopyBaseRgb, kTexCopyBaseLum, kTexCopyBaseLumAlpha, kTexCopyBaseAlpha, kTexCopyBaseInt };
 
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
@@ -232,6 +235,9 @@ enum class GpuCmdOp : uint16_t {
     kPipeBlit           = 0x0218, // [hdr, dst_handle, dst_level, dst_layer, dx, dy, dw, dh, src_handle, src_level,
                                   //  src_layer, sx, sy, sw, sh, filter (PipeFilter)] color surfaces, scaled + converted
     kPipeShaderCreateBo = 0x0219, // [hdr, id, handle, offset, nbytes] wire module read from a buffer (large modules)
+    kPipeBlitRegion     = 0x021A, // [hdr, dst_handle, dst_level, dst_layer, src_handle, src_level, src_layer, dx0, dy0,
+                                  //  dx1, dy1, sx0, sy0, sx1, sy1 (i32, reversed edges mirror), clip x, y, w, h,
+                                  //  mask (kPipeBlit*), filter] glBlitFramebuffer semantics, see pipe::Blit
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -330,6 +336,10 @@ constexpr uint32_t kPipeRsDepthClamp    = 1u << 8;
 constexpr uint32_t kPipeRsFragCoordLowerLeft = 1u << 9; // FragCoord.y counted from the bottom (GL window origin)
 constexpr uint32_t kPipeRsLineSmooth    = 1u << 10;
 constexpr uint32_t kPipeRsPointSpriteLowerLeft = 1u << 11; // PointCoord.t origin at the bottom
+
+constexpr uint32_t kPipeBlitColor   = 1u << 0;
+constexpr uint32_t kPipeBlitDepth   = 1u << 1;
+constexpr uint32_t kPipeBlitStencil = 1u << 2;
 
 constexpr uint32_t kPipeClearColor   = 1u << 0;
 constexpr uint32_t kPipeClearDepth   = 1u << 1;

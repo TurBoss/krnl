@@ -32,6 +32,8 @@ struct SwBackend {
     bool (*clear)(uint8_t* base, uint64_t size, const gpu::pipe::State& st, const gpu::pipe::Clear& c) = nullptr;
     bool (*blit)(uint8_t* base, uint64_t size, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr,
                  const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter) = nullptr;
+    bool (*blit_region)(uint8_t* base, uint64_t size, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src,
+                        const gpu::pipe::Blit& b) = nullptr;
 };
 extern const SwBackend g_sw_backend;
 
@@ -43,7 +45,7 @@ PipeClient* pipe_client_create();
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc);
 
 constexpr bool is_pipe_op(abi::GpuCmdOp op) {
-    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeShaderCreateBo;
+    return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeBlitRegion;
 }
 
 // Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*.

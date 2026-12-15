@@ -966,14 +966,17 @@ uint32_t wrap(GLenum w) {
 
 void emit_targets() {
     GlContext& g = ctx();
-    const uint32_t color = active_color_bo(g);
-    const bool same_size = active_fb_width(g) == g.width && active_fb_height(g) == g.height;
+    const uint32_t color = g.bound_fbo ? g.dfb.color : active_color_bo(g);
+    const uint32_t zs = active_zs_bo(g);
+    const uint32_t n = color && fb_draw_buffer(g) != GL_NONE ? 1u : 0u;
     uint32_t w[8];
-    hdr(w, GpuCmdOp::kPipeSetTargets, 8);
-    w[1] = 1, w[2] = g.z_bo && same_size ? g.z_bo : abi::kPipeNone, w[3] = 0, w[4] = 0;
+    hdr(w, GpuCmdOp::kPipeSetTargets, 5 + 3 * n);
+    w[1] = n, w[2] = zs ? zs : abi::kPipeNone, w[3] = 0, w[4] = 0;
     w[5] = color, w[6] = 0, w[7] = 0;
-    emit(key_of(GpuCmdOp::kPipeSetTargets), w, 8);
+    emit(key_of(GpuCmdOp::kPipeSetTargets), w, 5 + 3 * n);
 }
+
+void emit_depth_stencil(bool clear);
 
 void emit_fragment_ops() {
     GlContext& g = ctx();
@@ -986,18 +989,29 @@ void emit_fragment_ops() {
     hdr(w, GpuCmdOp::kPipeSetBlend, 10);
     w[1] = 0, w[2] = g.blend_en, w[3] = blend_factor(g.blend_src_rgb), w[4] = blend_factor(g.blend_dst_rgb);
     w[5] = blend_eq(g.blend_eq), w[6] = blend_factor(g.blend_src_a), w[7] = blend_factor(g.blend_dst_a);
-    w[8] = blend_eq(g.blend_eq_alpha), w[9] = (g.draw_buffer == GL_NONE) ? 0u : g.color_mask;
+    // Formats without alpha keep it at 1
+    const bool alpha = !g.bound_fbo || g.dfb.color_base == GL_RGBA || g.dfb.color_base == GL_ALPHA ||
+                       g.dfb.color_base == GL_LUMINANCE_ALPHA;
+    w[8] = blend_eq(g.blend_eq_alpha), w[9] = g.color_mask_all ? g.color_mask & (alpha ? 0xfu : 0x7u) : 0u;
     emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
 
     hdr(w, GpuCmdOp::kPipeSetBlendColor, 5);
     for (int i = 0; i < 4; ++i) w[1 + i] = fbits(g.blend_color[i]);
     emit(key_of(GpuCmdOp::kPipeSetBlendColor), w, 5);
 
+    emit_depth_stencil(false);
+}
+
+// Depth/stencil state of draws, or of clears where the depth mask applies without the depth test
+void emit_depth_stencil(bool clear) {
+    GlContext& g = ctx();
+    uint32_t w[17];
     hdr(w, GpuCmdOp::kPipeSetDepthStencil, 17);
-    const bool stencil = g.stencil_test && g.z_is_24s8;
-    w[1] = (g.depth_test ? abi::kPipeDsDepthTest : 0u) | (g.depth_test && g.depth_write ? abi::kPipeDsDepthWrite : 0u) |
+    const bool stencil = g.stencil_test && active_zs_24s8(g) && active_has_stencil(g);
+    const bool depth = (clear ? g.depth_write : g.depth_test) && active_has_depth(g);
+    w[1] = (depth ? abi::kPipeDsDepthTest : 0u) | (depth && g.depth_write ? abi::kPipeDsDepthWrite : 0u) |
            (stencil ? abi::kPipeDsStencil : 0u);
-    w[2] = compare(g.depth_func);
+    w[2] = compare(clear ? GL_ALWAYS : g.depth_func);
     for (int f = 0; f < 2; ++f) {
         uint32_t* s = w + 3 + f * 7;
         s[0] = compare(g.stencil_func), s[1] = stencil_op(g.stencil_sfail), s[2] = stencil_op(g.stencil_zfail);
@@ -1032,6 +1046,20 @@ void emit_raster() {
     emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
 }
 
+// Components a texture of the base format returns (GL 2.1 table 3.23); rendered images store plain RGBA.
+uint32_t swizzle(GLenum base) {
+    using abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA, abi::kPipeSwz0, abi::kPipeSwz1;
+    auto sw = [](uint32_t r, uint32_t gg, uint32_t b, uint32_t a) { return r | gg << 8 | b << 16 | a << 24; };
+    switch (base) {
+    case GL_RGB: return sw(kPipeSwzR, kPipeSwzG, kPipeSwzB, kPipeSwz1);
+    case GL_LUMINANCE: return sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwz1);
+    case GL_LUMINANCE_ALPHA: return sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzA);
+    case GL_INTENSITY: return sw(kPipeSwzR, kPipeSwzR, kPipeSwzR, kPipeSwzR);
+    case GL_ALPHA: return sw(kPipeSwz0, kPipeSwz0, kPipeSwz0, kPipeSwzA);
+    default: return sw(kPipeSwzR, kPipeSwzG, kPipeSwzB, kPipeSwzA);
+    }
+}
+
 // Typed texture view and sampler of every sampler index the program uses.
 void emit_textures(const ProgObj& p) {
     GlContext& g = ctx();
@@ -1055,7 +1083,7 @@ void emit_textures(const ProgObj& p) {
             hdr(w, GpuCmdOp::kPipeSetTexture, 8);
             w[1] = s, w[2] = i, w[3] = t && tex2d ? t->pipe_handle : abi::kPipeNone;
             w[4] = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
-            w[5] = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | static_cast<uint32_t>(abi::kPipeSwzA) << 24;
+            w[5] = t ? swizzle(t->base_fmt) : abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | 3u << 24;
             w[6] = base, w[7] = last;
             emit(kKeyTex + s * kMaxUnits + i, w, 8);
             if (!t) continue;
@@ -1696,7 +1724,8 @@ void glsl_imm_end() {
     const uint32_t n = st->imm_nlocs ? static_cast<uint32_t>(st->imm.size() / (st->imm_nlocs * 4u)) : 0u;
     abi::PipePrim prim;
     const bool native = native_prim(st->imm_mode, prim);
-    if (!n || !g.ready || (!native && !build_tris(st->imm_mode, nullptr, n))) { st->imm.clear(); return; }
+    const bool fb_ok = !g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE;
+    if (!n || !g.ready || !fb_ok || (!native && !build_tris(st->imm_mode, nullptr, n))) { st->imm.clear(); return; }
     emit_program_state(*p);
     // Interleaved float4 per active location, one vertex buffer slot per location
     const uint32_t bytes = n * stride;
@@ -1800,30 +1829,46 @@ void glsl_buffer_deleted(uint32_t id) {
     st->mirrors[id - 1u] = {};
 }
 
-// Copies what was rendered into a texture's color buffer to its typed copy.
-void glsl_fbo_sync(uint32_t color_tex) {
-    GlContext& g = ctx();
-    GlTexture* tp = find_tex(g, color_tex);
-    if (!g.glsl || !tp) return;
-    GlTexture& t = *tp;
-    if (!t.gem_handle || !t.pipe_handle) return;
+// kPipeBlitRegion in surface coordinates (pipe::Blit)
+void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],
+               const uint32_t clip[4], uint32_t mask, bool linear) {
+    if (!ctx().glsl) return;
     flush_tris();
-    uint32_t w[17];
-    hdr(w, GpuCmdOp::kPipeBlit, 16);
-    w[1] = t.pipe_handle, w[2] = 0, w[3] = 0, w[4] = 0, w[5] = 0, w[6] = t.width, w[7] = t.height;
-    w[8] = t.gem_handle, w[9] = 0, w[10] = 0, w[11] = 0, w[12] = 0, w[13] = t.width, w[14] = t.height;
-    w[15] = static_cast<uint32_t>(abi::PipeFilter::kNearest);
-    push_words(w, 16);
-    t.pipe_defined |= 1u;
+    uint32_t w[21];
+    hdr(w, GpuCmdOp::kPipeBlitRegion, 21);
+    w[1] = dst, w[2] = dst_level, w[3] = 0, w[4] = src, w[5] = src_level, w[6] = 0;
+    for (int i = 0; i < 4; ++i)
+        w[7 + i] = static_cast<uint32_t>(d[i]), w[11 + i] = static_cast<uint32_t>(s[i]), w[15 + i] = clip[i];
+    w[19] = mask;
+    w[20] = static_cast<uint32_t>(linear ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest);
+    push_words(w, 21);
 }
 
-bool glsl_clear(GLbitfield mask) {
+// Mip chain of the typed copy, each level a linear 2:1 reduction of the one above (2x2 box filter).
+void glsl_tex_gen_mips(GlTexture& t) {
+    flush_tris();
+    for (uint32_t l = 1; l < t.pipe_levels; ++l) {
+        const uint32_t sw = t.width >> (l - 1) ? t.width >> (l - 1) : 1u, sh = t.height >> (l - 1) ? t.height >> (l - 1) : 1u;
+        const uint32_t dw = sw > 1u ? sw / 2u : 1u, dh = sh > 1u ? sh / 2u : 1u;
+        uint32_t w[16];
+        hdr(w, GpuCmdOp::kPipeBlit, 16);
+        w[1] = t.pipe_handle, w[2] = l, w[3] = 0, w[4] = 0, w[5] = 0, w[6] = dw, w[7] = dh;
+        w[8] = t.pipe_handle, w[9] = l - 1, w[10] = 0, w[11] = 0, w[12] = 0, w[13] = sw, w[14] = sh;
+        w[15] = static_cast<uint32_t>(dw == sw && dh == sh ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear);
+        push_words(w, 16);
+        t.pipe_defined |= 1u << l;
+    }
+}
+
+bool glsl_clear(GLbitfield mask, bool force) {
     GlContext& g = ctx();
-    if (!g.glsl || !(glsl_active() || ff_pipe_active() || g.scissor_en || g.color_mask != 0xf || !g.depth_write)) return false;
+    if (!g.glsl || !(force || glsl_active() || ff_pipe_active() || g.scissor_en || g.color_mask != 0xf || !g.depth_write)) return false;
     emit_fragment_ops();
-    const bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && g.color_mask != 0u && g.draw_buffer != GL_NONE;
-    const bool clr_d = (mask & GL_DEPTH_BUFFER_BIT) != 0u && g.depth_write;
-    const bool clr_s = (mask & GL_STENCIL_BUFFER_BIT) != 0u && g.z_is_24s8 && g.stencil_writemask != 0u;
+    emit_depth_stencil(true);
+    const bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && g.color_mask != 0u && fb_draw_buffer(g) != GL_NONE;
+    const bool clr_d = (mask & GL_DEPTH_BUFFER_BIT) != 0u && g.depth_write && active_has_depth(g);
+    const bool clr_s = (mask & GL_STENCIL_BUFFER_BIT) != 0u && active_zs_24s8(g) && active_has_stencil(g) &&
+                       g.stencil_writemask != 0u;
     if (!clr_c && !clr_d && !clr_s) return true;
     const bool full_masks = (!clr_c || g.color_mask == 0xfu) && (!clr_s || g.stencil_writemask == 0xffu);
     auto send_clear = [&](uint32_t cm) {
