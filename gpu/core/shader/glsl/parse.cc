@@ -1713,7 +1713,7 @@ uint32_t Parser::statement(bool new_scope) {
             if (!erroneous(v)) {
                 if (rt.base == Base::kVoid) error(at, "void function cannot return a value");
                 else {
-                    if (can_conv(ty(v), rt)) v = conv(v, rt);
+                    // No implicit conversion applies to return values (GLSL 1.20 section 4.1.10)
                     if (ty(v) != rt) type_error(v, "return type", ty(v), " does not match function return type ", &rt);
                 }
             }
