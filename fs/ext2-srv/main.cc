@@ -427,6 +427,17 @@ struct Ext2Fs {
         }
     }
 
+    // ext2-srv writes the 128-byte base inode only: zero the extra fields (i_extra_isize = 0) of a reused large inode
+    void clear_inode_extra(uint32_t ino) {
+        if (inode_size <= ext2::kGoodOldInodeSize) return;
+        const uint32_t byte_off = ((ino - 1u) % inodes_per_group) * inode_size;
+        uint32_t slot = 0;
+        uint8_t* p = cache_get(gd_inode_table((ino - 1u) / inodes_per_group) + byte_off / block_size, &slot);
+        if (!p) return;
+        for (uint32_t k = ext2::kGoodOldInodeSize; k < inode_size; ++k) p[byte_off % block_size + k] = 0;
+        blk_cache.mark_dirty(slot);
+    }
+
     uint32_t alloc_inode(bool is_dir = false) {
         static uint8_t bm[4096];
         for (uint32_t g = 0; g < num_groups; ++g) {
@@ -443,7 +454,9 @@ struct Ext2Fs {
                     if (gf > 0) set_gd_free_inodes(g, static_cast<uint16_t>(gf - 1u));
                     if (is_dir) set_gd_used_dirs(g, static_cast<uint16_t>(gd_used_dirs(g) + 1u));
                     sb_gd_dirty = true;
-                    return g * inodes_per_group + i + 1u;
+                    const uint32_t ino = g * inodes_per_group + i + 1u;
+                    clear_inode_extra(ino);
+                    return ino;
                 }
             }
         }
@@ -1408,13 +1421,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                            run_va, kExt2RunBytes, 0, 105)) == 0;
 
     // Prefer MBR-discovered partition /dev/blk0p2 (zero hardcoded LBA!); fall back to /dev/blk0.
-    int32_t blk_fd = usr::p9_open(ring, "/dev/blk0p2", abi::kOpenRead | abi::kOpenWrite);
+    // Exclusive: the mounted partition is refused to mkfs; whole disk only when no partition table exists
+    constexpr uint32_t kDevFlags = abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive;
+    int32_t blk_fd = usr::p9_open(ring, "/dev/blk0p2", kDevFlags);
     if (blk_fd >= 0) {
+        g_ext2_base_sector = 0u;
+    } else if (blk_fd != abi::kErrNoEnt) {
+        while (blk_fd < 0) blk_fd = usr::p9_open(ring, "/dev/blk0p2", kDevFlags);
         g_ext2_base_sector = 0u;
     } else {
         g_ext2_base_sector = kExt2BaseSector;
         while (blk_fd < 0) {
-            blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite);
+            blk_fd = usr::p9_open(ring, "/dev/blk0", kDevFlags);
         }
     }
 

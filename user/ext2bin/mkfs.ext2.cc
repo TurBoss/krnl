@@ -209,7 +209,12 @@ extern "C" int main(int argc, char** argv) {
         fprintf(stderr, "mkfs.ext2: cannot map I/O buffer\n");
         return 1;
     }
-    d.fd = usr::p9_open(d.ring, path, abi::kOpenRead | abi::kOpenWrite);
+    // Exclusive: blk-srv refuses while a mounted filesystem holds this or an overlapping disk/partition
+    d.fd = usr::p9_open(d.ring, path, abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive);
+    if (d.fd == abi::kErrBusy) {
+        fprintf(stderr, "mkfs.ext2: %s is in use (mounted?), not formatting\n", path);
+        return 1;
+    }
     if (d.fd < 0) {
         fprintf(stderr, "mkfs.ext2: cannot open %s\n", path);
         return 1;

@@ -25,7 +25,7 @@ struct Params {
     uint32_t block_size = 1024;
     uint32_t inodes = 0;          // 0: derive from bytes_per_inode
     uint32_t bytes_per_inode = 0; // 0: size dependent default
-    uint16_t inode_size = ext2::kGoodOldInodeSize;
+    uint16_t inode_size = 256; // room for extra fields (crtime), as mke2fs
     uint32_t reserved_pct = 5;
     bool sparse_super = false;
     const char* label = nullptr;
