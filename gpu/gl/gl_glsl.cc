@@ -1552,9 +1552,10 @@ bool glsl_init() {
     o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = 8;
     o.max_vertex_attribs = lim(caps.max_attribs, kMaxAttribs);
     o.max_varying_vec4s = lim(caps.max_varyings, 32);
-    o.max_texture_image_units = lim(caps.max_fs_units, kMaxTexUnits);
-    o.max_vertex_texture_units = caps.features & abi::kPipeFeatVsTexture ? lim(caps.max_vs_units, kMaxTexUnits) : 0u;
-    o.max_combined_texture_units = lim(o.max_texture_image_units + o.max_vertex_texture_units, kMaxUnits);
+    o.max_texture_image_units = lim(caps.max_fs_units, kMaxStageTexUnits);
+    o.max_vertex_texture_units = caps.features & abi::kPipeFeatVsTexture ? lim(caps.max_vs_units, kMaxStageTexUnits) : 0u;
+    // Every combined unit is a context texture unit (glActiveTexture, sampler uniforms)
+    o.max_combined_texture_units = lim(o.max_texture_image_units + o.max_vertex_texture_units, kMaxTexUnits);
     o.max_draw_buffers = kMaxDrawBuffers;
     g.glsl = st;
     return true;
