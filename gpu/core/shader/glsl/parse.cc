@@ -122,14 +122,16 @@ struct Parser {
         precf.pop();
     }
     bool global() const { return marks.size() <= 2; }
+    // GLSL 1.10 keeps function names apart from variables and types (GLSL 1.20 section 4.2.6 merges them)
+    bool fn_namespace() const { return !sh.es && sh.version == 110; }
     const Ent* lookup(uint32_t name) const {
         for (size_t i = ents.size(); i-- > 0;)
-            if (ents[i].name == name) return &ents[i];
+            if (ents[i].name == name && !(ents[i].kind == kEntFn && fn_namespace())) return &ents[i];
         return nullptr;
     }
     const Ent* lookup_local(uint32_t name) const {
         for (size_t i = ents.size(); i-- > marks.back();)
-            if (ents[i].name == name) return &ents[i];
+            if (ents[i].name == name && !(ents[i].kind == kEntFn && fn_namespace())) return &ents[i];
         return nullptr;
     }
     void declare(uint32_t name, EntKind k, uint32_t id) { ents.push({name, k, id}); }
@@ -959,7 +961,7 @@ uint32_t Parser::primary() {
             return ctor(ct, args, t);
         }
         advance();
-        if (is(T::kLParen) && (!e || e->kind == kEntFn)) {
+        if (is(T::kLParen) && (!e || e->kind == kEntFn || fn_namespace())) {
             DepthGuard dg(*this);
             if (!dg.ok) return err_node(t);
             advance();
@@ -1122,7 +1124,9 @@ Type Parser::struct_spec() {
         id = static_cast<uint32_t>(sh.structs.size() - 1);
     }
     if (name != kNone) {
-        if (const Ent* e = lookup_local(name); e && !builtin) {
+        bool fn_clash = false; // types still share the function namespace in GLSL 1.10
+        for (size_t i = marks.back(); i < ents.size(); ++i) fn_clash |= ents[i].name == name && ents[i].kind == kEntFn;
+        if (const Ent* e = lookup_local(name); (e || fn_clash) && !builtin) {
             Str m;
             m << "redefinition of '" << sh.names.str(name) << "'";
             error(at, m.c_str());
@@ -1384,7 +1388,7 @@ void Parser::function(const Type& ret, const Token& name) {
     const char* nm = sh.names.str(name.val);
     if (!builtin && starts_with(nm, "gl_")) error(name, "identifiers starting with 'gl_' are reserved");
     if (sh.es && is_builtin_fn(nm)) error(name, "built-in functions cannot be redefined in GLSL ES");
-    if (const Ent* e = lookup(name.val); e && e->kind != kEntFn) {
+    if (const Ent* e = lookup(name.val); e && e->kind != kEntFn && (e->kind == kEntStruct || !fn_namespace())) {
         Str m;
         m << "'" << nm << "' redeclared as a function";
         error(name, m.c_str());
