@@ -195,19 +195,26 @@ private:
 
 // Single-request servers only need one client mapping at a time. Holding a
 // mapping per client pins every short-lived command's SHM object indefinitely.
-template<uintptr_t WindowVa = kClientShmVa, uint32_t WindowBytes = 4096>
-inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
-    if (!id || offset > WindowBytes || len > WindowBytes - offset) return nullptr;
-    static uint32_t mapped_id = 0;
+// window 0 maps the whole object; mapped_id tracks the id currently mapped at va.
+inline char* map_client_shm_at(abi::IoRing& ring, uintptr_t va, uint32_t window, uint32_t& mapped_id,
+                               uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
+    const uint32_t limit = window ? window : 65536u;
+    if (!id || offset > limit || len > limit - offset) return nullptr;
     if (id != mapped_id) {
         if (mapped_id && ring_call(ring, make_sqe(abi::OpCode::kShmUnmap, mapped_id, 0, 0, 0, 201)) != 0)
             return nullptr;
         mapped_id = 0;
-        if (ring_call(ring, make_sqe(abi::OpCode::kShmMap, id, WindowVa, WindowBytes, 0, 200)) != 0)
+        if (ring_call(ring, make_sqe(abi::OpCode::kShmMap, id, va, window, 0, 200)) != 0)
             return nullptr;
         mapped_id = id;
     }
-    return reinterpret_cast<char*>(WindowVa);
+    return reinterpret_cast<char*>(va);
+}
+
+template<uintptr_t WindowVa = kClientShmVa, uint32_t WindowBytes = 4096>
+inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
+    static uint32_t mapped_id = 0;
+    return map_client_shm_at(ring, WindowVa, WindowBytes, mapped_id, id, offset, len);
 }
 
 // Batched server Reply+Recv in a single sys_ring_enter (L4 ReplyWait equivalent):
@@ -239,7 +246,7 @@ inline constexpr uintptr_t kShmStride = 8192u;
 inline constexpr uintptr_t kShmStride = 4096u;
 #endif
 struct ShmCache {
-    static constexpr size_t kMaxIds = 64;
+    static constexpr size_t kMaxIds = abi::kMaxShmObjects + 1u;
     uintptr_t base_va = 0;
     uintptr_t slots[kMaxIds]{};
 

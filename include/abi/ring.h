@@ -239,6 +239,9 @@ enum Signal : uint32_t {
 inline constexpr uint64_t kSigDfl = 0;
 inline constexpr uint64_t kSigIgn = 1;
 
+// SHM objects system wide; shm ids run from 1 to kMaxShmObjects.
+inline constexpr uint32_t kMaxShmObjects = 64;
+
 enum ErrCode : int32_t {
     kErrOk       = 0,
     kErrInval    = -1,

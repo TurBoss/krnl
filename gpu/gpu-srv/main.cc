@@ -35,7 +35,7 @@ constexpr size_t kFbShmMaxBytes = 4096u;
 constexpr uintptr_t kFbShmStride = usr::kShmStride;
 #endif
 
-constexpr size_t kMaxMappedShm = 64;
+constexpr size_t kMaxMappedShm = abi::kMaxShmObjects + 1u;
 uintptr_t g_shm_va[kMaxMappedShm];
 uint32_t  g_shm_owner_pid[kMaxMappedShm];
 
@@ -1992,6 +1992,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
                     app_s(" bo_sys_kib="), app_u(sys >> 10);
+                    app_s(" pipe_hw="), app_u(gpusrv::g_pipe_hw_draws), app_s(" pipe_sw="), app_u(gpusrv::g_pipe_sw_draws);
                 } else {
                     app_s("NO-FB");
                 }

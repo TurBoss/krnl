@@ -13,7 +13,6 @@
 
 namespace {
 
-constexpr size_t   kMaxMappedShm  = 128;
 constexpr size_t   kMaxOpenFids   = 16;
 constexpr size_t   kMaxClients    = 16;
 constexpr uint32_t kHfsRootCnid   = 2u;
@@ -34,17 +33,10 @@ uintptr_t shm_va_base() {
 #endif
 }
 
-uintptr_t g_shm_va[kMaxMappedShm]{};
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-    if (g_shm_va[shm_id] != 0) return reinterpret_cast<char*>(g_shm_va[shm_id]);
-    const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * usr::kShmStride;
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096u, 0, 200)) != 0) {
-        return nullptr;
-    }
-    g_shm_va[shm_id] = va;
-    return reinterpret_cast<char*>(va);
+    static uint32_t mapped_id = 0;
+    return usr::map_client_shm_at(ring, shm_va_base(), 4096u, mapped_id, shm_id);
 }
 
 struct HfsExtent {

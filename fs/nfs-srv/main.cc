@@ -27,15 +27,6 @@ uintptr_t tcp_shm_va() {
 #endif
 }
 
-constexpr size_t kMaxMappedShm = 64;
-#if defined(__mips__) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
-constexpr uintptr_t kShmSlotStride = 0x20000u;
-#elif __SIZEOF_POINTER__ == 8
-constexpr uintptr_t kShmSlotStride = 0x40000u;
-#else
-constexpr uintptr_t kShmSlotStride = 0x20000u;
-#endif
-uintptr_t g_shm_va[kMaxMappedShm];
 
 inline void nfs_fast_copy(void* dst, const void* src, size_t n) {
     auto* d = reinterpret_cast<uint8_t*>(dst);
@@ -68,16 +59,8 @@ inline void nfs_fast_copy(void* dst, const void* src, size_t n) {
 }
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-    if (off > 65536u || len > 65536u - off) return nullptr;
-    if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = client_shm_base_va() + static_cast<uintptr_t>(shm_id) * kShmSlotStride;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 0, 0, 200)) != 0) {
-            return nullptr;
-        }
-        g_shm_va[shm_id] = va;
-    }
-    return reinterpret_cast<char*>(g_shm_va[shm_id]);
+    static uint32_t mapped_id = 0;
+    return usr::map_client_shm_at(ring, client_shm_base_va(), 0u, mapped_id, shm_id, off, len);
 }
 
 uintptr_t rpc_tx_va() {
@@ -227,6 +210,7 @@ constexpr uint32_t kRpcVersNfs4   = 4u;
 constexpr uint32_t kRpcProcComp   = 1u;
 
 constexpr uint32_t kNfs4Ok        = 0u;
+constexpr uint32_t kNfs4ErrDelay  = 10008u;
 
 constexpr uint32_t kOpClose           = 4u;
 constexpr uint32_t kOpCommit          = 5u;
@@ -326,6 +310,13 @@ struct NfsClient {
     uint8_t  session_id[16]{};
     uint32_t slot_seq = 1;
     bool     seq_pending = false;
+    size_t   seq_off = 0;       // SEQUENCE op offset in the compound being encoded
+    size_t   tx_off = 0;        // compounds are encoded at tx_buf + tx_off (behind a request kept for resend)
+    bool     recovering = false;
+    uint32_t recoveries = 0;
+    uint32_t stale_replies = 0;
+    uint32_t recov_status = 0; // SEQUENCE status of the last recovery
+    uint32_t delay_tries = 0, delays = 0;
     uint32_t rpc_count = 0;
     uint32_t tx_sleeps = 0, rx_sleeps = 0;
     uint32_t wr_calls = 0, wr_max = 0, wr_inval = 0;
@@ -573,8 +564,8 @@ struct NfsClient {
     // Begin an ONC-RPC v2 CALL for NFSv4.1 COMPOUND into tx_buf[4..] (leaving 4B RM header).
     XdrEnc begin_compound(uint32_t num_ops) {
         seq_pending = false;
-        if (!tx_buf || rpc_buf_cap <= 4u) return XdrEnc(nullptr, 0);
-        XdrEnc enc(tx_buf + 4, rpc_buf_cap - 4);
+        if (!tx_buf || rpc_buf_cap <= tx_off + 4u) return XdrEnc(nullptr, 0);
+        XdrEnc enc(tx_buf + tx_off + 4, rpc_buf_cap - tx_off - 4);
         const uint32_t cur_xid = ++xid;
         enc.put_u32(cur_xid);
         enc.put_u32(0u);            // CALL
@@ -602,6 +593,7 @@ struct NfsClient {
 
     void put_sequence(XdrEnc& enc) {
         seq_pending = true;
+        seq_off = enc.pos;
         enc.put_u32(kOpSequence);
         enc.put_fixed(session_id, 16);
         enc.put_u32(slot_seq);      // sa_sequenceid
@@ -627,13 +619,15 @@ struct NfsClient {
     // Automatically reconnects TCP and retries once if an idle mounted connection was dropped by nfsd.
     bool call_compound(abi::IoRing& ring, const XdrEnc& enc, XdrDec& out_dec, uint32_t* out_status, uint32_t* out_res_ops) {
         if (!enc.ok) { seq_pending = false; return false; }
+        uint8_t* const msg = enc.buf - 4;
         const uint32_t rm = 0x80000000u | static_cast<uint32_t>(enc.pos);
-        tx_buf[0] = static_cast<uint8_t>((rm >> 24) & 0xFFu);
-        tx_buf[1] = static_cast<uint8_t>((rm >> 16) & 0xFFu);
-        tx_buf[2] = static_cast<uint8_t>((rm >> 8)  & 0xFFu);
-        tx_buf[3] = static_cast<uint8_t>(rm & 0xFFu);
+        msg[0] = static_cast<uint8_t>((rm >> 24) & 0xFFu);
+        msg[1] = static_cast<uint8_t>((rm >> 16) & 0xFFu);
+        msg[2] = static_cast<uint8_t>((rm >> 8)  & 0xFFu);
+        msg[3] = static_cast<uint8_t>(rm & 0xFFu);
 
         const bool had_seq = seq_pending;
+        const size_t call_seq = seq_off;
         seq_pending = false;
 
         size_t total = 0;
@@ -644,40 +638,49 @@ struct NfsClient {
                 if (!connect_tcp(ring, server_ip, server_port)) return false;
                 mounted = true;
             }
-            if (!tcp_write_all(ring, tx_buf, enc.pos + 4u)) {
+            if (!tcp_write_all(ring, msg, enc.pos + 4u)) {
                 last_err = "tx";
                 if (was_mounted) close_tcp(ring, /*keep_mounted=*/true);
                 if (attempt + 1 < max_attempts) continue;
                 return false;
             }
 
-            total = 0;
             bool last = false;
             bool rx_ok = true;
-            for (int frags = 0; !last && frags < 64; ++frags) {
-                uint8_t hdr[4]{};
-                if (!tcp_read_exact(ring, hdr, 4u)) {
-                    last_err = "rx_hdr";
-                    rx_ok = false;
-                    break;
+            // Replies to earlier transmissions of a resent call can arrive first: skip records of other xids.
+            for (uint32_t stale = 0; rx_ok && stale < 64; ++stale) {
+                total = 0;
+                last = false;
+                for (int frags = 0; !last && frags < 64; ++frags) {
+                    uint8_t hdr[4]{};
+                    if (!tcp_read_exact(ring, hdr, 4u)) {
+                        last_err = "rx_hdr";
+                        rx_ok = false;
+                        break;
+                    }
+                    const uint32_t f = (static_cast<uint32_t>(hdr[0]) << 24) |
+                                       (static_cast<uint32_t>(hdr[1]) << 16) |
+                                       (static_cast<uint32_t>(hdr[2]) << 8) |
+                                       static_cast<uint32_t>(hdr[3]);
+                    last = (f & 0x80000000u) != 0;
+                    const size_t flen = static_cast<size_t>(f & 0x7FFFFFFFu);
+                    if (flen > rpc_buf_cap - total) {
+                        last_err = "rx_big"; last_status = static_cast<uint32_t>(flen);
+                        rx_ok = false;
+                        break;
+                    }
+                    if (flen > 0 && !tcp_read_exact(ring, rx_buf + total, flen)) {
+                        last_err = "rx_body";
+                        rx_ok = false;
+                        break;
+                    }
+                    total += flen;
                 }
-                const uint32_t f = (static_cast<uint32_t>(hdr[0]) << 24) |
-                                   (static_cast<uint32_t>(hdr[1]) << 16) |
-                                   (static_cast<uint32_t>(hdr[2]) << 8) |
-                                   static_cast<uint32_t>(hdr[3]);
-                last = (f & 0x80000000u) != 0;
-                const size_t flen = static_cast<size_t>(f & 0x7FFFFFFFu);
-                if (flen > rpc_buf_cap - total) {
-                    last_err = "rx_big"; last_status = static_cast<uint32_t>(flen);
-                    rx_ok = false;
-                    break;
-                }
-                if (flen > 0 && !tcp_read_exact(ring, rx_buf + total, flen)) {
-                    last_err = "rx_body";
-                    rx_ok = false;
-                    break;
-                }
-                total += flen;
+                if (!rx_ok || !last || total < 4u) break;
+                const uint32_t rx_xid = static_cast<uint32_t>(rx_buf[0]) << 24 | static_cast<uint32_t>(rx_buf[1]) << 16 |
+                                        static_cast<uint32_t>(rx_buf[2]) << 8 | rx_buf[3];
+                if (rx_xid == xid) break;
+                ++stale_replies;
             }
             if (!rx_ok || !last) {
                 if (rx_ok && !last) last_err = "rx_frag";
@@ -685,7 +688,6 @@ struct NfsClient {
                 if (attempt + 1 < max_attempts) continue;
                 return false;
             }
-            if (had_seq) ++slot_seq;
             ++rpc_count;
             break;
         }
@@ -707,10 +709,101 @@ struct NfsClient {
         dec.get_opaque(nullptr, 0); // tag
         const uint32_t nres = dec.get_u32();
         if (!dec.ok) return false;
+        uint32_t seq_st = kNfs4Ok; // status of this compound's SEQUENCE: the slot advances only when it succeeded
+        if (had_seq && nres) {
+            XdrDec peek = dec;
+            const uint32_t op = peek.get_u32();
+            seq_st = peek.get_u32();
+            if (!peek.ok || op != kOpSequence) seq_st = kNfs4Ok;
+            else if (seq_st == kNfs4Ok) ++slot_seq;
+        }
+        if (cstatus != kNfs4Ok) last_err = "status", last_status = cstatus;
+        if (cstatus == kNfs4ErrDelay && delay_tries < 12) {
+            // Server busy (e.g. expiring this client's state from before a reboot): resend after 0.1 s .. 3.2 s.
+            const uint32_t ms = 100u << (delay_tries < 5 ? delay_tries : 5u);
+            ++delay_tries, ++delays;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 225));
+            restamp(enc, had_seq ? call_seq : kNoSeq);
+            seq_pending = had_seq, seq_off = call_seq;
+            return call_compound(ring, enc, out_dec, out_status, out_res_ops);
+        }
+        delay_tries = 0;
+        if (had_seq && !recovering && session_lost(seq_st) && recover_session(ring, enc)) {
+            recov_status = seq_st;
+            seq_pending = true, seq_off = call_seq;
+            return call_compound(ring, enc, out_dec, out_status, out_res_ops);
+        }
         if (out_status) *out_status = cstatus;
         if (out_res_ops) *out_res_ops = nres;
         out_dec = dec;
         return true;
+    }
+
+    // Owner unique per machine (MAC address) and a verifier per boot (RFC 5661 2.4): machines sharing an owner
+    // replace each other's client state on the server; recoveries keep the verifier so the state survives.
+    char     owner[48]{};
+    uint8_t  boot_verf[8]{};
+    bool     owner_ready = false;
+
+    size_t read_small(abi::IoRing& ring, const char* path, void* dst, uint32_t len) {
+        const int32_t fd = open_retry(ring, path, abi::kOpenRead);
+        if (fd < 0) return 0;
+        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                                                             reinterpret_cast<uintptr_t>(dst), len, 0, 223));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 224));
+        return r > 0 ? static_cast<size_t>(r) : 0;
+    }
+
+    void init_owner(abi::IoRing& ring) {
+        if (read_small(ring, "/dev/urandom", boot_verf, sizeof(boot_verf)) != sizeof(boot_verf))
+            __builtin_memcpy(boot_verf, "KRNL4101", 8);
+        char mac[32]{};
+        const size_t n = read_small(ring, "/net/mac", mac, sizeof(mac) - 1);
+        size_t p = usr::append_str(owner, 0, "krnl-nfs41-");
+        for (size_t i = 0; i < n && mac[i] > ' ' && p + 1 < sizeof(owner); ++i)
+            if (mac[i] != ':') owner[p++] = mac[i];
+        if (n == 0) p = usr::append_str(owner, p, "client");
+        owner[p] = '\0';
+        owner_ready = true;
+    }
+
+    // SEQUENCE status: the server dropped the client or session (lease expiry, restart) or the slot got out of
+    // step (lost reply). Only SEQUENCE reports these for the session; later ops return EXPIRED for stateids.
+    static bool session_lost(uint32_t st) {
+        switch (st) {
+        case 10011: case 10022: case 10052: case 10053: case 10055: case 10063: case 10068: case 10077: case 10078:
+            return true; // EXPIRED STALE_CLIENTID BADSESSION BADSLOT CONN_NOT_BOUND SEQ_MISORDERED RETRY_UNCACHED_REP BAD_HIGH_SLOT DEADSESSION
+        default: return false;
+        }
+    }
+
+    // New client and session on a new connection; the kept request gets the new session id and slot sequence.
+    bool recover_session(abi::IoRing& ring, const XdrEnc& enc) {
+        const size_t used = static_cast<size_t>(enc.buf - tx_buf) + enc.pos, keep_seq = seq_off;
+        const size_t off = (used + 63u) & ~size_t{63};
+        if (!mounted || off + 2048u > rpc_buf_cap) return false; // the session compounds need < 2 KiB
+        const size_t old_off = tx_off;
+        recovering = true, tx_off = off;
+        close_tcp(ring, /*keep_mounted=*/true);
+        const bool ok = mount_once(ring, server_ip, server_port, export_path);
+        recovering = false, tx_off = old_off, mounted = true;
+        if (!ok) return false;
+        ++recoveries;
+        restamp(enc, keep_seq);
+        return true;
+    }
+
+    // A resend is a new call: fresh xid and, for SEQUENCE compounds, the current session and slot sequence.
+    static constexpr size_t kNoSeq = ~size_t{0};
+    void restamp(const XdrEnc& enc, size_t seq) {
+        auto put = [](uint8_t* d, uint32_t v) {
+            d[0] = static_cast<uint8_t>(v >> 24), d[1] = static_cast<uint8_t>(v >> 16);
+            d[2] = static_cast<uint8_t>(v >> 8), d[3] = static_cast<uint8_t>(v);
+        };
+        put(enc.buf, ++xid);
+        if (seq == kNoSeq) return;
+        __builtin_memcpy(enc.buf + seq + 4, session_id, 16);
+        put(enc.buf + seq + 20, slot_seq);
     }
 
     // Establish NFSv4.1 session: EXCHANGE_ID -> CREATE_SESSION -> RECLAIM_COMPLETE + PUTROOTFH (+ export LOOKUP) + GETFH
@@ -730,16 +823,9 @@ struct NfsClient {
         {
             XdrEnc enc = begin_compound(1u);
             enc.put_u32(kOpExchangeId);
-            uint8_t verf[8] = {'K','R','N','L','4','1','0','1'};
-            const int32_t ufd = open_retry(ring, "/dev/urandom", abi::kOpenRead);
-            if (ufd >= 0) {
-                abi::Sqe rsq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ufd),
-                                             reinterpret_cast<uintptr_t>(verf), 8u, 0, 223);
-                (void)usr::ring_call(ring, rsq);
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ufd), 0, 0, 0, 224));
-            }
-            enc.put_fixed(verf, 8);
-            enc.put_cstr("krnl-nfs41-client");
+            if (!owner_ready) init_owner(ring);
+            enc.put_fixed(boot_verf, 8);
+            enc.put_cstr(owner);
             enc.put_u32(0u); // eia_flags
             enc.put_u32(0u); // SP4_NONE
             enc.put_u32(0u); // eia_client_impl_id len = 0
@@ -1070,8 +1156,23 @@ struct NfsClient {
         }
     }
 
+    // Stateids of the client a session recovery replaced: I/O retries with the anonymous stateid (RFC 5661 8.2.3).
+    static bool stateid_lost(uint32_t st) { return st == 10011 || st == 10023 || st == 10025 || st == 10047; }
+
     int32_t read_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
                       uint64_t offset, uint32_t count, char* dst) {
+        const int32_t r = read_file_sid(ring, fh, sid, offset, count, dst);
+        return r == abi::kErrInval && stateid_lost(last_status) ? read_file_sid(ring, fh, NfsStateId{}, offset, count, dst) : r;
+    }
+
+    int32_t write_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
+                       uint64_t offset, const char* src, uint32_t count) {
+        const int32_t r = write_file_sid(ring, fh, sid, offset, src, count);
+        return r == abi::kErrInval && stateid_lost(last_status) ? write_file_sid(ring, fh, NfsStateId{}, offset, src, count) : r;
+    }
+
+    int32_t read_file_sid(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
+                          uint64_t offset, uint32_t count, char* dst) {
         if (!mounted) return abi::kErrInval;
         if (count > max_nfs_read) count = static_cast<uint32_t>(max_nfs_read);
         XdrEnc enc = begin_compound(3u);
@@ -1096,8 +1197,8 @@ struct NfsClient {
         return dec.ok ? static_cast<int32_t>(clamped) : abi::kErrInval;
     }
 
-    int32_t write_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
-                       uint64_t offset, const char* src, uint32_t count) {
+    int32_t write_file_sid(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
+                           uint64_t offset, const char* src, uint32_t count) {
         if (!mounted) return abi::kErrInval;
         if (count > max_nfs_write) count = static_cast<uint32_t>(max_nfs_write);
         wr_sent = count;
@@ -1318,7 +1419,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!dst) {
                     reply_status = abi::kErrInval;
                 } else {
-                    char out[192]{};
+                    // labels, 16 numbers of up to 20 digits, the address, export and error strings
+                    char out[256 + 16 * 20 + sizeof(g_nfs.owner) + sizeof(g_nfs.server_ip) + sizeof(g_nfs.server_port) + sizeof(g_nfs.export_path)]{};
                     size_t p = 0;
                     p = usr::append_str(out, p, "mounted=");
                     p = usr::append_uint(out, p, g_nfs.mounted ? 1u : 0u);
@@ -1354,12 +1456,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     p = usr::append_uint(out, p, static_cast<uint32_t>(g_nfs.wr_last));
                     p = usr::append_str(out, p, " wrsent=");
                     p = usr::append_uint(out, p, g_nfs.wr_sent);
-                    if (!g_nfs.mounted) {
-                        p = usr::append_str(out, p, " err=");
-                        p = usr::append_str(out, p, g_nfs.last_err);
-                        p = usr::append_str(out, p, " st=");
-                        p = usr::append_uint(out, p, g_nfs.last_status);
-                    }
+                    p = usr::append_str(out, p, " owner=");
+                    p = usr::append_str(out, p, g_nfs.owner);
+                    p = usr::append_str(out, p, " recov=");
+                    p = usr::append_uint(out, p, g_nfs.recoveries);
+                    p = usr::append_str(out, p, " recov_st=");
+                    p = usr::append_uint(out, p, g_nfs.recov_status);
+                    p = usr::append_str(out, p, " stale=");
+                    p = usr::append_uint(out, p, g_nfs.stale_replies);
+                    p = usr::append_str(out, p, " delays=");
+                    p = usr::append_uint(out, p, g_nfs.delays);
+                    p = usr::append_str(out, p, " err=");
+                    p = usr::append_str(out, p, g_nfs.last_err);
+                    p = usr::append_str(out, p, " st=");
+                    p = usr::append_uint(out, p, g_nfs.last_status);
                     p = usr::append_str(out, p, "\n");
                     size_t start = 0;
                     const size_t n = usr::read_window(p, msg.file_offset, msg.len, &start);

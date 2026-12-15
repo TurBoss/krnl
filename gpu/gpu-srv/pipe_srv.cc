@@ -7,6 +7,8 @@
 
 namespace gpusrv {
 
+uint64_t g_pipe_hw_draws = 0, g_pipe_sw_draws = 0;
+
 using namespace gpu;
 using abi::GpuCmdOp;
 using abi::kPipeNone;
@@ -377,8 +379,9 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
         if (!sw_fallback(dev)) return abi::kErrNotImpl;
         if (const int32_t r = resolve(dev, pc, pid, true, d.indexed, true)) return r;
     }
-    if (!pc.sw_draw) return dev->pipe_draw(dev, pc.st, d) ? (pc.st.dirty = 0, 0) : abi::kErrInval;
+    if (!pc.sw_draw) return dev->pipe_draw(dev, pc.st, d) ? (++g_pipe_hw_draws, pc.st.dirty = 0, 0) : abi::kErrInval;
     if (!g_sw_backend.draw) return abi::kErrNotImpl;
+    ++g_pipe_sw_draws;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // surfaces may be written by the GPU
     if (dev->hw_sync_front && pc.st.ncolor > 0) {
         BoView cv;

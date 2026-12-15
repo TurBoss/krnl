@@ -15,20 +15,10 @@ uintptr_t shm_va_base() {
 #endif
 }
 
-constexpr size_t kMaxMappedShm = 32;
-uintptr_t g_shm_va[kMaxMappedShm];
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-    if (off > 4096u || len > 4096u - off) return nullptr;
-    if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * usr::kShmStride;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096u, 0, 200)) != 0) {
-            return nullptr;
-        }
-        g_shm_va[shm_id] = va;
-    }
-    return reinterpret_cast<char*>(g_shm_va[shm_id]);
+    static uint32_t mapped_id = 0;
+    return usr::map_client_shm_at(ring, shm_va_base(), 4096u, mapped_id, shm_id, off, len);
 }
 
 bool starts_with(const char* s, size_t len, const char* pfx) {
@@ -234,7 +224,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     wm.fbctl_fd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
     if (wm.fbctl_fd >= 0) {
         const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 103));
-        const uintptr_t sva = shm_va_base() + kMaxMappedShm * usr::kShmStride;
+        const uintptr_t sva = shm_va_base() + usr::kShmStride; // after the client window
         if (sid > 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid),
                                                           sva, 4096u, 0, 104)) == 0) {
             abi::Sqe rsq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(wm.fbctl_fd), 0, 255u, 0, 106);

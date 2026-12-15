@@ -49,4 +49,7 @@ constexpr bool is_pipe_op(abi::GpuCmdOp op) {
 // Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*.
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words);
 
+// Pipe draws the GPU executed and those run in software (no driver tier, or state it refused)
+extern uint64_t g_pipe_hw_draws, g_pipe_sw_draws;
+
 } // namespace gpusrv
