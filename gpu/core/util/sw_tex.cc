@@ -277,8 +277,8 @@ uint32_t cube_face(const float d[3]) {
     return d[2] >= 0.0f ? 4 : 5;
 }
 
-void cube_st(const float d[3], uint32_t face, float& s, float& t) {
-    float sc, tc, ma;
+// Face axes (GL 2.1 table 3.21): sc, tc and the major axis ma of direction (or direction difference) d
+void cube_axes(const float d[3], uint32_t face, float& sc, float& tc, float& ma) {
     switch (face) {
     case 0: sc = -d[2], tc = -d[1], ma = d[0]; break;
     case 1: sc = d[2], tc = -d[1], ma = -d[0]; break;
@@ -287,8 +287,21 @@ void cube_st(const float d[3], uint32_t face, float& s, float& t) {
     case 4: sc = d[0], tc = -d[1], ma = d[2]; break;
     default: sc = -d[0], tc = -d[1], ma = -d[2]; break;
     }
+}
+
+void cube_st(const float d[3], uint32_t face, float& s, float& t) {
+    float sc, tc, ma;
+    cube_axes(d, face, sc, tc, ma);
     const float inv = ma > 0.0f ? 0.5f / ma : 0.0f;
     s = sc * inv + 0.5f, t = tc * inv + 0.5f;
+}
+
+// Face coordinate derivatives of direction d for direction change dd on d's face (quotient rule)
+void cube_dst(const float d[3], const float dd[3], uint32_t face, float& ds, float& dt) {
+    float sc, tc, ma, dsc, dtc, dma;
+    cube_axes(d, face, sc, tc, ma), cube_axes(dd, face, dsc, dtc, dma);
+    const float inv = ma > 0.0f ? 0.5f / (ma * ma) : 0.0f;
+    ds = (dsc * ma - sc * dma) * inv, dt = (dtc * ma - tc * dma) * inv;
 }
 
 float lod_from(const float dx[3], const float dy[3], uint32_t n) {
@@ -447,11 +460,15 @@ void tex_sample(void* stage, const TexReq& q) {
             lam[l] = lod_from(dx, dy, nd);
         }
     } else if (q.quad) {
-        float cc[3][2], dx[3], dy[3];
-        if (ti.cube) { // all lanes projected onto lane 0's face
-            for (uint32_t l = 1; l < 3; ++l) cube_st(dir[l], face[0], cc[l][0], cc[l][1]);
-            for (uint32_t k = 0; k < 2; ++k)
-                dx[k] = (cc[1][k] - c[0][k]) * scale[k], dy[k] = (cc[2][k] - c[0][k]) * scale[k];
+        float dx[3], dy[3];
+        if (ti.cube) {
+            // Direction differences on the face of a covered lane: helper lanes past a face edge pick another face
+            uint32_t r = 0;
+            while (r + 1 < kLanes && !(q.lanes >> r & 1)) ++r;
+            float ddx[3], ddy[3];
+            for (uint32_t k = 0; k < 3; ++k) ddx[k] = dir[1][k] - dir[0][k], ddy[k] = dir[2][k] - dir[0][k];
+            cube_dst(dir[r], ddx, face[r], dx[0], dx[1]), cube_dst(dir[r], ddy, face[r], dy[0], dy[1]);
+            for (uint32_t k = 0; k < 2; ++k) dx[k] *= scale[k], dy[k] *= scale[k];
         } else {
             for (uint32_t k = 0; k < nd; ++k) dx[k] = (c[1][k] - c[0][k]) * scale[k], dy[k] = (c[2][k] - c[0][k]) * scale[k];
         }
