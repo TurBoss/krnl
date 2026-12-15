@@ -220,6 +220,7 @@ struct GlTexUnit : GlTexCoordArray {
     GLenum      src_rgb[3], src_alpha[3], op_rgb[3], op_alpha[3]; // GL_COMBINE arguments (GL 2.1 table 3.24)
     float       rgb_scale, alpha_scale;
     float       env_color[4];
+    float       lod_bias; // GL_TEXTURE_FILTER_CONTROL bias added to the object's (GL 2.1 section 3.8.8)
     Mat4        tex_stack[kMatrixStackDepth];
     size_t      tex_top;
     bool        tex_non_ident;
@@ -792,6 +793,7 @@ struct SavedClientAttrib {
     uint32_t        bound_pack_buf, bound_unpack_buf; // pixel-store attributes (ARB_pixel_buffer_object)
 };
 constexpr size_t kMaxClientAttribStack = 16; // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
+constexpr float kMaxTexLodBias = 15.0f;       // GL_MAX_TEXTURE_LOD_BIAS: the summed bias is clamped to it
 
 // Colour index image (integer types or GL_BITMAP) to tightly packed RGBA floats; false after an error
 bool index_image_rgba(GLsizei w, GLsizei h, GLsizei d, GLenum type, const void* pixels, DynArray<float>& out);

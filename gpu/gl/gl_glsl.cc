@@ -1192,7 +1192,10 @@ void emit_textures(const ProgObj& p) {
             if (mf == GL_NEAREST_MIPMAP_NEAREST || mf == GL_LINEAR_MIPMAP_NEAREST) mp = abi::PipeMipFilter::kNearest;
             else if (mf == GL_NEAREST_MIPMAP_LINEAR || mf == GL_LINEAR_MIPMAP_LINEAR) mp = abi::PipeMipFilter::kLinear;
             w[8] = static_cast<uint32_t>(mp);
-            w[9] = fbits(t->lod_bias), w[10] = fbits(t->min_lod), w[11] = fbits(t->max_lod), w[12] = 1;
+            // Object plus unit bias, clamped to GL_MAX_TEXTURE_LOD_BIAS (GL 2.1 equation 3.17)
+            const float bias = t->lod_bias + (unit < kMaxTexUnits ? g.tex_units[unit].lod_bias : 0.0f);
+            w[9] = fbits(bias < -kMaxTexLodBias ? -kMaxTexLodBias : bias > kMaxTexLodBias ? kMaxTexLodBias : bias);
+            w[10] = fbits(t->min_lod), w[11] = fbits(t->max_lod), w[12] = 1;
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
             w[13] = t->compare_mode == GL_COMPARE_R_TO_TEXTURE ? t->compare_func - GL_NEVER : abi::kPipeNone;
             for (int c = 0; c < 4; ++c) w[14 + c] = fbits(t->border[c]);

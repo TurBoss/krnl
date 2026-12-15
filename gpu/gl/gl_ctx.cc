@@ -2204,6 +2204,8 @@ int get_float_state(GLenum pname, GLfloat* p) {
         return 1;
     }
     case GL_MAX_PIXEL_MAP_TABLE: p[0] = static_cast<float>(kMaxPixelMapTable); return 1;
+    case GL_MAX_TEXTURE_LOD_BIAS: p[0] = kMaxTexLodBias; return 1;
+    case GL_AUX_BUFFERS: p[0] = 0.0f; return 1;
     case GL_PIXEL_MAP_I_TO_I_SIZE: case GL_PIXEL_MAP_S_TO_S_SIZE: case GL_PIXEL_MAP_I_TO_R_SIZE:
     case GL_PIXEL_MAP_I_TO_G_SIZE: case GL_PIXEL_MAP_I_TO_B_SIZE: case GL_PIXEL_MAP_I_TO_A_SIZE:
     case GL_PIXEL_MAP_R_TO_R_SIZE: case GL_PIXEL_MAP_G_TO_G_SIZE: case GL_PIXEL_MAP_B_TO_B_SIZE:
@@ -3000,8 +3002,12 @@ void glGetTexParameteriv(GLenum target, GLenum pname, GLint* params) {
 void glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
     if (begin_reject()) return;
     if (!params) return;
-    if (target != GL_TEXTURE_ENV) { set_err(GL_INVALID_ENUM); return; }
     const GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
+    if (target == GL_TEXTURE_FILTER_CONTROL && pname == GL_TEXTURE_LOD_BIAS) {
+        *params = tu.lod_bias;
+        return;
+    }
+    if (target != GL_TEXTURE_ENV) { set_err(GL_INVALID_ENUM); return; }
     switch (pname) {
     case GL_TEXTURE_ENV_MODE:  *params = static_cast<float>(tu.env_mode); break;
     case GL_COMBINE_RGB:       *params = static_cast<float>(tu.combine_rgb); break;
@@ -3552,6 +3558,7 @@ void glBindTexture(GLenum target, GLuint texture) {
 
 void glTexEnvi(GLenum target, GLenum pname, GLint param) {
     if (gl_compile([=] { glTexEnvi(target, pname, param); })) return;
+    if (target == GL_TEXTURE_FILTER_CONTROL) return glTexEnvf(target, pname, static_cast<float>(param));
     if (target != GL_TEXTURE_ENV) return;
     flush_tris();
     GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
@@ -3570,6 +3577,13 @@ void glTexEnvi(GLenum target, GLenum pname, GLint param) {
 
 void glTexEnvf(GLenum target, GLenum pname, GLfloat param) {
     if (gl_compile([=] { glTexEnvf(target, pname, param); })) return;
+    if (target == GL_TEXTURE_FILTER_CONTROL) {
+        if (pname != GL_TEXTURE_LOD_BIAS) return set_err(GL_INVALID_ENUM);
+        flush_tris();
+        ctx().tex_units[ctx().active_tex_unit].lod_bias = param;
+        ctx().state_dirty = true;
+        return;
+    }
     if (target == GL_TEXTURE_ENV && (pname == GL_RGB_SCALE || pname == GL_ALPHA_SCALE)) {
         // Scales are 1, 2 or 4 (GL 2.1 section 3.8.13)
         if (param != 1.0f && param != 2.0f && param != 4.0f) return set_err(GL_INVALID_VALUE);
