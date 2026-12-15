@@ -440,13 +440,7 @@ void rt_block(Pb& pb, const CSurf& c) {
     pb.mthd(k3d, mVpHoriz, c.w << 16, c.h << 16);
 }
 
-// 2D surface: pitch, or block-linear tile mode 0 through the BLOCKLINEAR view (Mesa nv50_2d_transfer_rect).
-struct Surf2d {
-    uint64_t va; // channel VA: the view selects the storage type
-    uint32_t pitch, w, h;
-    bool block;
-    uint32_t fmt = kFmtBgra8;
-};
+} // namespace
 
 void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s) {
     if (s.block) {
@@ -457,6 +451,8 @@ void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s) {
         pb.mthd(k2d, mthd + 0x14, s.pitch, s.w, s.h, hi(s.va), lo(s.va));
     }
 }
+
+namespace {
 
 // Unscaled 2D copy ordered after previous 3D work and before later 3D work (GRAPH_SERIALIZE on both).
 void copy2d(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t w, uint32_t h) {

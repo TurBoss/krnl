@@ -227,7 +227,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetSampler     = 0x0211, // [hdr, stage, unit, wrap_s, wrap_t, wrap_r, min, mag, mip, lod_bias, min_lod, max_lod (f32),
                                   //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32)]
     kPipeDraw           = 0x0212, // [hdr, prim, first, count, instances, base_instance]
-    kPipeDrawIndexed    = 0x0213, // [hdr, prim, first_index, count, base_vertex (i32), instances, base_instance]
+    kPipeDrawIndexed    = 0x0213, // [hdr, prim, first_index, count, base_vertex (i32), instances, base_instance,
+                                  //  optional min_index, max_index: the index values used, before base_vertex]
     kPipeClear          = 0x0214, // [hdr, mask (kPipeClear*), r, g, b, a, depth (f32), stencil]
     kBufWrite           = 0x0215, // [hdr, handle, offset, nbytes, data...]
     kTexWrite           = 0x0216, // [hdr, handle, level, layer, x, y, w, h, data... (texture format, packed rows)]

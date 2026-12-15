@@ -1117,9 +1117,9 @@ bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 } // namespace
 
 bool pipe_blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr,
-                    const P::Surface& ss, const P::Rect& sr, abi::PipeFilter filter) {
+                    const P::Surface& ss, const P::Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     GcnDev* d = gcn_dev(self);
-    if (!d->base.pixels) return false;
+    if (!d->base.pixels || mirror_x || mirror_y) return false;
 
     // Fast path: 1:1 same-format linear blit via hardware DMA
     if (d->ring_ready && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h) {

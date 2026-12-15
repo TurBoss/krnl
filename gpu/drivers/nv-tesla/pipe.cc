@@ -564,8 +564,9 @@ constexpr uint32_t kVertexWords = P::kMaxAttribs * (2 + 5 + 3) + P::kMaxAttribs 
 
 void busy_prune(Device& d) {
     gpu::Vec<PipeCtx::Access>& b = ctx(d).busy;
+    if (b.size()) (void)fence_done(d, d.chan.seq); // one counter read refreshes the completion for every entry
     for (size_t i = 0; i < b.size();) {
-        if (fence_done(d, b[i].seq)) {
+        if (static_cast<int32_t>(d.chan.seq_done - b[i].seq) >= 0) {
             b[i] = b[b.size() - 1];
             b.pop();
         } else {
@@ -583,6 +584,36 @@ bool busy_hit(Device& d, uint64_t vram, uint64_t bytes, bool writes_only) {
     for (const PipeCtx::Access& a : ctx(d).busy)
         if ((a.write || !writes_only) && overlaps(a.vram, a.bytes, vram, bytes)) return true;
     return false;
+}
+
+// Bytes of vertex buffer slot the draw fetches: the vertex range (instance range for per-instance data)
+// times the stride plus the attribute extent; an indexed draw without an index range covers the binding.
+void vb_fetch_range(const P::State& st, const Prog& vp, const P::Draw& dr, uint32_t slot, uint64_t& off, uint64_t& bytes) {
+    const P::VertexBuffer& vb = st.vb[slot];
+    uint32_t extent = 0;
+    for (uint32_t i = 0; i < st.nattrib; ++i) {
+        const P::Attrib& at = st.attrib[i];
+        if (at.slot != slot || !attr_used(vp, at.location)) continue;
+        const uint32_t end = at.offset + P::fmt_info(at.fmt).bytes;
+        extent = end > extent ? end : extent;
+    }
+    off = 0, bytes = vb.mem.size;
+    if (!extent) return;
+    int64_t lo, hi;
+    if (vb.divisor) {
+        lo = dr.base_instance, hi = int64_t{dr.base_instance} + (dr.instances ? dr.instances - 1 : 0) / vb.divisor;
+    } else if (!dr.indexed) {
+        lo = dr.first, hi = int64_t{dr.first} + (dr.count ? dr.count - 1 : 0);
+    } else if (dr.max_index != 0xffffffffu) {
+        lo = int64_t{dr.min_index} + dr.base_vertex, hi = int64_t{dr.max_index} + dr.base_vertex;
+    } else {
+        return;
+    }
+    lo = lo < 0 ? 0 : lo;
+    const uint64_t start = vb.stride ? uint64_t(lo) * vb.stride : 0;
+    const uint64_t end = (vb.stride ? uint64_t(hi < lo ? lo : hi) * vb.stride : 0) + extent;
+    off = start < vb.mem.size ? start : vb.mem.size;
+    bytes = (end < vb.mem.size ? end : vb.mem.size) - off;
 }
 
 // PFIFO fetches buffer-resident index data on its own: SIFC writes into it must be complete (nv50_draw_elements).
@@ -746,10 +777,21 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         for (uint32_t u = 0; u < kHwUnits; ++u)
             if (tex_mask[s] >> u & 1)
                 busy_add(d, d.scanout_vram + st.tex[s][u].tex.mem.vram, st.tex[s][u].tex.mem.size, false);
+    // Only the fetched bytes stay busy, so later writes behind them in a streaming buffer take the BAR1 path.
+    uint32_t slots = 0;
     for (uint32_t i = 0; i < st.nattrib; ++i)
-        if (attr_used(*progs[0], st.attrib[i].location) && st.vb[st.attrib[i].slot].mem.size)
-            busy_add(d, d.scanout_vram + st.vb[st.attrib[i].slot].mem.vram, st.vb[st.attrib[i].slot].mem.size, false);
-    if (dr.indexed) busy_add(d, d.scanout_vram + st.ib.mem.vram, st.ib.mem.size, false);
+        if (attr_used(*progs[0], st.attrib[i].location) && st.vb[st.attrib[i].slot].mem.size) slots |= 1u << st.attrib[i].slot;
+    for (uint32_t slot = 0; slots >> slot; ++slot) {
+        if (!(slots >> slot & 1)) continue;
+        uint64_t off, bytes;
+        vb_fetch_range(st, *progs[0], dr, slot, off, bytes);
+        if (bytes) busy_add(d, d.scanout_vram + st.vb[slot].mem.vram + off, bytes, false);
+    }
+    if (dr.indexed) {
+        const uint64_t ib = st.ib.index_bytes, start = uint64_t{dr.first} * ib, end = start + uint64_t{dr.count} * ib;
+        const uint64_t size = st.ib.mem.size, s0 = start < size ? start : size, e0 = end < size ? end : size;
+        if (e0 > s0) busy_add(d, d.scanout_vram + st.ib.mem.vram + s0, e0 - s0, false);
+    }
     __builtin_memcpy(&c.last, &st, sizeof(st));
     c.last_vp = progs[0], c.last_fp = progs[1];
     c.fb_w = t.w, c.fb_h = t.h;
@@ -888,6 +930,78 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     return true;
 }
 
+// ---- blits: the 2D engine (Mesa nv50_blit_eng2d), on current colour copies in place ----
+
+constexpr uint32_t kMaxDim = 8192; // 2D surface and blit size limit
+
+// 2D view of a blit surface: an active colour copy holds the newest pixels and is used when it covers the rect,
+// otherwise it is resolved first. Pitch views need 64-byte pitches and 256-byte aligned bases.
+bool blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, Surf2d& v, CSurf*& cs) {
+    const uint64_t key = d.scanout_vram + s.mem.vram;
+    cs = s.pitch && !(s.pitch & 3) ? csurf_find(*d.accel, key, s.pitch / 4) : nullptr;
+    if (cs && !cs->active) cs = nullptr;
+    if (cs && r.x + r.w <= cs->w && r.y + r.h <= cs->h) {
+        v = {kVmColorBase + cs->mem.vram, 0, cs->w, cs->h, true, fmt};
+        return true;
+    }
+    const uint32_t bytes = P::fmt_info(s.fmt).bytes;
+    if (!in_fb(d, s.mem.vram, s.mem.size) || !bytes || !s.pitch || (s.pitch & 63) || (key & 0xff) ||
+        s.pitch / bytes < s.width || s.width > kMaxDim || s.height > kMaxDim || uint64_t{s.pitch} * s.height > s.mem.size)
+        return false;
+    if (cs) resolve(d, key, uint64_t{s.pitch} * s.height), cs = nullptr;
+    v = {kVmBase + key, s.pitch, s.width, s.height, false, fmt};
+    return true;
+}
+
+// Conversions the 2D engine performs faithfully: none between differing formats except 8-bit RGBA orderings.
+bool blit_formats(PipeFmt df, PipeFmt sf, uint32_t& dfmt, uint32_t& sfmt) {
+    dfmt = tex_fmt(df).rt, sfmt = tex_fmt(sf).rt;
+    if (!dfmt || !sfmt) return false;
+    if (dfmt == sfmt) return true;
+    auto rgba8 = [](PipeFmt f) {
+        const P::FmtInfo& fi = P::fmt_info(f);
+        return fi.comps == 4 && fi.bytes == 4 && fi.kind == P::kUnorm && !fi.compressed;
+    };
+    return rgba8(df) && rgba8(sf) && !nv::g80::noconv_2d(dfmt) && !nv::g80::noconv_2d(sfmt);
+}
+
+bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+               abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    uint32_t dfmt, sfmt;
+    if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
+    if (dr.w > kMaxDim || dr.h > kMaxDim || !blit_formats(dst.fmt, src.fmt, dfmt, sfmt)) return false;
+    batch_flush(d);
+    Surf2d dv, sv;
+    CSurf *dcs, *scs;
+    if (!blit_view(d, src, sr, sfmt, sv, scs) || !blit_view(d, dst, dr, dfmt, dv, dcs)) return false;
+    // A pitch destination changes behind its clean copies and the padded and mip copies of textures
+    const uint64_t dkey = d.scanout_vram + dst.mem.vram, skey = d.scanout_vram + src.mem.vram;
+    if (!dcs) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
+    const uint64_t du = nv::g80::step_32_32(sr.w, dr.w, mirror_x), dv_dy = nv::g80::step_32_32(sr.h, dr.h, mirror_y);
+    const uint64_t ox = nv::g80::origin_32_32(sr.x, sr.w, mirror_x), oy = nv::g80::origin_32_32(sr.y, sr.h, mirror_y);
+    const bool scaled = dr.w != sr.w || dr.h != sr.h;
+    Pb pb(d, 2 * kSurf2dWords + 4 * 2 + 2 + 13);
+    if (!pb.ok()) return false;
+    pb.mthd(k3d, mSerialize, 0); // draws writing the source or reading the destination finish first
+    surf2d(pb, k2dDstFormat, dv);
+    surf2d(pb, k2dDstFormat + 0x30, sv);
+    pb.mthd(k2d, mSerialize, 0);
+    pb.mthd(k2d, 0x088c, scaled && filter == abi::PipeFilter::kLinear ? 0x10 : 0); // BLIT_CONTROL, centre origin
+    pb.mthd(k2d, 0x08b0, dr.x, dr.y, dr.w, dr.h, static_cast<uint32_t>(du), static_cast<uint32_t>(du >> 32),
+            static_cast<uint32_t>(dv_dy), static_cast<uint32_t>(dv_dy >> 32), static_cast<uint32_t>(ox),
+            static_cast<uint32_t>(ox >> 32), static_cast<uint32_t>(oy), static_cast<uint32_t>(oy >> 32));
+    pb.mthd(k2d, mSerialize, 0);
+    pb.mthd(k3d, mSerialize, 0); // later draws see the result
+    if (scs) scs->last_use = next_seq(d);
+    else busy_add(d, skey + uint64_t{sr.y} * src.pitch, uint64_t{sr.h} * src.pitch, false);
+    if (dcs) dcs->last_use = next_seq(d);
+    else busy_add(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch, true);
+    c.mem_dirty = true;
+    return true;
+}
+
 // G80 limits as Mesa's nv50_screen reports them. State beyond the single-target, pitch-texture tier runs in
 // software per draw, so the software feature set stays available.
 void pipe_caps(FbDev*, abi::PipeCaps& c) {
@@ -933,6 +1047,7 @@ void pipe_hook(Device& d) {
     b.pipe_draw_supported = pipe_draw_supported;
     b.pipe_clear = pipe_clear;
     b.pipe_write = pipe_write;
+    b.pipe_blit = pipe_blit;
 }
 
 // Restores what the fixed-function draws expect after the pipe path programmed the 3D object.

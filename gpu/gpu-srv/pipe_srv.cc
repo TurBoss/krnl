@@ -367,7 +367,7 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         !rect_in(dr, ds) || !rect_in(sr, ss) || filter > static_cast<uint32_t>(abi::PipeFilter::kLinear))
         return abi::kErrInval;
     const SwMem sm(dev);
-    if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter)))
+    if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter), false, false))
         return 0;
     if (hw_mode(dev) && !sw_fallback(dev)) return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
@@ -394,27 +394,42 @@ bool unscaled_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, uint32_t clip
     return a >= 0 && z >= 0 && a < slim && z < slim;
 }
 
-// Unscaled colour region blits through the driver's plain blit, one call per row when mirrored vertically.
+// Colour region blits through the driver's blit: unscaled spans clipped exactly with mirrored axes as flags (one
+// call per row when the driver declines a vertical mirror), scaled ones when the clip keeps the whole destination.
 bool driver_region_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& ss, const pipe::Blit& b) {
     int64_t x0, x1, y0, y1;
     bool mx, my;
-    if (!unscaled_span(b.dst[0], b.dst[2], b.src[0], b.src[2], b.clip.x, b.clip.w, ds.width, ss.width, x0, x1, mx) ||
-        !unscaled_span(b.dst[1], b.dst[3], b.src[1], b.src[3], b.clip.y, b.clip.h, ds.height, ss.height, y0, y1, my) || mx)
+    if (unscaled_span(b.dst[0], b.dst[2], b.src[0], b.src[2], b.clip.x, b.clip.w, ds.width, ss.width, x0, x1, mx) &&
+        unscaled_span(b.dst[1], b.dst[3], b.src[1], b.src[3], b.clip.y, b.clip.h, ds.height, ss.height, y0, y1, my)) {
+        if (x0 >= x1 || y0 >= y1) return true;
+        // lowest source column and row of the span; a mirrored span ends there
+        const int64_t sx = mx ? b.src[0] - (x1 - b.dst[0]) : b.src[0] + (x0 - b.dst[0]);
+        const int64_t sy = my ? b.src[1] - (y1 - b.dst[1]) : b.src[1] + (y0 - b.dst[1]);
+        const auto w = static_cast<uint32_t>(x1 - x0), h = static_cast<uint32_t>(y1 - y0);
+        const pipe::Rect dr{static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), w, h};
+        const pipe::Rect sr{static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), w, h};
+        if (dev->pipe_blit(dev, ds, dr, ss, sr, b.filter, mx, my)) return true;
+        if (mx || !my) return false;
+        for (uint32_t r = 0; r < h; ++r) {
+            const pipe::Rect drr{dr.x, dr.y + r, w, 1}, srr{sr.x, sr.y + h - 1 - r, w, 1};
+            if (!dev->pipe_blit(dev, ds, drr, ss, srr, b.filter, false, false)) return false;
+        }
+        return true;
+    }
+    auto lo_hi = [](int32_t a, int32_t z, int64_t& l, int64_t& h) { l = a < z ? a : z, h = a < z ? z : a; };
+    int64_t dx0, dx1, dy0, dy1, sx0, sx1, sy0, sy1;
+    lo_hi(b.dst[0], b.dst[2], dx0, dx1), lo_hi(b.dst[1], b.dst[3], dy0, dy1);
+    lo_hi(b.src[0], b.src[2], sx0, sx1), lo_hi(b.src[1], b.src[3], sy0, sy1);
+    if (dx0 >= dx1 || dy0 >= dy1 || sx0 >= sx1 || sy0 >= sy1 || dx0 < b.clip.x || dy0 < b.clip.y ||
+        dx1 > int64_t{b.clip.x} + b.clip.w || dy1 > int64_t{b.clip.y} + b.clip.h || dx1 > ds.width || dy1 > ds.height ||
+        sx0 < 0 || sy0 < 0 || sx1 > ss.width || sy1 > ss.height)
         return false;
-    if (x0 >= x1 || y0 >= y1) return true;
-    const auto sx = static_cast<uint32_t>(b.src[0] + (x0 - b.dst[0]));
-    const auto w = static_cast<uint32_t>(x1 - x0);
-    if (!my) {
-        const pipe::Rect dr{static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), w, static_cast<uint32_t>(y1 - y0)};
-        const pipe::Rect sr{sx, static_cast<uint32_t>(b.src[1] + (y0 - b.dst[1])), w, dr.h};
-        return dev->pipe_blit(dev, ds, dr, ss, sr, b.filter);
-    }
-    for (int64_t y = y0; y < y1; ++y) {
-        const pipe::Rect dr{static_cast<uint32_t>(x0), static_cast<uint32_t>(y), w, 1};
-        const pipe::Rect sr{sx, static_cast<uint32_t>(b.src[1] - (y - b.dst[1]) - 1), w, 1};
-        if (!dev->pipe_blit(dev, ds, dr, ss, sr, b.filter)) return false;
-    }
-    return true;
+    const pipe::Rect dr{static_cast<uint32_t>(dx0), static_cast<uint32_t>(dy0), static_cast<uint32_t>(dx1 - dx0),
+                        static_cast<uint32_t>(dy1 - dy0)};
+    const pipe::Rect sr{static_cast<uint32_t>(sx0), static_cast<uint32_t>(sy0), static_cast<uint32_t>(sx1 - sx0),
+                        static_cast<uint32_t>(sy1 - sy0)};
+    return dev->pipe_blit(dev, ds, dr, ss, sr, b.filter, (b.dst[2] < b.dst[0]) != (b.src[2] < b.src[0]),
+                          (b.dst[3] < b.dst[1]) != (b.src[3] < b.src[1]));
 }
 
 int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
@@ -694,6 +709,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         pipe::Draw d;
         d.indexed = true, d.prim = static_cast<abi::PipePrim>(arg(1)), d.first = arg(2), d.count = arg(3);
         d.base_vertex = static_cast<int32_t>(arg(4)), d.instances = arg(5), d.base_instance = arg(6);
+        if (need(9) && arg(7) <= arg(8)) d.min_index = arg(7), d.max_index = arg(8);
         return run_draw(dev, pc, pid, d);
     }
     case GpuCmdOp::kPipeClear: {

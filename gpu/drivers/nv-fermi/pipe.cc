@@ -842,22 +842,15 @@ bool surf_2d(Device& d, Pb& pb, uint32_t mthd, const P::Surface& s, uint32_t fmt
     return true;
 }
 
-// Source step per destination pixel in 32.32 fixed point, by 32-bit long division (dst <= 16384).
-void step_32_32(uint32_t src, uint32_t dst, uint32_t& whole, uint32_t& frac) {
-    whole = src / dst;
-    const uint32_t r = src % dst, h = (r << 16) / dst, r2 = (r << 16) % dst;
-    frac = h << 16 | (r2 << 16) / dst;
-}
-
-// Formats the 2D engine copies only unconverted (NV50_ENG2D_NOCONVERT_FORMATS).
-bool noconv_2d(uint32_t f) { return f == 0xe5 || f == 0xee || f == 0xef || f == 0xf2 || f == 0xf3 || f == 0xf4 || f == 0xf7; }
-
+// Mirrored blits are not verified on Fermi hardware yet; gpu-srv splits or emulates them.
 bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
-               abi::PipeFilter filter) {
+               abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     const uint32_t df = tex_fmt(dst.fmt).rt, sf = tex_fmt(src.fmt).rt;
-    if (!df || !sf || (df != sf && (noconv_2d(df) || noconv_2d(sf))) || dr.w > 16384 || dr.h > 16384) return false;
+    if (mirror_x || mirror_y || !df || !sf || (df != sf && (nv::g80::noconv_2d(df) || nv::g80::noconv_2d(sf))) ||
+        dr.w > 16384 || dr.h > 16384)
+        return false;
     serialize_if_busy(d);
     Pb pb(d, 48);
     if (!pb.ok() || !surf_2d(d, pb, 0x0200, dst, df) || !surf_2d(d, pb, 0x0230, src, sf)) return false;
@@ -867,11 +860,10 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (premult) pb.sq(k2d, 0x02a8, 0xffff0000, 5);
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
     pb.imm(k2d, 0x088c, scaled && filter == abi::PipeFilter::kLinear ? 0x10 : 0);
-    uint32_t dxi, dxf, dyi, dyf;
-    step_32_32(sr.w, dr.w, dxi, dxf);
-    step_32_32(sr.h, dr.h, dyi, dyf);
+    const uint64_t du = nv::g80::step_32_32(sr.w, dr.w, false), dv = nv::g80::step_32_32(sr.h, dr.h, false);
     pb.sq(k2d, 0x08b0, dr.x, dr.y, dr.w, dr.h);
-    pb.sq(k2d, 0x08c0, dxf, dxi, dyf, dyi);
+    pb.sq(k2d, 0x08c0, static_cast<uint32_t>(du), static_cast<uint32_t>(du >> 32), static_cast<uint32_t>(dv),
+          static_cast<uint32_t>(dv >> 32));
     pb.sq(k2d, 0x08d0, 0, sr.x, 0, sr.y);
     if (premult) pb.sq(k2d, 0x02ac, 3);
     if (!c.rt_written.push(dst.mem)) c.rt_written.clear();
