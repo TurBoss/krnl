@@ -2029,12 +2029,15 @@ const GLubyte* glGetString(GLenum name) {
     "GL_ARB_multitexture GL_ARB_texture_env_combine GL_ARB_texture_env_crossbar "              \
     "GL_ARB_texture_mirrored_repeat GL_EXT_blend_func_separate GL_EXT_secondary_color "        \
     "GL_ARB_vertex_buffer_object GL_ARB_occlusion_query GL_EXT_framebuffer_object"
-        // Blits, packed depth/stencil and the ARB framebuffer object rules need the programmable pipeline
+#define KRNL_GL_EXT_GLSL                                                                       \
+    KRNL_GL_EXT_BASE " GL_ARB_shader_objects GL_ARB_vertex_shader GL_ARB_fragment_shader"     \
+                     " GL_ARB_shading_language_100 GL_ARB_framebuffer_object"                 \
+                     " GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil GL_EXT_stencil_wrap"
+        // Blits, packed depth/stencil, the ARB framebuffer object rules and cube maps need the programmable pipeline
+        if (!ctx().glsl) return reinterpret_cast<const GLubyte*>(KRNL_GL_EXT_BASE);
         return reinterpret_cast<const GLubyte*>(
-            ctx().glsl ? KRNL_GL_EXT_BASE " GL_ARB_shader_objects GL_ARB_vertex_shader GL_ARB_fragment_shader"
-                                          " GL_ARB_shading_language_100 GL_ARB_framebuffer_object"
-                                          " GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil GL_EXT_stencil_wrap"
-                       : KRNL_GL_EXT_BASE);
+            max_cube_size() ? KRNL_GL_EXT_GLSL " GL_ARB_texture_cube_map GL_EXT_texture_cube_map" : KRNL_GL_EXT_GLSL);
+#undef KRNL_GL_EXT_GLSL
 #undef KRNL_GL_EXT_BASE
     }
     set_err(GL_INVALID_ENUM);
@@ -2586,6 +2589,11 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
                (g.glsl && t->pipe_handle ? (tex_levels(*t, face) >> l & 1u) != 0u : l == 0u && t->gem_handle)) {
         auto dim = [&](uint32_t v) { return v >> l ? v >> l : 1u; };
         w = dim(t->width), h = dim(t->height), d = k == kTgt3D ? dim(t->depth) : 1u;
+        base = t->base_fmt, ifmt = t->ifmt ? t->ifmt : 1;
+        if (face < kCubeFaces) ifmt = t->face_ifmt[face], base = base_internal_format(static_cast<GLint>(ifmt));
+    } else if (const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
+               t && g.glsl && glsl_tex_stored(*t, l, face, w, h, d)) {
+        // Images kept apart from the mip chain (inconsistent sizes) still report their own
         base = t->base_fmt, ifmt = t->ifmt ? t->ifmt : 1;
         if (face < kCubeFaces) ifmt = t->face_ifmt[face], base = base_internal_format(static_cast<GLint>(ifmt));
     }

@@ -2296,6 +2296,9 @@ void tex_images_adopt(GlTexture& t) {
         tex_image_remove(i);
     }
 }
+void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z, uint32_t x, uint32_t y, uint32_t w,
+                uint32_t h, uint32_t img_w, GLenum format, GLenum type, const void* pixels, bool use_pixel_store,
+                uint32_t d);
 } // namespace
 
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
@@ -2311,6 +2314,17 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         const abi::PipeFmt fmt = t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint
                                                                     : abi::PipeFmt::kB8G8R8A8Unorm;
         const uint32_t dd = is3d ? d : face < kCubeFaces ? kCubeFaces : 1u;
+        // A cube face of another size than the faces already in the chain is kept apart (cube incomplete)
+        bool other = false;
+        for (uint32_t f = 0; f < kCubeFaces && face < kCubeFaces; ++f) other |= f != face && (t.face_defined[f] & 1u);
+        if (other && t.pipe_handle && (t.pipe_w != w || t.pipe_h != h || t.pipe_fmt != fmt)) {
+            t.face_defined[face] = 0u;
+            cube_update(t);
+            const uint32_t dst = tex_image_store(t, 0u, w, h, 1u, face);
+            if (dst && pixels) tex_upload(t, dst, 0u, 0u, x, y, w, h, img_w, format, type, pixels, use_pixel_store, 1u);
+            return;
+        }
+        if (face < kCubeFaces) tex_image_drop(t.serial, 0u, face);
         uint32_t levels = 1;
         while ((w >> levels) || (h >> levels) || (is3d && (dd >> levels))) ++levels;
         const uint32_t max_tex = g.pipe_caps.max_tex_size;
@@ -2353,8 +2367,26 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     // Separately stored cube faces are single images
     if (face < kCubeFaces && dst != t.pipe_handle) z = 0;
     if (!pixels || !dst || (dst == t.pipe_handle && level >= t.pipe_levels)) return;
+    tex_upload(t, dst, dst_level, z, x, y, w, h, img_w, format, type, pixels, use_pixel_store, d);
+}
+
+uint32_t glsl_tex_stored(const GlTexture& t, uint32_t level, uint32_t face, uint32_t& w, uint32_t& h, uint32_t& d) {
+    if (!S()) return 0u;
+    const TexImage* ti = tex_image_find(t.serial, level, face);
+    if (!ti) return 0u;
+    w = ti->w, h = ti->h, d = ti->d;
+    return ti->handle;
+}
+
+namespace {
+// Texel rows of an image into (level, layer z) of pipe texture dst through kTexWrite chunks
+void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z, uint32_t x, uint32_t y, uint32_t w,
+                uint32_t h, uint32_t img_w, GLenum format, GLenum type, const void* pixels, bool use_pixel_store,
+                uint32_t d) {
+    GlContext& g = ctx();
+    const bool is3d = t.target == GL_TEXTURE_3D;
     flush_tris();
-    const bool zfmt = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint;
+    const bool zfmt = t.base_fmt == GL_DEPTH_COMPONENT;
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
     const size_t src_bpp = px_bytes(format, type);
     const size_t row_px = (use_pixel_store && g.unpack_row_len > 0u) ? g.unpack_row_len : img_w;
@@ -2396,6 +2428,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         }
     }
 }
+} // namespace
 
 bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
                      float y1) {

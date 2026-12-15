@@ -672,6 +672,8 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store = true,
                     uint32_t z = 0, uint32_t d = 1);
 void glsl_tex_delete(GlTexture& t);
+// Mip image (of a cube face) stored apart from the mip chain: its one-level pipe texture and size, 0 for none
+uint32_t glsl_tex_stored(const GlTexture& t, uint32_t level, uint32_t face, uint32_t& w, uint32_t& h, uint32_t& d);
 void tex_pipe_refresh(GlTexture& t);
 void tex_gen_mips(GlTexture& t);
 bool tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalformat, GLsizei width, GLsizei height,
@@ -702,7 +704,7 @@ uint32_t fb_read_zs(const GlContext& g);
 bool fb_read_alpha(const GlContext& g);
 void tex_resolve(GlTexture& t);
 void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
-                    GLenum type, uint8_t* dst, size_t stride, size_t bpp);
+                    GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored = 0);
 void tex_changed(GlTexture& t);
 void tex_detach(uint32_t name);
 void fb_release_all();
