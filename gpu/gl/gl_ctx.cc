@@ -2846,13 +2846,13 @@ void glBegin(GLenum mode) {
     g.begin_mode = mode;
     g.imm_cnt = 0u;
     g.strip_idx = 0u;
-    if (glsl_active()) glsl_imm_begin(mode);
+    if (glsl_active() || ff_pipe_active()) glsl_imm_begin(mode);
 }
 
 void glEnd() {
     if (dl_record(DlOp{DlOpKind::kEnd, 0u, {}})) return;
     GlContext& g = ctx();
-    if (g.in_begin && glsl_active()) glsl_imm_end();
+    if (g.in_begin && (glsl_active() || ff_pipe_active())) glsl_imm_end();
     else if (g.in_begin && g.begin_mode == GL_LINE_LOOP && g.imm_cnt >= 2u) {
         submit_model_line(g.imm_verts[0], g.first_vert);
     }
@@ -2902,7 +2902,7 @@ void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
     if (dl_record(DlOp{DlOpKind::kVertex3f, 0u, {x, y, z, 0.0f}})) return;
     GlContext& g = ctx();
     if (!g.in_begin) return;
-    if (glsl_active()) return glsl_imm_vertex(x, y, z, 1.0f);
+    if (glsl_active() || ff_pipe_active()) return glsl_imm_vertex(x, y, z, 1.0f);
     const GlImmVert v = shade_vertex(x, y, z, g.cur_r, g.cur_g, g.cur_b, g.cur_a,
                                      g.cur_nx, g.cur_ny, g.cur_nz,
                                      g.tex_units[0].cur_u, g.tex_units[0].cur_v,
@@ -3216,7 +3216,7 @@ void glTexCoordPointer(GLint size, GLenum /*type*/, GLsizei stride, const GLvoid
 
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     GlContext& g = ctx();
-    if (glsl_active()) return glsl_draw_arrays(mode, first, count);
+    if (glsl_active() || ff_pipe_active()) return glsl_draw_arrays(mode, first, count);
     if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count <= 0) return;
     if (mode == GL_POINTS) {
         for (GLint i = 0; i < count; ++i) submit_model_point(fetch_va_vert(first + i));
@@ -3270,7 +3270,7 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     GlContext& g = ctx();
-    if (glsl_active()) return glsl_draw_elements(mode, count, type, indices);
+    if (glsl_active() || ff_pipe_active()) return glsl_draw_elements(mode, count, type, indices);
     if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count <= 0) return;
     const size_t idx_bytes = (type == GL_UNSIGNED_BYTE) ? 1u : ((type == GL_UNSIGNED_INT) ? 4u : 2u);
     const uint8_t* ibase = resolve_vbo_elem(indices, g.bound_ibo, 0u, idx_bytes, static_cast<size_t>(count) * idx_bytes);

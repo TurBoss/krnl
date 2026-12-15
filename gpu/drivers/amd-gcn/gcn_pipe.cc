@@ -287,6 +287,7 @@ P::Shader* pipe_shader_create_hook(FbDev* self, const S::Module& ir) {
     *sh = meta;
 
     prog.upload(d, sh->pool_off);
+    d->sh_ic_dirty = true;
     gcn_hdp_flush(d);
     if (gcn_ring_wait_space(d, 20u)) {
         gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
@@ -405,10 +406,36 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready || !st.vs || !st.fs) return false;
     if (dr.count == 0u) return true;
+    if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     if (!d->pipeline_inited) gcn_emit_static_init(d);
 
     const GcnPipeShader* vs = gcn_sh(st.vs);
     const GcnPipeShader* fs = gcn_sh(st.fs);
+
+    // Flush CB+DB only when switching render targets or sampling a previously rendered target (RTT)
+    const uint64_t cur_cb = (st.ncolor > 0u && st.color[0].valid()) ? st.color[0].mem.vram : ~0ULL;
+    const uint64_t cur_zs = st.zs.valid() ? st.zs.mem.vram : ~0ULL;
+    bool need_rt_flush = false;
+    if (d->pipe_cb_dirty) {
+        if (cur_cb != d->last_pipe_cb_vram || cur_zs != d->last_pipe_zs_vram) {
+            need_rt_flush = true;
+        } else {
+            auto check_rtt = [&](uint32_t stg, uint32_t mask) {
+                for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
+                    if (!((mask >> u) & 1u)) continue;
+                    const P::TexBinding& tb = st.tex[stg][u];
+                    if (tb.bound() &&
+                        (tb.tex.mem.vram == d->last_pipe_cb_vram || tb.tex.mem.vram == d->last_pipe_zs_vram)) {
+                        need_rt_flush = true;
+                        return;
+                    }
+                }
+            };
+            check_rtt(0u, vs->tex_mask);
+            if (!need_rt_flush) check_rtt(1u, fs->tex_mask);
+        }
+    }
+    if (need_rt_flush) gcn_pipe_flush_rt(d);
 
     // 1. Build VS Vertex Buffer V# descriptor table (16 x 4 dwords)
     volatile uint32_t* vtab = nullptr;
@@ -556,11 +583,14 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!gcn_ring_wait_space(d, 384u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
-    // Flush HDP write-combining buffer and invalidate TC + SH caches so freshly written
-    // V#/T#/S#/cbuf tables and shaders are visible to the GPU.
     gcn_hdp_flush(d);
-    gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna |
-                           kCoherShKcActionEna | kCoherShIcActionEna);
+    uint32_t coher = kCoherTcActionEna | kCoherTcl1ActionEna | kCoherShKcActionEna;
+    if (d->sh_ic_dirty) {
+        coher |= kCoherShIcActionEna;
+        d->sh_ic_dirty = false;
+    }
+    d->tc_dirty = false;
+    gcn_emit_cache_sync(d, coher);
 
     // 4. Color Targets (CB_COLOR0..n) + Blend State
     uint32_t fb_w = 0u, fb_h = 0u;
@@ -865,17 +895,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         emit(0x2u); // DI_SRC_SEL_AUTO_INDEX
     }
 
-    // Wait for VS/PS waves to complete, then flush CB+DB caches so subsequent reads/blits/presents see pixels immediately
-    emit(pm4_type3(kPm4EventWrite, 1u));
-    emit((4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
-    emit(pm4_type3(kPm4EventWrite, 1u));
-    emit((4u << 8) | 0x10u); // PS_PARTIAL_FLUSH
-    gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna | kCoherDbActionEna | kCoherDbDestBaseEna);
-    gcn_ring_commit(d);
-
-    // Legacy 3D static & cached state must re-emit on next legacy draw, but back-to-back
-    // gpu::pipe draws can reuse the already-initialized static context registers.
+    // Defer CB+DB flush across back-to-back draws to the same render target, but kick the CP
+    // ring every ~2048 dwords so the GPU overlaps execution with CPU command generation.
+    if (((d->ring_wptr - d->ring_committed_wptr) & kRingMaskDw) >= 2048u) gcn_ring_commit(d);
     d->pipe_active = true;
+    d->pipe_cb_dirty = true;
+    d->last_pipe_cb_vram = cur_cb;
+    d->last_pipe_zs_vram = cur_zs;
     gcn_invalidate_cache(d);
     return true;
 }
@@ -931,6 +957,7 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
         d->tc_dirty = true;
         return ok;
     }
+    gcn_pipe_flush_rt(d);
 
     if (c.mask & abi::kPipeClearColor) {
         for (uint32_t i = 0u; i < st.ncolor; ++i) {
@@ -1051,11 +1078,21 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
 bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     GcnDev* d = gcn_dev(self);
     if (!d->base.pixels || dst > d->base.vram_bytes || bytes > d->base.vram_bytes - dst) return false;
+    if (bytes == 0u) return true;
     if (d->ring_ready) gcn_wait_idle(self);
     auto* p = reinterpret_cast<volatile uint8_t*>(
         reinterpret_cast<uintptr_t>(d->base.pixels) + static_cast<size_t>(dst));
     const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t i = 0u; i < bytes; ++i) p[i] = s[i];
+    const uint32_t dw = ((dst & 3u) == 0u) ? (bytes >> 2) : 0u;
+    if (dw > 0u) {
+        auto* p32 = reinterpret_cast<volatile uint32_t*>(p);
+        for (uint32_t i = 0u; i < dw; ++i) {
+            uint32_t v;
+            __builtin_memcpy(&v, s + i * 4u, 4u);
+            p32[i] = v;
+        }
+    }
+    for (uint32_t i = dw * 4u; i < bytes; ++i) p[i] = s[i];
     gcn_hdp_flush(d);
     d->tc_dirty = true;
     return true;
@@ -1067,6 +1104,7 @@ bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     if (dst > d->base.vram_bytes || src > d->base.vram_bytes ||
         bytes > d->base.vram_bytes - dst || bytes > d->base.vram_bytes - src) return false;
     if (!d->ring_ready || bytes > 0xFFFFFFFFu) return false;
+    gcn_pipe_flush_rt(d);
     if (!gcn_emit_dma_copy(d, d->vram_mc_base + dst, d->vram_mc_base + src, static_cast<uint32_t>(bytes))) {
         return false;
     }
@@ -1085,6 +1123,7 @@ bool pipe_blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr,
 
     // Fast path: 1:1 same-format linear blit via hardware DMA
     if (d->ring_ready && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h) {
+        gcn_pipe_flush_rt(d);
         const P::FmtInfo& fi = P::fmt_info(ds.fmt);
         if (!fi.compressed && fi.bytes > 0u) {
             const uint32_t row_bytes = dr.w * fi.bytes;
@@ -1129,6 +1168,19 @@ bool pipe_blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr,
     gcn_hdp_flush(d);
     d->tc_dirty = true;
     return ok;
+}
+
+void gcn_pipe_flush_rt(GcnDev* d) {
+    if (!d || !d->ring_ready || !d->pipe_cb_dirty) return;
+    if (!gcn_ring_wait_space(d, 24u)) return;
+    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    emit(pm4_type3(kPm4EventWrite, 1u));
+    emit((4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
+    emit(pm4_type3(kPm4EventWrite, 1u));
+    emit((4u << 8) | 0x10u); // PS_PARTIAL_FLUSH
+    gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna | kCoherDbActionEna | kCoherDbDestBaseEna);
+    d->pipe_cb_dirty = false;
+    d->tc_dirty = true;
 }
 
 void gcn_pipe_attach(GcnDev* d) {

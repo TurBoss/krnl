@@ -303,7 +303,10 @@ void gcn_ring_commit(GcnDev* d) {
 
 void gcn_hw_flush(FbDev* self) {
     auto* d = reinterpret_cast<GcnDev*>(self);
-    if (d->ring_ready) gcn_ring_commit(d);
+    if (d->ring_ready) {
+        gcn_pipe_flush_rt(d);
+        gcn_ring_commit(d);
+    }
 }
 
 void gcn_invalidate_cache(GcnDev* d) {
@@ -953,7 +956,8 @@ bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
     if (((rptr0 - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
     // Commit any deferred packets so the CP can drain the ring and free space.
     if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
-    for (uint32_t spin = 0; spin < 500000u; ++spin) {
+    for (uint32_t spin = 0; spin < 5000000u; ++spin) {
+        if ((spin & 63u) == 0u) gcn_hdp_flush(d);
         const uint32_t rptr = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
         const uint32_t free_dw = (rptr - d->ring_wptr - 1u) & kRingMaskDw;
         if (free_dw >= need) return true;
@@ -1038,13 +1042,14 @@ void gcn_wait_idle(FbDev* self) {
 
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     // Low-latency poll on VRAM writeback fence (avoids 200ms+ kIrqWait stalls on lines without EOP IRQ)
-    for (uint32_t spin = 0; spin < 500000u; ++spin) {
+    for (uint32_t spin = 0; spin < 5000000u; ++spin) {
         if ((spin & 31u) == 0u) gcn_hdp_flush(d);
         if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
             if (d->ih_enabled) gcn_ih_drain(d);
             d->vb_write_off = 0u;
             d->last_desc_valid = false;
             d->tc_dirty = true;
+            d->pipe_cb_dirty = false;
             return;
         }
         asm volatile("" ::: "memory");
@@ -1600,6 +1605,7 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
                        uint32_t tex1_off, uint32_t tex1_w, uint32_t tex1_h,
                        uint32_t tex1_flags, uint64_t vb_mc, uint32_t vb_bytes, uint32_t stride) {
     if (d->pipe_active) {
+        gcn_pipe_flush_rt(d);
         d->pipeline_inited = false;
         d->pipe_active = false;
     }
@@ -1930,6 +1936,7 @@ bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
     if (dst_vram_off >= d->base.vram_bytes) return false;
+    gcn_pipe_flush_rt(d);
 
     const uint32_t px = rgb & 0x00FFFFFFu;
     if (x == 0u && w == pitch_px) {
@@ -1956,6 +1963,7 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
     if (dst_vram_off >= d->base.vram_bytes || src_vram_off >= d->base.vram_bytes) return false;
+    gcn_pipe_flush_rt(d);
 
     const bool reverse = (dst_vram_off == src_vram_off && dy > sy);
     if (!reverse && dx == 0u && sx == 0u && w == pitch_px) {

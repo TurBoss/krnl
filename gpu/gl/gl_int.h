@@ -483,6 +483,7 @@ inline uint8_t* cs_buf() {
 bool glsl_init();
 void glsl_shutdown();
 bool glsl_active();
+bool ff_pipe_active();
 void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count);
 void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices);
 void glsl_imm_begin(GLenum mode);

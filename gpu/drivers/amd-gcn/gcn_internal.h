@@ -446,6 +446,10 @@ struct GcnDev {
     bool         shaders_inited = false;
     bool         pipeline_inited = false;
     bool         pipe_active = false;
+    bool         pipe_cb_dirty = false;
+    bool         sh_ic_dirty = true;
+    uint64_t     last_pipe_cb_vram = ~0ULL;
+    uint64_t     last_pipe_zs_vram = ~0ULL;
 
     int32_t      cur_x = 0;
     int32_t      cur_y = 0;
@@ -819,5 +823,6 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
 
 // Implemented in gcn_pipe.cc
 void gcn_pipe_attach(GcnDev* d);
+void gcn_pipe_flush_rt(GcnDev* d);
 
 } // namespace fb::gcn
