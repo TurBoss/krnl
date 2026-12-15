@@ -287,6 +287,8 @@ struct SavedAttrib {
     // GL_STENCIL_BUFFER_BIT
     GLenum stencil_func, stencil_sfail, stencil_zfail, stencil_zpass;
     uint8_t stencil_ref, stencil_mask, stencil_writemask, clear_stencil;
+    GLenum stencil_back_func, stencil_back_sfail, stencil_back_zfail, stencil_back_zpass;
+    uint8_t stencil_back_ref, stencil_back_mask, stencil_back_writemask;
     // GL_POLYGON_BIT
     bool front_ccw;
     CullMode cull_mode;
@@ -337,6 +339,8 @@ struct GlContext {
     GLenum    draw_buffer, read_buffer;
     GLenum    stencil_func, stencil_sfail, stencil_zfail, stencil_zpass;
     uint8_t   stencil_ref, stencil_mask, stencil_writemask, clear_stencil;
+    GLenum    stencil_back_func, stencil_back_sfail, stencil_back_zfail, stencil_back_zpass; // GL 2.0 back-face state
+    uint8_t   stencil_back_ref, stencil_back_mask, stencil_back_writemask;
     uint32_t  clear_z24;
     GLenum    blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a;
     GLenum    fog_coord_src;

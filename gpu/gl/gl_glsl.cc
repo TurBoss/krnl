@@ -994,11 +994,13 @@ void emit_depth_stencil(bool clear) {
     w[1] = (depth ? abi::kPipeDsDepthTest : 0u) | (depth && g.depth_write ? abi::kPipeDsDepthWrite : 0u) |
            (stencil ? abi::kPipeDsStencil : 0u);
     w[2] = compare(clear ? GL_ALWAYS : g.depth_func);
-    for (int f = 0; f < 2; ++f) {
-        uint32_t* s = w + 3 + f * 7;
-        s[0] = compare(g.stencil_func), s[1] = stencil_op(g.stencil_sfail), s[2] = stencil_op(g.stencil_zfail);
-        s[3] = stencil_op(g.stencil_zpass), s[4] = g.stencil_ref, s[5] = g.stencil_mask, s[6] = g.stencil_writemask;
-    }
+    uint32_t* s = w + 3;
+    s[0] = compare(g.stencil_func), s[1] = stencil_op(g.stencil_sfail), s[2] = stencil_op(g.stencil_zfail);
+    s[3] = stencil_op(g.stencil_zpass), s[4] = g.stencil_ref, s[5] = g.stencil_mask, s[6] = g.stencil_writemask;
+    s += 7;
+    s[0] = compare(g.stencil_back_func), s[1] = stencil_op(g.stencil_back_sfail);
+    s[2] = stencil_op(g.stencil_back_zfail), s[3] = stencil_op(g.stencil_back_zpass), s[4] = g.stencil_back_ref;
+    s[5] = g.stencil_back_mask, s[6] = g.stencil_back_writemask;
     emit(key_of(GpuCmdOp::kPipeSetDepthStencil), w, 17);
 }
 

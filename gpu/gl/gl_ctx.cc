@@ -1118,6 +1118,8 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.fog_mode = GL_EXP; g.fog_density = 1.0f; g.fog_start = 0.0f; g.fog_end = 1.0f;
     g.stencil_func = GL_ALWAYS; g.stencil_sfail = GL_KEEP; g.stencil_zfail = GL_KEEP; g.stencil_zpass = GL_KEEP;
     g.stencil_ref = 0u; g.stencil_mask = 0xFFu; g.stencil_writemask = 0xFFu; g.clear_stencil = 0u;
+    g.stencil_back_func = GL_ALWAYS, g.stencil_back_sfail = g.stencil_back_zfail = g.stencil_back_zpass = GL_KEEP;
+    g.stencil_back_ref = 0u, g.stencil_back_mask = g.stencil_back_writemask = 0xFFu;
     g.clear_z24 = 0x00FFFFFFu;
     g.misc_caps = 1u; // GL_DITHER
 
@@ -1394,31 +1396,48 @@ void glClearStencil(GLint s) {
     ctx().clear_stencil = static_cast<uint8_t>(s & 0xFF);
 }
 
-void glStencilFunc(GLenum func, GLint ref, GLuint mask) {
-    flush_tris();
-    ensure_z24s8();
-    GlContext& g = ctx();
-    g.stencil_func = func;
-    g.stencil_ref  = static_cast<uint8_t>(ref < 0 ? 0 : (ref > 255 ? 255 : ref));
-    g.stencil_mask = static_cast<uint8_t>(mask & 0xFFu);
-    g.stencil_dirty = true;
-}
-
+void glStencilFunc(GLenum func, GLint ref, GLuint mask) { glStencilFuncSeparate(GL_FRONT_AND_BACK, func, ref, mask); }
 void glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass) {
+    glStencilOpSeparate(GL_FRONT_AND_BACK, sfail, dpfail, dppass);
+}
+void glStencilMask(GLuint mask) { glStencilMaskSeparate(GL_FRONT_AND_BACK, mask); }
+
+static bool stencil_face_ok(GLenum face) { return face == GL_FRONT || face == GL_BACK || face == GL_FRONT_AND_BACK; }
+static bool stencil_op_ok(GLenum op) {
+    return op == GL_KEEP || op == GL_ZERO || op == GL_REPLACE || op == GL_INCR || op == GL_DECR || op == GL_INVERT ||
+           op == GL_INCR_WRAP || op == GL_DECR_WRAP;
+}
+
+// GL 2.1 section 4.1.5: front state applies to front faces, points, lines and bitmaps; back state to back faces
+void glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLuint mask) {
+    if (!stencil_face_ok(face) || func < GL_NEVER || func > GL_ALWAYS) return set_err(GL_INVALID_ENUM);
     flush_tris();
     ensure_z24s8();
     GlContext& g = ctx();
-    g.stencil_sfail = sfail;
-    g.stencil_zfail = dpfail;
-    g.stencil_zpass = dppass;
+    const uint8_t r = static_cast<uint8_t>(ref < 0 ? 0 : (ref > 255 ? 255 : ref)), m = static_cast<uint8_t>(mask & 0xFFu);
+    if (face != GL_BACK) g.stencil_func = func, g.stencil_ref = r, g.stencil_mask = m;
+    if (face != GL_FRONT) g.stencil_back_func = func, g.stencil_back_ref = r, g.stencil_back_mask = m;
     g.stencil_dirty = true;
 }
 
-void glStencilMask(GLuint mask) {
+void glStencilOpSeparate(GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass) {
+    if (!stencil_face_ok(face) || !stencil_op_ok(sfail) || !stencil_op_ok(dpfail) || !stencil_op_ok(dppass))
+        return set_err(GL_INVALID_ENUM);
     flush_tris();
     ensure_z24s8();
     GlContext& g = ctx();
-    g.stencil_writemask = static_cast<uint8_t>(mask & 0xFFu);
+    if (face != GL_BACK) g.stencil_sfail = sfail, g.stencil_zfail = dpfail, g.stencil_zpass = dppass;
+    if (face != GL_FRONT) g.stencil_back_sfail = sfail, g.stencil_back_zfail = dpfail, g.stencil_back_zpass = dppass;
+    g.stencil_dirty = true;
+}
+
+void glStencilMaskSeparate(GLenum face, GLuint mask) {
+    if (!stencil_face_ok(face)) return set_err(GL_INVALID_ENUM);
+    flush_tris();
+    ensure_z24s8();
+    GlContext& g = ctx();
+    if (face != GL_BACK) g.stencil_writemask = static_cast<uint8_t>(mask & 0xFFu);
+    if (face != GL_FRONT) g.stencil_back_writemask = static_cast<uint8_t>(mask & 0xFFu);
     g.stencil_dirty = true;
 }
 
@@ -1806,6 +1825,10 @@ void glPushAttrib(GLbitfield mask) {
     s.stencil_zfail = g.stencil_zfail; s.stencil_zpass = g.stencil_zpass;
     s.stencil_ref = g.stencil_ref; s.stencil_mask = g.stencil_mask;
     s.stencil_writemask = g.stencil_writemask; s.clear_stencil = g.clear_stencil;
+    s.stencil_back_func = g.stencil_back_func, s.stencil_back_sfail = g.stencil_back_sfail;
+    s.stencil_back_zfail = g.stencil_back_zfail, s.stencil_back_zpass = g.stencil_back_zpass;
+    s.stencil_back_ref = g.stencil_back_ref, s.stencil_back_mask = g.stencil_back_mask;
+    s.stencil_back_writemask = g.stencil_back_writemask;
     s.front_ccw = g.front_ccw; s.cull_mode = g.cull_mode; s.cull_face = g.cull_face;
     s.poly_mode = g.poly_mode; s.poly_mode_front = g.poly_mode_front; s.poly_mode_back = g.poly_mode_back;
     s.poly_offset_factor = g.poly_offset_factor; s.poly_offset_units = g.poly_offset_units;
@@ -1871,6 +1894,10 @@ void glPopAttrib() {
         g.stencil_sfail = s.stencil_sfail; g.stencil_zfail = s.stencil_zfail; g.stencil_zpass = s.stencil_zpass;
         g.stencil_ref = s.stencil_ref; g.stencil_mask = s.stencil_mask;
         g.stencil_writemask = s.stencil_writemask; g.clear_stencil = s.clear_stencil;
+        g.stencil_back_func = s.stencil_back_func, g.stencil_back_sfail = s.stencil_back_sfail;
+        g.stencil_back_zfail = s.stencil_back_zfail, g.stencil_back_zpass = s.stencil_back_zpass;
+        g.stencil_back_ref = s.stencil_back_ref, g.stencil_back_mask = s.stencil_back_mask;
+        g.stencil_back_writemask = s.stencil_back_writemask;
         g.stencil_dirty = true;
     }
     if (m & GL_POLYGON_BIT) {
@@ -1941,7 +1968,7 @@ const GLubyte* glGetString(GLenum name) {
         // Blits, packed depth/stencil and the ARB framebuffer object rules need the programmable pipeline
         return reinterpret_cast<const GLubyte*>(
             ctx().glsl ? KRNL_GL_EXT_BASE " GL_ARB_shading_language_100 GL_ARB_framebuffer_object"
-                                          " GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil"
+                                          " GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil GL_EXT_stencil_wrap"
                        : KRNL_GL_EXT_BASE);
 #undef KRNL_GL_EXT_BASE
     }
@@ -2123,6 +2150,18 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = g.stencil_ref;
     } else if (pname == GL_STENCIL_CLEAR_VALUE) {
         params[0] = g.clear_stencil;
+    } else if (pname == GL_STENCIL_BACK_WRITEMASK) {
+        params[0] = g.stencil_back_writemask;
+    } else if (pname == GL_STENCIL_BACK_VALUE_MASK) {
+        params[0] = g.stencil_back_mask;
+    } else if (pname == GL_STENCIL_BACK_REF) {
+        params[0] = g.stencil_back_ref;
+    } else if (pname == GL_STENCIL_BACK_FUNC || pname == GL_STENCIL_BACK_FAIL ||
+               pname == GL_STENCIL_BACK_PASS_DEPTH_FAIL || pname == GL_STENCIL_BACK_PASS_DEPTH_PASS) {
+        params[0] = static_cast<GLint>(pname == GL_STENCIL_BACK_FUNC ? g.stencil_back_func
+                                       : pname == GL_STENCIL_BACK_FAIL ? g.stencil_back_sfail
+                                       : pname == GL_STENCIL_BACK_PASS_DEPTH_FAIL ? g.stencil_back_zfail
+                                                                                  : g.stencil_back_zpass);
     } else if (pname == GL_STENCIL_FUNC || pname == GL_STENCIL_FAIL || pname == GL_STENCIL_PASS_DEPTH_FAIL ||
                pname == GL_STENCIL_PASS_DEPTH_PASS) {
         params[0] = static_cast<GLint>(pname == GL_STENCIL_FUNC ? g.stencil_func : pname == GL_STENCIL_FAIL ? g.stencil_sfail
@@ -2306,15 +2345,6 @@ void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
     if (!params) return;
     if (target == GL_SAMPLES_PASSED && pname == 0x8864u /*GL_QUERY_COUNTER_BITS*/) *params = 32;
     else *params = 0;
-}
-void glStencilFuncSeparate(GLenum /*face*/, GLenum func, GLint ref, GLuint mask) {
-    glStencilFunc(func, ref, mask);
-}
-void glStencilOpSeparate(GLenum /*face*/, GLenum sfail, GLenum dpfail, GLenum dppass) {
-    glStencilOp(sfail, dpfail, dppass);
-}
-void glStencilMaskSeparate(GLenum /*face*/, GLuint mask) {
-    glStencilMask(mask);
 }
 
 // Raster position (GL 2.1 section 2.13): the transformed point, lit colour and texture coordinates.
