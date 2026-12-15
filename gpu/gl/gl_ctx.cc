@@ -1097,6 +1097,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
         g.tex_units[u].rgb_scale = 1.0f;
         g.tex_units[u].tex_stack[0] = Mat4::identity();
         g.tex_units[u].va_uv_sz = 2;
+        for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].bound[k] = kDefTex + k;
     }
 
     // Default GL 1.1 lighting, material, and fog state
@@ -1216,6 +1217,7 @@ void glDestroyContext() {
     };
     fb_release_all();
     for (size_t i = 0; i < g.textures.count; ++i) close_bo(g.textures[i].gem_handle);
+    for (GlTexture& t : g.def_tex) close_bo(t.gem_handle), t = {};
     for (size_t i = 0; i < g.buffers.count; ++i) {
         if (g.buffers[i].ptr) usr::free(g.buffers[i].ptr);
     }
@@ -2060,7 +2062,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.bound_ibo);
     } else if (pname == GL_TEXTURE_BINDING_1D || pname == GL_TEXTURE_BINDING_2D || pname == GL_TEXTURE_BINDING_3D) {
         const uint32_t k = pname == GL_TEXTURE_BINDING_1D ? kTgt1D : pname == GL_TEXTURE_BINDING_2D ? kTgt2D : kTgt3D;
-        params[0] = static_cast<GLint>(g.tex_units[g.active_tex_unit].bound[k]);
+        params[0] = static_cast<GLint>(tex_user_name(g.tex_units[g.active_tex_unit].bound[k]));
     } else if (pname == GL_MAX_3D_TEXTURE_SIZE) {
         params[0] = static_cast<GLint>(max_tex_3d_size());
     } else if (pname == GL_UNPACK_IMAGE_HEIGHT) {
@@ -2813,7 +2815,7 @@ void glDeleteTextures(GLsizei n, const GLuint* textures) {
     flush_cs();
     for (GLsizei i = 0; i < n; ++i) {
         const GLuint id = textures[i];
-        GlTexture* tp = find_tex(g, id);
+        GlTexture* tp = id < kDefTex ? find_tex(g, id) : nullptr;
         if (!tp) continue;
         GlTexture& t = *tp;
         tex_detach(id);
@@ -2829,7 +2831,7 @@ void glDeleteTextures(GLsizei n, const GLuint* textures) {
         t.gem_handle = 0u;
         for (size_t u = 0u; u < kMaxTexUnits; ++u)
             for (uint32_t k = 0; k < kTgtCount; ++k)
-                if (g.tex_units[u].bound[k] == id) g.tex_units[u].bound[k] = 0u, g.state_dirty = true;
+                if (g.tex_units[u].bound[k] == id) g.tex_units[u].bound[k] = kDefTex + k, g.state_dirty = true;
     }
 }
 
@@ -2839,7 +2841,9 @@ void glBindTexture(GLenum target, GLuint texture) {
     if (k == kTgtCount) return set_err(GL_INVALID_ENUM);
     if (dl_record(DlOp{DlOpKind::kBindTex, texture, {static_cast<float>(target)}})) return;
     GlContext& g = ctx();
-    if (texture != 0u) {
+    if (texture >= kDefTex) return set_err(GL_INVALID_VALUE);
+    if (texture == 0u) texture = kDefTex + k;
+    {
         GlTexture* t = ensure_tex(g, texture);
         if (!t) return set_err(GL_OUT_OF_MEMORY);
         if (t->target && t->target != target) return set_err(GL_INVALID_OPERATION);

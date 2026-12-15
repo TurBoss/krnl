@@ -1531,6 +1531,7 @@ void glsl_shutdown() {
     for (Mirror& m : st->mirrors) gem_close(m.handle);
     gem_close(st->stream_h);
     for (size_t i = 0; i < g.textures.count; ++i) glsl_tex_delete(g.textures[i]);
+    for (GlTexture& t : g.def_tex) glsl_tex_delete(t);
     gpu::destroy(st);
     g.glsl = nullptr;
 }
