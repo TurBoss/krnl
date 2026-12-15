@@ -633,9 +633,16 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
   - In-place growth is preferred. Otherwise the BAR moves to the first naturally aligned free slot, avoiding the other BARs and the sibling bridge windows. 32-bit BARs stay below 4 GiB.
   - Memory decode is off during the change. The result is verified by re-sizing and rolled back on mismatch.
   - Bridge windows are never reprogrammed. When nothing fits, the current size is kept and logged (`[kern] pci bb:ss.f rebar barN ... kept: no fit`).
-- **Logging**: one `[kern] pci bb:ss.f vvvv:dddd barN=ADDR/SIZE,mem64,pref ... pcie rebar@0x...` line per function with BARs. The klog ring grew to 8 KiB to keep the boot banner.
+- **Unassigned BARs (`assign_unset_bars()`)**:
+  - Firmware without "Above 4G Decoding" leaves large BARs at 0, and may drop the small BARs of the same device too.
+  - The HAL reports the ranges the CPU routes to PCI (`pci_host_window`; x86_64: the AMD Zen data fabric MMIO sets at D18F0x200, `hal/common/amd_df.h`) and the ranges in use inside them (`pci_host_reserved`: ECAM, fixed platform devices, EFI memory map).
+  - BARs are placed largest first: 64-bit prefetchable above 4 GiB, prefetchable below 4 GiB, then the 32-bit window. The windows of all bridges on the path are opened or extended; nothing that already has an address moves.
+  - Every register is read back. A placement that does not stick is rolled back on the whole path.
+  - Without host windows (other CPUs, other HALs) only the former small-BAR0 placement at `0xE0000000` applies.
+  - Every change is logged: `[kern] pci write bb:ss.f +0xREG OLD -> NEW ok`, the result as `barN SIZE assigned ADDR` or the reason it was not, plus `pci host window`, `pci host reserved` and `bridge bus=.. mem=.. pref=..` lines. BARs still at 0 show `,unassigned`.
+- **Logging**: one `[kern] pci bb:ss.f vvvv:dddd barN=ADDR/SIZE,mem64,pref ... pcie rebar@0x...` line per function with BARs. The klog ring is 32 KiB on 64-bit and 8 KiB on 32-bit kernels to keep the boot banner. `/dev/klog` is writable, so servers can log into it.
 - **Remaining work**:
-  - bridge window reallocation (no resource tree yet);
+  - moving BARs that already have an address (only unassigned BARs are placed, and windows only grow);
   - IOMMU / DMA remapping;
   - 2 MiB device pages on x86_64;
   - Svpbmt write-combining on riscv64;

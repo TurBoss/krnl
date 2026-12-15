@@ -196,4 +196,250 @@ uint32_t rebar_grow(const hal::HalOps& hal, Bdf f, uint16_t cap, Bar* bars,
     return nout;
 }
 
+namespace {
+
+constexpr uint64_t kWinAlign = 1ull << 20; // bridge window granularity
+constexpr uint64_t k4G = 1ull << 32;
+constexpr Range kNoRange{1, 0};
+
+uint64_t align_down(uint64_t v, uint64_t a) { return v & ~(a - 1u); }
+bool empty(const Range& r) { return r.base > r.limit; }
+bool overlap(const Range& a, const Range& b) { return !empty(a) && !empty(b) && a.base <= b.limit && b.base <= a.limit; }
+Range hull(const Range& a, const Range& b) {
+    if (empty(a)) return b;
+    return Range{a.base < b.base ? a.base : b.base, a.limit > b.limit ? a.limit : b.limit};
+}
+
+class Assigner {
+public:
+    Assigner(const hal::HalOps& hal, const Topology& t) : hal_(hal), t_(t) {}
+
+    void run() {
+        // Largest first, without moving anything that already has an address.
+        size_t pn = 0;
+        uint32_t pb = 0;
+        uint64_t psize = ~0ull;
+        for (;;) {
+            size_t bn = t_.count;
+            uint32_t bb = 0;
+            uint64_t bsize = 0;
+            for (size_t n = 0; n < t_.count; ++n) {
+                for (uint32_t b = 0; b < abi::kPciNumBars; ++b) {
+                    const Bar& x = t_.nodes[n].bars[b];
+                    if ((x.flags & abi::kPciBarIo) != 0u || x.size == 0u || x.addr != 0u || x.size > psize) continue;
+                    if (x.size == psize && (n < pn || (n == pn && b <= pb))) continue;
+                    if (x.size > bsize) bn = n, bb = b, bsize = x.size;
+                }
+            }
+            if (bn == t_.count) return;
+            place(bn, bb);
+            pn = bn, pb = bb, psize = bsize;
+        }
+    }
+
+private:
+    Range window(size_t n, bool pref) const {
+        const Range r = pref ? bridge_pref_window(hal_, t_.nodes[n].f) : bridge_mem_window(hal_, t_.nodes[n].f);
+        return r.base == 0u ? kNoRange : r;
+    }
+
+    bool above(size_t a, size_t n) const { // a is a bridge upstream of n
+        for (int32_t p = t_.nodes[n].parent; p >= 0; p = t_.nodes[p].parent) {
+            if (static_cast<size_t>(p) == a) return true;
+        }
+        return false;
+    }
+
+    // First range in the way of r; `grow` is the bridge whose window is extended over r, or -1 for the BAR itself.
+    bool busy(const Range& r, size_t leaf, int32_t grow, bool pref, Range* hit) const {
+        if (empty(r)) return false;
+        for (size_t i = 0; i < t_.nreserved; ++i) {
+            if (overlap(r, t_.reserved[i])) return *hit = t_.reserved[i], true;
+        }
+        for (size_t j = 0; j < t_.count; ++j) {
+            if (grow >= 0 && above(static_cast<size_t>(grow), j)) continue;
+            const Node& o = t_.nodes[j];
+            for (uint32_t b = 0; b < abi::kPciNumBars; ++b) {
+                const Bar& x = o.bars[b];
+                if ((x.flags & abi::kPciBarIo) != 0u || x.size == 0u || x.addr == 0u) continue;
+                const Range xr{x.addr, x.addr + x.size - 1u};
+                if (overlap(r, xr)) return *hit = xr, true;
+            }
+            if (o.hdr_type != 1) continue;
+            for (uint32_t k = 0; k < 2; ++k) {
+                if ((k != 0) == pref && above(j, leaf)) continue;
+                const Range w = window(j, k != 0);
+                if (overlap(r, w)) return *hit = w, true;
+            }
+        }
+        return false;
+    }
+
+    static Range granule(uint64_t a, uint64_t size) {
+        return Range{align_down(a, kWinAlign), align_up(a + size, kWinAlign) - 1u};
+    }
+
+    // Checks the BAR and the window extension of every bridge above it.
+    bool fits(size_t leaf, uint64_t a, uint64_t size, const Range& host, bool pref, uint64_t* growth, Range* hit) const {
+        if (busy(Range{a, a + size - 1u}, leaf, -1, pref, hit)) return false;
+        Range r = granule(a, size);
+        *growth = 0;
+        for (int32_t p = t_.nodes[leaf].parent; p >= 0; p = t_.nodes[p].parent) {
+            const Range w = window(static_cast<size_t>(p), pref);
+            const Range h = hull(w, r);
+            if (h.base < host.base || h.limit > host.limit) return *hit = kNoRange, false;
+            if (empty(w)) {
+                if (busy(h, leaf, p, pref, hit)) return false;
+            } else {
+                if (h.base < w.base && busy(Range{h.base, w.base - 1u}, leaf, p, pref, hit)) return false;
+                if (h.limit > w.limit && busy(Range{w.limit + 1u, h.limit}, leaf, p, pref, hit)) return false;
+            }
+            *growth += (h.limit - h.base) - (empty(w) ? 0u : w.limit - w.base);
+            r = h;
+        }
+        return true;
+    }
+
+    // Walk from `a` past whatever is in the way; stop when only a window extension is blocked.
+    bool search(size_t leaf, uint64_t a, uint64_t size, const Range& host, bool pref, bool up,
+                uint64_t* best, uint64_t* pick) const {
+        while (host.contains(a, size)) {
+            uint64_t growth = 0;
+            Range hit = kNoRange;
+            if (fits(leaf, a, size, host, pref, &growth, &hit)) {
+                if (growth < *best) *best = growth, *pick = a;
+                return true;
+            }
+            if (!overlap(hit, granule(a, size))) return false;
+            if (up) {
+                const uint64_t next = align_up(hit.limit + 1u, size);
+                if (next <= a) return false;
+                a = next;
+            } else {
+                if (hit.base < size) return false;
+                const uint64_t next = align_down(hit.base - size, size);
+                if (next >= a) return false;
+                a = next;
+            }
+        }
+        return false;
+    }
+
+    bool find(size_t leaf, uint64_t size, Range host, bool pref, uint64_t* pick) const {
+        Range near = kNoRange;
+        for (int32_t p = t_.nodes[leaf].parent; p >= 0 && empty(near); p = t_.nodes[p].parent) {
+            near = window(static_cast<size_t>(p), pref);
+        }
+        uint64_t best = ~0ull;
+        if (empty(near)) return search(leaf, align_up(host.base, size), size, host, pref, true, &best, pick);
+        if (near.base < host.base || near.limit > host.limit) return false;
+        const bool hi = search(leaf, align_up(near.base, size), size, host, pref, true, &best, pick);
+        const bool lo = near.limit >= size &&
+                        search(leaf, align_down(near.limit + 1u - size, size), size, host, pref, false, &best, pick);
+        return hi || lo;
+    }
+
+    bool write(Bdf f, uint16_t reg, uint32_t val, uint32_t mask = ~0u) {
+        CfgChange c{f, reg, rd(hal_, f, reg), val, 0, false};
+        wr(hal_, f, reg, val);
+        c.readback = rd(hal_, f, reg);
+        c.ok = ((c.readback ^ val) & mask) == 0u;
+        t_.on_write(t_.ctx, c);
+        return c.ok;
+    }
+
+    bool set_window(Bdf f, bool pref, uint32_t lo, uint32_t base_hi, uint32_t limit_hi) {
+        constexpr uint32_t kAddr = 0xFFF0FFF0u;
+        if (!pref) return write(f, abi::kPciRegBridgeMem, lo, kAddr);
+        // Close the window while its upper halves change.
+        if (rd(hal_, f, abi::kPciRegBridgePrefBaseHi) != base_hi || rd(hal_, f, abi::kPciRegBridgePrefLimitHi) != limit_hi) {
+            if (!write(f, abi::kPciRegBridgePref, 0x0000FFF0u, kAddr) || !write(f, abi::kPciRegBridgePrefBaseHi, base_hi) ||
+                !write(f, abi::kPciRegBridgePrefLimitHi, limit_hi)) return false;
+        }
+        return write(f, abi::kPciRegBridgePref, lo, kAddr);
+    }
+
+    // Opens the windows from bridge p up to the root; restores each level if one fails.
+    bool open_path(int32_t p, Range r, bool pref) {
+        if (p < 0) return true;
+        const Bdf f = t_.nodes[p].f;
+        const Range w = window(static_cast<size_t>(p), pref);
+        const Range h = hull(w, r);
+        const uint16_t reg = pref ? abi::kPciRegBridgePref : abi::kPciRegBridgeMem;
+        const uint32_t lo = rd(hal_, f, reg);
+        const uint32_t bhi = pref ? rd(hal_, f, abi::kPciRegBridgePrefBaseHi) : 0u;
+        const uint32_t lhi = pref ? rd(hal_, f, abi::kPciRegBridgePrefLimitHi) : 0u;
+        const bool grow = h.base != w.base || h.limit != w.limit;
+        const uint32_t val = (static_cast<uint32_t>(h.base >> 16) & 0xFFF0u) | (static_cast<uint32_t>(h.limit) & 0xFFF00000u);
+        bool ok = !grow || set_window(f, pref, val, static_cast<uint32_t>(h.base >> 32), static_cast<uint32_t>(h.limit >> 32));
+        const uint32_t cmd = rd(hal_, f, abi::kPciRegCommand) & 0xFFFFu;
+        constexpr uint32_t kNeed = abi::kPciCmdMemSpace | abi::kPciCmdBusMaster;
+        if (ok && (cmd & kNeed) != kNeed) ok = write(f, abi::kPciRegCommand, cmd | kNeed, 0xFFFFu);
+        if (ok && open_path(t_.nodes[p].parent, h, pref)) return true;
+        if (grow) (void)set_window(f, pref, lo, bhi, lhi);
+        return false;
+    }
+
+    bool set_bar(const Node& n, uint32_t b, uint64_t a) {
+        const uint16_t reg = bar_reg(b);
+        uint32_t saved = 0;
+        (void)cmd_without_decode(hal_, n.f, &saved);
+        bool ok = write(n.f, reg, static_cast<uint32_t>(a) | (rd(hal_, n.f, reg) & 0xFu));
+        if ((n.bars[b].flags & abi::kPciBarMem64) != 0u) {
+            ok = write(n.f, static_cast<uint16_t>(reg + 4u), static_cast<uint32_t>(a >> 32)) && ok;
+        }
+        wr(hal_, n.f, abi::kPciRegCommand, saved);
+        return ok;
+    }
+
+    // Prefetchable windows above 4 GiB need 64-bit registers in every bridge on the path.
+    bool path_64bit(size_t leaf) const {
+        for (int32_t p = t_.nodes[leaf].parent; p >= 0; p = t_.nodes[p].parent) {
+            if ((rd(hal_, t_.nodes[p].f, abi::kPciRegBridgePref) & 0xFu) != 1u) return false;
+        }
+        return true;
+    }
+
+    void place(size_t leaf, uint32_t b) {
+        const Node& n = t_.nodes[leaf];
+        Bar& bar = n.bars[b];
+        const bool mem64 = (bar.flags & abi::kPciBarMem64) != 0u, root = n.parent < 0;
+        const bool can_pref = (bar.flags & abi::kPciBarPrefetch) != 0u;
+        AssignResult res{AssignResult::kNoSpace, leaf, b, 0};
+        // 64-bit prefetchable, then prefetchable below 4 GiB, then the 32-bit memory window.
+        for (uint32_t pass = 0; pass < 3; ++pass) {
+            const bool high = pass == 0, pref = pass < 2 && !root;
+            if (high && (!mem64 || (!root && (!can_pref || !path_64bit(leaf))))) continue;
+            if (pass == 1 && (root || !can_pref)) continue;
+            for (size_t i = 0; i < t_.nhost; ++i) {
+                Range h = t_.host[i];
+                if (high != (h.base >= k4G)) continue;
+                if (!high && h.limit >= k4G) h.limit = k4G - 1u;
+                uint64_t a = 0;
+                if (!find(leaf, bar.size, h, pref, &a) || a == 0u) continue;
+                if (open_path(n.parent, granule(a, bar.size), pref) && set_bar(n, b, a)) {
+                    bar.addr = a;
+                    res.status = AssignResult::kAssigned;
+                    res.addr = a;
+                    t_.on_result(t_.ctx, res);
+                    return;
+                }
+                (void)set_bar(n, b, 0);
+                res.status = AssignResult::kWriteFailed;
+            }
+        }
+        t_.on_result(t_.ctx, res);
+    }
+
+    const hal::HalOps& hal_;
+    const Topology&    t_;
+};
+
+} // namespace
+
+void assign_unset_bars(const hal::HalOps& hal, const Topology& t) {
+    if (!hal.pci_read32 || !hal.pci_write32 || t.count == 0 || t.nhost == 0) return;
+    Assigner(hal, t).run();
+}
+
 } // namespace kern::pci

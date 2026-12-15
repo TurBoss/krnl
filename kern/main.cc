@@ -149,7 +149,7 @@ struct CorePmmCache {
 
 CorePmmCache g_c1_pmm{};
 
-constexpr size_t kKlogCap = 8192; // Keeps the boot banner across a full PCI BAR listing
+constexpr size_t kKlogCap = sizeof(void*) == 8 ? 32768 : 8192; // Boot banner, PCI listing and driver probe lines
 char g_klog[kKlogCap];
 size_t g_klog_head = 0;
 size_t g_klog_len = 0;
@@ -570,7 +570,8 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
             d.caps_ptr      = caps_ptr;
             d.hdr_type      = hdr_type;
             kern::pci::probe_bars(*g_hal, kern::pci::Bdf{bus, slot, func}, hdr_type, d.bars);
-            pci_assign_unset_bar0(d);
+            hal::PciHostWindow hw{};
+            if (!g_hal->pci_host_window || !g_hal->pci_host_window(0, &hw)) pci_assign_unset_bar0(d);
             d.owner_pid     = 0;
             d.msi_cap       = 0;
             d.msix_cap      = 0;
@@ -717,8 +718,97 @@ uint32_t pci_decode_bits(const PciDevice& d) {
     return bits;
 }
 
+// Memory windows a bridge forwards downstream; BARs outside of them are unreachable.
+void pci_log_bridge(const PciDevice& d) {
+    const kern::pci::Bdf f{d.bus, d.slot, d.func};
+    const uint32_t buses = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegBridgeBus);
+    const kern::pci::Range wins[2] = {kern::pci::bridge_mem_window(*g_hal, f), kern::pci::bridge_pref_window(*g_hal, f)};
+    static const char* const kName[2] = {" mem=", " pref="};
+    kern::String out;
+    out.fmt("[kern] pci %02x:%02x.%u bridge bus=%02x-%02x", d.bus, d.slot, d.func, (buses >> 8) & 0xFFu, (buses >> 16) & 0xFFu);
+    for (uint32_t i = 0; i < 2; ++i) {
+        out += kName[i];
+        if (wins[i].base > wins[i].limit) out += "none";
+        else out.fmt("0x%llx-0x%llx", static_cast<unsigned long long>(wins[i].base),
+                     static_cast<unsigned long long>(wins[i].limit));
+    }
+    out += "\n";
+    kwrite(out.c_str());
+}
+
+void pci_log_write(void*, const kern::pci::CfgChange& c) {
+    kern::String out;
+    out.fmt("[kern] pci write %02x:%02x.%u +0x%02x 0x%08x -> 0x%08x", c.f.bus, c.f.slot, c.f.func, c.reg, c.old_val, c.val);
+    if (c.ok) out += " ok\n";
+    else out.fmt(" FAILED, reads 0x%08x\n", c.readback);
+    kwrite(out.c_str());
+}
+
+void pci_log_assign(void*, const kern::pci::AssignResult& r) {
+    const PciDevice& d = g_pci_devs[r.node];
+    kern::String out;
+    out.fmt("[kern] pci %02x:%02x.%u bar%u ", d.bus, d.slot, d.func, r.bar);
+    fmt_size(out, d.bars[r.bar].size);
+    if (r.status == kern::pci::AssignResult::kAssigned) out.fmt(" assigned 0x%llx\n", static_cast<unsigned long long>(r.addr));
+    else out += r.status == kern::pci::AssignResult::kNoSpace ? " not assigned: no free space on the bridge path\n"
+                                                              : " not assigned: register write failed, rolled back\n";
+    kwrite(out.c_str());
+}
+
+// Assign memory BARs the firmware left at 0 inside the ranges the host bridge routes to PCI.
+void pci_assign_bars() {
+    kern::Vec<kern::pci::Range> host, reserved;
+    kern::Vec<kern::pci::Node> nodes;
+    hal::PciHostWindow w{};
+    bool ok = true;
+    for (uint32_t i = 0; g_hal->pci_host_window && g_hal->pci_host_window(i, &w); ++i) {
+        if (w.enabled && w.base <= w.limit) ok = host.push_back({w.base, w.limit}) && ok;
+    }
+    uint64_t base = 0, limit = 0;
+    for (uint32_t i = 0; !host.empty() && g_hal->pci_host_reserved && g_hal->pci_host_reserved(i, &base, &limit); ++i) {
+        for (const kern::pci::Range& h : host) {
+            if (base <= limit && base <= h.limit && h.base <= limit) {
+                ok = reserved.push_back({base, limit}) && ok;
+                kern::String out;
+                out.fmt("[kern] pci host reserved 0x%llx-0x%llx\n", static_cast<unsigned long long>(base),
+                        static_cast<unsigned long long>(limit));
+                kwrite(out.c_str());
+                break;
+            }
+        }
+    }
+    for (PciDevice& d : g_pci_devs) ok = nodes.push_back({{d.bus, d.slot, d.func}, d.parent, d.hdr_type, d.bars}) && ok;
+    if (ok) {
+        kern::pci::assign_unset_bars(*g_hal, {nodes.begin(), nodes.size(), host.begin(), host.size(), reserved.begin(),
+                                              reserved.size(), pci_log_write, pci_log_assign, nullptr});
+    } else {
+        kwrite("[kern] pci: out of memory, unassigned BARs left alone\n");
+    }
+    host.release();
+    reserved.release();
+    nodes.release();
+}
+
+void pci_log_host() {
+    hal::PciHostInfo hi{};
+    if (g_hal->pci_host_info && g_hal->pci_host_info(&hi)) {
+        kern::String out;
+        out.fmt("[kern] pci host: cpu family=0x%x model=0x%x phys_bits=%u ram_top=0x%llx,0x%llx\n", hi.cpu_family, hi.cpu_model,
+                hi.phys_bits, static_cast<unsigned long long>(hi.ram_top_low), static_cast<unsigned long long>(hi.ram_top_high));
+        kwrite(out.c_str());
+    }
+    hal::PciHostWindow w{};
+    for (uint32_t i = 0; g_hal->pci_host_window && g_hal->pci_host_window(i, &w); ++i) {
+        kern::String out;
+        out.fmt("[kern] pci host window%u 0x%llx-0x%llx %s raw=%08x,%08x,%08x\n", i, static_cast<unsigned long long>(w.base),
+                static_cast<unsigned long long>(w.limit), w.enabled ? "enabled" : "free", w.raw[0], w.raw[1], w.raw[2]);
+        kwrite(out.c_str());
+    }
+}
+
 void pci_log_devices() {
     for (const PciDevice& d : g_pci_devs) {
+        if (d.hdr_type == 1) pci_log_bridge(d);
         if (pci_decode_bits(d) == 0) continue;
         kern::String out;
         out.fmt("[kern] pci %02x:%02x.%u %04x:%04x", d.bus, d.slot, d.func, d.vendor, d.device);
@@ -729,6 +819,7 @@ void pci_log_devices() {
             fmt_size(out, bar.size);
             out += (bar.flags & abi::kPciBarIo) ? ",io" : ((bar.flags & abi::kPciBarMem64) ? ",mem64" : ",mem32");
             if (bar.flags & abi::kPciBarPrefetch) out += ",pref";
+            if (bar.addr == 0) out += ",unassigned";
         }
         if (d.pcie_cap) out += " pcie";
         if (d.rebar_cap) out.fmt(" rebar@0x%x", d.rebar_cap);
@@ -743,6 +834,8 @@ void enumerate_pci_bus() {
     g_msi_alloc_bitmap = 0;
 #endif
     enumerate_pci_bus_num(0, -1);
+    pci_log_host();
+    pci_assign_bars();
     pci_resize_bars();
     pci_log_devices();
 }
@@ -2483,6 +2576,20 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                    sqe.len != 0 || (sqe.flags & abi::kSqeFlagShm))) return abi::kErrInval;
     if (fd.kind == FdKind::kDevNull || fd.kind == FdKind::kDevZero) {
         return static_cast<int32_t>(sqe.len);
+    }
+    if (fd.kind == FdKind::kDevKlog) {
+        // Servers log like the kernel does: into the ring and, through its owner, onto the console.
+        const bool shm = (sqe.flags & abi::kSqeFlagShm) != 0;
+        const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
+        char line[256];
+        const size_t n = sqe.len < sizeof(line) ? sqe.len : sizeof(line);
+        if (n == 0) return 0;
+        const hal::VirtAddr sva = shm ? shm_user_va(t, sid) : 0;
+        if (shm && (!validate_shm_range(sid, sqe.offset, n) || sva == 0)) return abi::kErrInval;
+        const hal::VirtAddr src = static_cast<hal::VirtAddr>(shm ? sva + sqe.offset : sqe.addr);
+        if (!copy_from_user(line, src, n)) return abi::kErrInval;
+        kwrite_buf(line, n);
+        return static_cast<int32_t>(n);
     }
     if (fd.kind == FdKind::kProcPerf) {
         g_perf_syscalls = 0;

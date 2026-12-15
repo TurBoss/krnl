@@ -168,6 +168,23 @@ struct KernelCallbacks {
     void (*free_pt_page)(PhysAddr pa) = nullptr;
 };
 
+// Address range the CPU forwards to the PCI root complex; raw holds the registers for the boot log.
+struct PciHostWindow {
+    uint64_t base;
+    uint64_t limit; // inclusive
+    uint32_t raw[3];
+    bool     enabled;
+};
+
+// Limits for placing PCI windows; 0 = unknown.
+struct PciHostInfo {
+    uint32_t cpu_family;
+    uint32_t cpu_model;
+    uint32_t phys_bits;
+    uint64_t ram_top_low;  // end of RAM below 4 GiB
+    uint64_t ram_top_high; // end of RAM above 4 GiB
+};
+
 // Direct-call operations table exported by the same-privilege HAL.
 struct HalOps {
     void (*console_putc)(char c);
@@ -229,6 +246,11 @@ struct HalOps {
     int32_t (*cpu_reg_read)(uint32_t reg, uint64_t* out) = nullptr;
     // Reads a platform sideband register; space is interpreted by the arch HAL (x86: AMD SMN).
     int32_t (*sideband_read)(uint32_t space, uint32_t node, uint32_t addr, uint32_t* out) = nullptr;
+    // Host bridge address routing; pci_host_window returns false past the last slot.
+    bool (*pci_host_info)(PciHostInfo* out) = nullptr;
+    bool (*pci_host_window)(uint32_t idx, PciHostWindow* out) = nullptr;
+    // Address ranges in use by RAM, firmware or fixed platform devices; false past the last one.
+    bool (*pci_host_reserved)(uint32_t idx, uint64_t* base, uint64_t* limit) = nullptr;
 };
 
 // Howard Hinnant's civil-from-days inverse: UTC (Y, M, D, hh, mm, ss) -> Unix epoch seconds.

@@ -7,6 +7,7 @@
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"
 #include "../../common/x86_hwreg.h"
+#include "../../common/amd_df.h"
 
 extern "C" {
 
@@ -1398,6 +1399,7 @@ void wait_for_interrupt() {
 }
 
 alignas(16) uint8_t g_efi_mmap_buf[131072];
+uint64_t g_efi_mmap_size = 0, g_efi_mmap_desc = 0;
 // Kernel command line, bounded like the Linux boot protocol cmdline_size of the bzImage header.
 char g_cmdline[256]{};
 
@@ -1541,6 +1543,8 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
         if (last_mm_rc == 0) {
             last_ebs_rc = bs->exit_boot_services(image_handle, map_key);
             if (last_ebs_rc == 0) {
+                g_efi_mmap_size = map_size;
+                g_efi_mmap_desc = desc_size;
                 g_mem_region_count = 0;
                 // Pass 1: collect < 4 GiB conventional RAM first so DMA & AP trampoline stay < 4 GiB.
                 for (uint64_t off = 0;
@@ -1607,6 +1611,26 @@ volatile uint32_t* ecam_reg(uint8_t bus, uint8_t slot, uint8_t func, uint16_t of
                                                 (static_cast<uintptr_t>(slot & 0x1Fu) << 15) |
                                                 (static_cast<uintptr_t>(func & 0x7u) << 12) |
                                                 (static_cast<uintptr_t>(offset) & 0xFFCu));
+}
+
+bool pci_host_reserved(uint32_t idx, uint64_t* base, uint64_t* limit) {
+    if (idx == 0) { // IOAPIC, HPET, LAPIC and flash
+        *base = 0xFEC00000ull;
+        *limit = 0xFFFFFFFFull;
+        return true;
+    }
+    if (g_pcie_ecam_base != 0 && idx-- == 1) {
+        *base = g_pcie_ecam_base + (static_cast<uint64_t>(g_pcie_ecam_start_bus) << 20);
+        *limit = g_pcie_ecam_base + ((static_cast<uint64_t>(g_pcie_ecam_end_bus) + 1u) << 20) - 1u;
+        return true;
+    }
+    const uint64_t off = static_cast<uint64_t>(idx - 1u) * g_efi_mmap_desc;
+    if (g_efi_mmap_desc == 0 || off + g_efi_mmap_desc > g_efi_mmap_size) return false;
+    const auto* d = reinterpret_cast<const EfiMemoryDescriptor*>(g_efi_mmap_buf + off);
+    const uint64_t pages = d->number_of_pages ? d->number_of_pages : 1u;
+    *base = d->physical_start;
+    *limit = d->physical_start + pages * 4096u - 1u;
+    return true;
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
@@ -2033,6 +2057,9 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .cpu_topology = hal::x86::cpu_topology_op,
         .cpu_reg_read = hal::x86::cpu_reg_read_op,
         .sideband_read = hal::x86::sideband_read_op,
+        .pci_host_info = hal::x86::pci_host_info_op,
+        .pci_host_window = hal::x86::pci_host_window_op,
+        .pci_host_reserved = pci_host_reserved,
     };
 
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.

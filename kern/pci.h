@@ -65,4 +65,45 @@ uint32_t rebar_grow(const hal::HalOps& hal, Bdf f, uint16_t cap, Bar* bars,
                     const Range* windows, uint32_t nwindows, BusyFn busy, void* ctx,
                     RebarResult* out, uint32_t max_out);
 
+// Enumerated function; parents precede their children, parent < 0 on a root bus.
+struct Node {
+    Bdf      f;
+    int32_t  parent;
+    uint8_t  hdr_type;
+    Bar*     bars;
+};
+
+struct CfgChange {
+    Bdf      f;
+    uint16_t reg;
+    uint32_t old_val;
+    uint32_t val;
+    uint32_t readback;
+    bool     ok; // all writable bits read back as written
+};
+
+struct AssignResult {
+    enum Status : uint8_t { kAssigned, kNoSpace, kWriteFailed };
+    Status   status;
+    size_t   node;
+    uint32_t bar;
+    uint64_t addr;
+};
+
+struct Topology {
+    const Node*  nodes;
+    size_t       count;
+    const Range* host;      // ranges the CPU routes to the root bus
+    size_t       nhost;
+    const Range* reserved;  // ranges inside of them that are in use by the platform
+    size_t       nreserved;
+    void (*on_write)(void* ctx, const CfgChange& c);
+    void (*on_result)(void* ctx, const AssignResult& r);
+    void*        ctx;
+};
+
+// Place every memory BAR the firmware left at 0 and open the windows of all bridges above it.
+// Assigned BARs never move; a placement that does not read back is rolled back.
+void assign_unset_bars(const hal::HalOps& hal, const Topology& t);
+
 } // namespace kern::pci
