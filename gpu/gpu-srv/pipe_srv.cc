@@ -32,6 +32,9 @@ struct VbBind {
 struct IbBind {
     uint32_t handle = kPipeNone, offset = 0, bytes = 0, restart = 0, restart_index = 0xffffffffu;
 };
+struct EdgeBind {
+    uint32_t handle = kPipeNone, offset = 0, stride = 0;
+};
 struct CbBind {
     uint32_t handle = kPipeNone, offset = 0, size = 0;
 };
@@ -61,6 +64,7 @@ struct PipeClient {
     uint32_t zs_h = kPipeNone, zs_level = 0, zs_layer = 0;
     VbBind vb[pipe::kMaxVertexBuffers];
     IbBind ib;
+    EdgeBind edge;
     CbBind cb[pipe::kStages][pipe::kMaxCbufs];
     Vec<uint8_t> cb_data[pipe::kStages][pipe::kMaxCbufs];
     TexBind tex[pipe::kStages][pipe::kMaxUnits];
@@ -198,6 +202,14 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
             !bo_mem(dev, v, pc.ib.offset, v.size - pc.ib.offset, st.ib.mem))
             return abi::kErrInval;
         st.ib.index_bytes = pc.ib.bytes, st.ib.restart = pc.ib.restart != 0, st.ib.restart_index = pc.ib.restart_index;
+    }
+    st.edge = {};
+    if (pc.edge.handle != kPipeNone) {
+        BoView v;
+        if (!bo_view(dev, pc.edge.handle, pid, v) || pc.edge.offset > v.size ||
+            !bo_mem(dev, v, pc.edge.offset, v.size - pc.edge.offset, st.edge.mem))
+            return abi::kErrInval;
+        st.edge.stride = pc.edge.stride, st.edge.on = true;
     }
     // Only bindings the shaders declare are resolved; stale handles on unused slots are not errors.
     uint32_t cb_used[pipe::kStages]{};
@@ -458,7 +470,7 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
 }
 
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw& d) {
-    if (d.prim > abi::PipePrim::kTriangleFan || !d.count || !d.instances || d.instances > kMaxInstances)
+    if (d.prim > abi::PipePrim::kPolygon || !d.count || !d.instances || d.instances > kMaxInstances)
         return abi::kErrInval;
     if (d.indexed && (pc.ib.handle == kPipeNone)) return abi::kErrInval;
     if (const int32_t r = resolve(dev, pc, pid, true, d.indexed)) return r;
@@ -652,6 +664,11 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeSetIndexBuffer:
         if (!need(6) || (arg(3) != 1 && arg(3) != 2 && arg(3) != 4)) return abi::kErrInval;
         pc.ib = {arg(1), arg(2), arg(3), arg(4), arg(5)};
+        st.dirty |= pipe::kDirtyVertex;
+        return 0;
+    case GpuCmdOp::kPipeSetEdgeFlags:
+        if (!need(4)) return abi::kErrInval;
+        pc.edge = {arg(1), arg(2), arg(3)};
         st.dirty |= pipe::kDirtyVertex;
         return 0;
     case GpuCmdOp::kPipeSetConstants: {

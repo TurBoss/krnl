@@ -113,6 +113,7 @@ struct GlslState {
     Vec<uint8_t> scratch;
     Vec<uint32_t> idx;
     Vec<float> imm;
+    Vec<uint8_t> imm_edge; // glEdgeFlag per immediate vertex
     uint8_t imm_locs[kMaxAttribs];
     uint32_t imm_nlocs = 0;
     GLenum imm_mode = 0;
@@ -710,6 +711,7 @@ const sl::Uniform* uniform_at(GLint loc, ProgObj*& p, uint32_t& elem) {
 
 // glUniform{n}{f,i}[v]: values as f32 or i32 bits per component
 void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, bool is_float) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p;
     uint32_t elem;
     if (count < 0) return set_err(GL_INVALID_VALUE);
@@ -740,6 +742,7 @@ void set_uniform(GLint loc, uint32_t n, GLsizei count, const void* vals, bool is
 }
 
 void set_uniform_matrix(GLint loc, uint32_t cols, uint32_t rows, GLsizei count, GLboolean transpose, const GLfloat* v) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p;
     uint32_t elem;
     if (count < 0) return set_err(GL_INVALID_VALUE);
@@ -812,12 +815,14 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
             if (arrays && g.va_col_en) return make_src(g.va_col_ptr, g.va_col_vbo, g.va_col_sz, g.va_col_type, true, g.va_col_stride, s);
             set4(cur, g.cur_r, g.cur_g, g.cur_b, g.cur_a);
         } else if (loc == 4) {
+            if (arrays && g.va_sec_en) return make_src(g.va_sec_ptr, g.va_sec_vbo, g.va_sec_sz, g.va_sec_type, true, g.va_sec_stride, s);
             set4(cur, g.cur_sec_r, g.cur_sec_g, g.cur_sec_b, 1.0f);
         } else if (loc == 5) {
+            if (arrays && g.va_fog_en) return make_src(g.va_fog_ptr, g.va_fog_vbo, 1, g.va_fog_type, false, g.va_fog_stride, s);
             cur[0] = g.cur_fog_coord;
         } else if (loc >= 8 && loc - 8u < kMaxTexUnits) {
             const GlTexUnit& tu = g.tex_units[loc - 8u];
-            if (arrays && tu.va_uv_en) return make_src(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, GL_FLOAT, false, tu.va_uv_stride, s);
+            if (arrays && tu.va_uv_en) return make_src(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, tu.va_uv_type, false, tu.va_uv_stride, s);
             set4(cur, tu.cur_u, tu.cur_v, tu.cur_r, tu.cur_q);
         }
         if (loc == 0 || !arrays || !g.attribs[loc].enabled) return false; // generic arrays alias the built-ins
@@ -1284,11 +1289,52 @@ ProgObj* active_prog() {
     return nullptr;
 }
 
-bool prepare(uint32_t lo, uint32_t hi, uint32_t extra) {
+// Edge flags matter for outlines of independent triangles, quads and polygons (GL 2.1 section 3.5.4)
+bool edge_flags_used(GLenum mode) {
+    const GlContext& g = ctx();
+    return (mode == GL_TRIANGLES || mode == GL_QUADS || mode == GL_POLYGON) &&
+           (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL);
+}
+
+// Streams n flags (null: all boundary edges) or none if every flag is set; stream space reserved by the caller
+void emit_edge_flags(const uint8_t* flags, uint32_t n) {
+    GlslState* st = S();
+    uint32_t w[4];
+    hdr(w, GpuCmdOp::kPipeSetEdgeFlags, 4);
+    w[1] = abi::kPipeNone, w[2] = 0, w[3] = 1;
+    bool all = true;
+    for (uint32_t i = 0; flags && i < n && all; ++i) all = flags[i] != 0;
+    if (!all) w[1] = st->stream_h, w[2] = stream_put(flags, n);
+    emit(key_of(GpuCmdOp::kPipeSetEdgeFlags), w, 4);
+}
+
+uint32_t edge_bytes(uint32_t n) { return (n + 15u) & ~15u; }
+
+// Edge flags of vertices [lo, hi] from GL_EDGE_FLAG_ARRAY or the current flag
+bool emit_array_edge_flags(GLenum mode, uint32_t lo, uint32_t hi) {
+    GlContext& g = ctx();
+    GlslState* st = S();
+    const uint32_t n = hi - lo + 1u;
+    if (!edge_flags_used(mode) || (!g.va_edge_en && g.edge_flag)) return emit_edge_flags(nullptr, 0), true;
+    if (!st->scratch.resize(n)) return false;
+    uint8_t* out = st->scratch.data();
+    Src s;
+    const bool arr = g.va_edge_en && make_src(g.va_edge_ptr, g.va_edge_vbo, 1, GL_UNSIGNED_BYTE, false, g.va_edge_stride, s);
+    const GlBuffer* vb = arr && s.vbo ? find_buf(g, s.vbo) : nullptr;
+    for (uint32_t i = 0; i < n; ++i) {
+        const size_t at = size_t{s.stride} * (lo + i);
+        out[i] = !arr ? (g.edge_flag ? 1u : 0u) : (vb && s.off + at >= vb->size) ? 1u : s.cpu[at] != 0;
+    }
+    emit_edge_flags(out, n);
+    return true;
+}
+
+bool prepare(GLenum mode, uint32_t lo, uint32_t hi, uint32_t extra) {
     ProgObj* p = active_prog();
     if (!p) return false;
     emit_program_state(*p);
-    return emit_vertices(*p, lo, hi, extra);
+    const uint32_t eb = edge_flags_used(mode) ? edge_bytes(hi - lo + 1u) : 0u;
+    return emit_vertices(*p, lo, hi, extra + eb) && emit_array_edge_flags(mode, lo, hi);
 }
 
 bool native_prim(GLenum mode, abi::PipePrim& prim) {
@@ -1300,8 +1346,17 @@ bool native_prim(GLenum mode, abi::PipePrim& prim) {
     case GL_TRIANGLES: prim = abi::PipePrim::kTriangles; return true;
     case GL_TRIANGLE_STRIP: prim = abi::PipePrim::kTriangleStrip; return true;
     case GL_TRIANGLE_FAN: prim = abi::PipePrim::kTriangleFan; return true;
-    default: prim = abi::PipePrim::kTriangles; return false;
+    default: break;
     }
+    // Outlines in line and point polygon modes need the whole polygon (GL 2.1 section 3.5.4)
+    const GlContext& g = ctx();
+    if (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL) {
+        prim = mode == GL_QUADS ? abi::PipePrim::kQuads : mode == GL_QUAD_STRIP ? abi::PipePrim::kQuadStrip
+                                                                                : abi::PipePrim::kPolygon;
+        return true;
+    }
+    prim = abi::PipePrim::kTriangles;
+    return false;
 }
 
 bool valid_mode(GLenum mode) { return mode <= GL_POLYGON; }
@@ -1549,7 +1604,7 @@ bool glsl_init() {
     auto lim = [](uint32_t cap, uint32_t max) { return cap && cap < max ? cap : max; };
     sl::Options& o = st->opt;
     o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096);
-    o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = 8;
+    o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = kMaxTexCoords;
     o.max_vertex_attribs = lim(caps.max_attribs, kMaxAttribs);
     o.max_varying_vec4s = lim(caps.max_varyings, 32);
     o.max_texture_image_units = lim(caps.max_fs_units, kMaxStageTexUnits);
@@ -2033,7 +2088,7 @@ void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count) {
     abi::PipePrim prim;
     const bool native = native_prim(mode, prim);
     if (!native && !build_tris(mode, nullptr, n)) return set_err(GL_OUT_OF_MEMORY);
-    if (!prepare(lo, lo + n - 1u, native ? 0u : idx_bytes())) return;
+    if (!prepare(mode, lo, lo + n - 1u, native ? 0u : idx_bytes())) return;
     draw_range(mode, n);
 }
 
@@ -2069,11 +2124,11 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         if (!seq.resize(n)) return set_err(GL_OUT_OF_MEMORY);
         for (uint32_t i = 0; i < n; ++i) seq[i] = at(i) - lo;
         if (!build_tris(mode, seq.data(), n)) return set_err(GL_OUT_OF_MEMORY);
-        if (prepare(lo, hi, idx_bytes())) draw_range(mode, n);
+        if (prepare(mode, lo, hi, idx_bytes())) draw_range(mode, n);
         return;
     }
     const bool stream_ib = !g.bound_ibo || ib == 1;
-    if (!prepare(lo, hi, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
+    if (!prepare(mode, lo, hi, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
     if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi);
     const uint32_t h = mirror(g.bound_ibo);
@@ -2091,6 +2146,7 @@ void glsl_imm_begin(GLenum mode) {
     if (!p) return;
     st->imm_mode = mode;
     st->imm.clear();
+    st->imm_edge.clear();
     st->imm_nlocs = 0;
     for (const sl::Attribute& a : p->prg.attribs)
         for (uint32_t k = 0; k < a.locs && st->imm_nlocs < kMaxAttribs; ++k)
@@ -2110,7 +2166,7 @@ void glsl_imm_vertex(float x, float y, float z, float w) {
         }
         st->imm.append(v, 4);
     }
-    if (st->imm.failed()) set_err(GL_OUT_OF_MEMORY);
+    if (!st->imm_edge.push(ctx().edge_flag ? 1u : 0u) || st->imm.failed()) set_err(GL_OUT_OF_MEMORY);
 }
 
 void glsl_imm_end() {
@@ -2127,9 +2183,15 @@ void glsl_imm_end() {
     emit_program_state(*p);
     // Interleaved float4 per active location, one vertex buffer slot per location
     const uint32_t bytes = n * stride;
-    if (!stream_reserve(bytes + 16u + (native ? 0u : idx_bytes()))) { st->imm.clear(); return; }
+    const bool edges = edge_flags_used(st->imm_mode) && st->imm_edge.size() == n;
+    if (!stream_reserve(bytes + 16u + (native ? 0u : idx_bytes()) + (edges ? edge_bytes(n) : 0u))) {
+        st->imm.clear();
+        return;
+    }
     const uint32_t off = stream_put(st->imm.data(), bytes);
+    emit_edge_flags(edges ? st->imm_edge.data() : nullptr, n);
     st->imm.clear();
+    st->imm_edge.clear();
     uint32_t w[2 + 4 * kMaxAttribs];
     for (uint32_t i = 0; i < st->imm_nlocs; ++i) {
         const uint32_t loc = st->imm_locs[i];
@@ -2492,6 +2554,7 @@ namespace sl = gpu::shader::glsl;
 // --- GL 2.0 API ---------------------------------------------------------------------------------
 
 GLuint glCreateShader(GLenum type) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), 0u;
     if (!ctx().glsl) { set_err(GL_INVALID_OPERATION); return 0; }
     if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER) { set_err(GL_INVALID_ENUM); return 0; }
     ShaderObj* s = gpu::make<ShaderObj>();
@@ -2503,6 +2566,7 @@ GLuint glCreateShader(GLenum type) {
 }
 
 void glShaderSource(GLuint shader_name, GLsizei count, const GLchar* const* strings, const GLint* lengths) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ShaderObj* s = shader(shader_name);
     if (!s) return;
     if (count < 0 || (count && !strings)) return set_err(GL_INVALID_VALUE);
@@ -2516,6 +2580,7 @@ void glShaderSource(GLuint shader_name, GLsizei count, const GLchar* const* stri
 }
 
 void glCompileShader(GLuint shader_name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ShaderObj* s = shader(shader_name);
     if (!s) return;
     const gpu::shader::Stage stage = s->type == GL_VERTEX_SHADER ? gpu::shader::Stage::kVertex
@@ -2525,6 +2590,7 @@ void glCompileShader(GLuint shader_name) {
 }
 
 void glDeleteShader(GLuint shader_name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     if (!shader_name) return;
     ShaderObj* s = shader(shader_name);
     if (!s) return;
@@ -2538,6 +2604,7 @@ GLboolean glIsShader(GLuint name) {
 }
 
 void glGetShaderiv(GLuint shader_name, GLenum pname, GLint* params) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ShaderObj* s = shader(shader_name);
     if (!s || !params) return;
     switch (pname) {
@@ -2551,6 +2618,7 @@ void glGetShaderiv(GLuint shader_name, GLenum pname, GLint* params) {
 }
 
 void glGetShaderInfoLog(GLuint shader_name, GLsizei bufsize, GLsizei* length, GLchar* log) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ShaderObj* s = shader(shader_name);
     if (!s) return;
     if (bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -2559,6 +2627,7 @@ void glGetShaderInfoLog(GLuint shader_name, GLsizei bufsize, GLsizei* length, GL
 }
 
 void glGetShaderSource(GLuint shader_name, GLsizei bufsize, GLsizei* length, GLchar* source) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ShaderObj* s = shader(shader_name);
     if (!s) return;
     if (bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -2566,6 +2635,7 @@ void glGetShaderSource(GLuint shader_name, GLsizei bufsize, GLsizei* length, GLc
 }
 
 GLuint glCreateProgram() {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), 0u;
     if (!ctx().glsl) { set_err(GL_INVALID_OPERATION); return 0; }
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) { set_err(GL_OUT_OF_MEMORY); return 0; }
@@ -2575,6 +2645,7 @@ GLuint glCreateProgram() {
 }
 
 void glAttachShader(GLuint prog, GLuint shader_name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     ShaderObj* s = p ? shader(shader_name) : nullptr;
     if (!s) return;
@@ -2585,6 +2656,7 @@ void glAttachShader(GLuint prog, GLuint shader_name) {
 }
 
 void glDetachShader(GLuint prog, GLuint shader_name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p || !shader(shader_name)) return;
     for (size_t i = 0; i < p->attached.size(); ++i) {
@@ -2598,11 +2670,13 @@ void glDetachShader(GLuint prog, GLuint shader_name) {
 }
 
 void glLinkProgram(GLuint prog) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (p) link_program(*p);
 }
 
 void glUseProgram(GLuint prog) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     GlslState* st = S();
     if (!st) { if (prog) set_err(GL_INVALID_OPERATION); return; }
     ProgObj* p = nullptr;
@@ -2621,6 +2695,7 @@ void glUseProgram(GLuint prog) {
 }
 
 void glValidateProgram(GLuint prog) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
     p->validated = p->linked;
@@ -2628,6 +2703,7 @@ void glValidateProgram(GLuint prog) {
 }
 
 void glDeleteProgram(GLuint prog) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     if (!prog) return;
     ProgObj* p = program(prog);
     if (!p) return;
@@ -2641,6 +2717,7 @@ GLboolean glIsProgram(GLuint name) {
 }
 
 void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p || !params) return;
     const sl::Program& g = p->prg;
@@ -2672,6 +2749,7 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
 }
 
 void glGetProgramInfoLog(GLuint prog, GLsizei bufsize, GLsizei* length, GLchar* log) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
     if (bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -2679,6 +2757,7 @@ void glGetProgramInfoLog(GLuint prog, GLsizei bufsize, GLsizei* length, GLchar* 
 }
 
 void glGetAttachedShaders(GLuint prog, GLsizei maxcount, GLsizei* count, GLuint* shaders) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
     if (maxcount < 0) return set_err(GL_INVALID_VALUE);
@@ -2689,6 +2768,7 @@ void glGetAttachedShaders(GLuint prog, GLsizei maxcount, GLsizei* count, GLuint*
 }
 
 void glBindAttribLocation(GLuint prog, GLuint index, const GLchar* name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p || !name) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
@@ -2703,6 +2783,7 @@ void glBindAttribLocation(GLuint prog, GLuint index, const GLchar* name) {
 }
 
 GLint glGetAttribLocation(GLuint prog, const GLchar* name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), -1;
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
@@ -2712,6 +2793,7 @@ GLint glGetAttribLocation(GLuint prog, const GLchar* name) {
 
 void glGetActiveAttrib(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* length, GLint* size, GLenum* type,
                        GLchar* name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
     if (!p->linked || index >= p->prg.attribs.size() || bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -2723,6 +2805,7 @@ void glGetActiveAttrib(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* leng
 }
 
 GLint glGetUniformLocation(GLuint prog, const GLchar* name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), -1;
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
@@ -2734,6 +2817,7 @@ GLint glGetUniformLocation(GLuint prog, const GLchar* name) {
 
 void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* length, GLint* size, GLenum* type,
                         GLchar* name) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p) return;
     if (!p->linked || index >= p->prg.uniforms.size() || bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -2764,15 +2848,24 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
     for (uint32_t c = 0; c < u.cols; ++c)
         for (uint32_t r = 0; r < u.rows; ++r) {
             const uint32_t w = p->cb[(u.offset + e * u.cols + c) * 4u + r];
-            params[c * u.rows + r] = fl ? static_cast<T>(__builtin_bit_cast(float, w))
-                                        : static_cast<T>(static_cast<int32_t>(w));
+            // Floats round to the nearest integer for glGetUniformiv (GL 2.1 section 6.1.2)
+            const float f = __builtin_bit_cast(float, w);
+            if (!fl) params[c * u.rows + r] = static_cast<T>(static_cast<int32_t>(w));
+            else if constexpr (__is_same(T, GLint)) params[c * u.rows + r] = static_cast<T>(f < 0.0f ? f - 0.5f : f + 0.5f);
+            else params[c * u.rows + r] = static_cast<T>(f);
         }
 }
 
 } // namespace
 
-void glGetUniformfv(GLuint prog, GLint loc, GLfloat* params) { get_uniform(prog, loc, params); }
-void glGetUniformiv(GLuint prog, GLint loc, GLint* params) { get_uniform(prog, loc, params); }
+void glGetUniformfv(GLuint prog, GLint loc, GLfloat* params) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    get_uniform(prog, loc, params);
+}
+void glGetUniformiv(GLuint prog, GLint loc, GLint* params) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    get_uniform(prog, loc, params);
+}
 
 void glUniform1f(GLint l, GLfloat a) { set_uniform(l, 1, 1, &a, true); }
 void glUniform2f(GLint l, GLfloat a, GLfloat b) { const GLfloat v[2] = {a, b}; set_uniform(l, 2, 1, v, true); }
@@ -2871,9 +2964,11 @@ void glArrayElement(GLint i) {
     if (g.va_sec_en && fetch(g.va_sec_ptr, g.va_sec_vbo, g.va_sec_sz, g.va_sec_type, true, g.va_sec_stride, v))
         glSecondaryColor3f(v[0], v[1], v[2]);
     if (g.va_fog_en && fetch(g.va_fog_ptr, g.va_fog_vbo, 1, g.va_fog_type, false, g.va_fog_stride, v)) glFogCoordf(v[0]);
+    if (g.va_edge_en && fetch(g.va_edge_ptr, g.va_edge_vbo, 1, GL_UNSIGNED_BYTE, false, g.va_edge_stride, v))
+        glEdgeFlag(v[0] != 0.0f);
     for (uint32_t u = 0; u < kMaxTexUnits; ++u) {
         const GlTexUnit& tu = g.tex_units[u];
-        if (tu.va_uv_en && fetch(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, GL_FLOAT, false, tu.va_uv_stride, v))
+        if (tu.va_uv_en && fetch(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, tu.va_uv_type, false, tu.va_uv_stride, v))
             glMultiTexCoord4f(GL_TEXTURE0 + u, v[0], v[1], v[2], v[3]);
     }
     const GlContext::GlAttrib& a0 = g.attribs[0];
@@ -2909,4 +3004,40 @@ void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
         break;
     default: set_err(GL_INVALID_ENUM); break;
     }
+}
+
+// GL_ARB_shader_objects: handles are the GL 2.0 shader and program names (one namespace)
+void glDeleteObjectARB(GLuint obj) {
+    if (glIsProgram(obj)) glDeleteProgram(obj);
+    else if (glIsShader(obj)) glDeleteShader(obj);
+    else if (obj) set_err(GL_INVALID_VALUE);
+}
+
+GLuint glGetHandleARB(GLenum pname) {
+    if (pname != GL_PROGRAM_OBJECT_ARB) return set_err(GL_INVALID_ENUM), 0u;
+    GLint cur = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &cur);
+    return static_cast<GLuint>(cur);
+}
+
+void glGetObjectParameterivARB(GLuint obj, GLenum pname, GLint* params) {
+    if (!params) return;
+    const bool prog = glIsProgram(obj), sh = !prog && glIsShader(obj);
+    if (!prog && !sh) return set_err(GL_INVALID_VALUE);
+    if (pname == GL_OBJECT_TYPE_ARB) *params = static_cast<GLint>(prog ? GL_PROGRAM_OBJECT_ARB : GL_SHADER_OBJECT_ARB);
+    else if (prog) glGetProgramiv(obj, pname, params);
+    else glGetShaderiv(obj, pname, params);
+}
+
+void glGetObjectParameterfvARB(GLuint obj, GLenum pname, GLfloat* params) {
+    GLint v = 0;
+    const GLenum prev = ctx().last_error;
+    glGetObjectParameterivARB(obj, pname, &v);
+    if (params && ctx().last_error == prev) *params = static_cast<GLfloat>(v);
+}
+
+void glGetInfoLogARB(GLuint obj, GLsizei maxlen, GLsizei* length, GLchar* log) {
+    if (glIsProgram(obj)) glGetProgramInfoLog(obj, maxlen, length, log);
+    else if (glIsShader(obj)) glGetShaderInfoLog(obj, maxlen, length, log);
+    else set_err(GL_INVALID_VALUE);
 }

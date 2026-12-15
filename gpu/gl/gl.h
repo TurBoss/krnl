@@ -640,6 +640,9 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_SHADER_TYPE                        0x8B4F
 #define GL_DELETE_STATUS                      0x8B80
 #define GL_CURRENT_PROGRAM                    0x8B8D
+#define GL_PROGRAM_OBJECT_ARB                 0x8B40
+#define GL_SHADER_OBJECT_ARB                  0x8B48
+#define GL_OBJECT_TYPE_ARB                    0x8B4E
 #define GL_MAX_VERTEX_ATTRIBS                 0x8869
 #define GL_MAX_TEXTURE_IMAGE_UNITS            0x8872
 #define GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS     0x8B4C
@@ -704,6 +707,12 @@ GLboolean glIsProgram(GLuint program);
 void   glGetProgramiv(GLuint program, GLenum pname, GLint* params);
 void   glGetProgramInfoLog(GLuint program, GLsizei bufsize, GLsizei* length, GLchar* log);
 void   glGetAttachedShaders(GLuint program, GLsizei maxcount, GLsizei* count, GLuint* shaders);
+// GL_ARB_shader_objects entry points without a GL 2.0 equivalent (GLhandleARB is GLuint)
+void   glDeleteObjectARB(GLuint obj);
+GLuint glGetHandleARB(GLenum pname);
+void   glGetObjectParameterivARB(GLuint obj, GLenum pname, GLint* params);
+void   glGetObjectParameterfvARB(GLuint obj, GLenum pname, GLfloat* params);
+void   glGetInfoLogARB(GLuint obj, GLsizei maxlen, GLsizei* length, GLchar* log);
 void   glBindAttribLocation(GLuint program, GLuint index, const GLchar* name);
 GLint  glGetAttribLocation(GLuint program, const GLchar* name);
 void   glGetActiveAttrib(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLint* size, GLenum* type,
@@ -950,6 +959,7 @@ void   glPixelTransferf(GLenum pname, GLfloat param);
 void   glPixelMapfv(GLenum map, GLsizei mapsize, const GLfloat* values);
 void   glFeedbackBuffer(GLsizei size, GLenum type, GLfloat* buffer);
 void   glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer);
+void   glIndexPointer(GLenum type, GLsizei stride, const GLvoid* pointer);
 void   glPolygonStipple(const GLubyte* mask);
 void   glGetPolygonStipple(GLubyte* mask);
 void   glTexGeni(GLenum coord, GLenum pname, GLint param);

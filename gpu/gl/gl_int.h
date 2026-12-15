@@ -71,6 +71,7 @@ constexpr size_t kMatrixStackDepth = 32;
 constexpr size_t kMaxTexUnits      = 32; // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS; fixed function uses the first kMaxFfUnits
 constexpr size_t kMaxStageTexUnits = 16; // GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
+constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
 constexpr size_t kMaxGlLights      = 8;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
 constexpr size_t kGlShmBytes       = 65536u;
@@ -185,6 +186,7 @@ struct GlTexUnit {
     const void* va_uv_ptr;
     uint32_t    va_uv_vbo;
     GLint       va_uv_sz;
+    GLenum      va_uv_type;
     GLsizei     va_uv_stride;
 };
 
@@ -211,7 +213,7 @@ enum class DlOpKind : uint8_t {
     kEnable, kDisable, kTranslate, kRotate, kScale, kPushMat, kPopMat,
     kBindTex, kShadeModel, kRasterPos4f, kWindowPos3f, kIndexf,
     kCallList, kListBase, kClear, kClearColor, kMaterial, kLight, kLightModel, kColorMaterial, kVertexAttrib,
-    kRect, kBitmap, kDrawList,
+    kRect, kBitmap, kDrawList, kEdgeFlag,
 };
 
 struct DlOp {
@@ -293,6 +295,7 @@ struct SavedAttrib {
     uint64_t misc_caps;
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
+    bool edge_flag;
     // GL_VIEWPORT_BIT
     ViewportState vp;
     // GL_SCISSOR_BIT
@@ -386,9 +389,10 @@ struct GlContext {
     uint32_t  poly_stipple[32]; // rows bottom-up, pixel x at bit 31 - x (kPipeSetStipple layout)
     float     cur_sec_r, cur_sec_g, cur_sec_b;
     float     cur_fog_coord;
+    bool      edge_flag; // glEdgeFlag
     float     cur_index;
     // Current raster position in window coordinates with its colour, texture coordinates and eye distance
-    float     raster_pos[4], raster_color[4], raster_tex[4], raster_dist, raster_index;
+    float     raster_pos[4], raster_color[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
     bool      raster_valid;
     uint32_t  index_mask;
     float     clear_index;
@@ -499,6 +503,15 @@ struct GlContext {
     const void* va_norm_ptr;
     const void* va_sec_ptr;
     const void* va_fog_ptr;
+    bool        va_edge_en;  // GL_EDGE_FLAG_ARRAY of GLboolean
+    const void* va_edge_ptr;
+    uint32_t    va_edge_vbo;
+    GLsizei     va_edge_stride;
+    bool        va_idx_en; // GL_INDEX_ARRAY: stored and queried (no colour index rendering)
+    const void* va_idx_ptr;
+    uint32_t    va_idx_vbo;
+    GLenum      va_idx_type;
+    GLsizei     va_idx_stride;
     uint32_t    va_pos_vbo, va_col_vbo, va_norm_vbo, va_sec_vbo, va_fog_vbo;
     GLint       va_pos_sz, va_col_sz, va_sec_sz;
     GLenum      va_pos_type, va_col_type, va_norm_type, va_sec_type, va_fog_type;

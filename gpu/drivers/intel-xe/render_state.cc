@@ -271,6 +271,9 @@ uint32_t topology(abi::PipePrim p) {
     case abi::PipePrim::kTriangles: return 4;
     case abi::PipePrim::kTriangleStrip: return 5;
     case abi::PipePrim::kTriangleFan: return 6;
+    case abi::PipePrim::kQuads: return 7;      // _3DPRIM_QUADLIST
+    case abi::PipePrim::kQuadStrip: return 8;  // _3DPRIM_QUADSTRIP
+    case abi::PipePrim::kPolygon: return 0x0e; // _3DPRIM_POLYGON
     }
     return 4;
 }
