@@ -252,8 +252,11 @@ uint32_t fence_emit(Device& d) {
     return c.seq;
 }
 
+// Uncached MMIO reads are slow: only a sequence beyond the cached completion re-reads the reference counter.
 bool fence_done(Device& d, uint32_t seq) {
-    return static_cast<int32_t>(d.mmio.rd(userd(d, kUserdRef)) - seq) >= 0;
+    if (static_cast<int32_t>(d.chan.seq_done - seq) >= 0) return true;
+    d.chan.seq_done = d.mmio.rd(userd(d, kUserdRef));
+    return static_cast<int32_t>(d.chan.seq_done - seq) >= 0;
 }
 
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {

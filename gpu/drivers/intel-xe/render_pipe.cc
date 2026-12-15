@@ -228,9 +228,9 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
 }
 
 bool blit_hook(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr,
-               abi::PipeFilter f) {
+               abi::PipeFilter f, bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
-    if (!d.r3d || !d.r3d->ok || !fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat) return false;
+    if (mirror_x || mirror_y || !d.r3d || !d.r3d->ok || !fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat) return false;
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;
     if (dint != sint) return false; // float <-> integer conversions are not defined for blits

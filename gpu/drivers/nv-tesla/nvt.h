@@ -63,6 +63,7 @@ struct Chan {
     uint32_t gp_put = 0, gp_entries = 0;
     uint32_t push_put = 0, push_words = 0, push_start = 0;
     uint32_t seq = 0, seq_kicked = 0;
+    uint32_t seq_done = 0; // last completed sequence read from USERD, refreshed only when it is behind
     bool lost = false; // a fence timed out: the channel is not used again
 };
 

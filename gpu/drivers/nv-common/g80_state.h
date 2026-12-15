@@ -146,4 +146,20 @@ inline void aux_words(uint32_t flags, uint32_t fb_w, uint32_t fb_h, uint32_t* w)
     w[6] = fu(pc_ll ? -1.0f : 1.0f), w[7] = fu(pc_ll ? 1.0f : 0.0f);
 }
 
+// 2D engine blit step (source pixels per destination pixel) in signed 32.32 fixed point, by 32-bit long
+// division (dst <= 16384), negated for a mirrored axis (Mesa nv50_blit_eng2d).
+inline uint64_t step_32_32(uint32_t src, uint32_t dst, bool mirror) {
+    const uint32_t r = src % dst, h = (r << 16) / dst, r2 = (r << 16) % dst;
+    const uint64_t v = uint64_t{src / dst} << 32 | (h << 16 | (r2 << 16) / dst);
+    return mirror ? 0 - v : v;
+}
+
+// Source origin of a blit axis in 32.32: the first texel read, the far edge's texel when mirrored.
+inline uint64_t origin_32_32(uint32_t s, uint32_t n, bool mirror) {
+    return uint64_t{mirror ? s + n - 1 : s} << 32;
+}
+
+// Formats the 2D engine copies only unconverted (NV50_ENG2D_NOCONVERT_FORMATS).
+inline bool noconv_2d(uint32_t f) { return f == 0xe5 || f == 0xee || f == 0xef || f == 0xf2 || f == 0xf3 || f == 0xf4 || f == 0xf7; }
+
 } // namespace fb::nv::g80

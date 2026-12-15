@@ -237,7 +237,17 @@ struct Accel {
     bool pipe_state = false; // 3D state currently programmed by pipe.cc
 };
 
+// 2D surface: pitch, or block-linear tile mode 0 through the BLOCKLINEAR view (Mesa nv50_2d_transfer_rect).
+struct Surf2d {
+    uint64_t va; // channel VA: the view selects the storage type
+    uint32_t pitch, w, h;
+    bool block;
+    uint32_t fmt = kFmtBgra8;
+};
+
 // accel3d.cc
+void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s);
+inline constexpr uint32_t kSurf2dWords = 11;
 void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
 void code_free(Device& d, Prog& pr);

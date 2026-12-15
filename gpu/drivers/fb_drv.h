@@ -158,9 +158,11 @@ struct FbDev {
     // Writes and copies ordered with previously submitted GPU work.
     bool (*pipe_write)(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) = nullptr;
     bool (*pipe_copy)(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) = nullptr;
-    // Scaled, format-converting color blit; rects are validated against the surfaces.
+    // Scaled, format-converting color blit; rects are validated against the surfaces. A mirrored axis reads
+    // the source rect from its far edge; drivers return false for what they cannot do.
     bool (*pipe_blit)(FbDev* self, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr,
-                      const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter) = nullptr;
+                      const gpu::pipe::Surface& src, const gpu::pipe::Rect& sr, abi::PipeFilter filter,
+                      bool mirror_x, bool mirror_y) = nullptr;
     // Driver texture layout; nullptr = gpu::pipe linear layout written by gpu-srv.
     uint64_t (*pipe_tex_size)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
     bool (*pipe_tex_write)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
