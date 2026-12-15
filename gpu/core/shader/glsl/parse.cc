@@ -250,7 +250,8 @@ struct Parser {
 // ---- Expression typing ----
 
 uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
-    const Symbol& s = sh.syms[sid];
+    Symbol& s = sh.syms[sid];
+    s.flags |= kSymUsed;
     if (s.qual == Qual::kConst && s.value != kNone) {
         const uint32_t n = node(NK::kConst, s.type, at, s.value);
         return n;
@@ -1201,6 +1202,7 @@ void Parser::invariant_stmt() {
         const bool out = s.qual == Qual::kVarying;
         if (!out && (s.bi == Bi::kNone || s.bi == Bi::kState || s.bi == Bi::kAttrib))
             error(nm, "only varyings and built-in special variables can be declared invariant");
+        else if (s.flags & kSymUsed) error(nm, "invariant declaration after a use of the variable"); // GLSL 1.20 section 4.6.1
         s.flags |= kSymInvariant;
     } while (accept(T::kComma));
     expect(T::kSemi, "expected ';'");
