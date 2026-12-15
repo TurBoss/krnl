@@ -348,11 +348,19 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     nic_mb();
 
     // 5. Unlock config registers and program rings, MTU, TCR, RCR, and multicast filter.
+    const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0x7CFu;
+    const bool is_8168g_up = (xid & 0x7C0u) >= 0x4C0u;
     w8(d.mmio, kRegCr9346, kCr9346Unlock);
     w16(d.mmio, kRegCPlusCmd, 0x0000u);
     w16(d.mmio, kRegIntrMit, 0x0000u);
     w16(d.mmio, kRegRms, static_cast<uint16_t>(kRxBufStride));
-    w8(d.mmio, kRegMtps, 0x3Bu); // Max TX packet size (~1888B)
+    w8(d.mmio, kRegMtps, is_8168g_up ? 0x27u : 0x3Bu); // EarlySize (0x27) on 8168evl/g/h+, 0x3B older
+
+    if (is_8168g_up) {
+        // RTL8168g / RTL8168h (rev 15) / RTL8168ep / RTL8168fp / RTL8168M power up with
+        // MISC.RXDV_GATED_EN set, which drops all received frames before the RX FIFO until cleared.
+        w32(d.mmio, kRegMisc, r32(d.mmio, kRegMisc) & ~kMiscRxdvGate);
+    }
 
     w32(d.mmio, kRegTnpdsLo, static_cast<uint32_t>(d.txq_pa & 0xFFFFFFFFULL));
     w32(d.mmio, kRegTnpdsHi, static_cast<uint32_t>(d.txq_pa >> 32));
@@ -364,23 +372,19 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(d.mmio, kRegMar0, 0xFFFFFFFFu);
     w32(d.mmio, kRegMar4, 0xFFFFFFFFu);
 
+    // Re-lock config registers before enabling TX/RX (matches Linux rtl_hw_start ordering).
+    w8(d.mmio, kRegCr9346, kCr9346Normal);
+
     // Enable Transmitter & Receiver BEFORE TCR/RCR (required on RTL8168/8111 silicon).
     w8(d.mmio, kRegCmd, static_cast<uint8_t>(kCmdRe | kCmdTe));
 
-    // RTL8168g / RTL8168h (rev 15) / RTL8168ep / RTL8168fp / RTL8168M power up with
-    // MISC.RXDV_GATED_EN set, which drops all received frames before the RX FIFO until cleared.
-    const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0x7CFu;
-    if ((xid & 0x7C0u) >= 0x4C0u) {
-        w32(d.mmio, kRegMisc, r32(d.mmio, kRegMisc) & ~kMiscRxdvGate);
-    }
-
     // TCR: standard IEEE 802.3 IFG (3 << 24) | unlimited TX DMA burst (7 << 8).
     w32(d.mmio, kRegTcr, (3u << 24) | (7u << 8));
-    // RCR: APM | AM | AB (0x0E) | unlimited RX DMA burst (7 << 8) | no RX FIFO threshold (7 << 13).
-    w32(d.mmio, kRegRcr, 0x0Eu | (7u << 8) | (7u << 13));
-
-    // Re-lock config registers.
-    w8(d.mmio, kRegCr9346, kCr9346Normal);
+    // RCR: APM | AM | AB (0x0E) | unlimited RX DMA burst (7 << 8) + chip-specific FIFO/early bits.
+    const uint32_t rcr_hi = is_8168g_up
+                          ? ((1u << 15) | (1u << 14) | (1u << 11)) // RX128_INT_EN | RX_MULTI_EN | RX_EARLY_OFF
+                          : (7u << 13);                            // no RX FIFO threshold
+    w32(d.mmio, kRegRcr, 0x0Eu | (7u << 8) | rcr_hi);
 
     // Wait up to 3s for gigabit PHY link-up (UEFI PXE shutdown can re-trigger autoneg).
     for (uint32_t i = 0; i < 300u; ++i) {
