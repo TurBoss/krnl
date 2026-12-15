@@ -320,7 +320,8 @@ struct GlContext {
     // Pixel transfer (GL 2.1 section 3.6.5)
     float     px_scale[4], px_bias[4], depth_scale, depth_bias;
     int32_t   index_shift, index_offset;
-    bool      map_color, map_stencil;
+    bool      map_color, map_stencil, unpack_lsb;
+    float     zoom_x, zoom_y;
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
     uint8_t   clip_plane_mask;
@@ -553,5 +554,13 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
 void px_pack(GLenum format, GLenum type, const float v[4], void* dst);
 GLenum base_internal_format(GLint internalformat);
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
+uint32_t px_index(GLenum type, const void* src);
+void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store);
+
+// Window-space rectangles of glDrawPixels, glCopyPixels and glBitmap; texels are A8R8G8B8 words, depth as
+// 24-bit integers and stencil indices in the red channel.
+enum class PixDraw : uint32_t { kColor, kDepth, kStencil, kBitmap };
+bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
+                     float y1);
 
 } // namespace glint

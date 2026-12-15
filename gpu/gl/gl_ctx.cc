@@ -1086,6 +1086,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.cur_index = 1.0f, g.raster_index = 1.0f, g.index_mask = ~0u;
     for (float& s : g.px_scale) s = 1.0f;
     g.depth_scale = 1.0f;
+    g.zoom_x = g.zoom_y = 1.0f;
     g.raster_pos[3] = 1.0f, g.raster_tex[3] = 1.0f, g.raster_valid = true;
     for (float& c : g.raster_color) c = 1.0f;
     g.va_pos_sz = 3; g.va_col_sz = 3;
@@ -1654,7 +1655,13 @@ void glPixelStorei(GLenum pname, GLint param) {
     } else if (pname == GL_PACK_SKIP_ROWS) {
         if (param < 0) { set_err(GL_INVALID_VALUE); return; }
         g.pack_skip_rows = static_cast<uint32_t>(param);
+    } else if (pname == GL_UNPACK_LSB_FIRST) {
+        g.unpack_lsb = param != 0;
     }
+}
+
+void glPixelZoom(GLfloat xfactor, GLfloat yfactor) {
+    ctx().zoom_x = xfactor, ctx().zoom_y = yfactor;
 }
 
 void glClipPlane(GLenum plane, const GLdouble* equation) {
@@ -1876,6 +1883,9 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_INDEX_OFFSET:    p[0] = static_cast<float>(g.index_offset); return 1;
     case GL_MAP_COLOR:       p[0] = g.map_color ? 1.0f : 0.0f; return 1;
     case GL_MAP_STENCIL:     p[0] = g.map_stencil ? 1.0f : 0.0f; return 1;
+    case GL_ZOOM_X:          p[0] = g.zoom_x; return 1;
+    case GL_ZOOM_Y:          p[0] = g.zoom_y; return 1;
+    case GL_UNPACK_LSB_FIRST: p[0] = g.unpack_lsb ? 1.0f : 0.0f; return 1;
     default:                 return 0;
     }
 }
@@ -2077,10 +2087,6 @@ void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei widt
         glTexImage2D(GL_TEXTURE_2D, level, internalformat, width, 1, border, format, type, pixels);
     }
 }
-void glBitmap(GLsizei /*w*/, GLsizei /*h*/, GLfloat /*xo*/, GLfloat /*yo*/,
-              GLfloat /*xm*/, GLfloat /*ym*/, const GLubyte* /*bmp*/) {}
-void glDrawPixels(GLsizei /*w*/, GLsizei /*h*/, GLenum /*fmt*/, GLenum /*type*/, const GLvoid* /*px*/) {}
-void glCopyPixels(GLint /*x*/, GLint /*y*/, GLsizei /*w*/, GLsizei /*h*/, GLenum /*type*/) {}
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                       GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
     glTexImage2D(target, level, static_cast<GLint>(internalformat), width, height, border, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -3676,6 +3682,40 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffse
     tex_changed(*tp);
 }
 
+// Copies a framebuffer rectangle to the raster position (section 4.3.3); the pixel transfer operations
+// apply once, when the read pixels are drawn.
+void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
+    GlContext& g = ctx();
+    if (w < 0 || h < 0) { set_err(GL_INVALID_VALUE); return; }
+    const GLenum format = type == GL_COLOR ? GL_RGBA : type == GL_DEPTH ? GL_DEPTH_COMPONENT
+                        : type == GL_STENCIL ? GL_STENCIL_INDEX : GL_NONE;
+    if (format == GL_NONE) { set_err(GL_INVALID_ENUM); return; }
+    if (g.in_begin || (type == GL_DEPTH && !active_has_depth(g)) || (type == GL_STENCIL && !active_has_stencil(g))) {
+        set_err(GL_INVALID_OPERATION);
+        return;
+    }
+    if (!fb_draw_ok() || !fb_read_ok() || !g.raster_valid || !w || !h) return;
+    const GLenum dtype = type == GL_STENCIL ? GL_UNSIGNED_INT : GL_FLOAT;
+    gpu::Vec<uint8_t> buf;
+    if (!buf.resize(size_t{static_cast<uint32_t>(w)} * static_cast<uint32_t>(h) * (type == GL_COLOR ? 16u : 4u))) {
+        set_err(GL_OUT_OF_MEMORY);
+        return;
+    }
+    const uint32_t pack[4] = {g.pack_align, g.pack_row_len, g.pack_skip_px, g.pack_skip_rows};
+    float scale[4], bias[4];
+    for (int i = 0; i < 4; ++i) scale[i] = g.px_scale[i], bias[i] = g.px_bias[i];
+    const float dscale = g.depth_scale, dbias = g.depth_bias;
+    const int32_t shift = g.index_shift, offset = g.index_offset;
+    g.pack_align = 4, g.pack_row_len = g.pack_skip_px = g.pack_skip_rows = 0;
+    for (int i = 0; i < 4; ++i) g.px_scale[i] = 1.0f, g.px_bias[i] = 0.0f;
+    g.depth_scale = 1.0f, g.depth_bias = 0.0f, g.index_shift = g.index_offset = 0;
+    glReadPixels(x, y, w, h, format, dtype, buf.data());
+    g.pack_align = pack[0], g.pack_row_len = pack[1], g.pack_skip_px = pack[2], g.pack_skip_rows = pack[3];
+    for (int i = 0; i < 4; ++i) g.px_scale[i] = scale[i], g.px_bias[i] = bias[i];
+    g.depth_scale = dscale, g.depth_bias = dbias, g.index_shift = shift, g.index_offset = offset;
+    pixels_draw(w, h, format, dtype, buf.data(), false);
+}
+
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
                   GLenum format, GLenum type, GLvoid* pixels) {
     GlContext& g = ctx();
@@ -4028,6 +4068,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glBitmap),
         GL_PROC(glDrawPixels),
         GL_PROC(glCopyPixels),
+        GL_PROC(glPixelZoom),
         GL_PROC(glCopyTexImage2D),
         GL_PROC(glGetTexLevelParameteriv),
         GL_PROC(glPixelStoref),
