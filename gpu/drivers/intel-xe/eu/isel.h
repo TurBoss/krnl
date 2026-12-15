@@ -111,6 +111,7 @@ private:
     Opnd input(uint32_t idx, uint32_t comp);
     Opnd pulled_comp(const gpu::shader::Src& s, uint32_t comp);
     void tex(const gpu::shader::Inst& in);
+    void cube_coord(Opnd c[3]);
     void kill(const gpu::shader::Inst& in);
     void send(uint8_t sfid, uint32_t desc, uint32_t ex_desc, bool eot, bool sendc = false);
     void msg_mov(uint32_t k, Opnd v);

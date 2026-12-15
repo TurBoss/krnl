@@ -400,6 +400,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   take adjacent VUE slots, `INPUTATTR_FACING`) and smooth lines are 3D state, not shader variants.
 - **Edge flags** (`kPipeSetEdgeFlags`): vertex buffer 30 and a last vertex element with `EdgeFlagEnable`.
   The vertex fetcher consumes the flag, so shaders do not change.
+- **Cube maps:** the compiler scales the direction so that its largest component is 1 (`Isel::cube_coord`), as Mesa
+  does for every generation.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array
@@ -560,6 +562,8 @@ First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware 
   - DBUF slices can need longer than 10 us to report their power state; the driver polls for up to 200 us.
   - The 32x16 bit integer multiply halves need a scalar region when the operand is a uniform.
   - Colour and depth / stencil views of one Y-tiled surface share the tile layout (depth copies and clears).
+  - Cube directions with a largest component other than 1 select a level of detail that is too low where a pixel
+    quad reaches beyond the edge of a face.
 
 ## Hardware bring-up checklist
 
