@@ -619,6 +619,25 @@ extern "C" int main(int argc, char** argv) {
                 glDeleteProgram(p);
                 glDeleteTextures(1, &t);
                 probe_patch("glsl_tex_sample", 636, 366, 200, 100, 100);
+
+                // 8x8 texels: a narrow row pitch drivers may leave to the software pipeline
+                glGenTextures(1, &t);
+                glBindTexture(GL_TEXTURE_2D, t);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                for (int i = 0; i < 8 * 8; ++i) {
+                    px[i * 4 + 0] = 40; px[i * 4 + 1] = 200; px[i * 4 + 2] = 120; px[i * 4 + 3] = 255;
+                }
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                p = make_prog(vs_s, fs_s);
+                glUseProgram(p);
+                loc = glGetUniformLocation(p, "u_tex");
+                if (loc >= 0) glUniform1i(loc, 0);
+                draw_quad(600, 320, 680, 420);
+                glUseProgram(0);
+                glDeleteProgram(p);
+                glDeleteTextures(1, &t);
+                probe_patch("glsl_tex_narrow", 636, 366, 40, 100, 120);
             }
 
             // 26d. GLSL discard + varying UV
