@@ -438,7 +438,10 @@ void glint::bitmap_exec(uint32_t w, uint32_t h, const float* om, const uint8_t* 
         gpu::Vec<uint32_t> img;
         if (!img.resize(size_t{w} * h)) return set_err(GL_OUT_OF_MEMORY);
         for (size_t i = 0; i < size_t{w} * h; ++i) img[i] = bits[i] ? 0xff000000u : 0u;
-        const float x0 = gpu::fmath::floor(g.raster_pos[0] - om[0]), y0 = gpu::fmath::floor(g.raster_pos[1] - om[1]);
+        // floor(raster - origin) (section 3.7); the epsilon absorbs transform rounding of integral positions
+        constexpr float kEps = 1.0f / 1024.0f;
+        const float x0 = gpu::fmath::floor(g.raster_pos[0] + kEps - om[0]);
+        const float y0 = gpu::fmath::floor(g.raster_pos[1] + kEps - om[1]);
         if (!glsl_draw_image(PixDraw::kBitmap, img.data(), w, h, x0, y0, x0 + w, y0 + h))
             return set_err(GL_OUT_OF_MEMORY);
     }
