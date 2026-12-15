@@ -754,11 +754,86 @@ void   glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params);
 #define GL_FRAMEBUFFER_COMPLETE               0x8CD5
 #define GL_FRAMEBUFFER_COMPLETE_EXT           0x8CD5
 #define GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT  0x8CD6
+// GL_ARB_framebuffer_object, GL_EXT_framebuffer_blit, GL_EXT_packed_depth_stencil
+#define GL_INVALID_FRAMEBUFFER_OPERATION      0x0506
+#define GL_FRAMEBUFFER_DEFAULT                0x8218
+#define GL_FRAMEBUFFER_UNDEFINED              0x8219
+#define GL_DEPTH_STENCIL_ATTACHMENT           0x821A
+#define GL_DEPTH_STENCIL                      0x84F9
+#define GL_UNSIGNED_INT_24_8                  0x84FA
+#define GL_DEPTH24_STENCIL8                   0x88F0
+#define GL_TEXTURE_STENCIL_SIZE               0x88F1
+#define GL_DRAW_FRAMEBUFFER_BINDING           0x8CA6
+#define GL_RENDERBUFFER_BINDING               0x8CA7
+#define GL_READ_FRAMEBUFFER                   0x8CA8
+#define GL_DRAW_FRAMEBUFFER                   0x8CA9
+#define GL_READ_FRAMEBUFFER_BINDING           0x8CAA
+#define GL_RENDERBUFFER_SAMPLES               0x8CAB
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8CD0
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8CD1
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL 0x8CD2
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE 0x8CD3
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER 0x8CD4
+#define GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING 0x8210
+#define GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE 0x8211
+#define GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE    0x8212
+#define GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE  0x8213
+#define GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE   0x8214
+#define GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE  0x8215
+#define GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE  0x8216
+#define GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE 0x8217
+#define GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT 0x8CD7
+#define GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS_EXT 0x8CD9
+#define GL_FRAMEBUFFER_INCOMPLETE_FORMATS_EXT 0x8CDA
+#define GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER 0x8CDB
+#define GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER 0x8CDC
+#define GL_FRAMEBUFFER_UNSUPPORTED            0x8CDD
+#define GL_MAX_COLOR_ATTACHMENTS              0x8CDF
+#define GL_COLOR_ATTACHMENT1                  0x8CE1
+#define GL_COLOR_ATTACHMENT15                 0x8CEF
+#define GL_DEPTH_ATTACHMENT                   0x8D00
+#define GL_STENCIL_ATTACHMENT                 0x8D20
+#define GL_RENDERBUFFER                       0x8D41
+#define GL_RENDERBUFFER_WIDTH                 0x8D42
+#define GL_RENDERBUFFER_HEIGHT                0x8D43
+#define GL_RENDERBUFFER_INTERNAL_FORMAT       0x8D44
+#define GL_STENCIL_INDEX1                     0x8D46
+#define GL_STENCIL_INDEX4                     0x8D47
+#define GL_STENCIL_INDEX8                     0x8D48
+#define GL_STENCIL_INDEX16                    0x8D49
+#define GL_RENDERBUFFER_RED_SIZE              0x8D50
+#define GL_RENDERBUFFER_GREEN_SIZE            0x8D51
+#define GL_RENDERBUFFER_BLUE_SIZE             0x8D52
+#define GL_RENDERBUFFER_ALPHA_SIZE            0x8D53
+#define GL_RENDERBUFFER_DEPTH_SIZE            0x8D54
+#define GL_RENDERBUFFER_STENCIL_SIZE          0x8D55
+#define GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE 0x8D56
+#define GL_MAX_SAMPLES                        0x8D57
+#define GL_MAX_RENDERBUFFER_SIZE              0x84E8
+#define GL_UNSIGNED_NORMALIZED                0x8C17
 void   glGenFramebuffers(GLsizei n, GLuint* framebuffers);
 void   glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers);
 void   glBindFramebuffer(GLenum target, GLuint framebuffer);
+GLboolean glIsFramebuffer(GLuint framebuffer);
+void   glFramebufferTexture1D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
 void   glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
+void   glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level,
+                              GLint zoffset);
+void   glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer);
+void   glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget, GLuint renderbuffer);
+void   glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint* params);
 GLenum glCheckFramebufferStatus(GLenum target);
+void   glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1,
+                         GLbitfield mask, GLenum filter);
+void   glGenRenderbuffers(GLsizei n, GLuint* renderbuffers);
+void   glDeleteRenderbuffers(GLsizei n, const GLuint* renderbuffers);
+void   glBindRenderbuffer(GLenum target, GLuint renderbuffer);
+GLboolean glIsRenderbuffer(GLuint renderbuffer);
+void   glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
+void   glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width,
+                                        GLsizei height);
+void   glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint* params);
+void   glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoid* pixels);
 
 #ifndef GL_MAX_VIEWPORT_DIMS
 #define GL_MAX_VIEWPORT_DIMS                  0x0D3Au

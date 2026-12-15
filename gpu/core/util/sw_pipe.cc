@@ -1440,6 +1440,111 @@ bool sw_pipe_blit(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, c
     return true;
 }
 
+namespace {
+
+// Source coordinate of destination pixel centre p along one axis of a blit (doubles keep INT_MAX edges exact).
+struct BlitAxis {
+    double d0, scale, s0;
+    BlitAxis(int32_t dst0, int32_t dst1, int32_t src0, int32_t src1)
+        : d0(dst0), scale(double(int64_t{src1} - src0) / double(int64_t{dst1} - dst0)), s0(src0) {}
+    double at(int32_t p) const { return s0 + (p + 0.5 - d0) * scale; }
+};
+
+int64_t floor_i64(double v) {
+    const int64_t i = static_cast<int64_t>(v);
+    return static_cast<double>(i) > v ? i - 1 : i;
+}
+
+// Destination pixel range covered by an edge pair, clipped to [lo, hi).
+bool blit_span(int32_t a, int32_t b, uint32_t lo, uint32_t n, int32_t dim, int32_t& p0, int32_t& p1) {
+    int64_t x0 = a < b ? a : b, x1 = a < b ? b : a;
+    if (x0 < lo) x0 = lo;
+    if (x1 > int64_t{lo} + n) x1 = int64_t{lo} + n;
+    if (x0 < 0) x0 = 0;
+    if (x1 > dim) x1 = dim;
+    p0 = static_cast<int32_t>(x0), p1 = static_cast<int32_t>(x1);
+    return x0 < x1;
+}
+
+} // namespace
+
+bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, const pipe::Surface& src,
+                         const pipe::Blit& b) {
+    const uint32_t dbpp = pipe::fmt_info(dst.fmt).bytes, sbpp = pipe::fmt_info(src.fmt).bytes;
+    const bool color = b.mask & abi::kPipeBlitColor;
+    const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
+    int32_t dw, dh, sw, sh;
+    if (color == zs || !surface_extent(dst, vram_size, dbpp, dw, dh) || !surface_extent(src, vram_size, sbpp, sw, sh))
+        return false;
+    if (zs && (dst.fmt != src.fmt || b.filter != abi::PipeFilter::kNearest)) return false;
+    if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return true;
+    int32_t x0, x1, y0, y1;
+    if (!blit_span(b.dst[0], b.dst[2], b.clip.x, b.clip.w, dw, x0, x1) ||
+        !blit_span(b.dst[1], b.dst[3], b.clip.y, b.clip.h, dh, y0, y1))
+        return true;
+    const BlitAxis ax(b.dst[0], b.dst[2], b.src[0], b.src[2]), ay(b.dst[1], b.dst[3], b.src[1], b.src[3]);
+    uint8_t* const db = mem_at(vram, dst.mem.vram);
+    const uint8_t* const sb = mem_at(static_cast<const uint8_t*>(vram), src.mem.vram);
+    const bool scaled = int64_t{b.dst[2]} - b.dst[0] != int64_t{b.src[2]} - b.src[0] &&
+                        int64_t{b.dst[2]} - b.dst[0] != int64_t{b.src[0]} - b.src[2];
+    const bool scaled_y = int64_t{b.dst[3]} - b.dst[1] != int64_t{b.src[3]} - b.src[1] &&
+                          int64_t{b.dst[3]} - b.dst[1] != int64_t{b.src[1]} - b.src[3];
+    const bool linear = color && b.filter == abi::PipeFilter::kLinear && (scaled || scaled_y);
+    const UnpackFn unpack = color ? unpack_fn(src.fmt) : nullptr;
+    float probe[4] = {};
+    uint8_t tmp[16];
+    const bool raw = dst.fmt == src.fmt && !linear;
+    if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
+    // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
+    uint32_t keep = 0;
+    if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint) {
+        if (!(b.mask & abi::kPipeBlitDepth)) keep |= 0xffffffu;
+        if (!(b.mask & abi::kPipeBlitStencil)) keep |= 0xff000000u;
+    } else if (zs && !(b.mask & abi::kPipeBlitDepth)) {
+        return true;
+    }
+    auto texel = [&](int64_t x, int64_t y, float o[4]) {
+        x = x < 0 ? 0 : (x >= sw ? sw - 1 : x), y = y < 0 ? 0 : (y >= sh ? sh - 1 : y);
+        unpack(sb + uint64_t(y) * src.pitch + uint64_t(x) * sbpp, o);
+    };
+    for (int32_t y = y0; y < y1; ++y) {
+        const double fy = ay.at(y);
+        const int64_t sy = floor_i64(fy);
+        if (sy < 0 || sy >= sh) continue;
+        uint8_t* row = db + uint64_t(y) * dst.pitch;
+        for (int32_t x = x0; x < x1; ++x) {
+            const double fx = ax.at(x);
+            const int64_t sx = floor_i64(fx);
+            if (sx < 0 || sx >= sw) continue;
+            uint8_t* d = row + uint64_t(x) * dbpp;
+            const uint8_t* s = sb + uint64_t(sy) * src.pitch + uint64_t(sx) * sbpp;
+            if (keep) {
+                st32(d, (ld32(d) & keep) | (ld32(s) & ~keep));
+            } else if (raw) {
+                __builtin_memcpy(d, s, dbpp);
+            } else {
+                float c[4];
+                if (linear) {
+                    const double ux = fx - 0.5, uy = fy - 0.5;
+                    const int64_t lx = floor_i64(ux), ly = floor_i64(uy);
+                    const float fax = static_cast<float>(ux - static_cast<double>(lx));
+                    const float fay = static_cast<float>(uy - static_cast<double>(ly));
+                    float t00[4], t10[4], t01[4], t11[4];
+                    texel(lx, ly, t00), texel(lx + 1, ly, t10), texel(lx, ly + 1, t01), texel(lx + 1, ly + 1, t11);
+                    for (int k = 0; k < 4; ++k) {
+                        const float top = t00[k] + (t10[k] - t00[k]) * fax, bot = t01[k] + (t11[k] - t01[k]) * fax;
+                        c[k] = top + (bot - top) * fay;
+                    }
+                } else {
+                    unpack(s, c);
+                }
+                pack_any(dst.fmt, c, d);
+            }
+        }
+    }
+    return true;
+}
+
 bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Clear& clear) {
     const bool nomask = clear.mask & abi::kPipeClearNoMasks;
     if (clear.mask & abi::kPipeClearColor) {

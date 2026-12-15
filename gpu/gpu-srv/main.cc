@@ -746,6 +746,19 @@ uint32_t tex_read(const SurfaceView& t, uint32_t off, uint32_t idx) {
                         : abi::le32_to_cpu(reinterpret_cast<const volatile uint32_t*>(b)[idx]);
 }
 
+// ARGB texel as a fixed-function texture of a GL base format stores it (kTexCopyBase*); alpha textures keep white.
+uint32_t texel_to_base(uint32_t argb, uint32_t base) {
+    const uint32_t a = argb & 0xff000000u, r = (argb >> 16) & 0xffu, rrr = r << 16 | r << 8 | r;
+    switch (base) {
+    case abi::kTexCopyBaseRgb:      return argb | 0xff000000u;
+    case abi::kTexCopyBaseLum:      return 0xff000000u | rrr;
+    case abi::kTexCopyBaseLumAlpha: return a | rrr;
+    case abi::kTexCopyBaseAlpha:    return a | 0xffffffu;
+    case abi::kTexCopyBaseInt:      return r << 24 | rrr;
+    default:                        return argb;
+    }
+}
+
 void tex_store(const SurfaceView& t, uint32_t off, uint32_t idx, uint32_t argb) {
     auto* b = reinterpret_cast<volatile uint8_t*>(t.pixels) + off;
     if (t.bpp == 16u) reinterpret_cast<volatile uint16_t*>(b)[idx] = static_cast<uint16_t>(texel_from_argb(argb, t.tex_fmt));
@@ -1230,6 +1243,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView tex{}, src{};
             const uint32_t lvl = arg(2), dx = arg(3), dy = arg(4), sx = arg(6), sy = arg(7), w = arg(8), h = arg(9);
             const bool flip = (arg(10) & abi::kTexCopyFlipY) != 0u;
+            const uint32_t base = (arg(10) & abi::kTexCopyBaseMask) >> abi::kTexCopyBaseShift;
             uint32_t to, lw, lh, tp;
             if (!resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) ||
                 !resolve_surface(dev, arg(5), &src, cctx.client_pid, cctx.client_uid) ||
@@ -1239,7 +1253,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 sy > src.height || h > src.height - sy) {
                 return abi::kErrInval;
             }
-            const bool hw = tex.is_vram && src.is_vram && dev->hw_tex_copy &&
+            const bool hw = base == abi::kTexCopyBaseRgba && tex.is_vram && src.is_vram && dev->hw_tex_copy &&
                             dev->hw_tex_copy(dev, tex.vram_off + to, tp, lh, tex.tex_fmt, dx, dy, src.vram_off,
                                              src.stride, src.height, sx, sy, w, h, flip);
             if (!hw) {
@@ -1247,7 +1261,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 for (uint32_t r = 0; r < h; ++r) {
                     const volatile uint32_t* srow = src.pixels + uint64_t{sy + (flip ? h - 1u - r : r)} * src.stride + sx;
                     for (uint32_t c = 0; c < w; ++c)
-                        tex_store(tex, to, (dy + r) * tp + dx + c, abi::le32_to_cpu(srow[c]));
+                        tex_store(tex, to, (dy + r) * tp + dx + c, texel_to_base(abi::le32_to_cpu(srow[c]), base));
                 }
             }
         } else if (op == abi::GpuCmdOp::kTexGenMips && words >= 2u) {

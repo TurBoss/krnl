@@ -21,8 +21,14 @@ bool blit(uint8_t* base, uint64_t size, const gpu::pipe::Surface& dst, const gpu
     return gpu::sw::sw_pipe_blit(base, size, dst, dr, src, sr, filter);
 }
 
+bool blit_region(uint8_t* base, uint64_t size, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src,
+                 const gpu::pipe::Blit& b) {
+    return gpu::sw::sw_pipe_blit_region(base, size, dst, src, b);
+}
+
 } // namespace
 
-constinit const SwBackend g_sw_backend{gpu::sw::sw_pipe_caps, shader_create, shader_destroy, draw, clear, blit};
+constinit const SwBackend g_sw_backend{gpu::sw::sw_pipe_caps, shader_create, shader_destroy, draw, clear, blit,
+                                       blit_region};
 
 } // namespace gpusrv
