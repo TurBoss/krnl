@@ -215,6 +215,7 @@ struct Parser {
     uint32_t postfix();
     uint32_t primary();
     void call_args(Vec<uint32_t>& args);
+    static constexpr int32_t kBadInt = -0x7fffffff - 1; // const_int() result after a reported error
     int32_t const_int(const char* what);
 
     bool type_start(size_t k = 0) const;
@@ -979,12 +980,12 @@ uint32_t Parser::primary() {
 int32_t Parser::const_int(const char* what) {
     const Token at = cur();
     const uint32_t n = conditional();
-    if (erroneous(n)) return -1;
+    if (erroneous(n)) return kBadInt;
     if (!is_const(n) || ty(n) != mk(Base::kInt)) {
         Str m;
         m << what << " must be a constant integer expression";
         error(at, m.c_str());
-        return -1;
+        return kBadInt;
     }
     return static_cast<int32_t>(cval(n));
 }
@@ -1047,7 +1048,7 @@ Type Parser::array_suffix(Type t) {
         return err_type();
     }
     if (n <= 0) {
-        if (n == 0) error(at, "array size must be greater than zero");
+        if (n != kBadInt) error(at, "array size must be greater than zero");
         return err_type();
     }
     t.array = n;
@@ -1070,6 +1071,10 @@ Type Parser::struct_spec() {
         bool prec = false;
         if (qual_start()) error(cur(), "qualifiers are not allowed on structure members");
         const Token mt = cur();
+        size_t k = 0;
+        while (la(k).kind == T::kLowp || la(k).kind == T::kMediump || la(k).kind == T::kHighp) ++k;
+        // GLSL 1.10/1.20 section 4.1.8: embedded structure definitions are not supported
+        if (la(k).kind == T::kStruct) error(la(k), "embedded structure definitions are not allowed");
         const Type base = parse_type(prec, true);
         if (base.base == Base::kVoid) error(mt, "structure member cannot be void");
         do {
