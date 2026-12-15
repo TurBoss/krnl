@@ -1088,6 +1088,69 @@ extern "C" int main(int argc, char** argv) {
         }
     }
 
+    // 4f. Occlusion queries: exact sample counts, unaffected by clears and texture uploads inside the query
+    {
+        GLint bits = 0;
+        glGetQueryiv(GL_SAMPLES_PASSED, GL_QUERY_COUNTER_BITS, &bits);
+        GLuint q = 0, tex = 0;
+        glGenQueries(1, &q);
+        auto check = [&](const char* name, GLuint expect) {
+            GLuint got = ~0u;
+            glEndQuery(GL_SAMPLES_PASSED);
+            glGetQueryObjectuiv(q, GL_QUERY_RESULT, &got);
+            const bool ok = got == expect;
+            ok ? ++g_pass : ++g_fail;
+            printf("[%s] %-24s samples=%u exp=%u\n", ok ? "PASS" : "FAIL", name, got, expect);
+        };
+        if (bits > 0) {
+            set_ortho_2d();
+            reset_state();
+            glBeginQuery(GL_SAMPLES_PASSED, q);
+            check("query_empty", 0u);
+
+            glBeginQuery(GL_SAMPLES_PASSED, q);
+            draw_quad(20, 20, 60, 50);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            draw_quad(100, 20, 110, 30);
+            check("query_clear_between", 40u * 30u + 100u);
+
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(30, 30, 10, 10);
+            glBeginQuery(GL_SAMPLES_PASSED, q);
+            draw_quad(20, 20, 60, 50);
+            glClear(GL_COLOR_BUFFER_BIT);
+            check("query_scissor", 100u);
+            glDisable(GL_SCISSOR_TEST);
+
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LESS);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            draw_quad(20, 20, 60, 50, 0.5f);
+            glBeginQuery(GL_SAMPLES_PASSED, q);
+            draw_quad(20, 20, 60, 50, 0.0f);
+            draw_quad(40, 20, 80, 50, 0.0f);
+            check("query_depth", 20u * 30u); // z 0.5 is in front of 0
+            glDisable(GL_DEPTH_TEST);
+
+            static uint8_t texels[16 * 16 * 4];
+            memset(texels, 255, sizeof(texels));
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glEnable(GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+            glBeginQuery(GL_SAMPLES_PASSED, q);
+            for (int l = 0, s = 16; s; ++l, s /= 2)
+                glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+            draw_quad(20, 20, 36, 36);
+            check("query_texture_upload", 256u);
+            glDisable(GL_TEXTURE_2D);
+            glDeleteTextures(1, &tex);
+        } else {
+            printf("[glsuite] occlusion queries not counted here, skipped\n");
+        }
+        glDeleteQueries(1, &q);
+    }
+
     glSwapBuffers(false);
     printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
