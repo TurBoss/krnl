@@ -126,6 +126,20 @@ void gr_poll_errors(Device& d) {
             d.log("gr: m2mf 804/808 ", m.rd(0x406804), " ", m.rd(0x406808));
             d.log("gr: m2mf 80c/810 ", m.rd(0x40680c), " ", m.rd(0x406810));
         }
+        // TEXTURE (bit 6): per-TP status 0x408900 + tp * 0x1000 before NVA0, 0x408600 + tp * 0x800 after;
+        // bits FAULT 2, STORAGE_TYPE_MISMATCH 4, LINEAR_MISMATCH 8, WRONG_MEMTYPE 0x20 (nv50_tex_traps)
+        if (units & 0x040) {
+            const uint32_t tps = m.rd(0x001540);
+            for (uint32_t i = 0; i < 16; ++i) {
+                if (!(tps & 1u << i)) continue;
+                const uint32_t at = d.chip->chipset < 0xa0 ? 0x408900 + (i << 12) : 0x408600 + (i << 11);
+                const uint32_t st = m.rd(at) & 0x7fffffff;
+                if (!st) continue;
+                d.log("gr: texture trap tp ", i, " status ", st);
+                d.log("gr: texture +4/+8 ", m.rd(at + 4), " ", m.rd(at + 8));
+                d.log("gr: texture +c/+10 ", m.rd(at + 12), " ", m.rd(at + 16));
+            }
+        }
     }
     m.wr(0x400100, stat);
     m.wr(0x400500, 0x00010001);
