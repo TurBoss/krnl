@@ -662,7 +662,7 @@ bool px_valid(GLenum format, GLenum type);
 GLenum px_error(GLenum format, GLenum type);
 size_t px_bytes(GLenum format, GLenum type);
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
-void px_pack(GLenum format, GLenum type, const float v[4], void* dst);
+void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false);
 GLenum base_internal_format(GLint internalformat);
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
 uint32_t px_index(GLenum type, const void* src);

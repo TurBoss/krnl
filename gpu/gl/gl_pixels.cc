@@ -189,7 +189,8 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
 }
 
 // Packs one framebuffer pixel (section 4.3.2): RGBA colour, depth in v[0], or the stencil index in v[0].
-void px_pack(GLenum format, GLenum type, const float v[4], void* dst) {
+// Texture images (glGetTexImage) take luminance from R alone (table 6.1).
+void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image) {
     auto* p = static_cast<uint8_t*>(dst);
     const GlContext& g = ctx();
     if (format == GL_STENCIL_INDEX) {
@@ -206,7 +207,7 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst) {
     } else {
         float x[4];
         for (int i = 0; i < 4; ++i) x[i] = clamp01(v[i] * g.px_scale[i] + g.px_bias[i]);
-        const float l = clamp01(x[0] + x[1] + x[2]); // luminance from RGB (Mesa _mesa_pack_rgba_span_float)
+        const float l = tex_image ? x[0] : clamp01(x[0] + x[1] + x[2]); // ReadPixels sums RGB
         switch (format) {
         case GL_RED:   c[0] = x[0]; break;
         case GL_GREEN: c[0] = x[1]; break;
