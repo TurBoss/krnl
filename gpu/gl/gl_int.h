@@ -103,14 +103,26 @@ struct GlQuery {
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
-enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCount };
+enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtCount };
 inline uint32_t tex_tgt(GLenum target) {
-    return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D : kTgtCount;
+    return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D
+         : target == GL_TEXTURE_CUBE_MAP ? kTgtCube : kTgtCount;
+}
+inline GLenum tgt_enum(uint32_t k) {
+    constexpr GLenum e[kTgtCount] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP};
+    return e[k];
 }
 
 inline uint32_t proxy_tgt(GLenum target) {
     return target == GL_PROXY_TEXTURE_1D ? kTgt1D : target == GL_PROXY_TEXTURE_2D ? kTgt2D
-         : target == GL_PROXY_TEXTURE_3D ? kTgt3D : kTgtCount;
+         : target == GL_PROXY_TEXTURE_3D ? kTgt3D : target == GL_PROXY_TEXTURE_CUBE_MAP ? kTgtCube : kTgtCount;
+}
+
+// Cube map face 0..5 of a GL_TEXTURE_CUBE_MAP_POSITIVE_X.. image target, 6 for other enums
+constexpr uint32_t kCubeFaces = 6;
+inline uint32_t cube_face(GLenum target) {
+    const uint32_t f = target - GL_TEXTURE_CUBE_MAP_POSITIVE_X;
+    return f < kCubeFaces ? f : kCubeFaces;
 }
 
 // Last image specified on a proxy target, all zero when it did not fit (GL 2.1 section 3.8.1)
@@ -139,6 +151,8 @@ struct GlTexture {
     bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
     uint32_t gen;        // content generation, render targets reload when it changes
     uint32_t serial;     // unique per texture object, keys its separately stored mip images
+    uint32_t face_defined[6]; // cube maps: bit per level defined on the face
+    GLenum   face_ifmt[6];    // cube maps: internal format of each face's level 0
 };
 constexpr uint8_t kPipeStaleBase = 1u << 0;
 constexpr uint8_t kPipeStaleMips = 1u << 1;
@@ -553,6 +567,22 @@ inline void init_tex(GlTexture& t) {
     t.min_lod = -1000.0f, t.max_lod = 1000.0f, t.priority = 1.0f;
     t.max_level = 1000;
 }
+// Levels defined on one image: a face of a cube map, else the texture
+inline uint32_t tex_levels(const GlTexture& t, uint32_t face) {
+    return t.target != GL_TEXTURE_CUBE_MAP ? t.pipe_defined : face < kCubeFaces ? t.face_defined[face] : 0u;
+}
+// A cube map level counts as defined once all six faces have it, all with one internal format
+// (cube completeness, GL 2.1 section 3.8.10)
+inline void cube_update(GlTexture& t) {
+    uint32_t m = ~0u;
+    for (uint32_t f = 0; f < kCubeFaces; ++f) m &= t.face_ifmt[f] == t.face_ifmt[0] ? t.face_defined[f] : 0u;
+    t.pipe_defined = m;
+}
+inline void tex_mark_defined(GlTexture& t, uint32_t face, uint32_t level) {
+    if (t.target != GL_TEXTURE_CUBE_MAP) return void(t.pipe_defined |= 1u << level);
+    if (face < kCubeFaces) t.face_defined[face] |= 1u << level;
+    cube_update(t);
+}
 inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
     if (id == 0u) return nullptr;
     if (id >= kDefTex) {
@@ -560,7 +590,7 @@ inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
         GlTexture& t = g.def_tex[id - kDefTex];
         if (!t.allocated) {
             init_tex(t);
-            t.target = id == kDefTex + kTgt1D ? GL_TEXTURE_1D : id == kDefTex + kTgt3D ? GL_TEXTURE_3D : GL_TEXTURE_2D;
+            t.target = tgt_enum(id - kDefTex);
         }
         return &t;
     }

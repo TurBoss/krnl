@@ -1563,8 +1563,7 @@ constexpr GLenum kMiscCaps[] = {
     GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
     GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE,
 };
-constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q,
-                                GL_TEXTURE_CUBE_MAP};
+constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
 static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
 
 // Bit of a stored-only cap in misc_caps (evaluator maps follow the list) or per-unit gen_en, -1 if neither
@@ -1576,7 +1575,7 @@ int misc_cap_bit(GLenum cap, bool& unit) {
     if (cap >= GL_MAP1_COLOR_4 && cap <= GL_MAP1_VERTEX_4) return n + static_cast<int>(cap - GL_MAP1_COLOR_4);
     if (cap >= GL_MAP2_COLOR_4 && cap <= GL_MAP2_VERTEX_4) return n + 9 + static_cast<int>(cap - GL_MAP2_COLOR_4);
     unit = true;
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 4; ++i)
         if (kUnitCaps[i] == cap) return i;
     return -1;
 }
@@ -2011,6 +2010,14 @@ uint32_t max_tex_3d_size() {
     return c < max_tex_size() ? c : max_tex_size();
 }
 
+// Cube maps as well, where the pipe samples them
+uint32_t max_cube_size() {
+    const GlContext& g = ctx();
+    if (!g.glsl || !(g.pipe_caps.features & abi::kPipeFeatTexCube)) return 0u;
+    const uint32_t c = g.pipe_caps.max_cube_size;
+    return c && c < max_tex_size() ? c : max_tex_size();
+}
+
 const GLubyte* glGetString(GLenum name) {
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
@@ -2222,11 +2229,15 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.bound_vbo);
     } else if (pname == GL_ELEMENT_ARRAY_BUFFER_BINDING) {
         params[0] = static_cast<GLint>(g.bound_ibo);
-    } else if (pname == GL_TEXTURE_BINDING_1D || pname == GL_TEXTURE_BINDING_2D || pname == GL_TEXTURE_BINDING_3D) {
-        const uint32_t k = pname == GL_TEXTURE_BINDING_1D ? kTgt1D : pname == GL_TEXTURE_BINDING_2D ? kTgt2D : kTgt3D;
+    } else if (pname == GL_TEXTURE_BINDING_1D || pname == GL_TEXTURE_BINDING_2D || pname == GL_TEXTURE_BINDING_3D ||
+               pname == GL_TEXTURE_BINDING_CUBE_MAP) {
+        const uint32_t k = pname == GL_TEXTURE_BINDING_1D ? kTgt1D : pname == GL_TEXTURE_BINDING_2D ? kTgt2D
+                         : pname == GL_TEXTURE_BINDING_3D ? kTgt3D : kTgtCube;
         params[0] = static_cast<GLint>(tex_user_name(g.tex_units[g.active_tex_unit].bound[k]));
     } else if (pname == GL_MAX_3D_TEXTURE_SIZE) {
         params[0] = static_cast<GLint>(max_tex_3d_size());
+    } else if (pname == GL_MAX_CUBE_MAP_TEXTURE_SIZE) {
+        params[0] = static_cast<GLint>(max_cube_size());
     } else if (pname == GL_UNPACK_IMAGE_HEIGHT) {
         params[0] = static_cast<GLint>(g.unpack_img_height);
     } else if (pname == GL_UNPACK_SKIP_IMAGES) {
@@ -2528,9 +2539,16 @@ void glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params) {
 }
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                       GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
-    if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
+    if (target != GL_TEXTURE_2D && cube_face(target) == kCubeFaces) return set_err(GL_INVALID_ENUM);
     if (internalformat >= 1u && internalformat <= 4u) return set_err(GL_INVALID_ENUM); // GL 1.1 section 3.8
     if (border == 1) x += 1, y += 1, width -= 2, height -= 2, border = 0; // stripped as in tex_image_12
+    if (target != GL_TEXTURE_2D) {
+        const GLenum prev = ctx().last_error;
+        glTexImage2D(target, level, static_cast<GLint>(internalformat), width, height, border, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+        if (ctx().last_error == prev) glCopyTexSubImage2D(target, level, 0, 0, x, y, width, height);
+        return;
+    }
     tex_image_12(target, level, static_cast<GLint>(internalformat), width, height, border, GL_RGBA, GL_UNSIGNED_BYTE,
                  nullptr);
     copy_tex_sub_12(target, level, 0, 0, x, y, width, height);
@@ -2551,8 +2569,10 @@ void glCopyTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLint x, GLi
 // Level parameters (GL 2.1 table 6.17) of the texture bound to target; undefined levels report zero.
 void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* params) {
     if (!params) return;
-    const uint32_t pk = proxy_tgt(target), k = pk < kTgtCount ? pk : tex_tgt(target);
-    if (k == kTgtCount) return set_err(GL_INVALID_ENUM);
+    // Cube maps have images per face, not on GL_TEXTURE_CUBE_MAP
+    const uint32_t face = cube_face(target), pk = proxy_tgt(target);
+    const uint32_t k = pk < kTgtCount ? pk : face < kCubeFaces ? kTgtCube : tex_tgt(target);
+    if (k == kTgtCount || target == GL_TEXTURE_CUBE_MAP) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
     const GlContext& g = ctx();
     const uint32_t l = static_cast<uint32_t>(level);
@@ -2562,10 +2582,12 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         const GlProxy& p = g.proxy[pk];
         if (p.level == l && p.base != GL_NONE) w = p.width, h = p.height, d = p.depth, base = p.base, ifmt = p.ifmt;
     } else if (const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
-               t && t->width && (g.glsl && t->pipe_handle ? (t->pipe_defined >> l & 1u) != 0u : l == 0u && t->gem_handle)) {
+               t && t->width &&
+               (g.glsl && t->pipe_handle ? (tex_levels(*t, face) >> l & 1u) != 0u : l == 0u && t->gem_handle)) {
         auto dim = [&](uint32_t v) { return v >> l ? v >> l : 1u; };
         w = dim(t->width), h = dim(t->height), d = k == kTgt3D ? dim(t->depth) : 1u;
         base = t->base_fmt, ifmt = t->ifmt ? t->ifmt : 1;
+        if (face < kCubeFaces) ifmt = t->face_ifmt[face], base = base_internal_format(static_cast<GLint>(ifmt));
     }
     const bool rgb = base == GL_RGB || base == GL_RGBA;
     switch (pname) {
@@ -3363,20 +3385,24 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
     if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM), false;
     if (const GLenum e = px_error(format, type)) return set_err(e), false;
     const GLenum base = base_internal_format(internalformat);
-    const uint32_t max = k == kTgt3D ? max_tex_3d_size() : max_tex_size();
+    const uint32_t max = k == kTgt3D ? max_tex_3d_size() : k == kTgtCube ? max_cube_size() : max_tex_size();
     int32_t maxl = 0;
     while ((max >> maxl) > 1u) ++maxl;
+    // Cube map faces are square (GL 2.1 section 3.8.1); proxies of other sizes do not fit
+    if (k == kTgtCube && width != height && !proxy) return set_err(GL_INVALID_VALUE), false;
     if (base == GL_NONE || level < 0 || level > maxl || width < 0 || height < 0 || depth < 0 ||
         (border != 0 && border != 1) ||
         (border && (width < 2 || (k != kTgt1D && height < 2) || (k == kTgt3D && depth < 2))))
         return set_err(GL_INVALID_VALUE), false;
-    if ((base == GL_DEPTH_COMPONENT) != (format == GL_DEPTH_COMPONENT) || (k == kTgt3D && base == GL_DEPTH_COMPONENT))
+    if ((base == GL_DEPTH_COMPONENT) != (format == GL_DEPTH_COMPONENT) ||
+        ((k == kTgt3D || k == kTgtCube) && base == GL_DEPTH_COMPONENT))
         return set_err(GL_INVALID_OPERATION), false;
     const int64_t lim = max ? int64_t{max >> level} + 2 * border : 0;
     // Images above the texture memory budget are too large, like Mesa's max_texture_mb (gallium default 1024)
-    const uint64_t bytes = uint64_t(width) * uint64_t(height) * uint64_t(depth) * 4u; // pipe copies are 32-bit
+    const uint64_t faces = k == kTgtCube ? kCubeFaces : 1u;
+    const uint64_t bytes = uint64_t(width) * uint64_t(height) * uint64_t(depth) * 4u * faces; // pipe copies are 32-bit
     const bool sized = bytes <= uint64_t{kMaxTextureMbytes} << 20;
-    const bool fits = width <= lim && height <= lim && depth <= lim;
+    const bool fits = width <= lim && height <= lim && depth <= lim && (k != kTgtCube || width == height);
     if (proxy) {
         ctx().proxy[k] = fits && sized ? GlProxy{static_cast<uint32_t>(level), static_cast<uint32_t>(width),
                                         static_cast<uint32_t>(height), static_cast<uint32_t>(depth),
@@ -3526,10 +3552,72 @@ static GlTexture* tex3d_bound(GLenum target) {
     return t;
 }
 
+// Cube map faces live in the programmable pipeline's typed copy only, each face specified on its own.
+static GlTexture* cube_bound() {
+    GlContext& g = ctx();
+    GlTexture* t = ensure_tex(g, g.tex_units[g.active_tex_unit].bound[kTgtCube]);
+    if (!t) set_err(GL_OUT_OF_MEMORY);
+    return t;
+}
+
+static void tex_image_cube(uint32_t face, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                           GLint border, GLenum format, GLenum type, const void* pixels) {
+    if (!tex_image_args(kTgtCube, false, level, internalformat, width, height, 1, border, format, type)) return;
+    if (border) {
+        GLsizei d = 1;
+        StripBorder sb(kTgt2D, width, height, d);
+        return tex_image_cube(face, level, internalformat, width, height, 0, format, type, pixels);
+    }
+    GlTexture* tp = cube_bound();
+    if (!tp || !ctx().ready) return;
+    GlTexture& t = *tp;
+    flush_tris();
+    tex_resolve(t);
+    const uint32_t l = static_cast<uint32_t>(level), w = static_cast<uint32_t>(width);
+    if (l == 0) t.base_fmt = base_internal_format(internalformat), t.ifmt = t.face_ifmt[face] = internalformat;
+    t.face_defined[face] &= ~(1u << l);
+    if (w) glsl_tex_image(t, l, 0u, 0u, w, w, w, format, type, pixels, true, true, face, 1u);
+    cube_update(t);
+    if (l == 0 && pixels && t.auto_mips) tex_gen_mips(t);
+    ctx().state_dirty = true;
+    tex_changed(t);
+}
+
+// Bounds of a sub-image of (face, level) as glTexSubImage3D checks them; the texture on success.
+static GlTexture* cube_sub_args(uint32_t face, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                                GLsizei height) {
+    GlTexture* tp = cube_bound();
+    if (!tp) return nullptr;
+    if (level < 0 || level >= 32 || !(tp->face_defined[face] >> level & 1u)) return set_err(GL_INVALID_OPERATION), nullptr;
+    const uint32_t l = static_cast<uint32_t>(level);
+    const int64_t lw = tp->width >> l ? tp->width >> l : 1u;
+    if (xoffset < 0 || yoffset < 0 || width < 0 || height < 0 || int64_t{xoffset} + width > lw ||
+        int64_t{yoffset} + height > lw)
+        return set_err(GL_INVALID_VALUE), nullptr;
+    return tp;
+}
+
+static void tex_sub_image_cube(uint32_t face, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
+                               GLenum format, GLenum type, const void* pixels) {
+    if (const GLenum e = format == GL_STENCIL_INDEX ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
+    GlTexture* tp = cube_sub_args(face, level, xoffset, yoffset, width, height);
+    if (!tp || !pixels || !width || !height) return;
+    flush_tris();
+    tex_resolve(*tp);
+    glsl_tex_image(*tp, static_cast<uint32_t>(level), static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
+                   static_cast<uint32_t>(width), static_cast<uint32_t>(height), static_cast<uint32_t>(width), format,
+                   type, pixels, false, true, face, 1u);
+    if (level == 0 && tp->auto_mips) tex_gen_mips(*tp);
+    tex_changed(*tp);
+}
+
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const void* pixels) {
-    if (target == GL_PROXY_TEXTURE_2D)
-        return (void)tex_image_args(kTgt2D, true, level, internalformat, width, height, 1, border, format, type);
+    if (target == GL_PROXY_TEXTURE_2D || target == GL_PROXY_TEXTURE_CUBE_MAP)
+        return (void)tex_image_args(proxy_tgt(target), true, level, internalformat, width, height, 1, border, format,
+                                    type);
+    if (cube_face(target) < kCubeFaces)
+        return tex_image_cube(cube_face(target), level, internalformat, width, height, border, format, type, pixels);
     if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
     tex_image_12(target, level, internalformat, width, height, border, format, type, pixels);
 }
@@ -3544,6 +3632,8 @@ void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 
 void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
                      GLenum format, GLenum type, const void* pixels) {
+    if (cube_face(target) < kCubeFaces)
+        return tex_sub_image_cube(cube_face(target), level, xoffset, yoffset, width, height, format, type, pixels);
     if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
     tex_sub_image_12(target, level, xoffset, yoffset, width, height, format, type, pixels);
 }
@@ -3597,7 +3687,26 @@ void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, G
     tex_changed(t);
 }
 
-// Read framebuffer rectangle into slice zoffset of a 3D level, on the GPU like the 2D level-0 copy
+// Read framebuffer rectangle into (level, layer) of the typed copy: a 3D slice or a cube map face, on the GPU like
+// the 2D level-0 copy
+static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset, GLint yoffset, GLint x, GLint y,
+                         GLsizei width, GLsizei height) {
+    if (!fb_read_ok() || !width || !height) return;
+    GlContext& g = ctx();
+    const uint32_t col_bo = fb_read_color(g);
+    if (!col_bo) return set_err(GL_INVALID_OPERATION);
+    flush_tris();
+    const uint32_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u;
+    const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
+    const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
+    const int32_t s[4] = {x, fb_h - y, x + width, fb_h - (y + height)};
+    const uint32_t clip[4] = {0u, 0u, lw, lh};
+    glsl_blit(t.pipe_handle, l, col_bo, 0u, d, s, clip, abi::kPipeBlitColor, false, layer);
+    g.state_dirty = true;
+    tex_changed(t);
+}
+
+// Read framebuffer rectangle into slice zoffset of a 3D level
 void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y,
                          GLsizei width, GLsizei height) {
     GlTexture* tp = tex3d_bound(target);
@@ -3610,18 +3719,7 @@ void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffse
     if (xoffset < 0 || yoffset < 0 || zoffset < 0 || width < 0 || height < 0 || int64_t{xoffset} + width > lw ||
         int64_t{yoffset} + height > lh || zoffset >= ld)
         return set_err(GL_INVALID_VALUE);
-    if (!fb_read_ok() || !width || !height) return;
-    GlContext& g = ctx();
-    const uint32_t col_bo = fb_read_color(g);
-    if (!col_bo) return set_err(GL_INVALID_OPERATION);
-    flush_tris();
-    const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
-    const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
-    const int32_t s[4] = {x, fb_h - y, x + width, fb_h - (y + height)};
-    const uint32_t clip[4] = {0u, 0u, static_cast<uint32_t>(lw), static_cast<uint32_t>(lh)};
-    glsl_blit(t.pipe_handle, l, col_bo, 0u, d, s, clip, abi::kPipeBlitColor, false, static_cast<uint32_t>(zoffset));
-    g.state_dirty = true;
-    tex_changed(t);
+    copy_to_pipe(t, l, static_cast<uint32_t>(zoffset), xoffset, yoffset, x, y, width, height);
 }
 
 void glCompressedTexImage2D(GLenum /*target*/, GLint /*level*/, GLenum /*internalformat*/,
@@ -4478,6 +4576,12 @@ void glint::tex_gen_mips(GlTexture& t) {
         g.state_dirty = true;
         return;
     }
+    // Textures of the programmable pipeline only (cube maps) have no fixed-function BO
+    if (!t.gem_handle) {
+        if (g.glsl && t.pipe_handle && (t.pipe_defined & 1u)) glsl_tex_gen_mips(t);
+        g.state_dirty = true;
+        return;
+    }
     cs_reserve(8u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexGenMips, 2u));
     cs_push(t.gem_handle);
@@ -4488,10 +4592,21 @@ void glint::tex_gen_mips(GlTexture& t) {
 }
 
 void glGenerateMipmap(GLenum target) {
-    if (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D) { set_err(GL_INVALID_ENUM); return; }
+    if (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D && target != GL_TEXTURE_CUBE_MAP) {
+        set_err(GL_INVALID_ENUM);
+        return;
+    }
     GlContext& g = ctx();
     if (!g.ready) return;
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[tex_tgt(target)]);
+    // Cube maps: per face, from a cube complete base level (ARB_framebuffer_object)
+    if (target == GL_TEXTURE_CUBE_MAP) {
+        if (!tp || !(tp->pipe_defined & 1u)) return set_err(GL_INVALID_OPERATION);
+        flush_tris();
+        tex_resolve(*tp);
+        tex_gen_mips(*tp);
+        return tex_changed(*tp);
+    }
     if (!tp || tp->gem_handle == 0u || (tp->width <= 1u && tp->height <= 1u)) return;
     flush_tris();
     tex_resolve(*tp);
@@ -4573,6 +4688,13 @@ void glint::tex_pipe_refresh(GlTexture& t) {
 
 void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                          GLint x, GLint y, GLsizei width, GLsizei height) {
+    if (const uint32_t face = cube_face(target); face < kCubeFaces) {
+        if (GlTexture* tp = cube_sub_args(face, level, xoffset, yoffset, width, height)) {
+            copy_to_pipe(*tp, static_cast<uint32_t>(level), face, xoffset, yoffset, x, y, width, height);
+            if (level == 0 && tp->auto_mips) tex_gen_mips(*tp);
+        }
+        return;
+    }
     if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
     copy_tex_sub_12(target, level, xoffset, yoffset, x, y, width, height);
 }

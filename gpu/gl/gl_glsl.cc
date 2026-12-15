@@ -98,6 +98,7 @@ struct FfEntry {
 struct TexImage {
     uint32_t serial, level, handle, w, h, d;
     abi::PipeFmt fmt;
+    uint32_t face; // cube map face the image belongs to
 };
 
 struct GlslState {
@@ -1108,6 +1109,12 @@ uint32_t swizzle(const GlTexture& t) {
     }
 }
 
+// Pipe target of a texture object's typed copy
+abi::PipeTexTarget pipe_target(GLenum target) {
+    return target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D : target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
+         : target == GL_TEXTURE_CUBE_MAP ? abi::PipeTexTarget::kCube : abi::PipeTexTarget::k2D;
+}
+
 // GL texture target a sampler type reads (GL 2.1 section 2.15.4), kTgtCount for targets GL does not offer
 uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     using T = gpu::shader::TexTarget;
@@ -1115,6 +1122,7 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     case T::k1D: case T::kShadow1D: return kTgt1D;
     case T::k2D: case T::kShadow2D: return kTgt2D;
     case T::k3D: return kTgt3D;
+    case T::kCube: case T::kShadowCube: return kTgtCube;
     default: return kTgtCount;
     }
 }
@@ -1145,8 +1153,7 @@ void emit_textures(const ProgObj& p) {
             uint32_t w[20];
             hdr(w, GpuCmdOp::kPipeSetTexture, 8);
             w[1] = s, w[2] = i, w[3] = t ? t->pipe_handle : abi::kPipeNone;
-            w[4] = static_cast<uint32_t>(k == kTgt1D ? abi::PipeTexTarget::k1D
-                                         : k == kTgt3D ? abi::PipeTexTarget::k3D : abi::PipeTexTarget::k2D);
+            w[4] = static_cast<uint32_t>(k < kTgtCount ? pipe_target(tgt_enum(k)) : abi::PipeTexTarget::k2D);
             w[5] = t ? swizzle(*t) : abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | 3u << 24;
             w[6] = base, w[7] = last;
             emit(kKeyTex + s * kMaxUnits + i, w, 8);
@@ -2222,9 +2229,9 @@ void tex_pipe_free(GlTexture& t) {
     t.pipe_w = t.pipe_h = t.pipe_d = 0, t.pipe_fmt = abi::PipeFmt::kNone;
 }
 
-const TexImage* tex_image_find(uint32_t serial, uint32_t level) {
+const TexImage* tex_image_find(uint32_t serial, uint32_t level, uint32_t face) {
     for (const TexImage& ti : S()->tex_images)
-        if (ti.serial == serial && ti.level == level) return &ti;
+        if (ti.serial == serial && ti.level == level && ti.face == face) return &ti;
     return nullptr;
 }
 
@@ -2234,29 +2241,28 @@ void tex_image_remove(size_t i) {
     v.pop();
 }
 
-void tex_image_drop(uint32_t serial, uint32_t level) {
+void tex_image_drop(uint32_t serial, uint32_t level, uint32_t face) {
     Vec<TexImage>& v = S()->tex_images;
     for (size_t i = 0; i < v.size(); ++i)
-        if (v[i].serial == serial && v[i].level == level) {
+        if (v[i].serial == serial && v[i].level == level && v[i].face == face) {
             gem_close(v[i].handle);
             return tex_image_remove(i);
         }
 }
 
-// One-level pipe texture holding mip `level` of t on its own
-uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_t h, uint32_t d) {
-    tex_image_drop(t.serial, level);
+// One-level pipe texture holding mip `level` of t (of one cube face) on its own
+uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_t h, uint32_t d, uint32_t face) {
+    tex_image_drop(t.serial, level, face);
     const abi::PipeFmt fmt = t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint
                                                                 : abi::PipeFmt::kB8G8R8A8Unorm;
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture;
     r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt), r.levels = 1, r.depth = d;
-    r.target = static_cast<uint32_t>(t.target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D
-                                     : t.target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
-                                                                 : abi::PipeTexTarget::k2D);
+    const abi::PipeTexTarget tgt = pipe_target(t.target);
+    r.target = static_cast<uint32_t>(tgt == abi::PipeTexTarget::kCube ? abi::PipeTexTarget::k2D : tgt);
     const uint32_t h_ = gem_create(r);
     if (!h_) return set_err(GL_OUT_OF_MEMORY), 0;
-    if (!S()->tex_images.push(TexImage{t.serial, level, h_, w, h, d, fmt})) {
+    if (!S()->tex_images.push(TexImage{t.serial, level, h_, w, h, d, fmt, face})) {
         gem_close(h_);
         set_err(GL_OUT_OF_MEMORY);
         return 0;
@@ -2271,7 +2277,7 @@ void tex_images_adopt(GlTexture& t) {
         const TexImage& ti = v[i];
         const uint32_t l = ti.level;
         const uint32_t lw = t.pipe_w >> l ? t.pipe_w >> l : 1u, lh = t.pipe_h >> l ? t.pipe_h >> l : 1u;
-        const uint32_t ld = t.pipe_d >> l ? t.pipe_d >> l : 1u;
+        const uint32_t ld = t.target == GL_TEXTURE_3D && t.pipe_d >> l ? t.pipe_d >> l : 1u;
         if (ti.serial != t.serial || l >= t.pipe_levels || ti.w != lw || ti.h != lh || ti.d != ld || ti.fmt != t.pipe_fmt) {
             ++i;
             continue;
@@ -2279,8 +2285,9 @@ void tex_images_adopt(GlTexture& t) {
         const int32_t r[4] = {0, 0, static_cast<int32_t>(lw), static_cast<int32_t>(lh)};
         const uint32_t clip[4] = {0u, 0u, lw, lh};
         const uint32_t mask = ti.fmt == abi::PipeFmt::kZ24UnormS8Uint ? abi::kPipeBlitDepth : abi::kPipeBlitColor;
-        for (uint32_t z = 0; z < ld; ++z) glsl_blit(t.pipe_handle, l, ti.handle, 0u, r, r, clip, mask, false, z, z);
-        t.pipe_defined |= 1u << l;
+        for (uint32_t z = 0; z < ld; ++z)
+            glsl_blit(t.pipe_handle, l, ti.handle, 0u, r, r, clip, mask, false, ti.face < kCubeFaces ? ti.face : z, z);
+        tex_mark_defined(t, ti.face, l);
         gem_close(ti.handle);
         tex_image_remove(i);
     }
@@ -2293,21 +2300,21 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     GlContext& g = ctx();
     if (!g.glsl || level >= 32u || !w || !h || !d) return;
     const bool is3d = t.target == GL_TEXTURE_3D;
+    // Cube maps: z selects the face, each specified on its own
+    const uint32_t face = t.target == GL_TEXTURE_CUBE_MAP ? z : kCubeFaces;
     if (define && level == 0) {
         // Depth textures keep 24-bit depth for comparisons; colour images are stored as B8G8R8A8
         const abi::PipeFmt fmt = t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint
                                                                     : abi::PipeFmt::kB8G8R8A8Unorm;
-        const uint32_t dd = is3d ? d : 1u;
+        const uint32_t dd = is3d ? d : face < kCubeFaces ? kCubeFaces : 1u;
         uint32_t levels = 1;
-        while ((w >> levels) || (h >> levels) || (dd >> levels)) ++levels;
+        while ((w >> levels) || (h >> levels) || (is3d && (dd >> levels))) ++levels;
         const uint32_t max_tex = g.pipe_caps.max_tex_size;
         if (max_tex && (w > max_tex || h > max_tex || dd > max_tex)) return;
         if (!t.pipe_handle || t.pipe_w != w || t.pipe_h != h || t.pipe_d != dd || t.pipe_fmt != fmt) {
             flush_tris();
             tex_pipe_free(t);
-            const abi::PipeTexTarget tgt = t.target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D
-                                         : is3d                      ? abi::PipeTexTarget::k3D
-                                                                     : abi::PipeTexTarget::k2D;
+            const abi::PipeTexTarget tgt = pipe_target(t.target);
             abi::DrmReq r{};
             r.flags = abi::kGemFlagTexture;
             r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt);
@@ -2318,8 +2325,9 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
             t.pipe_w = w, t.pipe_h = h, t.pipe_d = dd;
             t.width = w, t.height = h, t.depth = dd;
             t.pipe_defined = 0u;
+            for (uint32_t f = 0; f < kCubeFaces; ++f) t.face_defined[f] = 0u;
         }
-        t.pipe_defined |= 1u;
+        tex_mark_defined(t, face, 0u);
         tex_images_adopt(t);
     }
     uint32_t dst = t.pipe_handle, dst_level = level;
@@ -2328,16 +2336,18 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         const uint32_t ld = is3d && t.depth >> level ? t.depth >> level : 1u;
         const bool fits = t.pipe_handle && level < t.pipe_levels && w == lw && h == lh && (!is3d || d == ld);
         if (define && fits) {
-            tex_image_drop(t.serial, level);
-            t.pipe_defined |= 1u << level;
+            tex_image_drop(t.serial, level, face);
+            tex_mark_defined(t, face, level);
         } else if (define) {
-            dst = tex_image_store(t, level, w, h, is3d ? d : 1u), dst_level = 0;
-        } else if (const TexImage* ti = tex_image_find(t.serial, level)) {
+            dst = tex_image_store(t, level, w, h, is3d ? d : 1u, face), dst_level = 0;
+        } else if (const TexImage* ti = tex_image_find(t.serial, level, face)) {
             dst = ti->handle, dst_level = 0;
-        } else if (!(t.pipe_defined >> level & 1u)) {
+        } else if (!(tex_levels(t, face) >> level & 1u)) {
             return;
         }
     }
+    // Separately stored cube faces are single images
+    if (face < kCubeFaces && dst != t.pipe_handle) z = 0;
     if (!pixels || !dst || (dst == t.pipe_handle && level >= t.pipe_levels)) return;
     flush_tris();
     const bool zfmt = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint;
@@ -2478,20 +2488,23 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
 
 // Mip chain of the typed copy, each level a linear 2:1 reduction of the one above (2x2 box filter).
 void glsl_tex_gen_mips(GlTexture& t) {
-    // The colour blit reduces 1D and 2D colour images
-    if (t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm || t.pipe_d > 1u) return;
+    // The colour blit reduces 1D and 2D colour images and each cube map face
+    const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
+    if (t.pipe_fmt != abi::PipeFmt::kB8G8R8A8Unorm || (t.pipe_d > 1u && !cube)) return;
     flush_tris();
-    for (uint32_t l = 1; l < t.pipe_levels; ++l) {
-        const uint32_t sw = t.width >> (l - 1) ? t.width >> (l - 1) : 1u, sh = t.height >> (l - 1) ? t.height >> (l - 1) : 1u;
-        const uint32_t dw = sw > 1u ? sw / 2u : 1u, dh = sh > 1u ? sh / 2u : 1u;
-        uint32_t w[16];
-        hdr(w, GpuCmdOp::kPipeBlit, 16);
-        w[1] = t.pipe_handle, w[2] = l, w[3] = 0, w[4] = 0, w[5] = 0, w[6] = dw, w[7] = dh;
-        w[8] = t.pipe_handle, w[9] = l - 1, w[10] = 0, w[11] = 0, w[12] = 0, w[13] = sw, w[14] = sh;
-        w[15] = static_cast<uint32_t>(dw == sw && dh == sh ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear);
-        push_words(w, 16);
-        t.pipe_defined |= 1u << l;
-    }
+    for (uint32_t f = 0; f < (cube ? kCubeFaces : 1u); ++f)
+        for (uint32_t l = 1; l < t.pipe_levels; ++l) {
+            const uint32_t sw = t.width >> (l - 1) ? t.width >> (l - 1) : 1u;
+            const uint32_t sh = t.height >> (l - 1) ? t.height >> (l - 1) : 1u;
+            const uint32_t dw = sw > 1u ? sw / 2u : 1u, dh = sh > 1u ? sh / 2u : 1u;
+            uint32_t w[16];
+            hdr(w, GpuCmdOp::kPipeBlit, 16);
+            w[1] = t.pipe_handle, w[2] = l, w[3] = f, w[4] = 0, w[5] = 0, w[6] = dw, w[7] = dh;
+            w[8] = t.pipe_handle, w[9] = l - 1, w[10] = f, w[11] = 0, w[12] = 0, w[13] = sw, w[14] = sh;
+            w[15] = static_cast<uint32_t>(dw == sw && dh == sh ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear);
+            push_words(w, 16);
+            tex_mark_defined(t, f, l);
+        }
 }
 
 bool glsl_clear(GLbitfield mask, bool force) {

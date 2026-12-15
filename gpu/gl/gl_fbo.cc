@@ -122,11 +122,12 @@ void color_bits(GLenum base, GLint out[4]) {
 
 uint32_t level_dim(uint32_t d, uint32_t level) { return d >> level ? d >> level : 1u; }
 
-// Size of a defined texture image; false when the level has no image.
-bool tex_image(const GlContext& g, const GlTexture& t, uint32_t level, uint32_t& w, uint32_t& h) {
+// Size of a defined texture image (of a cube map face); false when the level has no image.
+bool tex_image(const GlContext& g, const GlTexture& t, uint32_t level, uint32_t& w, uint32_t& h,
+               uint32_t face = kCubeFaces) {
     if (!t.allocated || !t.width || !t.height || level >= abi::kMaxTexLevels) return false;
     w = level_dim(t.width, level), h = level_dim(t.height, level);
-    if (g.glsl) return t.pipe_handle && level < t.pipe_levels && (t.pipe_defined >> level & 1u);
+    if (g.glsl) return t.pipe_handle && level < t.pipe_levels && (tex_levels(t, face) >> level & 1u);
     return level == 0u && t.gem_handle;
 }
 
@@ -842,13 +843,13 @@ void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GL
 
 void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoid* pixels) {
     GlContext& g = ctx();
-    const uint32_t k = tex_tgt(target);
-    if (k == kTgtCount) return set_err(GL_INVALID_ENUM);
+    const uint32_t face = cube_face(target), k = face < kCubeFaces ? kTgtCube : tex_tgt(target);
+    if (k == kTgtCount || target == GL_TEXTURE_CUBE_MAP) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
     if (!px_valid(format, type) || format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
     uint32_t w, h;
-    if (!tp || !tex_image(g, *tp, static_cast<uint32_t>(level), w, h) || !pixels || !g.shm_buf) return;
+    if (!tp || !tex_image(g, *tp, static_cast<uint32_t>(level), w, h, face) || !pixels || !g.shm_buf) return;
     GlTexture& t = *tp;
     if ((format == GL_DEPTH_COMPONENT) != (t.base_fmt == GL_DEPTH_COMPONENT)) return set_err(GL_INVALID_OPERATION);
     const uint32_t slices = k == kTgt3D ? level_dim(t.depth, static_cast<uint32_t>(level)) : 1u;
@@ -857,7 +858,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     const size_t align = g.pack_align ? g.pack_align : 1u;
     const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
     for (uint32_t z = 0; z < slices; ++z)
-        read_tex_slice(g, t, static_cast<uint32_t>(level), z, w, h, format, type,
+        read_tex_slice(g, t, static_cast<uint32_t>(level), face < kCubeFaces ? face : z, w, h, format, type,
                        static_cast<uint8_t*>(pixels) + size_t{z} * h * stride, stride, bpp);
 }
 
