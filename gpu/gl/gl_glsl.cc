@@ -1028,6 +1028,8 @@ void emit_raster() {
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
            (g.shade_model == GL_FLAT ? abi::kPipeRsFlatShade : 0u) | abi::kPipeRsPointSprite |
+           (misc_cap_on(GL_LINE_STIPPLE) ? abi::kPipeRsLineStipple : 0u) |
+           (misc_cap_on(GL_POLYGON_STIPPLE) ? abi::kPipeRsPolyStipple : 0u) |
            // Back colours: two-sided lighting for fixed function, GL_VERTEX_PROGRAM_TWO_SIDE for programs
            ((glsl_active() ? misc_cap_on(GL_VERTEX_PROGRAM_TWO_SIDE) : g.lighting_en && g.light_two_side)
                 ? abi::kPipeRsTwoSide : 0u) |
@@ -1042,6 +1044,11 @@ void emit_raster() {
     w[5] = fbits(g.poly_offset_factor), w[6] = fbits(g.poly_offset_units), w[7] = fbits(0.0f);
     w[8] = fbits(g.point_size), w[9] = fbits(g.line_width), w[10] = g.clip_plane_mask;
     emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
+    uint32_t sw[35];
+    hdr(sw, GpuCmdOp::kPipeSetStipple, 35);
+    sw[1] = g.line_stipple_factor, sw[2] = g.line_stipple_pattern;
+    for (uint32_t i = 0; i < 32; ++i) sw[3 + i] = g.poly_stipple[i];
+    emit(key_of(GpuCmdOp::kPipeSetStipple), sw, 35);
 }
 
 // Components a texture of the base format returns (GL 2.1 table 3.23); rendered images store plain RGBA.

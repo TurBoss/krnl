@@ -1110,6 +1110,8 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.blend_eq = GL_FUNC_ADD;
     g.blend_eq_alpha = GL_FUNC_ADD;
     g.logic_op = GL_COPY;
+    g.line_stipple_pattern = 0xffffu, g.line_stipple_factor = 1u;
+    for (uint32_t& r : g.poly_stipple) r = 0xffffffffu;
     g.blend_src_rgb = g.blend_src_a = GL_ONE, g.blend_dst_rgb = g.blend_dst_a = GL_ZERO;
     g.color_ctrl = GL_SINGLE_COLOR;
     g.color_mat_mode = GL_AMBIENT_AND_DIFFUSE;
@@ -1876,6 +1878,8 @@ void glPushAttrib(GLbitfield mask) {
     s.front_ccw = g.front_ccw; s.cull_mode = g.cull_mode; s.cull_face = g.cull_face;
     s.poly_mode = g.poly_mode; s.poly_mode_front = g.poly_mode_front; s.poly_mode_back = g.poly_mode_back;
     s.poly_offset_factor = g.poly_offset_factor; s.poly_offset_units = g.poly_offset_units;
+    s.line_stipple_pattern = g.line_stipple_pattern, s.line_stipple_factor = g.line_stipple_factor;
+    for (int i = 0; i < 32; ++i) s.poly_stipple[i] = g.poly_stipple[i];
     s.shade_model = g.shade_model; s.color_mat_mode = g.color_mat_mode; s.mat = g.mat;
     s.mat_back = g.mat_back, s.color_mat_face = g.color_mat_face, s.color_ctrl = g.color_ctrl;
     s.light_two_side = g.light_two_side, s.light_local_viewer = g.light_local_viewer;
@@ -1952,6 +1956,9 @@ void glPopAttrib() {
         g.poly_offset_point = s.poly_offset_point;
         g.poly_offset_factor = s.poly_offset_factor; g.poly_offset_units = s.poly_offset_units;
     }
+    if (m & GL_LINE_BIT) g.line_stipple_pattern = s.line_stipple_pattern, g.line_stipple_factor = s.line_stipple_factor;
+    if (m & GL_POLYGON_STIPPLE_BIT)
+        for (int i = 0; i < 32; ++i) g.poly_stipple[i] = s.poly_stipple[i];
     if (m & GL_LIGHTING_BIT) {
         g.lighting_en = s.lighting_en; g.color_mat_en = s.color_mat_en;
         g.shade_model = s.shade_model; g.color_mat_mode = s.color_mat_mode; g.mat = s.mat;
@@ -2195,6 +2202,10 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = g.stencil_ref;
     } else if (pname == GL_STENCIL_CLEAR_VALUE) {
         params[0] = g.clear_stencil;
+    } else if (pname == GL_LINE_STIPPLE_PATTERN) {
+        params[0] = g.line_stipple_pattern;
+    } else if (pname == GL_LINE_STIPPLE_REPEAT) {
+        params[0] = g.line_stipple_factor;
     } else if (pname == GL_LOGIC_OP_MODE) {
         params[0] = static_cast<GLint>(g.logic_op);
     } else if (pname == GL_STENCIL_BACK_WRITEMASK) {
@@ -2318,7 +2329,13 @@ void glTexCoord4f(GLfloat s, GLfloat t, GLfloat /*r*/, GLfloat q) {
 }
 void glEdgeFlag(GLboolean /*flag*/) {}
 void glEdgeFlagv(const GLboolean* /*flag*/) {}
-void glLineStipple(GLint /*factor*/, GLushort /*pattern*/) {}
+void glLineStipple(GLint factor, GLushort pattern) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    flush_tris();
+    // factor is clamped to [1, 256] (GL 2.1 section 3.4.2)
+    ctx().line_stipple_factor = static_cast<uint16_t>(factor < 1 ? 1 : factor > 256 ? 256 : factor);
+    ctx().line_stipple_pattern = pattern;
+}
 void glLogicOp(GLenum opcode) {
     if (opcode < GL_CLEAR || opcode > GL_SET) return set_err(GL_INVALID_ENUM);
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
@@ -2329,7 +2346,35 @@ void glClearAccum(GLfloat /*r*/, GLfloat /*g*/, GLfloat /*b*/, GLfloat /*a*/) {}
 void glPixelMapfv(GLenum /*map*/, GLsizei /*mapsize*/, const GLfloat* /*values*/) {}
 void glFeedbackBuffer(GLsizei /*size*/, GLenum /*type*/, GLfloat* /*buffer*/) {}
 void glEdgeFlagPointer(GLsizei /*stride*/, const GLvoid* /*pointer*/) {}
-void glPolygonStipple(const GLubyte* /*mask*/) {}
+void glPolygonStipple(const GLubyte* mask) {
+    GlContext& g = ctx();
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (!mask) return;
+    uint8_t bits[32 * 32];
+    unpack_bitmap(32, 32, mask, bits);
+    flush_tris();
+    for (uint32_t y = 0; y < 32; ++y) {
+        uint32_t r = 0;
+        for (uint32_t x = 0; x < 32; ++x) r |= uint32_t{bits[y * 32 + x]} << (31 - x);
+        g.poly_stipple[y] = r;
+    }
+}
+
+void glGetPolygonStipple(GLubyte* mask) {
+    const GlContext& g = ctx();
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (!mask) return;
+    const uint32_t align = g.pack_align ? g.pack_align : 1u, len = g.pack_row_len ? g.pack_row_len : 32u;
+    const uint32_t row_bytes = ((len + 7u) / 8u + align - 1u) / align * align;
+    for (uint32_t y = 0; y < 32; ++y) {
+        uint8_t* row = mask + (g.pack_skip_rows + y) * row_bytes;
+        for (uint32_t x = 0; x < 32; ++x) {
+            const uint32_t bit = g.pack_skip_px + x;
+            const uint8_t m = static_cast<uint8_t>(0x80u >> (bit & 7u));
+            row[bit >> 3] = (g.poly_stipple[y] >> (31 - x) & 1u) ? row[bit >> 3] | m : row[bit >> 3] & ~m;
+        }
+    }
+}
 void glTexGeni(GLenum /*coord*/, GLenum /*pname*/, GLint /*param*/) {}
 void glTexGenf(GLenum /*coord*/, GLenum /*pname*/, GLfloat /*param*/) {}
 void glTexGenfv(GLenum /*coord*/, GLenum /*pname*/, const GLfloat* /*params*/) {}
@@ -4715,6 +4760,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glFeedbackBuffer),
         GL_PROC(glEdgeFlagPointer),
         GL_PROC(glPolygonStipple),
+        GL_PROC(glGetPolygonStipple),
         GL_PROC(glTexGeni),
         GL_PROC(glTexGenf),
         GL_PROC(glTexGenfv),

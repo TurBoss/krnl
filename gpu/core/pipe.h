@@ -114,6 +114,8 @@ struct Raster {
     float offset_factor = 0.0f, offset_units = 0.0f, offset_clamp = 0.0f;
     float point_size = 1.0f, line_width = 1.0f;
     uint32_t clip_mask = 0; // enabled clip distances
+    uint16_t line_factor = 1, line_pattern = 0xffff; // kPipeSetStipple
+    uint32_t poly_stipple[32] = {};
 };
 
 // Framebuffer coordinates: origin top-left, y down. xw = x + (xn + 1) w / 2, yw = y + (yn + 1) h / 2
