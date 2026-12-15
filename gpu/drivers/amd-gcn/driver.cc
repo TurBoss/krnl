@@ -372,12 +372,14 @@ struct GcnFwBlob {
     uint8_t*        raw = nullptr;
     const uint32_t* dwords = nullptr;
     uint32_t        count = 0;
+    uint32_t        ucode_version = 0;
     bool            big_endian = false;
 
     void release() {
         if (raw) { usr::free(raw); raw = nullptr; }
         dwords = nullptr;
         count = 0;
+        ucode_version = 0;
         big_endian = false;
     }
 };
@@ -408,6 +410,9 @@ int32_t gcn_open_retry(abi::IoRing& ring, const char* path, uint32_t flags) {
     int32_t fd = abi::kErrAgain;
     for (uint32_t retry = 0; retry < 500u && fd == abi::kErrAgain; ++retry) {
         fd = usr::p9_open(ring, path, flags);
+        if (fd == abi::kErrAgain) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+        }
     }
     return fd;
 }
@@ -434,6 +439,9 @@ bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
                                      static_cast<uint32_t>(usr::cstr_len(path)), 0, 155);
         ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
         sr = usr::ring_call(ring, ssq);
+        if (sr == abi::kErrAgain) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+        }
     }
     if (sr != 0 || st.kind != 1u || st.size < 64u || st.size > 1024u * 1024u) return false;
     const size_t target_bytes = static_cast<size_t>(st.size);
@@ -447,7 +455,7 @@ bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
     while (pos < target_bytes) {
         const size_t rem = target_bytes - pos;
         const size_t chunk = (shm_id != 0u && shm_buf != nullptr)
-                                 ? ((rem > 4096u) ? 4096u : rem)
+                                 ? ((rem > 32768u) ? 32768u : rem)
                                  : ((rem > 64u) ? 64u : rem);
         abi::Sqe sq{};
         if (shm_id != 0u && shm_buf != nullptr) {
@@ -464,8 +472,11 @@ bool gcn_read_fw_file(abi::IoRing& ring, const char* path, uint32_t shm_id,
             sq.aux[1] = static_cast<uint64_t>(pos);
         }
         int32_t r = abi::kErrAgain;
-        for (uint32_t retry = 0; retry < 500u && r == abi::kErrAgain; ++retry) {
+        for (uint32_t retry = 0; retry < 2000u && r == abi::kErrAgain; ++retry) {
             r = usr::ring_call(ring, sq);
+            if (r == abi::kErrAgain) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+            }
         }
         if (r <= 0) { ok = false; break; }
         const size_t got = (static_cast<size_t>(r) < chunk) ? static_cast<size_t>(r) : chunk;
@@ -532,12 +543,13 @@ bool gcn_load_fw_blob(abi::IoRing& ring, const char* chip, const char* part,
         const uint16_t hdr_maj   = abi::le16_to_cpu(hdr.header_version_major);
         const uint32_t ucode_sz  = abi::le32_to_cpu(hdr.ucode_size_bytes);
         const uint32_t ucode_off = abi::le32_to_cpu(hdr.ucode_array_offset_bytes);
-        if (total_sz == len && hdr_sz >= sizeof(AmdgpuGfxFwHdr) && hdr_maj >= 1u &&
+        if (total_sz == len && hdr_sz >= 32u && hdr_maj >= 1u &&
             ucode_sz > 0u && (ucode_sz & 3u) == 0u && (ucode_off & 3u) == 0u &&
             ucode_off <= len && ucode_sz <= len - ucode_off) {
             out->raw = buf;
             out->dwords = reinterpret_cast<const uint32_t*>(buf + ucode_off);
             out->count = ucode_sz / 4u;
+            out->ucode_version = abi::le32_to_cpu(hdr.ucode_version);
             out->big_endian = false;
             return true;
         }
@@ -563,6 +575,68 @@ bool gcn_load_fw_blob(abi::IoRing& ring, const char* chip, const char* part,
     return false;
 }
 
+uint32_t gcn_gb_addr_config(const GcnDev* d) {
+    if (d->gen == GcnGen::kVi) {
+        const uint16_t did = d->device_id;
+        uint32_t cfg = 0x22011002u; // POLARIS11_GB_ADDR_CONFIG_GOLDEN
+        bool is_apu = false;
+        if (did >= 0x9870u && did <= 0x987Fu)      { cfg = 0x22010001u; is_apu = true; } // Carrizo
+        else if (did == 0x98E4u)                   { cfg = 0x22010001u; is_apu = true; } // Stoney
+        else if (did >= 0x6900u && did <= 0x691Fu) { cfg = 0x22010001u; }                // Topaz
+        else if (did >= 0x6920u && did <= 0x693Fu) { cfg = 0x22011003u; }                // Tonga
+        else if (did == 0x7300u)                   { cfg = 0x22011003u; }                // Fiji
+        else if (did >= 0x67C0u && did <= 0x67DFu) { cfg = 0x22011003u; }                // Polaris 10
+        else if (did >= 0x67E0u && did <= 0x67FFu) { cfg = 0x22011002u; }                // Polaris 11
+        else if (did >= 0x6980u && did <= 0x699Fu) { cfg = 0x22011002u; }                // Polaris 12
+        if (!is_apu) {
+            // Adjust ROW_SIZE (bits 30:28) from MC_ARB_RAMCFG (0x2760).NOOFCOLS (bits 10:9)
+            const uint32_t ramcfg = r32(d, 0x2760u);
+            if (ramcfg != 0u && ramcfg != 0xFFFFFFFFu) {
+                const uint32_t noofcols = (ramcfg >> 9) & 3u;
+                uint32_t row_kb = (4u * (1u << (8u + noofcols))) / 1024u;
+                if (row_kb > 4u) row_kb = 4u;
+                const uint32_t row_enc = (row_kb == 4u) ? 2u : (row_kb == 2u ? 1u : 0u);
+                cfg = (cfg & ~(7u << 28)) | (row_enc << 28);
+            }
+        }
+        return cfg;
+    }
+    // CIK (GFX7): Kabini / Mullins / Kaveri / Bonaire / Hawaii
+    const uint16_t did = d->device_id;
+    if (did >= 0x67A0u && did <= 0x67BFu) return 0x12011003u; // Hawaii
+    if (did >= 0x6640u && did <= 0x665Fu) return 0x12010001u; // Bonaire
+    if (did >= 0x1304u && did <= 0x131Du) return 0x12010001u; // Kaveri
+    return 0x02010000u;                                       // Kabini / Mullins
+}
+
+void gcn_raster_config(const GcnDev* d, uint32_t* out_rc0, uint32_t* out_rc1) {
+    uint32_t rc0 = 0u, rc1 = 0u;
+    const uint16_t did = d->device_id;
+    if (d->gen == GcnGen::kVi) {
+        if (did == 0x7300u) {
+            rc0 = 0x3A00161Au; rc1 = 0x0000002Eu; // Fiji
+        } else if ((did >= 0x6920u && did <= 0x693Fu) || (did >= 0x67C0u && did <= 0x67DFu)) {
+            rc0 = 0x16000012u; rc1 = 0x0000002Au; // Tonga / Polaris 10
+        } else if ((did >= 0x67E0u && did <= 0x67FFu) || (did >= 0x6980u && did <= 0x699Fu)) {
+            rc0 = 0x16000012u; rc1 = 0x00000000u; // Polaris 11 / Polaris 12
+        } else if ((did >= 0x6900u && did <= 0x691Fu) || (did >= 0x9870u && did <= 0x987Fu)) {
+            rc0 = 0x00000010u; rc1 = 0x00000000u; // Topaz / Carrizo
+        } else {
+            rc0 = 0x00000000u; rc1 = 0x00000000u; // Stoney
+        }
+    } else if (d->gen == GcnGen::kCik) {
+        if (did >= 0x67A0u && did <= 0x67BFu) {
+            rc0 = 0x3A00161Au; rc1 = 0x0000002Eu; // Hawaii
+        } else if (did >= 0x6640u && did <= 0x665Fu) {
+            rc0 = 0x16000012u; rc1 = 0x00000000u; // Bonaire
+        } else {
+            rc0 = 0x00000000u; rc1 = 0x00000000u; // Kabini / Mullins / Kaveri
+        }
+    }
+    *out_rc0 = rc0;
+    *out_rc1 = rc1;
+}
+
 void gcn_init_gfx_regs(GcnDev* d) {
     if (d->gen == GcnGen::kSi) return;
     w32(d, 0x8000u, 0x000000FFu);  // GRBM_CNTL (READ_TIMEOUT=0xFF)
@@ -582,12 +656,16 @@ void gcn_init_gfx_regs(GcnDev* d) {
     w32(d, 0x9834u, 0x00000000u);  // DB_DEBUG2
     w32(d, 0x9838u, 0x00000000u);  // DB_DEBUG3
     w32(d, 0x8A14u, 0x00000007u);  // PA_CL_ENHANCE (CLIP_VTX_REORDER_ENA | NUM_CLIP_SEQ=3)
-    w32(d, 0x98F8u, 0x02010000u);  // GB_ADDR_CONFIG (Kabini: 2 pipes, 256B interleave, 1 SE, 32B SE tile, 1KB row)
-    w32(d, 0x2F4Cu, 0x02010000u);  // HDP_ADDR_CONFIG
+    const uint32_t gb_addr_cfg = gcn_gb_addr_config(d);
+    w32(d, 0x98F8u, gb_addr_cfg);  // GB_ADDR_CONFIG
+    w32(d, 0x2F4Cu, gb_addr_cfg);  // HDP_ADDR_CONFIG
     w32(d, 0x9910u, 0x00000008u);  // GB_TILE_MODE0 = ARRAY_1D_TILED_THIN1 (DEPTH micro-tiling for DB Z16)
     w32(d, 0x9930u, 0x00000004u);  // GB_TILE_MODE8 = ARRAY_LINEAR_ALIGNED (for CB0 linear framebuffer)
     w32(d, 0x9934u, 0x00000000u);  // GB_TILE_MODE9 = ARRAY_LINEAR_GENERAL (for tightly packed linear textures)
-    w32(d, 0x8BCCu, (0x20u << 0) | (0x40u << 6) | (0x30u << 15) | (0x30u << 21)); // PA_SC_FIFO_SIZE
+    const uint32_t sc_fifo = (d->gen == GcnGen::kVi)
+        ? ((0x20u << 0) | (0x100u << 6) | (0x30u << 15) | (0x130u << 21))
+        : ((0x20u << 0) | (0x40u  << 6) | (0x30u << 15) | (0x30u  << 21));
+    w32(d, 0x8BCCu, sc_fifo);      // PA_SC_FIFO_SIZE
     w32(d, 0x8B24u, (4095u << 0) | (255u << 16)); // PA_SC_FORCE_EOV_MAX_CNTS
     w32(d, 0x88C4u, (2u << 0) | (2u << 6));       // VGT_CACHE_INVALIDATION (VC_AND_TC | ES_AND_GS_AUTO)
     w32(d, 0x88D4u, 16u);          // VGT_GS_VERTEX_REUSE
@@ -603,15 +681,226 @@ void gcn_init_gfx_regs(GcnDev* d) {
     w32(d, 0xB01Cu, 0x003FFFFFu);  // SPI_SHADER_PGM_RSRC3_PS
 }
 
-bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
+// Linux smu7_smumgr.c + polaris10_smumgr.c: load SMC + CP/RLC/MEC microcode via SMU7 on VI/Polaris.
+bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
+                           uint16_t dev_id, uint8_t pci_rev,
+                           uint32_t shm_id, const uint8_t* shm_buf,
+                           const GcnFwBlob& pfp, const GcnFwBlob& ce, const GcnFwBlob& me,
+                           const GcnFwBlob& rlc, const GcnFwBlob& mec, bool rlc_ok, bool mec_ok) {
+    // SMU 7.1.3 MMIO byte offsets (dword offsets * 4)
+    constexpr uintptr_t kRegSmcIndAccessCntl = 0x0248u; // mmSMC_IND_ACCESS_CNTL (0x92)
+    constexpr uintptr_t kRegSmcMessage0      = 0x0250u; // mmSMC_MESSAGE_0 (0x94)
+    constexpr uintptr_t kRegSmcResp0         = 0x0254u; // mmSMC_RESP_0 (0x95)
+    constexpr uintptr_t kRegSmcMsgArg0       = 0x0290u; // mmSMC_MSG_ARG_0 (0xA4)
+    constexpr uintptr_t kRegSmcIndIndex11    = 0x06B0u; // mmSMC_IND_INDEX_11 (0x1AC)
+    constexpr uintptr_t kRegSmcIndData11     = 0x06B4u; // mmSMC_IND_DATA_11 (0x1AD)
+
+    // SMC indirect byte addresses
+    constexpr uint32_t kIxSmcResetCntl       = 0x80000000u;
+    constexpr uint32_t kIxSmcClockCntl0      = 0x80000004u;
+    constexpr uint32_t kIxSmcPcC             = 0x80000370u;
+    constexpr uint32_t kIxRcuUcEvents        = 0xC0000004u;
+    constexpr uint32_t kIxSmuStatus          = 0xE0003088u;
+    constexpr uint32_t kIxSmuFirmware        = 0xE00030A4u;
+    constexpr uint32_t kIxFirmwareFlags      = 0x0003F000u;
+    constexpr uint32_t kSmuFwHeaderLoc       = 0x00020000u;
+
+    auto smc_r32 = [&](uint32_t addr) -> uint32_t {
+        w32(d, kRegSmcIndAccessCntl, r32(d, kRegSmcIndAccessCntl) & ~0x800u);
+        w32(d, kRegSmcIndIndex11, addr);
+        return r32(d, kRegSmcIndData11);
+    };
+    auto smc_w32 = [&](uint32_t addr, uint32_t val) {
+        w32(d, kRegSmcIndAccessCntl, r32(d, kRegSmcIndAccessCntl) & ~0x800u);
+        w32(d, kRegSmcIndIndex11, addr);
+        w32(d, kRegSmcIndData11, val);
+    };
+    auto smc_send = [&](uint16_t msg, uint32_t arg, bool has_arg) -> uint32_t {
+        for (uint32_t i = 0; i < 1000u; ++i) {
+            if (r32(d, kRegSmcResp0) != 0u) break;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+        }
+        if (has_arg) w32(d, kRegSmcMsgArg0, arg);
+        w32(d, kRegSmcResp0, 0u);
+        w32(d, kRegSmcMessage0, msg);
+        for (uint32_t i = 0; i < 2000u; ++i) {
+            const uint32_t resp = r32(d, kRegSmcResp0);
+            if (resp != 0u) return resp;
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+        }
+        return 0u;
+    };
+
+    const bool smc_running = ((smc_r32(kIxSmcClockCntl0) & 1u) == 0u) &&
+                             (smc_r32(kIxSmcPcC) >= 0x20100u);
+    if (!smc_running) {
+        const uint32_t smu_fw_reg = smc_r32(kIxSmuFirmware);
+        const bool prot_mode = ((smu_fw_reg >> 16) & 1u) != 0u;
+        const bool hard_key  = ((smu_fw_reg >> 17) & 1u) != 0u;
+
+        GcnFwBlob smc{};
+        bool smc_ok = false;
+        const bool is_p21 = (dev_id == 0x67EFu && (pci_rev == 0xE0u || pci_rev == 0xE5u)) ||
+                            (dev_id == 0x67FFu && (pci_rev == 0xCFu || pci_rev == 0xEFu || pci_rev == 0xFFu));
+        const bool is_p31 = (dev_id == 0x67EFu && pci_rev == 0xE2u);
+        if (hard_key) {
+            if (is_p21)      smc_ok = gcn_load_fw_blob(ring, chip, "k_smc",  shm_id, shm_buf, &smc, true);
+            else if (is_p31) smc_ok = gcn_load_fw_blob(ring, chip, "k2_smc", shm_id, shm_buf, &smc, true);
+            if (!smc_ok)     smc_ok = gcn_load_fw_blob(ring, chip, "smc",    shm_id, shm_buf, &smc, false);
+        } else {
+            smc_ok = gcn_load_fw_blob(ring, chip, "smc_sk", shm_id, shm_buf, &smc, true);
+            if (!smc_ok) smc_ok = gcn_load_fw_blob(ring, chip, "smc", shm_id, shm_buf, &smc, false);
+        }
+        if (!smc_ok || smc.count * 4u > 0x20000u) {
+            d->base.hw_warp_info = !smc_ok ? 111u : 112u;
+            smc.release();
+            return false;
+        }
+
+        if (!prot_mode) {
+            for (uint32_t i = 0; i < 200000u; ++i) {
+                if ((smc_r32(kIxRcuUcEvents) & 0x80u) != 0u) break;
+                asm volatile("" ::: "memory");
+            }
+            smc_w32(kIxFirmwareFlags, 0u);
+        }
+
+        // Assert SMC reset and upload SMC image to 0x20000 using AUTO_INCREMENT_IND_11.
+        smc_w32(kIxSmcResetCntl, smc_r32(kIxSmcResetCntl) | 1u);
+        w32(d, kRegSmcIndIndex11, kSmuFwHeaderLoc);
+        w32(d, kRegSmcIndAccessCntl, r32(d, kRegSmcIndAccessCntl) | 0x800u);
+        for (uint32_t i = 0; i < smc.count; ++i) {
+            w32(d, kRegSmcIndData11, abi::le32_to_cpu(smc.dwords[i]));
+        }
+        w32(d, kRegSmcIndAccessCntl, r32(d, kRegSmcIndAccessCntl) & ~0x800u);
+        smc.release();
+
+        if (prot_mode) {
+            smc_w32(kIxSmuStatus, 0u);
+            smc_w32(kIxSmcClockCntl0, smc_r32(kIxSmcClockCntl0) & ~1u);
+            smc_w32(kIxSmcResetCntl, smc_r32(kIxSmcResetCntl) & ~1u);
+            for (uint32_t i = 0; i < 500000u; ++i) {
+                if ((smc_r32(kIxRcuUcEvents) & 0x10000u) != 0u) break;
+                asm volatile("" ::: "memory");
+            }
+            (void)smc_send(0x100u, kSmuFwHeaderLoc, true); // PPSMC_MSG_Test(0x20000)
+            uint32_t st = 0u;
+            for (uint32_t i = 0; i < 500000u; ++i) {
+                st = smc_r32(kIxSmuStatus);
+                if ((st & 1u) != 0u) break; // SMU_DONE
+                asm volatile("" ::: "memory");
+            }
+            if ((st & 2u) == 0u) { d->base.hw_warp_info = 12u; return false; } // SMU_PASS
+            smc_w32(kIxFirmwareFlags, 0u);
+            smc_w32(kIxSmcResetCntl, smc_r32(kIxSmcResetCntl) | 1u);
+            smc_w32(kIxSmcResetCntl, smc_r32(kIxSmcResetCntl) & ~1u);
+        } else {
+            smc_w32(0x0u, 0xE0008040u); // jump on start
+            smc_w32(kIxSmcClockCntl0, smc_r32(kIxSmcClockCntl0) & ~1u);
+            smc_w32(kIxSmcResetCntl, smc_r32(kIxSmcResetCntl) & ~1u);
+        }
+        bool fw_rdy = false;
+        for (uint32_t i = 0; i < 500000u; ++i) {
+            if ((smc_r32(kIxFirmwareFlags) & 1u) != 0u) { fw_rdy = true; break; }
+            asm volatile("" ::: "memory");
+        }
+        if (!fw_rdy) { d->base.hw_warp_info = 13u; return false; }
+    }
+
+    // Read SoftRegisters base from SMU74_Firmware_Header (offset 0x30) and clear UcodeLoadStatus (+0x6C).
+    const uint32_t soft_regs = smc_r32(kSmuFwHeaderLoc + 0x30u);
+    if (soft_regs != 0u) smc_w32(soft_regs + 0x6Cu, 0u);
+
+    // Reserve top 800 KiB of vb_pool for SMU DRAM scratch, and stage TOC + ucodes at start of vb_pool.
+    constexpr uint32_t kSmuScratchBytes = 200u * 4096u;
+    if (d->vb_pool_bytes < kSmuScratchBytes + 1024u * 1024u) { d->base.hw_warp_info = 14u; return false; }
+    const uint32_t smu_buf_off = d->vb_pool_bytes - kSmuScratchBytes;
+    const uint64_t smu_buf_mc = d->vram_mc_base + d->vb_vram_off + smu_buf_off;
+    d->vb_pool_bytes = smu_buf_off;
+
+    const uint32_t r252 = smc_send(0x252u, static_cast<uint32_t>(smu_buf_mc >> 32), true);        // PPSMC_MSG_SMU_DRAM_ADDR_HI
+    if (r252 != 1u) { d->base.hw_warp_info = 1450u + (r252 & 0xFFu); return false; }
+    (void)smc_send(0x253u, static_cast<uint32_t>(smu_buf_mc & 0xFFFFFFFFu), true); // PPSMC_MSG_SMU_DRAM_ADDR_LO
+
+    struct [[gnu::packed]] SmuEntry {
+        uint16_t id;
+        uint16_t version;
+        uint32_t image_addr_high;
+        uint32_t image_addr_low;
+        uint32_t meta_data_addr_high;
+        uint32_t meta_data_addr_low;
+        uint32_t data_size_byte;
+        uint16_t flags;
+        uint16_t num_register_entries;
+    };
+    struct [[gnu::packed]] SmuToc {
+        uint32_t structure_version;
+        uint32_t num_entries;
+        SmuEntry entry[12];
+    };
+    SmuToc toc{};
+    toc.structure_version = 1u;
+    toc.num_entries = 0u;
+
+    uint32_t stage_off = 4096u; // TOC lives at vb_va + 0..4095, images start at +4096
+    uint32_t fw_mask = 0u;
+    auto add_ucode = [&](uint16_t id, uint32_t mask, const GcnFwBlob& b, uint16_t flags) {
+        const uint32_t bytes = b.count * 4u;
+        stage_off = (stage_off + 255u) & ~255u;
+        auto* dst = reinterpret_cast<volatile uint32_t*>(d->vb_va + stage_off);
+        for (uint32_t i = 0; i < b.count; ++i) dst[i] = b.dwords[i];
+        const uint64_t mc = d->vram_mc_base + d->vb_vram_off + stage_off;
+        SmuEntry& e = toc.entry[toc.num_entries++];
+        e.id = id;
+        e.version = static_cast<uint16_t>(b.ucode_version & 0xFFFFu);
+        e.image_addr_high = static_cast<uint32_t>(mc >> 32);
+        e.image_addr_low  = static_cast<uint32_t>(mc & 0xFFFFFFFFu);
+        e.meta_data_addr_high = 0u;
+        e.meta_data_addr_low  = 0u;
+        e.data_size_byte = bytes;
+        e.flags = flags;
+        e.num_register_entries = 0u;
+        stage_off += bytes;
+        fw_mask |= mask;
+    };
+
+    if (rlc_ok) add_ucode(10u, 0x0400u, rlc, 1u); // UCODE_ID_RLC_G
+    add_ucode(3u, 0x0008u, ce,  0u);              // UCODE_ID_CP_CE
+    add_ucode(4u, 0x0010u, pfp, 0u);              // UCODE_ID_CP_PFP
+    add_ucode(5u, 0x0020u, me,  0u);              // UCODE_ID_CP_ME
+    (void)mec; (void)mec_ok;                      // GFX ring only needs RLC/CE/PFP/ME (MEC needs JT1/JT2)
+
+    const auto* toc_u32 = reinterpret_cast<const uint32_t*>(&toc);
+    auto* toc_dst = reinterpret_cast<volatile uint32_t*>(d->vb_va);
+    for (size_t i = 0; i < sizeof(toc) / 4u; ++i) toc_dst[i] = toc_u32[i];
+    gcn_hdp_flush(d);
+
+    const uint64_t toc_mc = d->vram_mc_base + d->vb_vram_off;
+    (void)smc_send(0x250u, static_cast<uint32_t>(toc_mc >> 32), true);        // PPSMC_MSG_DRV_DRAM_ADDR_HI
+    (void)smc_send(0x251u, static_cast<uint32_t>(toc_mc & 0xFFFFFFFFu), true); // PPSMC_MSG_DRV_DRAM_ADDR_LO
+    const uint32_t lresp = smc_send(0x254u, fw_mask, true);                    // PPSMC_MSG_LoadUcodes
+    if (lresp != 1u) { d->base.hw_warp_info = 1500u + (lresp & 0xFFu); return false; }
+
+    if (soft_regs != 0u) {
+        bool loaded = false;
+        for (uint32_t i = 0; i < 2000u; ++i) {
+            if ((smc_r32(soft_regs + 0x6Cu) & fw_mask) == fw_mask) { loaded = true; break; }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 155));
+        }
+        if (!loaded) { d->base.hw_warp_info = 16u; return false; }
+    }
+    return true;
+}
+
+bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t pci_rev) {
     const char* chip = gcn_chip_fw_prefix(dev_id);
     if (!chip) return false;
 
     uint32_t shm_id = 0;
-    const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 154));
+    const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 32768u, 0, 154));
     const uint8_t* shm_buf = nullptr;
     if (sid > 0) {
-        if (const uintptr_t shm_va = usr::shm_map(ring, static_cast<uint32_t>(sid), 4096u)) {
+        if (const uintptr_t shm_va = usr::shm_map(ring, static_cast<uint32_t>(sid), 32768u)) {
             shm_id  = static_cast<uint32_t>(sid);
             shm_buf = reinterpret_cast<const uint8_t*>(shm_va);
         } else {
@@ -626,14 +915,27 @@ bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     const bool rlc_ok = gcn_load_fw_blob(ring, chip, "rlc", shm_id, shm_buf, &rlc, true);
     const bool mec_ok = (d->gen != GcnGen::kSi) &&
                         gcn_load_fw_blob(ring, chip, "mec", shm_id, shm_buf, &mec, true);
-    const bool mec2_ok = mec_ok && gcn_load_fw_blob(ring, chip, "mec2", shm_id, shm_buf, &mec2, true);
+    const bool mec2_ok = (d->gen == GcnGen::kCik) && mec_ok &&
+                         gcn_load_fw_blob(ring, chip, "mec2", shm_id, shm_buf, &mec2, true);
 
-    if (shm_id != 0u) {
-        usr::shm_unmap(ring, shm_id);
-    }
     if (!ok) {
+        if (shm_id != 0u) usr::shm_unmap(ring, shm_id);
         pfp.release(); ce.release(); me.release(); rlc.release(); mec.release(); mec2.release();
         return false;
+    }
+
+    // VI / GFX8 discrete GPUs (Tonga, Fiji, Polaris) load CP/RLC/MEC microcode via SMU7.
+    if (d->gen == GcnGen::kVi) {
+        const bool smu_ok = gcn_vi_smu_load_ucode(ring, d, chip, dev_id, pci_rev, shm_id, shm_buf,
+                                                  pfp, ce, me, rlc, mec, rlc_ok, mec_ok);
+        if (shm_id != 0u) usr::shm_unmap(ring, shm_id);
+        pfp.release(); ce.release(); me.release(); rlc.release(); mec.release(); mec2.release();
+        if (!smu_ok) return false;
+        gcn_init_gfx_regs(d);
+        return true;
+    }
+    if (shm_id != 0u) {
+        usr::shm_unmap(ring, shm_id);
     }
 
     auto fw_dw = [](const GcnFwBlob& b, uint32_t i) -> uint32_t {
@@ -716,7 +1018,7 @@ bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
 // Safe CP bring-up: if CP is halted, attempts to load modern headered amdgpu/*.bin
 // (pfp/ce/me) microcode from VFS/NFS; then verifies ring liveness with a bounded EOP fence.
 // Never wedges bare-metal hardware if firmware is absent or CP does not respond.
-bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
+bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t pci_rev) {
     if (d->ring_va == 0 || d->wb_va == 0) return false;
 
     const uintptr_t me_cntl_reg = (d->gen == GcnGen::kSi) ? kRegSiCpMeCntl : kRegCikCpMeCntl;
@@ -776,7 +1078,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
         return false;
     }
     if ((me_cntl & kCpHaltMask) != 0u) {
-        if (!gcn_load_cp_microcode(ring, d, dev_id)) {
+        if (!gcn_load_cp_microcode(ring, d, dev_id, pci_rev)) {
             char msg[96]{};
             size_t p = 0;
             p = usr::append_str(msg, p, "[amd-gcn] cp halted me_cntl=0x");
@@ -787,7 +1089,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
             p = usr::append_str(msg, p, " ucode=FAIL\n");
             gcn_log_cons(ring, msg, p);
             d->ring_ready = false;
-            d->base.hw_warp_info = 3u;
+            if (d->base.hw_warp_info == 0u) d->base.hw_warp_info = 3u;
             return false;
         }
         loaded_ucode = true;
@@ -814,14 +1116,24 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
         (void)r32(d, me_cntl_reg);
         gcn_init_gfx_regs(d);
 
-        // Program CP_RB0 (RB_BUFSZ = log2(8192/2)=12, RB_BLKSZ = 2 -> 8 dwords)
+        // Program CP_RB0 (RB_BUFSZ = log2(8192/2)=12)
         // First reset RPTR to 0 via RB_RPTR_WR_ENA (bit 31) + RB_NO_UPDATE (bit 27).
-        w32(d, kRegCpRb0Cntl, (12u << 0) | (2u << 8) | (1u << 27) | (1u << 31));
+        const uint32_t rb_cntl = (d->gen == GcnGen::kVi)
+            ? ((12u << 0) | (10u << 8) | (3u << 15) | (1u << 22)) // RB_BUFSZ=12, BLKSZ=10, MTYPE=3, MIN_IB_AVAILSZ=1
+            : ((12u << 0) | (2u << 8));
+        w32(d, kRegCpRb0Cntl, rb_cntl | (1u << 27) | (1u << 31));
         w32(d, kRegCpRb0RptrWr, 0u);
         w32(d, kRegCpRb0Wptr, 0u);
         w32(d, kRegCpRb0RptrAddr, static_cast<uint32_t>(rptr_mc & 0xFFFFFFFCu));
         w32(d, kRegCpRb0RptrAddrHi, static_cast<uint32_t>(rptr_mc >> 32));
         w32(d, kRegCpRb0Base, static_cast<uint32_t>(ring_mc >> 8));
+        if (d->gen == GcnGen::kVi) {
+            w32(d, 0xC2C4u, static_cast<uint32_t>((ring_mc >> 8) >> 32)); // CP_RB0_BASE_HI
+            w32(d, 0xC164u, r32(d, 0xC164u) & ~0x40000000u);              // CP_RB_DOORBELL_CONTROL: disable doorbell
+            w32(d, 0xC2B8u, 7u);                                          // CP_MAX_CONTEXT
+            w32(d, 0xC140u, 0u);                                          // CP_ENDIAN_SWAP
+            w32(d, 0xC12Cu, 1u);                                          // CP_DEVICE_ID
+        }
         if (d->gen != GcnGen::kSi) {
             w32(d, 0xC1E4u, (0x16u << 8) | 0x30u); // CP_QUEUE_THRESHOLDS
             w32(d, kRegCpMeqThresholds, (0x30u << 16) | 0x60u);
@@ -832,7 +1144,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
             w32(d, kRegScratchUmsk, 0u);
             w32(d, kRegCpDebug, 0u);
         }
-        w32(d, kRegCpRb0Cntl, (12u << 0) | (2u << 8));
+        w32(d, kRegCpRb0Cntl, rb_cntl);
         (void)r32(d, kRegCpRb0Cntl);
 
         // Unhalt PFP, CE, and ME now that CP_RB0 is configured.
@@ -848,6 +1160,9 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     // followed by register setup via CP WRITE_DATA and a bounded probe fence.
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     if (d->gen != GcnGen::kSi) {
+        emit(pm4_type3(0x28u, 2u)); // PACKET3_CONTEXT_CONTROL
+        emit(0x80000000u);
+        emit(0x80000000u);
         emit(pm4_type3(0x12u, 1u)); // PACKET3_CLEAR_STATE
         emit(0u);
         auto pm4_wreg = [&](uint32_t reg_byte_off, uint32_t val) {
@@ -857,7 +1172,8 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
             emit(0u);
             emit(val);
         };
-        pm4_wreg(0x98F8u, 0x02010000u); // GB_ADDR_CONFIG (Kabini: 2 pipes, 256B, 1 SE, 32B SE tile)
+        const uint32_t gb_addr_cfg = gcn_gb_addr_config(d);
+        pm4_wreg(0x98F8u, gb_addr_cfg); // GB_ADDR_CONFIG
         pm4_wreg(0x9910u, 0x00000008u); // GB_TILE_MODE0 = ARRAY_1D_TILED_THIN1 + DEPTH micro-tiling
         pm4_wreg(0x9930u, 0x00400004u); // GB_TILE_MODE8 = ARRAY_LINEAR_ALIGNED + DISPLAY micro-tiling
         pm4_wreg(0x9934u, 0x00000000u); // GB_TILE_MODE9 = ARRAY_LINEAR_GENERAL
@@ -946,6 +1262,7 @@ void gcn_ring_disable(GcnDev* d) {
     d->ring_ready = false;
     d->base.hw_2d_accel = false;
     d->base.hw_3d_accel = false;
+    d->base.hw_warp1    = false;
 }
 
 bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
@@ -1060,7 +1377,7 @@ void gcn_wait_idle(FbDev* self) {
 // --- DCE6 / DCE8 / DCE10-11 Display / KMS, VBlank, HW Cursor, and I2C EDID ---
 struct GcnDdcCtx {
     const GcnDev* dev;
-    uintptr_t     port_off;
+    uintptr_t     base_reg;
 };
 
 void gcn_ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
@@ -1068,18 +1385,18 @@ void gcn_ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
     uint32_t en = 0u;
     if (!scl_hi) en |= kDdcClkBit;
     if (!sda_hi) en |= kDdcDataBit;
-    w32(c->dev, kRegDcGpioDdc1En + c->port_off, en);
-    (void)r32(c->dev, kRegDcGpioDdc1En + c->port_off);
+    w32(c->dev, c->base_reg + kDdcRegOffEn, en);
+    (void)r32(c->dev, c->base_reg + kDdcRegOffEn);
 }
 
 bool gcn_ddc_get_sda(void* ctx) {
     const auto* c = static_cast<const GcnDdcCtx*>(ctx);
-    return (r32(c->dev, kRegDcGpioDdc1Y + c->port_off) & kDdcDataBit) != 0u;
+    return (r32(c->dev, c->base_reg + kDdcRegOffY) & kDdcDataBit) != 0u;
 }
 
 bool gcn_ddc_get_scl(void* ctx) {
     const auto* c = static_cast<const GcnDdcCtx*>(ctx);
-    return (r32(c->dev, kRegDcGpioDdc1Y + c->port_off) & kDdcClkBit) != 0u;
+    return (r32(c->dev, c->base_reg + kDdcRegOffY) & kDdcClkBit) != 0u;
 }
 
 const i2c::BitBangOps kGcnDdcOps = {gcn_ddc_set_lines, gcn_ddc_get_sda, gcn_ddc_get_scl};
@@ -1087,24 +1404,26 @@ const i2c::BitBangOps kGcnDdcOps = {gcn_ddc_set_lines, gcn_ddc_get_sda, gcn_ddc_
 bool gcn_probe_edid(const GcnDev* d, EdidModeInfo* out) {
     if (!out) return false;
     *out = EdidModeInfo{};
-    for (uint32_t port = 0; port < 4u; ++port) {
-        const uintptr_t off = static_cast<uintptr_t>(port) * kDdcPortStride;
-        const uint32_t saved_mask = r32(d, kRegDcGpioDdc1Mask + off);
-        const uint32_t saved_en   = r32(d, kRegDcGpioDdc1En + off);
+    const uintptr_t ddc1_mask = (d->gen == GcnGen::kVi) ? kRegDcGpioDdc1MaskDce10
+                                                        : kRegDcGpioDdc1MaskDce68;
+    for (uint32_t port = 0; port < kMaxDdcPorts; ++port) {
+        const uintptr_t base = ddc1_mask + static_cast<uintptr_t>(port) * kDdcPortStride;
+        const uint32_t saved_mask = r32(d, base);
+        const uint32_t saved_en   = r32(d, base + kDdcRegOffEn);
         if (saved_mask == 0xFFFFFFFFu) continue;
 
-        w32(d, kRegDcGpioDdc1A + off, 0u);
-        w32(d, kRegDcGpioDdc1En + off, 0u);
-        w32(d, kRegDcGpioDdc1Mask + off, kDdcClkBit | kDdcDataBit);
+        w32(d, base + kDdcRegOffA, 0u);
+        w32(d, base + kDdcRegOffEn, 0u);
+        w32(d, base, kDdcClkBit | kDdcDataBit);
 
-        GcnDdcCtx ctx{d, off};
+        GcnDdcCtx ctx{d, base};
         i2c::BitBang ddc;
         edid_ddc_init(ddc, &kGcnDdcOps, &ctx, "dce DDC");
         const bool ok = edid_read(ddc.ad, out);
 
         // Restore DDC GPIO state so hardware DDC/AUX is untouched
-        w32(d, kRegDcGpioDdc1En + off, saved_en);
-        w32(d, kRegDcGpioDdc1Mask + off, saved_mask);
+        w32(d, base + kDdcRegOffEn, saved_en);
+        w32(d, base, saved_mask);
         if (ok && out->valid) return true;
     }
     return false;
@@ -1130,17 +1449,26 @@ void gcn_wait_vblank(const GcnDev* d) {
     }
 }
 
-uintptr_t gcn_detect_active_pipe(const GcnDev* d) {
+uintptr_t gcn_pipe_offset(const GcnDev* d, uint32_t pipe) {
+    if (pipe >= kMaxDcePipes) return 0u;
+    return (d->gen == GcnGen::kVi) ? kDcePipeOffsetsDce10[pipe]
+                                   : kDcePipeOffsetsDce68[pipe];
+}
+
+void gcn_detect_active_pipe(GcnDev* d) {
+    d->crtc_id  = 0u;
+    d->crtc_off = 0u;
     for (uint32_t pipe = 0; pipe < kMaxDcePipes; ++pipe) {
-        const uintptr_t off = static_cast<uintptr_t>(pipe) * kDcePipeStride;
+        const uintptr_t off = gcn_pipe_offset(d, pipe);
         const uint32_t crtc_ctrl = r32(d, kRegCrtcControl + off);
         const uint32_t grph_en   = r32(d, kRegGrphEnable + off);
         if (crtc_ctrl != 0xFFFFFFFFu && grph_en != 0xFFFFFFFFu &&
             (crtc_ctrl & 1u) != 0u && (grph_en & 1u) != 0u) {
-            return off;
+            d->crtc_id  = pipe;
+            d->crtc_off = off;
+            return;
         }
     }
-    return 0u;
 }
 
 bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
@@ -1160,8 +1488,10 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     // Clear initial framebuffer VRAM before exposing it on scanout
     gcn_clear_vram(d, 0u, pitch_px, width, height);
 
-    // Disable legacy VGA & lock CRTC updates
-    w32(d, kRegD1VgaControl, 0u);
+    // Disable legacy VGA on the active pipe & lock CRTC updates
+    const uintptr_t vga_reg = (d->crtc_id < kMaxDcePipes) ? kDceVgaControlRegs[d->crtc_id]
+                                                          : kRegD1VgaControl;
+    w32(d, vga_reg, r32(d, vga_reg) & ~1u);
     w32(d, kRegVgaHdpControl, (1u << 4)); // VGA_MEMORY_DISABLE
     w32(d, kRegVgaRenderControl, 0u);
     w32(d, kRegCrtcMasterUpdateLock + off, 1u);
@@ -1188,6 +1518,7 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     // Program DCE GRPH primary surface (32bpp ARGB8888 linear)
     const uint32_t fb_mc_lo = static_cast<uint32_t>(d->vram_mc_base & 0xFFFFFF00u);
     const uint32_t fb_mc_hi = static_cast<uint32_t>((d->vram_mc_base >> 32) & 0xFFu);
+    w32(d, kRegGrphFlipControl + off, 0u);
     w32(d, kRegGrphEnable + off, 1u);
     w32(d, kRegGrphControl + off, (2u << 0) | (0u << 8)); // 32bpp ARGB8888, LINEAR_GENERAL
     w32(d, kRegGrphSwapCntl + off, 0u);
@@ -1203,9 +1534,14 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     w32(d, kRegGrphXEnd + off, width);
     w32(d, kRegGrphYEnd + off, height);
 
-    w32(d, kRegDesktopHeight + off, height);
+    w32(d, kRegLbDataFormat + off, 0u);
+    w32(d, (d->gen == GcnGen::kSi ? kRegDesktopHeightSi : kRegLbDesktopHeight) + off, height);
+    w32(d, kRegSclMode + off, 0u);
+    w32(d, kRegSclBypassControl + off, 0u);
     w32(d, kRegViewportStart + off, 0u);
-    w32(d, kRegViewportSize + off, (width << 16) | height);
+    w32(d, kRegViewportSize + off, (width << 16) | ((height + 1u) & ~1u));
+    w32(d, kRegSclUpdate + off, 0u);
+    w32(d, kRegCrtcMasterUpdateMode + off, 0u);
 
     w32(d, kRegCrtcControl + off, 1u); // CRTC_MASTER_EN
     w32(d, kRegCrtcUpdateLock + off, 0u);
@@ -1271,6 +1607,9 @@ bool gcn_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, u
     const uintptr_t off = d->crtc_off;
     const uint64_t cur_mc = d->vram_mc_base + d->cursor_vram_off;
     w32(d, kRegCurUpdate + off, 1u << 16);
+    if (d->gen != GcnGen::kSi) {
+        w32(d, kRegAlphaControl + off, r32(d, kRegAlphaControl + off) | 1u); // CURSOR_ALPHA_BLND_ENA
+    }
     w32(d, kRegCurSurfaceAddrHi + off, static_cast<uint32_t>((cur_mc >> 32) & 0xFFu));
     w32(d, kRegCurSurfaceAddr + off, static_cast<uint32_t>(cur_mc & 0xFFFFFF00u));
     w32(d, kRegCurSize + off, (63u << 16) | 63u);
@@ -1287,10 +1626,22 @@ bool gcn_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
     d->cur_visible = visible;
 
     const uintptr_t off = d->crtc_off;
-    const uint32_t cx = (x < 0) ? 0u : static_cast<uint32_t>(x);
-    const uint32_t cy = (y < 0) ? 0u : static_cast<uint32_t>(y);
+    int32_t px = x - static_cast<int32_t>(d->cur_hot_x);
+    int32_t py = y - static_cast<int32_t>(d->cur_hot_y);
+    uint32_t xorig = 0u, yorig = 0u;
+    if (px < 0) {
+        xorig = (-px > 63) ? 63u : static_cast<uint32_t>(-px);
+        px = 0;
+    }
+    if (py < 0) {
+        yorig = (-py > 63) ? 63u : static_cast<uint32_t>(-py);
+        py = 0;
+    }
     w32(d, kRegCurUpdate + off, 1u << 16);
-    w32(d, kRegCurPosition + off, ((cx & 0xFFFFu) << 16) | (cy & 0xFFFFu));
+    w32(d, kRegCurPosition + off, ((static_cast<uint32_t>(px) & 0xFFFFu) << 16) |
+                                   (static_cast<uint32_t>(py) & 0xFFFFu));
+    w32(d, kRegCurHotSpot + off, (xorig << 16) | yorig);
+    w32(d, kRegCurSize + off, (63u << 16) | 63u);
     w32(d, kRegCurControl + off, (visible ? 1u : 0u) | (2u << 8));
     w32(d, kRegCurUpdate + off, 0u);
     return true;
@@ -1396,10 +1747,10 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, 0x28A94u, 0u);     // VGT_MULTI_PRIM_IB_RESET_EN
     pm4_set_context_reg(emit, 0x28AA0u, 0u);     // VGT_INSTANCE_STEP_RATE_0
     pm4_set_context_reg(emit, 0x28AA4u, 0u);     // VGT_INSTANCE_STEP_RATE_1
-    if (d->gen == GcnGen::kSi) {
-        pm4_set_context_reg(emit, 0x28AA8u, 0x7Fu); // SI IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
+    if (d->gen == GcnGen::kCik) {
+        pm4_set_uconfig_reg(emit, 0x30960u, 0x7Fu); // CIK IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
     } else {
-        pm4_set_uconfig_reg(emit, 0x30960u, 0x7Fu); // CIK/VI IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
+        pm4_set_context_reg(emit, 0x28AA8u, 0x7Fu); // SI/VI IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
     }
     pm4_set_context_reg(emit, 0x28A6Cu, 0u);         // VGT_GS_OUT_PRIM_TYPE
     pm4_set_context_reg(emit, 0x28C40u, 0u);         // PA_SC_SHADER_CONTROL
@@ -1416,8 +1767,10 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, 0x28BF4u, f2u(1.0f)); // PA_CL_GB_HORZ_DISC_ADJ
     pm4_set_context_reg(emit, 0x286D4u, 0u); // SPI_INTERP_CONTROL_0
     pm4_set_context_reg(emit, 0x286E8u, 0u); // SPI_TMPRING_SIZE
-    pm4_set_context_reg(emit, 0x28350u, 0u); // PA_SC_RASTER_CONFIG (Kabini 1SE/1SH/1RB = 0)
-    pm4_set_context_reg(emit, 0x28354u, 0u); // PA_SC_RASTER_CONFIG_1
+    uint32_t raster_cfg0 = 0u, raster_cfg1 = 0u;
+    gcn_raster_config(d, &raster_cfg0, &raster_cfg1);
+    pm4_set_context_reg(emit, 0x28350u, raster_cfg0); // PA_SC_RASTER_CONFIG
+    pm4_set_context_reg(emit, 0x28354u, raster_cfg1); // PA_SC_RASTER_CONFIG_1
     pm4_set_context_reg(emit, kCtxVgtVertexReuseBlockCntl, 14u);
     pm4_set_context_reg(emit, kCtxVgtOutDeallocCntl, 16u);
     pm4_set_context_reg(emit, kCtxDbRenderControl, 0u);
@@ -1966,6 +2319,10 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
     gcn_pipe_flush_rt(d);
 
     const bool reverse = (dst_vram_off == src_vram_off && dy > sy);
+    // Same-scanline right-shift overlap cannot be done safely with forward CP DMA
+    if (dst_vram_off == src_vram_off && dy == sy && dx > sx && dx < sx + w) {
+        return false;
+    }
     if (!reverse && dx == 0u && sx == 0u && w == pitch_px) {
         const uint64_t total64 = static_cast<uint64_t>(w) * h * 4u;
         const uint64_t dst_off = static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(dy) * pitch_px * 4u;
@@ -1975,6 +2332,7 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
             src_off + total64 <= d->base.vram_bytes) {
             if (!gcn_emit_dma_copy(d, d->vram_mc_base + dst_off, d->vram_mc_base + src_off,
                                    static_cast<uint32_t>(total64))) return false;
+            gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
             return true;
         }
     }
@@ -1987,6 +2345,7 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
         if (!gcn_emit_dma_copy(d, dst_mc, src_mc, w * 4u)) return false;
         if ((i & 63u) == 63u) gcn_ring_commit(d);
     }
+    gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
     return true;
 }
 
@@ -2000,6 +2359,7 @@ bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const size_t row_bytes = (w + 7u) / 8u;
     if (bits_len < row_bytes * h) return false;
     if (static_cast<size_t>(w) * h * 4u > kMonoScratchBytes) return false;
+    gcn_pipe_flush_rt(d);
 
     const uint32_t fg = abi::cpu_to_le32(fg_rgb & 0x00FFFFFFu);
     const uint32_t bg = abi::cpu_to_le32(bg_rgb & 0x00FFFFFFu);
@@ -2021,6 +2381,7 @@ bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         if (!gcn_emit_dma_copy(d, dst_mc, src_mc, w * 4u)) return false;
         if ((row & 63u) == 63u) gcn_ring_commit(d);
     }
+    gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
     gcn_ring_commit(d);
     return true;
 }
@@ -2029,6 +2390,7 @@ bool gcn_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                       uint32_t w, uint32_t h, uint16_t z16) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u || z_vram_off >= d->base.vram_bytes) return false;
+    gcn_pipe_flush_rt(d);
     if (d->last_z_clear_off != z_vram_off || d->last_z_clear_h != h) {
         d->last_z_off = 0xFFFFFFFFu;
     }
@@ -2056,6 +2418,7 @@ bool gcn_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                         uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u || z_vram_off >= d->base.vram_bytes) return false;
+    gcn_pipe_flush_rt(d);
     const uint32_t pitch_tile = ((pitch_px + 7u) >> 3);
     const uint32_t height_tile = ((h + 7u) >> 3);
     const uint64_t z16_bytes = ((static_cast<uint64_t>(pitch_tile) * 8u * height_tile * 8u * 2u) + 255u) & ~uint64_t(255u);
@@ -2670,7 +3033,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t vb_base   = tail_base - vb_pool_sz;
     const uintptr_t vram_va  = abi::pci_bar_va(pinfo, 0);
 
-    d.crtc_off = gcn_detect_active_pipe(&d);
+    gcn_detect_active_pipe(&d);
 
     d.base.name       = name;
     d.base.hw_present = true;
@@ -2733,7 +3096,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.ih_va = vram_va + d.ih_vram_off;
 
     // Safe CP bring-up: load amdgpu/radeon CP/RLC/MEC microcode if halted, enable HW 2D/3D if fence responds
-    if (gcn_ring_probe_init(ring, &d, pinfo.device)) {
+    if (gcn_ring_probe_init(ring, &d, pinfo.device, pinfo.rev)) {
         gcn_ih_init(&d);
         d.base.hw_2d_accel = true;
         d.base.hw_3d_accel = true;
@@ -2742,6 +3105,14 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.hw_tex16    = true;
         d.base.hw_stencil  = true;
         gcn_pipe_attach(&d);
+    }
+
+    // Probe EDID non-destructively so /dev/fb0/edid is available even in GOP/BIOS mode
+    static EdidModeInfo s_gcn_edid{};
+    s_gcn_edid = EdidModeInfo{};
+    if (gcn_probe_edid(&d, &s_gcn_edid)) {
+        d.base.edid_data = s_gcn_edid.raw;
+        d.base.edid_len  = sizeof(s_gcn_edid.raw);
     }
 
     // 1. Adopt active BIOS VBE / UEFI GOP 32bpp mode if already configured
@@ -2787,13 +3158,9 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    // 3. Probe EDID over DCE DDC1..4 I2C and set preferred VESA mode (fallback 1024x768)
+    // 3. Set preferred EDID VESA mode (fallback 1024x768)
     uint32_t mode_w = 1024u, mode_h = 768u;
-    static EdidModeInfo s_gcn_edid{};
-    s_gcn_edid = EdidModeInfo{};
-    if (gcn_probe_edid(&d, &s_gcn_edid)) {
-        d.base.edid_data = s_gcn_edid.raw;
-        d.base.edid_len  = sizeof(s_gcn_edid.raw);
+    if (s_gcn_edid.valid) {
         edid_pick_supported_mode(s_gcn_edid, &mode_w, &mode_h);
     }
     if (!gcn_hw_set_mode(&d.base, mode_w, mode_h, 32u)) {

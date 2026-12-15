@@ -32,18 +32,28 @@ constexpr uintptr_t kRegHdpNonsurfaceBase       = 0x2C04;
 constexpr uintptr_t kRegHdpMemCoherencyFlush    = 0x5480;
 constexpr uintptr_t kRegHdpRegCoherencyFlush    = 0x54A0;
 
-// DCE6 / DCE8 / DCE10-11 DDC GPIO Bit-Bang Registers (DDC1..DDC4, stride 0x10)
-constexpr uintptr_t kRegDcGpioDdc1Mask          = 0x64B0;
-constexpr uintptr_t kRegDcGpioDdc1A             = 0x64B4;
-constexpr uintptr_t kRegDcGpioDdc1En            = 0x64B8;
-constexpr uintptr_t kRegDcGpioDdc1Y             = 0x64BC;
+// DCE6 / DCE8 / DCE10-11 DDC GPIO Bit-Bang Registers (DDC1..DDC6, stride 0x10)
+constexpr uintptr_t kRegDcGpioDdc1MaskDce68     = 0x6530;  // 0x194C * 4 (DCE6 / DCE8)
+constexpr uintptr_t kRegDcGpioDdc1MaskDce10     = 0x121A0; // 0x4868 * 4 (DCE10 / DCE11)
+constexpr uintptr_t kDdcRegOffA                 = 0x0004;
+constexpr uintptr_t kDdcRegOffEn                = 0x0008;
+constexpr uintptr_t kDdcRegOffY                 = 0x000C;
 constexpr uintptr_t kDdcPortStride              = 0x0010;
+constexpr uint32_t  kMaxDdcPorts                = 6u;
 constexpr uint32_t  kDdcClkBit                  = 1u << 0;
 constexpr uint32_t  kDdcDataBit                 = 1u << 8;
 
-// DCE6 / DCE8 / DCE10-11 Display Engine (CRTC0 base; CRTC0..5 stride = 0x0C00)
-constexpr uintptr_t kDcePipeStride              = 0x0C00;
+// DCE6 / DCE8 / DCE10-11 Display Engine per-pipe register byte offsets (CRTC0..5)
 constexpr uint32_t  kMaxDcePipes                = 6u;
+constexpr uintptr_t kDcePipeOffsetsDce68[kMaxDcePipes] = {
+    0x0000, 0x0C00, 0x9800, 0xA400, 0xB000, 0xBC00
+};
+constexpr uintptr_t kDcePipeOffsetsDce10[kMaxDcePipes] = {
+    0x0000, 0x0800, 0x1000, 0x9800, 0xA000, 0xA800
+};
+constexpr uintptr_t kDceVgaControlRegs[kMaxDcePipes] = {
+    0x0330, 0x0338, 0x03E0, 0x03E4, 0x03E8, 0x03EC
+};
 
 constexpr uintptr_t kRegGrphEnable              = 0x6800;
 constexpr uintptr_t kRegGrphControl             = 0x6804;
@@ -68,27 +78,34 @@ constexpr uintptr_t kRegCurSize                 = 0x69A0;
 constexpr uintptr_t kRegCurSurfaceAddrHi        = 0x69A4;
 constexpr uintptr_t kRegCurPosition             = 0x69A8;
 constexpr uintptr_t kRegCurHotSpot              = 0x69AC;
-constexpr uintptr_t kRegCurUpdate               = 0x69B4;
+constexpr uintptr_t kRegCurUpdate               = 0x69B8; // 0x1A6E * 4
+constexpr uintptr_t kRegAlphaControl            = 0x6AF0; // 0x1ABC * 4
 
-constexpr uintptr_t kRegDesktopHeight           = 0x6B04;
-constexpr uintptr_t kRegViewportStart           = 0x6D70;
-constexpr uintptr_t kRegViewportSize            = 0x6D74;
+constexpr uintptr_t kRegLbDataFormat            = 0x6B00; // 0x1AC0 * 4
+constexpr uintptr_t kRegDesktopHeightSi         = 0x6B04; // 0x1AC1 * 4 (DCE6)
+constexpr uintptr_t kRegLbDesktopHeight         = 0x6B0C; // 0x1AC3 * 4 (DCE8 / DCE10-11)
+constexpr uintptr_t kRegSclMode                 = 0x6D08; // 0x1B42 * 4
+constexpr uintptr_t kRegSclBypassControl        = 0x6D14; // 0x1B45 * 4
+constexpr uintptr_t kRegSclUpdate               = 0x6D44; // 0x1B51 * 4
+constexpr uintptr_t kRegViewportStart           = 0x6D70; // 0x1B5C * 4
+constexpr uintptr_t kRegViewportSize            = 0x6D74; // 0x1B5D * 4
 
-constexpr uintptr_t kRegCrtcHTotal              = 0x6E00;
-constexpr uintptr_t kRegCrtcHBlankStartEnd      = 0x6E04;
-constexpr uintptr_t kRegCrtcHSyncA              = 0x6E08;
-constexpr uintptr_t kRegCrtcHSyncACntl          = 0x6E0C;
-constexpr uintptr_t kRegCrtcVTotal              = 0x6E20;
-constexpr uintptr_t kRegCrtcVBlankStartEnd      = 0x6E24;
-constexpr uintptr_t kRegCrtcVSyncA              = 0x6E28;
-constexpr uintptr_t kRegCrtcVSyncACntl          = 0x6E2C;
-constexpr uintptr_t kRegCrtcControl             = 0x6E80;
-constexpr uintptr_t kRegCrtcBlankControl        = 0x6E84;
-constexpr uintptr_t kRegCrtcInterlaceCntl       = 0x6E88;
-constexpr uintptr_t kRegCrtcStatus              = 0x6E9C;
-constexpr uintptr_t kRegCrtcStatusPosition      = 0x6EA0;
-constexpr uintptr_t kRegCrtcUpdateLock          = 0x6ED4;
-constexpr uintptr_t kRegCrtcMasterUpdateLock    = 0x6EF4;
+constexpr uintptr_t kRegCrtcHTotal              = 0x6E00; // 0x1B80 * 4
+constexpr uintptr_t kRegCrtcHBlankStartEnd      = 0x6E04; // 0x1B81 * 4
+constexpr uintptr_t kRegCrtcHSyncA              = 0x6E08; // 0x1B82 * 4
+constexpr uintptr_t kRegCrtcHSyncACntl          = 0x6E0C; // 0x1B83 * 4
+constexpr uintptr_t kRegCrtcVTotal              = 0x6E1C; // 0x1B87 * 4
+constexpr uintptr_t kRegCrtcVBlankStartEnd      = 0x6E34; // 0x1B8D * 4
+constexpr uintptr_t kRegCrtcVSyncA              = 0x6E38; // 0x1B8E * 4
+constexpr uintptr_t kRegCrtcVSyncACntl          = 0x6E3C; // 0x1B8F * 4
+constexpr uintptr_t kRegCrtcControl             = 0x6E70; // 0x1B9C * 4
+constexpr uintptr_t kRegCrtcBlankControl        = 0x6E74; // 0x1B9D * 4
+constexpr uintptr_t kRegCrtcInterlaceCntl       = 0x6E78; // 0x1B9E * 4
+constexpr uintptr_t kRegCrtcStatus              = 0x6E8C; // 0x1BA3 * 4
+constexpr uintptr_t kRegCrtcStatusPosition      = 0x6E90; // 0x1BA4 * 4
+constexpr uintptr_t kRegCrtcUpdateLock          = 0x6ED4; // 0x1BB5 * 4
+constexpr uintptr_t kRegCrtcMasterUpdateLock    = 0x6EF4; // 0x1BBD * 4
+constexpr uintptr_t kRegCrtcMasterUpdateMode    = 0x6EF8; // 0x1BBE * 4
 
 // GRBM & Command Processor (CP)
 constexpr uintptr_t kRegGrbmStatus              = 0x8010;
@@ -417,6 +434,7 @@ struct GcnDev {
     uint32_t     ih_vram_off = 0;
     uintptr_t    ih_va = 0;
 
+    uint32_t     crtc_id = 0;
     uintptr_t    crtc_off = 0;
     uint64_t     vram_mc_base = 0;
 
@@ -601,7 +619,7 @@ struct GcnShaderProg {
              (static_cast<uint32_t>(vsrc1) << 9) | (src0 & 0x1FFu));
     }
     void v_cmp_u32(uint8_t op, uint16_t src0, uint8_t vsrc1) {
-        const uint32_t op_enc = (gen == GcnGen::kVi) ? (0xE8u + op) : (0xC0u + op);
+        const uint32_t op_enc = (gen == GcnGen::kVi) ? (0xC8u + op) : (0xC0u + op);
         emit(0x7C000000u | ((op_enc & 0xFFu) << 17) |
              (static_cast<uint32_t>(vsrc1) << 9) | (src0 & 0x1FFu));
     }
