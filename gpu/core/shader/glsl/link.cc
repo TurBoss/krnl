@@ -249,6 +249,7 @@ void Linker::varyings() {
         if (f.qual != Qual::kVarying || f.bi != Bi::kNone || !(use[1][i].flags & kSymUsed)) continue;
         const char* nm = fs.names.str(f.name);
         const uint32_t v = find_sym(vs, nm);
+        if (v == kNone && (vs.flags & kShFixedFunction)) continue; // undefined with fixed-function vertex processing
         if (v == kNone || vs.syms[v].qual != Qual::kVarying) {
             error("fragment shader varying '", nm, "' is not declared in the vertex shader");
             continue;

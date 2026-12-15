@@ -80,7 +80,8 @@ struct Edge;
 
 // Shader flags
 constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 1u << 2, kShFragData = 1u << 3,
-                   kShInvariantAll = 1u << 4; // #pragma STDGL invariant(all)
+                   kShInvariantAll = 1u << 4, // #pragma STDGL invariant(all)
+                   kShFixedFunction = 1u << 5; // stand-in for a fixed-function stage, set by the caller
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {

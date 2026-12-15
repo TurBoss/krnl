@@ -609,7 +609,9 @@ constexpr char kFfFragment[] = "void main() { gl_FragColor = gl_Color; }\n";
 
 bool compile_ff(gpu::shader::Stage stage, sl::Shader& out) {
     const char* src = stage == gpu::shader::Stage::kVertex ? kFfVertex : kFfFragment;
-    return sl::compile(stage, src, cstr_len(src), S()->opt, out);
+    if (!sl::compile(stage, src, cstr_len(src), S()->opt, out)) return false;
+    out.flags |= sl::kShFixedFunction;
+    return true;
 }
 
 bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stage stage,
