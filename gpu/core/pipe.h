@@ -149,6 +149,13 @@ struct Attrib {
     uint32_t offset = 0;
 };
 
+// Polygon edge flags (kPipeSetEdgeFlags): byte at mem + vertex id * stride
+struct EdgeFlags {
+    Mem mem;
+    uint32_t stride = 0;
+    bool on = false;
+};
+
 struct IndexBuffer {
     Mem mem;
     uint32_t index_bytes = 0; // 0 = unbound
@@ -179,6 +186,7 @@ struct State {
     Shader* fs = nullptr;
     const shader::Module* vs_ir = nullptr; // for drivers or the fallback that need the IR at draw time
     const shader::Module* fs_ir = nullptr;
+    EdgeFlags edge;
     VertexBuffer vb[kMaxVertexBuffers];
     Attrib attrib[kMaxAttribs];
     uint32_t nattrib = 0;

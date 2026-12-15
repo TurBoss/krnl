@@ -113,6 +113,7 @@ struct GlslState {
     Vec<uint8_t> scratch;
     Vec<uint32_t> idx;
     Vec<float> imm;
+    Vec<uint8_t> imm_edge; // glEdgeFlag per immediate vertex
     uint8_t imm_locs[kMaxAttribs];
     uint32_t imm_nlocs = 0;
     GLenum imm_mode = 0;
@@ -1284,11 +1285,52 @@ ProgObj* active_prog() {
     return nullptr;
 }
 
-bool prepare(uint32_t lo, uint32_t hi, uint32_t extra) {
+// Edge flags matter for outlines of independent triangles, quads and polygons (GL 2.1 section 3.5.4)
+bool edge_flags_used(GLenum mode) {
+    const GlContext& g = ctx();
+    return (mode == GL_TRIANGLES || mode == GL_QUADS || mode == GL_POLYGON) &&
+           (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL);
+}
+
+// Streams n flags (null: all boundary edges) or none if every flag is set; stream space reserved by the caller
+void emit_edge_flags(const uint8_t* flags, uint32_t n) {
+    GlslState* st = S();
+    uint32_t w[4];
+    hdr(w, GpuCmdOp::kPipeSetEdgeFlags, 4);
+    w[1] = abi::kPipeNone, w[2] = 0, w[3] = 1;
+    bool all = true;
+    for (uint32_t i = 0; flags && i < n && all; ++i) all = flags[i] != 0;
+    if (!all) w[1] = st->stream_h, w[2] = stream_put(flags, n);
+    emit(key_of(GpuCmdOp::kPipeSetEdgeFlags), w, 4);
+}
+
+uint32_t edge_bytes(uint32_t n) { return (n + 15u) & ~15u; }
+
+// Edge flags of vertices [lo, hi] from GL_EDGE_FLAG_ARRAY or the current flag
+bool emit_array_edge_flags(GLenum mode, uint32_t lo, uint32_t hi) {
+    GlContext& g = ctx();
+    GlslState* st = S();
+    const uint32_t n = hi - lo + 1u;
+    if (!edge_flags_used(mode) || (!g.va_edge_en && g.edge_flag)) return emit_edge_flags(nullptr, 0), true;
+    if (!st->scratch.resize(n)) return false;
+    uint8_t* out = st->scratch.data();
+    Src s;
+    const bool arr = g.va_edge_en && make_src(g.va_edge_ptr, g.va_edge_vbo, 1, GL_UNSIGNED_BYTE, false, g.va_edge_stride, s);
+    const GlBuffer* vb = arr && s.vbo ? find_buf(g, s.vbo) : nullptr;
+    for (uint32_t i = 0; i < n; ++i) {
+        const size_t at = size_t{s.stride} * (lo + i);
+        out[i] = !arr ? (g.edge_flag ? 1u : 0u) : (vb && s.off + at >= vb->size) ? 1u : s.cpu[at] != 0;
+    }
+    emit_edge_flags(out, n);
+    return true;
+}
+
+bool prepare(GLenum mode, uint32_t lo, uint32_t hi, uint32_t extra) {
     ProgObj* p = active_prog();
     if (!p) return false;
     emit_program_state(*p);
-    return emit_vertices(*p, lo, hi, extra);
+    const uint32_t eb = edge_flags_used(mode) ? edge_bytes(hi - lo + 1u) : 0u;
+    return emit_vertices(*p, lo, hi, extra + eb) && emit_array_edge_flags(mode, lo, hi);
 }
 
 bool native_prim(GLenum mode, abi::PipePrim& prim) {
@@ -2042,7 +2084,7 @@ void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count) {
     abi::PipePrim prim;
     const bool native = native_prim(mode, prim);
     if (!native && !build_tris(mode, nullptr, n)) return set_err(GL_OUT_OF_MEMORY);
-    if (!prepare(lo, lo + n - 1u, native ? 0u : idx_bytes())) return;
+    if (!prepare(mode, lo, lo + n - 1u, native ? 0u : idx_bytes())) return;
     draw_range(mode, n);
 }
 
@@ -2078,11 +2120,11 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         if (!seq.resize(n)) return set_err(GL_OUT_OF_MEMORY);
         for (uint32_t i = 0; i < n; ++i) seq[i] = at(i) - lo;
         if (!build_tris(mode, seq.data(), n)) return set_err(GL_OUT_OF_MEMORY);
-        if (prepare(lo, hi, idx_bytes())) draw_range(mode, n);
+        if (prepare(mode, lo, hi, idx_bytes())) draw_range(mode, n);
         return;
     }
     const bool stream_ib = !g.bound_ibo || ib == 1;
-    if (!prepare(lo, hi, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
+    if (!prepare(mode, lo, hi, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
     if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi);
     const uint32_t h = mirror(g.bound_ibo);
@@ -2100,6 +2142,7 @@ void glsl_imm_begin(GLenum mode) {
     if (!p) return;
     st->imm_mode = mode;
     st->imm.clear();
+    st->imm_edge.clear();
     st->imm_nlocs = 0;
     for (const sl::Attribute& a : p->prg.attribs)
         for (uint32_t k = 0; k < a.locs && st->imm_nlocs < kMaxAttribs; ++k)
@@ -2119,7 +2162,7 @@ void glsl_imm_vertex(float x, float y, float z, float w) {
         }
         st->imm.append(v, 4);
     }
-    if (st->imm.failed()) set_err(GL_OUT_OF_MEMORY);
+    if (!st->imm_edge.push(ctx().edge_flag ? 1u : 0u) || st->imm.failed()) set_err(GL_OUT_OF_MEMORY);
 }
 
 void glsl_imm_end() {
@@ -2136,9 +2179,15 @@ void glsl_imm_end() {
     emit_program_state(*p);
     // Interleaved float4 per active location, one vertex buffer slot per location
     const uint32_t bytes = n * stride;
-    if (!stream_reserve(bytes + 16u + (native ? 0u : idx_bytes()))) { st->imm.clear(); return; }
+    const bool edges = edge_flags_used(st->imm_mode) && st->imm_edge.size() == n;
+    if (!stream_reserve(bytes + 16u + (native ? 0u : idx_bytes()) + (edges ? edge_bytes(n) : 0u))) {
+        st->imm.clear();
+        return;
+    }
     const uint32_t off = stream_put(st->imm.data(), bytes);
+    emit_edge_flags(edges ? st->imm_edge.data() : nullptr, n);
     st->imm.clear();
+    st->imm_edge.clear();
     uint32_t w[2 + 4 * kMaxAttribs];
     for (uint32_t i = 0; i < st->imm_nlocs; ++i) {
         const uint32_t loc = st->imm_locs[i];
@@ -2880,6 +2929,8 @@ void glArrayElement(GLint i) {
     if (g.va_sec_en && fetch(g.va_sec_ptr, g.va_sec_vbo, g.va_sec_sz, g.va_sec_type, true, g.va_sec_stride, v))
         glSecondaryColor3f(v[0], v[1], v[2]);
     if (g.va_fog_en && fetch(g.va_fog_ptr, g.va_fog_vbo, 1, g.va_fog_type, false, g.va_fog_stride, v)) glFogCoordf(v[0]);
+    if (g.va_edge_en && fetch(g.va_edge_ptr, g.va_edge_vbo, 1, GL_UNSIGNED_BYTE, false, g.va_edge_stride, v))
+        glEdgeFlag(v[0] != 0.0f);
     for (uint32_t u = 0; u < kMaxTexUnits; ++u) {
         const GlTexUnit& tu = g.tex_units[u];
         if (tu.va_uv_en && fetch(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, GL_FLOAT, false, tu.va_uv_stride, v))

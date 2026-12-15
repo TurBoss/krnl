@@ -47,7 +47,7 @@ struct Vtx {
     float win[4]; // window x, y, z and 1/w (valid when w > 0)
     uint64_t code;
     float psize;
-    uint32_t pad;
+    uint32_t edge; // kPipeSetEdgeFlags: the edge from this vertex is a boundary edge
 };
 static_assert(sizeof(Vtx) == 48);
 constexpr uint32_t kHdr = sizeof(Vtx) / 4;
@@ -452,6 +452,9 @@ struct Ctx {
     void shade(const int32_t* slots, const uint32_t* vids, uint32_t n);
 
     void put(int32_t s, bool last);
+    uint8_t edge_bits(int32_t a, int32_t b, int32_t c, uint32_t m) {
+        return static_cast<uint8_t>(m & (vtx(a)->edge | vtx(b)->edge << 1 | vtx(c)->edge << 2));
+    }
     void restart();
     void carry();
 
@@ -783,6 +786,15 @@ void Ctx::to_window(Vtx* v) const {
 }
 
 void Ctx::shade(const int32_t* slots, const uint32_t* vids, uint32_t n) {
+    const pipe::EdgeFlags& ef = st->edge;
+    for (uint32_t l = 0; l < n; ++l) {
+        uint32_t e = 1;
+        if (ef.on) {
+            const uint64_t off = uint64_t{vids[l]} * ef.stride;
+            e = ef.mem.vram < vram_size && off < ef.mem.size && off < vram_size - ef.mem.vram ? *mem_at(vram, ef.mem.vram + off) != 0 : 1;
+        }
+        vtx(slots[l])->edge = e;
+    }
     for (const VsIn& in : vins) {
         ip::Reg& r = *vm.in(in.reg);
         for (uint32_t l = 0; l < n; ++l) {
@@ -848,7 +860,7 @@ void Ctx::put(int32_t s, bool last) {
         break;
     case PipePrim::kTriangles:
         if (an % 3 == 0) aa = s;
-        else if (an % 3 == 2) tri(aa, ab, s);
+        else if (an % 3 == 2) tri(aa, ab, s, edge_bits(aa, ab, s, 7));
         break;
     case PipePrim::kTriangleStrip:
         if (an >= 2) {
@@ -866,7 +878,7 @@ void Ctx::put(int32_t s, bool last) {
     case PipePrim::kQuads:
         if (an % 4 == 0) af = s;
         else if (an % 4 == 1) aa = s;
-        else if (an % 4 == 3) tri(af, aa, s, 5), tri(aa, ab, s, 3);
+        else if (an % 4 == 3) tri(af, aa, s, edge_bits(af, aa, s, 5)), tri(aa, ab, s, edge_bits(aa, ab, s, 3));
         break;
     case PipePrim::kQuadStrip:
         if (an >= 3 && (an & 1)) tri(af, aa, s, 3), tri(ab, af, s, 5);
@@ -874,7 +886,7 @@ void Ctx::put(int32_t s, bool last) {
         break;
     case PipePrim::kPolygon:
         if (!an) af = s;
-        else if (an >= 2) tri(af, ab, s, static_cast<uint8_t>((an == 2 ? 1 : 0) | 2 | (last ? 4 : 0)), vtx(af));
+        else if (an >= 2) tri(af, ab, s, edge_bits(af, ab, s, (an == 2 ? 1 : 0) | 2 | (last ? 4 : 0)), vtx(af));
         break;
     }
     ab = s;

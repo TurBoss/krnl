@@ -210,6 +210,10 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment || !dr.count) return false;
     if (!targets_ok(d, st) || (!st.ncolor && !st.zs.valid())) return false;
     if (dr.prim == abi::PipePrim::kPoints && (st.rs.flags & abi::kPipeRsPointSprite)) return false;
+    // Per-vertex edge flags need the EDGEFLAG method between pushed vertices (nv50_push.c); not implemented
+    if (st.edge.on && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
+                       dr.prim == abi::PipePrim::kPolygon))
+        return false;
     if (!linkage_fits(*vp, *fp, st.rs.flags & abi::kPipeRsTwoSide) || !vertex_ok(d, st, *vp, dr)) return false;
     const Prog* progs[P::kStages] = {vp, fp};
     for (uint32_t s = 0; s < P::kStages; ++s) {

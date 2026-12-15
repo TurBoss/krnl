@@ -1104,6 +1104,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     for (auto& a : g.attribs) a.size = 4, a.type = GL_FLOAT;
     g.cur_r = g.cur_g = g.cur_b = g.cur_a = 1.0f;
     g.cur_nz = 1.0f;
+    g.edge_flag = true;
     g.cur_index = 1.0f, g.raster_index = 1.0f, g.index_mask = ~0u;
     for (float& s : g.px_scale) s = 1.0f;
     g.depth_scale = 1.0f;
@@ -1604,7 +1605,7 @@ static void set_gl_cap(GLenum cap, bool en) {
     else if (cap == GL_COLOR_MATERIAL)        apply(g.color_mat_en, false), color_material_apply();
     // Client array enables through glEnable, as compatibility profiles accept (Mesa _mesa_set_enable)
     else if (cap == GL_VERTEX_ARRAY || cap == GL_COLOR_ARRAY || cap == GL_NORMAL_ARRAY || cap == GL_TEXTURE_COORD_ARRAY ||
-             cap == GL_SECONDARY_COLOR_ARRAY || cap == GL_FOG_COORD_ARRAY)
+             cap == GL_SECONDARY_COLOR_ARRAY || cap == GL_FOG_COORD_ARRAY || cap == GL_EDGE_FLAG_ARRAY)
         en ? glEnableClientState(cap) : glDisableClientState(cap);
     else if (cap == GL_NORMALIZE)             apply(g.normalize_en, false);
     else if (cap == GL_RESCALE_NORMAL)        apply(g.rescale_norm_en, false);
@@ -1674,7 +1675,8 @@ static int cap_state(GLenum cap) {
     if (cap == GL_SECONDARY_COLOR_ARRAY)      return g.va_sec_en ? 1 : 0;
     if (cap == GL_FOG_COORD_ARRAY)            return g.va_fog_en ? 1 : 0;
     if (cap == GL_TEXTURE_COORD_ARRAY)        return g.tex_units[g.client_tex_unit].va_uv_en ? 1 : 0;
-    if (cap == GL_INDEX_ARRAY || cap == GL_EDGE_FLAG_ARRAY) return 0;
+    if (cap == GL_EDGE_FLAG_ARRAY)            return g.va_edge_en ? 1 : 0;
+    if (cap == GL_INDEX_ARRAY) return 0;
     bool unit;
     const int b = misc_cap_bit(cap, unit);
     if (b < 0) return -1;
@@ -1834,6 +1836,7 @@ void glPushAttrib(GLbitfield mask) {
     s.cur_nx = g.cur_nx; s.cur_ny = g.cur_ny; s.cur_nz = g.cur_nz;
     s.cur_sec_r = g.cur_sec_r; s.cur_sec_g = g.cur_sec_g; s.cur_sec_b = g.cur_sec_b;
     s.cur_fog_coord = g.cur_fog_coord;
+    s.edge_flag = g.edge_flag;
     s.vp = g.vp;
     s.sc_x = g.sc_x; s.sc_y = g.sc_y; s.sc_w = g.sc_w; s.sc_h = g.sc_h;
     s.vp_gl_y = g.vp_gl_y;
@@ -1897,6 +1900,7 @@ void glPopAttrib() {
         g.cur_nx = s.cur_nx; g.cur_ny = s.cur_ny; g.cur_nz = s.cur_nz;
         g.cur_sec_r = s.cur_sec_r; g.cur_sec_g = s.cur_sec_g; g.cur_sec_b = s.cur_sec_b;
         g.cur_fog_coord = s.cur_fog_coord;
+        g.edge_flag = s.edge_flag;
     }
     if (m & GL_VIEWPORT_BIT) g.vp = s.vp, g.vp_gl_y = s.vp_gl_y;
     if (m & GL_SCISSOR_BIT)
@@ -2231,6 +2235,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.depth_func);
     } else if (pname == GL_SHADE_MODEL) {
         params[0] = static_cast<GLint>(g.shade_model);
+    } else if (pname == GL_EDGE_FLAG) {
+        params[0] = g.edge_flag ? 1 : 0;
     } else if (pname == GL_CULL_FACE_MODE) {
         params[0] = static_cast<GLint>(g.cull_face);
     } else if (pname == GL_FRONT_FACE) {
@@ -2320,8 +2326,13 @@ void glColor4d(GLdouble r, GLdouble g, GLdouble b, GLdouble a) { glColor4f(stati
 void glTexCoord1f(GLfloat s) { glTexCoord2f(s, 0.0f); }
 void glTexCoord3f(GLfloat s, GLfloat t, GLfloat r) { glMultiTexCoord4f(GL_TEXTURE0, s, t, r, 1.0f); }
 void glTexCoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q) { glMultiTexCoord4f(GL_TEXTURE0, s, t, r, q); }
-void glEdgeFlag(GLboolean /*flag*/) {}
-void glEdgeFlagv(const GLboolean* /*flag*/) {}
+void glEdgeFlag(GLboolean flag) {
+    if (dl_record(DlOp{DlOpKind::kEdgeFlag, flag != GL_FALSE ? 1u : 0u, {}})) return;
+    ctx().edge_flag = flag != GL_FALSE;
+}
+void glEdgeFlagv(const GLboolean* flag) {
+    if (flag) glEdgeFlag(*flag);
+}
 void glLineStipple(GLint factor, GLushort pattern) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     flush_tris();
@@ -2338,7 +2349,11 @@ void glLogicOp(GLenum opcode) {
 void glClearAccum(GLfloat /*r*/, GLfloat /*g*/, GLfloat /*b*/, GLfloat /*a*/) {}
 void glPixelMapfv(GLenum /*map*/, GLsizei /*mapsize*/, const GLfloat* /*values*/) {}
 void glFeedbackBuffer(GLsizei /*size*/, GLenum /*type*/, GLfloat* /*buffer*/) {}
-void glEdgeFlagPointer(GLsizei /*stride*/, const GLvoid* /*pointer*/) {}
+void glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer) {
+    if (stride < 0) return set_err(GL_INVALID_VALUE);
+    GlContext& g = ctx();
+    g.va_edge_stride = stride, g.va_edge_ptr = pointer, g.va_edge_vbo = g.bound_vbo;
+}
 void glPolygonStipple(const GLubyte* mask) {
     GlContext& g = ctx();
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
@@ -3786,6 +3801,7 @@ static void exec_list(const DisplayList& dl) {
             case DlOpKind::kRasterPos4f: glRasterPos4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kWindowPos3f: glWindowPos3f(op.f[0], op.f[1], op.f[2]); break;
             case DlOpKind::kIndexf:     glIndexf(op.f[0]); break;
+            case DlOpKind::kEdgeFlag:   glEdgeFlag(op.e0 ? GL_TRUE : GL_FALSE); break;
             case DlOpKind::kColor4f:    glColor4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kNormal3f:   glNormal3f(op.f[0], op.f[1], op.f[2]); break;
             case DlOpKind::kTexCoord2f: glTexCoord4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
@@ -3892,6 +3908,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.va_norm_vbo == id) { g.va_norm_vbo = 0u; g.va_norm_ptr = nullptr; }
             if (g.va_sec_vbo == id)  { g.va_sec_vbo = 0u;  g.va_sec_ptr = nullptr; }
             if (g.va_fog_vbo == id)  { g.va_fog_vbo = 0u;  g.va_fog_ptr = nullptr; }
+            if (g.va_edge_vbo == id) { g.va_edge_vbo = 0u; g.va_edge_ptr = nullptr; }
             for (size_t u = 0u; u < kMaxTexUnits; ++u) {
                 if (g.tex_units[u].va_uv_vbo == id) {
                     g.tex_units[u].va_uv_vbo = 0u;
@@ -3960,6 +3977,7 @@ void glEnableClientState(GLenum array) {
     else if (array == GL_NORMAL_ARRAY)          g.va_norm_en = true;
     else if (array == GL_SECONDARY_COLOR_ARRAY) g.va_sec_en = true;
     else if (array == GL_FOG_COORD_ARRAY)       g.va_fog_en = true;
+    else if (array == GL_EDGE_FLAG_ARRAY)       g.va_edge_en = true;
     else if (array == GL_TEXTURE_COORD_ARRAY)   g.tex_units[g.client_tex_unit].va_uv_en = true;
 }
 
@@ -3970,6 +3988,7 @@ void glDisableClientState(GLenum array) {
     else if (array == GL_NORMAL_ARRAY)          g.va_norm_en = false;
     else if (array == GL_SECONDARY_COLOR_ARRAY) g.va_sec_en = false;
     else if (array == GL_FOG_COORD_ARRAY)       g.va_fog_en = false;
+    else if (array == GL_EDGE_FLAG_ARRAY)       g.va_edge_en = false;
     else if (array == GL_TEXTURE_COORD_ARRAY)   g.tex_units[g.client_tex_unit].va_uv_en = false;
 }
 

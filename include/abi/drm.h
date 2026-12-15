@@ -243,6 +243,9 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetStipple     = 0x021C, // [hdr, line_factor (1..256), line_pattern (16 bits, bit 0 first), poly rows (32):
                                   //  row 0 at window y % 32 == 0 in the kPipeRsFragCoordLowerLeft orientation,
                                   //  pixel x % 32 == i at bit 31 - i]; used with kPipeRsLineStipple / PolyStipple
+    kPipeSetEdgeFlags   = 0x021D, // [hdr, handle (kPipeNone: all edges are boundary edges), offset, stride]: byte
+                                  //  per vertex id, nonzero if the edge from the vertex is a boundary edge; applies
+                                  //  to triangle lists, quads and polygons; stride 0 is one flag for all vertices
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
