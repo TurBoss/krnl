@@ -235,28 +235,35 @@ hal::PhysAddr Pmm::alloc_page() {
 
 hal::PhysAddr Pmm::alloc_contiguous_locked(size_t num_pages) {
     if (!bitmap_ || num_pages > managed_pages_) return 0;
-    size_t run = 0, start = 0;
-    for (size_t idx = 0; idx < managed_pages_; ) {
-        if (bitmap_[idx / 32] == 0u) {
-            idx = (idx & ~size_t(31u)) + 32u;
-            run = 0;
-            continue;
-        }
-        if (is_free(idx)) {
-            if (run == 0) start = idx;
-            ++run;
-            if (run == num_pages) {
-                for (size_t k = 0; k < num_pages; ++k) {
-                    set_used(start + k);
-                    __atomic_store_n(&refcnt_[start + k], 1u, __ATOMIC_RELEASE);
-                }
-                __atomic_fetch_sub(&free_pages_, num_pages, __ATOMIC_RELAXED);
-                return base_addr_ + static_cast<hal::PhysAddr>(start) * kPageSize;
+    // First fit; whole free or used bitmap words are consumed 32 pages at a time.
+    size_t run = 0, start = 0, idx = 0;
+    while (idx < managed_pages_) {
+        const uint32_t w = bitmap_[idx / 32];
+        if ((idx & 31u) == 0 && idx + 32u <= managed_pages_ && (w == 0u || w == ~0u)) {
+            if (w == 0u) {
+                run = 0;
+            } else {
+                if (run == 0) start = idx;
+                run += 32;
             }
+            idx += 32;
         } else {
-            run = 0;
+            if (is_free(idx)) {
+                if (run == 0) start = idx;
+                ++run;
+            } else {
+                run = 0;
+            }
+            ++idx;
         }
-        ++idx;
+        if (run >= num_pages) {
+            for (size_t k = 0; k < num_pages; ++k) {
+                set_used(start + k);
+                __atomic_store_n(&refcnt_[start + k], 1u, __ATOMIC_RELEASE);
+            }
+            __atomic_fetch_sub(&free_pages_, num_pages, __ATOMIC_RELAXED);
+            return base_addr_ + static_cast<hal::PhysAddr>(start) * kPageSize;
+        }
     }
     return 0;
 }

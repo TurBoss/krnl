@@ -1,0 +1,169 @@
+# Memory Management: Design, Limits, and Target
+
+## Why
+
+A 32-bit x86 shell that mapped and unmapped a ~1.8 MB buffer per test binary
+ran out of address space after ~1,560 runs (~2.8 GB in total): `kMap` without
+an address hint searched from a per-task cursor (`mmap_next`, or `heap_next`
+without VMAs) that only ever moved up, so VA released by `kUnmap` was never
+handed out again. This note records how VA, VMAs, SHM, physical pages and page
+faults work, what limits remain, and where the design should go.
+
+## Layers
+
+| Layer | Where | State |
+|---|---|---|
+| Physical pages | `kern/pmm.cc` | bitmap + per-page refcount, per-CPU order-0 magazines |
+| Kernel metadata | `kern/vec.h`, `kern/page_array.h`, `kern/bytebuf.h` | page-granular, doubling, physically contiguous arrays from the PMM |
+| Address-space map | `kern/vm.h` (`kern::VmMap`) | sorted VMA list, SHM references, mmap base |
+| VM syscalls and faults | `kern/main.cc` | `handle_map/unmap/protect/remap/advise`, `fault_user_page`, `handle_shm_*` |
+| Page tables | `hal/<arch>/<platform>/hal.cc` | `aspace_create/destroy/map_page/query_page`, PT pages from the kernel PMM via `alloc_pt_page/free_pt_page` |
+
+## Address-space map (`kern::VmMap`)
+
+One `VmMap` per address space, embedded in the process leader's `Task`.
+Threads (`kThreadSpawn`) record their leader in `vm_slot`, and every VM path
+resolves the map through `vm_task(t)`. Before, each thread had its own (never
+initialized) VMA table: a thread could not demand-fault the process's lazy
+BSS/stack, its `kMap`s were invisible to the leader, and their pages leaked
+when the thread exited.
+
+- `vmas`: `kern::Vec<Vma>` sorted by `start`. Extents `[start, end + guard)`
+  never overlap, so both `start` and extent end are monotonic, and lookups are
+  bisections: `find(va)`, `first_overlap(lo, hi)`, `first_end_above(va)`.
+  Insert/erase are O(n) moves in a contiguous array. That is cheap for the
+  hundreds of VMAs a process has today.
+- `shms`: `kern::Vec<ShmRef>` sorted by SHM id, one record per object the
+  process maps or pins (`owned`: creator or `kDmaAlloc` pin reference). It
+  replaces the fixed `shm_vas[64]`, `shm_map_pages[64]`, `shm_mask` and
+  `shm_owned_mask` bitmasks.
+- `mmap_base`: lowest VA for automatic placement (above the ELF image).
+
+Storage grows on demand from the PMM and is returned by `VmMap::release()`
+when the process is reaped. `exec` keeps the storage, so the new image's two
+VMAs (BSS, stack) cannot fail to insert after the old address space is gone.
+
+### Free-range search
+
+`find_free_va_range()` is a first fit from `mmap_base`: it returns the lowest
+VA where the request plus its optional guard page is free. Each step either
+succeeds or jumps past the conflicting mapping (VMA extent, SHM mapping,
+device mapping, or a mapped page found by probing the page tables). The VA
+strictly increases, so the loop terminates without an iteration cap, and the
+result depends only on the current layout, not on history. There is no
+cursor. Freed space is reused immediately, and repeated map/unmap of the same
+size always returns the same VA.
+
+Page-table probing is still needed because some mappings exist only in the
+page tables or the `owned` page list: ELF segments, IoRing pages, `kDmaAlloc`
+buffers, fixed MMIO. The probe walks the candidate range forward and resumes
+after the first mapped page. Total cost is linear in the distance advanced
+plus the size of the final candidate.
+
+`kRemap` grows in place when the range behind the VMA is free, and relocates
+otherwise. `kProtect` splits VMAs at the range boundaries, so a partial
+protection change also changes how later demand faults map pages. Before, VMA
+flags were only updated when the whole VMA was covered.
+
+## SHM objects
+
+`g_shm` is a `kern::Vec<ShmObject>`. The index is `shm_id - 1`. A slot is
+free when `pa0 == 0`. `g_shm_free_hint` keeps the allocation lowest-free, so
+ids stay dense and small. Each object stores its first page inline and pages
+1..n-1 in its own `Vec`. That removes both the 64-object limit and the
+16-page (64 KiB) object size limit. Object size is bounded by free memory.
+Page lookups take `g_shm_lock` per page (`shm_page_pa()`) instead of copying
+a fixed-size page list to the stack.
+
+ABI: SHM ids are still small dense integers. No user-visible structure
+changed. However, several servers (`blk-srv`, `fat-srv`, `hfs-srv`,
+`iso9660-srv`, `nfs-srv`, `p9-srv`, `gpu-srv`) and `usr::ShmCache` index
+fixed 64-entry (hfs: 128) tables by id and place each mapping at
+`base + id * stride`. Clients still get any number of objects, but such a
+server cannot map an id beyond its table. See "Open decisions".
+
+## Page faults and demand-zero memory
+
+`fault_user_page()` bisects the VMA list. It covers demand-zero (anonymous
+and lazy), demand-paged boot-module files, CoW write faults, and guard pages.
+Kernel user copies (`copy_from_user`/`copy_to_user`) fault in missing pages
+through `fault_user_range()`. Lazy mappings therefore also work as syscall
+buffers.
+
+libc `mmap()` maps private anonymous memory with `kMapLazy` (demand-zero)
+and `MAP_SHARED` anonymous memory with `kMapShared` (eager, survives fork
+without CoW). Like BSS, the stack and every other `kMapLazy` user, a lazy
+mapping is not charged against free memory when it is created. Running out
+of memory surfaces at the first touch (the task is killed), not as
+`MAP_FAILED`.
+
+## Physical memory (`kern::Pmm`)
+
+- Order-0: per-CPU magazines (32 pages) in front of a bitmap. Refills scan
+  from `next_hint_` (lowered on free). The cost is O(1) amortized, and O(N/32)
+  only when memory is nearly exhausted. `free_pages()` is exact, including
+  magazine contents.
+- Contiguous: first fit over the bitmap. It now consumes whole free or used
+  32-page words at once, a 32x shorter scan through used or free stretches.
+  It is used for kernel metadata arrays (`Vec`, `PageArray`, `ByteBuf`,
+  power-of-two page counts) and DMA buffers.
+- Page-table pages come from the PMM and return to it in `aspace_destroy`
+  (x86, x86_64, aarch64, riscv64). They are not freed when a range is
+  unmapped. Because VA is now reused, a process's page tables stop growing
+  once its working layout is established, and they are bounded by its window
+  (x86: 2.75 GiB window -> at most 704 PT pages).
+
+## Remaining limits
+
+| Limit | Where | Effect |
+|---|---|---|
+| `kMaxTasks = 32` task slots | `kern/main.cc` | process and thread count; `ShmObject::allowed_mask` is a 64-bit slot mask |
+| `kMaxAspaces` 16 (x86_64: 24, x86: 64) with static top-level tables | each `hal.cc` | concurrent processes per HAL |
+| user window 4 MiB on ppc, mips64, sparc64 | each `hal.cc` | `user_vsize` |
+| page probing in the free-range search | `va_range_conflict()` | O(request pages) per successful lazy placement |
+| `kRemap` new size capped at 64 MiB | `handle_remap()` | |
+| contiguous metadata arrays | `Vec`, `PageArray` | large VMA lists or owned lists need physically contiguous pages |
+| server SHM tables indexed by id | see above | servers cannot map ids above 63 (hfs: 127) |
+| `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
+| libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
+
+## Target design
+
+1. **All user mappings in the VMA map.** Record ELF segments, IoRing pages,
+   DMA buffers and fixed MMIO as VMAs (or as a reservation kind), so the
+   free-range search needs no page-table probing and `owned` becomes a plain
+   page list for freeing.
+2. **Gap-augmented VMA index** once processes have thousands of VMAs: a
+   balanced tree (or B-tree) whose nodes cache the largest free gap in their
+   subtree, for O(log n) first fit. The `VmMap` interface (`find`,
+   `first_overlap`, `insert`, `erase`) already isolates the representation.
+3. **Range unmap in the HAL** (`aspace_unmap_range`) that skips absent
+   page-table levels and frees empty PT pages, instead of one
+   `aspace_query_page` per page.
+4. **Commit accounting** for lazy private writable mappings, so a
+   demand-zero `mmap` can fail with `ENOMEM` up front instead of the task
+   being killed on first touch (policy decision: strict or overcommit).
+5. **PMM**: a free-run summary (one bit per bitmap word) or a buddy allocator
+   for contiguous requests once DMA and metadata pressure grows. Kernel
+   metadata arrays should not need physically contiguous memory: a
+   page-vector or a small slab for `Vma`/`ShmObject`-sized records.
+6. **Server SHM windows**: let `kShmMap` place a mapping (`addr == 0` ->
+   kernel picks the VA with the same first fit and returns it), and replace
+   the per-server id-indexed tables and VA strides with dynamic id-to-VA maps.
+
+## Tests
+
+- Boot: `hello` mode 20 (`vmstress`, run by `sh` at boot, checked by
+  `scripts/test.sh`). It churns lazy map/unmap through more than 5 GiB of
+  VA, requiring the same VA every time, and churns eager 2 MiB buffers. It
+  maps up to 256 concurrent guarded mappings, then frees every other one and
+  requires the holes to be refilled in address order. It also covers a hole
+  punch (VMA split), partial protect, fixed-address refill and remap growth,
+  80 live SHM objects plus a 32-page object, and 16 spawn/exit plus
+  fork/exit cycles. Free pages are compared after a warm-up round (at most
+  64 pages of drift allowed).
+- libctest: 64 rounds of a 512 KiB demand-zero private `mmap` (same VA every
+  round) and `MAP_SHARED` anonymous memory across `fork`.
+- Host: `tmp/vmmap_test.cc` (randomized `VmMap` insert, first fit and
+  split/unmap against a page bitmap) and `tmp/pmm_test.cc` (randomized
+  single and contiguous PMM allocations).

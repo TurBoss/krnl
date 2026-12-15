@@ -2519,6 +2519,42 @@ static const char* g_ctl_path = "/dev/consctl";
                  : "[sh] net2_rng FAIL\n");
 }
 
+// VM stress (hello mode 20): VA reuse beyond the address space, many mappings, SHM, task cycles, leaks.
+[[gnu::noinline]] void run_vmstress(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "hello";
+    static char out[160];
+    out[0] = '\0';
+    int32_t p[2] = {-1, -1};
+    int32_t rc = -1;
+    if (usr::pipe(ring, p) == 0) {
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod),
+                                    sizeof(kMod) - 1, 20u, 236);
+        sp.aux[2] = abi::kSpawnStdio | (0xFFFFULL << 16) | static_cast<uint64_t>(p[1]);
+        const int32_t tid = usr::ring_call(ring, sp);
+        usr::close(ring, p[1]);
+        size_t pos = 0;
+        for (int tries = 0; tid >= 0 && tries < 4096 && pos + 1 < sizeof(out); ++tries) {
+            const int32_t n = usr::p9_read(ring, p[0], out + pos, sizeof(out) - 1 - pos);
+            if (n == abi::kErrAgain) continue;
+            if (n <= 0) break;
+            pos += static_cast<size_t>(n);
+            if (out[pos - 1] == '\n') break;
+        }
+        out[pos] = '\0';
+        usr::close(ring, p[0]);
+        if (tid >= 0) rc = wait_retry(ring, tid);
+    }
+    size_t len = usr::cstr_len(out);
+    if (len > 0 && out[len - 1] == '\n') out[--len] = '\0';
+    static char line[224];
+    size_t pos = 0;
+    pos = usr::append_str(line, pos, rc == 0 ? "[sh] vm_stress OK (" : "[sh] vm_stress FAIL (");
+    pos = usr::append_str(line, pos, out);
+    pos = usr::append_str(line, pos, ")\n");
+    line[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+}
+
 [[gnu::noinline]] void run_libctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "libctest";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -5385,6 +5421,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         run_rootfstest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "net2test")) {
         run_net2test(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "vmstress")) {
+        run_vmstress(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "libctest")) {
         run_libctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "cxxtest")) {
@@ -6999,6 +7037,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smpschedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vmtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vmstress");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "threadtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mounttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "stattest");

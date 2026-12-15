@@ -51,8 +51,8 @@ uintptr_t client_shm_va() {
     return n > 0 && deep_buf[0] == '/';
 }
 
-uint32_t parse_meminfo_field(abi::IoRing& ring, const char* key) {
-    const int32_t fd = usr::p9_open(ring, "/proc/meminfo", abi::kOpenRead);
+uint32_t parse_proc_field(abi::IoRing& ring, const char* path, const char* key) {
+    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
     if (fd < 0) return 0;
     char buf[160]{};
     const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
@@ -73,6 +73,235 @@ uint32_t parse_meminfo_field(abi::IoRing& ring, const char* key) {
         }
     }
     return 0;
+}
+
+uint32_t parse_meminfo_field(abi::IoRing& ring, const char* key) {
+    return parse_proc_field(ring, "/proc/meminfo", key);
+}
+
+#ifdef __sparc__
+constexpr uintptr_t kVmPage = 8192u;
+#else
+constexpr uintptr_t kVmPage = 4096u;
+#endif
+constexpr uint32_t kVmRw = abi::kProtRead | abi::kProtWrite;
+
+bool vm_map(abi::IoRing& ring, size_t len, uint32_t flags, uintptr_t* out, uintptr_t hint = 0) {
+    uint64_t va = 0;
+    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, hint, static_cast<uint32_t>(len), flags, 300);
+    mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    const bool ok = usr::ring_call(ring, mp) == 0 && va != 0;
+    *out = static_cast<uintptr_t>(va);
+    return ok;
+}
+
+bool vm_unmap(abi::IoRing& ring, uintptr_t va, size_t len) {
+    return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, static_cast<uint32_t>(len), 0, 301)) == 0;
+}
+
+int32_t vm_wait(abi::IoRing& ring, int32_t tid) {
+    int32_t rc = abi::kErrAgain;
+    while (rc == abi::kErrAgain) {
+        rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(tid), 0, 0, 0, 302));
+    }
+    return rc;
+}
+
+struct VmStressStats {
+    uint64_t churn_bytes;
+    size_t chunk;
+    size_t maps;
+    uint32_t shm;
+    uint32_t cycles;
+};
+
+// Lazy map/unmap of one chunk until `total` bytes went through; first fit must reuse the same VA.
+uint32_t vm_stress_churn(abi::IoRing& ring, size_t chunk, uint64_t total, uint32_t flags, VmStressStats& st) {
+    uintptr_t first = 0;
+    for (uint64_t sum = 0; sum < total; sum += chunk) {
+        uintptr_t va = 0;
+        if (!vm_map(ring, chunk, flags, &va)) return 1;
+        if (first == 0) first = va;
+        if (va != first) return 2;
+        const size_t step = (flags & abi::kMapLazy) ? chunk - kVmPage : kVmPage;
+        for (size_t off = 0; off < chunk; off += step) {
+            auto* p = reinterpret_cast<volatile uint32_t*>(va + off);
+            if (*p != 0) return 3;
+            *p = 0x5A5A0000u | static_cast<uint32_t>(off >> 12);
+        }
+        if (!vm_unmap(ring, va, chunk)) return 4;
+        st.churn_bytes += chunk;
+    }
+    return 0;
+}
+
+// More concurrent guarded mappings than the former fixed VMA table; freed holes must be refilled in order.
+uint32_t vm_stress_many(abi::IoRing& ring, VmStressStats& st) {
+    constexpr size_t kMax = 256;
+    uintptr_t vas[kMax];
+    size_t n = 0;
+    while (n < kMax && vm_map(ring, kVmPage, kVmRw | abi::kMapLazy | abi::kMapGuard, &vas[n])) {
+        *reinterpret_cast<volatile uint8_t*>(vas[n]) = static_cast<uint8_t>(n);
+        ++n;
+    }
+    st.maps = n;
+    uint32_t rc = (n < 64) ? 10u : 0u;
+    for (size_t i = 0; rc == 0 && i < n; ++i) {
+        if (*reinterpret_cast<volatile uint8_t*>(vas[i]) != static_cast<uint8_t>(i)) rc = 11;
+    }
+    for (size_t i = 1; rc == 0 && i < n; i += 2) {
+        if (!vm_unmap(ring, vas[i], kVmPage)) rc = 12;
+    }
+    for (size_t i = 1; rc == 0 && i < n; i += 2) {
+        uintptr_t va = 0;
+        if (!vm_map(ring, kVmPage, kVmRw | abi::kMapLazy | abi::kMapGuard, &va) || va != vas[i]) rc = 13;
+        else if (*reinterpret_cast<volatile uint8_t*>(va) != 0) rc = 14;
+    }
+    for (size_t i = 0; i < n; ++i) vm_unmap(ring, vas[i], kVmPage);
+    if (rc != 0) return rc;
+
+    // Hole punch (VMA split), partial protect, fixed-address refill and remap growth.
+    uintptr_t va = 0, hole = 0;
+    if (!vm_map(ring, 4 * kVmPage, kVmRw, &va)) return 15;
+    for (size_t p = 0; p < 4; ++p) *reinterpret_cast<volatile uint32_t*>(va + p * kVmPage) = 0xC0DE0000u + p;
+    if (!vm_unmap(ring, va + kVmPage, 2 * kVmPage)) return 16;
+    if (*reinterpret_cast<volatile uint32_t*>(va) != 0xC0DE0000u ||
+        *reinterpret_cast<volatile uint32_t*>(va + 3 * kVmPage) != 0xC0DE0003u) return 17;
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, va, kVmPage, abi::kProtRead, 303)) != 0) return 18;
+    if (!vm_map(ring, kVmPage, kVmRw | abi::kMapLazy, &hole, va + kVmPage) || hole != va + kVmPage) return 19;
+    *reinterpret_cast<volatile uint32_t*>(hole) = 1u;
+    if (!vm_unmap(ring, va, 4 * kVmPage)) return 20;
+
+    if (!vm_map(ring, 2 * kVmPage, kVmRw | abi::kMapLazy, &va)) return 21;
+    *reinterpret_cast<volatile uint32_t*>(va) = 0xFEEDu;
+    uint64_t nva = 0;
+    abi::Sqe rm = usr::make_sqe(abi::OpCode::kRemap, 0, va, 2 * kVmPage, 0, 304);
+    rm.aux[0] = 16 * kVmPage;
+    rm.aux[1] = reinterpret_cast<uintptr_t>(&nva);
+    if (usr::ring_call(ring, rm) != 0 || nva == 0) return 22;
+    const uintptr_t g = static_cast<uintptr_t>(nva);
+    if (*reinterpret_cast<volatile uint32_t*>(g) != 0xFEEDu ||
+        *reinterpret_cast<volatile uint32_t*>(g + 15 * kVmPage) != 0) return 23;
+    if (!vm_unmap(ring, g, 16 * kVmPage)) return 24;
+    return 0;
+}
+
+// More live SHM objects than the former global table and one object larger than its page cap.
+uint32_t vm_stress_shm(abi::IoRing& ring, VmStressStats& st) {
+    constexpr uint32_t kCount = 80, kBigPages = 32;
+    int32_t ids[kCount];
+    uintptr_t base = 0, big = 0;
+    if (!vm_map(ring, kCount * kVmPage, kVmRw | abi::kMapLazy, &base) || !vm_unmap(ring, base, kCount * kVmPage)) return 30;
+    uint32_t made = 0, rc = 0;
+    for (; made < kCount; ++made) {
+        ids[made] = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kVmPage, 0, 305));
+        if (ids[made] <= 0) {
+            rc = 31;
+            break;
+        }
+        const uintptr_t va = base + made * kVmPage;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(ids[made]), va, kVmPage, 0, 306)) != 0) {
+            rc = 32;
+            ++made;
+            break;
+        }
+        *reinterpret_cast<volatile int32_t*>(va) = ids[made];
+    }
+    for (uint32_t i = 0; rc == 0 && i < made; ++i) {
+        if (*reinterpret_cast<volatile int32_t*>(base + i * kVmPage) != ids[i]) rc = 33;
+    }
+    for (uint32_t i = 0; i < made; ++i) {
+        if (ids[i] > 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(ids[i]), 0, 0, 0, 307)) != 0 && rc == 0) rc = 34;
+    }
+    st.shm = made;
+    if (rc != 0) return rc;
+
+    const int32_t bid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kBigPages * kVmPage, 0, 308));
+    if (bid <= 0) return 35;
+    if (!vm_map(ring, kBigPages * kVmPage, kVmRw | abi::kMapLazy, &big) || !vm_unmap(ring, big, kBigPages * kVmPage) ||
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(bid), big, kBigPages * kVmPage, 0, 309)) != 0) {
+        rc = 36;
+    } else {
+        auto* last = reinterpret_cast<volatile uint32_t*>(big + (kBigPages - 1) * kVmPage);
+        if (*last != 0) rc = 37;
+        *last = 0xB16u;
+    }
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(bid), 0, 0, 0, 310)) != 0 && rc == 0) rc = 38;
+    return rc;
+}
+
+// Spawn/exit and fork/exit cycles; address spaces, VMA lists and page tables must all be returned.
+uint32_t vm_stress_cycles(abi::IoRing& ring, uint32_t n, VmStressStats& st) {
+    static constexpr char kMod[] = "hello";
+    for (uint32_t i = 0; i < n; ++i) {
+        const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod),
+                                                              sizeof(kMod) - 1, 2u, 311));
+        if (tid < 0 || vm_wait(ring, tid) != 0) return 40;
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 312));
+        if (pid == 0) {
+            usr::queue_exit(ring, 0u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        if (pid < 0 || vm_wait(ring, pid) != 0) return 41;
+        ++st.cycles;
+    }
+    return 0;
+}
+
+uint32_t vm_stress_round(abi::IoRing& ring, size_t chunk, uint64_t churn_total, uint32_t cycles, VmStressStats& st) {
+    uint32_t rc = vm_stress_churn(ring, chunk, churn_total, kVmRw | abi::kMapLazy, st);
+    const size_t eager = (chunk / 2 < 2u * 1024u * 1024u) ? chunk / 2 : 2u * 1024u * 1024u;
+    if (rc == 0) rc = vm_stress_churn(ring, eager, 32u * static_cast<uint64_t>(eager), kVmRw, st);
+    if (rc == 0) rc = vm_stress_many(ring, st);
+    if (rc == 0) rc = vm_stress_shm(ring, st);
+    if (rc == 0) rc = vm_stress_cycles(ring, cycles, st);
+    return rc;
+}
+
+// VM scalability stress: VA reuse far beyond the address space, many mappings, SHM, task cycles, no leaks.
+uint32_t vm_stress(abi::IoRing& ring, char* out, size_t cap) {
+    size_t chunk = 256u * 1024u * 1024u;
+    uintptr_t va = 0;
+    while (chunk >= 16u * kVmPage && !vm_map(ring, chunk, kVmRw | abi::kMapLazy, &va)) chunk /= 2;
+    if (chunk < 16u * kVmPage || !vm_unmap(ring, va, chunk)) return 5;
+    // A warm-up round populates page tables and kernel tables, so the measured round must not grow.
+    const uint32_t t0 = parse_proc_field(ring, "/dev/time", "uptime_ms=");
+    VmStressStats warm{}, st{};
+    uint32_t rc = vm_stress_round(ring, chunk, chunk, 4, warm);
+    const uint32_t free0 = parse_meminfo_field(ring, "free_pages=");
+    if (rc == 0) rc = vm_stress_round(ring, chunk, 5ULL << 30, 16, st);
+    const uint32_t free1 = parse_meminfo_field(ring, "free_pages=");
+    const uint32_t leaked = (free1 < free0) ? free0 - free1 : 0u;
+    if (rc == 0 && (free0 == 0 || leaked > 64u)) rc = 50;
+    const uint32_t ms = parse_proc_field(ring, "/dev/time", "uptime_ms=") - t0;
+    size_t pos = 0;
+    auto put = [&](const char* s) { while (*s && pos + 1 < cap) out[pos++] = *s++; };
+    auto num = [&](uint64_t v) {
+        char tmp[24];
+        size_t n = 0;
+        do { tmp[n++] = static_cast<char>('0' + v % 10u); v /= 10u; } while (v != 0);
+        while (n > 0 && pos + 1 < cap) out[pos++] = tmp[--n];
+    };
+    put("churn=");
+    num(st.churn_bytes >> 20);
+    put("MiB chunk=");
+    num(chunk >> 10);
+    put("KiB maps=");
+    num(st.maps);
+    put(" shm=");
+    num(st.shm);
+    put(" cycles=");
+    num(st.cycles);
+    put(" leaked=");
+    num(leaked);
+    put(" rc=");
+    num(rc);
+    put(" ms=");
+    num(ms);
+    put("\n");
+    out[pos] = '\0';
+    return rc;
 }
 
 } // namespace
@@ -151,6 +380,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     abi::IoRing ring;
     usr::ring_init(ring);
+
+    // VM stress (mode == 20): reports a summary line on fd 1, exit code 0 or the failing check.
+    if (mode == 20u) {
+        char out[160];
+        const uint32_t rc = vm_stress(ring, out, sizeof(out));
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, 1, reinterpret_cast<uintptr_t>(out),
+                                           static_cast<uint32_t>(usr::cstr_len(out)), 0, 313));
+        usr::queue_exit(ring, rc);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
 
     // Quick-exit mode (op_flags=2): used by sh reaptest to stress spawn/reap slot recycling.
     if (mode == 2u) {

@@ -2007,13 +2007,15 @@ unsigned int sleep(unsigned int seconds) {
     return 0;
 }
 
-void* mmap(void* /*addr*/, size_t length, int prot, int /*flags*/, int /*fd*/, off_t /*offset*/) {
+void* mmap(void* /*addr*/, size_t length, int prot, int flags, int /*fd*/, off_t /*offset*/) {
     if (length == 0) return MAP_FAILED;
     const size_t aligned = (length + 4095u) & ~static_cast<size_t>(4095u);
     uint32_t kprot = 0;
     if (prot & PROT_READ)  kprot |= abi::kProtRead;
     if (prot & PROT_WRITE) kprot |= abi::kProtWrite;
     if (prot & PROT_EXEC)  kprot |= abi::kProtExec;
+    // Private anonymous memory is demand-zero: pages are allocated on first touch.
+    kprot |= (flags & MAP_SHARED) ? abi::kMapShared : abi::kMapLazy;
     uint64_t va = 0;
     abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(aligned), kprot, 250);
     mp.aux[0] = reinterpret_cast<uintptr_t>(&va);

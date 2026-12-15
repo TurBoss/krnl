@@ -1463,7 +1463,7 @@ $(KERN_DIR)/pci.o: kern/pci.cc kern/pci.h include/hal/hal.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h kern/page_array.h kern/pci.h kern/vec.h include/hal/hal.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h
+$(KERN_DIR)/main.o: kern/main.cc kern/pmm.h kern/elf.h kern/page_array.h kern/pci.h kern/vec.h kern/vm.h include/hal/hal.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

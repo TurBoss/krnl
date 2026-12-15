@@ -30,10 +30,22 @@ public:
     const T* end() const { return data_ + size_; }
 
     T* push_back(const T& v) {
-        if (size_ == cap_ && !grow()) return nullptr;
+        if (size_ == cap_ && !grow(size_ + 1u)) return nullptr;
         data_[size_] = v;
         return &data_[size_++];
     }
+
+    // Inserts before index i (i <= size()); returns nullptr when out of memory.
+    T* insert(size_t i, const T& v) {
+        if (i > size_) return nullptr;
+        if (size_ == cap_ && !grow(size_ + 1u)) return nullptr;
+        for (size_t j = size_; j > i; --j) data_[j] = data_[j - 1];
+        data_[i] = v;
+        ++size_;
+        return &data_[i];
+    }
+
+    bool reserve(size_t n) { return n <= cap_ || grow(n); }
 
     void erase(size_t i) {
         if (i >= size_) return;
@@ -41,13 +53,27 @@ public:
         --size_;
     }
 
+    void truncate(size_t n) {
+        if (n < size_) size_ = n;
+    }
+
     void clear() { size_ = 0; }
 
+    // Returns the storage pages; the vector is empty and reusable afterwards.
+    void release() {
+        if (pa_ != 0 && PageHeap::pmm) PageHeap::pmm->free_contiguous(pa_, pages_);
+        data_ = nullptr;
+        size_ = cap_ = pages_ = 0;
+        pa_ = 0;
+    }
+
 private:
-    bool grow() {
+    bool grow(size_t need) {
         Pmm* pmm = PageHeap::pmm;
-        if (!pmm) return false;
-        const size_t pages = pages_ ? pages_ * 2u : (sizeof(T) + Pmm::kPageSize - 1u) / Pmm::kPageSize;
+        if (!pmm || need > (~static_cast<size_t>(0)) / sizeof(T)) return false;
+        const size_t need_pages = (need * sizeof(T) + Pmm::kPageSize - 1u) / Pmm::kPageSize;
+        size_t pages = pages_ ? pages_ * 2u : 1u;
+        while (pages < need_pages) pages *= 2u;
         const hal::PhysAddr pa = pmm->alloc_contiguous(pages);
         if (pa == 0) return false;
 #if __SIZEOF_POINTER__ == 4

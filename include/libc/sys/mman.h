@@ -5,7 +5,7 @@
 #pragma once
 
 #include <stddef.h>
-#include <sys/types.h>
+#include "types.h"
 
 #ifdef __cplusplus
 extern "C" {

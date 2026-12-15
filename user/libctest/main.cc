@@ -11,6 +11,7 @@
 #include "libc/fcntl.h"
 #include "libc/dirent.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/mman.h"
 #include "libc/sys/socket.h"
 #include "libc/sys/wait.h"
 #include "libc/poll.h"
@@ -320,6 +321,36 @@ extern "C" int main(void) {
         static_cast<int64_t>(fraction) != -4294967297LL) return 2;
 #endif
     if (sqrtf(0.25f) != 0.5f) return 3;
+
+    // Demand-zero private mmap reused far beyond its size, and MAP_SHARED anonymous memory across fork.
+    bool mmap_ok = true;
+    void* first = nullptr;
+    for (int i = 0; i < 64 && mmap_ok; ++i) {
+        const size_t len = 512u * 1024u;
+        auto* m = static_cast<volatile unsigned char*>(mmap(nullptr, len, PROT_READ | PROT_WRITE,
+                                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (m == MAP_FAILED || m[0] != 0 || m[len - 1] != 0) mmap_ok = false;
+        if (!mmap_ok) break;
+        if (!first) first = const_cast<unsigned char*>(m);
+        m[0] = 1;
+        m[len - 1] = 2;
+        mmap_ok = (const_cast<unsigned char*>(m) == first) && munmap(const_cast<unsigned char*>(m), len) == 0;
+    }
+    auto* sh = static_cast<volatile int*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    if (mmap_ok && sh != MAP_FAILED) {
+        *sh = 0;
+        const pid_t pid = fork();
+        if (pid == 0) {
+            *sh = 42;
+            exit(0);
+        }
+        int st = -1;
+        mmap_ok = pid > 0 && waitpid(pid, &st, 0) == pid && st == 0 && *sh == 42;
+        munmap(const_cast<int*>(sh), 4096);
+    } else {
+        mmap_ok = false;
+    }
+    if (!mmap_ok) return 4;
 
     return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok && rf_ok && path_max_ok) ? 0 : 1;
 }
