@@ -122,8 +122,10 @@ bool pitch_surf_ok(const Device& d, const P::Surface& s) {
            s.height <= 8192 && uint64_t{s.pitch} * s.height <= s.mem.size;
 }
 
+// Linear render targets and their 2D copies need 64-byte pitches and 256-byte bases (DATA_ERROR otherwise).
 bool colour_ok(const Device& d, const P::Surface& s) {
-    return (s.fmt == PipeFmt::kB8G8R8A8Unorm || s.fmt == PipeFmt::kR8G8B8A8Unorm) && pitch_surf_ok(d, s);
+    return (s.fmt == PipeFmt::kB8G8R8A8Unorm || s.fmt == PipeFmt::kR8G8B8A8Unorm) && pitch_surf_ok(d, s) &&
+           !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff);
 }
 
 bool zs_ok(const Device& d, const P::Surface& s) { return s.fmt == PipeFmt::kZ24UnormS8Uint && pitch_surf_ok(d, s); }
@@ -133,19 +135,25 @@ bool targets_ok(const Device& d, const P::State& st) {
 }
 
 // Level sampled: the base level, unless the sampler would reach smaller levels.
-bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level) {
+// copy: the draw samples a block-linear copy of levels [level, level + levels) (mip_chain), for mip chains
+// and for levels a linear TIC cannot address (pitch not a multiple of 64 bytes, base not 256-byte aligned).
+bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t& levels, bool& copy) {
     const P::Texture& t = tb.tex;
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     if (!tex_fmt(t.fmt).size || fi.compressed || fi.kind == P::kDepth || tb.samp.compare != abi::kPipeNone) return false;
     if (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect) return false;
-    level = t.base_level;
+    level = t.base_level, levels = 1;
     const uint32_t last = t.levels - 1 < t.max_level ? t.levels - 1 : t.max_level;
-    if (level >= t.levels || (tb.samp.mip != abi::PipeMipFilter::kNone && last > level)) return false;
+    if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return false;
+    if (tb.samp.mip != abi::PipeMipFilter::kNone && last > level) levels = last - level + 1;
     const uint64_t off = P::linear_offset(t, level, 0);
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level), pitch = lw * fi.bytes;
+    const uint32_t ll = level + levels - 1;
+    const uint64_t end = P::linear_offset(t, ll, 0) + uint64_t{mip(t.width, ll)} * mip(t.height, ll) * fi.bytes;
+    if (end > t.mem.size || lw > 8192 || lh > 8192) return false;
     // Mesa nv50_miptree_init_layout_linear aligns sampled pitch to 64 bytes
-    return in_fb(d, t.mem.vram, t.mem.size) && !(pitch & 63) && !((d.scanout_vram + t.mem.vram + off) & 0xff) && off + uint64_t{pitch} * lh <= t.mem.size && lw <= 8192 &&
-           lh <= 8192;
+    copy = levels > 1 || (pitch & 63) || ((d.scanout_vram + t.mem.vram + off) & 0xff);
+    return !copy || !(fi.bytes & (fi.bytes - 1) || fi.bytes > 16);
 }
 
 bool vertex_ok(const Device& d, const P::State& st, const Prog& vp, const P::Draw& dr) {
@@ -176,8 +184,9 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     for (uint32_t s = 0; s < P::kStages; ++s) {
         const G80Program& p = progs[s]->p;
         for (uint32_t u = 0; u < 32; ++u) {
-            uint32_t level;
-            if ((p.tex_mask >> u & 1) && (u >= kHwUnits || !st.tex[s][u].bound() || !tex_ok(d, st.tex[s][u], level)))
+            uint32_t level, levels;
+            bool copy;
+            if ((p.tex_mask >> u & 1) && (u >= kHwUnits || !st.tex[s][u].bound() || !tex_ok(d, st.tex[s][u], level, levels, copy)))
                 return false;
         }
         for (uint32_t b = 1; b < 32; ++b) {
@@ -455,12 +464,42 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w)
     w[6] = w[7] = 0;
 }
 
+// TIC of a block-linear mip chain copy: TWO_D, GOB height 1, header v2 with the level range (Mesa nv50_tex.c).
+// RECT samples it with unnormalized coordinates.
+void make_tic_chain(const Device& d, const P::Texture& t, const TexMip& m, uint32_t* w) {
+    const uint64_t va = kVmColorBase + m.mem.vram;
+    const uint32_t last = m.levels - 1;
+    w[0] = nv::g80::tic_format(t);
+    w[1] = lo(va);
+    w[2] = 0x40005000u | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va);
+    w[3] = 0x00300000u;
+    w[4] = 0x80000000u | m.w;
+    w[5] = last << 28 | 0x00010000u | m.h;
+    w[6] = 0x03000000u;
+    w[7] = d.chip->cls_3d > 0x5097 ? last << 4 : 0u;
+}
+
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.
-uint32_t tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint32_t level, bool& written) {
+// levels != 0 samples the block-linear copy of that many levels (tex_ok copy).
+bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint32_t level, uint32_t levels, bool& written,
+               uint32_t& idx) {
     PipeCtx& c = ctx(d);
     Accel& a = *d.accel;
     uint32_t w[16];
-    make_tic(d, tb.tex, level, w);
+    if (levels) {
+        const P::Texture& t = tb.tex;
+        const uint32_t bytes = P::fmt_info(t.fmt).bytes;
+        uint64_t lvl[abi::kMaxTexLevels];
+        if (levels > abi::kMaxTexLevels) return false;
+        for (uint32_t l = 0; l < levels; ++l) lvl[l] = d.scanout_vram + t.mem.vram + P::linear_offset(t, level + l, 0);
+        const uint32_t last = level + levels - 1;
+        const uint64_t span = lvl[levels - 1] - lvl[0] + uint64_t{mip(t.width, last)} * mip(t.height, last) * bytes;
+        const TexMip* m = mip_chain(d, lvl, levels, mip(t.width, level), mip(t.height, level), bytes, span);
+        if (!m) return false;
+        make_tic_chain(d, t, *m, w);
+    } else {
+        make_tic(d, tb.tex, level, w);
+    }
     nv::g80::make_tsc(tb.samp, w + 8);
     PipeCtx::TexCache& tc = c.tex[s][u];
     const uint16_t owner = static_cast<uint16_t>(s * kHwUnits + u + 1);
@@ -478,7 +517,8 @@ uint32_t tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, u
         c.tex_owner[i] = owner;
         written = true;
     }
-    return kTexAccel + tc.idx;
+    idx = kTexAccel + tc.idx;
+    return true;
 }
 
 // ---- vertex input (nv50_vertex_arrays_validate): array L feeds attribute L ----
@@ -604,9 +644,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     bool tex_written = false;
     for (uint32_t s = 0; s < P::kStages; ++s)
         for (uint32_t u = 0; u < kHwUnits; ++u) {
-            uint32_t level;
-            if (!(progs[s]->p.tex_mask >> u & 1) || !tex_ok(d, st.tex[s][u], level)) continue;
-            tic[s][u] = tex_entry(d, s, u, st.tex[s][u], level, tex_written);
+            uint32_t level, levels;
+            bool copy;
+            if (!(progs[s]->p.tex_mask >> u & 1) || !tex_ok(d, st.tex[s][u], level, levels, copy)) continue;
+            if (!tex_entry(d, s, u, st.tex[s][u], level, copy ? levels : 0, tex_written, tic[s][u])) return false;
             tex_mask[s] |= 1u << u;
         }
     if (dr.indexed) writes_wait(d, d.scanout_vram + st.ib.mem.vram, st.ib.mem.size);

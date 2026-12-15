@@ -825,56 +825,9 @@ uint64_t tex_span(const TexBind& t) {
     return t.lvl[l] - t.vram + uint64_t{mip(t.w, l)} * mip(t.h, l) * tex_bpp(t.fmt);
 }
 
-// Block-linear level l of a TexMip copy: rows of 64-byte GOB width, 4-row GOB height (Mesa tile mode 0).
-uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
-    return uint64_t{align_up(mip(w, l) * bpp, 64)} * align_up(mip(h, l), 4);
-}
-
-// Mipmapped textures sample a block-linear copy of the chain, made by the 2D engine and kept until a
-// source level changes. Levels whose pitch or base does not suit a 2D pitch source are copied row by row.
 bool tex_mip(Device& d, TexBind& t) {
-    Accel& a = *d.accel;
-    const uint32_t bpp = tex_bpp(t.fmt);
-    TexMip* m = nullptr;
-    for (TexMip& o : a.mips)
-        if (o.key == t.vram && o.w == t.w && o.h == t.h && o.bpp == bpp && o.levels == t.levels) m = &o;
-    if (!m) {
-        TexMip n;
-        n.key = t.vram, n.w = t.w, n.h = t.h, n.bpp = bpp, n.levels = t.levels, n.span = tex_span(t);
-        uint64_t bytes = 0;
-        for (uint32_t l = 0; l < t.levels; ++l) bytes += mip_level_bytes(t.w, t.h, bpp, l);
-        while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000)))
-            if (!evict_oldest(d)) return false;
-        if (!a.mips.push(n)) {
-            d.gpu_heap.release(n.mem.vram, n.mem.size);
-            return false;
-        }
-        m = &a.mips[a.mips.size() - 1];
-    }
-    if (!m->valid) {
-        const uint32_t fmt = bpp == 4 ? kFmtBgra8 : kFmtR16;
-        uint64_t off = 0;
-        for (uint32_t l = 0; l < t.levels; ++l) {
-            const uint32_t lw = mip(t.w, l), lh = mip(t.h, l), pitch = lw * bpp;
-            const Surf2d dst{kVmColorBase + m->mem.vram + off, 0, lw, lh, true, fmt};
-            if (!(pitch & 63) && !(t.lvl[l] & 0xff)) {
-                Pb pb(d, kCopyWords);
-                if (!pb.ok()) return false;
-                copy_rect(pb, dst, {kVmBase + t.lvl[l], pitch, lw, lh, false, fmt}, 0, 0, 0, 0, lw, lh);
-            } else {
-                for (uint32_t y = 0; y < lh; ++y) {
-                    const uint64_t src = t.lvl[l] + uint64_t{y} * pitch, sb = src & ~uint64_t{0xff};
-                    Pb pb(d, kCopyWords);
-                    if (!pb.ok()) return false;
-                    copy_rect(pb, dst, {kVmBase + sb, 262144, 65536, 1, false, fmt}, 0, y,
-                              static_cast<uint32_t>(src - sb) / bpp, 0, lw, 1);
-                }
-            }
-            off += mip_level_bytes(t.w, t.h, bpp, l);
-        }
-        m->valid = true;
-    }
-    m->last_use = next_seq(d);
+    TexMip* m = mip_chain(d, t.lvl, t.levels, t.w, t.h, tex_bpp(t.fmt), tex_span(t));
+    if (!m) return false;
     t.vram = m->mem.vram, t.block = true;
     return true;
 }
@@ -1518,6 +1471,62 @@ bool self_test(Device& d) {
 }
 
 } // namespace
+
+// Block-linear level l of a TexMip copy: rows of 64-byte GOB width, 4-row GOB height (Mesa tile mode 0).
+uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
+    return uint64_t{align_up(mip(w, l) * bpp, 64)} * align_up(mip(h, l), 4);
+}
+
+// The block-linear copy of a mip chain, made by the 2D engine with the raw format of the texel size
+// (Mesa nv50_2d_format) and kept until a source level changes. Levels whose pitch or base does not suit
+// a 2D pitch source are copied row by row.
+TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t bpp, uint64_t span) {
+    Accel& a = *d.accel;
+    const uint32_t fmt = bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
+    if (!fmt || !levels || levels > abi::kMaxTexLevels) return nullptr;
+    for (uint32_t l = 0; l < levels; ++l)
+        if (lvl[l] % bpp) return nullptr;
+    TexMip* m = nullptr;
+    for (TexMip& o : a.mips)
+        if (o.key == lvl[0] && o.w == w && o.h == h && o.bpp == bpp && o.levels == levels) m = &o;
+    if (!m) {
+        TexMip n;
+        n.key = lvl[0], n.w = w, n.h = h, n.bpp = bpp, n.levels = levels, n.span = span;
+        uint64_t bytes = 0;
+        for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l);
+        while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000)))
+            if (!evict_oldest(d)) return nullptr;
+        if (!a.mips.push(n)) {
+            d.gpu_heap.release(n.mem.vram, n.mem.size);
+            return nullptr;
+        }
+        m = &a.mips[a.mips.size() - 1];
+    }
+    if (!m->valid) {
+        uint64_t off = 0;
+        for (uint32_t l = 0; l < levels; ++l) {
+            const uint32_t lw = mip(w, l), lh = mip(h, l), pitch = lw * bpp;
+            const Surf2d dst{kVmColorBase + m->mem.vram + off, 0, lw, lh, true, fmt};
+            if (!(pitch & 63) && !(lvl[l] & 0xff)) {
+                Pb pb(d, kCopyWords);
+                if (!pb.ok()) return nullptr;
+                copy_rect(pb, dst, {kVmBase + lvl[l], pitch, lw, lh, false, fmt}, 0, 0, 0, 0, lw, lh);
+            } else {
+                for (uint32_t y = 0; y < lh; ++y) {
+                    const uint64_t src = lvl[l] + uint64_t{y} * pitch, sb = src & ~uint64_t{0xff};
+                    Pb pb(d, kCopyWords);
+                    if (!pb.ok()) return nullptr;
+                    copy_rect(pb, dst, {kVmBase + sb, 262144, bpp > 4 ? 262144 / bpp : 65536u, 1, false, fmt}, 0, y,
+                              static_cast<uint32_t>(src - sb) / bpp, 0, lw, 1);
+                }
+            }
+            off += mip_level_bytes(w, h, bpp, l);
+        }
+        m->valid = true;
+    }
+    m->last_use = next_seq(d);
+    return m;
+}
 
 // Colour copies only: scanout and gpu-srv's colour reads need the pitch surface, the depth BO is read only
 // through resolve() before CPU access, software fallbacks and overlapping 2D work.

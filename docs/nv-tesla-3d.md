@@ -310,9 +310,12 @@ colour copies when VRAM runs short.
 refuses runs in software on the same BOs. Hardware tier, checked per draw:
 - One B8G8R8A8/R8G8B8A8 pitch colour target and/or a Z24S8 depth BO; depth draws go through the colour and
   zeta copies of §11 (`csurf_acquire`/`zeta_acquire`), colour-only draws onto a current copy or the pitch BO.
-- 2D/RECT textures sampled at one level (base level, no mip filter reaching further), uncompressed, no depth
-  compare, pitch a multiple of 64 bytes and the level 256-byte aligned (Mesa
-  nv50_miptree_init_layout_linear). Pitch TICs use entries [1024, 2048), cached per stage and unit.
+- 2D/RECT textures, uncompressed, no depth compare. A level with a pitch that is a multiple of 64 bytes and a
+  256-byte aligned base is sampled in place (Mesa nv50_miptree_init_layout_linear). Mip chains (mip filter
+  reaching past the base level, 2D only) and levels a pitch TIC cannot address sample the block-linear copy of
+  §7 (`mip_chain`) for texel sizes of 1, 2, 4, 8 and 16 bytes, copied with the raw 2D format of that size
+  (R8, R16, BGRA8, RGBA16F, RGBA32F as Mesa nv50_2d_format); RECT keeps unnormalized coordinates. TICs use
+  entries [1024, 2048), cached per stage and unit.
 - Constant buffers from CPU memory, up to 16 KiB per slot: IR binding b is c[b+1], c[0] holds the driver aux
   words (`nv::g80::aux_words`). Uploads go through CB_ADDR/CB_DATA, only for words that changed.
 - Vertex formats `nv::g80::vtx_code` encodes, stride up to 0xfff; array L feeds attribute L; constant
@@ -335,7 +338,9 @@ tracked as readers: they read their own texture BOs, not pipe BOs.
 
 MEASURED on the G86: `glsuite` 54/65 (main: 48/64; the 11 remaining failures are fixed-function texture
 and clip cases that fail on main too), `vksuite` 22/22 (main: 5/22), gldemo, vkdemo and `glgears --verify`
-without errors. UNVERIFIED: multiple render targets, point sprites, mip-mapped and non-2D textures, 16-bit
+without errors. MEASURED: glsuite 65/65 and vksuite 22/22 with every pipe draw on the GPU (`pipe_hw=33
+pipe_sw=0` in /dev/fb0/ctl; before the block-linear copies, 2x2 and 8x8 BGRA8 textures sent 6 draws to
+software). UNVERIFIED: multiple render targets, point sprites, non-2D textures, 16-bit
 render targets and Z16 stay in software; GPU writes by fixed-function draws into pipe BOs are not ordered
 against BAR1 writes.
 
