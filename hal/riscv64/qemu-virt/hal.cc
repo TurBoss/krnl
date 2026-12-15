@@ -9,6 +9,7 @@
 
 extern "C" {
 extern char _trap_stack_top[];
+extern char _kernel_end[];
 extern char _secondary_stack_bottom[];
 extern char _secondary_trap_stack_top[];
 
@@ -111,7 +112,8 @@ inline hal::CpuId current_cpu_id() {
 
 void discover_dtb(uintptr_t dtb_addr) {
     g_mem_region_count = 0;
-    const uintptr_t reserved_end = 0x80A00000;
+    // RAM up to the image end, rounded to the 2 MiB kernel mapping granule, stays reserved.
+    const uintptr_t reserved_end = (reinterpret_cast<uintptr_t>(_kernel_end) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
 
     hal::fdt::FdtView fdt;
     if (hal::fdt::FdtView::parse(dtb_addr, fdt)) {
