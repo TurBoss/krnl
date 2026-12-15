@@ -85,6 +85,8 @@ struct Rtl8111Dev {
     uint64_t  tx_pkt_pa = 0;
     uint32_t  rx_ring_size = 16u;
     uint32_t  tx_cur = 0;
+    uint32_t  tx_dirty = 0;    // oldest submitted descriptor not yet seen completed
+    uint32_t  tx_inflight = 0; // descriptors submitted since tx_dirty
     uint32_t  rx_cur = 0;
 };
 
@@ -112,8 +114,9 @@ inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
     nic_mb();
 }
 
-bool rtl_wait_tx_slot(volatile RtlDesc* txd, uint32_t idx) {
+bool rtl_wait_tx_slot(uintptr_t mmio, volatile RtlDesc* txd, uint32_t idx) {
     if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) return true;
+    w8(mmio, kRegTpPoll, kTpPollNpq); // ring full: the doorbell for the queued frames may have been dropped
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
         if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) {
             nic_mb();
@@ -124,17 +127,33 @@ bool rtl_wait_tx_slot(volatile RtlDesc* txd, uint32_t idx) {
     return (abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u;
 }
 
+// The RTL8168 drops TxPoll doorbells written while it is still sending a close burst; ring it again whenever a
+// frame completes with more queued (as Linux r8169 does on TX completion).
+void rtl8111_tx_poll(NicDev* self) {
+    auto* d = reinterpret_cast<Rtl8111Dev*>(self);
+    auto* txd = reinterpret_cast<volatile RtlDesc*>(d->txq_va);
+    bool completed = false;
+    while (d->tx_inflight != 0 && (abi::le32_to_cpu(txd[d->tx_dirty].opts1) & kDescOwn) == 0u) {
+        d->tx_dirty = (d->tx_dirty + 1u) & (kTxRingSize - 1u);
+        --d->tx_inflight;
+        completed = true;
+    }
+    if (completed && d->tx_inflight != 0) w8(d->mmio, kRegTpPoll, kTpPollNpq);
+}
+
 bool rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len, bool wait_done) {
     auto* txd = reinterpret_cast<volatile RtlDesc*>(d->txq_va);
     const uint32_t idx = d->tx_cur;
     const uint32_t eor = (idx + 1u == kTxRingSize) ? kDescEor : 0u;
-    if (!rtl_wait_tx_slot(txd, idx)) return false;
+    if (!rtl_wait_tx_slot(d->mmio, txd, idx)) return false;
+    rtl8111_tx_poll(&d->base); // retire completed descriptors, including the one reused here
     txd[idx].addr  = abi::cpu_to_le64(buf_pa);
     txd[idx].opts2 = 0u;
     nic_mb();
     txd[idx].opts1 = abi::cpu_to_le32(kDescOwn | kDescFs | kDescLs | eor |
                                       (static_cast<uint32_t>(frame_len) & kDescLenMask));
     d->tx_cur = (idx + 1u) & (kTxRingSize - 1u);
+    ++d->tx_inflight;
     nic_mb();
     w8(d->mmio, kRegTpPoll, kTpPollNpq);
     if (wait_done) {
@@ -151,7 +170,7 @@ void rtl8111_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame,
     if (frame_len == 0 || frame_len > 1514u) return;
     auto* txd = reinterpret_cast<volatile RtlDesc*>(d->txq_va);
     const uint32_t idx = d->tx_cur;
-    if (!rtl_wait_tx_slot(txd, idx)) return;
+    if (!rtl_wait_tx_slot(d->mmio, txd, idx)) return;
     const uintptr_t off = static_cast<uintptr_t>(idx) * kTxBufStride;
     auto* buf = reinterpret_cast<uint8_t*>(d->tx_pkt_va + off);
     nic_fast_copy(buf, frame, frame_len);
@@ -221,6 +240,24 @@ void rtl8111_ack_irq(NicDev* self) {
     const uint16_t isr = r16(d->mmio, kRegIsr);
     if ((isr & (kIrqRdu | kIrqFovw)) != 0u) ++d->base.rx_overflows;
     if (isr != 0u) w16(d->mmio, kRegIsr, isr); // Write-1-to-clear
+}
+
+// RTL8169/8110 and the RTL8168B, RTL8101E/8102E/8103E and RTL8401 families are run on INTx, as Linux r8169
+// does: their MSI delivery is unreliable.
+bool rtl_msi_unreliable(uint32_t tcr) {
+    const uint32_t xid = (tcr >> 20) & 0xfcfu;
+    switch (xid & 0xfc8u) {
+    case 0x008u: case 0x040u: case 0x100u: case 0x180u: case 0x980u: return true;
+    default: break;
+    }
+    switch (xid & 0x7c8u) {
+    case 0x380u: case 0x348u: case 0x248u: case 0x340u: return true;
+    default: break;
+    }
+    switch (xid & 0x7cfu) {
+    case 0x349u: case 0x249u: case 0x240u: return true;
+    default: return false;
+    }
 }
 
 } // namespace
@@ -345,11 +382,18 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // 6. Enable RX/TX interrupts and claim PCI IRQ.
     w16(d.mmio, kRegIsr, 0xFFFFu);
+    // TX completion wakes waiters so rtl8111_tx_poll can ring the doorbell for frames still queued.
     w16(d.mmio, kRegImr, static_cast<uint16_t>(kIrqRok | kIrqTok | kIrqRdu | kIrqFovw));
 
-    if (pinfo.irq != 0 &&
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 102)) == 0) {
-        d.base.irq_id = pinfo.irq;
+    uint32_t irq = pinfo.irq;
+    if (rtl_msi_unreliable(r32(d.mmio, kRegTcr))) {
+        abi::Sqe isq = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapPciIntx, 103);
+        isq.aux[0] = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
+        const int32_t r = usr::ring_call(ring, isq);
+        if (r > 0) irq = static_cast<uint32_t>(r);
+    }
+    if (irq != 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 102)) == 0) {
+        d.base.irq_id = irq;
     }
 
     d.base.name                = "rtl8111";
@@ -361,6 +405,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_pop              = rtl8111_rx_pop;
     d.base.rx_repost           = rtl8111_rx_repost;
     d.base.ack_irq             = rtl8111_ack_irq;
+    d.base.tx_poll             = rtl8111_tx_poll;
     return &d.base;
 }
 

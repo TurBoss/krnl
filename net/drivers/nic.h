@@ -28,6 +28,8 @@ struct NicDev {
     bool (*rx_pop)(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out) = nullptr;
     void (*rx_repost)(NicDev* self, uint32_t token) = nullptr;
     void (*ack_irq)(NicDev* self) = nullptr;
+    // Optional: services TX completions while the stack waits (e.g. re-rings a lost doorbell).
+    void (*tx_poll)(NicDev* self) = nullptr;
 };
 
 inline uintptr_t nic_dma_va_base() {
@@ -91,16 +93,25 @@ inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
         nic_mb();
         return;
     }
-    // Bounded 20 ms IRQ wait so missed/shared/masked IRQs can never deadlock net-srv.
-    const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 20u, 108));
-    if (r > 0) {
-        ++nic->irq_wakeups;
-    } else if (r == 0) {
-        ++nic->irq_timeouts;
-        if (nic->irq_wakeups == 0u && nic->irq_timeouts >= 2u) {
-            // IRQ line is not delivering wakeups on this board: switch to low-latency poll.
-            nic->irq_wait_broken = true;
+    // Acknowledge before re-checking so a frame landing after the check raises a fresh interrupt; wakeups
+    // without a frame (other causes, shared lines) wait again instead of spending the caller's spin budget.
+    for (uint32_t wakes = 0; wakes < 16u; ++wakes) {
+        if (nic->tx_poll) nic->tx_poll(nic);
+        if (nic->ack_irq) nic->ack_irq(nic);
+        nic_mb();
+        if (nic->rx_has_pending && nic->rx_has_pending(nic)) return;
+        // Bounded 20 ms IRQ wait so missed/shared/masked IRQs can never deadlock net-srv.
+        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 20u, 108));
+        if (r > 0) {
+            ++nic->irq_wakeups;
+            continue;
         }
+        if (r == 0) {
+            ++nic->irq_timeouts;
+            // IRQ line is not delivering wakeups on this board: switch to low-latency poll.
+            if (nic->irq_wakeups == 0u && nic->irq_timeouts >= 2u) nic->irq_wait_broken = true;
+        }
+        break;
     }
     if (nic->ack_irq) nic->ack_irq(nic);
     nic_mb();
