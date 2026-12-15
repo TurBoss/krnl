@@ -2576,6 +2576,25 @@ static const char* g_ctl_path = "/dev/consctl";
                        : "[sh] cxxtest FAIL\n");
 }
 
+// Shared window program images are read through, kept for the shell's lifetime.
+struct LoadWindow {
+    uint32_t id = 0, bytes = 0, off = 0;
+    const char* va = nullptr;
+};
+
+LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) {
+    static LoadWindow w;
+    for (uint32_t bytes = 65536u; !w.va && bytes > 4096u; bytes /= 2u) {
+        const int32_t id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, bytes, 0, 246));
+        if (id <= 0) continue;
+        if (const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(id)))
+            w = {static_cast<uint32_t>(id), bytes, 0, reinterpret_cast<const char*>(va)};
+        else
+            usr::shm_unmap(ring, static_cast<uint32_t>(id));
+    }
+    return w.va ? w : LoadWindow{shm_id, 1536u, 2560u, shm_buf + 2560};
+}
+
 [[gnu::noinline]] int32_t spawn_file_elf_bg(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                             const char* path, const char* args,
                                             int32_t infile = -1, int32_t outfile = -1, size_t argv_bytes = 0,
@@ -2599,18 +2618,19 @@ static const char* g_ctl_path = "/dev/consctl";
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
         return -1;
     }
+    const LoadWindow win = load_window(ring, shm_id, shm_buf);
     size_t rtot = 0;
     while (rtot < total) {
-        const size_t chunk = (total - rtot > 1536) ? 1536 : (total - rtot);
+        const size_t chunk = (total - rtot > win.bytes) ? win.bytes : (total - rtot);
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd),
                                     0, static_cast<uint32_t>(chunk), 0, 249);
         rd.flags = abi::kSqeFlagShm;
-        rd.aux[0] = shm_id;
-        rd.offset = 2560;
+        rd.aux[0] = win.id;
+        rd.offset = win.off;
         rd.aux[1] = rtot;
         int32_t n = ring_call_retry(ring, rd);
         if (n <= 0) break;
-        for (int32_t i = 0; i < n; ++i) elf_buf[rtot + static_cast<size_t>(i)] = static_cast<uint8_t>(shm_buf[2560 + i]);
+        for (int32_t i = 0; i < n; ++i) elf_buf[rtot + static_cast<size_t>(i)] = static_cast<uint8_t>(win.va[i]);
         rtot += static_cast<size_t>(n);
     }
     usr::close(ring, rfd);
