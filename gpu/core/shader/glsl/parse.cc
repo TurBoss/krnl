@@ -485,6 +485,9 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
     }
     if (is_const(idx)) {
         const int32_t v = static_cast<int32_t>(cval(idx));
+        // GLSL 1.10 section 7.6: implicitly sized gl_TexCoord holds at most gl_MaxTextureCoords
+        const Node& b = sh.nodes[base];
+        if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kTexCoord) size = sh.opt.max_texture_coords;
         if (v < 0 || (size && static_cast<uint32_t>(v) >= size)) {
             Str m;
             m << "index " << v << " out of range";
@@ -1194,7 +1197,9 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         const Ent* e = lookup(nm.val);
         if (e && e->kind == kEntVar && sh.syms[e->id].bi == Bi::kTexCoord && q.q == Qual::kVarying && t.arr() &&
             init == kNone && global()) {
-            if (t.array > 0 && static_cast<uint32_t>(t.array) > sh.opt.max_texture_coords)
+            if (t.elem() != sh.syms[e->id].type.elem())
+                error(nm, "gl_TexCoord can only be redeclared as an array of vec4");
+            else if (t.array > 0 && static_cast<uint32_t>(t.array) > sh.opt.max_texture_coords)
                 error(nm, "gl_TexCoord size exceeds gl_MaxTextureCoords");
             else if (sh.syms[e->id].max_index >= t.array && t.array > 0)
                 error(nm, "gl_TexCoord redeclared smaller than an index already used");
