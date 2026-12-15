@@ -57,6 +57,7 @@ struct Linker {
         return static_cast<uint32_t>(u.max_index + 1);
     }
 
+    void check_globals();
     void gather_uniforms();
     void layout_uniforms();
     void flatten(const UniSym& u, const Type& t, Str& name, uint32_t slot, uint32_t samp, uint32_t n, bool top);
@@ -67,6 +68,24 @@ struct Linker {
     bool lower(int s, Module& m);
     bool run(const AttribBinding* binds, size_t nb);
 };
+
+// Uniforms and varyings declared in both stages must agree in type whether used or not (GLSL 1.10 sections 4.3.5, 4.3.6)
+void Linker::check_globals() {
+    for (uint32_t i = fs.prelude_syms; i < fs.syms.size(); ++i) {
+        const Symbol& f = fs.syms[i];
+        if (!(f.flags & kSymGlobal) || (f.qual != Qual::kUniform && f.qual != Qual::kVarying)) continue;
+        const char* nm = fs.names.str(f.name);
+        const uint32_t v = find_sym(vs, nm);
+        if (v == kNone || vs.syms[v].qual != f.qual) continue;
+        if (!same_struct_types(vs, vs.syms[v].type, fs, f.type))
+            error(f.qual == Qual::kUniform ? "uniform '" : "varying '", nm,
+                  f.qual == Qual::kUniform ? "' declared with different types in the vertex and fragment shader"
+                                           : "' has different types in the vertex and fragment shader");
+    }
+    // GLSL 1.10 section 7.1: a well-formed vertex shader writes gl_Position (a link error before GLSL 1.40)
+    const uint32_t pos = find_sym(vs, "gl_Position");
+    if (!vs.es && (pos == kNone || !(use[0][pos].flags & kSymWritten))) error("vertex shader does not write gl_Position");
+}
 
 void Linker::gather_uniforms() {
     for (int s = 0; s < 2; ++s) {
@@ -88,10 +107,7 @@ void Linker::gather_uniforms() {
             } else {
                 const int o = u->sh[0] ? 0 : 1;
                 const Symbol& other = u->sh[o]->syms[u->sym[o]];
-                if (!same_struct_types(*u->sh[o], other.type, sh, sy.type)) {
-                    error("uniform '", nm, "' declared with different types in the vertex and fragment shader");
-                    continue;
-                }
+                if (!same_struct_types(*u->sh[o], other.type, sh, sy.type)) continue; // reported by check_globals()
             }
             u->sh[s] = &sh, u->sym[s] = i, u->stages |= static_cast<uint8_t>(1u << s);
         }
@@ -237,10 +253,9 @@ void Linker::varyings() {
             error("fragment shader varying '", nm, "' is not declared in the vertex shader");
             continue;
         }
-        if (vs.syms[v].type != f.type) {
-            error("varying '", nm, "' has different types in the vertex and fragment shader");
-            continue;
-        }
+        if (vs.syms[v].type != f.type) continue; // reported by check_globals()
+        // GLSL 1.10 section 4.3.6: varyings the fragment shader reads must be written by the vertex shader
+        if (!(use[0][v].flags & kSymWritten)) error("fragment shader varying '", nm, "' is not written by the vertex shader");
         const bool vs_inv = (vs.syms[v].flags & kSymInvariant) || (vs.flags & kShInvariantAll);
         if (!vs.es && vs.version >= 120 && vs_inv != ((f.flags & kSymInvariant) != 0))
             error("varying '", nm, "' has mismatched invariant qualifiers");
@@ -367,6 +382,7 @@ bool Linker::run(const AttribBinding* binds, size_t nb) {
     if (fs.flags & kShDiscard) p.flags |= kPrgDiscard;
     if (fs.flags & kShFragDepth) p.flags |= kPrgFragDepth;
     if (fs.flags & kShFragData) p.flags |= kPrgFragData;
+    check_globals();
     gather_uniforms();
     layout_uniforms();
     io_sizes(0), io_sizes(1);
