@@ -986,12 +986,17 @@ void emit_fragment_ops() {
     hdr(w, GpuCmdOp::kPipeSetLogicOp, 3);
     w[1] = logic, w[2] = g.logic_op - GL_CLEAR;
     emit(key_of(GpuCmdOp::kPipeSetLogicOp), w, 3);
-    hdr(w, GpuCmdOp::kPipeSetBlend, 10);
-    w[1] = 0, w[2] = g.blend_en && !logic, w[3] = blend_factor(g.blend_src_rgb), w[4] = blend_factor(g.blend_dst_rgb);
-    w[5] = blend_eq(g.blend_eq), w[6] = blend_factor(g.blend_src_a), w[7] = blend_factor(g.blend_dst_a);
-    // Formats without alpha keep it at 1
+    // Formats without alpha keep it at 1: destination alpha factors read it as 1 (as Mesa st_atom_blend.c)
     const bool alpha = !g.bound_fbo || g.dfb.color_base == GL_RGBA || g.dfb.color_base == GL_ALPHA ||
                        g.dfb.color_base == GL_LUMINANCE_ALPHA;
+    auto factor = [alpha](GLenum f) {
+        if (!alpha && f == GL_DST_ALPHA) f = GL_ONE;
+        else if (!alpha && (f == GL_ONE_MINUS_DST_ALPHA || f == GL_SRC_ALPHA_SATURATE)) f = GL_ZERO;
+        return blend_factor(f);
+    };
+    hdr(w, GpuCmdOp::kPipeSetBlend, 10);
+    w[1] = 0, w[2] = g.blend_en && !logic, w[3] = factor(g.blend_src_rgb), w[4] = factor(g.blend_dst_rgb);
+    w[5] = blend_eq(g.blend_eq), w[6] = factor(g.blend_src_a), w[7] = factor(g.blend_dst_a);
     w[8] = blend_eq(g.blend_eq_alpha), w[9] = g.color_mask_all ? g.color_mask & (alpha ? 0xfu : 0x7u) : 0u;
     emit(key_of(GpuCmdOp::kPipeSetBlend), w, 10);
 
