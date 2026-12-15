@@ -6,6 +6,7 @@
 #include "gl/gl_int.h"
 
 uint32_t max_tex_size();
+uint32_t max_tex_3d_size();
 
 namespace glint {
 
@@ -144,6 +145,7 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     }
     const GlTexture* t = find_tex(g, a.name);
     if (!t || !tex_image(g, *t, a.level, im.w, im.h)) return false;
+    if (a.layer >= (t->target == GL_TEXTURE_3D ? level_dim(t->depth, a.level) : 1u)) return false;
     im.base = t->base_fmt;
     return true;
 }
@@ -183,9 +185,11 @@ GLenum fbo_status(GlContext& g, const GlFbo& f) {
     return GL_FRAMEBUFFER_COMPLETE;
 }
 
-GlTexRt* find_rt(GlContext& g, uint32_t tex, uint32_t level) {
-    for (size_t i = 0; i < g.tex_rts.count; ++i)
-        if (g.tex_rts[i].handle && g.tex_rts[i].tex == tex && g.tex_rts[i].level == level) return &g.tex_rts[i];
+GlTexRt* find_rt(GlContext& g, uint32_t tex, uint32_t level, uint32_t layer) {
+    for (size_t i = 0; i < g.tex_rts.count; ++i) {
+        const GlTexRt& rt = g.tex_rts[i];
+        if (rt.handle && rt.tex == tex && rt.level == level && rt.layer == layer) return &g.tex_rts[i];
+    }
     return nullptr;
 }
 
@@ -197,7 +201,7 @@ void rt_load(GlContext& g, GlTexture& t, GlTexRt& rt) {
         const int32_t d[4] = {0, static_cast<int32_t>(h), static_cast<int32_t>(w), 0};
         const int32_t s[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
         const uint32_t clip[4] = {0, 0, w, h};
-        glsl_blit(rt.handle, 0, t.pipe_handle, rt.level, d, s, clip, abi::kPipeBlitColor, false);
+        glsl_blit(rt.handle, 0, t.pipe_handle, rt.level, d, s, clip, abi::kPipeBlitColor, false, 0u, rt.layer);
         return;
     }
     if (!g.shm_buf || !t.gem_handle) return;
@@ -260,7 +264,7 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
         const int32_t d[4] = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
         const int32_t s[4] = {0, static_cast<int32_t>(h), static_cast<int32_t>(w), 0};
         const uint32_t clip[4] = {0, 0, w, h};
-        glsl_blit(t.pipe_handle, rt.level, rt.handle, 0, d, s, clip, abi::kPipeBlitColor, false);
+        glsl_blit(t.pipe_handle, rt.level, rt.handle, 0, d, s, clip, abi::kPipeBlitColor, false, rt.layer);
         t.pipe_defined |= 1u << rt.level;
         if (rt.level == 0u) t.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase);
         if (pipe_only) t.gem_stale = true;
@@ -273,10 +277,10 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
 }
 
 // Render target of a texture level of the given size, loaded from the texture when it changed.
-uint32_t rt_get(GlContext& g, uint32_t name, uint32_t level, uint32_t w, uint32_t h) {
+uint32_t rt_get(GlContext& g, uint32_t name, uint32_t level, uint32_t layer, uint32_t w, uint32_t h) {
     GlTexture* t = find_tex(g, name);
     if (!t) return 0u;
-    GlTexRt* rt = find_rt(g, name, level);
+    GlTexRt* rt = find_rt(g, name, level, layer);
     if (rt && (rt->width != w || rt->height != h)) gem_free(rt->handle), rt = nullptr;
     if (!rt) {
         size_t i = 0;
@@ -285,7 +289,7 @@ uint32_t rt_get(GlContext& g, uint32_t name, uint32_t level, uint32_t w, uint32_
         const uint32_t hnd = gem_new(w, h, 0u);
         if (!hnd) return set_err(GL_OUT_OF_MEMORY), 0u;
         rt = &g.tex_rts[i];
-        *rt = GlTexRt{name, level, hnd, w, h, t->gen - 1u, false};
+        *rt = GlTexRt{name, level, layer, hnd, w, h, t->gen - 1u, false};
     }
     if (rt->gen != t->gen) {
         rt_load(g, *t, *rt);
@@ -314,9 +318,9 @@ void fb_view(GlContext& g, GlFbo& f, bool draw, GlFbView& v) {
     const GLenum buf = draw ? f.draw_buf : f.read_buf;
     if (c.type != GL_NONE && buf != GL_NONE && att_image(g, c, im)) {
         v.color_base = im.base;
-        v.color = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, im.w, im.h);
+        v.color = c.type == GL_RENDERBUFFER ? im.handle : rt_get(g, c.name, c.level, c.layer, im.w, im.h);
         if (draw && c.type == GL_TEXTURE)
-            if (GlTexRt* rt = find_rt(g, c.name, c.level)) rt->dirty = true;
+            if (GlTexRt* rt = find_rt(g, c.name, c.level, c.layer)) rt->dirty = true;
     }
     for (uint32_t i = kAttDepth; i < kAttCount; ++i) {
         if (f.att[i].type == GL_NONE || !att_image(g, f.att[i], im)) continue;
@@ -369,19 +373,25 @@ void attach(GLenum target, GLenum attachment, const GlAttach& a) {
     fb_update();
 }
 
-void tex_attach(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, uint32_t dims) {
+void tex_attach(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, uint32_t dims,
+                GLint layer = 0) {
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
     if (!texture) return attach(target, attachment, GlAttach{});
     const GlTexture* t = find_tex(g, texture);
     if (!t || !t->allocated) return set_err(GL_INVALID_OPERATION);
-    // Textures are two-dimensional (1D ones with height 1); no 3D, cube map or rectangle textures exist
-    const bool ok = dims == 1u ? textarget == GL_TEXTURE_1D : dims == 2u && textarget == GL_TEXTURE_2D;
+    // No cube map or rectangle textures exist; a 3D attachment renders one slice
+    const bool ok = dims == 1u ? textarget == GL_TEXTURE_1D
+                  : dims == 2u ? textarget == GL_TEXTURE_2D
+                               : textarget == GL_TEXTURE_3D && t->target == GL_TEXTURE_3D;
     if (!ok) return set_err(GL_INVALID_OPERATION);
+    const uint32_t max = dims == 3u ? max_tex_3d_size() : max_tex_size();
     uint32_t maxl = 0;
-    while ((max_tex_size() >> maxl) > 1u) ++maxl;
+    while ((max >> maxl) > 1u) ++maxl;
     if (level < 0 || static_cast<uint32_t>(level) > maxl) return set_err(GL_INVALID_VALUE);
-    attach(target, attachment, GlAttach{GL_TEXTURE, texture, static_cast<uint32_t>(level), textarget});
+    if (layer < 0 || static_cast<uint32_t>(layer) >= max) return set_err(GL_INVALID_VALUE);
+    attach(target, attachment,
+           GlAttach{GL_TEXTURE, texture, static_cast<uint32_t>(level), textarget, static_cast<uint32_t>(layer)});
 }
 
 GlRbo* bound_rbo(GLenum target) {
@@ -588,12 +598,12 @@ void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, 
 }
 
 void glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level,
-                            GLint /*zoffset*/) {
-    tex_attach(target, attachment, textarget, texture, level, 3u);
+                            GLint zoffset) {
+    tex_attach(target, attachment, textarget, texture, level, 3u, zoffset);
 }
 
-void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint /*layer*/) {
-    tex_attach(target, attachment, GL_TEXTURE_3D, texture, level, 3u);
+void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) {
+    tex_attach(target, attachment, GL_TEXTURE_3D, texture, level, 3u, layer);
 }
 
 void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget, GLuint renderbuffer) {
@@ -604,7 +614,7 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget
         const GlRbo* r = find_rbo(g, renderbuffer);
         if (!r || !r->created) return set_err(GL_INVALID_OPERATION);
     }
-    attach(target, attachment, renderbuffer ? GlAttach{GL_RENDERBUFFER, renderbuffer, 0u, 0u} : GlAttach{});
+    attach(target, attachment, renderbuffer ? GlAttach{GL_RENDERBUFFER, renderbuffer, 0u, 0u, 0u} : GlAttach{});
 }
 
 GLenum glCheckFramebufferStatus(GLenum target) {
@@ -618,7 +628,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     if (!params) return;
     const GlFbo* f = bound_fbo(g, target);
     GLenum type = GL_NONE, base = GL_NONE;
-    GLint name = 0, level = 0, depth = 0, stencil = 0;
+    GLint name = 0, level = 0, layer = 0, depth = 0, stencil = 0;
     if (!f) {
         // Window-system framebuffer (GL 3.0 section 6.1.13)
         if (attachment == GL_FRONT || attachment == GL_BACK || attachment == GL_FRONT_LEFT ||
@@ -640,6 +650,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
         if (slots == 6u && (a.type != f->att[kAttStencil].type || a.name != f->att[kAttStencil].name))
             return set_err(GL_INVALID_OPERATION);
         type = a.type, name = static_cast<GLint>(a.name), level = static_cast<GLint>(a.level);
+        layer = static_cast<GLint>(a.layer);
         Image im{};
         if (type != GL_NONE && att_image(g, a, im)) {
             base = color_base(im.base) ? im.base : GL_NONE;
@@ -659,7 +670,8 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE:
     case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER:
         if (type != GL_TEXTURE) return set_err(GL_INVALID_ENUM);
-        *params = pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL ? level : 0;
+        *params = pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL ? level
+                : pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER ? layer : 0;
         return;
     case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE:   *params = bits[0]; return;
     case GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE: *params = bits[1]; return;

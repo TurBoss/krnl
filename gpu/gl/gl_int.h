@@ -252,6 +252,7 @@ struct GlAttach {
     GLenum   type;      // GL_NONE, GL_TEXTURE or GL_RENDERBUFFER
     uint32_t name, level;
     GLenum   textarget;
+    uint32_t layer;     // 3D texture slice (zoffset)
 };
 
 struct GlFbo {
@@ -264,7 +265,7 @@ struct GlFbo {
 // Render target of an attached texture level: top-down like window surfaces, synced to the texture's
 // bottom-up storage (gem_handle, pipe_handle) by flipped copies.
 struct GlTexRt {
-    uint32_t tex, level, handle, width, height, gen;
+    uint32_t tex, level, layer, handle, width, height, gen;
     bool     dirty; // rendered since the last copy to the texture
 };
 
