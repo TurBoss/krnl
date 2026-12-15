@@ -96,6 +96,7 @@ constexpr uint16_t kPitCmd = 0x43;
 constexpr uint64_t kPitBaseHz = 1'193'182ULL;
 
 constexpr uintptr_t kUserVirtBase   = 0x10000000u; // PD[64] (256 MiB)
+constexpr uint32_t kAcpiWindowPde   = 0x83u; // Present | RW | PS (4 MiB), not global
 constexpr size_t    kUserVirtSize   = 0xAC000000u; // 2.75 GiB per-process user window (0x10000000..0xBC000000)
 constexpr uintptr_t kDevVirtBase    = kUserVirtBase + kUserVirtSize; // Device-mapping window (BARs, VBE FB)
 constexpr uintptr_t kEcamWinVa      = 0xFE800000u;  // PDE 1018: per-access 4 MiB ECAM window (Ring 0 only)
@@ -401,6 +402,8 @@ struct [[gnu::packed]] MultibootMmapEntry {
     uint32_t type;
 };
 
+uint64_t g_mem_beyond_window = 0;
+
 void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
     g_mem_region_count = 0;
     const uint64_t reserved_end = 0x00800000ULL;
@@ -413,7 +416,10 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                 const auto* e = reinterpret_cast<const MultibootMmapEntry*>(mb->mmap_addr + off);
                 if (e->type == 1 && e->len > 0) {
                     uint64_t end = e->addr + e->len;
-                    if (end > kUserVirtBase) end = kUserVirtBase; // Clamp to 256 MiB Ring-0 identity window
+                    if (end > kUserVirtBase) {
+                        g_mem_beyond_window += end - (e->addr > kUserVirtBase ? e->addr : kUserVirtBase);
+                        end = kUserVirtBase; // Clamp to 256 MiB Ring-0 identity window
+                    }
                     if (end > reserved_end) {
                         uint64_t base = e->addr < reserved_end ? reserved_end : e->addr;
                         g_mem_regions[g_mem_region_count++] = hal::MemRegion{
@@ -1284,13 +1290,39 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     halt();
 }
 
+// BIOSes place the ACPI tables at the top of RAM, above the 256 MiB identity window on larger machines.
+// Identity-maps [256 MiB, end of the 4 MiB page after the RSDT/XSDT) for parsing, before any user address
+// space exists; returns the parse limit. acpi_window_unmap() removes exactly these entries again.
+uint32_t acpi_window_map(uint64_t rsdp_pa) {
+    const auto* rsdp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rsdp_pa));
+    uint64_t sdt = hal::acpi_detail::rd32(rsdp + 16u);
+    if (rsdp[15u] >= 2u && hal::acpi_detail::rd64(rsdp + 24u) != 0) sdt = hal::acpi_detail::rd64(rsdp + 24u);
+    if (sdt < kUserVirtBase || sdt >= 0xFEC00000ULL) return kUserVirtBase;
+    uint64_t end = (sdt & ~0x3FFFFFULL) + 0x800000ULL;
+    if (end > 0xFEC00000ULL) end = 0xFEC00000ULL;
+    for (uint32_t pa = kUserVirtBase; pa < end; pa += 0x400000u) {
+        if (g_kern_pd[pa >> 22] == 0) g_kern_pd[pa >> 22] = pa | kAcpiWindowPde;
+    }
+    asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
+    return static_cast<uint32_t>(end);
+}
+
+void acpi_window_unmap(uint32_t end) {
+    for (uint32_t pa = kUserVirtBase; pa < end; pa += 0x400000u) {
+        if (g_kern_pd[pa >> 22] == (pa | kAcpiWindowPde)) g_kern_pd[pa >> 22] = 0;
+    }
+    asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
+}
+
 extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
     serial_init();
     discover_multiboot_memory(multiboot_magic, multiboot_info);
     init_gdt_and_tss();
     init_paging_pse();
     if (const uint64_t rsdp = hal::acpi_find_rsdp_bios()) {
-        (void)hal::acpi_parse_tables(rsdp, 0x10000000ULL, g_acpi);
+        const uint32_t limit = acpi_window_map(rsdp);
+        (void)hal::acpi_parse_tables(rsdp, limit, g_acpi);
+        acpi_window_unmap(limit);
     }
     init_hpet();
     init_idt_and_pic();
@@ -1313,6 +1345,12 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         }
     }
 
+    if (g_mem_beyond_window != 0) {
+        char msg[] = "[hal] RAM beyond the identity window, unused MiB: 00000\n";
+        uint32_t mib = static_cast<uint32_t>(g_mem_beyond_window >> 20);
+        for (size_t i = sizeof(msg) - 3; mib != 0 && msg[i] == '0'; --i, mib /= 10) msg[i] = static_cast<char>('0' + mib % 10);
+        console_write(msg, sizeof(msg) - 1);
+    }
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     hal::x86::sideband_init(pci_read32, pci_write32);
