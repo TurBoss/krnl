@@ -531,7 +531,8 @@ bool Ctx::setup_link() {
             else if (vs_find(io.sem, io.index) != kNone) {
                 const bool flat = io.interp == Interp::kFlat || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
                 const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
-                const bool two = io.sem == Sem::kColor && vs_find(Sem::kBackColor, io.index) != kNone;
+                const bool two = io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsTwoSide) &&
+                                 vs_find(Sem::kBackColor, io.index) != kNone;
                 in.kind = g == 2 ? kFsFlat : kFsVary;
                 if (pass == 0) {
                     cnt[g] += two ? 8 : 4;
@@ -566,6 +567,7 @@ bool Ctx::setup_link() {
             }
         } else {
             const bool back = io.sem == Sem::kBackColor;
+            if (back && !(s.rs.flags & abi::kPipeRsTwoSide)) continue;
             for (const FsIn& in : fins) {
                 if (in.kind != kFsVary && in.kind != kFsFlat) continue;
                 const shader::Io& fio = ip::input(fsp, in.reg);

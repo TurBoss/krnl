@@ -1529,6 +1529,12 @@ int misc_cap_bit(GLenum cap, bool& unit) {
     return -1;
 }
 
+bool glint::misc_cap_on(GLenum cap) {
+    bool unit;
+    const int b = misc_cap_bit(cap, unit);
+    return b >= 0 && !unit && (ctx().misc_caps >> b & 1u);
+}
+
 static void set_gl_cap(GLenum cap, bool en) {
     GlContext& g = ctx();
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);

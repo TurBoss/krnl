@@ -338,6 +338,7 @@ constexpr uint32_t kPipeRsFragCoordLowerLeft = 1u << 9; // FragCoord.y counted f
 constexpr uint32_t kPipeRsLineSmooth    = 1u << 10;
 constexpr uint32_t kPipeRsPointSpriteLowerLeft = 1u << 11; // PointCoord.t origin at the bottom
 constexpr uint32_t kPipeRsFlatShade     = 1u << 12; // colour inputs (primary, secondary) take the provoking vertex value
+constexpr uint32_t kPipeRsTwoSide       = 1u << 13; // colour inputs take the back colour outputs on back faces
 
 constexpr uint32_t kPipeBlitColor   = 1u << 0;
 constexpr uint32_t kPipeBlitDepth   = 1u << 1;

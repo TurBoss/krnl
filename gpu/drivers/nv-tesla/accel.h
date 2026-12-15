@@ -258,7 +258,7 @@ void resolve(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // Colour copies only, for command buffer ends and flips; depth copies stay current until resolve().
 void resolve_colour(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // VP_RESULT_MAP, colour semantics and interpolant control for a VP/FP pair (Mesa nv50_fp_linkage_validate).
-uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp);
+uint32_t emit_linkage(Pb& pb, const Prog& vp, const Prog& fp, bool two_side = false);
 inline constexpr uint32_t kLinkageWords = 2 + 2 + 2 + 17 + 6 + 2 + 2 + 2 + 5 + 2;
 void emit_program(Pb& pb, const Prog& pr);
 inline constexpr uint32_t kProgramWords = 16;
