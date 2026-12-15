@@ -1618,6 +1618,10 @@ uint32_t Parser::statement(bool new_scope) {
     switch (at.kind) {
     case T::kLBrace: return compound(new_scope);
     case T::kSemi: advance(); return kNone;
+    case T::kPragma:
+        error(at, "#pragma debug and optimize can only be used outside function definitions");
+        advance();
+        return kNone;
     case T::kPrecision: precision_stmt(); return kNone;
     case T::kIf: {
         advance();
@@ -1722,6 +1726,7 @@ void Parser::run(bool prelude) {
     p = start;
     dead = false;
     while (!is(T::kEof) && !dead) {
+        if (accept(T::kPragma)) continue;
         if (is(T::kReserved)) {
             syntax("reserved keyword");
             break;
@@ -1730,7 +1735,6 @@ void Parser::run(bool prelude) {
     }
 }
 
-// Recursion detection and transitive global-write flags
 // Calls to a prototype no unit defines bind to the one definition reachable by implicit conversions
 // of its parameters (GLSL 1.20 section 6.1, link-time resolution across compilation units)
 void Parser::resolve_prototypes() {
@@ -1776,6 +1780,7 @@ void Parser::resolve_prototypes() {
         if (to[e.to] != kNone) e.to = to[e.to];
 }
 
+// Recursion detection and transitive global-write flags
 void Parser::finish() {
     resolve_prototypes();
     const uint32_t nf = static_cast<uint32_t>(sh.fns.size());

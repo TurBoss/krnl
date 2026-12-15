@@ -852,7 +852,7 @@ bool all_active(const Vec<Cond>& c) {
     return true;
 }
 
-void Pp::directive(Vec<Token>& /*out*/) {
+void Pp::directive(Vec<Token>& out) {
     ++pos;
     Vec<Token> line;
     while (pos < raw.size() && raw[pos].kind != T::kNewline) line.push(raw[pos++]);
@@ -941,6 +941,12 @@ void Pp::directive(Vec<Token>& /*out*/) {
         if (na == 5 && word(args[0], "STDGL") && word(args[1], "invariant") && args[2].kind == T::kLParen &&
             word(args[3], "all") && args[4].kind == T::kRParen)
             sh.flags |= kShInvariantAll;
+        // GLSL 1.10 section 3.3: debug and optimize pragmas only outside function definitions; the parser checks
+        if (na && (word(args[0], "debug") || word(args[0], "optimize"))) {
+            Token t = d;
+            t.kind = T::kPragma;
+            out.push(t);
+        }
     } else if (is("extension")) {
         do_extension(args, na);
     } else if (is("line")) {
