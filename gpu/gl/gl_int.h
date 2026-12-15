@@ -174,7 +174,7 @@ struct GlTexUnit {
     Mat4        tex_stack[kMatrixStackDepth];
     size_t      tex_top;
     bool        tex_non_ident;
-    float       cur_u, cur_v;
+    float       cur_u, cur_v, cur_r, cur_q; // current texture coordinates s, t, r, q
     bool        va_uv_en;
     const void* va_uv_ptr;
     uint32_t    va_uv_vbo;
@@ -182,10 +182,15 @@ struct GlTexUnit {
     GLsizei     va_uv_stride;
 };
 
-// Texture environment defaults (GL 2.1 table 6.21)
-inline void init_tex_env(GlTexUnit& tu) {
+// Projected s and t of the current texture coordinates for the screen-space paths
+inline float tc_s(const GlTexUnit& tu) { return tu.cur_q != 0.0f && tu.cur_q != 1.0f ? tu.cur_u / tu.cur_q : tu.cur_u; }
+inline float tc_t(const GlTexUnit& tu) { return tu.cur_q != 0.0f && tu.cur_q != 1.0f ? tu.cur_v / tu.cur_q : tu.cur_v; }
+
+// Texture environment and current texture coordinate defaults (GL 2.1 tables 6.5, 6.21)
+inline void init_tex_unit(GlTexUnit& tu) {
     tu.env_mode = tu.combine_rgb = tu.combine_alpha = GL_MODULATE;
     tu.rgb_scale = tu.alpha_scale = 1.0f;
+    tu.cur_q = 1.0f;
     tu.src_rgb[0] = tu.src_alpha[0] = GL_TEXTURE;
     tu.src_rgb[1] = tu.src_alpha[1] = GL_PREVIOUS;
     tu.src_rgb[2] = tu.src_alpha[2] = GL_CONSTANT;
