@@ -462,11 +462,11 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
             if (l > 0.0f) set4(out, p[0] / l, p[1] / l, p[2] / l, 0.0f);
             break;
         }
-        case 5: set4(out, 0, 0, -1, 0); break;
-        case 6: break;
-        case 7: out[0] = 180.0f; break;
-        case 8: out[0] = -1.0f; break;
-        case 9: out[0] = 1.0f; break;
+        case 5: if (have) set4(out, L->spot_dir[0], L->spot_dir[1], L->spot_dir[2], 0); else set4(out, 0, 0, -1, 0); break;
+        case 6: out[0] = have ? L->spot_exp : 0.0f; break;
+        case 7: out[0] = have ? L->spot_cutoff : 180.0f; break;
+        case 8: out[0] = have && L->spot_cutoff != 180.0f ? gpu::fmath::cos(L->spot_cutoff * 0.0174532925f) : -1.0f; break;
+        case 9: case 10: case 11: out[0] = have ? L->att[member - 9] : member == 9 ? 1.0f : 0.0f; break;
         default: break;
         }
     } else if (kind == kBiLightModelAmbient) {
@@ -1653,14 +1653,25 @@ void build_ff_sources(uint32_t key, Vec<char>& vs, Vec<char>& fs) {
             for (uint32_t i = 0; i < 8u; ++i) {
                 if (!((lm >> i) & 1u)) continue;
                 sb_add(vs, "  {\n    vec4 lp = gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].position;\n");
+                // Attenuation and spotlight factor scale the whole light (GL 2.1 section 2.14.1)
                 sb_add(vs, "    vec3 L = (lp.w == 0.0) ? normalize(lp.xyz) : normalize(lp.xyz - ep.xyz);\n");
+                sb_add(vs, "    float d = length(lp.xyz - ep.xyz);\n");
+                sb_add(vs, "    float k = (lp.w == 0.0) ? 1.0 : 1.0 / (gl_LightSource["); sb_add_u(vs, i);
+                sb_add(vs, "].constantAttenuation + gl_LightSource["); sb_add_u(vs, i);
+                sb_add(vs, "].linearAttenuation * d + gl_LightSource["); sb_add_u(vs, i);
+                sb_add(vs, "].quadraticAttenuation * d * d);\n");
+                sb_add(vs, "    if (gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].spotCutoff != 180.0) {\n");
+                sb_add(vs, "      float sd = dot(-L, normalize(gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].spotDirection.xyz));\n");
+                sb_add(vs, "      float se = gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].spotExponent;\n");
+                sb_add(vs, "      k *= (sd < gl_LightSource["); sb_add_u(vs, i);
+                sb_add(vs, "].spotCosCutoff) ? 0.0 : (se == 0.0 ? 1.0 : pow(max(sd, 0.0), se));\n    }\n");
                 sb_add(vs, "    float ndl = max(dot(N, L), 0.0);\n");
-                sb_add(vs, "    acc += gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].ambient.rgb * ma.rgb");
-                sb_add(vs, " + gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].diffuse.rgb * md.rgb * ndl;\n");
+                sb_add(vs, "    acc += k * (gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].ambient.rgb * ma.rgb");
+                sb_add(vs, " + gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].diffuse.rgb * md.rgb * ndl);\n");
                 sb_add(vs, "    if (ndl > 0.0) {\n");
                 sb_add(vs, "      float ndh = max(dot(N, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0);\n");
                 sb_add(vs, "      float pf = (ndh > 0.0) ? ((sh > 0.0) ? pow(ndh, sh) : 1.0) : 0.0;\n");
-                sb_add(vs, "      acc += gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].specular.rgb * ms * pf;\n    }\n  }\n");
+                sb_add(vs, "      acc += k * gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "].specular.rgb * ms * pf;\n    }\n  }\n");
             }
         }
         sb_add(vs, "  gl_FrontColor = vec4(clamp(acc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n");
