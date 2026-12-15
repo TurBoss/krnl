@@ -3362,8 +3362,7 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
     GlTexture& tex = *texp;
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
     if (level > 0) {
-        if (tex.gem_handle == 0u) return;
-        if (pixels && static_cast<uint32_t>(level) < abi::kMaxTexLevels) {
+        if (tex.gem_handle != 0u && pixels && static_cast<uint32_t>(level) < abi::kMaxTexLevels) {
             upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt, tex.base_fmt,
                                0u, 0u, w, h, format, type, pixels);
             tex.has_mips = true;

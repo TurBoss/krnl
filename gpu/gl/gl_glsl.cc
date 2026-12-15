@@ -93,7 +93,15 @@ struct FfEntry {
     uint32_t alpha_off = sl::kNoSlot;
 };
 
+// Mip image whose size does not fit its texture's pipe copy (yet), stored on its own like Mesa's per-image
+// storage until a matching level 0 takes it into the mip chain
+struct TexImage {
+    uint32_t serial, level, handle, w, h, d;
+    abi::PipeFmt fmt;
+};
+
 struct GlslState {
+    Vec<TexImage> tex_images;
     Vec<Obj> objs; // shader and program names share one namespace (name = index + 1)
     ProgObj* cur = nullptr;
     GLuint cur_name = 0;
@@ -2143,6 +2151,79 @@ void glsl_vertex_attrib(GLuint index) {
         glsl_imm_vertex(g.attr_cur[0][0], g.attr_cur[0][1], g.attr_cur[0][2], g.attr_cur[0][3]);
 }
 
+namespace {
+void tex_pipe_free(GlTexture& t) {
+    if (!t.pipe_handle) return;
+    gem_close(t.pipe_handle);
+    t.pipe_handle = t.pipe_levels = t.pipe_defined = 0;
+    t.pipe_w = t.pipe_h = t.pipe_d = 0, t.pipe_fmt = abi::PipeFmt::kNone;
+}
+
+const TexImage* tex_image_find(uint32_t serial, uint32_t level) {
+    for (const TexImage& ti : S()->tex_images)
+        if (ti.serial == serial && ti.level == level) return &ti;
+    return nullptr;
+}
+
+void tex_image_remove(size_t i) {
+    Vec<TexImage>& v = S()->tex_images;
+    v[i] = v.back();
+    v.pop();
+}
+
+void tex_image_drop(uint32_t serial, uint32_t level) {
+    Vec<TexImage>& v = S()->tex_images;
+    for (size_t i = 0; i < v.size(); ++i)
+        if (v[i].serial == serial && v[i].level == level) {
+            gem_close(v[i].handle);
+            return tex_image_remove(i);
+        }
+}
+
+// One-level pipe texture holding mip `level` of t on its own
+uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_t h, uint32_t d) {
+    tex_image_drop(t.serial, level);
+    const abi::PipeFmt fmt = t.base_fmt == GL_DEPTH_COMPONENT ? abi::PipeFmt::kZ24UnormS8Uint
+                                                                : abi::PipeFmt::kB8G8R8A8Unorm;
+    abi::DrmReq r{};
+    r.flags = abi::kGemFlagTexture;
+    r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt), r.levels = 1, r.depth = d;
+    r.target = static_cast<uint32_t>(t.target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D
+                                     : t.target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
+                                                                 : abi::PipeTexTarget::k2D);
+    const uint32_t h_ = gem_create(r);
+    if (!h_) return 0;
+    if (!S()->tex_images.push(TexImage{t.serial, level, h_, w, h, d, fmt})) {
+        gem_close(h_);
+        set_err(GL_OUT_OF_MEMORY);
+        return 0;
+    }
+    return h_;
+}
+
+// Separately stored images that fit the (re)defined mip chain are copied in, like Mesa's st_finalize_texture
+void tex_images_adopt(GlTexture& t) {
+    Vec<TexImage>& v = S()->tex_images;
+    for (size_t i = 0; i < v.size();) {
+        const TexImage& ti = v[i];
+        const uint32_t l = ti.level;
+        const uint32_t lw = t.pipe_w >> l ? t.pipe_w >> l : 1u, lh = t.pipe_h >> l ? t.pipe_h >> l : 1u;
+        const uint32_t ld = t.pipe_d >> l ? t.pipe_d >> l : 1u;
+        if (ti.serial != t.serial || l >= t.pipe_levels || ti.w != lw || ti.h != lh || ti.d != ld || ti.fmt != t.pipe_fmt) {
+            ++i;
+            continue;
+        }
+        const int32_t r[4] = {0, 0, static_cast<int32_t>(lw), static_cast<int32_t>(lh)};
+        const uint32_t clip[4] = {0u, 0u, lw, lh};
+        const uint32_t mask = ti.fmt == abi::PipeFmt::kZ24UnormS8Uint ? abi::kPipeBlitDepth : abi::kPipeBlitColor;
+        for (uint32_t z = 0; z < ld; ++z) glsl_blit(t.pipe_handle, l, ti.handle, 0u, r, r, clip, mask, false, z, z);
+        t.pipe_defined |= 1u << l;
+        gem_close(ti.handle);
+        tex_image_remove(i);
+    }
+}
+} // namespace
+
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store, uint32_t z,
                     uint32_t d) {
@@ -2160,7 +2241,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         if (max_tex && (w > max_tex || h > max_tex || dd > max_tex)) return;
         if (!t.pipe_handle || t.pipe_w != w || t.pipe_h != h || t.pipe_d != dd || t.pipe_fmt != fmt) {
             flush_tris();
-            glsl_tex_delete(t);
+            tex_pipe_free(t);
             const abi::PipeTexTarget tgt = t.target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D
                                          : is3d                      ? abi::PipeTexTarget::k3D
                                                                      : abi::PipeTexTarget::k2D;
@@ -2173,15 +2254,28 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
             t.pipe_levels = levels, t.pipe_fmt = fmt;
             t.pipe_w = w, t.pipe_h = h, t.pipe_d = dd;
             t.width = w, t.height = h, t.depth = dd;
+            t.pipe_defined = 0u;
         }
-        t.pipe_defined = 1u;
-    } else if (define) {
+        t.pipe_defined |= 1u;
+        tex_images_adopt(t);
+    }
+    uint32_t dst = t.pipe_handle, dst_level = level;
+    if (level > 0) {
         const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
         const uint32_t ld = is3d && t.depth >> level ? t.depth >> level : 1u;
-        if (!t.pipe_handle || level >= t.pipe_levels || w != lw || h != lh || (is3d && d != ld)) return;
-        t.pipe_defined |= 1u << level;
+        const bool fits = t.pipe_handle && level < t.pipe_levels && w == lw && h == lh && (!is3d || d == ld);
+        if (define && fits) {
+            tex_image_drop(t.serial, level);
+            t.pipe_defined |= 1u << level;
+        } else if (define) {
+            dst = tex_image_store(t, level, w, h, is3d ? d : 1u), dst_level = 0;
+        } else if (const TexImage* ti = tex_image_find(t.serial, level)) {
+            dst = ti->handle, dst_level = 0;
+        } else if (!(t.pipe_defined >> level & 1u)) {
+            return;
+        }
     }
-    if (!pixels || !t.pipe_handle || level >= t.pipe_levels) return;
+    if (!pixels || !dst || (dst == t.pipe_handle && level >= t.pipe_levels)) return;
     flush_tris();
     const bool zfmt = t.pipe_fmt == abi::PipeFmt::kZ24UnormS8Uint;
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
@@ -2218,7 +2312,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
                             buf[r * nc + c] = px_texel(format, type, p, t.base_fmt, false);
                         }
                     }
-                const uint32_t a[7] = {t.pipe_handle, level, z + i, x + c0, y + r0, nc, nr};
+                const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
                 push_data(GpuCmdOp::kTexWrite, a, 7, buf, nr * nc * 4u);
             }
         }
@@ -2283,10 +2377,12 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
 }
 
 void glsl_tex_delete(GlTexture& t) {
-    if (!t.pipe_handle) return;
-    gem_close(t.pipe_handle);
-    t.pipe_handle = t.pipe_levels = t.pipe_defined = 0;
-    t.pipe_w = t.pipe_h = t.pipe_d = 0, t.pipe_fmt = abi::PipeFmt::kNone;
+    if (!ctx().glsl) return;
+    tex_pipe_free(t);
+    Vec<TexImage>& v = S()->tex_images;
+    for (size_t i = 0; i < v.size();)
+        if (v[i].serial == t.serial) gem_close(v[i].handle), tex_image_remove(i);
+        else ++i;
 }
 
 void glsl_buffer_changed(uint32_t id) {

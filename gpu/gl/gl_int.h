@@ -132,6 +132,7 @@ struct GlTexture {
     bool     gem_mips;   // gem_handle holds a mip chain
     bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
     uint32_t gen;        // content generation, render targets reload when it changes
+    uint32_t serial;     // unique per texture object, keys its separately stored mip images
 };
 constexpr uint8_t kPipeStaleBase = 1u << 0;
 constexpr uint8_t kPipeStaleMips = 1u << 1;
@@ -434,6 +435,7 @@ struct GlContext {
 
     // Textures, VBOs, GLSL
     DynArray<GlTexture> textures;
+    uint32_t  tex_serial;
     DynArray<GlBuffer>  buffers;
     GlslState* glsl;      // GLSL objects and programmable pipeline state, nullptr without kDrmCapPipe
     abi::PipeCaps pipe_caps;
@@ -524,6 +526,7 @@ inline uint32_t tex_name(const GlContext& g, const GlTexture& t) {
 inline void init_tex(GlTexture& t) {
     t = GlTexture{};
     t.allocated = true;
+    t.serial = ++ctx().tex_serial;
     t.wrap_s = t.wrap_t = t.wrap_r = GL_REPEAT;
     t.min_filter = GL_NEAREST;
     t.mag_filter = GL_LINEAR;
