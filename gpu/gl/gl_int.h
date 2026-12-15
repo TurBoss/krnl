@@ -738,6 +738,30 @@ struct SavedClientAttrib {
 };
 constexpr size_t kMaxClientAttribStack = 16; // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
 
+// Colour index image (integer types or GL_BITMAP) to tightly packed RGBA floats; false after an error
+bool index_image_rgba(GLsizei w, GLsizei h, GLsizei d, GLenum type, const void* pixels, DynArray<float>& out);
+// Runs fn with packed unpack state and pass-through pixel transfer, for images converted beforehand
+template <class F> void with_packed_transfer(const F& fn) {
+    GlContext& g = ctx();
+    const UnpackState st = UnpackState::save();
+    float scale[4], bias[4];
+    for (int i = 0; i < 4; ++i) scale[i] = g.px_scale[i], bias[i] = g.px_bias[i], g.px_scale[i] = 1.0f, g.px_bias[i] = 0.0f;
+    const bool map_c = g.map_color;
+    UnpackState{1u, 0u, 0u, 0u, 0u, 0u, false, false}.apply();
+    g.map_color = false;
+    fn();
+    st.apply();
+    for (int i = 0; i < 4; ++i) g.px_scale[i] = scale[i], g.px_bias[i] = bias[i];
+    g.map_color = map_c;
+}
+// Texture image of colour index data: converted to RGBA floats, then fn(rgba) uploads it
+template <class F> void index_tex_image(GLsizei w, GLsizei h, GLsizei d, GLenum type, const void* pixels, const F& fn) {
+    DynArray<float> rgba{};
+    if (!index_image_rgba(w, h, d, type, pixels, rgba)) return;
+    with_packed_transfer([&] { fn(pixels ? static_cast<const void*>(rgba.data) : nullptr); });
+    rgba.release();
+}
+
 // Client bytes an image of format/type spans from its pointer under the unpack state; d = 0 for 1D/2D
 size_t unpack_bytes(GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
 template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type,

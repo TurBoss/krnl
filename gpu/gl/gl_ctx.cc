@@ -3810,6 +3810,10 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei widt
         }))
         return;
     if (begin_reject()) return;
+    // Colour index data converts through the I_TO_* maps (GL 2.1 section 3.8.1)
+    if (format == GL_COLOR_INDEX)
+        return index_tex_image(width, height, 0, type, pixels, [&](const void* rgba) {
+            glTexImage2D(target, level, internalformat, width, height, border, GL_RGBA, GL_FLOAT, rgba); });
     if (proxy)
         return (void)tex_image_args(proxy_tgt(target), true, level, internalformat, width, height, 1, border, format,
                                     type);
@@ -3823,6 +3827,10 @@ void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei widt
                   GLenum type, const GLvoid* pixels) {
     if (target != GL_PROXY_TEXTURE_1D && gl_compile_image(pixels, width, 1, 0, format, type, [=](const void* d_) { glTexImage1D(target, level, internalformat, width, border, format, type, static_cast<const GLvoid*>(d_)); })) return;
     if (begin_reject()) return;
+    // Colour index data converts through the I_TO_* maps (GL 2.1 section 3.8.1)
+    if (format == GL_COLOR_INDEX)
+        return index_tex_image(width, 1, 0, type, pixels, [&](const void* rgba) {
+            glTexImage1D(target, level, internalformat, width, border, GL_RGBA, GL_FLOAT, rgba); });
     if (target == GL_PROXY_TEXTURE_1D)
         return (void)tex_image_args(kTgt1D, true, level, internalformat, width, 1, 1, border, format, type);
     if (target != GL_TEXTURE_1D) return set_err(GL_INVALID_ENUM);
@@ -3832,6 +3840,10 @@ void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
                      GLenum format, GLenum type, const void* pixels) {
     if (gl_compile_image(pixels, width, height, 0, format, type, [=](const void* d_) { glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, static_cast<const void*>(d_)); })) return;
+    // Colour index data converts through the I_TO_* maps (GL 2.1 section 3.8.1)
+    if (format == GL_COLOR_INDEX)
+        return index_tex_image(width, height, 0, type, pixels, [&](const void* rgba) {
+            glTexSubImage2D(target, level, xoffset, yoffset, width, height, GL_RGBA, GL_FLOAT, rgba); });
     if (uint32_t k, face; pipe2d_target(target, k, face))
         return tex_sub_image_pipe2d(k, face, level, xoffset, yoffset, width, height, format, type, pixels);
     if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
@@ -3841,6 +3853,10 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, G
 void glTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type,
                      const GLvoid* pixels) {
     if (gl_compile_image(pixels, width, 1, 0, format, type, [=](const void* d_) { glTexSubImage1D(target, level, xoffset, width, format, type, static_cast<const GLvoid*>(d_)); })) return;
+    // Colour index data converts through the I_TO_* maps (GL 2.1 section 3.8.1)
+    if (format == GL_COLOR_INDEX)
+        return index_tex_image(width, 1, 0, type, pixels, [&](const void* rgba) {
+            glTexSubImage1D(target, level, xoffset, width, GL_RGBA, GL_FLOAT, rgba); });
     if (target != GL_TEXTURE_1D) return set_err(GL_INVALID_ENUM);
     tex_sub_image_12(target, level, xoffset, 0, width, 1, format, type, pixels);
 }
@@ -3850,6 +3866,10 @@ void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei widt
                   GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
     if (target != GL_PROXY_TEXTURE_3D && gl_compile_image(pixels, width, height, depth > 0 ? depth : -1, format, type, [=](const void* d_) { glTexImage3D(target, level, internalformat, width, height, depth, border, format, type, static_cast<const GLvoid*>(d_)); })) return;
     if (begin_reject()) return;
+    // Colour index data converts through the I_TO_* maps (GL 2.1 section 3.8.1)
+    if (format == GL_COLOR_INDEX)
+        return index_tex_image(width, height, depth, type, pixels, [&](const void* rgba) {
+            glTexImage3D(target, level, internalformat, width, height, depth, border, GL_RGBA, GL_FLOAT, rgba); });
     const bool proxy = target == GL_PROXY_TEXTURE_3D;
     if (target != GL_TEXTURE_3D && !proxy) return set_err(GL_INVALID_ENUM);
     if (!tex_image_args(kTgt3D, proxy, level, internalformat, width, height, depth, border, format, type)) return;
@@ -3872,6 +3892,10 @@ void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,
                      GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid* pixels) {
     if (gl_compile_image(pixels, width, height, depth > 0 ? depth : -1, format, type, [=](const void* d_) { glTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, static_cast<const GLvoid*>(d_)); })) return;
+    // Colour index data converts through the I_TO_* maps (GL 2.1 section 3.8.1)
+    if (format == GL_COLOR_INDEX)
+        return index_tex_image(width, height, depth, type, pixels, [&](const void* rgba) {
+            glTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, GL_RGBA, GL_FLOAT, rgba); });
     if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
     if (const GLenum e = px_error(format, type)) return set_err(e);
     GlTexture* tp = tex3d_bound(target);
