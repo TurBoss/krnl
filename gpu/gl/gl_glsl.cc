@@ -813,8 +813,10 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
             if (arrays && g.va_col_en) return make_src(g.va_col_ptr, g.va_col_vbo, g.va_col_sz, g.va_col_type, true, g.va_col_stride, s);
             set4(cur, g.cur_r, g.cur_g, g.cur_b, g.cur_a);
         } else if (loc == 4) {
+            if (arrays && g.va_sec_en) return make_src(g.va_sec_ptr, g.va_sec_vbo, g.va_sec_sz, g.va_sec_type, true, g.va_sec_stride, s);
             set4(cur, g.cur_sec_r, g.cur_sec_g, g.cur_sec_b, 1.0f);
         } else if (loc == 5) {
+            if (arrays && g.va_fog_en) return make_src(g.va_fog_ptr, g.va_fog_vbo, 1, g.va_fog_type, false, g.va_fog_stride, s);
             cur[0] = g.cur_fog_coord;
         } else if (loc >= 8 && loc - 8u < kMaxTexUnits) {
             const GlTexUnit& tu = g.tex_units[loc - 8u];
