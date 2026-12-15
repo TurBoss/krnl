@@ -109,6 +109,7 @@ struct GlTexture {
     bool     auto_mips;  // GL_GENERATE_MIPMAP
     uint8_t  pipe_stale; // kPipeStale*: GPU-side changes not yet in the pipe copy
     bool     gem_mips;   // gem_handle holds a mip chain
+    bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
     uint32_t gen;        // content generation, render targets reload when it changes
 };
 constexpr uint8_t kPipeStaleBase = 1u << 0;
@@ -521,6 +522,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
 void glsl_tex_delete(GlTexture& t);
 void tex_pipe_refresh(GlTexture& t);
 void tex_gen_mips(GlTexture& t);
+bool tex_pipe_primary(const GlTexture& t);
 void glsl_buffer_changed(uint32_t id);
 void glsl_buffer_deleted(uint32_t id);
 bool glsl_clear(GLbitfield mask, bool force);

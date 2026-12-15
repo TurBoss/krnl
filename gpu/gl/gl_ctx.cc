@@ -2766,7 +2766,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     }
     if (pixels) upload_tex_subrect(tex.gem_handle, 0u, tex.tex_fmt, tex.base_fmt, 0u, 0u, w, h, format, type, pixels);
     glsl_tex_image(tex, 0u, 0u, 0u, w, h, w, format, type, pixels, true);
-    if (pixels) tex.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase);
+    if (pixels) tex.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase), tex.gem_stale = false;
     if (pixels && tex.auto_mips) tex_gen_mips(tex);
     tex_changed(tex);
 }
@@ -3525,12 +3525,25 @@ void glReadBuffer(GLenum mode) {
     }
 }
 
+// Pipe drivers draw everything through the pipe, so its copy is the one sampled and read back.
+bool glint::tex_pipe_primary(const GlTexture& t) {
+    const GlContext& g = ctx();
+    return g.glsl && (g.caps & abi::kDrmCapPipeHw) && t.pipe_handle && t.pipe_levels;
+}
+
 void glint::tex_gen_mips(GlTexture& t) {
     GlContext& g = ctx();
+    t.has_mips = true;
+    if (tex_pipe_primary(t) && (t.pipe_defined & 1u) && !(t.pipe_stale & kPipeStaleBase)) {
+        glsl_tex_gen_mips(t);
+        t.pipe_stale &= static_cast<uint8_t>(~kPipeStaleMips);
+        t.gem_stale = true;
+        g.state_dirty = true;
+        return;
+    }
     cs_reserve(8u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexGenMips, 2u));
     cs_push(t.gem_handle);
-    t.has_mips = true;
     // The typed copy reduces its own levels when its base level is current
     if (g.glsl && t.pipe_handle && (t.pipe_defined & 1u) && !(t.pipe_stale & kPipeStaleBase)) glsl_tex_gen_mips(t);
     else t.pipe_stale |= kPipeStaleMips;
@@ -3555,6 +3568,10 @@ void glint::tex_pipe_refresh(GlTexture& t) {
     const uint8_t stale = t.pipe_stale;
     t.pipe_stale = 0u;
     if (!g.glsl || !g.shm_buf || !t.gem_handle || !t.pipe_handle) return;
+    if ((t.gem_stale || !(stale & kPipeStaleBase)) && (t.pipe_defined & 1u)) {
+        if (stale & kPipeStaleMips) glsl_tex_gen_mips(t);
+        return;
+    }
     flush_tris();
     flush_cs();
     const uint32_t w0 = t.width, h0 = t.height;
@@ -3638,6 +3655,20 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffse
         static_cast<uint32_t>(height) <= th - static_cast<uint32_t>(yoffset)) {
         const uint32_t col_bo = fb_read_color(g);
         if (!col_bo) return set_err(GL_INVALID_OPERATION);
+        if (tex_pipe_primary(*tp)) {
+            if (tp->pipe_stale) tex_pipe_refresh(*tp);
+            // Bottom-up GL rows of the read buffer to the texture's bottom-up rows
+            const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
+            const int32_t s[4] = {x, static_cast<int32_t>(fb_h) - y, x + width, static_cast<int32_t>(fb_h) - (y + height)};
+            const uint32_t clip[4] = {0u, 0u, tw, th};
+            glsl_blit(tp->pipe_handle, 0u, col_bo, 0u, d, s, clip, abi::kPipeBlitColor, false);
+            tp->pipe_defined |= 1u;
+            tp->gem_stale = true;
+            if (tp->auto_mips) tex_gen_mips(*tp);
+            g.state_dirty = true;
+            tex_changed(*tp);
+            return;
+        }
         cs_reserve(44u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexCopy, 11u));
         cs_push(tp->gem_handle);
