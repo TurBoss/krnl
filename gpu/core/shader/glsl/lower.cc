@@ -24,6 +24,9 @@ struct Val {
     uint32_t samp = kNone;
     uint32_t dyn = kNone; // register holding a dynamic vector component index (.x)
     uint8_t dyn_n = 0;
+    uint32_t samp_dyn = kNone; // register (.samp_dyn_comp) indexing a sampler array of samp_n units from samp
+    uint8_t samp_dyn_comp = 0;
+    uint32_t samp_n = 0;
 };
 
 struct FnCtx {
@@ -414,6 +417,12 @@ struct Lower {
             return;
         }
         const Type e = t.arr() ? t.elem() : t.col();
+        if (t.arr() && e.base == Base::kSampler && v.samp != kNone && t.array > 0) {
+            // The texture call selects among the array's units
+            v.samp_dyn = i.index, v.samp_dyn_comp = swz_comp(i.swz, 0), v.samp_n = static_cast<uint32_t>(t.array);
+            v.t = e;
+            return;
+        }
         if (v.file == File::kImm || v.file == File::kInput || v.file == File::kOutput || v.neg || v.abs)
             v = materialize(v);
         if (v.file == File::kTemp) declare_array(v.index);
@@ -779,6 +788,18 @@ Val Lower::texture(In in, const Val& sv, const Val& c0, const Val* extra) {
     if (sv.samp == kNone) {
         fail("sampler not bound");
         return c0;
+    }
+    if (sv.samp_dyn != kNone) {
+        // Dynamically indexed sampler array: fetch from every unit, keep the one the index names
+        const Val idx{.t = mk(Base::kInt), .file = File::kTemp, .swz = swz_rep(sv.samp_dyn_comp), .index = sv.samp_dyn};
+        Val one = sv;
+        one.samp_dyn = kNone;
+        Val r = texture(in, one, c0, extra);
+        for (uint32_t k = 1; k < sv.samp_n; ++k) {
+            one.samp = sv.samp + k;
+            r = sel(alu(Op::kIEq, mk(Base::kBool), idx, iimm(static_cast<int32_t>(k))), texture(in, one, c0, extra), r);
+        }
+        return r;
     }
     const Samp sk = sv.t.samp;
     const TexTarget tt = samp_target(sk);

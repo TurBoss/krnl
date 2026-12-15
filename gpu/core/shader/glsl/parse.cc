@@ -497,7 +497,9 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             error_n(idx, "implicitly sized array indexed with a non-constant expression");
             return err_node(at);
         }
-        if (has_sampler(sh, rt)) {
+        // Desktop GLSL before 1.30 allows non-constant indices into plain sampler arrays (as Mesa)
+        const bool samp_dyn = !sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler;
+        if (has_sampler(sh, rt) && !samp_dyn) {
             error_n(idx, "sampler arrays must be indexed with constant expressions");
             return err_node(at);
         }
