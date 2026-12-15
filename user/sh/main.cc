@@ -4413,12 +4413,10 @@ int32_t sh_stat_path(abi::IoRing& ring, const char* path, abi::StatInfo& info) {
         if (chunk != 0) {
             abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd),
                                         reinterpret_cast<uintptr_t>(shm_buf + 2560), chunk, 0, 86);
-            // Only /boot modules have a nonzero inode and read directly into user memory.
-            if (source.inode == 0) {
-                rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-                rd.aux[0] = shm_id;
-                rd.offset = 2560;
-            }
+            // Shared-memory reads work for every source: services, NFS (real inode numbers) and /boot modules.
+            rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+            rd.aux[0] = shm_id;
+            rd.offset = 2560;
             rd.aux[1] = copied;
             n = ring_call_retry(ring, rd);
             if (n <= 0 || static_cast<uint32_t>(n) > chunk) break;
