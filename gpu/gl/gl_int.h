@@ -185,6 +185,7 @@ struct GlTexUnit {
     const void* va_uv_ptr;
     uint32_t    va_uv_vbo;
     GLint       va_uv_sz;
+    GLenum      va_uv_type;
     GLsizei     va_uv_stride;
 };
 
@@ -505,6 +506,11 @@ struct GlContext {
     const void* va_edge_ptr;
     uint32_t    va_edge_vbo;
     GLsizei     va_edge_stride;
+    bool        va_idx_en; // GL_INDEX_ARRAY: stored and queried (no colour index rendering)
+    const void* va_idx_ptr;
+    uint32_t    va_idx_vbo;
+    GLenum      va_idx_type;
+    GLsizei     va_idx_stride;
     uint32_t    va_pos_vbo, va_col_vbo, va_norm_vbo, va_sec_vbo, va_fog_vbo;
     GLint       va_pos_sz, va_col_sz, va_sec_sz;
     GLenum      va_pos_type, va_col_type, va_norm_type, va_sec_type, va_fog_type;

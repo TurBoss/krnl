@@ -820,7 +820,7 @@ bool attr_source(uint32_t loc, bool builtin, Src& s, float* cur, bool arrays = t
             cur[0] = g.cur_fog_coord;
         } else if (loc >= 8 && loc - 8u < kMaxTexUnits) {
             const GlTexUnit& tu = g.tex_units[loc - 8u];
-            if (arrays && tu.va_uv_en) return make_src(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, GL_FLOAT, false, tu.va_uv_stride, s);
+            if (arrays && tu.va_uv_en) return make_src(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, tu.va_uv_type, false, tu.va_uv_stride, s);
             set4(cur, tu.cur_u, tu.cur_v, tu.cur_r, tu.cur_q);
         }
         if (loc == 0 || !arrays || !g.attribs[loc].enabled) return false; // generic arrays alias the built-ins
@@ -2935,7 +2935,7 @@ void glArrayElement(GLint i) {
         glEdgeFlag(v[0] != 0.0f);
     for (uint32_t u = 0; u < kMaxTexUnits; ++u) {
         const GlTexUnit& tu = g.tex_units[u];
-        if (tu.va_uv_en && fetch(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, GL_FLOAT, false, tu.va_uv_stride, v))
+        if (tu.va_uv_en && fetch(tu.va_uv_ptr, tu.va_uv_vbo, tu.va_uv_sz, tu.va_uv_type, false, tu.va_uv_stride, v))
             glMultiTexCoord4f(GL_TEXTURE0 + u, v[0], v[1], v[2], v[3]);
     }
     const GlContext::GlAttrib& a0 = g.attribs[0];

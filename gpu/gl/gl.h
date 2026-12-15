@@ -950,6 +950,7 @@ void   glPixelTransferf(GLenum pname, GLfloat param);
 void   glPixelMapfv(GLenum map, GLsizei mapsize, const GLfloat* values);
 void   glFeedbackBuffer(GLsizei size, GLenum type, GLfloat* buffer);
 void   glEdgeFlagPointer(GLsizei stride, const GLvoid* pointer);
+void   glIndexPointer(GLenum type, GLsizei stride, const GLvoid* pointer);
 void   glPolygonStipple(const GLubyte* mask);
 void   glGetPolygonStipple(GLubyte* mask);
 void   glTexGeni(GLenum coord, GLenum pname, GLint param);

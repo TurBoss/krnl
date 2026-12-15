@@ -1111,11 +1111,13 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.zoom_x = g.zoom_y = 1.0f;
     g.raster_pos[3] = 1.0f, g.raster_tex[3] = 1.0f, g.raster_valid = true;
     for (float& c : g.raster_color) c = 1.0f;
-    g.va_pos_sz = 3; g.va_col_sz = 3;
+    // Initial array state (GL 2.1 tables 6.6 - 6.8)
+    g.va_pos_sz = 4, g.va_col_sz = 4, g.va_sec_sz = 3;
+    g.va_pos_type = g.va_col_type = g.va_norm_type = g.va_sec_type = g.va_fog_type = g.va_idx_type = GL_FLOAT;
     for (size_t u = 0u; u < kMaxTexUnits; ++u) {
         init_tex_unit(g.tex_units[u]);
         g.tex_units[u].tex_stack[0] = Mat4::identity();
-        g.tex_units[u].va_uv_sz = 2;
+        g.tex_units[u].va_uv_sz = 4, g.tex_units[u].va_uv_type = GL_FLOAT;
         for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].bound[k] = kDefTex + k;
         for (uint32_t c = 0; c < 4; ++c) g.tex_units[u].gen_mode[c] = GL_EYE_LINEAR;
         g.tex_units[u].gen_obj[0][0] = g.tex_units[u].gen_eye[0][0] = 1.0f;
@@ -1605,7 +1607,8 @@ static void set_gl_cap(GLenum cap, bool en) {
     else if (cap == GL_COLOR_MATERIAL)        apply(g.color_mat_en, false), color_material_apply();
     // Client array enables through glEnable, as compatibility profiles accept (Mesa _mesa_set_enable)
     else if (cap == GL_VERTEX_ARRAY || cap == GL_COLOR_ARRAY || cap == GL_NORMAL_ARRAY || cap == GL_TEXTURE_COORD_ARRAY ||
-             cap == GL_SECONDARY_COLOR_ARRAY || cap == GL_FOG_COORD_ARRAY || cap == GL_EDGE_FLAG_ARRAY)
+             cap == GL_SECONDARY_COLOR_ARRAY || cap == GL_FOG_COORD_ARRAY || cap == GL_EDGE_FLAG_ARRAY ||
+             cap == GL_INDEX_ARRAY)
         en ? glEnableClientState(cap) : glDisableClientState(cap);
     else if (cap == GL_NORMALIZE)             apply(g.normalize_en, false);
     else if (cap == GL_RESCALE_NORMAL)        apply(g.rescale_norm_en, false);
@@ -1676,7 +1679,7 @@ static int cap_state(GLenum cap) {
     if (cap == GL_FOG_COORD_ARRAY)            return g.va_fog_en ? 1 : 0;
     if (cap == GL_TEXTURE_COORD_ARRAY)        return g.tex_units[g.client_tex_unit].va_uv_en ? 1 : 0;
     if (cap == GL_EDGE_FLAG_ARRAY)            return g.va_edge_en ? 1 : 0;
-    if (cap == GL_INDEX_ARRAY) return 0;
+    if (cap == GL_INDEX_ARRAY)                return g.va_idx_en ? 1 : 0;
     bool unit;
     const int b = misc_cap_bit(cap, unit);
     if (b < 0) return -1;
@@ -2085,6 +2088,34 @@ int get_float_state(GLenum pname, GLfloat* p) {
     }
 }
 
+// Client array sizes, types and strides (GL 2.1 tables 6.6 - 6.8)
+constexpr int kNoArrayState = -1;
+static int array_state(const GlContext& g, GLenum pname) {
+    const GlTexUnit& tu = g.tex_units[g.client_tex_unit];
+    switch (pname) {
+    case GL_VERTEX_ARRAY_SIZE: return g.va_pos_sz;
+    case GL_VERTEX_ARRAY_TYPE: return static_cast<int>(g.va_pos_type);
+    case GL_VERTEX_ARRAY_STRIDE: return g.va_pos_stride;
+    case GL_NORMAL_ARRAY_TYPE: return static_cast<int>(g.va_norm_type);
+    case GL_NORMAL_ARRAY_STRIDE: return g.va_norm_stride;
+    case GL_COLOR_ARRAY_SIZE: return g.va_col_sz;
+    case GL_COLOR_ARRAY_TYPE: return static_cast<int>(g.va_col_type);
+    case GL_COLOR_ARRAY_STRIDE: return g.va_col_stride;
+    case GL_SECONDARY_COLOR_ARRAY_SIZE: return g.va_sec_sz;
+    case GL_SECONDARY_COLOR_ARRAY_TYPE: return static_cast<int>(g.va_sec_type);
+    case GL_SECONDARY_COLOR_ARRAY_STRIDE: return g.va_sec_stride;
+    case GL_TEXTURE_COORD_ARRAY_SIZE: return tu.va_uv_sz;
+    case GL_TEXTURE_COORD_ARRAY_TYPE: return static_cast<int>(tu.va_uv_type);
+    case GL_TEXTURE_COORD_ARRAY_STRIDE: return tu.va_uv_stride;
+    case GL_EDGE_FLAG_ARRAY_STRIDE: return g.va_edge_stride;
+    case GL_INDEX_ARRAY_TYPE: return static_cast<int>(g.va_idx_type);
+    case GL_INDEX_ARRAY_STRIDE: return g.va_idx_stride;
+    case GL_FOG_COORD_ARRAY_TYPE: return static_cast<int>(g.va_fog_type);
+    case GL_FOG_COORD_ARRAY_STRIDE: return g.va_fog_stride;
+    default: return kNoArrayState;
+    }
+}
+
 void glGetIntegerv(GLenum pname, GLint* params) {
     if (!params || glsl_get_integer(pname, params)) return;
     GLfloat fs[4];
@@ -2237,6 +2268,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.shade_model);
     } else if (pname == GL_EDGE_FLAG) {
         params[0] = g.edge_flag ? 1 : 0;
+    } else if (const int a = array_state(g, pname); a != kNoArrayState) {
+        params[0] = a;
     } else if (pname == GL_CULL_FACE_MODE) {
         params[0] = static_cast<GLint>(g.cull_face);
     } else if (pname == GL_FRONT_FACE) {
@@ -3909,6 +3942,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.va_sec_vbo == id)  { g.va_sec_vbo = 0u;  g.va_sec_ptr = nullptr; }
             if (g.va_fog_vbo == id)  { g.va_fog_vbo = 0u;  g.va_fog_ptr = nullptr; }
             if (g.va_edge_vbo == id) { g.va_edge_vbo = 0u; g.va_edge_ptr = nullptr; }
+            if (g.va_idx_vbo == id)  { g.va_idx_vbo = 0u;  g.va_idx_ptr = nullptr; }
             for (size_t u = 0u; u < kMaxTexUnits; ++u) {
                 if (g.tex_units[u].va_uv_vbo == id) {
                     g.tex_units[u].va_uv_vbo = 0u;
@@ -3978,6 +4012,7 @@ void glEnableClientState(GLenum array) {
     else if (array == GL_SECONDARY_COLOR_ARRAY) g.va_sec_en = true;
     else if (array == GL_FOG_COORD_ARRAY)       g.va_fog_en = true;
     else if (array == GL_EDGE_FLAG_ARRAY)       g.va_edge_en = true;
+    else if (array == GL_INDEX_ARRAY)           g.va_idx_en = true;
     else if (array == GL_TEXTURE_COORD_ARRAY)   g.tex_units[g.client_tex_unit].va_uv_en = true;
 }
 
@@ -3989,6 +4024,7 @@ void glDisableClientState(GLenum array) {
     else if (array == GL_SECONDARY_COLOR_ARRAY) g.va_sec_en = false;
     else if (array == GL_FOG_COORD_ARRAY)       g.va_fog_en = false;
     else if (array == GL_EDGE_FLAG_ARRAY)       g.va_edge_en = false;
+    else if (array == GL_INDEX_ARRAY)           g.va_idx_en = false;
     else if (array == GL_TEXTURE_COORD_ARRAY)   g.tex_units[g.client_tex_unit].va_uv_en = false;
 }
 
@@ -4007,9 +4043,19 @@ void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
     ctx().va_norm_ptr = ptr; ctx().va_norm_vbo = ctx().bound_vbo;
 }
 
-void glTexCoordPointer(GLint size, GLenum /*type*/, GLsizei stride, const GLvoid* ptr) {
+void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
+    if (size < 1 || size > 4 || stride < 0) return set_err(GL_INVALID_VALUE);
+    if (type != GL_SHORT && type != GL_INT && type != GL_FLOAT && type != GL_DOUBLE) return set_err(GL_INVALID_ENUM);
     GlTexUnit& tu = ctx().tex_units[ctx().client_tex_unit];
-    tu.va_uv_sz = size; tu.va_uv_stride = stride; tu.va_uv_ptr = ptr; tu.va_uv_vbo = ctx().bound_vbo;
+    tu.va_uv_sz = size, tu.va_uv_type = type, tu.va_uv_stride = stride, tu.va_uv_ptr = ptr, tu.va_uv_vbo = ctx().bound_vbo;
+}
+
+void glIndexPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
+    if (stride < 0) return set_err(GL_INVALID_VALUE);
+    if (type != GL_UNSIGNED_BYTE && type != GL_SHORT && type != GL_INT && type != GL_FLOAT && type != GL_DOUBLE)
+        return set_err(GL_INVALID_ENUM);
+    GlContext& g = ctx();
+    g.va_idx_type = type, g.va_idx_stride = stride, g.va_idx_ptr = ptr, g.va_idx_vbo = g.bound_vbo;
 }
 
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
@@ -4955,6 +5001,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glPixelMapfv),
         GL_PROC(glFeedbackBuffer),
         GL_PROC(glEdgeFlagPointer),
+        GL_PROC(glIndexPointer),
         GL_PROC(glPolygonStipple),
         GL_PROC(glGetPolygonStipple),
         GL_PROC(glTexGeni),
