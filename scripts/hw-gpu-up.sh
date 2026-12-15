@@ -1,0 +1,15 @@
+#!/bin/bash
+# Reset the test machine, mount the NFS export and start gpu-srv; returns once gpu-srv serves
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# usage: hw-gpu-up.sh <tag>   NFS_SERVER (192.168.0.1), NFS_EXPORT (/srv/nfsroot/krnl), logs as hw-cycle.sh
+set -u
+d=$(dirname "$0"); logs=${HW_LOG:-tmp/hw}; tag=$1
+WAIT=${WAIT:-30} "$d/hw-cycle.sh" "$tag" "svc start nfs-srv" \
+    "echo mount ${NFS_SERVER:-192.168.0.1} 2049 ${NFS_EXPORT:-/srv/nfsroot/krnl} > /nfs/ctl" > /dev/null || exit 1
+HW_LOG=$logs HW_UNTIL='gpu-srv\] serving' "$d/hw-serial.sh" 60 "svc start gpu-srv" > "$logs/gpu-$tag.log"
+rc=$?
+grep -a -h 'gpu-srv\] serving\|\] ok ' "$logs/gpu-$tag.log"
+[ $rc -eq 0 ] || echo "hw-gpu-up: gpu-srv did not come up, see $logs/gpu-$tag.log" >&2
+exit $rc
