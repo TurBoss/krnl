@@ -378,8 +378,10 @@ void Isel::tex(const S::Inst& x) {
         }
     }
 
-    uint32_t n = 0, msg = 0;
-    auto put = [&](Opnd v) { msg_mov(n++, v); };
+    // all operands first: fetching one may need a message of its own
+    Vec<Opnd> arg;
+    uint32_t msg = 0;
+    auto put = [&](Opnd v) { arg.push(v); };
     if (txs) {
         msg = kResinfo;
         put(fetch(x.src[0], 0, Type::kUD, false));
@@ -415,6 +417,9 @@ void Isel::tex(const S::Inst& x) {
         if (has_lod) put(lod);
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     }
+    if (arg.failed()) return fail("out of memory");
+    const uint32_t n = static_cast<uint32_t>(arg.size());
+    for (uint32_t k = 0; k < n; ++k) msg_mov(k, arg[k]);
     if (err) return;
     send(kSfidSampler, msg_desc(n, 4, false) | sampler_desc(bti, x.unit, msg), 0, false);
 
