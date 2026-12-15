@@ -1074,8 +1074,9 @@ Type Parser::struct_spec() {
         const Token mt = cur();
         size_t k = 0;
         while (la(k).kind == T::kLowp || la(k).kind == T::kMediump || la(k).kind == T::kHighp) ++k;
-        // GLSL 1.10/1.20 section 4.1.8: embedded structure definitions are not supported
-        if (la(k).kind == T::kStruct) error(la(k), "embedded structure definitions are not allowed");
+        // GLSL 1.20 and ES 1.00 section 4.1.8 drop the named embedded structures GLSL 1.10 allows
+        if (la(k).kind == T::kStruct && (sh.es || sh.version >= 120))
+            error(la(k), "embedded structure definitions require GLSL 1.10");
         const Type base = parse_type(prec, true);
         if (base.base == Base::kVoid) error(mt, "structure member cannot be void");
         do {
