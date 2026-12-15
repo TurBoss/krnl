@@ -36,13 +36,16 @@
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNoSlot = 0xffffffffu;
+// Varying vec4s that always fit the 32 IR I/O slots next to the vertex outputs not counted as varyings
+// (position, point size, two clip distance vectors, front and back colours, fog coordinate)
+constexpr uint32_t kMaxVaryingVec4s = 32 - 9;
 
 struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
     uint32_t max_uniform_vec4s = 4096; // per program, also gl_Max*UniformComponents / 4
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
-    uint32_t max_vertex_attribs = 16, max_varying_vec4s = 32, max_vertex_texture_units = 16;
+    uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
     uint32_t max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
 };
 
