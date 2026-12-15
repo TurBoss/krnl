@@ -1910,6 +1910,13 @@ GLenum glGetError() {
     return e;
 }
 
+// Largest texture and viewport edge: the programmable pipeline's limit, else the fixed-function BO limit.
+uint32_t max_tex_size() {
+    const GlContext& g = ctx();
+    const uint32_t c = g.glsl ? g.pipe_caps.max_tex_size : 0u;
+    return c && c < abi::kMaxTexDim ? c : abi::kMaxTexDim;
+}
+
 const GLubyte* glGetString(GLenum name) {
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
@@ -1938,7 +1945,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[2] = static_cast<GLint>(g.vp.width);
         params[3] = static_cast<GLint>(g.vp.height);
     } else if (pname == GL_MAX_TEXTURE_SIZE) {
-        params[0] = 1024;
+        params[0] = static_cast<GLint>(max_tex_size());
     } else if (pname == GL_MAX_TEXTURE_UNITS) {
         params[0] = 2; // Units 0 + 1 are rendered (matches Matrox G400 Dual-TMU); avoids dropped unit-2 passes
     } else if (pname == GL_ACTIVE_TEXTURE) {
@@ -1961,8 +1968,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS) {
         params[0] = 0;
     } else if (pname == GL_MAX_VIEWPORT_DIMS) {
-        params[0] = 4096;
-        params[1] = 4096;
+        params[0] = params[1] = static_cast<GLint>(max_tex_size());
     } else if (pname == GL_SCISSOR_BOX) {
         params[0] = static_cast<GLint>(g.sc_x);
         params[1] = static_cast<GLint>(g.sc_y);
@@ -2025,10 +2031,10 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
         params[1] = g.vp.max_depth;
     } else if (pname == GL_LINE_WIDTH_RANGE || pname == GL_ALIASED_LINE_WIDTH_RANGE) {
         params[0] = 1.0f;
-        params[1] = 16.0f;
+        params[1] = g.glsl && g.pipe_caps.max_line_width ? __builtin_bit_cast(float, g.pipe_caps.max_line_width) : 16.0f;
     } else if (pname == GL_POINT_SIZE_RANGE || pname == GL_ALIASED_POINT_SIZE_RANGE) {
         params[0] = 1.0f;
-        params[1] = 64.0f;
+        params[1] = g.glsl && g.pipe_caps.max_point_size ? __builtin_bit_cast(float, g.pipe_caps.max_point_size) : 64.0f;
     } else {
         GLint iv[4]{};
         const GLenum prev_err = g.last_error;
@@ -2459,7 +2465,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
     if (level > 0) {
         if (tex.gem_handle == 0u) return;
-        if (pixels && level <= 4) {
+        if (pixels && static_cast<uint32_t>(level) < abi::kMaxTexLevels) {
             upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt,
                                0u, 0u, w, h, format, type, pixels);
             tex.has_mips = true;
@@ -2498,8 +2504,8 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         if (want_fmt == 1u)      tgc.flags |= abi::kGemFlagFmtRgb565;
         else if (want_fmt == 2u) tgc.flags |= abi::kGemFlagFmtArgb4444;
         else if (want_fmt == 3u) tgc.flags |= abi::kGemFlagFmtArgb1555;
-        if ((g.caps & abi::kDrmCapTex16) != 0u && w >= 16u && h >= 16u &&
-            (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u) {
+        if ((g.caps & abi::kDrmCapTex16) != 0u &&
+            ((g.caps & abi::kDrmCapTexAny) != 0u || ((w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u))) {
             tgc.flags |= abi::kGemFlagMipmap;
         }
         tgc.width = w; tgc.height = h; tgc.bpp = (want_fmt != 0u) ? 16u : 32u;

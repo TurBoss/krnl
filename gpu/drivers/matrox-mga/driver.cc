@@ -1307,15 +1307,17 @@ bool mga_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
 }
 
 void mga_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
-                         uint8_t mip_levels, const uint32_t mip_off[4]) {
+                         uint8_t mip_levels, const uint32_t* mip_off) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (unit >= 2u) return;
     MgaTexMeta& tm = m->tex_meta[unit];
-    bool changed = (tm.fmt != fmt || tm.mip_levels != mip_levels);
+    // TEXORG0..4: five levels
+    const uint8_t levels = !mip_off || !mip_levels ? 1u : mip_levels < 5u ? mip_levels : 5u;
+    bool changed = (tm.fmt != fmt || tm.mip_levels != levels);
     tm.fmt = fmt;
-    tm.mip_levels = (mip_levels >= 1u && mip_levels <= 5u) ? mip_levels : 1u;
+    tm.mip_levels = levels;
     for (uint32_t i = 0; i < 4u; ++i) {
-        const uint32_t o = mip_off ? mip_off[i] : 0u;
+        const uint32_t o = i + 1u < levels ? mip_off[i] : 0u;
         if (tm.mip_off[i] != o) changed = true;
         tm.mip_off[i] = o;
     }

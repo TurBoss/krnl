@@ -2140,13 +2140,13 @@ void gcn_hw_set_z_format(FbDev* self, bool z24s8) {
 }
 
 void gcn_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
-                         uint8_t mip_levels, const uint32_t mip_off[4]) {
+                         uint8_t mip_levels, const uint32_t* mip_off) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     const uint32_t u = unit & 1u;
     if (d->tex_fmt[u] != fmt) d->last_desc_valid = false;
     d->tex_fmt[u] = fmt;
-    d->tex_mips[u] = (mip_levels > 0u) ? mip_levels : 1u;
-    for (int i = 0; i < 4; ++i) d->tex_mip_off[u][i] = mip_off ? mip_off[i] : 0u;
+    d->tex_mips[u] = !mip_off || !mip_levels ? 1u : mip_levels < 5u ? mip_levels : 5u;
+    for (uint32_t i = 0; i < 4u; ++i) d->tex_mip_off[u][i] = i + 1u < d->tex_mips[u] ? mip_off[i] : 0u;
 }
 
 inline void gcn_copy_vb_dwords(volatile uint32_t* dst, const uint32_t* src, uint32_t total_dw) {

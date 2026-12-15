@@ -1355,14 +1355,12 @@ void r300_hw_set_z_format(FbDev* self, bool z24s8) {
 }
 
 void r300_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
-                          uint8_t mip_levels, const uint32_t mip_off[4]) {
+                          uint8_t mip_levels, const uint32_t* mip_off) {
     auto* d = reinterpret_cast<R300Dev*>(self);
     if (unit >= 2u) return;
     d->tex_meta[unit].fmt = fmt;
-    d->tex_meta[unit].mip_levels = (mip_levels > 0u) ? mip_levels : 1u;
-    if (mip_off) {
-        for (uint32_t i = 0; i < 4u; ++i) d->tex_meta[unit].mip_off[i] = mip_off[i];
-    }
+    d->tex_meta[unit].mip_levels = !mip_off || !mip_levels ? 1u : mip_levels < 5u ? mip_levels : 5u;
+    for (uint32_t i = 0; i + 1u < d->tex_meta[unit].mip_levels; ++i) d->tex_meta[unit].mip_off[i] = mip_off[i];
 }
 
 bool r300_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,

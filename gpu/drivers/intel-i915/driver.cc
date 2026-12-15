@@ -1071,15 +1071,13 @@ void i915_hw_set_z_format(FbDev* self, bool z24s8) {
 }
 
 void i915_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
-                          uint8_t mip_levels, const uint32_t mip_off[4]) {
+                          uint8_t mip_levels, const uint32_t* mip_off) {
     auto* d = reinterpret_cast<I915Dev*>(self);
     if (unit >= 2u) return;
     I915TexMeta& tm = d->tex_meta[unit];
     tm.fmt = fmt;
-    tm.mip_levels = (mip_levels >= 1u && mip_levels <= 5u) ? mip_levels : 1u;
-    for (uint32_t i = 0; i < 4u; ++i) {
-        tm.mip_off[i] = mip_off ? mip_off[i] : 0u;
-    }
+    tm.mip_levels = !mip_off || !mip_levels ? 1u : mip_levels < 5u ? mip_levels : 5u;
+    for (uint32_t i = 0; i < 4u; ++i) tm.mip_off[i] = i + 1u < tm.mip_levels ? mip_off[i] : 0u;
     d->cache_valid = false;
     d->last_tex0_off = 0xFFFFFFFFu;
     d->last_tex1_off = 0xFFFFFFFFu;

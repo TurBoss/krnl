@@ -134,8 +134,9 @@ struct FbDev {
     void (*hw_set_stencil)(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
                            uint32_t sfail, uint32_t zfail, uint32_t zpass) = nullptr;
     void (*hw_set_z_format)(FbDev* self, bool z24s8) = nullptr;
+    // mip_off: VRAM offsets of levels 1 .. mip_levels - 1 (at most abi::kMaxTexLevels levels)
     void (*hw_set_tex_meta)(FbDev* self, uint32_t unit, uint8_t fmt,
-                            uint8_t mip_levels, const uint32_t mip_off[4]) = nullptr;
+                            uint8_t mip_levels, const uint32_t* mip_off) = nullptr;
     bool (*hw_create_shader)(FbDev* self, uint32_t shader_id, uint32_t stage,
                              const char* tgsi, size_t len) = nullptr;
     bool (*hw_bind_shader)(FbDev* self, uint32_t stage, uint32_t shader_id) = nullptr;

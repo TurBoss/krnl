@@ -183,7 +183,7 @@ struct GemBo {
     uint32_t  vram_off = 0;
     uint8_t   tex_fmt  = 0; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
     uint8_t   mip_levels = 1;
-    uint32_t  mip_off[4]{}; // VRAM offsets for mip levels 1..4
+    uint32_t  mip_rel[abi::kMaxTexLevels - 1]{}; // byte offsets of levels 1.. from the BO start
     bool      is_kmap  = false;
     bool      in_vram  = false; // allocated from g_vram_heap (else g_slab_heap or SHM)
     uint64_t  alloc    = 0;     // heap range start (VRAM offset or slab VA)
@@ -336,7 +336,7 @@ struct SurfaceView {
     uint32_t vram_off = 0;
     uint8_t  tex_fmt  = 0;
     uint8_t  mip_levels = 1;
-    uint32_t mip_off[4]{};
+    uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     bool     is_vram  = false;
 };
 
@@ -414,7 +414,6 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t
         out->vram_off = 0u;
         out->tex_fmt  = 0u;
         out->mip_levels = 1u;
-        for (int k = 0; k < 4; ++k) out->mip_off[k] = 0u;
         out->is_vram  = dev->hw_present;
         return true;
     }
@@ -435,7 +434,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t
             out->vram_off = g_gem_bos[i].vram_off;
             out->tex_fmt  = g_gem_bos[i].tex_fmt;
             out->mip_levels = g_gem_bos[i].mip_levels;
-            for (int k = 0; k < 4; ++k) out->mip_off[k] = g_gem_bos[i].mip_off[k];
+            for (uint32_t k = 0; k + 1u < out->mip_levels; ++k) out->mip_rel[k] = g_gem_bos[i].mip_rel[k];
             out->is_vram  = ((g_gem_bos[i].flags & (abi::kGemFlagVram | abi::kGemFlagScanout)) != 0u) && dev->hw_present;
             return true;
         }
@@ -709,6 +708,14 @@ bool apply_3d_scissor_for_dst(fb::FbDev* dev, const DrmClientCtx& cctx, const Su
 }
 
 
+// Fixed-function texture levels for the driver: VRAM offsets of levels 1.. like all hook offsets.
+void set_tex_meta(fb::FbDev* dev, uint32_t unit, const SurfaceView& t) {
+    if (!dev->hw_set_tex_meta) return;
+    uint32_t off[abi::kMaxTexLevels - 1];
+    for (uint32_t k = 0; k + 1u < t.mip_levels; ++k) off[k] = t.vram_off + t.mip_rel[k];
+    dev->hw_set_tex_meta(dev, unit, t.tex_fmt, t.mip_levels, off);
+}
+
 // Level geometry of a texture surface: byte offset from the BO start, size and row pitch in texels.
 bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, uint32_t& lh, uint32_t& pitch) {
     lw = (t.width >> lvl) ? (t.width >> lvl) : 1u;
@@ -717,8 +724,8 @@ bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, 
         off = 0u, pitch = t.stride;
         return true;
     }
-    if (lvl >= t.mip_levels || lvl > 4u || t.mip_off[lvl - 1u] == 0u) return false;
-    off = (t.mip_off[lvl - 1u] >= t.vram_off) ? t.mip_off[lvl - 1u] - t.vram_off : 0u;
+    if (lvl >= t.mip_levels) return false;
+    off = t.mip_rel[lvl - 1u];
     pitch = lw;
     return true;
 }
@@ -1037,7 +1044,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (apply_3d_scissor_for_dst(dev, cctx, dst, rs)) {
                     const bool use_z = req_z && zbuf.is_vram;
                     if (g_hw3d_enabled && dst.is_vram && tex.is_vram && (!req_z || zbuf.is_vram) && dev->hw_draw_tex_tris) {
-                        if (dev->hw_set_tex_meta) dev->hw_set_tex_meta(dev, 0u, tex.tex_fmt, tex.mip_levels, tex.mip_off);
+                        set_tex_meta(dev, 0u, tex);
                         if (dev->hw_draw_tex_tris(dev, dst.vram_off, dst.stride,
                                                   use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
                                                   tex.vram_off, tex.width, tex.height,
@@ -1084,10 +1091,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                     const auto* verts = reinterpret_cast<const abi::GpuDualTexVertex3dZ*>(cs + off + 24u);
                     if (g_hw3d_enabled && dst.is_vram && tex0.is_vram && tex1.is_vram && (!req_z || zbuf.is_vram) &&
                         dev->hw_draw_dual_tex_tris) {
-                        if (dev->hw_set_tex_meta) {
-                            dev->hw_set_tex_meta(dev, 0u, tex0.tex_fmt, tex0.mip_levels, tex0.mip_off);
-                            dev->hw_set_tex_meta(dev, 1u, tex1.tex_fmt, tex1.mip_levels, tex1.mip_off);
-                        }
+                        set_tex_meta(dev, 0u, tex0);
+                        set_tex_meta(dev, 1u, tex1);
                         if (dev->hw_draw_dual_tex_tris(dev, dst.vram_off, dst.stride,
                                                        use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
                                                        tex0.vram_off, tex0.width, tex0.height,
@@ -1135,7 +1140,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                     const bool use_z = req_z && zbuf.is_vram;
                     const auto* verts = reinterpret_cast<const abi::GpuWarpVtx1F*>(cs + off + 16u);
                     if (g_hw3d_enabled && dst.is_vram && tex.is_vram && (!req_z || zbuf.is_vram) && dev->hw_draw_tex_tris_f) {
-                        if (dev->hw_set_tex_meta) dev->hw_set_tex_meta(dev, 0u, tex.tex_fmt, tex.mip_levels, tex.mip_off);
+                        set_tex_meta(dev, 0u, tex);
                         if (dev->hw_draw_tex_tris_f(dev, dst.vram_off, dst.stride,
                                                     use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
                                                     tex.vram_off, tex.width, tex.height,
@@ -1187,10 +1192,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                     const auto* verts = reinterpret_cast<const abi::GpuWarpVtx2F*>(cs + off + 24u);
                     if (g_hw3d_enabled && dst.is_vram && tex0.is_vram && tex1.is_vram && (!req_z || zbuf.is_vram) &&
                         dev->hw_draw_dual_tex_tris_f) {
-                        if (dev->hw_set_tex_meta) {
-                            dev->hw_set_tex_meta(dev, 0u, tex0.tex_fmt, tex0.mip_levels, tex0.mip_off);
-                            dev->hw_set_tex_meta(dev, 1u, tex1.tex_fmt, tex1.mip_levels, tex1.mip_off);
-                        }
+                        set_tex_meta(dev, 0u, tex0);
+                        set_tex_meta(dev, 1u, tex1);
                         if (dev->hw_draw_dual_tex_tris_f(dev, dst.vram_off, dst.stride,
                                                          use_z ? zbuf.vram_off : 0xFFFFFFFFu, z_write,
                                                          tex0.vram_off, tex0.width, tex0.height,
@@ -1271,13 +1274,12 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             SurfaceView tex{};
             const uint32_t lvl = arg(2), x = arg(3), y = arg(4), w = arg(5), h = arg(6);
             const uint64_t need_words = (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) + 1u) / 2u;
-            if (lvl <= 4u && w > 0u && h > 0u && need_words <= static_cast<uint64_t>(words - 7u) &&
+            if (w > 0u && h > 0u && need_words <= static_cast<uint64_t>(words - 7u) &&
                 resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) && tex.bpp == 16u) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
-                const uint32_t byte_off = (lvl == 0u) ? 0u
-                    : ((tex.mip_off[lvl - 1u] >= tex.vram_off) ? (tex.mip_off[lvl - 1u] - tex.vram_off) : 0u);
-                if ((lvl == 0u || (lvl < tex.mip_levels && tex.mip_off[lvl - 1u] != 0u)) &&
+                const uint32_t byte_off = (lvl == 0u) ? 0u : tex.mip_rel[lvl - 1u];
+                if (lvl < tex.mip_levels &&
                     x <= lw && w <= lw - x && y <= lh && h <= lh - y) {
                     const auto* src16 = reinterpret_cast<const uint16_t*>(cs + off + 28u);
                     if (tex.is_vram && dev->hw_upload_tex16 &&
@@ -1299,14 +1301,13 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (op == abi::GpuCmdOp::kTexUploadLevel && words >= 7u) {
             SurfaceView tex{};
             const uint32_t lvl = arg(2), x = arg(3), y = arg(4), w = arg(5), h = arg(6);
-            if (lvl <= 4u && w > 0u && h > 0u &&
+            if (w > 0u && h > 0u &&
                 static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= static_cast<uint64_t>(words - 7u) &&
                 resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) && tex.bpp == 32u) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
-                const uint32_t byte_off = (lvl == 0u) ? 0u
-                    : ((tex.mip_off[lvl - 1u] >= tex.vram_off) ? (tex.mip_off[lvl - 1u] - tex.vram_off) : 0u);
-                if ((lvl == 0u || (lvl < tex.mip_levels && tex.mip_off[lvl - 1u] != 0u)) &&
+                const uint32_t byte_off = (lvl == 0u) ? 0u : tex.mip_rel[lvl - 1u];
+                if (lvl < tex.mip_levels &&
                     x <= lw && w <= lw - x && y <= lh && h <= lh - y) {
                     bool hw_ok = false;
                     if (dev->hw_upload_tex && tex.is_vram) {
@@ -1448,7 +1449,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     uint32_t bpp = 32, pitch = 0;
     uint64_t bytes = 0;
     uint8_t tex_fmt = 0, mip_levels = 1;
-    uint32_t mip_rel[4]{};
+    uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     gpu::pipe::Texture tex;
     resp.status = abi::kErrInval;
     if (req.flags & abi::kGemFlagBuffer) {
@@ -1465,14 +1466,15 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
                 : (req.flags & abi::kGemFlagFmtArgb1555) ? 3u : 0u;
         const bool is_z24s8 = (req.flags & abi::kGemFlagDepth24S8) != 0u;
         bpp = req.bpp ? req.bpp : (is_z24s8 ? 32u : (((req.flags & abi::kGemFlagDepth) || tex_fmt != 0u) ? 16u : 32u));
-        if ((bpp != 16u && bpp != 32u) || w == 0 || h == 0 || w > 4096u || h > 4096u) return;
+        if ((bpp != 16u && bpp != 32u) || w == 0 || h == 0 || w > abi::kMaxTexDim || h > abi::kMaxTexDim) return;
         const uint64_t pitch64 = (w == dev->width && bpp == dev->bpp && (req.flags & abi::kGemFlagMipmap) == 0u)
                                      ? uint64_t{dev->pitch} : uint64_t{w} * (bpp / 8u);
         bytes = pitch64 * h;
-        if ((req.flags & abi::kGemFlagMipmap) != 0u && w >= 16u && h >= 16u && !(w & (w - 1u)) && !(h & (h - 1u))) {
+        // Full chain to 1x1 (GL floor rule); levels start 32-byte aligned
+        if ((req.flags & abi::kGemFlagMipmap) != 0u) {
             uint32_t mw = w, mh = h;
-            for (uint32_t l = 1u; l <= 4u && mw >= 16u && mh >= 16u; ++l) {
-                mw >>= 1, mh >>= 1;
+            for (uint32_t l = 1u; mw > 1u || mh > 1u; ++l) {
+                mw = mw > 1u ? mw >> 1 : 1u, mh = mh > 1u ? mh >> 1 : 1u;
                 bytes = (bytes + 31u) & ~uint64_t{31};
                 mip_rel[l - 1u] = static_cast<uint32_t>(bytes);
                 bytes += uint64_t{mw} * mh * (bpp / 8u);
@@ -1480,7 +1482,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             }
         }
         pitch = static_cast<uint32_t>(pitch64);
-        if (bytes > 64u * 1024u * 1024u) return;
+        if (bytes > kMaxBoBytes) return;
     }
     size_t slot = g_gem_bos.size();
     for (size_t i = 0; i < g_gem_bos.size(); ++i)
@@ -1492,6 +1494,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     bo.used = true, bo.owner_pid = cctx.client_pid, bo.flags = req.flags;
     bo.width = w, bo.height = h, bo.pitch = pitch, bo.bpp = bpp, bo.size = static_cast<uint32_t>(bytes);
     bo.tex_fmt = tex_fmt, bo.mip_levels = mip_levels, bo.tex = tex;
+    for (uint32_t k = 0; k + 1u < mip_levels; ++k) bo.mip_rel[k] = mip_rel[k];
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
     // Pipe BOs live in VRAM only for a driver that executes pipe draws; the software tier reads system memory.
     const bool want_vram = (pipe_bo && dev->pipe_draw) || (req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth |
@@ -1522,7 +1525,6 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         }
         if (bo.in_vram) {
             bo.pixels = dev->pixels + bo.vram_off / 4u;
-            for (uint32_t k = 0; k < 4u; ++k) bo.mip_off[k] = mip_rel[k] ? bo.vram_off + mip_rel[k] : 0u;
         }
     } else {
         // SHM-backed zero-copy CPU-mappable BO (one page)

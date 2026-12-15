@@ -50,7 +50,9 @@ constexpr uint32_t kGemFlagDepth       = 1u << 3; // 16-bit depth (Z) buffer BO
 constexpr uint32_t kGemFlagFmtRgb565   = 1u << 4; // 16-bit RGB565 texture
 constexpr uint32_t kGemFlagFmtArgb4444 = 1u << 5; // 16-bit ARGB4444 texture
 constexpr uint32_t kGemFlagFmtArgb1555 = 1u << 6; // 16-bit ARGB1555 texture
-constexpr uint32_t kGemFlagMipmap      = 1u << 7; // Allocate mipmap chain storage (levels 1..4)
+constexpr uint32_t kGemFlagMipmap      = 1u << 7; // Allocate the full mipmap chain (down to 1x1, floor rule)
+constexpr uint32_t kMaxTexDim          = 16384;   // fixed-function texture BO edge limit
+constexpr uint32_t kMaxTexLevels       = 15;      // levels of a kMaxTexDim chain
 constexpr uint32_t kGemFlagBuffer      = 1u << 9;  // Linear GPU buffer of `width` bytes (vertex/index/constant data)
 constexpr uint32_t kGemFlagTexture     = 1u << 10; // Typed texture/render target: width, height, fmt/levels/depth in DrmReq
 constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-bit stencil BO
@@ -271,7 +273,7 @@ struct PipeCaps {
     uint32_t max_tex_size, max_tex3d_size, max_cube_size, max_layers;
     uint32_t max_fs_units, max_vs_units, max_targets, max_attribs, max_varyings, max_cbuf_vec4s;
     uint32_t max_vs_insts, max_fs_insts, max_temps;
-    uint32_t max_point_size, max_line_width;
+    uint32_t max_point_size, max_line_width; // f32 bits
     uint32_t reserved[13];
 };
 static_assert(sizeof(PipeCaps) == 128);
