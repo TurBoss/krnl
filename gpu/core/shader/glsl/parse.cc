@@ -1481,7 +1481,8 @@ void Parser::function(const Type& ret, const Token& name) {
         if (ret.base != Base::kVoid || ret.arr() || !params.empty()) error(name, "main() must be 'void main()'");
         sh.main = fid;
     }
-    if (!body) {
+    if (!body || cur_fn != kNone) {
+        if (body) error(name, "function definitions are not allowed inside functions");
         expect(T::kSemi, "expected ';' or function body");
         pop_scope();
         return;
@@ -1586,6 +1587,14 @@ uint32_t Parser::simple_or_decl() {
         bool prec = false;
         const Type t = parse_type(prec);
         if (t.err()) return kNone;
+        // GLSL 1.10 accepts function prototypes in function bodies; GLSL 1.20 section 6.1 moves them to global scope
+        if (is(T::kIdent) && la(1).kind == T::kLParen) {
+            if (sh.es || sh.version >= 120) error(at, "function prototypes are only allowed at global scope");
+            const Token name = cur();
+            advance();
+            function(t, name);
+            return kNone;
+        }
         return declaration(q, t, prec, at);
     }
     const uint32_t e = expr();
