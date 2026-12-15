@@ -564,36 +564,14 @@ bool compile_ff(gpu::shader::Stage stage, sl::Shader& out) {
 
 bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stage stage,
                             sl::Shader& out, Vec<char>& log) {
-    Vec<char> joined;
-    bool have_version = false;
+    Vec<const char*> srcs;
+    Vec<size_t> lens;
     for (GLuint name : p.attached) {
         Obj* o = obj(name);
         if (!o || o->kind != kObjShader || o->s->type != gl_stage) continue;
-        const char* s = o->s->src.data();
-        const size_t n = o->s->src.size();
-        size_t pos = 0;
-        while (pos < n) {
-            size_t eol = pos;
-            while (eol < n && s[eol] != '\n') ++eol;
-            size_t next = (eol < n) ? (eol + 1) : n;
-            size_t p0 = pos;
-            while (p0 < eol && (s[p0] == ' ' || s[p0] == '\t')) ++p0;
-            bool is_ver = (eol - p0 >= 8 && s[p0] == '#' &&
-                           s[p0 + 1] == 'v' && s[p0 + 2] == 'e' && s[p0 + 3] == 'r' &&
-                           s[p0 + 4] == 's' && s[p0 + 5] == 'i' && s[p0 + 6] == 'o' && s[p0 + 7] == 'n');
-            if (is_ver) {
-                if (!have_version) {
-                    have_version = true;
-                    joined.append(s + pos, next - pos);
-                }
-            } else {
-                joined.append(s + pos, next - pos);
-            }
-            pos = next;
-        }
-        joined.push('\n');
+        if (!srcs.push(o->s->src.data()) || !lens.push(o->s->src.size())) return set_log(log, "error: out of memory"), false;
     }
-    if (!sl::compile(stage, joined.data(), joined.size(), S()->opt, out)) {
+    if (!sl::compile_units(stage, srcs.data(), lens.data(), static_cast<uint32_t>(srcs.size()), S()->opt, out)) {
         log.clear();
         log.append(out.log.data(), out.log.size());
         return false;
