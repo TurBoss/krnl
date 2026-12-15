@@ -862,6 +862,7 @@ bool glsl_clear(GLbitfield mask, bool force);
 void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],
                const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer = 0, uint32_t src_layer = 0);
 void glsl_tex_gen_mips(GlTexture& t);
+bool glsl_tex_base_ready(GlTexture& t);
 // Framebuffer objects (gl_fbo.cc)
 void fb_update();
 bool fb_draw_ok();
