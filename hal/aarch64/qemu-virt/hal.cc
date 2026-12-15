@@ -9,6 +9,7 @@
 
 extern "C" {
 
+extern char _kernel_end[];
 void hal_vectors();
 void hal_secondary_start();
 [[noreturn]] void hal_enter_user_mode_asm(const void* frame);
@@ -135,7 +136,8 @@ hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
 
 void discover_dtb_memory(uintptr_t& dtb_addr) {
     g_mem_region_count = 0;
-    const uintptr_t reserved_end = 0x40A00000;
+    // RAM up to the image end, rounded to the 2 MiB kernel mapping granule, stays reserved.
+    const uintptr_t reserved_end = (reinterpret_cast<uintptr_t>(_kernel_end) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
     if (dtb_addr == 0) {
         dtb_addr = 0x40000000; // QEMU virt places DTB at start of RAM when booting ELF directly
     }
