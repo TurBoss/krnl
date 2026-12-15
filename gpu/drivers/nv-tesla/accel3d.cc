@@ -1522,22 +1522,28 @@ uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
 // (Mesa nv50_2d_format) and kept until a source level changes. Levels whose pitch or base does not suit
 // a 2D pitch source are copied row by row. 3D levels hold mip(depth, l) slices one GOB deep each, a slice
 // every level size (Mesa nv50_mt_zslice_offset with tile depth 1); the source slices are tightly packed.
+// Layers (cube map faces) each hold their own chain, layer_stride apart: the chain size aligned to the
+// tile size of level 0 (Mesa nv50_miptree_init_layout_tiled, 64x4 bytes for tile mode 0).
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta) {
+                  uint64_t span, bool zeta, uint32_t layers) {
     Accel& a = *d.accel;
     const uint32_t fmt = bpp == 1 ? 0xf3u : bpp == 2 ? 0xeeu : bpp == 4 ? kFmtBgra8 : bpp == 8 ? 0xcau : bpp == 16 ? 0xc0u : 0u;
-    if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth) return nullptr;
+    if (!fmt || !levels || levels > abi::kMaxTexLevels || !depth || !layers) return nullptr;
     for (uint32_t l = 0; l < levels; ++l)
-        if (lvl[l] % bpp) return nullptr;
+        if (lvl[l] & (bpp - 1)) return nullptr; // bpp is a power of two (fmt)
     TexMip* m = nullptr;
     for (TexMip& o : a.mips)
-        if (o.key == lvl[0] && o.w == w && o.h == h && o.d == depth && o.bpp == bpp && o.levels == levels && o.zeta == zeta)
+        if (o.key == lvl[0] && o.w == w && o.h == h && o.d == depth && o.bpp == bpp && o.levels == levels &&
+            o.zeta == zeta && o.layers == layers)
             m = &o;
     if (!m) {
         TexMip n;
         n.key = lvl[0], n.w = w, n.h = h, n.d = depth, n.bpp = bpp, n.levels = levels, n.span = span, n.zeta = zeta;
+        n.layers = layers;
         uint64_t bytes = 0;
         for (uint32_t l = 0; l < levels; ++l) bytes += mip_level_bytes(w, h, bpp, l) * mip(depth, l);
+        n.layer_stride = (bytes + 255) & ~uint64_t{255};
+        bytes = n.layer_stride * layers;
         while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000)))
             if (!evict_oldest(d)) return nullptr;
         if (!a.mips.push(n)) {
@@ -1546,12 +1552,12 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
         }
         m = &a.mips[a.mips.size() - 1];
     }
-    if (!m->valid) {
-        uint64_t off = 0;
+    for (uint32_t f = 0; f < layers && !m->valid; ++f) {
+        uint64_t off = f * m->layer_stride;
         for (uint32_t l = 0; l < levels; ++l) {
             const uint32_t lw = mip(w, l), lh = mip(h, l), pitch = lw * bpp;
             for (uint32_t z = 0; z < mip(depth, l); ++z, off += mip_level_bytes(w, h, bpp, l)) {
-                const uint64_t base = lvl[l] + uint64_t{z} * pitch * lh;
+                const uint64_t base = lvl[l] + (uint64_t{f} * mip(depth, l) + z) * pitch * lh;
                 const Surf2d dst{tex_mip_va(*m) + off, 0, lw, lh, true, fmt};
                 if (!(pitch & 63) && !(base & 0xff)) {
                     Pb pb(d, kCopyWords);
@@ -1568,7 +1574,7 @@ TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, u
                 }
             }
         }
-        m->valid = true;
+        if (f + 1 == layers) m->valid = true;
     }
     m->last_use = next_seq(d);
     return m;

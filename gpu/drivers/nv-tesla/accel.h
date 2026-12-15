@@ -126,6 +126,8 @@ struct TexMip {
     uint64_t key = ~0ull; // VRAM address of level 0
     uint64_t span = 0;    // bytes from key to the end of the last source level
     uint32_t w = 0, h = 0, d = 1, bpp = 0, levels = 0; // d: 3D slices of level 0
+    uint32_t layers = 1;  // cube map faces, each with its own mip chain every layer_stride bytes
+    uint64_t layer_stride = 0;
     bool zeta = false;    // depth format: written and sampled through the zeta-kind window
     Mem mem;
     uint32_t last_use = 0;
@@ -274,8 +276,9 @@ void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range written: padded copies stale
 // Block-linear copy of the mip chain whose levels start at lvl[0 .. levels): made current, used by the next draw.
 // Depth formats (zeta) live in zeta-kind pages: the texture unit traps STORAGE_TYPE_MISMATCH on colour-kind ones.
+// layers > 1: source level l holds the layers' images back to back from lvl[l] (cube map faces).
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
-                  uint64_t span, bool zeta = false);
+                  uint64_t span, bool zeta = false, uint32_t layers = 1);
 inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVmColorBase) + m.mem.vram; }
 
 // pipe.cc
