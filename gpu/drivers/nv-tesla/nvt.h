@@ -40,10 +40,17 @@ inline constexpr InstLayout kInstG84 = {0x5400, 0x0000, 0x0020, 0x0200, 0x4400};
 inline constexpr uint32_t kInstSize = 0x10000;
 inline constexpr uint32_t kRamhtOff = 0x6000, kRamhtSize = 0x1000, kRamhtBits = 9;
 inline constexpr uint32_t kObjPush = 0x7000, kObjVm = 0x7020, kObj2d = 0x7040; // 16-byte aligned objects
+inline constexpr uint32_t kObjM2mf = 0x7060, kObj3d = 0x7080;
 
 // Object handles in the channel RAMHT.
 inline constexpr uint32_t kHandleVm = 0xbeef0000; // NV_DMA_IN_MEMORY over the whole channel VM
 inline constexpr uint32_t kHandle2d = 0xbeef502d;
+inline constexpr uint32_t kHandleM2mf = 0xbeef5039, kHandle3d = 0xbeef5097;
+
+// Further channel VM views of all VRAM with block-linear storage types (g80_vm.xml), not bank swizzled so they
+// share VRAM with pitch data (nouveau nv50_mem_new type 1): Z24_S8_MS1 for zeta, BLOCKLINEAR for colour.
+inline constexpr uint64_t kVmZetaBase = 0x2000000000ull, kVmColorBase = 0x3000000000ull;
+inline constexpr uint32_t kKindZ24S8 = 0x20, kKindBlockLinear = 0x70;
 
 // NV50 PFIFO engine ids for RAMHT contexts (nv04_fifo_runl_ctor): DMA objects 0, PGRAPH 1.
 inline constexpr uint32_t kEngnDma = 0, kEngnGr = 1;
@@ -68,6 +75,8 @@ struct Vm {
     gpu::Vec<Mem> bar, gpu;
 };
 
+struct Accel;
+
 struct Device : nv::Gpu {
     const Chip* chip = nullptr;
     uint64_t stolen = 0; // IGP: system address of VRAM 0
@@ -80,6 +89,7 @@ struct Device : nv::Gpu {
     bool posted_here = false;
     bool gddr5 = false;   // 0x100714 memory type 4 (nv50_ram_ctor), selects a ctxnv50 default
     uint8_t sifc_order = 0; // SIFC bitmap byte order in a data word, measured by accel_init (0: unusable)
+    Accel* accel = nullptr; // 3D context (accel3d.cc), nullptr without 3D
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
@@ -121,6 +131,12 @@ void grctx_fill(Device& d, uint64_t ctx_vram);
 bool accel_init(Device& d);
 void accel_hook(Device& d);
 void accel_lost(Device& d);
+
+// accel3d.cc: 3D (class cls_3d) and M2MF (0x5039); false leaves the device 2D only.
+bool accel3d_init(Device& d);
+void accel3d_hook(Device& d);
+void accel3d_lost(Device& d);
+void accel3d_hook_scanout(Device& d); // after nv::disp_hook: flips wait for resolved, finished rendering
 
 // Push buffer writer: NV50 method headers (subchannel 13:15, method 2:12, count 18:28; 0x40000000 non-incr).
 class Pb {

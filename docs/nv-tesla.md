@@ -1,8 +1,9 @@
-# NVIDIA Tesla (NV50 family, G80–GT21x, MCP7x/MCP89): probe, display, PFIFO/PGRAPH and 2D
+# NVIDIA Tesla (NV50 family, G80–GT21x, MCP7x/MCP89): probe, display, PFIFO/PGRAPH, 2D and 3D
 
 Copyright (C) 2026 René Rebe <rene@exactco.de>
 
-Scope: `gpu/drivers/nv-tesla/` (probe, VM, PFIFO, PGRAPH, 2D) and the Tesla use of the shared NV50-family
+Scope: `gpu/drivers/nv-tesla/` (probe, VM, PFIFO, PGRAPH, 2D, 3D; the 3D class, uploads and the G80
+shader code generator are specified in `docs/nv-tesla-3d.md`) and the Tesla use of the shared NV50-family
 code in `gpu/drivers/nv-common/` (VBIOS/BIT/DCB, init-script interpreter, PLLs, EVO display, cursor, DDC).
 Primary target: GeForce 8400 GS/8400M (G86 0x86, G98 0x98, GT218 0xa8). Every chipset nouveau runs as
 `NV_50` is accepted; the variant is taken from `PMC_BOOT_0`, never assumed.
@@ -19,7 +20,7 @@ this driver departs from nouveau; check it on the hardware.
 | `init.cc`: VBIOS init-script interpreter, `devinit_post` | `vm.cc`: VRAM size, BAR VM, channel VM |
 | `pll.cc`: nv04 single/two-stage MNP, gt215 fractional-N, `ChipOps::pll_prog` | `fifo.cc`: PFIFO, runlist, channel, RAMHT, IB, fences |
 | `ddc.cc`: NV50 GPIO/I2C pads on the generic bit-bang I2C core | `gr.cc`, `grctx.cc`: PGRAPH init, ctxnv50 port |
-| `disp.cc`: EVO core/cursor channels, supervisor, modeset, flips, cursor; `DispClass` table | `accel.cc`: 2D class 0x502d fill/blit |
+| `disp.cc`: EVO core/cursor channels, supervisor, modeset, flips, cursor; `DispClass` table | `accel.cc`: 2D class 0x502d fill/blit; `accel3d.cc`, `accel.h`: 3D class, colour/zeta copies, fixed-function hooks; `cg/`: G80 code generator; `pipe.cc`: programmable tier (not implemented) |
 
 Architecture differences go through the `ChipOps` table (BAR flush register, PLL map, I2C pad
 switching, PLL programming, init-script MMIO quirks) and the `DispClass` table; there are no `#ifdef`s.
@@ -131,8 +132,15 @@ handle, SRCCOPY, no clip, no colour key, safe overlap, COND ALWAYS. Surfaces are
   reports the PFIFO/PGRAPH error, and withdraws all 2D hooks, so gpu-srv continues in software instead of
   waiting 2 s per request. Nothing is submitted afterwards.
 
-Not implemented: M2MF (only needed for 3D uploads), 3D classes and the G80 shader ISA (phase 4),
-interrupts (everything is polled), channel recovery after an error (the channel is abandoned).
+3D (`accel3d.cc`, spec `docs/nv-tesla-3d.md`): the fixed-function gpu-srv hooks (Gouraud, one and two
+textures, depth/stencil, alpha test, fog, blend) draw with programs built from the shader IR and compiled
+by `cg/`. Depth draws render into block-linear colour and zeta copies that are written back to the pitch
+surfaces at the end of each command buffer, before 2D operations and flips, and before any draw falls back to
+software. The device reports `hw_depth24`, so libGL allocates Z24S8 depth buffers.
+
+Not implemented: the programmable `gpu::pipe` tier (`pipe.cc` is a stub, GLSL runs in software), M2MF
+(object bound, unused), interrupts (everything is polled), channel recovery after an error (the channel is
+abandoned).
 
 ## 7. Host test
 
@@ -146,6 +154,14 @@ interrupts (everything is polled), channel recovery after an error (the channel 
   data words, short bitmaps refused) with the simulator using either word byte order, or neither (hook
   unset); out-of-range requests refused; an injected PGRAPH error leaves the boot framebuffer
   unaccelerated; a stalled channel withdraws the hooks after one timeout and submits nothing more.
+- 3D (G86, G80, GT200 unit masks): the simulator executes 3D clears (pitch and block-linear colour, Z24S8
+  zeta through the 0x20 view, zeta writes dropped while RT 0 is linear as measured), draws (state checks,
+  no depth with a linear target), M2MF copies, pixel SIFC and 2D blits between pitch and block-linear views.
+  Checked: the boot self-test, a depth draw through colour and zeta copies with the write-back at flush, a
+  colour-only draw into the pitch target, a 2D fill after a depth draw, a refused Z16 draw writing the copies
+  back, and the lost channel dropping the 3D hooks.
+- `tmp/g80-test` (`run_tests.sh g80_test`) covers the code generator: golden encodings, the driver contract
+  and differential execution against the IR interpreter on a quad simulator.
 - `tmp/nvdisp-test` covers the Tesla display path (G80 EVO, cold G94 start with EDID, nv50/gt215 PLLs,
   init scripts).
 
@@ -155,6 +171,17 @@ interrupts (everything is polled), channel recovery after an error (the channel 
 by the BIOS, 256 MiB, krnl 32-bit on an AMD K8 board (`docs/hardware-testing.md`). Final probe line
 `ok G86, 2d, display`; `fbtest` passes (`fb_gfx OK`, hardware fill read back, glyphs, scroll blit,
 GEM blit and page flip).
+
+**Hardware results, 2026-12-15 (3D):** same machine. Boot lines:
+`[nv-tesla] accel3d: 3D class 0x8297 TPs/MPs 0x102` (1 TP, 2 MPs),
+`[nv-tesla] accel3d: self-test pitch clear 0xffff7f00 stencil/stale bytes 0x4000000`,
+`[nv-tesla] accel3d: self-test block copy 0xffff7f00`,
+`[nv-tesla] accel3d: self-test block clear 0xff0000ff stencil/stale bytes 0x4000000`,
+`[nv-tesla] ok G86, 2d, mono, 3d, display`. `fbtest` passes; `gldemo --once` renders with `hw3d=1`;
+`glgears --verify` passes with `hw3d=1` (mismatches 15/11/15 within tolerance); `glgears 1000` at
+1920x1200, double-buffered: 23.07 ms/frame (43.3 fps), against 680 ms/frame in software
+(`glgears --once`, `hw3d=0`). `glgears --once` reports 0 ms for its single frame (submission only, below
+the clock resolution).
 
 | Step | Result |
 |---|---|
@@ -168,6 +195,7 @@ GEM blit and page flip).
 | 9-10 PFIFO, PGRAPH | verified (2D channel up) |
 | 11 2D | fill verified by readback; scroll and GEM blit pass `fbtest`; notifier not used; SIFC mono expansion verified (probe check passes, `fbtest` term rendering OK) |
 | 12 error paths | not exercised |
+| 13 3D | verified: init, clears, Gouraud/textured fixed-function draws with depth (gldemo, glgears) |
 
 The original order of the bring-up:
 

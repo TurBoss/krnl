@@ -1128,9 +1128,11 @@ NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h \
 	$(NVC_HDRS) user/common/ring_client.h
 
-NVT_SRCS := driver vm fifo gr grctx accel
-NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS))
-NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/core/mem.h $(NVC_HDRS) user/common/ring_client.h
+NVT_SRCS := driver vm fifo gr grctx accel accel3d pipe
+NVT_CG_SRCS := $(basename $(notdir $(wildcard gpu/drivers/nv-tesla/cg/*.cc)))
+NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvt_cg_%.o,$(NVT_CG_SRCS))
+NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard gpu/drivers/nv-tesla/cg/*.h) \
+	gpu/core/mem.h gpu/core/shader/ir.h gpu/core/pipe.h $(NVC_HDRS) user/common/ring_client.h
 
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt rcs render render_state render_rect \
 	render_shadow render_pipe render_fmt
@@ -1251,6 +1253,10 @@ $(USER_DIR)/fb_nvt_%.o: gpu/drivers/nv-tesla/%.cc $(NVT_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_nvf_cg_%.o: gpu/drivers/nv-fermi/cg/%.cc $(NVF_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_nvt_cg_%.o: gpu/drivers/nv-tesla/cg/%.cc $(NVT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

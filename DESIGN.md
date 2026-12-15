@@ -855,10 +855,17 @@ count/state register, g94 SOR workaround, nv04/gt215 VPLLs); without a firmware 
 TMDS/CRT output with an EDID is lit cold. Acceleration: nv50/g84 PFIFO with a GPFIFO channel (nouveau's
 per-chip instance layout, VM ctxdmas, RAMHT, `SET_REFERENCE` fences at USERD 0x48), PGRAPH init with
 the context program and default values generated at runtime by a port of nouveau `ctxnv50.c` (MIT),
-and 2D class 0x502d for `hw_fill_rect`/`hw_blit_2d`. Any failure keeps the display (or the adopted
-framebuffer) unaccelerated and is reported in `hw_info`. No 3D, M2MF, mono expansion or interrupts yet.
-Hardware notes and bring-up checklist: `docs/nv-tesla.md`. Host test `tmp/nvt-test` (ctxprog/values vs.
-the original `ctxnv50.c` for 15 chipset variants; probe, PFIFO, MMU and 2D on a simulator) — 271 checks.
+2D class 0x502d for `hw_fill_rect`/`hw_blit_2d`/SIFC mono expansion, and the 3D class (0x5097/0x8297/...)
+for the fixed-function hooks with programs compiled from the shader IR by the G80 code generator
+(`nv-tesla/cg/`). Zeta is disabled while the colour target is pitch, and the CPU layout of zeta storage is
+opaque, so depth draws render into block-linear colour and zeta copies that are written back with 2D copies
+at the end of each command buffer, before 2D work, flips and software fallbacks. G80-G98 have no Z16 zeta:
+the driver reports `hw_depth24` (`kDrmCapDepth24`) and libGL allocates Z24S8 depth. At most two command
+buffers are queued. Any failure keeps the display (or the adopted framebuffer) unaccelerated and is
+reported in `hw_info`. No programmable `gpu::pipe` tier or interrupts yet.
+Hardware notes and bring-up checklist: `docs/nv-tesla.md`; 3D spec `docs/nv-tesla-3d.md`. Host tests
+`tmp/nvt-test` (ctxprog/values vs. the original `ctxnv50.c` for 15 chipset variants; probe, PFIFO, MMU, 2D
+and 3D on a simulator) — 394 checks, and `tmp/g80-test` (code generator).
 
 Host test `tmp/nvdisp-test` (mock MMIO: EVO push/supervisor/I2C EDID slave simulator) — 125 checks pass.
 

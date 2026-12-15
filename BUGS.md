@@ -508,6 +508,11 @@ GPU memory corruption equals physical memory access.
   disables acceleration until gpu-srv restarts. The 2D notifier DMA is the VM ctxdma (*unverified*).
   Cold display start needs a monitor EDID (no DAC load detection). IGP (MCP7x/MCP89) stolen-memory
   PTEs are only covered by the host simulator.
+  3D (2026-12-15): depth draws cost up to four full-surface 2D copies per command buffer (colour and zeta
+  in and out); Z16 depth BOs that clients create stay in software; M2MF copies took a VM fault and are
+  unused; the programmable tier is software only. Code generator items marked UNVERIFIED in
+  `docs/nv-tesla-3d.md` Part S (exit/join flags, quadop operand order, min/max NaN) have only the
+  fixed-function programs as hardware coverage.
 
 ## Design
 

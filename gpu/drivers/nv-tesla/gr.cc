@@ -114,6 +114,9 @@ void gr_poll_errors(Device& d) {
     else if (stat & 0x00200000) d.fail("gr: trap");
     else if (stat & 0x00000010) d.fail("gr: illegal method");
     else d.fail("gr: error interrupt");
+    // nv50_gr_intr: 0x400704 = subchannel 18:16 | method, 0x400708 data, 0x400814 class
+    d.log("gr: status ", stat, " subc/method ", m.rd(0x400704));
+    d.log("gr: data ", m.rd(0x400708), " class ", m.rd(0x400814) & 0xffff);
     m.wr(0x400100, stat);
     m.wr(0x400500, 0x00010001);
 }

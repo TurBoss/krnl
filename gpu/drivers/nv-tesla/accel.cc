@@ -225,6 +225,7 @@ bool accel_init(Device& d) {
 // Without channel recovery, gpu-srv draws in software instead of waiting on the channel for every request.
 void accel_lost(Device& d) {
     d.chan.lost = true;
+    accel3d_lost(d);
     FbDev& b = d.base;
     if (!b.hw_2d_accel) return;
     b.hw_2d_accel = false;

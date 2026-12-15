@@ -1,0 +1,112 @@
+// G80 code generator internal representation: pre-encoded long instructions with virtual register slots
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/vec.h"
+#include "drivers/nv-tesla/cg/g80.h"
+#include "drivers/nv-tesla/cg/g80_cg.h"
+
+namespace fb::nvt::cg {
+
+using gpu::Vec;
+using g80::Insn;
+
+inline constexpr uint32_t kNoV = 0xffffffffu;
+inline constexpr unsigned kSlots = 4;
+inline constexpr uint8_t kSlotPos[kSlots] = {g80::kPosD, g80::kPosA, g80::kPosB, g80::kPosC};
+
+enum class Kind : uint8_t {
+    kNormal,
+    kLabel,  // pseudo, no code; target = label id
+    kBra,    // target = label
+    kJoinAt, // pushes the reconvergence point target (falls through)
+    kPreBrk, // pushes the loop exit target (falls through)
+    kBrk,    // CFG successor = target (loop exit label)
+    kExit,   // nop with the exit flag
+};
+
+struct Ref {
+    uint32_t v = kNoV; // virtual register
+    uint8_t sub = 0;   // component within a register tuple
+};
+
+struct LInst {
+    Insn bits = 0;           // encoding with zero register fields for the slots in use
+    Ref slot[kSlots];        // registers ORed into kSlotPos after allocation
+    uint8_t defs = 0;        // bit per slot that is written
+    Kind kind = Kind::kNormal;
+    bool partial = false;    // writes only some lanes or components: the def also reads the old value
+    uint32_t target = 0;     // label id
+    uint32_t imp_off = 0, imp_n = 0; // implicit uses in Lir::imp (exit keeps FP outputs alive)
+    [[nodiscard]] bool predicated() const { return kind != Kind::kLabel && g80::predicated(bits) && ((bits >> 39) & 0x1f) != 0; }
+};
+
+struct VReg {
+    uint8_t size = 1;      // consecutive registers
+    int8_t fixed = -1;     // precolored register
+    bool nospill = false;  // spill temporaries and tuples
+};
+
+struct Lir {
+    Vec<LInst> code;
+    Vec<VReg> vregs;
+    Vec<uint32_t> imp;
+    uint32_t labels = 0;
+    uint32_t local_bytes = 0; // temp arrays; spill slots are appended by the allocator
+
+    uint32_t vreg(uint8_t size = 1) {
+        VReg r;
+        r.size = size, r.nospill = size > 1;
+        vregs.push(r);
+        return static_cast<uint32_t>(vregs.size() - 1);
+    }
+    uint32_t fixed(uint8_t phys) {
+        VReg r;
+        r.fixed = static_cast<int8_t>(phys), r.nospill = true;
+        vregs.push(r);
+        return static_cast<uint32_t>(vregs.size() - 1);
+    }
+    uint32_t label() { return labels++; }
+    LInst& put(Insn bits, Kind k = Kind::kNormal, uint32_t target = 0) {
+        LInst i;
+        i.bits = bits, i.kind = k, i.target = target;
+        if (!code.push(i)) return sink_ = i; // failed() reports it
+        return code.back();
+    }
+    void place(uint32_t l) { put(0, Kind::kLabel, l); }
+    [[nodiscard]] bool failed() const { return code.failed() || vregs.failed() || imp.failed(); }
+
+private:
+    LInst sink_;
+};
+
+// Heap sort of indices by key (no allocation)
+template <class Key> void sort_idx(uint32_t* a, size_t n, Key key) {
+    auto sift = [&](size_t i, size_t m) {
+        for (;;) {
+            size_t c = 2 * i + 1;
+            if (c >= m) return;
+            if (c + 1 < m && key(a[c]) < key(a[c + 1])) ++c;
+            if (!(key(a[i]) < key(a[c]))) return;
+            const uint32_t t = a[i];
+            a[i] = a[c], a[c] = t, i = c;
+        }
+    };
+    for (size_t i = n / 2; i-- > 0;) sift(i, n);
+    for (size_t m = n; m > 1; --m) {
+        const uint32_t t = a[0];
+        a[0] = a[m - 1], a[m - 1] = t;
+        sift(0, m - 1);
+    }
+}
+
+// isel.cc: IR to LIR, fills the program state
+const char* select(const gpu::shader::Module& m, const G80Options& o, Lir& L, G80Program& p);
+// ra.cc: liveness based linear scan allocation with spilling; returns per vreg registers in phys
+const char* allocate(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys, uint32_t& gprs, uint32_t& spills);
+// emit.cc: final instruction words and the relocation list
+const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, Vec<G80Reloc>& relocs, uint32_t& insns);
+
+} // namespace fb::nvt::cg

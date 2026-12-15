@@ -1461,6 +1461,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->hw_warp1    ? abi::kDrmCapWarp1   : 0u) |
                 (dev->hw_tex16    ? abi::kDrmCapTex16   : 0u) |
                 (dev->hw_stencil  ? abi::kDrmCapStencil : 0u) |
+                (dev->hw_depth24  ? abi::kDrmCapDepth24 : 0u) |
                 ((dev->pipe_draw || gpusrv::g_sw_backend.draw) ? abi::kDrmCapPipe : 0u) |
                 (dev->pipe_draw   ? abi::kDrmCapPipeHw  : 0u);
     const char* dname = dev->name ? dev->name : "none";

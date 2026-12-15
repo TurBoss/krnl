@@ -222,11 +222,16 @@ FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const bool accel = fifo_init(d) && gr_init(d) && chan_init(d) && chan_start(d) && accel_init(d);
     const char* accel_why = d.status;
     if (accel) accel_hook(d);
+    const bool accel3d = accel && accel3d_init(d);
+    if (accel3d) accel3d_hook(d);
+    else if (accel && d.chan.lost) accel_lost(d);
 
     // The firmware framebuffer stays usable without display takeover.
     const bool disp = nv::disp_init(d, *d.chip->disp);
-    if (disp) nv::disp_hook(d);
-    else if (!boot_fb) {
+    if (disp) {
+        nv::disp_hook(d);
+        if (accel3d) accel3d_hook_scanout(d);
+    } else if (!boot_fb) {
         d.log("display: bring-up failed, no boot framebuffer to fall back to: ", ~0ull,
               d.disp && d.disp->why ? d.disp->why : "out of memory");
         return nullptr;
@@ -234,7 +239,7 @@ FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const char* why = d.disp && d.disp->why ? d.disp->why : "display: out of memory";
     static char info[160];
     const char* parts[] = {"ok ", d.chip->name, boot_fb ? "" : " (cold)", !accel ? ", no accel: " : d.sifc_order ? ", 2d, mono" : ", 2d",
-                           accel ? "" : accel_why, disp ? ", display" : ", boot fb: ", disp ? "" : why};
+                           accel ? "" : accel_why, accel3d ? ", 3d" : "", disp ? ", display" : ", boot fb: ", disp ? "" : why};
     size_t n = 0;
     for (const char* p : parts)
         for (; *p && n + 1 < sizeof(info); ++p) info[n++] = *p;

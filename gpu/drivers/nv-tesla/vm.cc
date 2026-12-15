@@ -13,7 +13,7 @@ namespace {
 constexpr uint64_t kPage = 64 * 1024;       // 64 KiB pages: nv50_vmm_desc_16
 constexpr uint64_t kPdeSpan = 512ull << 20; // one PDE per 512 MiB
 constexpr uint64_t kPgtSize = (kPdeSpan / kPage) * 8;
-constexpr uint64_t kGpuPoolMin = 16ull << 20;
+constexpr uint64_t kGpuPoolMin = 48ull << 20; // channel, page tables, 3D colour/depth copies, TLS
 constexpr uint32_t kBarMemSize = 0x20000;
 constexpr uint32_t kBar2Obj = 0x8000, kBar1Obj = 0x8020; // context DMAs inside the BAR instance block
 constexpr uint64_t kBar2Base = 0x0100000000ull;
@@ -23,14 +23,15 @@ void wr64(Device& d, uint64_t vram, uint64_t v) {
     d.vwr32(vram + 4, static_cast<uint32_t>(v >> 32));
 }
 
-// nv50_vmm_valid(): VALID, aperture (0 VRAM, 3 non-coherent system for IGP stolen memory), kind 0 (pitch).
-uint64_t pte(const Device& d, uint64_t vram) {
-    if (d.chip->igp) return (d.stolen + vram) | 3u << 4 | 1;
-    return vram | 1;
+// nv50_vmm_valid(): VALID, aperture (0 VRAM, 3 non-coherent system for IGP stolen memory), storage type 46:40.
+uint64_t pte(const Device& d, uint64_t vram, uint32_t kind) {
+    const uint64_t k = uint64_t{kind & 0x7f} << 40;
+    if (d.chip->igp) return (d.stolen + vram) | k | 3u << 4 | 1;
+    return vram | k | 1;
 }
 
 // One page table per 512 MiB: PDE 0x1 (64 KiB pages, VRAM target) | table address (nv50_vmm_pde).
-bool map_linear(Device& d, gpu::Vec<Mem>& pgts, uint64_t va, uint64_t vram, uint64_t len) {
+bool map_linear(Device& d, gpu::Vec<Mem>& pgts, uint64_t va, uint64_t vram, uint64_t len, uint32_t kind = 0) {
     for (uint64_t off = 0; off < len; off += kPage) {
         const uint64_t v = va + off, idx = v / kPdeSpan;
         while (pgts.size() <= idx && pgts.push(Mem{})) {
@@ -42,7 +43,7 @@ bool map_linear(Device& d, gpu::Vec<Mem>& pgts, uint64_t va, uint64_t vram, uint
             if (!t) return false;
             d.vfill(t);
         }
-        wr64(d, t.vram + ((v % kPdeSpan) / kPage) * 8, pte(d, vram + off));
+        wr64(d, t.vram + ((v % kPdeSpan) / kPage) * 8, pte(d, vram + off, kind));
     }
     return true;
 }
@@ -117,10 +118,13 @@ bool vm_init(Device& d) {
     // nv50_ram_ctor / mcp77_ram_new keep the last MiB (VBIOS, IGP poller page) untouched.
     const uint64_t vram_end = d.vram_size - (1ull << 20) - (d.chip->igp ? 0x1000 : 0);
     const uint64_t cpu_top = d.bar1_size < vram_end ? d.bar1_size : vram_end & ~(kPage - 1);
-    if (cpu_top < kCpuPoolSize + kGpuPoolMin + (16ull << 20)) return d.fail("vm: bar1 window too small");
+    // The GPU pool takes VRAM above BAR1, or the top of BAR1 when all of VRAM is CPU visible.
+    const bool gpu_in_bar1 = vram_end < cpu_top + kGpuPoolMin;
+    if (cpu_top < kCpuPoolSize + (gpu_in_bar1 ? kGpuPoolMin : 0) + (16ull << 20))
+        return d.fail("vm: bar1 window too small");
     const uint64_t cpu_lo = cpu_top - kCpuPoolSize;
     uint64_t gpu_lo = cpu_top, gpu_hi = vram_end;
-    if (gpu_hi < gpu_lo + kGpuPoolMin) gpu_lo = cpu_lo - kGpuPoolMin, gpu_hi = cpu_lo; // all of VRAM is in BAR1
+    if (gpu_in_bar1) gpu_lo = cpu_lo - kGpuPoolMin, gpu_hi = cpu_lo;
     if (!d.cpu_heap.init(cpu_lo, kCpuPoolSize) || !d.gpu_heap.init(gpu_lo, gpu_hi - gpu_lo))
         return d.fail("vm: heap");
     d.vm_end = vram_end;
@@ -146,6 +150,9 @@ bool vm_init(Device& d) {
 
     // Channel VM: all usable VRAM linear at kVmBase; joined into each channel instance block.
     if (!map_linear(d, d.vm->gpu, kVmBase, 0, vram_end)) return d.fail("vm: gpu page tables");
+    if (!map_linear(d, d.vm->gpu, kVmZetaBase, 0, vram_end, kKindZ24S8) ||
+        !map_linear(d, d.vm->gpu, kVmColorBase, 0, vram_end, kKindBlockLinear))
+        return d.fail("vm: block-linear page tables");
 
     // nv50_bar_bar2_init / bar1_init / init. BAR2 (PCI BAR3) is not used and stays disabled.
     d.bar_flush();

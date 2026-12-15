@@ -1229,12 +1229,14 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
             g.double_buf = false;
         }
     }
+    // Hardware without 16-bit depth gets a Z24S8 depth buffer so depth-tested draws stay on the GPU.
+    const bool z24 = (g.caps & abi::kDrmCapDepth24) != 0u;
     abi::DrmReq zgc{};
     zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
-    zgc.flags = abi::kGemFlagVram | abi::kGemFlagDepth;
-    zgc.width = res.width; zgc.height = res.height; zgc.bpp = 16u;
+    zgc.flags = abi::kGemFlagVram | (z24 ? abi::kGemFlagDepth24S8 : abi::kGemFlagDepth);
+    zgc.width = res.width; zgc.height = res.height; zgc.bpp = z24 ? 32u : 16u;
     abi::DrmResp zr{};
-    if (drm_call(zgc, &zr) && zr.handle != 0u) g.z_bo = zr.handle;
+    if (drm_call(zgc, &zr) && zr.handle != 0u) g.z_bo = zr.handle, g.z_is_24s8 = z24;
 
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;

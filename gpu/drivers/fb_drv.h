@@ -38,6 +38,7 @@ struct FbDev {
     bool hw_warp1 = false;
     bool hw_tex16 = false;
     bool hw_stencil = false;
+    bool hw_depth24 = false; // hardware depth buffers are Z24S8 only (kDrmCapDepth24)
     bool hw_cursor = false;
     uint32_t hw_warp_info = 0;
     const char* hw_info = nullptr; // Driver bring-up status reported via /dev/fb0/ctl

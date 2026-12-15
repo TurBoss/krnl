@@ -1,0 +1,1536 @@
+// G80 instruction selection: shader IR to pre-encoded Tesla long instructions on virtual registers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/nv-tesla/cg/lir.h"
+
+namespace fb::nvt::cg {
+namespace {
+
+using gpu::shader::File;
+using gpu::shader::Inst;
+using gpu::shader::Interp;
+using gpu::shader::Io;
+using gpu::shader::kNoRel;
+using gpu::shader::Module;
+using gpu::shader::Op;
+using gpu::shader::op_info;
+using gpu::shader::OpClass;
+using gpu::shader::Sem;
+using gpu::shader::Stage;
+using gpu::shader::swz_comp;
+using gpu::shader::TempArray;
+using gpu::shader::TexTarget;
+using namespace g80;
+
+enum VKind : uint8_t { kVReg, kZero, kImm, kCb };
+
+// Operand: virtual register (tuple component), zero, 32-bit immediate or c[bank][byte offset]
+struct Val {
+    uint8_t k = kZero;
+    uint8_t sub = 0;
+    uint8_t bank = 0;
+    bool neg = false, abs = false; // pending float modifiers
+    uint32_t v = 0;
+};
+
+Val vr(uint32_t v, uint8_t sub = 0) {
+    Val x;
+    x.k = kVReg, x.v = v, x.sub = sub;
+    return x;
+}
+Val imm(uint32_t bits) {
+    Val x;
+    x.k = bits ? kImm : kZero, x.v = bits;
+    return x;
+}
+Val cbv(uint8_t bank, uint32_t off) {
+    Val x;
+    x.k = kCb, x.bank = bank, x.v = off;
+    return x;
+}
+constexpr Val kZ{};
+
+constexpr uint32_t f2u(float f) { return __builtin_bit_cast(uint32_t, f); }
+constexpr uint32_t kMaxCbWord = 0x1fc; // c[] byte offsets usable directly as an ALU operand (7-bit word field)
+
+struct TexInfo {
+    uint8_t nc;
+    bool array, cube, shadow;
+};
+
+TexInfo tex_info(TexTarget t) {
+    switch (t) {
+    case TexTarget::k1D: return {1, false, false, false};
+    case TexTarget::k2D:
+    case TexTarget::kRect: return {2, false, false, false};
+    case TexTarget::k3D: return {3, false, false, false};
+    case TexTarget::kCube: return {3, false, true, false};
+    case TexTarget::k1DArray: return {1, true, false, false};
+    case TexTarget::k2DArray: return {2, true, false, false};
+    case TexTarget::kCubeArray: return {3, true, true, false};
+    case TexTarget::kShadow1D: return {1, false, false, true};
+    case TexTarget::kShadow2D: return {2, false, false, true};
+    case TexTarget::kShadowCube: return {3, false, true, true};
+    case TexTarget::kShadow2DArray: return {2, true, false, true};
+    }
+    return {2, false, false, false};
+}
+
+// Components of source s read by an instruction, before swizzling
+uint8_t logical_read(const Inst& in, int s) {
+    const uint8_t n = op_info(in.op).srcs;
+    if (s >= n || in.src[s].file == File::kNone) return 0;
+    switch (in.op) {
+    case Op::kIf:
+    case Op::kKill: return 1;
+    case Op::kDp2: return 0x3;
+    case Op::kDp3: return 0x7;
+    case Op::kDp4: return 0xf;
+    default: break;
+    }
+    if (op_info(in.op).cls != OpClass::kTex) return in.dst.mask;
+    const TexInfo t = tex_info(in.target);
+    const unsigned crd = t.nc + t.array;
+    switch (in.op) {
+    case Op::kTxs: return 1;
+    case Op::kTxf: return s == 0 ? static_cast<uint8_t>((1u << crd) - 1) : 1;
+    case Op::kTxd: return static_cast<uint8_t>((1u << (s == 0 ? crd + t.shadow : t.nc)) - 1);
+    case Op::kTxb:
+    case Op::kTxl:
+        if (s == 1) return 1;
+        [[fallthrough]];
+    default: return static_cast<uint8_t>(((1u << (crd + t.shadow)) - 1) | (in.op == Op::kTxp ? 8 : 0));
+    }
+}
+
+uint8_t phys_read(const Inst& in, int s) {
+    const uint8_t l = logical_read(in, s);
+    uint8_t m = 0;
+    for (uint8_t c = 0; c < 4; ++c)
+        if (l & (1u << c)) m |= static_cast<uint8_t>(1u << swz_comp(in.src[s].swizzle, c));
+    return m;
+}
+
+uint8_t popcount4(uint8_t m) { return static_cast<uint8_t>((m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) + ((m >> 3) & 1)); }
+
+Cc swap_cc(Cc c) {
+    switch (c) {
+    case kLt: return kGt;
+    case kGt: return kLt;
+    case kLe: return kGe;
+    case kGe: return kLe;
+    case kLtu: return kGtu;
+    case kGtu: return kLtu;
+    case kLeu: return kGeu;
+    case kGeu: return kLeu;
+    default: return c;
+    }
+}
+
+constexpr uint8_t kA1 = 1;   // $a1, loaded right before each indexed access
+constexpr Pred kSetTrue(uint8_t c) { return Pred{kNe, c}; }  // set result != 0
+constexpr Pred kSetFalse(uint8_t c) { return Pred{kEq, c}; } // set result == 0
+
+class Isel {
+public:
+    Isel(const Module& m, const G80Options& o, Lir& L, G80Program& p) : m_(m), o_(o), L_(L), p_(p) {}
+    const char* run();
+
+private:
+    const Module& m_;
+    const G80Options& o_;
+    Lir& L_;
+    G80Program& p_;
+    const char* err_ = nullptr;
+    bool fp_ = false;
+
+    Vec<uint32_t> tv_;       // IR temp component -> vreg
+    Vec<int32_t> tarr_;      // IR temp -> local array index or -1
+    Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
+    Vec<uint32_t> inv_, outv_;
+    Vec<uint8_t> in_read_, out_wr_, out_init_;
+    Vec<uint8_t> join_;      // per IF instruction: reconvergence with joinat / join
+    Vec<uint32_t> out_slot_; // VP: first result slot per output; FP: colour register base or depth register
+    Vec<uint8_t> out_mask_;  // VP: components with result slots
+    uint32_t w_ = kNoV;      // FP perspective multiplier w = 1 / interpolated (1 / w)
+    uint8_t cnext_ = 0;
+
+    struct Cf {
+        Op op;
+        bool join, has_else;
+        uint32_t l_else, l_end, l_head;
+    };
+    Vec<Cf> cf_;
+
+    bool fail(const char* e) {
+        if (!err_) err_ = e;
+        return false;
+    }
+    // $c registers rotate: every use follows its set within a few instructions
+    uint8_t cnew() {
+        const uint8_t c = cnext_;
+        cnext_ = static_cast<uint8_t>((cnext_ + 1) & 3);
+        return c;
+    }
+
+    // --- LIR emission ---
+    static Ref ref(const Val& x) { return x.k == kVReg ? Ref{x.v, x.sub} : Ref{}; }
+    static uint8_t rf(const Val& x) { return x.k == kVReg ? 0 : kRZ; }
+    static Opnd ob(const Val& x) {
+        if (x.k == kCb) return C(x.bank, static_cast<uint8_t>(x.v >> 2));
+        return R(rf(x));
+    }
+    LInst& emit(Insn bits, const Val& d, const Val& a = kZ, const Val& b = kZ, const Val& c = kZ, uint8_t defs = 1) {
+        LInst& i = L_.put(bits);
+        const Val* v[kSlots] = {&d, &a, &b, &c};
+        for (unsigned s = 0; s < kSlots; ++s) i.slot[s] = ref(*v[s]);
+        i.defs = d.k == kVReg ? defs : 0;
+        return i;
+    }
+    LInst& emitp(Insn bits, Pred p, const Val& d, const Val& a = kZ, const Val& b = kZ, const Val& c = kZ) {
+        if ((hi(bits) & 3) == 3) fail("internal: long immediate forms cannot be predicated");
+        return emit(with_pred(bits, p), d, a, b, c);
+    }
+    uint32_t vnew() { return L_.vreg(); }
+
+    // --- operands ---
+    uint32_t temp_vreg(uint32_t t, uint8_t c) {
+        uint32_t& v = tv_[t * 4 + c];
+        if (v == kNoV) v = vnew();
+        return v;
+    }
+    // Plain move of any operand kind into d (no float modifiers)
+    void mov_to(const Val& d, const Val& s, uint8_t lanes = 0xf) {
+        switch (s.k) {
+        case kImm:
+            if (lanes == 0xf) {
+                emit(mov_imm(0, s.v), d);
+                return;
+            }
+            break;
+        case kCb:
+            if (lanes == 0xf) {
+                emit(ld_c(0, s.bank, s.v >> 2), d);
+                return;
+            }
+            break;
+        default: emit(mov(0, rf(s), lanes), d, s); return;
+        }
+        const uint32_t t = vnew();
+        mov_to(vr(t), s);
+        emit(mov(0, 0, lanes), d, vr(t));
+    }
+    // Register (vreg) or zero, float modifiers applied when flt
+    Val reg(Val x, bool flt) {
+        if (flt) x = fmods(x);
+        x.neg = x.abs = false;
+        if (x.k == kVReg || x.k == kZero) return x;
+        const uint32_t t = vnew();
+        mov_to(vr(t), x);
+        return vr(t);
+    }
+    // Value without float modifiers; folds immediates, sign bit logic on registers (bit exact)
+    Val fmods(Val x) {
+        if (!x.neg && !x.abs) return x;
+        if (x.k == kZero || x.k == kImm) {
+            uint32_t b = x.v;
+            if (x.abs) b &= 0x7fffffffu;
+            if (x.neg) b ^= 0x80000000u;
+            return imm(b);
+        }
+        const bool n = x.neg, a = x.abs;
+        x.neg = x.abs = false;
+        if (x.k == kCb) x = reg(x, false);
+        const uint32_t t = vnew();
+        const Logic op = a && n ? kOr : a ? kAnd : kXor;
+        emit(logic_imm(0, op, 0, a && !n ? 0x7fffffffu : 0x80000000u), vr(t), x);
+        return vr(t);
+    }
+    // B / C field operand: register, zero or a directly addressable c[] word
+    Val opnd(Val x, bool flt) {
+        if (flt) x = fmods(x);
+        x.neg = x.abs = false;
+        if (x.k == kCb && x.v <= kMaxCbWord) return x;
+        return reg(x, false);
+    }
+
+    bool in_local(uint32_t t) const { return tarr_[t] >= 0; }
+    // Loads $a1 with (rel + index - first) * 16 and sets $c to the bounds check against len
+    void rel_index(const Val& rv, uint32_t delta, uint32_t len, uint8_t& c) {
+        Val idx = rv;
+        if (delta) {
+            idx = vr(vnew());
+            emit(iadd_imm(0, 0, delta), idx, reg(rv, false));
+        }
+        idx = reg(idx, false);
+        const Val lim = vr(vnew());
+        emit(mov_imm(0, len), lim);
+        c = cnew();
+        emit(discard_dst(cwrite(iset(0, kLt, rf(idx), R(0), false), c)), kZ, idx, lim, kZ, 0);
+        emit(shl_a(kA1, 0, 4), kZ, idx, kZ, kZ, 0);
+    }
+    Val read_temp(uint32_t t, uint8_t c) {
+        if (in_local(t)) {
+            const uint32_t d = vnew();
+            emit(ld_l(0, local_off(t, c, false)), vr(d));
+            return vr(d);
+        }
+        return vr(temp_vreg(t, c));
+    }
+    uint32_t local_off(uint32_t index, uint8_t c, bool rel) const {
+        const int32_t ai = tarr_[index];
+        const TempArray& a = m_.arrays[static_cast<uint32_t>(ai)];
+        return abase_[static_cast<uint32_t>(ai)] + (rel ? 0 : (index - a.first) * 16) + c * 4u;
+    }
+    void rel_local(uint32_t index, uint32_t rel, uint8_t rel_comp, uint8_t& c) {
+        const TempArray& a = m_.arrays[static_cast<uint32_t>(tarr_[index])];
+        rel_index(read_temp(rel, rel_comp), index - a.first, a.len, c);
+    }
+    uint32_t cbuf_vec4s(uint16_t binding) const {
+        for (const auto& cb : m_.cbufs)
+            if (cb.binding == binding) return cb.vec4s;
+        return 0;
+    }
+
+    Val src(const Inst& in, int s, uint8_t lc) {
+        const auto& x = in.src[s];
+        const uint8_t c = swz_comp(x.swizzle, lc);
+        Val v;
+        switch (x.file) {
+        case File::kTemp:
+            if (in_local(x.index)) {
+                const uint32_t d = vnew();
+                if (x.rel != kNoRel) {
+                    uint8_t cc;
+                    rel_local(x.index, x.rel, x.rel_comp, cc);
+                    emit(mov(0, kRZ), vr(d));
+                    emitp(ld_l(0, local_off(x.index, c, true), kA1), kSetTrue(cc), vr(d));
+                } else {
+                    emit(ld_l(0, local_off(x.index, c, false)), vr(d));
+                }
+                v = vr(d);
+            } else {
+                v = vr(temp_vreg(x.index, c));
+            }
+            break;
+        case File::kInput:
+            if (inv_[x.index * 4 + c] != kNoV) v = vr(inv_[x.index * 4 + c]);
+            break;
+        case File::kOutput: v = vr(outv_[x.index * 4 + c]); break;
+        case File::kImm: v = imm(m_.imm[x.index * 4 + c]); break;
+        case File::kConst: {
+            const uint8_t bank = static_cast<uint8_t>(x.buf + 1);
+            p_.cbuf_mask |= 1u << bank;
+            if (x.rel == kNoRel) {
+                v = cbv(bank, x.index * 16 + c * 4u);
+            } else {
+                uint8_t cc;
+                const uint32_t d = vnew();
+                rel_index(read_temp(x.rel, x.rel_comp), x.index, cbuf_vec4s(x.buf), cc);
+                emit(mov(0, kRZ), vr(d));
+                emitp(ld_c(0, bank, c, kA1), kSetTrue(cc), vr(d));
+                v = vr(d);
+            }
+            break;
+        }
+        default: break;
+        }
+        v.neg = x.neg, v.abs = x.abs;
+        return v;
+    }
+
+    // --- destinations ---
+    bool aliases(const Inst& in) const {
+        const auto& d = in.dst;
+        if (d.file != File::kTemp && d.file != File::kOutput) return false;
+        for (const auto& s : in.src) {
+            if (d.file == File::kTemp && s.rel != kNoRel &&
+                (s.rel == d.index || (in_local(s.rel) && in_local(d.index) && tarr_[s.rel] == tarr_[d.index])))
+                return true;
+            if (s.file != d.file) continue;
+            if (d.file == File::kOutput) {
+                if (s.index == d.index) return true;
+            } else if (s.index == d.index || (in_local(s.index) && in_local(d.index) && tarr_[s.index] == tarr_[d.index])) {
+                return true;
+            }
+        }
+        return false;
+    }
+    uint32_t res_vreg(const Inst& in, uint8_t c, bool alias) {
+        const auto& d = in.dst;
+        if (!alias && d.rel == kNoRel) {
+            if (d.file == File::kTemp && !in_local(d.index)) return temp_vreg(d.index, c);
+            if (d.file == File::kOutput) return outv_[d.index * 4 + c];
+        }
+        return vnew();
+    }
+    void commit(const Inst& in, uint8_t c, uint32_t r) {
+        const auto& d = in.dst;
+        if (d.file == File::kOutput) {
+            if (outv_[d.index * 4 + c] != r) emit(mov(0, 0), vr(outv_[d.index * 4 + c]), vr(r));
+            return;
+        }
+        if (!in_local(d.index)) {
+            const uint32_t t = temp_vreg(d.index, c);
+            if (t != r) emit(mov(0, 0), vr(t), vr(r));
+            return;
+        }
+        if (d.rel != kNoRel) {
+            uint8_t cc;
+            rel_local(d.index, d.rel, d.rel_comp, cc);
+            emit(with_pred(st_l(local_off(d.index, c, true), 0, kA1), kSetTrue(cc)), vr(r), kZ, kZ, kZ, 0);
+        } else {
+            emit(st_l(local_off(d.index, c, false), 0), vr(r), kZ, kZ, kZ, 0);
+        }
+    }
+    // Clamp to [0, 1] with NaN -> 0: cvt.sat keeps NaN (envydis g80.c notes), max with 0 drops it
+    void sat_to(uint32_t d, const Val& t) {
+        const Val x = reg(t, true);
+        const uint32_t s = vnew();
+        emit(cvt(0, rf(x), kF32F32, kRn, false, false, true), vr(s), x);
+        emit(fminmax(0, 0, R(kRZ), true, FMods{}), vr(d), vr(s));
+    }
+
+    // --- operation lowering, each computes one component into register d ---
+    void op_mov(uint32_t d, Val a, bool sat) {
+        a = fmods(a);
+        if (sat) {
+            sat_to(d, a);
+            return;
+        }
+        mov_to(vr(d), a);
+    }
+    void op_fadd(uint32_t d, Val a, Val b, bool sat) {
+        if (a.k != kVReg && b.k == kVReg) {
+            const Val t = a;
+            a = b, b = t;
+        }
+        if (a.abs) a = fmods(a);
+        if (a.k != kVReg && a.k != kZero) a = reg(a, true);
+        if (b.abs || b.k == kImm) b = fmods(b);
+        const uint32_t t = sat ? vnew() : d;
+        if (b.k == kImm) emit(fadd_imm(0, rf(a), b.v, a.neg, false), vr(t), a);
+        else {
+            const bool nb = b.neg;
+            b = opnd(b, false);
+            emit(fadd(0, rf(a), ob(b), a.neg, nb), vr(t), a, kZ, b);
+        }
+        if (sat) sat_to(d, vr(t));
+    }
+    void op_fmul(uint32_t d, Val a, Val b, bool sat) {
+        if (a.k != kVReg && b.k == kVReg) {
+            const Val t = a;
+            a = b, b = t;
+        }
+        if (a.abs) a = fmods(a);
+        if (a.k != kVReg && a.k != kZero) a = reg(a, true);
+        if (b.abs || b.k == kImm) b = fmods(b);
+        const uint32_t t = sat ? vnew() : d; // no fmul saturation before G200 (s36satg200, F_SM12)
+        if (b.k == kImm) emit(fmul_imm(0, rf(a), b.v, a.neg), vr(t), a);
+        else {
+            const bool neg = a.neg != b.neg;
+            b = opnd(b, false);
+            emit(fmul(0, rf(a), ob(b), neg), vr(t), a, b);
+        }
+        if (sat) sat_to(d, vr(t));
+    }
+    void op_fmad(uint32_t d, Val a, Val b, Val c, bool sat) {
+        if (a.k != kVReg && b.k == kVReg) {
+            const Val t = a;
+            a = b, b = t;
+        }
+        if (a.abs) a = fmods(a);
+        if (a.k != kVReg && a.k != kZero) a = reg(a, true);
+        if (b.abs) b = fmods(b);
+        if (c.abs) c = fmods(c);
+        const bool nmul = a.neg != b.neg, nadd = c.neg;
+        b.neg = c.neg = false;
+        b = opnd(b, false);
+        if (c.k == kCb && b.k == kCb) c = reg(c, false);
+        c = opnd(c, false);
+        const uint32_t t = sat ? vnew() : d;
+        emit(fmad(0, rf(a), ob(b), ob(c), nmul, nadd), vr(t), a, b, c);
+        if (sat) sat_to(d, vr(t));
+    }
+    void op_fminmax(uint32_t d, Val a, Val b, bool max, bool sat) {
+        if (a.k != kVReg && b.k == kVReg) {
+            const Val t = a;
+            a = b, b = t;
+        }
+        if (a.k != kVReg && a.k != kZero) a = reg(a, true);
+        if (b.k == kImm) b = fmods(b);
+        const FMods m{a.neg, a.abs, b.neg, b.abs};
+        b.neg = b.abs = false;
+        b = opnd(b, false);
+        const uint32_t t = sat ? vnew() : d;
+        emit(fminmax(0, rf(a), ob(b), max, m), vr(t), a, b);
+        if (sat) sat_to(d, vr(t));
+    }
+    void op_sfu(uint32_t d, Sfu f, Val a, bool sat) {
+        bool n = a.neg, ab = a.abs;
+        if (a.k != kVReg) a = reg(fmods(a), false), n = ab = false;
+        a.neg = a.abs = false;
+        const uint32_t t = sat ? vnew() : d;
+        emit(sfu(0, rf(a), f, n, ab), vr(t), a);
+        if (sat) sat_to(d, vr(t));
+    }
+    // Pre-op (presin / preex2) takes the modifiers, then the SFU op
+    void op_pre_sfu(uint32_t d, Sfu f, Val a, bool sat) {
+        a = reg(fmods(a), false);
+        const uint32_t p = vnew();
+        emit(preop(0, rf(a), f == kEx2), vr(p), a);
+        op_sfu(d, f, vr(p), sat);
+    }
+    // Float compare to a 0 / ~0 register
+    void op_fset(uint32_t d, Cc cc, Val a, Val b) {
+        if (a.k != kVReg && b.k == kVReg) {
+            const Val t = a;
+            a = b, b = t;
+            cc = swap_cc(cc);
+        }
+        if (a.k != kVReg && a.k != kZero) a = reg(a, true);
+        if (b.k == kImm) b = fmods(b);
+        const FMods m{a.neg, a.abs, b.neg, b.abs};
+        b.neg = b.abs = false;
+        b = opnd(b, false);
+        emit(fset(0, cc, rf(a), ob(b), m), vr(d), a, b);
+    }
+    void op_iset(const Val& dst, Cc cc, Val a, Val b, bool sgn, int cw = -1) {
+        a.neg = a.abs = b.neg = b.abs = false;
+        if (a.k != kVReg && b.k == kVReg) {
+            const Val t = a;
+            a = b, b = t;
+            cc = swap_cc(cc);
+        }
+        if (a.k != kVReg && a.k != kZero) a = reg(a, false);
+        b = opnd(b, false);
+        Insn i = iset(0, cc, rf(a), ob(b), sgn);
+        if (cw >= 0) i = cwrite(i, static_cast<uint8_t>(cw));
+        if (dst.k != kVReg) i = discard_dst(i);
+        emit(i, dst, a, b);
+    }
+    // $c = (x != 0) as an integer test
+    uint8_t cond_ne0(Val x) {
+        x.neg = x.abs = false;
+        const uint8_t c = cnew();
+        op_iset(kZ, kNe, x, kZ, false, c);
+        return c;
+    }
+    void op_iadd(uint32_t d, Val a, Val b, bool sub) {
+        a.neg = a.abs = b.neg = b.abs = false;
+        if (!sub && a.k != kVReg && b.k == kVReg) {
+            const Val t = a;
+            a = b, b = t;
+        }
+        if (b.k == kImm && sub) b = imm(0u - b.v), sub = false;
+        if (a.k == kImm && !sub && b.k == kZero) {
+            emit(mov_imm(0, a.v), vr(d));
+            return;
+        }
+        if (a.k != kVReg && a.k != kZero) a = reg(a, false);
+        if (b.k == kImm) emit(iadd_imm(0, rf(a), b.v), vr(d), a);
+        else {
+            b = opnd(b, false);
+            emit(iadd(0, rf(a), ob(b), false, sub), vr(d), a, kZ, b);
+        }
+    }
+    template <class E> void op_bin(uint32_t d, Val a, Val b, bool commutative, E enc) {
+        a.neg = a.abs = b.neg = b.abs = false;
+        if (commutative && a.k != kVReg && b.k == kVReg) {
+            const Val t = a;
+            a = b, b = t;
+        }
+        if (a.k != kVReg && a.k != kZero) a = reg(a, false);
+        b = opnd(b, false);
+        emit(enc(rf(a), ob(b)), vr(d), a, b);
+    }
+    void op_logic(uint32_t d, Logic op, Val a, Val b) {
+        a.neg = a.abs = b.neg = b.abs = false;
+        if (a.k != kVReg && b.k == kVReg) {
+            const Val t = a;
+            a = b, b = t;
+        }
+        if (a.k != kVReg && a.k != kZero) a = reg(a, false);
+        if (b.k == kImm) {
+            emit(logic_imm(0, op, rf(a), b.v), vr(d), a);
+            return;
+        }
+        op_bin(d, a, b, false, [op](uint8_t x, Opnd y) { return logic(0, op, x, y); });
+    }
+    void op_imul(uint32_t d, Val a, Val b);
+    void op_idiv(uint32_t d, Val a, Val b, bool sgn, bool mod);
+    void op_f2i(uint32_t d, Val a, bool sgn);
+
+    void alu(const Inst& in);
+    void tex(const Inst& in);
+    void entry();
+    void exit_seq();
+    bool prepass();
+    bool assign_fp_outputs();
+    void flow(const Inst& in, size_t idx);
+};
+
+bool Isel::prepass() {
+    if (!tv_.resize(m_.temps * 4ull) || !tarr_.resize(m_.temps) || !abase_.resize(m_.arrays.size()) ||
+        !inv_.resize(m_.inputs.size() * 4) || !outv_.resize(m_.outputs.size() * 4) ||
+        !in_read_.resize(m_.inputs.size()) || !out_wr_.resize(m_.outputs.size()) || !out_init_.resize(m_.outputs.size()) ||
+        !join_.resize(m_.code.size()) || !out_slot_.resize(m_.outputs.size()) || !out_mask_.resize(m_.outputs.size()))
+        return fail("out of memory");
+    for (uint32_t& v : tv_) v = kNoV;
+    for (int32_t& a : tarr_) a = -1;
+    for (uint32_t& v : inv_) v = kNoV;
+    for (uint32_t& v : outv_) v = vnew();
+    for (uint32_t& b : abase_) b = kNoV;
+
+    // Arrays accessed with a relative index live in l[]
+    auto mark = [&](uint32_t index) {
+        for (uint32_t a = 0; a < m_.arrays.size(); ++a)
+            if (index >= m_.arrays[a].first && index - m_.arrays[a].first < m_.arrays[a].len && abase_[a] == kNoV) {
+                abase_[a] = L_.local_bytes;
+                L_.local_bytes += m_.arrays[a].len * 16;
+            }
+    };
+    for (const Inst& in : m_.code) {
+        if (in.dst.file == File::kTemp && in.dst.rel != kNoRel) mark(in.dst.index);
+        for (const auto& s : in.src)
+            if (s.file == File::kTemp && s.rel != kNoRel) mark(s.index);
+    }
+    if (L_.local_bytes > 0x10000) return fail("temp arrays exceed the 64 KiB l[] window");
+    for (uint32_t a = 0; a < m_.arrays.size(); ++a)
+        if (abase_[a] != kNoV)
+            for (uint32_t t = m_.arrays[a].first; t < m_.arrays[a].first + m_.arrays[a].len; ++t)
+                tarr_[t] = static_cast<int32_t>(a);
+
+    // Usage masks, operand ranges and refused features
+    for (const Inst& in : m_.code) {
+        for (int s = 0; s < 3; ++s) {
+            const auto& x = in.src[s];
+            if (x.file == File::kInput) in_read_[x.index] |= phys_read(in, s);
+            if (x.file == File::kConst && (x.buf >= 15 || x.index >= 0x1000))
+                return fail("constant buffer binding >= 15 or offset >= 64 KiB (G80 has c[0..15], c[0] is the driver's)");
+        }
+        if (in.dst.file == File::kOutput) out_wr_[in.dst.index] |= in.dst.mask;
+        if (in.op == Op::kKill) p_.kills = true;
+        if (op_info(in.op).cls == OpClass::kTex) {
+            const TexInfo t = tex_info(in.target);
+            if (in.unit >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
+            if (in.target == TexTarget::kCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
+            if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");
+            if ((in.op == Op::kTxb || in.op == Op::kTxl) && t.nc + t.array + t.shadow + 1 > 4)
+                return fail("texture lookup needs more than 4 arguments (shadow cube / shadow 2D array with lod or bias)");
+            if (!fp_ && (in.op == Op::kTxb || in.op == Op::kTxd))
+                return fail("vertex stage texture bias / explicit derivatives are not supported on G80");
+            p_.tex_mask |= 1u << in.unit;
+        }
+    }
+
+    // Outputs needing a zero start value: not definitely written at top level before control flow / reads
+    {
+        Vec<uint8_t> seen;
+        if (!seen.resize(m_.outputs.size())) return fail("out of memory");
+        bool straight = true;
+        for (const Inst& in : m_.code) {
+            const OpClass cls = op_info(in.op).cls;
+            for (const auto& s : in.src)
+                if (s.file == File::kOutput) out_init_[s.index] |= static_cast<uint8_t>(0xf & ~seen[s.index]);
+            if (cls == OpClass::kCtl && in.op != Op::kNop) straight = false;
+            if (in.dst.file == File::kOutput) {
+                if (!straight || in.dst.rel != kNoRel) out_init_[in.dst.index] |= static_cast<uint8_t>(in.dst.mask & ~seen[in.dst.index]);
+                seen[in.dst.index] |= in.dst.mask;
+            }
+        }
+    }
+
+    // Control flow: joinat / join only where both arms reach the merge point (nv50_ir_from_nir visit(nir_if)),
+    // if depth <= 6
+    struct Open {
+        size_t at, els;
+        uint32_t depth;
+    };
+    Vec<Open> st;
+    auto terminated = [&](size_t from, size_t to) { // (from, to) exclusive
+        for (size_t i = to; i-- > from + 1;) {
+            if (m_.code[i].op == Op::kNop) continue;
+            const Op o = m_.code[i].op;
+            return o == Op::kBreak || o == Op::kCont || o == Op::kRet;
+        }
+        return false;
+    };
+    uint32_t if_depth = 0;
+    for (size_t i = 0; i < m_.code.size(); ++i) {
+        switch (m_.code[i].op) {
+        case Op::kIf: st.push({i, 0, ++if_depth}); break;
+        case Op::kLoop: st.push({i, 0, 0}); break;
+        case Op::kElse: st.back().els = i; break;
+        case Op::kEndIf: {
+            const Open o = st.back();
+            st.pop(), --if_depth;
+            const size_t then_end = o.els ? o.els : i;
+            join_[o.at] = !terminated(o.at, then_end) && !(o.els && terminated(o.els, i)) && o.depth <= 6;
+            break;
+        }
+        case Op::kEndLoop: st.pop(); break;
+        default: break;
+        }
+    }
+    if (st.failed()) return fail("out of memory");
+    return fp_ ? assign_fp_outputs() : true;
+}
+
+// FP results: colour n in $r(4n + c), depth after the last colour block (nv50_fragprog_assign_slots)
+bool Isel::assign_fp_outputs() {
+    uint32_t count = 0, ncol = 0;
+    for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+        const Io& io = m_.outputs[o];
+        if (io.sem == Sem::kColor) {
+            if (io.index >= 8) return fail("colour output index >= 8");
+            out_slot_[o] = 4u * io.index;
+            if (4u * io.index + 4 > count) count = 4u * io.index + 4;
+            if (out_wr_[o]) p_.color_mask |= static_cast<uint8_t>(1u << io.index), ++ncol;
+        } else if (io.sem != Sem::kDepth) {
+            return fail("unsupported fragment output semantic");
+        }
+    }
+    if (o_.color0_broadcast && o_.targets > 1) {
+        if (o_.targets > 8) return fail("color0_broadcast targets > 8");
+        if (4 * o_.targets > count) count = 4 * o_.targets;
+        for (uint32_t o = 0; o < m_.outputs.size(); ++o)
+            if (m_.outputs[o].sem == Sem::kColor && m_.outputs[o].index == 0 && out_wr_[o])
+                p_.color_mask |= static_cast<uint8_t>((1u << o_.targets) - 1), ncol = o_.targets;
+    }
+    for (uint32_t o = 0; o < m_.outputs.size(); ++o)
+        if (m_.outputs[o].sem == Sem::kDepth) {
+            out_slot_[o] = count++;
+            p_.writes_depth = (out_wr_[o] & 1) != 0;
+        }
+    if (!count) count = 4;
+    p_.result_count = count;
+    if (ncol > 1) p_.fp_control |= 0x1; // MULTIPLE_RESULTS
+    if (p_.writes_depth) p_.fp_control |= 0x100, p_.fp_ctrl_196c = 0x11;
+    if (p_.kills) p_.fp_control |= 0x100000; // USES_KIL
+    return true;
+}
+
+void Isel::entry() {
+    if (!fp_) {
+        // Attribute components numbered consecutively in location order, then vertex id, instance id
+        uint8_t loc_mask[16] = {}; // VP_ATTR_EN(0..1): 16 locations
+        uint32_t loc_input[16] = {}, seen = 0;
+        for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+            const Io& io = m_.inputs[i];
+            if (io.sem == Sem::kGeneric) {
+                if (io.index >= 16) {
+                    fail("vertex attribute location >= 16");
+                    return;
+                }
+                if (seen & (1u << io.index)) {
+                    fail("vertex attribute location declared twice");
+                    return;
+                }
+                seen |= 1u << io.index;
+                loc_mask[io.index] = in_read_[i];
+                loc_input[io.index] = i;
+                if (in_read_[i]) p_.attr_en[io.index / 8] |= uint32_t{in_read_[i]} << (4 * (io.index % 8));
+            } else if (io.sem != Sem::kVertexId && io.sem != Sem::kInstanceId) {
+                fail("unsupported vertex input semantic");
+                return;
+            }
+        }
+        uint32_t slot = 0;
+        for (uint32_t l = 0; l < 16; ++l) {
+            if (!loc_mask[l]) continue;
+            const uint32_t i = loc_input[l];
+            for (uint8_t c = 0; c < 4; ++c)
+                if (loc_mask[l] & (1u << c)) {
+                    const uint32_t v = inv_[i * 4 + c] = vnew();
+                    emit(ld_a(0, slot++), vr(v));
+                }
+        }
+        const Sem sys[2] = {Sem::kVertexId, Sem::kInstanceId};
+        for (const Sem sem : sys)
+            for (uint32_t i = 0; i < m_.inputs.size(); ++i)
+                if (m_.inputs[i].sem == sem && (in_read_[i] & 1)) {
+                    const uint32_t v = inv_[i * 4] = vnew();
+                    emit(ld_a(0, slot++), vr(v));
+                    if (sem == Sem::kVertexId) p_.vertex_id = true, p_.builtin_en |= 0x1 | 0x1000; // VERTEX_ID | DRAW_ARRAYS_ADD_START
+                    else p_.instance_id = true, p_.builtin_en |= 0x10;
+                    break;
+                }
+        if (!p_.attr_en[0] && !p_.attr_en[1] && !p_.builtin_en) p_.attr_en[0] = 0xf; // hw needs one enabled input
+        if (slot > 0x80) fail("vertex inputs exceed the a[] space");
+        return;
+    }
+
+    // FP: position components first (w always), then non-flat and flat varyings in module order
+    uint8_t pos_mask = 0x8;
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i)
+        if (m_.inputs[i].sem == Sem::kFragCoord) pos_mask |= in_read_[i];
+    uint32_t nslot = 0, pos_slot[4] = {};
+    for (uint8_t c = 0; c < 4; ++c)
+        if (pos_mask & (1u << c)) pos_slot[c] = nslot++;
+    const uint32_t npos = nslot;
+    auto is_flat = [&](const Io& io) { return io.interp == Interp::kFlat || (o_.flatshade && io.sem == Sem::kColor); };
+    auto varying = [&](const Io& io) {
+        switch (io.sem) {
+        case Sem::kGeneric:
+        case Sem::kColor:
+        case Sem::kTexCoord:
+        case Sem::kFog:
+        case Sem::kPointCoord: return true;
+        default: return false;
+        }
+    };
+    Vec<uint32_t> slot_of;
+    if (!slot_of.resize(m_.inputs.size())) {
+        fail("out of memory");
+        return;
+    }
+    uint32_t nflat = 0;
+    for (int pass = 0; pass < 2; ++pass)
+        for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+            const Io& io = m_.inputs[i];
+            if (io.sem == Sem::kFragCoord || io.sem == Sem::kFrontFace) continue;
+            if (!varying(io)) {
+                fail("unsupported fragment input semantic");
+                return;
+            }
+            uint8_t rd = in_read_[i];
+            if (io.sem == Sem::kFog) rd &= 1;
+            if (io.sem == Sem::kPointCoord) rd &= 3;
+            if (!rd || is_flat(io) != (pass == 1)) continue;
+            G80Io g;
+            g.slot = static_cast<uint8_t>(nslot), g.mask = rd, g.flat = is_flat(io);
+            g.linear = io.interp == Interp::kNoPerspective || io.sem == Sem::kPointCoord;
+            g.ir_index = i;
+            p_.inputs.push(g);
+            slot_of[i] = nslot;
+            nslot += popcount4(rd);
+            if (pass == 1) nflat += popcount4(rd);
+        }
+    if (nslot > 0x7f) {
+        fail("fragment inputs exceed the interpolant space");
+        return;
+    }
+    const uint32_t nintp = nslot - npos;
+    p_.interp_ctrl = uint32_t{pos_mask} << 24 | (nintp - nflat) << 16 | nintp;
+
+    bool persp = false;
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const Io& io = m_.inputs[i];
+        persp |= in_read_[i] && varying(io) && !is_flat(io) && io.interp != Interp::kNoPerspective && io.sem != Sem::kPointCoord;
+    }
+    if (persp) {
+        w_ = vnew();
+        emit(interp(0, pos_slot[3] * 4, kLinear, false), vr(w_));
+        emit(sfu(0, 0, kRcp), vr(w_), vr(w_));
+    }
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const Io& io = m_.inputs[i];
+        const uint8_t rd = in_read_[i];
+        if (!rd) continue;
+        if (io.sem == Sem::kFrontFace) { // ~0 front facing, 0 back (as Mesa's SV_FACE)
+            if (rd & 1) emit(interp(0, 0x3fc, kFlat, false), vr(inv_[i * 4] = vnew()));
+            continue;
+        }
+        const bool pos = io.sem == Sem::kFragCoord;
+        uint8_t gm = pos ? rd : 0;
+        for (const G80Io& g : p_.inputs)
+            if (g.ir_index == i) gm = g.mask;
+        uint32_t k = 0;
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(gm & (1u << c))) continue;
+            const uint32_t s = pos ? pos_slot[c] : slot_of[i] + k++;
+            g80::Interp mode = kPerspective;
+            if (pos || io.interp == Interp::kNoPerspective || io.sem == Sem::kPointCoord) mode = kLinear;
+            if (!pos && is_flat(io)) mode = kFlat;
+            const uint32_t v = inv_[i * 4 + c] = vnew();
+            emit(interp(0, s * 4, mode, io.centroid), vr(v), mode == kPerspective ? vr(w_) : kZ);
+            // y origin transform from the driver constants c0[0x10] / c0[0x18]
+            if (c == 1 && (pos || io.sem == Sem::kPointCoord)) {
+                const uint32_t off = pos ? 0x10 : 0x18;
+                const uint32_t kk = vnew(), y = vnew();
+                emit(ld_c(0, 0, (off + 4) >> 2), vr(kk));
+                emit(fmad(0, 0, C(0, static_cast<uint8_t>(off >> 2)), R(0), false, false), vr(y), vr(v), kZ, vr(kk));
+                inv_[i * 4 + c] = y;
+                p_.cbuf_mask |= 1;
+            }
+        }
+    }
+}
+
+void Isel::exit_seq() {
+    if (!fp_) {
+        for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+            const uint32_t base = out_slot_[o];
+            for (uint8_t c = 0; c < 4; ++c)
+                if (out_mask_[o] & (1u << c)) {
+                    uint32_t s = base;
+                    for (uint8_t j = 0; j < c; ++j) s += (out_mask_[o] >> j) & 1;
+                    if (out_wr_[o] & (1u << c)) emit(st_o(s, 0), kZ, kZ, kZ, vr(outv_[o * 4 + c]), 0);
+                    else emit(st_o(s, kRZ), kZ);
+                }
+        }
+        L_.put(set_exit(nop()), Kind::kExit);
+        return;
+    }
+    // FP: results in their registers, kept alive by the exit
+    const uint32_t off = static_cast<uint32_t>(L_.imp.size());
+    auto out_reg = [&](uint32_t phys, const Val& v) {
+        const uint32_t f = L_.fixed(static_cast<uint8_t>(phys));
+        emit(mov(0, rf(v)), vr(f), v);
+        L_.imp.push(f);
+    };
+    for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+        const Io& io = m_.outputs[o];
+        if (io.sem == Sem::kDepth) {
+            if (out_wr_[o] & 1) out_reg(out_slot_[o], vr(outv_[o * 4]));
+            continue;
+        }
+        const bool bcast = o_.color0_broadcast && io.index == 0;
+        const uint32_t ntarg = bcast && o_.targets > 1 ? o_.targets : 1;
+        for (uint32_t t = 0; t < ntarg; ++t)
+            for (uint8_t c = 0; c < 4; ++c)
+                if (out_wr_[o] & (1u << c)) {
+                    if (t && m_.outputs.size() > 1) { // an explicit output of that render target wins
+                        bool own = false;
+                        for (const Io& x : m_.outputs) own |= x.sem == Sem::kColor && x.index == t;
+                        if (own) continue;
+                    }
+                    out_reg(out_slot_[o] + 4 * t + c, vr(outv_[o * 4 + c]));
+                }
+    }
+    LInst& x = L_.put(set_exit(nop()), Kind::kExit);
+    x.imp_off = off, x.imp_n = static_cast<uint32_t>(L_.imp.size()) - off;
+}
+
+// lo32(a * b) from 24-bit products: a0 b0 + ((a1 b0 + a0 b1) << 24), a1 / b1 the top bytes
+void Isel::op_imul(uint32_t d, Val a, Val b) {
+    a = reg(a, false), b = reg(b, false);
+    const Val a1 = vr(vnew()), b1 = vr(vnew()), t = vr(vnew());
+    emit(shift_imm(0, rf(a), 24, true, false), a1, a);
+    emit(shift_imm(0, rf(b), 24, true, false), b1, b);
+    emit(imad24(0, rf(a), R(rf(b1)), R(kRZ)), t, a, b1);
+    emit(imad24(0, rf(a1), R(rf(b)), R(0)), t, a1, b, t);
+    emit(shift_imm(0, 0, 24, false, false), t, t);
+    emit(imad24(0, rf(a), R(rf(b)), R(0)), vr(d), a, b, t);
+}
+
+// Unsigned division from an f32 reciprocal underestimate plus remainder refinement (as Mesa
+// NV50LegalizeSSA::handleDIV), two final corrections; signed via magnitudes, x / 0 = x % 0 = 0
+void Isel::op_idiv(uint32_t d, Val a, Val b, bool sgn, bool mod) {
+    a = reg(a, false), b = reg(b, false);
+    Val n = a, dv = b;
+    if (sgn) { // |x| = max(x, -x): exact for INT_MIN as an unsigned magnitude
+        n = vr(vnew()), dv = vr(vnew());
+        const Val na = vr(vnew()), nb = vr(vnew());
+        emit(iadd(0, kRZ, R(rf(a)), false, true), na, kZ, kZ, a);
+        emit(iminmax(0, rf(a), R(0), true, true), n, a, na);
+        emit(iadd(0, kRZ, R(rf(b)), false, true), nb, kZ, kZ, b);
+        emit(iminmax(0, rf(b), R(0), true, true), dv, b, nb);
+    }
+    const Val af = vr(vnew()), bf = vr(vnew()), q = vr(vnew()), t = vr(vnew()), r = vr(vnew()), rf_ = vr(vnew());
+    emit(cvt(0, rf(n), kF32U32, kRn), af, n);
+    emit(cvt(0, rf(dv), kF32U32, kRn), bf, dv);
+    emit(sfu(0, 0, kRcp), bf, bf);
+    emit(iadd_imm(0, 0, 0u - 2u), bf, bf); // two ulp below: an underestimate
+    emit(fmul(0, 0, R(0), false, true), t, af, bf);
+    emit(cvt(0, 0, kU32F32, kRz), q, t);
+    op_imul(t.v, q, dv);
+    emit(iadd(0, rf(n), R(0), false, true), r, n, kZ, t);
+    emit(cvt(0, 0, kF32U32, kRn), rf_, r);
+    emit(fmul(0, 0, R(0), false, true), rf_, rf_, bf);
+    emit(cvt(0, 0, kU32F32, kRz), rf_, rf_);
+    emit(iadd(0, 0, R(0)), q, q, kZ, rf_);
+    op_imul(t.v, q, dv);
+    emit(iadd(0, rf(n), R(0), false, true), r, n, kZ, t);
+    const Val one = vr(vnew());
+    if (!mod) emit(mov_imm(0, 1), one);
+    for (int k = 0; k < 2; ++k) {
+        const uint8_t c = cnew();
+        emit(discard_dst(cwrite(iset(0, kGe, 0, R(0), false), c)), kZ, r, dv, kZ, 0);
+        if (!mod) emitp(iadd(0, 0, R(0)), kSetTrue(c), q, q, kZ, one);
+        emitp(iadd(0, 0, R(0), false, true), kSetTrue(c), r, r, kZ, dv);
+    }
+    const Val res = mod ? r : q;
+    if (sgn) { // quotient sign: a ^ b, remainder sign: a
+        Val sv = a;
+        if (!mod) {
+            sv = vr(vnew());
+            emit(logic(0, kXor, 0, R(0)), sv, a, b);
+        }
+        const uint8_t c = cnew();
+        emit(discard_dst(cwrite(iset(0, kLt, 0, R(kRZ), true), c)), kZ, sv, kZ, kZ, 0);
+        mov_to(vr(d), res);
+        emitp(iadd(0, kRZ, R(0), false, true), kSetTrue(c), vr(d), kZ, kZ, vr(d));
+    } else {
+        mov_to(vr(d), res);
+    }
+    const uint8_t z = cnew();
+    emit(discard_dst(cwrite(iset(0, kEq, 0, R(kRZ), false), z)), kZ, dv, kZ, kZ, 0);
+    emitp(mov(0, kRZ), kSetTrue(z), vr(d));
+}
+
+// Truncating saturating conversion; NaN -> 0 by masking with (x == x)
+void Isel::op_f2i(uint32_t d, Val a, bool sgn) {
+    a.neg = a.abs = false;
+    a = reg(a, false);
+    const Val t = vr(vnew()), ok = vr(vnew());
+    emit(cvt(0, rf(a), sgn ? kS32F32 : kU32F32, kRz), t, a);
+    emit(fset(0, kEq, rf(a), R(rf(a)), FMods{}), ok, a, a);
+    emit(logic(0, kAnd, 0, R(0)), vr(d), t, ok);
+}
+
+void Isel::alu(const Inst& in) {
+    const bool alias = aliases(in);
+    // neg / abs and saturation apply to float class ops only (Mov / Sel included, compares excluded)
+    const OpClass cls = op_info(in.op).cls;
+    const bool int_op = cls == OpClass::kI;
+    const bool sat = in.dst.sat && !int_op && !(in.op >= Op::kSlt && in.op <= Op::kSgt);
+    uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
+    const uint8_t mask = in.dst.mask;
+
+    if (in.op == Op::kDp2 || in.op == Op::kDp3 || in.op == Op::kDp4) {
+        const uint8_t n = in.op == Op::kDp2 ? 2 : in.op == Op::kDp3 ? 3 : 4;
+        uint8_t first = 0;
+        while (!(mask & (1u << first))) ++first;
+        const uint32_t t = popcount4(mask) == 1 ? res_vreg(in, first, alias) : vnew();
+        const uint32_t acc = sat ? vnew() : t;
+        op_fmul(acc, src(in, 0, 0), src(in, 1, 0), false);
+        for (uint8_t k = 1; k < n; ++k) op_fmad(acc, src(in, 0, k), src(in, 1, k), vr(acc), false);
+        if (sat) sat_to(t, vr(acc));
+        for (uint8_t c = 0; c < 4; ++c)
+            if (mask & (1u << c)) res[c] = t;
+        for (uint8_t c = 0; c < 4; ++c)
+            if (res[c] != kNoV) commit(in, c, res[c]);
+        return;
+    }
+
+    for (uint8_t c = 0; c < 4; ++c) {
+        if (!(mask & (1u << c))) continue;
+        cnext_ = 0;
+        const uint32_t d = res[c] = res_vreg(in, c, alias);
+        const uint8_t ns = op_info(in.op).srcs;
+        Val s0 = ns > 0 ? src(in, 0, c) : kZ;
+        Val s1 = ns > 1 ? src(in, 1, c) : kZ;
+        Val s2 = ns > 2 ? src(in, 2, c) : kZ;
+        if (int_op) s0.neg = s0.abs = s1.neg = s1.abs = s2.neg = s2.abs = false;
+        switch (in.op) {
+        case Op::kMov: op_mov(d, s0, sat); break;
+        case Op::kSel: {
+            s0.neg = s0.abs = false;
+            if (s0.k == kImm || s0.k == kZero) {
+                op_mov(d, s0.k == kImm ? s1 : s2, sat);
+                break;
+            }
+            s1 = fmods(s1), s2 = fmods(s2);
+            const uint8_t cc = cond_ne0(s0);
+            const uint32_t t = sat ? vnew() : d;
+            mov_to(vr(t), s2);
+            const Val v1 = reg(s1, false);
+            emitp(mov(0, rf(v1)), kSetTrue(cc), vr(t), v1);
+            if (sat) sat_to(d, vr(t));
+            break;
+        }
+        case Op::kAdd: op_fadd(d, s0, s1, sat); break;
+        case Op::kMul: op_fmul(d, s0, s1, sat); break;
+        case Op::kMad: op_fmad(d, s0, s1, s2, sat); break;
+        case Op::kDiv: { // a * rcp(b) (NV50LoweringPreSSA::handleDIV)
+            const uint32_t r = vnew();
+            op_sfu(r, kRcp, s1, false);
+            op_fmul(d, vr(r), s0, sat);
+            break;
+        }
+        case Op::kMin: op_fminmax(d, s0, s1, false, sat); break;
+        case Op::kMax: op_fminmax(d, s0, s1, true, sat); break;
+        case Op::kRcp: op_sfu(d, kRcp, s0, sat); break;
+        case Op::kRsq: op_sfu(d, kRsq, s0, sat); break;
+        case Op::kSqrt: { // rcp(rsq(x)): exact for 0, inf (handleSQRT)
+            const uint32_t r = vnew();
+            op_sfu(r, kRsq, s0, false);
+            op_sfu(d, kRcp, vr(r), sat);
+            break;
+        }
+        case Op::kExp2: op_pre_sfu(d, kEx2, s0, sat); break;
+        case Op::kLog2: op_sfu(d, kLg2, s0, sat); break;
+        case Op::kPow: { // ex2(lg2(x) * y), pow(x, 0) = 1
+            const uint32_t l = vnew(), mm = vnew(), t = vnew();
+            const Val y = reg(fmods(s1), false);
+            op_sfu(l, kLg2, s0, false);
+            op_fmul(mm, vr(l), y, false);
+            op_pre_sfu(t, kEx2, vr(mm), false);
+            const uint32_t isz = vnew();
+            emit(fset(0, kEq, rf(y), R(kRZ), FMods{}), vr(isz), y);
+            const Val one = vr(vnew());
+            emit(mov_imm(0, f2u(1.0f)), one);
+            const uint8_t cc = cond_ne0(vr(isz));
+            emitp(mov(0, 0), kSetTrue(cc), vr(t), one);
+            if (sat) sat_to(d, vr(t));
+            else mov_to(vr(d), vr(t));
+            break;
+        }
+        case Op::kSin: op_pre_sfu(d, kSin, s0, sat); break;
+        case Op::kCos: op_pre_sfu(d, kCos, s0, sat); break;
+        case Op::kFloor:
+        case Op::kCeil:
+        case Op::kTrunc:
+        case Op::kRound: {
+            const Rnd r = in.op == Op::kFloor ? kRmi : in.op == Op::kCeil ? kRpi : in.op == Op::kTrunc ? kRzi : kRni;
+            bool n = s0.neg, ab = s0.abs; // cvt applies abs, then neg (envydis g80.c notes)
+            if (s0.k != kVReg) s0 = reg(fmods(s0), false), n = ab = false;
+            s0.neg = s0.abs = false;
+            const uint32_t t = sat ? vnew() : d;
+            emit(cvt(0, rf(s0), kF32F32, r, n, ab), vr(t), s0);
+            if (sat) sat_to(d, vr(t));
+            break;
+        }
+        case Op::kFract: { // x - floor(x), at most the largest float below 1 (as the IR)
+            const Val x = reg(fmods(s0), false);
+            const uint32_t fl = vnew(), df = vnew(), one = vnew();
+            emit(cvt(0, rf(x), kF32F32, kRmi), vr(fl), x);
+            emit(fadd(0, rf(x), R(0), false, true), vr(df), x, kZ, vr(fl));
+            emit(mov_imm(0, 0x3f7fffffu), vr(one));
+            const uint32_t t = sat ? vnew() : d;
+            emit(fminmax(0, 0, R(0), false, FMods{}), vr(t), vr(df), vr(one));
+            if (sat) sat_to(d, vr(t));
+            break;
+        }
+        case Op::kSign: { // (x < 0) - (x > 0) as integers, then to float; NaN -> 0
+            const Val x = reg(fmods(s0), false);
+            const uint32_t gt = vnew(), lt = vnew(), di = vnew();
+            emit(fset(0, kGt, rf(x), R(kRZ), FMods{}), vr(gt), x);
+            emit(fset(0, kLt, rf(x), R(kRZ), FMods{}), vr(lt), x);
+            emit(iadd(0, 0, R(0), false, true), vr(di), vr(lt), kZ, vr(gt));
+            const uint32_t t = sat ? vnew() : d;
+            emit(cvt(0, 0, kF32S32, kRn), vr(t), vr(di));
+            if (sat) sat_to(d, vr(t));
+            break;
+        }
+        case Op::kDdx:
+        case Op::kDdy: {
+            const Val a = reg(fmods(s0), false);
+            const uint32_t t = sat ? vnew() : d;
+            const bool x = in.op == Op::kDdx;
+            emit(quadop(0, rf(a), rf(a), x ? 0x99 : 0xa5, x ? 4 : 5), vr(t), a, kZ, a);
+            if (sat) sat_to(d, vr(t));
+            break;
+        }
+        case Op::kSlt: op_fset(d, kLt, s0, s1); break;
+        case Op::kSle: op_fset(d, kLe, s0, s1); break;
+        case Op::kSeq: op_fset(d, kEq, s0, s1); break;
+        case Op::kSne: op_fset(d, kNeu, s0, s1); break; // unordered: NaN != x
+        case Op::kSge: op_fset(d, kGe, s0, s1); break;
+        case Op::kSgt: op_fset(d, kGt, s0, s1); break;
+        case Op::kILt: op_iset(vr(d), kLt, s0, s1, true); break;
+        case Op::kIGe: op_iset(vr(d), kGe, s0, s1, true); break;
+        case Op::kIEq: op_iset(vr(d), kEq, s0, s1, false); break;
+        case Op::kINe: op_iset(vr(d), kNe, s0, s1, false); break;
+        case Op::kULt: op_iset(vr(d), kLt, s0, s1, false); break;
+        case Op::kUGe: op_iset(vr(d), kGe, s0, s1, false); break;
+        case Op::kIAdd: op_iadd(d, s0, s1, false); break;
+        case Op::kISub: op_iadd(d, s0, s1, true); break;
+        case Op::kINeg: op_iadd(d, kZ, s0, true); break;
+        case Op::kIMul: op_imul(d, s0, s1); break;
+        case Op::kIAbs: {
+            const Val a = reg(s0, false), na = vr(vnew());
+            emit(iadd(0, kRZ, R(rf(a)), false, true), na, kZ, kZ, a);
+            emit(iminmax(0, rf(a), R(0), true, true), vr(d), a, na);
+            break;
+        }
+        case Op::kIMin: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, false, true); }); break;
+        case Op::kIMax: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, true, true); }); break;
+        case Op::kUMin: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, false, false); }); break;
+        case Op::kUMax: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, true, false); }); break;
+        case Op::kIDiv: op_idiv(d, s0, s1, true, false); break;
+        case Op::kUDiv: op_idiv(d, s0, s1, false, false); break;
+        case Op::kIMod: op_idiv(d, s0, s1, true, true); break;
+        case Op::kUMod: op_idiv(d, s0, s1, false, true); break;
+        case Op::kShl:
+        case Op::kIShr:
+        case Op::kUShr: { // count & 31 made explicit
+            const bool right = in.op != Op::kShl, sgn = in.op == Op::kIShr;
+            const Val a = reg(s0, false);
+            if (s1.k == kImm || s1.k == kZero) {
+                emit(shift_imm(0, rf(a), s1.v & 31, right, sgn), vr(d), a);
+                break;
+            }
+            const Val n = reg(s1, false), m = vr(vnew());
+            emit(logic_imm(0, kAnd, rf(n), 31), m, n);
+            emit(shift(0, rf(a), 0, right, sgn), vr(d), a, m);
+            break;
+        }
+        case Op::kAnd: op_logic(d, kAnd, s0, s1); break;
+        case Op::kOr: op_logic(d, kOr, s0, s1); break;
+        case Op::kXor: op_logic(d, kXor, s0, s1); break;
+        case Op::kNot: {
+            const Val a = reg(s0, false);
+            emit(inot(0, rf(a)), vr(d), a, a);
+            break;
+        }
+        case Op::kI2F:
+        case Op::kU2F: {
+            const Val a = reg(s0, false);
+            const uint32_t t = sat ? vnew() : d;
+            emit(cvt(0, rf(a), in.op == Op::kI2F ? kF32S32 : kF32U32, kRn), vr(t), a);
+            if (sat) sat_to(d, vr(t));
+            break;
+        }
+        case Op::kF2I: op_f2i(d, s0, true); break;
+        case Op::kF2U: op_f2i(d, s0, false); break;
+        default: fail("internal: unhandled ALU op"); break;
+        }
+    }
+    for (uint8_t c = 0; c < 4; ++c)
+        if (res[c] != kNoV) commit(in, c, res[c]);
+}
+
+// Texture lookups: arguments x, y, z, layer, reference, bias / lod (texture.rst) in one register tuple that
+// also receives the results; the TIC / TSC entry selects the dimensionality and the depth compare
+void Isel::tex(const Inst& in) {
+    cnext_ = 0;
+    const TexInfo t = tex_info(in.target);
+    const uint8_t unit = in.unit;
+    const bool sat = in.dst.sat && in.op != Op::kTxs; // as the IR interpreter: float_result()
+    const uint8_t mask = in.dst.mask;
+    const bool alias = aliases(in);
+    uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
+
+    // Results packed in mask order; shadow compare gives (r, 0, 0, 1) like the software sampler
+    auto finish = [&](auto comp, uint8_t hwmask, bool shadow) {
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(mask & (1u << c))) continue;
+            uint8_t k = 0;
+            for (uint8_t j = 0; j < c; ++j) k += (hwmask >> j) & 1;
+            const Val v = !shadow ? comp(k) : c == 0 ? comp(0) : imm(c == 3 ? f2u(1.0f) : 0);
+            const uint32_t d = res[c] = res_vreg(in, c, alias);
+            if (sat && v.k == kVReg) sat_to(d, v);
+            else mov_to(vr(d), v);
+        }
+        for (uint8_t c = 0; c < 4; ++c)
+            if (res[c] != kNoV) commit(in, c, res[c]);
+    };
+    // Argument tuple sized for arguments and results
+    auto tuple = [&](const Val* v, unsigned n, unsigned nres) -> uint32_t {
+        const unsigned sz = n > nres ? n : nres;
+        const uint32_t tv = L_.vreg(static_cast<uint8_t>(sz ? sz : 1));
+        for (unsigned k = 0; k < n; ++k) {
+            mov_to(vr(tv, static_cast<uint8_t>(k)), v[k]);
+            if (k) L_.code.back().partial = true;
+        }
+        return tv;
+    };
+    auto texinst = [&](Insn bits, uint32_t tv, Pred p = Pred{}) -> LInst& {
+        LInst& i = emit(with_pred(bits, p), vr(tv), kZ, kZ, kZ, 1);
+        i.partial = true; // arguments in, results out of the same tuple
+        return i;
+    };
+
+    if (in.op == Op::kTxs) {
+        Val lod = src(in, 0, 0);
+        lod.neg = lod.abs = false;
+        const uint8_t n = popcount4(mask);
+        const uint32_t tv = tuple(&lod, 1, n);
+        texinst(g80::tex(0, kTexSize, unit, 1, mask, false), tv);
+        finish([&](uint8_t k) { return vr(tv, k); }, mask, false);
+        return;
+    }
+
+    Val crd[3] = {}, layer = kZ, dc = kZ;
+    for (uint8_t k = 0; k < t.nc; ++k) crd[k] = src(in, 0, k);
+    if (t.array) layer = src(in, 0, t.nc);
+    if (t.shadow && in.op != Op::kTxf) dc = src(in, 0, static_cast<uint8_t>(t.nc + t.array));
+    const uint8_t hwmask = t.shadow ? 1 : mask;
+    const uint8_t nres = popcount4(hwmask);
+
+    if (in.op == Op::kTxf) { // integer x, y, z, layer, lod
+        Val a[5];
+        unsigned n = 0;
+        for (uint8_t k = 0; k < t.nc; ++k) a[n] = crd[k], a[n].neg = a[n].abs = false, ++n;
+        if (t.array) a[n] = layer, a[n].neg = a[n].abs = false, ++n;
+        a[n] = src(in, 1, 0), a[n].neg = a[n].abs = false, ++n;
+        const uint32_t tv = tuple(a, n, nres);
+        texinst(g80::tex(0, kTexFetch, unit, n, hwmask, false), tv);
+        finish([&](uint8_t k) { return vr(tv, k); }, hwmask, false);
+        return;
+    }
+
+    // Projection divides the coordinates and the reference by s0.w
+    if (in.op == Op::kTxp) {
+        const uint32_t rq = vnew();
+        op_sfu(rq, kRcp, src(in, 0, 3), false);
+        for (uint8_t k = 0; k < t.nc; ++k) {
+            const uint32_t v = vnew();
+            op_fmul(v, crd[k], vr(rq), false);
+            crd[k] = vr(v);
+        }
+        if (t.shadow && t.nc + t.array != 3) { // a reference in .w is not projected
+            const uint32_t v = vnew();
+            op_fmul(v, dc, vr(rq), false);
+            dc = vr(v);
+        }
+    }
+    // Array layer: u32 rounded to nearest, at most 511 (NV50LoweringPreSSA::handleTEX)
+    auto to_layer = [&](const Val& f) -> Val {
+        const Val lf = reg(fmods(f), false), li = vr(vnew()), lim = vr(vnew()), l = vr(vnew());
+        emit(cvt(0, rf(lf), kU32F32, kRn), li, lf);
+        emit(mov_imm(0, 511), lim);
+        emit(iminmax(0, 0, R(0), false, false), l, li, lim);
+        return l;
+    };
+    if (t.array && in.op != Op::kTxd) layer = to_layer(layer);
+    auto normalize = [&](Val* c3) { // cube coordinates divided by the major axis magnitude
+        Val ab[3];
+        for (uint8_t k = 0; k < 3; ++k) {
+            c3[k] = reg(fmods(c3[k]), false);
+            ab[k] = c3[k], ab[k].abs = true;
+        }
+        const uint32_t mx = vnew(), mx2 = vnew(), rc = vnew();
+        op_fminmax(mx, ab[0], ab[1], true, false);
+        op_fminmax(mx2, ab[2], vr(mx), true, false);
+        op_sfu(rc, kRcp, vr(mx2), false);
+        for (uint8_t k = 0; k < 3; ++k) {
+            const uint32_t v = vnew();
+            op_fmul(v, c3[k], vr(rc), false);
+            c3[k] = vr(v);
+        }
+    };
+
+    if (in.op == Op::kTxd) { // per lane sampling of an explicit derivative quad (NV50LoweringPreSSA::handleTXD)
+        static constexpr uint8_t kQ[4][2] = {
+            {quadop_ops(kQopMov2, kQopAdd, kQopMov2, kQopAdd), quadop_ops(kQopMov2, kQopMov2, kQopAdd, kQopAdd)},
+            {quadop_ops(kQopSubr, kQopMov2, kQopSubr, kQopMov2), quadop_ops(kQopMov2, kQopMov2, kQopAdd, kQopAdd)},
+            {quadop_ops(kQopMov2, kQopAdd, kQopMov2, kQopAdd), quadop_ops(kQopSubr, kQopSubr, kQopMov2, kQopMov2)},
+            {quadop_ops(kQopSubr, kQopMov2, kQopSubr, kQopMov2), quadop_ops(kQopSubr, kQopSubr, kQopMov2, kQopMov2)},
+        };
+        Val c0[3], ddx[3], ddy[3];
+        for (uint8_t k = 0; k < t.nc; ++k)
+            c0[k] = reg(fmods(crd[k]), false), ddx[k] = reg(fmods(src(in, 1, k)), false), ddy[k] = reg(fmods(src(in, 2, k)), false);
+        if (t.shadow) dc = reg(fmods(dc), false);
+        layer = reg(fmods(layer), false);
+        uint32_t out[4];
+        for (uint8_t k = 0; k < nres; ++k) out[k] = vnew();
+        for (uint8_t l = 0; l < 4; ++l) {
+            L_.put(g80::flow(kQuadOn, false));
+            Val cl[3];
+            for (uint8_t k = 0; k < t.nc; ++k) {
+                cl[k] = vr(vnew());
+                emit(quadop(0, 0, kRZ, 0x00, l), cl[k], c0[k]);
+            }
+            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, 0, 0, kQ[l][0], l), cl[k], ddx[k], kZ, cl[k]);
+            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, 0, 0, kQ[l][1], l), cl[k], ddy[k], kZ, cl[k]);
+            if (t.cube) normalize(cl);
+            Val a[5];
+            unsigned n = 0;
+            for (uint8_t k = 0; k < t.nc; ++k) a[n++] = cl[k];
+            if (t.array) { // float layer broadcast, converted per lane
+                const Val lv = vr(vnew());
+                emit(quadop(0, 0, kRZ, 0x00, l), lv, layer);
+                a[n++] = to_layer(lv);
+            }
+            if (t.shadow) {
+                const Val rv = vr(vnew());
+                emit(quadop(0, 0, kRZ, 0x00, l), rv, dc);
+                a[n++] = rv;
+            }
+            const uint32_t tv = tuple(a, n, nres);
+            texinst(g80::tex(0, kTexAuto, unit, n, hwmask, t.cube, true), tv);
+            L_.put(g80::flow(kQuadPop, false));
+            for (uint8_t k = 0; k < nres; ++k) {
+                LInst& mv = emit(mov(0, 0, static_cast<uint8_t>(1u << l)), vr(out[k]), vr(tv, k));
+                mv.partial = l != 0;
+            }
+        }
+        finish([&](uint8_t k) { return vr(out[k]); }, hwmask, t.shadow);
+        return;
+    }
+
+    if (t.cube) normalize(crd);
+    Val a[5];
+    unsigned n = 0;
+    for (uint8_t k = 0; k < t.nc; ++k) a[n++] = fmods(crd[k]);
+    if (t.array) a[n++] = layer;
+    if (t.shadow) a[n++] = fmods(dc);
+    TexKind kind = kTexAuto;
+    Val lb = kZ;
+    if (in.op == Op::kTxb || in.op == Op::kTxl) {
+        kind = in.op == Op::kTxb ? kTexBias : kTexLod;
+        lb = fmods(src(in, 1, 0));
+        a[n++] = lb;
+    }
+    const Insn ti = g80::tex(0, kind, unit, n, hwmask, t.cube);
+    if (kind == kTexAuto || lb.k != kVReg) { // uniform bias / lod
+        const uint32_t tv = tuple(a, n, nres);
+        texinst(ti, tv);
+        finish([&](uint8_t k) { return vr(tv, k); }, hwmask, t.shadow);
+        return;
+    }
+    if (kind == kTexLod) { // diverge on quad lanes with equal lod (NV50LoweringPreSSA::handleTXL)
+        const uint32_t tv = tuple(a, n, nres);
+        const uint32_t l_tex = L_.label(), l_join = L_.label();
+        L_.put(g80::flow(kJoinAt, false), Kind::kJoinAt, l_join);
+        for (uint8_t l = 0; l < 4; ++l) {
+            const uint8_t c = cnew();
+            emit(discard_dst(cwrite(quadop(0, 0, 0, quadop_ops(kQopSubr, kQopSubr, kQopSubr, kQopSubr), l), c)), kZ, lb, kZ, lb);
+            L_.put(with_pred(g80::flow(kBra, true), Pred{kEq, c}), Kind::kBra, l_tex);
+        }
+        L_.place(l_tex);
+        texinst(ti, tv);
+        L_.place(l_join);
+        L_.put(set_join(nop()));
+        finish([&](uint8_t k) { return vr(tv, k); }, hwmask, t.shadow);
+        return;
+    }
+    // Bias: group lanes by the highest quad lane with an equal bias, one predicated lookup per group with all
+    // coordinates present for the derivatives (NV50LoweringPreSSA::handleTXB)
+    const Val g = vr(vnew());
+    Val lane[4] = {kZ, kZ, kZ, kZ};
+    for (uint8_t l = 1; l < 4; ++l) {
+        lane[l] = vr(vnew());
+        emit(mov_imm(0, l), lane[l]);
+    }
+    emit(mov(0, kRZ), g);
+    for (uint8_t l = 1; l < 4; ++l) {
+        const uint8_t c = cnew();
+        emit(discard_dst(cwrite(quadop(0, 0, 0, quadop_ops(kQopSubr, kQopSubr, kQopSubr, kQopSubr), l), c)), kZ, lb, kZ, lb);
+        emitp(mov(0, 0), Pred{kEq, c}, g, lane[l]).partial = true;
+    }
+    uint32_t out[4];
+    for (uint8_t k = 0; k < nres; ++k) {
+        out[k] = vnew();
+        emit(mov(0, kRZ), vr(out[k]));
+    }
+    for (uint8_t l = 0; l < 4; ++l) {
+        const uint32_t tv = tuple(a, n, nres);
+        const uint8_t c = cnew();
+        emit(discard_dst(cwrite(iset(0, kEq, 0, R(rf(lane[l])), false), c)), kZ, g, lane[l]);
+        texinst(ti, tv, kSetTrue(c));
+        for (uint8_t k = 0; k < nres; ++k) emitp(mov(0, 0), kSetTrue(c), vr(out[k]), vr(tv, k));
+    }
+    finish([&](uint8_t k) { return vr(out[k]); }, hwmask, t.shadow);
+}
+
+void Isel::flow(const Inst& in, size_t idx) {
+    cnext_ = 0;
+    switch (in.op) {
+    case Op::kIf: { // [joinat end]; bra (x == 0) else
+        Cf c{Op::kIf, join_[idx] != 0, false, L_.label(), L_.label(), 0};
+        const uint8_t cc = cond_ne0(src(in, 0, 0));
+        if (c.join) L_.put(g80::flow(kJoinAt, false), Kind::kJoinAt, c.l_end);
+        L_.put(with_pred(g80::flow(kBra, true), kSetFalse(cc)), Kind::kBra, c.l_else);
+        cf_.push(c);
+        break;
+    }
+    case Op::kElse: {
+        Cf& c = cf_.back();
+        c.has_else = true;
+        L_.put(g80::flow(kBra, true), Kind::kBra, c.l_end);
+        L_.place(c.l_else);
+        break;
+    }
+    case Op::kEndIf: {
+        const Cf c = cf_.back();
+        cf_.pop();
+        if (!c.has_else) L_.place(c.l_else);
+        L_.place(c.l_end);
+        if (c.join) L_.put(set_join(nop()));
+        break;
+    }
+    case Op::kLoop: { // prebreak end; head: (nv50_ir_from_nir visit(nir_loop)), continue is a branch to head
+        Cf c{Op::kLoop, false, false, 0, L_.label(), L_.label()};
+        L_.put(g80::flow(kPreBrk, false), Kind::kPreBrk, c.l_end);
+        L_.place(c.l_head);
+        cf_.push(c);
+        break;
+    }
+    case Op::kEndLoop: {
+        const Cf c = cf_.back();
+        cf_.pop();
+        L_.put(g80::flow(kBra, true), Kind::kBra, c.l_head);
+        L_.place(c.l_end);
+        break;
+    }
+    case Op::kBreak:
+    case Op::kCont:
+        for (size_t k = cf_.size(); k-- > 0;)
+            if (cf_[k].op == Op::kLoop) {
+                if (in.op == Op::kBreak) L_.put(g80::flow(kBrk, true), Kind::kBrk, cf_[k].l_end);
+                else L_.put(g80::flow(kBra, true), Kind::kBra, cf_[k].l_head);
+                break;
+            }
+        break;
+    case Op::kKill:
+        if (in.src[0].file == File::kNone) {
+            L_.put(g80::flow(kDiscard, true));
+        } else {
+            const uint8_t cc = cond_ne0(src(in, 0, 0));
+            L_.put(with_pred(g80::flow(kDiscard, true), kSetTrue(cc)));
+        }
+        break;
+    case Op::kRet: exit_seq(); break;
+    default: break;
+    }
+}
+
+const char* Isel::run() {
+    fp_ = m_.stage == Stage::kFragment;
+    if (!prepass()) return err_;
+    if (!fp_) { // result slots: position 0..3, then the written components of the other outputs
+        uint32_t slot = 0;
+        for (uint32_t pass = 0; pass < 2; ++pass)
+            for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+                const Io& io = m_.outputs[o];
+                if ((io.sem == Sem::kPosition) != (pass == 0)) continue;
+                if (io.sem == Sem::kPosition && (io.index || slot)) return fail("more than one position output"), err_;
+                uint8_t wr = out_wr_[o];
+                if (io.sem == Sem::kPointSize || io.sem == Sem::kFog) wr &= 1;
+                switch (io.sem) {
+                case Sem::kPosition: wr = 0xf; break;
+                case Sem::kPointSize: p_.point_size = wr != 0; break;
+                case Sem::kClipDist:
+                    if (io.index >= 2) return fail("clip distance index >= 2"), err_;
+                    p_.clip_mask |= static_cast<uint8_t>((wr & 0xf) << (4 * io.index));
+                    break;
+                case Sem::kGeneric:
+                case Sem::kColor:
+                case Sem::kBackColor:
+                case Sem::kTexCoord:
+                case Sem::kFog: break;
+                default: return fail("unsupported vertex output semantic"), err_;
+                }
+                out_wr_[o] &= wr;
+                out_slot_[o] = slot, out_mask_[o] = wr;
+                slot += popcount4(wr);
+            }
+        if (slot > 0x80) return fail("vertex outputs exceed the o[] space"), err_;
+        for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+            G80Io g;
+            g.slot = static_cast<uint8_t>(out_slot_[o]), g.mask = out_mask_[o], g.ir_index = o;
+            p_.outputs.push(g);
+        }
+        p_.result_count = slot ? slot : 1;
+    }
+    entry();
+    for (uint32_t o = 0; o < m_.outputs.size() && !err_; ++o) // zero start for outputs not written up front
+        for (uint8_t c = 0; c < 4; ++c)
+            if (out_init_[o] & out_wr_[o] & (1u << c)) emit(mov(0, kRZ), vr(outv_[o * 4 + c]));
+    for (size_t i = 0; i < m_.code.size() && !err_; ++i) {
+        const Inst& in = m_.code[i];
+        const OpClass cls = op_info(in.op).cls;
+        if (cls == OpClass::kCtl) flow(in, i);
+        else if (cls == OpClass::kTex) tex(in);
+        else alu(in);
+    }
+    if (!err_) exit_seq();
+    p_.early_depth = fp_ && m_.early_depth && !p_.kills && !p_.writes_depth;
+    if (!err_ && (L_.failed() || cf_.failed() || p_.inputs.failed() || p_.outputs.failed())) err_ = "out of memory";
+    return err_;
+}
+
+} // namespace
+
+const char* select(const Module& m, const G80Options& o, Lir& L, G80Program& p) {
+    Isel s(m, o, L, p);
+    return s.run();
+}
+
+} // namespace fb::nvt::cg

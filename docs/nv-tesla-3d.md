@@ -1,0 +1,539 @@
+# NVIDIA Tesla G80-G98 3D driver spec for nv-tesla
+
+Copyright (C) 2026 René Rebe <rene@exactco.de>
+
+This spec covers what `gpu/drivers/nv-tesla` emits to draw the `abi/drm.h` 3D command stream on G80-family
+GPUs (G80, G84, G86, G92, G94, G96, G98; GT200 and the MCP7x IGPs share the classes):
+- the 3D class (0x5097 G80, 0x8297 G84-G98, 0x8397 GT200, 0x8597 GT215, 0x8697 MCP89),
+- M2MF 0x5039 and the 2D class 0x502d (SIFC uploads, block-linear copies),
+- the TIC/TSC texture tables,
+- the G80 shader ISA generator `gpu/drivers/nv-tesla/cg/`.
+
+It was derived by reading Mesa nv50 (`/home/ai/src/ps3/rsx/mesa/src/gallium/drivers/nouveau/nv50/`, read only),
+the envytools rnndb (`/home/ai/src/krnl/tmp/envytools/rnndb/`) and Linux nouveau
+(`/home/ai/src/linux/drivers/gpu/drm/nouveau/`). Citations use these prefixes:
+
+| Prefix | File |
+|---|---|
+| S | nv50/nv50_screen.c |
+| V | nv50/nv50_state_validate.c |
+| SU | nv50/nv50_surface.c |
+| SH | nv50/nv50_shader_state.c |
+| T | nv50/nv50_tex.c |
+| TR | nv50/nv50_transfer.c |
+| VB | nv50/nv50_vbo.c |
+| MT | nv50/nv50_miptree.c |
+| F | nv50/nv50_formats.c |
+| R3 | rnndb/graph/g80_3d.xml |
+| R2 | rnndb/graph/g80_2d.xml |
+| RV | rnndb/memory/g80_vm.xml |
+| RD | rnndb/g80_defs.xml |
+
+**UNVERIFIED** marks anything not derived from those sources and not yet measured on hardware. **MEASURED** marks
+behaviour observed on the GeForce 8400 GS (G86, PMC_BOOT_0 0x086200a2) in test machine TWO.
+
+## 1. Objects, subchannels and push buffer
+
+| Item | Value | Cite |
+|---|---|---|
+| Header | `count<<18 \| subc<<13 \| mthd`, non-incrementing adds 0x40000000 | nvt.h Pb, as for 2D |
+| Subchannels | 3D = 3, 2D = 4, M2MF = 5 (our choice; Mesa uses 3D 3, 2D 4, M2MF 5 too) | S:414-445 |
+| Object classes | 0x502d, 0x5039, per-chipset 3D class, all on the GR engine in RAMHT | nouveau nvkm/engine/gr/g84.c sclass |
+| DMA objects | NOTIFY, ZETA (11 words), COLOR(0..7): the channel VM ctxdma | S:445-452 |
+
+The driver binds every DMA slot to the single 40-bit VM ctxdma, so every address is a channel virtual address.
+
+## 2. One-time 3D init (`nv50_screen_init_hwctx`, S:406-640)
+
+`init_classes` in `accel3d.cc` follows Mesa's order with our buffers:
+
+| Step | Methods | Cite |
+|---|---|---|
+| Object binding | M2MF OBJECT + DMA_NOTIFY (3), 3D OBJECT, COND_MODE 1, DMA_NOTIFY, DMA_ZETA×11, DMA_COLOR×8 | S:414-452 |
+| Register mode | REG_MODE STRIPED, UNK1400_LANES 0xf, WATCHDOG_TIMER 0x18 | S:454-462 |
+| Compression | ZETA_COMP_ENABLE 0, RT_COMP_ENABLE(0..7) 0 (Mesa enables them with compressed storage types) | S:464-469 |
+| RT and MS | RT_CONTROL 1, CSAA/MULTISAMPLE off, MULTISAMPLE_MODE MS1 | S:471-480 |
+| Misc | PRIM_RESTART_WITH_DRAW_ARRAYS 1, BLEND_SEPARATE_ALPHA 1, GT200+ TEX_MISC 0, SCREEN_Y_CONTROL 0, WINDOW_OFFSET 0, ZCULL_REGION 0x3f | S:482-498 |
+| Code | VP and GP address = code segment, FP address = code + 512 KiB; Mesa gives each stage its own `1 << NV50_CODE_BO_SIZE_LOG2` heap in one BO | S:500-511, S:840-849 |
+| TLS | LOCAL_ADDRESS (hi, lo, log2 size) | S:512-516 |
+| Stack | STACK_ADDRESS (hi, lo, log2 size) | S:517-521 |
+| Constant buffers | CB_DEF_ADDRESS (hi, lo, `b<<16 \| size&0xffff`) per buffer | S:522-547 |
+| Runout | VERTEX_RUNOUT_ADDRESS at the end of the CB segment | S:555-558 |
+| Textures | TEX_LIMITS(s) 0x54, TIC/TSC_ADDRESS (hi, lo, entries-1), LINKED_TSC 0 | S:567-585 |
+| Clip | CLIP_RECTS_EN 0, CLIPID_ENABLE 0 | S:586-595 |
+| Viewport | VIEWPORT_TRANSFORM_EN 1, DEPTH_RANGE 0..1, VIEW_VOLUME_CLIP_CTRL | S:596-612 |
+| Clear | CLEAR_FLAGS = CLEAR_RECT_VIEWPORT (0x10) | S:614-615 |
+| Raster | SCISSOR_ENABLE, RASTERIZE_ENABLE 1, POINT_RASTER_RULES, FRAG_COLOR_CLAMP_EN 0x11111111, EDGEFLAG 1, VB_ELEMENT_BASE 0, G84+ VERTEX_ID_BASE 0 | S:621-641 |
+
+### 2.1 TLS, stack, MP count
+
+| Item | Value | Cite |
+|---|---|---|
+| Units register | PGRAPH 0x1540 (nouveau GRAPH_UNITS) | S:850-856 |
+| TPs | `popcount(0x1540 & 0xffff)` | S:853 |
+| MPs per TP | `popcount(0x1540 & 0x0f000000)` | S:854 |
+| TLS bytes | `tls_per_thread × pow2(TPs) × MPs × 32 warps × 32 threads` | S:661-662 |
+| Stack bytes | `pow2(TPs) × MPs × 32 warps × 64 × 8` | S:858-859 |
+
+MEASURED: G86 reports 1 TP with 2 MPs (`accel3d: 3D class 0x8297 TPs/MPs 0x102`). The driver allocates
+256 bytes of TLS per thread and passes `max_local_bytes = 256` to the code generator.
+
+## 3. Render target and zeta
+
+### 3.1 Pitch colour target (`nv50_validate_fb` linear branch, V:30-34, V:72-82)
+
+| Method | Value |
+|---|---|
+| RT_CONTROL 0x121c | `0x0fac6880 \| count` (`076543210 << 4`) |
+| RT_ADDRESS(0) 0x200 | hi, lo, format (BGRA8 0xcf), tile 0, layer stride 0 |
+| RT_HORIZ 0x1240 | `0x80000000 (LINEAR) \| pitch_bytes`, then height |
+| RT_ARRAY_MODE 0x1224 | 0 |
+| SCREEN_SCISSOR 0xff4 | `w << 16`, `h << 16` |
+
+Mesa asserts that no zeta is bound with a linear target (V:80 `assert(!fb->zsbuf.texture)`).
+MEASURED: the G86 drops every zeta write while RT 0 is linear, even with RT_CONTROL count 0. Colour clears
+into the pitch target work (`self-test pitch clear 0xffff7f00`).
+
+### 3.2 Block-linear colour target (V:58-71)
+
+RT_ADDRESS hi, lo, format, `tile_mode`, `layer_stride >> 2`; RT_HORIZ width in pixels; RT_VERT height;
+RT_ARRAY_MODE `array_mode | array_size` (1 for a 2D target). The driver uses tile mode 0 (one GOB per block).
+
+Draws with depth therefore render into a block-linear **colour copy** (`CSurf` in accel.h) of the pitch target:
+1. The first depth draw copies the pitch surface into the copy with the 2D engine (unscaled BLIT,
+   `nv50_2d_texture_set` layout SU:86-153: FORMAT, LINEAR 0, BLOCK_DIMENSIONS, DEPTH 1, LAYER 0, then WIDTH,
+   HEIGHT, ADDRESS at +0x18).
+2. Further draws to that target, with or without depth, use the copy.
+3. `hw_flush`, `hw_wait_idle`, flips and 2D operations that touch the range copy it back (resolve).
+GRAPH_SERIALIZE (0x110) on 3D and 2D orders the copies against rendering. MEASURED: the round trip
+pitch → block → pitch and a 3D clear into the block copy read back correctly.
+
+### 3.3 Zeta (V:96-115)
+
+| Method | Value |
+|---|---|
+| ZETA_ADDRESS 0xfe0 | hi, lo, format 0x16 (Z24_S8_UNORM, RD:268), tile 0, layer stride 0 |
+| ZETA_ENABLE 0x1538 | 1 |
+| ZETA_HORIZ 0x1228 | width (16-pixel aligned), height (4-row aligned), `1 << 16 \| 1` |
+
+Geometry: G80 GOB = 64 bytes × 4 rows (RV GOB size; Mesa `NV50_TILE_SIZE_Y = 4`). The format with
+`PIPE_FORMAT_Z24_UNORM_S8_UINT` maps to ZETA 0x16 (F:139); Mesa stores it with memory type 0x128 + ms
+(compressed Z24_S8_MS1_LSR, MT:87-91). The driver uses **0x20 (Z24_S8_MS1)**, the uncompressed non-LSR type
+(RV:80): nouveau `nv50_mem_new` separates only bank-swizzled (LSR) types into their own row blocks, so a
+non-LSR alias may share VRAM with pitch data (nouveau nvkm/subdev/fb/ram nv50 memtype handling).
+
+MEASURED: with storage type 0x20 the stencil bytes are not in the top byte of each 32-bit word; they are kept
+apart from the 24-bit depth values inside the GOB. The CPU layout of a zeta surface is therefore opaque, and
+gpu-srv's software rasterizer reads depth BOs as pitch S8Z24 words. The driver keeps every Z24S8 BO in pitch
+layout and renders into a **zeta copy** (`ZSurf`): the first GPU use copies BO → zeta with an unscaled raw
+32-bit 2D blit through the 0x20 view (Mesa `nv50_2d_format` copies 4-byte depth formats as colour, SU:58-80),
+except for a full clear; `resolve()` copies it back like the colour copies. A refused draw writes all copies
+back before gpu-srv draws it in software.
+
+G80-G98 have no Z16 zeta: ZETA format 0x13 Z16_UNORM and storage types 0x68-0x6f exist from GT200 only
+(RD:265, RV:121-131). The driver sets `hw_depth24` (`kDrmCapDepth24`), so libGL allocates Z24S8 depth
+buffers; Z16 depth BOs that other clients create are drawn and cleared in software.
+
+### 3.4 VM views
+
+The channel VM maps all VRAM three times with 64 KiB pages (PTE storage type in bits 46:40, nouveau
+`nv50_vmm_valid`):
+
+| Base | Type | Use |
+|---|---|---|
+| 0x0000000000 + kVmBase | 0x00 PITCH | everything linear |
+| 0x2000000000 | 0x20 Z24_S8_MS1 | zeta |
+| 0x3000000000 | 0x70 BLOCKLINEAR (RV:136) | block-linear colour copies (3D and 2D) |
+
+### 3.5 Clears (`nv50_clear`, SU:457-535)
+
+CLEAR_COLOR 0xd80 (4 floats), CLEAR_DEPTH 0xd90 (float), CLEAR_STENCIL 0xda0, then CLEAR_BUFFERS 0x19d0:
+Z bit 0, S bit 1, RGBA bits 2-5, RT 9:6, LAYER 20:10 (R3:1201-1211). The clear rectangle is the viewport
+(CLEAR_FLAGS 0x10). A depth-only clear sets RT_CONTROL count 0 and RT_HORIZ without the LINEAR bit
+(MEASURED: required on G86), DEPTH_WRITE 1 and STENCIL_FRONT_MASK 0xff (0x1398, the write mask, R3:654).
+
+## 4. Fixed-function state
+
+| State | Methods | Cite |
+|---|---|---|
+| Blend | BLEND_ENABLE(0), EQUATION/FUNC_SRC/DST RGB and alpha, BLEND_SEPARATE_ALPHA 1 | nv50_state.c:117 |
+| Depth | DEPTH_TEST_ENABLE, DEPTH_WRITE_ENABLE, DEPTH_TEST_FUNC (GL enums) | nv50_state.c:361 |
+| Stencil | STENCIL_ENABLE 0x1380, FRONT OP_FAIL/ZFAIL/ZPASS, FUNC_FUNC, FUNC_REF 0x1394, MASK 0x1398 (write), FUNC_MASK 0x139c | R3:648-655 |
+| Alpha test | ALPHA_TEST_ENABLE, REF (float), FUNC | nv50_state.c zsa |
+| Viewport | VIEWPORT_SCALE/TRANSLATE 0xa00, VIEWPORT_HORIZ/VERT 0xc00 | S:596-606 |
+| Scissor | SCISSOR_ENABLE(0): enable, `x1<<16 \| x0`, `y1<<16 \| y0` | S:621-625 |
+
+## 5. Programs
+
+### 5.1 Code upload and binding
+
+- VP, GP and FP code live in two 512 KiB segments; programs start 0x40-aligned. The driver writes code through
+  BAR1 and sends CODE_CB_FLUSH 0x1440 before the next draw (Mesa `nv50_program_upload_code`, nv50_program.c:460).
+- Per stage: `*_START_ID` = offset, register allocation (VP_REG_ALLOC_TEMP/RESULT, FP_REG_ALLOC_TEMP),
+  VP_ATTR_EN(0..1), FP_RESULT_COUNT, FP_CONTROL, FP_CTRL_UNK196C (SH:157-200).
+- Constant buffers: CB_DEF_ADDRESS defines buffer b; SET_PROGRAM_CB 0x1694 = `b<<12 | slot<<8 | prog | 1`
+  with prog VP 0x00, GP 0x20, FP 0x30. Data goes through CB_ADDR 0xf00 = `word<<8 | b` and the
+  non-incrementing CB_DATA 0xf04 (SH:36-120).
+- The code generator contract (`cg/g80_cg.h`): c[0] is the driver buffer (viewport size, reciprocals,
+  fragcoord transform), IR constant buffer b is c[b+1].
+
+### 5.2 Linkage (`nv50_fp_linkage_validate`, SH:427-560; `nv50_vec4_map`, SH:400-425)
+
+The map defaults to 0x40; HPOS always maps all four components first. Every FP input component takes the
+next map slot, filled with the VP output register or, for an unwritten w, 1 (`map |= 1`); linear inputs
+set the bit in NOPERSPECTIVE. SEMANTIC_COLOR FFC0 = BFC0 = the first colour slot, INTERPOLATE = `interp |
+map_start << 8`, then VP_RESULT_MAP_SIZE, VP_RESULT_MAP, FP_INTERPOLANT_CTRL.
+
+## 6. Vertex input and draw (`nv50_vertex_arrays_validate`, VB:291-460; `nv50_draw_arrays`, VB:469)
+
+| Method | Value |
+|---|---|
+| VERTEX_ARRAY_ATTRIB(i) 0x1ac0+4i | format \| type \| BGRA \| buffer index; FLOAT4 0x7e080000, FLOAT3 0x7e100000, FLOAT2 0x7e200000, UNORM8x4 BGRA 0xa4500000 |
+| VERTEX_ARRAY_FETCH(i) 0x900+16i | `0x20000000 \| stride`, start hi, start lo, divisor |
+| VERTEX_ARRAY_LIMIT(i) 0x1080+8i | end hi, end lo (inclusive) |
+| VERTEX_ARRAY_FLUSH 0x142c | 0 after writing vertex data |
+| VERTEX_BEGIN_GL 0x15dc | primitive (TRIANGLES 4) |
+| VERTEX_BUFFER_FIRST/COUNT 0xd74/0xd78 | first, count |
+| VERTEX_END_GL 0x15e0 | 0 |
+
+Unused fetch slots are disabled (FETCH word 0 = 0) when a draw uses fewer arrays than the previous one.
+
+## 7. Textures (`nv50_create_texture_view`, T:60-200)
+
+Pitch 2D texture, TIC word by word:
+
+| Word | Value | Cite |
+|---|---|---|
+| 0 | format and swizzle (A8B8G8R8 0x2a712488, B5G6R5 0x3a712495, A4B4G4R4 0x2a712492, A1B5G5R5 0x2a712494) | T:31-58 |
+| 1 | address low | T:147 |
+| 2 | `0x1000 \| BORDER_SOURCE_COLOR \| NORMALIZED_COORDS \| LAYOUT_PITCH \| TWO_D_NO_MIPMAP \| addr_hi` = `0xc005d000 \| hi` | T:123-148 |
+| 3 | pitch in bytes | T:141 |
+| 4 | width | T:142 |
+| 5 | `1 << 16 \| height` | T:143 |
+
+TSC words follow the shared nv50 sampler layout (wrap 2:0/5:3, filters in word 1). TIC/TSC are written by
+the CPU into a 2048-entry table; TIC_FLUSH/TSC_FLUSH and TEX_CACHE_CTL 0x20 precede use. Binding per stage
+(VP 0, GP 1, FP 2): BIND_TIC(s) 0x1448+8s = `id<<9 | unit<<1 | 1`, BIND_TSC(s) 0x1444+8s =
+`id<<12 | unit<<4 | 1` (R3:727-730, T:242-420).
+
+## 8. Uploads
+
+| Path | Use | Cite |
+|---|---|---|
+| 2D SIFC, BGRA8 pixels one per non-incrementing SIFC_DATA word (SIFC_BITMAP_ENABLE 0, Mesa nv50_sifc_linear_u8 layout with a 32 bpp format) | texture rectangles | TR:275-336 |
+| CPU writes through BAR1 | vertex ring, TIC/TSC, program code | - |
+| 2D BLIT through the storage-type views | colour and zeta copies (§3.2, §3.3) | SU:86-153 |
+
+## 9. Fences and lost channel
+
+Rendering order is the channel order. `hw_flush` (end of a gpu-srv command buffer) emits a fence and waits
+for the one two command buffers back: MEASURED, without this limit glgears queued about 94 frames (the
+2 MiB vertex ring) and a later ring wait exceeded the 2 s fence timeout although the GPU was still working.
+Sequence numbers for ring segments and TIC slots are taken after the draw's methods are in the push buffer,
+so a fence emitted by a push buffer wrap while they are written does not release them early. Code, constant and vertex ring space are reused after the
+per-allocation sequence numbers pass (`wait_seq`). On a channel error `accel_lost` disables the 2D hooks and
+`accel3d_lost` drops all 3D and pipe hooks; colour copies not yet resolved are lost with the channel.
+
+## 10. Shader code generator
+
+The generator (`cg/`) lowers the vendor-neutral IR (`gpu/core/shader/ir.h`) to G80 ISA; it is specified in
+Part S below.
+
+## 11. UNVERIFIED and open items
+
+- Colour and zeta copies cost up to four full-surface 2D copies per command buffer that draws with depth.
+- Compression (ZETA_COMP_ENABLE, storage type 0x128) and ZCULL are not used.
+- GT200/GT215/MCP7x/MCP89: only the class numbers differ in this driver; not tested.
+- M2MF 0x5039 is bound but unused. MEASURED: a sequence of 4-byte `copy_linear` operations (TR:338-380 method
+  order) took a PGRAPH trap on the second copy with a VM fault (0x100c90 bit 31); not investigated further.
+  Copies use the 2D engine.
+- BLEND_INDEPENDENT 0x12e4 raises ILLEGAL_METHOD on G86 (MEASURED); it is sent only on GT215+ as Mesa does
+  (nv50_state.c:125-128), although rnndb lists it for all classes.
+
+# Part S: shaders (G80 / Tesla sm_1x code generator)
+
+Implementation: `gpu/drivers/nv-tesla/cg/` (namespace `fb::nvt`, internals `fb::nvt::cg`, encoders `fb::nvt::g80`):
+`g80_cg.h` (driver contract and entry points), `g80.h` (instruction encoders), `lir.h` (pre-encoded instructions on
+virtual registers), `isel.cc` (IR to LIR), `ra.cc` (liveness, linear scan, spilling), `emit.cc` (register and branch
+fixups, relocations, `g80_compile` / `g80_relocate`). Target: G84..G98 class, verified for G86 (GeForce 8400 GS,
+chipset 0x86, 3D class 0x8297) with `envydis -V g84`.
+
+Citation prefixes (Mesa = `src/gallium/drivers/nouveau/`, envytools = `docs/hw/graph/tesla/cuda/` unless noted):
+`E:` = `codegen/nv50_ir_emit_nv50.cpp`, `L:` = `codegen/nv50_ir_lowering_nv50.cpp`,
+`N:` = `codegen/nv50_ir_from_nir.cpp`, `P:` = `nv50/nv50_program.c`, `X:` = `nv50/nv50_3d.xml.h`,
+`G:` = envytools `envydis/g80.c`, `I:` = `isa.rst`, `C:` = `control.rst`, `T:` = `texture.rst`, `D:` = `data.rst`,
+`INT:` = `int.rst`. Nothing was copied from these sources. They were read to establish the encodings, and every
+encoding below is checked against envydis output by the host test.
+
+## S.1 Instruction formats
+
+G80 code is a stream of 32-bit little-endian words. Instructions are 4 bytes (short) or 8 bytes (long). The
+generator emits **long forms only**, so every instruction is 8-byte aligned and branch targets are simply
+`8 * index`. Instruction kinds by word 0 bits 0..1 and word 1 bits 0..1 (I:318-327, G:1544 `tabroot`):
+
+| w0[1:0] | w1[1:0] | kind |
+|---|---|---|
+| 0 | - | short normal (not emitted) |
+| 1 | 0 | long normal |
+| 1 | 1 | long normal + **exit** after the instruction |
+| 1 | 2 | long normal + **join** |
+| 1 | 3 | long immediate |
+| 2 | - | short control (not emitted) |
+| 3 | any | long control |
+
+The exit/join values in this table follow envydis (G:1548-1549, `tabroot`) and Mesa (`code[1] |= 0x2` for join, `|= 0x1` for
+exit, E:2145-2149). I:322-323 lists them the other way round. Two independent code sources agree, so the doc table is
+taken to be wrong. **UNVERIFIED** on hardware.
+
+The exit and join flags are not predicated: Mesa emits `OP_EXIT` / `OP_JOIN` as a nop with predicate "never"
+plus the flag (E:834 `emitNOP`, E:1949-1952). The generator does the same: `exit` = `f0000001 e0000001`, `join` =
+`f0000001 e0000002`. envydis prints them as `exit (never) nop` / `join (never) nop`.
+
+### S.1.1 Long normal fields (I:398-427, register fields G:312-352)
+
+| Bits | Field |
+|---|---|
+| w0 2..8 | destination register (7 bits). With w1 bit 3 set, 0x7f means "no destination" (G:893 `tablldst`), any other value means o[] |
+| w0 9..15 | source A register; w1 bit 21 selects a[] / s[] instead (G:829 `tablsw`) |
+| w0 16..22 | source B register, or c[] word offset (7 bits) when w0 bit 23 is set (G:854 `tablc2w`) |
+| w0 23 / 24 | source B / source C is c[bank][...] (I:406-407). B and C are never both c[] (G:854, G:880 `tablc3w`) |
+| w0 25 | $a post increment (not used) |
+| w0 26..27 + w1 bit 2 | $a register index (G:319 `lareg_bf`) |
+| w0 28..31 | primary opcode |
+| w1 3 | destination type (discard / o[]) |
+| w1 4..5, 6 | $c destination, $c write enable (E:262-282 `emitFlagsWr`) |
+| w1 7..11, 12..13 | predicate condition, $c source (E:246-260 `emitFlagsRd`). 0xf on $c0 = always gives `0x780` |
+| w1 14..20 | source C register, or c[] word offset when w0 bit 24 is set |
+| w1 22..25 | c[] bank (G:507 `lcmem_idx`) |
+| w1 26, 27 | modifier 1 / 2 (usually neg A / neg B) |
+| w1 29..31 | secondary opcode |
+
+Registers: `$r0..$r127`, of which the first REG_ALLOC_TEMP are usable; the others are "forced to 0" (I:110-115). The
+generator allocates `$r0..$r62` and uses `$r63` as the zero register (`kRZ`). That works because REG_ALLOC_TEMP is
+at most 63, and because the 6-bit fields of the immediate forms (I:429-431) can still name it. envydis notes that an
+instruction may hold $o registers (G:272-275); nothing in the references says what a write to a register above REG_ALLOC_TEMP does, so `$r63` is only ever read.
+FP result registers are kept inside `alloc_temp` (emit.cc raises it to `result_count`).
+
+Source operand slots as used by Mesa's forms: MAD form A@9, B@16, C@46 (E:487 `emitForm_MAD`), ADD form A@9,
+second source in the C field (E:516 `emitForm_ADD`). c[] operands: `setSrcFileBits` E:357-437 (bit 23 / 24, bank at
+w1 22).
+
+### S.1.2 Long immediate (I:374-396, E:302-315 `setImmediate`)
+
+`w0 = op | 1 | d << 2 | a << 9 | (imm & 0x3f) << 16`, `w1 = 3 | (imm >> 6) << 2`. Register fields are 6 bits.
+There is no predicate field, so the generator never predicates an immediate form (`Isel::emitp` rejects it).
+
+| Encoder | w0 | Notes | Source |
+|---|---|---|---|
+| `mov_imm` | `0x10008000` | bit 15 = b32 | G:779 |
+| `iadd_imm` | `0x20008000` | bit 22 sub, bit 28 subr, bit 8 sat | G:782, G:635 `tabaddop` |
+| `fadd_imm` | `0xb0000000` | neg A bit 15, neg imm bit 22, sat bit 8 | G:794 |
+| `fmul_imm` | `0xc0000000` | neg A bit 15, neg imm bit 22. The sat bit 8 is G200 only (`sm1satg200`, G:650) | G:796 |
+| `logic_imm` | `0xd0000000` and / `0xd0000100` or / `0xd0008000` xor | | G:799-801 |
+
+### S.1.3 Long control (I:433-450, E:1807-1862 `emitFlow`)
+
+`w0 = 3 | op << 28 | ((addr >> 2) & 0xffff) << 11`, `w1 = ((addr >> 18) & 0x3f) << 14 | predicate`. The address is
+an **absolute** byte address in the stage's code segment. Ops (G:1525-1541 `tabc`, E:2081-2109):
+
+| op | name | predicate | generator use |
+|---|---|---|---|
+| 0 | discard | yes | IR `Kill` |
+| 1 | bra | yes | if / else / loop back edge / `Cont`, the non-uniform lod loop |
+| 3 | ret | yes | not used (IR `Ret` becomes the exit sequence) |
+| 4 | breakaddr (prebreak) | no, w1 = 0 | IR `Loop` |
+| 5 | break | yes | IR `Break` |
+| 6 / 7 | quadon / quadpop | no | explicit derivative lookups |
+| 0xa | joinat | no, w1 = 0 | if with reconvergence |
+
+`emitFlow` sets the predicate field only for bra/break/discard/ret (E:1813-1822). joinat and breakaddr are emitted
+with `w1 = 0`, which envydis prints without a predicate (`IGNPRED`, G:1525-1541 `tabc`).
+**Relocation**: every bra / joinat / breakaddr gets a `G80Reloc{word}`. `g80_relocate` adds the upload offset to the
+24-bit address (E:1847-1858 record relocations with the same split: 16 bits at w0 11, 6 bits at w1 14).
+
+## S.2 Opcode table (long normal)
+
+All values are checked in `tmp/g80-test/g80_test.cc` (`golden::kTable`, 91 forms) against the words and against the
+envydis text.
+
+| Encoder | w0 / w1 base | envydis | Source |
+|---|---|---|---|
+| `fadd` | `b0000001` / `00000780`, neg A w1 26, neg B w1 27, B in the C field | `add rn f32 $r1 $r2 neg $r3` | E:1031 `emitFADD`, G:1394 |
+| `fmul` | `c0000001` / `00000780`, neg w1 27 (`m2neg`), rz w1 0xc000 | `mul rz f32 ...` | E:1153 `emitFMUL`, G:1413 |
+| `fmad` | `e0000001` / `00000780`, neg product w1 26, neg addend w1 27 | `add f32 $r1 neg (mul $r2 $r3) $r4` | E:980 `emitFMAD`, G:1436 |
+| `fminmax` | `b0000001` / `80000780` max, `a0000780` min; neg A/B w1 26/27, abs A/B w1 20/19 | `max f32 $r1 neg $r2 abs $r3` | E:948 `emitMINMAX`, G:1397-1400 |
+| `fset` | `b0000001` / `60000780 \| cc << 14` (4-bit cc) | `set $r1 l f32 $r2 $r3` | E:1299 `emitSET`, G:1100 `tabsetf` |
+| `cvt` | `a0000001` / type: `c4004000` f32<-f32, `44014000` f32<-s32, `44004000` f32<-u32, `8c004000` s32<-f32, `84004000` u32<-f32; rounding w1 17..18, integer rounding w1 27; neg w1 29, abs w1 20, sat w1 19 | `cvt rzi s32 $r1 f32 $r2` | E:1334 `roundMode_CVT`, E:1351 `emitCVT`, G:1345-1393 |
+| `preop` | `b0000001` / `c0000780` presin, `c0004780` preex2 | `preex2 f32 $r1 $r2` | E:1549 `emitPreOp`, G:1402-1403 |
+| `sfu` | `90000001` / subop << 29: 0 rcp, 2 rsqrt, 3 lg2, 4 sin, 5 cos, 6 ex2; neg w1 26, abs w1 20 (rcp/rsqrt/lg2 only) | `rsqrt f32 $r1 neg abs $r2` | E:1561 `emitSFnOp`, G:1337-1342 |
+| `iadd` | `20000001` / `04000780` (b32), sub w0 bit 22, subr w0 bit 28, B in C | `sub b32 $r1 $r63 $r3` | E:1084 `emitUADD`, G:1292, G:635 |
+| `imad24` | `60000001` / `60000780` d = lo32(u24 a * u24 b) + c | `add $r1 (mul u24 $r2 $r3) $r4` | INT:152-178, G:1321 |
+| `iminmax` | `30000001` / `84000780` / `a4000780`, signed w1 27 | `max s32 $r1 $r2 $r3` | E:948, G:1297-1301 |
+| `iset` | `30000001` / `64000780 \| cc << 14` (3-bit cc), signed w1 27 | `set $c1 # lg u32 $r2 $r63` | E:1299, G:1088 `tabseti` |
+| `logic` | `d0000001` / `04000780 \| op << 14`, not A w1 16, not B w1 17 | `xor b32 $r1 not $r2 $r3` | E:1602 `emitLogicOp`, G:1219 |
+| `inot` | `d0000001` / `0402c780`: mov2 of not B, with the source in A and B | `mov2 b32 $r1 $r2 not $r2` | E:1584 `emitNOT` |
+| `shift` | `30000001` / `c4000780` shl, `e4000780` shr, signed w1 27; immediate count w1 20 + w0 16..22 | `shr u32 $r1 $r2 0x18` | E:1653 `emitShift`, G:1303-1308 |
+| `mov` | `10000001` / `04000780 \| lanes << 14` | `(l1) mov b32 $r1 $r2` | E:755 `emitMOV`, G:1143 `tablane` |
+| `ld_c` | `10000001 \| word << 9` / `2400c780 \| bank << 22` | `ld $r1 b32 c1[$a1+0xc]` | E:619 `emitLOAD`, G:1164 `tabfcon`, G:451 (14-bit word) |
+| `ld_a` (VP) | `10000001 \| word << 9` / `0423c780` | `mov b32 $r1 a[0x14]` | E:619, G:1258 |
+| `st_o` (VP) | `00000001 \| word << 9` / `80c00780`, source in the C field | `st b32 o[0x1c] $r3` | E:692 `emitSTORE`, G:1263 |
+| `ld_l` / `st_l` | `d0000001 \| bytes << 9` / `40c00780` / `60c00780`; the st data register is in the DST field | `ld b32 $r1 l[$a1+0x10]` | E:619/692, G:1427-1428, G:565 (16-bit byte offset, G:449) |
+| `shl_a` | `00000001 \| areg << 2 \| cnt << 16` / `c0000780` | `shl $a1 $r2 0x4` | E:1640 `emitARL`, G:1265, D:111-127 |
+| `interp` | `80000001 \| (addr / 4) << 16` / mode << 16 (0 linear, 1 centroid, 2 perspective (w in A), 4 flat) | `interp $r1 cent v[0x14] $r3` | E:915 `emitINTERP`, G:1330-1334 |
+| `quadop` | `c0000001 \| lane << 16 \| qop3 << 20` / `80000780 \| qop0 << 26 \| qop1 << 24 \| qop2 << 22`, A@9 from lane `lane` (4 = dx: lane ^ 1, 5 = dy: lane ^ 2), C@46 own value | `quadop f32 sub subr sub subr $r1 dx $r2 $r2` | E:841 `emitQUADOP`, E:2114-2118 (ddx 0x99 lane 4, ddy 0xa5 lane 5), G:1417, G:1177-1217 |
+| `tex` | `f0000001 \| unit << 9 \| unit << 17 \| (argc - 1) << 22 \| (mask & 3) << 25`, cube `08000000`, fetch `01000000` / bias `20000000`, lod `40000000`, size `60000000`, `(mask & 0xc) << 12`, deriv w1 bit 3 | `texbias all $r4:#:#:$r5 $t3 $s3 $r4:$r5:$r6` | E:1688 `emitTEX`, E:1751 `emitTXQ`, G:1447-1462 |
+| `nop` | `f0000001` / `e0000000` | `(never) nop` | E:834, G:1480 |
+
+QUADOP qop values: 0 add (A + C), 1 subr (C - A), 2 sub (A - C), 3 mov2 (C). The order follows Mesa's `QUADOP(q, r, s,
+t)` macro (L:220), which packs lane 0 in the top bits. envydis prints qop0..qop3 in that order. The arithmetic
+meaning was derived from the ddx/ddy constants: 0x99 = (sub, subr, sub, subr) on dx gives `x[1] - x[0]` on both
+lanes of the upper row. **UNVERIFIED** on hardware, but it is consistent with Mesa's TXD lowering tables (L:991-997).
+
+## S.3 Memory spaces
+
+| Space | Access | Addressing |
+|---|---|---|
+| `a[]` (VP inputs) | `ld_a` (mov from a[] word) | word = input slot (S.6) |
+| `o[]` (VP results) | `st_o` | word = result slot |
+| `v[]` (FP interpolants) | `interp` | byte address = slot * 4. Front face is `v[0x3fc]` flat: ~0 front, 0 back (Mesa SV_FACE, `N:` sysval path) |
+| `c[0..15][]` | ALU operand B or C: c[bank][word], 7-bit word = byte offsets 0..0x1fc. Larger offsets or $a use `ld_c` (14-bit word = 64 KiB) | `$a + word * 4` (I:545-569) |
+| `l[]` | `ld_l` / `st_l` b32 | `$a + byte offset` (16 bits, not scaled, G:567) |
+
+`$a1` is the only address register used. It is written with `shl $a1, $rX, 4` (vec4 index to byte offset, D:113-127).
+$a registers are 16 bits wide (I:128).
+
+## S.4 Condition codes and predicates
+
+Flags (I:136-152): Z (bit 0), S (bit 1), C (bit 2), O (bit 3). For float results NaN sets both Z and S. The
+predicate table (5-bit condition on the selected $c) is at I:465-500 and G:1493 `tabp`. The generator uses only `e`
+(Z & ~S), `lg` (~Z) and always. IR booleans are tested with `set $cN # lg u32 x, $r63` (write $c only, no register
+destination): `lg` then means x != 0 and `e` means x == 0. This mirrors Mesa `handleSLCT` (L:1177-1205). $c0..$c3 are
+used round-robin by each lowering and never stay live across IR instructions.
+
+## S.5 Control flow
+
+Thread state and stack: I:266-285. Instruction semantics: C:20-110 (exit, bra, joinat, join, breakaddr, break) and
+C:183-204 (quadon/quadpop).
+
+| IR | Code |
+|---|---|
+| `If c` (reconverging) | `set $c # lg c, 0`; `joinat L_end`; `(e $c) bra L_else`; ...; `L_end: join nop` |
+| `If c` (an arm ends in Break/Cont/Ret, or if depth > 6) | as above without `joinat` / `join`, as Mesa visit(nir_if) does (N:1572-1630) |
+| `Else` | `bra L_end`; `L_else:` |
+| `Loop` / `EndLoop` | `breakaddr L_end`; `L_head:` ... `bra L_head`; `L_end:` (N:1640-1655) |
+| `Break` / `Cont` | `break` / `bra L_head`. Mesa also turns continue into a branch to the loop head (L:1238 `handlePRECONT` / `handleCONT`) |
+| `Kill [c]` | `[(lg $c)] discard` |
+| `Ret` | the exit sequence (VP: `st o[]` of every result; FP: result register moves) + `exit` nop |
+
+"bra: if only some threads take it, one path is chosen as the active one, the other is suspended until the active
+path exits or rejoins" (C:36-40). "join: switches to other diverged execution paths on the same stack level, until
+they've all reached the join point, then pops off the entry" (C:76-80). The host simulator implements exactly this
+model (stack entries: branch, joinat, breakaddr, quadon). When every active lane has exited or broken, it resumes
+the next stack entry. Resuming a joinat entry that way continues *after* the join instruction:
+**UNVERIFIED** (not documented; the generator only reaches that case when lanes break or exit inside a joined if).
+
+`quadon` "temporarily enables all threads in the current quad, even if they were disabled before [by diverging,
+exitting, or not getting started at all]" (C:193-201). Its writes therefore reach registers of lanes that wait on
+another path. The allocator gives every value defined between `quadon` and `quadpop` a register that no other value
+uses (ra.cc register class). The test `fp_txd_divergent` fails without this.
+
+## S.6 Program I/O and driver state (contract in `g80_cg.h`)
+
+VP inputs (P:42-95): attribute location L with read-component mask m sets nibble `L % 8` of `VP_ATTR_EN[L / 8]` to
+m. The enabled components are numbered consecutively in location order, giving the a[] words. Then come vertex id
+(`VP_GP_BUILTIN_ATTR_EN` `VERTEX_ID 0x1 | DRAW_ARRAYS_ADD_START 0x1000`) and instance id (`INSTANCE_ID 0x10`), in
+that order (X:1487-1491, P:93-96). If nothing is enabled, `attr_en[0] = 0xf` (P:85-91).
+
+VP results: position is result slots 0..3. The other outputs follow in module order, one slot per written component
+(`G80Program::outputs[i] = {slot, mask}`), and `result_count` = number of slots. Clip distances set `clip_mask`.
+
+FP inputs (P:147-207): first the position components that are read, with `w` always included (`UMASK` = interp_ctrl
+bits 24..27). Then the non-flat inputs, then the flat inputs, each with only the components it reads. Slots are
+consecutive. `interp_ctrl = UMASK << 24 | nonflat << 16 | count` (X:1821-1834). The driver adds the map offset in bits
+8..15. Perspective inputs: `w = rcp(interp linear v[pos.w])`, then `interp v[slot] * w` (Mesa FP prologue,
+N:1516-1518). `kFragCoord.y` = `y * c0[0x10] + c0[0x14]`, `kPointCoord.y` = `t * c0[0x18] + c0[0x1c]` (driver
+buffer layout in `g80_cg.h`).
+
+FP results (P:209-250): colour n component c in `$r(4n + c)`; depth in `$r(result_count - 1)` after the colours;
+`result_count = 4` without outputs. `fp_control`: `MULTIPLE_RESULTS 0x1` for more than one colour,
+`EXPORTS_Z 0x100` with `fp_ctrl_196c = 0x11`, `USES_KIL 0x100000` (P:405-416, X:1843-1845). `alloc_temp = max(4, used
+registers)` (P:396).
+
+Constants: IR binding b is c[b + 1]; c[0] is the driver's. Binding >= 15 is refused.
+
+## S.7 Textures (T:20-100, E:1688-1767, L:774-1061)
+
+Arguments in one register tuple, in the order x, y, z, layer (integer), reference, bias/lod (T:28-30). The same tuple
+receives the results, packed in mask order (`$r4:#:#:$r5` for mask 0x9). Tuples of 3..4 registers are aligned to 4,
+pairs to 2 (I:117-125 for the 64/128-bit register rule). At most 4 arguments (2-bit count field).
+
+| IR | Code |
+|---|---|
+| `Tex` | `texauto` (implicit derivatives in FP; lod 0 in VP) |
+| `Txp` | coordinates (and a reference not in .w) times `rcp(q)` |
+| `Txb` / `Txl` with a quad-uniform value (immediate / constant) | `texbias` / `texlod` |
+| `Txl` with a register lod | `joinat`; per lane l: `quadop subr` against lane l's lod writing `$c`, `(e $c) bra L_tex`; `L_tex: texlod`; `join` (L:955-986) |
+| `Txb` with a register bias | group index g = highest quad lane with the same bias (quadop compares), then per group a predicated `texbias` with the whole quad's coordinates (L:889-953) |
+| `Txd` | 4 x { `quadon`; broadcast lane l's coordinates; build the quad around lane l from its ddx/ddy (L:991-997 tables); `texauto deriv`; `quadpop`; `(l<l>) mov` of the results } (L:989-1061) |
+| `Txf` | `texfetch`, integer x, y, z, layer, lod |
+| `Txs` | `texsize`, integer lod in, (w, h, d, levels) out (T:85-96) |
+| cube | coordinates divided by the largest magnitude before the lookup (L:782-795) |
+| array layer | `cvt rni u32` of the float layer, then `min 511` (L:832) |
+| shadow | the hardware returns one component (mask 1); the result is `(r, 0, 0, 1)` |
+
+## S.8 IR lowerings without a single G80 instruction
+
+| IR | Lowering | Source |
+|---|---|---|
+| `IMul` | 3 x `mad u24` + 2 x `shr 24` + `shl 24`: lo32 = a0*b0 + ((a1*b0 + a0*b1) << 24) on 24-bit parts | L:476 `handleMUL` (same identity) |
+| `IDiv` / `UDiv` / `IMod` / `UMod` | f32 reciprocal lowered by 2 ulp (`add -2` on the bits), truncating `mul rz` + `cvt rzi`, remainder, second quotient step, 2 final corrections; signed variants via |x| = max(x, -x) and a sign fix; x / 0 = 0 and x % 0 = 0 as in the IR | L:508-600 `handleDIV` / `handleMOD` |
+| `IAbs` / `INeg` | `max s32 (a, 0 - a)` / `sub $r63, a` | |
+| shifts | register count `and 31` first; immediate count masked | IR `& 31` semantics |
+| `F2I` / `F2U` | `cvt rzi` (saturating, G:140 note) AND `set eq x, x` (NaN gives 0) | |
+| float `neg` / `abs` where no modifier bit exists | `xor` / `and` / `or` of the sign bit (bit exact) | |
+| `sat` | `cvt sat f32` then `max x, $r63` (cvt.sat keeps NaN, G:142 note; the G84 `mul` has no sat, G:650) | |
+| `Div` / `Sqrt` | `a * rcp(b)` / `rcp(rsqrt(x))` | L:`handleDIV`, `handleSQRT` |
+| `Exp2` / `Sin` / `Cos` | `preex2` / `presin`, then the SFU op | E:1549 |
+| `Pow` | `ex2(preex2(lg2(x) * y))`, with pow(x, 0) = 1 forced by a predicated move | |
+| `Fract` | `min(x - floor(x), 0x3f7fffff)` | IR definition |
+| `Sign` | `cvt f32 s32 ((x < 0) - (x > 0))` on the set masks; NaN gives 0 | |
+| `Sel` | `set $c # lg c, 0`, `mov d, s2`, `(lg $c) mov d, s1` | L:1177 `handleSLCT` |
+| `Ddx` / `Ddy` | `quadop 0x99 dx` / `quadop 0xa5 dy` | E:2114-2118 |
+| relative temp arrays | array in l[]; `shl $a1, idx + base, 4`; `set $c # l u32 idx, len`; `(lg $c) ld/st l[$a1 + off]`; out of range reads 0 and drops stores (as `interp.cc`) | |
+| relative constants | same with `ld c[bank][$a1 + word]`, limit = the binding's vec4 count | |
+
+## S.9 Refused (compile error with a reason, never wrong code)
+
+Sampler unit >= 16; cube map arrays (need `texprep cube`, G:1465, which is D3D10.1 only, GT215+); texel fetch from cube maps; more than 4 texture
+arguments (shadow cube or shadow 2D array with bias/lod); `Txb` and `Txd` in vertex programs; constant binding >= 15
+or offset >= 64 KiB; vertex attribute location >= 16; more than 128 a[] / o[] / interpolant slots; colour index >= 8;
+l[] beyond `max_local_bytes` (default 2048) or 64 KiB; unsupported input/output semantics.
+
+## S.10 UNVERIFIED items
+
+- Exit / join flag values (S.1): envydis and Mesa against the envytools doc table.
+- Whether a joinat entry popped by unwinding (all lanes broke or exited) resumes after the join instruction (S.5).
+- QUADOP operand roles (A from the selected lane, C own value) and the add/subr/sub/mov2 arithmetic (S.2).
+- `min` / `max` with one NaN operand return the other operand (the simulator assumes IEEE minNum, like the IR).
+- `preex2` saturation for |x| >= 128 and the `presin` range reduction (the simulator models preex2 as 7.23 fixed point after the
+  envydis comment at G:1404-1410).
+- `cvt` from f32 with integer rounding saturates and NaN converts to `0x80000000` / 0; the generator does not depend
+  on this (NaN is masked separately).
+- The tuple alignment requirement of tex arguments / results (Mesa RA aligns them; the generator aligns 2/4).
+- The 511 layer limit (Mesa clamps the same way, L:832).
+- The front-face interpolant `v[0x3fc]` being ~0 / 0 (Mesa `SV_FACE` lowering).
+- `$r63` reads 0 in every program (true when REG_ALLOC_TEMP <= 63, I:110-115).
+
+## S.11 Host test
+
+`tmp/run_tests.sh g80_test` builds `tmp/g80-test/g80_test.cc` with the generator and the IR interpreter:
+- the golden encoding table (envydis text check with `G80_ENVYDIS=<envydis>`);
+- contract checks (attribute enables, result slots, interpolant control, FP control, relocations);
+- refusals;
+- differential execution against `gpu/core/shader/interp` on `tmp/g80-test/sim.h`, a bit-level decoder of the
+  emitted words with a quad of 4 lanes and the stack model of S.5. It covers float/int ALU, conversions,
+  divergent control flow with both path orders, partial quads, kill, relative addressing, spilling at 9..24
+  registers, all texture forms and 400 random structured programs.
+
+Programs are dumped with `G80_DUMP=<dir>` and checked with
+`envydis -m g80 -V g84 -O vp|fp -i -n <file>` (no `???` / unknown in any program).

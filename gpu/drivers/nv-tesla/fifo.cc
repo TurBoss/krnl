@@ -119,8 +119,12 @@ bool chan_init(Device& d) {
     // (nouveau_channel_prep / nv50_dmaobj_new defaults).
     dmaobj(d, inst + kObjPush, 0x7fc00000 | 0x02, 0, kVmLimit);
     dmaobj(d, inst + kObjVm, 0x7fc00000 | 0x3d, 0, kVmLimit);
-    d.vwr32(inst + kObj2d, 0x502d); // nv50_gr_object_bind
-    if (!ramht_insert(d, kHandleVm, kEngnDma, kObjVm) || !ramht_insert(d, kHandle2d, kEngnGr, kObj2d))
+    // nv50_gr_object_bind: class in word 0 (g84_gr sclass: 0x502d, 0x5039, per-chipset 3D class)
+    d.vwr32(inst + kObj2d, 0x502d);
+    d.vwr32(inst + kObjM2mf, 0x5039);
+    d.vwr32(inst + kObj3d, d.chip->cls_3d);
+    if (!ramht_insert(d, kHandleVm, kEngnDma, kObjVm) || !ramht_insert(d, kHandle2d, kEngnGr, kObj2d) ||
+        !ramht_insert(d, kHandleM2mf, kEngnGr, kObjM2mf) || !ramht_insert(d, kHandle3d, kEngnGr, kObj3d))
         return d.fail("fifo: ramht full");
 
     const uint64_t ramfc = inst + l.ramfc, ib = c.gpfifo.va();
@@ -233,6 +237,10 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     fifo_poll_errors(d);
     gr_poll_errors(d);
     if (d.status == before) d.fail("fifo: fence timeout");
+    const Mmio& m = d.mmio;
+    d.log("fifo: timeout on seq ", seq, " reached ", m.rd(userd(d, kUserdRef)));
+    d.log("fifo: gp get/put ", uint64_t{m.rd(userd(d, kUserdGpGet))} << 32 | m.rd(userd(d, kUserdGpPut)));
+    d.log("fifo: pgraph status ", m.rd(0x400700), " trap/method ", m.rd(0x400704));
     accel_lost(d);
     return false;
 }
