@@ -368,6 +368,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - Mipmapped, array, cube and 3D textures need the `GFX4_2D` layout (HALIGN/VALIGN 4 elements; level 1
     below level 0, levels 2+ to the right of level 1, QPitch = slice height aligned to VALIGN). Every
     level and slice is written through a single-level linear render target at its computed offset.
+  - Mipmapped 1D and 1D array textures use the linear `GFX9_1D` layout: levels side by side at 64 element
+    alignment, one row per layer, QPitch in elements and no surface pitch.
   - Plain 2D textures with one level are sampled directly from the linear surface.
 - **Shadow coherency:**
   - Shadows are matched by pool offset and parameters. They live in GPU-only LMEM, or with a full-size BAR in
@@ -386,7 +388,6 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Per-draw software fallback** (`pipe_draw_supported`, a new optional gpu-srv hook):
   - vertex formats without a Gen12 equivalent;
   - render target formats that cannot be rendered;
-  - 1D arrays and mipmapped 1D textures;
   - texture units 16 and above.
 
   Shaders the backend rejects (register pressure, more than 32 VUE slots) fall back per shader.

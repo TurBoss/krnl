@@ -105,7 +105,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
     r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4;
     r.Width = h.width - 1, r.Height = h.height - 1;
-    r.SurfacePitch = h.pitch - 1;
+    r.SurfacePitch = h.type == kSurftype1D ? 0 : h.pitch - 1; // ignored for 1D
     r.SurfaceQPitch = h.qpitch >> 2;
     r.MOCS = kMocs;
     r.EnableUnormPathInColorPipe = !h.integer;

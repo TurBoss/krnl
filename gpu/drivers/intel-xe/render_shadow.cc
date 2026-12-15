@@ -63,6 +63,8 @@ struct Layout {
     uint64_t bytes = 0;
 };
 
+bool is_1d(const P::Texture& t) { return t.target == abi::PipeTexTarget::k1D || t.target == abi::PipeTexTarget::k1DArray; }
+
 uint32_t aw(const P::Texture& t, const Layout& y, uint32_t l) { return align(minify(t.width, l), 4 * y.bw); }
 uint32_t ah(const P::Texture& t, const Layout& y, uint32_t l) { return align(minify(t.height, l), 4 * y.bw); }
 
@@ -71,6 +73,11 @@ Layout layout(const P::Texture& t) {
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     y.bw = fi.compressed ? 4 : 1, y.bpb = fi.bytes;
     uint32_t sw = t.width, sh = t.height;
+    if (is_1d(t)) { // GFX9_1D: levels side by side, aligned to 64 elements, QPitch in elements (isl_get_qpitch)
+        for (uint32_t l = 0; l < t.levels; ++l) y.qpitch_px += align(minify(t.width, l), 64);
+        y.pitch = y.qpitch_px * y.bpb, y.bytes = uint64_t{y.pitch} * layer_count(t);
+        return y;
+    }
     if (t.levels > 1) {
         const uint32_t bottom = aw(t, y, 1) + (t.levels > 2 ? aw(t, y, 2) : 0);
         uint32_t right = ah(t, y, 0);
@@ -88,6 +95,10 @@ Layout layout(const P::Texture& t) {
 
 uint64_t image_offset(const P::Texture& t, const Layout& y, uint32_t l, uint32_t z) {
     uint32_t x = 0, row = z * y.qpitch_px;
+    if (is_1d(t)) {
+        for (uint32_t k = 0; k < l; ++k) x += align(minify(t.width, k), 64);
+        return uint64_t{z} * y.pitch + uint64_t{x} * y.bpb;
+    }
     for (uint32_t k = 0; k < l; ++k) {
         if (k == 1) x += aw(t, y, 1);
         else row += ah(t, y, k);
@@ -166,7 +177,7 @@ bool upload_tex(Device& d, Shadow& s, const P::Texture& t) {
             c.src.addr = pool_va(d, t.mem.vram + P::linear_offset(t, l, z));
             c.src.format = uf, c.src.integer = true, c.src.width = w, c.src.height = h, c.src.pitch = w * fi.bytes;
             c.dst = c.src;
-            c.dst.addr = s.mem.gtt + image_offset(t, y, l, z), c.dst.pitch = y.pitch;
+            c.dst.addr = s.mem.gtt + image_offset(t, y, l, z), c.dst.pitch = is_1d(t) ? align(w * y.bpb, 64) : y.pitch;
             c.w = w, c.h = h;
             if (!list.push(c)) return false;
         }
@@ -225,7 +236,7 @@ bool resolve_range(Device& d, const P::Mem& m) {
 bool needs_shadow(const P::Texture& t) {
     return t.levels > 1 || layer_count(t) > 1 || t.target == abi::PipeTexTarget::k3D ||
            t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray ||
-           t.target == abi::PipeTexTarget::k2DArray;
+           t.target == abi::PipeTexTarget::k2DArray || t.target == abi::PipeTexTarget::k1DArray;
 }
 
 // PipeTexture swizzle selector -> RENDER_SURFACE_STATE shader channel select (SCS_ZERO 0, ONE 1, RED 4 ..)
@@ -256,8 +267,7 @@ bool depth_supported(Device& d, const P::Surface& zs) {
 
 bool tex_supported(Device&, const P::Texture& t) {
     if (fmt_tex(t.fmt) == kNoSurfaceFormat || !t.width || !t.height || t.width > 16384 || t.height > 16384) return false;
-    if (t.target == abi::PipeTexTarget::k1DArray) return false;
-    if (t.target == abi::PipeTexTarget::k1D && t.levels > 1) return false;
+    if (is_1d(t) && (P::fmt_info(t.fmt).compressed || t.height != 1)) return false;
     if ((t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) && t.depth % 6) return false;
     return t.levels <= 15;
 }
@@ -330,7 +340,8 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     out.min_lod = t.base_level < t.levels ? t.base_level : t.levels - 1;
     out.levels = top >= out.min_lod ? top - out.min_lod + 1 : 1;
     switch (t.target) {
-    case abi::PipeTexTarget::k1D: out.type = kSurftype1D; break;
+    case abi::PipeTexTarget::k1D:
+    case abi::PipeTexTarget::k1DArray: out.type = kSurftype1D; break;
     case abi::PipeTexTarget::k3D: out.type = kSurftype3D; break;
     case abi::PipeTexTarget::kCube:
     case abi::PipeTexTarget::kCubeArray: out.type = kSurftypeCube; break;
