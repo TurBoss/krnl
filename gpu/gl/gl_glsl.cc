@@ -71,6 +71,8 @@ constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + k
 
 // Texture units of the fixed-function pipe: the immediate and array paths feed two coordinate sets
 constexpr uint32_t kFfPipeUnits = 2;
+// Sampler unit of the window-space image of pixel draws, bound by pix_rect
+constexpr uint8_t kPixImageUnit = 0xffu;
 
 // Texture environment of a unit; all zero when the unit is off (GL 2.1 section 3.8.13)
 struct FfUnitKey {
@@ -1144,6 +1146,7 @@ void emit_textures(const ProgObj& p) {
     for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i) {
         const sl::SamplerUnit& su = p.prg.samplers[i];
         const uint32_t unit = p.units[i], k = sampler_tgt(su.target);
+        if (unit == kPixImageUnit) continue;
         const GlTexture* t = sampler_tex(g, unit, su.target);
         if (t && (!t->pipe_handle || !(t->pipe_defined & 1u))) t = nullptr;
         const bool mip = t && t->min_filter != GL_NEAREST && t->min_filter != GL_LINEAR;
@@ -1276,11 +1279,17 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
     return true;
 }
 
-void emit_program_state(ProgObj& p) {
-    flush_tris();
+void refresh_textures(const ProgObj& p) {
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i)
-        if (GlTexture* t = sampler_tex(g, p.units[i], p.prg.samplers[i].target); t && t->pipe_stale) tex_pipe_refresh(*t);
+        if (GlTexture* t = p.units[i] == kPixImageUnit ? nullptr : sampler_tex(g, p.units[i], p.prg.samplers[i].target);
+            t && t->pipe_stale)
+            tex_pipe_refresh(*t);
+}
+
+void emit_program_state(ProgObj& p) {
+    flush_tris();
+    refresh_textures(p);
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
     w[1] = p.vs_id, w[2] = p.fs_id;
@@ -1292,7 +1301,7 @@ void emit_program_state(ProgObj& p) {
 }
 
 // State and vertex bindings of a draw over vertices [lo, hi]; extra = streamed index bytes to reserve.
-ProgObj* ff_resolve_program();
+ProgObj* ff_resolve_program(uint32_t pix = 0);
 
 ProgObj* active_prog() {
     GlslState* st = S();
@@ -1514,6 +1523,12 @@ void pix_uniform(ProgObj& p, const char* name, const float* v, uint32_t n) {
     }
 }
 
+uint32_t pix_image_slot(const ProgObj& p) {
+    for (uint32_t i = 0; i < p.units.size(); ++i)
+        if (p.units[i] == kPixImageUnit) return i;
+    return 0;
+}
+
 // Draws [x0, x1) x [y0, y1) in GL window coordinates at depth z with the bound image texture.
 void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, float z) {
     GlContext& g = ctx();
@@ -1532,19 +1547,22 @@ void pix_rect(ProgObj& p, uint32_t tex, float x0, float y0, float x1, float y1, 
     w[5] = w[6] = w[7] = fbits(0.0f), w[8] = w[9] = fbits(1.0f), w[10] = 0;
     emit(key_of(GpuCmdOp::kPipeSetRaster), w, 11);
     emit_constants(p);
+    // Fixed-function pixel programs sample the image next to the enabled texture units
+    const uint32_t slot = pix_image_slot(p);
+    if (p.units.size() > 1u) emit_textures(p);
     hdr(w, GpuCmdOp::kPipeSetTexture, 8);
-    w[1] = 1, w[2] = 0, w[3] = tex, w[4] = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
+    w[1] = 1, w[2] = slot, w[3] = tex, w[4] = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
     w[5] = abi::kPipeSwzR | abi::kPipeSwzG << 8 | abi::kPipeSwzB << 16 | static_cast<uint32_t>(abi::kPipeSwzA) << 24;
     w[6] = w[7] = 0;
-    emit(kKeyTex + kMaxUnits, w, 8);
+    emit(kKeyTex + kMaxUnits + slot, w, 8);
     hdr(w, GpuCmdOp::kPipeSetSampler, 18);
-    w[1] = 1, w[2] = 0;
+    w[1] = 1, w[2] = slot;
     w[3] = w[4] = w[5] = static_cast<uint32_t>(abi::PipeWrap::kClampToEdge);
     w[6] = w[7] = static_cast<uint32_t>(abi::PipeFilter::kNearest);
     w[8] = static_cast<uint32_t>(abi::PipeMipFilter::kNone);
     w[9] = w[10] = fbits(0.0f), w[11] = fbits(1000.0f), w[12] = 1, w[13] = abi::kPipeNone;
     for (int c = 0; c < 4; ++c) w[14 + c] = 0;
-    emit(kKeySamp + kMaxUnits, w, 18);
+    emit(kKeySamp + kMaxUnits + slot, w, 18);
     const float cx0 = 2.0f * x0 / fw - 1.0f, cx1 = 2.0f * x1 / fw - 1.0f;
     const float cy0 = 2.0f * y0 / fh - 1.0f, cy1 = 2.0f * y1 / fh - 1.0f, cz = 2.0f * z - 1.0f;
     const float v[24] = {cx0, cy0, cz, 1.0f, 0.0f, 0.0f, cx1, cy0, cz, 1.0f, 1.0f, 0.0f,
@@ -1720,7 +1738,8 @@ GLenum ff_tex_base(const GlContext& g, uint32_t unit, uint32_t k) {
     return t->base_fmt == GL_DEPTH_COMPONENT ? t->depth_mode : t->base_fmt;
 }
 
-FfKey ff_state_key() {
+// pix: fragments of glDrawPixels (1) or glBitmap (2) at the raster position; vertex stages do not apply
+FfKey ff_state_key(uint32_t pix = 0) {
     const GlContext& g = ctx();
     FfKey k{};
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
@@ -1736,6 +1755,10 @@ FfKey ff_state_key() {
     }
     const uint32_t af = ff_alpha_code(g);
     const uint32_t fm = ff_fog_code(g);
+    if (pix) {
+        k.state = (af << 8) | (fm << 11) | uint64_t{pix} << 48;
+        return k;
+    }
     const uint32_t lit = g.lighting_en ? 1u : 0u;
     uint32_t lm = 0u;
     if (lit) {
@@ -1873,109 +1896,125 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const bool sum = ((key >> 31) & 1u) != 0u;
     const bool two_side = ((key >> 32) & 1u) != 0u, local = ((key >> 33) & 1u) != 0u, sep = ((key >> 34) & 1u) != 0u;
     const uint32_t cm_bits = static_cast<uint32_t>(key >> 35) & 0xfu, cm_faces = static_cast<uint32_t>(key >> 39) & 3u;
+    const uint32_t pix = static_cast<uint32_t>(key >> 48) & 3u;
 
     // --- Vertex shader ---
-    sb_add(vs, "void main() {\n");
-    sb_add(vs, "  gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n");
-    uint32_t gen_all = 0; // bit per mode code in use
-    for (uint32_t i = 0; i < 8u; ++i) gen_all |= 1u << (fk.gen >> (i * 3u) & 7u);
-    const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u) || (gen_all & 0x2cu);
-    if (need_ep) sb_add(vs, "  vec4 ep = gl_ModelViewMatrix * gl_Vertex;\n");
-    // Texture coordinate generation (GL 2.1 section 2.11.4)
-    if (gen_all & 0x38u) {
-        sb_add(vs, nrm || (gen_all & 0x28u) ? "  vec3 tn = normalize(gl_NormalMatrix * gl_Normal);\n"
-                                            : "  vec3 tn = gl_NormalMatrix * gl_Normal;\n");
-        if (gen_all & 0x28u) sb_add(vs, "  vec3 tr = reflect(normalize(ep.xyz), tn);\n");
-        if (gen_all & 0x08u) {
-            sb_add(vs, "  float tm = 2.0 * sqrt(tr.x * tr.x + tr.y * tr.y + (tr.z + 1.0) * (tr.z + 1.0));\n");
-            sb_add(vs, "  vec2 tsph = tm != 0.0 ? tr.xy / tm + 0.5 : vec2(0.5);\n");
+    if (pix) {
+        // Window-space image quad; texture coordinates and fog distance of the raster position (GL 2.1 3.6.5)
+        sb_add(vs, "attribute vec4 pos;\nattribute vec2 tc;\nvarying vec2 pix_tc;\nuniform float ff_pix_fog;\n");
+        for (uint32_t u = 0; u < kFfPipeUnits; ++u)
+            if (fk.unit[u].mode) sb_add(vs, "uniform vec4 ff_pix_tc"), vs.push(static_cast<char>('0' + u)), sb_add(vs, ";\n");
+        sb_add(vs, "void main() {\n  gl_Position = pos;\n  pix_tc = tc;\n");
+        for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+            if (!fk.unit[u].mode) continue;
+            const char n = static_cast<char>('0' + u);
+            sb_add(vs, "  gl_TexCoord["), vs.push(n), sb_add(vs, "] = ff_pix_tc"), vs.push(n), sb_add(vs, ";\n");
         }
-    }
-    for (uint32_t u = 0; u < 2u; ++u) {
-        if (!(u ? t1 : t0)) continue;
-        const char unit[2] = {static_cast<char>('0' + u), 0};
-        sb_add(vs, "  {\n    vec4 tc = gl_MultiTexCoord"); sb_add(vs, unit); sb_add(vs, ";\n");
-        for (uint32_t c = 0; c < 4u; ++c) {
-            const uint32_t m = fk.gen >> (u * 12u + c * 3u) & 7u;
-            if (!m) continue;
-            const char comp[2] = {"stpq"[c], 0}, plane[2] = {"STRQ"[c], 0}, xyz[2] = {"xyz"[c < 3 ? c : 0], 0};
-            sb_add(vs, "    tc."); sb_add(vs, comp); sb_add(vs, " = ");
-            if (m == 1u || m == 2u) {
-                sb_add(vs, m == 1u ? "dot(gl_Vertex, gl_ObjectPlane" : "dot(ep, gl_EyePlane");
-                sb_add(vs, plane); sb_add(vs, "["); sb_add(vs, unit); sb_add(vs, "])");
-            } else if (m == 3u) {
-                sb_add(vs, "tsph."); sb_add(vs, xyz);
-            } else {
-                sb_add(vs, m == 4u ? "tn." : "tr."); sb_add(vs, xyz);
-            }
-            sb_add(vs, ";\n");
-        }
-        sb_add(vs, "    gl_TexCoord["); sb_add(vs, unit); sb_add(vs, "] = gl_TextureMatrix["); sb_add(vs, unit);
-        sb_add(vs, "] * tc;\n  }\n");
-    }
-    // Signed eye z, abs() per fragment: a primitive crossing the eye plane must not interpolate |z| (GL 2.1 3.10)
-    if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = ep.z;\n");
-    if (clip != 0u) sb_add(vs, "  gl_ClipVertex = ep;\n");
-    if (!lit) {
-        sb_add(vs, "  gl_FrontColor = gl_Color;\n");
-        if (csum) sb_add(vs, "  gl_FrontSecondaryColor = gl_SecondaryColor;\n");
+        if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = ff_pix_fog;\n");
+        sb_add(vs, "}\n");
     } else {
-        // GL 2.1 section 2.14.1 per face; colour material members read the vertex colour
-        if (lm != 0u) {
-            if (nrm) sb_add(vs, "  vec3 N = normalize(gl_NormalMatrix * gl_Normal);\n");
-            else     sb_add(vs, "  vec3 N = gl_NormalMatrix * gl_Normal;\n");
-            sb_add(vs, local ? "  vec3 VE = -normalize(ep.xyz);\n" : "  vec3 VE = vec3(0.0, 0.0, 1.0);\n");
+        sb_add(vs, "void main() {\n");
+        sb_add(vs, "  gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n");
+        uint32_t gen_all = 0; // bit per mode code in use
+        for (uint32_t i = 0; i < 8u; ++i) gen_all |= 1u << (fk.gen >> (i * 3u) & 7u);
+        const bool need_ep = (fm != 0u) || (clip != 0u) || (lit && lm != 0u) || (gen_all & 0x2cu);
+        if (need_ep) sb_add(vs, "  vec4 ep = gl_ModelViewMatrix * gl_Vertex;\n");
+        // Texture coordinate generation (GL 2.1 section 2.11.4)
+        if (gen_all & 0x38u) {
+            sb_add(vs, nrm || (gen_all & 0x28u) ? "  vec3 tn = normalize(gl_NormalMatrix * gl_Normal);\n"
+                                                : "  vec3 tn = gl_NormalMatrix * gl_Normal;\n");
+            if (gen_all & 0x28u) sb_add(vs, "  vec3 tr = reflect(normalize(ep.xyz), tn);\n");
+            if (gen_all & 0x08u) {
+                sb_add(vs, "  float tm = 2.0 * sqrt(tr.x * tr.x + tr.y * tr.y + (tr.z + 1.0) * (tr.z + 1.0));\n");
+                sb_add(vs, "  vec2 tsph = tm != 0.0 ? tr.xy / tm + 0.5 : vec2(0.5);\n");
+            }
         }
-        for (uint32_t f = 0; f < (two_side ? 2u : 1u); ++f) {
-            const char* mat = f ? "gl_BackMaterial." : "gl_FrontMaterial.";
-            const bool track = cm && (cm_faces >> f & 1u);
-            auto member = [&](const char* var, const char* name, uint32_t bit) {
-                sb_add(vs, "  vec4 "); sb_add(vs, var); sb_add(vs, " = ");
-                if (track && (cm_bits & bit)) sb_add(vs, "gl_Color");
-                else { sb_add(vs, mat); sb_add(vs, name); }
+        for (uint32_t u = 0; u < 2u; ++u) {
+            if (!(u ? t1 : t0)) continue;
+            const char unit[2] = {static_cast<char>('0' + u), 0};
+            sb_add(vs, "  {\n    vec4 tc = gl_MultiTexCoord"); sb_add(vs, unit); sb_add(vs, ";\n");
+            for (uint32_t c = 0; c < 4u; ++c) {
+                const uint32_t m = fk.gen >> (u * 12u + c * 3u) & 7u;
+                if (!m) continue;
+                const char comp[2] = {"stpq"[c], 0}, plane[2] = {"STRQ"[c], 0}, xyz[2] = {"xyz"[c < 3 ? c : 0], 0};
+                sb_add(vs, "    tc."); sb_add(vs, comp); sb_add(vs, " = ");
+                if (m == 1u || m == 2u) {
+                    sb_add(vs, m == 1u ? "dot(gl_Vertex, gl_ObjectPlane" : "dot(ep, gl_EyePlane");
+                    sb_add(vs, plane); sb_add(vs, "["); sb_add(vs, unit); sb_add(vs, "])");
+                } else if (m == 3u) {
+                    sb_add(vs, "tsph."); sb_add(vs, xyz);
+                } else {
+                    sb_add(vs, m == 4u ? "tn." : "tr."); sb_add(vs, xyz);
+                }
                 sb_add(vs, ";\n");
-            };
-            sb_add(vs, "  {\n");
-            member("ma", "ambient", 1u), member("md", "diffuse", 2u), member("ms", "specular", 4u);
-            member("me", "emission", 8u);
-            sb_add(vs, "  vec3 acc = me.rgb + gl_LightModel.ambient.rgb * ma.rgb;\n  vec3 spc = vec3(0.0);\n");
-            if (lm != 0u) {
-                sb_add(vs, f ? "  vec3 n = -N;\n" : "  vec3 n = N;\n");
-                sb_add(vs, "  float sh = "); sb_add(vs, mat); sb_add(vs, "shininess;\n");
             }
-            for (uint32_t i = 0; i < 8u; ++i) {
-                if (!((lm >> i) & 1u)) continue;
-                auto ls = [&](const char* m) {
-                    sb_add(vs, "gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "]."); sb_add(vs, m);
-                };
-                sb_add(vs, "  {\n    vec4 lp = "); ls("position"); sb_add(vs, ";\n");
-                // Attenuation and spotlight factor scale the whole light (GL 2.1 section 2.14.1)
-                sb_add(vs, "    vec3 L = (lp.w == 0.0) ? normalize(lp.xyz) : normalize(lp.xyz - ep.xyz);\n");
-                sb_add(vs, "    float d = length(lp.xyz - ep.xyz);\n");
-                sb_add(vs, "    float k = (lp.w == 0.0) ? 1.0 : 1.0 / ("); ls("constantAttenuation");
-                sb_add(vs, " + "); ls("linearAttenuation"); sb_add(vs, " * d + "); ls("quadraticAttenuation");
-                sb_add(vs, " * d * d);\n    if ("); ls("spotCutoff"); sb_add(vs, " != 180.0) {\n");
-                sb_add(vs, "      float sd = dot(-L, normalize("); ls("spotDirection"); sb_add(vs, ".xyz));\n");
-                sb_add(vs, "      float se = "); ls("spotExponent"); sb_add(vs, ";\n");
-                sb_add(vs, "      k *= (sd < "); ls("spotCosCutoff");
-                sb_add(vs, ") ? 0.0 : (se == 0.0 ? 1.0 : pow(max(sd, 0.0), se));\n    }\n");
-                sb_add(vs, "    float ndl = max(dot(n, L), 0.0);\n");
-                sb_add(vs, "    acc += k * ("); ls("ambient.rgb"); sb_add(vs, " * ma.rgb + "); ls("diffuse.rgb");
-                sb_add(vs, " * md.rgb * ndl);\n    if (ndl > 0.0) {\n");
-                sb_add(vs, "      float ndh = max(dot(n, normalize(L + VE)), 0.0);\n");
-                sb_add(vs, "      float pf = (ndh > 0.0) ? ((sh > 0.0) ? pow(ndh, sh) : 1.0) : 0.0;\n");
-                sb_add(vs, "      spc += k * "); ls("specular.rgb"); sb_add(vs, " * ms.rgb * pf;\n    }\n  }\n");
-            }
-            const char* out = f ? "gl_BackColor" : "gl_FrontColor";
-            const char* out2 = f ? "gl_BackSecondaryColor" : "gl_FrontSecondaryColor";
-            sb_add(vs, "  "); sb_add(vs, out);
-            sb_add(vs, sep ? " = vec4(clamp(acc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n"
-                           : " = vec4(clamp(acc + spc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n");
-            sb_add(vs, "  "); sb_add(vs, out2);
-            sb_add(vs, sep ? " = vec4(clamp(spc, 0.0, 1.0), 0.0);\n  }\n" : " = vec4(0.0);\n  }\n");
+            sb_add(vs, "    gl_TexCoord["); sb_add(vs, unit); sb_add(vs, "] = gl_TextureMatrix["); sb_add(vs, unit);
+            sb_add(vs, "] * tc;\n  }\n");
         }
+        // Signed eye z, abs() per fragment: a primitive crossing the eye plane must not interpolate |z| (GL 2.1 3.10)
+        if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = ep.z;\n");
+        if (clip != 0u) sb_add(vs, "  gl_ClipVertex = ep;\n");
+        if (!lit) {
+            sb_add(vs, "  gl_FrontColor = gl_Color;\n");
+            if (csum) sb_add(vs, "  gl_FrontSecondaryColor = gl_SecondaryColor;\n");
+        } else {
+            // GL 2.1 section 2.14.1 per face; colour material members read the vertex colour
+            if (lm != 0u) {
+                if (nrm) sb_add(vs, "  vec3 N = normalize(gl_NormalMatrix * gl_Normal);\n");
+                else     sb_add(vs, "  vec3 N = gl_NormalMatrix * gl_Normal;\n");
+                sb_add(vs, local ? "  vec3 VE = -normalize(ep.xyz);\n" : "  vec3 VE = vec3(0.0, 0.0, 1.0);\n");
+            }
+            for (uint32_t f = 0; f < (two_side ? 2u : 1u); ++f) {
+                const char* mat = f ? "gl_BackMaterial." : "gl_FrontMaterial.";
+                const bool track = cm && (cm_faces >> f & 1u);
+                auto member = [&](const char* var, const char* name, uint32_t bit) {
+                    sb_add(vs, "  vec4 "); sb_add(vs, var); sb_add(vs, " = ");
+                    if (track && (cm_bits & bit)) sb_add(vs, "gl_Color");
+                    else { sb_add(vs, mat); sb_add(vs, name); }
+                    sb_add(vs, ";\n");
+                };
+                sb_add(vs, "  {\n");
+                member("ma", "ambient", 1u), member("md", "diffuse", 2u), member("ms", "specular", 4u);
+                member("me", "emission", 8u);
+                sb_add(vs, "  vec3 acc = me.rgb + gl_LightModel.ambient.rgb * ma.rgb;\n  vec3 spc = vec3(0.0);\n");
+                if (lm != 0u) {
+                    sb_add(vs, f ? "  vec3 n = -N;\n" : "  vec3 n = N;\n");
+                    sb_add(vs, "  float sh = "); sb_add(vs, mat); sb_add(vs, "shininess;\n");
+                }
+                for (uint32_t i = 0; i < 8u; ++i) {
+                    if (!((lm >> i) & 1u)) continue;
+                    auto ls = [&](const char* m) {
+                        sb_add(vs, "gl_LightSource["); sb_add_u(vs, i); sb_add(vs, "]."); sb_add(vs, m);
+                    };
+                    sb_add(vs, "  {\n    vec4 lp = "); ls("position"); sb_add(vs, ";\n");
+                    // Attenuation and spotlight factor scale the whole light (GL 2.1 section 2.14.1)
+                    sb_add(vs, "    vec3 L = (lp.w == 0.0) ? normalize(lp.xyz) : normalize(lp.xyz - ep.xyz);\n");
+                    sb_add(vs, "    float d = length(lp.xyz - ep.xyz);\n");
+                    sb_add(vs, "    float k = (lp.w == 0.0) ? 1.0 : 1.0 / ("); ls("constantAttenuation");
+                    sb_add(vs, " + "); ls("linearAttenuation"); sb_add(vs, " * d + "); ls("quadraticAttenuation");
+                    sb_add(vs, " * d * d);\n    if ("); ls("spotCutoff"); sb_add(vs, " != 180.0) {\n");
+                    sb_add(vs, "      float sd = dot(-L, normalize("); ls("spotDirection"); sb_add(vs, ".xyz));\n");
+                    sb_add(vs, "      float se = "); ls("spotExponent"); sb_add(vs, ";\n");
+                    sb_add(vs, "      k *= (sd < "); ls("spotCosCutoff");
+                    sb_add(vs, ") ? 0.0 : (se == 0.0 ? 1.0 : pow(max(sd, 0.0), se));\n    }\n");
+                    sb_add(vs, "    float ndl = max(dot(n, L), 0.0);\n");
+                    sb_add(vs, "    acc += k * ("); ls("ambient.rgb"); sb_add(vs, " * ma.rgb + "); ls("diffuse.rgb");
+                    sb_add(vs, " * md.rgb * ndl);\n    if (ndl > 0.0) {\n");
+                    sb_add(vs, "      float ndh = max(dot(n, normalize(L + VE)), 0.0);\n");
+                    sb_add(vs, "      float pf = (ndh > 0.0) ? ((sh > 0.0) ? pow(ndh, sh) : 1.0) : 0.0;\n");
+                    sb_add(vs, "      spc += k * "); ls("specular.rgb"); sb_add(vs, " * ms.rgb * pf;\n    }\n  }\n");
+                }
+                const char* out = f ? "gl_BackColor" : "gl_FrontColor";
+                const char* out2 = f ? "gl_BackSecondaryColor" : "gl_FrontSecondaryColor";
+                sb_add(vs, "  "); sb_add(vs, out);
+                sb_add(vs, sep ? " = vec4(clamp(acc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n"
+                               : " = vec4(clamp(acc + spc, 0.0, 1.0), clamp(md.a, 0.0, 1.0));\n");
+                sb_add(vs, "  "); sb_add(vs, out2);
+                sb_add(vs, sep ? " = vec4(clamp(spc, 0.0, 1.0), 0.0);\n  }\n" : " = vec4(0.0);\n  }\n");
+            }
+        }
+        sb_add(vs, "}\n");
     }
-    sb_add(vs, "}\n");
 
     // --- Fragment shader ---
     static const char* const kDim[] = {"1D", "2D", "3D", "Cube", "2DRect"};
@@ -1985,8 +2024,12 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         fs.push(static_cast<char>('0' + u)), sb_add(fs, ";\n");
     }
     if (af != 0u) sb_add(fs, "uniform float ff_alpha_ref;\n");
+    if (pix) sb_add(fs, "uniform sampler2D pix_img;\nuniform vec4 ff_pix_col;\nvarying vec2 pix_tc;\n");
     sb_add(fs, "void main() {\n");
-    sb_add(fs, "  vec4 c = gl_Color;\n");
+    // Image colour, or a set bitmap bit of the raster colour
+    if (pix == 1u) sb_add(fs, "  vec4 c = texture2D(pix_img, pix_tc);\n");
+    else if (pix == 2u) sb_add(fs, "  if (texture2D(pix_img, pix_tc).a < 0.5) discard;\n  vec4 c = ff_pix_col;\n");
+    else sb_add(fs, "  vec4 c = gl_Color;\n");
     // Every unit samples first: GL_TEXTUREn combiner sources read any enabled unit
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         if (!fk.unit[u].mode) continue;
@@ -2025,11 +2068,11 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     sb_add(fs, "  gl_FragColor = c;\n}\n");
 }
 
-ProgObj* ff_resolve_program() {
+ProgObj* ff_resolve_program(uint32_t pix) {
     GlContext& g = ctx();
     GlslState* st = S();
     if (!st) return nullptr;
-    const FfKey key = ff_state_key();
+    const FfKey key = ff_state_key(pix);
     FfEntry* found = nullptr;
     for (size_t i = 0; i < st->ff_cache.size(); ++i) {
         if (st->ff_cache[i].key == key) { found = &st->ff_cache[i]; break; }
@@ -2044,7 +2087,8 @@ ProgObj* ff_resolve_program() {
         }
         ProgObj* p = gpu::make<ProgObj>();
         if (!p) return nullptr;
-        if (!sl::link(vs, fs, nullptr, 0, p->prg)) {
+        const sl::AttribBinding pix_binds[2] = {{"pos", 0}, {"tc", 1}};
+        if (!sl::link(vs, fs, pix ? pix_binds : nullptr, pix ? 2 : 0, p->prg)) {
             gpu::destroy(p);
             return nullptr;
         }
@@ -2062,7 +2106,8 @@ ProgObj* ff_resolve_program() {
                         u.type == sl::GlType::kSampler3D || u.type == sl::GlType::kSamplerCube ||
                         u.type == sl::GlType::kSampler2DRect) &&
                        u.sampler < p->units.size()) {
-                p->units[u.sampler] = un[0] == 'f' && un[6] >= '0' && un[6] <= '9' ? static_cast<uint32_t>(un[6] - '0') : 0u;
+                p->units[u.sampler] = un[0] == 'p' ? kPixImageUnit
+                                    : un[0] == 'f' && un[6] >= '0' && un[6] <= '9' ? static_cast<uint32_t>(un[6] - '0') : 0u;
             } else if (u.offset != sl::kNoSlot && str_eq(un, cstr_len(un), "ff_alpha_ref")) {
                 alpha_off = u.offset * 4u;
             }
@@ -2092,7 +2137,7 @@ ProgObj* ff_resolve_program() {
             ++p->cb_gen;
         }
     }
-    st->ff_cur = p;
+    if (!pix) st->ff_cur = p;
     return p;
 }
 
@@ -2442,7 +2487,20 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
                      float y1) {
     GlContext& g = ctx();
     if (!g.glsl || !w || !h) return true;
-    ProgObj* p = pix_program(kind);
+    // Colour fragments pass texturing, fog and the alpha test of the fixed-function pipe (GL 2.1 section 3.6.5)
+    bool ff = (kind == PixDraw::kColor || kind == PixDraw::kBitmap) && !glsl_active();
+    ProgObj* p = ff ? ff_resolve_program(kind == PixDraw::kColor ? 1u : 2u) : nullptr;
+    if (p) {
+        refresh_textures(*p);
+        for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+            const char name[] = {'f', 'f', '_', 'p', 'i', 'x', '_', 't', 'c', static_cast<char>('0' + u), 0};
+            pix_uniform(*p, name, g.raster_tex[u], 4);
+        }
+        pix_uniform(*p, "ff_pix_fog", &g.raster_dist, 1);
+        pix_uniform(*p, "ff_pix_col", g.raster_color, 4);
+    } else {
+        ff = false, p = pix_program(kind);
+    }
     if (!p) return false;
     flush_tris();
     abi::DrmReq r{};
@@ -2474,7 +2532,7 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
         break;
     case PixDraw::kDepth:
     case PixDraw::kBitmap:
-        pix_uniform(*p, "col", g.raster_color, 4);
+        if (!ff) pix_uniform(*p, "col", g.raster_color, 4);
         emit_fragment_ops();
         pix_rect(*p, tex, x0, y0, x1, y1, z);
         break;
@@ -2490,7 +2548,7 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     }
     gem_close(tex);
     // The handle may come back for the next object: its binding must be sent again
-    S()->cache[kKeyTex + kMaxUnits].clear();
+    S()->cache[kKeyTex + kMaxUnits + pix_image_slot(*p)].clear();
     g.state_dirty = g.stencil_dirty = true; // fixed-function state is re-sent after the pipe draw
     return true;
 }
