@@ -215,6 +215,7 @@ struct Parser {
     uint32_t postfix();
     uint32_t primary();
     void call_args(Vec<uint32_t>& args);
+    uint32_t seq_folds = 0; // constant sequences folded so far
     static constexpr int32_t kBadInt = -0x7fffffff - 1; // const_int() result after a reported error
     int32_t const_int(const char* what);
 
@@ -735,7 +736,7 @@ uint32_t Parser::expr() {
         const uint32_t r = assignment();
         if (erroneous(l) || erroneous(r)) l = err_node(at);
         // Desktop GLSL folds a sequence of constants to its last operand (as other compilers); ES 1.00 does not
-        else if (!sh.es && is_const(l) && is_const(r)) l = r;
+        else if (!sh.es && is_const(l) && is_const(r)) l = r, ++seq_folds;
         else l = node(NK::kComma, ty(r), at, l, r);
     }
     return l;
@@ -982,8 +983,16 @@ uint32_t Parser::primary() {
 
 int32_t Parser::const_int(const char* what) {
     const Token at = cur();
+    const uint32_t seq = seq_folds;
     const uint32_t n = conditional();
     if (erroneous(n)) return kBadInt;
+    // GLSL 1.20 resolves "float a[2, 3]" by making a sequence non-constant for array sizes (as Mesa)
+    if (seq != seq_folds && sh.version >= 120) {
+        Str m;
+        m << what << " cannot use the sequence operator";
+        error(at, m.c_str());
+        return kBadInt;
+    }
     if (!is_const(n) || ty(n) != mk(Base::kInt)) {
         Str m;
         m << what << " must be a constant integer expression";
