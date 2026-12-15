@@ -313,6 +313,12 @@ int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t wor
     }
     const uint64_t base = pipe::linear_offset(t, level, layer);
     const uint64_t pitch = uint64_t{(lw + bw - 1) / bw} * fi.bytes;
+    // full-width rows are contiguous: one write
+    if (row == pitch && row * rows <= 0xffffffffu) {
+        const uint64_t off = base + uint64_t{y / bw} * pitch;
+        return off + row * rows <= v.size && bo_write(dev, v, off, src, static_cast<uint32_t>(row * rows)) ? 0
+                                                                                                         : abi::kErrInval;
+    }
     for (uint64_t r = 0; r < rows; ++r) {
         const uint64_t off = base + (y / bw + r) * pitch + uint64_t{x / bw} * fi.bytes;
         if (off + row > v.size || !bo_write(dev, v, off, src + r * row, static_cast<uint32_t>(row))) return abi::kErrInval;
@@ -351,10 +357,9 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     if (!surface(dev, pid, arg(1), false, arg(2), arg(3), ds) || !surface(dev, pid, arg(8), false, arg(9), arg(10), ss) ||
         !rect_in(dr, ds) || !rect_in(sr, ss) || filter > static_cast<uint32_t>(abi::PipeFilter::kLinear))
         return abi::kErrInval;
-    if (hw_mode(dev))
-        return !dev->pipe_blit                                                          ? abi::kErrNotImpl
-               : dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter)) ? 0
-                                                                                        : abi::kErrInval;
+    if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter)))
+        return 0;
+    if (hw_mode(dev) && !sw_fallback(dev)) return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
     return g_sw_backend.blit(sw_base(dev), sw_extent(dev), ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter))
@@ -619,8 +624,9 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         for (uint32_t i = 0; i < 4; ++i) c.color[i] = finite(argf(2 + i)) ? argf(2 + i) : 0.0f;
         c.depth = clampf(argf(6), 0.0f, 1.0f), c.stencil = static_cast<uint8_t>(arg(7));
         if (const int32_t r = resolve(dev, pc, pid, false)) return r;
-        if (hw_mode(dev) && dev->pipe_clear) return dev->pipe_clear(dev, st, c) ? 0 : abi::kErrInval;
-        if (hw_mode(dev) || !g_sw_backend.clear) return abi::kErrNotImpl;
+        // targets the driver cannot clear are cleared in software when its layouts are linear
+        if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return 0;
+        if ((hw_mode(dev) && !sw_fallback(dev)) || !g_sw_backend.clear) return hw_mode(dev) ? abi::kErrInval : abi::kErrNotImpl;
         if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
         if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() &&
             st.color[0].width == dev->width && st.color[0].height == dev->height) {
