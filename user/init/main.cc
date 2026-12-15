@@ -155,19 +155,20 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     ++restarts;
 }
 
-// Remote login stays off unless the boot loader passes a password on the kernel command line.
+// Remote login is enabled by default (default password "test") unless rshd.disable is set.
 bool remote_login_configured(abi::IoRing& ring) {
     const int32_t fd = usr::p9_open(ring, "/proc/cmdline", abi::kOpenRead);
-    if (fd < 0) return false;
+    if (fd < 0) return true;
     char buf[256]{};
     const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 35));
-    bool found = false;
-    for (int32_t i = 0; i < n && !found; ++i) {
-        found = (i == 0 || buf[i - 1] == ' ') && starts_with(buf + i, "rshd.password=") && buf[i + 14] > ' ';
+    bool disabled = false;
+    for (int32_t i = 0; i < n && !disabled; ++i) {
+        disabled = (i == 0 || buf[i - 1] == ' ') && starts_with(buf + i, "rshd.disable") &&
+                   (buf[i + 12] == '\0' || buf[i + 12] == ' ');
     }
     for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = '\0';
-    return found;
+    return !disabled;
 }
 
 } // namespace

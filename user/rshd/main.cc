@@ -147,8 +147,9 @@ public:
     }
 
 private:
-    // Command-line flags override "rshd.password=" and "rshd.port=" from /proc/cmdline.
+    // Default password is "test"; /proc/cmdline and command-line flags override it.
     bool configure() {
+        set_password("test", 4);
         char buf[256];
         if (read_kernel_file("/proc/cmdline", buf, sizeof(buf)) > 0) {
             for (const char* p = buf; *p;) {
