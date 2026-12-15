@@ -2473,7 +2473,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
                                                              abi::kIpcRecvAny,
                                                              reinterpret_cast<uintptr_t>(&msg),
-                                                             sizeof(msg), 0, 104));
+                                                             sizeof(msg), ok ? 1u : 0u, 104));
         if (r > 0) {
             const int32_t ep = static_cast<int32_t>(msg.reserved);
             if (ep == ep_tcp_dir || ep == ep_udp_dir) {
@@ -3703,8 +3703,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                raddr, rlen, rstat, 105));
         } else {
-            if (ok) dev.drain_rx(ring);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 199));
+            if (ok) {
+                dev.drain_rx(ring);
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 199));
+            } else {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 199));
+            }
         }
     }
 }
