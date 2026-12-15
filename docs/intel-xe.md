@@ -345,28 +345,35 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 
 ### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
 
-- Compiles `gpu::shader::Module` (VS and FS) to SIMD8 Gen12 code. Hardware ABI details follow Mesa 21.3.9
+- Compiles `gpu::shader::Module` to Gen12 code: SIMD8 VS, SIMD8 and SIMD16 FS. Hardware ABI details follow Mesa 21.3.9
   (`brw_fs*`, `brw_vec4*`, genxml).
 - **Instruction selection:** all IR ALU, integer, conversion, derivative, texture and flow control ops.
   Integer division, float-to-int conversion and the min/max NaN cases follow the IR's definitions explicitly.
 - **VS:** SoA attribute payload, SGVS VertexID/InstanceID, SIMD8 URB writes with EOT.
 - **FS:** barycentrics, setup-data planes, FragCoord, FrontFace, kill through the f1.0 live mask, `SENDC`
   render-target writes.
+- **SIMD16 FS:** built beside SIMD8 when it needs no spilling. Both kernels share push constants, setup data and
+  bindings; the hardware picks one per thread. The SIMD16 kernel is KSP 2 in `3DSTATE_PS` with its own dispatch
+  start register. Integer division and gradient samples run as two SIMD8 halves. `CgOptions::simd16` turns it off.
 - **Samplers:** messages for every IR target.
 - **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
 - **RET** inside flow control masks lanes off through BREAK and guard IFs.
 - **Register allocation** (`ra.cc`): liveness per GRF on Mesa's CFG (including physical edges) and
   Chaitin-Briggs colouring over a dynamically sized interference graph, for registers of one or more GRFs.
-  Thread payload registers are free after their last use.
-- **Spilling** (`spill.cc`): when a value finds no register, colouring runs again with six GRFs set aside, and
-  the values with the lowest use count per conflict (loops weigh 8 times) live in scratch memory. Five of the
-  GRFs cache spilled values within a basic block, the sixth is the message header. Transfers are OWORD block
-  messages on the stateless surface. Writes store enabled channels only; a partial write reads the register
-  first. Register pressure never rejects a shader; a payload that fills the register file drops push constants.
+  Thread payload registers are free after their last use. Message payloads and responses are registers of
+  several GRFs; a payload that ends the thread goes to g112 and up. A write without an execution mask inside
+  flow control conflicts with every value that waiting channels still hold.
+- **Spilling** (`spill.cc`): when a register finds no place, colouring runs again with fixed message registers
+  and six value registers set aside. The values with the lowest use count per conflict (loops weigh 8 times)
+  live in scratch memory. Five of the registers cache spilled values within a basic block, the sixth is the
+  message header. Transfers are OWORD block messages on the stateless surface. Writes store enabled channels
+  only; a partial write reads the register first. Register pressure never rejects a shader; a thread payload that
+  fills the register file drops push constants.
 - **Test:** `tmp/xe-cg-test` runs compiled programs on a host EU simulator (`eusim.h`) and compares them
-  with the IR interpreter (39561 checks), with Mesa's validator and the hazard model on every program. All
-  programs run again with 6, 8, 12 and 20 registers for values, where 860 of them spill.
-- **Not verified on hardware:** the OWORD block spill messages.
+  with the IR interpreter (69146 checks), with Mesa's validator on every program and the hazard model on those
+  without loops. Fragment programs run at both widths. All programs run again with 6, 8, 12 and 20 registers
+  for values.
+- **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch.
 
 ### 3D pipe (`render*.cc`, phase 4)
 

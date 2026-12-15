@@ -906,6 +906,11 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         x.PushConstantEnable = fs.push_regs > 0;
         x._8PixelDispatchEnable = true;
         x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
+        if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2 (brw_fs_simd_width_for_ksp)
+            x._16PixelDispatchEnable = true;
+            x.KernelStartPointer2 = s.fs->ksp + fs.simd16;
+            x.DispatchGRFStartRegisterForConstantSetupData2 = fs.grf_start16;
+        }
         put_cmd(b, x);
         T3DSTATE_PS_EXTRA e;
         e.PixelShaderValid = true;

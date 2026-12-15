@@ -24,7 +24,7 @@ bool per_channel(const Inst& i, const Reg& r, bool dst, uint32_t size) {
 }
 
 struct Spiller {
-    const Vec<uint8_t>& size;
+    const Vec<VReg>& regs;
     const Spill& sp;
     Vec<VInst> out;
     Entry e[Spill::kEntries];
@@ -52,7 +52,7 @@ struct Spiller {
         }
     }
     void transfer(bool write, uint32_t k, bool nomask) {
-        const uint32_t n = size[e[k].v], at = sp.base + sp.slot[e[k].v];
+        const uint32_t n = regs[e[k].v].size, at = sp.base + sp.slot[e[k].v];
         if (header_at != at) {
             Inst a;
             a.op = Op::kMov, a.exec = 1, a.nomask = true;
@@ -97,7 +97,7 @@ struct Spiller {
             uint32_t first, n;
             if (v.vs[s] == kNoV || sp.slot[v.vs[s]] == kNoV || !src_grfs(v.i, s, first, n)) continue;
             const uint32_t k = take(v.vs[s]);
-            if (e[k].age == kNoV || (!e[k].whole && !per_channel(v.i, v.i.src[s], false, size[v.vs[s]]))) load(k);
+            if (e[k].age == kNoV || (!e[k].whole && !per_channel(v.i, v.i.src[s], false, regs[v.vs[s]].size))) load(k);
             e[k].age = ++clock;
             v.i.src[s].nr = static_cast<uint8_t>(v.i.src[s].nr + reg(k)), v.vs[s] = kNoV;
         }
@@ -105,7 +105,7 @@ struct Spiller {
         if (spill_dst) {
             uint32_t first = 0, n = 0;
             dst_grfs(v.i, first, n);
-            const uint32_t sz = size[v.vd];
+            const uint32_t sz = regs[v.vd].size;
             const bool full = !def_reads(v) && !first && n == sz;
             const bool lanes = full && per_channel(v.i, v.i.dst, true, sz);
             dst = take(v.vd);
@@ -123,12 +123,12 @@ struct Spiller {
 
 } // namespace
 
-const char* insert_spills(Vec<VInst>& code, const Vec<uint8_t>& size, const Spill& sp) {
+const char* insert_spills(Vec<VInst>& code, const Vec<VReg>& regs, const Spill& sp) {
     Vec<CfgBlock> bl;
     Vec<CfgEdge> edges;
     Vec<uint32_t> block_of;
     if (const char* e = blocks_of(code, bl, edges, block_of)) return e;
-    Spiller S{size, sp, {}, {}};
+    Spiller S{regs, sp, {}, {}};
     S.start();
     for (uint32_t ip = 0; ip < code.size(); ++ip) {
         if (ip && block_of[ip] != block_of[ip - 1]) {

@@ -40,18 +40,18 @@ const char* eot_swsb(gpu::Vec<Inst>& prog) {
 
 namespace cg {
 
-const char* compile_program(const gpu::shader::Module& m, const CgOptions& o, Program& p, gpu::Vec<Inst>* list) {
+const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint32_t simd, Program& p, gpu::Vec<Inst>* list) {
     const char* e = nullptr;
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
     do { // with fewer push constants when the payload leaves no registers to work with
         p = Program{};
         p.stage = m.stage;
-        Isel is(m, opt, p);
+        Isel is(m, opt, simd, p);
         e = is.run();
-        uint32_t hi = kMsgBase;
+        uint32_t hi = kGrfs;
         if (o.max_grfs && is.payload_end + o.max_grfs < hi) hi = is.payload_end + o.max_grfs;
-        if (!e) e = allocate(is.code, is.size, is.payload_end, hi, p.scratch, p.spilled);
+        if (!e) e = allocate(is.code, is.regs, is.payload_end, hi, p.scratch, p.spilled);
         if (!e && !prog.reserve(is.code.size())) e = "out of memory";
         if (!e)
             for (const VInst& v : is.code) prog.push(v.i);
@@ -62,15 +62,29 @@ const char* compile_program(const gpu::shader::Module& m, const CgOptions& o, Pr
     if (!e) e = assemble(prog, p.code);
     if (e) return e;
     if (list) *list = static_cast<gpu::Vec<Inst>&&>(prog);
-    p.grfs = kGrfs; // message payloads live in g112-g127
+    p.grfs = kGrfs;
     p.insts = static_cast<uint32_t>(p.code.size() / 4);
     return nullptr;
+}
+
+// Appends the 16 pixel version of a fragment program, which shares all other state with the 8 pixel one.
+static const char* add_simd16(const gpu::shader::Module& m, const CgOptions& o, Program& p) {
+    CgOptions opt = o;
+    opt.max_push_regs = p.push_regs;
+    Program w;
+    if (compile_width(m, opt, 16, w, nullptr) || w.spilled || w.push_regs != p.push_regs) return nullptr;
+    while (p.code.size() % 16) p.code.push(0); // kernel start pointers are 64 byte aligned
+    p.simd16 = static_cast<uint32_t>(p.code.size() * 4), p.grf_start16 = w.grf_start;
+    p.insts += w.insts;
+    if (w.scratch > p.scratch) p.scratch = w.scratch;
+    return p.code.append(w.code.data(), w.code.size()) && !p.code.failed() ? nullptr : "out of memory";
 }
 
 } // namespace cg
 
 bool compile(const gpu::shader::Module& m, const CgOptions& o, Program& p, const char** err) {
-    const char* e = cg::compile_program(m, o, p, nullptr);
+    const char* e = cg::compile_width(m, o, 8, p, nullptr);
+    if (!e && o.simd16 && m.stage == gpu::shader::Stage::kFragment) e = cg::add_simd16(m, o, p);
     if (e && err) *err = e;
     return !e;
 }

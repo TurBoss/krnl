@@ -16,6 +16,14 @@ inline constexpr uint32_t kNoV = 0xffffffffu;
 inline constexpr uint32_t kFirstGrf = 2;          // g0 and g1 hold thread state for the whole program
 inline constexpr uint32_t kMaxScratch = 2u << 20; // bytes per thread
 
+// Virtual register of size GRFs. Payloads and responses of messages need consecutive registers; a message that ends the
+// thread must be sourced from g112 and up.
+enum class RegKind : uint8_t { kValue, kPayload, kLastPayload, kResponse };
+struct VReg {
+    uint8_t size = 1;
+    RegKind kind = RegKind::kValue;
+};
+
 // One EU instruction; the nr of an operand with a virtual register counts GRFs from its start until allocation.
 struct VInst {
     Inst i;
@@ -25,10 +33,10 @@ struct VInst {
 bool def_reads(const VInst& v);
 const char* blocks_of(const Vec<VInst>& code, Vec<CfgBlock>& bl, Vec<CfgEdge>& edges, Vec<uint32_t>& block_of);
 
-// Graph colouring allocation of the virtual registers (size in GRFs each) to GRFs below hi. Payload registers below
-// payload are free after their last use; entry-live registers are zeroed. Values that find no register live in scratch
-// memory, appended to scratch. kNoRoom when the payload leaves no registers to spill with.
-const char* allocate(Vec<VInst>& code, const Vec<uint8_t>& size, uint32_t payload, uint32_t hi, uint32_t& scratch,
+// Graph colouring allocation of the virtual registers, values to GRFs below hi. Thread payload registers below payload
+// are free after their last use; entry-live registers are zeroed. Values that find no register live in scratch memory,
+// appended to scratch. kNoRoom when the thread payload leaves no registers to spill with.
+const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t hi, uint32_t& scratch,
                      uint32_t& spilled);
 inline constexpr const char kNoRoom[] = "thread payload leaves too few registers";
 
@@ -39,9 +47,9 @@ struct Spill {
     uint32_t base = 0, bytes = 0;  // scratch area
     Vec<uint32_t> slot;            // byte offset per register, kNoV when it has a GRF
 };
-const char* insert_spills(Vec<VInst>& code, const Vec<uint8_t>& size, const Spill& sp);
+const char* insert_spills(Vec<VInst>& code, const Vec<VReg>& regs, const Spill& sp);
 
-// compile() returning the final instruction list (after scoreboard lowering) for host tests.
-const char* compile_program(const gpu::shader::Module& m, const CgOptions& o, Program& p, Vec<Inst>* list);
+// One dispatch width of compile(), returning the final instruction list (after scoreboard lowering) for host tests.
+const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint32_t simd, Program& p, Vec<Inst>* list);
 
 } // namespace fb::xe::eu::cg

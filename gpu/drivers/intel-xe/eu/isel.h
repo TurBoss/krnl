@@ -5,6 +5,7 @@
 #pragma once
 
 #include "drivers/intel-xe/eu/cg_int.h"
+#include "drivers/intel-xe/eu/msg.h"
 
 namespace fb::xe::eu::cg {
 
@@ -14,22 +15,23 @@ struct Opnd {
     uint32_t v = kNoV;
 };
 
-// Fixed message registers: payloads from g112 (EOT sends must source g112-g127), responses in g123-g126.
-inline constexpr uint32_t kMsgBase = 112, kMsgRegs = 11, kRespBase = 123;
+inline constexpr uint32_t kMaxMlen = 11; // GRFs of one sampler payload (brw MAX_SAMPLER_MESSAGE_SIZE)
 
 class Isel {
 public:
-    Isel(const gpu::shader::Module& mod, const CgOptions& opt, Program& prog) : m(mod), o(opt), p(prog) {}
+    Isel(const gpu::shader::Module& mod, const CgOptions& opt, uint32_t width, Program& prog)
+        : m(mod), o(opt), p(prog), simd(width), wr(width / 8) {}
     const char* run();
 
     Vec<VInst> code;
-    Vec<uint8_t> size;        // GRFs per virtual register
+    Vec<VReg> regs;
     uint32_t payload_end = 0; // first GRF after the thread payload
 
 private:
     const gpu::shader::Module& m;
     const CgOptions& o;
     Program& p;
+    const uint32_t simd, wr; // dispatch width and the GRFs of one dword per channel
     const char* err = nullptr;
     VInst sink;
     Vec<uint32_t> tv, ov;   // IR temp / output components -> virtual registers
@@ -61,13 +63,16 @@ private:
     };
     Vec<Pulled> pulled;
 
-    uint32_t new_v(uint32_t grfs = 1);
+    uint32_t new_v(uint32_t grfs, RegKind kind = RegKind::kValue);
     Opnd vtmp(Type t);
     Opnd phys(uint32_t nr, Type t);
     Opnd imm(uint32_t bits, Type t);
     Opnd typed(Opnd o, Type t);
     Opnd vreg(uint32_t v, Type t);
     Opnd materialize(Opnd a);
+    static Opnd part(Opnd o, uint32_t half); // channels 8 * half .. of an operand
+    VInst& width(VInst& v, uint32_t exec, uint32_t group = 0);
+    VInst& once(VInst& v); // one channel, whatever the execution mask
     static bool commutative(const Inst& i);
     VInst& emit(Op op, Opnd d, Opnd a = {}, Opnd b = {}, Opnd c = {});
     VInst& push(VInst v);
@@ -113,9 +118,13 @@ private:
     Opnd pulled_comp(const gpu::shader::Src& s, uint32_t comp);
     void tex(const gpu::shader::Inst& in);
     void kill(const gpu::shader::Inst& in);
-    void send(uint8_t sfid, uint32_t desc, uint32_t ex_desc, bool eot, bool sendc = false);
-    void msg_mov(uint32_t k, Opnd v);
-    Opnd resp(uint32_t k, Type t);
+    Opnd payload(uint32_t grfs, bool last = false);
+    void msg_mov(Opnd msg, uint32_t k, Opnd v); // value at GRF k of a payload
+    void msg_header(Opnd msg, Opnd v);
+    // Sends mlen GRFs of msg and returns the response of rlen GRFs
+    Opnd send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header = false);
+    Opnd resp(Opnd r, uint32_t comp, Type t) const; // component comp of a response
+    void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat);
     void urb_writes();
     void rt_writes();
 };

@@ -1,4 +1,4 @@
-// Intel Gen12 shader compiler: vendor-neutral shader IR to SIMD8 EU programs (VS and FS)
+// Intel Gen12 shader compiler: vendor-neutral shader IR to EU programs (SIMD8 VS, SIMD8 and SIMD16 FS)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -31,6 +31,7 @@ struct CgOptions {
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
+    bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
 };
 
@@ -58,6 +59,8 @@ struct FsInput {
 struct Program {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
     gpu::Vec<uint32_t> code;      // native instructions, little-endian dwords
+    uint32_t simd16 = 0;          // FS: byte offset of the 16 pixel program in code, 0 without one
+    uint32_t grf_start16 = 0;     // and its dispatch GRF start register
     uint32_t grf_start = 0;       // dispatch GRF start register (data after g0 / g1 / barycentrics)
     uint32_t push_regs = 0;       // constant URB read length in GRFs
     gpu::Vec<PushRef> push;       // 2 * push_regs entries (padding repeats the last)
