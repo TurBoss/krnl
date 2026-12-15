@@ -1383,7 +1383,7 @@ void wait_for_interrupt() {
     halt();
 }
 
-alignas(16) uint8_t g_efi_mmap_buf[16384];
+alignas(16) uint8_t g_efi_mmap_buf[131072];
 // Kernel command line, bounded like the Linux boot protocol cmdline_size of the bzImage header.
 char g_cmdline[256]{};
 
@@ -1517,11 +1517,16 @@ void probe_uefi_gop(EfiSystemTable* st) {
 
 void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
     EfiBootServices* bs = st->boot_services;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    EfiStatus last_mm_rc = 0, last_ebs_rc = 0;
+    uint64_t last_map_size = 0;
+    for (int attempt = 0; attempt < 8; ++attempt) {
         uint64_t map_size = sizeof(g_efi_mmap_buf), map_key = 0, desc_size = 0;
         uint32_t desc_version = 0;
-        if (bs->get_memory_map(&map_size, g_efi_mmap_buf, &map_key, &desc_size, &desc_version) == 0) {
-            if (bs->exit_boot_services(image_handle, map_key) == 0) {
+        last_mm_rc = bs->get_memory_map(&map_size, g_efi_mmap_buf, &map_key, &desc_size, &desc_version);
+        last_map_size = map_size;
+        if (last_mm_rc == 0) {
+            last_ebs_rc = bs->exit_boot_services(image_handle, map_key);
+            if (last_ebs_rc == 0) {
                 g_mem_region_count = 0;
                 // Pass 1: collect < 4 GiB conventional RAM first so DMA & AP trampoline stay < 4 GiB.
                 for (uint64_t off = 0;
@@ -1561,7 +1566,13 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
             }
         }
     }
-    efi_puts(st, "krnl: ExitBootServices FAILED!\n");
+    efi_puts(st, "krnl: ExitBootServices FAILED! mm_rc=");
+    efi_put_hex(st, last_mm_rc);
+    efi_puts(st, " map_size=");
+    efi_put_dec(st, last_map_size);
+    efi_puts(st, " ebs_rc=");
+    efi_put_hex(st, last_ebs_rc);
+    efi_puts(st, "\n");
 }
 
 inline void outl(uint16_t port, uint32_t value) {
