@@ -1718,7 +1718,6 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.size = sizeof(caps);
         }
     } else if (op == abi::DrmOp::kReadPixels) {
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
         const uint32_t target_h = (req.handle != 0u) ? req.handle : g_active_crtc_handle;
         SurfaceView s{};
         bool perm_denied = false;
@@ -1737,6 +1736,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             } else {
                 const uint32_t rw = (req.width <= lw - req.x) ? req.width : (lw - req.x);
                 const uint32_t rh = (req.height <= lh - req.y) ? req.height : (lh - req.y);
+                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
+                const bool region = s.is_vram && loff == 0 && dev->hw_sync_read &&
+                                    dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
+                if (!region && dev->hw_wait_idle) dev->hw_wait_idle(dev);
                 const uint64_t need64 = static_cast<uint64_t>(rw) * static_cast<uint64_t>(rh) * 4u;
                 if (req.cs_shm_off > kFbShmMaxBytes || need64 > static_cast<uint64_t>(kFbShmMaxBytes - req.cs_shm_off)) {
                     resp.status = abi::kErrNoMem;
