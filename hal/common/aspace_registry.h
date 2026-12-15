@@ -16,6 +16,7 @@ namespace hal {
 template <typename Rec>
 class AspaceRegistry {
 public:
+    // Returns 0 for physical pages the kernel cannot reach.
     using ToVirt = uintptr_t (*)(PhysAddr);
 
     // max_ids == 0: no hardware tag limit.
@@ -59,12 +60,12 @@ public:
     template <typename F>
     void for_each(F f) {
         uint32_t base = 0;
-        for (PhysAddr d = load(dir_); d; d = load(as_dir(d)->next)) {
+        for (uintptr_t d = load(dir_); d; d = load(as_dir(d)->next)) {
             Dir* dir = as_dir(d);
             for (size_t l = 0; l < kDirSlots; ++l, base += kPerLeaf) {
-                const PhysAddr lp = load(dir->leaf[l]);
+                const uintptr_t lp = load(dir->leaf[l]);
                 if (!lp) continue;
-                Slot* leaf = reinterpret_cast<Slot*>(to_virt_(lp));
+                Slot* leaf = reinterpret_cast<Slot*>(lp);
                 for (size_t i = 0; i < kPerLeaf; ++i)
                     if (__atomic_load_n(&leaf[i].used, __ATOMIC_ACQUIRE))
                         f(static_cast<AspaceId>(base + i + 1), leaf[i].rec);
@@ -79,10 +80,11 @@ private:
         uint32_t used;
     };
     static constexpr size_t kPerLeaf = kPage / sizeof(Slot);
-    static constexpr size_t kDirSlots = kPage / sizeof(PhysAddr) - 1;
+    // Pages are linked by kernel pointer: they are never freed, and word-sized links stay atomic on 32-bit HALs.
+    static constexpr size_t kDirSlots = kPage / sizeof(uintptr_t) - 1;
     struct Dir {
-        PhysAddr leaf[kDirSlots];
-        PhysAddr next;
+        uintptr_t leaf[kDirSlots];
+        uintptr_t next;
     };
     static_assert(sizeof(Dir) <= kPage && kPerLeaf > 0, "registry page layout");
 
@@ -95,37 +97,41 @@ private:
         bool& l_;
     };
 
-    static PhysAddr load(const PhysAddr& p) { return __atomic_load_n(&p, __ATOMIC_ACQUIRE); }
+    static uintptr_t load(const uintptr_t& p) { return __atomic_load_n(&p, __ATOMIC_ACQUIRE); }
 
-    Dir* as_dir(PhysAddr pa) const { return reinterpret_cast<Dir*>(to_virt_(pa)); }
+    static Dir* as_dir(uintptr_t p) { return reinterpret_cast<Dir*>(p); }
 
-    PhysAddr zeroed_page() {
+    uintptr_t zeroed_page() {
         if (!cb_ || !cb_->alloc_pt_page) return 0;
         const PhysAddr pa = cb_->alloc_pt_page();
         if (!pa) return 0;
         auto* p = reinterpret_cast<uint8_t*>(to_virt_(pa));
+        if (!p) { // outside the HAL's kernel mapping
+            if (cb_->free_pt_page) cb_->free_pt_page(pa);
+            return 0;
+        }
         for (size_t i = 0; i < kPage; ++i) p[i] = 0;
-        return pa;
+        return reinterpret_cast<uintptr_t>(p);
     }
 
     // Returns the page behind link, adding a zeroed one when grow is set (callers then hold lock_).
-    PhysAddr page_at(PhysAddr& link, bool grow) {
-        PhysAddr pa = load(link);
-        if (pa || !grow) return pa;
-        if ((pa = zeroed_page())) __atomic_store_n(&link, pa, __ATOMIC_RELEASE);
-        return pa;
+    uintptr_t page_at(uintptr_t& link, bool grow) {
+        uintptr_t p = load(link);
+        if (p || !grow) return p;
+        if ((p = zeroed_page())) __atomic_store_n(&link, p, __ATOMIC_RELEASE);
+        return p;
     }
 
     Slot* slot(uint32_t idx, bool grow) {
         size_t leaf_no = idx / kPerLeaf;
-        PhysAddr* link = &dir_;
+        uintptr_t* link = &dir_;
         for (;;) {
-            const PhysAddr dpa = page_at(*link, grow);
-            if (!dpa) return nullptr;
-            Dir* dir = as_dir(dpa);
+            const uintptr_t dp = page_at(*link, grow);
+            if (!dp) return nullptr;
+            Dir* dir = as_dir(dp);
             if (leaf_no < kDirSlots) {
-                const PhysAddr lpa = page_at(dir->leaf[leaf_no], grow);
-                return lpa ? reinterpret_cast<Slot*>(to_virt_(lpa)) + idx % kPerLeaf : nullptr;
+                const uintptr_t lp = page_at(dir->leaf[leaf_no], grow);
+                return lp ? reinterpret_cast<Slot*>(lp) + idx % kPerLeaf : nullptr;
             }
             leaf_no -= kDirSlots;
             link = &dir->next;
@@ -134,7 +140,7 @@ private:
 
     const KernelCallbacks* cb_ = nullptr;
     ToVirt to_virt_ = nullptr;
-    PhysAddr dir_ = 0;
+    uintptr_t dir_ = 0;
     uint32_t max_ids_ = 0, hint_ = 0;
     bool lock_ = false;
 };
