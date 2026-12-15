@@ -378,9 +378,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if ((msg.file_offset & abi::kOpenWrite) != 0) {
                 reply_status = abi::kErrPerm;
             } else {
-                const size_t rlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+                usr::IpcPathView pv(ring, msg);
                 IsoEntry ent{};
-                if (!fs.resolve_path(msg.data, rlen, &ent)) {
+                if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &ent)) {
                     reply_status = abi::kErrNoEnt;
                 } else {
                     int32_t slot = -1;
@@ -446,9 +446,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (fid > 0 && fid <= kMaxFids) g_fids[fid - 1].used = false;
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            const size_t stlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
             IsoEntry ent{};
-            if (!fs.resolve_path(msg.data, stlen, &ent)) {
+            if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &ent)) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = ent.is_dir ? 2u : 1u;
@@ -458,7 +458,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 st.kind = kind;
                 st.size = size;
                 st.blocks = (size + 511u) / 512u;
-                if (msg.shm_id != 0) {
+                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
                     char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
                     if (dst) {
                         const auto* s = reinterpret_cast<const uint8_t*>(&st);

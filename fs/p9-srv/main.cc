@@ -576,7 +576,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             reply_status = ch->err;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-            const size_t rlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
+            if (!pv.ok()) {
+                reply_status = abi::kErrInval;
+                goto send_reply;
+            }
+            const char* pdata = pv.data();
+            const size_t rlen = pv.len();
             int32_t slot = -1;
             for (size_t i = 0; i < kMaxFids; ++i) {
                 if (!g_fids[i].used) { slot = static_cast<int32_t>(i); break; }
@@ -592,7 +598,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
                 bool opened = false;
                 bool is_dir = false;
-                if (dev.p9_walk(kP9RootFid, pfid, msg.data, rlen)) {
+                if (dev.p9_walk(kP9RootFid, pfid, pdata, rlen)) {
                     uint32_t mode = 0;
                     dev.p9_getattr(pfid, &mode, nullptr, nullptr);
                     is_dir = ((mode & 0xF000u) == 0x4000u);
@@ -604,7 +610,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.file_offset & abi::kOpenCreate) {
                     const char* par = nullptr; const char* leaf = nullptr;
                     size_t plen = 0, llen = 0;
-                    if (split_parent(msg.data, rlen, &par, &plen, &leaf, &llen) &&
+                    if (split_parent(pdata, rlen, &par, &plen, &leaf, &llen) &&
                         dev.p9_walk(kP9RootFid, pfid, par, plen)) {
                         if (dev.p9_lcreate(pfid, leaf, llen, p9_flags, 0644u)) {
                             opened = true;
@@ -677,10 +683,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
-            const size_t mlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
             const char* par = nullptr; const char* leaf = nullptr;
             size_t plen = 0, llen = 0;
-            if (!split_parent(msg.data, mlen, &par, &plen, &leaf, &llen) ||
+            if (!pv.ok() || !split_parent(pv.data(), pv.len(), &par, &plen, &leaf, &llen) ||
                 !dev.p9_walk(kP9RootFid, kP9TmpFid, par, plen)) {
                 reply_status = abi::kErrNoEnt;
             } else {
@@ -688,10 +694,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 dev.p9_clunk(kP9TmpFid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
-            const size_t ulen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
             const char* par = nullptr; const char* leaf = nullptr;
             size_t plen = 0, llen = 0;
-            if (!split_parent(msg.data, ulen, &par, &plen, &leaf, &llen) ||
+            if (!pv.ok() || !split_parent(pv.data(), pv.len(), &par, &plen, &leaf, &llen) ||
                 !dev.p9_walk(kP9RootFid, kP9TmpFid, par, plen)) {
                 reply_status = abi::kErrNoEnt;
             } else {
@@ -701,14 +707,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 dev.p9_clunk(kP9TmpFid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
-            const size_t slen = msg.len;
-            if (slen == 0 || slen >= sizeof(msg.data) - 1u) {
+            usr::IpcRenamePaths rp(ring, msg);
+            if (!rp.ok()) {
                 reply_status = abi::kErrInval;
             } else {
-                const char* src = msg.data;
-                const char* dst = msg.data + slen + 1;
-                size_t dlen = 0;
-                while (slen + 1 + dlen < sizeof(msg.data) && dst[dlen] != '\0') ++dlen;
+                const char* src = rp.src();
+                const size_t slen = rp.slen();
+                const char* dst = rp.dst();
+                const size_t dlen = rp.dlen();
                 const char* sp = nullptr; const char* sl = nullptr;
                 const char* dp = nullptr; const char* dl = nullptr;
                 size_t spl = 0, sll = 0, dpl = 0, dll = 0;
@@ -729,8 +735,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            const size_t stlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
-            if (!dev.p9_walk(kP9RootFid, kP9TmpFid, msg.data, stlen)) {
+            usr::IpcPathView pv(ring, msg);
+            if (!pv.ok() || !dev.p9_walk(kP9RootFid, kP9TmpFid, pv.data(), pv.len())) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 uint32_t mode = 0; uint64_t size = 0, blocks = 0;
@@ -744,7 +750,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     st.kind = kind;
                     st.size = sz32;
                     st.blocks = static_cast<uint32_t>(blocks);
-                    if (msg.shm_id != 0) {
+                    if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
                         char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
                         if (dst) {
                             const auto* s = reinterpret_cast<const uint8_t*>(&st);

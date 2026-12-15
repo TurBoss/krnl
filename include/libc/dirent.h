@@ -15,7 +15,7 @@ extern "C" {
 
 struct dirent {
     uint8_t d_type;
-    char d_name[64];
+    char d_name[256];
 };
 
 typedef struct krnl_dir DIR;

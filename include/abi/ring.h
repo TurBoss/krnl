@@ -11,6 +11,8 @@ namespace abi {
 
 inline constexpr uint32_t kRingCapacity = 16; // Power of two
 inline constexpr uint32_t kRingMask = kRingCapacity - 1;
+inline constexpr size_t   kPathMax = 4096;    // POSIX PATH_MAX (including NUL)
+inline constexpr size_t   kNameMax = 255;     // POSIX NAME_MAX
 inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint
 inline constexpr uint32_t kIpcRecvNoWait = 1u;  // kIpcRecvAny op_flags: poll, kErrAgain when idle
 inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait -> 0
@@ -256,6 +258,7 @@ enum ErrCode : int32_t {
 enum IpcMsgFlags : uint32_t {
     kIpcFlagLink    = 1u << 16, // next IpcMsg in server queue is linked to this one
     kIpcFlagLastFid = 1u << 17, // substitute fid opened by preceding linked kOpen
+    kIpcFlagPathShm = 1u << 18, // path payload is in SHM (msg.shm_id, msg.shm_offset)
 };
 
 struct IpcMsg {

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "libc/limits.h"
 #include "libc/math.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -233,6 +234,79 @@ extern "C" int main(void) {
                  dirfd_ok && big_ok && miss == -1);
     }
 
+    // 10. POSIX PATH_MAX (4096) / NAME_MAX (255) end-to-end test with >150-byte nested paths.
+    static_assert(PATH_MAX == 4096, "PATH_MAX must be 4096");
+    static_assert(NAME_MAX == 255, "NAME_MAX must be 255");
+    bool path_max_ok = false;
+    {
+        const char* dirs[] = {
+            "/ext2/piglit",
+            "/ext2/piglit/tests",
+            "/ext2/piglit/tests/spec",
+            "/ext2/piglit/tests/spec/glsl-1.10",
+            "/ext2/piglit/tests/spec/glsl-1.10/execution",
+            "/ext2/piglit/tests/spec/glsl-1.10/execution/variable-indexing",
+        };
+        for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+            mkdir(dirs[i], 0755);
+        }
+        const char* deep_dir = "/ext2/piglit/tests/spec/glsl-1.10/execution/variable-indexing";
+        const char* long_file =
+            "/ext2/piglit/tests/spec/glsl-1.10/execution/variable-indexing/"
+            "vs-temp-array-mat4-index-col-row-wr-long-path-verification-for-posix-path-max.shader_test";
+        const char* long_file2 =
+            "/ext2/piglit/tests/spec/glsl-1.10/execution/variable-indexing/"
+            "vs-temp-array-mat4-index-col-row-wr-renamed-long-path-verification-path-max.shader_test";
+        const char* payload = "[require]\nGLSL >= 1.10\n";
+        const size_t plen = strlen(payload);
+        bool wr_ok = false, rd_ok = false, st_ok = false, cwd_ok = false, ren_ok = false, unl_ok = false;
+
+        int fd = open(long_file, O_CREAT | O_RDWR | O_TRUNC);
+        if (fd >= 0) {
+            const ssize_t wn = write(fd, payload, plen);
+            wr_ok = (wn == static_cast<ssize_t>(plen));
+            close(fd);
+        }
+        struct stat st{};
+        if (stat(long_file, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == static_cast<uint32_t>(plen)) {
+            st_ok = true;
+        }
+        fd = open(long_file, O_RDONLY);
+        if (fd >= 0) {
+            struct stat fst{};
+            char rbuf[64]{};
+            const ssize_t rn = read(fd, rbuf, sizeof(rbuf) - 1);
+            rd_ok = (fstat(fd, &fst) == 0 && fst.st_size == static_cast<uint32_t>(plen) &&
+                     rn == static_cast<ssize_t>(plen) && strcmp(rbuf, payload) == 0);
+            close(fd);
+        }
+        char cwdbuf[256]{};
+        if (chdir(deep_dir) == 0 && getcwd(cwdbuf, sizeof(cwdbuf)) != nullptr &&
+            strcmp(cwdbuf, deep_dir) == 0) {
+            const int rfd = open("vs-temp-array-mat4-index-col-row-wr-long-path-verification-for-posix-path-max.shader_test", O_RDONLY);
+            if (rfd >= 0) {
+                char rbuf[64]{};
+                const ssize_t rn = read(rfd, rbuf, sizeof(rbuf) - 1);
+                cwd_ok = (rn == static_cast<ssize_t>(plen) && strcmp(rbuf, payload) == 0);
+                close(rfd);
+            }
+            chdir("/");
+        }
+        if (rename(long_file, long_file2) == 0) {
+            struct stat st2{};
+            ren_ok = (stat(long_file, &st2) != 0 && stat(long_file2, &st2) == 0 &&
+                      st2.st_size == static_cast<uint32_t>(plen));
+        }
+        if (unlink(long_file2) == 0) {
+            struct stat st3{};
+            unl_ok = (stat(long_file2, &st3) != 0);
+        }
+        for (int i = static_cast<int>(sizeof(dirs) / sizeof(dirs[0])) - 1; i >= 0; --i) {
+            rmdir(dirs[i]);
+        }
+        path_max_ok = (strlen(long_file) > 150 && wr_ok && st_ok && rd_ok && cwd_ok && ren_ok && unl_ok);
+    }
+
     // Exercise the shader math runtime on the 7400, including a value just
     // above the halfway point between two floats. Avoid constant folding.
 #if defined(__powerpc__) && !defined(__powerpc64__)
@@ -247,5 +321,5 @@ extern "C" int main(void) {
 #endif
     if (sqrtf(0.25f) != 0.5f) return 3;
 
-    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok && rf_ok) ? 0 : 1;
+    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok && rf_ok && path_max_ok) ? 0 : 1;
 }

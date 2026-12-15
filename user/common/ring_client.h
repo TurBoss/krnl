@@ -94,6 +94,104 @@ inline constexpr uintptr_t kClientShmVa = 0x0000001000120000ULL;
 #else
 inline constexpr uintptr_t kClientShmVa = 0x10120000U;
 #endif
+inline constexpr uintptr_t kPathShmVa = kClientShmVa - 0x4000u;
+
+// Scoped view over a single subpath carried by an IpcMsg (either inline in
+// msg.data for short paths or via a kernel-owned SHM object when kIpcFlagPathShm
+// is set). Unmaps any temporary path SHM on destruction so servers never leak slots.
+class IpcPathView {
+public:
+    IpcPathView(abi::IoRing& ring, const abi::IpcMsg& msg) : ring_(ring) {
+        if ((msg.reserved & abi::kIpcFlagPathShm) != 0) {
+            if (msg.shm_id == 0 || msg.len >= abi::kPathMax) return;
+            if (ring_call(ring_, make_sqe(abi::OpCode::kShmMap, msg.shm_id, kPathShmVa, 0, 0, 202)) != 0) {
+                return;
+            }
+            mapped_id_ = msg.shm_id;
+            ptr_ = reinterpret_cast<const char*>(kPathShmVa) + msg.shm_offset;
+            len_ = msg.len;
+            ok_ = true;
+        } else {
+            ptr_ = msg.data;
+            len_ = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            ok_ = true;
+        }
+    }
+
+    ~IpcPathView() {
+        if (mapped_id_ != 0) {
+            ring_call(ring_, make_sqe(abi::OpCode::kShmUnmap, mapped_id_, 0, 0, 0, 203));
+        }
+    }
+
+    IpcPathView(const IpcPathView&) = delete;
+    IpcPathView& operator=(const IpcPathView&) = delete;
+
+    bool ok() const { return ok_; }
+    const char* data() const { return ptr_; }
+    size_t len() const { return len_; }
+
+private:
+    abi::IoRing& ring_;
+    uint32_t mapped_id_ = 0;
+    const char* ptr_ = "";
+    size_t len_ = 0;
+    bool ok_ = false;
+};
+
+// Scoped view over (src, dst) subpaths carried by a kRename IpcMsg.
+class IpcRenamePaths {
+public:
+    IpcRenamePaths(abi::IoRing& ring, const abi::IpcMsg& msg) : ring_(ring) {
+        const size_t sl = msg.len;
+        const size_t dl = static_cast<size_t>(msg.file_offset);
+        if (sl == 0 || sl >= abi::kPathMax || dl == 0 || dl >= abi::kPathMax) return;
+        if ((msg.reserved & abi::kIpcFlagPathShm) != 0) {
+            if (msg.shm_id == 0) return;
+            if (ring_call(ring_, make_sqe(abi::OpCode::kShmMap, msg.shm_id, kPathShmVa, 0, 0, 202)) != 0) {
+                return;
+            }
+            mapped_id_ = msg.shm_id;
+            const char* base = reinterpret_cast<const char*>(kPathShmVa) + msg.shm_offset;
+            src_ = base;
+            slen_ = sl;
+            dst_ = base + sl + 1u;
+            dlen_ = dl;
+            ok_ = true;
+        } else {
+            if (sl + 1u + dl >= sizeof(msg.data)) return;
+            src_ = msg.data;
+            slen_ = sl;
+            dst_ = msg.data + sl + 1u;
+            dlen_ = dl;
+            ok_ = true;
+        }
+    }
+
+    ~IpcRenamePaths() {
+        if (mapped_id_ != 0) {
+            ring_call(ring_, make_sqe(abi::OpCode::kShmUnmap, mapped_id_, 0, 0, 0, 203));
+        }
+    }
+
+    IpcRenamePaths(const IpcRenamePaths&) = delete;
+    IpcRenamePaths& operator=(const IpcRenamePaths&) = delete;
+
+    bool ok() const { return ok_; }
+    const char* src() const { return src_; }
+    size_t slen() const { return slen_; }
+    const char* dst() const { return dst_; }
+    size_t dlen() const { return dlen_; }
+
+private:
+    abi::IoRing& ring_;
+    uint32_t mapped_id_ = 0;
+    const char* src_ = "";
+    size_t slen_ = 0;
+    const char* dst_ = "";
+    size_t dlen_ = 0;
+    bool ok_ = false;
+};
 
 // Single-request servers only need one client mapping at a time. Holding a
 // mapping per client pins every short-lived command's SHM object indefinitely.

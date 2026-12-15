@@ -23,6 +23,8 @@ public:
         phys_direct_base_ = phys_direct_base;
     }
 
+    static uintptr_t phys_direct_base() { return phys_direct_base_; }
+
     String() {
         sso_[0] = '\0';
         data_ = sso_;
@@ -81,6 +83,30 @@ public:
     void clear() {
         len_ = 0;
         data_[0] = '\0';
+    }
+
+    void reset() {
+        release_heap();
+        data_ = sso_;
+        sso_[0] = '\0';
+        len_ = 0;
+        cap_ = kSsoCap;
+    }
+
+    void set_size(size_t n) {
+        if (n >= cap_) n = cap_ - 1;
+        len_ = n;
+        data_[len_] = '\0';
+    }
+
+    bool assign(const char* s, size_t n) {
+        clear();
+        if (!s || n == 0) return true;
+        if (!reserve(n)) return false;
+        for (size_t i = 0; i < n; ++i) data_[i] = s[i];
+        len_ = n;
+        data_[len_] = '\0';
+        return true;
     }
 
     bool reserve(size_t needed_chars) {

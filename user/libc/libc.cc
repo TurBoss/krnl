@@ -43,32 +43,79 @@ char* g_shm_buf = nullptr;
 
 int g_cons_fd = -1;
 constexpr int kMaxTrackedFds = 32;
-char g_fd_paths[kMaxTrackedFds][128]{};
+char g_fd_paths_short[kMaxTrackedFds][128]{};
+char* g_fd_paths_long[kMaxTrackedFds]{};
 uint32_t g_fd_offsets[kMaxTrackedFds]{};
+
+const char* get_fd_path(int fd) {
+    if (fd < 0 || fd >= kMaxTrackedFds) return "";
+    return g_fd_paths_long[fd] ? g_fd_paths_long[fd] : g_fd_paths_short[fd];
+}
+
+void clear_fd_path(int fd) {
+    if (fd < 0 || fd >= kMaxTrackedFds) return;
+    if (g_fd_paths_long[fd]) {
+        free(g_fd_paths_long[fd]);
+        g_fd_paths_long[fd] = nullptr;
+    }
+    g_fd_paths_short[fd][0] = '\0';
+}
 
 void track_fd_path(int fd, const char* path) {
     if (fd < 0 || fd >= kMaxTrackedFds || !path) return;
     g_fd_offsets[fd] = 0;
-    size_t i = 0;
-    while (path[i] != '\0' && i + 1 < sizeof(g_fd_paths[fd])) {
-        g_fd_paths[fd][i] = path[i];
-        ++i;
+    clear_fd_path(fd);
+    const size_t len = strlen(path);
+    if (len < sizeof(g_fd_paths_short[fd])) {
+        memcpy(g_fd_paths_short[fd], path, len + 1);
+    } else if (len < abi::kPathMax) {
+        char* dup = static_cast<char*>(malloc(len + 1));
+        if (dup) {
+            memcpy(dup, path, len + 1);
+            g_fd_paths_long[fd] = dup;
+        }
     }
-    g_fd_paths[fd][i] = '\0';
 }
 
-const char* resolve_dirfd_path(int dirfd, const char* pathname, char* out, size_t cap) {
-    if (!pathname || pathname[0] == '\0') return nullptr;
-    if (dirfd == AT_FDCWD || pathname[0] == '/') return pathname;
-    if (dirfd < 0 || dirfd >= kMaxTrackedFds || g_fd_paths[dirfd][0] == '\0') return nullptr;
-    const char* base = g_fd_paths[dirfd];
-    size_t pos = 0;
-    for (size_t i = 0; base[i] != '\0' && pos + 1 < cap; ++i) out[pos++] = base[i];
-    if (pos > 0 && out[pos - 1] != '/' && pos + 1 < cap) out[pos++] = '/';
-    for (size_t i = 0; pathname[i] != '\0' && pos + 1 < cap; ++i) out[pos++] = pathname[i];
-    out[pos] = '\0';
-    return out;
-}
+struct JoinedPath {
+    char inline_buf[256];
+    char* heap_buf = nullptr;
+    const char* ptr = nullptr;
+
+    ~JoinedPath() {
+        if (heap_buf) free(heap_buf);
+    }
+
+    const char* resolve(int dirfd, const char* pathname) {
+        if (!pathname || pathname[0] == '\0') return nullptr;
+        if (dirfd == AT_FDCWD || pathname[0] == '/') {
+            ptr = pathname;
+            return ptr;
+        }
+        const char* base = get_fd_path(dirfd);
+        if (base[0] == '\0') return nullptr;
+        const size_t blen = strlen(base);
+        const size_t plen = strlen(pathname);
+        const bool need_slash = (blen > 0 && base[blen - 1] != '/');
+        const size_t total = blen + (need_slash ? 1u : 0u) + plen;
+        if (total >= abi::kPathMax) return nullptr;
+        char* out = inline_buf;
+        if (total + 1u > sizeof(inline_buf)) {
+            heap_buf = static_cast<char*>(malloc(total + 1u));
+            if (!heap_buf) return nullptr;
+            out = heap_buf;
+        }
+        size_t pos = 0;
+        memcpy(out, base, blen);
+        pos += blen;
+        if (need_slash) out[pos++] = '/';
+        memcpy(out + pos, pathname, plen);
+        pos += plen;
+        out[pos] = '\0';
+        ptr = out;
+        return ptr;
+    }
+};
 
 uint32_t to_kern_open_flags(int flags) {
     uint32_t kf = 0;
@@ -167,7 +214,7 @@ ssize_t read_stream(int fd, void* buf, size_t count) {
 
 ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
     if (count == 0) return 0;
-    if (fd >= 0 && fd < kMaxTrackedFds && g_fd_paths[fd][0] != '\0' && ensure_libc_shm()) {
+    if (get_fd_path(fd)[0] != '\0' && ensure_libc_shm()) {
         const size_t n = (count > 2048u) ? 2048u : count;
         abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(n), 0, 2);
         sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
@@ -482,16 +529,16 @@ int open(const char* path, int flags, ...) {
 }
 
 int openat(int dirfd, const char* path, int flags, ...) {
-    char joined[192];
-    const char* resolved = resolve_dirfd_path(dirfd, path, joined, sizeof(joined));
+    JoinedPath jp;
+    const char* resolved = jp.resolve(dirfd, path);
     if (!resolved) { errno = ENOENT; return -1; }
     return open(resolved, flags);
 }
 
 ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int flags) {
     if (!buf && count > 0) return -1;
-    char joined[192];
-    const char* path = resolve_dirfd_path(dirfd, pathname, joined, sizeof(joined));
+    JoinedPath jp;
+    const char* path = jp.resolve(dirfd, pathname);
     if (!path) return -1;
     const uint32_t kf = to_kern_open_flags(flags) | abi::kOpenRead;
     const uint32_t plen = static_cast<uint32_t>(strlen(path));
@@ -546,8 +593,8 @@ ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int f
 
 ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count, int flags) {
     if (!buf && count > 0) return -1;
-    char joined[192];
-    const char* path = resolve_dirfd_path(dirfd, pathname, joined, sizeof(joined));
+    JoinedPath jp;
+    const char* path = jp.resolve(dirfd, pathname);
     if (!path) return -1;
     const uint32_t kf = (flags == 0)
         ? (abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc)
@@ -601,7 +648,7 @@ ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count
 }
 
 ssize_t read(int fd, void* buf, size_t count) {
-    if (fd >= 0 && fd < kMaxTrackedFds && g_fd_paths[fd][0] != '\0') {
+    if (get_fd_path(fd)[0] != '\0') {
         auto* dst = static_cast<uint8_t*>(buf);
         size_t total = 0;
         while (total < count) {
@@ -628,7 +675,8 @@ off_t lseek(int fd, off_t offset, int whence) {
         base = static_cast<int64_t>(g_fd_offsets[fd]);
     } else if (whence == SEEK_END) {
         struct stat st{};
-        if (g_fd_paths[fd][0] != '\0' && stat(g_fd_paths[fd], &st) == 0) {
+        const char* fp = get_fd_path(fd);
+        if (fp[0] != '\0' && stat(fp, &st) == 0) {
             base = static_cast<int64_t>(st.st_size);
         } else {
             base = static_cast<int64_t>(g_fd_offsets[fd]);
@@ -644,11 +692,12 @@ off_t lseek(int fd, off_t offset, int whence) {
 }
 
 int fstat(int fd, struct stat* st) {
-    if (!st || fd < 0 || fd >= kMaxTrackedFds || g_fd_paths[fd][0] == '\0') {
+    const char* fp = get_fd_path(fd);
+    if (!st || fp[0] == '\0') {
         errno = EBADF;
         return -1;
     }
-    return stat(g_fd_paths[fd], st);
+    return stat(fp, st);
 }
 
 int lstat(const char* path, struct stat* st) { return stat(path, st); }
@@ -734,7 +783,7 @@ static ssize_t write_once(int fd, const void* buf, size_t count) {
 
 ssize_t write(int fd, const void* buf, size_t count) {
     // Inherited stdout/stderr may be pipes, which accept less than asked once their buffer fills.
-    if ((fd != 1 && fd != 2) || g_fd_paths[fd][0] != '\0' || count == 0)
+    if ((fd != 1 && fd != 2) || get_fd_path(fd)[0] != '\0' || count == 0)
         return write_once(fd, buf, count);
     const auto* data = static_cast<const uint8_t*>(buf);
     size_t done = 0;
@@ -768,7 +817,7 @@ int close(int fd) {
         s.listen_fd = -1;
         return 0;
     }
-    if (fd >= 0 && fd < kMaxTrackedFds) g_fd_paths[fd][0] = '\0';
+    clear_fd_path(fd);
     return static_cast<int>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 3)));
 }
 
@@ -958,7 +1007,7 @@ int rename(const char* oldpath, const char* newpath) {
 }
 
 struct krnl_dir {
-    char buf[512];
+    char buf[4096];
     size_t len;
     size_t pos;
     struct dirent ent;

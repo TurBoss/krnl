@@ -914,6 +914,7 @@ struct Task {
     uint8_t pending_ipc_svc;
     uint8_t pending_ipc_op;
     uint32_t pending_open_flags;
+    uint32_t pending_path_shm;
     int32_t chain_fd_plus1;
     int32_t chain_err;
     bool chain_failed;
@@ -1717,80 +1718,150 @@ bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_
     return path[prefix_len] == '/';
 }
 
-void resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, char out[64], size_t* out_len) {
-    char tmp[128];
-    size_t tlen = 0;
-    if (raw_len > 0 && raw[0] == '/') {
-        for (size_t i = 0; i < raw_len && tlen + 1 < sizeof(tmp); ++i) tmp[tlen++] = raw[i];
-    } else {
-        for (size_t i = 0; i < t->cwd.size() && tlen + 1 < sizeof(tmp); ++i) tmp[tlen++] = t->cwd.data()[i];
-        if (tlen == 0 || tmp[tlen - 1] != '/') {
-            if (tlen + 1 < sizeof(tmp)) tmp[tlen++] = '/';
-        }
-        for (size_t i = 0; i < raw_len && tlen + 1 < sizeof(tmp); ++i) tmp[tlen++] = raw[i];
+uint32_t alloc_path_shm(const ServiceEndpoint& svc, const char* p1, size_t len1,
+                        const char* p2 = nullptr, size_t len2 = 0);
+void release_pending_path_shm(Task* t);
+
+int32_t copy_user_path(hal::VirtAddr uaddr, uint32_t ulen, kern::String& out) {
+    if (ulen == 0 || ulen >= abi::kPathMax) {
+        return abi::kErrInval;
     }
-    tmp[tlen] = '\0';
+    if (!out.reserve(ulen)) {
+        return abi::kErrNoMem;
+    }
+    if (!g_hal->copy_from_user(out.data(), uaddr, ulen)) {
+        return abi::kErrPerm;
+    }
+    out.set_size(ulen);
+    return abi::kErrOk;
+}
+
+bool fill_ipc_path(Task* t, const ServiceEndpoint& svc, abi::IpcMsg& msg,
+                   const char* sub, size_t sub_len) {
+    if (sub_len < sizeof(abi::IpcMsg::data)) {
+        msg.len = static_cast<uint32_t>(sub_len);
+        msg.shm_id = 0;
+        msg.shm_offset = 0;
+        for (size_t i = 0; i < sub_len; ++i) msg.data[i] = sub[i];
+        msg.data[sub_len] = '\0';
+        return true;
+    }
+    if (sub_len >= abi::kPathMax) return false;
+    const uint32_t sid = alloc_path_shm(svc, sub, sub_len);
+    if (sid == 0) return false;
+    release_pending_path_shm(t);
+    t->pending_path_shm = sid;
+    msg.len = static_cast<uint32_t>(sub_len);
+    msg.shm_id = sid;
+    msg.shm_offset = 0;
+    msg.reserved |= abi::kIpcFlagPathShm;
+    return true;
+}
+
+bool fill_ipc_rename_paths(Task* t, const ServiceEndpoint& svc, abi::IpcMsg& msg,
+                           const char* ssub, size_t sslen,
+                           const char* dsub, size_t dslen) {
+    if (sslen == 0 || dslen == 0 || sslen >= abi::kPathMax || dslen >= abi::kPathMax) {
+        return false;
+    }
+    if (sslen + dslen + 2 <= sizeof(abi::IpcMsg::data)) {
+        msg.len = static_cast<uint32_t>(sslen);
+        msg.file_offset = static_cast<uint32_t>(dslen);
+        msg.shm_id = 0;
+        msg.shm_offset = 0;
+        for (size_t i = 0; i < sslen; ++i) msg.data[i] = ssub[i];
+        msg.data[sslen] = '\0';
+        for (size_t i = 0; i < dslen; ++i) msg.data[sslen + 1 + i] = dsub[i];
+        msg.data[sslen + 1 + dslen] = '\0';
+        return true;
+    }
+    const uint32_t sid = alloc_path_shm(svc, ssub, sslen, dsub, dslen);
+    if (sid == 0) return false;
+    release_pending_path_shm(t);
+    t->pending_path_shm = sid;
+    msg.len = static_cast<uint32_t>(sslen);
+    msg.file_offset = static_cast<uint32_t>(dslen);
+    msg.shm_id = sid;
+    msg.shm_offset = 0;
+    msg.reserved |= abi::kIpcFlagPathShm;
+    return true;
+}
+
+bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::String& out) {
+    kern::String tmp;
+    if (raw_len > 0 && raw[0] == '/') {
+        if (!tmp.assign(raw, raw_len)) return false;
+    } else {
+        const size_t clen = t->cwd.size();
+        const bool need_slash = (clen == 0 || t->cwd.data()[clen - 1] != '/');
+        if (!tmp.reserve(clen + (need_slash ? 1u : 0u) + raw_len)) return false;
+        if (clen > 0) tmp.append(t->cwd.data(), clen);
+        if (need_slash) tmp.push_back('/');
+        tmp.append(raw, raw_len);
+    }
 
     // Normalize "." and ".." components.
-    size_t olen = 0;
-    out[olen++] = '/';
+    out.clear();
+    if (!out.reserve(tmp.size() + 1u)) return false;
+    out.push_back('/');
+    const char* tdata = tmp.c_str();
+    const size_t tlen = tmp.size();
     size_t p = 0;
     while (p < tlen) {
-        while (p < tlen && tmp[p] == '/') ++p;
+        while (p < tlen && tdata[p] == '/') ++p;
         if (p >= tlen) break;
-        size_t start = p;
-        while (p < tlen && tmp[p] != '/') ++p;
+        const size_t start = p;
+        while (p < tlen && tdata[p] != '/') ++p;
         const size_t clen = p - start;
-        if (clen == 1 && tmp[start] == '.') {
+        if (clen == 1 && tdata[start] == '.') {
             continue;
         }
-        if (clen == 2 && tmp[start] == '.' && tmp[start + 1] == '.') {
+        if (clen == 2 && tdata[start] == '.' && tdata[start + 1] == '.') {
+            size_t olen = out.size();
             if (olen > 1) {
                 --olen;
                 while (olen > 1 && out[olen - 1] != '/') --olen;
+                out.set_size(olen);
             }
             continue;
         }
-        if (olen > 1 && olen + 1 < 64) out[olen++] = '/';
-        for (size_t i = 0; i < clen && olen + 1 < 64; ++i) out[olen++] = tmp[start + i];
+        const size_t extra = (out.size() > 1 ? 1u : 0u) + clen;
+        if (out.size() + extra >= abi::kPathMax) return false;
+        if (out.size() > 1) out.push_back('/');
+        out.append(tdata + start, clen);
     }
-    if (olen > 1 && out[olen - 1] == '/') --olen;
-    out[olen] = '\0';
-    *out_len = olen;
+    if (out.size() > 1 && out[out.size() - 1] == '/') {
+        out.set_size(out.size() - 1);
+    }
+    return true;
 }
 
-bool resolve_task_path(Task* t, const char* raw, size_t raw_len, char out[64], size_t* out_len) {
+bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& out) {
     // H3: always normalize both relative and absolute paths (collapses '.' and '..').
-    resolve_cwd_path(t, raw, raw_len, out, out_len);
-    size_t len = *out_len;
+    if (!resolve_cwd_path(t, raw, raw_len, out)) return false;
     if (t->private_ns) {
         for (size_t i = 0; i < t->hidden_ns_count; ++i) {
-            if (str_eq(out, len, t->hidden_ns[i]) ||
-                prefix_matches(out, len, t->hidden_ns[i], t->hidden_ns_len[i])) {
+            if (str_eq(out.c_str(), out.size(), t->hidden_ns[i]) ||
+                prefix_matches(out.c_str(), out.size(), t->hidden_ns[i], t->hidden_ns_len[i])) {
                 return false;
             }
         }
     }
     auto try_apply_bind = [&](const NamespaceBind& b) -> bool {
         if (!b.active) return false;
-        if (str_eq(out, len, b.alias)) {
-            if (b.target_len >= 64) return false;
-            for (size_t k = 0; k < b.target_len; ++k) out[k] = b.target[k];
-            out[b.target_len] = '\0';
-            len = b.target_len;
-            return true;
+        if (str_eq(out.c_str(), out.size(), b.alias)) {
+            if (b.target_len >= abi::kPathMax) return false;
+            return out.assign(b.target, b.target_len);
         }
-        if (prefix_matches(out, len, b.alias, b.alias_len)) {
-            char tail[64];
-            const size_t tail_len = len - b.alias_len;
-            if (b.target_len + tail_len < 64) {
-                for (size_t k = 0; k < tail_len; ++k) tail[k] = out[b.alias_len + k];
-                for (size_t k = 0; k < b.target_len; ++k) out[k] = b.target[k];
-                for (size_t k = 0; k < tail_len; ++k) out[b.target_len + k] = tail[k];
-                len = b.target_len + tail_len;
-                out[len] = '\0';
-                return true;
-            }
+        if (prefix_matches(out.c_str(), out.size(), b.alias, b.alias_len)) {
+            const size_t tail_len = out.size() - b.alias_len;
+            if (b.target_len + tail_len >= abi::kPathMax) return false;
+            kern::String replaced;
+            if (!replaced.reserve(b.target_len + tail_len)) return false;
+            replaced.append(b.target, b.target_len);
+            replaced.append(out.c_str() + b.alias_len, tail_len);
+            out = static_cast<kern::String&&>(replaced);
+            return true;
         }
         return false;
     };
@@ -1803,7 +1874,6 @@ bool resolve_task_path(Task* t, const char* raw, size_t raw_len, char out[64], s
             if (try_apply_bind(g_binds[i])) break;
         }
     }
-    *out_len = len;
     return true;
 }
 
@@ -1811,6 +1881,7 @@ Task* find_task_by_id(uint32_t id);
 
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
+        release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         if (t->pending_ipc_status < 0) {
@@ -1819,20 +1890,17 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return alloc_fd(t, FdKind::kService, t->pending_ipc_svc, t->pending_open_flags,
                         static_cast<uint32_t>(t->pending_ipc_status));
     }
-    if (sqe.len == 0 || sqe.len > 64) {
-        return abi::kErrInval;
+    kern::String raw_path;
+    const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_path);
+    if (cerr != abi::kErrOk) {
+        return cerr;
     }
-    char raw_path[65];
-    if (!copy_from_user(raw_path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
-        return abi::kErrPerm;
-    }
-    raw_path[sqe.len] = '\0';
-    char norm_path[64];
-    size_t resolved_len = 0;
-    if (!resolve_task_path(t, raw_path, sqe.len, norm_path, &resolved_len)) {
+    kern::String norm_path;
+    if (!resolve_task_path(t, raw_path.c_str(), raw_path.size(), norm_path)) {
         return abi::kErrNoEnt;
     }
-    const char* resolved = norm_path;
+    const char* resolved = norm_path.c_str();
+    const size_t resolved_len = norm_path.size();
 
     // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /etc/motd).
     for (size_t i = 0; i < kMaxServices; ++i) {
@@ -1864,8 +1932,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         const bool is_root = (resolved_len == best_len);
         const char* sub = is_root ? "." : (resolved + best_len + 1);
-        size_t sub_len = is_root ? 1u : (resolved_len - best_len - 1);
-        if (sub_len >= sizeof(abi::IpcMsg::data)) sub_len = sizeof(abi::IpcMsg::data) - 1;
+        const size_t sub_len = is_root ? 1u : (resolved_len - best_len - 1);
         abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
         msg = abi::IpcMsg{};
         msg.req_id = g_next_req_id++;
@@ -1873,13 +1940,11 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         msg.client_uid = t->uid;
         msg.client_gid = t->gid;
         msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
-        msg.len = static_cast<uint32_t>(sub_len);
-        msg.shm_id = 0;
-        msg.shm_offset = 0;
         msg.file_offset = sqe.op_flags;
         msg.fid = 0;
-        for (size_t i = 0; i < sub_len; ++i) msg.data[i] = sub[i];
-        msg.data[sub_len] = '\0';
+        if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
+            return abi::kErrNoMem;
+        }
         ++svc.tail;
         wake_service_waiters(static_cast<uint32_t>(best_svc));
         t->state = TaskState::kBlocked;
@@ -2041,6 +2106,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(op)) {
+        release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         const int32_t st = t->pending_ipc_status;
@@ -2060,19 +2126,17 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         }
         return st;
     }
-    if (sqe.len == 0 || sqe.len > 64) {
-        return abi::kErrInval;
+    kern::String raw_path;
+    const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_path);
+    if (cerr != abi::kErrOk) {
+        return cerr;
     }
-    char raw_path[65];
-    if (!copy_from_user(raw_path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
-        return abi::kErrPerm;
-    }
-    raw_path[sqe.len] = '\0';
-    char path[64];
-    size_t plen = 0;
-    if (!resolve_task_path(t, raw_path, sqe.len, path, &plen)) {
+    kern::String path_str;
+    if (!resolve_task_path(t, raw_path.c_str(), raw_path.size(), path_str)) {
         return abi::kErrNoEnt;
     }
+    const char* path = path_str.c_str();
+    const size_t plen = path_str.size();
     if (op == abi::OpCode::kStat && plen > 6 && prefix_matches(path, plen, "/boot", 5)) {
         const char* mname = path + 6;
         const size_t mlen = plen - 6;
@@ -2112,8 +2176,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     }
     const bool is_root = (plen == best_len);
     const char* sub = is_root ? "." : (path + best_len + 1);
-    size_t sub_len = is_root ? 1u : (plen - best_len - 1);
-    if (sub_len >= sizeof(abi::IpcMsg::data)) sub_len = sizeof(abi::IpcMsg::data) - 1;
+    const size_t sub_len = is_root ? 1u : (plen - best_len - 1);
     abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
     msg = abi::IpcMsg{};
     msg.req_id = g_next_req_id++;
@@ -2122,9 +2185,9 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     msg.client_gid = t->gid;
     msg.file_offset = sqe.op_flags;
     msg.op = static_cast<uint32_t>(op);
-    msg.len = static_cast<uint32_t>(sub_len);
-    for (size_t i = 0; i < sub_len; ++i) msg.data[i] = sub[i];
-    msg.data[sub_len] = '\0';
+    if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
+        return abi::kErrNoMem;
+    }
     ++svc.tail;
     wake_service_waiters(static_cast<uint32_t>(best_svc));
     t->state = TaskState::kBlocked;
@@ -2146,26 +2209,29 @@ int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kRename)) {
+        release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         return t->pending_ipc_status;
     }
-    if (sqe.len == 0 || sqe.len > 64 || sqe.aux[1] == 0 || sqe.aux[1] > 64) {
+    if (sqe.aux[1] == 0 || sqe.aux[1] >= abi::kPathMax) {
         return abi::kErrInval;
     }
-    char raw_src[65], raw_dst[65];
-    if (!copy_from_user(raw_src, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
-        !copy_from_user(raw_dst, static_cast<hal::VirtAddr>(sqe.aux[0]), static_cast<size_t>(sqe.aux[1]))) {
-        return abi::kErrPerm;
-    }
-    raw_src[sqe.len] = '\0';
-    raw_dst[sqe.aux[1]] = '\0';
-    char src[64], dst[64];
-    size_t slen = 0, dlen = 0;
-    if (!resolve_task_path(t, raw_src, sqe.len, src, &slen) ||
-        !resolve_task_path(t, raw_dst, static_cast<size_t>(sqe.aux[1]), dst, &dlen)) {
+    kern::String raw_src, raw_dst;
+    const int32_t err_s = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_src);
+    if (err_s != abi::kErrOk) return err_s;
+    const int32_t err_d = copy_user_path(static_cast<hal::VirtAddr>(sqe.aux[0]),
+                                         static_cast<uint32_t>(sqe.aux[1]), raw_dst);
+    if (err_d != abi::kErrOk) return err_d;
+    kern::String src_str, dst_str;
+    if (!resolve_task_path(t, raw_src.c_str(), raw_src.size(), src_str) ||
+        !resolve_task_path(t, raw_dst.c_str(), raw_dst.size(), dst_str)) {
         return abi::kErrNoEnt;
     }
+    const char* src = src_str.c_str();
+    const size_t slen = src_str.size();
+    const char* dst = dst_str.c_str();
+    const size_t dlen = dst_str.size();
 
     int32_t best_svc = -1;
     size_t best_len = 0;
@@ -2187,7 +2253,6 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const size_t sslen = slen - best_len - 1;
     const char* dsub = dst + best_len + 1;
     const size_t dslen = dlen - best_len - 1;
-    if (sslen + dslen + 2 > sizeof(abi::IpcMsg::data)) return abi::kErrInval;
 
     abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
     msg = abi::IpcMsg{};
@@ -2196,12 +2261,9 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
     msg.op = static_cast<uint32_t>(abi::OpCode::kRename);
-    msg.len = static_cast<uint32_t>(sslen);
-    msg.file_offset = static_cast<uint32_t>(dslen);
-    for (size_t i = 0; i < sslen; ++i) msg.data[i] = ssub[i];
-    msg.data[sslen] = '\0';
-    for (size_t i = 0; i < dslen; ++i) msg.data[sslen + 1 + i] = dsub[i];
-    msg.data[sslen + 1 + dslen] = '\0';
+    if (!fill_ipc_rename_paths(t, svc, msg, ssub, sslen, dsub, dslen)) {
+        return abi::kErrNoMem;
+    }
     ++svc.tail;
     wake_service_waiters(static_cast<uint32_t>(best_svc));
     t->state = TaskState::kBlocked;
@@ -4734,6 +4796,80 @@ void shm_free_if_unreferenced(size_t idx) {
     }
 }
 
+uint32_t alloc_path_shm(const ServiceEndpoint& svc, const char* p1, size_t len1,
+                        const char* p2, size_t len2) {
+    const uint32_t page_sz = g_boot->page_size;
+    const size_t total = len1 + 1u + (p2 ? (len2 + 1u) : 0u);
+    const size_t npages = (total + page_sz - 1u) / page_sz;
+    if (npages == 0 || npages > kMaxShmPagesPerObj) return 0;
+
+    hal::PhysAddr alloc_pages[kMaxShmPagesPerObj]{};
+    for (size_t p = 0; p < npages; ++p) {
+        const hal::PhysAddr pa = g_pmm.alloc_page();
+        if (pa == 0) {
+            for (size_t j = 0; j < p; ++j) g_pmm.free_page(alloc_pages[j]);
+            return 0;
+        }
+        g_hal->phys_zero(pa, page_sz);
+        alloc_pages[p] = pa;
+    }
+
+    const uint64_t allow = (svc.remote_cpu != 0) ? kShmAllowCore1 : (1ULL << svc.owner_task_idx);
+    size_t slot = kMaxShmObjects;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        for (size_t i = 0; i < g_shm_count && i < kMaxShmObjects; ++i) {
+            if (g_shm_pages[i] == 0) { slot = i; break; }
+        }
+        if (slot == kMaxShmObjects && g_shm_count < kMaxShmObjects) {
+            slot = g_shm_count;
+        }
+        if (slot < kMaxShmObjects) {
+            for (size_t p = 0; p < npages; ++p) {
+                g_shm_extra_pages[slot][p] = alloc_pages[p];
+            }
+            g_shm_pages[slot] = alloc_pages[0];
+            g_shm_page_counts[slot] = static_cast<uint8_t>(npages);
+            g_shm_refs[slot] = 1;
+            g_shm_owner[slot] = 0;
+            g_shm_allowed_mask[slot] = allow;
+            if (slot >= g_shm_count) {
+                abi::atomic_store_rel(&g_shm_count, static_cast<uint32_t>(slot + 1));
+            }
+        }
+    }
+    if (slot == kMaxShmObjects) {
+        for (size_t j = 0; j < npages; ++j) g_pmm.free_page(alloc_pages[j]);
+        return 0;
+    }
+
+    const uint32_t sid = static_cast<uint32_t>(slot + 1u);
+    shm_write_bytes(sid, 0, p1, len1);
+    const char nul = '\0';
+    shm_write_bytes(sid, len1, &nul, 1);
+    if (p2) {
+        shm_write_bytes(sid, len1 + 1u, p2, len2);
+        shm_write_bytes(sid, len1 + 1u + len2, &nul, 1);
+    }
+    return sid;
+}
+
+void release_pending_path_shm(Task* t) {
+    if (!t || t->pending_path_shm == 0) return;
+    const uint32_t sid = t->pending_path_shm;
+    t->pending_path_shm = 0;
+    if (sid > g_shm_count) return;
+    const size_t idx = sid - 1u;
+    if (idx >= kMaxShmObjects) return;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        if (g_shm_refs[idx] > 0) {
+            __atomic_fetch_sub(&g_shm_refs[idx], 1u, __ATOMIC_ACQ_REL);
+        }
+    }
+    shm_free_if_unreferenced(idx);
+}
+
 int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
     const uint32_t page_shift = static_cast<uint32_t>(__builtin_ctz(page_sz));
@@ -4916,6 +5052,7 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
 }
 
 void release_task_shm(Task& t) {
+    release_pending_path_shm(&t);
     const uint32_t page_sz = g_boot->page_size;
     const hal::AspaceId aspace = t.aspace;
     uint64_t touched_mask = 0;
@@ -5548,6 +5685,7 @@ struct DynamicElfStage {
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
+    t.pending_path_shm = 0;
     t.heap_next = boot.user_vbase + 0x140000;
     t.mmap_next = default_mmap_base();
     for (size_t i = 0; i < kMaxVmasPerTask; ++i) t.vmas[i].kind = VmaKind::kFree;
@@ -5932,27 +6070,37 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe) {
 }
 
 int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    if (sqe.len == 0 || sqe.len >= 64) {
+    kern::String raw;
+    const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw);
+    if (cerr != abi::kErrOk) {
+        if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
+            release_pending_path_shm(t);
+            t->pending_ipc_done = false;
+            t->pending_ipc_op = 0;
+        }
+        return cerr;
+    }
+    kern::String cand_str;
+    if (!resolve_cwd_path(t, raw.c_str(), raw.size(), cand_str)) {
+        if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
+            release_pending_path_shm(t);
+            t->pending_ipc_done = false;
+            t->pending_ipc_op = 0;
+        }
         return abi::kErrInval;
     }
-    char raw[64];
-    if (!copy_from_user(raw, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
-        return abi::kErrPerm;
+    if (cand_str.size() > 1 && cand_str[cand_str.size() - 1] == '/') {
+        cand_str.set_size(cand_str.size() - 1);
     }
-    raw[sqe.len] = '\0';
-    char cand[64];
-    size_t cand_len = 0;
-    resolve_cwd_path(t, raw, sqe.len, cand, &cand_len);
-    if (cand_len > 1 && cand[cand_len - 1] == '/') {
-        --cand_len;
-        cand[cand_len] = '\0';
-    }
+    const char* cand = cand_str.c_str();
+    const size_t cand_len = cand_str.size();
 
     auto commit_cwd = [&]() -> int32_t {
         return t->cwd.assign(cand, cand_len) ? abi::kErrOk : abi::kErrNoMem;
     };
 
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
+        release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
         const int32_t st = t->pending_ipc_status;
@@ -6016,8 +6164,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrAgain;
         }
         const char* sub = cand + best_len + 1;
-        size_t sub_len = cand_len - best_len - 1;
-        if (sub_len >= sizeof(abi::IpcMsg::data)) sub_len = sizeof(abi::IpcMsg::data) - 1;
+        const size_t sub_len = cand_len - best_len - 1;
         abi::IpcMsg& msg = svc.queue[svc.tail % kServiceQueueCap];
         msg = abi::IpcMsg{};
         msg.req_id = g_next_req_id++;
@@ -6025,13 +6172,11 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         msg.client_uid = t->uid;
         msg.client_gid = t->gid;
         msg.op = static_cast<uint32_t>(abi::OpCode::kStat);
-        msg.len = static_cast<uint32_t>(sub_len);
-        msg.shm_id = 0;
-        msg.shm_offset = 0;
         msg.file_offset = 0;
         msg.fid = 0;
-        for (size_t i = 0; i < sub_len; ++i) msg.data[i] = sub[i];
-        msg.data[sub_len] = '\0';
+        if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
+            return abi::kErrNoMem;
+        }
         ++svc.tail;
         wake_service_waiters(static_cast<uint32_t>(best_svc));
         t->state = TaskState::kBlocked;
@@ -6814,6 +6959,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
         t.state = TaskState::kUnused;
         return abi::kErrNoMem;
     }
+    t.pending_path_shm = 0;
     for (size_t i = 0; i < sizeof(t.name); ++i) t.name[i] = parent->name[i];
     t.shm_mask = 0;
     t.shm_owned_mask = 0;
@@ -7121,6 +7267,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
         return abi::kErrNoMem;
     }
     child.reserve_stdio = parent->reserve_stdio;
+    child.pending_path_shm = 0;
     for (size_t i = 0; i < kMaxTaskBinds; ++i) child.binds[i] = parent->binds[i];
     copy_task_ns(child, parent);
     for (size_t i = 0; i < kMaxFds; ++i) {
@@ -7711,13 +7858,12 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         return false;
     }
 
-    if (s0.len == 0 || s0.len > 64) return false;
-    char raw_path[65];
-    if (!copy_from_user(raw_path, static_cast<hal::VirtAddr>(s0.addr), s0.len)) return false;
-    raw_path[s0.len] = '\0';
-    char norm_path[64];
-    size_t resolved_len = 0;
-    if (!resolve_task_path(t, raw_path, s0.len, norm_path, &resolved_len)) return false;
+    kern::String raw_path;
+    if (copy_user_path(static_cast<hal::VirtAddr>(s0.addr), s0.len, raw_path) != abi::kErrOk) return false;
+    kern::String norm_str;
+    if (!resolve_task_path(t, raw_path.c_str(), raw_path.size(), norm_str)) return false;
+    const char* norm_path = norm_str.c_str();
+    const size_t resolved_len = norm_str.size();
 
     int32_t best_svc = -1;
     size_t best_len = 0;
@@ -8784,6 +8930,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
+    t.pending_path_shm = 0;
     for (size_t i = 0; i < kMaxFds; ++i) {
         t.fds[i].kind = FdKind::kNone;
         t.fds[i].service_idx = 0;

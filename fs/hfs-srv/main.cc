@@ -389,8 +389,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (use_last && ch.err < 0) {
             rc = ch.err;
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-            const char* sub = msg.data;
-            size_t slen = msg.len < sizeof(msg.data) ? msg.len : sizeof(msg.data);
+            usr::IpcPathView pv(ring, msg);
+            if (!pv.ok()) {
+                rc = abi::kErrInval;
+            } else {
+            const char* sub = pv.data();
+            size_t slen = pv.len();
             if (slen >= 4 && sub[0] == '/' && sub[1] == 'h' && sub[2] == 'f' && sub[3] == 's') {
                 sub += 4;
                 slen -= 4;
@@ -415,6 +419,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     rc = abi::kErrNoEnt;
                 }
+            }
             }
             if (is_link) {
                 if (rc >= 0) { ch.fid = static_cast<uint32_t>(rc); ch.err = 0; }

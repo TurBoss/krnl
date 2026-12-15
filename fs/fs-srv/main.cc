@@ -605,20 +605,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                   has_reply, reply_req_id, reply_status);
         has_reply = false;
         if (r > 0) {
-            char* client_page = usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-            if (msg.shm_id && !client_page) {
+            const bool is_path_shm = (msg.reserved & abi::kIpcFlagPathShm) != 0;
+            const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
+            char* client_page = is_path_shm
+                ? nullptr
+                : usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+            if (!is_path_shm && msg.shm_id && !client_page) {
                 has_reply = true;
                 reply_req_id = msg.req_id;
                 reply_status = abi::kErrInval;
                 continue;
             }
-            if (static_cast<int32_t>(msg.reserved) == ep_fsroot) {
+            if (ep == ep_fsroot) {
                 int32_t reply_code = abi::kErrOk;
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-                    const bool root = msg.data[0] == '.' && msg.data[1] == '\0';
+                    usr::IpcPathView pv(ring, msg);
+                    const char* pdata = pv.ok() ? pv.data() : "";
+                    const bool root = pv.ok() && pdata[0] == '.' && pdata[1] == '\0';
                     const bool exclusive = (msg.file_offset & (abi::kOpenCreate | abi::kOpenExclusive)) ==
                                            (abi::kOpenCreate | abi::kOpenExclusive);
-                    if (exclusive && (root || find_inode(msg.data) >= 0)) {
+                    if (!pv.ok()) {
+                        reply_code = abi::kErrInval;
+                    } else if (exclusive && (root || find_inode(pdata) >= 0)) {
                         reply_code = abi::kErrExists;
                     } else if (root) {
                         reply_code = abi::kErrNoMem;
@@ -633,14 +641,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         }
                     } else {
-                    int32_t ino = find_inode(msg.data);
+                    int32_t ino = find_inode(pdata);
                     if (ino >= 0 && inodes[ino].kind == 3) {
                         ino = resolve_symlink(ino);
                     }
                     const bool existed = ino >= 0;
                     if (ino < 0 && !(msg.file_offset & abi::kOpenExisting) &&
                         ((msg.file_offset & (abi::kOpenCreate | abi::kOpenWrite)) != 0)) {
-                        if (parent_dir_ok(msg.data)) {
+                        if (pv.len() < sizeof(inodes[0].name) && parent_dir_ok(pdata)) {
                             for (size_t i = 0; i < kMaxInodes; ++i) {
                                 if (!inodes[i].used) {
                                     // Allocate data sectors on first write, as for a truncated file.
@@ -648,8 +656,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     inodes[i].used = 1;
                                     inodes[i].kind = 1;
                                     size_t ni = 0;
-                                    while (ni + 1 < sizeof(inodes[i].name) && msg.data[ni] != '\0') {
-                                        inodes[i].name[ni] = msg.data[ni];
+                                    while (ni + 1 < sizeof(inodes[i].name) && pdata[ni] != '\0') {
+                                        inodes[i].name[ni] = pdata[ni];
                                         ++ni;
                                     }
                                     inodes[i].name[ni] = '\0';
@@ -705,9 +713,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
-                    if (find_inode(msg.data) >= 0) {
+                    usr::IpcPathView pv(ring, msg);
+                    if (!pv.ok() || pv.len() >= sizeof(inodes[0].name)) {
+                        reply_code = abi::kErrInval;
+                    } else if (find_inode(pv.data()) >= 0) {
                         reply_code = (msg.file_offset & abi::kCreateMode) ? abi::kErrExists : abi::kErrOk;
-                    } else if (!parent_dir_ok(msg.data)) {
+                    } else if (!parent_dir_ok(pv.data())) {
                         reply_code = abi::kErrNoEnt;
                     } else {
                         reply_code = abi::kErrNoMem;
@@ -719,8 +730,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 for (size_t b = 0; b < kDirectBlocks; ++b) inodes[i].sectors[b] = 0;
                                 inodes[i].indirect = 0;
                                 size_t ni = 0;
-                                while (ni + 1 < sizeof(inodes[i].name) && msg.data[ni] != '\0') {
-                                    inodes[i].name[ni] = msg.data[ni];
+                                while (ni + 1 < sizeof(inodes[i].name) && pv.data()[ni] != '\0') {
+                                    inodes[i].name[ni] = pv.data()[ni];
                                     ++ni;
                                 }
                                 inodes[i].name[ni] = '\0';
@@ -736,7 +747,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-                    int32_t ino = find_inode(msg.data);
+                    usr::IpcPathView pv(ring, msg);
+                    int32_t ino = pv.ok() ? find_inode(pv.data()) : -1;
                     if (ino >= 0 && !(msg.file_offset & abi::kStatNoFollow)) ino = resolve_symlink(ino);
                     if (ino < 0) {
                         reply_code = abi::kErrNoEnt;
@@ -746,7 +758,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_code = static_cast<int32_t>(packed);
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
-                    const int32_t ino = find_inode(msg.data);
+                    usr::IpcPathView pv(ring, msg);
+                    const int32_t ino = pv.ok() ? find_inode(pv.data()) : -1;
                     if (ino < 0) {
                         reply_code = abi::kErrNoEnt;
                     } else if (inodes[ino].kind == 2 && has_children(inodes[ino].name)) {
@@ -762,12 +775,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_code = abi::kErrOk;
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRename)) {
-                    if (msg.len == 0 || msg.len >= sizeof(msg.data) - 1u) {
+                    usr::IpcRenamePaths rp(ring, msg);
+                    if (!rp.ok() || rp.dlen() >= sizeof(inodes[0].name)) {
                         reply_code = abi::kErrInval;
                     } else {
-                    msg.data[sizeof(msg.data) - 1u] = '\0';
-                    const char* src = msg.data;
-                    const char* dst = msg.data + msg.len + 1;
+                    const char* src = rp.src();
+                    const char* dst = rp.dst();
                     const int32_t ino = find_inode(src);
                     const int32_t old_dst = find_inode(dst);
                     if (ino < 0) {
@@ -793,7 +806,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (child && (!dir || !is_descendant(in.name, src))) continue;
                             char name[sizeof(in.name)];
                             size_t end = usr::append_str(name, 0, dst);
-                            if (child) end = usr::append_str(name, end, in.name + msg.len);
+                            if (child) end = usr::append_str(name, end, in.name + rp.slen());
                             name[end] = '\0';
                             for (size_t k = 0; k <= end; ++k) in.name[k] = name[k];
                             dirty[i / kInodesPerSector] = true;

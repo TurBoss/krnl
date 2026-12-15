@@ -8,10 +8,10 @@
 #include <sys/types.h>
 
 #ifndef MAXPATHLEN
-#define MAXPATHLEN 1024
+#define MAXPATHLEN 4096
 #endif
 #ifndef PATH_MAX
-#define PATH_MAX   1024
+#define PATH_MAX   4096
 #endif
 
 #ifndef MIN

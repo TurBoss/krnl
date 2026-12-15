@@ -1415,18 +1415,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-            const size_t plen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
+            if (!pv.ok()) { reply_status = abi::kErrInval; goto send_reply; }
+            const char* pdata = pv.data();
+            const size_t plen = pv.len();
             const uint32_t fid = alloc_fid();
             if (fid == 0) { reply_status = abi::kErrNoMem; goto send_reply; }
             OpenFid& f = g_fids[fid - 1];
-            if (plen == 0 || (plen == 1u && msg.data[0] == '.')) {
+            if (plen == 0 || (plen == 1u && pdata[0] == '.')) {
                 f.is_dir = true;
                 f.fh = g_nfs.root_fh;
                 reply_status = static_cast<int32_t>(fid);
             } else {
                 uint32_t ftype = kNf4Reg;
                 NfsFh fh{};
-                const bool exists = g_nfs.lookup_path(ring, msg.data, plen, &fh, &ftype, nullptr);
+                const bool exists = g_nfs.lookup_path(ring, pdata, plen, &fh, &ftype, nullptr);
                 if (exists && ftype == kNf4Dir) {
                     f.is_dir = true;
                     f.fh = fh;
@@ -1435,7 +1438,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const char* par = nullptr; const char* leaf = nullptr;
                     size_t parl = 0, leafl = 0;
                     NfsFh dir_fh{};
-                    if (!split_parent(msg.data, plen, &par, &parl, &leaf, &leafl) ||
+                    if (!split_parent(pdata, plen, &par, &parl, &leaf, &leafl) ||
                         !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
                         !g_nfs.open_file(ring, dir_fh, leaf, leafl, msg.file_offset, fid, &f.fh, &f.sid)) {
                         f.used = false;
@@ -1506,10 +1509,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 g_fids[fid - 1].used = false;
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            const size_t stlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
             uint32_t ftype = kNf4Reg;
             uint64_t fsize = 0;
-            if (!g_nfs.lookup_path(ring, msg.data, stlen, nullptr, &ftype, &fsize)) {
+            if (!pv.ok() || !g_nfs.lookup_path(ring, pv.data(), pv.len(), nullptr, &ftype, &fsize)) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = (ftype == kNf4Dir) ? 2u : 1u;
@@ -1518,7 +1521,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 st.kind = kind;
                 st.size = sz32;
                 st.blocks = (sz32 + 511u) / 512u;
-                if (msg.shm_id != 0) {
+                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
                     char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
                     if (dst) {
                         const auto* s = reinterpret_cast<const uint8_t*>(&st);
@@ -1528,34 +1531,34 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = static_cast<int32_t>((kind << 28) | (sz32 & 0x0FFFFFFFu));
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
-            const size_t mlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
             const char* par = nullptr; const char* leaf = nullptr;
             size_t parl = 0, leafl = 0;
             NfsFh dir_fh{};
-            if (!split_parent(msg.data, mlen, &par, &parl, &leaf, &leafl) ||
+            if (!pv.ok() || !split_parent(pv.data(), pv.len(), &par, &parl, &leaf, &leafl) ||
                 !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
                 !g_nfs.mkdir_at(ring, dir_fh, leaf, leafl)) {
                 reply_status = abi::kErrInval;
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
-            const size_t ulen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
             const char* par = nullptr; const char* leaf = nullptr;
             size_t parl = 0, leafl = 0;
             NfsFh dir_fh{};
-            if (!split_parent(msg.data, ulen, &par, &parl, &leaf, &leafl) ||
+            if (!pv.ok() || !split_parent(pv.data(), pv.len(), &par, &parl, &leaf, &leafl) ||
                 !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
                 !g_nfs.remove_at(ring, dir_fh, leaf, leafl)) {
                 reply_status = abi::kErrInval;
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
-            const size_t slen = msg.len;
-            if (slen == 0 || slen >= sizeof(msg.data) - 1u) {
+            usr::IpcRenamePaths rp(ring, msg);
+            if (!rp.ok()) {
                 reply_status = abi::kErrInval;
             } else {
-                const char* src = msg.data;
-                const char* dst = msg.data + slen + 1;
-                size_t dlen = 0;
-                while (slen + 1 + dlen < sizeof(msg.data) && dst[dlen] != '\0') ++dlen;
+                const char* src = rp.src();
+                const size_t slen = rp.slen();
+                const char* dst = rp.dst();
+                const size_t dlen = rp.dlen();
                 const char* sp = nullptr; const char* sl = nullptr;
                 const char* dp = nullptr; const char* dl = nullptr;
                 size_t spl = 0, sll = 0, dpl = 0, dll = 0;

@@ -861,8 +861,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             reply_status = ch->err;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-            const char* rel = msg.data;
-            const size_t rlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
+            if (!pv.ok()) {
+                reply_status = abi::kErrInval;
+                goto send_reply;
+            }
+            const char* rel = pv.data();
+            const size_t rlen = pv.len();
             if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
                 reply_status = static_cast<int32_t>(kCtlFid);
             } else {
@@ -1065,12 +1070,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (fid > 0 && fid <= kMaxFids) g_fids[fid - 1].used = false;
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
-            const size_t mlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
             uint32_t pclus = 0;
             const char* leaf = nullptr;
             size_t llen = 0;
             DirEntryLoc existing{};
-            if (!fs.resolve_parent(msg.data, mlen, &pclus, &leaf, &llen) || is_dot_or_dotdot(leaf, llen)) {
+            if (!pv.ok() || !fs.resolve_parent(pv.data(), pv.len(), &pclus, &leaf, &llen) || is_dot_or_dotdot(leaf, llen)) {
                 reply_status = abi::kErrInval;
             } else if (fs.dir_lookup(pclus, leaf, llen, &existing)) {
                 reply_status = abi::kErrInval;
@@ -1098,10 +1103,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
-            const size_t ulen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
             DirEntryLoc loc{};
             bool is_root = false;
-            if (!fs.resolve_path(msg.data, ulen, &loc, &is_root) || is_root) {
+            if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &loc, &is_root) || is_root) {
                 reply_status = abi::kErrNoEnt;
             } else if ((loc.attr & kAttrDir) != 0 && loc.first_clus >= 2u && !fs.dir_is_empty(loc.first_clus)) {
                 reply_status = abi::kErrInval;
@@ -1110,14 +1115,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (loc.first_clus >= 2u) fs.free_chain(loc.first_clus);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
-            const size_t slen = msg.len;
-            if (slen == 0 || slen >= sizeof(msg.data) - 1u) {
+            usr::IpcRenamePaths rp(ring, msg);
+            if (!rp.ok()) {
                 reply_status = abi::kErrInval;
             } else {
-                const char* src = msg.data;
-                const char* dst = msg.data + slen + 1;
-                size_t dlen = 0;
-                while (slen + 1 + dlen < sizeof(msg.data) && dst[dlen] != '\0') ++dlen;
+                const char* src = rp.src();
+                const size_t slen = rp.slen();
+                const char* dst = rp.dst();
+                const size_t dlen = rp.dlen();
                 DirEntryLoc sloc{};
                 bool sroot = false;
                 uint32_t dp = 0;
@@ -1141,10 +1146,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            const size_t stlen = (msg.len < sizeof(msg.data)) ? msg.len : (sizeof(msg.data) - 1u);
+            usr::IpcPathView pv(ring, msg);
             DirEntryLoc loc{};
             bool is_root = false;
-            if (!fs.resolve_path(msg.data, stlen, &loc, &is_root)) {
+            if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &loc, &is_root)) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = (is_root || (loc.attr & kAttrDir) != 0) ? 2u : 1u;
@@ -1154,7 +1159,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 st.kind = kind;
                 st.size = size;
                 st.blocks = (size + 511u) / 512u;
-                if (msg.shm_id != 0) {
+                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
                     char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
                     if (dst) {
                         const auto* s = reinterpret_cast<const uint8_t*>(&st);
