@@ -377,7 +377,9 @@ constexpr uint32_t kRasterWords = 2 * 10 + 4 + 4 + 2 + 4 + 2 * 3 + 2 * 4;
 // One blend state; independent blend (BLEND_INDEPENDENT) traps on G86 and needs several targets anyway.
 void emit_blend(Device& d, Pb& pb, const P::State& st) {
     const P::Blend& b = st.blend[0];
-    pb.mthd(k3d, mLogicOp, 0);
+    // LOGIC_OP_ENABLE, LOGIC_OP (GL enum); float targets are unaffected (GL 2.1 section 4.1.10)
+    const bool logic = b.logic && st.ncolor && P::fmt_info(st.color[0].fmt).kind == P::kUnorm;
+    pb.mthd(k3d, mLogicOp, logic ? 1 : 0, 0x1500u + static_cast<uint32_t>(b.logic_op));
     if (d.chip->cls_3d >= 0x8597) pb.mthd(k3d, mBlendIndependent, 0);
     pb.mthd(k3d, mBlendEnable, b.enable ? 1 : 0);
     if (b.enable) {
@@ -391,7 +393,7 @@ void emit_blend(Device& d, Pb& pb, const P::State& st) {
             fu(st.blend_color[3]));
     pb.mthd(k3d, mAlphaTest, 0);
 }
-constexpr uint32_t kBlendStateWords = 2 + 2 + 2 + 6 + 2 + 2 + 2 + 5 + 2;
+constexpr uint32_t kBlendStateWords = 3 + 2 + 2 + 6 + 2 + 2 + 2 + 5 + 2;
 
 // GL and Vulkan: without a depth (stencil) buffer the test passes and nothing is written.
 void emit_ds(Pb& pb, const P::State& st) {

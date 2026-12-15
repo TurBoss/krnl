@@ -107,6 +107,7 @@ struct Rt {
     float bc[4];
     bool full;
     uint8_t wmask[16];
+    RtFn store; // logic op: packs the fragment colour before combining it with the framebuffer bits
 };
 
 struct Ds;
@@ -261,6 +262,44 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* const px[4]
             P::pack(o, t);
             for (uint32_t i = 0; i < P::kBytes; ++i)
                 px[l][i] = static_cast<uint8_t>((px[l][i] & ~rt.wmask[i]) | (t[i] & rt.wmask[i]));
+        }
+    }
+}
+
+inline uint8_t logic_op(abi::PipeLogicOp op, uint8_t s, uint8_t d) {
+    using L = abi::PipeLogicOp;
+    switch (op) {
+    case L::kClear: return 0;
+    case L::kAnd: return s & d;
+    case L::kAndReverse: return s & ~d;
+    case L::kAndInverted: return ~s & d;
+    case L::kNoop: return d;
+    case L::kXor: return s ^ d;
+    case L::kOr: return s | d;
+    case L::kNor: return ~(s | d);
+    case L::kEquiv: return ~(s ^ d);
+    case L::kInvert: return ~d;
+    case L::kOrReverse: return s | ~d;
+    case L::kCopyInverted: return ~s;
+    case L::kOrInverted: return ~s | d;
+    case L::kNand: return ~(s & d);
+    case L::kSet: return 0xff;
+    default: return s;
+    }
+}
+
+// Logic op on normalized targets: bitwise on the packed values, then the write mask (GL 2.1 section 4.1.10)
+void rt_logic(const Rt& rt, uint8_t* const px[4], const ip::Reg& col, uint32_t mask) {
+    uint8_t src[4][16];
+    uint8_t* const sp[4] = {src[0], src[1], src[2], src[3]};
+    Rt full = rt;
+    full.full = true;
+    rt.store(full, sp, col, mask);
+    for (uint32_t l = 0; l < 4; ++l) {
+        if (!(mask >> l & 1)) continue;
+        for (uint32_t i = 0; i < rt.bpp; ++i) {
+            const uint8_t d = px[l][i], o = logic_op(rt.blend.logic_op, src[l][i], d);
+            px[l][i] = static_cast<uint8_t>((d & ~rt.wmask[i]) | (o & rt.wmask[i]));
         }
     }
 }
@@ -484,6 +523,10 @@ bool Ctx::setup_targets() {
         for (int k = 0; k < 16; ++k) used |= r.wmask[k] != 0, full &= r.wmask[k] == all[k];
         bool unorm = false;
         if (out == kNone || !used || !select_rt(sf.fmt, b.enable, r.quad, unorm)) continue;
+        if (b.logic && unorm) {
+            select_rt(sf.fmt, false, r.store, unorm);
+            r.quad = rt_logic;
+        }
         r.base = mem_at(vram, sf.mem.vram), r.pitch = sf.pitch, r.bpp = bpp, r.out = out, r.blend = b, r.full = full;
         for (int k = 0; k < 4; ++k) r.bc[k] = unorm ? fm::clamp(s.blend_color[k], 0.0f, 1.0f) : s.blend_color[k];
         ++nrt;

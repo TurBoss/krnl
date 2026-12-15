@@ -1109,6 +1109,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.poly_mode_back = GL_FILL;
     g.blend_eq = GL_FUNC_ADD;
     g.blend_eq_alpha = GL_FUNC_ADD;
+    g.logic_op = GL_COPY;
     g.blend_src_rgb = g.blend_src_a = GL_ONE, g.blend_dst_rgb = g.blend_dst_a = GL_ZERO;
     g.color_ctrl = GL_SINGLE_COLOR;
     g.color_mat_mode = GL_AMBIENT_AND_DIFFUSE;
@@ -1860,6 +1861,7 @@ void glPushAttrib(GLbitfield mask) {
     s.blend_eq = g.blend_eq; s.blend_eq_alpha = g.blend_eq_alpha;
     s.alpha_func = g.alpha_func; s.alpha_ref = g.alpha_ref; s.draw_buffer = g.draw_buffer;
     for (int i = 0; i < 4; ++i) { s.blend_color[i] = g.blend_color[i]; s.clear_color[i] = g.clear_color[i]; }
+    s.logic_op = g.logic_op;
     s.clear_rgb = g.clear_rgb;
     s.depth_write = g.depth_write; s.depth_func = g.depth_func; s.clear_depth = g.clear_depth;
     s.clear_z16 = g.clear_z16; s.clear_z24 = g.clear_z24;
@@ -1924,6 +1926,7 @@ void glPopAttrib() {
         g.alpha_func = s.alpha_func; g.alpha_ref = s.alpha_ref; g.draw_buffer = s.draw_buffer;
         fb_color_write();
         for (int i = 0; i < 4; ++i) { g.blend_color[i] = s.blend_color[i]; g.clear_color[i] = s.clear_color[i]; }
+        g.logic_op = s.logic_op;
         g.clear_rgb = s.clear_rgb;
         g.alpha_dirty = true;
     }
@@ -2192,6 +2195,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = g.stencil_ref;
     } else if (pname == GL_STENCIL_CLEAR_VALUE) {
         params[0] = g.clear_stencil;
+    } else if (pname == GL_LOGIC_OP_MODE) {
+        params[0] = static_cast<GLint>(g.logic_op);
     } else if (pname == GL_STENCIL_BACK_WRITEMASK) {
         params[0] = g.stencil_back_writemask;
     } else if (pname == GL_STENCIL_BACK_VALUE_MASK) {
@@ -2314,7 +2319,12 @@ void glTexCoord4f(GLfloat s, GLfloat t, GLfloat /*r*/, GLfloat q) {
 void glEdgeFlag(GLboolean /*flag*/) {}
 void glEdgeFlagv(const GLboolean* /*flag*/) {}
 void glLineStipple(GLint /*factor*/, GLushort /*pattern*/) {}
-void glLogicOp(GLenum /*opcode*/) {}
+void glLogicOp(GLenum opcode) {
+    if (opcode < GL_CLEAR || opcode > GL_SET) return set_err(GL_INVALID_ENUM);
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    flush_tris();
+    ctx().logic_op = opcode;
+}
 void glClearAccum(GLfloat /*r*/, GLfloat /*g*/, GLfloat /*b*/, GLfloat /*a*/) {}
 void glPixelMapfv(GLenum /*map*/, GLsizei /*mapsize*/, const GLfloat* /*values*/) {}
 void glFeedbackBuffer(GLsizei /*size*/, GLenum /*type*/, GLfloat* /*buffer*/) {}

@@ -277,7 +277,7 @@ struct SavedAttrib {
     bool blend_add, blend_mul, blend_mul2x, blend_srccol, blend_dsta, color_mask_all;
     uint8_t color_mask;
     GLenum blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a, blend_eq, blend_eq_alpha;
-    GLenum alpha_func, draw_buffer;
+    GLenum alpha_func, draw_buffer, logic_op;
     float alpha_ref, blend_color[4], clear_color[4];
     uint32_t clear_rgb;
     // GL_DEPTH_BUFFER_BIT
@@ -350,6 +350,7 @@ struct GlContext {
     float     poly_offset_factor, poly_offset_units;
     float     point_atten[3];
     float     blend_color[4];
+    GLenum    logic_op; // glLogicOp
     float     cur_sec_r, cur_sec_g, cur_sec_b;
     float     cur_fog_coord;
     float     cur_index;

@@ -973,8 +973,13 @@ void emit_fragment_ops() {
     w[1] = g.scissor_en, w[2] = g.sc_x, w[3] = g.sc_y, w[4] = g.sc_w, w[5] = g.sc_h;
     emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
 
+    // RGBA logic op replaces blending (GL 2.1 section 4.1.10)
+    const bool logic = misc_cap_on(GL_COLOR_LOGIC_OP);
+    hdr(w, GpuCmdOp::kPipeSetLogicOp, 3);
+    w[1] = logic, w[2] = g.logic_op - GL_CLEAR;
+    emit(key_of(GpuCmdOp::kPipeSetLogicOp), w, 3);
     hdr(w, GpuCmdOp::kPipeSetBlend, 10);
-    w[1] = 0, w[2] = g.blend_en, w[3] = blend_factor(g.blend_src_rgb), w[4] = blend_factor(g.blend_dst_rgb);
+    w[1] = 0, w[2] = g.blend_en && !logic, w[3] = blend_factor(g.blend_src_rgb), w[4] = blend_factor(g.blend_dst_rgb);
     w[5] = blend_eq(g.blend_eq), w[6] = blend_factor(g.blend_src_a), w[7] = blend_factor(g.blend_dst_a);
     // Formats without alpha keep it at 1
     const bool alpha = !g.bound_fbo || g.dfb.color_base == GL_RGBA || g.dfb.color_base == GL_ALPHA ||
