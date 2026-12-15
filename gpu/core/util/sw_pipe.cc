@@ -547,10 +547,11 @@ bool Ctx::setup_targets() {
             ds.face[0] = s.ds.front, ds.face[1] = s.ds.back;
             ds.quad = select_ds(s.zs.fmt);
             ds_on = ds.test || ds.stencil;
-            zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 1.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 1.0f / 16777216.0f : 0.0f;
+            // Two unorm steps: one step at z >= 0.5 can round to the same stored value (rounded conversion)
+            zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;
         }
     }
-    if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float) zres = zres ? zres : 1.0f / 16777216.0f;
+    if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float) zres = zres ? zres : 2.0f / 16777216.0f;
     return any && (nrt || ds_on);
 }
 
