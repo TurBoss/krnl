@@ -117,6 +117,16 @@ void gr_poll_errors(Device& d) {
     // nv50_gr_intr: 0x400704 = subchannel 18:16 | method, 0x400708 data, 0x400814 class
     d.log("gr: status ", stat, " subc/method ", m.rd(0x400704));
     d.log("gr: data ", m.rd(0x400708), " class ", m.rd(0x400814) & 0xffff);
+    // nv50_gr_trap_handler: 0x400108 trapped units; M2MF (bit 1) status 0x406800 = NOTIFY/IN/OUT, details follow
+    if (stat & 0x00200000) {
+        const uint32_t units = m.rd(0x400108);
+        d.log("gr: trap units ", units);
+        if (units & 0x002) {
+            d.log("gr: m2mf trap ", m.rd(0x406800) & 0x7fffffff);
+            d.log("gr: m2mf 804/808 ", m.rd(0x406804), " ", m.rd(0x406808));
+            d.log("gr: m2mf 80c/810 ", m.rd(0x40680c), " ", m.rd(0x406810));
+        }
+    }
     m.wr(0x400100, stat);
     m.wr(0x400500, 0x00010001);
 }
