@@ -3872,7 +3872,8 @@ void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,
                      GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid* pixels) {
     if (gl_compile_image(pixels, width, height, depth > 0 ? depth : -1, format, type, [=](const void* d_) { glTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, static_cast<const GLvoid*>(d_)); })) return;
-    if (format == GL_STENCIL_INDEX || !px_valid(format, type)) return set_err(GL_INVALID_ENUM);
+    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
+    if (const GLenum e = px_error(format, type)) return set_err(e);
     GlTexture* tp = tex3d_bound(target);
     if (!tp) return;
     GlTexture& t = *tp;
@@ -5177,8 +5178,10 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
     // Argument errors of GL 2.1 section 4.3.2
     if (width < 0 || height < 0) return set_err(GL_INVALID_VALUE);
     const bool packed_ds = format == GL_DEPTH_STENCIL;
-    if (packed_ds ? type != GL_UNSIGNED_INT_24_8 : (!px_valid(format, type) || format == GL_INTENSITY))
-        return set_err(GL_INVALID_ENUM);
+    if (packed_ds ? type != GL_UNSIGNED_INT_24_8 : format == GL_INTENSITY) return set_err(GL_INVALID_ENUM);
+    // RGBA mode: no colour index reads (GL 2.1 section 4.3.2)
+    if (format == GL_COLOR_INDEX) return set_err(GL_INVALID_OPERATION);
+    if (const GLenum e = packed_ds ? GL_NO_ERROR : px_error(format, type)) return set_err(e);
     if (!fb_read_ok()) return;
     const bool depth = format == GL_DEPTH_COMPONENT || packed_ds, stencil = format == GL_STENCIL_INDEX || packed_ds;
     // Depth and stencil of the read framebuffer: Z24S8 (stencil in the high byte)

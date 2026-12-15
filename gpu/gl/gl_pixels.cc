@@ -129,7 +129,8 @@ uint32_t to8(float v) { return static_cast<uint32_t>(clamp01(v) * 255.0f + 0.5f)
 bool px_valid(GLenum format, GLenum type) {
     const uint32_t n = format_comps(format);
     if (!n) return false;
-    if (const Packed* pk = packed(type)) return pk->n == n && (n == 3 ? format == GL_RGB || format == GL_BGR : true);
+    // Packed types: three components only as GL_RGB, four as GL_RGBA or GL_BGRA (GL 2.1 table 3.8)
+    if (const Packed* pk = packed(type)) return pk->n == n && (n == 3 ? format == GL_RGB : n == 4);
     return type_bytes(type) != 0;
 }
 
@@ -369,8 +370,9 @@ uint32_t stencil_texel(uint32_t s) {
 void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* pixels, bool store) {
     GlContext& g = ctx();
     if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
-    if (!px_valid(format, type) || format == GL_INTENSITY) return set_err(GL_INVALID_ENUM);
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (format == GL_INTENSITY) return set_err(GL_INVALID_ENUM);
+    if (const GLenum e = px_error(format, type)) return set_err(e);
+    if (begin_reject()) return;
     const bool depth = format == GL_DEPTH_COMPONENT, stencil = format == GL_STENCIL_INDEX;
     if ((depth && !active_has_depth(g)) || (stencil && !active_has_stencil(g))) return set_err(GL_INVALID_OPERATION);
     if (!fb_draw_ok()) return;

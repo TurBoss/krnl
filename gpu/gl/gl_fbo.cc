@@ -877,7 +877,8 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     const uint32_t face = cube_face(target), k = face < kCubeFaces ? kTgtCube : tex_tgt(target);
     if (k == kTgtCount || target == GL_TEXTURE_CUBE_MAP) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
-    if (!px_valid(format, type) || format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
+    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
+    if (const GLenum e = px_error(format, type)) return set_err(e);
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
     uint32_t w, h, d = 1u, stored = 0u;
     if (!tp || !pixels || !g.shm_buf) return;
