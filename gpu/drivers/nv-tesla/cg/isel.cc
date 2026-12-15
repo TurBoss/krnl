@@ -1195,13 +1195,13 @@ void Isel::tex(const Inst& in) {
     const bool alias = aliases(in);
     uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
 
-    // Results packed in mask order; shadow compare gives (r, 0, 0, 1) like the software sampler
-    auto finish = [&](auto comp, uint8_t hwmask, bool shadow) {
+    // Results packed in mask order; the TIC swizzle also applies to depth compare results (Mesa nv50_tex.c)
+    auto finish = [&](auto comp, uint8_t hwmask) {
         for (uint8_t c = 0; c < 4; ++c) {
             if (!(mask & (1u << c))) continue;
             uint8_t k = 0;
             for (uint8_t j = 0; j < c; ++j) k += (hwmask >> j) & 1;
-            const Val v = !shadow ? comp(k) : c == 0 ? comp(0) : imm(c == 3 ? f2u(1.0f) : 0);
+            const Val v = comp(k);
             const uint32_t d = res[c] = res_vreg(in, c, alias);
             if (sat && v.k == kVReg) sat_to(d, v);
             else mov_to(vr(d), v);
@@ -1231,7 +1231,7 @@ void Isel::tex(const Inst& in) {
         const uint8_t n = popcount4(mask);
         const uint32_t tv = tuple(&lod, 1, n);
         texinst(g80::tex(0, kTexSize, unit, 1, mask, false), tv);
-        finish([&](uint8_t k) { return vr(tv, k); }, mask, false);
+        finish([&](uint8_t k) { return vr(tv, k); }, mask);
         return;
     }
 
@@ -1239,7 +1239,7 @@ void Isel::tex(const Inst& in) {
     for (uint8_t k = 0; k < t.nc; ++k) crd[k] = src(in, 0, k);
     if (t.array) layer = src(in, 0, t.nc);
     if (t.shadow && in.op != Op::kTxf) dc = src(in, 0, static_cast<uint8_t>(t.nc + t.array));
-    const uint8_t hwmask = t.shadow ? 1 : mask;
+    const uint8_t hwmask = mask;
     const uint8_t nres = popcount4(hwmask);
 
     if (in.op == Op::kTxf) { // integer x, y, z, layer, lod
@@ -1250,7 +1250,7 @@ void Isel::tex(const Inst& in) {
         a[n] = src(in, 1, 0), a[n].neg = a[n].abs = false, ++n;
         const uint32_t tv = tuple(a, n, nres);
         texinst(g80::tex(0, kTexFetch, unit, n, hwmask, false), tv);
-        finish([&](uint8_t k) { return vr(tv, k); }, hwmask, false);
+        finish([&](uint8_t k) { return vr(tv, k); }, hwmask);
         return;
     }
 
@@ -1340,7 +1340,7 @@ void Isel::tex(const Inst& in) {
                 mv.partial = l != 0;
             }
         }
-        finish([&](uint8_t k) { return vr(out[k]); }, hwmask, t.shadow);
+        finish([&](uint8_t k) { return vr(out[k]); }, hwmask);
         return;
     }
 
@@ -1361,7 +1361,7 @@ void Isel::tex(const Inst& in) {
     if (kind == kTexAuto || lb.k != kVReg) { // uniform bias / lod
         const uint32_t tv = tuple(a, n, nres);
         texinst(ti, tv);
-        finish([&](uint8_t k) { return vr(tv, k); }, hwmask, t.shadow);
+        finish([&](uint8_t k) { return vr(tv, k); }, hwmask);
         return;
     }
     if (kind == kTexLod) { // diverge on quad lanes with equal lod (NV50LoweringPreSSA::handleTXL)
@@ -1377,7 +1377,7 @@ void Isel::tex(const Inst& in) {
         texinst(ti, tv);
         L_.place(l_join);
         L_.put(set_join(nop()));
-        finish([&](uint8_t k) { return vr(tv, k); }, hwmask, t.shadow);
+        finish([&](uint8_t k) { return vr(tv, k); }, hwmask);
         return;
     }
     // Bias: group lanes by the highest quad lane with an equal bias, one predicated lookup per group with all
@@ -1406,7 +1406,7 @@ void Isel::tex(const Inst& in) {
         texinst(ti, tv, kSetTrue(c));
         for (uint8_t k = 0; k < nres; ++k) emitp(mov(0, 0), kSetTrue(c), vr(out[k]), vr(tv, k));
     }
-    finish([&](uint8_t k) { return vr(out[k]); }, hwmask, t.shadow);
+    finish([&](uint8_t k) { return vr(out[k]); }, hwmask);
 }
 
 void Isel::flow(const Inst& in, size_t idx) {
