@@ -186,6 +186,8 @@ struct NetConn {
     uint32_t wait_calls;
     uint32_t wait_to;
     uint32_t sleep_hits;
+    uint32_t tx_batches;
+    uint32_t tx_wait_fail;
     int32_t peer_id;
     int32_t listener;   // Announcing conn of a passively opened conn
     uint32_t syn_stamp; // Age of a SYN-RECEIVED conn for half-open eviction
@@ -749,8 +751,10 @@ struct NetStack {
     }
 
     uint32_t total_sleep10 = 0;
+    uint32_t total_sleep1 = 0;
 
     void wait_rx_step(abi::IoRing& ring, uint32_t spins, uint32_t max_irq_spins, uint32_t max_sleep_spins) {
+        if (nic->tx_poll) nic->tx_poll(nic);
         for (uint32_t fast = 0; fast < 256u; ++fast) {
             if (rx_has_pending()) return;
         }
@@ -764,6 +768,7 @@ struct NetStack {
         } else if (spins < 64u) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 115));
         } else {
+            ++total_sleep1;
             sleep_ms(ring, 1u);
         }
     }
@@ -1902,6 +1907,7 @@ struct NetStack {
         }
         c.tx_bytes = c.retransmits = c.rx_segs = c.rx_ooo = c.rx_ooo_reass = c.rx_dup = c.rx_trunc = 0;
         c.acks_tx = c.wait_calls = c.wait_to = c.sleep_hits = 0;
+        c.tx_batches = c.tx_wait_fail = 0;
         c.peer_id = -1;
         c.nonblock = false;
         c.listener = listener;
@@ -2906,6 +2912,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                     batch_cap = table[id].peer_wnd;
                                 }
                                 const size_t batch_len = (wlen - sent > batch_cap) ? batch_cap : (wlen - sent);
+                                ++table[id].tx_batches;
                                 const uint32_t batch_start_seq = table[id].seq;
                                 const uint32_t expect_ack = batch_start_seq + static_cast<uint32_t>(batch_len);
                                 uint8_t rflags = 0;
@@ -2942,10 +2949,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                                                 table[id].src_port, &rflags, &rseq,
                                                                 reinterpret_cast<char*>(tx_rx_tmp), sizeof(tx_rx_tmp),
                                                                 &rplen, &rack, &rwnd)) {
+                                            ++table[id].tx_wait_fail;
                                             break;
                                         }
-                                        // RFC 7323 §2.2: SYN-ACK window field is never scaled by peer_wscale.
-                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd);
+                                        // RFC 7323 §2.2: established segments carry the window scaled by peer_wscale.
+                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd)
+                                                             << (table[id].wscale_ok ? table[id].peer_wscale : 0u);
                                         if ((rflags & 0x04u) != 0u) {
                                             got_rst = true;
                                             break;
@@ -3088,6 +3097,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                 rlen = usr::append_uint(rbuf, rlen, table[id].wait_to);
                                 rlen = usr::append_str(rbuf, rlen, " s10=");
                                 rlen = usr::append_uint(rbuf, rlen, dev.total_sleep10);
+                                rlen = usr::append_str(rbuf, rlen, " txb=");
+                                rlen = usr::append_uint(rbuf, rlen, table[id].tx_batches);
+                                rlen = usr::append_str(rbuf, rlen, " txwf=");
+                                rlen = usr::append_uint(rbuf, rlen, table[id].tx_wait_fail);
+                                rlen = usr::append_str(rbuf, rlen, " pwnd=");
+                                rlen = usr::append_uint(rbuf, rlen, table[id].peer_wnd);
+                                rlen = usr::append_str(rbuf, rlen, " pws=");
+                                rlen = usr::append_uint(rbuf, rlen, table[id].wscale_ok ? table[id].peer_wscale : 99u);
+                                rlen = usr::append_str(rbuf, rlen, " s1=");
+                                rlen = usr::append_uint(rbuf, rlen, dev.total_sleep1);
                                 rlen = usr::append_str(rbuf, rlen, " rxlen=");
                                 rlen = usr::append_uint(rbuf, rlen, static_cast<uint32_t>(table[id].rx_len));
                                 rlen = usr::append_str(rbuf, rlen, " rtr=");
@@ -3153,8 +3172,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                                              nullptr, &rwnd);
                                     if (!got) { ++table[id].wait_to; break; }
                                     if (!table[id].is_v6) {
-                                        // RFC 7323 §2.2: SYN-ACK window field is never scaled by peer_wscale.
-                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd);
+                                        // RFC 7323 §2.2: established segments carry the window scaled by peer_wscale.
+                                        table[id].peer_wnd = static_cast<uint32_t>(rwnd)
+                                                             << (table[id].wscale_ok ? table[id].peer_wscale : 0u);
                                     }
                                     if (rplen > 0) {
                                         tcp_ingest_segment(table[id], rseq, rd_seg_tmp, rplen);
