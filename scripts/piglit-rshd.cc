@@ -81,7 +81,11 @@ private:
         if (s.find("ENOENT") == std::string::npos) return true;
         for (const std::string& c : setup_)
             if (!run(c, s, 30.0)) return false;
-        return run("cat /dev/fb0/ctl", s, 10.0) && s.find("ENOENT") == std::string::npos;
+        for (const auto t0 = Clock::now(); since(t0) < 20.0; std::this_thread::sleep_for(std::chrono::milliseconds(500))) {
+            if (!run("cat /dev/fb0/ctl", s, 10.0)) return false;
+            if (s.find("ENOENT") == std::string::npos) return true;
+        }
+        return false;
     }
 
     bool put(const std::string& s) {
