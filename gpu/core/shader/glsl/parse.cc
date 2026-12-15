@@ -1301,8 +1301,23 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
                 error(nm, "global variable declared with a different type in another shader of the stage");
                 return kNone;
             }
+            if (qq == Qual::kVarying && (q.centroid != ((ps.flags & kSymCentroid) != 0) ||
+                                         q.invariant != ((ps.flags & kSymInvariant) != 0))) {
+                error(nm, q.centroid != ((ps.flags & kSymCentroid) != 0)
+                              ? "varying declared with mismatched centroid qualifiers in another shader of the stage"
+                              : "varying declared with mismatched invariant qualifiers in another shader of the stage");
+                return kNone;
+            }
             if (init != kNone && (ps.value != kNone || ps.flags & kSymInitialized)) {
-                error(eq, "global variable initialized in more than one shader of the stage");
+                // Repeated initializers must be constant expressions of equal value (GLSL 1.20 section 4.3, 4.20 clarification)
+                uint32_t prev = ps.value;
+                if (prev == kNone)
+                    for (uint32_t d : sh.inits)
+                        if (sh.nodes[d].a == g && is_const(sh.nodes[d].b)) prev = sh.nodes[sh.nodes[d].b].a;
+                bool same = prev != kNone && is_const(init);
+                for (uint32_t k = 0, n = same ? comps(sh, ps.type) : 0; k < n && same; ++k) same = sh.consts[prev + k] == cval(init, k);
+                if (!same) error(eq, "global variable initialized differently or non-constantly in more than one shader of the stage");
+                else declare(nm.val, kEntVar, g);
                 return kNone;
             }
             if (ps.type.array < 0 && t.array > 0) ps.type = t;
