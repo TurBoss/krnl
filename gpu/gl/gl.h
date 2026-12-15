@@ -584,6 +584,9 @@ void      glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenu
 void      glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data);
 GLvoid*   glMapBuffer(GLenum target, GLenum access);
 GLboolean glUnmapBuffer(GLenum target);
+GLvoid*   glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access);
+void      glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length);
+void      glGetBufferPointerv(GLenum target, GLenum pname, GLvoid** params);
 GLboolean glIsBuffer(GLuint buffer);
 void      glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, GLvoid* data);
 void      glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params);
@@ -1439,6 +1442,15 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_BUFFER_ACCESS                        0x88BBu
 #define GL_BUFFER_MAPPED                        0x88BCu
 #define GL_BUFFER_MAP_POINTER                   0x88BDu
+#define GL_MAP_READ_BIT                         0x0001u
+#define GL_MAP_WRITE_BIT                        0x0002u
+#define GL_MAP_INVALIDATE_RANGE_BIT             0x0004u
+#define GL_MAP_INVALIDATE_BUFFER_BIT            0x0008u
+#define GL_MAP_FLUSH_EXPLICIT_BIT               0x0010u
+#define GL_MAP_UNSYNCHRONIZED_BIT               0x0020u
+#define GL_BUFFER_ACCESS_FLAGS                  0x911Fu
+#define GL_BUFFER_MAP_LENGTH                    0x9120u
+#define GL_BUFFER_MAP_OFFSET                    0x9121u
 #define GL_STREAM_READ                          0x88E1u
 #define GL_STREAM_COPY                          0x88E2u
 #define GL_STATIC_READ                          0x88E5u

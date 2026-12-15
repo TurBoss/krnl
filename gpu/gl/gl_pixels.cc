@@ -146,6 +146,25 @@ size_t px_bytes(GLenum format, GLenum type) {
     return static_cast<size_t>(format_comps(format)) * type_bytes(type);
 }
 
+// Bytes from the start of a w x h x d client image to its last byte under the pack or unpack pixel store
+// state (GL 2.1 section 3.6.1); GL_BITMAP images hold one bit per pixel.
+size_t px_image_span(bool pack, GLenum format, GLenum type, uint32_t w, uint32_t h, uint32_t d) {
+    if (!w || !h || !d) return 0;
+    const GlContext& g = ctx();
+    const size_t align = (pack ? g.pack_align : g.unpack_align) ? (pack ? g.pack_align : g.unpack_align) : 1u;
+    const size_t row_len = (pack ? g.pack_row_len : g.unpack_row_len) ? (pack ? g.pack_row_len : g.unpack_row_len) : w;
+    const size_t skip_px = pack ? g.pack_skip_px : g.unpack_skip_px, skip_rows = pack ? g.pack_skip_rows : g.unpack_skip_rows;
+    const size_t img_rows = !pack && g.unpack_img_height ? g.unpack_img_height : h;
+    const size_t skip_imgs = pack ? 0u : g.unpack_skip_imgs;
+    if (type == GL_BITMAP) {
+        const size_t stride = ((row_len + 7u) / 8u + align - 1u) / align * align;
+        return (skip_imgs + d - 1u) * img_rows * stride + (skip_rows + h - 1u) * stride + (skip_px + w + 7u) / 8u;
+    }
+    const size_t bpp = px_bytes(format, type), elem = packed(type) ? packed(type)->bytes : type_bytes(type);
+    const size_t stride = elem >= align ? row_len * bpp : (row_len * bpp + align - 1u) / align * align;
+    return (skip_imgs + d - 1u) * img_rows * stride + (skip_rows + h - 1u) * stride + (skip_px + w) * bpp;
+}
+
 // Unpacks one pixel to RGBA (section 3.6.4) and applies the pixel transfer scale and bias (section 3.6.5).
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
     const auto* p = static_cast<const uint8_t*>(src);
@@ -448,6 +467,8 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
 using namespace glint;
 
 void glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const GLvoid* pixels) {
+    UnpackSource us(format, type, w, h, 1, pixels);
+    if (!us.ok) return;
     if (gl_compile_image(pixels, w, h, 0, format, type, [=](const void* d_) { glDrawPixels(w, h, format, type, static_cast<const GLvoid*>(d_)); })) return;
     glint::pixels_draw(w, h, format, type, pixels, true);
 }
@@ -494,6 +515,9 @@ void glBitmap(GLsizei w, GLsizei h, GLfloat xorig, GLfloat yorig, GLfloat xmove,
     GlContext& g = ctx();
     if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
     const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
+    const void* src = bitmap;
+    if (!px_buffer_ptr(false, GL_COLOR_INDEX, GL_BITMAP, uw, uh, 1u, src)) return;
+    bitmap = static_cast<const GLubyte*>(src);
     // Unpacked with the current pixel store state, so a display list keeps the bits of compile time
     auto* bits = static_cast<uint8_t*>(bitmap && uw && uh ? usr::malloc(size_t{uw} * uh) : nullptr);
     if (bitmap && uw && uh && !bits) return set_err(GL_OUT_OF_MEMORY);

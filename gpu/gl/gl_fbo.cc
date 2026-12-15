@@ -881,7 +881,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     if (const GLenum e = px_error(format, type)) return set_err(e);
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
     uint32_t w, h, d = 1u, stored = 0u;
-    if (!tp || !pixels || !g.shm_buf) return;
+    if (!tp || !g.shm_buf) return;
     // Images kept apart from the mip chain read from their own texture
     if (!tex_image(g, *tp, static_cast<uint32_t>(level), w, h, face) &&
         !(g.glsl && (stored = glsl_tex_stored(*tp, static_cast<uint32_t>(level), face, w, h, d))))
@@ -889,6 +889,10 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     GlTexture& t = *tp;
     if ((format == GL_DEPTH_COMPONENT) != (t.base_fmt == GL_DEPTH_COMPONENT)) return set_err(GL_INVALID_OPERATION);
     const uint32_t slices = stored ? d : k == kTgt3D ? level_dim(t.depth, static_cast<uint32_t>(level)) : 1u;
+    const void* p = pixels;
+    if (!px_buffer_ptr(true, format, type, w, h, slices, p)) return;
+    if (!(pixels = const_cast<void*>(p))) return;
+    struct Written { ~Written() { px_buffer_written(); } } written;
     const size_t bpp = px_bytes(format, type);
     const size_t row_px = g.pack_row_len ? g.pack_row_len : w;
     const size_t align = g.pack_align ? g.pack_align : 1u;
