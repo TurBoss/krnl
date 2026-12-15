@@ -1160,6 +1160,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_i965.o \
 	$(USER_DIR)/fb_virgl.o \
+	$(USER_DIR)/fb_virgl_tgsi.o \
+	$(USER_DIR)/fb_virgl_pipe.o \
 	$(USER_DIR)/fb_bochs.o
 
 # Keep the complete software renderer and PCI drivers within the smaller
@@ -1275,7 +1277,15 @@ $(USER_DIR)/fb_i965.o: gpu/drivers/intel-i965/driver.cc $(FB_DRV_H) gpu/drivers/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc gpu/drivers/virtio-gpu/virgl_internal.h $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_virgl_tgsi.o: gpu/drivers/virtio-gpu/virgl_tgsi.cc gpu/drivers/virtio-gpu/virgl_internal.h $(FB_DRV_H) gpu/core/shader/ir.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_virgl_pipe.o: gpu/drivers/virtio-gpu/virgl_pipe.cc gpu/drivers/virtio-gpu/virgl_internal.h $(FB_DRV_H) gpu/core/pipe.h gpu/core/shader/ir.h include/abi/endian.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

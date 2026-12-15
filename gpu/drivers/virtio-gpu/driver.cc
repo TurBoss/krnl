@@ -6,6 +6,7 @@
 #include "core/ir/ir.h"
 #include "core/util/format.h"
 #include "drivers/fb_drv.h"
+#include "drivers/virtio-gpu/virgl_internal.h"
 
 // Native VirtIO-GPU 3D (VirGL) Driver for QEMU virtio-gpu-gl-pci / virtio-vga-gl.
 // Implements VirtIO 1.0 modern PCI transport, VirGL context & 3D resources,
@@ -323,6 +324,7 @@ struct VirtioGpuDev {
     uint32_t  dsa_dyn_s0 = 0u, dsa_dyn_s1 = 0u, dsa_dyn_s3 = 0u;
     bool      user_shader_created[kMaxUserShaders]{};
     bool      bound_zbuf = false;
+    bool      pipe_state_active = false;
 
     // Batched VirGL command buffer & vertex buffer
     uint32_t    cb[3072];
@@ -513,7 +515,7 @@ void emit_create_shader(VirtioGpuDev* d, uint32_t handle, uint32_t type, const c
     cb_push(d, handle);
     cb_push(d, type);
     cb_push(d, slen); // VIRGL_OBJ_SHADER_OFFSET_VAL(slen)
-    cb_push(d, 64u);  // num_tokens hint
+    cb_push(d, (slen < 256u) ? 256u : slen);  // num_tokens (virglrenderer allocates this many tgsi_tokens)
     cb_push(d, 0u);   // so_num_outputs = 0
     for (uint32_t i = 0; i < str_dwords; ++i) {
         uint32_t w = 0;
@@ -605,8 +607,41 @@ void emit_bind_samps(VirtioGpuDev* d, uint32_t s0, uint32_t s1) {
     d->bound_samp[1] = s1;
 }
 
+void vgpu_restore_legacy_state(VirtioGpuDev* d) {
+    if (!d->pipe_state_active) return;
+    d->pipe_state_active = false;
+    const uint32_t W = d->base.width, H = d->base.height;
+    cb_reserve(d, 20u);
+    cb_push(d, virgl_cmd0(kVirglCcmdBindShader, 0u, 2u));
+    cb_push(d, kObjVs);
+    cb_push(d, kPipeShaderVertex);
+    cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjVertexElements, 1u));
+    cb_push(d, kObjVe);
+    cb_push(d, virgl_cmd0(kVirglCcmdSetVertexBuffers, 0u, 3u));
+    cb_push(d, static_cast<uint32_t>(sizeof(VirglVertex)));
+    cb_push(d, 0u);
+    cb_push(d, kResVbo);
+    cb_push(d, virgl_cmd0(kVirglCcmdSetViewportState, 0u, 7u));
+    cb_push(d, 0u);
+    cb_push(d, f32_bits(static_cast<float>(W) * 0.5f));
+    cb_push(d, f32_bits(static_cast<float>(H) * -0.5f));
+    cb_push(d, f32_bits(1.0f));
+    cb_push(d, f32_bits(static_cast<float>(W) * 0.5f));
+    cb_push(d, f32_bits(static_cast<float>(H) * 0.5f));
+    cb_push(d, f32_bits(0.0f));
+    d->bound_cbuf = 0u;
+    d->bound_zbuf = false;
+    d->bound_fs   = 0u;
+    d->bound_dsa  = 0u;
+    d->bound_blend = 0u;
+    d->bound_rs    = 0u;
+    d->bound_sview[0] = d->bound_sview[1] = 0u;
+    d->bound_samp[0]  = d->bound_samp[1]  = 0u;
+}
+
 void vgpu_flush_verts(VirtioGpuDev* d) {
     if (d->vtx_cnt == 0) return;
+    vgpu_restore_legacy_state(d);
     emit_set_fb(d, d->batch_cbuf, d->batch_zbuf);
     emit_bind_fs(d, d->batch_fs);
     emit_bind_dsa_state(d, d->batch_dsa_s0, d->batch_dsa_s1, d->batch_dsa_s3);
@@ -817,6 +852,7 @@ bool vgpu_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
 
     if (x == 0u && y == 0u && w >= d->base.width && h >= d->base.height) {
         vgpu_flush_verts(d);
+        vgpu_restore_legacy_state(d);
         emit_set_fb(d, csurf, false);
         cb_reserve(d, 9u);
         cb_push(d, virgl_cmd0(kVirglCcmdClear, 0u, 8u));
@@ -867,6 +903,7 @@ bool vgpu_hw_clear_z16(FbDev* self, uint32_t /*z_vram_off*/, uint32_t /*pitch_px
                        uint32_t /*w*/, uint32_t /*h*/, uint16_t z16) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     vgpu_flush_verts(d);
+    vgpu_restore_legacy_state(d);
     const uint32_t csurf = d->bound_cbuf ? d->bound_cbuf : kSurfFront;
     emit_set_fb(d, csurf, true);
     union { double dv; uint32_t u[2]; } depth;
@@ -888,6 +925,7 @@ bool vgpu_hw_clear_z24s8(FbDev* self, uint32_t /*z_vram_off*/, uint32_t /*pitch_
                          uint32_t /*w*/, uint32_t /*h*/, uint32_t z24_s8, uint32_t clear_mask) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     vgpu_flush_verts(d);
+    vgpu_restore_legacy_state(d);
     const uint32_t csurf = d->bound_cbuf ? d->bound_cbuf : kSurfFront;
     emit_set_fb(d, csurf, true);
     uint32_t bufs = 0u;
@@ -1164,6 +1202,7 @@ void vgpu_hw_set_3d_state(FbDev* self, uint32_t state_flags,
                           uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     vgpu_flush_verts(d);
+    vgpu_restore_legacy_state(d);
     d->state_flags = state_flags;
     if ((state_flags & (1u << 15)) != 0u)      d->depth_func = 7u; // ALWAYS
     else if ((state_flags & (1u << 16)) != 0u) d->depth_func = 6u; // GEQUAL
@@ -1844,7 +1883,83 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_cursor_move     = vgpu_hw_cursor_move;
 
     if (!vgpu_init_virgl_pipeline(&d)) return nullptr;
+    virgl::attach_pipe_hooks(&d.base);
     return &d.base;
 }
+
+namespace virgl {
+
+bool submit_cb(FbDev* dev) {
+    return vgpu_submit_cb(reinterpret_cast<VirtioGpuDev*>(dev));
+}
+
+void cb_reserve(FbDev* dev, uint32_t need) {
+    ::fb::cb_reserve(reinterpret_cast<VirtioGpuDev*>(dev), need);
+}
+
+void cb_push(FbDev* dev, uint32_t v) {
+    ::fb::cb_push(reinterpret_cast<VirtioGpuDev*>(dev), v);
+}
+
+bool create_res_3d(FbDev* dev, uint32_t res_id, uint32_t target, uint32_t fmt,
+                   uint32_t bind, uint32_t w, uint32_t h, uint32_t depth,
+                   uint32_t array_size, uint32_t last_level, uint32_t flags) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(dev);
+    VgpuResourceCreate3d cr{};
+    cr.hdr.type    = abi::cpu_to_le32(kVgpuCmdResourceCreate3d);
+    cr.resource_id = abi::cpu_to_le32(res_id);
+    cr.target      = abi::cpu_to_le32(target);
+    cr.format      = abi::cpu_to_le32(fmt);
+    cr.bind        = abi::cpu_to_le32(bind);
+    cr.width       = abi::cpu_to_le32(w);
+    cr.height      = abi::cpu_to_le32(h);
+    cr.depth       = abi::cpu_to_le32(depth);
+    cr.array_size  = abi::cpu_to_le32(array_size);
+    cr.last_level  = abi::cpu_to_le32(last_level);
+    cr.nr_samples  = 0u;
+    cr.flags       = abi::cpu_to_le32(flags);
+    VgpuCtrlHdr resp{};
+    if (!vgpu_send_cmd(d, &cr, sizeof(cr), &resp, sizeof(resp)) ||
+        abi::le32_to_cpu(resp.type) != kVgpuRespOkNoData) {
+        return false;
+    }
+    VgpuCtxResource att{};
+    att.hdr.type    = abi::cpu_to_le32(kVgpuCmdCtxAttachResource);
+    att.hdr.ctx_id  = abi::cpu_to_le32(kCtxId);
+    att.resource_id = abi::cpu_to_le32(res_id);
+    return vgpu_send_cmd(d, &att, sizeof(att), &resp, sizeof(resp)) &&
+           abi::le32_to_cpu(resp.type) == kVgpuRespOkNoData;
+}
+
+void destroy_res_3d(FbDev* dev, uint32_t res_id) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(dev);
+    VgpuCtrlHdr resp{};
+    VgpuCtxResource det{};
+    det.hdr.type    = abi::cpu_to_le32(kVgpuCmdCtxDetachResource);
+    det.hdr.ctx_id  = abi::cpu_to_le32(kCtxId);
+    det.resource_id = abi::cpu_to_le32(res_id);
+    vgpu_send_cmd(d, &det, sizeof(det), &resp, sizeof(resp));
+    VgpuResourceUnref ur{};
+    ur.hdr.type    = abi::cpu_to_le32(kVgpuCmdResourceUnref);
+    ur.resource_id = abi::cpu_to_le32(res_id);
+    vgpu_send_cmd(d, &ur, sizeof(ur), &resp, sizeof(resp));
+}
+
+void emit_create_shader_text(FbDev* dev, uint32_t handle, uint32_t type, const char* tgsi) {
+    emit_create_shader(reinterpret_cast<VirtioGpuDev*>(dev), handle, type, tgsi);
+}
+
+void flush_legacy_for_pipe(FbDev* dev) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(dev);
+    vgpu_flush_verts(d);
+    d->pipe_state_active = true;
+}
+
+void mark_front_back_dirty(FbDev* dev, uint32_t slot) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(dev);
+    if (slot < 2u) d->res_dirty[slot] = true;
+}
+
+} // namespace virgl
 
 } // namespace fb

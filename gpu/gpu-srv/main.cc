@@ -1737,11 +1737,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // reads at any offset see queued 2D work
                     const volatile uint8_t* base = reinterpret_cast<const volatile uint8_t*>(dev->pixels);
                     size_t surf_bytes = dev->fb_bytes;
+                    uint32_t active_vram = 0u;
                     if (g_active_crtc_handle != abi::kDrmHandleScanout) {
                         for (size_t i = 0; i < kMaxGemBos; ++i) {
                             if (g_gem_bos[i].used && g_gem_bos[i].handle == g_active_crtc_handle &&
                                 g_gem_bos[i].pixels) {
                                 base = reinterpret_cast<const volatile uint8_t*>(g_gem_bos[i].pixels);
+                                active_vram = g_gem_bos[i].vram_off;
                                 if (g_gem_bos[i].size < surf_bytes) surf_bytes = g_gem_bos[i].size;
                                 break;
                             }
@@ -1750,6 +1752,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (off < surf_bytes) {
                         size_t n = msg.len;
                         if (n > surf_bytes - off) n = surf_bytes - off;
+                        if (dev->hw_sync_front && dev->pitch > 0u && n > 0u) {
+                            const uint32_t y0 = static_cast<uint32_t>(off / dev->pitch);
+                            const uint32_t y1 = static_cast<uint32_t>((off + n - 1u) / dev->pitch) + 1u;
+                            if (y0 < dev->height) {
+                                const uint32_t rh = (y1 <= dev->height) ? (y1 - y0) : (dev->height - y0);
+                                dev->hw_sync_front(dev, active_vram, 0u, y0, dev->width, rh);
+                            }
+                        }
                         const auto* src = base + off;
                         for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(src[i]);
                         reply_code = static_cast<int32_t>(n);
