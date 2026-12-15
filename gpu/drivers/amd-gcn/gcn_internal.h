@@ -98,6 +98,7 @@ constexpr uintptr_t kRegSiCpMeCntl              = 0x86D8;
 constexpr uintptr_t kRegCpRb0Rptr               = 0x8700;
 constexpr uintptr_t kRegCpRb0Base               = 0xC100;
 constexpr uintptr_t kRegCpRb0Cntl               = 0xC104;
+constexpr uintptr_t kRegCpRb0RptrWr             = 0xC108;
 constexpr uintptr_t kRegCpRb0RptrAddr           = 0xC10C;
 constexpr uintptr_t kRegCpRb0RptrAddrHi         = 0xC110;
 constexpr uintptr_t kRegCpRb0Wptr               = 0xC114;
@@ -444,6 +445,7 @@ struct GcnDev {
     bool         ring_ready = false;
     bool         shaders_inited = false;
     bool         pipeline_inited = false;
+    bool         pipe_active = false;
 
     int32_t      cur_x = 0;
     int32_t      cur_y = 0;
@@ -499,6 +501,7 @@ struct GcnDev {
 
     // gpu::pipe shader pool block allocator (256 blocks x 256 bytes = 64 KiB at kShPipeBase)
     uint64_t     pipe_sh_bitmap[4]{};
+    uint32_t     pipe_sh_cursor = 0u;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---

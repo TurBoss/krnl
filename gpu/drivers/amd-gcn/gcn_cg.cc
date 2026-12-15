@@ -47,13 +47,16 @@ struct CgCtx {
     uint8_t s_sdesc = 16u; // 4-SGPR scratch for S# (FS only: s16..s19)
     uint8_t s_cf_base = 0u;// 2-SGPR per CF nesting level
     uint8_t s_lp_base = 0u;// 6-SGPR per Loop nesting level
+    uint8_t s_live    = 60u; // 2-SGPR: lanes not discarded by kKill (restored before epilogue)
+    uint8_t s_run     = 62u; // 2-SGPR: lanes neither discarded nor early-returned
+    bool    has_kill_or_ret = false;
     uint32_t cf_sp = 0u;
     uint32_t lp_sp = 0u;
     LoopFrame loops[kMaxLoopDepth]{};
     bool ok = true;
 
     bool is_vs() const { return ir.stage == S::Stage::kVertex; }
-    uint32_t mubuf_load_dw4_op() const { return (p.gen == GcnGen::kVi) ? 23u : 15u; }
+    uint32_t mubuf_load_dw4_op() const { return (p.gen == GcnGen::kVi) ? 23u : 14u; }
 
     uint8_t file_vgpr(S::File f, uint32_t idx) const {
         switch (f) {
@@ -680,12 +683,17 @@ struct CgCtx {
             case S::Op::kKill: {
                 if (is_vs()) return false;
                 meta.uses_kill = true;
+                has_kill_or_ret = true;
                 if (ins.src[0].file == S::File::kNone) {
-                    p.s_mov_b64(126u, 128u); // EXEC = 0
+                    p.s_andn2_b64(s_live, s_live, 126u); // s_live &= ~EXEC
+                    p.s_andn2_b64(s_run, s_run, 126u);   // s_run  &= ~EXEC
+                    p.s_mov_b64(126u, 128u);             // EXEC = 0
                 } else {
                     if (!load_src(ins.src[0], kVScr0, false)) return false;
                     p.v_cmp_u32(5u /*NE*/, 128u, kVScr0); // VCC = (s0.x != 0)
                     p.s_andn2_b64(126u, 126u, 106u);      // EXEC &= ~VCC
+                    p.s_andn2_b64(s_live, s_live, 106u);  // s_live &= ~VCC
+                    p.s_andn2_b64(s_run, s_run, 106u);    // s_run  &= ~VCC
                 }
                 return true;
             }
@@ -705,6 +713,12 @@ struct CgCtx {
                 if (cf_sp == 0u) return false;
                 const uint8_t s_save = static_cast<uint8_t>(s_cf_base + (cf_sp - 1u) * 2u);
                 p.s_xor_b64(126u, 126u, s_save);
+                p.s_and_b64(126u, 126u, s_run);
+                if (lp_sp > 0u) {
+                    const LoopFrame& lf = loops[lp_sp - 1u];
+                    p.s_and_b64(126u, 126u, lf.s_active);
+                    p.s_andn2_b64(126u, 126u, lf.s_cont);
+                }
                 return true;
             }
 
@@ -712,7 +726,12 @@ struct CgCtx {
                 if (cf_sp == 0u) return false;
                 --cf_sp;
                 const uint8_t s_save = static_cast<uint8_t>(s_cf_base + cf_sp * 2u);
-                p.s_mov_b64(126u, s_save);
+                p.s_and_b64(126u, s_save, s_run);
+                if (lp_sp > 0u) {
+                    const LoopFrame& lf = loops[lp_sp - 1u];
+                    p.s_and_b64(126u, 126u, lf.s_active);
+                    p.s_andn2_b64(126u, 126u, lf.s_cont);
+                }
                 return true;
             }
 
@@ -753,17 +772,21 @@ struct CgCtx {
                 const LoopFrame& lf = loops[lp_sp];
                 p.s_or_b64(126u, 126u, lf.s_cont);        // EXEC |= cont
                 p.s_and_b64(126u, 126u, lf.s_active);     // EXEC &= active
+                p.s_and_b64(126u, 126u, s_run);           // EXEC &= s_run
                 p.s_mov_b64(lf.s_cont, 128u);             // cont = 0
                 const uint32_t br_back = p.s_branch();
                 p.patch_branch(br_back, lf.header_pos);
                 p.patch_branch(lf.exit_br, p.count);
-                p.s_mov_b64(126u, lf.s_saved);            // restore EXEC
+                p.s_and_b64(126u, lf.s_saved, s_run);     // restore EXEC & s_run
                 return true;
             }
 
-            case S::Op::kRet:
-                // Handled only if last instruction (otherwise early return needs EXEC masking)
-                return false;
+            case S::Op::kRet: {
+                has_kill_or_ret = true;
+                p.s_andn2_b64(s_run, s_run, 126u); // s_run &= ~EXEC
+                p.s_mov_b64(126u, 128u);           // EXEC = 0
+                return true;
+            }
 
             default:
                 return false;
@@ -803,7 +826,9 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         ctx.s_sdesc = 16u;
         ctx.s_cf_base = 20u;
         ctx.s_lp_base = 36u;
-        out_meta.num_sgprs = 60u;
+        out_meta.num_sgprs = 64u;
+        out_prog.s_mov_b64(ctx.s_live, 126u);
+        out_prog.s_mov_b64(ctx.s_run, 126u);
 
         // Prologue: fetch all declared vertex attributes into in_base[i]
         for (uint32_t i = 0u; i < n_in; ++i) {
@@ -840,7 +865,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         ctx.s_sdesc = 16u;
         ctx.s_cf_base = 20u;
         ctx.s_lp_base = 36u;
-        out_meta.num_sgprs = 60u;
+        out_meta.num_sgprs = 64u;
 
         // Check if FragCoord / FrontFace are used (affects SPI_PS_INPUT_ENA)
         for (uint32_t i = 0u; i < n_in; ++i) {
@@ -848,9 +873,11 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             if (ir.inputs[i].sem == S::Sem::kFrontFace) out_meta.uses_front_face = true;
         }
 
-        // Prologue: M0 = s6 (SPI prim_mask), WQM for texture derivatives
+        // Prologue: M0 = s6 (SPI prim_mask), save entry EXEC, WQM for texture derivatives
         out_prog.s_mov_b32(124u, 6u);
         out_prog.s_wqm_b64(126u, 126u);
+        out_prog.s_mov_b64(ctx.s_live, 126u);
+        out_prog.s_mov_b64(ctx.s_run, 126u);
 
         uint32_t param_slot = 0u;
         for (uint32_t i = 0u; i < n_in; ++i) {
@@ -899,6 +926,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         if (out_prog.overflow) return false;
     }
     if (ctx.cf_sp != 0u || ctx.lp_sp != 0u) return false;
+    if (ctx.has_kill_or_ret) out_prog.s_mov_b64(126u, ctx.s_live);
 
     // Epilogue: exports
     if (ir.stage == S::Stage::kVertex) {

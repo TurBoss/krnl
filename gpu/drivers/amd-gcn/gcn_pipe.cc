@@ -29,25 +29,29 @@ GcnPipeShader* gcn_sh(P::Shader* s) { return reinterpret_cast<GcnPipeShader*>(s)
 // --- 256-byte-aligned block allocator in the 64 KiB gpu::pipe shader pool ---
 bool pool_alloc(GcnDev* d, uint32_t blocks, uint32_t* out_block) {
     if (blocks == 0u || blocks > kShPipeBlocks) return false;
-    uint32_t run = 0u;
-    uint32_t start = 0u;
-    for (uint32_t b = 0u; b < kShPipeBlocks; ++b) {
-        const bool used = ((d->pipe_sh_bitmap[b >> 6] >> (b & 63u)) & 1ULL) != 0ULL;
-        if (!used) {
-            if (run == 0u) start = b;
-            if (++run == blocks) {
-                for (uint32_t k = 0u; k < blocks; ++k) {
-                    const uint32_t idx = start + k;
-                    d->pipe_sh_bitmap[idx >> 6] |= (1ULL << (idx & 63u));
+    auto try_range = [&](uint32_t lo, uint32_t hi) -> bool {
+        uint32_t run = 0u;
+        uint32_t start = lo;
+        for (uint32_t b = lo; b < hi; ++b) {
+            const bool used = ((d->pipe_sh_bitmap[b >> 6] >> (b & 63u)) & 1ULL) != 0ULL;
+            if (!used) {
+                if (run == 0u) start = b;
+                if (++run == blocks) {
+                    for (uint32_t k = 0u; k < blocks; ++k) {
+                        const uint32_t idx = start + k;
+                        d->pipe_sh_bitmap[idx >> 6] |= (1ULL << (idx & 63u));
+                    }
+                    d->pipe_sh_cursor = (start + blocks) % kShPipeBlocks;
+                    *out_block = start;
+                    return true;
                 }
-                *out_block = start;
-                return true;
+            } else {
+                run = 0u;
             }
-        } else {
-            run = 0u;
         }
-    }
-    return false;
+        return false;
+    };
+    return try_range(d->pipe_sh_cursor, kShPipeBlocks) || try_range(0u, d->pipe_sh_cursor + blocks - 1u < kShPipeBlocks ? d->pipe_sh_cursor + blocks - 1u : kShPipeBlocks);
 }
 
 void pool_free(GcnDev* d, uint32_t start, uint32_t blocks) {
@@ -283,8 +287,15 @@ P::Shader* pipe_shader_create_hook(FbDev* self, const S::Module& ir) {
     *sh = meta;
 
     prog.upload(d, sh->pool_off);
-    if (gcn_ring_wait_space(d, 16u)) {
-        gcn_emit_cache_sync(d, kCoherShIcActionEna | kCoherShKcActionEna);
+    gcn_hdp_flush(d);
+    if (gcn_ring_wait_space(d, 20u)) {
+        gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+        gcn_ring_emit(d, (4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
+        gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+        gcn_ring_emit(d, (4u << 8) | 0x10u); // PS_PARTIAL_FLUSH
+        gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna |
+                               kCoherShIcActionEna | kCoherShKcActionEna);
+        gcn_ring_commit(d);
     }
     return reinterpret_cast<P::Shader*>(sh);
 }
@@ -545,8 +556,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!gcn_ring_wait_space(d, 384u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
-    // Invalidate TC + SH caches so freshly written V#/T#/S#/cbuf tables are visible
-    gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna | kCoherShKcActionEna);
+    // Flush HDP write-combining buffer and invalidate TC + SH caches so freshly written
+    // V#/T#/S#/cbuf tables and shaders are visible to the GPU.
+    gcn_hdp_flush(d);
+    gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna |
+                           kCoherShKcActionEna | kCoherShIcActionEna);
 
     // 4. Color Targets (CB_COLOR0..n) + Blend State
     uint32_t fb_w = 0u, fb_h = 0u;
@@ -694,7 +708,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const float zmax = (st.vp.znear > st.vp.zfar) ? st.vp.znear : st.vp.zfar;
     pm4_set_context_reg(emit, kCtxPaScVportZmin0, f32_bits(zmin));
     pm4_set_context_reg(emit, kCtxPaScVportZmax0, f32_bits(zmax));
-    pm4_set_context_reg(emit, kCtxPaClVteCntl, 0x0000003Fu); // enable X/Y/Z viewport scale+offset, divide by W
+    pm4_set_context_reg(emit, kCtxPaClVteCntl, 0x0000043Fu); // enable X/Y/Z viewport scale+offset, divide by W, VTX_W0_FMT=1 (1/W)
     uint32_t clip_cntl = (half_z ? (1u << 19) : 0u) |
                          (depth_clamp ? ((1u << 26) | (1u << 27)) : 0u);
     pm4_set_context_reg(emit, kCtxPaClClipCntl, clip_cntl);
@@ -851,12 +865,17 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         emit(0x2u); // DI_SRC_SEL_AUTO_INDEX
     }
 
-    // Flush CB+DB caches after draw so subsequent reads/blits/presents see pixels immediately
+    // Wait for VS/PS waves to complete, then flush CB+DB caches so subsequent reads/blits/presents see pixels immediately
+    emit(pm4_type3(kPm4EventWrite, 1u));
+    emit((4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
+    emit(pm4_type3(kPm4EventWrite, 1u));
+    emit((4u << 8) | 0x10u); // PS_PARTIAL_FLUSH
     gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna | kCoherDbActionEna | kCoherDbDestBaseEna);
     gcn_ring_commit(d);
 
-    // Legacy 3D static & cached state must re-emit on next legacy draw
-    d->pipeline_inited = false;
+    // Legacy 3D static & cached state must re-emit on next legacy draw, but back-to-back
+    // gpu::pipe draws can reuse the already-initialized static context registers.
+    d->pipe_active = true;
     gcn_invalidate_cache(d);
     return true;
 }
@@ -898,7 +917,10 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
         if (!need_sw && is_z24s8) {
             const uint32_t zp = (st.zs.pitch >= 4u) ? (st.zs.pitch / 4u) : st.zs.width;
             const uint64_t need = z24s8_z16_plane_bytes(zp, st.zs.height) + z24s8_s8_plane_bytes(zp, st.zs.height);
-            if (need > st.zs.mem.size || st.scissor_en) need_sw = true;
+            const bool partial_sc = st.scissor_en &&
+                !(st.scissor.x == 0u && st.scissor.y == 0u &&
+                  st.scissor.w >= st.zs.width && st.scissor.h >= st.zs.height);
+            if (need > st.zs.mem.size || partial_sc) need_sw = true;
         }
     }
     if (need_sw) {

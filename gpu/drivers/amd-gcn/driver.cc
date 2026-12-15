@@ -328,7 +328,8 @@ void gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl, uint32_t size_256b,
     if (d->gen == GcnGen::kSi) {
         pm4_surface_sync(emit, coher_cntl, size_256b, static_cast<uint32_t>(base_mc >> 8));
     } else {
-        pm4_acquire_mem(emit, coher_cntl, size_256b, 0u,
+        const uint32_t size_hi = (size_256b == 0xFFFFFFFFu && base_mc == 0u) ? 0xFFu : 0u;
+        pm4_acquire_mem(emit, coher_cntl, size_256b, size_hi,
                         static_cast<uint32_t>(base_mc >> 8),
                         static_cast<uint32_t>(base_mc >> 40));
     }
@@ -715,10 +716,40 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     const uintptr_t me_cntl_reg = (d->gen == GcnGen::kSi) ? kRegSiCpMeCntl : kRegCikCpMeCntl;
     const uint32_t me_cntl = r32(d, me_cntl_reg);
     const uint32_t grbm_st = r32(d, kRegGrbmStatus);
-    if (me_cntl == 0xFFFFFFFFu || grbm_st == 0xFFFFFFFFu) return false;
+    if (me_cntl == 0xFFFFFFFFu || grbm_st == 0xFFFFFFFFu) {
+        d->base.hw_warp_info = 1u;
+        return false;
+    }
+
+    const uint64_t ring_mc = d->vram_mc_base + d->ring_vram_off;
+    const uint64_t rptr_mc = d->wb_mc + (kWbRptrIdx * 4u);
+
+    // Hot-restart path: if CP is already unhalted, has drained the ring (rptr == wptr),
+    // and is configured for our exact ring, adopt the live ring at its current RPTR
+    // without halting or soft-resetting CP.
+    bool adopt_live_ring = false;
+    if ((me_cntl & kCpHaltMask) == 0u &&
+        (r32(d, kRegCpRb0Base) == static_cast<uint32_t>(ring_mc >> 8)) &&
+        ((r32(d, kRegCpRb0Cntl) & 0xFFFFu) == ((12u << 0) | (2u << 8)))) {
+        for (uint32_t i = 0; i < 50000u; ++i) {
+            if ((r32(d, kRegCpRb0Rptr) & kRingMaskDw) == (r32(d, kRegCpRb0Wptr) & kRingMaskDw)) {
+                adopt_live_ring = true;
+                break;
+            }
+            asm volatile("" ::: "memory");
+        }
+    }
 
     bool loaded_ucode = false;
-    if ((me_cntl & kCpHaltMask) == 0u && (grbm_st & (1u << 31)) != 0u) {
+    if (!adopt_live_ring && (me_cntl & kCpHaltMask) == 0u && (grbm_st & (1u << 31)) != 0u) {
+        // Wait briefly for any in-flight work to drain to idle before deciding it's stalled.
+        for (uint32_t i = 0; i < 50000u; ++i) {
+            if ((r32(d, kRegGrbmStatus) & (1u << 31)) == 0u) break;
+            asm volatile("" ::: "memory");
+        }
+    }
+    const uint32_t grbm_st2 = r32(d, kRegGrbmStatus);
+    if (!adopt_live_ring && (me_cntl & kCpHaltMask) == 0u && (grbm_st2 & (1u << 31)) != 0u) {
         // Issuing GRBM_SOFT_RESET while CP is unhalted and GUI_ACTIVE=1 can wedge
         // Kabini's MMIO fabric on an already-stalled GPU. Bail out safely instead.
         char msg[112]{};
@@ -730,11 +761,12 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
         }
         p = usr::append_str(msg, p, " grbm=0x");
         for (int sh = 28; sh >= 0; sh -= 4) {
-            const uint32_t nib = (grbm_st >> sh) & 0xFu;
+            const uint32_t nib = (grbm_st2 >> sh) & 0xFu;
             msg[p++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
         }
         msg[p++] = '\n';
         gcn_log_cons(ring, msg, p);
+        d->base.hw_warp_info = 2u;
         return false;
     }
     if ((me_cntl & kCpHaltMask) != 0u) {
@@ -749,53 +781,62 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
             p = usr::append_str(msg, p, " ucode=FAIL\n");
             gcn_log_cons(ring, msg, p);
             d->ring_ready = false;
+            d->base.hw_warp_info = 3u;
             return false;
         }
         loaded_ucode = true;
     }
 
     auto* ring_mem = reinterpret_cast<volatile uint32_t*>(d->ring_va);
-    for (uint32_t i = 0; i < kRingDwords; ++i) ring_mem[i] = abi::cpu_to_le32(pm4_type2());
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
-    for (uint32_t i = 0; i < 64u; ++i) wb[i] = 0u;
-    gcn_hdp_flush(d);
 
-    const uint64_t ring_mc = d->vram_mc_base + d->ring_vram_off;
-    const uint64_t rptr_mc = d->wb_mc + (kWbRptrIdx * 4u);
+    if (adopt_live_ring) {
+        const uint32_t cur_rptr = r32(d, kRegCpRb0Rptr) & kRingMaskDw;
+        for (uint32_t i = 0; i < 64u; ++i) wb[i] = 0u;
+        wb[kWbRptrIdx] = abi::cpu_to_le32(cur_rptr);
+        gcn_hdp_flush(d);
+        d->ring_wptr = cur_rptr;
+        d->ring_committed_wptr = cur_rptr;
+        d->fence_seq = 1u;
+    } else {
+        for (uint32_t i = 0; i < kRingDwords; ++i) ring_mem[i] = abi::cpu_to_le32(pm4_type2());
+        for (uint32_t i = 0; i < 64u; ++i) wb[i] = 0u;
+        gcn_hdp_flush(d);
 
-    // Halt CP while programming CP_RB0_* registers so ring starts cleanly at rptr=wptr=0.
-    w32(d, me_cntl_reg, kCpHaltMask);
-    (void)r32(d, me_cntl_reg);
-    gcn_init_gfx_regs(d);
+        // Halt CP while programming CP_RB0_* registers so ring starts cleanly at rptr=wptr=0.
+        w32(d, me_cntl_reg, kCpHaltMask);
+        (void)r32(d, me_cntl_reg);
+        gcn_init_gfx_regs(d);
 
-    // Program CP_RB0 (RB_BUFSZ = log2(8192/2)=12, RB_BLKSZ = 2 -> 8 dwords)
-    // First reset RPTR to 0 via RB_RPTR_WR_ENA (bit 31) + RB_NO_UPDATE (bit 27).
-    w32(d, kRegCpRb0Cntl, (12u << 0) | (2u << 8) | (1u << 27) | (1u << 31));
-    w32(d, kRegCpRb0Rptr, 0u);
-    w32(d, kRegCpRb0Wptr, 0u);
-    w32(d, kRegCpRb0RptrAddr, static_cast<uint32_t>(rptr_mc & 0xFFFFFFFCu));
-    w32(d, kRegCpRb0RptrAddrHi, static_cast<uint32_t>(rptr_mc >> 32));
-    w32(d, kRegCpRb0Base, static_cast<uint32_t>(ring_mc >> 8));
-    if (d->gen != GcnGen::kSi) {
-        w32(d, 0xC1E4u, (0x16u << 8) | 0x30u); // CP_QUEUE_THRESHOLDS
-        w32(d, kRegCpMeqThresholds, (0x30u << 16) | 0x60u);
-        w32(d, kRegCpRbVmid, 0u);
-        w32(d, kRegCpSemWaitTimer, 0u);
-        w32(d, kRegCpSemIncompleteTimer, 0u);
-        w32(d, kRegCpRbWptrDelay, 0u);
-        w32(d, kRegScratchUmsk, 0u);
-        w32(d, kRegCpDebug, 0u);
+        // Program CP_RB0 (RB_BUFSZ = log2(8192/2)=12, RB_BLKSZ = 2 -> 8 dwords)
+        // First reset RPTR to 0 via RB_RPTR_WR_ENA (bit 31) + RB_NO_UPDATE (bit 27).
+        w32(d, kRegCpRb0Cntl, (12u << 0) | (2u << 8) | (1u << 27) | (1u << 31));
+        w32(d, kRegCpRb0RptrWr, 0u);
+        w32(d, kRegCpRb0Wptr, 0u);
+        w32(d, kRegCpRb0RptrAddr, static_cast<uint32_t>(rptr_mc & 0xFFFFFFFCu));
+        w32(d, kRegCpRb0RptrAddrHi, static_cast<uint32_t>(rptr_mc >> 32));
+        w32(d, kRegCpRb0Base, static_cast<uint32_t>(ring_mc >> 8));
+        if (d->gen != GcnGen::kSi) {
+            w32(d, 0xC1E4u, (0x16u << 8) | 0x30u); // CP_QUEUE_THRESHOLDS
+            w32(d, kRegCpMeqThresholds, (0x30u << 16) | 0x60u);
+            w32(d, kRegCpRbVmid, 0u);
+            w32(d, kRegCpSemWaitTimer, 0u);
+            w32(d, kRegCpSemIncompleteTimer, 0u);
+            w32(d, kRegCpRbWptrDelay, 0u);
+            w32(d, kRegScratchUmsk, 0u);
+            w32(d, kRegCpDebug, 0u);
+        }
+        w32(d, kRegCpRb0Cntl, (12u << 0) | (2u << 8));
+        (void)r32(d, kRegCpRb0Cntl);
+
+        // Unhalt PFP, CE, and ME now that CP_RB0 is configured.
+        w32(d, me_cntl_reg, 0u);
+        (void)r32(d, me_cntl_reg);
+
+        d->ring_wptr = 0u;
+        d->ring_committed_wptr = 0u;
+        d->fence_seq = 1u;
     }
-    w32(d, kRegCpRb0Cntl, (12u << 0) | (2u << 8));
-    (void)r32(d, kRegCpRb0Cntl);
-
-    // Unhalt PFP, CE, and ME now that CP_RB0 is configured.
-    w32(d, me_cntl_reg, 0u);
-    (void)r32(d, me_cntl_reg);
-
-    d->ring_wptr = 0u;
-    d->ring_committed_wptr = 0u;
-    d->fence_seq = 1u;
 
     // Submit CLEAR_STATE (resets internal CP/SPI/VGT/PA/SC/DB/CB state machines on cold boot)
     // followed by register setup via CP WRITE_DATA and a bounded probe fence.
@@ -869,6 +910,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     // CP did not respond — re-halt if we unhalted it and fall back cleanly.
     if (loaded_ucode) w32(d, me_cntl_reg, kCpHaltMask);
     d->ring_ready = false;
+    d->base.hw_warp_info = adopt_live_ring ? 4u : 5u;
     return false;
 }
 
@@ -1343,6 +1385,7 @@ uint32_t gcn_map_tex_fmt(uint8_t fmt) {
 void gcn_emit_static_init(GcnDev* d) {
     if (d->pipeline_inited) return;
     gcn_init_base_shaders(d);
+    if (!gcn_ring_wait_space(d, 400u)) return;
     gcn_emit_cache_sync(d, kCoherShIcActionEna | kCoherShKcActionEna |
                            kCoherTcActionEna | kCoherTcl1ActionEna);
 
@@ -1614,6 +1657,10 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
                        uint32_t tex0_off, uint32_t tex0_w, uint32_t tex0_h,
                        uint32_t tex1_off, uint32_t tex1_w, uint32_t tex1_h,
                        uint32_t tex1_flags, uint64_t vb_mc, uint32_t vb_bytes, uint32_t stride) {
+    if (d->pipe_active) {
+        d->pipeline_inited = false;
+        d->pipe_active = false;
+    }
     gcn_emit_static_init(d);
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
