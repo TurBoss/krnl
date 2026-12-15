@@ -16,6 +16,8 @@ struct UniSym {
     uint32_t size = 0; // active array size
     uint32_t slot = kNone, samp = kNone;
     uint8_t stages = 0;
+    const Shader* init_sh = nullptr; // stage whose declaration has the initializer
+    uint32_t init_sym = kNone;
 };
 
 struct Linker {
@@ -90,19 +92,34 @@ void Linker::gather_uniforms() {
                     error("uniform '", nm, "' declared with different types in the vertex and fragment shader");
                     continue;
                 }
-                const bool ia = other.value != kNone, ib = sy.value != kNone;
-                if (ia != ib) {
-                    error("uniform '", nm, "' initialized in only one shader");
-                } else if (ia) {
-                    const uint32_t n = comps(sh, sy.type);
+            }
+            u->sh[s] = &sh, u->sym[s] = i, u->stages |= static_cast<uint8_t>(1u << s);
+        }
+    }
+    // The initializer of any stage's declaration, used or not, sets the link time value (GLSL 1.20 section 4.3.5)
+    for (int s = 0; s < 2; ++s) {
+        const Shader& sh = st(s);
+        for (uint32_t i = 0; i < sh.syms.size(); ++i) {
+            const Symbol& sy = sh.syms[i];
+            if (sy.qual != Qual::kUniform || sy.value == kNone) continue;
+            const char* nm = sh.names.str(sy.name);
+            for (UniSym& u : unis) {
+                const int o = u.sh[0] ? 0 : 1;
+                if (!str_eq(u.sh[o]->names.str(u.sh[o]->syms[u.sym[o]].name), nm)) continue;
+                if (!same_struct_types(*u.sh[o], u.sh[o]->syms[u.sym[o]].type, sh, sy.type)) {
+                    error("uniform '", nm, "' declared with different types in the vertex and fragment shader");
+                } else if (u.init_sh) {
+                    const uint32_t n = comps(sh, sy.type), a = u.init_sh->syms[u.init_sym].value;
                     for (uint32_t k = 0; k < n; ++k)
-                        if (u->sh[o]->consts[other.value + k] != sh.consts[sy.value + k]) {
+                        if (u.init_sh->consts[a + k] != sh.consts[sy.value + k]) {
                             error("uniform '", nm, "' initialized differently in the vertex and fragment shader");
                             break;
                         }
+                } else {
+                    u.init_sh = &sh, u.init_sym = i;
                 }
+                break;
             }
-            u->sh[s] = &sh, u->sym[s] = i, u->stages |= static_cast<uint8_t>(1u << s);
         }
     }
 }
@@ -183,7 +200,7 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, uint32_t slot, u
     un.cols = e.cols, un.rows = e.rows;
     un.stages = u.stages;
     un.builtin = (sh.syms[u.sym[o]].flags & kSymBuiltin) != 0;
-    un.has_init = sh.syms[u.sym[o]].value != kNone;
+    un.has_init = u.init_sh != nullptr;
     if (e.base == Base::kSampler) {
         un.sampler = samp;
         un.rows = un.cols = 1;
@@ -197,10 +214,9 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, uint32_t slot, u
 }
 
 void Linker::defaults(const UniSym& u) {
-    const int o = u.sh[0] ? 0 : 1;
-    const Shader& sh = *u.sh[o];
-    const Symbol& sy = sh.syms[u.sym[o]];
-    if (sy.value == kNone || u.slot == kNone) return;
+    if (!u.init_sh || u.slot == kNone) return;
+    const Shader& sh = *u.init_sh;
+    const Symbol& sy = sh.syms[u.init_sym];
     Vec<SlotDesc> sl;
     slot_list(sh, sy.type, sl);
     Type t = u.type;
