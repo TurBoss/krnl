@@ -148,6 +148,7 @@ struct NetConn {
     bool wire_tcp;
     bool is_v6;
     bool nonblock;      // Data reads return kErrAgain instead of waiting for the next segment
+    bool ack_due;       // Data was taken in during another connection's drain and is not acknowledged yet
     uint8_t wire_rx_flags;
     uint8_t dst_ip[4];
     uint8_t dst_ip6[16];
@@ -1551,6 +1552,51 @@ struct NetStack {
         }
     }
 
+    // Takes in pending frames, then lets a request, the NIC interrupt or a timeout end the receive `recv`.
+    void arm_idle_wait(abi::IoRing& ring, abi::Sqe& recv) {
+        if (!nic) return;
+        if (nic->tx_poll) nic->tx_poll(nic);
+        // Acknowledge before draining so a frame landing after the drain raises a fresh interrupt.
+        if (nic->irq_id != 0 && nic->ack_irq) nic->ack_irq(nic);
+        net::nic_mb();
+        drain_rx(ring);
+        if (rx_has_pending()) {
+            recv.op_flags = abi::kIpcRecvNoWait;
+            return;
+        }
+        recv.op_flags = abi::kIpcRecvTimeout;
+        recv.aux[1] = 10u;
+        if (nic->irq_id != 0 && !nic->irq_wait_broken) {
+            recv.op_flags |= abi::kIpcRecvWakeIrq;
+            recv.aux[0] = nic->irq_id;
+        }
+    }
+
+    void send_ack(abi::IoRing& ring, NetConn& c) {
+        const size_t rem = (c.rx_cap > c.rx_len + 1u) ? (c.rx_cap - 1u - c.rx_len) : 0u;
+        c.ack_due = false;
+        ++c.acks_tx;
+        send_tcp_segment(ring, c.nh_mac, c.dst_ip, c.src_port, c.dst_port, c.seq, c.ack, 0x10, nullptr, 0,
+                         tcp_adv_wnd_conn(c, rem));
+    }
+
+    // Takes in all received frames. The caller acknowledges its own connection `self`; the others, whose data
+    // arrived in the same burst, are acknowledged here: their peers would run into the retransmit timeout.
+    void drain_burst(abi::IoRing& ring, NetConn& self) {
+        const volatile uint8_t* f = nullptr;
+        uint32_t flen = 0, tok = 0;
+        const uint32_t burst = (nic && nic->rx_ring_size > 16u) ? nic->rx_ring_size : 64u;
+        for (uint32_t n = 0; n < burst && rx_pop(&f, &flen, &tok); ++n) {
+            demux_rx_frame(ring, f, flen, /*defer_ack=*/true);
+            rx_repost(tok);
+        }
+        self.ack_due = false;
+        for (size_t i = 0; i < g_max_conns; ++i) {
+            NetConn& c = g_tcp_conns[i];
+            if (c.ack_due && c.state == ConnState::kEstablished) send_ack(ring, c);
+        }
+    }
+
     void demux_rx_frame(abi::IoRing& ring, const volatile uint8_t* f, size_t flen, bool defer_ack = false) {
         if (!f || flen < 34u) return;
         if (f[12] != 0x08u || f[13] != 0x00u || (f[14] & 0x0Fu) != 5u) return;
@@ -1631,14 +1677,8 @@ struct NetStack {
                 c.peer_wnd = static_cast<uint32_t>(rwnd) << (c.wscale_ok ? c.peer_wscale : 0u);
                 if (plen > 0) {
                     tcp_ingest_segment(c, seg_seq, const_cast<const uint8_t*>(f + data_off), plen);
-                    if (!defer_ack) {
-                        const size_t rem = (c.rx_cap > c.rx_len + 1u)
-                            ? (c.rx_cap - 1u - c.rx_len) : 0u;
-                        ++c.acks_tx;
-                        send_tcp_segment(ring, c.nh_mac, c.dst_ip, c.src_port, c.dst_port,
-                                         c.seq, c.ack, 0x10, nullptr, 0,
-                                         tcp_adv_wnd_conn(c, rem));
-                    }
+                    if (defer_ack) c.ack_due = true;
+                    else send_ack(ring, c);
                 }
                 if ((flags & 0x01u) != 0u) {
                     ++c.ack;
@@ -1891,6 +1931,7 @@ struct NetStack {
         }
         c.tx_bytes = c.retransmits = c.rx_segs = c.rx_ooo = c.rx_ooo_reass = c.rx_dup = c.rx_trunc = 0;
         c.acks_tx = c.wait_calls = c.wait_to = c.sleep_hits = 0;
+        c.ack_due = false;
         c.tx_batches = c.tx_wait_fail = 0;
         c.peer_id = -1;
         c.nonblock = false;
@@ -2470,10 +2511,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     abi::IpcMsg msg;
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             abi::kIpcRecvAny,
-                                                             reinterpret_cast<uintptr_t>(&msg),
-                                                             sizeof(msg), ok ? 1u : 0u, 104));
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg),
+                                      sizeof(msg), 0, 104);
+        if (ok) dev.arm_idle_wait(ring, recv);
+        const int32_t r = usr::ring_call(ring, recv);
         if (r > 0) {
             const int32_t ep = static_cast<int32_t>(msg.reserved);
             if (ep == ep_tcp_dir || ep == ep_udp_dir) {
@@ -2880,15 +2921,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             size_t sent = 0;
                             while (sent < wlen) {
                                 // Drain any stale RX frames before sending so peer_wnd & ack are fresh.
-                                {
-                                    const volatile uint8_t* f = nullptr;
-                                    uint32_t flen = 0, tok = 0;
-                                    const uint32_t burst = (dev.nic && dev.nic->rx_ring_size > 16u) ? dev.nic->rx_ring_size : 64u;
-                                    for (uint32_t rx_n = 0; rx_n < burst && dev.rx_pop(&f, &flen, &tok); ++rx_n) {
-                                        dev.demux_rx_frame(ring, f, flen, /*defer_ack=*/true);
-                                        dev.rx_repost(tok);
-                                    }
-                                }
+                                dev.drain_burst(ring, table[id]);
                                 size_t batch_cap = kMaxTxBurstSegs * kTcpMss;
                                 if (table[id].peer_wnd == 0u) {
                                     batch_cap = 1u; // RFC 9293 zero-window probe
@@ -3118,13 +3151,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                     const uint32_t prev_ack = table[id].ack;
                                     const uint32_t prev_dup = table[id].rx_dup;
                                     const uint32_t prev_ooo = table[id].rx_ooo;
-                                    const volatile uint8_t* f = nullptr;
-                                    uint32_t flen = 0, tok = 0;
-                                    const uint32_t burst = (dev.nic && dev.nic->rx_ring_size > 16u) ? dev.nic->rx_ring_size : 64u;
-                                    for (uint32_t rx_n = 0; rx_n < burst && dev.rx_pop(&f, &flen, &tok); ++rx_n) {
-                                        dev.demux_rx_frame(ring, f, flen, /*defer_ack=*/true);
-                                        dev.rx_repost(tok);
-                                    }
+                                    dev.drain_burst(ring, table[id]);
                                     if ((table[id].ack != prev_ack || table[id].rx_dup != prev_dup || table[id].rx_ooo != prev_ooo) &&
                                         !table[id].is_v6) {
                                         const size_t rem_w = (table[id].rx_cap > table[id].rx_len + 1u)
@@ -3163,15 +3190,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                     if (rplen > 0) {
                                         tcp_ingest_segment(table[id], rseq, rd_seg_tmp, rplen);
                                         // Drain any back-to-back segments already in NIC RX ring before ACKing.
-                                        if (!table[id].is_v6) {
-                                            const volatile uint8_t* f = nullptr;
-                                            uint32_t flen = 0, tok = 0;
-                                            const uint32_t burst = (dev.nic && dev.nic->rx_ring_size > 16u) ? dev.nic->rx_ring_size : 64u;
-                                            for (uint32_t rx_n = 0; rx_n < burst && dev.rx_pop(&f, &flen, &tok); ++rx_n) {
-                                                dev.demux_rx_frame(ring, f, flen, /*defer_ack=*/true);
-                                                dev.rx_repost(tok);
-                                            }
-                                        }
+                                        if (!table[id].is_v6) dev.drain_burst(ring, table[id]);
                                         const size_t rem_w = (table[id].rx_cap > table[id].rx_len + 1u)
                                             ? (table[id].rx_cap - 1u - table[id].rx_len) : 0u;
                                         if (table[id].is_v6) {
@@ -3703,12 +3722,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                raddr, rlen, rstat, 105));
         } else {
-            if (ok) {
-                dev.drain_rx(ring);
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 199));
-            } else {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 199));
-            }
+            // The kernel refuses the interrupt wait for an unclaimed line: go on with the timeout alone.
+            if (r == abi::kErrPerm && (recv.op_flags & abi::kIpcRecvWakeIrq) != 0) dev.nic->irq_wait_broken = true;
+            if (!ok) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 199));
         }
     }
 }
