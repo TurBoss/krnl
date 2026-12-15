@@ -159,6 +159,27 @@ void aspace_destroy(hal::AspaceId aspace) {
     g_aspace_used[aspace - 1] = false;
 }
 
+// Reports a resident user page from its primary or secondary PTEG.
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    if (aspace == 0 || aspace > kMaxAspaces) return false;
+    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kApertureEnd) return false;
+    const uint32_t vsid = aspace * 31u, page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
+    const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu, hash0 = (vsid ^ page_idx) & 0x3FFu;
+    const uint32_t hash1 = (~hash0) & 0x3FFu;
+    const uint32_t pte0[2] = {(1u << 31) | (vsid << 7) | api, (1u << 31) | (vsid << 7) | (1u << 6) | api};
+    const uint32_t* pteg[2] = {&g_htab[hash0 * 16], &g_htab[hash1 * 16]};
+    for (size_t h = 0; h < 2; ++h) {
+        for (size_t i = 0; i < 8; ++i) {
+            if (pteg[h][i * 2] != pte0[h]) continue;
+            const uint32_t pte1 = pteg[h][i * 2 + 1];
+            if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte1 & ~0xFFFu);
+            if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((pte1 & 3u) == 2u ? hal::kMapWrite : 0u);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
@@ -567,6 +588,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
     };

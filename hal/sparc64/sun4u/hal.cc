@@ -141,6 +141,19 @@ void aspace_destroy(hal::AspaceId id) {
     g_aspace_used[id] = false;
 }
 
+// Reports a resident user page from the software TTE table the TLB miss handler loads.
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    if (aspace == 0 || aspace >= kMaxAspaces) return false;
+    if ((va & 0x1FFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
+    if (pg >= kUserMaxPages) return false;
+    const uint64_t tte = g_pt_tte[aspace][pg];
+    if ((tte & (1ULL << 63)) == 0) return false;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(tte & 0x1FFFFFFFE000ULL);
+    if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((tte & (1ULL << 1)) ? hal::kMapWrite : 0u);
+    return true;
+}
+
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace >= kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
@@ -408,6 +421,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = shutdown,
+        .aspace_query_page = aspace_query_page,
     };
 
     const hal::BootInfo boot{

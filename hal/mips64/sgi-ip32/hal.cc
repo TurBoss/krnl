@@ -225,6 +225,17 @@ void aspace_destroy(hal::AspaceId aspace) {
     g_aspace_used[aspace - 1] = false;
 }
 
+// Reports a resident user page from the software page table the TLB refill loads.
+bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
+    if (aspace == hal::kInvalidAspace || aspace > kMaxAspaces) return false;
+    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    const uint64_t lo = g_aspace_pt[aspace][static_cast<size_t>((va - kUserVirtBase) >> 12)];
+    if ((lo & (1ULL << 1)) == 0) return false;
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>((lo >> 6) << 12);
+    if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((lo & (1ULL << 2)) ? hal::kMapWrite : 0u);
+    return true;
+}
+
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == hal::kInvalidAspace || aspace > kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
@@ -633,6 +644,7 @@ extern "C" [[noreturn]] void hal_main() {
         .cpu_idle           = cpu_idle,
         .halt               = halt,
         .shutdown           = shutdown,
+        .aspace_query_page  = aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
     };
