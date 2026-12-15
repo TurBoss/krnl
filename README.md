@@ -77,6 +77,9 @@ and returns a failing exit status on a mismatch. With an interactive x86_64 EFI 
 `python3 scripts/test-glgears.py` for the software framebuffer or add
 `--virgl` for the virtual 3D driver.
 
+For systematic GL/GLSL conformance testing with upstream Mesa Piglit (cross-compilation,
+headless QEMU VirGL, and bare-metal NFS runs), see [Building and Running Piglit](docs/piglit.md).
+
 ## Prototyping Roadmap
 
 1. Define the minimal **HAL ↔ microkernel** boot handoff and operations table (`hal_ops`), keeping ABI layouts clean for both 32-bit and 64-bit targets.

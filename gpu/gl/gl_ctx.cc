@@ -1008,6 +1008,41 @@ uint32_t argb_texel(GLenum format, GLenum type, const void* pixels, size_t pidx)
            b = ((v >> 1) & 0x1Fu) * 255u / 31u, a = (v & 1u) ? 255u : 0u;
         return (a << 24) | (r << 16) | (gg << 8) | b;
     }
+    if (type == GL_FLOAT) {
+        const auto* srcf = static_cast<const float*>(pixels);
+        auto f2u8 = [](float v) -> uint32_t {
+            if (v <= 0.0f) return 0u;
+            if (v >= 1.0f) return 255u;
+            return static_cast<uint32_t>(v * 255.0f + 0.5f);
+        };
+        if (format == GL_LUMINANCE || format == GL_RED) {
+            const uint32_t l = f2u8(srcf[pidx]);
+            return 0xFF000000u | (l << 16) | (l << 8) | l;
+        }
+        if (format == GL_ALPHA) {
+            const uint32_t a = f2u8(srcf[pidx]);
+            return (a << 24) | 0x00FFFFFFu;
+        }
+        if (format == GL_INTENSITY) {
+            const uint32_t l = f2u8(srcf[pidx]);
+            return (l << 24) | (l << 16) | (l << 8) | l;
+        }
+        if (format == GL_LUMINANCE_ALPHA) {
+            const uint32_t l = f2u8(srcf[pidx * 2u]), a = f2u8(srcf[pidx * 2u + 1u]);
+            return (a << 24) | (l << 16) | (l << 8) | l;
+        }
+        if (format == GL_RGB || format == GL_BGR) {
+            const size_t idx = pidx * 3u;
+            const uint32_t c0 = f2u8(srcf[idx]), c1 = f2u8(srcf[idx + 1u]), c2 = f2u8(srcf[idx + 2u]);
+            return (format == GL_BGR) ? (0xFF000000u | (c2 << 16) | (c1 << 8) | c0)
+                                      : (0xFF000000u | (c0 << 16) | (c1 << 8) | c2);
+        }
+        const size_t idx = pidx * 4u;
+        const uint32_t c0 = f2u8(srcf[idx]), c1 = f2u8(srcf[idx + 1u]),
+                       c2 = f2u8(srcf[idx + 2u]), c3 = f2u8(srcf[idx + 3u]);
+        return (format == GL_BGRA) ? ((c3 << 24) | (c2 << 16) | (c1 << 8) | c0)
+                                   : ((c3 << 24) | (c0 << 16) | (c1 << 8) | c2);
+    }
     if (format == GL_LUMINANCE || format == GL_RED) {
         const uint32_t l = src8[pidx];
         return 0xFF000000u | (l << 16) | (l << 8) | l;
@@ -1041,10 +1076,11 @@ uint32_t argb_texel(GLenum format, GLenum type, const void* pixels, size_t pidx)
 
 size_t texel_src_bpp(GLenum format, GLenum type) {
     if (type == GL_UNSIGNED_SHORT_5_6_5 || type == GL_UNSIGNED_SHORT_4_4_4_4 || type == GL_UNSIGNED_SHORT_5_5_5_1) return 2u;
-    if (format == GL_ALPHA || format == GL_LUMINANCE || format == GL_INTENSITY) return 1u;
-    if (format == GL_LUMINANCE_ALPHA) return 2u;
-    if (format == GL_RGB || format == GL_BGR) return 3u;
-    return 4u;
+    const size_t comp = (type == GL_FLOAT) ? 4u : 1u;
+    if (format == GL_ALPHA || format == GL_LUMINANCE || format == GL_INTENSITY || format == GL_RED) return comp;
+    if (format == GL_LUMINANCE_ALPHA) return 2u * comp;
+    if (format == GL_RGB || format == GL_BGR) return 3u * comp;
+    return 4u * comp;
 }
 
 void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt,
@@ -2419,6 +2455,14 @@ void glTexParameteri(GLenum target, GLenum pname, GLint param) {
 
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
     glTexParameteri(target, pname, static_cast<GLint>(param));
+}
+
+void glTexParameteriv(GLenum target, GLenum pname, const GLint* params) {
+    if (params) glTexParameteri(target, pname, params[0]);
+}
+
+void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* params) {
+    if (params) glTexParameterf(target, pname, params[0]);
 }
 
 void glTexEnvi(GLenum target, GLenum pname, GLint param) {
@@ -3805,6 +3849,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glTexEnvi),
         GL_PROC(glTexImage2D),
         GL_PROC(glTexParameterf),
+        GL_PROC(glTexParameteriv),
+        GL_PROC(glTexParameterfv),
         GL_PROC(glTexParameteri),
         GL_PROC(glTexSubImage2D),
         GL_PROC(glTranslatef),

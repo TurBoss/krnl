@@ -1398,7 +1398,8 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, kCtxPaClClipCntl, (1u << 16) | (1u << 19));
     pm4_set_context_reg(emit, kCtxPaSuScModeCntl, 0u);
     pm4_set_context_reg(emit, kCtxPaClVteCntl, (1u << 8) | (1u << 9));
-    pm4_set_context_reg(emit, kCtxPaSuVtxCntl, (1u << 0));
+    // PIX_CENTER=1 (0.5), ROUND_MODE=2 (ROUND_TO_EVEN), QUANT_MODE=5 (1/256 subpixel precision)
+    pm4_set_context_reg(emit, kCtxPaSuVtxCntl, (1u << 0) | (2u << 1) | (5u << 3));
     pm4_set_context_reg(emit, kCtxPaScWindowOffset, 0u);
     pm4_set_context_reg(emit, kCtxPaScVportZmin0, f2u(0.0f));
     pm4_set_context_reg(emit, kCtxPaScVportZmax0, f2u(1.0f));

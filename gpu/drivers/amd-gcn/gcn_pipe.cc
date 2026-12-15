@@ -602,8 +602,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                        (map_blend_factor(bl.src_a) << 16) |
                        (map_blend_eq(bl.eq_a) << 21) |
                        (map_blend_factor(bl.dst_a) << 24) |
-                       (1u << 30) | // ENABLE
-                       (1u << 31);  // SEPARATE_ALPHA_BLEND
+                       (1u << 29) | // SEPARATE_ALPHA_BLEND
+                       (1u << 30);  // ENABLE
             }
             pm4_set_context_reg(emit, kCtxCbBlend0Control + i * 4u, bctl);
             if (fb_w == 0u) { fb_w = s.width; fb_h = s.height; }

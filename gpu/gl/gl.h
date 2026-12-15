@@ -509,6 +509,8 @@ void glDeleteTextures(GLsizei n, const GLuint* textures);
 void glBindTexture(GLenum target, GLuint texture);
 void glTexParameteri(GLenum target, GLenum pname, GLint param);
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param);
+void glTexParameteriv(GLenum target, GLenum pname, const GLint* params);
+void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* params);
 void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params);
 void glTexEnvi(GLenum target, GLenum pname, GLint param);
 void glTexEnvf(GLenum target, GLenum pname, GLfloat param);

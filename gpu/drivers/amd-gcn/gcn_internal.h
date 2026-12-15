@@ -349,8 +349,8 @@ constexpr uint32_t  kGcnBlendOneMinusDstCol     = 9u;
 constexpr uint32_t  kGcnBlendSrcAlphaSat        = 10u;
 constexpr uint32_t  kGcnBlendConstColor         = 13u;
 constexpr uint32_t  kGcnBlendOneMinusConstCol   = 14u;
-constexpr uint32_t  kGcnBlendConstAlpha         = 17u;
-constexpr uint32_t  kGcnBlendOneMinusConstA     = 18u;
+constexpr uint32_t  kGcnBlendConstAlpha         = 19u;
+constexpr uint32_t  kGcnBlendOneMinusConstA     = 20u;
 
 constexpr uint32_t  kGcnStencilKeep             = 0u;
 constexpr uint32_t  kGcnStencilZero             = 1u;
