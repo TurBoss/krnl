@@ -26,6 +26,7 @@ enum class DrmOp : uint32_t {
     kModeGetModes = 9, // Write DrmModeInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
     kPipeQuery    = 11, // Write PipeQueryResult of pipe query handle to client SHM (cs_shm_id, cs_shm_off); flags kPipeQueryWait
+    kBufRead      = 12, // Copy width bytes at offset x of BO handle to client SHM (cs_shm_id, cs_shm_off) after prior work
 };
 
 // Capability bits reported in DrmResp::caps
@@ -252,6 +253,9 @@ enum class GpuCmdOp : uint16_t {
                                   //  one active query per type; the query object is created on first use
     kPipeQueryEnd       = 0x021F, // [hdr, id]; the result follows with DrmOp::kPipeQuery
     kPipeQueryDestroy   = 0x0220, // [hdr, id] ends the query if active and releases it
+    kPipeCopyTexBuffer  = 0x0221, // [hdr, flags (kPipeCopy*), tex_handle, level, layer, x, y, w, h, layers, buf_handle,
+                                  //  buf_offset, row_bytes, layer_bytes] raw texels (4x4 blocks when compressed) between
+                                  //  a texture region and a buffer; layer = first array layer, cube face or 3D slice
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -388,6 +392,11 @@ struct PipeQueryResult {
     uint64_t value;
 };
 static_assert(sizeof(PipeQueryResult) == 16);
+// kPipeCopyTexBuffer flags: direction and the aspect of a packed depth/stencil texel (Z24S8: depth as 4 bytes with
+// the 24-bit value in the low bits, upper byte 0 when read and kept when written; stencil as 1 byte)
+constexpr uint32_t kPipeCopyToBuffer = 1u << 0;
+constexpr uint32_t kPipeCopyDepth    = 1u << 1;
+constexpr uint32_t kPipeCopyStencil  = 1u << 2;
 
 struct PipeStencil {
     uint32_t func, fail, zfail, zpass, ref, mask, writemask;

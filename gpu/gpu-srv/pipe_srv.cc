@@ -430,6 +430,90 @@ int32_t buf_copy(fb::FbDev* dev, uint32_t pid, uint32_t dh, uint32_t doff, uint3
     return 0;
 }
 
+// Raw texel copy between a texture region and a buffer (kPipeCopyTexBuffer).
+int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
+    auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + 4 * i); };
+    const uint32_t flags = arg(1), level = arg(3), layer = arg(4), x = arg(5), y = arg(6), w = arg(7), h = arg(8);
+    const uint32_t layers = arg(9), boff = arg(11), row_bytes = arg(12), layer_bytes = arg(13);
+    const bool to_buf = flags & abi::kPipeCopyToBuffer;
+    const uint32_t aspect = flags & (abi::kPipeCopyDepth | abi::kPipeCopyStencil);
+    BoView tv, bv;
+    if ((flags & ~7u) || aspect == (abi::kPipeCopyDepth | abi::kPipeCopyStencil) || !w || !h || !layers ||
+        !bo_view(dev, arg(2), pid, tv) || !bo_view(dev, arg(10), pid, bv))
+        return abi::kErrInval;
+    const bool typed = tv.tex.fmt != PipeFmt::kNone;
+    const PipeFmt fmt = typed ? tv.tex.fmt : legacy_fmt(tv);
+    if (fmt == PipeFmt::kNone) return abi::kErrInval;
+    const pipe::FmtInfo& fi = pipe::fmt_info(fmt);
+    uint32_t lw = tv.width, lh = tv.height, slices = 1;
+    if (typed) {
+        const pipe::Texture& t = tv.tex;
+        if (level >= t.levels) return abi::kErrInval;
+        lw = t.width >> level ? t.width >> level : 1, lh = t.height >> level ? t.height >> level : 1;
+        slices = t.target == abi::PipeTexTarget::k3D ? (t.depth >> level ? t.depth >> level : 1) : t.depth;
+    } else if (level) {
+        return abi::kErrInval;
+    }
+    const bool zs = fmt == PipeFmt::kZ24UnormS8Uint;
+    if ((aspect && fi.kind != pipe::kDepth) || (aspect == abi::kPipeCopyStencil && !zs)) return abi::kErrInval;
+    const uint32_t bw = fi.compressed ? 4 : 1;
+    if (uint64_t{x} + w > lw || uint64_t{y} + h > lh || uint64_t{layer} + layers > slices || x % bw || y % bw ||
+        (w % bw && x + w != lw) || (h % bw && y + h != lh))
+        return abi::kErrInval;
+    const uint32_t tb = aspect == abi::kPipeCopyStencil ? 1u : fi.bytes;
+    const uint64_t row = uint64_t{(w + bw - 1) / bw} * tb, rows = (h + bw - 1) / bw;
+    if (row_bytes < row || (layers > 1 && layer_bytes < row_bytes * rows)) return abi::kErrInval;
+    const uint64_t span = uint64_t{layers - 1} * layer_bytes + (rows - 1) * row_bytes + row;
+    if (boff > bv.size || span > bv.size - boff) return abi::kErrInval;
+    const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
+    if (hw_mode(dev) && dev->pipe_tex_size && typed) {
+        // driver layout: only whole texels uploaded through the driver
+        if (to_buf || aspect || !dev->pipe_tex_write || !tv.in_vram) return abi::kErrNotImpl;
+        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        Vec<uint8_t> packed;
+        if (!packed.resize(row * rows)) return abi::kErrNoMem;
+        pipe::Texture tt = tv.tex;
+        tt.mem = {tv.vram, tv.size};
+        for (uint32_t l = 0; l < layers; ++l) {
+            for (uint64_t r = 0; r < rows; ++r)
+                for (uint64_t i = 0; i < row; ++i) packed[r * row + i] = bv.cpu[boff + l * uint64_t{layer_bytes} + r * row_bytes + i];
+            if (!dev->pipe_tex_write(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
+        }
+        return 0;
+    }
+    if ((tv.in_vram || bv.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    for (uint32_t l = 0; l < layers; ++l) {
+        const uint64_t tbase = typed ? pipe::linear_offset(tv.tex, level, layer + l) : 0;
+        if (tbase + (uint64_t{y / bw} + rows - 1) * pitch + uint64_t{x / bw} * fi.bytes + uint64_t{(w + bw - 1) / bw} * fi.bytes > tv.size)
+            return abi::kErrInval;
+        for (uint64_t r = 0; r < rows; ++r) {
+            volatile uint8_t* tp = tv.cpu + tbase + (y / bw + r) * pitch + uint64_t{x / bw} * fi.bytes;
+            volatile uint8_t* bp = bv.cpu + boff + l * uint64_t{layer_bytes} + r * row_bytes;
+            if (!aspect || !zs) {
+                for (uint64_t i = 0; i < row; ++i) {
+                    if (to_buf) bp[i] = tp[i];
+                    else tp[i] = bp[i];
+                }
+                continue;
+            }
+            for (uint32_t i = 0; i < w; ++i) {
+                volatile uint8_t* t = tp + i * 4u;
+                if (aspect == abi::kPipeCopyStencil) {
+                    if (to_buf) bp[i] = t[3];
+                    else t[3] = bp[i];
+                } else {
+                    for (uint32_t k = 0; k < 3; ++k) {
+                        if (to_buf) bp[i * 4u + k] = t[k];
+                        else t[k] = bp[i * 4u + k];
+                    }
+                    if (to_buf) bp[i * 4u + 3] = 0;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 // Rect inside the surface, computed without wrap.
 bool rect_in(const pipe::Rect& r, const pipe::Surface& s) {
     return r.w && r.h && uint64_t{r.x} + r.w <= s.width && uint64_t{r.y} + r.h <= s.height;
@@ -888,6 +972,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeQueryBegin: return need(4) ? query_begin(dev, pc, arg(1), arg(2), arg(3)) : abi::kErrInval;
     case GpuCmdOp::kPipeQueryEnd: return need(2) ? query_end(dev, pc, arg(1)) : abi::kErrInval;
     case GpuCmdOp::kPipeQueryDestroy: return need(2) ? query_destroy(dev, pc, arg(1)) : abi::kErrInval;
+    case GpuCmdOp::kPipeCopyTexBuffer: return need(14) ? tex_copy_buffer(dev, pid, cmd) : abi::kErrInval;
     default: return abi::kErrInval;
     }
 }
