@@ -20,7 +20,7 @@ this driver departs from nouveau; check it on the hardware.
 | `init.cc`: VBIOS init-script interpreter, `devinit_post` | `vm.cc`: VRAM size, BAR VM, channel VM |
 | `pll.cc`: nv04 single/two-stage MNP, gt215 fractional-N, `ChipOps::pll_prog` | `fifo.cc`: PFIFO, runlist, channel, RAMHT, IB, fences |
 | `ddc.cc`: NV50 GPIO/I2C pads on the generic bit-bang I2C core | `gr.cc`, `grctx.cc`: PGRAPH init, ctxnv50 port |
-| `disp.cc`: EVO core/cursor channels, supervisor, modeset, flips, cursor; `DispClass` table | `accel.cc`: 2D class 0x502d fill/blit; `accel3d.cc`, `accel.h`: 3D class, colour/zeta copies, fixed-function hooks; `cg/`: G80 code generator; `pipe.cc`: programmable tier (not implemented) |
+| `disp.cc`: EVO core/cursor channels, supervisor, modeset, flips, cursor; `DispClass` table | `accel.cc`: 2D class 0x502d fill/blit; `accel3d.cc`, `accel.h`: 3D class, colour/zeta copies, fixed-function hooks; `cg/`: G80 code generator; `pipe.cc`: programmable `gpu::pipe` tier |
 
 Architecture differences go through the `ChipOps` table (BAR flush register, PLL map, I2C pad
 switching, PLL programming, init-script MMIO quirks) and the `DispClass` table; there are no `#ifdef`s.
@@ -138,8 +138,10 @@ by `cg/`. Depth draws render into block-linear colour and zeta copies that are w
 surfaces at the end of each command buffer, before 2D operations and flips, and before any draw falls back to
 software. The device reports `hw_depth24`, so libGL allocates Z24S8 depth buffers.
 
-Not implemented: the programmable `gpu::pipe` tier (`pipe.cc` is a stub, GLSL runs in software), M2MF
-(object bound, unused), interrupts (everything is polled), channel recovery after an error (the channel is
+The programmable `gpu::pipe` tier (`pipe.cc`, `docs/nv-tesla-3d.md` §12) runs GLSL and Vulkan draws on the
+3D class with programs from `cg/`; state outside its tier runs in software per draw.
+
+Not implemented: M2MF (object bound, unused), interrupts (everything is polled), channel recovery after an error (the channel is
 abandoned).
 
 ## 7. Host test
@@ -189,7 +191,11 @@ the clock resolution).
 **Quake, 2026-12-15:** TyrQuake GL (`tyr-glquake -nosound -mem 48 +timedemo demo1`) at 1920x1200 on the same
 machine: about 7 fps at the start, 30.9 fps after the warp copies, 52.3 fps after clean colour copies and
 resolving only the displayed surface, 109.0 fps with block-linear scanout (`+vid_vsync 0 +vid_restart`) and
-59.7 fps with the default vsync. The steps and what each one removed are in BUGS.md.
+59.7 fps with the default vsync. The steps and what each one removed are in BUGS.md. With the programmable
+tier enabled: 105.9 fps (libGL mirrors texture uploads for GLSL, written through BAR1).
+
+**Programmable tier, 2026-12-15:** `glsuite` 54 of 65 (the 11 failures are fixed-function cases that fail on
+main too), `vksuite` 22 of 22, `gldemo --once` and `vkdemo --once` draw their GLSL/SPIR-V programs on the GPU.
 
 | Step | Result |
 |---|---|
@@ -203,7 +209,7 @@ resolving only the displayed surface, 109.0 fps with block-linear scanout (`+vid
 | 9-10 PFIFO, PGRAPH | verified (2D channel up) |
 | 11 2D | fill verified by readback; scroll and GEM blit pass `fbtest`; notifier not used; SIFC mono expansion verified (probe check passes, `fbtest` term rendering OK) |
 | 12 error paths | not exercised |
-| 13 3D | verified: init, clears, Gouraud/textured fixed-function draws with depth (gldemo, glgears) |
+| 13 3D | verified: init, clears, Gouraud/textured fixed-function draws with depth (gldemo, glgears); GLSL/SPIR-V pipe draws (glsuite, vksuite) |
 
 The original order of the bring-up:
 

@@ -269,6 +269,41 @@ Part S below.
 - BLEND_INDEPENDENT 0x12e4 raises ILLEGAL_METHOD on G86 (MEASURED); it is sent only on GT215+ as Mesa does
   (nv50_state.c:125-128), although rnndb lists it for all classes.
 
+## 12. Programmable tier (`pipe.cc`)
+
+`gpu::pipe` draws use the gpu-srv linear layouts (no `pipe_tex_size`), so any draw `pipe_draw_supported`
+refuses runs in software on the same BOs. Hardware tier, checked per draw:
+- One B8G8R8A8/R8G8B8A8 pitch colour target and/or a Z24S8 depth BO; depth draws go through the colour and
+  zeta copies of §11 (`csurf_acquire`/`zeta_acquire`), colour-only draws onto a current copy or the pitch BO.
+- 2D/RECT textures sampled at one level (base level, no mip filter reaching further), uncompressed, no depth
+  compare, pitch a multiple of 64 bytes and the level 256-byte aligned (Mesa
+  nv50_miptree_init_layout_linear). Pitch TICs use entries [1024, 2048), cached per stage and unit.
+- Constant buffers from CPU memory, up to 16 KiB per slot: IR binding b is c[b+1], c[0] holds the driver aux
+  words (`nv::g80::aux_words`). Uploads go through CB_ADDR/CB_DATA, only for words that changed.
+- Vertex formats `nv::g80::vtx_code` encodes, stride up to 0xfff; array L feeds attribute L; constant
+  attributes through VTX_ATTR_4F (0x500).
+- Indexed draws read 1/2/4-byte indices from the buffer: a long non-incrementing header (`0x00030000 |
+  subc << 13 | mthd`, count word) ends the push segment and an IB entry points at the index data
+  (Mesa nv50_draw_elements, `push_data`). Tesla IB entries have no NO_PREFETCH flag: G86 reads bit 31 as
+  length bit 21 (MEASURED: a DMA_PUSHER INVALID_CMD with DMA_PUT 0x800000 past the data). U16/U8 start
+  offsets go into VB_ELEMENT_U16/U8_SETUP.
+- Viewport: VIEWPORT_HORIZ is the target size; the scissor (or the target) intersected with the viewport
+  clips, clamped to 8192 (nv50_validate_scissor). MEASURED: 0xffff in SCISSOR_HORIZ is a DATA_ERROR.
+- Clears use CLEAR_BUFFERS over a VIEWPORT_HORIZ clear rectangle.
+
+`pipe_write` writes through BAR1 when no queued pipe draw reads the range, no SIFC write to it is pending and
+no active copy covers it; otherwise SIFC R8 (Mesa nv50_sifc_linear_u8) orders it after the queued work.
+MEASURED: with SIFC only, libGL's per-upload GLSL texture mirror moved 113 MB through the push buffer during
+a Quake timedemo (83.5 fps against 108.9 fps); with the BAR1 path 105.9 fps. Fixed-function draws are not
+tracked as readers: they read their own texture BOs, not pipe BOs.
+`pipe_leave` restores the fixed-function defaults before an accel3d draw follows pipe work.
+
+MEASURED on the G86: `glsuite` 54/65 (main: 48/64; the 11 remaining failures are fixed-function texture
+and clip cases that fail on main too), `vksuite` 22/22 (main: 5/22), gldemo, vkdemo and `glgears --verify`
+without errors. UNVERIFIED: multiple render targets, point sprites, mip-mapped and non-2D textures, 16-bit
+render targets and Z16 stay in software; GPU writes by fixed-function draws into pipe BOs are not ordered
+against BAR1 writes.
+
 # Part S: shaders (G80 / Tesla sm_1x code generator)
 
 Implementation: `gpu/drivers/nv-tesla/cg/` (namespace `fb::nvt`, internals `fb::nvt::cg`, encoders `fb::nvt::g80`):

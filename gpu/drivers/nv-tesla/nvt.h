@@ -114,6 +114,10 @@ uint32_t ramht_hash(uint32_t handle, uint32_t chid);
 volatile uint32_t* push_reserve(Device& d, uint32_t words);
 void push_commit(Device& d, volatile uint32_t* end);
 void push_kick(Device& d);
+// Method data read from memory at `va` (nouveau_pushbuf_data): kicks the push buffer, whose last header expects
+// the words, then adds an IB entry for them. The data must be final: wait for its writers first.
+inline constexpr uint32_t kIbMaxWords = 1u << 21;
+bool push_data(Device& d, uint64_t va, uint32_t words);
 uint32_t fence_emit(Device& d);
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 [[nodiscard]] bool fence_done(Device& d, uint32_t seq);

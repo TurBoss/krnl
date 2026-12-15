@@ -508,6 +508,16 @@ GPU memory corruption equals physical memory access.
   through the float warp path (clip-space Sutherland-Hodgman) instead of per-triangle software draws with a
   sync each. libc `fread` buffers 4K to 64K per stream; unbuffered small reads over NFS took 25-50 ms each.
   Pipe BOs stay in system memory for drivers without `pipe_draw`, so pipe texture writes need no GPU sync.
+- nv-tesla fixed-function textures (`accel3d.cc` `tex_bind`/`tex_entry`): the pitch TIC uses width * bpp
+  as pitch without the 64-byte alignment the sampler needs, so narrow textures (8x8 BGRA, 16-wide 16-bit)
+  sample wrong texels. `glsuite` `tex_narrow_8x8`, `tex_rgb565`, `tex_rgba4_blend`, `tex_wrap_*`,
+  `tex_filter_linear` fail on main and with the pipe tier; `clip_right_wall_*` and `clip_mtex_decal_*` also
+  fail on both. Open.
+- `tmp/gl-glsl-test` builds again (GlBuffer/GlTexture tables are DynArrays, `texel_src_bpp` moved to
+  gl_ctx.cc) but 27 of 90 checks fail identically with main's `pipe_srv.cc`: nothing reaches the
+  framebuffer BO the harness reads. Open (harness drift).
+- gpu-srv: in hardware mode a failed `pipe_clear` or `pipe_blit` (or a missing `pipe_blit`) now runs in
+  software when the driver keeps linear layouts (`sw_fallback`), as draws already did.
 - NFS round trips on TWO take 25-50 ms each: nfs-srv yields and then sleeps 2 ms with timer-tick
   granularity, and net-srv falls back to 10-20 ms waits because the onboard NIC raises few IRQ wakeups. Open.
 - `scripts/test.sh` fails on main as well (checked 2026-12-15): x86 `ls` multi-file output, ppc `fb_gfx`
@@ -522,7 +532,8 @@ GPU memory corruption equals physical memory access.
   command buffer end (zeta stays resident until a software path or 2D work needs the BO). The flip waits
   for the frame's fence on the CPU (no GPU-ordered flip). The block-linear picture is not yet confirmed on
   the monitor. Z16 depth BOs that clients create stay in software; M2MF copies took a VM fault and are
-  unused; the programmable tier is software only. Code generator items marked UNVERIFIED in
+  unused. The programmable tier (2026-12-15, `docs/nv-tesla-3d.md` §12) covers one colour target, Z24S8 and
+  single-level 64-byte-pitch 2D textures; everything else runs in software per draw. Code generator items marked UNVERIFIED in
   `docs/nv-tesla-3d.md` Part S (exit/join flags, quadop operand order, min/max NaN) have only the
   fixed-function programs as hardware coverage.
 

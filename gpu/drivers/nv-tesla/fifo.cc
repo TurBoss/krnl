@@ -185,26 +185,54 @@ void push_commit(Device& d, volatile uint32_t* end) {
     c.push_put = static_cast<uint32_t>((reinterpret_cast<volatile uint8_t*>(end) - d.bar1 - c.push.vram) / 4);
 }
 
-// nvif_chan506f_gpfifo_push/kick: IB entry {address, upper | words << 10}, then GP_PUT in USERD.
-void push_kick(Device& d) {
+namespace {
+
+// IB entry {address, upper | words << 10}. Tesla has no NO_PREFETCH flag (Fermi bit 31): G86 reads bit 31
+// as length bit 21.
+bool ib_entry(Device& d, uint64_t va, uint32_t len) {
     Chan& c = d.chan;
     const Mmio& m = d.mmio;
-    if (c.push_put == c.push_start) return;
     const uint32_t next = (c.gp_put + 1) & (c.gp_entries - 1);
     if (!m.wait(2000 * kMsec, [&] { return m.rd(userd(d, kUserdGpGet)) != next; })) {
         d.fail("fifo: gpfifo full timeout");
-        return;
+        return false;
     }
-    const uint64_t va = c.push.va() + c.push_start * 4ull;
-    const uint32_t len = c.push_put - c.push_start;
     d.vwr32(c.gpfifo.vram + c.gp_put * 8ull, static_cast<uint32_t>(va));
-    d.vwr32(c.gpfifo.vram + c.gp_put * 8ull + 4, static_cast<uint32_t>(va >> 32 & 0xff) | len << 10);
+    d.vwr32(c.gpfifo.vram + c.gp_put * 8ull + 4,
+            static_cast<uint32_t>(va >> 32 & 0xff) | len << 10);
+    c.gp_put = next;
+    return true;
+}
+
+void gp_put(Device& d) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     d.bar_flush();
-    c.gp_put = next;
+    d.mmio.wr(userd(d, kUserdGpPut), d.chan.gp_put);
+}
+
+} // namespace
+
+// The push buffer since the last kick as one IB entry, then GP_PUT in USERD (nvif_chan506f_gpfifo_kick).
+void push_kick(Device& d) {
+    Chan& c = d.chan;
+    if (c.push_put == c.push_start) return;
+    if (!ib_entry(d, c.push.va() + c.push_start * 4ull, c.push_put - c.push_start)) return;
     c.push_start = c.push_put;
     c.seq_kicked = c.seq;
-    m.wr(userd(d, kUserdGpPut), c.gp_put);
+    gp_put(d);
+}
+
+bool push_data(Device& d, uint64_t va, uint32_t words) {
+    if (d.chan.lost || !words || words >= kIbMaxWords) return false;
+    Chan& c = d.chan;
+    if (c.push_put != c.push_start) {
+        if (!ib_entry(d, c.push.va() + c.push_start * 4ull, c.push_put - c.push_start)) return false;
+        c.push_start = c.push_put;
+        c.seq_kicked = c.seq;
+    }
+    if (!ib_entry(d, va, words)) return false;
+    gp_put(d);
+    return true;
 }
 
 // A fence landing in the reserved tail drains the ring and restarts it at the beginning.
@@ -251,7 +279,14 @@ void fifo_poll_errors(Device& d) {
     const uint32_t stat = m.rd(0x002100) & m.rd(0x002140);
     if (!stat) return;
     if (stat & 0x00000001) d.fail("fifo: cache error (method rejected)");
-    else if (stat & 0x00001000) d.fail("fifo: dma pusher error");
+    else if (stat & 0x00001000) {
+        d.fail("fifo: dma pusher error");
+        // NV50 DMA_PUSHER state as nv04_fifo_intr_dma_pusher reports it
+        d.log("fifo: dma get ", uint64_t{m.rd(0x003328)} << 32 | m.rd(0x003244), " put ",
+              uint64_t{m.rd(0x003320)} << 32 | m.rd(0x003240));
+        d.log("fifo: ib get ", m.rd(0x003334), " put ", m.rd(0x003330));
+        d.log("fifo: state ", m.rd(0x003228), " push ", m.rd(0x003220));
+    }
     else if (stat & 0x00100000) d.fail("fifo: semaphore error");
     else if (stat & ~0x40000010u) d.fail("fifo: error interrupt");
     m.wr(0x002100, stat);

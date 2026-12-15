@@ -110,6 +110,61 @@ struct CSurf {
     bool clean = false; // the copy equals the pitch surface and is reused without a load
 };
 
+inline constexpr uint32_t kFmtBgra8 = 0xcf; // G80_SURFACE_FORMAT_A8R8G8B8
+inline constexpr uint32_t kZetaZ24S8 = 0x16;              // G80_ZETA_FORMAT_Z24_S8_UNORM: Z in bits 23:0
+inline constexpr uint32_t kRtControl1 = 0x0fac6881;        // RT_CONTROL: map i -> i (076543210 << 4), 1 target
+inline constexpr uint32_t kAttrFloat4 = 0x7e080000, kAttrFloat3 = 0x7e100000, kAttrFloat2 = 0x7e200000;
+inline constexpr uint32_t kAttrUnorm4Bgra = 0xa4500000; // UNORM 8_8_8_8 with B/R swap
+inline constexpr uint32_t kAttrConst = 0x7e080010;      // FLOAT 32_32_32_32 CONST (unused attribute)
+
+// 3D methods (nv50_3d.xml.h)
+enum : uint32_t {
+    mObject = 0x0000, mSerialize = 0x0110, mDmaNotify = 0x0180, mDmaZeta = 0x0184, mDmaColor = 0x01c0,
+    mRtAddress = 0x0200, mVtxFetch = 0x0900, mVpScale = 0x0a00, mVpHoriz = 0x0c00, mDepthRange = 0x0c08,
+    mClipRect = 0x0d00, mVbFirst = 0x0d74, mClearColor = 0x0d80, mClearDepth = 0x0d90, mStackAddress = 0x0d94,
+    mClearStencil = 0x0da0, mPolyModeFront = 0x0dac, mPolySmooth = 0x0db4, mPolyOffsetPoint = 0x0dc0,
+    mWatchdog = 0x0de4, mPrimRestartDa = 0x0de8, mWindowOffset = 0x0df8, mScissorEnable = 0x0e00,
+    mCbAddr = 0x0f00, mCbData = 0x0f04, mGpAddress = 0x0f70, mVpAddress = 0x0f7c, mRunout = 0x0f84,
+    mColorMaskCommon = 0x0f90, mFpAddress = 0x0fa4, mUnk0fdc = 0x0fdc, mZetaAddress = 0x0fe0,
+    mScreenScissor = 0x0ff4, mVtxPerInstance = 0x1000, mVtxLimit = 0x1080, mVertexIdBase = 0x1118,
+    mRtControl = 0x121c, mRtArrayMode = 0x1224, mZetaHoriz = 0x1228, mLinkedTsc = 0x1234, mRtHoriz = 0x1240,
+    mCbDefAddress = 0x1280, mFpResultCount = 0x1298, mDepthTest = 0x12cc, mShadeModel = 0x12d4,
+    mLocalAddress = 0x12d8, mBlendIndependent = 0x12e4, mDepthWrite = 0x12e8, mAlphaTest = 0x12ec,
+    mDepthFunc = 0x130c, mAlphaRef = 0x1310, mTscFlush = 0x1330, mTicFlush = 0x1334, mTexCacheCtl = 0x1338,
+    mBlendSeparateAlpha = 0x133c, mBlendEquationRgb = 0x1340, mBlendFuncDstAlpha = 0x1358, mBlendEnable = 0x1360,
+    mStencilEnable = 0x1380, mStencilFrontRef = 0x1394, mFragColorClamp = 0x13a8, mScreenYControl = 0x13ac,
+    mLineWidth = 0x13b0, mTexLimits = 0x13b4, mLanes = 0x1400, mVpStartId = 0x140c, mFpStartId = 0x1414,
+    mVtxArrayFlush = 0x142c, mVbElementBase = 0x1434, mClearFlags = 0x143c, mCodeCbFlush = 0x1440,
+    mBindTsc = 0x1444, mBindTic = 0x1448, mClipDistanceEnable = 0x1510, mPointSize = 0x1518,
+    mPointSprite = 0x1520, mCsaa = 0x15b4, mMsEnable = 0x1534, mZetaEnable = 0x1538, mMsCtrl = 0x153c,
+    mNoPerspective = 0x1540, mCondMode = 0x1558, mTscAddress = 0x155c, mLineSmooth = 0x1570,
+    mTicAddress = 0x1574, mZcullRegion = 0x1590, mStencilTwoSide = 0x1594, mMsMode = 0x15d0,
+    mVertexBegin = 0x15dc, mVertexEnd = 0x15e0, mEdgeFlag = 0x15e4, mPrimRestart = 0x1644,
+    mBuiltinAttrEn = 0x164c, mVpAttrEn = 0x1650, mPointSmooth = 0x1658, mPointRasterRules = 0x165c,
+    mLineStipple = 0x166c, mProvokingLast = 0x1684, mTwoSide = 0x1688, mPolyStipple = 0x168c,
+    mSetProgramCb = 0x1694, mVpResultMapSize = 0x16ac, mVpRegAllocTemp = 0x16b0, mVpRegAllocResult = 0x16b8,
+    mVpResultMap = 0x16bc, mGpEnable = 0x1798, mRasterizeEnable = 0x17b4, mStrmoutEnable = 0x17b8,
+    mGpViewportIdEnable = 0x1900, mSemanticPrimId = 0x1914, mCullEnable = 0x1918, mPixelCenterInteger = 0x1924,
+    mViewportTransform = 0x192c, mViewVolumeClip = 0x193c, mClipRectsEn = 0x194c, mClipRectsMode = 0x1950,
+    mClipIdEnable = 0x197c, mFpInterpolant = 0x1988, mFpRegAllocTemp = 0x198c, mRegMode = 0x19a0,
+    mFpControl = 0x19a8, mDepthBounds = 0x19bc, mUnk19c0 = 0x19c0, mLogicOp = 0x19c4, mZetaComp = 0x19cc,
+    mClearBuffers = 0x19d0, mRtComp = 0x19e0, mColorMask = 0x1a00, mVtxAttrib = 0x1ac0,
+    mFpCtrl196c = 0x196c, mSemanticViewport = 0x0fd4, mLayer = 0x15cc, mDepthClipNegZ = 0x0d7c,
+    mVtxAttr4f = 0x0500, mStencilBackRef = 0x0f54, mBlendColor = 0x131c, mPolyOffsetFactor = 0x156c,
+    mPolyOffsetUnits = 0x15bc, mPolyOffsetClamp = 0x187c, mVbElementU8Setup = 0x1300, mVbElementU8 = 0x1304,
+    mVbInstanceBase = 0x1438, mVbElementU32 = 0x15e8, mVbElementU16Setup = 0x15ec, mVbElementU16 = 0x15f0,
+};
+// 2D methods (nv50_2d.xml.h)
+inline constexpr uint32_t k2dDstFormat = 0x0200, k2dSifcBitmap = 0x0800, k2dSifcWidth = 0x0838, k2dSifcData = 0x0860;
+inline constexpr uint32_t kSifcChunk = 1792;
+// M2MF methods (nv_m2mf.xml.h)
+inline constexpr uint32_t kM2mfDmaNotify = 0x0180;
+
+inline constexpr uint32_t kStageVp = 0, kStageFp = 2; // Mesa NV50_SHADER_STAGE_* numbering for BIND_TIC/TSC, CB indices
+inline constexpr uint32_t kProgVp = 0x00, kProgFp = 0x30;  // SET_PROGRAM_CB program field
+
+inline constexpr uint32_t cb_index(uint32_t stage, uint32_t slot) { return stage * kCbSlots + slot; }
+
 struct PipeCtx;
 
 struct Accel {
@@ -173,6 +228,13 @@ void emit_program(Pb& pb, const Prog& pr);
 inline constexpr uint32_t kProgramWords = 16;
 void zeta_bind(Pb& pb, const ZSurf* z);
 inline constexpr uint32_t kZetaWords = 12;
+// Colour copy of a pitch target / zeta copy of a Z24S8 BO, made current (`fill`: overwritten completely by the caller).
+CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px);
+CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill);
+ZSurf* zeta_find(Accel& a, uint64_t key);
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill);
+// The pitch range is about to change behind the colour copies (CPU access, 2D engine).
+void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 
 // pipe.cc
 bool pipe_init(Device& d);
