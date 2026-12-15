@@ -681,6 +681,8 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_SAMPLER_CUBE                       0x8B60
 #define GL_SAMPLER_1D_SHADOW                  0x8B61
 #define GL_SAMPLER_2D_SHADOW                  0x8B62
+#define GL_SAMPLER_2D_RECT                    0x8B63
+#define GL_SAMPLER_2D_RECT_SHADOW             0x8B64
 #define GL_FLOAT_MAT2x3                       0x8B65
 #define GL_FLOAT_MAT2x4                       0x8B66
 #define GL_FLOAT_MAT3x2                       0x8B67
@@ -1365,6 +1367,15 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_TEXTURE_CUBE_MAP_NEGATIVE_Z          0x851Au
 #define GL_PROXY_TEXTURE_CUBE_MAP               0x851Bu
 #define GL_MAX_CUBE_MAP_TEXTURE_SIZE            0x851Cu
+// ARB_texture_rectangle
+#define GL_TEXTURE_RECTANGLE                    0x84F5u
+#define GL_TEXTURE_BINDING_RECTANGLE            0x84F6u
+#define GL_PROXY_TEXTURE_RECTANGLE              0x84F7u
+#define GL_MAX_RECTANGLE_TEXTURE_SIZE           0x84F8u
+#define GL_TEXTURE_RECTANGLE_ARB                GL_TEXTURE_RECTANGLE
+#define GL_TEXTURE_BINDING_RECTANGLE_ARB        GL_TEXTURE_BINDING_RECTANGLE
+#define GL_PROXY_TEXTURE_RECTANGLE_ARB          GL_PROXY_TEXTURE_RECTANGLE
+#define GL_MAX_RECTANGLE_TEXTURE_SIZE_ARB       GL_MAX_RECTANGLE_TEXTURE_SIZE
 #define GL_COMPRESSED_RGB                       0x84EDu
 #define GL_COMPRESSED_RGBA                      0x84EEu
 #define GL_TEXTURE_COMPRESSION_HINT             0x84EFu

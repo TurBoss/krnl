@@ -103,19 +103,21 @@ struct GlQuery {
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
-enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtCount };
+enum : uint8_t { kTgt1D, kTgt2D, kTgt3D, kTgtCube, kTgtRect, kTgtCount };
 inline uint32_t tex_tgt(GLenum target) {
     return target == GL_TEXTURE_1D ? kTgt1D : target == GL_TEXTURE_2D ? kTgt2D : target == GL_TEXTURE_3D ? kTgt3D
-         : target == GL_TEXTURE_CUBE_MAP ? kTgtCube : kTgtCount;
+         : target == GL_TEXTURE_CUBE_MAP ? kTgtCube : target == GL_TEXTURE_RECTANGLE ? kTgtRect : kTgtCount;
 }
 inline GLenum tgt_enum(uint32_t k) {
-    constexpr GLenum e[kTgtCount] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP};
+    constexpr GLenum e[kTgtCount] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
+                                     GL_TEXTURE_RECTANGLE};
     return e[k];
 }
 
 inline uint32_t proxy_tgt(GLenum target) {
     return target == GL_PROXY_TEXTURE_1D ? kTgt1D : target == GL_PROXY_TEXTURE_2D ? kTgt2D
-         : target == GL_PROXY_TEXTURE_3D ? kTgt3D : target == GL_PROXY_TEXTURE_CUBE_MAP ? kTgtCube : kTgtCount;
+         : target == GL_PROXY_TEXTURE_3D ? kTgt3D : target == GL_PROXY_TEXTURE_CUBE_MAP ? kTgtCube
+         : target == GL_PROXY_TEXTURE_RECTANGLE ? kTgtRect : kTgtCount;
 }
 
 // Cube map face 0..5 of a GL_TEXTURE_CUBE_MAP_POSITIVE_X.. image target, 6 for other enums
@@ -124,6 +126,13 @@ inline uint32_t cube_face(GLenum target) {
     const uint32_t f = target - GL_TEXTURE_CUBE_MAP_POSITIVE_X;
     return f < kCubeFaces ? f : kCubeFaces;
 }
+// Pipe-only 2D image targets: the target index and cube face of a cube face or rectangle target
+inline bool pipe2d_target(GLenum target, uint32_t& k, uint32_t& face) {
+    face = cube_face(target);
+    k = face < kCubeFaces ? kTgtCube : target == GL_TEXTURE_RECTANGLE ? kTgtRect : kTgtCount;
+    return k != kTgtCount;
+}
+
 
 // Last image specified on a proxy target, all zero when it did not fit (GL 2.1 section 3.8.1)
 struct GlProxy {
@@ -583,6 +592,11 @@ inline void tex_mark_defined(GlTexture& t, uint32_t face, uint32_t level) {
     if (face < kCubeFaces) t.face_defined[face] |= 1u << level;
     cube_update(t);
 }
+// First binding fixes the target; rectangle textures start clamped and unfiltered by mipmaps (ARB_texture_rectangle)
+inline void tex_set_target(GlTexture& t, GLenum target) {
+    t.target = target;
+    if (target == GL_TEXTURE_RECTANGLE) t.wrap_s = t.wrap_t = t.wrap_r = GL_CLAMP_TO_EDGE, t.min_filter = GL_LINEAR;
+}
 inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
     if (id == 0u) return nullptr;
     if (id >= kDefTex) {
@@ -590,7 +604,7 @@ inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
         GlTexture& t = g.def_tex[id - kDefTex];
         if (!t.allocated) {
             init_tex(t);
-            t.target = tgt_enum(id - kDefTex);
+            tex_set_target(t, tgt_enum(id - kDefTex));
         }
         return &t;
     }

@@ -1112,7 +1112,8 @@ uint32_t swizzle(const GlTexture& t) {
 // Pipe target of a texture object's typed copy
 abi::PipeTexTarget pipe_target(GLenum target) {
     return target == GL_TEXTURE_1D ? abi::PipeTexTarget::k1D : target == GL_TEXTURE_3D ? abi::PipeTexTarget::k3D
-         : target == GL_TEXTURE_CUBE_MAP ? abi::PipeTexTarget::kCube : abi::PipeTexTarget::k2D;
+         : target == GL_TEXTURE_CUBE_MAP ? abi::PipeTexTarget::kCube
+         : target == GL_TEXTURE_RECTANGLE ? abi::PipeTexTarget::kRect : abi::PipeTexTarget::k2D;
 }
 
 // GL texture target a sampler type reads (GL 2.1 section 2.15.4), kTgtCount for targets GL does not offer
@@ -1123,6 +1124,7 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t) {
     case T::k2D: case T::kShadow2D: return kTgt2D;
     case T::k3D: return kTgt3D;
     case T::kCube: case T::kShadowCube: return kTgtCube;
+    case T::kRect: return kTgtRect;
     default: return kTgtCount;
     }
 }
@@ -1695,8 +1697,8 @@ uint32_t ff_fog_code(const GlContext& g) {
 // incomplete texture
 uint32_t ff_tex_target(const GlContext& g, uint32_t unit) {
     const GlTexUnit& tu = g.tex_units[unit];
-    const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgt3D] ? kTgt3D : tu.tex_en[kTgt2D] ? kTgt2D
-                     : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
+    const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt3D] ? kTgt3D
+                     : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
     const GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
     return t && t->pipe_handle != 0u && (t->pipe_defined & 1u) != 0u ? k : kTgtCount;
 }
@@ -1972,7 +1974,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     sb_add(vs, "}\n");
 
     // --- Fragment shader ---
-    static const char* const kDim[] = {"1D", "2D", "3D", "Cube"};
+    static const char* const kDim[] = {"1D", "2D", "3D", "Cube", "2DRect"};
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         if (!fk.unit[u].mode) continue;
         sb_add(fs, "uniform sampler"), sb_add(fs, kDim[fk.unit[u].target]), sb_add(fs, " ff_tex");
@@ -2053,7 +2055,8 @@ ProgObj* ff_resolve_program() {
                 BuiltinRef b{i, 0, 0};
                 if (parse_builtin(un, b.kind, b.index)) p->builtins.push(b);
             } else if ((u.type == sl::GlType::kSampler1D || u.type == sl::GlType::kSampler2D ||
-                        u.type == sl::GlType::kSampler3D || u.type == sl::GlType::kSamplerCube) &&
+                        u.type == sl::GlType::kSampler3D || u.type == sl::GlType::kSamplerCube ||
+                        u.type == sl::GlType::kSampler2DRect) &&
                        u.sampler < p->units.size()) {
                 p->units[u.sampler] = un[0] == 'f' && un[6] >= '0' && un[6] <= '9' ? static_cast<uint32_t>(un[6] - '0') : 0u;
             } else if (u.offset != sl::kNoSlot && str_eq(un, cstr_len(un), "ff_alpha_ref")) {
@@ -2326,7 +2329,8 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         }
         if (face < kCubeFaces) tex_image_drop(t.serial, 0u, face);
         uint32_t levels = 1;
-        while ((w >> levels) || (h >> levels) || (is3d && (dd >> levels))) ++levels;
+        const bool mips = t.target != GL_TEXTURE_RECTANGLE;
+        while (mips && ((w >> levels) || (h >> levels) || (is3d && (dd >> levels)))) ++levels;
         const uint32_t max_tex = g.pipe_caps.max_tex_size;
         if (max_tex && (w > max_tex || h > max_tex || dd > max_tex)) return;
         if (!t.pipe_handle || t.pipe_w != w || t.pipe_h != h || t.pipe_d != dd || t.pipe_fmt != fmt) {
