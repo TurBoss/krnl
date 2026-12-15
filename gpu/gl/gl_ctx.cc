@@ -3167,9 +3167,10 @@ void glMaterialfv(GLenum face, GLenum pname, const GLfloat* params) {
     }
 }
 
+// Single-valued form of any material parameter, the other components zero (as Mesa _mesa_Materialf)
 void glMaterialf(GLenum face, GLenum pname, GLfloat param) {
-    if (pname != GL_SHININESS) return set_err(GL_INVALID_ENUM);
-    glMaterialfv(face, pname, &param);
+    const GLfloat v[4] = {param, 0.0f, 0.0f, 0.0f};
+    glMaterialfv(face, pname, v);
 }
 
 void glGetMaterialfv(GLenum face, GLenum pname, GLfloat* params) {
