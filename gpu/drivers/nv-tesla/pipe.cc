@@ -337,7 +337,7 @@ constexpr uint32_t kViewportWords = 7 + 3 + 4;
 // nv50_rasterizer_state_create; point sprites stay in software (draw_ok).
 void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip) {
     const uint32_t f = rs.flags;
-    pb.mthd(k3d, mShadeModel, 0x1d01);
+    pb.mthd(k3d, mShadeModel, (f & abi::kPipeRsFlatShade) ? 0x1d00 : 0x1d01); // GL_FLAT / GL_SMOOTH
     pb.mthd(k3d, mProvokingLast, (f & abi::kPipeRsFlatFirst) ? 0 : 1);
     pb.mthd(k3d, mTwoSide, 0);
     pb.mthd(k3d, mMsEnable, 0);

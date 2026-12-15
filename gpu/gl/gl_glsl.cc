@@ -1012,7 +1012,8 @@ void emit_raster() {
            (g.poly_offset_fill ? abi::kPipeRsOffsetFill : 0u) |
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
-           abi::kPipeRsPointSprite | abi::kPipeRsFragCoordLowerLeft;
+           (g.shade_model == GL_FLAT ? abi::kPipeRsFlatShade : 0u) | abi::kPipeRsPointSprite |
+           abi::kPipeRsFragCoordLowerLeft;
     abi::PipeCull cull = abi::PipeCull::kNone;
     if (g.cull_en)
         cull = g.cull_face == GL_FRONT ? abi::PipeCull::kFront

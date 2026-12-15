@@ -1665,6 +1665,7 @@ void glColorMask(GLboolean r, GLboolean g_c, GLboolean b, GLboolean a) {
 void glShadeModel(GLenum mode) {
     if (dl_record(DlOp{DlOpKind::kShadeModel, mode, {}})) return;
     if (mode != GL_FLAT && mode != GL_SMOOTH) { set_err(GL_INVALID_ENUM); return; }
+    flush_tris();
     ctx().shade_model = mode;
 }
 

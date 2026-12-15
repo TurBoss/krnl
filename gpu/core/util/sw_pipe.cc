@@ -529,7 +529,8 @@ bool Ctx::setup_link() {
             else if (io.sem == Sem::kFrontFace) in.kind = kFsFrontFace;
             else if (io.sem == Sem::kPointCoord) in.kind = kFsPointCoord;
             else if (vs_find(io.sem, io.index) != kNone) {
-                const uint32_t g = io.interp == Interp::kFlat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
+                const bool flat = io.interp == Interp::kFlat || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
+                const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
                 const bool two = io.sem == Sem::kColor && vs_find(Sem::kBackColor, io.index) != kNone;
                 in.kind = g == 2 ? kFsFlat : kFsVary;
                 if (pass == 0) {
