@@ -32,6 +32,8 @@ constexpr uintptr_t kRegCPlusCmd  = 0xE0; // C+ Command Register (16-bit)
 constexpr uintptr_t kRegRdsarLo   = 0xE4; // RX Descriptor Start Address Lo
 constexpr uintptr_t kRegRdsarHi   = 0xE8; // RX Descriptor Start Address Hi
 constexpr uintptr_t kRegMtps      = 0xEC; // Max Transmit Packet Size (8-bit, *128B)
+constexpr uintptr_t kRegMisc      = 0xF0; // MISC register (32-bit, RTL8168g/h+)
+constexpr uint32_t  kMiscRxdvGate = 1u << 19; // RXDV_GATED_EN (must clear on 8168g/h/ep/fp)
 
 // Command register bits
 constexpr uint8_t kCmdTe          = 1u << 2; // Transmitter Enable
@@ -362,6 +364,13 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // Enable Transmitter & Receiver BEFORE TCR/RCR (required on RTL8168/8111 silicon).
     w8(d.mmio, kRegCmd, static_cast<uint8_t>(kCmdRe | kCmdTe));
+
+    // RTL8168g / RTL8168h (rev 15) / RTL8168ep / RTL8168fp power up with MISC.RXDV_GATED_EN set,
+    // which drops all received frames before the RX FIFO until cleared.
+    const uint32_t xid = (r32(d.mmio, kRegTcr) >> 20) & 0xFCFu;
+    if ((xid & 0xFC0u) >= 0x4C0u && (xid & 0xFC0u) <= 0x640u) {
+        w32(d.mmio, kRegMisc, r32(d.mmio, kRegMisc) & ~kMiscRxdvGate);
+    }
 
     // TCR: standard IEEE 802.3 IFG (3 << 24) | unlimited TX DMA burst (7 << 8).
     w32(d.mmio, kRegTcr, (3u << 24) | (7u << 8));
