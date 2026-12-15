@@ -5,6 +5,7 @@
 #include "hal/hal.h"
 #include "hal/fdt.h"
 #include "abi/endian.h"
+#include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 
 extern "C" {
@@ -56,7 +57,6 @@ constexpr size_t    kDevL2First   = 65;                    // Device-mapping win
 constexpr size_t    kDevL2Count   = 16;                    // 16 GiB, L1/L0 tables allocated on demand
 constexpr uintptr_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
 constexpr size_t    kDevVirtSize  = kDevL2Count * (1ULL << 30);
-constexpr size_t    kMaxAspaces = 16;
 
 uint32_t g_cpu_count = 1;
 uintptr_t g_uart_base = kUartBase;
@@ -72,11 +72,12 @@ uint64_t g_kernel_satp = 0;
 alignas(4096) uint64_t g_kern_l2[512];
 alignas(4096) uint64_t g_kern_l1[512];
 
-// Per-process Sv39 page tables (aspace IDs 1..kMaxAspaces).
-alignas(4096) uint64_t g_aspace_l2[kMaxAspaces][512];
-alignas(4096) uint64_t g_aspace_l1[kMaxAspaces][512];
-alignas(4096) uint64_t g_aspace_l0[kMaxAspaces][512];
-bool g_aspace_used[kMaxAspaces];
+// Per-process Sv39 root table; the user window's L1 and first L0 hang off root[64].
+struct AspaceRec {
+    uint64_t* l2;
+};
+hal::AspaceRegistry<AspaceRec> g_aspaces;
+uint32_t g_asid_bits = 0; // satp.ASID width; IDs double as ASIDs when non-zero
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
@@ -239,30 +240,56 @@ void init_sv39_mmu() {
 
     g_kernel_satp = kSatpModeSv39 | (reinterpret_cast<uintptr_t>(g_kern_l2) >> 12);
     asm volatile("sfence.vma" ::: "memory");
+    // Unimplemented ASID bits read back as zero.
+    uint64_t probe = g_kernel_satp | (0xFFFFULL << 44);
+    asm volatile("csrw satp, %1; csrr %0, satp" : "=r"(probe) : "r"(probe) : "memory");
     asm volatile("csrw satp, %0" : : "r"(g_kernel_satp) : "memory");
     asm volatile("sfence.vma" ::: "memory");
+    g_asid_bits = 0;
+    for (uint64_t a = (probe >> 44) & 0xFFFFu; a & 1u; a >>= 1) ++g_asid_bits;
     g_loaded_aspace[current_cpu_id() % hal::kMaxCpus] = 0;
 }
 
-hal::AspaceId aspace_create() {
-    size_t slot = kMaxAspaces;
-    for (size_t i = 0; i < kMaxAspaces; ++i) {
-        if (!g_aspace_used[i]) { slot = i; break; }
-    }
-    if (slot == kMaxAspaces) return hal::kInvalidAspace;
-    g_aspace_used[slot] = true;
-    for (size_t i = 0; i < 512; ++i) {
-        g_aspace_l2[slot][i] = g_kern_l2[i];
-        g_aspace_l1[slot][i] = 0;
-        g_aspace_l0[slot][i] = 0;
-    }
-    // Wire L2[64] (0x1000000000) -> L1[0] -> L0[0..511] for private 2 MiB user space.
-    g_aspace_l2[slot][64] = make_pte(reinterpret_cast<uintptr_t>(g_aspace_l1[slot]), kPteV);
-    g_aspace_l1[slot][0] = make_pte(reinterpret_cast<uintptr_t>(g_aspace_l0[slot]), kPteV);
-    return static_cast<hal::AspaceId>(slot + 1);
+const hal::KernelCallbacks* g_callbacks = nullptr;
+
+uintptr_t phys_ptr(hal::PhysAddr pa) { return static_cast<uintptr_t>(pa); }
+
+uint64_t* table_of(uint64_t e) { return reinterpret_cast<uint64_t*>(static_cast<uintptr_t>((e >> 10) << 12)); }
+
+uint64_t asid_of(hal::AspaceId aspace) { return g_asid_bits ? aspace : 0u; }
+
+uint64_t* zeroed_table() {
+    const hal::PhysAddr pa = g_callbacks && g_callbacks->alloc_pt_page ? g_callbacks->alloc_pt_page() : 0;
+    if (!pa) return nullptr;
+    auto* t = reinterpret_cast<uint64_t*>(phys_ptr(pa));
+    for (size_t i = 0; i < 512; ++i) t[i] = 0;
+    return t;
 }
 
-const hal::KernelCallbacks* g_callbacks = nullptr;
+void free_table(hal::PhysAddr pa) {
+    if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pa);
+}
+
+hal::AspaceId aspace_create() {
+    const hal::AspaceId id = g_aspaces.alloc();
+    if (id == hal::kInvalidAspace) return id;
+    uint64_t* l2 = zeroed_table();
+    uint64_t* l1 = l2 ? zeroed_table() : nullptr;
+    uint64_t* l0 = l1 ? zeroed_table() : nullptr;
+    if (!l0) {
+        if (l1) free_table(reinterpret_cast<uintptr_t>(l1));
+        if (l2) free_table(reinterpret_cast<uintptr_t>(l2));
+        g_aspaces.release(id);
+        return hal::kInvalidAspace;
+    }
+    for (size_t i = 0; i < 512; ++i) l2[i] = g_kern_l2[i];
+    // L2[64] (0x1000000000) -> L1 -> L0 for the private 2 MiB at the start of user space.
+    l2[64] = make_pte(reinterpret_cast<uintptr_t>(l1), kPteV);
+    l1[0] = make_pte(reinterpret_cast<uintptr_t>(l0), kPteV);
+    g_aspaces.get(id)->l2 = l2;
+    return id;
+}
+
 
 // Returns the table behind non-leaf PTE `e`, allocating a zeroed one if requested.
 uint64_t* next_table(uint64_t& e, bool allocate) {
@@ -277,53 +304,44 @@ uint64_t* next_table(uint64_t& e, bool allocate) {
     return reinterpret_cast<uint64_t*>(static_cast<uintptr_t>((e >> 10) << 12));
 }
 
-uint64_t* walk_or_alloc_sv39_pte(size_t slot, hal::VirtAddr va, bool allocate) {
+uint64_t* walk_or_alloc_sv39_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
+    const AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
     const size_t l2_off = static_cast<size_t>(off >> 30); // 0 = user window, 1.. = device window
     const size_t l1_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
     const size_t l0_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
-    if (l2_off == 0 && l1_idx == 0) return &g_aspace_l0[slot][l0_idx];
-    uint64_t* l1 = (l2_off == 0) ? g_aspace_l1[slot] : next_table(g_aspace_l2[slot][64 + l2_off], allocate);
+    uint64_t* l1 = next_table(r->l2[64 + l2_off], allocate);
     if (!l1) return nullptr;
     uint64_t* l0 = next_table(l1[l1_idx], allocate);
     return l0 ? &l0[l0_idx] : nullptr;
 }
 
-void free_table(hal::PhysAddr pa) {
-    if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pa);
-}
-
 void aspace_destroy(hal::AspaceId aspace) {
-    if (aspace == 0 || aspace > kMaxAspaces) return;
-    const size_t slot = aspace - 1;
-    for (size_t i = 0; i < 512; ++i) g_aspace_l0[slot][i] = 0;
-    for (size_t d = 1; d < 512; ++d) {
-        if ((g_aspace_l1[slot][d] & kPteV) != 0) {
-            free_table(static_cast<hal::PhysAddr>((g_aspace_l1[slot][d] >> 10) << 12));
-            g_aspace_l1[slot][d] = 0;
-        }
-    }
-    for (size_t e = kDevL2First; e < kDevL2First + kDevL2Count; ++e) {
-        uint64_t* l1 = next_table(g_aspace_l2[slot][e], false);
-        if (!l1) continue;
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return;
+    // User window (root[64]) and device window: free every L0 and L1 below the root.
+    for (size_t e = 64; e < kDevL2First + kDevL2Count; ++e) {
+        if ((r->l2[e] & kPteV) == 0 || (r->l2[e] & (kPteR | kPteW | kPteX)) != 0) continue;
+        uint64_t* l1 = table_of(r->l2[e]);
         for (size_t d = 0; d < 512; ++d) {
             if ((l1[d] & kPteV) != 0) free_table(static_cast<hal::PhysAddr>((l1[d] >> 10) << 12));
         }
         free_table(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(l1)));
-        g_aspace_l2[slot][e] = g_kern_l2[e];
     }
-    g_aspace_used[slot] = false;
+    free_table(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(r->l2)));
+    g_aspaces.release(aspace);
     for (size_t c = 0; c < hal::kMaxCpus; ++c) {
         if (g_loaded_aspace[c] == aspace) g_loaded_aspace[c] = 0xFFFFFFFFu;
     }
-    const uint64_t asid = aspace;
-    asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
+    const uint64_t asid = asid_of(aspace);
+    if (asid) asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
+    else asm volatile("sfence.vma" ::: "memory");
 }
 
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace - 1, va, false);
+    const uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace, va, false);
     if (!pte_ptr || (*pte_ptr & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
     const uint64_t pte = *pte_ptr;
     if (out_pa) *out_pa = static_cast<hal::PhysAddr>((pte >> 10) << 12);
@@ -338,13 +356,12 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
+    if (!g_aspaces.get(aspace)) return false;
 
-    const size_t slot = aspace - 1;
-    const uint64_t asid = aspace;
-    uint64_t* pte_ptr = walk_or_alloc_sv39_pte(slot, va, flags != 0);
+    const uint64_t asid = asid_of(aspace);
+    uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace, va, flags != 0);
     if (!pte_ptr) return (flags == 0);
     if (flags == 0) {
         *pte_ptr = 0;
@@ -367,13 +384,12 @@ void aspace_switch(hal::AspaceId aspace) {
     if (g_loaded_aspace[cpu] == aspace) return;
     g_loaded_aspace[cpu] = aspace;
     uint64_t satp = g_kernel_satp;
-    if (aspace > 0 && aspace <= kMaxAspaces) {
-        const size_t slot = aspace - 1;
-        satp = kSatpModeSv39 | (static_cast<uint64_t>(aspace) << 44) |
-               (reinterpret_cast<uintptr_t>(g_aspace_l2[slot]) >> 12);
-    }
+    const AspaceRec* r = g_aspaces.get(aspace);
+    if (r) satp = kSatpModeSv39 | (asid_of(aspace) << 44) | (reinterpret_cast<uintptr_t>(r->l2) >> 12);
     asm volatile("csrw satp, %0" : : "r"(satp) : "memory");
-    if (current_cpu_id() != g_boot_hart && aspace > 0) {
+    if (r && !g_asid_bits) {
+        asm volatile("sfence.vma" ::: "memory");
+    } else if (r && current_cpu_id() != g_boot_hart) {
         const uint64_t asid = aspace;
         asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
     }
@@ -398,9 +414,8 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
     const hal::AspaceId aspace = g_loaded_aspace[cpu];
-    if (aspace == 0 || aspace > kMaxAspaces) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace - 1, va & ~0xFFFULL, false);
+    const uint64_t* pte_ptr = walk_or_alloc_sv39_pte(aspace, va & ~0xFFFULL, false);
     if (!pte_ptr) return false;
     const uint64_t pte = *pte_ptr;
     constexpr uint64_t kReq = (1ULL << 0) | (1ULL << 4); // V | U
@@ -514,6 +529,8 @@ uint64_t rtc_read_epoch() {
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
+    // ASID 0 belongs to the kernel; without ASIDs every switch flushes.
+    g_aspaces.init(callbacks, phys_ptr, g_asid_bits ? (1u << g_asid_bits) - 1u : 0u);
 }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
