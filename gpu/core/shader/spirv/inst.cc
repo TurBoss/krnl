@@ -35,7 +35,7 @@ bool has_result(uint16_t op) {
     case OpCompositeConstruct: case OpCompositeExtract: case OpCompositeInsert: case OpCopyObject: case OpTranspose:
     case OpSampledImage: case OpImageFetch: case OpImage: case OpImageQuerySizeLod: case OpImageQuerySize:
     case OpImageQueryLevels: case OpBitcast: case OpCopyLogical: case OpSelect: case OpIAddCarry: case OpISubBorrow:
-    case OpUMulExtended: case OpSMulExtended: case OpArrayLength:
+    case OpUMulExtended: case OpSMulExtended: case OpArrayLength: case OpImageRead:
         return true;
     default: break;
     }
@@ -328,9 +328,11 @@ bool Front::emit_inst(const In& in) {
     case OpExtInst: return ext_inst(in);
     case OpFunctionCall: return call(in);
     case OpSampledImage: case OpImage: case OpImageFetch: case OpImageQuerySizeLod: case OpImageQuerySize:
-    case OpImageQueryLevels:
+    case OpImageQueryLevels: case OpImageRead:
         return image_inst(in);
     case OpArrayLength: return array_length(in);
+    case OpImageWrite: return fail("image stores unsupported in vertex and fragment shaders", op);
+    case OpImageTexelPointer: return fail("image atomics unsupported in vertex and fragment shaders", op);
     case OpAtomicFlagTestAndSet: case OpAtomicFlagClear: return fail("atomics unsupported", op);
     default: break;
     }

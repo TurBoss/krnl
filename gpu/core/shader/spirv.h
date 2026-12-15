@@ -21,10 +21,16 @@
 //   constant buffer. sizes_cbuf is the lowest IR cbuf binding 1..15 not assigned to a buffer.
 // - Combined image samplers: default IR unit = rank of the (set, binding, element) among the combined image
 //   samplers the entry point uses (same sort order). A dynamically indexed array uses one unit per element.
+//   Uniform texel buffers (samplerBuffer: an OpTypeSampledImage of Dim Buffer) rank with them.
 // - Separate images and samplers: every distinct (image element, sampler element) pair the shader samples
 //   with, and every image element fetched or queried without a sampler, gets the next free unit after the
 //   combined ones, in order of first use. Each unit is listed in SpirvReflection::textures; libvk binds the
 //   image view of image_* together with the sampler state of sampler_* (nearest filtering when none).
+//   Input attachments, storage images and storage texel buffers are such images without sampler.
+// - TexBinding::kind tells libvk what to bind on a unit (all read with Txf / Txs at lod 0):
+//   kInputAttachment: the attachment view as k2D, read at ivec2(FragCoord.xy) + offset;
+//   kStorageImage: the image view; cube and cube array views are bound as k2DArray of their faces;
+//   kTexelBuffer: a k1D texture holding the VkBufferView range (width = texel count, format of the view).
 // - Numbering is per module and stage: libvk maps descriptors through the reflection of each stage.
 // - Location based varyings and vertex attributes map to Sem::kGeneric with index = Location (+ slot for
 //   matrices / arrays); fragment outputs map to Sem::kColor with index = Location.
@@ -40,13 +46,18 @@ struct SpecEntry {
 // Largest constant buffer the backends bind (4096 vec4s).
 constexpr uint32_t kMaxStorageBufferBytes = 65536;
 
+enum class TexKind : uint8_t { kSampled, kInputAttachment, kStorageImage, kTexelBuffer };
+
 struct TexBinding {
     uint8_t unit = 0;
+    TexKind kind = TexKind::kSampled;
     TexTarget target = TexTarget::k2D;
     TexRet ret = TexRet::kFloat;
     bool combined = false; // image and sampler from one combined image sampler descriptor
     uint32_t image_set = 0, image_binding = 0, image_index = 0;
     uint32_t sampler_set = kNoBinding, sampler_binding = kNoBinding, sampler_index = 0; // separate samplers only
+    uint32_t input_index = kNoBinding; // kInputAttachment: InputAttachmentIndex + array element
+    uint32_t format = 0;               // SPIR-V ImageFormat of storage images / texel buffers (0 = Unknown)
 };
 
 struct UboBinding {

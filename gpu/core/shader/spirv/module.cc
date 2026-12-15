@@ -45,7 +45,7 @@ constexpr uint32_t kCaps[] = {
     CapMatrix, CapShader, CapClipDistance, CapCullDistance, CapImageCubeArray, CapSampled1D, CapImage1D,
     CapSampledCubeArray, CapImageQuery, CapDerivativeControl, CapUniformBufferArrayDynamicIndexing,
     CapSampledImageArrayDynamicIndexing, CapStorageImageExtendedFormats, CapStorageImageReadWithoutFormat,
-    CapStorageImageWriteWithoutFormat,
+    CapStorageImageWriteWithoutFormat, CapInputAttachment, CapSampledBuffer, CapImageBuffer,
 };
 
 void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
@@ -70,6 +70,7 @@ void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
     case DecBinding: d.binding = v; break;
     case DecDescriptorSet: d.set = v; break;
     case DecOffset: d.offset = v; break;
+    case DecInputAttachmentIndex: d.input_index = v; break;
     default: break;
     }
 }
@@ -85,6 +86,7 @@ void merge_deco(Deco& d, const Deco& g) {
     if (g.matrix_stride) d.matrix_stride = g.matrix_stride;
     if (g.spec_id != kNo) d.spec_id = g.spec_id;
     if (g.index) d.index = g.index;
+    if (g.input_index != kNo) d.input_index = g.input_index;
     d.flags |= g.flags;
 }
 
@@ -561,7 +563,7 @@ bool Front::define_type(const In& in) {
         if (!s || (s->kind != kTFloat && s->kind != kTInt && s->kind != kTVoid)) return fail("bad image type");
         t.kind = kTImage, t.elem = in[2], t.dim = static_cast<uint8_t>(in[3] > 7 ? 7 : in[3]);
         t.shadow = in[4] == 1, t.arrayed = in[5] != 0, t.ms = in[6] != 0, t.sampled = static_cast<uint8_t>(in[7] > 2 ? 2 : in[7]);
-        t.scalar = s->kind, t.sign = s->sign;
+        t.scalar = s->kind, t.sign = s->sign, t.format = static_cast<uint8_t>(in[8] > 255 ? 255 : in[8]);
         break;
     }
     case OpTypeSampler: t.kind = kTSampler; break;
@@ -1148,7 +1150,7 @@ bool Front::assign_bindings() {
         TexBinding tb = unit_info_[idx[i]];
         const Deco& di = deco(vars_[u.ivar].id);
         tb.image_set = di.set, tb.image_binding = di.binding, tb.image_index = u.ielem;
-        tb.combined = u.svar == kNo && res_kind(u.ivar) == kTSampled;
+        tb.combined = u.svar == kNo && res_kind(u.ivar) == kTSampled && tb.kind == TexKind::kSampled;
         if (u.svar != kNo) {
             const Deco& ds = deco(vars_[u.svar].id);
             tb.sampler_set = ds.set, tb.sampler_binding = ds.binding, tb.sampler_index = u.selem;

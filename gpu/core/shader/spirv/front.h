@@ -36,7 +36,7 @@ struct Type {
     uint8_t sign = 0;
     uint8_t comps = 1;  // vector size; rows of a matrix
     uint8_t depth = 0;  // nesting depth
-    uint8_t dim = 0, shadow = 0, arrayed = 0, ms = 0, sampled = 0;
+    uint8_t dim = 0, shadow = 0, arrayed = 0, ms = 0, sampled = 0, format = 0;
     uint32_t elem = 0;   // component / column / element / pointee / image / return type id
     uint32_t count = 0;  // matrix columns, array length, struct members, function parameters
     uint32_t slots = 0;  // vec4 registers in register form, kNo when too large
@@ -54,7 +54,7 @@ enum DecoFlag : uint16_t {
 
 struct Deco {
     uint32_t location = kNo, component = 0, builtin = kNo, set = 0, binding = 0, offset = kNo;
-    uint32_t array_stride = 0, matrix_stride = 0, spec_id = kNo, index = 0;
+    uint32_t array_stride = 0, matrix_stride = 0, spec_id = kNo, index = 0, input_index = kNo;
     uint16_t flags = 0;
 };
 
@@ -318,6 +318,7 @@ public:
     uint64_t work_ = 0, work_max_ = 0;
     uint32_t depth_ = 0;
     uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo, nsizes_ = 0;
+    uint32_t frag_coord_ = kNo; // FS position input for input attachment reads
     Inst sink_;
     bool upper_left_ = false, pixel_int_ = false, early_ = false, depth_repl_ = false, discard_ = false;
 };
