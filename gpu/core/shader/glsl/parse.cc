@@ -1379,6 +1379,8 @@ void Parser::function(const Type& ret, const Token& name) {
         if (is(T::kIdent)) pname = cur().val, advance();
         t = array_suffix(t);
         if (t.array < 0) error(tt, "array parameters must be sized");
+        // GLSL 1.10 section 5.8: arrays are not l-values
+        if (t.arr() && q.q != Qual::kIn && !sh.es && sh.version < 120) error(qt, "arrays cannot be out or inout parameters before GLSL 1.20");
         if ((t.base == Base::kSampler || has_sampler(sh, t)) && q.q != Qual::kIn) error(qt, "sampler parameters must be 'in'");
         check_prec(t, prec, tt);
         Symbol s;
