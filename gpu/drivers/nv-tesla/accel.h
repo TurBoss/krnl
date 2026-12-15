@@ -159,8 +159,8 @@ enum : uint32_t {
     mStencilEnable = 0x1380, mStencilFrontRef = 0x1394, mFragColorClamp = 0x13a8, mScreenYControl = 0x13ac,
     mLineWidth = 0x13b0, mTexLimits = 0x13b4, mLanes = 0x1400, mVpStartId = 0x140c, mFpStartId = 0x1414,
     mVtxArrayFlush = 0x142c, mVbElementBase = 0x1434, mClearFlags = 0x143c, mCodeCbFlush = 0x1440,
-    mBindTsc = 0x1444, mBindTic = 0x1448, mClipDistanceEnable = 0x1510, mPointSize = 0x1518,
-    mPointSprite = 0x1520, mCsaa = 0x15b4, mMsEnable = 0x1534, mZetaEnable = 0x1538, mMsCtrl = 0x153c,
+    mBindTsc = 0x1444, mBindTic = 0x1448, mClipDistanceEnable = 0x1510, mSampleCntEnable = 0x1514, mCounterReset = 0x1530,
+    mPointSize = 0x1518, mPointSprite = 0x1520, mCsaa = 0x15b4, mMsEnable = 0x1534, mZetaEnable = 0x1538, mMsCtrl = 0x153c,
     mNoPerspective = 0x1540, mCondMode = 0x1558, mTscAddress = 0x155c, mLineSmooth = 0x1570,
     mTicAddress = 0x1574, mZcullRegion = 0x1590, mStencilTwoSide = 0x1594, mMsMode = 0x15d0,
     mVertexBegin = 0x15dc, mVertexEnd = 0x15e0, mEdgeFlag = 0x15e4, mPrimRestart = 0x1644,
@@ -172,7 +172,7 @@ enum : uint32_t {
     mViewportTransform = 0x192c, mViewVolumeClip = 0x193c, mClipRectsEn = 0x194c, mClipRectsMode = 0x1950,
     mClipIdEnable = 0x197c, mFpInterpolant = 0x1988, mFpRegAllocTemp = 0x198c, mRegMode = 0x19a0,
     mFpControl = 0x19a8, mDepthBounds = 0x19bc, mUnk19c0 = 0x19c0, mLogicOp = 0x19c4, mZetaComp = 0x19cc,
-    mClearBuffers = 0x19d0, mRtComp = 0x19e0, mColorMask = 0x1a00, mVtxAttrib = 0x1ac0,
+    mClearBuffers = 0x19d0, mRtComp = 0x19e0, mColorMask = 0x1a00, mVtxAttrib = 0x1ac0, mQueryAddress = 0x1b00,
     mFpCtrl196c = 0x196c, mSemanticViewport = 0x0fd4, mLayer = 0x15cc, mDepthClipNegZ = 0x0d7c,
     mVtxAttr4f = 0x0500, mStencilBackRef = 0x0f54, mBlendColor = 0x131c, mPolyOffsetFactor = 0x156c,
     mPolyOffsetUnits = 0x15bc, mPolyOffsetClamp = 0x187c, mVbElementU8Setup = 0x1300, mVbElementU8 = 0x1304,
@@ -285,6 +285,6 @@ inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVm
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 160;
+inline constexpr uint32_t kPipeLeaveWords = 162;
 
 } // namespace fb::nvt

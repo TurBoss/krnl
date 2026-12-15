@@ -24,6 +24,11 @@ constexpr uint32_t kHwStage[P::kStages] = {kStageVp, kStageFp};
 constexpr uint32_t kHwProg[P::kStages] = {kProgVp, kProgFp};
 } // namespace
 
+struct QSlot {
+    uint64_t vram;
+    uint32_t seq;
+};
+
 struct PipeCtx {
     struct TexCache {
         uint32_t words[16]{};
@@ -57,6 +62,12 @@ struct PipeCtx {
     uint32_t fb_w = 0, fb_h = 0; // render area the viewport state was emitted for
     Prog* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
     Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
+    // Occlusion reports: 16-byte slots {sequence, count, timestamp} in CPU-visible VRAM pages
+    gpu::Vec<Mem> qpages;
+    gpu::Vec<uint64_t> qfree;
+    gpu::Vec<QSlot> qorphans; // slots of destroyed queries the GPU may still write
+    uint32_t qseq = 0;
+    bool samplecnt = false; // SAMPLECNT_ENABLE as last emitted
 };
 
 namespace {
@@ -66,6 +77,13 @@ using nv::g80::color_mask;
 using nv::g80::tex_fmt;
 
 PipeCtx& ctx(Device& d) { return *d.accel->pipe; }
+
+// Draws count samples only with count_samples (FbDev::pipe_query_*); clears and internal passes never.
+void samplecnt(Pb& pb, PipeCtx& c, bool on) {
+    if (c.samplecnt == on) return;
+    pb.mthd(k3d, mSampleCntEnable, on ? 1u : 0u);
+    c.samplecnt = on;
+}
 Prog* prog(P::Shader* s) { return reinterpret_cast<Prog*>(s); }
 P::Shader* handle(Prog* p) { return reinterpret_cast<P::Shader*>(p); }
 uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? v >> l : 1; }
@@ -743,7 +761,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!acquire(d, st, t, false, false)) return false;
 
     {
-        Pb pb(d, 2 + kOrderWords + kTargetWords + kViewportWords + kRasterWords + kBlendStateWords + kDsWords +
+        Pb pb(d, 4 + kOrderWords + kTargetWords + kViewportWords + kRasterWords + kBlendStateWords + kDsWords +
                      2 * kProgramWords + kLinkageWords);
         if (!pb.ok()) return false;
         order_after_2d(pb, c);
@@ -751,6 +769,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             pb.mthd(k3d, mCodeCbFlush, 0);
             a.code_dirty = false;
         }
+        samplecnt(pb, c, st.count_samples);
         emit_targets(pb, t);
         const P::State& l = c.last;
         if (!c.valid || t.w != c.fb_w || t.h != c.fb_h || __builtin_memcmp(&l.vp, &st.vp, sizeof(st.vp)) ||
@@ -900,9 +919,10 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         for (uint32_t i = 0; i < 6; ++i) out[i] = abi::cpu_to_le32(fu(v[i]));
         zs_mode &= ~2u;
     }
-    Pb pb(d, 40 + kOrderWords + kTargetWords + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
+    Pb pb(d, 42 + kOrderWords + kTargetWords + (quad ? 80 + 2 * kProgramWords + kLinkageWords + 2 * P::kMaxAttribs : 0));
     if (!pb.ok()) return false;
     order_after_2d(pb, c);
+    samplecnt(pb, c, false);
     emit_targets(pb, t);
     a.pipe_state = true;
     c.valid = false; // viewport, colour mask and depth state change outside the draw diff
@@ -1183,6 +1203,127 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_varyings = 15, c.max_cbuf_vec4s = kCbBytes / 16; // 64 interpolant slots less HPOS
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;     // registers spill to local memory
     c.max_point_size = fu(64.0f), c.max_line_width = fu(10.0f);
+    c.samples_bits = 32; // per report; intervals sum in 64 bits
+}
+
+// ---- occlusion queries (Mesa nv50_query_hw.c) ----
+// One interval: COUNTER_RESET at begin, a SAMPLECNT report (QUERY_GET 0x0100f002) at end, which the CPU
+// sees complete once the slot's first word holds the sequence. gpu-srv keeps one interval open at a time.
+
+struct HwQuery {
+    gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding
+    QSlot open{};
+    bool active = false;
+    uint64_t total = 0;
+};
+
+HwQuery* hwq(P::Query* q) { return reinterpret_cast<HwQuery*>(q); }
+
+bool report_done(Device& d, const QSlot& s, uint32_t& count) {
+    volatile uint32_t* p = d.cpu32(s.vram);
+    if (abi::le32_to_cpu(p[0]) != s.seq) return false;
+    count = abi::le32_to_cpu(p[1]);
+    return true;
+}
+
+bool slot_alloc(Device& d, PipeCtx& c, QSlot& s) {
+    uint32_t n;
+    for (size_t i = 0; i < c.qorphans.size();) {
+        if (!report_done(d, c.qorphans[i], n)) {
+            ++i;
+            continue;
+        }
+        if (!c.qfree.push(c.qorphans[i].vram)) return false;
+        c.qorphans[i] = c.qorphans.back();
+        c.qorphans.pop();
+    }
+    if (c.qfree.empty()) {
+        constexpr uint64_t kPage = 0x1000;
+        const Mem m = d.alloc(d.cpu_heap, kPage, kPage);
+        if (!m) return false;
+        if (!c.qpages.push(m)) return d.cpu_heap.release(m.vram, m.size), false;
+        for (uint64_t off = kPage; off; off -= 16)
+            if (!c.qfree.push(m.vram + off - 16)) return false;
+    }
+    s.vram = c.qfree.back();
+    c.qfree.pop();
+    if (!++c.qseq) ++c.qseq;
+    s.seq = c.qseq;
+    *d.cpu32(s.vram) = abi::cpu_to_le32(~s.seq); // not complete until the report lands
+    return true;
+}
+
+P::Query* query_create(FbDev*, abi::PipeQueryType type) {
+    if (type != abi::PipeQueryType::kSamplesPassed) return nullptr;
+    return reinterpret_cast<P::Query*>(gpu::make<HwQuery>());
+}
+
+void query_destroy(FbDev* self, P::Query* q) {
+    Device& d = dev(self);
+    HwQuery* h = hwq(q);
+    if (!h) return;
+    if (!d.chan.lost && d.accel && d.accel->pipe) {
+        PipeCtx& c = ctx(d);
+        for (const QSlot& s : h->pend) (void)c.qorphans.push(s);
+        if (h->active) (void)c.qfree.push(h->open.vram); // no report was requested
+    }
+    gpu::destroy(h);
+}
+
+bool query_begin(FbDev* self, P::Query* q) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    HwQuery* h = hwq(q);
+    if (h->active || !h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, c, h->open)) return false;
+    batch_flush(d);
+    Pb pb(d, 2);
+    if (!pb.ok()) return (void)c.qfree.push(h->open.vram), false;
+    pb.mthd(k3d, mCounterReset, 1); // COUNTER_RESET_SAMPLECNT
+    h->active = true;
+    return true;
+}
+
+bool query_end(FbDev* self, P::Query* q) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    HwQuery* h = hwq(q);
+    if (!h->active) return false;
+    batch_flush(d);
+    Pb pb(d, 7);
+    if (!pb.ok()) return false;
+    const uint64_t va = kVmBase + h->open.vram;
+    pb.mthd(k3d, mQueryAddress, hi(va), lo(va), h->open.seq, 0x0100f002u); // WRITE_UNK2 | UNIT_CROP | SAMPLECNT
+    samplecnt(pb, c, false);
+    h->active = false;
+    (void)h->pend.push(h->open); // reserved at begin
+    return true;
+}
+
+bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    HwQuery* h = hwq(q);
+    auto collect = [&] {
+        uint32_t n;
+        for (size_t i = 0; i < h->pend.size();) {
+            if (!report_done(d, h->pend[i], n)) {
+                ++i;
+                continue;
+            }
+            h->total += n;
+            (void)c.qfree.push(h->pend[i].vram);
+            h->pend[i] = h->pend.back();
+            h->pend.pop();
+        }
+        return h->pend.empty();
+    };
+    if (!collect()) {
+        if (!wait) return push_kick(d), false;
+        if (!fence_wait(d, fence_emit(d))) return false;
+        if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: occlusion report timeout"), false;
+    }
+    value = h->total;
+    return true;
 }
 
 void shader_destroy(FbDev* self, P::Shader* sh) {
@@ -1216,6 +1357,11 @@ void pipe_hook(Device& d) {
     b.pipe_clear = pipe_clear;
     b.pipe_write = pipe_write;
     b.pipe_blit = pipe_blit;
+    b.pipe_query_create = query_create;
+    b.pipe_query_destroy = query_destroy;
+    b.pipe_query_begin = query_begin;
+    b.pipe_query_end = query_end;
+    b.pipe_query_result = query_result;
 }
 
 // Restores what the fixed-function draws expect after the pipe path programmed the 3D object.
@@ -1229,7 +1375,7 @@ void pipe_leave(Device& d, Pb& pb) {
     pb.mthd(k3d, mVbInstanceBase, 0);
     a.fetch_mask = 0;
     a.pipe_state = false;
-    if (PipeCtx* c = a.pipe) c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
+    if (PipeCtx* c = a.pipe) samplecnt(pb, *c, false), c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
 }
 
 } // namespace fb::nvt

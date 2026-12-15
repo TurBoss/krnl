@@ -142,10 +142,10 @@ QueryObj* find_query(PipeClient& pc, uint32_t id) {
 void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
     QueryObj* q = pc.samples_q;
     if (g_open && g_open != q) query_close(dev);
-    pc.st.count_samples = q != nullptr;
-    if (!q || pc.sw_draw || g_open == q || !hw_queries(dev)) return;
-    if (!q->hw && !(q->hw = dev->pipe_query_create(dev, q->type))) return;
-    if (dev->pipe_query_begin(dev, q->hw)) g_open = q;
+    if (q && !pc.sw_draw && g_open != q && hw_queries(dev) && (q->hw || (q->hw = dev->pipe_query_create(dev, q->type))) &&
+        dev->pipe_query_begin(dev, q->hw))
+        g_open = q;
+    pc.st.count_samples = q && g_open == q;
 }
 
 // Software addressing of surfaces resolved now: a lost channel clears pipe_draw and must not switch it later.
