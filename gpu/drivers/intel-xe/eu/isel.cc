@@ -12,13 +12,17 @@ namespace {
 
 // Byte scattered read / write (HDC0 message types 4 and 12) of dwords, SIMD8, stateless non-coherent surface 253
 constexpr uint32_t kDwordScatteredRead = 4u << 14 | 2u << 10 | 253, kDwordScatteredWrite = 12u << 14 | 2u << 10 | 253;
-constexpr uint32_t kMaxScratch = 2u << 20; // per thread
 
 } // namespace
 
+uint32_t Isel::new_v(uint32_t grfs) {
+    size.push(static_cast<uint8_t>(grfs));
+    return static_cast<uint32_t>(size.size()) - 1;
+}
+
 Opnd Isel::vtmp(Type t) {
     Opnd o;
-    o.r = grf(0, t), o.v = nv++;
+    o.r = grf(0, t), o.v = new_v();
     return o;
 }
 
@@ -103,13 +107,13 @@ void Isel::fail(const char* e) {
 
 uint32_t& Isel::temp_v(uint32_t t, uint32_t c) {
     uint32_t& v = tv[t * 4 + c];
-    if (v == kNoV) v = nv++;
+    if (v == kNoV) v = new_v();
     return v;
 }
 
 uint32_t& Isel::out_v(uint32_t o, uint32_t c) {
     uint32_t& v = ov[o * 4 + c];
-    if (v == kNoV) v = nv++;
+    if (v == kNoV) v = new_v();
     return v;
 }
 
@@ -761,7 +765,7 @@ const char* Isel::run() {
             d += in.op == S::Op::kIf || in.op == S::Op::kLoop;
             d -= d && (in.op == S::Op::kEndIf || in.op == S::Op::kEndLoop);
             if (in.op == S::Op::kRet && d && ret_v == kNoV) {
-                ret_v = nv++;
+                ret_v = new_v();
                 emit(Op::kMov, vreg(ret_v, Type::kUD), imm(0, Type::kUD));
             }
         }

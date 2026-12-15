@@ -42,18 +42,22 @@ namespace cg {
 
 const char* compile_program(const gpu::shader::Module& m, const CgOptions& o, Program& p, gpu::Vec<Inst>* list) {
     const char* e = nullptr;
-    p = Program{};
-    p.stage = m.stage;
-    cg::Isel is(m, o, p);
-    e = is.run();
-    uint32_t grfs = 0;
-    if (!e) e = cg::allocate(is.code, is.nv, is.ra_lo, cg::kMsgBase, grfs);
     gpu::Vec<Inst> prog;
-    if (!e && !prog.reserve(is.code.size())) e = "out of memory";
-    if (!e) {
-        for (const cg::VInst& v : is.code) prog.push(v.i);
-        e = lower_scoreboard(prog);
-    }
+    CgOptions opt = o;
+    do { // with fewer push constants when the payload leaves no registers to work with
+        p = Program{};
+        p.stage = m.stage;
+        Isel is(m, opt, p);
+        e = is.run();
+        uint32_t hi = kMsgBase;
+        if (o.max_grfs && is.payload_end + o.max_grfs < hi) hi = is.payload_end + o.max_grfs;
+        if (!e) e = allocate(is.code, is.size, is.payload_end, hi, p.scratch, p.spilled);
+        if (!e && !prog.reserve(is.code.size())) e = "out of memory";
+        if (!e)
+            for (const VInst& v : is.code) prog.push(v.i);
+        opt.max_push_regs = p.push_regs / 2;
+    } while (e == kNoRoom && p.push_regs);
+    if (!e) e = lower_scoreboard(prog);
     if (!e) e = eot_swsb(prog);
     if (!e) e = assemble(prog, p.code);
     if (e) return e;

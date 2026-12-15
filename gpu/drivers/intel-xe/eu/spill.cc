@@ -1,0 +1,146 @@
+// Intel Gen12 register spilling: values in scratch memory behind a small block-local register cache
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Spilled registers move with OWORD block messages on the stateless surface (Mesa brw_fs_reg_allocate.cpp emit_spill).
+// Block writes store the dwords of enabled channels only, reads fill the whole register.
+
+#include "drivers/intel-xe/eu/cg_int.h"
+#include "drivers/intel-xe/eu/msg.h"
+
+namespace fb::xe::eu::cg {
+namespace {
+
+struct Entry {
+    uint32_t v = kNoV, age = 0;
+    bool whole = false; // channels outside the execution mask are valid too
+    bool busy = false;  // operand of the current instruction
+};
+
+// Every enabled channel reads or writes its own dword and nothing else
+bool per_channel(const Inst& i, const Reg& r, bool dst, uint32_t size) {
+    const bool lanes = dst ? r.hstride == 1 : r.hstride == 1 && r.vstride == r.width;
+    return !i.nomask && !i.group && !r.nr && !r.subnr && i.exec == 8 * size && type_size(r.type) == 4 && lanes;
+}
+
+struct Spiller {
+    const Vec<uint8_t>& size;
+    const Spill& sp;
+    Vec<VInst> out;
+    Entry e[Spill::kEntries];
+    uint32_t clock = 0, header_at = kNoV;
+    const char* err = nullptr;
+
+    uint32_t reg(uint32_t k) const { return sp.first + k * sp.unit; }
+    uint32_t header() const { return sp.first + Spill::kEntries * sp.unit; }
+
+    void push(const Inst& i) {
+        VInst v;
+        v.i = i;
+        out.push(v);
+    }
+    void start() {
+        Inst z;
+        z.op = Op::kMov, z.nomask = true, z.dst = grf(header(), Type::kUD), z.src[0] = imm_ud(0);
+        push(z);
+        for (uint32_t dw = 3; dw <= 5; dw += 2) {
+            Inst i;
+            i.op = Op::kAnd, i.exec = 1, i.nomask = true;
+            i.dst = grf(header(), Type::kUD, dw * 4), i.src[0] = scalar(grf(0, Type::kUD, dw * 4));
+            i.src[1] = imm_ud(dw == 3 ? 0xfu : 0xfffffc00u);
+            push(i);
+        }
+    }
+    void transfer(bool write, uint32_t k, bool nomask) {
+        const uint32_t n = size[e[k].v], at = sp.base + sp.slot[e[k].v];
+        if (header_at != at) {
+            Inst a;
+            a.op = Op::kMov, a.exec = 1, a.nomask = true;
+            a.dst = grf(header(), Type::kUD, 8), a.src[0] = imm_ud(at / 16);
+            push(a);
+            header_at = at;
+        }
+        Inst s;
+        s.op = Op::kSend, s.exec = static_cast<uint8_t>(8 * n), s.nomask = nomask;
+        s.src[0] = grf(header(), Type::kUD), s.src[1] = write ? grf(reg(k), Type::kUD) : null_reg();
+        s.dst = write ? null_reg() : grf(reg(k), Type::kUD);
+        if (!set_msg(s, hdc_oword_block(write, kBtiStateless, 2 * n, true), 1, write ? n : 0, write ? 0 : n, true))
+            err = "spill message";
+        push(s);
+    }
+    uint32_t find(uint32_t v) const {
+        uint32_t k = 0;
+        while (k < Spill::kEntries && e[k].v != v) ++k;
+        return k;
+    }
+    uint32_t take(uint32_t v) { // the cached entry or the least recently used free one
+        uint32_t k = find(v);
+        if (k == Spill::kEntries) {
+            for (uint32_t j = 0; j < Spill::kEntries; ++j)
+                if (!e[j].busy && (k == Spill::kEntries || e[j].age < e[k].age)) k = j;
+            e[k] = Entry{v, 0, false, false};
+            e[k].age = kNoV; // contents still missing
+        }
+        e[k].busy = true;
+        return k;
+    }
+    void load(uint32_t k) {
+        transfer(false, k, true);
+        e[k].whole = true;
+    }
+
+    void rewrite(VInst v) {
+        uint32_t dst = kNoV;
+        const bool spill_dst = v.vd != kNoV && sp.slot[v.vd] != kNoV;
+        for (Entry& x : e) x.busy = false;
+        for (uint32_t s = 0; s < 3; ++s) {
+            uint32_t first, n;
+            if (v.vs[s] == kNoV || sp.slot[v.vs[s]] == kNoV || !src_grfs(v.i, s, first, n)) continue;
+            const uint32_t k = take(v.vs[s]);
+            if (e[k].age == kNoV || (!e[k].whole && !per_channel(v.i, v.i.src[s], false, size[v.vs[s]]))) load(k);
+            e[k].age = ++clock;
+            v.i.src[s].nr = static_cast<uint8_t>(v.i.src[s].nr + reg(k)), v.vs[s] = kNoV;
+        }
+        bool nomask = true;
+        if (spill_dst) {
+            uint32_t first = 0, n = 0;
+            dst_grfs(v.i, first, n);
+            const uint32_t sz = size[v.vd];
+            const bool full = !def_reads(v) && !first && n == sz;
+            const bool lanes = full && per_channel(v.i, v.i.dst, true, sz);
+            dst = take(v.vd);
+            if (!(full && v.i.nomask) && !lanes && (e[dst].age == kNoV || !e[dst].whole)) load(dst);
+            if (full && v.i.nomask) e[dst].whole = true;
+            else if (e[dst].age == kNoV && lanes) e[dst].whole = false;
+            nomask = !lanes || e[dst].whole;
+            e[dst].age = ++clock;
+            v.i.dst.nr = static_cast<uint8_t>(v.i.dst.nr + reg(dst)), v.vd = kNoV;
+        }
+        out.push(v);
+        if (dst != kNoV) transfer(true, dst, nomask);
+    }
+};
+
+} // namespace
+
+const char* insert_spills(Vec<VInst>& code, const Vec<uint8_t>& size, const Spill& sp) {
+    Vec<CfgBlock> bl;
+    Vec<CfgEdge> edges;
+    Vec<uint32_t> block_of;
+    if (const char* e = blocks_of(code, bl, edges, block_of)) return e;
+    Spiller S{size, sp, {}, {}};
+    S.start();
+    for (uint32_t ip = 0; ip < code.size(); ++ip) {
+        if (ip && block_of[ip] != block_of[ip - 1]) {
+            for (Entry& x : S.e) x = Entry{};
+            S.header_at = kNoV;
+        }
+        S.rewrite(code[ip]);
+    }
+    if (S.err) return S.err;
+    if (S.out.failed()) return "out of memory";
+    code = static_cast<Vec<VInst>&&>(S.out);
+    return nullptr;
+}
+
+} // namespace fb::xe::eu::cg

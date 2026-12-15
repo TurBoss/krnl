@@ -355,11 +355,18 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Samplers:** messages for every IR target.
 - **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
 - **RET** inside flow control masks lanes off through BREAK and guard IFs.
-- **Register allocation:** liveness on Mesa's CFG (including physical edges) and Chaitin-Briggs colouring
-  over a dynamically sized interference graph. Pressure beyond the GRF file fails the compile, and gpu-srv
-  falls back to software for that shader.
+- **Register allocation** (`ra.cc`): liveness per GRF on Mesa's CFG (including physical edges) and
+  Chaitin-Briggs colouring over a dynamically sized interference graph, for registers of one or more GRFs.
+  Thread payload registers are free after their last use.
+- **Spilling** (`spill.cc`): when a value finds no register, colouring runs again with six GRFs set aside, and
+  the values with the lowest use count per conflict (loops weigh 8 times) live in scratch memory. Five of the
+  GRFs cache spilled values within a basic block, the sixth is the message header. Transfers are OWORD block
+  messages on the stateless surface. Writes store enabled channels only; a partial write reads the register
+  first. Register pressure never rejects a shader; a payload that fills the register file drops push constants.
 - **Test:** `tmp/xe-cg-test` runs compiled programs on a host EU simulator (`eusim.h`) and compares them
-  with the IR interpreter (9712 checks), with Mesa's validator and the hazard model on every program.
+  with the IR interpreter (39561 checks), with Mesa's validator and the hazard model on every program. All
+  programs run again with 6, 8, 12 and 20 registers for values, where 860 of them spill.
+- **Not verified on hardware:** the OWORD block spill messages.
 
 ### 3D pipe (`render*.cc`, phase 4)
 
@@ -426,7 +433,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - 1D arrays and mipmapped 1D textures;
   - texture units 16 and above.
 
-  Shaders the backend rejects (register pressure, more than 32 VUE slots) fall back per shader.
+  Shaders the backend rejects (more than 32 VUE slots) fall back per shader.
 - **Temp arrays:** up to 48 GRFs in total stay in registers, larger arrays live in scratch memory
   (`plan_scratch` in `eu/isel.cc`). Elements are dwords per lane, accessed with byte scattered messages on
   the stateless surface; g0.5 and g0.3 give the thread's base and size. `scratch_ready` grows one buffer per
@@ -441,7 +448,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
     depth clamp, shadow samplers.
   - Limits: 16384 for 2D and cube textures, 2048 for 3D and layers, 16 texture units per stage, 8 render
     targets, 16 varyings, 4096 constant vec4s.
-  - No instruction or temp limits: a shader beyond the register file runs in software.
+  - No instruction or temp limits: values beyond the register file live in scratch memory.
   - Point size up to 255.875, line width up to 7.9921875.
 
 ## Generic layers

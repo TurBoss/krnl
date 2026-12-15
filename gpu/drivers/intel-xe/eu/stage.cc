@@ -202,7 +202,7 @@ const char* Isel::prologue() {
                 for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = phys(base + 4 * sgvs + 3, Type::kUD);
             }
         }
-        ra_lo = base + 4 * slots;
+        payload_end = base + 4 * slots;
         return p.vs_attrs.failed() ? "out of memory" : nullptr;
     }
 
@@ -236,7 +236,7 @@ const char* Isel::prologue() {
     }
     p.grf_start = next, push_base = next;
     setup_base = push_base + p.push_regs;
-    ra_lo = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
+    payload_end = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
 
     for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill;
     if (p.kills) {

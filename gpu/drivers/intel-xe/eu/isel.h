@@ -23,8 +23,8 @@ public:
     const char* run();
 
     Vec<VInst> code;
-    uint32_t nv = 0;
-    uint32_t ra_lo = 0; // first register available to the allocator
+    Vec<uint8_t> size;        // GRFs per virtual register
+    uint32_t payload_end = 0; // first GRF after the thread payload
 
 private:
     const gpu::shader::Module& m;
@@ -61,6 +61,7 @@ private:
     };
     Vec<Pulled> pulled;
 
+    uint32_t new_v(uint32_t grfs = 1);
     Opnd vtmp(Type t);
     Opnd phys(uint32_t nr, Type t);
     Opnd imm(uint32_t bits, Type t);
