@@ -188,6 +188,12 @@ struct GlFbo {
     uint32_t color_tex;
 };
 
+struct StencilFace {
+    GLenum func, sfail, zfail, zpass;
+    GLint ref;
+    uint8_t mask, writemask;
+};
+
 struct SavedAttrib {
     GLbitfield mask;
     // GL_ENABLE_BIT
@@ -217,8 +223,8 @@ struct SavedAttrib {
     uint16_t clear_z16;
     uint32_t clear_z24;
     // GL_STENCIL_BUFFER_BIT
-    GLenum stencil_func, stencil_sfail, stencil_zfail, stencil_zpass;
-    uint8_t stencil_ref, stencil_mask, stencil_writemask, clear_stencil;
+    StencilFace stencil[2]; // front, back
+    uint8_t clear_stencil;
     // GL_POLYGON_BIT
     bool front_ccw;
     CullMode cull_mode;
@@ -265,8 +271,8 @@ struct GlContext {
     GLenum    depth_func, alpha_func, shade_model, poly_mode, poly_mode_front, poly_mode_back;
     GLenum    blend_eq, blend_eq_alpha, color_ctrl, color_mat_mode;
     GLenum    draw_buffer, read_buffer;
-    GLenum    stencil_func, stencil_sfail, stencil_zfail, stencil_zpass;
-    uint8_t   stencil_ref, stencil_mask, stencil_writemask, clear_stencil;
+    StencilFace stencil[2]; // front, back
+    uint8_t clear_stencil;
     uint32_t  clear_z24;
     GLenum    blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a;
     GLenum    fog_coord_src;

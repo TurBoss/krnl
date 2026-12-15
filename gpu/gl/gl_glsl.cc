@@ -1000,8 +1000,9 @@ void emit_fragment_ops() {
     w[2] = compare(g.depth_func);
     for (int f = 0; f < 2; ++f) {
         uint32_t* s = w + 3 + f * 7;
-        s[0] = compare(g.stencil_func), s[1] = stencil_op(g.stencil_sfail), s[2] = stencil_op(g.stencil_zfail);
-        s[3] = stencil_op(g.stencil_zpass), s[4] = g.stencil_ref, s[5] = g.stencil_mask, s[6] = g.stencil_writemask;
+        const StencilFace& sf = g.stencil[f];
+        s[0] = compare(sf.func), s[1] = stencil_op(sf.sfail), s[2] = stencil_op(sf.zfail);
+        s[3] = stencil_op(sf.zpass), s[4] = static_cast<uint32_t>(sf.ref), s[5] = sf.mask, s[6] = sf.writemask;
     }
     emit(key_of(GpuCmdOp::kPipeSetDepthStencil), w, 17);
 }
@@ -1823,9 +1824,9 @@ bool glsl_clear(GLbitfield mask) {
     emit_fragment_ops();
     const bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && g.color_mask != 0u && g.draw_buffer != GL_NONE;
     const bool clr_d = (mask & GL_DEPTH_BUFFER_BIT) != 0u && g.depth_write;
-    const bool clr_s = (mask & GL_STENCIL_BUFFER_BIT) != 0u && g.z_is_24s8 && g.stencil_writemask != 0u;
+    const bool clr_s = (mask & GL_STENCIL_BUFFER_BIT) != 0u && g.z_is_24s8 && g.stencil[0].writemask != 0u;
     if (!clr_c && !clr_d && !clr_s) return true;
-    const bool full_masks = (!clr_c || g.color_mask == 0xfu) && (!clr_s || g.stencil_writemask == 0xffu);
+    const bool full_masks = (!clr_c || g.color_mask == 0xfu) && (!clr_s || g.stencil[0].writemask == 0xffu);
     auto send_clear = [&](uint32_t cm) {
         uint32_t w[8];
         hdr(w, GpuCmdOp::kPipeClear, 8);
