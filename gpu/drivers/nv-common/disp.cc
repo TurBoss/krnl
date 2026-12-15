@@ -528,6 +528,25 @@ bool pick_cold_output(Gpu& d) {
     return false;
 }
 
+// Keeps the lit output (s.outp) and its armed head when its monitor answers; false leaves the choice to
+// pick_cold_output.
+bool keep_lit_output(Gpu& d) {
+    Disp& s = D(d);
+    if (s.outp < 0) return false;
+    const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
+    bool sor = false;
+    uint32_t id = 0;
+    uint8_t proto = 0;
+    if ((o.type != kDcbTmds && o.type != kDcbAnalog) || !outp_ior(s, o, sor, id, proto)) return false;
+    const uint8_t heads = sor ? s.sor_arm[id].head : s.dac_arm[id].head;
+    if (!heads || !read_edid(d, o) || s.edid.modes.empty()) {
+        s.edid = modes::EdidInfo{};
+        return false;
+    }
+    s.head = static_cast<uint32_t>(__builtin_ctz(heads));
+    return s.head < kDispHeads;
+}
+
 uint32_t max_clock(Disp& s) {
     const DcbOutput& o = s.outs[static_cast<size_t>(s.outp)];
     if (o.type == kDcbAnalog) return o.crt_maxfreq ? o.crt_maxfreq : 350000;
@@ -807,11 +826,12 @@ bool disp_init(Gpu& d, const DispClass& cls) {
     s.sor_mask = (m.rd(0x614004) & (cls.sors == 2 ? 0x03000000u : 0x0f000000u)) >> 24;
 
     s.outp = find_lit_output(d);
-    // Without a boot framebuffer (card POSTed by the driver) the first TMDS/CRT output with an EDID is lit.
-    const bool cold = s.outp < 0 && !d.base.width;
+    // Without a boot framebuffer (card POSTed by the driver, or an earlier instance of this driver left its own
+    // raster lit) a TMDS/CRT output with an EDID is lit, preferring the one already lit.
+    const bool cold = !d.base.width;
     ModeTiming boot;
     if (cold) {
-        if (!pick_cold_output(d)) return fail("no TMDS/CRT output with a monitor EDID");
+        if (!keep_lit_output(d) && !pick_cold_output(d)) return fail("no TMDS/CRT output with a monitor EDID");
         s.mode = ModeTiming{};
         s.surf = d.scanout_vram;
         s.pitch = 0;

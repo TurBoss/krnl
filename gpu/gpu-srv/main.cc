@@ -1872,6 +1872,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kEdidPath), sizeof(kEdidPath) - 1, 0, 107));
     const int32_t ep_drm = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, 0, 102));
+    {
+        // Clients and test scripts wait for this line.
+        char m[96];
+        size_t n = 0;
+        for (const char* t = "[gpu-srv] serving /dev/fb0 /dev/dri/card0 drv="; *t; ++t) m[n++] = *t;
+        for (const char* t = dev && dev->name ? dev->name : "none"; *t && n + 2 < sizeof(m); ++t) m[n++] = *t;
+        m[n++] = '\n';
+        const int32_t fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
+        if (fd >= 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                               reinterpret_cast<uintptr_t>(m), static_cast<uint32_t>(n), 0, 0));
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+        }
+    }
 
     abi::IpcMsg msg{};
     for (;;) {
