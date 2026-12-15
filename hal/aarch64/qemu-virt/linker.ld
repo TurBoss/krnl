@@ -7,7 +7,7 @@ ENTRY(_start)
 
 SECTIONS
 {
-    /* Supervisor kernel + HAL + embedded boot modules [0x40200000, 0x40600000) */
+    /* Supervisor kernel + HAL + embedded boot modules from 0x40200000; RAM above _kernel_end is usable */
     . = 0x40200000;
     _kernel_start = .;
 
@@ -43,7 +43,7 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
-    ASSERT(_kernel_end <= 0x40A00000, "Kernel image exceeds 8 MiB reserved region")
+    ASSERT(_kernel_end <= 0x48000000, "Kernel image exceeds the 128 MiB boot mapping")
 
     /DISCARD/ : {
         *(.eh_frame)
