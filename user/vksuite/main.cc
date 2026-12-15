@@ -608,13 +608,20 @@ void test_draw() {
     Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
     quad(v, -1, -1, 0, 1, 1, 0, 0);       // left half red
     quad(v + 6, 0, 0, 1, 1, 0, 1, 0);     // bottom right quarter green, tinted below
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_OCCLUSION, qci.queryCount = 1;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    check_vk(vkCreateQueryPool(C.dev, &qci, nullptr, &qp), "occlusion query pool");
     begin();
+    vkCmdResetQueryPool(C.cmd, qp, 0, 1);
     const VkClearValue cc = clear_color(0, 0, 1, 1);
     begin_pass(rp, fb, &cc, 1);
     vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     bind_vb();
     push(0, 0, 0, kWhite);
+    vkCmdBeginQuery(C.cmd, qp, 0, C.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndQuery(C.cmd, qp, 0);
     const float half[4] = {1, 0.5f, 1, 1};
     push(0, 0, 0, half);
     vkCmdDraw(C.cmd, 6, 1, 6, 0);
@@ -626,6 +633,11 @@ void test_draw() {
     expect_px(px, W, 15, 28, {255, 0, 0, 255});
     expect_px(px, W, 24, 4, {0, 0, 255, 255});
     expect_px(px, W, 24, 24, {0, 128, 0, 255}); // vertex color * push constant tint in the fragment stage
+    uint64_t samples = 0;
+    check_vk(vkGetQueryPoolResults(C.dev, qp, 0, 1, sizeof(samples), &samples, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+             "occlusion result");
+    check(C.features.occlusionQueryPrecise ? samples == W / 2 * H : samples > 0, "occlusion samples of the left half");
+    vkDestroyQueryPool(C.dev, qp, nullptr);
     vkDestroyPipeline(C.dev, p, nullptr);
     vkDestroyFramebuffer(C.dev, fb, nullptr);
     vkDestroyRenderPass(C.dev, rp, nullptr);
@@ -1382,6 +1394,7 @@ bool init() {
     qci.queueFamilyIndex = 0, qci.queueCount = 1, qci.pQueuePriorities = &prio;
     VkPhysicalDeviceFeatures want{};
     want.multiDrawIndirect = C.features.multiDrawIndirect;
+    want.occlusionQueryPrecise = C.features.occlusionQueryPrecise;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci, dci.pEnabledFeatures = &want;
     if (!check_vk(vkCreateDevice(C.phys, &dci, nullptr, &C.dev), "vkCreateDevice")) return false;
@@ -1421,7 +1434,11 @@ void shutdown() {
 
 } // namespace
 
-extern "C" int main() {
+#if __STDC_HOSTED__
+int main() {
+#else
+extern "C" int main() { // krnl libc entry
+#endif
     test_instance_queries();
     if (init()) {
         test_physical_device();
