@@ -146,9 +146,13 @@ inline constexpr uint32_t kSpawnCore1  = 1u << 10;// op_flags bit: schedule dyna
 inline constexpr uint32_t kSpawnServer = 1u << 11;// op_flags bit: grant kCapServer & is_server=true (requires kCapSpawn)
 // kSpawnElfBuf: aux[0..1] gives the address and byte length of consecutive
 // NUL-terminated strings (including argv[0]). Otherwise it is a command line.
+// There is no fixed argument count or per-argument limit: the kernel copies the
+// block into per-task storage sized at runtime. Arguments plus the inherited
+// environment must fit the kernel's ARG_MAX budget (a quarter of the per-task
+// stack reservation, further bounded by installed memory, like Linux), else
+// the spawn fails with kErrTooBig. Children read the exact NUL-separated block
+// back from /proc/argv; /proc/args keeps the legacy space-joined text form.
 inline constexpr uint32_t kSpawnArgv = 1u << 12;
-inline constexpr size_t kSpawnArgBytes = 128;
-inline constexpr size_t kSpawnArgCount = 15;
 // kSpawn aux[2] stdio inheritance: kSpawnStdio passes the caller's fd (bits 16-31) as the child's
 // fd 0 and fd (bits 0-15) as fd 1, kSpawnStderr passes fd (bits 48-63) as fd 2. 0xFFFF skips a slot.
 inline constexpr uint64_t kSpawnStdio  = 1ULL << 32;
@@ -244,6 +248,7 @@ enum ErrCode : int32_t {
     kErrReset    = -8,
     kErrExists   = -9,
     kErrIo       = -10, // hardware access faulted
+    kErrTooBig   = -11, // argument list/environment exceeds the kernel's ARG_MAX budget (E2BIG)
     kErrTimedOut = -110,
 };
 

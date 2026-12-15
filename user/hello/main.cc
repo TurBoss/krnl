@@ -41,6 +41,16 @@ uintptr_t client_shm_va() {
     return sub + static_cast<uint32_t>(frame[(depth & 3u) * 512u]);
 }
 
+[[gnu::noinline]] bool deep_stack_syscall_ok(abi::IoRing& ring) {
+    // 72 KiB stack buffer (untouched): kernel copy_to_user must demand-fault the lazy stack page.
+    char deep_buf[72u * 1024u];
+    const int32_t fd = usr::p9_open(ring, "/proc/cwd", abi::kOpenRead);
+    if (fd < 0) return false;
+    const int32_t n = usr::p9_read(ring, fd, &deep_buf[0], 64u);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 95));
+    return n > 0 && deep_buf[0] == '/';
+}
+
 uint32_t parse_meminfo_field(abi::IoRing& ring, const char* key) {
     const int32_t fd = usr::p9_open(ring, "/proc/meminfo", abi::kOpenRead);
     if (fd < 0) return 0;
@@ -596,6 +606,36 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         for (;;) {}
     }
 
+    // Dynamic long-argv verification (mode == 19): read /proc/argv (> 128 B, > 15 args).
+    if (mode == 19u) {
+        char buf[1024]{};
+        const int32_t fd = usr::p9_open(ring, "/proc/argv", abi::kOpenRead);
+        int32_t n = -1;
+        if (fd >= 0) {
+            n = usr::p9_read(ring, fd, buf, sizeof(buf));
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 96));
+        }
+        size_t argc = 0;
+        const char* last = nullptr;
+        if (n > 256) {
+            for (int32_t i = 0; i < n; ++i) {
+                if (i == 0 || buf[i - 1] == '\0') last = &buf[i];
+                if (buf[i] == '\0') ++argc;
+            }
+        }
+        static constexpr char kExpectLast[] = "arg23-0123456789abcdef";
+        bool last_ok = (last != nullptr);
+        if (last_ok) {
+            for (size_t i = 0; i < sizeof(kExpectLast); ++i) {
+                if (last[i] != kExpectLast[i]) { last_ok = false; break; }
+            }
+        }
+        const bool ok = (n > 256 && argc == 24u && buf[0] == 'h' && buf[1] == 'e' && last_ok);
+        usr::queue_exit(ring, ok ? 0u : 1u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
+
     // Milestone 78: Demand-zero paging (kMapLazy) + automatic stack growth + guard page (mode == 15).
     if (mode == 15u) {
         const uint32_t free0 = parse_meminfo_field(ring, "free_pages=");
@@ -622,17 +662,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             }
         }
 
-        // Grow user stack past initial 8 KiB (~16 KiB recursion depth).
+        // Grow user stack past 64 KiB (~74 KiB recursion depth) and pass an untouched
+        // 72 KiB stack buffer directly to a syscall (copy_to_user demand-faulting).
         const uint32_t st0 = parse_meminfo_field(ring, "stack=");
-        const uint32_t sum = grow_stack_sum(7u);
+        const uint32_t sum = grow_stack_sum(36u);
         const uint32_t st1 = parse_meminfo_field(ring, "stack=");
-        const bool stack_ok = (sum == 28u && st1 > st0);
+        const bool deep_ok = deep_stack_syscall_ok(ring);
+        const bool stack_ok = (sum == 666u && st1 > st0 && deep_ok);
 
-        // Guard page verification: forked child recurses past 64 KiB and must be fault-killed.
+        // Guard page verification: forked child probes past the stack reservation and must trap.
         bool guard_ok = false;
         const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 93));
         if (pid == 0) {
-            (void)grow_stack_sum(34u);
+            volatile uint8_t anchor = 0;
+            const uintptr_t base = reinterpret_cast<uintptr_t>(&anchor) & ~static_cast<uintptr_t>(4095u);
+            for (uintptr_t off = 64u * 1024u; off <= 16u * 1024u * 1024u; off += 64u * 1024u) {
+                volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(base - off);
+                *p = 1u;
+            }
             usr::queue_exit(ring, 0u);
             abi::sys_ring_enter(&ring, 0);
             for (;;) {}

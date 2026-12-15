@@ -7,6 +7,7 @@
 #include "abi/pci.h"
 #include "abi/ring.h"
 #include "abi/syscall.h"
+#include "bytebuf.h"
 #include "elf.h"
 #include "hal/fdt.h"
 #include "hal/hal.h"
@@ -315,6 +316,7 @@ enum class FdKind : uint8_t {
     kDevIsa      = 34,// Virtual /dev/isa (ISA & ISAPnP 1.0a bus enumeration)
     kProcCpuTopo = 35,// Virtual /proc/cputopo (per-CPU package/die/core/thread ids)
     kProcLoadAvg = 36,// Virtual /proc/loadavg (one-, five- and fifteen-minute averages)
+    kProcArgv    = 37,// Virtual /proc/argv (exact NUL-separated argv block)
 };
 
 struct PciDevice {
@@ -884,13 +886,13 @@ struct Task {
     hal::VirtAddr pinned_ring_va;
     abi::IoRing* pinned_ring_ptr;
     char name[16];
-    char args[abi::kSpawnArgBytes];
+    // Runtime-sized per-task strings (released by release_task_strings()):
+    // args: packed NUL-terminated argv strings (argv[0] first, may be empty),
+    // env: whitespace-separated KEY=VAL text, cwd: normalized absolute path.
+    kern::ByteBuf args;
     bool reserve_stdio;
-    size_t args_len;
-    char env[192];
-    size_t env_len;
-    char cwd[64];
-    size_t cwd_len;
+    kern::ByteBuf env;
+    kern::ByteBuf cwd;
     uint32_t id;
     uint32_t parent_tid;
     uint32_t caps;
@@ -962,6 +964,44 @@ struct Task {
 };
 
 Task g_tasks[kMaxTasks];
+
+// Frees the runtime-sized argv/env/cwd storage of a task slot.
+void release_task_strings(Task& t) {
+    t.args.release();
+    t.env.release();
+    t.cwd.release();
+}
+
+// RLIMIT_STACK-style user stack reservation: Linux's 8 MiB default where the
+// per-process VA window is large, at most 1/16 of the window on small ones.
+// Only the argv/env frame is mapped eagerly; the rest faults in on demand.
+size_t user_stack_reserve() {
+    constexpr size_t kDefault = 8u * 1024u * 1024u;
+    const size_t page = g_boot->page_size;
+    size_t r = static_cast<size_t>(g_boot->user_vsize >> 4);
+    if (r > kDefault) r = kDefault;
+    r &= ~(page - 1u);
+    return r < 16u * page ? 16u * page : r;
+}
+
+// Lowest stack VA; the page below it stays unmapped as the guard page.
+hal::VirtAddr user_stack_low() {
+    return g_boot->user_vbase + g_boot->user_vsize - static_cast<hal::VirtAddr>(user_stack_reserve());
+}
+
+// Highest VA that mmap/shm placement may use (exclusive): below the stack guard page.
+hal::VirtAddr user_mmap_limit() {
+    return user_stack_low() - g_boot->page_size;
+}
+
+// ARG_MAX: bytes of argv strings plus environment that a spawn/exec may pass.
+// Like Linux, a quarter of the stack reservation, and at most 1/64 of RAM.
+size_t arg_max_bytes() {
+    size_t budget = user_stack_reserve() / 4u;
+    const uint64_t mem = g_pmm.total_usable_bytes() >> 6;
+    if (mem < budget) budget = static_cast<size_t>(mem);
+    return budget;
+}
 
 struct alignas(64) PerCpu {
     size_t current_idx = kMaxTasks;
@@ -1110,6 +1150,25 @@ inline size_t& current_idx_ref() {
 inline Task* current_task() {
     const size_t idx = g_per_cpu[current_cpu()].current_idx;
     return (idx < g_task_count) ? &g_tasks[idx] : nullptr;
+}
+
+bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write);
+bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write);
+
+bool copy_from_user(void* dst, hal::VirtAddr src, size_t len) {
+    if (g_hal->copy_from_user(dst, src, len)) return true;
+    if (len == 0) return false;
+    Task* t = current_task();
+    if (!t || !fault_user_range(t, src, len, false)) return false;
+    return g_hal->copy_from_user(dst, src, len);
+}
+
+bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
+    if (g_hal->copy_to_user(dst, src, len)) return true;
+    if (len == 0) return false;
+    Task* t = current_task();
+    if (!t || !fault_user_range(t, dst, len, true)) return false;
+    return g_hal->copy_to_user(dst, src, len);
 }
 
 void kick_idle_cpu_for(size_t task_idx) {
@@ -1472,7 +1531,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     char path_buf[sizeof(g_services[0].path)]{};
-    if (!g_hal->copy_from_user(path_buf, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+    if (!copy_from_user(path_buf, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
         return abi::kErrPerm;
     }
     path_buf[sqe.len] = '\0';
@@ -1512,8 +1571,8 @@ int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
     const size_t limit = ((t->caps & kCapSuper) != 0) ? kMaxBinds : kMaxTaskBinds;
     for (size_t i = 0; i < limit; ++i) {
         if (!table[i].active) {
-            if (!g_hal->copy_from_user(table[i].alias, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
-                !g_hal->copy_from_user(table[i].target, static_cast<hal::VirtAddr>(sqe.aux[0]),
+            if (!copy_from_user(table[i].alias, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
+                !copy_from_user(table[i].target, static_cast<hal::VirtAddr>(sqe.aux[0]),
                                        static_cast<size_t>(sqe.aux[1]))) {
                 return abi::kErrPerm;
             }
@@ -1563,8 +1622,8 @@ int32_t handle_mount(Task* t, const abi::Sqe& sqe) {
     }
     char mnt[32];
     char srv[32];
-    if (!g_hal->copy_from_user(mnt, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
-        !g_hal->copy_from_user(srv, static_cast<hal::VirtAddr>(sqe.aux[0]), static_cast<size_t>(sqe.aux[1]))) {
+    if (!copy_from_user(mnt, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
+        !copy_from_user(srv, static_cast<hal::VirtAddr>(sqe.aux[0]), static_cast<size_t>(sqe.aux[1]))) {
         return abi::kErrPerm;
     }
     mnt[sqe.len] = '\0';
@@ -1604,7 +1663,7 @@ int32_t handle_unmount(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     char mnt[32];
-    if (!g_hal->copy_from_user(mnt, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+    if (!copy_from_user(mnt, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
         return abi::kErrPerm;
     }
     mnt[sqe.len] = '\0';
@@ -1664,7 +1723,7 @@ void resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, char out[6
     if (raw_len > 0 && raw[0] == '/') {
         for (size_t i = 0; i < raw_len && tlen + 1 < sizeof(tmp); ++i) tmp[tlen++] = raw[i];
     } else {
-        for (size_t i = 0; i < t->cwd_len && tlen + 1 < sizeof(tmp); ++i) tmp[tlen++] = t->cwd[i];
+        for (size_t i = 0; i < t->cwd.size() && tlen + 1 < sizeof(tmp); ++i) tmp[tlen++] = t->cwd.data()[i];
         if (tlen == 0 || tmp[tlen - 1] != '/') {
             if (tlen + 1 < sizeof(tmp)) tmp[tlen++] = '/';
         }
@@ -1764,7 +1823,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrInval;
     }
     char raw_path[65];
-    if (!g_hal->copy_from_user(raw_path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+    if (!copy_from_user(raw_path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
         return abi::kErrPerm;
     }
     raw_path[sqe.len] = '\0';
@@ -1846,6 +1905,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (str_eq(resolved, resolved_len, "/proc/args")) {
         return alloc_fd(t, FdKind::kProcArgs, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/argv")) {
+        return alloc_fd(t, FdKind::kProcArgv, 0, sqe.op_flags);
     }
     if (str_eq(resolved, resolved_len, "/proc/env")) {
         return alloc_fd(t, FdKind::kProcEnv, 0, sqe.op_flags);
@@ -1990,7 +2052,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
                 info.kind = (u >> 28) & 0xFu;
                 info.size = u & 0x0FFFFFFFu;
                 info.blocks = (info.size + 511u) / 512u;
-                if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &info, sizeof(info))) {
+                if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &info, sizeof(info))) {
                     return abi::kErrPerm;
                 }
             }
@@ -2002,7 +2064,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         return abi::kErrInval;
     }
     char raw_path[65];
-    if (!g_hal->copy_from_user(raw_path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+    if (!copy_from_user(raw_path, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
         return abi::kErrPerm;
     }
     raw_path[sqe.len] = '\0';
@@ -2022,7 +2084,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
                     info.kind = 1u;
                     info.size = static_cast<uint32_t>(g_boot->modules[i].size);
                     info.blocks = (info.size + 511u) / 512u;
-                    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &info, sizeof(info))) {
+                    if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &info, sizeof(info))) {
                         return abi::kErrPerm;
                     }
                 }
@@ -2092,8 +2154,8 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrInval;
     }
     char raw_src[65], raw_dst[65];
-    if (!g_hal->copy_from_user(raw_src, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
-        !g_hal->copy_from_user(raw_dst, static_cast<hal::VirtAddr>(sqe.aux[0]), static_cast<size_t>(sqe.aux[1]))) {
+    if (!copy_from_user(raw_src, static_cast<hal::VirtAddr>(sqe.addr), sqe.len) ||
+        !copy_from_user(raw_dst, static_cast<hal::VirtAddr>(sqe.aux[0]), static_cast<size_t>(sqe.aux[1]))) {
         return abi::kErrPerm;
     }
     raw_src[sqe.len] = '\0';
@@ -2233,7 +2295,7 @@ int32_t emit_read_span(const abi::Sqe& sqe, const void* data, size_t rem, bool n
         }
         return static_cast<int32_t>(copy_len);
     }
-    if (copy_len > 0 && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), ptr, copy_len)) {
+    if (copy_len > 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), ptr, copy_len)) {
         return abi::kErrPerm;
     }
     return static_cast<int32_t>(copy_len);
@@ -2291,10 +2353,10 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
             if (!validate_shm_range(sid, sqe.offset, n) || sid - 1u >= kMaxShmObjects ||
                 (t->shm_mask & (1ULL << (sid - 1u))) == 0 ||
-                !g_hal->copy_from_user(cmd, t->shm_vas[sid - 1u] + static_cast<hal::VirtAddr>(sqe.offset), n)) {
+                !copy_from_user(cmd, t->shm_vas[sid - 1u] + static_cast<hal::VirtAddr>(sqe.offset), n)) {
                 return abi::kErrInval;
             }
-        } else if (n > 0 && !g_hal->copy_from_user(cmd, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+        } else if (n > 0 && !copy_from_user(cmd, static_cast<hal::VirtAddr>(sqe.addr), n)) {
             return abi::kErrInval;
         }
         uint64_t val = 0;
@@ -2316,10 +2378,10 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
             if (!validate_shm_range(sid, sqe.offset, n) || sid - 1u >= kMaxShmObjects ||
                 (t->shm_mask & (1ULL << (sid - 1u))) == 0 ||
-                !g_hal->copy_from_user(cmd, t->shm_vas[sid - 1u] + static_cast<hal::VirtAddr>(sqe.offset), n)) {
+                !copy_from_user(cmd, t->shm_vas[sid - 1u] + static_cast<hal::VirtAddr>(sqe.offset), n)) {
                 return abi::kErrInval;
             }
-        } else if (n > 0 && !g_hal->copy_from_user(cmd, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+        } else if (n > 0 && !copy_from_user(cmd, static_cast<hal::VirtAddr>(sqe.addr), n)) {
             return abi::kErrInval;
         }
         while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' || cmd[n - 1] == ' ')) --n;
@@ -2340,7 +2402,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         size_t n = sqe.len;
         if (n >= sizeof(cmd_buf)) n = sizeof(cmd_buf) - 1;
         if (n == 0) return abi::kErrInval;
-        if (!g_hal->copy_from_user(cmd_buf, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+        if (!copy_from_user(cmd_buf, static_cast<hal::VirtAddr>(sqe.addr), n)) {
             return abi::kErrPerm;
         }
         cmd_buf[n] = '\0';
@@ -2430,13 +2492,14 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrNoEnt;
     }
     if (fd.kind == FdKind::kProcEnv) {
-        size_t n = sqe.len;
-        if (n >= sizeof(t->env)) n = sizeof(t->env) - 1;
-        if (n > 0 && !g_hal->copy_from_user(t->env, static_cast<hal::VirtAddr>(sqe.addr), n)) {
+        const size_t n = sqe.len;
+        if (n > arg_max_bytes()) return abi::kErrTooBig;
+        if (!t->env.reserve(n)) return abi::kErrNoMem;
+        if (n > 0 && !copy_from_user(t->env.data(), static_cast<hal::VirtAddr>(sqe.addr), n)) {
+            t->env.clear();
             return abi::kErrPerm;
         }
-        t->env[n] = '\0';
-        t->env_len = n;
+        t->env.set_size(n);
         return static_cast<int32_t>(n);
     }
     if (fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
@@ -2479,7 +2542,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         while (done < n) {
             uint32_t chunk = n - done;
             if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
-            if (!g_hal->copy_from_user(tmp, src_va + done, chunk)) {
+            if (!copy_from_user(tmp, src_va + done, chunk)) {
                 if (done == 0) return abi::kErrPerm;
                 break;
             }
@@ -2563,7 +2626,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     msg.len = len;
     msg.shm_id = 0;
     msg.shm_offset = 0;
-    if (len > 0 && !g_hal->copy_from_user(msg.data, static_cast<hal::VirtAddr>(sqe.addr), len)) {
+    if (len > 0 && !copy_from_user(msg.data, static_cast<hal::VirtAddr>(sqe.addr), len)) {
         return abi::kErrPerm;
     }
     if (svc.remote_cpu != 0) {
@@ -2649,7 +2712,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             for (uint32_t i = 0; i < chunk; ++i) {
                 tmp[i] = p.buf[(p.head + i) % kPipeBufCap];
             }
-            if (!g_hal->copy_to_user(dst_va + done, tmp, chunk)) {
+            if (!copy_to_user(dst_va + done, tmp, chunk)) {
                 if (done > 0) wake_pipe_waiters(fd.service_idx, 2);
                 return (done > 0) ? static_cast<int32_t>(done) : abi::kErrPerm;
             }
@@ -2660,7 +2723,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t pshm = p.passed_shm;
             p.passed_shm = 0;
             if (pshm != 0) shm_grant(current_idx_ref(), pshm);
-            g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pshm, sizeof(pshm));
+            copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pshm, sizeof(pshm));
         }
         wake_pipe_waiters(fd.service_idx, 2);
         return static_cast<int32_t>(done);
@@ -2670,7 +2733,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
         uint64_t ticks = g_timer_ticks;
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ticks, sizeof(ticks))) {
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ticks, sizeof(ticks))) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(sizeof(ticks));
@@ -2767,13 +2830,25 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcCwd) {
-        return emit_read_result(sqe, t->cwd, t->cwd_len);
+        return emit_read_result(sqe, t->cwd.data(), t->cwd.size());
+    }
+    if (fd.kind == FdKind::kProcArgv) {
+        return emit_read_result(sqe, t->args.data(), t->args.size(), false);
     }
     if (fd.kind == FdKind::kProcArgs) {
-        return emit_read_result(sqe, t->args, t->args_len, false);
+        // Legacy text form: the packed strings joined by single spaces.
+        const size_t n = t->args.empty() ? 0u : t->args.size() - 1u;
+        kern::ByteBuf text{};
+        if (!text.reserve(n)) return abi::kErrNoMem;
+        const char* src = t->args.data();
+        for (size_t i = 0; i < n; ++i) text.data()[i] = src[i] == '\0' ? ' ' : src[i];
+        text.set_size(n);
+        const int32_t rc = emit_read_result(sqe, text.data(), n, false);
+        text.release();
+        return rc;
     }
     if (fd.kind == FdKind::kProcEnv) {
-        return emit_read_result(sqe, t->env, t->env_len);
+        return emit_read_result(sqe, t->env.data(), t->env.size());
     }
     if (fd.kind == FdKind::kBootElf) {
         if (fd.server_fid >= g_boot->module_count) return abi::kErrNoEnt;
@@ -2848,7 +2923,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             if (n == 0) break;
             if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
-            else if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) return abi::kErrPerm;
+            else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) return abi::kErrPerm;
             done += n;
         }
         if (shm && done < sqe.len) {
@@ -2884,7 +2959,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         size_t done = 0;
         while (done < rem) {
             const size_t c = (rem - done > sizeof(kZeros)) ? sizeof(kZeros) : (rem - done);
-            if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), kZeros, c)) return abi::kErrPerm;
+            if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), kZeros, c)) return abi::kErrPerm;
             done += c;
         }
         return static_cast<int32_t>(rem);
@@ -3316,7 +3391,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg";
+            out += "ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -3423,7 +3498,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             val = g_per_cpu[g_sec_cpu_id].reply_val;
         }
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &val, sizeof(uint32_t))) {
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &val, sizeof(uint32_t))) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(sizeof(uint32_t));
@@ -3629,7 +3704,7 @@ int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     abi::PollFd pfds[8]{};
-    if (!g_hal->copy_from_user(pfds, static_cast<hal::VirtAddr>(sqe.addr), count * sizeof(abi::PollFd))) {
+    if (!copy_from_user(pfds, static_cast<hal::VirtAddr>(sqe.addr), count * sizeof(abi::PollFd))) {
         return abi::kErrPerm;
     }
     int32_t ready = 0;
@@ -3688,7 +3763,7 @@ int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
         pfds[i].revents = static_cast<uint16_t>(rev & (pfds[i].events | abi::kPollHup | abi::kPollNval));
         if (pfds[i].revents != 0) ++ready;
     }
-    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pfds, count * sizeof(abi::PollFd))) {
+    if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pfds, count * sizeof(abi::PollFd))) {
         return abi::kErrPerm;
     }
     return ready;
@@ -3714,7 +3789,7 @@ int32_t handle_pipe(Task* t, const abi::Sqe& sqe) {
             g_pipes[i].tail = 0;
             g_pipes[i].passed_shm = 0;
             const int32_t pair[2] = {rfd, wfd};
-            if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pair, sizeof(pair))) {
+            if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pair, sizeof(pair))) {
                 t->fds[rfd].kind = FdKind::kNone;
                 t->fds[wfd].kind = FdKind::kNone;
                 g_pipes[i].active = false;
@@ -3756,7 +3831,7 @@ int32_t handle_socketpair(Task* t, const abi::Sqe& sqe) {
         g_pipes[idx].passed_shm = 0;
     }
     const int32_t pair[2] = {fd0, fd1};
-    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pair, sizeof(pair))) {
+    if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pair, sizeof(pair))) {
         t->fds[fd0].kind = FdKind::kNone;
         t->fds[fd1].kind = FdKind::kNone;
         g_pipes[pa].active = false;
@@ -3770,7 +3845,7 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     ServiceEndpoint& svc = g_services[endpoint];
     abi::IpcMsg& msg = svc.queue[svc.head % kServiceQueueCap];
     msg.reserved = (msg.reserved & 0xFFFF0000u) | endpoint;
-    if (!g_hal->copy_to_user(dst, &msg, sizeof(msg))) return abi::kErrPerm;
+    if (!copy_to_user(dst, &msg, sizeof(msg))) return abi::kErrPerm;
     ++svc.head;
     if (svc.head == svc.tail) g_ready_services &= ~(1ULL << endpoint);
     return static_cast<int32_t>(sizeof(msg));
@@ -3952,7 +4027,7 @@ int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, 
     const bool hal_window = g_boot->dev_vsize != 0;
     const hal::VirtAddr base = hal_window ? g_boot->dev_vbase : default_mmap_base();
     const hal::VirtAddr end = hal_window ? g_boot->dev_vbase + g_boot->dev_vsize
-                                         : g_boot->user_vbase + g_boot->user_vsize - 17u * page_sz;
+                                         : user_mmap_limit();
     if (bytes > static_cast<uint64_t>(end - base)) return abi::kErrNoMem;
     // 2 MiB alignment for large apertures keeps page-table usage dense.
     const hal::VirtAddr align = (bytes >= 0x200000u) ? 0x200000u : page_sz;
@@ -4085,7 +4160,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         abi::PciCfgWrite w{};
         const uint16_t reg = static_cast<uint16_t>(sqe.aux[1] & 0xFFCu);
         if (sqe.len < sizeof(w) || reg < abi::kPciCfgDevSpecific || !g_hal->pci_read32 || !g_hal->pci_write32 ||
-            !g_hal->copy_from_user(&w, static_cast<hal::VirtAddr>(sqe.addr), sizeof(w))) {
+            !copy_from_user(&w, static_cast<hal::VirtAddr>(sqe.addr), sizeof(w))) {
             return abi::kErrInval;
         }
         const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
@@ -4107,7 +4182,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             if (sqe.len < sizeof(uint64_t)) return abi::kErrInval;
             uint64_t v = 0;
             rc = cpu_reg_read_on(static_cast<hal::CpuId>(sqe.aux[0]), static_cast<uint32_t>(sqe.aux[1]), &v);
-            if (rc == abi::kErrOk && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &v, sizeof(v))) {
+            if (rc == abi::kErrOk && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &v, sizeof(v))) {
                 rc = abi::kErrPerm;
             }
         } else if (g_hal->sideband_read) {
@@ -4115,7 +4190,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             uint32_t v = 0;
             rc = hw_reg_status(g_hal->sideband_read(static_cast<uint32_t>(sqe.aux[2]), static_cast<uint32_t>(sqe.aux[0]),
                                                     static_cast<uint32_t>(sqe.aux[1]), &v));
-            if (rc == abi::kErrOk && !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &v, sizeof(v))) {
+            if (rc == abi::kErrOk && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &v, sizeof(v))) {
                 rc = abi::kErrPerm;
             }
         }
@@ -4153,7 +4228,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     if (sqe.len < sizeof(uint32_t) || !g_hal->pci_read32) return abi::kErrInval;
                     const uint16_t reg = static_cast<uint16_t>(sqe.aux[1] & 0xFFCu);
                     const uint32_t val = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
-                    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &val, sizeof(val))) {
+                    if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &val, sizeof(val))) {
                         return abi::kErrPerm;
                     }
                     return abi::kErrOk;
@@ -4260,7 +4335,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     info.fb_boot_bpp    = g_boot->fb_bpp ? g_boot->fb_bpp : 32u;
                     break;
                 }
-                if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+                if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
                     return abi::kErrPerm;
                 }
                 return abi::kErrOk;
@@ -4296,7 +4371,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             info.present = 1;
             info.io_port = dev_io;
         }
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
             return abi::kErrPerm;
         }
         return abi::kErrOk;
@@ -4449,7 +4524,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             info.mapped_bytes = mapped;
             info.present = 1;
         }
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
             return abi::kErrPerm;
         }
         return abi::kErrOk;
@@ -4484,7 +4559,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         g_hal->task_grant_io(&t->ctx);
     }
 
-    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
+    if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
         return abi::kErrPerm;
     }
     return abi::kErrOk;
@@ -4576,7 +4651,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
                 : g_shm_extra_pages[shm_id - 1][page_idx];
         }
         const uint64_t pa = static_cast<uint64_t>(base_pa) + page_off;
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
             return abi::kErrPerm;
         }
         const size_t slot = static_cast<size_t>(shm_id - 1u);
@@ -4630,7 +4705,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
                       base_va + static_cast<hal::VirtAddr>(i) * page_sz,
                       static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite));
     }
-    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
+    if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
         return abi::kErrPerm;
     }
     return abi::kErrOk;
@@ -4893,9 +4968,11 @@ void release_task_shm(Task& t) {
     }
 }
 
+struct StrBlock;
+
 bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
                     uint32_t caps, bool is_server, hal::Word entry_arg = 0,
-                    const Task* parent = nullptr);
+                    const Task* parent = nullptr, const StrBlock* args = nullptr);
 
 Task* find_task_by_id(uint32_t tid) {
     for (size_t i = 0; i < g_task_count; ++i) {
@@ -5109,7 +5186,214 @@ void reap_task(Task& child) {
     for (size_t s = 0; s < kMaxServices; ++s) {
         if (g_services[s].last_client_slot == slot) g_services[s].last_client_slot = kMaxTasks;
     }
+    release_task_strings(child);
     child.state = TaskState::kUnused;
+}
+
+// A run of argv or envp strings as kept per task: packed NUL-terminated strings
+// (the block ends in NUL), or whitespace-separated text split like a command line.
+struct StrBlock {
+    const char* s;
+    size_t len;
+    bool packed;
+
+    static bool space(char c) { return c == ' ' || c == '\t' || c == '\n'; }
+    bool starts_at(size_t i) const {
+        if (packed) return i < len && (i == 0 || s[i - 1] == '\0');
+        return i < len && !space(s[i]) && (i == 0 || space(s[i - 1]));
+    }
+    // Byte i as laid out on the user stack (text separators become NULs).
+    char at(size_t i) const { return i >= len || (!packed && space(s[i])) ? '\0' : s[i]; }
+    // Bytes on the user stack: text gains the final NUL.
+    size_t bytes() const { return packed ? len : len + 1u; }
+    size_t count() const {
+        size_t n = 0;
+        for (size_t i = 0; i < len; ++i) n += starts_at(i) ? 1u : 0u;
+        return n;
+    }
+};
+
+// Bytes the startup frame needs for argv and envp, the figure checked against
+// arg_max_bytes(): strings plus argc, both pointer arrays and their NULLs.
+size_t startup_frame_bytes(const StrBlock& argv, const StrBlock& envp) {
+    return argv.bytes() + envp.bytes() + (argv.count() + envp.count() + 3u) * sizeof(hal::Word);
+}
+
+struct ByteBufGuard {
+    kern::ByteBuf& buf;
+    ~ByteBufGuard() { buf.release(); }
+};
+
+// Stores a StrBlock into `dst` as packed NUL-terminated strings (empty if no tokens).
+bool pack_args(kern::ByteBuf& dst, const StrBlock& blk) {
+    if (blk.len == 0) {
+        dst.clear();
+        return true;
+    }
+    if (blk.packed) return dst.assign(blk.s, blk.len);
+    size_t out_len = 0;
+    size_t i = 0;
+    while (i < blk.len) {
+        while (i < blk.len && StrBlock::space(blk.s[i])) ++i;
+        if (i >= blk.len) break;
+        while (i < blk.len && !StrBlock::space(blk.s[i])) { ++out_len; ++i; }
+        ++out_len;
+    }
+    if (out_len == 0) {
+        dst.clear();
+        return true;
+    }
+    if (!dst.reserve(out_len)) return false;
+    char* d = dst.data();
+    size_t pos = 0;
+    i = 0;
+    while (i < blk.len) {
+        while (i < blk.len && StrBlock::space(blk.s[i])) ++i;
+        if (i >= blk.len) break;
+        while (i < blk.len && !StrBlock::space(blk.s[i])) d[pos++] = blk.s[i++];
+        d[pos++] = '\0';
+    }
+    dst.set_size(pos);
+    return true;
+}
+
+// Copies the user-supplied argument block of a kSpawn/kExec (aux[0]=addr, aux[1]=len)
+// into `out`, bounded only by the ARG_MAX budget together with `env`.
+int32_t copy_spawn_args(const abi::Sqe& sqe, bool packed, const kern::ByteBuf* env, kern::ByteBuf& out) {
+    out.clear();
+    if (sqe.aux[0] == 0 || sqe.aux[1] == 0) return packed ? abi::kErrInval : abi::kErrOk;
+    const size_t budget = arg_max_bytes();
+    if (sqe.aux[1] > budget) return abi::kErrTooBig;
+    const size_t n = static_cast<size_t>(sqe.aux[1]);
+    if (!out.reserve(n)) return abi::kErrNoMem;
+    if (!copy_from_user(out.data(), static_cast<hal::VirtAddr>(sqe.aux[0]), n)) return abi::kErrPerm;
+    // A text command line ends at its first NUL, as it did with the old fixed buffer.
+    size_t len = n;
+    if (!packed) {
+        for (size_t i = 0; i < n; ++i) {
+            if (out.data()[i] == '\0') { len = i; break; }
+        }
+    } else if (out.data()[n - 1] != '\0') {
+        return abi::kErrInval;
+    }
+    out.set_size(len);
+    const StrBlock argv{out.data(), len, packed};
+    const StrBlock envp{env ? env->data() : "", env ? env->size() : 0u, false};
+    return startup_frame_bytes(argv, envp) > budget ? abi::kErrTooBig : abi::kErrOk;
+}
+
+// Lays out the SysV startup stack (argc, argv[], NULL, envp[], NULL, strings) at
+// the top of the stack reservation of `aspace`. An empty argv gets argv0 alone.
+// Only the pages holding the frame (plus a little headroom for the HAL's entry
+// frame) are mapped now; they are pushed to `pages`, so the caller's error path
+// frees them. *lazy_end receives the low end of that mapping: the caller makes
+// [user_stack_low(), *lazy_end) the demand-paged stack VMA.
+int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const StrBlock& args,
+                         const char* argv0, const StrBlock& envp,
+                         hal::VirtAddr* sp_out, hal::VirtAddr* lazy_end) {
+    size_t a0len = 0;
+    while (argv0[a0len] != '\0') ++a0len;
+    const StrBlock argv = args.len > 0 ? args : StrBlock{argv0, a0len + 1u, true};
+    const size_t page = g_boot->page_size;
+    const size_t reserve = user_stack_reserve();
+    const size_t frame = startup_frame_bytes(argv, envp);
+    if (frame > reserve / 2u) return abi::kErrTooBig;
+    const size_t argc = argv.count();
+    const size_t words = argc + envp.count() + 3u;
+    const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize;
+    const hal::VirtAddr str_va =
+        (top - argv.bytes() - envp.bytes()) & ~static_cast<hal::VirtAddr>(sizeof(hal::Word) - 1u);
+    const hal::VirtAddr env_va = str_va + argv.bytes();
+    const hal::VirtAddr sp = (str_va - words * sizeof(hal::Word)) & ~static_cast<hal::VirtAddr>(15);
+#ifdef __sparc__
+    // SPARCv9 register-window spills at TL=1 write to the stack and cannot demand-fault.
+    const size_t headroom = 4u * page;
+#else
+    const size_t headroom = 512; // HAL entry frame below sp (e.g. the i386 cdecl argument)
+#endif
+    const hal::VirtAddr low = (sp - headroom) & ~static_cast<hal::VirtAddr>(page - 1u);
+    const size_t npages = static_cast<size_t>(top - low) / page;
+    if (!pages.reserve(g_pmm, pages.size() + npages)) return abi::kErrNoMem;
+    const size_t first = pages.size();
+    for (size_t i = 0; i < npages; ++i) {
+        const hal::PhysAddr pa = g_pmm.alloc_page();
+        if (pa == 0) return abi::kErrNoMem;
+        g_hal->phys_zero(pa, page);
+        const hal::VirtAddr va = low + static_cast<hal::VirtAddr>(i * page);
+        if (!g_hal->aspace_map_page(aspace, va, pa, hal::kMapRead | hal::kMapWrite)) {
+            g_pmm.free_page(pa);
+            return abi::kErrNoMem;
+        }
+        pages.push(g_pmm, pa, va, static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite));
+    }
+    // The frame lives in pages this function mapped; write it through their physical addresses.
+    auto put = [&](hal::VirtAddr va, const void* src, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(src);
+        while (n > 0) {
+            const size_t off = static_cast<size_t>(va - low);
+            const size_t pg_off = off % page;
+            size_t chunk = page - pg_off;
+            if (chunk > n) chunk = n;
+            g_hal->phys_write(pages[first + off / page].pa + pg_off, b, chunk);
+            va += chunk;
+            b += chunk;
+            n -= chunk;
+        }
+    };
+    // Strings and pointer arrays go through small bounce buffers to keep kernel stack use flat.
+    char cbuf[128];
+    auto put_strings = [&](const StrBlock& blk, hal::VirtAddr va) {
+        const size_t total = blk.bytes();
+        for (size_t done = 0; done < total;) {
+            size_t n = total - done < sizeof(cbuf) ? total - done : sizeof(cbuf);
+            for (size_t i = 0; i < n; ++i) cbuf[i] = blk.at(done + i);
+            put(va + done, cbuf, n);
+            done += n;
+        }
+    };
+    put_strings(argv, str_va);
+    put_strings(envp, env_va);
+    hal::Word wbuf[32];
+    size_t wn = 0;
+    hal::VirtAddr wva = sp;
+    auto push_word = [&](hal::Word w) {
+        wbuf[wn++] = w;
+        if (wn == sizeof(wbuf) / sizeof(wbuf[0])) {
+            put(wva, wbuf, sizeof(wbuf));
+            wva += sizeof(wbuf);
+            wn = 0;
+        }
+    };
+    push_word(static_cast<hal::Word>(argc));
+    for (size_t i = 0; i < argv.len; ++i) {
+        if (argv.starts_at(i)) push_word(static_cast<hal::Word>(str_va + i));
+    }
+    push_word(0);
+    for (size_t i = 0; i < envp.len; ++i) {
+        if (envp.starts_at(i)) push_word(static_cast<hal::Word>(env_va + i));
+    }
+    push_word(0);
+    if (wn > 0) put(wva, wbuf, wn * sizeof(hal::Word));
+    *sp_out = sp;
+    *lazy_end = low;
+    return abi::kErrOk;
+}
+
+// Describes the demand-paged part of the user stack below the eagerly mapped frame.
+void set_stack_vma(Vma& v, hal::VirtAddr lazy_end) {
+    const hal::VirtAddr low = user_stack_low();
+    if (lazy_end <= low) {
+        v.kind = VmaKind::kFree;
+        return;
+    }
+    v.kind      = VmaKind::kAnon;
+    v.flags     = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite | kPageFlagLazy);
+    v.has_guard = 0;
+    v.svc_fd    = 0xFFu;
+    v.file_off  = 0;
+    v.mod_idx   = 0xFFFFFFFFu;
+    v.start     = low;
+    v.end       = lazy_end;
 }
 
 struct DynamicElfStage {
@@ -5130,8 +5414,16 @@ struct DynamicElfStage {
 #endif
         data = reinterpret_cast<uint8_t*>(kDirectBase + static_cast<uintptr_t>(pa));
         if (!g_hal->copy_from_user(data, user_va, len)) {
-            release();
-            return false;
+            bool faulted = false;
+            {
+                KernLockGuard guard;
+                Task* t = current_task();
+                faulted = (t != nullptr && fault_user_range(t, user_va, len, false));
+            }
+            if (!faulted || !g_hal->copy_from_user(data, user_va, len)) {
+                release();
+                return false;
+            }
         }
         return true;
     }
@@ -5151,18 +5443,13 @@ struct DynamicElfStage {
 [[gnu::noinline]] bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
                      bool is_server, hal::Word entry_arg, const Task* parent,
-                     const char* init_args, size_t init_args_len, bool packed_args) {
+                     const StrBlock& args) {
     if (elf_size < 52 || elf_data[0] != 0x7Fu || elf_data[1] != 'E' ||
         elf_data[2] != 'L' || elf_data[3] != 'F') {
         return false;
     }
     const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);
     const hal::VirtAddr pie_bias = boot.user_vbase + 0x40000 + ((task_id & 7u) * 0x10000);
-    constexpr size_t kUserStackPages = 4; // 16 KiB user stack
-    const hal::VirtAddr stack_top = boot.user_vbase + boot.user_vsize;
-    const hal::VirtAddr stack_base = stack_top - static_cast<hal::VirtAddr>(kUserStackPages * boot.page_size);
-    hal::PhysAddr stack_pas[kUserStackPages]{};
-    hal::VirtAddr stack_vas[kUserStackPages]{};
 
     if (release_lock) kern_lock_release();
     const hal::AspaceId aspace = g_hal->aspace_create();
@@ -5178,40 +5465,15 @@ struct DynamicElfStage {
         if (release_lock) kern_lock_acquire();
         return false;
     }
-    bool stack_ok = true;
-    for (size_t spg = 0; spg < kUserStackPages; ++spg) {
-        const hal::PhysAddr spa = g_pmm.alloc_page();
-        if (spa == 0) {
-            for (size_t k = 0; k < spg; ++k) g_pmm.free_page(stack_pas[k]);
-            stack_ok = false;
-            break;
-        }
-        g_hal->phys_zero(spa, boot.page_size);
-        const hal::VirtAddr sva = stack_base + static_cast<hal::VirtAddr>(spg * boot.page_size);
-        if (!g_hal->aspace_map_page(aspace, sva, spa, hal::kMapRead | hal::kMapWrite)) {
-            g_pmm.free_page(spa);
-            for (size_t k = 0; k < spg; ++k) g_pmm.free_page(stack_pas[k]);
-            stack_ok = false;
-            break;
-        }
-        stack_pas[spg] = spa;
-        stack_vas[spg] = sva;
-    }
-    if (stack_ok && !elf.pages.reserve(g_pmm, elf.pages.size() + kUserStackPages)) {
-        for (size_t k = 0; k < kUserStackPages; ++k) g_pmm.free_page(stack_pas[k]);
-        stack_ok = false;
-    }
-    if (!stack_ok) {
+    if (release_lock) kern_lock_acquire();
+    // Build the startup stack under the kernel lock: it reads the parent's environment.
+    hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
+    const StrBlock envp{parent ? parent->env.data() : "", parent ? parent->env.size() : 0u, false};
+    if (build_user_stack(aspace, elf.pages, args, name, envp, &init_sp, &stack_lazy_end) != abi::kErrOk) {
         g_hal->aspace_destroy(aspace);
         elf.pages.free_all_and_clear(g_pmm);
-        if (release_lock) kern_lock_acquire();
         return false;
     }
-    for (size_t spg = 0; spg < kUserStackPages; ++spg) {
-        elf.pages.push(g_pmm, stack_pas[spg], stack_vas[spg],
-                       static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite));
-    }
-    if (release_lock) kern_lock_acquire();
 
     size_t slot = kMaxTasks;
     for (size_t i = 0; i < g_task_count; ++i) {
@@ -5249,14 +5511,19 @@ struct DynamicElfStage {
     t.owned.transfer_from(g_pmm, elf.pages);
     t.pinned_ring_va = 0;
     t.pinned_ring_ptr = nullptr;
-    t.args[0] = '\0';
-    t.args_len = 0;
-    if (parent && parent->env_len > 0) {
-        for (size_t i = 0; i <= parent->env_len; ++i) t.env[i] = parent->env[i];
-        t.env_len = parent->env_len;
-    } else {
-        t.env[0] = '\0';
-        t.env_len = 0;
+    release_task_strings(t);
+    bool str_ok = pack_args(t.args, args);
+    if (str_ok && parent && !parent->env.empty()) str_ok = t.env.assign(parent->env);
+    if (str_ok) {
+        str_ok = (parent && !parent->cwd.empty()) ? t.cwd.assign(parent->cwd) : t.cwd.assign("/", 1);
+    }
+    if (!str_ok) {
+        release_task_strings(t);
+        t.owned.free_all_and_clear(g_pmm);
+        g_hal->aspace_destroy(aspace);
+        t.aspace = hal::kInvalidAspace;
+        t.state = TaskState::kUnused;
+        return false;
     }
     t.shm_mask = 0;
     t.shm_owned_mask = 0;
@@ -5281,14 +5548,6 @@ struct DynamicElfStage {
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
-    if (parent && parent->cwd_len > 0) {
-        for (size_t i = 0; i <= parent->cwd_len; ++i) t.cwd[i] = parent->cwd[i];
-        t.cwd_len = parent->cwd_len;
-    } else {
-        t.cwd[0] = '/';
-        t.cwd[1] = '\0';
-        t.cwd_len = 1;
-    }
     t.heap_next = boot.user_vbase + 0x140000;
     t.mmap_next = default_mmap_base();
     for (size_t i = 0; i < kMaxVmasPerTask; ++i) t.vmas[i].kind = VmaKind::kFree;
@@ -5307,20 +5566,7 @@ struct DynamicElfStage {
     }
     const hal::VirtAddr min_mmap = (elf.max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
     if (min_mmap > t.mmap_next) t.mmap_next = min_mmap;
-    // 1 MiB demand-paged user stack growth region below the initial 16 KiB stack (guard page below).
-    if (boot.user_vsize >= 8ULL * 1024 * 1024) {
-        const hal::VirtAddr st_top  = boot.user_vbase + boot.user_vsize;
-        const hal::VirtAddr st_init = st_top - 4u * boot.page_size;
-        const hal::VirtAddr st_low  = st_top - 256u * boot.page_size;
-        t.vmas[1].kind      = VmaKind::kAnon;
-        t.vmas[1].flags     = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite | kPageFlagLazy);
-        t.vmas[1].has_guard = 0;
-        t.vmas[1].svc_fd    = 0xFFu;
-        t.vmas[1].file_off  = 0;
-        t.vmas[1].mod_idx   = 0xFFFFFFFFu;
-        t.vmas[1].start     = st_low;
-        t.vmas[1].end       = st_init;
-    }
+    set_stack_vma(t.vmas[1], stack_lazy_end);
 
     size_t nlen = 0;
     while (nlen < sizeof(t.name) - 1 && name[nlen] != '\0') {
@@ -5340,34 +5586,6 @@ struct DynamicElfStage {
     copy_task_ns(t, parent);
 
     g_hal->aspace_switch(aspace);
-    // SysV startup stack: argc, argv[], NULL, envp[], NULL, then the strings.
-    const hal::VirtAddr str_va = stack_top - sizeof(t.args) - sizeof(t.env);
-    hal::Word frame[1 + abi::kSpawnArgCount + 1 + sizeof(t.env) / 2 + 1]{};
-    size_t words = 1;
-    auto push_strings = [&](const char* src, size_t len, hal::VirtAddr va, size_t limit, bool packed) {
-        char buf[sizeof(t.env)];
-        auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n'; };
-        for (size_t i = 0; i < len; ++i) buf[i] = src[i];
-        buf[len] = '\0';
-        size_t pos = 0;
-        while (pos < len && limit > 0) {
-            if (!packed && space(buf[pos])) { ++pos; continue; }
-            frame[words++] = static_cast<hal::Word>(va + pos);
-            --limit;
-            while (pos < len && (packed ? buf[pos] != '\0' : !space(buf[pos]))) ++pos;
-            if (pos < len) buf[pos++] = '\0';
-        }
-        ++words; // NULL terminator
-        g_hal->copy_to_user(va, buf, packed ? len : len + 1);
-    };
-    push_strings(init_args_len || packed_args ? init_args : t.name,
-                 init_args_len || packed_args ? init_args_len : nlen,
-                 str_va, abi::kSpawnArgCount, packed_args);
-    frame[0] = static_cast<hal::Word>(words - 2);
-    push_strings(t.env, t.env_len, str_va + sizeof(t.args), sizeof(t.env) / 2, false);
-    const size_t frame_bytes = words * sizeof(hal::Word);
-    const hal::VirtAddr init_sp = (str_va - frame_bytes) & ~static_cast<hal::VirtAddr>(15);
-    g_hal->copy_to_user(init_sp, frame, frame_bytes);
     const hal::Word arg = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(task_id);
     g_hal->task_init_context(&t.ctx, elf.entry, init_sp, arg);
     if (task_id >= g_next_task_id) g_next_task_id = task_id + 1;
@@ -5409,30 +5627,17 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         if (sqe.len == 0 || sqe.len >= 32) {
             return abi::kErrInval;
         }
-        if (!g_hal->copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+        if (!copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
             return abi::kErrPerm;
         }
         name[sqe.len] = '\0';
     }
-    char args_buf[abi::kSpawnArgBytes];
-    size_t args_len = 0;
+    kern::ByteBuf args_buf{};
+    ByteBufGuard args_guard{args_buf};
     const bool packed_args = (sqe.op_flags & abi::kSpawnArgv) != 0;
-    if (packed_args && (!from_elf_buf || !sqe.aux[0] || !sqe.aux[1] || sqe.aux[1] > sizeof(args_buf)))
-        return abi::kErrInval;
-    if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
-        args_len = static_cast<size_t>(sqe.aux[1]);
-        if (!packed_args && args_len >= sizeof(args_buf)) args_len = sizeof(args_buf) - 1;
-        if (!g_hal->copy_from_user(args_buf, static_cast<hal::VirtAddr>(sqe.aux[0]), args_len)) {
-            return abi::kErrPerm;
-        }
-        if (packed_args) {
-            size_t argc = 0;
-            for (size_t i = 0; i < args_len; ++i) if (args_buf[i] == '\0') ++argc;
-            if (args_buf[args_len - 1] != '\0' || argc > abi::kSpawnArgCount) return abi::kErrInval;
-        } else {
-            args_buf[args_len] = '\0';
-        }
-    }
+    const int32_t copy_rc = copy_spawn_args(sqe, packed_args, &caller->env, args_buf);
+    if (copy_rc != abi::kErrOk) return copy_rc;
+    const StrBlock args_blk{args_buf.data(), args_buf.size(), packed_args};
     uint32_t new_id = g_next_task_id;
     for (size_t probe = 0; probe < kMaxTasks + 4u; ++probe) {
         if (find_task_by_id(new_id) == nullptr) {
@@ -5452,8 +5657,8 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 16));
 
     const bool ok = from_elf_buf
-        ? spawn_elf_bytes(*g_boot, new_id, name, elf_stage.data, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_buf, args_len, packed_args)
-        : spawn_elf_task(*g_boot, new_id, name, child_caps, spawn_srv, entry_arg, caller);
+        ? spawn_elf_bytes(*g_boot, new_id, name, elf_stage.data, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_blk)
+        : spawn_elf_task(*g_boot, new_id, name, child_caps, spawn_srv, entry_arg, caller, &args_blk);
     elf_stage.release();
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
@@ -5461,13 +5666,6 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
 
     Task* child = find_task_by_id(new_id);
     if (child) {
-        // Keep the legacy text representation for /proc/args consumers.
-        if (packed_args) --args_len;
-        for (size_t i = 0; i < args_len; ++i)
-            child->args[i] = packed_args && args_buf[i] == '\0' ? ' ' : args_buf[i];
-        child->args[args_len] = '\0';
-        child->args_len = args_len;
-
         // Optional stdio inheritance: bit 32 enables fd 0 (bits 16-31) and fd 1 (bits 0-15),
         // bit 33 enables fd 2 (bits 48-63). Pipe/socket ends take a reference per inherited fd.
         auto inherit_fd = [&](size_t child_fd, uint32_t parent_fd) {
@@ -5738,7 +5936,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrInval;
     }
     char raw[64];
-    if (!g_hal->copy_from_user(raw, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+    if (!copy_from_user(raw, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
         return abi::kErrPerm;
     }
     raw[sqe.len] = '\0';
@@ -5751,9 +5949,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
 
     auto commit_cwd = [&]() -> int32_t {
-        for (size_t i = 0; i <= cand_len; ++i) t->cwd[i] = cand[i];
-        t->cwd_len = cand_len;
-        return abi::kErrOk;
+        return t->cwd.assign(cand, cand_len) ? abi::kErrOk : abi::kErrNoMem;
     };
 
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
@@ -5913,7 +6109,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const int32_t code = static_cast<int32_t>(child->exit_code);
         const uint32_t ticks = child->cpu_ticks + child->child_cpu_ticks;
         if ((sqe.op_flags & abi::kWaitCpuTicks) &&
-            !g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ticks, sizeof(ticks))) {
+            !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ticks, sizeof(ticks))) {
             return abi::kErrPerm;
         }
         t->child_cpu_ticks += ticks;
@@ -6060,7 +6256,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     const size_t map_bytes = static_cast<size_t>(map_bytes64);
     const size_t reserve_bytes = static_cast<size_t>(reserve_bytes64);
     // Reserve top 16 pages for stack growth + 1 unmapped guard page below it.
-    const hal::VirtAddr guard_limit = g_boot->user_vbase + g_boot->user_vsize - 17u * page_sz;
+    const hal::VirtAddr guard_limit = user_mmap_limit();
     hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
     if (base_va == 0) {
         hal::VirtAddr& cursor = use_vma ? t->mmap_next : t->heap_next;
@@ -6188,7 +6384,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     }
     if (sqe.aux[0] != 0) {
         const uint64_t va64 = static_cast<uint64_t>(base_va);
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &va64, sizeof(va64))) {
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &va64, sizeof(va64))) {
             return abi::kErrPerm;
         }
     }
@@ -6424,13 +6620,13 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
         }
         if (sqe.aux[1] != 0) {
             const uint64_t va64 = static_cast<uint64_t>(old_va);
-            if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &va64, sizeof(va64))) return abi::kErrPerm;
+            if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &va64, sizeof(va64))) return abi::kErrPerm;
         }
         return abi::kErrOk;
     }
 
     // Grow by relocating zero-copy to a fresh VA range (preserving all resident physical frames!)
-    const hal::VirtAddr guard_limit = g_boot->user_vbase + g_boot->user_vsize - 17u * page_sz;
+    const hal::VirtAddr guard_limit = user_mmap_limit();
     const size_t reserve_bytes = new_bytes + (v->has_guard ? page_sz : 0u);
     if (reserve_bytes < new_bytes) return abi::kErrInval;
     const size_t reserve_pages = reserve_bytes >> static_cast<uint32_t>(__builtin_ctz(page_sz));
@@ -6470,7 +6666,7 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
     tlb_shootdown_broadcast(t->aspace);
     if (sqe.aux[1] != 0) {
         const uint64_t va64 = static_cast<uint64_t>(new_va);
-        if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &va64, sizeof(va64))) return abi::kErrPerm;
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &va64, sizeof(va64))) return abi::kErrPerm;
     }
     return abi::kErrOk;
 }
@@ -6557,7 +6753,7 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
                 const uint32_t rel_off = v.file_off + static_cast<uint32_t>(eff_start - v.start);
                 if (sqe.aux[0] != 0) {
                     const uint64_t meta = (static_cast<uint64_t>(v.svc_fd) << 32) | static_cast<uint64_t>(rel_off);
-                    if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &meta, sizeof(meta))) {
+                    if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &meta, sizeof(meta))) {
                         return abi::kErrPerm;
                     }
                 }
@@ -6611,13 +6807,13 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.owned.clear(g_pmm);
     t.pinned_ring_va = 0;
     t.pinned_ring_ptr = nullptr;
-    t.args[0] = '\0';
-    t.args_len = 0;
+    release_task_strings(t);
     t.reserve_stdio = parent->reserve_stdio;
-    for (size_t i = 0; i <= parent->env_len; ++i) t.env[i] = parent->env[i];
-    t.env_len = parent->env_len;
-    for (size_t i = 0; i <= parent->cwd_len; ++i) t.cwd[i] = parent->cwd[i];
-    t.cwd_len = parent->cwd_len;
+    if (!t.env.assign(parent->env) || !t.cwd.assign(parent->cwd)) {
+        release_task_strings(t);
+        t.state = TaskState::kUnused;
+        return abi::kErrNoMem;
+    }
     for (size_t i = 0; i < sizeof(t.name); ++i) t.name[i] = parent->name[i];
     t.shm_mask = 0;
     t.shm_owned_mask = 0;
@@ -6671,7 +6867,7 @@ int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrInval;
     }
     uint32_t cur = 0;
-    if (!g_hal->copy_from_user(&cur, va, sizeof(cur))) {
+    if (!copy_from_user(&cur, va, sizeof(cur))) {
         return abi::kErrPerm;
     }
     if (cur != sqe.op_flags) {
@@ -6820,7 +7016,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
                 reap_task(child);
                 return abi::kErrNoMem;
             }
-            if (!g_hal->copy_from_user(g_fork_page_buf, va, page_sz)) {
+            if (!copy_from_user(g_fork_page_buf, va, page_sz)) {
                 g_pmm.free_page(cpa);
                 reap_task(child);
                 return abi::kErrPerm;
@@ -6918,13 +7114,13 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
 
     child.ctx = parent->ctx;
     for (size_t i = 0; i < sizeof(child.name); ++i) child.name[i] = parent->name[i];
-    for (size_t i = 0; i <= parent->args_len; ++i) child.args[i] = parent->args[i];
-    child.args_len = parent->args_len;
+    release_task_strings(child);
+    if (!child.args.assign(parent->args) || !child.env.assign(parent->env) ||
+        !child.cwd.assign(parent->cwd)) {
+        reap_task(child);
+        return abi::kErrNoMem;
+    }
     child.reserve_stdio = parent->reserve_stdio;
-    for (size_t i = 0; i <= parent->env_len; ++i) child.env[i] = parent->env[i];
-    child.env_len = parent->env_len;
-    for (size_t i = 0; i <= parent->cwd_len; ++i) child.cwd[i] = parent->cwd[i];
-    child.cwd_len = parent->cwd_len;
     for (size_t i = 0; i < kMaxTaskBinds; ++i) child.binds[i] = parent->binds[i];
     copy_task_ns(child, parent);
     for (size_t i = 0; i < kMaxFds; ++i) {
@@ -6972,25 +7168,21 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         for (size_t i = 0; i < sizeof(kDyn); ++i) name[i] = kDyn[i];
     } else {
         if (sqe.len == 0 || sqe.len >= sizeof(name)) return abi::kErrInval;
-        if (!g_hal->copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return abi::kErrPerm;
+        if (!copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return abi::kErrPerm;
         name[sqe.len] = '\0';
         const hal::BootModule* mod = find_module(*g_boot, name);
         if (!mod) return abi::kErrNoEnt;
         elf_data = mod->data;
         elf_size = mod->size;
     }
-    char args_buf[128]{};
-    size_t args_len = 0;
-    if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
-        args_len = static_cast<size_t>(sqe.aux[1]);
-        if (args_len >= sizeof(args_buf)) args_len = sizeof(args_buf) - 1;
-        if (!g_hal->copy_from_user(args_buf, static_cast<hal::VirtAddr>(sqe.aux[0]), args_len)) return abi::kErrPerm;
-        args_buf[args_len] = '\0';
-    }
+    kern::ByteBuf args_buf{};
+    ByteBufGuard args_guard{args_buf};
+    const bool packed_args = (sqe.op_flags & abi::kSpawnArgv) != 0;
+    const int32_t copy_rc = copy_spawn_args(sqe, packed_args, &t->env, args_buf);
+    if (copy_rc != abi::kErrOk) return copy_rc;
+    const StrBlock args_blk{args_buf.data(), args_buf.size(), packed_args};
 
-    const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr pie_bias = g_boot->user_vbase + 0x40000 + (((t->id + 1u) & 7u) * 0x10000);
-    const hal::VirtAddr stack_va = g_boot->user_vbase + g_boot->user_vsize - page_sz;
     kern_lock_release();
     const hal::AspaceId new_aspace = g_hal->aspace_create();
     if (new_aspace != hal::kInvalidAspace) dev_maps_forget(new_aspace);
@@ -7005,23 +7197,22 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         kern_lock_acquire();
         return abi::kErrInval;
     }
-    const hal::PhysAddr stack_pa = g_pmm.alloc_page();
-    if (stack_pa == 0) {
-        g_hal->aspace_destroy(new_aspace);
-        elf.pages.free_all_and_clear(g_pmm);
-        kern_lock_acquire();
-        return abi::kErrNoMem;
-    }
-    g_hal->phys_zero(stack_pa, page_sz);
-    if (!g_hal->aspace_map_page(new_aspace, stack_va, stack_pa, hal::kMapRead | hal::kMapWrite) ||
-        !elf.pages.push(g_pmm, stack_pa, stack_va, static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite))) {
-        g_pmm.free_page(stack_pa);
-        g_hal->aspace_destroy(new_aspace);
-        elf.pages.free_all_and_clear(g_pmm);
-        kern_lock_acquire();
-        return abi::kErrNoMem;
-    }
     kern_lock_acquire();
+    hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
+    const StrBlock envp{t->env.data(), t->env.size(), false};
+    const int32_t stack_rc = build_user_stack(new_aspace, elf.pages, args_blk, name, envp,
+                                              &init_sp, &stack_lazy_end);
+    if (stack_rc != abi::kErrOk) {
+        g_hal->aspace_destroy(new_aspace);
+        elf.pages.free_all_and_clear(g_pmm);
+        return stack_rc;
+    }
+    kern::ByteBuf new_args{};
+    if (!pack_args(new_args, args_blk)) {
+        g_hal->aspace_destroy(new_aspace);
+        elf.pages.free_all_and_clear(g_pmm);
+        return abi::kErrNoMem;
+    }
 
     // Tear down the old address space while preserving PID, FDs, CWD, env, binds, and credentials!
     const hal::AspaceId old_aspace = t->aspace;
@@ -7045,6 +7236,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         t->vmas[0].start     = elf.bss_start;
         t->vmas[0].end       = elf.bss_end;
     }
+    set_stack_vma(t->vmas[1], stack_lazy_end);
     t->heap_next = g_boot->user_vbase + 0x140000;
     t->mmap_next = default_mmap_base();
     const hal::VirtAddr min_mmap = (elf.max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
@@ -7056,11 +7248,11 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     size_t nlen = 0;
     while (nlen + 1 < sizeof(t->name) && name[nlen] != '\0') { t->name[nlen] = name[nlen]; ++nlen; }
     t->name[nlen] = '\0';
-    for (size_t i = 0; i <= args_len; ++i) t->args[i] = args_buf[i];
-    t->args_len = args_len;
+    t->args.release();
+    t->args = new_args;
 
     const hal::Word entry_arg = static_cast<hal::Word>(t->id | ((sqe.op_flags & 0xFFu) << 16));
-    g_hal->task_init_context(&t->ctx, elf.entry, stack_va + page_sz - 16, entry_arg);
+    g_hal->task_init_context(&t->ctx, elf.entry, init_sp, entry_arg);
     g_hal->task_set_current(&t->ctx, t->aspace);
     *entry_arg_out = entry_arg;
     return abi::kErrOk;
@@ -7521,7 +7713,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
 
     if (s0.len == 0 || s0.len > 64) return false;
     char raw_path[65];
-    if (!g_hal->copy_from_user(raw_path, static_cast<hal::VirtAddr>(s0.addr), s0.len)) return false;
+    if (!copy_from_user(raw_path, static_cast<hal::VirtAddr>(s0.addr), s0.len)) return false;
     raw_path[s0.len] = '\0';
     char norm_path[64];
     size_t resolved_len = 0;
@@ -7592,7 +7784,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
                 shms_to_grant[shm_cnt++] = sid;
             } else {
                 if (sj.len > sizeof(abi::IpcMsg::data)) return false;
-                if (sj.len > 0 && !g_hal->copy_from_user(msgs[j].data, static_cast<hal::VirtAddr>(sj.addr), sj.len)) {
+                if (sj.len > 0 && !copy_from_user(msgs[j].data, static_cast<hal::VirtAddr>(sj.addr), sj.len)) {
                     return false;
                 }
                 msgs[j].len = sj.len;
@@ -7636,7 +7828,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
 // Snapshot unpinned rings (including Core 1's) before dispatch. The local SQ and
 // CQ are packed from slot zero, even when the user queues wrap around.
 int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending) {
-    if (!g_hal->copy_from_user(&ring, addr, offsetof(abi::IoRing, reserved))) {
+    if (!copy_from_user(&ring, addr, offsetof(abi::IoRing, reserved))) {
         return abi::kErrPerm;
     }
     if (ring.capacity != abi::kRingCapacity || ring.mask != abi::kRingMask) {
@@ -7650,10 +7842,10 @@ int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending
     const hal::VirtAddr base = addr + offsetof(abi::IoRing, sq);
     const uint32_t start = ring.sq_head & ring.mask;
     const uint32_t first = pending <= abi::kRingCapacity - start ? pending : abi::kRingCapacity - start;
-    if (!g_hal->copy_from_user(ring.sq, base + start * sizeof(abi::Sqe), first * sizeof(abi::Sqe))) {
+    if (!copy_from_user(ring.sq, base + start * sizeof(abi::Sqe), first * sizeof(abi::Sqe))) {
         return abi::kErrPerm;
     }
-    if (pending > first && !g_hal->copy_from_user(&ring.sq[first], base, (pending - first) * sizeof(abi::Sqe))) {
+    if (pending > first && !copy_from_user(&ring.sq[first], base, (pending - first) * sizeof(abi::Sqe))) {
         return abi::kErrPerm;
     }
     return abi::kErrOk;
@@ -7664,17 +7856,17 @@ bool write_ring_batch(hal::VirtAddr addr, const abi::IoRing& ring, uint32_t proc
         const hal::VirtAddr base = addr + offsetof(abi::IoRing, cq);
         const uint32_t start = ring.cq_tail & ring.mask;
         const uint32_t first = processed <= abi::kRingCapacity - start ? processed : abi::kRingCapacity - start;
-        if (!g_hal->copy_to_user(base + start * sizeof(abi::Cqe), ring.cq, first * sizeof(abi::Cqe))) {
+        if (!copy_to_user(base + start * sizeof(abi::Cqe), ring.cq, first * sizeof(abi::Cqe))) {
             return false;
         }
-        if (processed > first && !g_hal->copy_to_user(base, &ring.cq[first], (processed - first) * sizeof(abi::Cqe))) {
+        if (processed > first && !copy_to_user(base, &ring.cq[first], (processed - first) * sizeof(abi::Cqe))) {
             return false;
         }
     }
     // Publish only kernel-owned indices, after the completions are visible.
     const uint32_t sq_head = ring.sq_head + processed, cq_tail = ring.cq_tail + processed;
-    return g_hal->copy_to_user(addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head)) &&
-           g_hal->copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
+    return copy_to_user(addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head)) &&
+           copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
 }
 
 intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
@@ -7713,13 +7905,13 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                         uint32_t cq_tail = batch_cq_tail;
                         for (uint32_t b = 0; b < bn; ++b) {
                             const abi::Cqe cqe{.user_data = batch_sqes[b].user_data, .result = bres[b], .flags = 0};
-                            g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq) +
+                            copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq) +
                                                 (cq_tail & abi::kRingMask) * sizeof(abi::Cqe), &cqe, sizeof(cqe));
                             ++cq_tail;
                         }
                         const uint32_t new_sq_head = batch_sq_head + bn;
-                        g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &new_sq_head, sizeof(new_sq_head));
-                        g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
+                        copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &new_sq_head, sizeof(new_sq_head));
+                        copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
                         processed += bn;
                         break;
                     }
@@ -7770,9 +7962,9 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 if (t->pinned_ring_ptr != k_ring) {
                     const abi::Cqe cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
                     const uint32_t new_cq_tail = cq_tail_before + 1u;
-                    g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq) +
+                    copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq) +
                                         (cq_tail_before & abi::kRingMask) * sizeof(abi::Cqe), &cqe, sizeof(cqe));
-                    g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &new_cq_tail, sizeof(new_cq_tail));
+                    copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &new_cq_tail, sizeof(new_cq_tail));
                     ++processed;
                     break;
                 }
@@ -7794,22 +7986,22 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             if (t->pinned_ring_ptr != k_ring) {
                 if (retry_in_place) {
                     const uint32_t prev_sq_head = sq_head_after - 1u;
-                    g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &prev_sq_head, sizeof(prev_sq_head));
+                    copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &prev_sq_head, sizeof(prev_sq_head));
                     break;
                 }
                 const abi::Cqe cqe{.user_data = sqe.user_data, .result = res, .flags = 0};
                 const uint32_t new_cq_tail = cq_tail_before + 1u;
-                g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq) +
+                copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq) +
                                     (cq_tail_before & abi::kRingMask) * sizeof(abi::Cqe), &cqe, sizeof(cqe));
-                g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &new_cq_tail, sizeof(new_cq_tail));
+                copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &new_cq_tail, sizeof(new_cq_tail));
                 ++processed;
                 if (forked_child != nullptr) {
                     const abi::Cqe child_cqe{.user_data = sqe.user_data, .result = 0, .flags = 0};
                     g_hal->aspace_switch(forked_child->aspace);
-                    g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq) +
+                    copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq) +
                                         fork_cq_idx * sizeof(abi::Cqe), &child_cqe, sizeof(child_cqe));
-                    g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &sq_head_after, sizeof(sq_head_after));
-                    g_hal->copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &new_cq_tail, sizeof(new_cq_tail));
+                    copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &sq_head_after, sizeof(sq_head_after));
+                    copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &new_cq_tail, sizeof(new_cq_tail));
                     g_hal->aspace_switch(t->aspace);
                 }
                 break;
@@ -7830,7 +8022,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 abi::IoRing child_ring = *k_ring;
                 child_ring.cq[fork_cq_idx].result = 0;
                 g_hal->aspace_switch(forked_child->aspace);
-                g_hal->copy_to_user(ring_user_addr, &child_ring, sizeof(child_ring));
+                copy_to_user(ring_user_addr, &child_ring, sizeof(child_ring));
                 g_hal->aspace_switch(t->aspace);
                 break;
             }
@@ -8163,23 +8355,17 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
     return abi::kErrNotImpl;
 }
 
-void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
-    KernLockGuard guard;
-    Task* t = current_task();
-    if (!t || !t->runnable()) {
-        schedule_next();
-        return;
-    }
+bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
     const uint32_t page_sz = g_boot->page_size;
-    const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
-    // 1. VMA-backed demand paging (lazy anon, demand-paged file) & VMA CoW write faults.
+    // 1. VMA-backed demand paging (lazy anon, lazy stack, demand-paged file) & VMA CoW write faults.
     if (g_hal->aspace_query_page != nullptr) {
         for (size_t i = 0; i < kMaxVmasPerTask; ++i) {
             Vma& v = t->vmas[i];
             if (v.kind == VmaKind::kFree) continue;
-            if (v.has_guard && page_va == v.end) goto kill_fault; // Guard page: always trap!
+            if (v.has_guard && page_va == v.end) return false; // Guard page: always trap!
             if (page_va < v.start || page_va >= v.end) continue;
             const uint32_t orig_flags = static_cast<uint32_t>(v.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
+            if (for_write && (orig_flags & hal::kMapWrite) == 0) return false;
             hal::PhysAddr old_pa = 0;
             uint32_t hw_flags = 0;
             if (g_hal->aspace_query_page(t->aspace, page_va, &old_pa, &hw_flags) && old_pa != 0) {
@@ -8189,7 +8375,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
                     if (g_pmm.ref_count(old_pa) <= 1) {
                         g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
                         ++g_cow_faults;
-                        return;
+                        return true;
                     }
                     const hal::PhysAddr new_pa = g_pmm.alloc_page();
                     if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
@@ -8198,12 +8384,12 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
                             tlb_shootdown_broadcast(t->aspace);
                             g_pmm.free_page(old_pa);
                             ++g_cow_faults;
-                            return;
+                            return true;
                         }
                     }
                     if (new_pa != 0) g_pmm.free_page(new_pa);
                 }
-                break;
+                return false;
             }
             // Non-resident page inside VMA: demand-zero or demand-paged file fill
             const hal::PhysAddr new_pa = g_pmm.alloc_page();
@@ -8220,11 +8406,12 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
                 }
                 if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
                     ++g_demand_faults;
-                    return;
+                    if (page_va >= user_stack_low()) ++g_stack_grows;
+                    return true;
                 }
                 g_pmm.free_page(new_pa);
             }
-            break;
+            return false;
         }
     }
     for (size_t i = 0; i < t->owned.size(); ++i) {
@@ -8232,11 +8419,12 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
             (t->owned[i].flags & kPageFlagCow) != 0) {
             const hal::PhysAddr old_pa = t->owned[i].pa;
             const uint32_t orig_flags = static_cast<uint32_t>(t->owned[i].flags & ~kPageFlagCow);
+            if (for_write && (orig_flags & hal::kMapWrite) == 0) return false;
             if (g_pmm.ref_count(old_pa) <= 1) {
                 g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
                 t->owned[i].flags = static_cast<uint8_t>(orig_flags);
                 ++g_cow_faults;
-                return;
+                return true;
             }
             const hal::PhysAddr new_pa = g_pmm.alloc_page();
             if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
@@ -8247,16 +8435,17 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
                     t->owned[i].pa = new_pa;
                     t->owned[i].flags = static_cast<uint8_t>(orig_flags);
                     ++g_cow_faults;
-                    return;
+                    return true;
                 }
             }
             if (new_pa != 0) g_pmm.free_page(new_pa);
-            break;
+            return false;
         }
         // Demand-zero lazy kMap reservation: allocate and zero physical page on first touch.
         if (t->owned[i].pa == 0 && t->owned[i].va == page_va &&
             (t->owned[i].flags & kPageFlagLazy) != 0) {
             const uint32_t orig_flags = static_cast<uint32_t>(t->owned[i].flags & ~kPageFlagLazy);
+            if (for_write && (orig_flags & hal::kMapWrite) == 0) return false;
             const hal::PhysAddr new_pa = g_pmm.alloc_page();
             if (new_pa != 0) {
                 g_hal->phys_zero(new_pa, page_sz);
@@ -8264,39 +8453,53 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
                     t->owned[i].pa = new_pa;
                     t->owned[i].flags = static_cast<uint8_t>(orig_flags);
                     ++g_demand_faults;
-                    return;
+                    return true;
                 }
                 g_pmm.free_page(new_pa);
             }
-            break;
+            return false;
         }
     }
-    // Automatic user stack growth: grow down to 64 KiB (16 pages); guard page below traps.
-    {
-        const hal::VirtAddr stack_top = g_boot->user_vbase + g_boot->user_vsize;
-        const hal::VirtAddr stack_min = stack_top - 16 * page_sz;
-        if (page_va >= stack_min && page_va < stack_top) {
-            bool already_mapped = false;
-            for (size_t i = 0; i < t->owned.size(); ++i) {
-                if (t->owned[i].va == page_va) { already_mapped = true; break; }
-            }
-            if (!already_mapped) {
-                const hal::PhysAddr new_pa = g_pmm.alloc_page();
-                if (new_pa != 0) {
-                    g_hal->phys_zero(new_pa, page_sz);
-                    if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, hal::kMapRead | hal::kMapWrite)) {
-                        if (t->owned.push(g_pmm, new_pa, page_va, static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite))) {
-                            ++g_stack_grows;
-                            return;
-                        }
-                        g_hal->aspace_map_page(t->aspace, page_va, 0, 0);
-                    }
-                    g_pmm.free_page(new_pa);
-                }
+    return false;
+}
+
+bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
+    if (!t || len == 0) return false;
+    const hal::VirtAddr end = va + len;
+    if (end < va) return false;
+    const hal::VirtAddr ubase = g_boot->user_vbase;
+    const hal::VirtAddr uend = ubase + g_boot->user_vsize;
+    if (va < ubase || end > uend) return false;
+    const uint32_t page_sz = g_boot->page_size;
+    hal::VirtAddr page_va = va & ~static_cast<hal::VirtAddr>(page_sz - 1u);
+    while (page_va < end) {
+        bool resident = false;
+        if (g_hal->aspace_query_page != nullptr) {
+            hal::PhysAddr pa = 0;
+            uint32_t hw_flags = 0;
+            if (g_hal->aspace_query_page(t->aspace, page_va, &pa, &hw_flags) && pa != 0 &&
+                (!for_write || (hw_flags & hal::kMapWrite) != 0)) {
+                resident = true;
             }
         }
+        if (!resident && !fault_user_page(t, page_va, for_write)) return false;
+        const hal::VirtAddr next = page_va + page_sz;
+        if (next < page_va) break;
+        page_va = next;
     }
-kill_fault:
+    return true;
+}
+
+void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
+    KernLockGuard guard;
+    Task* t = current_task();
+    if (!t || !t->runnable()) {
+        schedule_next();
+        return;
+    }
+    const uint32_t page_sz = g_boot->page_size;
+    const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
+    if (fault_user_page(t, page_va, false)) return;
     {
         KlogBuf log;
         log.puts("[kern] user fault isolated! killing task #");
@@ -8446,21 +8649,13 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
 
 [[gnu::noinline]] bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
                     uint32_t caps, bool is_server, hal::Word entry_arg,
-                    const Task* parent) {
+                    const Task* parent, const StrBlock* args) {
     const hal::BootModule* mod = find_module(boot, mod_name);
     if (!mod) {
         return false;
     }
     const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);
     const hal::VirtAddr pie_bias = boot.user_vbase + 0x40000 + ((id & 7u) * 0x10000);
-#ifdef __sparc__
-    constexpr size_t kInitStackPages = 4;
-#else
-    constexpr size_t kInitStackPages = 2;
-#endif
-    hal::PhysAddr stack_pas[kInitStackPages]{};
-    hal::VirtAddr stack_vas[kInitStackPages]{};
-    const hal::VirtAddr stack_va = boot.user_vbase + boot.user_vsize - boot.page_size;
 
     if (release_lock) kern_lock_release();
     const hal::AspaceId aspace = g_hal->aspace_create();
@@ -8476,40 +8671,17 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         if (release_lock) kern_lock_acquire();
         return false;
     }
+    if (release_lock) kern_lock_acquire();
 
-    // Allocate and map private user stack at the top of this task's address space.
-    // SPARCv9 uses 192-byte register-window stack frames, so pre-map 4 pages (32 KiB) on __sparc__.
-    bool stack_ok = true;
-    for (size_t sp = 0; sp < kInitStackPages; ++sp) {
-        stack_pas[sp] = g_pmm.alloc_page();
-        stack_vas[sp] = stack_va - static_cast<hal::VirtAddr>(sp * boot.page_size);
-        if (stack_pas[sp] == 0) {
-            for (size_t k = 0; k < sp; ++k) g_pmm.free_page(stack_pas[k]);
-            stack_ok = false;
-            break;
-        }
-        g_hal->phys_zero(stack_pas[sp], boot.page_size);
-        if (!g_hal->aspace_map_page(aspace, stack_vas[sp], stack_pas[sp], hal::kMapRead | hal::kMapWrite)) {
-            for (size_t k = 0; k <= sp; ++k) g_pmm.free_page(stack_pas[k]);
-            stack_ok = false;
-            break;
-        }
-    }
-    if (stack_ok && !loaded.pages.reserve(g_pmm, loaded.pages.size() + kInitStackPages)) {
-        for (size_t k = 0; k < kInitStackPages; ++k) g_pmm.free_page(stack_pas[k]);
-        stack_ok = false;
-    }
-    if (!stack_ok) {
+    const StrBlock empty_args{"", 0, false};
+    const StrBlock& args_blk = args ? *args : empty_args;
+    const StrBlock envp{parent ? parent->env.data() : "", parent ? parent->env.size() : 0u, false};
+    hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
+    if (build_user_stack(aspace, loaded.pages, args_blk, mod_name, envp, &init_sp, &stack_lazy_end) != abi::kErrOk) {
         g_hal->aspace_destroy(aspace);
         loaded.pages.free_all_and_clear(g_pmm);
-        if (release_lock) kern_lock_acquire();
         return false;
     }
-    for (size_t sp = 0; sp < kInitStackPages; ++sp) {
-        loaded.pages.push(g_pmm, stack_pas[sp], stack_vas[sp],
-                          static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite));
-    }
-    if (release_lock) kern_lock_acquire();
 
     size_t slot = kMaxTasks;
     for (size_t i = 0; i < g_task_count; ++i) {
@@ -8562,6 +8734,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         t.vmas[0].start     = loaded.bss_start;
         t.vmas[0].end       = loaded.bss_end;
     }
+    set_stack_vma(t.vmas[1], stack_lazy_end);
     t.is_server = is_server;
     if (!is_server) g_seen_client_task = true;
     t.owned.transfer_from(g_pmm, loaded.pages);
@@ -8574,14 +8747,19 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     }
     t.name[ni] = '\0';
     t.reserve_stdio = false;
-    t.args[0] = '\0';
-    t.args_len = 0;
-    if (parent && parent->env_len > 0) {
-        for (size_t i = 0; i <= parent->env_len; ++i) t.env[i] = parent->env[i];
-        t.env_len = parent->env_len;
-    } else {
-        t.env[0] = '\0';
-        t.env_len = 0;
+    release_task_strings(t);
+    bool str_ok = pack_args(t.args, args_blk);
+    if (str_ok && parent && !parent->env.empty()) str_ok = t.env.assign(parent->env);
+    if (str_ok) {
+        str_ok = (parent && !parent->cwd.empty()) ? t.cwd.assign(parent->cwd) : t.cwd.assign("/", 1);
+    }
+    if (!str_ok) {
+        release_task_strings(t);
+        t.owned.free_all_and_clear(g_pmm);
+        g_hal->aspace_destroy(aspace);
+        t.aspace = hal::kInvalidAspace;
+        t.state = TaskState::kUnused;
+        return false;
     }
     t.shm_mask = 0;
     t.shm_owned_mask = 0;
@@ -8606,14 +8784,6 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
     t.blocked_pipe_dir = 0;
-    if (parent && parent->cwd_len > 0) {
-        for (size_t i = 0; i <= parent->cwd_len; ++i) t.cwd[i] = parent->cwd[i];
-        t.cwd_len = parent->cwd_len;
-    } else {
-        t.cwd[0] = '/';
-        t.cwd[1] = '\0';
-        t.cwd_len = 1;
-    }
     for (size_t i = 0; i < kMaxFds; ++i) {
         t.fds[i].kind = FdKind::kNone;
         t.fds[i].service_idx = 0;
@@ -8633,7 +8803,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     // Switch to the new aspace briefly so arch init can push initial stack args if needed (e.g. i386 cdecl).
     g_hal->aspace_switch(aspace);
     const hal::Word arg0 = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(id);
-    g_hal->task_init_context(&t.ctx, loaded.entry, stack_va + boot.page_size - 16, arg0);
+    g_hal->task_init_context(&t.ctx, loaded.entry, init_sp, arg0);
     {
         KlogBuf log;
         log.puts("[kern] spawned task #");

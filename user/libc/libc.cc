@@ -213,11 +213,10 @@ krnl_file g_stdin_obj  = {0, false, false, true, -1, 0, nullptr, 0, 0, 0};
 krnl_file g_stdout_obj = {1, false, false, true, -1, 0, nullptr, 0, 0, 0};
 krnl_file g_stderr_obj = {2, false, false, true, -1, 0, nullptr, 0, 0, 0};
 
-char g_arg_raw[128];
-char* g_argv[16];
-char g_env_buf[256];
+char* g_env_buf = nullptr;
 bool g_env_cached = false;
-char g_env_val[128];
+char* g_env_val = nullptr;
+size_t g_env_val_cap = 0;
 
 // Simple freestanding free-list heap allocator over kMap.
 struct HeapBlk {
@@ -243,6 +242,44 @@ HeapBlk* grow_heap(size_t need) {
     blk->next = g_heap_head;
     g_heap_head = blk;
     return blk;
+}
+
+char* read_proc_all(const char* path, size_t* out_len) {
+    *out_len = 0;
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) return nullptr;
+    size_t cap = 256;
+    size_t len = 0;
+    auto* buf = static_cast<char*>(malloc(cap));
+    if (!buf) {
+        close(fd);
+        return nullptr;
+    }
+    for (;;) {
+        if (cap - len < 256) {
+            const size_t ncap = cap * 2;
+            if (ncap < cap) {
+                free(buf);
+                close(fd);
+                return nullptr;
+            }
+            auto* grown = static_cast<char*>(realloc(buf, ncap));
+            if (!grown) {
+                free(buf);
+                close(fd);
+                return nullptr;
+            }
+            buf = grown;
+            cap = ncap;
+        }
+        const ssize_t r = pread(fd, buf + len, cap - len - 1, len);
+        if (r <= 0) break;
+        len += static_cast<size_t>(r);
+    }
+    close(fd);
+    buf[len] = '\0';
+    *out_len = len;
+    return buf;
 }
 
 } // namespace
@@ -271,20 +308,31 @@ FILE* stderr = &g_stderr_obj;
         }
     }
     int argc = 0;
-    const ssize_t n = readfile(AT_FDCWD, "/proc/args", g_arg_raw, sizeof(g_arg_raw) - 1, 0);
-    if (n > 0) {
-        g_arg_raw[n] = '\0';
-        char* p = g_arg_raw;
-        while (*p != '\0' && argc < 15) {
-            while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
-            if (*p == '\0') break;
-            g_argv[argc++] = p;
-            while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') ++p;
-            if (*p != '\0') *p++ = '\0';
+    char* empty_argv[1] = {nullptr};
+    char** argv = empty_argv;
+    size_t raw_len = 0;
+    char* raw = read_proc_all("/proc/argv", &raw_len);
+    if (raw && raw_len > 0) {
+        size_t count = 0;
+        for (size_t i = 0; i < raw_len; ++i) {
+            if (raw[i] == '\0') ++count;
+        }
+        if (raw[raw_len - 1] != '\0') ++count;
+        auto** vec = static_cast<char**>(malloc((count + 1) * sizeof(char*)));
+        if (vec) {
+            size_t idx = 0;
+            size_t pos = 0;
+            while (pos < raw_len && idx < count) {
+                vec[idx++] = raw + pos;
+                while (pos < raw_len && raw[pos] != '\0') ++pos;
+                if (pos < raw_len) ++pos;
+            }
+            vec[idx] = nullptr;
+            argc = static_cast<int>(idx);
+            argv = vec;
         }
     }
-    g_argv[argc] = nullptr;
-    const int rc = main(argc, g_argv);
+    const int rc = main(argc, argv);
     _exit(rc);
 }
 
@@ -1397,15 +1445,12 @@ int snprintf(char* buf, size_t cap, const char* fmt, ...) {
 char* getenv(const char* name) {
     if (!name || name[0] == '\0') return nullptr;
     if (!g_env_cached) {
-        const ssize_t n = readfile(AT_FDCWD, "/proc/env", g_env_buf, sizeof(g_env_buf) - 1, 0);
-        if (n <= 0) {
-            g_env_buf[0] = '\0';
-        } else {
-            g_env_buf[n] = '\0';
-        }
+        free(g_env_buf);
+        size_t elen = 0;
+        g_env_buf = read_proc_all("/proc/env", &elen);
         g_env_cached = true;
     }
-    if (g_env_buf[0] == '\0') return nullptr;
+    if (!g_env_buf || g_env_buf[0] == '\0') return nullptr;
     const size_t nlen = strlen(name);
     const char* p = g_env_buf;
     while (*p != '\0') {
@@ -1415,8 +1460,13 @@ char* getenv(const char* name) {
         while (*p != '\0' && *p != ' ' && *p != '\n') ++p;
         const size_t tlen = static_cast<size_t>(p - start);
         if (tlen > nlen && strncmp(start, name, nlen) == 0 && start[nlen] == '=') {
-            size_t vlen = tlen - nlen - 1;
-            if (vlen >= sizeof(g_env_val)) vlen = sizeof(g_env_val) - 1;
+            const size_t vlen = tlen - nlen - 1;
+            if (vlen + 1 > g_env_val_cap) {
+                auto* grown = static_cast<char*>(realloc(g_env_val, vlen + 1));
+                if (!grown) return nullptr;
+                g_env_val = grown;
+                g_env_val_cap = vlen + 1;
+            }
             memcpy(g_env_val, start + nlen + 1, vlen);
             g_env_val[vlen] = '\0';
             return g_env_val;
@@ -1427,23 +1477,32 @@ char* getenv(const char* name) {
 
 int setenv(const char* name, const char* value, int /*overwrite*/) {
     if (!name || !value) return -1;
-    char cur[256]{};
-    const int rfd = open("/proc/env", O_RDONLY);
-    size_t pos = 0;
-    if (rfd >= 0) {
-        const ssize_t n = read(rfd, cur, sizeof(cur) - 1);
-        close(rfd);
-        if (n > 0) pos = static_cast<size_t>(n);
+    size_t cur_len = 0;
+    char* cur = read_proc_all("/proc/env", &cur_len);
+    const size_t nlen = strlen(name);
+    const size_t vlen = strlen(value);
+    const size_t need = cur_len + 1 + nlen + 1 + vlen + 1;
+    auto* next = static_cast<char*>(realloc(cur, need));
+    if (!next) {
+        free(cur);
+        return -1;
     }
-    if (pos > 0 && cur[pos - 1] != ' ' && pos + 1 < sizeof(cur)) cur[pos++] = ' ';
-    const int added = snprintf(cur + pos, sizeof(cur) - pos, "%s=%s", name, value);
-    if (added < 0) return -1;
-    pos += static_cast<size_t>(added);
-    if (pos >= sizeof(cur)) pos = sizeof(cur) - 1;
+    size_t pos = cur_len;
+    if (pos > 0 && next[pos - 1] != ' ') next[pos++] = ' ';
+    memcpy(next + pos, name, nlen);
+    pos += nlen;
+    next[pos++] = '=';
+    memcpy(next + pos, value, vlen);
+    pos += vlen;
+    next[pos] = '\0';
     const int wfd = open("/proc/env", O_WRONLY);
-    if (wfd < 0) return -1;
-    const ssize_t wr = write(wfd, cur, pos);
+    if (wfd < 0) {
+        free(next);
+        return -1;
+    }
+    const ssize_t wr = write(wfd, next, pos);
     close(wfd);
+    free(next);
     g_env_cached = false;
     return (wr >= 0) ? 0 : -1;
 }

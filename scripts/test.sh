@@ -111,6 +111,7 @@ test_arch() {
         '\[sh\] socketpair OK \(duplex=OK shm_pass=OK hup=OK exit=0\)' \
         '\[sh\] pie OK \(reloc=OK dynamic_base=OK exit=0\)' \
         '\[sh\] demand_paging OK \(lazy=OK stack_grow=OK guard=OK exit=0\)' \
+        '\[sh\] dyn_args OK \(argc=24 exit=0\)' \
         '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
         '\[sh\] ns_scale OK \(unshare=OK whiteout=OK shm16k=OK exit=0\)' \
         '\[sh\] rootfs_kpfs6 OK \(sectors=1920 inodes=128 sync=OK pie_disk_exec=0\)' \
@@ -149,7 +150,7 @@ test_arch() {
         '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg svc 0/ ' \
+        '\[sh\] ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg svc 0/ ' \
         '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
         '\[sh\] cd: /nonexistent: no such directory' \
         '\[sh\] cd: /fs/persist: not a directory' \
