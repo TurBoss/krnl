@@ -144,14 +144,14 @@ void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[5], uint32_t& restar
     }
 }
 
-// Respawn a crashed client daemon (non-zero exit) with the same backoff cap as the core servers.
+// Respawn a crashed resident daemon (non-zero exit) with the same backoff cap as the core servers.
 void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     if (d.pid <= 0) return;
     const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(d.pid), 0, 0, 1u, 34));
     if (w == abi::kErrAgain || w < 0) return;
     d.pid = -1;
     if (w == 0 || ++d.crash_count > kMaxCrashRestarts) return;
-    d.pid = spawn_with_caps(ring, d.name, d.caps, 0);
+    d.pid = spawn_with_caps(ring, d.name, d.caps, abi::kSpawnServer);
     ++restarts;
 }
 
@@ -249,7 +249,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ring.cq_head = ring.cq_tail;
     }
 #endif
-    if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, 0);
+    // Started as a server like the other resident daemons, so it does not keep a client session alive.
+    if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
 
     // 4. Serve /proc/svc for live service inspection and supervised restarts.
     static constexpr char kSvcPath[] = "/proc/svc";
