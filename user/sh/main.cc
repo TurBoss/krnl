@@ -3541,22 +3541,37 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
 
     char* scratch = shm_buf + 2560;
     constexpr uint32_t kScratchOff = 2560;
-    char ctl_info[96]{};
+    char* ctl_info = nullptr; // the whole status line, however long gpu-srv makes it
+    size_t ctl_len = 0;
     uint32_t px_val = 0;
     bool ok = false;
 
     if (cfd >= 0) {
-        abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, 95, 0, 88);
-        crd.flags = abi::kSqeFlagShm;
-        crd.aux[0] = shm_id;
-        crd.offset = kScratchOff;
-        int32_t cn = ring_call_retry(ring, crd);
-        if (cn > 0) {
-            const size_t cl = static_cast<size_t>(cn < 95 ? cn : 95);
-            size_t i = 0;
-            for (; i < cl && scratch[i] != '\0'; ++i) ctl_info[i] = scratch[i];
-            ctl_info[i] = '\0';
+        constexpr uint32_t kChunk = 1024; // scratch is the SHM tail past kScratchOff
+        size_t cap = 0;
+        for (;;) {
+            abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, kChunk, 0, 88);
+            crd.flags = abi::kSqeFlagShm;
+            crd.aux[0] = shm_id;
+            crd.aux[1] = ctl_len;
+            crd.offset = kScratchOff;
+            const int32_t cn = ring_call_retry(ring, crd);
+            if (cn <= 0) break;
+            size_t n = 0;
+            while (n < static_cast<size_t>(cn) && scratch[n] != '\0') ++n;
+            if (ctl_len + n + 1 > cap) {
+                cap = (ctl_len + n + 1) * 2;
+                char* nb = static_cast<char*>(usr::malloc(cap));
+                if (!nb) break;
+                for (size_t i = 0; i < ctl_len; ++i) nb[i] = ctl_info[i];
+                usr::free(ctl_info);
+                ctl_info = nb;
+            }
+            for (size_t i = 0; i < n; ++i) ctl_info[ctl_len + i] = scratch[i];
+            ctl_len += n;
+            if (n < kChunk) break;
         }
+        if (ctl_info) ctl_info[ctl_len] = '\0';
 
         // Draw an 8x4 rectangle of 0x112233 at (0,0) via /dev/fb0/ctl.
         static constexpr char kRect[] = "rect 0 0 8 4 112233";
@@ -3579,7 +3594,7 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
             usr::close(ring, dfd);
             if (dn >= 4) {
                 px_val = abi::rd_le32(reinterpret_cast<const uint8_t*>(scratch + 64));
-                ok = (px_val == 0x00112233u && ctl_info[0] >= '1' && ctl_info[0] <= '9');
+                ok = (px_val == 0x00112233u && ctl_len > 0 && ctl_info[0] >= '1' && ctl_info[0] <= '9');
             }
         }
     }
@@ -3601,9 +3616,13 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
     }
     ok = ok && term_ok;
 
-    char out[192]{};
+    char* out = static_cast<char*>(usr::malloc(ctl_len + 64));
+    if (!out) {
+        usr::free(ctl_info);
+        return;
+    }
     size_t pos = usr::append_str(out, 0, ok ? "[sh] fb_gfx OK (" : "[sh] fb_gfx FAIL (");
-    pos = usr::append_str(out, pos, ctl_info);
+    pos = usr::append_str(out, pos, ctl_info ? ctl_info : "");
     pos = usr::append_str(out, pos, " px=");
     static constexpr char kHex[] = "0123456789abcdef";
     out[pos++] = '0'; out[pos++] = 'x';
@@ -3611,6 +3630,8 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
     pos = usr::append_str(out, pos, term_ok ? " term=OK)\n" : " term=FAIL)\n");
     out[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
+    usr::free(out);
+    usr::free(ctl_info);
 }
 
 [[gnu::noinline]] void run_hidtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {

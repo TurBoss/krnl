@@ -8,6 +8,7 @@
 #include "core/i2c.h"
 #include "core/util/range_heap.h"
 #include "core/util/sw_rast.h"
+#include "core/vec.h"
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
 #include "gpu-srv/pipe_srv.h"
@@ -191,7 +192,6 @@ struct GemBo {
     volatile uint32_t* pixels = nullptr;
 };
 
-constexpr size_t kMaxGemBos = 512;
 #if __SIZEOF_POINTER__ == 8
 constexpr size_t kTexSlabBytes = 512u * 1024u * 1024u; // lazily backed system memory for BOs without VRAM
 #else
@@ -225,12 +225,44 @@ struct DrmClientCtx {
     gpusrv::PipeClient* pipe = nullptr; // programmable pipeline state, created on first use
 };
 
-GemBo        g_gem_bos[kMaxGemBos];
+constinit gpu::Vec<GemBo> g_gem_bos; // grows with the live BO count; freed slots are reused
+
+// Console messages; values are appended as decimals after each label.
+void cons_log(abi::IoRing& ring, const char* msg, const char* const* labels = nullptr,
+              const uint64_t* vals = nullptr, size_t nv = 0, const char* tail = nullptr) {
+    gpu::Vec<char> m;
+    auto app = [&](const char* t) { while (t && *t) (void)m.push(*t++); };
+    app("[gpu-srv] "), app(msg);
+    for (size_t i = 0; i < nv; ++i) {
+        char tmp[24]{};
+        const size_t n = usr::append_uint(tmp, 0, vals[i]);
+        app(labels[i]), (void)m.append(tmp, n);
+    }
+    app(tail), (void)m.push('\n');
+    if (m.failed()) return;
+    const int32_t fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
+    if (fd < 0) return;
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                       reinterpret_cast<uintptr_t>(m.data()), static_cast<uint32_t>(m.size()), 0, 0));
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+}
+
+void warn_bo_alloc(abi::IoRing& ring, const char* what, uint64_t bytes) {
+    uint64_t nbo = 0, vram = 0, sys = 0;
+    for (const GemBo& bo : g_gem_bos) {
+        if (!bo.used) continue;
+        ++nbo;
+        (bo.in_vram ? vram : sys) += bo.alloc_sz;
+    }
+    static constexpr const char* kL[] = {" bytes=", " bos=", " vram_kib=", " sys_kib="};
+    const uint64_t v[] = {bytes, nbo, vram >> 10, sys >> 10};
+    cons_log(ring, what, kL, v, 4);
+}
 DrmClientCtx g_drm_clients[kMaxDrmClients];
 
 bool shm_used_by_gem_bo(uint32_t shm_id) {
     if (shm_id == 0u) return false;
-    for (size_t i = 0; i < kMaxGemBos; ++i) {
+    for (size_t i = 0; i < g_gem_bos.size(); ++i) {
         if (g_gem_bos[i].used && g_gem_bos[i].shm_id == shm_id) return true;
     }
     return false;
@@ -386,7 +418,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, uint32_t
         out->is_vram  = dev->hw_present;
         return true;
     }
-    for (size_t i = 0; i < kMaxGemBos; ++i) {
+    for (size_t i = 0; i < g_gem_bos.size(); ++i) {
         if (g_gem_bos[i].used && g_gem_bos[i].handle == handle && g_gem_bos[i].pixels) {
             if (!bo_accessible(g_gem_bos[i], client_pid)) {
                 if (out_perm_denied) *out_perm_denied = true;
@@ -1450,11 +1482,11 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         pitch = static_cast<uint32_t>(pitch64);
         if (bytes > 64u * 1024u * 1024u) return;
     }
-    size_t slot = kMaxGemBos;
-    for (size_t i = 0; i < kMaxGemBos; ++i)
+    size_t slot = g_gem_bos.size();
+    for (size_t i = 0; i < g_gem_bos.size(); ++i)
         if (!g_gem_bos[i].used) { slot = i; break; }
     resp.status = abi::kErrNoMem;
-    if (slot == kMaxGemBos) return;
+    if (slot == g_gem_bos.size() && !g_gem_bos.push(GemBo{})) return;
 
     GemBo bo{};
     bo.used = true, bo.owner_pid = cctx.client_pid, bo.flags = req.flags;
@@ -1477,11 +1509,15 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             volatile uint64_t* z = reinterpret_cast<volatile uint64_t*>(dev->pixels + off / 4u);
             for (uint64_t i = 0; i < aligned / 8; ++i) z[i] = 0;
         } else if (!(req.flags & abi::kGemFlagScanout) && slab_alloc(ring, aligned, va)) {
+            static bool warned = false;
+            if (!warned) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
             bo.flags &= ~abi::kGemFlagVram;
             bo.alloc = va, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
             for (uint64_t i = 0; i < aligned / 4; ++i) bo.pixels[i] = 0;
         } else {
+            static bool warned = false;
+            if (!warned) warned = true, warn_bo_alloc(ring, "BO allocation failed:", aligned);
             return;
         }
         if (bo.in_vram) {
@@ -1510,7 +1546,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
 }
 
 int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t handle) {
-    for (size_t i = 0; i < kMaxGemBos; ++i) {
+    for (size_t i = 0; i < g_gem_bos.size(); ++i) {
         GemBo& bo = g_gem_bos[i];
         if (!bo.used || bo.handle != handle) continue;
         if (!bo_accessible(bo, pid)) return abi::kErrPerm;
@@ -1532,7 +1568,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
 
 void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
     if (pid == 0u) return;
-    for (size_t i = 0; i < kMaxGemBos; ++i) {
+    for (size_t i = 0; i < g_gem_bos.size(); ++i) {
         if (g_gem_bos[i].used && g_gem_bos[i].owner_pid == pid) {
             gem_close(ring, dev, pid, g_gem_bos[i].handle);
         }
@@ -1872,20 +1908,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kEdidPath), sizeof(kEdidPath) - 1, 0, 107));
     const int32_t ep_drm = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, 0, 102));
-    {
-        // Clients and test scripts wait for this line.
-        char m[96];
-        size_t n = 0;
-        for (const char* t = "[gpu-srv] serving /dev/fb0 /dev/dri/card0 drv="; *t; ++t) m[n++] = *t;
-        for (const char* t = dev && dev->name ? dev->name : "none"; *t && n + 2 < sizeof(m); ++t) m[n++] = *t;
-        m[n++] = '\n';
-        const int32_t fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
-        if (fd >= 0) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                                               reinterpret_cast<uintptr_t>(m), static_cast<uint32_t>(n), 0, 0));
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
-        }
-    }
+    cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
 
     abi::IpcMsg msg{};
     for (;;) {
@@ -1931,35 +1954,39 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.shm_id == 0 || !shm) {
                 reply_code = abi::kErrInval;
             } else if (ep == ep_ctl && buf) {
-                char out[128]{};
-                size_t p = 0;
+                gpu::Vec<char> out;
+                auto app_s = [&](const char* t) { while (*t) (void)out.push(*t++); };
+                auto app_u = [&](uint64_t v) {
+                    char tmp[24]{}; size_t n = usr::append_uint(tmp, 0, v);
+                    for (size_t i = 0; i < n; ++i) (void)out.push(tmp[i]);
+                };
                 if (dev) {
-                    p = usr::append_uint(out, p, dev->width);
-                    out[p++] = 'x';
-                    p = usr::append_uint(out, p, dev->height);
-                    out[p++] = 'x';
-                    p = usr::append_uint(out, p, dev->bpp);
-                    p = usr::append_str(out, p, " pitch=");
-                    p = usr::append_uint(out, p, dev->pitch);
-                    p = usr::append_str(out, p, " fmt=xrgb8888 drv=");
-                    p = usr::append_str(out, p, dev->name ? dev->name : "none");
-                    p = usr::append_str(out, p, " hw=");
-                    p = usr::append_uint(out, p, dev->hw_present ? 1u : 0u);
-                    p = usr::append_str(out, p, " hw_cursor=");
-                    p = usr::append_uint(out, p, dev->hw_cursor ? 1u : 0u);
+                    app_u(dev->width), app_s("x"), app_u(dev->height), app_s("x"), app_u(dev->bpp);
+                    app_s(" pitch="), app_u(dev->pitch);
+                    app_s(" fmt=xrgb8888 drv="), app_s(dev->name ? dev->name : "none");
+                    app_s(" hw="), app_u(dev->hw_present ? 1u : 0u);
+                    app_s(" hw_cursor="), app_u(dev->hw_cursor ? 1u : 0u);
                     if (dev->hw_warp1 || dev->hw_dual_tex) {
-                        p = usr::append_str(out, p, " warp=1");
+                        app_s(" warp=1");
                     } else if (dev->hw_warp_info != 0u) {
-                        p = usr::append_str(out, p, " warp_err=");
-                        p = usr::append_uint(out, p, dev->hw_warp_info);
+                        app_s(" warp_err="), app_u(dev->hw_warp_info);
                     }
                     if (dev->hw_info) {
-                        p = usr::append_str(out, p, " info=");
-                        for (const char* c = dev->hw_info; *c && p + 1 < sizeof(out); ++c) out[p++] = (*c == ' ') ? '_' : *c;
+                        app_s(" info=");
+                        for (const char* c = dev->hw_info; *c; ++c) (void)out.push(*c == ' ' ? '_' : *c);
                     }
+                    uint64_t nbo = 0, vram = 0, sys = 0;
+                    for (const GemBo& bo : g_gem_bos) {
+                        if (!bo.used) continue;
+                        ++nbo;
+                        (bo.in_vram ? vram : sys) += bo.alloc_sz;
+                    }
+                    app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
+                    app_s(" bo_sys_kib="), app_u(sys >> 10);
                 } else {
-                    p = usr::append_str(out, p, "NO-FB");
+                    app_s("NO-FB");
                 }
+                const size_t p = out.size();
                 // Honour the read offset so readers that continue to EOF (cat) terminate.
                 const size_t off = msg.file_offset < p ? static_cast<size_t>(msg.file_offset) : p;
                 const size_t n = (p - off < msg.len) ? p - off : msg.len;
@@ -2070,7 +2097,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t surf_bytes = dev->fb_bytes;
                     uint32_t active_vram = 0u;
                     if (g_active_crtc_handle != abi::kDrmHandleScanout) {
-                        for (size_t i = 0; i < kMaxGemBos; ++i) {
+                        for (size_t i = 0; i < g_gem_bos.size(); ++i) {
                             if (g_gem_bos[i].used && g_gem_bos[i].handle == g_active_crtc_handle &&
                                 g_gem_bos[i].pixels) {
                                 base = reinterpret_cast<const volatile uint8_t*>(g_gem_bos[i].pixels);
