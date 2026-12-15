@@ -173,6 +173,12 @@ struct Parser {
                from.cols == 1 && to.cols == 1 && from.rows == to.rows;
     }
 
+    bool const_all(uint32_t n, float v) const {
+        if (!is_const(n) || ty(n).base != Base::kFloat) return false;
+        for (uint32_t i = 0; i < ty(n).rows; ++i)
+            if (sh.consts[sh.nodes[n].a + i] != f2u(v)) return false;
+        return true;
+    }
     uint32_t fold(uint32_t n) {
         if (!failed) fold_node(sh, n);
         return n;
@@ -692,7 +698,16 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
         const uint32_t n = node(NK::kIntrin, bm.ret, at, kNone, list(args), bm.n, kNone, static_cast<uint8_t>(bm.in));
         bool all_const = intrin_const_foldable(bm.in);
         for (uint32_t a : args) all_const = all_const && is_const(a);
-        return all_const ? fold(n) : n;
+        if (all_const) return fold(n);
+        // pow(x, 0) and pow(1, y) are 1 (pow is undefined where this differs); folding lets constant
+        // conditions remove dead calls as other compilers do
+        if (bm.in == In::kPow && ((const_all(args[1], 0.0f) && pure_expr(sh, args[0])) ||
+                                  (const_all(args[0], 1.0f) && pure_expr(sh, args[1])))) {
+            const uint32_t off = static_cast<uint32_t>(sh.consts.size());
+            for (uint32_t i = 0; i < bm.ret.rows; ++i) sh.consts.push(f2u(1.0f));
+            return node(NK::kConst, bm.ret, at, off);
+        }
+        return n;
     }
     Str m;
     if (r == 0) m << "undeclared function '" << nm << "'";
