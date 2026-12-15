@@ -1274,11 +1274,11 @@ bool gcn_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     w32(d, kRegGrphUpdate + off, 0u); // UNLOCK
 
     if (vsync) {
+        // Waiting for GRPH_SURFACE_UPDATE_PENDING (bit 8) to clear already waits until vblank.
         for (uint32_t i = 0; i < 200000u; ++i) {
             if ((r32(d, kRegGrphUpdate + off) & (1u << 8)) == 0u) break;
             asm volatile("" ::: "memory");
         }
-        gcn_wait_vblank(d);
     }
     return true;
 }
@@ -1556,37 +1556,12 @@ bool gcn_fill_tex_desc(GcnDev* d, uint32_t unit, uint32_t tex_vram_off,
 
     // CIK linear 2D texture fetch requires 256-byte row pitch alignment (64 px at 32bpp, 128 px at 16bpp)
     // and 256-byte base address alignment (tdesc[0] = tex_mc >> 8).
-    // Repack narrow linear textures into the dynamic VRAM scratch pool with 256-byte row pitch.
+    // With tex_pitch_align == 256, gpu-srv allocates and uploads VRAM textures directly at 256-byte row pitch,
+    // so zero CPU VRAM readback or per-draw repacking is needed.
     const uint32_t bpp_bytes = (fmt != 0u) ? 2u : 4u;
     const uint32_t align_px = 256u / bpp_bytes;
-    if ((tex_w & (align_px - 1u)) != 0u && d->base.pixels) {
-        const uint32_t pw = (tex_w + align_px - 1u) & ~(align_px - 1u);
-        const uint64_t need = static_cast<uint64_t>(pw) * tex_h * bpp_bytes;
-        if (need <= 131072u && need + 4096u <= d->vb_pool_bytes) {
-            d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
-            volatile uint32_t* scratch32 = nullptr;
-            const uint64_t scratch_mc = gcn_alloc_vb(d, static_cast<uint32_t>(need), &scratch32);
-            if (bpp_bytes == 2u) {
-                const auto* src16 = reinterpret_cast<const volatile uint16_t*>(
-                    reinterpret_cast<const volatile uint8_t*>(d->base.pixels) + tex_vram_off);
-                auto* dst16 = reinterpret_cast<volatile uint16_t*>(scratch32);
-                for (uint32_t row = 0u; row < tex_h; ++row) {
-                    for (uint32_t col = 0u; col < tex_w; ++col) {
-                        dst16[row * pw + col] = src16[row * tex_w + col];
-                    }
-                }
-            } else {
-                const auto* src32 = d->base.pixels + (tex_vram_off / 4u);
-                for (uint32_t row = 0u; row < tex_h; ++row) {
-                    for (uint32_t col = 0u; col < tex_w; ++col) {
-                        scratch32[row * pw + col] = src32[row * tex_w + col];
-                    }
-                }
-            }
-            tex_mc = scratch_mc;
-            pitch_px = pw;
-            repacked = true;
-        }
+    if ((tex_w & (align_px - 1u)) != 0u) {
+        pitch_px = (tex_w + align_px - 1u) & ~(align_px - 1u);
     }
 
     // LINEAR_GENERAL (tile mode 9) on GCN/CIK does not support hardware mipmap chains
@@ -2437,6 +2412,28 @@ bool gcn_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
     return true;
 }
 
+bool gcn_hw_upload_tex16(FbDev* self, uint32_t tex_vram_off, uint32_t tex_stride, uint32_t tex_h,
+                         uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                         const uint16_t* pixels) {
+    auto* d = reinterpret_cast<GcnDev*>(self);
+    if (!d->base.pixels || !pixels || w == 0u || h == 0u || tex_stride == 0u) return false;
+    if (x > tex_stride || w > tex_stride - x || y > tex_h || h > tex_h - y) return false;
+    const uint64_t end_bytes = static_cast<uint64_t>(tex_vram_off) +
+                               static_cast<uint64_t>(y + h) * tex_stride * 2u;
+    if (end_bytes > d->base.vram_bytes) return false;
+    auto* base16 = reinterpret_cast<volatile uint16_t*>(
+        reinterpret_cast<volatile uint8_t*>(d->base.pixels) + tex_vram_off);
+    for (uint32_t row = 0u; row < h; ++row) {
+        volatile uint16_t* drow = base16 + static_cast<size_t>(y + row) * tex_stride + x;
+        const uint16_t* srow = pixels + static_cast<size_t>(row) * w;
+        for (uint32_t col = 0u; col < w; ++col) {
+            drow[col] = srow[col];
+        }
+    }
+    d->tc_dirty = true;
+    return true;
+}
+
 // --- TGSI Fragment Shader -> GCN ISA Compiler ---
 // VGPR layout: IN[0]=V4..7 (COLOR), IN[1]=V12..15 (UV0), IN[2]=V16..19 (UV1), IN[3]=V8..11 (SPEC),
 //              TEMP[0..7]=V20..51, OUT[0]=V52..55.
@@ -2735,6 +2732,8 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_draw_tex_tris_f      = gcn_hw_draw_tex_tris_f;
     d.base.hw_draw_dual_tex_tris_f = gcn_hw_draw_dual_tex_tris_f;
     d.base.hw_upload_tex           = gcn_hw_upload_tex;
+    d.base.hw_upload_tex16         = gcn_hw_upload_tex16;
+    d.base.tex_pitch_align         = 256u;
     d.base.hw_set_3d_state         = gcn_hw_set_3d_state;
     d.base.hw_set_alpha_func       = gcn_hw_set_alpha_func;
     d.base.hw_set_fog              = gcn_hw_set_fog;

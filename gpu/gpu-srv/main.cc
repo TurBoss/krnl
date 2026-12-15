@@ -979,7 +979,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                     tmp[rr * rw + rc] = arg(static_cast<uint16_t>(6u + (sy + rr) * w + (sx + rc)));
                                 }
                             }
-                            if (!dev->hw_upload_tex(dev, tex.vram_off, tex.width, tex.height,
+                            if (!dev->hw_upload_tex(dev, tex.vram_off, tex.stride, tex.height,
                                                     x + sx, y + sy, rw, rh, tmp)) {
                                 hw_ok = false;
                             }
@@ -1278,12 +1278,13 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) && tex.bpp == 16u) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
+                const uint32_t lstride = (lvl == 0u) ? tex.stride : lw;
                 const uint32_t byte_off = (lvl == 0u) ? 0u : tex.mip_rel[lvl - 1u];
                 if (lvl < tex.mip_levels &&
                     x <= lw && w <= lw - x && y <= lh && h <= lh - y) {
                     const auto* src16 = reinterpret_cast<const uint16_t*>(cs + off + 28u);
                     if (tex.is_vram && dev->hw_upload_tex16 &&
-                        dev->hw_upload_tex16(dev, tex.vram_off + byte_off, lw, lh, x, y, w, h, src16)) {
+                        dev->hw_upload_tex16(dev, tex.vram_off + byte_off, lstride, lh, x, y, w, h, src16)) {
                         off += static_cast<size_t>(words) * 4u;
                         continue;
                     }
@@ -1291,7 +1292,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                     auto* base16 = reinterpret_cast<volatile uint16_t*>(
                         reinterpret_cast<volatile uint8_t*>(tex.pixels) + byte_off);
                     for (uint32_t row = 0; row < h; ++row) {
-                        volatile uint16_t* drow = base16 + (y + row) * lw + x;
+                        volatile uint16_t* drow = base16 + (y + row) * lstride + x;
                         for (uint32_t col = 0; col < w; ++col) {
                             drow[col] = src16[row * w + col];
                         }
@@ -1306,6 +1307,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) && tex.bpp == 32u) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
+                const uint32_t lstride = (lvl == 0u) ? tex.stride : lw;
                 const uint32_t byte_off = (lvl == 0u) ? 0u : tex.mip_rel[lvl - 1u];
                 if (lvl < tex.mip_levels &&
                     x <= lw && w <= lw - x && y <= lh && h <= lh - y) {
@@ -1324,7 +1326,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                                         tmp[rr * rw + rc] = arg(static_cast<uint16_t>(7u + (sy + rr) * w + (sx + rc)));
                                     }
                                 }
-                                if (!dev->hw_upload_tex(dev, tex.vram_off + byte_off, lw, lh,
+                                if (!dev->hw_upload_tex(dev, tex.vram_off + byte_off, lstride, lh,
                                                         x + sx, y + sy, rw, rh, tmp)) {
                                     hw_ok = false;
                                 }
@@ -1336,7 +1338,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                         auto* base32 = reinterpret_cast<volatile uint32_t*>(
                             reinterpret_cast<volatile uint8_t*>(tex.pixels) + byte_off);
                         for (uint32_t row = 0; row < h; ++row) {
-                            volatile uint32_t* drow = base32 + (y + row) * lw + x;
+                            volatile uint32_t* drow = base32 + (y + row) * lstride + x;
                             for (uint32_t col = 0; col < w; ++col) {
                                 drow[col] = abi::cpu_to_le32(arg(static_cast<uint16_t>(7u + row * w + col)));
                             }
@@ -1467,8 +1469,13 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         const bool is_z24s8 = (req.flags & abi::kGemFlagDepth24S8) != 0u;
         bpp = req.bpp ? req.bpp : (is_z24s8 ? 32u : (((req.flags & abi::kGemFlagDepth) || tex_fmt != 0u) ? 16u : 32u));
         if ((bpp != 16u && bpp != 32u) || w == 0 || h == 0 || w > abi::kMaxTexDim || h > abi::kMaxTexDim) return;
-        const uint64_t pitch64 = (w == dev->width && bpp == dev->bpp && (req.flags & abi::kGemFlagMipmap) == 0u)
-                                     ? uint64_t{dev->pitch} : uint64_t{w} * (bpp / 8u);
+        uint64_t pitch64 = (w == dev->width && bpp == dev->bpp && (req.flags & abi::kGemFlagMipmap) == 0u)
+                             ? uint64_t{dev->pitch} : uint64_t{w} * (bpp / 8u);
+        const bool is_depth_bo = (req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) != 0u;
+        if (!is_depth_bo && (req.flags & abi::kGemFlagVram) != 0u && dev->tex_pitch_align > 1u) {
+            const uint64_t align = uint64_t{dev->tex_pitch_align};
+            pitch64 = (pitch64 + align - 1u) & ~(align - 1u);
+        }
         bytes = pitch64 * h;
         // Full chain to 1x1 (GL floor rule); levels start 32-byte aligned
         if ((req.flags & abi::kGemFlagMipmap) != 0u) {
