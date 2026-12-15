@@ -595,6 +595,12 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         for (pipe::Blend& b : st.blend) b.logic = arg(1) != 0, b.logic_op = static_cast<abi::PipeLogicOp>(arg(2));
         st.dirty |= pipe::kDirtyBlend;
         return 0;
+    case GpuCmdOp::kPipeSetStipple:
+        if (!need(35) || arg(1) < 1 || arg(1) > 256) return abi::kErrInval;
+        st.rs.line_factor = static_cast<uint16_t>(arg(1)), st.rs.line_pattern = static_cast<uint16_t>(arg(2));
+        for (uint32_t i = 0; i < 32; ++i) st.rs.poly_stipple[i] = arg(3 + i);
+        st.dirty |= pipe::kDirtyRaster;
+        return 0;
     case GpuCmdOp::kPipeSetBlendColor:
         if (!need(5)) return abi::kErrInval;
         for (uint32_t i = 0; i < 4; ++i) st.blend_color[i] = finite(argf(1 + i)) ? argf(1 + i) : 0.0f;

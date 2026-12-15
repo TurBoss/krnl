@@ -95,6 +95,9 @@ struct Tri {
     float offset;
     float px, py, psize;
     const Rect32* rect;
+    float lx, ly;       // line start (window) and stipple counter there
+    uint32_t lcount;
+    bool ymajor;
 };
 
 struct Rt;
@@ -425,7 +428,7 @@ struct Ctx {
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
 
-    uint32_t an = 0, instance = 0;
+    uint32_t an = 0, instance = 0, stip = 0; // stip: line stipple counter of the current primitive
     int32_t aa = -1, ab = -1, af = -1;
 
     ~Ctx() {
@@ -825,14 +828,14 @@ void Ctx::shade(const int32_t* slots, const uint32_t* vids, uint32_t n) {
 
 void Ctx::restart() {
     if (draw.prim == PipePrim::kLineLoop && an >= 2) line_prim(ab, af);
-    an = 0, aa = ab = af = -1;
+    an = 0, aa = ab = af = -1, stip = 0;
 }
 
 void Ctx::put(int32_t s) {
     switch (draw.prim) {
     case PipePrim::kPoints: point_prim(s); break;
     case PipePrim::kLines:
-        if (an & 1) line_prim(ab, s);
+        if (an & 1) stip = 0, line_prim(ab, s);
         break;
     case PipePrim::kLineStrip:
         if (an) line_prim(ab, s);
@@ -1103,6 +1106,7 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
             raster(t);
         }
     } else if (mode == PipePolyMode::kLine) {
+        stip = 0;
         for (uint32_t i = 0; i < n; ++i)
             if (fl[i] & 1) line(pv[i], pv[(i + 1) % n], front, offset, flat);
     } else {
@@ -1121,13 +1125,18 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     const Vtx* ends[4] = {a, b, b, a};
     const float sgn[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
     int32_t X[4], Y[4];
+    // Ends one sub-pixel back along the major axis: the start column is in and the end column out in every
+    // direction (diamond exit at pixel centres), independent of the edge fill rule
+    const int32_t bx = ox == 0.0f ? (dx > 0.0f ? 1 : -1) : 0, by = ox == 0.0f ? 0 : (dy > 0.0f ? 1 : -1);
     for (int k = 0; k < 4; ++k) {
-        X[k] = fm::iround(fm::clamp(ends[k]->win[0] + sgn[k] * ox, -kCoordClamp, kCoordClamp) * kSub);
-        Y[k] = fm::iround(fm::clamp(ends[k]->win[1] + sgn[k] * oy, -kCoordClamp, kCoordClamp) * kSub);
+        X[k] = fm::iround(fm::clamp(ends[k]->win[0] + sgn[k] * ox, -kCoordClamp, kCoordClamp) * kSub) - bx;
+        Y[k] = fm::iround(fm::clamp(ends[k]->win[1] + sgn[k] * oy, -kCoordClamp, kCoordClamp) * kSub) - by;
     }
     Tri t;
     t.flat = flat, t.front = front, t.kind = kPrimLine, t.offset = offset, t.rect = &r_line;
     t.px = t.py = t.psize = 0.0f;
+    t.lx = a->win[0], t.ly = a->win[1], t.lcount = stip, t.ymajor = ox != 0.0f;
+    stip += static_cast<uint32_t>(fm::iround(fm::fabs(t.ymajor ? dy : dx)));
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
         for (int k = 0; k < 3; ++k) {
@@ -1256,6 +1265,22 @@ void Ctx::raster(Tri& t) {
 }
 
 void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, const float* b1, const float* b2) {
+    // Stipples (GL 2.1 sections 3.4.2, 3.5.6): the line counter counts fragments along the major axis
+    const pipe::Raster& rs = st->rs;
+    if (t.kind == kPrimLine && (rs.flags & abi::kPipeRsLineStipple)) {
+        for (uint32_t l = 0; l < 4; ++l) {
+            const float c = t.ymajor ? static_cast<float>(qy + int32_t(l >> 1)) + 0.5f - t.ly
+                                     : static_cast<float>(qx + int32_t(l & 1)) + 0.5f - t.lx;
+            const uint32_t i = t.lcount + static_cast<uint32_t>(fm::floor(fm::fabs(c)));
+            if (!(rs.line_pattern >> ((i / rs.line_factor) & 15) & 1)) cov &= ~(1u << l);
+        }
+    } else if (t.kind == kPrimTri && (rs.flags & abi::kPipeRsPolyStipple)) {
+        for (uint32_t l = 0; l < 4; ++l) {
+            const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1), gy = fc_lower ? fbh - 1 - y : y;
+            if (!(rs.poly_stipple[gy & 31] >> (31 - (x & 31)) & 1)) cov &= ~(1u << l);
+        }
+    }
+    if (!cov) return;
     float z[4];
     for (uint32_t l = 0; l < 4; ++l) z[l] = fm::clamp(s.z0 + b1[l] * s.dz1 + b2[l] * s.dz2, zlo, zhi);
     uint8_t* zp[4] = {};

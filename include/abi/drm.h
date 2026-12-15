@@ -240,6 +240,9 @@ enum class GpuCmdOp : uint16_t {
                                   //  dx1, dy1, sx0, sy0, sx1, sy1 (i32, reversed edges mirror), clip x, y, w, h,
                                   //  mask (kPipeBlit*), filter] glBlitFramebuffer semantics, see pipe::Blit
     kPipeSetLogicOp     = 0x021B, // [hdr, enable, op (PipeLogicOp)] replaces blending on normalized/integer targets
+    kPipeSetStipple     = 0x021C, // [hdr, line_factor (1..256), line_pattern (16 bits, bit 0 first), poly rows (32):
+                                  //  row 0 at window y % 32 == 0 in the kPipeRsFragCoordLowerLeft orientation,
+                                  //  pixel x % 32 == i at bit 31 - i]; used with kPipeRsLineStipple / PolyStipple
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -345,6 +348,8 @@ constexpr uint32_t kPipeRsLineSmooth    = 1u << 10;
 constexpr uint32_t kPipeRsPointSpriteLowerLeft = 1u << 11; // PointCoord.t origin at the bottom
 constexpr uint32_t kPipeRsFlatShade     = 1u << 12; // colour inputs (primary, secondary) take the provoking vertex value
 constexpr uint32_t kPipeRsTwoSide       = 1u << 13; // colour inputs take the back colour outputs on back faces
+constexpr uint32_t kPipeRsLineStipple   = 1u << 14; // kPipeSetStipple line pattern; counter restarts per primitive
+constexpr uint32_t kPipeRsPolyStipple   = 1u << 15; // kPipeSetStipple pattern masks filled polygons
 
 constexpr uint32_t kPipeBlitColor   = 1u << 0;
 constexpr uint32_t kPipeBlitDepth   = 1u << 1;

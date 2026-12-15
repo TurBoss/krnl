@@ -296,6 +296,9 @@ struct SavedAttrib {
     CullMode cull_mode;
     GLenum cull_face, poly_mode, poly_mode_front, poly_mode_back;
     float poly_offset_factor, poly_offset_units;
+    // GL_LINE_BIT, GL_POLYGON_STIPPLE_BIT
+    uint16_t line_stipple_pattern, line_stipple_factor;
+    uint32_t poly_stipple[32];
     // GL_LIGHTING_BIT
     GLenum shade_model, color_mat_mode, color_mat_face, color_ctrl;
     GlMaterial mat, mat_back;
@@ -351,6 +354,8 @@ struct GlContext {
     float     point_atten[3];
     float     blend_color[4];
     GLenum    logic_op; // glLogicOp
+    uint16_t  line_stipple_pattern, line_stipple_factor;
+    uint32_t  poly_stipple[32]; // rows bottom-up, pixel x at bit 31 - x (kPipeSetStipple layout)
     float     cur_sec_r, cur_sec_g, cur_sec_b;
     float     cur_fog_coord;
     float     cur_index;
@@ -548,6 +553,8 @@ void color_material_apply();
 // Compiles a vertex-array draw of count elements into the open list; true when it must not execute now
 bool dl_compile_draw(GLenum mode, GLsizei count, const GLint* first, GLenum type, const uint8_t* indices);
 void bitmap_exec(uint32_t w, uint32_t h, const float* orig_move, const uint8_t* bits);
+// GL_BITMAP data with the unpack pixel store state to one byte (0 / 1) per pixel, rows bottom-up
+void unpack_bitmap(uint32_t w, uint32_t h, const uint8_t* src, uint8_t* out);
 bool dl_record(const DlOp& op); // true when the call is only compiled into the open list
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out);
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes);

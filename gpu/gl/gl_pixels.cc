@@ -351,6 +351,21 @@ void glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const GLvoid
 
 // Bitmap rasterization (section 3.7): set bits become fragments of the raster colour, then the
 // raster position advances by (xmove, ymove).
+void glint::unpack_bitmap(uint32_t w, uint32_t h, const uint8_t* src, uint8_t* out) {
+    const GlContext& g = ctx();
+    const size_t row_bits = g.unpack_row_len ? g.unpack_row_len : w;
+    const size_t align = g.unpack_align ? g.unpack_align : 1u;
+    const size_t stride = (row_bits + 7u) / 8u, row_bytes = (stride + align - 1u) / align * align;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = src + (g.unpack_skip_rows + y) * row_bytes;
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t bit = g.unpack_skip_px + x;
+            const uint8_t b = row[bit >> 3];
+            out[size_t{y} * w + x] = g.unpack_lsb ? (b >> (bit & 7u)) & 1u : (b >> (7u - (bit & 7u))) & 1u;
+        }
+    }
+}
+
 // Draws an unpacked bitmap (one byte per pixel) at the raster position and advances it
 void glint::bitmap_exec(uint32_t w, uint32_t h, const float* om, const uint8_t* bits) {
     GlContext& g = ctx();
@@ -377,19 +392,7 @@ void glBitmap(GLsizei w, GLsizei h, GLfloat xorig, GLfloat yorig, GLfloat xmove,
     // Unpacked with the current pixel store state, so a display list keeps the bits of compile time
     auto* bits = static_cast<uint8_t*>(bitmap && uw && uh ? usr::malloc(size_t{uw} * uh) : nullptr);
     if (bitmap && uw && uh && !bits) return set_err(GL_OUT_OF_MEMORY);
-    if (bits) {
-        const size_t row_bits = g.unpack_row_len ? g.unpack_row_len : uw;
-        const size_t align = g.unpack_align ? g.unpack_align : 1u;
-        const size_t stride = (row_bits + 7u) / 8u, row_bytes = (stride + align - 1u) / align * align;
-        for (uint32_t y = 0; y < uh; ++y) {
-            const uint8_t* row = bitmap + (g.unpack_skip_rows + y) * row_bytes;
-            for (uint32_t x = 0; x < uw; ++x) {
-                const size_t bit = g.unpack_skip_px + x;
-                const uint8_t b = row[bit >> 3];
-                bits[size_t{y} * uw + x] = g.unpack_lsb ? (b >> (bit & 7u)) & 1u : (b >> (7u - (bit & 7u))) & 1u;
-            }
-        }
-    }
+    if (bits) unpack_bitmap(uw, uh, bitmap, bits);
     const float om[4] = {xorig, yorig, xmove, ymove};
     if (g.rec_list_id) {
         DlOp op{DlOpKind::kBitmap, uw, {xorig, yorig, xmove, ymove}, uh, bits};

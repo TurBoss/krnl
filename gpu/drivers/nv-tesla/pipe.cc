@@ -341,7 +341,7 @@ void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
 constexpr uint32_t kViewportWords = 7 + 3 + 4;
 
 // nv50_rasterizer_state_create; point sprites stay in software (draw_ok).
-void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip) {
+void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     const uint32_t f = rs.flags;
     pb.mthd(k3d, mShadeModel, (f & abi::kPipeRsFlatShade) ? 0x1d00 : 0x1d01); // GL_FLAT / GL_SMOOTH
     pb.mthd(k3d, mProvokingLast, (f & abi::kPipeRsFlatFirst) ? 0 : 1);
@@ -349,7 +349,9 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip) {
     pb.mthd(k3d, mMsEnable, 0);
     pb.mthd(k3d, mLineWidth, fu(rs.line_width));
     pb.mthd(k3d, mLineSmooth, (f & abi::kPipeRsLineSmooth) ? 1 : 0);
-    pb.mthd(k3d, mLineStipple, 0);
+    // LINE_STIPPLE: FACTOR_M1 | PATTERN << 8 (rnndb g80_3d.xml)
+    pb.mthd(k3d, mLineStipple, (f & abi::kPipeRsLineStipple) ? 1 : 0);
+    pb.mthd(k3d, mLineStippleData, uint32_t{rs.line_pattern} << 8 | (rs.line_factor - 1u));
     pb.mthd(k3d, mPointSize, fu(rs.point_size));
     pb.mthd(k3d, mPointSprite, 0);
     pb.mthd(k3d, mPointSmooth, 0);
@@ -360,7 +362,12 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip) {
     constexpr uint32_t kCull[] = {0x0405, 0x0404, 0x0405, 0x0408};
     const uint32_t cull = static_cast<uint32_t>(rs.cull);
     pb.mthd(k3d, mCullEnable, cull ? 1 : 0, (f & abi::kPipeRsFrontCcw) ? 0x0901 : 0x0900, kCull[cull < 4 ? cull : 0]);
-    pb.mthd(k3d, mPolyStipple, 0);
+    pb.mthd(k3d, mPolyStipple, (f & abi::kPipeRsPolyStipple) ? 1 : 0);
+    if (f & abi::kPipeRsPolyStipple) {
+        // Rows by hardware y (top-down): GL row (fb_h - 1 - y) % 32; leftmost pixel in the low byte (Mesa nv50)
+        pb.hdr(k3d, mPolyStipplePattern, 32);
+        for (uint32_t k = 0; k < 32; ++k) pb.word(__builtin_bswap32(rs.poly_stipple[(fb_h - 1u - k) & 31u]));
+    }
     pb.mthd(k3d, mPolyOffsetPoint, (f & abi::kPipeRsOffsetPoint) ? 1 : 0, (f & abi::kPipeRsOffsetLine) ? 1 : 0,
             (f & abi::kPipeRsOffsetFill) ? 1 : 0);
     pb.mthd(k3d, mPolyOffsetFactor, fu(rs.offset_factor));
@@ -372,7 +379,7 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip) {
     pb.mthd(k3d, mPixelCenterInteger, 0);
     pb.mthd(k3d, mClipDistanceEnable, rs.clip_mask & vp_clip);
 }
-constexpr uint32_t kRasterWords = 2 * 10 + 4 + 4 + 2 + 4 + 2 * 3 + 2 * 4;
+constexpr uint32_t kRasterWords = 2 * 11 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 4;
 
 // One blend state; independent blend (BLEND_INDEPENDENT) traps on G86 and needs several targets anyway.
 void emit_blend(Device& d, Pb& pb, const P::State& st) {
@@ -739,8 +746,9 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             __builtin_memcmp(&l.scissor, &st.scissor, sizeof(st.scissor)) ||
             ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ))
             emit_viewport(pb, st, t.w, t.h);
-        if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0])
-            emit_raster(pb, st.rs, progs[0]->p.clip_mask);
+        if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] ||
+            ((st.rs.flags & abi::kPipeRsPolyStipple) && t.h != c.fb_h))
+            emit_raster(pb, st.rs, progs[0]->p.clip_mask, t.h);
         if (!c.valid || l.ncolor != st.ncolor || __builtin_memcmp(&l.blend[0], &st.blend[0], sizeof(P::Blend)) ||
             __builtin_memcmp(l.blend_color, st.blend_color, sizeof(st.blend_color)))
             emit_blend(d, pb, st);
