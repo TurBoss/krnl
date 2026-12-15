@@ -126,6 +126,7 @@ struct Node {
 };
 
 constexpr uint8_t kFnDefined = 1, kFnWritesGlobals = 2, kFnUsed = 4;
+constexpr uint8_t kFnVisible = 8; // declared in the compilation unit being parsed
 
 struct Function {
     uint32_t name;

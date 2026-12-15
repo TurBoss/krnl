@@ -33,6 +33,7 @@ constexpr uint8_t swz_comp(uint8_t s, uint8_t c) { return (s >> (2 * c)) & 3; }
 constexpr uint8_t kSwzId = swz(0, 1, 2, 3);
 constexpr uint8_t kMaskAll = 0xf;
 constexpr uint32_t kNoRel = 0xffffffffu;
+constexpr uint32_t kMaxCode = 1u << 20; // instructions per module
 
 // Source operand. neg/abs apply to float ops only (abs first). rel adds the i32 in
 // r[rel].rel_comp to index (kTemp inside a declared array, or kConst).

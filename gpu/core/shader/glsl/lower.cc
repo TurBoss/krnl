@@ -42,6 +42,7 @@ struct Shadow {
     uint32_t out;
     uint32_t slots;
     uint8_t mask;
+    bool clamp;
 };
 
 struct Lower {
@@ -1184,6 +1185,7 @@ bool has_continue(const Shader& sh, uint32_t id) {
 }
 
 void Lower::inline_body(uint32_t body, const Val* retv) {
+    if (m.code.size() > kMaxCode) return fail("shader exceeds the instruction limit after inlining its functions");
     FnCtx c;
     if (retv) c.ret = *retv, c.has_ret = true;
     bool nontail = false;
@@ -1206,9 +1208,13 @@ void Lower::inline_body(uint32_t body, const Val* retv) {
 }
 
 void Lower::ret(const Node& n, bool tail) {
-    FnCtx& c = fns.back();
-    if (n.a != kNone && c.has_ret) store(c.ret, load(expr(n.a)));
+    // Calls in the expression may grow fns
+    if (n.a != kNone && fns.back().has_ret) {
+        const Val v = load(expr(n.a));
+        store(fns.back().ret, v);
+    }
     if (tail) return;
+    FnCtx& c = fns.back();
     if (loop_depth > c.depth) {
         emit(Op::kMov, dst(Val{.t = mk(Base::kBool), .file = File::kTemp, .index = c.flag}, 0, 1), src(iimm(-1)));
         ++c.loop_returns;
@@ -1422,10 +1428,11 @@ void Lower::prologue() {
             else if (idx != first + k) fail("internal error: varying slots not contiguous");
         }
         v.file = output ? File::kOutput : File::kInput, v.index = first;
-        if (dyn) {
+        const bool clamp = vs && (sem == Sem::kColor || sem == Sem::kBackColor); // GL 2.1 section 2.14.6
+        if (dyn || clamp) {
             Val t2 = tmp(t);
-            declare_array(t2.index);
-            if (output) shadows.push({t2, first, nslots, rmask});
+            if (dyn) declare_array(t2.index);
+            if (output) shadows.push({t2, first, nslots, rmask, clamp});
             else copy(t2, v);
             v = t2;
         }
@@ -1435,7 +1442,11 @@ void Lower::prologue() {
 
 void Lower::epilogue() {
     for (const Shadow& s : shadows)
-        for (uint32_t k = 0; k < s.slots; ++k) emit(Op::kMov, odst(s.out + k, s.mask), src(s.tmp, k));
+        for (uint32_t k = 0; k < s.slots; ++k) {
+            Dst d = odst(s.out + k, s.mask);
+            d.sat = s.clamp;
+            emit(Op::kMov, d, src(s.tmp, k));
+        }
     if (sh.stage != Stage::kVertex) return;
     for (uint32_t i = 0; i < sh.prelude_syms; ++i) {
         if (sh.syms[i].bi != Bi::kClipVertex || !(uses[i].flags & kSymWritten)) continue;

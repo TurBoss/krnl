@@ -641,7 +641,7 @@ uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) 
         if (pass && !allow_conv()) break;
         for (uint32_t f = 0; f < sh.fns.size(); ++f) {
             const Function& fn = sh.fns[f];
-            if (fn.name != name || fn.nparams != args.size()) continue;
+            if (fn.name != name || fn.nparams != args.size() || !(fn.flags & kFnVisible)) continue;
             bool ok = true;
             for (uint32_t i = 0; i < fn.nparams && ok; ++i) {
                 const Symbol& ps = sh.syms[sh.lists[fn.params + i]];
@@ -684,7 +684,7 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
     for (uint32_t a : args)
         if (erroneous(a)) return err_node(at);
     for (const Function& f : sh.fns)
-        if (f.name == name) return user_call(name, args, at);
+        if (f.name == name && (f.flags & kFnVisible)) return user_call(name, args, at);
     const char* nm = sh.names.str(name);
     Type at_[4];
     if (args.size() <= 4)
@@ -1421,6 +1421,7 @@ void Parser::function(const Type& ret, const Token& name) {
         sh.fns.push(fn);
         fid = static_cast<uint32_t>(sh.fns.size() - 1);
     }
+    sh.fns[fid].flags |= kFnVisible;
     if (str_eq(nm, "main") && !builtin) {
         if (ret.base != Base::kVoid || ret.arr() || !params.empty()) error(name, "main() must be 'void main()'");
         sh.main = fid;
@@ -1790,6 +1791,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
     }
     bool failed = false;
     for (uint32_t u = 0; u < n; ++u) {
+        for (Function& f : out.fns) f.flags &= static_cast<uint8_t>(~kFnVisible);
         Parser up(out, toks, ext);
         up.start = starts[u];
         up.unit_syms = static_cast<uint32_t>(out.syms.size()), up.unit_structs = static_cast<uint32_t>(out.structs.size());
