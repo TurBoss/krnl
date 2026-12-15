@@ -15,14 +15,6 @@
 
 namespace {
 
-uintptr_t devmgr_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000160000ULL;
-#else
-    return 0x10160000U;
-#endif
-}
-
 struct DriverRule {
     uint16_t    vendor;   // 0 = wildcard (class match)
     uint16_t    device;   // 0 = wildcard
@@ -345,14 +337,6 @@ void scan_and_bind(abi::IoRing& ring, char* report, size_t report_cap, size_t& r
 int32_t g_io_shm_id = -1;
 uintptr_t g_io_shm_va = 0;
 
-uintptr_t devmgr_io_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000140000ULL;
-#else
-    return 0x10140000U;
-#endif
-}
-
 // Try loading a standalone driver ELF dynamically from /ext2/drv/<mod> into a kMap'd buffer.
 // Caller must kUnmap(*out_va, *out_map_len) when done.
 size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod, uint64_t* out_va, size_t* out_map_len) {
@@ -392,9 +376,9 @@ size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod, uint64_t* out_
     if (g_io_shm_id <= 0) {
         g_io_shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 111));
         if (g_io_shm_id > 0) {
-            g_io_shm_va = devmgr_io_shm_va();
-            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(g_io_shm_id),
-                                                   g_io_shm_va, 4096, 0, 112)) != 0) {
+            g_io_shm_va = usr::shm_map(ring, static_cast<uint32_t>(g_io_shm_id), 4096);
+            if (g_io_shm_va == 0) {
+                usr::shm_unmap(ring, static_cast<uint32_t>(g_io_shm_id));
                 g_io_shm_id = -1;
             }
         }
@@ -562,8 +546,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
 
-    usr::ShmCache shm_cache{};
-    shm_cache.init(devmgr_shm_va());
+    usr::ShmVaMap shm_cache{};
     abi::IpcMsg msg{};
     bool has_reply = false;
     uint32_t reply_req_id = 0;

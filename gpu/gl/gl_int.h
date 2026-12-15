@@ -63,16 +63,6 @@ using gpu::core::util::ClipVertex;
 using gpu::core::util::Mat4;
 using gpu::core::util::ScreenTri;
 
-inline uintptr_t gl_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001018240000ULL;
-#elif defined(__i386__)
-    return 0x13E00000U;
-#else
-    return 0x10240000U;
-#endif
-}
-
 constexpr size_t kMatrixStackDepth = 32;
 constexpr size_t kMaxTexUnits      = 16; // GL_MAX_TEXTURE_IMAGE_UNITS; fixed function uses the first kMaxFfUnits
 constexpr size_t kMaxFfUnits       = 4;

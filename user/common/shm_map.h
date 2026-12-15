@@ -1,0 +1,168 @@
+// Kernel-placed SHM mappings: sorted growable id maps and a single client window
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "ring_client.h"
+
+namespace usr {
+
+// Growable id -> T map sorted by id, for trivially copyable T. Storage comes straight
+// from kMap, so it works in every process without a heap.
+template<class T>
+class IdMap {
+public:
+    struct Slot {
+        uint32_t id;
+        T val;
+    };
+
+    size_t size() const { return n_; }
+    Slot& operator[](size_t i) { return s_[i]; }
+    const Slot& operator[](size_t i) const { return s_[i]; }
+
+    T* find(uint32_t id) {
+        const size_t i = lower(id);
+        return (i < n_ && s_[i].id == id) ? &s_[i].val : nullptr;
+    }
+    const T* find(uint32_t id) const { return const_cast<IdMap*>(this)->find(id); }
+
+    // Inserts v under id unless present; returns the stored value or nullptr when out of memory.
+    T* insert(abi::IoRing& ring, uint32_t id, const T& v) {
+        const size_t i = lower(id);
+        if (i < n_ && s_[i].id == id) return &s_[i].val;
+        if (n_ == cap_ && !grow(ring)) return nullptr;
+        for (size_t j = n_; j > i; --j) s_[j] = s_[j - 1u];
+        s_[i] = Slot{id, v};
+        ++n_;
+        return &s_[i].val;
+    }
+
+    bool erase(uint32_t id) {
+        const size_t i = lower(id);
+        if (i >= n_ || s_[i].id != id) return false;
+        for (size_t j = i + 1u; j < n_; ++j) s_[j - 1u] = s_[j];
+        --n_;
+        return true;
+    }
+
+    // Returns the storage to the kernel.
+    void reset(abi::IoRing& ring) {
+        if (s_) {
+            ring_call(ring, make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(s_),
+                                     static_cast<uint32_t>(cap_ * sizeof(Slot)), 0, 205));
+        }
+        s_ = nullptr;
+        n_ = cap_ = 0;
+    }
+
+private:
+    size_t lower(uint32_t id) const {
+        size_t lo = 0, hi = n_;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2u;
+            if (s_[mid].id < id) lo = mid + 1u; else hi = mid;
+        }
+        return lo;
+    }
+
+    bool grow(abi::IoRing& ring) {
+        const size_t bytes = cap_ ? cap_ * 2u * sizeof(Slot) : (sizeof(Slot) > 4096u ? sizeof(Slot) : 4096u);
+        uint64_t va = 0;
+        abi::Sqe sqe = make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(bytes),
+                                abi::kProtRead | abi::kProtWrite, 204);
+        sqe.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        if (ring_call(ring, sqe) != 0 || va == 0) return false;
+        auto* ns = reinterpret_cast<Slot*>(static_cast<uintptr_t>(va));
+        for (size_t j = 0; j < n_; ++j) ns[j] = s_[j];
+        if (s_) {
+            ring_call(ring, make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(s_),
+                                     static_cast<uint32_t>(cap_ * sizeof(Slot)), 0, 205));
+        }
+        s_ = ns;
+        cap_ = bytes / sizeof(Slot);
+        return true;
+    }
+
+    Slot* s_ = nullptr;
+    size_t n_ = 0;
+    size_t cap_ = 0;
+};
+
+// Persistent SHM mappings at kernel-chosen VAs, looked up by id.
+class ShmVaMap {
+public:
+    struct Mapping {
+        uintptr_t va;
+        uint32_t bytes; // requested mapping length, 0 = whole object
+        uint32_t owner; // caller-defined tag, e.g. the client pid
+    };
+
+    size_t size() const { return m_.size(); }
+    const IdMap<Mapping>::Slot& operator[](size_t i) const { return m_[i]; }
+    Mapping* entry(uint32_t id) { return m_.find(id); }
+
+    uintptr_t find(uint32_t id) const {
+        const Mapping* e = m_.find(id);
+        return e ? e->va : 0;
+    }
+
+    // VA of id, mapped on first use (len 0 = whole object); nullptr on failure.
+    char* map(abi::IoRing& ring, uint32_t id, uint32_t len = 4096, uint32_t flags = 0) {
+        if (id == 0) return nullptr;
+        if (const Mapping* e = m_.find(id)) {
+            if (e->bytes == 0 || (len != 0 && len <= e->bytes)) return reinterpret_cast<char*>(e->va);
+            if (!unmap(ring, id)) return nullptr;
+        }
+        const uintptr_t va = shm_map(ring, id, len, flags);
+        if (va == 0) return nullptr;
+        if (!m_.insert(ring, id, Mapping{va, len, 0})) {
+            shm_unmap(ring, id);
+            return nullptr;
+        }
+        return reinterpret_cast<char*>(va);
+    }
+
+    bool unmap(abi::IoRing& ring, uint32_t id) {
+        return m_.erase(id) && shm_unmap(ring, id) == 0;
+    }
+
+    // Unmaps every object and returns the map storage.
+    void unmap_all(abi::IoRing& ring) {
+        while (m_.size() > 0) unmap(ring, m_[m_.size() - 1u].id);
+        m_.reset(ring);
+    }
+
+private:
+    IdMap<Mapping> m_;
+};
+
+// One live client mapping at a kernel-chosen VA, replaced when another id is requested.
+// Holding one mapping per client would pin every short-lived command's SHM object indefinitely.
+struct ClientShmWindow {
+    uint32_t window = 4096; // bytes mapped, 0 = whole object
+    uint32_t id = 0;
+    uintptr_t va = 0;
+
+    char* map(abi::IoRing& ring, uint32_t want, uint32_t offset = 0, uint32_t len = 0) {
+        const uint32_t limit = window ? window : 65536u;
+        if (!want || offset > limit || len > limit - offset) return nullptr;
+        if (want != id) {
+            if (id && shm_unmap(ring, id) != 0) return nullptr;
+            id = 0;
+            va = shm_map(ring, want, window);
+            if (va == 0) return nullptr;
+            id = want;
+        }
+        return reinterpret_cast<char*>(va);
+    }
+};
+
+template<uint32_t WindowBytes = 4096>
+inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
+    static ClientShmWindow w{WindowBytes};
+    return w.map(ring, id, offset, len);
+}
+
+} // namespace usr

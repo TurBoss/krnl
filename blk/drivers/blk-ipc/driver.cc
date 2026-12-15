@@ -16,14 +16,6 @@ struct BlkIpcDev {
 
 BlkIpcDev g_blk_ipc{};
 
-uintptr_t blk_ipc_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000150000ULL;
-#else
-    return 0x10150000U;
-#endif
-}
-
 bool ipc_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
     auto* d = reinterpret_cast<BlkIpcDev*>(self);
     if (d->fd < 0 || d->shm_id == 0 || len == 0 || len > 4096) return false;
@@ -77,8 +69,9 @@ BlkDev* probe_blk_ipc(abi::IoRing& ring) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 143));
         return nullptr;
     }
-    const uintptr_t va = blk_ipc_shm_va();
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), va, 4096, 0, 144)) != 0) {
+    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(sid), 4096);
+    if (va == 0) {
+        usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 143));
         return nullptr;
     }

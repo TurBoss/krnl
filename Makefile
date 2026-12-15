@@ -453,14 +453,14 @@ $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
-$(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc include/usr/usr.h user/common/ring_client.h include/abi/ring.h include/abi/syscall.h
+$(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc include/usr/usr.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
 $(USER_LIB): $(LIBUSR_OBJS)
 	$(AR) rcs $@ $(LIBUSR_OBJS)
 
-$(USER_DIR)/libc.o: user/libc/libc.cc user/libc/fltconv.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h include/abi/ring.h include/abi/syscall.h
+$(USER_DIR)/libc.o: user/libc/libc.cc user/libc/fltconv.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -526,7 +526,7 @@ $(LIBCXX_LIB): $(USER_DIR)/libcxx_new.o $(USER_DIR)/libcxx_cxa_abi.o $(USER_DIR)
 	$(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
-$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h gpu/core/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h gpu/core/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
@@ -553,31 +553,31 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/firewire_ohci.o \
 	$(USER_DIR)/blk_sbp2.o
 
-$(USER_DIR)/blk_probe.o: blk/drivers/probe.cc blk/drivers/blk_drv.h user/common/pci_client.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
+$(USER_DIR)/blk_probe.o: blk/drivers/probe.cc blk/drivers/blk_drv.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_ipc.o: blk/drivers/blk-ipc/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/blk_ipc.o: blk/drivers/blk-ipc/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_virtio.o: blk/drivers/virtio-blk/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/blk_virtio.o: blk/drivers/virtio-blk/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_ahci.o: blk/drivers/ahci/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/blk_ahci.o: blk/drivers/ahci/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_nvme.o: blk/drivers/nvme/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/blk_nvme.o: blk/drivers/nvme/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_pata.o: blk/drivers/pata/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/blk_pata.o: blk/drivers/pata/driver.cc blk/drivers/blk_drv.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc blk/drivers/blk_drv.h usb/core/usb.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc blk/drivers/blk_drv.h usb/core/usb.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -Iusb -c $< -o $@
 
@@ -585,7 +585,7 @@ $(USER_DIR)/firewire_core.o: firewire/core/firewire_core.cc firewire/core/firewi
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ifirewire -c $< -o $@
 
-$(USER_DIR)/firewire_ohci.o: firewire/ohci/ohci.cc firewire/ohci/ohci.h firewire/core/firewire.h include/abi/firewire.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h
+$(USER_DIR)/firewire_ohci.o: firewire/ohci/ohci.cc firewire/ohci/ohci.h firewire/core/firewire.h include/abi/firewire.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ifirewire -c $< -o $@
 
@@ -613,27 +613,27 @@ $(USER_DIR)/scsi_aic7xxx.o: blk/scsi/aic7xxx.cc blk/scsi/scsi.h blk/drivers/blk_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/nvme-drv.elf: blk/drivers/nvme/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_nvme.o blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/nvme-drv.elf: blk/drivers/nvme/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_nvme.o blk/drivers/blk_drv.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/nvme/main.cc -o $(USER_DIR)/nvme-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nvme-drv.o $(USER_DIR)/blk_nvme.o $(USER_LIB)
 
-$(USER_DIR)/virtio-blk-drv.elf: blk/drivers/virtio-blk/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_virtio.o blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/virtio-blk-drv.elf: blk/drivers/virtio-blk/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_virtio.o blk/drivers/blk_drv.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/virtio-blk/main.cc -o $(USER_DIR)/virtio-blk-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/virtio-blk-drv.o $(USER_DIR)/blk_virtio.o $(USER_LIB)
 
-$(USER_DIR)/ahci-drv.elf: blk/drivers/ahci/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_ahci.o blk/drivers/blk_drv.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ahci-drv.elf: blk/drivers/ahci/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_ahci.o blk/drivers/blk_drv.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/ahci/main.cc -o $(USER_DIR)/ahci-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ahci-drv.o $(USER_DIR)/blk_ahci.o $(USER_LIB)
 
-$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc blk/drivers/blk_drv.h $(BLK_DRV_OBJS) user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc blk/drivers/blk_drv.h $(BLK_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(BLK_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h gpu/core/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h gpu/core/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o $(USER_LIB)
@@ -651,71 +651,71 @@ NET_DRV_OBJS := \
 	$(USER_DIR)/net_rhine.o \
 	$(USER_DIR)/net_sungem.o
 
-$(USER_DIR)/net_probe.o: net/drivers/probe.cc net/drivers/nic.h user/common/pci_client.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h
+$(USER_DIR)/net_probe.o: net/drivers/probe.cc net/drivers/nic.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_ether_ipc.o: net/drivers/ether-ipc/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_ether_ipc.o: net/drivers/ether-ipc/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_virtio.o: net/drivers/virtio-net/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_virtio.o: net/drivers/virtio-net/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_e1000.o: net/drivers/e1000/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_e1000.o: net/drivers/e1000/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_e100.o: net/drivers/e100/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_e100.o: net/drivers/e100/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_pcnet32.o: net/drivers/pcnet32/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_pcnet32.o: net/drivers/pcnet32/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_rtl8111.o: net/drivers/rtl8111/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_rtl8111.o: net/drivers/rtl8111/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_rtl8139.o: net/drivers/rtl8139/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_rtl8139.o: net/drivers/rtl8139/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_3c90x.o: net/drivers/3c90x/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_3c90x.o: net/drivers/3c90x/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_rhine.o: net/drivers/via-rhine/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_rhine.o: net/drivers/via-rhine/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/net_sungem.o: net/drivers/sungem/driver.cc net/drivers/nic.h user/common/ring_client.h include/abi/endian.h include/abi/pci.h
+$(USER_DIR)/net_sungem.o: net/drivers/sungem/driver.cc net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/e1000-drv.elf: net/drivers/e1000/main.cc $(USER_DIR)/net_e1000.o net/drivers/nic.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/e1000-drv.elf: net/drivers/e1000/main.cc $(USER_DIR)/net_e1000.o net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c net/drivers/e1000/main.cc -o $(USER_DIR)/e1000-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/e1000-drv.o $(USER_DIR)/net_e1000.o $(USER_LIB)
 
-$(USER_DIR)/virtio-net-drv.elf: net/drivers/virtio-net/main.cc $(USER_DIR)/net_virtio.o net/drivers/nic.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/virtio-net-drv.elf: net/drivers/virtio-net/main.cc $(USER_DIR)/net_virtio.o net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c net/drivers/virtio-net/main.cc -o $(USER_DIR)/virtio-net-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/virtio-net-drv.o $(USER_DIR)/net_virtio.o $(USER_LIB)
 
-$(USER_DIR)/net-srv.elf: net/net-srv/main.cc net/drivers/nic.h $(NET_DRV_OBJS) user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/net-srv.elf: net/net-srv/main.cc net/drivers/nic.h $(NET_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c net/net-srv/main.cc -o $(USER_DIR)/net-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/net-srv.o $(NET_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hello.elf: user/hello/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/hello/main.cc -o $(USER_DIR)/hello.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hello.o $(USER_LIB)
 
-$(USER_DIR)/sh.elf: user/sh/main.cc user/common/pci_client.h user/common/ring_client.h include/usr/usr.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/sh.elf: user/sh/main.cc user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h include/usr/usr.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/sh/main.cc -o $(USER_DIR)/sh.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/sh.o $(USER_LIB)
@@ -783,7 +783,7 @@ else
 	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -device bochs-display -kernel $(TARGET)
 endif
 
-$(USER_DIR)/tmpfs-srv.elf: fs/tmpfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/tmpfs-srv.elf: fs/tmpfs-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/tmpfs-srv/main.cc -o $(USER_DIR)/tmpfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o $(USER_LIB)
@@ -793,7 +793,7 @@ $(USER_DIR)/wc.elf: user/wc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(LIBC_LIB)
 
-$(USER_DIR)/init.elf: user/init/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/init.elf: user/init/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)
@@ -818,7 +818,7 @@ $(USER_DIR)/httpd.elf: user/httpd/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/httpd/main.cc -o $(USER_DIR)/httpd.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/httpd.o $(LIBC_LIB)
 
-$(USER_DIR)/rshd.elf: user/rshd/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h gpu/core/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/rshd.elf: user/rshd/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h gpu/core/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/rshd/main.cc -o $(USER_DIR)/rshd.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/rshd.o $(USER_LIB)
@@ -838,7 +838,7 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nc.o $(LIBC_LIB)
 
-$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h user/user_pie.ld $(USER_LD)
+$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h user/user_pie.ld $(USER_LD)
 	@mkdir -p $(dir $@)
 ifeq ($(ARCH),sparc64)
 	$(CXX) $(USER_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
@@ -930,7 +930,7 @@ $(USER_DIR)/i2c_%.o: i2c/sensors/%.cc i2c/sensors/sensors.h i2c/sensors/jc42_ids
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
 
-$(USER_DIR)/i2c-srv.elf: i2c/i2c-srv/main.cc $(I2C_CORE_OBJS) $(I2C_SRV_OBJS) $(HWMON_OBJS) $(I2C_BUS_HDRS) i2c/sensors/sensors.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/i2c-srv.elf: i2c/i2c-srv/main.cc $(I2C_CORE_OBJS) $(I2C_SRV_OBJS) $(HWMON_OBJS) $(I2C_BUS_HDRS) i2c/sensors/sensors.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c i2c/i2c-srv/main.cc -o $(USER_DIR)/i2c-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/i2c-srv.o $(I2C_SRV_OBJS) $(I2C_CORE_OBJS) $(HWMON_OBJS) $(USER_LIB)
@@ -944,7 +944,7 @@ $(USER_DIR)/ext2_i2c%.elf: user/ext2bin/i2c%.cc user/ext2bin/i2c_client.h includ
 HWMON_CPU_HDRS := hwmon/core/hwmon.h hwmon/cpu/cpu_model.h hwmon/cpu/provider.h hwmon/cpu/topology.h include/abi/hwreg.h
 HWMON_CPU_OBJS := $(USER_DIR)/hwmon_cpu_provider.o $(HWMON_OBJS)
 
-$(USER_DIR)/hwmon_cpu_%.o: hwmon/cpu/%.cc hwmon/cpu/%.h $(HWMON_CPU_HDRS) hwmon/cpu/intel_temp_tables.h hwmon/cpu/amd_temp_tables.h user/common/ring_client.h
+$(USER_DIR)/hwmon_cpu_%.o: hwmon/cpu/%.cc hwmon/cpu/%.h $(HWMON_CPU_HDRS) hwmon/cpu/intel_temp_tables.h hwmon/cpu/amd_temp_tables.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $@
 
@@ -956,7 +956,7 @@ $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf): $(USER_DIR)/%-drv.elf: hwmon/drivers/%/ma
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/$*-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*-drv.o $(USER_DIR)/hwmon_cpu_$(subst -,_,$*).o $(HWMON_CPU_OBJS) $(USER_LIB)
 
-$(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h include/fs/ext2.h include/abi/endian.h user/common/ring_client.h
+$(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h include/fs/ext2.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -970,42 +970,42 @@ $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@
 
-$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc include/fs/ext2.h user/common/ring_client.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h gpu/core/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h gpu/core/vec.h gpu/core/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)
 
-$(USER_DIR)/fat-srv.elf: fs/fat-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fat-srv.elf: fs/fat-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/fat-srv/main.cc -o $(USER_DIR)/fat-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fat-srv.o $(USER_LIB)
 
-$(USER_DIR)/iso9660-srv.elf: fs/iso9660-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/iso9660-srv.elf: fs/iso9660-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/iso9660-srv/main.cc -o $(USER_DIR)/iso9660-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/iso9660-srv.o $(USER_LIB)
 
-$(USER_DIR)/p9-srv.elf: fs/p9-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h include/abi/pci.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/p9-srv.elf: fs/p9-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h include/abi/pci.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/p9-srv/main.cc -o $(USER_DIR)/p9-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/p9-srv.o $(USER_LIB)
 
-$(USER_DIR)/nfs-srv.elf: fs/nfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/nfs-srv.elf: fs/nfs-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/nfs-srv/main.cc -o $(USER_DIR)/nfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/wm-srv.elf: gpu/wm-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/wm-srv.elf: gpu/wm-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c gpu/wm-srv/main.cc -o $(USER_DIR)/wm-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wm-srv.o $(USER_LIB)
 
-$(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/ring_client.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h include/abi/endian.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/hfs-srv/main.cc -o $(USER_DIR)/hfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/pci_client.h hwmon/cpu/amd_temp_tables.h user/common/ring_client.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h i2c/busses/match.h i2c/busses/i801_ids.h i2c/busses/piix4_ids.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/pci_client.h hwmon/cpu/amd_temp_tables.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h include/abi/syscall.h i2c/busses/match.h i2c/busses/i801_ids.h i2c/busses/piix4_ids.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
@@ -1026,7 +1026,7 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_xhci.o \
 	$(USB_CORE_OBJS)
 
-$(USER_DIR)/usb_core.o: usb/core/usb_core.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h
+$(USER_DIR)/usb_core.o: usb/core/usb_core.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
@@ -1050,47 +1050,47 @@ $(USER_DIR)/usb_xhci.o: usb/hcd/xhci.cc usb/core/usb.h include/abi/pci.h include
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
-$(USER_DIR)/hid_ipc.o: hid/drivers/hid-ipc/driver.cc hid/drivers/hid_drv.h include/abi/input.h user/common/ring_client.h
+$(USER_DIR)/hid_ipc.o: hid/drivers/hid-ipc/driver.cc hid/drivers/hid_drv.h include/abi/input.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
-$(USER_DIR)/hid_probe.o: hid/drivers/probe.cc hid/drivers/hid_drv.h usb/core/usb_hid.h usb/core/usb.h include/abi/input.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/hid_probe.o: hid/drivers/probe.cc hid/drivers/hid_drv.h usb/core/usb_hid.h usb/core/usb.h include/abi/input.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -Iusb -c $< -o $@
 
-$(USER_DIR)/hid_ps2.o: hid/drivers/ps2/driver.cc hid/drivers/hid_drv.h include/abi/input.h user/common/ring_client.h
+$(USER_DIR)/hid_ps2.o: hid/drivers/ps2/driver.cc hid/drivers/hid_drv.h include/abi/input.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
-$(USER_DIR)/hid_virtio.o: hid/drivers/virtio-input/driver.cc hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h
+$(USER_DIR)/hid_virtio.o: hid/drivers/virtio-input/driver.cc hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
-$(USER_DIR)/hid_xhci.o: hid/drivers/xhci/driver.cc hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h
+$(USER_DIR)/hid_xhci.o: hid/drivers/xhci/driver.cc hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
-$(USER_DIR)/xhci-drv.elf: hid/drivers/xhci/main.cc $(USER_DIR)/hid_xhci.o $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/xhci-drv.elf: hid/drivers/xhci/main.cc $(USER_DIR)/hid_xhci.o $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/drivers/xhci/main.cc -o $(USER_DIR)/xhci-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/xhci-drv.o $(USER_DIR)/hid_xhci.o $(USER_DIR)/hid_ps2.o $(USER_LIB)
 
-$(USER_DIR)/virtio-input-drv.elf: hid/drivers/virtio-input/main.cc $(USER_DIR)/hid_virtio.o $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/virtio-input-drv.elf: hid/drivers/virtio-input/main.cc $(USER_DIR)/hid_virtio.o $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/drivers/virtio-input/main.cc -o $(USER_DIR)/virtio-input-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/virtio-input-drv.o $(USER_DIR)/hid_virtio.o $(USER_DIR)/hid_ps2.o $(USER_LIB)
 
-$(USER_DIR)/bochs-vbe-drv.elf: gpu/drivers/bochs-vbe/main.cc $(USER_DIR)/fb_bochs.o gpu/drivers/fb_drv.h include/abi/pci.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/bochs-vbe-drv.elf: gpu/drivers/bochs-vbe/main.cc $(USER_DIR)/fb_bochs.o gpu/drivers/fb_drv.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c gpu/drivers/bochs-vbe/main.cc -o $(USER_DIR)/bochs-vbe-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bochs-vbe-drv.o $(USER_DIR)/fb_bochs.o $(USER_LIB)
 
-$(USER_DIR)/virtio-gpu-drv.elf: gpu/drivers/virtio-gpu/main.cc include/abi/pci.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/virtio-gpu-drv.elf: gpu/drivers/virtio-gpu/main.cc include/abi/pci.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c gpu/drivers/virtio-gpu/main.cc -o $(USER_DIR)/virtio-gpu-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/virtio-gpu-drv.o $(USER_LIB)
 
-$(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/drivers/hid_drv.h $(HID_DRV_OBJS) include/abi/input.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/drivers/hid_drv.h $(HID_DRV_OBJS) include/abi/input.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/hid-srv/main.cc -o $(USER_DIR)/hid-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hid-srv.o $(HID_DRV_OBJS) $(USER_LIB)
@@ -1107,7 +1107,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/usb_ehci.o \
 	$(USER_DIR)/usb_xhci.o
 
-$(USER_DIR)/snd_probe.o: snd/drivers/probe.cc snd/drivers/snd_drv.h include/abi/audio.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/snd_probe.o: snd/drivers/probe.cc snd/drivers/snd_drv.h include/abi/audio.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
@@ -1127,7 +1127,7 @@ $(USER_DIR)/snd_sb16.o: snd/drivers/sb16/driver.cc snd/drivers/snd_drv.h include
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/drivers/snd_drv.h $(SND_DRV_OBJS) include/abi/audio.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/drivers/snd_drv.h $(SND_DRV_OBJS) include/abi/audio.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c snd/snd-srv/main.cc -o $(USER_DIR)/snd-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/snd-srv.o $(SND_DRV_OBJS) $(USER_LIB)
@@ -1159,11 +1159,11 @@ $(USER_DIR)/gpu_pipe.o: gpu/core/pipe.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_srv_pipe.o: gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) user/common/ring_client.h
+$(USER_DIR)/gpu_srv_pipe.o: gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_srv_sw.o: gpu/gpu-srv/sw_backend.cc gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) user/common/ring_client.h
+$(USER_DIR)/gpu_srv_sw.o: gpu/gpu-srv/sw_backend.cc gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1189,13 +1189,13 @@ NVF_SRCS := driver vm fifo gr accel pipe prog sm20
 NVF_CG_SRCS := isel ra emit
 NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvf_cg_%.o,$(NVF_CG_SRCS))
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h \
-	$(NVC_HDRS) user/common/ring_client.h
+	$(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 NVT_SRCS := driver vm fifo gr grctx accel accel3d pipe
 NVT_CG_SRCS := $(basename $(notdir $(wildcard gpu/drivers/nv-tesla/cg/*.cc)))
 NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvt_cg_%.o,$(NVT_CG_SRCS))
 NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard gpu/drivers/nv-tesla/cg/*.h) \
-	gpu/core/mem.h gpu/core/shader/ir.h gpu/core/pipe.h $(NVC_HDRS) user/common/ring_client.h
+	gpu/core/mem.h gpu/core/shader/ir.h gpu/core/pipe.h $(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt rcs render render_state render_rect \
 	render_shadow render_pipe render_fmt
@@ -1205,7 +1205,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/gt.h gpu/drivers/intel
 	gpu/drivers/intel-xe/xe_genxml.h gpu/drivers/intel-xe/eu/cg.h gpu/core/util/sw_fmt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
 	gpu/drivers/intel-xe/display.h gpu/drivers/intel-xe/xe_tables.h gpu/drivers/common/mode.h \
 	gpu/core/util/range_heap.h gpu/core/vec.h gpu/core/mem.h gpu/core/pipe.h $(FB_DRV_H) \
-	include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+	include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
@@ -1265,31 +1265,31 @@ $(USER_DIR)/gpu_sw_rast.o: gpu/core/util/sw_rast.cc gpu/core/util/sw_rast.h gpu/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc $(FB_DRV_H) user/common/ring_client.h include/abi/ring.h
+$(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h include/abi/ring.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_r300.o: gpu/drivers/amd-r300/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_r300.o: gpu/drivers/amd-r300/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-GCN_HDRS := gpu/drivers/amd-gcn/gcn_internal.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+GCN_HDRS := gpu/drivers/amd-gcn/gcn_internal.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 
 $(USER_DIR)/fb_gcn.o: gpu/drivers/amd-gcn/driver.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
@@ -1338,15 +1338,15 @@ $(USER_DIR)/fb_common_mode.o: gpu/drivers/common/mode.cc gpu/drivers/common/mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_i965.o: gpu/drivers/intel-i965/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_i965.o: gpu/drivers/intel-i965/driver.cc $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc gpu/drivers/virtio-gpu/virgl_internal.h $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc gpu/drivers/virtio-gpu/virgl_internal.h $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1358,21 +1358,21 @@ $(USER_DIR)/fb_virgl_pipe.o: gpu/drivers/virtio-gpu/virgl_pipe.cc gpu/drivers/vi
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_bochs.o: gpu/drivers/bochs-vbe/driver.cc $(FB_DRV_H) include/abi/endian.h include/abi/pci.h user/common/ring_client.h
+$(USER_DIR)/fb_bochs.o: gpu/drivers/bochs-vbe/driver.cc $(FB_DRV_H) include/abi/endian.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc gpu/gpu-srv/pipe_srv.h $(FB_DRV_H) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c gpu/gpu-srv/main.cc -o $(USER_DIR)/gpu-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(USER_LIB)
 
-$(USER_DIR)/term.elf: user/term/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/term.elf: user/term/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/term/main.cc -o $(USER_DIR)/term.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/term.o $(USER_LIB)
 
-$(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/math.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h include/abi/endian.h user/common/math.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/tri3d/main.cc -o $(USER_DIR)/tri3d.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tri3d.o $(USER_LIB)
@@ -1380,7 +1380,7 @@ $(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/abi/drm.h include/abi/input.h 
 USER_GL_LIB  := build/$(ARCH)/libGL.a
 USER_SDL_LIB := build/$(ARCH)/libSDL.a
 
-$(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o: $(USER_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_int.h $(GPU_CORE_HDRS) user/common/math.h user/common/ring_client.h
+$(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o: $(USER_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_int.h $(GPU_CORE_HDRS) user/common/math.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1400,7 +1400,7 @@ $(USER_SDL_LIB): $(USER_DIR)/sdl.o
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
-$(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIB) user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIB) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_GL_LIB) $(USER_LIB)
@@ -1420,11 +1420,11 @@ $(USER_DIR)/glsuite.elf: user/glsuite/main.cc include/GL/gl.h $(USER_GL_LIB) $(L
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/main.cc -o $(USER_DIR)/glsuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glsuite.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/vk_core.o: gpu/vk/vk_core.cc gpu/vk/vulkan.h gpu/core/shader/spirv.h gpu/core/shader/ir.h gpu/core/mem.h gpu/core/vec.h include/abi/drm.h include/abi/endian.h user/common/ring_client.h
+$(USER_DIR)/vk_core.o: gpu/vk/vk_core.cc gpu/vk/vulkan.h gpu/core/shader/spirv.h gpu/core/shader/ir.h gpu/core/mem.h gpu/core/vec.h include/abi/drm.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/vkdemo.elf: user/vkdemo/main.cc gpu/vk/vulkan.h $(USER_DIR)/vk_core.o $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_sw_tnl.o user/common/math.h user/common/ring_client.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/vkdemo.elf: user/vkdemo/main.cc gpu/vk/vulkan.h $(USER_DIR)/vk_core.o $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_sw_tnl.o user/common/math.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/vkdemo/main.cc -o $(USER_DIR)/vkdemo.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vkdemo.o $(USER_DIR)/vk_core.o $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_sw_tnl.o $(USER_LIB)

@@ -33,14 +33,6 @@ constexpr size_t kVkCsOffset = sizeof(abi::DrmReq);
 constexpr size_t kVkCsCap    = kVkShmBytes - kVkCsOffset;
 constexpr size_t kVkMaxChunk = 32u * 1024u; // payload chunk for kBufWrite / kTexWrite / kPipeShaderCreate
 
-uintptr_t vk_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000280000ULL;
-#else
-    return 0x10280000U;
-#endif
-}
-
 uint32_t f32_bits(float f) {
     uint32_t u = 0u;
     __builtin_memcpy(&u, &f, 4u);
@@ -597,8 +589,7 @@ void vkDestroyInstance(VkInstance instance) {
         g_phys.drm_fd = -1;
     }
     if (g_phys.shm_id > 0) {
-        usr::ring_call(g_phys.ring, usr::make_sqe(abi::OpCode::kShmUnmap,
-                       static_cast<uint32_t>(g_phys.shm_id), vk_shm_va(), 0, 0, 205));
+        usr::shm_unmap(g_phys.ring, static_cast<uint32_t>(g_phys.shm_id));
         g_phys.shm_id = -1;
         g_phys.shm_buf = nullptr;
     }
@@ -613,13 +604,14 @@ VkResult vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pCount, VkPhy
         usr::init_heap(&g_phys.ring);
         const int32_t shm_id = usr::ring_call(g_phys.ring,
             usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(kVkShmBytes), 0, 200));
-        if (shm_id <= 0 ||
-            usr::ring_call(g_phys.ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
-                                                      vk_shm_va(), static_cast<uint32_t>(kVkShmBytes), 0, 200)) != 0) {
+        const uintptr_t shm_va = shm_id > 0 ? usr::shm_map(g_phys.ring, static_cast<uint32_t>(shm_id),
+                                                            static_cast<uint32_t>(kVkShmBytes)) : 0;
+        if (shm_va == 0) {
+            if (shm_id > 0) usr::shm_unmap(g_phys.ring, static_cast<uint32_t>(shm_id));
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         g_phys.shm_id = shm_id;
-        g_phys.shm_buf = reinterpret_cast<char*>(vk_shm_va());
+        g_phys.shm_buf = reinterpret_cast<char*>(shm_va);
 
         int32_t fd = usr::p9_open(g_phys.ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
         while (fd == abi::kErrAgain) {

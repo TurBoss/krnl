@@ -11,23 +11,6 @@ namespace {
 // SHM mapping for client IPC requests + local SHM for /net/tcp I/O
 // ---------------------------------------------------------------------------
 
-uintptr_t client_shm_base_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
-uintptr_t tcp_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000100000ULL;
-#else
-    return 0x10100000U;
-#endif
-}
-
-
 inline void nfs_fast_copy(void* dst, const void* src, size_t n) {
     auto* d = reinterpret_cast<uint8_t*>(dst);
     const auto* s = reinterpret_cast<const uint8_t*>(src);
@@ -59,24 +42,8 @@ inline void nfs_fast_copy(void* dst, const void* src, size_t n) {
 }
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    static uint32_t mapped_id = 0;
-    return usr::map_client_shm_at(ring, client_shm_base_va(), 0u, mapped_id, shm_id, off, len);
-}
-
-uintptr_t rpc_tx_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001001400000ULL;
-#else
-    return 0x10A00000U;
-#endif
-}
-
-uintptr_t rpc_rx_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001001440000ULL;
-#else
-    return 0x10A40000U;
-#endif
+    static usr::ClientShmWindow w{0u};
+    return w.map(ring, shm_id, off, len);
 }
 
 uint32_t g_tcp_shm_bytes = 0;
@@ -89,13 +56,13 @@ bool ensure_tcp_shm(abi::IoRing& ring) {
     for (uint32_t bytes : kShmCandidates) {
         const int32_t id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, bytes, 0, 201));
         if (id <= 0) continue;
-        const uintptr_t va = tcp_shm_va();
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(id), va, 0, 0, 202)) == 0) {
+        if (const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(id))) {
             g_tcp_shm_id = static_cast<uint32_t>(id);
             g_tcp_shm_buf = reinterpret_cast<uint8_t*>(va);
             g_tcp_shm_bytes = bytes;
             return true;
         }
+        usr::shm_unmap(ring, static_cast<uint32_t>(id));
     }
     return false;
 }
@@ -341,20 +308,25 @@ struct NfsClient {
         constexpr size_t kRpcCandidates[] = {69632u, 36864u, 20480u, 8192u};
         for (size_t cap : kRpcCandidates) {
             if (cap - kRpcHdrSlack > g_tcp_shm_bytes && cap > 8192u) continue;
-            const uintptr_t tva = rpc_tx_va();
-            const uintptr_t rva = rpc_rx_va();
-            abi::Sqe tsq = usr::make_sqe(abi::OpCode::kMap, 0, tva, static_cast<uint32_t>(cap),
+            uint64_t tva = 0, rva = 0;
+            abi::Sqe tsq = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(cap),
                                          abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 203);
-            abi::Sqe rsq = usr::make_sqe(abi::OpCode::kMap, 0, rva, static_cast<uint32_t>(cap),
+            abi::Sqe rsq = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(cap),
                                          abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 204);
-            if (usr::ring_call(ring, tsq) == 0 && usr::ring_call(ring, rsq) == 0) {
-                tx_buf = reinterpret_cast<uint8_t*>(tva);
-                rx_buf = reinterpret_cast<uint8_t*>(rva);
-                rpc_buf_cap = cap;
-                max_nfs_read = cap - kRpcHdrSlack;
-                max_nfs_write = max_nfs_read;
-                return true;
+            tsq.aux[0] = reinterpret_cast<uintptr_t>(&tva);
+            rsq.aux[0] = reinterpret_cast<uintptr_t>(&rva);
+            if (usr::ring_call(ring, tsq) != 0) continue;
+            if (usr::ring_call(ring, rsq) != 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(tva),
+                                                   static_cast<uint32_t>(cap), 0, 205));
+                continue;
             }
+            tx_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(tva));
+            rx_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(rva));
+            rpc_buf_cap = cap;
+            max_nfs_read = cap - kRpcHdrSlack;
+            max_nfs_write = max_nfs_read;
+            return true;
         }
         return false;
     }

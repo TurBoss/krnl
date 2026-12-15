@@ -24,14 +24,6 @@ constexpr uint8_t kIac = 255, kDont = 254, kDo = 253, kWont = 252, kWill = 251, 
 constexpr uint8_t kIp = 244, kEc = 247, kEl = 248, kAyt = 246;
 constexpr uint8_t kOptEcho = 1, kOptSga = 3;
 
-uintptr_t shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
 size_t cstr_ncopy(char* dst, size_t cap, const char* src, size_t n) {
     size_t i = 0;
     for (; i + 1 < cap && i < n && src[i]; ++i) dst[i] = src[i];
@@ -128,12 +120,11 @@ public:
             return 0;
         }
         shm_id_ = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 1));
-        if (shm_id_ <= 0 || usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id_),
-                                                                shm_va(), 4096, 0, 2)) != 0) {
+        shm_ = shm_id_ > 0 ? reinterpret_cast<char*>(usr::shm_map(ring_, static_cast<uint32_t>(shm_id_), 4096)) : nullptr;
+        if (!shm_) {
             log("[rshd] no shared memory\n");
             return 2;
         }
-        shm_ = reinterpret_cast<char*>(shm_va());
         if (!announce()) return 3;
 
         bool accepting = true;

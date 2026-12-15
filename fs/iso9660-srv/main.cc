@@ -10,26 +10,9 @@ namespace {
 using abi::rd_le16;
 using abi::rd_le32;
 
-uintptr_t iso_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000100000ULL;
-#else
-    return 0x10100000U;
-#endif
-}
-
-uintptr_t client_shm_base_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
-
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    static uint32_t mapped_id = 0;
-    return usr::map_client_shm_at(ring, client_shm_base_va(), 4096u, mapped_id, shm_id, off, len);
+    static usr::ClientShmWindow w{};
+    return w.map(ring, shm_id, off, len);
 }
 
 char to_upper(char c) {
@@ -313,11 +296,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
 
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 16384, 0, 100));
-    char* shm_buf = reinterpret_cast<char*>(iso_shm_va());
-    if (shm_id > 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
-                                           iso_shm_va(), 16384, 0, 101));
-    }
+    char* shm_buf = shm_id > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), 16384)) : nullptr;
 
     static Iso9660Fs fs{};
     fs.ring = &ring;

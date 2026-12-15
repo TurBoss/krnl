@@ -10,14 +10,6 @@
 
 namespace {
 
-uintptr_t shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
 bool drm_call(abi::IoRing& ring, int32_t drm_fd, uint32_t shm_id, char* shm_buf,
               const abi::DrmReq& req, abi::DrmResp* resp_out) {
     const auto* rb = reinterpret_cast<const uint8_t*>(&req);
@@ -85,10 +77,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
 
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 1));
-    char* shm_buf = reinterpret_cast<char*>(shm_va());
-    if (shm_id <= 0 ||
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
-                                           shm_va(), 4096, 0, 2)) != 0) {
+    char* shm_buf = shm_id > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), 4096)) : nullptr;
+    if (!shm_buf) {
         usr::queue_exit(ring, 1);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}

@@ -8,23 +8,12 @@
 
 namespace {
 
-uintptr_t shm_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
 // Dynamically sized TFTP buffer, TCP receive buffer, and advertised window (scaled from NIC RX ring at boot).
 size_t   g_tftp_cap = 0;
 
-constexpr size_t kMaxMappedShm = 64;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-constexpr uintptr_t kShmSlotStride = 0x40000u; // 256 KiB per SHM slot (supports 64 KiB client SHMs)
 constexpr size_t kMaxTcpRxBufCap   = 262144u;  // Up to 256 KiB per-connection dynamic TCP RX buffer
 #else
-constexpr uintptr_t kShmSlotStride = 0x20000u; // 128 KiB per SHM slot
 constexpr size_t kMaxTcpRxBufCap   = 65536u;   // Up to 64 KiB per-connection dynamic TCP RX buffer on 32-bit
 #endif
 size_t   g_tcp_rx_buf_cap  = 32768u;
@@ -35,24 +24,19 @@ inline uint16_t tcp_adv_wnd(size_t avail) {
     if (avail > 65535u) avail = 65535u;
     return static_cast<uint16_t>(avail);
 }
-uintptr_t g_shm_va[kMaxMappedShm];
+#if defined(__mips__) || (defined(__powerpc__) && !defined(__powerpc64__))
+// One live client mapping: a mapping per id would exceed the 4 MiB user address space.
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
+    return usr::map_client_shm<65536>(ring, shm_id, off, len);
+}
+#else
+usr::ShmVaMap g_shm;
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-#if defined(__mips__) || (defined(__powerpc__) && !defined(__powerpc64__))
-    // Reuse the first client slot above the NIC DMA pool. A slot per ID
-    // would exceed the 4 MiB user address space.
-    return usr::map_client_shm<usr::kClientShmVa + kShmSlotStride, 65536>(ring, shm_id, off, len);
-#endif
     if (off > 65536u || len > 65536u - off) return nullptr;
-    if (g_shm_va[shm_id] != 0) return reinterpret_cast<char*>(g_shm_va[shm_id]);
-    const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * kShmSlotStride;
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 0, 0, 200)) != 0) {
-        return nullptr;
-    }
-    g_shm_va[shm_id] = va;
-    return reinterpret_cast<char*>(va);
+    return g_shm.map(ring, shm_id, 0);
 }
+#endif
 
 const char* resolve_msg_src(abi::IoRing& ring, const abi::IpcMsg& msg, size_t* out_len) {
     if (msg.shm_id != 0) {

@@ -35,8 +35,9 @@ enum class OpCode : uint8_t {
     kIpcRecv   = 7,  // handle = endpoint, addr = IpcMsg* buf, len = sizeof(IpcMsg) -> bytes or kErrAgain
     kIpcReply  = 8,  // handle = req_id, op_flags = status -> 0
     kDevMap    = 9,  // capability-gated: op_flags=0 console, op_flags=1 virtio-blk
-    kShmCreate = 10, // allocates a 4 KiB shared memory object -> shm_id
-    kShmMap    = 11, // handle = shm_id, addr = desired user VA -> 0
+    kShmCreate = 10, // allocates a shared memory object of len bytes (min one page) -> shm_id
+    kShmMap    = 11, // handle = shm_id, addr = VA or 0 (kernel first fit), len = bytes (0 = all), op_flags = kMapGuard,
+                     // aux[0] = uint64_t* va_out -> 0; re-mapping a mapped id returns its VA
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
     kDmaAlloc  = 13, // capability-gated: maps 4 KiB DMA page at addr, writes uint64_t phys to aux[0]
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
@@ -53,7 +54,7 @@ enum class OpCode : uint8_t {
     kKill      = 25, // capability-gated (kCapSpawn): terminates task (handle = task_id) and cleans up its services -> 0
     kSleep     = 26, // blocks task for op_flags milliseconds (woken by timer tick) -> 0
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
-    kShmUnmap  = 28, // unmaps SHM object (handle = shm_id, addr = user VA) and frees page when refcount==0 -> 0
+    kShmUnmap  = 28, // handle = shm_id: drops the caller's mapping and creator/pin reference, frees at refcount 0 -> 0
     kRename    = 29, // renames file via prefix-mounted server (addr/len=src, aux[0]/aux[1]=dst) -> 0
     kPoll      = 30, // polls array of PollFd (addr = PollFd*, len = count) -> ready count
     kYield     = 31, // voluntarily yields CPU to scheduler -> 0
@@ -239,9 +240,6 @@ enum Signal : uint32_t {
 
 inline constexpr uint64_t kSigDfl = 0;
 inline constexpr uint64_t kSigIgn = 1;
-
-// SHM objects system wide; shm ids run from 1 to kMaxShmObjects.
-inline constexpr uint32_t kMaxShmObjects = 64;
 
 enum ErrCode : int32_t {
     kErrOk       = 0,

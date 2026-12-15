@@ -4774,7 +4774,7 @@ bool va_range_conflict(const Task& m, hal::VirtAddr va, hal::VirtAddr bytes, hal
         return true;
     }
     if (const kern::ShmRef* r = m.vm.shm_overlap(va, end, page_sz)) {
-        *next = r->va + static_cast<hal::VirtAddr>(r->pages) * page_sz;
+        *next = kern::VmMap::shm_extent_end(*r, page_sz);
         return true;
     }
     if (dev_va_overlaps(m.aspace, va, bytes, next)) return true;
@@ -5066,21 +5066,40 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
             if (req_pages < map_pages) map_pages = req_pages;
         }
     }
-    const hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
+    const bool guard = (sqe.op_flags & abi::kMapGuard) != 0;
+    hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
     kern::VmMap& vm = vm_task(t).vm;
+    // Reports the VA like kMap: uint64_t at aux[0], so 64-bit VAs are never truncated.
+    auto report_va = [&](hal::VirtAddr mapped) -> int32_t {
+        const uint64_t va64 = static_cast<uint64_t>(mapped);
+        if (sqe.aux[0] != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &va64, sizeof(va64))) {
+            return abi::kErrPerm;
+        }
+        return abi::kErrOk;
+    };
     if (const kern::ShmRef* cur = vm.shm(sid); cur && cur->va != 0) {
-        if (cur->va == va && map_pages <= cur->pages) {
-            return abi::kErrOk; // Idempotent re-map at same VA
+        if ((va == 0 || cur->va == va) && map_pages <= cur->pages) {
+            return report_va(cur->va); // Idempotent re-map returns the existing VA
         }
         return abi::kErrInval; // One mapping per object and address space
     }
     const uint64_t map_bytes = static_cast<uint64_t>(map_pages) * page_sz;
-    if ((va & (page_sz - 1u)) != 0 || va < g_boot->user_vbase ||
-        map_bytes > g_boot->user_vsize || va > g_boot->user_vbase + g_boot->user_vsize - map_bytes) {
-        return abi::kErrPerm;
-    }
-    if (task_va_range_busy(t, va, map_pages)) {
-        return abi::kErrExists;
+    const uint64_t reserve_bytes = map_bytes + (guard ? page_sz : 0u);
+    if (va == 0) {
+        Task& m = vm_task(t);
+        const hal::VirtAddr lo = m.vm.mmap_base ? m.vm.mmap_base : default_mmap_base();
+        if (reserve_bytes > g_boot->user_vsize ||
+            !find_free_va_range(t, lo, static_cast<size_t>(reserve_bytes), user_mmap_limit(), &va)) {
+            return abi::kErrNoMem;
+        }
+    } else {
+        if ((va & (page_sz - 1u)) != 0 || va < g_boot->user_vbase ||
+            reserve_bytes > g_boot->user_vsize || va > g_boot->user_vbase + g_boot->user_vsize - reserve_bytes) {
+            return abi::kErrPerm;
+        }
+        if (task_va_range_busy(t, va, map_pages + (guard ? 1u : 0u))) {
+            return abi::kErrExists;
+        }
     }
     if (!vm.shm_add(sid)) {
         return abi::kErrNoMem;
@@ -5097,9 +5116,12 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     kern::ShmRef* r = vm.shm(sid);
     r->va = va;
     r->pages = static_cast<uint32_t>(map_pages);
-    kern::SpinLockGuard sg(g_shm_lock);
-    if (ShmObject* o = shm_obj_locked(sid)) ++o->refs;
-    return abi::kErrOk;
+    r->guard = guard ? 1u : 0u;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        if (ShmObject* o = shm_obj_locked(sid)) ++o->refs;
+    }
+    return report_va(va);
 }
 
 int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
@@ -5124,6 +5146,7 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
         }
         r->va = 0;
         r->pages = 0;
+        r->guard = 0;
         ++ref_dec;
     }
     if (r && r->owned) {

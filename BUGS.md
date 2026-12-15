@@ -481,7 +481,7 @@ GPU memory corruption equals physical memory access.
   procs (`:3249-3302`); submit errors ignored (`:361,2286`).
 - **G-M11** Static containers against project policy: VBO 16 MiB arena + 1024
   slots with leaking grow (`gl_ctx.cc:35-50,2606-2611`), `kMaxGemBos` 512,
-  `kMaxDrmClients` 8, `kMaxMappedShm` 64, 4 wm-srv windows, `fw_buf[20480]`,
+  `kMaxDrmClients` 8, 4 wm-srv windows, `fw_buf[20480]`,
   virtio `cb[3072]` silent drop, 512 texture slots with slot-0 eviction.
 - **G-M12** libSDL: `SDL_OpenAudio` forces 44.1k/S16/stereo and ignores open
   failure (`sdl.cc:512-523`); audio pumped only from `SDL_GL_SwapWindow`;

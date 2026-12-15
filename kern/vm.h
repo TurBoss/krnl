@@ -31,6 +31,7 @@ struct ShmRef {
     uint32_t      pages;  // mapped pages (0 = not mapped)
     hal::VirtAddr va;     // mapped VA (0 = not mapped)
     uint8_t       owned;  // holds the creator/DMA pin reference
+    uint8_t       guard;  // 1 = unmapped guard page after the mapping
 };
 
 // VMAs are sorted by start and never overlap including their guard pages,
@@ -84,11 +85,15 @@ public:
         return vmas.insert(first_extent_above(v.start, page), v);
     }
 
-    // First mapped SHM range intersecting [start, end), or nullptr.
+    static hal::VirtAddr shm_extent_end(const ShmRef& r, size_t page) {
+        return r.va + static_cast<hal::VirtAddr>(r.pages + r.guard) * page;
+    }
+
+    // First mapped SHM range (including its guard page) intersecting [start, end), or nullptr.
     const ShmRef* shm_overlap(hal::VirtAddr start, hal::VirtAddr end, size_t page) const {
         for (const ShmRef& r : shms) {
             if (r.va == 0) continue;
-            if (start < r.va + static_cast<hal::VirtAddr>(r.pages) * page && r.va < end) return &r;
+            if (start < shm_extent_end(r, page) && r.va < end) return &r;
         }
         return nullptr;
     }
@@ -109,7 +114,7 @@ public:
 
     ShmRef* shm_add(uint32_t id) {
         if (ShmRef* r = shm(id)) return r;
-        return shms.insert(shm_index(id), ShmRef{id, 0, 0, 0});
+        return shms.insert(shm_index(id), ShmRef{id, 0, 0, 0, 0});
     }
 
     // Drops the record once it holds neither a mapping nor the pin reference.

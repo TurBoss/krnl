@@ -17,14 +17,6 @@ struct EtherIpcDev {
 
 EtherIpcDev g_ether_ipc{};
 
-uintptr_t ether_ipc_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000260000ULL;
-#else
-    return 0x10260000U;
-#endif
-}
-
 uint8_t hex_val(char c) {
     if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
     if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
@@ -108,8 +100,9 @@ NicDev* probe_ether_ipc(abi::IoRing& ring) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dfd), 0, 0, 0, 138));
         return nullptr;
     }
-    const uintptr_t va = ether_ipc_shm_va();
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), va, 4096, 0, 139)) != 0) {
+    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(sid), 4096);
+    if (va == 0) {
+        usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dfd), 0, 0, 0, 138));
         return nullptr;
     }

@@ -7,18 +7,9 @@
 
 namespace {
 
-uintptr_t shm_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000140000ULL;
-#else
-    return 0x10140000U;
-#endif
-}
-
-
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
-    static uint32_t mapped_id = 0;
-    return usr::map_client_shm_at(ring, shm_va_base(), 4096u, mapped_id, shm_id, off, len);
+    static usr::ClientShmWindow w{};
+    return w.map(ring, shm_id, off, len);
 }
 
 bool starts_with(const char* s, size_t len, const char* pfx) {
@@ -224,9 +215,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     wm.fbctl_fd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
     if (wm.fbctl_fd >= 0) {
         const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 103));
-        const uintptr_t sva = shm_va_base() + usr::kShmStride; // after the client window
-        if (sid > 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid),
-                                                          sva, 4096u, 0, 104)) == 0) {
+        const uintptr_t sva = sid > 0 ? usr::shm_map(ring, static_cast<uint32_t>(sid), 4096u) : 0;
+        if (sva != 0) {
             abi::Sqe rsq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(wm.fbctl_fd), 0, 255u, 0, 106);
             rsq.flags = abi::kSqeFlagShm;
             rsq.offset = 0;
@@ -250,6 +240,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 wm.hw_cursor = contains_str(info, static_cast<size_t>(n), "hw_cursor=1");
             }
         }
+        if (sid > 0) usr::shm_unmap(ring, static_cast<uint32_t>(sid));
     }
 
     // Load cursor asset from /boot/cursor.cur (or /ext2/etc/cursor.cur)

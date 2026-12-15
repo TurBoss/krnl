@@ -35,18 +35,9 @@ uintptr_t p9_dma_va() {
 #endif
 }
 
-uintptr_t client_shm_base_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
-
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    static uint32_t mapped_id = 0;
-    return usr::map_client_shm_at(ring, client_shm_base_va(), 4096u, mapped_id, shm_id, off, len);
+    static usr::ClientShmWindow w{};
+    return w.map(ring, shm_id, off, len);
 }
 
 constexpr uint16_t kVringDescFNext  = 1u;

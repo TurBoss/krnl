@@ -53,16 +53,8 @@ bool dev_write(void* ctx, uint64_t off, const void* buf, uint32_t len) {
 bool map_shm(Dev& d) {
     d.shm_id = usr::ring_call(d.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kXferBytes, 0, 3));
     if (d.shm_id <= 0) return false;
-    uint64_t va = 0;
-    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, kXferBytes, abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 4);
-    mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
-    if (usr::ring_call(d.ring, mp) != 0 || va == 0) return false;
-    usr::ring_call(d.ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, kXferBytes, 0, 5));
-    if (usr::ring_call(d.ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(d.shm_id), va, kXferBytes, 0, 6)) != 0) {
-        return false;
-    }
-    d.shm = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
-    return true;
+    d.shm = reinterpret_cast<uint8_t*>(usr::shm_map(d.ring, static_cast<uint32_t>(d.shm_id), kXferBytes));
+    return d.shm != nullptr;
 }
 
 // Partition sizes come from the "<disk>.parts" listing of blk-srv; whole disks report none.

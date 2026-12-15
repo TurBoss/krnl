@@ -17,14 +17,6 @@ struct HidIpcDev {
 
 HidIpcDev g_hid_ipc{};
 
-uintptr_t hid_ipc_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x00000010001C0000ULL;
-#else
-    return 0x101C0000U;
-#endif
-}
-
 void hid_ipc_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     auto* d = reinterpret_cast<HidIpcDev*>(self);
     if (d->ev_fd < 0 || !d->shm_buf) return;
@@ -76,8 +68,9 @@ HidDev* probe_hid_ipc(abi::IoRing& ring) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ev_fd), 0, 0, 0, 162));
         return nullptr;
     }
-    const uintptr_t va = hid_ipc_shm_va();
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), va, 4096, 0, 163)) != 0) {
+    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(sid), 4096);
+    if (va == 0) {
+        usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ev_fd), 0, 0, 0, 164));
         return nullptr;
     }

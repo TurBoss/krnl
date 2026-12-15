@@ -2490,8 +2490,9 @@ bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
         m->base.hw_warp_info = 3u;
         return false;
     }
-    const uintptr_t shm_va = mga_dma_va_base() + 0x80000u;
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shmid), shm_va, 4096u, 0, 134)) != 0) {
+    const uintptr_t shm_va = usr::shm_map(ring, static_cast<uint32_t>(shmid), 4096u);
+    if (shm_va == 0) {
+        usr::shm_unmap(ring, static_cast<uint32_t>(shmid));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 133));
         m->base.hw_warp_info = 4u;
         return false;
@@ -2521,7 +2522,7 @@ bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
         if (got < ch) break;
     }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 136));
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(shmid), shm_va, 4096u, 0, 137));
+    usr::shm_unmap(ring, static_cast<uint32_t>(shmid));
 
     // Parse Linux ihex_binrec format: be32 addr, be16 len, data[len], padded to 4 bytes.
     // Install up to 4 pipes at 2 KiB stride (256B aligned): [0]=TGZA, [1]=T2GZA, [2]=TGZAF, [3]=T2GZAF.

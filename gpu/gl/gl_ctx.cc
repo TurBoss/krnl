@@ -1175,13 +1175,13 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     // Display lists and GLSL objects live on the user heap; keep an application's own setup.
     usr::init_heap(&g.ring);
     const int32_t shm_id = usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(kGlShmBytes), 0, 1));
-    if (shm_id <= 0 ||
-        usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
-                                             gl_shm_va(), static_cast<uint32_t>(kGlShmBytes), 0, 2)) != 0) {
+    const uintptr_t shm_va = shm_id > 0 ? usr::shm_map(g.ring, static_cast<uint32_t>(shm_id), static_cast<uint32_t>(kGlShmBytes)) : 0;
+    if (shm_va == 0) {
+        if (shm_id > 0) usr::shm_unmap(g.ring, static_cast<uint32_t>(shm_id));
         return false;
     }
     g.shm_id = shm_id;
-    g.shm_buf = reinterpret_cast<char*>(gl_shm_va());
+    g.shm_buf = reinterpret_cast<char*>(shm_va);
 
     int32_t fd = usr::p9_open(g.ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
     while (fd == abi::kErrAgain) fd = usr::p9_open(g.ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);

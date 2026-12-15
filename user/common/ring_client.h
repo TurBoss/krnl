@@ -1,4 +1,4 @@
-// Header-only IoRing client, Plan 9 VFS, SHM cache, and IPC helpers
+// Header-only IoRing client, Plan 9 VFS, SHM mapping, and IPC helpers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -89,12 +89,17 @@ inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
     return abi::kErrInval;
 }
 
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-inline constexpr uintptr_t kClientShmVa = 0x0000001000120000ULL;
-#else
-inline constexpr uintptr_t kClientShmVa = 0x10120000U;
-#endif
-inline constexpr uintptr_t kPathShmVa = kClientShmVa - 0x4000u;
+// Maps SHM object id at a kernel-chosen VA (len 0 = whole object); returns the VA or 0.
+inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint32_t flags = 0) {
+    uint64_t va = 0;
+    abi::Sqe sqe = make_sqe(abi::OpCode::kShmMap, id, 0, len, flags, 200);
+    sqe.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    return ring_call(ring, sqe) == 0 ? static_cast<uintptr_t>(va) : 0;
+}
+
+inline int32_t shm_unmap(abi::IoRing& ring, uint32_t id) {
+    return ring_call(ring, make_sqe(abi::OpCode::kShmUnmap, id, 0, 0, 0, 201));
+}
 
 // Scoped view over a single subpath carried by an IpcMsg (either inline in
 // msg.data for short paths or via a kernel-owned SHM object when kIpcFlagPathShm
@@ -104,11 +109,10 @@ public:
     IpcPathView(abi::IoRing& ring, const abi::IpcMsg& msg) : ring_(ring) {
         if ((msg.reserved & abi::kIpcFlagPathShm) != 0) {
             if (msg.shm_id == 0 || msg.len >= abi::kPathMax) return;
-            if (ring_call(ring_, make_sqe(abi::OpCode::kShmMap, msg.shm_id, kPathShmVa, 0, 0, 202)) != 0) {
-                return;
-            }
+            const uintptr_t va = shm_map(ring_, msg.shm_id);
+            if (va == 0) return;
             mapped_id_ = msg.shm_id;
-            ptr_ = reinterpret_cast<const char*>(kPathShmVa) + msg.shm_offset;
+            ptr_ = reinterpret_cast<const char*>(va) + msg.shm_offset;
             len_ = msg.len;
             ok_ = true;
         } else {
@@ -120,7 +124,7 @@ public:
 
     ~IpcPathView() {
         if (mapped_id_ != 0) {
-            ring_call(ring_, make_sqe(abi::OpCode::kShmUnmap, mapped_id_, 0, 0, 0, 203));
+            shm_unmap(ring_, mapped_id_);
         }
     }
 
@@ -148,11 +152,10 @@ public:
         if (sl == 0 || sl >= abi::kPathMax || dl == 0 || dl >= abi::kPathMax) return;
         if ((msg.reserved & abi::kIpcFlagPathShm) != 0) {
             if (msg.shm_id == 0) return;
-            if (ring_call(ring_, make_sqe(abi::OpCode::kShmMap, msg.shm_id, kPathShmVa, 0, 0, 202)) != 0) {
-                return;
-            }
+            const uintptr_t va = shm_map(ring_, msg.shm_id);
+            if (va == 0) return;
             mapped_id_ = msg.shm_id;
-            const char* base = reinterpret_cast<const char*>(kPathShmVa) + msg.shm_offset;
+            const char* base = reinterpret_cast<const char*>(va) + msg.shm_offset;
             src_ = base;
             slen_ = sl;
             dst_ = base + sl + 1u;
@@ -170,7 +173,7 @@ public:
 
     ~IpcRenamePaths() {
         if (mapped_id_ != 0) {
-            ring_call(ring_, make_sqe(abi::OpCode::kShmUnmap, mapped_id_, 0, 0, 0, 203));
+            shm_unmap(ring_, mapped_id_);
         }
     }
 
@@ -193,30 +196,6 @@ private:
     bool ok_ = false;
 };
 
-// Single-request servers only need one client mapping at a time. Holding a
-// mapping per client pins every short-lived command's SHM object indefinitely.
-// window 0 maps the whole object; mapped_id tracks the id currently mapped at va.
-inline char* map_client_shm_at(abi::IoRing& ring, uintptr_t va, uint32_t window, uint32_t& mapped_id,
-                               uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
-    const uint32_t limit = window ? window : 65536u;
-    if (!id || offset > limit || len > limit - offset) return nullptr;
-    if (id != mapped_id) {
-        if (mapped_id && ring_call(ring, make_sqe(abi::OpCode::kShmUnmap, mapped_id, 0, 0, 0, 201)) != 0)
-            return nullptr;
-        mapped_id = 0;
-        if (ring_call(ring, make_sqe(abi::OpCode::kShmMap, id, va, window, 0, 200)) != 0)
-            return nullptr;
-        mapped_id = id;
-    }
-    return reinterpret_cast<char*>(va);
-}
-
-template<uintptr_t WindowVa = kClientShmVa, uint32_t WindowBytes = 4096>
-inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0, uint32_t len = 0) {
-    static uint32_t mapped_id = 0;
-    return map_client_shm_at(ring, WindowVa, WindowBytes, mapped_id, id, offset, len);
-}
-
 // Batched server Reply+Recv in a single sys_ring_enter (L4 ReplyWait equivalent):
 // submits optional kIpcReply + kIpcRecv together, cutting server traps per RPC in half
 // and enabling immediate direct IPC handoff when the receive queue is empty.
@@ -238,35 +217,6 @@ inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcM
     }
     return recv_res;
 }
-
-// Persistent per-server client SHM mapping cache (avoids per-RPC kShmMap/kShmUnmap + TLB flush).
-#ifdef __sparc__
-inline constexpr uintptr_t kShmStride = 8192u;
-#else
-inline constexpr uintptr_t kShmStride = 4096u;
-#endif
-struct ShmCache {
-    static constexpr size_t kMaxIds = abi::kMaxShmObjects + 1u;
-    uintptr_t base_va = 0;
-    uintptr_t slots[kMaxIds]{};
-
-    void init(uintptr_t base) {
-        base_va = base;
-        for (size_t i = 0; i < kMaxIds; ++i) slots[i] = 0;
-    }
-
-    char* map(abi::IoRing& ring, uint32_t shm_id) {
-        if (shm_id == 0 || shm_id >= kMaxIds) return nullptr;
-        if (slots[shm_id] == 0) {
-            const uintptr_t va = base_va + static_cast<uintptr_t>(shm_id) * kShmStride;
-            if (ring_call(ring, make_sqe(abi::OpCode::kShmMap, shm_id, va, 4096, 0, 200)) != 0) {
-                return nullptr;
-            }
-            slots[shm_id] = va;
-        }
-        return reinterpret_cast<char*>(slots[shm_id]);
-    }
-};
 
 // A server-answered open returns kErrAgain until reissued after the reply (or a full queue drains).
 inline int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
@@ -386,3 +336,5 @@ struct Mutex {
 };
 
 } // namespace usr
+
+#include "shm_map.h"

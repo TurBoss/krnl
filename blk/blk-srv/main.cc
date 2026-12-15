@@ -12,32 +12,15 @@ namespace {
 
 inline void mb() { blk::blk_mb(); }
 
-uintptr_t shm_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-#if defined(__mips__)
-    return 0x00000010002C0000ULL;
-#else
-    return 0x0000001004000000ULL;
-#endif
-#else
-#if defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
-    return 0x102C0000U;
-#else
-    return 0x14000000U;
-#endif
-#endif
-}
+constexpr size_t kMaxShmPages = 16; // pinned pages per client SHM: one 64 KiB scatter/gather request
 
-constexpr size_t kMaxMappedShm = 64;
-constexpr size_t kMaxShmPages = 16;
-#if defined(__mips__) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
-constexpr uintptr_t kShmSlotStride = 0x20000u; // 128 KiB per SHM slot (fits 4 MiB user VA window)
-#else
-constexpr uintptr_t kShmSlotStride = 0x40000u; // 256 KiB per SHM slot (supports multi-page client SHMs)
-#endif
-uintptr_t g_shm_va[kMaxMappedShm];
-uint64_t  g_shm_pa[kMaxMappedShm][kMaxShmPages];
-uint8_t   g_shm_npages[kMaxMappedShm];
+struct ShmPins {
+    uint64_t pa[kMaxShmPages];
+    uint32_t npages;
+};
+
+usr::ShmVaMap g_shm;
+usr::IdMap<ShmPins> g_shm_pins;
 
 inline void fast_copy(void* dst, const void* src, size_t n) {
     auto* d = reinterpret_cast<uint8_t*>(dst);
@@ -69,35 +52,25 @@ inline void fast_copy(void* dst, const void* src, size_t n) {
     }
 }
 
-bool resolve_client_shm_pages(abi::IoRing& ring, uint32_t shm_id, uint32_t need_pages) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm || need_pages == 0 || need_pages > kMaxShmPages) {
-        return false;
-    }
-    while (g_shm_npages[shm_id] < need_pages) {
-        const uint32_t p = g_shm_npages[shm_id];
+ShmPins* resolve_client_shm_pages(abi::IoRing& ring, uint32_t shm_id, uint32_t need_pages) {
+    if (shm_id == 0 || need_pages == 0 || need_pages > kMaxShmPages) return nullptr;
+    ShmPins* pins = g_shm_pins.insert(ring, shm_id, ShmPins{});
+    if (!pins) return nullptr;
+    while (pins->npages < need_pages) {
+        const uint32_t p = pins->npages;
         uint64_t pa = 0;
         abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, shm_id, 0, 4096u, 1u, 201);
         sqe.offset = static_cast<uint64_t>(p) * 4096u;
         sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-        if (usr::ring_call(ring, sqe) != 0 || pa == 0) {
-            return false;
-        }
-        g_shm_pa[shm_id][p] = pa;
-        g_shm_npages[shm_id] = static_cast<uint8_t>(p + 1u);
+        if (usr::ring_call(ring, sqe) != 0 || pa == 0) return nullptr;
+        pins->pa[p] = pa;
+        pins->npages = p + 1u;
     }
-    return true;
+    return pins;
 }
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-    if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * kShmSlotStride;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 0, 0, 200)) != 0) {
-            return nullptr;
-        }
-        g_shm_va[shm_id] = va;
-    }
-    return reinterpret_cast<char*>(g_shm_va[shm_id]);
+    return g_shm.map(ring, shm_id, 0);
 }
 
 // Open sector ranges per disk: exclusive holders (mounted filesystems, mkfs) exclude each other on overlapping
@@ -418,9 +391,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     constexpr size_t kBlkCacheMinBytes = 256u * 1024u;
     constexpr size_t kBlkCacheMaxBytes = 16u * 1024u * 1024u;
 #elif defined(__mips__) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
-    // 4 MiB user window: end below the fixed client SHM slots.
+    // 4 MiB user window: leave room for client SHM mappings.
     constexpr size_t kBlkCacheMinBytes = 128u * 1024u;
-    const size_t kBlkCacheMaxBytes = shm_va_base() - (cache_dma_va + 65536u);
+    constexpr size_t kBlkCacheMaxBytes = 1024u * 1024u;
 #else
     constexpr size_t kBlkCacheMinBytes = 128u * 1024u;
     constexpr size_t kBlkCacheMaxBytes = 4u * 1024u * 1024u;
@@ -838,7 +811,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                     (msg.shm_offset & 511u) == 0 && req_len <= 65536u &&
                                     msg.shm_offset + req_len <= kMaxShmPages * 4096u) {
                                     const uint32_t end_page = (msg.shm_offset + req_len + 4095u) / 4096u;
-                                    if (resolve_client_shm_pages(ring, msg.shm_id, end_page)) {
+                                    if (const ShmPins* pins = resolve_client_shm_pages(ring, msg.shm_id, end_page)) {
                                         blk::SgSeg segs[kMaxShmPages]{};
                                         size_t seg_count = 0;
                                         uint32_t cur_off = msg.shm_offset;
@@ -848,7 +821,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                             const uint32_t poff = cur_off % 4096u;
                                             uint32_t take = 4096u - poff;
                                             if (take > rem) take = rem;
-                                            const uint64_t pa = g_shm_pa[msg.shm_id][p] + poff;
+                                            const uint64_t pa = pins->pa[p] + poff;
                                             if (seg_count > 0 &&
                                                 segs[seg_count - 1].phys_addr + segs[seg_count - 1].byte_len == pa) {
                                                 segs[seg_count - 1].byte_len += take;

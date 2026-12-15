@@ -17,26 +17,9 @@ constexpr size_t   kMaxOpenFids   = 16;
 constexpr size_t   kMaxClients    = 16;
 constexpr uint32_t kHfsRootCnid   = 2u;
 
-uintptr_t hfs_blk_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000100000ULL;
-#else
-    return 0x10100000U;
-#endif
-}
-
-uintptr_t shm_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
-
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
-    static uint32_t mapped_id = 0;
-    return usr::map_client_shm_at(ring, shm_va_base(), 4096u, mapped_id, shm_id);
+    static usr::ClientShmWindow w{};
+    return w.map(ring, shm_id);
 }
 
 struct HfsExtent {
@@ -340,8 +323,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 10));
     if (sid > 0) {
-        const uintptr_t va = hfs_blk_shm_va();
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), va, 4096u, 0, 11)) == 0) {
+        if (const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(sid), 4096u)) {
             g_hfs.blk_shm_id = static_cast<uint32_t>(sid);
             g_hfs.blk_shm = reinterpret_cast<uint8_t*>(va);
         }

@@ -11,14 +11,6 @@
 
 namespace {
 
-uintptr_t sh_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000080000ULL;
-#else
-    return 0x10080000U;
-#endif
-}
-
 bool cmd_eq(const char* a, const char* b) {
     while (*a && *b) {
         if (*a++ != *b++) return false;
@@ -5963,17 +5955,17 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/meminfo");
     } else if (cmd_eq(cmd, "shmtest")) {
         const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 96));
-        const uintptr_t sva = sh_shm_va() + 8192;
         int32_t mr = -1, ur = -1;
         bool rw_ok = false;
         if (sid > 0) {
-            mr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), sva, 4096, 0, 97));
+            const uintptr_t sva = usr::shm_map(ring, static_cast<uint32_t>(sid), 4096);
+            mr = sva != 0 ? 0 : -1;
             if (mr == 0) {
                 volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(sva);
                 *p = 0xCAFEBABEu;
                 rw_ok = (*p == 0xCAFEBABEu);
             }
-            ur = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), sva, 4096, 0, 98));
+            ur = usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         }
         pos = 0;
         pos = usr::append_str(line, pos, (sid > 0 && mr == 0 && rw_ok && ur == 0)
@@ -6843,14 +6835,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ticks_fd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
 
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 10));
-    const uintptr_t shm_va = sh_shm_va();
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id), shm_va, 4096, 0, 11));
-    char* shm_buf = reinterpret_cast<char*>(shm_va);
+    char* shm_buf = shm_id > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), 4096)) : nullptr;
 
     const int32_t tx_shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 12));
     if (tx_shm_id > 0) {
-        const uintptr_t tx_va = shm_va + 4096;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(tx_shm_id), tx_va, 4096, 0, 13)) == 0) {
+        if (const uintptr_t tx_va = usr::shm_map(ring, static_cast<uint32_t>(tx_shm_id), 4096)) {
             g_tx_shm_id = static_cast<uint32_t>(tx_shm_id);
             g_tx_shm_buf = reinterpret_cast<char*>(tx_va);
         }

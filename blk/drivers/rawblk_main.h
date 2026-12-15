@@ -9,14 +9,6 @@
 namespace blk {
 namespace detail {
 
-inline uintptr_t rawblk_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000090000ULL;
-#else
-    return 0x10090000U;
-#endif
-}
-
 inline uint8_t parse_hex2(const char* s) {
     uint8_t v = 0;
     for (int i = 0; i < 2; ++i) {
@@ -103,8 +95,7 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
         for (;;) {}
     }
 
-    usr::ShmCache shm_cache{};
-    shm_cache.init(detail::rawblk_shm_va());
+    usr::ShmVaMap shm_cache{};
     abi::IpcMsg msg{};
     bool has_reply = false;
     uint32_t reply_req_id = 0;

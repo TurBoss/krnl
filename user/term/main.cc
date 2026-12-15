@@ -10,22 +10,6 @@
 
 namespace {
 
-uintptr_t shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
-#else
-    return 0x10120000U;
-#endif
-}
-
-uintptr_t gem_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000124000ULL;
-#else
-    return 0x10124000U;
-#endif
-}
-
 constexpr uint32_t kDefaultFg = 0x00E0F0FFu;
 constexpr uint32_t kDefaultBg = 0x00101820u;
 
@@ -510,10 +494,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
 
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 1));
-    char* shm_buf = reinterpret_cast<char*>(shm_va());
-    if (shm_id <= 0 ||
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
-                                           shm_va(), 4096, 0, 2)) != 0) {
+    char* shm_buf = shm_id > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), 4096)) : nullptr;
+    if (!shm_buf) {
         usr::queue_exit(ring, 1);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
@@ -904,9 +886,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             abi::DrmResp gr{};
             if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, gc, &gr) &&
                 gr.handle != 0 && gr.shm_id != 0) {
-                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, gr.shm_id,
-                                                       gem_shm_va(), 4096, 0, 35)) == 0) {
-                    auto* gp = reinterpret_cast<volatile uint32_t*>(gem_shm_va());
+                if (const uintptr_t gem_va = usr::shm_map(ring, gr.shm_id, 4096)) {
+                    auto* gp = reinterpret_cast<volatile uint32_t*>(gem_va);
                     for (uint32_t i = 0; i < 16u; ++i) gp[i] = abi::cpu_to_le32(0x00AABBCCu);
                     uint8_t bcs[9u * 4u];
                     abi::wr_le32(bcs + 0,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kBlit2d, 9u));
@@ -936,6 +917,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf)) == 0x00AABBCCu) {
                         gem_blit_ok = true;
                     }
+                    usr::shm_unmap(ring, gr.shm_id);
                 }
                 abi::DrmReq cl{};
                 cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);

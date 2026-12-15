@@ -161,16 +161,9 @@ bool ensure_libc_shm() {
     if (g_shm_id != 0 && g_shm_buf != nullptr) return true;
     const int32_t sid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 9));
     if (sid <= 0) return false;
-#if defined(__mips__)
-    const uintptr_t va = 0x0000001000180000ULL; // SGI IP32 has a 4 MiB user window.
-#elif __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    const uintptr_t va = 0x0000001018180000ULL;
-#elif defined(__i386__)
-    const uintptr_t va = 0x13D80000U;
-#else
-    const uintptr_t va = 0x10180000U;
-#endif
-    if (usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), va, 4096, 0, 10)) != 0) {
+    const uintptr_t va = usr::shm_map(libc_ring(), static_cast<uint32_t>(sid), 4096);
+    if (va == 0) {
+        usr::shm_unmap(libc_ring(), static_cast<uint32_t>(sid));
         return false;
     }
     g_shm_id = static_cast<uint32_t>(sid);

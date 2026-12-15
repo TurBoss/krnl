@@ -605,14 +605,14 @@ bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     if (!chip) return false;
 
     uint32_t shm_id = 0;
-    const uintptr_t shm_va = gcn_dma_va_base() + 0x10000u;
     const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 154));
     const uint8_t* shm_buf = nullptr;
     if (sid > 0) {
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid),
-                                               shm_va, 4096u, 0, 154)) == 0) {
+        if (const uintptr_t shm_va = usr::shm_map(ring, static_cast<uint32_t>(sid), 4096u)) {
             shm_id  = static_cast<uint32_t>(sid);
             shm_buf = reinterpret_cast<const uint8_t*>(shm_va);
+        } else {
+            usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         }
     }
 
@@ -626,7 +626,7 @@ bool gcn_load_cp_microcode(abi::IoRing& ring, GcnDev* d, uint16_t dev_id) {
     const bool mec2_ok = mec_ok && gcn_load_fw_blob(ring, chip, "mec2", shm_id, shm_buf, &mec2, true);
 
     if (shm_id != 0u) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, shm_id, shm_va, 0, 0, 154));
+        usr::shm_unmap(ring, shm_id);
     }
     if (!ok) {
         pfp.release(); ce.release(); me.release(); rlc.release(); mec.release(); mec2.release();

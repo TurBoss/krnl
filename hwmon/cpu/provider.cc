@@ -13,14 +13,6 @@ namespace hwmon::cpu {
 
 namespace {
 
-uintptr_t shm_cache_va() {
-#if __SIZEOF_POINTER__ == 8
-    return 0x0000001000160000ULL;
-#else
-    return 0x10160000U;
-#endif
-}
-
 struct Text {
     char*  p = nullptr;
     size_t n = 0;
@@ -232,8 +224,7 @@ void serve(Runtime& rt, const char* path, Registry& reg) {
         log(rt, l.s("[hwmon] cannot serve ").s(path).s(" (").i(ep).c(')'));
         exit(rt, 1);
     }
-    usr::ShmCache shm{};
-    shm.init(shm_cache_va());
+    usr::ShmVaMap shm{};
     Text snap;
     abi::IpcMsg msg{};
     bool has_reply = false;

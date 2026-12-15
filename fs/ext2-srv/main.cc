@@ -16,14 +16,6 @@ using abi::rd_le32;
 using abi::wr_le16;
 using abi::wr_le32;
 
-uintptr_t ext2_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000100000ULL;
-#else
-    return 0x10100000U;
-#endif
-}
-
 // ext2 partition starts at LBA 2048 (1 MiB offset in the disk image).
 constexpr uint32_t kExt2BaseSector = 2048;
 uint32_t g_ext2_base_sector = 0u;
@@ -39,9 +31,8 @@ char g_ctl_resp[128] = "ok\n";
 constexpr uint32_t kBlockBounceOff  = 0u;    // Dedicated 4 KiB block I/O bounce page
 constexpr uint32_t kSectorBounceOff = 4096u; // Dedicated 4 KiB sector I/O bounce page
 constexpr uint32_t kExt2ShmBytes    = 8192u;
-// Multi-block device reads land in a second SHM object right after the first one.
+// Multi-block device reads land in a second SHM object.
 constexpr uint32_t kExt2RunBytes    = 65536u;
-// Client windows span kClientShmVa .. +64 KiB, below the +0x140000 mmap base of 4 MiB VA windows.
 constexpr uint32_t kExt2ClientWindow = 65536u;
 
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
@@ -1409,16 +1400,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::init_heap(&ring);
 
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kExt2ShmBytes, 0, 100));
-    char* shm_buf = reinterpret_cast<char*>(ext2_shm_va());
-    if (shm_id > 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id),
-                                           ext2_shm_va(), kExt2ShmBytes, 0, 101));
-    }
+    char* shm_buf = shm_id > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), kExt2ShmBytes)) : nullptr;
     const int32_t run_shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kExt2RunBytes, 0, 104));
-    const uintptr_t run_va = ext2_shm_va() + kExt2ShmBytes;
-    const bool run_ok = run_shm_id > 0 &&
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(run_shm_id),
-                                           run_va, kExt2RunBytes, 0, 105)) == 0;
+    const uintptr_t run_va = run_shm_id > 0 ? usr::shm_map(ring, static_cast<uint32_t>(run_shm_id), kExt2RunBytes) : 0;
+    const bool run_ok = run_va != 0;
 
     // Prefer MBR-discovered partition /dev/blk0p2 (zero hardcoded LBA!); fall back to /dev/blk0.
     // Exclusive: the mounted partition is refused to mkfs; whole disk only when no partition table exists
@@ -1471,8 +1456,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const bool is_path_shm = (msg.reserved & abi::kIpcFlagPathShm) != 0;
         char* client_page = is_path_shm
             ? nullptr
-            : usr::map_client_shm<usr::kClientShmVa, kExt2ClientWindow>(ring, msg.shm_id,
-                                                                        msg.shm_offset, msg.len);
+            : usr::map_client_shm<kExt2ClientWindow>(ring, msg.shm_id, msg.shm_offset, msg.len);
         if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
                 ch->fid > 0 && ch->fid <= kMaxFids) {

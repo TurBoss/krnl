@@ -21,14 +21,6 @@ void test_sig_handler(uintptr_t sig) {
     for (;;) {}
 }
 
-uintptr_t client_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000080000ULL;
-#else
-    return 0x10080000U;
-#endif
-}
-
 [[gnu::noinline]] uint32_t grow_stack_sum(uint32_t depth) {
     volatile uint8_t frame[2048];
     for (size_t i = 0; i < sizeof(frame); i += 512) {
@@ -112,6 +104,8 @@ struct VmStressStats {
     size_t chunk;
     size_t maps;
     uint32_t shm;
+    uint32_t shm_auto;
+    uint32_t shm_hi;
     uint32_t cycles;
 };
 
@@ -230,6 +224,111 @@ uint32_t vm_stress_shm(abi::IoRing& ring, VmStressStats& st) {
     return rc;
 }
 
+int32_t vm_io_retry(abi::IoRing& ring, const abi::Sqe& sqe) {
+    int32_t rc = abi::kErrAgain;
+    for (uint32_t tries = 0; rc == abi::kErrAgain && tries < 2000; ++tries) rc = usr::ring_call(ring, sqe);
+    return rc;
+}
+
+// Moves len bytes between tmpfs (/tmp/note) and SHM object sid through the server's client mapping.
+int32_t vm_tmpfs_io(abi::IoRing& ring, bool write, uint32_t sid, uint32_t len) {
+    static constexpr char kNote[] = "/tmp/note";
+    const uint32_t oflags = write ? abi::kOpenWrite | abi::kOpenTrunc : abi::kOpenRead;
+    int32_t fd = abi::kErrAgain;
+    for (uint32_t tries = 0; fd == abi::kErrAgain && tries < 2000; ++tries) fd = usr::p9_open(ring, kNote, oflags);
+    if (fd < 0) return fd;
+    abi::Sqe io = usr::make_sqe(write ? abi::OpCode::kWrite : abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, len, 0, 320);
+    io.flags = abi::kSqeFlagShm | (write ? abi::kSqeFlagWaitReply : 0);
+    io.aux[0] = sid;
+    const int32_t n = vm_io_retry(ring, io);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 321));
+    return n;
+}
+
+// Kernel-placed SHM mappings for ids far above the former 64-entry tables, checked
+// through a server (tmpfs client window) and a forked child's own kernel-chosen VAs.
+uint32_t vm_stress_shm_auto(abi::IoRing& ring, VmStressStats& st) {
+    constexpr uint32_t kCount = kVmPage == 4096u ? 256u : 208u, kChild = 64, kMsg = 48;
+    uint32_t ids[kCount];
+    usr::ShmVaMap map;
+    uint32_t made = 0, hi = 0, rc = 0;
+    for (; made < kCount; ++made) {
+        const int32_t id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kVmPage, 0, 322));
+        if (id <= 0) {
+            rc = 60;
+            break;
+        }
+        ids[made] = static_cast<uint32_t>(id);
+        char* va = map.map(ring, ids[made], kVmPage, (made % 8u) == 0 ? abi::kMapGuard : 0u);
+        if (!va) {
+            usr::shm_unmap(ring, ids[made]);
+            rc = 61;
+            break;
+        }
+        reinterpret_cast<volatile uint32_t*>(va)[0] = ids[made] ^ 0x5A000000u;
+        reinterpret_cast<volatile uint32_t*>(va + kVmPage)[-1] = ~ids[made];
+        if (ids[made] > hi) hi = ids[made];
+    }
+    st.shm_auto = made;
+    st.shm_hi = hi;
+    if (rc == 0 && hi <= 200u) rc = 62;
+    // Distinct, non-overlapping VAs; nothing may sit in a guard page.
+    for (uint32_t i = 0; rc == 0 && i < made; ++i) {
+        const uintptr_t a = map.find(ids[i]);
+        const uintptr_t a_end = a + ((i % 8u) == 0 ? 2u : 1u) * kVmPage;
+        if (a == 0 || usr::shm_map(ring, ids[i], kVmPage) != a) rc = 63;
+        for (uint32_t j = 0; rc == 0 && j < made; ++j) {
+            const uintptr_t b = map.find(ids[j]);
+            if (j != i && b >= a && b < a_end) rc = 64;
+        }
+        const auto* p = reinterpret_cast<const volatile uint32_t*>(a);
+        if (rc == 0 && (p[0] != (ids[i] ^ 0x5A000000u) || p[kVmPage / 4u - 1u] != ~ids[i])) rc = 65;
+    }
+    // Server path: tmpfs maps the two highest ids into its client window; /tmp/note is restored afterwards.
+    if (rc == 0) {
+        const uint32_t wid = ids[made - 1u], rid = ids[made - 2u];
+        char* w = reinterpret_cast<char*>(map.find(wid));
+        char* r = reinterpret_cast<char*>(map.find(rid));
+        char saved[256];
+        const int32_t sn = vm_tmpfs_io(ring, false, rid, sizeof(saved) - 1u);
+        for (int32_t i = 0; i < sn; ++i) saved[i] = r[i];
+        for (uint32_t i = 0; i < kMsg; ++i) w[i] = static_cast<char>('A' + (wid + i) % 26u);
+        for (uint32_t i = 0; i < kMsg; ++i) r[i] = 0;
+        if (sn < 0 || vm_tmpfs_io(ring, true, wid, kMsg) != static_cast<int32_t>(kMsg) ||
+            vm_tmpfs_io(ring, false, rid, kMsg) != static_cast<int32_t>(kMsg)) {
+            rc = 66;
+        }
+        for (uint32_t i = 0; rc == 0 && i < kMsg; ++i) {
+            if (r[i] != w[i]) rc = 67;
+        }
+        for (int32_t i = 0; i < sn; ++i) w[i] = saved[i];
+        if (sn > 0 && vm_tmpfs_io(ring, true, wid, static_cast<uint32_t>(sn)) != sn && rc == 0) rc = 68;
+    }
+    // Fork path: the child maps the next highest ids at kernel-chosen VAs and answers in place.
+    if (rc == 0) {
+        const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 323));
+        if (pid == 0) {
+            uint32_t crc = 0;
+            for (uint32_t i = made - 2u - kChild; crc == 0 && i < made - 2u; ++i) {
+                auto* p = reinterpret_cast<volatile uint32_t*>(usr::shm_map(ring, ids[i], kVmPage));
+                if (!p || p[0] != (ids[i] ^ 0x5A000000u)) crc = 1;
+                else p[1] = ids[i] * 7u;
+                usr::shm_unmap(ring, ids[i]);
+            }
+            usr::queue_exit(ring, crc);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
+        if (pid < 0 || vm_wait(ring, pid) != 0) rc = 69;
+        for (uint32_t i = made - 2u - kChild; rc == 0 && i < made - 2u; ++i) {
+            if (reinterpret_cast<const volatile uint32_t*>(map.find(ids[i]))[1] != ids[i] * 7u) rc = 70;
+        }
+    }
+    map.unmap_all(ring);
+    if (rc == 0 && map.size() != 0) rc = 71;
+    return rc;
+}
+
 // Spawn/exit and fork/exit cycles; address spaces, VMA lists and page tables must all be returned.
 uint32_t vm_stress_cycles(abi::IoRing& ring, uint32_t n, VmStressStats& st) {
     static constexpr char kMod[] = "hello";
@@ -255,6 +354,7 @@ uint32_t vm_stress_round(abi::IoRing& ring, size_t chunk, uint64_t churn_total, 
     if (rc == 0) rc = vm_stress_churn(ring, eager, 32u * static_cast<uint64_t>(eager), kVmRw, st);
     if (rc == 0) rc = vm_stress_many(ring, st);
     if (rc == 0) rc = vm_stress_shm(ring, st);
+    if (rc == 0) rc = vm_stress_shm_auto(ring, st);
     if (rc == 0) rc = vm_stress_cycles(ring, cycles, st);
     return rc;
 }
@@ -291,6 +391,10 @@ uint32_t vm_stress(abi::IoRing& ring, char* out, size_t cap) {
     num(st.maps);
     put(" shm=");
     num(st.shm);
+    put(" shm_auto=");
+    num(st.shm_auto);
+    put(" shm_hi=");
+    num(st.shm_hi);
     put(" cycles=");
     num(st.cycles);
     put(" leaked=");
@@ -735,13 +839,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kFsVa, 4096,
                                                abi::kProtRead | abi::kProtWrite, 71)) == 0) {
             const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 72));
-            const uintptr_t sva = client_shm_va();
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), sva, 4096, 0, 73));
-            char* sbuf = reinterpret_cast<char*>(sva);
-            sbuf[0] = '\0';
+            char* sbuf = sid > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(sid), 4096)) : nullptr;
+            if (sbuf) sbuf[0] = '\0';
             int32_t ffd = abi::kErrAgain;
             while (ffd == abi::kErrAgain) ffd = usr::p9_open(ring, "/fs/persist", abi::kOpenRead);
-            if (ffd >= 0) {
+            if (ffd >= 0 && sbuf) {
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ffd), 0, 64, 0, 74);
                 rd.flags = abi::kSqeFlagShm;
                 rd.aux[0] = static_cast<uint32_t>(sid);
@@ -753,7 +855,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, kFsVa, 4096, abi::kProtRead, 76));
                 fs_ok = (fp[0] == 'p' && fp[11] == 'd' && fp[16] == 'o' && fp[17] == 'k');
             }
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), sva, 4096, 0, 77));
+            if (sid > 0) usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         }
 
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, kSharedVa, 12288, 0, 78));
@@ -772,8 +874,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             for (;;) {}
         }
         const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 80));
-        const uintptr_t sva = client_shm_va();
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), sva, 4096, 0, 81));
+        const uintptr_t sva = sid > 0 ? usr::shm_map(ring, static_cast<uint32_t>(sid), 4096) : 0;
+        if (sva == 0) {
+            usr::queue_exit(ring, 1u);
+            abi::sys_ring_enter(&ring, 0);
+            for (;;) {}
+        }
         volatile char* sbuf = reinterpret_cast<volatile char*>(sva);
         static constexpr char kInit[] = "ZERO-COPY-SHM!";
         for (size_t i = 0; i < sizeof(kInit); ++i) sbuf[i] = kInit[i];
@@ -797,13 +903,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             }
             bool ok = (n == 4 && rx[0] == 'P' && rx[1] == 'I' && rx[2] == 'N' && rx[3] == 'G' && rx_shm != 0);
             if (ok) {
-                const uintptr_t cva = sva + 4096;
-                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, rx_shm, cva, 4096, 0, 85)) == 0) {
+                if (const uintptr_t cva = usr::shm_map(ring, rx_shm, 4096)) {
                     volatile char* cbuf = reinterpret_cast<volatile char*>(cva);
                     ok = (cbuf[0] == 'Z' && cbuf[10] == 'S' && cbuf[12] == 'M');
                     static constexpr char kReplyShm[] = "PONG-SHM";
                     for (size_t i = 0; i < sizeof(kReplyShm); ++i) cbuf[i] = kReplyShm[i];
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, rx_shm, cva, 4096, 0, 86));
+                    usr::shm_unmap(ring, rx_shm);
                 } else {
                     ok = false;
                 }
@@ -840,7 +945,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         const bool duplex_ok = (n == 4 && rx[0] == 'P' && rx[1] == 'O' && rx[2] == 'N' && rx[3] == 'G');
         const bool shm_ok = (sbuf[0] == 'P' && sbuf[5] == 'S' && sbuf[7] == 'M');
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(s[0]), 0, 0, 0, 88));
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), sva, 4096, 0, 89));
+        usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         usr::queue_exit(ring, (rc == 0 && duplex_ok && shm_ok && hup_ok) ? 0u : 4u);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
@@ -1027,16 +1132,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         // 1. Multi-page (16 KiB / 4-page) SHM create, map, write across page 0 & page 3, unmap.
         bool shm4_ok = false;
         const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 16384, 0, 116));
-        const uintptr_t sva = client_shm_va();
-        if (sid > 0 &&
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(sid), sva, 16384, 0, 117)) == 0) {
+        const uintptr_t sva = sid > 0 ? usr::shm_map(ring, static_cast<uint32_t>(sid), 16384) : 0;
+        if (sva != 0) {
             auto* b = reinterpret_cast<volatile uint8_t*>(sva);
             b[0] = 0x11;
             b[4096] = 0x22;
             b[8192] = 0x33;
             b[16383] = 0x44;
             shm4_ok = (b[0] == 0x11 && b[4096] == 0x22 && b[8192] == 0x33 && b[16383] == 0x44);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), sva, 16384, 0, 118));
+            usr::shm_unmap(ring, static_cast<uint32_t>(sid));
         }
 
         // 2. Per-process namespace isolation via kFork + kUnshare + private kBind + private kUnmount whiteout.
@@ -1112,10 +1216,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     }
 
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, 0, 10));
-    const uintptr_t shm_va = client_shm_va();
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id), shm_va, 4096, 0, 11));
-
-    char* shm_buf = reinterpret_cast<char*>(shm_va);
+    char* shm_buf = shm_id > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), 4096)) : nullptr;
+    if (!shm_buf) {
+        usr::queue_exit(ring, 1u);
+        abi::sys_ring_enter(&ring, 0);
+        for (;;) {}
+    }
     size_t pos = 0;
     pos = usr::append_str(shm_buf, pos, "[user #");
     pos = usr::append_uint(shm_buf, pos, task_id);

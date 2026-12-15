@@ -65,14 +65,6 @@ void copy_line(char* dst, size_t dst_cap, size_t* out_len, const char* src, uint
     *out_len = n;
 }
 
-uintptr_t fs_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000100000ULL;
-#else
-    return 0x10100000U;
-#endif
-}
-
 constexpr int kBlkIoMaxRetries = 500;
 
 // Re-enter kSleep after the timer wakes us to consume its deadline.
@@ -148,9 +140,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::sys_ring_enter(&ring, 0);
         return;
     }
-    const uintptr_t shm_va = fs_shm_va();
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(shm_id), shm_va, 4096, 0, 11));
-    char* shm_buf = reinterpret_cast<char*>(shm_va);
+    char* shm_buf = reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), 4096));
+    if (!shm_buf) {
+        usr::queue_exit(ring, 1);
+        abi::sys_ring_enter(&ring, 0);
+        return;
+    }
 
     char motd[128];
     size_t motd_len = 0;

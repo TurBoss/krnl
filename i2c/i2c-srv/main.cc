@@ -12,14 +12,6 @@ namespace {
 
 using gpu::Vec;
 
-uintptr_t shm_cache_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000160000ULL;
-#else
-    return 0x10160000U;
-#endif
-}
-
 abi::IoRing* g_ring = nullptr;
 int32_t g_cons = -1;
 
@@ -495,8 +487,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::exit(ring, 1);
     }
 
-    usr::ShmCache shm{};
-    shm.init(shm_cache_va());
+    usr::ShmVaMap shm{};
     abi::IpcMsg msg{};
     for (;;) {
         // While requests wait behind a lease, poll so the lease can expire.

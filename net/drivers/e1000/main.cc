@@ -6,14 +6,6 @@
 
 namespace {
 
-uintptr_t drv_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000090000ULL;
-#else
-    return 0x10090000U;
-#endif
-}
-
 uint8_t parse_hex2(const char* s) {
     uint8_t v = 0;
     for (int i = 0; i < 2; ++i) {
@@ -43,7 +35,7 @@ size_t format_mac(char* dst, const uint8_t mac[6]) {
     return p;
 }
 
-uint32_t copy_reply_bytes(abi::IoRing& ring, usr::ShmCache& shm_cache,
+uint32_t copy_reply_bytes(abi::IoRing& ring, usr::ShmVaMap& shm_cache,
                           const abi::IpcMsg& msg, const void* src, size_t len,
                           uintptr_t* reply_addr, uint32_t* reply_len) {
     if (msg.shm_id != 0) {
@@ -145,8 +137,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     char mac_str[24]{};
     const size_t mac_len = format_mac(mac_str, nic->mac);
 
-    usr::ShmCache shm_cache{};
-    shm_cache.init(drv_shm_va());
+    usr::ShmVaMap shm_cache{};
     abi::IpcMsg msg{};
     uint8_t rx_copy[1536]{};
     bool has_reply = false;

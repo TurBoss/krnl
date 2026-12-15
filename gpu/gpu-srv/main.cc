@@ -15,68 +15,39 @@
 
 namespace {
 
-uintptr_t shm_va_base() {
-#if defined(__mips__)
-    return 0x0000001000200000ULL; // SGI IP32 has a 4 MiB user window.
-#elif __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001018000000ULL;
-#elif defined(__i386__)
-    return 0x18000000U;
-#else
-    return 0x10120000U;
-#endif
-}
-
 #if (__SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)) || defined(__i386__)
 constexpr size_t kFbShmMaxBytes = 65536u;
-constexpr uintptr_t kFbShmStride = 65536u;
 #else
 constexpr size_t kFbShmMaxBytes = 4096u;
-constexpr uintptr_t kFbShmStride = usr::kShmStride;
 #endif
 
-constexpr size_t kMaxMappedShm = abi::kMaxShmObjects + 1u;
-uintptr_t g_shm_va[kMaxMappedShm];
-uint32_t  g_shm_owner_pid[kMaxMappedShm];
+usr::ShmVaMap g_shm; // Mapping::owner = client pid
 
 bool shm_used_by_gem_bo(uint32_t shm_id);
 
 void unmap_client_shm_id(abi::IoRing& ring, uint32_t shm_id) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm || g_shm_va[shm_id] == 0) return;
-    if (shm_used_by_gem_bo(shm_id)) return;
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, shm_id, g_shm_va[shm_id], 0, 0, 201));
-    g_shm_va[shm_id] = 0;
-    g_shm_owner_pid[shm_id] = 0;
+    if (g_shm.find(shm_id) == 0 || shm_used_by_gem_bo(shm_id)) return;
+    g_shm.unmap(ring, shm_id);
 }
 
 void release_client_shms(abi::IoRing& ring, uint32_t pid) {
     if (pid == 0u) return;
-    for (uint32_t id = 1u; id < kMaxMappedShm; ++id) {
-        if (g_shm_va[id] != 0 && g_shm_owner_pid[id] == pid) {
-            unmap_client_shm_id(ring, id);
-        }
+    for (size_t i = g_shm.size(); i-- > 0;) {
+        if (g_shm[i].val.owner == pid) unmap_client_shm_id(ring, g_shm[i].id);
     }
 }
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t client_pid = 0u) {
-    if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
-    if (g_shm_va[shm_id] != 0 && client_pid != 0u &&
-        g_shm_owner_pid[shm_id] != 0u && g_shm_owner_pid[shm_id] != client_pid &&
-        !shm_used_by_gem_bo(shm_id)) {
+    const usr::ShmVaMap::Mapping* e = g_shm.entry(shm_id);
+    if (e && client_pid != 0u && e->owner != 0u && e->owner != client_pid && !shm_used_by_gem_bo(shm_id)) {
         // Stale mapping from an exited client whose shm_id was recycled by the kernel.
         unmap_client_shm_id(ring, shm_id);
     }
-    if (g_shm_va[shm_id] == 0) {
-        const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * kFbShmStride;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, kFbShmMaxBytes, 0, 200)) != 0) {
-            return nullptr;
-        }
-        g_shm_va[shm_id] = va;
-        g_shm_owner_pid[shm_id] = client_pid;
-    } else if (g_shm_owner_pid[shm_id] == 0u && client_pid != 0u) {
-        g_shm_owner_pid[shm_id] = client_pid;
-    }
-    return reinterpret_cast<char*>(g_shm_va[shm_id]);
+    char* va = g_shm.map(ring, shm_id, kFbShmMaxBytes);
+    if (!va) return nullptr;
+    usr::ShmVaMap::Mapping* m = g_shm.entry(shm_id);
+    if (m->owner == 0u) m->owner = client_pid;
+    return va;
 }
 
 bool starts_with(const char* s, size_t len, const char* pre) {
@@ -210,7 +181,7 @@ struct DrmClientCtx {
     uint32_t     slot_idx = 0u;
     uint32_t     client_pid = 0u;
     uint16_t     client_uid = 0u;
-    uint64_t     allowed_shm_mask = 0u;
+    gpu::Vec<uint32_t> allowed_shms; // sorted SHM ids this client presented or received
     uint32_t     bound_shader[2]{0u, 0u};
     uint32_t     zbuf_handle = 0u, state_flags = 0u;
     uint32_t     sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
@@ -280,8 +251,26 @@ bool bo_accessible(const GemBo& bo, uint32_t pid) {
     return bo.owner_pid != 0u && bo.owner_pid == pid;
 }
 
+size_t shm_lower(const gpu::Vec<uint32_t>& v, uint32_t id) {
+    size_t lo = 0, hi = v.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        if (v[mid] < id) lo = mid + 1u; else hi = mid;
+    }
+    return lo;
+}
+
 bool client_can_use_shm(const DrmClientCtx& cctx, uint32_t shm_id) {
-    return shm_id > 0u && shm_id < kMaxMappedShm && ((cctx.allowed_shm_mask & (1ULL << shm_id)) != 0u);
+    const size_t i = shm_lower(cctx.allowed_shms, shm_id);
+    return shm_id > 0u && i < cctx.allowed_shms.size() && cctx.allowed_shms[i] == shm_id;
+}
+
+void allow_client_shm(DrmClientCtx& cctx, uint32_t shm_id) {
+    if (shm_id == 0u || client_can_use_shm(cctx, shm_id) || !cctx.allowed_shms.push(shm_id)) return;
+    for (size_t i = cctx.allowed_shms.size() - 1u; i > 0 && cctx.allowed_shms[i - 1u] > shm_id; --i) {
+        cctx.allowed_shms[i] = cctx.allowed_shms[i - 1u];
+        cctx.allowed_shms[i - 1u] = shm_id;
+    }
 }
 
 uint32_t ns_shader_id(const DrmClientCtx& cctx, uint32_t client_sid) {
@@ -1400,17 +1389,10 @@ bool vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off) {
 bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va) {
     if (g_tex_slab_va == 0) {
         uint64_t sva = 0;
-        // A kernel-placed slab can start just past the first client's SHM and cover
-        // the remaining slots: prefer the range above the whole client window.
-        const uintptr_t base = shm_va_base() + kMaxMappedShm * kFbShmStride;
-        int32_t rc = abi::kErrNoMem;
-        const uintptr_t tries[2] = {base, 0u};
-        for (uintptr_t want : tries) {
-            abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, want, static_cast<uint32_t>(kTexSlabBytes),
-                                        abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 202);
-            mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
-            if ((rc = usr::ring_call(ring, mp)) == 0 && sva != 0) break;
-        }
+        abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(kTexSlabBytes),
+                                    abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 202);
+        mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
+        const int32_t rc = usr::ring_call(ring, mp);
         if (rc != 0 || sva == 0 || !g_slab_heap.init(sva, kTexSlabBytes)) return false;
         g_tex_slab_va = static_cast<uintptr_t>(sva);
     }
@@ -1542,9 +1524,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         for (size_t i = 0; i < 4096u; ++i) va[i] = 0;
         bo.flags |= abi::kGemFlagShm;
         bo.shm_id = static_cast<uint32_t>(sid);
-        if (bo.shm_id > 0u && bo.shm_id < kMaxMappedShm) {
-            cctx.allowed_shm_mask |= (1ULL << bo.shm_id);
-        }
+        allow_client_shm(cctx, bo.shm_id);
         bo.pixels = reinterpret_cast<volatile uint32_t*>(va);
     }
     bo.handle = g_next_gem_handle++;
@@ -2089,9 +2069,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!cctx) {
                     reply_code = abi::kErrNoMem;
                 } else {
-                    if (msg.shm_id != 0u && msg.shm_id < kMaxMappedShm) {
-                        cctx->allowed_shm_mask |= (1ULL << msg.shm_id);
-                    }
+                    allow_client_shm(*cctx, msg.shm_id);
                     const size_t n = (sizeof(cctx->last_resp) < msg.len) ? sizeof(cctx->last_resp) : msg.len;
                     const auto* src = reinterpret_cast<const uint8_t*>(&cctx->last_resp);
                     for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(src[i]);
@@ -2239,9 +2217,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!cctx) {
                     reply_code = abi::kErrNoMem;
                 } else {
-                    if (msg.shm_id != 0u && msg.shm_id < kMaxMappedShm) {
-                        cctx->allowed_shm_mask |= (1ULL << msg.shm_id);
-                    }
+                    allow_client_shm(*cctx, msg.shm_id);
                     handle_drm_req(ring, dev, *cctx, buf, msg.len);
                     reply_code = (cctx->last_resp.status == 0) ? static_cast<int32_t>(msg.len) : cctx->last_resp.status;
                 }

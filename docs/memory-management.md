@@ -75,12 +75,40 @@ ids stay dense and small. Each object stores its first page inline and pages
 Page lookups take `g_shm_lock` per page (`shm_page_pa()`) instead of copying
 a fixed-size page list to the stack.
 
-ABI: SHM ids are still small dense integers. No user-visible structure
-changed. However, several servers (`blk-srv`, `fat-srv`, `hfs-srv`,
-`iso9660-srv`, `nfs-srv`, `p9-srv`, `gpu-srv`) and `usr::ShmCache` index
-fixed 64-entry (hfs: 128) tables by id and place each mapping at
-`base + id * stride`. Clients still get any number of objects, but such a
-server cannot map an id beyond its table. See "Open decisions".
+ABI: SHM ids are still small dense integers, but no process indexes a table
+by id or derives a VA from it any more.
+
+### Kernel-placed SHM mappings
+
+`kShmMap` with `addr == 0` lets the kernel choose the VA: the same
+`find_free_va_range()` first fit from `mmap_base` up to the stack guard as
+`kMap`. Like `kMap`, the VA is written as a `uint64_t` to `aux[0]` (if
+non-zero), so 64-bit VAs are never truncated by the `int32_t` result.
+`op_flags = kMapGuard` keeps one unmapped page after the mapping
+(`ShmRef::guard`); the free-range search and explicit-address checks treat it
+as occupied. An explicit `addr` keeps working. Mapping an already mapped id
+again with `addr == 0` (or its current VA) returns the existing VA.
+
+User space (`user/common/shm_map.h`, included by `ring_client.h`):
+
+- `usr::shm_map()` / `usr::shm_unmap()`: map at a kernel-chosen VA, release.
+- `usr::IdMap<T>`: sorted, growable id -> T map. Storage comes directly from
+  `kMap`, so it needs no heap and no static constructor.
+- `usr::ShmVaMap`: persistent id -> VA cache on top of `IdMap` (servers and
+  drivers that keep client objects mapped: `blk-srv`, `gpu-srv`, `net-srv`,
+  `hid-srv`, `snd-srv`, `init`, `devmgr`, NIC/HID/GPU/I2C/hwmon drivers).
+  `gpu-srv` tags entries with the client pid and drops them on client exit;
+  per-client allowed SHM ids are a sorted `gpu::Vec` instead of a 64-bit mask.
+- `usr::ClientShmWindow` / `usr::map_client_shm<Bytes>()`: one live client
+  mapping, swapped when another id arrives (fat, hfs, iso9660, p9, nfs,
+  ext2, fs, tmpfs, cons, wm). `net-srv` uses it on the 4 MiB windows of mips64
+  and ppc instead of the persistent cache.
+
+`abi::kMaxShmObjects`, `usr::kShmStride`, `usr::kClientShmVa` and every
+per-server SHM base address are gone. Fixed VAs remain only for non-SHM
+mappings: `kDmaAlloc` buffers and MMIO windows in drivers. On the 4 MiB
+windows some of them lie above `mmap_base`, so they must be set up at driver
+start, before kernel-chosen mappings can grow into them.
 
 ## Page faults and demand-zero memory
 
@@ -123,7 +151,8 @@ of memory surfaces at the first touch (the task is killed), not as
 | page probing in the free-range search | `va_range_conflict()` | O(request pages) per successful lazy placement |
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |
 | contiguous metadata arrays | `Vec`, `PageArray` | large VMA lists or owned lists need physically contiguous pages |
-| server SHM tables indexed by id | see above | servers cannot map ids above 63 (hfs: 127) |
+| SHM mapping lookups during the free-range search | `VmMap::shm_overlap()` | linear in mapped SHM objects per step |
+| persistent server SHM caches | `usr::ShmVaMap` users | a cached client object stays pinned until the server exits (gpu-srv: until the client exits) |
 | `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
 | libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
 
@@ -147,9 +176,12 @@ of memory surfaces at the first touch (the task is killed), not as
    for contiguous requests once DMA and metadata pressure grows. Kernel
    metadata arrays should not need physically contiguous memory: a
    page-vector or a small slab for `Vma`/`ShmObject`-sized records.
-6. **Server SHM windows**: let `kShmMap` place a mapping (`addr == 0` ->
-   kernel picks the VA with the same first fit and returns it), and replace
-   the per-server id-indexed tables and VA strides with dynamic id-to-VA maps.
+6. **SHM mappings in the VA index**: keep mapped SHM ranges sorted by VA (or
+   as a VMA kind), so the free-range search skips them by bisection instead
+   of a linear scan over the process's SHM references.
+7. **Server cache eviction**: release cached client SHM mappings when the
+   client closes or exits (as gpu-srv does by pid), so long-running servers
+   do not pin every object a client ever passed.
 
 ## Tests
 
@@ -159,7 +191,10 @@ of memory surfaces at the first touch (the task is killed), not as
   maps up to 256 concurrent guarded mappings, then frees every other one and
   requires the holes to be refilled in address order. It also covers a hole
   punch (VMA split), partial protect, fixed-address refill and remap growth,
-  80 live SHM objects plus a 32-page object, and 16 spawn/exit plus
+  80 live SHM objects at explicit VAs plus a 32-page object, 256
+  (sparc64: 208) SHM objects at kernel-chosen VAs (every 8th guarded) with
+  ids above 200, verified through tmpfs-srv's client window and a forked
+  child's own kernel-chosen mappings, and 16 spawn/exit plus
   fork/exit cycles. Free pages are compared after a warm-up round (at most
   64 pages of drift allowed).
 - libctest: 64 rounds of a 512 KiB demand-zero private `mmap` (same VA every

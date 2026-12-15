@@ -6,17 +6,6 @@
 
 namespace {
 
-uintptr_t init_shm_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000090000ULL;
-#elif defined(__powerpc__)
-    // mac99 has a 4 MiB user window starting at 0x10000000.
-    return 0x10090000U;
-#else
-    return 0x18000000U;
-#endif
-}
-
 constexpr int kMaxRingRetries = 2000;
 constexpr uint32_t kMaxCrashRestarts = 5;
 
@@ -276,8 +265,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uint32_t read_count = 0;
     abi::IpcMsg msg{};
     char reply_buf[192];
-    usr::ShmCache shm_cache{};
-    shm_cache.init(init_shm_va());
+    usr::ShmVaMap shm_cache{};
     bool has_reply = false;
     uint32_t reply_req_id = 0;
     uint32_t reply_status = 0;
