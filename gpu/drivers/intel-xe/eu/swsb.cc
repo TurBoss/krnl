@@ -17,8 +17,8 @@ constexpr int kNoJp = -0x7fffffff - 1;
 constexpr uint8_t kRdSrc = 1, kRdDst = 2;
 constexpr uint32_t kMaxDist = 10; // in-order dependencies further back are complete
 
-// ordered_unit(): in-order instructions advance the RegDist counter; SYNC, DO and unordered ones do not.
-uint32_t ordered_unit(const Inst& i) { return i.op == Op::kSync || i.op == Op::kDo || is_unordered(i) ? 0 : 1; }
+// ordered_unit(): in-order instructions advance the RegDist counter; SYNC, pseudo and unordered ones do not.
+uint32_t ordered_unit(const Inst& i) { return i.op == Op::kSync || is_pseudo(i.op) || is_unordered(i) ? 0 : 1; }
 
 struct Dep {
     uint8_t ordered = 0;   // kRd* mode of an in-order dependency
@@ -143,7 +143,9 @@ bool writes_acc(const Inst& i) {
     return i.acc_wr || i.op == Op::kMach || i.op == Op::kAddc || i.op == Op::kSubb ||
            (i.dst.file == File::kArf && i.dst.nr == kArfAcc);
 }
-bool reads_addr(const Inst& i) { return i.src[0].indirect; }
+bool reads_addr(const Inst& i) {
+    return i.dst.indirect || i.src[0].indirect || i.src[1].indirect || i.desc_reg || i.ex_desc_reg;
+}
 bool writes_addr(const Inst& i) { return i.dst.file == File::kArf && i.dst.nr == kArfAddr; }
 
 template <class F> void for_src_grfs(const Inst& i, F f) {
@@ -183,7 +185,8 @@ uint32_t new_block(Vec<CfgBlock>& bl) {
 
 } // namespace
 
-// brw_cfg.cpp cfg_t::cfg_t() including the physical edges; blocks are created in program order.
+// brw_cfg.cpp cfg_t::cfg_t() including the physical edges; blocks are created in program order. HALT and label branches
+// split blocks at every place control can arrive and get edges to all of them.
 const char* build_cfg(const Vec<Inst>& p, Vec<CfgBlock>& bl, Vec<CfgEdge>& edges, Vec<uint32_t>& block_of) {
     constexpr uint32_t kNone = ~0u;
     struct Frame {
@@ -199,11 +202,38 @@ const char* build_cfg(const Vec<Inst>& p, Vec<CfgBlock>& bl, Vec<CfgEdge>& edges
         bl[cur].start = ip;
     };
     auto add = [&](uint32_t from, uint32_t to) { ok &= edges.push(CfgEdge{from, to}); };
+    uint32_t last_halt = kNone;
+    bool jumps = false;
+    for (uint32_t ip = 0; ip < p.size(); ++ip) {
+        if (p[ip].op == Op::kHalt) last_halt = ip;
+        jumps |= p[ip].op == Op::kHalt || is_jump(p[ip].op);
+    }
+    Vec<uint32_t> branches;  // blocks ending in HALT or a label branch
+    Vec<uint32_t> joins;     // blocks starting at ELSE, ENDIF, WHILE, a label or after a CALL or the last HALT
+    auto split = [&](uint32_t ip) {
+        if (ip != bl[cur].start) {
+            const uint32_t next = new_block(bl);
+            add(cur, next);
+            set_next(next, ip);
+        }
+        ok &= joins.push(cur);
+    };
     // The block after a loop is created when the loop closes so that numbering follows program order.
     Vec<uint32_t> while_preds;
     for (uint32_t ip = 0; ip < p.size() && ok; ++ip) {
+        const Op op = p[ip].op;
+        if (jumps && (op == Op::kElse || op == Op::kEndif || op == Op::kWhile || op == Op::kLabel ||
+                      (ip && (ip - 1 == last_halt || p[ip - 1].op == Op::kCall || p[ip - 1].op == Op::kCalla))))
+            split(ip);
         const bool empty = ip == bl[cur].start;
-        switch (p[ip].op) {
+        if (op == Op::kHalt || (is_jump(op) && op != Op::kJoin)) {
+            ok &= branches.push(cur);
+            const uint32_t next = new_block(bl);
+            add(cur, next);
+            set_next(next, ip + 1);
+            continue;
+        }
+        switch (op) {
         case Op::kIf: {
             ok &= if_stk.push({cur_if, cur_else, 0});
             cur_if = cur, cur_else = kNone;
@@ -293,7 +323,11 @@ const char* build_cfg(const Vec<Inst>& p, Vec<CfgBlock>& bl, Vec<CfgEdge>& edges
     if (!ok || bl.failed()) return "out of memory";
     if (!if_stk.empty() || !do_stk.empty()) return "unterminated IF or DO";
     bl[cur].end = static_cast<uint32_t>(p.size()) - 1;
-    if (!block_of.resize(p.size())) return "out of memory";
+    // A branch reaches any later or earlier join: precise targets would only shorten waits.
+    for (const uint32_t b : branches)
+        for (const uint32_t j : joins)
+            if (j > b || p[bl[b].end].op != Op::kHalt) add(b, j);
+    if (!ok || !block_of.resize(p.size())) return "out of memory";
     for (uint32_t b = 0; b < bl.size(); ++b) {
         if (bl[b].end + 1 <= bl[b].start) return "empty basic block (program ends in flow control)";
         for (uint32_t ip = bl[b].start; ip <= bl[b].end; ++ip) block_of[ip] = b;

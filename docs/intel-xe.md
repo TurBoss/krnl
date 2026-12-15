@@ -287,11 +287,28 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
   runs in software.
 
-### Gen12 EU encoder and SWSB (`eu/encode.cc`, `eu/swsb.cc`)
+### EU instruction set and SWSB (`eu/gen.cc`, `eu/encode.cc`, `eu/flow.cc`, `eu/swsb.cc`)
 
-- 128-bit Gen12 instructions in the Mesa `brw_inst.h` gfx12 layout: 1-, 2- and 3-source forms, SEND with
-  split descriptors, and structured flow (`IF/ELSE/ENDIF/DO/WHILE/BREAK/CONT`) with JIP/UIP patching as in
-  `brw_eu_emit.c`.
+- **Generation table (`gen.cc`):** `struct Gen` describes one hardware generation as data: field positions,
+  opcode numbers and instruction forms, type codes, GRF size and count, branch units, scoreboard and flow
+  model. Rows exist for Gfx4 to Gfx12.5 and Xe2; a newer generation lists only what differs from its parent.
+- **Codec (`encode.cc`):** one description of each instruction form both encodes and decodes, so
+  `decode(encode(i))` checks every field in both directions. It covers all opcodes of the generation, the
+  B..UQ, HF, F, DF, V, UV and VF operand types, regions, align16, indirect addressing including `VxH`, flags and
+  predication, accumulator and channel group controls, SIMD1 to SIMD32, 3-source align1 and align16, DPAS,
+  BFN, SEND and SENDS with immediate or a0 descriptors, and SYNC.
+- **Flow control (`flow.cc`):** `assemble()` resolves structured blocks, HALT, and label branches (JMPI, BRD,
+  BRC, CALL, GOTO, JOIN) to the targets and units of the generation. CALLA takes an absolute address.
+- **Scoreboard CFG:** HALT and label branches get edges to every place control can arrive, which is
+  conservative. `lower_scoreboard()` models the single in-order pipe of Gfx12.0.
+- **Verified against Mesa** (host, `tmp/eu-isa/isa_test`): 4000 random instructions for every opcode of Gfx9,
+  Gfx11, Gfx12, Gfx12.5 and Xe2 compared bit for bit with Mesa 27's `gen_encode`, plus the round trip
+  (1240000 checks). Deliberate exceptions, all masked in the test and commented there:
+  - CALL, CALLA and RET before Gfx12 follow the operand rules of Intel's IGA assembler, not Mesa, which
+    never emits them;
+  - the Gfx12.5 long pipe annotation uses 0x50 as in Mesa 21.3.9. Mesa 27 writes 0x20, which its own decoder
+    does not read back.
+- The Gfx4 to Gfx8 rows have not been compared with a reference encoder yet.
 - **SWSB:** a port of Mesa's `brw_fs_scoreboard.cpp` for the single in-order pipe of Gfx12.0:
   - RegDist for in-order dependencies;
   - round-robin SBIDs for SEND and MATH;
