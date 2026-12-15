@@ -369,6 +369,54 @@ void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32
     }
 }
 
+// Level of detail of explicit cube gradients: with m the major axis and s, t the others, a face coordinate s / m has the
+// derivative (ds - s / m * dm) / m, and a face is size texels wide over [-1, 1].
+Opnd Isel::cube_lod(const Opnd p[3], const Opnd g[2][3], Opnd size) {
+    auto f = [&](Op op, Opnd a, Opnd b = {}, Opnd c = {}) {
+        const Opnd r = vtmp(Type::kF);
+        emit(op, r, a, b, c);
+        return r;
+    };
+    auto max = [&](Opnd a, Opnd b) {
+        const Opnd r = f(Op::kSel, a, b);
+        code.back().i.cmod = kCmGe;
+        return r;
+    };
+    Opnd v[3][3], a[3]; // coordinates and both gradients in registers
+    for (uint32_t k = 0; k < 3; ++k)
+        for (uint32_t c = 0; c < 3; ++c) v[k][c] = f(Op::kMov, k ? g[k - 1][c] : p[c]);
+    for (uint32_t c = 0; c < 3; ++c) a[c] = v[0][c], a[c].r.abs = true;
+    auto choose = [&](Opnd t, Opnd e) {
+        const Opnd r = f(Op::kSel, t, e);
+        code.back().i.pred = kPredNormal;
+        return r;
+    };
+    // (s, t, m) is (x, y, z) for the z axis, (x, z, y) for y and (y, z, x) for x
+    const Opnd nz = max(a[0], a[1]), ny = max(a[0], a[2]);
+    Opnd q[3][3];
+    cmp(kCmGe, a[1], ny);
+    for (uint32_t k = 0; k < 3; ++k) q[k][0] = choose(v[k][0], v[k][1]), q[k][2] = choose(v[k][1], v[k][0]);
+    cmp(kCmGe, a[2], nz);
+    for (uint32_t k = 0; k < 3; ++k) {
+        q[k][0] = choose(v[k][0], q[k][0]), q[k][1] = choose(v[k][1], v[k][2]), q[k][2] = choose(v[k][2], q[k][2]);
+    }
+    const Opnd rm = vtmp(Type::kF);
+    math(kMathInv, rm, q[0][2]);
+    Opnd s[2] = {f(Op::kMul, q[0][0], rm), f(Op::kMul, q[0][1], rm)}, len[2];
+    for (uint32_t k = 0; k < 2; ++k) {
+        Opnd d[2];
+        for (uint32_t c = 0; c < 2; ++c) {
+            Opnd n = s[c];
+            n.r.neg = true;
+            d[c] = f(Op::kMul, f(Op::kMad, q[k + 1][c], n, q[k + 1][2]), rm);
+        }
+        len[k] = f(Op::kMad, f(Op::kMul, d[0], d[0]), d[1], d[1]);
+    }
+    const Opnd w = f(Op::kMov, typed(size, Type::kD)), l = vtmp(Type::kF);
+    math(kMathLog, l, f(Op::kMul, f(Op::kMul, w, w), max(len[0], len[1])));
+    return f(Op::kAdd, f(Op::kMul, l, imm(0x3f000000u, Type::kF)), imm(0xbf800000u, Type::kF));
+}
+
 void Isel::tex(const S::Inst& x) {
     const bool fs = m.stage == S::Stage::kFragment;
     if (x.unit >= kMaxTexUnits) return fail("texture unit beyond 15");
@@ -378,8 +426,7 @@ void Isel::tex(const S::Inst& x) {
     SamplerMsg sm;
     sm.bti = static_cast<uint8_t>(kBtTex + x.unit), sm.sampler = x.unit;
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs;
-    if (txs && x.target == S::TexTarget::kCubeArray) return fail("TXS on cube arrays");
-    if (op == S::Op::kTxd && sh.shadow) return fail("TXD with depth compare");
+    const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray || x.target == S::TexTarget::kShadowCube;
 
     Opnd coord[4], ref;
     const Type ct = txf ? Type::kD : Type::kF;
@@ -401,13 +448,14 @@ void Isel::tex(const S::Inst& x) {
             ref = t;
         }
     }
-    if (x.target == S::TexTarget::kRect && !txf && !txs) {
-        // unnormalized coordinates: divide by the level 0 size
+    Opnd size[4]; // of level 0
+    if ((x.target == S::TexTarget::kRect && !txf && !txs) || (cube && op == S::Op::kTxd)) {
         Vec<Opnd> lod;
-        Opnd size[4];
         lod.push(imm(0, Type::kUD));
         sm.op = Sample::kResinfo;
-        sample(sm, lod, size, 3, false);
+        sample(sm, lod, size, cube ? 1 : 3, false);
+    }
+    if (x.target == S::TexTarget::kRect && !txf && !txs) { // unnormalized coordinates
         for (uint32_t c = 0; c < 2; ++c) {
             const Opnd sz = vtmp(Type::kF), r = vtmp(Type::kF), t = vtmp(Type::kF);
             emit(Op::kMov, sz, typed(size[c], Type::kD));
@@ -429,8 +477,17 @@ void Isel::tex(const S::Inst& x) {
         put(sh.coords >= 2 ? coord[1] : imm(0, Type::kD));
         put(fetch(x.src[1], 0, Type::kD, false));
         for (uint32_t c = 2; c < sh.coords; ++c) put(coord[c]);
+    } else if (op == S::Op::kTxd && cube) { // the sampler has no cube gradients (brw_nir.c lower_txd_cb)
+        sm.op = sh.shadow ? Sample::kLodCompare : Sample::kLod;
+        Opnd g[2][3];
+        for (uint32_t k = 0; k < 2; ++k)
+            for (uint32_t c = 0; c < 3; ++c) g[k][c] = fetch(x.src[1 + k], c, Type::kF, true);
+        if (sh.shadow) put(ref);
+        put(cube_lod(coord, g, size[0]));
+        for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (op == S::Op::kTxd) {
-        sm.op = Sample::kDerivs;
+        sm.op = sh.shadow ? Sample::kDerivCompare : Sample::kDerivs;
+        if (sh.shadow) put(ref);
         for (uint32_t c = 0; c < sh.coords; ++c) {
             put(coord[c]);
             if (c < sh.grads) put(fetch(x.src[1], c, Type::kF, true)), put(fetch(x.src[2], c, Type::kF, true));

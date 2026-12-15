@@ -355,7 +355,9 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **SIMD16 FS:** built beside SIMD8 when it needs no spilling. Both kernels share push constants, setup data and
   bindings; the hardware picks one per thread. The SIMD16 kernel is KSP 2 in `3DSTATE_PS` with its own dispatch
   start register. Integer division and gradient samples run as two SIMD8 halves. `CgOptions::simd16` turns it off.
-- **Samplers:** messages for every IR target.
+- **Samplers:** messages for every IR target. Gradients on cube maps become an explicit level of detail in the
+  shader, as Mesa does on every generation; other gradients use `sample_d` and `sample_d_c`. `resinfo` counts
+  whole cubes for cube arrays, as the surface's Depth field does.
 - **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
 - **RET** inside flow control masks lanes off through BREAK and guard IFs.
 - **Register allocation** (`ra.cc`): liveness per GRF on Mesa's CFG (including physical edges) and
@@ -370,7 +372,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   only; a partial write reads the register first. Register pressure never rejects a shader; a thread payload that
   fills the register file drops push constants.
 - **Test:** `tmp/xe-cg-test` runs compiled programs on a host EU simulator (`eusim.h`) and compares them
-  with the IR interpreter (69146 checks), with Mesa's validator on every program and the hazard model on those
+  with the IR interpreter (70756 checks), with Mesa's validator on every program and the hazard model on those
   without loops. Fragment programs run at both widths. All programs run again with 6, 8, 12 and 20 registers
   for values.
 - **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch.
