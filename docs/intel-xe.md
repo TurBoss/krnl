@@ -397,6 +397,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   writes are dropped; elements never written are undefined.
 - **Raster state:** logic op, line and polygon stipple, flat and two-sided colours (front and back colours
   take adjacent VUE slots, `INPUTATTR_FACING`) and smooth lines are 3D state, not shader variants.
+- **Edge flags** (`kPipeSetEdgeFlags`): vertex buffer 30 and a last vertex element with `EdgeFlagEnable`.
+  The vertex fetcher consumes the flag, so shaders do not change.
 - **PipeCaps:**
   - Level `kSm4`.
   - Features: hardware vertex processing, flow control, VS textures, integers, NPOT, 3D/cube/array

@@ -157,6 +157,11 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         s.vb[i].addr = pool_va(d, v.mem), s.vb[i].size = v.mem.size > 0xffffffffu ? 0xffffffffu : uint32_t(v.mem.size);
         s.vb[i].stride = v.stride, s.vb[i].divisor = v.divisor;
     }
+    if (st.edge.on) {
+        const uint64_t n = st.edge.mem.size;
+        s.edge.addr = pool_va(d, st.edge.mem), s.edge.size = n > 0xffffffffu ? 0xffffffffu : uint32_t(n);
+        s.edge.stride = st.edge.stride, s.edge_flags = true;
+    }
     for (uint32_t i = 0; i < st.nattrib; ++i) {
         const P::Attrib& a = st.attrib[i];
         if (a.location >= P::kMaxAttribs) continue;

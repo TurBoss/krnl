@@ -102,6 +102,8 @@ struct DrawSetup {
     HwElem elem[gpu::pipe::kMaxAttribs];  // by VS input location
     bool elem_valid[gpu::pipe::kMaxAttribs] = {};
     uint32_t elem_const[gpu::pipe::kMaxAttribs][4] = {}; // locations without a bound attribute
+    HwVb edge;                            // polygon edge flag bytes
+    bool edge_flags = false;
     uint64_t ib_addr = 0;
     uint32_t ib_size = 0, ib_bytes = 0;
     bool ib_restart = false;

@@ -21,7 +21,9 @@ constexpr uint32_t kMocs = 10;
 // DG1 (Mesa intel_device_info.c): 546 VS threads, 768 KB URB in 8 L3 banks, 32 KB push constants
 constexpr uint32_t kVsThreads = 546, kPsThreadsPerPsd = 63, kUrbKb = 768, kL3Banks = 8, kPushKb = 32;
 constexpr uint32_t kVsUrbMin = 64, kVsUrbMax = 3576;
+constexpr uint32_t kEdgeVb = 30;       // vertex buffer slot of the polygon edge flags
 constexpr uint32_t kConstVb = 31;       // vertex buffer slot of constant attributes and the SGVS element
+static_assert(P::kMaxVertexBuffers <= kEdgeVb);
 constexpr uint32_t kSlotBytes = 16;     // constant attribute bytes per location
 constexpr float kHwMaxLod = 14.0f;
 
@@ -485,12 +487,13 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     uint32_t nel = nattr + (sgvs ? 1 : 0);
     const bool dummy = nel == 0;
     if (dummy) nel = 1;
+    if (s.edge_flags) ++nel;
 
     // vertex buffers referenced by the elements
     uint32_t used = 0;
     for (const eu::VsAttr& a : vs.vs_attrs)
         if (a.index < P::kMaxAttribs && s.elem_valid[a.index]) used |= 1u << s.elem[a.index].vb;
-    const uint32_t nvb = static_cast<uint32_t>(__builtin_popcount(used)) + 1;
+    const uint32_t nvb = static_cast<uint32_t>(__builtin_popcount(used)) + 1 + (s.edge_flags ? 1 : 0);
     T3DSTATE_VERTEX_BUFFERS vbs;
     vbs.DWordLength = 4 * nvb + 1 - T3DSTATE_VERTEX_BUFFERS::kBias;
     put_cmd(b, vbs);
@@ -501,6 +504,12 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
         v.BufferPitch = s.vb[i].stride, v.BufferStartingAddress = s.vb[i].addr, v.BufferSize = s.vb[i].size;
         v.NullVertexBuffer = !s.vb[i].addr && !s.vb[i].local;
         if (uint32_t* x = put_cmd(b, v); x && s.vb[i].local) b.reloc_cmd(x + 1);
+    }
+    if (s.edge_flags) {
+        VERTEX_BUFFER_STATE v;
+        v.VertexBufferIndex = kEdgeVb, v.AddressModifyEnable = true, v.MOCS = kMocs, v.L3BypassDisable = true;
+        v.BufferPitch = s.edge.stride, v.BufferStartingAddress = s.edge.addr, v.BufferSize = s.edge.size;
+        put_cmd(b, v);
     }
     VERTEX_BUFFER_STATE cv;
     cv.VertexBufferIndex = kConstVb, cv.AddressModifyEnable = true, cv.MOCS = kMocs, cv.L3BypassDisable = true;
@@ -535,6 +544,12 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
         e.SourceElementFormat = dummy ? 0 : 135; // R32G32B32A32_FLOAT / R32G32_UINT, nothing is read
         e.Component0Control = e.Component1Control = e.Component2Control = k0;
         e.Component3Control = dummy ? k1f : k0;
+        put_cmd(b, e);
+    }
+    if (s.edge_flags) { // has to be the last element
+        VERTEX_ELEMENT_STATE e;
+        e.Valid = true, e.EdgeFlagEnable = true, e.VertexBufferIndex = kEdgeVb, e.SourceElementFormat = 323; // R8_UINT
+        e.Component0Control = kSrc, e.Component1Control = e.Component2Control = e.Component3Control = k0;
         put_cmd(b, e);
     }
     for (uint32_t i = 0; i < nel; ++i) {
