@@ -329,6 +329,20 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - Mesa's 23 scoreboard test cases.
   - An independent hazard model checks 3000 random programs.
 
+### Messages (`eu/msg.cc`)
+
+- One builder per shared function message returns the SFID and both descriptors, or the reason a generation has
+  no such message: sampler (all message types, SIMD8/16, 16-bit payloads, header fields and the parameter
+  order), HDC untyped, typed, byte, dword and OWORD block, A64, integer and float atomics, fences, render
+  target read and write (dual source, replicated, per sample, coarse, slot groups), URB, pixel interpolator,
+  gateway and barrier, thread end, and LSC load, store, atomic, 2D block and fence.
+- SLM is the HDC with binding table index 254, scratch is index 253 with the per-thread offset in the header.
+- **Verified:** `msg_old_test` compares Gfx7.5 to Gfx12 with Mesa 21.3.9 (18834 checks), `msg_test` compares
+  Gfx9 to Xe2 with Mesa 27 (536688 checks).
+- Not built because the references leave them open: gather4 with per-pixel offsets on Xe2 (a packed parameter),
+  float add atomics through the HDC, URB messages before Gfx8 and sampler messages before Gfx7.
+- The descriptors are verified; only the messages the shader compiler emits have run on hardware.
+
 ### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
 
 - Compiles `gpu::shader::Module` (VS and FS) to SIMD8 Gen12 code. Hardware ABI details follow Mesa 21.3.9
