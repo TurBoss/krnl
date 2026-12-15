@@ -455,6 +455,7 @@ void fb_color_write() {
 void fb_apply_coords() {
     GlContext& g = ctx();
     const int32_t fb_w = static_cast<int32_t>(active_fb_width(g)), fb_h = static_cast<int32_t>(active_fb_height(g));
+    g.coord_w = static_cast<uint32_t>(fb_w), g.coord_h = static_cast<uint32_t>(fb_h);
     g.vp.y = static_cast<float>(fb_h) - (g.vp_gl_y + g.vp.height);
     int64_t x0 = g.sc_gl[0], x1 = int64_t{g.sc_gl[0]} + g.sc_gl[2];
     int64_t y0 = fb_h - (int64_t{g.sc_gl[1]} + g.sc_gl[3]), y1 = int64_t{fb_h} - g.sc_gl[1];
@@ -469,12 +470,11 @@ void fb_apply_coords() {
 void fb_update() {
     GlContext& g = ctx();
     flush_tris();
-    const uint32_t w0 = active_fb_width(g), h0 = active_fb_height(g);
     if (GlFbo* f = find_fbo(g, g.bound_fbo)) fb_view(g, *f, true, g.dfb);
     else g.dfb = {};
     if (GlFbo* f = find_fbo(g, g.read_fbo)) fb_view(g, *f, false, g.rfb);
     else g.rfb = {};
-    if (active_fb_width(g) != w0 || active_fb_height(g) != h0) fb_apply_coords();
+    if (active_fb_width(g) != g.coord_w || active_fb_height(g) != g.coord_h) fb_apply_coords();
     g.state_dirty = g.stencil_dirty = true;
     fb_color_write();
 }

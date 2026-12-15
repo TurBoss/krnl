@@ -389,6 +389,7 @@ struct GlContext {
     DynArray<GlTexRt>     tex_rts;
     GlFbView  dfb, rfb;          // bound draw and read FBOs (unused for the window)
     float     vp_gl_y;           // viewport and scissor in GL window coordinates (origin bottom-left)
+    uint32_t  coord_w, coord_h;  // draw framebuffer size the top-down viewport and scissor were derived for
     int32_t   sc_gl[4];
     GlTexUnit tex_units[kMaxTexUnits];
     GlTexture def_tex[kTgtCount]; // texture objects named 0 (GL 2.1 section 3.8.12), bound as kDefTex + target
