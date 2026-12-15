@@ -25,6 +25,9 @@ struct TexBind {
     uint8_t fmt;
     uint32_t pitch; // bytes
     bool linear, clamp_u, clamp_v, mirror_u, mirror_v;
+    uint32_t levels;   // > 1: mipmapped, sampled from a block-linear TexMip copy
+    uint64_t lvl[abi::kMaxTexLevels]; // VRAM address of each source level
+    bool block;        // vram is a TexMip copy
 };
 
 // gpu-srv VRAM offsets are relative to the scanout base; the driver pools above them are off limits.
@@ -475,6 +478,19 @@ void copy_row(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t src_x, uint
     pb.mthd(k3d, mSerialize, 0);
 }
 
+// w x h pixels from (sx, sy) of src to (dx, dy) of dst, ordered like copy2d.
+void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
+               uint32_t w, uint32_t h) {
+    pb.mthd(k3d, mSerialize, 0);
+    surf2d(pb, k2dDstFormat, dst);
+    surf2d(pb, k2dDstFormat + 0x30, src);
+    pb.mthd(k2d, mSerialize, 0);
+    pb.mthd(k2d, 0x088c, 0);
+    pb.mthd(k2d, 0x08b0, dx, dy, w, h, 0, 1, 0, 1, 0, sx, 0, sy);
+    pb.mthd(k2d, mSerialize, 0);
+    pb.mthd(k3d, mSerialize, 0);
+}
+
 Surf2d pitch_of(const CSurf& c) { return {kVmBase + c.key, c.pitch_px * 4, c.w, c.h, false}; }
 Surf2d block_of(const CSurf& c) { return {kVmColorBase + c.mem.vram, 0, c.w, c.h, true}; }
 
@@ -501,15 +517,20 @@ void unscan(Device& d, CSurf& c) {
     if (!nv::disp_flip(d, c.key, 0, false)) d.log("accel3d: display stays on the colour copy at ", c.mem.vram);
 }
 
-bool pad_drop_oldest(Device& d) {
-    Accel& a = *d.accel;
-    if (!a.pads.size()) return false;
-    wait_seq(d, a.pads[0].last_use);
-    d.gpu_heap.release(a.pads[0].mem.vram, a.pads[0].mem.size);
-    for (size_t i = 1; i < a.pads.size(); ++i) a.pads[i - 1] = a.pads[i];
-    a.pads.pop();
-    return true;
+// Drops the oldest entry not used by work queued since the last fence (the draw being set up may hold it).
+template <class T> bool drop_oldest(Device& d, gpu::Vec<T>& v) {
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i].last_use == next_seq(d)) continue;
+        wait_seq(d, v[i].last_use);
+        d.gpu_heap.release(v[i].mem.vram, v[i].mem.size);
+        for (size_t k = i + 1; k < v.size(); ++k) v[k - 1] = v[k];
+        v.pop();
+        return true;
+    }
+    return false;
 }
+
+bool pad_drop_oldest(Device& d) { return drop_oldest(d, d.accel->pads) || drop_oldest(d, d.accel->mips); }
 
 void csurf_release(Device& d, CSurf& c) {
     unscan(d, c);
@@ -526,6 +547,8 @@ void pad_dirty(Device& d, uint64_t vram, uint64_t bytes) {
     if (!a) return;
     for (TexPad& p : a->pads)
         if (!bytes || (p.key < vram + bytes && vram < p.key + uint64_t{p.w} * p.bpp * p.h)) p.valid = false;
+    for (TexMip& m : a->mips)
+        if (!bytes || (m.key < vram + bytes && vram < m.key + m.span)) m.valid = false;
 }
 
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
@@ -764,9 +787,12 @@ void hw_set_z_format(FbDev* self, bool z24s8) {
     d.accel->z24s8 = z24s8;
 }
 
-// Pitch TICs carry a single level, so mip chains are sampled from level 0 only.
-void hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt, uint8_t, const uint32_t*) {
-    if (unit < 2) dev(self).accel->tex_fmt[unit] = fmt;
+void hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt, uint8_t levels, const uint32_t* mip_off) {
+    Accel& a = *dev(self).accel;
+    if (unit >= 2) return;
+    a.tex_fmt[unit] = fmt;
+    a.tex_levels[unit] = mip_off && levels > 1 ? (levels < abi::kMaxTexLevels ? levels : abi::kMaxTexLevels) : 1;
+    for (uint32_t l = 1; l < a.tex_levels[unit]; ++l) a.tex_mip_off[unit][l - 1] = mip_off[l - 1];
 }
 
 // ---- draws ----
@@ -776,7 +802,80 @@ uint32_t tex_bpp(uint8_t fmt) { return fmt ? 2 : 4; }
 bool tex_bind(const Device& d, uint32_t off, uint32_t w, uint32_t h, uint8_t fmt, TexBind& t) {
     uint64_t vram;
     if (!w || !h || w > 8192 || h > 8192 || !to_vram(d, off, uint64_t{w} * h * tex_bpp(fmt), vram)) return false;
-    t = {vram, w, h, fmt, w * tex_bpp(fmt), false, false, false, false, false};
+    t = {vram, w, h, fmt, w * tex_bpp(fmt), false, false, false, false, false, 1, {vram}, false};
+    return true;
+}
+
+uint32_t mip(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
+
+// The mip levels of hw_set_tex_meta for unit, when the draw samples with a mipmap min filter.
+void tex_bind_mips(const Device& d, uint32_t unit, TexBind& t) {
+    const Accel& a = *d.accel;
+    const uint32_t bpp = tex_bpp(t.fmt);
+    for (uint32_t l = 1; l < a.tex_levels[unit]; ++l) {
+        uint64_t vram;
+        if (!to_vram(d, a.tex_mip_off[unit][l - 1], uint64_t{mip(t.w, l)} * mip(t.h, l) * bpp, vram)) break;
+        t.lvl[l] = vram, t.levels = l + 1;
+    }
+}
+
+// Bytes from level 0 to the end of the last source level.
+uint64_t tex_span(const TexBind& t) {
+    const uint32_t l = t.levels - 1;
+    return t.lvl[l] - t.vram + uint64_t{mip(t.w, l)} * mip(t.h, l) * tex_bpp(t.fmt);
+}
+
+// Block-linear level l of a TexMip copy: rows of 64-byte GOB width, 4-row GOB height (Mesa tile mode 0).
+uint64_t mip_level_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint32_t l) {
+    return uint64_t{align_up(mip(w, l) * bpp, 64)} * align_up(mip(h, l), 4);
+}
+
+// Mipmapped textures sample a block-linear copy of the chain, made by the 2D engine and kept until a
+// source level changes. Levels whose pitch or base does not suit a 2D pitch source are copied row by row.
+bool tex_mip(Device& d, TexBind& t) {
+    Accel& a = *d.accel;
+    const uint32_t bpp = tex_bpp(t.fmt);
+    TexMip* m = nullptr;
+    for (TexMip& o : a.mips)
+        if (o.key == t.vram && o.w == t.w && o.h == t.h && o.bpp == bpp && o.levels == t.levels) m = &o;
+    if (!m) {
+        TexMip n;
+        n.key = t.vram, n.w = t.w, n.h = t.h, n.bpp = bpp, n.levels = t.levels, n.span = tex_span(t);
+        uint64_t bytes = 0;
+        for (uint32_t l = 0; l < t.levels; ++l) bytes += mip_level_bytes(t.w, t.h, bpp, l);
+        while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000)))
+            if (!evict_oldest(d)) return false;
+        if (!a.mips.push(n)) {
+            d.gpu_heap.release(n.mem.vram, n.mem.size);
+            return false;
+        }
+        m = &a.mips[a.mips.size() - 1];
+    }
+    if (!m->valid) {
+        const uint32_t fmt = bpp == 4 ? kFmtBgra8 : kFmtR16;
+        uint64_t off = 0;
+        for (uint32_t l = 0; l < t.levels; ++l) {
+            const uint32_t lw = mip(t.w, l), lh = mip(t.h, l), pitch = lw * bpp;
+            const Surf2d dst{kVmColorBase + m->mem.vram + off, 0, lw, lh, true, fmt};
+            if (!(pitch & 63) && !(t.lvl[l] & 0xff)) {
+                Pb pb(d, kCopyWords);
+                if (!pb.ok()) return false;
+                copy_rect(pb, dst, {kVmBase + t.lvl[l], pitch, lw, lh, false, fmt}, 0, 0, 0, 0, lw, lh);
+            } else {
+                for (uint32_t y = 0; y < lh; ++y) {
+                    const uint64_t src = t.lvl[l] + uint64_t{y} * pitch, sb = src & ~uint64_t{0xff};
+                    Pb pb(d, kCopyWords);
+                    if (!pb.ok()) return false;
+                    copy_rect(pb, dst, {kVmBase + sb, 262144, 65536, 1, false, fmt}, 0, y,
+                              static_cast<uint32_t>(src - sb) / bpp, 0, lw, 1);
+                }
+            }
+            off += mip_level_bytes(t.w, t.h, bpp, l);
+        }
+        m->valid = true;
+    }
+    m->last_use = next_seq(d);
+    t.vram = m->mem.vram, t.block = true;
     return true;
 }
 
@@ -825,14 +924,21 @@ uint32_t tex_entry(Device& d, const TexBind& t) {
     a.tex_seq[idx] = next_seq(d);
     // A8B8G8R8 / B5G6R5 / A4B4G4R4 / A1B5G5R5 UNORM with the swizzle of memory order B, G, R, A
     constexpr uint32_t kTicFmt[] = {0x2a712488, 0x3a712495, 0x2a712492, 0x2a712494};
-    const uint64_t va = kVmBase + t.vram;
-    // NORMALIZED_COORDS | BORDER_SOURCE_COLOR | LAYOUT_PITCH | TWO_D_NO_MIPMAP | 0x1000 (Mesa linear TIC)
-    const uint32_t tic[8] = {kTicFmt[t.fmt < 4 ? t.fmt : 0], lo(va), 0xc005d000u | hi(va), t.pitch,
-                             t.w, 0x00010000u | t.h, 0, 0};
+    const uint64_t va = (t.block ? kVmColorBase : kVmBase) + t.vram;
+    const uint32_t last = t.levels - 1;
+    // NORMALIZED_COORDS | BORDER_SOURCE_COLOR | LAYOUT_PITCH | TWO_D_NO_MIPMAP | 0x1000 (Mesa linear TIC);
+    // block-linear: TWO_D, GOB height 1, LOD quality high, header v2 with the level range (G84+, Mesa nv50_tex.c)
+    const uint32_t fmt = kTicFmt[t.fmt < 4 ? t.fmt : 0];
+    uint32_t tic[8] = {fmt, lo(va), 0xc005d000u | hi(va), t.pitch, t.w, 0x00010000u | t.h, 0, 0};
+    if (t.block) {
+        tic[2] = 0xc0005000u | hi(va), tic[3] = 0x00300000u, tic[4] = 0x80000000u | t.w;
+        tic[5] = last << 28 | 0x00010000u | t.h, tic[6] = 0x03000000u;
+        tic[7] = d.chip->cls_3d > 0x5097 ? last << 4 : 0u;
+    }
     auto wrap = [](bool clamp, bool mirror) { return clamp ? 2u : mirror ? 1u : 0u; };
     const uint32_t filt = t.linear ? 2 : 1;
     const uint32_t tsc[8] = {0x00026000u | wrap(t.clamp_u, t.mirror_u) | wrap(t.clamp_v, t.mirror_v) << 3 | 2u << 6,
-                             filt | filt << 4 | 1u << 6, 0x00f00000, 0, 0, 0, 0, 0};
+                             filt | filt << 4 | (last ? 2u : 1u) << 6, 0x00f00000, 0, 0, 0, 0, 0}; // mip NEAREST / NONE
     for (uint32_t i = 0; i < 8; ++i) {
         d.vwr32(a.txc.vram + idx * 32ull + i * 4, tic[i]);
         d.vwr32(a.txc.vram + 0x10000 + idx * 32ull + i * 4, tsc[i]);
@@ -935,9 +1041,9 @@ bool draw_hw(Device& d, const Draw& dr) {
     if (!W || !H) return false;
     TexBind tb[2]{};
     for (uint32_t t = 0; t < dr.ntex; ++t) {
-        resolve(d, dr.tex[t].vram, uint64_t{dr.tex[t].w} * dr.tex[t].h * tex_bpp(dr.tex[t].fmt));
+        resolve(d, dr.tex[t].vram, tex_span(dr.tex[t]));
         tb[t] = dr.tex[t];
-        if (!tex_pad(d, tb[t])) return false;
+        if (tb[t].levels > 1 ? !tex_mip(d, tb[t]) : !tex_pad(d, tb[t])) return false;
     }
     // Zeta needs a block-linear colour target; without depth a current copy stays the target (order, no load).
     CSurf* cs = csurf_find(a, dst, dr.pitch_px);
@@ -1112,6 +1218,7 @@ bool hw_draw_tex_tris_f(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t z
     TexBind t;
     if (!tex_bind(d, tex, tw, th, a.tex_fmt[0], t)) return resolve(d), false;
     const uint32_t st = a.flags;
+    if (st & abi::k3dStateTexMipmap) tex_bind_mips(d, 0, t);
     dr.tex[0] = tex_state(t, st & abi::k3dStateTexFilterLin, st & abi::k3dStateTexClampU, st & abi::k3dStateTexClampV,
                           st & abi::k3dStateTexMirrorU, st & abi::k3dStateTexMirrorV);
     dr.fk = fp_key(a, 1, 0);
@@ -1133,6 +1240,8 @@ bool hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst, uint32_t pitch_px, uint3
     if (!tex_bind(d, tex0, t0w, t0h, a.tex_fmt[0], t0) || !tex_bind(d, tex1, t1w, t1h, a.tex_fmt[1], t1))
         return resolve(d), false;
     const uint32_t st = a.flags;
+    if (st & abi::k3dStateTexMipmap) tex_bind_mips(d, 0, t0);
+    if (t1f & abi::kDualTex1Mipmap) tex_bind_mips(d, 1, t1);
     dr.tex[0] = tex_state(t0, st & abi::k3dStateTexFilterLin, st & abi::k3dStateTexClampU, st & abi::k3dStateTexClampV,
                           st & abi::k3dStateTexMirrorU, st & abi::k3dStateTexMirrorV);
     dr.tex[1] = tex_state(t1, t1f & abi::kDualTex1FilterLin, t1f & abi::kDualTex1ClampU, t1f & abi::kDualTex1ClampV,
@@ -1636,6 +1745,8 @@ bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t
     if (w < 2 || h < 2 || w > kMaxDim || h > kMaxDim || !tex_fmt2d(tex_fmt, fmt, bpp) ||
         !to_vram(d, dst_off, uint64_t{dw} * dh * bpp, dv) || !to_vram(d, src_off, uint64_t{w} * h * bpp, sv))
         return false;
+    // 2D pitch surfaces need 64-byte pitches and 256-byte aligned bases (as tex_pad); small levels stay on the CPU
+    if (((dw * bpp) | (w * bpp)) & 63 || (dv | sv) & 0xff) return false;
     batch_flush(d);
     csurf_dirty(d, dv, uint64_t{dw} * dh * bpp);
     Pb pb(d, 41);
@@ -1685,6 +1796,8 @@ void accel3d_lost(Device& d) {
         a.cs.clear(); // unresolved 3D rendering is lost with the channel
         for (const TexPad& p : a.pads) d.gpu_heap.release(p.mem.vram, p.mem.size);
         a.pads.clear();
+        for (const TexMip& m : a.mips) d.gpu_heap.release(m.mem.vram, m.mem.size);
+        a.mips.clear();
         if (b.hw_fill_rect == fill_2d) b.hw_fill_rect = a.fill_2d;
         if (b.hw_blit_2d == blit_2d) b.hw_blit_2d = a.blit_2d;
         if (b.hw_blit_mono1bpp == mono_2d) b.hw_blit_mono1bpp = a.mono_2d;

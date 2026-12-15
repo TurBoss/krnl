@@ -120,6 +120,17 @@ struct TexPad {
     bool valid = false;
 };
 
+// Block-linear mip chain of a fixed-function texture: pitch TICs hold one level, so mipmapped sampling reads
+// this copy, made by the 2D engine with GOB height 1 (tile mode 0) on every level.
+struct TexMip {
+    uint64_t key = ~0ull; // VRAM address of level 0
+    uint64_t span = 0;    // bytes from key to the end of the last source level
+    uint32_t w = 0, h = 0, bpp = 0, levels = 0;
+    Mem mem;
+    uint32_t last_use = 0;
+    bool valid = false;
+};
+
 inline constexpr uint32_t kFmtBgra8 = 0xcf; // G80_SURFACE_FORMAT_A8R8G8B8
 inline constexpr uint32_t kZetaZ24S8 = 0x16;              // G80_ZETA_FORMAT_Z24_S8_UNORM: Z in bits 23:0
 inline constexpr uint32_t kRtControl1 = 0x0fac6881;        // RT_CONTROL: map i -> i (076543210 << 4), 1 target
@@ -189,6 +200,7 @@ struct Accel {
     gpu::Vec<ZSurf> zs;          // depth surfaces in use, most recent last
     gpu::Vec<CSurf> cs;          // colour copies, most recent last
     gpu::Vec<TexPad> pads;       // padded texture copies, most recent last
+    gpu::Vec<TexMip> mips;       // block-linear mip chains, most recent last
     uint32_t flush_seq[kFlushesInFlight]{}; // fences of the last command buffers
     uint32_t flush_next = 0;
     // 2D and flip hooks wrapped to resolve colour copies first
@@ -209,6 +221,8 @@ struct Accel {
     uint8_t st_ref = 0, st_mask = 0xff, st_wmask = 0xff;
     bool z24s8 = false;
     uint8_t tex_fmt[2]{};
+    uint8_t tex_levels[2]{};
+    uint32_t tex_mip_off[2][abi::kMaxTexLevels - 1]{}; // gpu-srv offsets of levels 1.. (hw_set_tex_meta)
 
     // Batched Gouraud triangles: vertices of draws sharing target, depth and state
     struct GVtx {
