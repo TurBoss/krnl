@@ -1640,6 +1640,110 @@ bool vgpu_hw_set_scanout(FbDev* self, uint32_t vram_off, bool /*vsync*/) {
     return vgpu_send_cmd(d, &fl, sizeof(fl), &resp, sizeof(resp));
 }
 
+bool vgpu_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
+    if (bpp != 32u || width < 64u || height < 64u || width > kReadbackBytes / 4u || height > 4096u) {
+        return false;
+    }
+    const uint64_t fb_bytes = static_cast<uint64_t>(width) * 4u * static_cast<uint64_t>(height);
+    if (fb_bytes > d->base.vram_bytes) return false;
+    if (width == d->base.width && height == d->base.height) return true;
+
+    // 1. Drain pending GPU work, unbind FBO, and destroy old scanout/depth surfaces.
+    vgpu_flush_verts(d);
+    cb_reserve(d, 10u);
+    cb_push(d, virgl_cmd0(kVirglCcmdSetFramebufferState, 0u, 2u));
+    cb_push(d, 0u); // nr_cbufs = 0
+    cb_push(d, 0u); // zsurf = 0
+    cb_push(d, virgl_cmd0(kVirglCcmdDestroyObject, kVirglObjSurface, 1u));
+    cb_push(d, kSurfFront);
+    cb_push(d, virgl_cmd0(kVirglCcmdDestroyObject, kVirglObjSurface, 1u));
+    cb_push(d, kSurfBack);
+    cb_push(d, virgl_cmd0(kVirglCcmdDestroyObject, kVirglObjSurface, 1u));
+    cb_push(d, kSurfDepth);
+    if (!vgpu_submit_cb(d)) return false;
+
+    // 2. Disable scanout 0 before unreffing old front/back/depth/blit_tmp resources.
+    VgpuCtrlHdr resp{};
+    VgpuSetScanout ss{};
+    ss.hdr.type    = abi::cpu_to_le32(kVgpuCmdSetScanout);
+    ss.scanout_id  = 0u;
+    ss.resource_id = 0u;
+    vgpu_send_cmd(d, &ss, sizeof(ss), &resp, sizeof(resp));
+
+    auto destroy_res = [&](uint32_t res_id) {
+        VgpuCtxResource det{};
+        det.hdr.type    = abi::cpu_to_le32(kVgpuCmdCtxDetachResource);
+        det.hdr.ctx_id  = abi::cpu_to_le32(kCtxId);
+        det.resource_id = abi::cpu_to_le32(res_id);
+        vgpu_send_cmd(d, &det, sizeof(det), &resp, sizeof(resp));
+        VgpuResourceUnref ur{};
+        ur.hdr.type    = abi::cpu_to_le32(kVgpuCmdResourceUnref);
+        ur.resource_id = abi::cpu_to_le32(res_id);
+        vgpu_send_cmd(d, &ur, sizeof(ur), &resp, sizeof(resp));
+    };
+    destroy_res(kResFront);
+    destroy_res(kResBack);
+    destroy_res(kResDepth);
+    if (d->blit_tmp_created) {
+        destroy_res(kResBlitTmp);
+        d->blit_tmp_created = false;
+    }
+    d->res_attached[0] = d->res_attached[1] = false;
+    d->res_dirty[0]    = d->res_dirty[1]    = true;
+    d->bound_cbuf      = 0u;
+    d->bound_zbuf      = false;
+
+    // 3. Recreate front/back color targets and depth/stencil buffer at the new resolution.
+    const uint32_t rt_bind = kVirglBindRenderTarget | kVirglBindDisplayTarget |
+                             kVirglBindScanout | kVirglBindSamplerView;
+    if (!vgpu_create_res_3d(d, kResFront, kPipeTexture2d, kVirglFmtB8G8R8X8Unorm, rt_bind, width, height, kVgpuResFlagY0Top) ||
+        !vgpu_create_res_3d(d, kResBack,  kPipeTexture2d, kVirglFmtB8G8R8X8Unorm, rt_bind, width, height, kVgpuResFlagY0Top) ||
+        !vgpu_create_res_3d(d, kResDepth, kPipeTexture2d, kVirglFmtZ24S8Unorm, kVirglBindDepthStencil, width, height, kVgpuResFlagY0Top)) {
+        return false;
+    }
+
+    auto create_surf = [&](uint32_t handle, uint32_t res_id, uint32_t fmt) {
+        cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjSurface, 5u));
+        cb_push(d, handle);
+        cb_push(d, res_id);
+        cb_push(d, fmt);
+        cb_push(d, 0u);
+        cb_push(d, 0u);
+    };
+    cb_reserve(d, 48u);
+    create_surf(kSurfFront, kResFront, kVirglFmtB8G8R8X8Unorm);
+    create_surf(kSurfBack,  kResBack,  kVirglFmtB8G8R8X8Unorm);
+    create_surf(kSurfDepth, kResDepth, kVirglFmtZ24S8Unorm);
+
+    // Update legacy viewport for the new dimensions and clear front/back to black.
+    cb_push(d, virgl_cmd0(kVirglCcmdSetViewportState, 0u, 7u));
+    cb_push(d, 0u);
+    cb_push(d, f32_bits(static_cast<float>(width) * 0.5f));
+    cb_push(d, f32_bits(static_cast<float>(height) * -0.5f));
+    cb_push(d, f32_bits(1.0f));
+    cb_push(d, f32_bits(static_cast<float>(width) * 0.5f));
+    cb_push(d, f32_bits(static_cast<float>(height) * 0.5f));
+    cb_push(d, f32_bits(0.0f));
+
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        emit_set_fb(d, s == 0u ? kSurfBack : kSurfFront, false);
+        cb_reserve(d, 9u);
+        cb_push(d, virgl_cmd0(kVirglCcmdClear, 0u, 8u));
+        cb_push(d, kPipeClearColor0);
+        cb_push(d, 0u); cb_push(d, 0u); cb_push(d, 0u); cb_push(d, f32_bits(1.0f));
+        cb_push(d, 0u); cb_push(d, 0u); cb_push(d, 0u);
+    }
+    if (!vgpu_submit_cb(d)) return false;
+
+    d->base.width    = width;
+    d->base.height   = height;
+    d->base.pitch    = width * 4u;
+    d->base.bpp      = 32u;
+    d->base.fb_bytes = static_cast<size_t>(fb_bytes);
+    return vgpu_hw_set_scanout(&d->base, 0u, false);
+}
+
 void vgpu_hw_wait_idle(FbDev* self) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     if (d->vtx_cnt > 0u || d->cb_len > 0u) {
@@ -2335,6 +2439,7 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_set_stencil     = vgpu_hw_set_stencil;
     d.base.hw_create_shader   = vgpu_hw_create_shader;
     d.base.hw_bind_shader     = vgpu_hw_bind_shader;
+    d.base.hw_set_mode        = vgpu_hw_set_mode;
     d.base.hw_set_scanout     = vgpu_hw_set_scanout;
     d.base.hw_flush           = vgpu_hw_wait_idle;
     d.base.hw_wait_idle       = vgpu_hw_wait_idle;

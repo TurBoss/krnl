@@ -1803,6 +1803,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint32_t rgb = parse_hex32(buf, msg.len, &pos);
                     fb_scroll_up(dev, dy, rgb);
                     reply_code = static_cast<int32_t>(msg.len);
+                } else if (starts_with(buf, msg.len, "mode ")) {
+                    size_t pos = 5;
+                    const uint32_t mw = parse_dec(buf, msg.len, &pos);
+                    const uint32_t mh = parse_dec(buf, msg.len, &pos);
+                    if (dev->hw_set_mode && dev->hw_set_mode(dev, mw, mh, 32u)) {
+                        g_active_crtc_handle = 0u;
+                        reply_code = static_cast<int32_t>(msg.len);
+                    } else {
+                        reply_code = abi::kErrInval;
+                    }
                 } else if (starts_with(buf, msg.len, "cursor_shape ") || starts_with(buf, msg.len, "cursor ")) {
                     static uint8_t cur_asset[1280]{};
                     static size_t cur_asset_len = 0;
