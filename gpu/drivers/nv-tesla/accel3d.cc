@@ -1297,7 +1297,7 @@ bool init_classes(Device& d) {
         Pb pb(d, 64);
         if (!pb.ok()) return false;
         pb.mthd(kM2mf, mObject, kHandleM2mf);
-        pb.mthd(kM2mf, kM2mfDmaNotify, kHandleVm, kHandleVm, kHandleVm);
+        pb.mthd(kM2mf, kM2mfDmaNotify, kHandleNotify, kHandleVm, kHandleVm); // NOTIFY, BUFFER_IN, BUFFER_OUT
         pb.mthd(k3d, mObject, kHandle3d);
         pb.mthd(k3d, mCondMode, 1);
         pb.mthd(k3d, mDmaNotify, kHandleVm);

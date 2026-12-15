@@ -43,6 +43,8 @@ struct PipeCtx {
     uint16_t tex_owner[kTexPipe]{};
     uint32_t tex_next = 0;
     gpu::Vec<Access> busy; // buffer ranges pipe draws read and SIFC writes, until their fence passes
+    Mem stage;              // 2D-aligned staging for blit surfaces outside the 2D pitch rules
+    uint32_t stage_use = 0;
     P::State last;
     const Prog* last_vp = nullptr;
     const Prog* last_fp = nullptr;
@@ -945,23 +947,55 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
 
 constexpr uint32_t kMaxDim = 8192; // 2D surface and blit size limit
 
+enum class View { kFail, kDirect, kStaged };
+
 // 2D view of a blit surface: an active colour copy holds the newest pixels and is used when it covers the rect,
-// otherwise it is resolved first. Pitch views need 64-byte pitches and 256-byte aligned bases.
-bool blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, Surf2d& v, CSurf*& cs) {
+// otherwise it is resolved first. Pitch views need 64-byte pitches and 256-byte aligned bases; a valid surface
+// that misses only those is staged.
+View blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, Surf2d& v, CSurf*& cs) {
     const uint64_t key = d.scanout_vram + s.mem.vram;
     cs = s.pitch && !(s.pitch & 3) ? csurf_find(*d.accel, key, s.pitch / 4) : nullptr;
     if (cs && !cs->active) cs = nullptr;
     if (cs && r.x + r.w <= cs->w && r.y + r.h <= cs->h) {
         v = {kVmColorBase + cs->mem.vram, 0, cs->w, cs->h, true, fmt};
-        return true;
+        return View::kDirect;
     }
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
-    if (!in_fb(d, s.mem.vram, s.mem.size) || !bytes || !s.pitch || (s.pitch & 63) || (key & 0xff) ||
-        s.pitch / bytes < s.width || s.width > kMaxDim || s.height > kMaxDim || uint64_t{s.pitch} * s.height > s.mem.size)
-        return false;
+    if (!in_fb(d, s.mem.vram, s.mem.size) || !bytes || !s.pitch || s.pitch / bytes < s.width || s.width > kMaxDim ||
+        s.height > kMaxDim || uint64_t{s.pitch} * s.height > s.mem.size)
+        return View::kFail;
     if (cs) resolve(d, key, uint64_t{s.pitch} * s.height), cs = nullptr;
     v = {kVmBase + key, s.pitch, s.width, s.height, false, fmt};
-    return true;
+    return (s.pitch & 63) || (key & 0xff) ? View::kStaged : View::kDirect;
+}
+
+// Staging of at least bytes, grown geometrically once the GPU is done with the old one.
+bool stage_reserve(Device& d, PipeCtx& c, uint64_t bytes) {
+    if (c.stage.size >= bytes) return true;
+    uint64_t size = c.stage.size ? c.stage.size : 0x10000;
+    while (size < bytes) size *= 2;
+    wait_seq(d, c.stage_use);
+    if (c.stage.size) d.gpu_heap.release(c.stage.vram, c.stage.size);
+    c.stage = d.alloc(d.gpu_heap, size, 0x100);
+    return c.stage.size != 0;
+}
+
+// Linear byte rectangle copy on M2MF (Mesa nv50_m2mf_transfer_rect, linear in and out), 2047 lines per pass.
+constexpr uint32_t kM2mfLines = 2047;
+constexpr uint32_t m2mf_words(uint32_t lines) { return 8 + 11 * ((lines + kM2mfLines - 1) / kM2mfLines); }
+void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spitch, uint32_t line_bytes, uint32_t lines) {
+    pb.mthd(kM2mf, 0x0200, 1);       // LINEAR_IN
+    pb.mthd(kM2mf, 0x0314, spitch);  // PITCH_IN
+    pb.mthd(kM2mf, 0x021c, 1);       // LINEAR_OUT
+    pb.mthd(kM2mf, 0x0318, dpitch);  // PITCH_OUT
+    for (uint32_t done = 0; done < lines;) {
+        const uint32_t n = lines - done < kM2mfLines ? lines - done : kM2mfLines;
+        const uint64_t si = src + uint64_t{done} * spitch, di = dst + uint64_t{done} * dpitch;
+        pb.mthd(kM2mf, 0x0238, hi(si), hi(di));                   // OFFSET_IN_HIGH, OFFSET_OUT_HIGH
+        pb.mthd(kM2mf, 0x030c, lo(si), lo(di));                   // OFFSET_IN, OFFSET_OUT
+        pb.mthd(kM2mf, 0x031c, line_bytes, n, (1 << 8) | 1, 0);   // LINE_LENGTH_IN, LINE_COUNT, FORMAT, BUFFER_NOTIFY
+        done += n;
+    }
 }
 
 // Conversions the 2D engine performs faithfully: none between differing formats except 8-bit RGBA orderings.
@@ -984,27 +1018,48 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
     if (dr.w > kMaxDim || dr.h > kMaxDim || !blit_formats(dst.fmt, src.fmt, dfmt, sfmt)) return false;
     batch_flush(d);
+    const uint32_t sb = P::fmt_info(src.fmt).bytes, db = P::fmt_info(dst.fmt).bytes;
+    const uint32_t spitch = (sr.w * sb + 63) & ~63u, dpitch = (dr.w * db + 63) & ~63u;
+    const uint64_t soff = 0, doff = (uint64_t{spitch} * sr.h + 0xff) & ~uint64_t{0xff};
     Surf2d dv, sv;
     CSurf *dcs, *scs;
-    if (!blit_view(d, src, sr, sfmt, sv, scs) || !blit_view(d, dst, dr, dfmt, dv, dcs)) return false;
-    // A pitch destination changes behind its clean copies and the padded and mip copies of textures
+    const View svk = blit_view(d, src, sr, sfmt, sv, scs), dvk = blit_view(d, dst, dr, dfmt, dv, dcs);
+    if (svk == View::kFail || dvk == View::kFail) return false;
+    if ((svk == View::kStaged || dvk == View::kStaged) && !stage_reserve(d, c, doff + uint64_t{dpitch} * dr.h))
+        return false;
     const uint64_t dkey = d.scanout_vram + dst.mem.vram, skey = d.scanout_vram + src.mem.vram;
+    const uint64_t stage_va = kVmBase + c.stage.vram;
+    P::Rect s2 = sr, d2 = dr;
+    if (svk == View::kStaged) sv = {stage_va + soff, spitch, sr.w, sr.h, false, sfmt}, s2.x = s2.y = 0;
+    if (dvk == View::kStaged) dv = {stage_va + doff, dpitch, dr.w, dr.h, false, dfmt}, d2.x = d2.y = 0;
+    // A pitch destination changes behind its clean copies and the padded and mip copies of textures
     if (!dcs) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
     const uint64_t du = nv::g80::step_32_32(sr.w, dr.w, mirror_x), dv_dy = nv::g80::step_32_32(sr.h, dr.h, mirror_y);
-    const uint64_t ox = nv::g80::origin_32_32(sr.x, sr.w, mirror_x), oy = nv::g80::origin_32_32(sr.y, sr.h, mirror_y);
+    const uint64_t ox = nv::g80::origin_32_32(s2.x, sr.w, mirror_x), oy = nv::g80::origin_32_32(s2.y, sr.h, mirror_y);
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
-    Pb pb(d, 2 * kSurf2dWords + 4 * 2 + 2 + 13);
+    Pb pb(d, 2 * kSurf2dWords + 6 * 2 + 2 + 13 + m2mf_words(sr.h) + m2mf_words(dr.h));
     if (!pb.ok()) return false;
     pb.mthd(k3d, mSerialize, 0); // draws writing the source or reading the destination finish first
+    if (svk == View::kStaged) {
+        m2mf_rect(pb, stage_va + soff, spitch, kVmBase + skey + uint64_t{sr.y} * src.pitch + uint64_t{sr.x} * sb,
+                  src.pitch, sr.w * sb, sr.h);
+        pb.mthd(k3d, mSerialize, 0);
+    }
     surf2d(pb, k2dDstFormat, dv);
     surf2d(pb, k2dDstFormat + 0x30, sv);
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k2d, 0x088c, scaled && filter == abi::PipeFilter::kLinear ? 0x10 : 0); // BLIT_CONTROL, centre origin
-    pb.mthd(k2d, 0x08b0, dr.x, dr.y, dr.w, dr.h, static_cast<uint32_t>(du), static_cast<uint32_t>(du >> 32),
+    pb.mthd(k2d, 0x08b0, d2.x, d2.y, dr.w, dr.h, static_cast<uint32_t>(du), static_cast<uint32_t>(du >> 32),
             static_cast<uint32_t>(dv_dy), static_cast<uint32_t>(dv_dy >> 32), static_cast<uint32_t>(ox),
             static_cast<uint32_t>(ox >> 32), static_cast<uint32_t>(oy), static_cast<uint32_t>(oy >> 32));
     pb.mthd(k2d, mSerialize, 0);
+    if (dvk == View::kStaged) {
+        pb.mthd(k3d, mSerialize, 0);
+        m2mf_rect(pb, kVmBase + dkey + uint64_t{dr.y} * dst.pitch + uint64_t{dr.x} * db, dst.pitch, stage_va + doff,
+                  dpitch, dr.w * db, dr.h);
+    }
     pb.mthd(k3d, mSerialize, 0); // later draws see the result
+    if (svk == View::kStaged || dvk == View::kStaged) c.stage_use = next_seq(d);
     if (scs) scs->last_use = next_seq(d);
     else busy_add(d, skey + uint64_t{sr.y} * src.pitch, uint64_t{sr.h} * src.pitch, false);
     if (dcs) dcs->last_use = next_seq(d);
