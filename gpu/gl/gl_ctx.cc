@@ -1110,6 +1110,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     g.stencil_func = GL_ALWAYS; g.stencil_sfail = GL_KEEP; g.stencil_zfail = GL_KEEP; g.stencil_zpass = GL_KEEP;
     g.stencil_ref = 0u; g.stencil_mask = 0xFFu; g.stencil_writemask = 0xFFu; g.clear_stencil = 0u;
     g.clear_z24 = 0x00FFFFFFu;
+    g.misc_caps = 1u; // GL_DITHER
 
     usr::ring_init(g.ring);
     // Display lists and GLSL objects live on the user heap; keep an application's own setup.
@@ -1493,8 +1494,33 @@ void glClear(GLbitfield mask) {
     }
 }
 
+// GL 2.1 enables whose state is only stored and queried (GL 2.1 table 6.x); others are GL_INVALID_ENUM
+constexpr GLenum kMiscCaps[] = {
+    GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,
+    GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
+    GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE,
+};
+constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q,
+                                GL_TEXTURE_CUBE_MAP};
+static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
+
+// Bit of a stored-only cap in misc_caps (evaluator maps follow the list) or per-unit gen_en, -1 if neither
+int misc_cap_bit(GLenum cap, bool& unit) {
+    unit = false;
+    constexpr int n = sizeof(kMiscCaps) / sizeof(kMiscCaps[0]);
+    for (int i = 0; i < n; ++i)
+        if (kMiscCaps[i] == cap) return i;
+    if (cap >= GL_MAP1_COLOR_4 && cap <= GL_MAP1_VERTEX_4) return n + static_cast<int>(cap - GL_MAP1_COLOR_4);
+    if (cap >= GL_MAP2_COLOR_4 && cap <= GL_MAP2_VERTEX_4) return n + 9 + static_cast<int>(cap - GL_MAP2_COLOR_4);
+    unit = true;
+    for (int i = 0; i < 5; ++i)
+        if (kUnitCaps[i] == cap) return i;
+    return -1;
+}
+
 static void set_gl_cap(GLenum cap, bool en) {
     GlContext& g = ctx();
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     auto apply = [&](bool& field, bool mark_state, bool mark_fog = false) {
         if (field == en) return;
         flush_tris();
@@ -1535,6 +1561,13 @@ static void set_gl_cap(GLenum cap, bool en) {
     }
     else if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) {
         apply(g.lights[cap - GL_LIGHT0].enabled, false);
+    } else {
+        bool unit;
+        const int b = misc_cap_bit(cap, unit);
+        if (b < 0) return set_err(GL_INVALID_ENUM);
+        uint8_t& u = g.tex_units[g.active_tex_unit].gen_en;
+        if (unit) u = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
+        else g.misc_caps = en ? g.misc_caps | uint64_t{1} << b : g.misc_caps & ~(uint64_t{1} << b);
     }
 }
 
@@ -1548,30 +1581,49 @@ void glDisable(GLenum cap) {
     set_gl_cap(cap, false);
 }
 
-GLboolean glIsEnabled(GLenum cap) {
+// Enable state of cap, -1 when cap is no GL 2.1 enable
+static int cap_state(GLenum cap) {
     const GlContext& g = ctx();
-    if (cap == GL_DEPTH_TEST)                 return g.depth_test ? GL_TRUE : GL_FALSE;
-    if (cap == GL_STENCIL_TEST)               return g.stencil_test ? GL_TRUE : GL_FALSE;
-    if (tex_tgt(cap) != kTgtCount)            return g.tex_units[g.active_tex_unit].tex_en[tex_tgt(cap)] ? GL_TRUE : GL_FALSE;
-    if (cap == GL_CULL_FACE)                  return g.cull_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_BLEND)                      return g.blend_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_SCISSOR_TEST)               return g.scissor_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_ALPHA_TEST)                 return g.alpha_test ? GL_TRUE : GL_FALSE;
-    if (cap == GL_LIGHTING)                   return g.lighting_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_COLOR_MATERIAL)             return g.color_mat_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_NORMALIZE)                  return g.normalize_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_RESCALE_NORMAL)             return g.rescale_norm_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_FOG)                        return g.fog_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_MULTISAMPLE)                return g.multisample_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE)   return g.sample_cov_en ? GL_TRUE : GL_FALSE;
-    if (cap == GL_VERTEX_PROGRAM_POINT_SIZE)  return g.prog_point_size ? GL_TRUE : GL_FALSE;
-    if (cap == GL_POLYGON_OFFSET_FILL)        return g.poly_offset_fill ? GL_TRUE : GL_FALSE;
-    if (cap == GL_POLYGON_OFFSET_LINE)        return g.poly_offset_line ? GL_TRUE : GL_FALSE;
-    if (cap == GL_POLYGON_OFFSET_POINT)       return g.poly_offset_point ? GL_TRUE : GL_FALSE;
+    if (cap == GL_DEPTH_TEST)                 return g.depth_test ? 1 : 0;
+    if (cap == GL_STENCIL_TEST)               return g.stencil_test ? 1 : 0;
+    if (tex_tgt(cap) != kTgtCount)            return g.tex_units[g.active_tex_unit].tex_en[tex_tgt(cap)] ? 1 : 0;
+    if (cap == GL_CULL_FACE)                  return g.cull_en ? 1 : 0;
+    if (cap == GL_BLEND)                      return g.blend_en ? 1 : 0;
+    if (cap == GL_SCISSOR_TEST)               return g.scissor_en ? 1 : 0;
+    if (cap == GL_ALPHA_TEST)                 return g.alpha_test ? 1 : 0;
+    if (cap == GL_LIGHTING)                   return g.lighting_en ? 1 : 0;
+    if (cap == GL_COLOR_MATERIAL)             return g.color_mat_en ? 1 : 0;
+    if (cap == GL_NORMALIZE)                  return g.normalize_en ? 1 : 0;
+    if (cap == GL_RESCALE_NORMAL)             return g.rescale_norm_en ? 1 : 0;
+    if (cap == GL_FOG)                        return g.fog_en ? 1 : 0;
+    if (cap == GL_MULTISAMPLE)                return g.multisample_en ? 1 : 0;
+    if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE)   return g.sample_cov_en ? 1 : 0;
+    if (cap == GL_VERTEX_PROGRAM_POINT_SIZE)  return g.prog_point_size ? 1 : 0;
+    if (cap == GL_POLYGON_OFFSET_FILL)        return g.poly_offset_fill ? 1 : 0;
+    if (cap == GL_POLYGON_OFFSET_LINE)        return g.poly_offset_line ? 1 : 0;
+    if (cap == GL_POLYGON_OFFSET_POINT)       return g.poly_offset_point ? 1 : 0;
     if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + kMaxClipPlanes)
-        return ((g.clip_plane_mask >> (cap - GL_CLIP_PLANE0)) & 1u) ? GL_TRUE : GL_FALSE;
-    if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) return g.lights[cap - GL_LIGHT0].enabled ? GL_TRUE : GL_FALSE;
-    return GL_FALSE;
+        return ((g.clip_plane_mask >> (cap - GL_CLIP_PLANE0)) & 1u) ? 1 : 0;
+    if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) return g.lights[cap - GL_LIGHT0].enabled ? 1 : 0;
+    if (cap == GL_COLOR_SUM)                  return g.color_sum_en ? 1 : 0;
+    if (cap == GL_VERTEX_ARRAY)               return g.va_pos_en ? 1 : 0;
+    if (cap == GL_COLOR_ARRAY)                return g.va_col_en ? 1 : 0;
+    if (cap == GL_NORMAL_ARRAY)               return g.va_norm_en ? 1 : 0;
+    if (cap == GL_SECONDARY_COLOR_ARRAY)      return g.va_sec_en ? 1 : 0;
+    if (cap == GL_FOG_COORD_ARRAY)            return g.va_fog_en ? 1 : 0;
+    if (cap == GL_TEXTURE_COORD_ARRAY)        return g.tex_units[g.client_tex_unit].va_uv_en ? 1 : 0;
+    if (cap == GL_INDEX_ARRAY || cap == GL_EDGE_FLAG_ARRAY) return 0;
+    bool unit;
+    const int b = misc_cap_bit(cap, unit);
+    if (b < 0) return -1;
+    return (unit ? g.tex_units[g.active_tex_unit].gen_en >> b : g.misc_caps >> b) & 1u ? 1 : 0;
+}
+
+GLboolean glIsEnabled(GLenum cap) {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), GL_FALSE;
+    const int v = cap_state(cap);
+    if (v < 0) set_err(GL_INVALID_ENUM);
+    return v > 0 ? GL_TRUE : GL_FALSE;
 }
 
 void glFrontFace(GLenum mode) {
@@ -1702,9 +1754,11 @@ void glPushAttrib(GLbitfield mask) {
     s.poly_offset_fill = g.poly_offset_fill; s.poly_offset_line = g.poly_offset_line;
     s.poly_offset_point = g.poly_offset_point; s.clip_plane_mask = g.clip_plane_mask;
     for (size_t i = 0; i < kMaxGlLights; ++i) s.light_en[i] = g.lights[i].enabled;
+    s.misc_caps = g.misc_caps;
     for (size_t u = 0; u < kMaxTexUnits; ++u) {
         for (uint32_t k = 0; k < kTgtCount; ++k)
             s.tex_en[u][k] = g.tex_units[u].tex_en[k], s.bound_tex[u][k] = g.tex_units[u].bound[k];
+        s.gen_en[u] = g.tex_units[u].gen_en;
     }
     s.cur_r = g.cur_r; s.cur_g = g.cur_g; s.cur_b = g.cur_b; s.cur_a = g.cur_a;
     s.cur_nx = g.cur_nx; s.cur_ny = g.cur_ny; s.cur_nz = g.cur_nz;
@@ -1756,6 +1810,8 @@ void glPopAttrib() {
         for (size_t i = 0; i < kMaxGlLights; ++i) g.lights[i].enabled = s.light_en[i];
         for (size_t u = 0; u < kMaxTexUnits; ++u)
             for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[u].tex_en[k] = s.tex_en[u][k];
+        for (size_t u = 0; u < kMaxTexUnits; ++u) g.tex_units[u].gen_en = s.gen_en[u];
+        g.misc_caps = s.misc_caps;
     }
     if (m & GL_CURRENT_BIT) {
         g.cur_r = s.cur_r; g.cur_g = s.cur_g; g.cur_b = s.cur_b; g.cur_a = s.cur_a;
@@ -1824,6 +1880,7 @@ void glFlush()  { flush_tris(); flush_cs(); }
 void glFinish() { flush_tris(); flush_cs(); }
 
 GLenum glGetError() {
+    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), GL_NO_ERROR;
     const GLenum e = ctx().last_error;
     ctx().last_error = GL_NO_ERROR;
     return e;
@@ -1896,6 +1953,17 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_ZOOM_X:          p[0] = g.zoom_x; return 1;
     case GL_ZOOM_Y:          p[0] = g.zoom_y; return 1;
     case GL_UNPACK_LSB_FIRST: p[0] = g.unpack_lsb ? 1.0f : 0.0f; return 1;
+    case GL_FOG_START:       return put(&g.fog_start, 1);
+    case GL_FOG_END:         return put(&g.fog_end, 1);
+    case GL_FOG_DENSITY:     return put(&g.fog_density, 1);
+    case GL_FOG_COLOR:       return put(g.fog_color, 4);
+    case GL_FOG_MODE:        p[0] = static_cast<float>(g.fog_mode); return 1;
+    case GL_UNPACK_ROW_LENGTH:  p[0] = static_cast<float>(g.unpack_row_len); return 1;
+    case GL_UNPACK_SKIP_PIXELS: p[0] = static_cast<float>(g.unpack_skip_px); return 1;
+    case GL_UNPACK_SKIP_ROWS:   p[0] = static_cast<float>(g.unpack_skip_rows); return 1;
+    case GL_PACK_ROW_LENGTH:    p[0] = static_cast<float>(g.pack_row_len); return 1;
+    case GL_PACK_SKIP_PIXELS:   p[0] = static_cast<float>(g.pack_skip_px); return 1;
+    case GL_PACK_SKIP_ROWS:     p[0] = static_cast<float>(g.pack_skip_rows); return 1;
     default:                 return 0;
     }
 }
@@ -1905,12 +1973,14 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     GLfloat fs[4];
     if (const int n = get_float_state(pname, fs)) {
         // Colours map to the full integer range, other values round (GL 2.1 section 6.1.2).
-        const bool color = pname == GL_CURRENT_RASTER_COLOR;
+        const bool color = pname == GL_CURRENT_RASTER_COLOR || pname == GL_FOG_COLOR;
         for (int i = 0; i < n; ++i) {
-            const float v = color ? fs[i] * 2147483647.0f : fs[i];
-            params[i] = static_cast<GLint>(v < 0.0f ? v - 0.5f : v + 0.5f);
+            double v = color ? (4294967295.0 * fs[i] - 1.0) / 2.0 : fs[i];
+            v = v < 0.0 ? v - 0.5 : v + 0.5;
+            params[i] = static_cast<GLint>(v > 2147483647.0 ? 2147483647.0 : v < -2147483648.0 ? -2147483648.0 : v);
         }
         if (pname == GL_INDEX_WRITEMASK) params[0] = static_cast<GLint>(ctx().index_mask);
+        if (pname == GL_FOG_MODE) params[0] = static_cast<GLint>(ctx().fog_mode);
         return;
     }
     const GlContext& g = ctx();
@@ -2005,12 +2075,55 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(kMatrixStackDepth);
     } else if (pname == GL_MAX_ATTRIB_STACK_DEPTH) {
         params[0] = 16;
+    } else if (pname == GL_DEPTH_WRITEMASK) {
+        params[0] = g.depth_write;
+    } else if (pname == GL_COLOR_WRITEMASK) {
+        for (int i = 0; i < 4; ++i) params[i] = (g.color_mask >> i) & 1u;
+    } else if (pname == GL_STENCIL_WRITEMASK) {
+        params[0] = g.stencil_writemask;
+    } else if (pname == GL_STENCIL_VALUE_MASK) {
+        params[0] = g.stencil_mask;
+    } else if (pname == GL_STENCIL_REF) {
+        params[0] = g.stencil_ref;
+    } else if (pname == GL_STENCIL_CLEAR_VALUE) {
+        params[0] = g.clear_stencil;
+    } else if (pname == GL_STENCIL_FUNC || pname == GL_STENCIL_FAIL || pname == GL_STENCIL_PASS_DEPTH_FAIL ||
+               pname == GL_STENCIL_PASS_DEPTH_PASS) {
+        params[0] = static_cast<GLint>(pname == GL_STENCIL_FUNC ? g.stencil_func : pname == GL_STENCIL_FAIL ? g.stencil_sfail
+                                       : pname == GL_STENCIL_PASS_DEPTH_FAIL ? g.stencil_zfail : g.stencil_zpass);
+    } else if (pname == GL_DEPTH_FUNC) {
+        params[0] = static_cast<GLint>(g.depth_func);
+    } else if (pname == GL_SHADE_MODEL) {
+        params[0] = static_cast<GLint>(g.shade_model);
+    } else if (pname == GL_CULL_FACE_MODE) {
+        params[0] = static_cast<GLint>(g.cull_face);
+    } else if (pname == GL_FRONT_FACE) {
+        params[0] = static_cast<GLint>(g.front_ccw ? GL_CCW : GL_CW);
+    } else if (pname == GL_MATRIX_MODE) {
+        params[0] = static_cast<GLint>(g.mat_mode);
+    } else if (pname == GL_RGBA_MODE) {
+        params[0] = 1;
+    } else if (pname == GL_INDEX_MODE || pname == GL_STEREO) {
+        params[0] = 0;
     } else if (pname == GL_MAJOR_VERSION) {
         params[0] = g.glsl ? 2 : 1;
     } else if (pname == GL_MINOR_VERSION) {
         params[0] = g.glsl ? 1 : 5;
     } else {
         set_err(GL_INVALID_ENUM);
+    }
+}
+
+// Number of values a state query returns (GL 2.1 section 6.2)
+static int state_count(GLenum pname) {
+    GLfloat fs[4];
+    if (const int k = get_float_state(pname, fs)) return k;
+    switch (pname) {
+    case GL_MODELVIEW_MATRIX: case GL_PROJECTION_MATRIX: case GL_TEXTURE_MATRIX: return 16;
+    case GL_VIEWPORT: case GL_COLOR_CLEAR_VALUE: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
+    case GL_DEPTH_RANGE: case GL_LINE_WIDTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE: case GL_POINT_SIZE_RANGE:
+    case GL_ALIASED_POINT_SIZE_RANGE: case GL_MAX_VIEWPORT_DIMS: return 2;
+    default: return 1;
     }
 }
 
@@ -2044,15 +2157,8 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
         GLint iv[4]{};
         const GLenum prev_err = g.last_error;
         glGetIntegerv(pname, iv);
-        if (ctx().last_error == prev_err) {
-            params[0] = static_cast<GLfloat>(iv[0]);
-            if (pname == GL_MAX_VIEWPORT_DIMS) params[1] = static_cast<GLfloat>(iv[1]);
-            else if (pname == GL_SCISSOR_BOX) {
-                params[1] = static_cast<GLfloat>(iv[1]);
-                params[2] = static_cast<GLfloat>(iv[2]);
-                params[3] = static_cast<GLfloat>(iv[3]);
-            }
-        }
+        if (ctx().last_error == prev_err)
+            for (int i = 0, n = state_count(pname); i < n; ++i) params[i] = static_cast<GLfloat>(iv[i]);
     }
 }
 
@@ -2060,13 +2166,7 @@ void glGetDoublev(GLenum pname, GLdouble* params) {
     if (!params) return;
     GLfloat fv[16]{};
     glGetFloatv(pname, fv);
-    int n = 1;
-    if (const int k = get_float_state(pname, fv)) n = k;
-    else if (pname == GL_MODELVIEW_MATRIX || pname == GL_PROJECTION_MATRIX || pname == GL_TEXTURE_MATRIX) n = 16;
-    else if (pname == GL_VIEWPORT || pname == GL_COLOR_CLEAR_VALUE || pname == GL_SCISSOR_BOX) n = 4;
-    else if (pname == GL_DEPTH_RANGE || pname == GL_LINE_WIDTH_RANGE || pname == GL_ALIASED_LINE_WIDTH_RANGE ||
-             pname == GL_POINT_SIZE_RANGE || pname == GL_ALIASED_POINT_SIZE_RANGE || pname == GL_MAX_VIEWPORT_DIMS) n = 2;
-    for (int i = 0; i < n; ++i) params[i] = static_cast<GLdouble>(fv[i]);
+    for (int i = 0, n = state_count(pname); i < n; ++i) params[i] = static_cast<GLdouble>(fv[i]);
 }
 
 void glVertex2fv(const GLfloat* v) { if (v) glVertex2f(v[0], v[1]); }
@@ -2387,7 +2487,15 @@ void glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
 
 void glGetBooleanv(GLenum pname, GLboolean* params) {
     if (!params) return;
-    *params = glIsEnabled(pname);
+    if (const int v = cap_state(pname); v >= 0) {
+        *params = v ? GL_TRUE : GL_FALSE;
+        return;
+    }
+    GLfloat fv[16]{};
+    const GLenum prev = ctx().last_error;
+    glGetFloatv(pname, fv);
+    if (ctx().last_error != prev) return;
+    for (int i = 0, n = state_count(pname); i < n; ++i) params[i] = fv[i] != 0.0f ? GL_TRUE : GL_FALSE;
 }
 
 void glMatrixMode(GLenum mode) {
@@ -3212,14 +3320,14 @@ void glGenBuffers(GLsizei n, GLuint* buffers) {
     GLsizei out = 0;
     for (size_t i = 0u; i < g.buffers.count && out < n; ++i) {
         if (!g.buffers[i].allocated) {
-            g.buffers[i] = GlBuffer{true, nullptr, 0u, 0u, GL_STATIC_DRAW};
+            g.buffers[i] = GlBuffer{true, nullptr, 0u, 0u, GL_STATIC_DRAW, false};
             buffers[out++] = static_cast<GLuint>(i + 1u);
         }
     }
     while (out < n) {
         const size_t idx = g.buffers.count;
         if (!g.buffers.resize(idx + 1u)) { set_err(GL_OUT_OF_MEMORY); break; }
-        g.buffers[idx] = GlBuffer{true, nullptr, 0u, 0u, GL_STATIC_DRAW};
+        g.buffers[idx] = GlBuffer{true, nullptr, 0u, 0u, GL_STATIC_DRAW, false};
         buffers[out++] = static_cast<GLuint>(idx + 1u);
     }
 }
@@ -3253,7 +3361,9 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
 
 void glBindBuffer(GLenum target, GLuint buffer) {
     GlContext& g = ctx();
-    if (buffer != 0u && !ensure_buf(g, buffer)) { set_err(GL_OUT_OF_MEMORY); return; }
+    GlBuffer* bp = buffer ? ensure_buf(g, buffer) : nullptr;
+    if (buffer != 0u && !bp) { set_err(GL_OUT_OF_MEMORY); return; }
+    if (bp) bp->bound = true;
     if (target == GL_ARRAY_BUFFER) g.bound_vbo = buffer;
     else if (target == GL_ELEMENT_ARRAY_BUFFER) g.bound_ibo = buffer;
 }
@@ -3535,7 +3645,7 @@ void glPointParameterfv(GLenum pname, const GLfloat* params) {
 
 GLboolean glIsBuffer(GLuint buffer) {
     const GlBuffer* bp = find_buf(ctx(), buffer);
-    return (bp && bp->allocated) ? GL_TRUE : GL_FALSE;
+    return (bp && bp->allocated && bp->bound) ? GL_TRUE : GL_FALSE;
 }
 
 void glGetBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, void* data) {

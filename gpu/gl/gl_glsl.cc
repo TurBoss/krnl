@@ -2121,7 +2121,8 @@ void glsl_tex_gen_mips(GlTexture& t) {
 
 bool glsl_clear(GLbitfield mask, bool force) {
     GlContext& g = ctx();
-    if (!g.glsl || !(force || glsl_active() || ff_pipe_active() || g.scissor_en || g.color_mask != 0xf || !g.depth_write)) return false;
+    if (!g.glsl || !(force || glsl_active() || ff_pipe_active() || g.scissor_en || g.color_mask != 0xf || !g.depth_write ||
+                    g.stencil_writemask != 0xffu)) return false;
     emit_fragment_ops();
     emit_depth_stencil(true);
     const bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && g.color_mask != 0u && fb_draw_buffer(g) != GL_NONE;

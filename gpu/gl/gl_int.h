@@ -86,6 +86,7 @@ struct GlBuffer {
     size_t   size;
     size_t   cap;
     GLenum   usage;
+    bool     bound = false; // object exists once its name was bound (GL 2.1 section 2.9)
 };
 
 struct GlQuery {
@@ -158,6 +159,7 @@ struct GlImmVert {
 
 struct GlTexUnit {
     bool        tex_en[kTgtCount];
+    uint8_t     gen_en; // bits: GL_TEXTURE_GEN_S, T, R, Q, GL_TEXTURE_CUBE_MAP
     uint32_t    bound[kTgtCount];
     GLenum      env_mode, combine_rgb, combine_alpha;
     float       rgb_scale;
@@ -251,6 +253,8 @@ struct SavedAttrib {
     uint8_t clip_plane_mask;
     bool light_en[kMaxGlLights];
     bool tex_en[kMaxTexUnits][kTgtCount];
+    uint8_t gen_en[kMaxTexUnits];
+    uint64_t misc_caps;
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
     // GL_VIEWPORT_BIT
@@ -317,6 +321,7 @@ struct GlContext {
     bool      lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en, stencil_test;
     bool      poly_offset_fill, poly_offset_line, poly_offset_point;
     bool      multisample_en, sample_cov_en, sample_cov_inv, z_is_24s8;
+    uint64_t  misc_caps; // enables without an implementation of their own, bit per kMiscCaps entry
     bool      front_ccw, color_mask_all;
     GLenum    depth_func, alpha_func, shade_model, poly_mode, poly_mode_front, poly_mode_back;
     GLenum    blend_eq, blend_eq_alpha, color_ctrl, color_mat_mode;
