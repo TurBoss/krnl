@@ -312,6 +312,8 @@ struct Lower {
         }
         Val ss = s;
         ss.swz = swz(sw[0], sw[1], sw[2], sw[3]);
+        // The swizzle now addresses destination lanes beyond the value's own width
+        if (ss.file == File::kImm) ss.t = mk(ss.t.base, 4);
         if (s.neg || s.abs) emit(Op::kMul, dst(d, 0, mask), src(ss), src(fimm(1.0f)));
         else emit(Op::kMov, dst(d, 0, mask), src(ss));
     }
@@ -349,7 +351,7 @@ struct Lower {
         Type t = sh.syms[sym].type;
         // Linker-computed active size (trimmed uniforms, gl_TexCoord/gl_FragData, implicit sizes)
         if (t.arr() && links && links[sym].size) t.array = static_cast<int32_t>(links[sym].size);
-        else if (t.array < 0) t.array = 1;
+        else if (t.array < 0) t.array = sh.syms[sym].max_index >= 0 ? sh.syms[sym].max_index + 1 : 1;
         return t;
     }
     void bind(uint32_t sym, const Val& v) {
@@ -728,6 +730,8 @@ Val Lower::ctor(const Node& n) {
             ++q;
         }
         sv.swz = swz(sw[0], sw[1], sw[2], sw[3]);
+        // Lanes follow the destination mask, so a constant must resolve all four of them
+        if (sv.file == File::kImm) sv.t = mk(sv.t.base, 4);
         mov(dst(r, col, mask), sv);
         p = q;
     }
@@ -831,6 +835,8 @@ Val Lower::intrin(const Node& n) {
     for (uint32_t i = 0; i < n.c && i < 3; ++i) a[i] = tex && i == 0 ? ref(list_at(sh, n, i)) : load(expr(list_at(sh, n, i)));
     const Type rt = n.type;
     const Type bt = rt.with(Base::kBool);
+    // Derivatives of a constant are zero, which also makes them constant expressions
+    if ((in == In::kDFdx || in == In::kDFdy || in == In::kFwidth) && a[0].file == File::kImm) return with_type(fimm(0.0f), rt);
     switch (in) {
     case In::kRadians: return f2(Op::kMul, a[0], fimm(kPi / 180.0f));
     case In::kDegrees: return f2(Op::kMul, a[0], fimm(180.0f / kPi));
@@ -865,11 +871,14 @@ Val Lower::intrin(const Node& n) {
     case In::kSqrt: return f1(Op::kSqrt, a[0]);
     case In::kInvSqrt: return f1(Op::kRsq, a[0]);
     case In::kAbs: {
+        if (rt.base == Base::kInt) return alu(Op::kIAbs, rt, a[0]);
         Val v = a[0];
         v.abs = true, v.neg = false, v.fresh = false;
         return v;
     }
-    case In::kSign: return f1(Op::kSign, a[0]);
+    case In::kSign:
+        if (rt.base == Base::kInt) return alu(Op::kIMax, rt, alu(Op::kIMin, rt, a[0], iimm(1)), iimm(-1));
+        return f1(Op::kSign, a[0]);
     case In::kFloor: return f1(Op::kFloor, a[0]);
     case In::kCeil: return f1(Op::kCeil, a[0]);
     case In::kFract: return f1(Op::kFract, a[0]);
@@ -877,9 +886,12 @@ Val Lower::intrin(const Node& n) {
         const Val f = f1(Op::kFloor, f2(Op::kDiv, a[0], a[1]));
         return alu(Op::kMad, rt, neg(a[1]), f, a[0]);
     }
-    case In::kMin: return alu(Op::kMin, rt, a[0], a[1]);
-    case In::kMax: return alu(Op::kMax, rt, a[0], a[1]);
-    case In::kClamp: return alu(Op::kMin, rt, alu(Op::kMax, rt, a[0], a[1]), a[2]);
+    case In::kMin: return alu(rt.base == Base::kInt ? Op::kIMin : Op::kMin, rt, a[0], a[1]);
+    case In::kMax: return alu(rt.base == Base::kInt ? Op::kIMax : Op::kMax, rt, a[0], a[1]);
+    case In::kClamp: {
+        const bool i = rt.base == Base::kInt;
+        return alu(i ? Op::kIMin : Op::kMin, rt, alu(i ? Op::kIMax : Op::kMax, rt, a[0], a[1]), a[2]);
+    }
     case In::kMix: return alu(Op::kMad, rt, alu(Op::kAdd, rt, a[1], neg(a[0])), a[2], a[0]);
     case In::kStep: return alu(Op::kAnd, rt, alu(Op::kSge, bt, a[1], a[0]), uimm(f2u(1.0f), mk(Base::kInt)));
     case In::kSmoothstep: {
@@ -1080,6 +1092,14 @@ Val Lower::expr(uint32_t id) {
             const uint32_t cv = c.cv != kNone ? sh.consts[c.cv] : m.imm[c.index * 4];
             return expr(cv ? n.b : n.c);
         }
+        if (n.type.base == Base::kVoid) {
+            emit(Op::kIf, {}, src(bcast(plain(c), 4)));
+            expr_void(n.b);
+            emit(Op::kElse, {});
+            expr_void(n.c);
+            emit(Op::kEndIf, {});
+            return {};
+        }
         if (pure(n.b) && pure(n.c)) return sel(c, load(expr(n.b)), load(expr(n.c)));
         Val r = tmp(n.type);
         emit(Op::kIf, {}, src(bcast(plain(c), 4)));
@@ -1261,7 +1281,7 @@ void Lower::stmt(uint32_t id, bool tail) {
         for (uint32_t i = 0; i < n.c; ++i) stmt(list_at(sh, n, i), tail && i + 1 == n.c);
         break;
     case NK::kDecl: {
-        const Type t = sh.syms[n.a].type;
+        const Type t = eff_type(n.a);
         if (n.b == kNone) {
             bind(n.a, tmp(t));
             break;

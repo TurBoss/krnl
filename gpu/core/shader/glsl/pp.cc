@@ -39,6 +39,7 @@ struct Kw {
     uint8_t avail; // 0 = all; kAv* restrictions
 };
 constexpr uint8_t kKw120Es = 8; // 1.20 or ES
+constexpr uint8_t kKwEs = 16;    // ES; desktop GLSL 1.10 identifiers, 1.20 reserved words
 constexpr Kw kKws[] = {
     {"attribute", T::kAttribute, 0}, {"const", T::kConst, 0},       {"uniform", T::kUniform, 0},
     {"varying", T::kVarying, 0},     {"centroid", T::kCentroid, kAv120}, {"invariant", T::kInvariant, kKw120Es},
@@ -47,8 +48,8 @@ constexpr Kw kKws[] = {
     {"else", T::kElse, 0},           {"in", T::kIn, 0},             {"out", T::kOut, 0},
     {"inout", T::kInout, 0},         {"true", T::kTrue, 0},         {"false", T::kFalse, 0},
     {"discard", T::kDiscard, 0},     {"return", T::kReturn, 0},     {"struct", T::kStruct, 0},
-    {"void", T::kVoid, 0},           {"precision", T::kPrecision, 0}, {"lowp", T::kLowp, 0},
-    {"mediump", T::kMediump, 0},     {"highp", T::kHighp, 0},
+    {"void", T::kVoid, 0},           {"precision", T::kPrecision, kKwEs}, {"lowp", T::kLowp, kKwEs},
+    {"mediump", T::kMediump, kKwEs}, {"highp", T::kHighp, kKwEs},
 };
 constexpr const char* kReservedWords[] = {
     "asm",    "class",  "union",  "enum",   "typedef", "template", "this",   "packed",    "goto",
@@ -498,6 +499,10 @@ void Pp::init_keywords() {
     for (const Kw& k : kKws) {
         if (k.avail == kAv120 && !v120) continue;
         if (k.avail == kKw120Es && !v120 && !es) continue;
+        if (k.avail == kKwEs && !es) {
+            if (v120) set(k.s, static_cast<uint16_t>(T::kReserved));
+            continue;
+        }
         set(k.s, static_cast<uint16_t>(k.t));
     }
     for (const char* r : kReservedWords) set(r, static_cast<uint16_t>(T::kReserved));

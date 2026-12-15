@@ -440,8 +440,8 @@ uint32_t Parser::ternary(uint32_t c, uint32_t a, uint32_t b, const Token& at) {
         type_error(a, "'?:' branches have different types", ty(a), " and ", &ty(b));
         return err_node(at);
     }
-    if (ty(a).base == Base::kSampler || ty(a).base == Base::kVoid ||
-        (ty(a).arr() && (sh.es || sh.version < 120))) {
+    // Void branches (calls for their side effects) are accepted as other implementations do.
+    if (ty(a).base == Base::kSampler || (ty(a).arr() && (sh.es || sh.version < 120))) {
         type_error(a, "invalid '?:' operand type", ty(a));
         return err_node(at);
     }
@@ -1174,7 +1174,29 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         }
         error(nm, "identifiers starting with 'gl_' are reserved"); // declared anyway to avoid follow-on errors
     }
-    if (lookup_local(nm.val)) {
+    if (const Ent* prev = lookup_local(nm.val)) {
+        // An implicitly sized array may be redeclared with a size (GLSL 1.20 section 4.1.9)
+        Symbol* ps = prev->kind == kEntVar ? &sh.syms[prev->id] : nullptr;
+        Type nt = t;
+        if (init != kNone && !erroneous(init) && nt.array < 0 && ty(init).array > 0 && ty(init).elem() == nt.elem())
+            nt = ty(init);
+        if (ps && ps->type.array < 0 && ps->qual == q.q && q.q == Qual::kNone && nt.array > 0 &&
+            nt.elem() == ps->type.elem() && !(ps->flags & kSymDynIndex)) {
+            if (ps->max_index >= nt.array) {
+                error(nm, "array redeclared smaller than an index already used");
+                return kNone;
+            }
+            ps->type = nt;
+            if (init != kNone && ty(init) != nt) {
+                type_error(init, "cannot initialize variable of type", nt, " with ", &ty(init));
+                init = kNone;
+            }
+            if (local && init != kNone)
+                return node(NK::kExpr, mk(Base::kVoid), nm, node(NK::kAssign, nt, nm, node(NK::kVar, nt, nm, prev->id), init));
+            if (local) return kNone;
+            if (init != kNone) sh.inits.push(node(NK::kDecl, nt, nm, prev->id, init));
+            return kNone;
+        }
         Str m;
         m << "redefinition of '" << name << "'";
         error(nm, m.c_str());
@@ -1186,7 +1208,8 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     }
     if (init != kNone && erroneous(init)) init = kNone;
     if (init != kNone && t.array < 0 && ty(init).array > 0 && ty(init).elem() == t.elem()) t = ty(init);
-    if (t.array < 0 && (local || q.q == Qual::kConst || init != kNone)) {
+    // Desktop GLSL sizes local arrays implicitly from their constant indices; GLSL ES requires a size
+    if (t.array < 0 && ((local && sh.es) || q.q == Qual::kConst || init != kNone)) {
         error(nm, "array must be sized");
         t.array = 1; // keep declaring to avoid follow-on errors
     }

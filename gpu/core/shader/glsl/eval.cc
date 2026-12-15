@@ -21,12 +21,17 @@ bool is_nan(float x) { return x != x; }
 float f_inf() { return u2f(0x7f800000u); }
 float f_nan() { return u2f(0x7fc00000u); }
 
+// Clears fraction bits directly: rounding tricks fail with x87 extended precision intermediates
 double d_floor(double x) {
-    if (!(x > -1e15 && x < 1e15)) return x;
-    const double big = 4503599627370496.0; // 2^52
-    double t = x >= 0 ? (x + big) - big : -((-x + big) - big);
-    if (t > x) t -= 1.0;
-    return t;
+    uint64_t b = bits_d(x);
+    const int32_t e = static_cast<int32_t>((b >> 52) & 0x7ff) - 1023;
+    if (e >= 52) return x;
+    const bool neg = b >> 63;
+    if (e < 0) return (b << 1) == 0 ? x : (neg ? -1.0 : 0.0);
+    const uint64_t frac = 0x000fffffffffffffull >> e;
+    if (!(b & frac)) return x;
+    if (neg) b += frac + 1;
+    return d_bits(b & ~frac);
 }
 
 // 2^i for integer i within the double exponent range

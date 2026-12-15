@@ -11,6 +11,7 @@ namespace {
 enum P : uint8_t {
     pVoid, pF, pB, pV2, pV3, pV4,
     pG,              // float genType, N = 1..4
+    pGI, pI,         // int genType, N = 1..4 / int
     pVN, pIN, pBN,   // vecN / ivecN / bvecN, N = 2..4
     pM, pMT,         // matCxR / matRxC
     pMR, pMC,        // vecR / vecC (outerProduct)
@@ -52,6 +53,15 @@ constexpr Fn kFns[] = {
     {"fract", In::kFract, pG, 1, {pG}, 0},
     {"mod", In::kMod, pG, 2, {pG, pG}, 0},
     {"mod", In::kMod, pG, 2, {pG, pF}, 0},
+    // Integer abs/sign/min/max/clamp are GLSL 1.30 but offered in every version, as other implementations do.
+    {"abs", In::kAbs, pGI, 1, {pGI}, 0},
+    {"sign", In::kSign, pGI, 1, {pGI}, 0},
+    {"min", In::kMin, pGI, 2, {pGI, pGI}, 0},
+    {"min", In::kMin, pGI, 2, {pGI, pI}, 0},
+    {"max", In::kMax, pGI, 2, {pGI, pGI}, 0},
+    {"max", In::kMax, pGI, 2, {pGI, pI}, 0},
+    {"clamp", In::kClamp, pGI, 3, {pGI, pGI, pGI}, 0},
+    {"clamp", In::kClamp, pGI, 3, {pGI, pI, pI}, 0},
     {"min", In::kMin, pG, 2, {pG, pG}, 0},
     {"min", In::kMin, pG, 2, {pG, pF}, 0},
     {"max", In::kMax, pG, 2, {pG, pG}, 0},
@@ -144,7 +154,7 @@ constexpr Fn kFns[] = {
     {"noise4", In::kNoise4, pV4, 1, {pG}, fDesk},
 };
 
-bool uses_n(P p) { return p == pG || p == pVN || p == pIN || p == pBN; }
+bool uses_n(P p) { return p == pG || p == pGI || p == pVN || p == pIN || p == pBN; }
 bool uses_m(P p) { return p == pM || p == pMT || p == pMR || p == pMC; }
 
 Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
@@ -156,7 +166,8 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     case pV3: return mk(Base::kFloat, 3);
     case pV4: return mk(Base::kFloat, 4);
     case pG: case pVN: return mk(Base::kFloat, n);
-    case pIN: return mk(Base::kInt, n);
+    case pIN: case pGI: return mk(Base::kInt, n);
+    case pI: return mk(Base::kInt);
     case pBN: return mk(Base::kBool, n);
     case pM: return mk(Base::kFloat, r, c);
     case pMT: return mk(Base::kFloat, c, r);
@@ -243,8 +254,10 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
             if (!str_eq(f.name, name)) continue;
             named = true;
             if (f.np != n) continue;
-            bool gn = uses_n(f.ret), gm = uses_m(f.ret), g1 = f.ret == pG;
-            for (uint8_t i = 0; i < f.np; ++i) gn |= uses_n(f.p[i]), gm |= uses_m(f.p[i]), g1 |= f.p[i] == pG;
+            // genType patterns include the scalar (N = 1), vecN patterns start at 2
+            auto gen = [](P p) { return p == pG || p == pGI; };
+            bool gn = uses_n(f.ret), gm = uses_m(f.ret), g1 = gen(f.ret);
+            for (uint8_t i = 0; i < f.np; ++i) gn |= uses_n(f.p[i]), gm |= uses_m(f.p[i]), g1 |= gen(f.p[i]);
             for (uint8_t nn = gn ? (g1 ? 1 : 2) : 1; nn <= (gn ? 4 : 1); ++nn)
                 for (uint8_t c = gm ? 2 : 1; c <= (gm ? 4 : 1); ++c)
                     for (uint8_t r = gm ? 2 : 1; r <= (gm ? 4 : 1); ++r) {
@@ -292,7 +305,7 @@ bool is_builtin_fn(const char* name) {
 bool intrin_const_foldable(In in) {
     switch (in) {
     case In::kTex: case In::kTexBias: case In::kTexLod: case In::kTexProj: case In::kTexProjBias:
-    case In::kTexProjLod: case In::kDFdx: case In::kDFdy: case In::kFwidth: case In::kFtransform:
+    case In::kTexProjLod: case In::kFtransform:
     case In::kNoise1: case In::kNoise2: case In::kNoise3: case In::kNoise4:
         return false;
     default: return true;
