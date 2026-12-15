@@ -1103,6 +1103,9 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
 
 void emit_program_state(ProgObj& p) {
     flush_tris();
+    GlContext& g = ctx();
+    for (uint32_t i = 0; i < p.prg.samplers.size() && i < kMaxUnits; ++i)
+        if (GlTexture* t = find_tex(g, g.tex_units[p.units[i]].bound_tex); t && t->pipe_stale) tex_pipe_refresh(*t);
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeBindShaders, 3);
     w[1] = p.vs_id, w[2] = p.fs_id;

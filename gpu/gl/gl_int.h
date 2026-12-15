@@ -110,7 +110,11 @@ struct GlTexture {
     bool     has_mips;
     // Typed copy for the programmable pipeline (B8G8R8A8, full mip chain)
     uint32_t pipe_handle, pipe_levels, pipe_defined; // pipe_defined: bit per uploaded level
+    bool     auto_mips;  // GL_GENERATE_MIPMAP
+    uint8_t  pipe_stale; // kPipeStale*: GPU-side changes not yet in the pipe copy
 };
+constexpr uint8_t kPipeStaleBase = 1u << 0;
+constexpr uint8_t kPipeStaleMips = 1u << 1;
 
 struct GlLight {
     bool  enabled;
@@ -476,6 +480,8 @@ void glsl_imm_end();
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
                     GLenum format, GLenum type, const void* pixels, bool define, bool use_pixel_store = true);
 void glsl_tex_delete(GlTexture& t);
+void tex_pipe_refresh(GlTexture& t);
+void tex_gen_mips(GlTexture& t);
 void glsl_buffer_changed(uint32_t id);
 void glsl_buffer_deleted(uint32_t id);
 void glsl_fbo_sync(uint32_t color_tex);

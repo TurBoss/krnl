@@ -281,7 +281,7 @@ int32_t shader_destroy(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
 // Ordered CPU-side write into a BO: driver queue when available, else after the GPU is idle.
 bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src, uint32_t n) {
     if (hw_mode(dev) && v.in_vram && dev->pipe_write) return dev->pipe_write(dev, v.vram + off, src, n);
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev); // the GPU only reaches VRAM BOs
     volatile uint8_t* d = v.cpu + off;
     for (uint32_t i = 0; i < n; ++i) d[i] = src[i];
     return true;
@@ -327,7 +327,7 @@ int32_t buf_copy(fb::FbDev* dev, uint32_t pid, uint32_t dh, uint32_t doff, uint3
         return abi::kErrInval;
     if (hw_mode(dev) && d.in_vram && s.in_vram && dev->pipe_copy)
         return dev->pipe_copy(dev, d.vram + doff, s.vram + soff, n) ? 0 : abi::kErrInval;
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if ((d.in_vram || s.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     volatile uint8_t* dp = d.cpu + doff;
     const volatile uint8_t* sp = s.cpu + soff;
     if (dp < sp) {

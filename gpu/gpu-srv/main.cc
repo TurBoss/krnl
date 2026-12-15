@@ -676,6 +676,78 @@ bool apply_3d_scissor_for_dst(fb::FbDev* dev, const DrmClientCtx& cctx, const Su
     return true;
 }
 
+
+// Level geometry of a texture surface: byte offset from the BO start, size and row pitch in texels.
+bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, uint32_t& lh, uint32_t& pitch) {
+    lw = (t.width >> lvl) ? (t.width >> lvl) : 1u;
+    lh = (t.height >> lvl) ? (t.height >> lvl) : 1u;
+    if (lvl == 0u) {
+        off = 0u, pitch = t.stride;
+        return true;
+    }
+    if (lvl >= t.mip_levels || lvl > 4u || t.mip_off[lvl - 1u] == 0u) return false;
+    off = (t.mip_off[lvl - 1u] >= t.vram_off) ? t.mip_off[lvl - 1u] - t.vram_off : 0u;
+    pitch = lw;
+    return true;
+}
+
+uint32_t texel_from_argb(uint32_t px, uint8_t fmt) {
+    const uint32_t a = px >> 24, r = (px >> 16) & 0xffu, g = (px >> 8) & 0xffu, b = px & 0xffu;
+    switch (fmt) {
+    case 1:  return (r >> 3) << 11 | (g >> 2) << 5 | (b >> 3);
+    case 2:  return (a >> 4) << 12 | (r >> 4) << 8 | (g >> 4) << 4 | (b >> 4);
+    case 3:  return (a >> 7) << 15 | (r >> 3) << 10 | (g >> 3) << 5 | (b >> 3);
+    default: return px;
+    }
+}
+
+uint32_t texel_to_argb(uint32_t t, uint8_t fmt) {
+    auto x5 = [](uint32_t v) { return (v << 3) | (v >> 2); };
+    auto x4 = [](uint32_t v) { return v * 17u; };
+    switch (fmt) {
+    case 1:  return 0xff000000u | x5(t >> 11) << 16 | ((((t >> 5) & 63u) << 2) | (((t >> 5) & 63u) >> 4)) << 8 | x5(t & 31u);
+    case 2:  return x4(t >> 12) << 24 | x4((t >> 8) & 15u) << 16 | x4((t >> 4) & 15u) << 8 | x4(t & 15u);
+    case 3:  return ((t & 0x8000u) ? 0xff000000u : 0u) | x5((t >> 10) & 31u) << 16 | x5((t >> 5) & 31u) << 8 | x5(t & 31u);
+    default: return t;
+    }
+}
+
+uint32_t tex_read(const SurfaceView& t, uint32_t off, uint32_t idx) {
+    const auto* b = reinterpret_cast<const volatile uint8_t*>(t.pixels) + off;
+    return t.bpp == 16u ? texel_to_argb(reinterpret_cast<const volatile uint16_t*>(b)[idx], t.tex_fmt)
+                        : abi::le32_to_cpu(reinterpret_cast<const volatile uint32_t*>(b)[idx]);
+}
+
+void tex_store(const SurfaceView& t, uint32_t off, uint32_t idx, uint32_t argb) {
+    auto* b = reinterpret_cast<volatile uint8_t*>(t.pixels) + off;
+    if (t.bpp == 16u) reinterpret_cast<volatile uint16_t*>(b)[idx] = static_cast<uint16_t>(texel_from_argb(argb, t.tex_fmt));
+    else reinterpret_cast<volatile uint32_t*>(b)[idx] = abi::cpu_to_le32(argb);
+}
+
+// 2x2 box filter of level lvl - 1 into lvl, through the driver when it can.
+bool tex_downsample(fb::FbDev* dev, const SurfaceView& t, uint32_t lvl, bool& synced) {
+    uint32_t so, sw, sh, sp, d_o, dw, dh, dp;
+    if (!tex_level(t, lvl - 1u, so, sw, sh, sp) || !tex_level(t, lvl, d_o, dw, dh, dp)) return false;
+    if (t.is_vram && sp == sw && dev->hw_tex_downsample &&
+        dev->hw_tex_downsample(dev, t.vram_off + d_o, t.vram_off + so, sw, sh, t.tex_fmt))
+        return true;
+    if (t.is_vram && !synced && dev->hw_wait_idle) dev->hw_wait_idle(dev), synced = true;
+    for (uint32_t y = 0; y < dh; ++y)
+        for (uint32_t x = 0; x < dw; ++x) {
+            const uint32_t x0 = x * 2u < sw ? x * 2u : sw - 1u, x1 = x0 + 1u < sw ? x0 + 1u : x0;
+            const uint32_t y0 = y * 2u < sh ? y * 2u : sh - 1u, y1 = y0 + 1u < sh ? y0 + 1u : y0;
+            const uint32_t p[4] = {tex_read(t, so, y0 * sp + x0), tex_read(t, so, y0 * sp + x1),
+                                   tex_read(t, so, y1 * sp + x0), tex_read(t, so, y1 * sp + x1)};
+            uint32_t out = 0;
+            for (uint32_t c = 0; c < 32u; c += 8u) {
+                uint32_t sum = 2u;
+                for (uint32_t k = 0; k < 4u; ++k) sum += (p[k] >> c) & 0xffu;
+                out |= (sum / 4u) << c;
+            }
+            tex_store(t, d_o, y * dp + x, out);
+        }
+    return true;
+}
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes) {
     if (!dev || !cs || cs_bytes < 4u) return abi::kErrInval;
     struct HwFlushGuard {
@@ -1130,6 +1202,39 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             if (dev->hw_set_fog) {
                 dev->hw_set_fog(dev, cctx.fog_enabled, cctx.fog_rgb);
             }
+        } else if (op == abi::GpuCmdOp::kTexCopy && words >= 11u) {
+            SurfaceView tex{}, src{};
+            const uint32_t lvl = arg(2), dx = arg(3), dy = arg(4), sx = arg(6), sy = arg(7), w = arg(8), h = arg(9);
+            const bool flip = (arg(10) & abi::kTexCopyFlipY) != 0u;
+            uint32_t to, lw, lh, tp;
+            if (!resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) ||
+                !resolve_surface(dev, arg(5), &src, cctx.client_pid, cctx.client_uid) ||
+                !valid_surface_bounds(dev, tex) || !valid_surface_bounds(dev, src) || src.bpp != 32u ||
+                (tex.bpp != 16u && tex.bpp != 32u) || !tex_level(tex, lvl, to, lw, lh, tp) || !w || !h ||
+                dx > lw || w > lw - dx || dy > lh || h > lh - dy || sx > src.width || w > src.width - sx ||
+                sy > src.height || h > src.height - sy) {
+                return abi::kErrInval;
+            }
+            const bool hw = tex.is_vram && src.is_vram && dev->hw_tex_copy &&
+                            dev->hw_tex_copy(dev, tex.vram_off + to, tp, lh, tex.tex_fmt, dx, dy, src.vram_off,
+                                             src.stride, src.height, sx, sy, w, h, flip);
+            if (!hw) {
+                if ((tex.is_vram || src.is_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                for (uint32_t r = 0; r < h; ++r) {
+                    const volatile uint32_t* srow = src.pixels + uint64_t{sy + (flip ? h - 1u - r : r)} * src.stride + sx;
+                    for (uint32_t c = 0; c < w; ++c)
+                        tex_store(tex, to, (dy + r) * tp + dx + c, abi::le32_to_cpu(srow[c]));
+                }
+            }
+        } else if (op == abi::GpuCmdOp::kTexGenMips && words >= 2u) {
+            SurfaceView tex{};
+            if (!resolve_surface(dev, arg(1), &tex, cctx.client_pid, cctx.client_uid) || !valid_surface_bounds(dev, tex) ||
+                (tex.bpp != 16u && tex.bpp != 32u)) {
+                return abi::kErrInval;
+            }
+            bool synced = false;
+            for (uint32_t l = 1u; l < tex.mip_levels; ++l)
+                if (!tex_downsample(dev, tex, l, synced)) break;
         } else if (op == abi::GpuCmdOp::kTexUpload16 && words >= 7u) {
             SurfaceView tex{};
             const uint32_t lvl = arg(2), x = arg(3), y = arg(4), w = arg(5), h = arg(6);
@@ -1142,10 +1247,15 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                     : ((tex.mip_off[lvl - 1u] >= tex.vram_off) ? (tex.mip_off[lvl - 1u] - tex.vram_off) : 0u);
                 if ((lvl == 0u || (lvl < tex.mip_levels && tex.mip_off[lvl - 1u] != 0u)) &&
                     x <= lw && w <= lw - x && y <= lh && h <= lh - y) {
+                    const auto* src16 = reinterpret_cast<const uint16_t*>(cs + off + 28u);
+                    if (tex.is_vram && dev->hw_upload_tex16 &&
+                        dev->hw_upload_tex16(dev, tex.vram_off + byte_off, lw, lh, x, y, w, h, src16)) {
+                        off += static_cast<size_t>(words) * 4u;
+                        continue;
+                    }
                     if (tex.is_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
                     auto* base16 = reinterpret_cast<volatile uint16_t*>(
                         reinterpret_cast<volatile uint8_t*>(tex.pixels) + byte_off);
-                    const auto* src16 = reinterpret_cast<const uint16_t*>(cs + off + 28u);
                     for (uint32_t row = 0; row < h; ++row) {
                         volatile uint16_t* drow = base16 + (y + row) * lw + x;
                         for (uint32_t col = 0; col < w; ++col) {
@@ -1351,7 +1461,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     bo.width = w, bo.height = h, bo.pitch = pitch, bo.bpp = bpp, bo.size = static_cast<uint32_t>(bytes);
     bo.tex_fmt = tex_fmt, bo.mip_levels = mip_levels, bo.tex = tex;
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
-    const bool want_vram = pipe_bo || (req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth |
+    // Pipe BOs live in VRAM only for a driver that executes pipe draws; the software tier reads system memory.
+    const bool want_vram = (pipe_bo && dev->pipe_draw) || (req.flags & (abi::kGemFlagVram | abi::kGemFlagScanout | abi::kGemFlagDepth |
                                                      abi::kGemFlagDepth24S8)) != 0u;
     if (want_vram) {
         uint64_t off = 0, va = 0;
@@ -1579,12 +1690,13 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.status = perm_denied ? abi::kErrPerm : abi::kErrInval;
         } else {
             char* cshm = map_client_shm(ring, req.cs_shm_id);
-            if (s.bpp != 32u || !cshm || req.width == 0 || req.height == 0 ||
-                req.x >= s.width || req.y >= s.height) {
+            uint32_t loff = 0, lw = s.width, lh = s.height, lp = s.stride;
+            if ((s.bpp != 32u && s.bpp != 16u) || !cshm || req.width == 0 || req.height == 0 ||
+                !tex_level(s, req.levels, loff, lw, lh, lp) || req.x >= lw || req.y >= lh) {
                 resp.status = abi::kErrInval;
             } else {
-                const uint32_t rw = (req.width <= s.width - req.x) ? req.width : (s.width - req.x);
-                const uint32_t rh = (req.height <= s.height - req.y) ? req.height : (s.height - req.y);
+                const uint32_t rw = (req.width <= lw - req.x) ? req.width : (lw - req.x);
+                const uint32_t rh = (req.height <= lh - req.y) ? req.height : (lh - req.y);
                 const uint64_t need64 = static_cast<uint64_t>(rw) * static_cast<uint64_t>(rh) * 4u;
                 if (req.cs_shm_off > kFbShmMaxBytes || need64 > static_cast<uint64_t>(kFbShmMaxBytes - req.cs_shm_off)) {
                     resp.status = abi::kErrNoMem;
@@ -1599,12 +1711,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     const size_t need = static_cast<size_t>(need64);
                     auto* out = reinterpret_cast<uint32_t*>(cshm + req.cs_shm_off);
                     size_t k = 0;
-                    for (uint32_t row = 0; row < rh; ++row) {
-                        const volatile uint32_t* src = s.pixels + static_cast<size_t>(req.y + row) * s.stride + req.x;
-                        for (uint32_t col = 0; col < rw; ++col) {
-                            out[k++] = abi::le32_to_cpu(src[col]);
-                        }
-                    }
+                    for (uint32_t row = 0; row < rh; ++row)
+                        for (uint32_t col = 0; col < rw; ++col)
+                            out[k++] = tex_read(s, loff, (req.y + row) * lp + req.x + col);
                     resp.status = 0;
                     resp.width = rw;
                     resp.height = rh;

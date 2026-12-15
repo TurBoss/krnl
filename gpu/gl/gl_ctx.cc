@@ -658,6 +658,93 @@ inline uint32_t pack_rgba_f(float r, float g, float b, float a) {
     return (c8(a) << 24) | (c8(r) << 16) | (c8(g) << 8) | c8(b);
 }
 
+// Projects a clip-space triangle with w > 0 and queues it on the float WARP batch (per-pixel fog and specular).
+void emit_warp_tri(const XformVert& a, const XformVert& b, const XformVert& c, CullMode cm, uint32_t tgem0,
+                   uint32_t tgem1) {
+    GlContext& g = ctx();
+    const float hw = g.vp.width * 0.5f, hh = g.vp.height * 0.5f;
+    const float vx = g.vp.x + hw, vy = g.vp.y + hh;
+    const float zmin = g.vp.min_depth, zrng = g.vp.max_depth - g.vp.min_depth;
+    constexpr float kZScale = 65535.0f / 65536.0f;
+
+    const float iw0 = 1.0f / a.cw, iw1 = 1.0f / b.cw, iw2 = 1.0f / c.cw;
+    const float sx0 = vx + a.cx * iw0 * hw, sy0 = vy - a.cy * iw0 * hh;
+    const float sx1 = vx + b.cx * iw1 * hw, sy1 = vy - b.cy * iw1 * hh;
+    const float sx2 = vx + c.cx * iw2 * hw, sy2 = vy - c.cy * iw2 * hh;
+    if (cm != CullMode::kNone) {
+        float cross = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+        if (!g.front_ccw) cross = -cross;
+        if (cm == CullMode::kBack && cross >= 0.0f) return;
+        if (cm == CullMode::kFront && cross <= 0.0f) return;
+    }
+    auto proj_z = [&](float cz, float iw) -> float {
+        float zc = zmin + (cz * iw * 0.5f + 0.5f) * zrng;
+        if (zc < 0.0f) zc = 0.0f;
+        if (zc > 1.0f) zc = 1.0f;
+        return zc * kZScale;
+    };
+    const bool is_dual = (tgem1 != 0u);
+    if (g.tri_count > 0u) flush_tris();
+    if (g.warp_tri_count > 0u &&
+        (g.warp_batch_dual != is_dual || g.warp_tex0_gem != tgem0 ||
+         g.warp_tex1_gem != tgem1 || g.warp_tri_count >= kMaxBatchTris)) {
+        flush_tris();
+    }
+    g.warp_batch_dual = is_dual;
+    g.warp_tex0_gem = tgem0;
+    g.warp_tex1_gem = tgem1;
+    abi::GpuWarpVtx2F* out = g.warp_batch + g.warp_tri_count * 3u;
+    const uint32_t col0 = pack_rgba_f(a.r, a.g, a.b, a.a);
+    const uint32_t col1 = pack_rgba_f(b.r, b.g, b.b, b.a);
+    const uint32_t col2 = pack_rgba_f(c.r, c.g, c.b, c.a);
+    const uint32_t sp0 = static_cast<uint32_t>(a.fog_f) << 24;
+    const uint32_t sp1 = static_cast<uint32_t>(b.fog_f) << 24;
+    const uint32_t sp2 = static_cast<uint32_t>(c.fog_f) << 24;
+    out[0] = abi::GpuWarpVtx2F{sx0, sy0, proj_z(a.cz, iw0), iw0, col0, sp0, a.u0, a.v0, a.u1, a.v1};
+    out[1] = abi::GpuWarpVtx2F{sx1, sy1, proj_z(b.cz, iw1), iw1, col1, sp1, b.u0, b.v0, b.u1, b.v1};
+    out[2] = abi::GpuWarpVtx2F{sx2, sy2, proj_z(c.cz, iw2), iw2, col2, sp2, c.u0, c.v0, c.u1, c.v1};
+    ++g.warp_tri_count;
+}
+
+// Sutherland-Hodgman clip of a triangle against the frustum planes in `mask` (outcode bits), every attribute
+// interpolated in clip space; returns the vertex count of the convex result.
+size_t clip_xform_poly(const XformVert& a, const XformVert& b, const XformVert& c, uint8_t mask, XformVert* out,
+                       XformVert* tmp) {
+    auto dist = [](const XformVert& v, uint32_t plane) -> float {
+        switch (plane) {
+        case 0:  return v.cz + v.cw;
+        case 1:  return v.cw - v.cz;
+        case 2:  return v.cx + v.cw;
+        case 3:  return v.cw - v.cx;
+        case 4:  return v.cy + v.cw;
+        default: return v.cw - v.cy;
+        }
+    };
+    auto lerp = [](const XformVert& p, const XformVert& q, float t) {
+        auto l = [t](float x, float y) { return x + (y - x) * t; };
+        const float fog = l(static_cast<float>(p.fog_f), static_cast<float>(q.fog_f));
+        return XformVert{l(p.cx, q.cx), l(p.cy, q.cy), l(p.cz, q.cz), l(p.cw, q.cw), l(p.r, q.r), l(p.g, q.g),
+                         l(p.b, q.b), l(p.a, q.a), l(p.u0, q.u0), l(p.v0, q.v0), l(p.u1, q.u1), l(p.v1, q.v1),
+                         0u, static_cast<uint8_t>(fog + 0.5f)};
+    };
+    out[0] = a, out[1] = b, out[2] = c;
+    size_t n = 3;
+    for (uint32_t plane = 0; plane < 6 && n >= 3; ++plane) {
+        if (!(mask & (1u << plane))) continue;
+        size_t m = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const XformVert& p = out[i];
+            const XformVert& q = out[(i + 1) % n];
+            const float dp = dist(p, plane), dq = dist(q, plane);
+            if (dp >= 0.0f) tmp[m++] = p;
+            if ((dp >= 0.0f) != (dq >= 0.0f)) tmp[m++] = lerp(p, q, dp / (dp - dq));
+        }
+        for (size_t i = 0; i < m; ++i) out[i] = tmp[i];
+        n = m;
+    }
+    return n >= 3 ? n : 0;
+}
+
 void submit_xform_tri(XformVert a, XformVert b, XformVert c) {
     GlContext& g = ctx();
     // Trivial reject: all 3 vertices outside the same frustum plane.
@@ -684,50 +771,18 @@ void submit_xform_tri(XformVert a, XformVert b, XformVert c) {
                          use_tex0 && tex_hw_ok(0u) &&
                          (tgem1 == 0u || (((g.caps & abi::kDrmCapDualTex) != 0u) && tex_hw_ok(1u)));
 
-    // Fast trivial-accept float WARP path: zero clipping, zero 16.16 fixed-point round-trip!
-    if (warp_ok && (a.outcode | b.outcode | c.outcode) == 0u) {
-        const float hw = g.vp.width * 0.5f, hh = g.vp.height * 0.5f;
-        const float vx = g.vp.x + hw, vy = g.vp.y + hh;
-        const float zmin = g.vp.min_depth, zrng = g.vp.max_depth - g.vp.min_depth;
-        constexpr float kZScale = 65535.0f / 65536.0f;
-
-        const float iw0 = 1.0f / a.cw, iw1 = 1.0f / b.cw, iw2 = 1.0f / c.cw;
-        const float sx0 = vx + a.cx * iw0 * hw, sy0 = vy - a.cy * iw0 * hh;
-        const float sx1 = vx + b.cx * iw1 * hw, sy1 = vy - b.cy * iw1 * hh;
-        const float sx2 = vx + c.cx * iw2 * hw, sy2 = vy - c.cy * iw2 * hh;
-        if (cm != CullMode::kNone) {
-            float cross = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
-            if (!g.front_ccw) cross = -cross;
-            if (cm == CullMode::kBack && cross >= 0.0f) return;
-            if (cm == CullMode::kFront && cross <= 0.0f) return;
+    if (warp_ok) {
+        const uint8_t clip = a.outcode | b.outcode | c.outcode;
+        if (!clip) {
+            emit_warp_tri(a, b, c, cm, tgem0, tgem1);
+            return;
         }
-        auto proj_z = [&](float cz, float iw) -> float {
-            float zc = zmin + (cz * iw * 0.5f + 0.5f) * zrng;
-            if (zc < 0.0f) zc = 0.0f;
-            if (zc > 1.0f) zc = 1.0f;
-            return zc * kZScale;
-        };
-        const bool is_dual = (tgem1 != 0u);
-        if (g.tri_count > 0u) flush_tris();
-        if (g.warp_tri_count > 0u &&
-            (g.warp_batch_dual != is_dual || g.warp_tex0_gem != tgem0 ||
-             g.warp_tex1_gem != tgem1 || g.warp_tri_count >= kMaxBatchTris)) {
-            flush_tris();
-        }
-        g.warp_batch_dual = is_dual;
-        g.warp_tex0_gem = tgem0;
-        g.warp_tex1_gem = tgem1;
-        abi::GpuWarpVtx2F* out = g.warp_batch + g.warp_tri_count * 3u;
-        const uint32_t col0 = pack_rgba_f(a.r, a.g, a.b, a.a);
-        const uint32_t col1 = pack_rgba_f(b.r, b.g, b.b, b.a);
-        const uint32_t col2 = pack_rgba_f(c.r, c.g, c.b, c.a);
-        const uint32_t sp0 = static_cast<uint32_t>(a.fog_f) << 24;
-        const uint32_t sp1 = static_cast<uint32_t>(b.fog_f) << 24;
-        const uint32_t sp2 = static_cast<uint32_t>(c.fog_f) << 24;
-        out[0] = abi::GpuWarpVtx2F{sx0, sy0, proj_z(a.cz, iw0), iw0, col0, sp0, a.u0, a.v0, a.u1, a.v1};
-        out[1] = abi::GpuWarpVtx2F{sx1, sy1, proj_z(b.cz, iw1), iw1, col1, sp1, b.u0, b.v0, b.u1, b.v1};
-        out[2] = abi::GpuWarpVtx2F{sx2, sy2, proj_z(c.cz, iw2), iw2, col2, sp2, c.u0, c.v0, c.u1, c.v1};
-        ++g.warp_tri_count;
+        // Each plane adds at most one vertex to the convex polygon.
+        XformVert poly[9], tmp[9];
+        const size_t n = clip_xform_poly(a, b, c, clip, poly, tmp);
+        for (size_t i = 1; i + 1 < n; ++i)
+            if (poly[0].cw > 1e-6f && poly[i].cw > 1e-6f && poly[i + 1].cw > 1e-6f)
+                emit_warp_tri(poly[0], poly[i], poly[i + 1], cm, tgem0, tgem1);
         return;
     }
 
@@ -2158,14 +2213,14 @@ void glGenTextures(GLsizei n, GLuint* textures) {
     GLsizei out = 0;
     for (size_t i = 0; i < g.textures.count && out < n; ++i) {
         if (!g.textures[i].allocated) {
-            g.textures[i] = GlTexture{true, 0u, 0u, 0u, GL_REPEAT, GL_REPEAT, GL_NEAREST, GL_NEAREST, 0u, false, 0u, 0u, 0u};
+            g.textures[i] = GlTexture{true, 0u, 0u, 0u, GL_REPEAT, GL_REPEAT, GL_NEAREST, GL_NEAREST, 0u, false, 0u, 0u, 0u, false, 0u};
             textures[out++] = static_cast<GLuint>(i + 1u);
         }
     }
     while (out < n) {
         const size_t idx = g.textures.count;
         if (!g.textures.resize(idx + 1u)) { set_err(GL_OUT_OF_MEMORY); break; }
-        g.textures[idx] = GlTexture{true, 0u, 0u, 0u, GL_REPEAT, GL_REPEAT, GL_NEAREST, GL_NEAREST, 0u, false, 0u, 0u, 0u};
+        g.textures[idx] = GlTexture{true, 0u, 0u, 0u, GL_REPEAT, GL_REPEAT, GL_NEAREST, GL_NEAREST, 0u, false, 0u, 0u, 0u, false, 0u};
         textures[out++] = static_cast<GLuint>(idx + 1u);
     }
 }
@@ -2221,6 +2276,7 @@ void glTexParameteri(GLenum target, GLenum pname, GLint param) {
     else if (pname == GL_TEXTURE_WRAP_T)     t.wrap_t = static_cast<GLenum>(param);
     else if (pname == GL_TEXTURE_MIN_FILTER) t.min_filter = static_cast<GLenum>(param);
     else if (pname == GL_TEXTURE_MAG_FILTER) t.mag_filter = static_cast<GLenum>(param);
+    else if (pname == GL_GENERATE_MIPMAP)    t.auto_mips = param != 0;
     g.state_dirty = true;
 }
 
@@ -2325,6 +2381,8 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     }
     if (pixels) upload_tex_subrect(tex.gem_handle, 0u, tex.tex_fmt, 0u, 0u, w, h, format, type, pixels);
     glsl_tex_image(tex, 0u, 0u, 0u, w, h, w, format, type, pixels, true);
+    if (pixels) tex.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase);
+    if (pixels && tex.auto_mips) tex_gen_mips(tex);
 }
 
 void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
@@ -2347,6 +2405,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
     glsl_tex_image(tex, static_cast<uint32_t>(level), static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
                    static_cast<uint32_t>(width), static_cast<uint32_t>(height), static_cast<uint32_t>(width), format,
                    type, pixels, false);
+    if (level == 0 && tex.auto_mips) tex_gen_mips(tex);
 }
 
 void glCompressedTexImage2D(GLenum /*target*/, GLint /*level*/, GLenum /*internalformat*/,
@@ -3121,21 +3180,37 @@ void glReadBuffer(GLenum mode) {
     ctx().read_buffer = mode;
 }
 
+void glint::tex_gen_mips(GlTexture& t) {
+    GlContext& g = ctx();
+    cs_reserve(8u);
+    cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexGenMips, 2u));
+    cs_push(t.gem_handle);
+    t.has_mips = true;
+    t.pipe_stale |= kPipeStaleMips;
+    g.state_dirty = true;
+}
+
 void glGenerateMipmap(GLenum target) {
     if (target != GL_TEXTURE_2D) { set_err(GL_INVALID_ENUM); return; }
     GlContext& g = ctx();
-    if (!g.ready || !g.shm_buf) return;
-    const uint32_t btex = g.tex_units[g.active_tex_unit].bound_tex;
-    GlTexture* tp = find_tex(g, btex);
+    if (!g.ready) return;
+    GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound_tex);
     if (!tp || tp->gem_handle == 0u || tp->width <= 1u || tp->height <= 1u) return;
     flush_tris();
-    flush_cs();
+    tex_gen_mips(*tp);
+}
 
-    const uint32_t w0 = tp->width, h0 = tp->height;
+// Reloads the pipe copy from the texture BO after GPU-side copies or mip generation.
+void glint::tex_pipe_refresh(GlTexture& t) {
+    GlContext& g = ctx();
+    const uint8_t stale = t.pipe_stale;
+    t.pipe_stale = 0u;
+    if (!g.glsl || !g.shm_buf || !t.gem_handle || !t.pipe_handle) return;
+    flush_tris();
+    flush_cs();
+    const uint32_t w0 = t.width, h0 = t.height;
     auto* cur = static_cast<uint32_t*>(usr::malloc(static_cast<size_t>(w0) * h0 * 4u));
     if (!cur) { set_err(GL_OUT_OF_MEMORY); return; }
-
-    // Read base level 0 from texture GEM BO via kReadPixels
     const uint32_t max_tile_w = static_cast<uint32_t>((kGlShmBytes - 128u) / 4u);
     const uint32_t tile_w = (w0 <= max_tile_w) ? w0 : max_tile_w;
     const size_t max_rows = (kGlShmBytes - 128u) / (static_cast<size_t>(tile_w) * 4u);
@@ -3146,24 +3221,23 @@ void glGenerateMipmap(GLenum target) {
             const uint32_t rw = (x + tile_w <= w0) ? tile_w : (w0 - x);
             abi::DrmReq rp{};
             rp.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels);
-            rp.handle = tp->gem_handle;
+            rp.handle = t.gem_handle;
             rp.x = x; rp.y = y; rp.width = rw; rp.height = rh;
             rp.cs_shm_id = g.shm_id; rp.cs_shm_off = 128u; rp.cs_bytes = rw * rh * 4u;
             abi::DrmResp resp{};
             if (!drm_call(rp, &resp) || resp.status != 0) continue;
             const auto* src = reinterpret_cast<const uint32_t*>(g.shm_buf + 128u);
             const uint32_t cw = (resp.width <= rw) ? resp.width : rw;
-            for (uint32_t r = 0u; r < rh; ++r) {
-                for (uint32_t c = 0u; c < cw; ++c) {
-                    // kReadPixels returns XRGB/ARGB (0xAARRGGBB); store as GL_BGRA bytes
+            for (uint32_t r = 0u; r < rh && r < resp.height; ++r)
+                for (uint32_t c = 0u; c < cw; ++c)
                     cur[static_cast<size_t>(y + r) * w0 + (x + c)] = src[static_cast<size_t>(r) * resp.width + c];
-                }
-            }
         }
     }
-
+    if (stale & kPipeStaleBase) glsl_tex_image(t, 0u, 0u, 0u, w0, h0, w0, GL_BGRA, GL_UNSIGNED_BYTE, cur, false, false);
+    if (!(stale & kPipeStaleMips)) { usr::free(cur); return; }
+    // The pipe copy carries the full chain; rebuild it from the base level with the same 2x2 box filter.
     uint32_t cw = w0, ch = h0;
-    for (uint32_t lvl = 1u; (cw > 1u || ch > 1u) && lvl <= 15u; ++lvl) {
+    for (uint32_t lvl = 1u; (cw > 1u || ch > 1u) && lvl < t.pipe_levels; ++lvl) {
         const uint32_t nw = (cw > 1u) ? (cw >> 1) : 1u;
         const uint32_t nh = (ch > 1u) ? (ch >> 1) : 1u;
         auto* nxt = static_cast<uint32_t*>(usr::malloc(static_cast<size_t>(nw) * nh * 4u));
@@ -3174,31 +3248,24 @@ void glGenerateMipmap(GLenum target) {
             for (uint32_t x = 0u; x < nw; ++x) {
                 const uint32_t sx0 = (x * 2u < cw) ? (x * 2u) : (cw - 1u);
                 const uint32_t sx1 = (sx0 + 1u < cw) ? (sx0 + 1u) : sx0;
-                const uint32_t p00 = cur[static_cast<size_t>(sy0) * cw + sx0];
-                const uint32_t p10 = cur[static_cast<size_t>(sy0) * cw + sx1];
-                const uint32_t p01 = cur[static_cast<size_t>(sy1) * cw + sx0];
-                const uint32_t p11 = cur[static_cast<size_t>(sy1) * cw + sx1];
+                const uint32_t p[4] = {cur[static_cast<size_t>(sy0) * cw + sx0], cur[static_cast<size_t>(sy0) * cw + sx1],
+                                       cur[static_cast<size_t>(sy1) * cw + sx0], cur[static_cast<size_t>(sy1) * cw + sx1]};
                 uint32_t out = 0u;
                 for (uint32_t sh = 0u; sh < 32u; sh += 8u) {
-                    const uint32_t sum = ((p00 >> sh) & 0xFFu) + ((p10 >> sh) & 0xFFu) +
-                                         ((p01 >> sh) & 0xFFu) + ((p11 >> sh) & 0xFFu) + 2u;
+                    const uint32_t sum = ((p[0] >> sh) & 0xFFu) + ((p[1] >> sh) & 0xFFu) +
+                                         ((p[2] >> sh) & 0xFFu) + ((p[3] >> sh) & 0xFFu) + 2u;
                     out |= ((sum >> 2) & 0xFFu) << sh;
                 }
                 nxt[static_cast<size_t>(y) * nw + x] = out;
             }
         }
-        if (lvl <= 4u) {
-            upload_tex_subrect(tp->gem_handle, lvl, tp->tex_fmt, 0u, 0u, nw, nh, GL_BGRA, GL_UNSIGNED_BYTE, nxt, false);
-            tp->has_mips = true;
-        }
-        glsl_tex_image(*tp, lvl, 0u, 0u, nw, nh, nw, GL_BGRA, GL_UNSIGNED_BYTE, nxt, true, false);
+        glsl_tex_image(t, lvl, 0u, 0u, nw, nh, nw, GL_BGRA, GL_UNSIGNED_BYTE, nxt, true, false);
         usr::free(cur);
         cur = nxt;
         cw = nw;
         ch = nh;
     }
     usr::free(cur);
-    g.state_dirty = true;
 }
 
 void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
@@ -3209,6 +3276,34 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffse
     const uint32_t btex = g.tex_units[g.active_tex_unit].bound_tex;
     GlTexture* tp = find_tex(g, btex);
     if (!tp || tp->gem_handle == 0u) return;
+
+    // Level 0 copies stay on the GPU: the framebuffer rect goes straight into the texture BO.
+    const uint32_t fb_w = active_fb_width(g), fb_h = active_fb_height(g);
+    const uint32_t tw = tp->width, th = tp->height;
+    if (level == 0 && g.ready && x >= 0 && y >= 0 && static_cast<uint32_t>(x) <= fb_w &&
+        static_cast<uint32_t>(width) <= fb_w - static_cast<uint32_t>(x) && static_cast<uint32_t>(y) <= fb_h &&
+        static_cast<uint32_t>(height) <= fb_h - static_cast<uint32_t>(y) && static_cast<uint32_t>(xoffset) <= tw &&
+        static_cast<uint32_t>(width) <= tw - static_cast<uint32_t>(xoffset) && static_cast<uint32_t>(yoffset) <= th &&
+        static_cast<uint32_t>(height) <= th - static_cast<uint32_t>(yoffset)) {
+        const uint32_t col_bo = active_color_bo(g);
+        flush_tris();
+        cs_reserve(44u);
+        cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexCopy, 11u));
+        cs_push(tp->gem_handle);
+        cs_push(0u);
+        cs_push(static_cast<uint32_t>(xoffset));
+        cs_push(static_cast<uint32_t>(yoffset));
+        cs_push(col_bo != 0u ? col_bo : abi::kDrmHandleScanout);
+        cs_push(static_cast<uint32_t>(x));
+        cs_push(fb_h - static_cast<uint32_t>(y + height));
+        cs_push(static_cast<uint32_t>(width));
+        cs_push(static_cast<uint32_t>(height));
+        cs_push(abi::kTexCopyFlipY);
+        tp->pipe_stale |= kPipeStaleBase;
+        if (tp->auto_mips) tex_gen_mips(*tp);
+        g.state_dirty = true;
+        return;
+    }
 
     const size_t nbytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     auto* tmp = static_cast<uint8_t*>(usr::malloc(nbytes));
@@ -3231,6 +3326,7 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffse
                    static_cast<uint32_t>(height), static_cast<uint32_t>(width),
                    GL_RGBA, GL_UNSIGNED_BYTE, tmp, false, false);
     usr::free(tmp);
+    if (level == 0 && tp->auto_mips) tex_gen_mips(*tp);
 }
 
 void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {

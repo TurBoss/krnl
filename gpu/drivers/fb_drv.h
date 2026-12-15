@@ -113,6 +113,18 @@ struct FbDev {
     bool (*hw_upload_tex)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                           const uint32_t* pixels) = nullptr;
+    // 16-bit texels (RGB565/ARGB4444/ARGB1555) copied unconverted, ordered with the queued draws.
+    bool (*hw_upload_tex16)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                            uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                            const uint16_t* pixels) = nullptr;
+    // Copies a 32-bit colour rect into a texture level of format tex_fmt (0 ARGB8888, 1 RGB565, 2 ARGB4444,
+    // 3 ARGB1555), ordered with the queued draws; flip_y reverses the rows. False leaves it to software.
+    bool (*hw_tex_copy)(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t dst_h, uint8_t tex_fmt,
+                        uint32_t dx, uint32_t dy, uint32_t src_off, uint32_t src_pitch_px, uint32_t src_h,
+                        uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, bool flip_y) = nullptr;
+    // Writes the 2x2 box-filtered half-size level (dw x dh) of a w x h texture level of format tex_fmt.
+    bool (*hw_tex_downsample)(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t w, uint32_t h,
+                              uint8_t tex_fmt) = nullptr;
     // Optional 3D pipeline state (blend/scissor/alpha/fog/tex-meta) and programmable shader hooks.
     void (*hw_set_3d_state)(FbDev* self, uint32_t state_flags,
                             uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) = nullptr;

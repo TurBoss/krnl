@@ -21,6 +21,7 @@ enum class DrmOp : uint32_t {
     kPageFlip     = 5, // Flip / damage-present GEM handle to hardware scanout
     kCsSubmit     = 6, // Submit packed 2D/3D GPU command stream buffer
     kReadPixels   = 7, // Read rectangle of XRGB8888 pixels from GEM BO / scanout into client SHM
+                       // (levels = texture mip level; 16-bit textures are expanded to ARGB8888)
     kPipeCaps     = 8, // Write PipeCaps to client SHM (cs_shm_id, cs_shm_off) when kDrmCapPipe is set
     kModeGetModes = 9, // Write DrmModeInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
     kModeGetEdid  = 10, // Write raw EDID bytes to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.size=total EDID bytes (0 if none)
@@ -52,6 +53,9 @@ constexpr uint32_t kGemFlagMipmap      = 1u << 7; // Allocate mipmap chain stora
 constexpr uint32_t kGemFlagBuffer      = 1u << 9;  // Linear GPU buffer of `width` bytes (vertex/index/constant data)
 constexpr uint32_t kGemFlagTexture     = 1u << 10; // Typed texture/render target: width, height, fmt/levels/depth in DrmReq
 constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-bit stencil BO
+
+// kTexCopy flags
+constexpr uint32_t kTexCopyFlipY = 1u << 0; // destination row i takes source row sy + h - 1 - i (GL bottom-up reads)
 
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
@@ -190,6 +194,9 @@ enum class GpuCmdOp : uint16_t {
     kTexUploadLevel     = 0x0111, // [hdr, tex_h, level, x, y, w, h, packed_argb8888...] (7 + w*h words)
     k3dSetStencil       = 0x0112, // [hdr, func, ref, mask, writemask, sfail, zfail, zpass] (8 words)
     k3dClearDepthStencil= 0x0113, // [hdr, zbuf_h, z24_s8, clear_mask (1=Z, 2=S, 3=both)] (4 words)
+    kTexCopy            = 0x0114, // [hdr, tex_h, level, dx, dy, src_h, sx, sy, w, h, flags (kTexCopy*)] (11 words)
+                                  // copies a colour surface rect (top-down rows) into a texture level
+    kTexGenMips         = 0x0115, // [hdr, tex_h] (2 words) rebuilds the texture's mip levels from level 0 (2x2 box)
     // Programmable pipeline (0x0200+, kDrmCapPipe). Handles are GEM handles; shader ids are per client.
     // Floats are IEEE-754 single precision; state persists per client until changed.
     kPipeShaderCreate   = 0x0200, // [hdr, id, nbytes, gpu::shader wire module...]
