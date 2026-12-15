@@ -1240,8 +1240,9 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         Type nt = t;
         if (init != kNone && !erroneous(init) && nt.array < 0 && ty(init).array > 0 && ty(init).elem() == nt.elem())
             nt = ty(init);
-        if (ps && ps->type.array < 0 && ps->qual == q.q && q.q == Qual::kNone && nt.array > 0 &&
+        if (ps && ps->type.array < 0 && ps->qual == q.q && q.q == Qual::kNone && nt.arr() &&
             nt.elem() == ps->type.elem() && !(ps->flags & kSymDynIndex)) {
+            if (nt.array < 0) return kNone; // repeated unsized declaration (as Mesa)
             if (ps->max_index >= nt.array) {
                 error(nm, "array redeclared smaller than an index already used");
                 return kNone;
