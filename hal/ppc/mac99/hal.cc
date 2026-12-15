@@ -5,6 +5,7 @@
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "abi/syscall.h"
+#include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
 
@@ -39,11 +40,19 @@ constexpr uintptr_t kUserVirtBase = 0x10000000; // Segment 1 (SR1)
 constexpr size_t    kUserVirtSize = 4 * 1024 * 1024;
 constexpr size_t    kFbApertureSize = 1024 * 1024;
 constexpr uintptr_t kApertureEnd = kUserVirtBase + kUserVirtSize + kFbApertureSize;
-constexpr size_t    kMaxAspaces = 16;
+
+// User VSID = aspace * 31 within the 24-bit VSID; kernel segments use 0x1000 + sr.
+constexpr uint32_t kVsidMul = 31u, kKernVsidBase = 0x1000u, kVsidMask = 0xFFFFFFu;
+constexpr uint32_t kMaxAspaces = kVsidMask / kVsidMul;
+static_assert((kKernVsidBase + kVsidMul - 1u) / kVsidMul * kVsidMul > kKernVsidBase + 15u,
+              "user VSIDs must not alias kernel segment VSIDs");
 
 // 64 KiB Book-S Hashed Page Table (1024 PTEGs x 8 PTEs x 8 bytes = 65536 bytes).
 alignas(65536) uint32_t g_htab[16384];
-bool g_aspace_used[kMaxAspaces];
+
+// The VSID is derived from the ID; nothing else is kept per address space.
+struct AspaceRec {};
+hal::AspaceRegistry<AspaceRec> g_aspaces;
 
 hal::MemRegion g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
@@ -133,37 +142,36 @@ void init_ppc_mmu() {
     asm volatile("mtmsr %0; isync" : : "r"(msr) : "memory");
 }
 
-hal::AspaceId aspace_create() {
-    for (size_t i = 0; i < kMaxAspaces; ++i) {
-        if (!g_aspace_used[i]) {
-            g_aspace_used[i] = true;
-            return static_cast<hal::AspaceId>(i + 1);
-        }
-    }
-    return hal::kInvalidAspace;
-}
+// IBAT0/DBAT0 map the first 128 MiB of RAM 1:1 for the kernel.
+constexpr hal::PhysAddr kBat0Size = 128u * 1024 * 1024;
+
+uintptr_t phys_ptr(hal::PhysAddr pa) { return pa < kBat0Size ? static_cast<uintptr_t>(pa) : 0u; }
+
+uint32_t vsid_of(hal::AspaceId aspace) { return aspace * kVsidMul; }
+
+hal::AspaceId aspace_create() { return g_aspaces.alloc(); }
 
 void aspace_destroy(hal::AspaceId aspace) {
-    if (aspace == 0 || aspace > kMaxAspaces) return;
-    const uint32_t vsid_bits = ((aspace * 31u) & 0xFFFFFFu) << 7;
+    if (!g_aspaces.get(aspace)) return;
+    const uint32_t vsid_bits = vsid_of(aspace) << 7;
+    // Only word 0 is cleared: once V drops, a concurrent insert may take the slot.
     for (size_t i = 0; i < 16384; i += 2) {
-        if ((g_htab[i] & 0x80000000u) != 0 && (g_htab[i] & 0x7FFFFF80u) == vsid_bits) {
-            g_htab[i] = 0;
-            g_htab[i + 1] = 0;
-        }
+        if ((g_htab[i] & 0x80000000u) != 0 && (g_htab[i] & 0x7FFFFF80u) == vsid_bits) g_htab[i] = 0;
     }
+    // The ID, and with it the VSID, becomes reusable only after the TLB is clean.
+    asm volatile("sync" ::: "memory");
     for (uint32_t va = kUserVirtBase; va < kApertureEnd; va += 4096) {
         asm volatile("tlbie %0" : : "r"(va) : "memory");
     }
     asm volatile("eieio; tlbsync; sync" ::: "memory");
-    g_aspace_used[aspace - 1] = false;
+    g_aspaces.release(aspace);
 }
 
 // Reports a resident user page from its primary or secondary PTEG.
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if (aspace == 0 || aspace > kMaxAspaces) return false;
+    if (!g_aspaces.get(aspace)) return false;
     if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kApertureEnd) return false;
-    const uint32_t vsid = aspace * 31u, page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
+    const uint32_t vsid = vsid_of(aspace), page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
     const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu, hash0 = (vsid ^ page_idx) & 0x3FFu;
     const uint32_t hash1 = (~hash0) & 0x3FFu;
     const uint32_t pte0[2] = {(1u << 31) | (vsid << 7) | api, (1u << 31) | (vsid << 7) | (1u << 6) | api};
@@ -181,12 +189,12 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if (aspace == 0 || aspace > kMaxAspaces) return false;
+    if (!g_aspaces.get(aspace)) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kApertureEnd) return false;
     if (va >= kUserVirtBase + kUserVirtSize && flags != 0 && !(flags & hal::kMapDevice)) return false;
 
-    const uint32_t vsid = aspace * 31u, page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
+    const uint32_t vsid = vsid_of(aspace), page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
     const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu, hash0 = (vsid ^ page_idx) & 0x3FFu;
     const uint32_t hash1 = (~hash0) & 0x3FFu;
 
@@ -256,8 +264,8 @@ hal::AspaceId g_loaded_aspace = 0xFFFFFFFFu;
 void aspace_switch(hal::AspaceId aspace) {
     if (g_loaded_aspace == aspace) return;
     g_loaded_aspace = aspace;
-    // Switch Segment Register 1 (0x10000000..0x1FFFFFFF) to VSID = aspace * 31.
-    const uint32_t sr1 = (1u << 29) | ((aspace * 31u) & 0xFFFFFFu); // Kp=1 (user accessible via PP=2)
+    // Switch Segment Register 1 (0x10000000..0x1FFFFFFF) to the address space's VSID.
+    const uint32_t sr1 = (1u << 29) | (g_aspaces.get(aspace) ? vsid_of(aspace) : 0u); // Kp=1 (user via PP=2)
     asm volatile("mtsr 1, %0; isync" : : "r"(sr1) : "memory");
 }
 
@@ -284,9 +292,9 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
 }
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
-    if (g_loaded_aspace == 0 || g_loaded_aspace > kMaxAspaces) return false;
+    if (!g_aspaces.get(g_loaded_aspace)) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint32_t vsid = g_loaded_aspace * 31u, page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
+    const uint32_t vsid = vsid_of(g_loaded_aspace), page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
     const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu, hash0 = (vsid ^ page_idx) & 0x3FFu;
     const uint32_t hash1 = (~hash0) & 0x3FFu, pte0_pri = (1u << 31) | (vsid << 7) | api;
     const uint32_t pte0_sec = (1u << 31) | (vsid << 7) | (1u << 6) | api;
@@ -365,7 +373,10 @@ uint64_t rtc_read_epoch() {
                                                  static_cast<uint32_t>(kPpcTimebaseHz), nullptr);
 }
 
-void register_callbacks(const hal::KernelCallbacks* callbacks) { g_callbacks = callbacks; }
+void register_callbacks(const hal::KernelCallbacks* callbacks) {
+    g_callbacks = callbacks;
+    g_aspaces.init(callbacks, phys_ptr, kMaxAspaces);
+}
 bool irq_enable(hal::IrqId) { return true; }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
