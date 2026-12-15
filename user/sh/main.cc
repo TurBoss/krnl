@@ -832,12 +832,15 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     while (s[idx] != '\0') {
         const size_t off = g_tx_off;
         g_tx_off = (g_tx_off + 256) & 4095; // 16 non-overlapping 256 B chunks matching kServiceQueueCap=16
-        size_t n = 0;
-        while (s[idx] != '\0' && n < 240) {
-            sbuf[off + n] = s[idx];
+        // End the write after its last whole line, so other tasks' output lands between lines.
+        size_t n = 0, cut = 0;
+        while (s[idx + n] != '\0' && n < 240) {
+            if (s[idx + n] == '\n') cut = n + 1;
+            sbuf[off + n] = s[idx + n];
             ++n;
-            ++idx;
         }
+        if (s[idx + n] != '\0' && cut) n = cut;
+        idx += n;
         abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
                                     0, static_cast<uint32_t>(n), 0, 50);
         zc.flags = abi::kSqeFlagShm;
