@@ -162,6 +162,9 @@ ifneq ($(ARCH),x86_64)
   COMMON_FLAGS += -fno-pic -fno-pie
 endif
 
+KRNL_VERSION ?= 0.16
+KRNL_GIT_REV := $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)$(shell git diff --quiet 2>/dev/null || echo -dirty)
+
 CXXFLAGS := \
 	$(COMMON_FLAGS) \
 	-std=c++20 \
@@ -173,7 +176,9 @@ CXXFLAGS := \
 	-fno-c++-static-destructors \
 	-nostdinc++ \
 	-ffunction-sections \
-	-fdata-sections
+	-fdata-sections \
+	-DKRNL_VERSION=\"$(KRNL_VERSION)\" \
+	-DKRNL_GIT_REV=\"$(KRNL_GIT_REV)\"
 
 ASFLAGS := $(COMMON_FLAGS)
 

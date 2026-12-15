@@ -9023,13 +9023,19 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
 
+#ifndef KRNL_VERSION
+#define KRNL_VERSION "0.16"
+#endif
+#ifndef KRNL_GIT_REV
+#define KRNL_GIT_REV "unknown"
+#endif
     kwrite("[kern] krnl booting on ");
     kwrite(boot.arch_name);
     kwrite(" (");
     kwrite_uint(boot.word_bits);
     kwrite("-bit) / ");
     kwrite(boot.platform_name);
-    kwrite("\n");
+    kwrite(" " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n");
 
 #ifdef __mips__
     g_pmm.init(boot.mem_regions, boot.mem_region_count, 0xFFFFFFFF80000000ULL);

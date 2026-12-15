@@ -1910,11 +1910,18 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 [[noreturn]] void boot_common(const char* platform_name, hal::PhysAddr platform_blob) {
     asm volatile("cli");
 
+#ifndef KRNL_VERSION
+#define KRNL_VERSION "0.16"
+#endif
+#ifndef KRNL_GIT_REV
+#define KRNL_GIT_REV "unknown"
+#endif
+
     serial_init();
     init_gdt_and_tss();
     init_paging();
     {
-        const char* s = "[hal] x86_64 paging ready (";
+        const char* s = "[hal] krnl " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ") paging ready (";
         while (*s) console_putc(*s++);
         s = g_boot_efi ? "efi" : "bzimage";
         while (*s) console_putc(*s++);
@@ -2093,7 +2100,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 
 extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_table) {
     g_boot_efi = true;
-    efi_puts(system_table, "krnl: x86_64 efi_main\n");
+    efi_puts(system_table, "krnl " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ") x86_64 efi_main\n");
     probe_uefi_load_options(image_handle, system_table);
     if (g_cmdline[0] != '\0') {
         efi_puts(system_table, "krnl: cmdline=");
