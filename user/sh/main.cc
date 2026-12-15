@@ -931,13 +931,14 @@ bool cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
         return false;
     }
-    // Read to the end at an advancing offset; sh_print reuses the page, so each chunk is copied out.
+    // Read to the end at an advancing offset into one heap line, printed in a single write so
+    // other tasks' console output cannot land between the prefix and the text.
     constexpr uint32_t kChunk = 1024;
-    static char text[kChunk + 6];
+    constexpr char kPrefix[] = "[sh] ";
     char* buf = shm_buf + 2560;
-    bool prefix_sent = false;
-    char last = '\n';
-    bool any = false, ok = true;
+    char* text = nullptr;
+    size_t len = 0, cap = 0;
+    bool ok = true;
     for (uint64_t off = 0;;) {
         buf[0] = '\0';
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, kChunk, 0, 51);
@@ -952,27 +953,35 @@ bool cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         }
         const size_t lim = static_cast<size_t>(rn) < kChunk ? static_cast<size_t>(rn) : kChunk;
         size_t n = 0;
-        const size_t pfx = prefix_sent ? 0u : 5u;
-        if (!prefix_sent) {
-            text[0] = '['; text[1] = 's'; text[2] = 'h'; text[3] = ']'; text[4] = ' ';
+        while (n < lim && buf[n] != '\0') ++n;
+        const size_t need = sizeof(kPrefix) + len + n + 1; // prefix, text, newline, NUL
+        if (need > cap) {
+            cap = need * 2;
+            char* nb = static_cast<char*>(usr::malloc(cap));
+            if (!nb) {
+                ok = false;
+                break;
+            }
+            for (size_t k = 0; k < len; ++k) nb[sizeof(kPrefix) - 1 + k] = text[sizeof(kPrefix) - 1 + k];
+            usr::free(text);
+            text = nb;
         }
-        while (n < lim && buf[n] != '\0') {
-            text[pfx + n] = buf[n];
-            ++n;
-        }
-        text[pfx + n] = '\0';
-        if (n > 0) {
-            sh_print(ring, cons_fd, shm_id, shm_buf, text);
-            last = text[pfx + n - 1];
-            prefix_sent = true;
-            any = true;
-        }
+        for (size_t k = 0; k < n; ++k) text[sizeof(kPrefix) - 1 + len + k] = buf[k];
+        len += n;
         if (n < lim) break; // a NUL ends server text
         off += n;
     }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
-    if (!prefix_sent) sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] \n");
-    else if (!any || last != '\n') sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+    if (!text) {
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] \n");
+        return ok;
+    }
+    for (size_t k = 0; k + 1 < sizeof(kPrefix); ++k) text[k] = kPrefix[k];
+    size_t end = sizeof(kPrefix) - 1 + len;
+    if (len == 0 || text[end - 1] != '\n') text[end++] = '\n';
+    text[end] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, text);
+    usr::free(text);
     return ok;
 }
 
