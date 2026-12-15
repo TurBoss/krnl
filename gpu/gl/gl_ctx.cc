@@ -31,6 +31,15 @@ float clamp01(float f) {
 }
 
 void release_list(DisplayList& dl) {
+    for (DlBlock* b = dl.first; b; b = b->next) {
+        for (size_t i = 0; i < b->count; ++i) {
+            DlOp& op = b->ops[i];
+            if (!op.blob) continue;
+            if (op.kind == DlOpKind::kDrawList) release_list(*static_cast<DisplayList*>(op.blob));
+            usr::free(op.blob);
+            op.blob = nullptr;
+        }
+    }
     if (dl.first) {
         dl.last->next = g_dl_free;
         g_dl_free = dl.first;
@@ -70,6 +79,39 @@ bool dl_record(const DlOp& op) {
     }
     dl.last->ops[dl.last->count++] = op;
     return !g.rec_exec;
+}
+
+// Vertex-array draws compile to Begin/ArrayElement/End in a nested list: the arrays are read now (GL 2.1
+// section 5.4); the nested list runs as one command that is illegal inside Begin/End.
+bool dl_compile_draw(GLenum mode, GLsizei count, const GLint* first, GLenum type, const uint8_t* indices) {
+    GlContext& g = ctx();
+    if (!g.rec_list_id) return false;
+    if (g.rec_failed) return !g.rec_exec;
+    auto* sub = static_cast<DisplayList*>(usr::malloc(sizeof(DisplayList)));
+    if (!sub) {
+        g.rec_failed = true;
+        set_err(GL_OUT_OF_MEMORY);
+        return !g.rec_exec;
+    }
+    const DisplayList outer = g.recording;
+    const bool exec = g.rec_exec;
+    g.recording = {true, nullptr, nullptr}, g.rec_exec = false;
+    glBegin(mode);
+    for (GLsizei i = 0; i < count; ++i) {
+        GLint idx = first ? *first + i : 0;
+        if (!first && type == GL_UNSIGNED_BYTE) idx = indices[i];
+        else if (!first && type == GL_UNSIGNED_SHORT) { uint16_t v; __builtin_memcpy(&v, indices + 2 * i, 2); idx = v; }
+        else if (!first) { uint32_t v; __builtin_memcpy(&v, indices + 4 * i, 4); idx = static_cast<GLint>(v); }
+        glArrayElement(idx);
+    }
+    glEnd();
+    *sub = g.recording;
+    g.recording = outer, g.rec_exec = exec;
+    if (!dl_record(DlOp{DlOpKind::kDrawList, mode, {}, 0u, sub}) && (g.rec_failed || !exec)) {
+        release_list(*sub);
+        usr::free(sub);
+    }
+    return !exec;
 }
 
 void emit_state_if_dirty() {
@@ -3287,6 +3329,8 @@ void glCompressedTexSubImage2D(GLenum /*target*/, GLint /*level*/, GLint /*xoffs
 void glBegin(GLenum mode) {
     if (dl_record(DlOp{DlOpKind::kBegin, mode, {}})) return;
     GlContext& g = ctx();
+    if (mode > GL_POLYGON) return set_err(GL_INVALID_ENUM);
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     fb_draw_ok();
     g.in_begin = true;
     g.begin_mode = mode;
@@ -3299,6 +3343,7 @@ void glBegin(GLenum mode) {
 void glEnd() {
     if (dl_record(DlOp{DlOpKind::kEnd, 0u, {}})) return;
     GlContext& g = ctx();
+    if (!g.in_begin) return set_err(GL_INVALID_OPERATION);
     if (g.in_begin && (glsl_active() || ff_pipe_active())) glsl_imm_end();
     else if (g.in_begin && g.begin_mode == GL_LINE_LOOP && g.imm_cnt >= 2u) {
         submit_model_line(g.imm_verts[0], g.first_vert);
@@ -3341,9 +3386,16 @@ void glVertex2i(GLint x, GLint y) { glVertex3f(static_cast<float>(x), static_cas
 void glVertex3fv(const GLfloat* v) { if (v) glVertex3f(v[0], v[1], v[2]); }
 
 void glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2) {
+    if (dl_record(DlOp{DlOpKind::kRect, 0u, {x1, y1, x2, y2}})) return;
+    GlContext& g = ctx();
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    // One command: its Begin/Vertex/End are not compiled separately
+    const uint32_t rec = g.rec_list_id;
+    g.rec_list_id = 0u;
     glBegin(GL_QUADS);
     glVertex2f(x1, y1); glVertex2f(x2, y1); glVertex2f(x2, y2); glVertex2f(x1, y2);
     glEnd();
+    g.rec_list_id = rec;
 }
 
 void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
@@ -3489,11 +3541,17 @@ void glEndList() {
     g.rec_exec = false;
 }
 
+static void exec_list(const DisplayList& dl);
+
 void glCallList(GLuint list) {
     if (dl_record(DlOp{DlOpKind::kCallList, list, {}})) return;
     const DisplayList* found = dlist(list);
-    if (!found || !found->allocated || ctx().list_depth >= kMaxListNesting) return;
-    const DisplayList& dl = *found;
+    if (!found || !found->allocated) return;
+    exec_list(*found);
+}
+
+static void exec_list(const DisplayList& dl) {
+    if (ctx().list_depth >= kMaxListNesting) return;
     const uint32_t saved = ctx().rec_list_id;
     ctx().rec_list_id = 0u;
     ++ctx().list_depth;
@@ -3528,6 +3586,12 @@ void glCallList(GLuint list) {
             case DlOpKind::kLightModel: glLightModelfv(op.e0, op.f); break;
             case DlOpKind::kColorMaterial: glColorMaterial(op.e0, op.e1); break;
             case DlOpKind::kVertexAttrib: glVertexAttrib4f(op.e0, op.f[0], op.f[1], op.f[2], op.f[3]); break;
+            case DlOpKind::kRect:       glRectf(op.f[0], op.f[1], op.f[2], op.f[3]); break;
+            case DlOpKind::kBitmap:     bitmap_exec(op.e0, op.e1, op.f, static_cast<const uint8_t*>(op.blob)); break;
+            case DlOpKind::kDrawList:
+                if (ctx().in_begin) set_err(GL_INVALID_OPERATION);
+                else exec_list(*static_cast<const DisplayList*>(op.blob));
+                break;
             }
         }
     }
@@ -3710,6 +3774,10 @@ void glTexCoordPointer(GLint size, GLenum /*type*/, GLsizei stride, const GLvoid
 
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     GlContext& g = ctx();
+    if (g.rec_list_id && count > 0 && dl_compile_draw(mode, count, &first, 0u, nullptr)) return;
+    if (mode > GL_POLYGON) return set_err(GL_INVALID_ENUM);
+    if (count < 0) return set_err(GL_INVALID_VALUE);
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     if (!fb_draw_ok()) return;
     if (glsl_active() || ff_pipe_active()) return glsl_draw_arrays(mode, first, count);
     if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count <= 0) return;
@@ -3764,8 +3832,17 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
 }
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
-    if (!fb_draw_ok()) return;
     GlContext& g = ctx();
+    if (g.rec_list_id && count > 0 && (type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT)) {
+        const size_t sz = type == GL_UNSIGNED_BYTE ? 1u : type == GL_UNSIGNED_SHORT ? 2u : 4u;
+        const uint8_t* ib = resolve_vbo_elem(indices, g.bound_ibo, 0u, sz, static_cast<size_t>(count) * sz);
+        if (ib && dl_compile_draw(mode, count, nullptr, type, ib)) return;
+    }
+    if (mode > GL_POLYGON || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT))
+        return set_err(GL_INVALID_ENUM);
+    if (count < 0) return set_err(GL_INVALID_VALUE);
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (!fb_draw_ok()) return;
     if (glsl_active() || ff_pipe_active()) return glsl_draw_elements(mode, count, type, indices);
     if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count <= 0) return;
     const size_t idx_bytes = (type == GL_UNSIGNED_BYTE) ? 1u : ((type == GL_UNSIGNED_INT) ? 4u : 2u);

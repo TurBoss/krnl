@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "gl/gl_int.h"
 #include "core/shader/fmath.h"
+#include "core/mem.h"
 #include "core/vec.h"
 
 namespace glint {
@@ -350,17 +351,33 @@ void glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const GLvoid
 
 // Bitmap rasterization (section 3.7): set bits become fragments of the raster colour, then the
 // raster position advances by (xmove, ymove).
+// Draws an unpacked bitmap (one byte per pixel) at the raster position and advances it
+void glint::bitmap_exec(uint32_t w, uint32_t h, const float* om, const uint8_t* bits) {
+    GlContext& g = ctx();
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (!fb_draw_ok() || !g.raster_valid) return;
+    if (w && h && bits && g.glsl) {
+        gpu::Vec<uint32_t> img;
+        if (!img.resize(size_t{w} * h)) return set_err(GL_OUT_OF_MEMORY);
+        for (size_t i = 0; i < size_t{w} * h; ++i) img[i] = bits[i] ? 0xff000000u : 0u;
+        const float x0 = gpu::fmath::floor(g.raster_pos[0] - om[0]), y0 = gpu::fmath::floor(g.raster_pos[1] - om[1]);
+        if (!glsl_draw_image(PixDraw::kBitmap, img.data(), w, h, x0, y0, x0 + w, y0 + h))
+            return set_err(GL_OUT_OF_MEMORY);
+    }
+    g.raster_pos[0] += om[2];
+    g.raster_pos[1] += om[3];
+}
+
 void glBitmap(GLsizei w, GLsizei h, GLfloat xorig, GLfloat yorig, GLfloat xmove, GLfloat ymove,
               const GLubyte* bitmap) {
     using namespace glint;
     GlContext& g = ctx();
     if (w < 0 || h < 0) return set_err(GL_INVALID_VALUE);
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
-    if (!fb_draw_ok() || !g.raster_valid) return;
-    if (w && h && bitmap && g.glsl) {
-        const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
-        gpu::Vec<uint32_t> img;
-        if (!img.resize(size_t{uw} * uh)) return set_err(GL_OUT_OF_MEMORY);
+    const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
+    // Unpacked with the current pixel store state, so a display list keeps the bits of compile time
+    auto* bits = static_cast<uint8_t*>(bitmap && uw && uh ? usr::malloc(size_t{uw} * uh) : nullptr);
+    if (bitmap && uw && uh && !bits) return set_err(GL_OUT_OF_MEMORY);
+    if (bits) {
         const size_t row_bits = g.unpack_row_len ? g.unpack_row_len : uw;
         const size_t align = g.unpack_align ? g.unpack_align : 1u;
         const size_t stride = (row_bits + 7u) / 8u, row_bytes = (stride + align - 1u) / align * align;
@@ -369,14 +386,20 @@ void glBitmap(GLsizei w, GLsizei h, GLfloat xorig, GLfloat yorig, GLfloat xmove,
             for (uint32_t x = 0; x < uw; ++x) {
                 const size_t bit = g.unpack_skip_px + x;
                 const uint8_t b = row[bit >> 3];
-                const bool set = g.unpack_lsb ? (b >> (bit & 7u)) & 1u : (b >> (7u - (bit & 7u))) & 1u;
-                img[size_t{y} * uw + x] = set ? 0xff000000u : 0u;
+                bits[size_t{y} * uw + x] = g.unpack_lsb ? (b >> (bit & 7u)) & 1u : (b >> (7u - (bit & 7u))) & 1u;
             }
         }
-        const float x0 = gpu::fmath::floor(g.raster_pos[0] - xorig), y0 = gpu::fmath::floor(g.raster_pos[1] - yorig);
-        if (!glsl_draw_image(PixDraw::kBitmap, img.data(), uw, uh, x0, y0, x0 + w, y0 + h))
-            return set_err(GL_OUT_OF_MEMORY);
     }
-    g.raster_pos[0] += xmove;
-    g.raster_pos[1] += ymove;
+    const float om[4] = {xorig, yorig, xmove, ymove};
+    if (g.rec_list_id) {
+        DlOp op{DlOpKind::kBitmap, uw, {xorig, yorig, xmove, ymove}, uh, bits};
+        const bool only = dl_record(op);
+        if (!g.rec_failed) {
+            if (!only) bitmap_exec(uw, uh, om, bits); // the list owns bits
+            return;
+        }
+        if (only) return usr::free(bits);
+    }
+    bitmap_exec(uw, uh, om, bits);
+    usr::free(bits);
 }
