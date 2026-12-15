@@ -10,6 +10,7 @@
 
 extern "C" {
 extern char _trap_stack_top[];
+extern char _kernel_end[];
 
 void hal_gdt_flush(uint32_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp);
@@ -216,8 +217,12 @@ struct [[gnu::packed]] Tss32 {
     uint8_t  iomap[8193];
 };
 
-GdtEntry g_gdt[5 + hal::kMaxCpus];
+GdtEntry g_gdt[6 + hal::kMaxCpus];
 Tss32 g_tss[hal::kMaxCpus]{};
+// Double faults switch to their own task and stack so a broken kernel stack is reported instead of resetting.
+constexpr uint32_t kDfTssIdx = 5u + hal::kMaxCpus;
+Tss32 g_df_tss{};
+alignas(16) uint8_t g_df_stack[8192];
 DescriptorPtr g_gdt_ptr{};
 bool g_tss_io_open[hal::kMaxCpus]{};
 alignas(16) uint8_t g_trap_stack[hal::kMaxCpus][16384];
@@ -301,6 +306,104 @@ void set_gdt_entry(size_t idx, uint32_t base, uint32_t limit, uint8_t access, ui
     g_gdt[idx].base_high = static_cast<uint8_t>((base >> 24) & 0xFF);
 }
 
+extern uint32_t g_kern_pd[1024];
+
+void df_hex(const char* name, uint32_t v) {
+    char b[20];
+    size_t n = 0;
+    while (*name) b[n++] = *name++;
+    b[n++] = '=';
+    for (int i = 7; i >= 0; --i) b[n++] = "0123456789abcdef"[(v >> (i * 4)) & 0xFu];
+    b[n++] = ' ';
+    console_write(b, n);
+}
+
+// Entered by the #DF task gate: the faulting context is in the TSS named by the back link.
+[[noreturn]] void df_task() {
+    const uint32_t idx = g_df_tss.prev_tss >> 3;
+    uint32_t cr2;
+    asm volatile("mov %%cr2, %0" : "=r"(cr2));
+    static constexpr char kHdr[] = "\n[hal] DOUBLE FAULT ";
+    console_write(kHdr, sizeof(kHdr) - 1);
+    df_hex("tss", idx);
+    df_hex("cr2", cr2);
+    if (idx >= 5u && idx < kDfTssIdx) {
+        const Tss32& t = g_tss[idx - 5u];
+        df_hex("cpu", idx - 5u);
+        df_hex("eip", t.eip), df_hex("cs", t.cs), df_hex("eflags", t.eflags), df_hex("cr3", t.cr3);
+        console_write("\n", 1);
+        df_hex("eax", t.eax), df_hex("ebx", t.ebx), df_hex("ecx", t.ecx), df_hex("edx", t.edx);
+        df_hex("esi", t.esi), df_hex("edi", t.edi), df_hex("ebp", t.ebp), df_hex("esp", t.esp);
+        df_hex("esp0", t.esp0);
+        console_write("\n", 1);
+        // Only the identity-mapped kernel image is known to be readable here.
+        const uint32_t lo = 0x00100000u, hi = reinterpret_cast<uint32_t>(_kernel_end);
+        for (uint32_t i = 0; i < 16u; ++i) {
+            const uint32_t a = t.esp + i * 4u;
+            if (a < lo || a + 4u > hi) break;
+            df_hex("", *reinterpret_cast<const uint32_t*>(a));
+        }
+        console_write("\n", 1);
+    }
+    for (;;) asm volatile("cli; hlt");
+}
+
+// Per-CPU event log in RAM below the 8 MiB boot reservation; it survives a warm reset and is printed at
+// the next boot, the only trace a triple fault leaves. A deliberate reboot or shutdown clears it.
+constexpr uint32_t kCrumbBase = 0x007F0000u, kCrumbMagic = 0x6b726e6cu, kCrumbEvents = 48;
+enum : uint32_t { kCrumbTrap = 1, kCrumbSwitch, kCrumbDestroy };
+struct Crumb {
+    uint32_t tsc, kind, a, b;
+};
+struct CrumbCpu {
+    uint32_t magic, pos;
+    Crumb ev[kCrumbEvents];
+};
+bool g_crumbs_on = false;
+
+CrumbCpu* crumbs() { return reinterpret_cast<CrumbCpu*>(kCrumbBase); }
+
+void crumb(uint32_t cpu, uint32_t kind, uint32_t a, uint32_t b) {
+    if (!g_crumbs_on || cpu >= hal::kMaxCpus) return;
+    CrumbCpu& c = crumbs()[cpu];
+    uint32_t lo, hi;
+    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    c.ev[c.pos % kCrumbEvents] = Crumb{lo, kind, a, b};
+    ++c.pos;
+}
+
+void crumbs_clear() {
+    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) crumbs()[c].magic = 0, crumbs()[c].pos = 0;
+}
+
+void crumbs_report_and_arm() {
+    if (reinterpret_cast<uint32_t>(_kernel_end) > kCrumbBase) return;
+    static constexpr const char* kKind[] = {"?", "trap", "switch", "destroy"};
+    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) {
+        const CrumbCpu& cc = crumbs()[c];
+        if (cc.magic != kCrumbMagic || !cc.pos) continue;
+        static constexpr char kHdr[] = "[hal] events before the last reset: ";
+        console_write(kHdr, sizeof(kHdr) - 1);
+        df_hex("cpu", c), df_hex("count", cc.pos);
+        console_write("\n", 1);
+        const uint32_t n = cc.pos < kCrumbEvents ? cc.pos : kCrumbEvents;
+        const uint32_t last = cc.ev[(cc.pos - 1u) % kCrumbEvents].tsc;
+        for (uint32_t i = cc.pos - n; i < cc.pos; ++i) {
+            const Crumb& e = cc.ev[i % kCrumbEvents];
+            const char* k = kKind[e.kind < 4u ? e.kind : 0u];
+            console_write("  ", 2);
+            size_t kl = 0;
+            while (k[kl]) ++kl;
+            console_write(k, kl);
+            console_write(" ", 1);
+            df_hex("a", e.a), df_hex("b", e.b), df_hex("dtsc", last - e.tsc);
+            console_write("\n", 1);
+        }
+    }
+    for (uint32_t c = 0; c < hal::kMaxCpus; ++c) crumbs()[c].pos = 0, crumbs()[c].magic = kCrumbMagic;
+    g_crumbs_on = true;
+}
+
 void init_gdt_and_tss() {
     set_gdt_entry(0, 0, 0, 0, 0);
     set_gdt_entry(1, 0, 0xFFFFF, 0x9A, 0xCF);
@@ -325,6 +428,16 @@ void init_gdt_and_tss() {
         g_tss_io_open[c] = false;
         set_gdt_entry(5u + c, reinterpret_cast<uint32_t>(&g_tss[c]), sizeof(Tss32) - 1, 0x89, 0x00);
     }
+
+    g_df_tss.ss0 = g_df_tss.ss = g_df_tss.ds = g_df_tss.es = g_df_tss.fs = g_df_tss.gs = 0x10;
+    g_df_tss.cs = 0x08;
+    g_df_tss.eip = reinterpret_cast<uint32_t>(&df_task);
+    g_df_tss.esp = g_df_tss.esp0 = reinterpret_cast<uint32_t>(&g_df_stack[sizeof(g_df_stack)]);
+    g_df_tss.eflags = 0x2u;
+    g_df_tss.cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
+    g_df_tss.iomap_base = static_cast<uint16_t>(sizeof(Tss32));
+    for (uint8_t& b : g_df_tss.iomap) b = 0xFFu;
+    set_gdt_entry(kDfTssIdx, reinterpret_cast<uint32_t>(&g_df_tss), sizeof(Tss32) - 1, 0x89, 0x00);
 
     g_gdt_ptr.limit = sizeof(g_gdt) - 1;
     g_gdt_ptr.base = reinterpret_cast<uint32_t>(&g_gdt[0]);
@@ -569,6 +682,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (aspace == 0 || aspace > kMaxAspaces) return;
     const size_t slot = aspace - 1;
     const uint32_t cpu = current_cpu_id();
+    crumb(cpu, kCrumbDestroy, aspace, reinterpret_cast<uint32_t>(g_aspace_pd[slot]));
     if (g_loaded_aspace[cpu] == aspace) {
         g_loaded_aspace[cpu] = 0;
         const uint32_t cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
@@ -667,6 +781,7 @@ void aspace_switch(hal::AspaceId aspace) {
     if (aspace > 0 && aspace <= kMaxAspaces && g_aspace_pd[aspace - 1] != nullptr) {
         cr3 = reinterpret_cast<uint32_t>(g_aspace_pd[aspace - 1]);
     }
+    crumb(cpu, kCrumbSwitch, aspace, cr3);
     asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
 
@@ -724,7 +839,7 @@ void set_idt_gate(uint8_t vec, void (*handler)(), uint8_t type_attr) {
 
 void init_idt_and_pic() {
     for (uint16_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(i), hal_exc_default_entry, 0x8E);
-    set_idt_gate(8,  hal_exc_err_entry, 0x8E);
+    g_idt[8] = IdtEntry{0, static_cast<uint16_t>(kDfTssIdx * 8u), 0, 0x85, 0}; // task gate
     set_idt_gate(10, hal_exc_err_entry, 0x8E);
     set_idt_gate(11, hal_exc_err_entry, 0x8E);
     set_idt_gate(12, hal_exc_err_entry, 0x8E);
@@ -1041,6 +1156,7 @@ void wait_for_interrupt() {
 }
 
 [[noreturn]] void shutdown() {
+    crumbs_clear();
     if (g_acpi.pm1a_cnt != 0) {
         const uint16_t typa = g_acpi.s5_valid ? g_acpi.s5_typa : 5u;
         outw(g_acpi.pm1a_cnt, static_cast<uint16_t>((typa << 10) | (1u << 13)));
@@ -1056,6 +1172,7 @@ void wait_for_interrupt() {
 
 [[noreturn]] void reboot() {
     asm volatile("cli");
+    crumbs_clear();
     if (g_acpi.reset_supported && g_acpi.reset_addr != 0) {
         if (g_acpi.reset_space == 1u && g_acpi.reset_addr < 0x10000ULL) {
             outb(static_cast<uint16_t>(g_acpi.reset_addr), g_acpi.reset_value);
@@ -1222,6 +1339,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId)) {
 extern "C" void hal_trap_handler(TrapFrame* frame) {
     const uint32_t cpu = current_cpu_id();
     const bool from_user = (frame->cs & 3u) == 3u;
+    if (frame->vector != 0xF1 && frame->vector != 0x20) crumb(cpu, kCrumbTrap, frame->vector | (from_user ? 0x100u : 0u), frame->eip);
     if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
     TrapFrame* caller = from_user ? g_current_task[cpu] : nullptr;
 
@@ -1340,6 +1458,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     serial_init();
     discover_multiboot_memory(multiboot_magic, multiboot_info);
     init_gdt_and_tss();
+    crumbs_report_and_arm();
     init_paging_pse();
     if (const uint64_t rsdp = hal::acpi_find_rsdp_bios()) {
         const uint32_t limit = acpi_window_map(rsdp);
