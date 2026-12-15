@@ -1072,6 +1072,32 @@ PerCpu g_per_cpu[hal::kMaxCpus]{};
 uint32_t g_online_cpu_mask = 1u;
 uint32_t g_online_cpu_count = 1u;
 uint32_t g_tlb_shootdowns = 0u;
+
+// /proc/perf PC sampling: "on [samples]" arms it, each tick then records the interrupted task's user PC (the
+// syscall entry while in the kernel) and its caller, and reads report the most frequent PCs and PC/caller pairs.
+struct PcSample {
+    uint32_t task;
+    hal::Word pc, caller;
+};
+constexpr size_t kPcDefaultSamples = 1u << 16;
+kern::Vec<PcSample> g_pc_ring; // reallocated only while sampling is off and no tick uses it
+uint32_t g_pc_pos = 0u, g_pc_users = 0u;
+bool g_pc_on = false;
+
+// Return address of the frame at fp: one word above the frame pointer, one below it on RISC-V; 0 where the
+// frame layout is not a fixed fp chain. The HAL copy walks the page tables and never faults.
+hal::Word pc_caller(hal::Word fp) {
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
+    const hal::Word at = fp + sizeof(hal::Word);
+#elif defined(__riscv)
+    const hal::Word at = fp - sizeof(hal::Word);
+#else
+    const hal::Word at = 0;
+#endif
+    hal::Word ra = 0;
+    if (!fp || !at || !g_hal->copy_from_user(&ra, static_cast<hal::VirtAddr>(at), sizeof(ra))) return 0;
+    return ra;
+}
 volatile uint32_t g_tlb_ack_mask = 0u;
 
 inline hal::CpuId current_cpu() {
@@ -2463,6 +2489,18 @@ int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len,
     return emit_read_span(sqe, reinterpret_cast<const uint8_t*>(data) + file_off, data_len - file_off, nul_terminate_shm);
 }
 
+// First bytes of a write to a virtual file, from the caller's buffer or its shared-memory segment.
+bool write_payload(Task* t, const abi::Sqe& sqe, char* buf, size_t cap, size_t& n) {
+    n = sqe.len < cap ? sqe.len : cap;
+    if ((sqe.flags & abi::kSqeFlagShm) != 0) {
+        const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
+        const hal::VirtAddr sva = shm_user_va(t, sid);
+        return validate_shm_range(sid, sqe.offset, n) && sva != 0 &&
+               copy_from_user(buf, sva + static_cast<hal::VirtAddr>(sqe.offset), n);
+    }
+    return n == 0 || copy_from_user(buf, static_cast<hal::VirtAddr>(sqe.addr), n);
+}
+
 int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == sqe.opcode) {
         t->pending_ipc_done = false;
@@ -2485,6 +2523,25 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(sqe.len);
     }
     if (fd.kind == FdKind::kProcPerf) {
+        char cmd[32]{};
+        size_t clen = 0;
+        if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, clen)) return abi::kErrInval;
+        if (cmd[0] == 'o' && cmd[1] == 'f' && cmd[2] == 'f') __atomic_store_n(&g_pc_on, false, __ATOMIC_RELEASE);
+        if (cmd[0] == 'o' && cmd[1] == 'n') {
+            __atomic_store_n(&g_pc_on, false, __ATOMIC_RELEASE);
+            size_t want = 0;
+            for (size_t i = 2; i < clen && (cmd[i] == ' ' || (cmd[i] >= '0' && cmd[i] <= '9')); ++i)
+                if (cmd[i] != ' ' && want < (size_t{1} << 24)) want = want * 10 + static_cast<size_t>(cmd[i] - '0');
+            want = want ? want : kPcDefaultSamples;
+            if (want != g_pc_ring.size()) {
+                while (__atomic_load_n(&g_pc_users, __ATOMIC_ACQUIRE)) {} // ticks still using the old ring
+                g_pc_ring.release();
+                if (g_pc_ring.reserve(want))
+                    for (size_t i = 0; i < want; ++i) g_pc_ring.push_back(PcSample{0u, 0u, 0u});
+            }
+            __atomic_store_n(&g_pc_pos, 0u, __ATOMIC_RELEASE);
+            if (!g_pc_ring.empty()) __atomic_store_n(&g_pc_on, true, __ATOMIC_RELEASE);
+        }
         g_perf_syscalls = 0;
         g_perf_irq_waits = 0;
         g_perf_irq_timeouts = 0;
@@ -2502,17 +2559,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcRtc) {
         char cmd[32]{};
-        size_t n = sqe.len < sizeof(cmd) - 1 ? sqe.len : sizeof(cmd) - 1;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
-            const hal::VirtAddr sva = shm_user_va(t, sid);
-            if (!validate_shm_range(sid, sqe.offset, n) || sva == 0 ||
-                !copy_from_user(cmd, sva + static_cast<hal::VirtAddr>(sqe.offset), n)) {
-                return abi::kErrInval;
-            }
-        } else if (n > 0 && !copy_from_user(cmd, static_cast<hal::VirtAddr>(sqe.addr), n)) {
-            return abi::kErrInval;
-        }
+        size_t n = 0;
+        if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, n)) return abi::kErrInval;
         uint64_t val = 0;
         bool any = false;
         for (size_t i = 0; i < n && cmd[i] >= '0' && cmd[i] <= '9'; ++i) {
@@ -2527,17 +2575,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kDevPower) {
         if ((t->caps & abi::kCapSuper) == 0 && t->uid != 0) return abi::kErrPerm;
         char cmd[16]{};
-        size_t n = sqe.len < sizeof(cmd) - 1 ? sqe.len : sizeof(cmd) - 1;
-        if ((sqe.flags & abi::kSqeFlagShm) != 0) {
-            const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
-            const hal::VirtAddr sva = shm_user_va(t, sid);
-            if (!validate_shm_range(sid, sqe.offset, n) || sva == 0 ||
-                !copy_from_user(cmd, sva + static_cast<hal::VirtAddr>(sqe.offset), n)) {
-                return abi::kErrInval;
-            }
-        } else if (n > 0 && !copy_from_user(cmd, static_cast<hal::VirtAddr>(sqe.addr), n)) {
-            return abi::kErrInval;
-        }
+        size_t n = 0;
+        if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, n)) return abi::kErrInval;
         while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' || cmd[n - 1] == ' ')) --n;
         if (str_eq(cmd, n, "reboot") || str_eq(cmd, n, "reset") || str_eq(cmd, n, "poweroff") || str_eq(cmd, n, "halt")) {
             kcons_reclaim();
@@ -2820,6 +2859,48 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return static_cast<int32_t>(len);
 }
 
+// Counts the sampled task/PC (with_caller: task/PC/caller) keys in an open-addressed table and lists the most frequent.
+void perf_pc_table(kern::String& out, uint32_t n, bool with_caller, uint32_t top) {
+    struct Hit {
+        uint32_t task;
+        hal::Word pc, caller;
+        uint32_t n;
+    };
+    size_t cap = 64;
+    while (cap < 2u * n) cap *= 2;
+    kern::Vec<Hit> tab;
+    if (!tab.reserve(cap)) return;
+    for (size_t i = 0; i < cap; ++i) tab.push_back(Hit{0u, 0u, 0u, 0u});
+    for (uint32_t i = 0; i < n; ++i) {
+        const PcSample sm = g_pc_ring[i];
+        const hal::Word caller = with_caller ? sm.caller : 0;
+        size_t h = (static_cast<size_t>(sm.pc) * 2654435761u ^ static_cast<size_t>(caller) * 40503u ^ sm.task) & (cap - 1);
+        while (tab[h].n && (tab[h].task != sm.task || tab[h].pc != sm.pc || tab[h].caller != caller)) h = (h + 1) & (cap - 1);
+        if (!tab[h].n) tab[h].task = sm.task, tab[h].pc = sm.pc, tab[h].caller = caller;
+        ++tab[h].n;
+    }
+    for (uint32_t k = 0; k < top; ++k) {
+        size_t best = cap;
+        for (size_t h = 0; h < cap; ++h)
+            if (tab[h].n && (best == cap || tab[h].n > tab[best].n)) best = h;
+        if (best == cap) break;
+        if (with_caller)
+            out.fmt("call #%u %llx %llx %u\n", tab[best].task, static_cast<unsigned long long>(tab[best].pc),
+                    static_cast<unsigned long long>(tab[best].caller), tab[best].n);
+        else
+            out.fmt("pc #%u %llx %u\n", tab[best].task, static_cast<unsigned long long>(tab[best].pc), tab[best].n);
+        tab[best].n = 0;
+    }
+}
+
+void perf_pc_report(kern::String& out) {
+    const uint32_t taken = __atomic_load_n(&g_pc_pos, __ATOMIC_ACQUIRE);
+    const uint32_t n = taken < g_pc_ring.size() ? taken : static_cast<uint32_t>(g_pc_ring.size());
+    out.fmt("pc samples=%u window=%u\n", taken, static_cast<uint32_t>(g_pc_ring.size()));
+    perf_pc_table(out, n, false, 48);
+    perf_pc_table(out, n, true, 48);
+}
+
 int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kRead)) {
         t->pending_ipc_done = false;
@@ -2940,6 +3021,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     core, g_tasks[i].cpu_ticks, g_tasks[i].switches, g_tasks[i].syscalls,
                     static_cast<uint32_t>(g_tasks[i].owned.size()));
         }
+        if (__atomic_load_n(&g_pc_on, __ATOMIC_ACQUIRE)) perf_pc_report(out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcTop) {
@@ -8289,6 +8371,18 @@ void on_timer_tick() {
     bool fast_ok = ready_mask_lock_free && !timer_due && !sample_load && !kcons_due;
     if (!idle && cur_idx < kMaxTasks) {
         __atomic_fetch_add(&g_tasks[cur_idx].cpu_ticks, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_pc_users, 1u, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&g_pc_on, __ATOMIC_ACQUIRE)) {
+            hal::CtxReg r;
+            hal::Word pc = 0, fp = 0;
+            for (uint32_t i = 0; g_hal->ctx_reg(&g_tasks[cur_idx].ctx, i, r); ++i) {
+                if (r.role == hal::RegRole::kPc) pc = r.value;
+                else if (r.role == hal::RegRole::kFp) fp = r.value;
+            }
+            const uint32_t at = __atomic_fetch_add(&g_pc_pos, 1u, __ATOMIC_RELAXED);
+            g_pc_ring[at % g_pc_ring.size()] = PcSample{g_tasks[cur_idx].id, pc, pc_caller(fp)};
+        }
+        __atomic_fetch_sub(&g_pc_users, 1u, __ATOMIC_ACQ_REL);
         uint8_t slice = __atomic_load_n(&g_tasks[cur_idx].time_slice, __ATOMIC_RELAXED);
         if (slice > 0) {
             --slice;
