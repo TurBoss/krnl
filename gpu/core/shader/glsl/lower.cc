@@ -971,7 +971,11 @@ Val Lower::intrin(const Node& n) {
     case In::kAll: return reduce(a[0], Op::kAnd);
     case In::kNot: return alu(Op::kNot, rt, a[0]);
     case In::kDFdx: return f1(Op::kDdx, a[0]);
-    case In::kDFdy: return f1(Op::kDdy, a[0]);
+    case In::kDFdy: {
+        Val y = f1(Op::kDdy, a[0]);
+        y.neg = !y.neg;
+        return y;
+    }
     case In::kFwidth: {
         Val x = f1(Op::kDdx, a[0]), y = f1(Op::kDdy, a[0]);
         x.abs = y.abs = true;

@@ -700,9 +700,11 @@ struct GcnShaderProg {
     }
 
     // DS_SWIZZLE_B32 (64-bit): quad-lane swizzle for dFdx / dFdy without LDS allocation
+    // Opcode is 53 (0x35) at bit 18 on SI/CIK, and 61 (0x3D) at bit 17 on VI.
     void ds_swizzle_b32(uint8_t vdst, uint8_t vsrc, uint16_t offset16) {
+        const uint32_t op = (gen == GcnGen::kVi) ? 61u : 53u;
         const uint32_t op_shift = (gen == GcnGen::kVi) ? 17u : 18u;
-        emit(0xD8000000u | (61u << op_shift) | static_cast<uint32_t>(offset16));
+        emit(0xD8000000u | (op << op_shift) | static_cast<uint32_t>(offset16));
         emit((static_cast<uint32_t>(vdst) << 24) | static_cast<uint32_t>(vsrc));
     }
 

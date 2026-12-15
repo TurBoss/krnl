@@ -489,6 +489,7 @@ void glPerspective(GLfloat fovy_deg, GLfloat aspect, GLfloat znear, GLfloat zfar
 // Lighting, Materials & Fog
 void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz);
 void glNormal3fv(const GLfloat* v);
+void glLightf(GLenum light, GLenum pname, GLfloat param);
 void glLightfv(GLenum light, GLenum pname, const GLfloat* params);
 void glLightModelfv(GLenum pname, const GLfloat* params);
 void glLightModeli(GLenum pname, GLint param);
@@ -838,6 +839,13 @@ void   glColor4d(GLdouble r, GLdouble g, GLdouble b, GLdouble a);
 void   glTexCoord1f(GLfloat s);
 void   glTexCoord3f(GLfloat s, GLfloat t, GLfloat r);
 void   glTexCoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q);
+void   glTexCoord4fv(const GLfloat* v);
+void   glEdgeFlag(GLboolean flag);
+void   glEdgeFlagv(const GLboolean* flag);
+void   glLineStipple(GLint factor, GLushort pattern);
+void   glRasterPos2f(GLfloat x, GLfloat y);
+void   glRasterPos2i(GLint x, GLint y);
+void   glRasterPos2fv(const GLfloat* v);
 
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);

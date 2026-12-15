@@ -549,6 +549,45 @@ bool compile_ff(gpu::shader::Stage stage, sl::Shader& out) {
     return sl::compile(stage, src, cstr_len(src), S()->opt, out);
 }
 
+bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stage stage,
+                            sl::Shader& out, Vec<char>& log) {
+    Vec<char> joined;
+    bool have_version = false;
+    for (GLuint name : p.attached) {
+        Obj* o = obj(name);
+        if (!o || o->kind != kObjShader || o->s->type != gl_stage) continue;
+        const char* s = o->s->src.data();
+        const size_t n = o->s->src.size();
+        size_t pos = 0;
+        while (pos < n) {
+            size_t eol = pos;
+            while (eol < n && s[eol] != '\n') ++eol;
+            size_t next = (eol < n) ? (eol + 1) : n;
+            size_t p0 = pos;
+            while (p0 < eol && (s[p0] == ' ' || s[p0] == '\t')) ++p0;
+            bool is_ver = (eol - p0 >= 8 && s[p0] == '#' &&
+                           s[p0 + 1] == 'v' && s[p0 + 2] == 'e' && s[p0 + 3] == 'r' &&
+                           s[p0 + 4] == 's' && s[p0 + 5] == 'i' && s[p0 + 6] == 'o' && s[p0 + 7] == 'n');
+            if (is_ver) {
+                if (!have_version) {
+                    have_version = true;
+                    joined.append(s + pos, next - pos);
+                }
+            } else {
+                joined.append(s + pos, next - pos);
+            }
+            pos = next;
+        }
+        joined.push('\n');
+    }
+    if (!sl::compile(stage, joined.data(), joined.size(), S()->opt, out)) {
+        log.clear();
+        log.append(out.log.data(), out.log.size());
+        return false;
+    }
+    return true;
+}
+
 void link_program(ProgObj& p) {
     GlslState* st = S();
     release_link(p);
@@ -564,12 +603,20 @@ void link_program(ProgObj& p) {
         else fs = &o->s->sh, ++nfs;
         if (!o->s->compiled) return set_log(p.log, "error: attached shader is not compiled");
     }
-    if (nvs > 1 || nfs > 1) return set_log(p.log, "error: one shader object per stage is supported");
     if (!nvs && !nfs) return set_log(p.log, "error: no shaders attached");
     sl::Shader ffv, fff;
-    if (!vs && !compile_ff(gpu::shader::Stage::kVertex, ffv)) return set_log(p.log, "error: fixed-function vertex stage");
-    if (!fs && !compile_ff(gpu::shader::Stage::kFragment, fff))
+    if (nvs > 1) {
+        if (!compile_combined_stage(p, GL_VERTEX_SHADER, gpu::shader::Stage::kVertex, ffv, p.log)) return;
+        vs = &ffv;
+    } else if (!vs && !compile_ff(gpu::shader::Stage::kVertex, ffv)) {
+        return set_log(p.log, "error: fixed-function vertex stage");
+    }
+    if (nfs > 1) {
+        if (!compile_combined_stage(p, GL_FRAGMENT_SHADER, gpu::shader::Stage::kFragment, fff, p.log)) return;
+        fs = &fff;
+    } else if (!fs && !compile_ff(gpu::shader::Stage::kFragment, fff)) {
         return set_log(p.log, "error: fixed-function fragment stage");
+    }
     Vec<sl::AttribBinding> binds;
     for (size_t i = 0; i < p.bind_off.size(); ++i) binds.push({p.bind_names.data() + p.bind_off[i], p.bind_loc[i]});
     if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), p.prg)) {

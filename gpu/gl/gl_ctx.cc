@@ -2116,6 +2116,13 @@ void glTexCoord4f(GLfloat s, GLfloat t, GLfloat /*r*/, GLfloat q) {
     if (q != 0.0f && q != 1.0f) glTexCoord2f(s / q, t / q);
     else glTexCoord2f(s, t);
 }
+void glTexCoord4fv(const GLfloat* v) { if (v) glTexCoord4f(v[0], v[1], v[2], v[3]); }
+void glEdgeFlag(GLboolean /*flag*/) {}
+void glEdgeFlagv(const GLboolean* /*flag*/) {}
+void glLineStipple(GLint /*factor*/, GLushort /*pattern*/) {}
+void glRasterPos2f(GLfloat /*x*/, GLfloat /*y*/) {}
+void glRasterPos2i(GLint x, GLint y) { glRasterPos2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y)); }
+void glRasterPos2fv(const GLfloat* v) { if (v) glRasterPos2f(v[0], v[1]); }
 
 void glGetBooleanv(GLenum pname, GLboolean* params) {
     if (!params) return;
@@ -2285,6 +2292,10 @@ void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz) {
 }
 
 void glNormal3fv(const GLfloat* v) { if (v) glNormal3f(v[0], v[1], v[2]); }
+
+void glLightf(GLenum light, GLenum pname, GLfloat param) {
+    glLightfv(light, pname, &param);
+}
 
 void glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
     if (light < GL_LIGHT0 || light >= GL_LIGHT0 + kMaxGlLights || !params) { set_err(GL_INVALID_ENUM); return; }
@@ -3781,6 +3792,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC_ALIAS(glIsQueryARB, glIsQuery),
         GL_PROC(glLightModelfv),
         GL_PROC(glLightModeli),
+        GL_PROC(glLightf),
         GL_PROC(glLightfv),
         GL_PROC(glLineWidth),
         GL_PROC(glLoadIdentity),
@@ -3843,6 +3855,13 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glTexCoord2fv),
         GL_PROC(glTexCoord3f),
         GL_PROC(glTexCoord4f),
+        GL_PROC(glTexCoord4fv),
+        GL_PROC(glEdgeFlag),
+        GL_PROC(glEdgeFlagv),
+        GL_PROC(glLineStipple),
+        GL_PROC(glRasterPos2f),
+        GL_PROC(glRasterPos2i),
+        GL_PROC(glRasterPos2fv),
         GL_PROC(glTexCoordPointer),
         GL_PROC(glTexEnvf),
         GL_PROC(glTexEnvfv),
