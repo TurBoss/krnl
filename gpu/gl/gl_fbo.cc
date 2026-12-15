@@ -898,7 +898,7 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
                     else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
                     else if (base == GL_RGB) v[3] = 1.0f;
                     uint8_t* o = dst + (g.pack_skip_rows + y + r) * stride + (g.pack_skip_px + x + c) * bpp;
-                    px_pack(format, type, v, o);
+                    px_pack(format, type, v, o, true);
                 }
         }
     }
