@@ -1075,10 +1075,12 @@ void upload_tex_subrect(uint32_t gem_handle, uint32_t level, uint8_t tex_fmt, GL
 using namespace glint;
 
 bool glCreateContext() {
-    return glCreateContextWithBuffering(GL_TRUE);
+    return glCreateWindowContext(GL_TRUE, 0, 0);
 }
 
-GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
+GLboolean glCreateContextWithBuffering(GLboolean double_buffer) { return glCreateWindowContext(double_buffer, 0, 0); }
+
+GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei win_h) {
     for (size_t i = 0u; i < sizeof(GlContext); ++i) g_gl_storage[i] = 0u;
     if (g_dlists) {
         for (size_t i = 0; i < g_dlists->size(); ++i) release_list((*g_dlists)[i]);
@@ -1192,19 +1194,23 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     abi::DrmResp res{};
     if (!drm_call(q, &res)) return false;
 
-    g.width  = res.width;
-    g.height = res.height;
+    // The window is the bottom left of buffers with the screen's pitch, so GL and buffer rows flip alike;
+    // a window taller than the screen makes them taller
+    g.win_w = win_w > 0 && static_cast<uint32_t>(win_w) < res.width ? static_cast<uint32_t>(win_w) : res.width;
+    g.win_h = win_h > 0 ? static_cast<uint32_t>(win_h) : res.height;
+    g.width = res.width, g.height = g.win_h > res.height ? g.win_h : res.height;
     g.caps   = res.caps;
     for (size_t i = 0; i < sizeof(g.driver); ++i) g.driver[i] = res.driver[i];
-    g.vp = ViewportState{0.0f, 0.0f, static_cast<float>(res.width), static_cast<float>(res.height), 0.0f, 1.0f};
-    g.sc_gl[2] = static_cast<int32_t>(res.width), g.sc_gl[3] = static_cast<int32_t>(res.height);
+    g.vp = ViewportState{0.0f, static_cast<float>(g.height - g.win_h), static_cast<float>(g.win_w),
+                         static_cast<float>(g.win_h), 0.0f, 1.0f};
+    g.sc_gl[2] = static_cast<int32_t>(g.win_w), g.sc_gl[3] = static_cast<int32_t>(g.win_h);
     fb_apply_coords();
     g.mv_stack[0]   = Mat4::identity();
     g.proj_stack[0] = Mat4::identity();
 
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
-    gc.width = res.width; gc.height = res.height; gc.bpp = 32u;
+    gc.width = g.width; gc.height = g.height; gc.bpp = 32u;
     if ((g.caps & abi::kDrmCap3dAccel) != 0u) {
         gc.flags = abi::kGemFlagScanout | abi::kGemFlagVram;
         abi::DrmResp r0{};
@@ -1227,6 +1233,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
             g.bo[0] = r0.handle;
             g.bo[1] = r0.handle;
             g.double_buf = false;
+            g.front_present = true;
         }
     }
     // Hardware without 16-bit depth gets a Z24S8 depth buffer so depth-tested draws stay on the GPU.
@@ -1234,7 +1241,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     abi::DrmReq zgc{};
     zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     zgc.flags = abi::kGemFlagVram | (z24 ? abi::kGemFlagDepth24S8 : abi::kGemFlagDepth);
-    zgc.width = res.width; zgc.height = res.height; zgc.bpp = z24 ? 32u : 16u;
+    zgc.width = g.width; zgc.height = g.height; zgc.bpp = z24 ? 32u : 16u;
     abi::DrmResp zr{};
     if (drm_call(zgc, &zr) && zr.handle != 0u) {
         g.z_bo = zr.handle;
@@ -1515,8 +1522,10 @@ void glClear(GLbitfield mask) {
     if (!g.ready || !fb_draw_ok()) return;
     flush_tris();
     if (!g.color_mask_all) mask &= ~static_cast<GLbitfield>(GL_COLOR_BUFFER_BIT);
-    // Framebuffer objects clear through the pipe (own depth/stencil, alpha-less formats)
-    if (g.bound_fbo && glsl_clear(mask, true)) return;
+    // Framebuffer objects and both window buffers clear through the pipe (own depth/stencil, alpha-less formats)
+    uint32_t win_bos[2] = {};
+    const uint32_t nwin = g.bound_fbo ? 0u : window_draw_bos(g, g.draw_buffer, win_bos);
+    if ((g.bound_fbo || nwin > 1u) && glsl_clear(mask, true)) return;
     if ((mask & GL_STENCIL_BUFFER_BIT) != 0u && !g.bound_fbo) ensure_z24s8();
     const uint32_t zbo = active_zs_bo(g);
     const bool has_d = zbo != 0u && active_has_depth(g), has_s = zbo != 0u && active_zs_24s8(g) && active_has_stencil(g);
@@ -1565,10 +1574,10 @@ void glClear(GLbitfield mask) {
         return;
     }
     if (glsl_clear(mask, false)) return;
-    if ((mask & GL_COLOR_BUFFER_BIT) != 0u) {
+    for (uint32_t i = 0; (mask & GL_COLOR_BUFFER_BIT) != 0u && i < (g.bound_fbo ? 1u : nwin); ++i) {
         cs_reserve(12u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
-        cs_push(active_color_bo(g));
+        cs_push(g.bound_fbo ? active_color_bo(g) : win_bos[i]);
         cs_push(g.clear_rgb);
     }
     const bool clr_d = (mask & GL_DEPTH_BUFFER_BIT) != 0u && has_d;
@@ -2053,13 +2062,26 @@ void glPopAttrib() {
     g.state_dirty = true;
 }
 
+namespace {
+// A private front buffer shows its rendering at each flush (GL 2.1 section 5.5)
+void present_front() {
+    GlContext& g = ctx();
+    if (!g.ready || !g.front_present) return;
+    cs_reserve(28u);
+    cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
+    cs_push(g.bo[0]);
+    cs_push(0u); cs_push(0u); cs_push(0u); cs_push(0u);
+    cs_push(0u);
+}
+} // namespace
+
 void glFlush() {
     if (begin_reject()) return;
-    flush_tris(), flush_cs();
+    flush_tris(), present_front(), flush_cs();
 }
 void glFinish() {
     if (begin_reject()) return;
-    flush_tris(), flush_cs();
+    flush_tris(), present_front(), flush_cs();
 }
 
 GLenum glGetError() {
@@ -4892,7 +4914,10 @@ bool color_buffer_ok(GLenum mode, bool fbo) {
     const bool win = mode == GL_FRONT || mode == GL_BACK || mode == GL_LEFT || mode == GL_FRONT_LEFT ||
                      mode == GL_BACK_LEFT || mode == GL_FRONT_AND_BACK;
     if (win && !fbo) return true;
-    set_err(win ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
+    // Right (stereo) and auxiliary buffers name buffers a mono window without aux buffers lacks
+    const bool absent = mode == GL_RIGHT || mode == GL_FRONT_RIGHT || mode == GL_BACK_RIGHT ||
+                        (mode >= GL_AUX0 && mode < GL_AUX0 + 4u);
+    set_err(win || absent ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
     return false;
 }
 } // namespace
@@ -5238,17 +5263,14 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
     const uint32_t target = (depth || stencil) ? zs : (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
     const bool has_alpha = fb_read_alpha(g);
     const GLenum base = g.read_fbo ? g.rfb.color_base : GL_RGBA;
-    // Pixels outside the framebuffer are undefined (section 4.3.2): zero them for determinism.
-    for (GLsizei row = 0; row < height; ++row) {
-        uint8_t* drow = dst + (static_cast<size_t>(row) + g.pack_skip_rows) * pack_stride +
-                        g.pack_skip_px * bpp;
-        __builtin_memset(drow, 0, static_cast<size_t>(width) * bpp);
-    }
-    // Clip [x, x+width) x [y, y+height) against [0, fb_w) x [0, fb_h).
+    // Pixels outside the framebuffer are undefined (section 4.3.2): their client memory stays untouched
+    // Clip [x, x+width) x [y, y+height) against the framebuffer: the window of the default one
+    const int32_t lim_w = static_cast<int32_t>(g.read_fbo ? fb_w : g.win_w);
+    const int32_t lim_h = static_cast<int32_t>(g.read_fbo ? fb_h : g.win_h);
     const int32_t cx0 = (x < 0) ? 0 : x;
     const int32_t cy0 = (y < 0) ? 0 : y;
-    const int32_t cx1 = (x + width > static_cast<int32_t>(fb_w)) ? static_cast<int32_t>(fb_w) : (x + width);
-    const int32_t cy1 = (y + height > static_cast<int32_t>(fb_h)) ? static_cast<int32_t>(fb_h) : (y + height);
+    const int32_t cx1 = (x + width > lim_w) ? lim_w : (x + width);
+    const int32_t cy1 = (y + height > lim_h) ? lim_h : (y + height);
     if (cx0 >= cx1 || cy0 >= cy1) return;
     const GLsizei r_off_x = cx0 - x;
     const GLsizei r_off_y = cy0 - y;

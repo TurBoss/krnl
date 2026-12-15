@@ -403,10 +403,12 @@ struct GlContext : GlClientArrays {
     int32_t   drm_fd, shm_id;
     char*     shm_buf;
     char      driver[16];
-    uint32_t  width, height, caps;
+    uint32_t  width, height, caps;  // colour and depth BOs: screen pitch, at least the window's height
+    uint32_t  win_w, win_h;         // window (default framebuffer), at the bottom left of the BOs
     uint32_t  bo[2];
     uint32_t  z_bo, cur_buf;
     bool      double_buf;
+    bool      front_present;        // the front buffer is a private BO: glFlush presents it
 
     // Error & queries
     GLenum    last_error;
@@ -784,12 +786,26 @@ void flush_tris();
 const Mat4& get_mvp();
 Mat4 mat_inverse(const Mat4& a);
 
-// Window colour buffer selected by a GL_FRONT / GL_BACK draw or read buffer
+// Window colour buffer read by a read buffer: GL_FRONT and GL_LEFT name the front left buffer (GL 2.1 4.3.2)
 inline uint32_t window_bo(const GlContext& g, GLenum buf) {
-    const bool front = buf == GL_FRONT || buf == GL_FRONT_LEFT;
+    const bool front = buf == GL_FRONT || buf == GL_FRONT_LEFT || buf == GL_LEFT;
     return g.double_buf && front ? g.bo[g.cur_buf ^ 1u] : g.bo[g.cur_buf];
 }
-inline uint32_t active_color_bo(const GlContext& g) { return g.bound_fbo ? g.dfb.target : window_bo(g, g.draw_buffer); }
+// Window colour buffers written by a draw buffer (GL 2.1 table 4.4); returns their count
+inline uint32_t window_draw_bos(const GlContext& g, GLenum buf, uint32_t out[2]) {
+    if (buf == GL_NONE) return 0;
+    const uint32_t front = g.double_buf ? g.bo[g.cur_buf ^ 1u] : g.bo[g.cur_buf], back = g.bo[g.cur_buf];
+    const bool both = buf == GL_FRONT_AND_BACK || buf == GL_LEFT;
+    out[0] = buf == GL_FRONT || buf == GL_FRONT_LEFT ? front : back;
+    if (!both || front == back) return 1;
+    out[1] = front;
+    return 2;
+}
+// First drawn window buffer, or the draw framebuffer's colour target
+inline uint32_t active_color_bo(const GlContext& g) {
+    uint32_t b[2] = {};
+    return g.bound_fbo ? g.dfb.target : window_draw_bos(g, g.draw_buffer, b) ? b[0] : g.bo[g.cur_buf];
+}
 inline uint32_t active_fb_width(const GlContext& g) { return g.bound_fbo ? g.dfb.width : g.width; }
 inline uint32_t active_fb_height(const GlContext& g) { return g.bound_fbo ? g.dfb.height : g.height; }
 inline uint32_t active_zs_bo(const GlContext& g) { return g.bound_fbo ? g.dfb.zs : g.z_bo; }

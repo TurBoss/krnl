@@ -409,6 +409,8 @@ typedef ptrdiff_t GLsizeiptr;
 
 // Context lifecycle (krnl /dev/dri/card0 bridge)
 GLboolean   glCreateContextWithBuffering(GLboolean double_buffer);
+// Window of width x height pixels at the top left of the screen; 0 takes the screen size
+GLboolean   glCreateWindowContext(GLboolean double_buffer, GLsizei width, GLsizei height);
 uint32_t    glGetSubmissionCount(void); // Successful DRM command streams since context creation
 #ifdef __cplusplus
 bool        glCreateContext(void);
