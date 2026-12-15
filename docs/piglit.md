@@ -104,7 +104,8 @@ tmp/piglit-rshd <host> <list> <outdir> 30 'svc start gpu-srv' 'svc start nfs-srv
 ```
 
 - The list has one test per line: a label, a tab, and the command line on the target.
-- The arguments after the timeout in seconds are setup commands, typed once at the start.
+- The arguments after the timeout in seconds are setup commands, run at the start and after
+  a reboot.
 - `<outdir>/results.tsv` has one line per test: label, result, seconds, GPU draws and software draws (from
   `pipe_hw` / `pipe_sw` in `/dev/fb0/ctl`). Output of tests that did not pass is in `<outdir>/<n>.log`.
 - Results beside piglit's own: `timeout`, `noexec` (the program did not start) and `noresult`.
