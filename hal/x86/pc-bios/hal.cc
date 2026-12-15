@@ -4,6 +4,7 @@
 
 #include "hal/hal.h"
 #include "../../common/acpi.h"
+#include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"
 #include "../../common/x86_hwreg.h"
@@ -102,7 +103,6 @@ constexpr size_t    kUserVirtSize   = 0xAC000000u; // 2.75 GiB per-process user 
 constexpr uintptr_t kDevVirtBase    = kUserVirtBase + kUserVirtSize; // Device-mapping window (BARs, VBE FB)
 constexpr uintptr_t kEcamWinVa      = 0xFE800000u;  // PDE 1018: per-access 4 MiB ECAM window (Ring 0 only)
 constexpr size_t    kDevVirtSize    = kEcamWinVa - kDevVirtBase;    // 0xBC000000..0xFE800000 (1064 MiB)
-constexpr size_t    kMaxAspaces     = 64;
 
 inline void outb(uint16_t port, uint8_t val) {
     asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -446,9 +446,11 @@ void init_gdt_and_tss() {
 }
 
 alignas(4096) uint32_t g_kern_pd[1024];
-uint32_t* g_aspace_pd[kMaxAspaces];
-bool g_aspace_used[kMaxAspaces];
-bool g_aspace_io_allowed[kMaxAspaces];
+struct AspaceRec {
+    uint32_t* pd;
+    bool io_allowed;
+};
+hal::AspaceRegistry<AspaceRec> g_aspaces; // no TLB tags: IDs are bounded only by memory
 
 hal::MemRegion g_mem_regions[hal::kMaxMemRegions];
 uint32_t g_mem_region_count = 0;
@@ -657,62 +659,56 @@ void init_paging_pse() {
     init_pat();
 }
 
+// Page tables must sit in the kernel's identity window.
+uintptr_t phys_ptr(hal::PhysAddr pa) { return pa < kUserVirtBase ? static_cast<uintptr_t>(pa) : 0u; }
+
 hal::AspaceId aspace_create() {
     if (!g_callbacks || !g_callbacks->alloc_pt_page) return hal::kInvalidAspace;
-    size_t slot = kMaxAspaces;
-    for (size_t i = 0; i < kMaxAspaces; ++i) {
-        if (!__atomic_test_and_set(&g_aspace_used[i], __ATOMIC_ACQUIRE)) { slot = i; break; }
-    }
-    if (slot == kMaxAspaces) return hal::kInvalidAspace;
+    const hal::AspaceId id = g_aspaces.alloc();
+    if (id == hal::kInvalidAspace) return id;
     const hal::PhysAddr pd_pa = g_callbacks->alloc_pt_page();
-    if (pd_pa == 0 || pd_pa >= kUserVirtBase) {
-        __atomic_clear(&g_aspace_used[slot], __ATOMIC_RELEASE);
+    if (pd_pa == 0 || !phys_ptr(pd_pa)) {
+        if (pd_pa && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pd_pa);
+        g_aspaces.release(id);
         return hal::kInvalidAspace;
     }
-    auto* pd = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(pd_pa));
+    auto* pd = reinterpret_cast<uint32_t*>(phys_ptr(pd_pa));
     for (size_t i = 0; i < 64; ++i) pd[i] = g_kern_pd[i];
     for (size_t i = 64; i < 1024; ++i) pd[i] = 0;
     pd[kApicPdeIdx] = g_kern_pd[kApicPdeIdx];
-    g_aspace_pd[slot] = pd;
-    g_aspace_io_allowed[slot] = false;
-    return static_cast<hal::AspaceId>(slot + 1);
+    g_aspaces.get(id)->pd = pd;
+    return id;
 }
 
 void aspace_destroy(hal::AspaceId aspace) {
-    if (aspace == 0 || aspace > kMaxAspaces) return;
-    const size_t slot = aspace - 1;
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return;
     const uint32_t cpu = current_cpu_id();
-    crumb(cpu, kCrumbDestroy, aspace, reinterpret_cast<uint32_t>(g_aspace_pd[slot]));
+    crumb(cpu, kCrumbDestroy, aspace, reinterpret_cast<uint32_t>(r->pd));
     if (g_loaded_aspace[cpu] == aspace) {
         g_loaded_aspace[cpu] = 0;
         const uint32_t cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
         asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
     }
-    uint32_t* pd = g_aspace_pd[slot];
-    if (pd) {
-        if (g_callbacks && g_callbacks->free_pt_page) {
-            for (size_t i = 64; i < 1024; ++i) {
-                if (i == kApicPdeIdx || i == kEcamPdeIdx) continue;
-                if ((pd[i] & 1u) != 0u) {
-                    g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pd[i] & ~0xFFFu));
-                    pd[i] = 0;
-                }
+    uint32_t* pd = r->pd;
+    if (pd && g_callbacks && g_callbacks->free_pt_page) {
+        for (size_t i = 64; i < 1024; ++i) {
+            if (i == kApicPdeIdx || i == kEcamPdeIdx) continue;
+            if ((pd[i] & 1u) != 0u) {
+                g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pd[i] & ~0xFFFu));
+                pd[i] = 0;
             }
-            g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(pd)));
         }
-        g_aspace_pd[slot] = nullptr;
+        g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(pd)));
     }
-    g_aspace_io_allowed[slot] = false;
-    __atomic_clear(&g_aspace_used[slot], __ATOMIC_RELEASE);
+    g_aspaces.release(aspace);
 }
 
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0 || pa >= 0x100000000ULL) return false;
     if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
-
-    const size_t slot = aspace - 1;
-    uint32_t* pd = g_aspace_pd[slot];
+    const AspaceRec* r = g_aspaces.get(aspace);
+    uint32_t* pd = r ? r->pd : nullptr;
     if (!pd) return false;
 
     const size_t pd_idx = static_cast<size_t>(va >> 22);
@@ -753,9 +749,10 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 }
 
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if (aspace == 0 || aspace > kMaxAspaces || (va & 0xFFF) != 0) return false;
+    if ((va & 0xFFF) != 0) return false;
     if (va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
-    const uint32_t* pd = g_aspace_pd[aspace - 1];
+    const AspaceRec* r = g_aspaces.get(aspace);
+    const uint32_t* pd = r ? r->pd : nullptr;
     if (!pd) return false;
     const uint32_t pde = pd[va >> 22];
     if ((pde & 1u) == 0u) return false;
@@ -778,9 +775,7 @@ void aspace_switch(hal::AspaceId aspace) {
     if (g_loaded_aspace[cpu] == aspace) return;
     g_loaded_aspace[cpu] = aspace;
     uint32_t cr3 = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
-    if (aspace > 0 && aspace <= kMaxAspaces && g_aspace_pd[aspace - 1] != nullptr) {
-        cr3 = reinterpret_cast<uint32_t>(g_aspace_pd[aspace - 1]);
-    }
+    if (const AspaceRec* r = g_aspaces.get(aspace); r && r->pd) cr3 = reinterpret_cast<uint32_t>(r->pd);
     crumb(cpu, kCrumbSwitch, aspace, cr3);
     asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
@@ -947,7 +942,10 @@ uint64_t rtc_read_epoch() {
     return hal::ymd_to_epoch(2000u + year, month, day, hour, min, sec);
 }
 
-void register_callbacks(const hal::KernelCallbacks* callbacks) { g_callbacks = callbacks; }
+void register_callbacks(const hal::KernelCallbacks* callbacks) {
+    g_callbacks = callbacks;
+    g_aspaces.init(callbacks, phys_ptr, 0);
+}
 
 bool user_range_valid(hal::VirtAddr addr, size_t len) {
     const uintptr_t end = kUserVirtBase + kUserVirtSize;
@@ -957,9 +955,10 @@ bool user_range_valid(hal::VirtAddr addr, size_t len) {
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     constexpr hal::PhysAddr kKernelIdentityLimit = kUserVirtBase; // 256 MiB Ring-0 identity window
     const hal::AspaceId loaded = g_loaded_aspace[current_cpu_id()];
-    if (loaded == 0 || loaded > kMaxAspaces || !g_aspace_pd[loaded - 1]) return false;
+    const AspaceRec* r = g_aspaces.get(loaded);
+    if (!r || !r->pd) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint32_t pde = g_aspace_pd[loaded - 1][va >> 22];
+    const uint32_t pde = r->pd[va >> 22];
     if ((pde & ((1u << 0) | (1u << 2))) != ((1u << 0) | (1u << 2))) return false;
     const auto* pt = reinterpret_cast<const uint32_t*>(pde & ~0xFFFu);
     const uint32_t pte = pt[(va >> 12) & 0x3FFu];
@@ -1067,8 +1066,8 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
     // H7: keep IOPL=0 (no cli/sti or PCI 0xCF8/0xCF9); grant device ports via TSS I/O bitmap.
     const uint32_t cpu = current_cpu_id();
     const hal::AspaceId as = g_current_aspace[cpu];
-    if (as > 0 && as <= kMaxAspaces) {
-        g_aspace_io_allowed[as - 1] = true;
+    if (AspaceRec* r = g_aspaces.get(as)) {
+        r->io_allowed = true;
         tss_set_io_bitmap(cpu, true);
     }
 }
@@ -1098,7 +1097,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     g_current_task[cpu] = reinterpret_cast<TrapFrame*>(ctx->storage);
     g_current_aspace[cpu] = aspace;
     aspace_switch(aspace);
-    const bool io_ok = (aspace > 0 && aspace <= kMaxAspaces) ? g_aspace_io_allowed[aspace - 1] : false;
+    const AspaceRec* r = g_aspaces.get(aspace);
+    const bool io_ok = r && r->io_allowed;
     tss_set_io_bitmap(cpu, io_ok);
 }
 
