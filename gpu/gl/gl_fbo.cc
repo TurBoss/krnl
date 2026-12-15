@@ -7,6 +7,7 @@
 
 uint32_t max_tex_size();
 uint32_t max_tex_3d_size();
+uint32_t max_cube_size();
 
 namespace glint {
 
@@ -145,8 +146,10 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
         return true;
     }
     const GlTexture* t = find_tex(g, a.name);
-    if (!t || !tex_image(g, *t, a.level, im.w, im.h)) return false;
-    if (a.layer >= (t->target == GL_TEXTURE_3D ? level_dim(t->depth, a.level) : 1u)) return false;
+    // Cube map faces attach as their layer
+    const uint32_t face = t && t->target == GL_TEXTURE_CUBE_MAP ? a.layer : kCubeFaces;
+    if (!t || !tex_image(g, *t, a.level, im.w, im.h, face)) return false;
+    if (face == kCubeFaces && a.layer >= (t->target == GL_TEXTURE_3D ? level_dim(t->depth, a.level) : 1u)) return false;
     im.base = t->base_fmt;
     return true;
 }
@@ -266,7 +269,7 @@ void rt_store(GlContext& g, GlTexture& t, GlTexRt& rt) {
         const int32_t s[4] = {0, static_cast<int32_t>(h), static_cast<int32_t>(w), 0};
         const uint32_t clip[4] = {0, 0, w, h};
         glsl_blit(t.pipe_handle, rt.level, rt.handle, 0, d, s, clip, abi::kPipeBlitColor, false, rt.layer);
-        t.pipe_defined |= 1u << rt.level;
+        tex_mark_defined(t, t.target == GL_TEXTURE_CUBE_MAP ? rt.layer : kCubeFaces, rt.level);
         if (rt.level == 0u) t.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase);
         if (pipe_only) t.gem_stale = true;
     }
@@ -381,15 +384,19 @@ void tex_attach(GLenum target, GLenum attachment, GLenum textarget, GLuint textu
     if (!texture) return attach(target, attachment, GlAttach{});
     const GlTexture* t = find_tex(g, texture);
     if (!t || !t->allocated) return set_err(GL_INVALID_OPERATION);
-    // No cube map or rectangle textures exist; a 3D attachment renders one slice
-    const bool ok = dims == 1u ? textarget == GL_TEXTURE_1D
-                  : dims == 2u ? textarget == GL_TEXTURE_2D
+    // A 3D attachment renders one slice, a cube map attachment one face (its layer); rectangles have level 0 only
+    const uint32_t face = cube_face(textarget);
+    const bool cube = face < kCubeFaces, rect = textarget == GL_TEXTURE_RECTANGLE;
+    const bool ok = dims == 1u ? textarget == GL_TEXTURE_1D && t->target == GL_TEXTURE_1D
+                  : dims == 2u ? (cube ? t->target == GL_TEXTURE_CUBE_MAP
+                                       : (textarget == GL_TEXTURE_2D || rect) && t->target == textarget)
                                : textarget == GL_TEXTURE_3D && t->target == GL_TEXTURE_3D;
     if (!ok) return set_err(GL_INVALID_OPERATION);
-    const uint32_t max = dims == 3u ? max_tex_3d_size() : max_tex_size();
+    const uint32_t max = dims == 3u ? max_tex_3d_size() : cube ? max_cube_size() : max_tex_size();
     uint32_t maxl = 0;
-    while ((max >> maxl) > 1u) ++maxl;
+    while (!rect && (max >> maxl) > 1u) ++maxl;
     if (level < 0 || static_cast<uint32_t>(level) > maxl) return set_err(GL_INVALID_VALUE);
+    if (cube) layer = static_cast<GLint>(face);
     if (layer < 0 || static_cast<uint32_t>(layer) >= max) return set_err(GL_INVALID_VALUE);
     attach(target, attachment,
            GlAttach{GL_TEXTURE, texture, static_cast<uint32_t>(level), textarget, static_cast<uint32_t>(layer)});
@@ -628,7 +635,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
     const GlFbo* f = bound_fbo(g, target);
-    GLenum type = GL_NONE, base = GL_NONE;
+    GLenum type = GL_NONE, base = GL_NONE, face_tgt = GL_NONE;
     GLint name = 0, level = 0, layer = 0, depth = 0, stencil = 0;
     if (!f) {
         // Window-system framebuffer (GL 3.0 section 6.1.13)
@@ -651,7 +658,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
         if (slots == 6u && (a.type != f->att[kAttStencil].type || a.name != f->att[kAttStencil].name))
             return set_err(GL_INVALID_OPERATION);
         type = a.type, name = static_cast<GLint>(a.name), level = static_cast<GLint>(a.level);
-        layer = static_cast<GLint>(a.layer);
+        layer = static_cast<GLint>(a.layer), face_tgt = a.textarget;
         Image im{};
         if (type != GL_NONE && att_image(g, a, im)) {
             base = color_base(im.base) ? im.base : GL_NONE;
@@ -671,7 +678,10 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE:
     case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER:
         if (type != GL_TEXTURE) return set_err(GL_INVALID_ENUM);
+        // Cube map faces report their face target and no layer
         *params = pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL ? level
+                : cube_face(face_tgt) < kCubeFaces ? (pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE
+                                                          ? static_cast<GLint>(face_tgt) : 0)
                 : pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER ? layer : 0;
         return;
     case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE:   *params = bits[0]; return;

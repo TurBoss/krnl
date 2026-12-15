@@ -280,7 +280,7 @@ struct GlAttach {
     GLenum   type;      // GL_NONE, GL_TEXTURE or GL_RENDERBUFFER
     uint32_t name, level;
     GLenum   textarget;
-    uint32_t layer;     // 3D texture slice (zoffset)
+    uint32_t layer;     // 3D texture slice (zoffset) or cube map face
 };
 
 struct GlFbo {
