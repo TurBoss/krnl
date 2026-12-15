@@ -346,6 +346,7 @@ struct SavedAttrib {
     GLenum alpha_func, draw_buffer, logic_op;
     float alpha_ref, blend_color[4], clear_color[4];
     uint32_t clear_rgb;
+    float clear_accum[4]; // GL_ACCUM_BUFFER_BIT
     // GL_DEPTH_BUFFER_BIT
     bool depth_write;
     GLenum depth_func;
@@ -465,6 +466,7 @@ struct GlContext : GlClientArrays {
     bool      map_color, map_stencil, unpack_lsb, unpack_swap, pack_swap;
     float     zoom_x, zoom_y;
     DynArray<float> pixel_maps[kPixelMaps]; // GL_PIXEL_MAP_I_TO_I.. A_TO_A; empty is the initial one-entry 0 map
+    DynArray<float> accum;                  // window accumulation buffer, RGBA floats bottom-up, allocated on use
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
     uint8_t   clip_plane_mask;
@@ -950,7 +952,11 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
 
 // Window-space rectangles of glDrawPixels, glCopyPixels and glBitmap; texels are A8R8G8B8 words, depth as
 // 24-bit integers and stencil indices in the red channel.
-enum class PixDraw : uint32_t { kColor, kDepth, kStencil, kBitmap };
+// Colour, depth or stencil rectangle of the read framebuffer without pixel transfer or pack state
+void raw_read(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* dst);
+void accum_clear(); // glClear(GL_ACCUM_BUFFER_BIT) of the window's accumulation buffer
+// kRaw: colour image written with only the scissor and colour masks (glAccum GL_RETURN)
+enum class PixDraw : uint32_t { kColor, kDepth, kStencil, kBitmap, kRaw };
 bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
                      float y1);
 

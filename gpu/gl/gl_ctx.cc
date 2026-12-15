@@ -1282,6 +1282,7 @@ void glDestroyContext() {
     g.attrib_stack.release();
     g.client_attrib_stack.release();
     for (auto& m : g.pixel_maps) m.release();
+    g.accum.release();
     close_bo(g.z_bo);
     if (g.double_buf) close_bo(g.bo[1]);
     close_bo(g.bo[0]);
@@ -1516,6 +1517,7 @@ void glClear(GLbitfield mask) {
     if (begin_reject()) return;
     if (!g.ready || !fb_draw_ok()) return;
     flush_tris();
+    if (mask & GL_ACCUM_BUFFER_BIT) accum_clear();
     uint32_t win_bos[2] = {};
     const uint32_t nwin = g.bound_fbo ? 0u : window_draw_bos(g, g.draw_buffer, win_bos);
     if ((mask & GL_STENCIL_BUFFER_BIT) != 0u && !g.bound_fbo) ensure_z24s8();
@@ -1932,6 +1934,7 @@ void glPushAttrib(GLbitfield mask) {
     for (int i = 0; i < 4; ++i) { s.blend_color[i] = g.blend_color[i]; s.clear_color[i] = g.clear_color[i]; }
     s.logic_op = g.logic_op;
     s.clear_rgb = g.clear_rgb;
+    for (int i = 0; i < 4; ++i) s.clear_accum[i] = g.clear_accum[i];
     s.depth_write = g.depth_write; s.depth_func = g.depth_func; s.clear_depth = g.clear_depth;
     s.clear_z16 = g.clear_z16; s.clear_z24 = g.clear_z24;
     s.stencil_func = g.stencil_func; s.stencil_sfail = g.stencil_sfail;
@@ -2003,6 +2006,8 @@ void glPopAttrib() {
         g.clear_rgb = s.clear_rgb;
         g.alpha_dirty = true;
     }
+    if (m & GL_ACCUM_BUFFER_BIT)
+        for (int i = 0; i < 4; ++i) g.clear_accum[i] = s.clear_accum[i];
     if (m & GL_DEPTH_BUFFER_BIT) {
         g.depth_test = s.depth_test; g.depth_write = s.depth_write; g.depth_func = s.depth_func;
         g.clear_depth = s.clear_depth; g.clear_z16 = s.clear_z16; g.clear_z24 = s.clear_z24;
@@ -2205,6 +2210,10 @@ int get_float_state(GLenum pname, GLfloat* p) {
     }
     case GL_MAX_PIXEL_MAP_TABLE: p[0] = static_cast<float>(kMaxPixelMapTable); return 1;
     case GL_MAX_TEXTURE_LOD_BIAS: p[0] = kMaxTexLodBias; return 1;
+    // The window has a 16-bit signed accumulation buffer, framebuffer objects none
+    case GL_ACCUM_RED_BITS: case GL_ACCUM_GREEN_BITS: case GL_ACCUM_BLUE_BITS: case GL_ACCUM_ALPHA_BITS:
+        p[0] = g.bound_fbo ? 0.0f : 16.0f;
+        return 1;
     case GL_AUX_BUFFERS: p[0] = 0.0f; return 1;
     case GL_PIXEL_MAP_I_TO_I_SIZE: case GL_PIXEL_MAP_S_TO_S_SIZE: case GL_PIXEL_MAP_I_TO_R_SIZE:
     case GL_PIXEL_MAP_I_TO_G_SIZE: case GL_PIXEL_MAP_I_TO_B_SIZE: case GL_PIXEL_MAP_I_TO_A_SIZE:
@@ -5337,6 +5346,12 @@ void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
         set_err(GL_OUT_OF_MEMORY);
         return;
     }
+    raw_read(x, y, w, h, format, dtype, buf.data());
+    pixels_draw(w, h, format, dtype, buf.data(), false);
+}
+
+void glint::raw_read(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* dst) {
+    GlContext& g = ctx();
     const uint32_t pack[4] = {g.pack_align, g.pack_row_len, g.pack_skip_px, g.pack_skip_rows};
     float scale[4], bias[4];
     for (int i = 0; i < 4; ++i) scale[i] = g.px_scale[i], bias[i] = g.px_bias[i];
@@ -5347,12 +5362,11 @@ void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
     g.pack_align = 4, g.pack_row_len = g.pack_skip_px = g.pack_skip_rows = 0;
     for (int i = 0; i < 4; ++i) g.px_scale[i] = 1.0f, g.px_bias[i] = 0.0f;
     g.depth_scale = 1.0f, g.depth_bias = 0.0f, g.index_shift = g.index_offset = 0;
-    read_pixels(x, y, w, h, format, dtype, buf.data());
+    read_pixels(x, y, w, h, format, type, dst);
     g.pack_align = pack[0], g.pack_row_len = pack[1], g.pack_skip_px = pack[2], g.pack_skip_rows = pack[3];
     for (int i = 0; i < 4; ++i) g.px_scale[i] = scale[i], g.px_bias[i] = bias[i];
     g.depth_scale = dscale, g.depth_bias = dbias, g.index_shift = shift, g.index_offset = offset;
     g.map_color = map_c, g.map_stencil = map_s;
-    pixels_draw(w, h, format, dtype, buf.data(), false);
 }
 
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels) {
@@ -5834,6 +5848,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glBitmap),
         GL_PROC(glDrawPixels),
         GL_PROC(glCopyPixels),
+        GL_PROC(glAccum),
         GL_PROC(glPixelZoom),
         GL_PROC(glCopyTexImage2D),
         GL_PROC(glGetTexLevelParameteriv),

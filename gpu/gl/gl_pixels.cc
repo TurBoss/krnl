@@ -683,3 +683,92 @@ bool glint::index_image_rgba(GLsizei w, GLsizei h, GLsizei d, GLenum type, const
         }
     return true;
 }
+
+// --- Accumulation buffer (GL 2.1 section 4.2.4) ---------------------------------------------------------
+// The window's accumulation buffer lives in client memory as in Mesa (main/accum.c maps the buffers):
+// colour reads and the GL_RETURN image go through the pipe.
+
+namespace {
+
+// Scissor box within the window, bottom-up; false if empty
+bool accum_rect(int32_t r[4]) {
+    const GlContext& g = ctx();
+    int32_t x0 = 0, y0 = 0, x1 = static_cast<int32_t>(g.win_w), y1 = static_cast<int32_t>(g.win_h);
+    if (g.scissor_en) {
+        const int32_t sx = g.sc_gl[0], sy = g.sc_gl[1];
+        x0 = sx > x0 ? sx : x0, y0 = sy > y0 ? sy : y0;
+        x1 = sx + g.sc_gl[2] < x1 ? sx + g.sc_gl[2] : x1, y1 = sy + g.sc_gl[3] < y1 ? sy + g.sc_gl[3] : y1;
+    }
+    r[0] = x0, r[1] = y0, r[2] = x1 - x0, r[3] = y1 - y0;
+    return r[2] > 0 && r[3] > 0;
+}
+
+bool accum_alloc() {
+    GlContext& g = ctx();
+    const size_t n = size_t{g.win_w} * g.win_h * 4u;
+    if (g.accum.count == n) return true;
+    if (!g.accum.resize(n)) return set_err(GL_OUT_OF_MEMORY), false;
+    return true; // resize zero-fills
+}
+
+} // namespace
+
+void glint::accum_clear() {
+    GlContext& g = ctx();
+    int32_t r[4];
+    if (g.bound_fbo || !accum_rect(r) || !accum_alloc()) return;
+    for (int32_t y = 0; y < r[3]; ++y) {
+        float* row = g.accum.data + (size_t(r[1] + y) * g.win_w + size_t(r[0])) * 4u;
+        for (int32_t x = 0; x < r[2]; ++x)
+            for (uint32_t c = 0; c < 4; ++c) row[x * 4 + c] = g.clear_accum[c];
+    }
+}
+
+void glAccum(GLenum op, GLfloat value) {
+    if (gl_compile([=] { glAccum(op, value); })) return;
+    GlContext& g = ctx();
+    if (begin_reject()) return;
+    if (op != GL_ACCUM && op != GL_LOAD && op != GL_RETURN && op != GL_MULT && op != GL_ADD)
+        return set_err(GL_INVALID_ENUM);
+    // Framebuffer objects have no accumulation buffer
+    if (g.bound_fbo || (op != GL_RETURN && g.read_fbo)) return set_err(GL_INVALID_OPERATION);
+    int32_t r[4];
+    if (!g.ready || !accum_rect(r) || !accum_alloc()) return;
+    const size_t w = static_cast<size_t>(r[2]), h = static_cast<size_t>(r[3]);
+    auto row = [&](size_t y) { return g.accum.data + ((size_t(r[1]) + y) * g.win_w + size_t(r[0])) * 4u; };
+    if (op == GL_MULT || op == GL_ADD) {
+        for (size_t y = 0; y < h; ++y) {
+            float* a = row(y);
+            for (size_t i = 0; i < w * 4u; ++i) a[i] = op == GL_MULT ? a[i] * value : a[i] + value;
+        }
+        return;
+    }
+    gpu::Vec<float> c;
+    if (!c.resize(w * h * 4u)) return set_err(GL_OUT_OF_MEMORY);
+    if (op != GL_RETURN) {
+        // The read buffer's colours, scaled into the accumulation buffer
+        raw_read(r[0], r[1], r[2], r[3], GL_RGBA, GL_FLOAT, c.data());
+        for (size_t y = 0; y < h; ++y) {
+            float* a = row(y);
+            const float* s = c.data() + y * w * 4u;
+            for (size_t i = 0; i < w * 4u; ++i) a[i] = op == GL_LOAD ? s[i] * value : a[i] + s[i] * value;
+        }
+        return;
+    }
+    // GL_RETURN: value * A clamped to [0, 1] into the draw buffers, with only scissor and colour masks applying
+    gpu::Vec<uint32_t> img;
+    if (!img.resize(w * h)) return set_err(GL_OUT_OF_MEMORY);
+    for (size_t y = 0; y < h; ++y) {
+        const float* a = row(y);
+        for (size_t x = 0; x < w; ++x) {
+            const float* p = a + x * 4u;
+            img[y * w + x] = to8(p[3] * value) << 24 | to8(p[0] * value) << 16 | to8(p[1] * value) << 8 |
+                             to8(p[2] * value);
+        }
+    }
+    if (!fb_draw_ok() || !g.glsl) return;
+    const float x0 = static_cast<float>(r[0]), y0 = static_cast<float>(r[1]);
+    if (!glsl_draw_image(PixDraw::kRaw, img.data(), static_cast<uint32_t>(w), static_cast<uint32_t>(h), x0, y0,
+                         x0 + static_cast<float>(w), y0 + static_cast<float>(h)))
+        set_err(GL_OUT_OF_MEMORY);
+}

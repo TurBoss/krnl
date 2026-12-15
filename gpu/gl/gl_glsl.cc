@@ -1026,7 +1026,8 @@ void emit_targets() {
 
 void emit_depth_stencil(bool clear);
 
-void emit_fragment_ops() {
+// raw: only the scissor and colour masks apply, as for glAccum(GL_RETURN) (GL 2.1 section 4.2.4)
+void emit_fragment_ops(bool raw = false) {
     GlContext& g = ctx();
     emit_targets();
     uint32_t w[18];
@@ -1035,7 +1036,7 @@ void emit_fragment_ops() {
     emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
 
     // RGBA logic op replaces blending (GL 2.1 section 4.1.10)
-    const bool logic = misc_cap_on(GL_COLOR_LOGIC_OP);
+    const bool logic = !raw && misc_cap_on(GL_COLOR_LOGIC_OP);
     hdr(w, GpuCmdOp::kPipeSetLogicOp, 3);
     w[1] = logic, w[2] = g.logic_op - GL_CLEAR;
     emit(key_of(GpuCmdOp::kPipeSetLogicOp), w, 3);
@@ -1052,7 +1053,7 @@ void emit_fragment_ops() {
     const uint32_t nrt = draw_targets(color);
     for (uint32_t rt = 0; rt < (nrt > 1u ? nrt : 1u); ++rt) {
         hdr(w, GpuCmdOp::kPipeSetBlend, 10);
-        w[1] = rt, w[2] = g.blend_en && !logic, w[3] = factor(g.blend_src_rgb), w[4] = factor(g.blend_dst_rgb);
+        w[1] = rt, w[2] = g.blend_en && !logic && !raw, w[3] = factor(g.blend_src_rgb), w[4] = factor(g.blend_dst_rgb);
         w[5] = blend_eq(g.blend_eq), w[6] = factor(g.blend_src_a), w[7] = factor(g.blend_dst_a);
         w[8] = blend_eq(g.blend_eq_alpha), w[9] = g.color_mask_all ? g.color_mask & (alpha ? 0xfu : 0x7u) : 0u;
         emit(rt ? kKeyBlend1 : key_of(GpuCmdOp::kPipeSetBlend), w, 10);
@@ -1062,7 +1063,11 @@ void emit_fragment_ops() {
     for (int i = 0; i < 4; ++i) w[1 + i] = fbits(g.blend_color[i]);
     emit(key_of(GpuCmdOp::kPipeSetBlendColor), w, 5);
 
-    emit_depth_stencil(false);
+    if (!raw) return emit_depth_stencil(false);
+    hdr(w, GpuCmdOp::kPipeSetDepthStencil, 17);
+    for (uint32_t i = 1; i < 17; ++i) w[i] = 0;
+    w[2] = compare(GL_ALWAYS);
+    emit(key_of(GpuCmdOp::kPipeSetDepthStencil), w, 17);
 }
 
 // Depth/stencil state of draws, or of clears where the depth mask applies without the depth test
@@ -2675,7 +2680,7 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
         pix_uniform(*p, "ff_pix_fog", &g.raster_dist, 1);
         pix_uniform(*p, "ff_pix_col", g.raster_color, 4);
     } else {
-        ff = false, p = pix_program(kind);
+        ff = false, p = pix_program(kind == PixDraw::kRaw ? PixDraw::kColor : kind);
     }
     if (!p) return false;
     flush_tris();
@@ -2703,7 +2708,8 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     const float z = g.raster_pos[2];
     switch (kind) {
     case PixDraw::kColor:
-        emit_fragment_ops();
+    case PixDraw::kRaw:
+        emit_fragment_ops(kind == PixDraw::kRaw);
         pix_rect(*p, tex, x0, y0, x1, y1, z);
         break;
     case PixDraw::kDepth:
