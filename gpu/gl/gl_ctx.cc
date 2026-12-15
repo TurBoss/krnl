@@ -3663,13 +3663,15 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
     GlTexture& tex = *texp;
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height);
     if (level > 0) {
+        glsl_tex_image(tex, static_cast<uint32_t>(level), 0u, 0u, w, h, w, format, type, pixels, true);
         if (tex.gem_handle != 0u && pixels && static_cast<uint32_t>(level) < abi::kMaxTexLevels) {
-            upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt, tex.base_fmt,
-                               0u, 0u, w, h, format, type, pixels);
+            // Pipe drivers sample the pipe copy only: the fixed-function BO is not uploaded twice
+            if (tex_pipe_primary(tex)) tex.gem_stale = true;
+            else upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt, tex.base_fmt,
+                                    0u, 0u, w, h, format, type, pixels);
             tex.has_mips = true;
             g.state_dirty = true;
         }
-        glsl_tex_image(tex, static_cast<uint32_t>(level), 0u, 0u, w, h, w, format, type, pixels, true);
         tex_changed(tex);
         return;
     }
@@ -3716,9 +3718,10 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
         tex.has_mips = false;
         tex.gem_mips = (tgc.flags & abi::kGemFlagMipmap) != 0u;
     }
-    if (pixels) upload_tex_subrect(tex.gem_handle, 0u, tex.tex_fmt, tex.base_fmt, 0u, 0u, w, h, format, type, pixels);
     glsl_tex_image(tex, 0u, 0u, 0u, w, h, w, format, type, pixels, true);
-    if (pixels) tex.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase), tex.gem_stale = false;
+    const bool primary = tex_pipe_primary(tex);
+    if (pixels && !primary) upload_tex_subrect(tex.gem_handle, 0u, tex.tex_fmt, tex.base_fmt, 0u, 0u, w, h, format, type, pixels);
+    if (pixels) tex.pipe_stale &= static_cast<uint8_t>(~kPipeStaleBase), tex.gem_stale = primary;
     if (pixels && tex.auto_mips) tex_gen_mips(tex);
     tex_changed(tex);
 }
@@ -3736,13 +3739,15 @@ static void tex_sub_image_12(GLenum target, GLint level, GLint xoffset, GLint yo
     flush_tris();
     tex_resolve(tex);
     flush_cs();
-    if (level <= 4)
-        upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt, tex.base_fmt,
-                           static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
-                           static_cast<uint32_t>(width), static_cast<uint32_t>(height), format, type, pixels);
+    if (tex.pipe_stale && tex_pipe_primary(tex)) tex_pipe_refresh(tex);
     glsl_tex_image(tex, static_cast<uint32_t>(level), static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
                    static_cast<uint32_t>(width), static_cast<uint32_t>(height), static_cast<uint32_t>(width), format,
                    type, pixels, false);
+    if (tex_pipe_primary(tex)) tex.gem_stale = true;
+    else if (level <= 4)
+        upload_tex_subrect(tex.gem_handle, static_cast<uint32_t>(level), tex.tex_fmt, tex.base_fmt,
+                           static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset),
+                           static_cast<uint32_t>(width), static_cast<uint32_t>(height), format, type, pixels);
     if (level == 0 && tex.auto_mips) tex_gen_mips(tex);
     tex_changed(tex);
 }
@@ -5313,6 +5318,11 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
     const uint32_t target = (depth || stencil) ? zs : (col_bo != 0u) ? col_bo : abi::kDrmHandleScanout;
     const bool has_alpha = fb_read_alpha(g);
     const GLenum base = g.read_fbo ? g.rfb.color_base : GL_RGBA;
+    // 8-bit RGB(A)/BGR(A) without pixel transfer operations takes the bytes as they are
+    bool ident = !depth && !stencil && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB);
+    for (int i = 0; i < 4; ++i) ident = ident && g.px_scale[i] == 1.0f && g.px_bias[i] == 0.0f;
+    const bool fast = ident && (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR);
+    const bool fast_bgr = format == GL_BGRA || format == GL_BGR;
     // Pixels outside the framebuffer are undefined (section 4.3.2): their client memory stays untouched
     // Clip [x, x+width) x [y, y+height) against the framebuffer: the window of the default one
     const int32_t lim_w = static_cast<int32_t>(g.read_fbo ? fb_w : g.win_w);
@@ -5354,6 +5364,17 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
                 uint8_t* drow = dst + (gl_row + g.pack_skip_rows) * pack_stride +
                                 (static_cast<size_t>(r_off_x + col0) + g.pack_skip_px) * bpp;
                 const uint32_t* srow = src + static_cast<size_t>(r) * static_cast<size_t>(resp.width);
+                if (fast) {
+                    for (uint32_t c = 0; c < copy_w; ++c) {
+                        const uint32_t px = srow[c];
+                        uint8_t* o = drow + c * bpp;
+                        o[0] = static_cast<uint8_t>(fast_bgr ? px : px >> 16);
+                        o[1] = static_cast<uint8_t>(px >> 8);
+                        o[2] = static_cast<uint8_t>(fast_bgr ? px >> 16 : px);
+                        if (bpp == 4u) o[3] = has_alpha ? static_cast<uint8_t>(px >> 24) : 0xffu;
+                    }
+                    continue;
+                }
                 for (uint32_t c = 0; c < copy_w; ++c) {
                     const uint32_t px = srow[c];
                     float v[4];

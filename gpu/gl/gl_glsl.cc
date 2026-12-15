@@ -157,17 +157,21 @@ uint32_t key_of(GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
 void hdr(uint32_t* w, GpuCmdOp op, uint32_t n) { w[0] = abi::gpu_cmd_hdr(op, static_cast<uint16_t>(n)); }
 
 // Command with a raw native-endian payload; nbytes <= kMaxPayload.
-void push_data(GpuCmdOp op, const uint32_t* args, uint32_t nargs, const void* data, uint32_t nbytes) {
+// Command with nbytes of payload; the payload is written in place at the returned pointer
+uint8_t* push_payload(GpuCmdOp op, const uint32_t* args, uint32_t nargs, uint32_t nbytes) {
     GlContext& g = ctx();
     const uint32_t pad = (nbytes + 3u) & ~3u, words = 1u + nargs + pad / 4u;
     cs_reserve(words * 4u);
     cs_push(abi::gpu_cmd_hdr(op, static_cast<uint16_t>(words)));
     for (uint32_t i = 0; i < nargs; ++i) cs_push(args[i]);
     uint8_t* d = cs_buf() + g.cs_pos;
-    const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t i = 0; i < nbytes; ++i) d[i] = s[i];
     for (uint32_t i = nbytes; i < pad; ++i) d[i] = 0;
     g.cs_pos += pad;
+    return d;
+}
+
+void push_data(GpuCmdOp op, const uint32_t* args, uint32_t nargs, const void* data, uint32_t nbytes) {
+    __builtin_memcpy(push_payload(op, args, nargs, nbytes), data, nbytes);
 }
 
 void buf_write(uint32_t handle, uint32_t off, const void* data, uint32_t n) {
@@ -2527,14 +2531,15 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     const uint32_t row_bytes = w * 4u;
     const uint32_t rows = row_bytes <= kMaxPayload ? kMaxPayload / row_bytes : 0u;
     const uint32_t span = rows ? w : kMaxPayload / 4u;
-    if (!g.glsl->scratch.resize(kMaxPayload)) return set_err(GL_OUT_OF_MEMORY);
-    auto* buf = reinterpret_cast<uint32_t*>(g.glsl->scratch.data());
     for (uint32_t i = 0; i < d; ++i) {
         const uint8_t* img = src8 + (skip_img + i) * img_rows * row_stride;
         for (uint32_t r0 = 0; r0 < h; r0 += rows ? rows : 1u) {
             const uint32_t nr = rows ? (h - r0 < rows ? h - r0 : rows) : 1u;
             for (uint32_t c0 = 0; c0 < w; c0 += span) {
                 const uint32_t nc = w - c0 < span ? w - c0 : span;
+                // Texels convert straight into the command stream
+                const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
+                auto* buf = reinterpret_cast<uint32_t*>(push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * 4u));
                 for (uint32_t r = 0; r < nr; ++r) {
                     const uint8_t* row = img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp;
                     if (!zfmt) {
@@ -2548,8 +2553,6 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                         buf[r * nc + c] = static_cast<uint32_t>(static_cast<double>(zc) * 16777215.0 + 0.5);
                     }
                 }
-                const uint32_t a[7] = {dst, dst_level, z + i, x + c0, y + r0, nc, nr};
-                push_data(GpuCmdOp::kTexWrite, a, 7, buf, nr * nc * 4u);
             }
         }
     }

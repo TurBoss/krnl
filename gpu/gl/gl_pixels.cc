@@ -318,6 +318,19 @@ void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenu
                                                      !g.unpack_swap && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
     if (ident && bytes && (rgba || rgb)) {
         const uint32_t bpp = rgba ? 4u : 3u, ri = format == GL_BGRA || format == GL_BGR ? 2u : 0u;
+        if (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && rgba && (base == GL_RGBA || base == GL_RGB)) {
+            // Little-endian RGBA bytes load as ABGR words; BGRA bytes are the ARGB word already
+            const uint32_t a = base == GL_RGB ? 0xff000000u : 0u;
+            if (ri) {
+                for (uint32_t i = 0; i < n; ++i, src += 4) out[i] = load<uint32_t>(src) | a;
+            } else {
+                for (uint32_t i = 0; i < n; ++i, src += 4) {
+                    const uint32_t v = load<uint32_t>(src);
+                    out[i] = (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16 | a;
+                }
+            }
+            return;
+        }
         for (uint32_t i = 0; i < n; ++i, src += bpp)
             out[i] = texel_base(src[ri], src[1], src[2u - ri], rgba ? src[3] : 255u, base, ff);
         return;
