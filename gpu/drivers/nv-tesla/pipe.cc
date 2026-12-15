@@ -253,7 +253,10 @@ void busy_add(Device& d, uint64_t vram, uint64_t bytes, bool write);
 void mark_used(Device& d, const Targets& t) {
     if (t.cs) t.cs->last_use = next_seq(d);
     if (t.z) t.z->last_use = next_seq(d);
-    if (!t.cs && t.col) busy_add(d, t.col, uint64_t{t.pitch} * t.h, true); // pitch target drawn directly
+    if (!t.cs && t.col) { // pitch target drawn directly
+        busy_add(d, t.col, uint64_t{t.pitch} * t.h, true);
+        pad_dirty(d, t.col, uint64_t{t.pitch} * t.h);
+    }
 }
 
 // 2D (SIFC) writes since the last draw are ordered before 3D work (as copy2d).

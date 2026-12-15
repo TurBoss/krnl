@@ -508,11 +508,14 @@ GPU memory corruption equals physical memory access.
   through the float warp path (clip-space Sutherland-Hodgman) instead of per-triangle software draws with a
   sync each. libc `fread` buffers 4K to 64K per stream; unbuffered small reads over NFS took 25-50 ms each.
   Pipe BOs stay in system memory for drivers without `pipe_draw`, so pipe texture writes need no GPU sync.
-- nv-tesla fixed-function textures (`accel3d.cc` `tex_bind`/`tex_entry`): the pitch TIC uses width * bpp
-  as pitch without the 64-byte alignment the sampler needs, so narrow textures (8x8 BGRA, 16-wide 16-bit)
-  sample wrong texels. `glsuite` `tex_narrow_8x8`, `tex_rgb565`, `tex_rgba4_blend`, `tex_wrap_*`,
-  `tex_filter_linear` fail on main and with the pipe tier; `clip_right_wall_*` and `clip_mtex_decal_*` also
-  fail on both. Open.
+- nv-tesla fixed-function textures (`accel3d.cc`, fixed 2026-12-15): narrow textures (8x8 BGRA, 16-wide
+  16-bit) rendered black. The 2D engine writes only the first row into a pitch surface whose pitch is below 64
+  bytes (measured: readback after `hw_upload_tex` showed row 1 zero), so SIFC uploads to such textures now go row by
+  row through a one-row surface at the 256-byte boundary below each row. The sampler gets a 64-byte-pitch copy
+  (`TexPad`), made row by row the same way and dropped when the range is written. `glsuite` 54 -> 59 of 65.
+- Generic GL, not driver specific: `clip_right_wall_*` and `clip_mtex_decal_*` fail identically with
+  `hw3d 0` (the right wall crossing the near plane is not drawn), as do `tex_wrap_clamp` and
+  `tex_filter_linear` (2x2 textures go to gpu-srv's software sampler, which has no clamp state). Open.
 - `tmp/gl-glsl-test` builds again (GlBuffer/GlTexture tables are DynArrays, `texel_src_bpp` moved to
   gl_ctx.cc) but 27 of 90 checks fail identically with main's `pipe_srv.cc`: nothing reaches the
   framebuffer BO the harness reads. Open (harness drift).

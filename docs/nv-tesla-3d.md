@@ -269,6 +269,16 @@ Part S below.
 - BLEND_INDEPENDENT 0x12e4 raises ILLEGAL_METHOD on G86 (MEASURED); it is sent only on GT215+ as Mesa does
   (nv50_state.c:125-128), although rnndb lists it for all classes.
 
+### 11.1 Narrow pitch surfaces (measured on G86)
+
+The 2D engine writes only the first row of a SIFC transfer into a pitch surface whose pitch is below 64 bytes;
+the other rows stay unchanged. `sifc_rect`/`sifc_rect16` send such uploads one row at a time into a one-row
+surface (pitch 262144) at the 256-byte boundary below the row, with the rest as the x offset. Linear TICs need a
+64-byte pitch and a 256-byte aligned base (Mesa `nv50_miptree_init_layout_linear`), so fixed-function
+textures that miss either sample a padded copy (`TexPad`, `tex_pad`). The copy is made row by row the same way,
+kept until `pad_dirty` sees a write to the range (uploads, 2D, resolves, direct pitch draws), and evicted before
+colour copies when VRAM runs short.
+
 ## 12. Programmable tier (`pipe.cc`)
 
 `gpu::pipe` draws use the gpu-srv linear layouts (no `pipe_tex_size`), so any draw `pipe_draw_supported`

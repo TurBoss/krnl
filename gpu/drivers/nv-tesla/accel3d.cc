@@ -23,6 +23,7 @@ struct TexBind {
     uint64_t vram;
     uint32_t w, h;
     uint8_t fmt;
+    uint32_t pitch; // bytes
     bool linear, clamp_u, clamp_v, mirror_u, mirror_v;
 };
 
@@ -190,17 +191,19 @@ void sifc_dst(Pb& pb, uint64_t vram, uint32_t fmt, uint32_t pitch, uint32_t widt
     pb.mthd(k2d, k2dDstFormat + 0x14, pitch, width, rows, hi(va), lo(va));
 }
 
-// Rect of 32 bpp texels into a pitch surface, ordered with the channel.
-bool sifc_rect(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uint32_t x, uint32_t y, uint32_t w,
-               uint32_t h, const uint32_t* px) {
-    {
-        Pb pb(d, 9 + 3 + 11);
-        if (!pb.ok()) return false;
-        sifc_dst(pb, vram, kFmtBgra8, pitch_px * 4, pitch_px, rows);
-        pb.mthd(k2d, k2dSifcBitmap, 0, kFmtBgra8);
-        pb.mthd(k2d, k2dSifcWidth, w, h, 0, 1, 0, 1, 0, x, 0, y);
-    }
-    const size_t words = size_t{w} * h;
+// The 2D engine writes no rows past the first into pitch surfaces under 64 bytes (measured on G86): such rows
+// go one at a time into a one-row surface at the 256-byte boundary below them, as pipe_write does.
+bool sifc_row_setup(Device& d, uint64_t row, uint32_t fmt, uint32_t bpp, uint32_t w) {
+    const uint64_t base = row & ~uint64_t{0xff};
+    Pb pb(d, 9 + 3 + 11);
+    if (!pb.ok()) return false;
+    sifc_dst(pb, base, fmt, 262144, 65536, 1);
+    pb.mthd(k2d, k2dSifcBitmap, 0, fmt);
+    pb.mthd(k2d, k2dSifcWidth, w, 1, 0, 1, 0, 1, 0, static_cast<uint32_t>(row - base) / bpp, 0, 0);
+    return true;
+}
+
+bool sifc_words(Device& d, const uint32_t* px, size_t words) {
     for (size_t done = 0; done < words;) {
         const uint32_t n = static_cast<uint32_t>(words - done < kSifcChunk ? words - done : kSifcChunk);
         Pb pb(d, n + 1);
@@ -212,13 +215,36 @@ bool sifc_rect(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uint3
     return true;
 }
 
+// Rect of 32 bpp texels into a pitch surface, ordered with the channel.
+bool sifc_rect(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uint32_t x, uint32_t y, uint32_t w,
+               uint32_t h, const uint32_t* px) {
+    if ((pitch_px * 4) & 63) {
+        for (uint32_t r = 0; r < h; ++r)
+            if (!sifc_row_setup(d, vram + (uint64_t{y} + r) * pitch_px * 4 + x * 4ull, kFmtBgra8, 4, w) ||
+                !sifc_words(d, px + size_t{r} * w, w))
+                return false;
+        return true;
+    }
+    {
+        Pb pb(d, 9 + 3 + 11);
+        if (!pb.ok()) return false;
+        sifc_dst(pb, vram, kFmtBgra8, pitch_px * 4, pitch_px, rows);
+        pb.mthd(k2d, k2dSifcBitmap, 0, kFmtBgra8);
+        pb.mthd(k2d, k2dSifcWidth, w, h, 0, 1, 0, 1, 0, x, 0, y);
+    }
+    return sifc_words(d, px, size_t{w} * h);
+}
+
 // 16-bit texels copied bit for bit as R16, two per data word with the first in bits 15:0.
 // Odd widths go one row per transfer so no row has to start inside a data word.
 bool sifc_rect16(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uint32_t x, uint32_t y, uint32_t w,
                  uint32_t h, const uint16_t* px) {
-    const uint32_t step = (w & 1) ? 1 : h;
+    const bool narrow = (pitch_px * 2) & 63;
+    const uint32_t step = (w & 1) || narrow ? 1 : h;
     for (uint32_t r = 0; r < h; r += step) {
-        {
+        if (narrow) {
+            if (!sifc_row_setup(d, vram + (uint64_t{y} + r) * pitch_px * 2 + x * 2ull, kFmtR16, 2, w)) return false;
+        } else {
             Pb pb(d, 9 + 3 + 11);
             if (!pb.ok()) return false;
             sifc_dst(pb, vram, kFmtR16, pitch_px * 2, pitch_px, rows);
@@ -437,6 +463,18 @@ void copy2d(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t w, uint32_t h
 }
 constexpr uint32_t kCopyWords = 44;
 
+// One row from x = src_x of src to x = 0 of dst, ordered like copy2d.
+void copy_row(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t src_x, uint32_t w) {
+    pb.mthd(k3d, mSerialize, 0);
+    surf2d(pb, k2dDstFormat, dst);
+    surf2d(pb, k2dDstFormat + 0x30, src);
+    pb.mthd(k2d, mSerialize, 0);
+    pb.mthd(k2d, 0x088c, 0);
+    pb.mthd(k2d, 0x08b0, 0, 0, w, 1, 0, 1, 0, 1, 0, src_x, 0, 0);
+    pb.mthd(k2d, mSerialize, 0);
+    pb.mthd(k3d, mSerialize, 0);
+}
+
 Surf2d pitch_of(const CSurf& c) { return {kVmBase + c.key, c.pitch_px * 4, c.w, c.h, false}; }
 Surf2d block_of(const CSurf& c) { return {kVmColorBase + c.mem.vram, 0, c.w, c.h, true}; }
 
@@ -445,6 +483,7 @@ bool resolve_one(Device& d, CSurf& c) {
     Pb pb(d, kCopyWords);
     if (!pb.ok()) return false;
     copy2d(pb, pitch_of(c), block_of(c), c.w, c.h);
+    pad_dirty(d, c.key, uint64_t{c.pitch_px} * 4 * c.h);
     c.active = false;
     c.clean = true;
     c.last_use = next_seq(d);
@@ -462,6 +501,16 @@ void unscan(Device& d, CSurf& c) {
     if (!nv::disp_flip(d, c.key, 0, false)) d.log("accel3d: display stays on the colour copy at ", c.mem.vram);
 }
 
+bool pad_drop_oldest(Device& d) {
+    Accel& a = *d.accel;
+    if (!a.pads.size()) return false;
+    wait_seq(d, a.pads[0].last_use);
+    d.gpu_heap.release(a.pads[0].mem.vram, a.pads[0].mem.size);
+    for (size_t i = 1; i < a.pads.size(); ++i) a.pads[i - 1] = a.pads[i];
+    a.pads.pop();
+    return true;
+}
+
 void csurf_release(Device& d, CSurf& c) {
     unscan(d, c);
     (void)resolve_one(d, c);
@@ -472,10 +521,18 @@ void csurf_release(Device& d, CSurf& c) {
 
 } // namespace
 
+void pad_dirty(Device& d, uint64_t vram, uint64_t bytes) {
+    Accel* a = d.accel;
+    if (!a) return;
+    for (TexPad& p : a->pads)
+        if (!bytes || (p.key < vram + bytes && vram < p.key + uint64_t{p.w} * p.bpp * p.h)) p.valid = false;
+}
+
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
 void csurf_dirty(Device& d, uint64_t vram, uint64_t bytes) {
     Accel* a = d.accel;
     if (!a) return;
+    pad_dirty(d, vram, bytes);
     for (size_t i = 0; i < a->cs.size(); ++i) {
         CSurf& c = a->cs[i];
         if (bytes && (c.key >= vram + bytes || vram >= c.key + uint64_t{c.pitch_px} * 4 * c.h)) continue;
@@ -516,6 +573,7 @@ CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uin
         n.key = key, n.pitch_px = pitch_px, n.w = w, n.h = h;
         const uint64_t bytes = uint64_t{(w + 15) & ~15u} * ((h + 3) & ~3u) * 4;
         while (!(n.mem = d.alloc(d.gpu_heap, bytes, 0x10000))) {
+            if (pad_drop_oldest(d)) continue;
             if (!a.cs.size()) return nullptr; // depth shadows hold live data: only colour copies are dropped
             csurf_release(d, a.cs[0]);
             for (size_t i = 1; i < a.cs.size(); ++i) a.cs[i - 1] = a.cs[i];
@@ -579,6 +637,7 @@ namespace {
 // Frees the oldest driver copy, colour copies first. ZSurf/CSurf pointers die.
 bool evict_oldest(Device& d) {
     Accel& a = *d.accel;
+    if (pad_drop_oldest(d)) return true;
     if (a.cs.size()) {
         csurf_release(d, a.cs[0]);
         for (size_t i = 1; i < a.cs.size(); ++i) a.cs[i - 1] = a.cs[i];
@@ -717,7 +776,43 @@ uint32_t tex_bpp(uint8_t fmt) { return fmt ? 2 : 4; }
 bool tex_bind(const Device& d, uint32_t off, uint32_t w, uint32_t h, uint8_t fmt, TexBind& t) {
     uint64_t vram;
     if (!w || !h || w > 8192 || h > 8192 || !to_vram(d, off, uint64_t{w} * h * tex_bpp(fmt), vram)) return false;
-    t = {vram, w, h, fmt, false, false, false, false, false};
+    t = {vram, w, h, fmt, w * tex_bpp(fmt), false, false, false, false, false};
+    return true;
+}
+
+// Linear TICs need a 64-byte pitch and a 256-byte aligned base: other textures sample a padded copy, made
+// by the 2D engine (R16_UNORM for 16-bit texels, so no conversion happens) and kept until the range changes.
+bool tex_pad(Device& d, TexBind& t) {
+    if (!(t.pitch & 63) && !(t.vram & 0xff)) return true;
+    Accel& a = *d.accel;
+    const uint32_t bpp = tex_bpp(t.fmt);
+    TexPad* p = nullptr;
+    for (TexPad& o : a.pads)
+        if (o.key == t.vram && o.w == t.w && o.h == t.h && o.bpp == bpp) p = &o;
+    if (!p) {
+        TexPad n;
+        n.key = t.vram, n.w = t.w, n.h = t.h, n.bpp = bpp, n.pitch = align_up(t.w * bpp, 64);
+        while (!(n.mem = d.alloc(d.gpu_heap, uint64_t{n.pitch} * t.h, 0x100)))
+            if (!evict_oldest(d)) return false;
+        if (!a.pads.push(n)) {
+            d.gpu_heap.release(n.mem.vram, n.mem.size);
+            return false;
+        }
+        p = &a.pads[a.pads.size() - 1];
+    }
+    if (!p->valid) {
+        const uint32_t fmt = bpp == 4 ? kFmtBgra8 : kFmtR16;
+        for (uint32_t y = 0; y < t.h; ++y) { // row by row: the source pitch is below 64 bytes or unaligned
+            const uint64_t src = t.vram + uint64_t{y} * t.pitch, sb = src & ~uint64_t{0xff};
+            Pb pb(d, kCopyWords);
+            if (!pb.ok()) return false;
+            copy_row(pb, {kVmBase + p->mem.vram + uint64_t{y} * p->pitch, p->pitch, t.w, 1, false, fmt},
+                     {kVmBase + sb, 262144, 65536, 1, false, fmt}, static_cast<uint32_t>(src - sb) / bpp, t.w);
+        }
+        p->valid = true;
+    }
+    p->last_use = next_seq(d);
+    t.vram = p->mem.vram, t.pitch = p->pitch;
     return true;
 }
 
@@ -732,7 +827,7 @@ uint32_t tex_entry(Device& d, const TexBind& t) {
     constexpr uint32_t kTicFmt[] = {0x2a712488, 0x3a712495, 0x2a712492, 0x2a712494};
     const uint64_t va = kVmBase + t.vram;
     // NORMALIZED_COORDS | BORDER_SOURCE_COLOR | LAYOUT_PITCH | TWO_D_NO_MIPMAP | 0x1000 (Mesa linear TIC)
-    const uint32_t tic[8] = {kTicFmt[t.fmt < 4 ? t.fmt : 0], lo(va), 0xc005d000u | hi(va), t.w * tex_bpp(t.fmt),
+    const uint32_t tic[8] = {kTicFmt[t.fmt < 4 ? t.fmt : 0], lo(va), 0xc005d000u | hi(va), t.pitch,
                              t.w, 0x00010000u | t.h, 0, 0};
     auto wrap = [](bool clamp, bool mirror) { return clamp ? 2u : mirror ? 1u : 0u; };
     const uint32_t filt = t.linear ? 2 : 1;
@@ -838,8 +933,12 @@ bool draw_hw(Device& d, const Draw& dr) {
         if (!(z = zeta_acquire(d, zkey, z->pitch_px, z->height, false))) return false;
     }
     if (!W || !H) return false;
-    for (uint32_t t = 0; t < dr.ntex; ++t)
+    TexBind tb[2]{};
+    for (uint32_t t = 0; t < dr.ntex; ++t) {
         resolve(d, dr.tex[t].vram, uint64_t{dr.tex[t].w} * dr.tex[t].h * tex_bpp(dr.tex[t].fmt));
+        tb[t] = dr.tex[t];
+        if (!tex_pad(d, tb[t])) return false;
+    }
     // Zeta needs a block-linear colour target; without depth a current copy stays the target (order, no load).
     CSurf* cs = csurf_find(a, dst, dr.pitch_px);
     if (cs && !cs->active && !cs->clean) cs = nullptr;
@@ -865,7 +964,7 @@ bool draw_hw(Device& d, const Draw& dr) {
             out[i / 4] = abi::cpu_to_le32(v);
         }
         uint32_t tix[2]{};
-        for (uint32_t t = 0; t < dr.ntex; ++t) tix[t] = tex_entry(d, dr.tex[t]);
+        for (uint32_t t = 0; t < dr.ntex; ++t) tix[t] = tex_entry(d, tb[t]);
 
         Pb pb(d, 200 + kRtWords + kZetaWords + kBlendWords + kLinkageWords + 2 * kProgramWords + kPipeLeaveWords);
         if (!pb.ok()) return false;
@@ -938,6 +1037,19 @@ bool draw_hw(Device& d, const Draw& dr) {
         if (cs) cs->last_use = next_seq(d);
         src += bytes;
         done += tris;
+    }
+    if (!cs) { // drawn straight into the pitch target: rows the triangles cover (y is the second float)
+        float y0 = static_cast<float>(H), y1 = 0.0f;
+        const auto* vs = static_cast<const uint8_t*>(dr.verts);
+        for (uint32_t i = 0; i < dr.tris * 3; ++i) {
+            float y;
+            __builtin_memcpy(&y, vs + uint64_t{i} * dr.stride + 4, 4);
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+        }
+        const uint32_t r0 = y0 > 0.0f ? static_cast<uint32_t>(y0) : 0;
+        const uint32_t r1 = y1 + 1.0f < static_cast<float>(H) ? static_cast<uint32_t>(y1) + 1 : H;
+        if (r1 > r0) pad_dirty(d, dst + uint64_t{r0} * pitch, uint64_t{r1 - r0} * pitch);
     }
     return true;
 }
@@ -1571,6 +1683,8 @@ void accel3d_lost(Device& d) {
         if (d.disp && d.disp->blocks) (void)nv::disp_flip(d, d.scanout_vram, 0, false); // colour copies go away
         for (size_t i = 0; i < a.cs.size(); ++i) d.gpu_heap.release(a.cs[i].mem.vram, a.cs[i].mem.size);
         a.cs.clear(); // unresolved 3D rendering is lost with the channel
+        for (const TexPad& p : a.pads) d.gpu_heap.release(p.mem.vram, p.mem.size);
+        a.pads.clear();
         if (b.hw_fill_rect == fill_2d) b.hw_fill_rect = a.fill_2d;
         if (b.hw_blit_2d == blit_2d) b.hw_blit_2d = a.blit_2d;
         if (b.hw_blit_mono1bpp == mono_2d) b.hw_blit_mono1bpp = a.mono_2d;

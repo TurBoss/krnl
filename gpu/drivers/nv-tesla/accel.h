@@ -110,6 +110,16 @@ struct CSurf {
     bool clean = false; // the copy equals the pitch surface and is reused without a load
 };
 
+// Raw 2D copy of a fixed-function texture whose row pitch is not a multiple of the 64 bytes linear TICs
+// need (Mesa nv50_miptree_init_layout_linear), or whose base is not 256-byte aligned.
+struct TexPad {
+    uint64_t key = ~0ull; // VRAM address of the texture
+    uint32_t w = 0, h = 0, bpp = 0, pitch = 0;
+    Mem mem;
+    uint32_t last_use = 0;
+    bool valid = false;
+};
+
 inline constexpr uint32_t kFmtBgra8 = 0xcf; // G80_SURFACE_FORMAT_A8R8G8B8
 inline constexpr uint32_t kZetaZ24S8 = 0x16;              // G80_ZETA_FORMAT_Z24_S8_UNORM: Z in bits 23:0
 inline constexpr uint32_t kRtControl1 = 0x0fac6881;        // RT_CONTROL: map i -> i (076543210 << 4), 1 target
@@ -178,6 +188,7 @@ struct Accel {
     uint32_t tex_next = 0;
     gpu::Vec<ZSurf> zs;          // depth surfaces in use, most recent last
     gpu::Vec<CSurf> cs;          // colour copies, most recent last
+    gpu::Vec<TexPad> pads;       // padded texture copies, most recent last
     uint32_t flush_seq[kFlushesInFlight]{}; // fences of the last command buffers
     uint32_t flush_next = 0;
     // 2D and flip hooks wrapped to resolve colour copies first
@@ -235,6 +246,7 @@ ZSurf* zeta_find(Accel& a, uint64_t key);
 ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill);
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
 void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
+void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range written: padded copies stale
 
 // pipe.cc
 bool pipe_init(Device& d);
