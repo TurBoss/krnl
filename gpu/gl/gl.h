@@ -964,13 +964,15 @@ void   glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei wi
                     GLint border, GLenum format, GLenum type, const GLvoid* pixels);
 void   glTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type,
                        const GLvoid* pixels);
-void   glCopyTexImage1D(GLenum target, GLenum internalformat, GLint level, GLint x, GLint y, GLsizei width,
+void   glCopyTexImage1D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width,
                         GLint border);
 void   glCopyTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLint x, GLint y, GLsizei width);
 void   glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth,
                     GLint border, GLenum format, GLenum type, const GLvoid* pixels);
 void   glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,
                        GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid* pixels);
+void   glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y,
+                           GLsizei width, GLsizei height);
 void   glBitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig,
                 GLfloat xmove, GLfloat ymove, const GLubyte* bitmap);
 void   glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels);

@@ -2486,14 +2486,16 @@ void glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params) {
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                       GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
     if (target != GL_TEXTURE_2D) return set_err(GL_INVALID_ENUM);
+    if (internalformat >= 1u && internalformat <= 4u) return set_err(GL_INVALID_ENUM); // GL 1.1 section 3.8
     if (border == 1) x += 1, y += 1, width -= 2, height -= 2, border = 0; // stripped as in tex_image_12
     tex_image_12(target, level, static_cast<GLint>(internalformat), width, height, border, GL_RGBA, GL_UNSIGNED_BYTE,
                  nullptr);
     copy_tex_sub_12(target, level, 0, 0, x, y, width, height);
 }
-void glCopyTexImage1D(GLenum target, GLenum internalformat, GLint level, GLint x, GLint y, GLsizei width,
+void glCopyTexImage1D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width,
                       GLint border) {
     if (target != GL_TEXTURE_1D) return set_err(GL_INVALID_ENUM);
+    if (internalformat >= 1u && internalformat <= 4u) return set_err(GL_INVALID_ENUM); // GL 1.1 section 3.8
     if (border == 1) x += 1, width -= 2, border = 0; // stripped as in tex_image_12
     tex_image_12(target, level, static_cast<GLint>(internalformat), width, 1, border, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     copy_tex_sub_12(target, level, 0, 0, x, y, width, 1);
@@ -3522,6 +3524,33 @@ void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, G
     glsl_tex_image(t, l, static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset), static_cast<uint32_t>(width),
                    static_cast<uint32_t>(height), static_cast<uint32_t>(width), format, type, pixels, false, true,
                    static_cast<uint32_t>(zoffset), static_cast<uint32_t>(depth));
+    tex_changed(t);
+}
+
+// Read framebuffer rectangle into slice zoffset of a 3D level, on the GPU like the 2D level-0 copy
+void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y,
+                         GLsizei width, GLsizei height) {
+    GlTexture* tp = tex3d_bound(target);
+    if (!tp) return;
+    GlTexture& t = *tp;
+    if (level < 0 || level >= 32 || !(t.pipe_defined >> level & 1u)) return set_err(GL_INVALID_OPERATION);
+    const uint32_t l = static_cast<uint32_t>(level);
+    const int64_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u;
+    const int64_t ld = t.depth >> l ? t.depth >> l : 1u;
+    if (xoffset < 0 || yoffset < 0 || zoffset < 0 || width < 0 || height < 0 || int64_t{xoffset} + width > lw ||
+        int64_t{yoffset} + height > lh || zoffset >= ld)
+        return set_err(GL_INVALID_VALUE);
+    if (!fb_read_ok() || !width || !height) return;
+    GlContext& g = ctx();
+    const uint32_t col_bo = fb_read_color(g);
+    if (!col_bo) return set_err(GL_INVALID_OPERATION);
+    flush_tris();
+    const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
+    const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
+    const int32_t s[4] = {x, fb_h - y, x + width, fb_h - (y + height)};
+    const uint32_t clip[4] = {0u, 0u, static_cast<uint32_t>(lw), static_cast<uint32_t>(lh)};
+    glsl_blit(t.pipe_handle, l, col_bo, 0u, d, s, clip, abi::kPipeBlitColor, false, static_cast<uint32_t>(zoffset));
+    g.state_dirty = true;
     tex_changed(t);
 }
 
@@ -4933,6 +4962,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glTexImage3D),
         GL_PROC_ALIAS(glTexImage3DEXT, glTexImage3D),
         GL_PROC(glTexSubImage3D),
+        GL_PROC(glCopyTexSubImage3D),
+        GL_PROC_ALIAS(glCopyTexSubImage3DEXT, glCopyTexSubImage3D),
         GL_PROC_ALIAS(glTexSubImage3DEXT, glTexSubImage3D),
         GL_PROC(glBitmap),
         GL_PROC(glDrawPixels),
