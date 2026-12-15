@@ -258,7 +258,7 @@ hal_immu_miss:
     srlx    %g1, 13, %g3
     sllx    %g3, 13, %g3            /* %g3 = va_page (8 KiB aligned) */
     sub     %g1, %g3, %g2           /* %g2 = ctx (low 13 bits) */
-    /* If va in [0x10000000, 0x10400000) and ctx != 0, always resolve via g_pt_tte[ctx] */
+    /* If va in [0x10000000, 0x10400000) and ctx != 0, always resolve via the loaded TTE table */
     brz     %g2, .Limmu_kern
     sethi   %hi(0x10000000), %g4
     sub     %g3, %g4, %g5
@@ -266,13 +266,13 @@ hal_immu_miss:
     cmp     %g5, 512
     bgeu    %xcc, .Limmu_kern
     nop
-    /* Index into g_pt_tte[ctx][page_idx]: each ctx row is 512 * 8 = 4096 bytes (<< 12) */
-    sllx    %g2, 12, %g6
-    sllx    %g5, 3, %g7
-    add     %g6, %g7, %g6
-    sethi   %hi(g_pt_tte), %g7
-    or      %g7, %lo(g_pt_tte), %g7
-    ldxa    [%g7 + %g6] 0x14, %g4   /* physical read of g_pt_tte[ctx][page_idx] */
+    /* Primary context == loaded address space: index its TTE table, physical address in g_cur_tte */
+    sethi   %hi(g_cur_tte), %g7
+    or      %g7, %lo(g_cur_tte), %g7
+    ldxa    [%g7] 0x14, %g7
+    brz     %g7, .Limmu_fault
+    sllx    %g5, 3, %g6
+    ldxa    [%g7 + %g6] 0x14, %g4   /* physical read of the page's TTE */
     brz     %g4, .Limmu_fault
     nop
     stxa    %g4, [%g0] 0x54
@@ -306,7 +306,7 @@ hal_dmmu_miss:
     srlx    %g1, 13, %g3
     sllx    %g3, 13, %g3
     sub     %g1, %g3, %g2
-    /* If va in [0x10000000, 0x10400000) and ctx != 0, always resolve via g_pt_tte[ctx] (incl. SPILL/FILL!) */
+    /* If va in [0x10000000, 0x10400000) and ctx != 0, always resolve via the loaded TTE table (incl. SPILL/FILL!) */
     brz     %g2, .Ldmmu_kern
     sethi   %hi(0x10000000), %g4
     sub     %g3, %g4, %g5
@@ -314,11 +314,11 @@ hal_dmmu_miss:
     cmp     %g5, 512
     bgeu    %xcc, .Ldmmu_kern
     nop
-    sllx    %g2, 12, %g6
-    sllx    %g5, 3, %g7
-    add     %g6, %g7, %g6
-    sethi   %hi(g_pt_tte), %g7
-    or      %g7, %lo(g_pt_tte), %g7
+    sethi   %hi(g_cur_tte), %g7
+    or      %g7, %lo(g_cur_tte), %g7
+    ldxa    [%g7] 0x14, %g7
+    brz     %g7, .Ldmmu_fault
+    sllx    %g5, 3, %g6
     ldxa    [%g7 + %g6] 0x14, %g4
     brz     %g4, .Ldmmu_fault
     nop
