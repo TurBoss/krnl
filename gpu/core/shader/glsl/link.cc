@@ -141,7 +141,7 @@ void Linker::gather_uniforms() {
 }
 
 void Linker::layout_uniforms() {
-    uint32_t next = 0, nsamp = 0, ssamp[2] = {0, 0};
+    uint32_t next = 0, nsamp = 0, ssamp[2] = {0, 0}, scomp[2] = {0, 0};
     for (UniSym& u : unis) {
         uint32_t size = 0;
         for (int s = 0; s < 2; ++s) {
@@ -156,6 +156,8 @@ void Linker::layout_uniforms() {
         const int o = u.sh[0] ? 0 : 1;
         const uint32_t ns = slots(*u.sh[o], t), nsm = samplers(*u.sh[o], t);
         if (ns) u.slot = next, next += ns;
+        for (int s = 0; s < 2; ++s)
+            if (ns && (u.stages & (1u << s))) scomp[s] += comps(*u.sh[o], t);
         if (nsm) {
             u.samp = nsamp, nsamp += nsm;
             for (int s = 0; s < 2; ++s)
@@ -170,6 +172,12 @@ void Linker::layout_uniforms() {
         Str s;
         s << next << " uniform vec4 slots used, limit is " << opt.max_uniform_vec4s;
         error("too many uniforms: ", s.c_str());
+    }
+    for (int st = 0; st < 2; ++st) {
+        if (scomp[st] <= stage_uniform_components(opt)) continue;
+        Str s;
+        s << scomp[st] << " uniform components used, limit is " << stage_uniform_components(opt);
+        error(st ? "too many uniforms in the fragment shader: " : "too many uniforms in the vertex shader: ", s.c_str());
     }
     if (ssamp[0] > opt.max_vertex_texture_units || ssamp[1] > opt.max_texture_image_units || nsamp > 32)
         error("too many samplers");

@@ -42,12 +42,16 @@ constexpr uint32_t kMaxVaryingVec4s = 32 - 9;
 
 struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
-    uint32_t max_uniform_vec4s = 4096; // per program, also gl_Max*UniformComponents / 4
+    uint32_t max_uniform_vec4s = 4096; // per program (one shared constant buffer)
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
     uint32_t max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
 };
+
+// Per-stage uniform components (gl_MaxVertexUniformComponents): both stages at their limit with vec4 data
+// fit the shared buffer; the program-wide slot count is checked as well since leaves take whole slots
+inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s; }
 
 // GL type enums as returned by glGetActiveUniform / glGetActiveAttrib
 enum class GlType : uint32_t {

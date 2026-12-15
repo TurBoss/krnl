@@ -331,12 +331,12 @@ void prelude_text(const Shader& sh, Str& s) {
     const bool vs = sh.stage == Stage::kVertex;
     if (sh.es) {
         line(s, "const mediump int gl_MaxVertexAttribs = ", o.max_vertex_attribs);
-        line(s, "const mediump int gl_MaxVertexUniformVectors = ", o.max_uniform_vec4s);
+        line(s, "const mediump int gl_MaxVertexUniformVectors = ", stage_uniform_components(o) / 4);
         line(s, "const mediump int gl_MaxVaryingVectors = ", o.max_varying_vec4s);
         line(s, "const mediump int gl_MaxVertexTextureImageUnits = ", o.max_vertex_texture_units);
         line(s, "const mediump int gl_MaxCombinedTextureImageUnits = ", o.max_combined_texture_units);
         line(s, "const mediump int gl_MaxTextureImageUnits = ", o.max_texture_image_units);
-        line(s, "const mediump int gl_MaxFragmentUniformVectors = ", o.max_uniform_vec4s);
+        line(s, "const mediump int gl_MaxFragmentUniformVectors = ", stage_uniform_components(o) / 4);
         line(s, "const mediump int gl_MaxDrawBuffers = ", o.max_draw_buffers);
         s << "struct gl_DepthRangeParameters { highp float near; highp float far; highp float diff; };\n"
              "uniform gl_DepthRangeParameters gl_DepthRange;\n";
@@ -351,12 +351,12 @@ void prelude_text(const Shader& sh, Str& s) {
     line(s, "const int gl_MaxTextureUnits = ", o.max_texture_units);
     line(s, "const int gl_MaxTextureCoords = ", o.max_texture_coords);
     line(s, "const int gl_MaxVertexAttribs = ", o.max_vertex_attribs);
-    line(s, "const int gl_MaxVertexUniformComponents = ", o.max_uniform_vec4s * 4);
+    line(s, "const int gl_MaxVertexUniformComponents = ", stage_uniform_components(o));
     line(s, "const int gl_MaxVaryingFloats = ", o.max_varying_vec4s * 4);
     line(s, "const int gl_MaxVertexTextureImageUnits = ", o.max_vertex_texture_units);
     line(s, "const int gl_MaxCombinedTextureImageUnits = ", o.max_combined_texture_units);
     line(s, "const int gl_MaxTextureImageUnits = ", o.max_texture_image_units);
-    line(s, "const int gl_MaxFragmentUniformComponents = ", o.max_uniform_vec4s * 4);
+    line(s, "const int gl_MaxFragmentUniformComponents = ", stage_uniform_components(o));
     line(s, "const int gl_MaxDrawBuffers = ", o.max_draw_buffers);
     constexpr const char* kMats[] = {"ModelView", "Projection", "ModelViewProjection"};
     constexpr const char* kVariants[] = {"", "Inverse", "Transpose", "InverseTranspose"};
