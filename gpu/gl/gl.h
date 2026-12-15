@@ -619,6 +619,7 @@ void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr);
 void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr);
 void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr);
 void glDrawArrays(GLenum mode, GLint first, GLsizei count);
+void glArrayElement(GLint i);
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices);
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices);
 

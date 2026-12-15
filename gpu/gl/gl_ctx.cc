@@ -4452,6 +4452,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDisable),
         GL_PROC(glDisableClientState),
         GL_PROC(glDrawArrays),
+        GL_PROC(glArrayElement),
         GL_PROC(glDrawBuffer),
         GL_PROC(glDrawElements),
         GL_PROC(glDrawRangeElements),
