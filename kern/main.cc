@@ -72,6 +72,8 @@ uint32_t g_zero_copy_writes = 0;
 constexpr size_t kMaxDelegatedIrqs = 128;
 volatile uint32_t g_irq_pending_mask[kMaxDelegatedIrqs];
 uint32_t g_irq_owner[kMaxDelegatedIrqs];
+uint64_t g_irq_fire_tick[kMaxDelegatedIrqs];
+constexpr uint64_t kIrqShareGraceTicks = 2;
 
 // Lock-free SPSC inter-core message ring for multi-kernel SMP messaging.
 struct InterCoreMsg {
@@ -1486,9 +1488,11 @@ void shutdown_if_finished() {
 // Drops g_kern_lock while halted in idle so other CPUs run freely.
 void schedule_next() {
     const hal::CpuId cpu = current_cpu();
-    auto switch_to = [&](size_t next_idx) {
+    // IPC handoffs donate the remaining slice, so a client/server pair cannot outrun round robin.
+    auto switch_to = [&](size_t next_idx, bool donate = false) {
         const size_t old_idx = g_per_cpu[cpu].current_idx;
         if (next_idx != old_idx) {
+            const uint8_t left = (donate && old_idx < g_task_count) ? g_tasks[old_idx].time_slice : 0;
             if (old_idx < g_task_count && g_tasks[old_idx].running_on_cpu == static_cast<int32_t>(cpu)) {
                 g_tasks[old_idx].running_on_cpu = -1;
                 if (g_tasks[old_idx].state == TaskState::kExited) {
@@ -1498,7 +1502,7 @@ void schedule_next() {
             g_per_cpu[cpu].current_idx = next_idx;
             g_tasks[next_idx].running_on_cpu = static_cast<int32_t>(cpu);
             g_tasks[next_idx].last_cpu = cpu;
-            g_tasks[next_idx].time_slice = slice_for_nice(g_tasks[next_idx].nice);
+            g_tasks[next_idx].time_slice = left ? left : slice_for_nice(g_tasks[next_idx].nice);
             ++g_context_switches;
             ++g_per_cpu[cpu].switches;
             ++g_tasks[next_idx].switches;
@@ -1517,8 +1521,10 @@ void schedule_next() {
     for (;;) {
         shutdown_if_finished();
         const size_t old_idx = g_per_cpu[cpu].current_idx;
+        // An expired slice goes to round robin; IPC preferences would hand the CPU straight back.
+        const bool expired = old_idx < g_task_count && g_tasks[old_idx].runnable() && g_tasks[old_idx].time_slice == 0;
         // 1. Direct IPC handoff (L4-style fast path) if eligible on this CPU.
-        if (g_handoff_target < g_task_count) {
+        if (!expired && g_handoff_target < g_task_count) {
             const size_t target = g_handoff_target;
             bool queue_pressure = false;
             for (size_t i = 0; i < 8; ++i) {
@@ -1530,7 +1536,7 @@ void schedule_next() {
             }
             if (!queue_pressure && target != old_idx && task_eligible_for_cpu(target, cpu)) {
                 g_handoff_target = kMaxTasks;
-                switch_to(target);
+                switch_to(target, true);
                 return;
             }
             if (g_tasks[target].state != TaskState::kRunnable || g_tasks[target].running_on_cpu != -1) {
@@ -1538,11 +1544,11 @@ void schedule_next() {
             }
         }
         // 2. Low-latency microkernel priority: prefer runnable servers with pending IPC messages.
-        for (size_t i = 0; i < kMaxServices; ++i) {
+        for (size_t i = 0; !expired && i < kMaxServices; ++i) {
             if (g_services[i].active && g_services[i].head != g_services[i].tail) {
                 const size_t owner = g_services[i].owner_task_idx;
                 if (owner < g_task_count && owner != old_idx && task_eligible_for_cpu(owner, cpu)) {
-                    switch_to(owner);
+                    switch_to(owner, true);
                     return;
                 }
             }
@@ -4116,6 +4122,22 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     return static_cast<int32_t>(sizeof(msg));
 }
 
+// Shared lines unmask once every owner serviced its device since the last interrupt, or after a grace
+// period so an owner that rarely waits cannot hold the line masked.
+void irq_unmask_if_serviced(uint32_t irq) {
+    const uint32_t outstanding = __atomic_load_n(&g_irq_pending_mask[irq], __ATOMIC_ACQUIRE) & g_irq_owner[irq];
+    if (outstanding == 0 || g_timer_ticks >= g_irq_fire_tick[irq] + kIrqShareGraceTicks) {
+        g_hal->irq_enable(static_cast<hal::IrqId>(irq));
+    }
+}
+
+// Consumes the caller's pending interrupt; true when one was pending.
+bool irq_consume(uint32_t irq, uint32_t bit) {
+    if ((__atomic_fetch_and(&g_irq_pending_mask[irq], ~bit, __ATOMIC_ACQ_REL) & bit) == 0) return false;
+    irq_unmask_if_serviced(irq);
+    return true;
+}
+
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(abi::IpcMsg)) {
         return abi::kErrInval;
@@ -4135,6 +4157,13 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         if ((sqe.op_flags & abi::kIpcRecvNoWait) != 0) {
             return abi::kErrAgain; // Non-blocking poll for batched server drain
         }
+        // The re-run after the timer ended the wait reports the timeout instead of blocking anew
+        const bool timed = (sqe.op_flags & abi::kIpcRecvTimeout) != 0 && sqe.aux[1] != 0;
+        if (timed && t->sleep_until_tick != 0 && t->sleep_op == sqe.opcode && g_timer_ticks >= t->sleep_until_tick) {
+            t->sleep_until_tick = 0;
+            t->blocked_svc_idx = -1;
+            return abi::kErrAgain;
+        }
         int32_t wake_irq = -1;
         uint32_t irq_bit = 0;
         if ((sqe.op_flags & abi::kIpcRecvWakeIrq) != 0) {
@@ -4146,32 +4175,29 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             wake_irq = static_cast<int32_t>(irq);
             irq_bit = 1u << slot;
             // A pending IRQ ends the wait at once; the line stays masked until the device was serviced.
-            if ((__atomic_fetch_and(&g_irq_pending_mask[irq], ~irq_bit, __ATOMIC_ACQ_REL) & irq_bit) != 0) {
-                g_hal->irq_enable(static_cast<hal::IrqId>(irq));
-                return 0;
-            }
+            if (irq_consume(static_cast<uint32_t>(irq), irq_bit)) return 0;
         }
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -2;
         t->blocked_req_id = 0;
         t->blocked_deadline_ticks = 0;
         t->blocked_irq = wake_irq;
-        g_kcons_waiting = wake_klog;
-        t->sleep_until_tick = 0;
-        if ((sqe.op_flags & abi::kIpcRecvTimeout) != 0 && sqe.aux[1] != 0) {
+        if (kcons_owner) g_kcons_waiting = wake_klog; // other servers' waits must not clear the console's
+        if (!timed) {
+            t->sleep_until_tick = 0;
+        } else if (t->sleep_until_tick == 0 || t->sleep_op != sqe.opcode) {
             const uint64_t ticks = (sqe.aux[1] + 9u) / 10u; // 100 Hz tick
             t->sleep_until_tick = g_timer_ticks + ticks;
             t->sleep_op = sqe.opcode;
             note_timer_deadline(t->sleep_until_tick);
         }
         if (wake_irq >= 0) {
-            g_hal->irq_enable(static_cast<hal::IrqId>(wake_irq));
-            if ((__atomic_fetch_and(&g_irq_pending_mask[wake_irq], ~irq_bit, __ATOMIC_ACQ_REL) & irq_bit) != 0) {
+            irq_unmask_if_serviced(static_cast<uint32_t>(wake_irq));
+            if (irq_consume(static_cast<uint32_t>(wake_irq), irq_bit)) {
                 t->state = TaskState::kRunnable;
                 t->blocked_svc_idx = -1;
                 t->blocked_irq = -1;
                 t->sleep_until_tick = 0;
-                g_hal->irq_enable(static_cast<hal::IrqId>(wake_irq));
                 return 0;
             }
         }
@@ -5414,8 +5440,10 @@ void reap_task(Task& child) {
     if (slot < 32) {
         const uint32_t bit = 1u << slot;
         for (size_t q = 0; q < kMaxDelegatedIrqs; ++q) {
+            if ((g_irq_owner[q] & bit) == 0) continue;
             g_irq_owner[q] &= ~bit;
-            __atomic_fetch_and(&g_irq_pending_mask[q], ~bit, __ATOMIC_ACQ_REL);
+            if ((__atomic_fetch_and(&g_irq_pending_mask[q], ~bit, __ATOMIC_ACQ_REL) & bit) != 0 && g_irq_owner[q] != 0)
+                irq_unmask_if_serviced(static_cast<uint32_t>(q));
         }
     }
     if (slot < 64) {
@@ -7522,13 +7550,7 @@ int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe) {
     if (irq >= kMaxDelegatedIrqs || slot >= 32 || (g_irq_owner[irq] & (1u << slot)) == 0) {
         return abi::kErrPerm;
     }
-    const uint32_t bit = 1u << slot;
-    const uint32_t prev = __atomic_fetch_and(&g_irq_pending_mask[irq], ~bit, __ATOMIC_ACQ_REL);
-    const bool had = (prev & bit) != 0;
-    if (had) {
-        g_hal->irq_enable(irq);
-    }
-    return had ? 1 : 0;
+    return irq_consume(irq, 1u << slot) ? 1 : 0;
 }
 
 int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -7539,10 +7561,9 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     const uint32_t bit = 1u << slot;
     ++g_perf_irq_waits;
-    if ((__atomic_fetch_and(&g_irq_pending_mask[irq], ~bit, __ATOMIC_ACQ_REL) & bit) != 0) {
+    if (irq_consume(irq, bit)) {
         ++g_perf_irq_hits;
         t->sleep_until_tick = 0;
-        g_hal->irq_enable(irq);
         return 1;
     }
     if (sqe.op_flags > 0) {
@@ -7562,12 +7583,11 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     t->state = TaskState::kBlocked;
     t->blocked_irq = static_cast<int32_t>(irq);
-    g_hal->irq_enable(irq);
-    if ((__atomic_fetch_and(&g_irq_pending_mask[irq], ~bit, __ATOMIC_ACQ_REL) & bit) != 0) {
+    irq_unmask_if_serviced(irq);
+    if (irq_consume(irq, bit)) {
         t->state = TaskState::kRunnable;
         t->blocked_irq = -1;
         t->sleep_until_tick = 0;
-        g_hal->irq_enable(irq);
         return 1;
     }
     *should_resched = true;
@@ -8894,6 +8914,7 @@ void secondary_kernel_main(hal::CpuId cpu_id) {
 void on_irq(hal::IrqId irq) {
     KernLockGuard guard;
     if (irq < kMaxDelegatedIrqs && g_irq_owner[irq] != 0) {
+        g_irq_fire_tick[irq] = g_timer_ticks;
         __atomic_fetch_or(&g_irq_pending_mask[irq], g_irq_owner[irq], __ATOMIC_ACQ_REL);
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kBlocked &&
@@ -9266,3 +9287,4 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     for (;;) {
     }
 }
+
