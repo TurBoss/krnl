@@ -71,6 +71,7 @@ constexpr size_t kMatrixStackDepth = 32;
 constexpr size_t kMaxTexUnits      = 32; // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS; fixed function uses the first kMaxFfUnits
 constexpr size_t kMaxStageTexUnits = 16; // GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
+constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
 constexpr size_t kMaxGlLights      = 8;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
 constexpr size_t kGlShmBytes       = 65536u;
@@ -391,7 +392,7 @@ struct GlContext {
     bool      edge_flag; // glEdgeFlag
     float     cur_index;
     // Current raster position in window coordinates with its colour, texture coordinates and eye distance
-    float     raster_pos[4], raster_color[4], raster_tex[4], raster_dist, raster_index;
+    float     raster_pos[4], raster_color[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
     bool      raster_valid;
     uint32_t  index_mask;
     float     clear_index;

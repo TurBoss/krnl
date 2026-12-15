@@ -439,6 +439,14 @@ void flush_tris() {
     }
 }
 
+// Texture matrices exist for the GL_MAX_TEXTURE_COORDS coordinate units only (GL 2.1 section 2.11.2)
+bool tex_matrix_ok() {
+    const GlContext& g = ctx();
+    if (g.mat_mode != GL_TEXTURE || g.active_tex_unit < kMaxTexCoords) return true;
+    set_err(GL_INVALID_OPERATION);
+    return false;
+}
+
 Mat4& cur_matrix() {
     GlContext& g = ctx();
     if (g.mat_mode == GL_PROJECTION) return g.proj_stack[g.proj_top];
@@ -1109,7 +1117,8 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) {
     for (float& s : g.px_scale) s = 1.0f;
     g.depth_scale = 1.0f;
     g.zoom_x = g.zoom_y = 1.0f;
-    g.raster_pos[3] = 1.0f, g.raster_tex[3] = 1.0f, g.raster_valid = true;
+    g.raster_pos[3] = 1.0f, g.raster_valid = true;
+    for (auto& t : g.raster_tex) t[3] = 1.0f;
     for (float& c : g.raster_color) c = 1.0f;
     // Initial array state (GL 2.1 tables 6.6 - 6.8)
     g.va_pos_sz = 4, g.va_col_sz = 4, g.va_sec_sz = 3;
@@ -2015,7 +2024,8 @@ const GLubyte* glGetString(GLenum name) {
     "GL_ARB_vertex_buffer_object GL_ARB_occlusion_query GL_EXT_framebuffer_object"
         // Blits, packed depth/stencil and the ARB framebuffer object rules need the programmable pipeline
         return reinterpret_cast<const GLubyte*>(
-            ctx().glsl ? KRNL_GL_EXT_BASE " GL_ARB_shading_language_100 GL_ARB_framebuffer_object"
+            ctx().glsl ? KRNL_GL_EXT_BASE " GL_ARB_shader_objects GL_ARB_vertex_shader GL_ARB_fragment_shader"
+                                          " GL_ARB_shading_language_100 GL_ARB_framebuffer_object"
                                           " GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil GL_EXT_stencil_wrap"
                        : KRNL_GL_EXT_BASE);
 #undef KRNL_GL_EXT_BASE
@@ -2031,7 +2041,14 @@ int get_float_state(GLenum pname, GLfloat* p) {
     switch (pname) {
     case GL_CURRENT_RASTER_POSITION:       return put(g.raster_pos, 4);
     case GL_CURRENT_RASTER_COLOR:          return put(g.raster_color, 4);
-    case GL_CURRENT_RASTER_TEXTURE_COORDS: return put(g.raster_tex, 4);
+    case GL_CURRENT_RASTER_TEXTURE_COORDS: case GL_CURRENT_TEXTURE_COORDS: {
+        // Per coordinate unit (GL 2.1 section 6.1.2)
+        if (g.active_tex_unit >= kMaxTexCoords) return set_err(GL_INVALID_OPERATION), 0;
+        if (pname == GL_CURRENT_RASTER_TEXTURE_COORDS) return put(g.raster_tex[g.active_tex_unit], 4);
+        const GlTexUnit& tu = g.tex_units[g.active_tex_unit];
+        const float c[4] = {tu.cur_u, tu.cur_v, tu.cur_r, tu.cur_q};
+        return put(c, 4);
+    }
     case GL_CURRENT_RASTER_DISTANCE:       return put(&g.raster_dist, 1);
     case GL_CURRENT_RASTER_INDEX:          return put(&g.raster_index, 1);
     case GL_CURRENT_INDEX:                 return put(&g.cur_index, 1);
@@ -2315,6 +2332,7 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
     if (pname == GL_MODELVIEW_MATRIX)       for (int i = 0; i < 16; ++i) params[i] = g.mv_stack[g.mv_top].m[i];
     else if (pname == GL_PROJECTION_MATRIX) for (int i = 0; i < 16; ++i) params[i] = g.proj_stack[g.proj_top].m[i];
     else if (pname == GL_TEXTURE_MATRIX) {
+        if (g.active_tex_unit >= kMaxTexCoords) return set_err(GL_INVALID_OPERATION);
         const GlTexUnit& tu = g.tex_units[g.active_tex_unit];
         for (int i = 0; i < 16; ++i) params[i] = tu.tex_stack[tu.tex_top].m[i];
     } else if (pname == GL_VIEWPORT) {
@@ -2607,7 +2625,14 @@ void glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
                                      g.cur_nx, g.cur_ny, g.cur_nz, tc_s(g.tex_units[0]), tc_t(g.tex_units[0]),
                                      tc_s(g.tex_units[1]), tc_t(g.tex_units[1]));
     g.raster_color[0] = v.r, g.raster_color[1] = v.g, g.raster_color[2] = v.b, g.raster_color[3] = v.a;
-    g.raster_tex[0] = v.u, g.raster_tex[1] = v.v, g.raster_tex[2] = 0.0f, g.raster_tex[3] = 1.0f;
+    // Current coordinates through each texture matrix
+    for (uint32_t u = 0; u < kMaxTexCoords; ++u) {
+        const GlTexUnit& tu = g.tex_units[u];
+        const Mat4& tm = tu.tex_stack[tu.tex_top];
+        const float c[4] = {tu.cur_u, tu.cur_v, tu.cur_r, tu.cur_q};
+        for (int r = 0; r < 4; ++r)
+            g.raster_tex[u][r] = tm.m[r] * c[0] + tm.m[4 + r] * c[1] + tm.m[8 + r] * c[2] + tm.m[12 + r] * c[3];
+    }
     g.raster_index = g.cur_index;
 }
 
@@ -2623,8 +2648,11 @@ void glWindowPos3f(GLfloat x, GLfloat y, GLfloat z) {
     g.raster_valid = true;
     g.raster_dist = g.fog_coord_src == GL_FOG_COORDINATE ? g.cur_fog_coord : 0.0f;
     g.raster_color[0] = g.cur_r, g.raster_color[1] = g.cur_g, g.raster_color[2] = g.cur_b, g.raster_color[3] = g.cur_a;
-    g.raster_tex[0] = tc_s(g.tex_units[0]), g.raster_tex[1] = tc_t(g.tex_units[0]);
-    g.raster_tex[2] = 0.0f, g.raster_tex[3] = 1.0f;
+    for (uint32_t u = 0; u < kMaxTexCoords; ++u) {
+        const GlTexUnit& tu = g.tex_units[u];
+        g.raster_tex[u][0] = tu.cur_u, g.raster_tex[u][1] = tu.cur_v, g.raster_tex[u][2] = tu.cur_r;
+        g.raster_tex[u][3] = tu.cur_q;
+    }
     g.raster_index = g.cur_index;
 }
 
@@ -2817,6 +2845,7 @@ void glMatrixMode(GLenum mode) {
 }
 
 void glLoadIdentity() {
+    if (!tex_matrix_ok()) return;
     cur_matrix() = Mat4::identity();
     GlContext& g = ctx();
     if (g.mat_mode == GL_TEXTURE) g.tex_units[g.active_tex_unit].tex_non_ident = false;
@@ -2832,6 +2861,7 @@ void mark_matrix_dirty() {
 } // namespace
 
 void glLoadMatrixf(const GLfloat* m16) {
+    if (!tex_matrix_ok()) return;
     if (!m16) return;
     Mat4& dst = cur_matrix();
     for (int i = 0; i < 16; ++i) dst.m[i] = m16[i];
@@ -2839,6 +2869,7 @@ void glLoadMatrixf(const GLfloat* m16) {
 }
 
 void glLoadTransposeMatrixf(const GLfloat* m16) {
+    if (!tex_matrix_ok()) return;
     if (!m16) return;
     Mat4& dst = cur_matrix();
     for (int r = 0; r < 4; ++r) {
@@ -2849,6 +2880,7 @@ void glLoadTransposeMatrixf(const GLfloat* m16) {
 
 void glPushMatrix() {
     if (dl_record(DlOp{DlOpKind::kPushMat, 0u, {}})) return;
+    if (!tex_matrix_ok()) return;
     GlContext& g = ctx();
     if (g.mat_mode == GL_PROJECTION) {
         if (g.proj_top + 1u < kMatrixStackDepth) { g.proj_stack[g.proj_top + 1u] = g.proj_stack[g.proj_top]; ++g.proj_top; }
@@ -2865,6 +2897,7 @@ void glPushMatrix() {
 
 void glPopMatrix() {
     if (dl_record(DlOp{DlOpKind::kPopMat, 0u, {}})) return;
+    if (!tex_matrix_ok()) return;
     GlContext& g = ctx();
     if (g.mat_mode == GL_PROJECTION) {
         if (g.proj_top > 0u) --g.proj_top; else set_err(GL_STACK_UNDERFLOW);
@@ -2878,6 +2911,7 @@ void glPopMatrix() {
 }
 
 void glMultMatrixf(const GLfloat* m16) {
+    if (!tex_matrix_ok()) return;
     if (!m16) return;
     Mat4 rhs{};
     for (int i = 0; i < 16; ++i) rhs.m[i] = m16[i];
@@ -2886,6 +2920,7 @@ void glMultMatrixf(const GLfloat* m16) {
 }
 
 void glMultTransposeMatrixf(const GLfloat* m16) {
+    if (!tex_matrix_ok()) return;
     if (!m16) return;
     Mat4 rhs{};
     for (int r = 0; r < 4; ++r) {
@@ -2897,6 +2932,7 @@ void glMultTransposeMatrixf(const GLfloat* m16) {
 
 void glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
     if (dl_record(DlOp{DlOpKind::kTranslate, 0u, {x, y, z, 0.0f}})) return;
+    if (!tex_matrix_ok()) return;
     Mat4 t = Mat4::identity();
     t.m[12] = x; t.m[13] = y; t.m[14] = z;
     cur_matrix() = gpu::core::util::mat4_mul(cur_matrix(), t);
@@ -2905,6 +2941,7 @@ void glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
 
 void glScalef(GLfloat x, GLfloat y, GLfloat z) {
     if (dl_record(DlOp{DlOpKind::kScale, 0u, {x, y, z, 0.0f}})) return;
+    if (!tex_matrix_ok()) return;
     Mat4 s = Mat4::identity();
     s.m[0] = x; s.m[5] = y; s.m[10] = z;
     cur_matrix() = gpu::core::util::mat4_mul(cur_matrix(), s);
@@ -2913,6 +2950,7 @@ void glScalef(GLfloat x, GLfloat y, GLfloat z) {
 
 void glRotatef(GLfloat angle_deg, GLfloat x, GLfloat y, GLfloat z) {
     if (dl_record(DlOp{DlOpKind::kRotate, 0u, {angle_deg, x, y, z}})) return;
+    if (!tex_matrix_ok()) return;
     const float len = usr::sqrtf(x * x + y * y + z * z);
     if (len < 1e-6f) return;
     const float ux = x / len, uy = y / len, uz = z / len;
@@ -2927,6 +2965,7 @@ void glRotatef(GLfloat angle_deg, GLfloat x, GLfloat y, GLfloat z) {
 }
 
 void glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble znear, GLdouble zfar) {
+    if (!tex_matrix_ok()) return;
     const float rl = static_cast<float>(right - left);
     const float tb = static_cast<float>(top - bottom);
     const float fn = static_cast<float>(zfar - znear);
@@ -2944,6 +2983,7 @@ void glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdou
 }
 
 void glFrustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble znear, GLdouble zfar) {
+    if (!tex_matrix_ok()) return;
     const float l = static_cast<float>(left), r = static_cast<float>(right),
                 b = static_cast<float>(bottom), t = static_cast<float>(top),
                 zn = static_cast<float>(znear), zf = static_cast<float>(zfar);
@@ -5154,6 +5194,48 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glUniformMatrix4x2fv),
         GL_PROC(glUniformMatrix3x4fv),
         GL_PROC(glUniformMatrix4x3fv),
+        GL_PROC_ALIAS(glCreateShaderObjectARB, glCreateShader),
+        GL_PROC_ALIAS(glShaderSourceARB, glShaderSource),
+        GL_PROC_ALIAS(glCompileShaderARB, glCompileShader),
+        GL_PROC_ALIAS(glCreateProgramObjectARB, glCreateProgram),
+        GL_PROC_ALIAS(glAttachObjectARB, glAttachShader),
+        GL_PROC_ALIAS(glDetachObjectARB, glDetachShader),
+        GL_PROC_ALIAS(glLinkProgramARB, glLinkProgram),
+        GL_PROC_ALIAS(glUseProgramObjectARB, glUseProgram),
+        GL_PROC_ALIAS(glValidateProgramARB, glValidateProgram),
+        GL_PROC_ALIAS(glGetAttachedObjectsARB, glGetAttachedShaders),
+        GL_PROC_ALIAS(glGetShaderSourceARB, glGetShaderSource),
+        GL_PROC_ALIAS(glGetUniformLocationARB, glGetUniformLocation),
+        GL_PROC_ALIAS(glGetActiveUniformARB, glGetActiveUniform),
+        GL_PROC_ALIAS(glGetUniformfvARB, glGetUniformfv),
+        GL_PROC_ALIAS(glGetUniformivARB, glGetUniformiv),
+        GL_PROC_ALIAS(glBindAttribLocationARB, glBindAttribLocation),
+        GL_PROC_ALIAS(glGetActiveAttribARB, glGetActiveAttrib),
+        GL_PROC_ALIAS(glGetAttribLocationARB, glGetAttribLocation),
+        GL_PROC_ALIAS(glUniform1fARB, glUniform1f),
+        GL_PROC_ALIAS(glUniform2fARB, glUniform2f),
+        GL_PROC_ALIAS(glUniform3fARB, glUniform3f),
+        GL_PROC_ALIAS(glUniform4fARB, glUniform4f),
+        GL_PROC_ALIAS(glUniform1iARB, glUniform1i),
+        GL_PROC_ALIAS(glUniform2iARB, glUniform2i),
+        GL_PROC_ALIAS(glUniform3iARB, glUniform3i),
+        GL_PROC_ALIAS(glUniform4iARB, glUniform4i),
+        GL_PROC_ALIAS(glUniform1fvARB, glUniform1fv),
+        GL_PROC_ALIAS(glUniform2fvARB, glUniform2fv),
+        GL_PROC_ALIAS(glUniform3fvARB, glUniform3fv),
+        GL_PROC_ALIAS(glUniform4fvARB, glUniform4fv),
+        GL_PROC_ALIAS(glUniform1ivARB, glUniform1iv),
+        GL_PROC_ALIAS(glUniform2ivARB, glUniform2iv),
+        GL_PROC_ALIAS(glUniform3ivARB, glUniform3iv),
+        GL_PROC_ALIAS(glUniform4ivARB, glUniform4iv),
+        GL_PROC_ALIAS(glUniformMatrix2fvARB, glUniformMatrix2fv),
+        GL_PROC_ALIAS(glUniformMatrix3fvARB, glUniformMatrix3fv),
+        GL_PROC_ALIAS(glUniformMatrix4fvARB, glUniformMatrix4fv),
+        GL_PROC(glDeleteObjectARB),
+        GL_PROC(glGetHandleARB),
+        GL_PROC(glGetObjectParameterivARB),
+        GL_PROC(glGetObjectParameterfvARB),
+        GL_PROC(glGetInfoLogARB),
         GL_PROC(glVertexAttribPointer),
         GL_PROC_ALIAS(glVertexAttribPointerARB, glVertexAttribPointer),
         GL_PROC(glEnableVertexAttribArray),

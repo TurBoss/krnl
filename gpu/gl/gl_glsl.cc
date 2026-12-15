@@ -1602,7 +1602,7 @@ bool glsl_init() {
     auto lim = [](uint32_t cap, uint32_t max) { return cap && cap < max ? cap : max; };
     sl::Options& o = st->opt;
     o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096);
-    o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = 8;
+    o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = kMaxTexCoords;
     o.max_vertex_attribs = lim(caps.max_attribs, kMaxAttribs);
     o.max_varying_vec4s = lim(caps.max_varyings, 32);
     o.max_texture_image_units = lim(caps.max_fs_units, kMaxStageTexUnits);
@@ -2824,8 +2824,11 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
     for (uint32_t c = 0; c < u.cols; ++c)
         for (uint32_t r = 0; r < u.rows; ++r) {
             const uint32_t w = p->cb[(u.offset + e * u.cols + c) * 4u + r];
-            params[c * u.rows + r] = fl ? static_cast<T>(__builtin_bit_cast(float, w))
-                                        : static_cast<T>(static_cast<int32_t>(w));
+            // Floats round to the nearest integer for glGetUniformiv (GL 2.1 section 6.1.2)
+            const float f = __builtin_bit_cast(float, w);
+            if (!fl) params[c * u.rows + r] = static_cast<T>(static_cast<int32_t>(w));
+            else if constexpr (__is_same(T, GLint)) params[c * u.rows + r] = static_cast<T>(f < 0.0f ? f - 0.5f : f + 0.5f);
+            else params[c * u.rows + r] = static_cast<T>(f);
         }
 }
 
@@ -2971,4 +2974,40 @@ void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
         break;
     default: set_err(GL_INVALID_ENUM); break;
     }
+}
+
+// GL_ARB_shader_objects: handles are the GL 2.0 shader and program names (one namespace)
+void glDeleteObjectARB(GLuint obj) {
+    if (glIsProgram(obj)) glDeleteProgram(obj);
+    else if (glIsShader(obj)) glDeleteShader(obj);
+    else if (obj) set_err(GL_INVALID_VALUE);
+}
+
+GLuint glGetHandleARB(GLenum pname) {
+    if (pname != GL_PROGRAM_OBJECT_ARB) return set_err(GL_INVALID_ENUM), 0u;
+    GLint cur = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &cur);
+    return static_cast<GLuint>(cur);
+}
+
+void glGetObjectParameterivARB(GLuint obj, GLenum pname, GLint* params) {
+    if (!params) return;
+    const bool prog = glIsProgram(obj), sh = !prog && glIsShader(obj);
+    if (!prog && !sh) return set_err(GL_INVALID_VALUE);
+    if (pname == GL_OBJECT_TYPE_ARB) *params = static_cast<GLint>(prog ? GL_PROGRAM_OBJECT_ARB : GL_SHADER_OBJECT_ARB);
+    else if (prog) glGetProgramiv(obj, pname, params);
+    else glGetShaderiv(obj, pname, params);
+}
+
+void glGetObjectParameterfvARB(GLuint obj, GLenum pname, GLfloat* params) {
+    GLint v = 0;
+    const GLenum prev = ctx().last_error;
+    glGetObjectParameterivARB(obj, pname, &v);
+    if (params && ctx().last_error == prev) *params = static_cast<GLfloat>(v);
+}
+
+void glGetInfoLogARB(GLuint obj, GLsizei maxlen, GLsizei* length, GLchar* log) {
+    if (glIsProgram(obj)) glGetProgramInfoLog(obj, maxlen, length, log);
+    else if (glIsShader(obj)) glGetShaderInfoLog(obj, maxlen, length, log);
+    else set_err(GL_INVALID_VALUE);
 }
