@@ -388,7 +388,7 @@ struct GlContext {
     // Pixel transfer (GL 2.1 section 3.6.5)
     float     px_scale[4], px_bias[4], depth_scale, depth_bias;
     int32_t   index_shift, index_offset;
-    bool      map_color, map_stencil, unpack_lsb;
+    bool      map_color, map_stencil, unpack_lsb, unpack_swap, pack_swap;
     float     zoom_x, zoom_y;
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows;
