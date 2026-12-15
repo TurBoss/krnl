@@ -565,6 +565,8 @@ void      glDeleteLists(GLuint list, GLsizei range);
 void      glNewList(GLuint list, GLenum mode);
 void      glEndList(void);
 void      glCallList(GLuint list);
+void      glCallLists(GLsizei n, GLenum type, const GLvoid* lists);
+void      glListBase(GLuint base);
 GLboolean glIsList(GLuint list);
 
 // Buffer objects (GL 1.5 VBO / IBO)
