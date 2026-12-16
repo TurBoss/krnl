@@ -65,6 +65,7 @@ struct Options {
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
     uint32_t max_geometry_texture_units = 16, max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
+    uint32_t max_dual_source_draw_buffers = 0; // GL_ARB_blend_func_extended
     uint32_t max_geometry_vertices = 256, max_geometry_components = 1024; // gl_MaxGeometryOutputVertices, total components
     int32_t min_texel_offset = -8, max_texel_offset = 7;
     bool tex_offsets = false; // the driver takes constant texel offsets in ir::Inst::offset (else coordinate shifts)
@@ -176,6 +177,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
 struct AttribBinding {
     const char* name;
     uint32_t location;
+    uint32_t index = 0; // glBindFragDataLocationIndexed
 };
 
 struct Uniform {
@@ -219,6 +221,7 @@ struct FragOutput {
     GlType type = GlType::kNone;
     uint32_t location = 0, array = 1;
     bool is_array = false;
+    uint8_t index = 0; // 1: second source colour (Sem::kColor1)
 };
 
 // Vertex shader outputs to record by transform feedback, in the order they are stored
@@ -307,6 +310,6 @@ bool find_uniform(const Program& p, const char* name, size_t len, uint32_t& unif
 int32_t find_attrib(const Program& p, const char* name, size_t len);
 
 // Resolves a glGetFragDataLocation name ("a", "a[0]", "a[2]"); returns -1 if not active.
-int32_t find_frag_output(const Program& p, const char* name, size_t len);
+int32_t find_frag_output(const Program& p, const char* name, size_t len, uint32_t* index = nullptr);
 
 } // namespace gpu::shader::glsl

@@ -439,6 +439,7 @@ constexpr uint32_t kPipeFeatTexMs       = 1u << 29; // multisampled textures are
 constexpr uint32_t kPipeFeatCompute      = 1u << 20; // compute shaders, storage buffers and images (PipeCaps max_cs_*)
 constexpr uint32_t kPipeFeatTexOffset    = 1u << 21; // constant texel offsets of texture instructions (shader::Inst::offset)
 constexpr uint32_t kPipeFeatGeometry    = 1u << 22; // geometry shaders, adjacency, layered targets, primitive queries
+constexpr uint32_t kPipeFeatDualSrc     = 1u << 23; // second fragment colour for target 0 (PipeBlendFactor::kSrc1Color ...)
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
@@ -502,6 +503,7 @@ enum class PipeStencilOp : uint32_t { kKeep, kZero, kReplace, kIncrSat, kDecrSat
 enum class PipeBlendFactor : uint32_t {
     kZero, kOne, kSrcColor, kOneMinusSrcColor, kDstColor, kOneMinusDstColor, kSrcAlpha, kOneMinusSrcAlpha,
     kDstAlpha, kOneMinusDstAlpha, kConstColor, kOneMinusConstColor, kConstAlpha, kOneMinusConstAlpha, kSrcAlphaSaturate,
+    kSrc1Color, kOneMinusSrc1Color, kSrc1Alpha, kOneMinusSrc1Alpha, // kPipeFeatDualSrc
 };
 enum class PipeBlendEq : uint32_t { kAdd, kSubtract, kReverseSubtract, kMin, kMax };
 enum class PipeCull : uint32_t { kNone, kFront, kBack, kFrontAndBack };

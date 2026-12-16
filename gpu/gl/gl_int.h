@@ -1320,6 +1320,7 @@ inline uint32_t active_color_bo(const GlContext& g) {
         if (b[i]) return b[i];
     return g.bo[g.cur_buf];
 }
+uint32_t max_dual_source(const GlContext& g); // draw buffers blending takes a second source colour for, or 0
 // Draw buffers the context provides: several with the programmable pipeline, which then runs every draw
 inline uint32_t max_draw_buffers(const GlContext& g) {
     if (!g.glsl) return 1u;
@@ -1403,7 +1404,8 @@ void arb_shutdown();
 // Enabled stage program, nullptr when disabled; draws fail while an enabled program is not loaded
 const ArbProg* arb_stage(uint32_t stage);
 bool arb_active();  // an ARB program replaces a stage and no GLSL program is in use
-bool draw_invalid(); // arb_invalid(), or fixed-function fragments for integer colour buffers
+bool dual_source_invalid(const GlContext& g);
+bool draw_invalid(); // arb_invalid(), fixed-function fragments for integer colour buffers, second sources for further targets
 bool arb_invalid(); // an enabled stage has no valid program (GL_INVALID_OPERATION on draws)
 bool glsl_stage_owned(uint32_t stage); // the GLSL program in use has its own vertex (0) or fragment (1) shader
 // Raster position vertex from the vertex stage drawing would use, run on the CPU (GL 2.1 section 2.13)

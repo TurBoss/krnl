@@ -454,6 +454,10 @@ typedef struct __GLsync* GLsync;
 #define GL_SRC0_RGB                   0x8580u
 #define GL_SRC1_RGB                   0x8581u
 #define GL_SRC2_RGB                   0x8582u
+#define GL_SRC1_COLOR                 0x88F9u
+#define GL_ONE_MINUS_SRC1_COLOR       0x88FAu
+#define GL_ONE_MINUS_SRC1_ALPHA       0x88FBu
+#define GL_MAX_DUAL_SOURCE_DRAW_BUFFERS 0x88FCu
 #define GL_SRC0_ALPHA                 0x8588u
 #define GL_SRC1_ALPHA                 0x8589u
 #define GL_SRC2_ALPHA                 0x858Au
@@ -1072,6 +1076,8 @@ void   glUniform4uiv(GLint location, GLsizei count, const GLuint* value);
 void   glGetUniformuiv(GLuint program, GLint location, GLuint* params);
 void   glBindFragDataLocation(GLuint program, GLuint color, const GLchar* name);
 GLint  glGetFragDataLocation(GLuint program, const GLchar* name);
+void   glBindFragDataLocationIndexed(GLuint program, GLuint colorNumber, GLuint index, const GLchar* name);
+GLint  glGetFragDataIndex(GLuint program, const GLchar* name);
 void   glUniformMatrix2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
 void   glUniformMatrix3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
 void   glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);

@@ -396,6 +396,7 @@ struct SymLink {
     bool packed = false;   // varying sharing slots: slot counts components
     uint8_t comp = 0;      // first component of a uniform packed into a shared slot
     uint16_t cbuf = 0;     // IR constant buffer of a uniform block's first element
+    uint8_t index = 0;     // fragment output: source colour 0 or 1
 };
 
 struct LowerIn {

@@ -49,13 +49,14 @@ struct FsVariant {
     uint32_t af, coords, faces, clamp, flat, up, id;
 };
 
+constexpr uint32_t kFragIndex1 = 1u << 31;
 struct ProgObj {
     bool del = false, linked = false, validated = false;
     bool exec = false; // executables of the last successful link (kept in use across a failed relink)
     Vec<GLuint> attached;
     Vec<char> bind_names;
     Vec<uint32_t> bind_off, bind_loc;
-    Vec<uint32_t> frag_off, frag_loc; // glBindFragDataLocation, names in bind_names
+    Vec<uint32_t> frag_off, frag_loc; // glBindFragDataLocation, names in bind_names; kFragIndex1 for index 1
     Vec<char> cap_names;              // glTransformFeedbackVaryings, used by the next link
     Vec<uint32_t> cap_off;
     bool cap_separate = false;
@@ -818,7 +819,8 @@ uint32_t builtin_value(uint16_t kind, uint32_t index, float* out) {
         frag_color(g, g.fog_color, out);
     } else if (kind > kBiFog) {
         const float span = g.fog_end - g.fog_start;
-        const float v[4] = {g.fog_density, g.fog_start, g.fog_end, span != 0.0f ? 1.0f / span : 0.0f};
+        // An empty range scales by the largest float: as infinity, but 0 times it is not a NaN
+        const float v[4] = {g.fog_density, g.fog_start, g.fog_end, span != 0.0f ? 1.0f / span : __FLT_MAX__};
         out[0] = v[kind - kBiFog - 1];
     }
     return 1;
@@ -1326,7 +1328,7 @@ void link_program(ProgObj& p) {
     }
     Vec<sl::AttribBinding> binds, frag;
     for (size_t i = 0; i < p.bind_off.size(); ++i) binds.push({p.bind_names.data() + p.bind_off[i], p.bind_loc[i]});
-    for (size_t i = 0; i < p.frag_off.size(); ++i) frag.push({p.bind_names.data() + p.frag_off[i], p.frag_loc[i]});
+    for (size_t i = 0; i < p.frag_off.size(); ++i) frag.push({p.bind_names.data() + p.frag_off[i], p.frag_loc[i] & ~kFragIndex1, p.frag_loc[i] >> 31});
     Vec<const char*> names;
     for (uint32_t off : p.cap_off) names.push(p.cap_names.data() + off);
     const sl::Capture cap{names.data(), static_cast<uint32_t>(names.size()), p.cap_separate,
@@ -1733,6 +1735,10 @@ uint32_t blend_factor(GLenum f) {
     case GL_CONSTANT_ALPHA: r = B::kConstAlpha; break;
     case GL_ONE_MINUS_CONSTANT_ALPHA: r = B::kOneMinusConstAlpha; break;
     case GL_SRC_ALPHA_SATURATE: r = B::kSrcAlphaSaturate; break;
+    case GL_SRC1_COLOR: r = B::kSrc1Color; break;
+    case GL_ONE_MINUS_SRC1_COLOR: r = B::kOneMinusSrc1Color; break;
+    case GL_SRC1_ALPHA: r = B::kSrc1Alpha; break;
+    case GL_ONE_MINUS_SRC1_ALPHA: r = B::kOneMinusSrc1Alpha; break;
     default: break;
     }
     return static_cast<uint32_t>(r);
@@ -3051,7 +3057,7 @@ bool glsl_init() {
     }
     o.texture_array = max_tex_layers() != 0u;
     o.texture_ms = tex_ms_ok();
-    o.max_draw_buffers = max_draw_buffers(g);
+    o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
         for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
@@ -5452,6 +5458,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
         return true;
     }
     case GL_MAX_DRAW_BUFFERS: *params = static_cast<GLint>(o.max_draw_buffers); return true;
+    case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS: *params = static_cast<GLint>(max_dual_source(g)); return max_dual_source(g);
     case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(o.max_texture_coords); return true;
     case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = kMaxCapComps; return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = kMaxCapSepComps; return xfb_ok();
@@ -5761,13 +5768,16 @@ void glBindAttribLocation(GLuint prog, GLuint index, const GLchar* name) {
     bind_name(*p, p->bind_off, p->bind_loc, name, index);
 }
 
-void glBindFragDataLocation(GLuint prog, GLuint color, const GLchar* name) {
+void glBindFragDataLocation(GLuint prog, GLuint color, const GLchar* name) { glBindFragDataLocationIndexed(prog, color, 0, name); }
+
+void glBindFragDataLocationIndexed(GLuint prog, GLuint color, GLuint index, const GLchar* name) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
     ProgObj* p = program(prog);
     if (!p || !name) return;
-    if (color >= S()->opt.max_draw_buffers) return set_err(GL_INVALID_VALUE);
+    const sl::Options& o = S()->opt;
+    if (index > 1u || color >= (index ? o.max_dual_source_draw_buffers : o.max_draw_buffers)) return set_err(GL_INVALID_VALUE);
     if (name[0] == 'g' && name[1] == 'l' && name[2] == '_') return set_err(GL_INVALID_OPERATION);
-    bind_name(*p, p->frag_off, p->frag_loc, name, color);
+    bind_name(*p, p->frag_off, p->frag_loc, name, color | (index ? kFragIndex1 : 0u));
 }
 
 void glTransformFeedbackVaryings(GLuint prog, GLsizei count, const GLchar* const* names, GLenum mode) {
@@ -5799,13 +5809,25 @@ void glGetTransformFeedbackVarying(GLuint prog, GLuint index, GLsizei bufsize, G
     if (type) *type = static_cast<GLenum>(c.type);
 }
 
-GLint glGetFragDataLocation(GLuint prog, const GLchar* name) {
+namespace {
+GLint frag_output(GLuint prog, const GLchar* name, uint32_t& index) {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), -1;
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
     if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
-    return sl::find_frag_output(p->prg, name, cstr_len(name));
+    return sl::find_frag_output(p->prg, name, cstr_len(name), &index);
+}
+} // namespace
+
+GLint glGetFragDataLocation(GLuint prog, const GLchar* name) {
+    uint32_t index = 0;
+    return frag_output(prog, name, index);
+}
+
+GLint glGetFragDataIndex(GLuint prog, const GLchar* name) {
+    uint32_t index = 0;
+    return frag_output(prog, name, index) < 0 ? -1 : static_cast<GLint>(index);
 }
 
 GLint glGetAttribLocation(GLuint prog, const GLchar* name) {

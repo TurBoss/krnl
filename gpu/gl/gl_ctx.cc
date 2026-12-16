@@ -7328,6 +7328,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetUniformuiv),
         GL_PROC(glBindFragDataLocation),
         GL_PROC(glGetFragDataLocation),
+        GL_PROC(glBindFragDataLocationIndexed),
+        GL_PROC(glGetFragDataIndex),
         GL_PROC(glUniformMatrix2fv),
         GL_PROC(glUniformMatrix3fv),
         GL_PROC(glUniformMatrix4fv),
