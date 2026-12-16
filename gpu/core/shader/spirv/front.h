@@ -293,6 +293,8 @@ public:
     // images (image.cc)
     bool image_inst(const In& in);
     bool res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, const Type*& it);
+    int8_t toff_[3] = {}; // native texel offsets of the next sampling instructions
+    bool native_offset(const Src& off, uint8_t spatial, TexTarget tgt);
     Inst* tex_op(const Res& r, const uint8_t* units, const Src* conds, uint32_t n, TexTarget tgt, Op op, const Dst& d,
                  const Src& a, const Src& b = {}, const Src& c = {});
     bool load_res(const Ptr& p, uint32_t rid, uint32_t type);

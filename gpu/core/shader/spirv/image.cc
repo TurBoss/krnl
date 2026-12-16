@@ -108,13 +108,29 @@ Inst* Front::tex_op(const Res& r, const uint8_t* units, const Src* conds, uint32
         if (r.dyn != kNo) emit(Op::kIf, {}, conds[k]);
         last = &emit(op, d, a, b, c);
         last->unit = units[k], last->target = tgt;
+        if (op != Op::kTxs && op != Op::kTg4 && op != Op::kLodq)
+            for (int j = 0; j < 3; ++j) last->offset[j] = toff_[j];
         if (r.dyn != kNo) emit(Op::kEndIf);
     }
     return last;
 }
 
+// ConstOffset within the IR range goes into the instructions when the driver takes texel offsets
+bool Front::native_offset(const Src& off, uint8_t spatial, TexTarget tgt) {
+    if (!opt_.tex_offsets || off.file != File::kImm || !spatial || spatial > offset_axes(tgt)) return false;
+    int8_t o[3] = {0, 0, 0};
+    for (uint8_t k = 0; k < spatial; ++k) {
+        const int32_t v = static_cast<int32_t>(m_.imm[off.index * 4 + swz_comp(off.swizzle, k)]);
+        if (v < kMinTexelOffset || v > kMaxTexelOffset) return false;
+        o[k] = static_cast<int8_t>(v);
+    }
+    for (int k = 0; k < 3; ++k) toff_[k] = o[k];
+    return true;
+}
+
 bool Front::image_inst(const In& in) {
     const uint16_t op = in.op;
+    toff_[0] = toff_[1] = toff_[2] = 0;
     if (in.wc < 4) return fail("short instruction", op);
     const uint32_t rtype = in[1], rid = in[2];
     const Id img = id(in[3]);
@@ -285,6 +301,8 @@ bool Front::image_inst(const In& in) {
     if (mask & ImGrad) ddx = next(), ddy = next();
     if (mask & ImConstOffset) offset = next();
     if (!ok()) return false;
+    if (offset.file != File::kNone && op != OpImageGather && op != OpImageDrefGather && native_offset(offset, spatial, tgt))
+        offset = {};
 
     if (op == OpImageFetch) {
         if (ct->scalar != kTInt || ct->comps < ncoord) return fail("bad fetch coordinate");
