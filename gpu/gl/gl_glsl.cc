@@ -2725,16 +2725,18 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
         // IR sampler units become program sampler indices mapped to the GL texture units
         prg.samplers.clear();
         p->units.clear();
+        uint8_t index_of[256] = {};
         for (S::Sampler& sm : m.samplers) {
             const uint8_t idx = static_cast<uint8_t>(prg.samplers.size());
             sl::SamplerUnit su;
             su.target = sm.target, su.stages = 2;
             prg.samplers.push(su);
             p->units.push(sm.unit);
-            for (S::Inst& in : m.code)
-                if (S::op_info(in.op).cls == S::OpClass::kTex && in.unit == sm.unit) in.unit = idx;
+            index_of[sm.unit] = idx;
             sm.unit = idx;
         }
+        for (S::Inst& in : m.code)
+            if (S::op_info(in.op).cls == S::OpClass::kTex) in.unit = index_of[in.unit];
         prg.fs = static_cast<S::Module&&>(m);
     }
     ok = ok && prg.defaults.resize(size_t{slots} * 4u) && p->cb.resize(size_t{slots} * 4u);
