@@ -331,8 +331,9 @@ void log_stuck_entry(Device& d) {
         const uint32_t w1 = d.vrd32(c.gpfifo.vram + e * 8ull + 4);
         const uint64_t va = d.vrd32(c.gpfifo.vram + e * 8ull) | uint64_t{w1 & 0xff} << 32, words = w1 >> 10;
         d.log("fifo: entry ", va, " words ", words);
-        if (back == 1) log_entry_words(d, va, words, dget);
-        if (va < c.push.va() || va + words * 4 > c.push.va() + c.push.size) continue;
+        const bool ring = va >= c.push.va() && va + words * 4 <= c.push.va() + c.push.size;
+        if (back == 1 || !ring) log_entry_words(d, va, words, dget); // data entries: index data of the stuck draw
+        if (!ring) continue;
         ++rings;
         // NV50 headers: increasing, non-increasing (0x40000000), long non-increasing (0x00030000, count next)
         constexpr uint32_t kKeep = 16;
@@ -375,6 +376,9 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     // nv50_gr_intr: INTR, TRAP units, DATA_ERROR code, class; INTR 0 means a stall, not a trap
     d.log("fifo: pgraph intr ", m.rd(0x400100), " trap ", m.rd(0x400108));
     d.log("fifo: pgraph data error ", m.rd(0x400110), " class ", m.rd(0x400814) & 0xffff);
+    // Unit status, 3 bits per unit, 1 = busy (g84_gr_tlb_flush): VFETCH.., TPC_RAST.., RATTR..ROP
+    d.log("fifo: pgraph vstatus ", m.rd(0x400380), " ", m.rd(0x400384));
+    d.log("fifo: pgraph vstatus2 ", m.rd(0x400388));
     log_stuck_entry(d);
     accel_lost(d);
     return false;
