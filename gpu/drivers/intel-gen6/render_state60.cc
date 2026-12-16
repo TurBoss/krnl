@@ -104,6 +104,7 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     r.TileWalk = h.tiled_y ? RENDER_SURFACE_STATE::TILEWALK_YMAJOR : RENDER_SURFACE_STATE::TILEWALK_XMAJOR;
     r.SurfaceVerticalAlignment = h.valign == 4 ? RENDER_SURFACE_STATE::VALIGN_4 : RENDER_SURFACE_STATE::VALIGN_2;
     r.Width = h.width - 1, r.Height = h.height - 1;
+    if (rt && h.samples > 1 && h.height % 4 == 1) ++r.Height; // same distance of the layers as for the sampler (isl)
     r.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(h.samples));
     if (h.type == kSurftypeCube) {
         r.CubeFaceEnablePositiveX = r.CubeFaceEnableNegativeX = r.CubeFaceEnablePositiveY = true;
