@@ -202,16 +202,25 @@ bool upload_tex(Device& d, Shadow& s, const P::Texture& t) {
 }
 
 // Releases the least recently used shadow the current draw does not use; false when there is none.
-bool evict(Device& d) {
+bool evict(Device& d, bool pooled = false) {
     Render& r = *d.r3d;
     size_t victim = r.shadows.size();
     for (size_t k = 0; k < r.shadows.size(); ++k)
-        if (r.shadows[k]->last_use != r.serial &&
+        if (r.shadows[k]->last_use != r.serial && (!pooled || r.shadows[k]->mem.pooled) &&
             (victim == r.shadows.size() || r.shadows[k]->last_use < r.shadows[victim]->last_use))
             victim = k;
     if (victim == r.shadows.size() || !resolve(d, *r.shadows[victim])) return false;
     forget(d, victim);
     return true;
+}
+
+Mem pool_alloc(Device& d, uint64_t bytes) {
+    Mem m;
+    uint64_t off = 0;
+    bytes = (bytes + kPage - 1) & ~uint64_t{kPage - 1};
+    if (!d.base.vram_take || !d.base.vram_take(&d.base, bytes, bytes >= kBigPage ? kBigPage : kPage, off)) return m;
+    m.lmem = d.scanout.lmem + off, m.gtt = d.scanout.gtt + off, m.size = bytes, m.pooled = true;
+    return m;
 }
 
 Shadow* create(Device& d, const P::Mem& src, uint64_t bytes) {
@@ -281,12 +290,21 @@ uint8_t scs(uint8_t sel) { return sel < 4 ? static_cast<uint8_t>(4 + sel) : sel 
 
 } // namespace
 
-// Mapped GPU-only memory from the driver's LMEM share; surface copies make room when it is full.
-Mem driver_alloc(Device& d, uint64_t bytes) {
+bool vram_reclaim(Device& d) {
+    ++d.r3d->serial;
+    return evict(d, true);
+}
+
+// Mapped memory from the driver's LMEM share or the pool; surface copies make room when both are full.
+Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible) {
     for (;;) {
-        Mem m = lmem_alloc(d, bytes, kPage, false);
-        if (m && ggtt_map(d, m)) return m;
-        if (m) lmem_free(d, m);
+        // The driver's share of the CPU-visible window is small and serves the objects that stay
+        if (cpu_visible || bytes < kBigPage || d.lmem_end > d.lmem_bar) {
+            Mem m = lmem_alloc(d, bytes, kPage, cpu_visible);
+            if (m && ggtt_map(d, m)) return m;
+            if (m) lmem_free(d, m);
+        }
+        if (Mem m = pool_alloc(d, bytes)) return m;
         if (!evict(d)) {
             d.log("render: no LMEM left, bytes ", bytes);
             return Mem{};

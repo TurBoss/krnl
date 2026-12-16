@@ -221,16 +221,19 @@ inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcM
     return recv_res;
 }
 
-// A server-answered open returns kErrAgain until reissued after the reply (or a full queue drains).
-inline int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
-    const abi::Sqe sqe = make_sqe(abi::OpCode::kOpen, 0, reinterpret_cast<uintptr_t>(path),
-                                  static_cast<uint32_t>(cstr_len(path)), flags, 1);
+// A call answered by a service returns kErrAgain until reissued after the reply (or a full queue drains).
+inline int32_t call_service(abi::IoRing& ring, const abi::Sqe& sqe) {
     int32_t r = ring_call(ring, sqe);
     for (uint32_t i = 0; r == abi::kErrAgain; ++i) {
         if (i) (void)ring_call(ring, make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0)); // the reply is usually ready
         r = ring_call(ring, sqe);
     }
     return r;
+}
+
+inline int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
+    return call_service(ring, make_sqe(abi::OpCode::kOpen, 0, reinterpret_cast<uintptr_t>(path),
+                                       static_cast<uint32_t>(cstr_len(path)), flags, 1));
 }
 
 // Swaps a probed device fd for an exclusive claim, as a mounted filesystem: blk-srv then refuses mkfs and other
@@ -337,6 +340,22 @@ struct Mutex {
         futex_wake(ring, &state, 1u);
     }
 };
+
+// Microseconds since boot from /dev/time ("uptime_ms=... ticks=... us=<n>"), 0 without a clock
+inline uint64_t clock_us(abi::IoRing& ring) {
+    const int32_t fd = p9_open(ring, "/dev/time", abi::kOpenRead);
+    if (fd < 0) return 0;
+    char buf[96]{};
+    const int32_t n = p9_read(ring, fd, buf, sizeof(buf) - 1u);
+    ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+    uint64_t us = 0;
+    for (int32_t i = 0; i + 3 < n; ++i) {
+        if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=' || (i && buf[i - 1] != ' ')) continue;
+        for (int32_t j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint64_t>(buf[j] - '0');
+        break;
+    }
+    return us;
+}
 
 } // namespace usr
 

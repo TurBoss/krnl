@@ -69,6 +69,12 @@ struct DynArray {
 };
 
 
+} // namespace glint
+
+#include "gl/gl_names.h"
+
+namespace glint {
+
 using gpu::core::CullMode;
 using gpu::core::ViewportState;
 using gpu::core::util::ClipVertex;
@@ -114,6 +120,16 @@ struct GlBuffer {
     GLbitfield map_access = 0; // GL_MAP_*_BIT of the current mapping
     size_t   map_off = 0, map_len = 0;
 };
+
+// Fence sync object (ARB_sync): server query kSyncQuery + index
+struct GlSync {
+    bool allocated, signaled;
+};
+constexpr uint32_t kSyncQuery = 0x80000000u; // above the query names
+constexpr uint32_t kFinishQuery = kSyncQuery - 1u, kNowQuery = kSyncQuery - 2u;
+bool gl_timestamp(GLint64& ns); // GL_TIMESTAMP, false without GL_ARB_timer_query
+bool glsl_buffer_reserve(uint32_t id); // GPU memory for the buffer's current size, gl_glsl.cc
+void sync_finish(); // waits until the GPU completed every command, gl_sync.cc
 
 struct GlQuery {
     bool     allocated; // name in use (GenQueries or BeginQuery)
@@ -720,6 +736,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bound_copy_read, bound_copy_write; // ARB_copy_buffer
     uint32_t  bound_tex_buf;
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
+    GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
+    DynArray<GlSync> syncs;  // fences, the GLsync of entry i is i + 1
     bool      core;          // core profile: fixed function and the other removed features do not exist
     bool      fwd_compat;    // created with the forward-compatible flag
     DynArray<GlFbo>       fbos;
@@ -764,7 +782,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     DynArray<GlTexture> textures;
     DynArray<GlSampler> samplers;
     uint32_t  tex_serial;
-    DynArray<GlBuffer>  buffers;
+    NameSet             buf_names;
+    NameTable<GlBuffer> buffers; // exist once bound
     GlslState* glsl;      // GLSL objects and programmable pipeline state, nullptr without kDrmCapPipe
     ArbState* arb;        // ARB vertex and fragment programs, with glsl
     abi::PipeCaps pipe_caps;
@@ -902,22 +921,25 @@ inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
     return &t;
 }
 inline GlBuffer* find_buf(GlContext& g, uint32_t id) {
-    return (id > 0u && id <= g.buffers.count) ? &g.buffers[id - 1u] : nullptr;
+    return g.buffers.find(id);
 }
 inline const GlBuffer* find_buf(const GlContext& g, uint32_t id) {
-    return (id > 0u && id <= g.buffers.count) ? &g.buffers[id - 1u] : nullptr;
+    return g.buffers.find(id);
 }
 inline GlBuffer* ensure_buf(GlContext& g, uint32_t id) {
-    if (id == 0u) return nullptr;
-    if (id > g.buffers.count && !g.buffers.resize(id)) return nullptr;
-    GlBuffer& b = g.buffers[id - 1u];
-    b.allocated = true;
-    return &b;
+    GlBuffer* b = g.buffers.ensure(id);
+    if (!b || !g.buf_names.add(id)) return nullptr;
+    b->allocated = true;
+    return b;
+}
+// The bound framebuffer is a window smaller than its buffers
+inline bool window_in_part(const GlContext& g) {
+    return !g.bound_fbo && g.win_w && (g.win_w < g.width || g.win_h < g.height);
 }
 // Names not from glGenBuffers are errors in the core profile
 inline bool buf_name_ok(const GlContext& g, uint32_t id) {
     const GlBuffer* b = find_buf(g, id);
-    return !g.core || !id || (b && b->allocated);
+    return !g.core || !id || (g.buf_names.has(id) && !(b && b->deleted));
 }
 bool xfb_ok();
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
@@ -990,6 +1012,7 @@ inline uint32_t query_timer_bits() {
 }
 constexpr uint32_t kQuerySamples = static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed);
 constexpr uint32_t kQueryTime    = static_cast<uint32_t>(abi::PipeQueryType::kTimeElapsed);
+constexpr uint32_t kQueryStamp   = static_cast<uint32_t>(abi::PipeQueryType::kTimestamp);
 constexpr uint32_t kNoQueryTarget = abi::kPipeQueryTypes;
 // Query type of a query target; kNoQueryTarget for other enums and GL_TIME_ELAPSED_EXT without EXT_timer_query
 inline uint32_t query_target(GLenum target) {
@@ -1001,12 +1024,25 @@ inline uint32_t query_bits(GLenum target) {
     const uint32_t t = query_target(target);
     return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
 }
+// Result of an ended server query; kPending only without wait
+enum class QueryPoll : uint8_t { kPending, kReady, kLost };
+QueryPoll query_poll(uint32_t id, bool wait, uint64_t& v);
+void sleep_ms(uint32_t ms); // gl_drm.cc
+uint64_t now_us();          // 0 without a clock
+// Pauses between polls of the server: yields for up to 20 ms, then sleeps, which lasts a whole scheduler tick
+struct PollWait {
+    uint64_t start = now_us(), now = start;
+    uint32_t polls = 0;
+    void pause();
+    uint64_t elapsed_us() const { return now - start; }
+};
 // Queues a pipe query command for query name id (kPipeQueryBegin: the abi::PipeQueryType, flags)
 bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uint32_t flags = 0u);
 // Internal passes (stencil image bit planes) are excluded from the active query
 void query_pause(bool pause);
 
 void set_err(GLenum e);
+int state_count(GLenum pname); // values of a glGet state, gl_ctx.cc
 // Errors of the calls in this scope only; an earlier error stays the one that glGetError returns
 struct ErrScope {
     const GLenum prev;
